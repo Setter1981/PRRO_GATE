@@ -21,9 +21,19 @@ fuzzer-oracle track (`949d7cc1`), with the recovery follow-ups bd `PRRO_GATE-2nk
 migration 039), bd `PRRO_GATE-hpc` (`05a9c694`, migration 040) and bd `PRRO_GATE-mcc` (`a918f773`,
 adjudicated SUPERSEDED) all closed (CS-3).
 
-**Next concrete move:** author and gate **spec #6** (uniform command lifecycle, admission = f(axes),
-TransitionPlan + fencing, actor execution semantics, anti-god-object budget), then implement the thin
-per-FN coordinator and route exactly ONE command (`fiscalize`) through it.
+**Status 2026-12-04 (`main = c7acb402`):** **spec #6 is authored — DRAFT rev 13**, on `main` with
+its compiled port skeleton (PR #395: `docs/superpowers/specs/2026-08-27-spec6-fn-coordinator.md`,
+`…-spec6-port-skeleton.rs`, 12/12 under `rustc --test` on 1.95.0). It is **NOT locked**: per its §10
+the one remaining pre-LOCK step is **audit round 12**. No coordinator code exists yet. No work
+landed between 2026-08-27 and 2026-12-04.
+
+**Next concrete move:** run audit round 12 and LOCK spec #6, then implement per its §7 —
+**CS-4a** scaffolding (engine, 5 ports, reducer family, fakes, the Appendix-A drift scan) →
+**CS-4b** twin-DB harness, RED-first → **CS-4c** the flip, routing exactly ONE command
+(`fiscalize`) through the coordinator (one wiring commit, zero migrations) → **CS-4d** doc sync.
+
+**Pilot readiness** is tracked in `docs/PILOT_GATE_CHECKLIST.md` (re-verified 2026-12-04); the
+operational layer is decomposed below under CS-9+.
 
 ---
 
@@ -73,7 +83,7 @@ per-FN coordinator and route exactly ONE command (`fiscalize`) through it.
   reachability unproven); `PRRO_GATE-9xl` (full CS-3-vs-documentation reconciliation — CS-3 outgrew
   its spec family).
 
-## CS-4 · The coordinator (spec #6) 🔴
+## CS-4 · The coordinator (spec #6) 🟡 — spec DRAFT rev 13 on main, not locked; no code
 - Author **spec #6** (coordinator command-lifecycle + `admission = f(axes)` + anti-god-object
   contract + `TransitionPlan` fencing).
 - Implement the **thin** per-FN coordinator: pure-domain oracle for decisions, ports for I/O, no
@@ -107,11 +117,42 @@ per-FN coordinator and route exactly ONE command (`fiscalize`) through it.
   + fleet-hold — all **thin**, riding the coordinator + typed delivery.
 - **EXIT:** B11 auto-offline + return **fuzzer- and live-proven**. *(offline pilot-gate residual closed)*
 
-## CS-9+ · Operational layer (§7) + hardening — estimated SEPARATELY ⏸
-- Time-model; backup/restore-via-reconciliation; physical-failure matrix; printing≠fiscalization;
-  operator-recovery (`prro doctor`); keys/updates; `schema_version`/upgrade; monitoring/alerts;
-  worst-case backlog/drain capacity; update+rollback rehearsal; Windows installer; real-rig +
-  final fuzzer/mutation/live-DPS pass.
+## CS-9+ · Operational layer (§7) + hardening — decomposed 2026-12-04 ⏸
+
+Plan §8 declined to size this layer "until §7 is decomposed into its own slices". This is that
+decomposition. **Exists / Missing** were read from `main = c7acb402` (evidence in
+`docs/PILOT_GATE_CHECKLIST.md`). **Sizes are a first-pass architect estimate in person-weeks —
+NOT ratified, NOT a commitment**; they assume the July pace and one engineer per slice.
+
+| Slice | Scope (plan §7 item · checklist rows) | Exists today | Missing | EXIT | Size |
+|---|---|---|---|---|---|
+| **OP-1** Gate wirings | DF-5 · cert-expiry gate · CodePool-STOP · INV-05/06 | `fiscal_mode` column; `classify_cert_window` (doctor only); typed `CodePoolExhausted` | every enforcing guard; a ruling on INV-05/06 and on CodePool-STOP | each guard refuses fail-closed and is pinned by a canary-proven test | 1–2 |
+| **OP-2** Recovery & alerting | §7.7 · DF-4 · Operator-recovery · FN-deregistered | `prro doctor` (detect only); `admin resolve-operator-pending`; Critical audit rows | forensic snapshot; alert sink; bounded repair ops; deregistered classifier; a written "stop selling" rule | an RMR landing produces a snapshot + an alert; every repair op is bounded and audited | 1.5–2.5 |
+| **OP-3** Monitoring | §7.10 · Monitoring | `GET /v1/status/:fn` (mode, shift, counters) | health/readiness/metrics; backlog depth; budget remaining; alert classes | the §7.10 signals are scrapeable, off by default | 1–1.5 |
+| **OP-4** POS→gateway contract | §7.1 | durable inbox keyed `(fiscal_number, idempotency_key)`; Replay / Conflict | per-request outcome lookup; a pinned replay body | a POS that lost the reply can resolve the outcome without re-fiscalizing | 0.5–1 |
+| **OP-5** Time model | §7.2 · FW-15 | injected `Clock` for budgets / auto-Z, with backward-clock clamping (`services/time_budget.rs:52`) | ~15 direct `Utc::now()` sites in `src/services` (three are re-seamed by CS-4a); a clock-skew adversary | no un-seamed clock read on a fiscal path; skew ±N min degrades safely | 0.5–1 |
+| **OP-6** Backup / restore / replacement | §7.3 · §7.12 · ACCEPT-Ph9 · Rollback-rehearsal | `VACUUM INTO` backup + retention loop; boot tip-guard; runbook | restore/clone command routed through reconciliation; a rehearsal record | a restore and a rollback are rehearsed end-to-end, never a raw DB swap | 1–1.5 |
+| **OP-7** Physical-failure matrix | §7.4 · FW-4 · FW-10 | boot `quick_check` fail-closed; kill-point matrix k1–k9 (in-process) | typed disk-full handling; `kill -9` of the REAL binary at each durable point; WAL damage | the real binary survives the matrix with a clean `invariant_scan` | 1–2 |
+| **OP-8** Printing | §7.5 · Printing | `prro_escpos` crate; `prro_escpos_daemon` (separate binary); the gateway does not use either | durable print state distinct from fiscal state; reprint that never re-fiscalizes; the Windows path | accepted-but-unprinted is a recoverable state; reprint is idempotent | 1–2.5 |
+| **OP-9** Windows packaging | §7.9 · Windows-install · FW-14 | nightly Windows leg runs the suite (currently RED on one test) | service wrapper; installer; upgrade/uninstall; Rust `INSTALL.md` / `OPERATIONS.md` | ACCEPT-Ph10 passes on a real Windows host; Windows leg green | 1.5–2.5 |
+| **OP-10** Installed base / upgrade | §7.9 · §7.12 · FW-12 | sqlx checksum-enforced migrations; per-migration tests | upgrade-from-snapshot-with-data; checksum-tamper; older-binary-vs-newer-DB refusal; a multi-version rehearsal | an upgrade and a refused downgrade are both tested | 1–1.5 |
+| **OP-11** Keys & env segregation | §7.8 · Env-segregation · FW-13 · JKS-rotate | `cert_refresher`; secret-leak pins on tracing; test-host allowlist in the live harness only | production-side test/prod split; demo-receipt marker; rotation of the key flagged COMPROMISED in the checklist §6 | a test FN cannot reach a prod endpoint (and vice versa) by construction; the pilot key is clean | 0.5–1 + operator |
+| **OP-12** Backlog / drain capacity | §7.11 | drain correctness tests; N=200 fleet soak (fairness, not throughput) | a measured drain rate; a bound on worst-case backlog vs. the legal window | a multi-day backlog is shown to drain inside the window | 0.5–1 |
+| **OP-13** Acceptance | plan §8 "final pass" · 24h-auto-Z live · TRIAGE-P3 | live online + offline cycle proven 2026-07-14; mutation baseline 2026-07-14 | real rig (Windows host, printer, network shaper, power-cut); 24h-auto-Z live smoke; fresh mutation + fuzzer pass | the `PILOT_GATE_CHECKLIST.md` verdict can be flipped | 1.5–3 |
+
+**Sum of the slices: ≈ 12–23 person-weeks**, the widest single uncertainty being OP-8 (it depends
+on who prints the receipt). Not on the pilot path: **fleet** (§7.6 — `prro-fleet-contract` is a
+skeleton with no dependants; OFF for the first pilot) and **reporting read-models** (§7.13).
+
+**Open operator decisions that move this number** (none is decided here):
+1. **Who prints?** If the pilot POS prints the receipt itself, OP-8 shrinks to almost nothing.
+2. **Pilot minimum vs. full slice.** OP-3, OP-4, OP-5, OP-7, OP-10 and OP-12 each have a thin
+   form that may be acceptable for ONE supervised register; that cut is a risk decision.
+3. **Must CS-6 and CS-7 precede the pilot?** CS-7 is behaviour-neutral; CS-6 needs only the ingress
+   adapter the pilot register actually uses.
+4. **The pilot key.** The checklist lists JKS rotation as post-pilot; with real money on a
+   production FN that ordering needs an explicit decision.
+
 - **Reporting read-models (plan §7.13):** a derived, rebuildable, off-write-path `document_lines`
   projection (line-item analytics) + the shift/receipt browse read-model → the operator/fleet
   console. Fed from the outbox; reconciles to the signed payload (fuzzer tooth). Not pilot-critical
