@@ -18,6 +18,24 @@ against verified reality on `main` HEAD (post `#284`).
 > (online AND offline) is done and live-proven**; the residual is a **bounded list**
 > below. The hard 80% (correctness-vs-reality) is behind us.
 
+> **🔁 Re-verified 2026-12-04 against `main = c7acb402`.** §3, §4 and §5 below were re-read
+> against the code; §4b is new. §1 and §2 were NOT re-audited (one scope note added to §1).
+> Method: three read-only passes over `rust/` plus a direct re-check of every `file:line` cited
+> here. Paths are relative to `rust/prro/` unless they start with `docs/` or `.github/`.
+> This is source reading, **not** execution — nothing below was re-proven by running it, except
+> the static gate.
+>
+> **What moved since 2026-07-14:** INV-04, ForceSeam-CLI, Static-gate, ACCEPT-Ph7 and ACCEPT-Ph8
+> are closed; Byzantine-decode is partial. **Still open, confirmed in code:** auto GO-OFFLINE
+> entry, INV-05/06, DF-5, the cert-expiry gate, DF-4, CodePool-STOP, the FN-deregistered
+> classifier, and every §5 operational row. The MATRIX and PLAYBOOK bodies are still stale
+> (last commit 2026-06-11).
+>
+> **Sequencing changed.** The consolidation pivot (same day as this checklist, 2026-07-14) put
+> B11 at **CS-8**, after the coordinator (CS-4/CS-5). The critical path at the bottom now follows
+> `docs/CONSOLIDATION_SPRINT_ROADMAP.md`, where the operational rows are decomposed into slices
+> **OP-1…OP-13**.
+
 ### Legend
 `✅L` closed + **live-proven** vs real DPS · `✅` closed/merged (code) · `🟡` in progress ·
 `🔴` open · `🧪` verification-pending (code exists, not yet proven) · `⏸` post-pilot / risk-accept
@@ -38,7 +56,7 @@ Owner: **A**=architect (design/review/wiring-plan) · **I**=implementer (code) �
 | Fiscal surface | RETURN+ / Z / X-report / service-io / EPZ / cash-ledger / L5 guards | fiscal | ✅ | #233-234, L6 #264, L3 #258, EPZ, L0/L1, L5 (50k/zero/underpay) |
 | Crypto-immut / DER-SET / eContent | no-reformat-after-sign, DER SET sort, byte-identical eContent | crypto | ✅ | wired + regression-pinned (MATRIX §3.8) |
 | WIRED-suites | concurrency/lease, stress, migration, crash-injection, date/crypto | test | ✅ | MATRIX §3.3-3.8 green |
-| Host-allowlist | prod DPS endpoint default-deny allowlist | sec | ✅ | regression-pinned (RUNBOOK §4.2) |
+| Host-allowlist | prod DPS endpoint default-deny allowlist | sec | ✅ | regression-pinned (RUNBOOK §4.2). **Scope (2026-12-04): the LIVE TEST HARNESS only** (`tests/live_dps_extended_smoke.rs`, `tests/live_capture_ambiguous_t112.rs:112`). The production binary has no endpoint allowlist — `[supervisor.dps] endpoint` is a free config key → §5 Env-segregation / OP-11 |
 | Secrets-hygiene | JKS pass / key / decrypted bytes never logged | sec | ✅ | harness `--never logged` (RUNBOOK §4.4) |
 | Emergency-stop | off-switch documented | ops | ✅ | RUNBOOK §4.8b |
 
@@ -61,46 +79,60 @@ Owner: **A**=architect (design/review/wiring-plan) · **I**=implementer (code) �
 
 ## 3 · REMAINING GATE-BLOCKERS — correctness / legal / recovery (the real work)
 
-| ID | Item | Cat | St | Owner | To-close |
+| ID | Item | Cat | St | Owner | Re-verified 2026-12-04 — evidence · to-close |
 |---|---|---|---|---|---|
-| **B11 / AutoOffline** | automatic GO-OFFLINE trigger (entry is manual-CLI only) | offline | 🟡 | A→I | design-frame LOCKED ([[project_b11_offline_transition_design_frame]]); synthesis running → impl |
-| **INV-05 / INV-06** | channel-switch-with-open-shift + failover-outside-shift guards | fiscal | 🔴 | A→I | wire guard (frozen inv #3); or `bd` risk-accept + ops freeze |
-| **DF-5** | `PRRO_FISCAL_MODE` hard harness-enforce (not manual preflight) | ops/legal | 🔴 | I | add fail-closed `PRRO_FISCAL_MODE=TEST` check |
-| **Cert-expiry gate** | 36h cert-window SHIFT_OPEN block (spec §16.10) | legal | 🔴 | I | `NotAfter - now < 2160min` refuse |
-| **DF-4** | forensic-snapshot + operator pager on RMR landing | recovery | 🔴 | A→I | snapshot-capture + alert (critical audit emits today) |
-| **Byzantine-decode** | fail-closed hardening on garbage/partial DPS response | recovery | 🔴 | A→I | TRIAGE-P6; feeds B11 forward-progress signal |
-| **CodePool-STOP** | `CodePoolExhausted → STOP_MODE` prod caller-routing | offline | 🔴 | I | wire caller (typed error exists) |
-| INV-04 | active-shift partial-UNIQUE index (only non-unique exists) | fiscal | 🔴 | I | migration (defense-in-depth) |
-| FN-deregistered | FN-deregistered-while-offline drain-halt classifier | recovery | 🔴 | A→I | classifier subtype |
-| ForceSeam-CLI | force/senior reconciliation operator-reachable (admin CLI) | recovery | 🔴 | I | admin entrypoint (test-only today) or ⏸ |
+| **B11 / AutoOffline** | automatic GO-OFFLINE trigger (entry is manual-CLI only) | offline | 🔴 | A→I | Entry is still operator-only: the sole caller of `node_state::set_mode_offline_tx` is `src/admin.rs:668`. The **return** is already automatic (`src/services/offline_sync/return_online_probe.rs`: `Offline → GoingOnline`; the drain closes `GoingOnline → Online`). Design-frame LOCKED ([[project_b11_offline_transition_design_frame]]); implementation = roadmap **CS-8**, after CS-4/CS-5 |
+| **INV-05 / INV-06** | channel-switch-with-open-shift + failover-outside-shift guards | fiscal | 🔴 | A→I | No guard anywhere in `src/`. `src/db/repositories/node_state.rs:273` records the current reading: "GO_OFFLINE is a node-mode flip, not a channel switch; it is legal across an open shift". To-close: rule what a *channel switch* is on the Rust gateway, then wire the guard or `bd` risk-accept + ops freeze → OP-1 |
+| **DF-5** | `PRRO_FISCAL_MODE` hard harness-enforce (not manual preflight) | ops/legal | 🔴 | I | `PRRO_FISCAL_MODE` occurs nowhere under `rust/`. `fiscal_mode` is a stored column (`src/db/repositories/fiscal_number_config.rs:21`) with no enforcing reader found; the live harness gates on `PRRO_LIVE_DPS=1` + the test-host allowlist only (`docs/operations/LIVE_DPS_SMOKE_RUNBOOK.md:139`) → OP-1 |
+| **Cert-expiry gate** | 36h cert-window SHIFT_OPEN block (spec §16.10) | legal | 🔴 | I | `classify_cert_window` is defined and called only in `src/doctor/live.rs:49` / `:158` — a diagnostic. Nothing on the write path refuses SHIFT_OPEN → OP-1 |
+| **DF-4** | forensic-snapshot + operator pager on RMR landing | recovery | 🔴 | A→I | Only Critical audit rows are written; no snapshot capture and no alert sink exist → OP-2 |
+| **Byzantine-decode** | fail-closed hardening on garbage/partial DPS response | recovery | 🟡 | A→I | Partial: an undecodable response is typed `DpsError::Indeterminate` → `ErrorRetryable` (`src/services/write_path/error_routing.rs:377`), with decode tests in `src/transports/dps/dto.rs` and a holding/escalating convergence tick (`tests/online_convergence_tick.rs`). NOT verified end-to-end for arbitrary garbage bodies. To-close: a targeted garbage-body test pass |
+| **CodePool-STOP** | `CodePoolExhausted → STOP_MODE` prod caller-routing | offline | 🔴 | I | Exhaustion is a per-request refusal (`src/services/write_path/inline_map.rs:386`) plus a doc abort; no `set_mode_stop_mode_tx` call sits on that path. To-close: confirm STOP_MODE is still the wanted behaviour (vs. refusal as the ruling), then wire or re-word → OP-1 |
+| INV-04 | active-shift partial-UNIQUE index (only non-unique exists) | fiscal | ✅ | I | CLOSED. `migrations/026_shifts_one_open_per_fn.sql:14` and `migrations/001_baseline.sql:703` — both partial UNIQUE on `shifts(fiscal_number)` over the 6 non-terminal states; pinned by `tests/shift_create_primitive.rs::partial_unique_index_rejects_second_open_state_row` |
+| FN-deregistered | FN-deregistered-while-offline drain-halt classifier | recovery | 🔴 | A→I | No dedicated subtype. Send-stage `-13/-14` routes to `ErrorRetryable` + audit (`src/services/write_path/error_routing.rs:200`, `:243`); a drain reject takes the generic `NotAcceptedOffline → RequiresManualReconciliation` path (which since bd `PRRO_GATE-2nk` rewinds the seed first) → OP-2 |
+| ForceSeam-CLI | force/senior reconciliation operator-reachable (admin CLI) | recovery | ✅ | I | CLOSED. `prro admin resolve-operator-pending` (`src/main.rs:82`, `:587`) drives `services/reconciliation/operator_completion` (`src/admin.rs:43`); the orchestrator bypass was fixed under bd `PRRO_GATE-k3y` |
 
 ---
 
 ## 4 · VERIFICATION-PENDING — code exists, not yet proven
 
-| ID | Item | Cat | St | To-close |
+| ID | Item | Cat | St | Re-verified 2026-12-04 — evidence · to-close |
 |---|---|---|---|---|
-| **24h-auto-Z live** | T3 auto-Z closes over-limit shift on real DPS (task #19) | legal | 🧪 | live smoke |
-| Static-gate | `cargo fmt --check` + scoped `clippy -D warnings` fresh pass | test | 🧪 | run (no reason to believe broken) |
-| ACCEPT-Ph7 | restart/recovery after PREPARED/SIGNED/SENT + DPS-timeout | recovery | 🧪 | full scenario pass |
-| ACCEPT-Ph8 | two fiscal-number isolation | fiscal | 🧪 | scenario pass |
-| TRIAGE-P3 | mutation-density snapshot on shipped surface (EPZ/L5/shift/offline) | test | 🧪 | run FW-1 full on surface |
-| TRIAGE-P0 | QUALITY_CHARTER §8 → CLAUDE.md + CI rules (beyond mutation ratchet) | ops | 🧪 | wire remaining charter rules |
+| **24h-auto-Z live** | T3 auto-Z closes over-limit shift on real DPS (task #19) | legal | 🧪 | Still pending (`docs/operations/LIVE_DPS_SMOKE_RUNBOOK.md:538`); no `tests/live_*.rs` exercises auto-Z. Hermetic coverage exists: `tests/t3_auto_z_ticker.rs`, `tests/t3_time_budgets.rs` → OP-13 |
+| Static-gate | `cargo fmt --check` + scoped `clippy -D warnings` fresh pass | test | ✅ | Run 2026-12-04 on 1.95.0: `cargo fmt --all -- --check` and the CI clippy form green; `--all-features` clippy green after #396 |
+| ACCEPT-Ph7 | restart/recovery after PREPARED/SIGNED/SENT + DPS-timeout | recovery | ✅ | Covered by tests: `tests/kill_point_matrix.rs` (k1 PREPARED, k2 SIGNED, k3 SENDING, k4/k7 SENT, k5 KVT2, k6 OFFLINE_LOCAL_ACK, k8, k9) plus the fuzzer crash ops. Residual: never exercised as a `kill -9` of the real binary → OP-7 |
+| ACCEPT-Ph8 | two fiscal-number isolation | fiscal | ✅ | Fuzzer W6 multi-FN, PRs #386–#391 (`tests/invariant_fuzzer.rs` `w6_*`, `tests/w6_shutdown_leases.rs`), in the required job (`.github/workflows/rust-prro.yml:282`) |
+| TRIAGE-P3 | mutation-density snapshot on shipped surface (EPZ/L5/shift/offline) | test | 🟡 | The 2026-07-14 full baseline is committed (`docs/mutation/baseline/`). The August retro sweep (bd `PRRO_GATE-1rw`) is recorded in the tracker, not under `docs/mutation/`. To-close: commit that record; re-run before the pilot → OP-13 |
+| TRIAGE-P0 | QUALITY_CHARTER §8 → CLAUDE.md + CI rules (beyond mutation ratchet) | ops | 🟡 | `CLAUDE.md` carries rules 3 (fuzzer in the required gate) and 4 (teeth by canary + mutation ratchet). Rules 1, 2, 5, 6, 7 and 8 of `docs/QUALITY_CHARTER.md` §8 are not in the repo instructions |
+
+---
+
+## 4b · PRE-PILOT TEST OBLIGATIONS — `TESTING_FRAMEWORK_ROADMAP.md` Tier 1b (added 2026-12-04)
+
+These gate the PILOT per that roadmap §3/§4 but were missing from this checklist.
+
+| ID | Item | St | Evidence 2026-12-04 · to-close |
+|---|---|---|---|
+| FW-12 | migration / upgrade harness | 🟡 | Per-migration tests on fresh DBs exist (`tests/migrations_apply.rs`, 15 `tests/migration_0NN_*.rs`). Missing: upgrade from an older snapshot WITH data, a checksum-tamper test, an older-binary-vs-newer-DB refusal test → OP-10 |
+| FW-13 | security & privacy test axis | 🟡 | `tests/secret_flow_tracing.rs` asserts key canaries never reach tracing or crypto error paths. Coverage of `audit_log` rows and HTTP error bodies not confirmed → OP-11 |
+| FW-14 | prod-OS (Windows) test matrix | 🟡 | The nightly `x86_64-pc-windows-msvc` leg **runs** `cargo nextest run -p prro` (`.github/workflows/rust-prro-cross-nightly.yml:103`) — the roadmap's "compiles, does not run" is stale. It is currently **RED** on `tests/cs1r4_integrity_job_coverage.rs:372` (`scope_classifier_decides_correctly_on_a_table_of_paths`) and is not a required check → OP-9 |
 
 ---
 
 ## 5 · OPERATIONAL MUST-HAVES (pilot-adjacent, not core-correctness)
 
-| ID | Item | Cat | St | Owner |
-|---|---|---|---|---|
-| Monitoring | remote monitoring, off-by-default | ops | 🔴 | I |
-| Windows-install | installer acceptance: service/autostart/upgrade/uninstall (ACCEPT-Ph10) | ops | 🔴 | I |
-| Printing | receipt printing (Windows) | ops | 🔴 | I |
-| Env-segregation | demo/prod separate DBs + test-marker on demo checks | ops | 🔴 | I/O |
-| Operator-recovery | `prro doctor --repair` runtime invariant net (TRIAGE-P5) | ops | 🔴 | A→I |
-| Rollback-rehearsal | rollback-to-WebCheck documented + rehearsed (ACCEPT-Ph9) | ops | 🔴 | O |
-| ACCEPT-Ph9 | health/readiness/metrics/backup/key-replacement ops docs | ops | 🔴 | I/O |
-| Maria-STOP-R1 | `return_check_number` sent on every return → 422 (if Maria ingress) | compat | 🟡 | I |
+Each row maps to a slice in `docs/CONSOLIDATION_SPRINT_ROADMAP.md` § CS-9+.
+
+| ID | Item | Cat | St | Owner | Evidence 2026-12-04 · slice |
+|---|---|---|---|---|---|
+| Monitoring | remote monitoring, off-by-default | ops | 🔴 | I | The router serves only `POST /v1/ingress/:source` and `GET /v1/status/:fn`; no health/metrics endpoint, no alert sink. Status carries mode/shift/counters, not backlog depth or budget remaining (`src/runtime/ingress/dto.rs:222`) → OP-3 |
+| Windows-install | installer acceptance: service/autostart/upgrade/uninstall (ACCEPT-Ph10) | ops | 🔴 | I | Nothing exists: no service wrapper, no installer, no `cfg(windows)` under any `rust/*/src`. Deployment artefacts are Linux-only (`ops/systemd/`, `deployment/maria304/`) → OP-9 |
+| Printing | receipt printing (Windows) | ops | 🔴 | I | `prro_escpos` is a declared dependency (`Cargo.toml:137`) with **zero** uses in `src/`. No durable print state, no reprint path. `prro_escpos_daemon` is a separate binary → OP-8 |
+| Env-segregation | demo/prod separate DBs + test-marker on demo checks | ops | 🔴 | I/O | The DPS endpoint is a plain config key; no test/prod field is enforced, no production-side host allowlist, no demo-receipt marker → OP-11 (with DF-5 in OP-1) |
+| Operator-recovery | `prro doctor --repair` runtime invariant net (TRIAGE-P5) | ops | 🟡 | A→I | Detect half exists: `prro doctor` (config, DB, lock, migrations, listen; `--live` adds read-only DPS probes + `quick_check`). No repair mode → OP-2 |
+| Rollback-rehearsal | rollback-to-WebCheck documented + rehearsed (ACCEPT-Ph9) | ops | 🔴 | O | Appears only as a plan item (`docs/PILOT_ACCEPTANCE_TEST_PLAN.md`, plan §7.12); no rehearsal record found under `docs/` → OP-6 |
+| ACCEPT-Ph9 | health/readiness/metrics/backup/key-replacement ops docs | ops | 🟡 | I/O | Backup is implemented (`src/db/backup.rs`, supervisor loop `src/runtime/supervisor.rs:313`, boot tip-guard `src/app.rs:565`) with `docs/operations/BACKUP_RESTORE_RUNBOOK.md`. No restore command. `docs/INSTALL.md` and `docs/OPERATIONS.md` are LEGACY (Python) → OP-6, OP-9 |
+| Maria-STOP-R1 | `return_check_number` sent on every return → 422 (if Maria ingress) | compat | 🟡 | I | Unchanged: a non-null `return_check_number` is refused fail-closed (`src/runtime/ingress/convert.rs:907`, `ReturnCheckNumberNotSupported`). Only matters if the pilot register uses the Maria ingress |
 
 ---
 
@@ -114,15 +146,20 @@ Owner: **A**=architect (design/review/wiring-plan) · **I**=implementer (code) �
 
 ---
 
-## Critical path to GO (recommended sequence)
+## Critical path to GO (re-sequenced 2026-12-04 to follow the consolidation roadmap)
 
-1. **B11** — finish design (synthesis) → implement auto GO-OFFLINE + forward-progress return + fleet-command. *(closes the flagship offline residual; pulls in Byzantine-decode + CodePool-STOP naturally)*
-2. **Small wirings** — INV-05/06 channel guards · DF-5 fiscal-mode harness · Cert-expiry gate.
-3. **Live verification** — 24h-auto-Z smoke · ACCEPT-Ph7/Ph8 · static gate.
-4. **Recovery finish** — DF-4 snapshot+pager · FN-deregistered classifier.
-5. **Operational must-haves** — monitoring · Windows installer · env-segregation · printing · operator-recovery · rollback rehearsal.
-6. **Doc refresh** — bring MATRIX/PLAYBOOK bodies in line with reality (as `#284` did the runbook).
-7. **Final gate re-assessment** — flip verdict in MATRIX/PLAYBOOK once 1-5 clear.
+1. **CS-4** — LOCK spec #6 (audit round 12), then CS-4a…CS-4d: the per-FN coordinator carrying `fiscalize`.
+2. **CS-5** — move drain / probe / boot / admin onto the coordinator; split `NodeMode` into axes.
+3. **CS-8 (B11)** — auto GO-OFFLINE + forward-progress-verified return, thin on the new foundation. *(pulls in Byzantine-decode and CodePool-STOP naturally)*
+4. **OP-1 gate wirings** — DF-5 fiscal-mode · cert-expiry gate · CodePool-STOP · INV-05/06 ruling. Small; can run alongside 1–3.
+5. **OP-2 recovery finish** — DF-4 snapshot + alert · bounded `doctor` repair · FN-deregistered classifier.
+6. **OP-3…OP-12 operational slices** — monitoring · Windows packaging · printing · keys/env-segregation · backup/restore · upgrade harness · physical-failure matrix. Independent of the architecture stream; can run in parallel with 1–3.
+7. **OP-13 acceptance** — real rig (Windows host, printer, power-cut), final fuzzer / mutation / live-DPS pass including the 24h-auto-Z smoke.
+8. **Doc refresh + verdict** — bring the MATRIX/PLAYBOOK bodies in line with reality, then flip the verdict there.
+
+CS-6 (M+N adapters) and CS-7 (store extraction, giant-module decomposition) precede CS-8 in the
+roadmap's numbering. Whether they must also precede the pilot is an **open operator decision** —
+see the roadmap.
 
 ## Evidence backbone (what proves the moat)
 live-DPS full-cycle proof (online+offline, 2026-07-14) · WebCheck replay+diff 13/13 · invariant-fuzzer (required CI) · scenario-harness S1-S13 · mutation-testing FW-1 (ratchet) · teeth-canary discipline.
