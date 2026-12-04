@@ -318,7 +318,7 @@ fn derive_deterministic_e(
     let first = hasher.finalize();
 
     let mut hasher = Sha1::new();
-    hasher.update(&first);
+    hasher.update(first);
     hasher.update(b"prro_crypto_rand_e");
     let second = hasher.finalize();
 
