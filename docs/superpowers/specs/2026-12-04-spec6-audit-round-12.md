@@ -218,3 +218,94 @@ fabrication as a compile-fail probe.
 Rows 864/865/874 were found by reading the consumer of each stage outcome, not the stage. The
 remaining rows (P1, P2, P4, P5, P10) were checked against their citations but not re-derived
 from `inline.rs` in the same way; a rev 14 should do that for every row.
+
+---
+
+## Addendum (2026-12-05) — the row re-derivation, and what rev 14 did with each finding
+
+§6 ended by saying the rows outside P6/P9 had been checked against their citations but not
+re-derived from the consumer. That was done next, by the same method (two read-only agents
+tabulated the consumer arms; every row below that changes the spec was then re-read by hand at
+the cited lines). **Same model lineage as the spec's author — this is not the independent round.**
+
+Row numbers are rev 13 line numbers of §5.1.3.
+
+| rev 13 row | verdict | what the consumer does | rev 14 |
+|---|---|---|---|
+| 847, 849, 850, 851 | match | — | unchanged (cites added) |
+| 848 `AcquireNoop` | match, incomplete | the `Noop` arm first writes the best-effort Critical `INLINE_NOOP_UNEXPECTED` (`inline.rs:825-850`) | stated |
+| 852 loser `Noop` | **wrong detail** | "no audit" is true of the stage, false of the command: the same consumer arm audits every `Noop` | corrected |
+| 853, 854 F-begin | match, incomplete | insert `Err` propagates with `?` (`:1700-1702`); a nested result other than `OFFLINE_LOCAL_ACK` is the same 503 (`:1754-1760`); the parent's inbox row stays `NEW` | stated; disposition `Propagate` |
+| 855, 859 | match | — | unchanged |
+| 856 pin refusals | match | event is `INLINE_SIGN_FAIL` (`:861-867`) | event named |
+| 858 `SignPersistCasNotApplied` | **wrong detail** | the CAS is `PREPARED→SIGNED`; a miss means the doc is NOT `PREPARED`, so "aborts the dangling `PREPARED` doc" cannot be the general case | corrected |
+| 860 offline ack | **omission** | the inbox row is not written in-command: `mark_done_tx` has two callers (`stage_finalize.rs:307`, `inbox_reaper.rs:205`), neither on this lane | stated |
+| 861, 862 | match, incomplete | a store `Err` in the offline ack surfaces as `INLINE_DISPATCH_ERROR`, not `INLINE_OFFLINE_REFUSED` | §5.1.1a |
+| 864, 865 | **B1** | `ResolveReplay` | new continuation; the other three kinds stay refusals |
+| 866, 868 | **M3** | no producer | deleted |
+| 867 signer refused | **omission** | routed through the same `Reject` arm as a DPS reject ⇒ `INLINE_SEND_REJECT` (`:951`); the shift-class branch is not expected because the guard bypasses shift-class docs (`signer_guard.rs:202-204`) | corrected |
+| 871, 873 | match | — | unchanged |
+| 872 P8 `Conflict` | match, incomplete | the record envelope rolls back; the terminalise runs in the same lane | stated; the skeleton now runs it in-lane |
+| 874 | **B2** | `InProgress` for `ApplyErrorRetryable` | split; new continuation `AnswerInProgress` |
+| 875 `Held` | **omission** | the apply tx rolls back, the STOP was written by `Record`, the inbox stays `PROCESSING`, the answer is 202 | corrected |
+| 876 `ApplyStaleGeneration` | **wrong** | `stage_send.rs:1992-1993` is `Ok(_) => {}`: the consumer never reads `applied`; the command continues on the record-time decision | "terminal, benign" replaced by "same continuation as `Applied` for that plan" |
+| 877–880, 882, 883 | match | a store `Err` at P10b/P10c is resolve-and-conditionally-terminalise (`:1113-1143`), at PZ-1a the pre-acquire terminalise (`:1880-1896`) | §5.1.1a rewritten |
+| 884 | off-by-one | nine `NotNew` sites, not ten | corrected |
+| 885 | **omission** | a terminalise that aborted a shift-class doc is followed by a best-effort escalation outside the envelope (`:488-490`) | stated as a tail |
+| 886 escalation `Conflict` | **wrong** | no producer: already-RMR is a pre-read short-circuit (`backlog_drain.rs:2467-2470`), a non-`Applied` CAS is an `Err` | row deleted |
+| — (no row) | **gap** | P10a `online_confirm`: `Hold` ⇒ 202 `SENT`, `Drift` ⇒ `INLINE_CONFIRM_DRIFT` | new §5.1.3a |
+
+Two findings are not rows:
+
+- **`StoreErrDisposition`** (rev 13 §5.1.1a and the skeleton) was wrong for KVT/finalize (it
+  named `inline.rs:1124` — the CONDITIONAL terminalise — as mandatory), for the F-begin insert,
+  and for the acquire plans; and the skeleton's send lane did not consult it at all. Rev 14: five
+  values, keyed on the phase, pinned by double entry and by two lane tests.
+- **`RefusalTerminalisePlan.abort_dangling`** predicted what the store would find. The live sweep
+  is unconditional (`inline.rs:408-411`). Rev 14 removes the field and reports the sweep's result
+  in `AppliedFacts::Terminalised`.
+
+### Finding → fix
+
+| finding | rev 14 |
+|---|---|
+| B1 | matrix rows + `ResolveReplay`; test `pre_marker_replay_kinds_are_not_refusals`; executor mutant E02 |
+| B2 | matrix rows + `AnswerInProgress`; pinned by double entry only (no P9 lane in the artifact) |
+| B3 | §5.1 (25 variants), §5.1.1 (20 kinds), §5.1.1a, §5.1.2, §6.1, A.5 rewritten from the artifact |
+| M1 | scriptable `FakeStore`; lanes branch on the matrix value; golden table + full sweep; `…port-skeleton.measure.py` |
+| M2 | sealed types defined inside private `mod delivery`; probes S01-S03 |
+| M3 | `RecomputeOnce` / `PostMarkerResolutionOwned` / `BenignDrop` / `P6Committed` removed; §5.4 rewritten; **OQ-5** opened |
+| §4, §5 minors | fixed in place |
+
+### Measured after the fix (`python3 docs/superpowers/specs/2026-08-27-spec6-port-skeleton.measure.py`, rustc 1.95.0)
+
+| pass | round 12 (rev 13) | rev 14 | rev 14, double-entry tests skipped |
+|---|---|---|---|
+| baseline | 12/12 | 16/16, debug and `-O`, 0 warnings | — |
+| delete a matrix cell | 26 of 44 survive | 0 of 62 survive | 51 of 62 survive |
+| swap a continuation | 32 of 44 survive | 0 of 62 survive | 51 of 62 survive |
+| swap a store-`Err` disposition | not measured | 0 of 12 survive | 10 of 12 survive |
+| executor mutations | 13 of 21 survive | 0 of 31 survive | 0 of 31 survive |
+| fabricate a sealed value from a sibling module | compiles | E0451 (×3) | — |
+
+The last column is the honest size of the artifact's behavioural teeth: it implements two lanes,
+so 51 cells are held only by a second copy of the table. A double-entry test catches a typo and
+an unreviewed edit; it does not catch a cell that is wrong in both copies — which is exactly how
+B1 and B2 survived eleven rounds. Those cells get behavioural pins from the CS-4b twin-DB
+harness, not from this artifact.
+
+### Not examined in this pass
+
+- §4.2's refusal table against the pre-mint gates and `BuildReject` (`inline.rs:695-712`,
+  `:769/:778`); the §7.2 harness design; Appendix A.3 for completeness; changelogs of revs 7-11.
+- Whether an offline-origin `Rejected` can reach the `Reject` arm.
+- `inline.rs:1072-1073` and `:1099` carry a comment saying the inline lane is
+  "UnimplementedWritePath-bound in prod". That comment is STALE: `runtime/supervisor.rs:249-263`
+  binds the inline write path and pins it (a downgrade to `UnimplementedWritePath` "is a code
+  revert" and fails the DI pin). The matrix describes a live lane. Comment hygiene only — not
+  fixed here (hot zone, out of scope for a docs change).
+
+### Status after rev 14
+
+Not locked. Open: **OQ-5** (ratify the removal of recompute from CS-4, or have it specified in
+full) and an audit round by a reviewer independent of the authoring model lineage.
