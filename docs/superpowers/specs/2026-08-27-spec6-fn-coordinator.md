@@ -1,9 +1,10 @@
 # Spec #6 — The per-FN transition coordinator (CS-4)
 
-Status: **DRAFT rev 13** (audit round 11 + a SELF-ADVERSARIAL pass that found 17 further defects
-in my own artifact — 8 blockers, 9 major; the matrix is now CONSUMED by the executor rather than
-decorative, and two mutation canaries that previously survived now RED; grounding
-`main = 4074ed96`, toolchain 1.95.0).
+Status: **DRAFT rev 14** (the response to audit round 12 —
+`2026-12-04-spec6-audit-round-12.md`, 3 blockers / 3 majors — plus the row-by-row re-derivation
+of the whole §5.1.3 matrix that round asked for, which found eight more wrong or incomplete
+rows; grounding `main = 83fda131`, no change under `rust/prro/src` since `4074ed96`; toolchain
+1.95.0). **Not locked** — see §10.
 
 **Process note, recorded deliberately.** Rev 12's skeleton passed 12/12 while, as a five-lens
 adversarial sweep demonstrated by execution, 23 of its 41 matrix arms could be deleted with every
@@ -14,6 +15,65 @@ branched on `Continuation`. A green artifact is not evidence; an artifact whose 
 Owner: architect session. Audit: external, via operator conduit.
 Companions: spec #1 (LOCKED rev 3) · spec #2 (LOCKED rev 2) · spec #4B (LOCKED) · plan rev 5
 (LOCKED) · roadmap (CS-4 gate).
+
+**Process note for rev 14.** Rev 13 said "delete a mapped arm ⇒ the corresponding directed test
+REDs". Audit round 12 measured it: 26 of 44 cells could be deleted, 13 of 21 executor mutations
+survived, and the "sealed" values could be fabricated from a sibling module. Two lessons are now
+built into the artifact rather than promised. **(1) A claim about teeth is replaced by the
+output of a committed script** (`…port-skeleton.measure.py`, §9 R6-17b). **(2) A matrix row is
+derived from the CONSUMER of a stage outcome** (`inline.rs` / `inline_map.rs`), never from the
+stage: every wrong row of rev 13 had correct citations — they pointed at the stage.
+
+Rev 14 changelog (audit round 12 + consumer re-derivation; the row verdicts are in the round-12
+report's addendum):
+- **[B1] P6 `SendStateConflict` / `SendDocumentMissing` are not refusals.** They classify as
+  `SendDisposition::ResolveReplay` (`inline_map.rs:438-441` → `inline.rs:979-1016`): the ledger
+  answers, possibly success-shaped, and unknown truth writes NOTHING. Rev 13 terminalised, which
+  would have marked an in-flight receipt's inbox `REJECTED`. New continuation `ResolveReplay`.
+- **[B2] `ApplyErrorRetryable` and `ApplyHeldTransient` answer `202 IN_PROGRESS` and write
+  nothing** (`inline_map.rs:432` → `inline.rs:955-978`). New continuation `AnswerInProgress`;
+  `ThenRefusalTerminalise` stays for `ApplyRejectedPreSent` only.
+- **[B3] the normative body now contains its own changelog.** §5.1 has 25 variants
+  (`ApplyHeldTransient`, its payload, its A.5 row); §5.1.1 declares all 20 kinds; §5.1.1a is
+  rewritten; §6.1 is re-copied from the artifact.
+- **[M1] teeth are measured.** A scriptable fake store drives refusal, replay, conflict, breach,
+  unmapped and store-failure through both lanes; `matrix()` is compared cell for cell with a
+  second copy. Measured: 62/62 cell deletions, 62/62 swaps, 12/12 disposition swaps and 31/31
+  executor mutations killed — and §9 R6-17b says how few of the cell kills are behavioural.
+- **[M2] the sealed values live in the private `delivery` module**; fabricating any of them from
+  a sibling module is E0451.
+- **[M3] one conflict story.** `RecomputeOnce`, `PostMarkerResolutionOwned`, `BenignDrop` and
+  the phase `P6Committed` are REMOVED — none has a live producer (§5.4). **OQ-5, resolved by
+  the operator 2026-12-05: recompute moves to CS-5** (§10). `ApplyOutcome::Conflict` has exactly two producers in CS-4: the F-begin
+  duplicate insert and the P8 authority miss.
+- **New from the re-derivation** (not in the round-12 report):
+  - `EmptyCommit(ApplyStaleGeneration)` is **not terminal**. `stage_send.rs:1992-1993` discards
+    the apply result (`Ok(_) => {}`) and returns the record-time decision, so a stale no-op
+    continues exactly like `Applied` for the same plan.
+  - `StoreErrDisposition` was wrong for three plans and is now keyed on the phase. A KVT or
+    finalize failure owes `ResolveReplay`, not a terminalise (`inline.rs:1113-1143` — the `:1124`
+    rev 13 cited as "mandatory" is the CONDITIONAL one, and following rev 13 would have marked
+    an ISSUED receipt `REJECTED` on a transient database error); an F-begin insert failure
+    propagates (`:1700-1702`); acquire failures and a PZ-1a finalize failure owe the
+    PRE-ACQUIRE terminalise (`:803-821`, `:1880-1896`).
+  - Escalation has no `Conflict` outcome: already-RMR is a pre-read short-circuit that issues no
+    plan (`backlog_drain.rs:2467-2470`); a non-`Applied` CAS is an `Err`.
+  - `RefusalTerminalisePlan.abort_dangling` is removed: the live sweep is unconditional
+    (`inline.rs:408-411`), so the field could only restate behaviour — or, if obeyed, change it.
+  - Rows corrected: P1′ loser (the consumer DOES audit it), P4 CAS miss (the doc abort is
+    conditional), P5 happy path (the inbox is NOT written in-command), P6 signer-refused (event
+    and line). §5.1.3a is added: P10a `online_confirm` had no rows at all.
+- **[minor]** citations fixed per the round-12 table (A.1 row 21, `shifts.rs:317`,
+  `stage_send.rs:829`, `inline.rs:844`, `ux_fd_fn_zrn`, the rewind arm); R6-15 defined; nine
+  `NotNew` sites; 31 `DEFAULT (CURRENT_TIMESTAMP)`; §3.1's three short rows; stale test names;
+  R6-17 no longer says CI runs the artifact (nothing does yet).
+
+**The changelogs below (rev 13 … rev 7) are HISTORY, kept unedited.** Where one disagrees with
+the rev 14 body, the body wins. In particular these earlier statements are superseded:
+`RecomputeOnce` / `PostMarkerResolutionOwned` / `P6Committed` (removed, §5.4), "everything else
+⇒ `FailLoud`" and `:1124` as a mandatory terminalise (§5.1.1a), "ten live `NotNew` sites"
+(nine), `wrong_fn_lease_is_rejected` (renamed), and every "delete X ⇒ test Y REDs" sentence
+(replaced by the measured table in §9 R6-17b).
 
 Rev 13 changelog (self-adversarial pass, 5 lenses + adjudication; every item grounded at
 file:line and several demonstrated by running a mutation):
@@ -286,8 +346,8 @@ Locks disjoint, no mutual exclusion (`fn_gate.rs:57-65`, "unification DEFERRED t
 **CS-3 rails, LIVE since S7-1 (#336):** `authorize_submission` (`delivery_reservation.rs:530`;
 sealed non-Clone `Authorization` `:332`) · `AttemptObservation` (`:407`, non-Clone; identity set
 = `reservation_id, document_id, attempt_no, authorized_generation, envelope_hash,` binding) ·
-`record_outcome` (`:668`) · `apply_outcome` (`:854`; fence CAS `:903`; stale = benign drop,
-toothed PR #392) · `apply_orchestration.rs:198` (single apply funnel) · `submit::submit_authorized`
+`record_outcome` (`:668`) · `apply_outcome` (`:854`; fence CAS `:903`; a stale generation is a store-level
+no-op — `applied = false`, toothed PR #392; what the COMMAND does next is §5.1.3) · `apply_orchestration.rs:198` (single apply funnel) · `submit::submit_authorized`
 (the ONE wire door) · `complete_operator_pending` (`:1341`) · `ACTIVE_FENCE_STATE_PREDICATE`
 (`:190`).
 
@@ -361,25 +421,29 @@ view in CS-5 behind the same `impl AdmissionView` bound.
 **Ports — exactly FIVE traits, and exactly ONE write door:**
 
 **These declarations compile.** They are copied from
-`docs/superpowers/specs/2026-08-27-spec6-port-skeleton.rs`, which builds and passes its three
-tests on the pinned toolchain with **no dependencies at all**:
+`docs/superpowers/specs/2026-08-27-spec6-port-skeleton.rs`, which builds with zero warnings and
+passes its 16 tests on the pinned toolchain with **no dependencies at all**:
 
 ```
 $ rustc --edition 2021 --test docs/superpowers/specs/2026-08-27-spec6-port-skeleton.rs -o /tmp/skel && /tmp/skel
-running 12 tests
-test tests::best_effort_abort_failure_still_terminalises ... ok
-test tests::compile_guards_cover_every_variant ... ok
-test tests::empty_commit_kinds_are_not_interchangeable ... ok
+running 16 tests
+test tests::a_breach_stops_the_lane_at_every_apply ... ok
+test tests::a_store_failure_follows_its_disposition ... ok
+test tests::an_unmapped_triple_is_refused_not_advanced ... ok
+test tests::best_effort_abort_always_reaches_the_mandatory_terminalise ... ok
+test tests::every_closed_variant_is_used_by_the_matrix ... ok
 test tests::happy_path_consumes_the_capability_and_the_cas_tuple ... ok
-test tests::incoherent_receipt_refuses_before_any_wire_call ... ok
-test tests::intake_noop_resolves_against_the_ledger ... ok
-test tests::matrix_rejects_a_spec_illegal_pair ... ok
-test tests::p7r_refusal_terminalises_inbox_and_the_outcome_is_matrix_legal ... ok
+test tests::incoherent_authorization_refuses_before_any_wire_call ... ok
+test tests::matrix_is_exactly_the_spec_table ... ok
+test tests::p7r_wire_refusal_owes_exactly_the_inbox_terminalise ... ok
+test tests::p8_authority_mismatch_terminalises_in_lane ... ok
+test tests::pre_marker_refusal_runs_the_mandatory_terminalise ... ok
+test tests::pre_marker_replay_kinds_are_not_refusals ... ok
 test tests::production_shaped_future_is_send ... ok
-test tests::recompute_is_pre_marker_only ... ok
-test tests::stage_outcomes_that_require_a_second_commit ... ok
-test tests::wrong_fn_lease_is_a_typed_refusal_with_zero_writes ... ok
-test result: ok. 12 passed; 0 failed
+test tests::store_err_disposition_is_exactly_the_spec_table ... ok
+test tests::the_same_plan_differs_by_phase ... ok
+test tests::wrong_fn_lease_is_a_typed_refusal_with_zero_writes_in_both_lanes ... ok
+test result: ok. 16 passed; 0 failed
 ```
 
 ```rust
@@ -441,14 +505,15 @@ Appendix A rows 1-5 are reclassified accordingly (banner at A.1); they stay in t
 because the harness still has to reproduce them, but they are the *shell's* obligations.
 
 **The lease rule (this is what removes the deadlock).** The coordinator **NEVER acquires the FN
-gate**; it takes an engine-side **`FnLeaseProof<'a, 'g>`** — a branded proof that **borrows an
-`AdapterLeaseToken<'g>`, which itself borrows the adapter's live guard** (round-10 fix: rev-9's
+gate**; it takes an engine-side **`FnLeaseProof<'a, 'g, G>`** — a branded proof that **borrows an
+`AdapterLeaseToken<'g, G>`, which itself borrows the adapter's live guard of type `G`** (round-10 fix: rev-9's
 token stored only a `FiscalNumber`, so `mint(fn); drop(guard); run(&token)` type-checked and the
 "cannot outlive the guard scope" claim was FALSE — it is now enforced by the borrow). Two
 properties the raw guard did not have:
 the engine **never names a tokio type** (purity rule intact), and a guard taken for FN-B cannot
 be passed for FN-A — the executor asserts `lease.fiscal_number() == cmd.fiscal_number` and the
-skeleton's `wrong_fn_lease_is_rejected` test demonstrates the catch. The adapter side keeps
+skeleton's `wrong_fn_lease_is_a_typed_refusal_with_zero_writes_in_both_lanes` test demonstrates
+the catch. The adapter side keeps
 today's shape (`inline::run(… _fn_gate: &OwnedMutexGuard …)`, `inline.rs:643`). Both live
 callers already hold the lease —
 the ingress binding (`inline_binding.rs:116`) and **auto-Z (`app.rs:915`, which then calls
@@ -486,19 +551,19 @@ post-marker refusal `:1932-1941`; Z `z_builder.rs:98` + `inline.rs:1831-1841`; t
 
 | # | phase | durable IN | port · tx | durable OUT | crash-resume | conflict class |
 |---|-------|-----------|-----------|-------------|--------------|----------------|
-| P1 | intake+acquire | inbox `NEW` (or replay) | Store · **tx A** (ONE envelope: lease CAS + guard matrix + mint) | `Proceed` / `Resumed` / `Noop` / `Rejected` | B1 reaper; boot | pre-side-effect |
-| P1′ | snapshot-reload reject | inbox `NEW`, stale snapshot | Store · **own tx** (`stage_acquire.rs:145`) | inbox `REJECTED` + forensic payload | reaper | pre-side-effect |
-| P2 | sign-pin | doc `PREPARED` | Store · **tx B** (`:273`) | signing pin | boot resumes `PREPARED` | pre-side-effect |
+| P1 | intake+acquire | inbox `NEW` (or replay) | Store · **tx A** (ONE envelope: lease CAS + guard matrix + mint) | `Proceed` / `Resumed` / `Noop` / `Rejected` | B1 reaper; boot | none in CS-4 — the guard decides in-tx (§5.4) |
+| P1′ | snapshot-reload reject | inbox `NEW`, stale snapshot | Store · **own tx** (`stage_acquire.rs:145`) | inbox `REJECTED` + forensic payload | reaper | none in CS-4 (§5.4) |
+| P2 | sign-pin | doc `PREPARED` | Store · **tx B** (`:273`) | signing pin | boot resumes `PREPARED` | none in CS-4 — a pin refusal is an `EmptyCommit` kind |
 | P3 | build+crypto | (reads pin) | Sign · **no tx** | none; **q5u defect detected here** (`:510`) | nothing durable | n/a |
-| P3-abort-a | doc `PREPARED` | Store · **best-effort tx** | doc `ABORTED` | idempotent re-run | post-sign (terminal) |
-| P3-abort-b | inbox `PROCESSING` | Store · **mandatory tx** — `TerminaliseInbox(Processing)` (`:375` via `:865`) with the doc-abort fallback inside | inbox `REJECTED` + audit | reaper re-drives (`:477` fail-loud) | post-sign (terminal) |
+| P3-abort-a | defect abort (doc) | doc `PREPARED` | Store · **best-effort tx** | doc `ABORTED` | idempotent re-run | post-sign (terminal) |
+| P3-abort-b | defect abort (inbox) | inbox `PROCESSING` | Store · **mandatory tx** — `TerminaliseInbox(Processing)` (`:375` via `:865`) with the doc-abort fallback inside | inbox `REJECTED` + audit | reaper re-drives (`:477` fail-loud) | post-sign (terminal) |
 | P4 | sign-persist | doc `PREPARED` + pin + artifacts | Store · **tx C** (`:545`) | doc `SIGNED` | boot resumes `SIGNED` | post-sign — NEVER re-mint |
 | P5 | offline fork | doc `SIGNED`, offline lane | Store · tx | `OFFLINE_LOCAL_ACK` | boot/drain | post-sign |
-| P6 | send-intent | doc **`SIGNED` or `OFFLINE_LOCAL_ACK` ONLY** (`:1620-1631`; **ER re-authorization BANNED**) | Store · **tx D** = `apply(SendIntent{facts})` → `SendIntentCommitted(receipt)` | doc `SENDING` + `CALL_STARTED` | boot: `resume_crashed_reservation` → `SubmittedUnknown` + STOP; ZERO re-send | **pre-marker until tx D commits, post-CALL_STARTED from the receipt onward** (§5.4) |
+| P6 | send-intent | doc **`SIGNED` or `OFFLINE_LOCAL_ACK` ONLY** (`:1620-1631`; **ER re-authorization BANNED**) | Store · **tx D** = `apply(SendIntent{facts})` → `SendIntentCommitted(receipt)` | doc `SENDING` + `CALL_STARTED` | boot: `resume_crashed_reservation` → `SubmittedUnknown` + STOP; ZERO re-send | pre-marker: typed `EmptyCommit` kinds only, no retry; **post-CALL_STARTED from the receipt onward** (§5.4) |
 | P7 | wire | `CALL_STARTED` | RawDps · **no tx** — `submit_authorized` (§6.1) | sealed `AttemptObservationFacts` | P6's resume | post-CALL_STARTED |
-| **P7-R** | **post-marker submit refusal** (engine echo mismatch — unreachable by construction; or the adapter's live-binding `PortRefusal` — reachable if the port was reconfigured) | **no wire; ONE tx** | **Reservation and node untouched** — the reservation rests `CALL_STARTED`, the fence stays up (no new issuance), the doc rests `SENDING`; **the INBOX IS terminalised**: `stage_send`'s `Err` is caught at `inline.rs:909-914` → `RefusalTerminalise{event=INLINE_SEND_ERROR}` (the `inline.rs:389` envelope: `PROCESSING→REJECTED` + audit; the doc is NOT aborted — the `WHERE` at `:410` excludes `SENDING`). Net durable shape = a `SENDING` doc beside a `REJECTED` inbox — the documented intentional audited divergence (INV-8) | the reservation is resolved LATER by boot: `reservation_boot_pass` → `normalize_one` → `resume_crashed_reservation` + trace completion + recovery audit (`reservation_boot_pass.rs:121`), writing `NoResponse/CrashedBeforeObservation` + `SubmittedUnknown` + `PENDING_APPLY` + STOP | post-CALL_STARTED — **never reauthorize, never re-wire**; the inbox terminalise is the ONLY in-process write |
-| P8 | record | `CALL_STARTED` + sealed facts | Store · **tx E** = `apply(Record{..})` | `OUTCOME_OBSERVED + PENDING_APPLY` + trace completion + audit (+ node effect) | boot pass | stale-generation → benign drop |
-| P9 | apply | `PENDING_APPLY` | Store · **tx F** (`apply_recorded_outcome` `:1992`) | released (`SENT`+sfn+seed) or `HeldNotAutoRelease` | boot pass | stale → drop; breach → STOP/RMR |
+| **P7-R** | **post-marker submit refusal** (an incoherent receipt at the §6.1 coherence gate; or the adapter's live-binding `PortRefusal` — reachable if the port was reconfigured) | `CALL_STARTED`, doc `SENDING` | **no wire; ONE tx** | **Reservation and node untouched** — the reservation rests `CALL_STARTED`, the fence stays up (no new issuance), the doc rests `SENDING`; **the INBOX IS terminalised**: `stage_send`'s `Err` is caught at `inline.rs:909-914` → `RefusalTerminalise{event=INLINE_SEND_ERROR}` (the `inline.rs:389` envelope: `PROCESSING→REJECTED` + audit; the doc is NOT aborted — the `WHERE` at `:410` excludes `SENDING`). Net durable shape = a `SENDING` doc beside a `REJECTED` inbox — the documented intentional audited divergence (INV-8) | the reservation is resolved LATER by boot: `reservation_boot_pass` → `normalize_one` → `resume_crashed_reservation` + trace completion + recovery audit (`reservation_boot_pass.rs:121`), writing `NoResponse/CrashedBeforeObservation` + `SubmittedUnknown` + `PENDING_APPLY` + STOP | post-CALL_STARTED — **never reauthorize, never re-wire**; the inbox terminalise is the ONLY in-process write |
+| P8 | record | `CALL_STARTED` + sealed facts | Store · **tx E** = `apply(Record{..})` | `OUTCOME_OBSERVED + PENDING_APPLY` + trace completion + audit (+ node effect) | boot pass | authority miss = HARD error → `INLINE_SEND_ERROR` terminalise (§5.1.3) |
+| P9 | apply | `PENDING_APPLY` | Store · **tx F** (`apply_recorded_outcome` `:1992`) | released (`SENT`+sfn+seed) or `HeldNotAutoRelease` | boot pass | stale → no-op, the command continues on the record-time decision; hold → `202`; breach → STOP/RMR |
 | P10a | online confirm | doc `SENT` | RawDps · **no tx** (`probe`) | none | convergence | post-CALL_STARTED (read-only) |
 | P10b | KVT advance | `SENT` only — `kvt2_advance.rs:294` (Envelope 1a). Envelope 1b (`:384`) is **unreachable from fiscalize** (`inline.rs:1029` passes `DocState::Sent` literally) and is reserved in A.5 | Store · tx | `KVT1` **and** `KVT2` in ONE envelope (`:306` CAS stamps `first_kvt1_at`, `:319` CAS, `:333` holds reset, `:335` audit) | convergence/drain/boot | post-sign |
 | P10c | finalize | `KVT2` | Store · tx | `ACK` | same owners | post-sign |
@@ -622,6 +687,9 @@ pub enum TransitionPlanV1 {
     ApplyAcceptedOnlineIssuance(ApplyAcceptedPlan),  // apply_orchestration.rs:215
     ApplyRejectedPreSent(ApplyRejectedPlan),         // :215
     ApplyErrorRetryable(ApplyErrPlan),               // :215  (-13/-14 FnConfigError)
+    ApplyHeldTransient(ApplyHeldPlan),               // :215  hold leaf → `Held`; writes NOTHING
+                                                     // (delivery_reservation.rs:1002 — the tx
+                                                     // rolls back; STOP rode in `Record`)
     // ── kvt / finalize ──────────────────────────────────────────────────────
     KvtAdvanceFromSent(KvtAdvancePlan),              // kvt2_advance.rs:294 (Envelope 1a)
     FinalizeAck(FinalizePlan),                       // stage_finalize.rs:249; also ×N in the
@@ -634,7 +702,7 @@ pub enum TransitionPlanV1 {
     Audit(AuditPlan),                                // inline.rs:831 · inline.rs:1858 ·
                                                      // dispatch.rs:226 · apply_orchestration.rs:171 ·
                                                      // backlog_drain.rs:2493
-}                                                    // 24 variants.
+}                                                    // 25 variants.
 
 // Payload types: declared ONCE, in §5.1.2 — not restated here (round-10 fix: the two copies
 // had already drifted, e.g. one `AcquireProceedPlan` carried `snapshot` and the other did not).
@@ -671,7 +739,7 @@ auto-Z prelude invokes it through `StorePort::apply` like every other doc-state 
 one plan, two callers.
 
 **Reserved — present in the code but NOT reachable from fiscalize** (add only with a live
-producer, and only under these names): `ApplyNotSubmitted` (`stage_send.rs:826` states it
+producer, and only under these names): `ApplyNotSubmitted` (`stage_send.rs:829-830` states it
 outright: "a `NotSubmitted` certainty (a pre-wire refusal) **never reaches record**"),
 `KvtAdvanceFromKvt1` (`inline.rs:1029` passes `DocState::Sent` literally), `MacRecoveryClaim` /
 `MacRecoveryPersist` (dead module, §1.3), `NotAcceptedOfflineRewind` and
@@ -685,8 +753,9 @@ load-bearing one: `delivery_reservation_no_replace`
 (`035_delivery_reservation_call_once_and_fence.sql:63`) aborts the send-intent INSERT when **any**
 doc on the same FN holds an active reservation — **"a held PENDING_APPLY on doc A wedges doc B" is
 enforced in SQL, not in Rust**. The reducer's `fence` view field mirrors it for admission, but the
-DDL is the authority; the coordinator therefore treats `Conflict`/`InvariantBreach` as
-**first-class**, never as "the reducer should have known".
+DDL is the authority: when the trigger fires, the envelope fails as a **`StoreError`** and
+§5.1.1a applies (`INLINE_SEND_ERROR` terminalise, as today) — never "the reducer should have
+known". (Rev 13 said this made `Conflict` first-class; the live path has no typed conflict here.)
 
 ### 5.1.1 `ApplyOutcome` and the fact types — the ONE declaration
 
@@ -719,18 +788,21 @@ pub enum AppliedFacts {
     BeginMinted { request: RequestId },        // F-begin, inline.rs:1700
     AbortedOnDefect { document: DocumentId },  // P3-abort doc-only commit
     OfflineRefusalCommitted { reason: DenyReason }, // P5 refusal/abort stage commit
-    Terminalised { event: AuditEvent },
+    Terminalised { event: AuditEvent,
+                   aborted: Option<AbortedDoc> },  // what the envelope's dangling-doc sweep DID
+                                                   // (inline.rs:408-454) — reported, not planned
     Escalated  { to: ShiftState },
     AuditWritten { site: AuditSite },
 }
 pub struct HeldFacts { pub reservation_id: ReservationId, pub routing: HydratedRetryClass,
                        pub node_mode_after: NodeMode }
+pub struct AbortedDoc { pub document: DocumentId, pub shift_class: bool }
 pub enum WhichPrecondition { DocState, ShiftRow, ReservationGeneration, ReservationPointer,
                              SessionState, CodePoolFloor, CashFloor, InboxLease }
 pub struct BreachFacts { pub which: &'static str, pub detail: BoundedText }
 
-/// Closed set — one arm per LIVE empty-commit branch in Appendix A.2. **Twenty** arms
-/// (fourteen + the six sign-pin refusals added by self-adversarial finding #11).
+/// Closed set — one arm per LIVE empty-commit branch in Appendix A.2. **Twenty** arms, all
+/// declared here (rev 13's block listed fourteen and left the six sign-pin kinds to a matrix row).
 pub enum EmptyCommitKind {
     AcquireNoop,                    // stage_acquire.rs:215 lease miss (:224)
     AcquireSnapshotRejectLoserNoop, // stage_acquire.rs:191 — the LOSER arm returns Noop
@@ -739,13 +811,20 @@ pub enum EmptyCommitKind {
     SignPersistCasNotApplied,       // stage_sign.rs:556-570 — CAS != Applied ⇒ Ok(outcome)
     SignAbortTransitionNoop,        // stage_sign.rs:833-852 — the q5u abort's own tx: a
                                     //   PREPARED→ABORTED transition that is not `Applied`
-                                    //   commits EMPTY (round-11: this live branch had no arm)
+    // The six live `PinResult` refusals — each commits EMPTY, then the stage returns `Err`:
+    SignPinRowMissing,              // stage_sign.rs:278
+    SignPinStateConflict,           // :282
+    SignPinD5GateBlocked,           // :305  (503 WRITE_GATE_SIBLING_PENDING; the rest are 500)
+    SignPinSnapshotIdMismatch,      // :321
+    SignPinNodeStateMissing,        // :346
+    SignPinLost,                    // :389
     SendDocumentMissing,            // stage_send.rs:1603/:1793
     SendStateConflict,              // :1629/:1789 (incl. the ER-allowlist refusal, R6-12)
     SendOfflineDocRoutedOnline,     // :1659 — ALSO the :1654 mode-race gate's only outcome
     SendSignedArtifactMissing,      // :1700
     SendEnvelopeBuildFailed,        // :1725/:1730/:1744/:1754
-    ApplyStaleGeneration,           // apply_orchestration.rs:215, applied=false (benign drop)
+    ApplyStaleGeneration,           // apply_orchestration.rs:215, applied=false — a no-op the
+                                    //   consumer never inspects (stage_send.rs:1992-1993)
     FinalizeAlreadyAcked,           // stage_finalize.rs:253
     FinalizeStateConflict,          // stage_finalize.rs:253
     FinalizeDocumentMissing,        // stage_finalize.rs:253
@@ -757,27 +836,52 @@ have made the matrix disagree with the code.
 
 ### 5.1.1a `StoreErrDisposition` — what a store `Err` does to the NEXT commit
 
-A `StoreError` is **not** an `ApplyOutcome`, so §5.1.3's matrix cannot say what happens to a
-mandatory follow-up when the *previous* plan's transaction failed outright. That is this
-function's job (round-11 blocker 4):
+A `StoreError` is **not** an `ApplyOutcome`, so §5.1.3's matrix cannot say what the command owes
+when a plan's transaction failed outright. This function does. Like the matrix it is keyed on
+the **phase** (rev 14): the same plan fails into different live arms in different phases.
 
 ```rust
 pub enum StoreErrDisposition {
-    /// Logged, and the command CONTINUES to its mandatory next commit.
+    /// Logged; the command CONTINUES as if the commit had succeeded (best-effort sites).
     SwallowAndContinue,
-    /// The command aborts fail-loud — a lost fiscal write is never silently continued past.
-    FailLoud,
+    /// The inbox is still `NEW` ⇒ `PreAcquireTerminalise` (which can itself answer `NotNew`).
+    ThenPreAcquireTerminalise,
+    /// The inbox is `PROCESSING` and ours ⇒ the mandatory `RefusalTerminalise`.
+    ThenRefusalTerminalise,
+    /// Post-issuance: never a blind terminalise — `ResolveReplay` (§5.1.3).
+    ThenResolveReplay,
+    /// No compensating commit exists — the error reaches the caller as it is.
+    Propagate,
 }
-pub fn store_err_disposition(plan: PlanKind) -> StoreErrDisposition;   // exhaustive over PlanKind
+pub fn store_err_disposition(phase: Phase, plan: PlanKind) -> StoreErrDisposition; // exhaustive
 ```
 
-- `SignDefectAbort` ⇒ **`SwallowAndContinue`**: the live abort's whole `Result` is matched only
-  for logging (`stage_sign.rs:537`, handling at `:855-879`) and the ORIGINAL sign error proceeds
-  to the mandatory `RefusalTerminalise` regardless. Pinned by
-  `best_effort_abort_failure_still_terminalises`.
-- Everything else ⇒ `FailLoud`. For `Audit` the disposition is per SITE and travels in
-  `AuditPlan.swallow_errors` (A.4 rows 1-5 swallow; `dispatch.rs:226` and
-  `backlog_drain.rs:2493` PROPAGATE), so the plan-level default is the conservative one.
+| plan(s) | disposition | live arm (event) |
+|---|---|---|
+| `SignDefectAbort` | `SwallowAndContinue` | `stage_sign.rs:537` — the abort's whole `Result` is matched only for logging (`:855-879`); the ORIGINAL sign error continues to `INLINE_SIGN_FAIL` |
+| `AcquireProceed` · `AcquireResume` · `AcquireReject` · `AcquireSnapshotReloadReject` | `ThenPreAcquireTerminalise` | `inline.rs:803-821` — the stage envelope rolled back, the inbox is still `NEW`: `terminalise_inbox_pre_acquire("INLINE_ACQUIRE_ERROR")`; `NotNew` ⇒ `ResolveAgainstLedger` |
+| `SignPinFresh` · `SignPinReentry` · `SignPersist` | `ThenRefusalTerminalise` | `inline.rs:861-867` — `INLINE_SIGN_FAIL` |
+| `OfflineAckCommit` · `OfflineAckUnstampedAbort` · `OfflineAckRefused` | `ThenRefusalTerminalise` | `inline.rs:870-880` — `INLINE_DISPATCH_ERROR`: the offline ack runs inside `dispatch_post_sign` (`INLINE_OFFLINE_REFUSED` is the TYPED refusal, not this) |
+| `SendIntent` · `SendIntentSignerRefusedAudit` · `Record` · all four `Apply*` | `ThenRefusalTerminalise` | `inline.rs:909-915` — `INLINE_SEND_ERROR`. `ApplyError::HeldNotAutoRelease` is NOT a store failure: `stage_send.rs:1997-1998` swallows exactly that error, and it is the `Held` outcome |
+| `EscalateShiftToManualRecon` | `ThenRefusalTerminalise` | `inline.rs:362-372` swallows the `Err` into the drift CODE; the `INLINE_Z_SHIFT_REJECT` terminalise (`:944`) still runs |
+| `KvtAdvanceFromSent` · `FinalizeAck` @ P10c | `ThenResolveReplay` | `inline.rs:1113-1143` — the receipt is ISSUED: resolve against the ledger, terminalise (`INLINE_RESOLVE_TERMINAL`) only on a terminal verdict |
+| `FinalizeAck` @ **PZ-1a** | `ThenPreAcquireTerminalise` | `inline.rs:1880-1896` — quiescence runs pre-acquire: `INLINE_Z_QUIESCENCE_ERROR` |
+| `InboxSyntheticBeginInsert` | `Propagate` | `inline.rs:1700-1702` — `?`; the PARENT's inbox row is still `NEW` and stays `NEW` |
+| `PreAcquireTerminalise` · `RefusalTerminalise` | `Propagate` | nothing follows a failed terminalise (`inline.rs:469-483`: "inbox row NOT terminalised", `INBOX_TERMINALISE_FAILED` replaces the original error) |
+| `Audit` | `ThenRefusalTerminalise` (plan-level default) | the PROPAGATING sites: `dispatch.rs:226` → `inline.rs:877`, `backlog_drain.rs:2493` → `:944`. The swallowing sites (A.4 rows 1-5) carry `AuditPlan.swallow_errors = true`, which the executor checks first |
+
+Rev 13 had three values and was wrong for three plans: it sent a KVT failure, a finalize failure
+and an F-begin insert failure to a "mandatory terminalise". The `inline.rs:1124` it cited is the
+CONDITIONAL terminalise of the resolve arm; following rev 13 would have marked an ISSUED
+receipt's inbox `REJECTED` on a transient database error.
+
+One live arm has no row on purpose: `ConfirmError::ChainSeedMismatch` (`inline.rs:1058-1091`)
+escalates the FN to RMR with NO inbox terminalise, and is **dormant** — its producer was removed
+(the code says so at `:1072-1076`). It gets a disposition when it gets a producer.
+
+Pinned by `store_err_disposition_is_exactly_the_spec_table` (double entry) and, for the two lanes
+the skeleton implements, by `a_store_failure_follows_its_disposition` and
+`best_effort_abort_always_reaches_the_mandatory_terminalise`.
 
 ### 5.1.2 Payload types — one normative declaration
 
@@ -817,75 +921,116 @@ pub struct ApplyAcceptedPlan      { pub reservation: ReservationFacts,
                                     pub closing_cash_kop: Option<i64> }
 pub struct ApplyRejectedPlan      { pub reservation: ReservationFacts, pub node_blocked: bool }
 pub struct ApplyErrPlan           { pub reservation: ReservationFacts }
+pub struct ApplyHeldPlan          { pub reservation: ReservationFacts }
 pub struct KvtAdvancePlan         { pub document: DocumentId, pub kvt1_raw: Vec<u8>,
                                     pub attempt_no: i64, pub observation: ConfirmObservation }
 pub struct FinalizePlan           { pub document: DocumentId }
 pub struct TerminalisePlan        { pub request: RequestId, pub event: AuditEvent,
                                     pub code: ErrorCode }
 pub struct RefusalTerminalisePlan { pub request: RequestId, pub event: AuditEvent,
-                                    pub code: ErrorCode, pub abort_dangling: bool }
+                                    pub code: ErrorCode }
+    // Rev 14: NO `abort_dangling`. The live envelope sweeps a dangling `PREPARED`/`SIGNED` doc
+    // of the same request unconditionally, by SQL predicate (`inline.rs:408-411`). A plan field
+    // could only restate what the store will find; an adapter that OBEYED it would change
+    // behaviour. What the sweep did comes back in `AppliedFacts::Terminalised.aborted`.
 pub struct EscalatePlan           { pub fiscal_number: FiscalNumber, pub from: ShiftState,
                                     pub event: AuditEvent }
 pub struct AuditPlan              { pub site: AuditSite, pub entity: AuditEntity,
                                     pub event: AuditEvent, pub severity: Severity,
                                     pub payload: AuditPayload, pub swallow_errors: bool }
 ```
-The compiled skeleton carries the subset it exercises **verbatim from this list**; no type is
-declared twice in this spec (the rev-9 duplicate block is removed).
+The compiled skeleton carries a **reduced stand-in** of the subset it exercises — unit-like
+payloads, `SendIntentFacts` without `expected_doc_state`, a one-field `HeldFacts` — not a
+verbatim copy (rev 13 said "verbatim"; it was not). What the skeleton shares with this list is
+the NAMES and the closed sets (`PlanKind`, `EmptyCommitKind`, `Phase`, the continuations). No type
+is declared twice in this spec.
 
 ### 5.1.3 The `(phase, plan, outcome) → event / continuation` matrix — normative
 
 **The key includes the PHASE** (round-9 fix): the same `(plan, outcome)` pair legitimately has
 different continuations in different phases — `FinalizeAck + FinalizeStateConflict` is structural
 drift at P10c (`inline.rs:1104`) but a **swallowed re-read** inside the Z-quiescence pass
-(`z_builder.rs:136-139` `.map_err` swallows non-`Acked` `Ok` outcomes). A triple absent from this
-matrix is an `InvariantBreach`, never a silent skip; `decide_phase` and the executor both match
-exhaustively over it (R6-11 + R6-17b), and the skeleton's `matrix()` is the executable copy.
+(`z_builder.rs:136-139` ignores every `Ok` outcome). A triple absent from this matrix is an
+`InvariantBreach`, never a silent skip; `decide_phase` and the executor both match exhaustively
+over it (R6-11 + R6-17b). The skeleton's `matrix()` is the executable copy and its test
+`matrix_is_exactly_the_spec_table` holds a third: **62 cells**, compared over all 17 × 25 × 25
+triples.
+
+**How every row was derived (rev 14).** From the arm that CONSUMES the stage's result in
+`inline.rs` / `inline_map.rs`, not from the stage. Rev 13 read the stages; ten rows were wrong or
+incomplete while every one of their citations was correct.
+
+**The closed continuation set** (nine):
+
+| continuation | meaning — and what it writes |
+|---|---|
+| `Advance` | the next phase |
+| `TerminalSuccess` | the command returns success; no further commit |
+| `TerminalRefusal` | the command returns the mapped error; no further commit **in the matrix** (a `RefusalTerminalise` that aborted a SHIFT-CLASS doc is followed by one best-effort escalation — see the `refusal` rows) |
+| `ThenRefusalTerminalise` | a SECOND, mandatory commit follows: `apply(RefusalTerminalise)` with the event the row names. Its own crash boundary (A.3). The lane RUNS it — it is never handed back as a to-do |
+| `AnswerInProgress` | success-shaped **`202 IN_PROGRESS`** and **no inbox write**: the row stays `PROCESSING`; boot, convergence or the operator own the rest (`inline.rs:955-978`). `document_state` is re-read from the ledger and defaults to `SENDING` |
+| `ResolveAgainstLedger` | the command does NOT hold this inbox row (`Noop` / `NotNew`): read the ledger and answer from it — success, in-flight `202`, refusal, or `Internal`/500 when the ledger is empty (`inline.rs:213-224`). **No write**; the foreign lease is never touched |
+| `ResolveReplay` | the same ledger read by a command that DOES hold the lease (`inline.rs:979-1016`, `:1113-1143`): `Ok` ⇒ that outcome, no write; a **terminal verdict** (`DpsRejected` / `SHIFT_MANUAL_RECON`, `:237-243`) ⇒ `RefusalTerminalise{INLINE_RESOLVE_TERMINAL}`; **unknown truth ⇒ no write**, the lease is left `PROCESSING` on purpose ("never a false REJECTED") |
+| `StructuralDrift` | P10c only: `RefusalTerminalise{INLINE_ADVANCE_DRIFT}` over an ISSUED doc — the intentional audited divergence (`inline.rs:1092-1112`) |
+| `SwallowedRetryRead` | PZ-1a only: the outcome is ignored and the pass re-reads |
 
 | phase | plan | outcome | event | continuation |
 |---|---|---|---|---|
-| P0/P1 | `AcquireProceed` | `Applied(Acquired)` | `Acquired{doc,lnd}` | → P2 |
-| P0/P1 | `AcquireProceed` \| `AcquireResume` | `EmptyCommit(AcquireNoop)` | `IntakeNoop` | **`ResolveAgainstLedger`** — the live arm writes the best-effort `INLINE_NOOP_UNEXPECTED` audit (`inline.rs:831`) and then `resolve_against_ledger` (`:850`): terminal/in-flight ⇒ that outcome, empty ⇒ `Internal`/500. It is neither progress nor a refusal (round-11 fix) |
+| P0/P1 | `AcquireProceed` | `Applied(Acquired)` | `Acquired{doc,lnd}` | → P2 (`inline.rs:823-824`) |
+| P0/P1 | `AcquireProceed` \| `AcquireResume` | `EmptyCommit(AcquireNoop)` | `IntakeNoop` | **`ResolveAgainstLedger`** — the arm first writes the best-effort Critical `INLINE_NOOP_UNEXPECTED` audit (`inline.rs:831`; an `Audit` plan with `swallow_errors`), then resolves (`:850`). Neither progress nor a refusal |
 | P0/P1 | `AcquireResume` | `Applied(Resumed)` | `Resumed{doc}` | → P2 (no lnd, no mint) |
-| P0/P1 | `AcquireReject` | `Applied(Terminalised)` | `RefusedInTx{reason}` | terminal: mapped client error |
-| P1′ | `AcquireSnapshotReloadReject` | `Applied(Terminalised)` | `RefusedPreLease` | terminal (winner arm, `:179`) |
-| P1′ | `AcquireSnapshotReloadReject` | `EmptyCommit(AcquireSnapshotRejectLoserNoop)` | `IntakeNoop` | **`ResolveAgainstLedger`** — the loser arm (`:191`) returns the same `WorkerProcessResult::Noop`, no audit (herd guard) |
-| F-begin | `InboxSyntheticBeginInsert` | `Applied(Terminalised)`\* | `BeginMinted` | → nested BEGIN ladder (\*`AppliedFacts` here names the minted request) |
-| F-begin | `InboxSyntheticBeginInsert` | `Conflict` | `BeginReplayPending` | fail-closed `503 OFFLINE_SESSION_BEGIN_PENDING` (`inline.rs:1707-1714`) |
+| P0/P1 | `AcquireReject` | `Applied(Terminalised)` | `RefusedInTx{reason}` | **`TerminalRefusal`** — self-contained: inbox `REJECTED` + audit ride in the stage's own tx; `inline.rs:852-856` maps only, no second commit |
+| P1′ | `AcquireSnapshotReloadReject` | `Applied(Terminalised)` | `RefusedPreLease` | **`TerminalRefusal`** (winner arm, `stage_acquire.rs:179`) |
+| P1′ | `AcquireSnapshotReloadReject` | `EmptyCommit(AcquireSnapshotRejectLoserNoop)` | `IntakeNoop` | **`ResolveAgainstLedger`** — the STAGE writes no audit for the loser (herd guard, `:191`), but the consumer's `Noop` arm audits EVERY `Noop`, the loser included (`inline.rs:825-850`): one `INLINE_NOOP_UNEXPECTED` per losing worker. Rev 13's "no audit" was true of the stage and false of the command |
+| F-begin | `InboxSyntheticBeginInsert` | `Applied(BeginMinted)` | `BeginMinted` | → nested BEGIN ladder. Any nested result other than `OFFLINE_LOCAL_ACK` ⇒ the same 503 as the next row (`inline.rs:1754-1760`) |
+| F-begin | `InboxSyntheticBeginInsert` | `Conflict` | `BeginReplayPending` | **`TerminalRefusal`** — fail-closed `503 OFFLINE_SESSION_BEGIN_PENDING` (`inline.rs:1705-1715`); no write, and the PARENT's inbox row stays `NEW` |
 | P2 | `SignPinFresh` / `SignPinReentry` | `Applied(Pinned)` | `Pinned{…}` | → P3 |
-| P2 | `SignPinFresh` / `SignPinReentry` | `EmptyCommit(SignPinRowMissing \| SignPinStateConflict \| SignPinD5GateBlocked \| SignPinSnapshotIdMismatch \| SignPinNodeStateMissing \| SignPinLost)` | `PinRefused{kind}` | **`ThenRefusalTerminalise`** — finding #11: six live `PinResult` refusals (`stage_sign.rs:278/:282/:305/:321/:346/:389`), each an empty commit followed by the mandatory terminalise. Without these arms every routine P2 refusal classified as `InvariantBreach` ⇒ node STOP |
-| P4 | `SignPersist` | `Applied(Signed)` | `Signed` | → P5/P6 by lane |
-| P4 | `SignPersist` | `EmptyCommit(SignPersistCasNotApplied)` | `SignPersistConflict` | **`ThenRefusalTerminalise`** — the tx commits EMPTY, then the stage returns `Err` (`stage_sign.rs:593-596`) and `inline.rs:861-866` runs a MANDATORY second commit (`INLINE_SIGN_FAIL`) that **ABORTS** the dangling `PREPARED` doc. Two commit boundaries, not one terminal |
-| P3-abort | `SignDefectAbort` | `Applied` \| `EmptyCommit(SignAbortTransitionNoop)` | `AbortedOnDefect` | **`ThenRefusalTerminalise`** — this first commit is BEST-EFFORT (`stage_sign.rs:537`, its whole `Result` is matched only for logging); the original sign error continues to the mandatory terminalise regardless of the outcome |
-| P5 | `OfflineAckCommit` | `Applied(OfflineAcked)` | `OfflineAcked` | terminal success (offline lane) |
-| P5 | `OfflineAckUnstampedAbort` | `Applied` | `OfflineAbort` | **`ThenRefusalTerminalise`** — `inline.rs:898-904` commits a SEPARATE terminalise afterwards (own crash boundary; Appendix A.3 row 11) |
-| P5 | `OfflineAckRefused` | `Applied` | `OfflineRefused{reason}` | **`ThenRefusalTerminalise`** — same second commit (`inline.rs:903`, `INLINE_OFFLINE_REFUSED`) |
+| P2 | `SignPinFresh` / `SignPinReentry` | `EmptyCommit(SignPinRowMissing \| SignPinStateConflict \| SignPinD5GateBlocked \| SignPinSnapshotIdMismatch \| SignPinNodeStateMissing \| SignPinLost)` | `PinRefused{kind}` | **`ThenRefusalTerminalise`** `INLINE_SIGN_FAIL` — six live `PinResult` refusals (`stage_sign.rs:278/:282/:305/:321/:346/:389`), each an empty commit that reaches `inline.rs:861-867` as `Err(SignError)`. Without these arms every routine P2 refusal would classify as `InvariantBreach` ⇒ node STOP |
+| P4 | `SignPersist` | `Applied(Signed)` | `Signed` | → P5/P6 by lane (`dispatch_post_sign`, §5.1.3a) |
+| P4 | `SignPersist` | `EmptyCommit(SignPersistCasNotApplied)` | `SignPersistConflict` | **`ThenRefusalTerminalise`** `INLINE_SIGN_FAIL` — the tx commits EMPTY, the stage returns `Err` (`stage_sign.rs:593-596`) and `inline.rs:861-867` terminalises: two commit boundaries. The CAS is `PREPARED→SIGNED`, so a miss means the doc is NOT `PREPARED`; the terminalise's sweep aborts it only if it is `SIGNED` (rev 13: "ABORTS the dangling `PREPARED` doc") |
+| P3-abort | `SignDefectAbort` | `Applied` \| `EmptyCommit(SignAbortTransitionNoop)` | `AbortedOnDefect` | **`ThenRefusalTerminalise`** `INLINE_SIGN_FAIL` — the first commit is BEST-EFFORT (`stage_sign.rs:537`); the original sign error continues to the mandatory terminalise whatever the outcome — including a store `Err` (§5.1.1a). The client sees `500 SIGN_INTERNAL` |
+| P5 | `OfflineAckCommit` | `Applied(OfflineAcked)` | `OfflineAcked` | **`TerminalSuccess`** — `200`, doc `OFFLINE_LOCAL_ACK`. The inbox row is NOT written in-command: `mark_done_tx` has two callers (`stage_finalize.rs:307`, `inbox_reaper.rs:205`) and neither is on this lane, so the row rests `PROCESSING` for the reaper |
+| P5 | `OfflineAckUnstampedAbort` | `Applied` | `OfflineAbort` | **`ThenRefusalTerminalise`** `INLINE_OFFLINE_REFUSED` (`inline.rs:898-905`; A.3 row 11). The stage already moved the doc to `ABORTED` |
+| P5 | `OfflineAckRefused` | `Applied` | `OfflineRefused{reason}` | **`ThenRefusalTerminalise`** `INLINE_OFFLINE_REFUSED` — the stage committed only its `OFFLINE_ACK_REFUSED` audit; the doc is still `SIGNED`, so the terminalise's sweep aborts it |
 | **P6 pre-commit** | `SendIntent` | `SendIntentCommitted(receipt)` | `Authorized{receipt}` | → coherence gate → P7 |
-| **P6 pre-commit** | `SendIntent` | `EmptyCommit(SendStateConflict)` | `SendRefused{StateConflict}` | terminal — **the ER case (R6-12): no reservation, no wire** |
-| **P6 pre-commit** | `SendIntent` | `EmptyCommit(SendDocumentMissing \| SendOfflineDocRoutedOnline \| SendSignedArtifactMissing \| SendEnvelopeBuildFailed)` | `SendRefused{kind}` | terminal refusal + `RefusalTerminalise` |
-| **P6 pre-commit** | `SendIntent` | `Conflict` | `ConcurrentStateChange` | **recompute ONCE** (§5.4 pre-side-effect) — legal ONLY here, because nothing durable has been written yet |
-| P6 | `SendIntentSignerRefusedAudit` | `Applied(AuditWritten)` | `SignerRefused` | → `RefusalTerminalise` (`inline.rs:942/944`) |
-| **after `SendIntentCommitted`** | *(any)* | `Conflict` | `PostMarkerConflict` | **`PostMarkerResolutionOwned`** — never a retry (post-CALL_STARTED, §5.4) and **not an `InvariantBreach`**: ownership of the resolution passes to P8/P9, boot recovery or the operator (round-11 fix; mapping it to "unmapped" wrongly made it a breach) |
-| **after `SendIntentCommitted`** | *(coherence gate)* | receipt ↔ facts ↔ envelope mismatch | `SubmitRefused(sealed)` | **the marker is DURABLE ⇒ the command OWES the inbox terminalise**, exactly like a wire refusal: one `apply(RefusalTerminalise)` via `into_inbox_terminalise()`, zero wire calls. Round-11 fix: the rev-10 flow returned early and silently skipped this second commit |
-| P7-R | `RefusalTerminalise` | `Applied(Terminalised)` | `WireRefusedTerminalised` | terminal: mapped error; reservation stays `CALL_STARTED` for boot (§3.4) |
-| P8 | `Record` | `Applied(Recorded)` | `Recorded{axes}` | → P9 |
-| P8 | `Record` | `Conflict` | `AuthorityMismatch` | **`ThenRefusalTerminalise`** — self-adversarial finding #8: the full-authority CAS miss is `RecordError::AuthorityMismatch`, documented as **a HARD error** (`delivery_reservation.rs:625-629`, `:716-718`) that rolls the envelope back into `inline.rs:911-914`'s `INLINE_SEND_ERROR` terminalise. It is NOT a benign drop |
-| P9 | `ApplyAcceptedOnlineIssuance` | `Applied(AppliedOutcome)` | `AppliedOutcome{facts}` | → P10a |
-| P9 | `ApplyRejectedPreSent` \| `ApplyErrorRetryable` | `Applied(AppliedOutcome)` | `AppliedOutcome{facts}` | **`ThenRefusalTerminalise`** — finding #10: a reject routing runs `escalate_shift_class_reject` and THEN `terminalise_inbox` (`inline.rs:924-953`) |
-| P9 | **`ApplyHeldTransient`** | `Held(facts)` | `HeldForOperator` | terminal-for-now: STOP rests; operator/boot owns. Finding #12: this is the DOMINANT live apply family (every `SubmittedUnknown` leaf ⇒ `HeldNotAutoRelease`, `delivery_reservation.rs:1002`) and had no plan variant at all; `Held` was mapped for two plans that cannot hold |
-| P9 | *(any Apply\*)* | `EmptyCommit(ApplyStaleGeneration)` | `StaleApplyDropped` | terminal, benign |
-| P10b | `KvtAdvanceFromSent` | `Applied(KvtReached)` | `Kvt2Reached` | → P10c |
-| P10c | `FinalizeAck` | `Applied(Acked)` | `Acked` | terminal success |
-| P10c | `FinalizeAck` | `EmptyCommit(FinalizeAlreadyAcked)` | `AlreadyAcked` | terminal success (idempotent) |
-| P10c | `FinalizeAck` | `EmptyCommit(FinalizeStateConflict \| FinalizeDocumentMissing)` | `FinalizeDrift` | **structural drift** → `RefusalTerminalise` (`inline.rs:1104`) |
-| **PZ-1a** | `FinalizeAck` | `Applied(Acked)` | `StragglerAcked` | → next straggler |
-| **PZ-1a** | `FinalizeAck` | `EmptyCommit(FinalizeAlreadyAcked \| FinalizeStateConflict \| FinalizeDocumentMissing)` | `StragglerNoop` | **swallowed**, re-read and continue (`z_builder.rs:136-139`) — the phase-key's proof |
-| refusal | `PreAcquireTerminalise` | `Applied(Terminalised)` | `Terminalised` | terminal: mapped error |
-| refusal | `PreAcquireTerminalise` | `EmptyCommit(PreAcquireNotNew)` | `NotNew` | **`ResolveAgainstLedger`** — finding #7: all ten live `NotNew` sites call `resolve_against_ledger`, which can legally answer **200** (`inline.rs:213-224`); calling it a terminal refusal was a lie about a receipt's fate |
-| refusal | `RefusalTerminalise` | `Applied(Terminalised)` | `Terminalised` | terminal: mapped error |
-| escalation | `EscalateShiftToManualRecon` | `Applied(Escalated)` \| `Conflict` | `Escalated` \| `AlreadyEscalated` | continue to the terminalise that follows |
-| any | `Audit` | `Applied(AuditWritten)` | `AuditWritten` | continuation unchanged. **Correction (round-10):** "an audit never gates progress" is FALSE in general — `dispatch.rs:226` and `backlog_drain.rs:2493` **propagate** their error (Appendix A.4). A failed write surfaces as a store `Err`, which is **not an `ApplyOutcome` at all**: the executor maps it to `EngineRefusal::Store` and, for the propagating sites, to the mandatory terminalise. Only the `swallow_errors: true` sites (A.4 rows 1-5) leave the continuation untouched on failure |
-| any | *(any)* | `InvariantBreach` | `Breach{which}` | STOP/RMR; never a retry loop (§5.4) |
+| **P6 pre-commit** | `SendIntent` | `EmptyCommit(SendStateConflict \| SendDocumentMissing)` | `SendReplay{kind}` | **`ResolveReplay`** — audit round 12, B1. `inline_map.rs:438-441` classifies both as `ResolveReplay` ("the send-stage analog of `Noop` — NOT a send failure"). This is also the R6-12 ER case: an `ERROR_RETRYABLE` doc reaching P6 gets no reservation and no wire, and answers `202` from the ledger |
+| **P6 pre-commit** | `SendIntent` | `EmptyCommit(SendOfflineDocRoutedOnline \| SendSignedArtifactMissing \| SendEnvelopeBuildFailed)` | `SendRefused{kind}` | **`ThenRefusalTerminalise`** `INLINE_SEND_ERROR` — these three surface as `Err` from the stage (`stage_send.rs:1900-1907`) ⇒ `inline.rs:909-915` |
+| P6 | `SendIntentSignerRefusedAudit` | `Applied(AuditWritten)` | `SignerRefused` | **`ThenRefusalTerminalise`** `INLINE_SEND_REJECT` (`inline.rs:951`). `inline_map.rs:442-444` routes it through the SAME `Reject` arm as a DPS reject; that arm's shift-class branch (`:940-946`) is not expected for this cause, because the signer guard bypasses `ShiftOpen`/`ShiftClose`/`ZReport` (`stage_send.rs:1678-1681`). The doc is `SIGNED`, so the sweep aborts it |
+| **after `SendIntentCommitted`** | *(coherence gate — not an `ApplyOutcome`)* | receipt ↔ facts ↔ envelope mismatch | `SubmitRefused(sealed)` | **the marker is DURABLE ⇒ the command OWES the inbox terminalise**, exactly like a wire refusal: one `apply(RefusalTerminalise)` via `into_inbox_terminalise()`, zero wire calls (R6-15) |
+| P7-R | `RefusalTerminalise` | `Applied(Terminalised)` | `WireRefusedTerminalised` | **`TerminalRefusal`**: mapped error; the reservation stays `CALL_STARTED` for boot (§3.4) |
+| P8 | `Record` | `Applied(Recorded)` | `Recorded{axes}` | → P9. The node effect (STOP / BLOCKED) rides in THIS tx (`delivery_reservation.rs:755-779`), not in the apply |
+| P8 | `Record` | `Conflict` | `AuthorityMismatch` | **`ThenRefusalTerminalise`** `INLINE_SEND_ERROR` — the full-authority CAS miss is `RecordError::AuthorityMismatch`, a documented HARD error (`delivery_reservation.rs:625-629`, `:716-718`). The record envelope ROLLS BACK (trace completion and audit included); the doc rests `SENDING`, the reservation `CALL_STARTED`. The wire HAS fired: this is a `REJECTED` inbox beside a possibly-issued doc, which boot resolves. Not a benign drop |
+| P9 | `ApplyAcceptedOnlineIssuance` | `Applied(AppliedOutcome)` | `AppliedOutcome{facts}` | → P10a (§5.1.3a) |
+| P9 | `ApplyRejectedPreSent` | `Applied(AppliedOutcome)` | `AppliedOutcome{facts}` | **`ThenRefusalTerminalise`** — a SHIFT-CLASS doc: `EscalateShiftToManualRecon` first, then `INLINE_Z_SHIFT_REJECT` with the manual-recon code (`inline.rs:940-946`); any other doc: `INLINE_SEND_REJECT` (`:951`) |
+| P9 | `ApplyErrorRetryable` | `Applied(AppliedOutcome)` | `AppliedOutcome{facts}` | **`AnswerInProgress`** — audit round 12, B2. `inline_map.rs:432`: `ErrorRetryable ⇒ InProgress`. The doc IS `ERROR_RETRYABLE` (−13/−14); no terminalise, no escalation |
+| P9 | **`ApplyHeldTransient`** | `Held(facts)` | `HeldForOperator` | **`AnswerInProgress`** — the DOMINANT live apply family (every `SubmittedUnknown` leaf ⇒ `HeldNotAutoRelease`, `delivery_reservation.rs:1002`). The apply tx ROLLS BACK and `stage_send.rs:1997-1998` swallows exactly that error; the record-time decision is `Routed{ErrorRetryable}` ⇒ `InProgress`. The doc rests `SENDING`, the reservation `PENDING_APPLY`, the node STOP (written by `Record`) |
+| P9 | *(each of the four `Apply*`)* | `EmptyCommit(ApplyStaleGeneration)` | `StaleApplyNoop` | **the same continuation as that plan's row above** (`Advance` / `ThenRefusalTerminalise` / `AnswerInProgress` / `AnswerInProgress`). The consumer never inspects `applied`: `stage_send.rs:1992-1993` is `Ok(_) => {}` and the returned outcome is built from the RECORD-TIME decision (`:2004-2008`). Rev 13 called this "terminal, benign"; nothing in the live path makes it terminal |
+| P10b | `KvtAdvanceFromSent` | `Applied(KvtReached)` | `Kvt2Reached` | → P10c. One function runs both (`advance_to_ack`); a CAS miss in the KVT envelope is an `Err`, i.e. a store failure (§5.1.1a) |
+| P10c | `FinalizeAck` | `Applied(Acked)` | `Acked` | **`TerminalSuccess`** |
+| P10c | `FinalizeAck` | `EmptyCommit(FinalizeAlreadyAcked)` | `AlreadyAcked` | **`TerminalSuccess`** (idempotent) |
+| P10c | `FinalizeAck` | `EmptyCommit(FinalizeStateConflict \| FinalizeDocumentMissing)` | `FinalizeDrift` | **`StructuralDrift`** — `kvt2_advance.rs:235-255` ⇒ `inline.rs:1092-1112`. The doc is ISSUED and stays `SENT`/`KVT2`; the inbox goes `REJECTED`, the client gets 500 |
+| **PZ-1a** | `FinalizeAck` | `Applied(Acked)` | `StragglerAcked` | → next straggler (the pass stops at the first non-`KVT2` doc, `z_builder.rs:128-139`) |
+| **PZ-1a** | `FinalizeAck` | `EmptyCommit(FinalizeAlreadyAcked \| FinalizeStateConflict \| FinalizeDocumentMissing)` | `StragglerNoop` | **`SwallowedRetryRead`** — every `Ok` outcome is ignored and pass 2 re-reads (`z_builder.rs:136-152`) — the phase-key's proof. An `Err` is NOT swallowed (§5.1.1a) |
+| refusal | `PreAcquireTerminalise` | `Applied(Terminalised)` | `Terminalised` | **`TerminalRefusal`**: mapped error |
+| refusal | `PreAcquireTerminalise` | `EmptyCommit(PreAcquireNotNew)` | `NotNew` | **`ResolveAgainstLedger`** — all nine live `NotNew` sites (`inline.rs:688/710/819/1801/1818/1877/1894/1916/1936`) call `resolve_against_ledger`, which can legally answer **200** |
+| refusal | `RefusalTerminalise` | `Applied(Terminalised)` | `Terminalised` | **`TerminalRefusal`**: mapped error. The envelope also sweeps a dangling `PREPARED`/`SIGNED` doc of the request to `ABORTED` (+ `INLINE_REFUSED_DOC_ABORTED`), reported in `Terminalised.aborted`. **If that doc was SHIFT-CLASS, a third, best-effort commit follows outside the envelope**: `EscalateShiftToManualRecon` for an orphaned pending-drain shift (`inline.rs:488-490` → `:506-552`; its `Err` is swallowed, A.4 item 7). The matrix cannot key on facts, so this tail is stated here and bounded in A.3 |
+| escalation | `EscalateShiftToManualRecon` | `Applied(Escalated)` | `Escalated` | **`ThenRefusalTerminalise`** — continue to the terminalise that follows. There is no `Conflict` row: "already RMR" is a pre-read short-circuit that issues NO plan (`backlog_drain.rs:2467-2470`); a non-escalatable shift is the `Audit{EscalateNoShift}` plan (`:2493`); a non-`Applied` CAS is an `Err` (§5.1.1a). All three still reach the terminalise |
+| any | `Audit` | `Applied(AuditWritten)` | `AuditWritten` | continuation unchanged. "An audit never gates progress" is FALSE in general — `dispatch.rs:226` and `backlog_drain.rs:2493` **propagate** their error (A.4). A failed write is a store `Err`, not an `ApplyOutcome`: §5.1.1a. Only the `swallow_errors: true` sites (A.4 rows 1-5) leave the continuation untouched on failure |
+| any | *(any)* | `InvariantBreach` | `Breach{which}` | STOP/RMR; never a retry loop (§5.4). Not a matrix cell: `resolve()` refuses it before the matrix is consulted |
+
+**`Conflict` appears in exactly two rows** (F-begin, P8). Everything else that looks like a
+conflict in the live code is an `EmptyCommit` kind or a store `Err` — §5.4.
+
+### 5.1.3a Port results that select the next plan — NOT `ApplyOutcome`
+
+The matrix covers the store. Three non-store results also choose a continuation; rev 13 had no
+row for the third.
+
+| phase | port result | live arms | note |
+|---|---|---|---|
+| after P4 | `dispatch_post_sign` (re-reads the node mode, `inline.rs:870-886`) | `Offline` ⇒ P5 · `Online` ⇒ P6 · `Refused` ⇒ `Audit{DispatchRefused}` (`dispatch.rs:226`) then `RefusalTerminalise{INLINE_DISPATCH_REFUSED}` · read `Err` ⇒ `RefusalTerminalise{INLINE_DISPATCH_ERROR}` | a reducer decision (§4.2); both terminalises trip the dangling-doc sweep (A.1 row 36 †) |
+| P7 | `submit_authorized` ⇒ `Err(SubmitRefusedEvent)` | `inline.rs:909-915` | the P7-R row |
+| **P10a** | `online_confirm` (lastChk, `inline.rs:1022`) | `Acked(kvt1)` ⇒ P10b · **`Hold`** ⇒ `AnswerInProgress` with `document_state = SENT` and the DPS id, no write (`:1146-1157`) · **`Drift`** ⇒ `RefusalTerminalise{INLINE_CONFIRM_DRIFT}` (`:1158-1169`) | `Hold` is the ordinary exit when lastChk has no KVT1 yet |
 
 **R6-14 (drift gate):** CS-4a re-runs the Appendix-A scan in CI over BOTH idioms
 (`with_immediate` envelopes AND pool-bound writes); any durable site inside the §2.5 boundary not
@@ -911,18 +1056,38 @@ adapter derives nothing (a static scan: the record adapter must not call `classi
 Vec<PlannedWrite>, audit }` — envelope variants become typed write-lists one family at a time;
 the ledger-never-changes-without-its-forensic-row rule binds V2 as the in-envelope audits bind V1.
 
-### 5.4 Conflict taxonomy — phase-specific, bounded
+### 5.4 Conflict taxonomy — what CS-4 actually has
 
-| class | phases | reaction | bound |
-|-------|--------|----------|-------|
-| pre-side-effect | P1, P1′, P2 | reload view → re-decide → retry once | ≤1 recompute; then typed `Refuse(ConcurrentStateChange)` |
-| post-sign | P3-abort, P4, P5, P10b, P10c | resume FROM durable doc state; never re-mint | one resume per invocation |
-| **P6 pre-marker** (tx D not yet committed) | P6 up to the `SendIntentCommitted` receipt | nothing durable exists for this attempt ⇒ reload → re-decide → **retry once** | ≤1 recompute, then typed `Refuse` |
-| post-CALL_STARTED | from the moment tx D commits (`SendIntentCommitted`) onward | NEVER reauthorize/resend; exits: P8/P9, boot resume, operator | absolute (spec #2 keystone) |
-| stale apply authority | P8, P9 | benign drop (toothed PR #392) or held | n/a |
-| invariant breach | any apply | STOP/RMR; never a loop | absolute |
+Rev 13 described a pre-side-effect "reload → re-decide → retry once" rule and mapped
+`Conflict → RecomputeOnce` at P1, P2 and P6. **The live fiscalize path has no recompute and no
+typed pre-marker conflict**: `stage_send::run` is one call to `run_one_attempt`
+(`stage_send.rs:1458-1470`); a doc-state mismatch is `EmptyCommit(SendStateConflict)`; an SQL
+`RAISE(ABORT)` — the fence trigger included — is a store `Err`. In CS-4 the stage guards remain
+the in-tx authority (§4: "fail-loud backstops"), so every in-tx result already has a typed
+outcome, a consumer arm and a row. Rev 14 removes the mechanism from CS-4 instead of specifying
+a behaviour the live path does not have:
 
-`Refuse` ≠ `Conflict` ≠ `InvariantBreach`; exhaustive `ApplyOutcome` match, no wildcard (R6-11).
+| what happens | where | representation | reaction |
+|---|---|---|---|
+| a typed stage refusal or replay | every stage | `EmptyCommit(kind)` | its §5.1.3 row |
+| the F-begin inbox insert is a duplicate | F-begin | `Conflict` | `TerminalRefusal`, 503 |
+| the full-authority record CAS misses | P8 | `Conflict` | `ThenRefusalTerminalise` — a HARD error |
+| an apply for a superseded generation | P9 | `EmptyCommit(ApplyStaleGeneration)` | a no-op; the command continues on the record-time decision |
+| an apply the routing holds | P9 | `Held` | `AnswerInProgress` |
+| the transaction fails outright (DB fault, `RAISE(ABORT)`, a non-`Applied` CAS the stage bails on) | any | `StoreError` | §5.1.1a |
+| a plan precondition the store proves false | any | `InvariantBreach` | STOP/RMR; never a loop |
+
+Two absolutes are unchanged: **after `SendIntentCommitted` nothing is ever re-authorized or
+re-sent** (spec #2 keystone — by construction: no continuation re-enters P6), and **nothing in
+CS-4 retries an apply**. `Refuse` ≠ `Conflict` ≠ `InvariantBreach`; exhaustive `ApplyOutcome`
+match, no wildcard (R6-11).
+
+**Reserved for CS-5** (with backstop removal, per family): `Conflict → RecomputeOnce` at
+P1/P1′/P2/P6-pre, bounded ≤1, then a typed `Refuse(ConcurrentStateChange)`. It becomes necessary
+only when the reducer's out-of-tx decision REPLACES the in-tx guard, and it needs three things
+this spec does not have: a named producer per phase, a zero-write guarantee for the conflicting
+envelope, and a disposition for the second conflict. Operator decision 2026-12-05 (**OQ-5**,
+§10): it is a CS-5 item and CS-4 must not implement it.
 
 ---
 
@@ -944,49 +1109,58 @@ pub struct SendIntentFacts {
 //   and converts it to the receipt; the token dies in the adapter. The envelope never crosses.
 pub struct SendIntentReceipt {                        // identity-bearing, NO wire power
     pub reservation_id: ReservationId, pub document_id: DocumentId,
-    pub request_id: RequestId,      // round-11: REQUIRED — `SendIntentFacts` was moved into the
-                                    // store, so the sealed post-marker event can only build the
-                                    // inbox terminalise if the receipt carries the request id
+    pub request_id: RequestId,      // REQUIRED — `SendIntentFacts` was moved into the store, so
+                                    // the sealed post-marker event can only build the inbox
+                                    // terminalise if the receipt carries the request id
     pub attempt_no: i64,
     pub authorized_generation: i64, pub envelope_hash: EnvelopeHash,
     pub binding: DpsProtocolBinding,
 }   // = the live AttemptObservation identity set (delivery_reservation.rs:407)
 
-// STEP 2 — prro-engine::delivery (PRIVATE module; the only constructors of the sealed values):
-pub(crate) struct AuthorizedSubmission { receipt: SendIntentReceipt,
-                                         envelope: BoundSignedEnvelope }        // non-Clone
+// STEP 2 — prro-engine::delivery. A PRIVATE module: the three sealed types are DEFINED in it
+// and re-exported, so their fields are private to it. The executor and every sibling module can
+// hold, move and consume them — never construct them. (Rev 13's skeleton declared them at the
+// crate root, where private fields are visible to every descendant module; fabrication compiled.)
+pub struct AuthorizedSubmission { receipt: SendIntentReceipt,
+                                  envelope: BoundSignedEnvelope }               // non-Clone
 
 async fn authorize_submission<S: StorePort>(store: &S, facts: SendIntentFacts,
                                             envelope: BoundSignedEnvelope)
     -> Result<AuthorizeOutcome, StoreError>
     //   AuthorizeOutcome = Authorized(AuthorizedSubmission)
-    //                    | PreMarkerRefused(EmptyCommitKind, RequestId)   // no marker yet
-    //                    | PreMarkerConflict                              // no marker yet
-    //                    | PostMarkerIncoherent(SubmitRefusedEvent)       // marker DURABLE
-    // On SendIntentCommitted(receipt) the private ctor binds receipt + envelope, AFTER the
-    // coherence cross-check (hardening): receipt.document_id == facts.document
-    // && receipt.envelope_hash == facts.envelope_hash && receipt.binding == facts.binding.
-    // A mismatch is a POST-MARKER REFUSAL (not an InvariantBreach — finding #16): the marker is
-    // already durable, so the command owes the inbox terminalise, exactly as a wire refusal does.
-    // Zero wire, no capability constructed (R6-15 canary).
+    //                    | PreMarker(ApplyOutcome)                  // no marker; UNINTERPRETED —
+    //                                                               // the executor's matrix decides
+    //                    | PostMarkerIncoherent(SubmitRefusedEvent) // marker DURABLE
+    // On SendIntentCommitted(receipt) the private ctor binds receipt + envelope AFTER the
+    // coherence gate — FIVE comparisons:
+    //   receipt.document_id == facts.document
+    //   receipt.envelope_hash == facts.envelope_hash   envelope.hash == facts.envelope_hash
+    //   receipt.binding == facts.binding               envelope.binding == facts.binding
+    // A mismatch is a POST-MARKER REFUSAL, not an InvariantBreach: the marker is already
+    // durable, so the command owes the inbox terminalise, exactly as a wire refusal does.
+    // Zero wire, no capability constructed (R6-15).
 
 async fn submit_authorized<D: RawDpsPort>(dps: &D, auth: AuthorizedSubmission)
-    -> Result<AttemptObservationFacts, SubmitRefusal>
-    // Consumes the capability (move). THE single caller of RawDpsPort::submit.
-    // Zero-I/O engine echo checks first; then the adapter's own live-binding check inside
-    // submit(). Either refusal ⇒ Err(SubmitRefusal::AfterMarkerNoCall(UnobservedStartedFacts)).
+    -> Result<AttemptObservationFacts, SubmitRefusedEvent>
+    // Consumes the capability (move). THE single caller of RawDpsPort::submit. There is no
+    // second "echo check": the capability cannot exist unless the gate above passed. The
+    // adapter's own live-binding check runs inside submit(); its refusal ⇒
+    // Err(SubmitRefusedEvent::AfterMarkerNoCall(UnobservedStartedFacts)).
 
-// STEP 3 — sealed authority values (both non-Clone, private fields, ctor only in this module):
+// STEP 3 — sealed authority values (non-Clone, private fields, constructed only in `delivery`):
 pub struct AttemptObservationFacts { /* receipt identity + observed wire evidence */ }
     // tx E's CAS consumes this — a Record without a wire is UNCONSTRUCTIBLE (R6-8).
-pub struct UnobservedStartedFacts   { /* receipt identity + SubmitRefusalCause; PRIVATE fields */ }
-pub enum SubmitRefusedEvent { AfterMarkerNoCall(UnobservedStartedFacts) }
+pub struct UnobservedStartedFacts   { /* request + reservation id + cause; PRIVATE fields */ }
+pub enum SubmitRefusedEvent {
+    AfterMarkerNoCall(UnobservedStartedFacts),            // the wire refused
+    AfterMarkerIncoherentReceipt(UnobservedStartedFacts), // the gate refused; the wire never ran
+}
 impl SubmitRefusedEvent {
-    /// ROUND-8 FIX. Rev 8 said this value "has no consumer" while §3/§4/R6-9 required an inbox
-    /// terminalise — a contradiction. It has EXACTLY ONE plan constructor, and it is this one:
-    /// the command-level terminalise the live path performs (`inline.rs:913`).
+    /// The ONE plan constructor: the command-level terminalise the live path performs
+    /// (`inline.rs:913`).
     pub fn into_inbox_terminalise(self) -> TransitionPlanV1 { /* RefusalTerminalise{
-        event: INLINE_SEND_ERROR, abort_dangling: false } — `:410` excludes SENDING */ }
+        event: INLINE_SEND_ERROR, code: SEND_INTERNAL } — the doc is SENDING, which the
+        envelope's sweep excludes (`:410`), so it is not aborted */ }
     pub fn reservation_id(&self) -> ReservationId;   // read-only, for audit/telemetry
     pub fn cause(&self) -> SubmitRefusalCause;       // read-only
     // There is deliberately NO constructor yielding reservation/node authority: the CS-5
@@ -994,9 +1168,15 @@ impl SubmitRefusedEvent {
 }
 
 // The store adapter needs the CAS tuple — it gets it by CONSUMING the sealed value, so the
-// same authority can never back two Records (round-8 fix; in the compiled skeleton):
+// same authority can never back two Records:
 impl AttemptObservationFacts { pub fn into_cas_tuple(self) -> RecordCasTuple; }
 ```
+
+**What the module boundary does and does not give.** A sibling module cannot BUILD a sealed
+value; it can still CALL `authorize_submission` / `submit_authorized` with ports of its own
+(they are crate-visible). The type system therefore proves "this authority came out of the
+flow", not "the flow ran against the production ports" — that second half is R6-9's
+single-wire-door scan.
 
 Consume-once holds twice with no friend construct: engine (non-Clone moves) and store
 (call-once SQL). The #4B-shaped `RawDpsPort` relocates to `prro-dps-contract` in CS-6 (a move,
@@ -1040,7 +1220,7 @@ Rollback: CS-4c is one wiring commit; zero migrations, zero data implications.
   `stage_send.rs:1222`) and the two ID mints (`stage_acquire.rs:868` `DocumentId::new()`,
   `stage_send.rs:815` `Uuid::now_v7()` reservation id).
   (b) **DB-side stamps cannot be seamed without a migration** (SQLite `DEFAULT
-  (CURRENT_TIMESTAMP)`; 37 occurrences in `001_baseline.sql` alone) and CS-4 is zero-migration →
+  (CURRENT_TIMESTAMP)`; 31 column defaults in `001_baseline.sql` alone) and CS-4 is zero-migration →
   those columns are **normalized order-preservingly** in the dumps, and the normalization list
   is **derived from the schema AND from the repository SQL** — the round-7 correction: deriving
   only from `DEFAULT (CURRENT_TIMESTAMP)` misses every column stamped by an EXPLICIT
@@ -1113,63 +1293,79 @@ B11 (CS-8).
 - **R6-7** fuzzer re-seam in the flip PR; interp entry == production entry.
 - **R6-8** sealed-value trybuild: `AuthorizedSubmission`, `AttemptObservationFacts`,
   `UnobservedStartedFacts` — fabricate / clone / use-after-move each fail to compile.
+  **Fabrication is tested from a SIBLING MODULE of `delivery`**, not only from another crate:
+  that is the case rev 13 failed (probes S01-S06 in the measure script are the artifact form).
 - **R6-9** single wire-door scan + zero-I/O refusal canaries + **P7-R canary (round-7
   corrected)**: a post-marker refusal terminalises the INBOX (`REJECTED` + `INLINE_SEND_ERROR`
   audit) while leaving the doc `SENDING`, the reservation `CALL_STARTED` and the node untouched.
   Both halves are pinned: removing the terminalise REDs, and adding an in-process reservation
   normalization (§3.4's CS-5 item) REDs too.
 - **R6-10** harness self-determinism (dumps + transcripts + labels).
-- **R6-11** exhaustive `ApplyOutcome`; ≤1 recompute bound (+canary).
+- **R6-11** exhaustive `ApplyOutcome`; **no apply is ever retried in CS-4** (+canary: a pre-marker
+  `Conflict` is `Unmapped`, never a retry — `an_unmapped_triple_is_refused_not_advanced`).
 - **R6-12** ER never reauthorizes (+widen-allowlist canary).
 - **R6-13** unrouted ⇒ `Defer(NotRoutedUntilCs5)` (+static scan, +property).
+- **R6-14** the Appendix-A drift gate — defined in §5.1.3.
+- **R6-15** the coherence gate (§6.1): a receipt naming another document, hash or binding, or an
+  envelope that is not the authorized one, ⇒ **zero** wire calls and exactly one
+  `RefusalTerminalise{INLINE_SEND_ERROR}` in phase P7-R. Five comparisons, five canaries (remove
+  any one ⇒ RED) — `incoherent_authorization_refuses_before_any_wire_call`.
 - **R6-16** boundary + lease: static scan — `prro-engine` and the coordinator adapter contain
   **zero** `acquire_fn_gate` calls, and the engine names **no tokio type** (purity gate covers
   the dep; a scan covers the symbol); a directed **deadlock canary** — drive the coordinator from
   a caller that already holds the FN lease (the auto-Z shape, `app.rs:915`), a self-acquiring
   executor hangs and the 5 s bound REDs it; and a **wrong-FN canary** — pass FN-B's
-  `FnLeaseProof` for an FN-A command ⇒ refusal, zero writes (demonstrated by the skeleton test
-  `wrong_fn_lease_is_rejected`).
-- **R6-17 (round-9 strengthened)** the contract compiles AND is exercised, not merely declared.
-  `docs/superpowers/specs/2026-08-27-spec6-port-skeleton.rs` builds and passes **12** tests under
-  `rustc --edition 2021 --test` on the pinned 1.95.0 (zero dependencies,
-  `#![forbid(unsafe_code)]`). CI runs it, so an E0038-class regression in the declared shape
-  REDs. What each test pins:
-  (a) `happy_path_consumes_the_capability_and_the_cas_tuple` — the §6.1 flow end to end, exactly
-      one wire call, `into_cas_tuple()` consumed once, the protocol binding present in the CAS
-      tuple;
-  (b) `incoherent_receipt_refuses_before_any_wire_call` — a wrong-document receipt ⇒ typed
-      refusal with **zero** wire calls (the coherence gate, R6-15 in artifact form);
-  (c) `p7r_refusal_terminalises_inbox_and_the_outcome_is_matrix_legal` — the ONLY plan
-      constructible from a post-marker refusal is the inbox terminalise, its outcome is the
-      matrix-legal `Applied`, and **no Record follows a refused wire**;
-  (d) `wrong_fn_lease_is_a_typed_refusal_with_zero_writes` — `EngineRefusal::LeaseMismatch`,
-      zero store writes, zero wire calls (not a panic — R6-16's server-path form);
-  (e) `matrix_rejects_a_spec_illegal_pair` — the round-9 defect frozen as a test: the pair a
-      previous skeleton accepted (`RefusalTerminalise` + `EmptyCommit(AcquireNoop)`) is `None`
-      in the matrix, and the SAME `(plan, outcome)` yields different continuations at P10c vs
-      PZ-1a — the phase-key's proof;
-  (f) `production_shaped_future_is_send` — the executor future is `Send` against ports whose
-      normative form is `trait …: Sync` with `+ Send` futures (NOT "Send + Sync bounds" — the
-      round-10/11 wording drift); the single-threaded fakes cannot show this on their own;
-  (g) `incoherent_receipt_refuses_before_any_wire_call` now also asserts **two** store writes and
-      exactly one terminalise — the round-11 defect (a green test beside a missing mandatory
-      second commit) frozen as a regression;
-  (h) `best_effort_abort_failure_still_terminalises` — a swallowed store `Err` on the q5u abort
-      does NOT cancel the mandatory terminalise;
-  (i) `empty_commit_kinds_are_not_interchangeable` — the `EmptyCommit(_)` wildcards are gone;
-  (j) `intake_noop_resolves_against_the_ledger` — a `Noop` is neither progress nor a refusal.
-- **R6-17b (round-10 strengthened)** exhaustiveness — with the mechanism named, not asserted.
-  The skeleton's `matrix()` dispatches on **`PlanKind` with NO wildcard over all 24 variants**,
-  so adding a plan fails to compile there. `phase_guard` / `outcome_guard` / `plan_guard` are
-  exhaustive matches over `Phase` / `OutcomeKind` / `PlanKind`, and
-  `compile_guards_cover_every_variant` calls each over every variant — so adding a phase or an
-  outcome fails to compile too, and every plan is asserted to be mapped somewhere in the matrix.
-  (Honest limit: the inner `(phase, outcome)` matches inside a plan arm end in `_ => None`,
-  which is correct — "illegal here" IS `None` — so the compile-breaking guarantee comes from the
-  three guards, not from the inner arms. Stated rather than glossed.)
-  Canary: delete a mapped arm ⇒ the corresponding directed test REDs
-  (`stage_outcomes_that_require_a_second_commit`, `recompute_is_pre_marker_only`,
-  `matrix_rejects_a_spec_illegal_pair`).
+  `FnLeaseProof` for an FN-A command ⇒ refusal, zero writes, in BOTH public lanes (skeleton
+  test `wrong_fn_lease_is_a_typed_refusal_with_zero_writes_in_both_lanes`).
+- **R6-17 (rev 14: measured)** the contract compiles AND is exercised.
+  `docs/superpowers/specs/2026-08-27-spec6-port-skeleton.rs` builds with zero warnings and passes
+  **16** tests under `rustc --edition 2021 --test` on the pinned 1.95.0 (zero dependencies,
+  `#![forbid(unsafe_code)]`), in debug and with `-O`. **Nothing runs it in CI today** — wiring the
+  artifact and its measure script into CI is a CS-4a deliverable (§10). The tests, by what they
+  pin:
+  - the send lane, driven by a SCRIPTABLE fake store —
+    `happy_path_consumes_the_capability_and_the_cas_tuple` (one wire call, the authority consumed
+    once, tx D then tx E); `p7r_wire_refusal_owes_exactly_the_inbox_terminalise`;
+    `incoherent_authorization_refuses_before_any_wire_call` (R6-15);
+    `pre_marker_refusal_runs_the_mandatory_terminalise`;
+    `pre_marker_replay_kinds_are_not_refusals` (B1); `p8_authority_mismatch_terminalises_in_lane`;
+    `a_breach_stops_the_lane_at_every_apply`; `an_unmapped_triple_is_refused_not_advanced`;
+    `a_store_failure_follows_its_disposition`;
+  - the q5u lane — `best_effort_abort_always_reaches_the_mandatory_terminalise` (the abort
+    commits, commits empty, or FAILS: the terminalise runs every time);
+  - both lanes — `wrong_fn_lease_is_a_typed_refusal_with_zero_writes_in_both_lanes` (R6-16);
+  - the tables — `matrix_is_exactly_the_spec_table`, `every_closed_variant_is_used_by_the_matrix`,
+    `the_same_plan_differs_by_phase`, `store_err_disposition_is_exactly_the_spec_table`;
+  - `production_shaped_future_is_send` — both lane futures, against ports whose normative form
+    is `trait …: Sync` with `+ Send` futures (the single-threaded fakes cannot show this).
+- **R6-17b (rev 14) — exhaustiveness and teeth, as MEASURED.** `PlanKind`, `Phase`,
+  `EmptyCommitKind`, `Continuation`, `OutcomeTag` and `StoreErrDisposition` are declared through
+  one macro that also generates `ALL`, so no test carries a hand-written variant list (rev 13's
+  did; `ApplyHeldTransient` was missing from it, and its only cell could be deleted unnoticed).
+  `matrix()` and `store_err_disposition()` match `PlanKind` with no wildcard, so a new plan fails
+  to compile in both. The inner `(phase, outcome)` matches end in `_ => None`, which is correct —
+  "illegal here" IS `None`; that the mapped set is exactly the table is a TEST, not a compile
+  guarantee.
+  `2026-08-27-spec6-port-skeleton.measure.py` (committed next to the artifact; `python3 <path>`,
+  needs only `rustc`) mutates scratch copies and prints:
+
+  | pass | mutants | killed | killed by lane behaviour alone † |
+  |---|---|---|---|
+  | delete a matrix cell | 62 | 62 | 11 |
+  | swap a cell's continuation | 62 | 62 | 11 |
+  | swap a store-`Err` disposition | 12 | 12 | 2 |
+  | executor: lanes, `resolve`, coherence gate, literals | 31 | 31 | 31 |
+
+  † the same run with the four double-entry tests skipped. The gap is real and stated: **51 of
+  the 62 cells are pinned only by a second copy of the table**, because the skeleton implements
+  two lanes (P6-P8 and the q5u abort). Their behavioural pin is CS-4b's twin-DB harness, not
+  this artifact.
+  Compile-fail probes (same script), each beside a positive control that compiles: fabricating
+  `AttemptObservationFacts`, `AuthorizedSubmission` or a `SubmitRefusedEvent` from a sibling
+  module (E0451); reading a sealed field (E0616); cloning either sealed value (E0599); consuming
+  the authority twice (E0382); `mint; drop(guard); use` (E0505).
+  For comparison — rev 13 as measured by audit round 12: 26 of 44 cells deletable, 13 of 21
+  executor mutations surviving, fabrication compiling.
 
 **Honest scope of the artifact** (so it is not over-read): it proves the SHAPE and the
 capability/lease/matrix DISCIPLINE. It does not prove the real adapters, the SQL, or the crash
@@ -1181,7 +1377,29 @@ pretending otherwise).
 
 ## 10. Status
 
-OQ-1..4 resolved. No open operator questions. Remaining pre-LOCK step: audit round 12.
+**Audit round 12** (2026-12-04, `2026-12-04-spec6-audit-round-12.md`): NOT ready to LOCK — 3
+blockers, 3 majors. **Rev 14 is the response**, plus the row re-derivation that round asked for;
+the report's addendum lists every row's verdict and where each finding was fixed.
+
+**OQ-5 — RESOLVED (operator decision, 2026-12-05): `Conflict → RecomputeOnce` moves to CS-5.**
+Rev 14 removed it from CS-4 (§5.4) rather than specifying it; the alternative was to keep it
+and add what it lacks. The reasons the removal was recommended, and now stands: CS-4 is
+behaviour-neutral, the live path has no recompute, and while the stage guards still decide in-tx
+there is nothing for a recompute to correct. Binding consequences:
+- CS-4 implements **no** recompute and **no** apply retry (R6-11); a pre-marker `Conflict`
+  outside the two rows of §5.1.3 is `Unmapped`.
+- CS-5 owns it, together with backstop removal, and must specify per phase: the named producer,
+  the zero-write guarantee for the conflicting envelope, the disposition of the second conflict,
+  and a harness that reaches it. Recorded in the roadmap's CS-5 section.
+
+OQ-1..5 are all resolved.
+
+**Remaining pre-LOCK steps:**
+1. An audit round independent of the authoring model lineage. Round 12 and this revision's
+   re-derivation were not; they are decorrelated by method only.
+2. Two things the re-derivation did not cover: the reducer's refusal table §4.2 against the
+   pre-mint gates (`inline.rs:769/:778`) and `BuildReject` (`:695-712`), and the §7.2 harness
+   design.
 
 ---
 
@@ -1208,7 +1426,7 @@ OQ-1..4 resolved. No open operator questions. Remaining pre-LOCK step: audit rou
 >   them, as the shell's obligation. **Row 6 (`inline.rs:1700`, the B10 lazy-BEGIN mint) stays
 >   INSIDE** — `inline` mints it itself.
 > - **Row 29 `ApplyNotSubmitted` is UNREACHABLE** from fiscalize and moves to the reserved set:
->   `stage_send.rs:826` states it outright — "a `NotSubmitted` certainty (a pre-wire refusal)
+>   `stage_send.rs:829-830` states it outright — "a `NotSubmitted` certainty (a pre-wire refusal)
 >   never reaches record". Likewise row 4's `InboxNewReleaseDelete` exists only for
 >   `FiscalError::NotImplemented`, which the production `InlineWritePath` does not produce.
 >
@@ -1237,7 +1455,7 @@ OQ-1..4 resolved. No open operator questions. Remaining pre-LOCK step: audit rou
 | 18 | `services/write_path/dispatch.rs:226` | post-sign dispatch (refusal) | **autocommit** | `audit_log` +1 `WRITE_PATH_DISPATCH_REFUSED`, Warning, entity `fiscal_document`/hex, payload `{document_id, fiscal_number, observed_mode, reason}` (`audit_log.rs:39`). 5 callsites: `:139` (node_state row missing), `:163` BLOCKED, `:173` STOP_MODE, `:183` CRYPTO_DEGRADED, `:193` GOING_ONLINE. Doc stays SIGNED, inbox stays PROCESSING. Error **is** propagated (`?` at `:235`) — the "fire-and-forget" comment at `:208-211` is stale. | `AuditDispatchRefused` |
 | 19 | `services/write_path/stage_offline_ack.rs:196` (happy) | offline-ack | tx (own boundary) | `fiscal_documents` CAS `SIGNED→OFFLINE_LOCAL_ACK` (`:454` → `fiscal_documents.rs:676`; stamp columns already written at sign) + `node_state.last_known_unsigned_xml_sha256 := doc.unsigned_xml_sha256` (`:504` → `node_state.rs:164`) + `audit_log` `OFFLINE_LOCAL_ACK_APPLIED`, Info (`:521`). Guarded by the seed-equality `ensure!` at `:484`. **This is the offline-issuance chain-seed mover** (not one of the three CLAUDE.md-named movers; writes **no** `chain_seed_transitions` witness). | `OfflineAckCommit` |
 | 20 | `services/write_path/stage_offline_ack.rs:196` (unstamped bare-MAC) | offline-ack → abort | tx (own boundary) | `fiscal_documents` CAS `SIGNED→ABORTED` (`:422`) + `audit_log` `OFFLINE_ACK_UNSTAMPED_ABORTED`, Warning (`:437`). Returns `Ok(Refused)` so the envelope **commits**. | `OfflineAckUnstampedAbort` |
-| 21 | `services/write_path/stage_offline_ack.rs:196` (refused) | offline-ack → refusal | tx (own boundary) | `audit_log` +1 `OFFLINE_ACK_REFUSED`, Warning (`:594`) **only**. 6 callsites: `:215 :227 :267 :279 :356 :380`. Doc rests **SIGNED (non-terminal)**; envelope commits. | `OfflineAckRefused { reason }` |
+| 21 | `services/write_path/stage_offline_ack.rs:196` (refused) | offline-ack → refusal | tx (own boundary) | `audit_log` +1 `OFFLINE_ACK_REFUSED`, Warning (`:594`) **only**. 7 callsites: `:215 :227 :255 :267 :279 :356 :380`. Doc rests **SIGNED (non-terminal)**; envelope commits. | `OfflineAckRefused { reason }` |
 | 22 | `services/write_path/stage_send.rs:1597` (happy) | send-intent | tx (own boundary — the 4-PRE envelope) | `fiscal_documents` CAS `(Signed\|OfflineLocalAck)→SENDING` (`:1786`, ADR-M3-A9 intent marker) + `fiscal_documents.submission_attempted_at` write-once (`:1804` → `fiscal_documents.rs:2453`) + `transport_trace` INSERT attempt row, `attempt_no=MAX+1`, `is_probe=false` (`:1814` → `transport_trace.rs:138`) + `audit_log` `STAGE_SEND_INTENT_MARKED`, Info (`:1835`) + `delivery_reservation` INSERT `RESERVED_NOT_STARTED` then UPDATE `→CALL_STARTED` + `call_started_at` + `authorized_generation`, **and** `node_state.delivery_generation += 1` + `active_delivery_reservation_id` (`:1873` → `delivery_reservation.rs:530`, incl. `:83`). | `SendIntent(SendIntentFacts)` |
 | 23 | `services/write_path/stage_send.rs:1597` (signer-guard refusal) | send-intent → refusal | tx (own boundary) | `audit_log` +1 `SIGNER_CASHIER_MISMATCH`, Warning (`:1690` → `:768`) **only** — no doc, trace or reservation write. Deliberate `Ok`-return so the envelope commits the audit. | `SendIntentSignerRefusedAudit { variant }` |
 | 24 | `services/write_path/stage_send.rs:1185` (call site `:1974`) | record | tx (own boundary — the RECORD envelope) | `delivery_reservation` `CALL_STARTED→OUTCOME_OBSERVED`, `apply_state='PENDING_APPLY'` + the sealed evidence tuple, under the **full authority CAS** (`:1188` → `delivery_reservation.rs:668`) + `node_state.mode→'BLOCKED'` (`delivery_reservation.rs:758`) **or** `→'STOP_MODE'` (`delivery_reservation.rs:777`) + `transport_trace` completion `WHERE completed_at IS NULL` (`:1197` → `transport_trace.rs:195`) + `audit_log` outcome row (`:1205` → `:1153`). `rows_affected != 1` ⇒ `AuthorityMismatch` ⇒ whole envelope rolls back. **RECORD owns the node halt; apply owns the release.** | `Record(RecordPlanV1)` |
@@ -1252,8 +1470,8 @@ OQ-1..4 resolved. No open operator questions. Remaining pre-LOCK step: audit rou
 | 33 | `services/write_path/kvt2_advance.rs:294` (entry `inline.rs:1024`) | kvt-advance (Envelope 1a, Sent-entry) | tx (own boundary) | `document_files` INSERT OR REPLACE `Kvt1Raw` (`:297` → `document_files.rs:125`) + `fiscal_documents` CAS `SENT→KVT1` **stamping `first_kvt1_at`** (`:306` → `fiscal_documents.rs:339-349`) + CAS `KVT1→KVT2` (`:319`) + `consecutive_holds = 0` (`:333` → `fiscal_documents.rs:2617`) + `audit_log` `OFFLINE_DRAIN_KVT2_ADVANCED`, Info, payload carries `attempt_no` (`:335`). **The only advance envelope the fiscalize path can reach** — `inline.rs:1029` passes `DocState::Sent` literally, so Envelope 1b (`kvt2_advance.rs:384`) is unreachable here. | `KvtAdvanceFromSent` |
 | 34 | `services/write_path/stage_finalize.rs:249` (entries `kvt2_advance.rs:218`, `z_builder.rs:136`) | finalize | tx (own boundary) | `fiscal_documents` CAS `KVT2→ACK` (`:253`) + `ingress_inbox` `PROCESSING→DONE` (`:307` → `ingress_inbox.rs:458`) + `outbox` INSERT `(document_id PK, fiscal_number, sequence_no=lnd, payload_sha256)` (`:316` → `outbox.rs:57`) + `audit_log` `STAGE_FINALIZE_ACK`, Info (`:338`, `entity_id` in **Debug** format, unlike every other site). **Touches `node_state` not at all** — the module header at `:6-12` claiming a seed advance is stale since A.3 (`:286-300`). | `FinalizeAck` |
 | 35 | `services/write_path/inline.rs:576` | refusal/terminalise (pre-acquire) | tx (own boundary) | `ingress_inbox` `NEW→PROCESSING` (`:579` → `ingress_inbox.rs:288`) then `PROCESSING→REJECTED` (`:582` → `ingress_inbox.rs:414`) + `audit_log` `<event>` on entity `ingress_inbox` (`:589`) — **one tx**. `acquire_lease → None` ⇒ `NotNew`, **zero mutation**. Entry points: `:679` `INLINE_Z_SURFACE_NOT_READY`, `:701` `INLINE_BUILD_REJECT`, `:810` `INLINE_ACQUIRE_ERROR`, `:1792` `INLINE_Z_NODE_READ_ERROR`, `:1809` `INLINE_Z_NO_OPEN_SHIFT`, `:1868` `INLINE_Z_QUIESCENCE_PENDING`, `:1885` `INLINE_Z_QUIESCENCE_ERROR`, `:1907` `INLINE_Z_AGGREGATE_ERROR`, `:1927` `INLINE_Z_BUILD_REJECT`. Known letter-gap at `:608-613`. | `PreAcquireTerminalise { event }` |
-| 36 | `services/write_path/inline.rs:389` | refusal/terminalise (post-acquire) | tx (own boundary) | `ingress_inbox` `PROCESSING→REJECTED` (`:392`) + **conditionally** `fiscal_documents` `{PREPARED,SIGNED}→ABORTED` for the same `request_id` (`:429`, WHERE at `:410` excludes SENDING/SENT/…) + `audit_log` `INLINE_REFUSED_DOC_ABORTED` on entity `fiscal_document` (`:441`, dangling case only) + `audit_log` `<event>` on entity `ingress_inbox` (`:455`, always) — **all four in ONE tx** (the #192 pin). Fail-closed: `!marked` (`:393`) or non-Applied CAS (`:433`) ⇒ whole tx rolls back **including the audits**. Entry points: `:865` `INLINE_SIGN_FAIL`†, `:877` `INLINE_DISPATCH_ERROR`†, `:884` `INLINE_DISPATCH_REFUSED`†, `:903` `INLINE_OFFLINE_REFUSED`†, `:913` `INLINE_SEND_ERROR`, `:944` `INLINE_Z_SHIFT_REJECT`, `:951` `INLINE_SEND_REJECT`, `:995` `INLINE_RESOLVE_TERMINAL`, `:1104` `INLINE_ADVANCE_DRIFT`, `:1124` `INLINE_RESOLVE_TERMINAL`, `:1166` `INLINE_CONFIRM_DRIFT` († = the four arms that actually trip the doc abort). | `RefusalTerminalise { event, abort_dangling: bool }` |
-| 37 | `services/write_path/inline.rs:831` | refusal/terminalise (`WorkerProcessResult::Noop` — foreign lease) | **autocommit** | `audit_log` +1 `INLINE_NOOP_UNEXPECTED`, **Critical**, entity `ingress_inbox` (`audit_log.rs:39`). Error only logged (`:838`). This arm deliberately does **not** terminalise — it is this row's sole durable mutation. | `AuditNoopUnexpected` |
+| 36 | `services/write_path/inline.rs:389` | refusal/terminalise (post-acquire) | tx (own boundary) | `ingress_inbox` `PROCESSING→REJECTED` (`:392`) + **conditionally** `fiscal_documents` `{PREPARED,SIGNED}→ABORTED` for the same `request_id` (`:429`, WHERE at `:410` excludes SENDING/SENT/…) + `audit_log` `INLINE_REFUSED_DOC_ABORTED` on entity `fiscal_document` (`:441`, dangling case only) + `audit_log` `<event>` on entity `ingress_inbox` (`:455`, always) — **all four in ONE tx** (the #192 pin). Fail-closed: `!marked` (`:393`) or non-Applied CAS (`:433`) ⇒ whole tx rolls back **including the audits**. Entry points: `:865` `INLINE_SIGN_FAIL`†, `:877` `INLINE_DISPATCH_ERROR`†, `:884` `INLINE_DISPATCH_REFUSED`†, `:903` `INLINE_OFFLINE_REFUSED`†, `:913` `INLINE_SEND_ERROR`, `:944` `INLINE_Z_SHIFT_REJECT`, `:951` `INLINE_SEND_REJECT`, `:995` `INLINE_RESOLVE_TERMINAL`, `:1104` `INLINE_ADVANCE_DRIFT`, `:1124` `INLINE_RESOLVE_TERMINAL`, `:1166` `INLINE_CONFIRM_DRIFT` († = the four arms that actually trip the doc abort). | `RefusalTerminalise { event, code }` — the abort is the envelope's own sweep, not a plan field |
+| 37 | `services/write_path/inline.rs:831` | refusal/terminalise (`WorkerProcessResult::Noop` — foreign lease) | **autocommit** | `audit_log` +1 `INLINE_NOOP_UNEXPECTED`, **Critical**, entity `ingress_inbox` (`audit_log.rs:39`). Error only logged (`:844`). This arm deliberately does **not** terminalise — it is this row's sole durable mutation. | `AuditNoopUnexpected` |
 | 38 | `services/offline_sync/backlog_drain.rs:2493` (entries `inline.rs:289` ⚠dormant, `:351`, `:531`) | escalation (non-escalatable shift arm) | **autocommit** | `audit_log` +1 Critical, one of `INLINE_ADVANCE_CHAIN_SEED_MISMATCH_NO_SHIFT` / `INLINE_Z_SHIFT_REJECT_NO_SHIFT` / `INLINE_OFFLINE_LIFECYCLE_ABORT_NO_SHIFT`. Error **is** propagated (`.map_err(BootError::Database)?`). **6th fiscalize-reachable autocommit audit** — outside `services/write_path/`. | `AuditEscalateNoShift { event }` |
 | 39 | `services/offline_sync/backlog_drain.rs:2513` (entries `inline.rs:289` ⚠dormant, `:351`, `:531`) | escalation | tx (own boundary) | `shifts.state → 'REQUIRES_MANUAL_RECONCILIATION'` + `node_state.shift_state` mirror (`shift/transition.rs:59`) + on `TransitionOutcome::Applied` `audit_log` Critical (`:2534`). **Ordering pin:** the CAS source `from_state = ns.shift_state` is a **pool read in the caller** (`inline.rs:285` / `:340` / `:512`) — a read-outside/write-inside window on the escalation seam. Idempotent (already-RMR ⇒ no re-CAS, no re-audit). | `EscalateShiftToManualRecon { event, from }` |
 
@@ -1274,7 +1492,7 @@ These are invisible to any per-file Rust reader and are **not** in the row set a
 - `node_state_delivery_generation_monotone` (`034:22`), `node_state_delivery_generation_check` (`033:364`), `node_state_active_reservation_id_check` (`033:357`) — rows 22, 26-29.
 - `delivery_reservation_apply_state_transition` (`033:328`) — legal edges `NULL→PENDING_APPLY→APPLIED` only — rows 26-29.
 - `offline_codes_consumed_immutable` (`001_baseline.sql:458`) — BEFORE UPDATE ABORT when `OLD.consumed_at IS NOT NULL`; masked by `acquire_code_tx`'s own WHERE but is the DDL half of the single-use pin — rows 14, 15.
-- `ux_fd_fn_zrn` (`001_baseline.sql:597`, partial UNIQUE on `(fiscal_number, z_report_number)`) — backstop inside row 14.
+- `ux_fd_fn_zrn` (`001_baseline.sql:378`; live copy `031:173`; partial UNIQUE on `(fiscal_number, z_report_number)`) — backstop inside row 14.
 - `ux_shifts_one_open_per_fn`, `ux_offline_codes_consumed_by_doc`, `outbox` PK on `document_id` — backstops inside rows 11, 14/15, 34.
 
 **Non-obvious REPLACE semantics:** `document_files::replace_tx` (`document_files.rs:132`) is `INSERT OR REPLACE` and does **not** list `created_at`, which has `DEFAULT (CURRENT_TIMESTAMP)` (`001_baseline.sql:363-370`). Every re-drive of row 33 **destroys the original Kvt1Raw persistence timestamp**. A twin-DB comparison on `document_files.created_at` will differ purely from re-drive count.
@@ -1286,7 +1504,7 @@ These are invisible to any per-file Rust reader and are **not** in the row set a
 - `kvt2_advance.rs:384` Envelope 1b and its inner `:410` / `:412` — unreachable from inline (`inline.rs:1029` passes `DocState::Sent`). Recovery-lane only. Were it ever ruled in, it needs its **own** variant `KvtAdvanceFromKvt1` (no `SENT→KVT1` CAS ⇒ **never** stamps `first_kvt1_at`; `from_state` hardcoded `'KVT1'`; payload **omits** the `attempt_no` key rather than emitting `null`).
 - `apply_orchestration.rs:215` does **not** have a `RequiresManualReconciliation` document target. The fiscalize path has **no document-level RMR mutation at all**; every RMR it reaches is shift-level (rows 38-39).
 - Nothing under `services/write_path/` writes the `offline_sessions` **table**; only `offline_codes` and the doc's own `offline_session_id` column move.
-- Dead-but-dangerous pool-bound autocommit siblings, all verified zero `src/` callers — list them in the spec as "not a plan / adoption hazard": `node_state.rs:135 seed_prevhash` (**unguarded chain-seed write, no witness row**), `fiscal_documents.rs:269 insert_prepared`, `shifts.rs:143 insert_created`, `shifts.rs:317 transition` (**bypasses the `node_state.shift_state` mirror**), `signing_config_snapshots.rs:83 insert_or_get_id`. Also dead: `fiscal_documents.rs:416 transition_to_offline_local_ack_tx` (zero call sites; several `stage_send` comments still describe the fused version as the invariant source).
+- Dead-but-dangerous pool-bound autocommit siblings, all verified zero `src/` callers — list them in the spec as "not a plan / adoption hazard": `node_state.rs:135 seed_prevhash` (**unguarded chain-seed write, no witness row**), `fiscal_documents.rs:269 insert_prepared`, `shifts.rs:143 insert_created`, `shifts.rs:317 transition` (**bypasses the `node_state.shift_state` mirror**; NOT autocommit — it takes `&mut WriteTxConn`, so it is tx-bound and is listed here only for the bypass), `signing_config_snapshots.rs:83 insert_or_get_id`. Also dead: `fiscal_documents.rs:416 transition_to_offline_local_ack_tx` (zero call sites; several `stage_send` comments still describe the fused version as the invariant source).
 
 ---
 
@@ -1369,7 +1587,7 @@ fault (a deliberate, symmetric one) would legitimately produce a compared-and-eq
 5. `runtime/ingress/handler.rs:715` — `SEAM_REQUEST_ID_MISMATCH`.
 
 **Error caught and only logged — row can be absent:**
-6. `services/write_path/inline.rs:831` — `INLINE_NOOP_UNEXPECTED`, **Critical**, `tracing::error!` at `:838`. (This arm never terminalises — it is a single-write branch, not a two-commit sequence.)
+6. `services/write_path/inline.rs:831` — `INLINE_NOOP_UNEXPECTED`, **Critical**, `tracing::error!` at `:844`. (This arm never terminalises — it is a single-write branch, not a two-commit sequence.)
 7. `services/write_path/inline.rs:489` → `:546` — the orphan-shift RMR escalation's `Err` is swallowed: **the compensation can silently not happen**, and must not mask the client's typed refusal.
 8. `services/write_path/stage_sign.rs:537` — `abort_deterministic_defect`'s whole `Result` is matched only for logging (`:855-879`); a failed abort leaves the doc `PREPARED` and the original sign error is returned verbatim regardless.
 9. `services/write_path/auto_z.rs:165-176` — a quiescence-pass `Err` writes **nothing at all** after possibly N committed finalizes; only `tracing::error!`.
@@ -1419,7 +1637,8 @@ fault (a deliberate, symmetric one) would legitimately produce a compared-and-eq
 | 26 | `apply_orchestration.rs:215` Accepted | `ApplyAcceptedOnlineIssuance(ApplyAcceptedPlan)` | in |
 | 27 | `:215` definitive Rejected | `ApplyRejectedPreSent(ApplyRejectedPlan)` | in |
 | 28 | `:215` `FnConfigError` (−13/−14) | `ApplyErrorRetryable(ApplyErrPlan)` | in |
-| 29 | `:215` `PreconditionFailed`/`SigningFailed` | — | **RESERVED, unreachable**: `stage_send.rs:826` — "a `NotSubmitted` certainty … never reaches record" |
+| — | `:215` hold leaf (`ApplyError::HeldNotAutoRelease`, `delivery_reservation.rs:1002`) | `ApplyHeldTransient(ApplyHeldPlan)` → `Held` | in — **no durable site**: the apply tx rolls back, which is why A.1 has no row for it; its STOP rides in the record tx (row 24) |
+| 29 | `:215` `PreconditionFailed`/`SigningFailed` | — | **RESERVED, unreachable**: `stage_send.rs:829-830` — "a `NotSubmitted` certainty … never reaches record" |
 | 30-32 | `stage_send.rs:1512` / `:1530` / `:1544` | `ShiftConfirmEdge::{Applied,NoopAudit,DriftAudit}` — composed INSIDE `Apply*`, never its own commit | in |
 | 33 | `kvt2_advance.rs:294` | `KvtAdvanceFromSent(KvtAdvancePlan)` | in |
 | 34 | `stage_finalize.rs:249` | `FinalizeAck(FinalizePlan)` | in |
@@ -1433,7 +1652,7 @@ fault (a deliberate, symmetric one) would legitimately produce a compared-and-eq
 under these names):** `ApplyNotSubmitted` (row 29) · `KvtAdvanceFromKvt1` (`kvt2_advance.rs:384` —
 no `first_kvt1_at` stamp, `from_state='KVT1'`, no `attempt_no` key) · `MacRecoveryClaim` /
 `MacRecoveryPersist` (`mac_recovery.rs:411`/`:478` — dead module, §1.3) ·
-`NotAcceptedOfflineRewind` (`delivery_reservation.rs:1342`) · `ResumeCrashedReservation`
+`NotAcceptedOfflineRewind` (`delivery_reservation.rs:1530`, the arm inside `complete_operator_pending` at `:1342`) · `ResumeCrashedReservation`
 (`delivery_reservation.rs:1154` — boot only; CS-5's §3.4 item builds on it).
 
 **Not plans — must be representable as an outcome, never as an absent plan:** every row of A.2,
