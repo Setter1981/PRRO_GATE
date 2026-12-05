@@ -21,13 +21,18 @@ fuzzer-oracle track (`949d7cc1`), with the recovery follow-ups bd `PRRO_GATE-2nk
 migration 039), bd `PRRO_GATE-hpc` (`05a9c694`, migration 040) and bd `PRRO_GATE-mcc` (`a918f773`,
 adjudicated SUPERSEDED) all closed (CS-3).
 
-**Status 2026-12-04 (`main = c7acb402`):** **spec #6 is authored — DRAFT rev 13**, on `main` with
-its compiled port skeleton (PR #395: `docs/superpowers/specs/2026-08-27-spec6-fn-coordinator.md`,
-`…-spec6-port-skeleton.rs`, 12/12 under `rustc --test` on 1.95.0). It is **NOT locked**: per its §10
-the one remaining pre-LOCK step is **audit round 12**. No coordinator code exists yet. No work
-landed between 2026-08-27 and 2026-12-04.
+**Status 2026-12-05:** **spec #6 is DRAFT rev 14** with its compiled port skeleton
+(`docs/superpowers/specs/2026-08-27-spec6-fn-coordinator.md`, `…-spec6-port-skeleton.rs` — 16/16
+under `rustc --test` on 1.95.0 — and `…-spec6-port-skeleton.measure.py`, which measures the
+skeleton's teeth instead of claiming them). **Audit round 12** ran 2026-12-04 and found the spec
+NOT ready to LOCK (3 blockers, 3 majors: `2026-12-04-spec6-audit-round-12.md`); rev 14 is the
+response, plus a re-derivation of every matrix row from the consumer of the stage outcome.
+Operator decision 2026-12-05 (spec OQ-5): the pre-marker `Conflict → RecomputeOnce` mechanism is
+**out of CS-4 and into CS-5**. The spec is still **NOT locked** — the remaining pre-LOCK step is
+an audit round **independent of the authoring model lineage** (round 12 and rev 14 were not).
+No coordinator code exists yet.
 
-**Next concrete move:** run audit round 12 and LOCK spec #6, then implement per its §7 —
+**Next concrete move:** independent audit round 13 and LOCK spec #6, then implement per its §7 —
 **CS-4a** scaffolding (engine, 5 ports, reducer family, fakes, the Appendix-A drift scan) →
 **CS-4b** twin-DB harness, RED-first → **CS-4c** the flip, routing exactly ONE command
 (`fiscalize`) through the coordinator (one wiring commit, zero migrations) → **CS-4d** doc sync.
@@ -83,7 +88,7 @@ operational layer is decomposed below under CS-9+.
   reachability unproven); `PRRO_GATE-9xl` (full CS-3-vs-documentation reconciliation — CS-3 outgrew
   its spec family).
 
-## CS-4 · The coordinator (spec #6) 🟡 — spec DRAFT rev 13 on main, not locked; no code
+## CS-4 · The coordinator (spec #6) 🟡 — spec DRAFT rev 14, not locked; no code
 - Author **spec #6** (coordinator command-lifecycle + `admission = f(axes)` + anti-god-object
   contract + `TransitionPlan` fencing).
 - Implement the **thin** per-FN coordinator: pure-domain oracle for decisions, ports for I/O, no
@@ -95,6 +100,11 @@ operational layer is decomposed below under CS-9+.
 - Move `inline`, `drain`, `probe`, `fleet/admin`, `boot` through the coordinator **one at a time**.
 - Split the overloaded `NodeMode` into the orthogonal axes (connectivity / session / holds /
   recovery / shift) → `admission = f(axes)`.
+- **Pre-marker recompute** (moved here from CS-4 by operator decision 2026-12-05, spec #6 OQ-5):
+  when a family's stage guards stop being the in-tx authority (backstop removal), add
+  `Conflict → RecomputeOnce` for it — bounded ≤1, then a typed `Refuse(ConcurrentStateChange)`.
+  Per phase it needs a named producer, a zero-write guarantee for the conflicting envelope, a
+  disposition for the second conflict, and a harness that reaches it (spec #6 §5.4).
 - **EXIT:** the ~8 FSMs are now **one machine**; single-writer is **structurally** enforced (not by
   discipline); the seam-races that broke B11 are gone.
 

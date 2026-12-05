@@ -274,7 +274,7 @@ Two findings are not rows:
 | B3 | §5.1 (25 variants), §5.1.1 (20 kinds), §5.1.1a, §5.1.2, §6.1, A.5 rewritten from the artifact |
 | M1 | scriptable `FakeStore`; lanes branch on the matrix value; golden table + full sweep; `…port-skeleton.measure.py` |
 | M2 | sealed types defined inside private `mod delivery`; probes S01-S03 |
-| M3 | `RecomputeOnce` / `PostMarkerResolutionOwned` / `BenignDrop` / `P6Committed` removed; §5.4 rewritten; **OQ-5** opened |
+| M3 | `RecomputeOnce` / `PostMarkerResolutionOwned` / `BenignDrop` / `P6Committed` removed; §5.4 rewritten; **OQ-5** opened, then resolved by the operator 2026-12-05: recompute is a CS-5 item |
 | §4, §5 minors | fixed in place |
 
 ### Measured after the fix (`python3 docs/superpowers/specs/2026-08-27-spec6-port-skeleton.measure.py`, rustc 1.95.0)
@@ -307,5 +307,5 @@ harness, not from this artifact.
 
 ### Status after rev 14
 
-Not locked. Open: **OQ-5** (ratify the removal of recompute from CS-4, or have it specified in
-full) and an audit round by a reviewer independent of the authoring model lineage.
+Not locked. **OQ-5 is resolved** (operator, 2026-12-05): recompute moves to CS-5 — spec §10.
+Still open: an audit round by a reviewer independent of the authoring model lineage.

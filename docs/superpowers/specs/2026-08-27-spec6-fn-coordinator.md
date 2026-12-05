@@ -43,8 +43,8 @@ report's addendum):
 - **[M2] the sealed values live in the private `delivery` module**; fabricating any of them from
   a sibling module is E0451.
 - **[M3] one conflict story.** `RecomputeOnce`, `PostMarkerResolutionOwned`, `BenignDrop` and
-  the phase `P6Committed` are REMOVED — none has a live producer (§5.4; **OQ-5** in §10 asks for
-  this to be ratified). `ApplyOutcome::Conflict` has exactly two producers in CS-4: the F-begin
+  the phase `P6Committed` are REMOVED — none has a live producer (§5.4). **OQ-5, resolved by
+  the operator 2026-12-05: recompute moves to CS-5** (§10). `ApplyOutcome::Conflict` has exactly two producers in CS-4: the F-begin
   duplicate insert and the P8 authority miss.
 - **New from the re-derivation** (not in the round-12 report):
   - `EmptyCommit(ApplyStaleGeneration)` is **not terminal**. `stage_send.rs:1992-1993` discards
@@ -1086,7 +1086,8 @@ match, no wildcard (R6-11).
 P1/P1′/P2/P6-pre, bounded ≤1, then a typed `Refuse(ConcurrentStateChange)`. It becomes necessary
 only when the reducer's out-of-tx decision REPLACES the in-tx guard, and it needs three things
 this spec does not have: a named producer per phase, a zero-write guarantee for the conflicting
-envelope, and a disposition for the second conflict. **OQ-5** (§10).
+envelope, and a disposition for the second conflict. Operator decision 2026-12-05 (**OQ-5**,
+§10): it is a CS-5 item and CS-4 must not implement it.
 
 ---
 
@@ -1376,25 +1377,27 @@ pretending otherwise).
 
 ## 10. Status
 
-OQ-1..4 resolved.
-
 **Audit round 12** (2026-12-04, `2026-12-04-spec6-audit-round-12.md`): NOT ready to LOCK — 3
 blockers, 3 majors. **Rev 14 is the response**, plus the row re-derivation that round asked for;
 the report's addendum lists every row's verdict and where each finding was fixed.
 
-**OQ-5 (open — operator / next auditor).** Rev 14 removes `Conflict → RecomputeOnce` from CS-4
-(§5.4) rather than specifying it. The alternative is to keep it and add what it lacks: a named
-producer per phase, a zero-write guarantee for the conflicting envelope, a disposition for the
-second conflict, and a harness that can reach it. The recommendation is removal: CS-4 is
+**OQ-5 — RESOLVED (operator decision, 2026-12-05): `Conflict → RecomputeOnce` moves to CS-5.**
+Rev 14 removed it from CS-4 (§5.4) rather than specifying it; the alternative was to keep it
+and add what it lacks. The reasons the removal was recommended, and now stands: CS-4 is
 behaviour-neutral, the live path has no recompute, and while the stage guards still decide in-tx
-there is nothing for a recompute to correct. This is a DESIGN decision, not a defect fix — the
-one item of rev 14 that should be ratified explicitly.
+there is nothing for a recompute to correct. Binding consequences:
+- CS-4 implements **no** recompute and **no** apply retry (R6-11); a pre-marker `Conflict`
+  outside the two rows of §5.1.3 is `Unmapped`.
+- CS-5 owns it, together with backstop removal, and must specify per phase: the named producer,
+  the zero-write guarantee for the conflicting envelope, the disposition of the second conflict,
+  and a harness that reaches it. Recorded in the roadmap's CS-5 section.
+
+OQ-1..5 are all resolved.
 
 **Remaining pre-LOCK steps:**
-1. OQ-5.
-2. An audit round independent of the authoring model lineage. Round 12 and this revision's
+1. An audit round independent of the authoring model lineage. Round 12 and this revision's
    re-derivation were not; they are decorrelated by method only.
-3. Two things the re-derivation did not cover: the reducer's refusal table §4.2 against the
+2. Two things the re-derivation did not cover: the reducer's refusal table §4.2 against the
    pre-mint gates (`inline.rs:769/:778`) and `BuildReject` (`:695-712`), and the §7.2 harness
    design.
 
