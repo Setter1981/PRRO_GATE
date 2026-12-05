@@ -4,7 +4,7 @@ Scope: bringing the Rust binary (`prro`) up on a clean machine and registering a
 number (FN) on it. Everything below was driven against the real binary on 2026-12-05 except
 the steps marked **not driven here** (they need the operator's key and a live DPS).
 
-The config is **TOML**. Start from `ops/prro.example.toml`. The `ops/config.*.yaml` files
+The config is **TOML**. Start from `rust/prro/etc/prro.example.toml`. The `ops/config.*.yaml` files
 belong to the retired Python gateway and are not read by this binary.
 
 ## 1. Install and start — no register needed yet

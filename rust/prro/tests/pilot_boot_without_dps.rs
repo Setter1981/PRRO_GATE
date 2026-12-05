@@ -213,13 +213,13 @@ async fn lazy_channel_rejects_a_malformed_endpoint() {
     );
 }
 
-/// The committed example config (`ops/prro.example.toml`) parses against the live schema and
-/// describes a gateway that actually serves: supervisor on, a DPS endpoint, one loopback
-/// REST listener. Before it there was no working sample for the Rust binary in the repo.
+/// The committed example config (`rust/prro/etc/prro.example.toml`) parses against the live
+/// schema and describes a gateway that actually serves: supervisor on, a DPS endpoint, one
+/// loopback REST listener. Before, the sample held only the M1 minimum — a binary that idles.
 #[test]
 fn committed_example_config_parses_and_describes_a_serving_gateway() {
-    let cfg = AppConfig::from_toml(include_str!("../../../ops/prro.example.toml"))
-        .expect("ops/prro.example.toml must parse");
+    let cfg = AppConfig::from_toml(include_str!("../etc/prro.example.toml"))
+        .expect("etc/prro.example.toml must parse");
     assert!(cfg.supervisor.enabled, "the example enables the supervisor");
     assert_eq!(
         cfg.supervisor
