@@ -96,12 +96,51 @@ where
         );
     }
 
-    // Open the live DPS channel — eager connect, hard-fail on a bad endpoint.
-    let dps: Arc<dyn DpsChannel> = Arc::new(
-        GrpcDpsChannel::connect(&endpoint, Duration::from_secs(timeout_secs))
+    // Open the live DPS channel. Eager connect first: on the ordinary path a wrong host is
+    // visible at boot. If that fails, an OUTAGE must not stop the boot — a register rebooted
+    // while the network is down still has to come up and sell offline — so fall back to a
+    // channel that dials on demand. A MALFORMED endpoint fails the lazy constructor too
+    // (same validation), so a config error still hard-fails here.
+    let timeout = Duration::from_secs(timeout_secs);
+    let dps: Arc<dyn DpsChannel> = match GrpcDpsChannel::connect(&endpoint, timeout).await {
+        Ok(channel) => Arc::new(channel),
+        Err(eager) => {
+            let lazy = GrpcDpsChannel::connect_lazy(&endpoint, timeout).map_err(|e| {
+                anyhow::anyhow!("supervisor: DPS connect to {endpoint} failed: {e:?}")
+            })?;
+            tracing::error!(
+                target: "prro::runtime::supervisor",
+                endpoint = %endpoint,
+                error = ?eager,
+                "supervisor: DPS unreachable at boot — starting anyway; the channel dials on demand"
+            );
+            let payload = serde_json::json!({
+                "endpoint": endpoint,
+                "error": format!("{eager:?}"),
+            })
+            .to_string();
+            // Best-effort: the outage must not be turned into a boot failure by its own
+            // audit row.
+            if let Err(e) = audit_log::append(
+                app.db(),
+                "supervisor",
+                "dps_channel",
+                "SUPERVISOR_DPS_UNREACHABLE_AT_BOOT",
+                Severity::Warning,
+                None,
+                Some(&payload),
+            )
             .await
-            .map_err(|e| anyhow::anyhow!("supervisor: DPS connect to {endpoint} failed: {e:?}"))?,
-    );
+            {
+                tracing::error!(
+                    target: "prro::runtime::supervisor",
+                    error = %e,
+                    "supervisor: outage audit row failed (non-fatal)"
+                );
+            }
+            Arc::new(lazy)
+        }
+    };
 
     // Build the per-FN bindings (operator EDS keys) from the secure DB.
     let registry = Arc::new(
