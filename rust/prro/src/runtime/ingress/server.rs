@@ -134,6 +134,50 @@ pub async fn serve(
         .map_err(|e| anyhow::anyhow!("ingress server serve error: {e}"))
 }
 
+/// Machine code every route of a not-provisioned listener answers with.
+pub const FN_NOT_PROVISIONED: &str = "FN_NOT_PROVISIONED";
+
+/// The router of a listener whose fiscal number is NOT registered in
+/// `fiscal_number_config`: every path and method answers `503 FN_NOT_PROVISIONED`.
+///
+/// It carries NO [`IngressState`] — no pools, no write path — so nothing a client sends to
+/// an unregistered FN can reach the inbox or the ledger. That is the property the old
+/// "refuse to boot" rule protected; the gateway now stays up and SAYS what is missing
+/// instead of exiting.
+pub fn unprovisioned_router(fiscal_number: String) -> Router {
+    Router::new().fallback(move || {
+        let fiscal_number = fiscal_number.clone();
+        async move {
+            adapter_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                FN_NOT_PROVISIONED,
+                format!(
+                    "fiscal number {fiscal_number} is not registered on this gateway — run                      `prro admin add-fn` and `prro admin add-operator`, then restart the service"
+                ),
+            )
+        }
+    })
+}
+
+/// Serve [`unprovisioned_router`] on an already-bound listener until the shutdown watch
+/// flips. Same lifecycle contract as [`serve`].
+pub async fn serve_unprovisioned(
+    listener: TcpListener,
+    fiscal_number: String,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> anyhow::Result<()> {
+    axum::serve(listener, unprovisioned_router(fiscal_number))
+        .with_graceful_shutdown(async move {
+            while !*shutdown_rx.borrow() {
+                if shutdown_rx.changed().await.is_err() {
+                    break;
+                }
+            }
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("ingress server (not provisioned) serve error: {e}"))
+}
+
 /// `POST /v1/ingress/:source` — deserialise the wire DTO, run the piece-5a
 /// core, render the response.  Adapter-level rejections (unknown source,
 /// malformed JSON) mint a fresh `request_id` for correlation and render the

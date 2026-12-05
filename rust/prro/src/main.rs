@@ -379,6 +379,42 @@ enum AdminCmd {
         fiscal_number: String,
     },
 
+    /// Pilot stand — register a fiscal number (first install).  Inserts the
+    /// `fiscal_number_config` row that `add-operator`, `bootstrap-defaults` and the
+    /// ingress listener all require.  Run it BEFORE `add-operator`.
+    AddFn {
+        #[arg(long)]
+        config: PathBuf,
+        /// Fiscal number — exactly 10 digits.
+        #[arg(long = "fn")]
+        fiscal_number: String,
+        /// Tax number of the business (ЄДРПОУ / РНОКПП) — 8 to 12 digits.
+        #[arg(long)]
+        tax_number: String,
+        /// `test` or `prod`.  Required: there is no default, the choice is explicit.
+        #[arg(long)]
+        fiscal_mode: String,
+        /// VAT payer INN — exactly 12 digits; omit for a non-VAT payer.
+        #[arg(long)]
+        vat_payer_inn: Option<String>,
+        #[arg(long)]
+        org_name: Option<String>,
+        #[arg(long)]
+        point_name: Option<String>,
+        #[arg(long)]
+        org_address: Option<String>,
+        /// Forbid offline mode for this register (offline is allowed by default).
+        #[arg(long, default_value_t = false)]
+        no_offline: bool,
+        #[arg(long, default_value_t = false)]
+        national_check: bool,
+        #[arg(long, default_value_t = false)]
+        tsp: bool,
+        #[arg(long, default_value_t = 0)]
+        min_offline_codes: i64,
+        #[arg(long, default_value_t = 0)]
+        max_offline_codes: i64,
+    },
     /// W4-Z0 — explicit per-FN defaults bootstrap (recovery from
     /// failed `add-operator` bootstrap, or operator-driven re-seed).
     BootstrapDefaults {
@@ -1006,6 +1042,47 @@ async fn main() -> anyhow::Result<()> {
                 }
             },
 
+            AdminCmd::AddFn {
+                config,
+                fiscal_number,
+                tax_number,
+                fiscal_mode,
+                vat_payer_inn,
+                org_name,
+                point_name,
+                org_address,
+                no_offline,
+                national_check,
+                tsp,
+                min_offline_codes,
+                max_offline_codes,
+            } => {
+                let fiscal_mode = prro::db::models::enums::FiscalMode::from_sql_str(&fiscal_mode)
+                    .ok_or_else(|| {
+                    anyhow::anyhow!("--fiscal-mode must be `test` or `prod`, got {fiscal_mode:?}")
+                })?;
+                w4z0_dispatch(
+                    prro::admin_w4_z0::run_add_fn(
+                        &config,
+                        prro::db::repositories::fiscal_number_config::NewFnConfig {
+                            fiscal_number,
+                            tax_number,
+                            vat_payer_inn,
+                            fiscal_mode,
+                            org_name,
+                            point_name,
+                            org_address,
+                            tsp_enabled: tsp,
+                            offline_enabled: !no_offline,
+                            national_check_enabled: national_check,
+                            min_offline_codes,
+                            max_offline_codes,
+                        },
+                    )
+                    .await,
+                    "add-fn",
+                )
+            }
             AdminCmd::BootstrapDefaults {
                 config,
                 fiscal_number,

@@ -110,6 +110,21 @@ pub enum CfgAdminError {
     )]
     ProtectedSlotKind(String, i64, bool, bool),
 
+    #[error("admin: fiscal_number {0:?} is already registered in fiscal_number_config")]
+    DuplicateFiscalNumber(String),
+
+    #[error("admin: fiscal_number {0:?} must be exactly 10 digits")]
+    InvalidFiscalNumber(String),
+
+    #[error("admin: tax_number {0:?} must be 8 to 12 digits")]
+    InvalidTaxNumber(String),
+
+    #[error("admin: vat_payer_inn {0:?} must be exactly 12 digits")]
+    InvalidVatPayerInn(String),
+
+    #[error("admin: offline code range min={0} max={1} is invalid (need 0 <= min <= max)")]
+    InvalidOfflineCodeRange(i64, i64),
+
     #[error("admin(w4-z0): infrastructure: {0}")]
     Infrastructure(String),
 }
@@ -1104,6 +1119,104 @@ pub async fn run_show_outgress_profile(
 
 pub async fn run_bootstrap_defaults(cfg: &Path, fn_id: String) -> Result<(), CfgAdminError> {
     with_pools!(cfg, pm, ps, { bootstrap_defaults(&pm, &ps, &fn_id).await })
+}
+
+// ─── first install: register a fiscal number ──────────────────────
+
+fn all_digits(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+pub async fn run_add_fn(
+    cfg: &Path,
+    new: crate::db::repositories::fiscal_number_config::NewFnConfig,
+) -> Result<(), CfgAdminError> {
+    with_pools!(cfg, pm, ps, { add_fn(&pm, &ps, &new).await })
+}
+
+/// Pilot stand (2026-12-05) — register a fiscal number on a fresh install.
+///
+/// Before this command nothing outside test code inserted a `fiscal_number_config` row,
+/// while `add-operator`, `bootstrap-defaults` and the ingress listener all REQUIRE one: a
+/// clean database could only be provisioned with hand-written SQL.
+///
+/// Inserts the config row, seeds the per-FN defaults (tax groups, payment slots, outgress
+/// profile — the same idempotent `bootstrap_fn_defaults` that `add-operator` runs) and
+/// writes one `ADMIN_FN_REGISTERED` audit row. Seeding here means a REGISTERED FN always
+/// has its D1 cash slot, so the ingress listener's boot preflight passes from this point
+/// on. The `node_state` row is created by the next boot (`App::boot`).
+///
+/// The two databases are not one transaction. If the seed fails after the row is written
+/// the error says so; `prro admin bootstrap-defaults` is the recovery.
+///
+/// The checks mirror the table's CHECK constraints so a typo is a typed usage error, not a
+/// raw SQLite constraint failure.
+pub async fn add_fn(
+    pool_main: &SqlitePool,
+    pool_secure: &SqlitePool,
+    new: &crate::db::repositories::fiscal_number_config::NewFnConfig,
+) -> Result<(), CfgAdminError> {
+    use crate::db::repositories::fiscal_number_config as fn_repo;
+
+    if new.fiscal_number.len() != 10 || !all_digits(&new.fiscal_number) {
+        return Err(CfgAdminError::InvalidFiscalNumber(
+            new.fiscal_number.clone(),
+        ));
+    }
+    if !(8..=12).contains(&new.tax_number.len()) || !all_digits(&new.tax_number) {
+        return Err(CfgAdminError::InvalidTaxNumber(new.tax_number.clone()));
+    }
+    if let Some(inn) = new.vat_payer_inn.as_deref() {
+        if inn.len() != 12 || !all_digits(inn) {
+            return Err(CfgAdminError::InvalidVatPayerInn(inn.to_string()));
+        }
+    }
+    if new.min_offline_codes < 0 || new.max_offline_codes < new.min_offline_codes {
+        return Err(CfgAdminError::InvalidOfflineCodeRange(
+            new.min_offline_codes,
+            new.max_offline_codes,
+        ));
+    }
+    let existing = fn_repo::get(pool_main, &new.fiscal_number)
+        .await
+        .map_err(|e| CfgAdminError::Infrastructure(format!("FN existence check: {e}")))?;
+    if existing.is_some() {
+        return Err(CfgAdminError::DuplicateFiscalNumber(
+            new.fiscal_number.clone(),
+        ));
+    }
+
+    fn_repo::insert(pool_main, new)
+        .await
+        .map_err(|e| CfgAdminError::Infrastructure(format!("fiscal_number_config insert: {e}")))?;
+
+    crate::runtime::bootstrap::bootstrap_fn_defaults(pool_secure, &new.fiscal_number)
+        .await
+        .map_err(|e| {
+            CfgAdminError::Infrastructure(format!(
+                "fiscal number {} IS registered, but seeding its defaults failed: {e} — run \
+                 `prro admin bootstrap-defaults --fn {}`",
+                new.fiscal_number, new.fiscal_number
+            ))
+        })?;
+
+    let payload = serde_json::json!({
+        "fn": new.fiscal_number,
+        "tax_number": new.tax_number,
+        "fiscal_mode": new.fiscal_mode.as_str(),
+        "offline_enabled": new.offline_enabled,
+        "min_offline_codes": new.min_offline_codes,
+        "max_offline_codes": new.max_offline_codes,
+    })
+    .to_string();
+    audit_info(
+        pool_main,
+        "operator",
+        &new.fiscal_number,
+        "ADMIN_FN_REGISTERED",
+        &payload,
+    )
+    .await
 }
 
 // ─── recovery: standalone bootstrap-defaults command ──────────────
