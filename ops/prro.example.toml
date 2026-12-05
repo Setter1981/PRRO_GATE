@@ -1,0 +1,46 @@
+# prro gateway — example configuration for the Rust binary (`prro serve --config <this file>`).
+#
+# The format is TOML. `ops/config.*.yaml` belong to the retired Python gateway and are NOT
+# read by this binary. This file is parsed by a test (`pilot_boot_without_dps`), so it cannot
+# drift from the config schema.
+#
+# First run, in order (see docs/operations/FIRST_RUN_RUNBOOK.md):
+#   prro migrate --config prro.toml
+#   prro doctor  --config prro.toml
+#   prro admin add-fn       --config prro.toml --fn <FN> --tax-number <TN> --fiscal-mode test
+#   prro admin add-operator --config prro.toml ...
+#   prro serve   --config prro.toml
+
+app_name = "prro"
+version = "0.1.0"
+
+[database]
+# Main ledger and the secure DB (operator keys, payment slots). Keep them on a local disk.
+db_path = "var/prro.db"
+secure_db_path = "var/secure.db"
+
+[admin_ui]
+enabled = false
+listen = "127.0.0.1:8081"
+
+# One ingress listener per fiscal number. Loopback only (a non-loopback bind refuses to boot).
+# If the FN is not registered yet the gateway still starts, and this port answers
+# `503 FN_NOT_PROVISIONED` until `admin add-fn` + `admin add-operator` are run and the
+# service is restarted.
+[[listeners]]
+type = "rest_http"
+port = 8080
+driver_id = "pos-1"
+fn = "4000000001"
+listen_addr = "127.0.0.1"
+
+# The supervisor runs everything that matters: the HTTP ingress, boot recovery, the offline
+# drain, the return-online probe, auto-Z. With `enabled = false` the binary only idles.
+[supervisor]
+enabled = true
+
+[supervisor.dps]
+# REQUIRED when the supervisor is enabled. If DPS is unreachable at start the gateway boots
+# anyway and dials on demand; a malformed endpoint still fails the boot.
+endpoint = "https://dps.example.invalid:9443"
+request_timeout_seconds = 30

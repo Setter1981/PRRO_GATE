@@ -212,3 +212,23 @@ async fn lazy_channel_rejects_a_malformed_endpoint() {
         "typed, and names the cause: {err:#?}"
     );
 }
+
+/// The committed example config (`ops/prro.example.toml`) parses against the live schema and
+/// describes a gateway that actually serves: supervisor on, a DPS endpoint, one loopback
+/// REST listener. Before it there was no working sample for the Rust binary in the repo.
+#[test]
+fn committed_example_config_parses_and_describes_a_serving_gateway() {
+    let cfg = AppConfig::from_toml(include_str!("../../../ops/prro.example.toml"))
+        .expect("ops/prro.example.toml must parse");
+    assert!(cfg.supervisor.enabled, "the example enables the supervisor");
+    assert_eq!(
+        cfg.supervisor
+            .require_dps_endpoint()
+            .expect("endpoint present"),
+        Some("https://dps.example.invalid:9443".to_string())
+    );
+    assert_eq!(cfg.listeners.len(), 1);
+    assert_eq!(cfg.listeners[0].fiscal_number, "4000000001");
+    assert_eq!(cfg.listeners[0].listen_addr, "127.0.0.1");
+    prro::config::validate_rs2_loopback_binds(&cfg.listeners).expect("loopback bind");
+}

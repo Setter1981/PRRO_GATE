@@ -1,0 +1,86 @@
+# First run — installing the gateway and adding a register
+
+Scope: bringing the Rust binary (`prro`) up on a clean machine and registering a fiscal
+number (FN) on it. Everything below was driven against the real binary on 2026-12-05 except
+the steps marked **not driven here** (they need the operator's key and a live DPS).
+
+The config is **TOML**. Start from `ops/prro.example.toml`. The `ops/config.*.yaml` files
+belong to the retired Python gateway and are not read by this binary.
+
+## 1. Install and start — no register needed yet
+
+```bash
+prro migrate --config prro.toml      # creates and migrates both databases
+prro doctor  --config prro.toml      # config / DB / lock / listen-port preflight
+prro serve   --config prro.toml      # runs until SIGINT / SIGTERM
+```
+
+The service starts even when:
+
+- **DPS is unreachable.** Logged at ERROR, audit row `SUPERVISOR_DPS_UNREACHABLE_AT_BOOT`;
+  the channel dials on demand. A *malformed* endpoint still fails the start.
+- **The FN of a `[[listeners]]` entry is not registered yet.** Logged at ERROR, audit row
+  `INGRESS_LISTENER_FN_NOT_PROVISIONED`. That port answers every request with
+
+  ```
+  HTTP 503  {"ok":false,"error_code":"FN_NOT_PROVISIONED", ...}
+  ```
+
+  Nothing sent to it reaches the inbox or the ledger.
+
+The start still fails — on purpose — for: a non-loopback listener address, two listeners
+for one FN, an invalid `driver_id`, a port that cannot be bound, a malformed DPS endpoint,
+and a *registered* FN whose payment slots are broken (slot 1 must be cash).
+
+`[supervisor] enabled = true` is required for the HTTP ingress; with it off the binary idles.
+
+## 2. Add a register (FN)
+
+Admin commands take the same single-instance lock as `serve`, so **stop the service first**.
+The operator registry and the listeners are built once at start, so the new FN is picked up
+by the next start. Adding an FN to a running service is not implemented.
+
+```bash
+# stop the service, then:
+
+prro admin add-fn --config prro.toml \
+    --fn 4000000001 --tax-number 12345678 --fiscal-mode test \
+    [--vat-payer-inn 123456789012] [--org-name ...] [--point-name ...] [--org-address ...] \
+    [--no-offline] [--national-check] [--tsp] \
+    [--min-offline-codes N] [--max-offline-codes N]
+
+prro admin add-operator --config prro.toml \
+    --fn 4000000001 --inn 3456789012 --name "Cashier" --key-path /path/to/key.dat
+    # the key password is typed by the operator at the prompt (see admin-runbook.md §6a)
+
+prro serve --config prro.toml
+```
+
+`add-fn`:
+
+- `--fn` is exactly 10 digits, `--tax-number` 8–12 digits, `--vat-payer-inn` 12 digits,
+  `0 <= min-offline-codes <= max-offline-codes`. A violation is exit 64 with nothing written.
+- `--fiscal-mode` is required and has no default: `test` and `prod` are different registers
+  and must live in different databases.
+- registering the same FN twice is refused (exit 64); the first row is left as it was.
+- it also seeds the FN's default tax groups, payment slots and outgress profile, and writes
+  an `ADMIN_FN_REGISTERED` audit row. If that seeding fails after the FN row was written the
+  error says so; `prro admin bootstrap-defaults --fn <FN>` finishes the job.
+
+Add a `[[listeners]]` entry for the FN in `prro.toml` if it is not there already.
+
+## 3. What each stage looks like from outside
+
+| State | `GET /v1/status/<FN>` | `POST /v1/ingress/webcheck` |
+|---|---|---|
+| FN not registered | 503 `FN_NOT_PROVISIONED` | 503 `FN_NOT_PROVISIONED` |
+| FN registered, no operator key | 200, `node_mode`, `shift_state: CLOSED` | 503 `OPERATOR_NOT_REGISTERED` — **not driven here** (documented in admin-runbook.md §6a) |
+| FN + operator, DPS reachable | 200 | fiscalizes — **not driven here** |
+
+## 4. Not covered by this runbook
+
+- Service unit / autostart, log rotation, key rotation, moving to another machine.
+- Behaviour of a sale while DPS is down (today: no automatic switch to offline — the
+  operator enters offline with `prro admin go-offline`).
+- Live DPS checks: `prro doctor --config prro.toml --live --fn <FN>` (read-only probes) and
+  `docs/operations/LIVE_DPS_SMOKE_RUNBOOK.md`.
