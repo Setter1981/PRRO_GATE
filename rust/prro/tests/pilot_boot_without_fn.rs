@@ -134,9 +134,11 @@ async fn unprovisioned_router_answers_503_on_every_route() {
         assert_eq!(json["ok"], false, "{method} {path}");
         assert_eq!(json["error_code"], FN_NOT_PROVISIONED, "{method} {path}");
         let msg = json["error_message"].as_str().expect("message");
-        assert!(
-            msg.contains(FN) && msg.contains("add-fn") && msg.contains("add-operator"),
-            "the message names the FN and the commands to run: {msg}"
+        assert_eq!(
+            msg,
+            "fiscal number 4000000001 is not registered on this gateway — run `prro admin \
+             add-fn` and `prro admin add-operator`, then restart the service",
+            "the message names the FN and the commands to run, verbatim"
         );
     }
 }

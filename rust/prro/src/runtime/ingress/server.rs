@@ -152,7 +152,8 @@ pub fn unprovisioned_router(fiscal_number: String) -> Router {
                 StatusCode::SERVICE_UNAVAILABLE,
                 FN_NOT_PROVISIONED,
                 format!(
-                    "fiscal number {fiscal_number} is not registered on this gateway — run                      `prro admin add-fn` and `prro admin add-operator`, then restart the service"
+                    "fiscal number {fiscal_number} is not registered on this gateway — run \
+                     `prro admin add-fn` and `prro admin add-operator`, then restart the service"
                 ),
             )
         }
