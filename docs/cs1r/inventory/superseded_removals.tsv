@@ -29,13 +29,11 @@
 #     retired when a listener for an unregistered FN stopped failing the boot; superseded by
 #     `pilot_boot_without_fn::unregistered_fn_listener_boots_not_provisioned_and_reaches_no_ledger`.
 #     Pruned here once #400 merged (origin/main 1895a957).
-# Their supersession records live in those commits + this file's git history. An EMPTY registry
-# (no removals pending vs origin/main) is handled by the gate (see the empty-registry guard in
-# inventory_gate.sh + the teeth in inventory_gate_teeth.sh).
-#
-# Pending vs origin/main (prune once the pilot-P1 PR merges): 4 rows below — the tests that
-# pinned "exactly one active operator per register", retired by secure migration 022.
-prro::migration_020_operators	migration_020_creates_partial_active_unique_index	prro::migration_022_operators_primary_role	the_one_active_operator_index_is_replaced_by_two_narrower_ones	Operator rulings 2026-12-05/06: a register has a primary operator and several additional ones, each with their own key. Secure migration 022 replaces the one-active-operator-per-register index, so this pin of the old rule is retired; the replacement pins the new rule at the same layer.
-prro::operators_multi_cashier_history	two_active_rows_for_same_fn_rejected_by_partial_unique	prro::migration_022_operators_primary_role	two_active_primaries_on_one_register_are_rejected	Operator rulings 2026-12-05/06: a register has a primary operator and several additional ones, each with their own key. Secure migration 022 replaces the one-active-operator-per-register index, so this pin of the old rule is retired; the replacement pins the new rule at the same layer.
-prro::repo_operators	duplicate_active_cashier_on_same_fn_returns_typed_conflict	prro::repo_operators_primary_role	the_same_cashier_twice_on_one_register_is_a_typed_conflict	Operator rulings 2026-12-05/06: a register has a primary operator and several additional ones, each with their own key. Secure migration 022 replaces the one-active-operator-per-register index, so this pin of the old rule is retired; the replacement pins the new rule at the same layer.
-prro::admin_add_operator	duplicate_active_cashier_for_same_fn_rejected	prro::admin_add_operator_additional	the_same_cashier_twice_is_refused_and_writes_nothing	Operator rulings 2026-12-05/06: a register has a primary operator and several additional ones, each with their own key. Secure migration 022 replaces the one-active-operator-per-register index, so this pin of the old rule is retired; the replacement pins the new rule at the same layer.
+#   * 4 pilot-P1 rows (#402) — the tests that pinned "exactly one active operator per register"
+#     (`migration_020_operators`, `operators_multi_cashier_history`, `repo_operators`,
+#     `admin_add_operator`), retired by secure migration 022 and superseded by tests in
+#     `migration_022_operators_primary_role`, `repo_operators_primary_role` and
+#     `admin_add_operator_additional`. Pruned here once #402 merged (origin/main 9967ffcd).
+# Their supersession records live in those commits + this file's git history. The registry is
+# currently EMPTY (no removals pending vs origin/main); the gate handles that (see the
+# empty-registry guard in inventory_gate.sh + the teeth in inventory_gate_teeth.sh).
