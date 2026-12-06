@@ -13,6 +13,7 @@
 
 use std::sync::Arc;
 
+use chrono::{DateTime, Utc};
 use zeroize::Zeroizing;
 
 use crate::crypto::errors::{CryptoError, SealKind};
@@ -60,6 +61,19 @@ struct SigningSessionInner {
     param_d: Zeroizing<[u8; 32]>,
     /// Operator's signing certificate, DER-encoded.
     cert_der: Vec<u8>,
+    /// `notAfter` of [`Self::cert_der`]. `Some` for every session built by a production
+    /// constructor (they refuse a certificate whose validity cannot be read); `None` only
+    /// for [`SigningSession::new_for_test`], whose certificate is a stand-in.
+    cert_valid_to: Option<DateTime<Utc>>,
+}
+
+/// Read `notAfter` from a DER-encoded X.509 certificate. `None` when the certificate or
+/// its date cannot be parsed.
+pub fn cert_valid_to_from_der(cert_der: &[u8]) -> Option<DateTime<Utc>> {
+    let fields = prro_crypto::cms::envelope::parse_cert_basic_fields(cert_der).ok()?;
+    DateTime::parse_from_rfc3339(&fields.valid_to)
+        .ok()
+        .map(|t| t.with_timezone(&Utc))
 }
 
 impl std::fmt::Debug for SigningSession {
@@ -89,6 +103,12 @@ impl SigningSession {
         &self.inner.cert_der
     }
 
+    /// When the signing certificate expires. `None` only for a session built by
+    /// [`Self::new_for_test`]; see [`cert_valid_to_from_der`].
+    pub fn cert_valid_to(&self) -> Option<DateTime<Utc>> {
+        self.inner.cert_valid_to
+    }
+
     /// Crate-internal accessor; the in-process provider reads this when
     /// constructing a `DstuInProcessSigner`.  External callers MUST NOT
     /// see plaintext key bytes — `pub(crate)` is the wall.
@@ -107,12 +127,35 @@ impl SigningSession {
     /// from production code already had the plaintext private scalar
     /// in hand, so this constructor neither weakens the seal boundary
     /// nor leaks anything.
+    ///
+    /// The session carries NO certificate end date (`cert_valid_to() == None`), whatever
+    /// `cert_der` holds: test certificates are stand-ins and must not make a test depend
+    /// on the calendar. Use [`Self::new_for_test_valid_until`] to exercise key validity.
     pub fn new_for_test(operator_id: String, param_d: [u8; 32], cert_der: Vec<u8>) -> Self {
         Self {
             inner: Arc::new(SigningSessionInner {
                 operator_id,
                 param_d: Zeroizing::new(param_d),
                 cert_der,
+                cert_valid_to: None,
+            }),
+        }
+    }
+
+    /// Test-only, like [`Self::new_for_test`], but with an explicit certificate end date.
+    /// **Production must not call this.**
+    pub fn new_for_test_valid_until(
+        operator_id: String,
+        param_d: [u8; 32],
+        cert_der: Vec<u8>,
+        cert_valid_to: DateTime<Utc>,
+    ) -> Self {
+        Self {
+            inner: Arc::new(SigningSessionInner {
+                operator_id,
+                param_d: Zeroizing::new(param_d),
+                cert_der,
+                cert_valid_to: Some(cert_valid_to),
             }),
         }
     }
@@ -145,6 +188,12 @@ impl SigningSession {
                 reason: SealKind::MissingSigningCert,
             })?
             .to_vec();
+        // A key whose end date cannot be read is not usable (see `SealKind`).
+        let cert_valid_to =
+            cert_valid_to_from_der(&cert_der).ok_or_else(|| CryptoError::JksUnseal {
+                operator_id: operator_id.clone(),
+                reason: SealKind::UnreadableCertValidity,
+            })?;
         // Move the still-`Zeroizing<[u8; 32]>` scalar into the session
         // inner — no clone of the 32 secret bytes (mirrors `unseal_jks`).
         let param_d: Zeroizing<[u8; 32]> = extracted.param_d;
@@ -153,6 +202,7 @@ impl SigningSession {
                 operator_id,
                 param_d,
                 cert_der,
+                cert_valid_to: Some(cert_valid_to),
             }),
         })
     }
@@ -262,6 +312,9 @@ pub fn unseal_jks(sealed: SealedMaterial<'_>) -> Result<SigningSession, CryptoEr
         // container decrypted/parsed fine, it just carries no signing cert.
         .ok_or_else(|| make_err(SealKind::MissingSigningCert))?
         .to_vec();
+    // Same rule as `from_extracted`: no readable end date, no session.
+    let cert_valid_to = cert_valid_to_from_der(&cert_der)
+        .ok_or_else(|| make_err(SealKind::UnreadableCertValidity))?;
 
     // Move the still-Zeroizing<[u8; 32]> into the session inner.  No
     // clone of the 32 bytes — the Zeroizing<...> is moved.
@@ -271,6 +324,7 @@ pub fn unseal_jks(sealed: SealedMaterial<'_>) -> Result<SigningSession, CryptoEr
             operator_id,
             param_d: param_d_zeroizing,
             cert_der,
+            cert_valid_to: Some(cert_valid_to),
         }),
     })
 }
@@ -308,9 +362,14 @@ mod from_extracted_tests {
         ]
     }
 
+    /// A real certificate with `KeyUsage = digitalSignature`, so both the signing-cert
+    /// selector and the validity reader accept it.
+    const REAL_SIGNING_CERT: &[u8] =
+        include_bytes!("../../../prro_crypto/tests/fixtures/SELF_SIGNED1.cer");
+
     #[test]
     fn from_extracted_threads_operator_id_and_cert() {
-        let cert = sig_cert_der();
+        let cert = REAL_SIGNING_CERT.to_vec();
         let ek = ExtractedKey {
             format: ContainerFormat::Jks,
             param_d: Zeroizing::new([7u8; 32]),
@@ -326,6 +385,35 @@ mod from_extracted_tests {
             "operator_id must reach the SigningSession verbatim",
         );
         assert_eq!(s.cert_der(), cert.as_slice());
+        // Pilot P0 — a production session always carries its certificate's end date.
+        let valid_to = cert_valid_to_from_der(&cert).expect("the fixture's notAfter parses");
+        assert_eq!(s.cert_valid_to(), Some(valid_to));
+    }
+
+    /// Pilot P0 — a signing certificate whose validity cannot be read is NOT usable: the
+    /// session is refused (the key load fails) rather than built with an unknown end date
+    /// that the shift-open guard would have to trust.
+    #[test]
+    fn from_extracted_refuses_a_signing_cert_without_a_readable_end_date() {
+        let ek = ExtractedKey {
+            format: ContainerFormat::Jks,
+            param_d: Zeroizing::new([7u8; 32]),
+            // Selected by `signing_cert()` (it carries the KeyUsage extension), but it is
+            // not an X.509 certificate: there is no validity to read.
+            certs: vec![sig_cert_der()],
+        };
+        let err = SigningSession::from_extracted("INN-x".to_string(), ek)
+            .expect_err("no readable end date must fail closed");
+        assert!(
+            matches!(
+                err,
+                CryptoError::JksUnseal {
+                    reason: SealKind::UnreadableCertValidity,
+                    ..
+                }
+            ),
+            "typed refusal, got a different error kind"
+        );
     }
 
     /// RS-1 Piece 2 — an extracted key with NO certificate fails closed

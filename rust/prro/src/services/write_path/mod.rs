@@ -17,6 +17,7 @@ pub mod dispatch;
 pub mod error_routing;
 pub mod inline;
 pub(crate) mod inline_map;
+pub mod key_validity;
 
 pub use auto_z::{run_auto_z_if_over_limit, AutoZOutcome};
 pub mod kvt2_advance;

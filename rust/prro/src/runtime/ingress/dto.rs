@@ -239,6 +239,14 @@ pub struct StatusResponse {
     pub last_server_fiscal_no: Option<String>,
     /// The active offline session (`OPEN` / `DRAINING`), or `null` when online.
     pub offline_session: Option<OfflineSessionInfo>,
+    /// Pilot P0 — when the FN's signing key expires (RFC 3339, UTC); `null` when the
+    /// gateway holds no key for the FN (no operator registered, or the key failed to
+    /// load). Additive field.
+    pub key_valid_to: Option<String>,
+    /// Pilot P0 — `true` when the key expires in less than 15 days (WebCheck prints the
+    /// same warning on receipts). A shift cannot be OPENED once fewer than 36 hours
+    /// remain (`OPERATOR_KEY_EXPIRING`). Additive field.
+    pub key_expiry_warning: bool,
 }
 
 /// The active offline session indicator on [`StatusResponse`].  Read-only

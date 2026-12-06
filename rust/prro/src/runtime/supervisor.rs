@@ -302,7 +302,7 @@ where
     // `UnimplementedWritePath` fails the pin, which a raw `Arc::new` swap did not).
     let write_path: Arc<dyn WritePathEntry> =
         production_write_path(app.clone(), Arc::clone(&registry));
-    let bound_ingress = bind_rest_ingress(&app, &write_path).await?;
+    let bound_ingress = bind_rest_ingress(&app, &write_path, &registry).await?;
 
     // ── 5d: spawn the drain + return-online tick loops ──
     // The FN set is fixed at registry build time (read-only post-boot), so
@@ -498,6 +498,7 @@ enum IngressFront {
 async fn bind_rest_ingress(
     app: &App,
     write_path: &Arc<dyn WritePathEntry>,
+    registry: &BindingsRegistry,
 ) -> anyhow::Result<Vec<(TcpListener, IngressFront, String)>> {
     let listeners = app.config().listeners.clone();
 
@@ -627,6 +628,10 @@ async fn bind_rest_ingress(
                 driver_id,
                 protocol: Protocol::Rest,
                 write_path: Arc::clone(write_path),
+                // Pilot P0 — the status route reports when the FN's key expires.
+                key_valid_to: registry
+                    .get(&l.fiscal_number)
+                    .and_then(|b| b.sign_ctx.session.cert_valid_to()),
             }))
         } else {
             IngressFront::NotProvisioned {

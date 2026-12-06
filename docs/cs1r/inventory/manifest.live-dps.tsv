@@ -387,6 +387,7 @@ live-dps	prro	prro	config::tests::supervisor_enabled_with_endpoint_resolves	fals
 live-dps	prro	prro	config::tests::supervisor_enabled_without_endpoint_parses_but_startup_fails	false
 live-dps	prro	prro	crypto::session::from_extracted_tests::from_extracted_no_cert_fails_closed	false
 live-dps	prro	prro	crypto::session::from_extracted_tests::from_extracted_non_signing_cert_fails_closed	false
+live-dps	prro	prro	crypto::session::from_extracted_tests::from_extracted_refuses_a_signing_cert_without_a_readable_end_date	false
 live-dps	prro	prro	crypto::session::from_extracted_tests::from_extracted_threads_operator_id_and_cert	false
 live-dps	prro	prro	db::repositories::node_state::tests::decode_exact_32_is_ok_some	false
 live-dps	prro	prro	db::repositories::node_state::tests::decode_none_is_ok_none	false
@@ -612,6 +613,11 @@ live-dps	prro	prro	services::write_path::inline_map::tests::rejection_maps_to_si
 live-dps	prro	prro	services::write_path::inline_map::tests::send_outcome_routes_every_disposition	false
 live-dps	prro	prro	services::write_path::inline_map::tests::sign_error_crypto_is_signfailure_rest_internal	false
 live-dps	prro	prro	services::write_path::inline_map::tests::signer_refused_splits_cashier_mismatch_422_vs_structural_500	false
+live-dps	prro	prro	services::write_path::key_validity::tests::a_session_without_a_date_is_not_gated	false
+live-dps	prro	prro	services::write_path::key_validity::tests::only_shift_open_is_gated	false
+live-dps	prro	prro	services::write_path::key_validity::tests::shift_open_needs_strictly_more_than_36_hours	false
+live-dps	prro	prro	services::write_path::key_validity::tests::the_numbers_are_webchecks	false
+live-dps	prro	prro	services::write_path::key_validity::tests::warning_starts_below_15_days	false
 live-dps	prro	prro	services::write_path::mac_recovery::tests::hex_lower_round_trips	false
 live-dps	prro	prro	services::write_path::mac_recovery::tests::outcome_variants_are_distinct	false
 live-dps	prro	prro	services::write_path::mac_recovery::tests::regex_extract_decodes_byte_order_correctly	false
@@ -2072,6 +2078,15 @@ live-dps	prro	prro::pilot_cli_binary	add_fn_refusals_carry_their_exit_codes_and_
 live-dps	prro	prro::pilot_cli_binary	an_unknown_command_is_refused	false
 live-dps	prro	prro::pilot_cli_binary	migrate_then_add_fn_registers_the_register_as_typed	false
 live-dps	prro	prro::pilot_cli_binary	version_prints_the_package_version	false
+live-dps	prro	prro::pilot_key_validity	a_session_without_a_certificate_date_is_not_gated	false
+live-dps	prro	prro::pilot_key_validity	shift_open_is_refused_at_exactly_the_margin	false
+live-dps	prro	prro::pilot_key_validity	shift_open_is_refused_with_an_expired_key	false
+live-dps	prro	prro::pilot_key_validity	shift_opens_when_the_key_outlives_the_margin	false
+live-dps	prro	prro::pilot_key_validity	status_reports_the_key_end_date_and_warns_below_15_days	false
+live-dps	prro	prro::pilot_key_validity	the_end_date_is_read_from_the_certificate	false
+live-dps	prro	prro::pilot_key_validity	the_refusal_is_a_422	false
+live-dps	prro	prro::pilot_key_validity	the_running_service_reports_the_loaded_keys_end_date	false
+live-dps	prro	prro::pilot_key_validity	the_test_constructor_carries_no_date_and_the_explicit_one_carries_its_own	false
 live-dps	prro	prro::pilot_offline_full_drill_e2e	combined_pilot_gate_online_and_offline_cohorts_in_one_shift	false
 live-dps	prro	prro::pilot_offline_full_drill_e2e	pilot_offline_full_drill_go_offline_sell_return_go_online_drain_converges	false
 live-dps	prro	prro::pilot_offline_half_e2e	pilot_offline_sell_and_return_reachable_via_live_binding	false
