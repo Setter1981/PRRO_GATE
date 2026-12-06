@@ -1,0 +1,46 @@
+name: webcheck-tee
+
+# Tests of the WebCheck tee (windows/webcheck-tee) — the COM pass-through 1C loads in place of
+# WebCheck for the parallel run. NOT a required check: path-filtered, so it runs only when the
+# tee, or the decompiled WebCheck class its forwarders are generated from, changes.
+#
+# Runs on Linux: the tests compile the same source files as the Windows DLL (see the README).
+# What needs Windows — the registry scripts and COM activation — is not covered here.
+on:
+  push:
+    branches: [main]
+    paths:
+      - "windows/webcheck-tee/**"
+      - "docs/webcheck_reverse_v2/WebCheck/ClassFiscal.cs"
+      - ".github/workflows/webcheck-tee.yml"
+  pull_request:
+    paths:
+      - "windows/webcheck-tee/**"
+      - "docs/webcheck_reverse_v2/WebCheck/ClassFiscal.cs"
+      - ".github/workflows/webcheck-tee.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: webcheck-tee-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+  DOTNET_NOLOGO: "1"
+
+jobs:
+  tee:
+    name: webcheck tee (build + tests)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      # The .NET SDK is preinstalled on the runner image; no setup action, no extra supply chain.
+      - name: Generated forwarders are in sync with the decompiled class
+        run: python3 windows/webcheck-tee/tools/generate_forwarders.py --check
+      - name: Build the DLL (net461)
+        run: dotnet build -c Release windows/webcheck-tee/src
+      - name: Tests
+        run: dotnet test windows/webcheck-tee/tests
