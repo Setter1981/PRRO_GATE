@@ -162,6 +162,9 @@ The clock comes from the write path's existing clock seam, so the tests move tim
 > - Background paths (recovery, drain, automatic close) keep the PRIMARY's key. An automatic
 >   close of a shift opened by an additional operator is therefore signed by the primary —
 >   the senior — until P2 implements the opener-first rule.
+>   - Added on the operator's word ("оператора без ключа не бывает", 2026-12-06):
+>   `add-operator` opens the key before registering (`admin::verify_operator_key`, the
+>   service's own loader) and refuses one it cannot open or whose certificate has expired.
 
 ### Task 1: Secure migration `022` — several active operators, one primary, a role
 

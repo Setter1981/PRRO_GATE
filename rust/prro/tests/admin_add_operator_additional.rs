@@ -5,7 +5,8 @@
 //! only duplicate left is the SAME cashier (INN) on the same register.
 
 use prro::admin::{
-    add_operator, add_operator_with_role, additional_operator_role, AddOperatorInput, AdminError,
+    add_operator, add_operator_with_role, additional_operator_role, verify_operator_key,
+    AddOperatorInput, AdminError,
 };
 use prro::db::models::enums::FiscalMode;
 use prro::db::repositories::fiscal_number_config as fn_cfg;
@@ -227,4 +228,136 @@ async fn the_same_cashier_may_work_on_two_registers() {
         ],
         "primary on each"
     );
+}
+
+// ── "there is no operator without a key": the key is opened before anything is written ──
+
+mod common;
+
+use std::path::{Path, PathBuf};
+
+use async_trait::async_trait;
+use chrono::{DateTime, Duration, Utc};
+use prro::crypto::session::SigningSession;
+use prro::runtime::bindings::{KeyLoadFailure, OperatorKeyLoader};
+use prro::services::write_path::stage_sign::SigningContext;
+
+const FIXTURE_CERT_DER: &[u8] = include_bytes!("fixtures/SELF_SIGNED_ENC_6929.cer");
+
+/// What the stub loader does with the key it is asked to open.
+enum Opens {
+    ValidUntil(DateTime<Utc>),
+    /// A stand-in session without a certificate date.
+    Undated,
+    Missing,
+    WrongPassword,
+    Malformed,
+}
+
+struct StubLoader(Opens);
+
+#[async_trait]
+impl OperatorKeyLoader for StubLoader {
+    async fn load(
+        &self,
+        operator_id: &str,
+        key_path: &Path,
+        _password: &[u8],
+    ) -> Result<SigningContext, KeyLoadFailure> {
+        let dated = |valid_to: Option<DateTime<Utc>>| {
+            let mut ctx = common::det_signing_ctx_for(operator_id);
+            ctx.session = match valid_to {
+                Some(t) => SigningSession::new_for_test_valid_until(
+                    operator_id.to_string(),
+                    [7u8; 32],
+                    FIXTURE_CERT_DER.to_vec(),
+                    t,
+                ),
+                None => SigningSession::new_for_test(
+                    operator_id.to_string(),
+                    [7u8; 32],
+                    FIXTURE_CERT_DER.to_vec(),
+                ),
+            };
+            ctx
+        };
+        match &self.0 {
+            Opens::ValidUntil(t) => Ok(dated(Some(*t))),
+            Opens::Undated => Ok(dated(None)),
+            Opens::Missing => Err(KeyLoadFailure::FileNotFound(PathBuf::from(key_path))),
+            Opens::WrongPassword => Err(KeyLoadFailure::WrongPassword(PathBuf::from(key_path))),
+            Opens::Malformed => Err(KeyLoadFailure::Other("not a container".to_string())),
+        }
+    }
+}
+
+fn at(s: &str) -> DateTime<Utc> {
+    DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc)
+}
+
+async fn verify(opens: Opens, now: DateTime<Utc>) -> Result<Option<DateTime<Utc>>, AdminError> {
+    verify_operator_key(
+        &StubLoader(opens),
+        "1111111111",
+        "/var/keys/cashier.dat",
+        b"secret",
+        now,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn a_key_that_opens_is_accepted_and_its_end_date_reported() {
+    let now = at("2026-12-06T10:00:00Z");
+    let until = now + Duration::days(200);
+    assert_eq!(
+        verify(Opens::ValidUntil(until), now).await.unwrap(),
+        Some(until)
+    );
+    // One second of validity left is still a key that opens today.
+    let barely = now + Duration::seconds(1);
+    assert_eq!(
+        verify(Opens::ValidUntil(barely), now).await.unwrap(),
+        Some(barely)
+    );
+    assert_eq!(verify(Opens::Undated, now).await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn a_key_that_cannot_be_opened_is_refused_with_its_reason() {
+    let now = at("2026-12-06T10:00:00Z");
+    for (opens, reason) in [
+        (Opens::Missing, "FileNotFound"),
+        (Opens::WrongPassword, "WrongPassword"),
+        (Opens::Malformed, "Other"),
+    ] {
+        let err = verify(opens, now).await.expect_err("must be refused");
+        match &err {
+            AdminError::OperatorKeyNotUsable { reason: got } => assert_eq!(*got, reason),
+            other => panic!("{reason}: expected OperatorKeyNotUsable, got {other:?}"),
+        }
+        assert_eq!(err.exit_code(), 64, "{reason}: a usage error");
+        assert!(
+            err.to_string().contains(reason) && err.to_string().contains("NOT registered"),
+            "{err}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_expired_key_is_refused() {
+    let now = at("2026-12-06T10:00:00Z");
+    for expired in [now - Duration::days(1), now] {
+        let err = verify(Opens::ValidUntil(expired), now)
+            .await
+            .expect_err("an expired certificate");
+        match &err {
+            AdminError::OperatorKeyExpired { valid_to } => assert_eq!(
+                valid_to,
+                &expired.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+            ),
+            other => panic!("expected OperatorKeyExpired, got {other:?}"),
+        }
+        assert_eq!(err.exit_code(), 64);
+    }
 }

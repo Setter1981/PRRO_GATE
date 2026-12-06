@@ -191,6 +191,7 @@ A register takes any number of operators, each with their own key.
 - On a register with **one** operator nothing changes: that operator signs, whatever cashier label the POS sends.
 - If the **primary's** key fails to load, the register has no binding at all (`OPERATOR_KEY_LOAD_FAILED`, then `OPERATOR_NOT_REGISTERED`) — an additional operator is never promoted automatically.
 - The role (`CASHIER` / `SENIOR`) is stored now and enforced by the next slice (who may close another cashier's shift, who may do cash in / cash out).
+- **There is no operator without a key.** `add-operator` opens the key with the same loader the service uses at start, before it writes anything. A missing file, a wrong password or a container without a signing certificate is refused (`the key cannot be opened (FileNotFound | WrongPassword | Other)`, exit 64), and so is a certificate that has already expired; nothing is registered. On success the command prints the certificate's end date. (A key file that is removed or replaced AFTER registration is still caught at start: `OPERATOR_KEY_LOAD_FAILED`.)
 - The service reads operators at start: restart it after `add-operator`. Changing the primary, or deactivating an operator, has no command yet — see the rotation procedure below.
 
 ### Password input

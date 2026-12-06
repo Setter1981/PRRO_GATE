@@ -289,11 +289,12 @@ async fn operator_rows(dir: &Path) -> Vec<(String, i64, String)> {
     rows
 }
 
-/// Several operators on one register, through the binary: the first is the primary and
-/// senior cashier, `--senior` makes an additional one senior, the same cashier twice is
-/// exit 64. The key password arrives on stdin, as in a scripted install.
+/// "There is no operator without a key": `add-operator` opens the key with the loader the
+/// service uses at start, and registers nothing if it cannot. (No real key container lives
+/// in this repository, so the binary is driven through the refusals; the roles and the
+/// primary flag are pinned at the library layer, `admin_add_operator_additional`.)
 #[tokio::test]
-async fn add_operator_registers_additional_operators() {
+async fn add_operator_refuses_a_key_it_cannot_open_and_registers_nothing() {
     let dir = tempfile::tempdir().expect("tempdir");
     let cfg = write_config(dir.path());
     let cfg = cfg.to_str().expect("utf-8 path");
@@ -313,18 +314,18 @@ async fn add_operator_registers_additional_operators() {
     .status
     .success());
 
-    let add = |inn: &'static str, extra: &'static [&'static str]| {
+    let add = |key_path: &str, extra: &[&str]| {
         let mut args = vec![
             "admin",
             "add-operator",
             "--config",
             cfg,
             "--inn",
-            inn,
+            "1111111111",
             "--name",
             "Cashier",
             "--key-path",
-            "/var/keys/cashier.dat",
+            key_path,
             "--fn",
             FN,
         ];
@@ -332,22 +333,41 @@ async fn add_operator_registers_additional_operators() {
         prro_with_stdin(&args, "secret\n")
     };
 
-    let first = add("1111111111", &[]);
-    assert!(first.status.success(), "first: {}", stderr(&first));
-    let second = add("2222222222", &[]);
-    assert!(second.status.success(), "second: {}", stderr(&second));
-    let third = add("3333333333", &["--senior"]);
-    assert!(third.status.success(), "third: {}", stderr(&third));
+    // The key file does not exist.
+    let missing = dir.path().join("no-such-key.dat");
+    let out = add(missing.to_str().unwrap(), &[]);
+    assert_eq!(out.status.code(), Some(64), "stderr: {}", stderr(&out));
+    assert!(
+        stderr(&out).contains("the key cannot be opened (FileNotFound)"),
+        "the refusal says why: {}",
+        stderr(&out)
+    );
+    assert!(
+        stderr(&out).contains("NOT registered"),
+        "and what did not happen: {}",
+        stderr(&out)
+    );
 
-    let again = add("2222222222", &[]);
-    assert_eq!(again.status.code(), Some(64), "stderr: {}", stderr(&again));
+    // A file that is there but is not a key container — with `--senior`, so that flag is
+    // parsed by the binary too.
+    let garbage = dir.path().join("garbage.dat");
+    std::fs::write(&garbage, b"this is not a key container").expect("write garbage");
+    let out = add(garbage.to_str().unwrap(), &["--senior"]);
+    assert_eq!(out.status.code(), Some(64), "stderr: {}", stderr(&out));
+    assert!(
+        stderr(&out).contains("the key cannot be opened ("),
+        "{}",
+        stderr(&out)
+    );
+    assert!(
+        !stdout(&out).contains("ADMIN_OPERATOR_REGISTERED"),
+        "no success line: {}",
+        stdout(&out)
+    );
 
     assert_eq!(
         operator_rows(dir.path()).await,
-        vec![
-            ("1111111111".to_string(), 1, "SENIOR".to_string()),
-            ("2222222222".to_string(), 0, "CASHIER".to_string()),
-            ("3333333333".to_string(), 0, "SENIOR".to_string()),
-        ]
+        Vec::<(String, i64, String)>::new(),
+        "an operator without a usable key is never registered"
     );
 }
