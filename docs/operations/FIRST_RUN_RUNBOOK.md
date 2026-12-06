@@ -116,6 +116,11 @@ After the usual checks it prints, for the key you loaded and for every operator 
 something other than the certificate serial or the subject key id — send the output back;
 the role rules (who may close another cashier's shift) are built on this answer.
 
+## 3c. First live cycle
+
+Open a shift, one sale, close the shift — through the service and its HTTP ingress, on the
+test register: `docs/operations/LIVE_FIRST_SMOKE_RUNBOOK.md`.
+
 ## 4. Not covered by this runbook
 
 - Service unit / autostart, log rotation, key rotation, moving to another machine.
