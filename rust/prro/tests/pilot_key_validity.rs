@@ -573,3 +573,13 @@ async fn the_running_service_reports_the_loaded_keys_end_date() {
     );
     assert_eq!(json["key_expiry_warning"], true, "10 days left: warn");
 }
+
+/// The refusal is the operator's to fix (renew the key), so it is a 422 like the other
+/// shift-guard refusals — not a 5xx that a POS would retry.
+#[test]
+fn the_refusal_is_a_422() {
+    assert_eq!(
+        prro::runtime::ingress::handler::http_status_for_error_code("OPERATOR_KEY_EXPIRING"),
+        422
+    );
+}

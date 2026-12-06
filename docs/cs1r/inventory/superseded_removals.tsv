@@ -25,9 +25,10 @@
 #     (`..._refuses_after_the_wire_and_leaves_dps_ahead` -> `..._never_reaches_dps_so_the_chains_
 #     stay_together`). The rename read as a removal only while #381 sat between the pin and main;
 #     once #382 merged, both sides are in main and the row went STALE. Pruned here.
-# Their supersession records live in those commits + this file's git history. An EMPTY registry
-# (no removals pending vs origin/main) is handled by the gate (see the empty-registry guard in
-# inventory_gate.sh + the teeth in inventory_gate_teeth.sh).
-#
-# Pending vs origin/main (prune once the pilot-stand PR merges): 1 row below.
-prro::rs1_supervisor_boot	rest_listener_unknown_fn_fails_boot	prro::pilot_boot_without_fn	unregistered_fn_listener_boots_not_provisioned_and_reaches_no_ledger	Operator ruling 2026-12-05: a listener whose FN is not registered no longer fails the boot; it is bound as a not-provisioned front (503, no pools, no write path). The replacement keeps the retired test setup (stray secure-DB cash slot, FN absent from fiscal_number_config) and pins its security property: nothing reaches the inbox or the ledger.
+#   * 1 pilot-stand row (#400) — `rs1_supervisor_boot::rest_listener_unknown_fn_fails_boot` was
+#     retired when a listener for an unregistered FN stopped failing the boot; superseded by
+#     `pilot_boot_without_fn::unregistered_fn_listener_boots_not_provisioned_and_reaches_no_ledger`.
+#     Pruned here once #400 merged (origin/main 1895a957).
+# Their supersession records live in those commits + this file's git history. The registry is
+# currently EMPTY (no removals pending vs origin/main); the gate handles that (see the
+# empty-registry guard in inventory_gate.sh + the teeth in inventory_gate_teeth.sh).
