@@ -552,6 +552,27 @@ async fn escalate_orphaned_pending_drain_shift(
     }
 }
 
+/// Refuse a request BEFORE [`run`], for a caller that already knows it cannot be served
+/// (`inline_binding`: the named cashier cannot sign on this register). Same contract as
+/// the pre-acquire refusals inside `run`: under the caller's per-FN lease, the inbox row
+/// goes `NEW → REJECTED` atomically with one audit row and nothing is minted; if the row is
+/// no longer `NEW` (a replay) the answer comes from the ledger instead.
+pub(crate) async fn refuse_pre_acquire(
+    pool: &SqlitePool,
+    row: &InboxRow,
+    event_type: &'static str,
+    code: &'static str,
+) -> Result<FiscalOutcome, FiscalError> {
+    let fe = FiscalError::ShiftGuardRefused {
+        request_id: row.request_id,
+        code,
+    };
+    match terminalise_inbox_pre_acquire(pool, row, event_type, code_of(&fe)).await? {
+        PreAcquireTerminalise::Terminalised => Err(fe),
+        PreAcquireTerminalise::NotNew => resolve_against_ledger(pool, row.request_id).await,
+    }
+}
+
 /// Terminalise the inbox for a pre-acquire fail-closed arm (Z / SHIFT_OPEN /
 /// BuildReject), where the row is still `NEW`.  ONE `with_immediate`: on
 /// `acquire_lease` (NEW→PROCESSING) returning `Some`, run

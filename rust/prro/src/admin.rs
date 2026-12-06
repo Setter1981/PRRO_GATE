@@ -1136,6 +1136,37 @@ pub async fn add_operator(
     pool_secure: &SqlitePool,
     input: AddOperatorInput,
 ) -> Result<(), AdminError> {
+    add_operator_with_role(
+        pool_main,
+        pool_secure,
+        input,
+        crate::db::repositories::operators::OperatorRole::Cashier,
+    )
+    .await
+}
+
+/// The role `--senior` asks for. In the library, not in `main.rs`, so the flag's polarity
+/// is under test.
+pub fn additional_operator_role(senior: bool) -> crate::db::repositories::operators::OperatorRole {
+    if senior {
+        crate::db::repositories::operators::OperatorRole::Senior
+    } else {
+        crate::db::repositories::operators::OperatorRole::Cashier
+    }
+}
+
+/// [`add_operator`] with the role an ADDITIONAL operator gets (`--senior`).
+///
+/// Since migration 022 a register holds several operators. The FIRST operator registered
+/// on a register is its primary and its senior cashier whatever `additional_role` says;
+/// every later one is additional with `additional_role`. Registering the SAME cashier
+/// (INN) twice on one register is refused — a different cashier is not a duplicate.
+pub async fn add_operator_with_role(
+    pool_main: &SqlitePool,
+    pool_secure: &SqlitePool,
+    input: AddOperatorInput,
+    additional_role: crate::db::repositories::operators::OperatorRole,
+) -> Result<(), AdminError> {
     if input.operator_id.trim().is_empty() {
         return Err(AdminError::EmptyArgument("inn"));
     }
@@ -1176,10 +1207,13 @@ pub async fn add_operator(
     // on the same FN is operationally bizarre (admin CLI is operator-
     // serialised), and the partial-unique-index in DDL is the
     // structural guard anyway — see R3-1 doc-block below.
-    if let Some(existing) =
-        crate::db::repositories::operators::find_by_fiscal_number(pool_secure, &input.fiscal_number)
-            .await
-            .map_err(|e| AdminError::Infrastructure(format!("active-cashier pre-flight: {e}")))?
+    if let Some(existing) = crate::db::repositories::operators::find_active_operator(
+        pool_secure,
+        &input.fiscal_number,
+        &input.operator_id,
+    )
+    .await
+    .map_err(|e| AdminError::Infrastructure(format!("active-cashier pre-flight: {e}")))?
     {
         let _ = existing; // discard row contents; FN is sufficient
         return Err(AdminError::DuplicateActiveCashier(input.fiscal_number));
@@ -1249,7 +1283,13 @@ pub async fn add_operator(
     .await
     .map_err(|e| AdminError::Infrastructure(format!("audit append ATTEMPTED: {e}")))?;
 
-    match crate::db::repositories::operators::insert(pool_secure, &new_op).await {
+    match crate::db::repositories::operators::insert_with_role(
+        pool_secure,
+        &new_op,
+        additional_role,
+    )
+    .await
+    {
         Ok(()) => {
             // Successful INSERT -> emit the truthful REGISTERED event.
             // Failure to append THIS event leaves the FN registered
@@ -1433,6 +1473,10 @@ pub async fn add_operator(
             }
             Err(AdminError::Infrastructure(format!("INSERT operators: {e}")))
         }
+        // `insert_with_role` writes a role it chose itself; it never reads one back.
+        Err(e @ crate::db::repositories::operators::OperatorsRepoError::UnknownRole { .. }) => {
+            Err(AdminError::Infrastructure(format!("INSERT operators: {e}")))
+        }
     }
 }
 
@@ -1451,6 +1495,26 @@ pub async fn run_add_operator(
     name: String,
     key_path: String,
     fiscal_number: String,
+) -> Result<(), AdminError> {
+    run_add_operator_with_role(
+        config_path,
+        operator_id,
+        name,
+        key_path,
+        fiscal_number,
+        crate::db::repositories::operators::OperatorRole::Cashier,
+    )
+    .await
+}
+
+/// [`run_add_operator`] with the role an additional operator gets (`--senior`).
+pub async fn run_add_operator_with_role(
+    config_path: &Path,
+    operator_id: String,
+    name: String,
+    key_path: String,
+    fiscal_number: String,
+    additional_role: crate::db::repositories::operators::OperatorRole,
 ) -> Result<(), AdminError> {
     use std::io::IsTerminal;
 
@@ -1483,7 +1547,7 @@ pub async fn run_add_operator(
         fiscal_number,
         password,
     };
-    add_operator(&pool_main, &pool_secure, input).await?;
+    add_operator_with_role(&pool_main, &pool_secure, input, additional_role).await?;
 
     pool_secure.close().await;
     pool_main.close().await;

@@ -145,6 +145,24 @@ The clock comes from the write path's existing clock seam, so the tests move tim
 
 ## 5a. P1 tasks
 
+> **Status 2026-12-06: implemented** on branch `pilot/p1-several-operators`. Departures from
+> the tasks below, each to keep existing installs and the existing test fixtures intact:
+> - **D1 is strict only on a register with several operators.** On a register with ONE
+>   operator an unknown cashier label is still served with that operator's key — exactly
+>   the behaviour before migration 022. Measured first, as Task 4 demanded: strict D1
+>   everywhere would have refused the requests of practically every existing test (their
+>   fixtures register `OP-1` and send `test-cashier`), and of every single-operator install
+>   whose POS sends its own cashier label.
+> - A registered operator whose key failed to load is a separate refusal,
+>   `CASHIER_KEY_UNAVAILABLE` — it must not fall through to the primary's key.
+> - `NewOperator` and `AddOperatorInput` keep their fields; the repository derives
+>   primary / role inside the INSERT (`insert_with_role`), and `add_operator_with_role`
+>   carries `--senior`. `OperatorsRepoError::DuplicateActive` keeps its name with the new,
+>   narrower meaning (the same cashier twice).
+> - Background paths (recovery, drain, automatic close) keep the PRIMARY's key. An automatic
+>   close of a shift opened by an additional operator is therefore signed by the primary —
+>   the senior — until P2 implements the opener-first rule.
+
 ### Task 1: Secure migration `022` — several active operators, one primary, a role
 
 **Goal:** the schema allows N active operators per FN with exactly one primary and a stored role.

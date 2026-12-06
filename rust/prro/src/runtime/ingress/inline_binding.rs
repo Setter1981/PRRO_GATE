@@ -18,7 +18,7 @@ use async_trait::async_trait;
 
 use crate::app::App;
 use crate::db::repositories::ingress_inbox::InboxRow;
-use crate::runtime::bindings::BindingsRegistry;
+use crate::runtime::bindings::{BindingsRegistry, SignerSelectError};
 use crate::runtime::ingress::seam::{FiscalError, FiscalOutcome, WritePathEntry};
 use crate::runtime::key_loader::build_fn_sign;
 use crate::services::time_budget::{Clock, SystemClock, TimeBudgetGate};
@@ -121,11 +121,31 @@ impl WritePathEntry for InlineWritePath {
             self.clock.as_ref(),
             self.app.config().offline.enforcement_toggles(),
         );
+        // Whose key signs this request (migration 022: several operators per register,
+        // each with their own key). A cashier the register cannot sign for is refused
+        // HERE, under the lease and before anything is acquired: nothing is minted, the
+        // inbox row goes terminal with one audit row.
+        let sign_ctx = match binding.signer_for(row.signed_by_cashier_id.as_deref()) {
+            Ok(ctx) => ctx,
+            Err(e) => {
+                let (event_type, code) = match e {
+                    SignerSelectError::CashierNotRegistered => (
+                        "REQUEST_REFUSED_CASHIER_NOT_REGISTERED",
+                        codes::CASHIER_NOT_REGISTERED,
+                    ),
+                    SignerSelectError::CashierKeyUnavailable => (
+                        "REQUEST_REFUSED_CASHIER_KEY_UNAVAILABLE",
+                        codes::CASHIER_KEY_UNAVAILABLE,
+                    ),
+                };
+                return inline::refuse_pre_acquire(self.app.db(), row, event_type, code).await;
+            }
+        };
         inline::run(
             self.app.db(),
             self.app.db_secure(),
             binding.dps.as_ref(),
-            &binding.sign_ctx,
+            sign_ctx,
             &fn_sign,
             &gate,
             row,

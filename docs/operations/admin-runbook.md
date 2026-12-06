@@ -180,6 +180,19 @@ prro admin add-operator \
     --fn 4000000001
 ```
 
+### Several operators on one register (since secure migration 022)
+
+A register takes any number of operators, each with their own key.
+
+- The **first** operator registered on a register is its **primary** and its **senior cashier**. The primary's key signs everything no cashier is named for: recovery after a restart, the offline drain, the automatic shift close.
+- Every later `add-operator` for the same `--fn` adds an **additional** operator — a cashier by default, a senior cashier with `--senior`.
+- The same cashier (`--inn`) twice on one register is refused (exit 64, `DuplicateActiveCashier`). The same cashier on another register is fine.
+- A request that names a cashier (`cashier_id` = the operator's INN) is signed with **that operator's key**. On a register with several operators a name that is not one of them is refused `422 CASHIER_NOT_REGISTERED`; an operator whose key failed to load at start is refused `422 CASHIER_KEY_UNAVAILABLE`. Nothing is fiscalized in either case.
+- On a register with **one** operator nothing changes: that operator signs, whatever cashier label the POS sends.
+- If the **primary's** key fails to load, the register has no binding at all (`OPERATOR_KEY_LOAD_FAILED`, then `OPERATOR_NOT_REGISTERED`) — an additional operator is never promoted automatically.
+- The role (`CASHIER` / `SENIOR`) is stored now and enforced by the next slice (who may close another cashier's shift, who may do cash in / cash out).
+- The service reads operators at start: restart it after `add-operator`. Changing the primary, or deactivating an operator, has no command yet — see the rotation procedure below.
+
 ### Password input
 
 Two modes, autodetected from `stdin`:
@@ -195,7 +208,7 @@ The CLI performs the cross-DB foreign-key check that SQLite cannot enforce struc
 
 - `--fn` must exist in `fiscal_number_config` (main DB). Missing → exit 64 with `FiscalNumberNotInConfig`. Prevents orphan rows that would only surface at boot via `OPERATOR_ORPHAN_FN` Critical audit.
 - `--inn`, `--name`, `--key-path`, `--fn` must be non-empty/non-whitespace. Empty → exit 64 with `EmptyArgument(<which>)`.
-- The partial unique index `operators_active_fn_uidx WHERE is_active = 1` rejects a second active cashier for the same FN. Mapped to `DuplicateActiveCashier` exit 64. Rotation procedure: mark the previous row `is_active = 0` (manual `UPDATE`), then re-run `add-operator`.
+- The partial unique index `operators_active_op_fn_uidx` (migration 022) rejects registering the **same** cashier twice on one FN; a different cashier is an additional operator. Mapped to `DuplicateActiveCashier` exit 64. Rotation procedure: mark the previous row `is_active = 0` (manual `UPDATE`), then re-run `add-operator`.
 
 ### Recovery scenarios
 

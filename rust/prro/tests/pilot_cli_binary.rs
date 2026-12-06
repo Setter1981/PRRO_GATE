@@ -8,8 +8,9 @@
 //! database: `version`, then the first-run sequence `migrate` → `admin add-fn`, including
 //! the refusals an operator will actually hit and their exit codes.
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 
 const FN: &str = "4000000001";
 
@@ -20,6 +21,25 @@ fn prro(args: &[&str]) -> Output {
         .env("RUST_LOG", "error")
         .output()
         .expect("the prro binary must start")
+}
+
+/// Like [`prro`], with `stdin` fed to the process (non-TTY password input).
+fn prro_with_stdin(args: &[&str], stdin: &str) -> Output {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_prro"))
+        .args(args)
+        .env("RUST_LOG", "error")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("the prro binary must start");
+    child
+        .stdin
+        .take()
+        .expect("piped stdin")
+        .write_all(stdin.as_bytes())
+        .expect("write stdin");
+    child.wait_with_output().expect("wait for prro")
 }
 
 fn stdout(o: &Output) -> String {
@@ -252,4 +272,82 @@ async fn add_fn_refusals_carry_their_exit_codes_and_write_nothing() {
     );
 
     assert_eq!(fn_row(dir.path()).await, None, "no refusal wrote anything");
+}
+
+/// `(operator_id, is_primary, role)` of every operator row, in insertion order.
+async fn operator_rows(dir: &Path) -> Vec<(String, i64, String)> {
+    let pool = prro::db::open_secure_pool(&dir.join("secure.db"))
+        .await
+        .expect("open secure db");
+    let rows = sqlx::query_as::<_, (String, i64, String)>(
+        "SELECT operator_id, is_primary, role FROM operators ORDER BY id",
+    )
+    .fetch_all(&pool)
+    .await
+    .expect("read operators");
+    pool.close().await;
+    rows
+}
+
+/// Several operators on one register, through the binary: the first is the primary and
+/// senior cashier, `--senior` makes an additional one senior, the same cashier twice is
+/// exit 64. The key password arrives on stdin, as in a scripted install.
+#[tokio::test]
+async fn add_operator_registers_additional_operators() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cfg = write_config(dir.path());
+    let cfg = cfg.to_str().expect("utf-8 path");
+    assert!(prro(&["migrate", "--config", cfg]).status.success());
+    assert!(prro(&[
+        "admin",
+        "add-fn",
+        "--config",
+        cfg,
+        "--fn",
+        FN,
+        "--tax-number",
+        "12345678",
+        "--fiscal-mode",
+        "test",
+    ])
+    .status
+    .success());
+
+    let add = |inn: &'static str, extra: &'static [&'static str]| {
+        let mut args = vec![
+            "admin",
+            "add-operator",
+            "--config",
+            cfg,
+            "--inn",
+            inn,
+            "--name",
+            "Cashier",
+            "--key-path",
+            "/var/keys/cashier.dat",
+            "--fn",
+            FN,
+        ];
+        args.extend_from_slice(extra);
+        prro_with_stdin(&args, "secret\n")
+    };
+
+    let first = add("1111111111", &[]);
+    assert!(first.status.success(), "first: {}", stderr(&first));
+    let second = add("2222222222", &[]);
+    assert!(second.status.success(), "second: {}", stderr(&second));
+    let third = add("3333333333", &["--senior"]);
+    assert!(third.status.success(), "third: {}", stderr(&third));
+
+    let again = add("2222222222", &[]);
+    assert_eq!(again.status.code(), Some(64), "stderr: {}", stderr(&again));
+
+    assert_eq!(
+        operator_rows(dir.path()).await,
+        vec![
+            ("1111111111".to_string(), 1, "SENIOR".to_string()),
+            ("2222222222".to_string(), 0, "CASHIER".to_string()),
+            ("3333333333".to_string(), 0, "SENIOR".to_string()),
+        ]
+    );
 }
