@@ -1238,6 +1238,23 @@ pub async fn add_fn(
         .await
         .map_err(|e| CfgAdminError::Infrastructure(format!("fiscal_number_config insert: {e}")))?;
 
+    // Without a backend / transport binding the register is refused at its first request
+    // (`MISSING_PROFILE_BINDING`). Boot runs the same `ensure`, so a failure here is repaired
+    // by the next start; it is still reported, because it should not happen.
+    crate::db::repositories::profile_bindings::ensure(
+        pool_main,
+        &new.fiscal_number,
+        new.fiscal_mode,
+    )
+    .await
+    .map_err(|e| {
+        CfgAdminError::Infrastructure(format!(
+            "fiscal number {} IS registered, but recording its backend/transport binding \
+             failed: {e} — the next `prro serve` start repeats it",
+            new.fiscal_number
+        ))
+    })?;
+
     crate::runtime::bootstrap::bootstrap_fn_defaults(pool_secure, &new.fiscal_number)
         .await
         .map_err(|e| {
