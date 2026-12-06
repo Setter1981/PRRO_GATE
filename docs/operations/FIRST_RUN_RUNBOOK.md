@@ -121,6 +121,28 @@ the role rules (who may close another cashier's shift) are built on this answer.
 Open a shift, one sale, close the shift — through the service and its HTTP ingress, on the
 test register: `docs/operations/LIVE_FIRST_SMOKE_RUNBOOK.md`.
 
+## 3d. Windows
+
+The register PCs are Windows. The binary builds there with the stock MSVC toolchain
+(`cargo build -p prro --bin prro --locked`; no extra tools — `protoc` and SQLite are bundled),
+and every command above is the same with `prro.exe`.
+
+Driven on Windows 11 on 2026-12-06 with `scripts/windows/gateway-smoke.ps1` (CI runs the same
+script, workflow `windows-smoke`): `--help`, `version`, `migrate`, `doctor`, `admin add-fn`,
+`serve`, `GET /v1/status/<FN>`.
+
+```powershell
+.\scripts\windows\gateway-smoke.ps1 -Exe .\rust\target\debug\prro.exe -ExampleConfig .\rust\prro\etc\prro.example.toml
+```
+
+**Not driven on Windows yet:** signing with a real key, anything that reaches DPS, the test
+suite, and stopping the service. `serve` stops on Ctrl+C only (there is no SIGTERM on Windows),
+and there is no Windows-service wrapper: closing the console window or `taskkill /F` is a hard
+stop. Checked by hand on the same day: after a hard stop the next `serve` starts normally (the
+leftover `.pid` file does not block it), and a second `serve` on the same database is refused
+(`singleton lock: another prro process is already running`, exit 70). Recovery of a shift or
+a document that was in flight at the moment of a hard stop has not been driven on Windows.
+
 ## 4. Not covered by this runbook
 
 - Service unit / autostart, log rotation, key rotation, moving to another machine.
