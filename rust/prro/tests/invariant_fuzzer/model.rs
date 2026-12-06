@@ -798,10 +798,21 @@ impl RefModel {
         let Some((held_lnd, online_origin, held_doc_type)) = self.held_reservation else {
             return ExpectedOutcome::Release(None);
         };
-        // Active offline session (prod checks OPENING/OPEN/DRAINING). The current alphabet holds only
-        // on an ONLINE node with no offline session, so this is None ⇒ false; `is_some()` is a safe
-        // over-approximation for a future offline-hold slice.
-        let has_active_offline_session = self.session.is_some();
+        // Active offline session — the FULL prod predicate (`complete_operator_pending` selects
+        // GOING_ONLINE iff a session rests OPENING / OPEN / DRAINING). `is_some()` is NOT it:
+        // `adopt_fault_deferred` re-reads the LATEST session row whatever its state, so after a
+        // Reboot that follows a finished drain the model holds `Some(Closed)` — and predicted
+        // GOING_ONLINE where prod, correctly, went ONLINE (fuzzer catch, seed `28b0593e…` in
+        // `invariant_fuzzer.regressions`: OnlineSell, GoOnline, OnlineSell(Superseded), Reboot,
+        // OperatorComplete(Accepted)).
+        let has_active_offline_session = matches!(
+            self.session,
+            Some(
+                OfflineSessionState::Opening
+                    | OfflineSessionState::Open
+                    | OfflineSessionState::Draining
+            )
+        );
         let origin_blocked = self.mode == NodeMode::Blocked;
         let Some(witness) = released_witness(
             kind,
