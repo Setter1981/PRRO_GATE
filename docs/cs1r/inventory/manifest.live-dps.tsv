@@ -2100,6 +2100,18 @@ live-dps	prro	prro::pilot_cli_binary	add_operator_refuses_a_key_it_cannot_open_a
 live-dps	prro	prro::pilot_cli_binary	an_unknown_command_is_refused	false
 live-dps	prro	prro::pilot_cli_binary	migrate_then_add_fn_registers_the_register_as_typed	false
 live-dps	prro	prro::pilot_cli_binary	version_prints_the_package_version	false
+live-dps	prro	prro::pilot_doctor_dps_operators	a_key_is_found_by_its_certificate_serial	false
+live-dps	prro	prro::pilot_doctor_dps_operators	a_key_is_found_by_its_subject_key_id_when_the_serial_does_not_match	false
+live-dps	prro	prro::pilot_doctor_dps_operators	a_key_that_dps_does_not_list_is_reported_as_such	false
+live-dps	prro	prro::pilot_doctor_dps_operators	empty_identifiers_never_match	false
+live-dps	prro	prro::pilot_doctor_dps_operators	key_ids_are_compared_as_bare_uppercase_hex_without_leading_zeros	false
+live-dps	prro	prro::pilot_doctor_dps_operators	the_certificate_serial_is_tried_before_the_subject_key_id	false
+live-dps	prro	prro::pilot_doctor_dps_operators	the_live_section_refuses_to_run_without_a_key	false
+live-dps	prro	prro::pilot_doctor_dps_operators	the_local_key_identifiers_come_from_the_certificate	false
+live-dps	prro	prro::pilot_doctor_dps_operators	the_report_lists_every_operator_and_names_this_keys_role	false
+live-dps	prro	prro::pilot_doctor_dps_operators	the_report_says_so_when_the_key_is_an_ordinary_cashier_matched_by_key_id	false
+live-dps	prro	prro::pilot_doctor_dps_operators	the_report_survives_a_failed_read	false
+live-dps	prro	prro::pilot_doctor_dps_operators	the_report_warns_when_the_key_is_not_found_or_nothing_is_listed	false
 live-dps	prro	prro::pilot_key_validity	a_session_without_a_certificate_date_is_not_gated	false
 live-dps	prro	prro::pilot_key_validity	shift_open_is_refused_at_exactly_the_margin	false
 live-dps	prro	prro::pilot_key_validity	shift_open_is_refused_with_an_expired_key	false
@@ -2976,6 +2988,7 @@ live-dps	prro_crypto	prro_crypto	cms::envelope::basic_fields_tests::parse_asn1_t
 live-dps	prro_crypto	prro_crypto	cms::envelope::basic_fields_tests::parse_asn1_time_utctime_y2k_pivot	false
 live-dps	prro_crypto	prro_crypto	cms::envelope::basic_fields_tests::parse_cert_basic_fields_rejects_truncated_input	false
 live-dps	prro_crypto	prro_crypto	cms::envelope::basic_fields_tests::parse_cert_basic_fields_self_signed_6929	false
+live-dps	prro_crypto	prro_crypto	cms::envelope::basic_fields_tests::serial_magnitude_hex_drops_only_the_der_sign_padding	false
 live-dps	prro_crypto	prro_crypto	cms::envelope::tests::e2e_decrypt_jkurwa_enc_message	false
 live-dps	prro_crypto	prro_crypto	cms::envelope::tests::ecdh_zz_rejects_off_curve_originator	false
 live-dps	prro_crypto	prro_crypto	cms::envelope::tests::shared_info_contains_oid	false
