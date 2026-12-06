@@ -11,9 +11,18 @@
 #   full          — whole crate; REFRESHES the committed baseline (rare, on a server)
 #   diff          — only mutants in `git diff origin/main` (fast, per-change, default)
 #   file:<path>   — one module under prro/src/ (e.g. file:services/write_path/error_routing.rs)
+#   plan          — print `mutants=<N>` for the diff and run nothing (CI sizes its matrix from it)
 #
 # Usage:
-#   scripts/mutation/run.sh [full|diff|file:<path>] [JOBS]
+#   scripts/mutation/run.sh [full|diff|plan|file:<path>] [JOBS]
+#
+# Environment (mode `diff` / `plan`):
+#   MUTATION_BASE   the ref to diff against (default `origin/main`). CI pins it to the PR's
+#                   base sha so every leg of one run slices the SAME diff.
+#   MUTATION_SHARD  `k/n`, 0 <= k < n — test only shard k of n (bd PRRO_GATE-a0d). The gate's
+#                   cost is (mutants x whole suite); one job cannot fit it in a CI time
+#                   budget, n parallel legs can. Every leg applies the same baseline ratchet,
+#                   and the CI check that is REQUIRED passes only if ALL legs passed.
 #
 # Exit non-zero if there are NEW survivors vs the baseline (usable as a gate).
 # cargo-mutants inherits rust/.cargo/mutants.toml (--features test-support + nextest).
@@ -89,11 +98,39 @@ export CARGO_TARGET_DIR="$ROOT/rust/target-mutants"
 export TMPDIR="${XDG_CACHE_HOME:-$HOME/.cache}/prro-mutants-scratch"
 mkdir -p "$TMPDIR"
 
+# ── SHARD SPEC (bd PRRO_GATE-a0d) — validate BEFORE doing anything ───────────
+#
+# A malformed spec must be a usage error. The alternatives are both wrong: run the
+# whole diff in every leg (correct, and it defeats the budget), or run nothing and
+# report OK (the fail-open shape this script has already been bitten by three times).
+# And never on `full`: that would write a PARTIAL committed baseline.
+SHARD="${MUTATION_SHARD:-}"
+if [ -n "$SHARD" ]; then
+  if [ "$MODE" != diff ]; then
+    echo "usage: MUTATION_SHARD applies to mode 'diff' only (got mode '$MODE')" >&2
+    exit 2
+  fi
+  if ! [[ "$SHARD" =~ ^([0-9]+)/([1-9][0-9]*)$ ]] || [ "${BASH_REMATCH[1]}" -ge "${BASH_REMATCH[2]}" ]; then
+    echo "usage: MUTATION_SHARD must be k/n with 0 <= k < n (got '$SHARD')" >&2
+    exit 2
+  fi
+fi
+
 MUT_ARGS=(-j "$JOBS")
 case "$MODE" in
   full) ;;
-  diff)
+  diff|plan)
     git fetch origin main -q 2>/dev/null || true
+    # The base must RESOLVE. `git diff <missing ref>` fails, the `|| true` below swallows
+    # it into an EMPTY diff, and an empty diff reads "nothing to mutate" -> exit 0: a gate
+    # that passes because it could not see what to test. A shallow clone or a mistyped
+    # MUTATION_BASE is all it takes.
+    BASE_REF="${MUTATION_BASE:-origin/main}"
+    if ! git rev-parse --verify --quiet "${BASE_REF}^{commit}" >/dev/null; then
+      echo "FATAL: base ref '$BASE_REF' does not resolve to a commit — cannot build the" >&2
+      echo "       diff, so there is nothing this gate could honestly report." >&2
+      exit 2
+    fi
     # `--relative` is LOAD-BEARING, and its absence made this gate VACUOUS.
     #
     # cargo-mutants runs from the cargo workspace (`rust/`) and matches `--in-diff`
@@ -108,9 +145,10 @@ case "$MODE" in
     # two consecutive PRs. Verification if you ever doubt it: `cargo mutants --list
     # --in-diff <file>` on a diff you KNOW touches mutable code must print mutants,
     # not "no Rust source files". A silent zero is the failure signature.
-    git diff --relative origin/main -- prro/src > /tmp/mutation.diff || true
+    git diff --relative "$BASE_REF" -- prro/src > /tmp/mutation.diff || true
     if [ ! -s /tmp/mutation.diff ]; then
-      echo "no prro/src diff vs origin/main — nothing to mutate."
+      [ "$MODE" = plan ] && echo "mutants=0"
+      echo "no prro/src diff vs $BASE_REF — nothing to mutate."
       exit 0
     fi
     # Self-check for the failure above: every `+++ b/` path must be WORKSPACE-relative
@@ -124,12 +162,42 @@ case "$MODE" in
       exit 2
     fi
     MUT_ARGS+=(--in-diff /tmp/mutation.diff)
+
+    # `plan`: how many mutants does this diff hold? CI sizes its shard matrix from the
+    # answer. NOT safety-critical, and deliberately so: an under-count only means fewer,
+    # larger legs — every leg still partitions whatever it enumerates itself by k/n, so no
+    # mutant can fall between legs because this number was wrong.
+    if [ "$MODE" = plan ]; then
+      PLAN_N="$(cargo mutants --list --in-diff /tmp/mutation.diff 2>/dev/null | grep -c . || true)"
+      echo "mutants=${PLAN_N:-0}"
+      exit 0
+    fi
+
+    if [ -n "$SHARD" ]; then
+      # How many of the diff's mutants are THIS leg's? Asked of the tool itself, with the
+      # exact flags the real run gets. Its exit status is checked on purpose: an error
+      # here must NOT read as "my shard is empty" — that would be the three-week vacuity
+      # (bd PRRO_GATE-1rw) relocated into the new code path.
+      ALL_N="$(cargo mutants --list --in-diff /tmp/mutation.diff 2>/dev/null | grep -c . || true)"
+      if ! MINE_LIST="$(cargo mutants --list --in-diff /tmp/mutation.diff --shard "$SHARD" 2>/dev/null)"; then
+        echo "FATAL: 'cargo mutants --list --shard $SHARD' failed — this leg cannot tell which" >&2
+        echo "       mutants are its own. Refusing to report OK." >&2
+        exit 5
+      fi
+      MINE_N="$(printf '%s' "$MINE_LIST" | grep -c . || true)"
+      echo "shard $SHARD: ${MINE_N:-0} of ${ALL_N:-0} mutant(s) in this diff"
+      if [ "${ALL_N:-0}" -gt 0 ] && [ "${MINE_N:-0}" -eq 0 ]; then
+        echo "shard $SHARD is EMPTY: the diff has $ALL_N mutant(s), all assigned to other shards. OK."
+        exit 0
+      fi
+      MUT_ARGS+=(--shard "$SHARD")
+    fi
     ;;
   file:*)
     MUT_ARGS+=(--file "prro/src/${MODE#file:}")
     ;;
   *)
-    echo "usage: run.sh [full|diff|file:<path>] [JOBS]" >&2
+    echo "usage: run.sh [full|diff|plan|file:<path>] [JOBS]" >&2
     exit 2
     ;;
 esac

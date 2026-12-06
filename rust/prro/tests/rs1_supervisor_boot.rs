@@ -898,28 +898,11 @@ async fn rest_listener_missing_cash_slot_fails_boot() {
     );
 }
 
-/// A `RestHttp` listener for an FN ABSENT from `fiscal_number_config` refuses
-/// to boot — even when the secure-DB `payment_methods` has a valid cash slot
-/// (the secure D1 preflight alone must NOT let a bogus listener bind).
-#[tokio::test]
-async fn rest_listener_unknown_fn_fails_boot() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let cfg = AppConfig::from_toml(&cfg_toml_rest(dir.path(), "127.0.0.1", 0)).expect("parse cfg");
-    let app = App::boot(cfg).await.expect("boot");
-    // Secure DB HAS a valid cash slot for the FN, but main fiscal_number_config
-    // does NOT have the FN → boot must fail before D1/bind.
-    payment_methods::insert(app.db_secure(), &cash_slot())
-        .await
-        .expect("seed D1 cash slot");
-    let registry = empty_registry(&app).await;
-
-    let res = supervisor::run_with_registry(app, registry, async {}).await;
-    let err = res.expect_err("a listener FN absent from fiscal_number_config must fail boot");
-    assert!(
-        format!("{err:#}").contains("fiscal_number_config"),
-        "boot error must name the main-DB FN check: {err:#}"
-    );
-}
+// `rest_listener_unknown_fn_fails_boot` was RETIRED on 2026-12-05 (operator ruling: the
+// gateway starts first, the register is added afterwards). Its security property — a stray
+// secure-DB cash slot must not let a client reach the ledger for an unconfigured FN — is
+// pinned, with the same setup, by
+// `pilot_boot_without_fn::unregistered_fn_listener_boots_not_provisioned_and_reaches_no_ledger`.
 
 /// Two `RestHttp` listeners for the SAME fiscal_number → boot fails in the
 /// dedup pre-pass (one ingress front per FN, invariant #2), before any bind —

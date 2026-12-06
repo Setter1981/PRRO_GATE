@@ -96,12 +96,51 @@ where
         );
     }
 
-    // Open the live DPS channel — eager connect, hard-fail on a bad endpoint.
-    let dps: Arc<dyn DpsChannel> = Arc::new(
-        GrpcDpsChannel::connect(&endpoint, Duration::from_secs(timeout_secs))
+    // Open the live DPS channel. Eager connect first: on the ordinary path a wrong host is
+    // visible at boot. If that fails, an OUTAGE must not stop the boot — a register rebooted
+    // while the network is down still has to come up and sell offline — so fall back to a
+    // channel that dials on demand. A MALFORMED endpoint fails the lazy constructor too
+    // (same validation), so a config error still hard-fails here.
+    let timeout = Duration::from_secs(timeout_secs);
+    let dps: Arc<dyn DpsChannel> = match GrpcDpsChannel::connect(&endpoint, timeout).await {
+        Ok(channel) => Arc::new(channel),
+        Err(eager) => {
+            let lazy = GrpcDpsChannel::connect_lazy(&endpoint, timeout).map_err(|e| {
+                anyhow::anyhow!("supervisor: DPS connect to {endpoint} failed: {e:?}")
+            })?;
+            tracing::error!(
+                target: "prro::runtime::supervisor",
+                endpoint = %endpoint,
+                error = ?eager,
+                "supervisor: DPS unreachable at boot — starting anyway; the channel dials on demand"
+            );
+            let payload = serde_json::json!({
+                "endpoint": endpoint,
+                "error": format!("{eager:?}"),
+            })
+            .to_string();
+            // Best-effort: the outage must not be turned into a boot failure by its own
+            // audit row.
+            if let Err(e) = audit_log::append(
+                app.db(),
+                "supervisor",
+                "dps_channel",
+                "SUPERVISOR_DPS_UNREACHABLE_AT_BOOT",
+                Severity::Warning,
+                None,
+                Some(&payload),
+            )
             .await
-            .map_err(|e| anyhow::anyhow!("supervisor: DPS connect to {endpoint} failed: {e:?}"))?,
-    );
+            {
+                tracing::error!(
+                    target: "prro::runtime::supervisor",
+                    error = %e,
+                    "supervisor: outage audit row failed (non-fatal)"
+                );
+            }
+            Arc::new(lazy)
+        }
+    };
 
     // Build the per-FN bindings (operator EDS keys) from the secure DB.
     let registry = Arc::new(
@@ -400,8 +439,15 @@ where
     if let Some(handle) = backup_handle {
         tasks.push(SupervisedTask::runs_until_shutdown("backup", handle));
     }
-    for (listener, state, name) in bound_ingress {
-        let handle = tokio::spawn(server::serve(listener, state, shutdown_rx.clone()));
+    for (listener, front, name) in bound_ingress {
+        let handle = match front {
+            IngressFront::Ready(state) => {
+                tokio::spawn(server::serve(listener, *state, shutdown_rx.clone()))
+            }
+            IngressFront::NotProvisioned { fiscal_number } => tokio::spawn(
+                server::serve_unprovisioned(listener, fiscal_number, shutdown_rx.clone()),
+            ),
+        };
         tasks.push(SupervisedTask::graceful(name, handle));
     }
 
@@ -421,6 +467,15 @@ where
     supervise_task_set(app, shutdown, shutdown_tx, tasks).await
 }
 
+/// What a bound `RestHttp` listener serves.
+enum IngressFront {
+    /// The FN is registered and passed the D1 preflight — the real ingress router.
+    Ready(Box<IngressState>),
+    /// The FN is not in `fiscal_number_config` yet. The listener is bound, but it serves a
+    /// router that holds no pools and no write path and answers `503 FN_NOT_PROVISIONED`.
+    NotProvisioned { fiscal_number: String },
+}
+
 /// RS-2 piece-5b-ii — run the ingress startup preflight, then BIND every
 /// `RestHttp` listener.  Done BEFORE any task is spawned so a preflight/bind
 /// failure cleanly fails the boot (returns `Err` → process exits non-zero →
@@ -431,15 +486,19 @@ where
 /// Preflight order (fail-closed):
 ///   1. D2 loopback-only guard over ALL listeners (a non-loopback `RestHttp`
 ///      bind refuses to boot until the LAN token-resolver lands);
-///   2. main-DB FN existence — every `RestHttp` listener FN MUST be in
-///      `fiscal_number_config` (the `ListenerCfg` startup contract; the
-///      secure-DB D1 preflight alone cannot vouch for an unconfigured FN);
-///   3. per-`RestHttp`-FN D1 frozen-slot preflight (cash baseline + kind drift);
-///   4. `driver_id` validation + `TcpListener::bind`.
+///   2. main-DB FN existence. A `RestHttp` listener whose FN is NOT in
+///      `fiscal_number_config` no longer fails the boot (operator ruling 2026-12-05: the
+///      gateway starts first, the register is added afterwards). It is bound as
+///      [`IngressFront::NotProvisioned`]: no pools, no write path, `503` on every route —
+///      so the secure-DB D1 state alone still cannot let a client reach the ledger for an
+///      unconfigured FN;
+///   3. per-`RestHttp`-FN D1 frozen-slot preflight (cash baseline + kind drift) — for
+///      REGISTERED FNs only, and still a boot failure;
+///   4. `driver_id` validation + `TcpListener::bind` (both still boot failures).
 async fn bind_rest_ingress(
     app: &App,
     write_path: &Arc<dyn WritePathEntry>,
-) -> anyhow::Result<Vec<(TcpListener, IngressState, String)>> {
+) -> anyhow::Result<Vec<(TcpListener, IngressFront, String)>> {
     let listeners = app.config().listeners.clone();
 
     // (1) D2 loopback-only pilot — refuse a non-loopback RestHttp bind.
@@ -484,21 +543,50 @@ async fn bind_rest_ingress(
         .iter()
         .filter(|l| l.kind == ListenerKind::RestHttp)
     {
-        // (3) main-DB FN existence (documented startup contract).
-        if !configured_fns.contains(&l.fiscal_number) {
-            anyhow::bail!(
-                "RS-2 ingress listener fn {} is not configured in fiscal_number_config \
-                 (a RestHttp listener requires a known FN)",
-                l.fiscal_number
+        // (3) main-DB FN existence. Unknown FN ⇒ the listener still binds, but as a
+        // not-provisioned front (see `IngressFront`).
+        let provisioned = configured_fns.contains(&l.fiscal_number);
+        if !provisioned {
+            tracing::error!(
+                target: "prro::runtime::supervisor",
+                fiscal_number = %l.fiscal_number,
+                port = l.port,
+                "RS-2 ingress listener fn is not registered in fiscal_number_config — the \
+                 listener answers 503 FN_NOT_PROVISIONED until `prro admin add-fn` + \
+                 `prro admin add-operator` are run and the service is restarted"
             );
+            let payload = serde_json::json!({
+                "fn": l.fiscal_number,
+                "port": l.port,
+            })
+            .to_string();
+            if let Err(e) = audit_log::append(
+                app.db(),
+                "ingress_listener",
+                &l.fiscal_number,
+                "INGRESS_LISTENER_FN_NOT_PROVISIONED",
+                Severity::Warning,
+                None,
+                Some(&payload),
+            )
+            .await
+            {
+                tracing::error!(
+                    target: "prro::runtime::supervisor",
+                    error = %e,
+                    "supervisor: not-provisioned audit row failed (non-fatal)"
+                );
+            }
         }
 
-        // (4) D1 frozen-slot preflight per RestHttp FN (secure DB).
-        preflight_d1_slots(app.db_secure(), &l.fiscal_number)
-            .await
-            .map_err(|e| {
-                anyhow::anyhow!("RS-2 ingress D1 preflight (fn {}): {e}", l.fiscal_number)
-            })?;
+        // (4) D1 frozen-slot preflight per REGISTERED RestHttp FN (secure DB).
+        if provisioned {
+            preflight_d1_slots(app.db_secure(), &l.fiscal_number)
+                .await
+                .map_err(|e| {
+                    anyhow::anyhow!("RS-2 ingress D1 preflight (fn {}): {e}", l.fiscal_number)
+                })?;
+        }
 
         // (5) validate driver_id + bind (bind error = boot failure).
         let driver_id = DriverId::new(&l.driver_id).map_err(|e| {
@@ -531,13 +619,19 @@ async fn bind_rest_ingress(
             .listen(1024)
             .map_err(|e| anyhow::anyhow!("RS-2 ingress listen {addr}: {e}"))?;
 
-        let state = IngressState {
-            main_pool: app.db().clone(),
-            secure_pool: app.db_secure().clone(),
-            listener_fn: l.fiscal_number.clone(),
-            driver_id,
-            protocol: Protocol::Rest,
-            write_path: Arc::clone(write_path),
+        let front = if provisioned {
+            IngressFront::Ready(Box::new(IngressState {
+                main_pool: app.db().clone(),
+                secure_pool: app.db_secure().clone(),
+                listener_fn: l.fiscal_number.clone(),
+                driver_id,
+                protocol: Protocol::Rest,
+                write_path: Arc::clone(write_path),
+            }))
+        } else {
+            IngressFront::NotProvisioned {
+                fiscal_number: l.fiscal_number.clone(),
+            }
         };
         // Name keys the supervised-task / audit entity_id — include the bind IP
         // so the same fn+port on `127.0.0.1` vs `::1` cannot collide.
@@ -547,9 +641,10 @@ async fn bind_rest_ingress(
             fiscal_number = %l.fiscal_number,
             bind_ip = %ip,
             port = l.port,
+            provisioned,
             "RS-2 ingress listener bound"
         );
-        bound.push((listener, state, name));
+        bound.push((listener, front, name));
     }
     Ok(bound)
 }

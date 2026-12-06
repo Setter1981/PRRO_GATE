@@ -40,8 +40,10 @@ use prro_domain::delivery::{BoundedText, GrpcStatusDigest};
 /// claim without a proven TLS peer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PeerAuth {
-    /// The endpoint scheme parsed as `https` and the TLS config + eager connect
-    /// succeeded — the peer's identity was authenticated by the TLS handshake.
+    /// The endpoint scheme parsed as `https` and the channel carries the TLS config, so
+    /// EVERY connection it makes — the eager one, any later reconnect, or the first dial of
+    /// a lazy channel — authenticates the peer in the TLS handshake before a reply can
+    /// arrive.
     TlsProven,
     /// Plaintext (`http`) or otherwise non-TLS transport — the peer identity is
     /// NOT authenticated; no `AuthenticatedPeer` provenance may be claimed.
@@ -84,6 +86,45 @@ impl GrpcDpsChannel {
     /// on the first RPC.  Validates the URI and configures the
     /// default per-call deadline.
     pub async fn connect(endpoint: &str, request_timeout: Duration) -> Result<Self, DpsError> {
+        let (ep, peer_auth) = Self::endpoint_for(endpoint, request_timeout)?;
+        let channel = ep
+            .connect()
+            .await
+            .map_err(|e| DpsError::Transport(format!("connect: {e}")))?;
+        Ok(Self {
+            endpoint: endpoint.to_string(),
+            request_timeout,
+            channel,
+            peer_auth,
+        })
+    }
+
+    /// Build the channel WITHOUT dialling: the first RPC establishes the connection, and a
+    /// failed dial surfaces on that RPC as `DpsError::Transport` — the same thing a channel
+    /// built by [`Self::connect`] does after it loses its connection.
+    ///
+    /// For the one caller that must come up while DPS is unreachable (the runtime
+    /// supervisor: a register rebooted during an outage still has to sell offline). The
+    /// endpoint is validated and TLS is configured exactly as in `connect`, so a malformed
+    /// endpoint is still refused here, at construction.
+    ///
+    /// Must be called from within a Tokio runtime (tonic spawns the channel's worker).
+    pub fn connect_lazy(endpoint: &str, request_timeout: Duration) -> Result<Self, DpsError> {
+        let (ep, peer_auth) = Self::endpoint_for(endpoint, request_timeout)?;
+        Ok(Self {
+            endpoint: endpoint.to_string(),
+            request_timeout,
+            channel: ep.connect_lazy(),
+            peer_auth,
+        })
+    }
+
+    /// The validated, TLS-configured endpoint and its trust fact — shared by the eager and
+    /// the lazy constructor so the two can never disagree on TLS.
+    fn endpoint_for(
+        endpoint: &str,
+        request_timeout: Duration,
+    ) -> Result<(Endpoint, PeerAuth), DpsError> {
         let mut ep = Endpoint::from_shared(endpoint.to_string())
             .map_err(|e| DpsError::Transport(format!("invalid endpoint URI: {e}")))?
             .timeout(request_timeout)
@@ -110,16 +151,7 @@ impl GrpcDpsChannel {
         } else {
             PeerAuth::Unproven
         };
-        let channel = ep
-            .connect()
-            .await
-            .map_err(|e| DpsError::Transport(format!("connect: {e}")))?;
-        Ok(Self {
-            endpoint: endpoint.to_string(),
-            request_timeout,
-            channel,
-            peer_auth,
-        })
+        Ok((ep, peer_auth))
     }
 
     /// Build a fresh per-call client by cloning the long-lived

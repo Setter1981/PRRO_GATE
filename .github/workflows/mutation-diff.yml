@@ -12,10 +12,11 @@ name: mutation-diff
 # workflow whose check is made REQUIRED in branch protection HANGS an out-of-path
 # PR forever on a never-reported status ("Expected — waiting"). So — exactly like
 # `rust-prro.yml` — the trigger is now UNFILTERED and an in-workflow `changes`
-# detector diffs the PR: the heavy `mutation-diff` job is SKIPPED when no in-path
-# file changed (GitHub treats a skipped required check as satisfied), so the
-# `mutation diff-gate` status ALWAYS reports on every PR and can safely be made a
-# required check. NOTE: making it required is a repo-admin BRANCH-PROTECTION
+# detector diffs the PR. Since bd PRRO_GATE-a0d the heavy work runs in SHARDS
+# (`mutation shard N`) and the required `mutation diff-gate` context is a small
+# verdict job that ALWAYS runs: an explicit pass when no in-path file changed, a
+# pass when every shard passed, a failure otherwise — so the status reports on
+# every PR and can safely be a required check. NOTE: making it required is a repo-admin BRANCH-PROTECTION
 # action — it cannot be done from this YAML and MUST be performed by the operator.
 
 on:
@@ -123,32 +124,144 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
           echo "scope: inpath=$inpath ($reason)"
 
-  mutation-diff:
-    # The REQUIRED-context job. SKIPPED (→ satisfied) on out-of-path PRs, so
-    # this single named check reports on every PR without a duplicate-name
-    # skip-companion workflow (the pattern rust-prro.yml's `build` job uses).
+  # ── SHARDED (bd PRRO_GATE-a0d) ────────────────────────────────────────────────
+  #
+  # The gate's cost is (mutants in the diff) x (rebuild + the WHOLE suite). One job
+  # under one time limit cannot hold that: PR #377 (282 mutants) and PR #400 (37) both
+  # ended `cancelled` at the limit without a verdict, and `mutation diff-gate` is a
+  # REQUIRED check with `enforce_admins` on — so the PR could not merge at all.
+  #
+  # So the work is split, not the bar lowered:
+  #   plan            counts the diff's mutants and sizes a matrix (PER_SHARD each);
+  #   mutation-shard  one leg per shard, each running `run.sh diff` on ITS mutants with
+  #                   the full suite and the same baseline ratchet as before;
+  #   mutation-diff   the REQUIRED context (`mutation diff-gate`): passes only if every
+  #                   leg passed. A leg that timed out, was cancelled or was skipped
+  #                   fails it — nothing here reads "did not run" as "passed".
+  #
+  # cargo-mutants' shards are a partition of the mutant list (verified: the union of the
+  # legs' `--list --shard k/n` equals the unsharded list), and every leg diffs against
+  # the SAME base sha, so no mutant can fall between legs.
+  plan:
     needs: changes
     if: needs.changes.outputs.inpath == 'true'
-    name: mutation diff-gate
+    name: mutation plan
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 20
+    outputs:
+      shards: ${{ steps.plan.outputs.shards }}
+      matrix: ${{ steps.plan.outputs.matrix }}
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
-          # run.sh diffs the PR against origin/main — need its history.
           fetch-depth: 0
       - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable
       - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
         with:
           workspaces: rust
-      # CS-1R R1.2: pin cargo-nextest to 0.9.137 (was `@nextest` = latest) so the
-      # runner matches the inventory-gate manifest baseline across all workflows.
+      - name: install cargo-mutants
+        run: cargo install cargo-mutants --locked --version 27.1.0
+      - name: size the shard matrix (scripts/mutation/run.sh plan)
+        id: plan
+        env:
+          # Empty on `push` events -> run.sh falls back to origin/main.
+          MUTATION_BASE: ${{ github.event.pull_request.base.sha }}
+          # Mutants per leg. Each one costs a rebuild plus the whole suite; two fit a
+          # leg's limit with room for the unmutated baseline every leg must run first.
+          PER_SHARD: 2
+          # GitHub runs 20 legs at once; beyond that they queue. Past MAX_SHARDS the
+          # legs simply grow — and may time out, which FAILS the gate (fail-closed).
+          MAX_SHARDS: 60
+        run: |
+          set -euo pipefail
+          out="$(scripts/mutation/run.sh plan)"
+          printf '%s\n' "$out"
+          n="$(printf '%s\n' "$out" | sed -n 's/^mutants=\([0-9][0-9]*\)$/\1/p' | tail -1)"
+          if [ -z "$n" ]; then
+            echo "::error::run.sh plan printed no 'mutants=<N>' line — cannot size the matrix"
+            exit 1
+          fi
+          shards=$(( (n + PER_SHARD - 1) / PER_SHARD ))
+          [ "$shards" -lt 1 ] && shards=1
+          [ "$shards" -gt "$MAX_SHARDS" ] && shards="$MAX_SHARDS"
+          matrix="$(python3 -c 'import json,sys; print(json.dumps(list(range(int(sys.argv[1])))))' "$shards")"
+          echo "shards=$shards" >> "$GITHUB_OUTPUT"
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+          {
+            echo "### Mutation plan"
+            echo ""
+            echo "- mutants in the diff: **$n**"
+            echo "- legs: **$shards** (up to $PER_SHARD mutants each, cap $MAX_SHARDS)"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  mutation-shard:
+    needs: [changes, plan]
+    if: needs.changes.outputs.inpath == 'true'
+    name: mutation shard ${{ matrix.shard }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      # One leg's survivor must not hide another's: let every leg reach its verdict.
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable
+      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+        with:
+          workspaces: rust
       - uses: taiki-e/install-action@ed67fa35ac944f3a9b33f12c4dd43b6f31a47e20 # v2
         with:
           tool: nextest@0.9.137
       - name: install cargo-mutants
-        run: cargo install cargo-mutants --locked
-      - name: mutation diff-gate (scripts/mutation/run.sh diff)
-        # Exits non-zero on a NEW survivor vs docs/mutation/baseline/survivors.txt.
-        # A no-op (no prro/src diff) exits 0.
-        run: scripts/mutation/run.sh diff
+        run: cargo install cargo-mutants --locked --version 27.1.0
+      - name: mutation diff-gate, one shard (scripts/mutation/run.sh diff)
+        env:
+          MUTATION_SHARD: ${{ matrix.shard }}/${{ needs.plan.outputs.shards }}
+          MUTATION_BASE: ${{ github.event.pull_request.base.sha }}
+        # `1` = one cargo-mutants worker. A worker already fans the build and the tests
+        # out over every core; more workers on a 4-core runner only oversubscribe it
+        # (measured on a 48-core box in bd PRRO_GATE-a0d: a third of the machine went to
+        # the scheduler), and each extra worker starts from a COLD copy of the tree.
+        run: scripts/mutation/run.sh diff 1
+
+  # The REQUIRED context. Always reports — out-of-scope PRs get an explicit pass here
+  # instead of a skipped job — and is fail-closed about everything else.
+  mutation-diff:
+    name: mutation diff-gate
+    needs: [changes, plan, mutation-shard]
+    # `always()`, not `!cancelled()`: a CANCELLED run must leave a FAILED required check
+    # on its commit, not a skipped one (GitHub treats skipped as satisfied).
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: verdict
+        env:
+          CHANGES: ${{ needs.changes.result }}
+          INPATH: ${{ needs.changes.outputs.inpath }}
+          PLAN: ${{ needs.plan.result }}
+          SHARDS: ${{ needs.mutation-shard.result }}
+        run: |
+          set -euo pipefail
+          echo "scope detection: $CHANGES (in-path: ${INPATH:-<unset>}) · plan: $PLAN · shards: $SHARDS"
+          if [ "$CHANGES" != "success" ]; then
+            echo "::error::scope detection did not succeed — the gate cannot tell what to test"
+            exit 1
+          fi
+          if [ "$INPATH" = "false" ]; then
+            echo "OK: no mutation-relevant path changed (see the scope job's summary)."
+            exit 0
+          fi
+          if [ "$PLAN" != "success" ]; then
+            echo "::error::the mutation plan did not succeed ($PLAN)"
+            exit 1
+          fi
+          if [ "$SHARDS" != "success" ]; then
+            echo "::error::not every mutation shard passed ($SHARDS) — a new survivor, a timeout or a cancelled leg"
+            exit 1
+          fi
+          echo "OK: every mutation shard passed."
