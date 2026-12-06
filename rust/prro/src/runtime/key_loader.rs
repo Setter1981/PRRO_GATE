@@ -22,7 +22,7 @@ use prro_crypto::cms::profile::CmsProfile;
 use prro_crypto::cms::signer::DstuInProcessSigner;
 use prro_crypto::core::curve::Curve;
 use prro_crypto::core::field::FieldEl;
-use prro_crypto::interop::prro::containers::{extract_private_key, ContainerError};
+use prro_crypto::interop::prro::containers::ContainerError;
 use prro_crypto::interop::prro::jks::JksError;
 
 use crate::crypto::in_process::InProcessProvider;
@@ -64,8 +64,20 @@ impl OperatorKeyLoader for JksOperatorKeyLoader {
         let password_str = std::str::from_utf8(password)
             .map_err(|_| KeyLoadFailure::Other("key password is not valid UTF-8".to_string()))?;
 
-        let extracted =
-            extract_private_key(&data, password_str).map_err(|e| map_container_err(e, key_path))?;
+        // A container that carries no certificate takes it from the `.cer` beside the key
+        // (`crypto::key_file`) — never from the network: the service must start without a CA.
+        let opened = crate::crypto::key_file::open(key_path, &data, password_str)
+            .map_err(|e| map_key_file_err(e, key_path))?;
+        if let crate::crypto::key_file::CertificateSource::Missing { expected } =
+            &opened.certificate
+        {
+            return Err(KeyLoadFailure::Other(format!(
+                "the key file carries no certificate and {} does not exist — \
+                 `prro admin add-operator` fetches it from the CA",
+                expected.display()
+            )));
+        }
+        let extracted = opened.key;
 
         // `from_extracted` selects the SIGNING cert (KeyUsage=
         // digitalSignature — NOT certs[0], the -14 `CryptBadSign` trap)
@@ -92,6 +104,16 @@ impl OperatorKeyLoader for JksOperatorKeyLoader {
 /// `WrongPassword`; every other parse/extract failure is `Other` (with a
 /// `Debug` rendering for the audit payload — no secret bytes leak, the
 /// container errors carry only structural reasons).
+fn map_key_file_err(e: crate::crypto::key_file::KeyFileError, key_path: &Path) -> KeyLoadFailure {
+    match e {
+        crate::crypto::key_file::KeyFileError::Container(inner) => {
+            map_container_err(inner, key_path)
+        }
+        // Paths and structural reasons only — nothing secret.
+        other => KeyLoadFailure::Other(other.to_string()),
+    }
+}
+
 fn map_container_err(e: ContainerError, key_path: &Path) -> KeyLoadFailure {
     match e {
         ContainerError::Jks(JksError::BadPassword) => {

@@ -35,6 +35,13 @@ enum Cmd {
         /// DPS endpoint to probe.
         #[arg(long, default_value = "https://cabinet.tax.gov.ua:9443")]
         host: String,
+        /// Ask DPS which registers the key (PRRO_LIVE_DPS_JKS_PATH + PRRO_LIVE_DPS_JKS_PASS)
+        /// may work with, print them and exit. Read-only; no --fn needed.
+        #[arg(long, conflicts_with = "live")]
+        registers: bool,
+        /// Where DPS answers the registers query.
+        #[arg(long, default_value = prro::doctor::live::DEFAULT_REGISTERS_URL)]
+        registers_url: String,
     },
     /// Boot the gateway and serve until SIGINT/SIGTERM.
     Serve {
@@ -559,7 +566,12 @@ async fn main() -> anyhow::Result<()> {
             live,
             fiscal_number,
             host,
+            registers,
+            registers_url,
         } => {
+            if registers {
+                return prro::doctor::run_registers(&config, &registers_url).await;
+            }
             let live_args = if live {
                 let fn_str = fiscal_number
                     .ok_or_else(|| anyhow::anyhow!("--fn <FN> is required when --live is set"))?;

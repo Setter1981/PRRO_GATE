@@ -502,6 +502,54 @@ pub async fn run_live(
     all_ok
 }
 
+/// Open the key named by `PRRO_LIVE_DPS_JKS_PATH` / `PRRO_LIVE_DPS_JKS_PASS`. A key-only
+/// container gets its certificate from the `.cer` beside it, or — once — from the CA.
+async fn open_key_from_env(
+    pool: &SqlitePool,
+    flag: &str,
+) -> anyhow::Result<prro_crypto::interop::prro::containers::ExtractedKey> {
+    // ── Key loading ────────────────────────────────────────────────────
+    let jks_path = std::env::var("PRRO_LIVE_DPS_JKS_PATH")
+        .map_err(|_| anyhow::anyhow!("PRRO_LIVE_DPS_JKS_PATH not set (required for {flag})"))?;
+    let jks_pass = std::env::var("PRRO_LIVE_DPS_JKS_PASS")
+        .map_err(|_| anyhow::anyhow!("PRRO_LIVE_DPS_JKS_PASS not set (required for {flag})"))?;
+
+    let jks_data = std::fs::read(&jks_path)
+        .map_err(|e| anyhow::anyhow!("cannot read JKS at {jks_path}: {e}"))?;
+
+    let mut opened =
+        crate::crypto::key_file::open(std::path::Path::new(&jks_path), &jks_data, &jks_pass)
+            .map_err(|e| anyhow::anyhow!("JKS load / decrypt failed: {e:?}"))?;
+    // A key-only container: fetch its certificate from the CA once and keep it beside the key.
+    if matches!(
+        opened.certificate,
+        crate::crypto::key_file::CertificateSource::Missing { .. }
+    ) {
+        let ca_urls = crate::services::cert_refresher::load_ca_urls(pool)
+            .await
+            .map_err(|e| anyhow::anyhow!("cannot read the CA address list: {e}"))?;
+        println!(
+            "[..]   cert:   the key file carries no certificate - asking {} CA address(es)",
+            ca_urls.len()
+        );
+        let saved = crate::crypto::key_file::fetch_certificate_if_missing(
+            &crate::crypto::InProcessProvider::new(),
+            &ca_urls,
+            std::time::Duration::from_secs(10),
+            &mut opened,
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!("certificate fetch failed: {e}"))?;
+        if let Some(saved) = saved {
+            println!(
+                "[OK]   cert:   fetched from the CA, saved to {}",
+                saved.display()
+            );
+        }
+    }
+    Ok(opened.key)
+}
+
 /// Entry point called from `doctor::run` when `--live` is set.
 ///
 /// Loads the JKS key from `PRRO_LIVE_DPS_JKS_PATH` / `PRRO_LIVE_DPS_JKS_PASS`,
@@ -511,24 +559,13 @@ pub async fn run_live_from_env(pool: &SqlitePool, args: &LiveArgs) -> anyhow::Re
     use crate::crypto::session::SigningSession;
     use crate::runtime::key_loader::build_fn_sign;
     use prro_crypto::cms::envelope::parse_cert_basic_fields;
-    use prro_crypto::interop::prro::containers::extract_private_key;
 
     println!(
         "\n== prro doctor --live (FN={} host={}) ==",
         args.fiscal_number, args.host
     );
 
-    // ── Key loading ────────────────────────────────────────────────────
-    let jks_path = std::env::var("PRRO_LIVE_DPS_JKS_PATH")
-        .map_err(|_| anyhow::anyhow!("PRRO_LIVE_DPS_JKS_PATH not set (required for --live)"))?;
-    let jks_pass = std::env::var("PRRO_LIVE_DPS_JKS_PASS")
-        .map_err(|_| anyhow::anyhow!("PRRO_LIVE_DPS_JKS_PASS not set (required for --live)"))?;
-
-    let jks_data = std::fs::read(&jks_path)
-        .map_err(|e| anyhow::anyhow!("cannot read JKS at {jks_path}: {e}"))?;
-
-    let extracted = extract_private_key(&jks_data, &jks_pass)
-        .map_err(|e| anyhow::anyhow!("JKS load / decrypt failed: {e:?}"))?;
+    let extracted = open_key_from_env(pool, "--live").await?;
 
     // Parse cert fields from the signing cert BEFORE moving `extracted`.
     let cert_der: Vec<u8> = extracted
@@ -586,4 +623,147 @@ pub async fn run_live_from_env(pool: &SqlitePool, args: &LiveArgs) -> anyhow::Re
 
 fn hex_lower(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+// ── Registers available to a key (DPS command "Objects") ──────────────────────────────────
+
+/// Where DPS answers the `Objects` command — the address WebCheck sends it to when a key is
+/// added (`AccountantОffice.cs`, `SendFile`). A read-only directory query: it creates nothing.
+pub const DEFAULT_REGISTERS_URL: &str = "http://fs.tax.gov.ua:8609/fs/cmd";
+
+/// The command body, signed as it is.
+const OBJECTS_COMMAND: &str = r#"{"Command":"Objects"}"#;
+
+/// Ask DPS which registers the key in `PRRO_LIVE_DPS_JKS_PATH` may work with, and print them.
+///
+/// This is what WebCheck does when a key is added: the signed command `{"Command":"Objects"}`
+/// is POSTed to DPS, which answers with the taxpayer and the list of registers.
+pub async fn run_registers_from_env(pool: &SqlitePool, url: &str) -> anyhow::Result<()> {
+    use crate::crypto::session::SigningSession;
+    use crate::runtime::key_loader::build_fn_sign;
+
+    println!("\n== prro doctor --registers ({url}) ==");
+    let extracted = open_key_from_env(pool, "--registers").await?;
+    let session = SigningSession::from_extracted("diag".to_string(), extracted)
+        .map_err(|e| anyhow::anyhow!("session assembly failed: {e:?}"))?;
+    // The same attached signature that carries the fiscal number in every DPS call.
+    let signed = build_fn_sign(&session, OBJECTS_COMMAND)
+        .map_err(|e| anyhow::anyhow!("signing the Objects command failed: {e:?}"))?;
+
+    let body = post_signed_command(url, signed.0).await?;
+
+    for line in render_registers(&body) {
+        println!("{line}");
+    }
+    Ok(())
+}
+
+/// The most of a DPS answer that is read. A register list is a few kilobytes; the cap only
+/// keeps a misbehaving server from filling memory.
+pub const MAX_ANSWER_BYTES: u64 = 4_194_304;
+
+/// POST a signed command to DPS and return the answer as text (at most
+/// [`MAX_ANSWER_BYTES`] of it). A status other than 2xx is an error.
+pub async fn post_signed_command(url: &str, signed: Vec<u8>) -> anyhow::Result<String> {
+    let target = url.to_owned();
+    tokio::task::spawn_blocking(move || -> anyhow::Result<String> {
+        let agent = ureq::AgentBuilder::new()
+            .timeout(std::time::Duration::from_secs(30))
+            .build();
+        let response = agent
+            .post(&target)
+            .set("Content-Type", "application/octet-stream")
+            .send_bytes(&signed)
+            .map_err(|e| anyhow::anyhow!("DPS did not answer the command: {e}"))?;
+        let mut answer = Vec::new();
+        std::io::Read::read_to_end(
+            &mut std::io::Read::take(response.into_reader(), MAX_ANSWER_BYTES),
+            &mut answer,
+        )
+        .map_err(|e| anyhow::anyhow!("reading the DPS answer failed: {e}"))?;
+        Ok(String::from_utf8_lossy(&answer).into_owned())
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("the request task failed: {e}"))?
+}
+
+/// Turn the DPS answer to `Objects` into report lines.
+///
+/// The answer is JSON whose exact shape is DPS's to change, so this walks it instead of
+/// insisting on one: every object that carries a register number (`NumFiscal`) is a register —
+/// wherever it sits — and every object that carries a taxpayer number (`Tin`) is an owner or a
+/// place of business. An answer that is not JSON, or has neither, is shown as it came.
+pub fn render_registers(body: &str) -> Vec<String> {
+    fn text(value: &serde_json::Value, key: &str) -> Option<String> {
+        match value.get(key)? {
+            serde_json::Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_owned()),
+            serde_json::Value::Number(n) => Some(n.to_string()),
+            _ => None,
+        }
+    }
+    fn walk(
+        value: &serde_json::Value,
+        owners: &mut Vec<String>,
+        registers: &mut Vec<(String, String)>,
+    ) {
+        match value {
+            serde_json::Value::Array(items) => {
+                items.iter().for_each(|v| walk(v, owners, registers))
+            }
+            serde_json::Value::Object(map) => {
+                if let Some(number) = text(value, "NumFiscal") {
+                    let closed =
+                        value.get("Closed").and_then(serde_json::Value::as_bool) == Some(true);
+                    let mut line =
+                        format!("  {number}  {}", text(value, "Name").unwrap_or_default());
+                    if let Some(local) = text(value, "NumLocal") {
+                        line.push_str(&format!("  (local number {local})"));
+                    }
+                    if closed {
+                        line.push_str("  [CLOSED]");
+                    }
+                    registers.push((number, line.trim_end().to_owned()));
+                } else if let Some(tin) = text(value, "Tin") {
+                    let name = text(value, "OrgName")
+                        .or_else(|| text(value, "Name"))
+                        .unwrap_or_default();
+                    let address = text(value, "Address").unwrap_or_default();
+                    owners.push(format!("  {tin}  {name}  {address}").trim_end().to_owned());
+                }
+                map.values().for_each(|v| walk(v, owners, registers));
+            }
+            _ => {}
+        }
+    }
+
+    let Ok(json) =
+        serde_json::from_str::<serde_json::Value>(body.trim().trim_start_matches('\u{feff}'))
+    else {
+        let shown: String = body.chars().take(2000).collect();
+        return vec![format!(
+            "[FAIL] registers: the DPS answer is not JSON: {shown}"
+        )];
+    };
+    let (mut owners, mut registers) = (Vec::new(), Vec::new());
+    walk(&json, &mut owners, &mut registers);
+    if owners.is_empty() && registers.is_empty() {
+        return vec![format!(
+            "[WARN] registers: DPS answered, but named no register and no taxpayer: {json}"
+        )];
+    }
+    let open = registers
+        .iter()
+        .filter(|(_, line)| !line.ends_with("[CLOSED]"))
+        .count();
+    let mut lines = Vec::new();
+    if !owners.is_empty() {
+        lines.push("[INFO] taxpayer / places of business:".to_owned());
+        lines.extend(owners);
+    }
+    lines.push(format!(
+        "[INFO] registers available to this key: {} ({open} open)",
+        registers.len()
+    ));
+    lines.extend(registers.into_iter().map(|(_, line)| line));
+    lines
 }
