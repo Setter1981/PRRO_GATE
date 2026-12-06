@@ -152,7 +152,6 @@ pub fn add_in_equivalent(call: &SpoolCall) -> Option<SpoolCall> {
     Some(SpoolCall {
         verb: verb.to_owned(),
         args: xml.map(Some).into_iter().collect(),
-        out: None,
         ..call.clone()
     })
 }

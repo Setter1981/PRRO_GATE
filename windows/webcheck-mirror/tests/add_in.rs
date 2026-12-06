@@ -205,6 +205,17 @@ fn a_cash_advance_through_process_check_is_recognised_and_reported_as_not_mapped
     );
 
     assert_eq!(add_in_equivalent(&call).unwrap().verb, "EPZtoCash");
+
+    // The marker is read from `Parameters` only: the same words on another element, or in
+    // another attribute, do not make a receipt a cash advance.
+    for xml in [
+        format!("<InputParameters><Other pc='Видача коштів'/><Parameters fn='{PROD_FN}'/></InputParameters>"),
+        format!("<InputParameters><Parameters fn='{PROD_FN}' pa='Видача коштів'/></InputParameters>"),
+        "not xml at all".to_owned(),
+    ] {
+        let call = add_in(3, 14, &["dev-1"], &[PROD_FN, "false", &xml]);
+        assert_eq!(add_in_equivalent(&call).unwrap().verb, "FiscalReceipt", "{xml}");
+    }
     assert_eq!(
         code(&translate(&call, &config(), &mut session)),
         "EPZ_NOT_MAPPED"
