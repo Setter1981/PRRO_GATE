@@ -1,0 +1,63 @@
+#!/usr/bin/env bash
+# Assemble the parallel-run kit for Windows: the tee DLL, its scripts, the mirror, the setup.
+#
+#   windows/setup/build.sh [OUT_DIR]          default OUT_DIR: windows/setup/dist
+#
+# Needs: a .NET SDK (the tee DLL; any OS) and a Windows build of the mirror. The mirror exe is
+# taken from $MIRROR_EXE when set; otherwise it is built here with `cargo build --release`
+# for x86_64-pc-windows-msvc if that target is installed.
+#
+# The PowerShell scripts and README of the kit are written with a UTF-8 byte-order mark and
+# CRLF line ends: Windows PowerShell 5.1 reads a script without the mark as ANSI, which would
+# turn the Russian messages into garbage.
+set -euo pipefail
+
+here="$(cd "$(dirname "$0")" && pwd)"
+root="$(cd "$here/../.." && pwd)"
+out="${1:-$here/dist}"
+kit="$out/PrroWebCheckRig"
+dotnet_bin="${DOTNET:-$(command -v dotnet || echo "$HOME/.dotnet/dotnet")}"
+
+rm -rf "$kit"
+mkdir -p "$kit"
+
+echo "== tee DLL"
+python3 "$root/windows/webcheck-tee/tools/generate_forwarders.py" --check
+DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_NOLOGO=1 "$dotnet_bin" build -c Release -v q "$root/windows/webcheck-tee/src" >/dev/null
+cp "$root/windows/webcheck-tee/src/bin/Release/net461/PrroWebCheckTee.dll" "$kit/"
+
+echo "== mirror exe"
+if [ -n "${MIRROR_EXE:-}" ]; then
+  cp "$MIRROR_EXE" "$kit/prro-webcheck-mirror.exe"
+else
+  (cd "$root/windows/webcheck-mirror" && cargo build --release --locked --target x86_64-pc-windows-msvc)
+  cp "$root/windows/webcheck-mirror/target/x86_64-pc-windows-msvc/release/prro-webcheck-mirror.exe" "$kit/"
+fi
+
+# Text files: BOM + CRLF for PowerShell 5.1 and Notepad; .cmd files: CRLF, no BOM (cmd.exe
+# would try to run the mark as a command).
+with_bom_crlf() { printf '\xEF\xBB\xBF' > "$2"; sed 's/\r$//; s/$/\r/' "$1" >> "$2"; }
+crlf() { sed 's/\r$//; s/$/\r/' "$1" > "$2"; }
+
+echo "== scripts"
+for f in install.ps1 uninstall.ps1 status.ps1 smoke.ps1; do
+  with_bom_crlf "$root/windows/webcheck-tee/$f" "$kit/$f"
+done
+with_bom_crlf "$here/setup.ps1" "$kit/setup.ps1"
+with_bom_crlf "$here/README.txt" "$kit/README.txt"
+for f in setup.cmd uninstall.cmd status.cmd summary.cmd; do
+  crlf "$here/$f" "$kit/$f"
+done
+
+(cd "$kit" && sha256sum * > "$out/PrroWebCheckRig.sha256")
+(cd "$out" && rm -f PrroWebCheckRig.zip && python3 - <<'PY'
+import zipfile, pathlib
+root = pathlib.Path("PrroWebCheckRig")
+with zipfile.ZipFile("PrroWebCheckRig.zip", "w", zipfile.ZIP_DEFLATED) as z:
+    for p in sorted(root.iterdir()):
+        z.write(p, p.as_posix())
+PY
+)
+echo "kit:  $kit"
+echo "zip:  $out/PrroWebCheckRig.zip"
+ls -1 "$kit"
