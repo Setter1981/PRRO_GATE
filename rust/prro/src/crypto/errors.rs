@@ -69,6 +69,11 @@ pub enum SealKind {
     /// unusable for signing.  Raised by `SigningSession::from_extracted`
     /// and `unseal_jks` (both share the `signing_cert()` selection).
     MissingSigningCert,
+    /// The signing certificate's validity period (`notAfter`) could not be read. A key
+    /// whose end date is unknown is not usable: the shift-open guard
+    /// (`services::write_path::key_validity`) needs the date, and "unknown" must never
+    /// read as "valid".
+    UnreadableCertValidity,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

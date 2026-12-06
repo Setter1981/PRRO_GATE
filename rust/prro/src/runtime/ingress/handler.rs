@@ -147,6 +147,9 @@ pub fn http_status_for_error_code(code: &str) -> u16 {
         // client/operator-fixable (reissue with the correct cashier), pre-wire,
         // no fiscal commitment → 422, carried by ShiftGuardRefused.
         | "SIGNER_CASHIER_MISMATCH"
+        // Pilot P0 — SHIFT_OPEN with a signing key that expires within the shift-open
+        // margin; pre-acquire, nothing minted, operator-fixable (renew the key).
+        | "OPERATOR_KEY_EXPIRING"
         // L1 INV-21 — RETURN would drive cash below zero; pre-inbox, row-less.
         | "CASH_INSUFFICIENT"
         // HOLE 2 — in-lease re-check (closes the TOCTOU after concurrent RETURNs).

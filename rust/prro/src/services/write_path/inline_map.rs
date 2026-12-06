@@ -39,6 +39,9 @@ pub(crate) mod codes {
     // ── ShiftGuardRefused → 422 (client/operator-fixable stage-guard refusals) ──
     pub const SHIFT_ALREADY_OPEN: &str = "SHIFT_ALREADY_OPEN";
     pub const SHIFT_OPEN_MISSING_CASHIER: &str = "SHIFT_OPEN_MISSING_CASHIER";
+    /// Pilot P0 — `SHIFT_OPEN` refused: the opener's signing key expires within the
+    /// shift-open margin (`key_validity`). Operator-fixable (renew the key) → 422.
+    pub const OPERATOR_KEY_EXPIRING: &str = "OPERATOR_KEY_EXPIRING";
     pub const SHIFT_OPEN_PENDING_DRAIN: &str = "SHIFT_OPEN_PENDING_DRAIN";
     pub const POST_LOCAL_CLOSE_SALE_REFUSED: &str = "POST_LOCAL_CLOSE_SALE_REFUSED";
     pub const OFFLINE_SHIFT_CLOSE_NOT_SUPPORTED: &str = "OFFLINE_SHIFT_CLOSE_NOT_SUPPORTED";

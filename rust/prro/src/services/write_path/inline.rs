@@ -51,6 +51,7 @@ use crate::services::write_path::inline_map::{
     classify_send_outcome, code_of, codes, map_build_reject, map_dispatcher_refusal,
     map_offline_refusal, map_rejection, map_send_error, map_sign_error, SendDisposition,
 };
+use crate::services::write_path::key_validity;
 use crate::services::write_path::kvt2_advance::{advance_to_ack, ConfirmError};
 use crate::services::write_path::stage_acquire;
 use crate::services::write_path::stage_offline_ack::OfflineAckOutcome;
@@ -690,6 +691,41 @@ pub async fn run(
         }
         // SHIFT_OPEN falls through to the live happy-path stages below.
         _ => {}
+    }
+
+    // Pilot P0 — a shift may only be opened with a key that outlives it (WebCheck's rule,
+    // `key_validity`). Pre-acquire: the refusal mints nothing, consumes no local number and
+    // leaves one audit row, exactly like the other pre-acquire refusals here. Checked
+    // before the canonical build so an expiring key is reported as such, not masked by a
+    // payload fault. Applies online and offline alike — the offline shift needs the key
+    // for just as long.
+    if let Err(valid_to) = key_validity::check_at_shift_open(
+        &row.operation_type,
+        sign_ctx.session.cert_valid_to(),
+        budget_gate.clock.now_utc(),
+    ) {
+        tracing::warn!(
+            target: "prro::services::write_path",
+            fiscal_number = %row.fiscal_number,
+            key_valid_to = %valid_to.to_rfc3339(),
+            margin_minutes = key_validity::MIN_KEY_VALIDITY_AT_SHIFT_OPEN_MINUTES,
+            "SHIFT_OPEN refused: the signing key expires within the shift-open margin"
+        );
+        let fe = FiscalError::ShiftGuardRefused {
+            request_id,
+            code: codes::OPERATOR_KEY_EXPIRING,
+        };
+        return match terminalise_inbox_pre_acquire(
+            pool,
+            row,
+            "SHIFT_OPEN_REFUSED_KEY_EXPIRING",
+            code_of(&fe),
+        )
+        .await?
+        {
+            PreAcquireTerminalise::Terminalised => Err(fe),
+            PreAcquireTerminalise::NotNew => resolve_against_ledger(pool, request_id).await,
+        };
     }
 
     let command = match build_canonical(row) {
