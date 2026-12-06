@@ -197,7 +197,7 @@ async fn build_registry(app: &App, dps: Arc<dyn DpsChannel>) -> BindingsRegistry
     ops_repo::insert(
         app.db_secure(),
         &ops_repo::NewOperator {
-            operator_id: "OP-1".into(),
+            operator_id: CASHIER.into(),
             fiscal_number: FN.into(),
             name: "Cashier".into(),
             key_path: "/tmp/k1.dat".into(),

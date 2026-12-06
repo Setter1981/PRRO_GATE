@@ -274,13 +274,13 @@ async fn add_fn_refusals_carry_their_exit_codes_and_write_nothing() {
     assert_eq!(fn_row(dir.path()).await, None, "no refusal wrote anything");
 }
 
-/// `(operator_id, is_primary, role)` of every operator row, in insertion order.
-async fn operator_rows(dir: &Path) -> Vec<(String, i64, String)> {
+/// `(operator_id, is_primary)` of every operator row, in insertion order.
+async fn operator_rows(dir: &Path) -> Vec<(String, i64)> {
     let pool = prro::db::open_secure_pool(&dir.join("secure.db"))
         .await
         .expect("open secure db");
-    let rows = sqlx::query_as::<_, (String, i64, String)>(
-        "SELECT operator_id, is_primary, role FROM operators ORDER BY id",
+    let rows = sqlx::query_as::<_, (String, i64)>(
+        "SELECT operator_id, is_primary FROM operators ORDER BY id",
     )
     .fetch_all(&pool)
     .await
@@ -291,8 +291,8 @@ async fn operator_rows(dir: &Path) -> Vec<(String, i64, String)> {
 
 /// "There is no operator without a key": `add-operator` opens the key with the loader the
 /// service uses at start, and registers nothing if it cannot. (No real key container lives
-/// in this repository, so the binary is driven through the refusals; the roles and the
-/// primary flag are pinned at the library layer, `admin_add_operator_additional`.)
+/// in this repository, so the binary is driven through the refusals; the primary flag
+/// is pinned at the library layer, `admin_add_operator_additional`.)
 #[tokio::test]
 async fn add_operator_refuses_a_key_it_cannot_open_and_registers_nothing() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -348,11 +348,10 @@ async fn add_operator_refuses_a_key_it_cannot_open_and_registers_nothing() {
         stderr(&out)
     );
 
-    // A file that is there but is not a key container — with `--senior`, so that flag is
-    // parsed by the binary too.
+    // A file that is there but is not a key container.
     let garbage = dir.path().join("garbage.dat");
     std::fs::write(&garbage, b"this is not a key container").expect("write garbage");
-    let out = add(garbage.to_str().unwrap(), &["--senior"]);
+    let out = add(garbage.to_str().unwrap(), &[]);
     assert_eq!(out.status.code(), Some(64), "stderr: {}", stderr(&out));
     assert!(
         stderr(&out).contains("the key cannot be opened ("),
@@ -367,7 +366,7 @@ async fn add_operator_refuses_a_key_it_cannot_open_and_registers_nothing() {
 
     assert_eq!(
         operator_rows(dir.path()).await,
-        Vec::<(String, i64, String)>::new(),
+        Vec::<(String, i64)>::new(),
         "an operator without a usable key is never registered"
     );
 }

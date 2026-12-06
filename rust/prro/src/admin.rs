@@ -1125,42 +1125,6 @@ impl std::fmt::Debug for AddOperatorInput {
     }
 }
 
-/// W2 — register a new cashier (operator) bound to a fiscal_number.
-///
-/// Steps:
-///
-///   1. Validate all string args are non-empty.
-///   2. Reject empty password.
-///   3. Cross-DB FK pre-check: confirm `fiscal_number` exists in
-///      `pool_main.fiscal_number_config`.  Returns
-///      [`AdminError::FiscalNumberNotInConfig`] if not — prevents the
-///      operator from registering an orphan that would only surface
-///      at boot via `OPERATOR_ORPHAN_FN`.
-///   4. Obfuscate password via [`crate::runtime::coding::Coding::encode`].
-///   5. INSERT into `pool_secure.operators` via repository.
-///       - On [`crate::db::repositories::operators::OperatorsRepoError::DuplicateActive`]
-///         → returns [`AdminError::DuplicateActiveCashier`].
-///   6. Append `ADMIN_OPERATOR_REGISTERED` Info audit to `pool_main`
-///      (forensic trail — password / key_pass_enc NEVER appears in
-///      payload, only operator_id + fiscal_number + key_path).
-///
-/// Password plaintext lifetime: the function consumes `input.password`
-/// only to feed `Coding::encode`; the resulting encoded BLOB lives in
-/// the INSERT bind.  No copy of the plaintext is retained or logged.
-pub async fn add_operator(
-    pool_main: &SqlitePool,
-    pool_secure: &SqlitePool,
-    input: AddOperatorInput,
-) -> Result<(), AdminError> {
-    add_operator_with_role(
-        pool_main,
-        pool_secure,
-        input,
-        crate::db::repositories::operators::OperatorRole::Cashier,
-    )
-    .await
-}
-
 /// Open the key an operator is being registered with, BEFORE anything is written.
 ///
 /// "There is no operator without a key" (operator ruling 2026-12-06): `add-operator` used to
@@ -1193,27 +1157,39 @@ pub async fn verify_operator_key(
     Ok(valid_to)
 }
 
-/// The role `--senior` asks for. In the library, not in `main.rs`, so the flag's polarity
-/// is under test.
-pub fn additional_operator_role(senior: bool) -> crate::db::repositories::operators::OperatorRole {
-    if senior {
-        crate::db::repositories::operators::OperatorRole::Senior
-    } else {
-        crate::db::repositories::operators::OperatorRole::Cashier
-    }
-}
-
-/// [`add_operator`] with the role an ADDITIONAL operator gets (`--senior`).
+/// W2 — register a new cashier (operator) bound to a fiscal_number.
 ///
-/// Since migration 022 a register holds several operators. The FIRST operator registered
-/// on a register is its primary and its senior cashier whatever `additional_role` says;
-/// every later one is additional with `additional_role`. Registering the SAME cashier
-/// (INN) twice on one register is refused — a different cashier is not a duplicate.
-pub async fn add_operator_with_role(
+/// Steps:
+///
+///   1. Validate all string args are non-empty.
+///   2. Reject empty password.
+///   3. Cross-DB FK pre-check: confirm `fiscal_number` exists in
+///      `pool_main.fiscal_number_config`.  Returns
+///      [`AdminError::FiscalNumberNotInConfig`] if not — prevents the
+///      operator from registering an orphan that would only surface
+///      at boot via `OPERATOR_ORPHAN_FN`.
+///   4. Obfuscate password via [`crate::runtime::coding::Coding::encode`].
+///   5. INSERT into `pool_secure.operators` via repository.
+///       - On [`crate::db::repositories::operators::OperatorsRepoError::DuplicateActive`]
+///         → returns [`AdminError::DuplicateActiveCashier`].
+///   6. Append `ADMIN_OPERATOR_REGISTERED` Info audit to `pool_main`
+///      (forensic trail — password / key_pass_enc NEVER appears in
+///      payload, only operator_id + fiscal_number + key_path).
+///
+/// Password plaintext lifetime: the function consumes `input.password`
+/// only to feed `Coding::encode`; the resulting encoded BLOB lives in
+/// the INSERT bind.  No copy of the plaintext is retained or logged.
+///
+/// Since migration 022 a register holds several operators: the FIRST one registered is
+/// its primary, every later one is additional. Registering the SAME cashier (INN) twice on
+/// one register is refused — a different cashier is not a duplicate.
+///
+/// This function does not open the key; the CLI entry [`run_add_operator`] does, with
+/// [`verify_operator_key`], before calling it.
+pub async fn add_operator(
     pool_main: &SqlitePool,
     pool_secure: &SqlitePool,
     input: AddOperatorInput,
-    additional_role: crate::db::repositories::operators::OperatorRole,
 ) -> Result<(), AdminError> {
     if input.operator_id.trim().is_empty() {
         return Err(AdminError::EmptyArgument("inn"));
@@ -1331,13 +1307,7 @@ pub async fn add_operator_with_role(
     .await
     .map_err(|e| AdminError::Infrastructure(format!("audit append ATTEMPTED: {e}")))?;
 
-    match crate::db::repositories::operators::insert_with_role(
-        pool_secure,
-        &new_op,
-        additional_role,
-    )
-    .await
-    {
+    match crate::db::repositories::operators::insert(pool_secure, &new_op).await {
         Ok(()) => {
             // Successful INSERT -> emit the truthful REGISTERED event.
             // Failure to append THIS event leaves the FN registered
@@ -1521,10 +1491,6 @@ pub async fn add_operator_with_role(
             }
             Err(AdminError::Infrastructure(format!("INSERT operators: {e}")))
         }
-        // `insert_with_role` writes a role it chose itself; it never reads one back.
-        Err(e @ crate::db::repositories::operators::OperatorsRepoError::UnknownRole { .. }) => {
-            Err(AdminError::Infrastructure(format!("INSERT operators: {e}")))
-        }
     }
 }
 
@@ -1543,26 +1509,6 @@ pub async fn run_add_operator(
     name: String,
     key_path: String,
     fiscal_number: String,
-) -> Result<(), AdminError> {
-    run_add_operator_with_role(
-        config_path,
-        operator_id,
-        name,
-        key_path,
-        fiscal_number,
-        crate::db::repositories::operators::OperatorRole::Cashier,
-    )
-    .await
-}
-
-/// [`run_add_operator`] with the role an additional operator gets (`--senior`).
-pub async fn run_add_operator_with_role(
-    config_path: &Path,
-    operator_id: String,
-    name: String,
-    key_path: String,
-    fiscal_number: String,
-    additional_role: crate::db::repositories::operators::OperatorRole,
 ) -> Result<(), AdminError> {
     use std::io::IsTerminal;
 
@@ -1612,7 +1558,7 @@ pub async fn run_add_operator_with_role(
         );
     }
 
-    add_operator_with_role(&pool_main, &pool_secure, input, additional_role).await?;
+    add_operator(&pool_main, &pool_secure, input).await?;
 
     pool_secure.close().await;
     pool_main.close().await;

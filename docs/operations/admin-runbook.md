@@ -184,13 +184,12 @@ prro admin add-operator \
 
 A register takes any number of operators, each with their own key.
 
-- The **first** operator registered on a register is its **primary** and its **senior cashier**. The primary's key signs everything no cashier is named for: recovery after a restart, the offline drain, the automatic shift close.
-- Every later `add-operator` for the same `--fn` adds an **additional** operator — a cashier by default, a senior cashier with `--senior`.
+- The **first** operator registered on a register is its **primary**. The primary's key signs everything no cashier is named for: recovery after a restart, the offline drain, the automatic shift close.
+- Every later `add-operator` for the same `--fn` adds an **additional** operator.
 - The same cashier (`--inn`) twice on one register is refused (exit 64, `DuplicateActiveCashier`). The same cashier on another register is fine.
-- A request that names a cashier (`cashier_id` = the operator's INN) is signed with **that operator's key**. On a register with several operators a name that is not one of them is refused `422 CASHIER_NOT_REGISTERED`; an operator whose key failed to load at start is refused `422 CASHIER_KEY_UNAVAILABLE`. Nothing is fiscalized in either case.
-- On a register with **one** operator nothing changes: that operator signs, whatever cashier label the POS sends.
+- **The POS sends the cashier's INN** in `cashier_id`, and the request is signed with **that operator's key**. A `cashier_id` that is not an operator of the register is refused `422 CASHIER_NOT_REGISTERED` ("no such cashier") — on a register with one operator exactly as on one with several. An operator whose key failed to load at start is refused `422 CASHIER_KEY_UNAVAILABLE`. Nothing is fiscalized in either case.
 - If the **primary's** key fails to load, the register has no binding at all (`OPERATOR_KEY_LOAD_FAILED`, then `OPERATOR_NOT_REGISTERED`) — an additional operator is never promoted automatically.
-- The role (`CASHIER` / `SENIOR`) is stored now and enforced by the next slice (who may close another cashier's shift, who may do cash in / cash out).
+- **There is no local role.** Whether an operator is a cashier or a senior cashier is fixed when the register's form 5-ПРРО is filed; the tax service reports it per operator, and the gateway will read it from there (next slice). There may be several senior cashiers.
 - **There is no operator without a key.** `add-operator` opens the key with the same loader the service uses at start, before it writes anything. A missing file, a wrong password or a container without a signing certificate is refused (`the key cannot be opened (FileNotFound | WrongPassword | Other)`, exit 64), and so is a certificate that has already expired; nothing is registered. On success the command prints the certificate's end date. (A key file that is removed or replaced AFTER registration is still caught at start: `OPERATOR_KEY_LOAD_FAILED`.)
 - The service reads operators at start: restart it after `add-operator`. Changing the primary, or deactivating an operator, has no command yet — see the rotation procedure below.
 

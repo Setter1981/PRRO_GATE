@@ -432,7 +432,7 @@ async fn build_registry(app: &App, fns: &[&str], dps: Arc<dyn DpsChannel>) -> Bi
         ops_repo::insert(
             app.db_secure(),
             &ops_repo::NewOperator {
-                operator_id: format!("OP-{fn_num}"),
+                operator_id: "test-cashier".to_string(),
                 fiscal_number: (*fn_num).into(),
                 name: "Cashier".into(),
                 key_path: format!("/tmp/k-{fn_num}.dat"),

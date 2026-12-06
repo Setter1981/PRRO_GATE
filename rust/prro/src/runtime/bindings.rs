@@ -75,7 +75,7 @@ pub struct OperatorBindings {
 /// Why a named cashier cannot sign on a register.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SignerSelectError {
-    /// The register has several operators and the named cashier is not one of them.
+    /// The named cashier is not an operator of this register — "no such cashier".
     CashierNotRegistered,
     /// The cashier is registered on the register, but their key did not load at start
     /// (see the `OPERATOR_KEY_LOAD_FAILED` audit row).
@@ -88,11 +88,10 @@ impl OperatorBindings {
     /// - no cashier named → the primary's key;
     /// - the primary, or a loaded additional operator, named → that operator's key;
     /// - a registered operator whose key failed to load → [`SignerSelectError::CashierKeyUnavailable`];
-    /// - anyone else, on a register with SEVERAL operators → [`SignerSelectError::CashierNotRegistered`]:
-    ///   a document attributed to X must not be signed with somebody else's key;
-    /// - anyone else, on a register with ONE operator → the primary's key. There is no
-    ///   choice of key to get wrong, and the name the POS sends is the attribution label it
-    ///   has always been (the behaviour before migration 022, unchanged).
+    /// - anyone else → [`SignerSelectError::CashierNotRegistered`] ("no such cashier"), on a
+    ///   register with one operator exactly as on one with several: the POS sends the
+    ///   cashier's INN, and a document attributed to X is never signed with somebody else's
+    ///   key (operator ruling 2026-12-06).
     pub fn signer_for(&self, cashier: Option<&str>) -> Result<&SigningContext, SignerSelectError> {
         let Some(cashier) = cashier else {
             return Ok(&self.sign_ctx);
@@ -105,9 +104,6 @@ impl OperatorBindings {
         }
         if self.registered_additional.contains(cashier) {
             return Err(SignerSelectError::CashierKeyUnavailable);
-        }
-        if self.registered_additional.is_empty() {
-            return Ok(&self.sign_ctx);
         }
         Err(SignerSelectError::CashierNotRegistered)
     }

@@ -1,13 +1,15 @@
-//! Secure migration 022 — several active operators per register, one primary, a role.
+//! Secure migration 022 — several active operators per register, one of them primary.
 //!
 //! Operator rulings 2026-12-05 / 12-06: a register has a primary operator and several
-//! additional ones, each with their own key; two legal roles, cashier and senior cashier.
+//! additional ones, each with their own key.
 //!
 //! Pinned here:
 //!   - the UPGRADE: a database that held one active operator per register (all 020 allowed)
-//!     comes out with that operator as primary and senior; history rows are untouched;
+//!     comes out with that operator as primary; history rows are untouched;
 //!   - the new uniqueness rules, and that the old "one active per register" rule is gone;
-//!   - the CHECKs on the two new columns.
+//!   - the CHECK on the new column;
+//!   - that there is NO role column: cashier vs senior cashier is the tax service's fact
+//!     (form 5-ПРРО), read from DPS, not typed in locally.
 
 use sqlx::{Row, SqlitePool};
 
@@ -28,18 +30,16 @@ async fn raw_insert(
     fiscal_number: &str,
     is_active: i64,
     is_primary: i64,
-    role: &str,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
         "INSERT INTO operators \
-            (operator_id, fiscal_number, name, key_path, key_pass_enc, is_active, is_primary, role) \
-         VALUES (?, ?, 'Cashier', '/tmp/k.dat', X'00', ?, ?, ?)",
+            (operator_id, fiscal_number, name, key_path, key_pass_enc, is_active, is_primary) \
+         VALUES (?, ?, 'Cashier', '/tmp/k.dat', X'00', ?, ?)",
     )
     .bind(operator_id)
     .bind(fiscal_number)
     .bind(is_active)
     .bind(is_primary)
-    .bind(role)
     .execute(pool)
     .await
     .map(|_| ())
@@ -56,7 +56,7 @@ fn is_check_violation(e: &sqlx::Error) -> bool {
 /// The upgrade path, driven against the migrations' own SQL: 020 on an empty database,
 /// rows as a pre-022 gateway would have written them, then 022.
 #[tokio::test]
-async fn upgrade_makes_the_only_active_operator_primary_and_senior() {
+async fn upgrade_makes_the_only_active_operator_the_primary() {
     let dir = tempfile::tempdir().expect("tempdir");
     let pool = sqlx::sqlite::SqlitePoolOptions::new()
         .max_connections(1)
@@ -98,30 +98,29 @@ async fn upgrade_makes_the_only_active_operator_primary_and_senior() {
     .expect("022 applies on top of live data");
 
     let rows = sqlx::query(
-        "SELECT operator_id, is_active, is_primary, role FROM operators ORDER BY operator_id",
+        "SELECT operator_id, is_active, is_primary FROM operators ORDER BY operator_id",
     )
     .fetch_all(&pool)
     .await
     .unwrap();
-    let got: Vec<(String, i64, i64, String)> = rows
+    let got: Vec<(String, i64, i64)> = rows
         .iter()
         .map(|r| {
             (
                 r.get("operator_id"),
                 r.get("is_active"),
                 r.get("is_primary"),
-                r.get("role"),
             )
         })
         .collect();
     assert_eq!(
         got,
         vec![
-            ("CUR-1".to_string(), 1, 1, "SENIOR".to_string()),
-            ("CUR-2".to_string(), 1, 1, "SENIOR".to_string()),
-            ("OLD-1".to_string(), 0, 0, "CASHIER".to_string()),
+            ("CUR-1".to_string(), 1, 1),
+            ("CUR-2".to_string(), 1, 1),
+            ("OLD-1".to_string(), 0, 0),
         ],
-        "active operators become primary + senior; history keeps the defaults"
+        "active operators become primary; history keeps the default"
     );
 }
 
@@ -173,15 +172,13 @@ async fn the_one_active_operator_index_is_replaced_by_two_narrower_ones() {
 #[tokio::test]
 async fn several_active_operators_on_one_register_are_accepted() {
     let (_dir, pool) = fresh_secure_pool().await;
-    raw_insert(&pool, "OP-A", FN, 1, 1, "SENIOR")
+    raw_insert(&pool, "OP-A", FN, 1, 1).await.expect("primary");
+    raw_insert(&pool, "OP-B", FN, 1, 0)
         .await
-        .expect("primary");
-    raw_insert(&pool, "OP-B", FN, 1, 0, "CASHIER")
+        .expect("an additional operator — refused before 022");
+    raw_insert(&pool, "OP-C", FN, 1, 0)
         .await
-        .expect("an additional cashier — refused before 022");
-    raw_insert(&pool, "OP-C", FN, 1, 0, "SENIOR")
-        .await
-        .expect("an additional senior");
+        .expect("and another");
     let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM operators WHERE is_active = 1")
         .fetch_one(&pool)
         .await
@@ -192,19 +189,19 @@ async fn several_active_operators_on_one_register_are_accepted() {
 #[tokio::test]
 async fn two_active_primaries_on_one_register_are_rejected() {
     let (_dir, pool) = fresh_secure_pool().await;
-    raw_insert(&pool, "OP-A", FN, 1, 1, "SENIOR")
+    raw_insert(&pool, "OP-A", FN, 1, 1)
         .await
         .expect("first primary");
-    let err = raw_insert(&pool, "OP-B", FN, 1, 1, "SENIOR")
+    let err = raw_insert(&pool, "OP-B", FN, 1, 1)
         .await
         .expect_err("a second active primary on the same register");
     assert!(is_unique_violation(&err), "{err}");
 
     // A primary on ANOTHER register, and an inactive ex-primary on this one, are fine.
-    raw_insert(&pool, "OP-B", "4000000002", 1, 1, "SENIOR")
+    raw_insert(&pool, "OP-B", "4000000002", 1, 1)
         .await
         .expect("another register has its own primary");
-    raw_insert(&pool, "OP-OLD", FN, 0, 1, "SENIOR")
+    raw_insert(&pool, "OP-OLD", FN, 0, 1)
         .await
         .expect("history rows are unconstrained");
 }
@@ -212,36 +209,28 @@ async fn two_active_primaries_on_one_register_are_rejected() {
 #[tokio::test]
 async fn the_same_cashier_is_active_at_most_once_per_register() {
     let (_dir, pool) = fresh_secure_pool().await;
-    raw_insert(&pool, "OP-A", FN, 1, 1, "SENIOR")
-        .await
-        .expect("first");
-    let err = raw_insert(&pool, "OP-A", FN, 1, 0, "CASHIER")
+    raw_insert(&pool, "OP-A", FN, 1, 1).await.expect("first");
+    let err = raw_insert(&pool, "OP-A", FN, 1, 0)
         .await
         .expect_err("the same cashier active twice on one register");
     assert!(is_unique_violation(&err), "{err}");
 
-    raw_insert(&pool, "OP-A", "4000000002", 1, 1, "SENIOR")
+    raw_insert(&pool, "OP-A", "4000000002", 1, 1)
         .await
         .expect("the same cashier on another register");
-    raw_insert(&pool, "OP-A", FN, 0, 0, "CASHIER")
+    raw_insert(&pool, "OP-A", FN, 0, 0)
         .await
         .expect("an inactive history row of the same cashier");
-    raw_insert(&pool, "OP-A", FN, 0, 0, "CASHIER")
+    raw_insert(&pool, "OP-A", FN, 0, 0)
         .await
         .expect("any number of them");
 }
 
 #[tokio::test]
-async fn the_new_columns_are_checked() {
+async fn the_primary_flag_is_checked() {
     let (_dir, pool) = fresh_secure_pool().await;
-    for bad_role in ["", "cashier", "ADMIN", "Senior"] {
-        let err = raw_insert(&pool, "OP-A", FN, 1, 0, bad_role)
-            .await
-            .expect_err("an unknown role");
-        assert!(is_check_violation(&err), "{bad_role:?}: {err}");
-    }
     for bad_flag in [2_i64, -1] {
-        let err = raw_insert(&pool, "OP-A", FN, 1, bad_flag, "CASHIER")
+        let err = raw_insert(&pool, "OP-A", FN, 1, bad_flag)
             .await
             .expect_err("is_primary outside 0/1");
         assert!(is_check_violation(&err), "{bad_flag}: {err}");
@@ -251,6 +240,30 @@ async fn the_new_columns_are_checked() {
         .await
         .unwrap();
     assert_eq!(n, 0, "nothing slipped in");
+}
+
+/// Cashier vs senior cashier is fixed when the register's form 5-ПРРО is filed; DPS reports
+/// it per operator. A locally typed role could only disagree with that, so there is none.
+#[tokio::test]
+async fn there_is_no_local_role_column() {
+    let (_dir, pool) = fresh_secure_pool().await;
+    let cols: Vec<String> = sqlx::query("PRAGMA table_info(operators)")
+        .fetch_all(&pool)
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| r.get::<String, _>("name"))
+        .collect();
+    assert!(
+        cols.contains(&"is_primary".to_string()),
+        "022 added is_primary: {cols:?}"
+    );
+    assert!(
+        !cols
+            .iter()
+            .any(|c| c.contains("role") || c.contains("senior")),
+        "no local role: {cols:?}"
+    );
 }
 
 #[tokio::test]

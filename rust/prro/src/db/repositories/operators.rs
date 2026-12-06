@@ -15,8 +15,11 @@
 //!
 //! A register has one PRIMARY operator and any number of additional ones, each with
 //! their own key. The FIRST active operator inserted for a fiscal_number becomes its
-//! primary and its senior cashier; every later one is additional. [`insert`] decides
-//! that inside one statement, so callers never pass the flag and cannot get it wrong.
+//! primary; every later one is additional. [`insert`] decides that inside one statement,
+//! so callers never pass the flag and cannot get it wrong.
+//!
+//! There is no role here. Cashier vs senior cashier is fixed when the register's form
+//! 5-ПРРО is filed and is reported by DPS per operator; caching it is slice P2.
 //!
 //! ## Typed-error contract
 //!
@@ -38,32 +41,6 @@ use thiserror::Error;
 /// never leak the INN or recoverable password material.
 ///
 /// [`Coding`]: crate::runtime::coding::Coding
-/// The two legal roles of an operator (operator ruling 2026-12-06). Stored by
-/// migration 022; the rules that depend on it (who may close another's shift, who may
-/// do cash in / cash out) are slice P2.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum OperatorRole {
-    Cashier,
-    Senior,
-}
-
-impl OperatorRole {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            OperatorRole::Cashier => "CASHIER",
-            OperatorRole::Senior => "SENIOR",
-        }
-    }
-
-    pub fn from_sql_str(s: &str) -> Option<Self> {
-        match s {
-            "CASHIER" => Some(OperatorRole::Cashier),
-            "SENIOR" => Some(OperatorRole::Senior),
-            _ => None,
-        }
-    }
-}
-
 #[derive(Clone, PartialEq)]
 pub struct OperatorRow {
     pub id: i64,
@@ -76,7 +53,6 @@ pub struct OperatorRow {
     pub created_at: String,
     /// The register's primary operator: signs whatever no cashier is named for.
     pub is_primary: bool,
-    pub role: OperatorRole,
 }
 
 impl std::fmt::Debug for OperatorRow {
@@ -91,7 +67,6 @@ impl std::fmt::Debug for OperatorRow {
             .field("is_active", &self.is_active)
             .field("created_at", &self.created_at)
             .field("is_primary", &self.is_primary)
-            .field("role", &self.role)
             .finish()
     }
 }
@@ -133,11 +108,6 @@ pub enum OperatorsRepoError {
     #[error("this cashier is already active on fiscal_number {0}")]
     DuplicateActive(String),
 
-    /// A stored `role` is not one of the values the 022 CHECK allows — the
-    /// row was written by something other than this repository.
-    #[error("operators row {id} carries an unknown role")]
-    UnknownRole { id: i64 },
-
     /// Any other sqlx error (IO, type, etc.).  Boxed via `#[from]`.
     #[error("database error: {0}")]
     Db(#[from] sqlx::Error),
@@ -148,38 +118,21 @@ pub enum OperatorsRepoError {
 /// when the partial unique index rejects a second active row for the
 /// same fiscal_number.
 pub async fn insert(pool: &SqlitePool, new: &NewOperator) -> Result<(), OperatorsRepoError> {
-    insert_with_role(pool, new, OperatorRole::Cashier).await
-}
-
-/// Insert an operator, giving it `additional_role` if the register already has an active
-/// operator.
-///
-/// The FIRST active operator of a fiscal_number is always its primary and its senior
-/// cashier, whatever `additional_role` says (operator ruling: the primary is normally
-/// the senior). Both facts are derived inside the INSERT itself, so "is there already an
-/// active operator" and the write cannot disagree.
-pub async fn insert_with_role(
-    pool: &SqlitePool,
-    new: &NewOperator,
-    additional_role: OperatorRole,
-) -> Result<(), OperatorsRepoError> {
+    // The FIRST active operator of a fiscal_number is its primary. Derived inside the
+    // INSERT itself, so "is there already an active operator" and the write cannot disagree.
     let result = sqlx::query(
         "INSERT INTO operators \
-            (operator_id, fiscal_number, name, key_path, key_pass_enc, is_primary, role) \
+            (operator_id, fiscal_number, name, key_path, key_pass_enc, is_primary) \
          SELECT ?1, ?2, ?3, ?4, ?5, \
                 CASE WHEN EXISTS (SELECT 1 FROM operators \
                                    WHERE fiscal_number = ?2 AND is_active = 1) \
-                     THEN 0 ELSE 1 END, \
-                CASE WHEN EXISTS (SELECT 1 FROM operators \
-                                   WHERE fiscal_number = ?2 AND is_active = 1) \
-                     THEN ?6 ELSE 'SENIOR' END",
+                     THEN 0 ELSE 1 END",
     )
     .bind(&new.operator_id)
     .bind(&new.fiscal_number)
     .bind(&new.name)
     .bind(&new.key_path)
     .bind(&new.key_pass_enc)
-    .bind(additional_role.as_str())
     .execute(pool)
     .await;
 
@@ -201,7 +154,7 @@ pub async fn find_by_fiscal_number(
 ) -> Result<Option<OperatorRow>, OperatorsRepoError> {
     let row = sqlx::query_as::<_, OperatorRowRaw>(
         "SELECT id, operator_id, fiscal_number, name, key_path, \
-                key_pass_enc, is_active, created_at, is_primary, role \
+                key_pass_enc, is_active, created_at, is_primary \
          FROM operators \
          WHERE fiscal_number = ? AND is_active = 1 AND is_primary = 1 \
          LIMIT 1",
@@ -209,7 +162,7 @@ pub async fn find_by_fiscal_number(
     .bind(fn_id)
     .fetch_optional(pool)
     .await?;
-    row.map(TryInto::try_into).transpose()
+    Ok(row.map(Into::into))
 }
 
 /// The active row of ONE cashier on a register, if any. Used to refuse registering the
@@ -221,7 +174,7 @@ pub async fn find_active_operator(
 ) -> Result<Option<OperatorRow>, OperatorsRepoError> {
     let row = sqlx::query_as::<_, OperatorRowRaw>(
         "SELECT id, operator_id, fiscal_number, name, key_path, \
-                key_pass_enc, is_active, created_at, is_primary, role \
+                key_pass_enc, is_active, created_at, is_primary \
          FROM operators \
          WHERE fiscal_number = ? AND operator_id = ? AND is_active = 1 \
          LIMIT 1",
@@ -230,7 +183,7 @@ pub async fn find_active_operator(
     .bind(operator_id)
     .fetch_optional(pool)
     .await?;
-    row.map(TryInto::try_into).transpose()
+    Ok(row.map(Into::into))
 }
 
 /// List every operator row regardless of `is_active`.  Ordering is
@@ -238,13 +191,13 @@ pub async fn find_active_operator(
 pub async fn list_all(pool: &SqlitePool) -> Result<Vec<OperatorRow>, OperatorsRepoError> {
     let rows = sqlx::query_as::<_, OperatorRowRaw>(
         "SELECT id, operator_id, fiscal_number, name, key_path, \
-                key_pass_enc, is_active, created_at, is_primary, role \
+                key_pass_enc, is_active, created_at, is_primary \
          FROM operators \
          ORDER BY id",
     )
     .fetch_all(pool)
     .await?;
-    rows.into_iter().map(TryInto::try_into).collect()
+    Ok(rows.into_iter().map(Into::into).collect())
 }
 
 /// Raw sqlx row → `OperatorRow` conversion intermediate.  `is_active`
@@ -260,16 +213,11 @@ struct OperatorRowRaw {
     is_active: i64,
     created_at: String,
     is_primary: i64,
-    role: String,
 }
 
-impl TryFrom<OperatorRowRaw> for OperatorRow {
-    type Error = OperatorsRepoError;
-
-    fn try_from(r: OperatorRowRaw) -> Result<Self, Self::Error> {
-        let role = OperatorRole::from_sql_str(&r.role)
-            .ok_or(OperatorsRepoError::UnknownRole { id: r.id })?;
-        Ok(Self {
+impl From<OperatorRowRaw> for OperatorRow {
+    fn from(r: OperatorRowRaw) -> Self {
+        Self {
             id: r.id,
             operator_id: r.operator_id,
             fiscal_number: r.fiscal_number,
@@ -279,8 +227,7 @@ impl TryFrom<OperatorRowRaw> for OperatorRow {
             is_active: r.is_active != 0,
             created_at: r.created_at,
             is_primary: r.is_primary != 0,
-            role,
-        })
+        }
     }
 }
 

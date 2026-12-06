@@ -196,10 +196,6 @@ enum AdminCmd {
         /// `OPERATOR_ORPHAN_FN` audit catch the typo hours later.
         #[arg(long = "fn")]
         fiscal_number: String,
-        /// Register an ADDITIONAL operator as a senior cashier. The first operator of a
-        /// register is its primary and its senior cashier regardless of this flag.
-        #[arg(long, default_value_t = false)]
-        senior: bool,
     },
 
     // ─── W4-Z0 piece 8c — per-FN config management ─────────────────
@@ -780,14 +776,12 @@ async fn main() -> anyhow::Result<()> {
                 name,
                 key_path,
                 fiscal_number,
-                senior,
-            } => match prro::admin::run_add_operator_with_role(
+            } => match prro::admin::run_add_operator(
                 &config,
                 inn,
                 name,
                 key_path,
                 fiscal_number.clone(),
-                prro::admin::additional_operator_role(senior),
             )
             .await
             {

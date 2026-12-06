@@ -318,7 +318,7 @@ async fn selection_on_a_register_with_several_operators() {
     assert_eq!(
         signer_id(&registry, Some("OP-Z")),
         Err(SignerSelectError::CashierNotRegistered),
-        "several operators: an unknown cashier never gets somebody else's key"
+        "an unknown cashier never gets somebody else's key"
     );
     assert_eq!(
         signer_id(&registry, Some("")),
@@ -331,17 +331,20 @@ async fn selection_on_a_register_with_several_operators() {
     );
 }
 
-/// One operator on the register: the cashier name the POS sends is the attribution label
-/// it has always been — every existing single-operator install keeps working unchanged.
+/// One operator on the register: the rule is the same. The POS sends the cashier's INN, and
+/// a name that is not this register's operator is "no such cashier" — never served with the
+/// only key there is (operator ruling 2026-12-06).
 #[tokio::test]
 async fn selection_on_a_register_with_one_operator() {
     let (_app, registry, _wp) = stand(&[("OP-A", valid())]).await;
     assert_eq!(registry.get(FN).unwrap().loaded_operator_count(), 1);
-    for cashier in [None, Some("OP-A"), Some("test-cashier"), Some("anyone")] {
+    assert_eq!(signer_id(&registry, None).as_deref(), Ok("OP-A"));
+    assert_eq!(signer_id(&registry, Some("OP-A")).as_deref(), Ok("OP-A"));
+    for unknown in ["test-cashier", "anyone", "op-a", ""] {
         assert_eq!(
-            signer_id(&registry, cashier).as_deref(),
-            Ok("OP-A"),
-            "{cashier:?}"
+            signer_id(&registry, Some(unknown)),
+            Err(SignerSelectError::CashierNotRegistered),
+            "{unknown:?}"
         );
     }
 }
@@ -361,7 +364,7 @@ async fn an_operator_with_a_broken_key_stays_registered() {
     assert_eq!(
         signer_id(&registry, Some("OP-Z")),
         Err(SignerSelectError::CashierNotRegistered),
-        "still a register with several operators"
+        "and an unknown name is still unknown"
     );
     assert_eq!(
         count(
@@ -477,21 +480,32 @@ async fn a_cashier_whose_key_did_not_load_is_refused_before_anything_is_minted()
     .await;
 }
 
-/// The legacy shape, end to end: one operator, a POS that sends its own cashier label.
+/// One operator, end to end: their own INN opens the shift; any other name is "no such
+/// cashier" and mints nothing.
 #[tokio::test]
-async fn a_single_operator_register_serves_any_cashier_label() {
+async fn a_single_operator_register_refuses_an_unknown_cashier() {
     let (app, _registry, wp) = stand(&[("OP-A", valid())]).await;
-    let (res, _) = open_shift_as(&*wp, app.db(), "test-cashier").await;
+
+    let (unknown, request_id) = open_shift_as(&*wp, app.db(), "test-cashier").await;
+    assert_eq!(refusal_code(&unknown), "CASHIER_NOT_REGISTERED");
+    assert_nothing_minted(
+        &app,
+        request_id,
+        "REQUEST_REFUSED_CASHIER_NOT_REGISTERED",
+        "CASHIER_NOT_REGISTERED",
+    )
+    .await;
+
+    let (own, _) = open_shift_as(&*wp, app.db(), "OP-A").await;
     assert_eq!(
-        res.expect("one operator: the label is not a key selector")
-            .document_state,
+        own.expect("the register's own operator").document_state,
         DocState::Ack
     );
     let opener: String = sqlx::query_scalar("SELECT opened_by_cashier_id FROM shifts")
         .fetch_one(app.db())
         .await
         .unwrap();
-    assert_eq!(opener, "test-cashier", "attribution is what the POS sent");
+    assert_eq!(opener, "OP-A");
 }
 
 /// Both refusals are the operator's to fix, so they are 422 — not a 5xx a POS would retry.

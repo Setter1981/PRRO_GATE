@@ -1,16 +1,13 @@
-//! `prro admin add-operator` after migration 022: a register takes additional operators.
+//! `prro admin add-operator` after migration 022: a register takes additional operators,
+//! and no operator is registered without a key that opens.
 //!
-//! The first operator registered on a register is its primary and its senior cashier; every
-//! later one is additional — a cashier by default, a senior cashier with `--senior`. The
-//! only duplicate left is the SAME cashier (INN) on the same register.
+//! The first operator registered on a register is its primary; every later one is
+//! additional. The only duplicate left is the SAME cashier (INN) on the same register.
 
-use prro::admin::{
-    add_operator, add_operator_with_role, additional_operator_role, verify_operator_key,
-    AddOperatorInput, AdminError,
-};
+use prro::admin::{add_operator, verify_operator_key, AddOperatorInput, AdminError};
 use prro::db::models::enums::FiscalMode;
 use prro::db::repositories::fiscal_number_config as fn_cfg;
-use prro::db::repositories::operators::{self as ops_repo, OperatorRole};
+use prro::db::repositories::operators as ops_repo;
 use prro::db::{open_pool, open_secure_pool};
 use sqlx::SqlitePool;
 
@@ -59,13 +56,18 @@ fn input(inn: &str, fn_id: &str) -> AddOperatorInput {
     }
 }
 
-async fn shape(pool: &SqlitePool) -> Vec<(String, String, bool, OperatorRole)> {
+/// `(fiscal_number, operator_id, is_primary)` of every row, in insertion order.
+async fn shape(pool: &SqlitePool) -> Vec<(String, String, bool)> {
     ops_repo::list_all(pool)
         .await
         .expect("list_all")
         .into_iter()
-        .map(|r| (r.fiscal_number, r.operator_id, r.is_primary, r.role))
+        .map(|r| (r.fiscal_number, r.operator_id, r.is_primary))
         .collect()
+}
+
+fn row(fn_id: &str, inn: &str, primary: bool) -> (String, String, bool) {
+    (fn_id.to_string(), inn.to_string(), primary)
 }
 
 async fn audits(pool: &SqlitePool, event_type: &str) -> i64 {
@@ -77,7 +79,7 @@ async fn audits(pool: &SqlitePool, event_type: &str) -> i64 {
 }
 
 #[tokio::test]
-async fn the_first_operator_is_primary_and_senior_the_second_an_additional_cashier() {
+async fn the_first_operator_is_the_primary_later_ones_are_additional() {
     let (_d, main, secure) = pools().await;
     seed_fn(&main, FN).await;
 
@@ -87,82 +89,19 @@ async fn the_first_operator_is_primary_and_senior_the_second_an_additional_cashi
     add_operator(&main, &secure, input("2222222222", FN))
         .await
         .expect("second operator — refused before migration 022");
-
-    assert_eq!(
-        shape(&secure).await,
-        vec![
-            (
-                FN.to_string(),
-                "1111111111".to_string(),
-                true,
-                OperatorRole::Senior
-            ),
-            (
-                FN.to_string(),
-                "2222222222".to_string(),
-                false,
-                OperatorRole::Cashier
-            ),
-        ]
-    );
-    assert_eq!(audits(&main, "ADMIN_OPERATOR_REGISTERED").await, 2);
-}
-
-#[tokio::test]
-async fn senior_makes_an_additional_operator_a_senior_cashier() {
-    let (_d, main, secure) = pools().await;
-    seed_fn(&main, FN).await;
-
-    add_operator(&main, &secure, input("1111111111", FN))
+    add_operator(&main, &secure, input("3333333333", FN))
         .await
-        .expect("first");
-    add_operator_with_role(
-        &main,
-        &secure,
-        input("2222222222", FN),
-        OperatorRole::Senior,
-    )
-    .await
-    .expect("an additional senior cashier");
-    add_operator_with_role(
-        &main,
-        &secure,
-        input("3333333333", FN),
-        OperatorRole::Cashier,
-    )
-    .await
-    .expect("an additional cashier");
+        .expect("third operator");
 
     assert_eq!(
         shape(&secure).await,
         vec![
-            (
-                FN.to_string(),
-                "1111111111".to_string(),
-                true,
-                OperatorRole::Senior
-            ),
-            (
-                FN.to_string(),
-                "2222222222".to_string(),
-                false,
-                OperatorRole::Senior
-            ),
-            (
-                FN.to_string(),
-                "3333333333".to_string(),
-                false,
-                OperatorRole::Cashier
-            ),
+            row(FN, "1111111111", true),
+            row(FN, "2222222222", false),
+            row(FN, "3333333333", false),
         ]
     );
-}
-
-/// The flag's polarity, in the library function `main.rs` calls.
-#[test]
-fn the_senior_flag_maps_to_its_role() {
-    assert_eq!(additional_operator_role(true), OperatorRole::Senior);
-    assert_eq!(additional_operator_role(false), OperatorRole::Cashier);
+    assert_eq!(audits(&main, "ADMIN_OPERATOR_REGISTERED").await, 3);
 }
 
 #[tokio::test]
@@ -213,18 +152,8 @@ async fn the_same_cashier_may_work_on_two_registers() {
     assert_eq!(
         shape(&secure).await,
         vec![
-            (
-                FN.to_string(),
-                "1111111111".to_string(),
-                true,
-                OperatorRole::Senior
-            ),
-            (
-                "4000000002".to_string(),
-                "1111111111".to_string(),
-                true,
-                OperatorRole::Senior
-            ),
+            row(FN, "1111111111", true),
+            row("4000000002", "1111111111", true),
         ],
         "primary on each"
     );

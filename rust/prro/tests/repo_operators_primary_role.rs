@@ -1,11 +1,8 @@
 //! `operators` repository after migration 022: the first operator of a register is its
-//! primary and senior cashier, later ones are additional; the same cashier twice is the only
-//! duplicate.
+//! primary, later ones are additional; the same cashier twice is the only duplicate.
 
 use prro::db::open_secure_pool;
-use prro::db::repositories::operators::{
-    self as repo, NewOperator, OperatorRole, OperatorsRepoError,
-};
+use prro::db::repositories::operators::{self as repo, NewOperator, OperatorsRepoError};
 use sqlx::SqlitePool;
 
 const FN: &str = "4000000001";
@@ -28,18 +25,22 @@ fn sample(operator_id: &str, fn_id: &str) -> NewOperator {
     }
 }
 
-/// `(operator_id, is_primary, role)` of every row, in insertion order.
-async fn shape(pool: &SqlitePool) -> Vec<(String, bool, OperatorRole)> {
+/// `(fiscal_number, operator_id, is_primary)` of every row, in insertion order.
+async fn shape(pool: &SqlitePool) -> Vec<(String, String, bool)> {
     repo::list_all(pool)
         .await
         .expect("list_all")
         .into_iter()
-        .map(|r| (r.operator_id, r.is_primary, r.role))
+        .map(|r| (r.fiscal_number, r.operator_id, r.is_primary))
         .collect()
 }
 
+fn row(fn_id: &str, op: &str, primary: bool) -> (String, String, bool) {
+    (fn_id.to_string(), op.to_string(), primary)
+}
+
 #[tokio::test]
-async fn the_first_operator_is_primary_and_senior_the_next_are_additional() {
+async fn the_first_operator_is_the_primary_the_next_are_additional() {
     let (_dir, pool) = fresh_secure_pool().await;
 
     repo::insert(&pool, &sample("OP-A", FN))
@@ -48,31 +49,17 @@ async fn the_first_operator_is_primary_and_senior_the_next_are_additional() {
     repo::insert(&pool, &sample("OP-B", FN))
         .await
         .expect("second — an additional operator, refused before migration 022");
-    repo::insert_with_role(&pool, &sample("OP-C", FN), OperatorRole::Senior)
+    repo::insert(&pool, &sample("OP-C", FN))
         .await
-        .expect("third, as a senior cashier");
+        .expect("third");
 
     assert_eq!(
         shape(&pool).await,
         vec![
-            ("OP-A".to_string(), true, OperatorRole::Senior),
-            ("OP-B".to_string(), false, OperatorRole::Cashier),
-            ("OP-C".to_string(), false, OperatorRole::Senior),
+            row(FN, "OP-A", true),
+            row(FN, "OP-B", false),
+            row(FN, "OP-C", false),
         ]
-    );
-}
-
-/// The first operator is senior whatever role the caller asked for: the primary is the
-/// one who signs unattended closes.
-#[tokio::test]
-async fn the_first_operator_is_senior_even_when_cashier_was_asked_for() {
-    let (_dir, pool) = fresh_secure_pool().await;
-    repo::insert_with_role(&pool, &sample("OP-A", FN), OperatorRole::Cashier)
-        .await
-        .expect("first");
-    assert_eq!(
-        shape(&pool).await,
-        vec![("OP-A".to_string(), true, OperatorRole::Senior)]
     );
 }
 
@@ -89,9 +76,9 @@ async fn each_register_gets_its_own_primary() {
     assert_eq!(
         shape(&pool).await,
         vec![
-            ("OP-A".to_string(), true, OperatorRole::Senior),
-            ("OP-A".to_string(), true, OperatorRole::Senior),
-            ("OP-B".to_string(), false, OperatorRole::Cashier),
+            row(FN, "OP-A", true),
+            row("4000000002", "OP-A", true),
+            row("4000000002", "OP-B", false),
         ]
     );
 }
@@ -135,7 +122,6 @@ async fn find_by_fiscal_number_returns_the_primary() {
         .expect("the register has a primary");
     assert_eq!(primary.operator_id, "OP-A");
     assert!(primary.is_primary);
-    assert_eq!(primary.role, OperatorRole::Senior);
 
     assert!(repo::find_by_fiscal_number(&pool, "4000000009")
         .await
@@ -200,27 +186,12 @@ async fn deactivated_rows_do_not_block_re_registration() {
         .unwrap()
         .into_iter()
         .filter(|r| r.is_active)
-        .map(|r| (r.operator_id, r.is_primary, r.role))
+        .map(|r| (r.operator_id, r.is_primary))
         .collect();
     assert_eq!(
         active,
-        vec![
-            ("OP-B".to_string(), true, OperatorRole::Senior),
-            ("OP-A".to_string(), false, OperatorRole::Cashier),
-        ]
+        vec![("OP-B".to_string(), true), ("OP-A".to_string(), false)]
     );
-}
-
-#[test]
-fn the_role_vocabulary_round_trips() {
-    for role in [OperatorRole::Cashier, OperatorRole::Senior] {
-        assert_eq!(OperatorRole::from_sql_str(role.as_str()), Some(role));
-    }
-    assert_eq!(OperatorRole::Cashier.as_str(), "CASHIER");
-    assert_eq!(OperatorRole::Senior.as_str(), "SENIOR");
-    for bad in ["", "cashier", "senior", "ADMIN"] {
-        assert_eq!(OperatorRole::from_sql_str(bad), None, "{bad:?}");
-    }
 }
 
 #[test]

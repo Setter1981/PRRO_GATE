@@ -171,7 +171,7 @@ async fn stand(valid_to: Option<DateTime<Utc>>) -> (App, Arc<dyn WritePathEntry>
     ops_repo::insert(
         app.db_secure(),
         &ops_repo::NewOperator {
-            operator_id: "OP-1".into(),
+            operator_id: CASHIER.into(),
             fiscal_number: FN.into(),
             name: "Cashier".into(),
             key_path: "/tmp/k1.dat".into(),
@@ -498,7 +498,7 @@ async fn the_running_service_reports_the_loaded_keys_end_date() {
     ops_repo::insert(
         app.db_secure(),
         &ops_repo::NewOperator {
-            operator_id: "OP-1".into(),
+            operator_id: CASHIER.into(),
             fiscal_number: FN.into(),
             name: "Cashier".into(),
             key_path: "/tmp/k1.dat".into(),

@@ -52,7 +52,7 @@
 ## 3. Decisions this plan makes (recommendations — veto any)
 
 - **D1 — a named cashier must be a registered operator.** `cashier_id` present and equal to an active operator's `operator_id` on that FN → that operator's key. Absent → the primary's key. Present but unknown → refuse `CASHIER_NOT_REGISTERED` (422) before anything is minted (audit row only). Signing a document attributed to X with somebody else's key is the thing R3 forbids.
-- **D2 — the role is a local fact, DPS is the cross-check.** `operators.role` is set by the admin command and works offline. `doctor --live` and each reload compare it with the DPS list and raise a WARNING audit on disagreement; DPS does not silently overwrite it. (The gateway must enforce R4 with DPS unreachable.)
+- **D2 — REVERSED by the operator on 2026-12-06 (see the P1 status note): the role is the tax service's fact, read from DPS and cached; the original text follows.** ~~The role is a local fact, DPS is the cross-check.~~ `operators.role` is set by the admin command and works offline. `doctor --live` and each reload compare it with the DPS list and raise a WARNING audit on disagreement; DPS does not silently overwrite it. (The gateway must enforce R4 with DPS unreachable.)
 - **D3 — the running service is the only writer of provisioning changes.** The CLI inserts a request row into a queue table; the service applies it under the per-FN write gate (so "closed shift only" rules cannot race a sale), swaps its in-memory registry, and writes the outcome back; the CLI waits for the outcome and prints it. With the service stopped the CLI applies the same function directly, as today. No new network surface.
 - **D6 — key validity at shift open follows WebCheck's rule, but fails closed.** `SHIFT_OPEN` is refused unless the opener's certificate is valid for more than `min_key_validity_at_shift_open_minutes` (default 2160 = 36 h, per-FN configurable later) beyond now. Unlike WebCheck, an unknown end date refuses the open: the gateway reads the certificate when it loads the key, so "unknown" means the key is not usable anyway. The 15-day warning is surfaced in `GET /v1/status` and in the response to a successful `SHIFT_OPEN` (the gateway does not print receipts yet). The deferred-key swap is **not** in this plan.
 - **D4 — in-flight requests finish with the key they started with.** A registry swap replaces an `Arc`; nothing is re-signed.
@@ -145,26 +145,28 @@ The clock comes from the write path's existing clock seam, so the tests move tim
 
 ## 5a. P1 tasks
 
-> **Status 2026-12-06: implemented** on branch `pilot/p1-several-operators`. Departures from
-> the tasks below, each to keep existing installs and the existing test fixtures intact:
-> - **D1 is strict only on a register with several operators.** On a register with ONE
->   operator an unknown cashier label is still served with that operator's key — exactly
->   the behaviour before migration 022. Measured first, as Task 4 demanded: strict D1
->   everywhere would have refused the requests of practically every existing test (their
->   fixtures register `OP-1` and send `test-cashier`), and of every single-operator install
->   whose POS sends its own cashier label.
-> - A registered operator whose key failed to load is a separate refusal,
->   `CASHIER_KEY_UNAVAILABLE` — it must not fall through to the primary's key.
-> - `NewOperator` and `AddOperatorInput` keep their fields; the repository derives
->   primary / role inside the INSERT (`insert_with_role`), and `add_operator_with_role`
->   carries `--senior`. `OperatorsRepoError::DuplicateActive` keeps its name with the new,
->   narrower meaning (the same cashier twice).
-> - Background paths (recovery, drain, automatic close) keep the PRIMARY's key. An automatic
->   close of a shift opened by an additional operator is therefore signed by the primary —
->   the senior — until P2 implements the opener-first rule.
->   - Added on the operator's word ("оператора без ключа не бывает", 2026-12-06):
->   `add-operator` opens the key before registering (`admin::verify_operator_key`, the
->   service's own loader) and refuses one it cannot open or whose certificate has expired.
+> **Status 2026-12-06: implemented** on branch `pilot/p1-several-operators` (PR #402), with
+> three operator rulings given while it was being built — they override the tasks below:
+> - **"No such cashier" is strict everywhere.** The POS sends the cashier's INN; a
+>   `cashier_id` that is not an operator of the register is refused `CASHIER_NOT_REGISTERED`,
+>   on a register with one operator as on one with several. (My first cut kept the old
+>   leniency for single-operator registers; the operator overruled it.) Ten existing fixture
+>   files named a cashier they had not registered and were corrected.
+> - **No local role.** "Роли кассиров у нас наверно не нужны … роль при подаче 5-ПРРО
+>   задаётся." Migration 022 adds `is_primary` only; there is no `role` column, no
+>   `--senior` flag, no `OperatorRole`. DPS reports the role per operator
+>   (`RroInfoResponse.Operator.senior`); reading and caching it is P2. There may be several
+>   senior cashiers. Decision D2 below is therefore reversed: DPS is the source, the local
+>   copy is a cache.
+> - **"There is no operator without a key."** `add-operator` opens the key before
+>   registering (`admin::verify_operator_key`, the service's own loader) and refuses one it
+>   cannot open or whose certificate has expired.
+>
+> Also: a registered operator whose key failed to load AFTER registration is a separate
+> refusal, `CASHIER_KEY_UNAVAILABLE` — it must not fall through to the primary's key.
+> `NewOperator` and `AddOperatorInput` keep their fields; the repository derives the primary
+> flag inside the INSERT. Background paths (recovery, drain, automatic close) keep the
+> PRIMARY's key until P2.
 
 ### Task 1: Secure migration `022` — several active operators, one primary, a role
 
