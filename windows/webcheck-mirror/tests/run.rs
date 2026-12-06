@@ -706,3 +706,20 @@ fn the_http_gateway_posts_json_to_the_webcheck_ingress_and_reads_a_refusal_as_an
             .is_err()
     );
 }
+
+#[test]
+fn a_state_file_that_cannot_be_read_is_not_mistaken_for_a_fresh_start() {
+    let rig = Rig::new();
+    rig.write(&[open_shift(1)]);
+    // Something is there under the state file's name, and it is not a readable file.
+    std::fs::create_dir(rig.state()).unwrap();
+    let mut gateway = Fake::new(accepts_everything);
+
+    let stop = rig.pass(&mut gateway).expect_err("must stop");
+
+    assert!(
+        matches!(stop, Stop::Io { ref path, .. } if *path == rig.state()),
+        "{stop:?}"
+    );
+    assert!(gateway.sent.is_empty());
+}

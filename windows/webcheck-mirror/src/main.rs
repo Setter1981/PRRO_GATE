@@ -6,7 +6,7 @@ use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use prro_webcheck_mirror::run::{spool_files, HttpGateway, Retry, Runner};
+use prro_webcheck_mirror::run::{spool_files, Counts, HttpGateway, Retry, Runner};
 use prro_webcheck_mirror::spool;
 use prro_webcheck_mirror::translate::{
     add_in_equivalent, translate, Config, Outcome, Session, Step,
@@ -211,12 +211,8 @@ fn run_command(options: &Options, out: &mut dyn Write) -> Result<(), String> {
         }
         .pass(&files)
         .map_err(|e| e.to_string())?;
-        let touched = counts.matched
-            + counts.diverged
-            + counts.not_mirrored
-            + counts.ignored
-            + counts.unreadable;
-        if touched > 0 || !options.follow {
+        // While following, an idle pass prints nothing; a single pass always reports.
+        if counts != Counts::default() || !options.follow {
             let line = json!({
                 "pass": {
                     "match": counts.matched,

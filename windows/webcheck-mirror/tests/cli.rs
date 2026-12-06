@@ -426,3 +426,219 @@ fn run_against_a_gateway_that_is_not_there_stops_at_the_first_call_and_keeps_it_
     assert!(!journal.exists());
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// A gateway that accepts everything, for the binary to talk to. Returns its base URL and the
+/// bodies it received.
+fn accepting_gateway() -> (
+    String,
+    std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+) {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let received = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = received.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut request = Vec::new();
+            let mut buffer = [0u8; 8192];
+            let body = loop {
+                let Ok(n) = stream.read(&mut buffer) else {
+                    break None;
+                };
+                request.extend_from_slice(&buffer[..n]);
+                let text = String::from_utf8_lossy(&request).into_owned();
+                if let Some(head_end) = text.find("\r\n\r\n") {
+                    let length = text
+                        .lines()
+                        .find_map(|l| {
+                            l.to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                                .map(|v| v.trim().parse::<usize>().unwrap())
+                        })
+                        .unwrap_or(0);
+                    if request.len() >= head_end + 4 + length {
+                        break Some(String::from_utf8_lossy(&request[head_end + 4..]).into_owned());
+                    }
+                }
+                if n == 0 {
+                    break None;
+                }
+            };
+            let Some(body) = body else { continue };
+            sink.lock()
+                .unwrap()
+                .push(serde_json::from_str(&body).unwrap());
+            let answer = r#"{"ok":true,"document_state":"ACK","fiscal_id":"F-1"}"#;
+            let _ = stream.write_all(
+                format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}", answer.len()).as_bytes(),
+            );
+        }
+    });
+    (base, received)
+}
+
+fn sale_line(n: u64) -> String {
+    line(n, "FiscalReceipt", &format!(
+        "<check fn=\"{PROD_FN}\" operationtype=\"0\"><good code=\"42\" name=\"SecretBread\" price=\"12.50\" sum=\"12.50\" taxrate=\"A\"/><payments><payment id=\"1\" sum=\"12.50\"/></payments></check>"
+    ))
+}
+
+#[test]
+fn run_sends_the_day_under_the_mapped_cashier_reports_the_pass_and_then_has_nothing_left() {
+    let dir = std::env::temp_dir().join(format!("prro-mirror-cli-{}-run-ok", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("spool")).unwrap();
+    let params = format!(
+        "<InputParameters><Parameters FN='{PROD_FN}' OperatorID='3123456789'/></InputParameters>"
+    );
+    std::fs::write(
+        dir.join("spool").join("calls-20261207.jsonl"),
+        format!(
+            "{}\n{}\n{}\n",
+            line(1, "StatusBarXML", ""),
+            line(2, "OpenShift", &params),
+            sale_line(3)
+        ),
+    )
+    .unwrap();
+    let (gateway, received) = accepting_gateway();
+    let state = dir.join("state.json");
+    let journal = dir.join("journal.jsonl");
+    let spool_dir = dir.join("spool");
+    let args = [
+        "run",
+        "--gateway",
+        gateway.as_str(),
+        "--state",
+        state.to_str().unwrap(),
+        "--journal",
+        journal.to_str().unwrap(),
+        "--fn-map",
+        "4000000001=4000162280",
+        "--cashier-map",
+        "3123456789=3685909053",
+        spool_dir.to_str().unwrap(),
+    ];
+
+    let first = run(&args);
+
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    assert_eq!(
+        stdout_lines(&first),
+        [
+            serde_json::json!({"pass": {"match": 2, "diverged": 0, "not_mirrored": 0, "ignored": 1, "unreadable_lines": 0}})
+        ]
+    );
+    let sent = received.lock().unwrap().clone();
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[0]["command_type"], "SHIFT_OPEN");
+    assert_eq!(sent[1]["command_type"], "SELL");
+    // --cashier-map reached the commands, the test register's number too.
+    assert!(
+        sent.iter()
+            .all(|c| c["cashier_id"] == "3685909053" && c["fiscal_number"] == "4000162280"),
+        "{sent:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&journal).unwrap().lines().count(),
+        2
+    );
+
+    // A second single pass has nothing to do — and still says so.
+    let second = run(&args);
+    assert!(second.status.success());
+    assert_eq!(
+        stdout_lines(&second),
+        [
+            serde_json::json!({"pass": {"match": 0, "diverged": 0, "not_mirrored": 0, "ignored": 0, "unreadable_lines": 0}})
+        ]
+    );
+    assert_eq!(received.lock().unwrap().len(), 2);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn follow_keeps_watching_reports_only_passes_that_did_something_and_picks_up_new_lines() {
+    use std::io::BufRead;
+    let dir = std::env::temp_dir().join(format!("prro-mirror-cli-{}-follow", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("spool")).unwrap();
+    let spool = dir.join("spool").join("calls-20261207.jsonl");
+    let params =
+        format!("<InputParameters><Parameters FN='{PROD_FN}' OperatorID='1'/></InputParameters>");
+    // One fiscal call and nothing else: exactly one of the five counters is non-zero.
+    std::fs::write(&spool, format!("{}\n", line(1, "OpenShift", &params))).unwrap();
+    let (gateway, received) = accepting_gateway();
+
+    let mut child = Command::new(BIN)
+        .args([
+            "run",
+            "--follow",
+            "--gateway",
+            gateway.as_str(),
+            "--state",
+            dir.join("state.json").to_str().unwrap(),
+            "--journal",
+            dir.join("journal.jsonl").to_str().unwrap(),
+            "--fn-map",
+            "4000000001=4000162280",
+            dir.join("spool").to_str().unwrap(),
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let stdout = child.stdout.take().unwrap();
+    std::thread::spawn(move || {
+        for l in std::io::BufReader::new(stdout)
+            .lines()
+            .map_while(Result::ok)
+        {
+            let _ = tx.send(l);
+        }
+    });
+    let next = |seconds: u64| {
+        rx.recv_timeout(std::time::Duration::from_secs(seconds))
+            .ok()
+    };
+
+    // The first pass did something: reported.
+    let first: serde_json::Value =
+        serde_json::from_str(&next(20).expect("first pass line")).unwrap();
+    assert_eq!(first["pass"]["match"], 1);
+    // Idle passes (one a second) say nothing.
+    assert_eq!(next(3), None);
+
+    // The tee appends a status read (ignored) and a sale: the next pass reports them.
+    let mut file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&spool)
+        .unwrap();
+    std::io::Write::write_all(
+        &mut file,
+        format!("{}\n{}\n", line(2, "StatusBarXML", ""), sale_line(3)).as_bytes(),
+    )
+    .unwrap();
+    drop(file);
+    let second: serde_json::Value =
+        serde_json::from_str(&next(20).expect("second pass line")).unwrap();
+    assert_eq!(
+        second["pass"],
+        serde_json::json!({"match": 1, "diverged": 0, "not_mirrored": 0, "ignored": 1, "unreadable_lines": 0})
+    );
+    assert_eq!(next(3), None);
+    // Still running — it does not exit on its own.
+    assert!(child.try_wait().unwrap().is_none());
+
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert_eq!(received.lock().unwrap().len(), 2);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
