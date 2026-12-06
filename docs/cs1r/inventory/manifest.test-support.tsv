@@ -2181,6 +2181,7 @@ test-support	prro	prro::repo_operators	insert_and_find_by_fiscal_number_roundtri
 test-support	prro	prro::repo_operators	list_all_on_empty_returns_empty_vec	false
 test-support	prro	prro::repo_operators	list_all_returns_all_inserted_rows	false
 test-support	prro	prro::repo_operators_primary_role	deactivated_rows_do_not_block_re_registration	false
+test-support	prro	prro::repo_operators_primary_role	debug_output_of_a_stored_row_redacts_the_cashier_and_keeps_the_rest	false
 test-support	prro	prro::repo_operators_primary_role	debug_output_redacts_the_cashier	false
 test-support	prro	prro::repo_operators_primary_role	each_register_gets_its_own_primary	false
 test-support	prro	prro::repo_operators_primary_role	find_active_operator_is_per_cashier_and_per_register	false
