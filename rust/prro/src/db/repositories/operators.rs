@@ -11,12 +11,22 @@
 //! the secure pool is opened from a separate migration directory which
 //! sqlx's `prepare`-based offline cache does not currently span).
 //!
+//! ## Several operators per register (migration 022)
+//!
+//! A register has one PRIMARY operator and any number of additional ones, each with
+//! their own key. The FIRST active operator inserted for a fiscal_number becomes its
+//! primary; every later one is additional. [`insert`] decides that inside one statement,
+//! so callers never pass the flag and cannot get it wrong.
+//!
+//! There is no role here. Cashier vs senior cashier is fixed when the register's form
+//! 5-ПРРО is filed and is reported by DPS per operator; caching it is slice P2.
+//!
 //! ## Typed-error contract
 //!
-//! `insert` distinguishes the structural "duplicate active cashier per
+//! `insert` distinguishes the structural "this cashier is already active on this
 //! fiscal_number" violation (caught by the partial unique index
-//! `operators_active_fn_uidx`) from generic database errors so callers
-//! (admin CLI, future bindings registry) can render an operator-friendly
+//! `operators_active_op_fn_uidx`) from generic database errors so callers
+//! (admin CLI, bindings registry) can render an operator-friendly
 //! message rather than leaking raw sqlite text.
 
 use sqlx::SqlitePool;
@@ -41,6 +51,8 @@ pub struct OperatorRow {
     pub key_pass_enc: Vec<u8>,
     pub is_active: bool,
     pub created_at: String,
+    /// The register's primary operator: signs whatever no cashier is named for.
+    pub is_primary: bool,
 }
 
 impl std::fmt::Debug for OperatorRow {
@@ -54,6 +66,7 @@ impl std::fmt::Debug for OperatorRow {
             .field("key_pass_enc", &"<redacted>")
             .field("is_active", &self.is_active)
             .field("created_at", &self.created_at)
+            .field("is_primary", &self.is_primary)
             .finish()
     }
 }
@@ -87,12 +100,12 @@ impl std::fmt::Debug for NewOperator {
 /// Typed errors surfaced by the repository.
 #[derive(Debug, Error)]
 pub enum OperatorsRepoError {
-    /// Caught by the partial unique index `operators_active_fn_uidx
-    /// WHERE is_active = 1`: an active cashier already exists for this
-    /// fiscal_number.  Carry the FN in the variant so the CLI can
-    /// render a deterministic "FN <X> already has an active cashier"
-    /// message.
-    #[error("duplicate active cashier for fiscal_number {0}")]
+    /// Caught by the partial unique index `operators_active_op_fn_uidx`
+    /// (migration 022): THIS cashier (`operator_id`) is already active on
+    /// this fiscal_number.  A different cashier on the same register is not
+    /// a duplicate — it is an additional operator.  Carries the FN (never
+    /// the INN) so the CLI can render a deterministic message.
+    #[error("this cashier is already active on fiscal_number {0}")]
     DuplicateActive(String),
 
     /// Any other sqlx error (IO, type, etc.).  Boxed via `#[from]`.
@@ -105,10 +118,15 @@ pub enum OperatorsRepoError {
 /// when the partial unique index rejects a second active row for the
 /// same fiscal_number.
 pub async fn insert(pool: &SqlitePool, new: &NewOperator) -> Result<(), OperatorsRepoError> {
+    // The FIRST active operator of a fiscal_number is its primary. Derived inside the
+    // INSERT itself, so "is there already an active operator" and the write cannot disagree.
     let result = sqlx::query(
         "INSERT INTO operators \
-            (operator_id, fiscal_number, name, key_path, key_pass_enc) \
-         VALUES (?, ?, ?, ?, ?)",
+            (operator_id, fiscal_number, name, key_path, key_pass_enc, is_primary) \
+         SELECT ?1, ?2, ?3, ?4, ?5, \
+                CASE WHEN EXISTS (SELECT 1 FROM operators \
+                                   WHERE fiscal_number = ?2 AND is_active = 1) \
+                     THEN 0 ELSE 1 END",
     )
     .bind(&new.operator_id)
     .bind(&new.fiscal_number)
@@ -136,12 +154,33 @@ pub async fn find_by_fiscal_number(
 ) -> Result<Option<OperatorRow>, OperatorsRepoError> {
     let row = sqlx::query_as::<_, OperatorRowRaw>(
         "SELECT id, operator_id, fiscal_number, name, key_path, \
-                key_pass_enc, is_active, created_at \
+                key_pass_enc, is_active, created_at, is_primary \
          FROM operators \
-         WHERE fiscal_number = ? AND is_active = 1 \
+         WHERE fiscal_number = ? AND is_active = 1 AND is_primary = 1 \
          LIMIT 1",
     )
     .bind(fn_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.map(Into::into))
+}
+
+/// The active row of ONE cashier on a register, if any. Used to refuse registering the
+/// same cashier twice before any side effect.
+pub async fn find_active_operator(
+    pool: &SqlitePool,
+    fn_id: &str,
+    operator_id: &str,
+) -> Result<Option<OperatorRow>, OperatorsRepoError> {
+    let row = sqlx::query_as::<_, OperatorRowRaw>(
+        "SELECT id, operator_id, fiscal_number, name, key_path, \
+                key_pass_enc, is_active, created_at, is_primary \
+         FROM operators \
+         WHERE fiscal_number = ? AND operator_id = ? AND is_active = 1 \
+         LIMIT 1",
+    )
+    .bind(fn_id)
+    .bind(operator_id)
     .fetch_optional(pool)
     .await?;
     Ok(row.map(Into::into))
@@ -152,8 +191,9 @@ pub async fn find_by_fiscal_number(
 pub async fn list_all(pool: &SqlitePool) -> Result<Vec<OperatorRow>, OperatorsRepoError> {
     let rows = sqlx::query_as::<_, OperatorRowRaw>(
         "SELECT id, operator_id, fiscal_number, name, key_path, \
-                key_pass_enc, is_active, created_at \
-         FROM operators",
+                key_pass_enc, is_active, created_at, is_primary \
+         FROM operators \
+         ORDER BY id",
     )
     .fetch_all(pool)
     .await?;
@@ -172,6 +212,7 @@ struct OperatorRowRaw {
     key_pass_enc: Vec<u8>,
     is_active: i64,
     created_at: String,
+    is_primary: i64,
 }
 
 impl From<OperatorRowRaw> for OperatorRow {
@@ -185,6 +226,7 @@ impl From<OperatorRowRaw> for OperatorRow {
             key_pass_enc: r.key_pass_enc,
             is_active: r.is_active != 0,
             created_at: r.created_at,
+            is_primary: r.is_primary != 0,
         }
     }
 }

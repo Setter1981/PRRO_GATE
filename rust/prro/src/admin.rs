@@ -103,16 +103,30 @@ pub enum AdminError {
     )]
     FiscalNumberNotInConfig(String),
 
-    /// W2 add-operator: an active cashier already exists for this FN
-    /// (caught by the partial unique index `operators_active_fn_uidx
-    /// WHERE is_active = 1`).  Operator must rotate the previous
-    /// cashier out before registering a new one — silent overwrite
-    /// would lose forensic continuity.
+    /// add-operator: THIS cashier (INN) is already an active operator of this FN
+    /// (partial unique index `operators_active_op_fn_uidx`, migration 022). A different
+    /// cashier on the same register is not a duplicate — it is an additional operator.
     #[error(
-        "admin: fiscal_number {0:?} already has an active cashier registered — \
-         rotate the previous cashier (mark is_active=0) before adding a new one"
+        "admin: this cashier is already an active operator of fiscal_number {0:?} — \
+         nothing to add (to replace their key, deactivate the old row first)"
     )]
     DuplicateActiveCashier(String),
+
+    /// add-operator: the key the operator was given cannot be opened — the file is
+    /// missing, the password is wrong, or the container holds no usable signing
+    /// certificate. There is no such thing as an operator without a key (operator ruling
+    /// 2026-12-06), so nothing is registered. `reason` is the loader's stable tag.
+    #[error(
+        "admin: the key cannot be opened ({reason}) — check --key-path and the password; \
+         the operator was NOT registered"
+    )]
+    OperatorKeyNotUsable { reason: &'static str },
+
+    /// add-operator: the key opens, but its certificate has already expired.
+    #[error(
+        "admin: the key's certificate expired on {valid_to} — the operator was NOT registered"
+    )]
+    OperatorKeyExpired { valid_to: String },
 
     /// W2 add-operator: password input was empty (or all-whitespace).
     /// Storing an empty `key_pass_enc` BLOB is meaningless and would
@@ -233,6 +247,8 @@ impl AdminError {
             | AdminError::EmptyReason
             | AdminError::FiscalNumberNotInConfig(_)
             | AdminError::DuplicateActiveCashier(_)
+            | AdminError::OperatorKeyNotUsable { .. }
+            | AdminError::OperatorKeyExpired { .. }
             | AdminError::EmptyPassword
             | AdminError::EmptyArgument(_)
             | AdminError::PasswordMismatch
@@ -1109,6 +1125,38 @@ impl std::fmt::Debug for AddOperatorInput {
     }
 }
 
+/// Open the key an operator is being registered with, BEFORE anything is written.
+///
+/// "There is no operator without a key" (operator ruling 2026-12-06): `add-operator` used to
+/// store whatever path and password it was given and leave the discovery to the next start
+/// (`OPERATOR_KEY_LOAD_FAILED`), i.e. it could register an operator who cannot sign. The
+/// loader is the same one the service uses at start, so "it registered" now means "it
+/// will load". Crypto only — no database, no network.
+///
+/// Returns the certificate's end date (`None` only for a loader that yields a stand-in
+/// session, i.e. in tests).
+pub async fn verify_operator_key(
+    loader: &dyn crate::runtime::bindings::OperatorKeyLoader,
+    operator_id: &str,
+    key_path: &str,
+    password: &[u8],
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<Option<chrono::DateTime<chrono::Utc>>, AdminError> {
+    let ctx = loader
+        .load(operator_id, Path::new(key_path), password)
+        .await
+        .map_err(|e| AdminError::OperatorKeyNotUsable { reason: e.reason() })?;
+    let valid_to = ctx.session.cert_valid_to();
+    if let Some(valid_to) = valid_to {
+        if valid_to <= now {
+            return Err(AdminError::OperatorKeyExpired {
+                valid_to: valid_to.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            });
+        }
+    }
+    Ok(valid_to)
+}
+
 /// W2 — register a new cashier (operator) bound to a fiscal_number.
 ///
 /// Steps:
@@ -1131,6 +1179,13 @@ impl std::fmt::Debug for AddOperatorInput {
 /// Password plaintext lifetime: the function consumes `input.password`
 /// only to feed `Coding::encode`; the resulting encoded BLOB lives in
 /// the INSERT bind.  No copy of the plaintext is retained or logged.
+///
+/// Since migration 022 a register holds several operators: the FIRST one registered is
+/// its primary, every later one is additional. Registering the SAME cashier (INN) twice on
+/// one register is refused — a different cashier is not a duplicate.
+///
+/// This function does not open the key; the CLI entry [`run_add_operator`] does, with
+/// [`verify_operator_key`], before calling it.
 pub async fn add_operator(
     pool_main: &SqlitePool,
     pool_secure: &SqlitePool,
@@ -1176,10 +1231,13 @@ pub async fn add_operator(
     // on the same FN is operationally bizarre (admin CLI is operator-
     // serialised), and the partial-unique-index in DDL is the
     // structural guard anyway — see R3-1 doc-block below.
-    if let Some(existing) =
-        crate::db::repositories::operators::find_by_fiscal_number(pool_secure, &input.fiscal_number)
-            .await
-            .map_err(|e| AdminError::Infrastructure(format!("active-cashier pre-flight: {e}")))?
+    if let Some(existing) = crate::db::repositories::operators::find_active_operator(
+        pool_secure,
+        &input.fiscal_number,
+        &input.operator_id,
+    )
+    .await
+    .map_err(|e| AdminError::Infrastructure(format!("active-cashier pre-flight: {e}")))?
     {
         let _ = existing; // discard row contents; FN is sufficient
         return Err(AdminError::DuplicateActiveCashier(input.fiscal_number));
@@ -1483,6 +1541,23 @@ pub async fn run_add_operator(
         fiscal_number,
         password,
     };
+    // No operator without a key: open it with the loader the service itself uses.
+    let valid_to = verify_operator_key(
+        &crate::runtime::key_loader::JksOperatorKeyLoader,
+        &input.operator_id,
+        &input.key_path,
+        &input.password,
+        chrono::Utc::now(),
+    )
+    .await?;
+    if let Some(valid_to) = valid_to {
+        // stderr: stdout carries the one-line result the caller prints.
+        eprintln!(
+            "key opened; certificate valid until {}",
+            valid_to.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+        );
+    }
+
     add_operator(&pool_main, &pool_secure, input).await?;
 
     pool_secure.close().await;

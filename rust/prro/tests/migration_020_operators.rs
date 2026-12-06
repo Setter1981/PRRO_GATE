@@ -64,44 +64,8 @@ async fn migration_020_creates_operators_table_with_expected_columns() {
     assert!(cols["created_at"].1, "created_at must have DEFAULT value");
 }
 
-#[tokio::test]
-async fn migration_020_creates_partial_active_unique_index() {
-    let (_dir, pool) = fresh_secure_pool().await;
-
-    let rows = sqlx::query(
-        "SELECT name, sql FROM sqlite_master \
-         WHERE type = 'index' AND tbl_name = 'operators'",
-    )
-    .fetch_all(&pool)
-    .await
-    .expect("query sqlite_master for operators indices");
-
-    let mut has_active_uidx = false;
-    let mut has_lookup_idx = false;
-
-    for r in rows {
-        let name: String = r.get("name");
-        let sql: Option<String> = r.get("sql");
-        let sql = sql.unwrap_or_default();
-        if name == "operators_active_fn_uidx" {
-            has_active_uidx = true;
-            assert!(
-                sql.contains("WHERE is_active = 1"),
-                "operators_active_fn_uidx must be partial WHERE is_active = 1, got: {sql}"
-            );
-            assert!(
-                sql.contains("UNIQUE"),
-                "operators_active_fn_uidx must be UNIQUE, got: {sql}"
-            );
-        }
-        if name == "operators_fiscal_number_idx" {
-            has_lookup_idx = true;
-        }
-    }
-
-    assert!(has_active_uidx, "operators_active_fn_uidx must exist");
-    assert!(has_lookup_idx, "operators_fiscal_number_idx must exist");
-}
+// `migration_020_creates_partial_active_unique_index` was RETIRED on 2026-12-06: migration 022 allows several active operators per
+// register (operator ruling). Superseded by `migration_022_operators_primary_role::the_one_active_operator_index_is_replaced_by_two_narrower_ones`.
 
 #[tokio::test]
 async fn migration_020_recorded_with_version_20_in_sqlx_migrations() {

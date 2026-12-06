@@ -78,23 +78,8 @@ async fn historical_then_active_for_same_fn_both_succeed() {
     assert_eq!(active, 1, "exactly one active row");
 }
 
-#[tokio::test]
-async fn two_active_rows_for_same_fn_rejected_by_partial_unique() {
-    let (_dir, pool) = fresh_secure_pool().await;
-
-    insert(&pool, "OP-A", "4000000001", 1)
-        .await
-        .expect("first active row inserts");
-
-    let err = insert(&pool, "OP-B", "4000000001", 1)
-        .await
-        .expect_err("second active row must be UNIQUE-rejected");
-    let msg = err.to_string();
-    assert!(
-        msg.contains("UNIQUE") || msg.contains("unique"),
-        "expected UNIQUE constraint failure, got: {msg}"
-    );
-}
+// `two_active_rows_for_same_fn_rejected_by_partial_unique` was RETIRED on 2026-12-06: migration 022 allows several active operators per
+// register (operator ruling). Superseded by `migration_022_operators_primary_role::two_active_primaries_on_one_register_are_rejected`.
 
 #[tokio::test]
 async fn many_historical_rows_for_same_fn_allowed() {

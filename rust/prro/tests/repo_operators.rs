@@ -7,7 +7,7 @@
 //! Plus list_all + find_by_fiscal_number happy-path coverage.
 
 use prro::db::open_secure_pool;
-use prro::db::repositories::operators::{self as repo, NewOperator, OperatorsRepoError};
+use prro::db::repositories::operators::{self as repo, NewOperator};
 use sqlx::SqlitePool;
 
 async fn fresh_secure_pool() -> (tempfile::TempDir, SqlitePool) {
@@ -57,27 +57,8 @@ async fn find_by_fiscal_number_missing_returns_none() {
     assert!(result.is_none(), "missing FN must return None, not error");
 }
 
-#[tokio::test]
-async fn duplicate_active_cashier_on_same_fn_returns_typed_conflict() {
-    let (_dir, pool) = fresh_secure_pool().await;
-
-    repo::insert(&pool, &sample("OP-A", "4000000001"))
-        .await
-        .expect("first insert");
-
-    // Second active row on the same FN must be caught by the partial
-    // unique index and surface as a typed Conflict, NOT raw sqlx error.
-    let err = repo::insert(&pool, &sample("OP-B", "4000000001"))
-        .await
-        .expect_err("second active insert must conflict");
-
-    match err {
-        OperatorsRepoError::DuplicateActive(fn_id) => {
-            assert_eq!(fn_id, "4000000001");
-        }
-        other => panic!("expected DuplicateActive, got: {other:?}"),
-    }
-}
+// `duplicate_active_cashier_on_same_fn_returns_typed_conflict` was RETIRED on 2026-12-06: migration 022 allows several active operators per
+// register (operator ruling). Superseded by `repo_operators_primary_role::the_same_cashier_twice_on_one_register_is_a_typed_conflict`.
 
 #[tokio::test]
 async fn list_all_returns_all_inserted_rows() {

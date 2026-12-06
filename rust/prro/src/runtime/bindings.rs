@@ -50,11 +50,81 @@ use std::sync::Arc;
 use thiserror::Error;
 
 /// Per-FN bindings — `Arc<DpsChannel>` is shared across all entries
-/// (one channel for the whole prro instance); each `sign_ctx` is
-/// cashier-specific.
+/// (one channel for the whole prro instance).
+///
+/// A register has one PRIMARY operator and any number of additional ones, each with
+/// their own key (migration 022). `sign_ctx` is the PRIMARY's: every path that signs
+/// without a cashier in hand — boot reconciliation, the drain, the probes, the automatic
+/// shift close — keeps using it. A request that names a cashier is signed with that
+/// cashier's key, see [`OperatorBindings::signer_for`].
 pub struct OperatorBindings {
     pub dps: Arc<dyn DpsChannel>,
+    /// The PRIMARY operator's signing context.
     pub sign_ctx: SigningContext,
+    /// `operator_id` of the primary.
+    primary_operator_id: String,
+    /// Loaded keys of the ADDITIONAL operators, by `operator_id`.
+    additional: HashMap<String, SigningContext>,
+    /// `operator_id` of every ACTIVE operator of this register other than the primary —
+    /// including one whose key failed to load. Deciding "is this cashier registered here"
+    /// from the loaded keys alone would let a request naming a cashier with a broken key
+    /// fall through to somebody else's.
+    registered_additional: std::collections::HashSet<String>,
+}
+
+/// Why a named cashier cannot sign on a register.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SignerSelectError {
+    /// The named cashier is not an operator of this register — "no such cashier".
+    CashierNotRegistered,
+    /// The cashier is registered on the register, but their key did not load at start
+    /// (see the `OPERATOR_KEY_LOAD_FAILED` audit row).
+    CashierKeyUnavailable,
+}
+
+impl OperatorBindings {
+    /// The signing context for a request.
+    ///
+    /// - no cashier named → the primary's key;
+    /// - the primary, or a loaded additional operator, named → that operator's key;
+    /// - a registered operator whose key failed to load → [`SignerSelectError::CashierKeyUnavailable`];
+    /// - anyone else → [`SignerSelectError::CashierNotRegistered`] ("no such cashier"), on a
+    ///   register with one operator exactly as on one with several: the POS sends the
+    ///   cashier's INN, and a document attributed to X is never signed with somebody else's
+    ///   key (operator ruling 2026-12-06).
+    pub fn signer_for(&self, cashier: Option<&str>) -> Result<&SigningContext, SignerSelectError> {
+        let Some(cashier) = cashier else {
+            return Ok(&self.sign_ctx);
+        };
+        if cashier == self.primary_operator_id {
+            return Ok(&self.sign_ctx);
+        }
+        if let Some(ctx) = self.additional.get(cashier) {
+            return Ok(ctx);
+        }
+        if self.registered_additional.contains(cashier) {
+            return Err(SignerSelectError::CashierKeyUnavailable);
+        }
+        Err(SignerSelectError::CashierNotRegistered)
+    }
+
+    /// `operator_id` of the register's primary operator. The cashier's INN — PII: audit
+    /// payloads only, never a log line.
+    pub fn primary_operator_id(&self) -> &str {
+        &self.primary_operator_id
+    }
+
+    /// How many operators of this register have a loaded key (the primary included).
+    pub fn loaded_operator_count(&self) -> usize {
+        1 + self.additional.len()
+    }
+}
+
+/// The keys loaded for one register while the registry is being built.
+#[derive(Default)]
+struct LoadedFn {
+    primary: Option<(String, SigningContext)>,
+    additional: HashMap<String, SigningContext>,
 }
 
 /// Boot-built read-only registry.  Keyed by `fiscal_number`.
@@ -207,6 +277,21 @@ impl BindingsRegistry {
                 .collect();
 
         let mut inner: HashMap<String, OperatorBindings> = HashMap::new();
+        // Keys are loaded row by row and assembled into per-register bindings afterwards:
+        // a register is bound only if its PRIMARY's key loaded.
+        let mut loaded: HashMap<String, LoadedFn> = HashMap::new();
+        // Every ACTIVE additional operator per register, loaded or not (see
+        // `OperatorBindings::registered_additional`).
+        let mut registered_additional: HashMap<String, std::collections::HashSet<String>> =
+            HashMap::new();
+        for row in &active_rows {
+            if !row.is_primary {
+                registered_additional
+                    .entry(row.fiscal_number.clone())
+                    .or_default()
+                    .insert(row.operator_id.clone());
+            }
+        }
 
         let total_active = active_rows.len();
         let mut skipped_orphan: usize = 0;
@@ -309,13 +394,12 @@ impl BindingsRegistry {
                 .await
             {
                 Ok(sign_ctx) => {
-                    inner.insert(
-                        row.fiscal_number.clone(),
-                        OperatorBindings {
-                            dps: Arc::clone(&dps),
-                            sign_ctx,
-                        },
-                    );
+                    let slot = loaded.entry(row.fiscal_number.clone()).or_default();
+                    if row.is_primary {
+                        slot.primary = Some((row.operator_id.clone(), sign_ctx));
+                    } else {
+                        slot.additional.insert(row.operator_id.clone(), sign_ctx);
+                    }
                 }
                 Err(e) => {
                     tracing::warn!(
@@ -350,6 +434,42 @@ impl BindingsRegistry {
                         )
                     })?;
                     skipped_keyload += 1;
+                }
+            }
+        }
+
+        // Step 3d — assemble the per-register bindings. A register whose PRIMARY's key did
+        // not load gets NO binding, even if additional operators' keys did: an additional
+        // operator is never promoted silently (the primary's failure is already in the
+        // audit log; the register then shows up as OPERATOR_NOT_REGISTERED below).
+        for (fiscal_number, slot) in loaded {
+            let LoadedFn {
+                primary,
+                additional,
+            } = slot;
+            match primary {
+                Some((primary_operator_id, sign_ctx)) => {
+                    inner.insert(
+                        fiscal_number.clone(),
+                        OperatorBindings {
+                            dps: Arc::clone(&dps),
+                            sign_ctx,
+                            primary_operator_id,
+                            additional,
+                            registered_additional: registered_additional
+                                .remove(&fiscal_number)
+                                .unwrap_or_default(),
+                        },
+                    );
+                }
+                None => {
+                    tracing::error!(
+                        target: "prro::runtime::bindings",
+                        fiscal_number = %fiscal_number,
+                        additional_keys_loaded = additional.len(),
+                        "the register's PRIMARY operator has no usable key — the register is \
+                         left unbound (an additional operator is never promoted silently)"
+                    );
                 }
             }
         }

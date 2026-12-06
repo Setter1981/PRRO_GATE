@@ -39,6 +39,13 @@ pub(crate) mod codes {
     // ── ShiftGuardRefused → 422 (client/operator-fixable stage-guard refusals) ──
     pub const SHIFT_ALREADY_OPEN: &str = "SHIFT_ALREADY_OPEN";
     pub const SHIFT_OPEN_MISSING_CASHIER: &str = "SHIFT_OPEN_MISSING_CASHIER";
+    /// Pilot P1 — the request names a cashier who is not an operator of this register
+    /// (a register with several operators). Nothing may be signed with somebody else's
+    /// key → 422, pre-acquire.
+    pub const CASHIER_NOT_REGISTERED: &str = "CASHIER_NOT_REGISTERED";
+    /// Pilot P1 — the named cashier IS an operator of this register, but their key did
+    /// not load at start. Operator-fixable (fix the key, restart) → 422, pre-acquire.
+    pub const CASHIER_KEY_UNAVAILABLE: &str = "CASHIER_KEY_UNAVAILABLE";
     /// Pilot P0 — `SHIFT_OPEN` refused: the opener's signing key expires within the
     /// shift-open margin (`key_validity`). Operator-fixable (renew the key) → 422.
     pub const OPERATOR_KEY_EXPIRING: &str = "OPERATOR_KEY_EXPIRING";

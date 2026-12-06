@@ -8,8 +8,9 @@
 //! database: `version`, then the first-run sequence `migrate` → `admin add-fn`, including
 //! the refusals an operator will actually hit and their exit codes.
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 
 const FN: &str = "4000000001";
 
@@ -20,6 +21,25 @@ fn prro(args: &[&str]) -> Output {
         .env("RUST_LOG", "error")
         .output()
         .expect("the prro binary must start")
+}
+
+/// Like [`prro`], with `stdin` fed to the process (non-TTY password input).
+fn prro_with_stdin(args: &[&str], stdin: &str) -> Output {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_prro"))
+        .args(args)
+        .env("RUST_LOG", "error")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("the prro binary must start");
+    child
+        .stdin
+        .take()
+        .expect("piped stdin")
+        .write_all(stdin.as_bytes())
+        .expect("write stdin");
+    child.wait_with_output().expect("wait for prro")
 }
 
 fn stdout(o: &Output) -> String {
@@ -252,4 +272,101 @@ async fn add_fn_refusals_carry_their_exit_codes_and_write_nothing() {
     );
 
     assert_eq!(fn_row(dir.path()).await, None, "no refusal wrote anything");
+}
+
+/// `(operator_id, is_primary)` of every operator row, in insertion order.
+async fn operator_rows(dir: &Path) -> Vec<(String, i64)> {
+    let pool = prro::db::open_secure_pool(&dir.join("secure.db"))
+        .await
+        .expect("open secure db");
+    let rows = sqlx::query_as::<_, (String, i64)>(
+        "SELECT operator_id, is_primary FROM operators ORDER BY id",
+    )
+    .fetch_all(&pool)
+    .await
+    .expect("read operators");
+    pool.close().await;
+    rows
+}
+
+/// "There is no operator without a key": `add-operator` opens the key with the loader the
+/// service uses at start, and registers nothing if it cannot. (No real key container lives
+/// in this repository, so the binary is driven through the refusals; the primary flag
+/// is pinned at the library layer, `admin_add_operator_additional`.)
+#[tokio::test]
+async fn add_operator_refuses_a_key_it_cannot_open_and_registers_nothing() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cfg = write_config(dir.path());
+    let cfg = cfg.to_str().expect("utf-8 path");
+    assert!(prro(&["migrate", "--config", cfg]).status.success());
+    assert!(prro(&[
+        "admin",
+        "add-fn",
+        "--config",
+        cfg,
+        "--fn",
+        FN,
+        "--tax-number",
+        "12345678",
+        "--fiscal-mode",
+        "test",
+    ])
+    .status
+    .success());
+
+    let add = |key_path: &str, extra: &[&str]| {
+        let mut args = vec![
+            "admin",
+            "add-operator",
+            "--config",
+            cfg,
+            "--inn",
+            "1111111111",
+            "--name",
+            "Cashier",
+            "--key-path",
+            key_path,
+            "--fn",
+            FN,
+        ];
+        args.extend_from_slice(extra);
+        prro_with_stdin(&args, "secret\n")
+    };
+
+    // The key file does not exist.
+    let missing = dir.path().join("no-such-key.dat");
+    let out = add(missing.to_str().unwrap(), &[]);
+    assert_eq!(out.status.code(), Some(64), "stderr: {}", stderr(&out));
+    assert!(
+        stderr(&out).contains("the key cannot be opened (FileNotFound)"),
+        "the refusal says why: {}",
+        stderr(&out)
+    );
+    assert!(
+        stderr(&out).contains("NOT registered"),
+        "and what did not happen: {}",
+        stderr(&out)
+    );
+
+    // A file that is there but is not a key container.
+    let garbage = dir.path().join("garbage.dat");
+    std::fs::write(&garbage, b"this is not a key container").expect("write garbage");
+    let out = add(garbage.to_str().unwrap(), &[]);
+    assert_eq!(out.status.code(), Some(64), "stderr: {}", stderr(&out));
+    assert!(
+        stderr(&out).contains("the key cannot be opened ("),
+        "{}",
+        stderr(&out)
+    );
+    assert!(
+        !stdout(&out).contains("ADMIN_OPERATOR_REGISTERED"),
+        "no success line: {}",
+        stdout(&out)
+    );
+
+    assert_eq!(
+        operator_rows(dir.path()).await,
+        Vec::<(String, i64)>::new(),
+        "an operator without a usable key is never registered"
+    );
 }

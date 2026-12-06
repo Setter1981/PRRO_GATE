@@ -150,6 +150,10 @@ pub fn http_status_for_error_code(code: &str) -> u16 {
         // Pilot P0 — SHIFT_OPEN with a signing key that expires within the shift-open
         // margin; pre-acquire, nothing minted, operator-fixable (renew the key).
         | "OPERATOR_KEY_EXPIRING"
+        // Pilot P1 — the named cashier cannot sign on this register (not one of its
+        // operators / their key did not load); pre-acquire, nothing minted.
+        | "CASHIER_NOT_REGISTERED"
+        | "CASHIER_KEY_UNAVAILABLE"
         // L1 INV-21 — RETURN would drive cash below zero; pre-inbox, row-less.
         | "CASH_INSUFFICIENT"
         // HOLE 2 — in-lease re-check (closes the TOCTOU after concurrent RETURNs).

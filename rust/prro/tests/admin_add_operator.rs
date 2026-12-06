@@ -147,28 +147,8 @@ async fn fn_missing_in_config_rejected_pre_insert() {
     assert!(row.is_none(), "rejection must be pre-INSERT");
 }
 
-#[tokio::test]
-async fn duplicate_active_cashier_for_same_fn_rejected() {
-    let (_dm, pool_main) = fresh_main_pool().await;
-    let (_ds, pool_secure) = fresh_secure_pool().await;
-    seed_fn(&pool_main, "4000000001").await;
-
-    add_operator(&pool_main, &pool_secure, good_input("4000000001", b"first"))
-        .await
-        .expect("first add succeeds");
-
-    let mut second = good_input("4000000001", b"second");
-    second.operator_id = "9999999999".into();
-    let err = add_operator(&pool_main, &pool_secure, second)
-        .await
-        .expect_err("second active add must reject");
-    match err {
-        AdminError::DuplicateActiveCashier(fn_id) => {
-            assert_eq!(fn_id, "4000000001");
-        }
-        other => panic!("expected DuplicateActiveCashier, got: {other:?}"),
-    }
-}
+// `duplicate_active_cashier_for_same_fn_rejected` was RETIRED on 2026-12-06: migration 022 allows several active operators per
+// register (operator ruling). Superseded by `admin_add_operator_additional::the_same_cashier_twice_is_refused_and_writes_nothing`.
 
 #[tokio::test]
 async fn empty_required_string_args_rejected() {
