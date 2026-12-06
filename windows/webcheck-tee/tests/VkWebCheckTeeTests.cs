@@ -57,7 +57,7 @@ namespace FakeWebCheckAddIn
 
         void IInitDone.Init(object pConnection) { Connection = pConnection; Seen.Add("Init"); }
         void IInitDone.Done() { Seen.Add("Done"); }
-        void IInitDone.GetInfo(ref object[] pInfo) { pInfo.SetValue("0300", 0); Seen.Add("GetInfo"); }
+        void IInitDone.GetInfo(ref object[] pInfo) { pInfo = new object[] { "0300" }; Seen.Add("GetInfo"); }
 
         public void RegisterExtensionAs(ref string bstrExtensionName) { bstrExtensionName = "vk_WebCheck"; }
         public void GetNProps(ref int plProps) { plProps = 1; }

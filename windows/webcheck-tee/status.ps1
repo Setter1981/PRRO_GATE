@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-  Show where "WebCheck.ClassFiscal" points and what the tee has recorded. Read-only.
+  Show where WebCheck's ProgIDs point and what the tee has recorded. Read-only.
 #>
 [CmdletBinding()]
 param()
@@ -8,9 +8,10 @@ param()
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
-$TeeClsid   = '{7B0E6C1A-3F5D-4E9B-9C2A-51D4E8A7F013}'
-$ProgId     = 'WebCheck.ClassFiscal'
-$ProgIdKey  = "SOFTWARE\Classes\$ProgId\CLSID"
+$Entries = @(
+    @{ ProgId = 'WebCheck.ClassFiscal'; TeeClsid = '{7B0E6C1A-3F5D-4E9B-9C2A-51D4E8A7F013}'; Value = 'RealClsid' },
+    @{ ProgId = 'AddIn.vk_WebCheck';    TeeClsid = '{C4D9A2E6-8B31-4F70-A5C8-2E6F0B9D7A14}'; Value = 'RealAddInClsid' }
+)
 $SettingKey = 'SOFTWARE\PrroWebCheckTee'
 $Spool      = Join-Path (Join-Path $env:ProgramData 'PrroWebCheckTee') 'spool'
 
@@ -22,32 +23,34 @@ if (-not [Environment]::Is64BitOperatingSystem) {
     $views = @($views | Where-Object { $_.Name -eq '32-bit' })
 }
 
-foreach ($v in $views) {
-    $hklm = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, $v.View)
-    try {
-        $key = $hklm.OpenSubKey($ProgIdKey)
-        if ($null -eq $key) {
-            Write-Host "[$($v.Name)] $ProgId : not registered"
-            continue
-        }
-        try { $current = [string]$key.GetValue('') } finally { $key.Dispose() }
+foreach ($entry in $Entries) {
+    foreach ($v in $views) {
+        $hklm = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, $v.View)
+        try {
+            $key = $hklm.OpenSubKey("SOFTWARE\Classes\$($entry.ProgId)\CLSID")
+            if ($null -eq $key) {
+                Write-Host "[$($v.Name)] $($entry.ProgId) : not registered"
+                continue
+            }
+            try { $current = [string]$key.GetValue('') } finally { $key.Dispose() }
 
-        $real = '(none)'
-        $settings = $hklm.OpenSubKey($SettingKey)
-        if ($null -ne $settings) {
-            try {
-                $value = [string]$settings.GetValue('RealClsid')
-                if (-not [string]::IsNullOrWhiteSpace($value)) { $real = $value }
-            } finally { $settings.Dispose() }
-        }
+            $real = '(none)'
+            $settings = $hklm.OpenSubKey($SettingKey)
+            if ($null -ne $settings) {
+                try {
+                    $value = [string]$settings.GetValue($entry.Value)
+                    if (-not [string]::IsNullOrWhiteSpace($value)) { $real = $value }
+                } finally { $settings.Dispose() }
+            }
 
-        if ($current -ieq $TeeClsid) {
-            Write-Host "[$($v.Name)] $ProgId -> the TEE; real WebCheck CLSID: $real"
-        } else {
-            Write-Host "[$($v.Name)] $ProgId -> $current (WebCheck directly); recorded real CLSID: $real"
+            if ($current -ieq $entry.TeeClsid) {
+                Write-Host "[$($v.Name)] $($entry.ProgId) -> the TEE; real WebCheck CLSID: $real"
+            } else {
+                Write-Host "[$($v.Name)] $($entry.ProgId) -> $current (WebCheck directly); recorded real CLSID: $real"
+            }
+        } finally {
+            $hklm.Dispose()
         }
-    } finally {
-        $hklm.Dispose()
     }
 }
 
