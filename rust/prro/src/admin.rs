@@ -1543,8 +1543,16 @@ pub async fn run_add_operator(
     };
     // A key-only container: fetch its certificate from the CA once and keep it beside the
     // key, so the check below — and every later start of the service — finds it there.
-    if let Some(saved) =
-        fetch_operator_certificate_if_missing(&pool_main, &input.key_path, &input.password).await?
+    let opened = std::fs::read(&input.key_path).ok().and_then(|data| {
+        let password = std::str::from_utf8(&input.password).ok()?;
+        crate::crypto::key_file::open(Path::new(&input.key_path), &data, password).ok()
+    });
+    if let Some(saved) = fetch_missing_operator_certificate(
+        &pool_main,
+        &crate::crypto::InProcessProvider::new(),
+        opened,
+    )
+    .await?
     {
         eprintln!(
             "the key file carries no certificate; fetched it from the CA and saved it to {}",
@@ -1575,46 +1583,39 @@ pub async fn run_add_operator(
     Ok(())
 }
 
-/// For a key file whose container carries no certificate and has no `.cer` beside it yet:
-/// fetch the certificate from the CA (addresses: `ca_endpoints`) and save it there. Returns
-/// the path it was saved to, or `None` when there was nothing to do.
-///
-/// A key file that cannot be opened at all is NOT reported here — `verify_operator_key`
-/// runs next and names that failure the way it always has.
-pub async fn fetch_operator_certificate_if_missing(
+/// For an operator key that was just opened and has no certificate — neither in its
+/// container nor in the `.cer` beside it: fetch it from the CA (addresses: `ca_endpoints`)
+/// and save it there. Returns the path it was saved to, or `None` when there was nothing to
+/// do — including `opened == None`, a key file that could not be opened at all:
+/// `verify_operator_key` runs next and names that failure the way it always has.
+pub async fn fetch_missing_operator_certificate(
     pool_main: &SqlitePool,
-    key_path: &str,
-    password: &[u8],
+    provider: &dyn crate::crypto::CryptoProvider,
+    opened: Option<crate::crypto::key_file::OpenedKey>,
 ) -> Result<Option<std::path::PathBuf>, AdminError> {
     use crate::crypto::key_file::{self, CertificateSource};
 
-    let path = Path::new(key_path);
-    let (Ok(data), Ok(password)) = (std::fs::read(path), std::str::from_utf8(password)) else {
+    let Some(mut opened) = opened else {
         return Ok(None);
     };
-    let Ok(mut opened) = key_file::open(path, &data, password) else {
+    if !matches!(opened.certificate, CertificateSource::Missing { .. }) {
         return Ok(None);
-    };
-    let CertificateSource::Missing { expected } = opened.certificate.clone() else {
-        return Ok(None);
-    };
+    }
     let ca_urls = crate::services::cert_refresher::load_ca_urls(pool_main)
         .await
         .map_err(|e| AdminError::Infrastructure(format!("read the CA address list: {e}")))?;
-    key_file::fetch_certificate(
-        &crate::crypto::InProcessProvider::new(),
+    key_file::fetch_certificate_if_missing(
+        provider,
         &ca_urls,
         std::time::Duration::from_secs(10),
-        &mut opened.key,
-        &expected,
+        &mut opened,
     )
     .await
     .map_err(|e| {
         AdminError::Infrastructure(format!(
             "the key file carries no certificate and it could not be fetched from the CA: {e}"
         ))
-    })?;
-    Ok(Some(expected))
+    })
 }
 
 /// Production [`PasswordPrompter`].

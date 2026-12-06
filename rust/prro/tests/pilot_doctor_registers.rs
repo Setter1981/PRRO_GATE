@@ -184,3 +184,102 @@ fn a_plain_doctor_run_is_untouched_by_the_new_flag() {
     assert!(stdout.contains("== ALL LOCAL CHECKS PASSED =="), "{stdout}");
     assert!(!stdout.contains("--registers"), "{stdout}");
 }
+
+// ── empty fields in the answer ───────────────────────────────────────────────────────────────
+
+#[test]
+fn an_empty_string_is_an_absent_field_not_a_value() {
+    // DPS sends `"Ipn":""`, `"OrgName":""` and the like for what it does not know.
+    let answer = r#"[
+      {"Tin":"1234567890","OrgName":"","Name":"Магазин на розі","Address":"  "},
+      {"Tin":"","OrgName":"Ніхто"},
+      {"NumFiscal":"","Name":"без номера"},
+      {"NumFiscal":"4000000001","Name":"  ","NumLocal":""}
+    ]"#;
+
+    assert_eq!(
+        render_registers(answer),
+        [
+            "[INFO] taxpayer / places of business:",
+            // The empty OrgName does not hide the Name; the blank address adds nothing.
+            "  1234567890  Магазин на розі",
+            "[INFO] registers available to this key: 1 (1 open)",
+            // No name, no local number: just the register.
+            "  4000000001",
+        ]
+    );
+}
+
+// ── the request itself ───────────────────────────────────────────────────────────────────────
+
+mod request {
+    use prro::doctor::live::{post_signed_command, MAX_ANSWER_BYTES};
+    use wiremock::matchers::{body_bytes, header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[tokio::test]
+    async fn the_signed_command_is_posted_as_octets_and_the_answer_comes_back_as_text() {
+        let dps = MockServer::start().await;
+        let signed = vec![0x30, 0x82, 0x01, 0x02, 0xFF, 0x00, 0x7B];
+        Mock::given(method("POST"))
+            .and(path("/fs/cmd"))
+            .and(header("Content-Type", "application/octet-stream"))
+            .and(body_bytes(signed.clone()))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string(r#"[{"NumFiscal":"4000000001","Name":"Каса"}]"#),
+            )
+            .expect(1)
+            .mount(&dps)
+            .await;
+
+        let answer = post_signed_command(&format!("{}/fs/cmd", dps.uri()), signed)
+            .await
+            .expect("answer");
+
+        assert_eq!(answer, r#"[{"NumFiscal":"4000000001","Name":"Каса"}]"#);
+    }
+
+    #[tokio::test]
+    async fn an_answer_is_read_up_to_the_limit_and_no_further() {
+        let dps = MockServer::start().await;
+        let limit = usize::try_from(MAX_ANSWER_BYTES).unwrap();
+        assert_eq!(limit, 4 * 1024 * 1024);
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(vec![b'x'; limit + 1000]))
+            .mount(&dps)
+            .await;
+
+        let answer = post_signed_command(&dps.uri(), vec![1, 2, 3])
+            .await
+            .expect("answer");
+
+        assert_eq!(answer.len(), limit);
+    }
+
+    #[tokio::test]
+    async fn a_refusal_or_a_dead_address_is_an_error_not_an_empty_answer() {
+        let dps = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(500).set_body_string("boom"))
+            .mount(&dps)
+            .await;
+
+        let err = post_signed_command(&dps.uri(), vec![1]).await.unwrap_err();
+        assert!(
+            err.to_string()
+                .starts_with("DPS did not answer the command:"),
+            "{err}"
+        );
+
+        // Nothing listens here.
+        let err = post_signed_command("http://127.0.0.1:1/fs/cmd", vec![1])
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .starts_with("DPS did not answer the command:"),
+            "{err}"
+        );
+    }
+}

@@ -521,9 +521,10 @@ async fn open_key_from_env(
         crate::crypto::key_file::open(std::path::Path::new(&jks_path), &jks_data, &jks_pass)
             .map_err(|e| anyhow::anyhow!("JKS load / decrypt failed: {e:?}"))?;
     // A key-only container: fetch its certificate from the CA once and keep it beside the key.
-    if let crate::crypto::key_file::CertificateSource::Missing { expected } =
-        opened.certificate.clone()
-    {
+    if matches!(
+        opened.certificate,
+        crate::crypto::key_file::CertificateSource::Missing { .. }
+    ) {
         let ca_urls = crate::services::cert_refresher::load_ca_urls(pool)
             .await
             .map_err(|e| anyhow::anyhow!("cannot read the CA address list: {e}"))?;
@@ -531,19 +532,20 @@ async fn open_key_from_env(
             "[..]   cert:   the key file carries no certificate - asking {} CA address(es)",
             ca_urls.len()
         );
-        crate::crypto::key_file::fetch_certificate(
+        let saved = crate::crypto::key_file::fetch_certificate_if_missing(
             &crate::crypto::InProcessProvider::new(),
             &ca_urls,
             std::time::Duration::from_secs(10),
-            &mut opened.key,
-            &expected,
+            &mut opened,
         )
         .await
         .map_err(|e| anyhow::anyhow!("certificate fetch failed: {e}"))?;
-        println!(
-            "[OK]   cert:   fetched from the CA, saved to {}",
-            expected.display()
-        );
+        if let Some(saved) = saved {
+            println!(
+                "[OK]   cert:   fetched from the CA, saved to {}",
+                saved.display()
+            );
+        }
     }
     Ok(opened.key)
 }
@@ -648,31 +650,41 @@ pub async fn run_registers_from_env(pool: &SqlitePool, url: &str) -> anyhow::Res
     let signed = build_fn_sign(&session, OBJECTS_COMMAND)
         .map_err(|e| anyhow::anyhow!("signing the Objects command failed: {e:?}"))?;
 
+    let body = post_signed_command(url, signed.0).await?;
+
+    for line in render_registers(&body) {
+        println!("{line}");
+    }
+    Ok(())
+}
+
+/// The most of a DPS answer that is read. A register list is a few kilobytes; the cap only
+/// keeps a misbehaving server from filling memory.
+pub const MAX_ANSWER_BYTES: u64 = 4_194_304;
+
+/// POST a signed command to DPS and return the answer as text (at most
+/// [`MAX_ANSWER_BYTES`] of it). A status other than 2xx is an error.
+pub async fn post_signed_command(url: &str, signed: Vec<u8>) -> anyhow::Result<String> {
     let target = url.to_owned();
-    let body = tokio::task::spawn_blocking(move || -> anyhow::Result<String> {
+    tokio::task::spawn_blocking(move || -> anyhow::Result<String> {
         let agent = ureq::AgentBuilder::new()
             .timeout(std::time::Duration::from_secs(30))
             .build();
         let response = agent
             .post(&target)
             .set("Content-Type", "application/octet-stream")
-            .send_bytes(&signed.0)
-            .map_err(|e| anyhow::anyhow!("DPS did not answer the Objects command: {e}"))?;
-        let mut text = String::new();
-        std::io::Read::read_to_string(
-            &mut std::io::Read::take(response.into_reader(), 4 << 20),
-            &mut text,
+            .send_bytes(&signed)
+            .map_err(|e| anyhow::anyhow!("DPS did not answer the command: {e}"))?;
+        let mut answer = Vec::new();
+        std::io::Read::read_to_end(
+            &mut std::io::Read::take(response.into_reader(), MAX_ANSWER_BYTES),
+            &mut answer,
         )
         .map_err(|e| anyhow::anyhow!("reading the DPS answer failed: {e}"))?;
-        Ok(text)
+        Ok(String::from_utf8_lossy(&answer).into_owned())
     })
     .await
-    .map_err(|e| anyhow::anyhow!("the Objects request task failed: {e}"))??;
-
-    for line in render_registers(&body) {
-        println!("{line}");
-    }
-    Ok(())
+    .map_err(|e| anyhow::anyhow!("the request task failed: {e}"))?
 }
 
 /// Turn the DPS answer to `Objects` into report lines.

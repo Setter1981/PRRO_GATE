@@ -10,8 +10,8 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use prro::crypto::key_file::{
-    certificate_path, fetch_certificate, open, with_certificate_file, CertificateSource,
-    FetchCertificateError, KeyFileError,
+    certificate_path, fetch_certificate, fetch_certificate_if_missing, open, with_certificate_file,
+    CertificateSource, FetchCertificateError, KeyFileError, OpenedKey,
 };
 use prro::crypto::{
     CertDer, CryptoError, CryptoProvider, DstuVerifyResult, FetchKind, SignCmsRequest,
@@ -446,4 +446,175 @@ async fn a_certificate_that_cannot_be_saved_is_reported_with_the_path() {
         "{err:?}"
     );
     assert!(dir.files().is_empty());
+}
+
+// ── what an operator command does with a key it has just opened ──────────────────────────────
+
+#[tokio::test]
+async fn a_key_without_its_certificate_gets_it_fetched_and_one_that_has_it_is_left_alone() {
+    let dir = Dir::new();
+    let own = own_certificate(&key_only());
+    let ca = Ca::knowing(&[(&ski_of(&own), &own)]);
+
+    // Missing: fetched, saved where it was expected, and the opened key now has it.
+    let mut opened = with_certificate_file(key_only(), &dir.key()).unwrap();
+    let saved = fetch_certificate_if_missing(&ca, &urls(), TIMEOUT, &mut opened)
+        .await
+        .unwrap();
+    assert_eq!(saved, Some(dir.cer()));
+    assert_eq!(opened.certificate, CertificateSource::File(dir.cer()));
+    assert_eq!(opened.key.signing_cert(), Some(own.as_slice()));
+    assert_eq!(std::fs::read(dir.cer()).unwrap(), own);
+    let asked_so_far = ca.asked().len();
+
+    // Beside the key already: nothing is asked, nothing is written.
+    let mut opened = with_certificate_file(key_only(), &dir.key()).unwrap();
+    assert_eq!(
+        fetch_certificate_if_missing(&ca, &urls(), TIMEOUT, &mut opened)
+            .await
+            .unwrap(),
+        None
+    );
+    // In the container: the same.
+    let mut in_container = OpenedKey {
+        key: key_only(),
+        certificate: CertificateSource::Container,
+    };
+    assert_eq!(
+        fetch_certificate_if_missing(&ca, &urls(), TIMEOUT, &mut in_container)
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(ca.asked().len(), asked_so_far);
+    assert_eq!(dir.files(), ["cashier.cer"]);
+}
+
+#[tokio::test]
+async fn a_fetch_that_fails_leaves_the_key_marked_as_missing_its_certificate() {
+    let dir = Dir::new();
+    let ca = Ca::knowing(&[]);
+    let mut opened = with_certificate_file(key_only(), &dir.key()).unwrap();
+
+    let err = fetch_certificate_if_missing(&ca, &urls(), TIMEOUT, &mut opened)
+        .await
+        .unwrap_err();
+
+    assert!(
+        matches!(err, FetchCertificateError::NotFound { .. }),
+        "{err:?}"
+    );
+    assert_eq!(
+        opened.certificate,
+        CertificateSource::Missing {
+            expected: dir.cer()
+        }
+    );
+    assert!(dir.files().is_empty());
+}
+
+// ── `admin add-operator`: the certificate is fetched with the CA addresses of the database ───
+
+mod add_operator {
+    use super::*;
+    use prro::admin::{fetch_missing_operator_certificate, AdminError};
+
+    async fn pool() -> (tempfile::TempDir, sqlx::SqlitePool) {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = prro::db::open_pool(&dir.path().join("m.db"))
+            .await
+            .expect("open_pool");
+        (dir, pool)
+    }
+
+    #[tokio::test]
+    async fn a_key_only_container_gets_its_certificate_from_the_configured_cas() {
+        let (_db, pool) = pool().await;
+        let dir = Dir::new();
+        let own = own_certificate(&key_only());
+        let ca = Ca::knowing(&[(&ski_of(&own), &own)]);
+        let opened = with_certificate_file(key_only(), &dir.key()).unwrap();
+
+        let saved = fetch_missing_operator_certificate(&pool, &ca, Some(opened))
+            .await
+            .unwrap();
+
+        assert_eq!(saved, Some(dir.cer()));
+        assert_eq!(std::fs::read(dir.cer()).unwrap(), own);
+        // The addresses asked are the database's, in priority order — the tax service first.
+        let (asked_urls, _) = &ca.asked()[0];
+        let configured: Vec<String> = sqlx::query_scalar(
+            "SELECT cmp_url FROM ca_endpoints WHERE enabled = 1 ORDER BY priority ASC",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(asked_urls, &configured);
+        assert_eq!(asked_urls[0], "http://acskidd.gov.ua:80/services/cmp/");
+    }
+
+    #[tokio::test]
+    async fn nothing_is_asked_when_there_is_nothing_to_fetch() {
+        let (_db, pool) = pool().await;
+        let dir = Dir::new();
+        let own = own_certificate(&key_only());
+        let ca = Ca::knowing(&[(&ski_of(&own), &own)]);
+
+        // A key file that could not be opened at all: left to `verify_operator_key`.
+        assert_eq!(
+            fetch_missing_operator_certificate(&pool, &ca, None)
+                .await
+                .unwrap(),
+            None
+        );
+        // A container that carries its certificate.
+        let in_container = OpenedKey {
+            key: key_only(),
+            certificate: CertificateSource::Container,
+        };
+        assert_eq!(
+            fetch_missing_operator_certificate(&pool, &ca, Some(in_container))
+                .await
+                .unwrap(),
+            None
+        );
+        // A certificate already beside the key.
+        std::fs::write(dir.cer(), &own).unwrap();
+        let beside = with_certificate_file(key_only(), &dir.key()).unwrap();
+        assert_eq!(
+            fetch_missing_operator_certificate(&pool, &ca, Some(beside))
+                .await
+                .unwrap(),
+            None
+        );
+
+        assert!(ca.asked().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_certificate_no_ca_returns_stops_add_operator_with_the_reason() {
+        let (_db, pool) = pool().await;
+        let dir = Dir::new();
+        let ca = Ca::knowing(&[]);
+        let opened = with_certificate_file(key_only(), &dir.key()).unwrap();
+
+        let err = fetch_missing_operator_certificate(&pool, &ca, Some(opened))
+            .await
+            .unwrap_err();
+
+        match err {
+            AdminError::Infrastructure(message) => {
+                assert!(
+                    message.starts_with("the key file carries no certificate and it could not be fetched from the CA:"),
+                    "{message}"
+                );
+                assert!(
+                    message.contains("24 configured CA address(es)"),
+                    "{message}"
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(dir.files().is_empty());
+    }
 }

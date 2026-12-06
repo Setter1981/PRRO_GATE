@@ -190,6 +190,30 @@ pub async fn fetch_certificate(
     })
 }
 
+/// What an operator command does with a key it has just opened: nothing if the key has its
+/// certificate (in the container or beside it), otherwise [`fetch_certificate`] into the file
+/// where it is expected. Returns that file's path when a certificate was fetched.
+pub async fn fetch_certificate_if_missing(
+    provider: &dyn CryptoProvider,
+    ca_urls: &[String],
+    timeout_per_ca: Duration,
+    opened: &mut OpenedKey,
+) -> Result<Option<PathBuf>, FetchCertificateError> {
+    let CertificateSource::Missing { expected } = opened.certificate.clone() else {
+        return Ok(None);
+    };
+    fetch_certificate(
+        provider,
+        ca_urls,
+        timeout_per_ca,
+        &mut opened.key,
+        &expected,
+    )
+    .await?;
+    opened.certificate = CertificateSource::File(expected.clone());
+    Ok(Some(expected))
+}
+
 fn save_atomically(path: &Path, bytes: &[u8]) -> Result<(), FetchCertificateError> {
     let failed = |e: std::io::Error| FetchCertificateError::Save {
         path: path.to_path_buf(),
