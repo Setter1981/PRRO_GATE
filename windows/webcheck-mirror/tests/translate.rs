@@ -344,6 +344,8 @@ fn tax_letters_cyrillic_latin_and_numbers_map_to_webchecks_group_numbers() {
         ("ДА", "EXCISE_TAX_GROUP_NOT_MAPPED"),
         ("5", "EXCISE_TAX_GROUP_NOT_MAPPED"),
         ("ДБ", "TAX_GROUP_UNKNOWN"),
+        ("db", "TAX_GROUP_UNKNOWN"),
+        ("7", "TAX_GROUP_UNKNOWN"),
         ("", "TAX_GROUP_UNKNOWN"),
         ("Я", "TAX_GROUP_UNKNOWN"),
         ("0", "TAX_GROUP_UNKNOWN"),
@@ -638,6 +640,26 @@ fn verbs_without_a_translation_yet_say_so() {
         )),
         "UNEXPECTED_ROOT"
     );
+    // The attributes are read from `Parameters` only — not from whatever element comes first.
+    let stray =
+        format!("<InputParameters><Other FN='{PROD_FN}' OperatorID='1'/></InputParameters>");
+    assert_eq!(
+        code(&translate(
+            &call(4, "OpenShift", &stray),
+            &config(),
+            &mut session
+        )),
+        "UNEXPECTED_ROOT"
+    );
+    let second = format!(
+        "<InputParameters>\n  <Note/>\n  <Parameters FN='{PROD_FN}' OperatorID='77'/>\n</InputParameters>"
+    );
+    let (command, _) = single_post(translate(
+        &call(4, "OpenShift", &second),
+        &config(),
+        &mut Session::default(),
+    ));
+    assert_eq!(command["cashier_id"], "77");
     assert_eq!(
         code(&translate(
             &call(

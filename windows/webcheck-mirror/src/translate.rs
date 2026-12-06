@@ -510,7 +510,8 @@ fn receipt(
 }
 
 /// WebCheck's tax letter or number → its tax-group number (`Directorys.cs`, `ABCtoNUM`):
-/// А=1 Б=2 В=3 ГА=4 ГБ=5 ДА=6 ДБ=7 Е=8 Ж=9 З=10 К=11 Л=12, with Latin aliases.
+/// А=1 Б=2 В=3 ГА=4 ГБ=5 ДА=6 Е=8 Ж=9 З=10 К=11 Л=12, with Latin aliases. ДБ (7) is absent on
+/// purpose: WebCheck itself refuses it (errCode 76), so here it is simply unknown.
 ///
 /// The number is what the gateway receives as `tax_group_1`; the register's tax table on the
 /// gateway side (`admin` tax mapping) decides what rate it means there.
@@ -526,7 +527,6 @@ fn tax_group(text: &str) -> Result<u8, &'static str> {
             "га" | "ga" => 4,
             "гб" | "gb" => 5,
             "да" | "da" => 6,
-            "дб" | "db" => 7,
             "е" | "ё" | "e" => 8,
             "ж" | "j" => 9,
             "з" | "z" => 10,

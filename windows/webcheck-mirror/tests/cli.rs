@@ -173,6 +173,13 @@ fn wrong_usage_is_refused_with_the_usage_text() {
         assert!(output.stdout.is_empty(), "{args:?}");
         assert!(!output.stderr.is_empty(), "{args:?}");
     }
+    // A mistyped option is named as such — not mistaken for a spool file that does not exist.
+    let output = run(&["translate", "--frobnicate", "x.jsonl"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.starts_with("unknown option --frobnicate"),
+        "{stderr}"
+    );
 }
 
 #[test]
