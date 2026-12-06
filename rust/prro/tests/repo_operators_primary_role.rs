@@ -204,3 +204,39 @@ fn debug_output_redacts_the_cashier() {
     assert!(!dbg.contains("3456789012"), "the INN is redacted: {dbg}");
     assert!(!dbg.contains("Test Cashier"), "the name is redacted: {dbg}");
 }
+
+/// The row read back from the database is redacted the same way — it is the one that ends
+/// up in `{:?}` of a registry or an error — and still shows what an operator needs to tell
+/// rows apart: the register, the key path, active / primary.
+#[tokio::test]
+async fn debug_output_of_a_stored_row_redacts_the_cashier_and_keeps_the_rest() {
+    let (_dir, pool) = fresh_secure_pool().await;
+    let mut op = sample("3456789012", FN);
+    op.key_path = "/var/keys/cashier.dat".to_string();
+    repo::insert(&pool, &op).await.expect("insert");
+
+    let row = repo::find_by_fiscal_number(&pool, FN)
+        .await
+        .unwrap()
+        .expect("row");
+    let dbg = format!("{row:?}");
+
+    assert!(!dbg.contains("3456789012"), "the INN is redacted: {dbg}");
+    assert!(!dbg.contains("Test Cashier"), "the name is redacted: {dbg}");
+    assert!(
+        !dbg.contains("202, 254") && !dbg.contains("CAFE") && !dbg.contains("cafe"),
+        "the encoded password is redacted: {dbg}"
+    );
+    assert!(dbg.starts_with("OperatorRow {"), "{dbg}");
+    for shown in [
+        "fiscal_number: \"4000000001\"",
+        "key_path: \"/var/keys/cashier.dat\"",
+        "is_active: true",
+        "is_primary: true",
+        "operator_id: \"<redacted>\"",
+        "name: \"<redacted>\"",
+        "key_pass_enc: \"<redacted>\"",
+    ] {
+        assert!(dbg.contains(shown), "missing {shown:?} in {dbg}");
+    }
+}
