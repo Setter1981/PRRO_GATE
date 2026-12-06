@@ -12,8 +12,8 @@
 use async_trait::async_trait;
 
 use prro::doctor::live::{
-    classify_key_role, dps_operators_report, local_key_ids, normalize_key_id, KeyRoleVerdict,
-    LocalKeyIds, MatchedBy,
+    classify_key_role, dps_operators_report, local_key_ids, normalize_key_id, run_live_from_env,
+    KeyRoleVerdict, LiveArgs, LocalKeyIds, MatchedBy,
 };
 use prro::transports::dps::channel::DpsChannel;
 use prro::transports::dps::dto::{
@@ -299,5 +299,74 @@ async fn the_report_survives_a_failed_read() {
         lines[1].starts_with("[WARN] operators: info_rro failed"),
         "{}",
         lines[1]
+    );
+}
+
+// ── `doctor --live` must not report success without a key ───────────────────
+
+fn live_args() -> LiveArgs {
+    LiveArgs {
+        fiscal_number: "4000000001".to_string(),
+        // Never dialled: every case below fails before the connection.
+        host: "https://127.0.0.1:1".to_string(),
+    }
+}
+
+async fn any_pool() -> (tempfile::TempDir, sqlx::SqlitePool) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let pool = prro::db::open_pool(&dir.path().join("main.db"))
+        .await
+        .expect("open_pool");
+    (dir, pool)
+}
+
+/// The live section needs the operator's key. Without it the command must FAIL and say
+/// which variable is missing — a run that prints "ALL LIVE CHECKS PASSED" having checked
+/// nothing is the worst answer a diagnostic can give. (nextest runs each test in its own
+/// process, so changing the environment here cannot leak into another test.)
+#[tokio::test]
+async fn the_live_section_refuses_to_run_without_a_key() {
+    let (_dir, pool) = any_pool().await;
+
+    std::env::remove_var("PRRO_LIVE_DPS_JKS_PATH");
+    std::env::remove_var("PRRO_LIVE_DPS_JKS_PASS");
+    let err = run_live_from_env(&pool, &live_args())
+        .await
+        .expect_err("no key path: the live section cannot run");
+    assert!(
+        err.to_string().contains("PRRO_LIVE_DPS_JKS_PATH not set"),
+        "{err}"
+    );
+
+    std::env::set_var("PRRO_LIVE_DPS_JKS_PATH", "/no/such/key.jks");
+    let err = run_live_from_env(&pool, &live_args())
+        .await
+        .expect_err("no password: the live section cannot run");
+    assert!(
+        err.to_string().contains("PRRO_LIVE_DPS_JKS_PASS not set"),
+        "{err}"
+    );
+
+    std::env::set_var("PRRO_LIVE_DPS_JKS_PASS", "irrelevant");
+    let err = run_live_from_env(&pool, &live_args())
+        .await
+        .expect_err("a key file that does not exist");
+    assert!(
+        err.to_string()
+            .contains("cannot read JKS at /no/such/key.jks"),
+        "{err}"
+    );
+
+    // A file that is there but is not a key container.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let garbage = dir.path().join("garbage.jks");
+    std::fs::write(&garbage, b"this is not a key container").expect("write");
+    std::env::set_var("PRRO_LIVE_DPS_JKS_PATH", &garbage);
+    let err = run_live_from_env(&pool, &live_args())
+        .await
+        .expect_err("not a key container");
+    assert!(
+        err.to_string().contains("JKS load / decrypt failed"),
+        "{err}"
     );
 }
