@@ -4,7 +4,7 @@
 //! (calls `CheckLastCheck.NumberLastCheckTest`) and `CheckLastCheck.cs`.
 //!
 //! ## Read-only contract
-//! This module issues only READ RPCs (`status_rro`, `last_chk`) and only
+//! This module issues only READ RPCs (`status_rro`, `last_chk`, `info_rro`) and only
 //! SELECT queries against the local DB.  No document submission, no DB
 //! writes, no state mutation.
 //!
@@ -20,7 +20,7 @@ use sqlx::SqlitePool;
 
 use crate::db::repositories::{fiscal_documents, fiscal_number_config as fn_cfg};
 use crate::transports::dps::channel::DpsChannel;
-use crate::transports::dps::dto::CheckSignBlob;
+use crate::transports::dps::dto::{CheckSignBlob, DpsOperator};
 use crate::transports::dps::error::DpsError;
 
 // ── Pure verdict types ──────────────────────────────────────────────────
@@ -119,6 +119,167 @@ pub fn classify_offline_pool(available: i64, min_codes: i64) -> OfflinePoolVerdi
             min: min_codes,
         }
     }
+}
+
+// ── What DPS says about a register's operators (pilot P2, step 0) ────────────
+//
+// Cashier vs senior cashier is fixed when the register's form 5-ПРРО is filed — it is the
+// tax service's fact, and `infoRro` reports it per operator (`serial`, `status`, `senior`,
+// `isname`). Before the gateway caches and enforces that (slice P2) somebody has to SEE a
+// real answer: nothing in this repository has ever recorded one, so which of our key's
+// identifiers `serial` corresponds to is not known. This check prints the list next to the
+// local key's own identifiers and says whether, and by which of them, the key is found.
+
+/// The identifiers of the local signing key that a DPS operator entry could carry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalKeyIds {
+    /// Certificate serial number, hex (`BasicCertFields::serial_hex`).
+    pub cert_serial_hex: String,
+    /// Subject key identifier, hex — the id the official DPS client shows users
+    /// ("ідентифікатор ключа").
+    pub ski_hex: String,
+}
+
+/// Which local identifier matched a DPS operator entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MatchedBy {
+    CertSerial,
+    SubjectKeyId,
+}
+
+/// Where the local key stands in the operator list DPS returned for the register.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeyRoleVerdict {
+    /// The key is listed, with the role DPS holds for it.
+    Listed {
+        senior: bool,
+        status: i32,
+        matched_by: MatchedBy,
+    },
+    /// DPS listed operators, none of which carries either identifier of this key.
+    NotListed,
+    /// DPS returned no operators at all for the register.
+    NoOperators,
+}
+
+/// Reduce a key identifier to comparable form: hex digits only, uppercase, no leading
+/// zeros. DPS, openssl and the official client print the same id with different case,
+/// separators and zero-padding.
+pub fn normalize_key_id(raw: &str) -> String {
+    let hex: String = raw
+        .chars()
+        .filter(char::is_ascii_hexdigit)
+        .map(|c| c.to_ascii_uppercase())
+        .collect();
+    hex.trim_start_matches('0').to_string()
+}
+
+/// Find the local key among the operators DPS lists. The certificate serial is tried
+/// first, then the subject key identifier; an entry whose `serial` normalises to nothing
+/// never matches.
+pub fn classify_key_role(operators: &[DpsOperator], key: &LocalKeyIds) -> KeyRoleVerdict {
+    if operators.is_empty() {
+        return KeyRoleVerdict::NoOperators;
+    }
+    let candidates = [
+        (
+            normalize_key_id(&key.cert_serial_hex),
+            MatchedBy::CertSerial,
+        ),
+        (normalize_key_id(&key.ski_hex), MatchedBy::SubjectKeyId),
+    ];
+    for (wanted, matched_by) in candidates {
+        if wanted.is_empty() {
+            continue;
+        }
+        if let Some(op) = operators
+            .iter()
+            .find(|op| normalize_key_id(&op.serial) == wanted)
+        {
+            return KeyRoleVerdict::Listed {
+                senior: op.senior,
+                status: op.status,
+                matched_by,
+            };
+        }
+    }
+    KeyRoleVerdict::NotListed
+}
+
+/// Compute the local key's identifiers from its signing certificate.
+pub fn local_key_ids(cert_der: &[u8]) -> anyhow::Result<LocalKeyIds> {
+    use prro_crypto::cms::envelope::{
+        compute_ski, extract_cert_pubkey_bytes, parse_cert_basic_fields,
+    };
+    let basic = parse_cert_basic_fields(cert_der)
+        .map_err(|e| anyhow::anyhow!("cert parse failed: {e:?}"))?;
+    let pubkey = extract_cert_pubkey_bytes(cert_der)
+        .map_err(|e| anyhow::anyhow!("cert public key extraction failed: {e:?}"))?;
+    Ok(LocalKeyIds {
+        cert_serial_hex: basic.serial_hex,
+        ski_hex: hex_lower(&compute_ski(&pubkey)).to_ascii_uppercase(),
+    })
+}
+
+/// Live check: ask DPS for the register's operators and say where the local key stands.
+/// Returns the report lines; the caller prints them.
+///
+/// Informational — it never fails the run: this is the first time the gateway reads this
+/// answer, and an unexpected shape is a finding to bring back, not a broken register.
+pub async fn dps_operators_report(
+    channel: &dyn DpsChannel,
+    fn_sign: &CheckSignBlob,
+    key: &LocalKeyIds,
+) -> Vec<String> {
+    let mut lines = vec![format!(
+        "[INFO] this key: cert serial={} subject key id={}",
+        key.cert_serial_hex, key.ski_hex
+    )];
+    let info = match channel.info_rro(fn_sign).await {
+        Ok(info) => info,
+        Err(e) => {
+            lines.push(format!("[WARN] operators: info_rro failed — {e}"));
+            return lines;
+        }
+    };
+    lines.push(format!(
+        "[OK]   operators: DPS lists {} for this register (open_shift={} last_signer={} offline_allowed={})",
+        info.operators.len(),
+        info.open_shift,
+        info.last_signer,
+        info.offline_allowed
+    ));
+    for op in &info.operators {
+        lines.push(format!(
+            "         - serial={} status={} role={} name={}",
+            op.serial,
+            op.status,
+            if op.senior { "SENIOR" } else { "CASHIER" },
+            op.isname
+        ));
+    }
+    lines.push(match classify_key_role(&info.operators, key) {
+        KeyRoleVerdict::Listed {
+            senior,
+            status,
+            matched_by,
+        } => format!(
+            "[OK]   this key: listed by DPS as {} (status={status}), matched by {}",
+            if senior { "SENIOR cashier" } else { "cashier" },
+            match matched_by {
+                MatchedBy::CertSerial => "certificate serial",
+                MatchedBy::SubjectKeyId => "subject key id",
+            }
+        ),
+        KeyRoleVerdict::NotListed => "[WARN] this key: none of the listed operators carries this \
+                                      key's certificate serial or subject key id — the matching \
+                                      rule is not what was assumed; please send this output back"
+            .to_string(),
+        KeyRoleVerdict::NoOperators => {
+            "[WARN] this key: DPS returned no operators for this register".to_string()
+        }
+    });
+    lines
 }
 
 // ── Live-section args ───────────────────────────────────────────────────
@@ -376,6 +537,7 @@ pub async fn run_live_from_env(pool: &SqlitePool, args: &LiveArgs) -> anyhow::Re
         .to_vec();
     let cert_fields = parse_cert_basic_fields(&cert_der)
         .map_err(|e| anyhow::anyhow!("cert parse failed: {e:?}"))?;
+    let key_ids = local_key_ids(&cert_der)?;
 
     let session = SigningSession::from_extracted("diag".to_string(), extracted)
         .map_err(|e| anyhow::anyhow!("session assembly failed: {e:?}"))?;
@@ -406,6 +568,11 @@ pub async fn run_live_from_env(pool: &SqlitePool, args: &LiveArgs) -> anyhow::Re
         &cert_fields.subject_dn,
     )
     .await;
+
+    // Informational: what DPS holds about this register's operators and their roles.
+    for line in dps_operators_report(&channel, &fn_sign, &key_ids).await {
+        println!("{line}");
+    }
 
     if all_ok {
         println!("== ALL LIVE CHECKS PASSED ==");

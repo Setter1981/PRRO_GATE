@@ -653,6 +653,11 @@ pub struct BasicCertFields {
     pub subject_dn: String,
     /// Issuer DN, RFC 4514-style.
     pub issuer_dn: String,
+    /// `serialNumber`, uppercase hex of the INTEGER's magnitude — the form `openssl x509
+    /// -serial` prints (the DER sign-padding `00` in front of a high-bit byte is dropped).
+    /// Lets a caller match a certificate against a list of serials reported elsewhere
+    /// (e.g. the operators DPS lists for a register).
+    pub serial_hex: String,
 }
 
 /// Walk a DER-encoded X.509 cert and extract the four "basic" fields the
@@ -675,8 +680,14 @@ pub fn parse_cert_basic_fields(cert_der: &[u8]) -> Result<BasicCertFields, Envel
         let (end, _) = a1::read_tlv(cert_der, pos)?;
         pos = end;
     }
-    // serialNumber INTEGER — skip
-    let (sn_end, _) = a1::read_tlv(cert_der, pos)?;
+    // serialNumber INTEGER
+    if a1::peek_tag(cert_der, pos)? != 0x02 {
+        return Err(EnvelopeError::Asn1(
+            "tbsCertificate: serialNumber is not an INTEGER".into(),
+        ));
+    }
+    let (sn_end, sn_inner) = a1::read_tlv(cert_der, pos)?;
+    let serial_hex = serial_magnitude_hex(&cert_der[sn_inner..sn_end]);
     pos = sn_end;
     // signature AlgorithmIdentifier SEQUENCE — skip
     let (sig_end, _) = a1::read_tlv(cert_der, pos)?;
@@ -711,7 +722,21 @@ pub fn parse_cert_basic_fields(cert_der: &[u8]) -> Result<BasicCertFields, Envel
         valid_to,
         subject_dn,
         issuer_dn,
+        serial_hex,
     })
+}
+
+/// Uppercase hex of a DER INTEGER's magnitude: the single leading `00` that DER adds in
+/// front of a byte with the high bit set is dropped; nothing else is. A zero serial is `00`.
+fn serial_magnitude_hex(content: &[u8]) -> String {
+    let magnitude = match content {
+        [0x00, rest @ ..] if rest.first().is_some_and(|b| b & 0x80 != 0) => rest,
+        other => other,
+    };
+    if magnitude.is_empty() {
+        return "00".to_string();
+    }
+    magnitude.iter().map(|b| format!("{b:02X}")).collect()
 }
 
 /// Convert an ASN.1 Time TLV (UTCTime tag 0x17, GeneralizedTime tag 0x18)
@@ -954,6 +979,26 @@ mod basic_fields_tests {
         "/tests/fixtures/SELF_SIGNED_ENC_6929.cer"
     ));
 
+    /// The DER sign-padding byte is dropped, and only it.
+    #[test]
+    fn serial_magnitude_hex_drops_only_the_der_sign_padding() {
+        assert_eq!(serial_magnitude_hex(&[0x5B, 0xE4, 0x70, 0x00]), "5BE47000");
+        // 00 in front of a high-bit byte is padding ...
+        assert_eq!(serial_magnitude_hex(&[0x00, 0x9A, 0x01]), "9A01");
+        // ... 00 in front of a low byte is not valid minimal DER, but if it is there it
+        // is part of what was encoded: keep it.
+        assert_eq!(serial_magnitude_hex(&[0x00, 0x7F]), "007F");
+        assert_eq!(serial_magnitude_hex(&[0x0A]), "0A");
+        assert_eq!(serial_magnitude_hex(&[0x00]), "00");
+        assert_eq!(serial_magnitude_hex(&[]), "00");
+        // 20-byte serials, as UA qualified certificates carry.
+        let long: Vec<u8> = (1..=20).collect();
+        assert_eq!(
+            serial_magnitude_hex(&long),
+            "0102030405060708090A0B0C0D0E0F1011121314"
+        );
+    }
+
     #[test]
     fn parse_cert_basic_fields_self_signed_6929() {
         let parsed = parse_cert_basic_fields(CERT_DER)
@@ -964,6 +1009,8 @@ mod basic_fields_tests {
         //   Not After : Nov 14 22:13:20 2023 GMT
         assert_eq!(parsed.valid_from, "2017-07-14T02:40:00Z");
         assert_eq!(parsed.valid_to, "2023-11-14T22:13:20Z");
+        // `openssl x509 -inform DER -noout -serial` prints `serial=5BE47000`.
+        assert_eq!(parsed.serial_hex, "5BE47000");
 
         // openssl prints the DN root-first ("O=...,serialNumber=...,L=...");
         // RFC 4514 specifies most-significant first, which for this cert

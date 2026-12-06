@@ -89,6 +89,38 @@ Add a `[[listeners]]` entry for the FN in `prro.toml` if it is not there already
 - A key whose certificate has no readable end date does not load at all
   (`OPERATOR_KEY_LOAD_FAILED` at start).
 
+## 3b. What the tax service says about the register's operators
+
+Cashier vs senior cashier is fixed when the register's form 5-ПРРО is filed; the gateway
+keeps no role of its own. `prro doctor --live` asks DPS and prints the answer — read-only,
+nothing is sent or changed:
+
+```bash
+export PRRO_LIVE_DPS_JKS_PATH=/abs/path/to/key.jks
+read -rsp 'key password: ' PRRO_LIVE_DPS_JKS_PASS && echo && export PRRO_LIVE_DPS_JKS_PASS
+prro doctor --config prro.toml --live --fn <FN>
+unset PRRO_LIVE_DPS_JKS_PASS
+```
+
+After the usual checks it prints, for the key you loaded and for every operator DPS lists:
+
+```
+[INFO] this key: cert serial=… subject key id=…
+[OK]   operators: DPS lists 2 for this register (open_shift=… last_signer=… offline_allowed=…)
+         - serial=… status=… role=SENIOR name=…
+         - serial=… status=… role=CASHIER name=…
+[OK]   this key: listed by DPS as SENIOR cashier (status=…), matched by certificate serial
+```
+
+`[WARN] this key: none of the listed operators carries …` means the list is identified by
+something other than the certificate serial or the subject key id — send the output back;
+the role rules (who may close another cashier's shift) are built on this answer.
+
+## 3c. First live cycle
+
+Open a shift, one sale, close the shift — through the service and its HTTP ingress, on the
+test register: `docs/operations/LIVE_FIRST_SMOKE_RUNBOOK.md`.
+
 ## 4. Not covered by this runbook
 
 - Service unit / autostart, log rotation, key rotation, moving to another machine.
