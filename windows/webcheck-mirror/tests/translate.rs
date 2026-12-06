@@ -1,0 +1,708 @@
+//! What each recorded WebCheck call becomes — pinned as the exact JSON the gateway would get.
+//!
+//! All data here is invented; no line of a real spool is in this repository.
+
+use prro_webcheck_mirror::spool::{parse_line, SpoolCall, SpoolError};
+use prro_webcheck_mirror::translate::{translate, Config, Outcome, Session, Step};
+use serde_json::{json, Value};
+
+const PROD_FN: &str = "4000000001";
+const TEST_FN: &str = "4000162280";
+const CASHIER: &str = "3123456789";
+
+fn config() -> Config {
+    let mut config = Config::new();
+    config.fn_map.insert(PROD_FN.to_owned(), TEST_FN.to_owned());
+    config
+}
+
+fn call(n: u64, verb: &str, xml: &str) -> SpoolCall {
+    SpoolCall {
+        v: 1,
+        ts: "2026-12-07T10:30:15.1230000+02:00".to_owned(),
+        pid: 4242,
+        n,
+        verb: verb.to_owned(),
+        args: vec![Some(xml.to_owned())],
+        ret: Some("true".to_owned()),
+        error: None,
+        elapsed_ms: 5,
+    }
+}
+
+fn open_shift(session: &mut Session) {
+    let xml = format!(
+        "<InputParameters><Parameters FN='{PROD_FN}' OperatorID='{CASHIER}'/></InputParameters>"
+    );
+    let outcome = translate(&call(1, "OpenShift", &xml), &config(), session);
+    assert!(matches!(outcome, Outcome::Mirror { .. }), "{outcome:?}");
+}
+
+/// A session with the shift already open.
+fn opened() -> Session {
+    let mut session = Session::default();
+    open_shift(&mut session);
+    session
+}
+
+fn receipt(session: &mut Session, xml: &str) -> Outcome {
+    translate(&call(7, "FiscalReceipt", xml), &config(), session)
+}
+
+fn single_post(outcome: Outcome) -> (Value, Vec<String>) {
+    match outcome {
+        Outcome::Mirror { mut steps, notes } if steps.len() == 1 => match steps.remove(0) {
+            Step::Post(command) => (command, notes),
+            other @ Step::ServiceOutAllCash { .. } => panic!("not a POST: {other:?}"),
+        },
+        other => panic!("expected one POST, got {other:?}"),
+    }
+}
+
+fn code(outcome: &Outcome) -> &'static str {
+    match outcome {
+        Outcome::NotMirrored { code, .. } => code,
+        other => panic!("expected NotMirrored, got {other:?}"),
+    }
+}
+
+fn check(body: &str) -> String {
+    format!("<check fn=\"{PROD_FN}\" operationtype=\"0\" uuid=\"u-1\">{body}</check>")
+}
+
+const BREAD: &str =
+    "<good code=\"42\" name=\"Хліб\" quantity=\"1\" price=\"12.50\" sum=\"12.50\" taxrate=\"А\"/>";
+const CASH_12_50: &str = "<payments><payment id=\"1\" sum=\"12.50\"/></payments>";
+
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn calls_that_make_no_fiscal_document_are_ignored() {
+    let mut session = Session::default();
+    for verb in [
+        "StatusBarXML",
+        "Initialization",
+        "Finalization",
+        "GetCurrentStatus",
+        "SetSignSettings",
+        "ShowSettings",
+        "AddOperator",
+    ] {
+        let xml = format!("<InputParameters><Parameters fn='{PROD_FN}'/></InputParameters>");
+        assert_eq!(
+            translate(&call(1, verb, &xml), &config(), &mut session),
+            Outcome::Ignored,
+            "{verb}"
+        );
+    }
+    assert_eq!(session, Session::default());
+}
+
+#[test]
+fn open_shift_becomes_shift_open_for_the_test_fiscal_number_and_the_named_cashier() {
+    let mut session = Session::default();
+    let xml = format!(
+        "<InputParameters><Parameters FN='{PROD_FN}' OperatorID=' {CASHIER} '/></InputParameters>"
+    );
+
+    let (command, notes) = single_post(translate(
+        &call(3, "OpenShift", &xml),
+        &config(),
+        &mut session,
+    ));
+
+    assert_eq!(
+        command,
+        json!({
+            "schema_version": "1.0",
+            "fiscal_number": TEST_FN,
+            "command_type": "SHIFT_OPEN",
+            "idempotency_key": "wcmirror:2026-12-07T10:30:15.1230000+02:00:4242:3",
+            "cashier_id": CASHIER,
+            "department": null,
+            "return_check_number": null,
+            "payload": {"direction": "SALE", "totals": {"sale_kopecks": 0, "return_kopecks": 0}},
+        })
+    );
+    assert!(notes.is_empty());
+    assert_eq!(
+        session.cashier_by_fn.get(PROD_FN).map(String::as_str),
+        Some(CASHIER)
+    );
+}
+
+#[test]
+fn a_call_webcheck_refused_is_not_mirrored_and_does_not_open_a_shift() {
+    let mut session = Session::default();
+    let xml = format!(
+        "<InputParameters><Parameters FN='{PROD_FN}' OperatorID='{CASHIER}'/></InputParameters>"
+    );
+
+    let mut refused = call(1, "OpenShift", &xml);
+    refused.ret = Some("false".to_owned());
+    assert_eq!(
+        code(&translate(&refused, &config(), &mut session)),
+        "WEBCHECK_REFUSED"
+    );
+
+    let mut threw = call(2, "OpenShift", &xml);
+    threw.ret = None;
+    threw.error = Some("System.TimeoutException: dps".to_owned());
+    let outcome = translate(&threw, &config(), &mut session);
+    assert_eq!(
+        outcome,
+        Outcome::NotMirrored {
+            code: "WEBCHECK_REFUSED",
+            detail: "System.TimeoutException: dps".to_owned()
+        }
+    );
+
+    // No shift was opened on the production side, so the receipt has no cashier to go under.
+    assert_eq!(session, Session::default());
+    assert_eq!(
+        code(&receipt(
+            &mut session,
+            &check(&format!("{BREAD}{CASH_12_50}"))
+        )),
+        "NO_SHIFT_SEEN"
+    );
+}
+
+#[test]
+fn a_fiscal_number_that_is_not_mapped_is_never_mirrored() {
+    let mut session = Session::default();
+    let xml = "<InputParameters><Parameters FN='4000999999' OperatorID='1'/></InputParameters>";
+
+    let outcome = translate(&call(1, "OpenShift", xml), &config(), &mut session);
+
+    assert_eq!(
+        outcome,
+        Outcome::NotMirrored {
+            code: "FN_NOT_MAPPED",
+            detail: "4000999999".to_owned()
+        }
+    );
+    assert_eq!(session, Session::default());
+    // An empty configuration mirrors nothing at all.
+    let xml =
+        format!("<InputParameters><Parameters FN='{PROD_FN}' OperatorID='1'/></InputParameters>");
+    assert_eq!(
+        code(&translate(
+            &call(1, "OpenShift", &xml),
+            &Config::new(),
+            &mut session
+        )),
+        "FN_NOT_MAPPED"
+    );
+}
+
+#[test]
+fn a_sale_becomes_sell_with_lines_discount_payment_and_total() {
+    let mut session = opened();
+    // Line 1: plain. Line 2: weighted, 0.500 × 80.00 = 40.00, sold for 35.00 → 5.00 discount.
+    // Line 3: 2 × 10.00 = 20.00, sold for 21.00 → 1.00 markup. Payment form 2 is unused (0).
+    let xml = check(
+        "<l up1=\"Дякуємо\"/>\
+         <good code=\"42\" name=\" Хліб \" quantity=\"1\" price=\"12.50\" sum=\"12.50\" taxrate=\"А\"/>\
+         <good code=\"0007\" name=\"Сир\" quantity=\"0,5\" price=\"80\" sum=\"35.00\" taxrate=\"b\" uktzed=\"0406\" barcode=\"4820000000017\" excisestamp=\"\"/>\
+         <good code=\"9\" name=\"Вода\" quantity=\"2\" price=\"10.00\" sum=\"21\" taxrate=\"8\" excisestamp=\"ABCD123456\"/>\
+         <payments><payment id=\"1\" sum=\"68.50\" smb=\"100\"/><payment id=\"2\" sum=\"0\"/></payments>",
+    );
+
+    let (command, notes) = single_post(receipt(&mut session, &xml));
+
+    assert_eq!(
+        command,
+        json!({
+            "schema_version": "1.0",
+            "fiscal_number": TEST_FN,
+            "command_type": "SELL",
+            "idempotency_key": "wcmirror:2026-12-07T10:30:15.1230000+02:00:4242:7",
+            "cashier_id": CASHIER,
+            "department": null,
+            "return_check_number": null,
+            "payload": {
+                "direction": "SALE",
+                "goods": [
+                    {"name": "Хліб", "uktzed": null, "quantity_milli": 1000, "price_kopecks": 1250,
+                     "tax_group_1": 1, "tax_group_2": 0, "article_code": 42, "discount": null,
+                     "excise_stamps": [], "barcode": null},
+                    {"name": "Сир", "uktzed": "0406", "quantity_milli": 500, "price_kopecks": 8000,
+                     "tax_group_1": 2, "tax_group_2": 0, "article_code": 7,
+                     "discount": {"direction": "DISCOUNT", "name": "Знижка", "amount_kopecks": 500},
+                     "excise_stamps": [], "barcode": "4820000000017"},
+                    {"name": "Вода", "uktzed": null, "quantity_milli": 2000, "price_kopecks": 1000,
+                     "tax_group_1": 8, "tax_group_2": 0, "article_code": 9,
+                     "discount": {"direction": "MARKUP", "name": "Надбавка", "amount_kopecks": 100},
+                     "excise_stamps": ["ABCD123456"], "barcode": null},
+                ],
+                "payments": [{"type": "CASH", "amount_kopecks": 6850}],
+                "totals": {"sale_kopecks": 6850, "return_kopecks": 0},
+            },
+        })
+    );
+    assert!(notes.is_empty());
+}
+
+#[test]
+fn a_return_becomes_return_and_says_its_reference_was_left_out() {
+    let mut session = opened();
+    let xml = format!(
+        "<check fn=\"{PROD_FN}\" operationtype=\"1\" idcancel=\"123456789\">{BREAD}{CASH_12_50}</check>"
+    );
+
+    let (command, notes) = single_post(receipt(&mut session, &xml));
+
+    assert_eq!(command["command_type"], "RETURN");
+    assert_eq!(command["return_check_number"], Value::Null);
+    assert_eq!(command["payload"]["direction"], "RETURN");
+    assert_eq!(
+        command["payload"]["totals"],
+        json!({"sale_kopecks": 0, "return_kopecks": 1250})
+    );
+    assert_eq!(
+        command["payload"]["payments"],
+        json!([{"type": "CASH", "amount_kopecks": 1250}])
+    );
+    assert_eq!(
+        notes,
+        ["the return's reference to the original receipt (idcancel) is not sent"]
+    );
+
+    // A return without a reference has nothing to note.
+    let xml = format!("<check fn=\"{PROD_FN}\" operationtype=\"1\">{BREAD}{CASH_12_50}</check>");
+    assert!(single_post(receipt(&mut session, &xml)).1.is_empty());
+}
+
+#[test]
+fn names_are_matched_in_any_case_and_a_closing_tag_in_another_case_is_tolerated() {
+    let mut session = opened();
+    let xml = format!(
+        "<Check FN=\"{PROD_FN}\" OperationType=\"0\">\
+         <Good CODE=\"42\" Name=\"Хліб\" Quantity=\"1\" PRICE=\"12.50\" Sum=\"12.50\" TaxRate=\"а\"/>\
+         <Payments><Payment ID=\"1\" SUM=\"12.50\"/></PAYMENTS></CHECK>"
+    );
+
+    let (command, _) = single_post(receipt(&mut session, &xml));
+
+    assert_eq!(command["command_type"], "SELL");
+    assert_eq!(command["payload"]["goods"][0]["tax_group_1"], 1);
+    assert_eq!(command["payload"]["payments"][0]["amount_kopecks"], 1250);
+}
+
+#[test]
+fn the_default_quantity_is_one() {
+    let mut session = opened();
+    let xml = check(&format!(
+        "<good code=\"42\" name=\"Хліб\" price=\"12.50\" sum=\"12.50\" taxrate=\"А\"/>{CASH_12_50}"
+    ));
+
+    let (command, _) = single_post(receipt(&mut session, &xml));
+
+    assert_eq!(command["payload"]["goods"][0]["quantity_milli"], 1000);
+    assert_eq!(command["payload"]["goods"][0]["discount"], Value::Null);
+}
+
+#[test]
+fn tax_letters_cyrillic_latin_and_numbers_map_to_webchecks_group_numbers() {
+    let mut session = opened();
+    let cases = [
+        ("А", 1),
+        ("a", 1),
+        ("1", 1),
+        ("Б", 2),
+        ("B", 2),
+        ("В", 3),
+        ("v", 3),
+        ("W", 3),
+        ("Е", 8),
+        ("ё", 8),
+        ("e", 8),
+        ("Ж", 9),
+        ("j", 9),
+        ("З", 10),
+        ("z", 10),
+        ("К", 11),
+        ("k", 11),
+        ("Л", 12),
+        ("l", 12),
+        (" 12 ", 12),
+    ];
+    for (letter, group) in cases {
+        let xml = check(&format!(
+            "<good code=\"1\" name=\"x\" price=\"1\" sum=\"1\" taxrate=\"{letter}\"/><payments><payment id=\"1\" sum=\"1\"/></payments>"
+        ));
+        let (command, _) = single_post(receipt(&mut session, &xml));
+        assert_eq!(
+            command["payload"]["goods"][0]["tax_group_1"], group,
+            "taxrate {letter:?}"
+        );
+    }
+    for (letter, expected) in [
+        ("ГА", "EXCISE_TAX_GROUP_NOT_MAPPED"),
+        ("gb", "EXCISE_TAX_GROUP_NOT_MAPPED"),
+        ("ДА", "EXCISE_TAX_GROUP_NOT_MAPPED"),
+        ("5", "EXCISE_TAX_GROUP_NOT_MAPPED"),
+        ("ДБ", "TAX_GROUP_UNKNOWN"),
+        ("", "TAX_GROUP_UNKNOWN"),
+        ("Я", "TAX_GROUP_UNKNOWN"),
+        ("0", "TAX_GROUP_UNKNOWN"),
+        ("13", "TAX_GROUP_UNKNOWN"),
+    ] {
+        let xml = check(&format!(
+            "<good code=\"1\" name=\"x\" price=\"1\" sum=\"1\" taxrate=\"{letter}\"/><payments><payment id=\"1\" sum=\"1\"/></payments>"
+        ));
+        assert_eq!(
+            code(&receipt(&mut session, &xml)),
+            expected,
+            "taxrate {letter:?}"
+        );
+    }
+}
+
+#[test]
+fn what_cannot_be_translated_faithfully_is_reported_not_guessed() {
+    let mut session = opened();
+    let pay = "<payments><payment id=\"1\" sum=\"16.39\"/></payments>";
+    let cases: [(&str, String); 12] = [
+        // 0.357 × 45.90 = 16.3863: not whole kopecks.
+        ("LINE_SUM_NOT_WHOLE_KOPECKS", check(&format!("<good code=\"1\" name=\"x\" quantity=\"0.357\" price=\"45.90\" sum=\"16.39\" taxrate=\"А\"/>{pay}"))),
+        ("NON_NUMERIC_ITEM_CODE", check(&format!("<good code=\"НФ-000123\" name=\"x\" price=\"1\" sum=\"1\" taxrate=\"А\"/>{pay}"))),
+        ("NON_NUMERIC_ITEM_CODE", check(&format!("<good name=\"x\" price=\"1\" sum=\"1\" taxrate=\"А\"/>{pay}"))),
+        ("TOO_PRECISE", check(&format!("<good code=\"1\" name=\"x\" price=\"1.005\" sum=\"1\" taxrate=\"А\"/>{pay}"))),
+        ("BAD_NUMBER", check(&format!("<good code=\"1\" name=\"x\" price=\"abc\" sum=\"1\" taxrate=\"А\"/>{pay}"))),
+        ("BAD_NUMBER", check(&format!("<good code=\"1\" name=\"x\" price=\"1\" taxrate=\"А\"/>{pay}"))),
+        ("BAD_LINE", check(&format!("<good code=\"1\" name=\" \" price=\"1\" sum=\"1\" taxrate=\"А\"/>{pay}"))),
+        ("BAD_LINE", check(pay)),
+        ("ADVANCE_LINE_NOT_MAPPED", check(&format!("<good code=\"1\" name=\"x\" price=\"1\" sum=\"1\" taxrate=\"А\" avans=\"0.50\"/>{pay}"))),
+        ("PAYMENT_FORM_NOT_MAPPED", check(&format!("{BREAD}<payments><payment id=\"2\" sum=\"12.50\"/></payments>"))),
+        ("BAD_PAYMENT", check(&format!("{BREAD}<payments><payment id=\"card\" sum=\"12.50\"/></payments>"))),
+        ("XML_NOT_WELL_FORMED", format!("<check fn=\"{PROD_FN}\" operationtype=\"0\">{BREAD}")),
+    ];
+    for (expected, xml) in cases {
+        assert_eq!(code(&receipt(&mut session, &xml)), expected, "{xml}");
+    }
+    for (expected, operation) in [
+        ("SERVICE_RECEIPT_NOT_MAPPED", "8"),
+        ("SERVICE_RECEIPT_NOT_MAPPED", "-8"),
+        ("OPERATION_TYPE_UNKNOWN", "2"),
+        ("OPERATION_TYPE_UNKNOWN", ""),
+    ] {
+        let xml = format!(
+            "<check fn=\"{PROD_FN}\" operationtype=\"{operation}\">{BREAD}{CASH_12_50}</check>"
+        );
+        assert_eq!(
+            code(&receipt(&mut session, &xml)),
+            expected,
+            "operationtype {operation:?}"
+        );
+    }
+    // An advance of zero is not an advance.
+    let xml = check(&format!("<good code=\"1\" name=\"x\" price=\"12.50\" sum=\"12.50\" taxrate=\"А\" avans=\"0\"/>{CASH_12_50}"));
+    assert!(matches!(
+        receipt(&mut session, &xml),
+        Outcome::Mirror { .. }
+    ));
+}
+
+#[test]
+fn a_configured_payment_form_is_sent_as_its_gateway_type() {
+    let mut session = opened();
+    let mut config = config();
+    config.pay_map.insert(2, "CASHLESS_1".to_owned());
+    let xml = check(&format!(
+        "{BREAD}<payments><payment id=\"1\" sum=\"2.50\"/><payment id=\"2\" sum=\"10.00\"/></payments>"
+    ));
+
+    let (command, _) = single_post(translate(
+        &call(7, "FiscalReceipt", &xml),
+        &config,
+        &mut session,
+    ));
+
+    assert_eq!(
+        command["payload"]["payments"],
+        json!([{"type": "CASH", "amount_kopecks": 250}, {"type": "CASHLESS_1", "amount_kopecks": 1000}])
+    );
+}
+
+#[test]
+fn cash_in_and_cash_out_carry_the_amount_in_the_field_the_gateway_reads() {
+    let mut session = opened();
+    let cash = |attrs: &str| {
+        format!("<InputParameters><Parameters FN='{PROD_FN}' {attrs}/></InputParameters>")
+    };
+
+    let (command, _) = single_post(translate(
+        &call(8, "CashInOut", &cash("SumIn='500.00'")),
+        &config(),
+        &mut session,
+    ));
+    assert_eq!(command["command_type"], "SERVICE_IN");
+    assert_eq!(command["cashier_id"], CASHIER);
+    assert_eq!(
+        command["payload"],
+        json!({"direction": "SALE", "totals": {"sale_kopecks": 50000, "return_kopecks": 0}})
+    );
+
+    let (command, _) = single_post(translate(
+        &call(9, "CashInOut", &cash("SumOut='120,50'")),
+        &config(),
+        &mut session,
+    ));
+    assert_eq!(command["command_type"], "SERVICE_OUT");
+    assert_eq!(
+        command["payload"],
+        json!({"direction": "SALE", "totals": {"sale_kopecks": 0, "return_kopecks": 12050}})
+    );
+
+    // WebCheck tests SumIn first.
+    let (command, _) = single_post(translate(
+        &call(10, "CashInOut", &cash("SumIn='1' SumOut='2'")),
+        &config(),
+        &mut session,
+    ));
+    assert_eq!(command["command_type"], "SERVICE_IN");
+
+    assert_eq!(
+        code(&translate(
+            &call(11, "CashInOut", &cash("SumIn='0' SumOut=''")),
+            &config(),
+            &mut session
+        )),
+        "NO_AMOUNT"
+    );
+    assert_eq!(
+        code(&translate(
+            &call(12, "CashInOut", &cash("SumIn='x'")),
+            &config(),
+            &mut session
+        )),
+        "BAD_NUMBER"
+    );
+    assert_eq!(
+        code(&translate(
+            &call(13, "CashInOut", &cash("SumIn='5'")),
+            &config(),
+            &mut Session::default()
+        )),
+        "NO_SHIFT_SEEN"
+    );
+}
+
+#[test]
+fn the_x_report_is_sent_under_the_shifts_cashier() {
+    let mut session = opened();
+    let xml = format!("<InputParameters><Parameters FN='{PROD_FN}'/></InputParameters>");
+
+    let (command, _) = single_post(translate(
+        &call(5, "ReportX", &xml),
+        &config(),
+        &mut session,
+    ));
+
+    assert_eq!(command["command_type"], "X_REPORT");
+    assert_eq!(command["cashier_id"], CASHIER);
+    // The shift stays open.
+    assert!(session.cashier_by_fn.contains_key(PROD_FN));
+    assert_eq!(
+        code(&translate(
+            &call(5, "ReportX", &xml),
+            &config(),
+            &mut Session::default()
+        )),
+        "NO_SHIFT_SEEN"
+    );
+}
+
+#[test]
+fn the_z_report_closes_the_shift_and_takes_the_cash_out_first_when_1c_asks() {
+    let mut session = opened();
+    let xml = format!(
+        "<InputParameters><Parameters FN='{PROD_FN}' OperatorID='{CASHIER}' shiftCashInOut='1'/></InputParameters>"
+    );
+
+    let outcome = translate(&call(20, "ReportZ", &xml), &config(), &mut session);
+
+    let Outcome::Mirror { steps, notes } = outcome else {
+        panic!("{outcome:?}")
+    };
+    assert_eq!(steps.len(), 2);
+    assert_eq!(
+        steps[0],
+        Step::ServiceOutAllCash {
+            fiscal_number: TEST_FN.to_owned(),
+            cashier_id: CASHIER.to_owned(),
+            idempotency_key: "wcmirror:2026-12-07T10:30:15.1230000+02:00:4242:20:cashout"
+                .to_owned(),
+        }
+    );
+    let Step::Post(z) = &steps[1] else {
+        panic!("{:?}", steps[1])
+    };
+    assert_eq!(z["command_type"], "Z_REPORT");
+    assert_eq!(z["cashier_id"], CASHIER);
+    assert_eq!(
+        z["idempotency_key"],
+        "wcmirror:2026-12-07T10:30:15.1230000+02:00:4242:20"
+    );
+    assert!(notes.is_empty());
+
+    // The shift is closed: the next receipt has no shift to go under.
+    assert_eq!(session, Session::default());
+    assert_eq!(
+        code(&receipt(
+            &mut session,
+            &check(&format!("{BREAD}{CASH_12_50}"))
+        )),
+        "NO_SHIFT_SEEN"
+    );
+}
+
+#[test]
+fn a_z_report_without_the_cash_flag_is_one_step_and_names_who_closed() {
+    let mut session = opened();
+    let other = "3987654321";
+    let xml = format!("<InputParameters><Parameters FN='{PROD_FN}' OperatorID='{other}' shiftCashInOut='0'/></InputParameters>");
+
+    let (z, notes) = single_post(translate(
+        &call(21, "ReportZ", &xml),
+        &config(),
+        &mut session,
+    ));
+
+    assert_eq!(z["command_type"], "Z_REPORT");
+    // 1C named another person: the gateway is told who actually closed.
+    assert_eq!(z["cashier_id"], other);
+    assert_eq!(
+        notes,
+        ["the Z report is closed by a different cashier than opened the shift"]
+    );
+
+    // Without an OperatorID the shift's own cashier closes; without a shift nothing is sent.
+    let mut session = opened();
+    let xml = format!("<InputParameters><Parameters FN='{PROD_FN}'/></InputParameters>");
+    let (z, notes) = single_post(translate(
+        &call(22, "ReportZ", &xml),
+        &config(),
+        &mut session,
+    ));
+    assert_eq!(z["cashier_id"], CASHIER);
+    assert!(notes.is_empty());
+    assert_eq!(
+        code(&translate(
+            &call(23, "ReportZ", &xml),
+            &config(),
+            &mut session
+        )),
+        "NO_SHIFT_SEEN"
+    );
+}
+
+#[test]
+fn verbs_without_a_translation_yet_say_so() {
+    let mut session = opened();
+    let xml = format!(
+        "<InputParameters><Parameters FN='{PROD_FN}' sum='100' paymentid='2'/></InputParameters>"
+    );
+    assert_eq!(
+        code(&translate(
+            &call(1, "EPZtoCash", &xml),
+            &config(),
+            &mut session
+        )),
+        "EPZ_NOT_MAPPED"
+    );
+    assert_eq!(
+        code(&translate(
+            &call(2, "OnlineToOffline", &xml),
+            &config(),
+            &mut session
+        )),
+        "MODE_SWITCH_NOT_MIRRORED"
+    );
+    assert_eq!(
+        code(&translate(
+            &call(3, "OfflineToOnline", &xml),
+            &config(),
+            &mut session
+        )),
+        "MODE_SWITCH_NOT_MIRRORED"
+    );
+    // …and a malformed envelope or a missing fiscal number is not mirrored either.
+    assert_eq!(
+        code(&translate(
+            &call(4, "OpenShift", "<Other><Parameters FN='1'/></Other>"),
+            &config(),
+            &mut session
+        )),
+        "UNEXPECTED_ROOT"
+    );
+    assert_eq!(
+        code(&translate(
+            &call(
+                5,
+                "OpenShift",
+                "<InputParameters><Parameters OperatorID='1'/></InputParameters>"
+            ),
+            &config(),
+            &mut session
+        )),
+        "MISSING_FN"
+    );
+    let xml = format!("<InputParameters><Parameters FN='{PROD_FN}'/></InputParameters>");
+    assert_eq!(
+        code(&translate(
+            &call(6, "OpenShift", &xml),
+            &config(),
+            &mut session
+        )),
+        "MISSING_OPERATOR"
+    );
+    let mut no_argument = call(7, "OpenShift", "");
+    no_argument.args.clear();
+    assert_eq!(
+        code(&translate(&no_argument, &config(), &mut session)),
+        "NO_ARGUMENT"
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn a_spool_line_written_by_the_tee_is_read_back() {
+    let line = r#"{"v":1,"ts":"2026-12-07T10:30:15.1230000+02:00","pid":4242,"n":7,"verb":"FiscalReceipt","args":["<check fn=\"4000000001\"/>",null],"ret":"true","error":null,"elapsed_ms":412}"#;
+
+    let call = parse_line(line).unwrap();
+
+    assert_eq!(call.verb, "FiscalReceipt");
+    assert_eq!(
+        call.args,
+        vec![Some("<check fn=\"4000000001\"/>".to_owned()), None]
+    );
+    assert_eq!(call.identity(), "2026-12-07T10:30:15.1230000+02:00:4242:7");
+    assert!(call.accepted());
+
+    let threw = r#"{"v":1,"ts":"t","pid":1,"n":1,"verb":"OpenShift","args":[],"ret":null,"error":"System.Exception: x","elapsed_ms":0}"#;
+    assert!(!parse_line(threw).unwrap().accepted());
+    let refused = r#"{"v":1,"ts":"t","pid":1,"n":1,"verb":"OpenShift","args":[],"ret":"false","error":null,"elapsed_ms":0}"#;
+    assert!(!parse_line(refused).unwrap().accepted());
+}
+
+#[test]
+fn a_newer_spool_format_is_refused_by_name_and_a_torn_line_is_malformed() {
+    let newer = r#"{"v":2,"ts":"t","pid":1,"n":1,"verb":"X","something":"new"}"#;
+    assert_eq!(parse_line(newer), Err(SpoolError::UnknownVersion(2)));
+    assert!(matches!(
+        parse_line(r#"{"v":1,"ts":"t","pid":1,"n":1,"verb":"Fisc"#),
+        Err(SpoolError::Malformed(_))
+    ));
+    assert!(matches!(
+        parse_line("not json"),
+        Err(SpoolError::Malformed(_))
+    ));
+    assert!(matches!(
+        parse_line(r#"{"v":1}"#),
+        Err(SpoolError::Malformed(_))
+    ));
+}
