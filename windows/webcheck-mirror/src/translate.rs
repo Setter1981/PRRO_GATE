@@ -1,0 +1,661 @@
+//! One recorded WebCheck call → what to send to the gateway (or why nothing is sent).
+//!
+//! Grounded in the decompiled WebCheck 6.0.8 (`docs/webcheck_reverse_v2/WebCheck/`,
+//! `ClassFiscal.cs` for the verbs, `StringXML.cs` for the `<check>` grammar) and in the
+//! gateway's ingress contract (`rust/prro/src/runtime/ingress/dto.rs`, `convert.rs`).
+//!
+//! The rule for everything this module cannot translate FAITHFULLY: it does not guess. The call
+//! is reported as not mirrored, with a code, so a day's summary shows how much of the real
+//! traffic the gateway's ingress cannot express yet — that count is a result of the parallel
+//! run, not a failure of it.
+
+use std::collections::BTreeMap;
+
+use serde_json::{json, Value};
+
+use crate::decimal::{self, DecimalError};
+use crate::spool::SpoolCall;
+
+/// The gateway's wire schema version (`dto.rs`, `SCHEMA_VERSION`).
+pub const SCHEMA_VERSION: &str = "1.0";
+
+/// What the operator configures.
+#[derive(Debug, Clone, Default)]
+pub struct Config {
+    /// Fiscal number seen in the spool (the production register) → the TEST fiscal number the
+    /// gateway serves. A call for a number that is not listed is never mirrored.
+    pub fn_map: BTreeMap<String, String>,
+    /// WebCheck payment-form id → gateway payment type (`CASH`, `CASHLESS_1`…). WebCheck's form
+    /// 1 is cash by construction (`Directorys.cs`, `PayISCASH`); every other id is a row of the
+    /// register's own `PayForms` table and must be listed here.
+    pub pay_map: BTreeMap<u32, String>,
+}
+
+impl Config {
+    /// The configuration with WebCheck's one built-in fact: payment form 1 is cash.
+    pub fn new() -> Self {
+        let mut pay_map = BTreeMap::new();
+        pay_map.insert(1, "CASH".to_owned());
+        Self {
+            fn_map: BTreeMap::new(),
+            pay_map,
+        }
+    }
+}
+
+/// What the mirror remembers between calls: who opened the shift on each register.
+///
+/// WebCheck's receipts carry no cashier — the cashier is whoever `OpenShift` named, until the
+/// Z report (`OpenShift` reads `OperatorID`, the cashier's tax number; ClassFiscal.cs:341).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Session {
+    /// Production fiscal number → `OperatorID` of the open shift.
+    pub cashier_by_fn: BTreeMap<String, String>,
+}
+
+/// One thing to do against the gateway.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Step {
+    /// POST this command to `/v1/ingress/webcheck`.
+    Post(Value),
+    /// Take ALL cash out of the drawer: read the gateway's cash on hand, then POST a
+    /// `SERVICE_OUT` for that amount (nothing if it is zero). WebCheck does this before a Z
+    /// report when 1C passes `shiftCashInOut="1"` (ClassFiscal.cs:601).
+    ServiceOutAllCash {
+        fiscal_number: String,
+        cashier_id: String,
+        idempotency_key: String,
+    },
+}
+
+/// The verdict on one recorded call.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Outcome {
+    /// Not a fiscal call (status reads, settings, dialogs). Nothing to mirror.
+    Ignored,
+    /// A fiscal call that is not sent to the gateway, and why.
+    NotMirrored { code: &'static str, detail: String },
+    /// Send these, in order. `notes` say what was knowingly left out.
+    Mirror {
+        steps: Vec<Step>,
+        notes: Vec<String>,
+    },
+}
+
+/// The WebCheck methods that create fiscal documents or switch the register's mode.
+const FISCAL_VERBS: [&str; 8] = [
+    "OpenShift",
+    "FiscalReceipt",
+    "ReportZ",
+    "ReportX",
+    "CashInOut",
+    "EPZtoCash",
+    "OnlineToOffline",
+    "OfflineToOnline",
+];
+
+fn not_mirrored(code: &'static str, detail: impl Into<String>) -> Outcome {
+    Outcome::NotMirrored {
+        code,
+        detail: detail.into(),
+    }
+}
+
+/// The verb under which the tee records a method call made through WebCheck's
+/// equipment-driver add-in (`AddIn.vk_WebCheck`).
+pub const ADD_IN_CALL: &str = "AddIn.Call";
+
+/// A call made through the add-in, restated as the `ClassFiscal` call the add-in made of it.
+///
+/// The add-in converts 1C's driver-style parameters into WebCheck's own XML, calls
+/// `ClassFiscal`, and writes that XML back into the parameters (vk_WebCheck.cs, `CallAsFunc`):
+/// method 5 `OpenShift`, 6 `CloseShift` (→ `ReportZ`) and 7 `CashInOutcome` (→ `CashInOut`)
+/// into parameter 1; 14 `ProcessCheck` (→ `FiscalReceipt`, or `EPZtoCash` for a cash advance)
+/// into parameter 2; 18 `PrintXReport` (→ `ReportX`) takes the fiscal number in parameter 0.
+/// The method numbers are those of WebCheck 6.0.8 (`vk_WebCheck.Methods`).
+///
+/// `None` for every other add-in method (settings, status, descriptions) and for anything that
+/// is not an add-in call.
+pub fn add_in_equivalent(call: &SpoolCall) -> Option<SpoolCall> {
+    if call.verb != ADD_IN_CALL {
+        return None;
+    }
+    let method: u32 = call.args.first()?.as_deref()?.trim().parse().ok()?;
+    let after = |index: usize| -> Option<String> { call.out.as_ref()?.get(index)?.clone() };
+    let (verb, xml) = match method {
+        5 => ("OpenShift", after(1)),
+        6 => ("ReportZ", after(1)),
+        7 => ("CashInOut", after(1)),
+        14 => {
+            let xml = after(2);
+            let cash_advance = xml.as_deref().is_some_and(is_cash_advance);
+            (
+                if cash_advance {
+                    "EPZtoCash"
+                } else {
+                    "FiscalReceipt"
+                },
+                xml,
+            )
+        }
+        18 => (
+            "ReportX",
+            after(0).map(|fiscal_number| {
+                format!(
+                    "<InputParameters><Parameters fn='{}'/></InputParameters>",
+                    fiscal_number.trim().replace(['\'', '<', '&'], "")
+                )
+            }),
+        ),
+        _ => return None,
+    };
+    Some(SpoolCall {
+        verb: verb.to_owned(),
+        args: xml.map(Some).into_iter().collect(),
+        ..call.clone()
+    })
+}
+
+/// `ProcessCheck` hands a cash advance to `EPZtoCash` when the converted XML's `pc` attribute
+/// reads "ВИДАЧА КОШТІВ" (vk_WebCheck.cs, method 14).
+fn is_cash_advance(xml: &str) -> bool {
+    let cleaned = clean_xml(xml);
+    let Ok(doc) = roxmltree::Document::parse(&cleaned) else {
+        return false;
+    };
+    doc.root_element()
+        .children()
+        .filter(|n| n.is_element() && n.tag_name().name().eq_ignore_ascii_case("parameters"))
+        .filter_map(|n| attr(n, "pc"))
+        .any(|pc| pc.trim().to_uppercase() == "ВИДАЧА КОШТІВ")
+}
+
+/// Translate one recorded call. `session` is updated by shift opens and Z reports.
+pub fn translate(call: &SpoolCall, config: &Config, session: &mut Session) -> Outcome {
+    if call.verb == ADD_IN_CALL {
+        return match add_in_equivalent(call) {
+            Some(equivalent) => translate(&equivalent, config, session),
+            None => Outcome::Ignored,
+        };
+    }
+    if !FISCAL_VERBS.contains(&call.verb.as_str()) {
+        return Outcome::Ignored;
+    }
+    if !call.accepted() {
+        // WebCheck refused (or threw): no document was made on the production side, so
+        // there is nothing to make on ours.
+        let why = call
+            .error
+            .clone()
+            .unwrap_or_else(|| format!("returned {}", call.ret.as_deref().unwrap_or("nothing")));
+        return not_mirrored("WEBCHECK_REFUSED", why);
+    }
+    let Some(xml) = call.args.first().and_then(|a| a.as_deref()) else {
+        return not_mirrored("NO_ARGUMENT", "the call has no XML argument");
+    };
+    let cleaned = clean_xml(xml);
+    let doc = match roxmltree::Document::parse(&cleaned) {
+        Ok(doc) => doc,
+        Err(e) => return not_mirrored("XML_NOT_WELL_FORMED", e.to_string()),
+    };
+
+    let is_receipt = call.verb == "FiscalReceipt";
+    let top = if is_receipt {
+        let root = doc.root_element();
+        if !root.tag_name().name().eq_ignore_ascii_case("check") {
+            return not_mirrored("UNEXPECTED_ROOT", root.tag_name().name().to_owned());
+        }
+        root
+    } else {
+        // `<InputParameters><Parameters attr="…"/></InputParameters>` — names in any case.
+        let found = doc
+            .root_element()
+            .children()
+            .find(|n| n.is_element() && n.tag_name().name().eq_ignore_ascii_case("parameters"));
+        match found {
+            Some(node)
+                if doc
+                    .root_element()
+                    .tag_name()
+                    .name()
+                    .eq_ignore_ascii_case("inputparameters") =>
+            {
+                node
+            }
+            _ => return not_mirrored("UNEXPECTED_ROOT", "no InputParameters/Parameters"),
+        }
+    };
+
+    let Some(production_fn) = attr(top, "fn").map(str::trim).filter(|v| !v.is_empty()) else {
+        return not_mirrored("MISSING_FN", "the call names no fiscal number");
+    };
+    let Some(test_fn) = config.fn_map.get(production_fn) else {
+        return not_mirrored("FN_NOT_MAPPED", production_fn.to_owned());
+    };
+    let key = format!("wcmirror:{}", call.identity());
+
+    match call.verb.as_str() {
+        "OpenShift" => {
+            let Some(operator) = attr(top, "operatorid")
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+            else {
+                return not_mirrored("MISSING_OPERATOR", "OpenShift names no OperatorID");
+            };
+            session
+                .cashier_by_fn
+                .insert(production_fn.to_owned(), operator.to_owned());
+            mirror(
+                vec![Step::Post(envelope(
+                    test_fn,
+                    "SHIFT_OPEN",
+                    &key,
+                    operator,
+                    &empty_payload(),
+                ))],
+                Vec::new(),
+            )
+        }
+        "ReportX" => match session.cashier_by_fn.get(production_fn) {
+            None => no_shift_seen(production_fn),
+            Some(cashier) => mirror(
+                vec![Step::Post(envelope(
+                    test_fn,
+                    "X_REPORT",
+                    &key,
+                    cashier,
+                    &empty_payload(),
+                ))],
+                Vec::new(),
+            ),
+        },
+        "ReportZ" => {
+            let Some(opener) = session.cashier_by_fn.get(production_fn).cloned() else {
+                return no_shift_seen(production_fn);
+            };
+            // 1C names who is closing; WebCheck checks the attribute is there and then signs
+            // with the shift's own operator (ClassFiscal.cs:563). The gateway is told the
+            // person 1C named, so "somebody else closed the shift" reaches it as it happened.
+            let closer = attr(top, "operatorid")
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map_or(opener.clone(), str::to_owned);
+            let mut steps = Vec::new();
+            let mut notes = Vec::new();
+            if attr(top, "shiftcashinout").map(str::trim) == Some("1") {
+                steps.push(Step::ServiceOutAllCash {
+                    fiscal_number: test_fn.clone(),
+                    cashier_id: closer.clone(),
+                    idempotency_key: format!("{key}:cashout"),
+                });
+            }
+            if closer != opener {
+                notes.push(
+                    "the Z report is closed by a different cashier than opened the shift"
+                        .to_owned(),
+                );
+            }
+            steps.push(Step::Post(envelope(
+                test_fn,
+                "Z_REPORT",
+                &key,
+                &closer,
+                &empty_payload(),
+            )));
+            session.cashier_by_fn.remove(production_fn);
+            mirror(steps, notes)
+        }
+        "CashInOut" => {
+            let Some(cashier) = session.cashier_by_fn.get(production_fn) else {
+                return no_shift_seen(production_fn);
+            };
+            // The direction is which attribute is positive, `sumin` first
+            // (StringXML.cs, DealCheck).
+            let amount = |name: &str| match attr(top, name).map(str::trim) {
+                None | Some("") => Ok(0),
+                Some(text) => decimal::kopecks(text),
+            };
+            let (sum_in, sum_out) = match (amount("sumin"), amount("sumout")) {
+                (Ok(i), Ok(o)) => (i, o),
+                (Err(e), _) | (_, Err(e)) => return bad_number("CashInOut amount", &e),
+            };
+            let (command, totals) = if sum_in > 0 {
+                (
+                    "SERVICE_IN",
+                    json!({"sale_kopecks": sum_in, "return_kopecks": 0}),
+                )
+            } else if sum_out > 0 {
+                (
+                    "SERVICE_OUT",
+                    json!({"sale_kopecks": 0, "return_kopecks": sum_out}),
+                )
+            } else {
+                return not_mirrored("NO_AMOUNT", "neither SumIn nor SumOut is positive");
+            };
+            let payload = json!({"direction": "SALE", "totals": totals});
+            mirror(
+                vec![Step::Post(envelope(
+                    test_fn, command, &key, cashier, &payload,
+                ))],
+                Vec::new(),
+            )
+        }
+        "FiscalReceipt" => match session.cashier_by_fn.get(production_fn) {
+            None => no_shift_seen(production_fn),
+            Some(cashier) => receipt(top, test_fn, &key, cashier, config),
+        },
+        "EPZtoCash" => not_mirrored(
+            "EPZ_NOT_MAPPED",
+            "cash advance from a card (EPZtoCash) is not translated yet",
+        ),
+        _ => not_mirrored(
+            "MODE_SWITCH_NOT_MIRRORED",
+            "the gateway decides online/offline by itself",
+        ),
+    }
+}
+
+fn mirror(steps: Vec<Step>, notes: Vec<String>) -> Outcome {
+    Outcome::Mirror { steps, notes }
+}
+
+fn no_shift_seen(production_fn: &str) -> Outcome {
+    not_mirrored(
+        "NO_SHIFT_SEEN",
+        format!("no OpenShift for {production_fn} was seen in the spool before this call"),
+    )
+}
+
+fn bad_number(what: &str, error: &DecimalError) -> Outcome {
+    let code = match error {
+        DecimalError::TooPrecise => "TOO_PRECISE",
+        _ => "BAD_NUMBER",
+    };
+    not_mirrored(code, format!("{what}: {error:?}"))
+}
+
+fn empty_payload() -> Value {
+    json!({"direction": "SALE", "totals": {"sale_kopecks": 0, "return_kopecks": 0}})
+}
+
+/// The gateway's `CanonicalCommand` (`dto.rs`). Every optional field is sent explicitly.
+fn envelope(
+    fiscal_number: &str,
+    command: &str,
+    key: &str,
+    cashier: &str,
+    payload: &Value,
+) -> Value {
+    json!({
+        "schema_version": SCHEMA_VERSION,
+        "fiscal_number": fiscal_number,
+        "command_type": command,
+        "idempotency_key": key,
+        "cashier_id": cashier,
+        "department": null,
+        "return_check_number": null,
+        "payload": payload,
+    })
+}
+
+/// `<check>` → `SELL` / `RETURN`.
+fn receipt(
+    check: roxmltree::Node<'_, '_>,
+    test_fn: &str,
+    key: &str,
+    cashier: &str,
+    config: &Config,
+) -> Outcome {
+    let mut notes = Vec::new();
+
+    // StringXML.cs (Receipt): 0 = sale, 1 = return, ±8 = service receipt, else refused.
+    let operation = attr(check, "operationtype").map_or("", str::trim);
+    let is_return = match operation {
+        "0" => false,
+        "1" => true,
+        "8" | "-8" | "+8" => {
+            return not_mirrored(
+                "SERVICE_RECEIPT_NOT_MAPPED",
+                format!("operationtype {operation} (service receipt) is not translated yet"),
+            )
+        }
+        other => return not_mirrored("OPERATION_TYPE_UNKNOWN", other.to_owned()),
+    };
+    if is_return && attr(check, "idcancel").is_some_and(|v| !v.trim().is_empty()) {
+        // The gateway refuses a `return_check_number` (`convert.rs`,
+        // RETURN_CHECK_NUMBER_NOT_SUPPORTED): the return is sent without its reference.
+        notes.push(
+            "the return's reference to the original receipt (idcancel) is not sent".to_owned(),
+        );
+    }
+
+    let mut goods = Vec::new();
+    let mut goods_total: u64 = 0;
+    for good in elements(check, "good") {
+        let name = attr(good, "name").map_or("", str::trim);
+        if name.is_empty() {
+            return not_mirrored("BAD_LINE", "a line has no name");
+        }
+        if attr(good, "avans")
+            .is_some_and(|v| !matches!(decimal::kopecks(v), Ok(0) | Err(DecimalError::Empty)))
+        {
+            return not_mirrored(
+                "ADVANCE_LINE_NOT_MAPPED",
+                "a line carries an advance (avans)",
+            );
+        }
+        let number = |attribute: &str, default: Option<&str>, milli: bool| {
+            let text = attr(good, attribute)
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .or(default);
+            match text {
+                None => Err(DecimalError::Empty),
+                Some(t) if milli => decimal::milli(t),
+                Some(t) => decimal::kopecks(t),
+            }
+        };
+        // `quantity` defaults to 1 (StringXML.cs, Dereban); `price` and `sum` are required.
+        let (quantity_milli, price_kopecks, sum_kopecks) = match (
+            number("quantity", Some("1"), true),
+            number("price", None, false),
+            number("sum", None, false),
+        ) {
+            (Ok(q), Ok(p), Ok(s)) => (q, p, s),
+            (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => {
+                return bad_number("quantity / price / sum of a line", &e)
+            }
+        };
+
+        // The gateway takes whole kopecks per line and refuses anything else
+        // (`convert.rs`, SUM_NOT_DIVISIBLE). WebCheck rounds; the rounded figure is its
+        // `sum`. A discount cannot be derived exactly from a product that is not whole.
+        let product = u128::from(quantity_milli) * u128::from(price_kopecks);
+        if product % 1000 != 0 {
+            return not_mirrored(
+                "LINE_SUM_NOT_WHOLE_KOPECKS",
+                "quantity × price of a line is not a whole number of kopecks",
+            );
+        }
+        let Ok(full_price) = u64::try_from(product / 1000) else {
+            return not_mirrored("BAD_NUMBER", "quantity × price of a line overflows");
+        };
+        // WebCheck has no discount attribute: the discount IS the difference between
+        // quantity × price and `sum` (StringXML.cs, Discount) — smaller sum = discount,
+        // larger = markup.
+        let discount = match full_price.cmp(&sum_kopecks) {
+            std::cmp::Ordering::Equal => Value::Null,
+            std::cmp::Ordering::Greater => json!({
+                "direction": "DISCOUNT", "name": "Знижка", "amount_kopecks": full_price - sum_kopecks,
+            }),
+            std::cmp::Ordering::Less => json!({
+                "direction": "MARKUP", "name": "Надбавка", "amount_kopecks": sum_kopecks - full_price,
+            }),
+        };
+
+        // The gateway's item code is a number and has no fallback (MISSING_ITEM_CODE).
+        let code = attr(good, "code").map_or("", str::trim);
+        let Ok(article_code) = code.parse::<u64>() else {
+            return not_mirrored("NON_NUMERIC_ITEM_CODE", "a line's code is not a number");
+        };
+
+        let tax_group = match tax_group(attr(good, "taxrate").unwrap_or("")) {
+            Ok(group) => group,
+            Err(code) => return not_mirrored(code, "a line's taxrate".to_owned()),
+        };
+
+        let optional = |attribute: &str| {
+            attr(good, attribute)
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map_or(Value::Null, |v| Value::String(v.to_owned()))
+        };
+        let stamps: Vec<Value> = attr(good, "excisestamp")
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(|v| Value::String(v.to_owned()))
+            .into_iter()
+            .collect();
+
+        goods.push(json!({
+            "name": name,
+            "uktzed": optional("uktzed"),
+            "quantity_milli": quantity_milli,
+            "price_kopecks": price_kopecks,
+            "tax_group_1": tax_group,
+            "tax_group_2": 0,
+            "article_code": article_code,
+            "discount": discount,
+            "excise_stamps": stamps,
+            "barcode": optional("barcode"),
+        }));
+        let Some(total) = goods_total.checked_add(sum_kopecks) else {
+            return not_mirrored("BAD_NUMBER", "the receipt total overflows");
+        };
+        goods_total = total;
+    }
+    if goods.is_empty() {
+        return not_mirrored("BAD_LINE", "the receipt has no lines");
+    }
+
+    let mut payments = Vec::new();
+    for payment in elements(check, "payment") {
+        let Ok(id) = attr(payment, "id").map_or("", str::trim).parse::<u32>() else {
+            return not_mirrored("BAD_PAYMENT", "a payment's id is not a number");
+        };
+        let amount = match decimal::kopecks(attr(payment, "sum").unwrap_or("")) {
+            Ok(amount) => amount,
+            Err(e) => return bad_number("a payment's sum", &e),
+        };
+        if amount == 0 {
+            // 1C lists every payment form and leaves the unused ones at zero.
+            continue;
+        }
+        let Some(kind) = config.pay_map.get(&id) else {
+            return not_mirrored("PAYMENT_FORM_NOT_MAPPED", format!("payment form {id}"));
+        };
+        payments.push(json!({"type": kind, "amount_kopecks": amount}));
+    }
+
+    let (command, direction, totals) = if is_return {
+        (
+            "RETURN",
+            "RETURN",
+            json!({"sale_kopecks": 0, "return_kopecks": goods_total}),
+        )
+    } else {
+        (
+            "SELL",
+            "SALE",
+            json!({"sale_kopecks": goods_total, "return_kopecks": 0}),
+        )
+    };
+    let payload = json!({
+        "direction": direction,
+        "goods": goods,
+        "payments": payments,
+        "totals": totals,
+    });
+    mirror(
+        vec![Step::Post(envelope(
+            test_fn, command, key, cashier, &payload,
+        ))],
+        notes,
+    )
+}
+
+/// WebCheck's tax letter or number → its tax-group number (`Directorys.cs`, `ABCtoNUM`):
+/// А=1 Б=2 В=3 ГА=4 ГБ=5 ДА=6 Е=8 Ж=9 З=10 К=11 Л=12, with Latin aliases. ДБ (7) is absent on
+/// purpose: WebCheck itself refuses it (errCode 76), so here it is simply unknown.
+///
+/// The number is what the gateway receives as `tax_group_1`; the register's tax table on the
+/// gateway side (`admin` tax mapping) decides what rate it means there.
+fn tax_group(text: &str) -> Result<u8, &'static str> {
+    let text = text.trim().to_lowercase();
+    let number = if let Ok(number) = text.parse::<u8>() {
+        number
+    } else {
+        match text.as_str() {
+            "а" | "a" => 1,
+            "б" | "b" => 2,
+            "в" | "v" | "w" => 3,
+            "га" | "ga" => 4,
+            "гб" | "gb" => 5,
+            "да" | "da" => 6,
+            "е" | "ё" | "e" => 8,
+            "ж" | "j" => 9,
+            "з" | "z" => 10,
+            "к" | "k" => 11,
+            "л" | "l" => 12,
+            _ => 0,
+        }
+    };
+    match number {
+        // ГА / ГБ / ДА combine VAT with excise; how the gateway wants them (`dual_tax_mode`)
+        // is not settled, so they are not sent as if they were plain groups.
+        4..=6 => Err("EXCISE_TAX_GROUP_NOT_MAPPED"),
+        1..=3 | 8..=12 => Ok(number),
+        _ => Err("TAX_GROUP_UNKNOWN"),
+    }
+}
+
+/// An attribute by name, ignoring case (WebCheck lower-cases names before reading them).
+fn attr<'a>(node: roxmltree::Node<'a, '_>, name: &str) -> Option<&'a str> {
+    node.attributes()
+        .find(|a| a.name().eq_ignore_ascii_case(name))
+        .map(|a| a.value())
+}
+
+/// Every element with this name under `node`, at any depth, ignoring case
+/// (WebCheck uses `GetElementsByTagName` after lower-casing the tags).
+fn elements<'a, 'input>(
+    node: roxmltree::Node<'a, 'input>,
+    name: &'static str,
+) -> impl Iterator<Item = roxmltree::Node<'a, 'input>> {
+    node.descendants()
+        .filter(move |n| n.is_element() && n.tag_name().name().eq_ignore_ascii_case(name))
+}
+
+/// The two pre-parse repairs WebCheck itself makes that a strict XML parser needs:
+/// its two non-standard entities (`All.cs`, `ReplacingAMP`), and tag names that differ only in
+/// case between the opening and the closing tag (`StringXML.cs`, `TegXml` lower-cases tags).
+fn clean_xml(xml: &str) -> String {
+    let xml = xml.trim().replace("&period;", ".").replace("&frasl;", "⁄");
+    let mut out = String::with_capacity(xml.len());
+    let mut rest = xml.as_str();
+    while let Some(at) = rest.find('<') {
+        out.push_str(&rest[..=at]);
+        rest = &rest[at + 1..];
+        if let Some(stripped) = rest.strip_prefix('/') {
+            out.push('/');
+            rest = stripped;
+        }
+        let end = rest
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .unwrap_or(rest.len());
+        out.push_str(&rest[..end].to_ascii_lowercase());
+        rest = &rest[end..];
+    }
+    out.push_str(rest);
+    out
+}

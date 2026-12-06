@@ -1,0 +1,8 @@
+//! Parallel-run rig, gateway side: replays the calls a POS made to WebCheck — recorded by the
+//! tee (`windows/webcheck-tee`) — against the local PRRO gateway on a TEST fiscal number.
+//!
+//! This crate is a client of the gateway's public HTTP ingress and nothing else.
+
+pub mod decimal;
+pub mod spool;
+pub mod translate;

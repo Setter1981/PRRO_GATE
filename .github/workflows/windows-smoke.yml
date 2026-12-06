@@ -1,0 +1,55 @@
+name: windows-smoke
+
+# Does the gateway binary actually RUN on Windows? Builds prro.exe on a Windows runner and
+# drives it through scripts/windows/gateway-smoke.ps1: --help, version, migrate, doctor,
+# admin add-fn, serve + GET /v1/status. Loopback only; no DPS, no key, no fiscal document.
+#
+# Why it exists: the register PCs are Windows (WebCheck lives there, and the gateway runs
+# beside it), yet nothing executed the binary on Windows — the nightly cross-target workflow
+# only compiles it and runs unit/integration tests, and has been red and then disabled for
+# inactivity since October 2026. The first real Windows build (2026-12-06) died on
+# `prro.exe --help` with a main-thread stack overflow (fixed in rust/prro/build.rs).
+#
+# NOT a required check: path-filtered, so a docs-only PR never waits for it.
+on:
+  push:
+    branches: [main]
+    paths:
+      - "rust/**"
+      - "scripts/windows/**"
+      - ".github/workflows/windows-smoke.yml"
+  pull_request:
+    paths:
+      - "rust/**"
+      - "scripts/windows/**"
+      - ".github/workflows/windows-smoke.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-smoke-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  RUST_BACKTRACE: 1
+  CARGO_TERM_COLOR: always
+  SQLX_OFFLINE: "true"
+
+jobs:
+  smoke:
+    name: gateway runs on windows (smoke)
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable
+      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+        with:
+          workspaces: rust
+      - name: Build prro.exe
+        working-directory: rust
+        run: cargo build -p prro --bin prro --locked
+      - name: First-run smoke
+        shell: pwsh
+        run: ./scripts/windows/gateway-smoke.ps1 -Exe rust/target/debug/prro.exe -ExampleConfig rust/prro/etc/prro.example.toml

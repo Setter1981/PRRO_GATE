@@ -17,5 +17,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .build_server(true)
         .compile_protos(&["proto/fiscal_server.proto"], &["proto"])?;
 
+    main_thread_stack_on_windows();
+
     Ok(())
+}
+
+/// Give the binaries' main thread on Windows the 8 MiB it has on Linux.
+///
+/// `main` is `#[tokio::main]`, so the whole top-level future — every subcommand's state
+/// machine — is polled on the main thread. Linux gives that thread 8 MiB by default; the
+/// Windows linker's default is 1 MiB, and a debug `prro.exe` overflowed it before printing
+/// `--help` (first Windows build, 2026-12-06). The reserve is address space, not committed
+/// memory.
+fn main_thread_stack_on_windows() {
+    const STACK_BYTES: u32 = 8 * 1024 * 1024;
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
+        return;
+    }
+    match std::env::var("CARGO_CFG_TARGET_ENV").as_deref() {
+        Ok("msvc") => println!("cargo:rustc-link-arg-bins=/STACK:{STACK_BYTES}"),
+        _ => println!("cargo:rustc-link-arg-bins=-Wl,--stack,{STACK_BYTES}"),
+    }
 }
