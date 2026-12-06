@@ -29,9 +29,21 @@ pub struct Config {
     /// 1 is cash by construction (`Directorys.cs`, `PayISCASH`); every other id is a row of the
     /// register's own `PayForms` table and must be listed here.
     pub pay_map: BTreeMap<u32, String>,
+    /// Cashier (tax number) named in the spool → cashier registered on the gateway. Optional:
+    /// a cashier that is not listed is sent as it is. For a rehearsal where the gateway holds
+    /// another cashier's key than the one 1C works under.
+    pub cashier_map: BTreeMap<String, String>,
 }
 
 impl Config {
+    /// The cashier the gateway is told, for a cashier named in the spool.
+    fn cashier(&self, in_spool: &str) -> String {
+        self.cashier_map
+            .get(in_spool)
+            .cloned()
+            .unwrap_or_else(|| in_spool.to_owned())
+    }
+
     /// The configuration with WebCheck's one built-in fact: payment form 1 is cash.
     pub fn new() -> Self {
         let mut pay_map = BTreeMap::new();
@@ -39,6 +51,7 @@ impl Config {
         Self {
             fn_map: BTreeMap::new(),
             pay_map,
+            cashier_map: BTreeMap::new(),
         }
     }
 }
@@ -242,15 +255,16 @@ pub fn translate(call: &SpoolCall, config: &Config, session: &mut Session) -> Ou
             else {
                 return not_mirrored("MISSING_OPERATOR", "OpenShift names no OperatorID");
             };
+            let operator = config.cashier(operator);
             session
                 .cashier_by_fn
-                .insert(production_fn.to_owned(), operator.to_owned());
+                .insert(production_fn.to_owned(), operator.clone());
             mirror(
                 vec![Step::Post(envelope(
                     test_fn,
                     "SHIFT_OPEN",
                     &key,
-                    operator,
+                    &operator,
                     &empty_payload(),
                 ))],
                 Vec::new(),
@@ -276,10 +290,11 @@ pub fn translate(call: &SpoolCall, config: &Config, session: &mut Session) -> Ou
             // 1C names who is closing; WebCheck checks the attribute is there and then signs
             // with the shift's own operator (ClassFiscal.cs:563). The gateway is told the
             // person 1C named, so "somebody else closed the shift" reaches it as it happened.
+            // (The session already holds the MAPPED cashier; the one named here is mapped too.)
             let closer = attr(top, "operatorid")
                 .map(str::trim)
                 .filter(|v| !v.is_empty())
-                .map_or(opener.clone(), str::to_owned);
+                .map_or(opener.clone(), |named| config.cashier(named));
             let mut steps = Vec::new();
             let mut notes = Vec::new();
             if attr(top, "shiftcashinout").map(str::trim) == Some("1") {

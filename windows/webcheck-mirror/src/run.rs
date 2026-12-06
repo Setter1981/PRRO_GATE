@@ -1,0 +1,412 @@
+//! Sending: each recorded WebCheck call that translates into gateway commands is POSTed to the
+//! gateway, and what the gateway answered is written to a journal next to what WebCheck did.
+//!
+//! The rules that make this safe to stop, restart and repeat:
+//!
+//! * **Order is kept.** Calls are sent in the order they were recorded; a call the gateway
+//!   could not be reached for stops the run — the next call is never sent ahead of it (a
+//!   receipt must not overtake its shift open).
+//! * **A call is sent under a key derived from the recording** (`wcmirror:<ts>:<pid>:<n>`), so
+//!   sending the same spool line again makes the gateway replay its own answer instead of
+//!   issuing a second document. Nothing here ever invents a new key for a call it has sent.
+//! * **Progress is remembered** in a state file (how many lines of each spool file are done,
+//!   and who has the shift open), written after every call.
+//! * **Only complete lines are read.** A last line without its line end is the tee in the
+//!   middle of a write; it is left for the next pass.
+//!
+//! The gateway's refusal of a call WebCheck accepted is not an error of the run — it is the
+//! result the run exists to find, and goes to the journal as a divergence.
+
+use std::collections::BTreeMap;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+use crate::spool::{self, SpoolCall, SpoolError};
+use crate::translate::{add_in_equivalent, translate, Config, Outcome, Session, Step};
+
+/// What the gateway answered to one POST.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Reply {
+    pub status: u16,
+    pub body: Value,
+}
+
+/// The gateway's ingress, as the runner sees it.
+pub trait Gateway {
+    /// POST one command. `Err` = the gateway could not be reached or did not answer with
+    /// JSON — NOT a refusal (a refusal is a `Reply` with `ok: false`).
+    fn post(&mut self, command: &Value) -> Result<Reply, String>;
+}
+
+/// How often an unanswered or still-in-progress command is asked again (always the same
+/// command, the same key).
+#[derive(Debug, Clone, Copy)]
+pub struct Retry {
+    pub attempts: u32,
+    pub pause: std::time::Duration,
+}
+
+impl Default for Retry {
+    fn default() -> Self {
+        Self {
+            attempts: 5,
+            pause: std::time::Duration::from_secs(2),
+        }
+    }
+}
+
+/// What is remembered between runs.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct State {
+    /// Spool file name → number of its lines already dealt with.
+    #[serde(default)]
+    pub done: BTreeMap<String, u64>,
+    /// Production fiscal number → cashier of the open shift (see `translate::Session`).
+    #[serde(default)]
+    pub cashier_by_fn: BTreeMap<String, String>,
+}
+
+/// Why a run stopped before the end of the spool.
+#[derive(Debug)]
+pub enum Stop {
+    /// The gateway did not answer a command after every retry. Nothing after it was sent.
+    GatewayUnreachable { call: String, reason: String },
+    /// A spool written by a newer tee.
+    Spool {
+        file: String,
+        line: u64,
+        error: SpoolError,
+    },
+    /// A file could not be read or written.
+    Io { path: PathBuf, reason: String },
+}
+
+impl std::fmt::Display for Stop {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::GatewayUnreachable { call, reason } => write!(
+                f,
+                "the gateway did not answer for call {call}: {reason} — stopped; nothing after it was sent"
+            ),
+            Self::Spool { file, line, error } => write!(f, "{file}:{line}: {error}"),
+            Self::Io { path, reason } => write!(f, "{}: {reason}", path.display()),
+        }
+    }
+}
+
+/// Counts of one pass.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Counts {
+    /// Calls the gateway accepted, every step.
+    pub matched: u64,
+    /// Calls WebCheck accepted and the gateway refused at some step.
+    pub diverged: u64,
+    /// Fiscal calls that were not sent, by the translator's code.
+    pub not_mirrored: u64,
+    /// Calls that make no fiscal document.
+    pub ignored: u64,
+    /// Complete lines that are not valid spool lines.
+    pub unreadable: u64,
+}
+
+/// One pass over the spool: everything not yet done is translated, sent and journalled.
+pub struct Runner<'a, G: Gateway> {
+    pub gateway: &'a mut G,
+    pub config: &'a Config,
+    pub retry: Retry,
+    pub state_path: &'a Path,
+    pub journal_path: &'a Path,
+}
+
+impl<G: Gateway> Runner<'_, G> {
+    /// Process every complete, not yet done line of `files` (in the order given).
+    pub fn pass(&mut self, files: &[PathBuf]) -> Result<Counts, Stop> {
+        let mut state = load_state(self.state_path)?;
+        let mut session = Session {
+            cashier_by_fn: state.cashier_by_fn.clone(),
+        };
+        let mut counts = Counts::default();
+
+        for file in files {
+            let name = file.file_name().map_or_else(
+                || file.display().to_string(),
+                |n| n.to_string_lossy().into_owned(),
+            );
+            let text = std::fs::read_to_string(file).map_err(|e| Stop::Io {
+                path: file.clone(),
+                reason: e.to_string(),
+            })?;
+            let skip = state.done.get(&name).copied().unwrap_or(0);
+            let mut line_number: u64 = 0;
+            // `split_inclusive` keeps the line end, so an unfinished last line is recognisable.
+            for raw in text.split_inclusive('\n') {
+                if !raw.ends_with('\n') {
+                    break;
+                }
+                line_number += 1;
+                if line_number <= skip {
+                    continue;
+                }
+                let line = raw.trim();
+                if !line.is_empty() {
+                    match spool::parse_line(line) {
+                        Ok(call) => self.one(&call, &mut session, &mut counts)?,
+                        Err(error @ SpoolError::UnknownVersion(_)) => {
+                            return Err(Stop::Spool {
+                                file: name,
+                                line: line_number,
+                                error,
+                            })
+                        }
+                        Err(SpoolError::Malformed(_)) => counts.unreadable += 1,
+                    }
+                }
+                state.done.insert(name.clone(), line_number);
+                state.cashier_by_fn.clone_from(&session.cashier_by_fn);
+                save_state(self.state_path, &state)?;
+            }
+        }
+        Ok(counts)
+    }
+
+    fn one(
+        &mut self,
+        call: &SpoolCall,
+        session: &mut Session,
+        counts: &mut Counts,
+    ) -> Result<(), Stop> {
+        // The shift bookkeeping must not move if the call turns out to be unsendable now.
+        let before = session.clone();
+        let verb = add_in_equivalent(call)
+            .map_or_else(|| call.verb.clone(), |e| format!("{} (add-in)", e.verb));
+        let mut record = json!({"ts": call.ts, "pid": call.pid, "n": call.n, "verb": verb});
+        match translate(call, self.config, session) {
+            Outcome::Ignored => {
+                counts.ignored += 1;
+                return Ok(());
+            }
+            Outcome::NotMirrored { code, detail } => {
+                counts.not_mirrored += 1;
+                record["result"] = json!("not_mirrored");
+                record["code"] = json!(code);
+                record["detail"] = json!(detail);
+            }
+            Outcome::Mirror { steps, notes } => {
+                let mut sent = Vec::new();
+                for step in &steps {
+                    let outcome = match step {
+                        Step::Post(command) => self.send(command),
+                        Step::ServiceOutAllCash {
+                            fiscal_number,
+                            cashier_id,
+                            idempotency_key,
+                        } => self.take_all_cash_out(
+                            fiscal_number,
+                            cashier_id,
+                            idempotency_key,
+                            &mut sent,
+                        ),
+                    };
+                    match outcome {
+                        Ok(Some(step_record)) => sent.push(step_record),
+                        Ok(None) => {}
+                        Err(reason) => {
+                            *session = before;
+                            return Err(Stop::GatewayUnreachable {
+                                call: call.identity(),
+                                reason,
+                            });
+                        }
+                    }
+                }
+                // Over EVERYTHING that was sent for this call — the X report asked on the way
+                // to a cash-out included.
+                let all_ok = sent.iter().all(|step| step["ok"] == json!(true));
+                if all_ok {
+                    counts.matched += 1;
+                } else {
+                    counts.diverged += 1;
+                }
+                record["result"] = json!(if all_ok { "match" } else { "diverged" });
+                record["steps"] = json!(sent);
+                record["notes"] = json!(notes);
+            }
+        }
+        append_line(self.journal_path, &record)
+    }
+
+    /// POST one command, asking again while the gateway is unreachable or still working.
+    fn send(&mut self, command: &Value) -> Result<Option<Value>, String> {
+        let mut last = String::new();
+        for attempt in 0..self.retry.attempts.max(1) {
+            if attempt > 0 {
+                std::thread::sleep(self.retry.pause);
+            }
+            match self.gateway.post(command) {
+                // 202 = accepted, not finished: the same request again returns the outcome.
+                Ok(reply) if reply.status == 202 => "still in progress (202)".clone_into(&mut last),
+                Ok(reply) => return Ok(Some(step_record(command, &reply))),
+                Err(reason) => last = reason,
+            }
+        }
+        Err(last)
+    }
+
+    /// WebCheck's "take everything out of the drawer before the Z report": ask the gateway
+    /// how much cash it holds, then take exactly that out. Nothing is sent for an empty drawer.
+    fn take_all_cash_out(
+        &mut self,
+        fiscal_number: &str,
+        cashier_id: &str,
+        key: &str,
+        sent: &mut Vec<Value>,
+    ) -> Result<Option<Value>, String> {
+        let command = |command_type: &str, key: String, out_kopecks: u64| {
+            json!({
+                "schema_version": crate::translate::SCHEMA_VERSION,
+                "fiscal_number": fiscal_number,
+                "command_type": command_type,
+                "idempotency_key": key,
+                "cashier_id": cashier_id,
+                "department": null,
+                "return_check_number": null,
+                "payload": {"direction": "SALE", "totals": {"sale_kopecks": 0, "return_kopecks": out_kopecks}},
+            })
+        };
+        let Some(asked) = self.send(&command("X_REPORT", format!("{key}:x"), 0))? else {
+            return Ok(None);
+        };
+        let cash = asked["cash_on_hand_kop"].as_u64();
+        sent.push(asked);
+        match cash {
+            // The gateway refused the X report (its record is already in `sent`), or the
+            // drawer is empty: there is nothing to take out.
+            None | Some(0) => Ok(None),
+            Some(cash) => self.send(&command("SERVICE_OUT", key.to_owned(), cash)),
+        }
+    }
+}
+
+/// What goes to the journal about one POST: which command, and what the gateway said. The
+/// command's payload (the receipt) is NOT copied.
+fn step_record(command: &Value, reply: &Reply) -> Value {
+    let body = &reply.body;
+    let mut record = json!({
+        "command_type": command["command_type"],
+        "idempotency_key": command["idempotency_key"],
+        "http": reply.status,
+        "ok": body["ok"] == json!(true),
+    });
+    for field in [
+        "document_state",
+        "fiscal_id",
+        "error_code",
+        "error_message",
+        "cash_on_hand_kop",
+    ] {
+        if !body[field].is_null() {
+            record[field] = body[field].clone();
+        }
+    }
+    record
+}
+
+fn load_state(path: &Path) -> Result<State, Stop> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => serde_json::from_str(&text).map_err(|e| Stop::Io {
+            path: path.to_path_buf(),
+            reason: format!("the state file is damaged ({e}); delete it to start the spool over — sent calls are replayed by the gateway, not issued twice"),
+        }),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(State::default()),
+        Err(e) => Err(Stop::Io {
+            path: path.to_path_buf(),
+            reason: e.to_string(),
+        }),
+    }
+}
+
+fn save_state(path: &Path, state: &State) -> Result<(), Stop> {
+    let failed = |e: std::io::Error| Stop::Io {
+        path: path.to_path_buf(),
+        reason: e.to_string(),
+    };
+    let mut temporary = path.as_os_str().to_owned();
+    temporary.push(".tmp");
+    let temporary = PathBuf::from(temporary);
+    let text = serde_json::to_string(state).expect("the state is plain maps");
+    std::fs::write(&temporary, text).map_err(failed)?;
+    std::fs::rename(&temporary, path).map_err(failed)
+}
+
+fn append_line(path: &Path, record: &Value) -> Result<(), Stop> {
+    let failed = |e: std::io::Error| Stop::Io {
+        path: path.to_path_buf(),
+        reason: e.to_string(),
+    };
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .map_err(failed)?;
+    writeln!(file, "{record}").map_err(failed)
+}
+
+/// The spool files of a directory, oldest day first (`calls-YYYYMMDD.jsonl` sorts by date).
+pub fn spool_files(dir: &Path) -> Result<Vec<PathBuf>, Stop> {
+    let entries = std::fs::read_dir(dir).map_err(|e| Stop::Io {
+        path: dir.to_path_buf(),
+        reason: e.to_string(),
+    })?;
+    let mut files: Vec<PathBuf> = entries
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                n.starts_with("calls-")
+                    && Path::new(n)
+                        .extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("jsonl"))
+            })
+        })
+        .collect();
+    files.sort();
+    Ok(files)
+}
+
+/// The real gateway: `POST <base>/v1/ingress/webcheck`.
+pub struct HttpGateway {
+    url: String,
+    agent: ureq::Agent,
+}
+
+impl HttpGateway {
+    pub fn new(base: &str, timeout: std::time::Duration) -> Self {
+        Self {
+            url: format!("{}/v1/ingress/webcheck", base.trim_end_matches('/')),
+            agent: ureq::AgentBuilder::new().timeout(timeout).build(),
+        }
+    }
+}
+
+impl Gateway for HttpGateway {
+    fn post(&mut self, command: &Value) -> Result<Reply, String> {
+        let (status, text) = match self
+            .agent
+            .post(&self.url)
+            .set("Content-Type", "application/json")
+            .send_string(&command.to_string())
+        {
+            Ok(response) => (response.status(), response.into_string()),
+            // A refusal (4xx / 5xx) is an answer too — its body says why.
+            Err(ureq::Error::Status(status, response)) => (status, response.into_string()),
+            Err(e) => return Err(e.to_string()),
+        };
+        let text = text.map_err(|e| format!("reading the gateway's answer failed: {e}"))?;
+        let body = serde_json::from_str(&text)
+            .map_err(|_| format!("the gateway answered HTTP {status} without JSON"))?;
+        Ok(Reply { status, body })
+    }
+}
