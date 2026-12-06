@@ -90,6 +90,16 @@ Outcome: an FN can have N active operators, exactly one primary; a request namin
 
 ## 5. P0 tasks
 
+> **Status 2026-12-06: implemented** on branch `pilot/p0-key-validity-at-shift-open`
+> (`services/write_path/key_validity.rs`, `crypto/session.rs`, `tests/pilot_key_validity.rs`).
+> Three deliberate departures from the tasks below, each the smaller option:
+> the margin is a constant (`MIN_KEY_VALIDITY_AT_SHIFT_OPEN_MINUTES = 2160`), not a config
+> key — nobody asked to tune it; the end date lives on `SigningSession` (the production
+> constructors refuse an unreadable validity), not on `OperatorBindings`; and the 15-day
+> warning is on `GET /v1/status` only — the `SHIFT_OPEN` response is unchanged. The guard
+> sits in `inline::run` as a pre-acquire refusal (`ShiftGuardRefused` →
+> `422 OPERATOR_KEY_EXPIRING`), next to the existing ones, rather than inside `stage_acquire`.
+
 ### Task P0-1: carry the certificate's end date with the loaded key
 
 **Goal:** every loaded signing context knows when its certificate expires.

@@ -97,6 +97,24 @@ impl OperatorKeyLoader for LoaderValidUntil {
 }
 
 async fn boot_app() -> App {
+    boot_app_with_listener(None).await
+}
+
+/// `listener_port`: also configure a REST listener for [`FN`] on that loopback port.
+async fn boot_app_with_listener(listener_port: Option<u16>) -> App {
+    let listener = match listener_port {
+        Some(port) => format!(
+            r#"
+[[listeners]]
+type = "rest_http"
+port = {port}
+driver_id = "{DRIVER}"
+fn = "{FN}"
+listen_addr = "127.0.0.1"
+"#
+        ),
+        None => String::new(),
+    };
     let dir = tempfile::tempdir().unwrap();
     let db_path = dir.path().join("p0_key_validity.db");
     std::mem::forget(dir);
@@ -113,7 +131,7 @@ secure_db_path = "{db_path}_secure"
 [admin_ui]
 enabled = false
 listen  = "127.0.0.1:8445"
-"#
+{listener}"#
     ))
     .unwrap();
     App::boot(cfg).await.unwrap()
@@ -442,4 +460,116 @@ async fn status_reports_the_key_end_date_and_warns_below_15_days() {
     // The fields are additive: everything the route reported before is still there.
     assert_eq!(body["fiscal_number"], FN);
     assert_eq!(body["shift_state"], "CLOSED");
+}
+
+/// End to end through the supervisor: the date the status route reports is the one the
+/// key loader read for THIS register's key — not a value a test put into the route's state.
+#[tokio::test]
+async fn the_running_service_reports_the_loaded_keys_end_date() {
+    let port = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let app = boot_app_with_listener(Some(port)).await;
+    fn_cfg::insert(
+        app.db(),
+        &fn_cfg::NewFnConfig {
+            fiscal_number: FN.into(),
+            tax_number: "12345678".into(),
+            vat_payer_inn: None,
+            fiscal_mode: FiscalMode::Test,
+            org_name: None,
+            point_name: None,
+            org_address: None,
+            tsp_enabled: false,
+            offline_enabled: true,
+            national_check_enabled: false,
+            min_offline_codes: 0,
+            max_offline_codes: 0,
+        },
+    )
+    .await
+    .expect("seed FN config");
+    prro::runtime::bootstrap::bootstrap_fn_defaults(app.db_secure(), FN)
+        .await
+        .expect("seed the D1 cash slot the listener preflight needs");
+    ops_repo::insert(
+        app.db_secure(),
+        &ops_repo::NewOperator {
+            operator_id: "OP-1".into(),
+            fiscal_number: FN.into(),
+            name: "Cashier".into(),
+            key_path: "/tmp/k1.dat".into(),
+            key_pass_enc: Coding::encode(b"secret1").expect("encode test password"),
+        },
+    )
+    .await
+    .expect("seed operator");
+
+    let valid_to = (Utc::now() + Duration::days(10))
+        .with_nanosecond(0)
+        .unwrap();
+    let dps: Arc<dyn DpsChannel> = Arc::new(StubDpsChannel::with_queue(vec![]));
+    let registry = Arc::new(
+        BindingsRegistry::build_from_db(
+            app.db_secure(),
+            app.db(),
+            dps,
+            &LoaderValidUntil(Some(valid_to)),
+        )
+        .await
+        .expect("build_from_db"),
+    );
+
+    // The supervisor future is not `Send`: it runs beside the client on this task.
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let server = prro::runtime::supervisor::run_with_registry(app, registry, async {
+        let _ = stop_rx.await;
+    });
+    let client = async {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut sock = None;
+        for _ in 0..100 {
+            match tokio::net::TcpStream::connect(("127.0.0.1", port)).await {
+                Ok(c) => {
+                    sock = Some(c);
+                    break;
+                }
+                Err(_) => tokio::time::sleep(std::time::Duration::from_millis(50)).await,
+            }
+        }
+        let mut sock = sock.expect("the listener must accept connections");
+        sock.write_all(
+            format!("GET /v1/status/{FN} HTTP/1.1\r\nHost: gateway\r\nConnection: close\r\n\r\n")
+                .as_bytes(),
+        )
+        .await
+        .unwrap();
+        let mut out = Vec::new();
+        sock.read_to_end(&mut out).await.unwrap();
+        stop_tx.send(()).expect("signal shutdown");
+        String::from_utf8_lossy(&out).into_owned()
+    };
+    let (res, response) = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        tokio::join!(server, client)
+    })
+    .await
+    .expect("supervisor must not hang");
+    assert!(
+        res.is_ok(),
+        "the supervisor ran and stopped cleanly: {res:?}"
+    );
+
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    let body = response.split("\r\n\r\n").nth(1).expect("a body");
+    let json: serde_json::Value =
+        serde_json::from_str(body.trim()).unwrap_or_else(|e| panic!("status json ({e}): {body}"));
+    assert_eq!(
+        json["key_valid_to"],
+        valid_to.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "the end date of the key the loader gave this register"
+    );
+    assert_eq!(json["key_expiry_warning"], true, "10 days left: warn");
 }

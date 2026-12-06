@@ -77,6 +77,18 @@ Add a `[[listeners]]` entry for the FN in `prro.toml` if it is not there already
 | FN registered, no operator key | 200, `node_mode`, `shift_state: CLOSED` | 503 `OPERATOR_NOT_REGISTERED` — **not driven here** (documented in admin-runbook.md §6a) |
 | FN + operator, DPS reachable | 200 | fiscalizes — **not driven here** |
 
+## 3a. Key validity
+
+- A shift cannot be **opened** with a key that expires within 36 hours: the request is
+  refused with `422 OPERATOR_KEY_EXPIRING`, nothing is fiscalized, and the audit log gets a
+  `SHIFT_OPEN_REFUSED_KEY_EXPIRING` row. Renew the key before the shift, not during it.
+  (The rule and the 36-hour margin are WebCheck's; a shift that is already open keeps
+  selling and can be closed.)
+- `GET /v1/status/<FN>` reports `key_valid_to` and sets `key_expiry_warning` to `true` once
+  fewer than 15 days remain.
+- A key whose certificate has no readable end date does not load at all
+  (`OPERATOR_KEY_LOAD_FAILED` at start).
+
 ## 4. Not covered by this runbook
 
 - Service unit / autostart, log rotation, key rotation, moving to another machine.
