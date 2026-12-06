@@ -30,6 +30,10 @@
 #   T5 mutants found but NONE tested               -> 3  (defect 3 above)
 #   T6 zero mutants legitimately (plumbing diff)   -> 0  (the guard must NOT over-fire)
 #   T7 a baseline-known survivor, still surviving  -> 0  (ratchet ≠ absolute bar)
+#   T13-T19 SHARDING (bd PRRO_GATE-a0d): the diff is split over parallel CI legs so the
+#        gate fits its time budget. Every way a shard could silently test NOTHING —
+#        a malformed spec, a base ref that does not resolve, a `--list --shard` that
+#        errors — must refuse, and a genuinely empty shard must say so and pass.
 #
 # T6 and T7 are the negative teeth and they matter as much as the rest: a guard
 # that fails closed on everything would pass T3-T5 while making the gate useless.
@@ -60,7 +64,16 @@ write_stub_cargo() {
 # enumerated.
 for a in "$@"; do [ "$a" = "--list" ] && LISTING=1; done
 for a in "$@"; do [ "$a" = "--in-diff" ] && IN_DIFF=1; done
+for a in "$@"; do [ "$a" = "--shard" ] && SHARDED=1; done
 if [ "${LISTING:-0}" = 1 ]; then
+  # A SHARDED listing answers "how many of this diff's mutants are MINE". Two knobs:
+  # the shard is genuinely empty, or the tool rejects the flag outright.
+  if [ "${SHARDED:-0}" = 1 ]; then
+    case "${TEETH_SHARD_LIST:-same}" in
+      0)    exit 0 ;;
+      fail) echo "error: unexpected argument '--shard' found" >&2; exit 2 ;;
+    esac
+  fi
   case "${TEETH_PROBE:-live}" in
     live)        printf '%s\n' 'prro/src/a.rs:1:1: replace x with y' ;;
     # The mechanism is dead: enumeration works, `--in-diff` matches nothing. This is the
@@ -75,6 +88,8 @@ fi
 # invoking us (bd PRRO_GATE-9g5 — a shared target dir gets MUTATED artifacts).
 printf '%s\n' "${CARGO_TARGET_DIR:-<unset>}" > "${TEETH_TARGET_WITNESS:-/dev/null}"
 printf '%s\n' "${TMPDIR:-<unset>}" > "${TEETH_TMPDIR_WITNESS:-/dev/null}"
+# Sharding witness: the exact arguments the gate handed to the real run.
+printf '%s\n' "$*" > "${TEETH_ARGV_WITNESS:-/dev/null}"
 out="mutants.out"
 mkdir -p "$out"
 : > "$out/caught.txt"
@@ -140,9 +155,12 @@ STUB
   chmod +x "$bin/cargo-mutants"
 }
 
-# run_case NAME EXPECTED_EXIT SCENARIO [BASELINE_SURVIVORS] [MUTATE_GATE_SED] [PROBE]
+# run_case NAME EXPECTED_EXIT SCENARIO [BASELINE_SURVIVORS] [MUTATE_GATE_SED] [PROBE] [EXTRA_ENV] [MODE]
+#   EXTRA_ENV: space-separated NAME=value pairs exported into the gate (sharding cases).
+#   MODE:      the gate's first argument (default `diff`).
 run_case() {
   local name="$1" expect="$2" scenario="$3" baseline="${4:-}" mutate="${5:-}" probe="${6:-live}"
+  local extra_env="${7:-}" mode="${8:-diff}"
   local R; R="$(mktemp -d)"
   mkdir -p "$R/rust/prro/src" "$R/docs/mutation/baseline" "$R/scripts/mutation" "$R/bin"
   cp "$GATE_SRC" "$R/scripts/mutation/run.sh"
@@ -169,7 +187,10 @@ run_case() {
   ( cd "$R" && PATH="$R/bin:$PATH" TEETH_SCENARIO="$scenario" TEETH_PROBE="$probe" \
       CARGO_TARGET_DIR="$R/shared-target" TEETH_TARGET_WITNESS="$R/target_witness" \
       TMPDIR="$R/ramdisk-pretend" TEETH_TMPDIR_WITNESS="$R/tmpdir_witness" \
-      bash scripts/mutation/run.sh diff 1 ) > "$R/out.log" 2>&1 || rc=$?
+      TEETH_ARGV_WITNESS="$R/argv_witness" \
+      env $extra_env bash scripts/mutation/run.sh "$mode" 1 ) > "$R/out.log" 2>&1 || rc=$?
+  LAST_ARGV_WITNESS="$(cat "$R/argv_witness" 2>/dev/null || echo '<never-invoked>')"
+  LAST_OUT="$(cat "$R/out.log" 2>/dev/null || true)"
   LAST_TARGET_WITNESS="$(cat "$R/target_witness" 2>/dev/null || echo '<never-invoked>')"
   LAST_TMPDIR_WITNESS="$(cat "$R/tmpdir_witness" 2>/dev/null || echo '<never-invoked>')"
   LAST_FIXTURE_ROOT="$R"
@@ -193,7 +214,7 @@ run_case "T2 NEW survivor vs baseline -> RED" 1 new_survivor ""
 # then carries repo-relative paths and the self-check must refuse to proceed —
 # WITHOUT it this case exits 0, which is the bug in one line.
 run_case "T3 --relative dropped -> refuses (repo-relative paths)" 2 clean "" \
-  's/git diff --relative origin\/main/git diff origin\/main/'
+  's/git diff --relative "\$BASE_REF"/git diff "$BASE_REF"/'
 run_case "T4 unmutated baseline failed -> refuses (vacuity guard)" 3 baseline_failed ""
 run_case "T5 mutants found but none tested -> refuses (vacuity guard)" 3 found_none_tested ""
 run_case "T6 zero mutants legitimately -> gate PASSES (guard must not over-fire)" 0 zero_mutants ""
@@ -252,6 +273,65 @@ else
   echo "✅ T9 gate owns its scratch dir ($LAST_TMPDIR_WITNESS)"
   PASS=$((PASS + 1))
 fi
+
+# ── SHARDING (bd PRRO_GATE-a0d) ───────────────────────────────────────────────
+#
+# CI splits the diff's mutants over parallel legs (`MUTATION_SHARD=k/n`) so the gate
+# fits a time budget. A shard is a new way to test NOTHING and report OK, so each of
+# those ways is pinned here. `check` asserts a fact about the LAST run_case.
+check() {
+  local name="$1"; shift
+  if "$@"; then
+    echo "✅ $name"
+    PASS=$((PASS + 1))
+  else
+    echo "❌ $name"
+    printf '%s\n' "$LAST_OUT" | sed 's/^/    | /'
+    FAILED=$((FAILED + 1))
+  fi
+}
+argv_has()  { case "$LAST_ARGV_WITNESS" in *"$1"*) true ;; *) false ;; esac; }
+out_has()   { case "$LAST_OUT" in *"$1"*) true ;; *) false ;; esac; }
+never_ran() { [ "$LAST_ARGV_WITNESS" = "<never-invoked>" ]; }
+
+# T13 — the shard spec must actually REACH cargo-mutants. A gate that accepted the
+# variable and then ran the whole diff in every leg would be correct but useless; one
+# that dropped it in some legs would leave mutants untested.
+run_case "T13 MUTATION_SHARD=1/3 -> gate PASSES" 0 clean "" "" live "MUTATION_SHARD=1/3"
+check    "T13 ...and '--shard 1/3' reached cargo-mutants" argv_has "--shard 1/3"
+run_case "T13b no MUTATION_SHARD -> gate PASSES" 0 clean ""
+check    "T13b ...and NO '--shard' reached cargo-mutants (unsharded stays unsharded)" \
+  bash -c '! case "$1" in *--shard*) true ;; *) false ;; esac' _ "$LAST_ARGV_WITNESS"
+
+# T14 — a malformed spec is a usage error, never "run nothing and pass".
+for bad in "3/3" "4/3" "x/2" "2" "1/0" "-1/2" "1/2/3"; do
+  run_case "T14 MUTATION_SHARD='$bad' -> refuses (usage)" 2 clean "" "" live "MUTATION_SHARD=$bad"
+  check    "T14 ...'$bad' never reached cargo-mutants" never_ran
+done
+
+# T15 — a genuinely EMPTY shard (more legs than mutants) passes, and says why.
+run_case "T15 empty shard, diff has mutants elsewhere -> gate PASSES" 0 clean "" "" live \
+  "MUTATION_SHARD=2/3 TEETH_SHARD_LIST=0"
+check    "T15 ...and the output names it as an EMPTY shard" out_has "is EMPTY"
+
+# T16 — `--list --shard` ERRORED. That must not read as "empty shard": it is the exact
+# fail-open shape of the three-week vacuity, relocated into the new code path.
+run_case "T16 '--list --shard' errors -> refuses (not an empty shard)" 5 clean "" "" live \
+  "MUTATION_SHARD=2/3 TEETH_SHARD_LIST=fail"
+check    "T16 ...and nothing was run" never_ran
+
+# T17 — `plan` prints the mutant count CI sizes its matrix from, and runs nothing.
+run_case "T17 plan -> exits 0" 0 clean "" "" live "" plan
+check    "T17 ...prints 'mutants=1'" out_has "mutants=1"
+check    "T17 ...and runs no mutant" never_ran
+
+# T18 — sharding a `full` baseline refresh would write a PARTIAL committed baseline.
+run_case "T18 MUTATION_SHARD with mode=full -> refuses (usage)" 2 clean "" "" live "MUTATION_SHARD=0/2" full
+
+# T19 — the base ref must RESOLVE. `git diff <missing ref>` fails, and the gate used to
+# swallow that (`|| true`) into an empty diff -> "nothing to mutate" -> exit 0.
+run_case "T19 MUTATION_BASE does not resolve -> refuses" 2 clean "" "" live "MUTATION_BASE=refs/does/not/exist"
+check    "T19 ...and nothing was run" never_ran
 
 echo "── mutation-gate teeth: $PASS passed, $FAILED failed ──"
 [ "$FAILED" -eq 0 ]
