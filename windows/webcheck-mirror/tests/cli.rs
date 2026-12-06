@@ -267,3 +267,162 @@ fn calls_recorded_through_the_add_in_are_counted_under_the_webcheck_call_they_st
         })
     );
 }
+
+// ── run ──────────────────────────────────────────────────────────────────────────────────────
+
+#[test]
+fn run_refuses_to_start_without_what_it_needs_and_says_what_is_missing() {
+    let dir = std::env::temp_dir().join(format!("prro-mirror-cli-{}-run-args", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let folder = dir.to_str().unwrap();
+    let cases: [(&[&str], &str); 6] = [
+        (
+            &[
+                "run",
+                "--state",
+                "s",
+                "--journal",
+                "j",
+                "--fn-map",
+                "1=2",
+                folder,
+            ],
+            "run needs --gateway URL",
+        ),
+        (
+            &[
+                "run",
+                "--gateway",
+                "http://127.0.0.1:1",
+                "--journal",
+                "j",
+                "--fn-map",
+                "1=2",
+                folder,
+            ],
+            "run needs --state FILE",
+        ),
+        (
+            &[
+                "run",
+                "--gateway",
+                "http://127.0.0.1:1",
+                "--state",
+                "s",
+                "--fn-map",
+                "1=2",
+                folder,
+            ],
+            "run needs --journal FILE",
+        ),
+        (
+            &[
+                "run",
+                "--gateway",
+                "http://127.0.0.1:1",
+                "--state",
+                "s",
+                "--journal",
+                "j",
+                "--fn-map",
+                "1=2",
+            ],
+            "run needs exactly one spool folder",
+        ),
+        (
+            &[
+                "run",
+                "--gateway",
+                "http://127.0.0.1:1",
+                "--state",
+                "s",
+                "--journal",
+                "j",
+                "--fn-map",
+                "1=2",
+                folder,
+                folder,
+            ],
+            "run needs exactly one spool folder",
+        ),
+        // Without a mapping no call could ever be sent: a mistake worth stopping for.
+        (
+            &[
+                "run",
+                "--gateway",
+                "http://127.0.0.1:1",
+                "--state",
+                "s",
+                "--journal",
+                "j",
+                folder,
+            ],
+            "run needs at least one --fn-map PROD=TEST",
+        ),
+    ];
+    for (args, expected) in cases {
+        let output = run(args);
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        assert!(output.stdout.is_empty(), "{args:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.starts_with(expected), "{args:?}: {stderr}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn run_against_a_gateway_that_is_not_there_stops_at_the_first_call_and_keeps_it_for_later() {
+    let dir = std::env::temp_dir().join(format!("prro-mirror-cli-{}-run-dead", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("spool")).unwrap();
+    let params =
+        format!("<InputParameters><Parameters FN='{PROD_FN}' OperatorID='1'/></InputParameters>");
+    std::fs::write(
+        dir.join("spool").join("calls-20261207.jsonl"),
+        format!(
+            "{}\n{}\n",
+            line(1, "StatusBarXML", ""),
+            line(2, "OpenShift", &params)
+        ),
+    )
+    .unwrap();
+    let state = dir.join("state.json");
+    let journal = dir.join("journal.jsonl");
+
+    let started = std::time::Instant::now();
+    let output = run(&[
+        "run",
+        "--gateway",
+        "http://127.0.0.1:1",
+        "--state",
+        state.to_str().unwrap(),
+        "--journal",
+        journal.to_str().unwrap(),
+        "--fn-map",
+        "4000000001=4000162280",
+        dir.join("spool").to_str().unwrap(),
+    ]);
+
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.starts_with(
+            "the gateway did not answer for call 2026-12-07T10:30:15.1230000+02:00:4242:2:"
+        ),
+        "{stderr}"
+    );
+    assert!(stderr.contains("nothing after it was sent"), "{stderr}");
+    // It asked several times before giving up (the retry pauses add up to seconds).
+    assert!(
+        started.elapsed() >= std::time::Duration::from_secs(4),
+        "{:?}",
+        started.elapsed()
+    );
+    // The status read before it is done; the shift open is not — it will be sent next time.
+    let saved: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&state).unwrap()).unwrap();
+    assert_eq!(saved["done"]["calls-20261207.jsonl"], 1);
+    assert_eq!(saved["cashier_by_fn"], serde_json::json!({}));
+    assert!(!journal.exists());
+    std::fs::remove_dir_all(&dir).unwrap();
+}

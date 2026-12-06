@@ -10,9 +10,8 @@ command our gateway would receive for the same operation — on a **test** fisca
        └─► spool\calls-YYYYMMDD.jsonl ─► mirror ─► local gateway (TEST fiscal number) ─► DPS
 ```
 
-**State: dry run only.** `translate` shows what would be sent and why some calls would not be.
-Sending to the gateway, the comparison journal and live following of the spool are the next
-step and are not in this program yet.
+Two commands: `translate` shows what would be sent and why some calls would not be;
+`run` sends it to the gateway and journals what the gateway answered.
 
 ## Use
 
@@ -36,6 +35,46 @@ A summary looks like this:
 {"summary":{"ignored":412,"mirror:FiscalReceipt":187,"mirror:OpenShift":1,"mirror:ReportZ":1,
  "not_mirrored:NON_NUMERIC_ITEM_CODE":23,"not_mirrored:LINE_SUM_NOT_WHOLE_KOPECKS":9},"unreadable_lines":0}
 ```
+
+## Sending: `run`
+
+```
+prro-webcheck-mirror run --gateway http://127.0.0.1:8080 ^
+    --state mirror.state.json --journal mirror.journal.jsonl ^
+    --fn-map 4001252340=4001601370 --cashier-map 3098304973=3685909053 ^
+    --follow  "%ProgramData%\PrroWebCheckTee\spool"
+```
+
+Every recorded call that translates into gateway commands is POSTed to
+`<gateway>/v1/ingress/webcheck`, in the order it was recorded. Without `--follow` it makes one
+pass and exits; with it, it keeps watching the folder (once a second) until stopped.
+
+| | |
+|---|---|
+| Order | A call the gateway cannot be reached for **stops the run** (exit 2). Nothing is sent ahead of it; the next start resumes at that call. |
+| Nothing twice | Each call goes under the key `wcmirror:<ts>:<pid>:<n>` of its spool line. Sent again, the gateway replays its own answer — same document, same fiscal number. |
+| Progress | `--state`: lines done per spool file and who has the shift open, rewritten after every call. If the file is lost, everything is sent again under the same keys — harmless, see below. |
+| Unfinished line | A last line without its line end is the tee mid-write; it waits for the next pass. |
+| HTTP 202 | "Accepted, still working": asked again with the same key (5 times, 2 s apart), then treated as unreachable. |
+| Cash before Z | When 1C passes `shiftCashInOut="1"`: the gateway is asked what its drawer holds (`X_REPORT`) and exactly that is taken out (`SERVICE_OUT`) — the gateway's amount, not WebCheck's. |
+| `--cashier-map A=B` | Send cashier `A` of the spool as cashier `B`. For a rehearsal where the gateway holds another cashier's key than the one 1C works under. |
+
+**The journal** (`--journal`, one JSON line per fiscal call) is the result of the parallel run:
+
+```json
+{"ts":"…","pid":777,"n":5,"verb":"FiscalReceipt","result":"match",
+ "steps":[{"command_type":"SELL","idempotency_key":"wcmirror:…:5","http":200,"ok":true,
+           "document_state":"ACK","fiscal_id":"Lgk5NYShL0I"}],"notes":[]}
+```
+
+`result` is `match` (WebCheck accepted the call and so did the gateway, every step),
+`diverged` (the gateway refused at some step — `error_code` says why) or `not_mirrored` (see
+the codes below). The journal carries the kinds of commands, their keys and the gateway's
+verdicts — **no receipt content**.
+
+A replay of a shift that is already closed (after a lost state file) issues nothing new, but
+shows that shift's X reports as `diverged`: an X report is a read, not a document — the gateway
+answers it for the state it is in now (`NO_OPEN_SHIFT`), it does not replay the old answer.
 
 ## What is translated
 
@@ -119,12 +158,19 @@ Verified (2026-12-06):
   parsed and mapped, with the totals the mirror computed. This was a one-off check with a
   throwaway test — it is **not pinned in CI**.
 
+- `run`, end to end, on 2026-12-06: an invented day (shift open, cash in, a sale, a weighed
+  line, a receipt WebCheck refused, X, Z with "take all cash out") through the real gateway to
+  the DPS demo server. Five documents, all `ACK`; the weighed line and the refused receipt not
+  sent; a second run sent nothing; a run with the state file deleted re-sent the same keys and
+  the gateway issued nothing new; `doctor --live` afterwards: `ledger: IN_SYNC`.
+
 **Not verified:**
 
 - Against a real spool. Every input here is invented from the decompiled WebCheck source; what
   1C actually sends may differ (attribute spelling, extra elements, number formats). The first
   real `--summary` will say.
-- Against a running gateway: nothing has been sent yet. Whether the gateway then *accepts* the
-  commands (tax mapping, payment slots, cash on hand) is unknown.
+- `--follow` over hours, and a tee writing while the mirror reads (only the "unfinished last
+  line" rule is tested).
+- `run` on Windows against a gateway on Windows.
 - That `RETURN` totals belong in `return_kopecks` was read off the gateway's mapping, not off
   a return that reached DPS.
