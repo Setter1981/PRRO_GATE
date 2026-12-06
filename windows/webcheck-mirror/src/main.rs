@@ -6,7 +6,9 @@ use std::io::{BufRead, Write};
 use std::process::ExitCode;
 
 use prro_webcheck_mirror::spool;
-use prro_webcheck_mirror::translate::{translate, Config, Outcome, Session, Step};
+use prro_webcheck_mirror::translate::{
+    add_in_equivalent, translate, Config, Outcome, Session, Step,
+};
 use serde_json::{json, Value};
 
 const USAGE: &str = "\
@@ -103,7 +105,12 @@ fn run(args: &[String], out: &mut dyn Write) -> Result<(), String> {
             let bucket = match &outcome {
                 Outcome::Ignored => "ignored".to_owned(),
                 Outcome::NotMirrored { code, .. } => format!("not_mirrored:{code}"),
-                Outcome::Mirror { .. } => format!("mirror:{}", call.verb),
+                // A call that came through the add-in is counted as the WebCheck call it stands
+                // for, marked so the two ways in can be told apart.
+                Outcome::Mirror { .. } => match add_in_equivalent(&call) {
+                    Some(equivalent) => format!("mirror:{} (add-in)", equivalent.verb),
+                    None => format!("mirror:{}", call.verb),
+                },
             };
             *counts.entry(bucket).or_default() += 1;
             if !summary_only && outcome != Outcome::Ignored {

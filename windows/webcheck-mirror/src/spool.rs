@@ -22,6 +22,10 @@ pub struct SpoolCall {
     pub verb: String,
     /// The call's arguments (the key password already replaced by `***`).
     pub args: Vec<Option<String>>,
+    /// Only on calls made through the equipment-driver add-in (`AddIn.Call`): the parameters
+    /// as the add-in left them after the call.
+    #[serde(default)]
+    pub out: Option<Vec<Option<String>>>,
     /// What WebCheck returned (`"true"` / `"false"` / a string), or `None` if it threw.
     pub ret: Option<String>,
     /// `Type: message` of the exception WebCheck threw, if it did.

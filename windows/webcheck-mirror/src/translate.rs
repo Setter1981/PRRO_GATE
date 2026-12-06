@@ -101,8 +101,84 @@ fn not_mirrored(code: &'static str, detail: impl Into<String>) -> Outcome {
     }
 }
 
+/// The verb under which the tee records a method call made through WebCheck's
+/// equipment-driver add-in (`AddIn.vk_WebCheck`).
+pub const ADD_IN_CALL: &str = "AddIn.Call";
+
+/// A call made through the add-in, restated as the `ClassFiscal` call the add-in made of it.
+///
+/// The add-in converts 1C's driver-style parameters into WebCheck's own XML, calls
+/// `ClassFiscal`, and writes that XML back into the parameters (vk_WebCheck.cs, `CallAsFunc`):
+/// method 5 `OpenShift`, 6 `CloseShift` (→ `ReportZ`) and 7 `CashInOutcome` (→ `CashInOut`)
+/// into parameter 1; 14 `ProcessCheck` (→ `FiscalReceipt`, or `EPZtoCash` for a cash advance)
+/// into parameter 2; 18 `PrintXReport` (→ `ReportX`) takes the fiscal number in parameter 0.
+/// The method numbers are those of WebCheck 6.0.8 (`vk_WebCheck.Methods`).
+///
+/// `None` for every other add-in method (settings, status, descriptions) and for anything that
+/// is not an add-in call.
+pub fn add_in_equivalent(call: &SpoolCall) -> Option<SpoolCall> {
+    if call.verb != ADD_IN_CALL {
+        return None;
+    }
+    let method: u32 = call.args.first()?.as_deref()?.trim().parse().ok()?;
+    let after = |index: usize| -> Option<String> { call.out.as_ref()?.get(index)?.clone() };
+    let (verb, xml) = match method {
+        5 => ("OpenShift", after(1)),
+        6 => ("ReportZ", after(1)),
+        7 => ("CashInOut", after(1)),
+        14 => {
+            let xml = after(2);
+            let cash_advance = xml.as_deref().is_some_and(is_cash_advance);
+            (
+                if cash_advance {
+                    "EPZtoCash"
+                } else {
+                    "FiscalReceipt"
+                },
+                xml,
+            )
+        }
+        18 => (
+            "ReportX",
+            after(0).map(|fiscal_number| {
+                format!(
+                    "<InputParameters><Parameters fn='{}'/></InputParameters>",
+                    fiscal_number.trim().replace(['\'', '<', '&'], "")
+                )
+            }),
+        ),
+        _ => return None,
+    };
+    Some(SpoolCall {
+        verb: verb.to_owned(),
+        args: xml.map(Some).into_iter().collect(),
+        out: None,
+        ..call.clone()
+    })
+}
+
+/// `ProcessCheck` hands a cash advance to `EPZtoCash` when the converted XML's `pc` attribute
+/// reads "ВИДАЧА КОШТІВ" (vk_WebCheck.cs, method 14).
+fn is_cash_advance(xml: &str) -> bool {
+    let cleaned = clean_xml(xml);
+    let Ok(doc) = roxmltree::Document::parse(&cleaned) else {
+        return false;
+    };
+    doc.root_element()
+        .children()
+        .filter(|n| n.is_element() && n.tag_name().name().eq_ignore_ascii_case("parameters"))
+        .filter_map(|n| attr(n, "pc"))
+        .any(|pc| pc.trim().to_uppercase() == "ВИДАЧА КОШТІВ")
+}
+
 /// Translate one recorded call. `session` is updated by shift opens and Z reports.
 pub fn translate(call: &SpoolCall, config: &Config, session: &mut Session) -> Outcome {
+    if call.verb == ADD_IN_CALL {
+        return match add_in_equivalent(call) {
+            Some(equivalent) => translate(&equivalent, config, session),
+            None => Outcome::Ignored,
+        };
+    }
     if !FISCAL_VERBS.contains(&call.verb.as_str()) {
         return Outcome::Ignored;
     }

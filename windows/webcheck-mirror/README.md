@@ -49,6 +49,15 @@ A summary looks like this:
 | `CashInOut` | `SERVICE_IN` / `SERVICE_OUT` | `SumIn` is tested first, as in WebCheck. |
 | everything else | — | Status reads, settings, dialogs: ignored. |
 
+**Both ways into WebCheck are understood.** When 1C uses the equipment driver
+(`AddIn.vk_WebCheck`), the tee records `AddIn.Call` lines. The add-in itself converts 1C's
+driver-format parameters into the XML above and writes it back into its parameters, so the
+mirror takes that XML from the recorded after-call parameters and translates it exactly as
+above — add-in methods 5 `OpenShift`, 6 `CloseShift` (→ `ReportZ`), 7 `CashInOutcome`
+(→ `CashInOut`), 14 `ProcessCheck` (→ `FiscalReceipt`, or `EPZtoCash`), 18 `PrintXReport`
+(→ `ReportX`); the numbers are those of WebCheck 6.0.8. In the summary such calls are counted
+as `mirror:<call> (add-in)`.
+
 Receipts carry no cashier in WebCheck: every command after `OpenShift` goes under the shift's
 cashier until the Z report.
 
@@ -102,8 +111,9 @@ cargo build --release      # target\release\prro-webcheck-mirror.exe on Windows
 
 Verified (2026-12-06):
 
-- 28 tests on Linux and the same 28 on Windows (`x86_64-pc-windows-msvc`, Rust 1.95): each
-  translation pinned as exact JSON; every `not_mirrored` code; the program driven as a binary.
+- 36 tests on Linux and on Windows (`x86_64-pc-windows-msvc`), locally and in CI: each
+  translation pinned as exact JSON; every `not_mirrored` code; the add-in path; the program
+  driven as a binary.
 - The seven command kinds the mirror produces were fed once to the gateway's real request
   types (`CanonicalCommand`, `deny_unknown_fields`, then `to_canonical_fiscal_command`): all
   parsed and mapped, with the totals the mirror computed. This was a one-off check with a

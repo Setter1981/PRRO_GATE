@@ -222,3 +222,48 @@ fn a_payment_form_mapped_on_the_command_line_is_used() {
         serde_json::json!([{"type": "CASHLESS_2", "amount_kopecks": 500}])
     );
 }
+
+#[test]
+fn calls_recorded_through_the_add_in_are_counted_under_the_webcheck_call_they_stand_for() {
+    let path = std::env::temp_dir().join(format!(
+        "prro-mirror-cli-{}-addin.jsonl",
+        std::process::id()
+    ));
+    let converted = format!(
+        "<inputparameters><parameters fn='{PROD_FN}' operatorid='3123456789'/></inputparameters>"
+    );
+    let add_in = |n: u64, method: &str, out: serde_json::Value| {
+        serde_json::json!({
+            "v": 1, "ts": "2026-12-07T10:30:15.1230000+02:00", "pid": 4242, "n": n,
+            "verb": "AddIn.Call", "args": [method, null, "dev-1", "<x/>"], "out": out,
+            "ret": "true", "error": null, "elapsed_ms": 5,
+        })
+        .to_string()
+    };
+    let lines = [
+        add_in(1, "0", serde_json::json!(["fn", PROD_FN])),
+        add_in(2, "5", serde_json::json!([PROD_FN, converted])),
+        add_in(3, "18", serde_json::json!([PROD_FN, ""])),
+        add_in(4, "6", serde_json::json!([PROD_FN, converted])),
+    ];
+    std::fs::write(&path, lines.join("\n")).unwrap();
+    let output = run(&[
+        "translate",
+        "--summary",
+        "--fn-map",
+        "4000000001=4000162280",
+        path.to_str().unwrap(),
+    ]);
+    std::fs::remove_file(&path).unwrap();
+
+    assert!(output.status.success());
+    assert_eq!(
+        stdout_lines(&output)[0]["summary"],
+        serde_json::json!({
+            "ignored": 1,
+            "mirror:OpenShift (add-in)": 1,
+            "mirror:ReportX (add-in)": 1,
+            "mirror:ReportZ (add-in)": 1,
+        })
+    );
+}

@@ -24,6 +24,7 @@ fn call(n: u64, verb: &str, xml: &str) -> SpoolCall {
         n,
         verb: verb.to_owned(),
         args: vec![Some(xml.to_owned())],
+        out: None,
         ret: Some("true".to_owned()),
         error: None,
         elapsed_ms: 5,
