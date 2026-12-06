@@ -69,6 +69,51 @@ prro serve --config prro.toml
 
 Add a `[[listeners]]` entry for the FN in `prro.toml` if it is not there already.
 
+## 2a. Which registers a key may work with
+
+Before adding a register, ask DPS what the cashier's key is allowed to work with — the same
+question WebCheck asks when a key is added:
+
+```bash
+export PRRO_LIVE_DPS_JKS_PATH=/abs/path/to/key
+read -rsp 'key password: ' PRRO_LIVE_DPS_JKS_PASS && echo && export PRRO_LIVE_DPS_JKS_PASS
+prro doctor --config prro.toml --registers
+unset PRRO_LIVE_DPS_JKS_PASS
+```
+
+```
+[INFO] taxpayer / places of business:
+  <tax number>  <name>  <address>
+[INFO] registers available to this key: 2 (2 open)
+  4000000001  каса №1  (local number 1)
+  4000000002  Виїзд  (local number 2)
+```
+
+A read-only query: nothing is created at DPS. It is the signed command
+`{"Command":"Objects"}` sent to `http://fs.tax.gov.ua:8609/fs/cmd` (`--registers-url` changes
+the address) — the fiscal server's own address, whatever `--fiscal-mode` the register will get.
+
+## 2b. A key file without a certificate
+
+Bank JKS files carry the certificate next to the key. PFX files and `Key-6.dat` often carry
+the key alone; the certificate then lives at the CA. For such a key the gateway keeps the
+certificate in a file **beside the key, same name, extension `.cer`**:
+
+```
+D:\keys\cashier.pfx      the key
+D:\keys\cashier.cer      its certificate
+```
+
+Nobody has to put it there. `admin add-operator` and `doctor --live` / `--registers` notice
+that the container has no certificate, ask the CAs for it by the key's identifier (the
+addresses are in the `ca_endpoints` table: the tax service's CAs, the banks, the commercial
+providers), check that what came back is **this key's** certificate, and save it. From then
+on the key opens without the network — the service starts with no CA in reach.
+
+A `.cer` that is somebody else's, or not a certificate, is an error (`the certificate file …
+was refused`), never a silent fallback. If no CA returns the certificate, put the cashier's
+`.cer` there by hand (WebCheck keeps the ones it has used in `C:\ProgramData\WebCheck\Keys`).
+
 ## 3. What each stage looks like from outside
 
 | State | `GET /v1/status/<FN>` | `POST /v1/ingress/webcheck` |

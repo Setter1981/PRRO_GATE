@@ -7,9 +7,21 @@ find things.
 
 **Who runs it.** The operator, with their own key. Nobody else has the key or its password.
 
-**Status of this document.** The commands and the request bodies are taken from the code
-and from the tests that drive the same ingress (`tests/shift_life_matrix.rs`); the expected
-answers are what that code returns. None of it has been run against DPS through the binary.
+**Status of this document.** Driven once, on 2026-12-06, against the DPS demo server
+(`cabinet.tax.gov.ua:9443`), on register `4001601370`, with a cashier key in a PFX container:
+`SHIFT_OPEN` → `SELL` 1.00 UAH cash → `Z_REPORT`, all three answered `ACK`, and
+`doctor --live` afterwards passed every check (`ledger: IN_SYNC`). What that run found:
+
+- **The register cannot fiscalize after `add-fn` + `add-operator` alone.** Every request is
+  refused `500 MISSING_PROFILE_BINDING`: `node_state.backend_profile_id` /
+  `transport_profile_id` are empty and no command fills them (**not fixed yet**). The run went
+  on only after they were set by hand in the database. Until that is fixed, step 6 below will
+  stop at 6a with this error.
+- A key file without a certificate inside (PFX, Key-6.dat) was not accepted — fixed: the
+  certificate is fetched from the CA and kept beside the key (see `FIRST_RUN_RUNBOOK.md` §2b).
+- On a register with no documents yet, `doctor --live` prints `[FAIL] status` (DPS resets the
+  `statusRro` call for such a register). After the first document the line is `[OK]`.
+
 If an answer differs from "expect" below — **stop and send the output**; do not improvise.
 
 ## Rules

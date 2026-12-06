@@ -17,6 +17,7 @@
 
 pub mod errors;
 pub mod in_process;
+pub mod key_file;
 pub mod provider;
 pub mod session;
 

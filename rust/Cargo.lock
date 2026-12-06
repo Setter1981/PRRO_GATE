@@ -2182,6 +2182,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "trybuild",
+ "ureq",
  "uuid",
  "wiremock",
  "zeroize",

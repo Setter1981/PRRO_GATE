@@ -1541,6 +1541,16 @@ pub async fn run_add_operator(
         fiscal_number,
         password,
     };
+    // A key-only container: fetch its certificate from the CA once and keep it beside the
+    // key, so the check below — and every later start of the service — finds it there.
+    if let Some(saved) =
+        fetch_operator_certificate_if_missing(&pool_main, &input.key_path, &input.password).await?
+    {
+        eprintln!(
+            "the key file carries no certificate; fetched it from the CA and saved it to {}",
+            saved.display()
+        );
+    }
     // No operator without a key: open it with the loader the service itself uses.
     let valid_to = verify_operator_key(
         &crate::runtime::key_loader::JksOperatorKeyLoader,
@@ -1563,6 +1573,48 @@ pub async fn run_add_operator(
     pool_secure.close().await;
     pool_main.close().await;
     Ok(())
+}
+
+/// For a key file whose container carries no certificate and has no `.cer` beside it yet:
+/// fetch the certificate from the CA (addresses: `ca_endpoints`) and save it there. Returns
+/// the path it was saved to, or `None` when there was nothing to do.
+///
+/// A key file that cannot be opened at all is NOT reported here — `verify_operator_key`
+/// runs next and names that failure the way it always has.
+pub async fn fetch_operator_certificate_if_missing(
+    pool_main: &SqlitePool,
+    key_path: &str,
+    password: &[u8],
+) -> Result<Option<std::path::PathBuf>, AdminError> {
+    use crate::crypto::key_file::{self, CertificateSource};
+
+    let path = Path::new(key_path);
+    let (Ok(data), Ok(password)) = (std::fs::read(path), std::str::from_utf8(password)) else {
+        return Ok(None);
+    };
+    let Ok(mut opened) = key_file::open(path, &data, password) else {
+        return Ok(None);
+    };
+    let CertificateSource::Missing { expected } = opened.certificate.clone() else {
+        return Ok(None);
+    };
+    let ca_urls = crate::services::cert_refresher::load_ca_urls(pool_main)
+        .await
+        .map_err(|e| AdminError::Infrastructure(format!("read the CA address list: {e}")))?;
+    key_file::fetch_certificate(
+        &crate::crypto::InProcessProvider::new(),
+        &ca_urls,
+        std::time::Duration::from_secs(10),
+        &mut opened.key,
+        &expected,
+    )
+    .await
+    .map_err(|e| {
+        AdminError::Infrastructure(format!(
+            "the key file carries no certificate and it could not be fetched from the CA: {e}"
+        ))
+    })?;
+    Ok(Some(expected))
 }
 
 /// Production [`PasswordPrompter`].
@@ -1764,7 +1816,6 @@ pub async fn run_request_offline_codes(
     use crate::transports::dps::channel::DpsChannel;
     use crate::transports::dps::grpc::GrpcDpsChannel;
     use prro_crypto::cms::profile::CmsProfile;
-    use prro_crypto::interop::prro::containers::extract_private_key;
     use std::sync::Arc;
     use std::time::Duration;
 
@@ -1796,8 +1847,10 @@ pub async fn run_request_offline_codes(
     })?;
     let jks_data = std::fs::read(&jks_path)
         .map_err(|e| AdminError::Infrastructure(format!("cannot read JKS at {jks_path}: {e}")))?;
-    let extracted = extract_private_key(&jks_data, &jks_pass)
-        .map_err(|e| AdminError::Infrastructure(format!("JKS load/decrypt failed: {e:?}")))?;
+    let extracted =
+        crate::crypto::key_file::open(std::path::Path::new(&jks_path), &jks_data, &jks_pass)
+            .map_err(|e| AdminError::Infrastructure(format!("JKS load/decrypt failed: {e:?}")))?
+            .key;
 
     // Build SigningContext — same profile as write-path stage_sign and
     // the production JksOperatorKeyLoader (src/runtime/key_loader.rs:82).
