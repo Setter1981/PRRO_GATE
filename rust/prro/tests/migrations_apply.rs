@@ -648,8 +648,10 @@ async fn migration_006_ca_endpoints_table_and_seed_present() {
         );
     }
 
-    // Seed rows: exactly two production CMP URLs, ordered acskidd first
-    // (priority 10), ca.tax.gov.ua second (priority 20).  Each MUST
+    // Seed rows of 006: two production CMP URLs, ordered acskidd first
+    // (priority 10), ca.tax.gov.ua second (priority 20) — still the FIRST two
+    // after migration 041 appended the bank / commercial CAs behind them
+    // (pinned in `migration_041_ca_endpoints.rs`).  Each MUST
     // include the `/services/cmp/` path component (M1's default lacked
     // it; W2's whole point is that ca_endpoints carries the correct
     // URLs).  `name` is asserted alongside `cmp_url` so the priority
@@ -660,11 +662,11 @@ async fn migration_006_ca_endpoints_table_and_seed_present() {
     .fetch_all(&pool)
     .await
     .expect("seed rows reachable");
-    assert_eq!(
-        rows.len(),
-        2,
-        "ca_endpoints seed must contain exactly 2 enabled rows; got {rows:?}"
+    assert!(
+        rows.len() >= 2,
+        "ca_endpoints seed must contain the 2 tax-service rows; got {rows:?}"
     );
+    let rows = &rows[..2];
     assert_eq!(
         rows[0].0, "acskidd",
         "first-priority endpoint must be 'acskidd'; got {rows:?}"
@@ -678,7 +680,7 @@ async fn migration_006_ca_endpoints_table_and_seed_present() {
         rows[1].2, 20,
         "ca.tax.gov.ua priority must be 20; got {rows:?}"
     );
-    for (_, url, _) in &rows {
+    for (_, url, _) in rows {
         assert!(
             url.contains("/services/cmp/"),
             "all seeded ca_endpoints URLs must carry /services/cmp/ path; got {url}"

@@ -113,6 +113,66 @@ impl ExtractedKey {
             .find(|c| cert_has_digital_signature(c))
             .map(Vec::as_slice)
     }
+
+    /// Attach a certificate that arrived SEPARATELY from the key.
+    ///
+    /// Key-only containers are common (Key-6.dat, and PFX files that carry just the key bag —
+    /// the certificate then lives in a `.cer` file or at the CA). The certificate is accepted
+    /// only if it is this key's: its public key must be `±d·G` for the container's private
+    /// scalar `d`. Anything else — another person's certificate, a CA certificate, a file
+    /// that is not a DSTU 4145 certificate — is refused and the key stays without one.
+    ///
+    /// The comparison is on the x-coordinate, computed with the constant-time comb the
+    /// signing path uses for its nonce (`comb::mul_base_comb_x_ct`), so no new arithmetic
+    /// touches the secret. On a binary curve `Q` and `−Q` share `x`; telling them apart is
+    /// not needed here — a certificate for `−Q` would certify a key nobody holds, and this
+    /// check exists to catch the wrong FILE, not a forged certificate.
+    pub fn attach_certificate(&mut self, cert_der: Vec<u8>) -> Result<(), ContainerError> {
+        use crate::core::{curve::Curve, point::expand_compressed_checked};
+
+        let compressed = crate::cms::envelope::extract_cert_pubkey_bytes(&cert_der)
+            .map_err(|e| ContainerError::CertificateUnreadable(format!("{e:?}")))?;
+        let curve = Curve::dstu_pb_257();
+        let certified = expand_compressed_checked(&compressed, &curve)
+            .map_err(|e| ContainerError::CertificateUnreadable(format!("{e:?}")))?;
+
+        let ours_x = self
+            .public_x(&curve)
+            .ok_or(ContainerError::CertificateNotForThisKey)?;
+        if ours_x != certified.x {
+            return Err(ContainerError::CertificateNotForThisKey);
+        }
+        self.certs.push(cert_der);
+        Ok(())
+    }
+
+    /// The Subject Key Identifiers under which a CA can hold this key's certificate — what a
+    /// certificate lookup at the CA is keyed by.
+    ///
+    /// Two candidates, not one: the identifier is a hash of the COMPRESSED public key, whose
+    /// lowest bit encodes the sign of the point, and only the x-coordinate is computed here
+    /// (constant-time, see [`Self::attach_certificate`]). Exactly one of the two is this
+    /// key's; the certificate that comes back is then checked by `attach_certificate`.
+    /// `None` only for a degenerate scalar.
+    pub fn subject_key_id_candidates(&self) -> Option<[[u8; 32]; 2]> {
+        use crate::core::{curve::Curve, field::FieldEl, point::compress_point, point::Point};
+
+        let curve = Curve::dstu_pb_257();
+        let x = self.public_x(&curve)?;
+        // `compress_point` with y = 0 serialises x with the sign bit cleared.
+        let mut compressed = compress_point(&Point::new(x, FieldEl::zero(curve.mod_words)), &curve);
+        compressed[0] &= 0xFE;
+        let even = crate::cms::envelope::compute_ski(&compressed);
+        compressed[0] |= 0x01;
+        let odd = crate::cms::envelope::compute_ski(&compressed);
+        Some([even, odd])
+    }
+
+    /// x-coordinate of `d·G` — the same for the public key `Q = −d·G`.
+    fn public_x(&self, curve: &crate::core::curve::Curve) -> Option<crate::core::field::FieldEl> {
+        let d = crate::core::field::FieldEl::from_le_bytes(&self.param_d[..], curve.mod_words);
+        crate::core::comb::mul_base_comb_x_ct(&d, curve)
+    }
 }
 
 /// True if the cert's KeyUsage extension (OID 2.5.29.15) asserts the
@@ -160,6 +220,13 @@ pub enum ContainerError {
     Pfx(#[from] pfx::PfxError),
     #[error("extracted private key has unexpected width: got {0} bytes, expected 32")]
     BadKeyWidth(usize),
+    /// A separately supplied certificate could not be read as a DSTU 4145 (PB-257)
+    /// certificate. Carries a structural reason only.
+    #[error("the certificate cannot be read as a DSTU 4145 certificate: {0}")]
+    CertificateUnreadable(String),
+    /// A separately supplied certificate belongs to a different key.
+    #[error("the certificate is not for this key (public keys differ)")]
+    CertificateNotForThisKey,
 }
 
 /// Sniff the container format from the first bytes. Returns `None` when
@@ -459,5 +526,148 @@ mod tests {
         assert_eq!(extracted.param_d.len(), 32);
         // Cert chain is empty for bare Key-6 (cert lives alongside in ZS2).
         assert!(extracted.certs.is_empty());
+    }
+
+    // ── a certificate that arrives separately from the key ──────────────────────────────
+
+    /// A key-only container holding the jkurwa fixture key `Key40A0`.
+    fn key_only_container() -> ExtractedKey {
+        let base = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/");
+        let key_der = std::fs::read(format!("{base}Key40A0.cer")).expect("read Key40A0.cer");
+        let d = crate::interop::prro::der::extract_param_d(&key_der).expect("param_d");
+        // Little-endian and below the curve order (< 2^256): whatever the parser's width,
+        // everything above byte 31 is zero padding.
+        assert!(
+            d.len() >= 32 && d[32..].iter().all(|b| *b == 0),
+            "unexpected fixture scalar"
+        );
+        let mut param_d = [0u8; 32];
+        param_d.copy_from_slice(&d[..32]);
+        ExtractedKey {
+            format: ContainerFormat::Key6Dat,
+            param_d: zeroize::Zeroizing::new(param_d),
+            certs: Vec::new(),
+        }
+    }
+
+    fn fixture(name: &str) -> Vec<u8> {
+        std::fs::read(format!(
+            "{}/tests/fixtures/{name}",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .expect(name)
+    }
+
+    /// The public key derived the textbook way (`Q = −d·G`, variable-time) — an oracle
+    /// independent of the constant-time comb the production code uses.
+    fn textbook_public_key(key: &ExtractedKey) -> Vec<u8> {
+        use crate::core::{curve::Curve, field::FieldEl, point::compress_point, point::Point};
+        let curve = Curve::dstu_pb_257();
+        let d = FieldEl::from_le_bytes(&key.param_d[..], curve.mod_words);
+        let g = Point::new(curve.base_x.clone(), curve.base_y.clone());
+        compress_point(&g.mul(&d, &curve).negate(), &curve)
+    }
+
+    /// A certificate for `key`: the fixture certificate `SELF_SIGNED1.cer` (which belongs to
+    /// another key) with its 33 public-key bytes replaced by this key's. Its CA signature no
+    /// longer verifies — nothing under test looks at it — while everything that IS looked at
+    /// (the subjectPublicKeyInfo, the KeyUsage) is that of a real certificate.
+    fn certificate_for(key: &ExtractedKey) -> Vec<u8> {
+        let mut cert = fixture("SELF_SIGNED1.cer");
+        let theirs = crate::cms::envelope::extract_cert_pubkey_bytes(&cert).unwrap();
+        let ours = textbook_public_key(key);
+        assert_ne!(theirs, ours, "the fixture certificate is another key's");
+        let at = cert
+            .windows(theirs.len())
+            .position(|w| w == theirs.as_slice())
+            .expect("public key bytes inside the certificate");
+        cert[at..at + ours.len()].copy_from_slice(&ours);
+        assert_eq!(
+            crate::cms::envelope::extract_cert_pubkey_bytes(&cert).unwrap(),
+            ours
+        );
+        cert
+    }
+
+    #[test]
+    fn a_keys_own_certificate_is_attached_and_becomes_its_signing_certificate() {
+        let mut key = key_only_container();
+        assert!(key.signing_cert().is_none());
+        let own = certificate_for(&key);
+
+        key.attach_certificate(own.clone())
+            .expect("own certificate");
+
+        assert_eq!(key.certs, vec![own.clone()]);
+        assert_eq!(key.signing_cert(), Some(own.as_slice()));
+    }
+
+    #[test]
+    fn another_keys_certificate_is_refused_and_nothing_is_attached() {
+        let mut key = key_only_container();
+
+        for foreign in ["SELF_SIGNED_ENC_6929.cer", "SELF_SIGNED1.cer"] {
+            let err = key.attach_certificate(fixture(foreign)).unwrap_err();
+            assert!(
+                matches!(err, ContainerError::CertificateNotForThisKey),
+                "{foreign}: {err:?}"
+            );
+        }
+        assert!(key.certs.is_empty());
+        assert!(key.signing_cert().is_none());
+        // …while its own is accepted afterwards: the refusals left the key usable.
+        let own = certificate_for(&key);
+        key.attach_certificate(own).expect("own certificate");
+        assert_eq!(key.certs.len(), 1);
+    }
+
+    #[test]
+    fn a_file_that_is_not_a_dstu_certificate_is_refused_as_unreadable() {
+        let mut key = key_only_container();
+        for garbage in [
+            Vec::new(),
+            b"-----BEGIN CERTIFICATE-----".to_vec(),
+            vec![0x30, 0x03, 0x02, 0x01, 0x00],
+        ] {
+            let err = key.attach_certificate(garbage).unwrap_err();
+            assert!(
+                matches!(err, ContainerError::CertificateUnreadable(_)),
+                "{err:?}"
+            );
+        }
+        // A truncated real certificate too.
+        let mut cut = fixture("SELF_SIGNED1.cer");
+        cut.truncate(60);
+        assert!(matches!(
+            key.attach_certificate(cut),
+            Err(ContainerError::CertificateUnreadable(_))
+        ));
+        assert!(key.certs.is_empty());
+    }
+
+    #[test]
+    fn the_key_identifier_candidates_are_the_two_signs_of_the_public_key_and_one_is_the_certificates(
+    ) {
+        let key = key_only_container();
+        let own = certificate_for(&key);
+        let certified = crate::cms::envelope::compute_ski(
+            &crate::cms::envelope::extract_cert_pubkey_bytes(&own).unwrap(),
+        );
+        let mut flipped = textbook_public_key(&key);
+        flipped[0] ^= 0x01;
+        let other_sign = crate::cms::envelope::compute_ski(&flipped);
+
+        let [even, odd] = key.subject_key_id_candidates().expect("candidates");
+
+        assert_ne!(even, odd);
+        let mut got = [even, odd];
+        let mut want = [certified, other_sign];
+        got.sort_unstable();
+        want.sort_unstable();
+        assert_eq!(got, want);
+        // "even" is the encoding with the sign bit clear.
+        let mut cleared = textbook_public_key(&key);
+        cleared[0] &= 0xFE;
+        assert_eq!(even, crate::cms::envelope::compute_ski(&cleared));
     }
 }

@@ -295,6 +295,11 @@ pub fn unseal_jks(sealed: SealedMaterial<'_>) -> Result<SigningSession, CryptoEr
                 SealKind::KeyExtractionFailed
             }
             ContainerError::Key6(_) | ContainerError::Pfx(_) => SealKind::KeyExtractionFailed,
+            // Raised only by `ExtractedKey::attach_certificate`, never by the extraction
+            // above; mapped for exhaustiveness to the nearest existing kind.
+            ContainerError::CertificateUnreadable(_) | ContainerError::CertificateNotForThisKey => {
+                SealKind::MissingSigningCert
+            }
         };
         make_err(kind)
     })?;
