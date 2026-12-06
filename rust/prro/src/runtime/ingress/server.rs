@@ -81,6 +81,9 @@ pub struct IngressState {
     ///
     /// [`UnimplementedWritePath`]: super::seam::UnimplementedWritePath
     pub write_path: Arc<dyn WritePathEntry>,
+    /// Pilot P0 — when the FN's signing key expires, read once when the key was loaded;
+    /// `None` when no key is loaded for the FN. Surfaced by `GET /v1/status/:fn`.
+    pub key_valid_to: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 /// Allowed `:source` path segments (router A).  NOT identity/routing — purely
@@ -318,6 +321,13 @@ async fn status_get(
         next_z_report_number: ns.next_z_report_number,
         last_server_fiscal_no,
         offline_session,
+        key_valid_to: state
+            .key_valid_to
+            .map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
+        key_expiry_warning: crate::services::write_path::key_validity::expiry_warning(
+            state.key_valid_to,
+            chrono::Utc::now(),
+        ),
     };
     (StatusCode::OK, Json(body)).into_response()
 }
@@ -411,6 +421,7 @@ mod tests {
             driver_id: DriverId::new("drv-1").unwrap(),
             protocol: Protocol::Rest,
             write_path: Arc::new(UnimplementedWritePath),
+            key_valid_to: None,
         };
         (dir, state)
     }

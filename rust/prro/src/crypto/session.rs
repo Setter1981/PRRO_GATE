@@ -362,9 +362,14 @@ mod from_extracted_tests {
         ]
     }
 
+    /// A real certificate with `KeyUsage = digitalSignature`, so both the signing-cert
+    /// selector and the validity reader accept it.
+    const REAL_SIGNING_CERT: &[u8] =
+        include_bytes!("../../../prro_crypto/tests/fixtures/SELF_SIGNED1.cer");
+
     #[test]
     fn from_extracted_threads_operator_id_and_cert() {
-        let cert = sig_cert_der();
+        let cert = REAL_SIGNING_CERT.to_vec();
         let ek = ExtractedKey {
             format: ContainerFormat::Jks,
             param_d: Zeroizing::new([7u8; 32]),
@@ -380,6 +385,35 @@ mod from_extracted_tests {
             "operator_id must reach the SigningSession verbatim",
         );
         assert_eq!(s.cert_der(), cert.as_slice());
+        // Pilot P0 — a production session always carries its certificate's end date.
+        let valid_to = cert_valid_to_from_der(&cert).expect("the fixture's notAfter parses");
+        assert_eq!(s.cert_valid_to(), Some(valid_to));
+    }
+
+    /// Pilot P0 — a signing certificate whose validity cannot be read is NOT usable: the
+    /// session is refused (the key load fails) rather than built with an unknown end date
+    /// that the shift-open guard would have to trust.
+    #[test]
+    fn from_extracted_refuses_a_signing_cert_without_a_readable_end_date() {
+        let ek = ExtractedKey {
+            format: ContainerFormat::Jks,
+            param_d: Zeroizing::new([7u8; 32]),
+            // Selected by `signing_cert()` (it carries the KeyUsage extension), but it is
+            // not an X.509 certificate: there is no validity to read.
+            certs: vec![sig_cert_der()],
+        };
+        let err = SigningSession::from_extracted("INN-x".to_string(), ek)
+            .expect_err("no readable end date must fail closed");
+        assert!(
+            matches!(
+                err,
+                CryptoError::JksUnseal {
+                    reason: SealKind::UnreadableCertValidity,
+                    ..
+                }
+            ),
+            "typed refusal, got a different error kind"
+        );
     }
 
     /// RS-1 Piece 2 — an extracted key with NO certificate fails closed

@@ -8,7 +8,8 @@
 //!     `OPERATOR_KEY_EXPIRING` BEFORE anything is minted: no document, no shift, no local
 //!     number consumed, one audit row, the inbox row terminal;
 //!   - a session without a certificate date (a test stand-in) is not gated;
-//!   - a production session reads the date from the certificate itself.
+//!   - a production session reads the date from the certificate itself;
+//!   - `GET /v1/status/:fn` reports the end date and warns below 15 days.
 //!
 //! The boundaries of the rule are unit-tested next to the rule; these tests prove the
 //! wiring. Harness mirrors `t3_time_budgets.rs`.
@@ -19,14 +20,14 @@ use std::path::Path;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Duration, Timelike, Utc};
 use sha2::{Digest, Sha256};
 
 use prro::app::App;
 use prro::config::AppConfig;
 use prro::crypto::session::{cert_valid_to_from_der, SigningSession};
 use prro::db::models::enums::{DocState, FiscalMode, NodeMode, Protocol, ShiftState};
-use prro::db::models::ids::RequestId;
+use prro::db::models::ids::{DriverId, RequestId};
 use prro::db::repositories::ingress_inbox::{
     self as inbox, InboxInsertOutcome, InboxRow, NewInboxEntry,
 };
@@ -35,12 +36,14 @@ use prro::runtime::bindings::{BindingsRegistry, KeyLoadFailure, OperatorKeyLoade
 use prro::runtime::coding::Coding;
 use prro::runtime::ingress::inline_binding::production_write_path_with_clock;
 use prro::runtime::ingress::seam::{FiscalError, FiscalOutcome, WritePathEntry};
+use prro::runtime::ingress::server::{router, IngressState};
 use prro::services::time_budget::FixedClock;
 use prro::services::write_path::key_validity::MIN_KEY_VALIDITY_AT_SHIFT_OPEN_MINUTES;
 use prro::services::write_path::stage_sign::SigningContext;
 use prro::transports::dps::channel::DpsChannel;
 use prro::transports::dps::dto::CheckAck;
 use sqlx::SqlitePool;
+use tower::ServiceExt;
 
 use common::{ack, det_signing_ctx_for, StubDpsChannel};
 
@@ -371,4 +374,72 @@ fn the_test_constructor_carries_no_date_and_the_explicit_one_carries_its_own() {
         until,
     );
     assert_eq!(dated.cert_valid_to(), Some(until));
+}
+
+/// `GET /v1/status/:fn` with the given key end date; returns the parsed body.
+async fn status_with_key(valid_to: Option<DateTime<Utc>>) -> serde_json::Value {
+    let (app, wp) = stand(None).await;
+    let state = IngressState {
+        main_pool: app.db().clone(),
+        secure_pool: app.db_secure().clone(),
+        listener_fn: FN.to_string(),
+        driver_id: DriverId::new(DRIVER).unwrap(),
+        protocol: Protocol::Rest,
+        write_path: wp,
+        key_valid_to: valid_to,
+    };
+    let res = router(state)
+        .oneshot(
+            axum::http::Request::builder()
+                .method("GET")
+                .uri(format!("/v1/status/{FN}"))
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), axum::http::StatusCode::OK);
+    let body = axum::body::to_bytes(res.into_body(), 64 * 1024)
+        .await
+        .unwrap();
+    serde_json::from_slice(&body).unwrap()
+}
+
+/// The status route reads the wall clock, so the cases sit a full day away from the
+/// 15-day boundary; the boundary itself is unit-tested next to the rule.
+#[tokio::test]
+async fn status_reports_the_key_end_date_and_warns_below_15_days() {
+    let soon = (Utc::now() + Duration::days(14))
+        .with_nanosecond(0)
+        .unwrap();
+    let body = status_with_key(Some(soon)).await;
+    assert_eq!(
+        body["key_valid_to"],
+        soon.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    );
+    assert_eq!(body["key_expiry_warning"], true, "14 days left: warn");
+
+    let later = (Utc::now() + Duration::days(16))
+        .with_nanosecond(0)
+        .unwrap();
+    let body = status_with_key(Some(later)).await;
+    assert_eq!(
+        body["key_valid_to"],
+        later.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    );
+    assert_eq!(
+        body["key_expiry_warning"], false,
+        "16 days left: no warning"
+    );
+
+    let expired = (Utc::now() - Duration::days(1)).with_nanosecond(0).unwrap();
+    let body = status_with_key(Some(expired)).await;
+    assert_eq!(body["key_expiry_warning"], true, "an expired key warns");
+
+    let body = status_with_key(None).await;
+    assert!(body["key_valid_to"].is_null(), "no key loaded: null");
+    assert_eq!(body["key_expiry_warning"], false);
+    // The fields are additive: everything the route reported before is still there.
+    assert_eq!(body["fiscal_number"], FN);
+    assert_eq!(body["shift_state"], "CLOSED");
 }
