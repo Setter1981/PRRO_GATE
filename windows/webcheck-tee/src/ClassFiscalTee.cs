@@ -20,7 +20,6 @@ using System.Diagnostics;
 using System.Reflection;
 using System.Runtime.ExceptionServices;
 using System.Runtime.InteropServices;
-using System.Threading;
 
 namespace PrroWebCheckTee
 {
@@ -31,14 +30,13 @@ namespace PrroWebCheckTee
     public partial class ClassFiscalTee
     {
         private readonly object _real;
-        private static long _callNumber;
 
         public ClassFiscalTee()
         {
             // No fallback: without the real WebCheck there is nothing to answer 1С with, and
             // pretending otherwise would be the worst thing this class could do. The exception
             // reaches 1С as "the object could not be created", as if WebCheck were missing.
-            _real = RealWebCheck.Create();
+            _real = RealWebCheck.Create(RealWebCheck.ClassFiscalValue, typeof(ClassFiscalTee).GUID);
         }
 
         /// <summary>For tests: wrap an object that is already there. Not visible to COM.</summary>
@@ -89,7 +87,7 @@ namespace PrroWebCheckTee
             }
             watch.Stop();
 
-            Record(startedAt, verb, arguments, result, thrown, watch.ElapsedMilliseconds);
+            Recorder.Record(startedAt, verb, arguments, null, result, thrown, watch.ElapsedMilliseconds);
 
             if (thrown != null)
             {
@@ -98,39 +96,6 @@ namespace PrroWebCheckTee
                 ExceptionDispatchInfo.Capture(thrown).Throw();
             }
             return result;
-        }
-
-        private static void Record(
-            DateTimeOffset startedAt,
-            string verb,
-            string[] arguments,
-            object result,
-            Exception thrown,
-            long elapsedMilliseconds)
-        {
-            try
-            {
-                string returned = null;
-                if (thrown == null && result != null)
-                {
-                    returned = result is bool ? ((bool)result ? "true" : "false") : result.ToString();
-                }
-                string line = SpoolLine.Build(
-                    startedAt,
-                    Process.GetCurrentProcess().Id,
-                    Interlocked.Increment(ref _callNumber),
-                    verb,
-                    arguments,
-                    returned,
-                    thrown == null ? null : thrown.GetType().FullName + ": " + thrown.Message,
-                    elapsedMilliseconds);
-                SpoolFile.Append(line, startedAt);
-            }
-            catch
-            {
-                // Recording is best-effort by contract. A full disk, a locked file, a missing
-                // directory: 1С's call has already been answered by WebCheck and stays so.
-            }
         }
 
         private object GetField(string name)

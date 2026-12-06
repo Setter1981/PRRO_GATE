@@ -44,20 +44,29 @@ namespace PrroWebCheckTee
         /// pointed at BEFORE the tee took the ProgID over.
         /// </summary>
         private const string SettingsKey = @"SOFTWARE\PrroWebCheckTee";
-        private const string RealClsidValue = "RealClsid";
 
-        public static object Create()
+        /// <summary>Registry value holding the real class behind `WebCheck.ClassFiscal`.</summary>
+        public const string ClassFiscalValue = "RealClsid";
+
+        /// <summary>Registry value holding the real class behind `AddIn.vk_WebCheck`.</summary>
+        public const string AddInValue = "RealAddInClsid";
+
+        /// <summary>
+        /// Create the real WebCheck object whose CLSID the installer recorded under
+        /// `valueName`. `own` is the CLSID of the tee class asking — never to be created here.
+        /// </summary>
+        public static object Create(string valueName, Guid own)
         {
-            string clsid = ReadRealClsid();
+            string clsid = ReadRealClsid(valueName);
             if (string.IsNullOrEmpty(clsid))
             {
                 throw new InvalidOperationException(
-                    "PrroWebCheckTee: the CLSID of the real WebCheck.ClassFiscal is not recorded "
-                    + @"(HKLM\" + SettingsKey + @"\" + RealClsidValue + "). Run install.ps1, or uninstall.ps1 to "
+                    "PrroWebCheckTee: the CLSID of the real WebCheck class is not recorded "
+                    + @"(HKLM\" + SettingsKey + @"\" + valueName + "). Run install.ps1, or uninstall.ps1 to "
                     + "give the ProgID back to WebCheck.");
             }
             Guid real = new Guid(clsid);
-            if (real == typeof(ClassFiscalTee).GUID)
+            if (real == own)
             {
                 // The recorded CLSID is the tee's own: creating it would recurse until the
                 // stack dies inside 1С.
@@ -67,7 +76,7 @@ namespace PrroWebCheckTee
             return Activator.CreateInstance(Type.GetTypeFromCLSID(real, true));
         }
 
-        private static string ReadRealClsid()
+        private static string ReadRealClsid(string valueName)
         {
             // 1С may be a 32-bit or a 64-bit process; the installer writes both registry views.
             foreach (RegistryView view in new[] { RegistryView.Default, RegistryView.Registry32, RegistryView.Registry64 })
@@ -77,7 +86,7 @@ namespace PrroWebCheckTee
                     using (RegistryKey hklm = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, view))
                     using (RegistryKey key = hklm.OpenSubKey(SettingsKey))
                     {
-                        string value = key == null ? null : key.GetValue(RealClsidValue) as string;
+                        string value = key == null ? null : key.GetValue(valueName) as string;
                         if (!string.IsNullOrEmpty(value))
                         {
                             return value;
@@ -90,6 +99,59 @@ namespace PrroWebCheckTee
                 }
             }
             return null;
+        }
+    }
+
+    /// <summary>Turns one finished call into one spool line. Never throws.</summary>
+    internal static class Recorder
+    {
+        private static long _callNumber;
+
+        public static void Record(
+            DateTimeOffset startedAt,
+            string verb,
+            string[] arguments,
+            string[] outArguments,
+            object result,
+            Exception thrown,
+            long elapsedMilliseconds)
+        {
+            try
+            {
+                string line = SpoolLine.Build(
+                    startedAt,
+                    System.Diagnostics.Process.GetCurrentProcess().Id,
+                    Interlocked.Increment(ref _callNumber),
+                    verb,
+                    arguments,
+                    outArguments,
+                    thrown == null ? Text(result) : null,
+                    thrown == null ? null : thrown.GetType().FullName + ": " + thrown.Message,
+                    elapsedMilliseconds);
+                SpoolFile.Append(line, startedAt);
+            }
+            catch
+            {
+                // Recording is best-effort by contract. A full disk, a locked file, a missing
+                // directory: the caller's call has already been answered by WebCheck and stays so.
+            }
+        }
+
+        /// <summary>A value as it is written to the spool: culture-independent text, or null.</summary>
+        public static string Text(object value)
+        {
+            if (value == null)
+            {
+                return null;
+            }
+            if (value is bool)
+            {
+                return (bool)value ? "true" : "false";
+            }
+            IFormattable formattable = value as IFormattable;
+            return formattable != null
+                ? formattable.ToString(null, System.Globalization.CultureInfo.InvariantCulture)
+                : value.ToString();
         }
     }
 

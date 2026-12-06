@@ -67,7 +67,36 @@ namespace PrroWebCheckTee
             {
                 result[2] = Redacted;
             }
+            if (verb != null && verb.StartsWith(AddInPrefix, StringComparison.Ordinal))
+            {
+                RedactNamedValues(result);
+            }
             return result;
+        }
+
+        /// <summary>Verbs recorded from the equipment-driver add-in start with this.</summary>
+        public const string AddInPrefix = "AddIn.";
+
+        /// <summary>
+        /// The add-in passes settings as two positional parameters, name then value —
+        /// `SetP("keypass", "…")` (vk_WebCheck.cs, method 0). So in an add-in call, a short
+        /// parameter that NAMES a password hides the parameter that follows it.
+        /// </summary>
+        private static void RedactNamedValues(string[] values)
+        {
+            for (int i = 0; i + 1 < values.Length; i++)
+            {
+                string name = values[i];
+                if (name == null || name.Length > 64 || name.IndexOf('<') >= 0)
+                {
+                    continue;
+                }
+                if (name.IndexOf("pass", StringComparison.OrdinalIgnoreCase) >= 0
+                    || name.IndexOf("парол", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    values[i + 1] = Redacted;
+                }
+            }
         }
 
         /// <summary>
@@ -80,6 +109,24 @@ namespace PrroWebCheckTee
             long callNumber,
             string verb,
             string[] arguments,
+            string returned,
+            string error,
+            long elapsedMilliseconds)
+        {
+            return Build(startedAt, processId, callNumber, verb, arguments, null, returned, error, elapsedMilliseconds);
+        }
+
+        /// <summary>
+        /// The same, with the parameters as they were AFTER the call (`out`) — the add-in hands
+        /// results back through its parameters. `outArguments == null` leaves the field out.
+        /// </summary>
+        public static string Build(
+            DateTimeOffset startedAt,
+            int processId,
+            long callNumber,
+            string verb,
+            string[] arguments,
+            string[] outArguments,
             string returned,
             string error,
             long elapsedMilliseconds)
@@ -102,7 +149,24 @@ namespace PrroWebCheckTee
                 }
                 AppendString(sb, args[i]);
             }
-            sb.Append("],\"ret\":");
+            sb.Append(']');
+            if (outArguments != null)
+            {
+                // Redacted against the names in the INPUT too: `SetP("keypass", …)` comes back
+                // with the same two parameters.
+                string[] outs = RedactArguments(verb, outArguments);
+                sb.Append(",\"out\":[");
+                for (int i = 0; i < outs.Length; i++)
+                {
+                    if (i > 0)
+                    {
+                        sb.Append(',');
+                    }
+                    AppendString(sb, outs[i]);
+                }
+                sb.Append(']');
+            }
+            sb.Append(",\"ret\":");
             // A return value is WebCheck's own output, but `GetSettingsINI` can hand back a
             // stored secret, so it goes through the same filter.
             AppendString(sb, Redact(returned));
