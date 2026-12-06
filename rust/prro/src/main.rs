@@ -1056,33 +1056,27 @@ async fn main() -> anyhow::Result<()> {
                 tsp,
                 min_offline_codes,
                 max_offline_codes,
-            } => {
-                let fiscal_mode = prro::db::models::enums::FiscalMode::from_sql_str(&fiscal_mode)
-                    .ok_or_else(|| {
-                    anyhow::anyhow!("--fiscal-mode must be `test` or `prod`, got {fiscal_mode:?}")
-                })?;
-                w4z0_dispatch(
-                    prro::admin_w4_z0::run_add_fn(
-                        &config,
-                        prro::db::repositories::fiscal_number_config::NewFnConfig {
-                            fiscal_number,
-                            tax_number,
-                            vat_payer_inn,
-                            fiscal_mode,
-                            org_name,
-                            point_name,
-                            org_address,
-                            tsp_enabled: tsp,
-                            offline_enabled: !no_offline,
-                            national_check_enabled: national_check,
-                            min_offline_codes,
-                            max_offline_codes,
-                        },
-                    )
-                    .await,
-                    "add-fn",
+            } => w4z0_dispatch(
+                prro::admin_w4_z0::run_add_fn(
+                    &config,
+                    prro::admin_w4_z0::AddFnArgs {
+                        fiscal_number,
+                        tax_number,
+                        fiscal_mode,
+                        vat_payer_inn,
+                        org_name,
+                        point_name,
+                        org_address,
+                        no_offline,
+                        national_check,
+                        tsp,
+                        min_offline_codes,
+                        max_offline_codes,
+                    },
                 )
-            }
+                .await,
+                "add-fn",
+            ),
             AdminCmd::BootstrapDefaults {
                 config,
                 fiscal_number,

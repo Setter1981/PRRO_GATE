@@ -7,7 +7,7 @@
 
 use std::path::Path;
 
-use prro::admin_w4_z0::{add_fn, bootstrap_defaults, CfgAdminError};
+use prro::admin_w4_z0::{add_fn, bootstrap_defaults, run_add_fn, AddFnArgs, CfgAdminError};
 use prro::config::AppConfig;
 use prro::db::models::enums::FiscalMode;
 use prro::db::repositories::fiscal_number_config::{self as fn_cfg, NewFnConfig};
@@ -286,4 +286,160 @@ async fn add_fn_accepts_the_boundary_values() {
         .expect("12-digit tax number");
 
     assert_eq!(fn_rows(&app).await, 2);
+}
+
+fn args() -> AddFnArgs {
+    AddFnArgs {
+        fiscal_number: FN.into(),
+        tax_number: "13667753".into(),
+        fiscal_mode: "test".into(),
+        vat_payer_inn: Some("123456789012".into()),
+        org_name: Some("ТОВ Тест".into()),
+        point_name: Some("Магазин 1".into()),
+        org_address: Some("м. Київ".into()),
+        no_offline: false,
+        national_check: false,
+        tsp: false,
+        min_offline_codes: 100,
+        max_offline_codes: 500,
+    }
+}
+
+/// Each flag lands in ITS column, with the right polarity. One flag is raised per case, so a
+/// swapped pair or an inverted `--no-offline` cannot pass.
+#[test]
+fn add_fn_args_map_every_flag_to_its_own_column() {
+    let plain = args().into_new_fn_config().expect("plain");
+    assert_eq!(
+        (
+            plain.offline_enabled,
+            plain.national_check_enabled,
+            plain.tsp_enabled
+        ),
+        (true, false, false),
+        "no flags: offline allowed, nothing else on"
+    );
+    assert_eq!(plain.fiscal_number, FN);
+    assert_eq!(plain.tax_number, "13667753");
+    assert_eq!(plain.fiscal_mode, FiscalMode::Test);
+    assert_eq!(plain.vat_payer_inn.as_deref(), Some("123456789012"));
+    assert_eq!(plain.org_name.as_deref(), Some("ТОВ Тест"));
+    assert_eq!(plain.point_name.as_deref(), Some("Магазин 1"));
+    assert_eq!(plain.org_address.as_deref(), Some("м. Київ"));
+    assert_eq!(
+        (plain.min_offline_codes, plain.max_offline_codes),
+        (100, 500)
+    );
+
+    let mut a = args();
+    a.no_offline = true;
+    let n = a.into_new_fn_config().expect("--no-offline");
+    assert_eq!(
+        (n.offline_enabled, n.national_check_enabled, n.tsp_enabled),
+        (false, false, false),
+        "--no-offline turns offline OFF and touches nothing else"
+    );
+
+    let mut a = args();
+    a.national_check = true;
+    let n = a.into_new_fn_config().expect("--national-check");
+    assert_eq!(
+        (n.offline_enabled, n.national_check_enabled, n.tsp_enabled),
+        (true, true, false)
+    );
+
+    let mut a = args();
+    a.tsp = true;
+    let n = a.into_new_fn_config().expect("--tsp");
+    assert_eq!(
+        (n.offline_enabled, n.national_check_enabled, n.tsp_enabled),
+        (true, false, true)
+    );
+
+    let mut a = args();
+    a.fiscal_mode = "prod".into();
+    assert_eq!(
+        a.into_new_fn_config().expect("prod").fiscal_mode,
+        FiscalMode::Prod
+    );
+}
+
+/// There is no default mode and no leniency: anything but `test` / `prod` is a usage error.
+#[test]
+fn add_fn_args_refuse_an_unknown_fiscal_mode() {
+    for bad in ["", "live", "TEST", "Prod", "test "] {
+        let mut a = args();
+        a.fiscal_mode = bad.into();
+        let err = a.into_new_fn_config().expect_err("must be refused");
+        assert!(
+            matches!(&err, CfgAdminError::InvalidFiscalMode(m) if m == bad),
+            "{bad:?}: wrong refusal {err:?}"
+        );
+        assert_eq!(err.exit_code(), 64, "{bad:?}: a usage error");
+    }
+}
+
+/// The path the operator actually runs: `prro admin add-fn --config <file>`. The wrapper
+/// reads the config file, takes the single-instance lock, opens both databases, registers
+/// the FN and releases the lock again.
+#[tokio::test]
+async fn run_add_fn_registers_through_the_config_file_and_releases_the_lock() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cfg_path = dir.path().join("prro.toml");
+    let cfg_text = format!(
+        r#"
+app_name = "prro"
+version = "0.1.0"
+
+[database]
+db_path = "{db}"
+secure_db_path = "{secure}"
+
+[admin_ui]
+enabled = false
+listen = "127.0.0.1:8081"
+"#,
+        db = slashes(&dir.path().join("main.db")),
+        secure = slashes(&dir.path().join("secure.db")),
+    );
+    std::fs::write(&cfg_path, &cfg_text).expect("write config");
+
+    // Migrate both databases, then stop: the wrapper needs the lock for itself.
+    let app = App::boot(AppConfig::from_toml(&cfg_text).expect("parse cfg"))
+        .await
+        .expect("boot");
+    drop(app);
+
+    run_add_fn(&cfg_path, args())
+        .await
+        .expect("add-fn through the config file");
+
+    // A second run reaches the database again (so the lock WAS released) and is refused as a
+    // duplicate — not as a lock or infrastructure error.
+    let again = run_add_fn(&cfg_path, args()).await.expect_err("second run");
+    assert!(
+        matches!(&again, CfgAdminError::DuplicateFiscalNumber(f) if f == FN),
+        "second run: {again:?}"
+    );
+
+    let pool = prro::db::open_pool(&dir.path().join("main.db"))
+        .await
+        .expect("reopen main db");
+    let got = fn_cfg::get(&pool, FN)
+        .await
+        .expect("read back")
+        .expect("the row was written by the wrapper");
+    assert_eq!(got.tax_number, "13667753");
+    assert_eq!(got.fiscal_mode, FiscalMode::Test);
+    assert!(got.offline_enabled);
+    pool.close().await;
+
+    let missing = run_add_fn(&dir.path().join("no-such.toml"), args())
+        .await
+        .expect_err("missing config file");
+    assert!(
+        matches!(missing, CfgAdminError::Infrastructure(_)),
+        "a missing config file is an infrastructure error: {missing:?}"
+    );
+    assert_eq!(missing.exit_code(), 66);
 }

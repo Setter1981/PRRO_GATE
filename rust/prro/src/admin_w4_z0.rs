@@ -125,6 +125,9 @@ pub enum CfgAdminError {
     #[error("admin: offline code range min={0} max={1} is invalid (need 0 <= min <= max)")]
     InvalidOfflineCodeRange(i64, i64),
 
+    #[error("admin: --fiscal-mode must be `test` or `prod`, got {0:?}")]
+    InvalidFiscalMode(String),
+
     #[error("admin(w4-z0): infrastructure: {0}")]
     Infrastructure(String),
 }
@@ -1127,10 +1130,55 @@ fn all_digits(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
 }
 
-pub async fn run_add_fn(
-    cfg: &Path,
-    new: crate::db::repositories::fiscal_number_config::NewFnConfig,
-) -> Result<(), CfgAdminError> {
+/// The `admin add-fn` command line, as parsed. The flag-to-row mapping lives HERE, in the
+/// library, and not in `main.rs`: a swapped or inverted flag would register a register with
+/// the wrong offline / national-receipt / TSP setting, and code in `main.rs` is reached by
+/// no test and by no mutation run.
+#[derive(Debug, Clone)]
+pub struct AddFnArgs {
+    pub fiscal_number: String,
+    pub tax_number: String,
+    /// `test` or `prod`, as typed.
+    pub fiscal_mode: String,
+    pub vat_payer_inn: Option<String>,
+    pub org_name: Option<String>,
+    pub point_name: Option<String>,
+    pub org_address: Option<String>,
+    /// `--no-offline`: the register may NOT work offline.
+    pub no_offline: bool,
+    pub national_check: bool,
+    pub tsp: bool,
+    pub min_offline_codes: i64,
+    pub max_offline_codes: i64,
+}
+
+impl AddFnArgs {
+    /// Map the command line onto the row to insert. Refuses an unknown `--fiscal-mode`
+    /// (there is no default: `test` and `prod` are different registers).
+    pub fn into_new_fn_config(
+        self,
+    ) -> Result<crate::db::repositories::fiscal_number_config::NewFnConfig, CfgAdminError> {
+        let fiscal_mode = crate::db::models::enums::FiscalMode::from_sql_str(&self.fiscal_mode)
+            .ok_or_else(|| CfgAdminError::InvalidFiscalMode(self.fiscal_mode.clone()))?;
+        Ok(crate::db::repositories::fiscal_number_config::NewFnConfig {
+            fiscal_number: self.fiscal_number,
+            tax_number: self.tax_number,
+            vat_payer_inn: self.vat_payer_inn,
+            fiscal_mode,
+            org_name: self.org_name,
+            point_name: self.point_name,
+            org_address: self.org_address,
+            tsp_enabled: self.tsp,
+            offline_enabled: !self.no_offline,
+            national_check_enabled: self.national_check,
+            min_offline_codes: self.min_offline_codes,
+            max_offline_codes: self.max_offline_codes,
+        })
+    }
+}
+
+pub async fn run_add_fn(cfg: &Path, args: AddFnArgs) -> Result<(), CfgAdminError> {
+    let new = args.into_new_fn_config()?;
     with_pools!(cfg, pm, ps, { add_fn(&pm, &ps, &new).await })
 }
 
