@@ -126,10 +126,11 @@ pub fn http_status_for_error_code(code: &str) -> u16 {
         | "MISSING_PAYMENT_METHOD"
         | "INACTIVE_PAYMENT_METHOD"
         | "PAYMENT_SLOT_KIND_MISMATCH"
-        | "ACQUIRER_SLIP_DEFERRED"
+        | "ACQUIRER_SLIP_ON_CASH"
+        | "ACQUIRER_SLIP_FORM_MISMATCH"
         // PR-R / STOP-R1 — a non-null return_check_number the compact wire
         // dialect can't carry; fail-closed client-payload fault (like the
-        // raw_frames/acquirer_slip family), not a 5xx.
+        // raw_frames family), not a 5xx.
         | "RETURN_CHECK_NUMBER_NOT_SUPPORTED"
         | "NO_OPEN_SHIFT"
         // RS-3 A2 (T1) — ShiftGuardRefused carries one of these specific
@@ -317,7 +318,8 @@ fn convert_error_code(e: &ConvertError) -> &'static str {
         ConvertError::MissingPaymentMethod { .. } => "MISSING_PAYMENT_METHOD",
         ConvertError::InactivePaymentMethod { .. } => "INACTIVE_PAYMENT_METHOD",
         ConvertError::PaymentSlotKindMismatch { .. } => "PAYMENT_SLOT_KIND_MISMATCH",
-        ConvertError::AcquirerSlipMappingDeferred { .. } => "ACQUIRER_SLIP_DEFERRED",
+        ConvertError::AcquirerSlipOnCashPayment { .. } => "ACQUIRER_SLIP_ON_CASH",
+        ConvertError::AcquirerSlipFormMismatch { .. } => "ACQUIRER_SLIP_FORM_MISMATCH",
         ConvertError::ReturnCheckNumberNotSupported => "RETURN_CHECK_NUMBER_NOT_SUPPORTED",
         // L1 INV-21 — pre-inbox refuse, row-less.
         ConvertError::CashInsufficient { .. } => "CASH_INSUFFICIENT",
@@ -1637,12 +1639,12 @@ mod tests {
     ///     returns a non-422 error, but crucially the inbox row IS written
     ///     (the command passed the policy gate and entered the inbox).
     ///
-    /// (2) An `acquirer_slip`-carrying CASHLESS payment stays fail-closed
-    ///     (422 `ACQUIRER_SLIP_DEFERRED`, never minted → no EPZ turnover to
-    ///     report) — EPZ remains STOP-S2 closed.
-    ///
-    /// `CASH_WITHDRAWAL` (EPZ) also stays `UNSUPPORTED_COMMAND` (verified by
-    /// `unsupported_command_is_rejected_422_without_inbox_row`).
+    /// (2) A CASHLESS payment that carries an `acquirer_slip` reaches the
+    ///     write path too.  Its Z-half is the payment-form sum (`<M>`), which
+    ///     the Z report already aggregates; `<EPZ>` counts cash advances only
+    ///     (WebCheck `Reports.cs:281`, `DOCTYPE = '-8'`) and is aggregated
+    ///     since the cash-advance slice.  Both are pinned in
+    ///     `tests/acquirer_slip_on_sale.rs`.
     ///
     /// Flag-independent (guards, not the flag) — GREEN under a flag revert.
     #[tokio::test]
@@ -1681,10 +1683,9 @@ mod tests {
             other => panic!("expected Error(NOT_IMPLEMENTED), got {other:?}"),
         }
 
-        // (2) An acquirer_slip-carrying CASHLESS payment → 422 ACQUIRER_SLIP_DEFERRED
-        // (the EPZ-half premise: no card-slip doc ever mints, so EPZ turnover is
-        // legitimately zero).  Seed the CASHLESS_1 slot (index 2, non-cash) so
-        // convert reaches the acquirer_slip fail-closed check.
+        // (2) A CASHLESS payment with an acquirer_slip reaches the write path
+        // (501 from the stub), not a 422 at conversion.  Seed the CASHLESS_1
+        // slot (index 2, non-cash) the slip rides on.
         payment_methods::insert(
             &secure,
             &NewPaymentMethod {
@@ -1704,7 +1705,7 @@ mod tests {
                   "goods":[{{"name":"Bread","quantity_milli":1000,"price_kopecks":10000,
                             "tax_group_1":0,"tax_group_2":0,"article_code":42}}],
                   "payments":[{{"type":"CASHLESS_1","amount_kopecks":10000,
-                    "acquirer_slip":{{"payment_form_index":1,"merchant_id":"M","terminal_id":"T",
+                    "acquirer_slip":{{"payment_form_index":2,"merchant_id":"M","terminal_id":"T",
                       "operation_type":"SALE","pan":"****1234","approval_code":"OK",
                       "payment_system":"VISA","transaction_code":"TX","fee_kopecks":0,
                       "cashier_signature_placeholder":false,
@@ -1713,23 +1714,19 @@ mod tests {
         ));
         let r = handle_command(&cmd, FN, drv(), Protocol::Rest, &main, &secure, &wp).await;
         assert_eq!(
-            r.http_status, 422,
-            "an acquirer_slip payment must stay fail-closed"
+            r.http_status, 501,
+            "a card payment with an acquirer_slip must reach the write path"
         );
         match r.body {
-            IngressBody::Error(e) => assert_eq!(e.error_code, "ACQUIRER_SLIP_DEFERRED"),
-            other => panic!("expected ACQUIRER_SLIP_DEFERRED, got {other:?}"),
+            IngressBody::Error(e) => assert_eq!(e.error_code, "NOT_IMPLEMENTED"),
+            other => panic!("expected NOT_IMPLEMENTED, got {other:?}"),
         }
-        // Neither the acquirer_slip SELL nor the SERVICE_IN (which was released
-        // by NotImplemented) leaves a row in the inbox at rest.
+        // Both commands were released by NotImplemented: no inbox row at rest.
         let c: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM ingress_inbox")
             .fetch_one(&main)
             .await
             .unwrap();
-        assert_eq!(
-            c, 0,
-            "acquirer_slip guard must not mint an inbox row; SERVICE_IN row was released by NotImplemented"
-        );
+        assert_eq!(c, 0, "both inbox rows were released by NotImplemented");
     }
 
     /// A convert failure (SELL with empty goods → `EMPTY_GOODS`) is rejected
@@ -1795,7 +1792,7 @@ mod tests {
     /// PR-R / STOP-R1 ruling — a RETURN carrying a non-null
     /// `return_check_number` is rejected 422 RETURN_CHECK_NUMBER_NOT_SUPPORTED
     /// (the convert guard is hoisted ABOVE the doc-type match, same fail-closed
-    /// posture as `raw_frames` / `acquirer_slip`) and leaves NO inbox row —
+    /// posture as `raw_frames`) and leaves NO inbox row —
     /// strictly pre-mint.  The compact `<C T=>` dialect does not carry
     /// ORDERRETNUM (Python-prod 4yr + WebCheck never emit it), so the gateway
     /// refuses the field typed rather than silently dropping it (fail-open,
