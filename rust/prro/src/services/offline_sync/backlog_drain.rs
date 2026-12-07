@@ -2563,6 +2563,86 @@ pub(crate) async fn escalate_fn_to_manual_recon(
     Ok(EscalationOutcome::Escalated)
 }
 
+/// A pending-drain shift whose ANCHOR lifecycle document is dead, escalated to
+/// `RequiresManualReconciliation` (STOP-O3-1 fix (b); edges 6 / 14, spec §16.7 family 1).
+///
+/// A shift resting in `OpenedLocalPendingDrain` / `ClosingLocalPendingDrain` leaves that state
+/// only when its anchor drains (offline `SHIFT_OPEN` for OLPD; offline `SHIFT_CLOSE` /
+/// `Z_REPORT` for CLPD — edge 5 / 13). If every such document of the shift is `ABORTED` /
+/// `REJECTED` / `CANCELLED` — none in flight, none locally issued — the exit can never fire.
+/// This is the predicate the ledger oracle reports as `OrphanedPendingDrainShift`
+/// (`db/invariant_scan.rs`), and the ONE implementation of acting on it:
+///
+/// * boot sweep SW-2 (`boot_phase.rs`) — the backstop for a crash before the escalation;
+/// * operator completion (`admin::resolve_operator_pending`, bd PRRO_GATE-wcq) — a
+///   `NotAcceptedOffline` ruling cancels every later offline document of the session, and
+///   that cohort can contain the shift's own Z or SHIFT_OPEN.
+///
+/// `Ok(None)` when the shift is not pending-drain, has a live anchor, or `ns` carries no
+/// `current_shift_id` (the `ShiftStateMirrorDrift` class, the scan's to report). Idempotent
+/// through [`escalate_fn_to_manual_recon`].
+pub(crate) async fn escalate_orphaned_pending_drain_shift(
+    pool: &SqlitePool,
+    fiscal_number: &str,
+    ns: &crate::db::repositories::node_state::NodeStateRow,
+    failure_class: &str,
+    event_name: &'static str,
+    no_shift_event: &'static str,
+) -> Result<Option<EscalationOutcome>, BootError> {
+    let anchor_types: &str = match ns.shift_state {
+        ShiftState::OpenedLocalPendingDrain => "('SHIFT_OPEN')",
+        ShiftState::ClosingLocalPendingDrain => "('SHIFT_CLOSE','Z_REPORT')",
+        _ => return Ok(None),
+    };
+    let Some(shift_id) = ns.current_shift_id else {
+        return Ok(None);
+    };
+    let live_anchor_count: i64 = sqlx::query_scalar(&format!(
+        "SELECT COUNT(*) FROM fiscal_documents \
+         WHERE fiscal_number = ? AND shift_id = ? \
+           AND doc_type IN {anchor_types} \
+           AND state NOT IN ('ABORTED','REJECTED','CANCELLED')"
+    ))
+    .bind(fiscal_number)
+    .bind(crate::db::types::DbShiftId(shift_id))
+    .fetch_one(pool)
+    .await
+    .map_err(BootError::Database)?;
+    if live_anchor_count != 0 {
+        return Ok(None);
+    }
+    // Forensic anchor: the latest dead lifecycle doc, if any.
+    let dead_anchor: Option<Vec<u8>> = sqlx::query_scalar(&format!(
+        // ordering-justified: `ux_fd_fn_lnd(fiscal_number, lnd)` is UNIQUE and this query is
+        // scoped to a single shift of one `fiscal_number`, so `lnd` is unique here.
+        "SELECT document_id FROM fiscal_documents \
+         WHERE fiscal_number = ? AND shift_id = ? \
+           AND doc_type IN {anchor_types} \
+         ORDER BY lnd DESC LIMIT 1"
+    ))
+    .bind(fiscal_number)
+    .bind(crate::db::types::DbShiftId(shift_id))
+    .fetch_optional(pool)
+    .await
+    .map_err(BootError::Database)?;
+    let anchor_doc_id = dead_anchor
+        .and_then(|b| <[u8; 16]>::try_from(b.as_slice()).ok())
+        .map(DocumentId::from_bytes)
+        .unwrap_or(DocumentId::from_bytes([0u8; 16]));
+    escalate_fn_to_manual_recon(
+        pool,
+        fiscal_number,
+        ns,
+        anchor_doc_id,
+        failure_class,
+        0,
+        event_name,
+        no_shift_event,
+    )
+    .await
+    .map(Some)
+}
+
 /// W9b C4 drain manual-escalation wrapper — preserves the
 /// `OFFLINE_DRAIN_HALTED_ESCALATE_MANUAL` event.  Caller (drain loop) returns
 /// the current summary IMMEDIATELY after (subsequent backlog docs are NOT

@@ -295,6 +295,9 @@ pub struct ResolveOutcome {
     pub server_fiscal_no: Option<String>,
     /// gap-4b offline-cohort successors cancelled (non-zero only for an offline not-accepted).
     pub cancelled_cohort_count: usize,
+    /// bd PRRO_GATE-wcq — the ruling left the pending-drain shift without its anchor document
+    /// (it was in the cancelled cohort), and the shift was escalated to manual reconciliation.
+    pub orphaned_shift_escalated: bool,
 }
 
 /// A′.3 PR-O1 — outcome of a successful `go_offline` (the mode flip +
@@ -596,6 +599,48 @@ pub async fn resolve_operator_pending(
         Err(other) => AdminError::Infrastructure(format!("resolve envelope: {other}")),
     })?;
 
+    // (3) bd PRRO_GATE-wcq — a `NotAcceptedOffline` ruling cancels every later offline document
+    // of the session, and that cohort can contain the shift's own Z (or SHIFT_OPEN). The shift
+    // then rests in `ClosingLocalPendingDrain` / `OpenedLocalPendingDrain` with nothing left to
+    // drain it out. Boot sweep SW-2 escalates such a shift to manual reconciliation; do the same
+    // here, at once, so the ledger is not left for the next start in a state its own oracle
+    // reports (`OrphanedPendingDrainShift`). Own transaction, AFTER the completion committed —
+    // the same best-effort shape as the abort path (fix (b)): a failure here must not turn a
+    // committed ruling into an error, and the boot sweep re-runs the escalation idempotently.
+    let orphaned_shift_escalated = match crate::db::repositories::node_state::get(pool, fiscal_number).await {
+        Ok(Some(ns)) => {
+            match crate::services::offline_sync::backlog_drain::escalate_orphaned_pending_drain_shift(
+                pool,
+                fiscal_number,
+                &ns,
+                "orphaned_pending_drain_shift",
+                "OPERATOR_COMPLETION_ORPHANED_PENDING_DRAIN_SHIFT_ESCALATE_MANUAL",
+                "OPERATOR_COMPLETION_ORPHANED_PENDING_DRAIN_SHIFT_NO_SHIFT",
+            )
+            .await
+            {
+                Ok(outcome) => outcome.is_some(),
+                Err(e) => {
+                    tracing::error!(
+                        fiscal_number,
+                        error = %format!("{e:?}"),
+                        "operator completion: orphaned pending-drain shift escalation failed — boot SW-2 re-runs it"
+                    );
+                    false
+                }
+            }
+        }
+        Ok(None) => false,
+        Err(e) => {
+            tracing::error!(
+                fiscal_number,
+                error = %format!("{e:#}"),
+                "operator completion: node_state read failed — boot SW-2 re-runs the orphan check"
+            );
+            false
+        }
+    };
+
     let mode_target = match result.mode_target {
         ModeTarget::Online => "ONLINE",
         ModeTarget::GoingOnline => "GOING_ONLINE",
@@ -609,6 +654,7 @@ pub async fn resolve_operator_pending(
         seed_advanced: result.seed_advanced,
         server_fiscal_no: result.server_fiscal_no,
         cancelled_cohort_count: result.cancelled_cohort.len(),
+        orphaned_shift_escalated,
     })
 }
 
