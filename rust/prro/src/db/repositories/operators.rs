@@ -186,6 +186,23 @@ pub async fn find_active_operator(
     Ok(row.map(Into::into))
 }
 
+/// Point an ACTIVE operator row at another key file. Returns whether a row was changed
+/// (`false`: no active row with this `id`). Only `key_path` moves — the cashier, the register
+/// and the stored password stay what they are.
+pub async fn set_key_path(
+    pool: &SqlitePool,
+    id: i64,
+    key_path: &str,
+) -> Result<bool, OperatorsRepoError> {
+    let changed = sqlx::query("UPDATE operators SET key_path = ? WHERE id = ? AND is_active = 1")
+        .bind(key_path)
+        .bind(id)
+        .execute(pool)
+        .await?
+        .rows_affected();
+    Ok(changed == 1)
+}
+
 /// List every operator row regardless of `is_active`.  Ordering is
 /// unspecified at the SQL layer; callers must sort if order matters.
 pub async fn list_all(pool: &SqlitePool) -> Result<Vec<OperatorRow>, OperatorsRepoError> {

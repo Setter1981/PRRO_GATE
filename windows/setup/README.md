@@ -33,8 +33,11 @@ overrides where the mirror reads the recording — both used by the check below)
 
 One register = one gateway. A register another gateway instance has already issued documents
 on must not be set up here from scratch (its numbering and chain live in that instance's
-database); moving such a database needs the operator's key path changed, for which there is no
-command yet.
+database). It is MOVED instead: stop that instance for good, copy its two database files into
+`%ProgramData%\PrroWebCheckRig\gateway\var`, write `prro.toml` and `rehearsal.settings.json`
+by hand (the shapes `gateway-setup.cmd` writes), and run `prro.exe admin
+set-operator-key-path` with the key's Windows path (FIRST_RUN_RUNBOOK.md, 2c). Not scripted in
+the kit and not driven on Windows.
 
 Verified on Windows 11 (2026-12-06): `setup.ps1 -DryRun` in a 64-bit and a 32-bit PowerShell
 (install folder resolves to the real `Program Files` in both), the refusal of a real run
