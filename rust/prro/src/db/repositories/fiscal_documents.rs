@@ -2204,6 +2204,10 @@ pub struct SendInputs {
     /// `None` for online docs and for offline-origin docs where the stamp is
     /// missing (a fail-closed invariant breach surfaced by `stage_send`).
     pub offline_dps_code: Option<String>,
+    /// A RETURN's reference to the receipt it returns — the `return_check_number` of its
+    /// stored payload — for `CheckEnvelope.id_cancel`.  `None` for every other document
+    /// type and for a return that names no original.
+    pub return_check_number: Option<String>,
 }
 
 /// W7 stage 4-pre — read the minimal field set required by stage 4 in
@@ -2242,6 +2246,18 @@ pub async fn fetch_send_inputs_tx(
     .fetch_optional(&mut **tx)
     .await?;
     let Some(r) = row else { return Ok(None) };
+    // A RETURN's reference to its original lives in its stored payload (it is not a column:
+    // it is carried to DPS, never queried).  Read in the same pre-CAS fetch.
+    let return_check_number = if r.doc_type.0 == DocType::Return {
+        let payload: String =
+            sqlx::query_scalar("SELECT payload_json FROM fiscal_documents WHERE document_id = ?")
+                .bind(db_doc_id)
+                .fetch_one(&mut **tx)
+                .await?;
+        return_reference_of(&payload)
+    } else {
+        None
+    };
     Ok(Some(SendInputs {
         state: r.state.0,
         fiscal_number: r.fiscal_number,
@@ -2258,7 +2274,22 @@ pub async fn fetch_send_inputs_tx(
         previous_hash: r.previous_hash,
         unsigned_xml_sha256: r.unsigned_xml_sha256,
         mac_recovery_attempts: r.mac_recovery_attempts,
+        return_check_number,
     }))
+}
+
+/// The `return_check_number` of a stored receipt payload, if it has one.  A payload that
+/// does not parse, or carries none, yields `None`: the document was signed from this very
+/// payload, so its shape is not this function's to judge.
+pub fn return_reference_of(payload_json: &str) -> Option<String> {
+    #[derive(serde::Deserialize)]
+    struct Reference {
+        #[serde(default)]
+        return_check_number: Option<String>,
+    }
+    serde_json::from_str::<Reference>(payload_json)
+        .ok()?
+        .return_check_number
 }
 
 /// W14a-2b Commit 6 §3.7 — minimal field set `stage_offline_ack::run`

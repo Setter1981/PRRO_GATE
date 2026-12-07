@@ -432,8 +432,9 @@ fn wire_artifact_to_check_type(k: WireArtifactKind) -> DpsCheckType {
 /// consumed code_lnd`).  For pure-online M3a docs `offline_fiscal_no`
 /// is NULL and `id_offline` stays empty (DPS interprets empty as
 /// "online", per the proven Sprint-7 Python contract
-/// `dps_fiscal_server.py:196`).  `id_cancel` stays empty in W9a;
-/// the cancel slice is future work.  The W7a invariant
+/// `dps_fiscal_server.py:196`).  `id_cancel` carries a RETURN's reference to
+/// the receipt it returns (`inputs.return_check_number`) and is empty for
+/// everything else.  The W7a invariant
 /// "OfflineLocalAck implies offline_fiscal_no IS NOT NULL" is
 /// enforced upstream of this call by `run_one_attempt`'s 4-pre
 /// closure — a typed `StageSendError::OfflineFiscalNoMissing`
@@ -498,6 +499,13 @@ pub fn build_send_envelope(
     // string (DPS interprets empty as "online" per Sprint-7 contract).
     let id_offline = inputs.offline_dps_code.clone().unwrap_or_default();
 
+    // The receipt a RETURN returns, by its fiscal number — WebCheck's `idcancel`
+    // (`SubmitPtr.cs:55`).  Only a RETURN carries one; empty means "no reference".
+    let id_cancel = match inputs.doc_type {
+        DocType::Return => inputs.return_check_number.clone().unwrap_or_default(),
+        _ => String::new(),
+    };
+
     Ok(CheckEnvelope {
         rro_fn: inputs.fiscal_number.clone(),
         date_time,
@@ -505,7 +513,7 @@ pub fn build_send_envelope(
         local_number,
         check_type,
         id_offline,
-        id_cancel: String::new(),
+        id_cancel,
     })
 }
 
@@ -2252,6 +2260,7 @@ mod tests {
             mac_recovery_attempts: 0,
             // B8-3: online test docs have no offline_dps_code.
             offline_dps_code: None,
+            return_check_number: None,
         }
     }
 

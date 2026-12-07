@@ -1204,6 +1204,12 @@ struct CheckJson {
     footer_lines: Vec<String>,
     #[serde(default)]
     check_level_adjustments: Vec<CheckLevelAdjustmentJson>,
+    /// A RETURN's reference to its original receipt.  Accepted here so the
+    /// stored payload parses; it has no place in the signed XML — `stage_send`
+    /// carries it in the request (`Check.id_cancel`).
+    #[serde(default)]
+    #[allow(dead_code)]
+    return_check_number: Option<String>,
 }
 
 #[derive(Debug, serde::Deserialize)]
