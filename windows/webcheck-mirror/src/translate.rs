@@ -487,10 +487,21 @@ pub fn translate(call: &SpoolCall, config: &Config, session: &mut Session) -> Ou
             None => no_shift_seen(production_fn),
             Some(cashier) => receipt(top, test_fn, &key, cashier, config, session),
         },
-        "EPZtoCash" => not_mirrored(
-            "EPZ_NOT_MAPPED",
-            "cash advance from a card (EPZtoCash) is not translated yet",
-        ),
+        // A cash advance against a card. WebCheck turns the call into a receipt of
+        // `operationtype="-8"` itself; the same document reaches `receipt` below when 1C
+        // sends that receipt directly.
+        "EPZtoCash" => match session.cashier_by_fn.get(production_fn) {
+            None => no_shift_seen(production_fn),
+            Some(cashier) => cash_advance(
+                test_fn,
+                &key,
+                cashier,
+                config,
+                attr(top, "paymentid").unwrap_or(""),
+                attr(top, "sum").unwrap_or(""),
+                slip_of(top),
+            ),
+        },
         _ => not_mirrored(
             "MODE_SWITCH_NOT_MIRRORED",
             "the gateway decides online/offline by itself",
@@ -562,7 +573,30 @@ fn receipt(
     let is_return = match operation {
         "0" => false,
         "1" => true,
-        "8" | "-8" | "+8" => {
+        // −8 is a cash advance against a card: one payment (the card form and the sum
+        // handed out) and the terminal's requisites; the single good is a fixed label.
+        "-8" => {
+            let mut paid = elements(check, "payment")
+                .filter(|payment| decimal::kopecks(attr(*payment, "sum").unwrap_or("")) != Ok(0));
+            let (Some(payment), None) = (paid.next(), paid.next()) else {
+                return not_mirrored(
+                    "EPZ_MALFORMED",
+                    "a cash advance has exactly one payment with a sum",
+                );
+            };
+            return cash_advance(
+                test_fn,
+                key,
+                cashier,
+                config,
+                attr(payment, "id").unwrap_or(""),
+                attr(payment, "sum").unwrap_or(""),
+                acquirer_slip(check),
+            );
+        }
+        // +8 is accepted by WebCheck as well, but what document it means is not
+        // established — not guessed.
+        "8" | "+8" => {
             return not_mirrored(
                 "SERVICE_RECEIPT_NOT_MAPPED",
                 format!("operationtype {operation} (service receipt) is not translated yet"),
@@ -765,6 +799,85 @@ fn receipt(
     mirror(vec![Step::Post(command)], notes)
 }
 
+/// A cash advance against a card (видача готівки держателю ЕПЗ) → the gateway's
+/// `CASH_ADVANCE_EPZ`: no goods, one payment — the card form, the sum handed out and the
+/// terminal's requisites (`convert.rs`, `CashAdvanceEpz`).
+///
+/// `form_id` is WebCheck's payment-form id (`paymentid`; WebCheck refuses one below 2), mapped
+/// like any payment; the gateway wants a non-cash form of its own and the requisites.
+fn cash_advance(
+    test_fn: &str,
+    key: &str,
+    cashier: &str,
+    config: &Config,
+    form_id: &str,
+    sum: &str,
+    slip: Result<Option<Value>, Outcome>,
+) -> Outcome {
+    let Ok(id) = form_id.trim().parse::<u32>() else {
+        return not_mirrored(
+            "BAD_PAYMENT",
+            "a cash advance's payment form is not a number",
+        );
+    };
+    let amount = match decimal::kopecks(sum) {
+        Ok(amount) => amount,
+        Err(e) => return bad_number("a cash advance's sum", &e),
+    };
+    if amount == 0 {
+        return not_mirrored("NO_AMOUNT", "a cash advance of nothing");
+    }
+    let Some(kind) = config.pay_map.get(&id) else {
+        return not_mirrored("PAYMENT_FORM_NOT_MAPPED", format!("payment form {id}"));
+    };
+    let form = gateway_payment_form(kind);
+    if form < 2 {
+        return not_mirrored(
+            "EPZ_ON_CASH_FORM",
+            format!(
+                "payment form {id} is the gateway's cash form; a cash advance is made from a card"
+            ),
+        );
+    }
+    let mut slip = match slip {
+        Err(outcome) => return outcome,
+        Ok(None) => {
+            return not_mirrored(
+                "EPZ_NO_TERMINAL_DATA",
+                "a cash advance without the terminal's requisites",
+            )
+        }
+        Ok(Some(_)) if config.drop_acquirer_slip => {
+            return not_mirrored(
+                "EPZ_NO_TERMINAL_DATA",
+                "a cash advance cannot be sent without the terminal's requisites (--drop-acquirer-slip)",
+            )
+        }
+        Ok(Some(slip)) => slip,
+    };
+    slip["payment_form_index"] = json!(form);
+    let mut leg = match form_target(kind) {
+        Some(form) => json!({"type": "FORM", "form_index": form, "amount_kopecks": amount}),
+        None => json!({"type": kind, "amount_kopecks": amount}),
+    };
+    leg["acquirer_slip"] = slip;
+    let payload = json!({
+        "direction": "SALE",
+        "payments": [leg],
+        "totals": {"sale_kopecks": 0, "return_kopecks": 0},
+    });
+    mirror(
+        vec![Step::Post(envelope(
+            test_fn,
+            "CASH_ADVANCE_EPZ",
+            key,
+            cashier,
+            &payload,
+        ))],
+        Vec::new(),
+    )
+}
+
 /// The gateway's number of the payment form a payment type is made with.
 fn gateway_payment_form(kind: &str) -> u8 {
     match (form_target(kind), kind) {
@@ -792,13 +905,20 @@ pub fn form_target(kind: &str) -> Option<u8> {
 /// uses for a cash advance (`convert.rs`, `CashAdvanceEpz`), taken from WebCheck itself.
 /// `payment_form_index` is filled per payment by the caller.
 fn acquirer_slip(check: roxmltree::Node<'_, '_>) -> Result<Option<Value>, Outcome> {
-    let Some(element) = elements(check, "l").find(|l| {
-        ["pa", "pb", "pc", "pd", "pe", "psnm", "rrn"]
-            .iter()
-            .any(|name| attr(*l, name).is_some_and(|v| !v.trim().is_empty()))
-    }) else {
+    elements(check, "l")
+        .find_map(|element| slip_of(element).transpose())
+        .transpose()
+}
+
+/// The terminal's requisites carried as attributes of `element` (`pa pb pc pd pe pf psnm rrn`)
+/// — a receipt's `<l>`, or the parameters of `EPZtoCash`. `None` when every requisite is blank.
+fn slip_of(element: roxmltree::Node<'_, '_>) -> Result<Option<Value>, Outcome> {
+    if !["pa", "pb", "pc", "pd", "pe", "psnm", "rrn"]
+        .iter()
+        .any(|name| attr(element, name).is_some_and(|v| !v.trim().is_empty()))
+    {
         return Ok(None);
-    };
+    }
     let text = |name: &str| attr(element, name).map_or("", str::trim).to_owned();
     let fee = match attr(element, "pf").map(str::trim) {
         None | Some("") => 0,

@@ -87,6 +87,7 @@ answers it for the state it is in now (`NO_OPEN_SHIFT`), it does not replay the 
 | `ReportX` | `X_REPORT` | |
 | `ReportZ` | `Z_REPORT` | Sent under the `OperatorID` 1C named (WebCheck itself ignores it and signs as the shift's opener). If `shiftCashInOut="1"`: first "take all cash out", as WebCheck does. Closes the remembered shift. |
 | `CashInOut` | `SERVICE_IN` / `SERVICE_OUT` | `SumIn` is tested first, as in WebCheck. |
+| `EPZtoCash`; `FiscalReceipt`, `operationtype=-8` | `CASH_ADVANCE_EPZ` | A cash advance against a card: the card's payment form (`paymentid`, mapped like any payment — it must land on a non-cash form of the gateway), the sum handed out, and the terminal's requisites, which the gateway requires. The receipt form (what WebCheck builds from `EPZtoCash` itself) must have exactly one payment with a sum. |
 | everything else | — | Status reads, settings, dialogs: ignored. |
 
 **Both ways into WebCheck are understood.** When 1C uses the equipment driver
@@ -114,8 +115,10 @@ cannot express today.
 | Code | Meaning | Whose limit |
 |---|---|---|
 | `NON_NUMERIC_ITEM_CODE` | The line's `code` is not a number. The gateway's item code is numeric and mandatory. | gateway |
-| `SERVICE_RECEIPT_NOT_MAPPED` | `operationtype` ±8. | mirror |
-| `EPZ_NOT_MAPPED` | `EPZtoCash` — cash advance from a card. | mirror |
+| `SERVICE_RECEIPT_NOT_MAPPED` | `operationtype` +8 — WebCheck accepts it, but what document it means is not established. | mirror |
+| `EPZ_ON_CASH_FORM` | A cash advance whose payment form maps onto the gateway's cash form. | configuration |
+| `EPZ_NO_TERMINAL_DATA` | A cash advance without the terminal's requisites (or with `--drop-acquirer-slip`): the gateway cannot make the document without them. | gateway |
+| `EPZ_MALFORMED` | A receipt of `operationtype=-8` that has no payment with a sum, or more than one. | — |
 | `ADVANCE_LINE_NOT_MAPPED` | A line with `avans`. | mirror |
 | `PAYMENT_FORM_NOT_MAPPED` | A payment form id that is not in `--pay-map`. | configuration |
 | `FN_NOT_MAPPED` | A fiscal number that is not in `--fn-map`. | configuration |
