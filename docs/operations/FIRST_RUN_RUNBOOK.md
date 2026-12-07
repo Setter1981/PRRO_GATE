@@ -114,6 +114,37 @@ A `.cer` that is somebody else's, or not a certificate, is an error (`the certif
 was refused`), never a silent fallback. If no CA returns the certificate, put the cashier's
 `.cer` there by hand (WebCheck keeps the ones it has used in `C:\ProgramData\WebCheck\Keys`).
 
+## 2c. A key file that moved
+
+The operator row keeps the path of its key file. If the file moves — another folder, another
+drive letter, or the databases are carried to another computer (a `/mnt/d/…` path means
+nothing to Windows) — the next start reports `OPERATOR_KEY_LOAD_FAILED` and the register
+cannot sign. Point the operator at the new place:
+
+```bash
+# stop the service, then:
+prro admin set-operator-key-path --config prro.toml \
+    --fn 4000000001 --inn 3456789012 --key-path D:\keys\cashier.pfx
+```
+
+- The file at the new path must open **with the password already stored for the operator**
+  (it is not asked again) and its certificate must not have expired — the bar `add-operator`
+  sets. Otherwise nothing is changed (exit 64).
+- If the file at the OLD path is still readable, the two must be the same key (same
+  certificate); a different key is refused — replacing a key is not what this command does.
+  If the old file is out of reach (the usual case after a move to another computer) this
+  cannot be checked, and the result line says `same_key_verified=false`.
+- A key-only container whose `.cer` did not travel with it gets its certificate from the CA
+  again, as at registration (§2b).
+- Audit: `ADMIN_OPERATOR_KEY_PATH_CHANGE_ATTEMPTED`, then `…_CHANGED` (or `…_CHANGE_FAILED`),
+  with both paths and no password material.
+
+**Moving a register to another computer** = stop the service → copy both database files
+(`db_path`, `secure_db_path`; after a clean stop there is no `-wal` file beside them — if
+there is one, the service is still running or was killed) and the key file → fix the paths in
+`prro.toml` → `set-operator-key-path` → start. The old copy must never be started again: two
+gateways on one register fork its document chain.
+
 ## 3. What each stage looks like from outside
 
 | State | `GET /v1/status/<FN>` | `POST /v1/ingress/webcheck` |
