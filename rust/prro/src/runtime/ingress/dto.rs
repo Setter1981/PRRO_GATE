@@ -300,6 +300,12 @@ pub struct ReceiptPayload {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dual_tax_mode: Option<DualTaxMode>,
     pub totals: Totals,
+    /// A discount / markup on the WHOLE receipt (SELL / RETURN).  It never reaches the
+    /// wire as such: the converter spreads it over the lines in proportion to what each
+    /// line is charged, so every line carries its share as its own discount — the shape
+    /// the reference register software sends (there the point of sale does the spreading).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub discount: Option<Discount>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub raw_frames: Vec<RawFrame>,
 }
