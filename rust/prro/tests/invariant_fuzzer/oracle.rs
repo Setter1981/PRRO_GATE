@@ -748,45 +748,45 @@ fn z_tax_summary(tx: i64, accum: TaxAccumForZ) -> Result<ZTaxSummary, Divergence
 }
 
 fn calc_tax_included_for_z(sum_kop: i64, rate: &TaxGroupForZ) -> Result<(i64, i64), Divergence> {
-    let txpr = rate.txpr_bps as f64 / 100.0;
-    let dtpr = rate.dtpr_bps as f64 / 100.0;
-    if txpr < 0.0 || dtpr < 0.0 {
+    let (txpr, dtpr) = (i128::from(rate.txpr_bps), i128::from(rate.dtpr_bps));
+    if txpr < 0 || dtpr < 0 {
         return Err(Divergence(format!(
             "Z oracle: negative tax rate txpr_bps={} dtpr_bps={}",
             rate.txpr_bps, rate.dtpr_bps
         )));
     }
-    let g = sum_kop as f64;
+    let g = i128::from(sum_kop);
+    // Rates in basis points: `g × rate / (100% + rate)` is `g × bps / (10000 + bps)`.
     match rate.txal {
         0 => {
-            let tx = if txpr > 0.0 {
-                bankers_round_for_z(g * txpr / (100.0 + txpr))
+            let tx = if txpr > 0 {
+                webcheck_round_for_z(g * txpr, 10_000 + txpr)
             } else {
                 0
             };
             Ok((tx, 0))
         }
         1 => {
-            let dt = if dtpr > 0.0 {
-                bankers_round_for_z(g * dtpr / 100.0)
+            let dt = if dtpr > 0 {
+                webcheck_round_for_z(g * dtpr, 10_000)
             } else {
                 0
             };
-            let tx = if txpr > 0.0 {
-                bankers_round_for_z((g + dt as f64) * txpr / (100.0 + txpr))
+            let tx = if txpr > 0 {
+                webcheck_round_for_z((g + i128::from(dt)) * txpr, 10_000 + txpr)
             } else {
                 0
             };
             Ok((tx, dt))
         }
         2 => {
-            let dt = if dtpr > 0.0 {
-                bankers_round_for_z(g * dtpr / (100.0 + dtpr))
+            let dt = if dtpr > 0 {
+                webcheck_round_for_z(g * dtpr, 10_000 + dtpr)
             } else {
                 0
             };
-            let tx = if txpr > 0.0 {
-                bankers_round_for_z((g - dt as f64) * txpr / (100.0 + txpr))
+            let tx = if txpr > 0 {
+                webcheck_round_for_z((g - i128::from(dt)) * txpr, 10_000 + txpr)
             } else {
                 0
             };
@@ -799,21 +799,45 @@ fn calc_tax_included_for_z(sum_kop: i64, rate: &TaxGroupForZ) -> Result<(i64, i6
     }
 }
 
-fn bankers_round_for_z(x: f64) -> i64 {
-    let floor = x.floor();
-    let diff = x - floor;
-    if diff < 0.5 {
-        floor as i64
-    } else if diff > 0.5 {
-        (floor + 1.0) as i64
-    } else {
-        let f = floor as i64;
-        if f % 2 == 0 {
-            f
-        } else {
-            f + 1
-        }
+/// The oracle's own statement of WebCheck's money rounding (operator ruling 2026-12-07; the
+/// reference is `tests/goldens/webcheck_tax_rounding.tsv`): the amount is cut to seven
+/// decimals of a kopeck, half up, and then loses one digit at a time, each time carrying on
+/// a 5 or more. Written from the rule, not from prod's `round_like_webcheck`. Sums here are
+/// never negative.
+fn webcheck_round_for_z(numerator: i128, denominator: i128) -> i64 {
+    let scaled = numerator * 10_000_000;
+    let mut digits = scaled / denominator;
+    if (scaled % denominator) * 2 >= denominator {
+        digits += 1;
     }
+    for _ in 0..7 {
+        let carry = i128::from(digits % 10 >= 5);
+        digits = digits / 10 + carry;
+    }
+    i64::try_from(digits).expect("a tax amount fits i64")
+}
+
+/// The oracle's rounding is checked against WebCheck's own results, not against prod.
+#[test]
+fn z_oracle_rounding_reproduces_webchecks_reference() {
+    let mut rows = 0;
+    for line in include_str!("../goldens/webcheck_tax_rounding.tsv").lines() {
+        if line.starts_with('#') || line.is_empty() {
+            continue;
+        }
+        let fields: Vec<i128> = line
+            .split('\t')
+            .map(|f| f.parse().expect("a number"))
+            .collect();
+        let (rate, sum, tax) = (fields[0], fields[1], fields[2]);
+        assert_eq!(
+            i128::from(webcheck_round_for_z(sum * rate, 10_000 + rate)),
+            tax,
+            "rate_bps={rate} sum={sum}"
+        );
+        rows += 1;
+    }
+    assert!(rows > 2000, "the reference file is there: {rows}");
 }
 
 fn format_bps(bps: i64) -> String {

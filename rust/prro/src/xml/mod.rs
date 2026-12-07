@@ -41,7 +41,7 @@
 //!   * <L N=... NM=...> header + footer text lines (strip + skip +
 //!     no-counter-increment-on-empty per Python).
 //!   * <TX> tax-group children inside <E> + `calc_tax` per ФСКО
-//!     TXAL formulas (banker's rounding, lex-by-stringified TX
+//!     TXAL formulas (WebCheck's rounding, lex-by-stringified TX
 //!     sort, typed `CalcTaxError` for unsupported TXAL + invalid
 //!     rates including NaN/Inf/negative + intermediate overflow).
 //!   * Z-report <TXS> / <IO> / <EPZ> aggregations with section
@@ -332,8 +332,46 @@ pub enum CalcTaxError {
     },
 }
 
-/// W4-Z1 piece 5 — `_calc_tax` per ФСКО TXAL formulas.  Mirror of
-/// Python `dps_xml.py:536-563` exactly.
+/// `numerator / denominator` kopecks, rounded to whole kopecks the way
+/// WebCheck rounds every money amount (operator ruling 2026-12-07: tax
+/// rounding as in WebCheck).
+///
+/// WebCheck does NOT round half-up in one step.  `All.Bablo` (`All.cs:1179`)
+/// formats the hryvnia value with `Strings.FormatNumber` at 9 decimals, then
+/// re-formats the RESULT at 8, 7, … 2 — each step half away from zero.  A
+/// digit-by-digit cascade carries: `0.0044444445` → … → `0.0045` → `0.005` →
+/// `0.01`.  So a fraction from `0.4444444445` of a kopeck up rounds UP, not
+/// only from `0.5`.  Against one-step half-up that is a different kopeck for
+/// ~5% of sums at 7% and 14%; against half-to-even also for 1 in 12 at 20%.
+///
+/// 9 decimals of a hryvnia are 7 decimals of a kopeck: round half-up there,
+/// then drop seven digits one at a time.  Exact integer arithmetic; matches
+/// the real thing (the decompiled routine re-run on .NET Framework, see
+/// `tests/goldens/webcheck_tax_rounding.tsv`) for sums below 10^14 kopecks —
+/// above that WebCheck's own `double` runs out of digits.
+///
+/// `None` on arithmetic overflow.  Symmetric around zero.
+fn round_like_webcheck(numerator: i128, denominator: i128) -> Option<i64> {
+    if denominator <= 0 {
+        return None;
+    }
+    let magnitude = numerator.checked_abs()?;
+    let doubled = denominator.checked_mul(2)?;
+    let mut n = magnitude
+        .checked_mul(2)?
+        .checked_mul(10_000_000)?
+        .checked_add(denominator)?
+        / doubled;
+    for _ in 0..7 {
+        n = (n + 5) / 10;
+    }
+    let rounded = i64::try_from(n).ok()?;
+    Some(if numerator < 0 { -rounded } else { rounded })
+}
+
+/// W4-Z1 piece 5 — `_calc_tax` per ФСКО TXAL formulas (the formulas of
+/// Python `dps_xml.py:536-563`).  Every amount is rounded by
+/// `round_like_webcheck` — until 2026-12-07 it was Python's half-to-even.
 ///
 /// Returns `(txsm, dtsm)` in kopecks for a given group total + rates
 /// + algorithm.  Caller computes `group_sum` as the sum of
@@ -355,27 +393,10 @@ pub fn calc_tax(
     dtpr: f64,
     txal: i64,
 ) -> Result<(i64, i64), CalcTaxError> {
-    fn round_half_to_even(x: f64) -> i64 {
-        // Python `round()` is banker's rounding (round-half-to-even).
-        // Rust's `f64::round()` is half-AWAY-from-zero — would diverge
-        // from the Python oracle on any `.5`-boundary value (e.g.
-        // 12.5 → Python 12, Rust 13).  Implement banker's explicitly
-        // so kopeck integer math matches Python byte-for-byte.
-        let floor = x.floor();
-        let diff = x - floor;
-        if diff < 0.5 {
-            floor as i64
-        } else if diff > 0.5 {
-            (floor + 1.0) as i64
-        } else {
-            // diff == 0.5 → pick the even neighbour.
-            let f = floor as i64;
-            if f % 2 == 0 {
-                f
-            } else {
-                f + 1
-            }
-        }
+    // Rates as basis points — the unit the tax table stores them in
+    // (`ResolvedTaxGroupBps`), so the arithmetic below is exact.
+    fn bps(rate: f64) -> i128 {
+        (rate * 100.0).round() as i128
     }
 
     // INPUT validation — AUDIT2-CRIT-1 + AUDIT3-CRIT-1 + AUDIT4-MIN-1.
@@ -385,51 +406,43 @@ pub fn calc_tax(
         return Err(CalcTaxError::InvalidRate { txpr, dtpr });
     }
 
-    // AUDIT3-CRIT-1 + AUDIT4-IMP-3: post-arithmetic finite check.
-    // Rates can be valid yet produce non-finite intermediates:
-    //   - txpr=1e300 → g*txpr → Inf (multiplication overflow)
-    // Surface as IntermediateOverflow (NOT InvalidRate) so the
-    // operator-facing error message accurately points at the
-    // arithmetic rather than the config.
-    let safe_round = |x: f64| -> Result<i64, CalcTaxError> {
-        if !x.is_finite() {
-            Err(CalcTaxError::IntermediateOverflow { txpr, dtpr })
-        } else {
-            Ok(round_half_to_even(x))
-        }
+    // AUDIT3-CRIT-1 + AUDIT4-IMP-3: a valid rate can still be too large
+    // for the arithmetic (txpr=1e300).  Surface as IntermediateOverflow
+    // (NOT InvalidRate) so the operator-facing error message accurately
+    // points at the arithmetic rather than the config.
+    let overflow = || CalcTaxError::IntermediateOverflow { txpr, dtpr };
+    // `amount × rate / (base + rate)`, rounded the way WebCheck rounds money.
+    let part = |amount: i128, rate: i128, base: i128| -> Result<i64, CalcTaxError> {
+        let numerator = amount.checked_mul(rate).ok_or_else(overflow)?;
+        let denominator = base.checked_add(rate).ok_or_else(overflow)?;
+        round_like_webcheck(numerator, denominator).ok_or_else(overflow)
     };
 
-    let g = group_sum as f64;
+    let g = i128::from(group_sum);
+    let (r, d) = (bps(txpr), bps(dtpr));
     match txal {
         0 => {
-            let txsm = if txpr > 0.0 {
-                safe_round(g * txpr / (100.0 + txpr))?
-            } else {
-                0
-            };
+            let txsm = if txpr > 0.0 { part(g, r, 10_000)? } else { 0 };
             Ok((txsm, 0))
         }
         1 => {
             let dtsm = if dtpr > 0.0 {
-                safe_round(g * dtpr / 100.0)?
+                round_like_webcheck(g.checked_mul(d).ok_or_else(overflow)?, 10_000)
+                    .ok_or_else(overflow)?
             } else {
                 0
             };
             let txsm = if txpr > 0.0 {
-                safe_round((g + dtsm as f64) * txpr / (100.0 + txpr))?
+                part(g + i128::from(dtsm), r, 10_000)?
             } else {
                 0
             };
             Ok((txsm, dtsm))
         }
         2 => {
-            let dtsm = if dtpr > 0.0 {
-                safe_round(g * dtpr / (100.0 + dtpr))?
-            } else {
-                0
-            };
+            let dtsm = if dtpr > 0.0 { part(g, d, 10_000)? } else { 0 };
             let txsm = if txpr > 0.0 {
-                safe_round((g - dtsm as f64) * txpr / (100.0 + txpr))?
+                part(g - i128::from(dtsm), r, 10_000)?
             } else {
                 0
             };
