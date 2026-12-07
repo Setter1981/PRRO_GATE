@@ -83,7 +83,7 @@ answers it for the state it is in now (`NO_OPEN_SHIFT`), it does not replay the 
 |---|---|---|
 | `OpenShift` | `SHIFT_OPEN` | The cashier is `OperatorID` — the cashier's tax number. It is remembered as the shift's cashier. |
 | `FiscalReceipt`, `operationtype=0` | `SELL` | Lines, derived discount/markup, payments, total. |
-| `FiscalReceipt`, `operationtype=1` | `RETURN` | The reference to the original receipt (`idcancel`) is WebCheck's fiscal number of the sale; the gateway is given ITS OWN number of the same sale (`return_check_number`). The two are paired when both sides issued the sale: the gateway's number comes from its answer, WebCheck's from the `CheckID` of the `StatusBarXML` 1C asks next. A return of a sale that was not mirrored (sold before the mirror ran, or more than 5000 receipts ago) is sent without a reference, noted on the line. |
+| `FiscalReceipt`, `operationtype=1` | `RETURN` | The reference to the original receipt (`idcancel`) is WebCheck's fiscal number of the sale; the gateway is given ITS OWN number of the same sale (`return_check_number`). The two are paired when both sides issued the sale: the gateway's number comes from its answer; WebCheck's from the `CheckID` of the `StatusBarXML` 1C asks next (COM object) or from parameter 5 of the add-in's `ProcessCheck` call itself (add-in). A return of a sale that was not mirrored (sold before the mirror ran, or more than 5000 receipts ago) is sent without a reference, noted on the line. |
 | `ReportX` | `X_REPORT` | |
 | `ReportZ` | `Z_REPORT` | Sent under the `OperatorID` 1C named (WebCheck itself ignores it and signs as the shift's opener). If `shiftCashInOut="1"`: first "take all cash out", as WebCheck does. Closes the remembered shift. |
 | `CashInOut` | `SERVICE_IN` / `SERVICE_OUT` | `SumIn` is tested first, as in WebCheck. |
@@ -184,9 +184,24 @@ Verified (2026-12-06):
 - That `RETURN` totals belong in `return_kopecks` was read off the gateway's mapping, not off
   a return that reached DPS.
 
-Returns and weighed goods (2026-12-07): the pairing of receipt numbers and the reference
-substitution are pinned by tests against an invented recording. **Not verified against a real
-one:** no recording of a receipt WebCheck actually issued exists yet (WebCheck cannot reach
-the demo server from this PC), so the `CheckID` attribute of `StatusBarXML` is read off
-WebCheck's code (`ClassFiscal.cs:1083`), not off a recorded answer; and calls made through the
-add-in are not paired at all.
+Returns and weighed goods (2026-12-07):
+
+- Pairing of receipt numbers and the reference substitution are pinned by tests on invented
+  recordings, for both ways 1C reaches WebCheck: through the COM object the number comes from
+  the `CheckID` of the next `StatusBarXML`; through the add-in from parameter 5 of
+  `ProcessCheck`, in the same call (`vk_WebCheck.cs:915`).
+- Checked against the REAL recording on the register PC: after every fiscal call 1C's next
+  call is `StatusBarXML` (5 of 5), and the recorded status answers carry exactly the fields
+  of WebCheck's status string, in its order, double-quoted (`ClassFiscal.cs:219` through
+  `GetParametrToXML`, `StringXML.cs:2038`) — the same converter that turns `_CheckID=…` into
+  the `CheckID` attribute, with the number's underscores restored (`:2058`).
+- End to end on the DPS demo server: an invented recording of two weighed sales and a return
+  naming the first → three documents `ACK`, the return carrying the gateway's number of the
+  sale.
+- The DPS demo server does not check the reference: a return naming a receipt number that
+  does not exist was accepted as well (2026-12-07). So a wrong pairing would not be caught by
+  DPS — which is why the mirror pairs only what both sides issued and otherwise sends no
+  reference at all.
+- **Still not seen:** a status answer after a receipt WebCheck actually ISSUED — WebCheck
+  cannot reach the demo server from this PC, so every recorded receipt was refused and none
+  carries a `CheckID`. The first production parallel run will show one.

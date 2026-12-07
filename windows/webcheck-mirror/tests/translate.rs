@@ -1075,16 +1075,17 @@ fn a_new_receipt_of_the_process_drops_a_number_still_awaited() {
 }
 
 #[test]
-fn the_test_servers_numbers_with_a_backtick_are_matched_as_they_are() {
-    // WebCheck shows an underscore in a fiscal number as a backtick (ClassFiscal status
-    // string); 1C stores and returns exactly that.
+fn a_test_servers_number_with_an_underscore_is_matched_as_1c_holds_it() {
+    // Inside WebCheck's status string an underscore of a fiscal number is written as a
+    // backtick (the underscore separates the fields), but the XML 1C receives has it back
+    // (`GetParametrToXML`, StringXML.cs:2058) — so 1C holds, and returns, the real number.
     let mut session = opened();
-    session.receipt_mirrored(4242, "4c_YNT1kZDo");
-    translate(&status(4242, Some("Sd`WQQpElRCg")), &config(), &mut session);
+    session.receipt_mirrored(4242, "GW-1");
+    translate(&status(4242, Some("Sd_WQQpElRCg")), &config(), &mut session);
 
-    let (command, _) = single_post(receipt(&mut session, &return_of("Sd`WQQpElRCg")));
+    let (command, _) = single_post(receipt(&mut session, &return_of("Sd_WQQpElRCg")));
 
-    assert_eq!(command["return_check_number"], "4c_YNT1kZDo");
+    assert_eq!(command["return_check_number"], "GW-1");
 }
 
 #[test]

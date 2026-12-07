@@ -96,13 +96,40 @@ pub struct Session {
 pub const FISCAL_IDS_KEPT: usize = 5000;
 
 impl Session {
-    /// The runner calls this when the gateway has issued a receipt for a recorded
-    /// `FiscalReceipt`. WebCheck's own number of that receipt is not in the call: 1C reads it
-    /// from the `StatusBarXML` it asks next (`CheckID`, `ClassFiscal.cs:1083`), which is
-    /// where [`translate`] pairs the two.
+    /// The runner calls this when both sides have issued a receipt for the recorded `call`:
+    /// remember that WebCheck's number of it means the gateway's `gateway_fiscal_id`.
+    ///
+    /// Where WebCheck's number is depends on how 1C reached WebCheck:
+    ///
+    /// * through the add-in it is in the call itself — the add-in writes it into parameter 5
+    ///   of `ProcessCheck` (`vk_WebCheck.cs:915`, `All.NumberTaxVk`), so the pair is made at
+    ///   once;
+    /// * through the COM object the call returns only `true`; 1C reads the number from the
+    ///   `StatusBarXML` it asks next (`CheckID`, `ClassFiscal.cs:1083`), which is where
+    ///   [`translate`] completes the pair ([`Session::receipt_mirrored`]).
+    pub fn receipt_issued(&mut self, call: &SpoolCall, gateway_fiscal_id: &str) {
+        if call.verb == ADD_IN_CALL {
+            if let Some(webcheck) = add_in_fiscal_number(call) {
+                self.pair(webcheck, gateway_fiscal_id.to_owned());
+            }
+        } else {
+            self.receipt_mirrored(call.pid, gateway_fiscal_id);
+        }
+    }
+
+    /// The gateway's number of a receipt of process `pid`, kept until WebCheck's own number
+    /// for it is seen in a status answer of that process.
     pub fn receipt_mirrored(&mut self, pid: u32, gateway_fiscal_id: &str) {
         self.awaiting_check_id
             .insert(pid, gateway_fiscal_id.to_owned());
+    }
+
+    fn pair(&mut self, webcheck: String, gateway: String) {
+        self.fiscal_ids.push((webcheck, gateway));
+        if self.fiscal_ids.len() > FISCAL_IDS_KEPT {
+            let excess = self.fiscal_ids.len() - FISCAL_IDS_KEPT;
+            self.fiscal_ids.drain(..excess);
+        }
     }
 
     fn gateway_fiscal_id(&self, webcheck_id: &str) -> Option<&str> {
@@ -122,12 +149,22 @@ impl Session {
         let Some(gateway) = self.awaiting_check_id.remove(&pid) else {
             return;
         };
-        self.fiscal_ids.push((check_id, gateway));
-        if self.fiscal_ids.len() > FISCAL_IDS_KEPT {
-            let excess = self.fiscal_ids.len() - FISCAL_IDS_KEPT;
-            self.fiscal_ids.drain(..excess);
-        }
+        self.pair(check_id, gateway);
     }
+}
+
+/// WebCheck's fiscal number of the receipt an add-in `ProcessCheck` call (method 14) made:
+/// parameter 5 as the add-in left it. `None` for any other call, or when it is empty.
+fn add_in_fiscal_number(call: &SpoolCall) -> Option<String> {
+    if call.verb != ADD_IN_CALL {
+        return None;
+    }
+    let method: u32 = call.args.first()?.as_deref()?.trim().parse().ok()?;
+    if method != 14 {
+        return None;
+    }
+    let number = call.out.as_ref()?.get(5)?.as_deref()?.trim();
+    (!number.is_empty()).then(|| number.to_owned())
 }
 
 /// The `CheckID` attribute of a WebCheck status answer, if it has a non-empty one.

@@ -928,3 +928,71 @@ fn a_sale_the_gateway_refused_or_webcheck_refused_leaves_nothing_to_refer_to() {
     let state = rig.saved_state();
     assert!(state.fiscal_ids.is_empty() && state.awaiting_check_id.is_empty());
 }
+
+// ── the same through the equipment add-in ────────────────────────────────────────────────────
+
+/// An `AddIn.Call` line: method number, the name 1C used, the parameters; `out` = the
+/// parameters after the call.
+fn add_in_line(n: u64, method: u32, out: &[&str]) -> String {
+    let mut args = vec![json!(method.to_string()), Value::Null];
+    args.extend(out.iter().map(|_| json!("")));
+    json!({
+        "v": 1, "ts": "2026-12-07T10:30:15.1230000+02:00", "pid": 4242, "n": n,
+        "verb": "AddIn.Call", "args": args, "out": out, "ret": "true", "error": null,
+        "elapsed_ms": 5,
+    })
+    .to_string()
+}
+
+fn add_in_receipt(n: u64, check_attrs: &str, webcheck_number: &str) -> String {
+    let built = format!(
+        "<check fn=\"{PROD_FN}\" {check_attrs}><good code=\"42\" name=\"SecretBread\" price=\"68.50\" sum=\"68.50\" taxrate=\"A\"/><payments><payment id=\"1\" sum=\"68.50\"/></payments></check>"
+    );
+    add_in_line(
+        n,
+        14,
+        &[
+            PROD_FN,
+            "false",
+            &built,
+            "17",
+            "3",
+            webcheck_number,
+            "https://www.webchek.com.ua/",
+        ],
+    )
+}
+
+#[test]
+fn a_return_through_the_add_in_names_the_gateways_number_of_the_sale() {
+    let rig = Rig::new();
+    let shift = format!(
+        "<inputparameters><parameters fn='{PROD_FN}' operatorid='{CASHIER}'/></inputparameters>"
+    );
+    rig.write(&[
+        add_in_line(1, 5, &[PROD_FN, &shift, "<OutputParameters/>", "0", "0"]),
+        add_in_receipt(2, "operationtype=\"0\"", "3040412345"),
+        // No StatusBarXML in between: the add-in handed the number back in the call.
+        add_in_receipt(
+            3,
+            "operationtype=\"1\" idcancel=\"3040412345\"",
+            "3040412399",
+        ),
+    ]);
+    let mut gateway = Fake::new(accepts_everything);
+
+    rig.pass(&mut gateway).expect("the day is sent");
+
+    assert_eq!(gateway.kinds(), ["SHIFT_OPEN", "SELL", "RETURN"]);
+    assert_eq!(gateway.sent[2]["return_check_number"], "F-SELL");
+    let state = rig.saved_state();
+    // Both receipts are paired — the return is itself a receipt with a number.
+    assert_eq!(
+        state.fiscal_ids,
+        [
+            ("3040412345".to_owned(), "F-SELL".to_owned()),
+            ("3040412399".to_owned(), "F-RETURN".to_owned()),
+        ]
+    );
+    assert!(state.awaiting_check_id.is_empty());
+}
