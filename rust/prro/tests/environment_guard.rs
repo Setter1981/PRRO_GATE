@@ -278,7 +278,6 @@ async fn start(dir: &Path, endpoint: &str, list: &[(&str, FiscalMode)]) -> anyho
 async fn the_gateway_does_not_start_with_a_test_register_on_another_endpoint() {
     let dir = tempfile::tempdir().expect("tempdir");
     // A documentation address (TEST-NET-3): refused before any connection is attempted.
-    let started = std::time::Instant::now();
     let result = start(
         dir.path(),
         "https://203.0.113.7:443",
@@ -291,10 +290,15 @@ async fn the_gateway_does_not_start_with_a_test_register_on_another_endpoint() {
         error.contains("4000000001") && error.contains("TEST register"),
         "{error}"
     );
-    assert!(
-        started.elapsed() < Duration::from_secs(2),
-        "refused before the channel is opened, not after a connection attempt: {:?}",
-        started.elapsed()
+    // Refused before the channel is opened: no connection was attempted, so there is no
+    // "DPS unreachable at boot" row — which an attempt to that address would have left.
+    assert_eq!(
+        audit_rows(
+            &dir.path().join("main.db"),
+            "SUPERVISOR_DPS_UNREACHABLE_AT_BOOT"
+        )
+        .await,
+        0
     );
     assert_eq!(audit_rows(&dir.path().join("main.db"), MISMATCH).await, 1);
 }
