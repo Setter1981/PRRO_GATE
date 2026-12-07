@@ -523,6 +523,16 @@ struct StoredItemForZ {
     #[serde(default)]
     tax_group_1: Option<i64>,
     sum_kop: i64,
+    /// bd PRRO_GATE-5xd — a tax group's turnover is what was charged for its lines: the line
+    /// sum less its own discounts, plus its own surcharges.
+    #[serde(default)]
+    adjustments: Vec<StoredAdjustmentForZ>,
+}
+
+#[derive(Debug, Deserialize)]
+struct StoredAdjustmentForZ {
+    kind: String,
+    sum: i64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -670,7 +680,19 @@ fn expected_z_payload(receipts: &[ReceiptForZ]) -> Result<ZPayload, Divergence> 
             } else {
                 &mut accum.smo
             };
-            *target = target.checked_add(item.sum_kop).ok_or_else(|| {
+            let mut charged = item.sum_kop;
+            for adjustment in &item.adjustments {
+                match adjustment.kind.as_str() {
+                    "discount" => charged -= adjustment.sum,
+                    "surcharge" => charged += adjustment.sum,
+                    other => {
+                        return Err(Divergence(format!(
+                            "Z oracle: unknown line adjustment kind {other:?}"
+                        )))
+                    }
+                }
+            }
+            *target = target.checked_add(charged).ok_or_else(|| {
                 Divergence(format!("Z oracle: tax sum overflow for tx={canonical_tx}"))
             })?;
         }
