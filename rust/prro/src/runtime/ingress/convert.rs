@@ -1008,16 +1008,16 @@ fn spread_receipt_adjustment(
         } else {
             own + share
         };
-        item.adjustments = match net {
-            0 => Vec::new(),
-            n if n < 0 => vec![LineAdjustmentOut {
+        item.adjustments = match net.cmp(&0) {
+            std::cmp::Ordering::Equal => Vec::new(),
+            std::cmp::Ordering::Less => vec![LineAdjustmentOut {
                 kind: "discount",
-                sum: -n,
+                sum: -net,
                 mode: "value",
             }],
-            n => vec![LineAdjustmentOut {
+            std::cmp::Ordering::Greater => vec![LineAdjustmentOut {
                 kind: "surcharge",
-                sum: n,
+                sum: net,
                 mode: "value",
             }],
         };

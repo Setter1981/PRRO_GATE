@@ -416,6 +416,27 @@ async fn a_line_whose_share_is_nothing_keeps_what_it_had() {
 }
 
 #[tokio::test]
+async fn a_line_discounted_to_exactly_nothing_takes_no_share_and_does_not_stop_the_rest() {
+    let (_dir, main, secure) = pools().await;
+    // The second line is given away (its own discount is its whole sum): it is charged nothing,
+    // so the receipt's discount falls on the first line alone.
+    let cmd = receipt(
+        "SELL",
+        vec![
+            good(10_000, 1, None),
+            good(1_000, 1, Some(("DISCOUNT", 1_000))),
+        ],
+        Some(("DISCOUNT", 100)),
+        9_900,
+    );
+
+    assert_eq!(
+        adjustments_of(&convert(&cmd, &main, &secure).await),
+        vec![-100, -1_000]
+    );
+}
+
+#[tokio::test]
 async fn a_return_is_spread_the_same_way() {
     let (_dir, main, secure) = pools().await;
     let mut cmd = receipt(
