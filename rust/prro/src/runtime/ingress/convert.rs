@@ -99,9 +99,9 @@ pub enum ConvertError {
     /// `raw_frames` is the M5 carrier for check-level discounts / header
     /// & footer text / service-movement amounts that the structured DTO
     /// does not capture (spec `2026-05-26-w4-z1-dps-xml-wire-shape.md`).
-    /// Until that mapping lands we FAIL CLOSED — same posture as
-    /// `acquirer_slip` — rather than silently sign away the frames (which
-    /// would also collapse frame-distinct wire payloads to one hash).
+    /// Until that mapping lands we FAIL CLOSED rather than silently sign
+    /// away the frames (which would also collapse frame-distinct wire
+    /// payloads to one hash).
     #[error(
         "Signable command carries {count} raw_frame(s); the raw_frames→signer mapping is not yet \
          implemented (M5) — fail-closed, not silently dropped"
@@ -162,17 +162,29 @@ pub enum ConvertError {
         kind_is_cash: bool,
     },
 
-    /// The payment carries an `acquirer_slip` (EPZ requisites) whose
-    /// `AcquirerSlip → EPZ` attribute mapping is an open spec question
-    /// (W4-Z1 wire-shape §Q1).  Fail-closed rather than silently drop
-    /// the slip (which would also defeat the converted-payload hash).
+    /// A CASH payment carries an `acquirer_slip`.  A bank terminal answers
+    /// for a card payment only; WebCheck writes the requisites on non-cash
+    /// rows only (`StringXML.cs`, `DopTegE`).  Refused rather than dropped.
     #[error(
-        "fn {fiscal_number}: payment at pay_index {pay_index} carries an acquirer_slip; the \
-         AcquirerSlip→EPZ mapping is an open spec question (W4-Z1 §Q1) — fail-closed, not dropped"
+        "fn {fiscal_number}: the cash payment at pay_index {pay_index} carries an acquirer_slip \
+         — a bank terminal's requisites belong on a non-cash payment"
     )]
-    AcquirerSlipMappingDeferred {
+    AcquirerSlipOnCashPayment {
         fiscal_number: String,
         pay_index: i64,
+    },
+
+    /// The `acquirer_slip` names a payment form other than the one its
+    /// payment is made with (`payment_form_index` ≠ the payment's slot).
+    /// The command contradicts itself — refused rather than guessed.
+    #[error(
+        "fn {fiscal_number}: the payment at pay_index {pay_index} carries an acquirer_slip for \
+         payment form {slip_payment_form_index}"
+    )]
+    AcquirerSlipFormMismatch {
+        fiscal_number: String,
+        pay_index: i64,
+        slip_payment_form_index: u8,
     },
 
     /// The command carries a non-null `return_check_number` (the original
@@ -183,7 +195,7 @@ pub enum ConvertError {
     /// corroborated by the RT-3 red-team adjudication in
     /// `docs/reviews/redteam-2026-06-12-adjudication.md`).
     /// So there is no wire slot to honor the field; we FAIL CLOSED — same
-    /// posture as `raw_frames` / `acquirer_slip` — rather than silently drop
+    /// posture as `raw_frames` — rather than silently drop
     /// it (fail-open), which would leave the client falsely believing the
     /// return is linked to the original until a tax audit.  Emitting it is a
     /// FUTURE live-verified enhancement (verbose format / cashback class), NOT
@@ -381,6 +393,25 @@ struct CheckPaymentOut {
     name: String,
     sum_kop: i64,
     type_code: String,
+    // The bank terminal's requisites of a non-cash payment (`<M PA..RRN>`).
+    // Absent when the payment has no slip, so such a payment serializes to
+    // the same bytes — and the same payload hash — as before these existed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pa: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pb: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pc: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pd: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pe: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pf: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    psnm: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rrn: Option<String>,
 }
 
 // ─── ZReport (piece-2b) — ledger-derived shift summary ───────────────
@@ -836,25 +867,52 @@ async fn convert_payment(
             kind_is_cash,
         });
     }
-    // A card/acquirer slip carries EPZ requisites (terminal/RRN/PAN/
-    // payment-system). The signer's CheckPaymentJson supports the EPZ
-    // attrs (PA/PB/…), but the `AcquirerSlip → EPZ` field correspondence
-    // is an OPEN spec question (W4-Z1 wire-shape §Q1: "PA source —
-    // mapping ambiguity, defer; needs operator clarification"). Until it
-    // is approved we FAIL CLOSED rather than silently drop the slip data
-    // (which would also collapse two slip-distinct wire payloads to the
-    // same converted hash). EPZ mapping is a tracked follow-up.
-    if p.acquirer_slip.is_some() {
-        return Err(ConvertError::AcquirerSlipMappingDeferred {
-            fiscal_number: fiscal_number.to_string(),
-            pay_index,
-        });
-    }
-    Ok(CheckPaymentOut {
+    let mut out = CheckPaymentOut {
         name: row.name,
         sum_kop: to_i64(p.amount_kopecks, "payment.amount_kopecks")?,
         type_code: (pay_index - 1).to_string(),
-    })
+        pa: None,
+        pb: None,
+        pc: None,
+        pd: None,
+        pe: None,
+        pf: None,
+        psnm: None,
+        rrn: None,
+    };
+    // What the bank terminal answered for this payment rides on its row to
+    // DPS (`<M PA PB PC PD PE PF PSNM RRN>`).  The field correspondence is
+    // the one `CashAdvanceEpz` uses below, read off WebCheck (`StringXML.cs`
+    // `DopTegE`; W4-Z1 §Q1 settled there).  A blank requisite / a zero
+    // commission is left out (the XML layer emits populated attrs only).
+    // The two `*_signature_placeholder` flags are print-slip layout hints
+    // with no place in a fiscal document — not carried, as on the EPZ path.
+    if let Some(slip) = &p.acquirer_slip {
+        if kind_is_cash {
+            return Err(ConvertError::AcquirerSlipOnCashPayment {
+                fiscal_number: fiscal_number.to_string(),
+                pay_index,
+            });
+        }
+        if i64::from(slip.payment_form_index) != pay_index {
+            return Err(ConvertError::AcquirerSlipFormMismatch {
+                fiscal_number: fiscal_number.to_string(),
+                pay_index,
+                slip_payment_form_index: slip.payment_form_index,
+            });
+        }
+        let present = |value: &str| (!value.is_empty()).then(|| value.to_string());
+        out.pa = present(&slip.merchant_id);
+        out.pb = present(&slip.terminal_id);
+        out.pc = present(&slip.operation_type);
+        out.pd = present(&slip.pan);
+        out.pe = present(&slip.approval_code);
+        out.psnm = present(&slip.payment_system);
+        out.rrn = present(&slip.transaction_code);
+        let fee_kop = to_i64(slip.fee_kopecks, "acquirer_slip.fee_kopecks")?;
+        out.pf = (fee_kop > 0).then_some(fee_kop);
+    }
+    Ok(out)
 }
 
 fn finalize<T: Serialize>(out: &T) -> Result<ConvertedPayload, ConvertError> {
@@ -883,7 +941,7 @@ pub async fn convert_to_signer_payload(
     // `raw_frames` carries M5-scope fiscal data (check-level discounts /
     // header & footer / service amounts) the structured DTO does not capture
     // — fail closed for EVERY converted doc-type if present, rather than sign
-    // it away (same posture as acquirer_slip).  Hoisted ABOVE the match: a
+    // it away.  Hoisted ABOVE the match: a
     // SHIFT_OPEN finalizes to a fixed `{opening_sum_kop:0}` and would otherwise
     // silently DROP raw_frames, collapsing two distinct submissions to the same
     // converted payload + hash (an idempotency-key content collision).

@@ -34,22 +34,21 @@ use sqlx::SqlitePool;
 /// COMPLETE for this gateway's contour, so live Z dispatch is enabled (PR-Z2):
 ///   - **TXS** (tax-group turnover) landed in PR-Z1 — `derive_z_report_tax_summaries`
 ///     aggregates the shift's stored items into canonical tax groups.
-///   - **IO** (service in/out) + **EPZ** (card-acquiring) are LEGITIMATELY ABSENT
-///     for this contour, NOT under-reported: the gateway structurally cannot
-///     accept the operations those sections report — `SERVICE_IN`/`SERVICE_OUT`
-///     are classified `Unsupported` at ingress (`policy.rs` → HTTP 422, never
-///     minted) and a slip-carrying payment fail-closes at `convert.rs`
-///     (`AcquirerSlipMappingDeferred`, 422).  A 4-year Python prod emitted both
-///     sections only on NON-EMPTY data → absent == accurate here.
+///   - **IO** (service in/out) is aggregated from the shift's `SERVICE_IN` /
+///     `SERVICE_OUT` documents (`aggregate_shift_service_io`).
+///   - **EPZ** is the count and sum of the shift's cash advances
+///     (`aggregate_shift_epz`) — and of nothing else: WebCheck counts
+///     `DOCTYPE = '-8'` documents only (`Reports.cs:281`).
+///   - A card SALE/RETURN whose payment carries an `acquirer_slip` is reported
+///     where every payment is: in the per-form sums (`<M>`).  The slip's
+///     requisites go on the receipt's own payment row, not into the Z.
 ///
-/// ⚠️ COUPLING (STOP-S2): this completeness is CONDITIONAL on those two ingress
-/// guards.  Enabling EITHER `SERVICE_IN/OUT` ingest OR `acquirer_slip` pass-through
-/// WITHOUT building its Z-half (the IO / EPZ aggregation) re-opens the
-/// under-reporting hazard — a live close-shift would then sign a Z that OMITS
-/// real service / card turnover.  If either guard is relaxed, flip this back to
-/// `false` OR extend the surface IN THE SAME CHANGE.  The coupling-pin
-/// `z_surface_flip_is_coupled_to_ingress_guards` asserts both guards still hold;
-/// it MUST break loudly if someone drops one without the IO/EPZ half.  The
+/// ⚠️ COUPLING (STOP-S2): every operation the ingress accepts must have its
+/// Z-half, or a live close-shift signs a Z that OMITS real turnover.  Opening a
+/// new kind of operation at ingress means extending the surface IN THE SAME
+/// CHANGE (or flipping this back to `false`).  The coupling-pin
+/// `z_surface_flip_is_coupled_to_ingress_guards` drives the accepted kinds to
+/// the write path; `tests/acquirer_slip_on_sale.rs` pins the card sale's Z-half.  The
 /// tripwire `z_live_dispatch_is_gated_until_full_z_surface` pins this flip as the
 /// deliberate release decision it is.
 pub const FULL_Z_SURFACE_READY: bool = true;

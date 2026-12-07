@@ -135,54 +135,6 @@ async fn inactive_payment_slot_is_typed_error() {
     );
 }
 
-/// A SELL whose CASHLESS_1 payment carries an `acquirer_slip` (EPZ).
-fn sell_with_cashless_slip() -> CanonicalCommand {
-    let json = r#"{
-        "schema_version": "1.0",
-        "fiscal_number": "4000000001",
-        "command_type": "SELL",
-        "idempotency_key": "idem-slip",
-        "cashier_id": null,
-        "department": null,
-        "return_check_number": null,
-        "payload": {
-            "direction": "SALE",
-            "goods": [
-                {"name":"Bread","quantity_milli":1000,"price_kopecks":15000,
-                 "tax_group_1":1,"tax_group_2":0,"article_code":42}
-            ],
-            "payments": [
-                {"type":"CASHLESS_1","amount_kopecks":15000,
-                 "acquirer_slip":{
-                    "payment_form_index":1,"merchant_id":"M1","terminal_id":"T1",
-                    "operation_type":"sale","pan":"****1234","approval_code":"OK123",
-                    "payment_system":"VISA","transaction_code":"TX1","fee_kopecks":0,
-                    "cashier_signature_placeholder":false,
-                    "cardholder_signature_placeholder":false}}
-            ],
-            "totals": {"sale_kopecks":15000,"return_kopecks":0}
-        }
-    }"#;
-    serde_json::from_str(json).expect("parse SELL-with-slip fixture")
-}
-
-#[tokio::test]
-async fn acquirer_slip_fails_closed_until_epz_mapping_lands() {
-    let (_dir, main, pool) = fresh_pools().await;
-    insert(&pool, &pm(2, "Картка", false)).await.unwrap();
-
-    let err = convert_to_signer_payload(&sell_with_cashless_slip(), FN, &main, &pool)
-        .await
-        .expect_err("acquirer_slip must fail closed, not silently drop");
-    assert!(
-        matches!(
-            err,
-            ConvertError::AcquirerSlipMappingDeferred { pay_index: 2, .. }
-        ),
-        "got {err:?}"
-    );
-}
-
 /// A SELL whose item carries a non-zero secondary tax_group_2 but the
 /// payload has NO `dual_tax_mode`.
 fn sell_with_secondary_tax_no_dual() -> CanonicalCommand {

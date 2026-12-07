@@ -34,6 +34,13 @@
 #     `admin_add_operator`), retired by secure migration 022 and superseded by tests in
 #     `migration_022_operators_primary_role`, `repo_operators_primary_role` and
 #     `admin_add_operator_additional`. Pruned here once #402 merged (origin/main 9967ffcd).
-# Their supersession records live in those commits + this file's git history. The registry is
-# currently EMPTY (no removals pending vs origin/main); the gate handles that (see the
-# empty-registry guard in inventory_gate.sh + the teeth in inventory_gate_teeth.sh).
+# Their supersession records live in those commits + this file's git history. An EMPTY registry
+# (no removals pending vs origin/main) is handled by the gate (see the empty-registry guard in
+# inventory_gate.sh + the teeth in inventory_gate_teeth.sh).
+#
+# Pending vs origin/main (prune once merged):
+#   * 1 row — the pin that a card payment's `acquirer_slip` is REFUSED on a SELL was retired when
+#     the gateway began to carry the slip onto the payment row (operator ruling 2026-12-07: the
+#     bank terminal's requisites must reach the fiscal receipt). The test sat in a frozen CS-1
+#     file, whose canonical fingerprint was re-minted for that one removal.
+prro::rs2_convert_payments	acquirer_slip_fails_closed_until_epz_mapping_lands	prro::acquirer_slip_on_sale	a_card_payment_carries_the_terminals_requisites	acquirer_slip on SELL/RETURN is now carried to the wire (<M PA..RRN>), no longer refused
