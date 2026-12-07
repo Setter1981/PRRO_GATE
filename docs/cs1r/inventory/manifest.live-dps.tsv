@@ -1484,6 +1484,7 @@ live-dps	prro	prro::invariant_fuzzer	operator_complete_without_hold_is_inert	fal
 live-dps	prro	prro::invariant_fuzzer	oracle::tests::z_aggregation_oracle_accepts_independently_computed_taxable_payload	false
 live-dps	prro	prro::invariant_fuzzer	oracle::tests::z_aggregation_oracle_catches_payment_drift	false
 live-dps	prro	prro::invariant_fuzzer	oracle::tests::z_aggregation_oracle_catches_tax_drift	false
+live-dps	prro	prro::invariant_fuzzer	oracle::z_oracle_rounding_reproduces_webchecks_reference	false
 live-dps	prro	prro::invariant_fuzzer	p01g_operator_accepted_after_restart_seed_advance_must_match_the_model	false
 live-dps	prro	prro::invariant_fuzzer	peer_axis_records_a_mismatch_when_the_peer_is_off_chain	false
 live-dps	prro	prro::invariant_fuzzer	peer_axis_tracks_the_chain_on_an_agreeing_run	false
@@ -2612,6 +2613,12 @@ live-dps	prro	prro::tax_resolution_snapshot	resolved_tax_group_type_still_export
 live-dps	prro	prro::tax_resolution_snapshot	snapshot_canonical_bytes_sort_groups_by_tx_ascending	false
 live-dps	prro	prro::tax_resolution_snapshot	to_calc_map_pipes_into_derive_check_tax_summaries	false
 live-dps	prro	prro::tax_resolution_snapshot	to_calc_map_yields_resolved_tax_group_keyed_by_tx	false
+live-dps	prro	prro::tax_rounding_like_webcheck	a_negative_sum_mirrors_the_positive_one	false
+live-dps	prro	prro::tax_rounding_like_webcheck	an_exact_half_kopeck_rounds_up_not_to_even	false
+live-dps	prro	prro::tax_rounding_like_webcheck	every_webcheck_vector_is_reproduced_to_the_kopeck	false
+live-dps	prro	prro::tax_rounding_like_webcheck	excise_inside_the_price_is_rounded_the_same_way_and_vat_follows_it	false
+live-dps	prro	prro::tax_rounding_like_webcheck	the_cascade_rounds_up_from_just_under_half	false
+live-dps	prro	prro::tax_rounding_like_webcheck	the_reference_covers_what_tells_the_rounding_rules_apart	false
 live-dps	prro	prro::transition_state_atomicity	transition_state_post_contention_state_is_signed	false
 live-dps	prro	prro::transition_state_atomicity	transition_state_two_concurrent_cas_one_applied_one_conflict	false
 live-dps	prro	prro::turnover_counted_set	epz_count_and_sum_select_the_same_turnover_set	false
@@ -2887,7 +2894,6 @@ live-dps	prro	prro::xml_w4_z1_python_buffer_ordering	cross_piece_n_counter_full_
 live-dps	prro	prro::xml_w4_z1_python_buffer_ordering	p_elements_emit_before_d_siblings_python_buffer_order	false
 live-dps	prro	prro::xml_w4_z1_python_buffer_ordering	per_item_d_carries_n_value_from_inline_counter_increment	false
 live-dps	prro	prro::xml_w4_z1_tax_summaries	calc_tax_nan_and_inf_rates_are_guarded_no_panic	false
-live-dps	prro	prro::xml_w4_z1_tax_summaries	calc_tax_txal_0_banker_half_to_even_at_boundary	false
 live-dps	prro	prro::xml_w4_z1_tax_summaries	calc_tax_txal_0_non_boundary_unchanged	false
 live-dps	prro	prro::xml_w4_z1_tax_summaries	calc_tax_txal_0_vat_included_20_percent	false
 live-dps	prro	prro::xml_w4_z1_tax_summaries	calc_tax_txal_0_with_zero_rate	false

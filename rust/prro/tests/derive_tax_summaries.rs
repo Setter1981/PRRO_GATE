@@ -112,7 +112,7 @@ fn items_in_different_groups_yield_one_summary_each() {
     let by_tx: HashMap<i64, &TaxGroupSummary> = summaries.iter().map(|s| (s.tx, s)).collect();
     // 6000 * 20 / 120 = 1000
     assert_eq!(by_tx[&1].txsm, 1000);
-    // 1400 * 7 / 107 = 91.589 → banker's 92
+    // 1400 * 7 / 107 = 91.589 → 92
     assert_eq!(by_tx[&2].txsm, 92);
 }
 

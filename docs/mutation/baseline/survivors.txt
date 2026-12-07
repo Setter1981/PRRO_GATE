@@ -48,10 +48,6 @@ prro/src/config/mod.rs:461:9: replace SupervisorCfg::clamped_auto_z_interval_sec
 prro/src/config/mod.rs:577:5: replace default_dps_request_timeout_seconds -> u64 with 1
 prro/src/db/mod.rs:85:27: replace match guard e.kind() == std::io::ErrorKind::NotFound with true in set_owner_only_perms
 prro/src/doctor.rs:26:12: delete ! in run
-prro/src/xml/mod.rs:405:32: replace > with >= in calc_tax
-prro/src/xml/mod.rs:413:32: replace > with >= in calc_tax
-prro/src/xml/mod.rs:418:32: replace > with >= in calc_tax
-prro/src/xml/mod.rs:426:32: replace > with >= in calc_tax
 prro/src/crypto/in_process.rs:129:9: delete match arm CmsProfile::Dstu4145WithGost34311Pb | CmsProfile::Dstu4145WithDstu7564Pb in sign_cms_blocking
 prro/src/crypto/session.rs:191:29: replace / with % in unseal_jks
 prro/src/crypto/session.rs:96:9: replace SigningSession::param_d -> &Zeroizing<[u8; 32]> with Box::leak(Box::new(Zeroizing::from([1; 32])))

@@ -86,10 +86,10 @@ fn calc_tax_txal_1_excise_pre_vat() {
 fn calc_tax_txal_2_excise_post_vat() {
     // group=10500, dtpr=5%, txpr=20%
     //   dtsm = 10500 * 5 / 105 = 500
-    //   txsm = (10500 - 500) * 20 / 120 = 10000 * 20 / 120 = 1666.67 → 1667 (banker's: .67 rounds up)
+    //   txsm = (10500 - 500) * 20 / 120 = 10000 * 20 / 120 = 1666.67 → 1667
     let (txsm, dtsm) = calc_tax_ok(10500, 20.0, 5.0, 2);
     assert_eq!(dtsm, 500, "TXAL=2 dtsm = group * dtpr / (100 + dtpr)");
-    // round-half-to-even: 1666.666... → 1667 (not a .5 boundary)
+    // 1666.666... → 1667 (not a rounding boundary)
     assert_eq!(txsm, 1667);
 }
 
@@ -131,32 +131,11 @@ fn calc_tax_unknown_txal_also_errors() {
     assert!(matches!(err, CalcTaxError::UnsupportedAlgorithm(99)));
 }
 
-// ─── calc_tax: banker's rounding at .5 boundaries ─────────────────
+// ─── calc_tax: rounding ───────────────────────────────────────────
 //
-// Per Python `round()` semantics (banker's = round-half-to-even).
-// Rust `f64::round()` is round-half-AWAY-from-zero and would
-// produce DIFFERENT results at half-boundaries — fails byte-equiv
-// with Python oracle for ANY payload landing on `.5`.
-
-#[test]
-fn calc_tax_txal_0_banker_half_to_even_at_boundary() {
-    // 15 * 20 / 120 = 2.5 → Python banker's → 2 (even).
-    // Rust f64::round would yield 3 (half-away-from-zero) — wrong.
-    let (txsm, _) = calc_tax_ok(15, 20.0, 0.0, 0);
-    assert_eq!(txsm, 2, "2.5 must round to 2 (even), not 3");
-
-    // 27 * 20 / 120 = 4.5 → Python → 4 (even).
-    let (txsm, _) = calc_tax_ok(27, 20.0, 0.0, 0);
-    assert_eq!(txsm, 4, "4.5 must round to 4 (even), not 5");
-
-    // 45 * 20 / 120 = 7.5 → Python → 8 (even).
-    let (txsm, _) = calc_tax_ok(45, 20.0, 0.0, 0);
-    assert_eq!(txsm, 8, "7.5 must round to 8 (even)");
-
-    // 75 * 20 / 120 = 12.5 → Python → 12 (even).
-    let (txsm, _) = calc_tax_ok(75, 20.0, 0.0, 0);
-    assert_eq!(txsm, 12, "12.5 must round to 12 (even), not 13");
-}
+// Half-kopeck boundaries and everything else about the rounding rule (WebCheck's
+// digit-by-digit cascade, operator ruling 2026-12-07) are pinned against WebCheck's own
+// results in `tax_rounding_like_webcheck.rs`.
 
 #[test]
 fn calc_tax_txal_0_non_boundary_unchanged() {
