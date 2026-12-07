@@ -278,7 +278,7 @@ def test_cp1_container_with_matching_ee_cert_no_cmp(connect, service, crypto_stu
         'param_d_hex': PARAM_D_HEX,
         'certs': [ee_cert],
     }
-    result = service.provision_cert(FN, b'fake-jks-bytes', 'Jrcfyf123')
+    result = service.provision_cert(FN, b'fake-jks-bytes', 'fixture-password')
 
     assert result.status == STATUS_OK
     assert result.source == SOURCE_CONTAINER
@@ -303,7 +303,7 @@ def test_cp2_container_chain_ee_not_first(connect, service, crypto_stub, ee_cert
         'param_d_hex': PARAM_D_HEX,
         'certs': [intermediate_cert, ee_cert],
     }
-    result = service.provision_cert(FN, b'jks', 'Jrcfyf123')
+    result = service.provision_cert(FN, b'jks', 'fixture-password')
 
     assert result.status == STATUS_OK
     assert result.source == SOURCE_CONTAINER
@@ -386,7 +386,7 @@ def test_cp5_manual_upload_mismatch_rejected(connect, service, crypto_stub, ee_c
         'param_d_hex': PARAM_D_HEX,
         'certs': [ee_cert],
     }
-    service.provision_cert(FN, b'jks', 'Jrcfyf123')
+    service.provision_cert(FN, b'jks', 'fixture-password')
 
     # Now attempt a manual upload with a cert whose SKI is different.
     with pytest.raises(ManualUploadSkiMismatch) as exc_info:
@@ -530,9 +530,9 @@ def test_cp9_idempotent_repeated_provision(connect, service, crypto_stub, ee_cer
         'param_d_hex': PARAM_D_HEX,
         'certs': [ee_cert],
     }
-    service.provision_cert(FN, b'jks', 'Jrcfyf123')
-    service.provision_cert(FN, b'jks', 'Jrcfyf123')
-    service.provision_cert(FN, b'jks', 'Jrcfyf123')
+    service.provision_cert(FN, b'jks', 'fixture-password')
+    service.provision_cert(FN, b'jks', 'fixture-password')
+    service.provision_cert(FN, b'jks', 'fixture-password')
 
     with connect() as c:
         count = c.execute(

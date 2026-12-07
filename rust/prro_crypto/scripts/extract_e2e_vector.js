@@ -37,7 +37,7 @@ function decryptJksKey(jksData, password) {
 }
 
 const JKS_PATH = '/mnt/d/PRRO_GATE/key_13667753_13667753 (2).jks';
-const PASSWORD = 'Jrcfyf123';
+const PASSWORD = process.env.PRRO_TEST_JKS_PASSWORD; // never in the repository
 
 const jksData = fs.readFileSync(JKS_PATH);
 const keyDer = decryptJksKey(jksData, PASSWORD);

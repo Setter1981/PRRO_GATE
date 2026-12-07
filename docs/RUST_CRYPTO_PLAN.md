@@ -84,7 +84,7 @@ import prro_crypto
 # Auto-detect формат по magic bytes
 signer = prro_crypto.Signer.from_file(
     key_bytes=open('key.dat', 'rb').read(),  # JKS, Key-6.dat, або .p12
-    password='Jrcfyf123',
+    password=os.environ['PRRO_TEST_JKS_PASSWORD'],
 )
 
 # Підпис

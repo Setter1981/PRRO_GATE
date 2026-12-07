@@ -14,10 +14,13 @@ use prro_crypto::{
 };
 
 fn load_signing_material() -> Option<(Vec<u8>, Vec<u8>)> {
+    let jks_password = std::env::var("PRRO_TEST_JKS_PASSWORD")
+        .ok()
+        .filter(|p| !p.is_empty())?;
     // Returns (cert_der, key_d_bytes_le).
     let path = "/mnt/d/PRRO_GATE/key_13667753_13667753 (2).jks";
     let data = std::fs::read(path).ok()?;
-    let entry = jks::read_jks(&data, "Jrcfyf123").ok()?;
+    let entry = jks::read_jks(&data, &jks_password).ok()?;
     let cert = entry.certs.into_iter().next()?;
     let d_bytes = der::extract_param_d(&entry.key_der).ok()?;
     Some((cert, d_bytes))

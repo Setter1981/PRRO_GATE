@@ -278,13 +278,16 @@ mod tests {
     /// Both must agree byte-for-byte.
     #[test]
     fn e2e_phase1_jks_ski_round_trip() {
+        let Some(jks_password) = crate::interop::prro::fixture_jks_password() else {
+            return;
+        };
         let jks_path = "/mnt/d/PRRO_GATE/key_13667753_13667753 (2).jks";
         let data = match std::fs::read(jks_path) {
             Ok(d) => d,
             Err(_) => return,
         };
         let entry =
-            crate::interop::prro::jks::read_jks(&data, "Jrcfyf123").expect("JKS must decrypt");
+            crate::interop::prro::jks::read_jks(&data, &jks_password).expect("JKS must decrypt");
         let d_bytes = crate::interop::prro::der::extract_param_d(&entry.key_der)
             .expect("must extract param_d");
 

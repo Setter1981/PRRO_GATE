@@ -388,16 +388,19 @@ mod tests {
     /// the value `der::extract_param_d` returns for the same JKS.
     #[test]
     fn extract_from_real_jks_matches_legacy_path() {
+        let Some(jks_password) = crate::interop::prro::fixture_jks_password() else {
+            return;
+        };
         let path = "/mnt/d/PRRO_GATE/key_13667753_13667753 (2).jks";
         let data = match std::fs::read(path) {
             Ok(d) => d,
             Err(_) => return,
         };
-        let extracted = extract_private_key(&data, "Jrcfyf123").expect("real JKS must extract");
+        let extracted = extract_private_key(&data, &jks_password).expect("real JKS must extract");
 
         // Cross-check against the existing direct path used by
         // `tests/test_e2e_jks_sign.rs`.
-        let entry = jks::read_jks(&data, "Jrcfyf123").unwrap();
+        let entry = jks::read_jks(&data, &jks_password).unwrap();
         let legacy_d = der::extract_param_d(&entry.key_der).unwrap();
         assert_eq!(&extracted.param_d[..], legacy_d.as_slice());
         assert_eq!(extracted.format, ContainerFormat::Jks);

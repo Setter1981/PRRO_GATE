@@ -464,9 +464,10 @@ mod tests {
     /// parser must use a real cert — a minimal fake DER won't satisfy
     /// x509-cert's Certificate::from_der.
     fn load_test_cert() -> Option<Vec<u8>> {
+        let jks_password = crate::interop::prro::fixture_jks_password()?;
         let path = "/mnt/d/PRRO_GATE/key_13667753_13667753 (2).jks";
         let data = std::fs::read(path).ok()?;
-        let entry = crate::interop::prro::jks::read_jks(&data, "Jrcfyf123").ok()?;
+        let entry = crate::interop::prro::jks::read_jks(&data, &jks_password).ok()?;
         entry.certs.into_iter().next()
     }
 

@@ -35,6 +35,14 @@ pub(crate) fn fixture_password() -> Option<String> {
         .filter(|password| !password.is_empty())
 }
 
+/// The same for the developer's local JKS key store: `PRRO_TEST_JKS_PASSWORD`.
+#[cfg(test)]
+pub(crate) fn fixture_jks_password() -> Option<String> {
+    std::env::var("PRRO_TEST_JKS_PASSWORD")
+        .ok()
+        .filter(|password| !password.is_empty())
+}
+
 pub use containers::{
     detect_format, extract_private_key, ContainerError, ContainerFormat, ExtractedKey,
 };

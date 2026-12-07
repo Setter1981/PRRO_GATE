@@ -206,13 +206,16 @@ mod tests {
 
     #[test]
     fn test_extract_from_real_jks_key() {
+        let Some(jks_password) = crate::interop::prro::fixture_jks_password() else {
+            return;
+        };
         use crate::interop::prro::jks::read_jks;
         let path = "/mnt/d/PRRO_GATE/key_13667753_13667753 (2).jks";
         let data = match std::fs::read(path) {
             Ok(d) => d,
             Err(_) => return, // skip if no test JKS
         };
-        let entry = read_jks(&data, "Jrcfyf123").unwrap();
+        let entry = read_jks(&data, &jks_password).unwrap();
         let d_bytes =
             extract_param_d(&entry.key_der).expect("DSTU key wrapper must parse from real JKS");
         // DSTU_PB_257 private key is 32 bytes (256 bits) plus possibly leading zero
