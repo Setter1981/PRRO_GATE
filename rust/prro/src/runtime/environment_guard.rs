@@ -72,14 +72,12 @@ pub fn endpoint_kind(endpoint: &str) -> Result<EndpointKind, EnvironmentError> {
     let host = uri.host().ok_or_else(unreadable)?;
     // An IPv6 literal comes back in its brackets.
     let bare = host.trim_start_matches('[').trim_end_matches(']');
-    let port = uri.port_u16().unwrap_or(match uri.scheme_str() {
-        Some("http") => 80,
-        _ => 443,
-    });
 
     let loopback = bare.eq_ignore_ascii_case("localhost")
         || bare.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback());
-    let demo = bare.eq_ignore_ascii_case(DEMO_HOST) && port == DEMO_PORT;
+    // The demo server is its host AND its port, written out: the same host on its default
+    // port is a different server.
+    let demo = bare.eq_ignore_ascii_case(DEMO_HOST) && uri.port_u16() == Some(DEMO_PORT);
     Ok(if loopback || demo {
         EndpointKind::Test
     } else {
