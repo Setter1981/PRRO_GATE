@@ -3,9 +3,11 @@
 #
 #   windows/setup/build.sh [OUT_DIR]          default OUT_DIR: windows/setup/dist
 #
-# Needs: a .NET SDK (the tee DLL; any OS) and a Windows build of the mirror. The mirror exe is
-# taken from $MIRROR_EXE when set; otherwise it is built here with `cargo build --release`
-# for x86_64-pc-windows-msvc if that target is installed.
+# Needs: a .NET SDK (the tee DLL; any OS) and Windows builds of the mirror and of the gateway.
+# The mirror exe is taken from $MIRROR_EXE when set; otherwise it is built here with
+# `cargo build --release` for x86_64-pc-windows-msvc if that target is installed. The gateway
+# exe (prro.exe) is taken from $GATEWAY_EXE, which must be set: it is built on Windows
+# (docs/operations/FIRST_RUN_RUNBOOK.md, 3d).
 #
 # The PowerShell scripts and README of the kit are written with a UTF-8 byte-order mark and
 # CRLF line ends: Windows PowerShell 5.1 reads a script without the mark as ANSI, which would
@@ -39,13 +41,19 @@ fi
 with_bom_crlf() { printf '\xEF\xBB\xBF' > "$2"; sed 's/\r$//; s/$/\r/' "$1" >> "$2"; }
 crlf() { sed 's/\r$//; s/$/\r/' "$1" > "$2"; }
 
+echo "== gateway exe"
+[ -n "${GATEWAY_EXE:-}" ] || { echo "GATEWAY_EXE is not set: the Windows build of the gateway (prro.exe)" >&2; exit 1; }
+cp "$GATEWAY_EXE" "$kit/prro.exe"
+
 echo "== scripts"
 for f in install.ps1 uninstall.ps1 status.ps1 smoke.ps1; do
   with_bom_crlf "$root/windows/webcheck-tee/$f" "$kit/$f"
 done
 with_bom_crlf "$here/setup.ps1" "$kit/setup.ps1"
+with_bom_crlf "$here/rehearsal.ps1" "$kit/rehearsal.ps1"
 with_bom_crlf "$here/README.txt" "$kit/README.txt"
-for f in setup.cmd uninstall.cmd status.cmd summary.cmd; do
+for f in setup.cmd uninstall.cmd status.cmd summary.cmd gateway-setup.cmd gateway-start.cmd \
+         mirror-start.cmd autostart-on.cmd autostart-off.cmd journal.cmd rehearsal-status.cmd; do
   crlf "$here/$f" "$kit/$f"
 done
 

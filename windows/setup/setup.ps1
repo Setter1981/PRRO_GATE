@@ -48,6 +48,9 @@ $Files = @(
     'install.ps1', 'uninstall.ps1', 'status.ps1', 'smoke.ps1',
     'prro-webcheck-mirror.exe',
     'setup.ps1', 'setup.cmd', 'uninstall.cmd', 'status.cmd', 'summary.cmd',
+    'prro.exe', 'rehearsal.ps1',
+    'gateway-setup.cmd', 'gateway-start.cmd', 'mirror-start.cmd',
+    'autostart-on.cmd', 'autostart-off.cmd', 'journal.cmd', 'rehearsal-status.cmd',
     'README.txt'
 )
 
