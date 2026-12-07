@@ -2025,63 +2025,26 @@ pub async fn run_boot_reconciliation(
     //    family 1).  A LIVE anchor doc (PREPARED/SIGNED — the per-doc loop
     //    below re-drives it; OFFLINE_LOCAL_ACK — the drain owns it) means the
     //    shift is NOT orphaned → fall through untouched.
-    if matches!(
-        row.shift_state,
-        ShiftState::OpenedLocalPendingDrain | ShiftState::ClosingLocalPendingDrain
-    ) {
-        let anchor_types: &str = if row.shift_state == ShiftState::OpenedLocalPendingDrain {
-            "('SHIFT_OPEN')"
-        } else {
-            "('SHIFT_CLOSE','Z_REPORT')"
-        };
-        if let Some(shift_id) = row.current_shift_id {
-            let live_anchor_count: i64 = sqlx::query_scalar(&format!(
-                "SELECT COUNT(*) FROM fiscal_documents \
-                 WHERE fiscal_number = ? AND shift_id = ? \
-                   AND doc_type IN {anchor_types} \
-                   AND state NOT IN ('ABORTED','REJECTED','CANCELLED')"
-            ))
-            .bind(fiscal_number)
-            .bind(DbShiftId(shift_id))
-            .fetch_one(pool)
-            .await?;
-            if live_anchor_count == 0 {
-                // Forensic anchor: the latest dead lifecycle doc, if any.
-                let dead_anchor: Option<Vec<u8>> = sqlx::query_scalar(&format!(
-                    // ordering-justified: `ux_fd_fn_lnd(fiscal_number, lnd)` is UNIQUE and this query is
-                    // scoped to a single shift of one `fiscal_number`, so `lnd` is unique here.
-                    "SELECT document_id FROM fiscal_documents \
-                     WHERE fiscal_number = ? AND shift_id = ? \
-                       AND doc_type IN {anchor_types} \
-                     ORDER BY lnd DESC LIMIT 1"
-                ))
-                .bind(fiscal_number)
-                .bind(DbShiftId(shift_id))
-                .fetch_optional(pool)
-                .await?;
-                let anchor_doc_id = dead_anchor
-                    .and_then(|b| <[u8; 16]>::try_from(b.as_slice()).ok())
-                    .map(DocumentId::from_bytes)
-                    .unwrap_or(DocumentId::from_bytes([0u8; 16]));
-                let _escalation =
-                    crate::services::offline_sync::backlog_drain::escalate_fn_to_manual_recon(
-                        pool,
-                        fiscal_number,
-                        &row,
-                        anchor_doc_id,
-                        "orphaned_pending_drain_shift",
-                        0,
-                        "BOOT_ORPHANED_PENDING_DRAIN_SHIFT_ESCALATE_MANUAL",
-                        "BOOT_ORPHANED_PENDING_DRAIN_SHIFT_NO_SHIFT",
-                    )
-                    .await
-                    .map_err(|e| anyhow::anyhow!("sweep SW-2 escalation failed: {e:?}"))?;
-                return Ok(BranchOutcome::PreservedManualRecon);
-            }
-        }
-        // NULL current_shift_id with a pending-drain shift_state is the
-        // ShiftStateMirrorDrift class — surfaced by the invariant scan; the
-        // per-doc loop below proceeds (nothing to escalate against).
+    // The check and the escalation are shared with the operator-completion
+    // path (`backlog_drain::escalate_orphaned_pending_drain_shift`), which
+    // runs them at once instead of leaving the orphan to the next boot.
+    //
+    // NULL current_shift_id with a pending-drain shift_state is the
+    // ShiftStateMirrorDrift class — surfaced by the invariant scan; the
+    // per-doc loop below proceeds (nothing to escalate against).
+    if crate::services::offline_sync::backlog_drain::escalate_orphaned_pending_drain_shift(
+        pool,
+        fiscal_number,
+        &row,
+        "orphaned_pending_drain_shift",
+        "BOOT_ORPHANED_PENDING_DRAIN_SHIFT_ESCALATE_MANUAL",
+        "BOOT_ORPHANED_PENDING_DRAIN_SHIFT_NO_SHIFT",
+    )
+    .await
+    .map_err(|e| anyhow::anyhow!("sweep SW-2 escalation failed: {e:?}"))?
+    .is_some()
+    {
+        return Ok(BranchOutcome::PreservedManualRecon);
     }
 
     // From here: row.mode is one of {Online, Offline, GoingOffline}.

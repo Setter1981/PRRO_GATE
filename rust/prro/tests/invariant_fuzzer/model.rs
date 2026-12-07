@@ -162,6 +162,10 @@ pub struct RefModel {
     /// lifecycle artifacts that can legally rest at `SENT` while the shift has
     /// already advanced at the SEND boundary.
     pub shift_lifecycle_lnds: BTreeSet<i64>,
+    /// bd PRRO_GATE-wcq — which of the lifecycle lnds are `SHIFT_OPEN` documents (the rest are
+    /// `SHIFT_CLOSE` / `Z_REPORT`). The orphaned-pending-drain-shift rule needs the anchor's
+    /// kind: an OLPD shift is anchored by its SHIFT_OPEN, a CLPD shift by its closing document.
+    pub shift_open_lnds: BTreeSet<i64>,
     /// A.3 PR-C — lnds of OFFLINE-origin docs (`offline_fiscal_no` was
     /// assigned).  Distinguishes an offline-ER (issued, NOT a D5-gate blocker)
     /// from an online-ER (non-issued, a blocker) — the `docs` map stores only
@@ -350,6 +354,7 @@ impl RefModel {
             docs: BTreeMap::new(),
             doc_prev: BTreeMap::new(),
             shift_lifecycle_lnds: BTreeSet::new(),
+            shift_open_lnds: BTreeSet::new(),
             offline_origin_lnds: BTreeSet::new(),
             session_has_begin: false,
             session_has_end: false,
@@ -379,6 +384,7 @@ impl RefModel {
             docs: BTreeMap::new(),
             doc_prev: BTreeMap::new(),
             shift_lifecycle_lnds: BTreeSet::new(),
+            shift_open_lnds: BTreeSet::new(),
             offline_origin_lnds: BTreeSet::new(),
             session_has_begin: false,
             session_has_end: false,
@@ -410,6 +416,7 @@ impl RefModel {
             docs: BTreeMap::new(),
             doc_prev: BTreeMap::new(),
             shift_lifecycle_lnds: BTreeSet::new(),
+            shift_open_lnds: BTreeSet::new(),
             offline_origin_lnds: BTreeSet::new(),
             session_has_begin: false,
             session_has_end: false,
@@ -439,6 +446,7 @@ impl RefModel {
             docs: BTreeMap::new(),
             doc_prev: BTreeMap::new(),
             shift_lifecycle_lnds: BTreeSet::new(),
+            shift_open_lnds: BTreeSet::new(),
             offline_origin_lnds: BTreeSet::new(),
             session_has_begin: false,
             session_has_end: false,
@@ -893,6 +901,8 @@ impl RefModel {
             if let Some(to) = shift_after {
                 self.shift_state = to;
             }
+            // wcq: the cancelled cohort can contain the shift's own anchor document.
+            self.escalate_orphaned_pending_drain_shift();
             return ExpectedOutcome::Release(Some(witness));
         }
         // Release: transition the held doc, un-halt the node, advance the seed for the seed-movers.
@@ -906,6 +916,8 @@ impl RefModel {
         if let Some(to) = shift_after {
             self.shift_state = to;
         }
+        // wcq: prod runs the orphan check after EVERY completed ruling, not only the rollback.
+        self.escalate_orphaned_pending_drain_shift();
         // Seed advance mirrors prod completion: Accepted advances ONLY for an ONLINE-origin doc
         // (delivery_reservation.rs:1374 `if online`) — an OFFLINE-origin doc already advanced the
         // seed at issuance, so its Accepted completion leaves the tip untouched.  MacReseed is
@@ -1361,6 +1373,42 @@ impl RefModel {
         self.apply_offline_service_io(true)
     }
 
+    /// bd PRRO_GATE-wcq — the orphaned pending-drain shift rule, as `admin::resolve_operator_pending`
+    /// applies it after a completed ruling (the predicate the ledger oracle calls
+    /// `OrphanedPendingDrainShift`): a shift resting in `OpenedLocalPendingDrain` /
+    /// `ClosingLocalPendingDrain` whose anchor documents — SHIFT_OPEN for OLPD, SHIFT_CLOSE /
+    /// Z_REPORT for CLPD — are ALL dead (`ABORTED` / `REJECTED` / `CANCELLED`), or absent, can
+    /// never drain out of that state and is escalated to `RequiresManualReconciliation`.
+    ///
+    /// "Of this shift" is read off the lnds: the current shift began at the latest SHIFT_OPEN
+    /// (a pending-drain shift admits no further open), so its closing documents are the
+    /// lifecycle lnds after it. A fixture shift has no SHIFT_OPEN document at all.
+    fn escalate_orphaned_pending_drain_shift(&mut self) {
+        let opened_at = self.shift_open_lnds.iter().next_back().copied();
+        let anchors: Vec<i64> = match self.shift_state {
+            ShiftState::OpenedLocalPendingDrain => opened_at.into_iter().collect(),
+            ShiftState::ClosingLocalPendingDrain => self
+                .shift_lifecycle_lnds
+                .iter()
+                .copied()
+                .filter(|lnd| !self.shift_open_lnds.contains(lnd))
+                .filter(|lnd| opened_at.is_none_or(|open| *lnd > open))
+                .collect(),
+            _ => return,
+        };
+        let live = anchors.iter().any(|lnd| {
+            self.docs.get(lnd).is_some_and(|state| {
+                !matches!(
+                    state,
+                    DocState::Aborted | DocState::Rejected | DocState::Cancelled
+                )
+            })
+        });
+        if !live {
+            self.shift_state = ShiftState::RequiresManualReconciliation;
+        }
+    }
+
     /// Online SHIFT_OPEN.  Closed → Opening at acquire, then Opening → Opened
     /// once the doc crosses SEND.  ACK only confirms.
     ///
@@ -1400,6 +1448,7 @@ impl RefModel {
         }
         self.mint_doc(lnd, doc_state, previous_hash);
         self.shift_lifecycle_lnds.insert(lnd);
+        self.shift_open_lnds.insert(lnd);
         self.next_lnd += 1;
 
         if Self::online_origin_advances_seed(doc_state) {
@@ -1516,6 +1565,7 @@ impl RefModel {
         let unsigned_hash = synth_unsigned_hash(lnd);
         self.mint_doc(lnd, DocState::OfflineLocalAck, previous_hash);
         self.shift_lifecycle_lnds.insert(lnd);
+        self.shift_open_lnds.insert(lnd);
         self.offline_origin_lnds.insert(lnd);
         self.next_lnd += 1;
         self.codes_consumed += 1;
@@ -2283,6 +2333,14 @@ impl RefModel {
         .await
         .unwrap();
         self.shift_lifecycle_lnds = shift_lifecycle_lnds.into_iter().map(|(lnd,)| lnd).collect();
+        let shift_open_lnds: Vec<(i64,)> = sqlx::query_as(
+            "SELECT lnd FROM fiscal_documents WHERE doc_type = 'SHIFT_OPEN' AND fiscal_number = ?",
+        )
+        .bind(&self.fn_id)
+        .fetch_all(pool)
+        .await
+        .unwrap();
+        self.shift_open_lnds = shift_open_lnds.into_iter().map(|(lnd,)| lnd).collect();
 
         // mode / shift_state / next_lnd ← node_state.
         let (mode, shift_state, next_lnd): (NodeMode, ShiftState, i64) = sqlx::query_as::<

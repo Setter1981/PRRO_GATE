@@ -670,7 +670,7 @@ async fn main() -> anyhow::Result<()> {
                         println!(
                             "ADMIN_RESOLVE_OPERATOR_PENDING OK fiscal_number={} reservation_id={} \
                              applied={} mode_target={} seed_advanced={} server_fiscal_no={} \
-                             cancelled_cohort={}",
+                             cancelled_cohort={} orphaned_shift_escalated={}",
                             o.fiscal_number,
                             o.reservation_id_hex,
                             o.applied,
@@ -678,6 +678,7 @@ async fn main() -> anyhow::Result<()> {
                             o.seed_advanced,
                             o.server_fiscal_no.as_deref().unwrap_or("-"),
                             o.cancelled_cohort_count,
+                            o.orphaned_shift_escalated,
                         );
                         Ok(())
                     }
