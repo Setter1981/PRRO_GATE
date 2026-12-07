@@ -51,9 +51,12 @@ for f in install.ps1 uninstall.ps1 status.ps1 smoke.ps1; do
 done
 with_bom_crlf "$here/setup.ps1" "$kit/setup.ps1"
 with_bom_crlf "$here/rehearsal.ps1" "$kit/rehearsal.ps1"
+with_bom_crlf "$here/rig-mapping.ps1" "$kit/rig-mapping.ps1"
+with_bom_crlf "$here/mapping.ps1" "$kit/mapping.ps1"
 with_bom_crlf "$here/README.txt" "$kit/README.txt"
 for f in setup.cmd uninstall.cmd status.cmd summary.cmd gateway-setup.cmd gateway-start.cmd \
-         mirror-start.cmd autostart-on.cmd autostart-off.cmd journal.cmd rehearsal-status.cmd; do
+         mirror-start.cmd autostart-on.cmd autostart-off.cmd journal.cmd rehearsal-status.cmd \
+         mapping.cmd; do
   crlf "$here/$f" "$kit/$f"
 done
 
