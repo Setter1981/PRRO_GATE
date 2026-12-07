@@ -40,8 +40,8 @@
 //! [`to_canonical_fiscal_command`]: super::dto::to_canonical_fiscal_command
 
 use super::dto::{
-    canonical_json_bytes, CanonicalCommand, CanonicalPayment, CommandType, DiscountDirection,
-    FiscalLine, PaymentKind,
+    canonical_json_bytes, CanonicalCommand, CanonicalPayment, CommandType, Discount,
+    DiscountDirection, FiscalLine, PaymentKind,
 };
 use crate::db::models::enums::DocType;
 use crate::db::models::ids::ShiftId;
@@ -272,6 +272,21 @@ pub enum ConvertError {
          (49 999.99 UAH) — fail-closed pre-inbox"
     )]
     CashCapExceeded { cash_kop: i64, cap_kop: i64 },
+
+    /// A receipt-level discount that would leave nothing to pay (it must be less than
+    /// what the lines are charged), a receipt-level markup with nothing to be spread
+    /// over, or either on a receipt with a line whose own discount exceeds its sum.
+    /// Fail-closed pre-inbox (row-less, HTTP 422).
+    #[error(
+        "receipt-level discount / markup of {amount_kop} kop cannot be spread over goods \
+         charged {goods_kop} kop (a discount must be less than that; a markup needs it \
+         above zero)"
+    )]
+    ReceiptAdjustmentRefused { amount_kop: i64, goods_kop: i64 },
+
+    /// A receipt-level discount / markup on a document that is not a receipt.
+    #[error("a receipt-level discount / markup is carried by a SELL or a RETURN only")]
+    ReceiptAdjustmentNotSupported,
 
     /// **L5 G2** — a good resolves to `item_sum_kop == 0` (a zero-price line).
     /// Distinct from `ZeroQuantityLine` (quantity may be non-zero here — a
@@ -913,6 +928,103 @@ fn convert_item(line: &FiscalLine, dual_tax_active: bool) -> Result<CheckItemOut
     })
 }
 
+/// Spread a receipt-level discount / markup over the lines, each line taking its share as
+/// its own adjustment.
+///
+/// **Why over the lines.** The tax of a receipt is computed per tax group from what each
+/// line is charged ([`tax_summary::taxable_sum`]), and so is the Z report's turnover.  A
+/// discount that stayed "on the receipt" would lower neither.  The reference register
+/// software has no receipt-level discount on its wire at all: the point of sale spreads
+/// it and every line carries the difference as its own `<D TR="0">` row — which is the
+/// shape the spreading here produces, and the one DPS is known to accept.
+///
+/// **The rule.**  Each line's share is `amount × charged / Σcharged`, where `charged` is
+/// the line's sum after its OWN discount / markup; the kopecks lost to rounding down go
+/// one each to the lines with the largest remainders (the earlier line first on a tie),
+/// so the shares add up to `amount` exactly.  A line keeps ONE adjustment: its own and
+/// its share are netted (a markup of 5.00 and a share of 3.00 leave a markup of 2.00).
+///
+/// A discount must leave something to pay (`amount < Σcharged`); a markup needs
+/// something to be spread over (`Σcharged > 0`).
+///
+/// [`tax_summary::taxable_sum`]: crate::services::write_path::tax_summary::taxable_sum
+fn spread_receipt_adjustment(
+    items: &mut [CheckItemOut],
+    adjustment: &Discount,
+) -> Result<(), ConvertError> {
+    let amount_kop = to_i64(adjustment.amount_kopecks, "payload.discount.amount_kopecks")?;
+    if amount_kop == 0 {
+        // A zero amount is the same receipt as no discount at all (as on a line).
+        return Ok(());
+    }
+    let charged: Vec<i64> = items.iter().map(CheckItemOut::charged_kop).collect();
+    let goods_kop = charged.iter().fold(0i64, |a, b| a.saturating_add(*b));
+    let is_discount = adjustment.direction == DiscountDirection::Discount;
+    // A line whose own discount already exceeds its sum has nothing a share could be
+    // taken from (or added to) in proportion.
+    let every_line_is_charged = charged.iter().all(|line_kop| *line_kop >= 0);
+    let can_be_spread = if is_discount {
+        amount_kop < goods_kop
+    } else {
+        goods_kop > 0
+    };
+    if !(every_line_is_charged && can_be_spread) {
+        return Err(ConvertError::ReceiptAdjustmentRefused {
+            amount_kop,
+            goods_kop,
+        });
+    }
+
+    // Largest-remainder apportionment, in i128 (amount × charged cannot overflow it).
+    let total = i128::from(goods_kop);
+    let mut shares = Vec::with_capacity(charged.len());
+    let mut remainders = Vec::with_capacity(charged.len());
+    let mut spread_kop = 0i64;
+    for (index, line_kop) in charged.iter().enumerate() {
+        let product = i128::from(amount_kop) * i128::from(*line_kop);
+        // 0 ≤ line ≤ total, so the share is within 0..=amount.
+        let share = (product / total) as i64;
+        spread_kop += share;
+        shares.push(share);
+        remainders.push((product % total, index));
+    }
+    remainders.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    for (_, index) in remainders
+        .into_iter()
+        .take((amount_kop - spread_kop) as usize)
+    {
+        shares[index] += 1;
+    }
+
+    for (item, share) in items.iter_mut().zip(shares) {
+        if share == 0 {
+            continue;
+        }
+        // The line's own adjustment as a signed sum (a discount is negative) …
+        let own = item.charged_kop() - item.sum_kop;
+        // … netted with its share of the receipt's.
+        let net = if is_discount {
+            own - share
+        } else {
+            own + share
+        };
+        item.adjustments = match net {
+            0 => Vec::new(),
+            n if n < 0 => vec![LineAdjustmentOut {
+                kind: "discount",
+                sum: -n,
+                mode: "value",
+            }],
+            n => vec![LineAdjustmentOut {
+                kind: "surcharge",
+                sum: n,
+                mode: "value",
+            }],
+        };
+    }
+    Ok(())
+}
+
 /// The letters of the tax groups no receipt may use.  `ДБ` — excise 7.5% with no VAT —
 /// by operator ruling 2026-12-07.  Compared as stored in the register's tax table.
 const FORBIDDEN_TAX_LETTERS: &[&str] = &["ДБ"];
@@ -1127,6 +1239,14 @@ pub async fn convert_to_signer_payload(
             count: cmd.payload.raw_frames.len(),
         });
     }
+    // A receipt-level discount on anything but a receipt has nowhere to go — refused
+    // rather than dropped (two submissions that differ only in it must not convert to
+    // the same payload).
+    if cmd.payload.discount.is_some()
+        && !matches!(cmd.command_type, CommandType::Sell | CommandType::Return)
+    {
+        return Err(ConvertError::ReceiptAdjustmentNotSupported);
+    }
     // `return_check_number` (the original-receipt link a RETURN references)
     // has no slot in the compact `<C T=>` wire dialect we ship (ORDERRETNUM is
     // never emitted by the Python-prod / WebCheck reference serializers).
@@ -1174,6 +1294,14 @@ pub async fn convert_to_signer_payload(
                 return Err(ConvertError::ZeroPriceLine {
                     item_name: zero.name.clone(),
                 });
+            }
+
+            // A discount / markup on the whole receipt becomes each line's own
+            // share BEFORE anything is judged by what the lines are charged (G4
+            // below, the tax base and the Z turnover downstream).
+            let mut items = items;
+            if let Some(adjustment) = &cmd.payload.discount {
+                spread_receipt_adjustment(&mut items, adjustment)?;
             }
 
             // ── L5 G3 — ZeroPaymentAmount (a declared payment leg == 0) ────────

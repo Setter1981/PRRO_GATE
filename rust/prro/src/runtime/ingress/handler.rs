@@ -169,7 +169,9 @@ pub fn http_status_for_error_code(code: &str) -> u16 {
         | "CASH_CAP_EXCEEDED"
         | "ZERO_PRICE_LINE"
         | "ZERO_PAYMENT_AMOUNT"
-        | "UNDERPAYMENT_REFUSED" => 422,
+        | "UNDERPAYMENT_REFUSED"
+        | "RECEIPT_DISCOUNT_REFUSED"
+        | "RECEIPT_DISCOUNT_NOT_SUPPORTED" => 422,
         "INVALID_CASHIER_ID" | "MALFORMED_JSON" => 400,
         // Adapter-shell codes (server.rs `adapter_error`) carry their own
         // hard-coded status; listed here so the map stays TOTAL over the
@@ -314,6 +316,8 @@ fn convert_error_code(e: &ConvertError) -> &'static str {
         ConvertError::EmptyGoods => "EMPTY_GOODS",
         ConvertError::ZeroQuantityLine { .. } => "ZERO_QUANTITY_LINE",
         ConvertError::RawFramesNotSupported { .. } => "RAW_FRAMES_UNSUPPORTED",
+        ConvertError::ReceiptAdjustmentRefused { .. } => "RECEIPT_DISCOUNT_REFUSED",
+        ConvertError::ReceiptAdjustmentNotSupported => "RECEIPT_DISCOUNT_NOT_SUPPORTED",
         ConvertError::SecondaryTaxRequiresDualTaxMode { .. } => "SECONDARY_TAX_REQUIRES_DUAL_MODE",
         ConvertError::ValueOverflow { .. } => "VALUE_OVERFLOW",
         ConvertError::PaymentFormIndexInvalid { .. } => "PAYMENT_FORM_INDEX_INVALID",
