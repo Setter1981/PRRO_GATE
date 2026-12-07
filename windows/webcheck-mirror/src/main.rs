@@ -30,6 +30,9 @@ options:
   --pay-map ID=TYPE     WebCheck payment form id -> CASH | CASHLESS_1 | CASHLESS_2 | CASHLESS_3
                         | FORM:n (the gateway's payment form number n, for a fifth form)
                         (repeatable; form 1 is CASH unless overridden)
+  --gateway-map TEST=URL  run only: the gateway address of ONE of its registers, when it is
+                        not the --gateway one (a gateway serves each register on its own port;
+                        repeatable)
   --cashier-map A=B     cashier named in the spool -> cashier registered on the gateway
                         (repeatable; an unlisted cashier is sent as it is)
   --include-refused     REHEARSAL: also mirror the calls WebCheck answered false to (for a stand
@@ -57,6 +60,8 @@ struct Options {
     summary_only: bool,
     follow: bool,
     gateway: Option<String>,
+    /// The gateway's register → its own address (`--gateway-map`).
+    gateway_by_register: BTreeMap<String, String>,
     state: Option<PathBuf>,
     journal: Option<PathBuf>,
     paths: Vec<String>,
@@ -84,7 +89,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
                     _ => options.journal = Some(PathBuf::from(value)),
                 }
             }
-            "--fn-map" | "--pay-map" | "--cashier-map" => {
+            "--fn-map" | "--pay-map" | "--cashier-map" | "--gateway-map" => {
                 let value = rest
                     .next()
                     .ok_or_else(|| format!("{arg} needs a value\n\n{USAGE}"))?;
@@ -102,6 +107,18 @@ fn parse(args: &[String]) -> Result<Options, String> {
                         options
                             .config
                             .cashier_map
+                            .insert(left.to_owned(), right.to_owned());
+                    }
+                    "--gateway-map" => {
+                        if left.is_empty()
+                            || !(right.starts_with("http://") || right.starts_with("https://"))
+                        {
+                            return Err(format!(
+                                "--gateway-map {value}: expected TESTFN=http://HOST:PORT"
+                            ));
+                        }
+                        options
+                            .gateway_by_register
                             .insert(left.to_owned(), right.to_owned());
                     }
                     _ => {
@@ -208,7 +225,10 @@ fn run_command(options: &Options, out: &mut dyn Write) -> Result<(), String> {
         );
     }
 
-    let mut gateway = HttpGateway::new(gateway, std::time::Duration::from_secs(120));
+    let mut gateway = options.gateway_by_register.iter().fold(
+        HttpGateway::new(gateway, std::time::Duration::from_secs(120)),
+        |gateway, (fiscal_number, base)| gateway.with_register(fiscal_number, base),
+    );
     loop {
         let files = spool_files(Path::new(folder)).map_err(|e| e.to_string())?;
         let counts = Runner {

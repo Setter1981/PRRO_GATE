@@ -996,3 +996,34 @@ fn a_return_through_the_add_in_names_the_gateways_number_of_the_sale() {
     );
     assert!(state.awaiting_check_id.is_empty());
 }
+
+#[test]
+fn a_register_with_its_own_address_is_posted_there_and_every_other_to_the_default_one() {
+    use prro_webcheck_mirror::run::HttpGateway;
+    let gateway = HttpGateway::new("http://127.0.0.1:18080/", std::time::Duration::from_secs(1))
+        .with_register("4000000002", "http://127.0.0.1:18081")
+        .with_register("4000000003", "http://10.0.0.7:9000/");
+
+    let url = |fiscal_number: &str| {
+        gateway
+            .url_for(&serde_json::json!({"fiscal_number": fiscal_number}))
+            .to_owned()
+    };
+    assert_eq!(
+        url("4000000001"),
+        "http://127.0.0.1:18080/v1/ingress/webcheck"
+    );
+    assert_eq!(
+        url("4000000002"),
+        "http://127.0.0.1:18081/v1/ingress/webcheck"
+    );
+    assert_eq!(
+        url("4000000003"),
+        "http://10.0.0.7:9000/v1/ingress/webcheck"
+    );
+    // A command that names no register goes to the default address.
+    assert_eq!(
+        gateway.url_for(&serde_json::json!({})),
+        "http://127.0.0.1:18080/v1/ingress/webcheck"
+    );
+}
