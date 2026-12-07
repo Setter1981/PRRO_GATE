@@ -92,6 +92,13 @@ pub(crate) mod codes {
     /// END) are NEVER blocked by this gate — they always draw the reserve.
     /// Invariant: «a shift is NEVER wedged un-closable for lack of a code».
     pub const OFFLINE_CODE_RESERVE_HELD: &str = "OFFLINE_CODE_RESERVE_HELD";
+    /// The tax service could not be reached for a register that is ONLINE, and the
+    /// register may not work offline right now (shift not open / offline not enabled /
+    /// no offline code / monthly limit used up), so it was NOT moved offline
+    /// (`offline_sync::auto_entry`).  Refused PRE-MINT — nothing was acquired, signed or
+    /// sent.  RETRYABLE 503: the SAME op retries once the service answers again or the
+    /// operator has made offline work possible.
+    pub const DPS_UNREACHABLE: &str = "DPS_UNREACHABLE";
     /// T3 (RULING 3.3) — a NEW ordinary fiscal op (SELL/RETURN) was refused
     /// fail-closed PRE-MINT because a document-derived TIME budget is over its
     /// legal limit AND that budget's enforcement toggle is ON:

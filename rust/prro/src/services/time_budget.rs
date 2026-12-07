@@ -364,11 +364,28 @@ impl Budgets {
 pub struct TimeBudgetGate<'a> {
     pub clock: &'a dyn Clock,
     pub toggles: EnforcementToggles,
+    /// The automatic entry into OFFLINE on an outage
+    /// (`services::offline_sync::auto_entry`). `None` — off: nothing probes, nothing
+    /// changes. Only the production binding turns it on, from config.
+    pub auto_entry: Option<crate::services::offline_sync::auto_entry::AutoEntry<'a>>,
 }
 
 impl<'a> TimeBudgetGate<'a> {
     pub fn new(clock: &'a dyn Clock, toggles: EnforcementToggles) -> Self {
-        Self { clock, toggles }
+        Self {
+            clock,
+            toggles,
+            auto_entry: None,
+        }
+    }
+
+    /// The same gate with the automatic offline entry turned on.
+    pub fn with_auto_entry(
+        mut self,
+        auto_entry: crate::services::offline_sync::auto_entry::AutoEntry<'a>,
+    ) -> Self {
+        self.auto_entry = Some(auto_entry);
+        self
     }
 }
 

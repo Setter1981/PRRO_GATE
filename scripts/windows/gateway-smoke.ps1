@@ -44,6 +44,11 @@ New-Item -ItemType Directory -Force -Path (Join-Path $work 'var') | Out-Null
 $config = Join-Path $work 'prro.toml'
 $text = [IO.File]::ReadAllText($ExampleConfig)
 if ($text -notmatch 'port = 8080') { throw "the example config no longer has 'port = 8080' - update this script" }
+# The example's placeholder endpoint is an unknown remote host, and the smoke adds a TEST register:
+# the gateway refuses that pair at start (test registers work with the demo server or a local
+# address only). Point this run at a closed local port - unreachable, but of the right kind.
+if ($text -notmatch [regex]::Escape('endpoint = "https://dps.example.invalid:9443"')) { throw "the example config no longer has the placeholder DPS endpoint - update this script" }
+$text = $text.Replace('endpoint = "https://dps.example.invalid:9443"', 'endpoint = "http://127.0.0.1:9"')
 [IO.File]::WriteAllText($config, $text.Replace('port = 8080', "port = $Port"))
 
 $failures = 0
