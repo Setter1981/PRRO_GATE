@@ -45,7 +45,7 @@ use super::dto::{
 use crate::db::models::enums::DocType;
 use crate::db::models::ids::ShiftId;
 use crate::db::repositories::{
-    fiscal_documents, node_state, payment_methods, signing_config_snapshots,
+    fiscal_documents, node_state, payment_methods, signing_config_snapshots, tax_groups,
 };
 use crate::db::types::DbShiftId;
 use crate::services::write_path::tax_summary::{ResolvedTaxGroup, TaxResolutionSnapshot};
@@ -120,6 +120,24 @@ pub enum ConvertError {
     /// A `u64` wire amount overflows the signer's `i64` field.
     #[error("value {value} overflows i64 (context: {context})")]
     ValueOverflow { value: u64, context: &'static str },
+
+    /// A line is taxed by a group this gateway refuses to fiscalize: `ДБ`
+    /// (excise 7.5% with no VAT).  Operator ruling 2026-12-07 ("ДБ пока
+    /// запрещаем"); the reference register software refuses the same group by
+    /// its letter.  Fail-closed pre-inbox: nothing is minted.
+    #[error(
+        "item {item_name:?}: tax group {tax_group} is {letter:?} on this register — receipts \
+         in group {letter:?} are not accepted"
+    )]
+    TaxGroupNotAllowed {
+        item_name: String,
+        tax_group: u8,
+        letter: String,
+    },
+
+    /// The register's tax table could not be read for the forbidden-group check.
+    #[error("tax table read failed: {0}")]
+    TaxTableRead(String),
 
     /// No `payment_methods` row for the candidate `(fn, pay_index)`.
     #[error("fn {fiscal_number}: no payment method at pay_index {pay_index} (D1 frozen slots)")]
@@ -889,6 +907,47 @@ fn convert_item(line: &FiscalLine, dual_tax_active: bool) -> Result<CheckItemOut
     })
 }
 
+/// The letters of the tax groups no receipt may use.  `ДБ` — excise 7.5% with no VAT —
+/// by operator ruling 2026-12-07.  Compared as stored in the register's tax table.
+const FORBIDDEN_TAX_LETTERS: &[&str] = &["ДБ"];
+
+/// Refuse a receipt any of whose lines is taxed by a forbidden group
+/// ([`FORBIDDEN_TAX_LETTERS`]).  The group is looked up in the register's own tax table
+/// by the number the line carries, so a register that keeps `ДБ` under another number is
+/// covered and a number that means something else there is not.  A group the table does
+/// not know is not this guard's business (the signer reports it).  Pool reads only, before
+/// anything is minted.
+async fn refuse_forbidden_tax_groups(
+    cmd: &CanonicalCommand,
+    fiscal_number: &str,
+    secure_pool: &SqlitePool,
+) -> Result<(), ConvertError> {
+    let mut letters: BTreeMap<u8, Option<String>> = BTreeMap::new();
+    for line in &cmd.payload.goods {
+        for tax_group in [line.tax_group_1, line.tax_group_2] {
+            if tax_group == 0 {
+                continue;
+            }
+            if let std::collections::btree_map::Entry::Vacant(slot) = letters.entry(tax_group) {
+                let row = tax_groups::find(secure_pool, fiscal_number, i64::from(tax_group))
+                    .await
+                    .map_err(|e| ConvertError::TaxTableRead(e.to_string()))?;
+                slot.insert(row.map(|group| group.letter));
+            }
+            if let Some(Some(letter)) = letters.get(&tax_group) {
+                if FORBIDDEN_TAX_LETTERS.contains(&letter.trim()) {
+                    return Err(ConvertError::TaxGroupNotAllowed {
+                        item_name: line.name.clone(),
+                        tax_group,
+                        letter: letter.trim().to_string(),
+                    });
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The fiscal number of the receipt a RETURN refers to, as it goes to DPS in
 /// `Check.id_cancel`: taken as given (DPS decides whether such a receipt exists), but it
 /// must look like an identifier — non-blank, at most 64 characters, no whitespace or
@@ -1059,6 +1118,7 @@ pub async fn convert_to_signer_payload(
             // Return is carried by `command_type` (→ `WireArtifactKind`),
             // so the inner CheckJson is direction-agnostic (no data lost).
             let dual_tax_active = cmd.payload.dual_tax_mode.is_some();
+            refuse_forbidden_tax_groups(cmd, fiscal_number, secure_pool).await?;
             let items = cmd
                 .payload
                 .goods
