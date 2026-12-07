@@ -180,6 +180,9 @@ script, workflow `windows-smoke`): `--help`, `version`, `migrate`, `doctor`, `ad
 .\scripts\windows\gateway-smoke.ps1 -Exe .\rust\target\debug\prro.exe -ExampleConfig .\rust\prro\etc\prro.example.toml
 ```
 
+For the parallel-run rehearsal the kit (`windows/setup`) wraps these commands for a TEST
+register: `gateway-setup.cmd`, `gateway-start.cmd`, `mirror-start.cmd` (see its README).
+
 **Not driven on Windows yet:** signing with a real key, anything that reaches DPS, the test
 suite, and stopping the service. `serve` stops on Ctrl+C only (there is no SIGTERM on Windows),
 and there is no Windows-service wrapper: closing the console window or `taskkill /F` is a hard

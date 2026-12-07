@@ -6,8 +6,9 @@ asks for Administrator rights itself, refuses while 1C is running, checks the DL
 touching anything, and can be undone.
 
 ```
-windows/setup/build.sh            # → dist/PrroWebCheckRig/ and dist/PrroWebCheckRig.zip
-MIRROR_EXE=/path/to/prro-webcheck-mirror.exe windows/setup/build.sh   # use a prebuilt mirror
+# GATEWAY_EXE is required: the Windows build of the gateway (FIRST_RUN_RUNBOOK.md, 3d)
+GATEWAY_EXE=/path/to/prro.exe windows/setup/build.sh     # → dist/PrroWebCheckRig/ and .zip
+GATEWAY_EXE=… MIRROR_EXE=/path/to/prro-webcheck-mirror.exe windows/setup/build.sh   # prebuilt mirror
 ```
 
 | In the kit | |
@@ -15,15 +16,35 @@ MIRROR_EXE=/path/to/prro-webcheck-mirror.exe windows/setup/build.sh   # use a pr
 | `setup.cmd` → `setup.ps1` | 1C closed? → `smoke.ps1` → copy to `%ProgramFiles%\PrroWebCheckRig` → `install.ps1` → `status.ps1`. `setup.ps1 -DryRun` looks only. |
 | `uninstall.cmd`, `status.cmd` | the tee's own scripts, with elevation where needed |
 | `summary.cmd PROD=TEST` | `prro-webcheck-mirror translate --summary` over every recorded day — counts only |
+| `gateway-setup.cmd` | `rehearsal.ps1 -Action GatewaySetup`: asks the numbers, writes `prro.toml` (demo DPS, the listener) and `rehearsal.settings.json`, then `prro.exe migrate`, `admin add-fn --fiscal-mode test`, `admin add-operator` (the gateway prompts for the key password). Refuses to run over an existing setup. |
+| `gateway-start.cmd`, `mirror-start.cmd` | the gateway (`serve`, output to `gateway\serve.log`) and the mirror (`run --follow --include-refused`) — one console window each, Ctrl+C to stop |
+| `autostart-on.cmd`, `autostart-off.cmd` | a `.cmd` in the user's Startup folder that starts both at sign-in; no service, no scheduled task, no Administrator rights |
+| `journal.cmd`, `rehearsal-status.cmd` | counts of the comparison journal; what is set up and running |
 | `README.txt` | the operator's instructions (Russian) |
 
 The kit's `.ps1` files and `README.txt` are written with a UTF-8 byte-order mark and CRLF by
 `build.sh`: Windows PowerShell 5.1 reads a script without the mark as ANSI and would garble the
 Russian messages. The sources here have neither.
 
-No gateway in the kit: it records and translates, it does not fiscalize.
+The gateway in the kit is for the rehearsal only: `gateway-setup.cmd` hard-codes
+`--fiscal-mode test` and the demo DPS endpoint. Rehearsal data lives in
+`%ProgramData%\PrroWebCheckRig` (`PRRO_RIG_DATA` overrides it; `PRRO_WEBCHECK_TEE_SPOOL`
+overrides where the mirror reads the recording — both used by the check below).
+
+One register = one gateway. A register another gateway instance has already issued documents
+on must not be set up here from scratch (its numbering and chain live in that instance's
+database); moving such a database needs the operator's key path changed, for which there is no
+command yet.
 
 Verified on Windows 11 (2026-12-06): `setup.ps1 -DryRun` in a 64-bit and a 32-bit PowerShell
 (install folder resolves to the real `Program Files` in both), the refusal of a real run
 without Administrator rights. **Not verified:** a real run — `setup.cmd` with the UAC prompt,
 the copy, `install.ps1`, and `uninstall.cmd`.
+
+Rehearsal scripts driven on Windows 11 (2026-12-07) in a scratch data folder with an invented
+two-call recording and a register with no operator: setup → refusal of a second setup → status
+→ gateway start → refusal of a second start → mirror follow (both calls journaled, `diverged`:
+the gateway has no operator to sign with) → journal counts → autostart on (file content
+checked) → autostart off (file gone). **Not verified:** `gateway-setup.cmd` with a real key
+(the password prompt through the wrapper), anything that reaches DPS from the Windows build,
+the autostart at an actual sign-in, Ctrl+C in the two windows.

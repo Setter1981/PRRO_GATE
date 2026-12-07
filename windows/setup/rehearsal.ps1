@@ -1,0 +1,290 @@
+<#
+.SYNOPSIS
+  Репетиция на этом компьютере: шлюз (prro.exe) и зеркало, которое отправляет ему записанные
+  вызовы 1С. Только ТЕСТОВАЯ касса и демо-сервер ДПС.
+
+.DESCRIPTION
+  Действия (каждое запускается своим .cmd из папки комплекта):
+
+    GatewaySetup   один раз: спрашивает номера, создаёт настройки и базу шлюза, заводит
+                   тестовую кассу и кассира (пароль ключа спрашивает сам шлюз).
+    GatewayStart   запускает шлюз в этом окне; остановить — Ctrl+C.
+    MirrorStart    запускает зеркало в этом окне: читает запись прослойки и отправляет
+                   вызовы шлюзу, ведёт журнал сравнения; остановить — Ctrl+C.
+    AutostartOn    шлюз и зеркало будут запускаться при входе в Windows.
+    AutostartOff   отменяет автозапуск.
+    Journal        счётчики журнала сравнения (только числа).
+    Status         что настроено и что сейчас работает.
+
+  Данные лежат в %ProgramData%\PrroWebCheckRig (переменная PRRO_RIG_DATA задаёт другую папку):
+    gateway\prro.toml, gateway\var\   настройки и базы шлюза
+    mirror\state.json, journal.jsonl  где остановилось зеркало и журнал сравнения
+    rehearsal.settings.json           номера касс и кассиров
+
+  Ничего не меняет в 1С, WebCheck и реестре Windows.
+#>
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory = $true)]
+    [ValidateSet('GatewaySetup', 'GatewayStart', 'MirrorStart', 'AutostartOn', 'AutostartOff', 'Journal', 'Status')]
+    [string]$Action,
+
+    # GatewaySetup без вопросов (для проверки комплекта): все номера параметрами.
+    [string]$GatewayFn = '',
+    [string]$TaxNumber = '',
+    [string]$WebCheckFn = '',
+    [string]$WebCheckCashier = '',
+    [string]$OperatorInn = '',
+    [string]$OperatorName = '',
+    [string]$KeyPath = '',
+    [int]$Port = 18080,
+    # Не заводить кассира (ключ) — только касса и база.
+    [switch]$SkipOperator
+)
+
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version Latest
+
+$Kit = $PSScriptRoot
+$Data = if ($env:PRRO_RIG_DATA) { $env:PRRO_RIG_DATA } else { Join-Path $env:ProgramData 'PrroWebCheckRig' }
+$GatewayDir = Join-Path $Data 'gateway'
+$MirrorDir = Join-Path $Data 'mirror'
+$SettingsFile = Join-Path $Data 'rehearsal.settings.json'
+$ConfigFile = Join-Path $GatewayDir 'prro.toml'
+$JournalFile = Join-Path $MirrorDir 'journal.jsonl'
+$Spool = if ($env:PRRO_WEBCHECK_TEE_SPOOL) { $env:PRRO_WEBCHECK_TEE_SPOOL } else { Join-Path $env:ProgramData 'PrroWebCheckTee\spool' }
+$GatewayExe = Join-Path $Kit 'prro.exe'
+$MirrorExe = Join-Path $Kit 'prro-webcheck-mirror.exe'
+$StartupEntry = Join-Path ([Environment]::GetFolderPath('Startup')) 'PrroRehearsal.cmd'
+$Utf8 = New-Object System.Text.UTF8Encoding($false)
+
+# Демо-сервер ДПС. Комплект репетиции работает только с ним и только с тестовой кассой.
+$DemoDps = 'https://cabinet.tax.gov.ua:9443'
+
+function Step([string]$text) { Write-Host ''; Write-Host "== $text" -ForegroundColor Cyan }
+function Fail([string]$text) { Write-Host ''; Write-Host "ОШИБКА: $text" -ForegroundColor Red; exit 1 }
+
+function Ask([string]$question, [string]$pattern, [string]$hint) {
+    while ($true) {
+        $answer = (Read-Host $question).Trim()
+        if ($answer -match $pattern) { return $answer }
+        Write-Host "  Не подходит: $hint" -ForegroundColor Yellow
+    }
+}
+
+function Read-Settings {
+    if (-not (Test-Path -LiteralPath $SettingsFile)) {
+        Fail "Репетиция ещё не настроена: запустите gateway-setup.cmd."
+    }
+    return [System.IO.File]::ReadAllText($SettingsFile, $Utf8) | ConvertFrom-Json
+}
+
+# Запуск программы комплекта в папке шлюза; возвращает код выхода.
+function Invoke-Gateway([string[]]$arguments) {
+    Push-Location -LiteralPath $GatewayDir
+    try {
+        & $GatewayExe @arguments | Out-Host
+        return $LASTEXITCODE
+    }
+    finally { Pop-Location }
+}
+
+# Отвечает ли шлюз; возвращает разобранный ответ или $null.
+function Get-GatewayStatus($settings) {
+    $url = "http://127.0.0.1:$($settings.port)/v1/status/$($settings.fn_gateway)"
+    try { return Invoke-RestMethod -Uri $url -TimeoutSec 3 }
+    catch { return $null }
+}
+
+switch ($Action) {
+
+    'GatewaySetup' {
+        if (-not (Test-Path -LiteralPath $GatewayExe)) { Fail "Нет $GatewayExe — комплект неполный." }
+        if (Test-Path -LiteralPath $ConfigFile) {
+            Fail "Шлюз уже настроен ($ConfigFile). Повторная настройка поверх не делается: в базе шлюза — выпущенные документы кассы."
+        }
+
+        Write-Host 'Касса шлюза должна быть ТЕСТОВОЙ (демо-сервер ДПС) — не боевой.'
+        Write-Host 'Если этой кассой уже работал другой экземпляр шлюза (например, в WSL), НЕ заводите'
+        Write-Host 'её здесь: два шлюза на одной кассе ломают цепочку документов. Возьмите другую'
+        Write-Host 'тестовую кассу или перенесите базу того экземпляра.'
+
+        if (-not $GatewayFn) { $GatewayFn = Ask 'Номер ТЕСТОВОЙ кассы для шлюза (10 цифр)' '^\d{10}$' 'ровно 10 цифр' }
+        if (-not $TaxNumber) { $TaxNumber = Ask 'Налоговый номер владельца кассы (8-12 цифр)' '^\d{8,12}$' 'от 8 до 12 цифр' }
+        if (-not $WebCheckFn) { $WebCheckFn = Ask 'Номер кассы в WebCheck, вызовы которой повторять (10 цифр)' '^\d{10}$' 'ровно 10 цифр' }
+        if ($GatewayFn -notmatch '^\d{10}$' -or $WebCheckFn -notmatch '^\d{10}$' -or $TaxNumber -notmatch '^\d{8,12}$') {
+            Fail 'Номера касс — по 10 цифр, налоговый номер — от 8 до 12 цифр.'
+        }
+        if (-not $SkipOperator) {
+            if (-not $OperatorInn) { $OperatorInn = Ask 'РНОКПП кассира, чей ключ будет подписывать (10 цифр)' '^\d{10}$' 'ровно 10 цифр' }
+            if (-not $OperatorName) { $OperatorName = Ask 'Имя кассира (для журнала)' '\S' 'не пусто' }
+            if (-not $KeyPath) { $KeyPath = Ask 'Путь к файлу ключа кассира' '\S' 'не пусто' }
+            if (-not (Test-Path -LiteralPath $KeyPath)) { Fail "Файл ключа не найден: $KeyPath" }
+            if (-not $WebCheckCashier) {
+                $WebCheckCashier = Ask 'Номер кассира в вызовах 1С (OperatorID; Enter - такой же, как РНОКПП)' '^\d*$' 'только цифры'
+            }
+        }
+        if (-not $WebCheckCashier) { $WebCheckCashier = $OperatorInn }
+
+        Step 'Папки и настройки'
+        New-Item -ItemType Directory -Force -Path (Join-Path $GatewayDir 'var'), $MirrorDir | Out-Null
+        $toml = @"
+# Шлюз репетиции. ТЕСТОВАЯ касса, демо-сервер ДПС. Создано gateway-setup.cmd.
+app_name = "prro"
+version = "0.1.0"
+
+[database]
+db_path = "var/prro.sqlite3"
+secure_db_path = "var/prro_secure.sqlite3"
+
+[admin_ui]
+enabled = false
+listen = "127.0.0.1:8443"
+
+[[listeners]]
+type = "rest_http"
+port = $Port
+driver_id = "pos-1"
+fn = "$GatewayFn"
+listen_addr = "127.0.0.1"
+
+[supervisor]
+enabled = true
+
+[supervisor.dps]
+endpoint = "$DemoDps"
+request_timeout_seconds = 30
+"@
+        [System.IO.File]::WriteAllText($ConfigFile, ($toml -replace "`r`n", "`n"), $Utf8)
+        $settings = [ordered]@{
+            fn_webcheck      = $WebCheckFn
+            fn_gateway       = $GatewayFn
+            cashier_webcheck = $WebCheckCashier
+            cashier_gateway  = $OperatorInn
+            port             = $Port
+        }
+        [System.IO.File]::WriteAllText($SettingsFile, ($settings | ConvertTo-Json), $Utf8)
+        Write-Host "  $ConfigFile"
+        Write-Host "  $SettingsFile"
+
+        Step 'База шлюза'
+        if ((Invoke-Gateway @('migrate', '--config', 'prro.toml')) -ne 0) { Fail 'Не удалось создать базу шлюза.' }
+
+        Step 'Касса (тестовая)'
+        $code = Invoke-Gateway @('admin', 'add-fn', '--config', 'prro.toml', '--fn', $GatewayFn, '--tax-number', $TaxNumber, '--fiscal-mode', 'test')
+        if ($code -ne 0) { Fail "Не удалось завести кассу (код $code)." }
+
+        if ($SkipOperator) {
+            Write-Host ''
+            Write-Host 'Кассир не заведён (-SkipOperator): шлюз запустится, но подписывать ему нечем.'
+        }
+        else {
+            Step 'Кассир и ключ'
+            Write-Host 'Сейчас шлюз спросит пароль ключа. Пароль вводится здесь, в этом окне, и никуда не записывается.'
+            $code = Invoke-Gateway @('admin', 'add-operator', '--config', 'prro.toml', '--fn', $GatewayFn, '--inn', $OperatorInn, '--name', $OperatorName, '--key-path', $KeyPath)
+            if ($code -ne 0) { Fail "Не удалось завести кассира (код $code). Касса и база созданы; повторите: prro.exe admin add-operator ..." }
+        }
+
+        Step 'Готово'
+        Write-Host 'Дальше: gateway-start.cmd (шлюз), затем mirror-start.cmd (зеркало).'
+        Write-Host 'Чтобы они запускались сами после перезагрузки: autostart-on.cmd.'
+    }
+
+    'GatewayStart' {
+        $settings = Read-Settings
+        if (Get-GatewayStatus $settings) { Fail "Шлюз уже работает на порту $($settings.port)." }
+        $log = Join-Path $GatewayDir 'serve.log'
+        Write-Host "Шлюз работает (касса $($settings.fn_gateway), порт $($settings.port)). Журнал: $log"
+        Write-Host 'Остановить - Ctrl+C. Не закрывайте окно крестиком: это жёсткая остановка.'
+        Push-Location -LiteralPath $GatewayDir
+        try {
+            # Через cmd: перенаправление вывода байт в байт, Ctrl+C доходит до шлюза.
+            & $env:ComSpec /c "`"$GatewayExe`" serve --config prro.toml >> serve.log 2>&1"
+            Write-Host "Шлюз остановлен (код $LASTEXITCODE). Последние строки журнала:"
+            Get-Content -LiteralPath $log -Tail 5 -ErrorAction SilentlyContinue
+        }
+        finally { Pop-Location }
+    }
+
+    'MirrorStart' {
+        $settings = Read-Settings
+        if (-not (Test-Path -LiteralPath $Spool)) { Fail "Нет папки записи прослойки: $Spool. Прослойка установлена (setup.cmd)?" }
+        New-Item -ItemType Directory -Force -Path $MirrorDir | Out-Null
+        $arguments = @(
+            'run', '--follow', '--include-refused',
+            '--gateway', "http://127.0.0.1:$($settings.port)",
+            '--state', (Join-Path $MirrorDir 'state.json'),
+            '--journal', $JournalFile,
+            '--fn-map', "$($settings.fn_webcheck)=$($settings.fn_gateway)"
+        )
+        if ($settings.cashier_webcheck -and $settings.cashier_gateway) {
+            $arguments += @('--cashier-map', "$($settings.cashier_webcheck)=$($settings.cashier_gateway)")
+        }
+        $arguments += $Spool
+        Write-Host "Зеркало: касса WebCheck $($settings.fn_webcheck) -> касса шлюза $($settings.fn_gateway)."
+        Write-Host "Журнал сравнения: $JournalFile"
+        Write-Host 'Остановить - Ctrl+C. После остановки продолжит с того же места.'
+        & $MirrorExe @arguments
+        Write-Host "Зеркало остановлено (код $LASTEXITCODE)."
+    }
+
+    'AutostartOn' {
+        Read-Settings | Out-Null
+        $lines = @(
+            '@echo off',
+            'rem Rehearsal autostart: gateway, then mirror. Remove with autostart-off.cmd.',
+            "start `"PRRO gateway`" /min `"$(Join-Path $Kit 'gateway-start.cmd')`"",
+            'timeout /t 15 /nobreak >nul',
+            "start `"PRRO mirror`" /min `"$(Join-Path $Kit 'mirror-start.cmd')`""
+        )
+        [System.IO.File]::WriteAllText($StartupEntry, ($lines -join "`r`n") + "`r`n", [System.Text.Encoding]::Default)
+        Write-Host "Автозапуск включён: $StartupEntry"
+        Write-Host 'Шлюз и зеркало будут запускаться при входе этого пользователя в Windows.'
+    }
+
+    'AutostartOff' {
+        if (Test-Path -LiteralPath $StartupEntry) {
+            Remove-Item -LiteralPath $StartupEntry
+            Write-Host 'Автозапуск отключён.'
+        }
+        else { Write-Host 'Автозапуск и не был включён.' }
+    }
+
+    'Journal' {
+        if (-not (Test-Path -LiteralPath $JournalFile)) { Write-Host "Журнала ещё нет: $JournalFile"; break }
+        $counts = @{}
+        $unreadable = 0
+        foreach ($line in [System.IO.File]::ReadLines($JournalFile, $Utf8)) {
+            if (-not $line.Trim()) { continue }
+            try { $result = ($line | ConvertFrom-Json).result } catch { $unreadable++; continue }
+            if (-not $result) { $result = '(без результата)' }
+            $counts[$result] = 1 + [int]$counts[$result]
+        }
+        Write-Host 'Журнал сравнения (только счётчики):'
+        foreach ($name in ($counts.Keys | Sort-Object)) { Write-Host ('  {0,-14} {1}' -f $name, $counts[$name]) }
+        if ($unreadable) { Write-Host "  нечитаемых строк: $unreadable" }
+        Write-Host ''
+        Write-Host '  match         - WebCheck и шлюз ответили одинаково (оба приняли или оба отказали)'
+        Write-Host '  diverged      - ответили по-разному: это и есть то, что надо разбирать'
+        Write-Host '  rehearsal     - WebCheck отказал, шлюзу вызов отправлен всё равно (режим репетиции)'
+        Write-Host '  not_mirrored  - вызов не переводится в команду шлюза (причина - в журнале)'
+    }
+
+    'Status' {
+        Write-Host "Папка данных: $Data"
+        if (-not (Test-Path -LiteralPath $SettingsFile)) { Write-Host 'Репетиция не настроена (gateway-setup.cmd).'; break }
+        $settings = Read-Settings
+        Write-Host "Касса WebCheck $($settings.fn_webcheck) -> касса шлюза $($settings.fn_gateway) (тестовая), порт $($settings.port)"
+        $status = Get-GatewayStatus $settings
+        if ($status) {
+            Write-Host "Шлюз: работает. Режим $($status.node_mode), смена $($status.shift_state), следующий номер документа $($status.next_local_number)"
+        }
+        else { Write-Host 'Шлюз: не отвечает (gateway-start.cmd).' }
+        $mirror = @(Get-Process -Name 'prro-webcheck-mirror' -ErrorAction SilentlyContinue)
+        Write-Host ("Зеркало: " + $(if ($mirror.Count) { 'работает' } else { 'не запущено (mirror-start.cmd)' }))
+        Write-Host ("Автозапуск: " + $(if (Test-Path -LiteralPath $StartupEntry) { 'включён' } else { 'выключен' }))
+        if (Test-Path -LiteralPath $JournalFile) {
+            Write-Host "Журнал сравнения: $JournalFile ($(@([System.IO.File]::ReadLines($JournalFile)).Count) строк; счётчики - journal.cmd)"
+        }
+    }
+}
