@@ -826,3 +826,105 @@ fn an_accepted_call_in_a_rehearsal_is_still_compared() {
     assert_eq!(journal[0]["webcheck_accepted"], true);
     assert_eq!(journal[1]["result"], "rehearsal");
 }
+
+// ── a return of a mirrored sale ──────────────────────────────────────────────────────────────
+
+/// WebCheck's status answer, as 1C asks it after a receipt.
+fn status_line(n: u64, check_id: &str) -> String {
+    json!({
+        "v": 1, "ts": "2026-12-07T10:30:15.1230000+02:00", "pid": 4242, "n": n,
+        "verb": "StatusBarXML", "args": [],
+        "ret": format!("<OutputParameters><Parameters Err='0' FN='{PROD_FN}' CheckID='{check_id}'/></OutputParameters>"),
+        "error": null, "elapsed_ms": 5,
+    })
+    .to_string()
+}
+
+fn return_line(n: u64, original: &str) -> String {
+    line(
+        n,
+        "FiscalReceipt",
+        &format!("<check fn=\"{PROD_FN}\" operationtype=\"1\" idcancel=\"{original}\"><good code=\"42\" name=\"SecretBread\" price=\"68.50\" sum=\"68.50\" taxrate=\"A\"/><payments><payment id=\"1\" sum=\"68.50\"/></payments></check>"),
+    )
+}
+
+#[test]
+fn a_return_is_sent_with_the_gateways_number_of_the_sale_it_returns() {
+    let rig = Rig::new();
+    rig.write(&[
+        open_shift(1),
+        sale(2),
+        status_line(3, "3040412345"),
+        return_line(4, "3040412345"),
+    ]);
+    let mut gateway = Fake::new(accepts_everything);
+
+    rig.pass(&mut gateway).expect("the day is sent");
+
+    assert_eq!(gateway.kinds(), ["SHIFT_OPEN", "SELL", "RETURN"]);
+    // The stand-in gateway issued the sale as "F-SELL"; that — not WebCheck's 3040412345 —
+    // is what the return names.
+    assert_eq!(gateway.sent[1]["return_check_number"], Value::Null);
+    assert_eq!(gateway.sent[2]["return_check_number"], "F-SELL");
+    assert_eq!(
+        rig.saved_state().fiscal_ids,
+        [("3040412345".to_owned(), "F-SELL".to_owned())]
+    );
+}
+
+#[test]
+fn the_pairing_survives_a_restart_of_the_mirror() {
+    let rig = Rig::new();
+    rig.write(&[open_shift(1), sale(2), status_line(3, "3040412345")]);
+    rig.pass(&mut Fake::new(accepts_everything))
+        .expect("first run");
+
+    // The mirror is started again later; the return arrives then.
+    rig.write(&[
+        open_shift(1),
+        sale(2),
+        status_line(3, "3040412345"),
+        return_line(4, "3040412345"),
+    ]);
+    let mut gateway = Fake::new(accepts_everything);
+    rig.pass(&mut gateway).expect("second run");
+
+    assert_eq!(gateway.kinds(), ["RETURN"]);
+    assert_eq!(gateway.sent[0]["return_check_number"], "F-SELL");
+}
+
+#[test]
+fn a_sale_the_gateway_refused_or_webcheck_refused_leaves_nothing_to_refer_to() {
+    // The gateway refused the sale: there is no gateway receipt to name.
+    let rig = Rig::new();
+    rig.write(&[
+        open_shift(1),
+        sale(2),
+        status_line(3, "3040412345"),
+        return_line(4, "3040412345"),
+    ]);
+    let mut gateway = Fake::new(|command: &Value| {
+        if command["command_type"] == "SELL" {
+            refusal(422, "SUM_NOT_DIVISIBLE")
+        } else {
+            accepts_everything(command)
+        }
+    });
+    rig.pass(&mut gateway).expect("sent");
+    assert_eq!(gateway.sent[2]["command_type"], "RETURN");
+    assert_eq!(gateway.sent[2]["return_check_number"], Value::Null);
+    assert!(rig.saved_state().fiscal_ids.is_empty());
+
+    // WebCheck refused the sale (rehearsal: it is mirrored all the same): WebCheck issued no
+    // number, so a `CheckID` seen later is some other receipt's.
+    let mut rig = Rig::new();
+    rig.config.include_refused = true;
+    let refused_sale = sale(2).replace("\"ret\":\"true\"", "\"ret\":\"false\"");
+    assert!(refused_sale.contains("\"ret\":\"false\""));
+    rig.write(&[open_shift(1), refused_sale, status_line(3, "3040412345")]);
+    let mut gateway = Fake::new(accepts_everything);
+    rig.pass(&mut gateway).expect("sent");
+    assert_eq!(gateway.kinds(), ["SHIFT_OPEN", "SELL"]);
+    let state = rig.saved_state();
+    assert!(state.fiscal_ids.is_empty() && state.awaiting_check_id.is_empty());
+}
