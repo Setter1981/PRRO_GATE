@@ -45,3 +45,16 @@ enabled = true
 # anyway and dials on demand; a malformed endpoint still fails the boot.
 endpoint = "https://dps.example.invalid:9443"
 request_timeout_seconds = 30
+
+# [offline]
+# Move a register to OFFLINE by itself when the tax service cannot be reached. Before a
+# request of an ONLINE register is served, a connection to the endpoint above is tried; if it
+# cannot be opened `auto_enter_probe_attempts` times in a row AND the register may work offline
+# (its shift is open, offline work is enabled for it, it has an unused offline code, its monthly
+# offline limit is not used up), it goes OFFLINE and the request is served offline. Otherwise
+# the request is refused (503 DPS_UNREACHABLE) with nothing minted, and can be retried.
+# The way back to ONLINE is automatic regardless of this setting.
+# Default: off — an outage then holds the document that met it.
+# auto_enter_on_unreachable = true
+# auto_enter_probe_attempts = 3       # 1..10
+# auto_enter_probe_timeout_ms = 1500  # 100..10000, one attempt

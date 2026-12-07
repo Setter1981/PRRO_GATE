@@ -813,6 +813,44 @@ async fn run_staged(
         .as_deref()
         .expect("build_canonical/build_z_canonical guarantees driver_id present");
 
+    // Automatic entry into OFFLINE on an outage (`offline_sync::auto_entry`).  FIRST in
+    // the pre-mint lane: it may change the register's mode, and every gate below reads
+    // that mode.  Runs only when the production binding turned it on; outside any write
+    // tx (the probe is network I/O), under the caller's per-FN lease.  Nothing has been
+    // acquired, signed or sent for this request yet, so whichever way it goes there is
+    // no document to hold: the register is either moved to OFFLINE and the request goes
+    // on as an offline one, or — when it may not work offline now — the request is
+    // refused row-less (503, the SAME op retries), exactly like the two gates below.
+    if let Some(auto) = budget_gate.auto_entry {
+        use crate::services::offline_sync::auto_entry::{ensure, Outcome};
+        match ensure(
+            pool,
+            &auto,
+            budget_gate.clock,
+            budget_gate.toggles,
+            &row.fiscal_number,
+        )
+        .await
+        {
+            Ok(Outcome::NotNeeded | Outcome::Entered { .. }) => {}
+            Ok(Outcome::NotEntered(_)) => {
+                return Err(FiscalError::OfflineRefused {
+                    request_id,
+                    code: codes::DPS_UNREACHABLE,
+                });
+            }
+            Err(e) => {
+                // Fail-closed: a fault while deciding must not let the request through
+                // as if the decision had been "online".
+                tracing::error!(error = %e, "automatic offline entry: decision failed");
+                return Err(FiscalError::Internal {
+                    request_id,
+                    code: codes::ACQUIRE_INTERNAL,
+                });
+            }
+        }
+    }
+
     // T2 (RULING 3.5) — offline code CLOSE-RESERVE gate.  BEFORE the lazy-BEGIN
     // mint AND before stage_acquire mints any row/lnd, refuse an ORDINARY offline
     // op (SELL/RETURN) when granting its code would starve the codes the shift

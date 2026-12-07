@@ -720,9 +720,21 @@ pub async fn go_offline(
     fiscal_number: &str,
     reason: &str,
 ) -> Result<GoOfflineOutcome, AdminError> {
+    go_offline_as(pool, fiscal_number, reason, "ADMIN_GO_OFFLINE").await
+}
+
+/// [`go_offline`] for a caller that is not the operator: the same gate and the same
+/// machinery, recorded under `audit_event` instead of `ADMIN_GO_OFFLINE` (the automatic
+/// entry on an outage, `services::offline_sync::auto_entry`).
+pub(crate) async fn go_offline_as(
+    pool: &SqlitePool,
+    fiscal_number: &str,
+    reason: &str,
+    audit_event: &'static str,
+) -> Result<GoOfflineOutcome, AdminError> {
     crate::services::offline_sync::offline_surface::ensure_full_offline_surface_ready()
         .map_err(|_| AdminError::OfflineSurfaceNotReady)?;
-    go_offline_inner(pool, fiscal_number, reason).await
+    go_offline_inner(pool, fiscal_number, reason, audit_event).await
 }
 
 /// The GO_OFFLINE machinery, gate-free (so O1 can prove the happy path while
@@ -739,6 +751,7 @@ async fn go_offline_inner(
     pool: &SqlitePool,
     fiscal_number: &str,
     reason: &str,
+    audit_event: &'static str,
 ) -> Result<GoOfflineOutcome, AdminError> {
     if reason.trim().is_empty() {
         return Err(AdminError::EmptyReason);
@@ -816,7 +829,7 @@ async fn go_offline_inner(
                 tx,
                 "fn",
                 &fn_owned,
-                "ADMIN_GO_OFFLINE",
+                audit_event,
                 crate::db::models::enums::Severity::Critical,
                 None,
                 Some(&payload.to_string()),
@@ -2425,9 +2438,14 @@ mod tests {
         let (_d, pool) = fresh_pool().await;
         seed_node_state(&pool, "ONLINE").await;
 
-        let outcome = go_offline_inner(&pool, "1234567890", "operator net drop 2026-07-07")
-            .await
-            .unwrap();
+        let outcome = go_offline_inner(
+            &pool,
+            "1234567890",
+            "operator net drop 2026-07-07",
+            "ADMIN_GO_OFFLINE",
+        )
+        .await
+        .unwrap();
         assert_eq!(outcome.fiscal_number, "1234567890");
         assert!(!outcome.offline_session_id.is_empty());
 
@@ -2467,7 +2485,7 @@ mod tests {
         let (_d, pool) = fresh_pool().await;
         seed_node_state(&pool, "BLOCKED").await;
 
-        let err = go_offline_inner(&pool, "1234567890", "reason")
+        let err = go_offline_inner(&pool, "1234567890", "reason", "ADMIN_GO_OFFLINE")
             .await
             .expect_err("must refuse non-ONLINE");
         match err {
@@ -2496,7 +2514,7 @@ mod tests {
         let (_d, pool) = fresh_pool().await;
         seed_node_state(&pool, "ONLINE").await;
         assert!(matches!(
-            go_offline_inner(&pool, "1234567890", "  ")
+            go_offline_inner(&pool, "1234567890", "  ", "ADMIN_GO_OFFLINE")
                 .await
                 .expect_err("empty reason"),
             AdminError::EmptyReason

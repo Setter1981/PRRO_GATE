@@ -21,6 +21,7 @@ use crate::db::repositories::ingress_inbox::InboxRow;
 use crate::runtime::bindings::{BindingsRegistry, SignerSelectError};
 use crate::runtime::ingress::seam::{FiscalError, FiscalOutcome, WritePathEntry};
 use crate::runtime::key_loader::build_fn_sign;
+use crate::services::offline_sync::auto_entry::{AutoEntry, DpsReachability, TcpReachability};
 use crate::services::time_budget::{Clock, SystemClock, TimeBudgetGate};
 use crate::services::write_path::inline;
 use crate::services::write_path::inline_map::codes;
@@ -39,6 +40,10 @@ pub struct InlineWritePath {
     app: App,
     registry: Arc<BindingsRegistry>,
     clock: Arc<dyn Clock>,
+    /// The connection probe of the automatic offline entry, when config turns it on
+    /// (`offline.auto_enter_on_unreachable`) and the DPS endpoint is one a connection
+    /// can be tried to. `None` — the automatic entry is off.
+    reachability: Option<Arc<dyn DpsReachability>>,
 }
 
 impl InlineWritePath {
@@ -54,11 +59,30 @@ impl InlineWritePath {
         registry: Arc<BindingsRegistry>,
         clock: Arc<dyn Clock>,
     ) -> Self {
+        let reachability = Self::configured_reachability(&app);
         Self {
             app,
             registry,
             clock,
+            reachability,
         }
+    }
+
+    /// The same binding with an injected connection probe (tests): the automatic offline
+    /// entry is then on regardless of config, with config's attempts and timeout.
+    pub fn with_reachability(mut self, reachability: Arc<dyn DpsReachability>) -> Self {
+        self.reachability = Some(reachability);
+        self
+    }
+
+    fn configured_reachability(app: &App) -> Option<Arc<dyn DpsReachability>> {
+        let cfg = app.config();
+        if !cfg.offline.auto_enter_on_unreachable {
+            return None;
+        }
+        let endpoint = cfg.supervisor.dps.endpoint.as_deref()?;
+        let probe = TcpReachability::for_endpoint(endpoint)?;
+        Some(Arc::new(probe))
     }
 }
 
@@ -121,6 +145,18 @@ impl WritePathEntry for InlineWritePath {
             self.clock.as_ref(),
             self.app.config().offline.enforcement_toggles(),
         );
+        let budget_gate = match self.reachability.as_deref() {
+            Some(probe) => {
+                let (attempts, timeout, pause) = self.app.config().offline.auto_enter_probe();
+                budget_gate.with_auto_entry(AutoEntry {
+                    probe,
+                    attempts,
+                    timeout,
+                    pause,
+                })
+            }
+            None => budget_gate,
+        };
         // Whose key signs this request (migration 022: several operators per register,
         // each with their own key). A cashier the register cannot sign for is refused
         // HERE, under the lease and before anything is acquired: nothing is minted, the

@@ -209,6 +209,9 @@ pub fn http_status_for_error_code(code: &str) -> u16 {
         // reachable so the shift is never wedged un-closable for lack of a code).
         // RETRYABLE 503: the operator seeds codes and the SAME op retries.
         | "OFFLINE_CODE_RESERVE_HELD"
+        // The tax service cannot be reached and the register may not work offline now
+        // (automatic offline entry not possible).  Nothing minted.  RETRYABLE 503.
+        | "DPS_UNREACHABLE"
         // T3 (RULING 3.3) — a NEW ordinary op refused because a document-derived
         // TIME budget is over-limit AND that budget's enforcement toggle is ON.
         // RETRYABLE 503: the legal CLOSE path (Z / session END / drain) is never
