@@ -11,12 +11,10 @@ on:
     branches: [main]
     paths:
       - "windows/webcheck-tee/**"
-      - "docs/webcheck_reverse_v2/WebCheck/ClassFiscal.cs"
       - ".github/workflows/webcheck-tee.yml"
   pull_request:
     paths:
       - "windows/webcheck-tee/**"
-      - "docs/webcheck_reverse_v2/WebCheck/ClassFiscal.cs"
       - ".github/workflows/webcheck-tee.yml"
 
 permissions:
