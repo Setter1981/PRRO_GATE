@@ -198,6 +198,10 @@ Returns and weighed goods (2026-12-07):
 - End to end on the DPS demo server: an invented recording of two weighed sales and a return
   naming the first → three documents `ACK`, the return carrying the gateway's number of the
   sale.
+- The DPS demo server does not check the reference: a return naming a receipt number that
+  does not exist was accepted as well (2026-12-07). So a wrong pairing would not be caught by
+  DPS — which is why the mirror pairs only what both sides issued and otherwise sends no
+  reference at all.
 - **Still not seen:** a status answer after a receipt WebCheck actually ISSUED — WebCheck
   cannot reach the demo server from this PC, so every recorded receipt was refused and none
   carries a `CheckID`. The first production parallel run will show one.
