@@ -460,6 +460,29 @@ async fn a_zero_receipt_discount_is_the_receipt_without_one() {
 }
 
 #[tokio::test]
+async fn a_zero_amount_is_not_judged_at_all() {
+    // A receipt a real discount could not be spread over (a line discounted below nothing) is
+    // the same receipt with a zero one — in either direction — as without.
+    let (_dir, main, secure) = pools().await;
+    let goods = || {
+        vec![
+            good(10_000, 1, None),
+            good(1_000, 1, Some(("DISCOUNT", 1_500))),
+        ]
+    };
+    let without = convert(&receipt("SELL", goods(), None, 9_500), &main, &secure).await;
+    for direction in ["DISCOUNT", "MARKUP"] {
+        let with_zero = convert(
+            &receipt("SELL", goods(), Some((direction, 0)), 9_500),
+            &main,
+            &secure,
+        )
+        .await;
+        assert_eq!(with_zero.payload_json, without.payload_json, "{direction}");
+    }
+}
+
+#[tokio::test]
 async fn a_receipt_with_and_without_the_discount_are_different_documents() {
     let (_dir, main, secure) = pools().await;
     let goods = || vec![good(10_000, 1, None)];
