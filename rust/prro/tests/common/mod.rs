@@ -211,7 +211,12 @@ impl DpsChannel for StubDpsChannel {
     }
 
     async fn info_rro(&self, _: &CheckSignBlob) -> Result<RroInfo, DpsError> {
-        unreachable!("stub: info_rro not exercised");
+        // The supervisor's probe loop asks for the register's operators on its first tick
+        // (cashier roles). This stub has no list to give: "no answer" — the cached roles
+        // stay as they are — rather than a panic inside the running loop.
+        Err(DpsError::Transport(
+            "stub: no operator list (info_rro)".into(),
+        ))
     }
 
     async fn ask_offline_codes(&self, _: CheckEnvelope) -> Result<OfflineCodesResponse, DpsError> {

@@ -1,4 +1,5 @@
 pub mod audit_log;
+pub mod cashier_roles;
 pub mod chain_seed_transitions;
 pub mod delivery_reservation;
 pub mod document_files;

@@ -622,6 +622,39 @@ pub async fn run(
                 .await;
             }
 
+            // [Step 6b″] Cashier roles — who may close a shift (operator ruling
+            //            2026-12-06): the cashier who opened it, or a senior cashier
+            //            (the role the tax service holds, cached in `cashier_roles`).
+            //            PRE-MINT and before the shift edge below moves it out of
+            //            `Opened`: a refused close consumes no lnd, writes no row and
+            //            leaves the shift exactly as it was (audit_log only).  A close
+            //            that names no cashier is signed by the register's primary
+            //            operator and is not judged here (as before).
+            if matches!(command.doc_type, DocType::ZReport | DocType::ShiftClose) {
+                if let (Some(shift), Some(signer)) =
+                    (active_shift.as_ref(), command.signed_by_cashier_id.as_ref())
+                {
+                    if signer.as_str() != shift.opened_by_cashier_id.as_str()
+                        && !crate::db::repositories::cashier_roles::is_senior_tx(
+                            tx,
+                            &fn_id,
+                            signer.as_str(),
+                        )
+                        .await?
+                    {
+                        return reject(
+                            tx,
+                            &request_id,
+                            RejectionReason::ShiftCloseByOtherCashier,
+                            "shift_close_by_other_cashier",
+                            Severity::Warning,
+                            None,
+                        )
+                        .await;
+                    }
+                }
+            }
+
             // [Step 6b‴] STOP-O3-1 fix (a) — fail-closed PRE-MINT gate for an
             //            OFFLINE shift-lifecycle op (SHIFT_OPEN / SHIFT_CLOSE /
             //            Z_REPORT).  The lifecycle doc consumes an offline code
@@ -1191,6 +1224,7 @@ fn spec_event_for(reason: &RejectionReason) -> Option<&'static str> {
         NodeStopMode => Some("STAGE_ACQUIRE_STOP_MODE_REFUSED"),
         NodeCryptoDegraded => Some("STAGE_ACQUIRE_CRYPTO_DEGRADED_REFUSED"),
         ShiftOpenMissingCashier => Some("SHIFT_OPEN_MISSING_CASHIER"),
+        ShiftCloseByOtherCashier => Some("SHIFT_CLOSE_BY_OTHER_CASHIER"),
         ShiftOpenPendingDrainOpRefused => Some("SHIFT_OPEN_PENDING_DRAIN_OP_REFUSED"),
         PostLocalCloseSaleRefused => Some("POST_LOCAL_CLOSE_SALE_REFUSED"),
         OfflineShiftCloseNotSupported => Some("OFFLINE_SHIFT_CLOSE_REFUSED"),

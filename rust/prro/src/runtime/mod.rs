@@ -1,5 +1,6 @@
 pub mod bindings;
 pub mod bootstrap;
+pub mod cashier_roles_refresh;
 pub mod coding;
 pub mod fn_gate;
 pub mod ingress;
