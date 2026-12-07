@@ -4,5 +4,6 @@
 //! This crate is a client of the gateway's public HTTP ingress and nothing else.
 
 pub mod decimal;
+pub mod run;
 pub mod spool;
 pub mod translate;

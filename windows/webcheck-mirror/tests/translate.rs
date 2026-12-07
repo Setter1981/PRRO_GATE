@@ -326,6 +326,14 @@ fn tax_letters_cyrillic_latin_and_numbers_map_to_webchecks_group_numbers() {
         ("К", 11),
         ("k", 11),
         ("Л", 12),
+        // VAT + excise: one group number each, as the gateway's tax table has them.
+        ("ГА", 4),
+        ("ga", 4),
+        ("4", 4),
+        ("ГБ", 5),
+        ("gb", 5),
+        ("ДА", 6),
+        ("da", 6),
         ("l", 12),
         (" 12 ", 12),
     ];
@@ -340,10 +348,6 @@ fn tax_letters_cyrillic_latin_and_numbers_map_to_webchecks_group_numbers() {
         );
     }
     for (letter, expected) in [
-        ("ГА", "EXCISE_TAX_GROUP_NOT_MAPPED"),
-        ("gb", "EXCISE_TAX_GROUP_NOT_MAPPED"),
-        ("ДА", "EXCISE_TAX_GROUP_NOT_MAPPED"),
-        ("5", "EXCISE_TAX_GROUP_NOT_MAPPED"),
         ("ДБ", "TAX_GROUP_UNKNOWN"),
         ("db", "TAX_GROUP_UNKNOWN"),
         ("7", "TAX_GROUP_UNKNOWN"),
@@ -378,7 +382,7 @@ fn what_cannot_be_translated_faithfully_is_reported_not_guessed() {
         ("BAD_LINE", check(&format!("<good code=\"1\" name=\" \" price=\"1\" sum=\"1\" taxrate=\"А\"/>{pay}"))),
         ("BAD_LINE", check(pay)),
         ("ADVANCE_LINE_NOT_MAPPED", check(&format!("<good code=\"1\" name=\"x\" price=\"1\" sum=\"1\" taxrate=\"А\" avans=\"0.50\"/>{pay}"))),
-        ("PAYMENT_FORM_NOT_MAPPED", check(&format!("{BREAD}<payments><payment id=\"2\" sum=\"12.50\"/></payments>"))),
+        ("PAYMENT_FORM_NOT_MAPPED", check(&format!("{BREAD}<payments><payment id=\"5\" sum=\"12.50\"/></payments>"))),
         ("BAD_PAYMENT", check(&format!("{BREAD}<payments><payment id=\"card\" sum=\"12.50\"/></payments>"))),
         ("XML_NOT_WELL_FORMED", format!("<check fn=\"{PROD_FN}\" operationtype=\"0\">{BREAD}")),
     ];
@@ -409,10 +413,47 @@ fn what_cannot_be_translated_faithfully_is_reported_not_guessed() {
 }
 
 #[test]
+fn the_four_default_payment_forms_map_to_the_gateways_four_slots() {
+    let mut session = opened();
+    let xml = check(&format!(
+        "{BREAD}<payments><payment id=\"1\" sum=\"1.50\"/><payment id=\"2\" sum=\"2.00\"/><payment id=\"3\" sum=\"4.00\"/><payment id=\"4\" sum=\"5.00\"/></payments>"
+    ));
+
+    let (command, _) = single_post(translate(
+        &call(7, "FiscalReceipt", &xml),
+        &config(),
+        &mut session,
+    ));
+
+    assert_eq!(
+        command["payload"]["payments"],
+        json!([
+            {"type": "CASH", "amount_kopecks": 150},
+            {"type": "CASHLESS_1", "amount_kopecks": 200},
+            {"type": "CASHLESS_2", "amount_kopecks": 400},
+            {"type": "CASHLESS_3", "amount_kopecks": 500},
+        ])
+    );
+    // A fifth form has no slot on the gateway: unmapped unless the operator says where it goes.
+    let xml = check(&format!(
+        "{BREAD}<payments><payment id=\"5\" sum=\"12.50\"/></payments>"
+    ));
+    assert_eq!(
+        code(&translate(
+            &call(8, "FiscalReceipt", &xml),
+            &config(),
+            &mut session
+        )),
+        "PAYMENT_FORM_NOT_MAPPED"
+    );
+}
+
+#[test]
 fn a_configured_payment_form_is_sent_as_its_gateway_type() {
     let mut session = opened();
     let mut config = config();
-    config.pay_map.insert(2, "CASHLESS_1".to_owned());
+    // Overriding a default: on this register form 2 is not a card.
+    config.pay_map.insert(2, "CASHLESS_3".to_owned());
     let xml = check(&format!(
         "{BREAD}<payments><payment id=\"1\" sum=\"2.50\"/><payment id=\"2\" sum=\"10.00\"/></payments>"
     ));
@@ -425,7 +466,7 @@ fn a_configured_payment_form_is_sent_as_its_gateway_type() {
 
     assert_eq!(
         command["payload"]["payments"],
-        json!([{"type": "CASH", "amount_kopecks": 250}, {"type": "CASHLESS_1", "amount_kopecks": 1000}])
+        json!([{"type": "CASH", "amount_kopecks": 250}, {"type": "CASHLESS_3", "amount_kopecks": 1000}])
     );
 }
 
@@ -728,4 +769,160 @@ fn a_newer_spool_format_is_refused_by_name_and_a_torn_line_is_malformed() {
         parse_line(r#"{"v":1}"#),
         Err(SpoolError::Malformed(_))
     ));
+}
+
+// ── the bank terminal's requisites ───────────────────────────────────────────────────────────
+
+const TERMINAL: &str = "<l up1=\"Дякуємо\" pa=\"M1234567\" pb=\" S1K80ABC \" pc=\"Оплата\" pd=\"XXXXXXXXXXXX1234\" pe=\"123456\" psnm=\"MasterCard\" rrn=\"601234567890\" pf=\"1,50\"/>";
+
+#[test]
+fn a_card_payment_carries_the_terminals_requisites_and_a_cash_one_does_not() {
+    let mut session = opened();
+    let xml = check(&format!(
+        "{TERMINAL}{BREAD}<payments><payment id=\"1\" sum=\"2.50\"/><payment id=\"2\" sum=\"10.00\"/></payments>"
+    ));
+
+    let (command, notes) = single_post(receipt(&mut session, &xml));
+
+    assert_eq!(
+        command["payload"]["payments"],
+        json!([
+            {"type": "CASH", "amount_kopecks": 250},
+            {"type": "CASHLESS_1", "amount_kopecks": 1000, "acquirer_slip": {
+                "payment_form_index": 2,
+                "merchant_id": "M1234567",
+                "terminal_id": "S1K80ABC",
+                "operation_type": "Оплата",
+                "pan": "XXXXXXXXXXXX1234",
+                "approval_code": "123456",
+                "payment_system": "MasterCard",
+                "transaction_code": "601234567890",
+                "fee_kopecks": 150,
+                "cashier_signature_placeholder": false,
+                "cardholder_signature_placeholder": false,
+            }},
+        ])
+    );
+    assert!(notes.is_empty());
+}
+
+#[test]
+fn every_non_cash_payment_of_the_receipt_gets_the_requisites_under_its_own_form() {
+    // WebCheck writes the one set of requisites onto every non-cash row (DopTegE).
+    let mut session = opened();
+    let xml = check(&format!(
+        "{TERMINAL}{BREAD}<payments><payment id=\"2\" sum=\"10.00\"/><payment id=\"4\" sum=\"2.50\"/></payments>"
+    ));
+
+    let (command, _) = single_post(receipt(&mut session, &xml));
+
+    let payments = command["payload"]["payments"].as_array().unwrap();
+    assert_eq!(payments[0]["acquirer_slip"]["payment_form_index"], 2);
+    assert_eq!(payments[1]["acquirer_slip"]["payment_form_index"], 4);
+    assert_eq!(
+        payments[1]["acquirer_slip"]["transaction_code"],
+        "601234567890"
+    );
+}
+
+#[test]
+fn the_slip_names_the_gateways_payment_form_not_webchecks() {
+    // WebCheck form 5 mapped onto the gateway's third non-cash form (its form 4), form 2 onto
+    // the second (its form 3), form 3 onto the first (its form 2).
+    let mut session = opened();
+    let mut config = config();
+    config.pay_map.insert(5, "CASHLESS_3".to_owned());
+    config.pay_map.insert(2, "CASHLESS_2".to_owned());
+    config.pay_map.insert(3, "CASHLESS_1".to_owned());
+    let xml = check(&format!(
+        "{TERMINAL}{BREAD}<payments><payment id=\"5\" sum=\"10.00\"/><payment id=\"2\" sum=\"1.50\"/><payment id=\"3\" sum=\"1.00\"/></payments>"
+    ));
+
+    let (command, _) = single_post(translate(
+        &call(7, "FiscalReceipt", &xml),
+        &config,
+        &mut session,
+    ));
+
+    let payments = command["payload"]["payments"].as_array().unwrap();
+    assert_eq!(payments[0]["type"], "CASHLESS_3");
+    assert_eq!(payments[0]["acquirer_slip"]["payment_form_index"], 4);
+    assert_eq!(payments[1]["type"], "CASHLESS_2");
+    assert_eq!(payments[1]["acquirer_slip"]["payment_form_index"], 3);
+    assert_eq!(payments[2]["type"], "CASHLESS_1");
+    assert_eq!(payments[2]["acquirer_slip"]["payment_form_index"], 2);
+}
+
+#[test]
+fn a_receipt_without_terminal_data_has_no_slip_even_when_it_has_text_lines() {
+    let mut session = opened();
+    // `<l>` with header lines only, and one with every terminal attribute blank.
+    for text_only in [
+        "<l up1=\"Дякуємо\" dn1=\"До побачення\"/>",
+        "<l pa=\"\" pb=\" \" rrn=\"\" pf=\"\"/>",
+        "",
+    ] {
+        let xml = check(&format!(
+            "{text_only}{BREAD}<payments><payment id=\"2\" sum=\"12.50\"/></payments>"
+        ));
+        let (command, notes) = single_post(receipt(&mut session, &xml));
+        assert_eq!(
+            command["payload"]["payments"],
+            json!([{"type": "CASHLESS_1", "amount_kopecks": 1250}]),
+            "{text_only}"
+        );
+        assert!(notes.is_empty());
+    }
+}
+
+#[test]
+fn a_partial_slip_is_sent_as_it_is_and_a_commission_that_is_not_a_number_is_refused() {
+    let mut session = opened();
+    let xml = check(&format!(
+        "<l rrn=\"601234567890\"/>{BREAD}<payments><payment id=\"2\" sum=\"12.50\"/></payments>"
+    ));
+    let (command, _) = single_post(receipt(&mut session, &xml));
+    let slip = &command["payload"]["payments"][0]["acquirer_slip"];
+    assert_eq!(slip["transaction_code"], "601234567890");
+    assert_eq!(slip["merchant_id"], "");
+    assert_eq!(slip["fee_kopecks"], 0);
+
+    let xml = check(&format!(
+        "<l rrn=\"1\" pf=\"abc\"/>{BREAD}<payments><payment id=\"2\" sum=\"12.50\"/></payments>"
+    ));
+    assert_eq!(code(&receipt(&mut session, &xml)), "BAD_NUMBER");
+}
+
+#[test]
+fn dropping_the_slip_is_explicit_and_noted() {
+    let mut session = opened();
+    let mut config = config();
+    config.drop_acquirer_slip = true;
+    let xml = check(&format!(
+        "{TERMINAL}{BREAD}<payments><payment id=\"2\" sum=\"12.50\"/></payments>"
+    ));
+
+    let (command, notes) = single_post(translate(
+        &call(7, "FiscalReceipt", &xml),
+        &config,
+        &mut session,
+    ));
+
+    assert_eq!(
+        command["payload"]["payments"],
+        json!([{"type": "CASHLESS_1", "amount_kopecks": 1250}])
+    );
+    assert_eq!(
+        notes,
+        ["the card terminal's requisites are not sent (--drop-acquirer-slip)"]
+    );
+
+    // Nothing to drop on a cash receipt: no note.
+    let xml = check(&format!("{TERMINAL}{BREAD}{CASH_12_50}"));
+    let (_, notes) = single_post(translate(
+        &call(8, "FiscalReceipt", &xml),
+        &config,
+        &mut session,
+    ));
+    assert!(notes.is_empty());
 }

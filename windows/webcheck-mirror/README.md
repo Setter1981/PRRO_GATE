@@ -10,9 +10,8 @@ command our gateway would receive for the same operation — on a **test** fisca
        └─► spool\calls-YYYYMMDD.jsonl ─► mirror ─► local gateway (TEST fiscal number) ─► DPS
 ```
 
-**State: dry run only.** `translate` shows what would be sent and why some calls would not be.
-Sending to the gateway, the comparison journal and live following of the spool are the next
-step and are not in this program yet.
+Two commands: `translate` shows what would be sent and why some calls would not be;
+`run` sends it to the gateway and journals what the gateway answered.
 
 ## Use
 
@@ -24,7 +23,7 @@ prro-webcheck-mirror translate --summary --fn-map 4000000001=4000162280 calls-*.
 | Option | |
 |---|---|
 | `--fn-map PROD=TEST` | The fiscal number in the spool → the test fiscal number of the gateway. Repeatable. **A call for a number that is not listed is never mirrored**, so an empty mapping mirrors nothing. |
-| `--pay-map ID=TYPE` | WebCheck payment-form id → `CASH`, `CASHLESS_1`, `CASHLESS_2`, `CASHLESS_3`. Form 1 is cash (built into WebCheck); every other id is a row of that register's own `PayForms` table and has to be listed. |
+| `--pay-map ID=TYPE` | WebCheck payment-form id → `CASH`, `CASHLESS_1`, `CASHLESS_2`, `CASHLESS_3`. The four forms both sides ship by default map without it: 1 cash, 2 card → `CASHLESS_1`, 3 credit → `CASHLESS_2`, 4 certificate → `CASHLESS_3`. Use it when a register's forms differ; a fifth form has no slot on the gateway. |
 | `--summary` | Print only the counts. No receipt content — this output can be shared. |
 
 Without `--summary` the output is one JSON line per fiscal call and **contains the receipts**
@@ -36,6 +35,47 @@ A summary looks like this:
 {"summary":{"ignored":412,"mirror:FiscalReceipt":187,"mirror:OpenShift":1,"mirror:ReportZ":1,
  "not_mirrored:NON_NUMERIC_ITEM_CODE":23,"not_mirrored:LINE_SUM_NOT_WHOLE_KOPECKS":9},"unreadable_lines":0}
 ```
+
+## Sending: `run`
+
+```
+prro-webcheck-mirror run --gateway http://127.0.0.1:8080 ^
+    --state mirror.state.json --journal mirror.journal.jsonl ^
+    --fn-map 4001252340=4001601370 --cashier-map 3098304973=3685909053 ^
+    --follow  "%ProgramData%\PrroWebCheckTee\spool"
+```
+
+Every recorded call that translates into gateway commands is POSTed to
+`<gateway>/v1/ingress/webcheck`, in the order it was recorded. Without `--follow` it makes one
+pass and exits; with it, it keeps watching the folder (once a second) until stopped.
+
+| | |
+|---|---|
+| Order | A call the gateway cannot be reached for **stops the run** (exit 2). Nothing is sent ahead of it; the next start resumes at that call. |
+| Nothing twice | Each call goes under the key `wcmirror:<ts>:<pid>:<n>` of its spool line. Sent again, the gateway replays its own answer — same document, same fiscal number. |
+| Progress | `--state`: lines done per spool file and who has the shift open, rewritten after every call. If the file is lost, everything is sent again under the same keys — harmless, see below. |
+| Unfinished line | A last line without its line end is the tee mid-write; it waits for the next pass. |
+| HTTP 202 | "Accepted, still working": asked again with the same key (5 times, 2 s apart), then treated as unreachable. |
+| Cash before Z | When 1C passes `shiftCashInOut="1"`: the gateway is asked what its drawer holds (`X_REPORT`) and exactly that is taken out (`SERVICE_OUT`) — the gateway's amount, not WebCheck's. |
+| `--cashier-map A=B` | Send cashier `A` of the spool as cashier `B`. For a rehearsal where the gateway holds another cashier's key than the one 1C works under. |
+| `--include-refused` | **Rehearsal.** Also send the calls WebCheck answered `false` to — for a stand where WebCheck itself cannot work (WebCheck 6.0.8 cannot reach the DPS *demo* server at all: the server takes TLS 1.3 only, WebCheck's gRPC library speaks 1.2 at most). Such calls are journalled as `rehearsal` with `webcheck_accepted: false` — they are 1C's real calls run through the gateway, not a comparison. A call that threw is still never sent. |
+
+**The journal** (`--journal`, one JSON line per fiscal call) is the result of the parallel run:
+
+```json
+{"ts":"…","pid":777,"n":5,"verb":"FiscalReceipt","result":"match",
+ "steps":[{"command_type":"SELL","idempotency_key":"wcmirror:…:5","http":200,"ok":true,
+           "document_state":"ACK","fiscal_id":"Lgk5NYShL0I"}],"notes":[]}
+```
+
+`result` is `match` (WebCheck accepted the call and so did the gateway, every step),
+`diverged` (the gateway refused at some step — `error_code` says why) or `not_mirrored` (see
+the codes below). The journal carries the kinds of commands, their keys and the gateway's
+verdicts — **no receipt content**.
+
+A replay of a shift that is already closed (after a lost state file) issues nothing new, but
+shows that shift's X reports as `diverged`: an X report is a read, not a document — the gateway
+answers it for the state it is in now (`NO_OPEN_SHIFT`), it does not replay the old answer.
 
 ## What is translated
 
@@ -75,7 +115,6 @@ cannot express today.
 |---|---|---|
 | `LINE_SUM_NOT_WHOLE_KOPECKS` | quantity × price of a line is not a whole number of kopecks (weighed goods: 0.357 × 45.90). WebCheck rounds; the gateway refuses such a line (`SUM_NOT_DIVISIBLE`). | gateway |
 | `NON_NUMERIC_ITEM_CODE` | The line's `code` is not a number. The gateway's item code is numeric and mandatory. | gateway |
-| `EXCISE_TAX_GROUP_NOT_MAPPED` | Tax groups ГА / ГБ / ДА (VAT + excise). How the gateway wants them is not settled. | mirror |
 | `SERVICE_RECEIPT_NOT_MAPPED` | `operationtype` ±8. | mirror |
 | `EPZ_NOT_MAPPED` | `EPZtoCash` — cash advance from a card. | mirror |
 | `ADVANCE_LINE_NOT_MAPPED` | A line with `avans`. | mirror |
@@ -89,10 +128,17 @@ cannot express today.
 
 Known simplifications of what IS sent:
 
-- The tax group is WebCheck's own group number (А=1, Б=2, В=3, Е=8, Ж=9, З=10, К=11, Л=12).
+- The tax group is WebCheck's own group number (А=1, Б=2, В=3, ГА=4, ГБ=5, ДА=6, Е=8, Ж=9, З=10,
+  К=11, Л=12). The excise groups 4–6 go as plain numbers too: sales with each of them, an excise
+  stamp and a UKTZED code were accepted by the DPS demo server on 2026-12-07.
   What rate that number means on the gateway side is the register's tax mapping there.
-- Header and footer text lines, the amount tendered (`smb`), cash rounding and acquirer data on
-  an ordinary sale are not sent.
+- Header and footer text lines, the amount tendered (`smb`) and cash rounding are not sent.
+- **The bank terminal's requisites** (`<l pa pb pc pd pe psnm rrn pf>`: acquirer, terminal, kind
+  of operation, masked card number, authorisation code, payment system, RRN, commission) ARE
+  sent, on every non-cash payment of the receipt, as the gateway's `acquirer_slip` (named by
+  the gateway's own payment form: CASHLESS_1..3 = forms 2..4). A gateway built before it learned
+  to carry them on an ordinary sale refuses such a receipt whole (`ACQUIRER_SLIP_DEFERRED`); for
+  such a gateway `--drop-acquirer-slip` sends card receipts without them, with a note.
 - Idempotency key = `wcmirror:<ts>:<pid>:<n>` of the recorded call, so replaying a spool
   repeats the same keys.
 
@@ -119,12 +165,19 @@ Verified (2026-12-06):
   parsed and mapped, with the totals the mirror computed. This was a one-off check with a
   throwaway test — it is **not pinned in CI**.
 
+- `run`, end to end, on 2026-12-06: an invented day (shift open, cash in, a sale, a weighed
+  line, a receipt WebCheck refused, X, Z with "take all cash out") through the real gateway to
+  the DPS demo server. Five documents, all `ACK`; the weighed line and the refused receipt not
+  sent; a second run sent nothing; a run with the state file deleted re-sent the same keys and
+  the gateway issued nothing new; `doctor --live` afterwards: `ledger: IN_SYNC`.
+
 **Not verified:**
 
 - Against a real spool. Every input here is invented from the decompiled WebCheck source; what
   1C actually sends may differ (attribute spelling, extra elements, number formats). The first
   real `--summary` will say.
-- Against a running gateway: nothing has been sent yet. Whether the gateway then *accepts* the
-  commands (tax mapping, payment slots, cash on hand) is unknown.
+- `--follow` over hours, and a tee writing while the mirror reads (only the "unfinished last
+  line" rule is tested).
+- `run` on Windows against a gateway on Windows.
 - That `RETURN` totals belong in `return_kopecks` was read off the gateway's mapping, not off
   a return that reached DPS.

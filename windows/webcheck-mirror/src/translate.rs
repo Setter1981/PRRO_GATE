@@ -26,19 +26,50 @@ pub struct Config {
     /// gateway serves. A call for a number that is not listed is never mirrored.
     pub fn_map: BTreeMap<String, String>,
     /// WebCheck payment-form id → gateway payment type (`CASH`, `CASHLESS_1`…). WebCheck's form
-    /// 1 is cash by construction (`Directorys.cs`, `PayISCASH`); every other id is a row of the
-    /// register's own `PayForms` table and must be listed here.
+    /// 1 is cash by construction (`Directorys.cs`, `PayISCASH`); the others are rows of the
+    /// register's own `PayForms` table. [`Config::new`] maps the four default forms.
     pub pay_map: BTreeMap<u32, String>,
+    /// Cashier (tax number) named in the spool → cashier registered on the gateway. Optional:
+    /// a cashier that is not listed is sent as it is. For a rehearsal where the gateway holds
+    /// another cashier's key than the one 1C works under.
+    pub cashier_map: BTreeMap<String, String>,
+    /// REHEARSAL: also mirror the calls WebCheck answered `false` to. For a stand where
+    /// WebCheck cannot work at all (its DPS client cannot reach the demo server) and the point
+    /// is to run 1C's real calls through the gateway — not to compare the two.
+    pub include_refused: bool,
+    /// Leave the card terminal's requisites out of a receipt. A gateway built before it learned
+    /// to carry them on an ordinary sale refuses such a receipt whole
+    /// (`ACQUIRER_SLIP_DEFERRED`); with this set the receipt goes without them, and says so in
+    /// its notes.
+    pub drop_acquirer_slip: bool,
 }
 
 impl Config {
-    /// The configuration with WebCheck's one built-in fact: payment form 1 is cash.
+    /// The cashier the gateway is told, for a cashier named in the spool.
+    fn cashier(&self, in_spool: &str) -> String {
+        self.cashier_map
+            .get(in_spool)
+            .cloned()
+            .unwrap_or_else(|| in_spool.to_owned())
+    }
+
+    /// The configuration with the payment forms both sides ship by default, in the same
+    /// order: 1 cash, 2 card, 3 credit, 4 certificate (WebCheck's `PayForms` table and the
+    /// gateway's payment slots; the gateway's wire types `CASHLESS_1..3` are slots 2..4,
+    /// `convert.rs`, `payment_slot`). A register whose forms differ overrides this with
+    /// `--pay-map`; a form beyond 4 has no slot on the gateway and stays unmapped.
     pub fn new() -> Self {
         let mut pay_map = BTreeMap::new();
         pay_map.insert(1, "CASH".to_owned());
+        pay_map.insert(2, "CASHLESS_1".to_owned());
+        pay_map.insert(3, "CASHLESS_2".to_owned());
+        pay_map.insert(4, "CASHLESS_3".to_owned());
         Self {
             fn_map: BTreeMap::new(),
             pay_map,
+            cashier_map: BTreeMap::new(),
+            include_refused: false,
+            drop_acquirer_slip: false,
         }
     }
 }
@@ -181,7 +212,10 @@ pub fn translate(call: &SpoolCall, config: &Config, session: &mut Session) -> Ou
     if !FISCAL_VERBS.contains(&call.verb.as_str()) {
         return Outcome::Ignored;
     }
-    if !call.accepted() {
+    // In a rehearsal a plain refusal (`false`) is mirrored all the same; a call that threw
+    // never is — there is no telling what state it left.
+    let rehearsed = config.include_refused && refused_plainly(call);
+    if !call.accepted() && !rehearsed {
         // WebCheck refused (or threw): no document was made on the production side, so
         // there is nothing to make on ours.
         let why = call
@@ -242,15 +276,16 @@ pub fn translate(call: &SpoolCall, config: &Config, session: &mut Session) -> Ou
             else {
                 return not_mirrored("MISSING_OPERATOR", "OpenShift names no OperatorID");
             };
+            let operator = config.cashier(operator);
             session
                 .cashier_by_fn
-                .insert(production_fn.to_owned(), operator.to_owned());
+                .insert(production_fn.to_owned(), operator.clone());
             mirror(
                 vec![Step::Post(envelope(
                     test_fn,
                     "SHIFT_OPEN",
                     &key,
-                    operator,
+                    &operator,
                     &empty_payload(),
                 ))],
                 Vec::new(),
@@ -276,10 +311,11 @@ pub fn translate(call: &SpoolCall, config: &Config, session: &mut Session) -> Ou
             // 1C names who is closing; WebCheck checks the attribute is there and then signs
             // with the shift's own operator (ClassFiscal.cs:563). The gateway is told the
             // person 1C named, so "somebody else closed the shift" reaches it as it happened.
+            // (The session already holds the MAPPED cashier; the one named here is mapped too.)
             let closer = attr(top, "operatorid")
                 .map(str::trim)
                 .filter(|v| !v.is_empty())
-                .map_or(opener.clone(), str::to_owned);
+                .map_or(opener.clone(), |named| config.cashier(named));
             let mut steps = Vec::new();
             let mut notes = Vec::new();
             if attr(top, "shiftcashinout").map(str::trim) == Some("1") {
@@ -353,6 +389,11 @@ pub fn translate(call: &SpoolCall, config: &Config, session: &mut Session) -> Ou
             "the gateway decides online/offline by itself",
         ),
     }
+}
+
+/// WebCheck answered `false` — a refusal, as opposed to an exception or a missing answer.
+pub fn refused_plainly(call: &SpoolCall) -> bool {
+    call.error.is_none() && call.ret.as_deref() == Some("false")
 }
 
 fn mirror(steps: Vec<Step>, notes: Vec<String>) -> Outcome {
@@ -538,6 +579,16 @@ fn receipt(
         return not_mirrored("BAD_LINE", "the receipt has no lines");
     }
 
+    // What the bank terminal answered. 1C puts it on the receipt as ONE `<l pa pb pc pd pe
+    // psnm rrn pf/>` element and WebCheck writes it onto every non-cash payment row
+    // (StringXML.cs, `DopTegE`): PA acquirer/merchant, PB terminal, PC kind of operation, PD
+    // masked card number, PE authorisation code, PSNM payment system, RRN, PF commission.
+    let slip = match acquirer_slip(check) {
+        Ok(slip) => slip,
+        Err(outcome) => return outcome,
+    };
+    let mut slip_dropped = false;
+
     let mut payments = Vec::new();
     for payment in elements(check, "payment") {
         let Ok(id) = attr(payment, "id").map_or("", str::trim).parse::<u32>() else {
@@ -554,7 +605,23 @@ fn receipt(
         let Some(kind) = config.pay_map.get(&id) else {
             return not_mirrored("PAYMENT_FORM_NOT_MAPPED", format!("payment form {id}"));
         };
-        payments.push(json!({"type": kind, "amount_kopecks": amount}));
+        let mut leg = json!({"type": kind, "amount_kopecks": amount});
+        if let (Some(slip), false) = (&slip, kind == "CASH") {
+            if config.drop_acquirer_slip {
+                slip_dropped = true;
+            } else {
+                let mut slip = slip.clone();
+                // The gateway refuses a slip that names another payment form than the one its
+                // payment is made with — and its forms are numbered by ITS slots (CASH 1,
+                // CASHLESS_1..3 = 2..4), not by WebCheck's ids.
+                slip["payment_form_index"] = json!(gateway_payment_form(kind));
+                leg["acquirer_slip"] = slip;
+            }
+        }
+        payments.push(leg);
+    }
+    if slip_dropped {
+        notes.push("the card terminal's requisites are not sent (--drop-acquirer-slip)".to_owned());
     }
 
     let (command, direction, totals) = if is_return {
@@ -584,6 +651,50 @@ fn receipt(
     )
 }
 
+/// The gateway's number of the payment form a payment type is made with.
+fn gateway_payment_form(kind: &str) -> u8 {
+    match kind {
+        "CASHLESS_1" => 2,
+        "CASHLESS_2" => 3,
+        "CASHLESS_3" => 4,
+        _ => 1,
+    }
+}
+
+/// The card terminal's requisites of a receipt, as the gateway's `AcquirerSlip` (`dto.rs`) —
+/// or `None` when the receipt carries none. The correspondence is the one the gateway already
+/// uses for a cash advance (`convert.rs`, `CashAdvanceEpz`), taken from WebCheck itself.
+/// `payment_form_index` is filled per payment by the caller.
+fn acquirer_slip(check: roxmltree::Node<'_, '_>) -> Result<Option<Value>, Outcome> {
+    let Some(element) = elements(check, "l").find(|l| {
+        ["pa", "pb", "pc", "pd", "pe", "psnm", "rrn"]
+            .iter()
+            .any(|name| attr(*l, name).is_some_and(|v| !v.trim().is_empty()))
+    }) else {
+        return Ok(None);
+    };
+    let text = |name: &str| attr(element, name).map_or("", str::trim).to_owned();
+    let fee = match attr(element, "pf").map(str::trim) {
+        None | Some("") => 0,
+        Some(amount) => {
+            decimal::kopecks(amount).map_err(|e| bad_number("the terminal commission (pf)", &e))?
+        }
+    };
+    Ok(Some(json!({
+        "payment_form_index": 0,
+        "merchant_id": text("pa"),
+        "terminal_id": text("pb"),
+        "operation_type": text("pc"),
+        "pan": text("pd"),
+        "approval_code": text("pe"),
+        "payment_system": text("psnm"),
+        "transaction_code": text("rrn"),
+        "fee_kopecks": fee,
+        "cashier_signature_placeholder": false,
+        "cardholder_signature_placeholder": false,
+    })))
+}
+
 /// WebCheck's tax letter or number → its tax-group number (`Directorys.cs`, `ABCtoNUM`):
 /// А=1 Б=2 В=3 ГА=4 ГБ=5 ДА=6 Е=8 Ж=9 З=10 К=11 Л=12, with Latin aliases. ДБ (7) is absent on
 /// purpose: WebCheck itself refuses it (errCode 76), so here it is simply unknown.
@@ -611,10 +722,11 @@ fn tax_group(text: &str) -> Result<u8, &'static str> {
         }
     };
     match number {
-        // ГА / ГБ / ДА combine VAT with excise; how the gateway wants them (`dual_tax_mode`)
-        // is not settled, so they are not sent as if they were plain groups.
-        4..=6 => Err("EXCISE_TAX_GROUP_NOT_MAPPED"),
-        1..=3 | 8..=12 => Ok(number),
+        // 4–6 are ГА / ГБ / ДА, VAT combined with excise. The gateway's tax table carries each
+        // as ONE group with both rates, so the number alone is enough — driven live on
+        // 2026-12-07: sales with groups 4, 5 and 6, an excise stamp and a UKTZED code were
+        // accepted by the DPS demo server. 7 (ДБ) is refused by WebCheck itself.
+        1..=6 | 8..=12 => Ok(number),
         _ => Err("TAX_GROUP_UNKNOWN"),
     }
 }
