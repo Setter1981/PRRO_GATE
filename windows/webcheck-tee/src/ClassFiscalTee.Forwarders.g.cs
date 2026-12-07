@@ -1,4 +1,4 @@
-// GENERATED from docs/webcheck_reverse_v2/WebCheck/ClassFiscal.cs (WebCheck 6.0.8) by
+// GENERATED from windows/webcheck-tee/tools/classfiscal_methods.txt by
 // windows/webcheck-tee/tools/generate_forwarders.py. Do not edit by hand.
 //
 // One forwarding method per public method of WebCheck.ClassFiscal: same name, same

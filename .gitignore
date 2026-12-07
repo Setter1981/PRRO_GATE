@@ -73,3 +73,10 @@ ops/config.local.yaml
 **/.claude/settings.local.json
 scratch/
 rust/target-codex/
+
+# Third-party sources obtained by decompilation are reference material kept on the developer's
+# machine only — never in the repository. Our own notes about them (the .md files) stay.
+/docs/webcheck_reverse/*
+!/docs/webcheck_reverse/*.md
+/docs/webcheck_reverse_v2/*
+!/docs/webcheck_reverse_v2/*.md

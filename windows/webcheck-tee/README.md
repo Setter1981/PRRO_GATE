@@ -81,9 +81,10 @@ dotnet test windows/webcheck-tee/tests
 python3 windows/webcheck-tee/tools/generate_forwarders.py --check
 ```
 
-The forwarding methods and the tests' stand-in WebCheck are generated from the decompiled
-`docs/webcheck_reverse_v2/WebCheck/ClassFiscal.cs`. After a WebCheck update: refresh the
-decompiled source, run the generator without `--check`, rebuild.
+The forwarding methods and the tests' stand-in WebCheck are generated from
+`tools/classfiscal_methods.txt` — our own list of the interface's public methods (name, return
+type, parameters). After a WebCheck update: bring the list in line with the new version's
+methods, run the generator without `--check`, rebuild.
 
 ## On the register PC
 
