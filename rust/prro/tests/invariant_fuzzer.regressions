@@ -55,3 +55,4 @@ cc 0509158066acc9fccd01e060d2ad59d2606791c8ed7538592b43e83da2b91b97 # shrinks to
 cc ec60bd307c1dae50e1a68d14aa76c9d4d43d6367de12c4ceab942f1d8746cad0 # shrinks to ops = [L5Probe(Valid), OnlineSell(DpsScript([HeldWithPeer(NotTook)])), OperatorComplete(Accepted), Replenish(Granted)]
 cc 28b0593e6e9e5298d1c2720c73d68e6d45344c94c795c5117b79859084a1e316 # shrinks to ops = [OnlineSell(DpsScript([Ack, Ack])), GoOnline(DpsScript([Ack, Ack])), OnlineSell(DpsScript([Superseded])), Reboot, OperatorComplete(Accepted)]
 cc 4df936a2270ea34e5bbbe54751eca96032d5e54de14debbe080f7cbd29d5310a # shrinks to ops = [OfflineZReport, GoOnline(DpsScript([UnknownStatus(-4)])), OperatorComplete(NotAcceptedOffline)]
+cc 7e7ab6c121ce2f5eb0eaf347b0e060a82f496fa11ff1a409eb1ffb25ddddb924 # shrinks to ops = [OnlineSell(DpsScript([Ack, Ack])), OfflineServiceIn, OfflineEpz, GoOnline(DpsScript([Reject])), OperatorComplete(NotAcceptedOffline)]

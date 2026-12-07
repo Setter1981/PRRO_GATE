@@ -328,7 +328,8 @@ pub async fn scan(pool: &SqlitePool) -> sqlx::Result<Vec<Violation>> {
         .fetch_all(pool)
         .await?;
         let mut expected: Option<Vec<u8>> = None;
-        // The unsigned hash of the immediately-preceding row (any state, lnd ASC).  Used to verify the
+        // The unsigned hash of the preceding row THAT MOVED THE SEED when it was signed (issued,
+        // superseded or cancelled — not an aborted one), lnd ASC.  Used to verify the
         // internal continuity of the rewound-orphan sub-chain (a `chain_superseded_at` held doc + its
         // `CANCELLED` cohort): each dead doc chained onto its lnd-predecessor at sign time, so a corrupt
         // back-pointer THERE is still a real MAC break even though the doc is voided (audit MAJOR / bd
@@ -350,6 +351,10 @@ pub async fn scan(pool: &SqlitePool) -> sqlx::Result<Vec<Violation>> {
         .fetch_all(pool)
         .await?;
         let mut last_advance_ordinal: i64 = i64::MIN;
+        // Whether the walk is inside a REWOUND region: past a `chain_superseded_at` held doc and
+        // before the next document that advanced the live tip again.  Inside it an `ABORTED`
+        // document has two legitimate back-pointers (see below).
+        let mut in_rewound_region = false;
         for (
             lnd,
             state,
@@ -382,6 +387,7 @@ pub async fn scan(pool: &SqlitePool) -> sqlx::Result<Vec<Violation>> {
                 expected = previous_hash;
                 last_advance_ordinal = lnd;
                 prev_row_unsigned = unsigned_sha;
+                in_rewound_region = true;
                 continue;
             }
             // A `CANCELLED` doc is the dead `OFFLINE_LOCAL_ACK` cohort of the cohort-cancel: NOT a live
@@ -410,7 +416,15 @@ pub async fn scan(pool: &SqlitePool) -> sqlx::Result<Vec<Violation>> {
                 expected = Some(w_seed.clone());
                 last_advance_ordinal = *w_ord;
             }
-            if previous_hash != expected {
+            // An `ABORTED` document (signed, then refused — never issued) inside a rewound region
+            // was signed either AFTER the rewind, onto the live tip (`expected`), or BEFORE it, onto
+            // the tip as it stood then: the last document of what the rewind later voided
+            // (`prev_row_unsigned`).  The second is no break — the abort simply predates the
+            // operator's ruling (fuzzer catch: an offline EPZ aborted after signing, then its
+            // predecessors cancelled by `NotAcceptedOffline`).  Anything else still is.
+            let aborted_before_the_rewind =
+                state == "ABORTED" && in_rewound_region && previous_hash == prev_row_unsigned;
+            if previous_hash != expected && !aborted_before_the_rewind {
                 out.push(Violation::ChainBreak {
                     fiscal_number: fiscal_number.clone(),
                     lnd,
@@ -456,8 +470,12 @@ pub async fn scan(pool: &SqlitePool) -> sqlx::Result<Vec<Violation>> {
             if issued {
                 expected = unsigned_sha.clone();
                 last_advance_ordinal = lnd;
+                // The live chain moved on: the rewound region is behind us.
+                in_rewound_region = false;
+                prev_row_unsigned = unsigned_sha;
             }
-            prev_row_unsigned = unsigned_sha;
+            // A document that was NOT issued (ABORTED) never moved the seed, so the document
+            // after it chained past it: it is not anyone's predecessor in the sub-chain check.
         }
         // bd PRRO_GATE-2nk — the node seed must equal the ACTIVE chain tip, which after a
         // `NotAcceptedOffline` rewind is the held doc's own `previous_hash` (possibly a non-doc T=112
