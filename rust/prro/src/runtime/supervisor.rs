@@ -70,6 +70,57 @@ where
         None => anyhow::bail!("supervisor::run called with supervisor.enabled = false"),
     };
 
+    // Test or production: every register in this database must be of the endpoint's kind.
+    // Checked before the channel is opened — a mismatch never gets as far as a connection.
+    let registers = crate::db::repositories::fiscal_number_config::list_all(app.db()).await?;
+    let endpoint_kind = match super::environment_guard::check(
+        registers
+            .iter()
+            .map(|register| (register.fiscal_number.clone(), register.fiscal_mode)),
+        &endpoint,
+    ) {
+        Ok(kind) => kind,
+        Err(mismatch) => {
+            tracing::error!(
+                target: "prro::runtime::supervisor",
+                endpoint = %endpoint,
+                error = %mismatch,
+                "supervisor: registers and the DPS endpoint are not of one kind — not starting"
+            );
+            let payload = serde_json::json!({
+                "endpoint": endpoint,
+                "error": mismatch.to_string(),
+            })
+            .to_string();
+            // Best-effort: the refusal stands whether or not its audit row could be written.
+            if let Err(e) = audit_log::append(
+                app.db(),
+                "supervisor",
+                "boot",
+                "SUPERVISOR_ENVIRONMENT_MISMATCH",
+                Severity::Critical,
+                None,
+                Some(&payload),
+            )
+            .await
+            {
+                tracing::warn!(
+                    target: "prro::runtime::supervisor",
+                    error = %e,
+                    "supervisor: could not record the environment mismatch"
+                );
+            }
+            return Err(mismatch.into());
+        }
+    };
+    tracing::info!(
+        target: "prro::runtime::supervisor",
+        endpoint = %endpoint,
+        kind = ?endpoint_kind,
+        registers = registers.len(),
+        "supervisor: registers and the DPS endpoint are of one kind"
+    );
+
     let (timeout_secs, was_clamped) = cfg.dps.clamped_request_timeout_seconds();
     if was_clamped {
         tracing::warn!(

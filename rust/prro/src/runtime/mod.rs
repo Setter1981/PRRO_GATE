@@ -1,6 +1,7 @@
 pub mod bindings;
 pub mod bootstrap;
 pub mod coding;
+pub mod environment_guard;
 pub mod fn_gate;
 pub mod ingress;
 pub mod key_loader;
