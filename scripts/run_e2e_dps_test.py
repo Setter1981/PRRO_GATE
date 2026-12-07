@@ -4,7 +4,7 @@ Usage:
     PRRO_GATEWAY_CONFIG=./ops/config.e2e_dps_test.yaml python scripts/run_e2e_dps_test.py
 
 Requires:
-    - Sidecar running on port 8091 (JKS_PASSWORD=Jrcfyf123 PORT=8091 node sidecar/server.js)
+    - Sidecar running on port 8091 (JKS_PASSWORD=$PRRO_TEST_JKS_PASSWORD PORT=8091 node sidecar/server.js)
     - Test fiscal number 4000162280 with shift CLOSED on cabinet.tax.gov.ua:9443
 """
 from __future__ import annotations

@@ -33,7 +33,8 @@
 //! ## Test fixtures
 //!
 //! `/mnt/d/PRRO_GATE/39197544_*.dat` — converted from the matching `.ZS2`
-//! files via the user's external utility, password `061082`. They share
+//! files via the user's external utility (their password is never in the
+//! repository: tests take it from `PRRO_TEST_KEY_PASSWORD`). They share
 //! the same private scalar with their `.ZS2` siblings, so a successful
 //! parse is one half of the cross-validation against the PFX/ZS2 path.
 
@@ -219,9 +220,12 @@ mod tests {
 
     /// Test fixture: real Key-6.dat converted from `_U250703163535.ZS2` by
     /// user's external utility. Same private scalar as the .ZS2 sibling,
-    /// password `061082`. Skipped if file unavailable.
+    /// password from `PRRO_TEST_KEY_PASSWORD`. Skipped if the file or the password is unavailable.
     #[test]
     fn parse_real_legal_entity_key6() {
+        let Some(password) = crate::interop::prro::fixture_password() else {
+            return;
+        };
         let path = "/mnt/d/PRRO_GATE/39197544_U250703163535.dat";
         let data = match std::fs::read(path) {
             Ok(d) => d,
@@ -230,7 +234,7 @@ mod tests {
                 return;
             }
         };
-        let parsed = parse(&data, b"061082").expect("must parse");
+        let parsed = parse(&data, password.as_bytes()).expect("must parse");
         // DSTU PB-257 private key is 32 bytes (256-bit scalar).
         assert!(
             parsed.param_d.len() >= 32 && parsed.param_d.len() <= 34,
@@ -249,12 +253,15 @@ mod tests {
     /// password.
     #[test]
     fn parse_real_director_key6() {
+        let Some(password) = crate::interop::prro::fixture_password() else {
+            return;
+        };
         let path = "/mnt/d/PRRO_GATE/39197544_2790008754_DU250703163535.dat";
         let data = match std::fs::read(path) {
             Ok(d) => d,
             Err(_) => return,
         };
-        let parsed = parse(&data, b"061082").expect("director key6 must parse");
+        let parsed = parse(&data, password.as_bytes()).expect("director key6 must parse");
         assert!(parsed.param_d.len() >= 32 && parsed.param_d.len() <= 34);
         // Size-only. Printing the scalar would leak the director's
         // private key into CI logs and terminal scrollback.
@@ -271,13 +278,16 @@ mod tests {
     /// Both must agree byte-for-byte.
     #[test]
     fn e2e_phase1_jks_ski_round_trip() {
+        let Some(jks_password) = crate::interop::prro::fixture_jks_password() else {
+            return;
+        };
         let jks_path = "/mnt/d/PRRO_GATE/key_13667753_13667753 (2).jks";
         let data = match std::fs::read(jks_path) {
             Ok(d) => d,
             Err(_) => return,
         };
         let entry =
-            crate::interop::prro::jks::read_jks(&data, "Jrcfyf123").expect("JKS must decrypt");
+            crate::interop::prro::jks::read_jks(&data, &jks_password).expect("JKS must decrypt");
         let d_bytes = crate::interop::prro::der::extract_param_d(&entry.key_der)
             .expect("must extract param_d");
 
@@ -330,6 +340,9 @@ mod tests {
     /// service needs at operator-onboarding time.
     #[test]
     fn e2e_phase1_zs2_to_ski_matches_cert_extension() {
+        let Some(password) = crate::interop::prro::fixture_password() else {
+            return;
+        };
         let zs2_path = "/mnt/d/PRRO_GATE/39197544_2790008754_DU250703163535.ZS2";
         let cert_path =
             "/mnt/c/ProgramData/WebCheck/Keys/CA-0882240800000000000000000000000000000001.cer";
@@ -343,7 +356,8 @@ mod tests {
         };
 
         // 1. Decrypt → param_d
-        let parsed = crate::interop::prro::pfx::parse(&zs2, b"061082").expect("ZS2 must parse");
+        let parsed =
+            crate::interop::prro::pfx::parse(&zs2, password.as_bytes()).expect("ZS2 must parse");
 
         // 2. Derive pubkey: Q = -d·G
         use crate::core::{

@@ -117,7 +117,7 @@ REST/XML-RPC/Maria ingress
 - **Production**: `prro.tax.gov.ua:443`
 - **Test**: `cabinet.tax.gov.ua:9443`
 - **Тестовый FN**: `4000162280`, TN `13667753`
-- **Signer**: ГАЛЬЧУН МИКОЛА ДМИТРОВИЧ (JKS keystore, password `Jrcfyf123`)
+- **Signer**: ГАЛЬЧУН МИКОЛА ДМИТРОВИЧ (JKS keystore; its password is not kept in the repository)
 
 ### DPS XML формат (ФСКО, канонічна форма):
 ```xml
@@ -182,7 +182,7 @@ REST/XML-RPC/Maria ingress
 
 Запуск сайдкара:
 ```bash
-cd sidecar && JKS_PASSWORD='Jrcfyf123' PORT=8091 node server.js
+cd sidecar && JKS_PASSWORD="$PRRO_TEST_JKS_PASSWORD" PORT=8091 node server.js
 ```
 
 ---
