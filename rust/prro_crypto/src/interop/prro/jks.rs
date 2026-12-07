@@ -244,6 +244,9 @@ mod tests {
     /// Skipped if the file isn't where we expect it.
     #[test]
     fn test_read_real_jks() {
+        let Some(jks_password) = crate::interop::prro::fixture_jks_password() else {
+            return;
+        };
         let path = "/mnt/d/PRRO_GATE/key_13667753_13667753 (2).jks";
         let data = match std::fs::read(path) {
             Ok(d) => d,
@@ -252,7 +255,7 @@ mod tests {
                 return;
             }
         };
-        let entry = read_jks(&data, "Jrcfyf123").expect("real JKS must read");
+        let entry = read_jks(&data, &jks_password).expect("real JKS must read");
         assert!(!entry.alias.is_empty(), "alias should be populated");
         assert!(!entry.key_der.is_empty(), "decrypted key must have content");
         assert!(

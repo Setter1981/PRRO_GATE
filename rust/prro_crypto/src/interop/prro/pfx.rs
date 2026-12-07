@@ -348,6 +348,9 @@ mod tests {
     /// `param_d` equals the Key-6-extracted one for the same private key).
     #[test]
     fn parse_real_legal_entity_zs2() {
+        let Some(password) = crate::interop::prro::fixture_password() else {
+            return;
+        };
         let path = "/mnt/d/PRRO_GATE/39197544_U250703163535.ZS2";
         let data = match std::fs::read(path) {
             Ok(d) => d,
@@ -356,7 +359,7 @@ mod tests {
                 return;
             }
         };
-        let parsed = parse(&data, b"061082").expect("must parse");
+        let parsed = parse(&data, password.as_bytes()).expect("must parse");
         assert!(
             parsed.param_d.len() >= 32 && parsed.param_d.len() <= 34,
             "param_d length {} unexpected for DSTU_PB_257",
@@ -371,12 +374,15 @@ mod tests {
 
     #[test]
     fn parse_real_director_zs2() {
+        let Some(password) = crate::interop::prro::fixture_password() else {
+            return;
+        };
         let path = "/mnt/d/PRRO_GATE/39197544_2790008754_DU250703163535.ZS2";
         let data = match std::fs::read(path) {
             Ok(d) => d,
             Err(_) => return,
         };
-        let parsed = parse(&data, b"061082").expect("director ZS2 must parse");
+        let parsed = parse(&data, password.as_bytes()).expect("director ZS2 must parse");
         eprintln!(
             "ZS2 director param_d ({} bytes): {:02x?}",
             parsed.param_d.len(),

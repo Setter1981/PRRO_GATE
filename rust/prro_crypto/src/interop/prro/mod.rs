@@ -25,6 +25,24 @@ pub mod pfx;
 #[cfg(feature = "legacy_jkurwa_interop")]
 pub mod legacy_sign;
 
+/// The password of the developer's LOCAL key fixtures (real key containers that are never in
+/// the repository). It is not in the repository either: a test that needs it takes it from
+/// `PRRO_TEST_KEY_PASSWORD` and is skipped when the variable is unset or empty.
+#[cfg(test)]
+pub(crate) fn fixture_password() -> Option<String> {
+    std::env::var("PRRO_TEST_KEY_PASSWORD")
+        .ok()
+        .filter(|password| !password.is_empty())
+}
+
+/// The same for the developer's local JKS key store: `PRRO_TEST_JKS_PASSWORD`.
+#[cfg(test)]
+pub(crate) fn fixture_jks_password() -> Option<String> {
+    std::env::var("PRRO_TEST_JKS_PASSWORD")
+        .ok()
+        .filter(|password| !password.is_empty())
+}
+
 pub use containers::{
     detect_format, extract_private_key, ContainerError, ContainerFormat, ExtractedKey,
 };
