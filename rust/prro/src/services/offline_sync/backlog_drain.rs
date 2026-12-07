@@ -2607,7 +2607,7 @@ pub(crate) async fn escalate_orphaned_pending_drain_shift(
     .bind(crate::db::types::DbShiftId(shift_id))
     .fetch_one(pool)
     .await
-    .map_err(|e| BootError::Database(e.into()))?;
+    .map_err(BootError::Database)?;
     if live_anchor_count != 0 {
         return Ok(None);
     }
@@ -2624,7 +2624,7 @@ pub(crate) async fn escalate_orphaned_pending_drain_shift(
     .bind(crate::db::types::DbShiftId(shift_id))
     .fetch_optional(pool)
     .await
-    .map_err(|e| BootError::Database(e.into()))?;
+    .map_err(BootError::Database)?;
     let anchor_doc_id = dead_anchor
         .and_then(|b| <[u8; 16]>::try_from(b.as_slice()).ok())
         .map(DocumentId::from_bytes)
