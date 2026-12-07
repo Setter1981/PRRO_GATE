@@ -43,6 +43,21 @@ enum Cmd {
         #[arg(long, default_value = prro::doctor::live::DEFAULT_REGISTERS_URL)]
         registers_url: String,
     },
+    /// The periodic report: the Z reports of the register for the days `--from ..= --to`
+    /// (calendar days in Kyiv), summed. Read-only — nothing is sent or written, and it
+    /// can be run beside a serving gateway. Prints JSON.
+    PeriodReport {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long = "fn")]
+        fiscal_number: String,
+        /// First day of the period, YYYY-MM-DD.
+        #[arg(long)]
+        from: chrono::NaiveDate,
+        /// Last day of the period (inclusive), YYYY-MM-DD.
+        #[arg(long)]
+        to: chrono::NaiveDate,
+    },
     /// Boot the gateway and serve until SIGINT/SIGTERM.
     Serve {
         #[arg(long)]
@@ -602,6 +617,22 @@ async fn main() -> anyhow::Result<()> {
                 None
             };
             prro::doctor::run(&config, live_args).await
+        }
+        Cmd::PeriodReport {
+            config,
+            fiscal_number,
+            from,
+            to,
+        } => {
+            let text = std::fs::read_to_string(&config)?;
+            let cfg = prro::config::AppConfig::from_toml(&text)?;
+            // No lock and no migration: a plain read beside a serving gateway.
+            let pool = prro::db::open_pool_no_migrate(&cfg.database.db_path).await?;
+            let report =
+                prro::services::period_report::period_report(&pool, &fiscal_number, from, to)
+                    .await?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            Ok(())
         }
         Cmd::Serve { config } => {
             let app = boot_from_path_or_exit(&config).await;
