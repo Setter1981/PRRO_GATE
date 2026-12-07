@@ -263,7 +263,7 @@ impl<G: Gateway> Runner<'_, G> {
                             .flatten()
                     });
                     if let Some(fiscal_id) = issued {
-                        session.receipt_mirrored(call.pid, fiscal_id);
+                        session.receipt_issued(call, fiscal_id);
                     }
                 }
                 record["steps"] = json!(sent);

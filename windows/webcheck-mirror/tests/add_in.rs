@@ -294,3 +294,99 @@ fn an_add_in_line_written_by_the_tee_is_read_back_with_its_out_parameters() {
     assert_eq!(plain.out, None);
     assert!(add_in_equivalent(&plain).is_none());
 }
+
+// ── a return through the add-in names its original by the gateway's number ───────────────────
+
+/// A receipt through the add-in, as recorded: WebCheck's fiscal number of it in parameter 5.
+fn receipt_call(n: u64, check_attrs: &str, webcheck_number: &str) -> SpoolCall {
+    let built = format!(
+        "<check fn=\"{PROD_FN}\" {check_attrs}><good code=\"42\" name=\"Хліб\" quantity=\"1\" price=\"12.50\" sum=\"12.50\" taxrate=\"А\"/><payments><payment id=\"1\" sum=\"12.50\"/></payments></check>"
+    );
+    add_in(
+        n,
+        14,
+        &["dev-1", "false", "<CheckPackage/>", "0", "0", "", ""],
+        &[
+            PROD_FN,
+            "false",
+            &built,
+            "17",
+            "3",
+            webcheck_number,
+            "https://www.webchek.com.ua/",
+        ],
+    )
+}
+
+#[test]
+fn the_add_in_hands_webchecks_number_back_in_the_call_so_the_pair_is_made_at_once() {
+    let mut session = Session::default();
+    open(&mut session);
+    let sale = receipt_call(2, "operationtype=\"0\"", "3040412345");
+    single_post(translate(&sale, &config(), &mut session));
+
+    // What the runner does once the gateway has issued the sale as GW-1.
+    session.receipt_issued(&sale, "GW-1");
+    assert_eq!(
+        session.fiscal_ids,
+        [("3040412345".to_owned(), "GW-1".to_owned())]
+    );
+    assert!(
+        session.awaiting_check_id.is_empty(),
+        "nothing waits for a status answer"
+    );
+
+    let refund = receipt_call(
+        3,
+        "operationtype=\"1\" idcancel=\"3040412345\"",
+        "3040412399",
+    );
+    let command = single_post(translate(&refund, &config(), &mut session));
+
+    assert_eq!(command["command_type"], "RETURN");
+    assert_eq!(command["return_check_number"], "GW-1");
+}
+
+#[test]
+fn an_add_in_receipt_without_a_number_or_another_add_in_method_pairs_nothing() {
+    let mut session = Session::default();
+    open(&mut session);
+
+    // WebCheck left parameter 5 empty.
+    session.receipt_issued(&receipt_call(2, "operationtype=\"0\"", " "), "GW-1");
+    // A shift open (method 5) is not a receipt, whatever its parameter 5 holds.
+    let shift = add_in(
+        3,
+        5,
+        &["dev-1", "", "", "0", "0", ""],
+        &[
+            PROD_FN,
+            &converted(""),
+            "<OutputParameters/>",
+            "0",
+            "0",
+            "3040412345",
+        ],
+    );
+    session.receipt_issued(&shift, "GW-2");
+
+    assert!(session.fiscal_ids.is_empty());
+    assert!(session.awaiting_check_id.is_empty());
+}
+
+#[test]
+fn a_receipt_through_the_com_object_waits_for_the_status_answer_instead() {
+    let mut session = Session::default();
+    let direct = SpoolCall {
+        verb: "FiscalReceipt".to_owned(),
+        ..receipt_call(2, "operationtype=\"0\"", "3040412345")
+    };
+
+    session.receipt_issued(&direct, "GW-1");
+
+    assert!(session.fiscal_ids.is_empty());
+    assert_eq!(
+        session.awaiting_check_id.get(&4242).map(String::as_str),
+        Some("GW-1")
+    );
+}
