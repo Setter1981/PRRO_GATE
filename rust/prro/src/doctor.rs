@@ -83,3 +83,21 @@ pub async fn run(config_path: &Path, live_args: Option<LiveArgs>) -> anyhow::Res
     drop(lock);
     Ok(())
 }
+
+/// `prro doctor --registers`: ask DPS which registers the key in `PRRO_LIVE_DPS_JKS_PATH` may
+/// work with (what WebCheck does when a key is added) and print them. Read-only.
+///
+/// Opens the main database only for the CA address list, which a key-only container needs to
+/// fetch its certificate; nothing is written to it.
+pub async fn run_registers(config_path: &Path, url: &str) -> anyhow::Result<()> {
+    let cfg_text = std::fs::read_to_string(config_path)
+        .map_err(|e| anyhow::anyhow!("read config {}: {e}", config_path.display()))?;
+    let cfg = crate::config::AppConfig::from_toml(&cfg_text)
+        .map_err(|e| anyhow::anyhow!("parse config: {e}"))?;
+    let _lock = crate::runtime::singleton::acquire(&cfg.database.db_path)
+        .map_err(|e| anyhow::anyhow!("singleton lock: {e}"))?;
+    let pool = crate::db::open_pool(&cfg.database.db_path).await?;
+    let result = live::run_registers_from_env(&pool, url).await;
+    pool.close().await;
+    result
+}
