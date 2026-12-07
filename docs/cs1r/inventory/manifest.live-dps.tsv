@@ -1269,6 +1269,17 @@ live-dps	prro	prro::dps_decode_fuzz	fuzz_parse_offline_codes_xml_mutated_valid	f
 live-dps	prro	prro::dps_rpc_surface_pin	the_deferred_rpcs_are_absent	false
 live-dps	prro	prro::dps_rpc_surface_pin	the_dps_rpc_surface_is_exactly_the_five_decided_ones	false
 live-dps	prro	prro::dps_rpc_surface_pin	the_only_submit_rpc_is_the_v2_one	false
+live-dps	prro	prro::environment_guard	a_database_with_registers_of_both_kinds_fits_no_endpoint	false
+live-dps	prro	prro::environment_guard	a_production_register_is_refused_on_a_test_endpoint	false
+live-dps	prro	prro::environment_guard	a_test_register_is_refused_on_any_endpoint_that_is_not_a_test_one	false
+live-dps	prro	prro::environment_guard	an_address_that_cannot_be_read_is_an_error_not_a_guess	false
+live-dps	prro	prro::environment_guard	an_unreadable_endpoint_is_refused_whatever_the_registers	false
+live-dps	prro	prro::environment_guard	everything_else_is_not_a_test_endpoint	false
+live-dps	prro	prro::environment_guard	registers_of_the_endpoints_kind_pass	false
+live-dps	prro	prro::environment_guard	the_demo_server_and_loopback_addresses_are_test_endpoints	false
+live-dps	prro	prro::environment_guard	the_gateway_does_not_start_with_a_production_register_on_a_test_endpoint	false
+live-dps	prro	prro::environment_guard	the_gateway_does_not_start_with_a_test_register_on_another_endpoint	false
+live-dps	prro	prro::environment_guard	the_gateway_starts_with_test_registers_on_a_test_endpoint	false
 live-dps	prro	prro::epz	pin_derive_cash_on_hand_with_epz_term	false
 live-dps	prro	prro::epz	pin_epz_ledger_subtracts	false
 live-dps	prro	prro::epz	pin_epz_over_drawer_refused_pre_inbox	false
