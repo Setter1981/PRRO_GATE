@@ -43,7 +43,9 @@
 # `acquirer_slip_on_sale::a_card_payment_carries_the_terminals_requisites`. Pruned once #411
 # merged (origin/main da8e1261).
 #
-# Pending vs origin/main (prune once merged):
-#   * 1 row — the pin that an exact half-kopeck of tax rounds to EVEN (Python parity) was retired
-#     by the operator's ruling of 2026-12-07 that tax amounts are rounded as WebCheck rounds them.
-prro::xml_w4_z1_tax_summaries	calc_tax_txal_0_banker_half_to_even_at_boundary	prro::tax_rounding_like_webcheck	an_exact_half_kopeck_rounds_up_not_to_even	tax rounding follows WebCheck's cascade (operator ruling 2026-12-07), no longer half-to-even
+# Pruned since: 1 row (#412) — `xml_w4_z1_tax_summaries::calc_tax_txal_0_banker_half_to_even_at_boundary`,
+# retired by the operator's ruling of 2026-12-07 that tax amounts are rounded as WebCheck rounds
+# them; superseded by `tax_rounding_like_webcheck::an_exact_half_kopeck_rounds_up_not_to_even`.
+# Pruned once #412 merged (origin/main eace4042).
+#
+# The registry is currently EMPTY (no removals pending vs origin/main).
