@@ -389,7 +389,7 @@ fn what_cannot_be_translated_faithfully_is_reported_not_guessed() {
     }
     for (expected, operation) in [
         ("SERVICE_RECEIPT_NOT_MAPPED", "8"),
-        ("SERVICE_RECEIPT_NOT_MAPPED", "-8"),
+        ("SERVICE_RECEIPT_NOT_MAPPED", "+8"),
         ("OPERATION_TYPE_UNKNOWN", "2"),
         ("OPERATION_TYPE_UNKNOWN", ""),
     ] {
@@ -642,19 +642,9 @@ fn a_z_report_without_the_cash_flag_is_one_step_and_names_who_closed() {
 }
 
 #[test]
-fn verbs_without_a_translation_yet_say_so() {
+fn a_mode_switch_is_not_mirrored() {
     let mut session = opened();
-    let xml = format!(
-        "<InputParameters><Parameters FN='{PROD_FN}' sum='100' paymentid='2'/></InputParameters>"
-    );
-    assert_eq!(
-        code(&translate(
-            &call(1, "EPZtoCash", &xml),
-            &config(),
-            &mut session
-        )),
-        "EPZ_NOT_MAPPED"
-    );
+    let xml = format!("<InputParameters><Parameters FN='{PROD_FN}'/></InputParameters>");
     assert_eq!(
         code(&translate(
             &call(2, "OnlineToOffline", &xml),
@@ -1172,4 +1162,238 @@ fn only_the_latest_pairs_are_kept_and_a_reused_number_means_the_latest_receipt()
     translate(&status(4242, Some(&last)), &config(), &mut session);
     let (command, _) = single_post(receipt(&mut session, &return_of(&last)));
     assert_eq!(command["return_check_number"], "GW-AGAIN");
+}
+
+// ---------------------------------------------------------------------------------------------
+// A cash advance against a card (видача готівки за ЕПЗ).
+
+const TERMINAL_ATTRS: &str = "pa='M1234567' pb='S1K80ABC' pc='Видача готівки' pd='XXXXXXXXXXXX1234' pe='123456' pf='1.50' psnm='MasterCard' rrn='601234567890'";
+
+fn epz_call(attrs: &str) -> String {
+    format!("<InputParameters><Parameters FN='{PROD_FN}' {attrs}/></InputParameters>")
+}
+
+/// The receipt WebCheck itself builds from an `EPZtoCash` call — what 1C sends when it makes
+/// the document directly.
+fn epz_receipt(payments: &str, terminal: &str) -> String {
+    format!(
+        "<check fn=\"{PROD_FN}\" operationtype=\"-8\"><checkhead><ver>1</ver></checkhead>{terminal}<payments>{payments}</payments><goods><good code='0' name='ОПЕРАЦІЯ З ВИДАЧІ ГОТІВКОВИХ КОШТІВ' sum='500.00' quantity='1' price='500.00' taxrate='2'/></goods></check>"
+    )
+}
+
+#[test]
+fn a_cash_advance_becomes_the_gateways_cash_advance_with_the_card_form_and_the_requisites() {
+    let mut session = opened();
+    let xml = epz_call(&format!("sum='500.00' paymentid='2' {TERMINAL_ATTRS}"));
+
+    let (command, notes) = single_post(translate(
+        &call(7, "EPZtoCash", &xml),
+        &config(),
+        &mut session,
+    ));
+
+    assert!(notes.is_empty(), "{notes:?}");
+    assert_eq!(command["command_type"], "CASH_ADVANCE_EPZ");
+    assert_eq!(command["fiscal_number"], TEST_FN);
+    assert_eq!(command["cashier_id"], CASHIER);
+    assert_eq!(
+        command["payload"],
+        serde_json::json!({
+            "direction": "SALE",
+            "payments": [{
+                "type": "CASHLESS_1",
+                "amount_kopecks": 50000,
+                "acquirer_slip": {
+                    "payment_form_index": 2,
+                    "merchant_id": "M1234567",
+                    "terminal_id": "S1K80ABC",
+                    "operation_type": "Видача готівки",
+                    "pan": "XXXXXXXXXXXX1234",
+                    "approval_code": "123456",
+                    "payment_system": "MasterCard",
+                    "transaction_code": "601234567890",
+                    "fee_kopecks": 150,
+                    "cashier_signature_placeholder": false,
+                    "cardholder_signature_placeholder": false,
+                },
+            }],
+            "totals": {"sale_kopecks": 0, "return_kopecks": 0},
+        })
+    );
+}
+
+#[test]
+fn the_receipt_form_of_a_cash_advance_is_the_same_document() {
+    let mut session = opened();
+    let by_call = single_post(translate(
+        &call(
+            7,
+            "EPZtoCash",
+            &epz_call(&format!("sum='500.00' paymentid='2' {TERMINAL_ATTRS}")),
+        ),
+        &config(),
+        &mut session,
+    ))
+    .0;
+    // The unused payment forms 1C lists at zero are not payments.
+    let xml = epz_receipt(
+        "<payment id='1' sum='0'/><payment id='2' sum='500.00'/><payment id='3' sum='0.00'/>",
+        &format!("<L paymentid='2' sum='500.00' {TERMINAL_ATTRS}/>"),
+    );
+
+    let by_receipt = single_post(receipt(&mut session, &xml)).0;
+
+    assert_eq!(by_receipt["command_type"], "CASH_ADVANCE_EPZ");
+    assert_eq!(by_receipt["payload"], by_call["payload"]);
+}
+
+#[test]
+fn a_cash_advance_from_a_form_mapped_by_number_names_that_number() {
+    let mut session = opened();
+    let mut config = config();
+    config.pay_map.insert(5, "FORM:5".to_owned());
+    config.pay_map.insert(3, "CASHLESS_3".to_owned());
+
+    let by_number = single_post(translate(
+        &call(
+            7,
+            "EPZtoCash",
+            &epz_call(&format!("sum='10' paymentid='5' {TERMINAL_ATTRS}")),
+        ),
+        &config,
+        &mut session,
+    ))
+    .0;
+    let leg = &by_number["payload"]["payments"][0];
+    assert_eq!(leg["type"], "FORM");
+    assert_eq!(leg["form_index"], 5);
+    assert_eq!(leg["amount_kopecks"], 1000);
+    assert_eq!(leg["acquirer_slip"]["payment_form_index"], 5);
+
+    // WebCheck's form 3 on the gateway's form 4.
+    let remapped = single_post(translate(
+        &call(
+            8,
+            "EPZtoCash",
+            &epz_call(&format!("sum='10' paymentid='3' {TERMINAL_ATTRS}")),
+        ),
+        &config,
+        &mut session,
+    ))
+    .0;
+    let leg = &remapped["payload"]["payments"][0];
+    assert_eq!(leg["type"], "CASHLESS_3");
+    assert!(leg.get("form_index").is_none(), "{leg}");
+    assert_eq!(leg["acquirer_slip"]["payment_form_index"], 4);
+}
+
+#[test]
+fn a_cash_advance_that_cannot_be_made_on_the_gateway_says_why() {
+    let mut session = opened();
+    let ok = format!("sum='500.00' paymentid='2' {TERMINAL_ATTRS}");
+    let cases = [
+        (
+            "EPZ_ON_CASH_FORM",
+            format!("sum='500.00' paymentid='1' {TERMINAL_ATTRS}"),
+        ),
+        (
+            "PAYMENT_FORM_NOT_MAPPED",
+            format!("sum='500.00' paymentid='5' {TERMINAL_ATTRS}"),
+        ),
+        (
+            "BAD_PAYMENT",
+            format!("sum='500.00' paymentid='card' {TERMINAL_ATTRS}"),
+        ),
+        ("BAD_PAYMENT", format!("sum='500.00' {TERMINAL_ATTRS}")),
+        (
+            "NO_AMOUNT",
+            format!("sum='0.00' paymentid='2' {TERMINAL_ATTRS}"),
+        ),
+        (
+            "BAD_NUMBER",
+            format!("sum='many' paymentid='2' {TERMINAL_ATTRS}"),
+        ),
+        ("BAD_NUMBER", format!("paymentid='2' {TERMINAL_ATTRS}")),
+        (
+            "EPZ_NO_TERMINAL_DATA",
+            "sum='500.00' paymentid='2'".to_owned(),
+        ),
+        (
+            "EPZ_NO_TERMINAL_DATA",
+            "sum='500.00' paymentid='2' pa='' rrn=' ' pf='1.50'".to_owned(),
+        ),
+        (
+            "BAD_NUMBER",
+            "sum='500.00' paymentid='2' rrn='601234567890' pf='x'".to_owned(),
+        ),
+    ];
+    for (expected, attrs) in cases {
+        assert_eq!(
+            code(&translate(
+                &call(7, "EPZtoCash", &epz_call(&attrs)),
+                &config(),
+                &mut session
+            )),
+            expected,
+            "{attrs}"
+        );
+    }
+
+    // A gateway that is not sent the terminal's requisites cannot make the document at all.
+    let mut without_slip = config();
+    without_slip.drop_acquirer_slip = true;
+    assert_eq!(
+        code(&translate(
+            &call(8, "EPZtoCash", &epz_call(&ok)),
+            &without_slip,
+            &mut session
+        )),
+        "EPZ_NO_TERMINAL_DATA"
+    );
+
+    // No shift was seen for the register.
+    let mut closed = Session::default();
+    assert_eq!(
+        code(&translate(
+            &call(9, "EPZtoCash", &epz_call(&ok)),
+            &config(),
+            &mut closed
+        )),
+        "NO_SHIFT_SEEN"
+    );
+}
+
+#[test]
+fn the_receipt_form_wants_exactly_one_payment_and_the_terminals_requisites() {
+    let mut session = opened();
+    let terminal = format!("<l {TERMINAL_ATTRS}/>");
+    let cases = [
+        (
+            "EPZ_MALFORMED",
+            epz_receipt(
+                "<payment id='2' sum='300.00'/><payment id='3' sum='200.00'/>",
+                &terminal,
+            ),
+        ),
+        (
+            "EPZ_MALFORMED",
+            epz_receipt("<payment id='2' sum='0'/>", &terminal),
+        ),
+        ("EPZ_MALFORMED", epz_receipt("", &terminal)),
+        (
+            "EPZ_NO_TERMINAL_DATA",
+            epz_receipt("<payment id='2' sum='500.00'/>", ""),
+        ),
+        (
+            "EPZ_ON_CASH_FORM",
+            epz_receipt("<payment id='1' sum='500.00'/>", &terminal),
+        ),
+        (
+            "BAD_NUMBER",
+            epz_receipt("<payment id='2' sum='x'/>", &terminal),
+        ),
+    ];
+    for (expected, xml) in cases {
+        assert_eq!(code(&receipt(&mut session, &xml)), expected, "{xml}");
+    }
 }

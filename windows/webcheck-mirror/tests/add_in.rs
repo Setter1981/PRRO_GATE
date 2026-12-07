@@ -193,7 +193,7 @@ fn close_shift_cash_and_x_report_through_the_add_in() {
 }
 
 #[test]
-fn a_cash_advance_through_process_check_is_recognised_and_reported_as_not_mapped() {
+fn a_cash_advance_through_process_check_is_recognised_and_mirrored_as_one() {
     let mut session = Session::default();
     open(&mut session);
     let advance = format!("<InputParameters><Parameters fn='{PROD_FN}' sum='100' paymentid='2' pc='Видача коштів' pa='1' pb='2'/></InputParameters>");
@@ -216,10 +216,20 @@ fn a_cash_advance_through_process_check_is_recognised_and_reported_as_not_mapped
         let call = add_in(3, 14, &["dev-1"], &[PROD_FN, "false", &xml]);
         assert_eq!(add_in_equivalent(&call).unwrap().verb, "FiscalReceipt", "{xml}");
     }
-    assert_eq!(
-        code(&translate(&call, &config(), &mut session)),
-        "EPZ_NOT_MAPPED"
-    );
+    match translate(&call, &config(), &mut session) {
+        Outcome::Mirror { steps, .. } => {
+            let [Step::Post(command)] = steps.as_slice() else {
+                panic!("one step expected, got {steps:?}")
+            };
+            assert_eq!(command["command_type"], "CASH_ADVANCE_EPZ");
+            let leg = &command["payload"]["payments"][0];
+            assert_eq!(leg["type"], "CASHLESS_1");
+            assert_eq!(leg["amount_kopecks"], 10000);
+            assert_eq!(leg["acquirer_slip"]["payment_form_index"], 2);
+            assert_eq!(leg["acquirer_slip"]["operation_type"], "Видача коштів");
+        }
+        other => panic!("expected a mirrored cash advance, got {other:?}"),
+    }
 }
 
 #[test]
