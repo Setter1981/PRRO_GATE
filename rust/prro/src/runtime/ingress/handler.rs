@@ -132,6 +132,7 @@ pub fn http_status_for_error_code(code: &str) -> u16 {
         // dialect can't carry; fail-closed client-payload fault (like the
         // raw_frames family), not a 5xx.
         | "RETURN_CHECK_NUMBER_NOT_SUPPORTED"
+        | "TAX_GROUP_NOT_ALLOWED"
         | "RETURN_CHECK_NUMBER_INVALID"
         | "NO_OPEN_SHIFT"
         // RS-3 A2 (T1) — ShiftGuardRefused carries one of these specific
@@ -321,6 +322,8 @@ fn convert_error_code(e: &ConvertError) -> &'static str {
         ConvertError::PaymentSlotKindMismatch { .. } => "PAYMENT_SLOT_KIND_MISMATCH",
         ConvertError::AcquirerSlipOnCashPayment { .. } => "ACQUIRER_SLIP_ON_CASH",
         ConvertError::AcquirerSlipFormMismatch { .. } => "ACQUIRER_SLIP_FORM_MISMATCH",
+        ConvertError::TaxGroupNotAllowed { .. } => "TAX_GROUP_NOT_ALLOWED",
+        ConvertError::TaxTableRead(_) => "INTERNAL_ERROR",
         ConvertError::ReturnCheckNumberNotSupported => "RETURN_CHECK_NUMBER_NOT_SUPPORTED",
         ConvertError::ReturnCheckNumberInvalid { .. } => "RETURN_CHECK_NUMBER_INVALID",
         // L1 INV-21 — pre-inbox refuse, row-less.
