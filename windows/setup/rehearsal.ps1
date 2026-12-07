@@ -11,6 +11,8 @@
     GatewayStart   запускает шлюз в этом окне; остановить — Ctrl+C.
     MirrorStart    запускает зеркало в этом окне: читает запись прослойки и отправляет
                    вызовы шлюзу, ведёт журнал сравнения; остановить — Ctrl+C.
+                   Какая касса, кассир и форма оплаты чему соответствуют — задаётся в окне
+                   mapping.cmd (несколько касс, кассиров, формы оплаты сверх четырёх).
     AutostartOn    шлюз и зеркало будут запускаться при входе в Windows.
     AutostartOff   отменяет автозапуск.
     Journal        счётчики журнала сравнения (только числа).
@@ -56,6 +58,8 @@ $Spool = if ($env:PRRO_WEBCHECK_TEE_SPOOL) { $env:PRRO_WEBCHECK_TEE_SPOOL } else
 $GatewayExe = Join-Path $Kit 'prro.exe'
 $MirrorExe = Join-Path $Kit 'prro-webcheck-mirror.exe'
 $StartupEntry = Join-Path ([Environment]::GetFolderPath('Startup')) 'PrroRehearsal.cmd'
+
+. (Join-Path $Kit 'rig-mapping.ps1')
 $Utf8 = New-Object System.Text.UTF8Encoding($false)
 
 # Демо-сервер ДПС. Комплект репетиции работает только с ним и только с тестовой кассой.
@@ -210,18 +214,18 @@ request_timeout_seconds = 30
         $settings = Read-Settings
         if (-not (Test-Path -LiteralPath $Spool)) { Fail "Нет папки записи прослойки: $Spool. Прослойка установлена (setup.cmd)?" }
         New-Item -ItemType Directory -Force -Path $MirrorDir | Out-Null
-        $arguments = @(
-            'run', '--follow', '--include-refused',
-            '--gateway', "http://127.0.0.1:$($settings.port)",
-            '--state', (Join-Path $MirrorDir 'state.json'),
-            '--journal', $JournalFile,
-            '--fn-map', "$($settings.fn_webcheck)=$($settings.fn_gateway)"
-        )
-        if ($settings.cashier_webcheck -and $settings.cashier_gateway) {
-            $arguments += @('--cashier-map', "$($settings.cashier_webcheck)=$($settings.cashier_gateway)")
+        $mapping = Get-RigMapping $settings
+        $problems = @(Test-RigMapping $mapping)
+        if ($problems.Count -gt 0) {
+            Fail ("Соответствия касс заданы с ошибками — исправьте в окне mapping.cmd:`n  " + ($problems -join "`n  "))
         }
-        $arguments += $Spool
-        Write-Host "Зеркало: касса WebCheck $($settings.fn_webcheck) -> касса шлюза $($settings.fn_gateway)."
+        $arguments = @('run', '--follow', '--include-refused')
+        $arguments += Get-MirrorMapArguments $mapping
+        $arguments += @('--state', (Join-Path $MirrorDir 'state.json'), '--journal', $JournalFile, $Spool)
+        foreach ($r in @($mapping.registers)) {
+            Write-Host "Зеркало: касса WebCheck $($r.webcheck) -> касса шлюза $($r.gateway) (порт $($r.port))."
+        }
+        Write-Host "Кассиров в соответствиях: $(@($mapping.cashiers).Count), форм оплаты: $(@($mapping.pay_forms).Count). Изменить: mapping.cmd."
         Write-Host "Журнал сравнения: $JournalFile"
         Write-Host 'Остановить - Ctrl+C. После остановки продолжит с того же места.'
         & $MirrorExe @arguments

@@ -412,17 +412,43 @@ pub fn spool_files(dir: &Path) -> Result<Vec<PathBuf>, Stop> {
 }
 
 /// The real gateway: `POST <base>/v1/ingress/webcheck`.
+///
+/// A gateway serves each of its registers on a port of its own, so with several registers
+/// the address depends on the register a command is for: [`HttpGateway::with_register`]
+/// gives a register its own address; every other register goes to the default one.
 pub struct HttpGateway {
     url: String,
+    by_register: BTreeMap<String, String>,
     agent: ureq::Agent,
 }
 
 impl HttpGateway {
     pub fn new(base: &str, timeout: std::time::Duration) -> Self {
         Self {
-            url: format!("{}/v1/ingress/webcheck", base.trim_end_matches('/')),
+            url: Self::ingress(base),
+            by_register: BTreeMap::new(),
             agent: ureq::AgentBuilder::new().timeout(timeout).build(),
         }
+    }
+
+    /// Commands for `fiscal_number` (the gateway's register) go to `base` instead.
+    pub fn with_register(mut self, fiscal_number: &str, base: &str) -> Self {
+        self.by_register
+            .insert(fiscal_number.to_owned(), Self::ingress(base));
+        self
+    }
+
+    /// Where `command` is POSTed: its register's own address, or the default one.
+    pub fn url_for(&self, command: &Value) -> &str {
+        command
+            .get("fiscal_number")
+            .and_then(Value::as_str)
+            .and_then(|fiscal_number| self.by_register.get(fiscal_number))
+            .unwrap_or(&self.url)
+    }
+
+    fn ingress(base: &str) -> String {
+        format!("{}/v1/ingress/webcheck", base.trim_end_matches('/'))
     }
 }
 
@@ -430,7 +456,7 @@ impl Gateway for HttpGateway {
     fn post(&mut self, command: &Value) -> Result<Reply, String> {
         let (status, text) = match self
             .agent
-            .post(&self.url)
+            .post(self.url_for(command))
             .set("Content-Type", "application/json")
             .send_string(&command.to_string())
         {
