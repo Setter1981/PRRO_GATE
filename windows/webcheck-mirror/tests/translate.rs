@@ -852,6 +852,61 @@ fn the_slip_names_the_gateways_payment_form_not_webchecks() {
 }
 
 #[test]
+fn a_fifth_form_is_sent_by_the_gateways_form_number_and_its_slip_names_that_number() {
+    // The register's own fifth form mapped onto the gateway's form 5; WebCheck form 2 onto the
+    // gateway's form 9 — the numbers on the two sides need not match.
+    let mut session = opened();
+    let mut config = config();
+    config.pay_map.insert(5, "FORM:5".to_owned());
+    config.pay_map.insert(2, "FORM:9".to_owned());
+    let xml = check(&format!(
+        "{TERMINAL}{BREAD}<payments><payment id=\"5\" sum=\"10.00\"/><payment id=\"2\" sum=\"1.50\"/><payment id=\"1\" sum=\"1.00\"/></payments>"
+    ));
+
+    let (command, _) = single_post(translate(
+        &call(7, "FiscalReceipt", &xml),
+        &config,
+        &mut session,
+    ));
+
+    let payments = command["payload"]["payments"].as_array().unwrap();
+    assert_eq!(payments[0]["type"], "FORM");
+    assert_eq!(payments[0]["form_index"], 5);
+    assert_eq!(payments[0]["amount_kopecks"], 1000);
+    assert_eq!(payments[0]["acquirer_slip"]["payment_form_index"], 5);
+    assert_eq!(payments[1]["type"], "FORM");
+    assert_eq!(payments[1]["form_index"], 9);
+    assert_eq!(payments[1]["acquirer_slip"]["payment_form_index"], 9);
+    // A named type carries no number, as before.
+    assert_eq!(
+        payments[2],
+        serde_json::json!({"type": "CASH", "amount_kopecks": 100})
+    );
+}
+
+#[test]
+fn a_form_target_is_form_colon_a_number_from_1_to_99() {
+    use prro_webcheck_mirror::translate::form_target;
+    assert_eq!(form_target("FORM:1"), Some(1));
+    assert_eq!(form_target("FORM:5"), Some(5));
+    assert_eq!(form_target("FORM:99"), Some(99));
+    for not_one in [
+        "FORM:0",
+        "FORM:100",
+        "FORM:",
+        "FORM",
+        "FORM:+5",
+        "FORM:5x",
+        "form:5",
+        "CASHLESS_1",
+        "CASH",
+        "",
+    ] {
+        assert_eq!(form_target(not_one), None, "{not_one:?}");
+    }
+}
+
+#[test]
 fn a_receipt_without_terminal_data_has_no_slip_even_when_it_has_text_lines() {
     let mut session = opened();
     // `<l>` with header lines only, and one with every terminal attribute blank.

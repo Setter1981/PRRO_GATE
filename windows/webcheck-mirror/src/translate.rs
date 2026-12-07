@@ -25,7 +25,8 @@ pub struct Config {
     /// Fiscal number seen in the spool (the production register) → the TEST fiscal number the
     /// gateway serves. A call for a number that is not listed is never mirrored.
     pub fn_map: BTreeMap<String, String>,
-    /// WebCheck payment-form id → gateway payment type (`CASH`, `CASHLESS_1`…). WebCheck's form
+    /// WebCheck payment-form id → gateway payment type (`CASH`, `CASHLESS_1`…, or `FORM:n`
+    /// for the gateway's form number n). WebCheck's form
     /// 1 is cash by construction (`Directorys.cs`, `PayISCASH`); the others are rows of the
     /// register's own `PayForms` table. [`Config::new`] maps the four default forms.
     pub pay_map: BTreeMap<u32, String>,
@@ -57,7 +58,8 @@ impl Config {
     /// order: 1 cash, 2 card, 3 credit, 4 certificate (WebCheck's `PayForms` table and the
     /// gateway's payment slots; the gateway's wire types `CASHLESS_1..3` are slots 2..4,
     /// `convert.rs`, `payment_slot`). A register whose forms differ overrides this with
-    /// `--pay-map`; a form beyond 4 has no slot on the gateway and stays unmapped.
+    /// `--pay-map`; a form beyond 4 stays unmapped until it is given a gateway form
+    /// (`--pay-map 5=FORM:5`).
     pub fn new() -> Self {
         let mut pay_map = BTreeMap::new();
         pay_map.insert(1, "CASH".to_owned());
@@ -717,15 +719,18 @@ fn receipt(
         let Some(kind) = config.pay_map.get(&id) else {
             return not_mirrored("PAYMENT_FORM_NOT_MAPPED", format!("payment form {id}"));
         };
-        let mut leg = json!({"type": kind, "amount_kopecks": amount});
+        let mut leg = match form_target(kind) {
+            Some(form) => json!({"type": "FORM", "form_index": form, "amount_kopecks": amount}),
+            None => json!({"type": kind, "amount_kopecks": amount}),
+        };
         if let (Some(slip), false) = (&slip, kind == "CASH") {
             if config.drop_acquirer_slip {
                 slip_dropped = true;
             } else {
                 let mut slip = slip.clone();
                 // The gateway refuses a slip that names another payment form than the one its
-                // payment is made with — and its forms are numbered by ITS slots (CASH 1,
-                // CASHLESS_1..3 = 2..4), not by WebCheck's ids.
+                // payment is made with — and its forms are numbered by ITS list (CASH 1,
+                // CASHLESS_1..3 = 2..4, `FORM:n` = n), not by WebCheck's ids.
                 slip["payment_form_index"] = json!(gateway_payment_form(kind));
                 leg["acquirer_slip"] = slip;
             }
@@ -762,12 +767,24 @@ fn receipt(
 
 /// The gateway's number of the payment form a payment type is made with.
 fn gateway_payment_form(kind: &str) -> u8 {
-    match kind {
-        "CASHLESS_1" => 2,
-        "CASHLESS_2" => 3,
-        "CASHLESS_3" => 4,
-        _ => 1,
+    match (form_target(kind), kind) {
+        (Some(form), _) => form,
+        (None, "CASHLESS_1") => 2,
+        (None, "CASHLESS_2") => 3,
+        (None, "CASHLESS_3") => 4,
+        (None, _) => 1,
     }
+}
+
+/// The gateway payment form a `--pay-map` target of the shape `FORM:n` names (n = 1..99) —
+/// the way to reach a form beyond the four every register has. `None` for anything else.
+pub fn form_target(kind: &str) -> Option<u8> {
+    let digits = kind.strip_prefix("FORM:")?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let form = digits.parse::<u8>().ok()?;
+    (1..=99).contains(&form).then_some(form)
 }
 
 /// The card terminal's requisites of a receipt, as the gateway's `AcquirerSlip` (`dto.rs`) —

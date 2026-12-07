@@ -271,9 +271,12 @@ async fn each_non_cash_form_carries_its_own_slip() {
 
     let payments = payments_of(&convert(&cmd, &main, &secure).await);
 
+    // Both are non-cash forms: the same wire type, told apart by name.
+    assert_eq!(payments[0]["name"], "Картка");
     assert_eq!(payments[0]["type_code"], "1");
     assert_eq!(payments[0]["rrn"], "601234567890");
-    assert_eq!(payments[1]["type_code"], "2");
+    assert_eq!(payments[1]["name"], "Кредит");
+    assert_eq!(payments[1]["type_code"], "1");
     assert_eq!(payments[1]["rrn"], "602222222222");
 }
 

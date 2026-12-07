@@ -23,10 +23,11 @@
 //!     dual-tax active → emit raw; no dual + `0` → omit; no dual +
 //!     non-zero → typed `SecondaryTaxRequiresDualTaxMode` (NOT a silent
 //!     drop). Do NOT revert to an unconditional pass-through.
-//!   - payments (D1 frozen slots): kind → candidate `pay_index`
-//!     (Cash=1, Cashless1=2, …); `type_code = pay_index-1`; `name` from
-//!     the per-FN `payment_methods` row; missing / inactive / `iscash`
-//!     mismatch → typed error (no fallback).
+//!   - payments: kind → `pay_index` (D1 frozen slots Cash=1, Cashless1=2,
+//!     …; `FORM` + `form_index` names any form of the register's open
+//!     list); `type_code` = the form's CLASS (cash "0", non-cash "1");
+//!     `name` from the per-FN `payment_methods` row; missing / inactive /
+//!     a named kind's `iscash` mismatch → typed error (no fallback).
 //!   - `discount` → at most one `adjustment` (zero/absent omitted).
 //!   - `ShiftOpenJson.opening_sum_kop` = 0 (no wire source).
 //!

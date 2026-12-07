@@ -166,6 +166,12 @@ fn wrong_usage_is_refused_with_the_usage_text() {
         &["translate", "--fn-map", "4000000001", "x.jsonl"],
         &["translate", "--pay-map", "two=CASH", "x.jsonl"],
         &["translate", "--pay-map", "2=CARD", "x.jsonl"],
+        &["translate", "--pay-map", "5=FORM", "x.jsonl"],
+        &["translate", "--pay-map", "5=FORM:", "x.jsonl"],
+        &["translate", "--pay-map", "5=FORM:0", "x.jsonl"],
+        &["translate", "--pay-map", "5=FORM:100", "x.jsonl"],
+        &["translate", "--pay-map", "5=FORM:+5", "x.jsonl"],
+        &["translate", "--pay-map", "5=FORM:5x", "x.jsonl"],
         &["translate", "/nonexistent/prro-mirror-no-such-file.jsonl"],
     ] {
         let output = run(args);
@@ -211,11 +217,23 @@ fn a_payment_form_mapped_on_the_command_line_is_used() {
         "5=CASHLESS_2",
         file,
     ]);
+    let by_number = run(&[
+        "translate",
+        "--fn-map",
+        "4000000001=4000162280",
+        "--pay-map",
+        "5=FORM:5",
+        file,
+    ]);
     std::fs::remove_file(&path).unwrap();
 
     assert_eq!(
         stdout_lines(&unmapped)[1]["code"],
         "PAYMENT_FORM_NOT_MAPPED"
+    );
+    assert_eq!(
+        stdout_lines(&by_number)[1]["steps"][0]["post"]["payload"]["payments"],
+        serde_json::json!([{"type": "FORM", "form_index": 5, "amount_kopecks": 500}])
     );
     assert_eq!(
         stdout_lines(&mapped)[1]["steps"][0]["post"]["payload"]["payments"],

@@ -7,11 +7,12 @@
 //!
 //! ## Wire-shape mapping
 //!
-//! The XML `<M T="...">` attribute is derived as `(pay_index - 1)` per
-//! WebCheck convention (see `feedback_operator_ua_fiscal_authority` +
-//! `2026-05-26-w4-z1-dps-xml-wire-shape.md` §M element).  Pay_index = 1
-//! (Готівка default) → T="0".  This mapping is the builder's concern
-//! (W4-Z1); the repository just stores the raw `pay_index`.
+//! The XML `<M T="...">` attribute is the form's CLASS, from `iscash`:
+//! a cash form → T="0", a non-cash form → T="1" (operator ruling
+//! 2026-12-07: payment forms as in the reference register software; it was
+//! `pay_index - 1` before).  The mapping is the converter's concern
+//! (`runtime/ingress/convert.rs`, `convert_payment`); the repository just
+//! stores the raw `pay_index` and `iscash`.
 
 use sqlx::SqlitePool;
 use thiserror::Error;
