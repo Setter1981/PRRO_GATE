@@ -267,7 +267,7 @@ fn a_return_becomes_return_and_says_its_reference_was_left_out() {
     );
     assert_eq!(
         notes,
-        ["the return's reference to the original receipt (idcancel) is not sent"]
+        ["the returned receipt was not mirrored: the return is sent without its reference"]
     );
 
     // A return without a reference has nothing to note.
@@ -371,9 +371,7 @@ fn tax_letters_cyrillic_latin_and_numbers_map_to_webchecks_group_numbers() {
 fn what_cannot_be_translated_faithfully_is_reported_not_guessed() {
     let mut session = opened();
     let pay = "<payments><payment id=\"1\" sum=\"16.39\"/></payments>";
-    let cases: [(&str, String); 12] = [
-        // 0.357 × 45.90 = 16.3863: not whole kopecks.
-        ("LINE_SUM_NOT_WHOLE_KOPECKS", check(&format!("<good code=\"1\" name=\"x\" quantity=\"0.357\" price=\"45.90\" sum=\"16.39\" taxrate=\"А\"/>{pay}"))),
+    let cases: [(&str, String); 11] = [
         ("NON_NUMERIC_ITEM_CODE", check(&format!("<good code=\"НФ-000123\" name=\"x\" price=\"1\" sum=\"1\" taxrate=\"А\"/>{pay}"))),
         ("NON_NUMERIC_ITEM_CODE", check(&format!("<good name=\"x\" price=\"1\" sum=\"1\" taxrate=\"А\"/>{pay}"))),
         ("TOO_PRECISE", check(&format!("<good code=\"1\" name=\"x\" price=\"1.005\" sum=\"1\" taxrate=\"А\"/>{pay}"))),
@@ -925,4 +923,197 @@ fn dropping_the_slip_is_explicit_and_noted() {
         &mut session,
     ));
     assert!(notes.is_empty());
+}
+
+// ── weighed goods ────────────────────────────────────────────────────────────────────────────
+
+fn weighed(quantity: &str, price: &str, sum: &str) -> Value {
+    let mut session = opened();
+    let xml = check(&format!(
+        "<good code=\"1\" name=\"Сир\" quantity=\"{quantity}\" price=\"{price}\" sum=\"{sum}\" taxrate=\"А\"/>\
+         <payments><payment id=\"1\" sum=\"{sum}\"/></payments>"
+    ));
+    let (command, notes) = single_post(receipt(&mut session, &xml));
+    assert!(notes.is_empty(), "{notes:?}");
+    command["payload"]["goods"][0].clone()
+}
+
+#[test]
+fn a_weighed_line_is_sent_with_its_quantity_and_price_and_no_invented_discount() {
+    // 0.357 × 45.90 = 16.3863 → 16.39, which is what 1C charged.
+    let line = weighed("0.357", "45.90", "16.39");
+    assert_eq!(line["quantity_milli"], 357);
+    assert_eq!(line["price_kopecks"], 4590);
+    assert_eq!(line["discount"], Value::Null);
+
+    // Exactly half a kopeck rounds up: 0.5 × 0.01 = 0.005 → 0.01.
+    assert_eq!(weighed("0.5", "0.01", "0.01")["discount"], Value::Null);
+    // Just under half stays down: 0.345 × 89.90 = 31.0155 → 31.02; 0.449 × 0.01 → 0.00.
+    assert_eq!(weighed("0.345", "89.90", "31.02")["discount"], Value::Null);
+}
+
+#[test]
+fn what_1c_charged_less_or_more_than_the_rounded_product_is_a_discount_or_a_markup() {
+    // Full price 16.39; charged 15.00 → discount 1.39; charged 17.00 → markup 0.61.
+    assert_eq!(
+        weighed("0.357", "45.90", "15.00")["discount"],
+        json!({"direction": "DISCOUNT", "name": "Знижка", "amount_kopecks": 139})
+    );
+    assert_eq!(
+        weighed("0.357", "45.90", "17.00")["discount"],
+        json!({"direction": "MARKUP", "name": "Надбавка", "amount_kopecks": 61})
+    );
+    // 1C rounded down where half-up rounds up (16.3863 charged as 16.38): one kopeck of
+    // discount, so that full price − discount is exactly what was charged.
+    assert_eq!(
+        weighed("0.357", "45.90", "16.38")["discount"],
+        json!({"direction": "DISCOUNT", "name": "Знижка", "amount_kopecks": 1})
+    );
+}
+
+// ── a return names its original by the gateway's number ──────────────────────────────────────
+
+/// WebCheck's status answer after a receipt it issued as `check_id`.
+fn status(pid: u32, check_id: Option<&str>) -> SpoolCall {
+    let id = check_id.map_or_else(String::new, |id| format!(" CheckID='{id}'"));
+    let mut call = call(8, "StatusBarXML", "");
+    call.pid = pid;
+    call.args = vec![];
+    call.ret = Some(format!(
+        "<OutputParameters><Parameters Err='0' FN='{PROD_FN}'{id} Offline='0'/></OutputParameters>"
+    ));
+    call
+}
+
+fn return_of(original: &str) -> String {
+    format!(
+        "<check fn=\"{PROD_FN}\" operationtype=\"1\" idcancel=\"{original}\">{BREAD}{CASH_12_50}</check>"
+    )
+}
+
+#[test]
+fn a_return_of_a_mirrored_receipt_names_it_by_the_gateways_number() {
+    let mut session = opened();
+    // The gateway issued GW-1 for a sale of process 4242; then WebCheck told 1C its own number.
+    session.receipt_mirrored(4242, "GW-1");
+    assert_eq!(
+        translate(&status(4242, Some("3040412345")), &config(), &mut session),
+        Outcome::Ignored
+    );
+
+    let (command, notes) = single_post(receipt(&mut session, &return_of("3040412345")));
+
+    assert_eq!(command["command_type"], "RETURN");
+    assert_eq!(command["return_check_number"], "GW-1");
+    assert!(notes.is_empty(), "{notes:?}");
+}
+
+#[test]
+fn a_return_of_a_receipt_that_was_not_mirrored_goes_without_a_reference_and_says_so() {
+    let mut session = opened();
+    session.receipt_mirrored(4242, "GW-1");
+    translate(&status(4242, Some("3040412345")), &config(), &mut session);
+
+    let (command, notes) = single_post(receipt(&mut session, &return_of("3040499999")));
+
+    assert_eq!(command["return_check_number"], Value::Null);
+    assert_eq!(
+        notes,
+        ["the returned receipt was not mirrored: the return is sent without its reference"]
+    );
+}
+
+#[test]
+fn only_a_return_refers_to_an_original() {
+    let mut session = opened();
+    session.receipt_mirrored(4242, "GW-1");
+    translate(&status(4242, Some("3040412345")), &config(), &mut session);
+    // A SALE that happens to carry the attribute: WebCheck reads it for returns only.
+    let xml = format!(
+        "<check fn=\"{PROD_FN}\" operationtype=\"0\" idcancel=\"3040412345\">{BREAD}{CASH_12_50}</check>"
+    );
+
+    let (command, notes) = single_post(receipt(&mut session, &xml));
+
+    assert_eq!(command["return_check_number"], Value::Null);
+    assert!(notes.is_empty());
+}
+
+#[test]
+fn the_two_numbers_are_paired_by_process_and_only_once() {
+    let mut session = opened();
+    session.receipt_mirrored(4242, "GW-1");
+
+    // Another process's status answer does not pair; nor does an answer without a number.
+    translate(&status(9999, Some("WC-OTHER")), &config(), &mut session);
+    translate(&status(4242, None), &config(), &mut session);
+    assert!(session.fiscal_ids.is_empty());
+    assert_eq!(
+        session.awaiting_check_id.get(&4242).map(String::as_str),
+        Some("GW-1")
+    );
+
+    // The right one does — once: a later status answer repeats the number and changes nothing.
+    translate(&status(4242, Some("WC-1")), &config(), &mut session);
+    translate(&status(4242, Some("WC-1")), &config(), &mut session);
+    assert_eq!(session.fiscal_ids, [("WC-1".to_owned(), "GW-1".to_owned())]);
+    assert!(session.awaiting_check_id.is_empty());
+}
+
+#[test]
+fn a_new_receipt_of_the_process_drops_a_number_still_awaited() {
+    // GW-1 was issued, but 1C never asked for the status; the process makes another receipt.
+    let mut session = opened();
+    session.receipt_mirrored(4242, "GW-1");
+    let _ = receipt(&mut session, &check(&format!("{BREAD}{CASH_12_50}")));
+    assert!(session.awaiting_check_id.is_empty());
+
+    // A status answer now belongs to the NEW receipt — which the runner has not reported as
+    // issued — so nothing is paired with the old number.
+    translate(&status(4242, Some("WC-2")), &config(), &mut session);
+    assert!(session.fiscal_ids.is_empty());
+}
+
+#[test]
+fn the_test_servers_numbers_with_a_backtick_are_matched_as_they_are() {
+    // WebCheck shows an underscore in a fiscal number as a backtick (ClassFiscal status
+    // string); 1C stores and returns exactly that.
+    let mut session = opened();
+    session.receipt_mirrored(4242, "4c_YNT1kZDo");
+    translate(&status(4242, Some("Sd`WQQpElRCg")), &config(), &mut session);
+
+    let (command, _) = single_post(receipt(&mut session, &return_of("Sd`WQQpElRCg")));
+
+    assert_eq!(command["return_check_number"], "4c_YNT1kZDo");
+}
+
+#[test]
+fn only_the_latest_pairs_are_kept_and_a_reused_number_means_the_latest_receipt() {
+    use prro_webcheck_mirror::translate::FISCAL_IDS_KEPT;
+    let mut session = opened();
+    for n in 0..=FISCAL_IDS_KEPT {
+        session.receipt_mirrored(4242, &format!("GW-{n}"));
+        translate(
+            &status(4242, Some(&format!("WC-{n}"))),
+            &config(),
+            &mut session,
+        );
+    }
+    assert_eq!(session.fiscal_ids.len(), FISCAL_IDS_KEPT);
+    // The oldest pair is gone, the newest is there.
+    let (command, notes) = single_post(receipt(&mut session, &return_of("WC-0")));
+    assert_eq!(command["return_check_number"], Value::Null);
+    assert_eq!(notes.len(), 1);
+    let last = format!("WC-{FISCAL_IDS_KEPT}");
+    let (command, _) = single_post(receipt(&mut session, &return_of(&last)));
+    assert_eq!(
+        command["return_check_number"],
+        format!("GW-{FISCAL_IDS_KEPT}")
+    );
+
+    // The same WebCheck number seen again (a database restored, a test server reset).
+    session.receipt_mirrored(4242, "GW-AGAIN");
+    translate(&status(4242, Some(&last)), &config(), &mut session);
+    let (command, _) = single_post(receipt(&mut session, &return_of(&last)));
+    assert_eq!(command["return_check_number"], "GW-AGAIN");
 }
