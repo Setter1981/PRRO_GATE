@@ -1707,30 +1707,28 @@ pub async fn set_operator_key_path(
     audit("ADMIN_OPERATOR_KEY_PATH_CHANGE_ATTEMPTED")
         .await
         .map_err(|e| AdminError::Infrastructure(format!("audit append ATTEMPTED: {e}")))?;
-    match operators::set_key_path(pool_secure, row.id, new_key_path).await {
-        Ok(true) => {
-            audit("ADMIN_OPERATOR_KEY_PATH_CHANGED")
-                .await
-                .map_err(|e| AdminError::Infrastructure(format!("audit append CHANGED: {e}")))?;
-            outcome.changed = true;
-            Ok(outcome)
-        }
-        failed => {
-            let reason = match failed {
-                Err(e) => format!("UPDATE operators: {e}"),
-                _ => "UPDATE operators: the operator row is no longer active".to_string(),
-            };
-            if let Err(audit_err) = audit("ADMIN_OPERATOR_KEY_PATH_CHANGE_FAILED").await {
-                tracing::error!(
-                    target: "prro::admin::set_operator_key_path",
-                    fiscal_number = %fiscal_number,
-                    cause = %audit_err,
-                    "audit append for ADMIN_OPERATOR_KEY_PATH_CHANGE_FAILED FAILED — forensic trail missing"
-                );
-            }
-            Err(AdminError::Infrastructure(reason))
-        }
+    // Three outcomes, each named: no wildcard, so no branch can be dropped unnoticed.
+    let failure = match operators::set_key_path(pool_secure, row.id, new_key_path).await {
+        Ok(true) => None,
+        Ok(false) => Some("UPDATE operators: the operator row is no longer active".to_string()),
+        Err(e) => Some(format!("UPDATE operators: {e}")),
+    };
+    let Some(reason) = failure else {
+        audit("ADMIN_OPERATOR_KEY_PATH_CHANGED")
+            .await
+            .map_err(|e| AdminError::Infrastructure(format!("audit append CHANGED: {e}")))?;
+        outcome.changed = true;
+        return Ok(outcome);
+    };
+    if let Err(audit_err) = audit("ADMIN_OPERATOR_KEY_PATH_CHANGE_FAILED").await {
+        tracing::error!(
+            target: "prro::admin::set_operator_key_path",
+            fiscal_number = %fiscal_number,
+            cause = %audit_err,
+            "audit append for ADMIN_OPERATOR_KEY_PATH_CHANGE_FAILED FAILED — forensic trail missing"
+        );
     }
+    Err(AdminError::Infrastructure(reason))
 }
 
 /// CLI entry-point for `prro admin set-operator-key-path`. Same shape as
