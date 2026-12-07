@@ -12,11 +12,12 @@ find things.
 `SHIFT_OPEN` → `SELL` 1.00 UAH cash → `Z_REPORT`, all three answered `ACK`, and
 `doctor --live` afterwards passed every check (`ledger: IN_SYNC`). What that run found:
 
-- **The register cannot fiscalize after `add-fn` + `add-operator` alone.** Every request is
-  refused `500 MISSING_PROFILE_BINDING`: `node_state.backend_profile_id` /
-  `transport_profile_id` are empty and no command fills them (**not fixed yet**). The run went
-  on only after they were set by hand in the database. Until that is fixed, step 6 below will
-  stop at 6a with this error.
+- **The register could not fiscalize after `add-fn` + `add-operator` alone.** Every request
+  was refused `500 MISSING_PROFILE_BINDING`: `node_state.backend_profile_id` /
+  `transport_profile_id` were empty and no command filled them; the run went on only after
+  they were set by hand. Fixed: `add-fn` records the register's backend / transport binding and
+  every start gives it to a register that has none (`profile_bindings::ensure`) — a register
+  provisioned before the fix is repaired by its next start.
 - A key file without a certificate inside (PFX, Key-6.dat) was not accepted — fixed: the
   certificate is fetched from the CA and kept beside the key (see `FIRST_RUN_RUNBOOK.md` §2b).
 - On a register with no documents yet, `doctor --live` prints `[FAIL] status` (DPS resets the

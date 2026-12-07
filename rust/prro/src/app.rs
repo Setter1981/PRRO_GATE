@@ -622,6 +622,24 @@ impl App {
                     source: other,
                 },
             })?;
+            // The register's backend / transport binding. `run_boot_reconciliation` has
+            // just made sure the `node_state` row exists (branch a) — give it the binding
+            // if it has none. Fill-only: an existing binding is never changed here
+            // (`profile_bindings::ensure`). Covers a fresh register and one provisioned
+            // before the binding was written at all.
+            crate::db::repositories::profile_bindings::ensure(
+                pool,
+                &fn_cfg.fiscal_number,
+                fn_cfg.fiscal_mode,
+            )
+            .await
+            .map_err(|e| match e.downcast::<sqlx::Error>() {
+                Ok(sqlx_err) => BootError::Database(sqlx_err),
+                Err(other) => BootError::ReconciliationFailed {
+                    fiscal_number: fn_cfg.fiscal_number.clone(),
+                    source: other,
+                },
+            })?;
             // F7 (RS-1 multi-FN spine-brick fix, 2026-05-30).  An FN in
             // `GoingOnline` at boot surfaces as `OfflineRefusal` —
             // boot_phase's deliberate "defer this FN to the W9 drain

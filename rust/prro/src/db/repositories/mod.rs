@@ -13,6 +13,7 @@ pub mod offline_sessions;
 pub mod operators;
 pub mod outbox;
 pub mod payment_methods;
+pub mod profile_bindings;
 pub mod shifts;
 pub mod signing_config_snapshots;
 pub mod tax_groups;
