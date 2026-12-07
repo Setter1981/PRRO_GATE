@@ -378,3 +378,131 @@ async fn without_any_rewind_an_aborted_document_is_held_to_the_live_tip_as_befor
     assert_eq!(found.len(), 1, "{found:?}");
     assert_eq!(found[0].0, 11);
 }
+
+/// A T=112 replenish moved the seed to a value no document carries (migration 040 witness).
+async fn replenish_witness(pool: &SqlitePool, lnd_at_write: i64, new_seed: [u8; 32]) {
+    sqlx::query(
+        "INSERT INTO chain_seed_transitions(fiscal_number, lnd_at_write, new_seed, source) \
+         VALUES (?, ?, ?, 'T112')",
+    )
+    .bind(FN)
+    .bind(lnd_at_write)
+    .bind(&new_seed[..])
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+/// The allowance is for a REWOUND region only. After a replenish the last document's hash is
+/// no longer the tip either — but nothing was voided, so an aborted document that still points
+/// at that document was signed against a stale seed: a break.
+#[tokio::test]
+async fn after_a_replenish_without_any_rewind_the_previous_documents_hash_is_not_an_excuse() {
+    let pool = fresh_pool().await;
+    let shift = seed_fn(&pool).await;
+    seed_node_state(&pool, shift, Some(h(0xA1))).await;
+    seed_off(&pool, shift, 9, "OFFLINE_LOCAL_ACK", None, h(9), false).await;
+    seed_off(
+        &pool,
+        shift,
+        10,
+        "OFFLINE_LOCAL_ACK",
+        Some(h(9)),
+        h(10),
+        false,
+    )
+    .await;
+    replenish_witness(&pool, 11, h(0xA1)).await;
+    seed_doc(
+        &pool,
+        shift,
+        11,
+        "ABORTED",
+        Some(h(10)),
+        h(11),
+        false,
+        false,
+    )
+    .await;
+
+    let found = breaks(&pool).await;
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].0, 11);
+
+    // Signed against the replenished seed it is fine.
+    sqlx::query("UPDATE fiscal_documents SET previous_hash = ? WHERE lnd = 11")
+        .bind(&h(0xA1)[..])
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(breaks(&pool).await, vec![]);
+}
+
+/// The same once a rewound region is OVER (a document was issued after the rewind) and a
+/// replenish then moved the seed: the allowance must not linger.
+#[tokio::test]
+async fn the_allowance_ends_with_the_rewound_region_even_when_a_replenish_follows() {
+    let pool = fresh_pool().await;
+    let shift = seed_fn(&pool).await;
+    seed_node_state(&pool, shift, Some(h(0xA1))).await;
+    seed_off(&pool, shift, 9, "OFFLINE_LOCAL_ACK", None, h(9), false).await;
+    seed_off(
+        &pool,
+        shift,
+        10,
+        "REQUIRES_MANUAL_RECONCILIATION",
+        Some(h(9)),
+        h(10),
+        true,
+    )
+    .await;
+    seed_off(&pool, shift, 11, "CANCELLED", Some(h(10)), h(11), false).await;
+    seed_off(
+        &pool,
+        shift,
+        13,
+        "OFFLINE_LOCAL_ACK",
+        Some(h(9)),
+        h(13),
+        false,
+    )
+    .await;
+    replenish_witness(&pool, 14, h(0xA1)).await;
+    seed_doc(
+        &pool,
+        shift,
+        14,
+        "ABORTED",
+        Some(h(13)),
+        h(14),
+        false,
+        false,
+    )
+    .await;
+
+    let found = breaks(&pool).await;
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].0, 14);
+}
+
+/// Only an ABORTED document gets the allowance: a document ISSUED inside the rewound region
+/// that chains onto the voided tip is the fork the rewind exists to make detectable.
+#[tokio::test]
+async fn an_issued_document_that_chains_onto_the_voided_tip_is_a_break() {
+    let pool = fresh_pool().await;
+    let shift = rewound(&pool).await;
+    seed_off(
+        &pool,
+        shift,
+        13,
+        "OFFLINE_LOCAL_ACK",
+        Some(h(12)),
+        h(13),
+        false,
+    )
+    .await;
+
+    let found = breaks(&pool).await;
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].0, 13);
+}
