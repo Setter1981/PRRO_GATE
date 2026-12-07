@@ -205,6 +205,25 @@ enum AdminCmd {
         fiscal_number: String,
     },
 
+    /// Point an operator at the place its key file now lives — for a key that MOVED (another
+    /// folder or drive, a database carried to another computer). The file must open with the
+    /// password already stored for the operator and, if the old file is still readable, be
+    /// the same key. Does not replace the key, the cashier or the password. Stop the service
+    /// first.
+    SetOperatorKeyPath {
+        #[arg(long)]
+        config: PathBuf,
+        /// The operator whose key moved (the INN it was registered with).
+        #[arg(long)]
+        inn: String,
+        /// Where the key file is now.
+        #[arg(long)]
+        key_path: String,
+        /// The register the operator works on.
+        #[arg(long = "fn")]
+        fiscal_number: String,
+    },
+
     // ─── W4-Z0 piece 8c — per-FN config management ─────────────────
     /// W4-Z0 — add a tax group for a fiscal number.
     AddTaxGroup {
@@ -783,6 +802,36 @@ async fn main() -> anyhow::Result<()> {
                     std::process::exit(err.exit_code());
                 }
             },
+            AdminCmd::SetOperatorKeyPath {
+                config,
+                inn,
+                key_path,
+                fiscal_number,
+            } => {
+                match prro::admin::run_set_operator_key_path(&config, inn, key_path, fiscal_number)
+                    .await
+                {
+                    Ok(o) => {
+                        println!(
+                        "ADMIN_OPERATOR_KEY_PATH OK fiscal_number={} changed={} same_key_verified={} \
+                         valid_to={} old_key_path={:?} new_key_path={:?}",
+                        o.fiscal_number,
+                        o.changed,
+                        o.same_key_verified,
+                        o.valid_to
+                            .map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+                            .unwrap_or_else(|| "-".to_string()),
+                        o.old_key_path,
+                        o.new_key_path,
+                    );
+                        Ok(())
+                    }
+                    Err(err) => {
+                        eprintln!("prro admin set-operator-key-path: {err}");
+                        std::process::exit(err.exit_code());
+                    }
+                }
+            }
             AdminCmd::AddOperator {
                 config,
                 inn,

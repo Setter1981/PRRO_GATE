@@ -67,6 +67,12 @@ pub struct State {
     /// Production fiscal number → cashier of the open shift (see `translate::Session`).
     #[serde(default)]
     pub cashier_by_fn: BTreeMap<String, String>,
+    /// WebCheck's fiscal number of a receipt → the gateway's (see `translate::Session`).
+    #[serde(default)]
+    pub fiscal_ids: Vec<(String, String)>,
+    /// Process id → gateway fiscal number still waiting for WebCheck's.
+    #[serde(default)]
+    pub awaiting_check_id: BTreeMap<u32, String>,
 }
 
 /// Why a run stopped before the end of the spool.
@@ -130,6 +136,8 @@ impl<G: Gateway> Runner<'_, G> {
         let mut state = load_state(self.state_path)?;
         let mut session = Session {
             cashier_by_fn: state.cashier_by_fn.clone(),
+            fiscal_ids: state.fiscal_ids.clone(),
+            awaiting_check_id: state.awaiting_check_id.clone(),
         };
         let mut counts = Counts::default();
 
@@ -169,6 +177,10 @@ impl<G: Gateway> Runner<'_, G> {
                 }
                 state.done.insert(name.clone(), line_number);
                 state.cashier_by_fn.clone_from(&session.cashier_by_fn);
+                state.fiscal_ids.clone_from(&session.fiscal_ids);
+                state
+                    .awaiting_check_id
+                    .clone_from(&session.awaiting_check_id);
                 save_state(self.state_path, &state)?;
             }
         }
@@ -241,6 +253,19 @@ impl<G: Gateway> Runner<'_, G> {
                 record["result"] = json!(result);
                 record["webcheck_accepted"] = json!(call.accepted());
                 record["gateway_accepted"] = json!(all_ok);
+                // A receipt both sides issued: remember the gateway's number until WebCheck's
+                // own number for it shows up in the status call 1C makes next — a later
+                // return will name the receipt by WebCheck's.
+                if call.accepted() && all_ok {
+                    let issued = sent.iter().find_map(|step| {
+                        matches!(step["command_type"].as_str(), Some("SELL" | "RETURN"))
+                            .then(|| step["fiscal_id"].as_str())
+                            .flatten()
+                    });
+                    if let Some(fiscal_id) = issued {
+                        session.receipt_mirrored(call.pid, fiscal_id);
+                    }
+                }
                 record["steps"] = json!(sent);
                 record["notes"] = json!(notes);
             }

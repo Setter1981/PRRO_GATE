@@ -128,6 +128,38 @@ pub enum AdminError {
     )]
     OperatorKeyExpired { valid_to: String },
 
+    /// set-operator-key-path: this cashier is not an active operator of this register.
+    #[error(
+        "admin: no active operator with this INN on fiscal_number {0:?} — nothing to change \
+         (register the operator with add-operator first)"
+    )]
+    OperatorNotRegistered(String),
+
+    /// set-operator-key-path: the file at the new path cannot be opened with the password
+    /// stored for the operator — missing, another password, not a key container, or no
+    /// usable signing certificate. `reason` is the loader's stable tag.
+    #[error(
+        "admin: the key at the new path cannot be opened ({reason}) with the operator's \
+         stored password — the path was NOT changed"
+    )]
+    MovedKeyNotUsable { reason: &'static str },
+
+    /// set-operator-key-path: the key at the new path opens, but its certificate has expired.
+    #[error(
+        "admin: the certificate of the key at the new path expired on {valid_to} — the path \
+         was NOT changed"
+    )]
+    MovedKeyExpired { valid_to: String },
+
+    /// set-operator-key-path: the file at the new path is a DIFFERENT key than the one the
+    /// operator has now. Moving a key file is what this command is for; replacing the key is
+    /// not.
+    #[error(
+        "admin: the key at the new path is not the key this operator has now (different \
+         certificate) — the path was NOT changed"
+    )]
+    OperatorKeyDiffers,
+
     /// W2 add-operator: password input was empty (or all-whitespace).
     /// Storing an empty `key_pass_enc` BLOB is meaningless and would
     /// fail key load at boot.
@@ -249,6 +281,10 @@ impl AdminError {
             | AdminError::DuplicateActiveCashier(_)
             | AdminError::OperatorKeyNotUsable { .. }
             | AdminError::OperatorKeyExpired { .. }
+            | AdminError::OperatorNotRegistered(_)
+            | AdminError::MovedKeyNotUsable { .. }
+            | AdminError::MovedKeyExpired { .. }
+            | AdminError::OperatorKeyDiffers
             | AdminError::EmptyPassword
             | AdminError::EmptyArgument(_)
             | AdminError::PasswordMismatch
@@ -1538,6 +1574,229 @@ pub async fn add_operator(
             Err(AdminError::Infrastructure(format!("INSERT operators: {e}")))
         }
     }
+}
+
+/// What [`set_operator_key_path`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyPathOutcome {
+    pub fiscal_number: String,
+    pub old_key_path: String,
+    pub new_key_path: String,
+    /// `false` when the operator already pointed at `new_key_path`: nothing was written.
+    pub changed: bool,
+    /// Whether the key at the OLD path could still be opened and was seen to be the same key
+    /// (same certificate). `false` when the old file is out of reach — the usual case when a
+    /// database moved to another computer — so sameness rests on the stored password opening
+    /// the new file.
+    pub same_key_verified: bool,
+    /// The certificate's end of validity, when the key carries one.
+    pub valid_to: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+/// Point an operator at the place its key file now lives (`prro admin
+/// set-operator-key-path`).
+///
+/// For a key that MOVED — another folder, another drive letter, a database carried from one
+/// computer to another (a `/mnt/d/…` path means nothing to Windows). It does not replace the
+/// key, the cashier or the password:
+///
+///   1. the cashier must be an active operator of the register;
+///   2. the file at `new_key_path` must open with the password ALREADY stored for the
+///      operator, through the loader the service itself uses, and its certificate must not
+///      have expired — the same bar `add-operator` sets;
+///   3. if the file at the OLD path is still readable, the two must be the same key (same
+///      certificate), else [`AdminError::OperatorKeyDiffers`]; if it is out of reach this
+///      cannot be checked and the outcome says so;
+///   4. `ADMIN_OPERATOR_KEY_PATH_CHANGE_ATTEMPTED` → UPDATE → `ADMIN_OPERATOR_KEY_PATH_CHANGED`
+///      (or `…_CHANGE_FAILED`), the truthful three-event protocol of `add_operator`.
+///
+/// The stored password is decoded only to open the two files; it is never logged, printed
+/// or put into an audit payload.
+pub async fn set_operator_key_path(
+    pool_main: &SqlitePool,
+    pool_secure: &SqlitePool,
+    loader: &dyn crate::runtime::bindings::OperatorKeyLoader,
+    fiscal_number: &str,
+    operator_id: &str,
+    new_key_path: &str,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<KeyPathOutcome, AdminError> {
+    use crate::db::models::enums::Severity;
+    use crate::db::repositories::{audit_log, operators};
+
+    if operator_id.trim().is_empty() {
+        return Err(AdminError::EmptyArgument("inn"));
+    }
+    if new_key_path.trim().is_empty() {
+        return Err(AdminError::EmptyArgument("key-path"));
+    }
+    if fiscal_number.trim().is_empty() {
+        return Err(AdminError::EmptyArgument("fn"));
+    }
+
+    let row = operators::find_active_operator(pool_secure, fiscal_number, operator_id)
+        .await
+        .map_err(|e| AdminError::Infrastructure(format!("read operators: {e}")))?
+        .ok_or_else(|| AdminError::OperatorNotRegistered(fiscal_number.to_string()))?;
+    let password = crate::runtime::coding::Coding::decode(&row.key_pass_enc)
+        .map_err(|e| AdminError::Infrastructure(format!("decode the stored key password: {e}")))?;
+
+    // (2) The new file, with the stored password, through the service's own loader.
+    let new_key = loader
+        .load(operator_id, Path::new(new_key_path), &password)
+        .await
+        .map_err(|e| AdminError::MovedKeyNotUsable { reason: e.reason() })?;
+    let valid_to = new_key.session.cert_valid_to();
+    if let Some(valid_to) = valid_to {
+        if valid_to <= now {
+            return Err(AdminError::MovedKeyExpired {
+                valid_to: valid_to.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            });
+        }
+    }
+
+    // (3) The old file, if it is still there: it must be the same key.
+    let same_key_verified = match loader
+        .load(operator_id, Path::new(&row.key_path), &password)
+        .await
+    {
+        Ok(old_key) => {
+            if old_key.session.cert_der() != new_key.session.cert_der() {
+                return Err(AdminError::OperatorKeyDiffers);
+            }
+            true
+        }
+        Err(_) => false,
+    };
+
+    let mut outcome = KeyPathOutcome {
+        fiscal_number: fiscal_number.to_string(),
+        old_key_path: row.key_path.clone(),
+        new_key_path: new_key_path.to_string(),
+        changed: false,
+        same_key_verified,
+        valid_to,
+    };
+    if row.key_path == new_key_path {
+        return Ok(outcome);
+    }
+
+    // (4) Truthful audit: attempted → changed | failed. No password material in any payload.
+    let payload = serde_json::json!({
+        "operator_id": operator_id,
+        "old_key_path": row.key_path,
+        "new_key_path": new_key_path,
+        "same_key_verified": same_key_verified,
+    })
+    .to_string();
+    let audit = |event: &'static str| {
+        let payload = payload.clone();
+        async move {
+            audit_log::append(
+                pool_main,
+                "operator",
+                fiscal_number,
+                event,
+                Severity::Info,
+                None,
+                Some(&payload),
+            )
+            .await
+        }
+    };
+    audit("ADMIN_OPERATOR_KEY_PATH_CHANGE_ATTEMPTED")
+        .await
+        .map_err(|e| AdminError::Infrastructure(format!("audit append ATTEMPTED: {e}")))?;
+    // Three outcomes, each named: no wildcard, so no branch can be dropped unnoticed.
+    let failure = match operators::set_key_path(pool_secure, row.id, new_key_path).await {
+        Ok(true) => None,
+        Ok(false) => Some("UPDATE operators: the operator row is no longer active".to_string()),
+        Err(e) => Some(format!("UPDATE operators: {e}")),
+    };
+    let Some(reason) = failure else {
+        audit("ADMIN_OPERATOR_KEY_PATH_CHANGED")
+            .await
+            .map_err(|e| AdminError::Infrastructure(format!("audit append CHANGED: {e}")))?;
+        outcome.changed = true;
+        return Ok(outcome);
+    };
+    if let Err(audit_err) = audit("ADMIN_OPERATOR_KEY_PATH_CHANGE_FAILED").await {
+        tracing::error!(
+            target: "prro::admin::set_operator_key_path",
+            fiscal_number = %fiscal_number,
+            cause = %audit_err,
+            "audit append for ADMIN_OPERATOR_KEY_PATH_CHANGE_FAILED FAILED — forensic trail missing"
+        );
+    }
+    Err(AdminError::Infrastructure(reason))
+}
+
+/// CLI entry-point for `prro admin set-operator-key-path`. Same shape as
+/// [`run_add_operator`]: config, singleton lock (the service must be stopped), both pools.
+/// A key-only container at the new place gets its certificate from the CA exactly as at
+/// registration, so a key moved without its `.cer` still opens.
+pub async fn run_set_operator_key_path(
+    config_path: &Path,
+    operator_id: String,
+    key_path: String,
+    fiscal_number: String,
+) -> Result<KeyPathOutcome, AdminError> {
+    let cfg_text = std::fs::read_to_string(config_path)
+        .map_err(|e| AdminError::Infrastructure(format!("read config: {e}")))?;
+    let cfg = crate::config::AppConfig::from_toml(&cfg_text)
+        .map_err(|e| AdminError::Infrastructure(format!("parse config: {e}")))?;
+
+    let _lock = crate::runtime::singleton::acquire(&cfg.database.db_path)
+        .map_err(|e| AdminError::Infrastructure(format!("singleton lock: {e}")))?;
+    let pool_main = crate::db::open_pool(&cfg.database.db_path)
+        .await
+        .map_err(|e| AdminError::Infrastructure(format!("open main pool: {e}")))?;
+    let pool_secure = crate::db::open_secure_pool(&cfg.database.secure_db_path)
+        .await
+        .map_err(|e| AdminError::Infrastructure(format!("open secure pool: {e}")))?;
+
+    // A key-only container whose `.cer` did not travel with it: fetch the certificate from
+    // the CA and keep it beside the key at its new place.
+    if let Ok(Some(row)) = crate::db::repositories::operators::find_active_operator(
+        &pool_secure,
+        &fiscal_number,
+        &operator_id,
+    )
+    .await
+    {
+        let opened = std::fs::read(&key_path).ok().and_then(|data| {
+            let password = crate::runtime::coding::Coding::decode(&row.key_pass_enc).ok()?;
+            let password = std::str::from_utf8(&password).ok()?;
+            crate::crypto::key_file::open(Path::new(&key_path), &data, password).ok()
+        });
+        if let Some(saved) = fetch_missing_operator_certificate(
+            &pool_main,
+            &crate::crypto::InProcessProvider::new(),
+            opened,
+        )
+        .await?
+        {
+            eprintln!(
+                "the key file carries no certificate; fetched it from the CA and saved it to {}",
+                saved.display()
+            );
+        }
+    }
+
+    let outcome = set_operator_key_path(
+        &pool_main,
+        &pool_secure,
+        &crate::runtime::key_loader::JksOperatorKeyLoader,
+        &fiscal_number,
+        &operator_id,
+        &key_path,
+        chrono::Utc::now(),
+    )
+    .await?;
+
+    pool_secure.close().await;
+    pool_main.close().await;
+    Ok(outcome)
 }
 
 /// CLI entry-point for `prro admin add-operator`.  Reads config,

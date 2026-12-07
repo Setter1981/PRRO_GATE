@@ -33,7 +33,7 @@ A summary looks like this:
 
 ```json
 {"summary":{"ignored":412,"mirror:FiscalReceipt":187,"mirror:OpenShift":1,"mirror:ReportZ":1,
- "not_mirrored:NON_NUMERIC_ITEM_CODE":23,"not_mirrored:LINE_SUM_NOT_WHOLE_KOPECKS":9},"unreadable_lines":0}
+ "not_mirrored:NON_NUMERIC_ITEM_CODE":23},"unreadable_lines":0}
 ```
 
 ## Sending: `run`
@@ -83,7 +83,7 @@ answers it for the state it is in now (`NO_OPEN_SHIFT`), it does not replay the 
 |---|---|---|
 | `OpenShift` | `SHIFT_OPEN` | The cashier is `OperatorID` — the cashier's tax number. It is remembered as the shift's cashier. |
 | `FiscalReceipt`, `operationtype=0` | `SELL` | Lines, derived discount/markup, payments, total. |
-| `FiscalReceipt`, `operationtype=1` | `RETURN` | The reference to the original receipt (`idcancel`) is **not sent** — the gateway refuses one. Noted on the line. |
+| `FiscalReceipt`, `operationtype=1` | `RETURN` | The reference to the original receipt (`idcancel`) is WebCheck's fiscal number of the sale; the gateway is given ITS OWN number of the same sale (`return_check_number`). The two are paired when both sides issued the sale: the gateway's number comes from its answer, WebCheck's from the `CheckID` of the `StatusBarXML` 1C asks next. A return of a sale that was not mirrored (sold before the mirror ran, or more than 5000 receipts ago) is sent without a reference, noted on the line. |
 | `ReportX` | `X_REPORT` | |
 | `ReportZ` | `Z_REPORT` | Sent under the `OperatorID` 1C named (WebCheck itself ignores it and signs as the shift's opener). If `shiftCashInOut="1"`: first "take all cash out", as WebCheck does. Closes the remembered shift. |
 | `CashInOut` | `SERVICE_IN` / `SERVICE_OUT` | `SumIn` is tested first, as in WebCheck. |
@@ -113,7 +113,6 @@ cannot express today.
 
 | Code | Meaning | Whose limit |
 |---|---|---|
-| `LINE_SUM_NOT_WHOLE_KOPECKS` | quantity × price of a line is not a whole number of kopecks (weighed goods: 0.357 × 45.90). WebCheck rounds; the gateway refuses such a line (`SUM_NOT_DIVISIBLE`). | gateway |
 | `NON_NUMERIC_ITEM_CODE` | The line's `code` is not a number. The gateway's item code is numeric and mandatory. | gateway |
 | `SERVICE_RECEIPT_NOT_MAPPED` | `operationtype` ±8. | mirror |
 | `EPZ_NOT_MAPPED` | `EPZtoCash` — cash advance from a card. | mirror |
@@ -132,6 +131,9 @@ Known simplifications of what IS sent:
   К=11, Л=12). The excise groups 4–6 go as plain numbers too: sales with each of them, an excise
   stamp and a UKTZED code were accepted by the DPS demo server on 2026-12-07.
   What rate that number means on the gateway side is the register's tax mapping there.
+- **Weighed goods:** quantity × price is rounded half-up to the kopeck — the rule the gateway
+  applies to the line it is sent — and whatever 1C charged below or above that is the line's
+  discount or markup, so the gateway's "full price − discount" is exactly 1C's `sum`.
 - Header and footer text lines, the amount tendered (`smb`) and cash rounding are not sent.
 - **The bank terminal's requisites** (`<l pa pb pc pd pe psnm rrn pf>`: acquirer, terminal, kind
   of operation, masked card number, authorisation code, payment system, RRN, commission) ARE
@@ -181,3 +183,10 @@ Verified (2026-12-06):
 - `run` on Windows against a gateway on Windows.
 - That `RETURN` totals belong in `return_kopecks` was read off the gateway's mapping, not off
   a return that reached DPS.
+
+Returns and weighed goods (2026-12-07): the pairing of receipt numbers and the reference
+substitution are pinned by tests against an invented recording. **Not verified against a real
+one:** no recording of a receipt WebCheck actually issued exists yet (WebCheck cannot reach
+the demo server from this PC), so the `CheckID` attribute of `StatusBarXML` is read off
+WebCheck's code (`ClassFiscal.cs:1083`), not off a recorded answer; and calls made through the
+add-in are not paired at all.

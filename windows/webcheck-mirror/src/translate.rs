@@ -82,6 +82,64 @@ impl Config {
 pub struct Session {
     /// Production fiscal number → `OperatorID` of the open shift.
     pub cashier_by_fn: BTreeMap<String, String>,
+    /// WebCheck's fiscal number of a receipt → the gateway's fiscal number of the same
+    /// receipt, oldest first, at most [`FISCAL_IDS_KEPT`]. A return names its original by
+    /// WebCheck's number (`idcancel`); the gateway must be given its own.
+    pub fiscal_ids: Vec<(String, String)>,
+    /// Process id → the gateway's fiscal number of the receipt that process has just had
+    /// mirrored, until WebCheck's number for it is seen (see [`Session::receipt_mirrored`]).
+    pub awaiting_check_id: BTreeMap<u32, String>,
+}
+
+/// How many receipt-number pairs are remembered. A return of an older receipt goes to the
+/// gateway without its reference (and says so).
+pub const FISCAL_IDS_KEPT: usize = 5000;
+
+impl Session {
+    /// The runner calls this when the gateway has issued a receipt for a recorded
+    /// `FiscalReceipt`. WebCheck's own number of that receipt is not in the call: 1C reads it
+    /// from the `StatusBarXML` it asks next (`CheckID`, `ClassFiscal.cs:1083`), which is
+    /// where [`translate`] pairs the two.
+    pub fn receipt_mirrored(&mut self, pid: u32, gateway_fiscal_id: &str) {
+        self.awaiting_check_id
+            .insert(pid, gateway_fiscal_id.to_owned());
+    }
+
+    fn gateway_fiscal_id(&self, webcheck_id: &str) -> Option<&str> {
+        self.fiscal_ids
+            .iter()
+            .rev()
+            .find(|(webcheck, _)| webcheck == webcheck_id)
+            .map(|(_, gateway)| gateway.as_str())
+    }
+
+    /// A status answer of `pid`: if it names a receipt (`CheckID`) and that process has a
+    /// mirrored receipt waiting for its number, pair them.
+    fn status_seen(&mut self, pid: u32, answer: Option<&str>) {
+        let Some(check_id) = answer.and_then(check_id_of) else {
+            return;
+        };
+        let Some(gateway) = self.awaiting_check_id.remove(&pid) else {
+            return;
+        };
+        self.fiscal_ids.push((check_id, gateway));
+        if self.fiscal_ids.len() > FISCAL_IDS_KEPT {
+            let excess = self.fiscal_ids.len() - FISCAL_IDS_KEPT;
+            self.fiscal_ids.drain(..excess);
+        }
+    }
+}
+
+/// The `CheckID` attribute of a WebCheck status answer, if it has a non-empty one.
+fn check_id_of(answer: &str) -> Option<String> {
+    let cleaned = clean_xml(answer);
+    let doc = roxmltree::Document::parse(&cleaned).ok()?;
+    doc.descendants()
+        .filter(|n| n.is_element())
+        .find_map(|n| attr(n, "checkid"))
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned)
 }
 
 /// One thing to do against the gateway.
@@ -209,8 +267,18 @@ pub fn translate(call: &SpoolCall, config: &Config, session: &mut Session) -> Ou
             None => Outcome::Ignored,
         };
     }
+    if call.verb == "StatusBarXML" {
+        // Not a fiscal call, but the one place WebCheck tells 1C the number of the receipt
+        // it has just issued.
+        session.status_seen(call.pid, call.ret.as_deref());
+        return Outcome::Ignored;
+    }
     if !FISCAL_VERBS.contains(&call.verb.as_str()) {
         return Outcome::Ignored;
+    }
+    if call.verb == "FiscalReceipt" {
+        // A new receipt of this process: a number still awaited belongs to an older one.
+        session.awaiting_check_id.remove(&call.pid);
     }
     // In a rehearsal a plain refusal (`false`) is mirrored all the same; a call that threw
     // never is — there is no telling what state it left.
@@ -378,7 +446,7 @@ pub fn translate(call: &SpoolCall, config: &Config, session: &mut Session) -> Ou
         }
         "FiscalReceipt" => match session.cashier_by_fn.get(production_fn) {
             None => no_shift_seen(production_fn),
-            Some(cashier) => receipt(top, test_fn, &key, cashier, config),
+            Some(cashier) => receipt(top, test_fn, &key, cashier, config, session),
         },
         "EPZtoCash" => not_mirrored(
             "EPZ_NOT_MAPPED",
@@ -446,6 +514,7 @@ fn receipt(
     key: &str,
     cashier: &str,
     config: &Config,
+    session: &Session,
 ) -> Outcome {
     let mut notes = Vec::new();
 
@@ -462,12 +531,23 @@ fn receipt(
         }
         other => return not_mirrored("OPERATION_TYPE_UNKNOWN", other.to_owned()),
     };
-    if is_return && attr(check, "idcancel").is_some_and(|v| !v.trim().is_empty()) {
-        // The gateway refuses a `return_check_number` (`convert.rs`,
-        // RETURN_CHECK_NUMBER_NOT_SUPPORTED): the return is sent without its reference.
-        notes.push(
-            "the return's reference to the original receipt (idcancel) is not sent".to_owned(),
-        );
+    // A return names the receipt it returns by WebCheck's fiscal number (`idcancel`). The
+    // gateway issued that receipt under its OWN number; that is what it must be given
+    // (`return_check_number` → DPS `Check.id_cancel`). An original that was never mirrored —
+    // sold before the mirror was installed, or too long ago — has no such number: the return
+    // then goes without a reference, so the money still leaves the drawer on both sides.
+    let mut return_check_number = Value::Null;
+    if let Some(original) = attr(check, "idcancel")
+        .map(str::trim)
+        .filter(|v| is_return && !v.is_empty())
+    {
+        match session.gateway_fiscal_id(original) {
+            Some(gateway) => return_check_number = json!(gateway),
+            None => notes.push(
+                "the returned receipt was not mirrored: the return is sent without its reference"
+                    .to_owned(),
+            ),
+        }
     }
 
     let mut goods = Vec::new();
@@ -508,17 +588,12 @@ fn receipt(
             }
         };
 
-        // The gateway takes whole kopecks per line and refuses anything else
-        // (`convert.rs`, SUM_NOT_DIVISIBLE). WebCheck rounds; the rounded figure is its
-        // `sum`. A discount cannot be derived exactly from a product that is not whole.
+        // Weighed goods: quantity × price is rarely a whole number of kopecks. The line's
+        // full price is that product rounded half-up to the kopeck — the same rule the
+        // gateway applies to the line it is sent (`convert.rs`, `item_sum_kop`), so
+        // "full price − discount" there is exactly the `sum` 1C charged.
         let product = u128::from(quantity_milli) * u128::from(price_kopecks);
-        if product % 1000 != 0 {
-            return not_mirrored(
-                "LINE_SUM_NOT_WHOLE_KOPECKS",
-                "quantity × price of a line is not a whole number of kopecks",
-            );
-        }
-        let Ok(full_price) = u64::try_from(product / 1000) else {
+        let Ok(full_price) = u64::try_from((product + 500) / 1000) else {
             return not_mirrored("BAD_NUMBER", "quantity × price of a line overflows");
         };
         // WebCheck has no discount attribute: the discount IS the difference between
@@ -643,12 +718,9 @@ fn receipt(
         "payments": payments,
         "totals": totals,
     });
-    mirror(
-        vec![Step::Post(envelope(
-            test_fn, command, key, cashier, &payload,
-        ))],
-        notes,
-    )
+    let mut command = envelope(test_fn, command, key, cashier, &payload);
+    command["return_check_number"] = return_check_number;
+    mirror(vec![Step::Post(command)], notes)
 }
 
 /// The gateway's number of the payment form a payment type is made with.
