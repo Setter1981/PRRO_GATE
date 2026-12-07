@@ -323,7 +323,7 @@ def test_cp3_zs2_no_cert_cmp_fetch_succeeds(connect, service, crypto_stub, ee_ce
     }
     crypto_stub.fetch_cert_by_ski.return_value = ee_cert
 
-    result = service.provision_cert(FN, b'zs2-bytes', '061082')
+    result = service.provision_cert(FN, b'zs2-bytes', 'fixture-password')
 
     assert result.status == STATUS_OK
     assert result.source == SOURCE_CMP
@@ -352,7 +352,7 @@ def test_cp4_cmp_down_needs_manual_upload(connect, service, crypto_stub):
     }
     crypto_stub.fetch_cert_by_ski.side_effect = RuntimeError('connection refused')
 
-    result = service.provision_cert(FN, b'zs2', '061082')
+    result = service.provision_cert(FN, b'zs2', 'fixture-password')
     assert result.status == STATUS_NEEDS_MANUAL_UPLOAD
     assert result.ski_hex == TARGET_SKI.hex().upper()
     assert 'connection refused' in (result.error or '')

@@ -452,13 +452,16 @@ mod tests {
     /// PFX/ZS2 dispatch on real legal-entity ZS2.
     #[test]
     fn extract_from_real_pfx_dispatches_correctly() {
+        let Some(password) = crate::interop::prro::fixture_password() else {
+            return;
+        };
         let path = "/mnt/d/PRRO_GATE/39197544_U250703163535.ZS2";
         let data = match std::fs::read(path) {
             Ok(d) => d,
             Err(_) => return,
         };
         assert_eq!(detect_format(&data), Some(ContainerFormat::Pfx));
-        let extracted = extract_private_key(&data, "061082").expect("ZS2 must extract");
+        let extracted = extract_private_key(&data, &password).expect("ZS2 must extract");
         assert_eq!(extracted.format, ContainerFormat::Pfx);
         assert_eq!(extracted.param_d.len(), 32);
         // ZS2 carries the cert chain alongside the encrypted key.
@@ -474,6 +477,9 @@ mod tests {
     /// the other was converted to `.dat` by the user's external tooling.
     #[test]
     fn cross_validation_pfx_vs_key6_legal_entity() {
+        let Some(password) = crate::interop::prro::fixture_password() else {
+            return;
+        };
         let zs2 = match std::fs::read("/mnt/d/PRRO_GATE/39197544_U250703163535.ZS2") {
             Ok(d) => d,
             Err(_) => return,
@@ -482,8 +488,8 @@ mod tests {
             Ok(d) => d,
             Err(_) => return,
         };
-        let from_pfx = extract_private_key(&zs2, "061082").unwrap();
-        let from_key6 = extract_private_key(&dat, "061082").unwrap();
+        let from_pfx = extract_private_key(&zs2, &password).unwrap();
+        let from_key6 = extract_private_key(&dat, &password).unwrap();
         assert_eq!(
             from_pfx.param_d, from_key6.param_d,
             "PFX/ZS2 vs Key-6 byte-diff on same private key — one of the parsers is wrong"
@@ -497,6 +503,9 @@ mod tests {
     /// layout but diverge on another".
     #[test]
     fn cross_validation_pfx_vs_key6_director() {
+        let Some(password) = crate::interop::prro::fixture_password() else {
+            return;
+        };
         let zs2 = match std::fs::read("/mnt/d/PRRO_GATE/39197544_2790008754_DU250703163535.ZS2") {
             Ok(d) => d,
             Err(_) => return,
@@ -505,8 +514,8 @@ mod tests {
             Ok(d) => d,
             Err(_) => return,
         };
-        let from_pfx = extract_private_key(&zs2, "061082").unwrap();
-        let from_key6 = extract_private_key(&dat, "061082").unwrap();
+        let from_pfx = extract_private_key(&zs2, &password).unwrap();
+        let from_key6 = extract_private_key(&dat, &password).unwrap();
         assert_eq!(from_pfx.param_d, from_key6.param_d);
     }
 
@@ -514,6 +523,9 @@ mod tests {
     /// with format=Key6Dat and 32-byte param_d.
     #[test]
     fn extract_from_real_key6_dispatches_correctly() {
+        let Some(password) = crate::interop::prro::fixture_password() else {
+            return;
+        };
         let path = "/mnt/d/PRRO_GATE/39197544_U250703163535.dat";
         let data = match std::fs::read(path) {
             Ok(d) => d,
@@ -521,7 +533,7 @@ mod tests {
         };
         // Detector must classify as Key-6 (not PFX, not Unknown).
         assert_eq!(detect_format(&data), Some(ContainerFormat::Key6Dat));
-        let extracted = extract_private_key(&data, "061082").expect("real Key-6 must extract");
+        let extracted = extract_private_key(&data, &password).expect("real Key-6 must extract");
         assert_eq!(extracted.format, ContainerFormat::Key6Dat);
         assert_eq!(extracted.param_d.len(), 32);
         // Cert chain is empty for bare Key-6 (cert lives alongside in ZS2).
