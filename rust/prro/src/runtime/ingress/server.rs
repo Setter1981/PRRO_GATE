@@ -309,6 +309,28 @@ async fn status_get(
         Err(e) => return status_read_error(&state.listener_fn, "offline_session", &e),
     };
 
+    let counters = match crate::services::register_health::counters(
+        &state.main_pool,
+        &crate::services::time_budget::SystemClock,
+        &state.listener_fn,
+    )
+    .await
+    {
+        Ok(counters) => counters,
+        Err(e) => return status_read_error(&state.listener_fn, "register_health", &e),
+    };
+    let key_expiry_warning = crate::services::write_path::key_validity::expiry_warning(
+        state.key_valid_to,
+        chrono::Utc::now(),
+    );
+    let attention = crate::services::register_health::attention(
+        ns.mode,
+        ns.shift_state,
+        state.key_valid_to.is_some(),
+        key_expiry_warning,
+        &counters,
+    );
+
     let body = StatusResponse {
         schema_version: SCHEMA_VERSION.to_string(),
         fiscal_number: state.listener_fn.clone(),
@@ -324,10 +346,13 @@ async fn status_get(
         key_valid_to: state
             .key_valid_to
             .map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
-        key_expiry_warning: crate::services::write_path::key_validity::expiry_warning(
-            state.key_valid_to,
-            chrono::Utc::now(),
-        ),
+        key_expiry_warning,
+        offline_backlog: counters.offline_backlog,
+        manual_reconciliation: counters.manual_reconciliation,
+        offline_codes_free: counters.offline_codes_free,
+        offline_month_seconds_used: counters.offline_month_seconds_used,
+        offline_month_seconds_limit: crate::services::time_budget::OFFLINE_MONTH_MAX_SECONDS,
+        attention: attention.into_iter().map(str::to_string).collect(),
     };
     (StatusCode::OK, Json(body)).into_response()
 }

@@ -1,0 +1,119 @@
+//! What a person watching a register needs to see at a glance — read-only.
+//!
+//! `GET /v1/status/:fn` already says the register's mode and shift. This adds the numbers
+//! behind "is it all right": how many offline documents the tax service has not confirmed
+//! yet, how many documents wait for a person, how many offline codes are left, how much of
+//! the monthly offline limit is used — and [`attention`], the list of reasons the register
+//! needs somebody, empty when it does not. A monitoring script (or the kit's status
+//! command) needs nothing else to raise a flag.
+//!
+//! Nothing here writes, takes a lease or talks to the network.
+
+use sqlx::SqlitePool;
+
+use crate::db::models::enums::{NodeMode, ShiftState};
+use crate::db::repositories::fiscal_number_config;
+use crate::services::time_budget::{self, Clock, OFFLINE_MONTH_MAX_SECONDS};
+
+/// The register's counters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Counters {
+    /// Documents issued offline that the tax service has not confirmed yet.
+    pub offline_backlog: i64,
+    /// Documents held for manual reconciliation.
+    pub manual_reconciliation: i64,
+    /// Unused offline codes.
+    pub offline_codes_free: i64,
+    /// Seconds of offline work this calendar month.
+    pub offline_month_seconds_used: i64,
+    /// Offline work is enabled for the register.
+    pub offline_enabled: bool,
+}
+
+/// Read the counters of `fiscal_number`.
+pub async fn counters(
+    pool: &SqlitePool,
+    clock: &dyn Clock,
+    fiscal_number: &str,
+) -> sqlx::Result<Counters> {
+    // Issued offline (it has an offline number), not confirmed, not given up on.
+    let offline_backlog: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM fiscal_documents \
+         WHERE fiscal_number = ? AND offline_fiscal_no IS NOT NULL \
+           AND state IN ('OFFLINE_LOCAL_ACK','SENDING','SENT','KVT1','KVT2','ERROR_RETRYABLE')",
+    )
+    .bind(fiscal_number)
+    .fetch_one(pool)
+    .await?;
+    let manual_reconciliation: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM fiscal_documents \
+         WHERE fiscal_number = ? AND state = 'REQUIRES_MANUAL_RECONCILIATION'",
+    )
+    .bind(fiscal_number)
+    .fetch_one(pool)
+    .await?;
+    let offline_codes_free: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM offline_codes WHERE fiscal_number = ? AND consumed_at IS NULL",
+    )
+    .bind(fiscal_number)
+    .fetch_one(pool)
+    .await?;
+    let offline_month_seconds_used =
+        time_budget::compute_budgets_for_fn(pool, clock, fiscal_number)
+            .await?
+            .month_seconds
+            .unwrap_or(0);
+    let offline_enabled = fiscal_number_config::get(pool, fiscal_number)
+        .await?
+        .is_some_and(|register| register.offline_enabled);
+    Ok(Counters {
+        offline_backlog,
+        manual_reconciliation,
+        offline_codes_free,
+        offline_month_seconds_used,
+        offline_enabled,
+    })
+}
+
+/// Why the register needs a person — stable codes, in a fixed order; empty when it does not.
+///
+/// Working offline is NOT a reason: the register sells and returns by itself. A reason is
+/// something that will not resolve without somebody.
+pub fn attention(
+    mode: NodeMode,
+    shift_state: ShiftState,
+    has_signing_key: bool,
+    key_expiring: bool,
+    counters: &Counters,
+) -> Vec<&'static str> {
+    let mut reasons = Vec::new();
+    match mode {
+        NodeMode::StopMode => reasons.push("NODE_STOP_MODE"),
+        NodeMode::Blocked => reasons.push("NODE_BLOCKED"),
+        NodeMode::CryptoDegraded => reasons.push("NODE_CRYPTO_DEGRADED"),
+        NodeMode::Online | NodeMode::GoingOffline | NodeMode::Offline | NodeMode::GoingOnline => {}
+    }
+    match shift_state {
+        ShiftState::RequiresManualReconciliation => {
+            reasons.push("SHIFT_REQUIRES_MANUAL_RECONCILIATION")
+        }
+        ShiftState::Error => reasons.push("SHIFT_ERROR"),
+        _ => {}
+    }
+    if counters.manual_reconciliation > 0 {
+        reasons.push("DOCUMENTS_REQUIRE_MANUAL_RECONCILIATION");
+    }
+    if !has_signing_key {
+        reasons.push("NO_SIGNING_KEY");
+    }
+    if key_expiring {
+        reasons.push("KEY_EXPIRING");
+    }
+    if counters.offline_enabled && counters.offline_codes_free == 0 {
+        reasons.push("NO_OFFLINE_CODES");
+    }
+    if counters.offline_month_seconds_used >= OFFLINE_MONTH_MAX_SECONDS {
+        reasons.push("OFFLINE_MONTH_LIMIT_REACHED");
+    }
+    reasons
+}
