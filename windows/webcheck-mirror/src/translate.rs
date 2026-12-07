@@ -37,8 +37,8 @@ pub struct Config {
     /// WebCheck cannot work at all (its DPS client cannot reach the demo server) and the point
     /// is to run 1C's real calls through the gateway — not to compare the two.
     pub include_refused: bool,
-    /// TEMPORARY: leave the card terminal's requisites out of a receipt. Until the gateway
-    /// accepts them on an ordinary sale it refuses such a receipt whole
+    /// Leave the card terminal's requisites out of a receipt. A gateway built before it learned
+    /// to carry them on an ordinary sale refuses such a receipt whole
     /// (`ACQUIRER_SLIP_DEFERRED`); with this set the receipt goes without them, and says so in
     /// its notes.
     pub drop_acquirer_slip: bool,
@@ -611,8 +611,10 @@ fn receipt(
                 slip_dropped = true;
             } else {
                 let mut slip = slip.clone();
-                // The gateway cross-checks the slip against the payment form it rides on.
-                slip["payment_form_index"] = json!(id);
+                // The gateway refuses a slip that names another payment form than the one its
+                // payment is made with — and its forms are numbered by ITS slots (CASH 1,
+                // CASHLESS_1..3 = 2..4), not by WebCheck's ids.
+                slip["payment_form_index"] = json!(gateway_payment_form(kind));
                 leg["acquirer_slip"] = slip;
             }
         }
@@ -647,6 +649,16 @@ fn receipt(
         ))],
         notes,
     )
+}
+
+/// The gateway's number of the payment form a payment type is made with.
+fn gateway_payment_form(kind: &str) -> u8 {
+    match kind {
+        "CASHLESS_1" => 2,
+        "CASHLESS_2" => 3,
+        "CASHLESS_3" => 4,
+        _ => 1,
+    }
 }
 
 /// The card terminal's requisites of a receipt, as the gateway's `AcquirerSlip` (`dto.rs`) —

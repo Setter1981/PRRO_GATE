@@ -135,10 +135,10 @@ Known simplifications of what IS sent:
 - Header and footer text lines, the amount tendered (`smb`) and cash rounding are not sent.
 - **The bank terminal's requisites** (`<l pa pb pc pd pe psnm rrn pf>`: acquirer, terminal, kind
   of operation, masked card number, authorisation code, payment system, RRN, commission) ARE
-  sent, on every non-cash payment of the receipt, as the gateway's `acquirer_slip`. The gateway
-  does not accept them on an ordinary sale yet — it refuses such a receipt whole
-  (`ACQUIRER_SLIP_DEFERRED`; accepting them is coupled to the card section of its Z report).
-  Until it does, `--drop-acquirer-slip` sends card receipts without them, with a note.
+  sent, on every non-cash payment of the receipt, as the gateway's `acquirer_slip` (named by
+  the gateway's own payment form: CASHLESS_1..3 = forms 2..4). A gateway built before it learned
+  to carry them on an ordinary sale refuses such a receipt whole (`ACQUIRER_SLIP_DEFERRED`); for
+  such a gateway `--drop-acquirer-slip` sends card receipts without them, with a note.
 - Idempotency key = `wcmirror:<ts>:<pid>:<n>` of the recorded call, so replaying a spool
   repeats the same keys.
 

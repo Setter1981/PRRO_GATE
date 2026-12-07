@@ -826,6 +826,34 @@ fn every_non_cash_payment_of_the_receipt_gets_the_requisites_under_its_own_form(
 }
 
 #[test]
+fn the_slip_names_the_gateways_payment_form_not_webchecks() {
+    // WebCheck form 5 mapped onto the gateway's third non-cash form (its form 4), form 2 onto
+    // the second (its form 3), form 3 onto the first (its form 2).
+    let mut session = opened();
+    let mut config = config();
+    config.pay_map.insert(5, "CASHLESS_3".to_owned());
+    config.pay_map.insert(2, "CASHLESS_2".to_owned());
+    config.pay_map.insert(3, "CASHLESS_1".to_owned());
+    let xml = check(&format!(
+        "{TERMINAL}{BREAD}<payments><payment id=\"5\" sum=\"10.00\"/><payment id=\"2\" sum=\"1.50\"/><payment id=\"3\" sum=\"1.00\"/></payments>"
+    ));
+
+    let (command, _) = single_post(translate(
+        &call(7, "FiscalReceipt", &xml),
+        &config,
+        &mut session,
+    ));
+
+    let payments = command["payload"]["payments"].as_array().unwrap();
+    assert_eq!(payments[0]["type"], "CASHLESS_3");
+    assert_eq!(payments[0]["acquirer_slip"]["payment_form_index"], 4);
+    assert_eq!(payments[1]["type"], "CASHLESS_2");
+    assert_eq!(payments[1]["acquirer_slip"]["payment_form_index"], 3);
+    assert_eq!(payments[2]["type"], "CASHLESS_1");
+    assert_eq!(payments[2]["acquirer_slip"]["payment_form_index"], 2);
+}
+
+#[test]
 fn a_receipt_without_terminal_data_has_no_slip_even_when_it_has_text_lines() {
     let mut session = opened();
     // `<l>` with header lines only, and one with every terminal attribute blank.

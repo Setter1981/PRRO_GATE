@@ -33,8 +33,8 @@ options:
                         (repeatable; an unlisted cashier is sent as it is)
   --include-refused     REHEARSAL: also mirror the calls WebCheck answered false to (for a stand
                         where WebCheck itself cannot work); such calls are journalled as 'rehearsal'
-  --drop-acquirer-slip  TEMPORARY: send card receipts without the terminal's requisites (until
-                        the gateway accepts them on a sale it refuses such a receipt whole)
+  --drop-acquirer-slip  send card receipts without the terminal's requisites (for a gateway
+                        too old to carry them: it refuses such a receipt whole)
   --summary             translate only: print only the counts - no receipt content, safe to share
 ";
 
