@@ -237,6 +237,21 @@ pub struct OfflineCfg {
     #[serde(default = "default_true")]
     pub enforce_offline_month_168h: bool,
 
+    /// Move a register to OFFLINE by itself when the tax service cannot be reached
+    /// (`services::offline_sync::auto_entry`): before a request is served, a connection
+    /// to `[supervisor.dps].endpoint` is tried; if it cannot be opened
+    /// `auto_enter_probe_attempts` times in a row and the register may work offline, it
+    /// goes offline and the request is served offline. Default OFF: an outage then holds
+    /// the document that met it, as before.
+    #[serde(default)]
+    pub auto_enter_on_unreachable: bool,
+    /// How many failed connection attempts in a row make an outage (1..=10).
+    #[serde(default = "default_auto_enter_probe_attempts")]
+    pub auto_enter_probe_attempts: u32,
+    /// How long one connection attempt may take, milliseconds (100..=10000).
+    #[serde(default = "default_auto_enter_probe_timeout_ms")]
+    pub auto_enter_probe_timeout_ms: u64,
+
     /// **DEPRECATED (RULING 3.4).** The May spec's per-FN auto-close toggle is
     /// superseded: the shift-limit auto-Z is now UNCONDITIONAL. This key is
     /// PARSED-BUT-IGNORED for config back-compat; on boot a one-time deprecation
@@ -252,9 +267,20 @@ impl Default for OfflineCfg {
             enforce_shift_24h: true,
             enforce_offline_session_36h: true,
             enforce_offline_month_168h: true,
+            auto_enter_on_unreachable: false,
+            auto_enter_probe_attempts: default_auto_enter_probe_attempts(),
+            auto_enter_probe_timeout_ms: default_auto_enter_probe_timeout_ms(),
             shift_autoclose_enabled: None,
         }
     }
+}
+
+fn default_auto_enter_probe_attempts() -> u32 {
+    3
+}
+
+fn default_auto_enter_probe_timeout_ms() -> u64 {
+    1500
 }
 
 /// Shared serde default for the T3 enforcement bools (default ON, RULING 3.3).
@@ -263,6 +289,16 @@ fn default_true() -> bool {
 }
 
 impl OfflineCfg {
+    /// The automatic-entry probe settings, kept within sane bounds whatever the file
+    /// says: `(attempts, timeout of one attempt, pause between attempts)`.
+    pub fn auto_enter_probe(&self) -> (u32, std::time::Duration, std::time::Duration) {
+        (
+            self.auto_enter_probe_attempts.clamp(1, 10),
+            std::time::Duration::from_millis(self.auto_enter_probe_timeout_ms.clamp(100, 10_000)),
+            std::time::Duration::from_millis(300),
+        )
+    }
+
     /// The per-budget enforcement toggle set consumed by the write-path
     /// admission gate (`services::time_budget::EnforcementToggles`).
     pub fn enforcement_toggles(&self) -> crate::services::time_budget::EnforcementToggles {

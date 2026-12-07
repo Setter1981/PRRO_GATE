@@ -158,6 +158,11 @@ enabled = true
 [supervisor.dps]
 endpoint = "$DemoDps"
 request_timeout_seconds = 30
+
+[offline]
+# При обрыве связи с ДПС касса сама уходит в офлайн (если смена открыта и есть офлайн-коды)
+# и сама возвращается, когда связь появится.
+auto_enter_on_unreachable = true
 "@
         [System.IO.File]::WriteAllText($ConfigFile, ($toml -replace "`r`n", "`n"), $Utf8)
         $settings = [ordered]@{

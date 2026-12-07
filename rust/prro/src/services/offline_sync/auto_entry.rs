@@ -1,0 +1,231 @@
+//! Automatic entry into OFFLINE when the tax service cannot be reached.
+//!
+//! Until this module the only way into OFFLINE was the operator's `prro admin go-offline`.
+//! A document that met an outage on the wire had already been authorised as "call started":
+//! whether it reached the server could not be known, so the register was held (`STOP_MODE`)
+//! rather than risk issuing twice — correct for that document, but it meant an outage
+//! stopped the register instead of moving it offline.
+//!
+//! The entry is decided BEFORE a document exists. Ahead of acquiring anything for a request,
+//! while the register is `ONLINE`, the write path asks whether a connection to the server
+//! can be opened at all. If it cannot — after a few attempts, so a blip is not an outage —
+//! and the register is allowed to work offline, it is moved to `OFFLINE` by the same
+//! machinery the operator's command uses, and the request is then served as an ordinary
+//! offline one. Nothing was signed or sent for it, so nothing can be issued twice.
+//!
+//! What this is NOT:
+//!
+//! * not a health check of the tax service — a server that accepts connections but does not
+//!   process documents never triggers the entry (operator ruling: an answering-but-broken
+//!   server is not answered by going offline automatically);
+//! * not a guarantee for the instant after the check: a connection that dies between the
+//!   check and the send takes the existing path (the document is held);
+//! * not the way back — the return to `ONLINE` is `return_online_probe`, unchanged.
+//!
+//! The register must be allowed offline at the moment of entry: its shift is open, offline
+//! work is enabled for it, it has an unused offline code, and its monthly offline limit is
+//! not used up. Otherwise it stays `ONLINE` and the request is refused as "the tax service
+//! cannot be reached" — before anything is minted.
+
+use std::time::Duration;
+
+use async_trait::async_trait;
+use sqlx::SqlitePool;
+
+use crate::db::models::enums::{NodeMode, Severity, ShiftState};
+use crate::db::repositories::{audit_log, fiscal_number_config, node_state};
+use crate::services::time_budget::{self, Clock, EnforcementToggles};
+
+/// Can a connection to the tax service be opened?
+#[async_trait]
+pub trait DpsReachability: Send + Sync {
+    async fn reachable(&self, timeout: Duration) -> bool;
+}
+
+/// The production answer: a TCP connection to the endpoint's host and port.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TcpReachability {
+    host: String,
+    port: u16,
+}
+
+impl TcpReachability {
+    /// From the configured endpoint (`https://host:port`); `None` when it has no host.
+    pub fn for_endpoint(endpoint: &str) -> Option<Self> {
+        let uri: tonic::transport::Uri = endpoint.trim().parse().ok()?;
+        let host = uri
+            .host()?
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .to_string();
+        let port = uri.port_u16().unwrap_or(match uri.scheme_str() {
+            Some("http") => 80,
+            _ => 443,
+        });
+        Some(Self { host, port })
+    }
+
+    pub fn host(&self) -> &str {
+        &self.host
+    }
+
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+}
+
+#[async_trait]
+impl DpsReachability for TcpReachability {
+    async fn reachable(&self, timeout: Duration) -> bool {
+        crate::db::tx::assert_not_in_with_immediate("dps reachability probe");
+        matches!(
+            tokio::time::timeout(
+                timeout,
+                tokio::net::TcpStream::connect((self.host.as_str(), self.port)),
+            )
+            .await,
+            Ok(Ok(_))
+        )
+    }
+}
+
+/// The policy and its probe, as the write path carries them. Absent = the automatic entry
+/// is off and nothing here runs.
+#[derive(Clone, Copy)]
+pub struct AutoEntry<'a> {
+    pub probe: &'a dyn DpsReachability,
+    /// How many times in a row the connection must fail to be an outage (at least 1).
+    pub attempts: u32,
+    /// How long one attempt may take.
+    pub timeout: Duration,
+    /// The pause between attempts.
+    pub pause: Duration,
+}
+
+/// Why a register that could not reach the tax service was not moved offline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotEntered {
+    /// The shift is not open: a shift is not opened into an outage automatically.
+    ShiftNotOpened,
+    /// Offline work is not enabled for this register.
+    OfflineNotEnabled,
+    /// No unused offline code is left.
+    NoOfflineCodes,
+    /// The monthly offline limit is used up.
+    MonthLimitReached,
+}
+
+impl NotEntered {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            NotEntered::ShiftNotOpened => "SHIFT_NOT_OPENED",
+            NotEntered::OfflineNotEnabled => "OFFLINE_NOT_ENABLED",
+            NotEntered::NoOfflineCodes => "NO_OFFLINE_CODES",
+            NotEntered::MonthLimitReached => "MONTH_LIMIT_REACHED",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Outcome {
+    /// The register is not `ONLINE`, or the tax service can be reached: nothing to do.
+    NotNeeded,
+    /// The register was moved to `OFFLINE`; the request goes on as an offline one.
+    Entered { offline_session_id: String },
+    /// The tax service cannot be reached and the register may not work offline now.
+    NotEntered(NotEntered),
+}
+
+/// The reason recorded with an automatic entry (the operator's command records theirs).
+pub const AUTO_ENTRY_REASON: &str = "the tax service could not be reached";
+
+/// Check the connection for a register that is `ONLINE` and move it offline on an outage.
+///
+/// Runs under the caller's per-register lease and outside any write transaction: the probe
+/// is network I/O. The move itself is one short transaction (`admin::go_offline_as`).
+pub async fn ensure(
+    pool: &SqlitePool,
+    auto: &AutoEntry<'_>,
+    clock: &dyn Clock,
+    toggles: EnforcementToggles,
+    fiscal_number: &str,
+) -> anyhow::Result<Outcome> {
+    let Some(node) = node_state::get(pool, fiscal_number).await? else {
+        return Ok(Outcome::NotNeeded);
+    };
+    if node.mode != NodeMode::Online {
+        return Ok(Outcome::NotNeeded);
+    }
+
+    // A pause before every attempt but the first.
+    let mut pause = Duration::ZERO;
+    for _ in 0..auto.attempts.max(1) {
+        tokio::time::sleep(pause).await;
+        if auto.probe.reachable(auto.timeout).await {
+            return Ok(Outcome::NotNeeded);
+        }
+        pause = auto.pause;
+    }
+
+    // An outage. May this register work offline now?
+    let refusal = if node.shift_state != ShiftState::Opened {
+        Some(NotEntered::ShiftNotOpened)
+    } else if !fiscal_number_config::get(pool, fiscal_number)
+        .await?
+        .is_some_and(|register| register.offline_enabled)
+    {
+        Some(NotEntered::OfflineNotEnabled)
+    } else if unused_offline_codes(pool, fiscal_number).await? == 0 {
+        Some(NotEntered::NoOfflineCodes)
+    } else if toggles.month_168h
+        && time_budget::compute_budgets_for_fn(pool, clock, fiscal_number)
+            .await?
+            .month_seconds
+            .is_some_and(|used| used >= time_budget::OFFLINE_MONTH_MAX_SECONDS)
+    {
+        Some(NotEntered::MonthLimitReached)
+    } else {
+        None
+    };
+    if let Some(why) = refusal {
+        let payload = serde_json::json!({
+            "fiscal_number": fiscal_number,
+            "why": why.as_str(),
+            "probe_attempts": auto.attempts.max(1),
+        })
+        .to_string();
+        audit_log::append(
+            pool,
+            "fn",
+            fiscal_number,
+            "AUTO_GO_OFFLINE_NOT_ENTERED",
+            Severity::Warning,
+            None,
+            Some(&payload),
+        )
+        .await?;
+        return Ok(Outcome::NotEntered(why));
+    }
+
+    match crate::admin::go_offline_as(pool, fiscal_number, AUTO_ENTRY_REASON, "AUTO_GO_OFFLINE")
+        .await
+    {
+        Ok(entered) => Ok(Outcome::Entered {
+            offline_session_id: entered.offline_session_id,
+        }),
+        // The mode changed under us (it is no longer ONLINE): whoever changed it decided.
+        Err(crate::admin::AdminError::NotInExpectedMode { .. }) => Ok(Outcome::NotNeeded),
+        Err(e) => Err(anyhow::anyhow!(
+            "automatic go-offline for {fiscal_number}: {e}"
+        )),
+    }
+}
+
+async fn unused_offline_codes(pool: &SqlitePool, fiscal_number: &str) -> sqlx::Result<i64> {
+    sqlx::query_scalar(
+        "SELECT COUNT(*) FROM offline_codes WHERE fiscal_number = ? AND consumed_at IS NULL",
+    )
+    .bind(fiscal_number)
+    .fetch_one(pool)
+    .await
+}

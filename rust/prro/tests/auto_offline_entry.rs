@@ -1,0 +1,890 @@
+//! Automatic entry into OFFLINE when the tax service cannot be reached
+//! (`services::offline_sync::auto_entry`, wired at the head of the write path's pre-mint lane).
+//!
+//! Before a request of a register that is ONLINE is served, a connection to the tax service
+//! is tried. If it cannot be opened — every one of the configured attempts — and the register
+//! may work offline, it is moved OFFLINE by the operator command's own machinery and the
+//! request is served as an offline one; nothing was signed or sent for it, so nothing can be
+//! issued twice. If the register may not work offline now, the request is refused before
+//! anything is minted and can be retried. Off unless the production binding turns it on.
+//!
+//! These run the REAL write path (`InlineWritePath`) over a stub tax service and a stub
+//! connection probe.
+
+#![allow(dead_code)]
+
+mod common;
+
+use std::path::Path;
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use sha2::{Digest, Sha256};
+
+use prro::app::App;
+use prro::config::AppConfig;
+use prro::crypto::session::SigningSession;
+use prro::db::models::enums::{DocState, FiscalMode, NodeMode, Protocol, ShiftState};
+use prro::db::models::ids::RequestId;
+use prro::db::repositories::ingress_inbox::{
+    self as inbox, InboxInsertOutcome, InboxRow, NewInboxEntry,
+};
+use prro::db::repositories::{fiscal_number_config as fn_cfg, operators as ops_repo};
+use prro::runtime::bindings::{BindingsRegistry, KeyLoadFailure, OperatorKeyLoader};
+use prro::runtime::coding::Coding;
+use prro::runtime::ingress::inline_binding::InlineWritePath;
+use prro::runtime::ingress::seam::{FiscalError, FiscalOutcome, WritePathEntry};
+use prro::services::offline_sync::auto_entry::{DpsReachability, TcpReachability};
+use prro::services::time_budget::FixedClock;
+use prro::services::write_path::stage_sign::SigningContext;
+use prro::transports::dps::channel::DpsChannel;
+use prro::transports::dps::dto::CheckAck;
+use sqlx::SqlitePool;
+
+use common::{ack, det_signing_ctx_for, StubDpsChannel};
+
+const FN: &str = "4000000023";
+const CASHIER: &str = "test-cashier";
+const DRIVER: &str = "drv-test";
+const SHIFT_OPEN_PAYLOAD: &str = r#"{"opening_sum_kop":0}"#;
+const SELL_PAYLOAD: &str = r#"{"items":[{"code":"item-1","name":"Test item","price_kop":15000,"quantity_thousandths":1000,"sum_kop":15000}],"payments":[{"name":"Cash","sum_kop":15000,"type_code":"0"}]}"#;
+const TOTAL_KOP: i64 = 15000;
+const FIXTURE_CERT_DER: &[u8] = include_bytes!("fixtures/SELF_SIGNED_ENC_6929.cer");
+
+// The shift-open anchor: SHIFT_OPEN carries this business_ts. All clocks below
+// are placed relative to it so the 24h shift budget is deterministic.
+const OPEN_TS: &str = "2026-07-07T12:00:00Z";
+// A clock 30min after open — every budget is comfortably UNDER its limit.
+const CLOCK_FRESH: &str = "2026-07-07T12:30:00Z";
+
+fn cfg_toml(db_path: &str) -> String {
+    format!(
+        r#"
+app_name = "prro"
+version  = "0.1.0"
+
+[database]
+db_path = "{db_path}"
+secure_db_path = "{db_path}_secure"
+
+[admin_ui]
+enabled = false
+listen  = "127.0.0.1:8445"
+"#
+    )
+}
+
+async fn boot_app() -> App {
+    boot_app_with("").await
+}
+
+/// Boot with extra config sections appended.
+async fn boot_app_with(extra: &str) -> App {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("auto_entry.db");
+    std::mem::forget(dir);
+    let toml_text =
+        cfg_toml(&db_path.display().to_string().replace('\\', "/")) + "\n" + extra + "\n";
+    let cfg = AppConfig::from_toml(&toml_text).unwrap();
+    App::boot(cfg).await.unwrap()
+}
+
+struct FixtureLoader;
+#[async_trait]
+impl OperatorKeyLoader for FixtureLoader {
+    async fn load(
+        &self,
+        operator_id: &str,
+        _key_path: &Path,
+        _password: &[u8],
+    ) -> Result<SigningContext, KeyLoadFailure> {
+        let mut ctx = det_signing_ctx_for(operator_id);
+        ctx.session = SigningSession::new_for_test(
+            operator_id.to_string(),
+            [7u8; 32],
+            FIXTURE_CERT_DER.to_vec(),
+        );
+        Ok(ctx)
+    }
+}
+
+fn fn_config() -> fn_cfg::NewFnConfig {
+    fn_cfg::NewFnConfig {
+        fiscal_number: FN.into(),
+        tax_number: "12345678".into(),
+        vat_payer_inn: None,
+        fiscal_mode: FiscalMode::Test,
+        org_name: None,
+        point_name: None,
+        org_address: None,
+        tsp_enabled: false,
+        offline_enabled: true,
+        national_check_enabled: false,
+        min_offline_codes: 0,
+        max_offline_codes: 0,
+    }
+}
+
+async fn build_registry(app: &App, dps: Arc<dyn DpsChannel>) -> BindingsRegistry {
+    fn_cfg::insert(app.db(), &fn_config())
+        .await
+        .expect("seed FN config");
+    ops_repo::insert(
+        app.db_secure(),
+        &ops_repo::NewOperator {
+            operator_id: CASHIER.into(),
+            fiscal_number: FN.into(),
+            name: "Cashier".into(),
+            key_path: "/tmp/k1.dat".into(),
+            key_pass_enc: Coding::encode(b"secret1").expect("encode test password"),
+        },
+    )
+    .await
+    .expect("seed operator");
+    BindingsRegistry::build_from_db(app.db_secure(), app.db(), dps, &FixtureLoader)
+        .await
+        .expect("build_from_db")
+}
+
+async fn seed_boot_baseline(pool: &SqlitePool) {
+    sqlx::query(
+        "INSERT INTO node_state \
+         (fiscal_number, mode, shift_state, current_shift_id, next_lnd, \
+          backend_profile_id, transport_profile_id) \
+         VALUES (?, ?, ?, NULL, 1, 'b', 't')",
+    )
+    .bind(FN)
+    .bind(NodeMode::Online.as_str())
+    .bind(ShiftState::Closed.as_str())
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+fn kvt1(sfn: &str) -> CheckAck {
+    CheckAck {
+        id: sfn.into(),
+        id_sign: vec![],
+        data_sign: vec![0xDE; 64],
+    }
+}
+
+fn shift_open_only_dps() -> Arc<dyn DpsChannel> {
+    Arc::new(
+        StubDpsChannel::with_queue(vec![Ok(ack("DPS-SFN-OPEN"))])
+            .with_last_chk_queue(vec![Ok(kvt1("DPS-SFN-OPEN"))]),
+    )
+}
+
+fn entry(op: &str, payload: &str, idem: &str, total: Option<i64>) -> NewInboxEntry {
+    let request_id: [u8; 16] = *RequestId::new().as_bytes();
+    let payload_sha256_canonical: [u8; 32] = Sha256::digest(payload.as_bytes()).into();
+    NewInboxEntry {
+        request_id,
+        fiscal_number: FN.into(),
+        protocol: Protocol::Rest,
+        operation_type: op.into(),
+        idempotency_key: idem.into(),
+        payload_json: payload.into(),
+        payload_sha256_canonical,
+        correlation_id: None,
+        signed_by_cashier_id: Some(CASHIER.into()),
+        driver_id: Some(DRIVER.into()),
+        business_ts: Some(OPEN_TS.into()),
+        total_sum_kop: total,
+    }
+}
+
+async fn drive(
+    wp: &dyn WritePathEntry,
+    pool: &SqlitePool,
+    e: NewInboxEntry,
+) -> Result<FiscalOutcome, FiscalError> {
+    let row: InboxRow = match inbox::insert(pool, &e).await.unwrap() {
+        InboxInsertOutcome::Created(row) => row,
+        other => panic!("expected a fresh Created inbox row, got {other:?}"),
+    };
+    wp.fiscalize(&row).await
+}
+
+async fn free_codes(pool: &SqlitePool) -> i64 {
+    sqlx::query_scalar(
+        "SELECT COUNT(*) FROM offline_codes \
+         WHERE fiscal_number = ? AND consumed_at IS NULL AND dps_code IS NOT NULL",
+    )
+    .bind(FN)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+async fn doc_count_by_type(pool: &SqlitePool, doc_type: &str) -> i64 {
+    sqlx::query_scalar(
+        "SELECT COUNT(*) FROM fiscal_documents WHERE fiscal_number = ? AND doc_type = ?",
+    )
+    .bind(FN)
+    .bind(doc_type)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+async fn doc_count_by_request_id(pool: &SqlitePool, request_id: &[u8; 16]) -> i64 {
+    sqlx::query_scalar("SELECT COUNT(*) FROM fiscal_documents WHERE request_id = ?")
+        .bind(&request_id[..])
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+/// Force the FN's current OPEN offline session `opened_at` to `ts` — the durable
+/// anchor for the 36h session budget (go_offline stamps real Utc::now, so tests
+/// override it to place the session at a controlled age vs the FixedClock).
+async fn set_session_opened_at(pool: &SqlitePool, ts: &str) {
+    let n = sqlx::query(
+        "UPDATE offline_sessions SET opened_at = ? WHERE fiscal_number = ? AND state = 'OPEN'",
+    )
+    .bind(ts)
+    .bind(FN)
+    .execute(pool)
+    .await
+    .unwrap()
+    .rows_affected();
+    assert_eq!(n, 1, "expected exactly one OPEN session to re-anchor");
+}
+
+/// Re-anchor the FN's SHIFT_OPEN doc `business_ts` — the durable anchor for the
+/// 24h shift budget. Used to keep the shift budget FRESH while isolating the
+/// offline-session / month axes (the shift budget is the widest wedge and is
+/// checked first, so a stale shift would mask the axis under test).
+async fn set_shift_open_business_ts(pool: &SqlitePool, ts: &str) {
+    let n = sqlx::query(
+        "UPDATE fiscal_documents SET business_ts = ? \
+         WHERE fiscal_number = ? AND doc_type = 'SHIFT_OPEN'",
+    )
+    .bind(ts)
+    .bind(FN)
+    .execute(pool)
+    .await
+    .unwrap()
+    .rows_affected();
+    assert_eq!(n, 1, "expected exactly one SHIFT_OPEN doc to re-anchor");
+}
+
+async fn seed_codes(pool: &SqlitePool, n: usize) {
+    let codes: Vec<String> = (0..n).map(|i| format!("AE-CODE-{i}")).collect();
+    prro::admin::seed_dps_offline_codes(pool, FN, &codes)
+        .await
+        .expect("seed codes");
+}
+
+/// Boot → online SHIFT_OPEN (business_ts = OPEN_TS) with the given clock → the
+/// wired write path (injected clock). Leaves the node ONLINE; callers GO_OFFLINE
+/// + seed as needed.
+// ── the stub connection probe ──────────────────────────────────────────────
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
+use std::time::Duration;
+
+/// Answers from a script; once the script is used up, `then`.
+struct Probe {
+    script: Mutex<VecDeque<bool>>,
+    then: Mutex<bool>,
+    calls: AtomicUsize,
+}
+
+impl Probe {
+    fn always(answer: bool) -> Arc<Self> {
+        Arc::new(Self {
+            script: Mutex::new(VecDeque::new()),
+            then: Mutex::new(answer),
+            calls: AtomicUsize::new(0),
+        })
+    }
+    fn set(&self, answer: bool) {
+        *self.then.lock().unwrap() = answer;
+    }
+    fn script(&self, answers: &[bool]) {
+        *self.script.lock().unwrap() = answers.iter().copied().collect();
+    }
+    fn calls(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+}
+
+#[async_trait]
+impl DpsReachability for Probe {
+    async fn reachable(&self, _timeout: Duration) -> bool {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        match self.script.lock().unwrap().pop_front() {
+            Some(answer) => answer,
+            None => *self.then.lock().unwrap(),
+        }
+    }
+}
+
+/// Three attempts make an outage in these tests (the config default).
+const ATTEMPTS: usize = 3;
+
+/// A stub tax service that acknowledges `acks` documents (the SHIFT_OPEN first).
+fn dps(acks: &[&str]) -> Arc<StubDpsChannel> {
+    Arc::new(
+        StubDpsChannel::with_queue(acks.iter().map(|sfn| Ok(ack(sfn))).collect())
+            .with_last_chk_queue(acks.iter().map(|sfn| Ok(kvt1(sfn))).collect()),
+    )
+}
+
+struct Rig {
+    app: App,
+    wp: Arc<dyn WritePathEntry>,
+    probe: Arc<Probe>,
+    dps: Arc<StubDpsChannel>,
+}
+
+/// Boot a register with the automatic entry on (the stub probe answers "reachable").
+async fn rig(acks: &[&str]) -> Rig {
+    let app = boot_app().await;
+    let dps = dps(acks);
+    let registry = build_registry(&app, dps.clone()).await;
+    seed_boot_baseline(app.db()).await;
+    let probe = Probe::always(true);
+    let wp: Arc<dyn WritePathEntry> = Arc::new(
+        InlineWritePath::new_with_clock(
+            app.clone(),
+            Arc::new(registry),
+            Arc::new(FixedClock::from_rfc3339(CLOCK_FRESH)),
+        )
+        .with_reachability(probe.clone()),
+    );
+    Rig {
+        app,
+        wp,
+        probe,
+        dps,
+    }
+}
+
+/// The same with the shift opened online.
+async fn rig_with_open_shift(acks_after_open: &[&str]) -> Rig {
+    let mut acks = vec!["DPS-SFN-OPEN"];
+    acks.extend_from_slice(acks_after_open);
+    let rig = rig(&acks).await;
+    let open = drive(
+        &*rig.wp,
+        rig.app.db(),
+        entry("SHIFT_OPEN", SHIFT_OPEN_PAYLOAD, "idem-ae-OPEN", None),
+    )
+    .await
+    .expect("online SHIFT_OPEN must ACK");
+    assert_eq!(open.document_state, DocState::Ack);
+    rig
+}
+
+fn sell(idem: &str) -> NewInboxEntry {
+    entry("SELL", SELL_PAYLOAD, idem, Some(TOTAL_KOP))
+}
+
+async fn mode(pool: &SqlitePool) -> String {
+    sqlx::query_scalar("SELECT mode FROM node_state WHERE fiscal_number = ?")
+        .bind(FN)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+async fn open_sessions(pool: &SqlitePool) -> i64 {
+    sqlx::query_scalar(
+        "SELECT COUNT(*) FROM offline_sessions WHERE fiscal_number = ? AND state = 'OPEN'",
+    )
+    .bind(FN)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+async fn audit(pool: &SqlitePool, event_type: &str) -> Vec<(String, String)> {
+    sqlx::query_as(
+        "SELECT severity, COALESCE(event_payload_json, '') FROM audit_log \
+         WHERE event_type = ? ORDER BY rowid",
+    )
+    .bind(event_type)
+    .fetch_all(pool)
+    .await
+    .unwrap()
+}
+
+async fn inbox_state(pool: &SqlitePool, request_id: &[u8; 16]) -> String {
+    sqlx::query_scalar("SELECT status FROM ingress_inbox WHERE request_id = ?")
+        .bind(&request_id[..])
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+/// Insert the inbox row and return it, so a test can drive the SAME request twice.
+async fn inbox_row(pool: &SqlitePool, e: NewInboxEntry) -> InboxRow {
+    match inbox::insert(pool, &e).await.unwrap() {
+        InboxInsertOutcome::Created(row) => row,
+        other => panic!("expected a fresh Created inbox row, got {other:?}"),
+    }
+}
+
+fn refused_code(result: Result<FiscalOutcome, FiscalError>) -> &'static str {
+    match result {
+        Err(FiscalError::OfflineRefused { code, .. }) => code,
+        other => panic!("expected a retryable refusal, got {other:?}"),
+    }
+}
+
+// ── an outage ──────────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn an_outage_moves_the_register_offline_and_the_sale_is_issued_offline() {
+    let rig = rig_with_open_shift(&[]).await;
+    seed_codes(rig.app.db(), 5).await;
+    let sent_before = rig.dps.call_count();
+    let probes_before = rig.probe.calls();
+    rig.probe.set(false);
+
+    let outcome = drive(&*rig.wp, rig.app.db(), sell("idem-ae-1"))
+        .await
+        .expect("the sale is served offline");
+
+    assert_eq!(outcome.document_state, DocState::OfflineLocalAck);
+    assert_eq!(mode(rig.app.db()).await, "OFFLINE");
+    assert_eq!(open_sessions(rig.app.db()).await, 1);
+    // Every attempt was made before the outage was believed …
+    assert_eq!(rig.probe.calls() - probes_before, ATTEMPTS);
+    // … and nothing went to the tax service for this sale.
+    assert_eq!(rig.dps.call_count(), sent_before);
+    // Recorded as automatic — not as the operator's command.
+    let entered = audit(rig.app.db(), "AUTO_GO_OFFLINE").await;
+    assert_eq!(entered.len(), 1, "{entered:?}");
+    assert_eq!(entered[0].0, "CRITICAL");
+    assert!(
+        entered[0].1.contains("could not be reached"),
+        "{}",
+        entered[0].1
+    );
+    assert!(audit(rig.app.db(), "ADMIN_GO_OFFLINE").await.is_empty());
+    // The session's opening document and the sale, both issued offline.
+    assert_eq!(
+        doc_count_by_type(rig.app.db(), "OFFLINE_SESSION_BEGIN").await,
+        1
+    );
+    assert_eq!(doc_count_by_type(rig.app.db(), "SELL").await, 1);
+}
+
+#[tokio::test]
+async fn once_offline_the_next_sale_is_not_probed() {
+    let rig = rig_with_open_shift(&[]).await;
+    seed_codes(rig.app.db(), 5).await;
+    rig.probe.set(false);
+    drive(&*rig.wp, rig.app.db(), sell("idem-ae-2a"))
+        .await
+        .expect("first");
+    let probes = rig.probe.calls();
+
+    let second = drive(&*rig.wp, rig.app.db(), sell("idem-ae-2b"))
+        .await
+        .expect("second");
+
+    assert_eq!(second.document_state, DocState::OfflineLocalAck);
+    assert_eq!(
+        rig.probe.calls(),
+        probes,
+        "an OFFLINE register is not probed"
+    );
+    assert_eq!(audit(rig.app.db(), "AUTO_GO_OFFLINE").await.len(), 1);
+    assert_eq!(open_sessions(rig.app.db()).await, 1);
+}
+
+#[tokio::test]
+async fn a_register_the_operator_took_offline_is_not_probed_either() {
+    let rig = rig_with_open_shift(&[]).await;
+    seed_codes(rig.app.db(), 5).await;
+    prro::admin::go_offline(rig.app.db(), FN, "net drop")
+        .await
+        .expect("the operator's command");
+    let probes = rig.probe.calls();
+    rig.probe.set(false);
+
+    let outcome = drive(&*rig.wp, rig.app.db(), sell("idem-ae-3"))
+        .await
+        .expect("sale");
+
+    assert_eq!(outcome.document_state, DocState::OfflineLocalAck);
+    assert_eq!(rig.probe.calls(), probes);
+    assert!(audit(rig.app.db(), "AUTO_GO_OFFLINE").await.is_empty());
+}
+
+// ── not an outage ──────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn a_reachable_service_costs_one_probe_and_the_sale_goes_online() {
+    let rig = rig_with_open_shift(&["DPS-SFN-SELL"]).await;
+    seed_codes(rig.app.db(), 5).await;
+    let probes = rig.probe.calls();
+
+    let outcome = drive(&*rig.wp, rig.app.db(), sell("idem-ae-4"))
+        .await
+        .expect("sale");
+
+    assert_eq!(outcome.document_state, DocState::Ack);
+    assert_eq!(rig.probe.calls() - probes, 1);
+    assert_eq!(mode(rig.app.db()).await, "ONLINE");
+    assert_eq!(open_sessions(rig.app.db()).await, 0);
+    assert_eq!(
+        free_codes(rig.app.db()).await,
+        5,
+        "no offline code was spent"
+    );
+}
+
+#[tokio::test]
+async fn a_blip_is_not_an_outage() {
+    // The connection fails, then fails again, then opens: the last attempt decides.
+    let rig = rig_with_open_shift(&["DPS-SFN-SELL"]).await;
+    seed_codes(rig.app.db(), 5).await;
+    let probes = rig.probe.calls();
+    rig.probe.script(&[false, false, true]);
+
+    let outcome = drive(&*rig.wp, rig.app.db(), sell("idem-ae-5"))
+        .await
+        .expect("sale");
+
+    assert_eq!(outcome.document_state, DocState::Ack);
+    assert_eq!(rig.probe.calls() - probes, 3);
+    assert_eq!(mode(rig.app.db()).await, "ONLINE");
+    assert!(audit(rig.app.db(), "AUTO_GO_OFFLINE").await.is_empty());
+}
+
+#[tokio::test]
+async fn the_first_successful_attempt_ends_the_probing() {
+    let rig = rig_with_open_shift(&["DPS-SFN-SELL"]).await;
+    seed_codes(rig.app.db(), 5).await;
+    let probes = rig.probe.calls();
+    rig.probe.script(&[false, true]);
+
+    drive(&*rig.wp, rig.app.db(), sell("idem-ae-6"))
+        .await
+        .expect("sale");
+
+    assert_eq!(rig.probe.calls() - probes, 2);
+    assert_eq!(mode(rig.app.db()).await, "ONLINE");
+}
+
+// ── an outage the register may not go offline into ─────────────────────────
+
+/// Drive a sale into an outage and expect the retryable refusal that mints nothing.
+async fn refused_sale(rig: &Rig, idem: &str, why: &str) {
+    let docs_before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM fiscal_documents")
+        .fetch_one(rig.app.db())
+        .await
+        .unwrap();
+    let codes_before = free_codes(rig.app.db()).await;
+    rig.probe.set(false);
+    let row = inbox_row(rig.app.db(), sell(idem)).await;
+
+    assert_eq!(
+        refused_code(rig.wp.fiscalize(&row).await),
+        "DPS_UNREACHABLE"
+    );
+
+    assert_eq!(
+        mode(rig.app.db()).await,
+        "ONLINE",
+        "the register stays ONLINE"
+    );
+    assert_eq!(open_sessions(rig.app.db()).await, 0);
+    let docs_after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM fiscal_documents")
+        .fetch_one(rig.app.db())
+        .await
+        .unwrap();
+    assert_eq!(docs_after, docs_before, "nothing is minted");
+    assert_eq!(free_codes(rig.app.db()).await, codes_before);
+    // The request is not burnt: its inbox row is still NEW.
+    assert_eq!(inbox_state(rig.app.db(), &row.request_id).await, "NEW");
+    let noted = audit(rig.app.db(), "AUTO_GO_OFFLINE_NOT_ENTERED").await;
+    assert_eq!(noted.len(), 1, "{noted:?}");
+    assert_eq!(noted[0].0, "WARNING");
+    assert!(noted[0].1.contains(why), "{}", noted[0].1);
+    assert!(audit(rig.app.db(), "AUTO_GO_OFFLINE").await.is_empty());
+}
+
+#[tokio::test]
+async fn without_an_offline_code_the_sale_is_refused_and_nothing_is_minted() {
+    let rig = rig_with_open_shift(&[]).await;
+    refused_sale(&rig, "idem-ae-7", "NO_OFFLINE_CODES").await;
+}
+
+#[tokio::test]
+async fn a_register_not_enabled_for_offline_work_is_not_moved_offline() {
+    let rig = rig_with_open_shift(&[]).await;
+    seed_codes(rig.app.db(), 5).await;
+    sqlx::query("UPDATE fiscal_number_config SET offline_enabled = 0 WHERE fiscal_number = ?")
+        .bind(FN)
+        .execute(rig.app.db())
+        .await
+        .unwrap();
+    refused_sale(&rig, "idem-ae-8", "OFFLINE_NOT_ENABLED").await;
+}
+
+#[tokio::test]
+async fn a_used_up_monthly_limit_keeps_the_register_online() {
+    let rig = rig_with_open_shift(&[]).await;
+    seed_codes(rig.app.db(), 5).await;
+    // 168 hours of offline work earlier this month (the clock is 2026-07-07T12:30Z).
+    sqlx::query(
+        "INSERT INTO offline_sessions (offline_session_id, fiscal_number, state, opened_at, closed_at) \
+         VALUES (randomblob(16), ?, 'CLOSED', '2026-07-01T00:00:00Z', '2026-07-08T00:00:00Z')",
+    )
+    .bind(FN)
+    .execute(rig.app.db())
+    .await
+    .unwrap();
+    refused_sale(&rig, "idem-ae-9", "MONTH_LIMIT_REACHED").await;
+}
+
+#[tokio::test]
+async fn a_shift_is_not_opened_into_an_outage() {
+    let rig = rig(&[]).await;
+    seed_codes(rig.app.db(), 5).await;
+    rig.probe.set(false);
+    let row = inbox_row(
+        rig.app.db(),
+        entry("SHIFT_OPEN", SHIFT_OPEN_PAYLOAD, "idem-ae-10", None),
+    )
+    .await;
+
+    assert_eq!(
+        refused_code(rig.wp.fiscalize(&row).await),
+        "DPS_UNREACHABLE"
+    );
+
+    assert_eq!(mode(rig.app.db()).await, "ONLINE");
+    assert_eq!(doc_count_by_type(rig.app.db(), "SHIFT_OPEN").await, 0);
+    let noted = audit(rig.app.db(), "AUTO_GO_OFFLINE_NOT_ENTERED").await;
+    assert!(noted[0].1.contains("SHIFT_NOT_OPENED"), "{}", noted[0].1);
+}
+
+#[tokio::test]
+async fn a_refused_request_is_served_when_the_service_answers_again() {
+    let rig = rig_with_open_shift(&["DPS-SFN-SELL"]).await;
+    // No offline code: the outage cannot be answered by going offline.
+    rig.probe.set(false);
+    let row = inbox_row(rig.app.db(), sell("idem-ae-11")).await;
+    assert_eq!(
+        refused_code(rig.wp.fiscalize(&row).await),
+        "DPS_UNREACHABLE"
+    );
+
+    rig.probe.set(true);
+    let outcome = rig
+        .wp
+        .fiscalize(&row)
+        .await
+        .expect("the SAME request, retried");
+
+    assert_eq!(outcome.document_state, DocState::Ack);
+    assert_eq!(
+        doc_count_by_request_id(rig.app.db(), &row.request_id).await,
+        1
+    );
+    assert_eq!(mode(rig.app.db()).await, "ONLINE");
+}
+
+// ── off unless turned on ───────────────────────────────────────────────────
+
+/// A local port nothing listens on.
+async fn closed_port() -> std::net::SocketAddr {
+    tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap()
+        .local_addr()
+        .unwrap()
+}
+
+/// The binding exactly as production builds it (no injected probe), over a config whose
+/// endpoint is unreachable.
+async fn production_rig(offline_section: &str, acks: &[&str]) -> (App, Arc<dyn WritePathEntry>) {
+    let dead = closed_port().await;
+    let app = boot_app_with(&format!(
+        "[supervisor]\nenabled = false\n[supervisor.dps]\nendpoint = \"http://{dead}\"\n\n[offline]\n{offline_section}"
+    ))
+    .await;
+    let registry = build_registry(&app, dps(acks)).await;
+    seed_boot_baseline(app.db()).await;
+    let wp: Arc<dyn WritePathEntry> = Arc::new(InlineWritePath::new_with_clock(
+        app.clone(),
+        Arc::new(registry),
+        Arc::new(FixedClock::from_rfc3339(CLOCK_FRESH)),
+    ));
+    (app, wp)
+}
+
+#[tokio::test]
+async fn off_by_default_an_unreachable_endpoint_changes_nothing_before_the_wire() {
+    // The config names an endpoint nothing listens on, but does not turn the entry on:
+    // no probe, the register stays ONLINE and the documents go to the (stub) wire as before.
+    let (app, wp) = production_rig("", &["DPS-SFN-OPEN", "DPS-SFN-SELL"]).await;
+    assert!(
+        !app.config().offline.auto_enter_on_unreachable,
+        "off by default"
+    );
+    drive(
+        &*wp,
+        app.db(),
+        entry("SHIFT_OPEN", SHIFT_OPEN_PAYLOAD, "idem-ae-12o", None),
+    )
+    .await
+    .expect("open");
+    seed_codes(app.db(), 5).await;
+
+    let outcome = drive(&*wp, app.db(), sell("idem-ae-12"))
+        .await
+        .expect("sale");
+
+    assert_eq!(outcome.document_state, DocState::Ack);
+    assert_eq!(mode(app.db()).await, "ONLINE");
+    assert!(audit(app.db(), "AUTO_GO_OFFLINE").await.is_empty());
+}
+
+#[tokio::test]
+async fn turned_on_in_config_the_production_binding_probes_the_configured_endpoint() {
+    // The same unreachable endpoint with the entry turned on: the REAL probe (a TCP
+    // connection to the configured endpoint) finds the outage. No shift is open, so the
+    // register may not go offline — the refusal and its note are what shows the probe ran.
+    let (app, wp) = production_rig(
+        "auto_enter_on_unreachable = true\nauto_enter_probe_attempts = 2\nauto_enter_probe_timeout_ms = 500",
+        &[],
+    )
+    .await;
+    seed_codes(app.db(), 5).await;
+    let open = inbox_row(
+        app.db(),
+        entry("SHIFT_OPEN", SHIFT_OPEN_PAYLOAD, "idem-ae-13o", None),
+    )
+    .await;
+    assert_eq!(refused_code(wp.fiscalize(&open).await), "DPS_UNREACHABLE");
+    assert_eq!(mode(app.db()).await, "ONLINE");
+    let noted = audit(app.db(), "AUTO_GO_OFFLINE_NOT_ENTERED").await;
+    assert_eq!(noted.len(), 1);
+    assert!(noted[0].1.contains("SHIFT_NOT_OPENED"), "{}", noted[0].1);
+    assert!(
+        noted[0].1.contains("\"probe_attempts\":2"),
+        "{}",
+        noted[0].1
+    );
+}
+
+#[tokio::test]
+async fn with_the_real_probe_the_register_goes_offline_when_the_endpoint_stops_listening() {
+    // The configured endpoint is a local port this test listens on — reachable while the
+    // shift is opened, then closed: the production-built probe (TCP to that endpoint) sees
+    // the outage and the sale is issued offline. The documents themselves go to the stub.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = listener.local_addr().unwrap();
+    let app = boot_app_with(&format!(
+        "[supervisor]\nenabled = false\n[supervisor.dps]\nendpoint = \"http://{endpoint}\"\n\n\
+         [offline]\nauto_enter_on_unreachable = true\nauto_enter_probe_attempts = 2\nauto_enter_probe_timeout_ms = 500"
+    ))
+    .await;
+    let registry = build_registry(&app, dps(&["DPS-SFN-OPEN"])).await;
+    seed_boot_baseline(app.db()).await;
+    let wp: Arc<dyn WritePathEntry> = Arc::new(InlineWritePath::new_with_clock(
+        app.clone(),
+        Arc::new(registry),
+        Arc::new(FixedClock::from_rfc3339(CLOCK_FRESH)),
+    ));
+    let open = drive(
+        &*wp,
+        app.db(),
+        entry("SHIFT_OPEN", SHIFT_OPEN_PAYLOAD, "idem-ae-14o", None),
+    )
+    .await
+    .expect("the endpoint listens: the shift opens online");
+    assert_eq!(open.document_state, DocState::Ack);
+    assert_eq!(mode(app.db()).await, "ONLINE");
+    seed_codes(app.db(), 5).await;
+
+    drop(listener);
+    let outcome = drive(&*wp, app.db(), sell("idem-ae-14"))
+        .await
+        .expect("served offline");
+
+    assert_eq!(outcome.document_state, DocState::OfflineLocalAck);
+    assert_eq!(mode(app.db()).await, "OFFLINE");
+    assert_eq!(audit(app.db(), "AUTO_GO_OFFLINE").await.len(), 1);
+}
+
+#[test]
+fn the_probe_settings_are_kept_within_bounds() {
+    let parse = |offline: &str| {
+        AppConfig::from_toml(&format!(
+            "{}\n[offline]\n{offline}\n",
+            cfg_toml("/tmp/x.db")
+        ))
+        .expect("config")
+        .offline
+    };
+    let defaults = parse("");
+    assert!(!defaults.auto_enter_on_unreachable);
+    assert_eq!(
+        defaults.auto_enter_probe(),
+        (3, Duration::from_millis(1500), Duration::from_millis(300))
+    );
+    let on = parse("auto_enter_on_unreachable = true\nauto_enter_probe_attempts = 5\nauto_enter_probe_timeout_ms = 800");
+    assert!(on.auto_enter_on_unreachable);
+    assert_eq!(on.auto_enter_probe().0, 5);
+    assert_eq!(on.auto_enter_probe().1, Duration::from_millis(800));
+    let low = parse("auto_enter_probe_attempts = 0\nauto_enter_probe_timeout_ms = 1");
+    assert_eq!(low.auto_enter_probe().0, 1);
+    assert_eq!(low.auto_enter_probe().1, Duration::from_millis(100));
+    let high = parse("auto_enter_probe_attempts = 99\nauto_enter_probe_timeout_ms = 999999");
+    assert_eq!(high.auto_enter_probe().0, 10);
+    assert_eq!(high.auto_enter_probe().1, Duration::from_millis(10_000));
+}
+
+// ── the real probe ─────────────────────────────────────────────────────────
+
+#[test]
+fn the_probe_address_is_the_endpoints_host_and_port() {
+    let at = |endpoint: &str| {
+        TcpReachability::for_endpoint(endpoint).map(|p| (p.host().to_string(), p.port()))
+    };
+    assert_eq!(
+        at("https://cabinet.tax.gov.ua:9443"),
+        Some(("cabinet.tax.gov.ua".into(), 9443))
+    );
+    assert_eq!(
+        at("  https://dps.example:8609/  "),
+        Some(("dps.example".into(), 8609))
+    );
+    // The scheme's own port when none is written.
+    assert_eq!(at("https://dps.example"), Some(("dps.example".into(), 443)));
+    assert_eq!(at("http://dps.example"), Some(("dps.example".into(), 80)));
+    assert_eq!(at("http://[::1]:50051"), Some(("::1".into(), 50051)));
+    assert_eq!(at("not an address"), None);
+    assert_eq!(at(""), None);
+}
+
+#[tokio::test]
+async fn the_real_probe_tells_a_listening_port_from_a_closed_one() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let open = listener.local_addr().unwrap();
+    let closed = {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        l.local_addr().unwrap()
+    };
+    let probe = |addr: std::net::SocketAddr| {
+        TcpReachability::for_endpoint(&format!("http://{addr}")).expect("address")
+    };
+
+    assert!(probe(open).reachable(Duration::from_secs(2)).await);
+    assert!(!probe(closed).reachable(Duration::from_secs(2)).await);
+    // A name that does not resolve is not reachable either.
+    let nowhere = TcpReachability::for_endpoint("https://no-such-host.invalid:9443").unwrap();
+    assert!(!nowhere.reachable(Duration::from_secs(2)).await);
+}
