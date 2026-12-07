@@ -118,7 +118,6 @@ pub fn http_status_for_error_code(code: &str) -> u16 {
         | "FISCAL_REJECTED"
         | "RAW_FRAMES_UNSUPPORTED"
         | "EMPTY_GOODS"
-        | "SUM_NOT_DIVISIBLE"
         | "SECONDARY_TAX_REQUIRES_DUAL_MODE"
         | "MISSING_ITEM_CODE"
         | "ZERO_QUANTITY_LINE"
@@ -313,7 +312,6 @@ fn convert_error_code(e: &ConvertError) -> &'static str {
         ConvertError::EmptyGoods => "EMPTY_GOODS",
         ConvertError::ZeroQuantityLine { .. } => "ZERO_QUANTITY_LINE",
         ConvertError::RawFramesNotSupported { .. } => "RAW_FRAMES_UNSUPPORTED",
-        ConvertError::SumNotDivisible { .. } => "SUM_NOT_DIVISIBLE",
         ConvertError::SecondaryTaxRequiresDualTaxMode { .. } => "SECONDARY_TAX_REQUIRES_DUAL_MODE",
         ConvertError::ValueOverflow { .. } => "VALUE_OVERFLOW",
         ConvertError::MissingPaymentMethod { .. } => "MISSING_PAYMENT_METHOD",

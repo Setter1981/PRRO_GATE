@@ -108,19 +108,6 @@ pub enum ConvertError {
     )]
     RawFramesNotSupported { count: usize },
 
-    /// `price_kopecks * quantity_milli` is not divisible by 1000 — we do
-    /// NOT silently floor (operator decision: typed error until a
-    /// rounding policy is agreed).
-    #[error(
-        "item {item_name:?}: price_kopecks {price_kopecks} * quantity_milli {quantity_milli} \
-         is not divisible by 1000 (no silent floor — rounding policy deferred)"
-    )]
-    SumNotDivisible {
-        item_name: String,
-        price_kopecks: u64,
-        quantity_milli: u64,
-    },
-
     /// The wire carries a non-zero secondary tax group on an item but
     /// `dual_tax_mode` is absent — fail-closed rather than silently drop
     /// the secondary tax (which would sign a single-tax payload).
@@ -805,24 +792,32 @@ fn to_i64(value: u64, context: &'static str) -> Result<i64, ConvertError> {
     i64::try_from(value).map_err(|_| ConvertError::ValueOverflow { value, context })
 }
 
-/// `sum_kop = price_kopecks * quantity_milli / 1000`, checked + no silent
-/// floor (operator guard).
+/// The full price of a line: `price_kopecks × quantity_milli / 1000`, rounded
+/// HALF-UP to the kopeck (checked arithmetic, never a floor).
+///
+/// Weighed goods make the product fractional (0.357 kg × 45.90 = 16.3863).
+/// Until 2026-12-07 such a line was refused ("typed error until a rounding
+/// policy is agreed"); the policy is now ordinary commercial rounding — what
+/// the point of sale itself charges for the line.  A caller that charged
+/// something else says so with the line's `discount` (the parallel-run mirror
+/// derives it as `this sum − what 1C charged`, so the two always add up).
+///
+/// Deliberately NOT WebCheck's digit-by-digit cascade here (that one is used
+/// for TAX amounts, `xml::calc_tax`): applied to a line's price it rounds up
+/// from 0.4444445 of a kopeck, one kopeck above what 1C charged, and WebCheck
+/// then reports that kopeck as a discount nobody gave.
 fn item_sum_kop(line: &FiscalLine) -> Result<i64, ConvertError> {
-    let product =
-        line.price_kopecks
-            .checked_mul(line.quantity_milli)
-            .ok_or(ConvertError::ValueOverflow {
-                value: line.price_kopecks,
-                context: "price_kopecks * quantity_milli",
-            })?;
-    if product % 1000 != 0 {
-        return Err(ConvertError::SumNotDivisible {
-            item_name: line.name.clone(),
-            price_kopecks: line.price_kopecks,
-            quantity_milli: line.quantity_milli,
-        });
-    }
-    to_i64(product / 1000, "sum_kop")
+    let overflow = ConvertError::ValueOverflow {
+        value: line.price_kopecks,
+        context: "price_kopecks * quantity_milli",
+    };
+    let Some(product) = line.price_kopecks.checked_mul(line.quantity_milli) else {
+        return Err(overflow);
+    };
+    let Some(rounded) = product.checked_add(500) else {
+        return Err(overflow);
+    };
+    to_i64(rounded / 1000, "sum_kop")
 }
 
 fn convert_item(line: &FiscalLine, dual_tax_active: bool) -> Result<CheckItemOut, ConvertError> {
@@ -1490,11 +1485,16 @@ mod tests {
         let ok = line(Some(7), "X", 15000, 2000);
         assert_eq!(item_sum_kop(&ok).unwrap(), 30000);
 
-        // price 100 kop * 1 milli = 100; 100 % 1000 != 0 → typed error.
-        let bad = line(Some(7), "X", 100, 1);
+        // A fractional product is rounded half-up to the kopeck — not floored, not refused
+        // (`tests/weighed_goods.rs` has the full table).  45.90 × 0.357 = 16.3863 → 16.39.
+        assert_eq!(item_sum_kop(&line(Some(7), "X", 4590, 357)).unwrap(), 1639);
+        // 0.01 × 0.500 = 0.005 → 0.01 (a floor would give 0).
+        assert_eq!(item_sum_kop(&line(Some(7), "X", 1, 500)).unwrap(), 1);
+
+        // Arithmetic that does not fit is an error, never a wrapped number.
         assert!(matches!(
-            item_sum_kop(&bad),
-            Err(ConvertError::SumNotDivisible { .. })
+            item_sum_kop(&line(Some(7), "X", u64::MAX, 2)),
+            Err(ConvertError::ValueOverflow { .. })
         ));
     }
 
