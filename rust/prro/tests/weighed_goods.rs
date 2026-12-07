@@ -79,6 +79,8 @@ async fn the_full_price_of_a_line_is_the_product_rounded_half_up_to_the_kopeck()
         (4_590_u64, 357_u64, 1_639_i64), // 16.3863
         (8_990, 345, 3_102),             // 31.0155
         (8_990, 344, 3_093),             // 30.9256
+        (4_590, 356, 1_634),             // 16.3404: below half stays down
+        (333, 1_001, 333),               // 333.333
         (999, 1_500, 1_499),             // 1498.5: exactly half rounds up
         (1_001, 1_500, 1_502),           // 1501.5: and so does the next one (not to even)
         (1, 500, 1),                     // 0.5
