@@ -26,8 +26,8 @@ pub struct Config {
     /// gateway serves. A call for a number that is not listed is never mirrored.
     pub fn_map: BTreeMap<String, String>,
     /// WebCheck payment-form id → gateway payment type (`CASH`, `CASHLESS_1`…). WebCheck's form
-    /// 1 is cash by construction (`Directorys.cs`, `PayISCASH`); every other id is a row of the
-    /// register's own `PayForms` table and must be listed here.
+    /// 1 is cash by construction (`Directorys.cs`, `PayISCASH`); the others are rows of the
+    /// register's own `PayForms` table. [`Config::new`] maps the four default forms.
     pub pay_map: BTreeMap<u32, String>,
     /// Cashier (tax number) named in the spool → cashier registered on the gateway. Optional:
     /// a cashier that is not listed is sent as it is. For a rehearsal where the gateway holds
@@ -48,10 +48,17 @@ impl Config {
             .unwrap_or_else(|| in_spool.to_owned())
     }
 
-    /// The configuration with WebCheck's one built-in fact: payment form 1 is cash.
+    /// The configuration with the payment forms both sides ship by default, in the same
+    /// order: 1 cash, 2 card, 3 credit, 4 certificate (WebCheck's `PayForms` table and the
+    /// gateway's payment slots; the gateway's wire types `CASHLESS_1..3` are slots 2..4,
+    /// `convert.rs`, `payment_slot`). A register whose forms differ overrides this with
+    /// `--pay-map`; a form beyond 4 has no slot on the gateway and stays unmapped.
     pub fn new() -> Self {
         let mut pay_map = BTreeMap::new();
         pay_map.insert(1, "CASH".to_owned());
+        pay_map.insert(2, "CASHLESS_1".to_owned());
+        pay_map.insert(3, "CASHLESS_2".to_owned());
+        pay_map.insert(4, "CASHLESS_3".to_owned());
         Self {
             fn_map: BTreeMap::new(),
             pay_map,

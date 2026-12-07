@@ -382,7 +382,7 @@ fn what_cannot_be_translated_faithfully_is_reported_not_guessed() {
         ("BAD_LINE", check(&format!("<good code=\"1\" name=\" \" price=\"1\" sum=\"1\" taxrate=\"А\"/>{pay}"))),
         ("BAD_LINE", check(pay)),
         ("ADVANCE_LINE_NOT_MAPPED", check(&format!("<good code=\"1\" name=\"x\" price=\"1\" sum=\"1\" taxrate=\"А\" avans=\"0.50\"/>{pay}"))),
-        ("PAYMENT_FORM_NOT_MAPPED", check(&format!("{BREAD}<payments><payment id=\"2\" sum=\"12.50\"/></payments>"))),
+        ("PAYMENT_FORM_NOT_MAPPED", check(&format!("{BREAD}<payments><payment id=\"5\" sum=\"12.50\"/></payments>"))),
         ("BAD_PAYMENT", check(&format!("{BREAD}<payments><payment id=\"card\" sum=\"12.50\"/></payments>"))),
         ("XML_NOT_WELL_FORMED", format!("<check fn=\"{PROD_FN}\" operationtype=\"0\">{BREAD}")),
     ];
@@ -413,10 +413,47 @@ fn what_cannot_be_translated_faithfully_is_reported_not_guessed() {
 }
 
 #[test]
+fn the_four_default_payment_forms_map_to_the_gateways_four_slots() {
+    let mut session = opened();
+    let xml = check(&format!(
+        "{BREAD}<payments><payment id=\"1\" sum=\"1.50\"/><payment id=\"2\" sum=\"2.00\"/><payment id=\"3\" sum=\"4.00\"/><payment id=\"4\" sum=\"5.00\"/></payments>"
+    ));
+
+    let (command, _) = single_post(translate(
+        &call(7, "FiscalReceipt", &xml),
+        &config(),
+        &mut session,
+    ));
+
+    assert_eq!(
+        command["payload"]["payments"],
+        json!([
+            {"type": "CASH", "amount_kopecks": 150},
+            {"type": "CASHLESS_1", "amount_kopecks": 200},
+            {"type": "CASHLESS_2", "amount_kopecks": 400},
+            {"type": "CASHLESS_3", "amount_kopecks": 500},
+        ])
+    );
+    // A fifth form has no slot on the gateway: unmapped unless the operator says where it goes.
+    let xml = check(&format!(
+        "{BREAD}<payments><payment id=\"5\" sum=\"12.50\"/></payments>"
+    ));
+    assert_eq!(
+        code(&translate(
+            &call(8, "FiscalReceipt", &xml),
+            &config(),
+            &mut session
+        )),
+        "PAYMENT_FORM_NOT_MAPPED"
+    );
+}
+
+#[test]
 fn a_configured_payment_form_is_sent_as_its_gateway_type() {
     let mut session = opened();
     let mut config = config();
-    config.pay_map.insert(2, "CASHLESS_1".to_owned());
+    // Overriding a default: on this register form 2 is not a card.
+    config.pay_map.insert(2, "CASHLESS_3".to_owned());
     let xml = check(&format!(
         "{BREAD}<payments><payment id=\"1\" sum=\"2.50\"/><payment id=\"2\" sum=\"10.00\"/></payments>"
     ));
@@ -429,7 +466,7 @@ fn a_configured_payment_form_is_sent_as_its_gateway_type() {
 
     assert_eq!(
         command["payload"]["payments"],
-        json!([{"type": "CASH", "amount_kopecks": 250}, {"type": "CASHLESS_1", "amount_kopecks": 1000}])
+        json!([{"type": "CASH", "amount_kopecks": 250}, {"type": "CASHLESS_3", "amount_kopecks": 1000}])
     );
 }
 

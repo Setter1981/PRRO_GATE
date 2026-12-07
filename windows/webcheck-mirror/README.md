@@ -23,7 +23,7 @@ prro-webcheck-mirror translate --summary --fn-map 4000000001=4000162280 calls-*.
 | Option | |
 |---|---|
 | `--fn-map PROD=TEST` | The fiscal number in the spool → the test fiscal number of the gateway. Repeatable. **A call for a number that is not listed is never mirrored**, so an empty mapping mirrors nothing. |
-| `--pay-map ID=TYPE` | WebCheck payment-form id → `CASH`, `CASHLESS_1`, `CASHLESS_2`, `CASHLESS_3`. Form 1 is cash (built into WebCheck); every other id is a row of that register's own `PayForms` table and has to be listed. |
+| `--pay-map ID=TYPE` | WebCheck payment-form id → `CASH`, `CASHLESS_1`, `CASHLESS_2`, `CASHLESS_3`. The four forms both sides ship by default map without it: 1 cash, 2 card → `CASHLESS_1`, 3 credit → `CASHLESS_2`, 4 certificate → `CASHLESS_3`. Use it when a register's forms differ; a fifth form has no slot on the gateway. |
 | `--summary` | Print only the counts. No receipt content — this output can be shared. |
 
 Without `--summary` the output is one JSON line per fiscal call and **contains the receipts**

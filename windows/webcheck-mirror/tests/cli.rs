@@ -189,7 +189,7 @@ fn a_payment_form_mapped_on_the_command_line_is_used() {
     let params =
         format!("<InputParameters><Parameters FN='{PROD_FN}' OperatorID='1'/></InputParameters>");
     let card = format!(
-        "<check fn=\"{PROD_FN}\" operationtype=\"0\"><good code=\"1\" name=\"x\" price=\"5\" sum=\"5\" taxrate=\"A\"/><payments><payment id=\"3\" sum=\"5\"/></payments></check>"
+        "<check fn=\"{PROD_FN}\" operationtype=\"0\"><good code=\"1\" name=\"x\" price=\"5\" sum=\"5\" taxrate=\"A\"/><payments><payment id=\"5\" sum=\"5\"/></payments></check>"
     );
     std::fs::write(
         &path,
@@ -208,7 +208,7 @@ fn a_payment_form_mapped_on_the_command_line_is_used() {
         "--fn-map",
         "4000000001=4000162280",
         "--pay-map",
-        "3=CASHLESS_2",
+        "5=CASHLESS_2",
         file,
     ]);
     std::fs::remove_file(&path).unwrap();
