@@ -202,11 +202,24 @@ pub enum ConvertError {
     /// data loss — no deployed client depends on drop semantics, so the typed
     /// 422 is cleanly reversible into an emit path if DPS/law later requires
     /// the link.
+    ///
+    /// **2026-12-07 — the link has a wire slot after all, for a RETURN.**  It is not in the
+    /// XML: WebCheck reads `/check/@idcancel` of a return (`StringXML.cs:374`, operation
+    /// type 1 only) and passes it in the gRPC request, `client.Check(…, idCancel, …)`
+    /// (`SubmitPtr.cs:55`) — the `Check.id_cancel` field of `fiscal_server.proto`.  A
+    /// RETURN's `return_check_number` is therefore carried (`stage_send`); this error
+    /// remains for every OTHER command type, where a reference to an original receipt has
+    /// no meaning and would otherwise be dropped silently.
     #[error(
-        "command carries a return_check_number; the compact <C T=> dialect does not carry \
-         ORDERRETNUM — fail-closed (a future live-verified enhancement), not silently dropped"
+        "command carries a return_check_number but is not a RETURN — only a return \
+         references an original receipt; fail-closed, not silently dropped"
     )]
     ReturnCheckNumberNotSupported,
+
+    /// A RETURN's `return_check_number` is not something a fiscal number can be: blank,
+    /// longer than 64 characters, or carrying whitespace / control characters.
+    #[error("return_check_number is not a fiscal number: {reason}")]
+    ReturnCheckNumberInvalid { reason: &'static str },
 
     /// **INV-21** — RETURN would drive cash-on-hand below zero.
     /// Fail-closed before inbox insert (row-less), HTTP 422, code CASH_INSUFFICIENT.
@@ -358,6 +371,13 @@ struct ShiftOpenOut {
 struct CheckOut {
     items: Vec<CheckItemOut>,
     payments: Vec<CheckPaymentOut>,
+    /// A RETURN's reference to the receipt it returns (the original's fiscal
+    /// number).  Not part of the signed XML: `stage_send` puts it into the DPS
+    /// request as `Check.id_cancel`.  Absent when the return names no
+    /// original, so such a payload — and its hash — is byte-identical to what
+    /// it was before the field existed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    return_check_number: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -874,6 +894,28 @@ fn convert_item(line: &FiscalLine, dual_tax_active: bool) -> Result<CheckItemOut
     })
 }
 
+/// The fiscal number of the receipt a RETURN refers to, as it goes to DPS in
+/// `Check.id_cancel`: taken as given (DPS decides whether such a receipt exists), but it
+/// must look like an identifier — non-blank, at most 64 characters, no whitespace or
+/// control characters.  DPS issues decimal numbers in production and URL-safe tokens on
+/// the test server; nothing narrower than this is assumed.
+fn valid_return_reference(reference: &str) -> Result<String, ConvertError> {
+    let invalid = |reason| ConvertError::ReturnCheckNumberInvalid { reason };
+    if reference.is_empty() {
+        return Err(invalid("blank"));
+    }
+    if reference.chars().count() > 64 {
+        return Err(invalid("longer than 64 characters"));
+    }
+    if reference
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(invalid("whitespace or control characters"));
+    }
+    Ok(reference.to_string())
+}
+
 /// Cash=1, Cashless1=2, Cashless2=3, Cashless3=4 (D1 frozen slots).
 /// Returns `(pay_index, kind_is_cash)`.
 fn payment_slot(kind: PaymentKind) -> (i64, bool) {
@@ -1005,9 +1047,13 @@ pub async fn convert_to_signer_payload(
     // `cmd.payload` is) and semantically inapplicable to a Z (no original
     // receipt), so it cannot leak regardless.  See
     // `ConvertError::ReturnCheckNumberNotSupported` for the full ground-truth.
-    if cmd.return_check_number.is_some() {
-        return Err(ConvertError::ReturnCheckNumberNotSupported);
-    }
+    // A RETURN may name the receipt it returns; the reference travels to DPS as
+    // `Check.id_cancel` (see `ConvertError::ReturnCheckNumberNotSupported`).
+    let return_check_number = match (&cmd.return_check_number, cmd.command_type) {
+        (None, _) => None,
+        (Some(reference), CommandType::Return) => Some(valid_return_reference(reference)?),
+        (Some(_), _) => return Err(ConvertError::ReturnCheckNumberNotSupported),
+    };
     match cmd.command_type {
         CommandType::ShiftOpen => finalize(&ShiftOpenOut { opening_sum_kop: 0 }),
         CommandType::Sell | CommandType::Return => {
@@ -1117,7 +1163,11 @@ pub async fn convert_to_signer_payload(
                 }
             }
 
-            finalize(&CheckOut { items, payments })
+            finalize(&CheckOut {
+                items,
+                payments,
+                return_check_number,
+            })
         }
         // RS-3 A1Z: the Z-class aggregation lives in `aggregate_z_payload`
         // (extracted so the write-path Z-builder reuses the SAME ledger
@@ -1545,6 +1595,7 @@ mod tests {
         let out = CheckOut {
             items: vec![convert_item(&line(Some(42), "Bread", 15000, 1000), false).unwrap()],
             payments: Vec::new(),
+            return_check_number: None,
         };
         let conv = finalize(&out).unwrap();
         let kind = derive_wire_artifact_kind(DocType::Sell).unwrap();
@@ -1582,6 +1633,7 @@ mod tests {
             // dual_tax_active = true so the secondary TX1 is emitted.
             items: vec![convert_item(&l, true).unwrap()],
             payments: Vec::new(),
+            return_check_number: None,
         };
         let conv = finalize(&out).unwrap();
         let kind = derive_wire_artifact_kind(DocType::Sell).unwrap();

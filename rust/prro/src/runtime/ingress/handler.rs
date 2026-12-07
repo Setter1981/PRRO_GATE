@@ -132,6 +132,7 @@ pub fn http_status_for_error_code(code: &str) -> u16 {
         // dialect can't carry; fail-closed client-payload fault (like the
         // raw_frames family), not a 5xx.
         | "RETURN_CHECK_NUMBER_NOT_SUPPORTED"
+        | "RETURN_CHECK_NUMBER_INVALID"
         | "NO_OPEN_SHIFT"
         // RS-3 A2 (T1) — ShiftGuardRefused carries one of these specific
         // shift-state codes; all are client/control 422s, NOT NO_OPEN_SHIFT.
@@ -321,6 +322,7 @@ fn convert_error_code(e: &ConvertError) -> &'static str {
         ConvertError::AcquirerSlipOnCashPayment { .. } => "ACQUIRER_SLIP_ON_CASH",
         ConvertError::AcquirerSlipFormMismatch { .. } => "ACQUIRER_SLIP_FORM_MISMATCH",
         ConvertError::ReturnCheckNumberNotSupported => "RETURN_CHECK_NUMBER_NOT_SUPPORTED",
+        ConvertError::ReturnCheckNumberInvalid { .. } => "RETURN_CHECK_NUMBER_INVALID",
         // L1 INV-21 — pre-inbox refuse, row-less.
         ConvertError::CashInsufficient { .. } => "CASH_INSUFFICIENT",
         // EPZ — client-payload faults (paymentid<2 / malformed card leg).
@@ -1789,47 +1791,9 @@ mod tests {
         assert_eq!(c, 0, "a raw_frames reject must not write an inbox row");
     }
 
-    /// PR-R / STOP-R1 ruling — a RETURN carrying a non-null
-    /// `return_check_number` is rejected 422 RETURN_CHECK_NUMBER_NOT_SUPPORTED
-    /// (the convert guard is hoisted ABOVE the doc-type match, same fail-closed
-    /// posture as `raw_frames`) and leaves NO inbox row —
-    /// strictly pre-mint.  The compact `<C T=>` dialect does not carry
-    /// ORDERRETNUM (Python-prod 4yr + WebCheck never emit it), so the gateway
-    /// refuses the field typed rather than silently dropping it (fail-open,
-    /// which would leave the client falsely believing the return is linked).
-    #[tokio::test]
-    async fn return_with_return_check_number_is_rejected_422_without_inbox_row() {
-        let (_d, main, secure) = fresh_pools().await;
-        let wp = UnimplementedWritePath;
-        let cmd = parse(format!(
-            r#"{{"schema_version":"1.0","fiscal_number":"{FN}","command_type":"RETURN",
-                "idempotency_key":"idem-rcn","cashier_id":null,"department":null,
-                "return_check_number":"ORIG-0007",
-                "payload":{{"direction":"RETURN",
-                  "goods":[{{"name":"Bread","quantity_milli":1000,"price_kopecks":10000,
-                            "tax_group_1":0,"tax_group_2":0,"article_code":42}}],
-                  "payments":[],
-                  "totals":{{"sale_kopecks":0,"return_kopecks":10000}}}}}}"#
-        ));
-        let r = handle_command(&cmd, FN, drv(), Protocol::Rest, &main, &secure, &wp).await;
-        assert_eq!(r.http_status, 422);
-        match r.body {
-            IngressBody::Error(e) => assert_eq!(e.error_code, "RETURN_CHECK_NUMBER_NOT_SUPPORTED"),
-            other => panic!("expected Error(RETURN_CHECK_NUMBER_NOT_SUPPORTED), got {other:?}"),
-        }
-        let c: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM ingress_inbox")
-            .fetch_one(&main)
-            .await
-            .unwrap();
-        assert_eq!(
-            c, 0,
-            "a return_check_number reject must not write an inbox row"
-        );
-    }
-
-    /// The `return_check_number` guard is hoisted ABOVE the doc-type match, so
-    /// it fail-closes on a SELL as well (a SELL must never carry a return
-    /// link).  This payload otherwise converts cleanly (goods + no payments),
+    /// A RETURN's `return_check_number` is carried to DPS (`Check.id_cancel`;
+    /// `tests/return_with_reference.rs`).  On any other command the field is
+    /// refused fail-closed: a SELL must never carry a return link.  This payload otherwise converts cleanly (goods + no payments),
     /// so WITHOUT the guard it would MINT an inbox row — the reject proves the
     /// guard is what prevents the mint, not an incidental later convert fault.
     #[tokio::test]

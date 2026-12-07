@@ -132,7 +132,7 @@ Each row maps to a slice in `docs/CONSOLIDATION_SPRINT_ROADMAP.md` § CS-9+.
 | Operator-recovery | `prro doctor --repair` runtime invariant net (TRIAGE-P5) | ops | 🟡 | A→I | Detect half exists: `prro doctor` (config, DB, lock, migrations, listen; `--live` adds read-only DPS probes + `quick_check`). No repair mode → OP-2 |
 | Rollback-rehearsal | rollback-to-WebCheck documented + rehearsed (ACCEPT-Ph9) | ops | 🔴 | O | Appears only as a plan item (`docs/PILOT_ACCEPTANCE_TEST_PLAN.md`, plan §7.12); no rehearsal record found under `docs/` → OP-6 |
 | ACCEPT-Ph9 | health/readiness/metrics/backup/key-replacement ops docs | ops | 🟡 | I/O | Backup is implemented (`src/db/backup.rs`, supervisor loop `src/runtime/supervisor.rs:313`, boot tip-guard `src/app.rs:565`) with `docs/operations/BACKUP_RESTORE_RUNBOOK.md`. No restore command. `docs/INSTALL.md` and `docs/OPERATIONS.md` are LEGACY (Python) → OP-6, OP-9 |
-| Maria-STOP-R1 | `return_check_number` sent on every return → 422 (if Maria ingress) | compat | 🟡 | I | Unchanged: a non-null `return_check_number` is refused fail-closed (`src/runtime/ingress/convert.rs:907`, `ReturnCheckNumberNotSupported`). Only matters if the pilot register uses the Maria ingress |
+| Maria-STOP-R1 | `return_check_number` on a return | compat | ✅ | I | CLOSED 2026-12-07. A RETURN's reference to its original receipt is carried to DPS as `Check.id_cancel` (WebCheck: `/check/@idcancel` → `client.Check(…, idCancel, …)`, `SubmitPtr.cs:55`); accepted by the demo DPS (`zKaXc1Tq6d4`). `tests/return_with_reference.rs`. Any other command type carrying the field is still refused. Not verified: what DPS answers to a reference it does not know |
 
 ---
 

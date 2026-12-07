@@ -438,7 +438,6 @@ live-dps	prro	prro	runtime::ingress::handler::tests::real_fiscal_failures_map_st
 live-dps	prro	prro	runtime::ingress::handler::tests::release_deletes_only_owned_row_not_wrong_seam_id	false
 live-dps	prro	prro	runtime::ingress::handler::tests::replay_same_payload_maps_in_progress_202	false
 live-dps	prro	prro	runtime::ingress::handler::tests::retry_after_not_implemented_reattempts_not_stuck	false
-live-dps	prro	prro	runtime::ingress::handler::tests::return_with_return_check_number_is_rejected_422_without_inbox_row	false
 live-dps	prro	prro	runtime::ingress::handler::tests::sell_with_return_check_number_is_rejected_422_without_inbox_row	false
 live-dps	prro	prro	runtime::ingress::handler::tests::shift_open_with_raw_frames_is_rejected_422_without_inbox_row	false
 live-dps	prro	prro	runtime::ingress::handler::tests::slot_rename_mid_retry_is_config_drift_conflict	false
@@ -2340,6 +2339,15 @@ live-dps	prro	prro::return_online_probe_boot	boot_probe_emits_critical_audit_on_
 live-dps	prro	prro::return_online_probe_boot	boot_probe_emits_warn_audit_on_clamp	false
 live-dps	prro	prro::return_online_probe_boot	boot_probe_no_attempt_audit_while_fn_is_online	false
 live-dps	prro	prro::return_online_probe_boot	boot_probe_respects_shutdown_signal_at_app_level	false
+live-dps	prro	prro::return_with_reference	a_reference_that_cannot_be_a_fiscal_number_is_refused	false
+live-dps	prro	prro::return_with_reference	a_return_keeps_its_reference_in_the_stored_payload	false
+live-dps	prro	prro::return_with_reference	a_return_without_a_reference_and_every_other_document_send_no_reference	false
+live-dps	prro	prro::return_with_reference	a_return_without_a_reference_is_stored_exactly_as_before	false
+live-dps	prro	prro::return_with_reference	only_a_return_may_reference_an_original_receipt	false
+live-dps	prro	prro::return_with_reference	returns_of_different_receipts_are_different_requests	false
+live-dps	prro	prro::return_with_reference	the_ingress_answers_422_with_a_code_for_each_refusal_and_lets_a_good_return_through	false
+live-dps	prro	prro::return_with_reference	the_reference_is_read_from_a_payload_only_when_it_is_there	false
+live-dps	prro	prro::return_with_reference	the_request_for_a_return_names_the_original_receipt	false
 live-dps	prro	prro::rp_cs1_3_command_facade	moved_command_resolves_via_legacy_path_and_is_the_domain_type	false
 live-dps	prro	prro::rp_cs1_3_enum_facade	moved_enums_resolve_via_legacy_path_and_are_the_domain_types	false
 live-dps	prro	prro::rp_cs1_3_id_facade	moved_ids_resolve_via_legacy_path_and_are_the_domain_types	false
