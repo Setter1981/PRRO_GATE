@@ -23,10 +23,11 @@
 //!     dual-tax active → emit raw; no dual + `0` → omit; no dual +
 //!     non-zero → typed `SecondaryTaxRequiresDualTaxMode` (NOT a silent
 //!     drop). Do NOT revert to an unconditional pass-through.
-//!   - payments (D1 frozen slots): kind → candidate `pay_index`
-//!     (Cash=1, Cashless1=2, …); `type_code = pay_index-1`; `name` from
-//!     the per-FN `payment_methods` row; missing / inactive / `iscash`
-//!     mismatch → typed error (no fallback).
+//!   - payments: kind → `pay_index` (D1 frozen slots Cash=1, Cashless1=2,
+//!     …; `FORM` + `form_index` names any form of the register's open
+//!     list); `type_code` = the form's CLASS (cash "0", non-cash "1");
+//!     `name` from the per-FN `payment_methods` row; missing / inactive /
+//!     a named kind's `iscash` mismatch → typed error (no fallback).
 //!   - `discount` → at most one `adjustment` (zero/absent omitted).
 //!   - `ShiftOpenJson.opening_sum_kop` = 0 (no wire source).
 //!
@@ -120,6 +121,11 @@ pub enum ConvertError {
     /// A `u64` wire amount overflows the signer's `i64` field.
     #[error("value {value} overflows i64 (context: {context})")]
     ValueOverflow { value: u64, context: &'static str },
+
+    /// The payment's `form_index` does not fit its `type`: missing or zero on a `FORM`
+    /// payment, or contradicting one of the four named types.
+    #[error("payment form: {reason}")]
+    PaymentFormIndexInvalid { reason: &'static str },
 
     /// A line is taxed by a group this gateway refuses to fiscalize: `ДБ`
     /// (excise 7.5% with no VAT).  Operator ruling 2026-12-07 ("ДБ пока
@@ -970,14 +976,36 @@ fn valid_return_reference(reference: &str) -> Result<String, ConvertError> {
     Ok(reference.to_string())
 }
 
-/// Cash=1, Cashless1=2, Cashless2=3, Cashless3=4 (D1 frozen slots).
-/// Returns `(pay_index, kind_is_cash)`.
-fn payment_slot(kind: PaymentKind) -> (i64, bool) {
+/// The four payment forms every register has: Cash=1, Cashless1=2, Cashless2=3,
+/// Cashless3=4 (D1 frozen slots).  Returns `(pay_index, kind_is_cash)`; `None` for
+/// [`PaymentKind::Form`], whose number the payment itself carries.
+fn payment_slot(kind: PaymentKind) -> Option<(i64, bool)> {
     match kind {
-        PaymentKind::Cash => (1, true),
-        PaymentKind::Cashless1 => (2, false),
-        PaymentKind::Cashless2 => (3, false),
-        PaymentKind::Cashless3 => (4, false),
+        PaymentKind::Cash => Some((1, true)),
+        PaymentKind::Cashless1 => Some((2, false)),
+        PaymentKind::Cashless2 => Some((3, false)),
+        PaymentKind::Cashless3 => Some((4, false)),
+        PaymentKind::Form => None,
+    }
+}
+
+/// Which of the register's payment forms a payment is made with, and — for the four named
+/// types — whether that form must be a cash one.
+///
+/// A register's forms are an open list (operator ruling 2026-12-07: the first four are
+/// always there, the rest are added as needed).  `"type": "FORM"` names any of them by
+/// `form_index`; the named types keep meaning forms 1..4.
+fn payment_form(p: &CanonicalPayment) -> Result<(i64, Option<bool>), ConvertError> {
+    let invalid = |reason| ConvertError::PaymentFormIndexInvalid { reason };
+    match (payment_slot(p.kind), p.form_index) {
+        (Some((slot, is_cash)), None) => Ok((slot, Some(is_cash))),
+        (Some((slot, is_cash)), Some(index)) if i64::from(index) == slot => {
+            Ok((slot, Some(is_cash)))
+        }
+        (Some(_), Some(_)) => Err(invalid("form_index contradicts the payment type")),
+        (None, None) => Err(invalid("a FORM payment needs form_index")),
+        (None, Some(0)) => Err(invalid("payment forms are numbered from 1")),
+        (None, Some(index)) => Ok((i64::from(index), None)),
     }
 }
 
@@ -986,7 +1014,7 @@ async fn convert_payment(
     fiscal_number: &str,
     secure_pool: &SqlitePool,
 ) -> Result<CheckPaymentOut, ConvertError> {
-    let (pay_index, kind_is_cash) = payment_slot(p.kind);
+    let (pay_index, must_be_cash) = payment_form(p)?;
     let row = payment_methods::find(secure_pool, fiscal_number, pay_index)
         .await?
         .ok_or_else(|| ConvertError::MissingPaymentMethod {
@@ -999,18 +1027,27 @@ async fn convert_payment(
             pay_index,
         });
     }
-    if row.iscash != kind_is_cash {
-        return Err(ConvertError::PaymentSlotKindMismatch {
-            fiscal_number: fiscal_number.to_string(),
-            pay_index,
-            slot_iscash: row.iscash,
-            kind_is_cash,
-        });
+    if let Some(kind_is_cash) = must_be_cash {
+        if row.iscash != kind_is_cash {
+            return Err(ConvertError::PaymentSlotKindMismatch {
+                fiscal_number: fiscal_number.to_string(),
+                pay_index,
+                slot_iscash: row.iscash,
+                kind_is_cash,
+            });
+        }
     }
+    // From here on the FORM's own class decides — a payment named by number has no other.
+    let kind_is_cash = row.iscash;
     let mut out = CheckPaymentOut {
         name: row.name,
         sum_kop: to_i64(p.amount_kopecks, "payment.amount_kopecks")?,
-        type_code: (pay_index - 1).to_string(),
+        // `<M T=>` is the CLASS of the payment form, not its number: 0 = cash,
+        // 1 = non-cash.  That is what the reference register software sends
+        // (every non-cash form, the default «Кредит» and «Сертифікат» included,
+        // goes out as 1).  Until 2026-12-07 this was `pay_index − 1`, which sent
+        // forms 3 and 4 as types 2 and 3.
+        type_code: if kind_is_cash { "0" } else { "1" }.to_string(),
         pa: None,
         pb: None,
         pc: None,
@@ -1641,10 +1678,11 @@ mod tests {
 
     #[test]
     fn payment_slot_indices_are_frozen() {
-        assert_eq!(payment_slot(PaymentKind::Cash), (1, true));
-        assert_eq!(payment_slot(PaymentKind::Cashless1), (2, false));
-        assert_eq!(payment_slot(PaymentKind::Cashless2), (3, false));
-        assert_eq!(payment_slot(PaymentKind::Cashless3), (4, false));
+        assert_eq!(payment_slot(PaymentKind::Cash), Some((1, true)));
+        assert_eq!(payment_slot(PaymentKind::Cashless1), Some((2, false)));
+        assert_eq!(payment_slot(PaymentKind::Cashless2), Some((3, false)));
+        assert_eq!(payment_slot(PaymentKind::Cashless3), Some((4, false)));
+        assert_eq!(payment_slot(PaymentKind::Form), None);
     }
 
     /// A converted SELL CheckJson (items only, no payments) must parse

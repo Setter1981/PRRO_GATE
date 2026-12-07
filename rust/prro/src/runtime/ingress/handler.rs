@@ -123,6 +123,7 @@ pub fn http_status_for_error_code(code: &str) -> u16 {
         | "ZERO_QUANTITY_LINE"
         | "VALUE_OVERFLOW"
         | "MISSING_PAYMENT_METHOD"
+        | "PAYMENT_FORM_INDEX_INVALID"
         | "INACTIVE_PAYMENT_METHOD"
         | "PAYMENT_SLOT_KIND_MISMATCH"
         | "ACQUIRER_SLIP_ON_CASH"
@@ -315,6 +316,7 @@ fn convert_error_code(e: &ConvertError) -> &'static str {
         ConvertError::RawFramesNotSupported { .. } => "RAW_FRAMES_UNSUPPORTED",
         ConvertError::SecondaryTaxRequiresDualTaxMode { .. } => "SECONDARY_TAX_REQUIRES_DUAL_MODE",
         ConvertError::ValueOverflow { .. } => "VALUE_OVERFLOW",
+        ConvertError::PaymentFormIndexInvalid { .. } => "PAYMENT_FORM_INDEX_INVALID",
         ConvertError::MissingPaymentMethod { .. } => "MISSING_PAYMENT_METHOD",
         ConvertError::InactivePaymentMethod { .. } => "INACTIVE_PAYMENT_METHOD",
         ConvertError::PaymentSlotKindMismatch { .. } => "PAYMENT_SLOT_KIND_MISMATCH",

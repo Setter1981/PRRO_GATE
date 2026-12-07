@@ -28,6 +28,7 @@ options:
   --fn-map PROD=TEST    fiscal number in the spool -> TEST fiscal number of the gateway
                         (repeatable; a call for an unlisted number is never mirrored)
   --pay-map ID=TYPE     WebCheck payment form id -> CASH | CASHLESS_1 | CASHLESS_2 | CASHLESS_3
+                        | FORM:n (the gateway's payment form number n, for a fifth form)
                         (repeatable; form 1 is CASH unless overridden)
   --cashier-map A=B     cashier named in the spool -> cashier registered on the gateway
                         (repeatable; an unlisted cashier is sent as it is)
@@ -107,7 +108,9 @@ fn parse(args: &[String]) -> Result<Options, String> {
                         let id = left
                             .parse::<u32>()
                             .map_err(|_| format!("--pay-map {value}: the id must be a number"))?;
-                        if !matches!(right, "CASH" | "CASHLESS_1" | "CASHLESS_2" | "CASHLESS_3") {
+                        if !matches!(right, "CASH" | "CASHLESS_1" | "CASHLESS_2" | "CASHLESS_3")
+                            && prro_webcheck_mirror::translate::form_target(right).is_none()
+                        {
                             return Err(format!("--pay-map {value}: unknown payment type"));
                         }
                         options.config.pay_map.insert(id, right.to_owned());

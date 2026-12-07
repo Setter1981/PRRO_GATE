@@ -352,6 +352,12 @@ pub struct CanonicalPayment {
     #[serde(rename = "type")]
     pub kind: PaymentKind,
     pub amount_kopecks: u64,
+    /// The number of the register's payment form this payment is made with.  Required for
+    /// `"type": "FORM"` — the way to name a form beyond the four every register has.  For
+    /// the four named types it may be omitted; if given it must be that type's own number
+    /// (CASH 1, CASHLESS_1..3 = 2..4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub form_index: Option<u8>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub acquirer_slip: Option<AcquirerSlip>,
 }
@@ -366,6 +372,10 @@ pub enum PaymentKind {
     Cashless2,
     #[serde(rename = "CASHLESS_3")]
     Cashless3,
+    /// Any payment form of the register, named by its number (`form_index`).  A register
+    /// always has forms 1..4; more are added as needed (`prro admin add-payment`).
+    #[serde(rename = "FORM")]
+    Form,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]

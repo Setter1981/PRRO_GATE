@@ -156,7 +156,7 @@ pub async fn aggregate_shift_cash(
             continue; // malformed payload: skip; invariant_scan will catch it
         };
         for p in parsed.payments {
-            // type_code "0" = cash slot (D1 frozen; CASH_SLOT=1 → type_code=(pay_index-1)="0")
+            // type_code "0" = a cash-class payment form (form 1, and any further form marked cash)
             if p.type_code == "0" && p.sum_kop > 0 {
                 match doc_type {
                     DocType::Sell => cash_sell = cash_sell.saturating_add(p.sum_kop),

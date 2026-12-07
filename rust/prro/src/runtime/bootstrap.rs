@@ -182,8 +182,8 @@ async fn seed_tax_groups(
 }
 
 /// WebCheck-derived payment defaults per `CreateDB.cs:459`.
-/// Tuple: `(pay_index, name, iscash)`.  XML `<M T=...>` value is
-/// `pay_index - 1` per WebCheck convention (cash → T=0, etc.).
+/// Tuple: `(pay_index, name, iscash)`.  XML `<M T=...>` is the form's class
+/// (cash → T=0, non-cash → T=1), see `convert_payment`.
 const DEFAULT_PAYMENT_METHODS: &[(i64, &str, bool)] = &[
     (1, "Готівка", true),
     (2, "Картка", false),
