@@ -55,7 +55,10 @@ pub enum Ensured {
 pub async fn ensure(pool: &SqlitePool, fn_id: &str, mode: FiscalMode) -> anyhow::Result<Ensured> {
     let fn_id = fn_id.to_owned();
     let transport = transport_for(mode);
-    let test_mode = i64::from(matches!(mode, FiscalMode::Test));
+    let (test_mode, transport_name): (i64, &'static str) = match mode {
+        FiscalMode::Test => (1, "DPS gRPC, test registers"),
+        FiscalMode::Prod => (0, "DPS gRPC, production registers"),
+    };
     with_immediate(pool, move |tx| {
         Box::pin(async move {
             let current: Option<(Option<String>, Option<String>)> = sqlx::query_as(
@@ -83,11 +86,7 @@ pub async fn ensure(pool: &SqlitePool, fn_id: &str, mode: FiscalMode) -> anyhow:
                  VALUES (?, ?, 'grpc_cabinet', ?)",
             )
             .bind(transport)
-            .bind(if test_mode == 1 {
-                "DPS gRPC, test registers"
-            } else {
-                "DPS gRPC, production registers"
-            })
+            .bind(transport_name)
             .bind(test_mode)
             .execute(&mut **tx)
             .await?;

@@ -182,6 +182,39 @@ async fn a_production_register_is_bound_to_the_production_transport() {
             ("grpc-cabinet-test".to_owned(), "grpc_cabinet".to_owned(), 1),
         ]
     );
+    // Each row says in words which registers it is for — what an operator reading the
+    // table sees.
+    assert_eq!(
+        rows(
+            &app,
+            "SELECT transport_profile_id, name, test_mode FROM transport_profiles ORDER BY 1"
+        )
+        .await,
+        [
+            (
+                "grpc-cabinet-prod".to_owned(),
+                "DPS gRPC, production registers".to_owned(),
+                0
+            ),
+            (
+                "grpc-cabinet-test".to_owned(),
+                "DPS gRPC, test registers".to_owned(),
+                1
+            ),
+        ]
+    );
+    assert_eq!(
+        rows(
+            &app,
+            "SELECT backend_profile_id, name, 0 FROM backend_profiles"
+        )
+        .await,
+        [(
+            "dps-prro".to_owned(),
+            "DPS PRRO fiscal server".to_owned(),
+            0
+        )]
+    );
     assert_eq!(transport_for(FiscalMode::Prod), TRANSPORT_CABINET_PROD);
     assert_eq!(transport_for(FiscalMode::Test), TRANSPORT_CABINET_TEST);
 }
