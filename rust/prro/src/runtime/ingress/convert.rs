@@ -263,7 +263,7 @@ pub enum ConvertError {
     ZeroPaymentAmount { pay_index: usize },
 
     /// **L5 G4** — a SELL whose declared payments (when present) sum to LESS than
-    /// its goods total (an underpaid receipt).  SELL-only (a RETURN is a refund;
+    /// its goods total AFTER line discounts / surcharges (an underpaid receipt).  SELL-only (a RETURN is a refund;
     /// underpayment semantics do not apply).  Fires only when ≥1 payment leg is
     /// present — a SELL with NO payment legs is the pre-existing "cash implied"
     /// shape convert already tolerates.  Fail-closed pre-inbox (row-less,
@@ -379,6 +379,19 @@ struct CheckItemOut {
     excise_stamps: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     adjustments: Vec<LineAdjustmentOut>,
+}
+
+impl CheckItemOut {
+    /// What is owed for the line: its sum after its own discounts and
+    /// surcharges.  Saturating — it only feeds the underpayment comparison.
+    fn charged_kop(&self) -> i64 {
+        self.adjustments
+            .iter()
+            .fold(self.sum_kop, |sum, adjustment| match adjustment.kind {
+                "discount" => sum.saturating_sub(adjustment.sum),
+                _ => sum.saturating_add(adjustment.sum),
+            })
+    }
 }
 
 #[derive(Serialize)]
@@ -503,6 +516,36 @@ struct StoredItem {
     #[serde(default)]
     tax_group_1: Option<i64>,
     sum_kop: i64,
+    /// The line's own discounts / surcharges (absent on a line without any).
+    #[serde(default)]
+    adjustments: Vec<StoredAdjustment>,
+}
+
+/// A stored line adjustment — the two fields the tax base needs.
+#[derive(Deserialize)]
+struct StoredAdjustment {
+    /// `"discount"` or `"surcharge"` (`convert_item`).
+    kind: String,
+    sum: i64,
+}
+
+impl StoredItem {
+    /// The line's contribution to its tax group's turnover: its sum after
+    /// its own discounts and surcharges — the same base the receipt's own
+    /// `<TX>` rows were computed on (`tax_summary::taxable_sum`, bd
+    /// PRRO_GATE-5xd).  `None` on overflow or an adjustment kind this build
+    /// does not know (fail closed rather than guess its sign).
+    fn taxable_kop(&self) -> Option<i64> {
+        self.adjustments
+            .iter()
+            .try_fold(self.sum_kop, |sum, adjustment| {
+                match adjustment.kind.as_str() {
+                    "discount" => sum.checked_sub(adjustment.sum),
+                    "surcharge" => sum.checked_add(adjustment.sum),
+                    _ => None,
+                }
+            })
+    }
 }
 
 /// Minimal view of a stored (converted) `CheckJson` — ONLY the payments
@@ -680,8 +723,9 @@ fn derive_z_report_tax_summaries(
             } else {
                 &mut accum.smo
             };
-            *target = target
-                .checked_add(item.sum_kop)
+            *target = item
+                .taxable_kop()
+                .and_then(|taxable| target.checked_add(taxable))
                 .ok_or(ConvertError::ZReportTaxSumOverflow { tx: canonical_tx })?;
         }
     }
@@ -1026,9 +1070,12 @@ pub async fn convert_to_signer_payload(
             // Pure in-memory sums.  `stage_sign`'s later total cross-check stays
             // as defense-in-depth (L5 adds the earlier fail-closed gate).
             if cmd.command_type == CommandType::Sell && !payments.is_empty() {
+                // What is owed for a line is its sum after its own discount /
+                // surcharge (bd PRRO_GATE-5xd): comparing against `price ×
+                // quantity` refused every discounted sale paid at its price.
                 let goods_kop: i64 = items
                     .iter()
-                    .map(|it| it.sum_kop)
+                    .map(CheckItemOut::charged_kop)
                     .fold(0i64, |a, b| a.saturating_add(b));
                 let paid_kop: i64 = payments
                     .iter()

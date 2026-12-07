@@ -387,6 +387,31 @@ pub struct ResolvedTaxGroup {
     pub txty: i64,
 }
 
+/// What a line contributes to its tax group: its sum AFTER its own discounts
+/// and surcharges — the money actually charged for it (bd PRRO_GATE-5xd).
+///
+/// `item.sum` is `price × quantity`; a line discount travels as a separate
+/// `<D>` row and a surcharge as `<S>`.  Tax is charged on what the buyer
+/// pays, not on the list price: both references compute it so — WebCheck
+/// takes the tax from `good/@sum`, the post-discount line sum
+/// (`StringXML.cs:1801`), and the tax service's own client from the sale's
+/// `FinalSum`, keeping `DiscountSum` apart (`RateCalculator.cs:142`).  Until
+/// this fix the base was `item.sum`, so a discounted line reported the VAT of
+/// its discount as well (120.00 less 20.00 at 20%: 20.00 instead of 16.67).
+///
+/// Check-level adjustments are not allocated to lines here: no ingress
+/// produces them (`convert.rs` emits line adjustments only).
+///
+/// `None` on arithmetic overflow.
+pub fn taxable_sum(item: &CheckItem) -> Option<i64> {
+    item.adjustments
+        .iter()
+        .try_fold(item.sum, |sum, adjustment| match adjustment.kind {
+            crate::xml::LineAdjustmentKind::Discount => sum.checked_sub(adjustment.sum),
+            crate::xml::LineAdjustmentKind::Surcharge => sum.checked_add(adjustment.sum),
+        })
+}
+
 /// AUDIT5-IMP-3 (B) — renamed from `derive_tax_summaries` to bind
 /// the contract to CHECK-level `<E><TX>` semantics: unknown groups
 /// are SKIPPED (no `<TX>` for that tax_id).  Z-report `<TXS>` uses
@@ -406,6 +431,9 @@ pub struct ResolvedTaxGroup {
 ///
 /// AUDIT5-IMP-1/3 — checked_add on per-group accumulation; surface
 /// `AggregationOverflow` rather than panic / wrap.
+///
+/// The base of a line is its sum AFTER its own discounts / surcharges
+/// ([`taxable_sum`], bd PRRO_GATE-5xd).
 pub fn derive_check_tax_summaries(
     items: &[CheckItem],
     tax_groups: &HashMap<i64, ResolvedTaxGroup>,
@@ -415,8 +443,8 @@ pub fn derive_check_tax_summaries(
     for item in items {
         if let Some(tg) = item.tax_group_1 {
             let entry = group_sums.entry(tg).or_insert(0);
-            *entry = entry
-                .checked_add(item.sum)
+            *entry = taxable_sum(item)
+                .and_then(|taxable| entry.checked_add(taxable))
                 .ok_or(CalcTaxError::AggregationOverflow { tax_group: tg })?;
         }
     }

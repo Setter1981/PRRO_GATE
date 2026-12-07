@@ -372,6 +372,23 @@ def write(path: Path, data: bytes) -> dict:
     }
 
 
+def after_line_discounts(data: bytes) -> bytes:
+    """DELIBERATE divergence from the Python oracle (bd PRRO_GATE-5xd, 2026-12-07).
+
+    The Python serializer takes a tax group's base from `sum` (price x quantity), so a
+    discounted line reports the tax of its discount too. The Rust gateway now takes the base
+    AFTER the line's own discounts, as WebCheck (StringXML.cs:1801) and the tax service's own
+    client (RateCalculator.cs:142, FinalSum) both do. In `sell_extended` that is group 2:
+    (1200 - 100) x 7 / 107 = 71.96 -> 72, where Python says 1200 x 7 / 107 = 78.50 -> 79.
+    This is the only byte the two differ in; it is patched here so a re-capture reproduces
+    the golden the Rust tests pin.
+    """
+    python = b'TX="2" TXAL="0" TXPR="7.00" TXSM="79"'
+    gateway = b'TX="2" TXAL="0" TXPR="7.00" TXSM="72"'
+    assert data.count(python) == 1, "the Python oracle's output changed: review this patch"
+    return data.replace(python, gateway)
+
+
 def main() -> int:
     fixtures: list[tuple[Path, bytes]] = [
         (SCRIPT_DIR / "xml" / "shift_open.bin", shift_open_xml().encode("cp1251")),
@@ -379,7 +396,10 @@ def main() -> int:
         (SCRIPT_DIR / "xml" / "return.bin", return_xml().encode("cp1251")),
         (SCRIPT_DIR / "xml" / "z_report.bin", z_report_xml().encode("cp1251")),
         # W4-Z1 piece 8 — extended-shape fixtures
-        (SCRIPT_DIR / "xml" / "sell_extended.bin", sell_extended_xml().encode("cp1251")),
+        (
+            SCRIPT_DIR / "xml" / "sell_extended.bin",
+            after_line_discounts(sell_extended_xml().encode("cp1251")),
+        ),
         (SCRIPT_DIR / "xml" / "z_report_extended.bin", z_report_extended_xml().encode("cp1251")),
         (SCRIPT_DIR / "cms" / "deterministic_prefix.bin", cms_deterministic_prefix()),
         (SCRIPT_DIR / "prevhash" / "seed.bin", prevhash_seed()),

@@ -19,6 +19,18 @@ Per ADR-M2-3 + W4-C0 contract:
   spec-change action, not a regression-fix action.  Every re-capture
   goes through manual review of the new bytes + manifest diff.
 
+## Deliberate divergences from the Python oracle
+
+The Python gateway is retired; where the Rust gateway was since ruled to do otherwise, the
+golden is the Rust bytes and `regenerate.py` says exactly what was patched:
+
+- **Tax base after a line's own discounts** (bd PRRO_GATE-5xd, 2026-12-07) —
+  `xml/sell_extended.bin`, group 2: `TXSM="72"` (Python: `79`). Tax is charged on what the
+  buyer pays for the line, as in WebCheck and in the tax service's own client.
+- **Tax rounding as in WebCheck** (2026-12-07) changed no golden byte: none of the fixture
+  sums falls where WebCheck's digit-by-digit rounding differs from Python's half-to-even.
+  The reference for rounding is `webcheck_tax_rounding.tsv` here (WebCheck's own results).
+
 ## Wire-document mapping (W4-C0)
 
 `WebCheck CloseShift == DPS Z_REPORT (typCheck=2, doctype=80)`.
