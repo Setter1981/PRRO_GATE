@@ -104,6 +104,9 @@ pub struct Counts {
     pub matched: u64,
     /// Calls WebCheck accepted and the gateway refused at some step.
     pub diverged: u64,
+    /// Rehearsal only (`Config::include_refused`): calls WebCheck refused that were sent to the
+    /// gateway anyway. Whatever the gateway said, there is nothing to compare it with.
+    pub rehearsed: u64,
     /// Fiscal calls that were not sent, by the translator's code.
     pub not_mirrored: u64,
     /// Calls that make no fiscal document.
@@ -225,12 +228,19 @@ impl<G: Gateway> Runner<'_, G> {
                 // Over EVERYTHING that was sent for this call — the X report asked on the way
                 // to a cash-out included.
                 let all_ok = sent.iter().all(|step| step["ok"] == json!(true));
-                if all_ok {
+                let result = if crate::translate::refused_plainly(call) {
+                    counts.rehearsed += 1;
+                    "rehearsal"
+                } else if all_ok {
                     counts.matched += 1;
+                    "match"
                 } else {
                     counts.diverged += 1;
-                }
-                record["result"] = json!(if all_ok { "match" } else { "diverged" });
+                    "diverged"
+                };
+                record["result"] = json!(result);
+                record["webcheck_accepted"] = json!(call.accepted());
+                record["gateway_accepted"] = json!(all_ok);
                 record["steps"] = json!(sent);
                 record["notes"] = json!(notes);
             }

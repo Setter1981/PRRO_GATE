@@ -202,6 +202,7 @@ fn a_day_is_sent_in_order_and_the_drawer_is_emptied_with_what_the_gateway_holds(
         Counts {
             matched: 3,
             diverged: 0,
+            rehearsed: 0,
             not_mirrored: 0,
             ignored: 2,
             unreadable: 0
@@ -425,6 +426,7 @@ fn a_refusal_is_a_divergence_in_the_journal_and_the_run_goes_on() {
         Counts {
             matched: 2,
             diverged: 1,
+            rehearsed: 0,
             not_mirrored: 0,
             ignored: 0,
             unreadable: 0
@@ -479,6 +481,7 @@ fn an_empty_drawer_or_a_refused_x_report_sends_no_cash_out_but_still_closes_the_
         Counts {
             matched: 1,
             diverged: 1,
+            rehearsed: 0,
             not_mirrored: 0,
             ignored: 0,
             unreadable: 0
@@ -513,6 +516,7 @@ fn calls_that_are_not_mirrored_are_journalled_with_their_code_and_nothing_is_sen
         Counts {
             matched: 1,
             diverged: 0,
+            rehearsed: 0,
             not_mirrored: 1,
             ignored: 0,
             unreadable: 1
@@ -722,4 +726,103 @@ fn a_state_file_that_cannot_be_read_is_not_mistaken_for_a_fresh_start() {
         "{stop:?}"
     );
     assert!(gateway.sent.is_empty());
+}
+
+// ── rehearsal: WebCheck cannot work on this stand ────────────────────────────────────────────
+
+fn refused(mut spool_line: String) -> String {
+    spool_line = spool_line.replace("\"ret\":\"true\"", "\"ret\":\"false\"");
+    assert!(spool_line.contains("\"ret\":\"false\""));
+    spool_line
+}
+
+#[test]
+fn in_a_rehearsal_calls_webcheck_refused_are_sent_too_and_journalled_as_rehearsal() {
+    let mut rig = Rig::new();
+    rig.config.include_refused = true;
+    rig.write(&[
+        refused(open_shift(1)),
+        refused(sale(2)),
+        refused(z_report(3, "0")),
+    ]);
+    let mut gateway = Fake::new(|command: &Value| {
+        if command["command_type"] == "SELL" {
+            refusal(422, "CASH_CAP_EXCEEDED")
+        } else {
+            accepts_everything(command)
+        }
+    });
+
+    let counts = rig.pass(&mut gateway).expect("pass");
+
+    // The refused shift open still opens the shift for what follows.
+    assert_eq!(gateway.kinds(), ["SHIFT_OPEN", "SELL", "Z_REPORT"]);
+    assert!(gateway.sent.iter().all(|c| c["cashier_id"] == CASHIER));
+    assert_eq!(
+        counts,
+        Counts {
+            matched: 0,
+            diverged: 0,
+            rehearsed: 3,
+            not_mirrored: 0,
+            ignored: 0,
+            unreadable: 0
+        }
+    );
+    let journal = rig.journal_lines();
+    assert!(journal
+        .iter()
+        .all(|r| r["result"] == "rehearsal" && r["webcheck_accepted"] == false));
+    assert_eq!(journal[0]["gateway_accepted"], true);
+    assert_eq!(journal[1]["gateway_accepted"], false);
+    assert_eq!(journal[1]["steps"][0]["error_code"], "CASH_CAP_EXCEEDED");
+}
+
+#[test]
+fn without_the_rehearsal_flag_a_refused_call_is_never_sent_and_one_that_threw_never_is_at_all() {
+    let rig = Rig::new();
+    rig.write(&[refused(open_shift(1))]);
+    let mut gateway = Fake::new(accepts_everything);
+    let counts = rig.pass(&mut gateway).expect("pass");
+    assert!(gateway.sent.is_empty());
+    assert_eq!(counts.not_mirrored, 1);
+    assert_eq!(rig.journal_lines()[0]["code"], "WEBCHECK_REFUSED");
+
+    // Even in a rehearsal, a call that threw is not sent: there is no telling what it did.
+    let mut rig = Rig::new();
+    rig.config.include_refused = true;
+    let threw = open_shift(1)
+        .replace("\"ret\":\"true\"", "\"ret\":null")
+        .replace("\"error\":null", "\"error\":\"System.Exception: x\"");
+    assert!(threw.contains("System.Exception") && threw.contains("\"ret\":null"));
+    rig.write(&[threw]);
+    let mut gateway = Fake::new(accepts_everything);
+    let counts = rig.pass(&mut gateway).expect("pass");
+    assert!(gateway.sent.is_empty());
+    assert_eq!(counts.not_mirrored, 1);
+}
+
+#[test]
+fn an_accepted_call_in_a_rehearsal_is_still_compared() {
+    let mut rig = Rig::new();
+    rig.config.include_refused = true;
+    rig.write(&[open_shift(1), refused(sale(2))]);
+
+    let counts = rig.pass(&mut Fake::new(accepts_everything)).expect("pass");
+
+    assert_eq!(
+        counts,
+        Counts {
+            matched: 1,
+            diverged: 0,
+            rehearsed: 1,
+            not_mirrored: 0,
+            ignored: 0,
+            unreadable: 0
+        }
+    );
+    let journal = rig.journal_lines();
+    assert_eq!(journal[0]["result"], "match");
+    assert_eq!(journal[0]["webcheck_accepted"], true);
+    assert_eq!(journal[1]["result"], "rehearsal");
 }

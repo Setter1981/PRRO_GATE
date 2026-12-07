@@ -31,6 +31,8 @@ options:
                         (repeatable; form 1 is CASH unless overridden)
   --cashier-map A=B     cashier named in the spool -> cashier registered on the gateway
                         (repeatable; an unlisted cashier is sent as it is)
+  --include-refused     REHEARSAL: also mirror the calls WebCheck answered false to (for a stand
+                        where WebCheck itself cannot work); such calls are journalled as 'rehearsal'
   --summary             translate only: print only the counts - no receipt content, safe to share
 ";
 
@@ -67,6 +69,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
         match arg.as_str() {
             "--summary" => options.summary_only = true,
             "--follow" => options.follow = true,
+            "--include-refused" => options.config.include_refused = true,
             "--gateway" | "--state" | "--journal" => {
                 let value = rest
                     .next()
@@ -217,6 +220,7 @@ fn run_command(options: &Options, out: &mut dyn Write) -> Result<(), String> {
                 "pass": {
                     "match": counts.matched,
                     "diverged": counts.diverged,
+                    "rehearsed": counts.rehearsed,
                     "not_mirrored": counts.not_mirrored,
                     "ignored": counts.ignored,
                     "unreadable_lines": counts.unreadable,

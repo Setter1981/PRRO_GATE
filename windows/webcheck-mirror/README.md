@@ -58,6 +58,7 @@ pass and exits; with it, it keeps watching the folder (once a second) until stop
 | HTTP 202 | "Accepted, still working": asked again with the same key (5 times, 2 s apart), then treated as unreachable. |
 | Cash before Z | When 1C passes `shiftCashInOut="1"`: the gateway is asked what its drawer holds (`X_REPORT`) and exactly that is taken out (`SERVICE_OUT`) — the gateway's amount, not WebCheck's. |
 | `--cashier-map A=B` | Send cashier `A` of the spool as cashier `B`. For a rehearsal where the gateway holds another cashier's key than the one 1C works under. |
+| `--include-refused` | **Rehearsal.** Also send the calls WebCheck answered `false` to — for a stand where WebCheck itself cannot work (WebCheck 6.0.8 cannot reach the DPS *demo* server at all: the server takes TLS 1.3 only, WebCheck's gRPC library speaks 1.2 at most). Such calls are journalled as `rehearsal` with `webcheck_accepted: false` — they are 1C's real calls run through the gateway, not a comparison. A call that threw is still never sent. |
 
 **The journal** (`--journal`, one JSON line per fiscal call) is the result of the parallel run:
 
@@ -114,7 +115,6 @@ cannot express today.
 |---|---|---|
 | `LINE_SUM_NOT_WHOLE_KOPECKS` | quantity × price of a line is not a whole number of kopecks (weighed goods: 0.357 × 45.90). WebCheck rounds; the gateway refuses such a line (`SUM_NOT_DIVISIBLE`). | gateway |
 | `NON_NUMERIC_ITEM_CODE` | The line's `code` is not a number. The gateway's item code is numeric and mandatory. | gateway |
-| `EXCISE_TAX_GROUP_NOT_MAPPED` | Tax groups ГА / ГБ / ДА (VAT + excise). How the gateway wants them is not settled. | mirror |
 | `SERVICE_RECEIPT_NOT_MAPPED` | `operationtype` ±8. | mirror |
 | `EPZ_NOT_MAPPED` | `EPZtoCash` — cash advance from a card. | mirror |
 | `ADVANCE_LINE_NOT_MAPPED` | A line with `avans`. | mirror |
@@ -128,7 +128,9 @@ cannot express today.
 
 Known simplifications of what IS sent:
 
-- The tax group is WebCheck's own group number (А=1, Б=2, В=3, Е=8, Ж=9, З=10, К=11, Л=12).
+- The tax group is WebCheck's own group number (А=1, Б=2, В=3, ГА=4, ГБ=5, ДА=6, Е=8, Ж=9, З=10,
+  К=11, Л=12). The excise groups 4–6 go as plain numbers too: sales with each of them, an excise
+  stamp and a UKTZED code were accepted by the DPS demo server on 2026-12-07.
   What rate that number means on the gateway side is the register's tax mapping there.
 - Header and footer text lines, the amount tendered (`smb`), cash rounding and acquirer data on
   an ordinary sale are not sent.

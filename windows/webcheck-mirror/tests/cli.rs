@@ -532,7 +532,7 @@ fn run_sends_the_day_under_the_mapped_cashier_reports_the_pass_and_then_has_noth
     assert_eq!(
         stdout_lines(&first),
         [
-            serde_json::json!({"pass": {"match": 2, "diverged": 0, "not_mirrored": 0, "ignored": 1, "unreadable_lines": 0}})
+            serde_json::json!({"pass": {"match": 2, "diverged": 0, "rehearsed": 0, "not_mirrored": 0, "ignored": 1, "unreadable_lines": 0}})
         ]
     );
     let sent = received.lock().unwrap().clone();
@@ -556,7 +556,7 @@ fn run_sends_the_day_under_the_mapped_cashier_reports_the_pass_and_then_has_noth
     assert_eq!(
         stdout_lines(&second),
         [
-            serde_json::json!({"pass": {"match": 0, "diverged": 0, "not_mirrored": 0, "ignored": 0, "unreadable_lines": 0}})
+            serde_json::json!({"pass": {"match": 0, "diverged": 0, "rehearsed": 0, "not_mirrored": 0, "ignored": 0, "unreadable_lines": 0}})
         ]
     );
     assert_eq!(received.lock().unwrap().len(), 2);
@@ -631,7 +631,7 @@ fn follow_keeps_watching_reports_only_passes_that_did_something_and_picks_up_new
         serde_json::from_str(&next(20).expect("second pass line")).unwrap();
     assert_eq!(
         second["pass"],
-        serde_json::json!({"match": 1, "diverged": 0, "not_mirrored": 0, "ignored": 1, "unreadable_lines": 0})
+        serde_json::json!({"match": 1, "diverged": 0, "rehearsed": 0, "not_mirrored": 0, "ignored": 1, "unreadable_lines": 0})
     );
     assert_eq!(next(3), None);
     // Still running — it does not exit on its own.

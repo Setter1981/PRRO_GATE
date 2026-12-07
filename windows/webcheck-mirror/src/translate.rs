@@ -33,6 +33,10 @@ pub struct Config {
     /// a cashier that is not listed is sent as it is. For a rehearsal where the gateway holds
     /// another cashier's key than the one 1C works under.
     pub cashier_map: BTreeMap<String, String>,
+    /// REHEARSAL: also mirror the calls WebCheck answered `false` to. For a stand where
+    /// WebCheck cannot work at all (its DPS client cannot reach the demo server) and the point
+    /// is to run 1C's real calls through the gateway — not to compare the two.
+    pub include_refused: bool,
 }
 
 impl Config {
@@ -52,6 +56,7 @@ impl Config {
             fn_map: BTreeMap::new(),
             pay_map,
             cashier_map: BTreeMap::new(),
+            include_refused: false,
         }
     }
 }
@@ -194,7 +199,10 @@ pub fn translate(call: &SpoolCall, config: &Config, session: &mut Session) -> Ou
     if !FISCAL_VERBS.contains(&call.verb.as_str()) {
         return Outcome::Ignored;
     }
-    if !call.accepted() {
+    // In a rehearsal a plain refusal (`false`) is mirrored all the same; a call that threw
+    // never is — there is no telling what state it left.
+    let rehearsed = config.include_refused && refused_plainly(call);
+    if !call.accepted() && !rehearsed {
         // WebCheck refused (or threw): no document was made on the production side, so
         // there is nothing to make on ours.
         let why = call
@@ -368,6 +376,11 @@ pub fn translate(call: &SpoolCall, config: &Config, session: &mut Session) -> Ou
             "the gateway decides online/offline by itself",
         ),
     }
+}
+
+/// WebCheck answered `false` — a refusal, as opposed to an exception or a missing answer.
+pub fn refused_plainly(call: &SpoolCall) -> bool {
+    call.error.is_none() && call.ret.as_deref() == Some("false")
 }
 
 fn mirror(steps: Vec<Step>, notes: Vec<String>) -> Outcome {
@@ -626,10 +639,11 @@ fn tax_group(text: &str) -> Result<u8, &'static str> {
         }
     };
     match number {
-        // ГА / ГБ / ДА combine VAT with excise; how the gateway wants them (`dual_tax_mode`)
-        // is not settled, so they are not sent as if they were plain groups.
-        4..=6 => Err("EXCISE_TAX_GROUP_NOT_MAPPED"),
-        1..=3 | 8..=12 => Ok(number),
+        // 4–6 are ГА / ГБ / ДА, VAT combined with excise. The gateway's tax table carries each
+        // as ONE group with both rates, so the number alone is enough — driven live on
+        // 2026-12-07: sales with groups 4, 5 and 6, an excise stamp and a UKTZED code were
+        // accepted by the DPS demo server. 7 (ДБ) is refused by WebCheck itself.
+        1..=6 | 8..=12 => Ok(number),
         _ => Err("TAX_GROUP_UNKNOWN"),
     }
 }

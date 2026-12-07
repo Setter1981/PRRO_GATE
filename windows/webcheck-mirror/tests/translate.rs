@@ -326,6 +326,14 @@ fn tax_letters_cyrillic_latin_and_numbers_map_to_webchecks_group_numbers() {
         ("К", 11),
         ("k", 11),
         ("Л", 12),
+        // VAT + excise: one group number each, as the gateway's tax table has them.
+        ("ГА", 4),
+        ("ga", 4),
+        ("4", 4),
+        ("ГБ", 5),
+        ("gb", 5),
+        ("ДА", 6),
+        ("da", 6),
         ("l", 12),
         (" 12 ", 12),
     ];
@@ -340,10 +348,6 @@ fn tax_letters_cyrillic_latin_and_numbers_map_to_webchecks_group_numbers() {
         );
     }
     for (letter, expected) in [
-        ("ГА", "EXCISE_TAX_GROUP_NOT_MAPPED"),
-        ("gb", "EXCISE_TAX_GROUP_NOT_MAPPED"),
-        ("ДА", "EXCISE_TAX_GROUP_NOT_MAPPED"),
-        ("5", "EXCISE_TAX_GROUP_NOT_MAPPED"),
         ("ДБ", "TAX_GROUP_UNKNOWN"),
         ("db", "TAX_GROUP_UNKNOWN"),
         ("7", "TAX_GROUP_UNKNOWN"),
