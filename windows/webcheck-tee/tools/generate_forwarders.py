@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Generate the tee's forwarding methods from WebCheck's decompiled API class.
+"""Generate the tee's forwarding methods from the list of the interface's methods.
 
     python3 windows/webcheck-tee/tools/generate_forwarders.py            # rewrite
     python3 windows/webcheck-tee/tools/generate_forwarders.py --check    # exit 1 if stale
 
-Input : docs/webcheck_reverse_v2/WebCheck/ClassFiscal.cs (WebCheck 6.0.8, decompiled)
+Input : tools/classfiscal_methods.txt   one line per public method of the COM interface
 Output: src/ClassFiscalTee.Forwarders.g.cs   one forwarding method per public method
         tests/FakeWebCheck.g.cs              a stand-in "real WebCheck" with the same methods,
                                              used by the tests to prove each call arrives intact
@@ -14,34 +14,38 @@ import re
 import sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[3]
-SOURCE = ROOT / "docs/webcheck_reverse_v2/WebCheck/ClassFiscal.cs"
+SOURCE = ROOT / "windows/webcheck-tee/tools/classfiscal_methods.txt"
 TEE = ROOT / "windows/webcheck-tee/src/ClassFiscalTee.Forwarders.g.cs"
 FAKE = ROOT / "windows/webcheck-tee/tests/FakeWebCheck.g.cs"
 
 HEADER = (
-    "// GENERATED from docs/webcheck_reverse_v2/WebCheck/ClassFiscal.cs (WebCheck 6.0.8) by\n"
+    "// GENERATED from windows/webcheck-tee/tools/classfiscal_methods.txt by\n"
     "// windows/webcheck-tee/tools/generate_forwarders.py. Do not edit by hand.\n"
 )
 
 
 def signatures():
-    src = SOURCE.read_text(encoding="utf-8")
-    found = re.findall(r"^\tpublic (bool|string|TypErrStrUpdate) ([A-Za-z_]+)\(([^)]*)\)", src, re.M)
-    # Every public method must be recognised: a method this pattern skipped would be missing
-    # from the tee, and 1C's call to it would fail where WebCheck's own would not.
-    every = re.findall(r"^\tpublic (?!ClassFiscal\()[\w<>\[\]]+ [A-Za-z_]+\(", src, re.M)
-    if len(found) != len(every):
-        sys.exit(f"generator: {len(every)} public methods in the source, {len(found)} recognised")
     out = []
-    for ret, name, params in found:
+    for number, line in enumerate(SOURCE.read_text(encoding="utf-8").splitlines(), start=1):
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        # Every line must be recognised: a method this pattern skipped would be missing from
+        # the tee, and 1C's call to it would fail where the real object's would not.
+        m = re.fullmatch(r"(bool|string|object) ([A-Za-z_]+)\(([^)]*)\)", line)
+        if not m:
+            sys.exit(f"generator: {SOURCE.name}:{number}: not a method line: {line!r}")
+        ret, name, params = m.groups()
         decl, names = [], []
         for p in (x.strip() for x in params.split(",") if x.strip()):
-            m = re.fullmatch(r'string ([A-Za-z_]+)( = "")?', p)
-            if not m:
+            pm = re.fullmatch(r'string ([A-Za-z_]+)( = "")?', p)
+            if not pm:
                 sys.exit(f"generator: unsupported parameter {p!r} in {name}")
-            names.append(m.group(1))
-            decl.append(f"string {m.group(1)}" + (' = ""' if m.group(2) else ""))
+            names.append(pm.group(1))
+            decl.append(f"string {pm.group(1)}" + (' = ""' if pm.group(2) else ""))
         out.append((ret, name, decl, names))
+    if len({name for _, name, _, _ in out}) != len(out):
+        sys.exit("generator: a method is listed twice")
     return out
 
 
