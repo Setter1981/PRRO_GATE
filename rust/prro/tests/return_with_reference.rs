@@ -306,3 +306,49 @@ fn the_reference_is_read_from_a_payload_only_when_it_is_there() {
     assert_eq!(return_reference_of("not json"), None);
     assert_eq!(return_reference_of("{}"), None);
 }
+
+// ── what the client is told ──────────────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn the_ingress_answers_422_with_a_code_for_each_refusal_and_lets_a_good_return_through() {
+    use prro::db::models::enums::Protocol;
+    use prro::db::models::ids::DriverId;
+    use prro::runtime::ingress::handler::{handle_command, IngressBody};
+    use prro::runtime::ingress::seam::UnimplementedWritePath;
+
+    let (_dir, main, secure) = pools().await;
+    let post = |cmd: CanonicalCommand| {
+        let (main, secure) = (main.clone(), secure.clone());
+        async move {
+            let reply = handle_command(
+                &cmd,
+                FN,
+                DriverId::new("drv-1").unwrap(),
+                Protocol::Rest,
+                &main,
+                &secure,
+                &UnimplementedWritePath,
+            )
+            .await;
+            let code = match reply.body {
+                IngressBody::Error(e) => e.error_code,
+                other => panic!("expected an error body from the stub write path, got {other:?}"),
+            };
+            (reply.http_status, code)
+        }
+    };
+
+    assert_eq!(
+        post(command("RETURN", json!("30404 12345"))).await,
+        (422, "RETURN_CHECK_NUMBER_INVALID".to_owned())
+    );
+    assert_eq!(
+        post(command("SELL", json!(ORIGINAL))).await,
+        (422, "RETURN_CHECK_NUMBER_NOT_SUPPORTED".to_owned())
+    );
+    // A return with a reference reaches the write path (the stub answers 501).
+    assert_eq!(
+        post(command("RETURN", json!(ORIGINAL))).await,
+        (501, "NOT_IMPLEMENTED".to_owned())
+    );
+}
