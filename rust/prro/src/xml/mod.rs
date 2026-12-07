@@ -350,23 +350,19 @@ pub enum CalcTaxError {
 /// `tests/goldens/webcheck_tax_rounding.tsv`) for sums below 10^14 kopecks —
 /// above that WebCheck's own `double` runs out of digits.
 ///
+/// `denominator` is positive (callers pass `10000 + a non-negative rate`).
 /// `None` on arithmetic overflow.  Symmetric around zero.
 fn round_like_webcheck(numerator: i128, denominator: i128) -> Option<i64> {
-    if denominator <= 0 {
-        return None;
-    }
     let magnitude = numerator.checked_abs()?;
-    let doubled = denominator.checked_mul(2)?;
     let mut n = magnitude
         .checked_mul(2)?
         .checked_mul(10_000_000)?
         .checked_add(denominator)?
-        / doubled;
+        .checked_div(denominator.checked_mul(2)?)?;
     for _ in 0..7 {
         n = (n + 5) / 10;
     }
-    let rounded = i64::try_from(n).ok()?;
-    Some(if numerator < 0 { -rounded } else { rounded })
+    i64::try_from(n * numerator.signum()).ok()
 }
 
 /// W4-Z1 piece 5 — `_calc_tax` per ФСКО TXAL formulas (the formulas of
@@ -420,32 +416,19 @@ pub fn calc_tax(
 
     let g = i128::from(group_sum);
     let (r, d) = (bps(txpr), bps(dtpr));
+    // A zero rate needs no special case: `amount × 0 / base` is 0.
     match txal {
-        0 => {
-            let txsm = if txpr > 0.0 { part(g, r, 10_000)? } else { 0 };
-            Ok((txsm, 0))
-        }
+        0 => Ok((part(g, r, 10_000)?, 0)),
         1 => {
-            let dtsm = if dtpr > 0.0 {
-                round_like_webcheck(g.checked_mul(d).ok_or_else(overflow)?, 10_000)
-                    .ok_or_else(overflow)?
-            } else {
-                0
-            };
-            let txsm = if txpr > 0.0 {
-                part(g + i128::from(dtsm), r, 10_000)?
-            } else {
-                0
-            };
+            // Excise on top of the amount: `g × d / 100%` (no rate in the base).
+            let dtsm = round_like_webcheck(g.checked_mul(d).ok_or_else(overflow)?, 10_000)
+                .ok_or_else(overflow)?;
+            let txsm = part(g + i128::from(dtsm), r, 10_000)?;
             Ok((txsm, dtsm))
         }
         2 => {
-            let dtsm = if dtpr > 0.0 { part(g, d, 10_000)? } else { 0 };
-            let txsm = if txpr > 0.0 {
-                part(g - i128::from(dtsm), r, 10_000)?
-            } else {
-                0
-            };
+            let dtsm = part(g, d, 10_000)?;
+            let txsm = part(g - i128::from(dtsm), r, 10_000)?;
             Ok((txsm, dtsm))
         }
         other => Err(CalcTaxError::UnsupportedAlgorithm(other)),

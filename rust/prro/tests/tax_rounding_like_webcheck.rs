@@ -98,8 +98,17 @@ fn excise_inside_the_price_is_rounded_the_same_way_and_vat_follows_it() {
     assert_eq!(calc_tax(10, 20.0, 5.0, 2).unwrap(), (2, 1));
     // TXAL=1, excise on top: 10×5/100 = 0.5 → 1; VAT (10 + 1)×20/120 = 1.83 → 2.
     assert_eq!(calc_tax(10, 20.0, 5.0, 1).unwrap(), (2, 1));
-    // No excise rate: nothing.
+    // 1.00, where adding and subtracting the excise give different VAT:
+    // TXAL=2: excise 100×5/105 = 4.76 → 5; VAT (100 − 5)×20/120 = 15.83 → 16.
+    assert_eq!(calc_tax(100, 20.0, 5.0, 2).unwrap(), (16, 5));
+    // TXAL=1: excise 100×5/100 = 5; VAT (100 + 5)×20/120 = 17.5 → 18.
+    assert_eq!(calc_tax(100, 20.0, 5.0, 1).unwrap(), (18, 5));
+    // No excise rate: nothing — and no VAT rate: nothing.
     assert_eq!(calc_tax(15, 20.0, 0.0, 2).unwrap(), (3, 0));
+    assert_eq!(calc_tax(15, 20.0, 0.0, 1).unwrap(), (3, 0));
+    assert_eq!(calc_tax(100, 0.0, 5.0, 2).unwrap(), (0, 5));
+    assert_eq!(calc_tax(100, 0.0, 5.0, 1).unwrap(), (0, 5));
+    assert_eq!(calc_tax(100, 0.0, 0.0, 0).unwrap(), (0, 0));
 }
 
 #[test]
