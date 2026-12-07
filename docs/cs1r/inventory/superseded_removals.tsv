@@ -48,8 +48,9 @@
 # them; superseded by `tax_rounding_like_webcheck::an_exact_half_kopeck_rounds_up_not_to_even`.
 # Pruned once #412 merged (origin/main eace4042).
 #
-# Pending vs origin/main (prune once merged):
-#   * 1 row — the pin that a RETURN carrying `return_check_number` is REFUSED (STOP-R1) was retired
-#     when the reference found its wire slot: WebCheck passes it in the request, `Check.id_cancel`
-#     (operator request 2026-12-07: returns with a reference to the original receipt).
-prro	runtime::ingress::handler::tests::return_with_return_check_number_is_rejected_422_without_inbox_row	prro::return_with_reference	a_return_keeps_its_reference_in_the_stored_payload	a RETURN's return_check_number is carried to DPS as Check.id_cancel, no longer refused
+# Pruned since: 1 row (#417) — `handler::tests::return_with_return_check_number_is_rejected_422_without_inbox_row`,
+# retired when a RETURN's `return_check_number` began to be carried to DPS (`Check.id_cancel`);
+# superseded by `return_with_reference::a_return_keeps_its_reference_in_the_stored_payload`.
+# Pruned once #417 merged (origin/main f0a33a22).
+#
+# The registry is currently EMPTY (no removals pending vs origin/main).
