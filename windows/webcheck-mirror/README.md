@@ -132,8 +132,13 @@ Known simplifications of what IS sent:
   К=11, Л=12). The excise groups 4–6 go as plain numbers too: sales with each of them, an excise
   stamp and a UKTZED code were accepted by the DPS demo server on 2026-12-07.
   What rate that number means on the gateway side is the register's tax mapping there.
-- Header and footer text lines, the amount tendered (`smb`), cash rounding and acquirer data on
-  an ordinary sale are not sent.
+- Header and footer text lines, the amount tendered (`smb`) and cash rounding are not sent.
+- **The bank terminal's requisites** (`<l pa pb pc pd pe psnm rrn pf>`: acquirer, terminal, kind
+  of operation, masked card number, authorisation code, payment system, RRN, commission) ARE
+  sent, on every non-cash payment of the receipt, as the gateway's `acquirer_slip`. The gateway
+  does not accept them on an ordinary sale yet — it refuses such a receipt whole
+  (`ACQUIRER_SLIP_DEFERRED`; accepting them is coupled to the card section of its Z report).
+  Until it does, `--drop-acquirer-slip` sends card receipts without them, with a note.
 - Idempotency key = `wcmirror:<ts>:<pid>:<n>` of the recorded call, so replaying a spool
   repeats the same keys.
 

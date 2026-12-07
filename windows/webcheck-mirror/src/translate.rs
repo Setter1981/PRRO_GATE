@@ -37,6 +37,11 @@ pub struct Config {
     /// WebCheck cannot work at all (its DPS client cannot reach the demo server) and the point
     /// is to run 1C's real calls through the gateway — not to compare the two.
     pub include_refused: bool,
+    /// TEMPORARY: leave the card terminal's requisites out of a receipt. Until the gateway
+    /// accepts them on an ordinary sale it refuses such a receipt whole
+    /// (`ACQUIRER_SLIP_DEFERRED`); with this set the receipt goes without them, and says so in
+    /// its notes.
+    pub drop_acquirer_slip: bool,
 }
 
 impl Config {
@@ -64,6 +69,7 @@ impl Config {
             pay_map,
             cashier_map: BTreeMap::new(),
             include_refused: false,
+            drop_acquirer_slip: false,
         }
     }
 }
@@ -573,6 +579,16 @@ fn receipt(
         return not_mirrored("BAD_LINE", "the receipt has no lines");
     }
 
+    // What the bank terminal answered. 1C puts it on the receipt as ONE `<l pa pb pc pd pe
+    // psnm rrn pf/>` element and WebCheck writes it onto every non-cash payment row
+    // (StringXML.cs, `DopTegE`): PA acquirer/merchant, PB terminal, PC kind of operation, PD
+    // masked card number, PE authorisation code, PSNM payment system, RRN, PF commission.
+    let slip = match acquirer_slip(check) {
+        Ok(slip) => slip,
+        Err(outcome) => return outcome,
+    };
+    let mut slip_dropped = false;
+
     let mut payments = Vec::new();
     for payment in elements(check, "payment") {
         let Ok(id) = attr(payment, "id").map_or("", str::trim).parse::<u32>() else {
@@ -589,7 +605,21 @@ fn receipt(
         let Some(kind) = config.pay_map.get(&id) else {
             return not_mirrored("PAYMENT_FORM_NOT_MAPPED", format!("payment form {id}"));
         };
-        payments.push(json!({"type": kind, "amount_kopecks": amount}));
+        let mut leg = json!({"type": kind, "amount_kopecks": amount});
+        if let (Some(slip), false) = (&slip, kind == "CASH") {
+            if config.drop_acquirer_slip {
+                slip_dropped = true;
+            } else {
+                let mut slip = slip.clone();
+                // The gateway cross-checks the slip against the payment form it rides on.
+                slip["payment_form_index"] = json!(id);
+                leg["acquirer_slip"] = slip;
+            }
+        }
+        payments.push(leg);
+    }
+    if slip_dropped {
+        notes.push("the card terminal's requisites are not sent (--drop-acquirer-slip)".to_owned());
     }
 
     let (command, direction, totals) = if is_return {
@@ -617,6 +647,40 @@ fn receipt(
         ))],
         notes,
     )
+}
+
+/// The card terminal's requisites of a receipt, as the gateway's `AcquirerSlip` (`dto.rs`) —
+/// or `None` when the receipt carries none. The correspondence is the one the gateway already
+/// uses for a cash advance (`convert.rs`, `CashAdvanceEpz`), taken from WebCheck itself.
+/// `payment_form_index` is filled per payment by the caller.
+fn acquirer_slip(check: roxmltree::Node<'_, '_>) -> Result<Option<Value>, Outcome> {
+    let Some(element) = elements(check, "l").find(|l| {
+        ["pa", "pb", "pc", "pd", "pe", "psnm", "rrn"]
+            .iter()
+            .any(|name| attr(*l, name).is_some_and(|v| !v.trim().is_empty()))
+    }) else {
+        return Ok(None);
+    };
+    let text = |name: &str| attr(element, name).map_or("", str::trim).to_owned();
+    let fee = match attr(element, "pf").map(str::trim) {
+        None | Some("") => 0,
+        Some(amount) => {
+            decimal::kopecks(amount).map_err(|e| bad_number("the terminal commission (pf)", &e))?
+        }
+    };
+    Ok(Some(json!({
+        "payment_form_index": 0,
+        "merchant_id": text("pa"),
+        "terminal_id": text("pb"),
+        "operation_type": text("pc"),
+        "pan": text("pd"),
+        "approval_code": text("pe"),
+        "payment_system": text("psnm"),
+        "transaction_code": text("rrn"),
+        "fee_kopecks": fee,
+        "cashier_signature_placeholder": false,
+        "cardholder_signature_placeholder": false,
+    })))
 }
 
 /// WebCheck's tax letter or number → its tax-group number (`Directorys.cs`, `ABCtoNUM`):

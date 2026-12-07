@@ -33,6 +33,8 @@ options:
                         (repeatable; an unlisted cashier is sent as it is)
   --include-refused     REHEARSAL: also mirror the calls WebCheck answered false to (for a stand
                         where WebCheck itself cannot work); such calls are journalled as 'rehearsal'
+  --drop-acquirer-slip  TEMPORARY: send card receipts without the terminal's requisites (until
+                        the gateway accepts them on a sale it refuses such a receipt whole)
   --summary             translate only: print only the counts - no receipt content, safe to share
 ";
 
@@ -70,6 +72,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
             "--summary" => options.summary_only = true,
             "--follow" => options.follow = true,
             "--include-refused" => options.config.include_refused = true,
+            "--drop-acquirer-slip" => options.config.drop_acquirer_slip = true,
             "--gateway" | "--state" | "--journal" => {
                 let value = rest
                     .next()
