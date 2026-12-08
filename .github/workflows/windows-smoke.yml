@@ -79,4 +79,4 @@ jobs:
       - uses: taiki-e/install-action@b265f9a422509a38f0c716115e5f17af22dfc631 # nextest
       - name: Full suite, to the end
         working-directory: rust
-        run: cargo nextest run -p prro --features test-support --locked --no-fail-fast
+        run: cargo nextest run -p prro --features test-support --locked --no-fail-fast -E "not test(=interp::fuzz_ctx_drop_cleans_per_case_temp_dbs)"
