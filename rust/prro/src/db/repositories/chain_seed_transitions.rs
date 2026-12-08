@@ -82,10 +82,13 @@ pub async fn insert_seed_transition_tx(
 /// has never had a non-doc seed advance.
 ///
 /// Returns `(new_seed, lnd_at_write)`.  Newest-first ordering is
-/// `lnd_at_write DESC, created_at DESC` (the index `ix_chain_seed_transitions_fn_lnd`
+/// `lnd_at_write DESC, rowid DESC` (the index `ix_chain_seed_transitions_fn_lnd`
 /// covers the leading key): a later replenish always records a `lnd_at_write` >= an
-/// earlier one under the single-writer frame, and `created_at DESC` breaks any
-/// same-ordinal tie deterministically toward the most-recently-written row.
+/// earlier one under the single-writer frame, and within one ordinal the newest is the
+/// row WRITTEN LAST.  `rowid` only grows here (the table is append-only: no UPDATE, no
+/// DELETE).  The wall clock (`created_at`) is deliberately NOT part of the order: a clock
+/// that steps backwards between two requests at one ordinal would make the older one
+/// look newer (`tests/chain_seed_witness_order.rs`).
 ///
 /// The `new_seed` BLOB length is not re-validated here (schema stores exactly the
 /// 32 bytes [`insert_seed_transition_tx`] wrote); the projection's downstream
@@ -100,7 +103,7 @@ where
     let row: Option<(Vec<u8>, i64)> = sqlx::query_as(
         "SELECT new_seed, lnd_at_write FROM chain_seed_transitions \
          WHERE fiscal_number = ? \
-         ORDER BY lnd_at_write DESC, created_at DESC, rowid DESC \
+         ORDER BY lnd_at_write DESC, rowid DESC \
          LIMIT 1",
     )
     .bind(fiscal_number)
