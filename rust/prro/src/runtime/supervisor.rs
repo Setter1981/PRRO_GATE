@@ -464,7 +464,7 @@ where
     // (behaviourally pinned in `tests/a3_final_binding_flip.rs` — a revert to
     // `UnimplementedWritePath` fails the pin, which a raw `Arc::new` swap did not).
     let write_path: Arc<dyn WritePathEntry> = production_write_path_live(app.clone(), live.clone());
-    let bound_ingress = bind_rest_ingress(&app, &write_path, &registry).await?;
+    let bound_ingress = bind_rest_ingress(&app, &write_path, &registry, &live).await?;
 
     // ── 5d: spawn the drain + return-online tick loops ──
     // The FN set is fixed at registry build time (read-only post-boot), so
@@ -603,15 +603,31 @@ where
             ),
         ));
     }
+    // Every listener is served through a front (`server::front`). A Ready one is activated
+    // here, before it is served, so it answers exactly as the plain ingress router does; a
+    // NotProvisioned one stays empty (`503 FN_NOT_PROVISIONED`, no state held). The
+    // activators of the empty fronts are kept, by fiscal number, for the life of the
+    // service: bringing a register up without a restart will activate its front (hot add,
+    // slice 2). Until then nothing reads `inactive_fronts`.
+    let mut inactive_fronts: HashMap<String, server::FrontActivator> = HashMap::new();
     for (listener, front, name) in bound_ingress {
-        let handle = match front {
+        let front_router = match front {
             IngressFront::Ready(state) => {
-                tokio::spawn(server::serve(listener, *state, shutdown_rx.clone()))
+                let (activator, front_router) = server::front(state.listener_fn.clone());
+                activator.activate(*state);
+                front_router
             }
-            IngressFront::NotProvisioned { fiscal_number } => tokio::spawn(
-                server::serve_unprovisioned(listener, fiscal_number, shutdown_rx.clone()),
-            ),
+            IngressFront::NotProvisioned { fiscal_number } => {
+                let (activator, front_router) = server::front(fiscal_number.clone());
+                inactive_fronts.insert(fiscal_number, activator);
+                front_router
+            }
         };
+        let handle = tokio::spawn(server::serve_front(
+            listener,
+            front_router,
+            shutdown_rx.clone(),
+        ));
         tasks.push(SupervisedTask::graceful(name, handle));
     }
 
@@ -628,7 +644,10 @@ where
 
     // F1 + F2: hand the wait/teardown lifecycle to the generalized (test-
     // injectable) supervise core over the full named task set.
-    supervise_task_set(app, shutdown, shutdown_tx, tasks).await
+    let outcome = supervise_task_set(app, shutdown, shutdown_tx, tasks).await;
+    // The empty fronts' activators lived as long as their listeners.
+    drop(inactive_fronts);
+    outcome
 }
 
 /// What a bound `RestHttp` listener serves.
@@ -663,6 +682,7 @@ async fn bind_rest_ingress(
     app: &App,
     write_path: &Arc<dyn WritePathEntry>,
     registry: &BindingsRegistry,
+    live: &RegistryHandle,
 ) -> anyhow::Result<Vec<(TcpListener, IngressFront, String)>> {
     let listeners = app.config().listeners.clone();
 
@@ -796,6 +816,9 @@ async fn bind_rest_ingress(
                 key_valid_to: registry
                     .get(&l.fiscal_number)
                     .and_then(|b| b.sign_ctx.session.cert_valid_to()),
+                // ... read from the registry in force at each request, which can be
+                // replaced while the service runs.
+                registry: Some(live.clone()),
             }))
         } else {
             IngressFront::NotProvisioned {
