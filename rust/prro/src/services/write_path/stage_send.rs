@@ -1691,9 +1691,23 @@ async fn run_one_attempt(
                 Some(sid) => shifts::get_tx(tx, sid).await?,
                 None => None,
             };
-            if let Err(mismatch) = signer_guard::enforce_signer_cashier_match(
+            // Cashier roles: only service cash asks for the signer's role, and only then
+            // is the cache read (same tx, same database).
+            let signer_is_senior = match (&inputs.signed_by_cashier_id, inputs.doc_type) {
+                (Some(signer), DocType::ServiceIn | DocType::ServiceOut) => {
+                    crate::db::repositories::cashier_roles::is_senior_tx(
+                        tx,
+                        &inputs.fiscal_number,
+                        signer.as_str(),
+                    )
+                    .await?
+                }
+                _ => false,
+            };
+            if let Err(mismatch) = signer_guard::enforce_signer_cashier_match_with_role(
                 &inputs,
                 shift_for_signer.as_ref(),
+                signer_is_senior,
             ) {
                 emit_signer_cashier_mismatch_audit_tx(tx, doc, &inputs, &mismatch).await?;
                 return Ok(PreOutcome::SignerRefused(mismatch));

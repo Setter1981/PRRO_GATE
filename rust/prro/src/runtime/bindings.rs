@@ -108,6 +108,24 @@ impl OperatorBindings {
         Err(SignerSelectError::CashierNotRegistered)
     }
 
+    /// Every operator of this register whose key is loaded — the primary first — with the
+    /// DER of their certificate: what the tax service's operator list is matched against
+    /// when the cashiers' roles are refreshed (`services::cashier_roles`).
+    pub fn loaded_operator_certs(&self) -> Vec<(String, Vec<u8>)> {
+        let mut out = vec![(
+            self.primary_operator_id.clone(),
+            self.sign_ctx.session.cert_der().to_vec(),
+        )];
+        let mut additional: Vec<_> = self.additional.iter().collect();
+        additional.sort_by(|a, b| a.0.cmp(b.0));
+        out.extend(
+            additional
+                .into_iter()
+                .map(|(id, ctx)| (id.clone(), ctx.session.cert_der().to_vec())),
+        );
+        out
+    }
+
     /// `operator_id` of the register's primary operator. The cashier's INN — PII: audit
     /// payloads only, never a log line.
     pub fn primary_operator_id(&self) -> &str {

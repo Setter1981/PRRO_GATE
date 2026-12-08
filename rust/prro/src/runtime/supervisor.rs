@@ -1720,6 +1720,8 @@ fn spawn_probe_loop(
         let tick_shutdown = shutdown_rx.clone();
         let mut iv = tokio::time::interval(interval);
         iv.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        let mut roles =
+            super::cashier_roles_refresh::RefreshSchedule::starting(std::time::Instant::now());
         // F1 INVARIANT: this loop must return `Ok(())` ONLY (on watch-exit).
         // A `?`/`return Err(_)` added here would surface as a pre-flip
         // loop-death → CRITICAL audit + process restart.  Per-FN errors are
@@ -1735,6 +1737,19 @@ fn spawn_probe_loop(
                 }
                 _ = iv.tick() => {
                     probe_tick(&app, &registry, &fn_ids, &tick_shutdown).await;
+                    // The cashiers' roles ride on this loop: read from the tax service
+                    // on its first tick (not at boot — an unreachable service must not
+                    // delay the start), then on `RefreshSchedule`'s terms.
+                    if roles.is_due(std::time::Instant::now()) {
+                        let all_answered = super::cashier_roles_refresh::refresh_all(
+                            app.db(),
+                            &registry,
+                            &fn_ids,
+                            &tick_shutdown,
+                        )
+                        .await;
+                        roles.passed(all_answered, std::time::Instant::now());
+                    }
                 }
             }
         }

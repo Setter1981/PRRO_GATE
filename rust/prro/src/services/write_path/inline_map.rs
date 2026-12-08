@@ -39,6 +39,9 @@ pub(crate) mod codes {
     // ── ShiftGuardRefused → 422 (client/operator-fixable stage-guard refusals) ──
     pub const SHIFT_ALREADY_OPEN: &str = "SHIFT_ALREADY_OPEN";
     pub const SHIFT_OPEN_MISSING_CASHIER: &str = "SHIFT_OPEN_MISSING_CASHIER";
+    /// A Z report / shift close named for a cashier who neither opened the shift nor is
+    /// a senior cashier of the register (cashier roles, `services::cashier_roles`).
+    pub const SHIFT_CLOSE_BY_OTHER_CASHIER: &str = "SHIFT_CLOSE_BY_OTHER_CASHIER";
     /// Pilot P1 — the request names a cashier who is not an operator of this register
     /// (a register with several operators). Nothing may be signed with somebody else's
     /// key → 422, pre-acquire.
@@ -241,6 +244,7 @@ pub(crate) fn map_rejection(reason: &RejectionReason, request_id: [u8; 16]) -> F
         // A′.1 piece 3 — client-input error (missing opening cashier), same
         // 4xx shift-guard channel as the neighbouring pre-mint refusals.
         R::ShiftOpenMissingCashier => shift_guard(request_id, codes::SHIFT_OPEN_MISSING_CASHIER),
+        R::ShiftCloseByOtherCashier => shift_guard(request_id, codes::SHIFT_CLOSE_BY_OTHER_CASHIER),
         R::ShiftOpenPendingDrainOpRefused => {
             shift_guard(request_id, codes::SHIFT_OPEN_PENDING_DRAIN)
         }
