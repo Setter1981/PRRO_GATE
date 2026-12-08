@@ -508,9 +508,8 @@ impl App {
         &self,
         deps: Option<&crate::services::reconciliation::ReconciliationRuntime<'_>>,
     ) -> Result<ReconciliationSummary, BootError> {
-        use crate::db::models::enums::NodeMode;
         use crate::db::repositories::fiscal_number_config;
-        use crate::services::reconciliation::boot_phase::{self, BranchOutcome};
+        use crate::services::reconciliation::boot_phase;
 
         // M3a hardening pass 2 — structural enforcement of ADR-M3-A10
         // (global-single-writer).  Acquire the App-scoped recon mutex
@@ -595,141 +594,8 @@ impl App {
         }
 
         for fn_cfg in &fns {
-            // M3a hardening pass 1: resolve per-FN RuntimeView BEFORE
-            // dispatching.  `ReconciliationRuntime::resolve` returns
-            // `Some(view)` only when the caller's resolver acknowledges
-            // a binding for this specific FN; `None` falls through to
-            // the ctx-free path (emits `BOOT_DISPATCH_DEFERRED` for any
-            // ctx-needy pending docs).  Recovery NEVER substitutes
-            // foreign identity — see `runtime::ReconciliationRuntime`
-            // doc-comment.
-            let per_fn_view = deps.and_then(|r| r.resolve(&fn_cfg.fiscal_number));
-            // MED-B fix (cycle-2): route per-FN failures through
-            // ReconciliationFailed which preserves `fiscal_number`
-            // attribution + `source` anyhow::Error chain.  Only raw
-            // sqlx::Error downcasts to Database (existing pattern).
-            let outcome = boot_phase::run_boot_reconciliation(
-                &_recon_guard,
-                pool,
-                &fn_cfg.fiscal_number,
-                per_fn_view.as_ref(),
-            )
-            .await
-            .map_err(|e| match e.downcast::<sqlx::Error>() {
-                Ok(sqlx_err) => BootError::Database(sqlx_err),
-                Err(other) => BootError::ReconciliationFailed {
-                    fiscal_number: fn_cfg.fiscal_number.clone(),
-                    source: other,
-                },
-            })?;
-            // The register's backend / transport binding. `run_boot_reconciliation` has
-            // just made sure the `node_state` row exists (branch a) — give it the binding
-            // if it has none. Fill-only: an existing binding is never changed here
-            // (`profile_bindings::ensure`). Covers a fresh register and one provisioned
-            // before the binding was written at all.
-            crate::db::repositories::profile_bindings::ensure(
-                pool,
-                &fn_cfg.fiscal_number,
-                fn_cfg.fiscal_mode,
-            )
-            .await
-            .map_err(|e| match e.downcast::<sqlx::Error>() {
-                Ok(sqlx_err) => BootError::Database(sqlx_err),
-                Err(other) => BootError::ReconciliationFailed {
-                    fiscal_number: fn_cfg.fiscal_number.clone(),
-                    source: other,
-                },
-            })?;
-            // F7 (RS-1 multi-FN spine-brick fix, 2026-05-30).  An FN in
-            // `GoingOnline` at boot surfaces as `OfflineRefusal` —
-            // boot_phase's deliberate "defer this FN to the W9 drain
-            // loop" signal (see boot_phase branch (d)).  Under the
-            // ctx-free boot-gate (`deps == None`, e.g. `App::boot`)
-            // there is no runtime drain loop, so this stays fail-closed:
-            // refuse boot (legacy M3a contract).  Under the RS-1 runtime
-            // path (`deps == Some`, the supervisor's reconcile-once) the
-            // drain loop is spawned right after this pass and OWNS the
-            // GoingOnline FN's recovery — so failing the whole reconcile
-            // on the first such FN would deny the runtime to ALL the
-            // other (healthy) FNs and is self-perpetuating across
-            // restarts.  Instead: record it as a deferred refusal
-            // (`branch_d_offline_refusal`, the field reserved for exactly
-            // this non-fail-fast variant) and CONTINUE.  Narrowed to
-            // `GoingOnline` (the only OfflineRefusal trigger today) so a
-            // future non-GoingOnline refusal is not silently swallowed.
-            if let BranchOutcome::OfflineRefusal { observed_mode } = &outcome {
-                let runtime_defers_to_drain =
-                    deps.is_some() && matches!(observed_mode, NodeMode::GoingOnline);
-                if !runtime_defers_to_drain {
-                    return Err(BootError::OfflineModeRefusal {
-                        fiscal_number: fn_cfg.fiscal_number.clone(),
-                    });
-                }
-                tracing::info!(
-                    fiscal_number = %fn_cfg.fiscal_number,
-                    observed_mode = observed_mode.as_str(),
-                    "boot reconcile: GoingOnline FN deferred to drain loop \
-                     (not fatal under the RS-1 runtime supervisor)"
-                );
-            }
-            summary.record(&outcome);
-
-            // PR-B (RS-4, spec §B) — boot stale-tip guard.  Runs per FN AFTER
-            // `run_boot_reconciliation` (the arm-ups have driven the tail to
-            // its final state), ONLY on the runtime path (`deps == Some` →
-            // `per_fn_view == Some`; the ctx-free `App::boot` gate never blocks
-            // here).  It verifies the ledger's last ACK tip against DPS and
-            // BLOCKS the node on divergence (stale restore / foreign
-            // fiscalisation) — see spec §0.  Touches ONLY `node_state.mode`
-            // (existing W10.3 setter); NO document-state transition, NO resend;
-            // the `lastChk` wire call is outside any transaction (invariant #1).
-            // A genuine guard failure (DB / structural breach) aborts boot
-            // fail-closed; transient probe failures are deferred INSIDE the
-            // guard (offline-first) and surface as `Ok(ProbeDeferred)`.
-            if let Some(view) = per_fn_view.as_ref() {
-                // Trigger-gate (architect ruling on the trigger-scope escalation,
-                // 2026-06-11).  Run the guard ONLY when this boot made no
-                // answered DPS exchange for the FN: after a `send_chk` re-drive
-                // or a `dispatch_sent_via_probe` arm, a tip-guard `lastChk` is
-                // uninformative by construction (it would return the doc we just
-                // submitted / the arm already ran the same comparison).  The
-                // guard's information is non-zero exactly where the boot did not
-                // touch the wire — an all-ACK restore or a passively-held
-                // restored KVT1/KVT2.  See
-                // `boot_phase::DispatchHistogram::answered_wire_contact`.
-                if outcome.answered_wire_contact() {
-                    tracing::debug!(
-                        fiscal_number = %fn_cfg.fiscal_number,
-                        "tip guard skipped: boot already exchanged with DPS this pass"
-                    );
-                } else {
-                    let tip_outcome = boot_phase::run_boot_tip_guard(
-                        &_recon_guard,
-                        pool,
-                        &fn_cfg.fiscal_number,
-                        view,
-                        tip_guard_enabled,
-                    )
-                    .await
-                    .map_err(|e| match e.downcast::<sqlx::Error>() {
-                        Ok(sqlx_err) => BootError::Database(sqlx_err),
-                        Err(other) => BootError::ReconciliationFailed {
-                            fiscal_number: fn_cfg.fiscal_number.clone(),
-                            source: other,
-                        },
-                    })?;
-                    if let boot_phase::TipGuardOutcome::Blocked { expected, observed } =
-                        &tip_outcome
-                    {
-                        tracing::error!(
-                            fiscal_number = %fn_cfg.fiscal_number,
-                            expected_server_fiscal_no = %expected,
-                            dps_last_chk_id = %observed,
-                            "boot tip-guard: STALE LEDGER — node BLOCKED (will not trade until operator resolves)"
-                        );
-                    }
-                }
-            }
+            self.reconcile_one_fn(&_recon_guard, fn_cfg, deps, tip_guard_enabled, &mut summary)
+                .await?;
         }
 
         // X1 (Phase-3 U1) — ledger-pin runtime guard, ONCE after the per-FN
@@ -742,19 +608,212 @@ impl App {
         // transitions a doc and never fails the boot (Frozen #9).
         if deps.is_some() {
             for fn_cfg in &fns {
-                let stuck = boot_phase::run_stuck_doc_guard(pool, &fn_cfg.fiscal_number)
-                    .await
-                    .map_err(|e| match e.downcast::<sqlx::Error>() {
-                        Ok(sqlx_err) => BootError::Database(sqlx_err),
-                        Err(other) => BootError::ReconciliationFailed {
-                            fiscal_number: fn_cfg.fiscal_number.clone(),
-                            source: other,
-                        },
-                    })?;
-                summary.stuck_non_terminal_docs += stuck;
+                self.stuck_doc_guard_one_fn(&_recon_guard, fn_cfg, &mut summary)
+                    .await?;
             }
         }
         Ok(summary)
+    }
+
+    /// The boot reconciliation work of ONE register (fiscal number), in the order a start
+    /// performs it: `boot_phase::run_boot_reconciliation` → the register's profile binding
+    /// (`profile_bindings::ensure`, fill-only) → the `OfflineRefusal` decision (refuse, or defer
+    /// a `GoingOnline` register to the drain loop on the runtime path) → `summary.record` → the
+    /// boot stale-tip guard (runtime path only, skipped when this pass already had an answered
+    /// DPS exchange for the register).
+    ///
+    /// This is the body of the first per-register loop of [`reconcile_pending_inner`], which
+    /// runs it for every register AFTER the two GLOBAL passes (orphan-trace scanner, boot
+    /// delivery-reservation pass) and BEFORE [`stuck_doc_guard_one_fn`].  It MUST be called under
+    /// the App reconcile mutex — `recon_guard` is the token that proves it (ADR-M3-A10, M3b W2) —
+    /// exactly as that loop does.  Errors are the ones the loop propagates, including the early
+    /// `BootError::OfflineModeRefusal`; on `Err` `summary` may already hold this register's
+    /// record, and the loop discards it.
+    ///
+    /// [`reconcile_pending_inner`]: Self::reconcile_pending_inner
+    /// [`stuck_doc_guard_one_fn`]: Self::stuck_doc_guard_one_fn
+    pub(crate) async fn reconcile_one_fn(
+        &self,
+        recon_guard: &crate::services::reconciliation::ReconcileGuard<'_>,
+        fn_cfg: &crate::db::repositories::fiscal_number_config::FnConfig,
+        deps: Option<&crate::services::reconciliation::ReconciliationRuntime<'_>>,
+        tip_guard_enabled: bool,
+        summary: &mut ReconciliationSummary,
+    ) -> Result<(), BootError> {
+        use crate::db::models::enums::NodeMode;
+        use crate::services::reconciliation::boot_phase::{self, BranchOutcome};
+
+        let pool = self.db();
+
+        // M3a hardening pass 1: resolve per-FN RuntimeView BEFORE
+        // dispatching.  `ReconciliationRuntime::resolve` returns
+        // `Some(view)` only when the caller's resolver acknowledges
+        // a binding for this specific FN; `None` falls through to
+        // the ctx-free path (emits `BOOT_DISPATCH_DEFERRED` for any
+        // ctx-needy pending docs).  Recovery NEVER substitutes
+        // foreign identity — see `runtime::ReconciliationRuntime`
+        // doc-comment.
+        let per_fn_view = deps.and_then(|r| r.resolve(&fn_cfg.fiscal_number));
+        // MED-B fix (cycle-2): route per-FN failures through
+        // ReconciliationFailed which preserves `fiscal_number`
+        // attribution + `source` anyhow::Error chain.  Only raw
+        // sqlx::Error downcasts to Database (existing pattern).
+        let outcome = boot_phase::run_boot_reconciliation(
+            recon_guard,
+            pool,
+            &fn_cfg.fiscal_number,
+            per_fn_view.as_ref(),
+        )
+        .await
+        .map_err(|e| match e.downcast::<sqlx::Error>() {
+            Ok(sqlx_err) => BootError::Database(sqlx_err),
+            Err(other) => BootError::ReconciliationFailed {
+                fiscal_number: fn_cfg.fiscal_number.clone(),
+                source: other,
+            },
+        })?;
+        // The register's backend / transport binding. `run_boot_reconciliation` has
+        // just made sure the `node_state` row exists (branch a) — give it the binding
+        // if it has none. Fill-only: an existing binding is never changed here
+        // (`profile_bindings::ensure`). Covers a fresh register and one provisioned
+        // before the binding was written at all.
+        crate::db::repositories::profile_bindings::ensure(
+            pool,
+            &fn_cfg.fiscal_number,
+            fn_cfg.fiscal_mode,
+        )
+        .await
+        .map_err(|e| match e.downcast::<sqlx::Error>() {
+            Ok(sqlx_err) => BootError::Database(sqlx_err),
+            Err(other) => BootError::ReconciliationFailed {
+                fiscal_number: fn_cfg.fiscal_number.clone(),
+                source: other,
+            },
+        })?;
+        // F7 (RS-1 multi-FN spine-brick fix, 2026-05-30).  An FN in
+        // `GoingOnline` at boot surfaces as `OfflineRefusal` —
+        // boot_phase's deliberate "defer this FN to the W9 drain
+        // loop" signal (see boot_phase branch (d)).  Under the
+        // ctx-free boot-gate (`deps == None`, e.g. `App::boot`)
+        // there is no runtime drain loop, so this stays fail-closed:
+        // refuse boot (legacy M3a contract).  Under the RS-1 runtime
+        // path (`deps == Some`, the supervisor's reconcile-once) the
+        // drain loop is spawned right after this pass and OWNS the
+        // GoingOnline FN's recovery — so failing the whole reconcile
+        // on the first such FN would deny the runtime to ALL the
+        // other (healthy) FNs and is self-perpetuating across
+        // restarts.  Instead: record it as a deferred refusal
+        // (`branch_d_offline_refusal`, the field reserved for exactly
+        // this non-fail-fast variant) and CONTINUE.  Narrowed to
+        // `GoingOnline` (the only OfflineRefusal trigger today) so a
+        // future non-GoingOnline refusal is not silently swallowed.
+        if let BranchOutcome::OfflineRefusal { observed_mode } = &outcome {
+            let runtime_defers_to_drain =
+                deps.is_some() && matches!(observed_mode, NodeMode::GoingOnline);
+            if !runtime_defers_to_drain {
+                return Err(BootError::OfflineModeRefusal {
+                    fiscal_number: fn_cfg.fiscal_number.clone(),
+                });
+            }
+            tracing::info!(
+                fiscal_number = %fn_cfg.fiscal_number,
+                observed_mode = observed_mode.as_str(),
+                "boot reconcile: GoingOnline FN deferred to drain loop \
+                 (not fatal under the RS-1 runtime supervisor)"
+            );
+        }
+        summary.record(&outcome);
+
+        // PR-B (RS-4, spec §B) — boot stale-tip guard.  Runs per FN AFTER
+        // `run_boot_reconciliation` (the arm-ups have driven the tail to
+        // its final state), ONLY on the runtime path (`deps == Some` →
+        // `per_fn_view == Some`; the ctx-free `App::boot` gate never blocks
+        // here).  It verifies the ledger's last ACK tip against DPS and
+        // BLOCKS the node on divergence (stale restore / foreign
+        // fiscalisation) — see spec §0.  Touches ONLY `node_state.mode`
+        // (existing W10.3 setter); NO document-state transition, NO resend;
+        // the `lastChk` wire call is outside any transaction (invariant #1).
+        // A genuine guard failure (DB / structural breach) aborts boot
+        // fail-closed; transient probe failures are deferred INSIDE the
+        // guard (offline-first) and surface as `Ok(ProbeDeferred)`.
+        if let Some(view) = per_fn_view.as_ref() {
+            // Trigger-gate (architect ruling on the trigger-scope escalation,
+            // 2026-06-11).  Run the guard ONLY when this boot made no
+            // answered DPS exchange for the FN: after a `send_chk` re-drive
+            // or a `dispatch_sent_via_probe` arm, a tip-guard `lastChk` is
+            // uninformative by construction (it would return the doc we just
+            // submitted / the arm already ran the same comparison).  The
+            // guard's information is non-zero exactly where the boot did not
+            // touch the wire — an all-ACK restore or a passively-held
+            // restored KVT1/KVT2.  See
+            // `boot_phase::DispatchHistogram::answered_wire_contact`.
+            if outcome.answered_wire_contact() {
+                tracing::debug!(
+                    fiscal_number = %fn_cfg.fiscal_number,
+                    "tip guard skipped: boot already exchanged with DPS this pass"
+                );
+            } else {
+                let tip_outcome = boot_phase::run_boot_tip_guard(
+                    recon_guard,
+                    pool,
+                    &fn_cfg.fiscal_number,
+                    view,
+                    tip_guard_enabled,
+                )
+                .await
+                .map_err(|e| match e.downcast::<sqlx::Error>() {
+                    Ok(sqlx_err) => BootError::Database(sqlx_err),
+                    Err(other) => BootError::ReconciliationFailed {
+                        fiscal_number: fn_cfg.fiscal_number.clone(),
+                        source: other,
+                    },
+                })?;
+                if let boot_phase::TipGuardOutcome::Blocked { expected, observed } = &tip_outcome {
+                    tracing::error!(
+                        fiscal_number = %fn_cfg.fiscal_number,
+                        expected_server_fiscal_no = %expected,
+                        dps_last_chk_id = %observed,
+                        "boot tip-guard: STALE LEDGER — node BLOCKED (will not trade until operator resolves)"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The boot stuck-document guard (X1, ledger-pin runtime guard) of ONE register (fiscal
+    /// number): a DETECTOR (audit CRITICAL for each stuck non-terminal document, and the
+    /// register's count added to `summary.stuck_non_terminal_docs`); it never transitions a
+    /// document.
+    ///
+    /// This is the body of the second per-register loop of [`reconcile_pending_inner`], which
+    /// runs it (runtime path only, `deps == Some`) for every register AFTER every register has
+    /// been through [`reconcile_one_fn`] — the post-recovery quiescent boundary.  It MUST be
+    /// called under the App reconcile mutex — `_recon_guard` is the token that proves it — exactly
+    /// as that loop does, so no writer can race the scan.
+    ///
+    /// [`reconcile_pending_inner`]: Self::reconcile_pending_inner
+    /// [`reconcile_one_fn`]: Self::reconcile_one_fn
+    pub(crate) async fn stuck_doc_guard_one_fn(
+        &self,
+        _recon_guard: &crate::services::reconciliation::ReconcileGuard<'_>,
+        fn_cfg: &crate::db::repositories::fiscal_number_config::FnConfig,
+        summary: &mut ReconciliationSummary,
+    ) -> Result<(), BootError> {
+        use crate::services::reconciliation::boot_phase;
+
+        let pool = self.db();
+        let stuck = boot_phase::run_stuck_doc_guard(pool, &fn_cfg.fiscal_number)
+            .await
+            .map_err(|e| match e.downcast::<sqlx::Error>() {
+                Ok(sqlx_err) => BootError::Database(sqlx_err),
+                Err(other) => BootError::ReconciliationFailed {
+                    fiscal_number: fn_cfg.fiscal_number.clone(),
+                    source: other,
+                },
+            })?;
+        summary.stuck_non_terminal_docs += stuck;
+        Ok(())
     }
 
     /// W9b §2.1 (a) — App-owned entry for the offline backlog drain
