@@ -640,6 +640,30 @@ async fn any_closed(app: &App, registers: &[String]) -> bool {
     false
 }
 
+/// The rule of [`Listeners::after_publish`]: take out of `waiting` — so each is made to
+/// serve once — the listeners whose register is known to the loop AND has a binding in the
+/// registry in force (`is_bound`), in fiscal-number order. Every other one stays parked.
+fn take_ready(
+    waiting: &mut WaitingListeners,
+    known: &HashSet<String>,
+    is_bound: impl Fn(&str) -> bool,
+) -> Vec<(String, ActivateListener)> {
+    let mut ready: Vec<String> = waiting
+        .keys()
+        .filter(|fiscal_number| known.contains(*fiscal_number) && is_bound(fiscal_number))
+        .cloned()
+        .collect();
+    ready.sort();
+    ready
+        .into_iter()
+        .filter_map(|fiscal_number| {
+            waiting
+                .remove(&fiscal_number)
+                .map(|activate| (fiscal_number, activate))
+        })
+        .collect()
+}
+
 /// The listeners the watch loop makes serve, and what it has said about listeners.
 struct Listeners {
     /// Not serving yet, by register.
@@ -662,28 +686,19 @@ impl Listeners {
         known: &HashSet<String>,
         known_at_start: &HashSet<String>,
     ) {
-        let mut ready: Vec<String> = self
-            .waiting
-            .keys()
-            .filter(|fiscal_number| {
-                known.contains(*fiscal_number) && in_force.get(fiscal_number).is_some()
-            })
-            .cloned()
-            .collect();
-        ready.sort();
-        for fiscal_number in ready {
-            // Removed: each listener is made to serve once.
-            if let Some(activate) = self.waiting.remove(&fiscal_number) {
-                activate();
-                note(
-                    app,
-                    &fiscal_number,
-                    "LISTENER_ACTIVATED",
-                    Severity::Info,
-                    "the register's listener serves it from now on, without a restart",
-                )
-                .await;
-            }
+        let ready = take_ready(&mut self.waiting, known, |fiscal_number| {
+            in_force.get(fiscal_number).is_some()
+        });
+        for (fiscal_number, activate) in ready {
+            activate();
+            note(
+                app,
+                &fiscal_number,
+                "LISTENER_ACTIVATED",
+                Severity::Info,
+                "the register's listener serves it from now on, without a restart",
+            )
+            .await;
         }
         let mut unheard: Vec<String> = known
             .iter()
@@ -794,6 +809,15 @@ fn watch_loop(
                     match reload_noting(&app, &reloader, &live, &publisher, &mut known, &mut last_notes).await {
                         Ok(done) => {
                             tracing::info!(target: "prro::runtime::registry_reload", ?done, "registry watch: reloaded");
+                            // The registry is published: a listener made to serve now finds
+                            // its register's binding at its first request. Before the roles
+                            // refresh below, which talks to the tax service: an unreachable
+                            // one must not hold a listener back.
+                            if let Some(listeners) = listeners.as_mut() {
+                                listeners
+                                    .after_publish(&app, &live.current(), &known, &reloader.known_at_start)
+                                    .await;
+                            }
                             // The cashiers' roles of the registers that changed or were
                             // brought up, at once rather than at the next half-hourly refresh.
                             let refresh: Vec<String> =
@@ -807,13 +831,6 @@ fn watch_loop(
                                 )
                                 .await;
                             }
-                            // The registry is published: a listener made to serve now finds
-                            // its register's binding at its first request.
-                            if let Some(listeners) = listeners.as_mut() {
-                                listeners
-                                    .after_publish(&app, &live.current(), &known, &reloader.known_at_start)
-                                    .await;
-                            }
                             applied = Some(now);
                             deferred = done.deferred;
                             not_ready = done.not_ready;
@@ -826,4 +843,49 @@ fn watch_loop(
             }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    const LATE_FN: &str = "4000000003";
+
+    /// A listener known to the loop but without a binding in the registry in force — a
+    /// register brought up by a reload that then failed before its publish — is not made to
+    /// serve: it stays parked until a later publish has its binding.
+    #[test]
+    fn a_known_register_without_a_binding_in_force_stays_parked() {
+        let served = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&served);
+        let mut waiting: WaitingListeners = HashMap::new();
+        waiting.insert(
+            LATE_FN.to_string(),
+            Box::new(move || flag.store(true, Ordering::SeqCst)),
+        );
+        let known: HashSet<String> = [LATE_FN.to_string()].into_iter().collect();
+
+        // Known, no binding in force.
+        let ready = take_ready(&mut waiting, &known, |_| false);
+        assert!(ready.is_empty(), "not activated without a binding in force");
+        assert!(waiting.contains_key(LATE_FN), "it stays parked");
+        // Bound, but not known to the loop.
+        let ready = take_ready(&mut waiting, &HashSet::new(), |_| true);
+        assert!(ready.is_empty(), "not activated before it is brought up");
+        assert!(waiting.contains_key(LATE_FN), "it stays parked");
+        assert!(!served.load(Ordering::SeqCst));
+
+        // Known and bound: taken, once.
+        let ready = take_ready(&mut waiting, &known, |fiscal_number| {
+            fiscal_number == LATE_FN
+        });
+        assert_eq!(ready.len(), 1);
+        assert!(waiting.is_empty(), "taken out: made to serve once");
+        for (fiscal_number, activate) in ready {
+            assert_eq!(fiscal_number, LATE_FN);
+            activate();
+        }
+        assert!(served.load(Ordering::SeqCst), "activated");
+    }
 }
