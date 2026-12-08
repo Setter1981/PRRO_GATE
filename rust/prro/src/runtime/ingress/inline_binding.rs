@@ -18,7 +18,7 @@ use async_trait::async_trait;
 
 use crate::app::App;
 use crate::db::repositories::ingress_inbox::InboxRow;
-use crate::runtime::bindings::{BindingsRegistry, SignerSelectError};
+use crate::runtime::bindings::{BindingsRegistry, RegistryHandle, SignerSelectError};
 use crate::runtime::ingress::seam::{FiscalError, FiscalOutcome, WritePathEntry};
 use crate::runtime::key_loader::build_fn_sign;
 use crate::services::offline_sync::auto_entry::{AutoEntry, DpsReachability, TcpReachability};
@@ -38,7 +38,7 @@ use crate::services::write_path::inline_map::codes;
 /// [`new_with_clock`]: InlineWritePath::new_with_clock
 pub struct InlineWritePath {
     app: App,
-    registry: Arc<BindingsRegistry>,
+    registry: RegistryHandle,
     clock: Arc<dyn Clock>,
     /// An injected connection probe for the automatic offline entry (tests): the entry is
     /// then on regardless of config. `None` — production: the probe is made per request
@@ -59,6 +59,12 @@ impl InlineWritePath {
         registry: Arc<BindingsRegistry>,
         clock: Arc<dyn Clock>,
     ) -> Self {
+        Self::new_live(app, RegistryHandle::fixed(registry), clock)
+    }
+
+    /// The binding over a registry that may be replaced while the service runs: every
+    /// request takes the registry in force when it arrives and keeps it to its end.
+    pub fn new_live(app: App, registry: RegistryHandle, clock: Arc<dyn Clock>) -> Self {
         Self {
             app,
             registry,
@@ -79,15 +85,14 @@ impl InlineWritePath {
     /// address THAT register talks to — a test register and a production one may talk to
     /// different servers. `None` — the automatic entry is off, or the address is not one
     /// a connection can be tried to.
-    fn endpoint_probe(&self, fn_id: &str) -> Option<TcpReachability> {
+    fn endpoint_probe(&self, registry: &BindingsRegistry, fn_id: &str) -> Option<TcpReachability> {
         let cfg = self.app.config();
         if !cfg.offline.auto_enter_on_unreachable {
             return None;
         }
-        let endpoint =
-            self.registry
-                .endpoint_of(fn_id)
-                .or(cfg.supervisor.dps.endpoint.as_deref())?;
+        let endpoint = registry
+            .endpoint_of(fn_id)
+            .or(cfg.supervisor.dps.endpoint.as_deref())?;
         TcpReachability::for_endpoint(endpoint)
     }
 }
@@ -107,6 +112,16 @@ pub fn production_write_path(app: App, registry: Arc<BindingsRegistry>) -> Arc<d
 /// advance deterministically end-to-end through the real write path (the seam
 /// RAGE W5 `Op::AdvanceClock` drives). Prod always uses [`production_write_path`]
 /// (system UTC).
+/// The production binding over a registry that may be replaced while the service runs
+/// (see [`RegistryHandle`]) — what the supervisor builds.
+pub fn production_write_path_live(app: App, registry: RegistryHandle) -> Arc<dyn WritePathEntry> {
+    Arc::new(InlineWritePath::new_live(
+        app,
+        registry,
+        Arc::new(SystemClock),
+    ))
+}
+
 pub fn production_write_path_with_clock(
     app: App,
     registry: Arc<BindingsRegistry>,
@@ -124,7 +139,11 @@ impl WritePathEntry for InlineWritePath {
         // an FN present in the registry (`bind_rest_ingress` cross-checks
         // `fiscal_number_config`), so a miss here is a structural boot/registry
         // breach → 500 (defensive; unreachable on a healthy boot).
-        let binding = self.registry.get(fn_id).ok_or(FiscalError::Internal {
+        // ONE registry for the whole request: the signer, the channel and the address all
+        // come from the registry in force when the request arrived, even if another one is
+        // published while it runs.
+        let registry = self.registry.current();
+        let binding = registry.get(fn_id).ok_or(FiscalError::Internal {
             request_id: row.request_id,
             code: codes::MISSING_PROFILE_BINDING,
         })?;
@@ -151,7 +170,7 @@ impl WritePathEntry for InlineWritePath {
             self.clock.as_ref(),
             self.app.config().offline.enforcement_toggles(),
         );
-        let own_probe = self.endpoint_probe(fn_id);
+        let own_probe = self.endpoint_probe(&registry, fn_id);
         let probe: Option<&dyn DpsReachability> = match self.reachability.as_deref() {
             Some(injected) => Some(injected),
             None => own_probe

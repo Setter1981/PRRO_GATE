@@ -580,3 +580,52 @@ impl BindingsRegistry {
         })
     }
 }
+
+/// A view of the registry that can be replaced while the service runs.
+///
+/// The registry itself stays what it was — built whole, never edited in place. What
+/// changes is WHICH registry is current: the write path and the background loops hold a
+/// handle and ask it for the current one (once per request, once per tick), so a registry
+/// built later (a cashier or a register added without stopping the service) takes effect
+/// at the next request and the next tick, and whatever is already in flight finishes with
+/// the registry it started with.
+#[derive(Clone)]
+pub struct RegistryHandle {
+    current: tokio::sync::watch::Receiver<Arc<BindingsRegistry>>,
+}
+
+impl RegistryHandle {
+    /// A handle whose registry never changes — what every caller that builds a registry
+    /// once (tests, a service without a reloader) gets.
+    pub fn fixed(registry: Arc<BindingsRegistry>) -> Self {
+        registry_channel(registry).1
+    }
+
+    /// The registry in force now. Cheap; take it once and use that one value for the whole
+    /// request or tick.
+    pub fn current(&self) -> Arc<BindingsRegistry> {
+        Arc::clone(&self.current.borrow())
+    }
+}
+
+/// The side that replaces the registry.
+pub struct RegistryPublisher {
+    current: tokio::sync::watch::Sender<Arc<BindingsRegistry>>,
+}
+
+impl RegistryPublisher {
+    /// Make `registry` the current one for every handle.
+    pub fn publish(&self, registry: Arc<BindingsRegistry>) {
+        self.current.send_replace(registry);
+    }
+}
+
+/// A replaceable registry, starting as `initial`: the publisher and a handle (clone it for
+/// every reader).
+pub fn registry_channel(initial: Arc<BindingsRegistry>) -> (RegistryPublisher, RegistryHandle) {
+    let (tx, rx) = tokio::sync::watch::channel(initial);
+    (
+        RegistryPublisher { current: tx },
+        RegistryHandle { current: rx },
+    )
+}

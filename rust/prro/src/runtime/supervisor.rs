@@ -36,8 +36,8 @@ use crate::config::ListenerKind;
 use crate::db::models::enums::{Protocol, Severity};
 use crate::db::models::ids::DriverId;
 use crate::db::repositories::audit_log;
-use crate::runtime::bindings::BindingsRegistry;
-use crate::runtime::ingress::inline_binding::production_write_path;
+use crate::runtime::bindings::{BindingsRegistry, RegistryHandle};
+use crate::runtime::ingress::inline_binding::production_write_path_live;
 use crate::runtime::ingress::preflight::preflight_d1_slots;
 use crate::runtime::ingress::seam::WritePathEntry;
 use crate::runtime::ingress::server::{self, IngressState};
@@ -263,6 +263,22 @@ pub async fn run_with_registry<F>(
 where
     F: Future<Output = ()> + Send,
 {
+    run_with_registry_handle(app, RegistryHandle::fixed(registry), shutdown).await
+}
+
+/// [`run_with_registry`] over a registry that may be replaced while the loops run: the
+/// write path and every loop ask `live` for the current registry (per request, per tick).
+/// The boot work below — reconciliation, the listeners — uses the registry in force at
+/// start.
+pub async fn run_with_registry_handle<F>(
+    app: App,
+    live: RegistryHandle,
+    shutdown: F,
+) -> anyhow::Result<()>
+where
+    F: Future<Output = ()> + Send,
+{
+    let registry = live.current();
     tracing::info!(
         target: "prro::runtime::supervisor",
         operators = registry.len(),
@@ -383,15 +399,13 @@ where
     // finding-2 pin: the DI root binds via the SINGLE named production factory
     // (behaviourally pinned in `tests/a3_final_binding_flip.rs` — a revert to
     // `UnimplementedWritePath` fails the pin, which a raw `Arc::new` swap did not).
-    let write_path: Arc<dyn WritePathEntry> =
-        production_write_path(app.clone(), Arc::clone(&registry));
+    let write_path: Arc<dyn WritePathEntry> = production_write_path_live(app.clone(), live.clone());
     let bound_ingress = bind_rest_ingress(&app, &write_path, &registry).await?;
 
     // ── 5d: spawn the drain + return-online tick loops ──
     // The FN set is fixed at registry build time (read-only post-boot), so
     // collect the keys ONCE and hand each loop an owned copy — sidesteps the
     // `fns()` borrow vs per-iteration `get()` borrow dance inside the task.
-    let fn_ids: Vec<String> = registry.fns().map(|s| s.to_string()).collect();
 
     let (drain_secs, drain_clamped) = app.config().supervisor.clamped_drain_interval_seconds();
     if drain_clamped {
@@ -449,40 +463,31 @@ where
 
     let drain_handle = spawn_drain_loop(
         app.clone(),
-        Arc::clone(&registry),
-        fn_ids.clone(),
+        live.clone(),
         Duration::from_secs(drain_secs),
         shutdown_rx.clone(),
     );
     let probe_handle = spawn_probe_loop(
         app.clone(),
-        Arc::clone(&registry),
-        fn_ids.clone(),
+        live.clone(),
         Duration::from_secs(probe_secs),
         shutdown_rx.clone(),
     );
     let convergence_handle = spawn_convergence_loop(
         app.clone(),
-        Arc::clone(&registry),
-        fn_ids.clone(),
+        live.clone(),
         Duration::from_secs(converge_secs),
         shutdown_rx.clone(),
     );
     // T3 (RULING 3.4) — the UNCONDITIONAL shift-limit auto-Z ticker.
     let auto_z_handle = spawn_auto_z_loop(
         app.clone(),
-        Arc::clone(&registry),
-        fn_ids.clone(),
+        live.clone(),
         Duration::from_secs(auto_z_secs),
         shutdown_rx.clone(),
     );
     // bd 6bj step 1 — held-evidence probe loop (per-FN, fixed interval, no config knob).
-    let held_probe_handle = spawn_held_probe_loop(
-        app.clone(),
-        Arc::clone(&registry),
-        fn_ids,
-        shutdown_rx.clone(),
-    );
+    let held_probe_handle = spawn_held_probe_loop(app.clone(), live.clone(), shutdown_rx.clone());
     // RS-3 inbox-reaper loop — not per-FN (inbox-global), unconditional, fixed
     // interval (no config knob, D6).  Complements the boot sweep above.
     let reaper_handle = spawn_reaper_loop(
@@ -1129,8 +1134,7 @@ fn build_fn_signs(registry: &BindingsRegistry, ctx: &str) -> HashMap<String, Che
 /// drain from queueing missed ticks; `biased` select makes shutdown win.
 fn spawn_drain_loop(
     app: App,
-    registry: Arc<BindingsRegistry>,
-    fn_ids: Vec<String>,
+    live: RegistryHandle,
     interval: Duration,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> JoinHandle<anyhow::Result<()>> {
@@ -1155,6 +1159,9 @@ fn spawn_drain_loop(
                     }
                 }
                 _ = iv.tick() => {
+                    // The registry in force at this tick, and its registers.
+                    let registry = live.current();
+                    let fn_ids = registered(&registry);
                     drain_tick(&app, &registry, &fn_ids, &tick_shutdown).await;
                 }
             }
@@ -1240,8 +1247,7 @@ async fn drain_tick(
 /// precedent as the reaper.
 fn spawn_held_probe_loop(
     app: App,
-    registry: Arc<BindingsRegistry>,
-    fn_ids: Vec<String>,
+    live: RegistryHandle,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> JoinHandle<anyhow::Result<()>> {
     tokio::spawn(async move {
@@ -1262,6 +1268,9 @@ fn spawn_held_probe_loop(
                     }
                 }
                 _ = iv.tick() => {
+                    // The registry in force at this tick, and its registers.
+                    let registry = live.current();
+                    let fn_ids = registered(&registry);
                     held_probe_tick(&app, &registry, &fn_ids, &tick_shutdown).await;
                 }
             }
@@ -1328,8 +1337,7 @@ async fn held_probe_tick(
 
 fn spawn_convergence_loop(
     app: App,
-    registry: Arc<BindingsRegistry>,
-    fn_ids: Vec<String>,
+    live: RegistryHandle,
     interval: Duration,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> JoinHandle<anyhow::Result<()>> {
@@ -1353,6 +1361,9 @@ fn spawn_convergence_loop(
                     }
                 }
                 _ = iv.tick() => {
+                    // The registry in force at this tick, and its registers.
+                    let registry = live.current();
+                    let fn_ids = registered(&registry);
                     convergence_tick(&app, &registry, &fn_ids, &tick_shutdown).await;
                 }
             }
@@ -1427,8 +1438,7 @@ async fn convergence_tick(
 /// production clock ([`crate::services::time_budget::SystemClock`]).
 fn spawn_auto_z_loop(
     app: App,
-    registry: Arc<BindingsRegistry>,
-    fn_ids: Vec<String>,
+    live: RegistryHandle,
     interval: Duration,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> JoinHandle<anyhow::Result<()>> {
@@ -1448,6 +1458,9 @@ fn spawn_auto_z_loop(
                     }
                 }
                 _ = iv.tick() => {
+                    // The registry in force at this tick, and its registers.
+                    let registry = live.current();
+                    let fn_ids = registered(&registry);
                     auto_z_tick(&app, &registry, &fn_ids, &tick_shutdown).await;
                 }
             }
@@ -1741,8 +1754,7 @@ async fn backup_same_device_advisory(app: &App, backup_dir: &std::path::Path) {
 /// loop.
 fn spawn_probe_loop(
     app: App,
-    registry: Arc<BindingsRegistry>,
-    fn_ids: Vec<String>,
+    live: RegistryHandle,
     interval: Duration,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> JoinHandle<anyhow::Result<()>> {
@@ -1772,6 +1784,9 @@ fn spawn_probe_loop(
                     }
                 }
                 _ = iv.tick() => {
+                    // The registry in force at this tick, and its registers.
+                    let registry = live.current();
+                    let fn_ids = registered(&registry);
                     probe_tick(&app, &registry, &fn_ids, &tick_shutdown).await;
                     // The cashiers' roles ride on this loop: read from the tax service
                     // on its first tick (not at boot — an unreachable service must not
@@ -1851,6 +1866,11 @@ pub async fn auto_replenish_all(
         .await;
         tracing::debug!(target: "prro::runtime::supervisor", ?outcome, "offline codes: register looked at");
     }
+}
+
+/// The registers of a registry, as the loops walk them.
+fn registered(registry: &BindingsRegistry) -> Vec<String> {
+    registry.fns().map(str::to_string).collect()
 }
 
 /// One return-online probe pass over all FNs.  Rebuilds `fn_sign` FRESH per FN
