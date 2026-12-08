@@ -151,6 +151,11 @@ where
         );
     }
 
+    // The service's mark, held until this function returns: what tells a settings command
+    // (a cashier, a register added without stopping the service) that the process holding
+    // the database is a service it may run beside (`runtime::singleton`).
+    let _serving = take_serving_mark(&app.config().database.db_path).await?;
+
     let timeout = Duration::from_secs(timeout_secs);
     let dps = open_dps_channel(&app, &endpoint, timeout).await?;
     // The TEST registers' own channel, when they do not share the main address.
@@ -189,6 +194,26 @@ pub async fn build_routed_registry(
         }
         None => registry,
     })
+}
+
+/// Take the service's mark. A settings command that is looking at who holds the database
+/// takes the mark itself for an instant; that instant must not refuse the start, so the
+/// mark is tried for a couple of seconds before giving up.
+async fn take_serving_mark(
+    db_path: &std::path::Path,
+) -> anyhow::Result<crate::runtime::singleton::PidLock> {
+    const ATTEMPTS: u32 = 20;
+    let mut attempt = 1;
+    loop {
+        match crate::runtime::singleton::acquire_serving(db_path) {
+            Ok(mark) => return Ok(mark),
+            Err(busy) if attempt == ATTEMPTS => return Err(busy),
+            Err(_) => {
+                attempt += 1;
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+    }
 }
 
 /// Open a DPS channel to `endpoint`. Eager connect first: on the ordinary path a wrong host
