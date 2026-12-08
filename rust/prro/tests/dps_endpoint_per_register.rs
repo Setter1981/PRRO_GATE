@@ -179,3 +179,62 @@ async fn without_a_route_every_register_shares_the_one_channel_as_before() {
         "an unknown register would talk to the main address"
     );
 }
+
+// ── as the service builds it ────────────────────────────────────────────────
+
+#[tokio::test]
+async fn the_service_binds_the_test_registers_to_their_own_channel() {
+    let (_dir, app) = boot().await;
+    register(&app, TEST_FN, FiscalMode::Test, true).await;
+    register(&app, PROD_FN, FiscalMode::Prod, true).await;
+    let main = channel();
+    let test = channel();
+
+    let registry = prro::runtime::supervisor::build_routed_registry(
+        &app,
+        "https://fiscal.prod.invalid:443",
+        Arc::clone(&main),
+        Some((
+            "http://127.0.0.1:50051".to_string(),
+            vec![TEST_FN.to_string()],
+            Arc::clone(&test),
+        )),
+        &TestKeys,
+    )
+    .await
+    .unwrap();
+
+    assert!(same(&registry.get(TEST_FN).unwrap().dps, &test));
+    assert!(same(&registry.get(PROD_FN).unwrap().dps, &main));
+    assert_eq!(
+        registry.endpoint_of(TEST_FN),
+        Some("http://127.0.0.1:50051")
+    );
+    assert_eq!(
+        registry.endpoint_of(PROD_FN),
+        Some("https://fiscal.prod.invalid:443")
+    );
+}
+
+#[tokio::test]
+async fn without_a_test_route_the_service_binds_every_register_to_the_main_channel() {
+    let (_dir, app) = boot().await;
+    register(&app, TEST_FN, FiscalMode::Test, true).await;
+    let main = channel();
+
+    let registry = prro::runtime::supervisor::build_routed_registry(
+        &app,
+        "http://127.0.0.1:50051",
+        Arc::clone(&main),
+        None,
+        &TestKeys,
+    )
+    .await
+    .unwrap();
+
+    assert!(same(&registry.get(TEST_FN).unwrap().dps, &main));
+    assert_eq!(
+        registry.endpoint_of(TEST_FN),
+        Some("http://127.0.0.1:50051")
+    );
+}

@@ -154,27 +154,41 @@ where
     let timeout = Duration::from_secs(timeout_secs);
     let dps = open_dps_channel(&app, &endpoint, timeout).await?;
     // The TEST registers' own channel, when they do not share the main address.
-    let test_channel = match &routing.test_route {
-        Some((test_endpoint, _)) => Some(open_dps_channel(&app, test_endpoint, timeout).await?),
+    let test_route = match routing.test_route {
+        Some((test_endpoint, test_registers)) => {
+            let channel = open_dps_channel(&app, &test_endpoint, timeout).await?;
+            Some((test_endpoint, test_registers, channel))
+        }
         None => None,
     };
 
     // Build the per-FN bindings (operator EDS keys) from the secure DB.
-    let mut registry = BindingsRegistry::build_from_db(
-        app.db_secure(),
-        app.db(),
-        Arc::clone(&dps),
-        &JksOperatorKeyLoader,
-    )
-    .await?
-    .with_main_endpoint(&endpoint);
-    if let (Some((test_endpoint, test_registers)), Some(test_channel)) =
-        (&routing.test_route, test_channel)
-    {
-        registry = registry.with_route_for(test_registers, test_channel, test_endpoint);
-    }
+    let registry =
+        build_routed_registry(&app, &endpoint, dps, test_route, &JksOperatorKeyLoader).await?;
 
     run_with_registry(app, Arc::new(registry), shutdown).await
+}
+
+/// The registers' bindings, each on the channel of its own tax-service address: the main
+/// one for all, except the registers of `test_route` — `(address, registers, channel)` —
+/// which get that channel. The address of every register is recorded with it, for the
+/// connection checks that must follow it.
+pub async fn build_routed_registry(
+    app: &App,
+    endpoint: &str,
+    dps: Arc<dyn DpsChannel>,
+    test_route: Option<(String, Vec<String>, Arc<dyn DpsChannel>)>,
+    loader: &dyn crate::runtime::bindings::OperatorKeyLoader,
+) -> anyhow::Result<BindingsRegistry> {
+    let registry = BindingsRegistry::build_from_db(app.db_secure(), app.db(), dps, loader)
+        .await?
+        .with_main_endpoint(endpoint);
+    Ok(match test_route {
+        Some((test_endpoint, test_registers, test_channel)) => {
+            registry.with_route_for(&test_registers, test_channel, &test_endpoint)
+        }
+        None => registry,
+    })
 }
 
 /// Open a DPS channel to `endpoint`. Eager connect first: on the ordinary path a wrong host
