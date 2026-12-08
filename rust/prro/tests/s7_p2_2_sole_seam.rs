@@ -201,11 +201,13 @@ fn scan_src_tree() -> (Vec<CallSite>, Vec<CallSite>, Vec<CallSite>) {
     let mut submit = Vec::new();
     let mut send_chk = Vec::new();
     for path in &files {
+        // Forward slashes on every platform: the pins below name files with them.
         let rel = path
             .strip_prefix(env!("CARGO_MANIFEST_DIR"))
             .unwrap_or(path)
             .display()
-            .to_string();
+            .to_string()
+            .replace('\\', "/");
         let text = fs::read_to_string(path).expect("read .rs file");
         let (w, s, c) = scan_source(&text, &rel);
         wire.extend(w);

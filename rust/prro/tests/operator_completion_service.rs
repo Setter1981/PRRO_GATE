@@ -365,7 +365,14 @@ fn svc07_opening_to_closed_edge_sole_caller_pin() {
     let offenders: Vec<&str> = text
         .lines()
         .filter(|l| {
-            let p = l.split(':').next().unwrap_or("");
+            // The file is what follows the root we searched: on Windows the root itself has
+            // a colon (`D:\…`), so cutting the whole line at the first colon gives the drive.
+            let p = l
+                .strip_prefix(src.as_str())
+                .unwrap_or(l)
+                .split(':')
+                .next()
+                .unwrap_or("");
             !p.ends_with("repositories/shifts.rs")
                 && !p.ends_with("reconciliation/operator_completion.rs")
         })
