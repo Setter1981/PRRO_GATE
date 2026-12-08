@@ -591,25 +591,15 @@ where
     if let Some(handle) = backup_handle {
         tasks.push(SupervisedTask::runs_until_shutdown("backup", handle));
     }
-    if let Some((publisher, reloader)) = reload {
-        tasks.push(SupervisedTask::runs_until_shutdown(
-            "registry-watch",
-            registry_reload::spawn_watch_loop(
-                app.clone(),
-                reloader,
-                live.clone(),
-                publisher,
-                shutdown_rx.clone(),
-            ),
-        ));
-    }
     // Every listener is served through a front (`server::front`). A Ready one is activated
     // here, before it is served, so it answers exactly as the plain ingress router does; a
-    // NotProvisioned one stays empty (`503 FN_NOT_PROVISIONED`, no state held). The
-    // activators of the empty fronts are kept, by fiscal number, for the life of the
-    // service: bringing a register up without a restart will activate its front (hot add,
-    // slice 2). Until then nothing reads `inactive_fronts`.
-    let mut inactive_fronts: HashMap<String, server::FrontActivator> = HashMap::new();
+    // NotProvisioned one stays empty (`503 FN_NOT_PROVISIONED`). What activates an empty one
+    // — its activator and the state it would serve with — is kept HERE, on the supervisor's
+    // side, by fiscal number, and handed to the registry watch loop: the one place that
+    // knows when the register has been brought up. The listener's router never holds it, so
+    // no request can reach that state before the front is activated.
+    let mut waiting: registry_reload::WaitingListeners = HashMap::new();
+    let mut fronts = Vec::with_capacity(bound_ingress.len());
     for (listener, front, name) in bound_ingress {
         let front_router = match front {
             IngressFront::Ready(state) => {
@@ -617,12 +607,34 @@ where
                 activator.activate(*state);
                 front_router
             }
-            IngressFront::NotProvisioned { fiscal_number } => {
+            IngressFront::NotProvisioned {
+                fiscal_number,
+                parked,
+            } => {
                 let (activator, front_router) = server::front(fiscal_number.clone());
-                inactive_fronts.insert(fiscal_number, activator);
+                waiting.insert(fiscal_number, Box::new(move || activator.activate(*parked)));
                 front_router
             }
         };
+        fronts.push((listener, front_router, name));
+    }
+    if let Some((publisher, reloader)) = reload {
+        tasks.push(SupervisedTask::runs_until_shutdown(
+            "registry-watch",
+            registry_reload::spawn_watch_loop_with_listeners(
+                app.clone(),
+                reloader,
+                live.clone(),
+                publisher,
+                std::mem::take(&mut waiting),
+                shutdown_rx.clone(),
+            ),
+        ));
+    }
+    // Without a watch loop nothing brings a register up while the service runs: the empty
+    // fronts stay empty for good (dropping an activator leaves its front as it is).
+    drop(waiting);
+    for (listener, front_router, name) in fronts {
         let handle = tokio::spawn(server::serve_front(
             listener,
             front_router,
@@ -644,10 +656,7 @@ where
 
     // F1 + F2: hand the wait/teardown lifecycle to the generalized (test-
     // injectable) supervise core over the full named task set.
-    let outcome = supervise_task_set(app, shutdown, shutdown_tx, tasks).await;
-    // The empty fronts' activators lived as long as their listeners.
-    drop(inactive_fronts);
-    outcome
+    supervise_task_set(app, shutdown, shutdown_tx, tasks).await
 }
 
 /// What a bound `RestHttp` listener serves.
@@ -656,7 +665,12 @@ enum IngressFront {
     Ready(Box<IngressState>),
     /// The FN is not in `fiscal_number_config` yet. The listener is bound, but it serves a
     /// router that holds no pools and no write path and answers `503 FN_NOT_PROVISIONED`.
-    NotProvisioned { fiscal_number: String },
+    /// `parked` is the state it is activated with once its register has been brought up
+    /// while the service runs; the supervisor keeps it, never the listener's router.
+    NotProvisioned {
+        fiscal_number: String,
+        parked: Box<IngressState>,
+    },
 }
 
 /// RS-2 piece-5b-ii — run the ingress startup preflight, then BIND every
@@ -738,7 +752,8 @@ async fn bind_rest_ingress(
                 port = l.port,
                 "RS-2 ingress listener fn is not registered in fiscal_number_config — the \
                  listener answers 503 FN_NOT_PROVISIONED until `prro admin add-fn` + \
-                 `prro admin add-operator` are run and the service is restarted"
+                 `prro admin add-operator` are run; the running service then brings the \
+                 register up and the listener serves it (a restart does it too)"
             );
             let payload = serde_json::json!({
                 "fn": l.fiscal_number,
@@ -821,8 +836,20 @@ async fn bind_rest_ingress(
                 registry: Some(live.clone()),
             }))
         } else {
+            // What a Ready listener gets, but no key date: the register has no binding yet,
+            // and the status route reads the key's date from the registry in force anyway.
             IngressFront::NotProvisioned {
                 fiscal_number: l.fiscal_number.clone(),
+                parked: Box::new(IngressState {
+                    main_pool: app.db().clone(),
+                    secure_pool: app.db_secure().clone(),
+                    listener_fn: l.fiscal_number.clone(),
+                    driver_id,
+                    protocol: Protocol::Rest,
+                    write_path: Arc::clone(write_path),
+                    key_valid_to: None,
+                    registry: Some(live.clone()),
+                }),
             }
         };
         // Name keys the supervised-task / audit entity_id — include the bind IP
