@@ -12,6 +12,7 @@ pub mod offline_session;
 pub mod offline_sync;
 pub mod period_report;
 pub mod reconciliation;
+pub mod register_health;
 pub mod shift;
 pub mod time_budget;
 pub mod write_path;
