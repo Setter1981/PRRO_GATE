@@ -184,6 +184,7 @@ fn healthy() -> Counters {
         offline_codes_free: 10,
         offline_month_seconds_used: 0,
         offline_enabled: true,
+        auto_replenish_stopped: false,
     }
 }
 
@@ -333,6 +334,7 @@ fn several_reasons_come_in_a_fixed_order() {
         offline_codes_free: 0,
         offline_month_seconds_used: OFFLINE_MONTH_MAX_SECONDS + 5,
         offline_enabled: true,
+        auto_replenish_stopped: false,
     };
     assert_eq!(
         attention(
@@ -459,6 +461,7 @@ async fn the_counters_count_this_registers_documents_codes_and_offline_time() {
             offline_codes_free: 4,
             offline_month_seconds_used: 36_000,
             offline_enabled: true,
+            auto_replenish_stopped: false,
         }
     );
     let theirs = counters(&pool, &clock(), "4000000002").await.unwrap();
@@ -470,6 +473,7 @@ async fn the_counters_count_this_registers_documents_codes_and_offline_time() {
             offline_codes_free: 9,
             offline_month_seconds_used: 0,
             offline_enabled: false,
+            auto_replenish_stopped: false,
         }
     );
 }

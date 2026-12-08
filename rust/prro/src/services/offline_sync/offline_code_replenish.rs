@@ -211,13 +211,39 @@ impl OfflineCodeReplenishService {
         di: u32,
         size: u32,
     ) -> Result<ReplenishSummary, ReplenishError> {
+        Self::replenish_signed_by(
+            &self.app,
+            self.dps.as_ref(),
+            &self.sign_ctx,
+            fiscal_number,
+            tn,
+            di,
+            size,
+        )
+        .await
+    }
+
+    /// [`Self::replenish`] with its three collaborators passed in — for a caller that holds
+    /// them by reference and cannot hand over an `Arc<SigningContext>`: the running
+    /// service's automatic replenish (`auto_replenish`) signs with the register's bound
+    /// operator key, which lives in the bindings registry. The flow is the same, step for
+    /// step.
+    pub async fn replenish_signed_by(
+        app: &App,
+        dps: &dyn DpsChannel,
+        sign_ctx: &SigningContext,
+        fiscal_number: &str,
+        tn: &str,
+        di: u32,
+        size: u32,
+    ) -> Result<ReplenishSummary, ReplenishError> {
         // ── Step 1: acquire per-FN single-writer lease ───────────────────
         // The gate is an in-process `tokio::sync::Mutex` held OUTSIDE every
         // `with_immediate` envelope (invariant #1 / fn_gate module contract).
-        let _gate = self.app.acquire_fn_gate(fiscal_number).await;
+        let _gate = app.acquire_fn_gate(fiscal_number).await;
 
         // ── Step 2: read chain tip ────────────────────────────────────────
-        let pool = self.app.db();
+        let pool = app.db();
         let ns = node_state::get(pool, fiscal_number)
             .await
             .map_err(ReplenishError::Db)?
@@ -308,13 +334,12 @@ impl OfflineCodeReplenishService {
 
         // ── Step 4: sign XML bytes OUTSIDE any DB transaction ────────────
         // ATTACHED CAdES-BES, same profile as receipt signing in stage_sign.
-        let signed = self
-            .sign_ctx
+        let signed = sign_ctx
             .provider
             .sign_cms_detached(SignCmsRequest {
-                session: &self.sign_ctx.session,
+                session: &sign_ctx.session,
                 canonical_xml: request.xml.as_bytes(),
-                profile: self.sign_ctx.profile,
+                profile: sign_ctx.profile,
             })
             .await
             .map_err(ReplenishError::Sign)?;
@@ -333,7 +358,7 @@ impl OfflineCodeReplenishService {
             id_cancel: String::new(),
         };
 
-        let codes_resp = match self.dps.ask_offline_codes(envelope).await {
+        let codes_resp = match dps.ask_offline_codes(envelope).await {
             Ok(r) => r,
             Err(DpsError::Server { code, message }) => {
                 // Step 7 (server reject): NO persist, NO seed advance.
