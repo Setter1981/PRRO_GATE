@@ -1564,6 +1564,12 @@ where
         chain_superseded_at: Option<String>,
         new_seed: Option<Vec<u8>>,
     }
+    // ordering-justified: the newest witness is the highest ordinal and, within one ordinal,
+    // the row WRITTEN LAST - `rowid`, which only grows in this append-only table (no UPDATE, no
+    // DELETE; see migration 040).  NOT `created_at`: a wall clock that steps backwards between
+    // two code requests at one ordinal would make the older one look newer, and the register
+    // would rebuild a seed the tax service has already moved past
+    // (tests/chain_seed_witness_order.rs).
     // Doc rows carry (src='DOC', ord=lnd, the raw columns the walk needs).  The witness row carries
     // (src='WIT', ord=lnd_at_write, new_seed).  A `sort` key ('DOC'/'WIT') is only cosmetic — the
     // Rust fold picks the doc-tip and the single witness independently.
@@ -1580,7 +1586,7 @@ where
                     NULL AS server_fiscal_no, NULL AS chain_superseded_at, new_seed \
                FROM chain_seed_transitions \
               WHERE fiscal_number = ?1 \
-              ORDER BY lnd_at_write DESC, created_at DESC, rowid DESC \
+              ORDER BY lnd_at_write DESC, rowid DESC \
               LIMIT 1) \
          ORDER BY ord DESC",
     )
