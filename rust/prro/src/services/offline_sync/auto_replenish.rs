@@ -310,6 +310,9 @@ async fn latest_row(
     pool: &SqlitePool,
     fiscal_number: &str,
 ) -> sqlx::Result<Option<(String, Option<i64>)>> {
+    // ordering-justified: `audit_id` is `audit_log`'s INTEGER PRIMARY KEY AUTOINCREMENT -
+    // unique and strictly increasing in insertion order, so "the latest row" has exactly
+    // one winner and it is the row written last.
     let row: Option<(String, Option<String>)> = sqlx::query_as(
         "SELECT event_type, event_payload_json FROM audit_log \
          WHERE entity_type = ? AND entity_id = ? \
