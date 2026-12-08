@@ -247,6 +247,19 @@ pub struct StatusResponse {
     /// same warning on receipts). A shift cannot be OPENED once fewer than 36 hours
     /// remain (`OPERATOR_KEY_EXPIRING`). Additive field.
     pub key_expiry_warning: bool,
+    /// Documents issued offline that the tax service has not confirmed yet. Additive.
+    pub offline_backlog: i64,
+    /// Documents held for manual reconciliation — each waits for a person. Additive.
+    pub manual_reconciliation: i64,
+    /// Unused offline codes. Additive.
+    pub offline_codes_free: i64,
+    /// Seconds of offline work this calendar month, and the legal limit. Additive.
+    pub offline_month_seconds_used: i64,
+    pub offline_month_seconds_limit: i64,
+    /// Why the register needs a person — stable codes
+    /// (`services::register_health::attention`); EMPTY when it does not. Working offline
+    /// is not a reason. A monitoring script needs only `attention != []`. Additive.
+    pub attention: Vec<String>,
 }
 
 /// The active offline session indicator on [`StatusResponse`].  Read-only

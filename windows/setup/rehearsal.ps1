@@ -96,6 +96,23 @@ function Invoke-Gateway([string[]]$arguments) {
     finally { Pop-Location }
 }
 
+# Причина «касса требует внимания» по-русски (коды — из ответа шлюза на запрос состояния).
+function Get-AttentionText([string]$code) {
+    switch ($code) {
+        'NODE_STOP_MODE' { return 'касса остановлена: есть документ, о судьбе которого шлюз не знает (нужен оператор)' }
+        'NODE_BLOCKED' { return 'касса заблокирована налоговой' }
+        'NODE_CRYPTO_DEGRADED' { return 'неисправность подписи (ключ, сертификат)' }
+        'SHIFT_REQUIRES_MANUAL_RECONCILIATION' { return 'смена ждёт ручной сверки' }
+        'SHIFT_ERROR' { return 'смена в состоянии ошибки' }
+        'DOCUMENTS_REQUIRE_MANUAL_RECONCILIATION' { return 'есть документы на ручной сверке' }
+        'NO_SIGNING_KEY' { return 'ключ кассира не загружен' }
+        'KEY_EXPIRING' { return 'срок действия ключа заканчивается (меньше 15 дней)' }
+        'NO_OFFLINE_CODES' { return 'не осталось офлайн-кодов: в офлайне касса работать не сможет' }
+        'OFFLINE_MONTH_LIMIT_REACHED' { return 'исчерпан месячный лимит работы офлайн (168 часов)' }
+        default { return $code }
+    }
+}
+
 # Отвечает ли шлюз; возвращает разобранный ответ или $null.
 function Get-GatewayStatus($settings) {
     $url = "http://127.0.0.1:$($settings.port)/v1/status/$($settings.fn_gateway)"
@@ -375,12 +392,22 @@ auto_enter_on_unreachable = true
         Write-Host "Папка данных: $Data"
         if (-not (Test-Path -LiteralPath $SettingsFile)) { Write-Host 'Репетиция не настроена (gateway-setup.cmd).'; break }
         $settings = Read-Settings
-        Write-Host "Касса WebCheck $($settings.fn_webcheck) -> касса шлюза $($settings.fn_gateway) (тестовая), порт $($settings.port)"
-        $status = Get-GatewayStatus $settings
-        if ($status) {
-            Write-Host "Шлюз: работает. Режим $($status.node_mode), смена $($status.shift_state), следующий номер документа $($status.next_local_number)"
+        foreach ($r in @((Get-RigMapping $settings).registers)) {
+            Write-Host "Касса WebCheck $($r.webcheck) -> касса шлюза $($r.gateway) (тестовая), порт $($r.port)"
+            $status = Get-GatewayStatus ([pscustomobject]@{ port = $r.port; fn_gateway = $r.gateway })
+            if (-not $status) { Write-Host '  Шлюз: не отвечает (gateway-start.cmd).'; continue }
+            Write-Host "  Шлюз: работает. Режим $($status.node_mode), смена $($status.shift_state), следующий номер документа $($status.next_local_number)."
+            # Счётчики и причины «требует внимания» есть у шлюза начиная со сборки 2026-12-08.
+            if ($status.PSObject.Properties.Name -contains 'attention') {
+                Write-Host "  Офлайн-документов в очереди: $($status.offline_backlog); на ручной сверке: $($status.manual_reconciliation); свободных офлайн-кодов: $($status.offline_codes_free); офлайн в этом месяце: $([math]::Round($status.offline_month_seconds_used / 3600, 1)) ч из $([math]::Round($status.offline_month_seconds_limit / 3600)) ч."
+                $reasons = @($status.attention)
+                if ($reasons.Count -eq 0) { Write-Host '  Внимания не требует.' -ForegroundColor Green }
+                else {
+                    Write-Host '  ТРЕБУЕТ ВНИМАНИЯ:' -ForegroundColor Yellow
+                    foreach ($reason in $reasons) { Write-Host "    - $(Get-AttentionText $reason)" -ForegroundColor Yellow }
+                }
+            }
         }
-        else { Write-Host 'Шлюз: не отвечает (gateway-start.cmd).' }
         $mirror = @(Get-Process -Name 'prro-webcheck-mirror' -ErrorAction SilentlyContinue)
         Write-Host ("Зеркало: " + $(if ($mirror.Count) { 'работает' } else { 'не запущено (mirror-start.cmd)' }))
         Write-Host ("Автозапуск: " + $(if (Test-Path -LiteralPath $StartupEntry) { 'включён' } else { 'выключен' }))
