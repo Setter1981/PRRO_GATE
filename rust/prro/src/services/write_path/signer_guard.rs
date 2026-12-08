@@ -186,6 +186,21 @@ pub fn enforce_signer_cashier_match(
     inputs: &SendInputs,
     shift: Option<&ShiftRow>,
 ) -> Result<(), SignerCashierMismatch> {
+    enforce_signer_cashier_match_with_role(inputs, shift, false)
+}
+
+/// [`enforce_signer_cashier_match`] with the signer's role known.
+///
+/// Cashier roles (operator ruling 2026-12-06): service cash in / out in a shift may be
+/// done by the cashier who opened it OR by a senior cashier. `signer_is_senior` is the
+/// role the tax service holds for the signer on this register (the `cashier_roles` cache);
+/// it widens the check for `ServiceIn` / `ServiceOut` only — a sale, a return, a cash
+/// advance stay the opener's alone, senior or not.
+pub fn enforce_signer_cashier_match_with_role(
+    inputs: &SendInputs,
+    shift: Option<&ShiftRow>,
+    signer_is_senior: bool,
+) -> Result<(), SignerCashierMismatch> {
     // Bypass set — see module-level docstring for full rationale.
     // ShiftClose / ZReport: §16.9 senior-cashier seam owns validation.
     // ShiftOpen: no shift row exists yet at stage_send time; signer
@@ -262,8 +277,11 @@ pub fn enforce_signer_cashier_match(
                 document_id: inputs.document_id,
             })?;
 
-    // (5) Equality check via `&str` to avoid double-clone'ing CashierId.
-    if attempted.as_str() != shift.opened_by_cashier_id.as_str() {
+    // (5) Equality check via `&str` to avoid double-clone'ing CashierId.  A senior
+    //     cashier may do service cash in another cashier's shift — nothing else.
+    let senior_may =
+        signer_is_senior && matches!(inputs.doc_type, DocType::ServiceIn | DocType::ServiceOut);
+    if attempted.as_str() != shift.opened_by_cashier_id.as_str() && !senior_may {
         return Err(SignerCashierMismatch::Mismatch {
             shift_id: shift.shift_id,
             document_id: inputs.document_id,

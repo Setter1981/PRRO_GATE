@@ -119,6 +119,12 @@ pub enum RejectionReason {
     /// the neighbouring shift-guard refusals).  Audit shape:
     /// `SHIFT_OPEN_MISSING_CASHIER`.
     ShiftOpenMissingCashier,
+    /// Cashier roles (operator ruling 2026-12-06): a shift is closed by the cashier who
+    /// opened it or by a senior cashier. A Z report / shift close named for another,
+    /// ordinary cashier is refused BEFORE any mint and before the shift leaves `Opened`
+    /// (audit-only, no lnd). Client-input error → 4xx. Audit shape:
+    /// `SHIFT_CLOSE_BY_OTHER_CASHIER`.
+    ShiftCloseByOtherCashier,
     ShiftInError,
     /// Shift is in `RequiresManualReconciliation` (M3b §16.7 — drain
     /// rejected an OFFLINE_LOCAL_ACK backlog doc OR ambiguous wire
