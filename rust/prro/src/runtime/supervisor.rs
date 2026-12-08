@@ -75,6 +75,24 @@ where
         None => anyhow::bail!("supervisor::run called with supervisor.enabled = false"),
     };
 
+    // The service's mark, held until this function returns: what tells a settings command
+    // (a cashier, a register added without stopping the service) that the process holding
+    // the database is a service it may run beside (`runtime::singleton`). Taken BEFORE the
+    // registers are read, so the set read below is the one the service starts with: a
+    // register a settings command adds from here on is not in it.
+    let _serving = crate::runtime::singleton::acquire_serving_patiently(
+        &app.config().database.db_path,
+        20,
+        Duration::from_millis(100),
+    )
+    .await?;
+    // What the registry is about to be built from — taken before the start set is read, so
+    // a register added after it is seen by the watcher as not applied yet.
+    let built_from = registry_reload::fingerprint(&app).await.ok();
+
+    // The registers the service starts with — read ONCE. They, and only they, are served at
+    // once: their listeners are Ready, the boot reconciliation covers them. A register added
+    // after this read is brought up by the registry watch loop (`runtime::registry_reload`).
     // Test or production, register by register: a production register talks to the main
     // endpoint, a test one to a test address (`environment_guard::route`). Decided before
     // any channel is opened — a mismatch never gets as far as a connection.
@@ -154,16 +172,6 @@ where
         );
     }
 
-    // The service's mark, held until this function returns: what tells a settings command
-    // (a cashier, a register added without stopping the service) that the process holding
-    // the database is a service it may run beside (`runtime::singleton`).
-    let _serving = crate::runtime::singleton::acquire_serving_patiently(
-        &app.config().database.db_path,
-        20,
-        Duration::from_millis(100),
-    )
-    .await?;
-
     let timeout = Duration::from_secs(timeout_secs);
     let dps = open_dps_channel(&app, &endpoint, timeout).await?;
     // The TEST registers' own channel, when they do not share the main address.
@@ -175,10 +183,12 @@ where
         None => None,
     };
 
-    // What the registry is about to be built from — taken first, so that a change made
-    // while it is being built is seen by the watcher as not applied yet.
-    let built_from = registry_reload::fingerprint(&app).await.ok();
-    // Build the per-FN bindings (operator EDS keys) from the secure DB.
+    let known_at_start: std::collections::HashSet<String> = registers
+        .iter()
+        .map(|register| register.fiscal_number.clone())
+        .collect();
+    // Build the per-FN bindings (operator EDS keys) from the secure DB — for the registers
+    // of the start set only: one added since is bound when the watch loop brings it up.
     let registry = build_routed_registry(
         &app,
         &endpoint,
@@ -187,6 +197,12 @@ where
         &JksOperatorKeyLoader,
     )
     .await?;
+    let added_since: Vec<String> = registry
+        .fns()
+        .filter(|fiscal_number| !known_at_start.contains(*fiscal_number))
+        .map(str::to_string)
+        .collect();
+    let registry = registry.kept_from(&BindingsRegistry::default(), &[], &added_since);
 
     // The registry can be rebuilt while the service runs: a cashier added by a settings
     // command beside it is picked up without a restart (`runtime::registry_reload`).
@@ -196,10 +212,7 @@ where
         dps,
         test_route,
         loader: Arc::new(JksOperatorKeyLoader),
-        known_at_start: registers
-            .iter()
-            .map(|register| register.fiscal_number.clone())
-            .collect(),
+        known_at_start,
         every: registry_reload::WATCH_EVERY,
         built_from,
     };
@@ -348,6 +361,13 @@ where
         operators = registry.len(),
         "supervisor: running"
     );
+    // The registers the service started with, when it has a watch loop (`Reloader::
+    // known_at_start`, read once by the caller). `None` — nothing is added while it runs,
+    // and the boot reads `fiscal_number_config` as it always did.
+    let start_set: Option<std::collections::HashSet<String>> = reload
+        .as_ref()
+        .map(|(_, reloader)| reloader.known_at_start.clone());
+    let start_set = start_set.as_ref();
 
     // T3 (RULING 3.4) — one-time DEPRECATION audit for `shift_autoclose_enabled`.
     // The May spec's per-FN auto-close toggle is superseded: the shift-limit
@@ -402,9 +422,13 @@ where
                 fn_sign: s,
             })
         };
-        let summary = app
-            .reconcile_pending_with(ReconciliationRuntime::with_resolver(resolver))
-            .await?;
+        let runtime = ReconciliationRuntime::with_resolver(resolver);
+        // With a watch loop, only the registers the service started with: one added since
+        // gets its boot work from the loop, when it is brought up.
+        let summary = match start_set {
+            Some(start_set) => app.reconcile_pending_for(runtime, start_set).await?,
+            None => app.reconcile_pending_with(runtime).await?,
+        };
         tracing::info!(
             target: "prro::runtime::supervisor",
             ?summary,
@@ -464,7 +488,7 @@ where
     // (behaviourally pinned in `tests/a3_final_binding_flip.rs` — a revert to
     // `UnimplementedWritePath` fails the pin, which a raw `Arc::new` swap did not).
     let write_path: Arc<dyn WritePathEntry> = production_write_path_live(app.clone(), live.clone());
-    let bound_ingress = bind_rest_ingress(&app, &write_path, &registry, &live).await?;
+    let bound_ingress = bind_rest_ingress(&app, &write_path, &registry, &live, start_set).await?;
 
     // ── 5d: spawn the drain + return-online tick loops ──
     // The FN set is fixed at registry build time (read-only post-boot), so
@@ -697,6 +721,7 @@ async fn bind_rest_ingress(
     write_path: &Arc<dyn WritePathEntry>,
     registry: &BindingsRegistry,
     live: &RegistryHandle,
+    start_set: Option<&std::collections::HashSet<String>>,
 ) -> anyhow::Result<Vec<(TcpListener, IngressFront, String)>> {
     let listeners = app.config().listeners.clone();
 
@@ -704,19 +729,22 @@ async fn bind_rest_ingress(
     crate::config::validate_rs2_loopback_binds(&listeners)
         .map_err(|e| anyhow::anyhow!("RS-2 ingress loopback guard: {e}"))?;
 
-    // (2) Load the MAIN-DB configured FNs ONCE.  The `ListenerCfg` contract is
-    // that `fn` MUST exist in `fiscal_number_config`, validated at supervisor
-    // startup — so a RestHttp listener for an FN absent from main is a BOOT
-    // failure (the secure-DB D1 preflight alone is NOT sufficient: a stray
-    // `payment_methods` slot for an unconfigured FN must not let a bogus
-    // listener bind + accept POSTs).  Checked per-listener BEFORE D1.
-    let configured_fns: std::collections::HashSet<String> =
-        crate::db::repositories::fiscal_number_config::list_all(app.db())
+    // (2) The FNs a listener may serve at once. With a watch loop: the set the service
+    // started with (`start_set`, read once by the caller) — NOT the table re-read here: a
+    // register a settings command added after that set was read is not provisioned yet;
+    // its listener is parked and the watch loop brings it up. Without one: the main-DB
+    // `fiscal_number_config`, read once. Either way the secure-DB D1 state alone never
+    // lets a listener for an unconfigured FN bind as Ready (a stray `payment_methods`
+    // slot must not let a bogus listener accept POSTs). Checked per-listener BEFORE D1.
+    let configured_fns: std::collections::HashSet<String> = match start_set {
+        Some(start_set) => start_set.clone(),
+        None => crate::db::repositories::fiscal_number_config::list_all(app.db())
             .await
             .map_err(|e| anyhow::anyhow!("RS-2 ingress: read fiscal_number_config: {e}"))?
             .into_iter()
             .map(|c| c.fiscal_number)
-            .collect();
+            .collect(),
+    };
 
     // (2b) one ingress front per FN — PRE-PASS (fail fast before binding).
     // Two RestHttp listeners for the same fiscal_number (e.g. on `127.0.0.1`
@@ -750,8 +778,8 @@ async fn bind_rest_ingress(
                 target: "prro::runtime::supervisor",
                 fiscal_number = %l.fiscal_number,
                 port = l.port,
-                "RS-2 ingress listener fn is not registered in fiscal_number_config — the \
-                 listener answers 503 FN_NOT_PROVISIONED until `prro admin add-fn` + \
+                "RS-2 ingress listener fn is not among the registers the service started \
+                 with — the listener answers 503 FN_NOT_PROVISIONED until `prro admin add-fn` + \
                  `prro admin add-operator` are run; the running service then brings the \
                  register up and the listener serves it (a restart does it too)"
             );

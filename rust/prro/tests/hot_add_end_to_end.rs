@@ -590,6 +590,60 @@ async fn the_front_is_activated_after_the_registry_is_published() {
     }
 }
 
+// ── a register added after the start set was read ──────────────────────────
+
+/// `prro serve` reads the registers it starts with ONCE (`Reloader::known_at_start`). A
+/// register a settings command adds after that read — here: in the table before the
+/// supervisor runs, but not in its start set — is not served at once: its listener is
+/// parked, the boot reconciliation leaves it alone, and the watch loop brings it up and
+/// then makes the listener serve it.
+#[tokio::test]
+async fn a_register_added_after_the_start_set_was_read_is_parked_then_brought_up() {
+    let Stand {
+        dir,
+        app,
+        live,
+        publisher,
+        reloader,
+        late,
+        ..
+    } = stand().await;
+    // After the start set (`known_at_start` = FN), the registry and its fingerprint.
+    register_with_cashier(&app, &dir.path().join("keys"), LATE_FN).await;
+    let (service_app, service_live) = (app.clone(), live.clone());
+    let client = async {
+        let app = &app;
+        until("the listener serves the register", move || async move {
+            status(late, LATE_FN).await.0 == 200
+                && rows(app, LATE_FN, "LISTENER_ACTIVATED").await == 1
+        })
+        .await;
+        let parked_at_bind: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM audit_log WHERE entity_type = 'ingress_listener' \
+             AND entity_id = ? AND event_type = 'INGRESS_LISTENER_FN_NOT_PROVISIONED'",
+        )
+        .bind(LATE_FN)
+        .fetch_one(app.db())
+        .await
+        .unwrap();
+        (parked_at_bind, events(app, LATE_FN).await)
+    };
+    let (parked_at_bind, late_events) =
+        while_serving(service_app, service_live, publisher, reloader, client).await;
+
+    assert_eq!(parked_at_bind, 1, "bound as not provisioned, not as Ready");
+    // Fresh when the loop looked (the boot reconciliation left it alone), brought up, then
+    // its listener made to serve it.
+    let brought_up = late_events
+        .iter()
+        .position(|e| e == "REGISTRY_REGISTER_BROUGHT_UP");
+    let activated = late_events.iter().position(|e| e == "LISTENER_ACTIVATED");
+    assert!(
+        brought_up.is_some() && brought_up < activated,
+        "{late_events:?}"
+    );
+}
+
 // ── a register with no listener ────────────────────────────────────────────
 
 #[tokio::test]

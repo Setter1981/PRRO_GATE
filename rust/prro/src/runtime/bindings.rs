@@ -145,7 +145,9 @@ struct LoadedFn {
     additional: HashMap<String, SigningContext>,
 }
 
-/// Boot-built read-only registry.  Keyed by `fiscal_number`.
+/// Boot-built read-only registry.  Keyed by `fiscal_number`. The default one is empty: it
+/// serves no register.
+#[derive(Default)]
 pub struct BindingsRegistry {
     // Shared, so that a registry built later can keep a register's binding as it was
     // (`kept_from`); a binding is never edited once its registry is built.
