@@ -661,6 +661,14 @@ pub struct DpsCfg {
     #[serde(default)]
     pub endpoint: Option<String>,
 
+    /// The address for TEST registers (`fiscal_mode = test`), when the gateway also has
+    /// production ones: a test register then talks to THIS address and a production one
+    /// to `endpoint` (`runtime::environment_guard::route`). It must be a test address —
+    /// the demo server or a local one. Absent: test registers use `endpoint` when that is
+    /// itself a test address, otherwise the tax service's demo server.
+    #[serde(default)]
+    pub test_endpoint: Option<String>,
+
     /// Per-request gRPC deadline (seconds).  **Raw value** — route boot
     /// callers through [`DpsCfg::clamped_request_timeout_seconds`].
     #[serde(default = "default_dps_request_timeout_seconds")]
@@ -682,6 +690,7 @@ impl Default for DpsCfg {
     fn default() -> Self {
         Self {
             endpoint: None,
+            test_endpoint: None,
             request_timeout_seconds: default_dps_request_timeout_seconds(),
         }
     }
@@ -729,6 +738,16 @@ impl SupervisorCfg {
                  (fail-closed: an enabled supervisor must have an explicit DPS endpoint)"
             ),
         }
+    }
+
+    /// The address for TEST registers, when one is configured (trimmed, non-blank).
+    pub fn dps_test_endpoint(&self) -> Option<String> {
+        self.dps
+            .test_endpoint
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(str::to_string)
     }
 }
 

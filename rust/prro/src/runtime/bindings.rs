@@ -148,6 +148,11 @@ struct LoadedFn {
 /// Boot-built read-only registry.  Keyed by `fiscal_number`.
 pub struct BindingsRegistry {
     inner: HashMap<String, OperatorBindings>,
+    /// The tax-service address each register talks to, where it is known: the main one,
+    /// and the registers that talk to another (the TEST registers of a gateway whose main
+    /// address is a production one).
+    main_endpoint: Option<String>,
+    other_endpoints: HashMap<String, String>,
 }
 
 impl BindingsRegistry {
@@ -155,6 +160,39 @@ impl BindingsRegistry {
     /// that was not registered, key-failed, orphaned, or otherwise
     /// skipped during boot.  Callers MUST treat `None` as "respond
     /// 503 OPERATOR_NOT_REGISTERED" rather than panicking.
+    /// Record the address the registers' channel talks to.
+    pub fn with_main_endpoint(mut self, endpoint: &str) -> Self {
+        self.main_endpoint = Some(endpoint.to_string());
+        self
+    }
+
+    /// Give `fiscal_numbers` their own tax-service channel, at `endpoint` — the TEST
+    /// registers of a gateway whose main address is a production one. A register in the
+    /// list that has no binding (no key loaded) only has its address recorded.
+    pub fn with_route_for(
+        mut self,
+        fiscal_numbers: &[String],
+        dps: Arc<dyn DpsChannel>,
+        endpoint: &str,
+    ) -> Self {
+        for fiscal_number in fiscal_numbers {
+            if let Some(binding) = self.inner.get_mut(fiscal_number) {
+                binding.dps = Arc::clone(&dps);
+            }
+            self.other_endpoints
+                .insert(fiscal_number.clone(), endpoint.to_string());
+        }
+        self
+    }
+
+    /// The tax-service address `fn_id` talks to, when known.
+    pub fn endpoint_of(&self, fn_id: &str) -> Option<&str> {
+        self.other_endpoints
+            .get(fn_id)
+            .or(self.main_endpoint.as_ref())
+            .map(String::as_str)
+    }
+
     pub fn get(&self, fn_id: &str) -> Option<&OperatorBindings> {
         self.inner.get(fn_id)
     }
@@ -535,6 +573,10 @@ impl BindingsRegistry {
             "BindingsRegistry built"
         );
 
-        Ok(Self { inner })
+        Ok(Self {
+            inner,
+            main_endpoint: None,
+            other_endpoints: HashMap::new(),
+        })
     }
 }

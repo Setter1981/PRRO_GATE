@@ -1022,3 +1022,114 @@ mod pass {
         assert!(rows(&app).await.is_empty());
     }
 }
+
+// ─── the connection check follows the register's own address ───────────────
+
+mod own_address {
+    use super::*;
+    use std::path::Path;
+
+    use prro::db::repositories::operators as ops_repo;
+    use prro::runtime::bindings::{BindingsRegistry, KeyLoadFailure, OperatorKeyLoader};
+    use prro::runtime::coding::Coding;
+    use prro::runtime::supervisor::auto_replenish_all;
+    use prro::services::write_path::stage_sign::SigningContext;
+
+    struct TestKeys;
+    #[async_trait]
+    impl OperatorKeyLoader for TestKeys {
+        async fn load(
+            &self,
+            operator_id: &str,
+            _key_path: &Path,
+            _password: &[u8],
+        ) -> Result<SigningContext, KeyLoadFailure> {
+            Ok(common::det_signing_ctx_for(operator_id))
+        }
+    }
+
+    async fn registry_over(app: &App, dps: Arc<ScriptedDps>) -> BindingsRegistry {
+        ops_repo::insert(
+            app.db_secure(),
+            &ops_repo::NewOperator {
+                operator_id: "3000000001".into(),
+                fiscal_number: FN.into(),
+                name: "cashier".into(),
+                key_path: "/nowhere/key.dat".into(),
+                key_pass_enc: Coding::encode(b"secret1").expect("encode"),
+            },
+        )
+        .await
+        .expect("operator");
+        BindingsRegistry::build_from_db(app.db_secure(), app.db(), dps, &TestKeys)
+            .await
+            .expect("registry")
+    }
+
+    async fn closed_port() -> std::net::SocketAddr {
+        tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap()
+            .local_addr()
+            .unwrap()
+    }
+
+    /// One pass with NO injected check: the real one, to the register's recorded address.
+    async fn pass(app: &App, registry: &BindingsRegistry) {
+        let (_stop, not_stopped) = tokio::sync::watch::channel(false);
+        auto_replenish_all(
+            app,
+            registry,
+            &[FN.to_string()],
+            &not_stopped,
+            None,
+            &settings(),
+            &mut Memory::default(),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_register_whose_own_address_does_not_answer_is_not_asked_for() {
+        let (_dir, app) = boot_app().await;
+        seed_register(&app, 0, 0).await;
+        let dps = scripted();
+        dps.push_ask_codes(granted(0, 60));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let alive = listener.local_addr().unwrap();
+        let dead = closed_port().await;
+        // The main address answers; this register is routed to one that does not.
+        let registry = registry_over(&app, dps.clone())
+            .await
+            .with_main_endpoint(&format!("http://{alive}"))
+            .with_route_for(&[FN.to_string()], dps.clone(), &format!("http://{dead}"));
+
+        pass(&app, &registry).await;
+
+        assert!(dps.calls().is_empty());
+        assert!(rows(&app).await.is_empty());
+        drop(listener);
+    }
+
+    #[tokio::test]
+    async fn a_register_whose_own_address_answers_is_asked_for() {
+        let (_dir, app) = boot_app().await;
+        seed_register(&app, 0, 0).await;
+        let dps = scripted();
+        dps.push_ask_codes(granted(0, 60));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let alive = listener.local_addr().unwrap();
+        let dead = closed_port().await;
+        // The main address is dead; this register's own one answers.
+        let registry = registry_over(&app, dps.clone())
+            .await
+            .with_main_endpoint(&format!("http://{dead}"))
+            .with_route_for(&[FN.to_string()], dps.clone(), &format!("http://{alive}"));
+
+        pass(&app, &registry).await;
+
+        assert_eq!(free_codes(&app).await, 60);
+        assert_eq!(rows(&app).await, vec![EVENT_ATTEMPT, EVENT_GRANTED]);
+        drop(listener);
+    }
+}

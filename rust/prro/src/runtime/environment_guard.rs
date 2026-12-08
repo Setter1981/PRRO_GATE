@@ -1,10 +1,17 @@
-//! Test or production: a gateway's registers and its DPS endpoint must be of one kind.
+//! Test or production: a register and the DPS address it talks to must be of one kind.
 //!
-//! One gateway talks to ONE DPS endpoint (`[supervisor.dps].endpoint`), while every register
-//! carries its own mode (`fiscal_number_config.fiscal_mode`). Nothing tied the two together:
-//! a register set up as a TEST one could be pointed at the production server and fiscalize
-//! for real, and a production register could be pointed at the demo server and drift from
-//! its real numbering. This is the tie, checked once at start-up, before anything is sent.
+//! Every register carries its own mode (`fiscal_number_config.fiscal_mode`). Nothing tied
+//! that to an address: a register set up as a TEST one could be pointed at the production
+//! server and fiscalize for real, and a production register could be pointed at the demo
+//! server and drift from its real numbering. This is the tie, decided once at start-up,
+//! before anything is sent.
+//!
+//! Since 2026-12-08 the address is chosen PER REGISTER ([`route`]): a production register
+//! talks to `[supervisor.dps].endpoint`, a test one to a test address — so a test register
+//! can live beside production registers in one gateway (the operator's requirement), and
+//! what cannot happen is unchanged: a test document reaching a production server, or a
+//! production one the demo server. [`check`] is the judgement for one address and the
+//! registers bound to it.
 //!
 //! The rule is written around what is KNOWN — the test side:
 //!
@@ -16,8 +23,8 @@
 //!
 //! The production address itself is deliberately not pinned here.
 //!
-//! It follows that one database holds registers of ONE kind — the operator's rule that the
-//! demo and the production register are two different registers kept apart.
+//! The demo and the production register stay two different registers (different fiscal
+//! numbers, each with its own mode); they may now share a gateway and its database.
 
 use std::net::IpAddr;
 
@@ -61,6 +68,69 @@ pub enum EnvironmentError {
         fiscal_number: String,
         endpoint: String,
     },
+    #[error(
+        "the address for TEST registers, {endpoint}, is not a test one (the demo server \
+         {DEMO_HOST}:{DEMO_PORT} or a local address) — refusing to start: test documents \
+         could reach the production server"
+    )]
+    TestEndpointNotTest { endpoint: String },
+}
+
+/// The demo server's address.
+pub fn demo_endpoint() -> String {
+    format!("https://{DEMO_HOST}:{DEMO_PORT}")
+}
+
+/// Which address the registers talk to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Routing {
+    /// The address of the TEST registers when it is not the main endpoint, and the
+    /// registers that use it. `None` — every register talks to the main endpoint.
+    pub test_route: Option<(String, Vec<String>)>,
+}
+
+/// Decide, register by register, which address it talks to.
+///
+/// A PRODUCTION register talks to the main `endpoint`, which must not be a test one. A TEST
+/// register talks to `test_endpoint` when one is configured (it must be a test one); else
+/// to the main endpoint when that is itself a test one (a test-only gateway, as before);
+/// else to the tax service's demo server — so a test register can live beside production
+/// registers in one gateway, and its documents still cannot reach the production server.
+pub fn route<I>(
+    registers: I,
+    endpoint: &str,
+    test_endpoint: Option<&str>,
+) -> Result<Routing, EnvironmentError>
+where
+    I: IntoIterator<Item = (String, FiscalMode)>,
+{
+    let main_kind = endpoint_kind(endpoint)?;
+    let explicit = test_endpoint.map(str::trim).filter(|t| !t.is_empty());
+    if let Some(explicit) = explicit {
+        if endpoint_kind(explicit)? != EndpointKind::Test {
+            return Err(EnvironmentError::TestEndpointNotTest {
+                endpoint: explicit.to_string(),
+            });
+        }
+    }
+    let (test, production): (Vec<_>, Vec<_>) = registers
+        .into_iter()
+        .partition(|(_, mode)| *mode == FiscalMode::Test);
+    check(production, endpoint)?;
+
+    let for_tests = match explicit {
+        Some(explicit) => explicit.to_string(),
+        None if main_kind == EndpointKind::Test => endpoint.trim().to_string(),
+        None => demo_endpoint(),
+    };
+    let test_registers: Vec<String> = test
+        .into_iter()
+        .map(|(fiscal_number, _)| fiscal_number)
+        .collect();
+    let separate = for_tests != endpoint.trim();
+    Ok(Routing {
+        test_route: (separate && !test_registers.is_empty()).then_some((for_tests, test_registers)),
+    })
 }
 
 /// Which kind of server `endpoint` is.

@@ -54,3 +54,4 @@
 # Pruned once #417 merged (origin/main f0a33a22).
 #
 # The registry is currently EMPTY (no removals pending vs origin/main).
+prro::environment_guard	the_gateway_does_not_start_with_a_test_register_on_another_endpoint	prro::environment_guard	a_test_register_beside_a_production_address_starts_and_talks_to_its_own_test_address	operator decision 2026-12-08: the DPS address is chosen per register - a test register beside a production address is routed to a test address instead of refusing the start; what stays refused is pinned by the_gateway_does_not_start_when_the_address_for_test_registers_is_not_a_test_one and the_gateway_does_not_start_with_a_production_register_on_a_test_endpoint

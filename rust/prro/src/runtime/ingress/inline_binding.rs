@@ -40,9 +40,9 @@ pub struct InlineWritePath {
     app: App,
     registry: Arc<BindingsRegistry>,
     clock: Arc<dyn Clock>,
-    /// The connection probe of the automatic offline entry, when config turns it on
-    /// (`offline.auto_enter_on_unreachable`) and the DPS endpoint is one a connection
-    /// can be tried to. `None` — the automatic entry is off.
+    /// An injected connection probe for the automatic offline entry (tests): the entry is
+    /// then on regardless of config. `None` — production: the probe is made per request
+    /// from the register's own tax-service address (`endpoint_probe`).
     reachability: Option<Arc<dyn DpsReachability>>,
 }
 
@@ -59,12 +59,11 @@ impl InlineWritePath {
         registry: Arc<BindingsRegistry>,
         clock: Arc<dyn Clock>,
     ) -> Self {
-        let reachability = Self::configured_reachability(&app);
         Self {
             app,
             registry,
             clock,
-            reachability,
+            reachability: None,
         }
     }
 
@@ -75,14 +74,21 @@ impl InlineWritePath {
         self
     }
 
-    fn configured_reachability(app: &App) -> Option<Arc<dyn DpsReachability>> {
-        let cfg = app.config();
+    /// The connection probe of the automatic offline entry for one register, when config
+    /// turns the entry on (`offline.auto_enter_on_unreachable`): a connection to the
+    /// address THAT register talks to — a test register and a production one may talk to
+    /// different servers. `None` — the automatic entry is off, or the address is not one
+    /// a connection can be tried to.
+    fn endpoint_probe(&self, fn_id: &str) -> Option<TcpReachability> {
+        let cfg = self.app.config();
         if !cfg.offline.auto_enter_on_unreachable {
             return None;
         }
-        let endpoint = cfg.supervisor.dps.endpoint.as_deref()?;
-        let probe = TcpReachability::for_endpoint(endpoint)?;
-        Some(Arc::new(probe))
+        let endpoint =
+            self.registry
+                .endpoint_of(fn_id)
+                .or(cfg.supervisor.dps.endpoint.as_deref())?;
+        TcpReachability::for_endpoint(endpoint)
     }
 }
 
@@ -145,7 +151,14 @@ impl WritePathEntry for InlineWritePath {
             self.clock.as_ref(),
             self.app.config().offline.enforcement_toggles(),
         );
-        let budget_gate = match self.reachability.as_deref() {
+        let own_probe = self.endpoint_probe(fn_id);
+        let probe: Option<&dyn DpsReachability> = match self.reachability.as_deref() {
+            Some(injected) => Some(injected),
+            None => own_probe
+                .as_ref()
+                .map(|probe| probe as &dyn DpsReachability),
+        };
+        let budget_gate = match probe {
             Some(probe) => {
                 let (attempts, timeout, pause) = self.app.config().offline.auto_enter_probe();
                 budget_gate.with_auto_entry(AutoEntry {

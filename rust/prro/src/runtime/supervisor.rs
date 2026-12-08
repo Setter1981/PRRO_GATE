@@ -72,22 +72,24 @@ where
         None => anyhow::bail!("supervisor::run called with supervisor.enabled = false"),
     };
 
-    // Test or production: every register in this database must be of the endpoint's kind.
-    // Checked before the channel is opened — a mismatch never gets as far as a connection.
+    // Test or production, register by register: a production register talks to the main
+    // endpoint, a test one to a test address (`environment_guard::route`). Decided before
+    // any channel is opened — a mismatch never gets as far as a connection.
     let registers = crate::db::repositories::fiscal_number_config::list_all(app.db()).await?;
-    let endpoint_kind = match super::environment_guard::check(
+    let routing = match super::environment_guard::route(
         registers
             .iter()
             .map(|register| (register.fiscal_number.clone(), register.fiscal_mode)),
         &endpoint,
+        cfg.dps_test_endpoint().as_deref(),
     ) {
-        Ok(kind) => kind,
+        Ok(routing) => routing,
         Err(mismatch) => {
             tracing::error!(
                 target: "prro::runtime::supervisor",
                 endpoint = %endpoint,
                 error = %mismatch,
-                "supervisor: registers and the DPS endpoint are not of one kind — not starting"
+                "supervisor: a register and its DPS address are not of one kind — not starting"
             );
             let payload = serde_json::json!({
                 "endpoint": endpoint,
@@ -118,9 +120,9 @@ where
     tracing::info!(
         target: "prro::runtime::supervisor",
         endpoint = %endpoint,
-        kind = ?endpoint_kind,
+        test_route = ?routing.test_route,
         registers = registers.len(),
-        "supervisor: registers and the DPS endpoint are of one kind"
+        "supervisor: every register has a DPS address of its kind"
     );
 
     let (timeout_secs, was_clamped) = cfg.dps.clamped_request_timeout_seconds();
@@ -149,64 +151,78 @@ where
         );
     }
 
-    // Open the live DPS channel. Eager connect first: on the ordinary path a wrong host is
-    // visible at boot. If that fails, an OUTAGE must not stop the boot — a register rebooted
-    // while the network is down still has to come up and sell offline — so fall back to a
-    // channel that dials on demand. A MALFORMED endpoint fails the lazy constructor too
-    // (same validation), so a config error still hard-fails here.
     let timeout = Duration::from_secs(timeout_secs);
-    let dps: Arc<dyn DpsChannel> = match GrpcDpsChannel::connect(&endpoint, timeout).await {
-        Ok(channel) => Arc::new(channel),
-        Err(eager) => {
-            let lazy = GrpcDpsChannel::connect_lazy(&endpoint, timeout).map_err(|e| {
-                anyhow::anyhow!("supervisor: DPS connect to {endpoint} failed: {e:?}")
-            })?;
-            tracing::error!(
-                target: "prro::runtime::supervisor",
-                endpoint = %endpoint,
-                error = ?eager,
-                "supervisor: DPS unreachable at boot — starting anyway; the channel dials on demand"
-            );
-            let payload = serde_json::json!({
-                "endpoint": endpoint,
-                "error": format!("{eager:?}"),
-            })
-            .to_string();
-            // Best-effort: the outage must not be turned into a boot failure by its own
-            // audit row.
-            if let Err(e) = audit_log::append(
-                app.db(),
-                "supervisor",
-                "dps_channel",
-                "SUPERVISOR_DPS_UNREACHABLE_AT_BOOT",
-                Severity::Warning,
-                None,
-                Some(&payload),
-            )
-            .await
-            {
-                tracing::error!(
-                    target: "prro::runtime::supervisor",
-                    error = %e,
-                    "supervisor: outage audit row failed (non-fatal)"
-                );
-            }
-            Arc::new(lazy)
-        }
+    let dps = open_dps_channel(&app, &endpoint, timeout).await?;
+    // The TEST registers' own channel, when they do not share the main address.
+    let test_channel = match &routing.test_route {
+        Some((test_endpoint, _)) => Some(open_dps_channel(&app, test_endpoint, timeout).await?),
+        None => None,
     };
 
     // Build the per-FN bindings (operator EDS keys) from the secure DB.
-    let registry = Arc::new(
-        BindingsRegistry::build_from_db(
-            app.db_secure(),
-            app.db(),
-            Arc::clone(&dps),
-            &JksOperatorKeyLoader,
-        )
-        .await?,
-    );
+    let mut registry = BindingsRegistry::build_from_db(
+        app.db_secure(),
+        app.db(),
+        Arc::clone(&dps),
+        &JksOperatorKeyLoader,
+    )
+    .await?
+    .with_main_endpoint(&endpoint);
+    if let (Some((test_endpoint, test_registers)), Some(test_channel)) =
+        (&routing.test_route, test_channel)
+    {
+        registry = registry.with_route_for(test_registers, test_channel, test_endpoint);
+    }
 
-    run_with_registry(app, registry, shutdown).await
+    run_with_registry(app, Arc::new(registry), shutdown).await
+}
+
+/// Open a DPS channel to `endpoint`. Eager connect first: on the ordinary path a wrong host
+/// is visible at boot. If that fails, an OUTAGE must not stop the boot — a register
+/// rebooted while the network is down still has to come up and sell offline — so fall back
+/// to a channel that dials on demand. A MALFORMED endpoint fails the lazy constructor too
+/// (same validation), so a config error still hard-fails here.
+async fn open_dps_channel(
+    app: &App,
+    endpoint: &str,
+    timeout: Duration,
+) -> anyhow::Result<Arc<dyn DpsChannel>> {
+    let eager = match GrpcDpsChannel::connect(endpoint, timeout).await {
+        Ok(channel) => return Ok(Arc::new(channel)),
+        Err(eager) => eager,
+    };
+    let lazy = GrpcDpsChannel::connect_lazy(endpoint, timeout)
+        .map_err(|e| anyhow::anyhow!("supervisor: DPS connect to {endpoint} failed: {e:?}"))?;
+    tracing::error!(
+        target: "prro::runtime::supervisor",
+        endpoint = %endpoint,
+        error = ?eager,
+        "supervisor: DPS unreachable at boot — starting anyway; the channel dials on demand"
+    );
+    let payload = serde_json::json!({
+        "endpoint": endpoint,
+        "error": format!("{eager:?}"),
+    })
+    .to_string();
+    // Best-effort: the outage must not be turned into a boot failure by its own audit row.
+    if let Err(e) = audit_log::append(
+        app.db(),
+        "supervisor",
+        "dps_channel",
+        "SUPERVISOR_DPS_UNREACHABLE_AT_BOOT",
+        Severity::Warning,
+        None,
+        Some(&payload),
+    )
+    .await
+    {
+        tracing::error!(
+            target: "prro::runtime::supervisor",
+            error = %e,
+            "supervisor: outage audit row failed (non-fatal)"
+        );
+    }
+    Ok(Arc::new(lazy))
 }
 
 /// Injectable seam — run the supervised loops over a PRE-BUILT registry.
@@ -1726,13 +1742,6 @@ fn spawn_probe_loop(
             super::cashier_roles_refresh::RefreshSchedule::starting(std::time::Instant::now());
         // Offline codes asked for when a register runs low (off unless configured).
         let codes = app.config().offline.auto_replenish();
-        let codes_reach = app
-            .config()
-            .supervisor
-            .dps
-            .endpoint
-            .as_deref()
-            .and_then(TcpReachability::for_endpoint);
         let mut codes_due = auto_replenish::Schedule::starting(std::time::Instant::now());
         let mut codes_memory = auto_replenish::Memory::default();
         // F1 INVARIANT: this loop must return `Ok(())` ONLY (on watch-exit).
@@ -1772,7 +1781,7 @@ fn spawn_probe_loop(
                             &registry,
                             &fn_ids,
                             &tick_shutdown,
-                            codes_reach.as_ref().map(|r| r as &dyn DpsReachability),
+                            None,
                             &codes,
                             &mut codes_memory,
                         )
@@ -1788,6 +1797,10 @@ fn spawn_probe_loop(
 /// One pass of the automatic request for offline codes over all registers
 /// (`offline_sync::auto_replenish`). A register without a loaded key is skipped; nothing
 /// is propagated — what happened is in the audit log.
+///
+/// The connection check before a request goes to the register's OWN tax-service address
+/// (a test register and a production one may talk to different servers); `reachability`
+/// replaces it for every register (tests).
 pub async fn auto_replenish_all(
     app: &App,
     registry: &BindingsRegistry,
@@ -1804,11 +1817,18 @@ pub async fn auto_replenish_all(
         let Some(binding) = registry.get(fn_id) else {
             continue;
         };
+        let own = registry
+            .endpoint_of(fn_id)
+            .and_then(TcpReachability::for_endpoint);
+        let probe = match reachability {
+            Some(injected) => Some(injected),
+            None => own.as_ref().map(|probe| probe as &dyn DpsReachability),
+        };
         let outcome = auto_replenish::tick_for_register(
             app,
             binding.dps.as_ref(),
             &binding.sign_ctx,
-            reachability,
+            probe,
             settings,
             fn_id,
             memory,
