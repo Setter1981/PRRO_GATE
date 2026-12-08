@@ -50,6 +50,7 @@ use tokio::sync::watch;
 use crate::db::models::enums::Protocol;
 use crate::db::models::ids::{DriverId, RequestId};
 use crate::db::repositories::{fiscal_documents, node_state, offline_sessions};
+use crate::runtime::bindings::RegistryHandle;
 
 use super::dto::{
     request_id_to_string, CanonicalCommand, CanonicalErrorResponse, OfflineSessionInfo,
@@ -82,8 +83,13 @@ pub struct IngressState {
     /// [`UnimplementedWritePath`]: super::seam::UnimplementedWritePath
     pub write_path: Arc<dyn WritePathEntry>,
     /// Pilot P0 — when the FN's signing key expires, read once when the key was loaded;
-    /// `None` when no key is loaded for the FN. Surfaced by `GET /v1/status/:fn`.
+    /// `None` when no key is loaded for the FN. Surfaced by `GET /v1/status/:fn` when
+    /// [`registry`](Self::registry) is `None`.
     pub key_valid_to: Option<chrono::DateTime<chrono::Utc>>,
+    /// The registry in force, when the listener has one: the status route then reads the
+    /// key's validity from it at every request (the registry can be replaced while the
+    /// service runs) instead of from [`key_valid_to`](Self::key_valid_to).
+    pub registry: Option<RegistryHandle>,
 }
 
 /// Allowed `:source` path segments (router A).  NOT identity/routing — purely
@@ -150,17 +156,100 @@ pub const FN_NOT_PROVISIONED: &str = "FN_NOT_PROVISIONED";
 pub fn unprovisioned_router(fiscal_number: String) -> Router {
     Router::new().fallback(move || {
         let fiscal_number = fiscal_number.clone();
-        async move {
-            adapter_error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                FN_NOT_PROVISIONED,
-                format!(
-                    "fiscal number {fiscal_number} is not registered on this gateway — run \
-                     `prro admin add-fn` and `prro admin add-operator`, then restart the service"
-                ),
-            )
-        }
+        async move { not_provisioned(&fiscal_number) }
     })
+}
+
+/// The answer of a listener whose fiscal number is not provisioned (every route).
+fn not_provisioned(fiscal_number: &str) -> Response {
+    adapter_error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        FN_NOT_PROVISIONED,
+        format!(
+            "fiscal number {fiscal_number} is not registered on this gateway — run \
+             `prro admin add-fn` and `prro admin add-operator`, then restart the service"
+        ),
+    )
+}
+
+/// The side of a listener front ([`front`]) that brings it up: puts the real ingress
+/// router in the front's slot.
+pub struct FrontActivator {
+    slot: watch::Sender<Option<Router>>,
+}
+
+impl FrontActivator {
+    /// From the next request on, the front serves [`router`]`(state)`. A request already
+    /// being answered finishes with what it started with.
+    pub fn activate(&self, state: IngressState) {
+        self.slot.send_replace(Some(router(state)));
+    }
+
+    /// Whether the front serves the real ingress router.
+    pub fn is_active(&self) -> bool {
+        self.slot.borrow().is_some()
+    }
+}
+
+/// A listener front for `fiscal_number`: the activator and the router the listener serves.
+///
+/// The front starts EMPTY: every path and method answers exactly what
+/// [`unprovisioned_router`] answers (`503 FN_NOT_PROVISIONED`). An empty front holds no
+/// [`IngressState`] at all — its slot is `None`, and all it captures is the fiscal number
+/// — so, as with [`unprovisioned_router`], nothing a client sends to it can reach the
+/// inbox or the ledger. Once [`FrontActivator::activate`] has put a router in the slot,
+/// every request is handed to that router and its response returned unchanged.
+///
+/// Dropping the activator leaves the front as it is (empty or active) for good.
+pub fn front(fiscal_number: String) -> (FrontActivator, Router) {
+    let (slot, current) = watch::channel(None::<Router>);
+    let listener_router = Router::new().fallback(move |request: axum::extract::Request| {
+        // The router in force for this request; the borrow ends here, before any await.
+        let inner = current.borrow().clone();
+        let fiscal_number = fiscal_number.clone();
+        async move {
+            match inner {
+                Some(inner) => forward(inner, request).await,
+                None => not_provisioned(&fiscal_number),
+            }
+        }
+    });
+    (FrontActivator { slot }, listener_router)
+}
+
+/// Hand `request` to `inner` through its `tower::Service` side and return its response.
+async fn forward(mut inner: Router, request: axum::extract::Request) -> Response {
+    use tower::Service;
+    // axum's `Router` is always ready; polling it keeps the `Service` contract anyway.
+    match std::future::poll_fn(|cx| Service::<axum::extract::Request>::poll_ready(&mut inner, cx))
+        .await
+    {
+        Ok(()) => {}
+        Err(never) => match never {},
+    }
+    match Service::<axum::extract::Request>::call(&mut inner, request).await {
+        Ok(response) => response,
+        Err(never) => match never {},
+    }
+}
+
+/// Serve a [`front`]'s router on an already-bound listener until the shutdown watch
+/// flips. Same lifecycle contract as [`serve`].
+pub async fn serve_front(
+    listener: TcpListener,
+    front_router: Router,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> anyhow::Result<()> {
+    axum::serve(listener, front_router)
+        .with_graceful_shutdown(async move {
+            while !*shutdown_rx.borrow() {
+                if shutdown_rx.changed().await.is_err() {
+                    break;
+                }
+            }
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("ingress server serve error: {e}"))
 }
 
 /// Serve [`unprovisioned_router`] on an already-bound listener until the shutdown watch
@@ -319,14 +408,21 @@ async fn status_get(
         Ok(counters) => counters,
         Err(e) => return status_read_error(&state.listener_fn, "register_health", &e),
     };
-    let key_expiry_warning = crate::services::write_path::key_validity::expiry_warning(
-        state.key_valid_to,
-        chrono::Utc::now(),
-    );
+    // The key's validity from the registry in force when the listener has one (it can be
+    // replaced while the service runs); otherwise the date taken when the listener was set up.
+    let key_valid_to = match &state.registry {
+        Some(live) => live
+            .current()
+            .get(&state.listener_fn)
+            .and_then(|b| b.sign_ctx.session.cert_valid_to()),
+        None => state.key_valid_to,
+    };
+    let key_expiry_warning =
+        crate::services::write_path::key_validity::expiry_warning(key_valid_to, chrono::Utc::now());
     let attention = crate::services::register_health::attention(
         ns.mode,
         ns.shift_state,
-        state.key_valid_to.is_some(),
+        key_valid_to.is_some(),
         key_expiry_warning,
         &counters,
     );
@@ -343,9 +439,7 @@ async fn status_get(
         next_z_report_number: ns.next_z_report_number,
         last_server_fiscal_no,
         offline_session,
-        key_valid_to: state
-            .key_valid_to
-            .map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
+        key_valid_to: key_valid_to.map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
         key_expiry_warning,
         offline_backlog: counters.offline_backlog,
         manual_reconciliation: counters.manual_reconciliation,
@@ -447,6 +541,7 @@ mod tests {
             protocol: Protocol::Rest,
             write_path: Arc::new(UnimplementedWritePath),
             key_valid_to: None,
+            registry: None,
         };
         (dir, state)
     }
