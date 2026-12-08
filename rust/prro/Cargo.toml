@@ -139,6 +139,11 @@ hyper-util = "0.1"
 prro_crypto = { path = "../prro_crypto" }
 prro_escpos = { path = "../prro_escpos" }
 
+# The gateway as a Windows service (`prro service …`, `runtime/service/windows.rs`): the
+# service manager's API. Compiled on Windows only.
+[target.'cfg(windows)'.dependencies]
+windows-service = "0.8"
+
 [dev-dependencies]
 pretty_assertions = "1"
 tempfile = "3"
