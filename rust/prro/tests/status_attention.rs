@@ -493,6 +493,7 @@ async fn status(pool: &SqlitePool, key_valid_to: Option<chrono::DateTime<chrono:
         protocol: Protocol::Rest,
         write_path: Arc::new(UnimplementedWritePath),
         key_valid_to,
+        registry: None,
     };
     let res = router(state)
         .oneshot(

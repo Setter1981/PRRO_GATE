@@ -405,6 +405,7 @@ async fn status_with_key(valid_to: Option<DateTime<Utc>>) -> serde_json::Value {
         protocol: Protocol::Rest,
         write_path: wp,
         key_valid_to: valid_to,
+        registry: None,
     };
     let res = router(state)
         .oneshot(
