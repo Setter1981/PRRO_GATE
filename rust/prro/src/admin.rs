@@ -1900,6 +1900,79 @@ pub async fn run_set_operator_key_path(
 /// Synchronous prompt path is executed BEFORE re-entering the tokio
 /// runtime — `acquire_password` blocks the calling thread but the
 /// runtime is not actively serving anything (this is an admin CLI).
+/// The databases a command that only writes SETTINGS works on, and how it got to them
+/// (`runtime::singleton::acquire_for_settings`).
+pub struct SettingsPools {
+    pub main: sqlx::SqlitePool,
+    pub secure: sqlx::SqlitePool,
+    /// A gateway is serving on these databases: the command runs beside it, and the
+    /// gateway picks the change up by itself.
+    pub beside_service: bool,
+    _lock: crate::runtime::singleton::SettingsLock,
+}
+
+/// Open the databases for a settings command.
+///
+/// With nobody on the database: as every admin command does — the main lock, a migrating
+/// open. Beside a serving gateway: NO migration (the gateway owns the schema), and only
+/// when both databases are at exactly the schema this program knows — an older or a newer
+/// `prro` must not write settings under a running one.
+pub async fn open_for_settings(
+    cfg: &crate::config::AppConfig,
+) -> Result<SettingsPools, AdminError> {
+    use crate::db::restore::DatabaseKind;
+    use crate::runtime::singleton::SettingsLock;
+    let infra =
+        |what: &str, e: &dyn std::fmt::Display| AdminError::Infrastructure(format!("{what}: {e}"));
+    let lock = crate::runtime::singleton::acquire_for_settings(&cfg.database.db_path)
+        .map_err(|e| infra("singleton lock", &e))?;
+    match lock {
+        SettingsLock::Alone(_) => {
+            let main = crate::db::open_pool(&cfg.database.db_path)
+                .await
+                .map_err(|e| infra("open main pool", &e))?;
+            let secure = crate::db::open_secure_pool(&cfg.database.secure_db_path)
+                .await
+                .map_err(|e| infra("open secure pool", &e))?;
+            Ok(SettingsPools {
+                main,
+                secure,
+                beside_service: false,
+                _lock: lock,
+            })
+        }
+        SettingsLock::BesideService(_) => {
+            let main = crate::db::open_pool_no_migrate(&cfg.database.db_path)
+                .await
+                .map_err(|e| infra("open main pool", &e))?;
+            let secure = crate::db::open_secure_pool_no_migrate(&cfg.database.secure_db_path)
+                .await
+                .map_err(|e| infra("open secure pool", &e))?;
+            for (pool, kind, name) in [
+                (&main, DatabaseKind::Main, "main"),
+                (&secure, DatabaseKind::Secure, "secure"),
+            ] {
+                let applied = crate::db::applied_schema_version(pool).await;
+                let known = kind.known_schema_version();
+                if applied != Some(known) {
+                    return Err(AdminError::Infrastructure(format!(
+                        "a gateway is serving on this database and its {name} schema is \
+                         {applied:?}, while this program knows {known}: beside a running \
+                         gateway a settings command must be the SAME version as the gateway \
+                         — use the gateway's own prro, or stop the gateway first"
+                    )));
+                }
+            }
+            Ok(SettingsPools {
+                main,
+                secure,
+                beside_service: true,
+                _lock: lock,
+            })
+        }
+    }
+}
+
 pub async fn run_add_operator(
     config_path: &Path,
     operator_id: String,
@@ -1914,14 +1987,15 @@ pub async fn run_add_operator(
     let cfg = crate::config::AppConfig::from_toml(&cfg_text)
         .map_err(|e| AdminError::Infrastructure(format!("parse config: {e}")))?;
 
-    let _lock = crate::runtime::singleton::acquire(&cfg.database.db_path)
-        .map_err(|e| AdminError::Infrastructure(format!("singleton lock: {e}")))?;
-    let pool_main = crate::db::open_pool(&cfg.database.db_path)
-        .await
-        .map_err(|e| AdminError::Infrastructure(format!("open main pool: {e}")))?;
-    let pool_secure = crate::db::open_secure_pool(&cfg.database.secure_db_path)
-        .await
-        .map_err(|e| AdminError::Infrastructure(format!("open secure pool: {e}")))?;
+    // A cashier is settings: with a gateway serving, the command runs beside it.
+    let pools = open_for_settings(&cfg).await?;
+    let (pool_main, pool_secure) = (pools.main.clone(), pools.secure.clone());
+    if pools.beside_service {
+        eprintln!(
+            "the gateway is running: the cashier is added beside it, and it picks the \
+             change up by itself within a few seconds"
+        );
+    }
 
     let is_tty = std::io::stdin().is_terminal();
     let mut prompter = if is_tty {

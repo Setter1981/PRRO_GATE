@@ -42,7 +42,7 @@ impl DatabaseKind {
     }
 
     /// The newest schema version this program knows for this kind.
-    fn known_schema_version(self) -> i64 {
+    pub fn known_schema_version(self) -> i64 {
         let migrator = match self {
             DatabaseKind::Main => sqlx::migrate!("./migrations"),
             DatabaseKind::Secure => sqlx::migrate!("./migrations_secure"),

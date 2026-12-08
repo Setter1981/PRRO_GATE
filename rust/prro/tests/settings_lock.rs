@@ -208,3 +208,140 @@ mod beside_a_real_service {
         ));
     }
 }
+
+// ── the databases a settings command works on ──────────────────────────────
+
+mod databases {
+    use super::*;
+
+    use prro::admin::open_for_settings;
+    use prro::config::AppConfig;
+
+    /// A config over a pair of databases that exist and are fully migrated.
+    async fn migrated(dir: &Path) -> AppConfig {
+        let slashes = |p: &Path| p.display().to_string().replace('\\', "/");
+        let cfg = AppConfig::from_toml(&format!(
+            "app_name = \"prro\"\nversion = \"0.1.0\"\n\n[database]\ndb_path = \"{}\"\n\
+             secure_db_path = \"{}\"\n\n[admin_ui]\nenabled = false\nlisten = \"127.0.0.1:8081\"\n",
+            slashes(&dir.join("main.db")),
+            slashes(&dir.join("secure.db")),
+        ))
+        .expect("parse cfg");
+        prro::db::open_pool(&cfg.database.db_path)
+            .await
+            .expect("main")
+            .close()
+            .await;
+        prro::db::open_secure_pool(&cfg.database.secure_db_path)
+            .await
+            .expect("secure")
+            .close()
+            .await;
+        cfg
+    }
+
+    async fn migrations(db: &Path) -> i64 {
+        let pool = prro::db::open_pool_no_migrate(db).await.expect("open");
+        let n = sqlx::query_scalar("SELECT COUNT(*) FROM _sqlx_migrations")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        pool.close().await;
+        n
+    }
+
+    #[tokio::test]
+    async fn alone_the_command_opens_the_databases_as_it_always_did() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = migrated(dir.path()).await;
+
+        let pools = open_for_settings(&cfg).await.expect("free");
+
+        assert!(!pools.beside_service);
+        // It holds the main lock while it works.
+        assert!(acquire(&cfg.database.db_path).is_err());
+        drop(pools);
+        assert!(acquire(&cfg.database.db_path).is_ok());
+    }
+
+    #[tokio::test]
+    async fn beside_a_service_the_command_gets_the_databases_without_migrating() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = migrated(dir.path()).await;
+        let _main = acquire(&cfg.database.db_path).expect("the service's main lock");
+        let _serving = acquire_serving(&cfg.database.db_path).expect("the service's mark");
+
+        let pools = open_for_settings(&cfg).await.expect("beside the service");
+
+        assert!(pools.beside_service);
+        // Usable: a settings row can be read back through both.
+        let registers: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM fiscal_number_config")
+            .fetch_one(&pools.main)
+            .await
+            .unwrap();
+        let operators: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM operators")
+            .fetch_one(&pools.secure)
+            .await
+            .unwrap();
+        assert_eq!((registers, operators), (0, 0));
+        // Only one settings command at a time.
+        assert!(open_for_settings(&cfg).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn beside_a_service_a_command_of_another_version_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = migrated(dir.path()).await;
+        // The gateway that serves is NEWER than this program: its database carries a
+        // migration this program does not know.
+        let pool = prro::db::open_pool_no_migrate(&cfg.database.db_path)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time) \
+             VALUES ((SELECT MAX(version) + 1 FROM _sqlx_migrations), 'from the future', 1, x'00', 0)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        pool.close().await;
+        let before = migrations(&cfg.database.db_path).await;
+        let _main = acquire(&cfg.database.db_path).expect("the service's main lock");
+        let _serving = acquire_serving(&cfg.database.db_path).expect("the service's mark");
+
+        let refused = open_for_settings(&cfg).await.err().expect("refused");
+
+        let text = refused.to_string();
+        assert!(text.contains("SAME version"), "{text}");
+        assert!(text.contains("main schema"), "{text}");
+        // Nothing was migrated, and the settings lock was given back.
+        assert_eq!(migrations(&cfg.database.db_path).await, before);
+        assert!(matches!(
+            acquire_for_settings(&cfg.database.db_path),
+            Ok(SettingsLock::BesideService(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn beside_a_service_an_older_database_is_refused_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = migrated(dir.path()).await;
+        // The SECURE database lacks its newest migration: the gateway that serves is older.
+        let pool = prro::db::open_secure_pool_no_migrate(&cfg.database.secure_db_path)
+            .await
+            .unwrap();
+        sqlx::query(
+            "DELETE FROM _sqlx_migrations WHERE version = (SELECT MAX(version) FROM _sqlx_migrations)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        pool.close().await;
+        let _main = acquire(&cfg.database.db_path).expect("the service's main lock");
+        let _serving = acquire_serving(&cfg.database.db_path).expect("the service's mark");
+
+        let refused = open_for_settings(&cfg).await.err().expect("refused");
+
+        assert!(refused.to_string().contains("secure schema"), "{refused}");
+    }
+}
