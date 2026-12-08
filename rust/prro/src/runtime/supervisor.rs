@@ -42,6 +42,8 @@ use crate::runtime::ingress::preflight::preflight_d1_slots;
 use crate::runtime::ingress::seam::WritePathEntry;
 use crate::runtime::ingress::server::{self, IngressState};
 use crate::runtime::key_loader::{build_fn_sign, JksOperatorKeyLoader};
+use crate::services::offline_sync::auto_entry::{DpsReachability, TcpReachability};
+use crate::services::offline_sync::auto_replenish;
 use crate::services::offline_sync::return_online_probe::run_tick_for_fn;
 use crate::services::reconciliation::{ReconciliationRuntime, RuntimeView};
 use crate::transports::dps::channel::DpsChannel;
@@ -1722,6 +1724,17 @@ fn spawn_probe_loop(
         iv.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let mut roles =
             super::cashier_roles_refresh::RefreshSchedule::starting(std::time::Instant::now());
+        // Offline codes asked for when a register runs low (off unless configured).
+        let codes = app.config().offline.auto_replenish();
+        let codes_reach = app
+            .config()
+            .supervisor
+            .dps
+            .endpoint
+            .as_deref()
+            .and_then(TcpReachability::for_endpoint);
+        let mut codes_due = auto_replenish::Schedule::starting(std::time::Instant::now());
+        let mut codes_memory = auto_replenish::Memory::default();
         // F1 INVARIANT: this loop must return `Ok(())` ONLY (on watch-exit).
         // A `?`/`return Err(_)` added here would surface as a pre-flip
         // loop-death → CRITICAL audit + process restart.  Per-FN errors are
@@ -1750,10 +1763,60 @@ fn spawn_probe_loop(
                         .await;
                         roles.passed(all_answered, std::time::Instant::now());
                     }
+                    // Offline codes ride on this loop too: the first look is on its first
+                    // tick, so "at start" and "right after coming back online" need no
+                    // hook of their own.
+                    if codes.enabled && codes_due.is_due(std::time::Instant::now()) {
+                        auto_replenish_all(
+                            &app,
+                            &registry,
+                            &fn_ids,
+                            &tick_shutdown,
+                            codes_reach.as_ref().map(|r| r as &dyn DpsReachability),
+                            &codes,
+                            &mut codes_memory,
+                        )
+                        .await;
+                        codes_due.passed(std::time::Instant::now(), codes.check_every);
+                    }
                 }
             }
         }
     })
+}
+
+/// One pass of the automatic request for offline codes over all registers
+/// (`offline_sync::auto_replenish`). A register without a loaded key is skipped; nothing
+/// is propagated — what happened is in the audit log.
+pub async fn auto_replenish_all(
+    app: &App,
+    registry: &BindingsRegistry,
+    fn_ids: &[String],
+    shutdown: &watch::Receiver<bool>,
+    reachability: Option<&dyn DpsReachability>,
+    settings: &auto_replenish::Settings,
+    memory: &mut auto_replenish::Memory,
+) {
+    for fn_id in fn_ids {
+        if *shutdown.borrow() {
+            return;
+        }
+        let Some(binding) = registry.get(fn_id) else {
+            continue;
+        };
+        let outcome = auto_replenish::tick_for_register(
+            app,
+            binding.dps.as_ref(),
+            &binding.sign_ctx,
+            reachability,
+            settings,
+            fn_id,
+            memory,
+            std::time::Instant::now(),
+        )
+        .await;
+        tracing::debug!(target: "prro::runtime::supervisor", ?outcome, "offline codes: register looked at");
+    }
 }
 
 /// One return-online probe pass over all FNs.  Rebuilds `fn_sign` FRESH per FN

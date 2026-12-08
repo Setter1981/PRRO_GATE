@@ -28,6 +28,10 @@ pub struct Counters {
     pub offline_month_seconds_used: i64,
     /// Offline work is enabled for the register.
     pub offline_enabled: bool,
+    /// The automatic request for offline codes is stopped for the register: its last
+    /// request got no answer (or the chains disagree), and no later document has been
+    /// accepted since (`offline_sync::auto_replenish`).
+    pub auto_replenish_stopped: bool,
 }
 
 /// Read the counters of `fiscal_number`.
@@ -66,12 +70,15 @@ pub async fn counters(
     let offline_enabled = fiscal_number_config::get(pool, fiscal_number)
         .await?
         .is_some_and(|register| register.offline_enabled);
+    let auto_replenish_stopped =
+        crate::services::offline_sync::auto_replenish::is_stopped(pool, fiscal_number).await?;
     Ok(Counters {
         offline_backlog,
         manual_reconciliation,
         offline_codes_free,
         offline_month_seconds_used,
         offline_enabled,
+        auto_replenish_stopped,
     })
 }
 
@@ -114,6 +121,9 @@ pub fn attention(
     }
     if counters.offline_month_seconds_used >= OFFLINE_MONTH_MAX_SECONDS {
         reasons.push("OFFLINE_MONTH_LIMIT_REACHED");
+    }
+    if counters.auto_replenish_stopped {
+        reasons.push("AUTO_REPLENISH_STOPPED");
     }
     reasons
 }

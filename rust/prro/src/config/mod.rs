@@ -252,6 +252,28 @@ pub struct OfflineCfg {
     #[serde(default = "default_auto_enter_probe_timeout_ms")]
     pub auto_enter_probe_timeout_ms: u64,
 
+    /// Ask the tax service for offline codes by itself when a register is running low
+    /// (`services::offline_sync::auto_replenish`): ONLINE, shift OPENED, nothing of an
+    /// offline session still to send, free codes at or below the minimum. Default OFF:
+    /// codes then come only from `prro admin request-offline-codes`.
+    #[serde(default)]
+    pub auto_replenish_codes: bool,
+    /// Ask when a register's free codes are at or below this (1..=2000) — unless the
+    /// register has its own `min_offline_codes`.
+    #[serde(default = "default_auto_replenish_min_free")]
+    pub auto_replenish_min_free: u32,
+    /// How many codes to ask for (1..=2000) — unless the register has its own
+    /// `max_offline_codes`.
+    #[serde(default = "default_auto_replenish_batch")]
+    pub auto_replenish_batch: u32,
+    /// How often the registers are looked at, seconds (60..=3600).
+    #[serde(default = "default_auto_replenish_check_interval_seconds")]
+    pub auto_replenish_check_interval_seconds: u64,
+    /// How long a register is left alone after the tax service said no, seconds
+    /// (300..=86400).
+    #[serde(default = "default_auto_replenish_backoff_seconds")]
+    pub auto_replenish_backoff_seconds: u64,
+
     /// **DEPRECATED (RULING 3.4).** The May spec's per-FN auto-close toggle is
     /// superseded: the shift-limit auto-Z is now UNCONDITIONAL. This key is
     /// PARSED-BUT-IGNORED for config back-compat; on boot a one-time deprecation
@@ -270,6 +292,11 @@ impl Default for OfflineCfg {
             auto_enter_on_unreachable: false,
             auto_enter_probe_attempts: default_auto_enter_probe_attempts(),
             auto_enter_probe_timeout_ms: default_auto_enter_probe_timeout_ms(),
+            auto_replenish_codes: false,
+            auto_replenish_min_free: default_auto_replenish_min_free(),
+            auto_replenish_batch: default_auto_replenish_batch(),
+            auto_replenish_check_interval_seconds: default_auto_replenish_check_interval_seconds(),
+            auto_replenish_backoff_seconds: default_auto_replenish_backoff_seconds(),
             shift_autoclose_enabled: None,
         }
     }
@@ -281,6 +308,22 @@ fn default_auto_enter_probe_attempts() -> u32 {
 
 fn default_auto_enter_probe_timeout_ms() -> u64 {
     1500
+}
+
+fn default_auto_replenish_min_free() -> u32 {
+    50
+}
+
+fn default_auto_replenish_batch() -> u32 {
+    500
+}
+
+fn default_auto_replenish_check_interval_seconds() -> u64 {
+    300
+}
+
+fn default_auto_replenish_backoff_seconds() -> u64 {
+    3600
 }
 
 /// Shared serde default for the T3 enforcement bools (default ON, RULING 3.3).
@@ -297,6 +340,21 @@ impl OfflineCfg {
             std::time::Duration::from_millis(self.auto_enter_probe_timeout_ms.clamp(100, 10_000)),
             std::time::Duration::from_millis(300),
         )
+    }
+
+    /// The automatic-replenish settings, kept within sane bounds whatever the file says.
+    pub fn auto_replenish(&self) -> crate::services::offline_sync::auto_replenish::Settings {
+        use std::time::Duration;
+        crate::services::offline_sync::auto_replenish::Settings {
+            enabled: self.auto_replenish_codes,
+            min_free: i64::from(self.auto_replenish_min_free.clamp(1, 2000)),
+            batch: i64::from(self.auto_replenish_batch.clamp(1, 2000)),
+            check_every: Duration::from_secs(
+                self.auto_replenish_check_interval_seconds.clamp(60, 3600),
+            ),
+            backoff: Duration::from_secs(self.auto_replenish_backoff_seconds.clamp(300, 86_400)),
+            reach_timeout: self.auto_enter_probe().1,
+        }
     }
 
     /// The per-budget enforcement toggle set consumed by the write-path

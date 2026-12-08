@@ -2,6 +2,7 @@
 //! drain coordinator).
 
 pub mod auto_entry;
+pub mod auto_replenish;
 pub mod backlog_drain;
 pub mod backoff;
 pub mod kvt2_confirm;

@@ -137,6 +137,7 @@ function Get-AttentionText([string]$code) {
         'KEY_EXPIRING' { return 'срок действия ключа заканчивается (меньше 15 дней)' }
         'NO_OFFLINE_CODES' { return 'не осталось офлайн-кодов: в офлайне касса работать не сможет' }
         'OFFLINE_MONTH_LIMIT_REACHED' { return 'исчерпан месячный лимит работы офлайн (168 часов)' }
+        'AUTO_REPLENISH_STOPPED' { return 'автозапрос офлайн-кодов приостановлен: на последний запрос не пришёл ответ; возобновится сам после следующего принятого ДПС документа' }
         default { return $code }
     }
 }
