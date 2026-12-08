@@ -68,6 +68,43 @@ enum Cmd {
         #[command(subcommand)]
         cmd: AdminCmd,
     },
+    /// The gateway as a Windows service: it runs without anybody logged on, starts with
+    /// Windows, and is stopped gracefully by the service manager.
+    Service {
+        #[command(subcommand)]
+        cmd: ServiceCmd,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum ServiceCmd {
+    /// Register the service (needs an administrator's command prompt). It will start with
+    /// Windows and serve as `prro serve --config <config>` does, from the config's folder;
+    /// its log goes to `logs\prro-service-YYYY-MM-DD.log` beside the config. The service is
+    /// registered, not started: start it with `sc start <name>` or from the Services list.
+    Install {
+        #[arg(long)]
+        config: PathBuf,
+        /// The service's name (several gateways on one PC need different names).
+        #[arg(long, default_value = prro::runtime::service::DEFAULT_SERVICE_NAME)]
+        name: String,
+    },
+    /// Stop the service gracefully and take it off the list of services (needs an
+    /// administrator's command prompt). The databases, the config and the logs stay.
+    Uninstall {
+        #[arg(long, default_value = prro::runtime::service::DEFAULT_SERVICE_NAME)]
+        name: String,
+        /// How long to wait for the graceful stop, seconds.
+        #[arg(long, default_value_t = 90)]
+        wait_seconds: u64,
+    },
+    /// What the service manager starts. Not for a console: use `prro serve` there.
+    Run {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long, default_value = prro::runtime::service::DEFAULT_SERVICE_NAME)]
+        name: String,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -499,6 +536,16 @@ async fn boot_from_path_or_exit(config: &std::path::Path) -> App {
     }
 }
 
+/// As [`boot_from_path_or_exit`], for the Windows service: the caller records the failure
+/// in the log and reports the service as stopped — a service has no console to print to.
+#[cfg(windows)]
+async fn boot_from_path(config: &std::path::Path) -> Result<App, prro::BootError> {
+    let text = std::fs::read_to_string(config)?;
+    let cfg =
+        AppConfig::from_toml(&text).map_err(|e| prro::BootError::ConfigParse(e.to_string()))?;
+    App::boot(cfg).await
+}
+
 /// Wait for a graceful-shutdown signal.
 ///
 /// On Unix, return on either SIGINT or SIGTERM (systemd / docker stop default).
@@ -572,15 +619,156 @@ fn build_operator_resolution(
     }
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn log_filter() -> tracing_subscriber::EnvFilter {
+    tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"))
+}
+
+/// Boot and serve until `stop` resolves — what `prro serve` does in a console and what the
+/// Windows service does under the service manager.
+async fn serve(app: App, stop: impl std::future::Future<Output = ()> + Send) -> anyhow::Result<()> {
+    if app.config().supervisor.enabled {
+        // RS-1 M3 — runtime supervisor (composition root + boot
+        // recovery + drain/probe loops).  Gated by config; default
+        // off → the M1-idle branch below, byte-identical to before.
+        tracing::info!(
+            version = env!("CARGO_PKG_VERSION"),
+            "prro starting (M3 — supervisor enabled)"
+        );
+        prro::runtime::supervisor::run(app, stop).await
+    } else {
+        tracing::info!(
+            version = env!("CARGO_PKG_VERSION"),
+            "prro listening (M1 — idle; supervisor disabled)"
+        );
+        stop.await;
+        drop(app);
+        Ok(())
+    }
+}
+
+/// `prro service install | uninstall` — registering the service with Windows.
+fn service_setup(cmd: ServiceCmd) -> Result<String, prro::runtime::service::ServiceError> {
+    use prro::runtime::service;
+    #[cfg(windows)]
+    {
+        match cmd {
+            ServiceCmd::Install { config, name } => {
+                let layout = service::layout(&config)?;
+                let exe = std::env::current_exe()
+                    .map_err(|e| service::ServiceError::Other(e.to_string()))?;
+                service::windows::install(&name, &exe, &layout)?;
+                Ok(format!(
+                    "SERVICE_INSTALLED OK name={name} config={} log={}\n\
+                     It starts with Windows. Start it now: sc start {name}",
+                    layout.config.display(),
+                    layout.log_dir.display()
+                ))
+            }
+            ServiceCmd::Uninstall { name, wait_seconds } => {
+                service::windows::uninstall(&name, std::time::Duration::from_secs(wait_seconds))?;
+                Ok(format!(
+                    "SERVICE_UNINSTALLED OK name={name}\n\
+                     The databases, the config and the logs were not touched."
+                ))
+            }
+            ServiceCmd::Run { .. } => Err(service::ServiceError::NotStartedByServiceManager),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = cmd;
+        Err(service::ServiceError::NotWindows)
+    }
+}
+
+/// `prro service run` — this process is the service. Everything it would print goes to the
+/// day's log file beside the config.
+#[cfg(windows)]
+fn run_as_service(
+    config: PathBuf,
+    name: String,
+) -> Result<(), prro::runtime::service::ServiceError> {
+    use prro::runtime::service;
+    let layout = service::layout(&config)?;
+    // The config's relative paths mean what they mean for `prro serve` run from its folder.
+    std::env::set_current_dir(&layout.home)
+        .map_err(|e| service::ServiceError::Other(format!("{}: {e}", layout.home.display())))?;
     tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
+        .with_env_filter(log_filter())
+        .with_ansi(false)
+        .with_writer(service::log::DailyLog::new(
+            layout.log_dir.clone(),
+            service::LOG_PREFIX,
+            service::LOG_KEEP_DAYS,
+        ))
         .init();
+    let config = layout.config.clone();
+    // What the service manager is told a stop may take: the gateway's own grace window is
+    // read from the config once it is loaded; before that, a generous fixed figure.
+    let stop_wait = std::time::Duration::from_secs(120);
+    service::windows::run(&name, stop_wait, move |stop| {
+        tracing::info!(service = %name, config = %config.display(), "service starting");
+        let runtime = match tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+        {
+            Ok(runtime) => runtime,
+            Err(error) => {
+                tracing::error!(%error, "could not start the async runtime");
+                return 1;
+            }
+        };
+        let code = runtime.block_on(async {
+            let app = match boot_from_path(&config).await {
+                Ok(app) => app,
+                Err(boot_err) => {
+                    tracing::error!(error = %boot_err, "boot failed; the service stops");
+                    return u32::try_from(boot_err.exit_code()).unwrap_or(1).max(1);
+                }
+            };
+            match serve(app, stop.wait()).await {
+                Ok(()) => 0,
+                Err(error) => {
+                    tracing::error!(error = %format!("{error:#}"), "the gateway stopped with an error");
+                    1
+                }
+            }
+        });
+        tracing::info!(exit_code = code, "service stopped");
+        code
+    })
+}
+
+fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
+    // The service is handed to the Windows service manager before any async runtime exists
+    // (its dispatcher owns the calling thread), and logs to a file, not to a console.
+    #[cfg(windows)]
+    let cli = match cli {
+        Cli {
+            cmd: Cmd::Service {
+                cmd: ServiceCmd::Run { config, name },
+            },
+        } => {
+            if let Err(error) = run_as_service(config, name) {
+                eprintln!("prro service run: {error}");
+                std::process::exit(1);
+            }
+            return Ok(());
+        }
+        other => other,
+    };
+    tracing_subscriber::fmt()
+        .with_env_filter(log_filter())
+        .init();
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(run(cli))
+}
+
+async fn run(cli: Cli) -> anyhow::Result<()> {
     match cli.cmd {
         Cmd::Version => {
             println!("prro {}", env!("CARGO_PKG_VERSION"));
@@ -636,34 +824,26 @@ async fn main() -> anyhow::Result<()> {
         }
         Cmd::Serve { config } => {
             let app = boot_from_path_or_exit(&config).await;
-            if app.config().supervisor.enabled {
-                // RS-1 M3 — runtime supervisor (composition root + boot
-                // recovery + drain/probe loops).  Gated by config; default
-                // off → the M1-idle branch below, byte-identical to before.
-                tracing::info!(
-                    version = env!("CARGO_PKG_VERSION"),
-                    "prro starting (M3 — supervisor enabled)"
-                );
-                let shutdown = async {
-                    match await_shutdown_signal().await {
-                        Ok(sig) => tracing::info!(signal = sig, "shutting down"),
-                        Err(e) => {
-                            tracing::error!(error = %e, "signal wait failed; shutting down")
-                        }
+            let shutdown = async {
+                match await_shutdown_signal().await {
+                    Ok(sig) => tracing::info!(signal = sig, "shutting down"),
+                    Err(e) => {
+                        tracing::error!(error = %e, "signal wait failed; shutting down")
                     }
-                };
-                prro::runtime::supervisor::run(app, shutdown).await
-            } else {
-                tracing::info!(
-                    version = env!("CARGO_PKG_VERSION"),
-                    "prro listening (M1 — idle; supervisor disabled)"
-                );
-                let signal_name = await_shutdown_signal().await?;
-                tracing::info!(signal = signal_name, "shutting down");
-                drop(app);
+                }
+            };
+            serve(app, shutdown).await
+        }
+        Cmd::Service { cmd } => match service_setup(cmd) {
+            Ok(done) => {
+                println!("{done}");
                 Ok(())
             }
-        }
+            Err(error) => {
+                eprintln!("prro service: {error}");
+                std::process::exit(1);
+            }
+        },
         Cmd::Admin { cmd } => match cmd {
             AdminCmd::ResetStopMode {
                 config,
