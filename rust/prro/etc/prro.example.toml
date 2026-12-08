@@ -44,14 +44,17 @@ enabled = true
 # REQUIRED when the supervisor is enabled. If DPS is unreachable at start the gateway boots
 # anyway and dials on demand; a malformed endpoint still fails the boot.
 #
-# TEST OR PRODUCTION — the gateway does not start when the registers in its database and this
-# address are not of one kind:
-#   * registers added with `--fiscal-mode test` work ONLY with the tax service's demo server
-#     `https://cabinet.tax.gov.ua:9443` (or a local address, for a simulator);
-#   * registers added with `--fiscal-mode prod` never work with those.
-# So one gateway (one database) is either a test one or a production one. Replace the
-# placeholder below accordingly.
+# TEST OR PRODUCTION, register by register:
+#   * a register added with `--fiscal-mode prod` talks to `endpoint`, which must NOT be a
+#     test address — otherwise the gateway does not start;
+#   * a register added with `--fiscal-mode test` talks to a TEST address only: the tax
+#     service's demo server `https://cabinet.tax.gov.ua:9443` or a local one (a simulator).
+#     That is `test_endpoint` when it is given; else `endpoint` when that is itself a test
+#     address (a test-only gateway); else the demo server.
+# So a test register can live beside production registers in one gateway, and its documents
+# still cannot reach the production server. Replace the placeholder below accordingly.
 endpoint = "https://dps.example.invalid:9443"
+# test_endpoint = "https://cabinet.tax.gov.ua:9443"   # must be a test address
 request_timeout_seconds = 30
 
 # [offline]

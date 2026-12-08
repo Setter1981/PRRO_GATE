@@ -888,3 +888,79 @@ async fn the_real_probe_tells_a_listening_port_from_a_closed_one() {
     let nowhere = TcpReachability::for_endpoint("https://no-such-host.invalid:9443").unwrap();
     assert!(!nowhere.reachable(Duration::from_secs(2)).await);
 }
+
+// ── an address per register ────────────────────────────────────────────────
+
+#[tokio::test]
+async fn the_probe_goes_to_the_registers_own_address_not_to_the_gateways_main_one() {
+    // The gateway's main address answers (a local port this test listens on); the register
+    // is a TEST one routed to another address, where nothing listens. The outage that
+    // matters to THIS register is its own address's.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let main = listener.local_addr().unwrap();
+    let dead = closed_port().await;
+    let app = boot_app_with(&format!(
+        "[supervisor]\nenabled = false\n[supervisor.dps]\nendpoint = \"http://{main}\"\n\n\
+         [offline]\nauto_enter_on_unreachable = true\nauto_enter_probe_attempts = 2\nauto_enter_probe_timeout_ms = 500"
+    ))
+    .await;
+    let channel = dps(&[]);
+    let registry = build_registry(&app, channel.clone())
+        .await
+        .with_main_endpoint(&format!("http://{main}"))
+        .with_route_for(&[FN.to_string()], channel, &format!("http://{dead}"));
+    seed_boot_baseline(app.db()).await;
+    let wp: Arc<dyn WritePathEntry> = Arc::new(InlineWritePath::new_with_clock(
+        app.clone(),
+        Arc::new(registry),
+        Arc::new(FixedClock::from_rfc3339(CLOCK_FRESH)),
+    ));
+    seed_codes(app.db(), 5).await;
+    let open = inbox_row(
+        app.db(),
+        entry("SHIFT_OPEN", SHIFT_OPEN_PAYLOAD, "idem-ae-route", None),
+    )
+    .await;
+
+    assert_eq!(refused_code(wp.fiscalize(&open).await), "DPS_UNREACHABLE");
+    drop(listener);
+}
+
+#[tokio::test]
+async fn a_register_on_the_main_address_is_probed_there() {
+    // The mirror image: the main address is dead, another register's route is alive —
+    // this register talks to the main one, so for it the service is unreachable.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let alive = listener.local_addr().unwrap();
+    let dead = closed_port().await;
+    let app = boot_app_with(&format!(
+        "[supervisor]\nenabled = false\n[supervisor.dps]\nendpoint = \"http://{alive}\"\n\n\
+         [offline]\nauto_enter_on_unreachable = true\nauto_enter_probe_attempts = 2\nauto_enter_probe_timeout_ms = 500"
+    ))
+    .await;
+    let channel = dps(&[]);
+    // What the registry records wins over the config: the main address is the dead one.
+    let registry = build_registry(&app, channel.clone())
+        .await
+        .with_main_endpoint(&format!("http://{dead}"))
+        .with_route_for(
+            &["4999999999".to_string()],
+            channel,
+            &format!("http://{alive}"),
+        );
+    seed_boot_baseline(app.db()).await;
+    let wp: Arc<dyn WritePathEntry> = Arc::new(InlineWritePath::new_with_clock(
+        app.clone(),
+        Arc::new(registry),
+        Arc::new(FixedClock::from_rfc3339(CLOCK_FRESH)),
+    ));
+    seed_codes(app.db(), 5).await;
+    let open = inbox_row(
+        app.db(),
+        entry("SHIFT_OPEN", SHIFT_OPEN_PAYLOAD, "idem-ae-main", None),
+    )
+    .await;
+
+    assert_eq!(refused_code(wp.fiscalize(&open).await), "DPS_UNREACHABLE");
+    drop(listener);
+}
