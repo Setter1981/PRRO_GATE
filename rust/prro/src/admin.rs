@@ -1748,6 +1748,85 @@ pub async fn set_operator_key_path(
 /// [`run_add_operator`]: config, singleton lock (the service must be stopped), both pools.
 /// A key-only container at the new place gets its certificate from the CA exactly as at
 /// registration, so a key moved without its `.cer` still opens.
+/// `prro admin restore-backup` — put the gateway's databases back from snapshots
+/// (`db::restore`). The service must be stopped: the process lock is taken first. BOTH
+/// snapshots are checked before either live file is touched; the live files are set aside,
+/// never deleted. The restored main database gets one `Critical` audit row.
+pub async fn run_restore_backup(
+    config_path: &Path,
+    main_snapshot: &Path,
+    secure_snapshot: Option<&Path>,
+) -> Result<Vec<crate::db::restore::Restored>, AdminError> {
+    use crate::db::restore::{check_snapshot, restore_one, DatabaseKind};
+    let infra =
+        |what: &str, e: &dyn std::fmt::Display| AdminError::Infrastructure(format!("{what}: {e}"));
+    let cfg_text = std::fs::read_to_string(config_path).map_err(|e| infra("read config", &e))?;
+    let cfg =
+        crate::config::AppConfig::from_toml(&cfg_text).map_err(|e| infra("parse config", &e))?;
+    let _lock = crate::runtime::singleton::acquire(&cfg.database.db_path)
+        .map_err(|e| infra("singleton lock", &e))?;
+
+    // Check everything before changing anything.
+    check_snapshot(main_snapshot, DatabaseKind::Main)
+        .await
+        .map_err(|e| infra("restore", &e))?;
+    if let Some(secure) = secure_snapshot {
+        check_snapshot(secure, DatabaseKind::Secure)
+            .await
+            .map_err(|e| infra("restore", &e))?;
+    }
+
+    let stamp = chrono::Utc::now().format("%Y%m%d-%H%M%S").to_string();
+    let mut restored = vec![restore_one(
+        main_snapshot,
+        &cfg.database.db_path,
+        DatabaseKind::Main,
+        &stamp,
+    )
+    .await
+    .map_err(|e| infra("restore", &e))?];
+    if let Some(secure) = secure_snapshot {
+        restored.push(
+            restore_one(
+                secure,
+                &cfg.database.secure_db_path,
+                DatabaseKind::Secure,
+                &stamp,
+            )
+            .await
+            .map_err(|e| infra("restore", &e))?,
+        );
+    }
+
+    // Opening migrates an older snapshot forward; then the restore is put on record in
+    // the database that was restored.
+    let pool = crate::db::open_pool(&cfg.database.db_path)
+        .await
+        .map_err(|e| infra("open the restored main database", &e))?;
+    let payload = serde_json::json!({
+        "main_snapshot": main_snapshot.display().to_string(),
+        "secure_snapshot": secure_snapshot.map(|p| p.display().to_string()),
+        "set_aside": restored
+            .iter()
+            .flat_map(|r| r.set_aside.iter().map(|p| p.display().to_string()))
+            .collect::<Vec<_>>(),
+    })
+    .to_string();
+    crate::db::repositories::audit_log::append(
+        &pool,
+        "database",
+        "main",
+        "ADMIN_BACKUP_RESTORED",
+        crate::db::models::enums::Severity::Critical,
+        None,
+        Some(&payload),
+    )
+    .await
+    .map_err(|e| infra("record the restore", &e))?;
+    pool.close().await;
+    Ok(restored)
+}
+
 pub async fn run_set_operator_key_path(
     config_path: &Path,
     operator_id: String,
