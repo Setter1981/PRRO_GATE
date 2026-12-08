@@ -330,6 +330,10 @@ fn cargo_legs_are_scope_gated_and_the_job_stays_unconditional() {
 /// The table is the point. `docs/cs1r/**` and a `.md` OUTSIDE the repo root are
 /// the two cases a reader is most likely to get wrong, and both must be HEAVY.
 #[test]
+#[cfg_attr(
+    windows,
+    ignore = "runs the workflow's bash snippet; on a Windows runner `bash` is the WSL stub.               The snippet runs on Linux runners only, and this test covers it there."
+)]
 fn scope_classifier_decides_correctly_on_a_table_of_paths() {
     let text = workflow_text();
     let case_block = {

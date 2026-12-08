@@ -228,11 +228,15 @@ pub fn scan_src_tree(manifest_dir: &str) -> Vec<LifecycleRef> {
     );
     let mut hits = Vec::new();
     for path in &files {
+        // Forward slashes on every platform: the allowlist below is written with them, and
+        // on Windows the path comes with backslashes (every allowed file was then reported
+        // as an offender - the Windows nightly, 2026-12-08).
         let rel = path
             .strip_prefix(manifest_dir)
             .unwrap_or(path)
             .display()
-            .to_string();
+            .to_string()
+            .replace('\\', "/");
         if rel.ends_with("repositories/delivery_reservation.rs")
             || rel.ends_with("repositories/mod.rs")
             // The S7-1 §7.2 boot-first reservation pass is the SANCTIONED (still-INACTIVE,

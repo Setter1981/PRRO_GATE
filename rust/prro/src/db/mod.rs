@@ -2,6 +2,7 @@ pub mod backup;
 pub mod invariant_scan;
 pub mod models;
 pub mod repositories;
+pub mod restore;
 pub mod tx;
 // CS-1b (contract §4): store-side sqlx wrappers (`DbDocState`, …) for the pure
 // `prro-domain` TEXT enums. Public so repository code + the `prro`-scope

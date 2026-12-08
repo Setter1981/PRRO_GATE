@@ -262,6 +262,23 @@ enum AdminCmd {
     /// password already stored for the operator and, if the old file is still readable, be
     /// the same key. Does not replace the key, the cashier or the password. Stop the service
     /// first.
+    /// Put the databases back from snapshots made by the gateway's backups. Stop the
+    /// service first. Each snapshot is checked before anything is touched (intact, the
+    /// right kind of database, not from a newer version); the current files are renamed
+    /// beside themselves (`….before-restore-<time>`), never deleted. When the service
+    /// starts again it checks each register against the tax service: a register restored
+    /// to an older state than the service holds comes up BLOCKED (see the backup runbook).
+    RestoreBackup {
+        #[arg(long)]
+        config: PathBuf,
+        /// The snapshot of the main database (`main-YYYYMMDD-HHMMSS-….db`).
+        #[arg(long)]
+        main: PathBuf,
+        /// The snapshot of the secure database closest in time to it
+        /// (`secure-YYYYMMDD-HHMMSS-….db`); without it the secure database is left as it is.
+        #[arg(long)]
+        secure: Option<PathBuf>,
+    },
     SetOperatorKeyPath {
         #[arg(long)]
         config: PathBuf,
@@ -1012,6 +1029,35 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 }
                 Err(err) => {
                     eprintln!("prro admin request-offline-codes: {err}");
+                    std::process::exit(err.exit_code());
+                }
+            },
+            AdminCmd::RestoreBackup {
+                config,
+                main,
+                secure,
+            } => match prro::admin::run_restore_backup(&config, &main, secure.as_deref()).await {
+                Ok(restored) => {
+                    for r in &restored {
+                        println!(
+                            "ADMIN_BACKUP_RESTORED OK database={:?} from={} to={} schema={}",
+                            r.kind,
+                            r.snapshot.display(),
+                            r.live.display(),
+                            r.schema_version
+                        );
+                        for kept in &r.set_aside {
+                            println!("  the previous file is kept as {}", kept.display());
+                        }
+                    }
+                    println!(
+                        "Start the service: it checks each register against the tax service \
+                         before trading (a register behind the service comes up BLOCKED)."
+                    );
+                    Ok(())
+                }
+                Err(err) => {
+                    eprintln!("prro admin restore-backup: {err}");
                     std::process::exit(err.exit_code());
                 }
             },
