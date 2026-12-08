@@ -68,6 +68,8 @@ function Invoke-Prro([string[]]$Arguments) {
 }
 
 $server = $null
+$serviceName = 'PrroSmoke' + (Get-Random -Maximum 1000000)
+$serviceInstalled = $false
 try {
     $r = Invoke-Prro @('--help')
     Check 'prro.exe --help exits 0 (no stack overflow at start)' ($r.Code -eq 0) "exit=$($r.Code) $($r.Text)"
@@ -116,8 +118,95 @@ try {
     }
     Check 'an unknown ingress source is answered 404' ($code -eq 404) "http=$code"
     Check 'serve is still up after the requests' (-not $server.HasExited)
+
+    # ── the gateway as a Windows service ─────────────────────────────────────────────
+    # The console copy holds the database; end it first (a hard stop, see below).
+    Stop-Process -Id $server.Id -Force
+    $server.WaitForExit(10000) | Out-Null
+    $server = $null
+
+    $r = Invoke-Prro @('service', 'run', '--config', 'prro.toml')
+    Check 'service run from a console is refused with an explanation' (($r.Code -ne 0) -and ($r.Text -match 'service manager')) "exit=$($r.Code) $($r.Text)"
+
+    $r = Invoke-Prro @('service', 'install', '--config', 'no-such.toml', '--name', $serviceName)
+    Check 'service install without a config is refused' (($r.Code -ne 0) -and ($r.Text -match 'does not exist')) "exit=$($r.Code) $($r.Text)"
+
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    $isAdmin = ([Security.Principal.WindowsPrincipal]$identity).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+    if (-not $isAdmin) {
+        Write-Host '  skip  the service checks need an administrator (CI runs them)'
+    } else {
+        $r = Invoke-Prro @('service', 'install', '--config', 'prro.toml', '--name', $serviceName)
+        Check 'service install exits 0' (($r.Code -eq 0) -and ($r.Text -match 'SERVICE_INSTALLED OK')) "exit=$($r.Code) $($r.Text)"
+        $serviceInstalled = ($r.Code -eq 0)
+
+        $r = Invoke-Prro @('service', 'install', '--config', 'prro.toml', '--name', $serviceName)
+        Check 'installing the same service twice is refused' (($r.Code -ne 0) -and ($r.Text -match 'already installed')) "exit=$($r.Code) $($r.Text)"
+
+        $registered = Get-CimInstance Win32_Service -Filter "Name='$serviceName'"
+        Check 'the service starts with Windows' (($null -ne $registered) -and ($registered.StartMode -eq 'Auto')) "StartMode=$($registered.StartMode)"
+        Check 'the service runs the gateway from this config' (($null -ne $registered) -and ($registered.PathName -match 'service run --config') -and ($registered.PathName -match [regex]::Escape($config))) "PathName=$($registered.PathName)"
+
+        Start-Service -Name $serviceName
+        $status = $null
+        for ($i = 0; $i -lt 60 -and $null -eq $status; $i++) {
+            Start-Sleep -Milliseconds 500
+            try { $status = Invoke-RestMethod -Uri $url -TimeoutSec 5 } catch { $status = $null }
+        }
+        Check 'the service answers GET /v1/status' (($null -ne $status) -and ($status.fiscal_number -eq $FiscalNumber))
+        Check 'the service is reported as running' ((Get-Service -Name $serviceName).Status -eq 'Running')
+
+        # The stop a console run of this script cannot deliver: graceful, through the service manager.
+        Stop-Service -Name $serviceName
+        (Get-Service -Name $serviceName).WaitForStatus('Stopped', [TimeSpan]::FromSeconds(120))
+        $stopped = Get-CimInstance Win32_Service -Filter "Name='$serviceName'"
+        Check 'the service stops when asked' ($stopped.State -eq 'Stopped') "State=$($stopped.State)"
+        Check 'the stop is graceful (exit code 0)' ($stopped.ExitCode -eq 0) "ExitCode=$($stopped.ExitCode) ServiceSpecificExitCode=$($stopped.ServiceSpecificExitCode)"
+
+        $logFiles = @(Get-ChildItem -Path (Join-Path $work 'logs') -Filter 'prro-service-*.log' -ErrorAction SilentlyContinue)
+        $logText = ($logFiles | ForEach-Object { [IO.File]::ReadAllText($_.FullName) }) -join "`n"
+        Check 'the service writes its log beside the config' ($logFiles.Count -ge 1)
+        Check 'the log has the start and the graceful stop' (($logText -match 'service starting') -and ($logText -match 'service stopped') -and ($logText -match 'exit_code=0')) $logText
+
+        # After a graceful stop nothing holds the database.
+        $r = Invoke-Prro @('migrate', '--config', 'prro.toml')
+        Check 'the stopped service released the database' ($r.Code -eq 0) "exit=$($r.Code) $($r.Text)"
+
+        # A service that cannot boot stops by itself with an error, and says why in its log.
+        $good = [IO.File]::ReadAllText($config)
+        [IO.File]::WriteAllText($config, "this is not a config`n")
+        Start-Service -Name $serviceName -ErrorAction SilentlyContinue
+        $refused = $null
+        for ($i = 0; $i -lt 60; $i++) {
+            Start-Sleep -Milliseconds 500
+            $refused = Get-CimInstance Win32_Service -Filter "Name='$serviceName'"
+            if ($refused.State -eq 'Stopped') { break }
+        }
+        [IO.File]::WriteAllText($config, $good)
+        Check 'a service with a broken config stops by itself with an error' (($refused.State -eq 'Stopped') -and (($refused.ExitCode -ne 0) -or ($refused.ServiceSpecificExitCode -ne 0))) "State=$($refused.State) ExitCode=$($refused.ExitCode) Specific=$($refused.ServiceSpecificExitCode)"
+        $logText = (Get-ChildItem -Path (Join-Path $work 'logs') -Filter 'prro-service-*.log' | ForEach-Object { [IO.File]::ReadAllText($_.FullName) }) -join "`n"
+        Check 'the log says the boot failed' ($logText -match 'boot failed') $logText
+
+        # Uninstall stops a running service and takes it off the list; the data stays.
+        Start-Service -Name $serviceName
+        (Get-Service -Name $serviceName).WaitForStatus('Running', [TimeSpan]::FromSeconds(60))
+        $r = Invoke-Prro @('service', 'uninstall', '--name', $serviceName)
+        Check 'service uninstall exits 0' (($r.Code -eq 0) -and ($r.Text -match 'SERVICE_UNINSTALLED OK')) "exit=$($r.Code) $($r.Text)"
+        Check 'the service is gone' ($null -eq (Get-Service -Name $serviceName -ErrorAction SilentlyContinue))
+        if ($r.Code -eq 0) { $serviceInstalled = $false }
+        Check 'the databases are still there' ((Test-Path (Join-Path $work 'var\prro.sqlite3')) -and (Test-Path (Join-Path $work 'var\prro_secure.sqlite3')))
+
+        $r = Invoke-Prro @('service', 'uninstall', '--name', $serviceName)
+        Check 'uninstalling a service that is not there is refused' (($r.Code -ne 0) -and ($r.Text -match 'not installed')) "exit=$($r.Code) $($r.Text)"
+    }
 }
 finally {
+    if ($serviceInstalled) {
+        # Whatever happened above, do not leave the service behind.
+        & sc.exe stop $serviceName | Out-Null
+        Start-Sleep -Seconds 5
+        & sc.exe delete $serviceName | Out-Null
+    }
     if ($null -ne $server -and -not $server.HasExited) {
         # A hard stop: this script cannot deliver Ctrl+C to the child. Graceful shutdown on
         # Windows is NOT covered here.

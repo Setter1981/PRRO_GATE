@@ -7,6 +7,7 @@ pub mod fn_gate;
 pub mod ingress;
 pub mod key_loader;
 pub mod outgress;
+pub mod service;
 pub mod singleton;
 pub mod supervisor;
 pub mod tax_snapshot;
