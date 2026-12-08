@@ -7,8 +7,11 @@
 //!   check says `ok`, it is a gateway database of the right kind (the main one is not put
 //!   where the secure one goes), and its schema is not NEWER than this program knows (an
 //!   older one is fine: it is migrated forward when the service starts);
-//! * **nothing is deleted** — the live file and its `-wal` / `-shm` companions are renamed
-//!   beside themselves (`….before-restore-<stamp>`), so the step can be undone by hand;
+//! * **nothing is deleted** — the live file is renamed beside itself to
+//!   `<name>.before-restore-<stamp>` and its `-wal` / `-shm` companions go with it under
+//!   THAT name (`<name>.before-restore-<stamp>-wal`), so what is set aside is a complete
+//!   database that opens as it is. That matters: a gateway that was stopped, even
+//!   gracefully, can leave its last committed writes in the `-wal` file only;
 //! * the caller holds the process lock (`prro admin restore-backup`), so no service is
 //!   working on the files.
 //!
@@ -74,6 +77,10 @@ pub enum RestoreError {
     },
     #[error("snapshot and live database are the same file: {0}")]
     SnapshotIsTheLiveFile(PathBuf),
+    #[error(
+        "{0} already exists - nothing was changed (a file set aside earlier is never replaced)"
+    )]
+    SetAsideNameTaken(PathBuf),
     #[error("{what} {path}: {source}")]
     Io {
         what: &'static str,
@@ -155,26 +162,41 @@ pub async fn check_snapshot(snapshot: &Path, kind: DatabaseKind) -> Result<i64, 
 
 /// Put `snapshot` in place of the live database `live` of the given kind.
 ///
-/// The live file and its `-wal` / `-shm` companions are renamed to
-/// `<name>.before-restore-<stamp>`; nothing is deleted. The caller holds the process lock.
+/// The live file is renamed to `<name>.before-restore-<stamp>` and its `-wal` / `-shm`
+/// companions to that name plus their suffix — together a database that opens as it is.
+/// Nothing is deleted, and nothing set aside earlier is replaced. The caller holds the
+/// process lock.
 pub async fn restore_one(
     snapshot: &Path,
     live: &Path,
     kind: DatabaseKind,
     stamp: &str,
 ) -> Result<Restored, RestoreError> {
-    let schema_version = check_snapshot(snapshot, kind).await?;
+    // Before the live database is opened even for reading.
     if let (Ok(a), Ok(b)) = (snapshot.canonicalize(), live.canonicalize()) {
         if a == b {
             return Err(RestoreError::SnapshotIsTheLiveFile(live.to_path_buf()));
         }
     }
+    let schema_version = check_snapshot(snapshot, kind).await?;
 
+    let kept_database = with_suffix(live, &format!(".before-restore-{stamp}"));
+    let moves: Vec<(PathBuf, PathBuf)> = ["", "-wal", "-shm"]
+        .iter()
+        .map(|suffix| {
+            (
+                with_suffix(live, suffix),
+                with_suffix(&kept_database, suffix),
+            )
+        })
+        .collect();
+    // All the names are free before anything moves.
+    if let Some((_, taken)) = moves.iter().find(|(_, kept)| kept.exists()) {
+        return Err(RestoreError::SetAsideNameTaken(taken.clone()));
+    }
     let mut set_aside = Vec::new();
-    for suffix in ["", "-wal", "-shm"] {
-        let current = with_suffix(live, suffix);
+    for (current, kept) in moves {
         if current.exists() {
-            let kept = with_suffix(live, &format!("{suffix}.before-restore-{stamp}"));
             std::fs::rename(&current, &kept).map_err(|source| RestoreError::Io {
                 what: "setting aside",
                 path: current.clone(),

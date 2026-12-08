@@ -3,7 +3,15 @@
 //!
 //! A snapshot goes in only after it has been checked (intact, the right kind of database, not
 //! from a newer version); both are checked before either live file is touched; the live files
-//! are set aside, never deleted; the service must be stopped.
+//! are set aside as a database that opens as it is, never deleted; the service must be
+//! stopped.
+//!
+//! The tests never open the LIVE files with a connection of their own. A connection that is
+//! closing still works on the database's files for a moment after `close()` returns (the
+//! last one removes `-shm` and `-wal` on its way out), and the swap under test renames
+//! exactly those files — a first version of these tests raced that and failed in CI. The
+//! live databases are file copies taken from a build folder; reading goes through private
+//! copies.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -23,6 +31,10 @@ struct Stand {
     secure_snapshot: PathBuf,
 }
 
+fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    PathBuf::from(format!("{}{suffix}", path.display()))
+}
+
 async fn mark(pool: &SqlitePool, what: &str) {
     sqlx::query(
         "INSERT INTO audit_log (entity_type, entity_id, event_type, severity) \
@@ -34,8 +46,39 @@ async fn mark(pool: &SqlitePool, what: &str) {
     .unwrap();
 }
 
+/// What a file looks like from outside: its size and when it was last written.
+fn seen(path: &Path) -> Option<(u64, std::time::SystemTime)> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.len(), meta.modified().ok()?))
+}
+
+/// A private copy of a database — with its `-wal`, when it has one — to read from.
+///
+/// The copy is taken only while the two files hold still: the command under test opens the
+/// restored database itself (to record the restore), and that connection may still be
+/// folding the `-wal` into the database for a moment after the command returned.
+fn private_copy(db: &Path) -> (tempfile::TempDir, PathBuf) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let copy = dir.path().join("copy.db");
+    let wal = with_suffix(db, "-wal");
+    for _ in 0..500 {
+        let before = (seen(db), seen(&wal));
+        let _ = std::fs::remove_file(with_suffix(&copy, "-wal"));
+        std::fs::copy(db, &copy).expect("copy the database");
+        if wal.exists() {
+            let _ = std::fs::copy(&wal, with_suffix(&copy, "-wal"));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        if (seen(db), seen(&wal)) == before {
+            return (dir, copy);
+        }
+    }
+    panic!("{} never held still", db.display());
+}
+
 async fn marks(db: &Path) -> Vec<String> {
-    let pool = prro::db::open_pool_no_migrate(db).await.expect("open");
+    let (_keep, copy) = private_copy(db);
+    let pool = prro::db::open_pool_no_migrate(&copy).await.expect("open");
     let rows = sqlx::query_scalar(
         "SELECT event_type FROM audit_log WHERE entity_type = 'test' ORDER BY rowid",
     )
@@ -47,7 +90,8 @@ async fn marks(db: &Path) -> Vec<String> {
 }
 
 async fn events(db: &Path, event_type: &str) -> Vec<(String, String)> {
-    let pool = prro::db::open_pool_no_migrate(db).await.expect("open");
+    let (_keep, copy) = private_copy(db);
+    let pool = prro::db::open_pool_no_migrate(&copy).await.expect("open");
     let rows = sqlx::query_as(
         "SELECT severity, COALESCE(event_payload_json, '') FROM audit_log WHERE event_type = ?",
     )
@@ -59,14 +103,24 @@ async fn events(db: &Path, event_type: &str) -> Vec<(String, String)> {
     rows
 }
 
-/// Two live databases, a snapshot of each taken at "BEFORE", then the live main one moved on
-/// to "AFTER". Everything is closed when this returns.
+/// Two live databases, a snapshot of each taken at "BEFORE", then the main one moved on to
+/// "AFTER".
+///
+/// The live databases are what a stopped gateway can leave behind: the database file with a
+/// `-wal` beside it that still holds committed writes (here: everything since the file was
+/// created, "AFTER" included). They are file copies, taken while the build connections are
+/// still open — nothing of ours ever has the live files open.
 async fn stand() -> Stand {
     let dir = tempfile::tempdir().expect("tempdir");
     let slashes = |p: &Path| p.display().to_string().replace('\\', "/");
-    let main_db = dir.path().join("live").join("main.db");
-    let secure_db = dir.path().join("live").join("secure.db");
-    std::fs::create_dir_all(main_db.parent().unwrap()).unwrap();
+    let build = dir.path().join("build");
+    let live = dir.path().join("live");
+    let backups = dir.path().join("backups");
+    for folder in [&build, &live, &backups] {
+        std::fs::create_dir_all(folder).unwrap();
+    }
+    let main_db = live.join("main.db");
+    let secure_db = live.join("secure.db");
     let config = dir.path().join("prro.toml");
     std::fs::write(
         &config,
@@ -78,21 +132,36 @@ async fn stand() -> Stand {
         ),
     )
     .unwrap();
-    let backups = dir.path().join("backups");
-    std::fs::create_dir_all(&backups).unwrap();
 
-    let main = open_pool(&main_db).await.expect("main");
-    let secure = open_secure_pool(&secure_db).await.expect("secure");
+    let main = open_pool(&build.join("main.db")).await.expect("main");
+    let secure = open_secure_pool(&build.join("secure.db"))
+        .await
+        .expect("secure");
     mark(&main, "BEFORE").await;
-    let main_snapshot = snapshot(&main, &main_db, &backups, "main")
+    let main_snapshot = snapshot(&main, &build.join("main.db"), &backups, "main")
         .await
         .expect("snapshot")
         .path;
-    let secure_snapshot = snapshot(&secure, &secure_db, &backups, "secure")
+    let secure_snapshot = snapshot(&secure, &build.join("secure.db"), &backups, "secure")
         .await
         .expect("snapshot")
         .path;
     mark(&main, "AFTER").await;
+
+    for name in ["main.db", "secure.db"] {
+        std::fs::copy(build.join(name), live.join(name)).unwrap();
+        let wal = build.join(format!("{name}-wal"));
+        if wal.exists() {
+            std::fs::copy(wal, live.join(format!("{name}-wal"))).unwrap();
+        }
+    }
+    assert!(
+        std::fs::metadata(with_suffix(&main_db, "-wal"))
+            .unwrap()
+            .len()
+            > 0,
+        "the live main database has writes in its -wal"
+    );
     main.close().await;
     secure.close().await;
     Stand {
@@ -105,24 +174,29 @@ async fn stand() -> Stand {
     }
 }
 
-fn kept_files(live: &Path) -> Vec<PathBuf> {
+/// The names of what was set aside for `live`, sorted.
+fn kept_names(live: &Path) -> Vec<String> {
     let name = live.file_name().unwrap().to_string_lossy().to_string();
-    let mut found: Vec<PathBuf> = std::fs::read_dir(live.parent().unwrap())
+    let mut found: Vec<String> = std::fs::read_dir(live.parent().unwrap())
         .unwrap()
-        .map(|e| e.unwrap().path())
-        .filter(|p| {
-            let file = p.file_name().unwrap().to_string_lossy().to_string();
-            file.starts_with(&name) && file.contains(".before-restore-")
-        })
+        .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+        .filter(|file| file.starts_with(&format!("{name}.before-restore-")))
         .collect();
     found.sort();
     found
 }
 
+fn names_of(paths: &[PathBuf]) -> Vec<String> {
+    paths
+        .iter()
+        .map(|p| p.file_name().unwrap().to_string_lossy().to_string())
+        .collect()
+}
+
 // ── putting the databases back ─────────────────────────────────────────────
 
 #[tokio::test]
-async fn the_snapshot_is_put_back_and_the_live_files_are_kept_aside() {
+async fn the_snapshot_is_put_back_and_the_previous_database_is_kept_whole() {
     let s = stand().await;
     assert_eq!(marks(&s.main_db).await, vec!["BEFORE", "AFTER"]);
 
@@ -135,17 +209,21 @@ async fn the_snapshot_is_put_back_and_the_live_files_are_kept_aside() {
     assert_eq!(restored[1].kind, DatabaseKind::Secure);
     // The live main database is the snapshot's …
     assert_eq!(marks(&s.main_db).await, vec!["BEFORE"]);
-    // … and what was there before is still on disk, complete.
-    let kept = kept_files(&s.main_db);
-    assert!(!kept.is_empty(), "the previous main database is kept");
-    let previous = kept
-        .iter()
-        .find(|p| !p.to_string_lossy().contains("-wal") && !p.to_string_lossy().contains("-shm"))
-        .unwrap();
-    assert_eq!(marks(previous).await, vec!["BEFORE", "AFTER"]);
-    assert_eq!(restored[0].set_aside, kept);
+    // … and what was there before is still on disk and opens AS IT WAS SET ASIDE — with
+    // the writes that were only in its -wal.
+    let previous = restored[0].set_aside[0].clone();
     assert!(
-        !kept_files(&s.secure_db).is_empty(),
+        previous
+            .to_string_lossy()
+            .contains("main.db.before-restore-"),
+        "{previous:?}"
+    );
+    assert_eq!(marks(&previous).await, vec!["BEFORE", "AFTER"]);
+    let mut reported = names_of(&restored[0].set_aside);
+    reported.sort();
+    assert_eq!(reported, kept_names(&s.main_db));
+    assert!(
+        !kept_names(&s.secure_db).is_empty(),
         "the previous secure database is kept"
     );
     // The restore is on record in the restored database.
@@ -170,16 +248,15 @@ async fn without_a_secure_snapshot_the_secure_database_is_left_as_it_is() {
 
     assert_eq!(restored.len(), 1);
     assert_eq!(std::fs::read(&s.secure_db).unwrap(), before);
-    assert!(kept_files(&s.secure_db).is_empty());
+    assert!(kept_names(&s.secure_db).is_empty());
     assert_eq!(marks(&s.main_db).await, vec!["BEFORE"]);
 }
 
 #[tokio::test]
 async fn companions_of_the_live_database_are_set_aside_with_it() {
     let s = stand().await;
-    for suffix in ["-wal", "-shm"] {
-        std::fs::write(format!("{}{suffix}", s.main_db.display()), b"stale").unwrap();
-    }
+    // The -wal is the real one; a -shm is what a killed gateway leaves as well.
+    std::fs::write(with_suffix(&s.main_db, "-shm"), b"left behind").unwrap();
 
     let restored = restore_one(
         &s.main_snapshot,
@@ -190,23 +267,44 @@ async fn companions_of_the_live_database_are_set_aside_with_it() {
     .await
     .expect("restore");
 
-    let names: Vec<String> = restored
-        .set_aside
-        .iter()
-        .map(|p| p.file_name().unwrap().to_string_lossy().to_string())
-        .collect();
+    // The database first, then its companions under ITS new name: a set that opens as it is.
     assert_eq!(
-        names,
+        names_of(&restored.set_aside),
         vec![
             "main.db.before-restore-20261207-120000",
-            "main.db-wal.before-restore-20261207-120000",
-            "main.db-shm.before-restore-20261207-120000",
+            "main.db.before-restore-20261207-120000-wal",
+            "main.db.before-restore-20261207-120000-shm",
         ]
     );
     for suffix in ["-wal", "-shm"] {
-        assert!(!Path::new(&format!("{}{suffix}", s.main_db.display())).exists());
+        assert!(
+            !with_suffix(&s.main_db, suffix).exists(),
+            "no old {suffix} beside the restored database"
+        );
     }
     assert_eq!(marks(&s.main_db).await, vec!["BEFORE"]);
+    assert_eq!(marks(&restored.set_aside[0]).await, vec!["BEFORE", "AFTER"]);
+}
+
+#[tokio::test]
+async fn a_database_is_restored_onto_a_machine_that_has_none() {
+    let s = stand().await;
+    let fresh = s.dir.path().join("another").join("machine").join("main.db");
+
+    let restored = restore_one(
+        &s.main_snapshot,
+        &fresh,
+        DatabaseKind::Main,
+        "20261207-120000",
+    )
+    .await
+    .expect("restore");
+
+    assert!(
+        restored.set_aside.is_empty(),
+        "there was nothing to set aside"
+    );
+    assert_eq!(marks(&fresh).await, vec!["BEFORE"]);
 }
 
 // ── what is refused, with nothing touched ──────────────────────────────────
@@ -217,8 +315,8 @@ async fn untouched(s: &Stand) {
         vec!["BEFORE", "AFTER"],
         "the live database is as it was"
     );
-    assert!(kept_files(&s.main_db).is_empty(), "nothing was set aside");
-    assert!(kept_files(&s.secure_db).is_empty());
+    assert!(kept_names(&s.main_db).is_empty(), "nothing was set aside");
+    assert!(kept_names(&s.secure_db).is_empty());
 }
 
 #[tokio::test]
@@ -332,6 +430,37 @@ async fn the_live_database_is_not_a_snapshot_of_itself() {
         Err(RestoreError::SnapshotIsTheLiveFile(_))
     ));
     untouched(&s).await;
+}
+
+#[tokio::test]
+async fn a_file_set_aside_earlier_is_never_replaced() {
+    let s = stand().await;
+    // The name the second companion would get is already there.
+    let taken = with_suffix(&s.main_db, ".before-restore-20261207-120000-wal");
+    std::fs::write(&taken, b"set aside by an earlier restore").unwrap();
+
+    let refused = restore_one(
+        &s.main_snapshot,
+        &s.main_db,
+        DatabaseKind::Main,
+        "20261207-120000",
+    )
+    .await;
+
+    match refused {
+        Err(RestoreError::SetAsideNameTaken(path)) => assert_eq!(path, taken),
+        other => panic!("got {other:?}"),
+    }
+    assert_eq!(
+        std::fs::read(&taken).unwrap(),
+        b"set aside by an earlier restore"
+    );
+    // Nothing moved — not even the database, whose own name was free.
+    assert_eq!(
+        kept_names(&s.main_db),
+        vec!["main.db.before-restore-20261207-120000-wal"]
+    );
+    assert_eq!(marks(&s.main_db).await, vec!["BEFORE", "AFTER"]);
 }
 
 #[tokio::test]
