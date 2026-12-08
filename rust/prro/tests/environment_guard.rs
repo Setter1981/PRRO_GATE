@@ -555,3 +555,20 @@ fn a_production_register_never_talks_to_a_test_address() {
         }
     }
 }
+
+#[test]
+fn the_address_for_test_registers_is_read_from_the_config_trimmed_and_blank_is_none() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let read = |test_endpoint: Option<&str>| {
+        AppConfig::from_toml(&cfg_toml_routed(dir.path(), DEMO, test_endpoint))
+            .expect("parse cfg")
+            .supervisor
+            .dps_test_endpoint()
+    };
+    assert_eq!(read(None), None);
+    assert_eq!(read(Some("   ")), None);
+    assert_eq!(
+        read(Some("  http://127.0.0.1:50051 ")),
+        Some("http://127.0.0.1:50051".to_string())
+    );
+}

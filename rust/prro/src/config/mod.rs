@@ -978,6 +978,7 @@ mod tests {
     fn dps_request_timeout_clamps_out_of_range() {
         let dps = DpsCfg {
             endpoint: None,
+            test_endpoint: None,
             request_timeout_seconds: 99_999,
         };
         let (clamped, was_clamped) = dps.clamped_request_timeout_seconds();
