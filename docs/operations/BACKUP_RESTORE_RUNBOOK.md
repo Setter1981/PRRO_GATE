@@ -33,6 +33,24 @@ for restore.
 
 ## 2. Restore procedure
 
+**The command (since 2026-12-08)** does steps 2–4 below as one operation, with the service
+stopped:
+
+```
+prro admin restore-backup --config <prro.toml> --main <main-…​.db> [--secure <secure-…​.db>]
+```
+
+It refuses to run while the service holds the database (process lock). Each snapshot is
+checked BEFORE anything is touched — it opens and its integrity check says `ok`, it is the
+right kind of database (the main one cannot be put where the secure one goes), and it was not
+made by a newer version of the gateway; if either snapshot fails, neither live file is
+touched. The live files (and their `-wal` / `-shm` companions) are renamed beside themselves
+to `….before-restore-<time>` — nothing is deleted, so the step can be undone by renaming them
+back. The restored main database gets one `ADMIN_BACKUP_RESTORED` (CRITICAL) audit row. Without
+`--secure` the secure database is left as it is. Then continue from step 5.
+
+The manual procedure, for reference:
+
 1. **Stop the service.** Ensure the gateway process is fully stopped (no process
    holding the DB files). Use the orchestrator stop (systemd / docker) and
    confirm the process is gone.
