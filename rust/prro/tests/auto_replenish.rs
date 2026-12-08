@@ -362,6 +362,11 @@ fn the_first_look_is_at_start_and_the_next_one_an_interval_later() {
 // ─── against a database and a scripted tax service ─────────────────────────
 
 async fn boot_app() -> (tempfile::TempDir, App) {
+    boot_app_with("").await
+}
+
+/// As [`boot_app`], with more config appended.
+async fn boot_app_with(extra: &str) -> (tempfile::TempDir, App) {
     let dir = tempfile::tempdir().unwrap();
     let db_path = dir
         .path()
@@ -381,7 +386,7 @@ secure_db_path = "{db_path}_secure"
 [admin_ui]
 enabled = false
 listen  = "127.0.0.1:8443"
-"#
+{extra}"#
     );
     let app = App::boot(AppConfig::from_toml(&toml_text).unwrap())
         .await
@@ -993,6 +998,46 @@ mod pass {
             &mut Memory::default(),
         )
         .await;
+
+        assert_eq!(free_codes(&app).await, 60);
+        assert_eq!(rows(&app).await, vec![EVENT_ATTEMPT, EVENT_GRANTED]);
+    }
+
+    #[tokio::test]
+    async fn the_services_own_loop_walks_the_registers_of_its_registry() {
+        // The whole service, as `prro serve` runs it over a registry: its probe loop looks
+        // at the registers of that registry on its first tick. (Before this test nothing
+        // noticed a service whose loops walked no register at all.)
+        let (_dir, app) = boot_app_with("\n[offline]\nauto_replenish_codes = true\n").await;
+        seed_register(&app, 0, 0).await;
+        let dps = scripted();
+        dps.push_ask_codes(granted(0, 60));
+        let registry = registry_over(&app, dps.clone()).await;
+        let pool = app.db().clone();
+        // Run until the codes are there - or for twenty seconds at most.
+        let codes_arrived = async move {
+            for _ in 0..400 {
+                let free: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM offline_codes WHERE fiscal_number = ?",
+                )
+                .bind(FN)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                if free > 0 {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        };
+
+        prro::runtime::supervisor::run_with_registry(
+            app.clone(),
+            Arc::new(registry),
+            codes_arrived,
+        )
+        .await
+        .expect("the service runs and stops");
 
         assert_eq!(free_codes(&app).await, 60);
         assert_eq!(rows(&app).await, vec![EVENT_ATTEMPT, EVENT_GRANTED]);

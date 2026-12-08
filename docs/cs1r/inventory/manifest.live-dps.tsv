@@ -993,6 +993,7 @@ live-dps	prro	prro::auto_replenish	own_address::a_register_whose_own_address_ans
 live-dps	prro	prro::auto_replenish	own_address::a_register_whose_own_address_does_not_answer_is_not_asked_for	false
 live-dps	prro	prro::auto_replenish	pass::a_pass_during_shutdown_asks_for_nothing	false
 live-dps	prro	prro::auto_replenish	pass::the_pass_asks_for_every_register_with_a_key_and_skips_the_rest	false
+live-dps	prro	prro::auto_replenish	pass::the_services_own_loop_walks_the_registers_of_its_registry	false
 live-dps	prro	prro::auto_replenish	the_feature_is_off_unless_the_config_turns_it_on_and_its_numbers_are_bounded	false
 live-dps	prro	prro::auto_replenish	the_first_look_is_at_start_and_the_next_one_an_interval_later	false
 live-dps	prro	prro::auto_replenish	the_minimum_itself_is_low_and_one_above_it_is_not	false
@@ -2390,6 +2391,9 @@ live-dps	prro	prro::record_outcome	rc05_bad_hash_prev_held_stop_mode	false
 live-dps	prro	prro::record_outcome	rc06_accepted_without_correlation_trips_matrix_and_rolls_back	false
 live-dps	prro	prro::record_outcome	rc07_boot_resumed_reservation_refuses_late_record	false
 live-dps	prro	prro::record_outcome	rc08_attempt_observation_carries_full_binding_and_evidence	false
+live-dps	prro	prro::registry_handle	a_fixed_handle_keeps_its_registry	false
+live-dps	prro	prro::registry_handle	a_registry_taken_before_a_publish_stays_what_it_was	false
+live-dps	prro	prro::registry_handle	the_write_path_serves_a_register_from_the_request_after_it_is_published	false
 live-dps	prro	prro::repo_audit_log	append_outlives_entity_no_fk_check	false
 live-dps	prro	prro::repo_audit_log	append_returns_monotonic_audit_id_and_list_returns_desc	false
 live-dps	prro	prro::repo_audit_log	list_for_entity_isolates_by_entity_type_and_id	false
