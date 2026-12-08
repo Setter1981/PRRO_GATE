@@ -2259,8 +2259,10 @@ pub enum TipGuardOutcome {
     /// Empty submitted tail (a fresh FN with no doc past `Sending → Sent`
     /// yet) — the guard is silently skipped; zero wire.
     SkippedNoAckTail,
-    /// `lastChk` matched the ledger's last ACK doc `server_fiscal_no` — the
-    /// tip is consistent with DPS.  INFO `TIP_GUARD_OK` audit; node untouched.
+    /// `lastChk` matched the ledger's last ACK doc `server_fiscal_no`, or its content
+    /// is our active chain tip (a T=112 code request, see [`tip_consistency`]) — the
+    /// tip is consistent with DPS.  INFO `TIP_GUARD_OK` audit (`matched_by`); node
+    /// untouched.
     TipConsistent,
     /// `lastChk` Mismatch, or NotFound against a non-empty ACK tail — we are
     /// behind DPS (stale restore) OR a foreign party fiscalised on our FN.
@@ -2397,37 +2399,55 @@ pub async fn run_boot_tip_guard(
     let outcome = last_chk_probe::probe(deps.dps, deps.fn_sign, &expected).await;
 
     match outcome {
-        ProbeOutcome::Match { ack } => {
-            // Tip consistent with DPS — INFO audit, node untouched.
-            let payload = serde_json::json!({
-                "fiscal_number": fiscal_number,
-                "expected_server_fiscal_no": expected,
-                "dps_last_chk_id": ack.id,
-            });
-            audit_log::append(
-                pool,
-                "node_state",
-                fiscal_number,
-                "TIP_GUARD_OK",
-                Severity::Info,
-                None,
-                Some(&payload.to_string()),
-            )
-            .await?;
-            Ok(TipGuardOutcome::TipConsistent)
-        }
-        ProbeOutcome::Mismatch { actual_id } => {
-            // **AUD-L4-1 re-examined (2026-06-14):** Mismatch STAYS a BLOCK.
-            // `expected` is the FN's NEWEST submitted doc (max lnd), so there is
-            // no NEWER submitted doc of ours — a different DPS tip id is a
-            // genuine divergence (foreign fiscalisation / stale restore), which
-            // the drain itself also treats as fatal `StructuralDrift` (NOT the
-            // safe-redrive).  So BLOCK + CRITICAL is correct and consistent.
-            block_on_stale_tip(pool, fiscal_number, &expected, &actual_id, "MISMATCH").await?;
-            Ok(TipGuardOutcome::Blocked {
-                expected,
-                observed: actual_id,
-            })
+        returned @ (ProbeOutcome::Match { .. } | ProbeOutcome::Mismatch { .. }) => {
+            // DPS returned a check: whether it is our tip is decided in ONE place,
+            // shared with the operator's `admin recheck-tip` (`tip_consistency`).
+            match tip_consistency(pool, fiscal_number, &returned).await? {
+                TipConsistency::Consistent {
+                    dps_last_chk_id,
+                    matched_by,
+                } => {
+                    // Tip consistent with DPS — INFO audit, node untouched.
+                    let payload = serde_json::json!({
+                        "fiscal_number": fiscal_number,
+                        "expected_server_fiscal_no": expected,
+                        "dps_last_chk_id": dps_last_chk_id,
+                        "matched_by": matched_by.as_str(),
+                    });
+                    audit_log::append(
+                        pool,
+                        "node_state",
+                        fiscal_number,
+                        "TIP_GUARD_OK",
+                        Severity::Info,
+                        None,
+                        Some(&payload.to_string()),
+                    )
+                    .await?;
+                    Ok(TipGuardOutcome::TipConsistent)
+                }
+                TipConsistency::Diverged { dps_last_chk_id } => {
+                    // **AUD-L4-1 re-examined (2026-06-14):** Mismatch STAYS a BLOCK.
+                    // `expected` is the FN's NEWEST submitted doc (max lnd), so there is
+                    // no NEWER submitted doc of ours — a different DPS tip id whose
+                    // content is not our chain tip either is a genuine divergence
+                    // (foreign fiscalisation / stale restore), which the drain itself
+                    // also treats as fatal `StructuralDrift` (NOT the safe-redrive).  So
+                    // BLOCK + CRITICAL is correct and consistent.
+                    block_on_stale_tip(
+                        pool,
+                        fiscal_number,
+                        &expected,
+                        &dps_last_chk_id,
+                        "MISMATCH",
+                    )
+                    .await?;
+                    Ok(TipGuardOutcome::Blocked {
+                        expected,
+                        observed: dps_last_chk_id,
+                    })
+                }
+            }
         }
         ProbeOutcome::NotFound => {
             // **AUD-L4-1 (2026-06-14):** `expected` is the newest SUBMITTED tip,
@@ -2537,6 +2557,102 @@ pub async fn run_boot_tip_guard(
             );
             Ok(TipGuardOutcome::ProbeDeferred { reason: dps_error })
         }
+    }
+}
+
+/// How DPS's latest check (`lastChk`) was recognised as our own tip.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TipMatchedBy {
+    /// Its id is our newest submitted document's `server_fiscal_no`.
+    ServerFiscalNo,
+    /// Its id is one we never learned, but its content hashes to our active chain tip —
+    /// a check that is not a fiscal document of ours (a T=112 code request).
+    ChainTipContent,
+}
+
+impl TipMatchedBy {
+    /// The audit label (`matched_by`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TipMatchedBy::ServerFiscalNo => "SERVER_FISCAL_NO",
+            TipMatchedBy::ChainTipContent => "CHAIN_TIP_CONTENT",
+        }
+    }
+}
+
+/// The verdict of [`tip_consistency`] on a check DPS returned from `lastChk`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TipConsistency {
+    /// DPS's latest check is our tip.
+    Consistent {
+        dps_last_chk_id: String,
+        matched_by: TipMatchedBy,
+    },
+    /// DPS's latest check is not our tip (or its content cannot be read).
+    Diverged { dps_last_chk_id: String },
+}
+
+/// Is the check DPS returned from `lastChk` our own tip?  The ONE decision shared by the
+/// boot tip guard ([`run_boot_tip_guard`]) and the operator's `admin recheck-tip`, so the
+/// two cannot drift apart.
+///
+/// - `Match` (its id is our newest submitted `server_fiscal_no`) → consistent,
+///   [`TipMatchedBy::ServerFiscalNo`].
+/// - `Mismatch` → consistent ONLY if `sha256(eContent(data_sign))` equals our active chain
+///   tip, read through the one projection
+///   [`fiscal_documents::active_chain_tip_unsigned_xml_sha256`] (it folds in the T=112
+///   witness and the rewind marker) → [`TipMatchedBy::ChainTipContent`].  A `data_sign`
+///   that is not an attached CMS has no content and is NOT consistent; no chain tip is NOT
+///   consistent.
+/// - Any other outcome is not a returned check: `Err` (callers handle those themselves).
+///
+/// Why the content match is safe: a T=112 code request is a check DPS records as the
+/// register's latest, under an id we never learn, and its content hash is exactly the seed
+/// the request moved our chain to.  The guard exists for "the ledger is behind DPS" (stale
+/// restore) and "someone else fiscalised on our register"; in both, DPS's latest check is a
+/// document our chain does not end with, so its content hash differs from our chain tip and
+/// the verdict stays `Diverged`.
+///
+/// Reads only (pool-bound, no transaction); no network.
+pub async fn tip_consistency(
+    pool: &SqlitePool,
+    fiscal_number: &str,
+    outcome: &super::last_chk_probe::ProbeOutcome,
+) -> anyhow::Result<TipConsistency> {
+    use super::last_chk_probe::ProbeOutcome;
+    match outcome {
+        ProbeOutcome::Match { ack } => Ok(TipConsistency::Consistent {
+            dps_last_chk_id: ack.id.clone(),
+            matched_by: TipMatchedBy::ServerFiscalNo,
+        }),
+        ProbeOutcome::Mismatch {
+            actual_id,
+            data_sign,
+        } => {
+            let theirs: Option<[u8; 32]> =
+                prro_crypto::cms::signed_data::extract_econtent(data_sign)
+                    .ok()
+                    .map(|content| Sha256::digest(&content).into());
+            let ours =
+                fiscal_documents::active_chain_tip_unsigned_xml_sha256(pool, fiscal_number).await?;
+            let is_our_chain_tip = match (&ours, &theirs) {
+                (Some(ours), Some(theirs)) => ours.as_slice() == theirs.as_slice(),
+                _ => false,
+            };
+            if is_our_chain_tip {
+                Ok(TipConsistency::Consistent {
+                    dps_last_chk_id: actual_id.clone(),
+                    matched_by: TipMatchedBy::ChainTipContent,
+                })
+            } else {
+                Ok(TipConsistency::Diverged {
+                    dps_last_chk_id: actual_id.clone(),
+                })
+            }
+        }
+        other => anyhow::bail!(
+            "tip_consistency: lastChk returned no check ({other:?}) — there is no tip to compare"
+        ),
     }
 }
 
@@ -2737,7 +2853,7 @@ pub(crate) async fn dispatch_sent_via_probe(
                 Err(e) => emit_dispatch_error(pool, doc_id, "c-sent-match", &e, histogram).await?,
             }
         }
-        ProbeOutcome::Mismatch { actual_id } => {
+        ProbeOutcome::Mismatch { actual_id, .. } => {
             // M1-02 fix (architect ruling item 2(b), 2026-06-11) + M2-N4
             // (architect ruling, 2026-06-13).  A SENT doc was provably DPS-acked
             // (SENT ⇒ WireDecision::Sent); a Mismatch means DPS's FN-scoped

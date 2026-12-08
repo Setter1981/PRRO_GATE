@@ -55,7 +55,15 @@ pub enum ProbeOutcome {
 
     /// `ack.id` differs from expected.  Caller escalates to
     /// `RequiresManualReconciliation` (operator triage).
-    Mismatch { actual_id: String },
+    ///
+    /// `data_sign` is the returned check's `ack.data_sign` (the signed check as DPS holds
+    /// it, an ATTACHED CMS) — the boot tip guard reads its content to recognise a tip that
+    /// is our own chain tip under an id we never learned (a T=112 code request,
+    /// `boot_phase::tip_consistency`).  The other consumers ignore it.
+    Mismatch {
+        actual_id: String,
+        data_sign: Vec<u8>,
+    },
 
     /// DPS returned `NotFound` — has no record of any check for
     /// this FN_sign.  Safe to re-drive via Pattern B
@@ -96,7 +104,10 @@ pub async fn probe(
             if ack.id == expected_transport_request_id {
                 ProbeOutcome::Match { ack }
             } else {
-                ProbeOutcome::Mismatch { actual_id: ack.id }
+                ProbeOutcome::Mismatch {
+                    actual_id: ack.id,
+                    data_sign: ack.data_sign,
+                }
             }
         }
         Err(DpsError::NotFound) => ProbeOutcome::NotFound,
@@ -246,7 +257,7 @@ mod tests {
         };
         let out = probe(&stub, &fn_sign(), "abc-123").await;
         match out {
-            ProbeOutcome::Mismatch { actual_id } => {
+            ProbeOutcome::Mismatch { actual_id, .. } => {
                 assert_eq!(actual_id, "other-doc");
             }
             other => panic!("expected Mismatch, got {other:?}"),
