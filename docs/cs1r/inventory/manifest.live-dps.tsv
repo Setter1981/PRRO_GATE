@@ -1367,6 +1367,7 @@ live-dps	prro	prro::environment_guard	everything_else_is_not_a_test_endpoint	fal
 live-dps	prro	prro::environment_guard	registers_of_one_kind_open_one_channel	false
 live-dps	prro	prro::environment_guard	registers_of_the_endpoints_kind_pass	false
 live-dps	prro	prro::environment_guard	registers_that_share_the_main_address_need_no_route_of_their_own	false
+live-dps	prro	prro::environment_guard	test_registers_on_a_local_address_stay_on_it_without_being_told	false
 live-dps	prro	prro::environment_guard	the_address_for_test_registers_is_read_from_the_config_trimmed_and_blank_is_none	false
 live-dps	prro	prro::environment_guard	the_address_for_test_registers_must_be_a_test_one_even_before_there_is_a_test_register	false
 live-dps	prro	prro::environment_guard	the_demo_server_and_loopback_addresses_are_test_endpoints	false
@@ -2389,9 +2390,6 @@ live-dps	prro	prro::record_outcome	rc05_bad_hash_prev_held_stop_mode	false
 live-dps	prro	prro::record_outcome	rc06_accepted_without_correlation_trips_matrix_and_rolls_back	false
 live-dps	prro	prro::record_outcome	rc07_boot_resumed_reservation_refuses_late_record	false
 live-dps	prro	prro::record_outcome	rc08_attempt_observation_carries_full_binding_and_evidence	false
-live-dps	prro	prro::registry_handle	a_fixed_handle_keeps_its_registry	false
-live-dps	prro	prro::registry_handle	a_registry_taken_before_a_publish_stays_what_it_was	false
-live-dps	prro	prro::registry_handle	the_write_path_serves_a_register_from_the_request_after_it_is_published	false
 live-dps	prro	prro::repo_audit_log	append_outlives_entity_no_fk_check	false
 live-dps	prro	prro::repo_audit_log	append_returns_monotonic_audit_id_and_list_returns_desc	false
 live-dps	prro	prro::repo_audit_log	list_for_entity_isolates_by_entity_type_and_id	false
