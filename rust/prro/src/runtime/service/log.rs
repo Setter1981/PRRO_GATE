@@ -118,11 +118,9 @@ impl Write for &DailyLog {
         Ok(buf.len())
     }
 
+    /// Nothing is held back: every line goes straight to the file.
     fn flush(&mut self) -> io::Result<()> {
-        match self.opened().as_mut() {
-            Some((_, file)) => file.flush(),
-            None => Ok(()),
-        }
+        Ok(())
     }
 }
 

@@ -619,11 +619,6 @@ fn build_operator_resolution(
     }
 }
 
-fn log_filter() -> tracing_subscriber::EnvFilter {
-    tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"))
-}
-
 /// Boot and serve until `stop` resolves — what `prro serve` does in a console and what the
 /// Windows service does under the service manager.
 async fn serve(app: App, stop: impl std::future::Future<Output = ()> + Send) -> anyhow::Result<()> {
@@ -695,7 +690,10 @@ fn run_as_service(
     std::env::set_current_dir(&layout.home)
         .map_err(|e| service::ServiceError::Other(format!("{}: {e}", layout.home.display())))?;
     tracing_subscriber::fmt()
-        .with_env_filter(log_filter())
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
         .with_ansi(false)
         .with_writer(service::log::DailyLog::new(
             layout.log_dir.clone(),
@@ -707,8 +705,9 @@ fn run_as_service(
     // What the service manager is told a stop may take: the gateway's own grace window is
     // read from the config once it is loaded; before that, a generous fixed figure.
     let stop_wait = std::time::Duration::from_secs(120);
+    let service_name = name.clone();
     service::windows::run(&name, stop_wait, move |stop| {
-        tracing::info!(service = %name, config = %config.display(), "service starting");
+        tracing::info!(service = %service_name, config = %config.display(), "service starting");
         let runtime = match tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()
@@ -760,7 +759,10 @@ fn main() -> anyhow::Result<()> {
         other => other,
     };
     tracing_subscriber::fmt()
-        .with_env_filter(log_filter())
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
         .init();
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()

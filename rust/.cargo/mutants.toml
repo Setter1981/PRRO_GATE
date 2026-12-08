@@ -79,4 +79,15 @@ exclude_re = [
     "crypto/session.rs.*hex_digit",
     # Test-only validator (`_for_testing`; not a production oracle).
     "validate_signer_payload_shape_for_testing",
+    # WINDOWS-ONLY code (`#[cfg(windows)]`): the gateway as a Windows service. The
+    # mutation runner is Linux, where none of this is compiled - every mutant of it
+    # would "survive" without having been built, which says nothing about the tests.
+    # It is exercised on a real Windows service manager by the Windows smoke
+    # (scripts/windows/gateway-smoke.ps1: install, start, HTTP, graceful stop, a
+    # config that cannot boot, uninstall). The platform-neutral half
+    # (runtime/service/mod.rs, log.rs) and `serve` in main.rs ARE mutated and are
+    # covered by tests/windows_service.rs and tests/serve_binary_lifecycle.rs.
+    "runtime/service/windows\\.rs",
+    "replace run_as_service ->",
+    "replace boot_from_path ->",
 ]
