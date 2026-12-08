@@ -36,12 +36,15 @@ use crate::config::ListenerKind;
 use crate::db::models::enums::{Protocol, Severity};
 use crate::db::models::ids::DriverId;
 use crate::db::repositories::audit_log;
-use crate::runtime::bindings::{BindingsRegistry, RegistryHandle};
+use crate::runtime::bindings::{
+    registry_channel, BindingsRegistry, RegistryHandle, RegistryPublisher,
+};
 use crate::runtime::ingress::inline_binding::production_write_path_live;
 use crate::runtime::ingress::preflight::preflight_d1_slots;
 use crate::runtime::ingress::seam::WritePathEntry;
 use crate::runtime::ingress::server::{self, IngressState};
 use crate::runtime::key_loader::{build_fn_sign, JksOperatorKeyLoader};
+use crate::runtime::registry_reload::{self, Reloader};
 use crate::services::offline_sync::auto_entry::{DpsReachability, TcpReachability};
 use crate::services::offline_sync::auto_replenish;
 use crate::services::offline_sync::return_online_probe::run_tick_for_fn;
@@ -151,6 +154,16 @@ where
         );
     }
 
+    // The service's mark, held until this function returns: what tells a settings command
+    // (a cashier, a register added without stopping the service) that the process holding
+    // the database is a service it may run beside (`runtime::singleton`).
+    let _serving = crate::runtime::singleton::acquire_serving_patiently(
+        &app.config().database.db_path,
+        20,
+        Duration::from_millis(100),
+    )
+    .await?;
+
     let timeout = Duration::from_secs(timeout_secs);
     let dps = open_dps_channel(&app, &endpoint, timeout).await?;
     // The TEST registers' own channel, when they do not share the main address.
@@ -162,11 +175,35 @@ where
         None => None,
     };
 
+    // What the registry is about to be built from — taken first, so that a change made
+    // while it is being built is seen by the watcher as not applied yet.
+    let built_from = registry_reload::fingerprint(&app).await.ok();
     // Build the per-FN bindings (operator EDS keys) from the secure DB.
-    let registry =
-        build_routed_registry(&app, &endpoint, dps, test_route, &JksOperatorKeyLoader).await?;
+    let registry = build_routed_registry(
+        &app,
+        &endpoint,
+        Arc::clone(&dps),
+        test_route.clone(),
+        &JksOperatorKeyLoader,
+    )
+    .await?;
 
-    run_with_registry(app, Arc::new(registry), shutdown).await
+    // The registry can be rebuilt while the service runs: a cashier added by a settings
+    // command beside it is picked up without a restart (`runtime::registry_reload`).
+    let (publisher, live) = registry_channel(Arc::new(registry));
+    let reloader = Reloader {
+        endpoint,
+        dps,
+        test_route,
+        loader: Arc::new(JksOperatorKeyLoader),
+        known_at_start: registers
+            .iter()
+            .map(|register| register.fiscal_number.clone())
+            .collect(),
+        every: registry_reload::WATCH_EVERY,
+        built_from,
+    };
+    run_with_reload(app, live, publisher, reloader, shutdown).await
 }
 
 /// The registers' bindings, each on the channel of its own tax-service address: the main
@@ -273,6 +310,33 @@ where
 pub async fn run_with_registry_handle<F>(
     app: App,
     live: RegistryHandle,
+    shutdown: F,
+) -> anyhow::Result<()>
+where
+    F: Future<Output = ()> + Send,
+{
+    run_supervised(app, live, None, shutdown).await
+}
+
+/// [`run_with_registry_handle`] with a watcher that rebuilds and publishes the registry
+/// when the cashiers it was built from change (`runtime::registry_reload`).
+pub async fn run_with_reload<F>(
+    app: App,
+    live: RegistryHandle,
+    publisher: RegistryPublisher,
+    reloader: Reloader,
+    shutdown: F,
+) -> anyhow::Result<()>
+where
+    F: Future<Output = ()> + Send,
+{
+    run_supervised(app, live, Some((publisher, reloader)), shutdown).await
+}
+
+async fn run_supervised<F>(
+    app: App,
+    live: RegistryHandle,
+    reload: Option<(RegistryPublisher, Reloader)>,
     shutdown: F,
 ) -> anyhow::Result<()>
 where
@@ -526,6 +590,18 @@ where
     ];
     if let Some(handle) = backup_handle {
         tasks.push(SupervisedTask::runs_until_shutdown("backup", handle));
+    }
+    if let Some((publisher, reloader)) = reload {
+        tasks.push(SupervisedTask::runs_until_shutdown(
+            "registry-watch",
+            registry_reload::spawn_watch_loop(
+                app.clone(),
+                reloader,
+                live.clone(),
+                publisher,
+                shutdown_rx.clone(),
+            ),
+        ));
     }
     for (listener, front, name) in bound_ingress {
         let handle = match front {

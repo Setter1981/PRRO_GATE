@@ -147,7 +147,9 @@ struct LoadedFn {
 
 /// Boot-built read-only registry.  Keyed by `fiscal_number`.
 pub struct BindingsRegistry {
-    inner: HashMap<String, OperatorBindings>,
+    // Shared, so that a registry built later can keep a register's binding as it was
+    // (`kept_from`); a binding is never edited once its registry is built.
+    inner: HashMap<String, Arc<OperatorBindings>>,
     /// The tax-service address each register talks to, where it is known: the main one,
     /// and the registers that talk to another (the TEST registers of a gateway whose main
     /// address is a production one).
@@ -176,7 +178,9 @@ impl BindingsRegistry {
         endpoint: &str,
     ) -> Self {
         for fiscal_number in fiscal_numbers {
-            if let Some(binding) = self.inner.get_mut(fiscal_number) {
+            // Unshared while the registry is being built, so it can still be given its
+            // channel.
+            if let Some(binding) = self.inner.get_mut(fiscal_number).and_then(Arc::get_mut) {
                 binding.dps = Arc::clone(&dps);
             }
             self.other_endpoints
@@ -194,7 +198,30 @@ impl BindingsRegistry {
     }
 
     pub fn get(&self, fn_id: &str) -> Option<&OperatorBindings> {
-        self.inner.get(fn_id)
+        self.inner.get(fn_id).map(|binding| binding.as_ref())
+    }
+
+    /// This registry with the bindings of `keep` taken from `old` exactly as they are there
+    /// (a register `old` does not have is simply not kept), and without the registers of
+    /// `leave_out`. What a registry built while the service runs is turned into before it
+    /// is published: a register whose change may not take effect yet keeps serving with
+    /// what it had (`runtime::registry_reload`).
+    pub fn kept_from(
+        mut self,
+        old: &BindingsRegistry,
+        keep: &[String],
+        leave_out: &[String],
+    ) -> Self {
+        for fiscal_number in keep {
+            if let Some(binding) = old.inner.get(fiscal_number) {
+                self.inner
+                    .insert(fiscal_number.clone(), Arc::clone(binding));
+            }
+        }
+        for fiscal_number in leave_out {
+            self.inner.remove(fiscal_number);
+        }
+        self
     }
 
     pub fn len(&self) -> usize {
@@ -332,7 +359,7 @@ impl BindingsRegistry {
                 .map(|r| r.get::<String, _>("fiscal_number"))
                 .collect();
 
-        let mut inner: HashMap<String, OperatorBindings> = HashMap::new();
+        let mut inner: HashMap<String, Arc<OperatorBindings>> = HashMap::new();
         // Keys are loaded row by row and assembled into per-register bindings afterwards:
         // a register is bound only if its PRIMARY's key loaded.
         let mut loaded: HashMap<String, LoadedFn> = HashMap::new();
@@ -507,7 +534,7 @@ impl BindingsRegistry {
                 Some((primary_operator_id, sign_ctx)) => {
                     inner.insert(
                         fiscal_number.clone(),
-                        OperatorBindings {
+                        Arc::new(OperatorBindings {
                             dps: Arc::clone(&dps),
                             sign_ctx,
                             primary_operator_id,
@@ -515,7 +542,7 @@ impl BindingsRegistry {
                             registered_additional: registered_additional
                                 .remove(&fiscal_number)
                                 .unwrap_or_default(),
-                        },
+                        }),
                     );
                 }
                 None => {

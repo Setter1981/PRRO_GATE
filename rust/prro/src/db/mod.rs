@@ -178,3 +178,31 @@ pub async fn open_pool_no_migrate(path: &Path) -> anyhow::Result<SqlitePool> {
         .await?;
     Ok(pool)
 }
+
+/// The secure database opened WITHOUT migrating and without touching its permissions —
+/// for a settings command that runs beside a serving gateway, which owns the file. The
+/// database must exist. Same pragmas as [`open_secure_pool`].
+pub async fn open_secure_pool_no_migrate(path: &Path) -> anyhow::Result<SqlitePool> {
+    let url = format!("sqlite:{}", path.display());
+    let opts = SqliteConnectOptions::from_str(&url)?
+        .create_if_missing(false)
+        .foreign_keys(true)
+        .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
+        .synchronous(sqlx::sqlite::SqliteSynchronous::Full)
+        .busy_timeout(std::time::Duration::from_secs(5));
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(opts)
+        .await?;
+    Ok(pool)
+}
+
+/// The newest migration applied to the database behind `pool`; `None` when it has none
+/// (or is not one of ours).
+pub async fn applied_schema_version(pool: &SqlitePool) -> Option<i64> {
+    sqlx::query_scalar("SELECT MAX(version) FROM _sqlx_migrations WHERE success = 1")
+        .fetch_one(pool)
+        .await
+        .ok()
+        .flatten()
+}
