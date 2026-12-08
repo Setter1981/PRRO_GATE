@@ -122,6 +122,23 @@ pub fn acquire_serving(db_path: &Path) -> anyhow::Result<PidLock> {
     })
 }
 
+/// [`acquire_serving`], tried up to `attempts` times, `pause` apart. A settings command that
+/// is looking at who holds the database takes the mark itself for an instant; that instant
+/// must not refuse a service its start. The answer of the last attempt is the answer.
+pub async fn acquire_serving_patiently(
+    db_path: &Path,
+    attempts: u32,
+    pause: std::time::Duration,
+) -> anyhow::Result<PidLock> {
+    for _ in 1..attempts {
+        if let Ok(mark) = acquire_serving(db_path) {
+            return Ok(mark);
+        }
+        tokio::time::sleep(pause).await;
+    }
+    acquire_serving(db_path)
+}
+
 /// How a settings command got to run.
 #[derive(Debug)]
 pub enum SettingsLock {

@@ -714,3 +714,63 @@ async fn a_change_made_before_the_loop_first_looks_is_not_missed() {
     stop.send(true).unwrap();
     watch.await.unwrap().unwrap();
 }
+
+// ── the whole service ──────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn the_service_run_with_a_reloader_picks_a_new_cashier_up() {
+    let Stand {
+        _dir,
+        app,
+        keys,
+        live,
+        publisher,
+        key_dir,
+        built_from,
+    } = stand(ShiftState::Closed).await;
+    let reloader = Reloader {
+        endpoint: "http://127.0.0.1:1".into(),
+        dps: channel(),
+        test_route: None,
+        loader: keys.clone(),
+        known_at_start: [FN.to_string()].into_iter().collect(),
+        every: Duration::from_millis(40),
+        built_from: Some(built_from),
+    };
+    // The supervisor as `prro serve` runs it, with the watcher among its loops. A cashier
+    // is added while it runs; it runs until that cashier can sign (twenty seconds at most).
+    let watched = live.clone();
+    let (added_app, added_dir) = (app.clone(), key_dir.clone());
+    let cashier_signs = async move {
+        operator_in(&added_app, &added_dir, FN, SECOND).await;
+        for _ in 0..400 {
+            if watched
+                .current()
+                .get(FN)
+                .is_some_and(|b| b.signer_for(Some(SECOND)).is_ok())
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+
+    prro::runtime::supervisor::run_with_reload(
+        app,
+        live.clone(),
+        publisher,
+        reloader,
+        cashier_signs,
+    )
+    .await
+    .expect("the service runs and stops");
+
+    assert!(
+        live.current()
+            .get(FN)
+            .unwrap()
+            .signer_for(Some(SECOND))
+            .is_ok(),
+        "the running service picked the cashier up"
+    );
+}

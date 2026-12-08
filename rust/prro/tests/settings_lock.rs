@@ -87,6 +87,59 @@ fn a_service_is_one_per_database() {
     assert!(acquire_serving(&db).is_ok());
 }
 
+#[tokio::test]
+async fn a_service_waits_out_a_mark_that_is_only_taken_for_a_moment() {
+    use prro::runtime::singleton::acquire_serving_patiently;
+    use std::time::{Duration, Instant};
+    let dir = tempfile::tempdir().unwrap();
+    let db = db(&dir);
+    // A settings command is looking: it holds the mark for a moment, then lets go.
+    let looking = acquire_serving(&db).expect("the look");
+    let letting_go = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        drop(looking);
+    });
+
+    let mark = tokio::time::timeout(
+        Duration::from_secs(10),
+        acquire_serving_patiently(&db, 50, Duration::from_millis(20)),
+    )
+    .await
+    .expect("not for ever");
+
+    assert!(mark.is_ok(), "the start is not refused by a look: {mark:?}");
+    letting_go.await.unwrap();
+    drop(mark);
+
+    // A mark that is really held - another service - is waited for only so long: every
+    // attempt is made, then the refusal stands.
+    let other_service = acquire_serving(&db).expect("another service");
+    let started = Instant::now();
+    let refused = tokio::time::timeout(
+        Duration::from_secs(10),
+        acquire_serving_patiently(&db, 5, Duration::from_millis(40)),
+    )
+    .await
+    .expect("it gives up");
+    assert!(refused.is_err());
+    assert!(
+        started.elapsed() >= Duration::from_millis(4 * 40),
+        "four pauses between five attempts: {:?}",
+        started.elapsed()
+    );
+    assert!(started.elapsed() < Duration::from_secs(5));
+    drop(other_service);
+
+    // One attempt means no waiting at all.
+    let held = acquire_serving(&db).expect("held");
+    let started = Instant::now();
+    assert!(acquire_serving_patiently(&db, 1, Duration::from_secs(30))
+        .await
+        .is_err());
+    assert!(started.elapsed() < Duration::from_secs(5));
+    drop(held);
+}
+
 #[test]
 fn whoever_takes_the_database_next_waits_for_a_settings_command_still_running() {
     let dir = tempfile::tempdir().unwrap();
