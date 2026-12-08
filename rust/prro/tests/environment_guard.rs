@@ -365,6 +365,23 @@ async fn registers_of_one_kind_open_one_channel() {
 }
 
 #[tokio::test]
+async fn test_registers_on_a_local_address_stay_on_it_without_being_told() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let dead = closed_loopback_port().await;
+    let address = format!("http://{dead}");
+
+    // No address for test registers is configured: the main one is a test address, so
+    // they use it - one channel, and not one to the demo server.
+    let result = start(dir.path(), &address, &[("4000000001", FiscalMode::Test)]).await;
+
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(
+        unreachable_endpoints(&dir.path().join("main.db")).await,
+        vec![address]
+    );
+}
+
+#[tokio::test]
 async fn the_gateway_does_not_start_when_the_address_for_test_registers_is_not_a_test_one() {
     let dir = tempfile::tempdir().expect("tempdir");
 
@@ -445,6 +462,14 @@ fn registers_that_share_the_main_address_need_no_route_of_their_own() {
     // Test registers on a test address: a test-only gateway, as before.
     let tests = route(registers(&[("4000000001", FiscalMode::Test)]), DEMO, None).unwrap();
     assert_eq!(tests.test_route, None);
+    // … whichever test address it is: a local one is NOT swapped for the demo server.
+    let local = route(
+        registers(&[("4000000001", FiscalMode::Test)]),
+        "http://127.0.0.1:50051",
+        None,
+    )
+    .unwrap();
+    assert_eq!(local.test_route, None);
     // No registers at all.
     assert_eq!(route(registers(&[]), OTHER, None).unwrap().test_route, None);
 }
