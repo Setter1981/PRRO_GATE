@@ -34,7 +34,7 @@ use prro::runtime::bindings::{
 use prro::runtime::coding::Coding;
 use prro::runtime::ingress::seam::UnimplementedWritePath;
 use prro::runtime::ingress::server::{
-    front, router, unprovisioned_router, IngressState, FN_NOT_PROVISIONED,
+    front, router, unprovisioned_router, IngressState, FN_NOT_PROVISIONED, MAX_BODY_BYTES,
 };
 use prro::services::write_path::stage_sign::SigningContext;
 use prro::transports::dps::channel::DpsChannel;
@@ -189,6 +189,16 @@ async fn call(router: &Router, req: Request<Body>) -> (StatusCode, Value) {
     (status, serde_json::from_slice(&bytes).unwrap())
 }
 
+/// One request through (a clone of) `router`; the body as raw bytes (not necessarily JSON).
+async fn call_raw(router: &Router, req: Request<Body>) -> (StatusCode, axum::body::Bytes) {
+    let res = router.clone().oneshot(req).await.unwrap();
+    let status = res.status();
+    let bytes = axum::body::to_bytes(res.into_body(), 64 * 1024)
+        .await
+        .unwrap();
+    (status, bytes)
+}
+
 /// An error envelope without its per-response `request_id` (asserted present first).
 fn without_request_id(mut body: Value) -> Value {
     let id = body
@@ -338,4 +348,47 @@ async fn without_a_registry_the_status_reports_the_date_it_was_given() {
     let (status, body) = call(&front_router, request("GET", &status_uri(), "")).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["key_valid_to"], rfc3339(given));
+}
+
+/// The body limit is a layer of the inner router; the front wraps it in an outer router.
+/// The limit still applies through an active front, with the router's own refusal.
+#[tokio::test]
+async fn an_oversized_body_is_refused_through_an_active_front_exactly_as_by_the_router() {
+    let app = boot_app().await;
+    seed_register(&app).await;
+    let s = state(&app, None, None);
+    let (activator, front_router) = front(FN.to_string());
+    activator.activate(s.clone());
+    let plain = router(s);
+
+    let big = "x".repeat(MAX_BODY_BYTES + 1);
+    let (status, via_front) =
+        call_raw(&front_router, request("POST", "/v1/ingress/webcheck", &big)).await;
+    let (want_status, via_router) =
+        call_raw(&plain, request("POST", "/v1/ingress/webcheck", &big)).await;
+    assert!(
+        !status.is_success(),
+        "an oversized body is refused: {status}"
+    );
+    assert_eq!(status, want_status, "the same refusal as the router");
+    assert_eq!(via_front, via_router, "the same body as the router");
+}
+
+/// A POST through an active front reaches the ingress handler (not only the status route):
+/// an unknown source gets the handler's own answer, as through the plain router.
+#[tokio::test]
+async fn an_ingress_post_through_an_active_front_reaches_the_ingress_handler() {
+    let app = boot_app().await;
+    seed_register(&app).await;
+    let s = state(&app, None, None);
+    let (activator, front_router) = front(FN.to_string());
+    activator.activate(s.clone());
+    let plain = router(s);
+
+    let uri = "/v1/ingress/no-such-source";
+    let (status, via_front) = call(&front_router, request("POST", uri, "{}")).await;
+    let (want_status, via_router) = call(&plain, request("POST", uri, "{}")).await;
+    assert_eq!(status, want_status, "{via_front}");
+    assert_eq!(via_front["error_code"], via_router["error_code"]);
+    assert_eq!(via_front["error_code"], "UNKNOWN_SOURCE", "{via_front}");
 }
