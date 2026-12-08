@@ -60,3 +60,23 @@ jobs:
       - name: The kit installs the gateway as a service
         shell: powershell
         run: ./scripts/windows/kit-service-smoke.ps1 -Exe rust/target/debug/prro.exe
+
+  # DIAGNOSTIC - not for merge. The nightly cross-target workflow is disabled for inactivity and
+  # stopped at its FIRST failure on Windows (nextest's default), so nobody knows which tests
+  # fail there. This runs the whole suite to the end once.
+  full-suite-diagnostic:
+    name: DIAGNOSTIC full suite on windows
+    runs-on: windows-latest
+    timeout-minutes: 170
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable
+      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+        with:
+          workspaces: rust
+      - uses: taiki-e/install-action@b265f9a422509a38f0c716115e5f17af22dfc631 # nextest
+      - name: Full suite, to the end
+        working-directory: rust
+        run: cargo nextest run -p prro --features test-support --locked --no-fail-fast
