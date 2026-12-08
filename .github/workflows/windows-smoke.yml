@@ -17,11 +17,13 @@ on:
     paths:
       - "rust/**"
       - "scripts/windows/**"
+      - "windows/setup/**"
       - ".github/workflows/windows-smoke.yml"
   pull_request:
     paths:
       - "rust/**"
       - "scripts/windows/**"
+      - "windows/setup/**"
       - ".github/workflows/windows-smoke.yml"
 
 permissions:
@@ -53,3 +55,8 @@ jobs:
       - name: First-run smoke
         shell: pwsh
         run: ./scripts/windows/gateway-smoke.ps1 -Exe rust/target/debug/prro.exe -ExampleConfig rust/prro/etc/prro.example.toml
+      # The rehearsal kit's own scripts (windows/setup/rehearsal.ps1) putting the gateway under
+      # the service manager - in Windows PowerShell 5.1, which is what a register PC has.
+      - name: The kit installs the gateway as a service
+        shell: powershell
+        run: ./scripts/windows/kit-service-smoke.ps1 -Exe rust/target/debug/prro.exe

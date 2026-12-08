@@ -19,6 +19,7 @@ GATEWAY_EXE=… MIRROR_EXE=/path/to/prro-webcheck-mirror.exe windows/setup/build
 | `gateway-setup.cmd` | `rehearsal.ps1 -Action GatewaySetup`: asks the numbers, writes `prro.toml` (demo DPS, the listener) and `rehearsal.settings.json`, then `prro.exe migrate`, `admin add-fn --fiscal-mode test`, `admin add-operator` (the gateway prompts for the key password). Refuses to run over an existing setup. |
 | `gateway-start.cmd`, `mirror-start.cmd` | the gateway (`serve`, output to `gateway\serve.log`) and the mirror (`run --follow --include-refused`) — one console window each, Ctrl+C to stop |
 | `autostart-on.cmd`, `autostart-off.cmd` | a `.cmd` in the user's Startup folder that starts both at sign-in; no service, no scheduled task, no Administrator rights |
+| `gateway-service-on.cmd`, `gateway-service-off.cmd` | the gateway as a Windows service (`prro.exe service install … --name PrroRehearsalGateway`, then `Start-Service`; `service uninstall`). Ask for Administrator rights themselves. With the service installed `gateway-start.cmd` refuses, the autostart entry starts the mirror only, and the status names the service. See `docs/operations/WINDOWS_SERVICE.md`. |
 | `journal.cmd`, `rehearsal-status.cmd` | counts of the comparison journal; what is set up and running |
 | `README.txt` | the operator's instructions (Russian) |
 
@@ -38,6 +39,13 @@ database). It is MOVED instead: stop that instance for good, copy its two databa
 by hand (the shapes `gateway-setup.cmd` writes), and run `prro.exe admin
 set-operator-key-path` with the key's Windows path (FIRST_RUN_RUNBOOK.md, 2c). Not scripted in
 the kit and not driven on Windows.
+
+The service scripts are run on a Windows runner with Administrator rights in CI
+(`scripts/windows/kit-service-smoke.ps1`, Windows PowerShell 5.1, files re-encoded as
+`build.sh` does): setup → service on → the gateway answers → `gateway-start` refused → status
+→ service off → the data still there. **Not verified:** the two `.cmd` wrappers with a real UAC
+prompt on a register PC. An elevated window does not inherit a `PRRO_RIG_DATA` set in a
+console; the default data folder needs nothing.
 
 Verified on Windows 11 (2026-12-06): `setup.ps1 -DryRun` in a 64-bit and a 32-bit PowerShell
 (install folder resolves to the real `Program Files` in both), the refusal of a real run

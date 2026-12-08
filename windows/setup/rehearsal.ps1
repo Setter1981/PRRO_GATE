@@ -11,6 +11,10 @@
     GatewayAddRegister  добавляет шлюзу ещё одну ТЕСТОВУЮ кассу (свой порт, свой кассир) и
                    записывает её в соответствия. Шлюз при этом должен быть остановлен.
     GatewayStart   запускает шлюз в этом окне; остановить — Ctrl+C.
+    GatewayServiceOn   ставит шлюз СЛУЖБОЙ Windows: он работает без входа пользователя и без
+                   окна, запускается вместе с Windows, останавливается корректно. Нужны права
+                   администратора (gateway-service-on.cmd просит их сам).
+    GatewayServiceOff  снимает службу; базы, настройки и журналы остаются.
     MirrorStart    запускает зеркало в этом окне: читает запись прослойки и отправляет
                    вызовы шлюзу, ведёт журнал сравнения; остановить — Ctrl+C.
                    Какая касса, кассир и форма оплаты чему соответствуют — задаётся в окне
@@ -30,7 +34,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)]
-    [ValidateSet('GatewaySetup', 'GatewayAddRegister', 'GatewayStart', 'MirrorStart', 'AutostartOn', 'AutostartOff', 'Journal', 'Status')]
+    [ValidateSet('GatewaySetup', 'GatewayAddRegister', 'GatewayStart', 'GatewayServiceOn', 'GatewayServiceOff', 'MirrorStart', 'AutostartOn', 'AutostartOff', 'Journal', 'Status')]
     [string]$Action,
 
     # GatewaySetup без вопросов (для проверки комплекта): все номера параметрами.
@@ -61,12 +65,16 @@ $Spool = if ($env:PRRO_WEBCHECK_TEE_SPOOL) { $env:PRRO_WEBCHECK_TEE_SPOOL } else
 $GatewayExe = if ($env:PRRO_RIG_GATEWAY_EXE) { $env:PRRO_RIG_GATEWAY_EXE } else { Join-Path $Kit 'prro.exe' }
 $MirrorExe = Join-Path $Kit 'prro-webcheck-mirror.exe'
 $StartupEntry = Join-Path ([Environment]::GetFolderPath('Startup')) 'PrroRehearsal.cmd'
+# Имя службы Windows для шлюза репетиции. PRRO_RIG_SERVICE_NAME — только для проверки комплекта.
+$ServiceName = if ($env:PRRO_RIG_SERVICE_NAME) { $env:PRRO_RIG_SERVICE_NAME } else { 'PrroRehearsalGateway' }
 
 . (Join-Path $Kit 'rig-mapping.ps1')
 $Utf8 = New-Object System.Text.UTF8Encoding($false)
 
 # Демо-сервер ДПС. Комплект репетиции работает только с ним и только с тестовой кассой.
-$DemoDps = 'https://cabinet.tax.gov.ua:9443'
+# PRRO_RIG_DPS_ENDPOINT — только для проверки самого комплекта (закрытый локальный порт
+# вместо сервера ДПС); шлюз примет для тестовой кассы лишь демо-сервер или локальный адрес.
+$DemoDps = if ($env:PRRO_RIG_DPS_ENDPOINT) { $env:PRRO_RIG_DPS_ENDPOINT } else { 'https://cabinet.tax.gov.ua:9443' }
 
 function Step([string]$text) { Write-Host ''; Write-Host "== $text" -ForegroundColor Cyan }
 function Fail([string]$text) { Write-Host ''; Write-Host "ОШИБКА: $text" -ForegroundColor Red; exit 1 }
@@ -94,6 +102,26 @@ function Invoke-Gateway([string[]]$arguments) {
         return $LASTEXITCODE
     }
     finally { Pop-Location }
+}
+
+# Служба Windows шлюза репетиции, если она установлена.
+function Get-GatewayService { return Get-Service -Name $ServiceName -ErrorAction SilentlyContinue }
+
+function Test-Administrator {
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    return ([Security.Principal.WindowsPrincipal]$identity).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+}
+
+# Файл автозапуска при входе в Windows. Шлюз, установленный службой, запускается сам —
+# тогда при входе стартует только зеркало.
+function Write-StartupEntry {
+    $lines = @('@echo off', 'rem Rehearsal autostart. Remove with autostart-off.cmd.')
+    if (-not (Get-GatewayService)) {
+        $lines += "start `"PRRO gateway`" /min `"$(Join-Path $Kit 'gateway-start.cmd')`""
+        $lines += 'timeout /t 15 /nobreak >nul'
+    }
+    $lines += "start `"PRRO mirror`" /min `"$(Join-Path $Kit 'mirror-start.cmd')`""
+    [System.IO.File]::WriteAllText($StartupEntry, ($lines -join "`r`n") + "`r`n", [System.Text.Encoding]::Default)
 }
 
 # Причина «касса требует внимания» по-русски (коды — из ответа шлюза на запрос состояния).
@@ -228,6 +256,9 @@ auto_enter_on_unreachable = true
         foreach ($r in @($mapping.registers)) {
             $probe = [pscustomobject]@{ port = $r.port; fn_gateway = $r.gateway }
             if (Get-GatewayStatus $probe) {
+                if (Get-GatewayService) {
+                    Fail "Шлюз работает службой Windows ($ServiceName). Остановите службу (от администратора: net stop $ServiceName), запустите это ещё раз, затем net start $ServiceName."
+                }
                 Fail "Шлюз работает (порт $($r.port)). Остановите его - Ctrl+C в его окне - и запустите это ещё раз."
             }
         }
@@ -310,6 +341,9 @@ auto_enter_on_unreachable = true
 
     'GatewayStart' {
         $settings = Read-Settings
+        if (Get-GatewayService) {
+            Fail "Шлюз установлен службой Windows ($ServiceName) и запускается сам. Состояние - rehearsal-status.cmd; снять службу - gateway-service-off.cmd."
+        }
         if (Get-GatewayStatus $settings) { Fail "Шлюз уже работает на порту $($settings.port)." }
         $log = Join-Path $GatewayDir 'serve.log'
         Write-Host "Шлюз работает (касса $($settings.fn_gateway), порт $($settings.port)). Журнал: $log"
@@ -322,6 +356,48 @@ auto_enter_on_unreachable = true
             Get-Content -LiteralPath $log -Tail 5 -ErrorAction SilentlyContinue
         }
         finally { Pop-Location }
+    }
+
+    'GatewayServiceOn' {
+        $settings = Read-Settings
+        if (-not (Test-Path -LiteralPath $GatewayExe)) { Fail "Нет $GatewayExe — комплект неполный." }
+        if (-not (Test-Administrator)) { Fail 'Нужны права администратора: запустите gateway-service-on.cmd (он попросит их сам).' }
+        if (Get-GatewayService) { Fail "Служба $ServiceName уже установлена. Состояние - rehearsal-status.cmd." }
+        if (Get-GatewayStatus $settings) { Fail 'Шлюз сейчас работает в окне. Остановите его (Ctrl+C в окне шлюза) и запустите это ещё раз.' }
+        $logs = Join-Path $GatewayDir 'logs'
+
+        Step 'Служба Windows'
+        $code = Invoke-Gateway @('service', 'install', '--config', $ConfigFile, '--name', $ServiceName)
+        if ($code -ne 0) { Fail "Не удалось установить службу (код $code)." }
+
+        Step 'Запуск'
+        try { Start-Service -Name $ServiceName }
+        catch { Fail "Служба установлена, но не запустилась: $($_.Exception.Message) Журнал шлюза: $logs" }
+        $status = $null
+        for ($i = 0; $i -lt 120 -and -not $status; $i++) {
+            Start-Sleep -Milliseconds 500
+            $status = Get-GatewayStatus $settings
+        }
+        if (-not $status) { Fail "Служба запущена, но шлюз не отвечает на порту $($settings.port). Журнал шлюза: $logs" }
+        if (Test-Path -LiteralPath $StartupEntry) { Write-StartupEntry }
+
+        Step 'Готово'
+        Write-Host "Шлюз работает службой Windows ($ServiceName): без окна, запускается вместе с Windows,"
+        Write-Host 'останавливается корректно - и по команде, и при выключении компьютера.'
+        Write-Host "Журнал шлюза (по файлу на день): $logs"
+        Write-Host 'gateway-start.cmd больше не нужен. Зеркало по-прежнему - mirror-start.cmd.'
+        Write-Host 'Снять службу: gateway-service-off.cmd.'
+    }
+
+    'GatewayServiceOff' {
+        if (-not (Test-Administrator)) { Fail 'Нужны права администратора: запустите gateway-service-off.cmd (он попросит их сам).' }
+        if (-not (Get-GatewayService)) { Write-Host 'Служба шлюза и не была установлена.'; break }
+        Step 'Остановка и снятие службы'
+        $code = Invoke-Gateway @('service', 'uninstall', '--name', $ServiceName)
+        if ($code -ne 0) { Fail "Не удалось снять службу (код $code). Она оставлена как есть; ничего не удалено." }
+        if (Test-Path -LiteralPath $StartupEntry) { Write-StartupEntry }
+        Write-Host 'Служба снята. Базы, настройки и журналы на месте.'
+        Write-Host 'Запускать шлюз теперь снова gateway-start.cmd.'
     }
 
     'MirrorStart' {
@@ -348,16 +424,14 @@ auto_enter_on_unreachable = true
 
     'AutostartOn' {
         Read-Settings | Out-Null
-        $lines = @(
-            '@echo off',
-            'rem Rehearsal autostart: gateway, then mirror. Remove with autostart-off.cmd.',
-            "start `"PRRO gateway`" /min `"$(Join-Path $Kit 'gateway-start.cmd')`"",
-            'timeout /t 15 /nobreak >nul',
-            "start `"PRRO mirror`" /min `"$(Join-Path $Kit 'mirror-start.cmd')`""
-        )
-        [System.IO.File]::WriteAllText($StartupEntry, ($lines -join "`r`n") + "`r`n", [System.Text.Encoding]::Default)
+        Write-StartupEntry
         Write-Host "Автозапуск включён: $StartupEntry"
-        Write-Host 'Шлюз и зеркало будут запускаться при входе этого пользователя в Windows.'
+        if (Get-GatewayService) {
+            Write-Host 'Зеркало будет запускаться при входе этого пользователя в Windows (шлюз работает службой и запускается сам).'
+        }
+        else {
+            Write-Host 'Шлюз и зеркало будут запускаться при входе этого пользователя в Windows.'
+        }
     }
 
     'AutostartOff' {
@@ -392,10 +466,18 @@ auto_enter_on_unreachable = true
         Write-Host "Папка данных: $Data"
         if (-not (Test-Path -LiteralPath $SettingsFile)) { Write-Host 'Репетиция не настроена (gateway-setup.cmd).'; break }
         $settings = Read-Settings
+        $service = Get-GatewayService
+        if ($service) {
+            Write-Host "Шлюз установлен службой Windows ($ServiceName): $(if ($service.Status -eq 'Running') { 'работает' } else { "НЕ работает ($($service.Status))" }). Журнал: $(Join-Path $GatewayDir 'logs')"
+        }
+        else { Write-Host 'Шлюз службой Windows не установлен (запуск - gateway-start.cmd; установить службой - gateway-service-on.cmd).' }
         foreach ($r in @((Get-RigMapping $settings).registers)) {
             Write-Host "Касса WebCheck $($r.webcheck) -> касса шлюза $($r.gateway) (тестовая), порт $($r.port)"
             $status = Get-GatewayStatus ([pscustomobject]@{ port = $r.port; fn_gateway = $r.gateway })
-            if (-not $status) { Write-Host '  Шлюз: не отвечает (gateway-start.cmd).'; continue }
+            if (-not $status) {
+                Write-Host ("  Шлюз: не отвечает " + $(if ($service) { '(служба; смотрите журнал шлюза).' } else { '(gateway-start.cmd).' }))
+                continue
+            }
             Write-Host "  Шлюз: работает. Режим $($status.node_mode), смена $($status.shift_state), следующий номер документа $($status.next_local_number)."
             # Счётчики и причины «требует внимания» есть у шлюза начиная со сборки 2026-12-08.
             if ($status.PSObject.Properties.Name -contains 'attention') {
