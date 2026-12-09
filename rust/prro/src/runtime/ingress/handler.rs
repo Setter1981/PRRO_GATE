@@ -157,6 +157,22 @@ pub fn http_status_for_error_code(code: &str) -> u16 {
         // operators / their key did not load); pre-acquire, nothing minted.
         | "CASHIER_NOT_REGISTERED"
         | "CASHIER_KEY_UNAVAILABLE"
+        // A Z on a shift in manual reconciliation after the operator's ruling: not a senior
+        // cashier, or a release precondition failed (`shift_release::ReleaseRefused`);
+        // pre-acquire, nothing minted, operator-fixable.
+        | "SHIFT_RELEASE_NEEDS_SENIOR_CASHIER"
+        | "SHIFT_RELEASE_NOT_IN_MANUAL_RECONCILIATION"
+        | "SHIFT_RELEASE_NODE_MODE"
+        | "SHIFT_RELEASE_DELIVERY_PENDING"
+        | "SHIFT_RELEASE_SHIFT_OPEN_NOT_ACCEPTED"
+        | "SHIFT_RELEASE_CLOSE_DOCUMENT_PRESENT"
+        | "SHIFT_RELEASE_DOCUMENT_NOT_RULED_OUT"
+        | "SHIFT_RELEASE_NO_RULING"
+        | "SHIFT_RELEASE_SEED_NOT_CHAIN_TIP"
+        | "SHIFT_RELEASE_TIP_DIVERGED"
+        | "SHIFT_RELEASE_NO_SUBMITTED_TIP"
+        | "SHIFT_RELEASE_SESSION_REACHED_TAX_SERVICE"
+        | "SHIFT_RELEASE_SESSION_UNDELIVERED"
         // L1 INV-21 — RETURN would drive cash below zero; pre-inbox, row-less.
         | "CASH_INSUFFICIENT"
         // HOLE 2 — in-lease re-check (closes the TOCTOU after concurrent RETURNs).
@@ -191,6 +207,8 @@ pub fn http_status_for_error_code(code: &str) -> u16 {
         // PRECISE node-mode code (GOING_ONLINE is retryable, BLOCKED/STOP_MODE
         // need operator action) — all 503; OFFLINE_REFUSED kept as the generic.
         "OFFLINE_REFUSED"
+        // The shift release could not ask the tax service for its latest check; retry.
+        | "SHIFT_RELEASE_TAX_SERVICE_UNAVAILABLE"
         | "NODE_BLOCKED"
         | "NODE_STOP_MODE"
         | "NODE_CRYPTO_DEGRADED"
