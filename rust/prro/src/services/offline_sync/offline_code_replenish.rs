@@ -46,8 +46,9 @@ use sha2::{Digest, Sha256};
 use crate::app::App;
 use crate::crypto::errors::CryptoError;
 use crate::crypto::provider::SignCmsRequest;
+use crate::db::models::enums::Severity;
 use crate::db::repositories::{
-    chain_seed_transitions, delivery_reservation, node_state, offline_sessions,
+    audit_log, chain_seed_transitions, delivery_reservation, node_state, offline_sessions,
 };
 use crate::db::tx::with_immediate;
 use crate::services::write_path::stage_sign::SigningContext;
@@ -58,6 +59,30 @@ use crate::transports::dps::t112;
 use crate::transports::dps::t112::T112Error;
 
 // ── Public types ────────────────────────────────────────────────────────────
+
+/// Audit event written when the tax service accepted a code request and the codes were stored.
+/// Written on the `node_state` entity of the register, in the SAME transaction that stores the
+/// codes, advances the chain seed and writes the `chain_seed_transitions` witness — so the row
+/// exists exactly when the codes do. Payload carries counts only, never a code.
+pub const EVENT_CODES_RECEIVED: &str = "OFFLINE_CODES_RECEIVED";
+
+/// Who asked for the codes; recorded as `requested_by` in [`EVENT_CODES_RECEIVED`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RequestedBy {
+    /// `prro admin request-offline-codes` (via [`OfflineCodeReplenishService::replenish`]).
+    Operator,
+    /// The running service's automatic request (`auto_replenish`).
+    Service,
+}
+
+impl RequestedBy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RequestedBy::Operator => "operator",
+            RequestedBy::Service => "service",
+        }
+    }
+}
 
 /// Outcome of a successful [`OfflineCodeReplenishService::replenish`] call.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -219,6 +244,7 @@ impl OfflineCodeReplenishService {
             tn,
             di,
             size,
+            RequestedBy::Operator,
         )
         .await
     }
@@ -227,7 +253,8 @@ impl OfflineCodeReplenishService {
     /// them by reference and cannot hand over an `Arc<SigningContext>`: the running
     /// service's automatic replenish (`auto_replenish`) signs with the register's bound
     /// operator key, which lives in the bindings registry. The flow is the same, step for
-    /// step.
+    /// step. `requested_by` only labels the [`EVENT_CODES_RECEIVED`] audit row.
+    #[allow(clippy::too_many_arguments)]
     pub async fn replenish_signed_by(
         app: &App,
         dps: &dyn DpsChannel,
@@ -236,6 +263,7 @@ impl OfflineCodeReplenishService {
         tn: &str,
         di: u32,
         size: u32,
+        requested_by: RequestedBy,
     ) -> Result<ReplenishSummary, ReplenishError> {
         // ── Step 1: acquire per-FN single-writer lease ───────────────────
         // The gate is an in-process `tokio::sync::Mutex` held OUTSIDE every
@@ -533,6 +561,30 @@ impl OfflineCodeReplenishService {
                     next_lnd,
                     &new_seed,
                     chain_seed_transitions::SOURCE_T112,
+                )
+                .await
+                .map_err(anyhow::Error::from)?;
+
+                // The evidence row, in this same envelope: it commits exactly when the codes,
+                // the seed advance and the witness do, and rolls back with them. Counts only —
+                // no code values. A T=112 consumes no local number; `lnd_at_write` is the
+                // witness's ordinal (the lnd the NEXT document takes), for correlation.
+                let payload = serde_json::json!({
+                    "fiscal_number": fn_id,
+                    "codes_received": codes_received,
+                    "inserted": ins.inserted,
+                    "deduped": ins.deduped,
+                    "lnd_at_write": next_lnd,
+                    "requested_by": requested_by.as_str(),
+                });
+                audit_log::append_tx(
+                    tx,
+                    "node_state",
+                    &fn_id,
+                    EVENT_CODES_RECEIVED,
+                    Severity::Info,
+                    None,
+                    Some(&payload.to_string()),
                 )
                 .await
                 .map_err(anyhow::Error::from)?;
