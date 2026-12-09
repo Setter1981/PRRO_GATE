@@ -236,8 +236,7 @@ pub fn render_ruled_out(fiscal_number: &str, released: &Released) -> String {
             r.offline_fiscal_no
                 .map_or_else(|| "-".to_string(), |n| n.to_string()),
             r.business_ts.as_deref().unwrap_or("-"),
-            r.total_sum_kop
-                .map_or_else(|| "-".to_string(), |k| format_kop(k)),
+            r.total_sum_kop.map_or_else(|| "-".to_string(), format_kop),
         ));
         for line in &r.items {
             out.push_str(&format!(
@@ -256,6 +255,21 @@ pub fn render_ruled_out(fiscal_number: &str, released: &Released) -> String {
 fn format_kop(kop: i64) -> String {
     format!("{}.{:02}", kop / 100, (kop % 100).abs())
 }
+
+/// `node_state` columns the preconditions read: mode, shift state, current shift id, chain seed.
+type NodeRow = (String, String, Option<Vec<u8>>, Option<Vec<u8>>);
+
+/// A shift document as the receipt listing reads it: lnd, type, state, offline number,
+/// business time, total, payload.
+type ReceiptRow = (
+    i64,
+    String,
+    String,
+    Option<i64>,
+    Option<String>,
+    Option<i64>,
+    String,
+);
 
 /// What the read-only preconditions established.
 struct Facts {
@@ -280,7 +294,7 @@ async fn check(
     fiscal_number: &str,
 ) -> sqlx::Result<Result<Facts, ReleaseRefused>> {
     // P1 — node_state and the current shift row both in manual reconciliation.
-    let node: Option<(String, String, Option<Vec<u8>>, Option<Vec<u8>>)> = sqlx::query_as(
+    let node: Option<NodeRow> = sqlx::query_as(
         "SELECT mode, shift_state, current_shift_id, last_known_unsigned_xml_sha256 \
          FROM node_state WHERE fiscal_number = ?",
     )
@@ -469,7 +483,7 @@ async fn ruled_out_receipts(
     shift_id: ShiftId,
 ) -> sqlx::Result<Vec<RuledOutReceipt>> {
     // ordering-justified: `lnd` is unique per register — a total order.
-    let rows: Vec<(i64, String, String, Option<i64>, Option<String>, Option<i64>, String)> =
+    let rows: Vec<ReceiptRow> =
         sqlx::query_as(
             "SELECT lnd, doc_type, state, offline_fiscal_no, business_ts, total_sum_kop, \
                     payload_json \
@@ -611,7 +625,7 @@ pub async fn release_after_ruling(
     let id_owned = dps_last_chk_id.clone();
     let outcome = with_immediate(pool, move |tx| {
         Box::pin(async move {
-            let facts = match check(&mut **tx, &fn_owned).await? {
+            let facts = match check(tx, &fn_owned).await? {
                 Ok(f) => f,
                 Err(refusal) => {
                     audit_log::append_tx(
@@ -627,7 +641,7 @@ pub async fn release_after_ruling(
                     return Ok(Err(refusal));
                 }
             };
-            let ruled_out = ruled_out_receipts(&mut **tx, &fn_owned, facts.shift_id).await?;
+            let ruled_out = ruled_out_receipts(tx, &fn_owned, facts.shift_id).await?;
             let shift_id_hex = hex_lower(facts.shift_id.as_bytes());
 
             // The shift: operator-only seam #3 + the projection mirror.
