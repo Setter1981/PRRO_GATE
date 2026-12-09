@@ -136,8 +136,13 @@ pub struct LocalKeyIds {
     /// Certificate serial number, hex (`BasicCertFields::serial_hex`).
     pub cert_serial_hex: String,
     /// Subject key identifier, hex — the id the official DPS client shows users
-    /// ("ідентифікатор ключа").
+    /// ("ідентифікатор ключа"): the certificate's own SKI extension when it is this key's
+    /// (`prro_crypto::cms::envelope::cert_key_identifier`), else the GOST value.
     pub ski_hex: String,
+    /// The key's other computed identifiers (GOST 34.311 and Kupyna-256 over the same
+    /// public key, minus `ski_hex`), hex — also matched: a DSTU 7564 certificate is listed
+    /// by its Kupyna identifier, an older one by the GOST one.
+    pub other_ski_hex: Vec<String>,
 }
 
 /// Which local identifier matched a DPS operator entry.
@@ -187,7 +192,13 @@ pub fn classify_key_role(operators: &[DpsOperator], key: &LocalKeyIds) -> KeyRol
             MatchedBy::CertSerial,
         ),
         (normalize_key_id(&key.ski_hex), MatchedBy::SubjectKeyId),
-    ];
+    ]
+    .into_iter()
+    .chain(
+        key.other_ski_hex
+            .iter()
+            .map(|ski| (normalize_key_id(ski), MatchedBy::SubjectKeyId)),
+    );
     for (wanted, matched_by) in candidates {
         if wanted.is_empty() {
             continue;
@@ -209,15 +220,24 @@ pub fn classify_key_role(operators: &[DpsOperator], key: &LocalKeyIds) -> KeyRol
 /// Compute the local key's identifiers from its signing certificate.
 pub fn local_key_ids(cert_der: &[u8]) -> anyhow::Result<LocalKeyIds> {
     use prro_crypto::cms::envelope::{
-        compute_ski, extract_cert_pubkey_bytes, parse_cert_basic_fields,
+        cert_key_identifier, compute_ski, compute_ski_kupyna, extract_cert_pubkey_bytes,
+        parse_cert_basic_fields,
     };
     let basic = parse_cert_basic_fields(cert_der)
         .map_err(|e| anyhow::anyhow!("cert parse failed: {e:?}"))?;
     let pubkey = extract_cert_pubkey_bytes(cert_der)
         .map_err(|e| anyhow::anyhow!("cert public key extraction failed: {e:?}"))?;
+    let primary = cert_key_identifier(cert_der)
+        .map_err(|e| anyhow::anyhow!("cert key identifier failed: {e:?}"))?;
+    let other_ski_hex = [compute_ski(&pubkey), compute_ski_kupyna(&pubkey)]
+        .into_iter()
+        .filter(|ski| *ski != primary)
+        .map(|ski| hex_lower(&ski).to_ascii_uppercase())
+        .collect();
     Ok(LocalKeyIds {
         cert_serial_hex: basic.serial_hex,
-        ski_hex: hex_lower(&compute_ski(&pubkey)).to_ascii_uppercase(),
+        ski_hex: hex_lower(&primary).to_ascii_uppercase(),
+        other_ski_hex,
     })
 }
 

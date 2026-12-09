@@ -37,6 +37,7 @@ fn key(serial: &str, ski: &str) -> LocalKeyIds {
     LocalKeyIds {
         cert_serial_hex: serial.to_string(),
         ski_hex: ski.to_string(),
+        other_ski_hex: Vec::new(),
     }
 }
 

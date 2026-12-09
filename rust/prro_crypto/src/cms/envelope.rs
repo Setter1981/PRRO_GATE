@@ -739,6 +739,68 @@ pub fn parse_cert_basic_fields(cert_der: &[u8]) -> Result<BasicCertFields, Envel
     })
 }
 
+/// The certificate's own SubjectKeyIdentifier extension (2.5.29.14): the `keyIdentifier`
+/// bytes. `None` when the certificate has no such extension or it cannot be read.
+pub fn extract_cert_ski_extension(cert_der: &[u8]) -> Option<Vec<u8>> {
+    const OID_SKI: &[u8] = &[0x55, 0x1D, 0x0E];
+    let (_, tbs_start) = a1::read_tlv(cert_der, 0).ok()?;
+    let (tbs_end, tbs_inner) = a1::read_tlv(cert_der, tbs_start).ok()?;
+    let mut pos = tbs_inner;
+    while pos < tbs_end {
+        let tag = a1::peek_tag(cert_der, pos).ok()?;
+        let (end, inner) = a1::read_tlv(cert_der, pos).ok()?;
+        if tag == 0xA3 {
+            // extensions [3] EXPLICIT SEQUENCE OF Extension
+            let (exts_end, mut ext) = a1::read_tlv(cert_der, inner).ok()?;
+            while ext < exts_end {
+                let (ext_end, ext_inner) = a1::read_tlv(cert_der, ext).ok()?;
+                if a1::peek_tag(cert_der, ext_inner).ok()? == 0x06 {
+                    let (oid_end, oid_inner) = a1::read_tlv(cert_der, ext_inner).ok()?;
+                    if &cert_der[oid_inner..oid_end] == OID_SKI {
+                        let mut p = oid_end;
+                        if a1::peek_tag(cert_der, p).ok()? == 0x01 {
+                            p = a1::read_tlv(cert_der, p).ok()?.0; // critical
+                        }
+                        // extnValue OCTET STRING { KeyIdentifier OCTET STRING }
+                        if a1::peek_tag(cert_der, p).ok()? != 0x04 {
+                            return None;
+                        }
+                        let (val_end, val_inner) = a1::read_tlv(cert_der, p).ok()?;
+                        if a1::peek_tag(cert_der, val_inner).ok()? != 0x04 {
+                            return None;
+                        }
+                        let (kid_end, kid_inner) = a1::read_tlv(cert_der, val_inner).ok()?;
+                        if kid_end > val_end || val_end > ext_end {
+                            return None;
+                        }
+                        return Some(cert_der[kid_inner..kid_end].to_vec());
+                    }
+                }
+                ext = ext_end;
+            }
+            return None;
+        }
+        pos = end;
+    }
+    None
+}
+
+/// The identifier a certificate's key is known by — at its CA (CMP lookup) and at the tax
+/// service (the operator list's `serial`). That is the certificate's SubjectKeyIdentifier
+/// extension when it is one of the two values derived from the certificate's own public key
+/// (GOST 34.311, [`compute_ski`]; Kupyna-256, [`compute_ski_kupyna`]) — a DSTU 7564 CA
+/// writes the Kupyna one. Without the extension, or with one that names some other key,
+/// it is the GOST value, as before.
+pub fn cert_key_identifier(cert_der: &[u8]) -> Result<[u8; 32], EnvelopeError> {
+    let pubkey = extract_cert_pubkey_bytes(cert_der)?;
+    let gost = compute_ski(&pubkey);
+    let kupyna = compute_ski_kupyna(&pubkey);
+    Ok(match extract_cert_ski_extension(cert_der) {
+        Some(ext) if ext == kupyna => kupyna,
+        _ => gost,
+    })
+}
+
 /// Uppercase hex of a DER INTEGER's magnitude: the single leading `00` that DER adds in
 /// front of a byte with the high bit set is dropped; nothing else is. A zero serial is `00`.
 fn serial_magnitude_hex(content: &[u8]) -> String {
@@ -991,6 +1053,63 @@ mod basic_fields_tests {
         env!("CARGO_MANIFEST_DIR"),
         "/tests/fixtures/SELF_SIGNED_ENC_6929.cer"
     ));
+
+    /// `CERT_DER` with its SubjectKeyIdentifier value replaced by `ski` (same length), or
+    /// with the extension's OID changed so it is no longer an SKI extension.
+    fn with_ski(ski: Option<&[u8; 32]>) -> Vec<u8> {
+        let ext = extract_cert_ski_extension(CERT_DER).unwrap();
+        let mut cert = CERT_DER.to_vec();
+        match ski {
+            Some(v) => {
+                let at = cert.windows(32).position(|w| w == ext.as_slice()).unwrap();
+                cert[at..at + 32].copy_from_slice(v);
+            }
+            None => {
+                let at = cert
+                    .windows(5)
+                    .position(|w| w == [0x06, 0x03, 0x55, 0x1D, 0x0E])
+                    .unwrap();
+                cert[at + 4] = 0x7F; // 2.5.29.127: not an SKI
+            }
+        }
+        cert
+    }
+
+    /// The extension is read as `openssl x509 -ext subjectKeyIdentifier` prints it, and
+    /// for this (GOST-era) certificate it is the GOST identifier of its key.
+    #[test]
+    fn the_ski_extension_is_read_and_is_the_gost_identifier_here() {
+        let ext = extract_cert_ski_extension(CERT_DER).expect("the fixture has an SKI");
+        let hex: String = ext.iter().map(|b| format!("{b:02X}")).collect();
+        assert_eq!(
+            hex,
+            "D7515418DB444E652D731ADF6020BA8F5860B2595BA77C32422DDB7B7FB9E884"
+        );
+        let pubkey = extract_cert_pubkey_bytes(CERT_DER).unwrap();
+        assert_eq!(ext, compute_ski(&pubkey));
+        assert_eq!(cert_key_identifier(CERT_DER).unwrap(), compute_ski(&pubkey));
+        assert_eq!(extract_cert_ski_extension(&with_ski(None)), None);
+        assert_eq!(extract_cert_ski_extension(b"garbage"), None);
+    }
+
+    /// The key's identifier is the extension when it is the Kupyna-256 value of the key; the
+    /// GOST value when the extension is absent or names another key.
+    #[test]
+    fn the_key_identifier_follows_a_kupyna_extension_and_falls_back_to_gost() {
+        let pubkey = extract_cert_pubkey_bytes(CERT_DER).unwrap();
+        let gost = compute_ski(&pubkey);
+        let kupyna = compute_ski_kupyna(&pubkey);
+        assert_ne!(gost, kupyna);
+        assert_eq!(
+            cert_key_identifier(&with_ski(Some(&kupyna))).unwrap(),
+            kupyna
+        );
+        assert_eq!(cert_key_identifier(&with_ski(None)).unwrap(), gost);
+        assert_eq!(
+            cert_key_identifier(&with_ski(Some(&[0x5A; 32]))).unwrap(),
+            gost
+        );
+    }
 
     /// The DER sign-padding byte is dropped, and only it.
     #[test]

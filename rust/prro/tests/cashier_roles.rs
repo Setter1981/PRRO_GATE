@@ -851,6 +851,62 @@ async fn an_operator_the_service_does_not_list_is_an_ordinary_cashier() {
     );
 }
 
+/// The fixture with its SubjectKeyIdentifier extension set to the Kupyna-256 identifier of
+/// its own key — the shape of a DSTU 7564 certificate (КНЕДП "Україна", CA 2602) — or,
+/// with `false`, with that extension turned into another one (no SKI extension at all).
+/// Returns the certificate and the key's GOST and Kupyna identifiers (uppercase hex).
+fn cert_with_ski_extension(kupyna: bool) -> (Vec<u8>, String, String) {
+    use prro_crypto::cms::envelope::{
+        compute_ski, compute_ski_kupyna, extract_cert_pubkey_bytes, extract_cert_ski_extension,
+    };
+    let key = extract_cert_pubkey_bytes(FIXTURE_CERT_DER).unwrap();
+    let (gost, kupyna_id) = (compute_ski(&key), compute_ski_kupyna(&key));
+    let ext = extract_cert_ski_extension(FIXTURE_CERT_DER).expect("the fixture has an SKI");
+    let mut cert = FIXTURE_CERT_DER.to_vec();
+    if kupyna {
+        let at = cert.windows(32).position(|w| w == ext.as_slice()).unwrap();
+        cert[at..at + 32].copy_from_slice(&kupyna_id);
+    } else {
+        let at = cert
+            .windows(5)
+            .position(|w| w == [0x06, 0x03, 0x55, 0x1D, 0x0E])
+            .unwrap();
+        cert[at + 4] = 0x7F;
+    }
+    let hex = |v: &[u8; 32]| v.iter().map(|b| format!("{b:02X}")).collect::<String>();
+    (cert, hex(&gost), hex(&kupyna_id))
+}
+
+/// A senior cashier whose certificate is a DSTU 7564 one: the service lists it by the
+/// Kupyna identifier (the certificate's SKI extension). It is found by that identifier and
+/// keeps its senior role — and still is when the certificate carries no SKI extension.
+#[tokio::test]
+async fn a_key_listed_by_its_kupyna_identifier_is_found_and_keeps_its_role() {
+    for with_extension in [true, false] {
+        let (_app, pool) = pool_with_register().await;
+        let (cert, gost, kupyna) = cert_with_ski_extension(with_extension);
+        let key = local_key_ids(&cert).unwrap();
+        assert_eq!(&key.ski_hex, if with_extension { &kupyna } else { &gost });
+        let dps = OperatorsDps::answering(Some(vec![
+            listed("00AA11", false),
+            // Written the way the service writes it: lower case.
+            listed(&kupyna.to_lowercase(), true),
+        ]));
+        let operators = vec![("c1".to_string(), cert)];
+
+        let done = refresh_for_register(&pool, &dps, &blob(), FN, &operators, "t")
+            .await
+            .unwrap();
+
+        assert_eq!((done.seniors, done.not_listed), (1, 0), "{with_extension}");
+        assert_eq!(
+            roles_of(&pool).await,
+            vec![("c1".into(), true, "SKI".into())],
+            "{with_extension}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn a_key_found_by_its_certificate_serial_counts_too() {
     let (_app, pool) = pool_with_register().await;

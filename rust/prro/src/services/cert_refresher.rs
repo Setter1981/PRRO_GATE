@@ -544,15 +544,14 @@ fn hex_digit(c: u8) -> Option<u8> {
 /// `operator_certs`.  Wraps `prro_crypto::cms::envelope::
 /// parse_cert_basic_fields` (additive helper PRRO_GATE-aty, landed in
 /// aebc9f0) so the M2 services layer never inlines its own ASN.1
-/// walker.  SKI is computed via `compute_ski` over the cert's
-/// compressed pubkey — the same primitive `extract_cert_pubkey_bytes`
-/// already exposes.
+/// walker.  The SKI is the identifier the CA indexes the certificate by
+/// (`cert_key_identifier`): the certificate's own SKI extension when it is
+/// this key's — Kupyna-256 for a DSTU 7564 certificate — else `compute_ski`
+/// (GOST 34.311) over the cert's compressed pubkey, as before.  A later
+/// refresh asks the CA by this value.
 pub(crate) fn parse_cert_metadata(cert_der: &[u8]) -> Result<ParsedCertMetadata, RefreshError> {
-    use prro_crypto::cms::envelope::{
-        compute_ski, extract_cert_pubkey_bytes, parse_cert_basic_fields,
-    };
-    let pubkey = extract_cert_pubkey_bytes(cert_der).map_err(|_| RefreshError::MalformedCert)?;
-    let ski = compute_ski(&pubkey);
+    use prro_crypto::cms::envelope::{cert_key_identifier, parse_cert_basic_fields};
+    let ski = cert_key_identifier(cert_der).map_err(|_| RefreshError::MalformedCert)?;
     let basic = parse_cert_basic_fields(cert_der).map_err(|_| RefreshError::MalformedCert)?;
     Ok(ParsedCertMetadata {
         ski_hex: ski.iter().map(|b| format!("{b:02x}")).collect(),
@@ -709,6 +708,47 @@ mod stale_read_tests {
         env!("CARGO_MANIFEST_DIR"),
         "/tests/fixtures/SELF_SIGNED_ENC_6929.cer"
     ));
+
+    /// The stored `ski_hex` is the identifier the CA indexes the certificate by: the SKI
+    /// extension when it is the key's Kupyna-256 value (a DSTU 7564 certificate), the GOST
+    /// value when the extension is absent — and for this GOST-era fixture, as before.
+    #[test]
+    fn the_stored_ski_is_the_certificates_own_identifier() {
+        use prro_crypto::cms::envelope::{
+            compute_ski, compute_ski_kupyna, extract_cert_pubkey_bytes, extract_cert_ski_extension,
+        };
+        let hex = |v: &[u8]| v.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        let key = extract_cert_pubkey_bytes(FIXTURE_CERT_DER).unwrap();
+        let (gost, kupyna) = (compute_ski(&key), compute_ski_kupyna(&key));
+        let ext = extract_cert_ski_extension(FIXTURE_CERT_DER).unwrap();
+
+        // Unchanged for the fixture (its extension is the GOST value).
+        assert_eq!(
+            parse_cert_metadata(FIXTURE_CERT_DER).unwrap().ski_hex,
+            hex(&gost)
+        );
+
+        // A DSTU 7564 certificate: the extension carries the Kupyna value.
+        let mut kupyna_cert = FIXTURE_CERT_DER.to_vec();
+        let at = kupyna_cert
+            .windows(32)
+            .position(|w| w == ext.as_slice())
+            .unwrap();
+        kupyna_cert[at..at + 32].copy_from_slice(&kupyna);
+        assert_eq!(
+            parse_cert_metadata(&kupyna_cert).unwrap().ski_hex,
+            hex(&kupyna)
+        );
+
+        // No SKI extension at all (its OID turned into another): the GOST value.
+        let mut no_ext = FIXTURE_CERT_DER.to_vec();
+        let at = no_ext
+            .windows(5)
+            .position(|w| w == [0x06, 0x03, 0x55, 0x1D, 0x0E])
+            .unwrap();
+        no_ext[at + 4] = 0x7F;
+        assert_eq!(parse_cert_metadata(&no_ext).unwrap().ski_hex, hex(&gost));
+    }
 
     async fn fresh_pool_with_fn(fn_id: &str) -> (tempfile::TempDir, sqlx::SqlitePool) {
         let dir = tempfile::tempdir().expect("tempdir");
