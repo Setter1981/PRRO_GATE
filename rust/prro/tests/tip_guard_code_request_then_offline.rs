@@ -441,8 +441,8 @@ async fn request_codes(app: &App, di: u32) -> Vec<u8> {
         CODES,
         prro::services::offline_sync::offline_code_replenish::RequestedBy::Operator,
     )
-        .await
-        .expect("the code request is granted");
+    .await
+    .expect("the code request is granted");
     let request = stub.received_code_request.lock().unwrap().clone();
     request.expect("the tax service received the request")
 }
