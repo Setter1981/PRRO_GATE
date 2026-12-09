@@ -2260,7 +2260,7 @@ pub enum TipGuardOutcome {
     /// yet) — the guard is silently skipped; zero wire.
     SkippedNoAckTail,
     /// `lastChk` matched the ledger's last ACK doc `server_fiscal_no`, or its content
-    /// is our active chain tip (a T=112 code request, see [`tip_consistency`]) — the
+    /// is our delivered chain tip (a T=112 code request, see [`tip_consistency`]) — the
     /// tip is consistent with DPS.  INFO `TIP_GUARD_OK` audit (`matched_by`); node
     /// untouched.
     TipConsistent,
@@ -2574,8 +2574,9 @@ pub async fn run_boot_tip_guard(
 pub enum TipMatchedBy {
     /// Its id is our newest submitted document's `server_fiscal_no`.
     ServerFiscalNo,
-    /// Its id is one we never learned, but its content hashes to our active chain tip —
-    /// a check that is not a fiscal document of ours (a T=112 code request).
+    /// Its id is one we never learned, but its content hashes to our delivered chain tip
+    /// (`fiscal_documents::delivered_chain_tip_unsigned_xml_sha256`) — a check that is not a
+    /// fiscal document of ours (a T=112 code request).
     ChainTipContent,
 }
 
@@ -2607,20 +2608,29 @@ pub enum TipConsistency {
 ///
 /// - `Match` (its id is our newest submitted `server_fiscal_no`) → consistent,
 ///   [`TipMatchedBy::ServerFiscalNo`].
-/// - `Mismatch` → consistent ONLY if `sha256(eContent(data_sign))` equals our active chain
+/// - `Mismatch` → consistent ONLY if `sha256(eContent(data_sign))` equals our DELIVERED chain
 ///   tip, read through the one projection
-///   [`fiscal_documents::active_chain_tip_unsigned_xml_sha256`] (it folds in the T=112
-///   witness and the rewind marker) → [`TipMatchedBy::ChainTipContent`].  A `data_sign`
-///   that is not an attached CMS has no content and is NOT consistent; no chain tip is NOT
-///   consistent.
+///   [`fiscal_documents::delivered_chain_tip_unsigned_xml_sha256`]: the active chain tip
+///   (it folds in the T=112 witness and the rewind marker) when nothing of our chain awaits
+///   delivery, else the element our undelivered offline tail chains from →
+///   [`TipMatchedBy::ChainTipContent`].  A `data_sign` that is not an attached CMS has no
+///   content and is NOT consistent; no chain tip is NOT consistent.
 /// - Any other outcome is not a returned check: `Err` (callers handle those themselves).
 ///
 /// Why the content match is safe: a T=112 code request is a check DPS records as the
 /// register's latest, under an id we never learn, and its content hash is exactly the seed
-/// the request moved our chain to.  The guard exists for "the ledger is behind DPS" (stale
-/// restore) and "someone else fiscalised on our register"; in both, DPS's latest check is a
-/// document our chain does not end with, so its content hash differs from our chain tip and
-/// the verdict stays `Diverged`.
+/// the request moved our chain to.  Offline documents issued after it chain FROM that seed
+/// and stay undelivered until the drain, so until then the request is still the last thing
+/// DPS took — the delivered tip, not the active one.  The guard exists for "the ledger is
+/// behind DPS" (stale restore) and "someone else fiscalised on our register"; in both, DPS's
+/// latest check is not where delivery of our chain stopped, so its content hash differs from
+/// our delivered tip and the verdict stays `Diverged`.
+///
+/// Deliberately NOT "the delivered OR the active tip": a tail document the tax service already
+/// holds while we still count it undelivered, with the node not stopped, is exactly what a
+/// ledger restored from a mid-offline backup looks like — accepting it would let the drain send
+/// that document a second time.  The legitimate lost-answer case holds the document and puts
+/// the node in `STOP_MODE`, where the guard does not run.
 ///
 /// Reads only (pool-bound, no transaction); no network.
 pub async fn tip_consistency(
@@ -2643,7 +2653,8 @@ pub async fn tip_consistency(
                     .ok()
                     .map(|content| Sha256::digest(&content).into());
             let ours =
-                fiscal_documents::active_chain_tip_unsigned_xml_sha256(pool, fiscal_number).await?;
+                fiscal_documents::delivered_chain_tip_unsigned_xml_sha256(pool, fiscal_number)
+                    .await?;
             let is_our_chain_tip = match (&ours, &theirs) {
                 (Some(ours), Some(theirs)) => ours.as_slice() == theirs.as_slice(),
                 _ => false,
