@@ -222,6 +222,29 @@ impl Sessions {
 mod tests {
     use super::*;
 
+    fn cookie_headers(token: &str) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        h.insert(
+            header::COOKIE,
+            HeaderValue::from_str(&format!("{SESSION_COOKIE}={token}")).unwrap(),
+        );
+        h
+    }
+
+    /// Starting a session prunes only sessions idle for MORE than 15 minutes.
+    #[test]
+    fn pruning_keeps_a_session_idle_for_exactly_the_timeout() {
+        let s = Sessions::default();
+        let t0 = Utc::now();
+        let first = s.create(UiRole::Admin, "admin", t0);
+        let at = t0 + Duration::minutes(IDLE_TIMEOUT_MINUTES);
+        s.create(UiRole::Admin, "admin", at);
+        assert!(s.current(&cookie_headers(&first), at).is_some());
+        let later = at + Duration::minutes(IDLE_TIMEOUT_MINUTES) + Duration::seconds(1);
+        s.create(UiRole::Admin, "admin", later);
+        assert!(s.current(&cookie_headers(&first), later).is_none());
+    }
+
     #[test]
     fn tokens_are_256_bit_and_distinct() {
         let a = random_token();

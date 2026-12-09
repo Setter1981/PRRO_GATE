@@ -93,6 +93,12 @@ async fn every_response_carries_the_security_headers() {
     ] {
         let r = send(&ui.router, get(path, c)).await;
         assert_eq!(r.headers[header::X_FRAME_OPTIONS], "DENY", "{path}");
+        assert_eq!(
+            r.headers[header::X_CONTENT_TYPE_OPTIONS],
+            "nosniff",
+            "{path}"
+        );
+        assert_eq!(r.headers[header::REFERRER_POLICY], "same-origin", "{path}");
         assert_eq!(r.headers[header::CACHE_CONTROL], "no-store", "{path}");
         let csp = r.headers[header::CONTENT_SECURITY_POLICY].to_str().unwrap();
         assert!(csp.contains("default-src 'none'"), "{path}: {csp}");
@@ -125,6 +131,13 @@ async fn session_cookie_is_random_httponly_strict() {
     let token = r.cookie_value("prro_admin").unwrap();
     assert_eq!(token.len(), 64, "256-bit token as hex");
     assert!(token.bytes().all(|b| b.is_ascii_hexdigit()));
+    assert!(
+        r.set_cookies()
+            .iter()
+            .any(|c| c.starts_with("prro_login_csrf=;") && c.contains("Max-Age=0")),
+        "sign-in deletes the one-time sign-in token: {:?}",
+        r.set_cookies()
+    );
     let again = login(&ui, "2101").await;
     assert_ne!(
         format!("prro_admin={token}"),
@@ -193,6 +206,13 @@ async fn post_without_csrf_token_or_from_a_foreign_origin_is_403() {
     )
     .await;
     assert_eq!(r.location(), Some("/login"));
+    assert!(
+        r.set_cookies()
+            .iter()
+            .any(|c| c.starts_with("prro_admin=;") && c.contains("Max-Age=0")),
+        "sign-out deletes the cookie: {:?}",
+        r.set_cookies()
+    );
     let r = send(&ui.router, get("/", Some(&cookie))).await;
     assert_eq!(r.location(), Some("/login"), "signed out");
 }
@@ -206,8 +226,8 @@ async fn session_ends_after_fifteen_idle_minutes() {
         send(&ui.router, get("/", Some(&cookie))).await.status,
         StatusCode::OK
     );
-    // Activity restarts the idle clock.
-    ui.clock.advance_secs(14 * 60);
+    // Activity restarts the idle clock; exactly 15 idle minutes is still alive.
+    ui.clock.advance_secs(15 * 60);
     assert_eq!(
         send(&ui.router, get("/", Some(&cookie))).await.status,
         StatusCode::OK
@@ -224,10 +244,16 @@ async fn session_ends_after_fifteen_idle_minutes() {
 #[tokio::test]
 async fn five_wrong_pins_lock_for_five_minutes_and_are_audited() {
     let ui = ui().await;
-    for n in 1..=4 {
+    for (n, left) in [
+        (1, "Залишилось 4 спроби"),
+        (2, "Залишилось 3 спроби"),
+        (3, "Залишилось 2 спроби"),
+        (4, "Залишилась 1 спроба"),
+    ] {
         let r = try_login(&ui, "1111").await;
         assert_eq!(r.status, StatusCode::UNAUTHORIZED, "attempt {n}");
         assert!(r.body.contains("Невірний PIN"), "attempt {n}");
+        assert!(r.body.contains(left), "attempt {n}: {left}");
         assert!(r.cookie_value("prro_admin").is_none());
     }
     let r = try_login(&ui, "1112").await;
@@ -255,8 +281,13 @@ async fn five_wrong_pins_lock_for_five_minutes_and_are_audited() {
         }
     }
 
-    // Five minutes later the lock is over.
-    ui.clock.advance_secs(5 * 60 + 1);
+    // A second before the five minutes are up it still holds; at five minutes it is over.
+    ui.clock.advance_secs(5 * 60 - 1);
+    assert_eq!(
+        try_login(&ui, "2101").await.status,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    ui.clock.advance_secs(1);
     let cookie = login(&ui, "2101").await;
     assert_eq!(
         send(&ui.router, get("/", Some(&cookie))).await.status,
@@ -266,6 +297,32 @@ async fn five_wrong_pins_lock_for_five_minutes_and_are_audited() {
         .await
         .iter()
         .any(|(e, _)| e == "ADMIN_UI_LOGIN_OK"));
+}
+
+/// The lock counts wrong entries IN A ROW: a correct one starts the count again.
+#[tokio::test]
+async fn a_correct_pin_restarts_the_wrong_entry_count() {
+    let ui = ui().await;
+    for _ in 0..4 {
+        assert_eq!(
+            try_login(&ui, "1111").await.status,
+            StatusCode::UNAUTHORIZED
+        );
+    }
+    login(&ui, "2101").await;
+    for n in 1..=4 {
+        let r = try_login(&ui, "1111").await;
+        assert_eq!(
+            r.status,
+            StatusCode::UNAUTHORIZED,
+            "attempt {n} after a success"
+        );
+    }
+    assert_eq!(
+        try_login(&ui, "1111").await.status,
+        StatusCode::TOO_MANY_REQUESTS,
+        "the 5th in a row locks"
+    );
 }
 
 #[tokio::test]

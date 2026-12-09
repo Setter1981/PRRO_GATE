@@ -13,6 +13,7 @@ use prro::db::repositories::fiscal_number_config::{self as fn_repo, NewFnConfig}
 use prro::db::repositories::operators::{self, NewOperator};
 use prro::db::repositories::{audit_log, node_state};
 use prro::services::register_health::{self, Counters};
+use prro::services::time_budget::Clock;
 use sqlx::SqlitePool;
 
 const FN_A: &str = "4000000001";
@@ -60,7 +61,7 @@ async fn seed_cashier(secure: &SqlitePool, fiscal_number: &str, name: &str) {
 
 /// An open shift of `fiscal_number`, opened by [`CASHIER`], with its SHIFT_OPEN document.
 async fn seed_open_shift(main: &SqlitePool, fiscal_number: &str) {
-    let shift = [7u8; 16];
+    let shift = [fiscal_number.as_bytes()[9]; 16];
     sqlx::query(
         "INSERT INTO shifts (shift_id, fiscal_number, serial, state, open_mode, opened_by_cashier_id) \
          VALUES (?, ?, 1, 'OPENED', 'ONLINE', ?)",
@@ -160,6 +161,8 @@ async fn overview_shows_two_registers_in_ukrainian_words() {
         .await
         .unwrap();
     seed_open_shift(&ui.main, FN_A).await;
+    // B's node still names a shift although its shift state is CLOSED: no opener is shown.
+    seed_open_shift(&ui.main, FN_B).await;
     seed_cashier(&ui.secure, FN_A, "Іван Петренко").await;
 
     let cookie = login(&ui, "2101").await;
@@ -181,7 +184,7 @@ async fn overview_shows_two_registers_in_ukrainian_words() {
         "opened-at in Kyiv time: {a}"
     );
     assert!(a.contains("з 36 год") || a.contains("ліміт 36 год"), "{a}");
-    assert!(a.contains("з 168 год"), "{a}");
+    assert!(a.contains("0 год 00 хв з 168 год"), "{a}");
     assert!(a.contains("ключ не завантажено"), "{a}");
     // Register B — production, stopped, the reason as a sentence.
     let bb = &b[b.find("Каса 4000000002").unwrap()..];
@@ -192,6 +195,18 @@ async fn overview_shows_two_registers_in_ukrainian_words() {
         "{bb}"
     );
     assert!(bb.contains("Каса зупинена (стоп)"), "{bb}");
+    assert!(
+        !bb.contains("касир Іван"),
+        "a closed shift shows no opener: {bb}"
+    );
+    // When the page was built, in Kyiv time.
+    let built = ui
+        .clock
+        .now_utc()
+        .with_timezone(&chrono_tz::Europe::Kiev)
+        .format("%d.%m.%Y %H:%M:%S")
+        .to_string();
+    assert!(b.contains(&format!("Оновлено {built} (Київ)")), "{built}");
     // No raw enum names on screen.
     for raw in [
         "STOP_MODE",
@@ -329,10 +344,39 @@ async fn documents_the_tax_service_did_not_accept_are_listed_for_reissue() {
     assert!(section.contains("51,00"), "{section}");
     assert!(section.contains("123,45"), "total: {section}");
     assert!(section.contains("чек продажу"), "{section}");
+    assert!(section.contains("(УКТЗЕД 1905)"), "{section}");
     assert!(
         !section.contains(">4712<") && !section.contains(">8<"),
         "{section}"
     );
+}
+
+#[tokio::test]
+async fn journal_states_the_severity_in_words() {
+    let ui = ui().await;
+    seed_register(&ui.main, FN_A, FiscalMode::Test, "А").await;
+    for (sev, event) in [
+        (Severity::Info, "E_INFO"),
+        (Severity::Warning, "E_WARNING"),
+        (Severity::Error, "E_ERROR"),
+        (Severity::Critical, "E_CRITICAL"),
+    ] {
+        audit_log::append(&ui.main, "node_state", FN_A, event, sev, None, None)
+            .await
+            .unwrap();
+    }
+    let cookie = login(&ui, "2101").await;
+    let r = send(&ui.router, get("/kasa/4000000001", Some(&cookie))).await;
+    for (event, word) in [
+        ("E_INFO", "інформація"),
+        ("E_WARNING", "попередження"),
+        ("E_ERROR", "помилка"),
+        ("E_CRITICAL", "критично"),
+    ] {
+        let row_start = r.body.find(&format!("<td>{event}</td>")).expect(event);
+        let row = &r.body[row_start..row_start + r.body[row_start..].find("</tr>").unwrap()];
+        assert!(row.contains(word), "{event}: {row}");
+    }
 }
 
 #[tokio::test]

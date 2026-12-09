@@ -335,13 +335,7 @@ fn card(
         "<dt>Офлайн-сесія</dt><dd>{}</dd>",
         esc(&session_line)
     ));
-    let month_tone = if s.offline_month_seconds_used >= OFFLINE_MONTH_MAX_SECONDS {
-        Tone::Bad
-    } else if s.offline_month_seconds_used * 10 >= OFFLINE_MONTH_MAX_SECONDS * 8 {
-        Tone::Warn
-    } else {
-        Tone::Neutral
-    };
+    let month_tone = month_tone(s.offline_month_seconds_used);
     out.push_str(&format!(
         "<dt>Офлайн за місяць</dt><dd>{}</dd>",
         badge(
@@ -392,6 +386,17 @@ fn card(
     }
     out.push_str("</section>");
     out
+}
+
+/// The monthly offline time: red at the 168 h limit, yellow from 80 % of it.
+fn month_tone(used_secs: i64) -> Tone {
+    if used_secs >= OFFLINE_MONTH_MAX_SECONDS {
+        Tone::Bad
+    } else if used_secs * 10 >= OFFLINE_MONTH_MAX_SECONDS * 8 {
+        Tone::Warn
+    } else {
+        Tone::Neutral
+    }
 }
 
 fn active_names(rows: &[operators::OperatorRow]) -> HashMap<String, String> {
@@ -1082,5 +1087,39 @@ mod tests {
         assert_eq!(format_qty(2000), "2");
         assert_eq!(format_qty(1500), "1,5");
         assert_eq!(format_qty(125), "0,125");
+    }
+
+    /// Key expiry: green above 30 days, yellow at 30 down to 8, red at 7 and below.
+    #[test]
+    fn key_badge_thresholds() {
+        let now = Utc::now();
+        let d = chrono::Duration::days;
+        let h = chrono::Duration::hours;
+        let tone = |to: Option<DateTime<Utc>>| {
+            let b = key_badge(to, now);
+            ["ok", "warn", "bad"]
+                .into_iter()
+                .find(|t| b.contains(&format!("badge {t}\"")))
+                .unwrap_or("none")
+        };
+        assert_eq!(tone(Some(now + d(31) + h(1))), "ok");
+        assert_eq!(tone(Some(now + d(30) + h(1))), "warn");
+        assert_eq!(tone(Some(now + d(8) + h(1))), "warn");
+        assert_eq!(tone(Some(now + d(7) + h(1))), "bad");
+        assert_eq!(tone(Some(now + h(1))), "bad");
+        assert_eq!(tone(None), "warn");
+        assert!(key_badge(Some(now - h(1)), now).contains("ключ прострочено"));
+        assert!(key_badge(Some(now + d(7) + h(1)), now).contains("через 7 днів"));
+        assert!(key_badge(Some(now + d(40) + h(1)), now).contains("діє ще 40 днів"));
+    }
+
+    #[test]
+    fn month_tone_thresholds() {
+        let limit = OFFLINE_MONTH_MAX_SECONDS;
+        assert_eq!(month_tone(0), Tone::Neutral);
+        assert_eq!(month_tone(limit * 8 / 10 - 1), Tone::Neutral);
+        assert_eq!(month_tone(limit * 8 / 10), Tone::Warn);
+        assert_eq!(month_tone(limit - 1), Tone::Warn);
+        assert_eq!(month_tone(limit), Tone::Bad);
     }
 }

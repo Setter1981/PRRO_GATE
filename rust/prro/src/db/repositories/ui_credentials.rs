@@ -174,3 +174,26 @@ pub async fn set_hash(
     .await?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stored_hash_debug_redacts_salt_and_hash() {
+        let h = StoredHash {
+            salt: vec![0xAB; 16],
+            pin_hash: vec![0xCD; 32],
+            kdf_iterations: 7,
+        };
+        let d = format!("{h:?}");
+        assert!(
+            d.contains("<redacted>") && d.contains("kdf_iterations: 7"),
+            "{d}"
+        );
+        assert!(
+            !d.contains("171") && !d.contains("205") && !d.contains("ab"),
+            "{d}"
+        );
+    }
+}
