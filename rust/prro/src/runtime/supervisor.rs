@@ -241,7 +241,7 @@ pub async fn build_routed_registry(
 /// rebooted while the network is down still has to come up and sell offline — so fall back
 /// to a channel that dials on demand. A MALFORMED endpoint fails the lazy constructor too
 /// (same validation), so a config error still hard-fails here.
-async fn open_dps_channel(
+pub(crate) async fn open_dps_channel(
     app: &App,
     endpoint: &str,
     timeout: Duration,
