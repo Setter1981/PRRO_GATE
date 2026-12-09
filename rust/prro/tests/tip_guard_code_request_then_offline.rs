@@ -1024,3 +1024,80 @@ async fn the_newest_code_request_bounds_the_tail() {
     let outcome = run_guard(&app, code_request_check(&second)).await;
     assert_eq!(outcome, boot_phase::TipGuardOutcome::TipConsistent);
 }
+
+// ─── Which tail documents count: the filter of the projection ───
+//
+// In a ledger the gateway writes, the first document after the delivered point always chains
+// from that point, so skipping a non-chain row at the head of the tail and taking the next
+// one give the same `previous_hash`. These ledgers are shaped by hand so that the two differ:
+// the first tail document is reshaped, and the right answer is the `previous_hash` of the
+// SECOND one. They pin each exclusion of the filter (found unpinned by the CI mutation gate).
+
+/// SFN-1 accepted → a code request granted → offline: the tail is [session begin, sale 100,
+/// sale 101]. The FIRST tail document is reshaped with `set`. Returns the request's content
+/// hash and the `previous_hash` of the SECOND tail document.
+async fn tail_with_its_first_document_reshaped(
+    set: &str,
+) -> (tempfile::TempDir, App, Vec<u8>, Vec<u8>) {
+    let (dir, app, request) = code_request_then_offline_sales(2).await;
+    let tail: Vec<(i64, Vec<u8>)> = sqlx::query_as(
+        "SELECT lnd, previous_hash FROM fiscal_documents \
+         WHERE fiscal_number = ? AND offline_fiscal_no IS NOT NULL ORDER BY lnd ASC",
+    )
+    .bind(FN)
+    .fetch_all(app.db())
+    .await
+    .unwrap();
+    assert!(
+        tail.len() >= 2,
+        "an offline tail of at least two documents: {tail:?}"
+    );
+    assert_eq!(
+        tail[0].1,
+        content_hash(&request),
+        "as written, the tail starts from the request"
+    );
+    let moved = sqlx::query(&format!(
+        "UPDATE fiscal_documents SET {set} WHERE fiscal_number = ? AND lnd = ?"
+    ))
+    .bind(FN)
+    .bind(tail[0].0)
+    .execute(app.db())
+    .await
+    .unwrap()
+    .rows_affected();
+    assert_eq!(moved, 1);
+    let second = tail[1].1.clone();
+    assert_ne!(second, content_hash(&request));
+    (dir, app, content_hash(&request), second)
+}
+
+/// A document that was never issued (signed, not committed offline) is not in the chain.
+#[tokio::test]
+async fn a_never_issued_document_at_the_head_of_the_tail_is_not_its_start() {
+    let (_dir, app, request_hash, second) =
+        tail_with_its_first_document_reshaped("state = 'SIGNED'").await;
+    assert_eq!(delivered(app.db()).await, Some(second));
+    assert_ne!(delivered(app.db()).await, Some(request_hash));
+}
+
+/// A document superseded by a rewind is not in the chain, though it stays issued.
+#[tokio::test]
+async fn a_superseded_document_at_the_head_of_the_tail_is_not_its_start() {
+    let (_dir, app, request_hash, second) = tail_with_its_first_document_reshaped(
+        "state = 'REQUIRES_MANUAL_RECONCILIATION', \
+         chain_superseded_at = '2026-12-09T00:00:00Z'",
+    )
+    .await;
+    assert_eq!(delivered(app.db()).await, Some(second));
+    assert_ne!(delivered(app.db()).await, Some(request_hash));
+}
+
+/// A cancelled document is not in the chain.
+#[tokio::test]
+async fn a_cancelled_document_at_the_head_of_the_tail_is_not_its_start() {
+    let (_dir, app, request_hash, second) =
+        tail_with_its_first_document_reshaped("state = 'CANCELLED'").await;
+    assert_eq!(delivered(app.db()).await, Some(second));
+    assert_ne!(delivered(app.db()).await, Some(request_hash));
+}
