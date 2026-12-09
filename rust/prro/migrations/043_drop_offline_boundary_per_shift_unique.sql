@@ -1,0 +1,36 @@
+-- 043 — drop `ux_fd_active_offline_boundary` (one active offline-session BEGIN / END per shift)
+--
+-- WHY
+-- ---
+-- 030 created (and 031 re-created after its table rebuild) the partial UNIQUE index
+--   ux_fd_active_offline_boundary ON fiscal_documents (fiscal_number, shift_id, doc_type)
+--   WHERE doc_type IN ('OFFLINE_SESSION_BEGIN','OFFLINE_SESSION_END')
+--     AND state NOT IN ('REJECTED','CANCELLED','REQUIRES_MANUAL_RECONCILIATION','ABORTED')
+-- as the fail-closed backstop against a double mint of a boundary document, written when an
+-- offline session was assumed to be one per open shift (the `(fn, shift)` scope was the
+-- stable anchor available at INSERT: `offline_session_id` is NULL until sign on the BEGIN and
+-- always NULL on the END, which is an online issuance).
+--
+-- That assumption is false: the link drops several times a day, and every outage is its own
+-- offline session with its own BEGIN and END. Because ACK counts as active, the index made a
+-- SECOND session in the same shift unable to mint its BEGIN (and its END), so its offline
+-- documents could not be issued (2026-12-09 rehearsal follow-up).
+--
+-- The double-mint guard it gave is now carried, per OFFLINE SESSION, by
+-- `fiscal_documents.request_id UNIQUE` (001_baseline): the BEGIN's and the END's request_id
+-- are deterministic per session (`sha256("b10-begin-<fn>-<session hex>")` /
+-- `sha256("b10-end-<fn>-<session hex>")`), set at INSERT, so a second BEGIN / END of the same
+-- session cannot be inserted in any state. No other index is needed: no other column that
+-- identifies the session is set at INSERT.
+--
+-- BACKWARD COMPATIBILITY
+-- ----------------------
+-- Pure index drop: no table rebuild, no row touched. Existing boundary rows (including ones
+-- minted under the former per-register ids) are unaffected.
+--
+-- ROLLBACK REASONING
+-- ------------------
+-- Re-creating the index fails on a database that already holds two ACK BEGINs (or ENDs) in one
+-- shift — the very state this migration makes legal. Pre-pilot schema evolution expects
+-- rollback = DB reset, not a live downgrade.
+DROP INDEX IF EXISTS ux_fd_active_offline_boundary;

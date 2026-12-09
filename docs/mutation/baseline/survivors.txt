@@ -152,3 +152,5 @@ prro/src/services/write_path/stage_sign.rs:372:32: replace match guard p.state !
 prro/src/services/write_path/stage_sign.rs:1585:5: replace validate_signer_payload_shape_for_testing -> Result<(), String> with Ok(())
 prro/src/transports/dps/t112.rs:134:72: replace + with - in kyiv_comp_date
 prro/src/transports/dps/t112.rs:139:5: replace kyiv_comp_date_now -> i64 with 0
+prro/src/runtime/ingress/replay.rs:227:17: delete field server_fiscal_no from struct TerminalOutcome expression in resolve_replay
+prro/src/services/offline_sync/backlog_drain.rs:2863:17: delete ! in ensure_and_drain_session_end

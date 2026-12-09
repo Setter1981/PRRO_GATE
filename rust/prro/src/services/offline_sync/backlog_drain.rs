@@ -1204,7 +1204,8 @@ async fn drain_recording<'a>(
         summary.finalize_eligibility(),
         FinalizeEligibility::Eligible
     ) {
-        ensure_and_drain_session_end(pool, deps, fiscal_number, &ns, &mut summary).await?;
+        ensure_and_drain_session_end(pool, deps, fiscal_number, session_id, &ns, &mut summary)
+            .await?;
     }
 
     finalize_drain(pool, fiscal_number, session_id, &ns, &mut summary).await?;
@@ -2825,15 +2826,17 @@ async fn ensure_and_drain_session_end(
     pool: &SqlitePool,
     deps: &RuntimeView<'_>,
     fiscal_number: &str,
-    // Existence/idempotency is keyed on `(fn, shift_id)` (from
-    // `ns.current_shift_id`).  B10 END-online fix: the END is now an ONLINE
-    // issuance (NOT session-scoped), fetched by its deterministic `request_id` —
-    // no `session_id` cohort fetch is needed.
+    // The draining offline session this END closes.  Existence/idempotency is
+    // keyed on the END's deterministic per-SESSION `request_id`
+    // ([`session_end_request_id`]) — NOT per FN (a later session's END would
+    // collide with the first session's on `request_id UNIQUE`) and NOT per
+    // shift (a second session of one shift would adopt the first's ACK END
+    // and close without one).  B10 END-online fix: the END is an ONLINE
+    // issuance (`offline_session_id` NULL), so it is fetched by that id.
+    session_id: OfflineSessionId,
     ns: &node_state::NodeStateRow,
     summary: &mut DrainSummary,
 ) -> Result<(), BootError> {
-    use crate::db::models::enums::DocType;
-
     let shift_id = match ns.current_shift_id {
         Some(s) => s,
         // No shift bound → this is NOT a B10-eligible offline session: the
@@ -2846,20 +2849,25 @@ async fn ensure_and_drain_session_end(
         None => return Ok(()),
     };
 
-    // ── ADOPT: is there already a boundary END for this (fn, shift)? ──
+    // ── ADOPT: is there already a boundary END for this offline session? ──
+    // A terminal-FAILED END does not count (mirrors the partial UNIQUE
+    // `ux_fd_active_offline_boundary`, which excludes those states).
     // INV-1 static-scan: INLINE closure with the capture hoisted before the
     // call so `with_immediate_no_foreign_io` reads the body.
-    let fn_owned_adopt = fiscal_number.to_string();
+    let end_request_id = session_end_request_id(fiscal_number, session_id);
     let existing = with_immediate(pool, move |tx| {
         Box::pin(async move {
-            fiscal_documents::active_boundary_doc_state_tx(
-                tx,
-                &fn_owned_adopt,
-                shift_id,
-                DocType::OfflineSessionEnd,
-            )
-            .await
-            .map_err(anyhow::Error::from)
+            let state =
+                fiscal_documents::doc_state_by_request_id_tx(tx, end_request_id.as_bytes()).await?;
+            Ok::<Option<DocState>, anyhow::Error>(state.filter(|s| {
+                !matches!(
+                    s,
+                    DocState::Rejected
+                        | DocState::Aborted
+                        | DocState::Cancelled
+                        | DocState::RequiresManualReconciliation
+                )
+            }))
         })
     })
     .await
@@ -2877,10 +2885,10 @@ async fn ensure_and_drain_session_end(
     // mid-flow), STEP A is skipped and we re-drive it from its current row via
     // the shared send/confirm tail below (its doc_id is re-read by request_id).
     let request_id_typed = if existing.is_none() {
-        mint_session_end_prepared(pool, fiscal_number, shift_id).await?
+        mint_session_end_prepared(pool, fiscal_number, session_id, shift_id).await?
     } else {
-        // Re-derive the deterministic synthetic request_id to re-fetch the row.
-        session_end_request_id(fiscal_number)
+        // The deterministic synthetic request_id re-fetches the row.
+        end_request_id
     };
 
     // STEP B: drive PREPARED → SIGNED (online-shaped, bare `<MAC>`), unless
@@ -2914,10 +2922,25 @@ async fn ensure_and_drain_session_end(
     Ok(())
 }
 
+/// Deterministic synthetic inbox `idempotency_key` of an offline session's END
+/// (`b10-end-<fn>-<session hex>`) — one per OFFLINE SESSION, not per FN: the
+/// former per-FN `b10-end-<fn>` made a later session's END collide with the
+/// first session's (`fiscal_documents.request_id UNIQUE`).
+fn session_end_idempotency_key(fiscal_number: &str, session_id: OfflineSessionId) -> String {
+    format!(
+        "b10-end-{fiscal_number}-{}",
+        hex_lower(session_id.as_bytes())
+    )
+}
+
 /// Deterministic synthetic `request_id` for the session-END inbox row
-/// (idempotent per FN: `b10-end-<fn>`), so a re-drive re-fetches the same row.
-fn session_end_request_id(fiscal_number: &str) -> crate::db::models::ids::RequestId {
-    let idem = format!("b10-end-{fiscal_number}");
+/// (`sha256(session_end_idempotency_key)[..16]`, idempotent per offline
+/// session), so a re-drive re-fetches the same row.
+fn session_end_request_id(
+    fiscal_number: &str,
+    session_id: OfflineSessionId,
+) -> crate::db::models::ids::RequestId {
+    let idem = session_end_idempotency_key(fiscal_number, session_id);
     let h: [u8; 32] = <sha2::Sha256 as sha2::Digest>::digest(idem.as_bytes()).into();
     let mut r = [0u8; 16];
     r.copy_from_slice(&h[..16]);
@@ -2929,12 +2952,14 @@ fn session_end_request_id(fiscal_number: &str) -> crate::db::models::ids::Reques
 async fn mint_session_end_prepared(
     pool: &SqlitePool,
     fiscal_number: &str,
+    session_id: OfflineSessionId,
     shift_id: ShiftId,
 ) -> Result<crate::db::models::ids::RequestId, BootError> {
     use crate::db::models::enums::DocType;
     use crate::db::repositories::fiscal_documents::NewDocument;
 
-    let request_id = session_end_request_id(fiscal_number);
+    let request_id = session_end_request_id(fiscal_number, session_id);
+    let idempotency_key = session_end_idempotency_key(fiscal_number, session_id);
     let payload_json = "{}".to_string();
     let payload_sha256: [u8; 32] =
         <sha2::Sha256 as sha2::Digest>::digest(payload_json.as_bytes()).into();
@@ -2956,7 +2981,7 @@ async fn mint_session_end_prepared(
             .bind(request_id.as_bytes().as_slice())
             .bind(&fiscal_number_owned)
             .bind(DocType::OfflineSessionEnd.as_str())
-            .bind(format!("b10-end-{fiscal_number_owned}"))
+            .bind(&idempotency_key)
             .bind(&payload_json)
             .bind(&payload_sha256[..])
             .execute(&mut **tx)
@@ -4049,7 +4074,7 @@ mod eligible_arm_tests {
         let shift_id = seed_shift_in_state(&pool, "CLOSING_LOCAL_PENDING_DRAIN").await;
         seed_active_reservation(&pool).await;
 
-        let res = mint_session_end_prepared(&pool, FN, shift_id).await;
+        let res = mint_session_end_prepared(&pool, FN, OfflineSessionId::new(), shift_id).await;
         assert!(
             res.is_err(),
             "END mint MUST be refused while a delivery reservation is active (S7-2 fence)"
