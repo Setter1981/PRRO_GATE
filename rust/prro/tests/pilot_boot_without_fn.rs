@@ -137,7 +137,8 @@ async fn unprovisioned_router_answers_503_on_every_route() {
         assert_eq!(
             msg,
             "fiscal number 4000000001 is not registered on this gateway — run `prro admin \
-             add-fn` and `prro admin add-operator`, then restart the service",
+             add-fn` and `prro admin add-operator`: the running service then picks it up by \
+             itself; if it does not, restart the service",
             "the message names the FN and the commands to run, verbatim"
         );
     }

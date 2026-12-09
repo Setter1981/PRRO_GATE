@@ -27,8 +27,14 @@
 //!   talk to, the channel to that address is open, its cashier's key loads and its payment
 //!   slots pass the preflight ([`classify_late`], [`reload_and_publish_with_known`]);
 //!   otherwise it is left out, with an audit row saying why.
+//!
+//! **Its listener.** A register brought up while the service runs is served by the
+//! listener the config file names for it, if there is one: the watch loop makes that
+//! listener serve it right AFTER the registry with its binding is published
+//! ([`spawn_watch_loop_with_listeners`]). The loop knows nothing of ingress: what makes a
+//! listener serve is handed to it by the supervisor ([`WaitingListeners`]).
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -256,7 +262,25 @@ pub struct Reloaded {
     pub left_out: Vec<String>,
     /// Registers that appeared after the service started and were brought up by this reload.
     pub brought_up: Vec<String>,
+    /// Registers left out (also in [`left_out`](Self::left_out)) for a reason that can clear
+    /// without anything the fingerprint covers changing — their payment slots failed the
+    /// preflight. The watch loop looks again at its next tick while this is not empty.
+    pub not_ready: Vec<String>,
 }
+
+/// What makes the listener of one register serve it. Called once, by the watch loop, after
+/// the register has been brought up and the registry with its binding published. Made by
+/// the supervisor, which owns the listeners (`runtime::supervisor`).
+pub type ActivateListener = Box<dyn FnOnce() + Send>;
+
+/// The listeners bound for registers that are not served yet, by fiscal number.
+pub type WaitingListeners = HashMap<String, ActivateListener>;
+
+/// The late-register audit rows the previous reload of one watch loop wrote or would have
+/// written. A row that would say again exactly what it said then — the same register, event
+/// and detail — is not written again; a row the previous reload did not have is.
+#[derive(Default)]
+struct LastNotes(HashSet<(String, &'static str, String)>);
 
 async fn note(app: &App, fiscal_number: &str, event: &str, severity: Severity, detail: &str) {
     let payload = serde_json::json!({ "fiscal_number": fiscal_number, "detail": detail });
@@ -305,6 +329,28 @@ pub async fn reload_and_publish_with_known(
     live: &RegistryHandle,
     publisher: &RegistryPublisher,
     known: &mut HashSet<String>,
+) -> anyhow::Result<Reloaded> {
+    // No memory of an earlier reload: every audit row is written.
+    reload_noting(
+        app,
+        reloader,
+        live,
+        publisher,
+        known,
+        &mut LastNotes::default(),
+    )
+    .await
+}
+
+/// [`reload_and_publish_with_known`], writing a late-register audit row only when `last`
+/// does not hold the same row from the previous reload.
+async fn reload_noting(
+    app: &App,
+    reloader: &Reloader,
+    live: &RegistryHandle,
+    publisher: &RegistryPublisher,
+    known: &mut HashSet<String>,
+    last: &mut LastNotes,
 ) -> anyhow::Result<Reloaded> {
     let mut out = Reloaded::default();
     // Audit rows about late registers, written after the publish like every other.
@@ -413,6 +459,8 @@ pub async fn reload_and_publish_with_known(
                 "HOT_ADD_PREFLIGHT_FAILED",
                 format!("the register is not brought up: {error}"),
             );
+            // Payment slots are not in the fingerprint: looked at again at the next tick.
+            out.not_ready.push(fiscal_number.clone());
             continue;
         }
         // (e2) The boot work, through this register's own binding and a fresh `fn_sign`,
@@ -557,9 +605,15 @@ pub async fn reload_and_publish_with_known(
         )
         .await;
     }
-    for (fiscal_number, event, severity, detail) in &late_notes {
-        note(app, fiscal_number, event, *severity, detail).await;
+    let mut said = HashSet::new();
+    for (fiscal_number, event, severity, detail) in late_notes {
+        let row = (fiscal_number, event, detail);
+        if !last.0.contains(&row) {
+            note(app, &row.0, event, severity, &row.2).await;
+        }
+        said.insert(row);
     }
+    last.0 = said;
     for fiscal_number in &out.brought_up {
         note(
             app,
@@ -586,14 +640,134 @@ async fn any_closed(app: &App, registers: &[String]) -> bool {
     false
 }
 
+/// The rule of [`Listeners::after_publish`]: take out of `waiting` — so each is made to
+/// serve once — the listeners whose register is known to the loop AND has a binding in the
+/// registry in force (`is_bound`), in fiscal-number order. Every other one stays parked.
+fn take_ready(
+    waiting: &mut WaitingListeners,
+    known: &HashSet<String>,
+    is_bound: impl Fn(&str) -> bool,
+) -> Vec<(String, ActivateListener)> {
+    let mut ready: Vec<String> = waiting
+        .keys()
+        .filter(|fiscal_number| known.contains(*fiscal_number) && is_bound(fiscal_number))
+        .cloned()
+        .collect();
+    ready.sort();
+    ready
+        .into_iter()
+        .filter_map(|fiscal_number| {
+            waiting
+                .remove(&fiscal_number)
+                .map(|activate| (fiscal_number, activate))
+        })
+        .collect()
+}
+
+/// The listeners the watch loop makes serve, and what it has said about listeners.
+struct Listeners {
+    /// Not serving yet, by register.
+    waiting: WaitingListeners,
+    /// Every register the config file names a listener for and that was not served at
+    /// start (the keys `waiting` started with).
+    named: HashSet<String>,
+    /// Registers `REGISTER_HAS_NO_LISTENER` was written for: once each.
+    reported: HashSet<String>,
+}
+
+impl Listeners {
+    /// After a successful reload-and-publish — so the first request already finds the
+    /// binding. By state, not by what this reload brought up: a register brought up by a
+    /// reload that failed after it is published by a later one, and served then.
+    async fn after_publish(
+        &mut self,
+        app: &App,
+        in_force: &BindingsRegistry,
+        known: &HashSet<String>,
+        known_at_start: &HashSet<String>,
+    ) {
+        let ready = take_ready(&mut self.waiting, known, |fiscal_number| {
+            in_force.get(fiscal_number).is_some()
+        });
+        for (fiscal_number, activate) in ready {
+            activate();
+            note(
+                app,
+                &fiscal_number,
+                "LISTENER_ACTIVATED",
+                Severity::Info,
+                "the register's listener serves it from now on, without a restart",
+            )
+            .await;
+        }
+        let mut unheard: Vec<String> = known
+            .iter()
+            .filter(|fiscal_number| {
+                !known_at_start.contains(*fiscal_number)
+                    && !self.named.contains(*fiscal_number)
+                    && !self.reported.contains(*fiscal_number)
+                    && in_force.get(fiscal_number).is_some()
+            })
+            .cloned()
+            .collect();
+        unheard.sort();
+        for fiscal_number in unheard {
+            note(
+                app,
+                &fiscal_number,
+                "REGISTER_HAS_NO_LISTENER",
+                Severity::Warning,
+                "the register was brought up while the service runs, but the config file \
+                 names no listener for it: it is served once a [[listeners]] entry for it is \
+                 added and the service restarted",
+            )
+            .await;
+            self.reported.insert(fiscal_number);
+        }
+    }
+}
+
 /// The watch loop. Returns `Ok(())` only, on shutdown: every error inside a tick is
 /// logged and the tick is tried again — a reload that fails must not take the service
-/// down with it.
+/// down with it. It makes no listener serve and says nothing about listeners: see
+/// [`spawn_watch_loop_with_listeners`].
 pub fn spawn_watch_loop(
     app: App,
     reloader: Reloader,
     live: RegistryHandle,
     publisher: RegistryPublisher,
+    shutdown_rx: watch::Receiver<bool>,
+) -> JoinHandle<anyhow::Result<()>> {
+    watch_loop(app, reloader, live, publisher, None, shutdown_rx)
+}
+
+/// [`spawn_watch_loop`] that also makes the listeners in `waiting` serve: after every
+/// successful reload-and-publish, each one whose register is now known to the loop AND has
+/// a binding in the registry in force is activated, once, with a `LISTENER_ACTIVATED` audit
+/// row. A register brought up while the service runs that has no listener here, and had
+/// none at start, gets one `REGISTER_HAS_NO_LISTENER` row for the life of the loop.
+pub fn spawn_watch_loop_with_listeners(
+    app: App,
+    reloader: Reloader,
+    live: RegistryHandle,
+    publisher: RegistryPublisher,
+    waiting: WaitingListeners,
+    shutdown_rx: watch::Receiver<bool>,
+) -> JoinHandle<anyhow::Result<()>> {
+    let listeners = Listeners {
+        named: waiting.keys().cloned().collect(),
+        waiting,
+        reported: HashSet::new(),
+    };
+    watch_loop(app, reloader, live, publisher, Some(listeners), shutdown_rx)
+}
+
+fn watch_loop(
+    app: App,
+    reloader: Reloader,
+    live: RegistryHandle,
+    publisher: RegistryPublisher,
+    mut listeners: Option<Listeners>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> JoinHandle<anyhow::Result<()>> {
     tokio::spawn(async move {
@@ -602,6 +776,10 @@ pub fn spawn_watch_loop(
         // What the registry in force was built from.
         let mut applied = reloader.built_from.clone();
         let mut deferred: Vec<String> = Vec::new();
+        // Registers whose readiness may change with nothing in the fingerprint moving.
+        let mut not_ready: Vec<String> = Vec::new();
+        // So a register that is retried every tick is not written about every tick.
+        let mut last_notes = LastNotes::default();
         // The registers the service serves: those of the start, and every one brought up
         // since — so a register's boot work is done once.
         let mut known = reloader.known_at_start.clone();
@@ -622,13 +800,24 @@ pub fn spawn_watch_loop(
                             continue;
                         }
                     };
-                    let due = applied.as_ref() != Some(&now) || any_closed(&app, &deferred).await;
+                    let due = applied.as_ref() != Some(&now)
+                        || !not_ready.is_empty()
+                        || any_closed(&app, &deferred).await;
                     if !due {
                         continue;
                     }
-                    match reload_and_publish_with_known(&app, &reloader, &live, &publisher, &mut known).await {
+                    match reload_noting(&app, &reloader, &live, &publisher, &mut known, &mut last_notes).await {
                         Ok(done) => {
                             tracing::info!(target: "prro::runtime::registry_reload", ?done, "registry watch: reloaded");
+                            // The registry is published: a listener made to serve now finds
+                            // its register's binding at its first request. Before the roles
+                            // refresh below, which talks to the tax service: an unreachable
+                            // one must not hold a listener back.
+                            if let Some(listeners) = listeners.as_mut() {
+                                listeners
+                                    .after_publish(&app, &live.current(), &known, &reloader.known_at_start)
+                                    .await;
+                            }
                             // The cashiers' roles of the registers that changed or were
                             // brought up, at once rather than at the next half-hourly refresh.
                             let refresh: Vec<String> =
@@ -644,6 +833,7 @@ pub fn spawn_watch_loop(
                             }
                             applied = Some(now);
                             deferred = done.deferred;
+                            not_ready = done.not_ready;
                         }
                         Err(error) => {
                             tracing::warn!(target: "prro::runtime::registry_reload", %error, "registry watch: reload failed; the registry in force is unchanged");
@@ -653,4 +843,49 @@ pub fn spawn_watch_loop(
             }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    const LATE_FN: &str = "4000000003";
+
+    /// A listener known to the loop but without a binding in the registry in force — a
+    /// register brought up by a reload that then failed before its publish — is not made to
+    /// serve: it stays parked until a later publish has its binding.
+    #[test]
+    fn a_known_register_without_a_binding_in_force_stays_parked() {
+        let served = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&served);
+        let mut waiting: WaitingListeners = HashMap::new();
+        waiting.insert(
+            LATE_FN.to_string(),
+            Box::new(move || flag.store(true, Ordering::SeqCst)),
+        );
+        let known: HashSet<String> = [LATE_FN.to_string()].into_iter().collect();
+
+        // Known, no binding in force.
+        let ready = take_ready(&mut waiting, &known, |_| false);
+        assert!(ready.is_empty(), "not activated without a binding in force");
+        assert!(waiting.contains_key(LATE_FN), "it stays parked");
+        // Bound, but not known to the loop.
+        let ready = take_ready(&mut waiting, &HashSet::new(), |_| true);
+        assert!(ready.is_empty(), "not activated before it is brought up");
+        assert!(waiting.contains_key(LATE_FN), "it stays parked");
+        assert!(!served.load(Ordering::SeqCst));
+
+        // Known and bound: taken, once.
+        let ready = take_ready(&mut waiting, &known, |fiscal_number| {
+            fiscal_number == LATE_FN
+        });
+        assert_eq!(ready.len(), 1);
+        assert!(waiting.is_empty(), "taken out: made to serve once");
+        for (fiscal_number, activate) in ready {
+            assert_eq!(fiscal_number, LATE_FN);
+            activate();
+        }
+        assert!(served.load(Ordering::SeqCst), "activated");
+    }
 }

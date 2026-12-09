@@ -441,7 +441,7 @@ impl App {
     /// [`reconcile_pending_with`]: Self::reconcile_pending_with
     /// [`ReconciliationRuntime`]: crate::services::reconciliation::ReconciliationRuntime
     pub async fn reconcile_pending(&self) -> Result<ReconciliationSummary, BootError> {
-        self.reconcile_pending_inner(None).await
+        self.reconcile_pending_inner(None, None).await
     }
 
     /// Runtime-composed boot reconciliation.  Accepts a
@@ -501,12 +501,28 @@ impl App {
         &self,
         deps: crate::services::reconciliation::ReconciliationRuntime<'a>,
     ) -> Result<ReconciliationSummary, BootError> {
-        self.reconcile_pending_inner(Some(&deps)).await
+        self.reconcile_pending_inner(Some(&deps), None).await
+    }
+
+    /// [`reconcile_pending_with`] over the registers of `only` — the set the service
+    /// started with — instead of every row of `fiscal_number_config`. A register added by a
+    /// settings command after that set was read is left to the registry watch loop, which
+    /// gives it the same per-register boot work when it brings it up
+    /// (`runtime::registry_reload`).
+    ///
+    /// [`reconcile_pending_with`]: Self::reconcile_pending_with
+    pub async fn reconcile_pending_for<'a>(
+        &self,
+        deps: crate::services::reconciliation::ReconciliationRuntime<'a>,
+        only: &std::collections::HashSet<String>,
+    ) -> Result<ReconciliationSummary, BootError> {
+        self.reconcile_pending_inner(Some(&deps), Some(only)).await
     }
 
     async fn reconcile_pending_inner(
         &self,
         deps: Option<&crate::services::reconciliation::ReconciliationRuntime<'_>>,
+        only: Option<&std::collections::HashSet<String>>,
     ) -> Result<ReconciliationSummary, BootError> {
         use crate::db::repositories::fiscal_number_config;
         use crate::services::reconciliation::boot_phase;
@@ -558,9 +574,13 @@ impl App {
             );
         }
 
-        let fns = fiscal_number_config::list_all(pool)
+        let mut fns = fiscal_number_config::list_all(pool)
             .await
             .map_err(BootError::Database)?;
+        // Only the registers the service started with, when the caller names them.
+        if let Some(only) = only {
+            fns.retain(|fn_cfg| only.contains(&fn_cfg.fiscal_number));
+        }
         // PR-B (RS-4, spec §B-1.4) — boot stale-tip guard master switch.
         let tip_guard_enabled = self.inner.config.backup.tip_guard_enabled;
         let mut summary = ReconciliationSummary::default();

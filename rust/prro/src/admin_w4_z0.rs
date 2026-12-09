@@ -1177,9 +1177,31 @@ impl AddFnArgs {
     }
 }
 
+/// A register is settings: with a gateway serving, the command runs beside it — the way
+/// `add-operator` does, through `admin::open_for_settings` (same lock, same schema-version
+/// rule, same refusals) — and the gateway brings the register up by itself once it has a
+/// cashier. With nobody on the database it opens it as every admin command does.
 pub async fn run_add_fn(cfg: &Path, args: AddFnArgs) -> Result<(), CfgAdminError> {
     let new = args.into_new_fn_config()?;
-    with_pools!(cfg, pm, ps, { add_fn(&pm, &ps, &new).await })
+    let cfg_text = std::fs::read_to_string(cfg)
+        .map_err(|e| CfgAdminError::Infrastructure(format!("read config: {e}")))?;
+    let cfg = crate::config::AppConfig::from_toml(&cfg_text)
+        .map_err(|e| CfgAdminError::Infrastructure(format!("parse config: {e}")))?;
+    let pools = crate::admin::open_for_settings(&cfg)
+        .await
+        .map_err(|e| CfgAdminError::Infrastructure(e.to_string()))?;
+    if pools.beside_service {
+        eprintln!(
+            "the gateway is running: the register is added beside it, and it brings the \
+             register up by itself within a few seconds once it has a cashier"
+        );
+    }
+    let result = add_fn(&pools.main, &pools.secure, &new).await;
+    pools.secure.close().await;
+    pools.main.close().await;
+    // The lock is given back last.
+    drop(pools);
+    result
 }
 
 /// Pilot stand (2026-12-05) — register a fiscal number on a fresh install.
