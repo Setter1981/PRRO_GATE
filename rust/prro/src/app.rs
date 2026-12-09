@@ -842,6 +842,50 @@ impl App {
         Ok(())
     }
 
+    /// The boot work of ONE register brought up while the service runs (hot add,
+    /// `runtime::registry_reload`): takes the App reconcile mutex exactly as
+    /// [`reconcile_pending_inner`] does, then runs [`reconcile_one_fn`] on the runtime path
+    /// (a single-register [`ReconciliationRuntime`] over `view`, with the boot's
+    /// `tip_guard_enabled`) and then [`stuck_doc_guard_one_fn`], and returns the summary.
+    ///
+    /// It does NOT run the two GLOBAL passes of the boot (the orphan-trace scanner and the boot
+    /// delivery-reservation pass). That is sound only for a FRESH register — one with no
+    /// `node_state` row, no document, no shift and no delivery reservation, so there is nothing
+    /// of it for those passes to find. The CALLER guarantees freshness; a register with history
+    /// must go through a full start.
+    ///
+    /// [`reconcile_pending_inner`]: Self::reconcile_pending_inner
+    /// [`reconcile_one_fn`]: Self::reconcile_one_fn
+    /// [`stuck_doc_guard_one_fn`]: Self::stuck_doc_guard_one_fn
+    /// [`ReconciliationRuntime`]: crate::services::reconciliation::ReconciliationRuntime
+    pub async fn bring_up_fn(
+        &self,
+        fn_cfg: &crate::db::repositories::fiscal_number_config::FnConfig,
+        view: crate::services::reconciliation::RuntimeView<'_>,
+    ) -> Result<ReconciliationSummary, BootError> {
+        let recon_guard = crate::services::reconciliation::ReconcileGuard::from_app_mutex(
+            self.inner.reconcile_mutex.lock().await,
+        );
+        let tip_guard_enabled = self.inner.config.backup.tip_guard_enabled;
+        // This register's view only: recovery never substitutes a foreign identity.
+        let fiscal_number = fn_cfg.fiscal_number.clone();
+        let deps = crate::services::reconciliation::ReconciliationRuntime::with_resolver(
+            move |fn_id: &str| (fn_id == fiscal_number).then_some(view),
+        );
+        let mut summary = ReconciliationSummary::default();
+        self.reconcile_one_fn(
+            &recon_guard,
+            fn_cfg,
+            Some(&deps),
+            tip_guard_enabled,
+            &mut summary,
+        )
+        .await?;
+        self.stuck_doc_guard_one_fn(&recon_guard, fn_cfg, &mut summary)
+            .await?;
+        Ok(summary)
+    }
+
     /// W9b §2.1 (a) — App-owned entry for the offline backlog drain
     /// orchestrator.  Acquires the App reconcile mutex (W2 enforcement
     /// per ADR-M3-A10 + spec §9 OQ-5) and delegates to the pure-

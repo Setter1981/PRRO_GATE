@@ -21,8 +21,12 @@
 //!   same primary, every loaded key unchanged); otherwise it keeps what it had, and the
 //!   change is taken once the shift is closed;
 //! * its shift is closed → the new binding is taken;
-//! * a register that did not exist when the service started is left out — bringing a new
-//!   register up needs the boot work a register gets at start (a later slice).
+//! * a register that did not exist when the service started (a LATE register) is brought
+//!   up — given the boot work a register gets at start — only when it is FRESH (no node
+//!   state, document, shift or delivery reservation), its kind matches the address it would
+//!   talk to, the channel to that address is open, its cashier's key loads and its payment
+//!   slots pass the preflight ([`classify_late`], [`reload_and_publish_with_known`]);
+//!   otherwise it is left out, with an audit row saying why.
 
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
@@ -34,11 +38,12 @@ use tokio::task::JoinHandle;
 use tokio::time::MissedTickBehavior;
 
 use crate::app::App;
-use crate::db::models::enums::{Severity, ShiftState};
+use crate::db::models::enums::{FiscalMode, Severity, ShiftState};
 use crate::db::repositories::{audit_log, fiscal_number_config, node_state, operators};
 use crate::runtime::bindings::{
     BindingsRegistry, OperatorBindings, OperatorKeyLoader, RegistryHandle, RegistryPublisher,
 };
+use crate::services::reconciliation::RuntimeView;
 use crate::transports::dps::channel::DpsChannel;
 
 /// How often the fingerprint is looked at.
@@ -131,6 +136,73 @@ pub fn judge(
     }
 }
 
+/// What may be done with a LATE register — one that appeared after the service started.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LateRegister {
+    /// It already has a history here (a node state, a document, a shift or a delivery
+    /// reservation): only a full start does the boot work such a register needs.
+    HasHistory,
+    /// The register and the address it would talk to are not of one kind (the text says
+    /// how) — e.g. a production register on a gateway whose main address is a test one.
+    WrongKindOfAddress(String),
+    /// It needs a channel to the test address it names; channels are opened at start only.
+    NeedsTestChannel(String),
+    /// It may be brought up — on the test channel when `on_test_channel`, else on the main.
+    Candidate { on_test_channel: bool },
+}
+
+/// Decide for one late register, checking in this order and stopping at the first that
+/// applies: its history, the kind of its address (`environment_guard::route`), the channel
+/// it needs. `test_channel` is the test address the service HAS a channel for, if any.
+/// No database and no network: `has_history` is read by the caller.
+pub fn classify_late(
+    fiscal_number: &str,
+    mode: FiscalMode,
+    has_history: bool,
+    endpoint: &str,
+    test_channel: Option<&str>,
+) -> LateRegister {
+    if has_history {
+        return LateRegister::HasHistory;
+    }
+    let routing = match super::environment_guard::route(
+        std::iter::once((fiscal_number.to_string(), mode)),
+        endpoint,
+        test_channel,
+    ) {
+        Ok(routing) => routing,
+        Err(mismatch) => return LateRegister::WrongKindOfAddress(mismatch.to_string()),
+    };
+    match routing.test_route {
+        None => LateRegister::Candidate {
+            on_test_channel: false,
+        },
+        Some((address, _)) if test_channel.map(str::trim) == Some(address.as_str()) => {
+            LateRegister::Candidate {
+                on_test_channel: true,
+            }
+        }
+        Some((address, _)) => LateRegister::NeedsTestChannel(address),
+    }
+}
+
+/// Has the register a history here — a node state, a document, a shift or a delivery
+/// reservation? Read-only, one statement.
+async fn has_history(app: &App, fiscal_number: &str) -> sqlx::Result<bool> {
+    sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS (SELECT 1 FROM node_state WHERE fiscal_number = ?) \
+             OR EXISTS (SELECT 1 FROM fiscal_documents WHERE fiscal_number = ?) \
+             OR EXISTS (SELECT 1 FROM shifts WHERE fiscal_number = ?) \
+             OR EXISTS (SELECT 1 FROM delivery_reservation WHERE fiscal_number = ?)",
+    )
+    .bind(fiscal_number)
+    .bind(fiscal_number)
+    .bind(fiscal_number)
+    .bind(fiscal_number)
+    .fetch_one(app.db())
+    .await
+}
+
 /// A fingerprint of everything the registry is built from.
 pub async fn fingerprint(app: &App) -> anyhow::Result<String> {
     let mut hasher = Sha256::new();
@@ -179,8 +251,11 @@ pub struct Reloaded {
     pub deferred: Vec<String>,
     /// Registers that keep their binding because their key no longer loads.
     pub kept: Vec<String>,
-    /// Registers left out because they appeared after the service started.
+    /// Registers left out because they appeared after the service started and could not be
+    /// brought up (the audit row says why).
     pub left_out: Vec<String>,
+    /// Registers that appeared after the service started and were brought up by this reload.
+    pub brought_up: Vec<String>,
 }
 
 async fn note(app: &App, fiscal_number: &str, event: &str, severity: Severity, detail: &str) {
@@ -201,22 +276,181 @@ async fn note(app: &App, fiscal_number: &str, event: &str, severity: Severity, d
 }
 
 /// Build a registry from what is in the databases now, decide register by register, and
-/// publish the result.
+/// publish the result. The registers known to the service are `reloader.known_at_start`:
+/// for ONE reload. A caller that reloads repeatedly must keep the known set across reloads
+/// with [`reload_and_publish_with_known`] — here a register brought up by an earlier call
+/// would be a late register with a history again.
 pub async fn reload_and_publish(
     app: &App,
     reloader: &Reloader,
     live: &RegistryHandle,
     publisher: &RegistryPublisher,
 ) -> anyhow::Result<Reloaded> {
-    // Built to the side; the channels are the ones the service already has.
+    let mut known = reloader.known_at_start.clone();
+    reload_and_publish_with_known(app, reloader, live, publisher, &mut known).await
+}
+
+/// [`reload_and_publish`] over the set of registers the service knows it serves, `known`,
+/// owned by the caller: a register brought up here is added to it, so its boot work is
+/// never repeated.
+///
+/// A LATE register (in `fiscal_number_config`, not in `known`) goes through, in order:
+/// [`classify_late`] (history → address kind → channel), the registry built with the test
+/// candidates on the test channel, then — only if it has a binding there — the D1 preflight,
+/// its fresh `fn_sign`, and [`App::bring_up_fn`]. A candidate without a binding is not
+/// ready: nothing is written and no audit row; it is looked at again at the next reload.
+pub async fn reload_and_publish_with_known(
+    app: &App,
+    reloader: &Reloader,
+    live: &RegistryHandle,
+    publisher: &RegistryPublisher,
+    known: &mut HashSet<String>,
+) -> anyhow::Result<Reloaded> {
+    let mut out = Reloaded::default();
+    // Audit rows about late registers, written after the publish like every other.
+    let mut late_notes: Vec<(String, &'static str, Severity, String)> = Vec::new();
+    // Late registers whose fate is decided here, before `judge`.
+    let mut decided: HashSet<String> = HashSet::new();
+
+    // (a) + (b) — the late registers, classified before anything is built.
+    let test_channel = reloader
+        .test_route
+        .as_ref()
+        .map(|(address, _, _)| address.as_str());
+    let mut registers = fiscal_number_config::list_all(app.db()).await?;
+    registers.sort_by(|a, b| a.fiscal_number.cmp(&b.fiscal_number));
+    let mut candidates = Vec::new();
+    let mut on_test_channel = Vec::new();
+    for register in registers {
+        let fiscal_number = register.fiscal_number.clone();
+        if known.contains(&fiscal_number) {
+            continue;
+        }
+        let history = has_history(app, &fiscal_number).await?;
+        match classify_late(
+            &fiscal_number,
+            register.fiscal_mode,
+            history,
+            &reloader.endpoint,
+            test_channel,
+        ) {
+            LateRegister::HasHistory => late_notes.push((
+                fiscal_number.clone(),
+                "REGISTRY_RELOAD_REGISTER_NEEDS_RESTART",
+                Severity::Warning,
+                "the register was added after the service started and already has a history \
+                 here (a node state, a document, a shift or a delivery reservation); it is \
+                 served after a restart"
+                    .to_string(),
+            )),
+            LateRegister::WrongKindOfAddress(error) => late_notes.push((
+                fiscal_number.clone(),
+                "HOT_ADD_ENVIRONMENT_MISMATCH",
+                Severity::Critical,
+                format!("the register is not brought up: {error}"),
+            )),
+            LateRegister::NeedsTestChannel(address) => late_notes.push((
+                fiscal_number.clone(),
+                "REGISTRY_RELOAD_REGISTER_NEEDS_RESTART",
+                Severity::Warning,
+                format!(
+                    "the register is a TEST register and needs a channel to the test address \
+                     {address}; that channel is opened at start; it is served after a restart"
+                ),
+            )),
+            LateRegister::Candidate {
+                on_test_channel: test,
+            } => {
+                if test {
+                    on_test_channel.push(fiscal_number.clone());
+                }
+                candidates.push(register);
+                continue;
+            }
+        }
+        out.left_out.push(fiscal_number.clone());
+        decided.insert(fiscal_number);
+    }
+
+    // (c) Built to the side; the channels are the ones the service already has. A late TEST
+    // candidate is put on the test channel here — never bound to the main one, not even in
+    // this registry, which (e) below talks to the tax service through.
+    let test_route = reloader
+        .test_route
+        .clone()
+        .map(|(address, mut registers, channel)| {
+            registers.extend(on_test_channel.iter().cloned());
+            (address, registers, channel)
+        });
     let built = super::supervisor::build_routed_registry(
         app,
         &reloader.endpoint,
         Arc::clone(&reloader.dps),
-        reloader.test_route.clone(),
+        test_route,
         reloader.loader.as_ref(),
     )
     .await?;
+
+    // (d) + (e) — bring the candidates up, each through its own binding in `built`.
+    for register in &candidates {
+        let fiscal_number = &register.fiscal_number;
+        // (d) Not ready yet (no cashier, or the primary's key did not load): nothing is
+        // written; looked at again when the fingerprint moves.
+        let Some(binding) = built.get(fiscal_number) else {
+            continue;
+        };
+        let mut leave_out = |event: &'static str, detail: String| {
+            late_notes.push((fiscal_number.clone(), event, Severity::Critical, detail));
+            out.left_out.push(fiscal_number.clone());
+            decided.insert(fiscal_number.clone());
+        };
+        // (e1) The read-only check the service makes before it serves a register — BEFORE
+        // the boot work, so a failure touches nothing.
+        if let Err(error) =
+            super::ingress::preflight::preflight_d1_slots(app.db_secure(), fiscal_number).await
+        {
+            leave_out(
+                "HOT_ADD_PREFLIGHT_FAILED",
+                format!("the register is not brought up: {error}"),
+            );
+            continue;
+        }
+        // (e2) The boot work, through this register's own binding and a fresh `fn_sign`,
+        // the way the boot's resolver builds them.
+        let fn_sign =
+            match super::key_loader::build_fn_sign(&binding.sign_ctx.session, fiscal_number) {
+                Ok(fn_sign) => fn_sign,
+                Err(error) => {
+                    leave_out(
+                        "HOT_ADD_BOOT_WORK_FAILED",
+                        format!(
+                            "the register is not brought up: its identity for the tax service \
+                         could not be signed: {error:?}"
+                        ),
+                    );
+                    continue;
+                }
+            };
+        let view = RuntimeView {
+            dps: binding.dps.as_ref(),
+            signing_ctx: &binding.sign_ctx,
+            fn_sign: &fn_sign,
+        };
+        match app.bring_up_fn(register, view).await {
+            Ok(summary) => {
+                tracing::info!(target: "prro::runtime::registry_reload", fiscal_number = %fiscal_number, ?summary, "registry reload: late register brought up");
+                // (e3) Known from now on: its boot work is never repeated.
+                known.insert(fiscal_number.clone());
+                decided.insert(fiscal_number.clone());
+                out.brought_up.push(fiscal_number.clone());
+            }
+            Err(error) => leave_out(
+                "HOT_ADD_BOOT_WORK_FAILED",
+                format!("the register is not brought up: its boot work failed: {error}"),
+            ),
+        }
+    }
+
     let current = live.current();
 
     let signers = |registry: &BindingsRegistry, fiscal_number: &str| {
@@ -239,9 +473,13 @@ pub async fn reload_and_publish(
         gates.push(app.acquire_fn_gate(fiscal_number).await);
     }
 
-    let mut out = Reloaded::default();
     let mut keep = Vec::new();
     for fiscal_number in &changed {
+        // A late register's fate was decided above: brought up (its new binding is
+        // published, as `TakeNew`) or left out (already in `out.left_out`).
+        if decided.contains(fiscal_number) {
+            continue;
+        }
         // A register without a node state has no shift.
         let shift_closed = node_state::get(app.db(), fiscal_number)
             .await?
@@ -250,7 +488,7 @@ pub async fn reload_and_publish(
             signers(&current, fiscal_number).as_ref(),
             signers(&built, fiscal_number).as_ref(),
             shift_closed,
-            reloader.known_at_start.contains(fiscal_number),
+            known.contains(fiscal_number),
         );
         match verdict {
             Some(Verdict::TakeNew) => out.taken.push(fiscal_number.clone()),
@@ -262,7 +500,17 @@ pub async fn reload_and_publish(
                 keep.push(fiscal_number.clone());
                 out.kept.push(fiscal_number.clone());
             }
-            Some(Verdict::LeaveOut) => out.left_out.push(fiscal_number.clone()),
+            Some(Verdict::LeaveOut) => {
+                out.left_out.push(fiscal_number.clone());
+                late_notes.push((
+                    fiscal_number.clone(),
+                    "REGISTRY_RELOAD_REGISTER_NEEDS_RESTART",
+                    Severity::Warning,
+                    "the register was added after the service started; it is served after a \
+                     restart"
+                        .to_string(),
+                ));
+            }
             None => {}
         }
     }
@@ -309,13 +557,17 @@ pub async fn reload_and_publish(
         )
         .await;
     }
-    for fiscal_number in &out.left_out {
+    for (fiscal_number, event, severity, detail) in &late_notes {
+        note(app, fiscal_number, event, *severity, detail).await;
+    }
+    for fiscal_number in &out.brought_up {
         note(
             app,
             fiscal_number,
-            "REGISTRY_RELOAD_REGISTER_NEEDS_RESTART",
-            Severity::Warning,
-            "the register was added after the service started; it is served after a restart",
+            "REGISTRY_REGISTER_BROUGHT_UP",
+            Severity::Info,
+            "the register was added after the service started and was brought up without a \
+             restart",
         )
         .await;
     }
@@ -350,6 +602,9 @@ pub fn spawn_watch_loop(
         // What the registry in force was built from.
         let mut applied = reloader.built_from.clone();
         let mut deferred: Vec<String> = Vec::new();
+        // The registers the service serves: those of the start, and every one brought up
+        // since — so a register's boot work is done once.
+        let mut known = reloader.known_at_start.clone();
         loop {
             tokio::select! {
                 biased;
@@ -371,16 +626,18 @@ pub fn spawn_watch_loop(
                     if !due {
                         continue;
                     }
-                    match reload_and_publish(&app, &reloader, &live, &publisher).await {
+                    match reload_and_publish_with_known(&app, &reloader, &live, &publisher, &mut known).await {
                         Ok(done) => {
                             tracing::info!(target: "prro::runtime::registry_reload", ?done, "registry watch: reloaded");
-                            // The cashiers' roles of the registers that changed, at once
-                            // rather than at the next half-hourly refresh.
-                            if !done.taken.is_empty() {
+                            // The cashiers' roles of the registers that changed or were
+                            // brought up, at once rather than at the next half-hourly refresh.
+                            let refresh: Vec<String> =
+                                done.taken.iter().chain(&done.brought_up).cloned().collect();
+                            if !refresh.is_empty() {
                                 super::cashier_roles_refresh::refresh_all(
                                     app.db(),
                                     &live.current(),
-                                    &done.taken,
+                                    &refresh,
                                     &shutdown_rx,
                                 )
                                 .await;

@@ -81,8 +81,10 @@ impl<'a> Copy for RuntimeView<'a> {}
 
 /// Boxed `Fn(fn_id) -> Option<RuntimeView>` resolver.  Type alias
 /// keeps the [`ReconciliationRuntime::PerFn`] variant readable
-/// (clippy::type_complexity threshold).
-type RuntimeResolver<'a> = Box<dyn Fn(&str) -> Option<RuntimeView<'a>> + 'a>;
+/// (clippy::type_complexity threshold).  `Send + Sync` so a reconciliation
+/// can run inside a spawned task (a register brought up by the registry
+/// watch loop, `App::bring_up_fn`).
+type RuntimeResolver<'a> = Box<dyn Fn(&str) -> Option<RuntimeView<'a>> + Send + Sync + 'a>;
 
 /// Reconciliation runtime composition surface.  The caller
 /// constructs one and passes it to
@@ -118,7 +120,9 @@ impl<'a> ReconciliationRuntime<'a> {
     /// Build a per-FN runtime with a closure that maps `fn_id` to
     /// `Option<RuntimeView>`.  Use in multi-operator deployments
     /// where each FN may have a distinct operator identity binding.
-    pub fn with_resolver(resolver: impl Fn(&str) -> Option<RuntimeView<'a>> + 'a) -> Self {
+    pub fn with_resolver(
+        resolver: impl Fn(&str) -> Option<RuntimeView<'a>> + Send + Sync + 'a,
+    ) -> Self {
         Self::PerFn(Box::new(resolver))
     }
 
