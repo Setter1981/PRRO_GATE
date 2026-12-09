@@ -17,6 +17,9 @@
 //!   - inbox `REJECTED`/`ERROR` → `Failed` (typed error).
 //!   - inbox `DONE` → MUST find a terminal-accepted fiscal doc; missing or
 //!     non-accepted (drift) → `Failed` (do NOT trust the inbox alone).
+//!     Exception: an OFFLINE-origin doc in a drain state (SENDING/SENT/KVT1/
+//!     KVT2/ERROR_RETRYABLE) — its row was reaped to DONE at
+//!     `OFFLINE_LOCAL_ACK` — answers that `OFFLINE_LOCAL_ACK` completion.
 //!   - inbox `NEW`/`PROCESSING` + fd accepted (`ACK`/`OFFLINE_LOCAL_ACK`) →
 //!     `Completed` (incl. offline: `OFFLINE_LOCAL_ACK` is a client-terminal
 //!     ACCEPTED state, NOT a failure).
@@ -52,6 +55,33 @@ pub enum ReplayResolution {
 /// cannot diverge by construction (a single shared fn).
 pub(crate) fn is_accepted(state: DocState) -> bool {
     matches!(state, DocState::Ack | DocState::OfflineLocalAck)
+}
+
+/// The states an offline-issued doc passes through in the drain AFTER
+/// `OFFLINE_LOCAL_ACK` (ACK excluded — accepted): the send intent, the wire
+/// reply, the two confirmations, and a transient hold for retry.
+fn is_offline_drain_state(state: DocState) -> bool {
+    matches!(
+        state,
+        DocState::Sending
+            | DocState::Sent
+            | DocState::Kvt1
+            | DocState::Kvt2
+            | DocState::ErrorRetryable
+    )
+}
+
+/// Whether the doc of `request_id` is offline-origin (`offline_fiscal_no` set —
+/// the durable discriminator the drain and finalize use too).
+async fn is_offline_origin(pool: &SqlitePool, request_id: &[u8; 16]) -> sqlx::Result<bool> {
+    let hit: Option<i64> = sqlx::query_scalar(
+        "SELECT 1 FROM fiscal_documents \
+         WHERE request_id = ? AND offline_fiscal_no IS NOT NULL LIMIT 1",
+    )
+    .bind(&request_id[..])
+    .fetch_optional(pool)
+    .await?;
+    Ok(hit.is_some())
 }
 
 /// D-R3 SSOT — see [`is_accepted`].
@@ -173,9 +203,32 @@ pub async fn resolve_replay(
     let fd =
         fiscal_documents::terminal_outcome_by_request_id(main_pool, &replayed.request_id).await?;
 
+    // An OFFLINE-origin doc whose row the inbox reaper converged to DONE while
+    // it rested `OFFLINE_LOCAL_ACK` (the receipt was issued, and answered
+    // completed, there) and that the drain is now sending / confirming / holding
+    // for retry.  Read only for that shape (one extra `fiscal_documents` read).
+    let issued_offline_in_drain = match &fd {
+        Some(o) if replayed.status == "DONE" && is_offline_drain_state(o.state) => {
+            is_offline_origin(main_pool, &replayed.request_id).await?
+        }
+        _ => false,
+    };
+
     let resolution = match (replayed.status.as_str(), fd) {
         // DONE must be backed by a terminal-accepted fiscal doc.
         ("DONE", Some(o)) if is_accepted(o.state) => build_accepted(&rid, &o),
+        // ... or by an offline-issued doc on its way through the drain: the
+        // client gets the SAME completed answer it got at `OFFLINE_LOCAL_ACK`
+        // (no DPS id yet), never a failure — the receipt WAS issued.
+        ("DONE", Some(o)) if issued_offline_in_drain => build_accepted(
+            &rid,
+            &TerminalOutcome {
+                state: DocState::OfflineLocalAck,
+                server_fiscal_no: None,
+                first_kvt1_at: None,
+                ..o
+            },
+        ),
         ("DONE", found) => ReplayResolution::Failed(error(
             &rid,
             "INBOX_LEDGER_DRIFT",
