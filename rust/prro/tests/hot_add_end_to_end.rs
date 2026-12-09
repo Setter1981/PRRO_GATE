@@ -644,6 +644,34 @@ async fn a_register_added_after_the_start_set_was_read_is_parked_then_brought_up
     );
 }
 
+/// The registry the service starts with holds the registers of the start set and no other:
+/// one whose rows were written after that set was read is not bound at start (it would be
+/// served around its boot work), and the registers of the set are all still there.
+#[tokio::test]
+async fn the_start_registry_holds_only_the_registers_of_the_start_set() {
+    let Stand { dir, app, .. } = stand().await;
+    register_with_cashier(&app, &dir.path().join("keys"), LATE_FN).await;
+    let main: Arc<dyn DpsChannel> = Arc::new(StubDpsChannel::new(Err(DpsError::Transport(
+        "not used".into(),
+    ))));
+    let build = || async {
+        BindingsRegistry::build_from_db(app.db_secure(), app.db(), Arc::clone(&main), &Keys)
+            .await
+            .unwrap()
+    };
+    let everything = build().await;
+    assert!(
+        everything.get(FN).is_some() && everything.get(LATE_FN).is_some(),
+        "the tables hold both registers"
+    );
+
+    let start_set: std::collections::HashSet<String> = [FN.to_string()].into_iter().collect();
+    let at_start = build().await.only(&start_set);
+    assert!(at_start.get(FN).is_some(), "a register of the start set");
+    assert!(at_start.get(LATE_FN).is_none(), "one added after the read");
+    assert_eq!(at_start.len(), 1);
+}
+
 // ── a register with no listener ────────────────────────────────────────────
 
 #[tokio::test]

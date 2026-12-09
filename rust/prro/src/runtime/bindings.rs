@@ -145,9 +145,7 @@ struct LoadedFn {
     additional: HashMap<String, SigningContext>,
 }
 
-/// Boot-built read-only registry.  Keyed by `fiscal_number`. The default one is empty: it
-/// serves no register.
-#[derive(Default)]
+/// Boot-built read-only registry.  Keyed by `fiscal_number`.
 pub struct BindingsRegistry {
     // Shared, so that a registry built later can keep a register's binding as it was
     // (`kept_from`); a binding is never edited once its registry is built.
@@ -223,6 +221,16 @@ impl BindingsRegistry {
         for fiscal_number in leave_out {
             self.inner.remove(fiscal_number);
         }
+        self
+    }
+
+    /// This registry with only the registers of `registers`. What the service starts with:
+    /// the registers of its start set. One added to the tables after that set was read is
+    /// not bound here — the watch loop binds it when it brings the register up
+    /// (`runtime::registry_reload`), never around its boot work.
+    pub fn only(mut self, registers: &std::collections::HashSet<String>) -> Self {
+        self.inner
+            .retain(|fiscal_number, _| registers.contains(fiscal_number));
         self
     }
 

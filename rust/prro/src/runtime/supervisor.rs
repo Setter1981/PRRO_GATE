@@ -197,12 +197,7 @@ where
         &JksOperatorKeyLoader,
     )
     .await?;
-    let added_since: Vec<String> = registry
-        .fns()
-        .filter(|fiscal_number| !known_at_start.contains(*fiscal_number))
-        .map(str::to_string)
-        .collect();
-    let registry = registry.kept_from(&BindingsRegistry::default(), &[], &added_since);
+    let registry = registry.only(&known_at_start);
 
     // The registry can be rebuilt while the service runs: a cashier added by a settings
     // command beside it is picked up without a restart (`runtime::registry_reload`).
