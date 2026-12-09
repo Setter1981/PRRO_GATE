@@ -526,6 +526,19 @@ pub fn compute_ski(pubkey_compressed: &[u8]) -> [u8; 32] {
     gost_34_311_95(&input)
 }
 
+/// The same identifier hashed with Kupyna-256 (DSTU 7564) instead of GOST 34.311:
+/// `Kupyna-256(04 ‖ len ‖ compressed Q)`. CAs that issue DSTU 4145-with-DSTU 7564
+/// certificates put this in SubjectKeyIdentifier and answer CMP lookups by it —
+/// observed on КНЕДП "Україна" (issuing CA `UA-36865753-2602`), whose key
+/// containers also carry it as the bags' `localKeyId`.
+pub fn compute_ski_kupyna(pubkey_compressed: &[u8]) -> [u8; 32] {
+    let mut input = Vec::with_capacity(2 + pubkey_compressed.len());
+    input.push(0x04);
+    input.push(pubkey_compressed.len() as u8);
+    input.extend_from_slice(pubkey_compressed);
+    crate::core::hash::kupyna_256(&input)
+}
+
 /// Extract the raw compressed DSTU 4145 public key bytes from a
 /// DER-encoded X.509 cert.
 ///

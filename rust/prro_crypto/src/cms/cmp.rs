@@ -242,8 +242,11 @@ fn find_cert_with_ski_iterative(
                     if let Ok(pubkey_bytes) =
                         crate::cms::envelope::extract_cert_pubkey_bytes(cert_slice)
                     {
+                        // Either identifier convention: GOST 34.311 (older
+                        // certificates) or Kupyna-256 (DSTU 7564 certificates).
                         let ski = crate::cms::envelope::compute_ski(&pubkey_bytes);
-                        if ski.as_slice() == expected_ski {
+                        let ski_kupyna = crate::cms::envelope::compute_ski_kupyna(&pubkey_bytes);
+                        if ski.as_slice() == expected_ski || ski_kupyna.as_slice() == expected_ski {
                             return Ok(Some(cert_slice.to_vec()));
                         }
                     }

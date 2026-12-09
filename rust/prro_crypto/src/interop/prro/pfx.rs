@@ -854,10 +854,21 @@ mod tests {
             extracted.certs.len()
         );
         let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
-        let [even, odd] = extracted
+        let candidates = extracted
             .subject_key_id_candidates()
             .expect("a non-degenerate key");
-        eprintln!("SKI candidates (public): {} / {}", hex(&even), hex(&odd));
+        for ski in &candidates {
+            eprintln!("SKI candidate (public): {}", hex(ski));
+        }
+        // The container names its key by the Kupyna-256 identifier (the bags'
+        // `localKeyId`), which is also the CA's SubjectKeyIdentifier: it must be
+        // one of the candidates — this proves byte order and sign end to end.
+        let local_key_id: [u8; 32] = data
+            .windows(2 + 32)
+            .find(|w| w[0] == 0x04 && w[1] == 32 && candidates[2..].iter().any(|c| &w[2..] == c))
+            .map(|w| w[2..].try_into().unwrap())
+            .expect("the container's localKeyId is one of the Kupyna-256 candidates");
+        eprintln!("localKeyId matches candidate: {}", hex(&local_key_id));
         assert!(matches!(
             parse(&data, b"definitely-not-the-password"),
             Err(PfxError::BadPassword)
