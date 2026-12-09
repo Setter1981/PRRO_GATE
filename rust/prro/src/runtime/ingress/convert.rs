@@ -1559,6 +1559,34 @@ pub async fn convert_to_signer_payload(
 /// aggregate a DIFFERENT shift than the one it quiesced. Use this on the
 /// write-path; [`aggregate_z_payload`] (which re-reads `current_shift_id`) is
 /// for the ingest Z arm / utilities only.
+/// The tax rows ONE issued receipt contributes to its shift's Z report: the Z derivation
+/// itself (`derive_z_report_tax_summaries`) applied to that receipt alone, with the tax
+/// configuration it was signed under. JSON array of the Z `tax_summaries` rows (`tx`,
+/// `txpr`, `smi`/`smo` turnover, `txi`/`txo` tax, …). Read-only (the admin page's receipt
+/// view); no write-tx, no network.
+pub async fn receipt_tax_summaries_json(
+    main_pool: &SqlitePool,
+    doc_type: DocType,
+    payload_json: &str,
+    snapshot_id: Option<i64>,
+) -> Result<String, ConvertError> {
+    let mut snapshots: HashMap<i64, TaxResolutionSnapshot> = HashMap::new();
+    if let Some(id) = snapshot_id {
+        let snap = signing_config_snapshots::get_by_id(main_pool, id)
+            .await
+            .map_err(|e| ConvertError::SnapshotLoad {
+                id,
+                detail: e.to_string(),
+            })?;
+        snapshots.insert(id, snap);
+    }
+    let rows = derive_z_report_tax_summaries(
+        &[(doc_type, payload_json.to_string(), snapshot_id)],
+        &snapshots,
+    )?;
+    Ok(serde_json::to_string(&rows).unwrap_or_else(|_| "[]".to_string()))
+}
+
 pub async fn aggregate_z_payload_for_shift(
     main_pool: &SqlitePool,
     fiscal_number: &str,

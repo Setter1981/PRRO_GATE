@@ -336,17 +336,18 @@ async fn documents_the_tax_service_did_not_accept_are_listed_for_reissue() {
     let r = send(&ui.router, get("/kasa/4000000001", Some(&cookie))).await;
     let section = &r.body
         [r.body.find("Чеки, які ДПС не прийняв").unwrap()..r.body.find("<h2>Журнал").unwrap()];
-    assert!(
-        section.contains(">7<") && section.contains(">4711<"),
-        "{section}"
-    );
+    // Local number 7; no code row was seeded, so the offline number reads "unknown" —
+    // our ordinal (4711) is never shown in its place.
+    assert!(section.contains(">7</a>"), "{section}");
+    assert!(section.contains("код невідомий"), "{section}");
+    assert!(!section.contains("4711"), "{section}");
     assert!(section.contains("Хліб житній — 2 × 25,50"), "{section}");
     assert!(section.contains("51,00"), "{section}");
     assert!(section.contains("123,45"), "total: {section}");
-    assert!(section.contains("чек продажу"), "{section}");
+    assert!(section.contains("продаж"), "{section}");
     assert!(section.contains("(УКТЗЕД 1905)"), "{section}");
     assert!(
-        !section.contains(">4712<") && !section.contains(">8<"),
+        !section.contains("4712") && !section.contains(">8</a>") && !section.contains(">9</a>"),
         "{section}"
     );
 }

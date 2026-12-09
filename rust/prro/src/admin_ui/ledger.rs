@@ -1,0 +1,864 @@
+//! Read-only ledger pages: a register's shifts, one shift's documents, one receipt, the
+//! period report — and the backup status block of the overview.
+//!
+//! No total is computed here: a shift's totals are the Z aggregation of that shift
+//! (`convert::aggregate_z_payload_for_shift`, over `counted_in_turnover` receipts), its cash
+//! is `cash_ledger`'s, a receipt's taxes are the Z tax derivation applied to that receipt
+//! (`convert::receipt_tax_summaries_json`), and the period report is `prro period-report`'s
+//! own function (`services::period_report::period_report`). Every value is escaped.
+
+use std::collections::HashMap;
+
+use axum::extract::{Path, Query, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{Html, IntoResponse, Response};
+use chrono::{DateTime, NaiveDate, Utc};
+use serde::Deserialize;
+
+use super::glossary::{self, Tone};
+use super::html::{self, esc, kyiv, kyiv_str, money};
+use super::pages::{
+    active_names, badge, cashier_names, format_qty, internal_error, now, offline_code_html,
+    payload_summary, session, signed_in_page, to_login,
+};
+use super::AdminUiState;
+use crate::db::models::enums::DocType;
+use crate::db::models::ids::ShiftId;
+use crate::db::repositories::fiscal_number_config;
+use crate::db::repositories::register_views::{self, DocumentView, ShiftSummary};
+
+/// Shifts per page.
+pub const SHIFTS_PAGE_SIZE: u32 = 20;
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+fn unhex16(s: &str) -> Option<[u8; 16]> {
+    if s.len() != 32 {
+        return None;
+    }
+    let mut out = [0u8; 16];
+    for (i, chunk) in s.as_bytes().chunks(2).enumerate() {
+        out[i] = u8::from_str_radix(std::str::from_utf8(chunk).ok()?, 16).ok()?;
+    }
+    Some(out)
+}
+
+fn not_found(csrf: &str, what: &str) -> Response {
+    (
+        StatusCode::NOT_FOUND,
+        Html(html::page(
+            "Не знайдено",
+            Some(csrf),
+            None,
+            &format!(
+                "<div class=\"card\"><h1>Не знайдено</h1><p>{}</p><p><a href=\"/\">До списку кас</a></p></div>",
+                esc(what)
+            ),
+        )),
+    )
+        .into_response()
+}
+
+fn bad_request(csrf: &str, what: &str) -> Response {
+    (
+        StatusCode::BAD_REQUEST,
+        Html(html::page(
+            "Помилка запиту",
+            Some(csrf),
+            None,
+            &format!(
+                "<div class=\"card\"><h1>Помилка запиту</h1><p>{}</p></div>",
+                esc(what)
+            ),
+        )),
+    )
+        .into_response()
+}
+
+/// The register must exist; `Err` is the response to return.
+async fn known_register(
+    st: &AdminUiState,
+    csrf: &str,
+    fiscal_number: &str,
+) -> Result<(), Response> {
+    match fiscal_number_config::get(&st.inner.main, fiscal_number).await {
+        Ok(Some(_)) => Ok(()),
+        Ok(None) => Err(not_found(
+            csrf,
+            &format!("Каси {fiscal_number} у шлюзі немає."),
+        )),
+        Err(e) => Err(internal_error("fiscal_number_config", &e)),
+    }
+}
+
+// ───────────────────────────── shift totals ─────────────────────────────
+
+/// What the shift pages show of the shift's Z aggregation (`ZReportOut`).
+#[derive(Debug, Default, Deserialize)]
+struct ZTotals {
+    #[serde(default)]
+    payments: Vec<ZPayment>,
+    #[serde(default)]
+    service_sums: Vec<ZService>,
+    #[serde(default)]
+    sell_count: u64,
+    #[serde(default)]
+    return_count: u64,
+}
+
+#[derive(Debug, Deserialize)]
+struct ZPayment {
+    name: String,
+    sum_in_kop: i64,
+    sum_out_kop: i64,
+}
+
+#[derive(Debug, Deserialize)]
+struct ZService {
+    name: String,
+    sum_in_kop: i64,
+    sum_out_kop: i64,
+}
+
+impl ZTotals {
+    fn sales(&self) -> i64 {
+        self.payments.iter().map(|p| p.sum_in_kop).sum()
+    }
+    fn returns(&self) -> i64 {
+        self.payments.iter().map(|p| p.sum_out_kop).sum()
+    }
+}
+
+/// The shift's totals — the Z aggregation itself; `None` when it cannot be built.
+async fn shift_totals(st: &AdminUiState, fiscal_number: &str, s: &ShiftSummary) -> Option<ZTotals> {
+    let payload = crate::runtime::ingress::convert::aggregate_z_payload_for_shift(
+        &st.inner.main,
+        fiscal_number,
+        ShiftId::from_bytes(s.shift_id),
+    )
+    .await
+    .map_err(|e| {
+        tracing::warn!(target: "prro::admin_ui", error = %e, "shift totals: Z aggregation failed");
+    })
+    .ok()?;
+    serde_json::from_str(&payload.payload_json).ok()
+}
+
+/// Cash in the drawer: the closing cash of a CLOSED shift (written at the close edge),
+/// otherwise derived now from the opening anchor (`cash_ledger::derive_closing_cash`).
+async fn shift_cash(st: &AdminUiState, fiscal_number: &str, s: &ShiftSummary) -> Option<i64> {
+    if s.state == "CLOSED" {
+        return Some(s.cash_balance_kop);
+    }
+    crate::services::cash_ledger::derive_closing_cash(
+        &st.inner.main,
+        fiscal_number,
+        ShiftId::from_bytes(s.shift_id),
+        s.cash_balance_kop,
+    )
+    .await
+    .ok()
+}
+
+fn who(names: &HashMap<String, String>, id: &str) -> String {
+    names.get(id).cloned().unwrap_or_else(|| id.to_string())
+}
+
+fn opt_money(v: Option<i64>) -> String {
+    v.map(|k| esc(&money(k))).unwrap_or_else(|| "—".to_string())
+}
+
+// ───────────────────────────── shifts list ─────────────────────────────
+
+/// `GET /kasa/:fn/zminy` — the register's shifts, newest first.
+pub(super) async fn shifts(
+    State(st): State<AdminUiState>,
+    Path(fiscal_number): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(sess) = session(&st, &headers) else {
+        return to_login();
+    };
+    if let Err(r) = known_register(&st, &sess.csrf, &fiscal_number).await {
+        return r;
+    }
+    let names = match cashier_names(&st).await {
+        Ok(o) => active_names(&o),
+        Err(r) => return r,
+    };
+    let page_no: u32 = q
+        .get("page")
+        .and_then(|p| p.parse().ok())
+        .filter(|p| *p >= 1)
+        .unwrap_or(1)
+        .min(100_000);
+    let mut rows = match register_views::shifts_page(
+        &st.inner.main,
+        &fiscal_number,
+        SHIFTS_PAGE_SIZE + 1,
+        (page_no - 1).saturating_mul(SHIFTS_PAGE_SIZE),
+    )
+    .await
+    {
+        Ok(r) => r,
+        Err(e) => return internal_error("shifts", &e),
+    };
+    let has_older = rows.len() > SHIFTS_PAGE_SIZE as usize;
+    rows.truncate(SHIFTS_PAGE_SIZE as usize);
+    let f = esc(&fiscal_number);
+    let mut body = format!("<p><a href=\"/kasa/{f}\">← Каса {f}</a></p><h1>Зміни каси {f}</h1>");
+    if rows.is_empty() {
+        body.push_str("<div class=\"card\"><p>Змін ще не було.</p></div>");
+    } else {
+        body.push_str(
+            "<div class=\"table-wrap\"><table><thead><tr><th>Z №</th><th>Стан</th>\
+             <th>Відкрито</th><th>Закрито</th><th>Чеків</th><th>Продажі</th>\
+             <th>Повернення</th><th>Готівка</th></tr></thead><tbody>",
+        );
+        for s in &rows {
+            let totals = shift_totals(&st, &fiscal_number, s).await;
+            let cash = shift_cash(&st, &fiscal_number, s).await;
+            body.push_str(&shift_row(&fiscal_number, s, totals.as_ref(), cash, &names));
+        }
+        body.push_str("</tbody></table></div>");
+    }
+    body.push_str("<div class=\"pager\">");
+    if page_no > 1 {
+        body.push_str(&format!(
+            "<a href=\"/kasa/{f}/zminy?page={}\">← Новіші</a>",
+            page_no - 1
+        ));
+    }
+    if has_older {
+        body.push_str(&format!(
+            "<a href=\"/kasa/{f}/zminy?page={}\">Старіші →</a>",
+            page_no + 1
+        ));
+    }
+    body.push_str("</div>");
+    signed_in_page(
+        &st,
+        &sess,
+        &format!("Зміни каси {fiscal_number}"),
+        false,
+        &body,
+    )
+    .await
+}
+
+fn opened_closed(s: &ShiftSummary, names: &HashMap<String, String>) -> (String, String) {
+    let opened = format!(
+        "{}<div class=\"small\">{}</div>",
+        esc(&s
+            .opened_at
+            .as_deref()
+            .map(kyiv_str)
+            .unwrap_or_else(|| "—".into())),
+        esc(&who(names, &s.opened_by_cashier_id))
+    );
+    let closed = match &s.closed_at {
+        Some(t) => format!(
+            "{}<div class=\"small\">{}</div>",
+            esc(&kyiv_str(t)),
+            esc(&who(
+                names,
+                s.closed_by_cashier_id
+                    .as_deref()
+                    .unwrap_or(&s.opened_by_cashier_id)
+            ))
+        ),
+        None => "—".to_string(),
+    };
+    (opened, closed)
+}
+
+fn shift_row(
+    fiscal_number: &str,
+    s: &ShiftSummary,
+    totals: Option<&ZTotals>,
+    cash: Option<i64>,
+    names: &HashMap<String, String>,
+) -> String {
+    let (word, tone) = glossary::shift_state(&s.state).unwrap_or(("невідомий стан", Tone::Warn));
+    let (opened, closed) = opened_closed(s, names);
+    format!(
+        "<tr><td class=\"num\"><a href=\"/kasa/{}/zmina/{}\">{}</a></td><td>{}</td><td>{}</td><td>{}</td>\
+         <td class=\"num\">{}</td><td class=\"num\">{}</td><td class=\"num\">{}</td><td class=\"num\">{}</td></tr>",
+        esc(fiscal_number),
+        esc(&hex(&s.shift_id)),
+        s.z_report_number
+            .map(|z| z.to_string())
+            .unwrap_or_else(|| "відкрити".to_string()),
+        badge(word, tone),
+        opened,
+        closed,
+        totals
+            .map(|t| (t.sell_count + t.return_count).to_string())
+            .unwrap_or_else(|| "—".into()),
+        opt_money(totals.map(ZTotals::sales)),
+        opt_money(totals.map(ZTotals::returns)),
+        opt_money(cash),
+    )
+}
+
+// ───────────────────────────── one shift ─────────────────────────────
+
+/// The number a document is known by: the tax service's fiscal number, else (issued
+/// offline) its offline code — never our ordinal.
+fn number_html(d: &DocumentView) -> String {
+    match (&d.server_fiscal_no, d.offline_origin) {
+        (Some(n), _) => format!("<span class=\"mono\">{}</span>", esc(n)),
+        (None, true) => offline_code_html(d.offline_code.as_deref()),
+        (None, false) => "—".to_string(),
+    }
+}
+
+fn doc_state_badge(d: &DocumentView) -> String {
+    let (w, t) =
+        glossary::doc_state(&d.state, d.offline_origin).unwrap_or(("невідомий стан", Tone::Warn));
+    badge(w, t)
+}
+
+/// `GET /kasa/:fn/zmina/:shift` — one shift and its documents.
+pub(super) async fn shift(
+    State(st): State<AdminUiState>,
+    Path((fiscal_number, shift_hex)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(sess) = session(&st, &headers) else {
+        return to_login();
+    };
+    if let Err(r) = known_register(&st, &sess.csrf, &fiscal_number).await {
+        return r;
+    }
+    let Some(shift_id) = unhex16(&shift_hex) else {
+        return not_found(&sess.csrf, "Такої зміни немає.");
+    };
+    let s = match register_views::shift(&st.inner.main, &fiscal_number, &shift_id).await {
+        Ok(Some(s)) => s,
+        Ok(None) => return not_found(&sess.csrf, "Такої зміни немає."),
+        Err(e) => return internal_error("shift", &e),
+    };
+    let names = match cashier_names(&st).await {
+        Ok(o) => active_names(&o),
+        Err(r) => return r,
+    };
+    let docs =
+        match register_views::shift_documents(&st.inner.main, &fiscal_number, &shift_id).await {
+            Ok(d) => d,
+            Err(e) => return internal_error("shift_documents", &e),
+        };
+    let totals = shift_totals(&st, &fiscal_number, &s).await;
+    let cash = shift_cash(&st, &fiscal_number, &s).await;
+    let f = esc(&fiscal_number);
+    let (word, tone) = glossary::shift_state(&s.state).unwrap_or(("невідомий стан", Tone::Warn));
+    let (opened, closed) = opened_closed(&s, &names);
+    let title = match s.z_report_number {
+        Some(z) => format!("Зміна (Z №{z})"),
+        None => "Зміна".to_string(),
+    };
+    let mut body = format!(
+        "<p><a href=\"/kasa/{f}/zminy\">← Зміни каси {f}</a></p><h1>{}</h1>\
+         <section class=\"card\"><dl><dt>Стан</dt><dd>{}</dd><dt>Відкрито</dt><dd>{opened}</dd>\
+         <dt>Закрито</dt><dd>{closed}</dd><dt>Чеків</dt><dd>{}</dd><dt>Продажі</dt><dd>{}</dd>\
+         <dt>Повернення</dt><dd>{}</dd><dt>Готівка в касі</dt><dd>{}</dd></dl>",
+        esc(&title),
+        badge(word, tone),
+        totals
+            .as_ref()
+            .map(|t| (t.sell_count + t.return_count).to_string())
+            .unwrap_or_else(|| "—".into()),
+        opt_money(totals.as_ref().map(ZTotals::sales)),
+        opt_money(totals.as_ref().map(ZTotals::returns)),
+        opt_money(cash),
+    );
+    if let Some(t) = &totals {
+        if !t.payments.is_empty() {
+            body.push_str("<p class=\"small\">За формами оплати: ");
+            let parts: Vec<String> = t
+                .payments
+                .iter()
+                .map(|p| {
+                    esc(&format!(
+                        "{} — продажі {}, повернення {}",
+                        p.name,
+                        money(p.sum_in_kop),
+                        money(p.sum_out_kop)
+                    ))
+                })
+                .collect();
+            body.push_str(&parts.join("; "));
+            body.push_str("</p>");
+        }
+        for sv in &t.service_sums {
+            body.push_str(&format!(
+                "<p class=\"small\">{}</p>",
+                esc(&format!(
+                    "{}: внесено {}, вилучено {}",
+                    sv.name,
+                    money(sv.sum_in_kop),
+                    money(sv.sum_out_kop)
+                ))
+            ));
+        }
+    }
+    body.push_str("</section><h2>Документи зміни</h2>");
+    if docs.is_empty() {
+        body.push_str("<div class=\"card\"><p>Документів немає.</p></div>");
+    } else {
+        body.push_str(
+            "<div class=\"table-wrap\"><table><thead><tr><th>№</th><th>Час</th><th>Документ</th>\
+             <th>Сума</th><th>Фіскальний номер</th><th>Стан</th></tr></thead><tbody>",
+        );
+        for d in &docs {
+            body.push_str(&format!(
+                "<tr><td class=\"num\"><a href=\"/kasa/{f}/chek/{}\">{}</a></td><td>{}</td><td>{}</td>\
+                 <td class=\"num\">{}</td><td>{}</td><td>{}</td></tr>",
+                esc(&hex(&d.document_id)),
+                d.lnd,
+                esc(&kyiv_str(&d.business_ts)),
+                esc(glossary::doc_type(&d.doc_type).unwrap_or(&d.doc_type)),
+                opt_money(d.total_sum_kop),
+                number_html(d),
+                doc_state_badge(d),
+            ));
+        }
+        body.push_str("</tbody></table></div>");
+    }
+    signed_in_page(&st, &sess, &title, false, &body).await
+}
+
+// ───────────────────────────── one receipt ─────────────────────────────
+
+/// One row of `convert::receipt_tax_summaries_json`.
+#[derive(Debug, Deserialize)]
+struct TaxRow {
+    tx: i64,
+    #[serde(default)]
+    txpr: String,
+    #[serde(default)]
+    smi: i64,
+    #[serde(default)]
+    smo: i64,
+    #[serde(default)]
+    txi: i64,
+    #[serde(default)]
+    txo: i64,
+}
+
+fn receipt_doc_type(t: &str) -> Option<DocType> {
+    match t {
+        "SELL" => Some(DocType::Sell),
+        "RETURN" => Some(DocType::Return),
+        _ => None,
+    }
+}
+
+/// `GET /kasa/:fn/chek/:doc` — one document: items, payments, taxes, numbers.
+pub(super) async fn receipt(
+    State(st): State<AdminUiState>,
+    Path((fiscal_number, doc_hex)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(sess) = session(&st, &headers) else {
+        return to_login();
+    };
+    if let Err(r) = known_register(&st, &sess.csrf, &fiscal_number).await {
+        return r;
+    }
+    let Some(doc_id) = unhex16(&doc_hex) else {
+        return not_found(&sess.csrf, "Такого документа немає.");
+    };
+    let d = match register_views::document(&st.inner.main, &fiscal_number, &doc_id).await {
+        Ok(Some(d)) => d,
+        Ok(None) => return not_found(&sess.csrf, "Такого документа немає."),
+        Err(e) => return internal_error("document", &e),
+    };
+    let names = match cashier_names(&st).await {
+        Ok(o) => active_names(&o),
+        Err(r) => return r,
+    };
+    let f = esc(&fiscal_number);
+    let kind = glossary::doc_type(&d.doc_type).unwrap_or(&d.doc_type);
+    let mut body = String::new();
+    if let Some(sid) = &d.shift_id {
+        body.push_str(&format!(
+            "<p><a href=\"/kasa/{f}/zmina/{}\">← Зміна</a></p>",
+            esc(&hex(sid))
+        ));
+    } else {
+        body.push_str(&format!("<p><a href=\"/kasa/{f}\">← Каса {f}</a></p>"));
+    }
+    let number_line = match (&d.server_fiscal_no, d.offline_origin) {
+        (Some(n), _) => format!(
+            "<span class=\"mono\">{}</span><div class=\"small\">Посилання на сторінку чека в \
+             кабінеті ДПС шлюз поки не формує — перевірте чек за цим номером.</div>",
+            esc(n)
+        ),
+        (None, true) => format!(
+            "{}<div class=\"small\">офлайн-номер (код ДПС); фіскального номера ДПС ще немає</div>",
+            offline_code_html(d.offline_code.as_deref())
+        ),
+        (None, false) => "немає".to_string(),
+    };
+    body.push_str(&format!(
+        "<h1>{} № {}</h1><section class=\"card\"><dl><dt>Час</dt><dd>{}</dd><dt>Стан</dt><dd>{}</dd>\
+         <dt>Фіскальний номер</dt><dd>{number_line}</dd><dt>Сума</dt><dd>{}</dd>{}</dl></section>",
+        esc(kind),
+        d.lnd,
+        esc(&kyiv_str(&d.business_ts)),
+        doc_state_badge(&d),
+        opt_money(d.total_sum_kop),
+        d.signed_by_cashier_id
+            .as_deref()
+            .map(|c| format!("<dt>Касир</dt><dd>{}</dd>", esc(&who(&names, c))))
+            .unwrap_or_default(),
+    ));
+
+    let payload: serde_json::Value =
+        serde_json::from_str(&d.payload_json).unwrap_or(serde_json::Value::Null);
+    if let Some(items) = payload.get("items").and_then(|v| v.as_array()) {
+        body.push_str(
+            "<h2>Товари</h2><div class=\"table-wrap\"><table><thead><tr><th>Назва</th>\
+             <th>Кількість</th><th>Ціна</th><th>Сума</th><th>УКТЗЕД</th><th>Акцизні марки</th>\
+             </tr></thead><tbody>",
+        );
+        for it in items {
+            let s = |k: &str| it.get(k).and_then(|v| v.as_str()).unwrap_or("");
+            let n = |k: &str| it.get(k).and_then(|v| v.as_i64());
+            let stamps: Vec<String> = it
+                .get("excise_stamps")
+                .and_then(|v| v.as_array())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|x| x.as_str())
+                        .map(|x| format!("<div class=\"mono\">{}</div>", esc(x)))
+                        .collect()
+                })
+                .unwrap_or_default();
+            body.push_str(&format!(
+                "<tr><td>{}</td><td class=\"num\">{}</td><td class=\"num\">{}</td>\
+                 <td class=\"num\">{}</td><td class=\"mono\">{}</td><td>{}</td></tr>",
+                esc(s("name")),
+                esc(&n("quantity_thousandths")
+                    .map(format_qty)
+                    .unwrap_or_default()),
+                opt_money(n("price_kop")),
+                opt_money(n("sum_kop")),
+                esc(s("uktzed")),
+                stamps.join("")
+            ));
+        }
+        body.push_str("</tbody></table></div>");
+    }
+    if let Some(pays) = payload.get("payments").and_then(|v| v.as_array()) {
+        body.push_str(
+            "<h2>Оплата</h2><div class=\"table-wrap\"><table><thead><tr><th>Форма</th>\
+             <th>Сума</th><th>Дані картки / термінала</th></tr></thead><tbody>",
+        );
+        for p in pays {
+            let slip: Vec<String> = ["pa", "pb", "pc", "pd", "pe", "psnm", "rrn"]
+                .into_iter()
+                .filter_map(|k| {
+                    let v = p.get(k)?.as_str()?;
+                    Some(format!(
+                        "<div class=\"small\">{}: {}</div>",
+                        esc(glossary::slip_field(k).unwrap_or(k)),
+                        esc(v)
+                    ))
+                })
+                .collect();
+            body.push_str(&format!(
+                "<tr><td>{}</td><td class=\"num\">{}</td><td>{}</td></tr>",
+                esc(p.get("name").and_then(|v| v.as_str()).unwrap_or("")),
+                opt_money(p.get("sum_kop").and_then(|v| v.as_i64())),
+                slip.join("")
+            ));
+        }
+        body.push_str("</tbody></table></div>");
+    }
+    if let Some(dt) = receipt_doc_type(&d.doc_type) {
+        match crate::runtime::ingress::convert::receipt_tax_summaries_json(
+            &st.inner.main,
+            dt,
+            &d.payload_json,
+            d.signing_config_snapshot_id,
+        )
+        .await
+        .ok()
+        .and_then(|j| serde_json::from_str::<Vec<TaxRow>>(&j).ok())
+        {
+            Some(rows) if !rows.is_empty() => {
+                body.push_str(
+                    "<h2>Податки</h2><div class=\"table-wrap\"><table><thead><tr><th>Група</th>\
+                     <th>Ставка</th><th>Обіг</th><th>Податок</th></tr></thead><tbody>",
+                );
+                for t in rows {
+                    let (turnover, tax) = if dt == DocType::Return {
+                        (t.smo, t.txo)
+                    } else {
+                        (t.smi, t.txi)
+                    };
+                    body.push_str(&format!(
+                        "<tr><td class=\"num\">{}</td><td class=\"num\">{}</td><td class=\"num\">{}</td>\
+                         <td class=\"num\">{}</td></tr>",
+                        t.tx,
+                        esc(&if t.txpr.is_empty() { "—".to_string() } else { format!("{}%", t.txpr) }),
+                        esc(&money(turnover)),
+                        esc(&money(tax)),
+                    ));
+                }
+                body.push_str("</tbody></table></div>");
+            }
+            Some(_) => body.push_str("<h2>Податки</h2><p class=\"small\">Без податкових груп.</p>"),
+            None => body.push_str(
+                "<h2>Податки</h2><p class=\"small\">Податки цього чека не вдалося вивести.</p>",
+            ),
+        }
+    } else if payload.get("items").is_none() {
+        let summary = payload_summary(Some(&d.payload_json));
+        if !summary.is_empty() {
+            body.push_str(&format!(
+                "<h2>Зміст</h2><p class=\"small\">{}</p>",
+                esc(&summary)
+            ));
+        }
+    }
+    signed_in_page(&st, &sess, &format!("{kind} № {}", d.lnd), false, &body).await
+}
+
+// ───────────────────────────── period report ─────────────────────────────
+
+/// `GET /kasa/:fn/zvit?from=YYYY-MM-DD&to=YYYY-MM-DD` — `prro period-report` on screen.
+pub(super) async fn period(
+    State(st): State<AdminUiState>,
+    Path(fiscal_number): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(sess) = session(&st, &headers) else {
+        return to_login();
+    };
+    if let Err(r) = known_register(&st, &sess.csrf, &fiscal_number).await {
+        return r;
+    }
+    let today = now(&st)
+        .with_timezone(&chrono_tz::Europe::Kiev)
+        .date_naive();
+    let day = |k: &str| -> Result<NaiveDate, ()> {
+        match q.get(k).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+            None => Ok(today),
+            Some(s) => NaiveDate::parse_from_str(s, "%Y-%m-%d").map_err(|_| ()),
+        }
+    };
+    let (Ok(from), Ok(to)) = (day("from"), day("to")) else {
+        return bad_request(&sess.csrf, "Дати мають бути у форматі РРРР-ММ-ДД.");
+    };
+    let f = esc(&fiscal_number);
+    let mut body = format!(
+        "<p><a href=\"/kasa/{f}\">← Каса {f}</a></p><h1>Звіт за період — каса {f}</h1>\
+         <form method=\"get\" action=\"/kasa/{f}/zvit\" class=\"pager\">\
+         <div><label for=\"from\">з (дата за Києвом)</label><input id=\"from\" name=\"from\" type=\"date\" value=\"{}\"></div>\
+         <div><label for=\"to\">по</label><input id=\"to\" name=\"to\" type=\"date\" value=\"{}\"></div>\
+         <div><button type=\"submit\">Показати</button></div></form>",
+        esc(&from.to_string()),
+        esc(&to.to_string()),
+    );
+    let report = match crate::services::period_report::period_report(
+        &st.inner.main,
+        &fiscal_number,
+        from,
+        to,
+    )
+    .await
+    {
+        Ok(r) => r,
+        Err(crate::services::period_report::PeriodReportError::InvertedPeriod { .. }) => {
+            return bad_request(&sess.csrf, "Кінець періоду раніше за його початок.");
+        }
+        Err(e) => return internal_error("period_report", &e),
+    };
+    body.push_str(&format!(
+        "<section class=\"card\"><dl><dt>Z-звітів</dt><dd>{}</dd><dt>Чеків продажу</dt><dd>{}</dd>\
+         <dt>Чеків повернення</dt><dd>{}</dd></dl></section>",
+        report.z_count, report.sell_count, report.return_count
+    ));
+    if !report.z_reports.is_empty() {
+        body.push_str(
+            "<h2>Z-звіти</h2><div class=\"table-wrap\"><table><thead><tr><th>Z №</th>\
+             <th>Дата</th><th>Номер документа</th></tr></thead><tbody>",
+        );
+        for z in &report.z_reports {
+            // The number by the document itself: the tax service's, else its offline code —
+            // `PeriodZ::fiscal_number_of_document` falls back to our ordinal, never shown.
+            let number = match register_views::document_by_lnd(
+                &st.inner.main,
+                &fiscal_number,
+                z.local_number,
+            )
+            .await
+            {
+                Ok(Some(d)) => number_html(&d),
+                _ => "—".to_string(),
+            };
+            body.push_str(&format!(
+                "<tr><td class=\"num\">{}</td><td>{}</td><td>{}</td></tr>",
+                z.z_report_number
+                    .map(|n| n.to_string())
+                    .unwrap_or_else(|| "—".into()),
+                esc(&z.date),
+                number
+            ));
+        }
+        body.push_str("</tbody></table></div>");
+    }
+    body.push_str(
+        "<h2>За формами оплати</h2><div class=\"table-wrap\"><table><thead><tr><th>Форма</th>\
+         <th>Продажі</th><th>Повернення</th></tr></thead><tbody>",
+    );
+    let (mut pin, mut pout) = (0i64, 0i64);
+    for p in &report.payments {
+        pin = pin.saturating_add(p.sum_in_kop);
+        pout = pout.saturating_add(p.sum_out_kop);
+        body.push_str(&format!(
+            "<tr><td>{}</td><td class=\"num\">{}</td><td class=\"num\">{}</td></tr>",
+            esc(&p.name),
+            esc(&money(p.sum_in_kop)),
+            esc(&money(p.sum_out_kop))
+        ));
+    }
+    body.push_str(&format!(
+        "<tr><th>Разом</th><th class=\"num\">{}</th><th class=\"num\">{}</th></tr></tbody></table></div>",
+        esc(&money(pin)),
+        esc(&money(pout))
+    ));
+    body.push_str(
+        "<h2>За податковими групами</h2><div class=\"table-wrap\"><table><thead><tr><th>Група</th>\
+         <th>Ставка</th><th>Обіг продажів</th><th>Обіг повернень</th><th>Податок з продажів</th>\
+         <th>Податок з повернень</th></tr></thead><tbody>",
+    );
+    let mut sums = [0i64; 4];
+    for t in &report.tax_summaries {
+        for (acc, v) in sums.iter_mut().zip([t.smi, t.smo, t.txi, t.txo]) {
+            *acc = acc.saturating_add(v);
+        }
+        body.push_str(&format!(
+            "<tr><td class=\"num\">{}</td><td class=\"num\">{}</td><td class=\"num\">{}</td>\
+             <td class=\"num\">{}</td><td class=\"num\">{}</td><td class=\"num\">{}</td></tr>",
+            t.tx,
+            esc(&if t.txpr.is_empty() {
+                "—".to_string()
+            } else {
+                format!("{}%", t.txpr)
+            }),
+            esc(&money(t.smi)),
+            esc(&money(t.smo)),
+            esc(&money(t.txi)),
+            esc(&money(t.txo))
+        ));
+    }
+    body.push_str(&format!(
+        "<tr><th colspan=\"2\">Разом</th><th class=\"num\">{}</th><th class=\"num\">{}</th>\
+         <th class=\"num\">{}</th><th class=\"num\">{}</th></tr></tbody></table></div>",
+        esc(&money(sums[0])),
+        esc(&money(sums[1])),
+        esc(&money(sums[2])),
+        esc(&money(sums[3]))
+    ));
+    for s in &report.service_cash {
+        body.push_str(&format!(
+            "<p class=\"small\">{}</p>",
+            esc(&format!(
+                "Службові: {} — внесено {}, вилучено {}",
+                s.name,
+                money(s.sum_in_kop),
+                money(s.sum_out_kop)
+            ))
+        ));
+    }
+    if let Some(a) = &report.cash_advances {
+        body.push_str(&format!(
+            "<p class=\"small\">{}</p>",
+            esc(&format!(
+                "Видача готівки за карткою: {} операцій на {}",
+                a.count,
+                money(a.sum_kop)
+            ))
+        ));
+    }
+    body.push_str(
+        "<p class=\"small\">Ті самі числа, що й у команді «prro period-report»: сума Z-звітів \
+         періоду.</p>",
+    );
+    signed_in_page(
+        &st,
+        &sess,
+        &format!("Звіт за період — каса {fiscal_number}"),
+        false,
+        &body,
+    )
+    .await
+}
+
+// ───────────────────────────── backups ─────────────────────────────
+
+/// The overview's backup block: the last snapshot of each database (from the snapshot
+/// files the backup loop keeps — a file exists only after its integrity check passed).
+pub(super) fn backup_section(st: &AdminUiState, now: DateTime<Utc>) -> String {
+    let Some(cfg) = &st.inner.backup else {
+        return String::new();
+    };
+    let mut out = String::from("<h2>Резервні копії</h2><section class=\"card\">");
+    if !cfg.enabled {
+        out.push_str(&format!(
+            "<p>{}</p></section>",
+            badge("резервне копіювання вимкнене", Tone::Warn)
+        ));
+        return out;
+    }
+    let interval = i64::try_from(cfg.interval_seconds).unwrap_or(i64::MAX / 4);
+    out.push_str("<dl>");
+    for (label, title) in [("main", "Основна база"), ("secure", "Захищена база")]
+    {
+        let line = match crate::db::backup::latest_snapshot(&cfg.dir, label) {
+            None => badge("копій ще немає", Tone::Warn),
+            Some((stamp, bytes)) => {
+                let at = stamp.and_utc();
+                let late = (now - at).num_seconds() > interval.saturating_mul(2) + 300;
+                let word = if late {
+                    "давно не було нової копії — перевірте місце на диску і журнал служби"
+                } else {
+                    "гаразд"
+                };
+                format!(
+                    "{} <span class=\"small\">{} · {} КБ</span>",
+                    badge(word, if late { Tone::Bad } else { Tone::Ok }),
+                    esc(&kyiv(at)),
+                    bytes / 1024
+                )
+            }
+        };
+        out.push_str(&format!("<dt>{title}</dt><dd>{line}</dd>"));
+    }
+    out.push_str(&format!(
+        "</dl><p class=\"small\">Копія робиться кожні {} хв.</p></section>",
+        interval / 60
+    ));
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unhex16_round_trip_and_refusals() {
+        let id = [0xABu8; 16];
+        assert_eq!(unhex16(&hex(&id)), Some(id));
+        assert_eq!(unhex16("ab"), None);
+        assert_eq!(unhex16(&"zz".repeat(16)), None);
+    }
+}

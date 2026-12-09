@@ -26,6 +26,7 @@
 
 pub mod glossary;
 pub mod html;
+mod ledger;
 mod pages;
 pub mod pin;
 pub mod security;
@@ -43,7 +44,7 @@ use sqlx::SqlitePool;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 
-use crate::config::AdminUiCfg;
+use crate::config::{AdminUiCfg, BackupCfg};
 use crate::runtime::bindings::RegistryHandle;
 use crate::services::time_budget::{Clock, SystemClock};
 
@@ -127,9 +128,20 @@ struct Inner {
     pin_gate: tokio::sync::Mutex<()>,
     clock: Arc<dyn Clock>,
     kdf_iterations: u32,
+    /// The backup settings, when the page should report on the backups.
+    backup: Option<BackupCfg>,
 }
 
 impl AdminUiState {
+    /// Report on the backups the supervisor's backup loop writes (`[backup]`). Call on a
+    /// freshly built state (before it is cloned).
+    pub fn with_backup(mut self, cfg: BackupCfg) -> Self {
+        if let Some(inner) = Arc::get_mut(&mut self.inner) {
+            inner.backup = Some(cfg);
+        }
+        self
+    }
+
     /// Production state for a listener bound at `bound`.
     pub fn new(
         main: SqlitePool,
@@ -167,6 +179,7 @@ impl AdminUiState {
                 pin_gate: tokio::sync::Mutex::new(()),
                 clock,
                 kdf_iterations,
+                backup: None,
             }),
         }
     }
@@ -177,6 +190,10 @@ pub fn router(state: AdminUiState) -> Router {
     Router::new()
         .route("/", get(pages::overview))
         .route("/kasa/:fn", get(pages::register))
+        .route("/kasa/:fn/zminy", get(ledger::shifts))
+        .route("/kasa/:fn/zmina/:shift", get(ledger::shift))
+        .route("/kasa/:fn/chek/:doc", get(ledger::receipt))
+        .route("/kasa/:fn/zvit", get(ledger::period))
         .route("/login", get(pages::login_form).post(pages::login_post))
         .route("/logout", axum::routing::post(pages::logout))
         .route("/pin", get(pages::pin_form).post(pages::pin_post))

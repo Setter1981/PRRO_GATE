@@ -678,7 +678,8 @@ where
             app.db_secure().clone(),
             Some(live.clone()),
             bound,
-        );
+        )
+        .with_backup(app.config().backup.clone());
         tracing::info!(
             target: "prro::runtime::supervisor",
             %bound,

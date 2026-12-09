@@ -109,18 +109,51 @@ pub fn severity(s: &str) -> (&'static str, Tone) {
 /// `fiscal_documents.doc_type`.
 pub fn doc_type(t: &str) -> Option<&'static str> {
     Some(match t {
-        "SELL" => "чек продажу",
-        "RETURN" => "чек повернення",
+        "SELL" => "продаж",
+        "RETURN" => "повернення",
         "SHIFT_OPEN" => "відкриття зміни",
         "SHIFT_CLOSE" => "закриття зміни",
         "Z_REPORT" => "Z-звіт",
         "X_REPORT" => "X-звіт",
         "SERVICE_IN" => "службове внесення",
-        "SERVICE_OUT" => "службова видача",
+        "SERVICE_OUT" => "службове вилучення",
         "CASH_WITHDRAWAL" => "видача готівки",
         "CASH_ADVANCE_EPZ" => "видача готівки за карткою",
         "OFFLINE_SESSION_BEGIN" => "початок офлайн-сесії",
         "OFFLINE_SESSION_END" => "кінець офлайн-сесії",
+        _ => return None,
+    })
+}
+
+/// `fiscal_documents.state` in words. `offline_origin` — the document was issued offline
+/// (then `SENDING`…`KVT2` mean it is being delivered, not that it was just issued).
+pub fn doc_state(state: &str, offline_origin: bool) -> Option<(&'static str, Tone)> {
+    Some(match (state, offline_origin) {
+        ("ACK", _) => ("прийнято", Tone::Ok),
+        ("SENT" | "KVT1" | "KVT2", false) => ("прийнято", Tone::Ok),
+        ("SENT" | "KVT1" | "KVT2" | "SENDING", true) => ("досилається", Tone::Info),
+        ("SENDING", false) => ("надсилається", Tone::Info),
+        ("OFFLINE_LOCAL_ACK", _) => ("офлайн", Tone::Info),
+        ("ERROR_RETRYABLE", _) => ("досилається", Tone::Warn),
+        ("REJECTED", _) => ("не прийнято", Tone::Bad),
+        ("REQUIRES_MANUAL_RECONCILIATION", _) => ("не прийнято — потрібна людина", Tone::Bad),
+        ("CANCELLED", _) => ("скасовано", Tone::Neutral),
+        ("ABORTED", _) => ("не видано", Tone::Neutral),
+        ("PREPARED" | "SIGNED" | "ENCRYPTED", _) => ("готується", Tone::Info),
+        _ => return None,
+    })
+}
+
+/// A payment slip field (`pa`…`rrn` of a card payment) in words.
+pub fn slip_field(key: &str) -> Option<&'static str> {
+    Some(match key {
+        "pa" => "еквайр",
+        "pb" => "термінал",
+        "pc" => "тип операції",
+        "pd" => "картка",
+        "pe" => "код авторизації",
+        "psnm" => "платіжна система",
+        "rrn" => "RRN",
         _ => return None,
     })
 }

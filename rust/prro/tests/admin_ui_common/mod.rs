@@ -45,6 +45,11 @@ pub struct Ui {
 }
 
 pub async fn ui() -> Ui {
+    ui_with(None).await
+}
+
+/// [`ui`] with the backup block of the overview reporting on `backup`.
+pub async fn ui_with(backup: Option<prro::config::BackupCfg>) -> Ui {
     let dir = tempfile::tempdir().expect("tempdir");
     let main = open_pool(&dir.path().join("main.db")).await.expect("main");
     let secure = open_secure_pool(&dir.path().join("secure.db"))
@@ -60,6 +65,10 @@ pub async fn ui() -> Ui {
         clock.clone(),
         10,
     );
+    let state = match backup {
+        Some(cfg) => state.with_backup(cfg),
+        None => state,
+    };
     Ui {
         _dir: dir,
         main,

@@ -31,15 +31,15 @@ const REFRESH_SECS: u32 = 15;
 
 type FormMap = Form<HashMap<String, String>>;
 
-fn now(st: &AdminUiState) -> DateTime<Utc> {
+pub(super) fn now(st: &AdminUiState) -> DateTime<Utc> {
     st.inner.clock.now_utc()
 }
 
-fn to_login() -> Response {
+pub(super) fn to_login() -> Response {
     Redirect::to("/login").into_response()
 }
 
-fn internal_error(what: &str, err: &dyn std::fmt::Display) -> Response {
+pub(super) fn internal_error(what: &str, err: &dyn std::fmt::Display) -> Response {
     tracing::error!(target: "prro::admin_ui", read = what, error = %err, "admin UI read failed");
     (
         StatusCode::INTERNAL_SERVER_ERROR,
@@ -54,7 +54,7 @@ fn internal_error(what: &str, err: &dyn std::fmt::Display) -> Response {
         .into_response()
 }
 
-fn badge(word: &str, tone: Tone) -> String {
+pub(super) fn badge(word: &str, tone: Tone) -> String {
     format!(
         "<span class=\"badge {}\">{}</span>",
         tone.class(),
@@ -63,13 +63,13 @@ fn badge(word: &str, tone: Tone) -> String {
 }
 
 /// The signed-in session, or `None` → the caller redirects to the sign-in page.
-fn session(st: &AdminUiState, headers: &HeaderMap) -> Option<Session> {
+pub(super) fn session(st: &AdminUiState, headers: &HeaderMap) -> Option<Session> {
     st.inner.sessions.current(headers, now(st))
 }
 
 /// A signed-in page, with the default-PIN banner when the factory PIN is in force (the
 /// overview then does not auto-refresh, so the banner's form is not wiped while typing).
-async fn signed_in_page(
+pub(super) async fn signed_in_page(
     st: &AdminUiState,
     sess: &Session,
     title: &str,
@@ -199,7 +199,9 @@ async fn register_view(st: &AdminUiState, cfg: FnConfig) -> Result<RegisterView,
 }
 
 /// Names of a register's active operators by `operator_id`.
-async fn cashier_names(st: &AdminUiState) -> Result<Vec<operators::OperatorRow>, Response> {
+pub(super) async fn cashier_names(
+    st: &AdminUiState,
+) -> Result<Vec<operators::OperatorRow>, Response> {
     operators::list_all(&st.inner.secure)
         .await
         .map_err(|e| internal_error("operators", &e))
@@ -399,7 +401,7 @@ fn month_tone(used_secs: i64) -> Tone {
     }
 }
 
-fn active_names(rows: &[operators::OperatorRow]) -> HashMap<String, String> {
+pub(super) fn active_names(rows: &[operators::OperatorRow]) -> HashMap<String, String> {
     rows.iter()
         .filter(|r| r.is_active)
         .map(|r| (r.operator_id.clone(), r.name.clone()))
@@ -436,6 +438,7 @@ pub(super) async fn overview(State(st): State<AdminUiState>, headers: HeaderMap)
         }
         body.push_str("</div>");
     }
+    body.push_str(&super::ledger::backup_section(&st, now));
     body.push_str(&format!(
         "<p class=\"small\">Оновлено {} (Київ).</p>",
         esc(&kyiv_secs(now))
@@ -488,6 +491,11 @@ pub(super) async fn register(
         esc(&fiscal_number)
     );
     body.push_str(&card(&view, &names, now, false));
+    body.push_str(&format!(
+        "<p class=\"pager\"><a href=\"/kasa/{0}/zminy\">Зміни та чеки →</a>\
+         <a href=\"/kasa/{0}/zvit\">Звіт за період →</a></p>",
+        esc(&fiscal_number)
+    ));
 
     // Cashiers.
     let roles = match cashier_roles::list(&st.inner.main, &fiscal_number).await {
@@ -569,13 +577,16 @@ pub(super) async fn register(
         body.push_str("<div class=\"card\"><p>Таких чеків немає.</p></div>");
     } else {
         body.push_str(
-            "<p class=\"small\">Ці документи видано офлайн, але ДПС їх не прийняла. \
-             Їх треба пробити ще раз онлайн — нижче все, що для цього потрібно.</p>\
-             <div class=\"table-wrap\"><table><thead><tr><th>Локальний №</th><th>Офлайн №</th>\
+            "<p class=\"small\">Ці документи видано офлайн, але ДПС їх не зареєструвала: одні вона \
+             не прийняла, інші скасовано разом із відхиленим (наступні чеки тієї ж офлайн-сесії). \
+             Покупці мають ці чеки на руках — їх треба пробити ще раз онлайн; нижче все, що для \
+             цього потрібно.</p>\
+             <div class=\"table-wrap\"><table><thead><tr><th>Локальний №</th>\
+             <th>Офлайн-номер (код ДПС)</th><th>Чому</th>\
              <th>Документ</th><th>Час</th><th>Сума</th><th>Товари</th></tr></thead><tbody>",
         );
         for d in &held {
-            body.push_str(&held_row(d));
+            body.push_str(&held_row(&fiscal_number, d));
         }
         body.push_str("</tbody></table></div>");
     }
@@ -634,13 +645,30 @@ pub(super) async fn register(
     signed_in_page(&st, &sess, &format!("Каса {fiscal_number}"), false, &body).await
 }
 
-fn held_row(d: &HeldOfflineDocument) -> String {
+/// The offline fiscal number as shown: the tax service's code, never our ordinal.
+pub(super) fn offline_code_html(code: Option<&str>) -> String {
+    match code {
+        Some(c) => format!("<span class=\"mono\">{}</span>", esc(c)),
+        None => "<span class=\"small\">код невідомий</span>".to_string(),
+    }
+}
+
+fn held_row(fiscal_number: &str, d: &HeldOfflineDocument) -> String {
     let items = items_html(&d.payload_json);
+    let why = if d.cancelled_with_rejected {
+        badge("скасовано разом із відхиленим", Tone::Warn)
+    } else {
+        badge("не прийнято", Tone::Bad)
+    };
+    let doc_hex: String = d.document_id.iter().map(|b| format!("{b:02x}")).collect();
     format!(
-        "<tr><td class=\"num\">{}</td><td class=\"num\">{}</td><td>{}</td><td>{}</td>\
+        "<tr><td class=\"num\"><a href=\"/kasa/{}/chek/{}\">{}</a></td><td>{}</td><td>{}</td><td>{}</td><td>{}</td>\
          <td class=\"num\">{}</td><td>{}</td></tr>",
+        esc(fiscal_number),
+        esc(&doc_hex),
         d.lnd,
-        d.offline_fiscal_no,
+        offline_code_html(d.offline_code.as_deref()),
+        why,
         esc(glossary::doc_type(&d.doc_type).unwrap_or(&d.doc_type)),
         esc(&kyiv_str(&d.business_ts)),
         d.total_sum_kop
@@ -681,7 +709,7 @@ fn items_html(payload_json: &str) -> String {
     out
 }
 
-fn format_qty(thousandths: i64) -> String {
+pub(super) fn format_qty(thousandths: i64) -> String {
     if thousandths % 1000 == 0 {
         (thousandths / 1000).to_string()
     } else {
