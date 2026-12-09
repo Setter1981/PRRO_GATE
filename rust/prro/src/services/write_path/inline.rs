@@ -28,7 +28,7 @@ use sqlx::SqlitePool;
 use tokio::sync::OwnedMutexGuard;
 
 use crate::db::models::enums::{DocState, DocType, NodeMode, Severity, ShiftState};
-use crate::db::models::ids::DocumentId;
+use crate::db::models::ids::{DocumentId, OfflineSessionId};
 use crate::db::repositories::audit_log;
 use crate::db::repositories::fiscal_documents::{self, TerminalOutcome};
 use crate::db::repositories::ingress_inbox::{self, InboxRow};
@@ -1303,16 +1303,85 @@ async fn run_staged(
 /// its own `run_staged` sign stage, outside every write tx).  The caller's FN
 /// gate is held across this whole `run_staged` scope (no re-lock).
 ///
-/// B10 — the DETERMINISTIC synthetic `request_id` for the session-BEGIN
-/// (`sha256("b10-begin-<fn>")[..16]`).  One per FN, stamped at mint; the
+/// B10 — the DETERMINISTIC synthetic inbox `idempotency_key` of an offline
+/// session's BEGIN: `b10-begin-<fn>-<offline_session_id hex>`.
+///
+/// One per OFFLINE SESSION, not per FN: the former per-FN key
+/// (`b10-begin-<fn>`) made every later session of a register find the FIRST
+/// session's BEGIN (ACK) and mint none, so its offline docs reached the DPS
+/// without a session BEGIN (`-5 "offline id in online mode"`, 2026-12-09
+/// rehearsal).  A BEGIN minted under the old key is never read as a later
+/// session's BEGIN (different key → different `request_id`).
+fn begin_idempotency_key(fiscal_number: &str, session_id: OfflineSessionId) -> String {
+    format!(
+        "b10-begin-{fiscal_number}-{}",
+        hex_encode_lower(session_id.as_bytes())
+    )
+}
+
+/// B10 — the DETERMINISTIC synthetic `request_id` of an offline session's
+/// BEGIN (`sha256(begin_idempotency_key)[..16]`).  Stamped at mint; the
 /// crash-safe idempotency anchor shared by `ensure_offline_session_begin`'s
-/// existence probe and `mint_offline_session_begin`'s inbox/doc insert.
-fn begin_request_id(fiscal_number: &str) -> [u8; 16] {
-    let idem = format!("b10-begin-{fiscal_number}");
+/// existence probe, `enforce_offline_close_reserve`'s BEGIN-present probe and
+/// `mint_offline_session_begin`'s inbox/doc insert — all keyed on the active
+/// OPEN session, so a crashed PREPARED/SIGNED BEGIN of the CURRENT session is
+/// found (no double mint) while a previous session's BEGIN is not.
+fn begin_request_id(fiscal_number: &str, session_id: OfflineSessionId) -> [u8; 16] {
+    let idem = begin_idempotency_key(fiscal_number, session_id);
     let h: [u8; 32] = <sha2::Sha256 as sha2::Digest>::digest(idem.as_bytes()).into();
     let mut r = [0u8; 16];
     r.copy_from_slice(&h[..16]);
     r
+}
+
+/// B10 — the state of the active offline session's BEGIN (`None` = it has none).
+///
+/// Keyed on the per-session [`begin_request_id`].  Upgrade bridge, read-only: a
+/// BEGIN minted before per-session ids carries the former per-register id
+/// `sha256("b10-begin-<fn>")[..16]`; it is THIS session's BEGIN only when its
+/// document is stamped with this session (`offline_session_id`, set at sign) —
+/// a previous session's BEGIN under that id is not.  Shared by both BEGIN
+/// probes (`ensure_offline_session_begin`, `enforce_offline_close_reserve`).
+async fn session_begin_state_tx(
+    tx: &mut crate::db::tx::WriteTxConn<'_>,
+    fiscal_number: &str,
+    session_id: OfflineSessionId,
+) -> sqlx::Result<Option<DocState>> {
+    let current = begin_request_id(fiscal_number, session_id);
+    if let Some(state) = fiscal_documents::doc_state_by_request_id_tx(tx, &current).await? {
+        return Ok(Some(state));
+    }
+    let legacy: [u8; 32] =
+        <sha2::Sha256 as sha2::Digest>::digest(format!("b10-begin-{fiscal_number}").as_bytes())
+            .into();
+    let state: Option<DbDocState> = sqlx::query_scalar(
+        "SELECT state FROM fiscal_documents \
+         WHERE request_id = ? AND offline_session_id = ? LIMIT 1",
+    )
+    .bind(&legacy[..16])
+    .bind(crate::db::types::DbOfflineSessionId(session_id))
+    .fetch_optional(&mut **tx)
+    .await?;
+    if let Some(w) = state {
+        return Ok(Some(w.0));
+    }
+    // The fail-closed backstop the dropped `ux_fd_active_offline_boundary`
+    // (migration 043) gave against a BEGIN the id probes do not recognise: a
+    // BEGIN of the CURRENT shift resting below OLA (a crash mid-mint / mid-sign)
+    // still blocks — no doc may sign past a non-issued BEGIN.  An issued BEGIN of
+    // the shift (an earlier session's) no longer does.
+    let stuck: Option<DbDocState> = sqlx::query_scalar(
+        "SELECT fd.state FROM fiscal_documents fd \
+         JOIN node_state ns ON ns.fiscal_number = fd.fiscal_number \
+         WHERE fd.fiscal_number = ? AND fd.doc_type = 'OFFLINE_SESSION_BEGIN' \
+           AND fd.shift_id = ns.current_shift_id \
+           AND fd.state IN ('PREPARED','SIGNED','ENCRYPTED','SENDING','ERROR_RETRYABLE') \
+         LIMIT 1",
+    )
+    .bind(fiscal_number)
+    .fetch_optional(&mut **tx)
+    .await?;
+    Ok(stuck.map(|w| w.0))
 }
 
 /// T2 (RULING 3.5) — the offline code CLOSE-RESERVE gate.
@@ -1399,19 +1468,18 @@ async fn enforce_offline_close_reserve(
     }
 
     let fn_owned = fiscal_number.to_string();
-    let begin_rid = begin_request_id(fiscal_number);
     // One atomic read snapshot: (has active OPEN session, free code count, BEGIN
     // state).  `None` for the whole tuple ⇒ no active OPEN session ⇒ bypass.
     let probe: Option<(i64, Option<DocState>)> = crate::db::tx::with_immediate(pool, move |tx| {
         Box::pin(async move {
             // Residual-hole #2: gate only when an active OPEN session exists (the
-            // same early-return the BEGIN seam's probe uses).
-            if offline_sessions::current_active_session_id_tx(tx, &fn_owned)
-                .await?
-                .is_none()
-            {
+            // same early-return the BEGIN seam's probe uses).  The BEGIN probed
+            // below is THAT session's (per-session identity).
+            let Some(session_id) =
+                offline_sessions::current_active_session_id_tx(tx, &fn_owned).await?
+            else {
                 return Ok::<Option<(i64, Option<DocState>)>, anyhow::Error>(None);
-            }
+            };
             // free_codes — identical predicate to `acquire_code_tx`'s WHERE and to
             // the BEGIN seam's `has_code` probe (kept in lockstep on purpose).
             let free: i64 = sqlx::query_scalar(
@@ -1421,7 +1489,7 @@ async fn enforce_offline_close_reserve(
             .bind(&fn_owned)
             .fetch_one(&mut **tx)
             .await?;
-            let begin_state = fiscal_documents::doc_state_by_request_id_tx(tx, &begin_rid).await?;
+            let begin_state = session_begin_state_tx(tx, &fn_owned, session_id).await?;
             Ok(Some((free, begin_state)))
         })
     })
@@ -1612,9 +1680,10 @@ async fn ensure_offline_session_begin(
     }
 
     // Existence + state probe keyed on the BEGIN's DETERMINISTIC `request_id`
-    // (`sha256("b10-begin-<fn>")[..16]`, the same id `mint_offline_session_begin`
-    // stamps).  This is the ONLY crash-safe anchor that works for EVERY first-doc
-    // type (Finding B):
+    // for the ACTIVE OPEN SESSION (`begin_request_id(fn, session)`, the same id
+    // `mint_offline_session_begin` stamps; a previous session's BEGIN has another
+    // id and is never taken for this session's).  This is the ONLY crash-safe
+    // anchor that works for EVERY first-doc type (Finding B):
     //   - `shift_id` fails when the first offline doc is a SHIFT_OPEN (the shift
     //     does not exist yet — the SHIFT_OPEN creates it), so a shift-keyed probe
     //     would miss and the SHIFT_OPEN would mint at lnd=1 with no BEGIN.
@@ -1625,23 +1694,22 @@ async fn ensure_offline_session_begin(
     // double-mint.  Still gated on an active OPEN session (nothing to bracket
     // otherwise).  INV-1 static-scan: INLINE closure, captures hoisted.
     let fn_owned = fiscal_number.to_string();
-    let begin_request_id = begin_request_id(fiscal_number);
-    // Returns `Some((begin_state, pool_has_code))` when an active OPEN session
-    // exists, else `None`.  `pool_has_code` is the pre-mint fail-closed guard: an
-    // empty pool must refuse the BEGIN BEFORE minting one (else we'd mint a bare
-    // BEGIN that immediately aborts — needless doc churn; the pre-B10 offline
-    // shift-lifecycle refusal was clean pre-mint).
+    // Returns `Some((session_id, begin_state, pool_has_code))` when an active OPEN
+    // session exists, else `None`.  `pool_has_code` is the pre-mint fail-closed
+    // guard: an empty pool must refuse the BEGIN BEFORE minting one (else we'd
+    // mint a bare BEGIN that immediately aborts — needless doc churn; the pre-B10
+    // offline shift-lifecycle refusal was clean pre-mint).
+    type BeginProbe = Option<(OfflineSessionId, Option<DocState>, bool)>;
     let probe = crate::db::tx::with_immediate(pool, move |tx| {
         Box::pin(async move {
             // Require an active OPEN session (the doc would defer at offline-ack
             // otherwise; do not mint a BEGIN with no session).
-            if offline_sessions::current_active_session_id_tx(tx, &fn_owned)
-                .await?
-                .is_none()
-            {
-                return Ok::<Option<(Option<DocState>, bool)>, anyhow::Error>(None);
-            }
-            let st = fiscal_documents::doc_state_by_request_id_tx(tx, &begin_request_id).await?;
+            let Some(session_id) =
+                offline_sessions::current_active_session_id_tx(tx, &fn_owned).await?
+            else {
+                return Ok::<BeginProbe, anyhow::Error>(None);
+            };
+            let st = session_begin_state_tx(tx, &fn_owned, session_id).await?;
             // A DPS-issued code is available iff a row has `consumed_at IS NULL AND
             // dps_code IS NOT NULL` (mirrors `acquire_code_tx`'s WHERE).
             let has_code: Option<i64> = sqlx::query_scalar(
@@ -1651,7 +1719,7 @@ async fn ensure_offline_session_begin(
             .bind(&fn_owned)
             .fetch_optional(&mut **tx)
             .await?;
-            Ok(Some((st, has_code.is_some())))
+            Ok(Some((session_id, st, has_code.is_some())))
         })
     })
     .await
@@ -1660,7 +1728,7 @@ async fn ensure_offline_session_begin(
         code: codes::ACQUIRE_INTERNAL,
     })?;
 
-    let Some((begin_state, pool_has_code)) = probe else {
+    let Some((session_id, begin_state, pool_has_code)) = probe else {
         // No active OPEN session → nothing to bracket yet.  The doc proceeds;
         // offline-ack defers it (NoActiveSession) per the established asymmetry.
         return Ok(());
@@ -1711,6 +1779,7 @@ async fn ensure_offline_session_begin(
                 sign_ctx,
                 fn_sign,
                 fiscal_number,
+                session_id,
                 row.driver_id.as_deref(),
                 request_id,
                 budget_gate,
@@ -1734,10 +1803,11 @@ async fn ensure_offline_session_begin(
 ///
 /// The command is built DIRECTLY (bypassing ingress `build_canonical`, which
 /// rejects the gateway-internal boundary op-types by design).  Idempotent: the
-/// synthetic inbox `idempotency_key` is deterministic per FN (`b10-begin-<fn>`),
-/// so a re-drive after crash resolves to the existing row rather than a second
-/// mint; the partial UNIQUE `ux_fd_active_offline_boundary` is the fail-closed
-/// backstop.  Runs on the caller's FN gate (sequential sub-drive; no re-lock).
+/// synthetic inbox `idempotency_key` is deterministic per offline session
+/// (`b10-begin-<fn>-<session hex>`, [`begin_idempotency_key`]), so a re-drive
+/// after crash resolves to the existing row rather than a second mint; the
+/// partial UNIQUE `ux_fd_active_offline_boundary` is the fail-closed backstop.
+/// Runs on the caller's FN gate (sequential sub-drive; no re-lock).
 #[allow(clippy::too_many_arguments)]
 async fn mint_offline_session_begin(
     pool: &SqlitePool,
@@ -1746,6 +1816,7 @@ async fn mint_offline_session_begin(
     sign_ctx: &SigningContext,
     fn_sign: &CheckSignBlob,
     fiscal_number: &str,
+    session_id: OfflineSessionId,
     driver_id: Option<&str>,
     parent_request_id: [u8; 16],
     budget_gate: TimeBudgetGate<'_>,
@@ -1773,10 +1844,10 @@ async fn mint_offline_session_begin(
     let payload_sha256_canonical: [u8; 32] =
         <sha2::Sha256 as sha2::Digest>::digest(payload_json.as_bytes()).into();
 
-    // Deterministic synthetic inbox row (idempotent per FN) — the SAME
-    // request_id the existence probe keys on (`begin_request_id`).
-    let idem = format!("b10-begin-{fiscal_number}");
-    let synth_request_id: [u8; 16] = begin_request_id(fiscal_number);
+    // Deterministic synthetic inbox row (idempotent per offline session) — the
+    // SAME request_id the existence probe keys on (`begin_request_id`).
+    let idem = begin_idempotency_key(fiscal_number, session_id);
+    let synth_request_id: [u8; 16] = begin_request_id(fiscal_number, session_id);
     let entry = ingress_inbox::NewInboxEntry {
         request_id: synth_request_id,
         fiscal_number: fiscal_number.to_string(),
