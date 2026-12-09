@@ -7329,6 +7329,86 @@ async fn teeth_6hl_adopt_rescopes_cash_legs_to_the_real_open_shift() {
     );
 }
 
+/// MODEL-BUG regression (fuzzer find 2026-12-09, right after slice 2 #456 — both capstones,
+/// unmutated tree) — a document minted INSIDE a fault window must still carry its cash leg, so a
+/// later operator ruling that moves it into the turnover set moves the drawer.
+///
+/// (1) `Crash(Send)` — the online sell is minted and reaches `SENDING`, the crash lands inside the
+///     wire call (the model adopts it: a Fault op mints the row without the model predicting it);
+/// (2) `Reboot` — since slice 2 the restart runs production's own start entry: the crash-left
+///     `CALL_STARTED` reservation becomes a `PENDING_APPLY` hold, the doc rests `SENDING`, the
+///     register `STOP_MODE` (before slice 2 the doc went `ERROR_RETRYABLE`, never completable);
+/// (3) `OperatorComplete(Accepted)` — the doc CAS's `Sending → Sent` with the server fiscal number
+///     stamped: an ISSUED receipt, so prod's `counted_in_turnover` starts counting its 15_000;
+/// (4) `XReport` — prod reports 15_000.
+///
+/// PROD IS RIGHT (an accepted receipt is issued money). The model was wrong: it records a leg only
+/// at its OWN mint sites, and the fault re-sync adopted the doc's state but not its leg, so the
+/// release had nothing to bring into the drawer → `real snapshot cash_on_hand 15000 != model 0`.
+#[test]
+fn regression_crash_held_send_accepted_counts_its_cash_leg() {
+    drive(
+        &[
+            Op::Crash(Stage::Send),
+            Op::Reboot,
+            Op::OperatorComplete(OperatorResolutionKind::Accepted),
+            Op::XReport,
+        ],
+        false,
+    );
+}
+
+/// The multi-register twin of `regression_crash_held_send_accepted_counts_its_cash_leg` — the
+/// `harness_multi_fn_online_seeded` shrink, with the peer-naming crash leaf.
+#[test]
+fn regression_multi_crash_held_send_accepted_counts_its_cash_leg() {
+    drive_multi(
+        &[
+            (0, Op::CrashSend(PeerTruth::Took)),
+            (0, Op::Reboot),
+            (0, Op::OperatorComplete(OperatorResolutionKind::Accepted)),
+            (0, Op::XReport),
+        ],
+        false,
+    );
+}
+
+/// The accepted crash-held document's cash read by guard-3c (the in-lease INV-21 cash-out check):
+/// `OnlineEpz` is admitted only over a drawer holding >= 15_000, which here is exactly the accepted
+/// receipt.  A leg-less model refused it on a phantom-empty drawer while prod admitted and minted
+/// (`ExpectedNoMutation OnlineEpz … minted a fiscal_documents row`) — the generative twin is the
+/// `ExpectedNoMutation OfflineReturn` intermediate the online capstone printed while shrinking.
+#[test]
+fn regression_crash_held_send_accepted_cash_admits_epz() {
+    drive(
+        &[
+            Op::Crash(Stage::Send),
+            Op::Reboot,
+            Op::OperatorComplete(OperatorResolutionKind::Accepted),
+            Op::OnlineEpz(DpsScript::ack_path()),
+            Op::XReport,
+        ],
+        false,
+    );
+}
+
+/// The accepted crash-held document's cash across a shift boundary: a real Z after the ruling,
+/// then a new shift whose opening drawer is the carry, read by an X-report.
+#[test]
+fn regression_crash_held_send_accepted_cash_carries_through_z() {
+    drive(
+        &[
+            Op::Crash(Stage::Send),
+            Op::Reboot,
+            Op::OperatorComplete(OperatorResolutionKind::Accepted),
+            Op::OnlineZReport(DpsScript::ack_path()),
+            Op::OnlineShiftOpen(DpsScript::ack_path()),
+            Op::XReport,
+        ],
+        false,
+    );
+}
+
 /// AUD-K8-1 TEETH CANARY (deterministic; see `tests/invariant_fuzzer/TEETH_TEST.md`).
 ///
 /// Constructs the exact AUD-K8-1 scenario the fuzzer hunts: an offline backlog

@@ -704,6 +704,28 @@ impl RefModel {
         self.cash_by_lnd.insert(lnd, delta);
     }
 
+    /// The cash leg a document of `doc_type` carries — the model's mint rule keyed by KIND (the
+    /// fixture's every payment is one cash form of `CASH_AMOUNT_KOP`): SELL / service-in bring cash
+    /// in, RETURN / service-out / EPZ take it out, everything else moves none.  The same signs the
+    /// `record_cash` mint sites use; the fault re-sync (`adopt_fault_deferred`) applies it to the
+    /// documents a Fault op minted without a model prediction.  Exhaustive on purpose: a new
+    /// document kind has to decide whether it moves the drawer.
+    fn cash_leg_of(doc_type: DocType) -> Option<i64> {
+        match doc_type {
+            DocType::Sell | DocType::ServiceIn => Some(CASH_AMOUNT_KOP),
+            DocType::Return | DocType::ServiceOut | DocType::CashAdvanceEpz => {
+                Some(-CASH_AMOUNT_KOP)
+            }
+            DocType::ShiftOpen
+            | DocType::ShiftClose
+            | DocType::CashWithdrawal
+            | DocType::XReport
+            | DocType::ZReport
+            | DocType::OfflineSessionBegin
+            | DocType::OfflineSessionEnd => None,
+        }
+    }
+
     /// Peer-tip axis PHASE C (spec §8.1) — MINT a document into the model ledger, recording the
     /// chain link it was minted onto.
     ///
@@ -2549,8 +2571,8 @@ impl RefModel {
         // reality's 0 — which is what that read returns.  On every trajectory the current
         // alphabet can produce this is a NO-OP (Crash / Reboot open no shift, and there is no
         // auto-Z symbol), so it hardens a case rather than changing a reachable one.
-        let in_scope: Vec<(i64,)> = sqlx::query_as(
-            "SELECT fd.lnd FROM fiscal_documents fd \
+        let in_scope: Vec<(i64, prro::db::types::DbDocType)> = sqlx::query_as(
+            "SELECT fd.lnd, fd.doc_type FROM fiscal_documents fd \
              JOIN shifts s ON s.shift_id = fd.shift_id \
              JOIN node_state ns ON ns.current_shift_id = s.shift_id \
              WHERE ns.fiscal_number = ? \
@@ -2560,8 +2582,30 @@ impl RefModel {
         .fetch_all(pool)
         .await
         .unwrap();
-        let in_scope: BTreeSet<i64> = in_scope.into_iter().map(|(lnd,)| lnd).collect();
-        self.cash_by_lnd.retain(|lnd, _| in_scope.contains(lnd));
+        let in_scope: BTreeMap<i64, DocType> = in_scope
+            .into_iter()
+            .map(|(lnd, doc_type)| (lnd, doc_type.0))
+            .collect();
+        self.cash_by_lnd.retain(|lnd, _| in_scope.contains_key(lnd));
+        // A document MINTED inside the fault window gets its leg here — the model's mint rule
+        // (`cash_leg_of`), applied to the one mint it did not predict.  The legs are "recorded AT
+        // MINT regardless of the landing state", and a Fault op mints rows the model never saw:
+        // without this the window's doc rests leg-less, and a LATER edge into the counted set has
+        // nothing to bring into the drawer.  Found by both capstones right after fuzzer slice 2
+        // (#456), shrunk to `[Crash(Send), Reboot, OperatorComplete(Accepted), XReport]`: the start
+        // turns the crash into a PENDING_APPLY hold, `Accepted` CAS's the doc `Sending → Sent` with
+        // the server fiscal number stamped, prod counts its 15_000 (issued money) and the model, with
+        // no leg, said 0.  Adjudicated PROD-RIGHT.  `or_insert`: a leg the model recorded at its OWN
+        // mint is never overwritten — only the gap the window left is filled.  A window-minted doc
+        // that already counts (a `Crash(OfflineAck)` sell) is no longer absorbed into the opening
+        // anchor below but carried as its own leg, so a later edge OUT of the counted set moves the
+        // drawer too — not observable in today's alphabet: the only such edge, the drain reject that
+        // ends in a cohort cancel, escalates the shift to RMR and closes the drawer to every reader.
+        for (lnd, doc_type) in &in_scope {
+            if let Some(leg) = Self::cash_leg_of(*doc_type) {
+                self.cash_by_lnd.entry(*lnd).or_insert(leg);
+            }
+        }
         let real_cash = prro::services::cash_ledger::cash_on_hand_for_fn(pool, &fiscal_number)
             .await
             .unwrap();
