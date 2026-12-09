@@ -284,6 +284,34 @@ The `SUPERVISOR_LOOP_DIED` audit is **best-effort**: if the failure is itself a 
 
 ---
 
+## 6d. Local admin page (`[admin_ui] enabled = true`)
+
+A read-only web page served by `prro serve` itself (the supervisor must be enabled). Open
+`http://127.0.0.1:<port>/` (the port of `admin_ui.listen`) in a browser **on the shop PC**.
+
+- **Loopback only.** `admin_ui.listen` must be `127.0.0.1:<port>` or `[::1]:<port>`; any other
+  address, a hostname, or a port already in use refuses the start (like an ingress listener).
+  The page answers only to `Host: 127.0.0.1:<port>` / `localhost:<port>` (DNS-rebinding defence).
+- **PIN.** Factory admin PIN **2101**. Until it is changed every page shows
+  «змініть PIN за замовчуванням» with a change form (and the overview stops auto-refreshing so the
+  form is not wiped). PIN = 4–12 digits, not 2101. Stored only as a salted PBKDF2-HMAC-SHA256 hash
+  in the secure DB (`ui_credentials`, secure migration 043). 5 wrong entries → 5 minutes lock.
+  Forgotten PIN: stop the service and delete the row
+  (`DELETE FROM ui_credentials WHERE role='admin'` in the secure DB) — the factory PIN is back.
+- **Session.** Ends after 15 idle minutes, at sign-out, at a PIN change, and at a service restart.
+- **Pages.** Каси (overview, refresh 15 s) · Каса <FN> (cashiers, documents the tax service did
+  not accept with their items, the register's journal, 50 per page) · Змінити PIN.
+- Never shown: key passwords, key files, key file paths.
+
+| Event (`entity_type = admin_ui`) | Severity | Meaning |
+|-------|----------|---------|
+| `ADMIN_UI_LOGIN_OK` | Info | Signed in. |
+| `ADMIN_UI_LOGIN_FAILED` | Warning | Wrong PIN (`reason: wrong_pin`, `failed_attempts`) or an entry while locked (`reason: locked`); `purpose` = `login` / `pin_change`. Never the PIN. |
+| `ADMIN_UI_LOCKED` | Warning | The 5th wrong entry: locked until `locked_until`. |
+| `ADMIN_UI_PIN_CHANGED` | Info | The admin PIN was changed. |
+
+---
+
 ## 7. Related documents
 
 - `docs/superpowers/plans/2026-05-25-m4-ingress-plan.md` §3 W2 — W2 plan + review-gated acceptance items (HIGH-PR90-01, MED-PR90-01, MED-PR90-02, MED-PR90-03, MED-PR90-04, LOW-PR90-01, LOW-PR90-02)

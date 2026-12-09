@@ -40,23 +40,18 @@ pub fn node_mode(mode: &str) -> Option<(&'static str, Tone)> {
     })
 }
 
-/// `node_state.shift_state` (wire string of `ShiftState`).
+/// `node_state.shift_state` (wire string of `ShiftState`) — shown after the label "Зміна".
 pub fn shift_state(state: &str) -> Option<(&'static str, Tone)> {
     Some(match state {
-        "CREATED" => ("зміна закрита", Tone::Neutral),
-        "OPENING" => ("зміна відкривається", Tone::Info),
-        "OPENED_LOCAL_PENDING_DRAIN" => {
-            ("зміна відкрита офлайн (чекає передачі в ДПС)", Tone::Info)
-        }
-        "OPENED" => ("зміна відкрита", Tone::Ok),
-        "CLOSING_LOCAL_PENDING_DRAIN" => (
-            "зміна закривається (чекає передачі офлайн-чеків)",
-            Tone::Info,
-        ),
-        "CLOSING" => ("зміна закривається", Tone::Info),
-        "CLOSED" => ("зміна закрита", Tone::Neutral),
-        "REQUIRES_MANUAL_RECONCILIATION" => ("зміна потребує ручного розбору", Tone::Bad),
-        "ERROR" => ("помилка зміни", Tone::Bad),
+        "CREATED" => ("закрита", Tone::Neutral),
+        "OPENING" => ("відкривається", Tone::Info),
+        "OPENED_LOCAL_PENDING_DRAIN" => ("відкрита офлайн (чекає передачі в ДПС)", Tone::Info),
+        "OPENED" => ("відкрита", Tone::Ok),
+        "CLOSING_LOCAL_PENDING_DRAIN" => ("закривається (чекає передачі офлайн-чеків)", Tone::Info),
+        "CLOSING" => ("закривається", Tone::Info),
+        "CLOSED" => ("закрита", Tone::Neutral),
+        "REQUIRES_MANUAL_RECONCILIATION" => ("потребує ручного розбору", Tone::Bad),
+        "ERROR" => ("помилка", Tone::Bad),
         _ => return None,
     })
 }

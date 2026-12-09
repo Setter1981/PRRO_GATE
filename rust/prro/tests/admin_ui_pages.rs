@@ -171,7 +171,10 @@ async fn overview_shows_two_registers_in_ukrainian_words() {
         &b[b.find("Каса 4000000001").expect("card A")..b.find("Каса 4000000002").expect("card B")];
     assert!(a.contains("тестова"), "{a}");
     assert!(a.contains("онлайн"), "{a}");
-    assert!(a.contains("зміна відкрита"), "{a}");
+    assert!(
+        a.contains("<dt>Зміна</dt><dd><span class=\"badge ok\">відкрита</span>"),
+        "{a}"
+    );
     assert!(a.contains("касир Іван Петренко"), "{a}");
     assert!(
         a.contains("09.12.2026 08:15"),
@@ -184,7 +187,10 @@ async fn overview_shows_two_registers_in_ukrainian_words() {
     let bb = &b[b.find("Каса 4000000002").unwrap()..];
     assert!(bb.contains("бойова"), "{bb}");
     assert!(bb.contains("стоп — потрібна людина"), "{bb}");
-    assert!(bb.contains("зміна закрита"), "{bb}");
+    assert!(
+        bb.contains("<dt>Зміна</dt><dd><span class=\"badge neutral\">закрита</span>"),
+        "{bb}"
+    );
     assert!(bb.contains("Каса зупинена (стоп)"), "{bb}");
     // No raw enum names on screen.
     for raw in [
