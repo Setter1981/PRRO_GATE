@@ -586,9 +586,14 @@ async fn a_register_that_left_stop_mode_meanwhile_is_not_touched() {
         .await
         .unwrap()
         .expect_err("the node left STOP_MODE: the reset must not apply");
+    // Normally the reset's pre-read ran while the other change was uncommitted, so it is the
+    // CAS guard that refuses ("race detected"). On a machine so loaded that the reset task
+    // first ran only after the commit, the pre-read refuses instead (`NotInStopMode`). Both
+    // are "not applied"; the test must not depend on which one a scheduler produced.
     assert!(
-        matches!(&err, prro::admin::AdminError::Infrastructure(m) if m.contains("race detected")),
-        "the CAS guard (not the pre-read) refused: {err:?}"
+        matches!(&err, prro::admin::AdminError::Infrastructure(m) if m.contains("race detected"))
+            || matches!(&err, prro::admin::AdminError::NotInStopMode { .. }),
+        "the reset refused because the node is no longer in STOP_MODE: {err:?}"
     );
     assert_eq!(node_mode(&pool).await, "BLOCKED");
     assert!(reset_audits(&pool).await.is_empty(), "no reset recorded");
