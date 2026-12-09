@@ -268,6 +268,9 @@ type ShiftRow = (
     i64,
 );
 
+// ordering-justified: each `ORDER BY fd.lnd … LIMIT 1` subquery is scoped to ONE shift
+// (`fd.shift_id = s.shift_id`), and a shift belongs to one register, so `lnd` is unique
+// within it by `ux_fd_fn_lnd(fiscal_number, lnd)` — no tie is possible.
 const SHIFT_SELECT: &str =
     "SELECT s.shift_id, s.state, s.opened_by_cashier_id, s.closed_by_cashier_id, \
         (SELECT fd.business_ts FROM fiscal_documents fd WHERE fd.shift_id = s.shift_id \
