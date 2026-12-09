@@ -279,11 +279,16 @@ fn extract_from_pfx(
     format: ContainerFormat,
 ) -> Result<ExtractedKey, ContainerError> {
     let parsed = pfx::parse(data, password.as_bytes())?;
-    if parsed.param_d.len() != 32 {
-        return Err(ContainerError::BadKeyWidth(parsed.param_d.len()));
+    // `param_d` is little-endian. Writers size it either to 32 bytes or to the
+    // PB-257 field width, ⌈257/8⌉ = 33 (the DSTU 7624 containers do); the
+    // extra high byte of a scalar below the curve order is zero. Anything
+    // wider, or a non-zero high byte, is not a PB-257 key.
+    let width = parsed.param_d.len();
+    if !(width == 32 || (width == 33 && parsed.param_d[32] == 0)) {
+        return Err(ContainerError::BadKeyWidth(width));
     }
     let mut param_d = [0u8; 32];
-    param_d.copy_from_slice(&parsed.param_d);
+    param_d.copy_from_slice(&parsed.param_d[..32]);
     Ok(ExtractedKey {
         format,
         param_d: zeroize::Zeroizing::new(param_d),

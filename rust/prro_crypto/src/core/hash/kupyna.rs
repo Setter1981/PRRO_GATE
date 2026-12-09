@@ -15,8 +15,9 @@
 //! Ported from UAPKI (BSD-3-Clause), `dstu7564.c`.
 //! T-tables from `dstu7624.c` (`subrowcol_default[8][256]`).
 
+// `pub(super)`: Kalyna (DSTU 7624, `super::kalyna`) shares these S-box/MDS tables.
 #[path = "kupyna_tables.rs"]
-mod kupyna_tables;
+pub(super) mod kupyna_tables;
 
 use kupyna_tables::{Q_CONST_1024, Q_CONST_512, T};
 
@@ -417,6 +418,41 @@ pub fn kupyna_512(data: &[u8]) -> [u8; 64] {
     out
 }
 
+// ── Keyed mode (KMAC, DSTU 7564:2014) ──────────────────────────────────
+
+/// Feed `data` followed by its own Kupyna padding (0x80, zeros, 96-bit
+/// little-endian bit length) for a `block_size`-byte block.
+fn update_self_padded(h: &mut Kupyna, data: &[u8], block_size: usize) {
+    h.update(data);
+    let unpadded = data.len() + 1 + 12;
+    let zeros = (block_size - unpadded % block_size) % block_size;
+    h.update(&[0x80]);
+    for _ in 0..zeros {
+        h.update(&[0]);
+    }
+    let bits = (data.len() as u128) * 8;
+    h.update(&bits.to_le_bytes()[..12]);
+}
+
+/// Kupyna-256 KMAC (DSTU 7564:2014 keyed mode, OID `1.2.804.2.1.1.1.1.2.2.4`):
+/// `KMAC(K, M) = Kupyna-256(pad(K) ‖ pad(M) ‖ ¬K)`, where `pad` is Kupyna's
+/// own message padding and the key is exactly as long as the MAC (256 bits).
+/// Matches the authors' reference `KupynaKmac` and UAPKI `dstu7564_*_kmac`.
+pub fn kupyna_kmac_256(key: &[u8; 32], msg: &[u8]) -> [u8; 32] {
+    let mut h = Kupyna::new_256();
+    update_self_padded(&mut h, key, STATE_512);
+    update_self_padded(&mut h, msg, STATE_512);
+    let mut inverted = zeroize::Zeroizing::new(*key);
+    for b in inverted.iter_mut() {
+        *b = !*b;
+    }
+    h.update(&inverted[..]);
+    let result = zeroize::Zeroizing::new(h.finalize());
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&result);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -513,6 +549,34 @@ mod tests {
     #[test]
     fn k512_2048bit() {
         assert_eq!(&kupyna_512(&m2()[..256])[..], &h("0DD03D7350C409CB3C29C25893A0724F6B133FA8B9EB90A64D1A8FA93B56556611EB187D715A956B107E3BFC76482298133A9CE8CBC0BD5E1436A5B197284F7E")[..]);
+    }
+
+    // ── KMAC-256 ──
+
+    /// DSTU 7564:2014 KMAC-256 example: K = 1F…00, M = 00…1E (31 bytes).
+    /// The same vector is UAPKI `dstu7564_self_test_kmac` ("ДСТУ 7564:2014")
+    /// and Bouncy Castle `DSTU7564Test.macTests` test 1.
+    #[test]
+    fn kmac256_standard_vector() {
+        let key: [u8; 32] = std::array::from_fn(|i| 0x1F - i as u8);
+        let msg: Vec<u8> = (0x00u8..=0x1E).collect();
+        assert_eq!(
+            &kupyna_kmac_256(&key, &msg)[..],
+            &h("B60594D56FA79BA210314C72C2495087CCD0A99FC04ACFE2A39EF669925D98EE")[..]
+        );
+    }
+
+    /// Bouncy Castle `DSTU7564Test.macTests` test 1a (an independent
+    /// implementation's vector; 8-byte message, so a different padding length).
+    #[test]
+    fn kmac256_bouncy_castle_vector_1a() {
+        let key: [u8; 32] = h("08F4EE6F1BE6903B324C4E27990CB24EF69DD58DBE84813EE0A52F6631239875")
+            .try_into()
+            .unwrap();
+        assert_eq!(
+            &kupyna_kmac_256(&key, &h("0001020304050607"))[..],
+            &h("383A0B11989ABF61B2CF3EB489351EB7C9AEF70CF5A9D6DBD90F340FF151BA2D")[..]
+        );
     }
 
     // ── Functional tests ──

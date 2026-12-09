@@ -922,7 +922,7 @@ fn oid_short_name(oid_der: &[u8]) -> String {
 
 /// Render a DER-encoded OID as a dotted-decimal string (RFC 4514's
 /// fallback form for unknown attribute types).
-fn format_oid_dotted(oid_der: &[u8]) -> String {
+pub(crate) fn format_oid_dotted(oid_der: &[u8]) -> String {
     if oid_der.is_empty() {
         return String::from("2.5"); // unreachable in well-formed DER
     }
