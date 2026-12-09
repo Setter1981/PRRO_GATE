@@ -1362,7 +1362,26 @@ async fn session_begin_state_tx(
     .bind(crate::db::types::DbOfflineSessionId(session_id))
     .fetch_optional(&mut **tx)
     .await?;
-    Ok(state.map(|w| w.0))
+    if let Some(w) = state {
+        return Ok(Some(w.0));
+    }
+    // The fail-closed backstop the dropped `ux_fd_active_offline_boundary`
+    // (migration 043) gave against a BEGIN the id probes do not recognise: a
+    // BEGIN of the CURRENT shift resting below OLA (a crash mid-mint / mid-sign)
+    // still blocks — no doc may sign past a non-issued BEGIN.  An issued BEGIN of
+    // the shift (an earlier session's) no longer does.
+    let stuck: Option<DbDocState> = sqlx::query_scalar(
+        "SELECT fd.state FROM fiscal_documents fd \
+         JOIN node_state ns ON ns.fiscal_number = fd.fiscal_number \
+         WHERE fd.fiscal_number = ? AND fd.doc_type = 'OFFLINE_SESSION_BEGIN' \
+           AND fd.shift_id = ns.current_shift_id \
+           AND fd.state IN ('PREPARED','SIGNED','ENCRYPTED','SENDING','ERROR_RETRYABLE') \
+         LIMIT 1",
+    )
+    .bind(fiscal_number)
+    .fetch_optional(&mut **tx)
+    .await?;
+    Ok(stuck.map(|w| w.0))
 }
 
 /// T2 (RULING 3.5) — the offline code CLOSE-RESERVE gate.
