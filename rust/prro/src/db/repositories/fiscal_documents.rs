@@ -1666,15 +1666,42 @@ where
 ///   tax service holds everything below it and nothing of it.
 /// - No tail → the active chain tip ([`active_chain_tip_unsigned_xml_sha256`], unchanged).
 ///
-/// Only documents ABOVE the newest submitted one form the tail: an unsubmitted chain document
-/// that a submitted one has since followed (an online `REQUIRES_MANUAL_RECONCILIATION` that kept
-/// its `server_fiscal_no`) is history the tax service has moved past, not where delivery stopped.
+/// The tail starts above the newest chain element the tax service has ACCEPTED — a submitted
+/// document, or a seed transition it gave us (a granted T=112 code request, which the tax service
+/// chain-checks; a MacReseed to the tip it reported).  So only documents ABOVE BOTH bounds form
+/// the tail:
+///   - no submitted document at or after it;
+///   - `lnd >=` the `lnd_at_write` of the NEWEST `chain_seed_transitions` witness, read through the
+///     one reader [`chain_seed_transitions::latest_seed_transition`] (`lnd_at_write DESC, rowid
+///     DESC` — the active-tip projection's order, never the clock).  `lnd_at_write` is the
+///     `next_lnd` at the witness write, under the per-FN gate, so every document issued before
+///     the transition has `lnd < lnd_at_write` and every document after it `lnd >= lnd_at_write`
+///     (`next_lnd` only grows; the `NotAcceptedOffline` rewind moves the seed, not `next_lnd`).
 ///
-/// Pool-bound reads, no transaction (two reads when there is no tail).
+/// An unsubmitted chain document below either bound (an online `REQUIRES_MANUAL_RECONCILIATION`
+/// that kept its `server_fiscal_no`) is history the tax service has moved past, not where delivery
+/// stopped.  No witness → only the first bound.
+///
+/// **Deliberately NOT "delivered OR active".**  A tail document the tax service already holds,
+/// while we still count it undelivered and the node is not stopped, is exactly what a ledger
+/// restored from a mid-offline backup looks like — accepting it would let the drain send that
+/// document a second time.  The legitimate lost-answer case holds the document and puts the node
+/// in `STOP_MODE`, where the tip guard does not run.
+///
+/// Pool-bound reads, no transaction (three reads when there is no tail).
 pub async fn delivered_chain_tip_unsigned_xml_sha256(
     pool: &SqlitePool,
     fiscal_number: &str,
 ) -> sqlx::Result<Option<Vec<u8>>> {
+    // The newest seed transition the tax service gave us (T=112 / MacReseed): the ONE reader,
+    // same order as the active-tip projection.  `None` → the second bound does not apply.
+    let accepted_transition_lnd =
+        crate::db::repositories::chain_seed_transitions::latest_seed_transition(
+            pool,
+            fiscal_number,
+        )
+        .await?
+        .map(|(_seed, lnd_at_write)| lnd_at_write);
     #[derive(sqlx::FromRow)]
     struct TailRow {
         state: String,
@@ -1695,9 +1722,11 @@ pub async fn delivered_chain_tip_unsigned_xml_sha256(
                  WHERE s.fiscal_number = ?1 AND s.lnd >= d.lnd \
                    AND s.state IN ('SENT', 'KVT1', 'KVT2', 'ACK') \
                    AND s.server_fiscal_no IS NOT NULL AND length(s.server_fiscal_no) > 0) \
+            AND (?2 IS NULL OR d.lnd >= ?2) \
           ORDER BY d.lnd ASC",
     )
     .bind(fiscal_number)
+    .bind(accepted_transition_lnd)
     .fetch_all(pool)
     .await?;
     let oldest_undelivered = tail.into_iter().find(|r| {

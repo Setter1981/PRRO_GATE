@@ -915,3 +915,103 @@ async fn after_a_rewind_and_a_new_code_request_the_new_request_is_the_delivered_
     let outcome = run_guard(&app, code_request_check(&second)).await;
     assert_eq!(outcome, boot_phase::TipGuardOutcome::TipConsistent);
 }
+
+// ─── A granted code request bounds the tail from below ───
+//
+// The shape below — an issued-but-unsubmitted chain document — is written by hand: an online
+// document whose `SENT` went to `REQUIRES_MANUAL_RECONCILIATION` keeping its
+// `server_fiscal_no` (production: `boot_phase::cas_sent_to_manual_reconciliation_from_probe`,
+// the boot / online-convergence `lastChk` mismatch). It is in the chain (`is_issued`: the
+// online lane keys on `server_fiscal_no`) and not submitted (that state is outside the
+// submitted cohort). Whether the tax service grants a code request while such a document rests
+// is UNVERIFIED here; the stub grants it.
+
+/// `SFN-1` accepted, then `SFN-2` accepted and moved by hand to manual reconciliation (keeps
+/// its number). Returns the `unsigned_xml_sha256` of `SFN-1`'s document.
+async fn ack_then_held_for_manual_reconciliation(app: &App) -> Vec<u8> {
+    seed_online_register(app.db()).await;
+    sell_online(app, 1, "SFN-1").await;
+    sell_online(app, 2, "SFN-2").await;
+    sqlx::query(
+        "UPDATE fiscal_documents SET state = 'REQUIRES_MANUAL_RECONCILIATION' \
+         WHERE fiscal_number = ? AND server_fiscal_no = 'SFN-2'",
+    )
+    .bind(FN)
+    .execute(app.db())
+    .await
+    .unwrap();
+    sqlx::query_scalar(
+        "SELECT unsigned_xml_sha256 FROM fiscal_documents WHERE server_fiscal_no = 'SFN-1'",
+    )
+    .fetch_one(app.db())
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn without_a_code_request_an_unsubmitted_document_above_the_submitted_tip_is_the_tail() {
+    let (_dir, app) = boot_app().await;
+    let sfn1_hash = ack_then_held_for_manual_reconciliation(&app).await;
+
+    // No witness: only the "nothing submitted at or after it" bound — the held document is
+    // the tail, so the delivered tip is SFN-1 (as before the witness bound).
+    assert_eq!(delivered(app.db()).await, Some(sfn1_hash.clone()));
+    assert_ne!(active(app.db()).await, Some(sfn1_hash));
+    let outcome = run_guard(&app, Ok(ack("SFN-1", vec![0xDE; 64]))).await;
+    assert_eq!(outcome, boot_phase::TipGuardOutcome::TipConsistent);
+}
+
+#[tokio::test]
+async fn an_unsubmitted_document_below_a_granted_code_request_is_not_the_tail() {
+    let (_dir, app) = boot_app().await;
+    ack_then_held_for_manual_reconciliation(&app).await;
+    let request = request_codes(&app, 1).await;
+
+    assert_eq!(delivered(app.db()).await, Some(content_hash(&request)));
+    assert_eq!(active(app.db()).await, Some(content_hash(&request)));
+    let outcome = run_guard(&app, code_request_check(&request)).await;
+    assert_eq!(outcome, boot_phase::TipGuardOutcome::TipConsistent);
+    assert_eq!(node_mode(app.db()).await, "ONLINE");
+}
+
+#[tokio::test]
+async fn an_unsubmitted_document_below_a_code_request_then_offline_sales_the_request_is_delivered()
+{
+    let (_dir, app) = boot_app().await;
+    ack_then_held_for_manual_reconciliation(&app).await;
+    let request = request_codes(&app, 1).await;
+    go_offline(&app).await;
+    sell_offline(&app, 100).await;
+    sell_offline(&app, 101).await;
+
+    assert_eq!(delivered(app.db()).await, Some(content_hash(&request)));
+    assert_ne!(active(app.db()).await, Some(content_hash(&request)));
+    let outcome = run_guard(&app, code_request_check(&request)).await;
+    assert_eq!(outcome, boot_phase::TipGuardOutcome::TipConsistent);
+    assert_eq!(node_mode(app.db()).await, "OFFLINE");
+}
+
+/// Two code requests with the held document BETWEEN them: the bound is the NEWEST request.
+#[tokio::test]
+async fn the_newest_code_request_bounds_the_tail() {
+    let (_dir, app) = boot_app().await;
+    seed_online_register(app.db()).await;
+    sell_online(&app, 1, "SFN-1").await;
+    let first = request_codes(&app, 1).await;
+    sell_online(&app, 2, "SFN-2").await;
+    sqlx::query(
+        "UPDATE fiscal_documents SET state = 'REQUIRES_MANUAL_RECONCILIATION' \
+         WHERE fiscal_number = ? AND server_fiscal_no = 'SFN-2'",
+    )
+    .bind(FN)
+    .execute(app.db())
+    .await
+    .unwrap();
+    let second = request_codes(&app, 2).await;
+
+    assert_ne!(content_hash(&first), content_hash(&second));
+    assert_eq!(delivered(app.db()).await, Some(content_hash(&second)));
+    assert_eq!(active(app.db()).await, Some(content_hash(&second)));
+    let outcome = run_guard(&app, code_request_check(&second)).await;
+    assert_eq!(outcome, boot_phase::TipGuardOutcome::TipConsistent);
+}

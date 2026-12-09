@@ -2626,6 +2626,12 @@ pub enum TipConsistency {
 /// latest check is not where delivery of our chain stopped, so its content hash differs from
 /// our delivered tip and the verdict stays `Diverged`.
 ///
+/// Deliberately NOT "the delivered OR the active tip": a tail document the tax service already
+/// holds while we still count it undelivered, with the node not stopped, is exactly what a
+/// ledger restored from a mid-offline backup looks like — accepting it would let the drain send
+/// that document a second time.  The legitimate lost-answer case holds the document and puts
+/// the node in `STOP_MODE`, where the guard does not run.
+///
 /// Reads only (pool-bound, no transaction); no network.
 pub async fn tip_consistency(
     pool: &SqlitePool,
