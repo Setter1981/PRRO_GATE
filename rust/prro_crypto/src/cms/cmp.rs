@@ -328,6 +328,7 @@ pub fn fetch_cert_by_ski(
     let req_bytes = encode_iit_cert_lookup(ski)?;
 
     let agent = ureq::AgentBuilder::new()
+        .user_agent(crate::cms::HTTP_USER_AGENT)
         .timeout_connect(timeout)
         .timeout_read(timeout)
         .redirects(0) // don't 301 POST away — it would lose the body
@@ -348,6 +349,17 @@ pub fn fetch_cert_by_ski(
         }
         Err(e) => return Err(CmpError::Http(e.to_string())),
     };
+
+    // A web page is not a CMP answer. A web firewall in front of a CA answers a request it does
+    // not like with an HTML challenge page and status 200; parsing that as ASN.1 would only say
+    // "parse error" — say what it is instead.
+    let content_type = resp.content_type().to_ascii_lowercase();
+    if content_type.starts_with("text/html") {
+        return Err(CmpError::Http(format!(
+            "the CA at {cmp_url} answered with a web page (Content-Type: {content_type}) instead \
+             of a certificate answer — a web firewall in front of it may be blocking the request"
+        )));
+    }
 
     let mut body = Vec::with_capacity(8192);
     use std::io::Read;
@@ -604,5 +616,67 @@ mod tests {
             crate::cms::envelope::extract_cert_pubkey_bytes(&cert).expect("extract pubkey");
         let roundtrip = crate::cms::envelope::compute_ski(&pub_bytes);
         assert_eq!(roundtrip.as_slice(), SAMPLE_SKI.as_slice());
+    }
+
+    /// One HTTP exchange on a local socket: returns the request head the client sent, and
+    /// answers with `content_type` + `body`.
+    #[cfg(feature = "tsp_http")]
+    fn one_exchange(
+        content_type: &'static str,
+        body: &'static [u8],
+    ) -> (String, std::thread::JoinHandle<String>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/services/cmp/", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let mut seen = Vec::new();
+            let mut buf = [0u8; 4096];
+            // Read the head and the small body.
+            loop {
+                let n = conn.read(&mut buf).unwrap();
+                seen.extend_from_slice(&buf[..n]);
+                if n == 0 || seen.windows(4).any(|w| w == b"\r\n\r\n") && seen.len() > 200 {
+                    break;
+                }
+            }
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            conn.write_all(head.as_bytes()).unwrap();
+            conn.write_all(body).unwrap();
+            String::from_utf8_lossy(&seen).into_owned()
+        });
+        (url, server)
+    }
+
+    /// The firewall in front of `csk.ukrsibbank.com` answers `User-Agent: ureq/…` with an HTML
+    /// challenge page (found 2026-12-09). Every lookup must send the gateway's own neutral name.
+    #[cfg(feature = "tsp_http")]
+    #[test]
+    fn a_lookup_sends_the_gateways_own_user_agent() {
+        let (url, server) = one_exchange("application/cmp-response", b"\x30\x00");
+        let _ = fetch_cert_by_ski(&url, &SAMPLE_SKI, std::time::Duration::from_secs(5));
+        let request = server.join().unwrap().to_ascii_lowercase();
+        assert!(
+            request.contains(&format!("user-agent: {}\r\n", crate::cms::HTTP_USER_AGENT)),
+            "the request must name the gateway, not the HTTP library: {request}"
+        );
+        assert!(!request.contains("user-agent: ureq"), "{request}");
+    }
+
+    /// A web page instead of a CMP answer is reported as what it is, not as an ASN.1 error.
+    #[cfg(feature = "tsp_http")]
+    #[test]
+    fn a_web_page_from_the_ca_is_reported_as_a_web_page() {
+        let (url, server) = one_exchange("text/html", b"<!DOCTYPE html><html>challenge</html>");
+        let err = fetch_cert_by_ski(&url, &SAMPLE_SKI, std::time::Duration::from_secs(5))
+            .expect_err("an HTML page is not a certificate answer");
+        let _ = server.join();
+        match err {
+            CmpError::Http(msg) => assert!(msg.contains("web page"), "{msg}"),
+            other => panic!("expected the web-page error, got {other:?}"),
+        }
     }
 }

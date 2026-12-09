@@ -688,6 +688,7 @@ pub async fn post_signed_command(url: &str, signed: Vec<u8>) -> anyhow::Result<S
     let target = url.to_owned();
     tokio::task::spawn_blocking(move || -> anyhow::Result<String> {
         let agent = ureq::AgentBuilder::new()
+            .user_agent(prro_crypto::cms::HTTP_USER_AGENT)
             .timeout(std::time::Duration::from_secs(30))
             .build();
         let response = agent
