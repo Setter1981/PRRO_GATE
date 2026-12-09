@@ -711,6 +711,54 @@ async fn the_boot_work_of_a_late_register_is_what_a_start_does() {
     );
 }
 
+/// `App::bring_up_fn` hands the boot work THIS register's view. A fresh register's boot
+/// work never consults the tax service, so it cannot show which view it got; this test
+/// therefore calls `bring_up_fn` directly on a register WITH a submitted tail (one ACK
+/// document with a server fiscal number), whose boot tip guard (enabled by default) asks
+/// the tax service for its last check through the view. Freshness is the CALLER's rule
+/// (`registry_reload`), not `bring_up_fn`'s — its doc comment says so.
+#[tokio::test]
+async fn bring_up_hands_the_registers_own_view_to_the_boot_work() {
+    let s = stand(FiscalMode::Test).await;
+    sqlx::query(
+        "INSERT INTO fiscal_documents (document_id, request_id, fiscal_number, lnd, doc_type, \
+         state, backend_profile_id, transport_profile_id, fs_mode, business_ts, payload_json, \
+         payload_sha256_canonical, server_fiscal_no) VALUES (randomblob(16), randomblob(16), \
+         ?, 1, 'SELL', 'ACK', 'b', 't', 'ONLINE', '2026-12-08T10:00:00Z', '{}', \
+         randomblob(32), 'SFN-1')",
+    )
+    .bind(FN)
+    .execute(s.app.db())
+    .await
+    .unwrap();
+    // The tax service's last check is that same one.
+    let stub = StubDpsChannel::new(Err(DpsError::Transport("not used".into())))
+        .with_last_chk_queue(vec![Ok(common::ack("SFN-1"))]);
+    let signing_ctx = common::det_signing_ctx();
+    let fn_sign = prro::transports::dps::dto::CheckSignBlob(vec![0xAB, 0xCD]);
+    let view = RuntimeView {
+        dps: &stub,
+        signing_ctx: &signing_ctx,
+        fn_sign: &fn_sign,
+    };
+    let fn_cfg = fn_repo::get(s.app.db(), FN).await.unwrap().unwrap();
+
+    s.app.bring_up_fn(&fn_cfg, view).await.unwrap();
+
+    assert_eq!(
+        stub.last_chk_call_count(),
+        1,
+        "the boot work asked the tax service through the view it was given"
+    );
+    let ok: Vec<String> = sqlx::query_scalar(
+        "SELECT entity_id FROM audit_log WHERE event_type = 'TIP_GUARD_OK' ORDER BY audit_id",
+    )
+    .fetch_all(s.app.db())
+    .await
+    .unwrap();
+    assert_eq!(ok, vec![FN]);
+}
+
 // ── the loop does it by itself ─────────────────────────────────────────────
 
 #[tokio::test]
