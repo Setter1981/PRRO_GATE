@@ -423,9 +423,18 @@ async fn a_register_blocked_over_a_code_request_trades_again_after_a_restart() {
             codes: vec!["code-1".into(), "code-2".into()],
         }));
     let ctx = signing_ctx();
-    OfflineCodeReplenishService::replenish_signed_by(&app, &stub, &ctx, FN, TN, 1, 2)
-        .await
-        .expect("the code request is accepted");
+    OfflineCodeReplenishService::replenish_signed_by(
+        &app,
+        &stub,
+        &ctx,
+        FN,
+        TN,
+        1,
+        2,
+        prro::services::offline_sync::offline_code_replenish::RequestedBy::Operator,
+    )
+    .await
+    .expect("the code request is accepted");
     let request = stub.received_code_request.lock().unwrap().clone().unwrap();
 
     // First start: the latest check cannot be read as our tip → blocked by the real guard.
