@@ -105,6 +105,14 @@ pub enum PeerAcceptance {
 /// mis-attributed to a different send than the one it was enqueued with.
 type ScriptedSend = (Result<CheckAck, DpsError>, Option<PeerAcceptance>);
 
+/// The tax service's latest check as `lastChk` returns it: the id it gave the check and the
+/// check's signed content.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LatestCheck {
+    pub id: String,
+    pub data_sign: Vec<u8>,
+}
+
 /// One observed disagreement between the outgoing document's chain link and the
 /// peer's tip, recorded on a run that had NOT yet diverged.
 #[derive(Debug, Clone)]
@@ -148,6 +156,25 @@ struct PeerInner {
     /// runs) can still be told what the peer did with it.  The envelope was delivered; only the
     /// answer was lost.
     in_flight: Option<OutgoingDoc>,
+    /// The signed bytes and the stub's document id of that same last `send_chk` — what the peer
+    /// records as its latest check if it takes the document (see `latest_check`).
+    in_flight_sign: Option<Vec<u8>>,
+    in_flight_id: Option<String>,
+    /// The tax service's LATEST CHECK — what `lastChk` answers when the stub is asked to answer
+    /// from the peer (`ScriptedDps::answer_last_chk_from_peer`).
+    ///
+    /// The tax service records every check it processed, a fiscal document AND a request for
+    /// offline codes (T=112), and `lastChk` returns the newest one: its id and its signed
+    /// content (`data_sign`).  The code request is the case that matters: the register never
+    /// learns its id, so only the content can tie it to our chain (live finding 2026-12-09).
+    latest_check: Option<LatestCheck>,
+    /// The signed envelope of the last code request that reached the peer.  Whether the peer
+    /// PROCESSED it is not visible from the stub (a lost reply and a refusal are both `Err`); the
+    /// interpreter decides and reports it through `converge_to` / `advance_without_us`, which
+    /// promote this envelope to the latest check.
+    pending_code_request: Option<Vec<u8>>,
+    /// How many code requests became the latest check — mints their ids (never learned by us).
+    code_requests: u64,
     /// PHASE B — may the peer REFUSE a mismatched send with a derived `-12`?
     ///
     /// OFF by default, and that default is the phase boundary, not timidity. The
@@ -160,6 +187,40 @@ struct PeerInner {
     /// opt in and generative runs are untouched, which is what keeps each phase
     /// independently green.
     derive_rejects: bool,
+}
+
+impl PeerInner {
+    /// The pending code request becomes the latest check, under an id we never learn.
+    fn promote_code_request(&mut self) {
+        if let Some(data_sign) = self.pending_code_request.take() {
+            self.code_requests += 1;
+            self.latest_check = Some(LatestCheck {
+                id: format!("PEER-T112-{}", self.code_requests),
+                data_sign,
+            });
+        }
+    }
+
+    /// The peer TOOK the document handed over on the last `send_chk` without telling us (a held
+    /// reply or a crash inside the wire call): it is the latest check.
+    ///
+    /// Its id is the stub's document id — the fuzzer's tax service gives EVERY document the same
+    /// server fiscal number (`interp.rs` `SERVER_FISCAL_NO`), so a taken document carries it too,
+    /// although the client never saw it.  Kept constant on purpose for now (slice 1): a fresh id
+    /// would make the next start's tip guard see an unknown id with unreadable content and block,
+    /// while production would not even run the guard there (the boot delivery-reservation pass puts
+    /// a crashed send into STOP_MODE first, which the fuzzer's reboot does not run until slice 2).
+    fn record_taken_document(&mut self) {
+        if let Some(data_sign) = self.in_flight_sign.clone() {
+            self.latest_check = Some(LatestCheck {
+                id: self
+                    .in_flight_id
+                    .clone()
+                    .unwrap_or_else(|| "PEER-UNNAMED-DOCUMENT".to_string()),
+                data_sign,
+            });
+        }
+    }
 }
 
 /// Harness-side model of the DPS peer's chain tip (phase A: read-only observer).
@@ -252,6 +313,8 @@ impl PeerLedger {
             g.seen.insert(t);
         }
         g.tip = tip;
+        // The granted code request is now the tax service's latest check.
+        g.promote_code_request();
     }
 
     /// bd `PRRO_GATE-h7b` — would this peer RECOGNISE the chain tip a request embeds?
@@ -280,6 +343,21 @@ impl PeerLedger {
         if g.diverged.is_none() {
             g.diverged = Some(reason.to_string());
         }
+        // The request the tax service processed is its latest check — the REAL envelope it
+        // received, even though `tip` above is the interpreter's symbolic stand-in for its hash.
+        g.promote_code_request();
+    }
+
+    /// Record the signed envelope of a code request that reached the peer (called by the stub's
+    /// `ask_offline_codes`).  It becomes the latest check only once the interpreter says the peer
+    /// processed it (`converge_to` / `advance_without_us`).
+    pub fn observe_code_request(&self, check_sign: Vec<u8>) {
+        self.inner.lock().unwrap().pending_code_request = Some(check_sign);
+    }
+
+    /// The tax service's latest check (`None` = it has processed no check of this register).
+    pub fn latest_check(&self) -> Option<LatestCheck> {
+        self.inner.lock().unwrap().latest_check.clone()
     }
 
     pub fn mismatches(&self) -> Vec<PeerMismatch> {
@@ -345,6 +423,7 @@ impl PeerLedger {
                     g.diverged =
                         Some("peer TOOK a held document (phase C-2 leaf) — our side holds".into());
                 }
+                g.record_taken_document();
                 true
             }
             PeerAcceptance::NotTook => false,
@@ -362,10 +441,16 @@ impl PeerLedger {
     /// Called by the stub BEFORE the reply is produced: compare the outgoing
     /// document's chain link against the peer tip.  Returns the resolved row so
     /// the caller can advance the tip once the reply is known.
-    async fn observe_send(&self) -> Option<OutgoingDoc> {
+    async fn observe_send(
+        &self,
+        check_sign: Vec<u8>,
+        document_id: Option<String>,
+    ) -> Option<OutgoingDoc> {
         let resolved = self.resolve_outgoing().await;
         let mut g = self.inner.lock().unwrap();
         g.in_flight = resolved.clone();
+        g.in_flight_sign = Some(check_sign);
+        g.in_flight_id = document_id;
         match &resolved {
             None => {
                 g.unresolved_sends += 1;
@@ -409,10 +494,18 @@ impl PeerLedger {
         }
         let mut g = self.inner.lock().unwrap();
         match reply {
-            Ok(_) => {
+            Ok(ack) => {
                 if let Some((_, _, _, Some(unsigned))) = resolved {
                     g.seen.insert(unsigned.clone());
                     g.tip = Some(unsigned);
+                }
+                // The accepted document is the tax service's latest check, under the id it
+                // answered with and with the signed bytes it received.
+                if let Some(data_sign) = g.in_flight_sign.clone() {
+                    g.latest_check = Some(LatestCheck {
+                        id: ack.id.clone(),
+                        data_sign,
+                    });
                 }
             }
             // A `-12` is the peer NAMING its own tip in the `store` field.  Adopt
@@ -518,6 +611,12 @@ pub struct ScriptedDps {
     /// Peer-tip axis phase A.  `None` for every existing consumer — the stub is
     /// byte-for-byte unchanged without it; the fuzzer attaches one.
     peer: Option<Arc<PeerLedger>>,
+    /// The id this tax service gives a document (fuzzer: one id for every document) — recorded
+    /// with a document the peer takes without the client seeing the reply.  Peer-only.
+    document_id: Option<String>,
+    /// When set, `last_chk` answers from the peer's latest check instead of the `last_q` script
+    /// (`answer_last_chk_from_peer`).  Peer-only; off by default.
+    last_from_peer: std::sync::atomic::AtomicBool,
 }
 
 impl ScriptedDps {
@@ -538,6 +637,8 @@ impl ScriptedDps {
             calls: Mutex::new(Vec::new()),
             send_obs_override_q: Mutex::new(VecDeque::new()),
             peer: None,
+            document_id: None,
+            last_from_peer: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -547,6 +648,24 @@ impl ScriptedDps {
     pub fn with_peer(mut self, peer: Arc<PeerLedger>) -> Self {
         self.peer = Some(peer);
         self
+    }
+
+    /// The id this tax service gives every document — what the peer records for a document it
+    /// takes on a held reply or a crash (the client never saw that reply).  Fuzzer only.
+    pub fn with_document_id(mut self, id: &str) -> Self {
+        self.document_id = Some(id.to_string());
+        self
+    }
+
+    /// Answer `last_chk` the way the real tax service does: with its LATEST CHECK (the peer's
+    /// `latest_check`: the newest document or code request it processed, with its signed
+    /// content), or `NotFound` when it has processed none — instead of the scripted `last_q`.
+    ///
+    /// Opt-in, and only meaningful with a peer attached: every scripted op keeps its queued
+    /// answers.  The fuzzer's reboot switches it on for the start's tip checks (the boot tip guard
+    /// and the recheck of a tip-guard block), which ask precisely "what is your latest check?".
+    pub fn answer_last_chk_from_peer(&self) {
+        self.last_from_peer.store(true, Ordering::SeqCst);
     }
 
     pub fn push_send(&self, r: Result<CheckAck, DpsError>) {
@@ -610,13 +729,17 @@ impl ScriptedDps {
 impl DpsChannel for ScriptedDps {
     async fn send_chk(&self, envelope: CheckEnvelope) -> Result<CheckAck, DpsError> {
         self.send_calls.fetch_add(1, Ordering::SeqCst);
+        let check_sign = self.peer.as_ref().map(|_| envelope.check_sign.clone());
         self.calls.lock().unwrap().push(DpsCall::SendChk(envelope));
         // Peer-tip axis phase A: observe BEFORE the hang hook, so a `Crash(Send)`
         // (which drops the future while parked, never reaching the pop) still
         // records what the peer was handed.  Observation only — the reply below
         // is exactly what the script says.
         let resolved = match &self.peer {
-            Some(peer) => peer.observe_send().await,
+            Some(peer) => {
+                peer.observe_send(check_sign.unwrap_or_default(), self.document_id.clone())
+                    .await
+            }
             None => None,
         };
         let block = self.send_block.lock().unwrap().take();
@@ -688,6 +811,18 @@ impl DpsChannel for ScriptedDps {
             }
             let _ = block.await;
         }
+        if self.last_from_peer.load(Ordering::SeqCst) {
+            if let Some(peer) = &self.peer {
+                return match peer.latest_check() {
+                    Some(LatestCheck { id, data_sign }) => Ok(CheckAck {
+                        id,
+                        id_sign: Vec::new(),
+                        data_sign,
+                    }),
+                    None => Err(DpsError::NotFound),
+                };
+            }
+        }
         let popped = self.last_q.lock().unwrap().pop_front();
         popped.unwrap_or_else(|| {
             Err(DpsError::Internal(
@@ -719,6 +854,9 @@ impl DpsChannel for ScriptedDps {
         &self,
         envelope: CheckEnvelope,
     ) -> Result<OfflineCodesResponse, DpsError> {
+        if let Some(peer) = &self.peer {
+            peer.observe_code_request(envelope.check_sign.clone());
+        }
         self.calls.lock().unwrap().push(DpsCall::AskCodes(envelope));
         let popped = self.ask_codes_q.lock().unwrap().pop_front();
         popped.unwrap_or_else(|| {

@@ -30,6 +30,13 @@ mod strategy;
 // Task 4: the differential oracle (layer 1).
 #[path = "invariant_fuzzer/oracle.rs"]
 mod oracle;
+// The start's tip checks (boot tip guard + block recheck), oracle 4a and the settle rule for a
+// legitimate block; plus the attached-CMS signer the code request uses so the simulated tax
+// service can hand it back with readable content.
+#[path = "invariant_fuzzer/attached_crypto.rs"]
+mod attached_crypto;
+#[path = "invariant_fuzzer/tip_guard.rs"]
+mod tip_guard;
 
 use prro::db::models::enums::{DocState, NodeMode, ShiftState};
 use prro::db::repositories::fiscal_documents::{
@@ -5517,7 +5524,8 @@ async fn settle_phase(ctx: &mut interp::FuzzCtx, pending_crash: bool) -> SettleO
     for _ in 0..SETTLE_BUDGET {
         let mode = ctx.read_node_mode().await;
         let shift = ctx.read_shift_state().await;
-        if is_settled(mode, shift) && !crash_pending {
+        let parked = tip_guard::parked_by_legitimate_block(ctx).await;
+        if (is_settled(mode, shift) || parked) && !crash_pending {
             break;
         }
         if mode == NodeMode::GoingOnline {
@@ -5536,7 +5544,10 @@ async fn settle_phase(ctx: &mut interp::FuzzCtx, pending_crash: bool) -> SettleO
         }
         // Reboot resolves a committed crash transient (SENDING → ERROR_RETRYABLE,
         // SENT → probe) at a settled mode; at GoingOnline it DEFERS (no wire call).
+        // A settle reboot is a start like any other: oracle 4a judges its tip guard too.
+        let tip_blocks_before = tip_guard::stale_ledger_blocks(&ctx.pool, ctx.fn_id()).await;
         let _ = interp::run_op(ctx, &Op::Reboot).await;
+        tip_guard::assert_no_block_on_agreeing_chains(ctx, tip_blocks_before, &Op::Reboot).await;
         crash_pending = false;
     }
     SettleOutcome {
@@ -5576,13 +5587,20 @@ async fn terminal_local_checks(
         Some(sid) => ctx.drain_cohort_len(sid).await > 0,
         None => false,
     };
-    let verdict = terminal_verdict(
-        mode,
-        shift,
-        session.is_some(),
-        cohort_nonempty,
-        shift_drain_eligible(shift),
-    );
+    // A register the start's tip guard blocked on a DIVERGED run is a parked, non-trading,
+    // safe terminal (like STOP_MODE) — scanned in place.  A block on an agreeing run never gets
+    // here (oracle 4a fails it at the start); any other BLOCKED stays a liveness failure.
+    let verdict = if tip_guard::parked_by_legitimate_block(ctx).await {
+        TerminalVerdict::Scan
+    } else {
+        terminal_verdict(
+            mode,
+            shift,
+            session.is_some(),
+            cohort_nonempty,
+            shift_drain_eligible(shift),
+        )
+    };
     match verdict {
         TerminalVerdict::Scan => {}
         TerminalVerdict::Liveness => {
@@ -5880,6 +5898,14 @@ async fn harness_step(
                                                            // CS-3 crash/replay (P4): the FN's held reservation BEFORE the op — a crash / reboot must
                                                            // PRESERVE it (boot recovery may not release or lose a committed PENDING_APPLY hold).
     let held_res_before = ctx.active_held_reservation().await;
+    // Oracle 4a — the start's tip guard may not block a register whose chain agrees with the tax
+    // service's; sampled BEFORE a start, judged right after it (`tip_guard`).
+    let is_start = matches!(op, Op::Reboot | Op::RepeatReboot);
+    let tip_blocks_before = if is_start {
+        tip_guard::stale_ledger_blocks(&ctx.pool, ctx.fn_id()).await
+    } else {
+        0
+    };
     // bd hpc — a T=112 replenish is the ONLY op that legitimately moves the chain seed without
     // minting a document; it GRANTS codes rather than consuming them, so the harness needs the
     // TOTAL pool size as well as the consumed count. Must be sampled BEFORE the op runs.
@@ -5904,6 +5930,9 @@ async fn harness_step(
     };
 
     let real = interp::run_op(ctx, op).await;
+    if is_start {
+        tip_guard::assert_no_block_on_agreeing_chains(ctx, tip_blocks_before, op).await;
+    }
     // O2: an Offline-node Crash that never reached the wire COMPLETES as a real
     // offline sell (RealOutcome::Doc) — a DETERMINISTIC mutation, not a fault.
     // Predict it (DB-read-independent) so the crash differential is NOT vacuous
