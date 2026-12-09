@@ -65,6 +65,42 @@ use crate::transports::dps::t112::T112Error;
 /// codes, advances the chain seed and writes the `chain_seed_transitions` witness — so the row
 /// exists exactly when the codes do. Payload carries counts only, never a code.
 pub const EVENT_CODES_RECEIVED: &str = "OFFLINE_CODES_RECEIVED";
+/// The tax service answered the code request with a refusal: nothing stored, seed unchanged.
+pub const EVENT_CODES_REQUEST_REFUSED: &str = "OFFLINE_CODES_REQUEST_REFUSED";
+/// No answer after the request was sent: whether the tax service processed it is unknown.
+pub const EVENT_CODES_REQUEST_AMBIGUOUS: &str = "OFFLINE_CODES_REQUEST_AMBIGUOUS";
+
+/// Record a code request the tax service did not accept, on the register's `node_state`
+/// entity. A plain append: these paths store nothing, so there is no transaction to join.
+/// A failed append is logged and does NOT change the returned error — callers (the automatic
+/// request's stop logic) classify on that error, and a refusal must not turn into a local
+/// failure because its evidence row could not be written.
+async fn record_unaccepted(
+    pool: &sqlx::SqlitePool,
+    fiscal_number: &str,
+    event_type: &str,
+    severity: Severity,
+    payload: serde_json::Value,
+) {
+    if let Err(error) = audit_log::append(
+        pool,
+        "node_state",
+        fiscal_number,
+        event_type,
+        severity,
+        None,
+        Some(&payload.to_string()),
+    )
+    .await
+    {
+        tracing::warn!(
+            fiscal_number,
+            event_type,
+            %error,
+            "could not record {event_type} for register {fiscal_number}"
+        );
+    }
+}
 
 /// Who asked for the codes; recorded as `requested_by` in [`EVENT_CODES_RECEIVED`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -390,6 +426,19 @@ impl OfflineCodeReplenishService {
             Ok(r) => r,
             Err(DpsError::Server { code, message }) => {
                 // Step 7 (server reject): NO persist, NO seed advance.
+                record_unaccepted(
+                    pool,
+                    fiscal_number,
+                    EVENT_CODES_REQUEST_REFUSED,
+                    Severity::Warning,
+                    serde_json::json!({
+                        "fiscal_number": fiscal_number,
+                        "dps_code": code,
+                        "dps_message": message,
+                        "requested_by": requested_by.as_str(),
+                    }),
+                )
+                .await;
                 return Err(ReplenishError::DpsServer { code, message });
             }
             Err(e) => {
@@ -478,7 +527,22 @@ impl OfflineCodeReplenishService {
                 // The same capture showed a T=112 DOES move the DPS tip, so the
                 // fork above is real and this recovery path is load-bearing
                 // rather than theoretical.
-                return Err(ReplenishError::DpsTransport(e.to_string()));
+                let error = e.to_string();
+                record_unaccepted(
+                    pool,
+                    fiscal_number,
+                    EVENT_CODES_REQUEST_AMBIGUOUS,
+                    Severity::Critical,
+                    serde_json::json!({
+                        "fiscal_number": fiscal_number,
+                        "error": error,
+                        "reason": "no answer after the request was sent: whether the tax \
+                                   service processed it (and moved its chain tip) is unknown",
+                        "requested_by": requested_by.as_str(),
+                    }),
+                )
+                .await;
+                return Err(ReplenishError::DpsTransport(error));
             }
         };
 

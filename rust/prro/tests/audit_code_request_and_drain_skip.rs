@@ -502,3 +502,121 @@ async fn a_different_skip_kind_after_the_first_is_recorded() {
         "a different skip kind is written, then not repeated"
     );
 }
+
+// ─── A code request the tax service did not accept ───────────────────────────
+
+/// `(event_type, severity, payload)` of every unaccepted-request row on the register's
+/// `node_state` entity, oldest first.
+async fn unaccepted_rows(pool: &SqlitePool) -> Vec<(String, String, serde_json::Value)> {
+    let rows: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT event_type, severity, event_payload_json FROM audit_log \
+         WHERE entity_type = 'node_state' AND entity_id = ? \
+           AND event_type IN ('OFFLINE_CODES_REQUEST_REFUSED', 'OFFLINE_CODES_REQUEST_AMBIGUOUS') \
+         ORDER BY audit_id",
+    )
+    .bind(FN)
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    rows.into_iter()
+        .map(|(e, s, p)| (e, s, serde_json::from_str(&p).unwrap()))
+        .collect()
+}
+
+#[tokio::test]
+async fn a_code_request_rejected_by_the_tax_service_is_recorded_as_refused() {
+    let (_dir, app) = boot_app().await;
+    seed_fn(&app).await;
+    let stub = new_scripted();
+    stub.push_ask_codes(Err(DpsError::Server {
+        code: -8,
+        message: "rejected".into(),
+    }));
+    let svc =
+        OfflineCodeReplenishService::new(app.clone(), stub.clone(), Arc::new(det_signing_ctx()));
+    let res = svc.replenish(FN, TN, 1, 1).await;
+    assert!(
+        matches!(res, Err(ReplenishError::DpsServer { code: -8, .. })),
+        "{res:?}"
+    );
+
+    let rows = unaccepted_rows(app.db()).await;
+    assert_eq!(rows.len(), 1, "exactly one row: {rows:?}");
+    let (event, severity, payload) = &rows[0];
+    assert_eq!(event, "OFFLINE_CODES_REQUEST_REFUSED");
+    assert_eq!(severity, "WARNING");
+    assert_eq!(payload["fiscal_number"], FN);
+    assert_eq!(payload["dps_code"], -8);
+    assert_eq!(payload["dps_message"], "rejected");
+    assert_eq!(payload["requested_by"], "operator");
+    assert!(codes_received_rows(app.db()).await.is_empty());
+}
+
+#[tokio::test]
+async fn a_code_request_without_an_answer_is_recorded_as_ambiguous() {
+    let (_dir, app) = boot_app().await;
+    seed_fn(&app).await;
+    let stub = new_scripted();
+    stub.push_ask_codes(Err(DpsError::Transport("connection reset".into())));
+    let svc =
+        OfflineCodeReplenishService::new(app.clone(), stub.clone(), Arc::new(det_signing_ctx()));
+    let res = svc.replenish(FN, TN, 1, 1).await;
+    assert!(
+        matches!(res, Err(ReplenishError::DpsTransport(_))),
+        "{res:?}"
+    );
+
+    let rows = unaccepted_rows(app.db()).await;
+    assert_eq!(rows.len(), 1, "exactly one row: {rows:?}");
+    let (event, severity, payload) = &rows[0];
+    assert_eq!(event, "OFFLINE_CODES_REQUEST_AMBIGUOUS");
+    assert_eq!(severity, "CRITICAL");
+    assert_eq!(payload["fiscal_number"], FN);
+    assert!(
+        payload["error"]
+            .as_str()
+            .unwrap()
+            .contains("connection reset"),
+        "{payload}"
+    );
+    assert!(payload["reason"].is_string());
+    assert_eq!(payload["requested_by"], "operator");
+    assert!(codes_received_rows(app.db()).await.is_empty());
+}
+
+#[tokio::test]
+async fn an_accepted_or_pre_wire_refused_code_request_records_neither_refused_nor_ambiguous() {
+    // Accepted.
+    {
+        let (_dir, app) = boot_app().await;
+        seed_fn(&app).await;
+        let stub = new_scripted();
+        stub.push_ask_codes(Ok(codes_resp(&["code-A"])));
+        let svc = OfflineCodeReplenishService::new(
+            app.clone(),
+            stub.clone(),
+            Arc::new(det_signing_ctx()),
+        );
+        svc.replenish(FN, TN, 1, 1).await.expect("accepted");
+        assert!(unaccepted_rows(app.db()).await.is_empty());
+    }
+    // Refused before the wire ("drain first"): nothing changed, nothing recorded.
+    {
+        let (_dir, app) = boot_app().await;
+        seed_fn(&app).await;
+        seed_undrained_offline_doc(app.db()).await;
+        let stub = new_scripted();
+        stub.push_ask_codes(Ok(codes_resp(&["code-A"])));
+        let svc = OfflineCodeReplenishService::new(
+            app.clone(),
+            stub.clone(),
+            Arc::new(det_signing_ctx()),
+        );
+        let res = svc.replenish(FN, TN, 1, 1).await;
+        assert!(
+            matches!(res, Err(ReplenishError::UndrainedOfflineBacklog { .. })),
+            "{res:?}"
+        );
+        assert!(unaccepted_rows(app.db()).await.is_empty());
+    }
+}
