@@ -1738,6 +1738,8 @@ live-dps	prro	prro::invariant_fuzzer	teeth_x2_single_active_session_not_flagged	
 live-dps	prro	prro::invariant_fuzzer	teeth_x_report_side_effect_free_and_snapshots_model	false
 live-dps	prro	prro::invariant_fuzzer	tip_guard::pins::harness_ambiguous_code_request_blocks_and_a_granted_one_lifts_it	false
 live-dps	prro	prro::invariant_fuzzer	tip_guard::pins::harness_code_request_then_restart_keeps_trading	false
+live-dps	prro	prro::invariant_fuzzer	tip_guard::pins::harness_crash_in_the_wire_call_held_then_accepted_trades_again	false
+live-dps	prro	prro::invariant_fuzzer	tip_guard::pins::harness_crash_in_the_wire_call_held_then_not_accepted_trades_again	false
 live-dps	prro	prro::invariant_fuzzer	tip_guard::stub::a_document_the_peer_took_unseen_keeps_the_document_id	false
 live-dps	prro	prro::invariant_fuzzer	tip_guard::stub::latest_check_follows_documents_and_processed_code_requests	false
 live-dps	prro	prro::invariant_fuzzer	tip_guard::stub::the_attached_signer_hands_the_content_back	false

@@ -13,48 +13,80 @@
 //! - [`parked_by_legitimate_block`] — the settle rule: only a block on a DIVERGED run is a parked
 //!   terminal.
 
+use std::collections::HashSet;
+
 use prro::db::models::enums::NodeMode;
-use prro::services::reconciliation::boot_phase::{self, BranchOutcome};
-use prro::services::reconciliation::{tip_block, ReconcileGuard, RuntimeView};
+use prro::services::reconciliation::boot_phase::ReconciliationSummary;
+use prro::services::reconciliation::{ReconciliationRuntime, RuntimeView};
+use prro::BootError;
 use sqlx::SqlitePool;
 
 use crate::interp;
 use crate::op::Op;
 
-/// One register's start, in the order `App::reconcile_one_fn` (`src/app.rs`) performs it on the
-/// runtime path — a COPY of that ordering for slice 1; slice 2 replaces the copy by driving the
-/// production entry itself (together with the two global start passes the fuzzer does not run yet:
-/// the orphan-trace close and the boot delivery-reservation pass).
+/// One register's start: PRODUCTION'S OWN boot reconciliation entry, the very call the
+/// supervisor makes once at start before any live loop (`runtime/supervisor.rs`, step 5c:
+/// `App::reconcile_pending_for` over the registers the service started with) — nothing of it is
+/// copied or re-ordered here.  It runs, in production's order and under the App's own reconcile
+/// mutex: the orphan transport-trace close, the boot delivery-reservation pass (a reservation a
+/// crash left at `CALL_STARTED` becomes a pending apply and the register goes `STOP_MODE`), then
+/// per register `App::reconcile_one_fn` (the recheck of a tip-guard block, the boot
+/// reconciliation, `profile_bindings::ensure`, the `OfflineRefusal` deferral, the boot tip guard),
+/// then the stuck-document guard.
 ///
-/// The conditions are production's, through production's own functions — nothing is
-/// re-implemented here:
-///   1. `tip_block::recheck_at_boot` (it decides itself whether the register carries a tip-guard
-///      block on a MISMATCH, and asks the tax service only then);
-///   2. `boot_phase::run_boot_reconciliation` over the boot view (the provisioned script);
-///   3. `boot_phase::run_boot_tip_guard` with the switch ON (`tip_guard_enabled` defaults to
-///      `true`), skipped when the boot already had an answered exchange with the tax service —
-///      `BranchOutcome::answered_wire_contact`, the very gate `reconcile_one_fn` applies.
+/// `reconcile_pending_for` rather than `reconcile_pending_with` (the supervisor uses either; they
+/// share `reconcile_pending_inner` and differ only in the register filter): the start set is this
+/// ctx's register, which in the single-register harness is every register; in the multi-register
+/// harness each tenant's `Reboot` step starts its own register (the whole-process passes run on
+/// every step and are no-ops after the first), instead of re-running a sibling's boot WITHOUT its
+/// view — a start production never makes (its resolver knows every register).
 ///
-/// `boot_view` answers the reconciliation's wire calls from the provisioned script; `tax_view`
-/// answers the tip checks from the peer's latest check (`ScriptedDps::answer_last_chk_from_peer`).
-/// Production's other per-register steps are left out on purpose: `profile_bindings::ensure`
-/// (fill-only, no fuzzer-observable effect) and the refusal of a non-`GoingOnline`
-/// `OfflineRefusal` (only `GoingOnline` produces one today, and the runtime path defers it and
-/// still runs the guard — `app.rs`, the `OfflineRefusal` block before `summary.record`).
+/// `view` is the register's single runtime view, as in production: ONE tax service answers the
+/// start's re-sends from the provisioned script and every `lastChk` (the SENT-document probe, the
+/// tip guard, the recheck of a block) from the peer's latest check.
 pub async fn start_one_fn(
-    guard: &ReconcileGuard<'_>,
+    app: &prro::App,
+    fiscal_number: &str,
+    view: RuntimeView<'_>,
+) -> Result<ReconciliationSummary, BootError> {
+    let register = fiscal_number.to_string();
+    let runtime = ReconciliationRuntime::with_resolver(move |fn_id: &str| {
+        (fn_id == register).then_some(view)
+    });
+    let start_set: HashSet<String> = HashSet::from([fiscal_number.to_string()]);
+    app.reconcile_pending_for(runtime, &start_set).await
+}
+
+/// The register's delivery reservation a crash left at `CALL_STARTED` (the wire call began, its
+/// outcome never came back), as `(reservation_id, request_id of its document)` — the shape of
+/// `FuzzCtx::active_held_reservation`.  At ≤1 per register by `ux_reservation_active`.
+///
+/// Production's start turns exactly such a reservation into the register's hold: the boot
+/// reservation pass (`reservation_boot_pass`, step 1, `delivery_reservation::
+/// resume_crashed_reservation`) records `NoResponse{CrashedBeforeObservation}` + `PENDING_APPLY`
+/// and STOPs the register — before the per-register boot, which then leaves the document
+/// `SENDING` for the operator (the S7-P4-BOOT order pin, `tests/s7_boot_reservation_pass.rs`).
+pub async fn crash_left_reservation(
     pool: &SqlitePool,
     fiscal_number: &str,
-    boot_view: &RuntimeView<'_>,
-    tax_view: &RuntimeView<'_>,
-) -> anyhow::Result<BranchOutcome> {
-    tip_block::recheck_at_boot(guard, pool, fiscal_number, tax_view).await?;
-    let outcome =
-        boot_phase::run_boot_reconciliation(guard, pool, fiscal_number, Some(boot_view)).await?;
-    if !outcome.answered_wire_contact() {
-        boot_phase::run_boot_tip_guard(guard, pool, fiscal_number, tax_view, true).await?;
-    }
-    Ok(outcome)
+) -> Option<([u8; 16], [u8; 16])> {
+    let row: Option<(Vec<u8>, Vec<u8>)> = sqlx::query_as(
+        "SELECT dr.reservation_id, fd.request_id \
+         FROM delivery_reservation dr \
+         JOIN fiscal_documents fd \
+           ON fd.document_id = dr.document_id AND fd.fiscal_number = dr.fiscal_number \
+         WHERE dr.fiscal_number = ? AND dr.state = 'CALL_STARTED'",
+    )
+    .bind(fiscal_number)
+    .fetch_optional(pool)
+    .await
+    .unwrap();
+    row.map(|(r, q)| {
+        (
+            <[u8; 16]>::try_from(r.as_slice()).expect("reservation_id is 16 bytes"),
+            <[u8; 16]>::try_from(q.as_slice()).expect("request_id is 16 bytes"),
+        )
+    })
 }
 
 /// The tip guard's blocks of `fiscal_number` so far (`TIP_GUARD_STALE_LEDGER` audit rows).
@@ -359,7 +391,7 @@ mod pins {
 
     use super::{audit_payloads, payload_field, stale_ledger_blocks};
     use crate::model::RefModel;
-    use crate::op::{DpsScript, Op, ReplenishLeaf};
+    use crate::op::{DpsScript, Op, OperatorResolutionKind, PeerTruth, ReplenishLeaf};
 
     /// The 2026-12-09 live defect, as the fuzzer now sees it: a document, a GRANTED code request,
     /// a restart, and the register must keep trading.  The tax service's latest check is the code
@@ -428,5 +460,68 @@ mod pins {
             "the second start lifts the block: {lifted:?}"
         );
         assert_eq!(ctx.read_node_mode().await, NodeMode::Online);
+    }
+
+    /// The start's hold of a crashed wire call, and the operator's way out of it — the state the
+    /// fuzzer reaches only since its `Reboot` drives production's start entry.  A crash INSIDE the
+    /// wire call leaves the reservation `CALL_STARTED`; the start's boot reservation pass turns it
+    /// into the register's `PENDING_APPLY` hold and STOPs the register (asserted per step by the
+    /// harness's crash/replay oracle P4); the register refuses issuance until the operator
+    /// decides; the decision consistent with the tax service's truth releases it and the register
+    /// trades again — through the full harness, every oracle per step and the terminal settle.
+    async fn crash_hold_then_operator(truth: PeerTruth, decision: OperatorResolutionKind) {
+        let ctx = crate::interp::FuzzCtx::new_online_open_shift().await;
+        let model = RefModel::new_online_open_shift();
+        let ctx = crate::run_harness(
+            &[
+                Op::OnlineSell(DpsScript::ack_path()),
+                Op::CrashSend(truth),
+                Op::Reboot,
+                // Refused on the STOPped register: mints nothing (the differential checks it).
+                Op::OnlineSell(DpsScript::ack_path()),
+                Op::OperatorComplete(decision),
+                Op::OnlineSell(DpsScript::ack_path()),
+            ],
+            ctx,
+            model,
+        )
+        .await;
+        // Single-register database: every row is this register's (the audit's entity is the
+        // document, not the register).
+        let resumed: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM audit_log \
+             WHERE event_type = 'BOOT_RESUME_SENDING_TO_ERROR_RETRYABLE'",
+        )
+        .fetch_one(&ctx.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            resumed, 0,
+            "the crashed SENDING doc was held by the start, never resumed to ERROR_RETRYABLE"
+        );
+        let docs = ctx.read_doc_states_by_lnd().await;
+        assert_eq!(
+            docs.len(),
+            3,
+            "the first sell, the crashed (then decided) doc, and the sell after the release — the \
+             sell on the STOPped register minted nothing: {docs:?}"
+        );
+        assert_eq!(
+            docs.last().map(|(_, s)| s.as_str()),
+            Some("ACK"),
+            "the register trades again after the operator's decision: {docs:?}"
+        );
+        assert_eq!(ctx.read_node_mode().await, NodeMode::Online);
+        assert_eq!(stale_ledger_blocks(&ctx.pool, ctx.fn_id()).await, 0);
+    }
+
+    #[tokio::test]
+    async fn harness_crash_in_the_wire_call_held_then_accepted_trades_again() {
+        crash_hold_then_operator(PeerTruth::Took, OperatorResolutionKind::Accepted).await;
+    }
+
+    #[tokio::test]
+    async fn harness_crash_in_the_wire_call_held_then_not_accepted_trades_again() {
+        crash_hold_then_operator(PeerTruth::NotTook, OperatorResolutionKind::NotAccepted).await;
     }
 }
