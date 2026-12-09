@@ -590,6 +590,57 @@ pub enum FailureClass {
 /// use `entity_type = "offline_session"` per W5 convention.
 const AUDIT_ENTITY_DRAIN_FN: &str = "node_state";
 
+/// Write an `OFFLINE_DRAIN_SKIPPED_*` row — unless the register's newest `node_state` row is
+/// already this same skip. The scheduled drain ticks every minute; a register that is simply
+/// ONLINE would otherwise get one identical row per tick (2590 in a day and a half, live),
+/// burying the evidence the log exists for. Any other row on the register's `node_state`
+/// entity in between makes the next skip visible again.
+///
+/// The read is a plain indexed read (`ix_audit_entity (entity_type, entity_id, audit_id
+/// DESC)`), outside any transaction, like the append it guards; both run under the App
+/// reconcile mutex the drain entry holds, so two drain passes cannot interleave here.
+async fn append_skip_unless_repeated(
+    pool: &SqlitePool,
+    fiscal_number: &str,
+    event_type: &str,
+    payload: &serde_json::Value,
+) -> Result<(), BootError> {
+    // ordering-justified: `audit_id` is `audit_log`'s INTEGER PRIMARY KEY AUTOINCREMENT —
+    // unique and strictly increasing in insertion order, so "the newest row" has exactly one
+    // winner and it is the row written last.
+    let newest: Option<String> = sqlx::query_scalar(
+        "SELECT event_type FROM audit_log \
+         WHERE entity_type = ? AND entity_id = ? \
+         ORDER BY audit_id DESC LIMIT 1",
+    )
+    .bind(AUDIT_ENTITY_DRAIN_FN)
+    .bind(fiscal_number)
+    .fetch_optional(pool)
+    .await
+    .map_err(BootError::Database)?;
+    if newest.as_deref() == Some(event_type) {
+        tracing::debug!(
+            fiscal_number,
+            event_type,
+            "drain skip {event_type} not re-recorded for register {fiscal_number}: its newest \
+             node_state audit row is already this skip"
+        );
+        return Ok(());
+    }
+    audit_log::append(
+        pool,
+        AUDIT_ENTITY_DRAIN_FN,
+        fiscal_number,
+        event_type,
+        Severity::Info,
+        None,
+        Some(&payload.to_string()),
+    )
+    .await
+    .map_err(BootError::Database)?;
+    Ok(())
+}
+
 /// Audit entity_type for per-doc drain events
 /// (`OFFLINE_DRAIN_DOC_ADVANCED` / `_DOC_FAILED`).  Matches the
 /// M3a / W7 convention: per-doc events anchor on `entity_type =
@@ -634,9 +685,13 @@ pub(crate) const AUDIT_ENTITY_DOC: &str = "fiscal_document";
 /// ## Return contract
 ///
 /// On prerequisite skip (mode ≠ `GoingOnline` OR empty backlog) the
-/// returned [`DrainSummary`] has `backlog_size_before = 0`; audit
-/// `OFFLINE_DRAIN_SKIPPED_*` row is emitted to the entity row
-/// `(AUDIT_ENTITY_DRAIN_FN, fiscal_number)`.
+/// returned [`DrainSummary`] has `backlog_size_before = 0`; an
+/// `OFFLINE_DRAIN_SKIPPED_*` audit row is emitted to the entity row
+/// `(AUDIT_ENTITY_DRAIN_FN, fiscal_number)` — unless that entity's
+/// newest audit row is already the same skip (the same skip is not
+/// written twice in a row for a register; any other row on the
+/// register's `node_state` entity in between makes the next skip
+/// visible again — see [`append_skip_unless_repeated`]).
 ///
 /// Otherwise the summary carries `backlog_size_before = backlog.len()`
 /// and per-doc counters reflecting actual processing: post W12 Commit
@@ -692,17 +747,13 @@ pub async fn drain<'a>(
             "fiscal_number": fiscal_number,
             "current_mode": ns.mode.as_str(),
         });
-        audit_log::append(
+        append_skip_unless_repeated(
             pool,
-            AUDIT_ENTITY_DRAIN_FN,
             fiscal_number,
             "OFFLINE_DRAIN_SKIPPED_NOT_GOING_ONLINE",
-            Severity::Info,
-            None,
-            Some(&payload.to_string()),
+            &payload,
         )
-        .await
-        .map_err(BootError::Database)?;
+        .await?;
         return Ok(DrainSummary::new(fiscal_number.to_string(), 0));
     }
 
@@ -750,17 +801,13 @@ pub async fn drain<'a>(
             "current_mode": ns.mode.as_str(),
             "reason": "no_active_offline_session",
         });
-        audit_log::append(
+        append_skip_unless_repeated(
             pool,
-            AUDIT_ENTITY_DRAIN_FN,
             fiscal_number,
             "OFFLINE_DRAIN_SKIPPED_EMPTY_BACKLOG",
-            Severity::Info,
-            None,
-            Some(&payload.to_string()),
+            &payload,
         )
-        .await
-        .map_err(BootError::Database)?;
+        .await?;
         return Ok(DrainSummary::new(fiscal_number.to_string(), 0));
     };
 
@@ -822,17 +869,13 @@ pub async fn drain<'a>(
             "current_mode": ns.mode.as_str(),
             "session_id": hex_lower(session_id.as_bytes()),
         });
-        audit_log::append(
+        append_skip_unless_repeated(
             pool,
-            AUDIT_ENTITY_DRAIN_FN,
             fiscal_number,
             "OFFLINE_DRAIN_SKIPPED_EMPTY_BACKLOG",
-            Severity::Info,
-            None,
-            Some(&payload.to_string()),
+            &payload,
         )
-        .await
-        .map_err(BootError::Database)?;
+        .await?;
         return Ok(DrainSummary::new(fiscal_number.to_string(), 0));
     }
 

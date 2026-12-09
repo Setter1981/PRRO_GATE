@@ -28,17 +28,21 @@ use prro::db::types::{DbDocumentId, DbOfflineSessionId};
 use prro::services::offline_sync::offline_code_replenish::{
     OfflineCodeReplenishService, ReplenishError, RequestedBy, EVENT_CODES_RECEIVED,
 };
-use prro::transports::dps::dto::OfflineCodesResponse;
+use prro::services::reconciliation::runtime::RuntimeView;
+use prro::transports::dps::dto::{CheckSignBlob, OfflineCodesResponse};
 use prro::transports::dps::error::DpsError;
-use prro::App;
+use prro::{App, ScheduledDrainOutcome};
 use sqlx::SqlitePool;
 use uuid::Uuid;
 
-use common::det_signing_ctx;
 use common::scripted_dps::ScriptedDps;
+use common::{det_signing_ctx, StubDpsChannel};
 
 const FN: &str = "4000162280";
+const FN2: &str = "4000162281";
 const TN: &str = "13667753";
+const SKIP_NOT_GOING_ONLINE: &str = "OFFLINE_DRAIN_SKIPPED_NOT_GOING_ONLINE";
+const SKIP_EMPTY_BACKLOG: &str = "OFFLINE_DRAIN_SKIPPED_EMPTY_BACKLOG";
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
@@ -341,4 +345,160 @@ async fn a_refused_code_request_records_no_codes_received() {
         );
         assert!(codes_received_rows(&pool).await.is_empty());
     }
+}
+
+// ─── Fix B: the scheduled drain does not repeat the same skip row ────────────
+
+/// A second register on the same gateway (config + node_state), ONLINE.
+async fn seed_second_register(pool: &SqlitePool) {
+    sqlx::query(
+        "INSERT INTO fiscal_number_config(fiscal_number, tax_number, fiscal_mode) \
+         VALUES (?, '12345678', 'test')",
+    )
+    .bind(FN2)
+    .execute(pool)
+    .await
+    .unwrap();
+    node_state::upsert_initial(pool, FN2, NodeMode::Online, ShiftState::Opened, 1)
+        .await
+        .unwrap();
+}
+
+async fn skip_rows(pool: &SqlitePool, fiscal_number: &str, event_type: &str) -> i64 {
+    sqlx::query_scalar(
+        "SELECT COUNT(*) FROM audit_log \
+         WHERE entity_type = 'node_state' AND entity_id = ? AND event_type = ?",
+    )
+    .bind(fiscal_number)
+    .bind(event_type)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+/// Throwaway drain deps: every skip path returns before any wire call, and the stub's empty
+/// queue panics if one is ever made.
+struct DrainDeps {
+    dps: StubDpsChannel,
+    signing_ctx: prro::services::write_path::stage_sign::SigningContext,
+    fn_sign: CheckSignBlob,
+}
+
+fn drain_deps() -> DrainDeps {
+    DrainDeps {
+        dps: StubDpsChannel::with_queue(Vec::new()),
+        signing_ctx: det_signing_ctx(),
+        fn_sign: CheckSignBlob(vec![0xAB, 0xCD]),
+    }
+}
+
+/// One tick of the supervisor's drain loop for one register: the scheduled entry.
+async fn scheduled_tick(app: &App, deps: &DrainDeps, fiscal_number: &str) {
+    let view = RuntimeView {
+        dps: &deps.dps,
+        signing_ctx: &deps.signing_ctx,
+        fn_sign: &deps.fn_sign,
+    };
+    match app
+        .drain_offline_backlog_scheduled(fiscal_number, &view)
+        .await
+        .expect("scheduled drain")
+    {
+        ScheduledDrainOutcome::Ran(summary) => assert_eq!(summary.backlog_size_before(), 0),
+        ScheduledDrainOutcome::SkippedBackoff { .. } => {
+            panic!("a skip is not a hold: no backoff expected")
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_register_that_is_simply_online_gets_one_skip_row_not_one_per_tick() {
+    let (_dir, app) = boot_app().await;
+    seed_fn(&app).await;
+    let deps = drain_deps();
+
+    for _ in 0..5 {
+        scheduled_tick(&app, &deps, FN).await;
+    }
+
+    assert_eq!(
+        skip_rows(app.db(), FN, SKIP_NOT_GOING_ONLINE).await,
+        1,
+        "five ticks on an ONLINE register → one skip row"
+    );
+    assert_eq!(deps.dps.call_count(), 0);
+}
+
+#[tokio::test]
+async fn after_another_node_event_the_next_skip_is_recorded_again() {
+    let (_dir, app) = boot_app().await;
+    seed_fn(&app).await;
+    let deps = drain_deps();
+
+    scheduled_tick(&app, &deps, FN).await;
+    scheduled_tick(&app, &deps, FN).await;
+    assert_eq!(skip_rows(app.db(), FN, SKIP_NOT_GOING_ONLINE).await, 1);
+
+    // Another node-level event on the register, through a real writer: an accepted code
+    // request writes OFFLINE_CODES_RECEIVED on the register's `node_state` entity.
+    let stub = new_scripted();
+    stub.push_ask_codes(Ok(codes_resp(&["code-A"])));
+    let svc =
+        OfflineCodeReplenishService::new(app.clone(), stub.clone(), Arc::new(det_signing_ctx()));
+    svc.replenish(FN, TN, 1, 1).await.expect("accepted");
+
+    scheduled_tick(&app, &deps, FN).await;
+    scheduled_tick(&app, &deps, FN).await;
+    assert_eq!(
+        skip_rows(app.db(), FN, SKIP_NOT_GOING_ONLINE).await,
+        2,
+        "the skip after another node event is recorded again — once"
+    );
+}
+
+#[tokio::test]
+async fn two_registers_do_not_hide_each_others_skips() {
+    let (_dir, app) = boot_app().await;
+    seed_fn(&app).await;
+    seed_second_register(app.db()).await;
+    let deps = drain_deps();
+
+    for _ in 0..3 {
+        scheduled_tick(&app, &deps, FN).await;
+        scheduled_tick(&app, &deps, FN2).await;
+    }
+
+    assert_eq!(skip_rows(app.db(), FN, SKIP_NOT_GOING_ONLINE).await, 1);
+    assert_eq!(
+        skip_rows(app.db(), FN2, SKIP_NOT_GOING_ONLINE).await,
+        1,
+        "the other register's skip must not hide this register's first skip"
+    );
+}
+
+#[tokio::test]
+async fn a_different_skip_kind_after_the_first_is_recorded() {
+    let (_dir, app) = boot_app().await;
+    seed_fn(&app).await;
+    let deps = drain_deps();
+
+    scheduled_tick(&app, &deps, FN).await;
+    assert_eq!(skip_rows(app.db(), FN, SKIP_NOT_GOING_ONLINE).await, 1);
+
+    // GOING_ONLINE with no offline session → the empty-backlog skip.
+    sqlx::query("UPDATE node_state SET mode = ? WHERE fiscal_number = ?")
+        .bind(NodeMode::GoingOnline.as_str())
+        .bind(FN)
+        .execute(app.db())
+        .await
+        .unwrap();
+    scheduled_tick(&app, &deps, FN).await;
+    scheduled_tick(&app, &deps, FN).await;
+
+    assert_eq!(skip_rows(app.db(), FN, SKIP_NOT_GOING_ONLINE).await, 1);
+    assert_eq!(
+        skip_rows(app.db(), FN, SKIP_EMPTY_BACKLOG).await,
+        1,
+        "a different skip kind is written, then not repeated"
+    );
 }
