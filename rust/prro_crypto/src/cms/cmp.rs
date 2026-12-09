@@ -630,22 +630,41 @@ mod tests {
         let url = format!("http://{}/services/cmp/", listener.local_addr().unwrap());
         let server = std::thread::spawn(move || {
             let (mut conn, _) = listener.accept().unwrap();
+            // Read the request head, then exactly the body its Content-Length announces —
+            // so the exchange never waits on a heuristic, whatever the client sends.
             let mut seen = Vec::new();
             let mut buf = [0u8; 4096];
-            // Read the head and the small body.
-            loop {
-                let n = conn.read(&mut buf).unwrap();
-                seen.extend_from_slice(&buf[..n]);
-                if n == 0 || seen.windows(4).any(|w| w == b"\r\n\r\n") && seen.len() > 200 {
-                    break;
+            let head_end = loop {
+                let n = conn.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    break None;
                 }
+                seen.extend_from_slice(&buf[..n]);
+                if let Some(at) = seen.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break Some(at + 4);
+                }
+            };
+            if let Some(head_end) = head_end {
+                let head = String::from_utf8_lossy(&seen[..head_end]).to_ascii_lowercase();
+                let want = head
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length:"))
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                while seen.len() < head_end + want {
+                    let n = conn.read(&mut buf).unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    seen.extend_from_slice(&buf[..n]);
+                }
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = conn.write_all(reply.as_bytes());
+                let _ = conn.write_all(body);
             }
-            let head = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                body.len()
-            );
-            conn.write_all(head.as_bytes()).unwrap();
-            conn.write_all(body).unwrap();
             String::from_utf8_lossy(&seen).into_owned()
         });
         (url, server)
