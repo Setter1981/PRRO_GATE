@@ -159,6 +159,13 @@ struct TaxService {
     received: Mutex<Vec<Received>>,
     last_accepted_id: Mutex<Option<String>>,
     accepted: AtomicUsize,
+    /// The next document of this kind fails once with `-3 ERROR_SAVE` (a server-side
+    /// transient: the gateway holds it in SENDING), before anything is recorded.
+    hold_next: Mutex<Option<Kind>>,
+    /// The kind of the last accepted document, and whether the next `lastChk` after an
+    /// accepted END fails once (the END's confirmation does not arrive).
+    last_kind: Mutex<Option<Kind>>,
+    fail_end_confirmation_once: Mutex<bool>,
 }
 
 impl TaxService {
@@ -168,7 +175,13 @@ impl TaxService {
             received: Mutex::new(Vec::new()),
             last_accepted_id: Mutex::new(None),
             accepted: AtomicUsize::new(0),
+            hold_next: Mutex::new(None),
+            last_kind: Mutex::new(None),
+            fail_end_confirmation_once: Mutex::new(false),
         }
+    }
+    fn hold_next(&self, kind: Kind) {
+        *self.hold_next.lock().unwrap() = Some(kind);
     }
     fn received(&self) -> Vec<Received> {
         self.received.lock().unwrap().clone()
@@ -197,6 +210,16 @@ fn kind_of(envelope: &CheckEnvelope) -> Kind {
 impl DpsChannel for TaxService {
     async fn send_chk(&self, envelope: CheckEnvelope) -> Result<CheckAck, DpsError> {
         let kind = kind_of(&envelope);
+        {
+            let mut hold = self.hold_next.lock().unwrap();
+            if *hold == Some(kind) {
+                *hold = None;
+                return Err(DpsError::Server {
+                    code: -3,
+                    message: "ERROR_SAVE".into(),
+                });
+            }
+        }
         let offline = !envelope.id_offline.is_empty();
         let rejected = {
             let mut open = self.offline_session_open.lock().unwrap();
@@ -228,6 +251,7 @@ impl DpsChannel for TaxService {
         let n = self.accepted.fetch_add(1, Ordering::SeqCst);
         let id = format!("SFN-{n}");
         *self.last_accepted_id.lock().unwrap() = Some(id.clone());
+        *self.last_kind.lock().unwrap() = Some(kind);
         Ok(CheckAck {
             id,
             id_sign: vec![],
@@ -244,6 +268,13 @@ impl DpsChannel for TaxService {
         prro::transports::dps::dto::scripted_observation(self.send_chk(envelope).await)
     }
     async fn last_chk(&self, _: &CheckSignBlob) -> Result<CheckAck, DpsError> {
+        {
+            let mut fail = self.fail_end_confirmation_once.lock().unwrap();
+            if *fail && *self.last_kind.lock().unwrap() == Some(Kind::End) {
+                *fail = false;
+                return Err(DpsError::Transport("confirmation lost".into()));
+            }
+        }
         match self.last_accepted_id.lock().unwrap().clone() {
             Some(id) => Ok(CheckAck {
                 id,
@@ -620,13 +651,24 @@ async fn a_second_offline_session_in_a_later_shift_gets_its_own_begin_sent_first
     assert_eq!(ends, 2, "one END per session, both accepted");
 }
 
-/// A second offline session in the SAME shift. The partial unique index
-/// `ux_fd_active_offline_boundary` (migration 031: one active BEGIN per `(fn, shift)`) does
-/// not allow a second BEGIN in one shift, so the session cannot be opened at the tax service:
-/// the offline sale is refused (retryable) and NO receipt is issued — never a receipt that the
-/// tax service will reject at the drain (the rehearsal's `-5` → manual reconciliation).
+async fn count_docs(pool: &SqlitePool, doc_type: &str, state: &str) -> i64 {
+    sqlx::query_scalar(
+        "SELECT COUNT(*) FROM fiscal_documents \
+         WHERE fiscal_number = ? AND doc_type = ? AND state = ?",
+    )
+    .bind(FN)
+    .bind(doc_type)
+    .bind(state)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+/// Two outages in ONE shift: each offline session has its own BEGIN (sent first) and its own
+/// END; the second session also closes the shift with an offline Z. Drained: ONLINE, all ACK,
+/// the ledger oracle clean, the shift closed.
 #[tokio::test]
-async fn a_second_offline_session_in_the_same_shift_refuses_offline_sales_instead_of_issuing_them_without_a_begin(
+async fn two_offline_sessions_in_one_shift_each_get_their_own_begin_and_end_and_an_offline_z_closes_it(
 ) {
     let (_dir, app) = boot_app().await;
     seed_online_register(app.db()).await;
@@ -637,32 +679,254 @@ async fn a_second_offline_session_in_the_same_shift_refuses_offline_sales_instea
     assert_drained_clean(&app, &tax).await;
 
     go_offline(&app).await;
-    let refused = fiscalize(
-        &app,
-        &tax,
-        "SELL",
-        SELL_PAYLOAD,
-        "offline-2",
-        Some(TOTAL_KOP),
-    )
-    .await;
-    let err = refused.expect_err("no offline receipt without the session's BEGIN");
-    assert!(
-        format!("{err:?}").contains("OFFLINE_SESSION_BEGIN_PENDING"),
-        "refused as BEGIN-pending (retryable): {err:?}"
+    let from = tax.received().len();
+    sell_offline(&app, &tax, "offline-2").await;
+    let z = fiscalize(&app, &tax, "Z_REPORT", "{}", "offline-z", None)
+        .await
+        .expect("an offline Z in the second session");
+    assert_eq!(
+        z.document_state,
+        DocState::OfflineLocalAck,
+        "offline Z issued"
     );
-    let issued_offline_sells: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM fiscal_documents WHERE fiscal_number = ? AND doc_type = 'SELL' \
-           AND state = 'OFFLINE_LOCAL_ACK'",
+    link_returns_and_drain(&app, &tax).await;
+    assert_drained_clean(&app, &tax).await;
+
+    let all = sessions(app.db()).await;
+    assert_eq!(all.len(), 2, "two offline sessions: {all:?}");
+    let docs = session_docs(app.db(), &all[1].0).await;
+    assert_eq!(
+        docs.iter().map(|(_, t)| t.as_str()).collect::<Vec<_>>(),
+        ["OFFLINE_SESSION_BEGIN", "SELL", "Z_REPORT"],
+        "the second session has its own BEGIN below its documents: {docs:?}"
+    );
+    assert_begin_first_on_the_wire(&tax, &docs, from);
+    assert_eq!(
+        count_docs(app.db(), "OFFLINE_SESSION_BEGIN", "ACK").await,
+        2
+    );
+    assert_eq!(count_docs(app.db(), "OFFLINE_SESSION_END", "ACK").await, 2);
+    let shift_state: String = sqlx::query_scalar(
+        "SELECT state FROM shifts WHERE fiscal_number = ? ORDER BY rowid DESC LIMIT 1",
     )
     .bind(FN)
     .fetch_one(app.db())
     .await
     .unwrap();
+    assert_eq!(shift_state, "CLOSED", "the offline Z closed the shift");
+}
+
+/// The BEGIN of the active session, minted by a binary from before per-session ids under the
+/// former per-register id `b10-begin-<fn>` (an upgrade while offline). The session's next sale
+/// must recognise it — no second BEGIN in the session — and the NEXT session (same shift) must
+/// not take it for its own.
+#[tokio::test]
+async fn a_begin_under_the_former_per_register_id_counts_for_its_own_session_only() {
+    let (_dir, app) = boot_app().await;
+    seed_online_register(app.db()).await;
+    let tax = TaxService::new();
+    go_offline(&app).await;
+    sell_offline(&app, &tax, "offline-1").await;
+
+    // What the previous binary wrote: the BEGIN's document and inbox row under the old id.
+    let legacy_key = format!("b10-begin-{FN}");
+    let legacy_rid: [u8; 32] = Sha256::digest(legacy_key.as_bytes()).into();
+    let mut tx = app.db().begin().await.unwrap();
+    let begin_rid: Vec<u8> = sqlx::query_scalar(
+        "SELECT request_id FROM fiscal_documents \
+         WHERE fiscal_number = ? AND doc_type = 'OFFLINE_SESSION_BEGIN'",
+    )
+    .bind(FN)
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE fiscal_documents SET request_id = ? WHERE request_id = ?")
+        .bind(&legacy_rid[..16])
+        .bind(&begin_rid)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE ingress_inbox SET request_id = ?, idempotency_key = ? WHERE request_id = ?",
+    )
+    .bind(&legacy_rid[..16])
+    .bind(&legacy_key)
+    .bind(&begin_rid)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+
+    sell_offline(&app, &tax, "offline-2").await;
+    let all = sessions(app.db()).await;
+    let docs = session_docs(app.db(), &all[0].0).await;
     assert_eq!(
-        issued_offline_sells, 0,
-        "no receipt issued in the second session"
+        docs.iter().map(|(_, t)| t.as_str()).collect::<Vec<_>>(),
+        ["OFFLINE_SESSION_BEGIN", "SELL", "SELL"],
+        "one BEGIN in the session: {docs:?}"
     );
+    link_returns_and_drain(&app, &tax).await;
+    assert_drained_clean(&app, &tax).await;
+
+    go_offline(&app).await;
+    sell_offline(&app, &tax, "offline-3").await;
+    let all = sessions(app.db()).await;
+    let docs = session_docs(app.db(), &all[1].0).await;
+    assert_eq!(
+        docs.iter().map(|(_, t)| t.as_str()).collect::<Vec<_>>(),
+        ["OFFLINE_SESSION_BEGIN", "SELL"],
+        "the next session has its own BEGIN: {docs:?}"
+    );
+    link_returns_and_drain(&app, &tax).await;
+    assert_drained_clean(&app, &tax).await;
+}
+
+/// A client retrying a request whose offline receipt was issued (OFFLINE_LOCAL_ACK) gets the
+/// same completed answer while the document is in the drain — here held in SENDING after a
+/// restart moved its inbox row to DONE.
+#[tokio::test]
+async fn a_replay_of_an_issued_offline_sale_during_the_drain_answers_completed() {
+    let (_dir, app) = boot_app().await;
+    seed_online_register(app.db()).await;
+    let tax = TaxService::new();
+    go_offline(&app).await;
+    sell_offline(&app, &tax, "offline-1").await;
+    let reaped = restart(&app, &tax).await;
+    assert_eq!(reaped.accepted_converged_done, 2, "fixture: {reaped:?}");
+
+    return_online_probe::run_tick_for_fn(app.db(), &tax, FN, &fn_sign())
+        .await
+        .expect("probe tick");
+    tax.hold_next(Kind::Other);
+    let ctx = signing_ctx();
+    let fn_sign = fn_sign();
+    let ran = app
+        .drain_offline_backlog_with(
+            FN,
+            &RuntimeView {
+                dps: &tax,
+                signing_ctx: &ctx,
+                fn_sign: &fn_sign,
+            },
+        )
+        .await;
+    assert!(ran.is_ok(), "drain tick: {ran:?}");
+    let (sale_state, inbox_status): (String, String) = sqlx::query_as(
+        "SELECT d.state, i.status FROM fiscal_documents d \
+         JOIN ingress_inbox i ON i.request_id = d.request_id \
+         WHERE i.idempotency_key = 'offline-1'",
+    )
+    .fetch_one(app.db())
+    .await
+    .unwrap();
+    assert_eq!(
+        (sale_state.as_str(), inbox_status.as_str()),
+        ("SENDING", "DONE"),
+        "fixture: the sale is mid-drain, its row reaped to DONE"
+    );
+
+    let entry = NewInboxEntry {
+        request_id: *RequestId::new().as_bytes(),
+        fiscal_number: FN.into(),
+        protocol: Protocol::Rest,
+        operation_type: "SELL".into(),
+        idempotency_key: "offline-1".into(),
+        payload_json: SELL_PAYLOAD.into(),
+        payload_sha256_canonical: Sha256::digest(SELL_PAYLOAD.as_bytes()).into(),
+        correlation_id: None,
+        signed_by_cashier_id: Some(CASHIER.into()),
+        driver_id: Some("drv-test".into()),
+        business_ts: Some(chrono::Utc::now().to_rfc3339()),
+        total_sum_kop: Some(TOTAL_KOP),
+    };
+    let row = match inbox::insert(app.db(), &entry).await.unwrap() {
+        InboxInsertOutcome::Replay(row) => row,
+        other => panic!("expected a replay, got {other:?}"),
+    };
+    let answer = prro::runtime::ingress::replay::resolve_replay(&row, app.db())
+        .await
+        .unwrap();
+    match answer {
+        prro::runtime::ingress::replay::ReplayResolution::Completed(r) => {
+            assert!(r.ok);
+            assert_eq!(r.document_state, "OFFLINE_LOCAL_ACK");
+            assert_eq!(r.fiscal_id, None);
+            assert_eq!(r.sale_total_kopecks, TOTAL_KOP as u64);
+        }
+        other => panic!("a replay mid-drain must answer completed: {other:?}"),
+    }
+}
+
+/// KNOWN GAP, pinned as it behaves today (2026-12-09 follow-up; not fixed — the fix is not
+/// local to the drain's empty-backlog branch). The END is sent (SENT = issued at the tax
+/// service, which closes its offline session there) but its confirmation does not arrive, so
+/// the tick is partial. The next tick finds no content backlog and its crash-recovery branch
+/// (`is_session_drain_completable` counts only the session's OFFLINE documents; the END is an
+/// online issuance) closes the session and returns the node ONLINE with the END still SENT.
+/// The online-convergence tick then confirms the END to ACK. Making the session "not
+/// completable while its END is not ACK" in that branch alone would leave the node GOING_ONLINE
+/// forever: nothing there confirms a SENT END, and online convergence runs only for an ONLINE
+/// register.
+#[tokio::test]
+async fn a_lost_end_confirmation_closes_the_session_at_send_and_online_convergence_confirms_the_end(
+) {
+    let (_dir, app) = boot_app().await;
+    seed_online_register(app.db()).await;
+    let tax = TaxService::new();
+    go_offline(&app).await;
+    sell_offline(&app, &tax, "offline-1").await;
+    return_online_probe::run_tick_for_fn(app.db(), &tax, FN, &fn_sign())
+        .await
+        .expect("probe tick");
+    *tax.fail_end_confirmation_once.lock().unwrap() = true;
+    let ctx = signing_ctx();
+    let fn_sign = fn_sign();
+    let view = RuntimeView {
+        dps: &tax,
+        signing_ctx: &ctx,
+        fn_sign: &fn_sign,
+    };
+    let state = |label: &'static str| {
+        let pool = app.db().clone();
+        async move {
+            let end: String = sqlx::query_scalar(
+                "SELECT state FROM fiscal_documents \
+                 WHERE fiscal_number = ? AND doc_type = 'OFFLINE_SESSION_END'",
+            )
+            .bind(FN)
+            .fetch_one(&pool)
+            .await
+            .unwrap_or_else(|e| panic!("{label}: one END: {e}"));
+            let session = sessions(&pool).await[0].1.clone();
+            (end, session, node_mode(&pool).await)
+        }
+    };
+
+    app.drain_offline_backlog_with(FN, &view)
+        .await
+        .expect("tick 1");
+    assert_eq!(
+        state("tick 1").await,
+        ("SENT".into(), "DRAINING".into(), "GOING_ONLINE".into()),
+        "tick 1: END sent, its confirmation lost, the tick partial"
+    );
+    app.drain_offline_backlog_with(FN, &view)
+        .await
+        .expect("tick 2");
+    assert_eq!(
+        state("tick 2").await,
+        ("SENT".into(), "CLOSED".into(), "ONLINE".into()),
+        "tick 2 (the gap): the empty-backlog branch closes the session before the END's ACK"
+    );
+    app.converge_online_for_fn(FN, &view)
+        .await
+        .expect("online convergence tick");
+    assert_eq!(
+        state("convergence").await.0,
+        "ACK",
+        "online convergence confirms the END"
+    );
+    prro::db::invariant_scan::assert_clean(app.db()).await;
 }
 
 // ─── Defect 2 ───

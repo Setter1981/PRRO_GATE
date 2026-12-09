@@ -1334,6 +1334,37 @@ fn begin_request_id(fiscal_number: &str, session_id: OfflineSessionId) -> [u8; 1
     r
 }
 
+/// B10 — the state of the active offline session's BEGIN (`None` = it has none).
+///
+/// Keyed on the per-session [`begin_request_id`].  Upgrade bridge, read-only: a
+/// BEGIN minted before per-session ids carries the former per-register id
+/// `sha256("b10-begin-<fn>")[..16]`; it is THIS session's BEGIN only when its
+/// document is stamped with this session (`offline_session_id`, set at sign) —
+/// a previous session's BEGIN under that id is not.  Shared by both BEGIN
+/// probes (`ensure_offline_session_begin`, `enforce_offline_close_reserve`).
+async fn session_begin_state_tx(
+    tx: &mut crate::db::tx::WriteTxConn<'_>,
+    fiscal_number: &str,
+    session_id: OfflineSessionId,
+) -> sqlx::Result<Option<DocState>> {
+    let current = begin_request_id(fiscal_number, session_id);
+    if let Some(state) = fiscal_documents::doc_state_by_request_id_tx(tx, &current).await? {
+        return Ok(Some(state));
+    }
+    let legacy: [u8; 32] =
+        <sha2::Sha256 as sha2::Digest>::digest(format!("b10-begin-{fiscal_number}").as_bytes())
+            .into();
+    let state: Option<DbDocState> = sqlx::query_scalar(
+        "SELECT state FROM fiscal_documents \
+         WHERE request_id = ? AND offline_session_id = ? LIMIT 1",
+    )
+    .bind(&legacy[..16])
+    .bind(crate::db::types::DbOfflineSessionId(session_id))
+    .fetch_optional(&mut **tx)
+    .await?;
+    Ok(state.map(|w| w.0))
+}
+
 /// T2 (RULING 3.5) — the offline code CLOSE-RESERVE gate.
 ///
 /// Refuses an ORDINARY offline op (SELL / RETURN) fail-closed PRE-MINT when
@@ -1430,7 +1461,6 @@ async fn enforce_offline_close_reserve(
             else {
                 return Ok::<Option<(i64, Option<DocState>)>, anyhow::Error>(None);
             };
-            let begin_rid = begin_request_id(&fn_owned, session_id);
             // free_codes — identical predicate to `acquire_code_tx`'s WHERE and to
             // the BEGIN seam's `has_code` probe (kept in lockstep on purpose).
             let free: i64 = sqlx::query_scalar(
@@ -1440,7 +1470,7 @@ async fn enforce_offline_close_reserve(
             .bind(&fn_owned)
             .fetch_one(&mut **tx)
             .await?;
-            let begin_state = fiscal_documents::doc_state_by_request_id_tx(tx, &begin_rid).await?;
+            let begin_state = session_begin_state_tx(tx, &fn_owned, session_id).await?;
             Ok(Some((free, begin_state)))
         })
     })
@@ -1660,8 +1690,7 @@ async fn ensure_offline_session_begin(
             else {
                 return Ok::<BeginProbe, anyhow::Error>(None);
             };
-            let begin_rid = begin_request_id(&fn_owned, session_id);
-            let st = fiscal_documents::doc_state_by_request_id_tx(tx, &begin_rid).await?;
+            let st = session_begin_state_tx(tx, &fn_owned, session_id).await?;
             // A DPS-issued code is available iff a row has `consumed_at IS NULL AND
             // dps_code IS NOT NULL` (mirrors `acquire_code_tx`'s WHERE).
             let has_code: Option<i64> = sqlx::query_scalar(
