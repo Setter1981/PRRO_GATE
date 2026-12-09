@@ -43,7 +43,7 @@ use prro::runtime::ingress::dto::CanonicalCommand;
 use prro::runtime::ingress::handler::{handle_command, IngressBody};
 use prro::runtime::ingress::seam::UnimplementedWritePath;
 use prro::services::offline_sync::{backlog_drain, return_online_probe};
-use prro::services::reconciliation::{boot_phase, online_convergence, RuntimeView};
+use prro::services::reconciliation::{online_convergence, RuntimeView};
 use prro::services::write_path::inline;
 use prro::services::write_path::stage_sign::SigningContext;
 use prro::services::write_path::types::{CanonicalFiscalCommand, WorkerProcessResult};
@@ -720,6 +720,7 @@ impl FuzzCtx {
     fn new_dps(&self) -> ScriptedDps {
         ScriptedDps::new(Arc::clone(&self.send_calls), Arc::clone(&self.last_calls))
             .with_peer(Arc::clone(&self.peer))
+            .with_document_id(SERVER_FISCAL_NO)
     }
 
     // ─── Peer-tip axis phase A: the harness surface ─────────────────────
@@ -2169,7 +2170,12 @@ async fn reboot(ctx: &mut FuzzCtx) -> RealOutcome {
     }
     let guard = drain_test_guard();
     let view = ctx.view(&dps);
-    match boot_phase::run_boot_reconciliation(&guard, &ctx.pool, &ctx.fn_id, Some(&view)).await {
+    // The start's tip checks ask the tax service for its LATEST CHECK — answered from the peer,
+    // not from the provisioned script above (see `tip_guard::start_one_fn`).
+    let tax = ctx.new_dps();
+    tax.answer_last_chk_from_peer();
+    let tax_view = ctx.view(&tax);
+    match crate::tip_guard::start_one_fn(&guard, &ctx.pool, &ctx.fn_id, &view, &tax_view).await {
         Ok(branch) => RealOutcome::Recovered {
             branch: format!("{branch:?}"),
         },
@@ -2696,7 +2702,9 @@ async fn replenish(ctx: &mut FuzzCtx, leaf: ReplenishLeaf) -> RealOutcome {
         prro::services::offline_sync::offline_code_replenish::OfflineCodeReplenishService::new(
             ctx.app.clone(),
             dps,
-            Arc::new(det_signing_ctx()),
+            // A real attached CMS, so the tax service's `lastChk` can hand the request back with
+            // readable content (the start's tip guard matches it by content).
+            Arc::new(crate::attached_crypto::attached_signing_ctx()),
         );
     match svc.replenish(ctx.fn_id(), "12345678", seq as u32, 1).await {
         Ok(summary) => {
