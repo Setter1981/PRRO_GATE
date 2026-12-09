@@ -9,11 +9,12 @@
 //! - `transports`     — DPS gRPC, Checkbox REST (M2)
 //! - `services`       — write_path, reconciliation, ingress (M3+)
 //! - `ingress`        — REST/XML-RPC/Maria/Maria304/Checkbox-compat (M4+)
-//! - `admin_ui`       — Askama-rendered admin (M5)
+//! - `admin_ui`       — local web admin page (loopback, server-rendered HTML)
 //! - `rendering`      — receipt formatter + HTML/PDF/ESC-POS (M5)
 //! - `doctor`         — `prro doctor` diagnostics
 
 pub mod admin;
+pub mod admin_ui;
 pub mod admin_w4_z0;
 pub mod app;
 pub mod config;

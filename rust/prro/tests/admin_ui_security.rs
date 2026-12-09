@@ -1,0 +1,423 @@
+//! Admin page (slice A) — the protections, pinned at the HTTP level through the real router
+//! (no socket): sign-in redirect, Host check, POST origin + CSRF checks, the hardened
+//! session cookie and its idle timeout, the security headers, the PIN lock and its audit,
+//! the default-PIN banner and PIN change, and the loopback-only bind.
+
+mod admin_ui_common;
+
+use admin_ui_common::*;
+use axum::body::Body;
+use axum::http::{header, Request, StatusCode};
+use prro::admin_ui::{bind_if_enabled, AdminUiBindError};
+use prro::config::AdminUiCfg;
+
+const BANNER: &str = "змініть PIN за замовчуванням";
+
+#[tokio::test]
+async fn unauthenticated_pages_redirect_to_login() {
+    let ui = ui().await;
+    for path in ["/", "/kasa/4000000001", "/pin"] {
+        let r = send(&ui.router, get(path, None)).await;
+        assert_eq!(r.status, StatusCode::SEE_OTHER, "{path}");
+        assert_eq!(r.location(), Some("/login"), "{path}");
+    }
+    // A made-up session cookie is no session.
+    let fake = format!("prro_admin={}", "ab".repeat(32));
+    let r = send(&ui.router, get("/", Some(&fake))).await;
+    assert_eq!(r.location(), Some("/login"));
+    // The sign-in page itself is reachable and asks for the PIN.
+    let r = send(&ui.router, get("/login", None)).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert!(r.body.contains("PIN адміністратора"));
+    // ... and does not reveal whether the factory PIN is still in force.
+    assert!(!r.body.contains(BANNER));
+}
+
+#[tokio::test]
+async fn foreign_or_missing_host_is_403() {
+    let ui = ui().await;
+    for host in [
+        Some("evil.example:18090"),
+        Some("127.0.0.1:18091"),
+        Some("localhost"),
+        None,
+    ] {
+        let mut b = Request::get("/login");
+        if let Some(h) = host {
+            b = b.header(header::HOST, h);
+        }
+        let r = send(&ui.router, b.body(Body::empty()).unwrap()).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{host:?}");
+        assert!(
+            !r.body.contains("name=\"pin\""),
+            "{host:?} must not get the form"
+        );
+        assert_eq!(r.headers[header::X_FRAME_OPTIONS], "DENY");
+    }
+    for host in ["localhost:18090", "127.0.0.1:18090", "LocalHost:18090"] {
+        let r = send(
+            &ui.router,
+            Request::get("/login")
+                .header(header::HOST, host)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::OK, "{host}");
+    }
+    // A DNS-rebound POST with the right PIN is refused before anything is checked.
+    let r = send(
+        &ui.router,
+        Request::post("/login")
+            .header(header::HOST, "attacker.example:18090")
+            .header(header::ORIGIN, "http://attacker.example:18090")
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from("csrf=x&pin=2101"))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    assert!(admin_audit(&ui.main).await.is_empty(), "no PIN was checked");
+}
+
+#[tokio::test]
+async fn every_response_carries_the_security_headers() {
+    let ui = ui().await;
+    let cookie = login(&ui, "2101").await;
+    for (path, c) in [
+        ("/login", None),
+        ("/", Some(cookie.as_str())),
+        ("/pin", Some(cookie.as_str())),
+        ("/nope", Some(cookie.as_str())),
+        ("/static/app.css", None),
+    ] {
+        let r = send(&ui.router, get(path, c)).await;
+        assert_eq!(r.headers[header::X_FRAME_OPTIONS], "DENY", "{path}");
+        assert_eq!(r.headers[header::CACHE_CONTROL], "no-store", "{path}");
+        let csp = r.headers[header::CONTENT_SECURITY_POLICY].to_str().unwrap();
+        assert!(csp.contains("default-src 'none'"), "{path}: {csp}");
+        assert!(csp.contains("frame-ancestors 'none'"), "{path}: {csp}");
+        assert!(
+            !csp.contains("http") && !csp.contains('*') && !csp.contains("unsafe"),
+            "{path}: no external source in the CSP: {csp}"
+        );
+        // No page pulls anything from elsewhere.
+        assert!(
+            !r.body.contains("http://") && !r.body.contains("https://"),
+            "{path}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn session_cookie_is_random_httponly_strict() {
+    let ui = ui().await;
+    let r = try_login(&ui, "2101").await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER);
+    let set = r
+        .set_cookies()
+        .into_iter()
+        .find(|c| c.starts_with("prro_admin="))
+        .expect("session Set-Cookie");
+    assert!(set.contains("HttpOnly"), "{set}");
+    assert!(set.contains("SameSite=Strict"), "{set}");
+    assert!(set.contains("Path=/"), "{set}");
+    let token = r.cookie_value("prro_admin").unwrap();
+    assert_eq!(token.len(), 64, "256-bit token as hex");
+    assert!(token.bytes().all(|b| b.is_ascii_hexdigit()));
+    let again = login(&ui, "2101").await;
+    assert_ne!(
+        format!("prro_admin={token}"),
+        again,
+        "every sign-in gets a new token"
+    );
+}
+
+#[tokio::test]
+async fn post_without_csrf_token_or_from_a_foreign_origin_is_403() {
+    let ui = ui().await;
+    // Sign-in without the double-submit token: refused, PIN never checked.
+    let r = send(&ui.router, post("/login", None, &[("pin", "2101")])).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    let r = send(
+        &ui.router,
+        post(
+            "/login",
+            Some(&format!("prro_login_csrf={}", "a".repeat(64))),
+            &[("csrf", &"b".repeat(64)), ("pin", "2101")],
+        ),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    assert!(r.cookie_value("prro_admin").is_none());
+    assert!(admin_audit(&ui.main).await.is_empty(), "no PIN was checked");
+
+    let cookie = login(&ui, "2101").await;
+    let page = send(&ui.router, get("/pin", Some(&cookie))).await;
+    let csrf = page.csrf();
+    let change = [("current", "2101"), ("new", "4826"), ("confirm", "4826")];
+    // Signed in, but the form carries no token / a wrong token.
+    let r = send(&ui.router, post("/pin", Some(&cookie), &change)).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    let mut wrong = change.to_vec();
+    wrong.push(("csrf", "0000"));
+    let r = send(&ui.router, post("/pin", Some(&cookie), &wrong)).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    // The right token, but a foreign Origin / no Origin and no Referer.
+    let mut good = change.to_vec();
+    good.push(("csrf", &csrf));
+    let r = send(
+        &ui.router,
+        post_with("/pin", Some(&cookie), &good, Some("http://evil.example")),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    let r = send(&ui.router, post_with("/pin", Some(&cookie), &good, None)).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    // Nothing changed: the factory PIN still opens the page.
+    assert!(prro::admin_ui::pin::default_in_force(
+        &ui.secure,
+        prro::db::repositories::ui_credentials::UiRole::Admin,
+        "admin"
+    )
+    .await
+    .unwrap());
+    // Logout needs the token too.
+    let r = send(&ui.router, post("/logout", Some(&cookie), &[])).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    let r = send(&ui.router, get("/", Some(&cookie))).await;
+    assert_eq!(r.status, StatusCode::OK, "still signed in");
+    let r = send(
+        &ui.router,
+        post("/logout", Some(&cookie), &[("csrf", &csrf)]),
+    )
+    .await;
+    assert_eq!(r.location(), Some("/login"));
+    let r = send(&ui.router, get("/", Some(&cookie))).await;
+    assert_eq!(r.location(), Some("/login"), "signed out");
+}
+
+#[tokio::test]
+async fn session_ends_after_fifteen_idle_minutes() {
+    let ui = ui().await;
+    let cookie = login(&ui, "2101").await;
+    ui.clock.advance_secs(14 * 60);
+    assert_eq!(
+        send(&ui.router, get("/", Some(&cookie))).await.status,
+        StatusCode::OK
+    );
+    // Activity restarts the idle clock.
+    ui.clock.advance_secs(14 * 60);
+    assert_eq!(
+        send(&ui.router, get("/", Some(&cookie))).await.status,
+        StatusCode::OK
+    );
+    ui.clock.advance_secs(15 * 60 + 1);
+    let r = send(&ui.router, get("/", Some(&cookie))).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER);
+    assert_eq!(r.location(), Some("/login"));
+    // Gone for good, not just this once.
+    let r = send(&ui.router, get("/", Some(&cookie))).await;
+    assert_eq!(r.location(), Some("/login"));
+}
+
+#[tokio::test]
+async fn five_wrong_pins_lock_for_five_minutes_and_are_audited() {
+    let ui = ui().await;
+    for n in 1..=4 {
+        let r = try_login(&ui, "1111").await;
+        assert_eq!(r.status, StatusCode::UNAUTHORIZED, "attempt {n}");
+        assert!(r.body.contains("Невірний PIN"), "attempt {n}");
+        assert!(r.cookie_value("prro_admin").is_none());
+    }
+    let r = try_login(&ui, "1112").await;
+    assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS, "5th wrong locks");
+    assert!(r.body.contains("заблоковано"));
+    // The right PIN does not open a locked page.
+    let r = try_login(&ui, "2101").await;
+    assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS);
+    assert!(r.cookie_value("prro_admin").is_none());
+
+    let audit = admin_audit(&ui.main).await;
+    let failed = audit
+        .iter()
+        .filter(|(e, _)| e == "ADMIN_UI_LOGIN_FAILED")
+        .count();
+    let locked = audit.iter().filter(|(e, _)| e == "ADMIN_UI_LOCKED").count();
+    assert_eq!(failed, 6, "5 wrong + 1 while locked: {audit:?}");
+    assert_eq!(locked, 1, "{audit:?}");
+    for (_, payload) in &audit {
+        for pin in ["1111", "1112", "2101"] {
+            assert!(
+                !payload.contains(pin),
+                "a PIN leaked into the audit: {payload}"
+            );
+        }
+    }
+
+    // Five minutes later the lock is over.
+    ui.clock.advance_secs(5 * 60 + 1);
+    let cookie = login(&ui, "2101").await;
+    assert_eq!(
+        send(&ui.router, get("/", Some(&cookie))).await.status,
+        StatusCode::OK
+    );
+    assert!(admin_audit(&ui.main)
+        .await
+        .iter()
+        .any(|(e, _)| e == "ADMIN_UI_LOGIN_OK"));
+}
+
+#[tokio::test]
+async fn default_pin_banner_until_changed_then_the_old_pin_is_rejected() {
+    let ui = ui().await;
+    let cookie = login(&ui, "2101").await;
+    for path in ["/", "/pin"] {
+        let r = send(&ui.router, get(path, Some(&cookie))).await;
+        assert!(r.body.contains(BANNER), "{path} shows the banner");
+        assert!(
+            r.body.contains("action=\"/pin\""),
+            "{path} banner has the form"
+        );
+    }
+    // While the banner (with its form) is up, the overview does not auto-refresh.
+    let r = send(&ui.router, get("/", Some(&cookie))).await;
+    assert!(!r.body.contains("http-equiv=\"refresh\""));
+    let csrf = r.csrf();
+
+    // Refusals: the factory PIN again, a mismatch, a non-digit PIN.
+    for (new, confirm) in [
+        ("2101", "2101"),
+        ("4826", "4827"),
+        ("48a6", "48a6"),
+        ("12", "12"),
+    ] {
+        let r = send(
+            &ui.router,
+            post(
+                "/pin",
+                Some(&cookie),
+                &[
+                    ("csrf", &csrf),
+                    ("current", "2101"),
+                    ("new", new),
+                    ("confirm", confirm),
+                ],
+            ),
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{new}/{confirm}");
+    }
+    // A wrong current PIN is refused (and counted).
+    let r = send(
+        &ui.router,
+        post(
+            "/pin",
+            Some(&cookie),
+            &[
+                ("csrf", &csrf),
+                ("current", "9999"),
+                ("new", "4826"),
+                ("confirm", "4826"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+
+    let r = send(
+        &ui.router,
+        post(
+            "/pin",
+            Some(&cookie),
+            &[
+                ("csrf", &csrf),
+                ("current", "2101"),
+                ("new", "4826"),
+                ("confirm", "4826"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert!(r.body.contains("PIN змінено"));
+    assert!(!r.body.contains(BANNER));
+    let fresh = format!(
+        "prro_admin={}",
+        r.cookie_value("prro_admin").expect("new session")
+    );
+    // The old session ended with the change; the new one works and has no banner.
+    assert_eq!(
+        send(&ui.router, get("/", Some(&cookie))).await.location(),
+        Some("/login")
+    );
+    let r = send(&ui.router, get("/", Some(&fresh))).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert!(!r.body.contains(BANNER));
+    assert!(r.body.contains("http-equiv=\"refresh\" content=\"15\""));
+
+    // The factory PIN no longer opens the page; the new one does.
+    assert_eq!(
+        try_login(&ui, "2101").await.status,
+        StatusCode::UNAUTHORIZED
+    );
+    login(&ui, "4826").await;
+
+    // Stored as a salted hash — never the PIN.
+    let (salt, hash): (Vec<u8>, Vec<u8>) = sqlx::query_as(
+        "SELECT salt, pin_hash FROM ui_credentials WHERE role = 'admin' AND subject_id = 'admin'",
+    )
+    .fetch_one(&ui.secure)
+    .await
+    .unwrap();
+    assert_eq!((salt.len(), hash.len()), (16, 32));
+    assert!(!hash.windows(4).any(|w| w == b"4826"));
+    let audit = admin_audit(&ui.main).await;
+    assert!(audit.iter().any(|(e, _)| e == "ADMIN_UI_PIN_CHANGED"));
+    assert!(audit
+        .iter()
+        .all(|(_, p)| !p.contains("4826") && !p.contains("9999")));
+}
+
+#[tokio::test]
+async fn not_bound_when_disabled_and_a_non_loopback_address_is_refused() {
+    let cfg = |enabled: bool, listen: &str| AdminUiCfg {
+        enabled,
+        listen: listen.to_string(),
+        keys_dir: None,
+    };
+    // Disabled: nothing is bound, whatever the address says.
+    assert!(bind_if_enabled(&cfg(false, "0.0.0.0:8090"))
+        .await
+        .unwrap()
+        .is_none());
+    assert!(bind_if_enabled(&cfg(false, "127.0.0.1:0"))
+        .await
+        .unwrap()
+        .is_none());
+    // Enabled on a non-loopback / unparseable address: refused.
+    for addr in ["0.0.0.0:0", "[::]:0", "192.168.1.10:8090", "10.0.0.1:0"] {
+        assert!(
+            matches!(
+                bind_if_enabled(&cfg(true, addr)).await,
+                Err(AdminUiBindError::NonLoopback(_))
+            ),
+            "{addr}"
+        );
+    }
+    for addr in ["localhost:8090", "127.0.0.1", "garbage"] {
+        assert!(
+            matches!(
+                bind_if_enabled(&cfg(true, addr)).await,
+                Err(AdminUiBindError::Unparseable(_))
+            ),
+            "{addr}"
+        );
+    }
+    // Enabled on loopback: bound there.
+    let l = bind_if_enabled(&cfg(true, "127.0.0.1:0"))
+        .await
+        .unwrap()
+        .expect("bound");
+    assert!(l.local_addr().unwrap().ip().is_loopback());
+}

@@ -367,57 +367,84 @@ async fn status_get(
         );
     }
 
-    let ns = match node_state::get(&state.main_pool, &state.listener_fn).await {
-        Ok(Some(ns)) => ns,
-        Ok(None) => {
-            return adapter_error(
-                StatusCode::NOT_FOUND,
-                "NO_NODE_STATE",
-                format!("fn {:?} has no runtime state yet", state.listener_fn),
-            )
-        }
-        Err(e) => return status_read_error(&state.listener_fn, "node_state", &e),
-    };
-
-    let last_server_fiscal_no =
-        match fiscal_documents::last_server_fiscal_no(&state.main_pool, &state.listener_fn).await {
-            Ok(v) => v,
-            Err(e) => return status_read_error(&state.listener_fn, "last_server_fiscal_no", &e),
-        };
-
-    let offline_session = match offline_sessions::current_open_or_draining_session(
-        &state.main_pool,
-        &state.listener_fn,
-    )
-    .await
-    {
-        Ok(Some((id, st))) => Some(OfflineSessionInfo {
-            id: request_id_to_string(id.as_bytes()),
-            state: st.as_str().to_string(),
-        }),
-        Ok(None) => None,
-        Err(e) => return status_read_error(&state.listener_fn, "offline_session", &e),
-    };
-
-    let counters = match crate::services::register_health::counters(
-        &state.main_pool,
-        &crate::services::time_budget::SystemClock,
-        &state.listener_fn,
-    )
-    .await
-    {
-        Ok(counters) => counters,
-        Err(e) => return status_read_error(&state.listener_fn, "register_health", &e),
-    };
     // The key's validity from the registry in force when the listener has one (it can be
     // replaced while the service runs); otherwise the date taken when the listener was set up.
     let key_valid_to = match &state.registry {
-        Some(live) => live
-            .current()
-            .get(&state.listener_fn)
-            .and_then(|b| b.sign_ctx.session.cert_valid_to()),
+        Some(live) => key_valid_to_in(live, &state.listener_fn),
         None => state.key_valid_to,
     };
+    match build_status(&state.main_pool, &state.listener_fn, key_valid_to).await {
+        Ok(body) => (StatusCode::OK, Json(body)).into_response(),
+        Err(StatusBuildError::NoNodeState) => adapter_error(
+            StatusCode::NOT_FOUND,
+            "NO_NODE_STATE",
+            format!("fn {:?} has no runtime state yet", state.listener_fn),
+        ),
+        Err(StatusBuildError::Read { what, err }) => {
+            status_read_error(&state.listener_fn, what, &err)
+        }
+    }
+}
+
+/// When the signing key of `fiscal_number`'s primary operator expires, as the registry in
+/// force says; `None` when the register has no loaded key.
+pub fn key_valid_to_in(
+    live: &RegistryHandle,
+    fiscal_number: &str,
+) -> Option<chrono::DateTime<chrono::Utc>> {
+    live.current()
+        .get(fiscal_number)
+        .and_then(|b| b.sign_ctx.session.cert_valid_to())
+}
+
+/// Why [`build_status`] produced no status.
+#[derive(Debug)]
+pub enum StatusBuildError {
+    /// The register has no `node_state` row yet (no runtime state).
+    NoNodeState,
+    /// A read failed; `what` names which one.
+    Read {
+        what: &'static str,
+        err: sqlx::Error,
+    },
+}
+
+/// The register's status — THE one projection of `node_state` + the last server `ACK` +
+/// the active offline session + the health counters and attention flags. Served as JSON by
+/// `GET /v1/status/:fn` and rendered by the admin UI (`crate::admin_ui`), so the two never
+/// disagree. `key_valid_to` is the primary key's expiry the caller resolved
+/// ([`key_valid_to_in`]). Pool-bound reads only: no transaction, no write, no network.
+pub async fn build_status(
+    main_pool: &SqlitePool,
+    fiscal_number: &str,
+    key_valid_to: Option<chrono::DateTime<chrono::Utc>>,
+) -> Result<StatusResponse, StatusBuildError> {
+    let read = |what: &'static str| move |err: sqlx::Error| StatusBuildError::Read { what, err };
+    let ns = node_state::get(main_pool, fiscal_number)
+        .await
+        .map_err(read("node_state"))?
+        .ok_or(StatusBuildError::NoNodeState)?;
+
+    let last_server_fiscal_no = fiscal_documents::last_server_fiscal_no(main_pool, fiscal_number)
+        .await
+        .map_err(read("last_server_fiscal_no"))?;
+
+    let offline_session =
+        offline_sessions::current_open_or_draining_session(main_pool, fiscal_number)
+            .await
+            .map_err(read("offline_session"))?
+            .map(|(id, st)| OfflineSessionInfo {
+                id: request_id_to_string(id.as_bytes()),
+                state: st.as_str().to_string(),
+            });
+
+    let counters = crate::services::register_health::counters(
+        main_pool,
+        &crate::services::time_budget::SystemClock,
+        fiscal_number,
+    )
+    .await
+    .map_err(read("register_health"))?;
     let key_expiry_warning =
         crate::services::write_path::key_validity::expiry_warning(key_valid_to, chrono::Utc::now());
     let attention = crate::services::register_health::attention(
@@ -428,9 +455,9 @@ async fn status_get(
         &counters,
     );
 
-    let body = StatusResponse {
+    Ok(StatusResponse {
         schema_version: SCHEMA_VERSION.to_string(),
-        fiscal_number: state.listener_fn.clone(),
+        fiscal_number: fiscal_number.to_string(),
         node_mode: ns.mode.as_str().to_string(),
         shift_state: ns.shift_state.as_str().to_string(),
         current_shift_id: ns
@@ -448,8 +475,7 @@ async fn status_get(
         offline_month_seconds_used: counters.offline_month_seconds_used,
         offline_month_seconds_limit: crate::services::time_budget::OFFLINE_MONTH_MAX_SECONDS,
         attention: attention.into_iter().map(str::to_string).collect(),
-    };
-    (StatusCode::OK, Json(body)).into_response()
+    })
 }
 
 /// A status-read DB error → traced (server-side) + a generic `500` (no

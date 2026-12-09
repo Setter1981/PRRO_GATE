@@ -1,0 +1,1086 @@
+//! The admin page's handlers and views: Каси (overview), Каса <FN> (detail + cashiers +
+//! journal + documents the tax service did not accept), Вхід, Змінити PIN.
+//!
+//! Every dynamic value is passed through [`esc`] where it is put on the page.
+
+use std::collections::HashMap;
+
+use axum::extract::{Form, Path, Query, State};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::response::{Html, IntoResponse, Redirect, Response};
+use chrono::{DateTime, Utc};
+
+use super::glossary::{self, Tone};
+use super::html::{self, esc, hours_minutes, kyiv, kyiv_secs, kyiv_str, money, plural};
+use super::pin::{self, CheckOutcome, ADMIN_SUBJECT, DEFAULT_PIN};
+use super::security::{self, Session, LOGIN_CSRF_COOKIE, SESSION_COOKIE};
+use super::AdminUiState;
+use crate::db::models::enums::FiscalMode;
+use crate::db::repositories::fiscal_number_config::{self, FnConfig};
+use crate::db::repositories::register_views::{self, HeldOfflineDocument, ShiftOpening};
+use crate::db::repositories::ui_credentials::UiRole;
+use crate::db::repositories::{audit_log::AuditEntry, cashier_roles, operators};
+use crate::runtime::ingress::dto::StatusResponse;
+use crate::runtime::ingress::server::{build_status, key_valid_to_in, StatusBuildError};
+use crate::services::time_budget::{self, OFFLINE_MONTH_MAX_SECONDS, OFFLINE_SESSION_MAX_SECONDS};
+
+/// Journal rows per page.
+pub const JOURNAL_PAGE_SIZE: u32 = 50;
+/// Overview auto-refresh.
+const REFRESH_SECS: u32 = 15;
+
+type FormMap = Form<HashMap<String, String>>;
+
+fn now(st: &AdminUiState) -> DateTime<Utc> {
+    st.inner.clock.now_utc()
+}
+
+fn to_login() -> Response {
+    Redirect::to("/login").into_response()
+}
+
+fn internal_error(what: &str, err: &dyn std::fmt::Display) -> Response {
+    tracing::error!(target: "prro::admin_ui", read = what, error = %err, "admin UI read failed");
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        Html(html::page(
+            "Помилка",
+            None,
+            None,
+            "<div class=\"card\"><h1>Помилка</h1><p>Не вдалося прочитати дані шлюзу. \
+             Подробиці — у журналі служби.</p><p><a href=\"/\">На головну</a></p></div>",
+        )),
+    )
+        .into_response()
+}
+
+fn badge(word: &str, tone: Tone) -> String {
+    format!(
+        "<span class=\"badge {}\">{}</span>",
+        tone.class(),
+        esc(word)
+    )
+}
+
+/// The signed-in session, or `None` → the caller redirects to the sign-in page.
+fn session(st: &AdminUiState, headers: &HeaderMap) -> Option<Session> {
+    st.inner.sessions.current(headers, now(st))
+}
+
+/// A signed-in page, with the default-PIN banner when the factory PIN is in force (the
+/// overview then does not auto-refresh, so the banner's form is not wiped while typing).
+async fn signed_in_page(
+    st: &AdminUiState,
+    sess: &Session,
+    title: &str,
+    want_refresh: bool,
+    body: &str,
+) -> Response {
+    let default_pin =
+        match pin::default_in_force(&st.inner.secure, UiRole::Admin, ADMIN_SUBJECT).await {
+            Ok(d) => d,
+            Err(e) => return internal_error("ui_credentials", &e),
+        };
+    let mut out = String::new();
+    if default_pin {
+        out.push_str(&format!(
+            "<div class=\"banner warn\" role=\"alert\"><strong>Увага: змініть PIN за замовчуванням.</strong> \
+             Адмінка відкривається заводським PIN — його знає кожен, хто читав інструкцію.{}\
+             <form method=\"post\" action=\"/pin\">{}</form></div>",
+            if want_refresh {
+                " Автооновлення сторінки вимкнене, доки PIN не змінено."
+            } else {
+                ""
+            },
+            pin_fields(&sess.csrf)
+        ));
+    }
+    out.push_str(body);
+    let refresh = (want_refresh && !default_pin).then_some(REFRESH_SECS);
+    Html(html::page(title, Some(&sess.csrf), refresh, &out)).into_response()
+}
+
+fn pin_fields(csrf: &str) -> String {
+    format!(
+        "<input type=\"hidden\" name=\"csrf\" value=\"{}\">\
+         <div><label for=\"cur\">Поточний PIN</label><input id=\"cur\" name=\"current\" type=\"password\" inputmode=\"numeric\" autocomplete=\"current-password\" required></div>\
+         <div><label for=\"new\">Новий PIN (4–12 цифр)</label><input id=\"new\" name=\"new\" type=\"password\" inputmode=\"numeric\" autocomplete=\"new-password\" required></div>\
+         <div><label for=\"rep\">Повторіть новий PIN</label><input id=\"rep\" name=\"confirm\" type=\"password\" inputmode=\"numeric\" autocomplete=\"new-password\" required></div>\
+         <div><button type=\"submit\">Змінити PIN</button></div>",
+        esc(csrf)
+    )
+}
+
+// ───────────────────────────── register view ─────────────────────────────
+
+/// What a register card shows.
+struct RegisterView {
+    cfg: FnConfig,
+    /// `None` — the register has no runtime state yet.
+    status: Option<StatusResponse>,
+    shift: Option<ShiftOpening>,
+    session_seconds: Option<i64>,
+    /// The primary operator's certificate.
+    key: Option<CertInfo>,
+}
+
+/// What is shown of a certificate — public data only.
+struct CertInfo {
+    holder: String,
+    serial: String,
+    key_id: Option<String>,
+    valid_from: Option<DateTime<Utc>>,
+    valid_to: Option<DateTime<Utc>>,
+}
+
+fn cert_info(der: &[u8]) -> Option<CertInfo> {
+    let f = prro_crypto::cms::envelope::parse_cert_basic_fields(der).ok()?;
+    let holder = f
+        .subject_dn
+        .split(',')
+        .map(str::trim)
+        .find_map(|part| part.strip_prefix("CN="))
+        .unwrap_or(&f.subject_dn)
+        .to_string();
+    Some(CertInfo {
+        holder,
+        serial: f.serial_hex,
+        key_id: prro_crypto::cms::envelope::extract_cert_ski_extension(der)
+            .map(|b| b.iter().map(|x| format!("{x:02X}")).collect()),
+        valid_from: html::parse_utc(&f.valid_from),
+        valid_to: html::parse_utc(&f.valid_to),
+    })
+}
+
+/// The loaded certificates of a register's operators, by `operator_id` (primary first).
+fn loaded_certs(st: &AdminUiState, fiscal_number: &str) -> Vec<(String, Vec<u8>)> {
+    st.inner
+        .registry
+        .as_ref()
+        .and_then(|live| {
+            live.current()
+                .get(fiscal_number)
+                .map(|b| b.loaded_operator_certs())
+        })
+        .unwrap_or_default()
+}
+
+async fn register_view(st: &AdminUiState, cfg: FnConfig) -> Result<RegisterView, Response> {
+    let main = &st.inner.main;
+    let fiscal_number = cfg.fiscal_number.clone();
+    let key_valid_to = st
+        .inner
+        .registry
+        .as_ref()
+        .and_then(|live| key_valid_to_in(live, &fiscal_number));
+    let status = match build_status(main, &fiscal_number, key_valid_to).await {
+        Ok(s) => Some(s),
+        Err(StatusBuildError::NoNodeState) => None,
+        Err(StatusBuildError::Read { what, err }) => return Err(internal_error(what, &err)),
+    };
+    let shift = register_views::current_shift_opening(main, &fiscal_number)
+        .await
+        .map_err(|e| internal_error("shift_opening", &e))?;
+    let session_seconds =
+        time_budget::compute_budgets_for_fn(main, st.inner.clock.as_ref(), &fiscal_number)
+            .await
+            .map_err(|e| internal_error("time_budget", &e))?
+            .session_seconds;
+    let key = loaded_certs(st, &fiscal_number)
+        .first()
+        .and_then(|(_, der)| cert_info(der));
+    Ok(RegisterView {
+        cfg,
+        status,
+        shift,
+        session_seconds,
+        key,
+    })
+}
+
+/// Names of a register's active operators by `operator_id`.
+async fn cashier_names(st: &AdminUiState) -> Result<Vec<operators::OperatorRow>, Response> {
+    operators::list_all(&st.inner.secure)
+        .await
+        .map_err(|e| internal_error("operators", &e))
+}
+
+fn key_badge(valid_to: Option<DateTime<Utc>>, now: DateTime<Utc>) -> String {
+    let Some(to) = valid_to else {
+        return badge("термін дії невідомий", Tone::Warn);
+    };
+    let days = (to - now).num_days();
+    let (word, tone) = if to <= now {
+        ("ключ прострочено".to_string(), Tone::Bad)
+    } else if days <= 7 {
+        (
+            format!(
+                "закінчується через {days} {} — терміново замініть",
+                plural(days, "день", "дні", "днів")
+            ),
+            Tone::Bad,
+        )
+    } else if days <= 30 {
+        (
+            format!(
+                "закінчується через {days} {}",
+                plural(days, "день", "дні", "днів")
+            ),
+            Tone::Warn,
+        )
+    } else {
+        (
+            format!("діє ще {days} {}", plural(days, "день", "дні", "днів")),
+            Tone::Ok,
+        )
+    };
+    format!(
+        "{}<div class=\"small\">до {}</div>",
+        badge(&word, tone),
+        esc(&kyiv(to))
+    )
+}
+
+fn card(
+    v: &RegisterView,
+    names: &HashMap<String, String>,
+    now: DateTime<Utc>,
+    link: bool,
+) -> String {
+    let fnum = &v.cfg.fiscal_number;
+    let mode = match v.cfg.fiscal_mode {
+        FiscalMode::Test => badge("тестова", Tone::Info),
+        FiscalMode::Prod => badge("бойова", Tone::Neutral),
+    };
+    let mut out = format!(
+        "<section class=\"card\"><h2>Каса {} {}</h2>",
+        esc(fnum),
+        mode
+    );
+    let names_line: Vec<&str> = [v.cfg.org_name.as_deref(), v.cfg.point_name.as_deref()]
+        .into_iter()
+        .flatten()
+        .filter(|s| !s.trim().is_empty())
+        .collect();
+    if !names_line.is_empty() {
+        out.push_str(&format!(
+            "<p class=\"sub\">{}</p>",
+            esc(&names_line.join(" · "))
+        ));
+    }
+    let Some(s) = &v.status else {
+        out.push_str(
+            "<p>Каса ще не запускалась у цьому шлюзі (немає робочого стану).</p></section>",
+        );
+        return out;
+    };
+    out.push_str("<dl>");
+    let (mode_word, mode_tone) =
+        glossary::node_mode(&s.node_mode).unwrap_or(("невідомий режим", Tone::Warn));
+    out.push_str(&format!(
+        "<dt>Режим</dt><dd>{}</dd>",
+        badge(mode_word, mode_tone)
+    ));
+    let (shift_word, shift_tone) =
+        glossary::shift_state(&s.shift_state).unwrap_or(("невідомий стан зміни", Tone::Warn));
+    let mut shift_html = badge(shift_word, shift_tone);
+    if glossary::shift_is_open(&s.shift_state) {
+        if let Some(sh) = &v.shift {
+            let when = sh
+                .opened_at
+                .as_deref()
+                .map(|t| format!("з {}", kyiv_str(t)))
+                .unwrap_or_else(|| "час відкриття невідомий".to_string());
+            let who = names
+                .get(&sh.opened_by_cashier_id)
+                .cloned()
+                .unwrap_or_else(|| sh.opened_by_cashier_id.clone());
+            shift_html.push_str(&format!(
+                "<div class=\"small\">{}, касир {}</div>",
+                esc(&when),
+                esc(&who)
+            ));
+        }
+    }
+    out.push_str(&format!("<dt>Зміна</dt><dd>{shift_html}</dd>"));
+    let codes = s.offline_codes_free;
+    out.push_str(&format!(
+        "<dt>Офлайн-коди</dt><dd>{codes} {}</dd>",
+        plural(codes, "вільний", "вільні", "вільних")
+    ));
+    let backlog = s.offline_backlog;
+    out.push_str(&format!(
+        "<dt>Не передано в ДПС</dt><dd>{}</dd>",
+        if backlog == 0 {
+            "нічого".to_string()
+        } else {
+            format!(
+                "{backlog} {} (передадуться, коли буде зв'язок)",
+                plural(backlog, "документ", "документи", "документів")
+            )
+        }
+    ));
+    let session_line = match v.session_seconds {
+        Some(secs) => format!(
+            "{} з {} год",
+            hours_minutes(secs),
+            OFFLINE_SESSION_MAX_SECONDS / 3600
+        ),
+        None => format!(
+            "зараз не в офлайні (ліміт {} год)",
+            OFFLINE_SESSION_MAX_SECONDS / 3600
+        ),
+    };
+    out.push_str(&format!(
+        "<dt>Офлайн-сесія</dt><dd>{}</dd>",
+        esc(&session_line)
+    ));
+    let month_tone = if s.offline_month_seconds_used >= OFFLINE_MONTH_MAX_SECONDS {
+        Tone::Bad
+    } else if s.offline_month_seconds_used * 10 >= OFFLINE_MONTH_MAX_SECONDS * 8 {
+        Tone::Warn
+    } else {
+        Tone::Neutral
+    };
+    out.push_str(&format!(
+        "<dt>Офлайн за місяць</dt><dd>{}</dd>",
+        badge(
+            &format!(
+                "{} з {} год",
+                hours_minutes(s.offline_month_seconds_used),
+                s.offline_month_seconds_limit / 3600
+            ),
+            month_tone
+        )
+    ));
+    let key_html = match &v.key {
+        Some(k) => format!(
+            "{}<div class=\"small\">{}</div>",
+            key_badge(k.valid_to, now),
+            esc(&k.holder)
+        ),
+        None => badge("ключ не завантажено", Tone::Bad),
+    };
+    out.push_str(&format!("<dt>Ключ</dt><dd>{key_html}</dd>"));
+    if let Some(no) = &s.last_server_fiscal_no {
+        out.push_str(&format!(
+            "<dt>Останній чек у ДПС</dt><dd class=\"mono\">{}</dd>",
+            esc(no)
+        ));
+    }
+    out.push_str("</dl>");
+    if s.attention.is_empty() {
+        out.push_str(&format!("<p>{}</p>", badge("Усе гаразд", Tone::Ok)));
+    } else {
+        out.push_str(&format!(
+            "<p>{}</p><ul class=\"attn\">",
+            badge("Потребує уваги", Tone::Bad)
+        ));
+        for code in &s.attention {
+            let sentence = glossary::attention(code)
+                .map(str::to_string)
+                .unwrap_or_else(|| code.clone());
+            out.push_str(&format!("<li>{}</li>", esc(&sentence)));
+        }
+        out.push_str("</ul>");
+    }
+    if link {
+        out.push_str(&format!(
+            "<a class=\"more\" href=\"/kasa/{}\">Детальніше →</a>",
+            esc(fnum)
+        ));
+    }
+    out.push_str("</section>");
+    out
+}
+
+fn active_names(rows: &[operators::OperatorRow]) -> HashMap<String, String> {
+    rows.iter()
+        .filter(|r| r.is_active)
+        .map(|r| (r.operator_id.clone(), r.name.clone()))
+        .collect()
+}
+
+// ───────────────────────────── pages ─────────────────────────────
+
+/// `GET /` — Каси.
+pub(super) async fn overview(State(st): State<AdminUiState>, headers: HeaderMap) -> Response {
+    let Some(sess) = session(&st, &headers) else {
+        return to_login();
+    };
+    let registers = match fiscal_number_config::list_all(&st.inner.main).await {
+        Ok(r) => r,
+        Err(e) => return internal_error("fiscal_number_config", &e),
+    };
+    let ops = match cashier_names(&st).await {
+        Ok(o) => o,
+        Err(r) => return r,
+    };
+    let names = active_names(&ops);
+    let now = now(&st);
+    let mut body = String::from("<h1>Каси</h1>");
+    if registers.is_empty() {
+        body.push_str("<div class=\"card\"><p>У шлюзі ще немає жодної каси.</p></div>");
+    } else {
+        body.push_str("<div class=\"grid\">");
+        for cfg in registers {
+            match register_view(&st, cfg).await {
+                Ok(v) => body.push_str(&card(&v, &names, now, true)),
+                Err(r) => return r,
+            }
+        }
+        body.push_str("</div>");
+    }
+    body.push_str(&format!(
+        "<p class=\"small\">Оновлено {} (Київ).</p>",
+        esc(&kyiv_secs(now))
+    ));
+    signed_in_page(&st, &sess, "Каси", true, &body).await
+}
+
+/// `GET /kasa/:fn` — one register in detail.
+pub(super) async fn register(
+    State(st): State<AdminUiState>,
+    Path(fiscal_number): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(sess) = session(&st, &headers) else {
+        return to_login();
+    };
+    let cfg = match fiscal_number_config::get(&st.inner.main, &fiscal_number).await {
+        Ok(Some(c)) => c,
+        Ok(None) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Html(html::page(
+                    "Касу не знайдено",
+                    Some(&sess.csrf),
+                    None,
+                    &format!(
+                        "<div class=\"card\"><h1>Касу не знайдено</h1><p>Каси {} у шлюзі немає.</p>\
+                         <p><a href=\"/\">До списку кас</a></p></div>",
+                        esc(&fiscal_number)
+                    ),
+                )),
+            )
+                .into_response()
+        }
+        Err(e) => return internal_error("fiscal_number_config", &e),
+    };
+    let ops = match cashier_names(&st).await {
+        Ok(o) => o,
+        Err(r) => return r,
+    };
+    let names = active_names(&ops);
+    let now = now(&st);
+    let view = match register_view(&st, cfg).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let mut body = format!(
+        "<p><a href=\"/\">← Усі каси</a></p><h1>Каса {}</h1>",
+        esc(&fiscal_number)
+    );
+    body.push_str(&card(&view, &names, now, false));
+
+    // Cashiers.
+    let roles = match cashier_roles::list(&st.inner.main, &fiscal_number).await {
+        Ok(r) => r,
+        Err(e) => return internal_error("cashier_roles", &e),
+    };
+    let certs = loaded_certs(&st, &fiscal_number);
+    body.push_str("<h2>Касири</h2>");
+    let mine: Vec<&operators::OperatorRow> = ops
+        .iter()
+        .filter(|o| o.is_active && o.fiscal_number == fiscal_number)
+        .collect();
+    if mine.is_empty() {
+        body.push_str("<div class=\"card\"><p>Касирів не зареєстровано.</p></div>");
+    } else {
+        body.push_str(
+            "<div class=\"table-wrap\"><table><thead><tr><th>Касир</th><th>Роль у ДПС</th>\
+             <th>Сертифікат</th><th>Дійсний</th></tr></thead><tbody>",
+        );
+        for o in mine {
+            let role = match roles.iter().find(|r| r.cashier_id == o.operator_id) {
+                Some(r) if r.senior => badge("старший касир", Tone::Info),
+                Some(_) => badge("касир", Tone::Neutral),
+                None => badge("невідомо — ДПС ще не відповіла", Tone::Warn),
+            };
+            let primary = if o.is_primary {
+                " <span class=\"small\">(основний)</span>"
+            } else {
+                ""
+            };
+            let (cert_html, valid_html) = match certs
+                .iter()
+                .find(|(id, _)| *id == o.operator_id)
+                .and_then(|(_, der)| cert_info(der))
+            {
+                Some(c) => (
+                    format!(
+                        "{}<div class=\"small mono\">серійний № {}</div>{}",
+                        esc(&c.holder),
+                        esc(&c.serial),
+                        c.key_id
+                            .as_deref()
+                            .map(|k| format!(
+                                "<div class=\"small mono\">ідентифікатор ключа {}</div>",
+                                esc(k)
+                            ))
+                            .unwrap_or_default()
+                    ),
+                    format!(
+                        "{}{}",
+                        c.valid_from
+                            .map(|f| format!("<div class=\"small\">з {}</div>", esc(&kyiv(f))))
+                            .unwrap_or_default(),
+                        key_badge(c.valid_to, now)
+                    ),
+                ),
+                None => (badge("ключ не завантажено", Tone::Bad), String::new()),
+            };
+            body.push_str(&format!(
+                "<tr><td>{}{}<div class=\"small mono\">ІПН {}</div></td><td>{}</td><td>{}</td><td>{}</td></tr>",
+                esc(&o.name),
+                primary,
+                esc(&o.operator_id),
+                role,
+                cert_html,
+                valid_html
+            ));
+        }
+        body.push_str("</tbody></table></div>");
+    }
+
+    // Documents the tax service did not accept.
+    let held = match register_views::held_offline_documents(&st.inner.main, &fiscal_number).await {
+        Ok(h) => h,
+        Err(e) => return internal_error("held_offline_documents", &e),
+    };
+    body.push_str("<h2>Чеки, які ДПС не прийняв</h2>");
+    if held.is_empty() {
+        body.push_str("<div class=\"card\"><p>Таких чеків немає.</p></div>");
+    } else {
+        body.push_str(
+            "<p class=\"small\">Ці документи видано офлайн, але ДПС їх не прийняла. \
+             Їх треба пробити ще раз онлайн — нижче все, що для цього потрібно.</p>\
+             <div class=\"table-wrap\"><table><thead><tr><th>Локальний №</th><th>Офлайн №</th>\
+             <th>Документ</th><th>Час</th><th>Сума</th><th>Товари</th></tr></thead><tbody>",
+        );
+        for d in &held {
+            body.push_str(&held_row(d));
+        }
+        body.push_str("</tbody></table></div>");
+    }
+
+    // Journal.
+    let page_no: u32 = q
+        .get("page")
+        .and_then(|p| p.parse().ok())
+        .filter(|p| *p >= 1)
+        .unwrap_or(1)
+        .min(1_000_000);
+    let offset = (page_no - 1).saturating_mul(JOURNAL_PAGE_SIZE);
+    let mut rows = match register_views::audit_page_for_register(
+        &st.inner.main,
+        &fiscal_number,
+        JOURNAL_PAGE_SIZE + 1,
+        offset,
+    )
+    .await
+    {
+        Ok(r) => r,
+        Err(e) => return internal_error("audit_log", &e),
+    };
+    let has_older = rows.len() > JOURNAL_PAGE_SIZE as usize;
+    rows.truncate(JOURNAL_PAGE_SIZE as usize);
+    body.push_str(&format!(
+        "<h2>Журнал</h2><p class=\"small\">Сторінка {page_no}, найновіші події зверху. Час — київський.</p>"
+    ));
+    if rows.is_empty() {
+        body.push_str("<div class=\"card\"><p>Подій немає.</p></div>");
+    } else {
+        body.push_str(
+            "<div class=\"table-wrap\"><table><thead><tr><th>Час</th><th>Подія</th>\
+             <th>Важливість</th><th>Подробиці</th></tr></thead><tbody>",
+        );
+        for r in &rows {
+            body.push_str(&journal_row(r));
+        }
+        body.push_str("</tbody></table></div>");
+    }
+    let base = format!("/kasa/{}", esc(&fiscal_number));
+    body.push_str("<div class=\"pager\">");
+    if page_no > 1 {
+        body.push_str(&format!(
+            "<a href=\"{base}?page={}\">← Новіші</a>",
+            page_no - 1
+        ));
+    }
+    if has_older {
+        body.push_str(&format!(
+            "<a href=\"{base}?page={}\">Старіші →</a>",
+            page_no + 1
+        ));
+    }
+    body.push_str("</div>");
+    signed_in_page(&st, &sess, &format!("Каса {fiscal_number}"), false, &body).await
+}
+
+fn held_row(d: &HeldOfflineDocument) -> String {
+    let items = items_html(&d.payload_json);
+    format!(
+        "<tr><td class=\"num\">{}</td><td class=\"num\">{}</td><td>{}</td><td>{}</td>\
+         <td class=\"num\">{}</td><td>{}</td></tr>",
+        d.lnd,
+        d.offline_fiscal_no,
+        esc(glossary::doc_type(&d.doc_type).unwrap_or(&d.doc_type)),
+        esc(&kyiv_str(&d.business_ts)),
+        d.total_sum_kop
+            .map(money)
+            .map(|m| esc(&m))
+            .unwrap_or_default(),
+        items
+    )
+}
+
+/// The items of a stored canonical payload as a list: name, quantity × price = sum.
+fn items_html(payload_json: &str) -> String {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(payload_json) else {
+        return "<span class=\"small\">склад чека недоступний</span>".to_string();
+    };
+    let Some(items) = v.get("items").and_then(|i| i.as_array()) else {
+        return "<span class=\"small\">склад чека недоступний</span>".to_string();
+    };
+    let mut out = String::from("<ul class=\"attn\">");
+    for it in items {
+        let name = it.get("name").and_then(|n| n.as_str()).unwrap_or("?");
+        let qty = it.get("quantity_thousandths").and_then(|q| q.as_i64());
+        let price = it.get("price_kop").and_then(|p| p.as_i64());
+        let sum = it.get("sum_kop").and_then(|s| s.as_i64());
+        let mut line = name.to_string();
+        if let (Some(q), Some(p)) = (qty, price) {
+            line.push_str(&format!(" — {} × {}", format_qty(q), money(p)));
+        }
+        if let Some(s) = sum {
+            line.push_str(&format!(" = {}", money(s)));
+        }
+        if let Some(u) = it.get("uktzed").and_then(|u| u.as_str()) {
+            line.push_str(&format!(" (УКТЗЕД {u})"));
+        }
+        out.push_str(&format!("<li>{}</li>", esc(&line)));
+    }
+    out.push_str("</ul>");
+    out
+}
+
+fn format_qty(thousandths: i64) -> String {
+    if thousandths % 1000 == 0 {
+        (thousandths / 1000).to_string()
+    } else {
+        let s = format!("{:.3}", thousandths as f64 / 1000.0);
+        s.trim_end_matches('0').replace('.', ",")
+    }
+}
+
+fn journal_row(r: &AuditEntry) -> String {
+    let label = glossary::audit_event(&r.event_type)
+        .map(str::to_string)
+        .unwrap_or_else(|| r.event_type.clone());
+    let (sev, tone) = glossary::severity(r.severity.as_str());
+    format!(
+        "<tr><td class=\"num\">{}</td><td>{}</td><td>{}</td><td class=\"small\">{}</td></tr>",
+        esc(&kyiv_str(&r.created_at)),
+        esc(&label),
+        badge(sev, tone),
+        esc(&payload_summary(r.event_payload_json.as_deref()))
+    )
+}
+
+/// Keys whose values never reach a page (secrets and file locations).
+fn secret_key(k: &str) -> bool {
+    let k = k.to_ascii_lowercase();
+    [
+        "pass", "secret", "token", "pin", "path", "private", "param_d", "jks", "pfx", "file",
+    ]
+    .iter()
+    .any(|s| k.contains(s))
+}
+
+/// A value that looks like a file location is not shown either.
+fn looks_like_path(v: &str) -> bool {
+    let l = v.to_ascii_lowercase();
+    l.starts_with('/')
+        || l.starts_with("\\\\")
+        || (l.len() > 2 && l.as_bytes()[1] == b':' && matches!(l.as_bytes()[2], b'\\' | b'/'))
+        || [".jks", ".pfx", ".dat", ".zs2", ".p12", ".key"]
+            .iter()
+            .any(|ext| l.contains(ext))
+}
+
+/// A short summary of an audit payload: `key: value` pairs of its scalar fields, secrets
+/// and file locations left out, at most ~240 characters. Not escaped — the caller escapes.
+pub fn payload_summary(payload: Option<&str>) -> String {
+    const MAX: usize = 240;
+    let Some(p) = payload else {
+        return String::new();
+    };
+    let text = match serde_json::from_str::<serde_json::Value>(p) {
+        Ok(serde_json::Value::Object(map)) => map
+            .iter()
+            .filter(|(k, _)| !secret_key(k))
+            .filter_map(|(k, v)| {
+                let shown = match v {
+                    serde_json::Value::String(s) if looks_like_path(s) => return None,
+                    serde_json::Value::String(s) => s.clone(),
+                    serde_json::Value::Number(n) => n.to_string(),
+                    serde_json::Value::Bool(b) => if *b { "так" } else { "ні" }.to_string(),
+                    serde_json::Value::Null => return None,
+                    _ => "…".to_string(),
+                };
+                Some(format!("{k}: {shown}"))
+            })
+            .collect::<Vec<_>>()
+            .join("; "),
+        Ok(_) | Err(_) => {
+            if looks_like_path(p) {
+                String::new()
+            } else {
+                p.to_string()
+            }
+        }
+    };
+    if text.chars().count() > MAX {
+        let mut t: String = text.chars().take(MAX).collect();
+        t.push('…');
+        t
+    } else {
+        text
+    }
+}
+
+// ───────────────────────────── sign-in / PIN ─────────────────────────────
+
+fn login_page(csrf: &str, message: Option<&str>, status: StatusCode) -> Response {
+    let msg = message
+        .map(|m| format!("<p class=\"err\" role=\"alert\">{}</p>", esc(m)))
+        .unwrap_or_default();
+    let body = format!(
+        "<div class=\"login card\"><h1>Вхід</h1>{msg}\
+         <form method=\"post\" action=\"/login\">\
+         <input type=\"hidden\" name=\"csrf\" value=\"{}\">\
+         <div><label for=\"pin\">PIN адміністратора</label>\
+         <input id=\"pin\" name=\"pin\" type=\"password\" inputmode=\"numeric\" autocomplete=\"current-password\" autofocus required></div>\
+         <button type=\"submit\">Увійти</button></form></div>",
+        esc(csrf)
+    );
+    let mut resp = (status, Html(html::page("Вхід", None, None, &body))).into_response();
+    if let Ok(v) = HeaderValue::from_str(&security::set_cookie(LOGIN_CSRF_COOKIE, csrf)) {
+        resp.headers_mut().append(header::SET_COOKIE, v);
+    }
+    resp
+}
+
+/// `GET /login`.
+pub(super) async fn login_form(State(st): State<AdminUiState>, headers: HeaderMap) -> Response {
+    if session(&st, &headers).is_some() {
+        return Redirect::to("/").into_response();
+    }
+    login_page(&security::random_token(), None, StatusCode::OK)
+}
+
+fn locked_message(until: DateTime<Utc>) -> String {
+    format!(
+        "Забагато невдалих спроб. Вхід заблоковано до {} (Київ).",
+        html::kyiv(until)
+    )
+}
+
+/// `POST /login`.
+pub(super) async fn login_post(
+    State(st): State<AdminUiState>,
+    headers: HeaderMap,
+    Form(form): FormMap,
+) -> Response {
+    let cookie_token = security::cookie(&headers, LOGIN_CSRF_COOKIE);
+    let form_token = form.get("csrf").map(String::as_str);
+    let csrf_ok = match (cookie_token.as_deref(), form_token) {
+        (Some(c), Some(f)) if c.len() == 64 => pin::constant_time_eq(c.as_bytes(), f.as_bytes()),
+        _ => false,
+    };
+    if !csrf_ok {
+        return super::forbidden("Форма входу застаріла або підроблена. Оновіть сторінку входу.");
+    }
+    let entered = form.get("pin").cloned().unwrap_or_default();
+    let outcome = {
+        let _one_at_a_time = st.inner.pin_gate.lock().await;
+        pin::check_entry(
+            &st.inner.main,
+            &st.inner.secure,
+            UiRole::Admin,
+            ADMIN_SUBJECT,
+            entered,
+            now(&st),
+            "login",
+        )
+        .await
+    };
+    let fresh = security::random_token();
+    match outcome {
+        Err(e) => internal_error("pin_check", &e),
+        Ok(CheckOutcome::Locked { until }) => login_page(
+            &fresh,
+            Some(&locked_message(until)),
+            StatusCode::TOO_MANY_REQUESTS,
+        ),
+        Ok(CheckOutcome::Wrong { left }) => login_page(
+            &fresh,
+            Some(&format!(
+                "Невірний PIN. {} {left} {} до блокування на {} хвилин.",
+                plural(left, "Залишилась", "Залишилось", "Залишилось"),
+                plural(left, "спроба", "спроби", "спроб"),
+                pin::LOCK_MINUTES
+            )),
+            StatusCode::UNAUTHORIZED,
+        ),
+        Ok(CheckOutcome::Ok) => {
+            let token = st
+                .inner
+                .sessions
+                .create(UiRole::Admin, ADMIN_SUBJECT, now(&st));
+            let mut resp = Redirect::to("/").into_response();
+            for c in [
+                security::set_cookie(SESSION_COOKIE, &token),
+                security::clear_cookie(LOGIN_CSRF_COOKIE),
+            ] {
+                if let Ok(v) = HeaderValue::from_str(&c) {
+                    resp.headers_mut().append(header::SET_COOKIE, v);
+                }
+            }
+            resp
+        }
+    }
+}
+
+/// `POST /logout`.
+pub(super) async fn logout(
+    State(st): State<AdminUiState>,
+    headers: HeaderMap,
+    Form(form): FormMap,
+) -> Response {
+    let Some(sess) = session(&st, &headers) else {
+        return to_login();
+    };
+    if !sess.csrf_ok(form.get("csrf").map(String::as_str)) {
+        return super::forbidden("Форма застаріла або підроблена.");
+    }
+    st.inner.sessions.remove(&headers);
+    let mut resp = to_login();
+    if let Ok(v) = HeaderValue::from_str(&security::clear_cookie(SESSION_COOKIE)) {
+        resp.headers_mut().append(header::SET_COOKIE, v);
+    }
+    resp
+}
+
+/// `GET /pin`.
+pub(super) async fn pin_form(State(st): State<AdminUiState>, headers: HeaderMap) -> Response {
+    let Some(sess) = session(&st, &headers) else {
+        return to_login();
+    };
+    pin_page(&st, &sess, None, StatusCode::OK).await
+}
+
+async fn pin_page(
+    st: &AdminUiState,
+    sess: &Session,
+    message: Option<(&str, Tone)>,
+    status: StatusCode,
+) -> Response {
+    let msg = message
+        .map(|(m, tone)| {
+            format!(
+                "<p class=\"banner {}\" role=\"alert\">{}</p>",
+                tone.class(),
+                esc(m)
+            )
+        })
+        .unwrap_or_default();
+    let body = format!(
+        "<h1>Змінити PIN</h1>{msg}<div class=\"card\"><form method=\"post\" action=\"/pin\" \
+         class=\"stack\">{}</form>\
+         <p class=\"small\">PIN — від 4 до 12 цифр. Заводський PIN {} використати не можна.</p></div>",
+        pin_fields(&sess.csrf),
+        esc(DEFAULT_PIN)
+    );
+    let mut resp = signed_in_page(st, sess, "Змінити PIN", false, &body).await;
+    *resp.status_mut() = status;
+    resp
+}
+
+/// `POST /pin`.
+pub(super) async fn pin_post(
+    State(st): State<AdminUiState>,
+    headers: HeaderMap,
+    Form(form): FormMap,
+) -> Response {
+    let Some(sess) = session(&st, &headers) else {
+        return to_login();
+    };
+    if !sess.csrf_ok(form.get("csrf").map(String::as_str)) {
+        return super::forbidden("Форма застаріла або підроблена. Оновіть сторінку.");
+    }
+    let current = form.get("current").cloned().unwrap_or_default();
+    let new = form.get("new").cloned().unwrap_or_default();
+    let confirm = form.get("confirm").cloned().unwrap_or_default();
+    let refuse = |m: &'static str| (m, Tone::Bad);
+    if !pin::is_valid_pin_format(&new) {
+        return pin_page(
+            &st,
+            &sess,
+            Some(refuse("Новий PIN має складатися з 4–12 цифр.")),
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+    }
+    if new != confirm {
+        return pin_page(
+            &st,
+            &sess,
+            Some(refuse("Новий PIN і повтор не збігаються.")),
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+    }
+    if new == DEFAULT_PIN {
+        return pin_page(
+            &st,
+            &sess,
+            Some(refuse(
+                "Заводський PIN 2101 використати не можна — оберіть інший.",
+            )),
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+    }
+    let _one_at_a_time = st.inner.pin_gate.lock().await;
+    let outcome = pin::check_entry(
+        &st.inner.main,
+        &st.inner.secure,
+        UiRole::Admin,
+        ADMIN_SUBJECT,
+        current,
+        now(&st),
+        "pin_change",
+    )
+    .await;
+    match outcome {
+        Err(e) => internal_error("pin_check", &e),
+        Ok(CheckOutcome::Locked { until }) => {
+            // Guessing the current PIN from a signed-in session ends every session.
+            st.inner
+                .sessions
+                .remove_subject(UiRole::Admin, ADMIN_SUBJECT);
+            login_page(
+                &security::random_token(),
+                Some(&locked_message(until)),
+                StatusCode::TOO_MANY_REQUESTS,
+            )
+        }
+        Ok(CheckOutcome::Wrong { left }) => {
+            let m = format!(
+                "Поточний PIN невірний. До блокування на {} хвилин: {left} {}.",
+                pin::LOCK_MINUTES,
+                plural(left, "спроба", "спроби", "спроб")
+            );
+            pin_page(&st, &sess, Some((&m, Tone::Bad)), StatusCode::UNAUTHORIZED).await
+        }
+        Ok(CheckOutcome::Ok) => {
+            if let Err(e) = pin::change(
+                &st.inner.main,
+                &st.inner.secure,
+                UiRole::Admin,
+                ADMIN_SUBJECT,
+                new,
+                st.inner.kdf_iterations,
+                now(&st),
+            )
+            .await
+            {
+                return internal_error("pin_change", &e);
+            }
+            // A new PIN ends every other session; this browser gets a fresh one.
+            st.inner
+                .sessions
+                .remove_subject(UiRole::Admin, ADMIN_SUBJECT);
+            let token = st
+                .inner
+                .sessions
+                .create(UiRole::Admin, ADMIN_SUBJECT, now(&st));
+            let mut fresh_headers = HeaderMap::new();
+            if let Ok(v) = HeaderValue::from_str(&format!("{SESSION_COOKIE}={token}")) {
+                fresh_headers.insert(header::COOKIE, v);
+            }
+            let Some(new_sess) = session(&st, &fresh_headers) else {
+                return to_login();
+            };
+            let mut resp = pin_page(
+                &st,
+                &new_sess,
+                Some(("PIN змінено.", Tone::Ok)),
+                StatusCode::OK,
+            )
+            .await;
+            if let Ok(v) = HeaderValue::from_str(&security::set_cookie(SESSION_COOKIE, &token)) {
+                resp.headers_mut().append(header::SET_COOKIE, v);
+            }
+            resp
+        }
+    }
+}
+
+/// `GET /static/app.css`.
+pub(super) async fn css() -> Response {
+    (
+        [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
+        html::CSS,
+    )
+        .into_response()
+}
+
+/// Anything else.
+pub(super) async fn not_found() -> Response {
+    (
+        StatusCode::NOT_FOUND,
+        Html(html::page(
+            "Не знайдено",
+            None,
+            None,
+            "<div class=\"card\"><h1>Сторінку не знайдено</h1><p><a href=\"/\">На головну</a></p></div>",
+        )),
+    )
+        .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn payload_summary_drops_secrets_and_paths() {
+        let s = payload_summary(Some(
+            r#"{"key_path":"/home/x/key.jks","key_pass":"hunter2","pin":"2101","note":"C:\\keys\\a.pfx","reason":"ok","n":3}"#,
+        ));
+        assert!(!s.contains("hunter2") && !s.contains("key.jks") && !s.contains("2101"));
+        assert!(!s.contains("a.pfx"));
+        assert!(s.contains("reason: ok") && s.contains("n: 3"));
+    }
+
+    #[test]
+    fn quantities() {
+        assert_eq!(format_qty(2000), "2");
+        assert_eq!(format_qty(1500), "1,5");
+        assert_eq!(format_qty(125), "0,125");
+    }
+}
