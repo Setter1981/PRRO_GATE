@@ -619,8 +619,9 @@ pub async fn active_boundary_doc_state_tx(
 /// the given `request_id`, or `None` if no row exists.
 ///
 /// This is the crash-safe idempotency probe for the lazy DocType=9 BEGIN, keyed
-/// on the BEGIN's DETERMINISTIC synthetic `request_id` (`sha256("b10-begin-<fn>")`)
-/// — the ONLY anchor stamped at MINT (stage_acquire INSERT) that survives EVERY
+/// on the BEGIN's DETERMINISTIC synthetic per-session `request_id`
+/// (`sha256("b10-begin-<fn>-<session hex>")`; the drain-time END likewise keys
+/// on `sha256("b10-end-<fn>-<session hex>")`) — the ONLY anchor stamped at MINT (stage_acquire INSERT) that survives EVERY
 /// crash window AND works for EVERY first-offline-doc type:
 ///   - keying on `shift_id` misses when the first offline doc is a SHIFT_OPEN
 ///     (the shift is not created until that SHIFT_OPEN's acquire);
