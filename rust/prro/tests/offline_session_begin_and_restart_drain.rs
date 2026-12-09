@@ -714,6 +714,34 @@ async fn two_offline_sessions_in_one_shift_each_get_their_own_begin_and_end_and_
     .await
     .unwrap();
     assert_eq!(shift_state, "CLOSED", "the offline Z closed the shift");
+
+    // Each session's END carries the deterministic per-session identity (the idempotency anchor
+    // of a re-drive): request_id = sha256("b10-end-<fn>-<session hex>")[..16], inbox key the same
+    // string — distinct per session.
+    let mut end_ids = Vec::new();
+    for (session, _) in &all {
+        let hex: String = session.iter().map(|b| format!("{b:02x}")).collect();
+        let key = format!("b10-end-{FN}-{hex}");
+        let rid: [u8; 32] = Sha256::digest(key.as_bytes()).into();
+        let (doc_state, inbox_key): (String, String) = sqlx::query_as(
+            "SELECT d.state, i.idempotency_key FROM fiscal_documents d \
+             JOIN ingress_inbox i ON i.request_id = d.request_id \
+             WHERE d.request_id = ? AND d.doc_type = 'OFFLINE_SESSION_END'",
+        )
+        .bind(&rid[..16])
+        .fetch_one(app.db())
+        .await
+        .unwrap_or_else(|e| panic!("the END of session {hex} under its per-session id: {e}"));
+        assert_eq!(
+            (doc_state.as_str(), inbox_key.as_str()),
+            ("ACK", key.as_str())
+        );
+        end_ids.push(rid[..16].to_vec());
+    }
+    assert_ne!(
+        end_ids[0], end_ids[1],
+        "distinct END identities per session"
+    );
 }
 
 /// The BEGIN of the active session, minted by a binary from before per-session ids under the
@@ -927,6 +955,198 @@ async fn a_lost_end_confirmation_closes_the_session_at_send_and_online_convergen
         "online convergence confirms the END"
     );
     prro::db::invariant_scan::assert_clean(app.db()).await;
+}
+
+// ─── The replay matrix around the drain: the cells next to the new one ───
+
+/// The same request again (same idempotency key and payload), resolved as the ingress does.
+async fn replay_of(
+    app: &App,
+    op: &str,
+    payload: &str,
+    idem: &str,
+    total: Option<i64>,
+) -> prro::runtime::ingress::replay::ReplayResolution {
+    let entry = NewInboxEntry {
+        request_id: *RequestId::new().as_bytes(),
+        fiscal_number: FN.into(),
+        protocol: Protocol::Rest,
+        operation_type: op.into(),
+        idempotency_key: idem.into(),
+        payload_json: payload.into(),
+        payload_sha256_canonical: Sha256::digest(payload.as_bytes()).into(),
+        correlation_id: None,
+        signed_by_cashier_id: Some(CASHIER.into()),
+        driver_id: Some("drv-test".into()),
+        business_ts: Some(chrono::Utc::now().to_rfc3339()),
+        total_sum_kop: total,
+    };
+    let row = match inbox::insert(app.db(), &entry).await.unwrap() {
+        InboxInsertOutcome::Replay(row) => row,
+        other => panic!("expected a replay, got {other:?}"),
+    };
+    prro::runtime::ingress::replay::resolve_replay(&row, app.db())
+        .await
+        .unwrap()
+}
+
+/// Puts the document of `idem` into `state` (the replay resolver only reads the ledger), with an
+/// optional tax-service id and KVT1 stamp.
+async fn set_doc(app: &App, idem: &str, state: &str, sfn: Option<&str>, kvt1_at: Option<&str>) {
+    sqlx::query(
+        "UPDATE fiscal_documents SET state = ?, \
+           server_fiscal_no = COALESCE(?, server_fiscal_no), \
+           first_kvt1_at = COALESCE(?, first_kvt1_at) \
+         WHERE request_id = (SELECT request_id FROM ingress_inbox WHERE idempotency_key = ?)",
+    )
+    .bind(state)
+    .bind(sfn)
+    .bind(kvt1_at)
+    .bind(idem)
+    .execute(app.db())
+    .await
+    .unwrap();
+}
+
+async fn inbox_status(app: &App, idem: &str) -> String {
+    sqlx::query_scalar("SELECT status FROM ingress_inbox WHERE idempotency_key = ?")
+        .bind(idem)
+        .fetch_one(app.db())
+        .await
+        .unwrap()
+}
+
+fn sell_replay_of(
+    app: &App,
+) -> impl std::future::Future<Output = prro::runtime::ingress::replay::ReplayResolution> + '_ {
+    replay_of(app, "SELL", SELL_PAYLOAD, "offline-1", Some(TOTAL_KOP))
+}
+
+/// An offline sale whose inbox row a restart's reaper sweep moved to DONE.
+async fn offline_sale_reaped_to_done(app: &App, tax: &TaxService) {
+    go_offline(app).await;
+    sell_offline(app, tax, "offline-1").await;
+    restart(app, tax).await;
+    assert_eq!(inbox_status(app, "offline-1").await, "DONE", "fixture");
+}
+
+/// Cell: inbox PROCESSING + offline document SENDING → still IN_PROGRESS.
+#[tokio::test]
+async fn replay_cell_processing_row_with_an_offline_document_sending_stays_in_progress() {
+    let (_dir, app) = boot_app().await;
+    seed_online_register(app.db()).await;
+    let tax = TaxService::new();
+    go_offline(&app).await;
+    sell_offline(&app, &tax, "offline-1").await;
+    assert_eq!(
+        inbox_status(&app, "offline-1").await,
+        "PROCESSING",
+        "fixture"
+    );
+    set_doc(&app, "offline-1", "SENDING", None, None).await;
+    match sell_replay_of(&app).await {
+        prro::runtime::ingress::replay::ReplayResolution::InProgress(e) => {
+            assert_eq!(e.error_code, "IN_PROGRESS");
+        }
+        other => panic!("PROCESSING + SENDING must stay in progress: {other:?}"),
+    }
+}
+
+/// Cell: inbox DONE + offline document ACK → the normal ACK answer, WITH the tax service's id.
+#[tokio::test]
+async fn replay_cell_done_row_with_an_offline_document_ack_answers_ack_with_the_tax_service_id() {
+    let (_dir, app) = boot_app().await;
+    seed_online_register(app.db()).await;
+    let tax = TaxService::new();
+    go_offline(&app).await;
+    sell_offline(&app, &tax, "offline-1").await;
+    link_returns_and_drain(&app, &tax).await;
+    let (sfn, kvt1_at): (String, String) = sqlx::query_as(
+        "SELECT d.server_fiscal_no, d.first_kvt1_at FROM fiscal_documents d \
+         JOIN ingress_inbox i ON i.request_id = d.request_id \
+         WHERE i.idempotency_key = 'offline-1' AND d.state = 'ACK'",
+    )
+    .fetch_one(app.db())
+    .await
+    .unwrap();
+    assert_eq!(inbox_status(&app, "offline-1").await, "DONE", "fixture");
+    match sell_replay_of(&app).await {
+        prro::runtime::ingress::replay::ReplayResolution::Completed(r) => {
+            assert_eq!(r.document_state, "ACK");
+            assert_eq!(r.fiscal_id.as_deref(), Some(sfn.as_str()));
+            assert_eq!(r.fiscal_ts.as_deref(), Some(kvt1_at.as_str()));
+        }
+        other => panic!("DONE + ACK must answer the ACK: {other:?}"),
+    }
+}
+
+/// Cell: inbox DONE + ONLINE document (no offline number) SENDING → still INBOX_LEDGER_DRIFT.
+#[tokio::test]
+async fn replay_cell_done_row_with_an_online_document_sending_stays_ledger_drift() {
+    let (_dir, app) = boot_app().await;
+    seed_online_register(app.db()).await;
+    let tax = TaxService::new();
+    assert_eq!(sell(&app, &tax, "offline-1").await, DocState::Ack);
+    assert_eq!(inbox_status(&app, "offline-1").await, "DONE", "fixture");
+    set_doc(&app, "offline-1", "SENDING", None, None).await;
+    match sell_replay_of(&app).await {
+        prro::runtime::ingress::replay::ReplayResolution::Failed(e) => {
+            assert_eq!(e.error_code, "INBOX_LEDGER_DRIFT");
+        }
+        other => panic!("DONE + online SENDING must stay drift: {other:?}"),
+    }
+}
+
+/// Cell: inbox DONE + offline document in manual reconciliation (not a drain state) → still
+/// INBOX_LEDGER_DRIFT, never the OFFLINE_LOCAL_ACK completion.
+#[tokio::test]
+async fn replay_cell_done_row_with_an_offline_document_in_manual_reconciliation_stays_ledger_drift()
+{
+    let (_dir, app) = boot_app().await;
+    seed_online_register(app.db()).await;
+    let tax = TaxService::new();
+    offline_sale_reaped_to_done(&app, &tax).await;
+    set_doc(
+        &app,
+        "offline-1",
+        "REQUIRES_MANUAL_RECONCILIATION",
+        None,
+        None,
+    )
+    .await;
+    match sell_replay_of(&app).await {
+        prro::runtime::ingress::replay::ReplayResolution::Failed(e) => {
+            assert_eq!(e.error_code, "INBOX_LEDGER_DRIFT");
+        }
+        other => panic!("DONE + offline RMR must stay drift: {other:?}"),
+    }
+}
+
+/// Cell: inbox DONE + offline document at KVT1 (the tax service's id and the KVT1 time already
+/// stamped) → the OFFLINE_LOCAL_ACK completion exactly: no id, no time.
+#[tokio::test]
+async fn replay_cell_done_row_with_an_offline_document_at_kvt1_answers_offline_local_ack_without_id_or_time(
+) {
+    let (_dir, app) = boot_app().await;
+    seed_online_register(app.db()).await;
+    let tax = TaxService::new();
+    offline_sale_reaped_to_done(&app, &tax).await;
+    set_doc(
+        &app,
+        "offline-1",
+        "KVT1",
+        Some("SFN-K"),
+        Some("2026-12-09T12:00:00Z"),
+    )
+    .await;
+    match sell_replay_of(&app).await {
+        prro::runtime::ingress::replay::ReplayResolution::Completed(r) => {
+            assert_eq!(r.document_state, "OFFLINE_LOCAL_ACK");
+            assert_eq!(r.fiscal_id, None);
+            assert_eq!(r.fiscal_ts, None);
+        }
+        other => panic!("DONE + offline KVT1 must answer completed: {other:?}"),
+    }
 }
 
 // ─── Defect 2 ───
