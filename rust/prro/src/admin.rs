@@ -605,26 +605,9 @@ pub async fn reset_stop_mode(
     })
 }
 
-/// The audit events written in the same transaction as EVERY move of a register to
-/// `BLOCKED` — one per writer of `node_state.mode = 'BLOCKED'`:
-///
-/// - `TIP_GUARD_STALE_LEDGER` — the boot tip guard (`boot_phase::block_on_stale_tip`);
-///   entity `node_state` / the register; payload `divergence` = `MISMATCH` | `NOT_FOUND` |
-///   `MALFORMED_TAIL`.
-/// - `BOOT_LEDGER_WITHOUT_NODE_STATE_BLOCKED` — boot found the ledger but no `node_state`
-///   row (NC-03, `boot_phase`); entity `node_state` / the register.
-/// - `STAGE_SEND_NODE_BLOCKED` — the tax service's `-11` (over the offline ceiling):
-///   `delivery_reservation::record_outcome` blocks, `apply_outcome` re-applies the same
-///   block; the audit is written by `stage_send` in the record transaction, entity
-///   `fiscal_document` / `format!("{doc:?}")` of the document (its payload has no register).
-///
-/// `tests/admin_recheck_tip.rs` counts the writers in the source: a new writer of
-/// `BLOCKED` fails it until its event is added here.
-pub const BLOCK_CAUSE_EVENTS: [&str; 3] = [
-    "TIP_GUARD_STALE_LEDGER",
-    "BOOT_LEDGER_WITHOUT_NODE_STATE_BLOCKED",
-    "STAGE_SEND_NODE_BLOCKED",
-];
+/// The audit events written with EVERY move of a register to `BLOCKED` — defined next to
+/// the recheck core that reads them (`services::reconciliation::tip_block`).
+pub use crate::services::reconciliation::tip_block::BLOCK_CAUSE_EVENTS;
 
 /// The result of `recheck-tip` that is not an error.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -647,49 +630,6 @@ pub enum RecheckTipOutcome {
     },
 }
 
-/// The newest block event of this register among [`BLOCK_CAUSE_EVENTS`], by `audit_id`:
-/// `(event_type, event_payload_json)`. A `STAGE_SEND_NODE_BLOCKED` row belongs to the
-/// register when its `entity_id` is one of the register's documents, formatted exactly as
-/// the writer formats it (`format!("{doc:?}")` of a `DocumentId`).
-async fn newest_block_cause(
-    pool: &SqlitePool,
-    fiscal_number: &str,
-) -> Result<Option<(String, Option<String>)>, AdminError> {
-    use crate::db::types::DbDocumentId;
-    let infra = |what: &str, e: sqlx::Error| AdminError::Infrastructure(format!("{what}: {e}"));
-    let docs: Vec<DbDocumentId> =
-        sqlx::query_scalar("SELECT document_id FROM fiscal_documents WHERE fiscal_number = ?")
-            .bind(fiscal_number)
-            .fetch_all(pool)
-            .await
-            .map_err(|e| infra("read the register's documents", e))?;
-    let doc_entities: std::collections::HashSet<String> =
-        docs.into_iter().map(|d| format!("{:?}", d.0)).collect();
-    // ordering-justified: `audit_id` is the table's INTEGER PRIMARY KEY AUTOINCREMENT —
-    // unique and only growing, so `audit_id DESC` is a total order and the first row of
-    // this register is the block event written last. Never a clock column.
-    let rows: Vec<(String, String, String, Option<String>)> = sqlx::query_as(
-        "SELECT event_type, entity_type, entity_id, event_payload_json FROM audit_log \
-         WHERE event_type IN (?, ?, ?) ORDER BY audit_id DESC",
-    )
-    .bind(BLOCK_CAUSE_EVENTS[0])
-    .bind(BLOCK_CAUSE_EVENTS[1])
-    .bind(BLOCK_CAUSE_EVENTS[2])
-    .fetch_all(pool)
-    .await
-    .map_err(|e| infra("read the block events", e))?;
-    Ok(rows
-        .into_iter()
-        .find(|(event, entity_type, entity_id, _)| {
-            if event == "STAGE_SEND_NODE_BLOCKED" {
-                entity_type == "fiscal_document" && doc_entities.contains(entity_id)
-            } else {
-                entity_type == "node_state" && entity_id == fiscal_number
-            }
-        })
-        .map(|(event, _, _, payload)| (event, payload)))
-}
-
 /// `prro admin recheck-tip` — lift a register's tip-guard block when the tax service
 /// confirms that its latest check is our tip.
 ///
@@ -699,208 +639,63 @@ async fn newest_block_cause(
 /// guard makes) — the block was a false one and is lifted. A real divergence (a stale
 /// restore, someone else fiscalising on our register) stays blocked.
 ///
-/// In order, all fail-closed; nothing is written before step 6:
-/// 1. `node_state` row present and `mode = BLOCKED`.
-/// 2. The newest block event of the register is `TIP_GUARD_STALE_LEDGER` with divergence
-///    `MISMATCH` (no tax-service call otherwise).
-/// 3. No `OUTCOME_OBSERVED + PENDING_APPLY` delivery reservation.
-/// 4. A submitted tip exists (`last_submitted_server_fiscal_no`).
-/// 5. ONE `lastChk`, outside any transaction.
-/// 6. Our tip → ONE `with_immediate`: CAS `BLOCKED → GOING_ONLINE` when the register has an
-///    offline session to drain (`OPENING`/`OPEN`/`DRAINING`), else `BLOCKED → ONLINE`
-///    (the rule operator completion uses); exactly one row or the envelope rolls back; plus
-///    CRITICAL `ADMIN_TIP_BLOCK_LIFTED`. Not our tip → WARNING `ADMIN_TIP_BLOCK_KEPT`, mode
-///    untouched. The tax service unreachable → error, nothing written.
+/// The check itself is [`tip_block::recheck`] — the same core the service's start runs —
+/// asked as the operator (`ADMIN_TIP_BLOCK_LIFTED` / `ADMIN_TIP_BLOCK_KEPT`). Here its
+/// refusals become typed errors; nothing is written and the tax service is not asked for
+/// any of them, except `TipRecheckUnavailable` (asked, unreachable).
 ///
 /// [`boot_phase::tip_consistency`]: crate::services::reconciliation::boot_phase::tip_consistency
+/// [`tip_block::recheck`]: crate::services::reconciliation::tip_block::recheck
 pub async fn recheck_tip(
     pool: &SqlitePool,
     fiscal_number: &str,
     dps: &dyn crate::transports::dps::channel::DpsChannel,
     fn_sign: &crate::transports::dps::dto::CheckSignBlob,
 ) -> Result<RecheckTipOutcome, AdminError> {
-    use crate::db::models::enums::Severity;
-    use crate::db::repositories::{audit_log, fiscal_documents};
-    use crate::services::reconciliation::boot_phase::{tip_consistency, TipConsistency};
-    use crate::services::reconciliation::last_chk_probe::{self, ProbeOutcome};
+    use crate::services::reconciliation::tip_block::{self, Asker, Recheck};
 
-    // (1) The register must be BLOCKED.
-    let observed: Option<String> =
-        sqlx::query_scalar("SELECT mode FROM node_state WHERE fiscal_number = ?")
-            .bind(fiscal_number)
-            .fetch_optional(pool)
-            .await
-            .map_err(|e| AdminError::Infrastructure(format!("read node_state.mode: {e}")))?;
-    let observed_mode =
-        observed.ok_or_else(|| AdminError::FiscalNumberNotFound(fiscal_number.to_string()))?;
-    if observed_mode != "BLOCKED" {
-        return Err(AdminError::NotBlocked {
-            fiscal_number: fiscal_number.to_string(),
-            observed_mode,
-        });
-    }
-
-    // (2) The block must be the tip guard's, on a tip MISMATCH.
-    let cause = newest_block_cause(pool, fiscal_number).await?;
-    let divergence = match &cause {
-        Some((event, payload)) if event == "TIP_GUARD_STALE_LEDGER" => payload
-            .as_deref()
-            .and_then(|p| serde_json::from_str::<serde_json::Value>(p).ok())
-            .and_then(|v| v["divergence"].as_str().map(str::to_string)),
-        _ => None,
-    };
-    if divergence.as_deref() != Some("MISMATCH") {
-        let cause = match (&cause, &divergence) {
-            (None, _) => "no recorded block event".to_string(),
-            (Some((event, _)), Some(d)) => format!("{event} ({d})"),
-            (Some((event, _)), None) => event.clone(),
-        };
-        return Err(AdminError::BlockNotFromTipMismatch {
-            fiscal_number: fiscal_number.to_string(),
-            cause,
-        });
-    }
-
-    // (3) An unresolved pending-apply reservation is the operator-completion surface — not ours.
-    let pending_apply: Option<i64> = sqlx::query_scalar(
-        "SELECT 1 FROM delivery_reservation \
-         WHERE fiscal_number = ? AND state = 'OUTCOME_OBSERVED' AND apply_state = 'PENDING_APPLY' \
-         LIMIT 1",
-    )
-    .bind(fiscal_number)
-    .fetch_optional(pool)
-    .await
-    .map_err(|e| AdminError::Infrastructure(format!("read pending-apply reservation: {e}")))?;
-    if pending_apply.is_some() {
-        return Err(AdminError::PendingResolutionRequired {
-            fiscal_number: fiscal_number.to_string(),
-        });
-    }
-
-    // (4) Our tip.
-    let expected = fiscal_documents::last_submitted_server_fiscal_no(pool, fiscal_number)
+    let fn_owned = || fiscal_number.to_string();
+    let outcome = tip_block::recheck(pool, fiscal_number, dps, fn_sign, Asker::Operator)
         .await
-        .map_err(|e| AdminError::Infrastructure(format!("read the submitted tip: {e}")))?
-        .ok_or_else(|| AdminError::NoSubmittedTip(fiscal_number.to_string()))?;
-
-    // (5) ONE lastChk, outside any transaction (invariant #1).
-    let outcome = last_chk_probe::probe(dps, fn_sign, &expected).await;
-    let verdict = match outcome {
-        returned @ (ProbeOutcome::Match { .. } | ProbeOutcome::Mismatch { .. }) => {
-            tip_consistency(pool, fiscal_number, &returned)
-                .await
-                .map_err(|e| AdminError::Infrastructure(format!("tip consistency: {e}")))?
-        }
-        // The tax service has no check at all: not our tip.
-        ProbeOutcome::NotFound => TipConsistency::Diverged {
-            dps_last_chk_id: "NotFound".to_string(),
-        },
-        ProbeOutcome::TransportRetry { reason } | ProbeOutcome::DecodeEscalate { reason } => {
-            return Err(AdminError::TipRecheckUnavailable {
-                fiscal_number: fiscal_number.to_string(),
-                reason,
-            });
-        }
-        ProbeOutcome::Unexpected { dps_error } => {
-            return Err(AdminError::TipRecheckUnavailable {
-                fiscal_number: fiscal_number.to_string(),
-                reason: dps_error,
-            });
-        }
-    };
-
-    match verdict {
-        TipConsistency::Diverged { dps_last_chk_id } => {
-            let payload = serde_json::json!({
-                "fiscal_number": fiscal_number,
-                "expected_server_fiscal_no": expected,
-                "dps_last_chk_id": dps_last_chk_id,
-                "rationale": "admin recheck-tip: the tax service's latest check is not our tip — the register stays BLOCKED",
-            });
-            audit_log::append(
-                pool,
-                "node_state",
-                fiscal_number,
-                "ADMIN_TIP_BLOCK_KEPT",
-                Severity::Warning,
-                None,
-                Some(&payload.to_string()),
-            )
-            .await
-            .map_err(|e| AdminError::Infrastructure(format!("write ADMIN_TIP_BLOCK_KEPT: {e}")))?;
-            Ok(RecheckTipOutcome::Kept {
-                fiscal_number: fiscal_number.to_string(),
-                expected_server_fiscal_no: expected,
-                dps_last_chk_id,
-            })
-        }
-        TipConsistency::Consistent {
+        .map_err(|e| AdminError::Infrastructure(format!("recheck-tip: {e}")))?;
+    match outcome {
+        Recheck::Lifted {
+            expected_server_fiscal_no,
             dps_last_chk_id,
             matched_by,
-        } => {
-            // (6) The lift: target mode + CAS + audit in ONE envelope.
-            let fn_owned = fiscal_number.to_string();
-            let expected_owned = expected.clone();
-            let id_owned = dps_last_chk_id.clone();
-            let matched_by = matched_by.as_str();
-            let mode_after: &'static str = with_immediate(pool, move |tx| {
-                Box::pin(async move {
-                    let active_session: Option<String> = sqlx::query_scalar(
-                        "SELECT state FROM offline_sessions \
-                         WHERE fiscal_number = ? AND state IN ('OPENING','OPEN','DRAINING') LIMIT 1",
-                    )
-                    .bind(&fn_owned)
-                    .fetch_optional(&mut **tx)
-                    .await?;
-                    let mode_after = if active_session.is_some() {
-                        "GOING_ONLINE"
-                    } else {
-                        "ONLINE"
-                    };
-                    let moved = sqlx::query(
-                        "UPDATE node_state SET mode = ? WHERE fiscal_number = ? AND mode = 'BLOCKED'",
-                    )
-                    .bind(mode_after)
-                    .bind(&fn_owned)
-                    .execute(&mut **tx)
-                    .await?
-                    .rows_affected();
-                    anyhow::ensure!(
-                        moved == 1,
-                        "the register left BLOCKED while recheck-tip ran (rows moved: {moved}) — \
-                         nothing was changed; re-run the command"
-                    );
-                    let payload = serde_json::json!({
-                        "fiscal_number": fn_owned,
-                        "expected_server_fiscal_no": expected_owned,
-                        "dps_last_chk_id": id_owned,
-                        "matched_by": matched_by,
-                        "mode_before": "BLOCKED",
-                        "mode_after": mode_after,
-                    });
-                    crate::db::repositories::audit_log::append_tx(
-                        tx,
-                        "node_state",
-                        &fn_owned,
-                        "ADMIN_TIP_BLOCK_LIFTED",
-                        Severity::Critical,
-                        None,
-                        Some(&payload.to_string()),
-                    )
-                    .await?;
-                    Ok::<&'static str, anyhow::Error>(mode_after)
-                })
-            })
-            .await
-            .map_err(|e| AdminError::Infrastructure(format!("recheck-tip lift: {e}")))?;
-            Ok(RecheckTipOutcome::Lifted {
-                fiscal_number: fiscal_number.to_string(),
-                expected_server_fiscal_no: expected,
-                dps_last_chk_id,
-                matched_by,
-                mode_after,
-            })
-        }
+            mode_after,
+        } => Ok(RecheckTipOutcome::Lifted {
+            fiscal_number: fn_owned(),
+            expected_server_fiscal_no,
+            dps_last_chk_id,
+            matched_by,
+            mode_after,
+        }),
+        Recheck::Kept {
+            expected_server_fiscal_no,
+            dps_last_chk_id,
+        } => Ok(RecheckTipOutcome::Kept {
+            fiscal_number: fn_owned(),
+            expected_server_fiscal_no,
+            dps_last_chk_id,
+        }),
+        Recheck::NoNodeState => Err(AdminError::FiscalNumberNotFound(fn_owned())),
+        Recheck::NotBlocked { observed_mode } => Err(AdminError::NotBlocked {
+            fiscal_number: fn_owned(),
+            observed_mode,
+        }),
+        Recheck::NotTipMismatch { cause } => Err(AdminError::BlockNotFromTipMismatch {
+            fiscal_number: fn_owned(),
+            cause,
+        }),
+        Recheck::PendingApply => Err(AdminError::PendingResolutionRequired {
+            fiscal_number: fn_owned(),
+        }),
+        Recheck::NoSubmittedTip => Err(AdminError::NoSubmittedTip(fn_owned())),
+        Recheck::Unavailable { reason } => Err(AdminError::TipRecheckUnavailable {
+            fiscal_number: fn_owned(),
+            reason,
+        }),
     }
 }
 

@@ -2344,6 +2344,15 @@ pub async fn run_boot_tip_guard(
     // mid-drain, so a restore can legitimately boot straight into GoingOnline
     // and DOES need the guard; ruling 3's in-flight expected-tip set removes
     // the drain-lag false positive.  Pool-bound read, no wire.
+    //
+    // Changed 2026-12-09 (operator decision): a node THIS guard blocked on a MISMATCH is no
+    // longer left alone forever — `App::reconcile_one_fn` re-checks it BEFORE reconciliation
+    // (`tip_block::recheck_at_boot`): when the tax service now confirms our tip (by number,
+    // or by content — e.g. a request for offline codes a former binary did not recognise)
+    // the block is lifted and the node reaches this gate un-blocked, so the guard runs and
+    // reports `TIP_GUARD_OK`.  Every other blocked / stopped / degraded node — another block
+    // cause, a NOT_FOUND / MALFORMED_TAIL block, a real divergence — is still left alone
+    // here, for the reason above.
     if let Some(row) = node_state::get(pool, fiscal_number).await? {
         if matches!(
             row.mode,
