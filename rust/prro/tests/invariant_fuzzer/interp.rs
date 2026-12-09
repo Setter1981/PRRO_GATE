@@ -2138,10 +2138,11 @@ async fn crash_after_offline_ack(ctx: &mut FuzzCtx) -> RealOutcome {
     }
 }
 
-/// `Reboot` → `run_boot_reconciliation`.  The Sending arm is ctx-free
+/// `Reboot` → production's start entry (`App::reconcile_pending_for`, via
+/// `tip_guard::start_one_fn`).  The Sending arm is ctx-free
 /// (no wire call regardless of queue depth), matching kill-matrix K3.
 ///
-/// U3: the boot dps is PROVISIONED (ample Ack send/last per pending doc, the
+/// U3: the boot dps is PROVISIONED (ample Ack sends per pending doc, the
 /// same philosophy as `load_drain_script` / `settle_drain_tick`) — it models
 /// "DPS reachable at recovery".  Without it a composition-crash SIGNED doc on
 /// the Online lane could never make its FIRST send at resume and rested
@@ -2165,19 +2166,15 @@ async fn reboot(ctx: &mut FuzzCtx) -> RealOutcome {
     // ACK.  Surplus responses are ignored.
     for _ in 0..pending + 1 {
         dps.push_send(wire_to_result(WireResponse::Ack));
-        dps.push_last(wire_to_result(WireResponse::Ack));
-        dps.push_last(wire_to_result(WireResponse::Ack));
     }
-    let guard = drain_test_guard();
+    // Every `lastChk` of the start (the SENT probe, the tip guard, the recheck of a block) asks
+    // the tax service for its LATEST CHECK — answered from the peer, as the real one does.
+    dps.answer_last_chk_from_peer();
     let view = ctx.view(&dps);
-    // The start's tip checks ask the tax service for its LATEST CHECK — answered from the peer,
-    // not from the provisioned script above (see `tip_guard::start_one_fn`).
-    let tax = ctx.new_dps();
-    tax.answer_last_chk_from_peer();
-    let tax_view = ctx.view(&tax);
-    match crate::tip_guard::start_one_fn(&guard, &ctx.pool, &ctx.fn_id, &view, &tax_view).await {
-        Ok(branch) => RealOutcome::Recovered {
-            branch: format!("{branch:?}"),
+    // Production's own start entry (see `tip_guard::start_one_fn`).
+    match crate::tip_guard::start_one_fn(&ctx.app, &ctx.fn_id, view).await {
+        Ok(summary) => RealOutcome::Recovered {
+            branch: format!("{summary:?}"),
         },
         Err(e) => RealOutcome::Refused(format!("reboot: {e:?}")),
     }
@@ -3819,11 +3816,14 @@ async fn crash_send_then_reboot_recovers_without_panic_or_resend() {
     // Reboot recovery must not panic the interpreter (drop-injection + boot-recon).
     let _ = run_op(&mut ctx, &Op::Reboot).await;
 
+    // Production's start: the boot reservation pass holds the crashed wire call and STOPs the
+    // register BEFORE the per-register boot, so the doc rests SENDING for the operator.
     assert_eq!(
         ctx.only_doc_state().await,
-        DocState::ErrorRetryable,
-        "the Sending arm downgrades to ERROR_RETRYABLE (HoldIndeterminate, no resend)"
+        DocState::Sending,
+        "the crashed wire call is held (PENDING_APPLY) — the doc rests SENDING, no resend"
     );
+    assert_eq!(ctx.read_node_mode().await, NodeMode::StopMode);
     assert_eq!(
         ctx.send_calls(),
         1,

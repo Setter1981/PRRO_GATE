@@ -977,17 +977,21 @@ pub fn assert_online_convergence(
 
 // ── Layer 3 — bounded kill-point postconditions (spec §9) ───────────────────
 
-/// `Crash(Send)` + `Reboot` (kill-matrix K3): recovery routes the committed
-/// `SENDING` doc to `ERROR_RETRYABLE` with NO second `send_chk` — DPS does not
-/// deduplicate, so a blind resend would double-fiscalise.
+/// `Crash(Send)` + `Reboot` (kill-matrix K3, through production's full start): the
+/// boot reservation pass turns the crash-left `CALL_STARTED` reservation into a
+/// `PENDING_APPLY` hold and STOPs the register BEFORE the per-register boot, so
+/// the committed `SENDING` doc RESTS `SENDING` for the operator (the S7-P4-BOOT
+/// order pin — the `SENDING → ERROR_RETRYABLE` arm is what a boot WITHOUT that
+/// pass did) — with NO second `send_chk`: DPS does not deduplicate, so a blind
+/// resend would double-fiscalise.
 pub fn assert_crash_send_recovery(
     recovered_state: DocState,
     send_calls_before_reboot: usize,
     send_calls_after_reboot: usize,
 ) -> Result<(), Divergence> {
-    if recovered_state != DocState::ErrorRetryable {
+    if recovered_state != DocState::Sending {
         return Err(Divergence(format!(
-            "Crash(Send) recovery: expected ERROR_RETRYABLE, got {recovered_state:?}"
+            "Crash(Send) recovery: expected the held SENDING doc, got {recovered_state:?}"
         )));
     }
     if send_calls_after_reboot != send_calls_before_reboot {

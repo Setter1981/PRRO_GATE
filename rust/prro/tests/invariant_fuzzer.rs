@@ -2558,18 +2558,25 @@ async fn phase_c2_e_crash_send_names_the_peer_instead_of_going_blind() {
          and stay apart until an operator reconciles, which is the divergence this branch names"
     );
 
-    // And what production does about it, in BOTH branches: nothing automatic. The abandoned doc
-    // rests ERROR_RETRYABLE, which is a NON-ISSUED sibling, so the D5 write gate refuses the next
-    // issuance outright (`WRITE_GATE_SIBLING_PENDING`). Asserted here because it is the honest
-    // answer to "and then what": a `Crash(Send)` does not resolve into either a resend or a fresh
-    // document — the FN stops until the doc is dealt with. The peer's truth changes WHAT the
-    // operator must decide, never whether the gate holds.
+    // And what production does about it, in BOTH branches: nothing automatic. The start's boot
+    // reservation pass holds the crashed wire call (`PENDING_APPLY`, the doc resting SENDING) and
+    // STOPs the register, so the next issuance is refused outright (`NODE_STOP_MODE`) and mints
+    // nothing. Asserted here because it is the honest answer to "and then what": a `Crash(Send)`
+    // does not resolve into either a resend or a fresh document — the FN stops until the operator
+    // deals with the doc. The peer's truth changes WHAT the operator must decide, never whether
+    // the register stops.
+    let docs_before = ctx.read_doc_states_by_lnd().await;
     let next = interp::run_op(&mut ctx, &Op::OnlineSell(DpsScript::ack_path())).await;
     assert!(
-        matches!(&next, interp::RealOutcome::Refused(r) if r.contains("WRITE_GATE_SIBLING_PENDING")),
-        "the abandoned ERROR_RETRYABLE doc is a non-issued sibling — the next issuance must be \
-         refused pre-mint, not chained onto a contested tip. got {next:?} docs={:?}",
+        matches!(&next, interp::RealOutcome::Refused(r) if r.contains("NODE_STOP_MODE")),
+        "the held crashed doc STOPs the register — the next issuance must be refused pre-mint, \
+         not chained onto a contested tip. got {next:?} docs={:?}",
         ctx.read_doc_states_by_lnd().await
+    );
+    assert_eq!(
+        ctx.read_doc_states_by_lnd().await,
+        docs_before,
+        "the refused issuance minted nothing"
     );
 }
 
@@ -3524,8 +3531,9 @@ async fn w6_hold_and_fence_preconditions_are_fn_scoped() {
 
 /// Directed smoke of `run_harness_multi` with a REAL cross-tenant effect: B crashes mid-wire,
 /// then A's Reboot brings the PROCESS back — the driver cascades the reboot to B's pair, whose
-/// own boot reconciliation resumes B's crashed SENDING doc under B's differential, with no op
-/// of B's own in the sequence.  Drop the cascade and this test REDs (canaried).
+/// own start holds B's crashed wire call (production's boot reservation pass: B's doc rests
+/// SENDING under a PENDING_APPLY hold, B goes STOP_MODE) under B's differential, with no op of
+/// B's own in the sequence.  Drop the cascade and this test REDs (canaried).
 #[tokio::test]
 async fn w6_multi_harness_routes_ops_and_resyncs_the_bystander_across_a_fault() {
     let a = interp::FuzzCtx::new_online_open_shift().await;
@@ -3538,14 +3546,13 @@ async fn w6_multi_harness_routes_ops_and_resyncs_the_bystander_across_a_fault() 
         // B parks a doc inside the wire (TRANSPORT collapse — the process lives on).
         (1, Op::Crash(Stage::Send)),
         (0, Op::OnlineSell(DpsScript::ack_path())),
-        // A's Reboot cascades: B's OWN recon (per-FN, prod topology) resumes B's SENDING
-        // doc to ERROR_RETRYABLE (zero re-sends) — B's ledger moves with no op of B's own.
+        // A's Reboot cascades: B's OWN start (prod topology) holds B's crashed call and STOPs B
+        // (zero re-sends) — B's node moves with no op of B's own.
         (0, Op::Reboot),
-        // B tries to issue again.  The resumed doc rests ERROR_RETRYABLE — an online-ER is
-        // a D5 BLOCKER, so this sell is REFUSED.  The step's differential stays green only
-        // because the cascade resync'd mb onto the resumed ledger: an un-resync'd model
-        // would mispredict here and the differential would panic (that IS the cascade's
-        // proof).
+        // B tries to issue again.  B is STOP_MODE, so this sell is REFUSED.  The step's
+        // differential stays green only because the cascade resync'd mb onto the recovered
+        // state: an un-resync'd model would mispredict here and the differential would panic
+        // (that IS the cascade's proof).
         (1, Op::OnlineSell(DpsScript::ack_path())),
         (0, Op::OnlineSell(DpsScript::ack_path())),
     ];
@@ -3565,15 +3572,19 @@ async fn w6_multi_harness_routes_ops_and_resyncs_the_bystander_across_a_fault() 
     assert_eq!(
         b_ledger.keys().copied().collect::<Vec<_>>(),
         vec![1, 2],
-        "B holds its sell and the crash-parked doc (the post-ER sell was refused by the D5 \
-         blocker — no third row)"
+        "B holds its sell and the crash-parked doc (the post-start sell was refused by B's \
+         STOP_MODE — no third row)"
     );
     assert_eq!(
         b_ledger.get(&2),
-        Some(&DocState::ErrorRetryable),
-        "B's crash-parked doc was resumed by ITS OWN cascaded reboot (zero re-sends), not \
-         left SENDING"
+        Some(&DocState::Sending),
+        "B's crash-parked doc rests SENDING, held by the start (zero re-sends)"
     );
+    assert!(
+        ctxs[1].active_held_reservation().await.is_some(),
+        "the start turned B's crashed wire call into B's PENDING_APPLY hold"
+    );
+    assert_eq!(ctxs[1].read_node_mode().await, NodeMode::StopMode);
     prro::db::invariant_scan::assert_clean(&ctxs[0].pool).await;
 }
 
@@ -5150,9 +5161,11 @@ async fn differential_go_online_ledger_matches_model() {
 
 // ── Task 5 — fault oracle: quiescent scan (L2) + bounded postcond + resync (L3)
 
-/// Acceptance: Crash(Send) + Reboot → recovery routes the committed-SENDING doc
-/// to ERROR_RETRYABLE with NO second send_chk (no blind resend, kill-matrix K3),
-/// and the post-recovery quiescent boundary scans clean.
+/// Acceptance: Crash(Send) + Reboot → production's start holds the crashed wire
+/// call (the boot reservation pass: `CALL_STARTED` → `PENDING_APPLY`, register
+/// `STOP_MODE`) and the committed-SENDING doc rests SENDING for the operator, with
+/// NO second send_chk (no blind resend, kill-matrix K3), and the post-recovery
+/// quiescent boundary scans clean.
 #[tokio::test]
 async fn fault_crash_send_reboot_bounded_postcond_and_clean() {
     let mut ctx = interp::FuzzCtx::new_online_open_shift().await;
@@ -5163,11 +5176,22 @@ async fn fault_crash_send_reboot_bounded_postcond_and_clean() {
         "Crash(Send) committed SENDING and dropped the wire future"
     );
     let sends_before = ctx.send_calls();
+    let crashed_call = tip_guard::crash_left_reservation(&ctx.pool, ctx.fn_id()).await;
+    assert!(
+        crashed_call.is_some(),
+        "the crash inside the wire call leaves its reservation at CALL_STARTED"
+    );
 
     let _ = interp::run_op(&mut ctx, &Op::Reboot).await;
 
     oracle::assert_crash_send_recovery(ctx.only_doc_state().await, sends_before, ctx.send_calls())
         .expect("Crash(Send)+Reboot bounded postcondition");
+    assert_eq!(
+        ctx.active_held_reservation().await,
+        crashed_call,
+        "the start turned the crashed call into THE register's hold"
+    );
+    assert_eq!(ctx.read_node_mode().await, NodeMode::StopMode);
     // Quiescent boundary: AFTER recovery the scan is clean.
     oracle::assert_clean(&ctx.pool).await;
 }
@@ -5242,19 +5266,20 @@ async fn scan_skips_mid_crash_sending_transient() {
 ///
 /// `GoingOnline` is the SECOND class of legitimate in-flight transient (the
 /// generalisation of spec §7.2's mid-crash rule): a `Crash(Send)` →
-/// force-`GoingOnline` → `Reboot` sequence leaves an online-origin `SENDING` doc
-/// that boot reconciliation DEFERS to the W9 drain loop (branch d,
-/// `boot_phase.rs:1739` — "FN in GOING_ONLINE mode, W9 backlog drain owns this
-/// FN's reconciliation").  The doc is NOT resolved by the reboot, and being
-/// online-origin it is NOT in the drain cohort either — it rests `SENDING`
-/// LEGITIMATELY until the node settles back to `Online` and a reboot resolves it.
+/// force-`GoingOnline` sequence leaves an online-origin `SENDING` doc on a
+/// `GoingOnline` node — online-origin, it is NOT in the drain cohort either.
 ///
-/// So the harness must scan ONLY in a SETTLED mode `{Online, Offline}` — NOT
-/// mid-transition.  This test makes the suppression AUDITABLE: it proves the
-/// scan WOULD flag the resting `SENDING` (the suppression is load-bearing, not
-/// vacuous), that the gate's predicate skips it in `GoingOnline`, and that a
-/// genuinely-stuck doc is still caught post-settle (Online reboot resolves
-/// `SENDING → ERROR_RETRYABLE`, then the scan runs clean).
+/// So the harness must scan ONLY in a SETTLED mode — NOT mid-transition.  This
+/// test makes the suppression AUDITABLE: it proves the scan WOULD flag the
+/// resting `SENDING` (the suppression is load-bearing, not vacuous) and that the
+/// gate's predicate skips it in `GoingOnline`; then that the start settles it:
+/// production's start (the boot reservation pass, before boot's branch-d
+/// GoingOnline deferral) holds the crashed wire call and STOPs the register —
+/// whatever the forced mode — so the doc rests `SENDING` HELD on a settled
+/// `STOP_MODE` node, and the scan runs clean.  (Before the fuzzer's start drove
+/// production's entry, this reboot left `GoingOnline` with the doc unresolved and
+/// a second, forced-`Online` reboot turned it `ERROR_RETRYABLE` — a boot without
+/// the reservation pass, which production never runs.)
 #[tokio::test]
 async fn scan_gate_suppresses_going_online_transient_then_clean_on_settle() {
     let mut ctx = interp::FuzzCtx::new_online_open_shift().await;
@@ -5266,16 +5291,7 @@ async fn scan_gate_suppresses_going_online_transient_then_clean_on_settle() {
     // 2) Force GoingOnline (the adverse OfflineSellDuringGoingOnline seam).
     let _ = interp::run_op(&mut ctx, &Op::OfflineSellDuringGoingOnline).await;
     assert_eq!(ctx.read_node_mode().await, NodeMode::GoingOnline);
-
-    // 3) Reboot → branch-d defer (boot_phase.rs:1739): the SENDING doc STAYS put.
-    let _ = interp::run_op(&mut ctx, &Op::Reboot).await;
-    assert_eq!(
-        ctx.only_doc_state().await,
-        DocState::Sending,
-        "boot reconciliation DEFERS a GoingOnline FN to the W9 drain — the SENDING \
-         doc is NOT resolved (and online-origin, it is not in the drain cohort)"
-    );
-    assert_eq!(ctx.read_node_mode().await, NodeMode::GoingOnline);
+    assert_eq!(ctx.only_doc_state().await, DocState::Sending);
 
     // The scan WOULD flag this resting SENDING — the suppression is load-bearing.
     let in_transition = prro::db::invariant_scan::scan(&ctx.pool)
@@ -5297,20 +5313,18 @@ async fn scan_gate_suppresses_going_online_transient_then_clean_on_settle() {
         "GoingOnline is mid-transition (not SETTLED) — the harness scan gate skips here"
     );
 
-    // 4) Settle: return to Online, Reboot → per-doc dispatch resolves SENDING →
-    // ERROR_RETRYABLE (no resend).  Now SETTLED → the scan runs and is clean.
-    ctx.force_node_mode(NodeMode::Online).await;
+    // 3) Reboot → production's start holds the crashed wire call and STOPs the register
+    // (no resend): SETTLED → the scan runs and is clean.
+    let sends_before = ctx.send_calls();
     let _ = interp::run_op(&mut ctx, &Op::Reboot).await;
     assert_eq!(
         ctx.only_doc_state().await,
-        DocState::ErrorRetryable,
-        "post-settle Online reboot resolves SENDING → ERROR_RETRYABLE — a genuinely \
-         stuck doc IS caught at the settled boundary"
+        DocState::Sending,
+        "the crashed doc rests SENDING, held for the operator"
     );
-    assert!(matches!(
-        ctx.read_node_mode().await,
-        NodeMode::Online | NodeMode::Offline
-    ));
+    assert!(ctx.active_held_reservation().await.is_some());
+    assert_eq!(ctx.read_node_mode().await, NodeMode::StopMode);
+    assert_eq!(ctx.send_calls(), sends_before, "no resend across the start");
     oracle::assert_clean(&ctx.pool).await; // SETTLED → scan runs → clean
 }
 
@@ -5905,6 +5919,14 @@ async fn harness_step(
         tip_guard::stale_ledger_blocks(&ctx.pool, ctx.fn_id()).await
     } else {
         0
+    };
+    // CS-3 crash/replay (P4) — the one reservation a start may legitimately turn into a hold:
+    // the register's `CALL_STARTED` left by a crash inside the wire call (production's boot
+    // reservation pass, `tip_guard::crash_left_reservation`).
+    let crash_left_before = if is_start {
+        tip_guard::crash_left_reservation(&ctx.pool, ctx.fn_id()).await
+    } else {
+        None
     };
     // bd hpc — a T=112 replenish is the ONLY op that legitimately moves the chain seed without
     // minting a document; it GRANTS codes rather than consuming them, so the harness needs the
@@ -6508,17 +6530,42 @@ async fn harness_step(
     // (only an operator completes it) nor lose the doc. A change here is an illegal HELD release /
     // doc loss across recovery. (Drain / GoOnline legitimately mutate holds, so they are excluded
     // — the operator-completion + count oracles cover those; this is the recovery-specific pin.)
+    //
+    // The one hold a start CREATES is production's own: a reservation a crash left at
+    // `CALL_STARTED` (the wire call began, the outcome is unknown — DPS may hold the document)
+    // becomes THE register's `PENDING_APPLY` hold — that reservation, that document — and the
+    // register goes `STOP_MODE` for the operator (the boot reservation pass, run before the
+    // per-register boot; `tip_guard::crash_left_reservation`).  Derived from the pre-start
+    // reservation, never adopted: any other appearance, release or swap of a hold still REDs.
     if matches!(
         op,
         Op::Crash(_) | Op::CrashSend(_) | Op::Reboot | Op::RepeatReboot
     ) {
         let held_res_after = ctx.active_held_reservation().await;
-        assert_eq!(
+        match (held_res_before, crash_left_before) {
+            (None, Some(crashed)) => {
+                assert_eq!(
+                    held_res_after,
+                    Some(crashed),
+                    "crash/replay: the start {op:?} must turn the crash-left CALL_STARTED \
+                     reservation into the register's PENDING_APPLY hold (same reservation, same \
+                     document) — the boot reservation pass; got hold {held_res_after:?}"
+                );
+                assert_eq!(
+                    ctx.read_node_mode().await,
+                    NodeMode::StopMode,
+                    "crash/replay: the start {op:?} recorded the crashed wire call as a hold but \
+                     did not STOP the register — an issuance-ambiguous document must halt it for \
+                     the operator"
+                );
+            }
+            _ => assert_eq!(
                 held_res_after, held_res_before,
                 "crash/replay: op {op:?} changed the held reservation (before={held_res_before:?} \
                  after={held_res_after:?}) — a crash/reboot must preserve a committed PENDING_APPLY \
                  hold (no illegal release / no doc loss across recovery)"
-            );
+            ),
+        }
     }
 
     // CS-3 (C-ii) — drain-produced HELD witness. A drain (`GoOnline` / `Drain`) holds a re-driven
@@ -7917,7 +7964,9 @@ fn a1_offline_crash_send_completes_as_doc_so_settled_scan_runs() {
 /// suppressed for the rest of the run, and today there is NO final recovery /
 /// scan, so the transient is never resolved or checked.  The terminal
 /// `settle_and_scan` must drive a real `Reboot` to resolve the unpaired crash
-/// (`SENDING → ERROR_RETRYABLE`, no resend) and then scan the settled boundary.
+/// (production's start holds the crashed wire call: `PENDING_APPLY` + `STOP_MODE`,
+/// the doc resting `SENDING` for the operator; no resend) and then scan the
+/// settled boundary.
 #[tokio::test]
 async fn a2_terminal_settle_resolves_unpaired_crash_and_scans() {
     let mut ctx = interp::FuzzCtx::new_online_open_shift().await;
@@ -7931,21 +7980,25 @@ async fn a2_terminal_settle_resolves_unpaired_crash_and_scans() {
     );
     let sends_before = ctx.send_calls();
 
-    // Terminal procedure: must reboot the unpaired crash → ERROR_RETRYABLE (no
-    // resend) AND scan the now-settled boundary.
+    // Terminal procedure: must reboot the unpaired crash → the held crashed call
+    // (no resend) AND scan the now-settled boundary.
     settle_and_scan(&mut ctx, true).await;
 
     assert_eq!(
         ctx.only_doc_state().await,
-        DocState::ErrorRetryable,
-        "A2: the terminal settle must reboot an unpaired crash transient to ERROR_RETRYABLE"
+        DocState::Sending,
+        "A2: the terminal settle's start must hold the unpaired crash transient (SENDING, held)"
+    );
+    assert!(
+        ctx.active_held_reservation().await.is_some(),
+        "A2: the crashed wire call rests as the register's PENDING_APPLY hold"
     );
     assert_eq!(
         ctx.send_calls(),
         sends_before,
         "A2: the terminal recovery must NOT resend across the reboot"
     );
-    assert!(matches!(ctx.read_node_mode().await, NodeMode::Online));
+    assert!(matches!(ctx.read_node_mode().await, NodeMode::StopMode));
 }
 
 /// A4 (HIGH): a LEGITIMATE GoingOnline terminal (active session + drainable
