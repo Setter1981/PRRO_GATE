@@ -891,6 +891,27 @@ impl App {
         fiscal_number: &str,
         deps: &crate::services::reconciliation::RuntimeView<'a>,
     ) -> Result<crate::services::offline_sync::backlog_drain::DrainSummary, BootError> {
+        self.drain_under_reconcile_mutex(
+            fiscal_number,
+            deps,
+            crate::services::offline_sync::backlog_drain::SkipRows::Every,
+        )
+        .await
+    }
+
+    /// The reconcile-mutex / guard minting shared by the explicit entry
+    /// ([`Self::drain_offline_backlog_with`] → `backlog_drain::drain`, every
+    /// skip recorded) and the scheduled one
+    /// ([`Self::drain_offline_backlog_scheduled`] →
+    /// `backlog_drain::drain_on_schedule`, the same skip not recorded twice
+    /// in a row for a register).
+    async fn drain_under_reconcile_mutex<'a>(
+        &self,
+        fiscal_number: &str,
+        deps: &crate::services::reconciliation::RuntimeView<'a>,
+        skip_rows: crate::services::offline_sync::backlog_drain::SkipRows,
+    ) -> Result<crate::services::offline_sync::backlog_drain::DrainSummary, BootError> {
+        use crate::services::offline_sync::backlog_drain::{self, SkipRows};
         // NIT-C7-R1 hardening (2026-05-21): mint the W2 lock-token from
         // the App reconcile mutex.  Token lifetime ties to the
         // MutexGuard — dropping the token releases the mutex.  Drain
@@ -910,13 +931,14 @@ impl App {
         let mutex_guard = self.inner.reconcile_mutex.lock().await;
         let recon_guard =
             crate::services::reconciliation::ReconcileGuard::from_app_mutex(mutex_guard);
-        crate::services::offline_sync::backlog_drain::drain(
-            &recon_guard,
-            self.db(),
-            deps,
-            fiscal_number,
-        )
-        .await
+        match skip_rows {
+            SkipRows::Every => {
+                backlog_drain::drain(&recon_guard, self.db(), deps, fiscal_number).await
+            }
+            SkipRows::NotRepeated => {
+                backlog_drain::drain_on_schedule(&recon_guard, self.db(), deps, fiscal_number).await
+            }
+        }
     }
 
     /// **M3b W12 Post-Closure Hardening Phase 4 / REC-2 (2026-05-24)** —
@@ -963,8 +985,15 @@ impl App {
             }
         }
 
-        // Run drain (W2 mutex acquired inside drain_offline_backlog_with).
-        let summary = self.drain_offline_backlog_with(fiscal_number, deps).await?;
+        // Run drain (W2 mutex acquired inside drain_under_reconcile_mutex) — the
+        // scheduled form: the same skip row is not recorded twice in a row.
+        let summary = self
+            .drain_under_reconcile_mutex(
+                fiscal_number,
+                deps,
+                crate::services::offline_sync::backlog_drain::SkipRows::NotRepeated,
+            )
+            .await?;
 
         // Post-call backoff state update based on summary shape.
         let any_hold = summary.held_at_kvt1() > 0

@@ -503,6 +503,35 @@ async fn a_different_skip_kind_after_the_first_is_recorded() {
     );
 }
 
+/// The explicit entry (`App::drain_offline_backlog_with` → `backlog_drain::drain`) keeps
+/// recording its skip every time: an explicit drain is an event of its own. Only the
+/// supervisor's scheduled entry de-duplicates.
+#[tokio::test]
+async fn an_explicit_drain_records_its_skip_every_time() {
+    let (_dir, app) = boot_app().await;
+    seed_fn(&app).await;
+    let deps = drain_deps();
+    let view = RuntimeView {
+        dps: &deps.dps,
+        signing_ctx: &deps.signing_ctx,
+        fn_sign: &deps.fn_sign,
+    };
+
+    for _ in 0..2 {
+        let summary = app
+            .drain_offline_backlog_with(FN, &view)
+            .await
+            .expect("explicit drain");
+        assert_eq!(summary.backlog_size_before(), 0);
+    }
+
+    assert_eq!(
+        skip_rows(app.db(), FN, SKIP_NOT_GOING_ONLINE).await,
+        2,
+        "two explicit drains → two skip rows"
+    );
+}
+
 // ─── A code request the tax service did not accept ───────────────────────────
 
 /// `(event_type, severity, payload)` of every unaccepted-request row on the register's

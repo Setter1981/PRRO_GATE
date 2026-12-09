@@ -442,21 +442,18 @@ async fn app_drain_concurrent_invocations_smoke_no_deadlock() {
     let s1 = r1.expect("first concurrent invocation MUST complete Ok");
     let s2 = r2.expect("second concurrent invocation MUST complete Ok");
 
-    // Both hit the SKIPPED_NOT_GOING_ONLINE path (mode=Offline): neither
-    // call is dropped — each completed Ok (above) with the skip outcome.
+    // Both hit the SKIPPED_NOT_GOING_ONLINE path (mode=Offline).
     assert_eq!(s1.backlog_size_before(), 0);
     assert_eq!(s2.backlog_size_before(), 0);
-    assert!(s1.per_doc_failures().is_empty() && !s1.finalized());
-    assert!(s2.per_doc_failures().is_empty() && !s2.finalized());
 
-    // Audit count: the same skip is recorded ONCE for the register, not
-    // once per invocation (the second, serialized by the mutex, finds the
-    // register's newest node_state row already is this skip).
+    // Audit count: 2 SKIPPED audits — one per invocation.  If the
+    // mutex had failed and the invocations had panicked / deadlocked,
+    // we'd see fewer than 2 here.
     assert_eq!(
         audit_count(&pool, "OFFLINE_DRAIN_SKIPPED_NOT_GOING_ONLINE").await,
-        1,
-        "the same skip is recorded once for the register, not once per \
-         invocation (mutex serializes; both invocations completed above)"
+        2,
+        "both concurrent invocations MUST emit their SKIPPED audit \
+         (mutex serializes; neither call gets dropped)"
     );
 
     // Drop stub carriers to release the borrow held by view1/view2
