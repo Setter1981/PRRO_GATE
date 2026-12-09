@@ -268,6 +268,55 @@ pub enum AdminError {
         fiscal_number: String,
         reason: String,
     },
+
+    /// `recheck-tip`: the register is not `BLOCKED` — nothing to lift.
+    #[error(
+        "admin: fiscal_number {fiscal_number:?} current mode is {observed_mode:?}, expected BLOCKED \
+         — recheck-tip only lifts a block (nothing was changed)"
+    )]
+    NotBlocked {
+        fiscal_number: String,
+        observed_mode: String,
+    },
+
+    /// `recheck-tip`: the register's block was not put by the boot tip guard on a tip
+    /// mismatch (`cause` names the newest block event, or says none was found). A block
+    /// with another cause is not something a matching tip can explain — nothing was changed,
+    /// no tax-service call was made.
+    #[error(
+        "admin: fiscal_number {fiscal_number:?} was blocked by {cause}, not by the tip guard on a \
+         tip mismatch — recheck-tip cannot lift it (nothing was changed)"
+    )]
+    BlockNotFromTipMismatch {
+        fiscal_number: String,
+        cause: String,
+    },
+
+    /// `recheck-tip`: the register has no submitted document — there is no tip to recheck.
+    #[error(
+        "admin: fiscal_number {0:?} has no submitted document — there is no tip to recheck \
+         (nothing was changed)"
+    )]
+    NoSubmittedTip(String),
+
+    /// `recheck-tip`: the service would have no key for this register (no active operator,
+    /// or the primary operator's key does not load) — the tax service cannot be asked.
+    #[error(
+        "admin: fiscal_number {0:?} has no loaded operator key — the service could not sign the \
+         query either; check the operators (nothing was changed)"
+    )]
+    NoOperatorKey(String),
+
+    /// `recheck-tip`: the tax service could not be asked (transport / decode / unexpected
+    /// error) — the register stays BLOCKED; retry later.
+    #[error(
+        "admin: fiscal_number {fiscal_number:?}: the tax service's latest check could not be read \
+         ({reason}) — the register stays BLOCKED; retry later"
+    )]
+    TipRecheckUnavailable {
+        fiscal_number: String,
+        reason: String,
+    },
 }
 
 impl AdminError {
@@ -296,7 +345,13 @@ impl AdminError {
             | AdminError::InvalidCodeRange { .. }
             | AdminError::CodeRangeOverlapsExistingPool { .. }
             | AdminError::ReservationFnMismatch { .. }
-            | AdminError::ReplenishRefusedDrainFirst(_) => 64,
+            | AdminError::ReplenishRefusedDrainFirst(_)
+            | AdminError::NotBlocked { .. }
+            | AdminError::BlockNotFromTipMismatch { .. }
+            | AdminError::NoSubmittedTip(_)
+            | AdminError::NoOperatorKey(_) => 64,
+            // EX_TEMPFAIL (75): the tax service could not be asked; retry later.
+            AdminError::TipRecheckUnavailable { .. } => 75,
             // EX_DATAERR (65): the operator's resolution is stale / invalid — nothing mutated.
             AdminError::ResolutionRefused { .. } => 65,
             // EX_UNAVAILABLE (69): the gated offline surface is not enabled yet.
@@ -577,6 +632,100 @@ pub async fn reset_stop_mode(
         docs_reset_count,
         mode_after,
     })
+}
+
+/// The audit events written with EVERY move of a register to `BLOCKED` — defined next to
+/// the recheck core that reads them (`services::reconciliation::tip_block`).
+pub use crate::services::reconciliation::tip_block::BLOCK_CAUSE_EVENTS;
+
+/// The result of `recheck-tip` that is not an error.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RecheckTipOutcome {
+    /// The tax service confirmed our tip; the block was lifted to `mode_after`
+    /// (`GOING_ONLINE` with an offline session to drain, else `ONLINE`).
+    Lifted {
+        fiscal_number: String,
+        expected_server_fiscal_no: String,
+        dps_last_chk_id: String,
+        matched_by: &'static str,
+        mode_after: &'static str,
+    },
+    /// The tax service's latest check is not our tip: the register stays `BLOCKED`
+    /// (`ADMIN_TIP_BLOCK_KEPT` written). The CLI exits non-zero.
+    Kept {
+        fiscal_number: String,
+        expected_server_fiscal_no: String,
+        dps_last_chk_id: String,
+    },
+}
+
+/// `prro admin recheck-tip` — lift a register's tip-guard block when the tax service
+/// confirms that its latest check is our tip.
+///
+/// The boot tip guard blocks a register whose newest submitted document is not the tax
+/// service's latest check. When the tax service is asked again and its latest check IS our
+/// tip — by number, or by content ([`boot_phase::tip_consistency`], the SAME decision the
+/// guard makes) — the block was a false one and is lifted. A real divergence (a stale
+/// restore, someone else fiscalising on our register) stays blocked.
+///
+/// The check itself is [`tip_block::recheck`] — the same core the service's start runs —
+/// asked as the operator (`ADMIN_TIP_BLOCK_LIFTED` / `ADMIN_TIP_BLOCK_KEPT`). Here its
+/// refusals become typed errors; nothing is written and the tax service is not asked for
+/// any of them, except `TipRecheckUnavailable` (asked, unreachable).
+///
+/// [`boot_phase::tip_consistency`]: crate::services::reconciliation::boot_phase::tip_consistency
+/// [`tip_block::recheck`]: crate::services::reconciliation::tip_block::recheck
+pub async fn recheck_tip(
+    pool: &SqlitePool,
+    fiscal_number: &str,
+    dps: &dyn crate::transports::dps::channel::DpsChannel,
+    fn_sign: &crate::transports::dps::dto::CheckSignBlob,
+) -> Result<RecheckTipOutcome, AdminError> {
+    use crate::services::reconciliation::tip_block::{self, Asker, Recheck};
+
+    let fn_owned = || fiscal_number.to_string();
+    let outcome = tip_block::recheck(pool, fiscal_number, dps, fn_sign, Asker::Operator)
+        .await
+        .map_err(|e| AdminError::Infrastructure(format!("recheck-tip: {e}")))?;
+    match outcome {
+        Recheck::Lifted {
+            expected_server_fiscal_no,
+            dps_last_chk_id,
+            matched_by,
+            mode_after,
+        } => Ok(RecheckTipOutcome::Lifted {
+            fiscal_number: fn_owned(),
+            expected_server_fiscal_no,
+            dps_last_chk_id,
+            matched_by,
+            mode_after,
+        }),
+        Recheck::Kept {
+            expected_server_fiscal_no,
+            dps_last_chk_id,
+        } => Ok(RecheckTipOutcome::Kept {
+            fiscal_number: fn_owned(),
+            expected_server_fiscal_no,
+            dps_last_chk_id,
+        }),
+        Recheck::NoNodeState => Err(AdminError::FiscalNumberNotFound(fn_owned())),
+        Recheck::NotBlocked { observed_mode } => Err(AdminError::NotBlocked {
+            fiscal_number: fn_owned(),
+            observed_mode,
+        }),
+        Recheck::NotTipMismatch { cause } => Err(AdminError::BlockNotFromTipMismatch {
+            fiscal_number: fn_owned(),
+            cause,
+        }),
+        Recheck::PendingApply => Err(AdminError::PendingResolutionRequired {
+            fiscal_number: fn_owned(),
+        }),
+        Recheck::NoSubmittedTip => Err(AdminError::NoSubmittedTip(fn_owned())),
+        Recheck::Unavailable { reason } => Err(AdminError::TipRecheckUnavailable {
+            fiscal_number: fn_owned(),
+            reason,
+        }),
+    }
 }
 
 /// B1 (part 2, §4.1) — the operator RESOLUTION surface for a `PENDING_APPLY` reservation.
@@ -2403,6 +2552,113 @@ pub async fn run_request_offline_codes(
         new_seed_hex: summary.new_seed_hex,
         request_xml: summary.request_xml,
     })
+}
+
+/// The tax-service address the SERVICE uses for `fiscal_number` — the supervisor's decision
+/// at start (`supervisor::run`: `require_dps_endpoint`, then `environment_guard::route` over
+/// every register and its mode), for one register. No I/O.
+///
+/// - supervisor disabled, or enabled without an endpoint → refused (`Infrastructure`): the
+///   service would not reach the tax service either;
+/// - `fiscal_number` not among `registers` → `FiscalNumberNotInConfig`;
+/// - a register and its address of different kinds → refused, as the service refuses to start;
+/// - a test register with a separate test address (configured, or the demo server when the
+///   main address is a production one) → that address; every other register → the main one.
+pub fn service_endpoint_for(
+    supervisor: &crate::config::SupervisorCfg,
+    registers: &[(String, crate::db::models::enums::FiscalMode)],
+    fiscal_number: &str,
+) -> Result<String, AdminError> {
+    let infra =
+        |what: &str, e: &dyn std::fmt::Display| AdminError::Infrastructure(format!("{what}: {e}"));
+    let endpoint = supervisor
+        .require_dps_endpoint()
+        .map_err(|e| infra("supervisor DPS endpoint", &e))?
+        .ok_or_else(|| {
+            AdminError::Infrastructure(
+                "no supervisor DPS endpoint configured (supervisor.enabled = false) — the \
+                 service would not reach the tax service either"
+                    .to_string(),
+            )
+        })?;
+    if !registers.iter().any(|(f, _)| f == fiscal_number) {
+        return Err(AdminError::FiscalNumberNotInConfig(
+            fiscal_number.to_string(),
+        ));
+    }
+    let routing = crate::runtime::environment_guard::route(
+        registers.iter().cloned(),
+        &endpoint,
+        supervisor.dps_test_endpoint().as_deref(),
+    )
+    .map_err(|e| infra("routing", &e))?;
+    Ok(match routing.test_route {
+        Some((test_endpoint, test_registers))
+            if test_registers.iter().any(|f| f == fiscal_number) =>
+        {
+            test_endpoint
+        }
+        _ => endpoint,
+    })
+}
+
+/// CLI entry-point for `prro admin recheck-tip` — [`recheck_tip`] with the register's key
+/// and tax-service channel assembled the way the SERVICE assembles them:
+///
+/// - `App::boot` (singleton lock — the service must be stopped — and migrations);
+/// - the address the routing gives this register (`environment_guard::route` over the
+///   configured `supervisor` endpoint and test endpoint — a test register talks to its test
+///   address), opened by the supervisor's own `open_dps_channel`;
+/// - the register's PRIMARY operator key from the operators table through the production
+///   loader (`BindingsRegistry::build_from_db` + `JksOperatorKeyLoader`); no loaded key →
+///   refused. No environment variables, no host flag.
+pub async fn run_recheck_tip(
+    config_path: &Path,
+    fiscal_number: &str,
+) -> Result<RecheckTipOutcome, AdminError> {
+    use crate::runtime::bindings::BindingsRegistry;
+    use crate::runtime::key_loader::{build_fn_sign, JksOperatorKeyLoader};
+
+    let infra =
+        |what: &str, e: &dyn std::fmt::Display| AdminError::Infrastructure(format!("{what}: {e}"));
+    let cfg_text = std::fs::read_to_string(config_path).map_err(|e| infra("read config", &e))?;
+    let cfg =
+        crate::config::AppConfig::from_toml(&cfg_text).map_err(|e| infra("parse config", &e))?;
+    let app = crate::App::boot(cfg)
+        .await
+        .map_err(|e| infra("App::boot failed", &e))?;
+
+    // The register's address, decided exactly as the supervisor decides it.
+    let supervisor_cfg = app.config().supervisor.clone();
+    let registers: Vec<(String, crate::db::models::enums::FiscalMode)> =
+        crate::db::repositories::fiscal_number_config::list_all(app.db())
+            .await
+            .map_err(|e| infra("list registers", &e))?
+            .into_iter()
+            .map(|r| (r.fiscal_number, r.fiscal_mode))
+            .collect();
+    let register_endpoint = service_endpoint_for(&supervisor_cfg, &registers, fiscal_number)?;
+    let (timeout_secs, _) = supervisor_cfg.dps.clamped_request_timeout_seconds();
+    let channel = crate::runtime::supervisor::open_dps_channel(
+        &app,
+        &register_endpoint,
+        std::time::Duration::from_secs(timeout_secs),
+    )
+    .await
+    .map_err(|e| infra("open the tax-service channel", &e))?;
+
+    // The register's key, loaded exactly as the service loads it.
+    let registry =
+        BindingsRegistry::build_from_db(app.db_secure(), app.db(), channel, &JksOperatorKeyLoader)
+            .await
+            .map_err(|e| infra("load operator keys", &e))?;
+    let binding = registry
+        .get(fiscal_number)
+        .ok_or_else(|| AdminError::NoOperatorKey(fiscal_number.to_string()))?;
+    let fn_sign = build_fn_sign(&binding.sign_ctx.session, fiscal_number)
+        .map_err(|e| AdminError::Infrastructure(format!("fn_sign build failed: {e:?}")))?;
+
+    recheck_tip(app.db(), fiscal_number, binding.dps.as_ref(), &fn_sign).await
 }
 
 #[cfg(test)]

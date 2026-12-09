@@ -102,7 +102,32 @@ double-fiscalisation. **Do not** force it online or hand-edit the ledger.
 
 - Capture the audit row (it records both the local last-ACK `server_fiscal_no`
   and the DPS-reported one).
-- Escalate to support with that audit row. Resolution requires reconciling the
+- **First: restart the service.** A block can be a false one: e.g. a node started
+  after a request for offline codes, before its next document, by a gateway
+  version that did not yet recognise that request as our own tip. On every start
+  the service re-checks a register the tip guard blocked on a tip **MISMATCH**,
+  before anything else for that register: it asks the DPS for the latest check
+  once, and when it is our tip — by number, or by content (our chain tip, e.g. the
+  code request) — the block is lifted by itself (`TIP_GUARD_BLOCK_LIFTED_AT_BOOT`)
+  and the register goes `ONLINE` (or `GOING_ONLINE` when an offline session is
+  still to be drained). Still not our tip → it stays `BLOCKED`
+  (`TIP_GUARD_BLOCK_KEPT_AT_BOOT`). DPS unreachable → it stays `BLOCKED` and is
+  re-checked at the next start; the start itself goes on.
+- **The same check without a start — `prro admin recheck-tip`.** With the service
+  **stopped**:
+
+  ```bash
+  prro admin recheck-tip --config <path> --fn <FN>
+  ```
+
+  Same rules, same key and DPS address as the service (`ADMIN_TIP_BLOCK_LIFTED`,
+  `ADMIN_RECHECK_TIP OK …`; a foreign latest check → `ADMIN_TIP_BLOCK_KEPT`,
+  `ADMIN_RECHECK_TIP KEPT …`, exit 65). Any other block cause, a `NOT_FOUND` /
+  `MALFORMED_TAIL` block, a pending delivery resolution or an unreachable DPS is
+  refused and changes nothing.
+- A **real divergence stays blocked** either way — neither the restart nor
+  `recheck-tip` can or must lift it.
+  Escalate to support with the audit row. Resolution requires reconciling the
   gap with the DPS-side record (out of scope for field restore); only after that
   reconciliation may the FN be returned to service per the support procedure.
 

@@ -674,6 +674,32 @@ impl App {
         // foreign identity — see `runtime::ReconciliationRuntime`
         // doc-comment.
         let per_fn_view = deps.and_then(|r| r.resolve(&fn_cfg.fiscal_number));
+        // A register the boot tip guard BLOCKED on a tip MISMATCH is asked about once more at
+        // every start, BEFORE its boot reconciliation (operator decision 2026-12-09: the block
+        // must lift by itself on a restart when the tax service confirms our tip). Lifted →
+        // the normal boot work below follows (the guard after it reports `TIP_GUARD_OK`);
+        // kept → it stays BLOCKED and boot preserves it. Every other register (not blocked,
+        // blocked for another reason, …) gets no wire call and no audit row; an unreachable
+        // tax service leaves the block and does not fail the start (offline-first). Runtime
+        // path only, and off with the guard's kill-switch (`tip_guard_enabled = false`).
+        if tip_guard_enabled {
+            if let Some(view) = per_fn_view.as_ref() {
+                crate::services::reconciliation::tip_block::recheck_at_boot(
+                    recon_guard,
+                    pool,
+                    &fn_cfg.fiscal_number,
+                    view,
+                )
+                .await
+                .map_err(|e| match e.downcast::<sqlx::Error>() {
+                    Ok(sqlx_err) => BootError::Database(sqlx_err),
+                    Err(other) => BootError::ReconciliationFailed {
+                        fiscal_number: fn_cfg.fiscal_number.clone(),
+                        source: other,
+                    },
+                })?;
+            }
+        }
         // MED-B fix (cycle-2): route per-FN failures through
         // ReconciliationFailed which preserves `fiscal_number`
         // attribution + `source` anyhow::Error chain.  Only raw

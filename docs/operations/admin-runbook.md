@@ -11,6 +11,7 @@
 | Situation | Operator action |
 |---|---|
 | FN entered STOP_MODE (Tier 2 auto-escalation) | `prro admin reset-stop-mode` після root-cause resolution |
+| FN `BLOCKED` by the boot tip guard (`TIP_GUARD_STALE_LEDGER`, divergence `MISMATCH`) and the DPS's latest check may be our own tip (e.g. after a request for offline codes) | first restart the service — it re-checks the tip by itself and lifts the block when the DPS confirms our tip (`TIP_GUARD_BLOCK_LIFTED_AT_BOOT`); the same check without a start, service stopped: `prro admin recheck-tip --config <path> --fn <FN>`; a real divergence stays `BLOCKED` either way (see `BACKUP_RESTORE_RUNBOOK.md` §3) |
 | FN seeing repeated Tier 1 warnings (>= 10 holds) | Investigate DPS / cert / network; intervene preventively if pattern persists |
 | `TRANSPORT_TRACE_ORPHAN_CLOSED` audit spike | Investigate host stability (OOM / SIGKILL / power events) |
 | Pre-pilot deployment | Run `prro doctor --config <path>` preflight checks |

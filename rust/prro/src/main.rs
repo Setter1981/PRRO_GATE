@@ -133,6 +133,19 @@ enum AdminCmd {
         reason: String,
     },
 
+    /// Ask the tax service again for a register the boot tip guard BLOCKED on a tip mismatch,
+    /// and lift the block if its latest check is our tip (by number, or by content — e.g. a
+    /// request for offline codes). The service must be stopped. Uses the register's own key
+    /// and tax-service address, as the service does. A real divergence stays BLOCKED
+    /// (`ADMIN_TIP_BLOCK_KEPT`, non-zero exit).
+    RecheckTip {
+        #[arg(long)]
+        config: PathBuf,
+        /// The blocked register's fiscal number.
+        #[arg(long = "fn")]
+        fiscal_number: String,
+    },
+
     /// B1 (part 2, §4.1) — resolve an `OUTCOME_OBSERVED + PENDING_APPLY` delivery reservation
     /// held under STOP_MODE.  The counterpart to the `reset-stop-mode` B1 guard: it completes
     /// the reservation with the operator's typed resolution (issuing / manual-terminating the
@@ -879,6 +892,44 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 }
                 Err(err) => {
                     eprintln!("prro admin reset-stop-mode: {err}");
+                    std::process::exit(err.exit_code());
+                }
+            },
+            AdminCmd::RecheckTip {
+                config,
+                fiscal_number,
+            } => match prro::admin::run_recheck_tip(&config, &fiscal_number).await {
+                Ok(prro::admin::RecheckTipOutcome::Lifted {
+                    fiscal_number,
+                    expected_server_fiscal_no,
+                    dps_last_chk_id,
+                    matched_by,
+                    mode_after,
+                }) => {
+                    println!(
+                        "ADMIN_RECHECK_TIP OK fiscal_number={fiscal_number} \
+                         expected_server_fiscal_no={expected_server_fiscal_no} \
+                         dps_last_chk_id={dps_last_chk_id} matched_by={matched_by} \
+                         mode_after={mode_after}"
+                    );
+                    Ok(())
+                }
+                Ok(prro::admin::RecheckTipOutcome::Kept {
+                    fiscal_number,
+                    expected_server_fiscal_no,
+                    dps_last_chk_id,
+                }) => {
+                    println!(
+                        "ADMIN_RECHECK_TIP KEPT fiscal_number={fiscal_number} \
+                         expected_server_fiscal_no={expected_server_fiscal_no} \
+                         dps_last_chk_id={dps_last_chk_id} — the tax service's latest check is \
+                         not our tip; the register stays BLOCKED"
+                    );
+                    // EX_DATAERR: the tax service's tip does not match the ledger.
+                    std::process::exit(65);
+                }
+                Err(err) => {
+                    eprintln!("prro admin recheck-tip: {err}");
                     std::process::exit(err.exit_code());
                 }
             },

@@ -141,7 +141,7 @@ pub async fn run_tick_for_fn(
     // says so rather than silently folding it into another verdict.
     let verdict = match last_chk_probe::probe(view.dps, view.fn_sign, "").await {
         ProbeOutcome::NotFound => HeldVerdict::PeerHasNoChecks,
-        ProbeOutcome::Mismatch { actual_id } => HeldVerdict::PeerHoldsOther { actual_id },
+        ProbeOutcome::Mismatch { actual_id, .. } => HeldVerdict::PeerHoldsOther { actual_id },
         ProbeOutcome::Match { ack } => HeldVerdict::PeerHoldsOther { actual_id: ack.id },
         ProbeOutcome::TransportRetry { reason } | ProbeOutcome::DecodeEscalate { reason } => {
             HeldVerdict::Indeterminate { reason }
