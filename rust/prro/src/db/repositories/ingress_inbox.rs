@@ -467,3 +467,21 @@ pub async fn mark_done_tx(tx: &mut WriteTxConn<'_>, request_id: &[u8; 16]) -> sq
     .await?;
     Ok(res.rows_affected() == 1)
 }
+
+/// Whether the inbox row of `request_id` exists AND rests in `DONE`.
+///
+/// Read-only, tx-bound (the same envelope as the finalize CAS that asks).
+/// Used ONLY by `stage_finalize::run` after a `false` from [`mark_done_tx`],
+/// to tell the one legitimate non-`PROCESSING` source state of an
+/// offline-origin document (the inbox reaper already converged its row to
+/// `DONE` while the doc rested `OFFLINE_LOCAL_ACK`) from a truly missing row.
+pub async fn is_done_tx(tx: &mut WriteTxConn<'_>, request_id: &[u8; 16]) -> sqlx::Result<bool> {
+    let req_slice: &[u8] = request_id;
+    let done: Option<i64> = sqlx::query_scalar(
+        "SELECT 1 FROM ingress_inbox WHERE request_id = ? AND status = 'DONE' LIMIT 1",
+    )
+    .bind(req_slice)
+    .fetch_optional(&mut **tx)
+    .await?;
+    Ok(done.is_some())
+}

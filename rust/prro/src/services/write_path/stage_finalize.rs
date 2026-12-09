@@ -304,10 +304,25 @@ pub async fn run(
 
             // 5. Inbox DONE.  request_id is sourced from the doc row
             //    (W8 review F1 close).
+            //
+            //    An OFFLINE-origin doc (`offline_fiscal_no` set) may find its
+            //    row ALREADY `DONE`: the inbox reaper (boot sweep, and the
+            //    runtime tick after 15 min) converges `PROCESSING` + an
+            //    accepted doc — `OFFLINE_LOCAL_ACK` included, the client-
+            //    terminal state the replay matrix also answers as completed —
+            //    to `DONE` while the doc still waits for the drain.  That row
+            //    is already in this step's target state: proceed.  Any other
+            //    `false` (no row at all, or a row in another status, or an
+            //    online doc whose row is not `PROCESSING`) stays the loud
+            //    `InboxDoneMissing` breach.
             if !ingress_inbox::mark_done_tx(tx, &inputs.request_id).await? {
-                return Err(anyhow::Error::new(StageFinalizeError::InboxDoneMissing {
-                    request_id: inputs.request_id,
-                }));
+                let reaped_offline_row = inputs.offline_fiscal_no.is_some()
+                    && ingress_inbox::is_done_tx(tx, &inputs.request_id).await?;
+                if !reaped_offline_row {
+                    return Err(anyhow::Error::new(StageFinalizeError::InboxDoneMissing {
+                        request_id: inputs.request_id,
+                    }));
+                }
             }
 
             // 6. Outbox INSERT.  PK on document_id is defence-in-depth
