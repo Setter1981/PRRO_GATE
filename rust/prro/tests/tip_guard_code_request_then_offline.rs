@@ -431,7 +431,16 @@ async fn request_codes(app: &App, di: u32) -> Vec<u8> {
         .push_back(Ok(OfflineCodesResponse {
             codes: (0..CODES).map(|j| format!("code-{di}-{j}")).collect(),
         }));
-    OfflineCodeReplenishService::replenish_signed_by(app, &stub, &signing_ctx(), FN, TN, di, CODES)
+    OfflineCodeReplenishService::replenish_signed_by(
+        app,
+        &stub,
+        &signing_ctx(),
+        FN,
+        TN,
+        di,
+        CODES,
+        prro::services::offline_sync::offline_code_replenish::RequestedBy::Operator,
+    )
         .await
         .expect("the code request is granted");
     let request = stub.received_code_request.lock().unwrap().clone();

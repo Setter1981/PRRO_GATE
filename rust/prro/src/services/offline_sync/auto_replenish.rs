@@ -39,7 +39,7 @@ use crate::db::repositories::{
 };
 use crate::services::offline_sync::auto_entry::DpsReachability;
 use crate::services::offline_sync::offline_code_replenish::{
-    OfflineCodeReplenishService, ReplenishError,
+    OfflineCodeReplenishService, ReplenishError, RequestedBy,
 };
 use crate::services::write_path::stage_sign::SigningContext;
 use crate::transports::dps::channel::DpsChannel;
@@ -469,6 +469,7 @@ pub async fn tick_for_register(
         &register.tax_number,
         DOCUMENT_INDEX,
         size,
+        RequestedBy::Service,
     )
     .await;
 
