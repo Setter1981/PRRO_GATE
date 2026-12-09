@@ -561,9 +561,18 @@ async fn after_a_real_code_request_the_next_start_leaves_the_register_trading() 
         codes: vec!["code-1".into(), "code-2".into(), "code-3".into()],
     }));
     let ctx = signing_ctx();
-    let summary = OfflineCodeReplenishService::replenish_signed_by(&app, &stub, &ctx, FN, TN, 1, 3)
-        .await
-        .expect("the code request is accepted");
+    let summary = OfflineCodeReplenishService::replenish_signed_by(
+        &app,
+        &stub,
+        &ctx,
+        FN,
+        TN,
+        1,
+        3,
+        prro::services::offline_sync::offline_code_replenish::RequestedBy::Operator,
+    )
+    .await
+    .expect("the code request is accepted");
     let witnesses: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM chain_seed_transitions WHERE fiscal_number = ?")
             .bind(FN)
