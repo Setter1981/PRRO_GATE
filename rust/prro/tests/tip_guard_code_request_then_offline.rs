@@ -780,4 +780,138 @@ async fn a_partly_drained_backlog_matches_by_number() {
             matched_by: boot_phase::TipMatchedBy::ServerFiscalNo,
         }
     );
+    // And the delivered tip is the submitted opening document — where the rest chains from.
+    let begin_hash: Vec<u8> = sqlx::query_scalar(
+        "SELECT unsigned_xml_sha256 FROM fiscal_documents WHERE server_fiscal_no = 'SFN-BEGIN'",
+    )
+    .fetch_one(app.db())
+    .await
+    .unwrap();
+    assert_eq!(delivered(app.db()).await, Some(begin_hash.clone()));
+    assert_ne!(active(app.db()).await, Some(begin_hash));
+}
+
+// ─── The projection itself ───
+
+async fn delivered(pool: &SqlitePool) -> Option<Vec<u8>> {
+    fiscal_documents::delivered_chain_tip_unsigned_xml_sha256(pool, FN)
+        .await
+        .unwrap()
+}
+
+async fn active(pool: &SqlitePool) -> Option<Vec<u8>> {
+    fiscal_documents::active_chain_tip_unsigned_xml_sha256(pool, FN)
+        .await
+        .unwrap()
+}
+
+/// `sha256(eContent)` of a check as the register signed it.
+fn content_hash(cms: &[u8]) -> Vec<u8> {
+    let content = prro_crypto::cms::signed_data::extract_econtent(cms).expect("attached CMS");
+    Sha256::digest(&content).to_vec()
+}
+
+#[tokio::test]
+async fn with_no_offline_tail_the_delivered_tip_is_the_active_tip() {
+    let (_dir, app) = boot_app().await;
+    seed_online_register(app.db()).await;
+
+    // One online document.
+    sell_online(&app, 1, "SFN-1").await;
+    let doc_hash: Vec<u8> =
+        sqlx::query_scalar("SELECT unsigned_xml_sha256 FROM fiscal_documents WHERE lnd = 1")
+            .fetch_one(app.db())
+            .await
+            .unwrap();
+    assert_eq!(delivered(app.db()).await, Some(doc_hash.clone()));
+    assert_eq!(active(app.db()).await, Some(doc_hash));
+
+    // A code request after it.
+    let first = request_codes(&app, 1).await;
+    assert_eq!(delivered(app.db()).await, Some(content_hash(&first)));
+    assert_eq!(active(app.db()).await, Some(content_hash(&first)));
+
+    // Two code requests in a row.
+    let second = request_codes(&app, 2).await;
+    assert_ne!(content_hash(&first), content_hash(&second));
+    assert_eq!(delivered(app.db()).await, Some(content_hash(&second)));
+    assert_eq!(active(app.db()).await, Some(content_hash(&second)));
+}
+
+#[tokio::test]
+async fn two_code_requests_then_offline_sales_the_second_request_is_the_delivered_tip() {
+    let (_dir, app) = boot_app().await;
+    seed_online_register(app.db()).await;
+    sell_online(&app, 1, "SFN-1").await;
+    let first = request_codes(&app, 1).await;
+    let second = request_codes(&app, 2).await;
+    go_offline(&app).await;
+    sell_offline(&app, 100).await;
+    sell_offline(&app, 101).await;
+
+    assert_eq!(delivered(app.db()).await, Some(content_hash(&second)));
+    assert_ne!(active(app.db()).await, Some(content_hash(&second)));
+
+    // The guard: the second request is our delivered tip; the first is not.
+    let ok = run_guard(&app, code_request_check(&second)).await;
+    assert_eq!(ok, boot_phase::TipGuardOutcome::TipConsistent);
+    let blocked = run_guard(&app, code_request_check(&first)).await;
+    assert_eq!(
+        blocked,
+        boot_phase::TipGuardOutcome::Blocked {
+            expected: "SFN-1".into(),
+            observed: CODE_REQUEST_ID.into(),
+        }
+    );
+}
+
+/// Code request → offline sales → the first offline document is not accepted
+/// (`NotAcceptedOffline`): the held document is rewound away (`chain_superseded_at`), its
+/// successors cancelled, the seed back to the request — written by hand as that completion
+/// leaves it. Then a NEW code request: it is the delivered tip, not the rewound-away tail.
+#[tokio::test]
+async fn after_a_rewind_and_a_new_code_request_the_new_request_is_the_delivered_tip() {
+    let (_dir, app, first) = code_request_then_offline_sales(1).await;
+    let pool = app.db();
+    let held_lnd: i64 = sqlx::query_scalar(
+        "SELECT MIN(lnd) FROM fiscal_documents WHERE offline_fiscal_no IS NOT NULL",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE fiscal_documents SET state = 'REQUIRES_MANUAL_RECONCILIATION', \
+            chain_superseded_at = '2026-12-09T13:00:00Z' WHERE fiscal_number = ? AND lnd = ?",
+    )
+    .bind(FN)
+    .bind(held_lnd)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE fiscal_documents SET state = 'CANCELLED' WHERE fiscal_number = ? AND lnd > ?",
+    )
+    .bind(FN)
+    .bind(held_lnd)
+    .execute(pool)
+    .await
+    .unwrap();
+    let rewound: [u8; 32] = content_hash(&first).try_into().unwrap();
+    prro::db::repositories::node_state::seed_prevhash(pool, FN, &rewound)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE node_state SET mode = 'ONLINE' WHERE fiscal_number = ?")
+        .bind(FN)
+        .execute(pool)
+        .await
+        .unwrap();
+    assert_eq!(delivered(pool).await, Some(content_hash(&first)));
+    assert_eq!(active(pool).await, Some(content_hash(&first)));
+
+    let second = request_codes(&app, 2).await;
+
+    assert_eq!(delivered(pool).await, Some(content_hash(&second)));
+    assert_eq!(active(pool).await, Some(content_hash(&second)));
+    let outcome = run_guard(&app, code_request_check(&second)).await;
+    assert_eq!(outcome, boot_phase::TipGuardOutcome::TipConsistent);
 }

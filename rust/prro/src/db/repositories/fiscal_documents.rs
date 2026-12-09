@@ -1647,6 +1647,70 @@ where
     }
 }
 
+/// **Delivered MAC-chain tip** — the point up to which the register's ACTIVE chain has been
+/// delivered to the tax service: what the tax service's latest check (`lastChk`) must be when the
+/// ledger and the tax service agree.  Read by the boot tip guard and the tip recheck
+/// (`boot_phase::tip_consistency`) and by nothing else — the seed consumers (NC-03 boot,
+/// MacReseed guard-B, `invariant_scan`) reason about OUR seed and keep
+/// [`active_chain_tip_unsigned_xml_sha256`].
+///
+/// - The **undelivered tail** is every document of the active chain that has NO submitted
+///   document at or after it.  "Submitted" is exactly the cohort of
+///   [`last_submitted_server_fiscal_no`] (`state IN {SENT, KVT1, KVT2, ACK}` with a non-empty
+///   `server_fiscal_no`); "in the active chain" is exactly what [`active_chain_tip_unsigned_xml_sha256`]
+///   walks: `unsigned_xml_sha256` present, not a dead cohort doc (`CANCELLED` / `ABORTED`), not
+///   rewound away (`chain_superseded_at`), and [`is_issued`] (it moved the seed).
+/// - Tail present → the immutable `previous_hash` of its OLDEST document: the element the tail
+///   chains from, i.e. the last thing the tax service took (a document of ours, or a T=112 code
+///   request — a non-document seed).  The backlog drain delivers the tail oldest first, so the
+///   tax service holds everything below it and nothing of it.
+/// - No tail → the active chain tip ([`active_chain_tip_unsigned_xml_sha256`], unchanged).
+///
+/// Only documents ABOVE the newest submitted one form the tail: an unsubmitted chain document
+/// that a submitted one has since followed (an online `REQUIRES_MANUAL_RECONCILIATION` that kept
+/// its `server_fiscal_no`) is history the tax service has moved past, not where delivery stopped.
+///
+/// Pool-bound reads, no transaction (two reads when there is no tail).
+pub async fn delivered_chain_tip_unsigned_xml_sha256(
+    pool: &SqlitePool,
+    fiscal_number: &str,
+) -> sqlx::Result<Option<Vec<u8>>> {
+    #[derive(sqlx::FromRow)]
+    struct TailRow {
+        state: String,
+        previous_hash: Option<Vec<u8>>,
+        offline_fiscal_no: Option<i64>,
+        server_fiscal_no: Option<String>,
+        chain_superseded_at: Option<String>,
+    }
+    // ordering-justified: `ux_fd_fn_lnd(fiscal_number, lnd)` is UNIQUE and this query is scoped to
+    // one `fiscal_number`, so `lnd` breaks every tie — a total order (chain order).
+    let tail: Vec<TailRow> = sqlx::query_as(
+        "SELECT d.state, d.previous_hash, d.offline_fiscal_no, d.server_fiscal_no, \
+                d.chain_superseded_at \
+           FROM fiscal_documents d \
+          WHERE d.fiscal_number = ?1 AND d.unsigned_xml_sha256 IS NOT NULL \
+            AND NOT EXISTS ( \
+                SELECT 1 FROM fiscal_documents s \
+                 WHERE s.fiscal_number = ?1 AND s.lnd >= d.lnd \
+                   AND s.state IN ('SENT', 'KVT1', 'KVT2', 'ACK') \
+                   AND s.server_fiscal_no IS NOT NULL AND length(s.server_fiscal_no) > 0) \
+          ORDER BY d.lnd ASC",
+    )
+    .bind(fiscal_number)
+    .fetch_all(pool)
+    .await?;
+    let oldest_undelivered = tail.into_iter().find(|r| {
+        !matches!(r.state.as_str(), "CANCELLED" | "ABORTED")
+            && r.chain_superseded_at.is_none()
+            && is_issued(&r.state, r.offline_fiscal_no, r.server_fiscal_no.as_deref())
+    });
+    match oldest_undelivered {
+        Some(r) => Ok(r.previous_hash),
+        None => active_chain_tip_unsigned_xml_sha256(pool, fiscal_number).await,
+    }
+}
+
 /// M3b W9b §3.1 + spec amendment 2026-05-21 (HIGH-C4-1 / HIGH-C4-8
 /// resolution; HIGH-C5-1 session scoping; MED-C5-4 KVT2 deferral
 /// reversed by **M3b W12 Commit 3**) — strict `lnd ASC` walker for
