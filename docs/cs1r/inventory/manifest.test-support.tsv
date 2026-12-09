@@ -1736,6 +1736,12 @@ test-support	prro	prro::invariant_fuzzer	teeth_shift_state_oracle_catches_drift	
 test-support	prro	prro::invariant_fuzzer	teeth_x2_multiple_active_sessions_flagged	false
 test-support	prro	prro::invariant_fuzzer	teeth_x2_single_active_session_not_flagged	false
 test-support	prro	prro::invariant_fuzzer	teeth_x_report_side_effect_free_and_snapshots_model	false
+test-support	prro	prro::invariant_fuzzer	tip_guard::pins::harness_ambiguous_code_request_blocks_and_a_granted_one_lifts_it	false
+test-support	prro	prro::invariant_fuzzer	tip_guard::pins::harness_code_request_then_restart_keeps_trading	false
+test-support	prro	prro::invariant_fuzzer	tip_guard::stub::a_document_the_peer_took_unseen_keeps_the_document_id	false
+test-support	prro	prro::invariant_fuzzer	tip_guard::stub::latest_check_follows_documents_and_processed_code_requests	false
+test-support	prro	prro::invariant_fuzzer	tip_guard::stub::the_attached_signer_hands_the_content_back	false
+test-support	prro	prro::invariant_fuzzer	tip_guard::stub::without_the_switch_last_chk_stays_scripted	false
 test-support	prro	prro::invariant_fuzzer	w6_crash_on_fn_a_leaves_fn_b_progressing_and_recovery_scoped	false
 test-support	prro	prro::invariant_fuzzer	w6_fault_adoption_reads_only_its_own_fn	false
 test-support	prro	prro::invariant_fuzzer	w6_fleet_soak_two_hundred_fns_on_one_database	false
