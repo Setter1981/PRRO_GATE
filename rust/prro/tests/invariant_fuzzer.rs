@@ -5556,8 +5556,9 @@ async fn settle_phase(ctx: &mut interp::FuzzCtx, pending_crash: bool) -> SettleO
                 }
             }
         }
-        // Reboot resolves a committed crash transient (SENDING → ERROR_RETRYABLE,
-        // SENT → probe) at a settled mode; at GoingOnline it DEFERS (no wire call).
+        // Reboot resolves a committed crash transient (a crash inside the wire call →
+        // held SENDING + STOP_MODE for the operator, by the boot reservation pass;
+        // SENT → probe) at a settled mode; at GoingOnline the per-register boot DEFERS.
         // A settle reboot is a start like any other: oracle 4a judges its tip guard too.
         let tip_blocks_before = tip_guard::stale_ledger_blocks(&ctx.pool, ctx.fn_id()).await;
         let _ = interp::run_op(ctx, &Op::Reboot).await;
