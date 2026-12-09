@@ -148,8 +148,9 @@ pub enum FetchCertificateError {
 
 /// Fetch the certificate of a key-only container from the CA and keep a copy in `save_to`.
 ///
-/// The CA is asked by the key's identifier (`subject_key_id_candidates`: one of the two is
-/// the key's). What comes back is attached only if it is this key's and a signing
+/// The CA is asked by the key's identifier (`subject_key_id_candidates`: both signs of the
+/// public key, each hashed with GOST 34.311 and with Kupyna-256 — a DSTU 7564 CA indexes by
+/// the Kupyna one). What comes back is attached only if it is this key's and a signing
 /// certificate; then it is written to `save_to` (temporary file + rename, so a half-written
 /// certificate is never left under the final name). Network I/O — operator commands only.
 pub async fn fetch_certificate(

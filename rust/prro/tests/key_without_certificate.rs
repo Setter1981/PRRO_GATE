@@ -369,11 +369,13 @@ async fn both_identifier_candidates_are_tried_before_giving_up() {
 async fn a_certificate_the_ca_returns_for_another_key_is_refused_and_not_saved() {
     let dir = Dir::new();
     let mut key = key_only();
-    let [first, second] = key.subject_key_id_candidates().unwrap();
+    let [first, second, third, fourth] = key.subject_key_id_candidates().unwrap();
     // A CA that answers this key's identifiers with somebody else's certificate.
     let ca = Ca::knowing(&[
         (&first, SOMEBODY_ELSES_SIGNING_CERT),
         (&second, SOMEBODY_ELSES_SIGNING_CERT),
+        (&third, SOMEBODY_ELSES_SIGNING_CERT),
+        (&fourth, SOMEBODY_ELSES_SIGNING_CERT),
     ]);
 
     let err = fetch_certificate(&ca, &urls(), TIMEOUT, &mut key, &dir.cer())
