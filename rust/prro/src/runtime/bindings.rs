@@ -224,6 +224,16 @@ impl BindingsRegistry {
         self
     }
 
+    /// This registry with only the registers of `registers`. What the service starts with:
+    /// the registers of its start set. One added to the tables after that set was read is
+    /// not bound here — the watch loop binds it when it brings the register up
+    /// (`runtime::registry_reload`), never around its boot work.
+    pub fn only(mut self, registers: &std::collections::HashSet<String>) -> Self {
+        self.inner
+            .retain(|fiscal_number, _| registers.contains(fiscal_number));
+        self
+    }
+
     pub fn len(&self) -> usize {
         self.inner.len()
     }

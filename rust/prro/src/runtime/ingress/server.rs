@@ -167,7 +167,8 @@ fn not_provisioned(fiscal_number: &str) -> Response {
         FN_NOT_PROVISIONED,
         format!(
             "fiscal number {fiscal_number} is not registered on this gateway — run \
-             `prro admin add-fn` and `prro admin add-operator`, then restart the service"
+             `prro admin add-fn` and `prro admin add-operator`: the running service then \
+             picks it up by itself; if it does not, restart the service"
         ),
     )
 }
