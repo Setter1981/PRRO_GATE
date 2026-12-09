@@ -373,6 +373,7 @@ live-dps	prro	prro	admin_ui::glossary::tests::every_mode_and_shift_state_has_a_w
 live-dps	prro	prro	admin_ui::html::tests::esc_neutralises_markup_and_attribute_breakouts	false
 live-dps	prro	prro	admin_ui::html::tests::money_groups_thousands	false
 live-dps	prro	prro	admin_ui::html::tests::plural_forms	false
+live-dps	prro	prro	admin_ui::ledger::tests::unhex16_round_trip_and_refusals	false
 live-dps	prro	prro	admin_ui::pages::tests::key_badge_thresholds	false
 live-dps	prro	prro	admin_ui::pages::tests::month_tone_thresholds	false
 live-dps	prro	prro	admin_ui::pages::tests::payload_summary_drops_secrets_and_paths	false
@@ -840,6 +841,10 @@ live-dps	prro	prro::admin_set_operator_key_path	when_the_old_file_is_still_there
 live-dps	prro	prro::admin_ui_binary	a_non_loopback_admin_address_refuses_the_start	false
 live-dps	prro	prro::admin_ui_binary	disabled_nothing_listens_on_the_admin_port	false
 live-dps	prro	prro::admin_ui_binary	enabled_on_loopback_the_page_answers_and_stops_with_the_service	false
+live-dps	prro	prro::admin_ui_ledger	shifts_list_shift_and_receipt_pages_reuse_the_z_aggregation	false
+live-dps	prro	prro::admin_ui_ledger	the_list_shows_codes_and_the_receipts_cancelled_with_the_rejected_one	false
+live-dps	prro	prro::admin_ui_ledger	the_overview_reports_the_last_backup_of_each_database	false
+live-dps	prro	prro::admin_ui_ledger	the_period_page_shows_exactly_what_period_report_computes	false
 live-dps	prro	prro::admin_ui_pages	documents_the_tax_service_did_not_accept_are_listed_for_reissue	false
 live-dps	prro	prro::admin_ui_pages	every_attention_code_has_a_sentence	false
 live-dps	prro	prro::admin_ui_pages	hostile_strings_are_escaped_everywhere	false
