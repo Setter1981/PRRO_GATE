@@ -816,3 +816,218 @@ fn every_writer_of_blocked_has_its_cause_listed() {
         ]
     );
 }
+
+// ─── Whose block is it: the cause is THIS register's newest block event ───
+
+const OTHER_FN: &str = "4000000002";
+
+/// An audit row written by hand — used ONLY for rows of ANOTHER register (and, in one test
+/// below, a row of a type no writer pairs with that payload).
+async fn hand_audit(
+    pool: &SqlitePool,
+    entity_type: &str,
+    entity_id: &str,
+    event: &str,
+    payload: &str,
+) {
+    sqlx::query(
+        "INSERT INTO audit_log (entity_type, entity_id, event_type, severity, event_payload_json) \
+         VALUES (?, ?, ?, 'CRITICAL', ?)",
+    )
+    .bind(entity_type)
+    .bind(entity_id)
+    .bind(event)
+    .bind(payload)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn another_registers_newer_block_does_not_count_for_this_one() {
+    let (_dir, app) = blocked_by_tip_mismatch(false).await;
+    // Another register's blocks, newer than ours (hand-written: other register only).
+    hand_audit(
+        app.db(),
+        "node_state",
+        OTHER_FN,
+        "TIP_GUARD_STALE_LEDGER",
+        r#"{"divergence":"NOT_FOUND"}"#,
+    )
+    .await;
+    hand_audit(
+        app.db(),
+        "node_state",
+        OTHER_FN,
+        "BOOT_LEDGER_WITHOUT_NODE_STATE_BLOCKED",
+        "{}",
+    )
+    .await;
+    let stub = TaxServiceStub::new();
+    stub.push_last(Ok(ack("SFN-1", vec![])));
+
+    let outcome = recheck(&app, &stub).await.expect("recheck-tip runs");
+
+    assert_eq!(outcome, lifted("SERVER_FISCAL_NO", "ONLINE", "SFN-1"));
+    assert_eq!(node_mode(app.db()).await, "ONLINE");
+}
+
+#[tokio::test]
+async fn another_registers_newer_send_block_does_not_count_for_this_one() {
+    let (_dir, app) = blocked_by_tip_mismatch(false).await;
+    // The other register and one of ITS documents; its `-11` block row is written by hand
+    // the way `stage_send` writes it (entity = the document, formatted `{:?}`).
+    sqlx::query(
+        "INSERT INTO fiscal_number_config(fiscal_number, tax_number, fiscal_mode) \
+         VALUES (?, '87654321', 'test')",
+    )
+    .bind(OTHER_FN)
+    .execute(app.db())
+    .await
+    .unwrap();
+    let other_doc = [0x77u8; 16];
+    sqlx::query(
+        "INSERT INTO fiscal_documents(document_id, request_id, fiscal_number, lnd, doc_type, \
+            state, backend_profile_id, transport_profile_id, fs_mode, business_ts, payload_json, \
+            payload_sha256_canonical) \
+         VALUES (?, ?, ?, 1, 'SELL', 'SENDING', 'b1', 't1', 'ONLINE', \
+            '2026-07-17T12:34:56Z', '{}', ?)",
+    )
+    .bind(&other_doc[..])
+    .bind(&[0x78u8; 16][..])
+    .bind(OTHER_FN)
+    .bind(&[0u8; 32][..])
+    .execute(app.db())
+    .await
+    .unwrap();
+    hand_audit(
+        app.db(),
+        "fiscal_document",
+        &format!("{:?}", DocumentId::from_bytes(other_doc)),
+        "STAGE_SEND_NODE_BLOCKED",
+        "{}",
+    )
+    .await;
+    let stub = TaxServiceStub::new();
+    stub.push_last(Ok(ack("SFN-1", vec![])));
+
+    let outcome = recheck(&app, &stub).await.expect("recheck-tip runs");
+
+    assert_eq!(outcome, lifted("SERVER_FISCAL_NO", "ONLINE", "SFN-1"));
+}
+
+/// The event TYPE decides, not only its payload. The row below is written by hand: no
+/// writer pairs `BOOT_LEDGER_WITHOUT_NODE_STATE_BLOCKED` with a `divergence` — it stands in
+/// for any newer block of another kind whose payload happens to say MISMATCH.
+#[tokio::test]
+async fn a_newer_block_of_another_type_saying_mismatch_is_refused() {
+    let (_dir, app) = blocked_by_tip_mismatch(false).await;
+    hand_audit(
+        app.db(),
+        "node_state",
+        FN,
+        "BOOT_LEDGER_WITHOUT_NODE_STATE_BLOCKED",
+        r#"{"divergence":"MISMATCH"}"#,
+    )
+    .await;
+    let stub = TaxServiceStub::new();
+
+    let err = recheck(&app, &stub).await.unwrap_err();
+
+    match &err {
+        AdminError::BlockNotFromTipMismatch { cause, .. } => {
+            assert_eq!(cause, "BOOT_LEDGER_WITHOUT_NODE_STATE_BLOCKED")
+        }
+        other => panic!("expected BlockNotFromTipMismatch, got {other:?}"),
+    }
+    assert_eq!(stub.last_calls(), 0, "no tax-service call");
+    assert_eq!(node_mode(app.db()).await, "BLOCKED");
+}
+
+// ─── Which address the service uses for a register (no I/O) ───
+
+const MAIN_PROD: &str = "https://fs.example.test:8443";
+const LOCAL_TEST: &str = "http://127.0.0.1:7777";
+
+fn supervisor(
+    enabled: bool,
+    endpoint: Option<&str>,
+    test_endpoint: Option<&str>,
+) -> prro::config::SupervisorCfg {
+    let mut dps = String::new();
+    if let Some(e) = endpoint {
+        dps.push_str(&format!("endpoint = \"{e}\"\n"));
+    }
+    if let Some(t) = test_endpoint {
+        dps.push_str(&format!("test_endpoint = \"{t}\"\n"));
+    }
+    AppConfig::from_toml(&format!(
+        "app_name = \"prro\"\nversion = \"0.1.0\"\n\n[database]\ndb_path = \"x.db\"\n\
+         secure_db_path = \"x.db_secure\"\n\n[admin_ui]\nenabled = false\nlisten = \"127.0.0.1:8443\"\n\n\
+         [supervisor]\nenabled = {enabled}\n\n[supervisor.dps]\n{dps}"
+    ))
+    .unwrap()
+    .supervisor
+}
+
+fn registers() -> Vec<(String, FiscalMode)> {
+    vec![
+        ("PROD-1".to_string(), FiscalMode::Prod),
+        ("TEST-1".to_string(), FiscalMode::Test),
+    ]
+}
+
+#[test]
+fn a_production_register_talks_to_the_main_address() {
+    let cfg = supervisor(true, Some(MAIN_PROD), Some(LOCAL_TEST));
+    assert_eq!(
+        admin::service_endpoint_for(&cfg, &registers(), "PROD-1").unwrap(),
+        MAIN_PROD
+    );
+}
+
+#[test]
+fn a_test_register_talks_to_the_test_address() {
+    let cfg = supervisor(true, Some(MAIN_PROD), Some(LOCAL_TEST));
+    assert_eq!(
+        admin::service_endpoint_for(&cfg, &registers(), "TEST-1").unwrap(),
+        LOCAL_TEST
+    );
+    // No test address configured on a production gateway: the demo server.
+    let cfg = supervisor(true, Some(MAIN_PROD), None);
+    assert_eq!(
+        admin::service_endpoint_for(&cfg, &registers(), "TEST-1").unwrap(),
+        prro::runtime::environment_guard::demo_endpoint()
+    );
+}
+
+#[test]
+fn a_test_register_on_a_test_gateway_talks_to_the_main_address() {
+    let cfg = supervisor(true, Some(LOCAL_TEST), None);
+    let only_test = vec![("TEST-1".to_string(), FiscalMode::Test)];
+    assert_eq!(
+        admin::service_endpoint_for(&cfg, &only_test, "TEST-1").unwrap(),
+        LOCAL_TEST
+    );
+}
+
+#[test]
+fn no_address_without_an_enabled_supervisor_endpoint_or_a_known_register() {
+    for cfg in [
+        supervisor(false, Some(MAIN_PROD), Some(LOCAL_TEST)),
+        supervisor(true, None, Some(LOCAL_TEST)),
+    ] {
+        let err = admin::service_endpoint_for(&cfg, &registers(), "PROD-1").unwrap_err();
+        assert!(matches!(err, AdminError::Infrastructure(_)), "{err:?}");
+    }
+    let cfg = supervisor(true, Some(MAIN_PROD), Some(LOCAL_TEST));
+    let err = admin::service_endpoint_for(&cfg, &registers(), "UNKNOWN").unwrap_err();
+    assert!(
+        matches!(err, AdminError::FiscalNumberNotInConfig(_)),
+        "{err:?}"
+    );
+    // A production register on a test address: refused, as the service refuses to start.
+    let cfg = supervisor(true, Some(LOCAL_TEST), None);
+    let err = admin::service_endpoint_for(&cfg, &registers(), "TEST-1").unwrap_err();
+    assert!(matches!(err, AdminError::Infrastructure(_)), "{err:?}");
+}

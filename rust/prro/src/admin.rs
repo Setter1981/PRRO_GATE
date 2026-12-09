@@ -2525,6 +2525,54 @@ pub async fn run_request_offline_codes(
     })
 }
 
+/// The tax-service address the SERVICE uses for `fiscal_number` — the supervisor's decision
+/// at start (`supervisor::run`: `require_dps_endpoint`, then `environment_guard::route` over
+/// every register and its mode), for one register. No I/O.
+///
+/// - supervisor disabled, or enabled without an endpoint → refused (`Infrastructure`): the
+///   service would not reach the tax service either;
+/// - `fiscal_number` not among `registers` → `FiscalNumberNotInConfig`;
+/// - a register and its address of different kinds → refused, as the service refuses to start;
+/// - a test register with a separate test address (configured, or the demo server when the
+///   main address is a production one) → that address; every other register → the main one.
+pub fn service_endpoint_for(
+    supervisor: &crate::config::SupervisorCfg,
+    registers: &[(String, crate::db::models::enums::FiscalMode)],
+    fiscal_number: &str,
+) -> Result<String, AdminError> {
+    let infra =
+        |what: &str, e: &dyn std::fmt::Display| AdminError::Infrastructure(format!("{what}: {e}"));
+    let endpoint = supervisor
+        .require_dps_endpoint()
+        .map_err(|e| infra("supervisor DPS endpoint", &e))?
+        .ok_or_else(|| {
+            AdminError::Infrastructure(
+                "no supervisor DPS endpoint configured (supervisor.enabled = false) — the \
+                 service would not reach the tax service either"
+                    .to_string(),
+            )
+        })?;
+    if !registers.iter().any(|(f, _)| f == fiscal_number) {
+        return Err(AdminError::FiscalNumberNotInConfig(
+            fiscal_number.to_string(),
+        ));
+    }
+    let routing = crate::runtime::environment_guard::route(
+        registers.iter().cloned(),
+        &endpoint,
+        supervisor.dps_test_endpoint().as_deref(),
+    )
+    .map_err(|e| infra("routing", &e))?;
+    Ok(match routing.test_route {
+        Some((test_endpoint, test_registers))
+            if test_registers.iter().any(|f| f == fiscal_number) =>
+        {
+            test_endpoint
+        }
+        _ => endpoint,
+    })
+}
+
 /// CLI entry-point for `prro admin recheck-tip` — [`recheck_tip`] with the register's key
 /// and tax-service channel assembled the way the SERVICE assembles them:
 ///
@@ -2553,40 +2601,14 @@ pub async fn run_recheck_tip(
 
     // The register's address, decided exactly as the supervisor decides it.
     let supervisor_cfg = app.config().supervisor.clone();
-    let endpoint = supervisor_cfg
-        .require_dps_endpoint()
-        .map_err(|e| infra("supervisor DPS endpoint", &e))?
-        .ok_or_else(|| {
-            AdminError::Infrastructure(
-                "no supervisor DPS endpoint configured (supervisor.enabled = false) — the \
-                 service would not reach the tax service either"
-                    .to_string(),
-            )
-        })?;
-    let registers = crate::db::repositories::fiscal_number_config::list_all(app.db())
-        .await
-        .map_err(|e| infra("list registers", &e))?;
-    if !registers.iter().any(|r| r.fiscal_number == fiscal_number) {
-        return Err(AdminError::FiscalNumberNotInConfig(
-            fiscal_number.to_string(),
-        ));
-    }
-    let routing = crate::runtime::environment_guard::route(
-        registers
-            .iter()
-            .map(|r| (r.fiscal_number.clone(), r.fiscal_mode)),
-        &endpoint,
-        supervisor_cfg.dps_test_endpoint().as_deref(),
-    )
-    .map_err(|e| infra("routing", &e))?;
-    let register_endpoint = match routing.test_route {
-        Some((test_endpoint, test_registers))
-            if test_registers.iter().any(|f| f == fiscal_number) =>
-        {
-            test_endpoint
-        }
-        _ => endpoint,
-    };
+    let registers: Vec<(String, crate::db::models::enums::FiscalMode)> =
+        crate::db::repositories::fiscal_number_config::list_all(app.db())
+            .await
+            .map_err(|e| infra("list registers", &e))?
+            .into_iter()
+            .map(|r| (r.fiscal_number, r.fiscal_mode))
+            .collect();
+    let register_endpoint = service_endpoint_for(&supervisor_cfg, &registers, fiscal_number)?;
     let (timeout_secs, _) = supervisor_cfg.dps.clamped_request_timeout_seconds();
     let channel = crate::runtime::supervisor::open_dps_channel(
         &app,
