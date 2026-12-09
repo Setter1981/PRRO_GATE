@@ -393,3 +393,203 @@ async fn after_a_stop_is_reset_a_register_without_an_offline_session_can_sell_ag
     }
     assert_eq!(mode, "ONLINE");
 }
+
+/// A register halted with an OPEN offline session and an undrained offline sale: the reset sends
+/// it to `GOING_ONLINE`, and one pass of the supervisor's drain (tax service accepting) drains the
+/// backlog, closes the session and promotes the node to `ONLINE`.
+#[tokio::test]
+async fn with_an_open_offline_session_a_reset_goes_through_the_drain() {
+    let r = register().await;
+    open_online_shift(&r).await;
+    prro::admin::go_offline(r.app.db(), FN, "tax service unreachable")
+        .await
+        .expect("GO_OFFLINE");
+    let codes: Vec<String> = (0..20).map(|j| format!("RESET-CODE-{j}")).collect();
+    prro::admin::seed_dps_offline_codes(r.app.db(), FN, &codes)
+        .await
+        .expect("seed offline codes");
+    let offline_sale = drive(
+        &r,
+        entry("SELL", SELL_PAYLOAD, "idem-reset-SELL-OFF", Some(TOTAL_KOP)),
+    )
+    .await
+    .expect("offline sale");
+    assert_eq!(offline_sale.document_state, DocState::OfflineLocalAck);
+    // The sale and the session's opening document rest undrained.
+    assert!(docs_in_state(r.app.db(), "OFFLINE_LOCAL_ACK").await >= 1);
+    put_in_stop_mode(r.app.db()).await;
+
+    let outcome = prro::admin::reset_stop_mode(r.app.db(), FN, "tax service reachable again")
+        .await
+        .expect("reset from STOP_MODE");
+    assert_eq!(outcome.mode_after, "GOING_ONLINE");
+    assert_eq!(node_mode(r.app.db()).await, "GOING_ONLINE");
+
+    let b = r.registry.get(FN).expect("register binding");
+    let fn_sign = build_fn_sign(&b.sign_ctx.session, FN).expect("fn_sign");
+    let view = RuntimeView {
+        dps: b.dps.as_ref(),
+        signing_ctx: &b.sign_ctx,
+        fn_sign: &fn_sign,
+    };
+    let ran = r
+        .app
+        .drain_offline_backlog_scheduled(FN, &view)
+        .await
+        .expect("drain tick");
+    assert!(
+        matches!(ran, prro::ScheduledDrainOutcome::Ran(_)),
+        "the drain runs: {ran:?}"
+    );
+    assert_eq!(docs_in_state(r.app.db(), "OFFLINE_LOCAL_ACK").await, 0);
+    assert_eq!(open_or_draining_sessions(r.app.db()).await, 0);
+    assert_eq!(node_mode(r.app.db()).await, "ONLINE");
+}
+
+async fn docs_in_state(pool: &SqlitePool, state: &str) -> i64 {
+    sqlx::query_scalar(
+        "SELECT COUNT(*) FROM fiscal_documents WHERE fiscal_number = ? AND state = ?",
+    )
+    .bind(FN)
+    .bind(state)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+// ─── Database-only registers (no write path needed) ─────────────────────────
+
+/// A register with its config and an ONLINE node with an open shift — the real migration set,
+/// nothing else.
+async fn bare_register() -> (tempfile::TempDir, SqlitePool) {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = prro::db::open_pool(&dir.path().join("reset_bare.db"))
+        .await
+        .expect("open_pool runs migrations");
+    fn_cfg::insert(&pool, &fn_config())
+        .await
+        .expect("seed FN config");
+    sqlx::query(
+        "INSERT INTO node_state(fiscal_number, mode, shift_state, next_lnd) \
+         VALUES (?, 'ONLINE', 'OPENED', 100)",
+    )
+    .bind(FN)
+    .execute(&pool)
+    .await
+    .unwrap();
+    (dir, pool)
+}
+
+async fn seed_session(pool: &SqlitePool, state: &str) {
+    sqlx::query(
+        "INSERT INTO offline_sessions(offline_session_id, fiscal_number, state, opened_at) \
+         VALUES (?, ?, ?, '2026-06-09T11:00:00Z')",
+    )
+    .bind(uuid::Uuid::now_v7().as_bytes().to_vec())
+    .bind(FN)
+    .bind(state)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+async fn reset_audits(pool: &SqlitePool) -> Vec<serde_json::Value> {
+    let rows: Vec<String> = sqlx::query_scalar(
+        // ordering-justified: `audit_log.audit_id` is `INTEGER PRIMARY KEY AUTOINCREMENT` —
+        // globally unique and monotonic, so it is a total order on its own.
+        "SELECT event_payload_json FROM audit_log \
+         WHERE event_type = 'ADMIN_STOP_MODE_RESET' ORDER BY audit_id",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    rows.iter()
+        .map(|p| serde_json::from_str(p).unwrap())
+        .collect()
+}
+
+/// The audit row and the command's outcome say where the register was sent, in both cases.
+#[tokio::test]
+async fn the_reset_records_where_it_sent_the_register() {
+    for (session, want) in [(None, "ONLINE"), (Some("OPEN"), "GOING_ONLINE")] {
+        let (_d, pool) = bare_register().await;
+        if let Some(state) = session {
+            seed_session(&pool, state).await;
+        }
+        put_in_stop_mode(&pool).await;
+
+        let outcome = prro::admin::reset_stop_mode(&pool, FN, "operator checked the cause")
+            .await
+            .expect("reset from STOP_MODE");
+        assert_eq!(outcome.mode_after, want, "outcome, session {session:?}");
+        assert_eq!(node_mode(&pool).await, want, "node, session {session:?}");
+        let audits = reset_audits(&pool).await;
+        assert_eq!(audits.len(), 1, "one audit row, session {session:?}");
+        assert_eq!(audits[0]["mode_before"], "STOP_MODE");
+        assert_eq!(audits[0]["mode_after"], want, "audit, session {session:?}");
+        assert_eq!(audits[0]["reason"], "operator checked the cause");
+    }
+}
+
+/// Only a session still to be drained (`OPENING`, `OPEN`, `DRAINING`) sends the register through
+/// the drain; a finished one (`CLOSED`, `ABORTED`) is not a backlog.
+#[tokio::test]
+async fn the_target_follows_the_offline_session_state() {
+    for (state, want) in [
+        ("OPENING", "GOING_ONLINE"),
+        ("OPEN", "GOING_ONLINE"),
+        ("DRAINING", "GOING_ONLINE"),
+        ("CLOSED", "ONLINE"),
+        ("ABORTED", "ONLINE"),
+    ] {
+        let (_d, pool) = bare_register().await;
+        seed_session(&pool, state).await;
+        put_in_stop_mode(&pool).await;
+
+        let outcome = prro::admin::reset_stop_mode(&pool, FN, "operator checked the cause")
+            .await
+            .expect("reset from STOP_MODE");
+        assert_eq!(outcome.mode_after, want, "session {state}");
+        assert_eq!(node_mode(&pool).await, want, "session {state}");
+    }
+}
+
+/// The pre-read sees `STOP_MODE`, but by the time the reset's transaction runs another writer has
+/// moved the node (here to `BLOCKED`). The reset must fail loud and change nothing: its CAS is
+/// guarded by `WHERE mode = 'STOP_MODE'`.
+#[tokio::test]
+async fn a_register_that_left_stop_mode_meanwhile_is_not_touched() {
+    let (_d, pool) = bare_register().await;
+    put_in_stop_mode(&pool).await;
+
+    // The other writer holds the write lock with its change not yet committed: the reset's
+    // pre-read still sees STOP_MODE, and its `BEGIN IMMEDIATE` waits (busy_timeout 5 s).
+    let mut other = pool.acquire().await.unwrap();
+    sqlx::query("BEGIN IMMEDIATE")
+        .execute(&mut *other)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE node_state SET mode = 'BLOCKED' WHERE fiscal_number = ?")
+        .bind(FN)
+        .execute(&mut *other)
+        .await
+        .unwrap();
+    let reset_pool = pool.clone();
+    let reset = tokio::spawn(async move {
+        prro::admin::reset_stop_mode(&reset_pool, FN, "operator checked the cause").await
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+    sqlx::query("COMMIT").execute(&mut *other).await.unwrap();
+    drop(other);
+
+    let err = reset
+        .await
+        .unwrap()
+        .expect_err("the node left STOP_MODE: the reset must not apply");
+    assert!(
+        matches!(&err, prro::admin::AdminError::Infrastructure(m) if m.contains("race detected")),
+        "the CAS guard (not the pre-read) refused: {err:?}"
+    );
+    assert_eq!(node_mode(&pool).await, "BLOCKED");
+    assert!(reset_audits(&pool).await.is_empty(), "no reset recorded");
+}
