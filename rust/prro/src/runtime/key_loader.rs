@@ -101,9 +101,9 @@ impl OperatorKeyLoader for JksOperatorKeyLoader {
 
 /// Map a `prro_crypto` container error to the loader's audit-friendly
 /// [`KeyLoadFailure`].  Only a bad JKS password is distinguishable as
-/// `WrongPassword`; every other parse/extract failure is `Other` (with a
-/// `Debug` rendering for the audit payload — no secret bytes leak, the
-/// container errors carry only structural reasons).
+/// `WrongPassword`; every other parse/extract failure is `Other` with the
+/// error's sentence (`Display`) for the audit payload and the operator — no
+/// secret bytes leak, the container errors carry only structural reasons.
 fn map_key_file_err(e: crate::crypto::key_file::KeyFileError, key_path: &Path) -> KeyLoadFailure {
     match e {
         crate::crypto::key_file::KeyFileError::Container(inner) => {
@@ -119,7 +119,7 @@ fn map_container_err(e: ContainerError, key_path: &Path) -> KeyLoadFailure {
         ContainerError::Jks(JksError::BadPassword) => {
             KeyLoadFailure::WrongPassword(key_path.to_path_buf())
         }
-        other => KeyLoadFailure::Other(format!("{other:?}")),
+        other => KeyLoadFailure::Other(other.to_string()),
     }
 }
 
@@ -174,4 +174,26 @@ pub fn build_fn_sign(
     )?
     .cms_der;
     Ok(CheckSignBlob(der))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use prro_crypto::interop::prro::pfx::PfxError;
+
+    /// An unopenable container reaches the operator as its sentence, OID included — not as
+    /// a `Debug` dump of nested variants.
+    #[test]
+    fn a_container_error_is_reported_as_its_sentence() {
+        let sentence = "the key container is encrypted with an algorithm this gateway does not \
+                        support (cipher OID 1.2.804.2.1.1.1.1.1.3.5.3)";
+        let err = ContainerError::Pfx(PfxError::UnsupportedAlgorithm(sentence.to_string()));
+        match map_container_err(err, Path::new("/keys/k.ZS2")) {
+            KeyLoadFailure::Other(text) => {
+                assert_eq!(text, format!("PFX/ZS2: {sentence}"));
+                assert!(!text.contains("Pfx("), "{text}");
+            }
+            other => panic!("expected Other, got {other:?}"),
+        }
+    }
 }

@@ -74,6 +74,44 @@ pub fn pbkdf2_hmac_gost34311(password: &[u8], salt: &[u8], iterations: u32) -> [
     t
 }
 
+/// PBKDF2 (RFC 8018 §5.2) with the DSTU 7564 Kupyna-256 KMAC as the PRF —
+/// the key derivation of PBES2 containers whose PRF is
+/// `1.2.804.2.1.1.1.1.2.2.4` (`id-dstu7564mac-256`). One 32-byte block,
+/// which is the key length of the only cipher paired with it here
+/// (DSTU 7624 CBC 256/256).
+///
+/// KMAC takes a key of exactly 32 bytes, so the password is right-padded with
+/// zero bytes — or cut — to 32 bytes first. That is what the UAPKI producer
+/// does (`cm-pkcs12/src/crypto/pkcs5.c::pbkdf2_dstu7564kmac`:
+/// `ba_change_len(pass, hash_len)`); a password longer than 32 bytes is
+/// therefore truncated, not hashed.
+pub fn pbkdf2_kmac_kupyna256(
+    password: &[u8],
+    salt: &[u8],
+    iterations: u32,
+) -> zeroize::Zeroizing<[u8; 32]> {
+    use crate::core::hash::kupyna_kmac_256;
+    debug_assert!(iterations >= 1, "PBKDF2 must run at least one iteration");
+
+    let mut key = zeroize::Zeroizing::new([0u8; 32]);
+    let n = password.len().min(32);
+    key[..n].copy_from_slice(&password[..n]);
+
+    // U_1 = KMAC(P, S || INT(1))
+    let mut first = zeroize::Zeroizing::new(Vec::with_capacity(salt.len() + 4));
+    first.extend_from_slice(salt);
+    first.extend_from_slice(&[0, 0, 0, 1]);
+    let mut u = zeroize::Zeroizing::new(kupyna_kmac_256(&key, &first));
+    let mut t = zeroize::Zeroizing::new(*u);
+    for _ in 1..iterations {
+        *u = kupyna_kmac_256(&key, &u[..]);
+        for i in 0..32 {
+            t[i] ^= u[i];
+        }
+    }
+    t
+}
+
 /// GOST 28147 CFB decrypt over a byte stream of any whole-block length.
 ///
 /// `iv` is the 8-byte initialisation vector. The cipher is initialised
@@ -338,6 +376,48 @@ fn default_dku_packed() -> [u8; 64] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // PBKDF2-KMAC has no published test vector (neither DSTU 7564 nor RFC 8018
+    // carries one). Its correctness oracle is the real container test in
+    // `pfx.rs` (`opens_the_dstu7624_container_from_the_environment`); these pin
+    // the structure around the KMAC, whose own vectors live in `kupyna.rs`.
+
+    #[test]
+    fn pbkdf2_kmac_is_the_rfc8018_chain_over_kmac() {
+        use crate::core::hash::kupyna_kmac_256;
+        let salt = [0xA5u8; 32];
+        let mut key = [0u8; 32];
+        key[..3].copy_from_slice(b"123");
+        let u1 = kupyna_kmac_256(&key, &[&salt[..], &[0, 0, 0, 1]].concat());
+        let u2 = kupyna_kmac_256(&key, &u1);
+        let u3 = kupyna_kmac_256(&key, &u2);
+        assert_eq!(*pbkdf2_kmac_kupyna256(b"123", &salt, 1), u1);
+        let mut t = u1;
+        for i in 0..32 {
+            t[i] ^= u2[i] ^ u3[i];
+        }
+        assert_eq!(*pbkdf2_kmac_kupyna256(b"123", &salt, 3), t);
+    }
+
+    /// The password becomes the 32-byte KMAC key by zero-padding or cutting
+    /// (UAPKI `ba_change_len`).
+    #[test]
+    fn pbkdf2_kmac_password_is_zero_padded_or_cut_to_32_bytes() {
+        let salt = b"salt";
+        assert_eq!(
+            *pbkdf2_kmac_kupyna256(b"pw", salt, 2),
+            *pbkdf2_kmac_kupyna256(b"pw\0\0", salt, 2)
+        );
+        let long = [0x61u8; 40];
+        assert_eq!(
+            *pbkdf2_kmac_kupyna256(&long, salt, 2),
+            *pbkdf2_kmac_kupyna256(&long[..32], salt, 2)
+        );
+        assert_ne!(
+            *pbkdf2_kmac_kupyna256(b"pw", salt, 2),
+            *pbkdf2_kmac_kupyna256(b"pW", salt, 2)
+        );
+    }
 
     /// The hard-coded `default_dku_packed` bytes must agree with the
     /// internally-built DKU S-box (`Gost::with_dku`). If anyone ever

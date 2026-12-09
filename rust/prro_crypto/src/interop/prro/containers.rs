@@ -154,18 +154,27 @@ impl ExtractedKey {
     /// (constant-time, see [`Self::attach_certificate`]). Exactly one of the two is this
     /// key's; the certificate that comes back is then checked by `attach_certificate`.
     /// `None` only for a degenerate scalar.
-    pub fn subject_key_id_candidates(&self) -> Option<[[u8; 32]; 2]> {
+    ///
+    /// And each sign in two hashes: GOST 34.311 (`compute_ski`, older certificates) and
+    /// Kupyna-256 (`compute_ski_kupyna`, DSTU 7564 certificates — a CA indexes those by the
+    /// Kupyna identifier only). Order: GOST even, GOST odd, Kupyna even, Kupyna odd.
+    pub fn subject_key_id_candidates(&self) -> Option<[[u8; 32]; 4]> {
+        use crate::cms::envelope::{compute_ski, compute_ski_kupyna};
         use crate::core::{curve::Curve, field::FieldEl, point::compress_point, point::Point};
 
         let curve = Curve::dstu_pb_257();
         let x = self.public_x(&curve)?;
         // `compress_point` with y = 0 serialises x with the sign bit cleared.
-        let mut compressed = compress_point(&Point::new(x, FieldEl::zero(curve.mod_words)), &curve);
-        compressed[0] &= 0xFE;
-        let even = crate::cms::envelope::compute_ski(&compressed);
-        compressed[0] |= 0x01;
-        let odd = crate::cms::envelope::compute_ski(&compressed);
-        Some([even, odd])
+        let mut even = compress_point(&Point::new(x, FieldEl::zero(curve.mod_words)), &curve);
+        even[0] &= 0xFE;
+        let mut odd = even.clone();
+        odd[0] |= 0x01;
+        Some([
+            compute_ski(&even),
+            compute_ski(&odd),
+            compute_ski_kupyna(&even),
+            compute_ski_kupyna(&odd),
+        ])
     }
 
     /// x-coordinate of `d·G` — the same for the public key `Q = −d·G`.
@@ -279,11 +288,16 @@ fn extract_from_pfx(
     format: ContainerFormat,
 ) -> Result<ExtractedKey, ContainerError> {
     let parsed = pfx::parse(data, password.as_bytes())?;
-    if parsed.param_d.len() != 32 {
-        return Err(ContainerError::BadKeyWidth(parsed.param_d.len()));
+    // `param_d` is little-endian. Writers size it either to 32 bytes or to the
+    // PB-257 field width, ⌈257/8⌉ = 33 (the DSTU 7624 containers do); the
+    // extra high byte of a scalar below the curve order is zero. Anything
+    // wider, or a non-zero high byte, is not a PB-257 key.
+    let width = parsed.param_d.len();
+    if !(width == 32 || (width == 33 && parsed.param_d[32] == 0)) {
+        return Err(ContainerError::BadKeyWidth(width));
     }
     let mut param_d = [0u8; 32];
-    param_d.copy_from_slice(&parsed.param_d);
+    param_d.copy_from_slice(&parsed.param_d[..32]);
     Ok(ExtractedKey {
         format,
         param_d: zeroize::Zeroizing::new(param_d),
@@ -672,7 +686,7 @@ mod tests {
         flipped[0] ^= 0x01;
         let other_sign = crate::cms::envelope::compute_ski(&flipped);
 
-        let [even, odd] = key.subject_key_id_candidates().expect("candidates");
+        let [even, odd, k_even, k_odd] = key.subject_key_id_candidates().expect("candidates");
 
         assert_ne!(even, odd);
         let mut got = [even, odd];
@@ -684,5 +698,65 @@ mod tests {
         let mut cleared = textbook_public_key(&key);
         cleared[0] &= 0xFE;
         assert_eq!(even, crate::cms::envelope::compute_ski(&cleared));
+
+        // The Kupyna-256 pair: the same two encodings, the DSTU 7564 hash.
+        let own = textbook_public_key(&key);
+        let mut got = [k_even, k_odd];
+        let mut want = [
+            crate::cms::envelope::compute_ski_kupyna(&own),
+            crate::cms::envelope::compute_ski_kupyna(&flipped),
+        ];
+        got.sort_unstable();
+        want.sort_unstable();
+        assert_eq!(got, want);
+        assert_eq!(k_even, crate::cms::envelope::compute_ski_kupyna(&cleared));
+        assert_eq!(
+            crate::cms::envelope::compute_ski_kupyna(&own),
+            crate::core::hash::kupyna_256(&[&[0x04, 33][..], &own].concat())
+        );
+    }
+
+    /// A CA answer holding the key's certificate is recognised when the lookup was by the
+    /// Kupyna-256 identifier (a DSTU 7564 CA, e.g. КНЕДП "Україна", indexes by that one only),
+    /// just as by the GOST one; a foreign identifier is still `NotFound`.
+    #[test]
+    fn a_ca_answer_is_matched_by_the_kupyna_identifier_too() {
+        let key = key_only_container();
+        let cert = certificate_for(&key);
+        let own = textbook_public_key(&key);
+        // IIT CMP answer: ContentInfo { id-data, [0] { OCTET STRING { 8-byte header with
+        // status 1 at offset 4, certificate } } }.
+        let tlv = |tag: u8, c: &[u8]| -> Vec<u8> {
+            let n = c.len();
+            let mut v = vec![tag];
+            if n < 0x80 {
+                v.push(n as u8);
+            } else {
+                v.extend_from_slice(&[0x82, (n >> 8) as u8, n as u8]);
+            }
+            v.extend_from_slice(c);
+            v
+        };
+        let iit = [&[0u8, 0, 0, 0, 1, 0, 0, 0][..], &cert].concat();
+        let oid_data = [
+            0x06, 0x09, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x07, 0x01,
+        ];
+        let body = tlv(
+            0x30,
+            &[&oid_data[..], &tlv(0xA0, &tlv(0x04, &iit))].concat(),
+        );
+        for ski in [
+            crate::cms::envelope::compute_ski(&own),
+            crate::cms::envelope::compute_ski_kupyna(&own),
+        ] {
+            assert_eq!(
+                crate::cms::cmp::parse_iit_cert_response(&body, &ski).unwrap(),
+                cert
+            );
+        }
+        assert!(matches!(
+            crate::cms::cmp::parse_iit_cert_response(&body, &[0x11; 32]),
+            Err(crate::cms::cmp::CmpError::NotFound)
+        ));
     }
 }

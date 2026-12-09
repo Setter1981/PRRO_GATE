@@ -474,6 +474,7 @@ test-support	prro	prro	runtime::ingress::server::tests::status_reflects_node_sta
 test-support	prro	prro	runtime::ingress::server::tests::status_surfaces_active_offline_session	false
 test-support	prro	prro	runtime::ingress::server::tests::status_surfaces_last_server_fiscal_no	false
 test-support	prro	prro	runtime::ingress::server::tests::unknown_source_is_404	false
+test-support	prro	prro	runtime::key_loader::tests::a_container_error_is_reported_as_its_sentence	false
 test-support	prro	prro	runtime::registry_reload::tests::a_known_register_without_a_binding_in_force_stays_parked	false
 test-support	prro	prro	services::cert_refresher::helper_tests::compute_fingerprint_is_deterministic_64_hex	false
 test-support	prro	prro	services::cert_refresher::helper_tests::hex_to_ski_accepts_uppercase	false
@@ -486,6 +487,7 @@ test-support	prro	prro	services::cert_refresher::helper_tests::parse_iso8601_rej
 test-support	prro	prro	services::cert_refresher::helper_tests::parse_iso8601_round_trip	false
 test-support	prro	prro	services::cert_refresher::refresh_clamp_tests::refresh_within_days_clamped_to_sane_range	false
 test-support	prro	prro	services::cert_refresher::stale_read_tests::key_roll_atomic_detects_stale_active_ski_and_rolls_back	false
+test-support	prro	prro	services::cert_refresher::stale_read_tests::the_stored_ski_is_the_certificates_own_identifier	false
 test-support	prro	prro	services::offline_sync::backlog_drain::eligible_arm_tests::c6_eligible_arm_commits_mode_session_audits_and_finalizes_summary	false
 test-support	prro	prro	services::offline_sync::backlog_drain::eligible_arm_tests::c6_finalize_closes_closing_local_pending_drain_ladder_to_closed	false
 test-support	prro	prro	services::offline_sync::backlog_drain::eligible_arm_tests::c6_finalize_closes_opened_local_pending_drain_ladder_to_opened	false
@@ -1223,6 +1225,7 @@ test-support	prro	prro::canonical_builder	terminalize_persists_data_carrying_var
 test-support	prro	prro::canonical_builder	terminalize_refuses_to_clobber_a_non_processing_row	false
 test-support	prro	prro::cashier_roles	a_cashier_cached_as_not_senior_cannot_close_it_either	false
 test-support	prro	prro::cashier_roles	a_key_found_by_its_certificate_serial_counts_too	false
+test-support	prro	prro::cashier_roles	a_key_listed_by_its_kupyna_identifier_is_found_and_keeps_its_role	false
 test-support	prro	prro::cashier_roles	a_pass_ends_at_once_when_the_gateway_is_stopping	false
 test-support	prro	prro::cashier_roles	a_pass_the_service_did_not_answer_says_so_and_writes_nothing	false
 test-support	prro	prro::cashier_roles	a_pass_writes_the_roles_of_every_loaded_operator_of_every_register	false
@@ -3412,6 +3415,8 @@ test-support	prro_crypto	prro_crypto	cms::envelope::basic_fields_tests::parse_as
 test-support	prro_crypto	prro_crypto	cms::envelope::basic_fields_tests::parse_cert_basic_fields_rejects_truncated_input	false
 test-support	prro_crypto	prro_crypto	cms::envelope::basic_fields_tests::parse_cert_basic_fields_self_signed_6929	false
 test-support	prro_crypto	prro_crypto	cms::envelope::basic_fields_tests::serial_magnitude_hex_drops_only_the_der_sign_padding	false
+test-support	prro_crypto	prro_crypto	cms::envelope::basic_fields_tests::the_key_identifier_follows_a_kupyna_extension_and_falls_back_to_gost	false
+test-support	prro_crypto	prro_crypto	cms::envelope::basic_fields_tests::the_ski_extension_is_read_and_is_the_gost_identifier_here	false
 test-support	prro_crypto	prro_crypto	cms::envelope::tests::e2e_decrypt_jkurwa_enc_message	false
 test-support	prro_crypto	prro_crypto	cms::envelope::tests::ecdh_zz_rejects_off_curve_originator	false
 test-support	prro_crypto	prro_crypto	cms::envelope::tests::shared_info_contains_oid	false
@@ -3507,6 +3512,12 @@ test-support	prro_crypto	prro_crypto	core::hash::gost28147::tests::test_pack_sbo
 test-support	prro_crypto	prro_crypto	core::hash::gost28147::tests::test_packed_sbox_matches_default	false
 test-support	prro_crypto	prro_crypto	core::hash::gost3411::tests::test_empty_input_reference	false
 test-support	prro_crypto	prro_crypto	core::hash::gost3411::tests::test_one_byte_zero	false
+test-support	prro_crypto	prro_crypto	core::hash::kalyna::tests::cbc_256_256_standard_vector_decrypts	false
+test-support	prro_crypto	prro_crypto	core::hash::kalyna::tests::cbc_refuses_partial_or_empty_input	false
+test-support	prro_crypto	prro_crypto	core::hash::kalyna::tests::decrypt_inverts_encrypt	false
+test-support	prro_crypto	prro_crypto	core::hash::kalyna::tests::ecb_256_256_decrypt_standard_vector	false
+test-support	prro_crypto	prro_crypto	core::hash::kalyna::tests::ecb_256_256_encrypt_standard_vector	false
+test-support	prro_crypto	prro_crypto	core::hash::kalyna::tests::sboxes_from_the_combined_tables_are_consistent	false
 test-support	prro_crypto	prro_crypto	core::hash::kupyna::tests::byte_at_a_time	false
 test-support	prro_crypto	prro_crypto	core::hash::kupyna::tests::incremental_matches_single_shot	false
 test-support	prro_crypto	prro_crypto	core::hash::kupyna::tests::k256_1024bit	false
@@ -3522,6 +3533,8 @@ test-support	prro_crypto	prro_crypto	core::hash::kupyna::tests::k512_512bit	fals
 test-support	prro_crypto	prro_crypto	core::hash::kupyna::tests::k512_8bit	false
 test-support	prro_crypto	prro_crypto	core::hash::kupyna::tests::k512_empty	false
 test-support	prro_crypto	prro_crypto	core::hash::kupyna::tests::k512_near_block_boundary	false
+test-support	prro_crypto	prro_crypto	core::hash::kupyna::tests::kmac256_bouncy_castle_vector_1a	false
+test-support	prro_crypto	prro_crypto	core::hash::kupyna::tests::kmac256_standard_vector	false
 test-support	prro_crypto	prro_crypto	core::mladder::tests::cswap_semantics	false
 test-support	prro_crypto	prro_crypto	core::mladder::tests::extract_bit_out_of_range_is_zero	false
 test-support	prro_crypto	prro_crypto	core::mladder::tests::ladder_base_rejects_oversized_scalar_release_safe	false
@@ -3593,6 +3606,7 @@ test-support	prro_crypto	prro_crypto	core::wnaf::tests::test_wnaf_one	false
 test-support	prro_crypto	prro_crypto	core::wnaf::tests::test_wnaf_reconstruction_random	false
 test-support	prro_crypto	prro_crypto	core::wnaf::tests::test_wnaf_small	false
 test-support	prro_crypto	prro_crypto	core::wnaf::tests::test_wnaf_zero	false
+test-support	prro_crypto	prro_crypto	interop::prro::containers::tests::a_ca_answer_is_matched_by_the_kupyna_identifier_too	false
 test-support	prro_crypto	prro_crypto	interop::prro::containers::tests::a_file_that_is_not_a_dstu_certificate_is_refused_as_unreadable	false
 test-support	prro_crypto	prro_crypto	interop::prro::containers::tests::a_keys_own_certificate_is_attached_and_becomes_its_signing_certificate	false
 test-support	prro_crypto	prro_crypto	interop::prro::containers::tests::another_keys_certificate_is_refused_and_nothing_is_attached	false
@@ -3632,7 +3646,12 @@ test-support	prro_crypto	prro_crypto	interop::prro::pbe::tests::keywrap_unwrap_r
 test-support	prro_crypto	prro_crypto	interop::prro::pbe::tests::keywrap_unwrap_vector_1	false
 test-support	prro_crypto	prro_crypto	interop::prro::pbe::tests::keywrap_unwrap_vector_2	false
 test-support	prro_crypto	prro_crypto	interop::prro::pbe::tests::pbkdf2_is_deterministic	false
+test-support	prro_crypto	prro_crypto	interop::prro::pbe::tests::pbkdf2_kmac_is_the_rfc8018_chain_over_kmac	false
+test-support	prro_crypto	prro_crypto	interop::prro::pbe::tests::pbkdf2_kmac_password_is_zero_padded_or_cut_to_32_bytes	false
 test-support	prro_crypto	prro_crypto	interop::prro::pbe::tests::pbkdf2_responds_to_input_changes	false
+test-support	prro_crypto	prro_crypto	interop::prro::pfx::tests::a_dstu7624_bag_decrypts_and_a_wrong_password_is_bad_password	false
+test-support	prro_crypto	prro_crypto	interop::prro::pfx::tests::an_unsupported_cipher_or_prf_is_an_operator_sentence_carrying_the_oid	false
+test-support	prro_crypto	prro_crypto	interop::prro::pfx::tests::opens_the_dstu7624_container_from_the_environment	false
 test-support	prro_crypto	prro_crypto	interop::prro::pfx::tests::parse_real_director_zs2	false
 test-support	prro_crypto	prro_crypto	interop::prro::pfx::tests::parse_real_legal_entity_zs2	false
 test-support	prro_crypto	prro_crypto	interop::prro::pfx::tests::parse_wrong_password_returns_typed_error	false
