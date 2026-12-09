@@ -114,7 +114,8 @@ enum AdminCmd {
     /// operator-verified resolution of the root cause that triggered
     /// auto-escalation (50+ consecutive Hold ticks per Tier 2).
     ///
-    /// Atomic: CAS node_state.mode STOP_MODE → GOING_ONLINE + reset
+    /// Atomic: CAS node_state.mode STOP_MODE → GOING_ONLINE when an
+    /// offline session is still to be drained, else → ONLINE + reset
     /// consecutive_holds for all held docs on FN + emit Critical audit
     /// ADMIN_STOP_MODE_RESET.  Refuses if current mode != STOP_MODE
     /// (operator wrong-command guard).
@@ -884,8 +885,8 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             } => match prro::admin::run_reset_stop_mode(&config, &fiscal_number, &reason).await {
                 Ok(outcome) => {
                     println!(
-                        "ADMIN_STOP_MODE_RESET OK fiscal_number={} docs_reset_count={}",
-                        outcome.fiscal_number, outcome.docs_reset_count
+                        "ADMIN_STOP_MODE_RESET OK fiscal_number={} mode_after={} docs_reset_count={}",
+                        outcome.fiscal_number, outcome.mode_after, outcome.docs_reset_count
                     );
                     Ok(())
                 }

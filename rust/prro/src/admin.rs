@@ -19,8 +19,12 @@
 //!
 //! Atomic side-effects (one `with_immediate` envelope):
 //!
-//! 1. CAS `node_state.mode`: `STOP_MODE → GoingOnline` (fail-loud if current
-//!    mode != STOP_MODE — operator wrong-command guard).
+//! 1. CAS `node_state.mode` out of `STOP_MODE` (fail-loud if current mode !=
+//!    STOP_MODE — operator wrong-command guard).  The target is the same rule
+//!    operator completion uses: `GOING_ONLINE` when the register has an
+//!    offline session in `OPENING` / `OPEN` / `DRAINING` (its backlog drain
+//!    owns `GOING_ONLINE → ONLINE`), `ONLINE` otherwise (with no session the
+//!    drain never runs, so `GOING_ONLINE` would refuse every sale for good).
 //! 2. UPDATE `fiscal_documents` SET `consecutive_holds = 0` WHERE
 //!    `fiscal_number = ? AND consecutive_holds > 0` (reset all held docs
 //!    on FN; next-tick drain re-evaluates fresh).
@@ -32,9 +36,9 @@
 //! the **operator-decided** escape hatch from Tier 2; auto-escalation to
 //! `REQUIRES_MANUAL_RECONCILIATION` is intentionally avoided per pinned
 //! "Manual recon = ЧП из ЧП" constraint.  Operator chooses when DPS is
-//! healthy enough to resume; reset transitions back to `GoingOnline` so W8
-//! return_online_probe re-validates connectivity BEFORE full `Online`
-//! promotion.
+//! healthy enough to resume.  Nothing re-validates connectivity before
+//! `ONLINE`: the return-online probe acts only on `OFFLINE` and skips
+//! `GOING_ONLINE`; the next send is the check.
 
 use crate::db::repositories::delivery_reservation::{
     CompletionError, CompletionResult, ModeTarget, OperatorResolution, ReservationId,
@@ -368,6 +372,9 @@ pub struct ResetOutcome {
     /// Number of `fiscal_documents` rows that had `consecutive_holds > 0`
     /// reset to 0.  Reflects scope of admin intervention.
     pub docs_reset_count: i64,
+    /// Where the register was sent out of `STOP_MODE`: `"GOING_ONLINE"` (an
+    /// offline session is still to be drained) or `"ONLINE"`.
+    pub mode_after: &'static str,
 }
 
 /// B1 (part 2, §4.1) — outcome of a successful `resolve_operator_pending` (для CLI stdout / logs).
@@ -482,8 +489,12 @@ pub async fn lookup_fn_config_for_replenish(
 /// typed via [`AdminError`] для clean CLI exit code mapping.
 ///
 /// Atomic side-effects per envelope:
-/// 1. CAS `node_state.mode`: `STOP_MODE → GoingOnline` (W8 return_online_
-///    probe will verify connectivity before full `Online` promotion).
+/// 1. Read the register's offline session in `OPENING` / `OPEN` / `DRAINING`
+///    and CAS `node_state.mode` `STOP_MODE → GOING_ONLINE` when there is one
+///    (the backlog drain finishes it and promotes the node), else
+///    `STOP_MODE → ONLINE` — with no session nothing ever drains, and
+///    `GOING_ONLINE` refuses sales.  Same rule as operator completion
+///    (`delivery_reservation::complete_operator_pending`).
 /// 2. UPDATE `fiscal_documents.consecutive_holds = 0` for всі rows на
 ///    FN з counter > 0 (next-tick drain re-evaluates fresh).
 /// 3. INSERT `audit_log` `ADMIN_STOP_MODE_RESET` Critical з payload.
@@ -542,16 +553,33 @@ pub async fn reset_stop_mode(
     // (3) Atomic envelope: mode CAS + counter reset + audit row.
     let fn_owned = fiscal_number.to_string();
     let reason_owned = reason.to_string();
-    let docs_reset_count: i64 = with_immediate(pool, move |tx| {
+    let (docs_reset_count, mode_after) = with_immediate(pool, move |tx| {
         Box::pin(async move {
-            // (a) CAS node_state.mode: STOP_MODE → GOING_ONLINE.
+            // (a) Where the register goes — the operator-completion rule. An offline session
+            // still to be drained → GOING_ONLINE (the drain owns GOING_ONLINE → ONLINE). None →
+            // ONLINE: the drain returns early without a session, so GOING_ONLINE would refuse
+            // every sale with nothing to take the register further.
+            let active_session: Option<String> = sqlx::query_scalar(
+                "SELECT state FROM offline_sessions \
+                 WHERE fiscal_number = ? AND state IN ('OPENING','OPEN','DRAINING') LIMIT 1",
+            )
+            .bind(&fn_owned)
+            .fetch_optional(&mut **tx)
+            .await?;
+            let mode_after: &'static str = if active_session.is_some() {
+                "GOING_ONLINE"
+            } else {
+                "ONLINE"
+            };
+            // (b) CAS node_state.mode: STOP_MODE → mode_after.
             // Guard z WHERE mode = 'STOP_MODE' — defensive race-safety
-            // even though pre-read confirmed (concurrent W8 could've
-            // already moved it).
+            // even though pre-read confirmed (the mode may have moved
+            // between the pre-read and this tx).
             let mode_rows = sqlx::query(
-                "UPDATE node_state SET mode = 'GOING_ONLINE' \
+                "UPDATE node_state SET mode = ? \
                  WHERE fiscal_number = ? AND mode = 'STOP_MODE'",
             )
+            .bind(mode_after)
             .bind(&fn_owned)
             .execute(&mut **tx)
             .await?
@@ -565,7 +593,7 @@ pub async fn reset_stop_mode(
                      change between pre-read and tx; re-run command)"
                 ));
             }
-            // (b) Reset consecutive_holds для всіх held docs на FN.
+            // (c) Reset consecutive_holds для всіх held docs на FN.
             let reset_count: i64 = sqlx::query(
                 "UPDATE fiscal_documents SET consecutive_holds = 0 \
                  WHERE fiscal_number = ? AND consecutive_holds > 0",
@@ -574,12 +602,12 @@ pub async fn reset_stop_mode(
             .execute(&mut **tx)
             .await?
             .rows_affected() as i64;
-            // (c) Critical audit row z forensic payload.
+            // (d) Critical audit row z forensic payload.
             let payload = serde_json::json!({
                 "fiscal_number": fn_owned,
                 "reason": reason_owned,
                 "mode_before": "STOP_MODE",
-                "mode_after": "GOING_ONLINE",
+                "mode_after": mode_after,
                 "docs_reset_count": reset_count,
                 "tier": 3,
             });
@@ -593,7 +621,7 @@ pub async fn reset_stop_mode(
                 Some(&payload.to_string()),
             )
             .await?;
-            Ok::<i64, anyhow::Error>(reset_count)
+            Ok::<(i64, &'static str), anyhow::Error>((reset_count, mode_after))
         })
     })
     .await
@@ -602,6 +630,7 @@ pub async fn reset_stop_mode(
     Ok(ResetOutcome {
         fiscal_number: fiscal_number.to_string(),
         docs_reset_count,
+        mode_after,
     })
 }
 
@@ -2683,7 +2712,7 @@ mod tests {
                 .fetch_one(&pool)
                 .await
                 .unwrap();
-        assert_eq!(mode, "GOING_ONLINE");
+        assert_eq!(mode, "ONLINE");
 
         // Audit row emitted з Critical severity.
         let audit: (String, String) = sqlx::query_as(
@@ -2701,7 +2730,7 @@ mod tests {
         assert_eq!(payload["fiscal_number"], "1234567890");
         assert_eq!(payload["reason"], "operator restored DPS");
         assert_eq!(payload["mode_before"], "STOP_MODE");
-        assert_eq!(payload["mode_after"], "GOING_ONLINE");
+        assert_eq!(payload["mode_after"], "ONLINE");
         assert_eq!(payload["tier"], 3);
     }
 

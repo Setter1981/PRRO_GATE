@@ -37,9 +37,11 @@ Document hits transient DPS Hold
         ↓
 [Operator]  prro admin reset-stop-mode --fn X --reason "..."
             ↓
-[Recovery]  node_state.mode → GOING_ONLINE
+[Recovery]  node_state.mode → GOING_ONLINE if an offline session (OPENING/OPEN/DRAINING)
+                                 is still to be drained, else → ONLINE
             consecutive_holds → 0 for all FN docs
-            Next drain tick: W8 probe re-validates DPS → ONLINE
+            GOING_ONLINE: next drain tick drains the backlog, closes the session → ONLINE
+            ONLINE: sales resume at once (the next send is the connectivity check)
             Doc resumes through Kvt1Reentry/SentReplay chain → ACK
 ```
 
@@ -72,14 +74,14 @@ prro admin reset-stop-mode \
 ```
 
 **Atomic side-effects** (one `with_immediate` envelope):
-1. CAS `node_state.mode` `STOP_MODE → GOING_ONLINE` (fail-loud if current mode != STOP_MODE).
+1. CAS `node_state.mode` out of `STOP_MODE` (fail-loud if current mode != STOP_MODE): `→ GOING_ONLINE` when the FN has an offline session in `OPENING`/`OPEN`/`DRAINING` (the backlog drain finishes it and promotes the node to `ONLINE`), else `→ ONLINE` (with no session nothing would drain, and `GOING_ONLINE` refuses every sale). Same rule as `resolve-operator-pending`. The target is in the audit payload's `mode_after` and on stdout.
 2. `UPDATE fiscal_documents SET consecutive_holds=0 WHERE fiscal_number=? AND consecutive_holds > 0`.
 3. INSERT `audit_log.ADMIN_STOP_MODE_RESET` Critical з payload `{fiscal_number, reason, mode_before, mode_after, docs_reset_count, tier=3}`.
 
 **Exit codes**:
 | Code | Meaning | Operator response |
 |---|---|---|
-| 0 | OK; stdout: `ADMIN_STOP_MODE_RESET OK fiscal_number=X docs_reset_count=N` | Continue — recovery initiated |
+| 0 | OK; stdout: `ADMIN_STOP_MODE_RESET OK fiscal_number=X mode_after=ONLINE\|GOING_ONLINE docs_reset_count=N` | Continue — recovery initiated |
 | 64 (EX_USAGE) | --reason empty/whitespace OR FN not found OR FN not in STOP_MODE | Fix command args |
 | 66 (EX_NOINPUT) | Config read/parse failure OR DB pool open failure OR singleton lock contention | Investigate config/DB/concurrent process |
 
