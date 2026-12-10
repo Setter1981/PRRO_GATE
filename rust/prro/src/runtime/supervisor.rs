@@ -1390,10 +1390,13 @@ async fn drain_tick(
 /// existing `last_chk` probe and record the verdict in the audit log — so the operator who must
 /// resolve the hold decides on a fact instead of a guess.
 ///
-/// READ-ONLY by construction (asserted by the module's tests, not merely promised): no document
-/// transition, no `send_chk`, no mode change, and ZERO wire calls for an FN with nothing held —
-/// which is every FN, almost always. Interval is the module's own no-knob constant, the same D6
-/// precedent as the reaper.
+/// bd 6bj step 2: the loop now runs the held-send RESOLVER (`held_resolution`) on top of that probe.
+/// It still never calls `send_chk`, and for an FN with nothing held it makes ZERO wire calls — which
+/// is every FN, almost always. It writes only when the tax service's latest check is provably the
+/// held document (content hash): then it resolves `Accepted` through the operator-completion
+/// orchestrator and converges that document to `ACK` under the FN's write lease. Every other
+/// answer leaves the hold exactly as it was. Interval: `HELD_RESOLVE_TICK_INTERVAL` (one minute),
+/// with a five-minute backoff after a failed probe — no-knob constants, the D6 precedent.
 fn spawn_held_probe_loop(
     app: App,
     live: RegistryHandle,

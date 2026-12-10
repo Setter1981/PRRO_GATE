@@ -121,19 +121,6 @@ pub enum KeepReason {
     Indeterminate { reason: String },
 }
 
-impl KeepReason {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::Predecessor { .. } => "Predecessor",
-            Self::Foreign { .. } => "Foreign",
-            Self::Unreadable { .. } => "Unreadable",
-            Self::NoFiscalId => "NoFiscalId",
-            Self::NoChecks => "NoChecks",
-            Self::Indeterminate { .. } => "Indeterminate",
-        }
-    }
-}
-
 /// The pure verdict. `held_unsigned_xml_sha256` is the held document's content hash (H),
 /// `held_previous_hash` its chain predecessor (P, `None` at genesis).
 pub fn decide(

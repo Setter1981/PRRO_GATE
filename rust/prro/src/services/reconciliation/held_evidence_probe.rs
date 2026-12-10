@@ -23,6 +23,11 @@
 //! shape: probe outside any transaction, then a single short envelope that touches only
 //! `node_state`/audit.
 //!
+//! **bd 6bj step 2 (2026-12-09):** the "new contract" described below now exists —
+//! [`super::held_resolution`] reads the returned check's content and resolves `Accepted` when it is
+//! provably ours. This module is unchanged and stays read-only; the resolver consumes its probe via
+//! [`run_tick_for_fn_observed`].
+//!
 //! ## Why it cannot go further today — the honest boundary
 //!
 //! The obvious next step is "if DPS has the document, release the hold automatically". It cannot be

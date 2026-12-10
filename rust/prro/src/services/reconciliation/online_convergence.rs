@@ -220,12 +220,15 @@ pub async fn converge_document(
     let Some(doc) = fiscal_documents::list_pending_for_fn(pool, fiscal_number)
         .await?
         .into_iter()
-        .find(|d| {
-            d.document_id == document_id && matches!(d.state, DocState::Sent | DocState::Kvt1)
-        })
+        .find(|d| d.document_id == document_id)
     else {
         return Ok(summary);
     };
+    // Explicit, not folded into the lookup: ONLY a `SENT` / `KVT1` row converges here (an
+    // `ERROR_RETRYABLE` one would be a re-send, which this path must never make).
+    if !matches!(doc.state, DocState::Sent | DocState::Kvt1) {
+        return Ok(summary);
+    }
     summary.scanned = 1;
     converge_one_doc(pool, view, doc, &mut summary).await?;
     Ok(summary)

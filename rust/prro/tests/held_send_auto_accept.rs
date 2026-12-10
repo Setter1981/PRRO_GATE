@@ -938,7 +938,10 @@ async fn t6_an_offline_sale_held_in_the_drain_resolves_accepted_and_the_drain_co
     .fetch_all(app.db())
     .await
     .unwrap();
-    assert!(not_ack.is_empty(), "every document reached ACK: {not_ack:?}");
+    assert!(
+        not_ack.is_empty(),
+        "every document reached ACK: {not_ack:?}"
+    );
     let (_, sfn, _) = doc_by_lnd(app.db(), held.0).await;
     assert_eq!(sfn.as_deref(), Some("SFN-S1"));
 }
