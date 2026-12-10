@@ -1119,12 +1119,19 @@ async fn t9b_a_sent_sale_superseded_by_the_next_sale_completes_at_the_start() {
         signing_ctx: &ctx,
         fn_sign: &sign,
     });
+    let last_calls_before = tax.last_calls.load(Ordering::SeqCst);
     app.reconcile_pending_with(runtime)
         .await
         .expect("the start reconciles");
     assert_eq!(doc_state_by_lnd(app.db(), 1).await, "ACK");
     assert_eq!(doc_state_by_lnd(app.db(), 2).await, "ACK");
     assert_eq!(tax.sends(), 2, "no re-send, ever");
+    assert_eq!(
+        tax.last_calls.load(Ordering::SeqCst) - last_calls_before,
+        1,
+        "the start asked lastChk once (the SENT probe): an answered probe is wire contact, so the \
+         start's tip guard does not ask again (DispatchHistogram::answered_wire_contact)"
+    );
 }
 
 /// The latest check is NOT readable as ours (an id of ours, but content that is no attached CMS of
