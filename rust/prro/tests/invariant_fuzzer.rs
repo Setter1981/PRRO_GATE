@@ -9011,3 +9011,96 @@ async fn p01g_operator_accepted_after_restart_seed_advance_must_match_the_model(
     )
     .await;
 }
+
+// ── A SENT document whose tax-service tip moved on to a newer check of OURS ─────────────────────
+//
+// Fuzzer find (CI seed `cc efcfbe82…`, the unmutated baseline of a mutation shard merged with
+// main): `[Crash(Kvt1), Replenish(Granted), Reboot, OnlineZReport([Superseded])]` → the Z was
+// refused `Z_QUIESCENCE_PENDING` where the model predicted an issued Z.
+//
+// The sale was ACCEPTED by the tax service (send answered with its fiscal number → SENT, the
+// online issuance moment), but the crash came before its `lastChk` confirmation was recorded. A
+// code request (T=112) was then granted: the tax service chain-checks it (its `<MAC>` is the sale's
+// hash), so its latest check became the code request. At the start the SENT probe compared ids
+// only: the code request's id is none of our documents → "foreign tip" → the sale went
+// `REQUIRES_MANUAL_RECONCILIATION`, which (online, fiscal number set) blocks Z quiescence with no
+// operator path out. The twin: the NEXT SALE lands before the probe → "superseded" → the sale
+// rested `SENT` for good, also blocking the Z.
+//
+// The tax service's latest check is the delivered tip of our own chain, strictly newer than the
+// sale, so the sale is proven held (every link above it was chain-checked by the tax service):
+// it completes `SENT → ACK` with no re-send (`boot_phase::held_by_newer_chain_check`). These
+// pins drive the real flow through the full per-step oracle stack.
+
+/// Every op through `harness_step` (the per-op oracle stack), then the real document states.
+async fn steps_then_states(
+    ctx: &mut interp::FuzzCtx,
+    model: &mut RefModel,
+    st: &mut CrashState,
+    ops: &[Op],
+) -> Vec<(i64, String)> {
+    for op in ops {
+        let _ = harness_step(ctx, model, op, st).await;
+    }
+    ctx.read_doc_states_by_lnd().await
+}
+
+/// Sale accepted → crash before its KVT1 was recorded → code request granted → start: the sale
+/// completes at the start, and the Z is accepted.
+#[tokio::test]
+async fn a_sent_sale_superseded_by_a_granted_code_request_completes_at_the_start_and_the_z_closes()
+{
+    let mut ctx = interp::FuzzCtx::new_online_open_shift().await;
+    let mut model = RefModel::new_online_open_shift();
+    let mut st = CrashState::default();
+    let states = steps_then_states(
+        &mut ctx,
+        &mut model,
+        &mut st,
+        &[
+            Op::Crash(Stage::Kvt1),
+            Op::Replenish(ReplenishLeaf::Granted),
+            Op::Reboot,
+        ],
+    )
+    .await;
+    assert_eq!(
+        states,
+        vec![(1, "ACK".to_string())],
+        "the tax service's latest check is our code request, which chains from the sale: the sale \
+         is proven held and must complete at the start (not REQUIRES_MANUAL_RECONCILIATION)"
+    );
+    let states = steps_then_states(
+        &mut ctx,
+        &mut model,
+        &mut st,
+        &[Op::OnlineZReport(DpsScript::ack_path())],
+    )
+    .await;
+    assert_eq!(
+        states,
+        vec![(1, "ACK".to_string()), (2, "ACK".to_string())],
+        "with the sale complete the Z must be accepted"
+    );
+    settle_and_scan(&mut ctx, st.pending_crash).await;
+}
+
+// The twin (the NEXT SALE lands before the probe) is pinned in `held_send_auto_accept.rs` (T9),
+// not here: this simulated tax service gives every document the same fiscal number
+// (`interp.rs` `SERVER_FISCAL_NO`) and echoes sales as short non-CMS bytes, so the first sale's
+// probe "matches" the second sale's id and holds on implausible KVT1 evidence — it cannot present
+// the production shape (a different id, our signed content).
+
+/// The minimal failing sequence of seed `cc efcfbe82…`, through the generative driver.
+#[test]
+fn seed_efcfbe82_sent_sale_then_code_request_then_start_then_z() {
+    drive(
+        &[
+            Op::Crash(Stage::Kvt1),
+            Op::Replenish(ReplenishLeaf::Granted),
+            Op::Reboot,
+            Op::OnlineZReport(DpsScript(vec![WireResponse::Superseded])),
+        ],
+        false,
+    );
+}

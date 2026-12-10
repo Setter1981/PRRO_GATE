@@ -192,6 +192,17 @@ Manual recon ("ЧП из ЧП" per `feedback_manual_recon_catastrophe` memory + 
 
 Every Manual landing → Critical audit + forensic snapshot capture (§8.1) + ≤60s out-of-band operator pager (§8.2).
 
+**Вихід зі стану ручної звірки після рішення оператора (operator decisions 2026-12-09).** Зміна, що
+потрапила в `RequiresManualReconciliation` через відмову ДПС на офлайн-документі під час дренажу, і
+чий офлайн-хвіст оператор визнав `NotAcceptedOffline` (`resolve-operator-pending`: наступні документи
+скасовано, сид відкочено, `chain_superseded_at`), закривається **старшим касиром**: його `Z_REPORT`
+спершу повертає зміну в `Opened` (`services::reconciliation::shift_release`), далі звичайний Z закриває
+її в ДПС. Звільнення fail-closed за кожною передумовою (нічого з зміни не в дорозі й не недоставлено,
+сид = вершина ланцюга, останній чек ДПС = наша вершина — інакше відмова з кодом і WARNING
+`SHIFT_RELEASE_REFUSED`); CRITICAL `SHIFT_RELEASED_FROM_MANUAL_RECONCILIATION` перелічує чеки, яких ДПС
+не прийняла — касир перевидає їх онлайн. Z рахує лише прийняте ДПС. Звичайний касир, будь-який інший
+запит чи інший шлях зі стану не виводять (spec M3b §3.5 / §4.5 / §15 Q2 amendment).
+
 ### INV-20 — Канал подання чека є частиною фіскального маршруту і повинен бути в аудиті
 Кожен фіскальний документ повинен мати записаний `submission_channel`, `backend_profile_id`, `transport_profile_id`.
 

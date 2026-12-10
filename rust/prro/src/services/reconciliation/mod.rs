@@ -37,6 +37,7 @@ pub mod operator_completion;
 pub mod reservation_boot_pass;
 pub mod runtime;
 pub mod sent_not_found;
+pub mod shift_release;
 pub mod tip_block;
 
 pub use guard::ReconcileGuard;

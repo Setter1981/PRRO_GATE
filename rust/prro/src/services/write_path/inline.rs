@@ -552,6 +552,107 @@ async fn escalate_orphaned_pending_drain_shift(
     }
 }
 
+/// The pre-step of a `Z_REPORT` (operator decision 2026-12-09): on a register whose shift is
+/// in `REQUIRES_MANUAL_RECONCILIATION`, a SENIOR cashier's Z first releases the shift
+/// ([`shift_release::release_after_ruling`] — every precondition, the tax service's tip
+/// check, the release in one transaction); `None` then lets the normal Z close it. Any other
+/// shift state → `None`, untouched. Not a senior cashier (the cached role, `cashier_roles`;
+/// an unknown role is an ordinary cashier) → refused `SHIFT_RELEASE_NEEDS_SENIOR_CASHIER`; a
+/// failed precondition → refused with its own code. Every refusal is pre-acquire: nothing
+/// minted, the inbox row `REJECTED` with one audit row.
+///
+/// Runs under the caller's per-register lease (invariant #2) and outside any write
+/// transaction — the release's tax-service call is made before its own transaction
+/// (invariant #1).
+///
+/// [`shift_release::release_after_ruling`]: crate::services::reconciliation::shift_release::release_after_ruling
+async fn release_for_senior_z(
+    pool: &SqlitePool,
+    dps: &dyn DpsChannel,
+    fn_sign: &CheckSignBlob,
+    row: &InboxRow,
+) -> Option<Result<FiscalOutcome, FiscalError>> {
+    use crate::services::reconciliation::shift_release::{self, ReleaseError};
+
+    // A read fault here falls through: the normal Z path reads node_state itself and the
+    // shift guard refuses a shift in manual reconciliation (fail-closed either way).
+    let shift_state: Option<String> =
+        sqlx::query_scalar("SELECT shift_state FROM node_state WHERE fiscal_number = ?")
+            .bind(&row.fiscal_number)
+            .fetch_optional(pool)
+            .await
+            .ok()
+            .flatten();
+    if shift_state.as_deref() != Some(ShiftState::RequiresManualReconciliation.as_str()) {
+        return None;
+    }
+    let internal = || async {
+        let fe = FiscalError::Internal {
+            request_id: row.request_id,
+            code: codes::Z_DISPATCH_INTERNAL,
+        };
+        match terminalise_inbox_pre_acquire(pool, row, "SHIFT_RELEASE_INTERNAL", code_of(&fe)).await
+        {
+            Ok(PreAcquireTerminalise::Terminalised) => Err(fe),
+            Ok(PreAcquireTerminalise::NotNew) => resolve_against_ledger(pool, row.request_id).await,
+            Err(e) => Err(e),
+        }
+    };
+    let cashier = row.signed_by_cashier_id.as_deref().unwrap_or("");
+    let senior = if cashier.is_empty() {
+        Ok(false)
+    } else {
+        crate::db::repositories::cashier_roles::is_senior(pool, &row.fiscal_number, cashier).await
+    };
+    match senior {
+        Ok(true) => {}
+        Ok(false) => {
+            return Some(
+                refuse_pre_acquire(
+                    pool,
+                    row,
+                    "SHIFT_RELEASE_REFUSED_NOT_SENIOR",
+                    codes::SHIFT_RELEASE_NEEDS_SENIOR_CASHIER,
+                )
+                .await,
+            )
+        }
+        Err(_) => return Some(internal().await),
+    }
+    match shift_release::release_after_ruling(pool, &row.fiscal_number, cashier, dps, fn_sign).await
+    {
+        Ok(released) => {
+            tracing::warn!(
+                target: "prro::services::write_path",
+                fiscal_number = %row.fiscal_number,
+                cashier = %cashier,
+                "{}",
+                shift_release::render_ruled_out(&row.fiscal_number, &released)
+            );
+            None
+        }
+        Err(ReleaseError::Refused(refusal)) => {
+            tracing::warn!(
+                target: "prro::services::write_path",
+                fiscal_number = %row.fiscal_number,
+                code = refusal.code(),
+                "the senior cashier's Z did not release the shift: {}",
+                refusal.message()
+            );
+            Some(refuse_pre_acquire(pool, row, "SHIFT_RELEASE_REFUSED_AT_Z", refusal.code()).await)
+        }
+        Err(ReleaseError::Internal(e)) => {
+            tracing::error!(
+                target: "prro::services::write_path",
+                fiscal_number = %row.fiscal_number,
+                error = %e,
+                "the shift release failed"
+            );
+            Some(internal().await)
+        }
+    }
+}
+
 /// Refuse a request BEFORE [`run`], for a caller that already knows it cannot be served
 /// (`inline_binding`: the named cashier cannot sign on this register). Same contract as
 /// the pre-acquire refusals inside `run`: under the caller's per-FN lease, the inbox row
@@ -691,6 +792,14 @@ pub async fn run(
             // `debug_assert(surface.is_err())` is superseded — the routing IS the
             // deliberate handling now.
             if ensure_full_z_surface_ready().is_ok() {
+                // Operator decision 2026-12-09: a senior cashier's Z on a shift left in
+                // manual reconciliation after the operator's ruling first releases the shift
+                // (`shift_release`); then the normal Z below closes it.
+                if row.operation_type == "Z_REPORT" {
+                    if let Some(refused) = release_for_senior_z(pool, dps, fn_sign, row).await {
+                        return refused;
+                    }
+                }
                 return run_z_dispatch(pool, pool_secure, dps, sign_ctx, fn_sign, row, budget_gate)
                     .await;
             }

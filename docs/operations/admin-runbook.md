@@ -99,6 +99,44 @@ After `prro admin reset-stop-mode`:
 
 Future M3+ HTTP/RPC admin endpoint exposed within running `prro serve` will be coordinated to clear in-memory state automatically.
 
+### 3.3 A shift in manual reconciliation after a ruling — the senior cashier closes it
+
+**Symptom**: the drain was refused on an offline document (`OFFLINE_DRAIN_HALTED_ESCALATE_MANUAL`),
+the register went `STOP_MODE`, the shift `REQUIRES_MANUAL_RECONCILIATION`; after
+`resolve-operator-pending --resolution not-accepted-offline` the register is `GOING_ONLINE` but every
+sale is refused and nothing (drain, convergence, restart) takes it further.
+
+**Steps** (operator decisions 2026-12-09):
+1. The ruling, as today: `prro admin resolve-operator-pending ... --resolution not-accepted-offline`
+   (service stopped), then start the service again.
+2. A **senior cashier** (the role the tax service holds — `cashier_roles`, refreshed by the service)
+   sends the shift close — a `Z_REPORT` — from the POS (or the console). The gateway first releases
+   the shift (`REQUIRES_MANUAL_RECONCILIATION → OPENED`, node `ONLINE`, the never-delivered offline
+   session `ABORTED`), then the normal Z closes it on the tax service.
+3. **Re-issue online** the receipts the tax service did not accept: they are listed in the CRITICAL
+   `SHIFT_RELEASED_FROM_MANUAL_RECONCILIATION` audit row (`ruled_out_receipts`: lnd, offline number,
+   time, total, items) and in the service log (WARN, "Receipts the tax service did not accept —
+   re-issue them online"). The Z counts only what the tax service accepted
+   (`next_z_preview` in the same row). Then open the next shift as usual.
+
+**Refusals** (the Z is refused, nothing changes, a WARNING `SHIFT_RELEASE_REFUSED` row names the
+code; HTTP 422 unless noted):
+
+| Code | Meaning | Action |
+|---|---|---|
+| `SHIFT_RELEASE_NEEDS_SENIOR_CASHIER` | the Z's cashier is not a senior cashier (or the role is unknown) | send the Z as a senior cashier |
+| `SHIFT_RELEASE_NODE_MODE` | the register is not `GOING_ONLINE`/`ONLINE` | resolve the stop / block first |
+| `SHIFT_RELEASE_DELIVERY_PENDING` | a delivery reservation is open or awaits a ruling | `resolve-operator-pending` |
+| `SHIFT_RELEASE_SHIFT_OPEN_NOT_ACCEPTED` | the shift was not opened online with the tax service | escalate (not covered) |
+| `SHIFT_RELEASE_CLOSE_DOCUMENT_PRESENT` | the shift already has a closing document | escalate |
+| `SHIFT_RELEASE_DOCUMENT_NOT_RULED_OUT` | a document of the shift is in flight / undelivered / not ruled on | let the drain finish or rule first |
+| `SHIFT_RELEASE_NO_RULING` | no ruling on the shift | `resolve-operator-pending` first |
+| `SHIFT_RELEASE_SEED_NOT_CHAIN_TIP` | the ledger's chain seed is not its tip | escalate (ledger repair) |
+| `SHIFT_RELEASE_TIP_DIVERGED` | the tax service's latest check is not our tip | escalate (divergence) |
+| `SHIFT_RELEASE_TAX_SERVICE_UNAVAILABLE` (503) | the tax service could not be asked | retry when it answers |
+| `SHIFT_RELEASE_SESSION_REACHED_TAX_SERVICE` | a document of the offline session was accepted — not supported yet | escalate |
+| `SHIFT_RELEASE_SESSION_UNDELIVERED` | the offline session still has a document to deliver | let the drain finish |
+
 ---
 
 ## 4. Audit event glossary

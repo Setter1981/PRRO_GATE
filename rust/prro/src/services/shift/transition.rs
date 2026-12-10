@@ -70,6 +70,30 @@ pub async fn apply_shift_transition(
     Ok(outcome)
 }
 
+/// The release of a shift out of `REQUIRES_MANUAL_RECONCILIATION` back to `OPENED`
+/// (operator-only seam #3, [`shifts::release_from_manual_reconciliation_tx`]) AND the
+/// `node_state` projection mirror, inside the caller's envelope — the same pairing as
+/// [`apply_shift_transition`], for the one move the whitelist deliberately does not hold.
+/// Sole caller: `services::reconciliation::shift_release`.
+pub async fn release_shift_from_manual_reconciliation(
+    tx: &mut WriteTxConn<'_>,
+    fiscal_number: &str,
+    shift_id: ShiftId,
+) -> anyhow::Result<TransitionOutcome> {
+    let outcome = shifts::release_from_manual_reconciliation_tx(tx, shift_id).await?;
+    if let TransitionOutcome::Applied = outcome {
+        mirror_projection_tx(
+            tx,
+            fiscal_number,
+            shift_id,
+            ShiftState::RequiresManualReconciliation,
+            ShiftState::Opened,
+        )
+        .await?;
+    }
+    Ok(outcome)
+}
+
 /// Force an orphan shift row to `ERROR` (raw, bypassing the §4.1
 /// whitelist and the operator force seam).
 ///

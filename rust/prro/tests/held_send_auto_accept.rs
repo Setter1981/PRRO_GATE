@@ -1044,6 +1044,270 @@ async fn t8b_a_hold_restored_by_the_nc03_boot_rebuild_stays_held() {
     assert_hold_untouched(&app, 1, res).await;
 }
 
+// ─── T9: a SENT sale whose latest check moved on to a NEWER check of ours completes ───
+//
+// A sale the tax service accepted rests `SENT` when its `lastChk` confirmation did not come back
+// (here: the confirm's `lastChk` fails). If the next sale lands first, the tax service's latest check
+// is that newer sale — the SENT probe used to call this "superseded" and leave the first sale `SENT`
+// for good (its own `lastChk` answer can never come back), blocking the shift's Z. The latest check
+// is our delivered chain tip, strictly newer than the first sale, and the tax service chain-checks
+// every check: the first sale is proven held and must complete — at the convergence tick and at a
+// start alike (one shared arm), with no re-send.
+
+/// First sale accepted as `SFN-1` but its confirmation fails (rests `SENT`); the second sale is
+/// accepted as `SFN-2` and reaches `ACK`.
+async fn first_sent_second_acked(app: &App, tax: &TaxService) {
+    tax.will(Send::Accept("SFN-1"));
+    tax.script_last(Err(DpsError::Transport(
+        "the confirmation's lastChk did not come back".into(),
+    )));
+    let _ = sell(app, tax, 1).await;
+    assert_eq!(
+        doc_state_by_lnd(app.db(), 1).await,
+        "SENT",
+        "the first sale was accepted, its confirmation is missing"
+    );
+    tax.will(Send::Accept("SFN-2"));
+    sell(app, tax, 2).await.expect("the next sale is accepted");
+    assert_eq!(doc_state_by_lnd(app.db(), 2).await, "ACK");
+}
+
+#[tokio::test]
+async fn t9a_a_sent_sale_superseded_by_the_next_sale_completes_at_the_convergence_tick() {
+    let (_dir, app) = boot_app().await;
+    seed_online_register(app.db()).await;
+    let tax = TaxService::new();
+    first_sent_second_acked(&app, &tax).await;
+
+    let (ctx, sign) = view(&tax);
+    let v = RuntimeView {
+        dps: tax.as_ref(),
+        signing_ctx: &ctx,
+        fn_sign: &sign,
+    };
+    let summary = app
+        .converge_online_for_fn(FN, &v)
+        .await
+        .expect("convergence tick");
+    assert_eq!(
+        doc_state_by_lnd(app.db(), 1).await,
+        "ACK",
+        "the tax service's latest check is our next sale, which chains from the first: the first \
+         sale is held and must complete, not rest SENT for good"
+    );
+    assert_eq!(summary.acked_held_by_newer_chain_check, 1);
+    assert_eq!(tax.sends(), 2, "no re-send, ever");
+    let proof = audits(app.db(), "SENT_HELD_BY_NEWER_CHAIN_CHECK").await;
+    assert_eq!(proof.len(), 1, "the completion is recorded once");
+    assert!(
+        proof[0].1.contains("\"dps_tip_id\":\"SFN-2\""),
+        "the record names the check that proved it: {}",
+        proof[0].1
+    );
+}
+
+#[tokio::test]
+async fn t9b_a_sent_sale_superseded_by_the_next_sale_completes_at_the_start() {
+    let (_dir, app) = boot_app().await;
+    seed_online_register(app.db()).await;
+    let tax = TaxService::new();
+    first_sent_second_acked(&app, &tax).await;
+
+    let (ctx, sign) = view(&tax);
+    let runtime = ReconciliationRuntime::single_fn(RuntimeView {
+        dps: tax.as_ref(),
+        signing_ctx: &ctx,
+        fn_sign: &sign,
+    });
+    let last_calls_before = tax.last_calls.load(Ordering::SeqCst);
+    app.reconcile_pending_with(runtime)
+        .await
+        .expect("the start reconciles");
+    assert_eq!(doc_state_by_lnd(app.db(), 1).await, "ACK");
+    assert_eq!(doc_state_by_lnd(app.db(), 2).await, "ACK");
+    assert_eq!(tax.sends(), 2, "no re-send, ever");
+    assert_eq!(
+        tax.last_calls.load(Ordering::SeqCst) - last_calls_before,
+        1,
+        "the start asked lastChk once (the SENT probe): an answered probe is wire contact, so the \
+         start's tip guard does not ask again (DispatchHistogram::answered_wire_contact)"
+    );
+}
+
+/// The latest check is NOT readable as ours (an id of ours, but content that is no attached CMS of
+/// our chain): no proof — the first sale keeps its existing "superseded" hold at `SENT`.
+#[tokio::test]
+async fn t9c_an_unreadable_newer_check_proves_nothing_and_the_sale_stays_sent() {
+    let (_dir, app) = boot_app().await;
+    seed_online_register(app.db()).await;
+    let tax = TaxService::new();
+    first_sent_second_acked(&app, &tax).await;
+
+    tax.script_last(Ok(ack("SFN-2", vec![0xDE; 64])));
+    let (ctx, sign) = view(&tax);
+    let v = RuntimeView {
+        dps: tax.as_ref(),
+        signing_ctx: &ctx,
+        fn_sign: &sign,
+    };
+    app.converge_online_for_fn(FN, &v)
+        .await
+        .expect("convergence tick");
+    assert_eq!(doc_state_by_lnd(app.db(), 1).await, "SENT");
+    assert!(audits(app.db(), "SENT_HELD_BY_NEWER_CHAIN_CHECK")
+        .await
+        .is_empty());
+    assert_eq!(audits(app.db(), "TIP_SUPERSEDED").await.len(), 1);
+}
+
+// ─── T10: the KVT1 twin — a sale resting at KVT1 superseded by the next sale completes ───
+//
+// The start moves a resting `SENT` sale to `KVT1` (its own `lastChk` answer is its KVT1 evidence)
+// and stops there; the convergence tick takes it to `ACK` with a second `lastChk`. If the next sale
+// lands before that tick, the tick's `lastChk` returns the newer sale: "superseded", held at `KVT1`
+// for good — blocking the shift's Z. The newer check is our delivered chain tip, strictly newer than
+// the first sale: the first sale is proven held and must complete with the KVT1 evidence it has.
+
+#[tokio::test]
+async fn t10_a_kvt1_sale_superseded_by_the_next_sale_completes_at_the_tick_and_the_z_may_close() {
+    let (_dir, app) = boot_app().await;
+    seed_online_register(app.db()).await;
+    let tax = TaxService::new();
+    tax.will(Send::Accept("SFN-1"));
+    tax.script_last(Err(DpsError::Transport(
+        "the confirmation's lastChk did not come back".into(),
+    )));
+    let _ = sell(&app, &tax, 1).await;
+    assert_eq!(doc_state_by_lnd(app.db(), 1).await, "SENT");
+
+    // The start: its probe finds the sale itself as the latest check → KVT1 (and stops there).
+    let (ctx, sign) = view(&tax);
+    let v = RuntimeView {
+        dps: tax.as_ref(),
+        signing_ctx: &ctx,
+        fn_sign: &sign,
+    };
+    app.reconcile_pending_with(ReconciliationRuntime::single_fn(RuntimeView {
+        dps: tax.as_ref(),
+        signing_ctx: &ctx,
+        fn_sign: &sign,
+    }))
+    .await
+    .expect("the start reconciles");
+    assert_eq!(doc_state_by_lnd(app.db(), 1).await, "KVT1");
+    let own_kvt1: Vec<u8> = sqlx::query_scalar(
+        "SELECT df.content FROM document_files df JOIN fiscal_documents fd \
+           ON fd.document_id = df.document_id \
+         WHERE fd.fiscal_number = ? AND fd.lnd = 1 AND df.kind = 'KVT1_RAW'",
+    )
+    .bind(FN)
+    .fetch_one(app.db())
+    .await
+    .unwrap();
+
+    // The next sale lands before the first convergence tick.
+    tax.will(Send::Accept("SFN-2"));
+    sell(&app, &tax, 2)
+        .await
+        .expect("the next sale is accepted");
+    assert_eq!(doc_state_by_lnd(app.db(), 2).await, "ACK");
+
+    let summary = app
+        .converge_online_for_fn(FN, &v)
+        .await
+        .expect("convergence tick");
+    assert_eq!(
+        doc_state_by_lnd(app.db(), 1).await,
+        "ACK",
+        "the tax service's latest check is our next sale, which chains from the first: the first \
+         sale is held and must complete, not rest KVT1 for good"
+    );
+    assert_eq!(summary.acked_held_by_newer_chain_check, 1);
+    assert_eq!(summary.superseded_held_kvt1, 0, "completed, not held");
+    assert_eq!(tax.sends(), 2, "no re-send, ever");
+    let kvt1_after: Vec<u8> = sqlx::query_scalar(
+        "SELECT df.content FROM document_files df JOIN fiscal_documents fd \
+           ON fd.document_id = df.document_id \
+         WHERE fd.fiscal_number = ? AND fd.lnd = 1 AND df.kind = 'KVT1_RAW'",
+    )
+    .bind(FN)
+    .fetch_one(app.db())
+    .await
+    .unwrap();
+    assert_eq!(
+        kvt1_after, own_kvt1,
+        "the KVT1 evidence is the sale's own (from the start's probe), kept as it was"
+    );
+    assert_eq!(
+        audits(app.db(), "KVT1_HELD_BY_NEWER_CHAIN_CHECK")
+            .await
+            .len(),
+        1,
+        "the completion is recorded once"
+    );
+
+    // The Z's quiescence gate — the one that refused `Z_QUIESCENCE_PENDING` — is clear.
+    let shift_id: ShiftId = {
+        let s: DbShiftId =
+            sqlx::query_scalar("SELECT current_shift_id FROM node_state WHERE fiscal_number = ?")
+                .bind(FN)
+                .fetch_one(app.db())
+                .await
+                .unwrap();
+        s.0
+    };
+    assert_eq!(
+        prro::runtime::ingress::z_builder::quiesce_shift_before_z(app.db(), FN, shift_id)
+            .await
+            .unwrap(),
+        prro::runtime::ingress::z_builder::QuiescenceOutcome::Clear,
+        "no receipt of the shift is left in flight: the Z may aggregate"
+    );
+}
+
+/// The newer check is NOT readable as ours: no proof — the KVT1 sale keeps its existing
+/// "superseded" hold.
+#[tokio::test]
+async fn t10b_an_unreadable_newer_check_keeps_the_kvt1_hold() {
+    let (_dir, app) = boot_app().await;
+    seed_online_register(app.db()).await;
+    let tax = TaxService::new();
+    tax.will(Send::Accept("SFN-1"));
+    tax.script_last(Err(DpsError::Transport("lost".into())));
+    let _ = sell(&app, &tax, 1).await;
+    let (ctx, sign) = view(&tax);
+    app.reconcile_pending_with(ReconciliationRuntime::single_fn(RuntimeView {
+        dps: tax.as_ref(),
+        signing_ctx: &ctx,
+        fn_sign: &sign,
+    }))
+    .await
+    .expect("the start reconciles");
+    assert_eq!(doc_state_by_lnd(app.db(), 1).await, "KVT1");
+    tax.will(Send::Accept("SFN-2"));
+    sell(&app, &tax, 2)
+        .await
+        .expect("the next sale is accepted");
+
+    // The tick's confirm sees SFN-2 (superseded); the follow-up answer is unreadable.
+    tax.script_last(Ok(ack("SFN-2", vec![0xDE; 64])));
+    tax.script_last(Ok(ack("SFN-2", vec![0xDE; 64])));
+    let v = RuntimeView {
+        dps: tax.as_ref(),
+        signing_ctx: &ctx,
+        fn_sign: &sign,
+    };
+    let summary = app
+        .converge_online_for_fn(FN, &v)
+        .await
+        .expect("convergence tick");
+    assert_eq!(doc_state_by_lnd(app.db(), 1).await, "KVT1");
+    assert_eq!(summary.superseded_held_kvt1, 1);
+    assert!(audits(app.db(), "KVT1_HELD_BY_NEWER_CHAIN_CHECK")
+        .await
+        .is_empty());
+}
+
 // ─── The pure verdict ───
 
 #[test]
