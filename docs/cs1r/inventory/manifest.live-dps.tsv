@@ -1691,6 +1691,8 @@ live-dps	prro	prro::invariant_fuzzer	phase_d_model_and_harness_agree_across_an_a
 live-dps	prro	prro::invariant_fuzzer	phase_d_model_names_a_fresh_peer_tip_per_ambiguous_replenish	false
 live-dps	prro	prro::invariant_fuzzer	phase_d_the_fenced_replenish_never_reaches_dps_so_the_chains_stay_together	false
 live-dps	prro	prro::invariant_fuzzer	regression_6hl_operator_release_brings_the_cash_leg_into_the_drawer	false
+live-dps	prro	prro::invariant_fuzzer	regression_crash_after_sign_behind_operator_release_rests_no_signed_doc	false
+live-dps	prro	prro::invariant_fuzzer	regression_crash_after_sign_behind_operator_release_rests_no_signed_doc_multi_fn	false
 live-dps	prro	prro::invariant_fuzzer	regression_crash_held_send_accepted_cash_admits_epz	false
 live-dps	prro	prro::invariant_fuzzer	regression_crash_held_send_accepted_cash_carries_through_z	false
 live-dps	prro	prro::invariant_fuzzer	regression_crash_held_send_accepted_counts_its_cash_leg	false
@@ -1709,6 +1711,7 @@ live-dps	prro	prro::invariant_fuzzer	teeth_6hl_adopt_rescopes_cash_legs_to_the_r
 live-dps	prro	prro::invariant_fuzzer	teeth_6hl_turnover_matches_prod_counted_in_turnover	false
 live-dps	prro	prro::invariant_fuzzer	teeth_aud_k8_1_rmr_redrive_makes_no_new_wire_call	false
 live-dps	prro	prro::invariant_fuzzer	teeth_b10_reverted_begin_chain_reddens_ledger_delta	false
+live-dps	prro	prro::invariant_fuzzer	teeth_boot_aborts_signed_doc_stranded_by_mid_pass_stop	false
 live-dps	prro	prro::invariant_fuzzer	teeth_cross_shift_cash_carry_epz_after_z_reopen	false
 live-dps	prro	prro::invariant_fuzzer	teeth_d1_gapless_reissue_not_flagged	false
 live-dps	prro	prro::invariant_fuzzer	teeth_d1_next_lnd_predicts_db	false
