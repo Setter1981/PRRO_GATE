@@ -3428,6 +3428,8 @@ test-support	prro_crypto	prro_crypto	cms::builder::tests::test_cms_with_real_dst
 test-support	prro_crypto	prro_crypto	cms::builder::tests::test_sign_detached_with_content_digest	false
 test-support	prro_crypto	prro_crypto	cms::builder::tests::test_sign_with_lt_embeds_revocation_values_and_tst	false
 test-support	prro_crypto	prro_crypto	cms::builder::tests::test_sign_with_tst_embeds_unsigned_attribute	false
+test-support	prro_crypto	prro_crypto	cms::cmp::tests::a_lookup_sends_the_gateways_own_user_agent	false
+test-support	prro_crypto	prro_crypto	cms::cmp::tests::a_web_page_from_the_ca_is_reported_as_a_web_page	false
 test-support	prro_crypto	prro_crypto	cms::cmp::tests::encode_produces_well_formed_iit_request	false
 test-support	prro_crypto	prro_crypto	cms::cmp::tests::encode_rejects_wrong_size_ski	false
 test-support	prro_crypto	prro_crypto	cms::cmp::tests::live_acskidd_lookup_roundtrips_ski	true
