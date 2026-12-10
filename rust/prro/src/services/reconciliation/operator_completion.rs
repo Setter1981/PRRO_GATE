@@ -85,6 +85,19 @@ pub async fn complete_operator_resolution(
     reservation_id: ReservationId,
     resolution: OperatorResolution,
 ) -> Result<CompletionResult, OperatorCompletionError> {
+    complete_operator_resolution_as(tx, reservation_id, resolution, None).await
+}
+
+/// [`complete_operator_resolution`] with the `actor` recorded on its `OPERATOR_COMPLETION` audit row.
+/// `None` is the operator at the CLI (unchanged); bd `PRRO_GATE-6bj` step 2's automatic resolution
+/// passes `system:held-resolver` (`held_resolution::HELD_RESOLVER_ACTOR`). One implementation, two
+/// entries — the only difference is the attribution.
+pub async fn complete_operator_resolution_as(
+    tx: &mut WriteTxConn<'_>,
+    reservation_id: ReservationId,
+    resolution: OperatorResolution,
+    actor: Option<&str>,
+) -> Result<CompletionResult, OperatorCompletionError> {
     // 1. The reservation's document + FN (the core re-reads the reservation; this is for the
     //    shift-projection decision, which the core intentionally does NOT make).
     let res: Option<(Vec<u8>, String)> = sqlx::query_as(
@@ -169,7 +182,7 @@ pub async fn complete_operator_resolution(
         &entity,
         "OPERATOR_COMPLETION",
         Severity::Critical,
-        None,
+        actor,
         Some(&payload),
     )
     .await

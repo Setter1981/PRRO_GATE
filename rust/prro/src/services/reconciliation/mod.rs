@@ -27,6 +27,9 @@ pub mod guard;
 /// bd `PRRO_GATE-6bj` step 1 — ask DPS what it holds while a transient outcome is HELD, and record
 /// the answer. Read-only by construction: no document transition, no `send_chk`, no mode change.
 pub mod held_evidence_probe;
+/// bd `PRRO_GATE-6bj` step 2, slice 1 — resolve a held send `Accepted` when the tax service's latest
+/// check is provably OUR document (content hash); every other answer keeps the hold. Never sends.
+pub mod held_resolution;
 pub mod inbox_reaper;
 pub mod last_chk_probe;
 pub mod online_convergence;
