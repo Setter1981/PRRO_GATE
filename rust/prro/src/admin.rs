@@ -401,6 +401,14 @@ pub struct ResolveOutcome {
     pub document_state_after: Option<String>,
 }
 
+impl ResolveOutcome {
+    /// An `Accepted` ruling whose document could not be confirmed with the tax service right
+    /// away (no convergence result): the running service confirms it later.
+    pub fn accepted_but_unconfirmed(&self) -> bool {
+        self.server_fiscal_no.is_some() && self.document_state_after.is_none()
+    }
+}
+
 /// A′.3 PR-O1 — outcome of a successful `go_offline` (the mode flip +
 /// atomic offline-session open).
 #[derive(Debug)]
@@ -2804,6 +2812,28 @@ pub async fn run_recheck_tip(
 
 #[cfg(test)]
 mod tests {
+    fn resolve_outcome(sfn: Option<&str>, after: Option<&str>) -> super::ResolveOutcome {
+        super::ResolveOutcome {
+            fiscal_number: "4001601370".into(),
+            reservation_id_hex: "00".into(),
+            applied: true,
+            mode_target: "ONLINE",
+            seed_advanced: sfn.is_some(),
+            server_fiscal_no: sfn.map(str::to_string),
+            cancelled_cohort_count: 0,
+            orphaned_shift_escalated: false,
+            document_state_after: after.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn only_an_accepted_document_without_a_confirmation_is_reported_unconfirmed() {
+        assert!(resolve_outcome(Some("SFN-1"), None).accepted_but_unconfirmed());
+        assert!(!resolve_outcome(Some("SFN-1"), Some("ACK")).accepted_but_unconfirmed());
+        assert!(!resolve_outcome(None, None).accepted_but_unconfirmed());
+        assert!(!resolve_outcome(None, Some("ACK")).accepted_but_unconfirmed());
+    }
+
     use super::*;
 
     /// Helper для test harness — minimal pool з migrations applied.

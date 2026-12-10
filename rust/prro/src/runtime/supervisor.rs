@@ -1410,8 +1410,7 @@ fn spawn_held_probe_loop(
             crate::services::reconciliation::held_resolution::HELD_RESOLVE_TICK_INTERVAL,
         );
         iv.set_missed_tick_behavior(MissedTickBehavior::Skip);
-        let mut backoff: std::collections::HashMap<String, tokio::time::Instant> =
-            std::collections::HashMap::new();
+        let mut backoff = HeldProbeBackoff::default();
         // F1 INVARIANT: `Ok(())` only (on watch-exit); per-FN errors are logged-and-skipped
         // inside the tick, never propagated — same contract as every sibling loop.
         loop {
@@ -1441,12 +1440,41 @@ fn spawn_held_probe_loop(
 /// bd 6bj step 2: each FN goes through [`App::resolve_held_for_fn`] (the step-1 probe + audit, then
 /// an automatic `Accepted` only when the tax service provably holds our document). A failed probe
 /// (`Indeterminate`: transport, decode, `-4`, …) puts the FN on the five-minute backoff.
+/// The held-probe tick's per-register backoff: a failed probe (`Indeterminate` — transport,
+/// decode, `-4`, …) leaves the register alone until `now + interval`; any other outcome clears it.
+#[derive(Debug, Default)]
+struct HeldProbeBackoff {
+    until: std::collections::HashMap<String, tokio::time::Instant>,
+}
+
+impl HeldProbeBackoff {
+    /// Whether the register is still waiting out a failed probe at `now`.
+    fn is_waiting(&self, fn_id: &str, now: tokio::time::Instant) -> bool {
+        self.until.get(fn_id).is_some_and(|until| now < *until)
+    }
+
+    /// Record one probe's outcome for the register.
+    fn record(
+        &mut self,
+        fn_id: &str,
+        failed: bool,
+        now: tokio::time::Instant,
+        interval: std::time::Duration,
+    ) {
+        if failed {
+            self.until.insert(fn_id.to_string(), now + interval);
+        } else {
+            self.until.remove(fn_id);
+        }
+    }
+}
+
 async fn held_probe_tick(
     app: &App,
     registry: &BindingsRegistry,
     fn_ids: &[String],
     shutdown: &watch::Receiver<bool>,
-    backoff: &mut std::collections::HashMap<String, tokio::time::Instant>,
+    backoff: &mut HeldProbeBackoff,
 ) {
     use crate::services::reconciliation::held_evidence_probe::HELD_PROBE_TICK_INTERVAL;
     use crate::services::reconciliation::held_resolution::{HeldOutcome, KeepReason};
@@ -1455,10 +1483,7 @@ async fn held_probe_tick(
         if *shutdown.borrow() {
             return;
         }
-        if backoff
-            .get(fn_id)
-            .is_some_and(|until| tokio::time::Instant::now() < *until)
-        {
+        if backoff.is_waiting(fn_id, tokio::time::Instant::now()) {
             continue;
         }
         let Some(b) = registry.get(fn_id) else {
@@ -1483,17 +1508,15 @@ async fn held_probe_tick(
         };
         match app.resolve_held_for_fn(fn_id, &view).await {
             Ok(Some(resolution)) => {
-                if matches!(
-                    resolution.outcome,
-                    HeldOutcome::Kept(KeepReason::Indeterminate { .. })
-                ) {
-                    backoff.insert(
-                        fn_id.clone(),
-                        tokio::time::Instant::now() + HELD_PROBE_TICK_INTERVAL,
-                    );
-                } else {
-                    backoff.remove(fn_id);
-                }
+                backoff.record(
+                    fn_id,
+                    matches!(
+                        resolution.outcome,
+                        HeldOutcome::Kept(KeepReason::Indeterminate { .. })
+                    ),
+                    tokio::time::Instant::now(),
+                    HELD_PROBE_TICK_INTERVAL,
+                );
                 tracing::info!(
                     target: "prro::runtime::supervisor",
                     fiscal_number = fn_id,
@@ -1502,7 +1525,13 @@ async fn held_probe_tick(
                 );
             }
             Ok(None) => {
-                backoff.remove(fn_id);
+                // No hold rests: nothing to wait out.
+                backoff.record(
+                    fn_id,
+                    false,
+                    tokio::time::Instant::now(),
+                    HELD_PROBE_TICK_INTERVAL,
+                );
             }
             Err(e) => {
                 tracing::error!(
@@ -2120,5 +2149,37 @@ async fn probe_tick(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod held_probe_backoff_tests {
+    use super::HeldProbeBackoff;
+    use std::time::Duration;
+
+    #[test]
+    fn a_failed_probe_waits_out_exactly_the_interval_and_a_good_one_clears_it() {
+        let t0 = tokio::time::Instant::now();
+        let five = Duration::from_secs(300);
+        let mut b = HeldProbeBackoff::default();
+        assert!(!b.is_waiting("4001601370", t0), "nothing recorded yet");
+
+        b.record("4001601370", true, t0, five);
+        assert!(b.is_waiting("4001601370", t0), "right after the failure");
+        assert!(b.is_waiting("4001601370", t0 + Duration::from_secs(299)));
+        assert!(
+            !b.is_waiting("4001601370", t0 + five),
+            "the interval is over at exactly now + interval"
+        );
+        assert!(
+            !b.is_waiting("4001602958", t0),
+            "other registers are not held back"
+        );
+
+        b.record("4001601370", false, t0 + Duration::from_secs(1), five);
+        assert!(
+            !b.is_waiting("4001601370", t0 + Duration::from_secs(2)),
+            "an answered probe clears the backoff"
+        );
     }
 }

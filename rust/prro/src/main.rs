@@ -1036,7 +1036,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                             o.orphaned_shift_escalated,
                             o.document_state_after.as_deref().unwrap_or("-"),
                         );
-                        if o.server_fiscal_no.is_some() && o.document_state_after.is_none() {
+                        if o.accepted_but_unconfirmed() {
                             eprintln!(
                                 "prro admin resolve-operator-pending: the accepted document could \
                                  not be confirmed with the tax service now; the service confirms \
