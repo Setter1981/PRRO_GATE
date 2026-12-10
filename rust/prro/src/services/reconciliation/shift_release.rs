@@ -197,7 +197,11 @@ pub struct RuledOutReceipt {
     pub lnd: i64,
     pub doc_type: String,
     pub state: String,
+    /// Our internal ordinal of the consumed offline code — never shown as a number.
     pub offline_fiscal_no: Option<i64>,
+    /// The offline fiscal number the cashier and the customer see: the code the tax service
+    /// issued (`offline_codes.dps_code`), e.g. `Bh9nYI-5zwI`.
+    pub offline_code: Option<String>,
     pub business_ts: Option<String>,
     pub total_sum_kop: Option<i64>,
     pub items: Vec<ReceiptLine>,
@@ -229,12 +233,11 @@ pub fn render_ruled_out(fiscal_number: &str, released: &Released) -> String {
     }
     for r in &released.ruled_out {
         out.push_str(&format!(
-            "  lnd {} {} [{}] offline no {} at {} total {}\n",
+            "  lnd {} {} [{}] offline code {} at {} total {}\n",
             r.lnd,
             r.doc_type,
             r.state,
-            r.offline_fiscal_no
-                .map_or_else(|| "-".to_string(), |n| n.to_string()),
+            r.offline_code.as_deref().unwrap_or("-"),
             r.business_ts.as_deref().unwrap_or("-"),
             r.total_sum_kop.map_or_else(|| "-".to_string(), format_kop),
         ));
@@ -253,19 +256,22 @@ pub fn render_ruled_out(fiscal_number: &str, released: &Released) -> String {
 }
 
 fn format_kop(kop: i64) -> String {
-    format!("{}.{:02}", kop / 100, (kop % 100).abs())
+    let sign = if kop < 0 { "-" } else { "" };
+    let abs = kop.unsigned_abs();
+    format!("{sign}{}.{:02}", abs / 100, abs % 100)
 }
 
 /// `node_state` columns the preconditions read: mode, shift state, current shift id, chain seed.
 type NodeRow = (String, String, Option<Vec<u8>>, Option<Vec<u8>>);
 
-/// A shift document as the receipt listing reads it: lnd, type, state, offline number,
-/// business time, total, payload.
+/// A shift document as the receipt listing reads it: lnd, type, state, offline ordinal, the
+/// tax service's offline code, business time, total, payload.
 type ReceiptRow = (
     i64,
     String,
     String,
     Option<i64>,
+    Option<String>,
     Option<String>,
     Option<i64>,
     String,
@@ -485,8 +491,10 @@ async fn ruled_out_receipts(
     // ordering-justified: `lnd` is unique per register — a total order.
     let rows: Vec<ReceiptRow> =
         sqlx::query_as(
-            "SELECT lnd, doc_type, state, offline_fiscal_no, business_ts, total_sum_kop, \
-                    payload_json \
+            "SELECT lnd, doc_type, state, offline_fiscal_no, \
+                    (SELECT c.dps_code FROM offline_codes c \
+                      WHERE c.consumed_by_document_id = fiscal_documents.document_id), \
+                    business_ts, total_sum_kop, payload_json \
              FROM fiscal_documents WHERE fiscal_number = ? AND shift_id = ? \
                AND doc_type NOT IN ('OFFLINE_SESSION_BEGIN','OFFLINE_SESSION_END') \
                AND ( state = 'CANCELLED' \
@@ -500,7 +508,16 @@ async fn ruled_out_receipts(
     Ok(rows
         .into_iter()
         .map(
-            |(lnd, doc_type, state, offline_fiscal_no, business_ts, total_sum_kop, payload)| {
+            |(
+                lnd,
+                doc_type,
+                state,
+                offline_fiscal_no,
+                offline_code,
+                business_ts,
+                total_sum_kop,
+                payload,
+            )| {
                 let items = serde_json::from_str::<serde_json::Value>(&payload)
                     .ok()
                     .and_then(|v| v["items"].as_array().cloned())
@@ -518,6 +535,7 @@ async fn ruled_out_receipts(
                     doc_type,
                     state,
                     offline_fiscal_no,
+                    offline_code,
                     business_ts,
                     total_sum_kop,
                     items,
@@ -767,4 +785,127 @@ pub async fn release_after_ruling(
     })
     .await?;
     outcome.map_err(ReleaseError::Refused)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn amounts_print_as_hryvnias_with_the_sign_kept() {
+        assert_eq!(format_kop(100), "1.00");
+        assert_eq!(format_kop(15_005), "150.05");
+        assert_eq!(format_kop(0), "0.00");
+        assert_eq!(format_kop(-50), "-0.50");
+        assert_eq!(format_kop(-1_250), "-12.50");
+    }
+
+    #[test]
+    fn the_listing_names_each_receipt_by_the_tax_services_code_with_its_items() {
+        let released = Released {
+            shift_id_hex: "89ff".into(),
+            mode_before: "GOING_ONLINE".into(),
+            aborted_session: None,
+            expected_tip: "SFN-1".into(),
+            dps_last_chk_id: "SFN-1".into(),
+            matched_by: "SERVER_FISCAL_NO",
+            ruled_out: vec![RuledOutReceipt {
+                lnd: 46,
+                doc_type: "SELL".into(),
+                state: "REQUIRES_MANUAL_RECONCILIATION".into(),
+                offline_fiscal_no: Some(4),
+                offline_code: Some("Bh9nYI-5zwI".into()),
+                business_ts: Some("2026-12-09T18:14:11Z".into()),
+                total_sum_kop: Some(100),
+                items: vec![ReceiptLine {
+                    name: "Тестовий товар".into(),
+                    quantity_thousandths: 1_500,
+                    price_kop: 100,
+                    sum_kop: 150,
+                }],
+            }],
+        };
+        let text = render_ruled_out("4001601370", &released);
+        assert!(
+            text.contains("register 4001601370: shift 89ff released"),
+            "{text}"
+        );
+        assert!(
+            text.contains("lnd 46 SELL [REQUIRES_MANUAL_RECONCILIATION]"),
+            "{text}"
+        );
+        assert!(text.contains("offline code Bh9nYI-5zwI"), "{text}");
+        assert!(
+            !text.contains("offline code 4 "),
+            "the internal ordinal is not a number: {text}"
+        );
+        assert!(text.contains("total 1.00"), "{text}");
+        assert!(
+            text.contains("Тестовий товар x 1.500 @ 1.00 = 1.50"),
+            "{text}"
+        );
+        let none = Released {
+            ruled_out: vec![],
+            ..released
+        };
+        assert!(render_ruled_out("4001601370", &none).contains("(none)"));
+    }
+
+    #[test]
+    fn every_refusal_says_what_stops_the_release() {
+        let cases: Vec<(ReleaseRefused, &str)> = vec![
+            (
+                ReleaseRefused::NotInManualReconciliation {
+                    observed: "node_state OPENED".into(),
+                },
+                "not in manual reconciliation (node_state OPENED)",
+            ),
+            (
+                ReleaseRefused::NodeMode {
+                    mode: "STOP_MODE".into(),
+                },
+                "the register is STOP_MODE",
+            ),
+            (ReleaseRefused::DeliveryPending, "delivery reservation"),
+            (
+                ReleaseRefused::ShiftOpenNotAccepted,
+                "SHIFT_OPEN was not accepted",
+            ),
+            (
+                ReleaseRefused::CloseDocumentPresent {
+                    lnd: 7,
+                    state: "SENT".into(),
+                },
+                "closing document (lnd 7, SENT)",
+            ),
+            (
+                ReleaseRefused::NoRuling,
+                "no document of the shift was ruled out",
+            ),
+            (
+                ReleaseRefused::SeedNotChainTip,
+                "chain seed is not its chain tip",
+            ),
+            (ReleaseRefused::NoSubmittedTip, "no submitted document"),
+            (
+                ReleaseRefused::SessionReachedTaxService { lnd: 9 },
+                "accepted (lnd 9)",
+            ),
+            (
+                ReleaseRefused::SessionUndelivered {
+                    lnd: 11,
+                    state: "OFFLINE_LOCAL_ACK".into(),
+                },
+                "(lnd 11, OFFLINE_LOCAL_ACK)",
+            ),
+        ];
+        for (refusal, expected) in cases {
+            let message = refusal.message();
+            assert!(
+                message.contains(expected),
+                "{}: {message:?} does not say {expected:?}",
+                refusal.code()
+            );
+        }
+    }
 }

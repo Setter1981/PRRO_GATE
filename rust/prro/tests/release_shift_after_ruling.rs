@@ -1050,3 +1050,73 @@ fn the_release_seam_has_a_single_caller() {
         ));
     }
 }
+
+// ═══════════ the edges the mutation gate found unpinned (PR #459) ═══════════
+
+/// P1 reads BOTH the register's mirror and the shift row: a shift row that is not in manual
+/// reconciliation (a mirror drift) is not released even though `node_state` says it is.
+#[tokio::test]
+async fn p1_a_shift_row_out_of_manual_reconciliation_is_not_released() {
+    assert_refused(
+        false,
+        "UPDATE shifts SET state = 'OPENED' WHERE state = 'REQUIRES_MANUAL_RECONCILIATION'",
+        tax_service("SFN-1"),
+        "SHIFT_RELEASE_NOT_IN_MANUAL_RECONCILIATION",
+    )
+    .await;
+}
+
+/// The session to abort may rest OPEN or OPENING as well as DRAINING: each is aborted by the
+/// release, and the Z then closes the shift.
+async fn released_from_session_state(state: &str) {
+    let (_dir, app) = ruled_register(false).await;
+    let pool = app.db();
+    set_role(pool, CASHIER, true).await;
+    sqlx::query("UPDATE offline_sessions SET state = ? WHERE state = 'DRAINING'")
+        .bind(state)
+        .execute(pool)
+        .await
+        .expect("plant the session state");
+    assert_eq!(session_states(pool).await.last().unwrap(), state);
+    let z = z_by(&app, CASHIER, "idem-z-session", &z_accepting_tax_service()).await;
+    assert_eq!(
+        z,
+        Ok(DocState::Ack),
+        "released from a session resting {state}"
+    );
+    assert_eq!(session_states(pool).await.last().unwrap(), "ABORTED");
+    assert_eq!(node_shift_state(pool).await, "CLOSED");
+}
+
+#[tokio::test]
+async fn a_session_resting_open_is_aborted_by_the_release() {
+    released_from_session_state("OPEN").await;
+}
+
+#[tokio::test]
+async fn a_session_resting_opening_is_aborted_by_the_release() {
+    released_from_session_state("OPENING").await;
+}
+
+/// The receipts to re-issue carry the offline fiscal number the customer holds — the code the
+/// tax service issued — not our internal ordinal of it.
+#[tokio::test]
+async fn the_receipts_to_reissue_carry_the_tax_services_offline_code() {
+    let (_dir, app) = ruled_register(false).await;
+    let pool = app.db();
+    set_role(pool, CASHIER, true).await;
+    let z = z_by(&app, CASHIER, "idem-z-codes", &z_accepting_tax_service()).await;
+    assert_eq!(z, Ok(DocState::Ack));
+    let audit = release_audit(pool).await;
+    let receipts = audit["ruled_out_receipts"]
+        .as_array()
+        .expect("ruled_out_receipts listed");
+    assert!(!receipts.is_empty(), "{audit}");
+    for r in receipts {
+        let code = r["offline_code"].as_str().unwrap_or_default();
+        assert!(
+            code.starts_with("RS-CODE-"),
+            "each receipt names the tax service's code: {r}"
+        );
+    }
+}
