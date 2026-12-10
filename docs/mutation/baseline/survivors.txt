@@ -156,3 +156,4 @@ prro/src/runtime/ingress/replay.rs:227:17: delete field server_fiscal_no from st
 prro/src/services/offline_sync/backlog_drain.rs:2863:17: delete ! in ensure_and_drain_session_end
 prro/src/services/reconciliation/boot_phase.rs:150:5: replace abort_signed_on_offline_code_exhaustion -> anyhow::Result<bool> with Ok(false)
 prro/src/services/reconciliation/boot_phase.rs:150:5: replace abort_signed_on_offline_code_exhaustion -> anyhow::Result<bool> with Ok(true)
+prro/src/runtime/supervisor.rs:1479:5: replace held_probe_tick with ()

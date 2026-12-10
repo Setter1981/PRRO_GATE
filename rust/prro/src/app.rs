@@ -1084,6 +1084,27 @@ impl App {
         .await
     }
 
+    /// bd `PRRO_GATE-6bj` step 2 — one held-send resolution attempt for `fiscal_number` UNDER the A4
+    /// per-FN write-path gate, the same way [`Self::converge_online_for_fn`] takes it: the probe,
+    /// the `Accepted` completion and the convergence of that document all run while no sale of the
+    /// register can land in between. The gate is a `tokio::sync::Mutex`, not a SQL transaction, so
+    /// the `lastChk` calls stay outside every `with_immediate` (invariant #1). Shared by the
+    /// supervisor's held-probe loop and `prro admin check-held`.
+    pub async fn resolve_held_for_fn<'a>(
+        &self,
+        fiscal_number: &str,
+        view: &crate::services::reconciliation::RuntimeView<'a>,
+    ) -> anyhow::Result<Option<crate::services::reconciliation::held_resolution::HeldResolution>>
+    {
+        let _gate = self.acquire_fn_gate(fiscal_number).await;
+        crate::services::reconciliation::held_resolution::resolve_held_for_fn(
+            self.db(),
+            view,
+            fiscal_number,
+        )
+        .await
+    }
+
     /// T3 (RULING 3.4) — the UNCONDITIONAL shift-limit auto-Z for one FN.
     ///
     /// Reads the 24h shift budget against the injected `clock` (the SAME seam the
