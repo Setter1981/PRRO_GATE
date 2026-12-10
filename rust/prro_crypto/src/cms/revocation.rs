@@ -380,6 +380,7 @@ pub fn fetch_ocsp_response(
     // that answers HTTP→HTTPS from a misconfigured reverse proxy silently
     // breaks revocation checks and degrades CAdES-LT to CAdES-T.
     let agent = ureq::AgentBuilder::new()
+        .user_agent(crate::cms::HTTP_USER_AGENT)
         .timeout_connect(timeout)
         .timeout_read(timeout)
         .redirects(0)
@@ -414,6 +415,7 @@ pub fn fetch_ocsp_response(
 #[cfg(feature = "tsp_http")]
 pub fn fetch_crl(crl_url: &str, timeout: std::time::Duration) -> Result<Vec<u8>, RevocationError> {
     let agent = ureq::AgentBuilder::new()
+        .user_agent(crate::cms::HTTP_USER_AGENT)
         .timeout_connect(timeout)
         .timeout_read(timeout)
         .redirects(0)
