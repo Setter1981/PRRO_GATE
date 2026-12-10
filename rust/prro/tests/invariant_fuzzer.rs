@@ -7278,6 +7278,130 @@ fn regression_6hl_operator_release_brings_the_cash_leg_into_the_drawer() {
     );
 }
 
+/// Fuzzer find 2026-12-10 (`harness_online_seeded`, CI seed `01ead814…`, the generative twin of
+/// [`teeth_boot_aborts_signed_doc_stranded_by_mid_pass_stop`]): after an operator release of a
+/// held send, a crash right after signing the NEXT document must not leave that document
+/// `SIGNED` at the settled boundary when the start's own probe of the released one stops the
+/// register.
+#[test]
+fn regression_crash_after_sign_behind_operator_release_rests_no_signed_doc() {
+    drive(
+        &[
+            Op::OfflineSell,
+            Op::OperatorComplete(OperatorResolutionKind::Accepted),
+            Op::Crash(Stage::Sign),
+        ],
+        false,
+    );
+}
+
+/// The multi-register lane of the same find (CI `harness_multi_fn_online_seeded` failed in other
+/// shards): the start of a gateway with two registers runs the same per-register pass.
+#[test]
+fn regression_crash_after_sign_behind_operator_release_rests_no_signed_doc_multi_fn() {
+    drive_multi(
+        &[
+            (0, Op::OfflineSell),
+            (0, Op::OperatorComplete(OperatorResolutionKind::Accepted)),
+            (0, Op::Crash(Stage::Sign)),
+        ],
+        false,
+    );
+}
+
+/// A start whose OWN per-document pass stops the register must not strand a later, never-sent
+/// `SIGNED` document (the #192/P1 ledger pin: no document rests PREPARED/SIGNED/ENCRYPTED at a
+/// quiescent boundary).  Real flow, step by step:
+///   1. an online sale whose send fails ambiguously rests `SENDING` under a hold (STOP_MODE);
+///   2. the operator completes it `Accepted` → `SENT`, the chain seed advances onto it, ONLINE;
+///   3. the next sale is signed and the process dies before its send (`Crash(Sign)`);
+///   4. the start (`App::reconcile_pending_for`) probes the `SENT` document first; the tax service
+///      has no latest check → `NotFound` → that document goes to manual reconciliation and the
+///      register to STOP_MODE (CS-3 S7-1 F2) — IN THE MIDDLE of the per-document pass;
+///   5. the dispatcher then refuses the `SIGNED` sale with `NodeStopMode`.
+///
+/// Step 5 used to DEFER the sale (it rested `SIGNED`): the live write path aborts the same
+/// refusal (`inline::terminalise_inbox`), and a deferred one is worse than lost — once the
+/// operator lifts the stop and the register trades on, the seed moves past it and stage_send's
+/// pre-wire predecessor check refuses it on every later start, so it never leaves `SIGNED`.
+/// The start must abort it (`SIGNED → ABORTED`, never issued: an online document advances the
+/// seed only at SEND).
+#[tokio::test]
+async fn teeth_boot_aborts_signed_doc_stranded_by_mid_pass_stop() {
+    let mut ctx = interp::FuzzCtx::new_online_open_shift().await;
+
+    // 1. Held send (the empty wire script answers with a server-side failure).
+    let held = interp::run_op(&mut ctx, &Op::OfflineSell).await;
+    assert!(
+        matches!(
+            &held,
+            interp::RealOutcome::Doc(d) if d.doc_state == DocState::Sending
+        ),
+        "the online sale must rest SENDING under a hold, got {held:?}"
+    );
+    assert_eq!(ctx.read_node_mode().await, NodeMode::StopMode);
+
+    // 2. Operator: Accepted → SENT, ONLINE again.
+    let released = interp::run_op(
+        &mut ctx,
+        &Op::OperatorComplete(OperatorResolutionKind::Accepted),
+    )
+    .await;
+    assert!(
+        matches!(released, interp::RealOutcome::Released(_)),
+        "the operator completion must release the hold, got {released:?}"
+    );
+    assert_eq!(ctx.read_node_mode().await, NodeMode::Online);
+
+    // 3. The next sale is signed, then the process dies.
+    let crashed = interp::run_op(&mut ctx, &Op::Crash(Stage::Sign)).await;
+    assert!(
+        matches!(
+            crashed,
+            interp::RealOutcome::Crashed {
+                stage: Stage::Sign,
+                committed_state: Some(DocState::Signed),
+            }
+        ),
+        "Crash(Sign) must commit a SIGNED doc, got {crashed:?}"
+    );
+
+    // 4–5. The start.
+    let _ = interp::run_op(&mut ctx, &Op::Reboot).await;
+
+    assert_eq!(
+        ctx.read_node_mode().await,
+        NodeMode::StopMode,
+        "the NotFound probe of the SENT document stops the register"
+    );
+    let ledger = ctx.read_ledger().await;
+    assert_eq!(
+        ledger.get(&1),
+        Some(&DocState::RequiresManualReconciliation),
+        "the SENT document the tax service does not know goes to manual reconciliation"
+    );
+    assert_eq!(
+        ledger.get(&2),
+        Some(&DocState::Aborted),
+        "the never-sent SIGNED sale behind the mid-pass stop must be ABORTED by the start, \
+         not left SIGNED"
+    );
+    let aborted_audits: Vec<String> = sqlx::query_scalar(
+        "SELECT event_payload_json FROM audit_log WHERE event_type = 'BOOT_DOC_ABORTED'",
+    )
+    .fetch_all(&ctx.pool)
+    .await
+    .unwrap();
+    assert_eq!(aborted_audits.len(), 1, "one BOOT_DOC_ABORTED audit row");
+    assert!(
+        aborted_audits[0].contains("\"reason\":\"NodeStopMode\""),
+        "the abort names its cause, got {}",
+        aborted_audits[0]
+    );
+    // The whole ledger oracle, as the settled scan runs it.
+    oracle::assert_clean(&ctx.pool).await;
+}
+
 /// bd `PRRO_GATE-6hl` (ADOPT-SCOPE tooth) — a fault re-sync must adopt the cash legs' SHIFT SCOPE
 /// from the ledger, not only their states.
 ///

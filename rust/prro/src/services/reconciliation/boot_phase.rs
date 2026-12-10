@@ -147,6 +147,52 @@ async fn abort_signed_on_offline_code_exhaustion(
     pool: &SqlitePool,
     doc_id: DocumentId,
 ) -> anyhow::Result<bool> {
+    abort_signed_at_boot(
+        pool,
+        doc_id,
+        "CodePoolExhausted",
+        "boot post-sign offline refusal (terminal): offline ack \
+         cannot acquire a code; resurrecting online later would \
+         wrongly issue a refused check — mirrors live #192 abort",
+    )
+    .await
+}
+
+/// The same abort for a dispatcher refusal `NodeStopMode` met INSIDE the per-document pass.
+///
+/// The pass never starts on a STOP_MODE register (branch f short-circuits it), so this refusal
+/// means an EARLIER document of the same pass stopped the register — the `SENT` probe's
+/// `NotFound` (CS-3 S7-1 F2, `sent_not_found_to_manual`) or a held send.  The refused document
+/// was signed but never sent: an online document advances the chain seed only at SEND, so it is
+/// not issued.  Deferring it (resting `SIGNED`) is not a transient: once the operator lifts the
+/// stop and the register trades on, the seed moves past it and stage_send's pre-wire predecessor
+/// check refuses it on every later start — it would never leave `SIGNED` (the #192/P1 ledger
+/// pin).  The live write path aborts the very same refusal (`inline::terminalise_inbox`); this
+/// mirrors it.  `NodeBlocked` keeps its documented defer (not reached by this find).
+async fn abort_signed_on_mid_pass_stop(
+    pool: &SqlitePool,
+    doc_id: DocumentId,
+) -> anyhow::Result<bool> {
+    abort_signed_at_boot(
+        pool,
+        doc_id,
+        "NodeStopMode",
+        "boot post-sign dispatcher refusal: an earlier document of this start's \
+         pass stopped the register; the signed document was never sent (not \
+         issued) and could never be sent once the register trades on — mirrors \
+         the live dispatch-refused abort",
+    )
+    .await
+}
+
+/// The one boot `SIGNED → Aborted` CAS + `BOOT_DOC_ABORTED` audit (`reason` names the
+/// refusal).  See [`abort_signed_on_offline_code_exhaustion`] for the envelope contract.
+async fn abort_signed_at_boot(
+    pool: &SqlitePool,
+    doc_id: DocumentId,
+    reason: &'static str,
+    rationale: &'static str,
+) -> anyhow::Result<bool> {
     with_immediate(pool, move |tx| {
         Box::pin(async move {
             let outcome = transition_with_audit(
@@ -160,11 +206,8 @@ async fn abort_signed_on_offline_code_exhaustion(
                     serde_json::json!({
                         "document_id": hex_lower(doc_id.as_bytes()),
                         "from": "SIGNED",
-                        "reason": "CodePoolExhausted",
-                        "rationale":
-                            "boot post-sign offline refusal (terminal): offline ack \
-                             cannot acquire a code; resurrecting online later would \
-                             wrongly issue a refused check — mirrors live #192 abort",
+                        "reason": reason,
+                        "rationale": rationale,
                     })
                 },
             )
@@ -4091,7 +4134,9 @@ async fn dispatch_pending_doc(
             // branch is reachable here too (criterion 1: wiring
             // happens after any path that produces a SIGNED doc).
             Some(d) => {
-                use crate::services::write_path::dispatch::{self, PostSignRoute};
+                use crate::services::write_path::dispatch::{
+                    self, DispatcherRefusalReason, PostSignRoute,
+                };
                 use crate::services::write_path::stage_offline_ack::{OfflineAckOutcome, RefusalReason};
                 match dispatch::dispatch_post_sign(pool, doc_id, &doc.fiscal_number).await {
                     Ok(PostSignRoute::Online { .. }) => {
@@ -4164,17 +4209,33 @@ async fn dispatch_pending_doc(
                             }
                         }
                     },
-                    Ok(PostSignRoute::Refused(_)) => {
-                        // Dispatcher-level refusal — intentionally NOT given the
-                        // P1 abort.  On boot the node-wide modes that produce it
-                        // are short-circuited BEFORE the per-doc loop (Blocked /
-                        // StopMode / CryptoDegraded at branch_f, GoingOnline at
-                        // branch_d); the only cause reachable here mid-pass is
-                        // NodeBlocked (a sibling online doc tripping stage_send's
-                        // W10.3 set_mode_blocked flip), operator-recoverable →
-                        // defer.  WRITE_PATH_DISPATCH_REFUSED audit already
-                        // emitted by dispatch_post_sign.
+                    Ok(PostSignRoute::Refused(reason)) => {
+                        // Dispatcher-level refusal.  On boot the node-wide modes that
+                        // produce it are short-circuited BEFORE the per-doc loop
+                        // (Blocked / StopMode / CryptoDegraded at branch_f, GoingOnline
+                        // at branch_d), so here it comes from an EARLIER doc of this
+                        // pass flipping the mode:
+                        //  - NodeStopMode (the SENT probe's NotFound, a held send) →
+                        //    abort: the doc was never sent and could never be sent
+                        //    once the register trades on (see
+                        //    `abort_signed_on_mid_pass_stop`);
+                        //  - NodeBlocked (stage_send's W10.3 set_mode_blocked flip) →
+                        //    operator-recoverable, defer.
+                        // WRITE_PATH_DISPATCH_REFUSED audit already emitted by
+                        // dispatch_post_sign.
                         histogram.write_path_dispatch_refused += 1;
+                        if matches!(reason, DispatcherRefusalReason::NodeStopMode) {
+                            if let Err(e) = abort_signed_on_mid_pass_stop(pool, doc_id).await {
+                                emit_dispatch_error(
+                                    pool,
+                                    doc_id,
+                                    "c-signed-stop-abort",
+                                    &e,
+                                    histogram,
+                                )
+                                .await?;
+                            }
+                        }
                     }
                     Err(e) => {
                         emit_dispatch_error(pool, doc_id, "c-signed-dispatch", &e, histogram)
