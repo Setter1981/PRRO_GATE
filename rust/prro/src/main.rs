@@ -1041,7 +1041,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 gzip,
                 query,
             } => {
-                use prro::transports::dps_cmd::{CmdOutcome, CommandClientSettings};
+                use prro::transports::dps_cmd::CommandClientSettings;
                 let settings = CommandClientSettings {
                     url,
                     gzip,
@@ -1062,12 +1062,9 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                             serde_json::to_string_pretty(&json)
                                 .unwrap_or_else(|_| json.to_string())
                         );
-                        match outcome {
-                            _ if outcome.is_answer() => Ok(()),
-                            // EX_DATAERR: an answer came that this command cannot be read from.
-                            CmdOutcome::Decode(_) => std::process::exit(65),
-                            // EX_TEMPFAIL: the tax service could not be asked; retry later.
-                            _ => std::process::exit(75),
+                        match prro::admin::dps_query_exit_code(&outcome) {
+                            0 => Ok(()),
+                            code => std::process::exit(code),
                         }
                     }
                     Err(err) => {

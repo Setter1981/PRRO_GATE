@@ -14,6 +14,10 @@ use crate::runtime::key_loader::build_fn_sign;
 /// and is the one `doctor --registers` has used since 2026-12-06.
 pub const DEFAULT_COMMAND_URL: &str = "http://fs.tax.gov.ua:8609/fs/cmd";
 
+/// The most of an answer read by default. A register list is a few kilobytes; the cap only
+/// keeps a misbehaving server from filling memory.
+pub const DEFAULT_MAX_ANSWER_BYTES: u64 = 4 * 1024 * 1024;
+
 /// How a command is put.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommandClientSettings {
@@ -37,7 +41,7 @@ impl Default for CommandClientSettings {
             url: DEFAULT_COMMAND_URL.to_owned(),
             connect_timeout: Duration::from_secs(10),
             timeout: Duration::from_secs(30),
-            max_answer_bytes: 4 * 1024 * 1024,
+            max_answer_bytes: DEFAULT_MAX_ANSWER_BYTES,
             gzip: false,
         }
     }

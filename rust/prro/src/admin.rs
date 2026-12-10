@@ -2880,6 +2880,20 @@ pub async fn dps_query(
     }
 }
 
+/// The exit code of `prro admin dps-query` for an outcome (BSD sysexits): 0 when the tax
+/// service answered — "not found" and "not registered" included — or, for a demo register,
+/// nothing was to be asked; 65 (EX_DATAERR) when an answer came that the command cannot be
+/// read from; 75 (EX_TEMPFAIL) when the tax service could not be asked or answered with an
+/// unexpected status — retry later.
+pub fn dps_query_exit_code<T>(outcome: &crate::transports::dps_cmd::CmdOutcome<T>) -> i32 {
+    use crate::transports::dps_cmd::CmdOutcome;
+    match outcome {
+        _ if outcome.is_answer() => 0,
+        CmdOutcome::Decode(_) => 65,
+        _ => 75,
+    }
+}
+
 /// Whether `fiscal_number` may be asked about at the command API — the demo rule
 /// ([`crate::transports::dps_cmd::command_api_access`]) over the register's configuration as
 /// the service reads it: its mode, and the fiscal address the service gives it

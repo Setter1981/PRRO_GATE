@@ -781,3 +781,51 @@ async fn for_a_test_register_the_key_is_not_even_loaded() {
     client.registrar_state(FN, None, None).await;
     assert_eq!(requests(&dps).await.len(), 1);
 }
+
+// ── small pins ───────────────────────────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn an_empty_number_is_an_absent_field_and_null_too() {
+    let dps = answering(
+        ResponseTemplate::new(200)
+            .set_body_string(r#"{"ShiftId":"","NextLocalNum":"  ","FirstLocalNum":null}"#),
+    )
+    .await;
+
+    let state = match production(&dps).registrar_state(FN, None, None).await {
+        CmdOutcome::Ok(state) => state,
+        other => panic!("{other:?}"),
+    };
+
+    assert_eq!(state.shift_id, None);
+    assert_eq!(state.next_local_num, None);
+    assert_eq!(state.first_local_num, None);
+}
+
+#[test]
+fn the_clients_debug_names_its_address_and_access_not_the_key() {
+    let client = HttpDpsCommandClient::new(
+        CommandClientSettings {
+            url: "http://127.0.0.1:9/fs/cmd".into(),
+            ..CommandClientSettings::default()
+        },
+        CommandApiAccess::Production,
+        session(),
+    );
+
+    let shown = format!("{client:?}");
+
+    assert!(shown.starts_with("HttpDpsCommandClient {"), "{shown}");
+    assert!(shown.contains("http://127.0.0.1:9/fs/cmd"), "{shown}");
+    assert!(shown.contains("Production"), "{shown}");
+    assert!(!shown.contains("signer"), "{shown}");
+}
+
+#[test]
+fn doctors_cap_is_the_clients_default() {
+    assert_eq!(
+        prro::doctor::live::MAX_ANSWER_BYTES,
+        CommandClientSettings::default().max_answer_bytes
+    );
+    assert_eq!(prro::doctor::live::MAX_ANSWER_BYTES, 4 * 1024 * 1024);
+}

@@ -705,9 +705,8 @@ pub async fn registers_report(
     Ok(render_registers(&body))
 }
 
-/// The most of a DPS answer that is read. A register list is a few kilobytes; the cap only
-/// keeps a misbehaving server from filling memory.
-pub const MAX_ANSWER_BYTES: u64 = 4_194_304;
+/// The most of a DPS answer that is read — the command API client's default cap.
+pub const MAX_ANSWER_BYTES: u64 = crate::transports::dps_cmd::http::DEFAULT_MAX_ANSWER_BYTES;
 
 /// POST an already signed command to DPS and return the answer as text (at most
 /// [`MAX_ANSWER_BYTES`] of it — a longer one is cut, not refused). A status other than 2xx
@@ -718,9 +717,9 @@ pub async fn post_signed_command(url: &str, signed: Vec<u8>) -> anyhow::Result<S
     use crate::transports::dps_cmd::http::post_bytes;
     use crate::transports::dps_cmd::CommandClientSettings;
 
+    // The default cap is `MAX_ANSWER_BYTES`.
     let settings = CommandClientSettings {
         url: url.to_owned(),
-        max_answer_bytes: MAX_ANSWER_BYTES,
         ..CommandClientSettings::default()
     };
     let answer = post_bytes(&settings, signed)

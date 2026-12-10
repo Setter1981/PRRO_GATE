@@ -298,3 +298,24 @@ async fn a_register_the_gateway_does_not_have_is_refused() {
     );
     assert!(out.stdout.is_empty());
 }
+
+#[test]
+fn the_exit_code_says_answered_unreadable_or_retry() {
+    let code = |outcome: CmdOutcome<()>| admin::dps_query_exit_code(&outcome);
+    // The tax service answered (or, for a demo register, nothing was to be asked).
+    assert_eq!(code(CmdOutcome::Ok(())), 0);
+    assert_eq!(code(CmdOutcome::NotFound), 0);
+    assert_eq!(code(CmdOutcome::NotRegistered("x".into())), 0);
+    assert_eq!(code(CmdOutcome::NotSupportedInDemo), 0);
+    // EX_DATAERR: an answer this command cannot be read from.
+    assert_eq!(code(CmdOutcome::Decode("x".into())), 65);
+    // EX_TEMPFAIL: not asked, or an unexpected status — retry later.
+    assert_eq!(code(CmdOutcome::Transport("x".into())), 75);
+    assert_eq!(
+        code(CmdOutcome::Http {
+            status: 500,
+            text: "x".into()
+        }),
+        75
+    );
+}
