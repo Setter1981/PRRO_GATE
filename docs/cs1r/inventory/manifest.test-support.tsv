@@ -372,6 +372,7 @@ test-support	prro	prro	admin::tests::seed_offline_codes_rejects_invalid_range	fa
 test-support	prro	prro	admin::tests::seed_offline_codes_rejects_overlap	false
 test-support	prro	prro	admin_ui::glossary::tests::every_mode_and_shift_state_has_a_word	false
 test-support	prro	prro	admin_ui::html::tests::esc_neutralises_markup_and_attribute_breakouts	false
+test-support	prro	prro	admin_ui::html::tests::esc_replaces_control_characters_but_keeps_tab_and_newline	false
 test-support	prro	prro	admin_ui::html::tests::money_edges	false
 test-support	prro	prro	admin_ui::html::tests::money_groups_thousands	false
 test-support	prro	prro	admin_ui::html::tests::plural_forms	false
