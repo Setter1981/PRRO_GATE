@@ -1209,8 +1209,10 @@ pub async fn complete_probe_trace_tip_superseded(
 /// a newer element of our own chain ([`complete_sent_held_by_newer_chain_check`]).
 pub const SENT_HELD_BY_NEWER_CHAIN_CHECK_EVENT: &str = "SENT_HELD_BY_NEWER_CHAIN_CHECK";
 
-/// Is the check the SENT probe got back (a `Mismatch`: not this document's id) a NEWER element of
-/// our own chain — so that the tax service provably holds this `SENT` document?
+/// Is the check a `lastChk` probe got back (a `Mismatch`: not this document's id) a NEWER element of
+/// our own chain — so that the tax service provably holds this submitted (`SENT` / `KVT1`)
+/// document?  Used by the SENT probe ([`dispatch_sent_via_probe`]) and by the online-convergence
+/// KVT1 handler on a superseded hold.
 ///
 /// The decision is [`tip_consistency`] — the ONE shared "is the tax service's latest check our tip"
 /// verdict of the boot tip guard and `admin recheck-tip` — plus "and it is not this document":
@@ -1229,7 +1231,7 @@ pub const SENT_HELD_BY_NEWER_CHAIN_CHECK_EVENT: &str = "SENT_HELD_BY_NEWER_CHAIN
 /// A foreign or unreadable check, a check whose content is this document's own (under a different
 /// id) or one that is not our delivered tip, is NOT a proof: the caller keeps its existing arms.
 /// Reads only; no network.
-pub async fn sent_held_by_newer_chain_check(
+pub async fn held_by_newer_chain_check(
     pool: &SqlitePool,
     doc: &crate::db::repositories::fiscal_documents::DocumentRow,
     outcome: &super::last_chk_probe::ProbeOutcome,
@@ -1252,7 +1254,7 @@ pub async fn sent_held_by_newer_chain_check(
     Ok(theirs.is_some_and(|theirs| theirs != own))
 }
 
-/// Complete a `SENT` document the tax service provably holds ([`sent_held_by_newer_chain_check`]):
+/// Complete a `SENT` document the tax service provably holds ([`held_by_newer_chain_check`]):
 /// `SENT → KVT1 → KVT2 → ACK`.  No send — the only wire call was the probe, already made.
 ///
 /// Its own `lastChk` answer can never come back (the tax service's latest check has moved on and
@@ -3053,7 +3055,7 @@ pub(crate) async fn dispatch_sent_via_probe(
     // can never come back) or sent it to manual reconciliation (a code request's id is none of our
     // documents) — either way blocking the shift's Z quiescence.  Read-only; decided before the
     // id-only arms, which keep every other `Mismatch` exactly as before.
-    if sent_held_by_newer_chain_check(pool, doc, &outcome).await? {
+    if held_by_newer_chain_check(pool, doc, &outcome).await? {
         if let ProbeOutcome::Mismatch {
             actual_id,
             data_sign,

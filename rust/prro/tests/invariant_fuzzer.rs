@@ -9029,7 +9029,7 @@ async fn p01g_operator_accepted_after_restart_seed_advance_must_match_the_model(
 //
 // The tax service's latest check is the delivered tip of our own chain, strictly newer than the
 // sale, so the sale is proven held (every link above it was chain-checked by the tax service):
-// it completes `SENT → ACK` with no re-send (`boot_phase::sent_held_by_newer_chain_check`). These
+// it completes `SENT → ACK` with no re-send (`boot_phase::held_by_newer_chain_check`). These
 // pins drive the real flow through the full per-step oracle stack.
 
 /// Every op through `harness_step` (the per-op oracle stack), then the real document states.
