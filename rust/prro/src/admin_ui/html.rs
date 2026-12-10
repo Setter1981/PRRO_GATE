@@ -197,6 +197,20 @@ mod tests {
     }
 
     #[test]
+    fn esc_replaces_control_characters_but_keeps_tab_and_newline() {
+        assert_eq!(esc("a\u{0}b"), "a\u{FFFD}b", "NUL");
+        assert_eq!(
+            esc("a\u{1b}[31mb"),
+            "a\u{FFFD}[31mb",
+            "ESC of a terminal sequence"
+        );
+        assert_eq!(esc("a\rb"), "a\u{FFFD}b", "carriage return");
+        assert_eq!(esc("a\u{7f}b"), "a\u{FFFD}b", "DEL");
+        assert_eq!(esc("a\nb"), "a\nb", "newline kept");
+        assert_eq!(esc("a\tb"), "a\tb", "tab kept");
+    }
+
+    #[test]
     fn money_groups_thousands() {
         assert_eq!(money(1_234_567), "12\u{a0}345,67\u{a0}грн");
         assert_eq!(money(5), "0,05\u{a0}грн");
