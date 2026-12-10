@@ -38,6 +38,24 @@ pub async fn is_senior_tx(
     Ok(senior == Some(1))
 }
 
+/// Pool-bound sibling of [`is_senior_tx`] — the same question, for a read outside any
+/// write transaction (the write path's pre-step for a Z on a shift in manual
+/// reconciliation, `services::write_path::inline`).
+pub async fn is_senior(
+    pool: &SqlitePool,
+    fiscal_number: &str,
+    cashier_id: &str,
+) -> sqlx::Result<bool> {
+    let senior: Option<i64> = sqlx::query_scalar(
+        "SELECT senior FROM cashier_roles WHERE fiscal_number = ? AND cashier_id = ?",
+    )
+    .bind(fiscal_number)
+    .bind(cashier_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(senior == Some(1))
+}
+
 /// Replace the cached roles of a register with what the service just answered — every
 /// cashier in `roles`, and nobody else: a cashier who is no longer an operator of the
 /// register loses their row. One transaction.

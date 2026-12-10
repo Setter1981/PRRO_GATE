@@ -42,6 +42,10 @@ pub(crate) mod codes {
     /// A Z report / shift close named for a cashier who neither opened the shift nor is
     /// a senior cashier of the register (cashier roles, `services::cashier_roles`).
     pub const SHIFT_CLOSE_BY_OTHER_CASHIER: &str = "SHIFT_CLOSE_BY_OTHER_CASHIER";
+    /// A Z on a shift in manual reconciliation by a cashier who is not a senior cashier —
+    /// only a senior cashier's Z releases and closes such a shift (operator decision
+    /// 2026-12-09). The release's own refusals carry `shift_release::ReleaseRefused::code`.
+    pub const SHIFT_RELEASE_NEEDS_SENIOR_CASHIER: &str = "SHIFT_RELEASE_NEEDS_SENIOR_CASHIER";
     /// Pilot P1 — the request names a cashier who is not an operator of this register
     /// (a register with several operators). Nothing may be signed with somebody else's
     /// key → 422, pre-acquire.
