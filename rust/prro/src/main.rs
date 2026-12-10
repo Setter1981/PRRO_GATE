@@ -146,6 +146,18 @@ enum AdminCmd {
         fiscal_number: String,
     },
 
+    /// Ask the tax service about a held send (a lost answer or `-3`) and resolve it the way the
+    /// service does every minute: `Accepted` when the tax service's latest check is provably our
+    /// held document (by content), otherwise the hold stays for the operator. Never re-sends.
+    /// The service must be stopped. Exit 0 when resolved or nothing is held; 65 when kept.
+    CheckHeld {
+        #[arg(long)]
+        config: PathBuf,
+        /// The register's fiscal number.
+        #[arg(long = "fn")]
+        fiscal_number: String,
+    },
+
     /// B1 (part 2, §4.1) — resolve an `OUTCOME_OBSERVED + PENDING_APPLY` delivery reservation
     /// held under STOP_MODE.  The counterpart to the `reset-stop-mode` B1 guard: it completes
     /// the reservation with the operator's typed resolution (issuing / manual-terminating the
@@ -933,6 +945,47 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                     std::process::exit(err.exit_code());
                 }
             },
+            AdminCmd::CheckHeld {
+                config,
+                fiscal_number,
+            } => {
+                use prro::services::reconciliation::held_resolution::HeldOutcome;
+                match prro::admin::run_check_held(&config, &fiscal_number).await {
+                    Ok(prro::admin::CheckHeldOutcome::NothingHeld { fiscal_number }) => {
+                        println!("ADMIN_CHECK_HELD NOTHING_HELD fiscal_number={fiscal_number}");
+                        Ok(())
+                    }
+                    Ok(prro::admin::CheckHeldOutcome::Ran {
+                        fiscal_number,
+                        resolution,
+                    }) => match resolution.outcome {
+                        HeldOutcome::Accepted {
+                            server_fiscal_no,
+                            document_state,
+                        } => {
+                            println!(
+                                "ADMIN_CHECK_HELD ACCEPTED fiscal_number={fiscal_number} \
+                                 lnd={} server_fiscal_no={server_fiscal_no} \
+                                 document_state={document_state}",
+                                resolution.evidence.lnd
+                            );
+                            Ok(())
+                        }
+                        other => {
+                            println!(
+                                "ADMIN_CHECK_HELD KEPT fiscal_number={fiscal_number} lnd={} \
+                                 probe={:?} outcome={other:?} — the hold stays for the operator",
+                                resolution.evidence.lnd, resolution.evidence.verdict
+                            );
+                            std::process::exit(65);
+                        }
+                    },
+                    Err(err) => {
+                        eprintln!("prro admin check-held: {err}");
+                        std::process::exit(err.exit_code());
+                    }
+                }
+            }
             AdminCmd::ResolveOperatorPending {
                 config,
                 fiscal_number,
@@ -971,7 +1024,8 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                         println!(
                             "ADMIN_RESOLVE_OPERATOR_PENDING OK fiscal_number={} reservation_id={} \
                              applied={} mode_target={} seed_advanced={} server_fiscal_no={} \
-                             cancelled_cohort={} orphaned_shift_escalated={}",
+                             cancelled_cohort={} orphaned_shift_escalated={} \
+                             document_state_after={}",
                             o.fiscal_number,
                             o.reservation_id_hex,
                             o.applied,
@@ -980,7 +1034,15 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                             o.server_fiscal_no.as_deref().unwrap_or("-"),
                             o.cancelled_cohort_count,
                             o.orphaned_shift_escalated,
+                            o.document_state_after.as_deref().unwrap_or("-"),
                         );
+                        if o.server_fiscal_no.is_some() && o.document_state_after.is_none() {
+                            eprintln!(
+                                "prro admin resolve-operator-pending: the accepted document could \
+                                 not be confirmed with the tax service now; the service confirms \
+                                 it once it runs"
+                            );
+                        }
                         Ok(())
                     }
                     Err(err) => {

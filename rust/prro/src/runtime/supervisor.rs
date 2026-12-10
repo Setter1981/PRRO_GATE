@@ -1401,10 +1401,14 @@ fn spawn_held_probe_loop(
 ) -> JoinHandle<anyhow::Result<()>> {
     tokio::spawn(async move {
         let tick_shutdown = shutdown_rx.clone();
+        // bd 6bj step 2: one minute while a hold rests (a hold-free tick is a SELECT per FN and no
+        // wire call); a register whose probe failed backs off to the step-1 five-minute cadence.
         let mut iv = tokio::time::interval(
-            crate::services::reconciliation::held_evidence_probe::HELD_PROBE_TICK_INTERVAL,
+            crate::services::reconciliation::held_resolution::HELD_RESOLVE_TICK_INTERVAL,
         );
         iv.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        let mut backoff: std::collections::HashMap<String, tokio::time::Instant> =
+            std::collections::HashMap::new();
         // F1 INVARIANT: `Ok(())` only (on watch-exit); per-FN errors are logged-and-skipped
         // inside the tick, never propagated — same contract as every sibling loop.
         loop {
@@ -1420,7 +1424,7 @@ fn spawn_held_probe_loop(
                     // The registry in force at this tick, and its registers.
                     let registry = live.current();
                     let fn_ids = registered(&registry);
-                    held_probe_tick(&app, &registry, &fn_ids, &tick_shutdown).await;
+                    held_probe_tick(&app, &registry, &fn_ids, &tick_shutdown, &mut backoff).await;
                 }
             }
         }
@@ -1430,17 +1434,29 @@ fn spawn_held_probe_loop(
 /// One held-evidence pass over all FNs.  Rebuilds `fn_sign` FRESH per FN (signingTime must be
 /// current at the wire call — NEVER cached) — the mirror of [`convergence_tick`], for the same
 /// reasons, with the same per-FN error isolation.
+///
+/// bd 6bj step 2: each FN goes through [`App::resolve_held_for_fn`] (the step-1 probe + audit, then
+/// an automatic `Accepted` only when the tax service provably holds our document). A failed probe
+/// (`Indeterminate`: transport, decode, `-4`, …) puts the FN on the five-minute backoff.
 async fn held_probe_tick(
     app: &App,
     registry: &BindingsRegistry,
     fn_ids: &[String],
     shutdown: &watch::Receiver<bool>,
+    backoff: &mut std::collections::HashMap<String, tokio::time::Instant>,
 ) {
-    use crate::services::reconciliation::held_evidence_probe;
+    use crate::services::reconciliation::held_evidence_probe::HELD_PROBE_TICK_INTERVAL;
+    use crate::services::reconciliation::held_resolution::{HeldOutcome, KeepReason};
     for fn_id in fn_ids {
         // F2: bail BETWEEN FNs so shutdown is honored promptly.
         if *shutdown.borrow() {
             return;
+        }
+        if backoff
+            .get(fn_id)
+            .is_some_and(|until| tokio::time::Instant::now() < *until)
+        {
+            continue;
         }
         let Some(b) = registry.get(fn_id) else {
             continue;
@@ -1462,16 +1478,29 @@ async fn held_probe_tick(
             signing_ctx: &b.sign_ctx,
             fn_sign: &fn_sign,
         };
-        match held_evidence_probe::run_tick_for_fn(app.db(), &view, fn_id).await {
-            Ok(Some(evidence)) => {
+        match app.resolve_held_for_fn(fn_id, &view).await {
+            Ok(Some(resolution)) => {
+                if matches!(
+                    resolution.outcome,
+                    HeldOutcome::Kept(KeepReason::Indeterminate { .. })
+                ) {
+                    backoff.insert(
+                        fn_id.clone(),
+                        tokio::time::Instant::now() + HELD_PROBE_TICK_INTERVAL,
+                    );
+                } else {
+                    backoff.remove(fn_id);
+                }
                 tracing::info!(
                     target: "prro::runtime::supervisor",
                     fiscal_number = fn_id,
-                    ?evidence,
-                    "held-evidence probe: verdict for the resting hold"
+                    ?resolution,
+                    "held-send resolver: verdict for the resting hold"
                 );
             }
-            Ok(None) => {}
+            Ok(None) => {
+                backoff.remove(fn_id);
+            }
             Err(e) => {
                 tracing::error!(
                     target: "prro::runtime::supervisor",

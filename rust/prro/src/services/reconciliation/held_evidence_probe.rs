@@ -112,6 +112,20 @@ pub async fn run_tick_for_fn(
     view: &RuntimeView<'_>,
     fiscal_number: &str,
 ) -> anyhow::Result<Option<HeldEvidence>> {
+    Ok(run_tick_for_fn_observed(pool, view, fiscal_number)
+        .await?
+        .map(|(evidence, _)| evidence))
+}
+
+/// [`run_tick_for_fn`], also handing back the raw [`ProbeOutcome`] it recorded — the input of bd
+/// `PRRO_GATE-6bj` step 2 ([`super::held_resolution`]), which reads the returned check's CONTENT
+/// (the step this module's docs call "a new contract"). Same SELECT, same single `last_chk`, same
+/// audit row; this function adds nothing to what the tick does.
+pub async fn run_tick_for_fn_observed(
+    pool: &SqlitePool,
+    view: &RuntimeView<'_>,
+    fiscal_number: &str,
+) -> anyhow::Result<Option<(HeldEvidence, ProbeOutcome)>> {
     // The fence-authoritative held reservation, narrowed to the TRANSIENT class. The narrowing is
     // the scope of bd 6bj: a `-12` (`MacReseedPending`) or a `SubmittedUnknown` hold has its own
     // resolution story and is not what this probe can speak to.
@@ -139,14 +153,23 @@ pub async fn run_tick_for_fn(
     // The wire call, OUTSIDE any transaction (invariant #1). The expected id is empty on purpose:
     // there is none — see the module docs. `Match` is therefore unreachable, and the mapping below
     // says so rather than silently folding it into another verdict.
-    let verdict = match last_chk_probe::probe(view.dps, view.fn_sign, "").await {
+    let outcome = last_chk_probe::probe(view.dps, view.fn_sign, "").await;
+    let verdict = match &outcome {
         ProbeOutcome::NotFound => HeldVerdict::PeerHasNoChecks,
-        ProbeOutcome::Mismatch { actual_id, .. } => HeldVerdict::PeerHoldsOther { actual_id },
-        ProbeOutcome::Match { ack } => HeldVerdict::PeerHoldsOther { actual_id: ack.id },
+        ProbeOutcome::Mismatch { actual_id, .. } => HeldVerdict::PeerHoldsOther {
+            actual_id: actual_id.clone(),
+        },
+        ProbeOutcome::Match { ack } => HeldVerdict::PeerHoldsOther {
+            actual_id: ack.id.clone(),
+        },
         ProbeOutcome::TransportRetry { reason } | ProbeOutcome::DecodeEscalate { reason } => {
-            HeldVerdict::Indeterminate { reason }
+            HeldVerdict::Indeterminate {
+                reason: reason.clone(),
+            }
         }
-        ProbeOutcome::Unexpected { dps_error } => HeldVerdict::Indeterminate { reason: dps_error },
+        ProbeOutcome::Unexpected { dps_error } => HeldVerdict::Indeterminate {
+            reason: dps_error.clone(),
+        },
     };
 
     let reservation_id_hex: String = reservation_id.iter().map(|b| format!("{b:02x}")).collect();
@@ -176,11 +199,14 @@ pub async fn run_tick_for_fn(
                 && v.get("verdict").and_then(|x| x.as_str()) == Some(verdict.as_str())
         });
     if already_recorded {
-        return Ok(Some(HeldEvidence {
-            reservation_id_hex,
-            lnd,
-            verdict,
-        }));
+        return Ok(Some((
+            HeldEvidence {
+                reservation_id_hex,
+                lnd,
+                verdict,
+            },
+            outcome,
+        )));
     }
 
     let payload = serde_json::json!({
@@ -205,9 +231,12 @@ pub async fn run_tick_for_fn(
     )
     .await?;
 
-    Ok(Some(HeldEvidence {
-        reservation_id_hex,
-        lnd,
-        verdict,
-    }))
+    Ok(Some((
+        HeldEvidence {
+            reservation_id_hex,
+            lnd,
+            verdict,
+        },
+        outcome,
+    )))
 }

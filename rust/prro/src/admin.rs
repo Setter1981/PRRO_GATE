@@ -396,6 +396,9 @@ pub struct ResolveOutcome {
     /// bd PRRO_GATE-wcq — the ruling left the pending-drain shift without its anchor document
     /// (it was in the cancelled cohort), and the shift was escalated to manual reconciliation.
     pub orphaned_shift_escalated: bool,
+    /// bd `PRRO_GATE-6bj` step 2 — after an `Accepted` ruling, the document's state once the
+    /// convergence ran (`ACK` when it reached the end; `None` when no convergence was attempted).
+    pub document_state_after: Option<String>,
 }
 
 /// A′.3 PR-O1 — outcome of a successful `go_offline` (the mode flip +
@@ -869,7 +872,84 @@ pub async fn resolve_operator_pending(
         server_fiscal_no: result.server_fiscal_no,
         cancelled_cohort_count: result.cancelled_cohort.len(),
         orphaned_shift_escalated,
+        document_state_after: None,
     })
+}
+
+/// bd `PRRO_GATE-6bj` step 2 — [`resolve_operator_pending`] followed, for an `Accepted` ruling, by
+/// the SAME convergence the automatic resolver runs
+/// ([`crate::services::reconciliation::held_resolution::converge_after_accept`]): the accepted
+/// document is driven on to `ACK` before the register trades again, so a later sale cannot
+/// supersede its `lastChk` and strand it `SENT`. `view` is the register's tax-service channel and
+/// key. The ruling itself is unchanged; a convergence failure leaves the committed ruling standing
+/// (the runtime convergence tick retries) and is reported through `document_state_after`.
+pub async fn resolve_operator_pending_and_converge(
+    pool: &SqlitePool,
+    fiscal_number: &str,
+    reservation_id: ReservationId,
+    resolution: OperatorResolution,
+    view: &crate::services::reconciliation::RuntimeView<'_>,
+) -> Result<ResolveOutcome, AdminError> {
+    let accepted = matches!(resolution, OperatorResolution::Accepted { .. });
+    let mut outcome =
+        resolve_operator_pending(pool, fiscal_number, reservation_id, resolution).await?;
+    if accepted {
+        outcome.document_state_after = Some(
+            crate::services::reconciliation::held_resolution::converge_after_accept_for_reservation(
+                pool,
+                view,
+                fiscal_number,
+                reservation_id,
+            )
+            .await
+            .map_err(|e| AdminError::Infrastructure(format!("converge after accept: {e}")))?,
+        );
+    }
+    Ok(outcome)
+}
+
+/// Outcome of `prro admin check-held`: one automatic resolution attempt, as the service runs it.
+#[derive(Debug)]
+pub enum CheckHeldOutcome {
+    /// No transient hold rests on the register (no wire call was made).
+    NothingHeld { fiscal_number: String },
+    /// The attempt ran; the resolution says what was learnt and done.
+    Ran {
+        fiscal_number: String,
+        resolution: crate::services::reconciliation::held_resolution::HeldResolution,
+    },
+}
+
+/// `prro admin check-held --fn <FN>` — one automatic held-send resolution attempt, through the SAME
+/// core the service's held-probe loop runs ([`crate::App::resolve_held_for_fn`]). The service must
+/// be stopped (`App::boot` takes the singleton lock). Uses the register's own key and tax-service
+/// address, as the service does.
+pub async fn run_check_held(
+    config_path: &Path,
+    fiscal_number: &str,
+) -> Result<CheckHeldOutcome, AdminError> {
+    let (app, registry, fn_sign) = boot_register(config_path, fiscal_number).await?;
+    let binding = registry
+        .get(fiscal_number)
+        .ok_or_else(|| AdminError::NoOperatorKey(fiscal_number.to_string()))?;
+    let view = crate::services::reconciliation::RuntimeView {
+        dps: binding.dps.as_ref(),
+        signing_ctx: &binding.sign_ctx,
+        fn_sign: &fn_sign,
+    };
+    match app
+        .resolve_held_for_fn(fiscal_number, &view)
+        .await
+        .map_err(|e| AdminError::Infrastructure(format!("check-held: {e}")))?
+    {
+        None => Ok(CheckHeldOutcome::NothingHeld {
+            fiscal_number: fiscal_number.to_string(),
+        }),
+        Some(resolution) => Ok(CheckHeldOutcome::Ran {
+            fiscal_number: fiscal_number.to_string(),
+            resolution,
+        }),
+    }
 }
 
 // ─── A′.3 PR-O1 — offline operator surface (mode-seam + open_session + seed-codes) ───
@@ -2362,11 +2442,110 @@ pub async fn run_resolve_operator_pending(
     reservation_id: ReservationId,
     resolution: OperatorResolution,
 ) -> Result<ResolveOutcome, AdminError> {
-    let (_lock, pool) = open_admin_pool(config_path).await?;
-    let outcome =
+    let accepted = matches!(resolution, OperatorResolution::Accepted { .. });
+    let (lock, pool) = open_admin_pool(config_path).await?;
+    let mut outcome =
         resolve_operator_pending(&pool, fiscal_number, reservation_id, resolution).await?;
+    pool.close().await;
     drop(pool);
+    drop(lock);
+    // bd `PRRO_GATE-6bj` step 2 — after an `Accepted` ruling, the SAME convergence the automatic
+    // resolver runs, with the register's own key and tax-service address (as `recheck-tip` builds
+    // them). The ruling is committed either way: if the register cannot be reached now, the
+    // document stays `SENT`, `document_state_after` stays `None`, and the service's convergence
+    // tick picks it up.
+    if accepted {
+        match boot_register(config_path, fiscal_number).await {
+            Ok((app, registry, fn_sign)) => {
+                if let Some(binding) = registry.get(fiscal_number) {
+                    let view = crate::services::reconciliation::RuntimeView {
+                        dps: binding.dps.as_ref(),
+                        signing_ctx: &binding.sign_ctx,
+                        fn_sign: &fn_sign,
+                    };
+                    match crate::services::reconciliation::held_resolution::converge_after_accept_for_reservation(
+                        app.db(),
+                        &view,
+                        fiscal_number,
+                        reservation_id,
+                    )
+                    .await
+                    {
+                        Ok(state) => outcome.document_state_after = Some(state),
+                        Err(e) => tracing::warn!(
+                            fiscal_number,
+                            error = %e,
+                            "resolve-operator-pending: convergence after Accepted failed"
+                        ),
+                    }
+                }
+            }
+            Err(e) => tracing::warn!(
+                fiscal_number,
+                error = %e,
+                "resolve-operator-pending: register not reachable for convergence after Accepted"
+            ),
+        }
+    }
     Ok(outcome)
+}
+
+/// Boot the app the way the service does and load the register's key and tax-service channel
+/// (shared by `recheck-tip`, `check-held` and the convergence after `resolve-operator-pending`).
+/// `App::boot` takes the singleton lock — the service must be stopped.
+async fn boot_register(
+    config_path: &Path,
+    fiscal_number: &str,
+) -> Result<
+    (
+        crate::App,
+        crate::runtime::bindings::BindingsRegistry,
+        crate::transports::dps::dto::CheckSignBlob,
+    ),
+    AdminError,
+> {
+    use crate::runtime::bindings::BindingsRegistry;
+    use crate::runtime::key_loader::{build_fn_sign, JksOperatorKeyLoader};
+
+    let infra =
+        |what: &str, e: &dyn std::fmt::Display| AdminError::Infrastructure(format!("{what}: {e}"));
+    let cfg_text = std::fs::read_to_string(config_path).map_err(|e| infra("read config", &e))?;
+    let cfg =
+        crate::config::AppConfig::from_toml(&cfg_text).map_err(|e| infra("parse config", &e))?;
+    let app = crate::App::boot(cfg)
+        .await
+        .map_err(|e| infra("App::boot failed", &e))?;
+
+    // The register's address, decided exactly as the supervisor decides it.
+    let supervisor_cfg = app.config().supervisor.clone();
+    let registers: Vec<(String, crate::db::models::enums::FiscalMode)> =
+        crate::db::repositories::fiscal_number_config::list_all(app.db())
+            .await
+            .map_err(|e| infra("list registers", &e))?
+            .into_iter()
+            .map(|r| (r.fiscal_number, r.fiscal_mode))
+            .collect();
+    let register_endpoint = service_endpoint_for(&supervisor_cfg, &registers, fiscal_number)?;
+    let (timeout_secs, _) = supervisor_cfg.dps.clamped_request_timeout_seconds();
+    let channel = crate::runtime::supervisor::open_dps_channel(
+        &app,
+        &register_endpoint,
+        std::time::Duration::from_secs(timeout_secs),
+    )
+    .await
+    .map_err(|e| infra("open the tax-service channel", &e))?;
+
+    // The register's key, loaded exactly as the service loads it.
+    let registry =
+        BindingsRegistry::build_from_db(app.db_secure(), app.db(), channel, &JksOperatorKeyLoader)
+            .await
+            .map_err(|e| infra("load operator keys", &e))?;
+    let binding = registry
+        .get(fiscal_number)
+        .ok_or_else(|| AdminError::NoOperatorKey(fiscal_number.to_string()))?;
+    let fn_sign = build_fn_sign(&binding.sign_ctx.session, fiscal_number)
+        .map_err(|e| AdminError::Infrastructure(format!("fn_sign build failed: {e:?}")))?;
+    Ok((app, registry, fn_sign))
 }
 
 /// Shared CLI boot for the A′.3 offline admin commands: read config, acquire
@@ -2616,48 +2795,10 @@ pub async fn run_recheck_tip(
     config_path: &Path,
     fiscal_number: &str,
 ) -> Result<RecheckTipOutcome, AdminError> {
-    use crate::runtime::bindings::BindingsRegistry;
-    use crate::runtime::key_loader::{build_fn_sign, JksOperatorKeyLoader};
-
-    let infra =
-        |what: &str, e: &dyn std::fmt::Display| AdminError::Infrastructure(format!("{what}: {e}"));
-    let cfg_text = std::fs::read_to_string(config_path).map_err(|e| infra("read config", &e))?;
-    let cfg =
-        crate::config::AppConfig::from_toml(&cfg_text).map_err(|e| infra("parse config", &e))?;
-    let app = crate::App::boot(cfg)
-        .await
-        .map_err(|e| infra("App::boot failed", &e))?;
-
-    // The register's address, decided exactly as the supervisor decides it.
-    let supervisor_cfg = app.config().supervisor.clone();
-    let registers: Vec<(String, crate::db::models::enums::FiscalMode)> =
-        crate::db::repositories::fiscal_number_config::list_all(app.db())
-            .await
-            .map_err(|e| infra("list registers", &e))?
-            .into_iter()
-            .map(|r| (r.fiscal_number, r.fiscal_mode))
-            .collect();
-    let register_endpoint = service_endpoint_for(&supervisor_cfg, &registers, fiscal_number)?;
-    let (timeout_secs, _) = supervisor_cfg.dps.clamped_request_timeout_seconds();
-    let channel = crate::runtime::supervisor::open_dps_channel(
-        &app,
-        &register_endpoint,
-        std::time::Duration::from_secs(timeout_secs),
-    )
-    .await
-    .map_err(|e| infra("open the tax-service channel", &e))?;
-
-    // The register's key, loaded exactly as the service loads it.
-    let registry =
-        BindingsRegistry::build_from_db(app.db_secure(), app.db(), channel, &JksOperatorKeyLoader)
-            .await
-            .map_err(|e| infra("load operator keys", &e))?;
+    let (app, registry, fn_sign) = boot_register(config_path, fiscal_number).await?;
     let binding = registry
         .get(fiscal_number)
         .ok_or_else(|| AdminError::NoOperatorKey(fiscal_number.to_string()))?;
-    let fn_sign = build_fn_sign(&binding.sign_ctx.session, fiscal_number)
-        .map_err(|e| AdminError::Infrastructure(format!("fn_sign build failed: {e:?}")))?;
-
     recheck_tip(app.db(), fiscal_number, binding.dps.as_ref(), &fn_sign).await
 }
 
