@@ -271,6 +271,11 @@ pub struct DispatchHistogram {
     /// doc stays SENT for later doc-scoped confirmation (deferred B1-v2 proto).
     /// Counts as an answered wire exchange (the probe got a Mismatch reply).
     pub sent_mismatch_superseded: usize,
+    /// SENT probe `Mismatch` whose returned check is a NEWER element of our own chain (its content
+    /// is our delivered chain tip — a newer sale, or a granted T=112 code request): the tax service
+    /// holds the document, which completed `SENT → ACK`
+    /// ([`complete_sent_held_by_newer_chain_check`]).  No send.
+    pub sent_held_by_newer_chain_check: usize,
     /// W11 PR-2b — SENT crash-recovery, `ProbeOutcome::NotFound` arm.
     /// CS-3 S7-1 F2 (boot): a Sent doc DPS reports NotFound is issuance-
     /// AMBIGUOUS → `cas_sent_not_found_to_manual_from_probe` escalates it
@@ -405,6 +410,7 @@ impl DispatchHistogram {
             + self.sent_match_to_kvt1
             + self.sent_mismatch_to_manual
             + self.sent_mismatch_superseded
+            + self.sent_held_by_newer_chain_check
             + self.sent_not_found_to_manual
             + self.sent_probe_failure_deferred
             + self.prepared_dispatched
@@ -471,6 +477,7 @@ impl DispatchHistogram {
             || self.sent_match_to_kvt1 > 0
             || self.sent_mismatch_to_manual > 0
             || self.sent_mismatch_superseded > 0
+            || self.sent_held_by_newer_chain_check > 0
             || self.sent_not_found_to_manual > 0
         // NOT counted (no answered DPS exchange):
         //   - sent_probe_failure_deferred — TransportRetry/Decode probe (no answer).
@@ -502,6 +509,7 @@ impl DispatchHistogram {
         self.sent_match_to_kvt1 += other.sent_match_to_kvt1;
         self.sent_mismatch_to_manual += other.sent_mismatch_to_manual;
         self.sent_mismatch_superseded += other.sent_mismatch_superseded;
+        self.sent_held_by_newer_chain_check += other.sent_held_by_newer_chain_check;
         self.sent_not_found_to_manual += other.sent_not_found_to_manual;
         self.sent_probe_failure_deferred += other.sent_probe_failure_deferred;
         self.prepared_dispatched += other.prepared_dispatched;
@@ -1195,6 +1203,144 @@ pub async fn complete_probe_trace_tip_superseded(
         })
     })
     .await
+}
+
+/// The audit `event_type` of a `SENT` document completed because the tax service's latest check is
+/// a newer element of our own chain ([`complete_sent_held_by_newer_chain_check`]).
+pub const SENT_HELD_BY_NEWER_CHAIN_CHECK_EVENT: &str = "SENT_HELD_BY_NEWER_CHAIN_CHECK";
+
+/// Is the check the SENT probe got back (a `Mismatch`: not this document's id) a NEWER element of
+/// our own chain — so that the tax service provably holds this `SENT` document?
+///
+/// The decision is [`tip_consistency`] — the ONE shared "is the tax service's latest check our tip"
+/// verdict of the boot tip guard and `admin recheck-tip` — plus "and it is not this document":
+///
+/// - `tip_consistency` is `Consistent` on a `Mismatch` only when `sha256(eContent(data_sign))`
+///   equals our DELIVERED chain tip (`fiscal_documents::delivered_chain_tip_unsigned_xml_sha256`).
+/// - The delivered tip lies at or above every submitted document (the undelivered tail starts
+///   above the newest one), and this document is submitted (`SENT`, its server fiscal number
+///   stamped at the `Sending → Sent` CAS); so a delivered tip that is not this document's own
+///   content hash is a strictly NEWER element of the chain this document is on: a newer sale, or a
+///   granted T=112 code request (a non-document seed).
+/// - The tax service chain-checks every check it takes (`-12 ERROR_BAD_HASH_PREV` otherwise — the
+///   T=112 request included, settled live, see `offline_code_replenish.rs`), so holding a newer
+///   element of our chain means it holds every element below it — this document included.
+///
+/// A foreign or unreadable check, a check whose content is this document's own (under a different
+/// id) or one that is not our delivered tip, is NOT a proof: the caller keeps its existing arms.
+/// Reads only; no network.
+pub async fn sent_held_by_newer_chain_check(
+    pool: &SqlitePool,
+    doc: &crate::db::repositories::fiscal_documents::DocumentRow,
+    outcome: &super::last_chk_probe::ProbeOutcome,
+) -> anyhow::Result<bool> {
+    let super::last_chk_probe::ProbeOutcome::Mismatch { data_sign, .. } = outcome else {
+        return Ok(false);
+    };
+    let Some(own) = doc.unsigned_xml_sha256 else {
+        return Ok(false);
+    };
+    if !matches!(
+        tip_consistency(pool, &doc.fiscal_number, outcome).await?,
+        TipConsistency::Consistent { .. }
+    ) {
+        return Ok(false);
+    }
+    let theirs: Option<[u8; 32]> = prro_crypto::cms::signed_data::extract_econtent(data_sign)
+        .ok()
+        .map(|content| Sha256::digest(&content).into());
+    Ok(theirs.is_some_and(|theirs| theirs != own))
+}
+
+/// Complete a `SENT` document the tax service provably holds ([`sent_held_by_newer_chain_check`]):
+/// `SENT → KVT1 → KVT2 → ACK`.  No send — the only wire call was the probe, already made.
+///
+/// Its own `lastChk` answer can never come back (the tax service's latest check has moved on and
+/// there is no lookup by id), so the `KVT1_RAW` evidence is the `lastChk` answer that proved it:
+/// the tax service's latest check, a newer element of our chain.  The
+/// [`SENT_HELD_BY_NEWER_CHAIN_CHECK_EVENT`] audit row says so, with that check's id and content hash.
+///
+/// Envelopes, each one short `BEGIN IMMEDIATE`, no IO inside:
+/// 1. the probe's `transport_trace` row completed `OK` (with the id the tax service answered) +
+///    the audit row — the document stays `SENT`;
+/// 2. `kvt2_advance::advance_to_ack` from `Sent` — the online ladder's own confirmer: Envelope 1a
+///    (`KVT1_RAW` + `Sent → Kvt1 → Kvt2`) and Envelope 2 (`stage_finalize`, `Kvt2 → Ack`).
+///
+/// A crash between them leaves `SENT` (the next start probes again and decides the same) or `KVT2`
+/// (the start finalizes it locally).
+#[allow(clippy::too_many_arguments)]
+pub async fn complete_sent_held_by_newer_chain_check(
+    pool: &SqlitePool,
+    doc: &crate::db::repositories::fiscal_documents::DocumentRow,
+    own_server_fiscal_no: &str,
+    attempt_no: i32,
+    dps_tip_id: &str,
+    dps_tip_data_sign: &[u8],
+    wire_call_started_at: &str,
+    wire_call_finished_at: &str,
+) -> anyhow::Result<()> {
+    let doc_id = doc.document_id;
+    let doc_lnd = doc.lnd;
+    let tip_id = dps_tip_id.to_string();
+    let own_sfn = own_server_fiscal_no.to_string();
+    let tip_content_sha256 = prro_crypto::cms::signed_data::extract_econtent(dps_tip_data_sign)
+        .ok()
+        .map(|content| hex_lower(&Sha256::digest(&content)));
+    let wire_started = wire_call_started_at.to_string();
+    let wire_finished = wire_call_finished_at.to_string();
+    with_immediate(pool, move |tx| {
+        Box::pin(async move {
+            let n = transport_trace::complete_via_recovery_tx(
+                tx,
+                doc_id,
+                attempt_no,
+                &tip_id,
+                &wire_started,
+                &wire_finished,
+            )
+            .await?;
+            if n != 1 {
+                anyhow::bail!(
+                    "transport_trace chain-proof completion: rows_affected = {n} (expected 1; doc \
+                     {doc_id:?}, attempt_no = {attempt_no})"
+                );
+            }
+            let payload = serde_json::json!({
+                "document_id": hex_lower(doc_id.as_bytes()),
+                "branch": "c-sent-mismatch-held-by-newer-chain-check",
+                "attempt_no": attempt_no,
+                "doc_lnd": doc_lnd,
+                "server_fiscal_no": own_sfn,
+                "dps_tip_id": tip_id,
+                "dps_tip_content_sha256": tip_content_sha256,
+                "kvt1_raw_is": "the tax service's latest check (a newer element of our chain), not this document's own lastChk answer",
+                "rationale":
+                    "SENT doc: the tax service's latest check is our delivered chain tip, strictly newer than this document; it chain-checks every check it takes, so it holds this document — completed SENT -> ACK, no send",
+            });
+            audit_log::append_tx(
+                tx,
+                "fiscal_document",
+                &hex_lower(doc_id.as_bytes()),
+                SENT_HELD_BY_NEWER_CHAIN_CHECK_EVENT,
+                Severity::Warning,
+                None,
+                Some(&payload.to_string()),
+            )
+            .await?;
+            Ok::<(), anyhow::Error>(())
+        })
+    })
+    .await?;
+    crate::services::write_path::kvt2_advance::advance_to_ack(
+        pool,
+        doc_id,
+        dps_tip_data_sign.to_vec(),
+        own_server_fiscal_no,
+        DocState::Sent,
+        None,
+    )
+    .await
+    .map_err(|e| anyhow::anyhow!("chain-proven SENT doc {doc_id:?} -> ACK: {e}"))
 }
 
 /// W9 freeze §4.6 (HIGH 6 fix option A) — passive hold for `Kvt1`
@@ -2246,6 +2392,7 @@ pub async fn run_boot_reconciliation(
             "error_retryable_dispatched": histogram.error_retryable_dispatched,
             "sent_match_to_kvt1": histogram.sent_match_to_kvt1,
             "sent_mismatch_to_manual": histogram.sent_mismatch_to_manual,
+            "sent_held_by_newer_chain_check": histogram.sent_held_by_newer_chain_check,
             "sent_not_found_to_manual": histogram.sent_not_found_to_manual,
             "sent_probe_failure_deferred": histogram.sent_probe_failure_deferred,
             "prepared_dispatched": histogram.prepared_dispatched,
@@ -2899,6 +3046,46 @@ pub(crate) async fn dispatch_sent_via_probe(
     let wire_started = iso8601_now();
     let outcome = last_chk_probe::probe(deps.dps, deps.fn_sign, &expected_id).await;
     let wire_finished = iso8601_now();
+
+    // A `Mismatch` whose check is a NEWER element of our own chain proves the tax service holds this
+    // document (a newer sale, or a granted T=112 code request, chained from it): complete it.  Without
+    // this the id-only arms below left it `SENT` for good ("superseded" — its own `lastChk` answer
+    // can never come back) or sent it to manual reconciliation (a code request's id is none of our
+    // documents) — either way blocking the shift's Z quiescence.  Read-only; decided before the
+    // id-only arms, which keep every other `Mismatch` exactly as before.
+    if sent_held_by_newer_chain_check(pool, doc, &outcome).await? {
+        if let ProbeOutcome::Mismatch {
+            actual_id,
+            data_sign,
+        } = &outcome
+        {
+            match complete_sent_held_by_newer_chain_check(
+                pool,
+                doc,
+                &expected_id,
+                attempt_no,
+                actual_id,
+                data_sign,
+                &wire_started,
+                &wire_finished,
+            )
+            .await
+            {
+                Ok(()) => histogram.sent_held_by_newer_chain_check += 1,
+                Err(e) => {
+                    emit_dispatch_error(
+                        pool,
+                        doc_id,
+                        "c-sent-mismatch-held-by-newer-chain-check",
+                        &e,
+                        histogram,
+                    )
+                    .await?
+                }
+            }
+            return Ok(());
+        }
+    }
 
     match outcome {
         ProbeOutcome::Match { ack } => {

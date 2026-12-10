@@ -63,6 +63,10 @@ pub struct TickSummary {
     pub advanced_sent_to_kvt1: usize,
     /// `KVT1` docs (incl. ones just cascaded from `SENT`) finalised to `ACK`.
     pub acked_from_kvt1: usize,
+    /// `SENT` docs finalised to `ACK` because the tax service's latest check is a newer element of
+    /// our own chain (`boot_phase::sent_held_by_newer_chain_check`) — their own `lastChk` answer can
+    /// never come back.
+    pub acked_held_by_newer_chain_check: usize,
     /// `SENT` arm left the doc off the convergence ladder this tick
     /// (Mismatch → Manual, NotFound → ER, or a transport-class hold at `SENT`).
     pub sent_not_converged: usize,
@@ -260,6 +264,12 @@ async fn converge_one_doc(
     if doc.state == DocState::Sent {
         let mut hist = DispatchHistogram::default();
         boot_phase::dispatch_sent_via_probe(pool, view, &doc, &mut hist).await?;
+        // Completed `SENT → ACK` by the arm itself (the tax service's latest check is a newer
+        // element of our chain): nothing left for the KVT1-handler.
+        if hist.sent_held_by_newer_chain_check > 0 {
+            summary.acked_held_by_newer_chain_check += 1;
+            return Ok(());
+        }
         // Re-read to observe the committed advance (Sent → Kvt1 on Match) via
         // the read-only pending list.  NB (architect review fix): Mismatch CASes
         // the doc to `REQUIRES_MANUAL_RECONCILIATION`, which is NOT in the
