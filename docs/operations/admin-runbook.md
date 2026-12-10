@@ -99,6 +99,44 @@ After `prro admin reset-stop-mode`:
 
 Future M3+ HTTP/RPC admin endpoint exposed within running `prro serve` will be coordinated to clear in-memory state automatically.
 
+### 3.3 A shift in manual reconciliation after a ruling — the senior cashier closes it
+
+**Symptom**: the drain was refused on an offline document (`OFFLINE_DRAIN_HALTED_ESCALATE_MANUAL`),
+the register went `STOP_MODE`, the shift `REQUIRES_MANUAL_RECONCILIATION`; after
+`resolve-operator-pending --resolution not-accepted-offline` the register is `GOING_ONLINE` but every
+sale is refused and nothing (drain, convergence, restart) takes it further.
+
+**Steps** (operator decisions 2026-12-09):
+1. The ruling, as today: `prro admin resolve-operator-pending ... --resolution not-accepted-offline`
+   (service stopped), then start the service again.
+2. A **senior cashier** (the role the tax service holds — `cashier_roles`, refreshed by the service)
+   sends the shift close — a `Z_REPORT` — from the POS (or the console). The gateway first releases
+   the shift (`REQUIRES_MANUAL_RECONCILIATION → OPENED`, node `ONLINE`, the never-delivered offline
+   session `ABORTED`), then the normal Z closes it on the tax service.
+3. **Re-issue online** the receipts the tax service did not accept: they are listed in the CRITICAL
+   `SHIFT_RELEASED_FROM_MANUAL_RECONCILIATION` audit row (`ruled_out_receipts`: lnd, offline number,
+   time, total, items) and in the service log (WARN, "Receipts the tax service did not accept —
+   re-issue them online"). The Z counts only what the tax service accepted
+   (`next_z_preview` in the same row). Then open the next shift as usual.
+
+**Refusals** (the Z is refused, nothing changes, a WARNING `SHIFT_RELEASE_REFUSED` row names the
+code; HTTP 422 unless noted):
+
+| Code | Meaning | Action |
+|---|---|---|
+| `SHIFT_RELEASE_NEEDS_SENIOR_CASHIER` | the Z's cashier is not a senior cashier (or the role is unknown) | send the Z as a senior cashier |
+| `SHIFT_RELEASE_NODE_MODE` | the register is not `GOING_ONLINE`/`ONLINE` | resolve the stop / block first |
+| `SHIFT_RELEASE_DELIVERY_PENDING` | a delivery reservation is open or awaits a ruling | `resolve-operator-pending` |
+| `SHIFT_RELEASE_SHIFT_OPEN_NOT_ACCEPTED` | the shift was not opened online with the tax service | escalate (not covered) |
+| `SHIFT_RELEASE_CLOSE_DOCUMENT_PRESENT` | the shift already has a closing document | escalate |
+| `SHIFT_RELEASE_DOCUMENT_NOT_RULED_OUT` | a document of the shift is in flight / undelivered / not ruled on | let the drain finish or rule first |
+| `SHIFT_RELEASE_NO_RULING` | no ruling on the shift | `resolve-operator-pending` first |
+| `SHIFT_RELEASE_SEED_NOT_CHAIN_TIP` | the ledger's chain seed is not its tip | escalate (ledger repair) |
+| `SHIFT_RELEASE_TIP_DIVERGED` | the tax service's latest check is not our tip | escalate (divergence) |
+| `SHIFT_RELEASE_TAX_SERVICE_UNAVAILABLE` (503) | the tax service could not be asked | retry when it answers |
+| `SHIFT_RELEASE_SESSION_REACHED_TAX_SERVICE` | a document of the offline session was accepted — not supported yet | escalate |
+| `SHIFT_RELEASE_SESSION_UNDELIVERED` | the offline session still has a document to deliver | let the drain finish |
+
 ---
 
 ## 4. Audit event glossary
@@ -281,6 +319,34 @@ The `SUPERVISOR_LOOP_DIED` audit is **best-effort**: if the failure is itself a 
 | Event | Severity | Meaning |
 |-------|----------|---------|
 | `SUPERVISOR_LOOP_DIED` | Critical | A supervised task (drain/probe tick loop, or — RS-2 — an ingress server) exited BEFORE the shutdown flip. Payload: `{ loop, expected, panicked, detail }` where `expected` is the task's terminal policy (`RunsUntilShutdown` / `GracefulOkAfterShutdown`), `panicked` is true only for a genuine panic, and `detail` carries the cause (a panic message OR a real task error such as an axum `serve()` failure). The supervisor then exits non-zero for an orchestrator restart. Investigate the `detail` — it is an invariant bug, not a routine failure. |
+
+---
+
+## 6d. Local admin page (`[admin_ui] enabled = true`)
+
+A read-only web page served by `prro serve` itself (the supervisor must be enabled). Open
+`http://127.0.0.1:<port>/` (the port of `admin_ui.listen`) in a browser **on the shop PC**.
+
+- **Loopback only.** `admin_ui.listen` must be `127.0.0.1:<port>` or `[::1]:<port>`; any other
+  address, a hostname, or a port already in use refuses the start (like an ingress listener).
+  The page answers only to `Host: 127.0.0.1:<port>` / `localhost:<port>` (DNS-rebinding defence).
+- **PIN.** Factory admin PIN **2101**. Until it is changed every page shows
+  «змініть PIN за замовчуванням» with a change form (and the overview stops auto-refreshing so the
+  form is not wiped). PIN = 4–12 digits, not 2101. Stored only as a salted PBKDF2-HMAC-SHA256 hash
+  in the secure DB (`ui_credentials`, secure migration 043). 5 wrong entries → 5 minutes lock.
+  Forgotten PIN: stop the service and delete the row
+  (`DELETE FROM ui_credentials WHERE role='admin'` in the secure DB) — the factory PIN is back.
+- **Session.** Ends after 15 idle minutes, at sign-out, at a PIN change, and at a service restart.
+- **Pages.** Каси (overview, refresh 15 s) · Каса <FN> (cashiers, documents the tax service did
+  not accept with their items, the register's journal, 50 per page) · Змінити PIN.
+- Never shown: key passwords, key files, key file paths.
+
+| Event (`entity_type = admin_ui`) | Severity | Meaning |
+|-------|----------|---------|
+| `ADMIN_UI_LOGIN_OK` | Info | Signed in. |
+| `ADMIN_UI_LOGIN_FAILED` | Warning | Wrong PIN (`reason: wrong_pin`, `failed_attempts`) or an entry while locked (`reason: locked`); `purpose` = `login` / `pin_change`. Never the PIN. |
+| `ADMIN_UI_LOCKED` | Warning | The 5th wrong entry: locked until `locked_until`. |
+| `ADMIN_UI_PIN_CHANGED` | Info | The admin PIN was changed. |
 
 ---
 

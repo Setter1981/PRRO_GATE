@@ -274,5 +274,6 @@ async fn migration_022_is_recorded() {
             .fetch_all(&pool)
             .await
             .unwrap();
-    assert_eq!(versions, vec![20, 21, 22]);
+    // 043 (`ui_credentials`, admin page PINs) is the next secure migration after 022.
+    assert_eq!(versions, vec![20, 21, 22, 43]);
 }

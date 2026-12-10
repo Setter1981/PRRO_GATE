@@ -90,13 +90,23 @@ fn slashes(p: &Path) -> String {
     p.display().to_string().replace('\\', "/")
 }
 
+/// A loopback port for one of the service's listeners, RESERVED for the rest of this test
+/// process (nextest runs each test in its own process).
+///
+/// The service binds the port itself, from the config, well after this returns. Picking a port
+/// with a listener and dropping it left a window in which another process on the machine could
+/// take it; the service's bind then failed (a start failure by design, `supervisor.rs` RS-2
+/// ingress bind) and every request was refused — a load flake. The reservation is a socket
+/// bound with `SO_REUSEADDR` and never listening: the kernel hands the port to no other bind,
+/// while the service's own bind (also `SO_REUSEADDR`) and `listen` still succeed on it.
 async fn free_port() -> u16 {
-    tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.set_reuseaddr(true).unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let port = socket.local_addr().unwrap().port();
+    // Held, not listening, until the test process exits.
+    std::mem::forget(socket);
+    port
 }
 
 fn config_text(dir: &Path, known_port: u16, late_port: u16) -> String {
@@ -281,8 +291,19 @@ async fn while_serving<T>(
         stop.send(()).unwrap();
         out
     };
+    // The service only ends after the client has sent `stop`. If it ends first (it could not
+    // start, e.g. a listener's bind failed), report ITS error — not the client's refused
+    // connections that follow from it.
     let (served, out) = tokio::time::timeout(Duration::from_secs(90), async {
-        tokio::join!(service, client)
+        tokio::pin!(service);
+        tokio::pin!(client);
+        tokio::select! {
+            biased;
+            served = &mut service => {
+                panic!("the service stopped before the client was done: {served:?}")
+            }
+            out = &mut client => (service.await, out),
+        }
     })
     .await
     .expect("the service must not hang");
@@ -292,17 +313,19 @@ async fn while_serving<T>(
 
 /// One raw HTTP/1.1 exchange: the status code and the body.
 async fn http(addr: SocketAddr, method: &str, path: &str, body: &str) -> (u16, String) {
-    let mut stream = None;
-    for _ in 0..100 {
+    // The listener comes up once the service has started; wait for it on the condition. A
+    // service that stopped is reported by `while_serving` with its own error; this deadline only
+    // catches a running service whose listener never accepts.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    let mut s = loop {
         match tokio::net::TcpStream::connect(addr).await {
-            Ok(s) => {
-                stream = Some(s);
-                break;
+            Ok(s) => break s,
+            Err(e) if tokio::time::Instant::now() >= deadline => {
+                panic!("{addr}: the running service's listener accepted no connection in 20 s: {e}")
             }
-            Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
+            Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
         }
-    }
-    let mut s = stream.expect("the listener must accept connections");
+    };
     let req = format!(
         "{method} {path} HTTP/1.1\r\nHost: gateway\r\nContent-Type: application/json\r\n\
          Content-Length: {}\r\nConnection: close\r\n\r\n{body}",

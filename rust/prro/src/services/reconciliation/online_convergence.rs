@@ -63,6 +63,10 @@ pub struct TickSummary {
     pub advanced_sent_to_kvt1: usize,
     /// `KVT1` docs (incl. ones just cascaded from `SENT`) finalised to `ACK`.
     pub acked_from_kvt1: usize,
+    /// `SENT` / `KVT1` docs finalised to `ACK` because the tax service's latest check is a newer
+    /// element of our own chain (`boot_phase::held_by_newer_chain_check`) — their own `lastChk`
+    /// answer can never come back.
+    pub acked_held_by_newer_chain_check: usize,
     /// `SENT` arm left the doc off the convergence ladder this tick
     /// (Mismatch → Manual, NotFound → ER, or a transport-class hold at `SENT`).
     pub sent_not_converged: usize,
@@ -260,6 +264,12 @@ async fn converge_one_doc(
     if doc.state == DocState::Sent {
         let mut hist = DispatchHistogram::default();
         boot_phase::dispatch_sent_via_probe(pool, view, &doc, &mut hist).await?;
+        // Completed `SENT → ACK` by the arm itself (the tax service's latest check is a newer
+        // element of our chain): nothing left for the KVT1-handler.
+        if hist.sent_held_by_newer_chain_check > 0 {
+            summary.acked_held_by_newer_chain_check += 1;
+            return Ok(());
+        }
         // Re-read to observe the committed advance (Sent → Kvt1 on Match) via
         // the read-only pending list.  NB (architect review fix): Mismatch CASes
         // the doc to `REQUIRES_MANUAL_RECONCILIATION`, which is NOT in the
@@ -314,6 +324,14 @@ async fn converge_one_doc(
             ConfirmDrainOutcome::Advanced => summary.acked_from_kvt1 += 1,
             ConfirmDrainOutcome::HoldFnDrain { .. } => summary.held_kvt1 += 1,
             ConfirmDrainOutcome::SupersededHeld => {
+                // The newer check may prove this document held (a newer element of our own
+                // chain): then it completes with the KVT1 evidence it already has, instead of
+                // resting `KVT1` for good (its own `lastChk` answer can never come back) and
+                // blocking the shift's Z quiescence.
+                if complete_kvt1_held_by_newer_chain_check(pool, view, &doc, &sfn).await? {
+                    summary.acked_held_by_newer_chain_check += 1;
+                    return Ok(());
+                }
                 // **AUD-L5-1 (2026-06-14)**: a resting KVT1 whose DPS last_chk
                 // tip was superseded by a newer submitted doc is a BENIGN hold,
                 // NOT an error.  Kvt1Reentry is now superseded-capable
@@ -401,6 +419,88 @@ async fn converge_one_doc(
         }
     }
     Ok(())
+}
+
+/// The audit `event_type` of a `KVT1` document completed because the tax service's latest check is
+/// a newer element of our own chain ([`complete_kvt1_held_by_newer_chain_check`]).
+pub const KVT1_HELD_BY_NEWER_CHAIN_CHECK_EVENT: &str = "KVT1_HELD_BY_NEWER_CHAIN_CHECK";
+
+/// The KVT1 twin of the SENT probe's chain proof: a `KVT1` document whose confirm came back
+/// `SupersededHeld` (the latest check is a newer submitted document of ours, matched by id).
+///
+/// The confirm path does not hand back the check's content, so this asks `lastChk` once more —
+/// read-only, outside every transaction (invariant #1), only on a superseded hold — and decides with
+/// the SAME proof as the SENT probe ([`boot_phase::held_by_newer_chain_check`]: the check's content
+/// is our delivered chain tip, strictly newer than this document).  Proven → one short tx writes the
+/// [`KVT1_HELD_BY_NEWER_CHAIN_CHECK_EVENT`] audit row, then `kvt2_advance::advance_to_ack` from
+/// `Kvt1` completes it with the document's OWN `KVT1_RAW` (persisted when the start's probe matched
+/// it) — no send, the evidence unchanged.  Anything else (no proof, no evidence row, a failed
+/// probe) → `false`: the caller keeps its existing superseded hold.
+async fn complete_kvt1_held_by_newer_chain_check(
+    pool: &SqlitePool,
+    view: &RuntimeView<'_>,
+    doc: &DocumentRow,
+    server_fiscal_no: &str,
+) -> anyhow::Result<bool> {
+    use super::last_chk_probe::{self, ProbeOutcome};
+    // A proof needs our delivered chain tip to be strictly newer than this document (the check's
+    // content must equal it and differ from this document's own).  If locally it is not, no
+    // `lastChk` answer can prove anything — do not ask (no wire call that cannot succeed).
+    let Some(own) = doc.unsigned_xml_sha256 else {
+        return Ok(false);
+    };
+    let delivered =
+        fiscal_documents::delivered_chain_tip_unsigned_xml_sha256(pool, &doc.fiscal_number).await?;
+    if delivered.is_none_or(|tip| tip.as_slice() == own.as_slice()) {
+        return Ok(false);
+    }
+    let outcome = last_chk_probe::probe(view.dps, view.fn_sign, server_fiscal_no).await;
+    if !boot_phase::held_by_newer_chain_check(pool, doc, &outcome).await? {
+        return Ok(false);
+    }
+    let ProbeOutcome::Mismatch { actual_id, .. } = &outcome else {
+        return Ok(false);
+    };
+    let own_kvt1_raw: Option<Vec<u8>> = sqlx::query_scalar(
+        "SELECT content FROM document_files WHERE document_id = ? AND kind = 'KVT1_RAW'",
+    )
+    .bind(crate::db::types::DbDocumentId(doc.document_id))
+    .fetch_optional(pool)
+    .await?;
+    let Some(own_kvt1_raw) = own_kvt1_raw.filter(|bytes| !bytes.is_empty()) else {
+        return Ok(false);
+    };
+    let id_hex = crate::services::write_path::types::hex_encode_lower(doc.document_id.as_bytes());
+    let payload = serde_json::json!({
+        "document_id": id_hex,
+        "doc_lnd": doc.lnd,
+        "server_fiscal_no": server_fiscal_no,
+        "dps_tip_id": actual_id,
+        "kvt1_raw_is": "this document's own (persisted when its probe matched), unchanged",
+        "rationale":
+            "KVT1 doc superseded: the tax service's latest check is our delivered chain tip, strictly newer than this document; it chain-checks every check it takes, so it holds this document — completed KVT1 -> ACK, no send",
+    });
+    audit_log::append(
+        pool,
+        "fiscal_document",
+        &id_hex,
+        KVT1_HELD_BY_NEWER_CHAIN_CHECK_EVENT,
+        Severity::Warning,
+        None,
+        Some(&payload.to_string()),
+    )
+    .await?;
+    crate::services::write_path::kvt2_advance::advance_to_ack(
+        pool,
+        doc.document_id,
+        own_kvt1_raw,
+        server_fiscal_no,
+        DocState::Kvt1,
+        None,
+    )
+    .await
+    .map_err(|e| anyhow::anyhow!("chain-proven KVT1 doc {:?} -> ACK: {e}", doc.document_id))?;
+    Ok(true)
 }
 
 // ─── T1 (RULING 1 / PRRO_GATE-eid) — bounded superseded-hold for shift docs ───

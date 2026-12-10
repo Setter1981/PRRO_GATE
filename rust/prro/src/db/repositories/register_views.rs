@@ -1,0 +1,445 @@
+//! Read-only projections for the local admin page (`crate::admin_ui`) that the register
+//! status ([`build_status`]) does not carry: who opened the shift and when, the register's
+//! journal, and the documents the tax service did not accept.
+//!
+//! Pool-bound reads of the MAIN database only — no transaction, no write, no lease.
+//!
+//! [`build_status`]: crate::runtime::ingress::server::build_status
+
+use sqlx::SqlitePool;
+
+use super::audit_log::{AuditEntry, MAX_LIST_LIMIT};
+use crate::db::models::enums::Severity;
+
+/// The register's current shift: who opened it and when.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShiftOpening {
+    /// `shifts.opened_by_cashier_id` — the cashier's tax number.
+    pub opened_by_cashier_id: String,
+    /// `business_ts` of the shift's `SHIFT_OPEN` document (`shifts.opened_at` is never
+    /// stamped by the write path; the document is authoritative, as in `time_budget`).
+    pub opened_at: Option<String>,
+}
+
+/// The shift `node_state.current_shift_id` names for `fiscal_number`, if any.
+pub async fn current_shift_opening(
+    pool: &SqlitePool,
+    fiscal_number: &str,
+) -> sqlx::Result<Option<ShiftOpening>> {
+    let row: Option<(String, Option<String>)> = sqlx::query_as(
+        // ordering-justified: `ux_fd_fn_lnd(fiscal_number, lnd)` is UNIQUE and the subquery
+        // is scoped to one shift of one register, so `lnd` is unique here.
+        "SELECT s.opened_by_cashier_id, \
+                (SELECT fd.business_ts FROM fiscal_documents fd \
+                  WHERE fd.shift_id = s.shift_id AND fd.doc_type = 'SHIFT_OPEN' \
+                  ORDER BY fd.lnd ASC LIMIT 1) \
+         FROM node_state ns JOIN shifts s ON s.shift_id = ns.current_shift_id \
+         WHERE ns.fiscal_number = ?",
+    )
+    .bind(fiscal_number)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.map(|(opened_by_cashier_id, opened_at)| ShiftOpening {
+        opened_by_cashier_id,
+        opened_at,
+    }))
+}
+
+/// `hex` of a 16-byte BLOB column formatted as a hyphenated lowercase UUID — the form a
+/// `{:?}` of an id newtype writes into `audit_log.entity_id` (`DocId(…)`).
+macro_rules! hyphenated {
+    ($col:literal) => {
+        concat!(
+            "lower(substr(hex(",
+            $col,
+            "),1,8)||'-'||substr(hex(",
+            $col,
+            "),9,4)||'-'||",
+            "substr(hex(",
+            $col,
+            "),13,4)||'-'||substr(hex(",
+            $col,
+            "),17,4)||'-'||",
+            "substr(hex(",
+            $col,
+            "),21,12))"
+        )
+    };
+}
+
+/// One page of the register's journal, newest first: every `audit_log` row whose entity is
+/// the register itself, one of its documents, shifts or offline sessions (in either id
+/// spelling the write path uses), or whose payload names the register's fiscal number.
+/// `limit` is capped at [`MAX_LIST_LIMIT`].
+pub async fn audit_page_for_register(
+    pool: &SqlitePool,
+    fiscal_number: &str,
+    limit: u32,
+    offset: u32,
+) -> sqlx::Result<Vec<AuditEntry>> {
+    let sql = concat!(
+        "WITH ids(id) AS (",
+        " SELECT ?1",
+        " UNION SELECT lower(hex(document_id)) FROM fiscal_documents WHERE fiscal_number = ?1",
+        " UNION SELECT 'DocId(' || ",
+        hyphenated!("document_id"),
+        " || ')' FROM fiscal_documents WHERE fiscal_number = ?1",
+        " UNION SELECT lower(hex(shift_id)) FROM shifts WHERE fiscal_number = ?1",
+        " UNION SELECT 'ShiftId(' || ",
+        hyphenated!("shift_id"),
+        " || ')' FROM shifts WHERE fiscal_number = ?1",
+        " UNION SELECT lower(hex(offline_session_id)) FROM offline_sessions WHERE fiscal_number = ?1",
+        ") ",
+        "SELECT audit_id, entity_type, entity_id, event_type, severity, actor, ",
+        "       event_payload_json, created_at ",
+        "FROM audit_log ",
+        "WHERE entity_id IN (SELECT id FROM ids) ",
+        "   OR instr(coalesce(event_payload_json, ''), '\"' || ?1 || '\"') > 0 ",
+        "ORDER BY audit_id DESC LIMIT ?2 OFFSET ?3"
+    );
+    #[allow(clippy::type_complexity)]
+    let rows: Vec<(
+        i64,
+        String,
+        String,
+        String,
+        String,
+        Option<String>,
+        Option<String>,
+        String,
+    )> = sqlx::query_as(sql)
+        .bind(fiscal_number)
+        .bind(i64::from(limit.min(MAX_LIST_LIMIT)))
+        .bind(i64::from(offset))
+        .fetch_all(pool)
+        .await?;
+    Ok(rows
+        .into_iter()
+        .map(
+            |(
+                audit_id,
+                entity_type,
+                entity_id,
+                event_type,
+                severity,
+                actor,
+                payload,
+                created_at,
+            )| {
+                AuditEntry {
+                    audit_id,
+                    entity_type,
+                    entity_id,
+                    event_type,
+                    severity: parse_severity(&severity),
+                    actor,
+                    event_payload_json: payload,
+                    created_at,
+                }
+            },
+        )
+        .collect())
+}
+
+/// The CHECK constraint admits exactly the four values; anything else reads as `Critical`
+/// (the loud side).
+fn parse_severity(s: &str) -> Severity {
+    match s {
+        "INFO" => Severity::Info,
+        "WARNING" => Severity::Warning,
+        "ERROR" => Severity::Error,
+        _ => Severity::Critical,
+    }
+}
+
+/// SQL expression: the OFFLINE FISCAL NUMBER of the `fiscal_documents` row aliased `fd` — the
+/// code the tax service issued (`offline_codes.dps_code` of the code the document consumed;
+/// the copy stamped on the document, `offline_dps_code`, when the code row has none). NULL
+/// for a document without one. Never `offline_fiscal_no`: that is our ordinal of the
+/// consumed code, not a number anybody outside the gateway knows.
+const OFFLINE_CODE_SQL: &str = "COALESCE((SELECT oc.dps_code FROM offline_codes oc \
+       WHERE oc.consumed_by_document_id = fd.document_id AND oc.dps_code IS NOT NULL LIMIT 1), \
+     fd.offline_dps_code)";
+
+/// A document issued offline that the tax service will not register — it has to be issued
+/// again online: either held for manual reconciliation (the tax service did not accept it),
+/// or CANCELLED by the operator's `NotAcceptedOffline` ruling together with such a held
+/// document (the later offline documents of the same offline session — the customer holds
+/// those receipts too).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeldOfflineDocument {
+    pub document_id: Vec<u8>,
+    pub lnd: i64,
+    /// The offline fiscal number (the tax service's code); `None` when unknown.
+    pub offline_code: Option<String>,
+    pub doc_type: String,
+    pub business_ts: String,
+    pub total_sum_kop: Option<i64>,
+    /// The canonical payload the document was signed from (items, payments).
+    pub payload_json: String,
+    /// `true` — cancelled together with a rejected one; `false` — itself not accepted.
+    pub cancelled_with_rejected: bool,
+}
+
+/// Every offline-issued document of `fiscal_number` the tax service will not register, by
+/// local number: `REQUIRES_MANUAL_RECONCILIATION` with an offline number, and the
+/// `CANCELLED` cohort of a `NotAcceptedOffline` ruling. The cohort is identified exactly as
+/// the ruling made it (`delivery_reservation::offline_cohort_cleanup`): a `CANCELLED`
+/// offline-issued document of the SAME offline session at a HIGHER local number than a
+/// held document the ruling marked `chain_superseded_at` (only that ruling sets it).
+pub async fn held_offline_documents(
+    pool: &SqlitePool,
+    fiscal_number: &str,
+) -> sqlx::Result<Vec<HeldOfflineDocument>> {
+    let sql = format!(
+        "SELECT fd.document_id, fd.lnd, {OFFLINE_CODE_SQL}, fd.doc_type, fd.business_ts, \
+                fd.total_sum_kop, fd.payload_json, fd.state = 'CANCELLED' \
+         FROM fiscal_documents fd \
+         WHERE fd.fiscal_number = ?1 AND fd.offline_fiscal_no IS NOT NULL \
+           AND (fd.state = 'REQUIRES_MANUAL_RECONCILIATION' \
+                OR (fd.state = 'CANCELLED' AND EXISTS ( \
+                      SELECT 1 FROM fiscal_documents h \
+                       WHERE h.fiscal_number = fd.fiscal_number \
+                         AND h.offline_session_id = fd.offline_session_id \
+                         AND h.state = 'REQUIRES_MANUAL_RECONCILIATION' \
+                         AND h.chain_superseded_at IS NOT NULL \
+                         AND h.lnd < fd.lnd))) \
+         ORDER BY fd.lnd ASC"
+    );
+    #[allow(clippy::type_complexity)]
+    let rows: Vec<(
+        Vec<u8>,
+        i64,
+        Option<String>,
+        String,
+        String,
+        Option<i64>,
+        String,
+        bool,
+    )> = sqlx::query_as(&sql)
+        .bind(fiscal_number)
+        .fetch_all(pool)
+        .await?;
+    Ok(rows
+        .into_iter()
+        .map(
+            |(document_id, lnd, offline_code, doc_type, business_ts, total, payload, cancelled)| {
+                HeldOfflineDocument {
+                    document_id,
+                    lnd,
+                    offline_code,
+                    doc_type,
+                    business_ts,
+                    total_sum_kop: total,
+                    payload_json: payload,
+                    cancelled_with_rejected: cancelled,
+                }
+            },
+        )
+        .collect())
+}
+
+/// One shift of a register, as the shifts list shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShiftSummary {
+    pub shift_id: [u8; 16],
+    pub state: String,
+    pub opened_by_cashier_id: String,
+    /// `None` = closed by the cashier who opened it (or not closed).
+    pub closed_by_cashier_id: Option<String>,
+    /// `business_ts` of the shift's SHIFT_OPEN document.
+    pub opened_at: Option<String>,
+    /// `business_ts` of the shift's Z report, else `shifts.closed_at`.
+    pub closed_at: Option<String>,
+    pub z_report_number: Option<i64>,
+    /// Closing cash for a CLOSED shift (written at the close edge); the opening anchor
+    /// otherwise (`cash_ledger`).
+    pub cash_balance_kop: i64,
+}
+
+type ShiftRow = (
+    Vec<u8>,
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<i64>,
+    i64,
+);
+
+// ordering-justified: each `ORDER BY fd.lnd … LIMIT 1` subquery is scoped to ONE shift
+// (`fd.shift_id = s.shift_id`), and a shift belongs to one register, so `lnd` is unique
+// within it by `ux_fd_fn_lnd(fiscal_number, lnd)` — no tie is possible.
+const SHIFT_SELECT: &str =
+    "SELECT s.shift_id, s.state, s.opened_by_cashier_id, s.closed_by_cashier_id, \
+        (SELECT fd.business_ts FROM fiscal_documents fd WHERE fd.shift_id = s.shift_id \
+           AND fd.doc_type = 'SHIFT_OPEN' ORDER BY fd.lnd ASC LIMIT 1), \
+        COALESCE((SELECT fd.business_ts FROM fiscal_documents fd WHERE fd.shift_id = s.shift_id \
+           AND fd.doc_type = 'Z_REPORT' ORDER BY fd.lnd DESC LIMIT 1), s.closed_at), \
+        (SELECT fd.z_report_number FROM fiscal_documents fd WHERE fd.shift_id = s.shift_id \
+           AND fd.doc_type = 'Z_REPORT' ORDER BY fd.lnd DESC LIMIT 1), \
+        s.cash_balance_kop \
+     FROM shifts s";
+
+fn shift_from_row(r: ShiftRow) -> Option<ShiftSummary> {
+    Some(ShiftSummary {
+        shift_id: r.0.as_slice().try_into().ok()?,
+        state: r.1,
+        opened_by_cashier_id: r.2,
+        closed_by_cashier_id: r.3,
+        opened_at: r.4,
+        closed_at: r.5,
+        z_report_number: r.6,
+        cash_balance_kop: r.7,
+    })
+}
+
+/// A page of the register's shifts, newest first (`rowid` — `shifts.serial` is never written).
+pub async fn shifts_page(
+    pool: &SqlitePool,
+    fiscal_number: &str,
+    limit: u32,
+    offset: u32,
+) -> sqlx::Result<Vec<ShiftSummary>> {
+    let sql =
+        format!("{SHIFT_SELECT} WHERE s.fiscal_number = ? ORDER BY s.rowid DESC LIMIT ? OFFSET ?");
+    let rows: Vec<ShiftRow> = sqlx::query_as(&sql)
+        .bind(fiscal_number)
+        .bind(i64::from(limit.min(MAX_LIST_LIMIT)))
+        .bind(i64::from(offset))
+        .fetch_all(pool)
+        .await?;
+    Ok(rows.into_iter().filter_map(shift_from_row).collect())
+}
+
+/// One shift of `fiscal_number`.
+pub async fn shift(
+    pool: &SqlitePool,
+    fiscal_number: &str,
+    shift_id: &[u8; 16],
+) -> sqlx::Result<Option<ShiftSummary>> {
+    let sql = format!("{SHIFT_SELECT} WHERE s.fiscal_number = ? AND s.shift_id = ?");
+    let row: Option<ShiftRow> = sqlx::query_as(&sql)
+        .bind(fiscal_number)
+        .bind(&shift_id[..])
+        .fetch_optional(pool)
+        .await?;
+    Ok(row.and_then(shift_from_row))
+}
+
+/// A fiscal document as the shift and receipt pages show it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DocumentView {
+    pub document_id: [u8; 16],
+    pub lnd: i64,
+    pub doc_type: String,
+    pub state: String,
+    pub business_ts: String,
+    pub total_sum_kop: Option<i64>,
+    /// The tax service's fiscal number (online, or once an offline document is delivered).
+    pub server_fiscal_no: Option<String>,
+    /// The offline fiscal number (the tax service's code) of an offline-issued document.
+    pub offline_code: Option<String>,
+    /// Issued offline (it consumed an offline code).
+    pub offline_origin: bool,
+    pub payload_json: String,
+    pub signing_config_snapshot_id: Option<i64>,
+    pub shift_id: Option<Vec<u8>>,
+    pub signed_by_cashier_id: Option<String>,
+}
+
+type DocRow = (
+    Vec<u8>,
+    i64,
+    String,
+    String,
+    String,
+    Option<i64>,
+    Option<String>,
+    Option<String>,
+    bool,
+    String,
+    Option<i64>,
+    Option<Vec<u8>>,
+    Option<String>,
+);
+
+fn doc_select() -> String {
+    format!(
+        "SELECT fd.document_id, fd.lnd, fd.doc_type, fd.state, fd.business_ts, fd.total_sum_kop, \
+                NULLIF(fd.server_fiscal_no, ''), {OFFLINE_CODE_SQL}, \
+                fd.offline_fiscal_no IS NOT NULL, fd.payload_json, \
+                fd.signing_config_snapshot_id, fd.shift_id, fd.signed_by_cashier_id \
+         FROM fiscal_documents fd"
+    )
+}
+
+fn doc_from_row(r: DocRow) -> Option<DocumentView> {
+    Some(DocumentView {
+        document_id: r.0.as_slice().try_into().ok()?,
+        lnd: r.1,
+        doc_type: r.2,
+        state: r.3,
+        business_ts: r.4,
+        total_sum_kop: r.5,
+        server_fiscal_no: r.6,
+        offline_code: r.7,
+        offline_origin: r.8,
+        payload_json: r.9,
+        signing_config_snapshot_id: r.10,
+        shift_id: r.11,
+        signed_by_cashier_id: r.12,
+    })
+}
+
+/// Every document of one shift, by local number.
+pub async fn shift_documents(
+    pool: &SqlitePool,
+    fiscal_number: &str,
+    shift_id: &[u8; 16],
+) -> sqlx::Result<Vec<DocumentView>> {
+    let sql = format!(
+        "{} WHERE fd.fiscal_number = ? AND fd.shift_id = ? ORDER BY fd.lnd ASC",
+        doc_select()
+    );
+    let rows: Vec<DocRow> = sqlx::query_as(&sql)
+        .bind(fiscal_number)
+        .bind(&shift_id[..])
+        .fetch_all(pool)
+        .await?;
+    Ok(rows.into_iter().filter_map(doc_from_row).collect())
+}
+
+/// One document of `fiscal_number`, by id.
+pub async fn document(
+    pool: &SqlitePool,
+    fiscal_number: &str,
+    document_id: &[u8; 16],
+) -> sqlx::Result<Option<DocumentView>> {
+    let sql = format!(
+        "{} WHERE fd.fiscal_number = ? AND fd.document_id = ?",
+        doc_select()
+    );
+    let row: Option<DocRow> = sqlx::query_as(&sql)
+        .bind(fiscal_number)
+        .bind(&document_id[..])
+        .fetch_optional(pool)
+        .await?;
+    Ok(row.and_then(doc_from_row))
+}
+
+/// One document of `fiscal_number`, by local number.
+pub async fn document_by_lnd(
+    pool: &SqlitePool,
+    fiscal_number: &str,
+    lnd: i64,
+) -> sqlx::Result<Option<DocumentView>> {
+    let sql = format!("{} WHERE fd.fiscal_number = ? AND fd.lnd = ?", doc_select());
+    let row: Option<DocRow> = sqlx::query_as(&sql)
+        .bind(fiscal_number)
+        .bind(lnd)
+        .fetch_optional(pool)
+        .await?;
+    Ok(row.and_then(doc_from_row))
+}
