@@ -28,6 +28,7 @@ pub mod glossary;
 pub mod html;
 mod ledger;
 mod pages;
+mod paging;
 pub mod pin;
 pub mod security;
 

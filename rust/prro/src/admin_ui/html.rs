@@ -203,6 +203,30 @@ mod tests {
         assert_eq!(money(-100), "−1,00\u{a0}грн");
     }
 
+    /// Edges of the money format: zero is not negative, kopecks under a hryvnia, the
+    /// first hundred, and no group separator in front of a 3- or 6-digit whole part.
+    #[test]
+    fn money_edges() {
+        let nb = '\u{a0}';
+        for (kop, want) in [
+            (0, format!("0,00{nb}грн")),
+            (1, format!("0,01{nb}грн")),
+            (-1, format!("−0,01{nb}грн")),
+            (99, format!("0,99{nb}грн")),
+            (-99, format!("−0,99{nb}грн")),
+            (100, format!("1,00{nb}грн")),
+            (-100, format!("−1,00{nb}грн")),
+            (10_000, format!("100,00{nb}грн")),
+            (99_999, format!("999,99{nb}грн")),
+            (100_000, format!("1{nb}000,00{nb}грн")),
+            (-123_456_789, format!("−1{nb}234{nb}567,89{nb}грн")),
+            (100_000_000, format!("1{nb}000{nb}000,00{nb}грн")),
+            (12_345_600, format!("123{nb}456,00{nb}грн")),
+        ] {
+            assert_eq!(money(kop), want, "{kop}");
+        }
+    }
+
     #[test]
     fn plural_forms() {
         assert_eq!(plural(1, "день", "дні", "днів"), "день");

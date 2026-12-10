@@ -220,6 +220,35 @@ pub async fn login(ui: &Ui, pin: &str) -> String {
     )
 }
 
+/// The text a person sees: every tag (with its attributes — links, CSRF tokens, hex ids)
+/// removed, so a number search cannot hit a random token or an id by chance.
+pub fn visible_text(html: &str) -> String {
+    let mut out = String::with_capacity(html.len());
+    let mut in_tag = false;
+    for c in html.chars() {
+        match c {
+            '<' => {
+                in_tag = true;
+                out.push(' ');
+            }
+            '>' => in_tag = false,
+            c if !in_tag => out.push(c),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Does `token` occur in `text` as a token of its own — not inside a longer run of letters
+/// or digits (`910` in `a910b` or `19101` does not count; `910` in `№ 910,` does)?
+pub fn has_token(text: &str, token: &str) -> bool {
+    text.match_indices(token).any(|(i, _)| {
+        let before = text[..i].chars().next_back();
+        let after = text[i + token.len()..].chars().next();
+        !before.is_some_and(char::is_alphanumeric) && !after.is_some_and(char::is_alphanumeric)
+    })
+}
+
 /// Audit rows of the admin page, oldest first: (event_type, payload).
 pub async fn admin_audit(main: &SqlitePool) -> Vec<(String, String)> {
     sqlx::query_as(

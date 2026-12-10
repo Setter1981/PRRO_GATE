@@ -21,7 +21,7 @@ use super::pages::{
     active_names, badge, cashier_names, format_qty, internal_error, now, offline_code_html,
     payload_summary, session, signed_in_page, to_login,
 };
-use super::AdminUiState;
+use super::{paging, AdminUiState};
 use crate::db::models::enums::DocType;
 use crate::db::models::ids::ShiftId;
 use crate::db::repositories::fiscal_number_config;
@@ -129,6 +129,10 @@ impl ZTotals {
     fn returns(&self) -> i64 {
         self.payments.iter().map(|p| p.sum_out_kop).sum()
     }
+    /// Receipts counted in the shift's turnover: sales + returns.
+    fn receipts(&self) -> u64 {
+        self.sell_count + self.return_count
+    }
 }
 
 /// The shift's totals — the Z aggregation itself; `None` when it cannot be built.
@@ -189,25 +193,14 @@ pub(super) async fn shifts(
         Ok(o) => active_names(&o),
         Err(r) => return r,
     };
-    let page_no: u32 = q
-        .get("page")
-        .and_then(|p| p.parse().ok())
-        .filter(|p| *p >= 1)
-        .unwrap_or(1)
-        .min(100_000);
-    let mut rows = match register_views::shifts_page(
-        &st.inner.main,
-        &fiscal_number,
-        SHIFTS_PAGE_SIZE + 1,
-        (page_no - 1).saturating_mul(SHIFTS_PAGE_SIZE),
-    )
-    .await
-    {
-        Ok(r) => r,
-        Err(e) => return internal_error("shifts", &e),
-    };
-    let has_older = rows.len() > SHIFTS_PAGE_SIZE as usize;
-    rows.truncate(SHIFTS_PAGE_SIZE as usize);
+    let page_no = paging::page_number(&q, 100_000);
+    let (limit, offset) = paging::window(page_no, SHIFTS_PAGE_SIZE);
+    let mut rows =
+        match register_views::shifts_page(&st.inner.main, &fiscal_number, limit, offset).await {
+            Ok(r) => r,
+            Err(e) => return internal_error("shifts", &e),
+        };
+    let has_older = paging::cut(&mut rows, SHIFTS_PAGE_SIZE);
     let f = esc(&fiscal_number);
     let mut body = format!("<p><a href=\"/kasa/{f}\">← Каса {f}</a></p><h1>Зміни каси {f}</h1>");
     if rows.is_empty() {
@@ -225,20 +218,11 @@ pub(super) async fn shifts(
         }
         body.push_str("</tbody></table></div>");
     }
-    body.push_str("<div class=\"pager\">");
-    if page_no > 1 {
-        body.push_str(&format!(
-            "<a href=\"/kasa/{f}/zminy?page={}\">← Новіші</a>",
-            page_no - 1
-        ));
-    }
-    if has_older {
-        body.push_str(&format!(
-            "<a href=\"/kasa/{f}/zminy?page={}\">Старіші →</a>",
-            page_no + 1
-        ));
-    }
-    body.push_str("</div>");
+    body.push_str(&paging::links(
+        &format!("/kasa/{f}/zminy"),
+        page_no,
+        has_older,
+    ));
     signed_in_page(
         &st,
         &sess,
@@ -296,7 +280,7 @@ fn shift_row(
         opened,
         closed,
         totals
-            .map(|t| (t.sell_count + t.return_count).to_string())
+            .map(|t| t.receipts().to_string())
             .unwrap_or_else(|| "—".into()),
         opt_money(totals.map(ZTotals::sales)),
         opt_money(totals.map(ZTotals::returns)),
@@ -369,7 +353,7 @@ pub(super) async fn shift(
         badge(word, tone),
         totals
             .as_ref()
-            .map(|t| (t.sell_count + t.return_count).to_string())
+            .map(|t| t.receipts().to_string())
             .unwrap_or_else(|| "—".into()),
         opt_money(totals.as_ref().map(ZTotals::sales)),
         opt_money(totals.as_ref().map(ZTotals::returns)),
@@ -449,6 +433,53 @@ struct TaxRow {
     txo: i64,
 }
 
+/// The explanation under a receipt's number (presentation only).
+fn number_note(d: &DocumentView) -> &'static str {
+    match (&d.server_fiscal_no, d.offline_origin) {
+        (Some(_), _) => {
+            "<div class=\"small\">Посилання на сторінку чека в кабінеті ДПС шлюз поки не формує \
+             — перевірте чек за цим номером.</div>"
+        }
+        (None, true) => {
+            "<div class=\"small\">офлайн-номер (код ДПС); фіскального номера ДПС ще немає</div>"
+        }
+        (None, false) => "",
+    }
+}
+
+/// The turnover and tax a tax row means for THIS receipt: the sales columns of a sale,
+/// the returns columns of a return.
+fn tax_amounts(dt: DocType, t: &TaxRow) -> (i64, i64) {
+    if dt == DocType::Return {
+        (t.smo, t.txo)
+    } else {
+        (t.smi, t.txi)
+    }
+}
+
+/// The totals rows of the period report: (sales, returns) over the payment forms, and
+/// (sales turnover, returns turnover, sales tax, returns tax) over the tax groups.
+fn period_totals(r: &crate::services::period_report::PeriodReport) -> ([i64; 2], [i64; 4]) {
+    let mut pay = [0i64; 2];
+    for p in &r.payments {
+        pay[0] = pay[0].saturating_add(p.sum_in_kop);
+        pay[1] = pay[1].saturating_add(p.sum_out_kop);
+    }
+    let mut tax = [0i64; 4];
+    for t in &r.tax_summaries {
+        for (acc, v) in tax.iter_mut().zip([t.smi, t.smo, t.txi, t.txo]) {
+            *acc = acc.saturating_add(v);
+        }
+    }
+    (pay, tax)
+}
+
+/// A snapshot taken `age_secs` ago is late when older than two backup intervals plus five
+/// minutes (one missed tick is tolerated, two are not).
+fn backup_is_late(age_secs: i64, interval_secs: i64) -> bool {
+    age_secs > interval_secs.saturating_mul(2).saturating_add(300)
+}
+
 fn receipt_doc_type(t: &str) -> Option<DocType> {
     match t {
         "SELL" => Some(DocType::Sell),
@@ -492,18 +523,7 @@ pub(super) async fn receipt(
     } else {
         body.push_str(&format!("<p><a href=\"/kasa/{f}\">← Каса {f}</a></p>"));
     }
-    let number_line = match (&d.server_fiscal_no, d.offline_origin) {
-        (Some(n), _) => format!(
-            "<span class=\"mono\">{}</span><div class=\"small\">Посилання на сторінку чека в \
-             кабінеті ДПС шлюз поки не формує — перевірте чек за цим номером.</div>",
-            esc(n)
-        ),
-        (None, true) => format!(
-            "{}<div class=\"small\">офлайн-номер (код ДПС); фіскального номера ДПС ще немає</div>",
-            offline_code_html(d.offline_code.as_deref())
-        ),
-        (None, false) => "немає".to_string(),
-    };
+    let number_line = format!("{}{}", number_html(&d), number_note(&d));
     body.push_str(&format!(
         "<h1>{} № {}</h1><section class=\"card\"><dl><dt>Час</dt><dd>{}</dd><dt>Стан</dt><dd>{}</dd>\
          <dt>Фіскальний номер</dt><dd>{number_line}</dd><dt>Сума</dt><dd>{}</dd>{}</dl></section>",
@@ -597,11 +617,7 @@ pub(super) async fn receipt(
                      <th>Ставка</th><th>Обіг</th><th>Податок</th></tr></thead><tbody>",
                 );
                 for t in rows {
-                    let (turnover, tax) = if dt == DocType::Return {
-                        (t.smo, t.txo)
-                    } else {
-                        (t.smi, t.txi)
-                    };
+                    let (turnover, tax) = tax_amounts(dt, &t);
                     body.push_str(&format!(
                         "<tr><td class=\"num\">{}</td><td class=\"num\">{}</td><td class=\"num\">{}</td>\
                          <td class=\"num\">{}</td></tr>",
@@ -719,10 +735,8 @@ pub(super) async fn period(
         "<h2>За формами оплати</h2><div class=\"table-wrap\"><table><thead><tr><th>Форма</th>\
          <th>Продажі</th><th>Повернення</th></tr></thead><tbody>",
     );
-    let (mut pin, mut pout) = (0i64, 0i64);
+    let ([pin, pout], sums) = period_totals(&report);
     for p in &report.payments {
-        pin = pin.saturating_add(p.sum_in_kop);
-        pout = pout.saturating_add(p.sum_out_kop);
         body.push_str(&format!(
             "<tr><td>{}</td><td class=\"num\">{}</td><td class=\"num\">{}</td></tr>",
             esc(&p.name),
@@ -740,11 +754,7 @@ pub(super) async fn period(
          <th>Ставка</th><th>Обіг продажів</th><th>Обіг повернень</th><th>Податок з продажів</th>\
          <th>Податок з повернень</th></tr></thead><tbody>",
     );
-    let mut sums = [0i64; 4];
     for t in &report.tax_summaries {
-        for (acc, v) in sums.iter_mut().zip([t.smi, t.smo, t.txi, t.txo]) {
-            *acc = acc.saturating_add(v);
-        }
         body.push_str(&format!(
             "<tr><td class=\"num\">{}</td><td class=\"num\">{}</td><td class=\"num\">{}</td>\
              <td class=\"num\">{}</td><td class=\"num\">{}</td><td class=\"num\">{}</td></tr>",
@@ -827,7 +837,7 @@ pub(super) fn backup_section(st: &AdminUiState, now: DateTime<Utc>) -> String {
             None => badge("копій ще немає", Tone::Warn),
             Some((stamp, bytes)) => {
                 let at = stamp.and_utc();
-                let late = (now - at).num_seconds() > interval.saturating_mul(2) + 300;
+                let late = backup_is_late((now - at).num_seconds(), interval);
                 let word = if late {
                     "давно не було нової копії — перевірте місце на диску і журнал служби"
                 } else {
@@ -860,5 +870,63 @@ mod tests {
         assert_eq!(unhex16(&hex(&id)), Some(id));
         assert_eq!(unhex16("ab"), None);
         assert_eq!(unhex16(&"zz".repeat(16)), None);
+    }
+
+    fn tax(smi: i64, smo: i64, txi: i64, txo: i64) -> TaxRow {
+        TaxRow {
+            tx: 1,
+            txpr: "20.00".into(),
+            smi,
+            smo,
+            txi,
+            txo,
+        }
+    }
+
+    #[test]
+    fn a_receipt_shows_the_columns_of_its_own_kind() {
+        let t = tax(12_000, 3_000, 2_000, 500);
+        assert_eq!(tax_amounts(DocType::Sell, &t), (12_000, 2_000));
+        assert_eq!(tax_amounts(DocType::Return, &t), (3_000, 500));
+    }
+
+    #[test]
+    fn receipt_kinds_with_taxes() {
+        assert_eq!(receipt_doc_type("SELL"), Some(DocType::Sell));
+        assert_eq!(receipt_doc_type("RETURN"), Some(DocType::Return));
+        assert_eq!(receipt_doc_type("Z_REPORT"), None);
+    }
+
+    #[test]
+    fn shift_receipts_are_sales_plus_returns() {
+        let z = ZTotals {
+            payments: vec![
+                ZPayment {
+                    name: "a".into(),
+                    sum_in_kop: 700,
+                    sum_out_kop: 100,
+                },
+                ZPayment {
+                    name: "b".into(),
+                    sum_in_kop: 300,
+                    sum_out_kop: 0,
+                },
+            ],
+            service_sums: vec![],
+            sell_count: 5,
+            return_count: 2,
+        };
+        assert_eq!((z.sales(), z.returns(), z.receipts()), (1_000, 100, 7));
+    }
+
+    /// Late = older than 2 intervals + 5 minutes; exactly at the bound is not late.
+    #[test]
+    fn backup_lateness_boundary() {
+        assert!(!backup_is_late(600, 3600));
+        assert!(!backup_is_late(7_500, 3600));
+        assert!(backup_is_late(7_501, 3600));
+        assert!(backup_is_late(86_400, 3600));
+        assert!(!backup_is_late(0, 0));
+        assert!(backup_is_late(301, 0));
     }
 }

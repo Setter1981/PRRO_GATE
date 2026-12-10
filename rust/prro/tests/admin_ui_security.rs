@@ -478,3 +478,57 @@ async fn not_bound_when_disabled_and_a_non_loopback_address_is_refused() {
         .expect("bound");
     assert!(l.local_addr().unwrap().ip().is_loopback());
 }
+
+/// The form body limit is 16 KiB: a sign-in form carrying a few KiB of extra fields is
+/// read; one over 16 KiB is refused with 413 before anything is checked.
+#[tokio::test]
+async fn form_bodies_up_to_sixteen_kib_are_read_larger_ones_refused() {
+    assert_eq!(prro::admin_ui::MAX_BODY_BYTES, 16 * 1024);
+    let ui = ui().await;
+    let page = send(&ui.router, get("/login", None)).await;
+    let token = page.cookie_value("prro_login_csrf").unwrap();
+    let cookie = format!("prro_login_csrf={token}");
+    let pad = "p".repeat(4 * 1024);
+    let r = send(
+        &ui.router,
+        post(
+            "/login",
+            Some(&cookie),
+            &[("csrf", &token), ("pin", "2101"), ("pad", &pad)],
+        ),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "a 4 KiB form is read");
+    let big = "p".repeat(17 * 1024);
+    let r = send(
+        &ui.router,
+        post(
+            "/login",
+            Some(&cookie),
+            &[("csrf", &token), ("pin", "2101"), ("pad", &big)],
+        ),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::PAYLOAD_TOO_LARGE);
+}
+
+/// The sign-in token must be a full 256-bit token: a short cookie value that merely equals
+/// the form field (both chosen by whoever sends the request) is refused.
+#[tokio::test]
+async fn a_short_sign_in_token_is_refused_even_when_cookie_and_form_agree() {
+    let ui = ui().await;
+    for t in ["abc", "", &"a".repeat(63)] {
+        let r = send(
+            &ui.router,
+            post(
+                "/login",
+                Some(&format!("prro_login_csrf={t}")),
+                &[("csrf", t), ("pin", "2101")],
+            ),
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{t:?}");
+        assert!(r.cookie_value("prro_admin").is_none());
+    }
+    assert!(admin_audit(&ui.main).await.is_empty(), "no PIN was checked");
+}

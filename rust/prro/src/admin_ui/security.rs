@@ -245,6 +245,26 @@ mod tests {
         assert!(s.current(&cookie_headers(&first), later).is_none());
     }
 
+    /// A PIN change ends the sessions of THAT (role, subject) only: another subject of the
+    /// same role, and the same subject id under another role, keep theirs; a session
+    /// started afterwards (the browser that changed the PIN) is alive.
+    #[test]
+    fn remove_subject_ends_only_that_subjects_sessions() {
+        let s = Sessions::default();
+        let t = Utc::now();
+        let admin = s.create(UiRole::Admin, "admin", t);
+        let other_admin = s.create(UiRole::Admin, "other", t);
+        let cashier_same_id = s.create(UiRole::Cashier, "admin", t);
+        let cashier = s.create(UiRole::Cashier, "1234567890", t);
+        s.remove_subject(UiRole::Admin, "admin");
+        assert!(s.current(&cookie_headers(&admin), t).is_none());
+        for kept in [&other_admin, &cashier_same_id, &cashier] {
+            assert!(s.current(&cookie_headers(kept), t).is_some());
+        }
+        let fresh = s.create(UiRole::Admin, "admin", t);
+        assert!(s.current(&cookie_headers(&fresh), t).is_some());
+    }
+
     #[test]
     fn tokens_are_256_bit_and_distinct() {
         let a = random_token();

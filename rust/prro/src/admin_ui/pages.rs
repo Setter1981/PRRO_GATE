@@ -592,17 +592,12 @@ pub(super) async fn register(
     }
 
     // Journal.
-    let page_no: u32 = q
-        .get("page")
-        .and_then(|p| p.parse().ok())
-        .filter(|p| *p >= 1)
-        .unwrap_or(1)
-        .min(1_000_000);
-    let offset = (page_no - 1).saturating_mul(JOURNAL_PAGE_SIZE);
+    let page_no = super::paging::page_number(&q, 1_000_000);
+    let (limit, offset) = super::paging::window(page_no, JOURNAL_PAGE_SIZE);
     let mut rows = match register_views::audit_page_for_register(
         &st.inner.main,
         &fiscal_number,
-        JOURNAL_PAGE_SIZE + 1,
+        limit,
         offset,
     )
     .await
@@ -610,8 +605,7 @@ pub(super) async fn register(
         Ok(r) => r,
         Err(e) => return internal_error("audit_log", &e),
     };
-    let has_older = rows.len() > JOURNAL_PAGE_SIZE as usize;
-    rows.truncate(JOURNAL_PAGE_SIZE as usize);
+    let has_older = super::paging::cut(&mut rows, JOURNAL_PAGE_SIZE);
     body.push_str(&format!(
         "<h2>Журнал</h2><p class=\"small\">Сторінка {page_no}, найновіші події зверху. Час — київський.</p>"
     ));
@@ -627,21 +621,11 @@ pub(super) async fn register(
         }
         body.push_str("</tbody></table></div>");
     }
-    let base = format!("/kasa/{}", esc(&fiscal_number));
-    body.push_str("<div class=\"pager\">");
-    if page_no > 1 {
-        body.push_str(&format!(
-            "<a href=\"{base}?page={}\">← Новіші</a>",
-            page_no - 1
-        ));
-    }
-    if has_older {
-        body.push_str(&format!(
-            "<a href=\"{base}?page={}\">Старіші →</a>",
-            page_no + 1
-        ));
-    }
-    body.push_str("</div>");
+    body.push_str(&super::paging::links(
+        &format!("/kasa/{}", esc(&fiscal_number)),
+        page_no,
+        has_older,
+    ));
     signed_in_page(&st, &sess, &format!("Каса {fiscal_number}"), false, &body).await
 }
 
@@ -1108,6 +1092,55 @@ mod tests {
         assert!(!s.contains("hunter2") && !s.contains("key.jks") && !s.contains("2101"));
         assert!(!s.contains("a.pfx"));
         assert!(s.contains("reason: ok") && s.contains("n: 3"));
+    }
+
+    /// File locations never reach a page — whatever the extension — and ordinary text does.
+    #[test]
+    fn looks_like_path_recognises_file_locations_only() {
+        for path in [
+            "C:\\keys\\folder",
+            "D:/data/k",
+            "c:\\x",
+            "/home/u/k",
+            "\\\\nas\\keys",
+            "key.jks",
+            "a.PFX",
+        ] {
+            assert!(looks_like_path(path), "{path}");
+        }
+        for text in [
+            "",
+            "C",
+            "C:",
+            "ab/cd",
+            "a:b",
+            "normal text",
+            "bad password",
+            "10:30",
+        ] {
+            assert!(!looks_like_path(text), "{text}");
+        }
+    }
+
+    #[test]
+    fn payload_summary_scalars_nulls_and_length() {
+        let s = payload_summary(Some(
+            r#"{"flag":true,"off":false,"nothing":null,"list":[1]}"#,
+        ));
+        assert_eq!(s, "flag: так; list: …; off: ні");
+        let exact = format!("{{\"a\":\"{}\"}}", "x".repeat(237));
+        assert_eq!(
+            payload_summary(Some(&exact)),
+            format!("a: {}", "x".repeat(237))
+        );
+        let over = format!("{{\"a\":\"{}\"}}", "x".repeat(238));
+        assert_eq!(
+            payload_summary(Some(&over)),
+            format!("a: {}…", "x".repeat(237))
+        );
+        assert_eq!(payload_summary(None), "");
+        assert_eq!(payload_summary(Some("plain words")), "plain words");
+        assert_eq!(payload_summary(Some("/etc/keys/a")), "");
     }
 
     #[test]

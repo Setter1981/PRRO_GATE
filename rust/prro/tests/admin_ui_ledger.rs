@@ -160,6 +160,11 @@ async fn hold(pool: &SqlitePool) {
     .expect("resume");
 }
 
+/// The offline number as the page renders it — the code and nothing else in the element.
+fn code_cell(escaped_code: &str) -> String {
+    format!("<span class=\"mono\">{escaped_code}</span>")
+}
+
 fn section<'a>(body: &'a str, from: &str, to: &str) -> &'a str {
     let a = body.find(from).unwrap_or_else(|| panic!("{from} in page"));
     let b = body[a..].find(to).map(|i| a + i).unwrap_or(body.len());
@@ -256,11 +261,12 @@ async fn the_list_shows_codes_and_the_receipts_cancelled_with_the_rejected_one()
     assert_eq!(page.status, StatusCode::OK);
     let held = section(&page.body, "Чеки, які ДПС не прийняв", "<h2>Журнал");
     let held_row = row_of(held, HELD);
-    assert!(held_row.contains("Bh9nYI-5zwI"), "{held_row}");
+    // The number cell holds the code and nothing else (an ordinal glued to it is caught too).
+    assert!(held_row.contains(&code_cell("Bh9nYI-5zwI")), "{held_row}");
     assert!(held_row.contains("не прийнято"), "{held_row}");
     for (b, code) in [(0x11, "ALzOp7ybYi0"), (0x12, "&lt;i&gt;x&lt;/i&gt;&amp;1")] {
         let r = row_of(held, b);
-        assert!(r.contains(code), "{r}");
+        assert!(r.contains(&code_cell(code)), "{r}");
         assert!(r.contains("скасовано разом із відхиленим"), "{r}");
         assert!(r.contains("Пиво світле"), "the content to re-issue: {r}");
     }
@@ -269,12 +275,12 @@ async fn the_list_shows_codes_and_the_receipts_cancelled_with_the_rejected_one()
         !held.contains("EARLIER-9") && !held.contains("UNRELATED-5"),
         "{held}"
     );
-    // Our ordinals (909…912) are never shown as a number.
+    // Our ordinals (909…912) are never shown as a number. Searched in what a person sees, as
+    // a number of its own — not in links / CSRF tokens, where three hex digits can occur by
+    // chance (the flake CI saw).
+    let seen = visible_text(&page.body);
     for ordinal in ["909", "910", "911", "912", "905"] {
-        assert!(
-            !page.body.contains(ordinal),
-            "ordinal {ordinal} on the page"
-        );
+        assert!(!has_token(&seen, ordinal), "ordinal {ordinal} on the page");
     }
 
     // The shift page: every offline document by its code, its state in words.
@@ -290,11 +296,12 @@ async fn the_list_shows_codes_and_the_receipts_cancelled_with_the_rejected_one()
         (0x11, "ALzOp7ybYi0", "скасовано"),
     ] {
         let r = row_of(&shift.body, b);
-        assert!(r.contains(code) && r.contains(word), "{r}");
+        assert!(r.contains(&code_cell(code)) && r.contains(word), "{r}");
     }
+    let seen = visible_text(&shift.body);
     for ordinal in ["909", "910", "911", "912"] {
         assert!(
-            !shift.body.contains(ordinal),
+            !has_token(&seen, ordinal),
             "ordinal {ordinal} on the shift page"
         );
     }
@@ -308,7 +315,7 @@ async fn the_list_shows_codes_and_the_receipts_cancelled_with_the_rejected_one()
     )
     .await;
     assert!(
-        r.body.contains("Bh9nYI-5zwI") && !r.body.contains("910"),
+        r.body.contains(&code_cell("Bh9nYI-5zwI")) && !has_token(&visible_text(&r.body), "910"),
         "{}",
         r.body
     );
@@ -545,6 +552,100 @@ async fn shifts_list_shift_and_receipt_pages_reuse_the_z_aggregation() {
     }
 }
 
+/// A sale and a return signed under a tax configuration with group 1 at 20 %: each receipt
+/// page shows the taxes the Z derivation gives that receipt — the sales columns for the
+/// sale, the returns columns for the return.
+#[tokio::test]
+async fn receipt_pages_show_the_taxes_of_their_own_kind() {
+    use prro::db::repositories::signing_config_snapshots;
+    use prro::services::write_path::tax_summary::{ResolvedTaxGroupBps, TaxResolutionSnapshot};
+    let ui = ui().await;
+    register(&ui.main, "OPENED").await;
+    let snapshot = TaxResolutionSnapshot::new(vec![ResolvedTaxGroupBps {
+        tx: 1,
+        txpr_bps: 2000,
+        dtpr_bps: 0,
+        txal: 0,
+        txty: 0,
+    }]);
+    let snap = signing_config_snapshots::insert_or_get_id(&ui.main, FN, "driver-1", &snapshot)
+        .await
+        .expect("snapshot");
+    let payload = |sum: i64| {
+        serde_json::json!({
+            "items": [{"code": "1", "name": "Товар", "price_kop": sum, "quantity_thousandths": 1000,
+                       "sum_kop": sum, "tax_group_1": 1}],
+            "payments": [{"name": "Готівка", "sum_kop": sum, "type_code": "0"}]
+        })
+        .to_string()
+    };
+    for (b, lnd, kind, sum) in [(0x71u8, 1, "SELL", 12_000i64), (0x72, 2, "RETURN", 6_000)] {
+        online_doc(
+            &ui.main,
+            b,
+            SHIFT,
+            lnd,
+            kind,
+            Some("N"),
+            None,
+            Some(sum),
+            &payload(sum),
+        )
+        .await;
+        sqlx::query(
+            "UPDATE fiscal_documents SET signing_config_snapshot_id = ? WHERE document_id = ?",
+        )
+        .bind(snap)
+        .bind(vec![b; 16])
+        .execute(&ui.main)
+        .await
+        .unwrap();
+    }
+    let cookie = login(&ui, "2101").await;
+    for (b, kind, sum, turnover_key, tax_key) in [
+        (0x71u8, "SELL", 12_000i64, "smi", "txi"),
+        (0x72, "RETURN", 6_000, "smo", "txo"),
+    ] {
+        let dt = if kind == "SELL" {
+            prro::db::models::enums::DocType::Sell
+        } else {
+            prro::db::models::enums::DocType::Return
+        };
+        let p = payload(sum);
+        let json = prro::runtime::ingress::convert::receipt_tax_summaries_json(
+            &ui.main,
+            dt,
+            &p,
+            Some(snap),
+        )
+        .await
+        .unwrap();
+        let rows: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let row = &rows[0];
+        let (turnover, tax) = (
+            row[turnover_key].as_i64().unwrap(),
+            row[tax_key].as_i64().unwrap(),
+        );
+        assert!(turnover > 0 && tax > 0, "the fixture itself: {row}");
+        let m = |kop: i64| prro::admin_ui::html::esc(&prro::admin_ui::html::money(kop));
+        let r = send(
+            &ui.router,
+            get(&format!("/kasa/{FN}/chek/{}", hex(&[b; 16])), Some(&cookie)),
+        )
+        .await;
+        let t = section(&r.body, "<h2>Податки</h2>", "</table>");
+        assert!(
+            t.contains(&format!(
+                "<td class=\"num\">1</td><td class=\"num\">20.00%</td><td class=\"num\">{}</td>\
+                 <td class=\"num\">{}</td>",
+                m(turnover),
+                m(tax)
+            )),
+            "{kind}: {t}"
+        );
+    }
+}
+
 // ── period report ───────────────────────────────────────────────────────────
 
 fn stored_z(cash_in: i64, card_in: i64, out: i64, smi: i64, txi: i64) -> String {
@@ -665,11 +766,24 @@ async fn the_period_page_shows_exactly_what_period_report_computes() {
         m(tin),
         m(tout)
     )));
+    let mut tax = [0i64; 4];
     for t in &report.tax_summaries {
-        for v in [t.smi, t.smo, t.txi, t.txo] {
+        for (i, v) in [t.smi, t.smo, t.txi, t.txo].into_iter().enumerate() {
             assert!(p.body.contains(&m(v)), "tax value {v}");
+            tax[i] += v;
         }
     }
+    assert!(
+        p.body.contains(&format!(
+            "<tr><th colspan=\"2\">Разом</th><th class=\"num\">{}</th><th class=\"num\">{}</th>\
+             <th class=\"num\">{}</th><th class=\"num\">{}</th></tr>",
+            m(tax[0]),
+            m(tax[1]),
+            m(tax[2]),
+            m(tax[3])
+        )),
+        "the tax totals row"
+    );
     assert!(p.body.contains(&format!(
         "<dt>Чеків продажу</dt><dd>{}</dd>",
         report.sell_count
@@ -679,8 +793,12 @@ async fn the_period_page_shows_exactly_what_period_report_computes() {
         report.return_count
     )));
     // The Z reports by number: the tax service's, or the offline code — not the ordinal.
-    assert!(p.body.contains("Z-ONE") && p.body.contains("ZCODE-OFF"));
-    assert!(!p.body.contains("Z-LATER") && !p.body.contains("902"));
+    assert!(p.body.contains(&code_cell("Z-ONE")) && p.body.contains(&code_cell("ZCODE-OFF")));
+    assert!(!p.body.contains("Z-LATER"));
+    assert!(
+        !has_token(&visible_text(&p.body), "902"),
+        "the ordinal of the offline Z"
+    );
     assert!(!p.body.contains("999,00"), "outside the period");
 
     // Wrong input is a plain 400.
