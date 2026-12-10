@@ -4,3 +4,4 @@
 //! database handles per ADR-M2-6; persistence orchestration belongs in services.
 
 pub mod dps;
+pub mod dps_cmd;

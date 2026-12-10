@@ -649,63 +649,91 @@ fn hex_lower(bytes: &[u8]) -> String {
 
 /// Where DPS answers the `Objects` command — the address WebCheck sends it to when a key is
 /// added (`AccountantОffice.cs`, `SendFile`). A read-only directory query: it creates nothing.
-pub const DEFAULT_REGISTERS_URL: &str = "http://fs.tax.gov.ua:8609/fs/cmd";
-
-/// The command body, signed as it is.
-const OBJECTS_COMMAND: &str = r#"{"Command":"Objects"}"#;
+/// The command API's default address ([`crate::transports::dps_cmd::DEFAULT_COMMAND_URL`]).
+pub const DEFAULT_REGISTERS_URL: &str = crate::transports::dps_cmd::DEFAULT_COMMAND_URL;
 
 /// Ask DPS which registers the key in `PRRO_LIVE_DPS_JKS_PATH` may work with, and print them.
 ///
 /// This is what WebCheck does when a key is added: the signed command `{"Command":"Objects"}`
-/// is POSTed to DPS, which answers with the taxpayer and the list of registers.
+/// is POSTed to DPS, which answers with the taxpayer and the list of registers. It goes through
+/// the command API client ([`crate::transports::dps_cmd`]), the one every command-API question
+/// of this gateway goes through.
 pub async fn run_registers_from_env(pool: &SqlitePool, url: &str) -> anyhow::Result<()> {
     use crate::crypto::session::SigningSession;
-    use crate::runtime::key_loader::build_fn_sign;
+    use crate::transports::dps_cmd::{
+        CommandApiAccess, CommandClientSettings, HttpDpsCommandClient,
+    };
 
     println!("\n== prro doctor --registers ({url}) ==");
     let extracted = open_key_from_env(pool, "--registers").await?;
     let session = SigningSession::from_extracted("diag".to_string(), extracted)
         .map_err(|e| anyhow::anyhow!("session assembly failed: {e:?}"))?;
-    // The same attached signature that carries the fiscal number in every DPS call.
-    let signed = build_fn_sign(&session, OBJECTS_COMMAND)
-        .map_err(|e| anyhow::anyhow!("signing the Objects command failed: {e:?}"))?;
 
-    let body = post_signed_command(url, signed.0).await?;
-
-    for line in render_registers(&body) {
+    // A question about a KEY, not a register: there is no register mode to read, and the
+    // register directory is the production one.
+    let client = HttpDpsCommandClient::new(
+        CommandClientSettings {
+            url: url.to_owned(),
+            ..CommandClientSettings::default()
+        },
+        CommandApiAccess::Production,
+        session,
+    );
+    for line in registers_report(&client).await? {
         println!("{line}");
     }
     Ok(())
+}
+
+/// Put `Objects` through `client` and turn the answer into the report's lines
+/// ([`render_registers`]). Anything but an answer (or an empty 204) is an error.
+pub async fn registers_report(
+    client: &dyn crate::transports::dps_cmd::DpsCommandClient,
+) -> anyhow::Result<Vec<String>> {
+    use crate::transports::dps_cmd::{CmdOutcome, DpsCommand};
+
+    // The raw answer, not the typed one: `render_registers` reads every shape DPS has used.
+    let body = match client.send(&DpsCommand::Objects).await {
+        CmdOutcome::Ok(body) => String::from_utf8_lossy(&body).into_owned(),
+        // 204: nothing — shown as the empty answer it is.
+        CmdOutcome::NotFound => String::new(),
+        other => anyhow::bail!(
+            "DPS did not answer the command: {}",
+            other.describe().unwrap_or_default()
+        ),
+    };
+    Ok(render_registers(&body))
 }
 
 /// The most of a DPS answer that is read. A register list is a few kilobytes; the cap only
 /// keeps a misbehaving server from filling memory.
 pub const MAX_ANSWER_BYTES: u64 = 4_194_304;
 
-/// POST a signed command to DPS and return the answer as text (at most
-/// [`MAX_ANSWER_BYTES`] of it). A status other than 2xx is an error.
+/// POST an already signed command to DPS and return the answer as text (at most
+/// [`MAX_ANSWER_BYTES`] of it — a longer one is cut, not refused). A status other than 2xx
+/// is an error. The command API client's own transport
+/// ([`crate::transports::dps_cmd::http::post_bytes`]); `doctor --registers` itself asks
+/// through the client.
 pub async fn post_signed_command(url: &str, signed: Vec<u8>) -> anyhow::Result<String> {
-    let target = url.to_owned();
-    tokio::task::spawn_blocking(move || -> anyhow::Result<String> {
-        let agent = ureq::AgentBuilder::new()
-            .user_agent(prro_crypto::cms::HTTP_USER_AGENT)
-            .timeout(std::time::Duration::from_secs(30))
-            .build();
-        let response = agent
-            .post(&target)
-            .set("Content-Type", "application/octet-stream")
-            .send_bytes(&signed)
-            .map_err(|e| anyhow::anyhow!("DPS did not answer the command: {e}"))?;
-        let mut answer = Vec::new();
-        std::io::Read::read_to_end(
-            &mut std::io::Read::take(response.into_reader(), MAX_ANSWER_BYTES),
-            &mut answer,
-        )
-        .map_err(|e| anyhow::anyhow!("reading the DPS answer failed: {e}"))?;
-        Ok(String::from_utf8_lossy(&answer).into_owned())
-    })
-    .await
-    .map_err(|e| anyhow::anyhow!("the request task failed: {e}"))?
+    use crate::transports::dps_cmd::http::post_bytes;
+    use crate::transports::dps_cmd::CommandClientSettings;
+
+    let settings = CommandClientSettings {
+        url: url.to_owned(),
+        max_answer_bytes: MAX_ANSWER_BYTES,
+        ..CommandClientSettings::default()
+    };
+    let answer = post_bytes(&settings, signed)
+        .await
+        .map_err(|e| anyhow::anyhow!("DPS did not answer the command: {e}"))?;
+    if !(200..300).contains(&answer.status) {
+        anyhow::bail!(
+            "DPS did not answer the command: status {}: {}",
+            answer.status,
+            String::from_utf8_lossy(&answer.body).trim()
+        );
+    }
+    Ok(String::from_utf8_lossy(&answer.body).into_owned())
 }
 
 /// Turn the DPS answer to `Objects` into report lines.

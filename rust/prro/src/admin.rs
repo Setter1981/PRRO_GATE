@@ -2810,6 +2810,179 @@ pub async fn run_recheck_tip(
     recheck_tip(app.db(), fiscal_number, binding.dps.as_ref(), &fn_sign).await
 }
 
+// ── `prro admin dps-query` — the tax service's command API, read-only ─────────────────────────
+
+/// A question `prro admin dps-query` puts to the tax service's command API about a register
+/// (`crate::transports::dps_cmd`). Every one only reads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DpsQuery {
+    /// `TransactionsRegistrarState`.
+    State {
+        offline_session_id: Option<i64>,
+        offline_seed: Option<i64>,
+    },
+    /// `DocumentInfoByLocalNum` — what the tax service holds under local number `local`.
+    Doc { local: i64 },
+    /// `Documents` — a shift's documents.
+    Docs {
+        shift_id: Option<String>,
+        open_shift_fiscal_num: Option<String>,
+    },
+    /// `Shifts` in a period.
+    Shifts { from: String, to: String },
+    /// `LastShiftTotals`.
+    Totals,
+    /// `ServerState` — the tax service's clock.
+    ServerTime,
+    /// `Objects` — the places of business and registers of the register's key.
+    Objects,
+    /// `Operators` — the cashiers.
+    Operators,
+}
+
+/// Put `query` about register `num_fiscal` through `client`; the typed answer, as JSON.
+pub async fn dps_query(
+    client: &dyn crate::transports::dps_cmd::DpsCommandClient,
+    num_fiscal: u64,
+    query: &DpsQuery,
+) -> crate::transports::dps_cmd::CmdOutcome<serde_json::Value> {
+    use crate::transports::dps_cmd::CmdOutcome;
+    fn as_json<T: serde::Serialize>(outcome: CmdOutcome<T>) -> CmdOutcome<serde_json::Value> {
+        outcome.map(|answer| serde_json::to_value(answer).unwrap_or(serde_json::Value::Null))
+    }
+    match query {
+        DpsQuery::State {
+            offline_session_id,
+            offline_seed,
+        } => as_json(
+            client
+                .registrar_state(num_fiscal, *offline_session_id, *offline_seed)
+                .await,
+        ),
+        DpsQuery::Doc { local } => {
+            as_json(client.document_info_by_local_num(num_fiscal, *local).await)
+        }
+        DpsQuery::Docs {
+            shift_id,
+            open_shift_fiscal_num,
+        } => as_json(
+            client
+                .documents(num_fiscal, shift_id.clone(), open_shift_fiscal_num.clone())
+                .await,
+        ),
+        DpsQuery::Shifts { from, to } => {
+            as_json(client.shifts(num_fiscal, from.clone(), to.clone()).await)
+        }
+        DpsQuery::Totals => as_json(client.last_shift_totals(num_fiscal).await),
+        DpsQuery::ServerTime => as_json(client.server_state().await),
+        DpsQuery::Objects => as_json(client.objects().await),
+        DpsQuery::Operators => as_json(client.operators().await),
+    }
+}
+
+/// Whether `fiscal_number` may be asked about at the command API — the demo rule
+/// ([`crate::transports::dps_cmd::command_api_access`]) over the register's configuration as
+/// the service reads it: its mode, and the fiscal address the service gives it
+/// ([`service_endpoint_for`]; an address the routing refuses is no evidence, the mode decides).
+/// No I/O.
+pub fn register_command_access(
+    supervisor: &crate::config::SupervisorCfg,
+    registers: &[(String, crate::db::models::enums::FiscalMode)],
+    fiscal_number: &str,
+) -> Result<crate::transports::dps_cmd::CommandApiAccess, AdminError> {
+    let mode = registers
+        .iter()
+        .find(|(f, _)| f == fiscal_number)
+        .map(|(_, mode)| *mode)
+        .ok_or_else(|| AdminError::FiscalNumberNotInConfig(fiscal_number.to_string()))?;
+    let endpoint = service_endpoint_for(supervisor, registers, fiscal_number).ok();
+    Ok(crate::transports::dps_cmd::command_api_access(
+        mode,
+        endpoint.as_deref(),
+    ))
+}
+
+/// The register's PRIMARY operator key, loaded the way the service loads it (as `recheck-tip`
+/// does: its address by the routing, `BindingsRegistry::build_from_db` + `JksOperatorKeyLoader`).
+/// The fiscal channel the registry needs is a LAZY one: it never dials — the command API is
+/// not the fiscal service.
+async fn register_signing_session(
+    app: &crate::App,
+    registers: &[(String, crate::db::models::enums::FiscalMode)],
+    fiscal_number: &str,
+) -> Result<crate::crypto::session::SigningSession, AdminError> {
+    use crate::runtime::bindings::BindingsRegistry;
+    use crate::runtime::key_loader::JksOperatorKeyLoader;
+    use crate::transports::dps::grpc::GrpcDpsChannel;
+
+    let infra =
+        |what: &str, e: &dyn std::fmt::Display| AdminError::Infrastructure(format!("{what}: {e}"));
+    let supervisor_cfg = app.config().supervisor.clone();
+    let endpoint = service_endpoint_for(&supervisor_cfg, registers, fiscal_number)?;
+    let (timeout_secs, _) = supervisor_cfg.dps.clamped_request_timeout_seconds();
+    let channel =
+        GrpcDpsChannel::connect_lazy(&endpoint, std::time::Duration::from_secs(timeout_secs))
+            .map_err(|e| infra("the tax-service channel", &format!("{e:?}")))?;
+    let registry = BindingsRegistry::build_from_db(
+        app.db_secure(),
+        app.db(),
+        std::sync::Arc::new(channel),
+        &JksOperatorKeyLoader,
+    )
+    .await
+    .map_err(|e| infra("load operator keys", &e))?;
+    let binding = registry
+        .get(fiscal_number)
+        .ok_or_else(|| AdminError::NoOperatorKey(fiscal_number.to_string()))?;
+    Ok(binding.sign_ctx.session.clone())
+}
+
+/// CLI entry-point for `prro admin dps-query` — [`dps_query`] for `fiscal_number`, through the
+/// client the demo rule gives it ([`register_command_access`]):
+///
+/// - `App::boot` (singleton lock — the service must be stopped);
+/// - a register in demo mode: nothing is sent and no key is loaded — the outcome is
+///   `NotSupportedInDemo`;
+/// - a production register: its primary operator key ([`register_signing_session`]) signs the
+///   question, sent to `settings.url`.
+///
+/// Read-only: nothing is written but what loading the keys audits, as for every admin command
+/// that loads them.
+pub async fn run_dps_query(
+    config_path: &Path,
+    fiscal_number: &str,
+    query: &DpsQuery,
+    settings: crate::transports::dps_cmd::CommandClientSettings,
+) -> Result<crate::transports::dps_cmd::CmdOutcome<serde_json::Value>, AdminError> {
+    let infra =
+        |what: &str, e: &dyn std::fmt::Display| AdminError::Infrastructure(format!("{what}: {e}"));
+    let cfg_text = std::fs::read_to_string(config_path).map_err(|e| infra("read config", &e))?;
+    let cfg =
+        crate::config::AppConfig::from_toml(&cfg_text).map_err(|e| infra("parse config", &e))?;
+    let app = crate::App::boot(cfg)
+        .await
+        .map_err(|e| infra("App::boot failed", &e))?;
+
+    let registers: Vec<(String, crate::db::models::enums::FiscalMode)> =
+        crate::db::repositories::fiscal_number_config::list_all(app.db())
+            .await
+            .map_err(|e| infra("list registers", &e))?
+            .into_iter()
+            .map(|r| (r.fiscal_number, r.fiscal_mode))
+            .collect();
+    let access = register_command_access(&app.config().supervisor, &registers, fiscal_number)?;
+    let num_fiscal: u64 = fiscal_number.trim().parse().map_err(|_| {
+        AdminError::Infrastructure(format!(
+            "the register's fiscal number {fiscal_number:?} is not a number"
+        ))
+    })?;
+    let client = crate::transports::dps_cmd::client_for(settings, access, || {
+        register_signing_session(&app, &registers, fiscal_number)
+    })
+    .await?;
+    Ok(dps_query(client.as_ref(), num_fiscal, query).await)
+}
+
 #[cfg(test)]
 mod tests {
     fn resolve_outcome(sfn: Option<&str>, after: Option<&str>) -> super::ResolveOutcome {

@@ -146,6 +146,28 @@ enum AdminCmd {
         fiscal_number: String,
     },
 
+    /// Ask the tax service's command API about a register — READ-ONLY, nothing changes there or
+    /// here — and print the typed answer as JSON (`{"outcome": ..., "answer": ...}`). The
+    /// service must be stopped. The question is signed by the register's own key. A register in
+    /// test (demo) mode is never asked about at the production address: it prints the demo
+    /// explanation and exits 0. Exit 0 when the tax service answered (incl. "not found" /
+    /// "not registered"); 75 when it could not be asked; 65 when its answer could not be read.
+    DpsQuery {
+        #[arg(long)]
+        config: PathBuf,
+        /// The register's fiscal number.
+        #[arg(long = "fn")]
+        fiscal_number: String,
+        /// Where the command API answers.
+        #[arg(long, default_value = prro::transports::dps_cmd::DEFAULT_COMMAND_URL)]
+        url: String,
+        /// Send the body gzip-compressed, as the tax service's own client does.
+        #[arg(long)]
+        gzip: bool,
+        #[command(subcommand)]
+        query: DpsQueryCmd,
+    },
+
     /// Ask the tax service about a held send (a lost answer or `-3`) and resolve it the way the
     /// service does every minute: `Accepted` when the tax service's latest check is provably our
     /// held document (by content), otherwise the hold stays for the operator. Never re-sends.
@@ -544,6 +566,73 @@ enum AdminCmd {
         #[arg(long = "fn")]
         fiscal_number: String,
     },
+}
+
+/// What `prro admin dps-query` asks the tax service's command API.
+#[derive(Subcommand, Debug)]
+enum DpsQueryCmd {
+    /// The register's state (`TransactionsRegistrarState`).
+    State {
+        #[arg(long)]
+        offline_session_id: Option<i64>,
+        #[arg(long)]
+        offline_seed: Option<i64>,
+    },
+    /// What the tax service holds under a local number (`DocumentInfoByLocalNum`).
+    Doc {
+        #[arg(long)]
+        local: i64,
+    },
+    /// A shift's documents (`Documents`).
+    Docs {
+        #[arg(long)]
+        shift_id: Option<String>,
+        #[arg(long)]
+        open_shift_fiscal_num: Option<String>,
+    },
+    /// The shifts of a period (`Shifts`), e.g. `--from 2026-12-01T00:00:00.000+02:00`.
+    Shifts {
+        #[arg(long)]
+        from: String,
+        #[arg(long)]
+        to: String,
+    },
+    /// The last shift's totals (`LastShiftTotals`).
+    Totals,
+    /// The tax service's clock (`ServerState`).
+    ServerTime,
+    /// The places of business and registers of the register's key (`Objects`).
+    Objects,
+    /// The cashiers (`Operators`).
+    Operators,
+}
+
+impl DpsQueryCmd {
+    fn into_query(self) -> prro::admin::DpsQuery {
+        use prro::admin::DpsQuery;
+        match self {
+            DpsQueryCmd::State {
+                offline_session_id,
+                offline_seed,
+            } => DpsQuery::State {
+                offline_session_id,
+                offline_seed,
+            },
+            DpsQueryCmd::Doc { local } => DpsQuery::Doc { local },
+            DpsQueryCmd::Docs {
+                shift_id,
+                open_shift_fiscal_num,
+            } => DpsQuery::Docs {
+                shift_id,
+                open_shift_fiscal_num,
+            },
+            DpsQueryCmd::Shifts { from, to } => DpsQuery::Shifts { from, to },
+            DpsQueryCmd::Totals => DpsQuery::Totals,
+            DpsQueryCmd::ServerTime => DpsQuery::ServerTime,
+            DpsQueryCmd::Objects => DpsQuery::Objects,
+            DpsQueryCmd::Operators => DpsQuery::Operators,
+        }
+    }
 }
 
 /// Read config file → parse → boot.  On any `BootError`, prints the
@@ -945,6 +1034,48 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                     std::process::exit(err.exit_code());
                 }
             },
+            AdminCmd::DpsQuery {
+                config,
+                fiscal_number,
+                url,
+                gzip,
+                query,
+            } => {
+                use prro::transports::dps_cmd::{CmdOutcome, CommandClientSettings};
+                let settings = CommandClientSettings {
+                    url,
+                    gzip,
+                    ..CommandClientSettings::default()
+                };
+                match prro::admin::run_dps_query(
+                    &config,
+                    &fiscal_number,
+                    &query.into_query(),
+                    settings,
+                )
+                .await
+                {
+                    Ok(outcome) => {
+                        let json = outcome.to_json();
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&json)
+                                .unwrap_or_else(|_| json.to_string())
+                        );
+                        match outcome {
+                            _ if outcome.is_answer() => Ok(()),
+                            // EX_DATAERR: an answer came that this command cannot be read from.
+                            CmdOutcome::Decode(_) => std::process::exit(65),
+                            // EX_TEMPFAIL: the tax service could not be asked; retry later.
+                            _ => std::process::exit(75),
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!("prro admin dps-query: {err}");
+                        std::process::exit(err.exit_code());
+                    }
+                }
+            }
             AdminCmd::CheckHeld {
                 config,
                 fiscal_number,
