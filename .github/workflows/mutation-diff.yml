@@ -133,8 +133,9 @@ jobs:
   #
   # So the work is split, not the bar lowered:
   #   plan            counts the diff's mutants and sizes a matrix (PER_SHARD each);
-  #   mutation-shard  one leg per shard, each running `run.sh diff` on ITS mutants with
-  #                   the full suite and the same baseline ratchet as before;
+  #   mutation-shard  one leg per shard, each running `run.sh diff` on ITS mutants — each on
+  #                   the test targets that can execute it, every one they do not kill
+  #                   re-run on the full suite — with the same baseline ratchet as before;
   #   mutation-diff   the REQUIRED context (`mutation diff-gate`): passes only if every
   #                   leg passed. A leg that timed out, was cancelled or was skipped
   #                   fails it — nothing here reads "did not run" as "passed".
@@ -166,12 +167,15 @@ jobs:
         env:
           # Empty on `push` events -> run.sh falls back to origin/main.
           MUTATION_BASE: ${{ github.event.pull_request.base.sha }}
-          # Mutants per leg. Each one costs a rebuild plus the whole suite; two fit a
-          # leg's limit with room for the unmutated baseline every leg must run first.
-          PER_SHARD: 2
+          # Mutants per leg. The unmutated baseline every leg runs first was ~75% of a
+          # leg's time at two mutants per leg (2026-12-10: 297 s build + 255 s tests, then
+          # ~1-3 min per mutant), so legs are fewer and fuller now: per-mutant test
+          # selection (run.sh, MUTATION_SELECT) shrinks each mutant's run, and the
+          # dependency cache below shrinks the baseline build.
+          PER_SHARD: 6
           # GitHub runs 20 legs at once; beyond that they queue. Past MAX_SHARDS the
           # legs simply grow — and may time out, which FAILS the gate (fail-closed).
-          MAX_SHARDS: 60
+          MAX_SHARDS: 30
         run: |
           set -euo pipefail
           out="$(scripts/mutation/run.sh plan)"
@@ -199,7 +203,7 @@ jobs:
     if: needs.changes.outputs.inpath == 'true'
     name: mutation shard ${{ matrix.shard }}
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 90
     strategy:
       # One leg's survivor must not hide another's: let every leg reach its verdict.
       fail-fast: false
@@ -210,9 +214,12 @@ jobs:
         with:
           fetch-depth: 0
       - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable
+      # run.sh builds into `rust/target-mutants` (never the shared target dir), so cache THAT
+      # directory's dependencies — otherwise every leg compiles the whole dependency tree
+      # before its baseline (most of the 297 s baseline build measured 2026-12-10).
       - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
         with:
-          workspaces: rust
+          workspaces: rust -> target-mutants
       - uses: taiki-e/install-action@ed67fa35ac944f3a9b33f12c4dd43b6f31a47e20 # v2
         with:
           tool: nextest@0.9.137
@@ -222,6 +229,15 @@ jobs:
         env:
           MUTATION_SHARD: ${{ matrix.shard }}/${{ needs.plan.outputs.shards }}
           MUTATION_BASE: ${{ github.event.pull_request.base.sha }}
+          # Per-mutant test selection: each mutant runs the test targets that can execute
+          # its code; every mutant they do not kill is re-run on the FULL suite before it
+          # counts (scripts/mutation/select_tests.py, docs/mutation/README.md). Set to 0 to
+          # run the whole suite for every mutant.
+          MUTATION_SELECT: 1
+          # A leg makes up to four cargo-mutants runs; in place, they share one build of the
+          # checkout instead of rebuilding the workspace crates in a fresh copy each time.
+          # The runner's checkout is disposable, which is the only reason this is safe.
+          MUTATION_IN_PLACE: 1
         # `1` = one cargo-mutants worker. A worker already fans the build and the tests
         # out over every core; more workers on a 4-core runner only oversubscribe it
         # (measured on a 48-core box in bd PRRO_GATE-a0d: a third of the machine went to
