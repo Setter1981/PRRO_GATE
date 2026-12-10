@@ -33,6 +33,22 @@ pub fn shown_address(url: &str) -> String {
     format!("{scheme}{host}{tail}")
 }
 
+fn route_refusal(e: &environment_guard::EnvironmentError) -> &'static str {
+    use environment_guard::EnvironmentError as E;
+    match e {
+        E::UnreadableEndpoint { .. } => "адресу ДПС не вдається прочитати",
+        E::TestRegisterOnOtherEndpoint { .. } => {
+            "тестова каса, а адреса не тестова — служба з такими налаштуваннями не запуститься"
+        }
+        E::ProductionRegisterOnTestEndpoint { .. } => {
+            "бойова каса, а адреса тестова — служба з такими налаштуваннями не запуститься"
+        }
+        E::TestEndpointNotTest { .. } => {
+            "адреса для тестових кас не тестова — служба з такими налаштуваннями не запуститься"
+        }
+    }
+}
+
 fn yes_no(b: bool) -> String {
     if b {
         badge("так", Tone::Ok)
@@ -162,7 +178,8 @@ pub(super) async fn page(State(st): State<AdminUiState>, headers: HeaderMap) -> 
                             .unwrap_or_else(|| endpoint.clone());
                         format!("<span class=\"mono\">{}</span>", esc(&shown_address(&to)))
                     }
-                    Err(e) => badge(&format!("адреса не підходить: {e}"), Tone::Bad),
+                    // In words of our own: the error's sentence carries the address as written.
+                    Err(e) => badge(route_refusal(&e), Tone::Bad),
                 }
             };
             body.push_str(&format!(
