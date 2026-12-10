@@ -226,6 +226,23 @@ fn parse_snapshot_stamp(name: &str, label: &str) -> Option<chrono::NaiveDateTime
     chrono::NaiveDateTime::parse_from_str(&format!("{date}{time}"), "%Y%m%d%H%M%S").ok()
 }
 
+/// The newest `<label>` snapshot in `backup_dir` — its UTC time (from the name, as
+/// [`prune`] reads it) and size in bytes — or `None` when there is none (or the directory
+/// is missing). A snapshot file exists only after its `integrity_check` passed
+/// ([`snapshot`] deletes a bad one), so the newest file IS the last good backup. Read-only.
+pub fn latest_snapshot(backup_dir: &Path, label: &str) -> Option<(chrono::NaiveDateTime, u64)> {
+    std::fs::read_dir(backup_dir)
+        .ok()?
+        .filter_map(Result::ok)
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let stamp = parse_snapshot_stamp(&name, label)?;
+            let bytes = e.metadata().ok()?.len();
+            Some((stamp, bytes))
+        })
+        .max_by_key(|(stamp, _)| *stamp)
+}
+
 /// Prune `<label>` snapshots in `backup_dir`: a snapshot is kept only while it
 /// is BOTH within the `keep_last` most-recent AND younger than `max_age_days`
 /// (i.e. deleted when beyond the cap OR expired — see the module doc for the

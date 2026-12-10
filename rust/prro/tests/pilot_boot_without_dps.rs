@@ -28,11 +28,22 @@ use sqlx::Row;
 const UNREACHABLE_AT_BOOT: &str = "SUPERVISOR_DPS_UNREACHABLE_AT_BOOT";
 
 /// Reserve a loopback port and release it: nothing listens there afterwards.
+/// A loopback address where nothing listens, for the rest of this test process.
+///
+/// The former helper bound a listener and dropped it, leaving the port free: under load another
+/// process could take it and start listening, so the "unreachable" tax service answered and the
+/// boot did not record the outage (a CI flake, 2026-12-10). The port is now held by a socket that
+/// is bound (no `SO_REUSEADDR`, so no one else can bind it) and never listens: a connect to it is
+/// refused for the whole test.
 async fn closed_loopback_port() -> SocketAddr {
-    let l = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
+    let socket = tokio::net::TcpSocket::new_v4().expect("socket");
+    socket
+        .bind("127.0.0.1:0".parse().expect("addr"))
         .expect("bind ephemeral port");
-    l.local_addr().expect("local_addr")
+    let addr = socket.local_addr().expect("local_addr");
+    // Held, never listening, until the test process exits.
+    std::mem::forget(socket);
+    addr
 }
 
 fn slashes(p: &Path) -> String {
@@ -178,7 +189,14 @@ async fn supervisor_still_fails_boot_on_a_malformed_endpoint() {
 /// typed transport failure, and once a peer listens the SAME channel dials it.
 #[tokio::test]
 async fn lazy_channel_fails_typed_while_down_and_dials_once_a_peer_listens() {
-    let addr = closed_loopback_port().await;
+    // This test listens on the port itself later, so it takes a FREE port (released at once),
+    // not the held dead port the other tests use.
+    let addr = {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind ephemeral port");
+        l.local_addr().expect("local_addr")
+    };
     let channel = GrpcDpsChannel::connect_lazy(&format!("http://{addr}"), Duration::from_secs(2))
         .expect("a lazy channel needs no reachable peer");
 

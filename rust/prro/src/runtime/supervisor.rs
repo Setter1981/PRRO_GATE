@@ -484,6 +484,11 @@ where
     // `UnimplementedWritePath` fails the pin, which a raw `Arc::new` swap did not).
     let write_path: Arc<dyn WritePathEntry> = production_write_path_live(app.clone(), live.clone());
     let bound_ingress = bind_rest_ingress(&app, &write_path, &registry, &live, start_set).await?;
+    // The local admin page (`[admin_ui] enabled = true`): bound with the ingress listeners,
+    // before any task runs, so a non-loopback address or a failed bind is a start failure.
+    let admin_ui_listener = crate::admin_ui::bind_if_enabled(&app.config().admin_ui)
+        .await
+        .map_err(|e| anyhow::anyhow!("admin UI: {e}"))?;
 
     // ── 5d: spawn the drain + return-online tick loops ──
     // The FN set is fixed at registry build time (read-only post-boot), so
@@ -661,6 +666,28 @@ where
         ));
         tasks.push(SupervisedTask::graceful(name, handle));
     }
+    // The admin page: read-only over the same pools and the registry in force; stops with
+    // the rest on the shared shutdown watch.
+    let admin_ui_enabled = admin_ui_listener.is_some();
+    if let Some(listener) = admin_ui_listener {
+        let bound = listener
+            .local_addr()
+            .map_err(|e| anyhow::anyhow!("admin UI local_addr: {e}"))?;
+        let state = crate::admin_ui::AdminUiState::new(
+            app.db().clone(),
+            app.db_secure().clone(),
+            Some(live.clone()),
+            bound,
+        )
+        .with_backup(app.config().backup.clone());
+        tracing::info!(
+            target: "prro::runtime::supervisor",
+            %bound,
+            "admin UI listening (loopback only)"
+        );
+        let handle = tokio::spawn(crate::admin_ui::serve(listener, state, shutdown_rx.clone()));
+        tasks.push(SupervisedTask::graceful("admin-ui", handle));
+    }
 
     tracing::info!(
         target: "prro::runtime::supervisor",
@@ -670,6 +697,7 @@ where
         backup_enabled,
         backup_interval_secs = backup_secs,
         ingress_listeners = ingress_count,
+        admin_ui_enabled,
         "supervisor: drain + return-online + online-convergence + backup + ingress tasks running"
     );
 

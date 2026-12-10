@@ -105,6 +105,11 @@ rpassword = "7"
 # Cert refresher (M2 W2) — fingerprinting helper.
 sha2 = "0.10"
 
+# Admin UI (slice A) — the PINs of the local admin page are stored as a salted
+# PBKDF2-HMAC-SHA256 hash, never in clear (`admin_ui::pin`). RustCrypto, MIT OR
+# Apache-2.0; its only dependencies (`digest`, `hmac`) are already in the lockfile.
+pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
+
 # DPS gRPC transport (M2 W3).
 prost = "0.13"
 prost-types = "0.13"

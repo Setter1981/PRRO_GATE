@@ -90,4 +90,24 @@ exclude_re = [
     "runtime/service/windows\\.rs",
     "replace run_as_service ->",
     "replace boot_from_path ->",
+
+    # ── Admin page PRESENTATION (operator decision 2026-12-10: the admin UI's rendering is
+    # not fiscal logic, and CI time goes to what decides). Excluded: how a value LOOKS.
+    # Kept IN scope: admin_ui/security.rs, mod.rs, html.rs (escaping, money), pin.rs,
+    # paging.rs (which journal / shift rows a page shows), and in pages.rs / ledger.rs every
+    # function that decides WHAT is shown or who may see it — the sign-in / sign-out /
+    # PIN-change handlers, the default-PIN banner, the secret filter of journal payloads
+    # (`payload_summary`, `secret_key`, `looks_like_path`), shift totals and cash, the number
+    # a document is shown by, a receipt's tax columns, the period totals, backup lateness.
+    # Which documents are listed is decided in db/repositories/register_views.rs (in scope).
+    #
+    # Ukrainian words for codes: a deleted arm shows the raw code instead of a word, never a
+    # wrong document or amount.
+    "admin_ui/glossary\\.rs",
+    # pages.rs page assembly — cards, tables, forms, error pages: layout and wording only.
+    "admin_ui/pages\\.rs:.* (in|replace) (card|key_badge|month_tone|held_row|items_html|format_qty|journal_row|offline_code_html|pin_fields|pin_page|pin_form|login_page|login_form|locked_message|badge|cert_info|loaded_certs|register_view|cashier_names|active_names|internal_error|css|not_found|overview|register|now|to_login)( |$)",
+    # ledger.rs page assembly — the deciding parts were split out into separate functions
+    # that stay in scope (ZTotals, shift_totals, shift_cash, number_html, tax_amounts,
+    # receipt_doc_type, period_totals, backup_is_late, known_register, unhex16).
+    "admin_ui/ledger\\.rs:.* (in|replace) (shifts|shift|receipt|period|shift_row|opened_closed|who|opt_money|doc_state_badge|number_note|not_found|bad_request|backup_section)( |$)",
 ]
