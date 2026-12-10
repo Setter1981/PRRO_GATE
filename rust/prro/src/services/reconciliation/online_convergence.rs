@@ -194,6 +194,46 @@ pub async fn run_tick_for_fn(
     Ok(summary)
 }
 
+/// bd `PRRO_GATE-6bj` step 2 — converge ONE document `SENT → KVT1 → ACK` with the same arms as
+/// the tick, right after an `Accepted` hold resolution (`held_resolution::converge_after_accept`),
+/// so the next sale cannot supersede its `lastChk` first.
+///
+/// Same guards as [`run_tick_for_fn`] (node `Online`, no RMR shift), and only a `SENT` / `KVT1`
+/// row: an `ERROR_RETRYABLE` sibling is NOT re-driven here, so this never calls `send_chk`. The
+/// caller holds the register's write lease. A document not resting `SENT` / `KVT1` is a no-op.
+pub async fn converge_document(
+    pool: &SqlitePool,
+    view: &RuntimeView<'_>,
+    fiscal_number: &str,
+    document_id: DocumentId,
+) -> anyhow::Result<TickSummary> {
+    let Some(ns) = node_state::get(pool, fiscal_number).await? else {
+        return Ok(TickSummary::new(fiscal_number));
+    };
+    if ns.mode != NodeMode::Online {
+        return Ok(TickSummary::skipped_mode(fiscal_number));
+    }
+    if ns.shift_state == ShiftState::RequiresManualReconciliation {
+        return Ok(TickSummary::new(fiscal_number));
+    }
+    let mut summary = TickSummary::new(fiscal_number);
+    let Some(doc) = fiscal_documents::list_pending_for_fn(pool, fiscal_number)
+        .await?
+        .into_iter()
+        .find(|d| d.document_id == document_id)
+    else {
+        return Ok(summary);
+    };
+    // Explicit, not folded into the lookup: ONLY a `SENT` / `KVT1` row converges here (an
+    // `ERROR_RETRYABLE` one would be a re-send, which this path must never make).
+    if !matches!(doc.state, DocState::Sent | DocState::Kvt1) {
+        return Ok(summary);
+    }
+    summary.scanned = 1;
+    converge_one_doc(pool, view, doc, &mut summary).await?;
+    Ok(summary)
+}
+
 /// Cascade one doc `SENT → KVT1 → ACK` using the reused arms.  A `SENT` doc
 /// runs the SENT-handler, is re-read, and (if it advanced to `KVT1`) falls
 /// through to the KVT1-handler in the same tick; a `KVT1` doc runs only the

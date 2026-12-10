@@ -355,6 +355,7 @@ live-dps	prro	prro	admin::tests::go_offline_inner_refuses_non_online	false
 live-dps	prro	prro	admin::tests::go_offline_via_open_door_flips_and_opens_session	false
 live-dps	prro	prro	admin::tests::go_online_inner_flips_offline_to_going_online	false
 live-dps	prro	prro	admin::tests::go_online_via_open_door_flips_to_going_online	false
+live-dps	prro	prro	admin::tests::only_an_accepted_document_without_a_confirmation_is_reported_unconfirmed	false
 live-dps	prro	prro	admin::tests::replenish_drain_first_refusal_is_ex_usage_not_tempfail	false
 live-dps	prro	prro	admin::tests::replenish_error_maps_to_nonzero_exit_code	false
 live-dps	prro	prro	admin::tests::request_offline_codes_missing_fn_config_returns_typed_error	false
@@ -476,6 +477,7 @@ live-dps	prro	prro	runtime::ingress::server::tests::status_surfaces_last_server_
 live-dps	prro	prro	runtime::ingress::server::tests::unknown_source_is_404	false
 live-dps	prro	prro	runtime::key_loader::tests::a_container_error_is_reported_as_its_sentence	false
 live-dps	prro	prro	runtime::registry_reload::tests::a_known_register_without_a_binding_in_force_stays_parked	false
+live-dps	prro	prro	runtime::supervisor::held_probe_backoff_tests::a_failed_probe_waits_out_exactly_the_interval_and_a_good_one_clears_it	false
 live-dps	prro	prro	services::cert_refresher::helper_tests::compute_fingerprint_is_deterministic_64_hex	false
 live-dps	prro	prro	services::cert_refresher::helper_tests::hex_to_ski_accepts_uppercase	false
 live-dps	prro	prro	services::cert_refresher::helper_tests::hex_to_ski_accepts_valid_64char_hex	false
@@ -1474,6 +1476,18 @@ live-dps	prro	prro::held_evidence_probe	peer_holding_another_check_is_recorded_a
 live-dps	prro	prro::held_evidence_probe	peer_with_no_checks_is_recorded_and_the_hold_is_untouched	false
 live-dps	prro	prro::held_evidence_probe	repeat_verdicts_are_not_re_recorded_but_transitions_are	false
 live-dps	prro	prro::held_evidence_probe	tick_interval_is_the_reaper_precedent_five_minutes	false
+live-dps	prro	prro::held_send_auto_accept	decide_table	false
+live-dps	prro	prro::held_send_auto_accept	t0_cli_accepted_then_a_sale_still_reaches_ack	false
+live-dps	prro	prro::held_send_auto_accept	t1_lost_answer_with_our_document_as_latest_check_resolves_accepted_and_reaches_ack	false
+live-dps	prro	prro::held_send_auto_accept	t2_save_error_with_the_predecessor_as_latest_check_keeps_the_hold	false
+live-dps	prro	prro::held_send_auto_accept	t3_a_foreign_unreadable_empty_or_failed_latest_check_keeps_the_hold	false
+live-dps	prro	prro::held_send_auto_accept	t4_a_lagging_tax_service_ends_accepted_once_it_shows_our_document	false
+live-dps	prro	prro::held_send_auto_accept	t5_after_the_operator_resolved_the_automatic_attempt_changes_nothing	false
+live-dps	prro	prro::held_send_auto_accept	t6_an_offline_sale_held_in_the_drain_resolves_accepted_and_the_drain_completes	false
+live-dps	prro	prro::held_send_auto_accept	t7_a_crash_during_the_send_is_resolved_by_the_first_tick_after_the_restart	false
+live-dps	prro	prro::held_send_auto_accept	t8_a_held_shift_document_stays_held	false
+live-dps	prro	prro::held_send_auto_accept	t8b_a_hold_restored_by_the_nc03_boot_rebuild_stays_held	false
+live-dps	prro	prro::held_send_auto_accept	the_resolver_cadence_is_one_minute	false
 live-dps	prro	prro::hot_add_end_to_end	a_register_added_after_the_start_set_was_read_is_parked_then_brought_up	false
 live-dps	prro	prro::hot_add_end_to_end	a_register_added_beside_a_running_service_starts_answering	false
 live-dps	prro	prro::hot_add_end_to_end	a_register_known_at_start_is_unaffected	false
