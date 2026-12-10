@@ -355,6 +355,7 @@ test-support	prro	prro	admin::tests::go_offline_inner_refuses_non_online	false
 test-support	prro	prro	admin::tests::go_offline_via_open_door_flips_and_opens_session	false
 test-support	prro	prro	admin::tests::go_online_inner_flips_offline_to_going_online	false
 test-support	prro	prro	admin::tests::go_online_via_open_door_flips_to_going_online	false
+test-support	prro	prro	admin::tests::only_an_accepted_document_without_a_confirmation_is_reported_unconfirmed	false
 test-support	prro	prro	admin::tests::replenish_drain_first_refusal_is_ex_usage_not_tempfail	false
 test-support	prro	prro	admin::tests::replenish_error_maps_to_nonzero_exit_code	false
 test-support	prro	prro	admin::tests::request_offline_codes_missing_fn_config_returns_typed_error	false
@@ -476,6 +477,7 @@ test-support	prro	prro	runtime::ingress::server::tests::status_surfaces_last_ser
 test-support	prro	prro	runtime::ingress::server::tests::unknown_source_is_404	false
 test-support	prro	prro	runtime::key_loader::tests::a_container_error_is_reported_as_its_sentence	false
 test-support	prro	prro	runtime::registry_reload::tests::a_known_register_without_a_binding_in_force_stays_parked	false
+test-support	prro	prro	runtime::supervisor::held_probe_backoff_tests::a_failed_probe_waits_out_exactly_the_interval_and_a_good_one_clears_it	false
 test-support	prro	prro	services::cert_refresher::helper_tests::compute_fingerprint_is_deterministic_64_hex	false
 test-support	prro	prro	services::cert_refresher::helper_tests::hex_to_ski_accepts_uppercase	false
 test-support	prro	prro	services::cert_refresher::helper_tests::hex_to_ski_accepts_valid_64char_hex	false
