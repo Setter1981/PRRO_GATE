@@ -31,6 +31,15 @@
 //! - Response signature verification (TSP/OCSP/CRL/CMP) — the crate
 //!   embeds bytes as-delivered; callers validate at their layer.
 
+/// The `User-Agent` every outgoing HTTP request of the gateway sends (certificate lookup at a CA,
+/// revocation checks, timestamps, the tax service's directory query).
+///
+/// Not the HTTP client's default (`ureq/<version>`): the web firewall in front of at least one
+/// qualified CA (`csk.ukrsibbank.com`, found 2026-12-09) takes that for a bot and answers every
+/// lookup with an HTML challenge page instead of the certificate answer — with a neutral name it
+/// answers normally. Generic on purpose: it names the product, nothing about the user or the shop.
+pub const HTTP_USER_AGENT: &str = "prro-gateway";
+
 pub mod asn1_util;
 pub mod attrs;
 pub mod builder;

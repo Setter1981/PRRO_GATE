@@ -256,6 +256,7 @@ pub fn fetch_timestamp(
     // request body. TSA hosts are usually HTTPS already, but the
     // property should hold regardless of operator config.
     let agent = ureq::AgentBuilder::new()
+        .user_agent(crate::cms::HTTP_USER_AGENT)
         .timeout_connect(timeout)
         .timeout_read(timeout)
         .redirects(0)
