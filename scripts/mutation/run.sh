@@ -219,15 +219,40 @@ case "$SELECT" in 0|1) ;; *) echo "usage: MUTATION_SELECT must be 0 or 1 (got '$
 # One cargo-mutants run over exactly the mutants named in $1 (a file of names), into $2.
 # Remaining args are extra cargo-mutants args (the selected targets). Refuses (exit 4) when
 # the tool died before writing outcomes.json — the same refusal as the unselected path.
+#
+# The mutants are pinned twice, because neither pin alone holds: `--re ^<name>$` per mutant,
+# AND an `--in-diff` synthesised from exactly their lines (the liveness probe's construction
+# below). cargo-mutants 27.1.0 does NOT apply --re / exclude_re to struct-field-deletion
+# mutants (`delete field x from struct S expression` — visit_expr_struct skips
+# allows_mutant), so --re alone would drag in every such mutant of the whole diff; the
+# synthetic diff confines those strays to the pinned lines, and the verdict check below
+# ignores them (their own leg and group test them under their own selection).
 run_named() {
   local names="$1" outdir="$2"; shift 2
   local re=() rc=0
   while IFS= read -r line; do
     [ -n "$line" ] && re+=(--re "$line")
-  done < <(python3 -c 'import sys,re
-for l in open(sys.argv[1]):
+  done < <(python3 - "$names" "$outdir.diff" <<'PY'
+import re, sys
+from collections import defaultdict
+names, diff_out = sys.argv[1], sys.argv[2]
+lines = defaultdict(set)
+for l in open(names):
     l = l.rstrip("\n")
-    if l: print("^" + re.sub(r"([\\.+*?()|\[\]{}^$])", r"\\\1", l) + "$")' "$names")
+    if not l:
+        continue
+    print("^" + re.sub(r"([\\.+*?()|\[\]{}^$])", r"\\\1", l) + "$")
+    path, line = l.split(":")[:2]
+    lines[path].add(int(line))
+with open(diff_out, "w") as d:
+    for path in sorted(lines):
+        src = open(path, encoding="utf-8", errors="replace").read().split("\n")
+        d.write(f"--- a/{path}\n+++ b/{path}\n")
+        for n in sorted(lines[path]):
+            text = src[n - 1] if 0 < n <= len(src) else ""
+            d.write(f"@@ -{n},1 +{n},1 @@\n-{text}\n+{text}\n")
+PY
+)
   local inplace=()
   [ "${MUTATION_IN_PLACE:-0}" = 1 ] && inplace=(--in-place)
   if [ "${MUTATION_IN_PLACE:-0}" = 1 ] && ! git diff --quiet -- prro/src; then
@@ -235,8 +260,12 @@ for l in open(sys.argv[1]):
     echo "       behind by an interrupted run?). Refusing to test on top of it." >&2
     exit 4
   fi
-  echo ">>> cargo mutants -j $JOBS --in-diff /tmp/mutation.diff ${inplace[*]} $* ($(grep -c . "$names") mutant(s)) -o $outdir"
-  cargo mutants -j "$JOBS" --in-diff /tmp/mutation.diff "${inplace[@]}" "${re[@]}" "$@" -o "$outdir" || rc=$?
+  if [ "${#re[@]}" -eq 0 ] || [ ! -s "$outdir.diff" ]; then
+    echo "FATAL: could not pin the mutants of $names (no names / no synthetic diff)." >&2
+    exit 6
+  fi
+  echo ">>> cargo mutants -j $JOBS --in-diff <their lines> ${inplace[*]} $* ($(grep -c . "$names") mutant(s)) -o $outdir"
+  cargo mutants -j "$JOBS" --in-diff "$outdir.diff" "${inplace[@]}" "${re[@]}" "$@" -o "$outdir" || rc=$?
   if [ "$rc" -ne 0 ] && [ ! -f "$outdir/mutants.out/outcomes.json" ]; then
     echo "FATAL: cargo-mutants exited $rc and wrote no outcomes.json — it did not run." >&2
     exit 4
@@ -299,10 +328,14 @@ for line in open(os.path.join(sel, "groups.tsv")):
         for l in (open(p) if os.path.exists(p) else []):
             if l.strip():
                 got[l.rstrip("\n")] = v
-    if set(got) != want:
+    # Extras may only be the struct-field deletions --re cannot exclude (see run_named);
+    # anything else, or an assigned mutant without a verdict, means the pinning failed.
+    stray = {m for m in set(got) - want if ": delete field " not in m}
+    if want - set(got) or stray:
         sys.stderr.write(f"FATAL: group {idx}: cargo-mutants gave verdicts for a different set of mutants "
-                         f"than assigned (missing {sorted(want - set(got))[:3]}, extra {sorted(set(got) - want)[:3]}).\n")
+                         f"than assigned (missing {sorted(want - set(got))[:3]}, extra {sorted(stray)[:3]}).\n")
         sys.exit(6)
+    got = {m: v for m, v in got.items() if m in want}
     if kind == "select":
         again += sorted(m for m, v in got.items() if v in ("missed", "timeout"))
 open(recheck, "w").write("".join(m + "\n" for m in again))
@@ -331,12 +364,15 @@ def load(d):
     baselines.extend(x for x in o.get("outcomes", []) if x.get("scenario") == "Baseline")
     return res, o.get("total_mutants", 0)
 for line in open(os.path.join(sel, "groups.tsv")):
-    res, n = load(os.path.join(sel, f"g{line.split(chr(9))[0]}", "mutants.out"))
-    verdict.update(res)
-    total += n
+    idx = line.split(chr(9))[0]
+    want = {l.rstrip("\n") for l in open(os.path.join(sel, f"g{idx}.names")) if l.strip()}
+    res, _ = load(os.path.join(sel, f"g{idx}", "mutants.out"))
+    verdict.update({m: v for m, v in res.items() if m in want})  # strays: see run_named
+    total += len(want)
 again = [l.rstrip("\n") for l in open(recheck) if l.strip()]
 if again:
     res, _ = load(os.path.join(sel, "full", "mutants.out"))
+    res = {m: v for m, v in res.items() if m in set(again)}
     if set(res) != set(again):
         sys.stderr.write("FATAL: the full-suite re-run gave verdicts for a different set of mutants "
                          f"than asked (missing {sorted(set(again) - set(res))[:3]}).\n")

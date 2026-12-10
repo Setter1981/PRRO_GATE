@@ -153,6 +153,16 @@ J
  "outcomes":[{"scenario":"Baseline","summary":"Success"}]}
 J
     ;;
+  stray_field)
+    # cargo-mutants 27.1.0 ignores --re for struct-field deletions, so a pinned run can also
+    # report one it was not asked for. Its verdict belongs to its own leg: ignored here.
+    printf '%s\n' "$NAME" > "$out/caught.txt"
+    printf '%s\n' 'prro/src/a.rs:1:1: delete field x from struct S expression in a' > "$out/missed.txt"
+    cat > "$out/outcomes.json" <<'J'
+{"total_mutants":2,"caught":1,"missed":1,"timeout":0,"unviable":0,
+ "outcomes":[{"scenario":"Baseline","summary":"Success"}]}
+J
+    ;;
   dropped)
     # The run reports a verdict for a DIFFERENT mutant than it was asked to test (a --re
     # that matched the wrong thing): the assigned mutant was never tested.
@@ -409,6 +419,10 @@ check    "S3 ...and the confirming run was the FULL suite" bash -c '! case "$1" 
 # S4 — a run that reports a verdict for a mutant it was NOT asked about leaves the assigned
 # one untested. Never "nothing survived".
 run_case "S4 verdicts for a different mutant than assigned -> refuses" 6 dropped ""
+# S8 — a stray struct-field mutant (not pinnable by --re) next to the assigned one: allowed,
+# and its verdict is not this run's to count.
+run_case "S8 stray struct-field mutant from an unpinnable --re -> gate PASSES" 0 stray_field ""
+check    "S8 ...and the mutants were pinned by a synthetic diff of their lines" argv_has "--in-diff /"
 # S5 — MUTATION_SELECT=0 is the old behaviour: no target selection anywhere.
 run_case "S5 MUTATION_SELECT=0 -> gate PASSES" 0 clean "" "" live "MUTATION_SELECT=0"
 check    "S5 ...and no --cargo-arg reached cargo-mutants" bash -c '! case "$1" in *--cargo-arg*) true ;; *) false ;; esac' _ "$LAST_ARGV_WITNESS"
