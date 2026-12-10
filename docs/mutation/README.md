@@ -62,6 +62,50 @@ mutant cargo-mutants can enumerate *right now* and feeds it back through the sam
 zero is the mechanism rather than the change, and the gate refuses. Costs ~1.3 s, and only
 on the zero path.
 
+### Per-mutant test selection (`diff` mode, bd `PRRO_GATE-a0d`)
+
+Running the whole `prro` suite (~270 test targets, half of its test time in
+`invariant_fuzzer`) for every mutant made a PR cost 40–60 minutes of CI and dozens of
+legs. So in `diff` mode each mutant first runs only the test targets that **can execute
+its code**, chosen by `scripts/mutation/select_tests.py`:
+
+- the item that holds the mutated line (a fn, or the type / trait an `impl` header names —
+  a method only runs on a value of that type or through that trait), plus every item that
+  may enter it, transitively: one whose code names it **and** whose file can reach its
+  module by path (`module::name`, `use …::module::{name}`, a glob, a `pub use`
+  re-exporter) or lives inside that module;
+- then every test target whose sources (with their `mod`s, `#[path]`s, `include!`s and
+  trybuild fixtures) name one of those items the same way — plus `--lib` and `--bins`
+  always, every target that spawns the binary when `main.rs` is reached, and every target
+  that reads the mutated file's source text or walks the source tree.
+
+**Why it is a superset**: mutated code runs only if its item is entered; a free item is
+entered only by naming it through its module's path; a method or trait impl only on a value
+of a type its header names (or through a trait it names), and such a value only exists
+where the type is named or flows out of an item that names it — which is in the closure by
+the same rule. Details and the full argument: the header of `select_tests.py`.
+
+**Why the verdict cannot change even if that argument has a hole**: every mutant the
+selected targets did **not** kill (missed *or* timed out) is re-run on the **full suite**,
+and that verdict is the one that counts. A kill by a subset of the suite is a kill by the
+suite, so the final caught / missed sets are exactly the full suite's. A hole in the rule
+costs a re-run and prints `selection gap: <mutant>` (a `::warning::` in CI) — that line is
+the rule's ongoing validation; if it ever shows up, the rule is missing an edge. The gate
+also refuses (exit 6) when cargo-mutants reports verdicts for a different set of mutants
+than it was given, and falls back to the full suite for every mutant when the analysis
+cannot run.
+
+A leg makes at most four cargo-mutants runs, each with its own unmutated baseline: the
+mutants whose selection excludes the fuzzer (run on the union of those selections), those
+whose selection includes it (likewise), those with no usable selection (full suite), and
+the full-suite re-run of the survivors.
+
+**Force the full suite for every mutant**: `MUTATION_SELECT=0 scripts/mutation/run.sh diff`
+(in CI: set `MUTATION_SELECT: 0` on the `mutation-shard` step). To see what a mutant or a
+file would select: `python3 scripts/mutation/select_tests.py targets --crate rust/prro
+'prro/src/admin_ui/html.rs:13:5: …'` (from the repo root; a bare `prro/src/x.rs` asks for
+the whole file).
+
 ## How to run
 
 ```bash

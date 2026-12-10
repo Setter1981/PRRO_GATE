@@ -202,10 +202,202 @@ case "$MODE" in
     ;;
 esac
 
-echo ">>> cargo mutants ${MUT_ARGS[*]}  (mode=$MODE, jobs=$JOBS)"
-# cargo-mutants exits non-zero when mutants survive; we do our own gating below.
+# ── PER-MUTANT TEST SELECTION (bd PRRO_GATE-a0d), mode `diff` only ───────────────
+#
+# MUTATION_SELECT=1 (default): each mutant runs only the test targets that can execute its
+# code (scripts/mutation/select_tests.py — the rule and why it is a superset are in its
+# header), then EVERY mutant those targets did not kill — missed or timed out — is run again
+# on the FULL suite, and that verdict is the one that counts. A selection that is too small
+# therefore costs time and shows up as a `selection gap`; it cannot create or hide a survivor.
+# MUTATION_SELECT=0: the whole suite for every mutant, exactly as before.
+# MUTATION_IN_PLACE=1 (CI): mutate the checkout itself instead of a copy per cargo-mutants
+# run — the selected path makes several runs, and a copy per run would rebuild the workspace
+# crates each time. Never on a working tree you care about: a killed run can leave a mutant.
+SELECT="${MUTATION_SELECT:-1}"
+case "$SELECT" in 0|1) ;; *) echo "usage: MUTATION_SELECT must be 0 or 1 (got '$SELECT')" >&2; exit 2 ;; esac
+
+# One cargo-mutants run over exactly the mutants named in $1 (a file of names), into $2.
+# Remaining args are extra cargo-mutants args (the selected targets). Refuses (exit 4) when
+# the tool died before writing outcomes.json — the same refusal as the unselected path.
+#
+# The mutants are pinned twice, because neither pin alone holds: `--re ^<name>$` per mutant,
+# AND an `--in-diff` synthesised from exactly their lines (the liveness probe's construction
+# below). cargo-mutants 27.1.0 does NOT apply --re / exclude_re to struct-field-deletion
+# mutants (`delete field x from struct S expression` — visit_expr_struct skips
+# allows_mutant), so --re alone would drag in every such mutant of the whole diff; the
+# synthetic diff confines those strays to the pinned lines, and the verdict check below
+# ignores them (their own leg and group test them under their own selection).
+run_named() {
+  local names="$1" outdir="$2"; shift 2
+  local re=() rc=0
+  while IFS= read -r line; do
+    [ -n "$line" ] && re+=(--re "$line")
+  done < <(python3 - "$names" "$outdir.diff" <<'PY'
+import re, sys
+from collections import defaultdict
+names, diff_out = sys.argv[1], sys.argv[2]
+lines = defaultdict(set)
+for l in open(names):
+    l = l.rstrip("\n")
+    if not l:
+        continue
+    print("^" + re.sub(r"([\\.+*?()|\[\]{}^$])", r"\\\1", l) + "$")
+    path, line = l.split(":")[:2]
+    lines[path].add(int(line))
+with open(diff_out, "w") as d:
+    for path in sorted(lines):
+        src = open(path, encoding="utf-8", errors="replace").read().split("\n")
+        d.write(f"--- a/{path}\n+++ b/{path}\n")
+        for n in sorted(lines[path]):
+            text = src[n - 1] if 0 < n <= len(src) else ""
+            d.write(f"@@ -{n},1 +{n},1 @@\n-{text}\n+{text}\n")
+PY
+)
+  local inplace=()
+  [ "${MUTATION_IN_PLACE:-0}" = 1 ] && inplace=(--in-place)
+  if [ "${MUTATION_IN_PLACE:-0}" = 1 ] && ! git diff --quiet -- prro/src; then
+    echo "FATAL: --in-place needs an unmodified prro/src, and it is modified (a mutant left" >&2
+    echo "       behind by an interrupted run?). Refusing to test on top of it." >&2
+    exit 4
+  fi
+  if [ "${#re[@]}" -eq 0 ] || [ ! -s "$outdir.diff" ]; then
+    echo "FATAL: could not pin the mutants of $names (no names / no synthetic diff)." >&2
+    exit 6
+  fi
+  echo ">>> cargo mutants -j $JOBS --in-diff <their lines> ${inplace[*]} $* ($(grep -c . "$names") mutant(s)) -o $outdir"
+  cargo mutants -j "$JOBS" --in-diff "$outdir.diff" "${inplace[@]}" "${re[@]}" "$@" -o "$outdir" || rc=$?
+  if [ "$rc" -ne 0 ] && [ ! -f "$outdir/mutants.out/outcomes.json" ]; then
+    echo "FATAL: cargo-mutants exited $rc and wrote no outcomes.json — it did not run." >&2
+    exit 4
+  fi
+}
+
 MUT_RC=0
-cargo mutants "${MUT_ARGS[@]}" || MUT_RC=$?
+SELECTED=0
+if [ "$MODE" = diff ] && [ "$SELECT" = 1 ]; then
+  SEL="$(mktemp -d "$TMPDIR/select.XXXXXX")"
+  if [ -n "$SHARD" ]; then
+    printf '%s\n' "$MINE_LIST" | grep . > "$SEL/list.txt" || true
+  elif ! cargo mutants --list --in-diff /tmp/mutation.diff > "$SEL/list.txt" 2>/dev/null; then
+    echo "FATAL: 'cargo mutants --list' failed — cannot tell which mutants to select tests for." >&2
+    exit 5
+  fi
+  if [ ! -s "$SEL/list.txt" ]; then
+    echo "selection: the diff has no mutant — the unselected path proves that below."
+  elif ! python3 "$ROOT/scripts/mutation/select_tests.py" groups --crate prro \
+         --mutants "$SEL/list.txt" --out "$SEL" > "$SEL/select.log" 2>&1; then
+    sed 's/^/    /' "$SEL/select.log" >&2
+    echo "selection: the analysis FAILED — falling back to the full suite for every mutant." >&2
+  else
+    SELECTED=1
+  fi
+fi
+
+if [ "$SELECTED" = 1 ]; then
+  echo ">>> per-mutant test selection ($(grep -c . "$SEL/list.txt") mutant(s)); groups:"
+  echo "    idx  kind    mutants  targets   files"
+  sed 's/^/    /' "$SEL/groups.tsv"
+  RECHECK="$SEL/recheck.names"
+  : > "$RECHECK"
+  while IFS=$'\t' read -r idx kind _ _ _; do
+    cargs=()
+    while IFS= read -r a; do [ -n "$a" ] && cargs+=("--cargo-arg=$a"); done < "$SEL/g$idx.args"
+    run_named "$SEL/g$idx.names" "$SEL/g$idx" "${cargs[@]}"
+  done < "$SEL/groups.tsv"
+  # Phase 1 verdicts, checked group by group: every assigned mutant reached a verdict (a
+  # regex that matched nothing must not read as "nothing survived"), and the survivors /
+  # timeouts of the SELECTED groups are collected for the full-suite re-run.
+  python3 - "$SEL" "$RECHECK" <<'PY' || exit $?
+import json, os, sys
+sel, recheck = sys.argv[1], sys.argv[2]
+again = []
+for line in open(os.path.join(sel, "groups.tsv")):
+    idx, kind = line.split("\t")[:2]
+    out = os.path.join(sel, f"g{idx}", "mutants.out")
+    want = {l.rstrip("\n") for l in open(os.path.join(sel, f"g{idx}.names")) if l.strip()}
+    d = json.load(open(os.path.join(out, "outcomes.json")))
+    if any(o.get("summary") == "Failure" and o.get("scenario") == "Baseline" for o in d.get("outcomes", [])):
+        sys.stderr.write(f"FATAL: group {idx}: the UNMUTATED baseline failed — zero mutants were tested.\n")
+        sys.exit(3)
+    if d.get("total_mutants", 0) > 0 and not sum(d.get(k, 0) for k in ("caught", "missed", "timeout", "unviable")):
+        sys.stderr.write(f"FATAL: group {idx}: mutants were found but NONE were tested.\n")
+        sys.exit(3)
+    got = {}
+    for v in ("caught", "missed", "timeout", "unviable"):
+        p = os.path.join(out, v + ".txt")
+        for l in (open(p) if os.path.exists(p) else []):
+            if l.strip():
+                got[l.rstrip("\n")] = v
+    # Extras may only be the struct-field deletions --re cannot exclude (see run_named);
+    # anything else, or an assigned mutant without a verdict, means the pinning failed.
+    stray = {m for m in set(got) - want if ": delete field " not in m}
+    if want - set(got) or stray:
+        sys.stderr.write(f"FATAL: group {idx}: cargo-mutants gave verdicts for a different set of mutants "
+                         f"than assigned (missing {sorted(want - set(got))[:3]}, extra {sorted(stray)[:3]}).\n")
+        sys.exit(6)
+    got = {m: v for m, v in got.items() if m in want}
+    if kind == "select":
+        again += sorted(m for m, v in got.items() if v in ("missed", "timeout"))
+open(recheck, "w").write("".join(m + "\n" for m in again))
+PY
+  if [ -s "$RECHECK" ]; then
+    echo ">>> $(grep -c . "$RECHECK") mutant(s) not killed by their selected tests — re-running them on the FULL suite"
+    run_named "$RECHECK" "$SEL/full"
+  fi
+  # The verdict: a re-run mutant gets its FULL-suite verdict, everything else its selected
+  # one (a kill by a subset of the suite is a kill by the suite). Written where the
+  # unselected path leaves it, so the guards and the baseline diff below are unchanged.
+  rm -rf "$OUT"
+  mkdir -p "$OUT"
+  python3 - "$SEL" "$RECHECK" "$OUT" <<'PY' || exit $?
+import json, os, sys
+sel, recheck, out = sys.argv[1:4]
+verdict, baselines, total = {}, [], 0
+def load(d):
+    res = {}
+    for v in ("caught", "missed", "timeout", "unviable"):
+        p = os.path.join(d, v + ".txt")
+        for l in (open(p) if os.path.exists(p) else []):
+            if l.strip():
+                res[l.rstrip("\n")] = v
+    o = json.load(open(os.path.join(d, "outcomes.json")))
+    baselines.extend(x for x in o.get("outcomes", []) if x.get("scenario") == "Baseline")
+    return res, o.get("total_mutants", 0)
+for line in open(os.path.join(sel, "groups.tsv")):
+    idx = line.split(chr(9))[0]
+    want = {l.rstrip("\n") for l in open(os.path.join(sel, f"g{idx}.names")) if l.strip()}
+    res, _ = load(os.path.join(sel, f"g{idx}", "mutants.out"))
+    verdict.update({m: v for m, v in res.items() if m in want})  # strays: see run_named
+    total += len(want)
+again = [l.rstrip("\n") for l in open(recheck) if l.strip()]
+if again:
+    res, _ = load(os.path.join(sel, "full", "mutants.out"))
+    res = {m: v for m, v in res.items() if m in set(again)}
+    if set(res) != set(again):
+        sys.stderr.write("FATAL: the full-suite re-run gave verdicts for a different set of mutants "
+                         f"than asked (missing {sorted(set(again) - set(res))[:3]}).\n")
+        sys.exit(6)
+    gh = os.environ.get("GITHUB_ACTIONS") == "true"
+    for m in again:
+        if res[m] != verdict[m]:
+            print(f"selection gap: {m} — {verdict[m]} on its selected tests, {res[m]} on the full suite")
+            if gh:
+                print(f"::warning::mutation test selection gap: {m} ({verdict[m]} -> {res[m]})")
+        verdict[m] = res[m]
+counts = {v: 0 for v in ("caught", "missed", "timeout", "unviable")}
+for v in ("caught", "missed", "timeout", "unviable"):
+    names = sorted(m for m, x in verdict.items() if x == v)
+    counts[v] = len(names)
+    open(os.path.join(out, v + ".txt"), "w").write("".join(m + "\n" for m in names))
+json.dump(dict(total_mutants=total, outcomes=baselines, **counts), open(os.path.join(out, "outcomes.json"), "w"))
+print(f"selection: {total} mutant(s): {counts['caught']} caught, {counts['missed']} missed, "
+      f"{counts['timeout']} timeout, {counts['unviable']} unviable ({len(again)} re-run on the full suite)")
+PY
+else
+  echo ">>> cargo mutants ${MUT_ARGS[*]}  (mode=$MODE, jobs=$JOBS)"
+  # cargo-mutants exits non-zero when mutants survive; we do our own gating below.
+  cargo mutants "${MUT_ARGS[@]}" || MUT_RC=$?
+fi
 
 # ── VACUITY GUARD: this gate used to be fail-OPEN ────────────────────────────
 #
