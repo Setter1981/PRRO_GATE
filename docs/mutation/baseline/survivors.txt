@@ -158,3 +158,6 @@ prro/src/services/reconciliation/shift_release.rs:470:22: delete - in check
 prro/src/services/reconciliation/boot_phase.rs:150:5: replace abort_signed_on_offline_code_exhaustion -> anyhow::Result<bool> with Ok(false)
 prro/src/services/reconciliation/boot_phase.rs:150:5: replace abort_signed_on_offline_code_exhaustion -> anyhow::Result<bool> with Ok(true)
 prro/src/runtime/supervisor.rs:1479:5: replace held_probe_tick with ()
+prro/src/services/reconciliation/boot_phase.rs:399:9: replace DispatchHistogram::total_visited -> usize with 1
+prro/src/services/reconciliation/boot_phase.rs:413:13: replace + with * in DispatchHistogram::total_visited
+prro/src/services/reconciliation/boot_phase.rs:512:45: replace += with *= in DispatchHistogram::merge
