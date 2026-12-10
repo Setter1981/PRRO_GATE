@@ -859,6 +859,20 @@ async fn assert_refused(begin_accepted: bool, tamper: &str, stub: TaxServiceStub
         audit_count(pool, "SHIFT_RELEASED_FROM_MANUAL_RECONCILIATION").await,
         0
     );
+    // The refusal row says what stopped the release, for the operator.
+    let payload: String = sqlx::query_scalar(
+        "SELECT event_payload_json FROM audit_log WHERE event_type = 'SHIFT_RELEASE_REFUSED'",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    let payload: serde_json::Value = serde_json::from_str(&payload).unwrap();
+    assert_eq!(payload["fiscal_number"], FN, "{payload}");
+    assert_eq!(payload["code"], code, "{payload}");
+    assert!(
+        payload["message"].as_str().is_some_and(|m| m.len() > 10),
+        "the refusal names its reason: {payload}"
+    );
 }
 
 #[tokio::test]
