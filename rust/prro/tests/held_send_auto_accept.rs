@@ -245,7 +245,12 @@ impl DpsChannel for TaxService {
         unreachable!("ping is not exercised here")
     }
     async fn status_rro(&self, _: &CheckSignBlob) -> Result<StatusSnapshot, DpsError> {
-        unreachable!("status_rro is not exercised here")
+        // The return-online probe (T6): the link is back.
+        Ok(StatusSnapshot {
+            open_shift: true,
+            online: true,
+            last_signer: "stub".into(),
+        })
     }
     async fn info_rro(&self, _: &CheckSignBlob) -> Result<RroInfo, DpsError> {
         unreachable!("info_rro is not exercised here")
@@ -830,6 +835,112 @@ async fn t5_after_the_operator_resolved_the_automatic_attempt_changes_nothing() 
     assert!(audits(app.db(), HELD_AUTO_RESOLVED_EVENT).await.is_empty());
     assert_eq!(audits(app.db(), "OPERATOR_COMPLETION").await.len(), 1);
     assert_eq!(node_mode(app.db()).await, "ONLINE");
+}
+
+// ─── T6: an offline sale held during the drain → Accepted, no seed write, the drain completes ───
+
+#[tokio::test]
+async fn t6_an_offline_sale_held_in_the_drain_resolves_accepted_and_the_drain_completes() {
+    let (_dir, app) = boot_app().await;
+    seed_online_register(app.db()).await;
+    let codes: Vec<String> = (0..20).map(|i| format!("code-{i}")).collect();
+    prro::admin::seed_dps_offline_codes(app.db(), FN, &codes)
+        .await
+        .expect("seed offline codes");
+    let tax = TaxService::new();
+
+    prro::admin::go_offline(app.db(), FN, "tax service unreachable")
+        .await
+        .expect("GO_OFFLINE");
+    for n in 1..=2 {
+        let out = sell(&app, &tax, n).await.expect("offline sale");
+        assert_eq!(
+            out.document_state,
+            prro::db::models::enums::DocState::OfflineLocalAck
+        );
+    }
+    assert_eq!(tax.sends(), 0, "offline sales send nothing");
+
+    // The link is back; the drain sends the session start, then the first offline sale, whose
+    // answer is lost after the tax service took it.
+    prro::services::offline_sync::return_online_probe::run_tick_for_fn(
+        app.db(),
+        tax.as_ref(),
+        FN,
+        &fn_sign(),
+    )
+    .await
+    .expect("return-online probe");
+    assert_eq!(node_mode(app.db()).await, "GOING_ONLINE");
+    tax.will(Send::Accept("SFN-BEGIN"));
+    tax.will(Send::LostButTaken("SFN-S1"));
+    {
+        let (ctx, sign) = view(&tax);
+        let v = RuntimeView {
+            dps: tax.as_ref(),
+            signing_ctx: &ctx,
+            fn_sign: &sign,
+        };
+        let _ = app.drain_offline_backlog_scheduled(FN, &v).await;
+    }
+    assert_eq!(node_mode(app.db()).await, "STOP_MODE", "the drain is held");
+    let held: (i64, Option<i64>) = sqlx::query_as(
+        "SELECT lnd, offline_fiscal_no FROM fiscal_documents \
+         WHERE fiscal_number = ? AND state = 'SENDING'",
+    )
+    .bind(FN)
+    .fetch_one(app.db())
+    .await
+    .expect("one document rests SENDING");
+    assert!(held.1.is_some(), "the held document is offline-origin");
+    let seed_before = seed(app.db()).await;
+    let sends_before = tax.sends();
+
+    let r = resolve(&app, &tax).await.expect("a hold rests");
+    assert_eq!(
+        r.outcome,
+        HeldOutcome::Accepted {
+            server_fiscal_no: "SFN-S1".into(),
+            document_state: "SENT".into(),
+        },
+        "an offline-origin document is accepted and left to the drain"
+    );
+    assert_eq!(tax.sends(), sends_before);
+    assert_eq!(
+        seed(app.db()).await,
+        seed_before,
+        "an offline Accepted writes no seed"
+    );
+    assert_eq!(node_mode(app.db()).await, "GOING_ONLINE");
+
+    // The drain carries on to the end.
+    tax.will(Send::Accept("SFN-S2"));
+    tax.will(Send::Accept("SFN-END"));
+    let (ctx, sign) = view(&tax);
+    let v = RuntimeView {
+        dps: tax.as_ref(),
+        signing_ctx: &ctx,
+        fn_sign: &sign,
+    };
+    for tick in 0..3 {
+        let ran = app.drain_offline_backlog_scheduled(FN, &v).await;
+        assert!(ran.is_ok(), "drain tick {tick}: {ran:?}");
+        if node_mode(app.db()).await == "ONLINE" {
+            break;
+        }
+    }
+    assert_eq!(node_mode(app.db()).await, "ONLINE");
+    let not_ack: Vec<(i64, String, String)> = sqlx::query_as(
+        "SELECT lnd, doc_type, state FROM fiscal_documents \
+         WHERE fiscal_number = ? AND state <> 'ACK' ORDER BY lnd",
+    )
+    .bind(FN)
+    .fetch_all(app.db())
+    .await
+    .unwrap();
+    assert!(not_ack.is_empty(), "every document reached ACK: {not_ack:?}");
+    let (_, sfn, _) = doc_by_lnd(app.db(), held.0).await;
+    assert_eq!(sfn.as_deref(), Some("SFN-S1"));
 }
 
 // ─── T7: a crash inside the call; at the next start the first tick resolves it ───
