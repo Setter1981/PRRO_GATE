@@ -673,8 +673,7 @@ pub async fn run_registers_from_env(pool: &SqlitePool, url: &str) -> anyhow::Res
     // register directory is the production one.
     let client = HttpDpsCommandClient::new(
         CommandClientSettings {
-            url: url.to_owned(),
-            ..CommandClientSettings::default()
+            ..CommandClientSettings::new(url.to_owned())
         },
         CommandApiAccess::Production,
         session,
@@ -719,8 +718,7 @@ pub async fn post_signed_command(url: &str, signed: Vec<u8>) -> anyhow::Result<S
 
     // The default cap is `MAX_ANSWER_BYTES`.
     let settings = CommandClientSettings {
-        url: url.to_owned(),
-        ..CommandClientSettings::default()
+        ..CommandClientSettings::new(url.to_owned())
     };
     let answer = post_bytes(&settings, signed)
         .await

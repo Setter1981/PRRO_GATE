@@ -1043,9 +1043,8 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             } => {
                 use prro::transports::dps_cmd::CommandClientSettings;
                 let settings = CommandClientSettings {
-                    url,
                     gzip,
-                    ..CommandClientSettings::default()
+                    ..CommandClientSettings::new(url)
                 };
                 match prro::admin::run_dps_query(
                     &config,

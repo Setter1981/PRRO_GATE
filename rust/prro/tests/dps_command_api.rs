@@ -30,10 +30,9 @@ fn session() -> SigningSession {
 
 fn settings(dps: &MockServer) -> CommandClientSettings {
     CommandClientSettings {
-        url: format!("{}/fs/cmd", dps.uri()),
         connect_timeout: Duration::from_secs(5),
         timeout: Duration::from_secs(5),
-        ..CommandClientSettings::default()
+        ..CommandClientSettings::new(format!("{}/fs/cmd", dps.uri()))
     }
 }
 
@@ -614,8 +613,7 @@ async fn a_slow_answer_or_a_dead_address_is_a_transport_failure() {
     // Nothing listens here.
     let client = HttpDpsCommandClient::new(
         CommandClientSettings {
-            url: "http://127.0.0.1:1/fs/cmd".into(),
-            ..CommandClientSettings::default()
+            ..CommandClientSettings::new("http://127.0.0.1:1/fs/cmd")
         },
         CommandApiAccess::Production,
         session(),
@@ -806,8 +804,7 @@ async fn an_empty_number_is_an_absent_field_and_null_too() {
 fn the_clients_debug_names_its_address_and_access_not_the_key() {
     let client = HttpDpsCommandClient::new(
         CommandClientSettings {
-            url: "http://127.0.0.1:9/fs/cmd".into(),
-            ..CommandClientSettings::default()
+            ..CommandClientSettings::new("http://127.0.0.1:9/fs/cmd")
         },
         CommandApiAccess::Production,
         session(),
@@ -825,7 +822,7 @@ fn the_clients_debug_names_its_address_and_access_not_the_key() {
 fn doctors_cap_is_the_clients_default() {
     assert_eq!(
         prro::doctor::live::MAX_ANSWER_BYTES,
-        CommandClientSettings::default().max_answer_bytes
+        CommandClientSettings::new("http://127.0.0.1:1/").max_answer_bytes
     );
     assert_eq!(prro::doctor::live::MAX_ANSWER_BYTES, 4 * 1024 * 1024);
 }

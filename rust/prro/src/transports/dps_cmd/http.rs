@@ -35,10 +35,13 @@ pub struct CommandClientSettings {
     pub gzip: bool,
 }
 
-impl Default for CommandClientSettings {
-    fn default() -> Self {
+impl CommandClientSettings {
+    /// The settings for the command API at `url`, every other setting its default. There is
+    /// deliberately no `Default`: the address is always the caller's choice, so no code path
+    /// (nor a mutant of one) can fall back to the production address unseen.
+    pub fn new(url: impl Into<String>) -> Self {
         Self {
-            url: DEFAULT_COMMAND_URL.to_owned(),
+            url: url.into(),
             connect_timeout: Duration::from_secs(10),
             timeout: Duration::from_secs(30),
             max_answer_bytes: DEFAULT_MAX_ANSWER_BYTES,
