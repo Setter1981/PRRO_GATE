@@ -1503,19 +1503,138 @@ pub async fn verify_operator_key(
     password: &[u8],
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<Option<chrono::DateTime<chrono::Utc>>, AdminError> {
+    open_operator_key(loader, operator_id, key_path, password, now)
+        .await
+        .map(|ctx| ctx.session.cert_valid_to())
+        .map_err(AdminError::from)
+}
+
+/// Why the key an operator is being registered with is refused — with the loader's own
+/// failure, so a caller can say WHY in its own words (the admin page does);
+/// [`AdminError::from`] turns it into the command line's error.
+#[derive(Debug)]
+pub enum KeyRefusal {
+    /// The loader could not open it (missing file, wrong password, not a key container, no
+    /// signing certificate).
+    NotUsable(crate::runtime::bindings::KeyLoadFailure),
+    /// It opens, but its certificate has expired.
+    Expired {
+        valid_to: chrono::DateTime<chrono::Utc>,
+    },
+}
+
+impl From<KeyRefusal> for AdminError {
+    fn from(r: KeyRefusal) -> Self {
+        match r {
+            KeyRefusal::NotUsable(e) => AdminError::OperatorKeyNotUsable { reason: e.reason() },
+            KeyRefusal::Expired { valid_to } => AdminError::OperatorKeyExpired {
+                valid_to: valid_to.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            },
+        }
+    }
+}
+
+/// [`verify_operator_key`]'s check, returning what the loader built (its certificate is
+/// what the admin page shows) and the refusal with the loader's own failure.
+pub async fn open_operator_key(
+    loader: &dyn crate::runtime::bindings::OperatorKeyLoader,
+    operator_id: &str,
+    key_path: &str,
+    password: &[u8],
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<crate::services::write_path::stage_sign::SigningContext, KeyRefusal> {
     let ctx = loader
         .load(operator_id, Path::new(key_path), password)
         .await
-        .map_err(|e| AdminError::OperatorKeyNotUsable { reason: e.reason() })?;
-    let valid_to = ctx.session.cert_valid_to();
-    if let Some(valid_to) = valid_to {
+        .map_err(KeyRefusal::NotUsable)?;
+    if let Some(valid_to) = ctx.session.cert_valid_to() {
         if valid_to <= now {
-            return Err(AdminError::OperatorKeyExpired {
-                valid_to: valid_to.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-            });
+            return Err(KeyRefusal::Expired { valid_to });
         }
     }
-    Ok(valid_to)
+    Ok(ctx)
+}
+
+/// Why [`register_operator`] did not register.
+#[derive(Debug)]
+pub enum RegisterOperatorError {
+    /// The key was refused (nothing was written).
+    Key(KeyRefusal),
+    /// Anything else, as the command line reports it.
+    Admin(AdminError),
+}
+
+impl From<RegisterOperatorError> for AdminError {
+    fn from(e: RegisterOperatorError) -> Self {
+        match e {
+            RegisterOperatorError::Key(k) => k.into(),
+            RegisterOperatorError::Admin(a) => a,
+        }
+    }
+}
+
+/// What [`register_operator`] found out about the key it registered. Public data only.
+#[derive(Debug, Clone)]
+pub struct RegisteredKey {
+    /// The signing certificate the service will sign with (DER).
+    pub cert_der: Vec<u8>,
+    /// Its end of validity (`None` only for a test loader's stand-in session).
+    pub valid_to: Option<chrono::DateTime<chrono::Utc>>,
+    /// Where the certificate was saved when the key file carried none and it was fetched
+    /// from the CA.
+    pub fetched_certificate: Option<std::path::PathBuf>,
+}
+
+/// Register a cashier with their key — THE one implementation of `prro admin add-operator`
+/// and of the admin page's "Додати касира" (operator rule "uniformity", 2026-12-09).
+///
+/// 1. a key-only container gets its certificate from the CA, once, saved beside the key
+///    ([`fetch_missing_operator_certificate`] — network I/O, before anything is written,
+///    in no transaction);
+/// 2. the key is opened with the loader the service itself uses and must not have expired
+///    ([`open_operator_key`]) — "no operator without a key";
+/// 3. [`add_operator`]'s checks, insert and audit rows (`actor` in the rows' actor column).
+///
+/// The password is used to open the key and is stored the way `add_operator` stores it;
+/// it is never logged, never in an audit payload and never returned.
+pub async fn register_operator(
+    pool_main: &SqlitePool,
+    pool_secure: &SqlitePool,
+    provider: &dyn crate::crypto::CryptoProvider,
+    loader: &dyn crate::runtime::bindings::OperatorKeyLoader,
+    input: AddOperatorInput,
+    now: chrono::DateTime<chrono::Utc>,
+    actor: Option<&str>,
+) -> Result<RegisteredKey, RegisterOperatorError> {
+    // A key-only container: fetch its certificate from the CA once and keep it beside the
+    // key, so the check below — and every later start of the service — finds it there.
+    let opened = std::fs::read(&input.key_path).ok().and_then(|data| {
+        let password = std::str::from_utf8(&input.password).ok()?;
+        crate::crypto::key_file::open(Path::new(&input.key_path), &data, password).ok()
+    });
+    let fetched_certificate = fetch_missing_operator_certificate(pool_main, provider, opened)
+        .await
+        .map_err(RegisterOperatorError::Admin)?;
+    // No operator without a key: open it with the loader the service itself uses.
+    let ctx = open_operator_key(
+        loader,
+        &input.operator_id,
+        &input.key_path,
+        &input.password,
+        now,
+    )
+    .await
+    .map_err(RegisterOperatorError::Key)?;
+    let key = RegisteredKey {
+        cert_der: ctx.session.cert_der().to_vec(),
+        valid_to: ctx.session.cert_valid_to(),
+        fetched_certificate,
+    };
+    drop(ctx);
+    add_operator_by(pool_main, pool_secure, input, actor)
+        .await
+        .map_err(RegisterOperatorError::Admin)?;
+    Ok(key)
 }
 
 /// W2 — register a new cashier (operator) bound to a fiscal_number.
@@ -1551,6 +1670,16 @@ pub async fn add_operator(
     pool_main: &SqlitePool,
     pool_secure: &SqlitePool,
     input: AddOperatorInput,
+) -> Result<(), AdminError> {
+    add_operator_by(pool_main, pool_secure, input, None).await
+}
+
+/// [`add_operator`], its audit rows marked as made by `actor`.
+pub async fn add_operator_by(
+    pool_main: &SqlitePool,
+    pool_secure: &SqlitePool,
+    input: AddOperatorInput,
+    actor: Option<&str>,
 ) -> Result<(), AdminError> {
     if input.operator_id.trim().is_empty() {
         return Err(AdminError::EmptyArgument("inn"));
@@ -1662,7 +1791,7 @@ pub async fn add_operator(
         &input.fiscal_number,
         "ADMIN_OPERATOR_REGISTRATION_ATTEMPTED",
         crate::db::models::enums::Severity::Info,
-        None,
+        actor,
         Some(&attempted_payload),
     )
     .await
@@ -1686,7 +1815,7 @@ pub async fn add_operator(
                 &input.fiscal_number,
                 "ADMIN_OPERATOR_REGISTERED",
                 crate::db::models::enums::Severity::Info,
-                None,
+                actor,
                 Some(&registered_payload),
             )
             .await
@@ -1770,7 +1899,7 @@ pub async fn add_operator(
                     &input.fiscal_number,
                     "ADMIN_FN_DEFAULTS_BOOTSTRAP_FAILED",
                     crate::db::models::enums::Severity::Critical,
-                    None,
+                    actor,
                     Some(&bootstrap_failed_payload),
                 )
                 .await
@@ -1808,7 +1937,7 @@ pub async fn add_operator(
                 &input.fiscal_number,
                 "ADMIN_OPERATOR_REGISTRATION_FAILED",
                 crate::db::models::enums::Severity::Critical,
-                None,
+                actor,
                 Some(&failed_payload),
             )
             .await
@@ -1836,7 +1965,7 @@ pub async fn add_operator(
                 &input.fiscal_number,
                 "ADMIN_OPERATOR_REGISTRATION_FAILED",
                 crate::db::models::enums::Severity::Critical,
-                None,
+                actor,
                 Some(&failed_payload),
             )
             .await
@@ -2278,42 +2407,32 @@ pub async fn run_add_operator(
         fiscal_number,
         password,
     };
-    // A key-only container: fetch its certificate from the CA once and keep it beside the
-    // key, so the check below — and every later start of the service — finds it there.
-    let opened = std::fs::read(&input.key_path).ok().and_then(|data| {
-        let password = std::str::from_utf8(&input.password).ok()?;
-        crate::crypto::key_file::open(Path::new(&input.key_path), &data, password).ok()
-    });
-    if let Some(saved) = fetch_missing_operator_certificate(
+    // The one implementation the admin page uses too: certificate from the CA when the key
+    // file carries none, the key opened with the service's loader, then the insert.
+    let key = register_operator(
         &pool_main,
+        &pool_secure,
         &crate::crypto::InProcessProvider::new(),
-        opened,
+        &crate::runtime::key_loader::JksOperatorKeyLoader,
+        input,
+        chrono::Utc::now(),
+        None,
     )
-    .await?
-    {
+    .await
+    .map_err(AdminError::from)?;
+    if let Some(saved) = &key.fetched_certificate {
         eprintln!(
             "the key file carries no certificate; fetched it from the CA and saved it to {}",
             saved.display()
         );
     }
-    // No operator without a key: open it with the loader the service itself uses.
-    let valid_to = verify_operator_key(
-        &crate::runtime::key_loader::JksOperatorKeyLoader,
-        &input.operator_id,
-        &input.key_path,
-        &input.password,
-        chrono::Utc::now(),
-    )
-    .await?;
-    if let Some(valid_to) = valid_to {
+    if let Some(valid_to) = key.valid_to {
         // stderr: stdout carries the one-line result the caller prints.
         eprintln!(
             "key opened; certificate valid until {}",
             valid_to.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
         );
     }
-
-    add_operator(&pool_main, &pool_secure, input).await?;
 
     pool_secure.close().await;
     pool_main.close().await;

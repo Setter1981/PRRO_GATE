@@ -125,25 +125,33 @@ struct RegisterView {
 }
 
 /// What is shown of a certificate — public data only.
-struct CertInfo {
-    holder: String,
-    serial: String,
-    key_id: Option<String>,
-    valid_from: Option<DateTime<Utc>>,
-    valid_to: Option<DateTime<Utc>>,
+pub(super) struct CertInfo {
+    pub(super) holder: String,
+    /// Who issued it (the CA): its CN, else its O, else the whole name.
+    pub(super) issuer: String,
+    pub(super) serial: String,
+    pub(super) key_id: Option<String>,
+    pub(super) valid_from: Option<DateTime<Utc>>,
+    pub(super) valid_to: Option<DateTime<Utc>>,
 }
 
-fn cert_info(der: &[u8]) -> Option<CertInfo> {
+fn dn_part(dn: &str, keys: &[&str]) -> String {
+    keys.iter()
+        .find_map(|k| {
+            dn.split(',')
+                .map(str::trim)
+                .find_map(|part| part.strip_prefix(k))
+        })
+        .unwrap_or(dn)
+        .to_string()
+}
+
+pub(super) fn cert_info(der: &[u8]) -> Option<CertInfo> {
     let f = prro_crypto::cms::envelope::parse_cert_basic_fields(der).ok()?;
-    let holder = f
-        .subject_dn
-        .split(',')
-        .map(str::trim)
-        .find_map(|part| part.strip_prefix("CN="))
-        .unwrap_or(&f.subject_dn)
-        .to_string();
+    let holder = dn_part(&f.subject_dn, &["CN="]);
     Some(CertInfo {
         holder,
+        issuer: dn_part(&f.issuer_dn, &["CN=", "O="]),
         serial: f.serial_hex,
         key_id: prro_crypto::cms::envelope::extract_cert_ski_extension(der)
             .map(|b| b.iter().map(|x| format!("{x:02X}")).collect()),
@@ -207,7 +215,7 @@ pub(super) async fn cashier_names(
         .map_err(|e| internal_error("operators", &e))
 }
 
-fn key_badge(valid_to: Option<DateTime<Utc>>, now: DateTime<Utc>) -> String {
+pub(super) fn key_badge(valid_to: Option<DateTime<Utc>>, now: DateTime<Utc>) -> String {
     let Some(to) = valid_to else {
         return badge("термін дії невідомий", Tone::Warn);
     };
@@ -493,7 +501,9 @@ pub(super) async fn register(
     body.push_str(&card(&view, &names, now, false));
     body.push_str(&format!(
         "<p class=\"pager\"><a href=\"/kasa/{0}/zminy\">Зміни та чеки →</a>\
-         <a href=\"/kasa/{0}/zvit\">Звіт за період →</a></p>",
+         <a href=\"/kasa/{0}/zvit\">Звіт за період →</a>\
+         <a href=\"/kasa/{0}/nalashtuvannia\">Налаштування →</a>\
+         <a href=\"/kasa/{0}/kasyr\">Додати касира →</a></p>",
         esc(&fiscal_number)
     ));
 

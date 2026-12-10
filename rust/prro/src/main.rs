@@ -536,6 +536,22 @@ enum AdminCmd {
         #[arg(long, default_value_t = 0)]
         max_offline_codes: i64,
     },
+    /// Change a register's offline settings: may it work offline, and its own minimum /
+    /// batch of offline codes (0 — the gateway's `[offline]` numbers). Only the values given
+    /// change. Runs beside a serving gateway, which reads them at its next look.
+    SetOffline {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long = "fn")]
+        fiscal_number: String,
+        /// `true` — the register may work offline; `false` — it may not.
+        #[arg(long)]
+        offline_enabled: Option<bool>,
+        #[arg(long)]
+        min_offline_codes: Option<i64>,
+        #[arg(long)]
+        max_offline_codes: Option<i64>,
+    },
     /// W4-Z0 — explicit per-FN defaults bootstrap (recovery from
     /// failed `add-operator` bootstrap, or operator-driven re-seed).
     BootstrapDefaults {
@@ -1511,6 +1527,25 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 )
                 .await,
                 "add-fn",
+            ),
+            AdminCmd::SetOffline {
+                config,
+                fiscal_number,
+                offline_enabled,
+                min_offline_codes,
+                max_offline_codes,
+            } => w4z0_dispatch(
+                prro::admin_w4_z0::run_set_offline_settings(
+                    &config,
+                    fiscal_number,
+                    prro::admin_w4_z0::OfflineSettings {
+                        offline_enabled,
+                        min_offline_codes,
+                        max_offline_codes,
+                    },
+                )
+                .await,
+                "set-offline",
             ),
             AdminCmd::BootstrapDefaults {
                 config,

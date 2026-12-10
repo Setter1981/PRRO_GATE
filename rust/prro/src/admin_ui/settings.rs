@@ -1,0 +1,816 @@
+//! Налаштування каси (tax groups, payment forms, offline settings, flags) and "Нова каса".
+//!
+//! Every change goes through the library function the matching `prro admin` command calls
+//! (`admin_w4_z0::*_by`), with its checks, refusals and audit row — the row's actor is
+//! [`AUDIT_ACTOR`]. A change holds the settings lock ([`begin_change`]).
+
+use std::collections::HashMap;
+
+use axum::extract::{Form, Path, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{Html, IntoResponse, Response};
+
+use super::forms;
+use super::glossary::Tone;
+use super::html::{self, esc};
+use super::pages::{badge, internal_error, session, signed_in_page, to_login};
+use super::security::Session;
+use super::{AdminSettings, AdminUiState, AUDIT_ACTOR};
+use crate::admin_w4_z0::{self as cfg, AddFnArgs, AddTaxGroupArgs, CfgAdminError, OfflineSettings};
+use crate::config::ListenerKind;
+use crate::db::models::enums::FiscalMode;
+use crate::db::repositories::fiscal_number_config;
+use crate::runtime::singleton::{self, PidLock, SettingsRefused};
+
+type FormMap = Form<HashMap<String, String>>;
+
+// ───────────────────────────── shared ─────────────────────────────
+
+/// Held while one settings change is made: this page's gate and the settings lock.
+pub(super) struct Changing<'a> {
+    _gate: tokio::sync::MutexGuard<'a, ()>,
+    _lock: PidLock,
+}
+
+/// Take what a settings change needs, or say (in Ukrainian) why not now.
+pub(super) async fn begin_change<'a>(
+    st: &'a AdminUiState,
+    s: &AdminSettings,
+) -> Result<Changing<'a>, String> {
+    let gate = st.inner.settings_gate.lock().await;
+    match singleton::acquire_settings_in_service(&s.config.database.db_path) {
+        Ok(lock) => Ok(Changing {
+            _gate: gate,
+            _lock: lock,
+        }),
+        Err(SettingsRefused::OtherSettingsCommand(_)) => Err(
+            "Зараз налаштування змінює інша команда (prro admin …). Повторіть за хвилину."
+                .to_string(),
+        ),
+        Err(e) => {
+            tracing::error!(target: "prro::admin_ui", error = %e, "settings lock");
+            Err("Не вдалося взяти блокування налаштувань — подробиці в журналі служби.".to_string())
+        }
+    }
+}
+
+/// A refusal of the settings functions in plain Ukrainian. The function's own sentence is
+/// what the command line prints; an infrastructure failure goes to the service log only.
+pub(super) fn cfg_error_text(e: &CfgAdminError) -> String {
+    use CfgAdminError as E;
+    match e {
+        E::EmptyArgument(what) => format!("Поле «{what}» не може бути порожнім."),
+        E::FiscalNumberNotInConfig(f) => format!("Каси {f} у шлюзі немає."),
+        E::DuplicateTaxGroup(_, tx) => format!("Податкова група № {tx} уже є."),
+        E::DuplicateActiveLetter(_, l) => {
+            format!("Літеру «{l}» уже має інша податкова група.")
+        }
+        E::TaxGroupNotFound(_, tx) => format!("Податкової групи № {tx} немає."),
+        E::DuplicatePaymentMethod(_, i) => format!("Форма оплати № {i} уже є."),
+        E::DuplicatePaymentName(_, n) => format!("Форма оплати з назвою «{n}» уже є."),
+        E::PaymentMethodNotFound(_, i) => format!("Форми оплати № {i} немає."),
+        E::InvalidPayIndex(_) => "Номер форми оплати — від 1 до 99.".to_string(),
+        E::ProtectedSlotImmutable(_, i) => format!(
+            "Форму оплати № {i} видалити не можна: її використовує слухач REST цієї каси \
+             (форми 1–4 закріплені)."
+        ),
+        E::ProtectedSlotKind(_, i, cash, _) => format!(
+            "Форма оплати № {i} має бути {} — так її розуміє слухач REST цієї каси.",
+            if *cash {
+                "готівковою"
+            } else {
+                "безготівковою"
+            }
+        ),
+        E::DuplicateFiscalNumber(f) => format!("Каса {f} уже є в шлюзі."),
+        E::InvalidFiscalNumber(_) => "Фіскальний номер — рівно 10 цифр.".to_string(),
+        E::InvalidTaxNumber(_) => "Податковий номер — від 8 до 12 цифр.".to_string(),
+        E::InvalidVatPayerInn(_) => "ІПН платника ПДВ — рівно 12 цифр.".to_string(),
+        E::InvalidOfflineCodeRange(min, max) => {
+            format!("Офлайн-коди: потрібно 0 ≤ мінімум ≤ максимум (зараз {min} і {max}).")
+        }
+        E::InvalidFiscalMode(_) => "Оберіть режим каси: тестова або бойова.".to_string(),
+        E::Infrastructure(detail) => {
+            tracing::error!(target: "prro::admin_ui", error = %detail, "settings change failed");
+            "Не вдалося зберегти — подробиці в журналі служби.".to_string()
+        }
+        other => other.to_string(),
+    }
+}
+
+/// A message above a page's content.
+pub(super) fn notice(message: &str, tone: Tone) -> String {
+    format!(
+        "<p class=\"banner {}\" role=\"alert\">{}</p>",
+        tone.class(),
+        esc(message)
+    )
+}
+
+fn csrf_field(sess: &Session) -> String {
+    format!(
+        "<input type=\"hidden\" name=\"csrf\" value=\"{}\">",
+        esc(&sess.csrf)
+    )
+}
+
+/// The page that says changing settings is not available here.
+async fn unavailable(st: &AdminUiState, sess: &Session) -> Response {
+    let body = "<div class=\"card\"><h1>Налаштування недоступні</h1><p>Ця адмінка запущена \
+                без доступу до налаштувань. Скористайтеся командами <span class=\"mono\">prro \
+                admin …</span>.</p><p><a href=\"/\">До списку кас</a></p></div>";
+    let mut resp = signed_in_page(st, sess, "Налаштування недоступні", false, body).await;
+    *resp.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
+    resp
+}
+
+/// The signed-in session, a valid CSRF token and the settings — or the response that
+/// refuses the POST.
+pub(super) async fn post_guard<'a>(
+    st: &'a AdminUiState,
+    headers: &HeaderMap,
+    csrf: Option<&str>,
+) -> Result<(Session, &'a AdminSettings), Response> {
+    let Some(sess) = session(st, headers) else {
+        return Err(to_login());
+    };
+    if !sess.csrf_ok(csrf) {
+        return Err(super::forbidden(
+            "Форма застаріла або підроблена. Оновіть сторінку.",
+        ));
+    }
+    match st.inner.settings.as_ref() {
+        Some(s) => Ok((sess, s)),
+        None => Err(unavailable(st, &sess).await),
+    }
+}
+
+fn not_found_page(sess: &Session, fiscal_number: &str) -> Response {
+    (
+        StatusCode::NOT_FOUND,
+        Html(html::page(
+            "Касу не знайдено",
+            Some(&sess.csrf),
+            None,
+            &format!(
+                "<div class=\"card\"><h1>Касу не знайдено</h1><p>Каси {} у шлюзі немає.</p>\
+                 <p><a href=\"/\">До списку кас</a></p></div>",
+                esc(fiscal_number)
+            ),
+        )),
+    )
+        .into_response()
+}
+
+fn fmt_rate(v: f64) -> String {
+    let s = format!("{v}");
+    s.replace('.', ",")
+}
+
+// ───────────────────────────── register settings ─────────────────────────────
+
+/// `GET /kasa/:fn/nalashtuvannia`.
+pub(super) async fn page(
+    State(st): State<AdminUiState>,
+    Path(fiscal_number): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(sess) = session(&st, &headers) else {
+        return to_login();
+    };
+    render(&st, &sess, &fiscal_number, None).await
+}
+
+async fn render(
+    st: &AdminUiState,
+    sess: &Session,
+    fiscal_number: &str,
+    outcome: Option<Result<String, String>>,
+) -> Response {
+    let Some(s) = st.inner.settings.as_ref() else {
+        return unavailable(st, sess).await;
+    };
+    let register = match fiscal_number_config::get(&st.inner.main, fiscal_number).await {
+        Ok(Some(r)) => r,
+        Ok(None) => return not_found_page(sess, fiscal_number),
+        Err(e) => return internal_error("fiscal_number_config", &e),
+    };
+    let secure = &st.inner.secure;
+    let taxes = match cfg::list_tax_groups(secure, fiscal_number).await {
+        Ok(t) => t,
+        Err(e) => return internal_error("tax_groups", &e),
+    };
+    let pays = match cfg::list_payment_methods(secure, fiscal_number).await {
+        Ok(p) => p,
+        Err(e) => return internal_error("payment_methods", &e),
+    };
+    let flags = match cfg::list_flags(secure, fiscal_number).await {
+        Ok(f) => f,
+        Err(e) => return internal_error("fn_integration_flags", &e),
+    };
+    let rest_listener = cfg::rs2_fns_of(&s.config).contains(fiscal_number);
+    let f = esc(fiscal_number);
+    let csrf = csrf_field(sess);
+    let base = format!("/kasa/{f}/nalashtuvannia");
+
+    let mut body =
+        format!("<p><a href=\"/kasa/{f}\">← Каса {f}</a></p><h1>Налаштування каси {f}</h1>");
+    let status = match &outcome {
+        Some(Ok(m)) => {
+            body.push_str(&notice(m, Tone::Ok));
+            StatusCode::OK
+        }
+        Some(Err(m)) => {
+            body.push_str(&notice(m, Tone::Bad));
+            StatusCode::BAD_REQUEST
+        }
+        None => StatusCode::OK,
+    };
+    body.push_str(&format!(
+        "<p class=\"pager\"><a href=\"/kasa/{f}/kasyr\">Додати касира →</a></p>"
+    ));
+
+    // Offline.
+    body.push_str(&format!(
+        "<h2>Офлайн</h2><div class=\"card\"><form method=\"post\" action=\"{base}/oflain\" \
+         class=\"row-form\">{csrf}\
+         <div><label><input type=\"checkbox\" name=\"offline_enabled\" value=\"1\"{}> \
+         Каса може працювати офлайн</label></div>\
+         <div><label for=\"omin\">Мінімум вільних кодів</label>\
+         <input id=\"omin\" name=\"min_offline_codes\" inputmode=\"numeric\" value=\"{}\"></div>\
+         <div><label for=\"omax\">Скільки кодів просити</label>\
+         <input id=\"omax\" name=\"max_offline_codes\" inputmode=\"numeric\" value=\"{}\"></div>\
+         <div><button type=\"submit\">Зберегти</button></div></form>\
+         <p class=\"small\">0 — брати числа шлюзу (prro.toml, розділ [offline]). Діє одразу: \
+         служба читає ці значення щоразу, коли вирішує, чи переходити в офлайн і чи просити \
+         коди.</p></div>",
+        if register.offline_enabled {
+            " checked"
+        } else {
+            ""
+        },
+        register.min_offline_codes,
+        register.max_offline_codes
+    ));
+
+    // Tax groups.
+    body.push_str(
+        "<h2>Податкові групи</h2><p class=\"small\">Діє з наступного чека.</p>\
+         <div class=\"table-wrap\"><table><thead><tr><th>№</th><th>Літера</th>\
+         <th>Ставки</th><th></th></tr></thead><tbody>",
+    );
+    for t in &taxes {
+        body.push_str(&format!(
+            "<tr><td class=\"num\">{n}</td><td>{l}</td><td>\
+             <form method=\"post\" action=\"{base}/podatky/{n}\" class=\"row-form\">{csrf}\
+             <div><label>ПДВ, %</label><input name=\"txpr\" value=\"{tx}\"></div>\
+             <div><label>Акциз / збір, %</label><input name=\"dtpr\" value=\"{dt}\"></div>\
+             <div><label>Алгоритм (TXAL)</label><input name=\"txal\" inputmode=\"numeric\" value=\"{al}\"></div>\
+             <div><button type=\"submit\">Змінити</button></div></form></td><td>\
+             <form method=\"post\" action=\"{base}/podatky/{n}/vydalyty\">{csrf}\
+             <button type=\"submit\">Видалити</button></form></td></tr>",
+            n = t.tx_num,
+            l = esc(&t.letter),
+            tx = esc(&fmt_rate(t.txpr)),
+            dt = esc(&fmt_rate(t.dtpr)),
+            al = t.txal,
+        ));
+    }
+    body.push_str(&format!(
+        "</tbody></table></div><div class=\"card\"><h2>Додати податкову групу</h2>\
+         <form method=\"post\" action=\"{base}/podatky\" class=\"row-form\">{csrf}\
+         <div><label>№ групи</label><input name=\"tx_num\" inputmode=\"numeric\" required></div>\
+         <div><label>Літера</label><input name=\"letter\" required></div>\
+         <div><label>ПДВ, %</label><input name=\"txpr\" value=\"0\"></div>\
+         <div><label>Акциз / збір, %</label><input name=\"dtpr\" value=\"0\"></div>\
+         <div><label>Алгоритм (TXAL)</label><input name=\"txal\" inputmode=\"numeric\" value=\"0\"></div>\
+         <div><button type=\"submit\">Додати</button></div></form></div>"
+    ));
+
+    // Payment forms.
+    body.push_str("<h2>Форми оплати</h2><p class=\"small\">Діє з наступного чека.");
+    if rest_listener {
+        body.push_str(
+            " Форми 1–4 закріплені за слухачем REST цієї каси: їх не можна видалити, \
+             1 — завжди готівка, 2–4 — безготівкові.",
+        );
+    }
+    body.push_str(
+        "</p><div class=\"table-wrap\"><table><thead><tr><th>№</th><th>Назва і вид</th>\
+         <th></th></tr></thead><tbody>",
+    );
+    for p in &pays {
+        body.push_str(&format!(
+            "<tr><td class=\"num\">{n}</td><td>\
+             <form method=\"post\" action=\"{base}/oplaty/{n}\" class=\"row-form\">{csrf}\
+             <div><label>Назва</label><input name=\"name\" value=\"{name}\" required></div>\
+             <div><label><input type=\"checkbox\" name=\"cash\" value=\"1\"{c}> готівка</label></div>\
+             <div><button type=\"submit\">Змінити</button></div></form></td><td>\
+             <form method=\"post\" action=\"{base}/oplaty/{n}/vydalyty\">{csrf}\
+             <button type=\"submit\">Видалити</button></form></td></tr>",
+            n = p.pay_index,
+            name = esc(&p.name),
+            c = if p.iscash { " checked" } else { "" },
+        ));
+    }
+    body.push_str(&format!(
+        "</tbody></table></div><div class=\"card\"><h2>Додати форму оплати</h2>\
+         <form method=\"post\" action=\"{base}/oplaty\" class=\"row-form\">{csrf}\
+         <div><label>№ (1–99)</label><input name=\"pay_index\" inputmode=\"numeric\" required></div>\
+         <div><label>Назва</label><input name=\"name\" required></div>\
+         <div><label><input type=\"checkbox\" name=\"cash\" value=\"1\"> готівка</label></div>\
+         <div><button type=\"submit\">Додати</button></div></form></div>"
+    ));
+
+    // Flags.
+    body.push_str(
+        "<h2>Прапорці</h2><p class=\"small\">Зберігаються для інтеграцій (як команда \
+         <span class=\"mono\">prro admin set-flag</span>); служба зараз їх не читає.</p>",
+    );
+    if !flags.is_empty() {
+        body.push_str(
+            "<div class=\"table-wrap\"><table><thead><tr><th>Прапорець</th><th>Значення</th>\
+             </tr></thead><tbody>",
+        );
+        for fl in &flags {
+            body.push_str(&format!(
+                "<tr><td class=\"mono\">{n}</td><td>\
+                 <form method=\"post\" action=\"{base}/prapory\" class=\"row-form\">{csrf}\
+                 <input type=\"hidden\" name=\"name\" value=\"{n}\">\
+                 <div><input name=\"value\" value=\"{v}\"></div>\
+                 <div><button type=\"submit\">Змінити</button></div></form></td></tr>",
+                n = esc(&fl.flag_name),
+                v = esc(&fl.flag_value),
+            ));
+        }
+        body.push_str("</tbody></table></div>");
+    }
+    body.push_str(&format!(
+        "<div class=\"card\"><h2>Встановити прапорець</h2>\
+         <form method=\"post\" action=\"{base}/prapory\" class=\"row-form\">{csrf}\
+         <div><label>Назва</label><input name=\"name\" required></div>\
+         <div><label>Значення</label><input name=\"value\"></div>\
+         <div><button type=\"submit\">Встановити</button></div></form></div>"
+    ));
+
+    let mut resp = signed_in_page(
+        st,
+        sess,
+        &format!("Налаштування каси {fiscal_number}"),
+        false,
+        &body,
+    )
+    .await;
+    if resp.status() == StatusCode::OK {
+        *resp.status_mut() = status;
+    }
+    resp
+}
+
+/// Run one change of a register's settings and show the settings page with its outcome.
+async fn change<F, Fut>(
+    st: AdminUiState,
+    fiscal_number: String,
+    headers: HeaderMap,
+    form: HashMap<String, String>,
+    run: F,
+) -> Response
+where
+    F: FnOnce(AdminUiState, AdminSettings, String, HashMap<String, String>) -> Fut,
+    Fut: std::future::Future<Output = Result<String, String>>,
+{
+    let (sess, s) = match post_guard(&st, &headers, form.get("csrf").map(String::as_str)).await {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
+    let s = s.clone();
+    let outcome = {
+        match begin_change(&st, &s).await {
+            Err(m) => Err(m),
+            Ok(_changing) => run(st.clone(), s, fiscal_number.clone(), form).await,
+        }
+    };
+    render(&st, &sess, &fiscal_number, Some(outcome)).await
+}
+
+fn actor() -> Option<&'static str> {
+    Some(AUDIT_ACTOR)
+}
+
+/// `POST /kasa/:fn/nalashtuvannia/oflain` — `prro admin set-offline`.
+pub(super) async fn offline_post(
+    State(st): State<AdminUiState>,
+    Path(fiscal_number): Path<String>,
+    headers: HeaderMap,
+    Form(form): FormMap,
+) -> Response {
+    change(
+        st,
+        fiscal_number,
+        headers,
+        form,
+        |st, _s, f, form| async move {
+            let min = forms::int(
+                form.get("min_offline_codes").map(String::as_str),
+                "Мінімум вільних кодів",
+            )?;
+            let max = forms::int(
+                form.get("max_offline_codes").map(String::as_str),
+                "Скільки кодів просити",
+            )?;
+            cfg::set_offline_settings_by(
+                &st.inner.main,
+                &f,
+                OfflineSettings {
+                    offline_enabled: Some(form.contains_key("offline_enabled")),
+                    min_offline_codes: min,
+                    max_offline_codes: max,
+                },
+                actor(),
+            )
+            .await
+            .map_err(|e| cfg_error_text(&e))?;
+            Ok("Офлайн-налаштування збережено. Діють одразу.".to_string())
+        },
+    )
+    .await
+}
+
+/// `POST /kasa/:fn/nalashtuvannia/podatky` — `prro admin add-tax-group`.
+pub(super) async fn tax_add(
+    State(st): State<AdminUiState>,
+    Path(fiscal_number): Path<String>,
+    headers: HeaderMap,
+    Form(form): FormMap,
+) -> Response {
+    change(
+        st,
+        fiscal_number,
+        headers,
+        form,
+        |st, _s, f, form| async move {
+            let get = |k: &str| form.get(k).map(String::as_str);
+            let tx_num = forms::int(get("tx_num"), "№ групи")?.ok_or("Вкажіть № групи.")?;
+            let args = AddTaxGroupArgs {
+                fn_id: f,
+                tx_num,
+                letter: form.get("letter").cloned().unwrap_or_default(),
+                dtpr: forms::number(get("dtpr"), "Акциз / збір, %")?.unwrap_or(0.0),
+                txpr: forms::number(get("txpr"), "ПДВ, %")?.unwrap_or(0.0),
+                txal: forms::int(get("txal"), "Алгоритм (TXAL)")?.unwrap_or(0),
+            };
+            cfg::add_tax_group_by(&st.inner.main, &st.inner.secure, args, actor())
+                .await
+                .map_err(|e| cfg_error_text(&e))?;
+            Ok(format!("Податкову групу № {tx_num} додано."))
+        },
+    )
+    .await
+}
+
+/// `POST /kasa/:fn/nalashtuvannia/podatky/:tx` — `prro admin update-tax-rate`.
+pub(super) async fn tax_change(
+    State(st): State<AdminUiState>,
+    Path((fiscal_number, tx_num)): Path<(String, i64)>,
+    headers: HeaderMap,
+    Form(form): FormMap,
+) -> Response {
+    change(
+        st,
+        fiscal_number,
+        headers,
+        form,
+        move |st, _s, f, form| async move {
+            let get = |k: &str| form.get(k).map(String::as_str);
+            cfg::update_tax_rate_by(
+                &st.inner.main,
+                &st.inner.secure,
+                &f,
+                tx_num,
+                forms::number(get("dtpr"), "Акциз / збір, %")?,
+                forms::number(get("txpr"), "ПДВ, %")?,
+                forms::int(get("txal"), "Алгоритм (TXAL)")?,
+                actor(),
+            )
+            .await
+            .map_err(|e| cfg_error_text(&e))?;
+            Ok(format!("Ставки групи № {tx_num} змінено."))
+        },
+    )
+    .await
+}
+
+/// `POST /kasa/:fn/nalashtuvannia/podatky/:tx/vydalyty` — `prro admin remove-tax-group`.
+pub(super) async fn tax_remove(
+    State(st): State<AdminUiState>,
+    Path((fiscal_number, tx_num)): Path<(String, i64)>,
+    headers: HeaderMap,
+    Form(form): FormMap,
+) -> Response {
+    change(
+        st,
+        fiscal_number,
+        headers,
+        form,
+        move |st, _s, f, _form| async move {
+            cfg::remove_tax_group_by(&st.inner.main, &st.inner.secure, &f, tx_num, actor())
+                .await
+                .map_err(|e| cfg_error_text(&e))?;
+            Ok(format!("Податкову групу № {tx_num} видалено."))
+        },
+    )
+    .await
+}
+
+/// `POST /kasa/:fn/nalashtuvannia/oplaty` — `prro admin add-payment`.
+pub(super) async fn pay_add(
+    State(st): State<AdminUiState>,
+    Path(fiscal_number): Path<String>,
+    headers: HeaderMap,
+    Form(form): FormMap,
+) -> Response {
+    change(
+        st,
+        fiscal_number,
+        headers,
+        form,
+        |st, s, f, form| async move {
+            let idx = forms::int(form.get("pay_index").map(String::as_str), "№")?
+                .ok_or("Вкажіть № форми оплати.")?;
+            let name = form.get("name").cloned().unwrap_or_default();
+            cfg::add_payment_method_by(
+                &st.inner.main,
+                &st.inner.secure,
+                &cfg::rs2_fns_of(&s.config),
+                &f,
+                idx,
+                &name,
+                form.contains_key("cash"),
+                actor(),
+            )
+            .await
+            .map_err(|e| cfg_error_text(&e))?;
+            Ok(format!("Форму оплати № {idx} додано."))
+        },
+    )
+    .await
+}
+
+/// `POST /kasa/:fn/nalashtuvannia/oplaty/:idx` — `prro admin update-payment`.
+pub(super) async fn pay_change(
+    State(st): State<AdminUiState>,
+    Path((fiscal_number, idx)): Path<(String, i64)>,
+    headers: HeaderMap,
+    Form(form): FormMap,
+) -> Response {
+    change(
+        st,
+        fiscal_number,
+        headers,
+        form,
+        move |st, s, f, form| async move {
+            let name = form.get("name").cloned().unwrap_or_default();
+            cfg::update_payment_method_by(
+                &st.inner.main,
+                &st.inner.secure,
+                &cfg::rs2_fns_of(&s.config),
+                &f,
+                idx,
+                Some(&name),
+                Some(form.contains_key("cash")),
+                actor(),
+            )
+            .await
+            .map_err(|e| cfg_error_text(&e))?;
+            Ok(format!("Форму оплати № {idx} змінено."))
+        },
+    )
+    .await
+}
+
+/// `POST /kasa/:fn/nalashtuvannia/oplaty/:idx/vydalyty` — `prro admin remove-payment`.
+pub(super) async fn pay_remove(
+    State(st): State<AdminUiState>,
+    Path((fiscal_number, idx)): Path<(String, i64)>,
+    headers: HeaderMap,
+    Form(form): FormMap,
+) -> Response {
+    change(
+        st,
+        fiscal_number,
+        headers,
+        form,
+        move |st, s, f, _form| async move {
+            cfg::remove_payment_method_by(
+                &st.inner.main,
+                &st.inner.secure,
+                &cfg::rs2_fns_of(&s.config),
+                &f,
+                idx,
+                actor(),
+            )
+            .await
+            .map_err(|e| cfg_error_text(&e))?;
+            Ok(format!("Форму оплати № {idx} видалено."))
+        },
+    )
+    .await
+}
+
+/// `POST /kasa/:fn/nalashtuvannia/prapory` — `prro admin set-flag`.
+pub(super) async fn flag_set(
+    State(st): State<AdminUiState>,
+    Path(fiscal_number): Path<String>,
+    headers: HeaderMap,
+    Form(form): FormMap,
+) -> Response {
+    change(
+        st,
+        fiscal_number,
+        headers,
+        form,
+        |st, _s, f, form| async move {
+            let name = form.get("name").cloned().unwrap_or_default();
+            let value = form.get("value").cloned().unwrap_or_default();
+            cfg::set_flag_by(&st.inner.main, &st.inner.secure, &f, &name, &value, actor())
+                .await
+                .map_err(|e| cfg_error_text(&e))?;
+            Ok(format!("Прапорець «{}» встановлено.", name.trim()))
+        },
+    )
+    .await
+}
+
+// ───────────────────────────── a new register ─────────────────────────────
+
+fn register_form(sess: &Session) -> String {
+    format!(
+        "<div class=\"card\"><form method=\"post\" action=\"/nova-kasa\" class=\"stack\">{}\
+         <div><label for=\"fn\">Фіскальний номер каси (10 цифр)</label>\
+         <input id=\"fn\" name=\"fn\" inputmode=\"numeric\" required></div>\
+         <div><label for=\"tn\">Податковий номер (ЄДРПОУ / РНОКПП, 8–12 цифр)</label>\
+         <input id=\"tn\" name=\"tax_number\" inputmode=\"numeric\" required></div>\
+         <fieldset><legend>Режим каси</legend>\
+         <label><input type=\"radio\" name=\"fiscal_mode\" value=\"test\" required> тестова \
+         (демо-сервер ДПС)</label>\
+         <label><input type=\"radio\" name=\"fiscal_mode\" value=\"prod\"> бойова</label>\
+         </fieldset>\
+         <div><label for=\"vat\">ІПН платника ПДВ (12 цифр; порожньо — не платник ПДВ)</label>\
+         <input id=\"vat\" name=\"vat_payer_inn\" inputmode=\"numeric\"></div>\
+         <div><label for=\"org\">Назва платника</label><input id=\"org\" name=\"org_name\"></div>\
+         <div><label for=\"pt\">Назва точки</label><input id=\"pt\" name=\"point_name\"></div>\
+         <div><label for=\"adr\">Адреса</label><input id=\"adr\" name=\"org_address\"></div>\
+         <div><label><input type=\"checkbox\" name=\"offline_enabled\" value=\"1\" checked> \
+         Каса може працювати офлайн</label></div>\
+         <div><label for=\"omin\">Мінімум вільних офлайн-кодів (0 — як у шлюзі)</label>\
+         <input id=\"omin\" name=\"min_offline_codes\" inputmode=\"numeric\" value=\"0\"></div>\
+         <div><label for=\"omax\">Скільки кодів просити (0 — як у шлюзі)</label>\
+         <input id=\"omax\" name=\"max_offline_codes\" inputmode=\"numeric\" value=\"0\"></div>\
+         <div><button type=\"submit\">Додати касу</button></div></form></div>",
+        csrf_field(sess)
+    )
+}
+
+/// `GET /nova-kasa`.
+pub(super) async fn new_register_form(
+    State(st): State<AdminUiState>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(sess) = session(&st, &headers) else {
+        return to_login();
+    };
+    if st.inner.settings.is_none() {
+        return unavailable(&st, &sess).await;
+    }
+    let body = format!(
+        "<p><a href=\"/\">← Усі каси</a></p><h1>Нова каса</h1>{}",
+        register_form(&sess)
+    );
+    signed_in_page(&st, &sess, "Нова каса", false, &body).await
+}
+
+/// What the listeners of the config say about register `fiscal_number`, as page HTML.
+pub(super) fn listener_note(s: &AdminSettings, fiscal_number: &str) -> String {
+    let mine: Vec<_> = s
+        .config
+        .listeners
+        .iter()
+        .filter(|l| l.fiscal_number == fiscal_number)
+        .collect();
+    let serving: Vec<_> = mine
+        .iter()
+        .filter(|l| l.kind == ListenerKind::RestHttp)
+        .collect();
+    if serving.is_empty() {
+        return format!(
+            "<p class=\"banner warn\">Для каси {f} немає слухача в конфігурації (prro.toml, \
+             розділ [[listeners]] з type = \"rest_http\" і fn = \"{f}\"): запити від касової \
+             програми до неї не надходитимуть. Слухач, доданий у prro.toml, набуде чинності \
+             після перезапуску служби.</p>",
+            f = esc(fiscal_number)
+        );
+    }
+    let list: Vec<String> = serving
+        .iter()
+        .map(|l| {
+            format!(
+                "{}:{} (driver_id {})",
+                esc(&l.listen_addr),
+                l.port,
+                esc(&l.driver_id)
+            )
+        })
+        .collect();
+    format!(
+        "<p>Слухач каси: {}. Він почне приймати запити, щойно шлюз підніме касу.</p>",
+        list.join("; ")
+    )
+}
+
+/// `POST /nova-kasa` — `prro admin add-fn`.
+pub(super) async fn new_register_post(
+    State(st): State<AdminUiState>,
+    headers: HeaderMap,
+    Form(form): FormMap,
+) -> Response {
+    let (sess, s) = match post_guard(&st, &headers, form.get("csrf").map(String::as_str)).await {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
+    let fiscal_number = form
+        .get("fn")
+        .map(|v| v.trim().to_string())
+        .unwrap_or_default();
+    let outcome: Result<FiscalMode, String> = async {
+        let get = |k: &str| form.get(k).map(String::as_str);
+        let args = AddFnArgs {
+            fiscal_number: fiscal_number.clone(),
+            tax_number: form
+                .get("tax_number")
+                .map(|v| v.trim().to_string())
+                .unwrap_or_default(),
+            fiscal_mode: form.get("fiscal_mode").cloned().unwrap_or_default(),
+            vat_payer_inn: forms::opt(&form, "vat_payer_inn"),
+            org_name: forms::opt(&form, "org_name"),
+            point_name: forms::opt(&form, "point_name"),
+            org_address: forms::opt(&form, "org_address"),
+            no_offline: !form.contains_key("offline_enabled"),
+            national_check: false,
+            tsp: false,
+            min_offline_codes: forms::int(
+                get("min_offline_codes"),
+                "Мінімум вільних офлайн-кодів",
+            )?
+            .unwrap_or(0),
+            max_offline_codes: forms::int(get("max_offline_codes"), "Скільки кодів просити")?
+                .unwrap_or(0),
+        };
+        let new = args.into_new_fn_config().map_err(|e| cfg_error_text(&e))?;
+        let mode = new.fiscal_mode;
+        let _changing = begin_change(&st, s).await?;
+        cfg::add_fn_by(&st.inner.main, &st.inner.secure, &new, actor())
+            .await
+            .map_err(|e| cfg_error_text(&e))?;
+        Ok(mode)
+    }
+    .await;
+    match outcome {
+        Ok(mode) => {
+            let f = esc(&fiscal_number);
+            let body = format!(
+                "<p><a href=\"/\">← Усі каси</a></p><h1>Касу додано</h1>{}\
+                 <div class=\"card\"><p>Каса {f} — {}.</p>{}\
+                 <p>Далі додайте касира з його ключем. Щойно в каси буде касир, ключ якого \
+                 відкривається, шлюз підніме її сам за кілька секунд — без перезапуску. Якщо \
+                 цього не станеться, причину видно в журналі каси.</p>\
+                 <p class=\"pager\"><a href=\"/kasa/{f}/kasyr\">Додати касира →</a>\
+                 <a href=\"/kasa/{f}/nalashtuvannia\">Налаштування каси →</a></p></div>",
+                notice(&format!("Касу {fiscal_number} додано."), Tone::Ok),
+                badge(
+                    match mode {
+                        FiscalMode::Test => "тестова",
+                        FiscalMode::Prod => "бойова",
+                    },
+                    match mode {
+                        FiscalMode::Test => Tone::Info,
+                        FiscalMode::Prod => Tone::Neutral,
+                    }
+                ),
+                listener_note(s, &fiscal_number),
+            );
+            signed_in_page(&st, &sess, "Касу додано", false, &body).await
+        }
+        Err(m) => {
+            let body = format!(
+                "<p><a href=\"/\">← Усі каси</a></p><h1>Нова каса</h1>{}{}",
+                notice(&m, Tone::Bad),
+                register_form(&sess)
+            );
+            let mut resp = signed_in_page(&st, &sess, "Нова каса", false, &body).await;
+            if resp.status() == StatusCode::OK {
+                *resp.status_mut() = StatusCode::BAD_REQUEST;
+            }
+            resp
+        }
+    }
+}

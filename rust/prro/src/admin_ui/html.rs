@@ -81,6 +81,9 @@ td.num{text-align:right;white-space:nowrap}
 .more{display:inline-block;margin-top:.6rem;color:var(--accent)}
 .mono{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:.88rem;word-break:break-all}
 .small{font-size:.85rem;color:var(--muted)}
+.row-form{display:flex;flex-wrap:wrap;gap:8px;align-items:end}
+input[type=checkbox],input[type=radio]{width:auto}input[type=file]{width:100%}
+fieldset{border:1px solid var(--line);border-radius:8px}
 "#;
 
 /// The full page: `title` and `body_html` (already built from escaped parts).
@@ -97,7 +100,8 @@ pub fn page(
         .unwrap_or_default();
     let nav = match nav_csrf {
         Some(csrf) => format!(
-            "<nav><a href=\"/\">Каси</a><a href=\"/pin\">Змінити PIN</a>\
+            "<nav><a href=\"/\">Каси</a><a href=\"/nova-kasa\">Нова каса</a>\
+             <a href=\"/shliuz\">Шлюз</a><a href=\"/pin\">Змінити PIN</a>\
              <form method=\"post\" action=\"/logout\">\
              <input type=\"hidden\" name=\"csrf\" value=\"{}\">\
              <button class=\"link\" type=\"submit\">Вийти</button></form></nav>",

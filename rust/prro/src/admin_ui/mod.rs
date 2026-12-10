@@ -19,11 +19,23 @@
 //! - every value on a page goes through [`html::esc`]; no key password, key file or key
 //!   path is ever read for a page.
 //!
-//! Reads only: the register state comes from THE status projection the JSON status route
-//! serves ([`build_status`]); nothing here writes the ledger, takes a lease or calls DPS.
+//! The register state comes from THE status projection the JSON status route serves
+//! ([`build_status`]); nothing here writes the ledger, takes a lease or calls DPS.
+//!
+//! **Settings (slice C)** — a register, a cashier, a register's tax groups, payment forms,
+//! offline settings and flags — are changed through the SAME library functions the
+//! `prro admin` commands call (`admin_w4_z0::*_by`, `admin::register_operator`), with their
+//! checks, refusals and audit rows; the rows carry [`AUDIT_ACTOR`] in their actor column.
+//! Each change holds the settings lock (`<db>.admin.lock`) so it never interleaves with a
+//! settings command run beside the service. A cashier's key password and an uploaded key
+//! file pass through once: never logged, never in an audit payload, never put back on a
+//! page. The gateway's own config is shown, never changed ([`gateway`]).
 //!
 //! [`build_status`]: crate::runtime::ingress::server::build_status
 
+mod cashier;
+mod forms;
+mod gateway;
 pub mod glossary;
 pub mod html;
 mod ledger;
@@ -31,6 +43,7 @@ mod pages;
 mod paging;
 pub mod pin;
 pub mod security;
+mod settings;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -45,12 +58,58 @@ use sqlx::SqlitePool;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 
-use crate::config::{AdminUiCfg, BackupCfg};
-use crate::runtime::bindings::RegistryHandle;
+use crate::config::{AdminUiCfg, AppConfig, BackupCfg};
+use crate::crypto::CryptoProvider;
+use crate::runtime::bindings::{OperatorKeyLoader, RegistryHandle};
 use crate::services::time_budget::{Clock, SystemClock};
 
 /// Largest accepted form body — a PIN form is a few hundred bytes.
 pub const MAX_BODY_BYTES: usize = 16 * 1024;
+/// Largest key file the cashier form takes (real ones are a few KiB).
+pub const MAX_KEY_BYTES: usize = 64 * 1024;
+/// Largest body of the cashier form: the key file plus the other fields.
+pub const MAX_UPLOAD_BODY_BYTES: usize = MAX_KEY_BYTES * 2;
+
+/// Who the admin page's audit rows name in their actor column.
+pub const AUDIT_ACTOR: &str = "admin_ui";
+
+/// What the admin page needs to CHANGE settings: the config the service runs with (its
+/// listeners, its database path for the settings lock — and the "Шлюз" page shows it),
+/// the folder uploaded keys go to, and the key loader and crypto provider
+/// `prro admin add-operator` uses.
+#[derive(Clone)]
+pub struct AdminSettings {
+    pub config: AppConfig,
+    pub keys_dir: std::path::PathBuf,
+    pub loader: Arc<dyn OperatorKeyLoader>,
+    pub provider: Arc<dyn CryptoProvider>,
+}
+
+impl AdminSettings {
+    /// What the service runs with: the loader and provider of `add-operator`, the keys
+    /// folder from [`keys_dir_for`].
+    pub fn production(config: AppConfig) -> Self {
+        Self {
+            keys_dir: keys_dir_for(&config),
+            config,
+            loader: Arc::new(crate::runtime::key_loader::JksOperatorKeyLoader),
+            provider: Arc::new(crate::crypto::InProcessProvider::new()),
+        }
+    }
+}
+
+/// Where a key file uploaded on the admin page is kept: `[admin_ui] keys_dir` when set,
+/// else a `keys` folder beside the secure database (the one that holds the operators).
+pub fn keys_dir_for(cfg: &AppConfig) -> std::path::PathBuf {
+    if let Some(dir) = cfg.admin_ui.keys_dir.as_ref() {
+        return dir.clone();
+    }
+    cfg.database
+        .secure_db_path
+        .parent()
+        .map(|p| p.join("keys"))
+        .unwrap_or_else(|| std::path::PathBuf::from("keys"))
+}
 
 /// Why the admin page cannot be served.
 #[derive(Debug, thiserror::Error)]
@@ -131,9 +190,23 @@ struct Inner {
     kdf_iterations: u32,
     /// The backup settings, when the page should report on the backups.
     backup: Option<BackupCfg>,
+    /// What changing settings needs; `None` — the settings pages say they are unavailable.
+    settings: Option<AdminSettings>,
+    /// One settings change of this page at a time (the settings lock is a file lock: a
+    /// second change of the same process would otherwise be refused by it).
+    settings_gate: tokio::sync::Mutex<()>,
 }
 
 impl AdminUiState {
+    /// Let the page change settings ([`AdminSettings`]). Call on a freshly built state
+    /// (before it is cloned).
+    pub fn with_settings(mut self, settings: AdminSettings) -> Self {
+        if let Some(inner) = Arc::get_mut(&mut self.inner) {
+            inner.settings = Some(settings);
+        }
+        self
+    }
+
     /// Report on the backups the supervisor's backup loop writes (`[backup]`). Call on a
     /// freshly built state (before it is cloned).
     pub fn with_backup(mut self, cfg: BackupCfg) -> Self {
@@ -181,6 +254,8 @@ impl AdminUiState {
                 clock,
                 kdf_iterations,
                 backup: None,
+                settings: None,
+                settings_gate: tokio::sync::Mutex::new(()),
             }),
         }
     }
@@ -188,8 +263,44 @@ impl AdminUiState {
 
 /// The admin page's router (exposed so tests drive it without a socket).
 pub fn router(state: AdminUiState) -> Router {
+    use axum::routing::post;
     Router::new()
         .route("/", get(pages::overview))
+        .route("/shliuz", get(gateway::page))
+        .route(
+            "/nova-kasa",
+            get(settings::new_register_form).post(settings::new_register_post),
+        )
+        .route(
+            "/kasa/:fn/kasyr",
+            get(cashier::form)
+                .post(cashier::post)
+                .layer(DefaultBodyLimit::max(MAX_UPLOAD_BODY_BYTES)),
+        )
+        .route("/kasa/:fn/nalashtuvannia", get(settings::page))
+        .route(
+            "/kasa/:fn/nalashtuvannia/oflain",
+            post(settings::offline_post),
+        )
+        .route("/kasa/:fn/nalashtuvannia/podatky", post(settings::tax_add))
+        .route(
+            "/kasa/:fn/nalashtuvannia/podatky/:tx",
+            post(settings::tax_change),
+        )
+        .route(
+            "/kasa/:fn/nalashtuvannia/podatky/:tx/vydalyty",
+            post(settings::tax_remove),
+        )
+        .route("/kasa/:fn/nalashtuvannia/oplaty", post(settings::pay_add))
+        .route(
+            "/kasa/:fn/nalashtuvannia/oplaty/:idx",
+            post(settings::pay_change),
+        )
+        .route(
+            "/kasa/:fn/nalashtuvannia/oplaty/:idx/vydalyty",
+            post(settings::pay_remove),
+        )
+        .route("/kasa/:fn/nalashtuvannia/prapory", post(settings::flag_set))
         .route("/kasa/:fn", get(pages::register))
         .route("/kasa/:fn/zminy", get(ledger::shifts))
         .route("/kasa/:fn/zmina/:shift", get(ledger::shift))
