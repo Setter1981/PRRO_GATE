@@ -161,3 +161,4 @@ prro/src/runtime/supervisor.rs:1479:5: replace held_probe_tick with ()
 prro/src/services/reconciliation/boot_phase.rs:399:9: replace DispatchHistogram::total_visited -> usize with 1
 prro/src/services/reconciliation/boot_phase.rs:413:13: replace + with * in DispatchHistogram::total_visited
 prro/src/services/reconciliation/boot_phase.rs:512:45: replace += with *= in DispatchHistogram::merge
+prro/src/main.rs:1046:21: delete field gzip from struct CommandClientSettings expression in run
