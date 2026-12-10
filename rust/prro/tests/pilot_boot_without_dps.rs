@@ -189,7 +189,14 @@ async fn supervisor_still_fails_boot_on_a_malformed_endpoint() {
 /// typed transport failure, and once a peer listens the SAME channel dials it.
 #[tokio::test]
 async fn lazy_channel_fails_typed_while_down_and_dials_once_a_peer_listens() {
-    let addr = closed_loopback_port().await;
+    // This test listens on the port itself later, so it takes a FREE port (released at once),
+    // not the held dead port the other tests use.
+    let addr = {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind ephemeral port");
+        l.local_addr().expect("local_addr")
+    };
     let channel = GrpcDpsChannel::connect_lazy(&format!("http://{addr}"), Duration::from_secs(2))
         .expect("a lazy channel needs no reachable peer");
 
