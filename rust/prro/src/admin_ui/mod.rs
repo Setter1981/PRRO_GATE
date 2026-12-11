@@ -17,7 +17,8 @@
 //!   idle timeout;
 //! - `X-Frame-Options: DENY`, a no-external-source CSP, `Cache-Control: no-store`;
 //! - every value on a page goes through [`html::esc`]; no key password, key file or key
-//!   path is ever read for a page.
+//!   path is ever put on a page ("Заповнити з ДПС" opens a cashier's key to ask the tax
+//!   service, [`dps_fill`] — the key is chosen by its cashier, never shown).
 //!
 //! **Operator actions (slice D)** — the ledger-changing actions of `prro admin`
 //! (`reset-stop-mode`, `recheck-tip`, `check-held`, `resolve-operator-pending`, `go-offline`,
@@ -48,6 +49,7 @@
 
 mod cashier;
 mod console;
+mod dps_fill;
 mod forms;
 mod gateway;
 pub mod glossary;
@@ -329,6 +331,8 @@ pub fn router(state: AdminUiState) -> Router {
             "/nova-kasa",
             get(settings::new_register_form).post(settings::new_register_post),
         )
+        .route("/nova-kasa/z-dps", post(dps_fill::list_post))
+        .route("/nova-kasa/z-dps/obraty", post(dps_fill::pick_post))
         .route(
             "/kasa/:fn/kasyr",
             get(cashier::form)
