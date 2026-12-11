@@ -1,0 +1,9 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 9e96ce8a18749d8ba97fbba0b204785eedd23a3572b3353f7918d69cfabc5f9a # shrinks to case = (SecondSession, [Core(DuplicateIdemKey)])
+cc 2c35f5aaab035eaa989064776cc4eec82298eb4d310a38e439af6f274cbb94fc # shrinks to case = (Ruled, [Core(Replenish(Granted)), ZBy { senior: true, script: DpsScript([Ack, Ack]) }])
+cc 82747d6501b3e26a5cfaabb26b3e03db8ac20c376085dcd522e49778122e71fa # shrinks to case = (OfflinePlain, [Core(Crash(Sign)), Core(RepeatReboot), Core(GoOnline(DpsScript([Superseded])))])

@@ -187,6 +187,24 @@ struct PeerInner {
     /// opt in and generative runs are untouched, which is what keeps each phase
     /// independently green.
     derive_rejects: bool,
+    /// Fuzzer slice 3 — is an OFFLINE SESSION open on the tax service's side?
+    ///
+    /// The real tax service opens one on the start-of-offline-session document (BEGIN, C T=109)
+    /// and closes it on the end document (END, C T=110); an offline document (non-empty
+    /// `id_offline`) that arrives while none is open is refused `-5 "offline id in online mode"`
+    /// (2026-12-09 rehearsal, register 4001601370; the #457 stub
+    /// `offline_session_begin_and_restart_drain.rs` models the same three rules).
+    dps_offline_session_open: bool,
+    /// Fuzzer slice 3 — does this peer enforce the offline-session rule (`-5`)? Opt-in, like
+    /// `derive_rejects`: the interpreter's composition crashes (`Crash(Sign)` / `Crash(OfflineAck)`)
+    /// stage an offline document DIRECTLY, past the write path's BEGIN hoist — a ledger production
+    /// cannot make (an offline document of a session without its BEGIN), which the real tax
+    /// service would refuse just the same. The lanes built before this rule drive that shape (and
+    /// a directed B10 pin depends on it), so only the slice-3 lanes switch the rule on.
+    session_rejects: bool,
+    /// Whether the document handed over on the LAST `send_chk` carried an offline id — read from
+    /// the envelope, the one thing the tax service itself sees.
+    in_flight_offline: bool,
 }
 
 impl PeerInner {
@@ -228,14 +246,92 @@ pub struct PeerLedger {
     inner: Mutex<PeerInner>,
     pool: SqlitePool,
     fiscal_number: String,
+    /// Fuzzer slice 3 — the wire counters and the document id of the stubs this peer is attached
+    /// to (`ScriptedDps::with_peer` / `with_document_id` record them), so [`ScriptedDps::twin_for`]
+    /// can build the SAME tax service the interpreter's own `new_dps()` builds for an op living
+    /// outside the interpreter module.
+    twin: Mutex<TwinParts>,
+}
+
+/// What [`ScriptedDps::twin_for`] needs to rebuild a register's stub: the shared send / lastChk
+/// counters and the tax service's document id.
+#[derive(Default)]
+struct TwinParts {
+    counters: Option<(Arc<AtomicUsize>, Arc<AtomicUsize>)>,
+    document_id: Option<String>,
+}
+
+/// Fuzzer slice 3 — every live peer, keyed by its register's database file and fiscal number.
+/// Weak: the registry never keeps a finished case's peer (or its pool) alive.
+#[allow(clippy::type_complexity)]
+static PEER_REGISTRY: Mutex<Vec<(std::path::PathBuf, String, std::sync::Weak<PeerLedger>)>> =
+    Mutex::new(Vec::new());
+
+fn db_file(pool: &SqlitePool) -> std::path::PathBuf {
+    pool.connect_options().get_filename().to_path_buf()
 }
 
 impl PeerLedger {
     pub fn new(pool: SqlitePool, fiscal_number: String) -> Arc<Self> {
-        Arc::new(Self {
+        let file = db_file(&pool);
+        let peer = Arc::new(Self {
             inner: Mutex::new(PeerInner::default()),
             pool,
-            fiscal_number,
+            fiscal_number: fiscal_number.clone(),
+            twin: Mutex::new(TwinParts::default()),
+        });
+        let mut reg = PEER_REGISTRY.lock().unwrap();
+        reg.retain(|(_, _, w)| w.strong_count() > 0);
+        reg.push((file, fiscal_number, Arc::downgrade(&peer)));
+        peer
+    }
+
+    /// Fuzzer slice 3 — the live peer of `fiscal_number` on the database behind `pool`, if any.
+    pub fn lookup(pool: &SqlitePool, fiscal_number: &str) -> Option<Arc<Self>> {
+        let file = db_file(pool);
+        let reg = PEER_REGISTRY.lock().unwrap();
+        reg.iter()
+            .rev()
+            .filter(|(f, fn_id, _)| *f == file && fn_id == fiscal_number)
+            .find_map(|(_, _, w)| w.upgrade())
+    }
+
+    /// Fuzzer slice 3 — is an offline session open on the tax service's side?
+    pub fn dps_offline_session_open(&self) -> bool {
+        self.inner.lock().unwrap().dps_offline_session_open
+    }
+
+    /// Fuzzer slice 3 — switch the offline-session rule (`-5`) on (see `session_rejects`).
+    pub fn enable_session_rejects(&self) {
+        self.inner.lock().unwrap().session_rejects = true;
+    }
+
+    /// Fuzzer slice 3 — the tax service's own refusal of an offline document that arrives while
+    /// no offline session is open on its side: `-5 "offline id in online mode"`, the code and
+    /// text the live tax service answered in the 2026-12-09 rehearsal.
+    ///
+    /// Only an offline document (the envelope carries an offline id) other than the session's own
+    /// BEGIN, and only while the run has NOT diverged: before a divergence the peer's session
+    /// state is exactly what the documents it accepted make it; after one (a held reply, a crash
+    /// inside the wire call, an operator's claim) whether it took the BEGIN or the END is the
+    /// unknowable thing, and a guess would manufacture refusals production never meets. The
+    /// END (an online issuance, no offline id) is never refused here.
+    fn session_reject(&self, resolved: &Option<OutgoingDoc>) -> Option<DpsError> {
+        let g = self.inner.lock().unwrap();
+        if !g.session_rejects
+            || g.diverged.is_some()
+            || !g.in_flight_offline
+            || g.dps_offline_session_open
+        {
+            return None;
+        }
+        let (_, doc_type, _, _) = resolved.as_ref()?;
+        if doc_type == "OFFLINE_SESSION_BEGIN" {
+            return None;
+        }
+        Some(DpsError::Server {
+            code: -5,
+            message: "offline id in online mode".to_string(),
         })
     }
 
@@ -445,12 +541,14 @@ impl PeerLedger {
         &self,
         check_sign: Vec<u8>,
         document_id: Option<String>,
+        offline: bool,
     ) -> Option<OutgoingDoc> {
         let resolved = self.resolve_outgoing().await;
         let mut g = self.inner.lock().unwrap();
         g.in_flight = resolved.clone();
         g.in_flight_sign = Some(check_sign);
         g.in_flight_id = document_id;
+        g.in_flight_offline = offline;
         match &resolved {
             None => {
                 g.unresolved_sends += 1;
@@ -495,6 +593,16 @@ impl PeerLedger {
         let mut g = self.inner.lock().unwrap();
         match reply {
             Ok(ack) => {
+                // Fuzzer slice 3 — the accepted BEGIN opens the tax service's offline session,
+                // the accepted END closes it.
+                match resolved
+                    .as_ref()
+                    .map(|(_, doc_type, _, _)| doc_type.as_str())
+                {
+                    Some("OFFLINE_SESSION_BEGIN") => g.dps_offline_session_open = true,
+                    Some("OFFLINE_SESSION_END") => g.dps_offline_session_open = false,
+                    _ => {}
+                }
                 if let Some((_, _, _, Some(unsigned))) = resolved {
                     g.seen.insert(unsigned.clone());
                     g.tip = Some(unsigned);
@@ -646,6 +754,12 @@ impl ScriptedDps {
     /// `new_dps()` call sites stay one expression and the 10 other test files
     /// that build a `ScriptedDps` are untouched.
     pub fn with_peer(mut self, peer: Arc<PeerLedger>) -> Self {
+        {
+            let mut twin = peer.twin.lock().unwrap();
+            if twin.counters.is_none() {
+                twin.counters = Some((Arc::clone(&self.send_calls), Arc::clone(&self.last_calls)));
+            }
+        }
         self.peer = Some(peer);
         self
     }
@@ -653,8 +767,28 @@ impl ScriptedDps {
     /// The id this tax service gives every document — what the peer records for a document it
     /// takes on a held reply or a crash (the client never saw that reply).  Fuzzer only.
     pub fn with_document_id(mut self, id: &str) -> Self {
+        if let Some(peer) = &self.peer {
+            peer.twin.lock().unwrap().document_id = Some(id.to_string());
+        }
         self.document_id = Some(id.to_string());
         self
+    }
+
+    /// Fuzzer slice 3 — the register's tax service as the interpreter's own `new_dps()` builds
+    /// it: the SAME shared send / lastChk counters, the SAME peer, the SAME document id.  For an
+    /// op that lives outside the (frozen) interpreter module.  `None` until the interpreter has
+    /// built one stub for that register (the counters are recorded by `with_peer`).
+    pub fn twin_for(pool: &SqlitePool, fiscal_number: &str) -> Option<(Self, Arc<PeerLedger>)> {
+        let peer = PeerLedger::lookup(pool, fiscal_number)?;
+        let (counters, document_id) = {
+            let twin = peer.twin.lock().unwrap();
+            (twin.counters.clone()?, twin.document_id.clone())
+        };
+        let mut dps = Self::new(counters.0, counters.1).with_peer(Arc::clone(&peer));
+        if let Some(id) = document_id {
+            dps = dps.with_document_id(&id);
+        }
+        Some((dps, peer))
     }
 
     /// Answer `last_chk` the way the real tax service does: with its LATEST CHECK (the peer's
@@ -730,6 +864,7 @@ impl DpsChannel for ScriptedDps {
     async fn send_chk(&self, envelope: CheckEnvelope) -> Result<CheckAck, DpsError> {
         self.send_calls.fetch_add(1, Ordering::SeqCst);
         let check_sign = self.peer.as_ref().map(|_| envelope.check_sign.clone());
+        let offline = !envelope.id_offline.is_empty();
         self.calls.lock().unwrap().push(DpsCall::SendChk(envelope));
         // Peer-tip axis phase A: observe BEFORE the hang hook, so a `Crash(Send)`
         // (which drops the future while parked, never reaching the pop) still
@@ -737,8 +872,12 @@ impl DpsChannel for ScriptedDps {
         // is exactly what the script says.
         let resolved = match &self.peer {
             Some(peer) => {
-                peer.observe_send(check_sign.unwrap_or_default(), self.document_id.clone())
-                    .await
+                peer.observe_send(
+                    check_sign.unwrap_or_default(),
+                    self.document_id.clone(),
+                    offline,
+                )
+                .await
             }
             None => None,
         };
@@ -769,7 +908,14 @@ impl DpsChannel for ScriptedDps {
         // `apply_reply` then sees the reply that was actually returned, so the
         // tip bookkeeping never diverges from what the client observed.
         let reply = match &self.peer {
-            Some(peer) => peer.derived_reject(&resolved).map(Err).unwrap_or(reply),
+            // Fuzzer slice 3: and an offline document outside an offline session the peer
+            // opened is refused `-5`. Disjoint from the derived `-12` (that one fires only once
+            // the run has diverged, this one only before), so their order is immaterial.
+            Some(peer) => peer
+                .derived_reject(&resolved)
+                .or_else(|| peer.session_reject(&resolved))
+                .map(Err)
+                .unwrap_or(reply),
             None => reply,
         };
         if let Some(peer) = &self.peer {
