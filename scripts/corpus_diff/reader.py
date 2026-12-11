@@ -86,7 +86,10 @@ def receipt(chk, is_return: bool, forms_by_name: dict[str, int]) -> tuple[dict, 
     e = chk.find("E")
     e_sm = xk(e.get("SM"), "E.SM")
     if not ps:
-        if ms or e_sm:
+        # (a payment row whose whole sum is change — M.SM == RM — pays nothing)
+        paid_net = sum(xk(m.get("SM"), "M.SM") - (xk(m.get("RM"), "M.RM") if m.get("RM") else 0)
+                       for m in ms)
+        if paid_net or e_sm:
             raise NotReconstructible("NO_LINES")
         # An EMPTY receipt (no lines, no payment, total 0) that WebCheck sent and DPS
         # accepted: send it as it is — whether the gateway takes it is the result.
