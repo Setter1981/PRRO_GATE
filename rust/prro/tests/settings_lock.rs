@@ -190,12 +190,18 @@ mod beside_a_real_service {
     use prro::runtime::supervisor;
     use prro::App;
 
+    /// A local port nothing listens on — for the rest of this test process. Held by a socket
+    /// bound with `SO_REUSEADDR` and never listening (a released port could be taken by another
+    /// test that listens, and the "dead" address would answer): a connect to it is refused, and
+    /// the kernel hands it to no other port-0 bind.
     async fn closed_port() -> std::net::SocketAddr {
-        tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .unwrap()
-            .local_addr()
-            .unwrap()
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.set_reuseaddr(true).unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = socket.local_addr().unwrap();
+        // Held, never listening, until the test process exits.
+        std::mem::forget(socket);
+        addr
     }
 
     async fn boot(dir: &Path) -> (App, PathBuf) {
