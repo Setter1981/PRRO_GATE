@@ -19,6 +19,12 @@ path = "src/main.rs"
 name = "prro"
 path = "src/lib.rs"
 
+# Corpus differential (scripts/corpus_diff/): replays reconstructed WebCheck receipts through
+# the real write path with a stub tax service. Test tooling — built only with test-support.
+[[example]]
+name = "corpus_diff_runner"
+required-features = ["test-support"]
+
 [features]
 # Default feature set — production / release builds use this; the
 # test-support seam is intentionally EXCLUDED so production callers
