@@ -3983,6 +3983,13 @@ live-dps	prro_crypto	prro_crypto::test_backend_differential	test_mod_mul_via_dis
 live-dps	prro_crypto	prro_crypto::test_cms_end_to_end	test_attached_embeds_econtent_detached_does_not	false
 live-dps	prro_crypto	prro_crypto::test_cms_end_to_end	test_cms_round_trip_via_x509_parser	false
 live-dps	prro_crypto	prro_crypto::test_cms_end_to_end	test_e2e_cms_real_jks_sign	false
+live-dps	prro_crypto	prro_crypto::test_curve_widths	dstu_polynomials_are_irreducible	false
+live-dps	prro_crypto	prro_crypto::test_curve_widths	field_arithmetic_matches_reference_at_every_dstu_width	false
+live-dps	prro_crypto	prro_crypto::test_curve_widths	pb257_fast_path_matches_reference_on_random_scalars	false
+live-dps	prro_crypto	prro_crypto::test_curve_widths	pb431_fast_path_matches_reference_on_random_scalars	false
+live-dps	prro_crypto	prro_crypto::test_curve_widths	pb431_order_times_base_is_infinity	false
+live-dps	prro_crypto	prro_crypto::test_curve_widths	pb431_parameters_are_consistent_under_the_reference	false
+live-dps	prro_crypto	prro_crypto::test_curve_widths	scalar_mul_matches_reference_at_every_width_for_a0_and_a1	false
 live-dps	prro_crypto	prro_crypto::test_dudect_sign_ct	dudect_d_sensitivity	true
 live-dps	prro_crypto	prro_crypto::test_dudect_sign_ct	dudect_e_sensitivity	true
 live-dps	prro_crypto	prro_crypto::test_dudect_sign_ct	dudect_paired_sensitivity	true
@@ -4161,6 +4168,13 @@ live-dps	prro_crypto_v2	prro_crypto_v2	core::wnaf::tests::test_wnaf_one	false
 live-dps	prro_crypto_v2	prro_crypto_v2	core::wnaf::tests::test_wnaf_reconstruction_random	false
 live-dps	prro_crypto_v2	prro_crypto_v2	core::wnaf::tests::test_wnaf_small	false
 live-dps	prro_crypto_v2	prro_crypto_v2	core::wnaf::tests::test_wnaf_zero	false
+live-dps	prro_crypto_v2	prro_crypto_v2::test_curve_widths	dstu_polynomials_are_irreducible	false
+live-dps	prro_crypto_v2	prro_crypto_v2::test_curve_widths	field_arithmetic_matches_reference_at_every_dstu_width	false
+live-dps	prro_crypto_v2	prro_crypto_v2::test_curve_widths	pb257_fast_path_matches_reference_on_random_scalars	false
+live-dps	prro_crypto_v2	prro_crypto_v2::test_curve_widths	pb431_fast_path_matches_reference_on_random_scalars	false
+live-dps	prro_crypto_v2	prro_crypto_v2::test_curve_widths	pb431_order_times_base_is_infinity	false
+live-dps	prro_crypto_v2	prro_crypto_v2::test_curve_widths	pb431_parameters_are_consistent_under_the_reference	false
+live-dps	prro_crypto_v2	prro_crypto_v2::test_curve_widths	scalar_mul_matches_reference_at_every_width_for_a0_and_a1	false
 live-dps	prro_escpos	prro_escpos::profile_parse	barcode_procedure_is_parsed	false
 live-dps	prro_escpos	prro_escpos::profile_parse	compiler_cyrillic_text_encodes_cp866	false
 live-dps	prro_escpos	prro_escpos::profile_parse	compiler_rejects_non_encodable_char_in_ascii	false
