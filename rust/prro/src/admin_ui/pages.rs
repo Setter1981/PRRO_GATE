@@ -506,6 +506,10 @@ pub(super) async fn register(
          <a href=\"/kasa/{0}/kasyr\">Додати касира →</a></p>",
         esc(&fiscal_number)
     ));
+    match super::maintenance::summary(&st, &fiscal_number).await {
+        Ok(section) => body.push_str(&section),
+        Err(r) => return r,
+    }
 
     // Cashiers.
     let roles = match cashier_roles::list(&st.inner.main, &fiscal_number).await {

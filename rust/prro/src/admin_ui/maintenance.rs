@@ -1,0 +1,1037 @@
+//! "Обслуговування" — a register's state for the operator, and the operator actions that
+//! change the ledger: зняти стоп, перевірити блокування, перевірити утриманий документ,
+//! рішення щодо утриманого документа, офлайн / онлайн, запросити офлайн-коди.
+//!
+//! Every action is run by the SERVICE, through the same [`ActionRunner`] the command line's
+//! control channel uses ([`crate::operator_actions`]) — the same checks, refusals and audit
+//! rows (their actor: [`super::AUDIT_ACTOR`]), under the register's write lease. A button
+//! never acts at once: its POST shows what will happen in plain words (nothing is changed),
+//! and only the second POST, with `confirm=1`, runs the action. Both POSTs pass the page's
+//! guards (session, CSRF token, Origin / Referer, Host).
+//!
+//! [`ActionRunner`]: crate::operator_actions::ActionRunner
+
+use std::collections::HashMap;
+
+use axum::extract::{Form, Path, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{Html, IntoResponse, Response};
+use sqlx::SqlitePool;
+
+use super::glossary::{self, Tone};
+use super::html::{self, esc, kyiv_str, money};
+use super::pages::{badge, internal_error, session, signed_in_page, to_login};
+use super::security::Session;
+use super::AdminUiState;
+use crate::admin::{AdminError, CheckHeldOutcome, RecheckTipOutcome};
+use crate::db::repositories::fiscal_number_config;
+use crate::operator_actions::{self, ActionOutcome, ActionRequest, Entry};
+
+type FormMap = Form<HashMap<String, String>>;
+
+/// A document held for the operator's decision (a reservation `OUTCOME_OBSERVED` +
+/// `PENDING_APPLY`).
+#[derive(Debug, Clone)]
+pub(super) struct Pending {
+    pub reservation_hex: String,
+    pub routing_class: Option<String>,
+    pub lnd: i64,
+    pub doc_type: String,
+    pub doc_state: String,
+    pub total_sum_kop: Option<i64>,
+    pub business_ts: String,
+    pub offline_origin: bool,
+}
+
+type PendingRow = (
+    Vec<u8>,
+    Option<String>,
+    i64,
+    String,
+    String,
+    Option<i64>,
+    String,
+    bool,
+);
+
+pub(super) async fn pending(pool: &SqlitePool, fiscal_number: &str) -> sqlx::Result<Vec<Pending>> {
+    let rows: Vec<PendingRow> = sqlx::query_as(
+        "SELECT dr.reservation_id, dr.routing_class, fd.lnd, fd.doc_type, fd.state, \
+                fd.total_sum_kop, fd.business_ts, fd.offline_fiscal_no IS NOT NULL \
+         FROM delivery_reservation dr \
+         JOIN fiscal_documents fd \
+           ON fd.document_id = dr.document_id AND fd.fiscal_number = dr.fiscal_number \
+         WHERE dr.fiscal_number = ? AND dr.state = 'OUTCOME_OBSERVED' \
+           AND dr.apply_state = 'PENDING_APPLY' \
+         ORDER BY fd.lnd ASC",
+    )
+    .bind(fiscal_number)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|r| Pending {
+            reservation_hex: r.0.iter().map(|b| format!("{b:02x}")).collect(),
+            routing_class: r.1,
+            lnd: r.2,
+            doc_type: r.3,
+            doc_state: r.4,
+            total_sum_kop: r.5,
+            business_ts: r.6,
+            offline_origin: r.7,
+        })
+        .collect())
+}
+
+async fn mode(pool: &SqlitePool, fiscal_number: &str) -> sqlx::Result<Option<String>> {
+    sqlx::query_scalar("SELECT mode FROM node_state WHERE fiscal_number = ?")
+        .bind(fiscal_number)
+        .fetch_optional(pool)
+        .await
+}
+
+/// The newest critical journal entry of the register: (event, time).
+async fn last_critical(
+    pool: &SqlitePool,
+    fiscal_number: &str,
+) -> sqlx::Result<Option<(String, String)>> {
+    // ordering-justified: `audit_log.audit_id` is `INTEGER PRIMARY KEY AUTOINCREMENT` — unique
+    // and monotonic, a total order on its own.
+    sqlx::query_as(
+        "SELECT event_type, created_at FROM audit_log \
+         WHERE entity_id = ? AND severity = 'CRITICAL' ORDER BY audit_id DESC LIMIT 1",
+    )
+    .bind(fiscal_number)
+    .fetch_optional(pool)
+    .await
+}
+
+fn mode_word(mode: &str) -> String {
+    glossary::node_mode(mode)
+        .map(|(w, _)| w.to_string())
+        .unwrap_or_else(|| mode.to_string())
+}
+
+fn mode_badge(mode: &str) -> String {
+    match glossary::node_mode(mode) {
+        Some((w, tone)) => badge(w, tone),
+        None => badge(mode, Tone::Neutral),
+    }
+}
+
+fn doc_word(doc_type: &str) -> String {
+    glossary::doc_type(doc_type)
+        .map(str::to_string)
+        .unwrap_or_else(|| doc_type.to_string())
+}
+
+/// What happened to a held document, in plain words.
+fn hold_word(routing_class: Option<&str>) -> &'static str {
+    match routing_class {
+        Some("TransientRetry") => "відповідь ДПС загубилася — невідомо, чи ДПС прийняла документ",
+        Some("TerminalReject") => "ДПС відмовила в прийнятті",
+        Some("MacRecovery") => "ДПС повідомила про розрив ланцюжка підписів",
+        Some("FnConfigError") => "ДПС повідомила про помилку реєстрації каси",
+        Some("OperatorEscalation") => "ДПС повернула відповідь, яку вирішує людина",
+        _ => "результат відправки потребує рішення людини",
+    }
+}
+
+fn describe(p: &Pending) -> String {
+    format!(
+        "№ {} — {}{}, {}",
+        p.lnd,
+        doc_word(&p.doc_type),
+        p.total_sum_kop
+            .map(|k| format!(", {}", money(k)))
+            .unwrap_or_default(),
+        kyiv_str(&p.business_ts)
+    )
+}
+
+/// The section of the register page: state in one line and the way to the actions.
+pub(super) async fn summary(st: &AdminUiState, fiscal_number: &str) -> Result<String, Response> {
+    let pool = &st.inner.main;
+    let mode = mode(pool, fiscal_number)
+        .await
+        .map_err(|e| internal_error("node_state", &e))?;
+    let held = pending(pool, fiscal_number)
+        .await
+        .map_err(|e| internal_error("delivery_reservation", &e))?;
+    let mut out = String::from("<h2>Обслуговування</h2><div class=\"card\"><p>Режим: ");
+    out.push_str(
+        &mode
+            .as_deref()
+            .map(mode_badge)
+            .unwrap_or_else(|| badge("невідомо", Tone::Neutral)),
+    );
+    if !held.is_empty() {
+        out.push_str(&format!(
+            " · {}",
+            badge(&format!("утримано документів: {}", held.len()), Tone::Bad)
+        ));
+    }
+    out.push_str(&format!(
+        "</p><p><a href=\"/kasa/{}/obsluhovuvannia\">Обслуговування каси →</a></p></div>",
+        esc(fiscal_number)
+    ));
+    Ok(out)
+}
+
+fn csrf_field(sess: &Session) -> String {
+    format!(
+        "<input type=\"hidden\" name=\"csrf\" value=\"{}\">",
+        esc(&sess.csrf)
+    )
+}
+
+fn hidden(name: &str, value: &str) -> String {
+    format!(
+        "<input type=\"hidden\" name=\"{}\" value=\"{}\">",
+        esc(name),
+        esc(value)
+    )
+}
+
+fn not_found_page(sess: &Session, fiscal_number: &str) -> Response {
+    (
+        StatusCode::NOT_FOUND,
+        Html(html::page(
+            "Касу не знайдено",
+            Some(&sess.csrf),
+            None,
+            &format!(
+                "<div class=\"card\"><h1>Касу не знайдено</h1><p>Каси {} у шлюзі немає.</p>\
+                 <p><a href=\"/\">До списку кас</a></p></div>",
+                esc(fiscal_number)
+            ),
+        )),
+    )
+        .into_response()
+}
+
+/// `GET /kasa/:fn/obsluhovuvannia`.
+pub(super) async fn page(
+    State(st): State<AdminUiState>,
+    Path(fiscal_number): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(sess) = session(&st, &headers) else {
+        return to_login();
+    };
+    render(&st, &sess, &fiscal_number, None).await
+}
+
+/// One finished action, to show above the page.
+struct Shown {
+    tone: Tone,
+    message: String,
+    /// What the command line prints for it (none for an infrastructure failure: that goes
+    /// to the service log).
+    cli: Vec<String>,
+}
+
+async fn render(
+    st: &AdminUiState,
+    sess: &Session,
+    fiscal_number: &str,
+    shown: Option<(StatusCode, Shown)>,
+) -> Response {
+    let pool = &st.inner.main;
+    match fiscal_number_config::get(pool, fiscal_number).await {
+        Ok(Some(_)) => {}
+        Ok(None) => return not_found_page(sess, fiscal_number),
+        Err(e) => return internal_error("fiscal_number_config", &e),
+    }
+    let mode = match mode(pool, fiscal_number).await {
+        Ok(m) => m,
+        Err(e) => return internal_error("node_state", &e),
+    };
+    let held = match pending(pool, fiscal_number).await {
+        Ok(h) => h,
+        Err(e) => return internal_error("delivery_reservation", &e),
+    };
+    let critical = match last_critical(pool, fiscal_number).await {
+        Ok(c) => c,
+        Err(e) => return internal_error("audit_log", &e),
+    };
+    let f = esc(fiscal_number);
+    let csrf = csrf_field(sess);
+    let base = format!("/kasa/{f}/obsluhovuvannia");
+    let mut body =
+        format!("<p><a href=\"/kasa/{f}\">← Каса {f}</a></p><h1>Обслуговування каси {f}</h1>");
+
+    let mut status = StatusCode::OK;
+    if let Some((code, s)) = &shown {
+        status = *code;
+        body.push_str(&format!(
+            "<p class=\"banner {}\" role=\"alert\">{}</p>",
+            s.tone.class(),
+            esc(&s.message)
+        ));
+        if !s.cli.is_empty() {
+            body.push_str(&format!(
+                "<div class=\"card\"><p class=\"small\">Те саме друкує команда prro admin:</p>\
+                 <pre class=\"mono small\">{}</pre></div>",
+                esc(&s.cli.join("\n"))
+            ));
+        }
+    }
+
+    let actions_on = st.inner.actions.is_some();
+    if !actions_on {
+        body.push_str(
+            "<p class=\"banner warn\" role=\"alert\">Дії недоступні: адмінку запущено без \
+             служби. Скористайтеся командами prro admin ….</p>",
+        );
+    }
+
+    // State.
+    let mode_s = mode.clone().unwrap_or_default();
+    body.push_str("<h2>Стан</h2><div class=\"card\"><p>Режим: ");
+    body.push_str(
+        &mode
+            .as_deref()
+            .map(mode_badge)
+            .unwrap_or_else(|| badge("невідомо — каса ще не працювала", Tone::Neutral)),
+    );
+    body.push_str("</p>");
+    if matches!(mode_s.as_str(), "STOP_MODE" | "BLOCKED") {
+        match &critical {
+            Some((event, at)) => body.push_str(&format!(
+                "<p>Остання важлива подія: {} <span class=\"small mono\">{}</span>, {}</p>",
+                esc(glossary::audit_event(event).unwrap_or(event)),
+                esc(event),
+                esc(&kyiv_str(at))
+            )),
+            None => body.push_str("<p>Причину в журналі не знайдено.</p>"),
+        }
+        body.push_str(&format!(
+            "<p class=\"small\">Подробиці — у <a href=\"/kasa/{f}\">журналі каси</a>.</p>"
+        ));
+    }
+    body.push_str("</div>");
+
+    // Held documents.
+    body.push_str("<h2>Утримані документи</h2>");
+    if held.is_empty() {
+        body.push_str("<div class=\"card\"><p>Документів, що чекають рішення, немає.</p></div>");
+    } else {
+        body.push_str(
+            "<p class=\"small\">Доля цих документів у ДПС невідома або потребує рішення людини; \
+             поки його немає, каса не приймає нових чеків. Перевірте документ у кабінеті ДПС \
+             (за локальним номером і часом), тоді оберіть рішення.</p>",
+        );
+        for p in &held {
+            body.push_str(&format!(
+                "<div class=\"card\"><p><b>{}</b></p><p>{}</p>\
+                 <p class=\"small mono\">утримання {} · стан {}</p>",
+                esc(&describe(p)),
+                esc(hold_word(p.routing_class.as_deref())),
+                esc(&p.reservation_hex),
+                esc(&p.doc_state)
+            ));
+            if actions_on {
+                if p.routing_class.as_deref() == Some("TransientRetry") {
+                    body.push_str(&format!(
+                        "<form method=\"post\" action=\"{base}/check-held\" class=\"row-form\">{csrf}\
+                         <div><button type=\"submit\">Перевірити в ДПС</button></div>\
+                         <p class=\"small\">Служба запитає в ДПС її останній чек; якщо це цей \
+                         документ — він буде записаний як прийнятий.</p></form>"
+                    ));
+                }
+                let not_accepted = if p.offline_origin {
+                    "not-accepted-offline"
+                } else {
+                    "not-accepted"
+                };
+                body.push_str(&format!(
+                    "<form method=\"post\" action=\"{base}/resolve-operator-pending\" \
+                     class=\"row-form\">{csrf}{rid}{res}\
+                     <div><label>Фіскальний номер у ДПС</label>\
+                     <input name=\"accepted_fiscal_number\" required></div>\
+                     <div><button type=\"submit\">Прийнято ДПС…</button></div></form>\
+                     <form method=\"post\" action=\"{base}/resolve-operator-pending\" \
+                     class=\"row-form\">{csrf}{rid}{nres}\
+                     <div><button type=\"submit\">Не прийнято ДПС…</button></div></form>",
+                    rid = hidden("reservation_id", &p.reservation_hex),
+                    res = hidden("resolution", "accepted"),
+                    nres = hidden("resolution", not_accepted),
+                ));
+            }
+            body.push_str("</div>");
+        }
+        body.push_str(
+            "<p class=\"small\">Рішення «новий ланцюжок підписів» (mac-reseed) — лише командою \
+             prro admin resolve-operator-pending.</p>",
+        );
+    }
+
+    // Actions by mode.
+    if actions_on {
+        body.push_str("<h2>Дії</h2>");
+        let reason_field =
+            "<div><label>Причина (піде в журнал)</label><input name=\"reason\" required></div>";
+        let mut any = false;
+        if mode_s == "STOP_MODE" && held.is_empty() {
+            any = true;
+            body.push_str(&format!(
+                "<div class=\"card\"><h3>Зняти стоп</h3><form method=\"post\" \
+                 action=\"{base}/reset-stop-mode\" class=\"row-form\">{csrf}{reason_field}\
+                 <div><button type=\"submit\">Зняти стоп…</button></div></form></div>"
+            ));
+        }
+        if mode_s == "BLOCKED" {
+            any = true;
+            body.push_str(&format!(
+                "<div class=\"card\"><h3>Перевірити блокування</h3><form method=\"post\" \
+                 action=\"{base}/recheck-tip\" class=\"row-form\">{csrf}\
+                 <div><button type=\"submit\">Перевірити в ДПС…</button></div></form>\
+                 <p class=\"small\">Для каси, заблокованої через розбіжність з останнім \
+                 чеком у ДПС.</p></div>"
+            ));
+        }
+        if mode_s == "ONLINE" {
+            any = true;
+            body.push_str(&format!(
+                "<div class=\"card\"><h3>Перейти в офлайн</h3><form method=\"post\" \
+                 action=\"{base}/go-offline\" class=\"row-form\">{csrf}{reason_field}\
+                 <div><button type=\"submit\">Перейти в офлайн…</button></div></form></div>\
+                 <div class=\"card\"><h3>Запросити офлайн-коди</h3><form method=\"post\" \
+                 action=\"{base}/request-offline-codes\" class=\"row-form\">{csrf}\
+                 <div><button type=\"submit\">Запросити коди…</button></div></form></div>"
+            ));
+        }
+        if matches!(mode_s.as_str(), "OFFLINE" | "GOING_OFFLINE") {
+            any = true;
+            body.push_str(&format!(
+                "<div class=\"card\"><h3>Повернутися онлайн</h3><form method=\"post\" \
+                 action=\"{base}/go-online\" class=\"row-form\">{csrf}{reason_field}\
+                 <div><button type=\"submit\">Повернутися онлайн…</button></div></form></div>"
+            ));
+        }
+        if !any && held.is_empty() {
+            body.push_str("<div class=\"card\"><p>Зараз для цієї каси дій немає.</p></div>");
+        }
+    }
+
+    let mut resp = signed_in_page(
+        st,
+        sess,
+        &format!("Обслуговування каси {fiscal_number}"),
+        false,
+        &body,
+    )
+    .await;
+    *resp.status_mut() = status;
+    resp
+}
+
+/// The request a button's form makes, with the page's register.
+fn request_from_form(
+    command: &str,
+    fiscal_number: &str,
+    form: &HashMap<String, String>,
+) -> Option<ActionRequest> {
+    let text = |name: &str| form.get(name).cloned().unwrap_or_default();
+    let opt = |name: &str| super::forms::opt(form, name);
+    let fiscal_number = fiscal_number.to_string();
+    Some(match command {
+        "reset-stop-mode" => ActionRequest::ResetStopMode {
+            fiscal_number,
+            reason: text("reason"),
+        },
+        "recheck-tip" => ActionRequest::RecheckTip { fiscal_number },
+        "check-held" => ActionRequest::CheckHeld { fiscal_number },
+        "resolve-operator-pending" => ActionRequest::ResolveOperatorPending {
+            fiscal_number,
+            reservation_id: text("reservation_id"),
+            resolution: text("resolution"),
+            accepted_fiscal_number: opt("accepted_fiscal_number"),
+            mac_seed: None,
+        },
+        "go-offline" => ActionRequest::GoOffline {
+            fiscal_number,
+            reason: text("reason"),
+        },
+        "go-online" => ActionRequest::GoOnline {
+            fiscal_number,
+            reason: text("reason"),
+        },
+        "request-offline-codes" => ActionRequest::RequestOfflineCodes {
+            fiscal_number,
+            size: None,
+            di: 1,
+        },
+        _ => return None,
+    })
+}
+
+/// `POST /kasa/:fn/obsluhovuvannia/:command` — without `confirm=1` the confirmation page
+/// (nothing changes); with it, the action.
+pub(super) async fn post(
+    State(st): State<AdminUiState>,
+    Path((fiscal_number, command)): Path<(String, String)>,
+    headers: HeaderMap,
+    Form(form): FormMap,
+) -> Response {
+    let Some(sess) = session(&st, &headers) else {
+        return to_login();
+    };
+    if !sess.csrf_ok(form.get("csrf").map(String::as_str)) {
+        return super::forbidden("Форма застаріла або підроблена. Оновіть сторінку.");
+    }
+    let Some(runner) = st.inner.actions.clone() else {
+        return render(&st, &sess, &fiscal_number, None).await;
+    };
+    let Some(request) = request_from_form(&command, &fiscal_number, &form) else {
+        return super::pages::not_found().await;
+    };
+    let action = match request.parse() {
+        Ok(a) => a,
+        Err(msg) => {
+            let shown = Shown {
+                tone: Tone::Bad,
+                message: usage_text(&request, &msg),
+                cli: vec![format!("prro admin {}: {msg}", request.command())],
+            };
+            return render(
+                &st,
+                &sess,
+                &fiscal_number,
+                Some((StatusCode::BAD_REQUEST, shown)),
+            )
+            .await;
+        }
+    };
+    if form.get("confirm").map(String::as_str) != Some("1") {
+        return confirm_page(&st, &sess, &fiscal_number, &request).await;
+    }
+    let result = runner.run_in_service(action, Entry::AdminPage).await;
+    let report = operator_actions::report(request.command(), &result);
+    let shown = match &result {
+        Ok(outcome) => {
+            let (tone, message) = outcome_text(outcome);
+            Shown {
+                tone,
+                message,
+                cli: report
+                    .stdout
+                    .iter()
+                    .chain(&report.stderr)
+                    .cloned()
+                    .collect(),
+            }
+        }
+        Err(AdminError::Infrastructure(detail)) => {
+            tracing::error!(target: "prro::admin_ui", error = %detail, command = request.command(), "operator action failed");
+            Shown {
+                tone: Tone::Bad,
+                message: "Не вдалося виконати — подробиці в журналі служби. Нічого не змінено, \
+                          якщо журнал каси не каже іншого."
+                    .to_string(),
+                cli: Vec::new(),
+            }
+        }
+        Err(e) => Shown {
+            tone: Tone::Bad,
+            message: refusal_text(e),
+            cli: report.stderr.clone(),
+        },
+    };
+    let code = if result.is_ok() {
+        StatusCode::OK
+    } else {
+        StatusCode::CONFLICT
+    };
+    render(&st, &sess, &fiscal_number, Some((code, shown))).await
+}
+
+fn usage_text(request: &ActionRequest, msg: &str) -> String {
+    match request {
+        ActionRequest::ResolveOperatorPending { resolution, .. }
+            if resolution == "accepted" && msg.contains("accepted-fiscal-number") =>
+        {
+            "Вкажіть фіскальний номер, під яким ДПС прийняла документ.".to_string()
+        }
+        _ => format!("Дані форми неправильні: {msg}"),
+    }
+}
+
+/// The confirmation page: what the action will do, and the button that does it.
+async fn confirm_page(
+    st: &AdminUiState,
+    sess: &Session,
+    fiscal_number: &str,
+    request: &ActionRequest,
+) -> Response {
+    let pool = &st.inner.main;
+    let held = match pending(pool, fiscal_number).await {
+        Ok(h) => h,
+        Err(e) => return internal_error("delivery_reservation", &e),
+    };
+    let first_held = held
+        .first()
+        .map(describe)
+        .unwrap_or_else(|| "—".to_string());
+    let f = esc(fiscal_number);
+    let (title, what, mut fields): (&str, String, Vec<(&str, String)>) = match request {
+        ActionRequest::ResetStopMode { reason, .. } => (
+            "Зняти стоп",
+            format!(
+                "Каса вийде зі стопу і знову прийматиме чеки (якщо є офлайн-документи, що чекають \
+                 відправки, — спершу дошле їх). Лічильники утримань документів буде скинуто. \
+                 Робіть це лише тоді, коли причину стопу усунуто. Причина піде в журнал: «{reason}»."
+            ),
+            vec![("reason", reason.clone())],
+        ),
+        ActionRequest::RecheckTip { .. } => (
+            "Перевірити блокування",
+            "Служба запитає в ДПС останній чек каси. Якщо це наш останній документ — блокування \
+             буде знято. Якщо ні — каса лишиться заблокованою. Нічого не відправляється в ДПС, \
+             лише запит."
+                .to_string(),
+            Vec::new(),
+        ),
+        ActionRequest::CheckHeld { .. } => (
+            "Перевірити утриманий документ",
+            format!(
+                "Служба запитає в ДПС її останній чек. Якщо це утриманий документ ({first_held}) — \
+                 його буде записано як прийнятий ДПС. Інакше нічого не зміниться. Документ \
+                 повторно не відправляється."
+            ),
+            Vec::new(),
+        ),
+        ActionRequest::ResolveOperatorPending {
+            reservation_id,
+            resolution,
+            accepted_fiscal_number,
+            ..
+        } => {
+            let doc = held
+                .iter()
+                .find(|p| &p.reservation_hex == reservation_id)
+                .map(describe)
+                .unwrap_or_else(|| format!("утримання {reservation_id}"));
+            let what = match resolution.as_str() {
+                "accepted" => format!(
+                    "Документ {doc} буде записано як ПРИЙНЯТИЙ ДПС з фіскальним номером «{}». \
+                     Каса вийде зі стопу. Робіть це лише тоді, коли бачите цей документ у \
+                     кабінеті ДПС. Скасувати рішення не можна.",
+                    accepted_fiscal_number.as_deref().unwrap_or("")
+                ),
+                "not-accepted-offline" => format!(
+                    "Офлайн-документ {doc} буде записано як НЕ прийнятий ДПС, а всі наступні \
+                     офлайн-документи цієї офлайн-сесії — скасовано: покупцям їх треба пробити \
+                     ще раз онлайн. Ланцюжок підписів повернеться до стану перед цим документом. \
+                     Каса вийде зі стопу. Робіть це лише тоді, коли переконалися, що в кабінеті \
+                     ДПС цього документа немає. Скасувати рішення не можна."
+                ),
+                _ => format!(
+                    "Документ {doc} буде записано як НЕ прийнятий ДПС; далі він чекає ручної \
+                     звірки. Каса вийде зі стопу. Робіть це лише тоді, коли переконалися, що в \
+                     кабінеті ДПС цього документа немає. Скасувати рішення не можна."
+                ),
+            };
+            let mut fields = vec![
+                ("reservation_id", reservation_id.clone()),
+                ("resolution", resolution.clone()),
+            ];
+            if let Some(a) = accepted_fiscal_number {
+                fields.push(("accepted_fiscal_number", a.clone()));
+            }
+            ("Рішення щодо утриманого документа", what, fields)
+        }
+        ActionRequest::GoOffline { reason, .. } => (
+            "Перейти в офлайн",
+            format!(
+                "Каса перейде в офлайн: чеки підписуватимуться офлайн-кодами і дійдуть до ДПС \
+                 пізніше. Офлайн обмежено законом (36 годин поспіль, 168 годин на місяць). \
+                 Причина піде в журнал: «{reason}»."
+            ),
+            vec![("reason", reason.clone())],
+        ),
+        ActionRequest::GoOnline { reason, .. } => (
+            "Повернутися онлайн",
+            format!(
+                "Каса почне повертатися онлайн: служба дошле в ДПС усі офлайн-документи, тоді \
+                 перейде в онлайн сама. Причина піде в журнал: «{reason}»."
+            ),
+            vec![("reason", reason.clone())],
+        ),
+        ActionRequest::RequestOfflineCodes { .. } => (
+            "Запросити офлайн-коди",
+            "Служба попросить у ДПС новий запас офлайн-кодів для каси (скільки — задано в \
+             налаштуваннях каси). Запит підписується ключем каси."
+                .to_string(),
+            Vec::new(),
+        ),
+    };
+    fields.push(("confirm", "1".to_string()));
+    let hidden_fields: String = fields.iter().map(|(n, v)| hidden(n, v)).collect();
+    let body = format!(
+        "<p><a href=\"/kasa/{f}/obsluhovuvannia\">← Обслуговування каси {f}</a></p>\
+         <h1>{t}: підтвердження</h1><div class=\"card\"><p>{w}</p>\
+         <form method=\"post\" action=\"/kasa/{f}/obsluhovuvannia/{c}\">{csrf}{hidden_fields}\
+         <button type=\"submit\">Так, виконати</button></form>\
+         <p><a href=\"/kasa/{f}/obsluhovuvannia\">Скасувати</a></p></div>",
+        t = esc(title),
+        w = esc(&what),
+        c = esc(request.command()),
+        csrf = csrf_field(sess),
+    );
+    signed_in_page(
+        st,
+        sess,
+        &format!("{title} — каса {fiscal_number}"),
+        false,
+        &body,
+    )
+    .await
+}
+
+/// A successful action in plain words.
+fn outcome_text(outcome: &ActionOutcome) -> (Tone, String) {
+    use crate::services::reconciliation::held_resolution::HeldOutcome;
+    match outcome {
+        ActionOutcome::StopModeReset(o) => (
+            Tone::Ok,
+            format!(
+                "Стоп знято. Каса тепер: {}. Лічильник утримань скинуто в документах: {}.",
+                mode_word(o.mode_after),
+                o.docs_reset_count
+            ),
+        ),
+        ActionOutcome::TipRechecked(RecheckTipOutcome::Lifted {
+            expected_server_fiscal_no,
+            mode_after,
+            ..
+        }) => (
+            Tone::Ok,
+            format!(
+                "ДПС підтвердила: її останній чек — наш ({expected_server_fiscal_no}). \
+                 Блокування знято, каса тепер: {}.",
+                mode_word(mode_after)
+            ),
+        ),
+        ActionOutcome::TipRechecked(RecheckTipOutcome::Kept {
+            expected_server_fiscal_no,
+            dps_last_chk_id,
+            ..
+        }) => (
+            Tone::Warn,
+            format!(
+                "Останній чек у ДПС ({dps_last_chk_id}) — не наш останній документ \
+                 ({expected_server_fiscal_no}). Каса лишається заблокованою — потрібна перевірка."
+            ),
+        ),
+        ActionOutcome::HeldChecked(CheckHeldOutcome::NothingHeld { .. }) => (
+            Tone::Info,
+            "Утриманих документів, які можна перевірити, немає — у ДПС нічого не питали."
+                .to_string(),
+        ),
+        ActionOutcome::HeldChecked(CheckHeldOutcome::Ran { resolution, .. }) => {
+            match &resolution.outcome {
+                HeldOutcome::Accepted {
+                    server_fiscal_no,
+                    document_state,
+                } => (
+                    Tone::Ok,
+                    format!(
+                        "ДПС прийняла документ № {}: фіскальний номер {server_fiscal_no}; стан \
+                         документа — {document_state}.",
+                        resolution.evidence.lnd
+                    ),
+                ),
+                _ => (
+                    Tone::Warn,
+                    format!(
+                        "Підтвердження, що ДПС прийняла документ № {}, немає — документ лишається \
+                         утриманим, рішення за вами.",
+                        resolution.evidence.lnd
+                    ),
+                ),
+            }
+        }
+        ActionOutcome::PendingResolved(o) => {
+            let mut s = format!(
+                "Рішення записано. Каса тепер: {}.",
+                mode_word(o.mode_target)
+            );
+            if let Some(sfn) = &o.server_fiscal_no {
+                s.push_str(&format!(" Фіскальний номер документа: {sfn}."));
+            }
+            if o.cancelled_cohort_count > 0 {
+                s.push_str(&format!(
+                    " Скасовано наступних офлайн-документів: {} — покупцям їх треба пробити ще \
+                     раз онлайн.",
+                    o.cancelled_cohort_count
+                ));
+            }
+            if o.orphaned_shift_escalated {
+                s.push_str(" Зміна лишилася без свого документа — її передано на ручну звірку.");
+            }
+            if o.accepted_but_unconfirmed() {
+                s.push_str(
+                    " Підтвердити документ у ДПС зараз не вдалося — служба зробить це сама.",
+                );
+            }
+            (Tone::Ok, s)
+        }
+        ActionOutcome::WentOffline(_) => (
+            Tone::Ok,
+            "Касу переведено в офлайн, відкрито офлайн-сесію.".to_string(),
+        ),
+        ActionOutcome::WentOnline(_) => (
+            Tone::Ok,
+            "Каса повертається онлайн: служба дошле офлайн-документи і перейде в онлайн сама."
+                .to_string(),
+        ),
+        ActionOutcome::CodesRequested(o) => (
+            Tone::Ok,
+            format!(
+                "ДПС видала офлайн-кодів: {}; нових збережено: {}.",
+                o.codes_received, o.inserted
+            ),
+        ),
+    }
+}
+
+/// A refusal in plain words (the command line's own sentence is shown under it).
+fn refusal_text(e: &AdminError) -> String {
+    match e {
+        AdminError::EmptyReason => "Вкажіть причину — вона йде в журнал.".to_string(),
+        AdminError::FiscalNumberNotFound(f) | AdminError::FiscalNumberNotInConfig(f) => {
+            format!("Каси {f} у шлюзі немає або вона ще не працювала.")
+        }
+        AdminError::NotInStopMode { observed_mode, .. } => format!(
+            "Каса не в стопі (зараз: {}) — знімати нічого.",
+            mode_word(observed_mode)
+        ),
+        AdminError::PendingResolutionRequired { .. } => "Спершу ухваліть рішення щодо \
+             утриманого документа: поки його не вирішено, це не можна зробити."
+            .to_string(),
+        AdminError::NotInExpectedMode { observed_mode, .. } => format!(
+            "Зараз каса: {} — ця дія для іншого режиму.",
+            mode_word(observed_mode)
+        ),
+        AdminError::ReservationFnMismatch { reservation_fn, .. } => {
+            format!("Цей утриманий документ належить іншій касі ({reservation_fn}).")
+        }
+        AdminError::ResolutionRefused { .. } => "Рішення не прийнято: стан документа змінився \
+             або рішення йому не підходить. Нічого не змінено. Оновіть сторінку."
+            .to_string(),
+        AdminError::NotBlocked { observed_mode, .. } => {
+            format!("Каса не заблокована (зараз: {}).", mode_word(observed_mode))
+        }
+        AdminError::BlockNotFromTipMismatch { .. } => "Касу заблоковано з іншої причини, ніж \
+             розбіжність з останнім чеком у ДПС, — ця перевірка тут не допоможе."
+            .to_string(),
+        AdminError::NoSubmittedTip(_) => "У каси ще немає документа, прийнятого ДПС, — нема з \
+             чим звіряти."
+            .to_string(),
+        AdminError::NoOperatorKey(_) => "Ключ касира для цієї каси не завантажено — служба не \
+             може звернутися до ДПС від її імені."
+            .to_string(),
+        AdminError::TipRecheckUnavailable { .. } => {
+            "ДПС зараз недоступна. Нічого не змінено — спробуйте пізніше.".to_string()
+        }
+        AdminError::OfflineSurfaceNotReady => "Офлайн у цій збірці вимкнено.".to_string(),
+        AdminError::ReplenishRefusedDrainFirst(_) => "Спершу мають дійти до ДПС усі \
+             офлайн-документи — тоді можна просити нові коди."
+            .to_string(),
+        AdminError::ReplenishFailed(_) => {
+            "Отримати коди не вдалося — спробуйте пізніше.".to_string()
+        }
+        other => format!("Не виконано: {other}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::admin::{ResetOutcome, ResolveOutcome};
+    use crate::services::reconciliation::held_evidence_probe::{HeldEvidence, HeldVerdict};
+    use crate::services::reconciliation::held_resolution::{HeldOutcome, HeldResolution};
+
+    const GENERIC_HOLD: &str = "результат відправки потребує рішення людини";
+
+    /// Each way a document comes to be held reads as its own sentence; anything else as the
+    /// generic one.
+    #[test]
+    fn every_hold_class_reads_as_its_own_sentence() {
+        let cases = [
+            (
+                Some("TransientRetry"),
+                "відповідь ДПС загубилася — невідомо, чи ДПС прийняла документ",
+            ),
+            (Some("TerminalReject"), "ДПС відмовила в прийнятті"),
+            (
+                Some("MacRecovery"),
+                "ДПС повідомила про розрив ланцюжка підписів",
+            ),
+            (
+                Some("FnConfigError"),
+                "ДПС повідомила про помилку реєстрації каси",
+            ),
+            (
+                Some("OperatorEscalation"),
+                "ДПС повернула відповідь, яку вирішує людина",
+            ),
+            (Some("SomethingNew"), GENERIC_HOLD),
+            (None, GENERIC_HOLD),
+        ];
+        for (class, words) in cases {
+            assert_eq!(hold_word(class), words, "{class:?}");
+        }
+    }
+
+    /// A known mode or document type reads in the operator's words; an unknown one as itself
+    /// (never blank).
+    #[test]
+    fn modes_and_document_types_read_in_plain_words() {
+        assert_eq!(mode_word("BLOCKED"), "заблоковано");
+        assert_eq!(mode_word("STOP_MODE"), "стоп — потрібна людина");
+        assert_eq!(mode_word("SOMETHING_NEW"), "SOMETHING_NEW");
+        assert_eq!(doc_word("Z_REPORT"), "Z-звіт");
+        assert_eq!(doc_word("SELL"), "продаж");
+        assert_eq!(doc_word("SOMETHING_NEW"), "SOMETHING_NEW");
+    }
+
+    fn ruling(resolution: &str, reservation_id: &str, accepted: Option<&str>) -> ActionRequest {
+        ActionRequest::ResolveOperatorPending {
+            fiscal_number: "4000000001".into(),
+            reservation_id: reservation_id.into(),
+            resolution: resolution.into(),
+            accepted_fiscal_number: accepted.map(str::to_string),
+            mac_seed: None,
+        }
+    }
+
+    /// A form the parser refuses: the missing fiscal number of an "accepted" ruling is asked
+    /// for in plain words; every other fault — of an "accepted" ruling too — is shown as it is.
+    #[test]
+    fn a_refused_form_says_what_is_wrong() {
+        const RES: &str = "01010101010101010101010101010101";
+        let missing_number = ruling("accepted", RES, None);
+        let msg = missing_number.parse().unwrap_err();
+        assert_eq!(
+            usage_text(&missing_number, &msg),
+            "Вкажіть фіскальний номер, під яким ДПС прийняла документ."
+        );
+        let blank_number = ruling("accepted", RES, Some("  "));
+        let msg = blank_number.parse().unwrap_err();
+        assert_eq!(
+            usage_text(&blank_number, &msg),
+            "Вкажіть фіскальний номер, під яким ДПС прийняла документ."
+        );
+        // "accepted", but the fault is the reservation id.
+        let bad_id = ruling("accepted", "zz", Some("123456"));
+        let msg = bad_id.parse().unwrap_err();
+        assert!(!msg.contains("accepted-fiscal-number"), "{msg}");
+        assert_eq!(
+            usage_text(&bad_id, &msg),
+            format!("Дані форми неправильні: {msg}")
+        );
+        // Another resolution.
+        let unknown = ruling("maybe", RES, None);
+        let msg = unknown.parse().unwrap_err();
+        assert_eq!(
+            usage_text(&unknown, &msg),
+            format!("Дані форми неправильні: {msg}")
+        );
+        // A message that names the field, from a ruling that is not "accepted".
+        let other = ruling("not-accepted", RES, None);
+        assert_eq!(
+            usage_text(
+                &other,
+                "--accepted-fiscal-number is not for this resolution"
+            ),
+            "Дані форми неправильні: --accepted-fiscal-number is not for this resolution"
+        );
+    }
+
+    fn held_checked(outcome: HeldOutcome) -> ActionOutcome {
+        ActionOutcome::HeldChecked(CheckHeldOutcome::Ran {
+            fiscal_number: "4000000001".into(),
+            resolution: HeldResolution {
+                evidence: HeldEvidence {
+                    reservation_id_hex: "01".repeat(16),
+                    lnd: 17,
+                    verdict: HeldVerdict::PeerHasNoChecks,
+                },
+                outcome,
+            },
+        })
+    }
+
+    /// `check-held`: an accepted document is reported as accepted, with its fiscal number and
+    /// state; any other answer leaves the decision to the operator.
+    #[test]
+    fn a_held_check_reports_acceptance_only_when_accepted() {
+        let (tone, text) = outcome_text(&held_checked(HeldOutcome::Accepted {
+            server_fiscal_no: "123456".into(),
+            document_state: "ACK".into(),
+        }));
+        assert_eq!(tone, Tone::Ok);
+        assert_eq!(
+            text,
+            "ДПС прийняла документ № 17: фіскальний номер 123456; стан документа — ACK."
+        );
+        let (tone, text) = outcome_text(&held_checked(HeldOutcome::NotEligible { why: "x" }));
+        assert_eq!(tone, Tone::Warn);
+        assert!(
+            text.starts_with("Підтвердження, що ДПС прийняла документ № 17, немає"),
+            "{text}"
+        );
+    }
+
+    fn resolved(cancelled_cohort_count: usize) -> ActionOutcome {
+        ActionOutcome::PendingResolved(ResolveOutcome {
+            fiscal_number: "4000000001".into(),
+            reservation_id_hex: "01".repeat(16),
+            applied: true,
+            mode_target: "ONLINE",
+            seed_advanced: false,
+            server_fiscal_no: None,
+            cancelled_cohort_count,
+            orphaned_shift_escalated: false,
+            document_state_after: None,
+        })
+    }
+
+    /// A ruling's report names the cancelled offline documents only when there are some.
+    #[test]
+    fn a_ruling_names_cancelled_documents_only_when_there_are_some() {
+        let (_, none) = outcome_text(&resolved(0));
+        assert_eq!(none, "Рішення записано. Каса тепер: онлайн.");
+        let (_, one) = outcome_text(&resolved(1));
+        assert!(
+            one.contains(
+                "Скасовано наступних офлайн-документів: 1 — покупцям їх треба пробити ще раз онлайн."
+            ),
+            "{one}"
+        );
+        let (_, three) = outcome_text(&resolved(3));
+        assert!(
+            three.contains("Скасовано наступних офлайн-документів: 3"),
+            "{three}"
+        );
+    }
+
+    /// The mode a register is left in reads in plain words in the report.
+    #[test]
+    fn a_reset_reports_the_mode_in_plain_words() {
+        let (tone, text) = outcome_text(&ActionOutcome::StopModeReset(ResetOutcome {
+            fiscal_number: "4000000001".into(),
+            docs_reset_count: 2,
+            mode_after: "GOING_ONLINE",
+        }));
+        assert_eq!(tone, Tone::Ok);
+        assert_eq!(
+            text,
+            "Стоп знято. Каса тепер: повертається онлайн. Лічильник утримань скинуто в \
+             документах: 2."
+        );
+    }
+}

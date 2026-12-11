@@ -19,6 +19,13 @@
 //! - every value on a page goes through [`html::esc`]; no key password, key file or key
 //!   path is ever read for a page.
 //!
+//! **Operator actions (slice D)** — the ledger-changing actions of `prro admin`
+//! (`reset-stop-mode`, `recheck-tip`, `check-held`, `resolve-operator-pending`, `go-offline`,
+//! `go-online`, `request-offline-codes`) on the register's "Обслуговування" page
+//! ([`maintenance`]): run by the service's own [`crate::operator_actions::ActionRunner`] — the
+//! one its control channel runs the command line's requests with — under the register's write
+//! lease, actor [`AUDIT_ACTOR`]; every button first shows what will happen and changes nothing.
+//!
 //! The register state comes from THE status projection the JSON status route serves
 //! ([`build_status`]); nothing here writes the ledger, takes a lease or calls DPS.
 //!
@@ -39,6 +46,7 @@ mod gateway;
 pub mod glossary;
 pub mod html;
 mod ledger;
+mod maintenance;
 mod pages;
 mod paging;
 pub mod pin;
@@ -195,9 +203,21 @@ struct Inner {
     /// One settings change of this page at a time (the settings lock is a file lock: a
     /// second change of the same process would otherwise be refused by it).
     settings_gate: tokio::sync::Mutex<()>,
+    /// The operator actions that change the ledger, run by the service
+    /// (`operator_actions`); `None` — the "Обслуговування" page shows the state only.
+    actions: Option<Arc<crate::operator_actions::ActionRunner>>,
 }
 
 impl AdminUiState {
+    /// Let the page run the operator actions that change the ledger, through the service's
+    /// own runner (the one its control channel uses). Call on a freshly built state.
+    pub fn with_actions(mut self, runner: Arc<crate::operator_actions::ActionRunner>) -> Self {
+        if let Some(inner) = Arc::get_mut(&mut self.inner) {
+            inner.actions = Some(runner);
+        }
+        self
+    }
+
     /// Let the page change settings ([`AdminSettings`]). Call on a freshly built state
     /// (before it is cloned).
     pub fn with_settings(mut self, settings: AdminSettings) -> Self {
@@ -256,6 +276,7 @@ impl AdminUiState {
                 backup: None,
                 settings: None,
                 settings_gate: tokio::sync::Mutex::new(()),
+                actions: None,
             }),
         }
     }
@@ -301,6 +322,11 @@ pub fn router(state: AdminUiState) -> Router {
             post(settings::pay_remove),
         )
         .route("/kasa/:fn/nalashtuvannia/prapory", post(settings::flag_set))
+        .route("/kasa/:fn/obsluhovuvannia", get(maintenance::page))
+        .route(
+            "/kasa/:fn/obsluhovuvannia/:command",
+            post(maintenance::post),
+        )
         .route("/kasa/:fn", get(pages::register))
         .route("/kasa/:fn/zminy", get(ledger::shifts))
         .route("/kasa/:fn/zmina/:shift", get(ledger::shift))

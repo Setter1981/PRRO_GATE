@@ -1,0 +1,979 @@
+//! Operator actions that change the LEDGER — one implementation, three entries.
+//!
+//! The actions: `reset-stop-mode`, `recheck-tip`, `check-held`, `resolve-operator-pending`,
+//! `go-offline`, `go-online`, `request-offline-codes`. Each is run by [`ActionRunner::execute`]
+//! and by nothing else:
+//!
+//! - **the admin page** (its "Обслуговування" page) — inside the running service, through
+//!   [`ActionRunner::run_in_service`], actor [`crate::admin_ui::AUDIT_ACTOR`];
+//! - **the command line while the service runs** — `prro admin <command>` sends the request
+//!   to the service's control channel ([`crate::runtime::control`]), which runs it the same
+//!   way, actor `None` (the command line's, as it always was);
+//! - **the command line while the service is stopped** — [`run_command`] boots the app
+//!   itself (the singleton lock: nobody else is on the database) and calls the same
+//!   [`ActionRunner::execute`].
+//!
+//! Same checks, same refusals, same audit rows in all three; the outcome is printed by ONE
+//! function ([`report`]) — what the command line prints is what the channel answers.
+//!
+//! **One writer per register (invariant #2).** Inside the service every action runs under the
+//! register's write lease ([`crate::App::acquire_fn_gate`]) — the lease every sale, the
+//! held-send resolver, the online convergence, the auto-Z and the offline-code request take —
+//! so it never interleaves with a write of the same register. The lease is a
+//! `tokio::sync::Mutex`, not a database transaction: the actions' wire calls (`lastChk`, the
+//! offline-code request) run under it but outside every write transaction (invariant #1), as
+//! they always did. `check-held` and `request-offline-codes` take the lease inside their own
+//! cores (`App::resolve_held_for_fn`, `OfflineCodeReplenishService`). The lease is taken only
+//! for a register the database knows (the lease map is never pruned — a name from a request
+//! must not grow it); an unknown register is refused by the action's own first check, before
+//! anything is written.
+//!
+//! **A caller that goes away does not cut an action short.** [`ActionRunner::run_in_service`]
+//! runs the action in its own task: a browser closing its tab or the command line being
+//! interrupted leaves the action to finish (or to refuse) exactly as it would have.
+
+use std::path::Path;
+use std::sync::Arc;
+
+use serde::{Deserialize, Serialize};
+use sqlx::SqlitePool;
+
+use crate::admin::{
+    self, AdminError, CheckHeldOutcome, GoOfflineOutcome, GoOnlineOutcome, RecheckTipOutcome,
+    ReplenishOutcome, ResetOutcome, ResolveOutcome,
+};
+use crate::db::repositories::delivery_reservation::{OperatorResolution, ReservationId};
+use crate::runtime::bindings::{BindingsRegistry, RegistryHandle};
+use crate::transports::dps::dto::CheckSignBlob;
+use crate::App;
+
+/// The audit event recorded for every action run inside the service (from the admin page or
+/// through the control channel): who asked, through which entry, and how it ended.
+pub const OPERATOR_ACTION_EVENT: &str = "OPERATOR_ACTION";
+
+/// The address `request-offline-codes` uses with the service stopped when `--host` is not
+/// given (unchanged from before; with the service running, the service asks with the
+/// register's own key and address).
+pub const LEGACY_CODES_HOST: &str = "https://cabinet.tax.gov.ua:9443";
+
+// ───────────────────────────── the request ─────────────────────────────
+
+/// A ledger action as the command line (and the admin page) puts it: the command's own
+/// arguments, not yet checked. It is also the control channel's request body (JSON, the
+/// `command` field names the action as the command line does).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "command", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum ActionRequest {
+    ResetStopMode {
+        fiscal_number: String,
+        reason: String,
+    },
+    RecheckTip {
+        fiscal_number: String,
+    },
+    CheckHeld {
+        fiscal_number: String,
+    },
+    ResolveOperatorPending {
+        fiscal_number: String,
+        reservation_id: String,
+        resolution: String,
+        #[serde(default)]
+        accepted_fiscal_number: Option<String>,
+        #[serde(default)]
+        mac_seed: Option<String>,
+    },
+    GoOffline {
+        fiscal_number: String,
+        reason: String,
+    },
+    GoOnline {
+        fiscal_number: String,
+        reason: String,
+    },
+    RequestOfflineCodes {
+        fiscal_number: String,
+        #[serde(default)]
+        size: Option<u32>,
+        di: u32,
+    },
+}
+
+impl ActionRequest {
+    /// The command's name, as typed after `prro admin`.
+    pub fn command(&self) -> &'static str {
+        match self {
+            Self::ResetStopMode { .. } => "reset-stop-mode",
+            Self::RecheckTip { .. } => "recheck-tip",
+            Self::CheckHeld { .. } => "check-held",
+            Self::ResolveOperatorPending { .. } => "resolve-operator-pending",
+            Self::GoOffline { .. } => "go-offline",
+            Self::GoOnline { .. } => "go-online",
+            Self::RequestOfflineCodes { .. } => "request-offline-codes",
+        }
+    }
+
+    pub fn fiscal_number(&self) -> &str {
+        match self {
+            Self::ResetStopMode { fiscal_number, .. }
+            | Self::RecheckTip { fiscal_number }
+            | Self::CheckHeld { fiscal_number }
+            | Self::ResolveOperatorPending { fiscal_number, .. }
+            | Self::GoOffline { fiscal_number, .. }
+            | Self::GoOnline { fiscal_number, .. }
+            | Self::RequestOfflineCodes { fiscal_number, .. } => fiscal_number,
+        }
+    }
+
+    /// Check the arguments: the typed action, or the usage error the command line prints
+    /// (exit 64). Nothing is read or written.
+    pub fn parse(&self) -> Result<OperatorAction, String> {
+        Ok(match self.clone() {
+            Self::ResetStopMode {
+                fiscal_number,
+                reason,
+            } => OperatorAction::ResetStopMode {
+                fiscal_number,
+                reason,
+            },
+            Self::RecheckTip { fiscal_number } => OperatorAction::RecheckTip { fiscal_number },
+            Self::CheckHeld { fiscal_number } => OperatorAction::CheckHeld { fiscal_number },
+            Self::ResolveOperatorPending {
+                fiscal_number,
+                reservation_id,
+                resolution,
+                accepted_fiscal_number,
+                mac_seed,
+            } => OperatorAction::ResolveOperatorPending {
+                fiscal_number,
+                reservation_id: parse_hex_fixed::<16>(&reservation_id, "--reservation-id")?,
+                resolution: build_operator_resolution(
+                    &resolution,
+                    accepted_fiscal_number.as_deref(),
+                    mac_seed.as_deref(),
+                )?,
+            },
+            Self::GoOffline {
+                fiscal_number,
+                reason,
+            } => OperatorAction::GoOffline {
+                fiscal_number,
+                reason,
+            },
+            Self::GoOnline {
+                fiscal_number,
+                reason,
+            } => OperatorAction::GoOnline {
+                fiscal_number,
+                reason,
+            },
+            Self::RequestOfflineCodes {
+                fiscal_number,
+                size,
+                di,
+            } => OperatorAction::RequestOfflineCodes {
+                fiscal_number,
+                size,
+                di,
+            },
+        })
+    }
+}
+
+/// Parse an exact-length hex string into `[u8; N]` (N bytes ⇒ 2·N hex characters).
+pub fn parse_hex_fixed<const N: usize>(s: &str, what: &str) -> Result<[u8; N], String> {
+    let s = s.trim();
+    if !s.is_ascii() {
+        return Err(format!("{what} contains a non-hex character"));
+    }
+    if s.len() != N * 2 {
+        return Err(format!(
+            "{what} must be {} hex characters ({N} bytes), got {}",
+            N * 2,
+            s.len()
+        ));
+    }
+    let mut out = [0u8; N];
+    for (i, byte) in out.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16)
+            .map_err(|_| format!("{what} contains a non-hex character"))?;
+    }
+    Ok(out)
+}
+
+/// The typed `OperatorResolution` from the `--resolution` kind + its optional payload.
+pub fn build_operator_resolution(
+    kind: &str,
+    accepted_fiscal_number: Option<&str>,
+    mac_seed: Option<&str>,
+) -> Result<OperatorResolution, String> {
+    match kind.trim().to_ascii_lowercase().as_str() {
+        "accepted" => {
+            let f = accepted_fiscal_number
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or("--resolution accepted requires a non-empty --accepted-fiscal-number")?;
+            Ok(OperatorResolution::Accepted {
+                fiscal_number: f.to_string(),
+            })
+        }
+        "not-accepted" => Ok(OperatorResolution::NotAccepted),
+        "not-accepted-offline" => Ok(OperatorResolution::NotAcceptedOffline),
+        "mac-reseed" => {
+            let hex = mac_seed
+                .ok_or("--resolution mac-reseed requires --mac-seed (64 hex characters)")?;
+            let seed = parse_hex_fixed::<32>(hex, "--mac-seed")?;
+            Ok(OperatorResolution::MacReseed { seed })
+        }
+        other => Err(format!(
+            "unknown --resolution {other:?} (expected: accepted | not-accepted | \
+             not-accepted-offline | mac-reseed)"
+        )),
+    }
+}
+
+/// A checked ledger action.
+#[derive(Debug, Clone)]
+pub enum OperatorAction {
+    ResetStopMode {
+        fiscal_number: String,
+        reason: String,
+    },
+    RecheckTip {
+        fiscal_number: String,
+    },
+    CheckHeld {
+        fiscal_number: String,
+    },
+    ResolveOperatorPending {
+        fiscal_number: String,
+        reservation_id: ReservationId,
+        resolution: OperatorResolution,
+    },
+    GoOffline {
+        fiscal_number: String,
+        reason: String,
+    },
+    GoOnline {
+        fiscal_number: String,
+        reason: String,
+    },
+    RequestOfflineCodes {
+        fiscal_number: String,
+        size: Option<u32>,
+        di: u32,
+    },
+}
+
+impl OperatorAction {
+    pub fn command(&self) -> &'static str {
+        match self {
+            Self::ResetStopMode { .. } => "reset-stop-mode",
+            Self::RecheckTip { .. } => "recheck-tip",
+            Self::CheckHeld { .. } => "check-held",
+            Self::ResolveOperatorPending { .. } => "resolve-operator-pending",
+            Self::GoOffline { .. } => "go-offline",
+            Self::GoOnline { .. } => "go-online",
+            Self::RequestOfflineCodes { .. } => "request-offline-codes",
+        }
+    }
+
+    pub fn fiscal_number(&self) -> &str {
+        match self {
+            Self::ResetStopMode { fiscal_number, .. }
+            | Self::RecheckTip { fiscal_number }
+            | Self::CheckHeld { fiscal_number }
+            | Self::ResolveOperatorPending { fiscal_number, .. }
+            | Self::GoOffline { fiscal_number, .. }
+            | Self::GoOnline { fiscal_number, .. }
+            | Self::RequestOfflineCodes { fiscal_number, .. } => fiscal_number,
+        }
+    }
+}
+
+// ───────────────────────────── the outcome ─────────────────────────────
+
+/// What a successful action did.
+#[derive(Debug)]
+pub enum ActionOutcome {
+    StopModeReset(ResetOutcome),
+    TipRechecked(RecheckTipOutcome),
+    HeldChecked(CheckHeldOutcome),
+    PendingResolved(ResolveOutcome),
+    WentOffline(GoOfflineOutcome),
+    WentOnline(GoOnlineOutcome),
+    CodesRequested(ReplenishOutcome),
+}
+
+/// What the command line prints for an action, and its exit code — the control channel's
+/// answer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActionReport {
+    pub exit_code: i32,
+    pub stdout: Vec<String>,
+    pub stderr: Vec<String>,
+}
+
+impl ActionReport {
+    /// A usage error: exit 64, nothing done.
+    pub fn usage(command: &str, message: &str) -> Self {
+        Self {
+            exit_code: 64,
+            stdout: Vec::new(),
+            stderr: vec![format!("prro admin {command}: {message}")],
+        }
+    }
+
+    /// Print it (stdout, then stderr), as the command line always has.
+    pub fn print(&self) {
+        for line in &self.stdout {
+            println!("{line}");
+        }
+        for line in &self.stderr {
+            eprintln!("{line}");
+        }
+    }
+}
+
+/// What `prro admin <command>` prints for `result` — byte for byte what each command printed
+/// before the actions moved here.
+pub fn report(command: &str, result: &Result<ActionOutcome, AdminError>) -> ActionReport {
+    use crate::services::reconciliation::held_resolution::HeldOutcome;
+    let ok = |lines: Vec<String>| ActionReport {
+        exit_code: 0,
+        stdout: lines,
+        stderr: Vec::new(),
+    };
+    let outcome = match result {
+        Ok(o) => o,
+        Err(err) => {
+            return ActionReport {
+                exit_code: err.exit_code(),
+                stdout: Vec::new(),
+                stderr: vec![format!("prro admin {command}: {err}")],
+            }
+        }
+    };
+    match outcome {
+        ActionOutcome::StopModeReset(o) => ok(vec![format!(
+            "ADMIN_STOP_MODE_RESET OK fiscal_number={} mode_after={} docs_reset_count={}",
+            o.fiscal_number, o.mode_after, o.docs_reset_count
+        )]),
+        ActionOutcome::TipRechecked(RecheckTipOutcome::Lifted {
+            fiscal_number,
+            expected_server_fiscal_no,
+            dps_last_chk_id,
+            matched_by,
+            mode_after,
+        }) => ok(vec![format!(
+            "ADMIN_RECHECK_TIP OK fiscal_number={fiscal_number} \
+             expected_server_fiscal_no={expected_server_fiscal_no} \
+             dps_last_chk_id={dps_last_chk_id} matched_by={matched_by} \
+             mode_after={mode_after}"
+        )]),
+        ActionOutcome::TipRechecked(RecheckTipOutcome::Kept {
+            fiscal_number,
+            expected_server_fiscal_no,
+            dps_last_chk_id,
+        }) => ActionReport {
+            // EX_DATAERR: the tax service's tip does not match the ledger.
+            exit_code: 65,
+            stdout: vec![format!(
+                "ADMIN_RECHECK_TIP KEPT fiscal_number={fiscal_number} \
+                 expected_server_fiscal_no={expected_server_fiscal_no} \
+                 dps_last_chk_id={dps_last_chk_id} — the tax service's latest check is \
+                 not our tip; the register stays BLOCKED"
+            )],
+            stderr: Vec::new(),
+        },
+        ActionOutcome::HeldChecked(CheckHeldOutcome::NothingHeld { fiscal_number }) => {
+            ok(vec![format!(
+                "ADMIN_CHECK_HELD NOTHING_HELD fiscal_number={fiscal_number}"
+            )])
+        }
+        ActionOutcome::HeldChecked(CheckHeldOutcome::Ran {
+            fiscal_number,
+            resolution,
+        }) => match &resolution.outcome {
+            HeldOutcome::Accepted {
+                server_fiscal_no,
+                document_state,
+            } => ok(vec![format!(
+                "ADMIN_CHECK_HELD ACCEPTED fiscal_number={fiscal_number} \
+                 lnd={} server_fiscal_no={server_fiscal_no} \
+                 document_state={document_state}",
+                resolution.evidence.lnd
+            )]),
+            other => ActionReport {
+                exit_code: 65,
+                stdout: vec![format!(
+                    "ADMIN_CHECK_HELD KEPT fiscal_number={fiscal_number} lnd={} \
+                     probe={:?} outcome={other:?} — the hold stays for the operator",
+                    resolution.evidence.lnd, resolution.evidence.verdict
+                )],
+                stderr: Vec::new(),
+            },
+        },
+        ActionOutcome::PendingResolved(o) => {
+            let mut r = ok(vec![format!(
+                "ADMIN_RESOLVE_OPERATOR_PENDING OK fiscal_number={} reservation_id={} \
+                 applied={} mode_target={} seed_advanced={} server_fiscal_no={} \
+                 cancelled_cohort={} orphaned_shift_escalated={} \
+                 document_state_after={}",
+                o.fiscal_number,
+                o.reservation_id_hex,
+                o.applied,
+                o.mode_target,
+                o.seed_advanced,
+                o.server_fiscal_no.as_deref().unwrap_or("-"),
+                o.cancelled_cohort_count,
+                o.orphaned_shift_escalated,
+                o.document_state_after.as_deref().unwrap_or("-"),
+            )]);
+            if o.accepted_but_unconfirmed() {
+                r.stderr.push(
+                    "prro admin resolve-operator-pending: the accepted document could \
+                     not be confirmed with the tax service now; the service confirms \
+                     it once it runs"
+                        .to_string(),
+                );
+            }
+            r
+        }
+        ActionOutcome::WentOffline(o) => ok(vec![format!(
+            "ADMIN_GO_OFFLINE OK fiscal_number={} offline_session_id={}",
+            o.fiscal_number, o.offline_session_id
+        )]),
+        ActionOutcome::WentOnline(o) => ok(vec![format!(
+            "ADMIN_GO_ONLINE OK fiscal_number={}",
+            o.fiscal_number
+        )]),
+        ActionOutcome::CodesRequested(o) => ok(vec![
+            // Echo request_xml for audit (no secrets; FN/TN are public).
+            format!("ADMIN_REQUEST_OFFLINE_CODES request_xml={}", o.request_xml),
+            format!(
+                "ADMIN_REQUEST_OFFLINE_CODES OK \
+                 fiscal_number={} tax_number={} \
+                 codes_received={} inserted={} deduped={} \
+                 new_seed_hex={}",
+                o.fiscal_number,
+                o.tax_number,
+                o.codes_received,
+                o.inserted,
+                o.deduped,
+                o.new_seed_hex,
+            ),
+        ]),
+    }
+}
+
+// ───────────────────────────── the runner ─────────────────────────────
+
+/// Where an action finds the register's key and tax-service channel.
+enum Registers {
+    /// The service's registry in force.
+    Live(RegistryHandle),
+    /// The command line with the service stopped: loaded when an action first needs it,
+    /// exactly as the service loads it (`admin::load_register`).
+    OnDemand,
+}
+
+/// Runs the ledger actions — THE implementation (module docs).
+pub struct ActionRunner {
+    app: App,
+    registers: Registers,
+}
+
+/// Which entry asked, inside the service.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Entry {
+    /// The admin page.
+    AdminPage,
+    /// `prro admin <command>` through the control channel.
+    ControlChannel,
+}
+
+impl Entry {
+    /// The actor the action's own audit rows carry.
+    pub fn actor(self) -> Option<&'static str> {
+        match self {
+            Entry::AdminPage => Some(crate::admin_ui::AUDIT_ACTOR),
+            Entry::ControlChannel => None,
+        }
+    }
+
+    fn via(self) -> &'static str {
+        match self {
+            Entry::AdminPage => "admin_ui",
+            Entry::ControlChannel => "control_channel",
+        }
+    }
+}
+
+impl ActionRunner {
+    /// The running service's runner: its app and its registry in force.
+    pub fn in_service(app: App, registry: RegistryHandle) -> Self {
+        Self {
+            app,
+            registers: Registers::Live(registry),
+        }
+    }
+
+    /// The command line's runner with the service stopped (`app` booted by the command, which
+    /// holds the singleton lock).
+    pub fn command_line(app: App) -> Self {
+        Self {
+            app,
+            registers: Registers::OnDemand,
+        }
+    }
+
+    pub fn app(&self) -> &App {
+        &self.app
+    }
+
+    /// The register's bindings and a fresh `fn_sign`, as the service has them.
+    async fn register(
+        &self,
+        fiscal_number: &str,
+    ) -> Result<(Arc<BindingsRegistry>, CheckSignBlob), AdminError> {
+        match &self.registers {
+            Registers::OnDemand => admin::load_register(&self.app, fiscal_number).await,
+            Registers::Live(handle) => {
+                // The same first refusal the command line gives an unknown register.
+                let known = crate::db::repositories::fiscal_number_config::get(
+                    self.app.db(),
+                    fiscal_number,
+                )
+                .await
+                .map_err(|e| AdminError::Infrastructure(format!("list registers: {e}")))?;
+                if known.is_none() {
+                    return Err(AdminError::FiscalNumberNotInConfig(
+                        fiscal_number.to_string(),
+                    ));
+                }
+                let registry = handle.current();
+                let binding = registry
+                    .get(fiscal_number)
+                    .ok_or_else(|| AdminError::NoOperatorKey(fiscal_number.to_string()))?;
+                let fn_sign = crate::runtime::key_loader::build_fn_sign(
+                    &binding.sign_ctx.session,
+                    fiscal_number,
+                )
+                .map_err(|e| AdminError::Infrastructure(format!("fn_sign build failed: {e:?}")))?;
+                Ok((registry, fn_sign))
+            }
+        }
+    }
+
+    /// The register's write lease — for a register the database knows (module docs).
+    async fn lease(
+        &self,
+        fiscal_number: &str,
+    ) -> Result<Option<tokio::sync::OwnedMutexGuard<()>>, AdminError> {
+        if register_known(self.app.db(), fiscal_number).await? {
+            Ok(Some(self.app.acquire_fn_gate(fiscal_number).await))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Run `action`, its own audit rows carrying `actor`. THE implementation of every ledger
+    /// action (module docs).
+    pub async fn execute(
+        &self,
+        action: &OperatorAction,
+        actor: Option<&str>,
+    ) -> Result<ActionOutcome, AdminError> {
+        let pool = self.app.db();
+        match action {
+            OperatorAction::ResetStopMode {
+                fiscal_number,
+                reason,
+            } => {
+                let _lease = self.lease(fiscal_number).await?;
+                admin::reset_stop_mode_by(pool, fiscal_number, reason, actor)
+                    .await
+                    .map(ActionOutcome::StopModeReset)
+            }
+            OperatorAction::GoOffline {
+                fiscal_number,
+                reason,
+            } => {
+                let _lease = self.lease(fiscal_number).await?;
+                admin::go_offline_by(pool, fiscal_number, reason, actor)
+                    .await
+                    .map(ActionOutcome::WentOffline)
+            }
+            OperatorAction::GoOnline {
+                fiscal_number,
+                reason,
+            } => {
+                let _lease = self.lease(fiscal_number).await?;
+                admin::go_online_by(pool, fiscal_number, reason, actor)
+                    .await
+                    .map(ActionOutcome::WentOnline)
+            }
+            OperatorAction::RecheckTip { fiscal_number } => {
+                let (registry, fn_sign) = self.register(fiscal_number).await?;
+                let binding = registry
+                    .get(fiscal_number)
+                    .ok_or_else(|| AdminError::NoOperatorKey(fiscal_number.to_string()))?;
+                let _lease = self.lease(fiscal_number).await?;
+                admin::recheck_tip_by(pool, fiscal_number, binding.dps.as_ref(), &fn_sign, actor)
+                    .await
+                    .map(ActionOutcome::TipRechecked)
+            }
+            OperatorAction::CheckHeld { fiscal_number } => {
+                let (registry, fn_sign) = self.register(fiscal_number).await?;
+                let binding = registry
+                    .get(fiscal_number)
+                    .ok_or_else(|| AdminError::NoOperatorKey(fiscal_number.to_string()))?;
+                let view = crate::services::reconciliation::RuntimeView {
+                    dps: binding.dps.as_ref(),
+                    signing_ctx: &binding.sign_ctx,
+                    fn_sign: &fn_sign,
+                };
+                // Takes the register's lease itself, as the service's held-probe loop does.
+                let held = self
+                    .app
+                    .resolve_held_for_fn(fiscal_number, &view)
+                    .await
+                    .map_err(|e| AdminError::Infrastructure(format!("check-held: {e}")))?;
+                Ok(ActionOutcome::HeldChecked(match held {
+                    None => CheckHeldOutcome::NothingHeld {
+                        fiscal_number: fiscal_number.clone(),
+                    },
+                    Some(resolution) => CheckHeldOutcome::Ran {
+                        fiscal_number: fiscal_number.clone(),
+                        resolution,
+                    },
+                }))
+            }
+            OperatorAction::ResolveOperatorPending {
+                fiscal_number,
+                reservation_id,
+                resolution,
+            } => {
+                let _lease = self.lease(fiscal_number).await?;
+                let accepted = matches!(resolution, OperatorResolution::Accepted { .. });
+                let mut outcome = admin::resolve_operator_pending_by(
+                    pool,
+                    fiscal_number,
+                    *reservation_id,
+                    resolution.clone(),
+                    actor,
+                )
+                .await?;
+                // bd `PRRO_GATE-6bj` step 2 — after an `Accepted` ruling, the SAME convergence the
+                // automatic resolver runs, still under the lease, with the register's own key and
+                // address. The ruling is committed either way: if the register cannot be reached
+                // now the document stays `SENT`, `document_state_after` stays `None`, and the
+                // service's convergence tick picks it up.
+                if accepted {
+                    self.converge_accepted(fiscal_number, *reservation_id, &mut outcome)
+                        .await;
+                }
+                Ok(ActionOutcome::PendingResolved(outcome))
+            }
+            OperatorAction::RequestOfflineCodes {
+                fiscal_number,
+                size,
+                di,
+            } => {
+                use crate::services::offline_sync::offline_code_replenish::{
+                    OfflineCodeReplenishService, RequestedBy,
+                };
+                let (tax_number, max_offline_codes) =
+                    admin::lookup_fn_config_for_replenish(pool, fiscal_number).await?;
+                let size = admin::resolve_replenish_size(max_offline_codes, *size);
+                let (registry, _fn_sign) = self.register(fiscal_number).await?;
+                let binding = registry
+                    .get(fiscal_number)
+                    .ok_or_else(|| AdminError::NoOperatorKey(fiscal_number.to_string()))?;
+                // Takes the register's lease itself (invariant #2), as the automatic request does.
+                let summary = OfflineCodeReplenishService::replenish_signed_by(
+                    &self.app,
+                    binding.dps.as_ref(),
+                    &binding.sign_ctx,
+                    fiscal_number,
+                    &tax_number,
+                    *di,
+                    size,
+                    RequestedBy::Operator,
+                )
+                .await
+                .map_err(admin::replenish_error)?;
+                Ok(ActionOutcome::CodesRequested(admin::replenish_outcome(
+                    fiscal_number,
+                    tax_number,
+                    summary,
+                )))
+            }
+        }
+    }
+
+    async fn converge_accepted(
+        &self,
+        fiscal_number: &str,
+        reservation_id: ReservationId,
+        outcome: &mut ResolveOutcome,
+    ) {
+        let (registry, fn_sign) = match self.register(fiscal_number).await {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::warn!(
+                    fiscal_number,
+                    error = %e,
+                    "resolve-operator-pending: register not reachable for convergence after Accepted"
+                );
+                return;
+            }
+        };
+        let Some(binding) = registry.get(fiscal_number) else {
+            return;
+        };
+        let view = crate::services::reconciliation::RuntimeView {
+            dps: binding.dps.as_ref(),
+            signing_ctx: &binding.sign_ctx,
+            fn_sign: &fn_sign,
+        };
+        match crate::services::reconciliation::held_resolution::converge_after_accept_for_reservation(
+            self.app.db(),
+            &view,
+            fiscal_number,
+            reservation_id,
+        )
+        .await
+        {
+            Ok(state) => outcome.document_state_after = Some(state),
+            Err(e) => tracing::warn!(
+                fiscal_number,
+                error = %e,
+                "resolve-operator-pending: convergence after Accepted failed"
+            ),
+        }
+    }
+
+    /// Inside the service: run `action` in its own task (a caller that goes away does not cut
+    /// it short), then record the call ([`OPERATOR_ACTION_EVENT`]). The admin page and the
+    /// control channel both come here.
+    pub async fn run_in_service(
+        self: &Arc<Self>,
+        action: OperatorAction,
+        entry: Entry,
+    ) -> Result<ActionOutcome, AdminError> {
+        let command = action.command();
+        let fiscal_number = action.fiscal_number().to_string();
+        let me = Arc::clone(self);
+        let result =
+            match tokio::spawn(async move { me.execute(&action, entry.actor()).await }).await {
+                Ok(result) => result,
+                Err(e) => Err(AdminError::Infrastructure(format!(
+                    "the action stopped unexpectedly: {e}"
+                ))),
+            };
+        let exit_code = report(command, &result).exit_code;
+        record_call(self.app.db(), entry, command, &fiscal_number, exit_code).await;
+        result
+    }
+}
+
+/// Record one call of an action inside the service: an `OPERATOR_ACTION` row with the entry's
+/// actor. Best-effort — a failure to record is logged, and does not undo or hide the action.
+pub async fn record_call(
+    pool: &SqlitePool,
+    entry: Entry,
+    command: &str,
+    fiscal_number: &str,
+    exit_code: i32,
+) {
+    let payload = serde_json::json!({
+        "command": command,
+        "fiscal_number": fiscal_number,
+        "via": entry.via(),
+        "exit_code": exit_code,
+    });
+    if let Err(e) = crate::db::repositories::audit_log::append(
+        pool,
+        "fn",
+        fiscal_number,
+        OPERATOR_ACTION_EVENT,
+        crate::db::models::enums::Severity::Info,
+        entry.actor(),
+        Some(&payload.to_string()),
+    )
+    .await
+    {
+        tracing::error!(
+            target: "prro::operator_actions",
+            command,
+            error = %e,
+            "could not record an operator action"
+        );
+    }
+}
+
+/// Does the database know `fiscal_number` (a register row or a node state)?
+async fn register_known(pool: &SqlitePool, fiscal_number: &str) -> Result<bool, AdminError> {
+    sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT 1 FROM fiscal_number_config WHERE fiscal_number = ?) \
+             OR EXISTS(SELECT 1 FROM node_state WHERE fiscal_number = ?)",
+    )
+    .bind(fiscal_number)
+    .bind(fiscal_number)
+    .fetch_one(pool)
+    .await
+    .map_err(|e| AdminError::Infrastructure(format!("look up the register: {e}")))
+}
+
+// ───────────────────────────── the command line ─────────────────────────────
+
+/// `prro admin <ledger command>`: when a service serves the database, the request goes to
+/// its control channel and its answer is the report — the command line never writes the
+/// database itself then, and an unreachable channel is an error (exit 69), never a reason to
+/// write it anyway. Otherwise the command runs by itself, as before (the singleton lock;
+/// another holder refuses it).
+///
+/// `codes_host` — `request-offline-codes --host`: used only with the service stopped.
+pub async fn run_command(
+    config_path: &Path,
+    request: ActionRequest,
+    codes_host: Option<&str>,
+) -> ActionReport {
+    let command = request.command();
+    let action = match request.parse() {
+        Ok(a) => a,
+        Err(msg) => return ActionReport::usage(command, &msg),
+    };
+    let cfg = match read_config(config_path) {
+        Ok(cfg) => cfg,
+        Err(e) => return report(command, &Err(e)),
+    };
+    use crate::runtime::singleton::{self, Holder};
+    match singleton::who_holds(&cfg.database.db_path) {
+        Ok(Holder::Service) => {
+            if codes_host.is_some() {
+                return ActionReport::usage(
+                    command,
+                    "--host is not used while the service runs: the service asks with the \
+                     register's own key and address — run the command without --host",
+                );
+            }
+            match crate::runtime::control::call(&cfg.database.db_path, &request).await {
+                Ok(answer) => answer,
+                Err(e) if e.maybe_done() => answer_lost(command, &e),
+                Err(e) => channel_unreachable(command, &e),
+            }
+        }
+        Ok(Holder::Nobody | Holder::OtherCommand) => {
+            run_locally(config_path, cfg, action, codes_host).await
+        }
+        Err(e) => report(
+            command,
+            &Err(AdminError::Infrastructure(format!("singleton lock: {e:#}"))),
+        ),
+    }
+}
+
+/// The report when the service runs but its control channel cannot be reached: exit 69
+/// (EX_UNAVAILABLE), nothing changed.
+pub fn channel_unreachable(command: &str, e: &dyn std::fmt::Display) -> ActionReport {
+    ActionReport {
+        exit_code: 69,
+        stdout: Vec::new(),
+        stderr: vec![format!(
+            "prro admin {command}: the service is running, but its control channel could not \
+             be reached: {e}. Nothing was changed. Try again in a moment, or stop the service \
+             and run the command then."
+        )],
+    }
+}
+
+/// The report when the request reached the service but its answer was lost: exit 75
+/// (EX_TEMPFAIL) — the action may have been done, so it must be looked up, not repeated blindly.
+pub fn answer_lost(command: &str, e: &dyn std::fmt::Display) -> ActionReport {
+    ActionReport {
+        exit_code: 75,
+        stdout: Vec::new(),
+        stderr: vec![format!(
+            "prro admin {command}: {e}. The service may have done it: look at the register's \
+             journal (the admin page, or the audit log) before running the command again."
+        )],
+    }
+}
+
+fn read_config(config_path: &Path) -> Result<crate::config::AppConfig, AdminError> {
+    let text = std::fs::read_to_string(config_path)
+        .map_err(|e| AdminError::Infrastructure(format!("read config: {e}")))?;
+    crate::config::AppConfig::from_toml(&text)
+        .map_err(|e| AdminError::Infrastructure(format!("parse config: {e}")))
+}
+
+/// The command with the service stopped: boot (the singleton lock) and run.
+async fn run_locally(
+    config_path: &Path,
+    cfg: crate::config::AppConfig,
+    action: OperatorAction,
+    codes_host: Option<&str>,
+) -> ActionReport {
+    let command = action.command();
+    // `request-offline-codes` with the service stopped keeps its own key source (the
+    // `PRRO_LIVE_DPS_JKS_*` variables and `--host`), as before.
+    if let OperatorAction::RequestOfflineCodes {
+        fiscal_number,
+        size,
+        di,
+    } = &action
+    {
+        let result = admin::run_request_offline_codes(
+            config_path,
+            fiscal_number,
+            *size,
+            codes_host.unwrap_or(LEGACY_CODES_HOST),
+            *di,
+        )
+        .await
+        .map(ActionOutcome::CodesRequested);
+        return report(command, &result);
+    }
+    let app = match App::boot(cfg).await {
+        Ok(app) => app,
+        Err(e) => {
+            return report(
+                command,
+                &Err(AdminError::Infrastructure(format!("App::boot failed: {e}"))),
+            )
+        }
+    };
+    let result = ActionRunner::command_line(app).execute(&action, None).await;
+    report(command, &result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_request_round_trips_with_the_command_name() {
+        let r = ActionRequest::ResetStopMode {
+            fiscal_number: "4000000001".into(),
+            reason: "fixed".into(),
+        };
+        let json = serde_json::to_string(&r).unwrap();
+        assert!(json.contains("\"command\":\"reset-stop-mode\""), "{json}");
+        assert_eq!(serde_json::from_str::<ActionRequest>(&json).unwrap(), r);
+        assert!(serde_json::from_str::<ActionRequest>(
+            r#"{"command":"reset-stop-mode","fiscal_number":"1","reason":"x","extra":1}"#
+        )
+        .is_err());
+        assert!(serde_json::from_str::<ActionRequest>(r#"{"command":"restore-backup"}"#).is_err());
+    }
+
+    #[test]
+    fn hex_with_a_multibyte_character_is_refused_not_a_panic() {
+        assert!(parse_hex_fixed::<2>("é0a", "--x").is_err());
+        assert!(parse_hex_fixed::<1>("é", "--x").is_err());
+        assert_eq!(parse_hex_fixed::<2>("0aFf", "--x").unwrap(), [0x0a, 0xff]);
+    }
+}

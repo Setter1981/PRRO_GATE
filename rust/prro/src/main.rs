@@ -1,7 +1,7 @@
 use clap::{Parser, Subcommand};
+use prro::operator_actions::ActionRequest;
 use prro::{config::AppConfig, App};
 use std::path::PathBuf;
-use tokio::signal;
 
 #[derive(Parser, Debug)]
 #[command(name = "prro", version, about = "PRRO Gateway")]
@@ -107,6 +107,12 @@ enum ServiceCmd {
     },
 }
 
+/// The commands that change the ledger — `reset-stop-mode`, `recheck-tip`, `check-held`,
+/// `resolve-operator-pending`, `go-offline`, `go-online`, `request-offline-codes` — work with
+/// the service running: the request goes to the service's control channel (`[control]`) and the
+/// SERVICE runs it, under the register's lock; with the service stopped the command runs by
+/// itself. With the service running but its channel unreachable they refuse (exit 69) and change
+/// nothing (`prro::operator_actions`).
 #[derive(Subcommand, Debug)]
 enum AdminCmd {
     /// **M3b W12 Hardening Phase 2a.2 / REC-1 Tier 3 (2026-05-24)** —
@@ -135,7 +141,7 @@ enum AdminCmd {
 
     /// Ask the tax service again for a register the boot tip guard BLOCKED on a tip mismatch,
     /// and lift the block if its latest check is our tip (by number, or by content — e.g. a
-    /// request for offline codes). The service must be stopped. Uses the register's own key
+    /// request for offline codes). Runs while the service runs (the service does it). Uses the register's own key
     /// and tax-service address, as the service does. A real divergence stays BLOCKED
     /// (`ADMIN_TIP_BLOCK_KEPT`, non-zero exit).
     RecheckTip {
@@ -171,7 +177,7 @@ enum AdminCmd {
     /// Ask the tax service about a held send (a lost answer or `-3`) and resolve it the way the
     /// service does every minute: `Accepted` when the tax service's latest check is provably our
     /// held document (by content), otherwise the hold stays for the operator. Never re-sends.
-    /// The service must be stopped. Exit 0 when resolved or nothing is held; 65 when kept.
+    /// Runs while the service runs (the service does it). Exit 0 when resolved or nothing is held; 65 when kept.
     CheckHeld {
         #[arg(long)]
         config: PathBuf,
@@ -255,7 +261,8 @@ enum AdminCmd {
 
     /// T=112 C5 — manually trigger one T=112 DPS offline-code replenish.
     ///
-    /// Boots the App (acquires singleton lock — **stop `prro serve` first**),
+    /// While `prro serve` runs, the SERVICE asks, with the register's own key and address (no
+    /// `--host`). With it stopped: boots the App (singleton lock),
     /// loads the JKS signing key from PRRO_LIVE_DPS_JKS_PATH /
     /// PRRO_LIVE_DPS_JKS_PASS, connects to DPS, and calls
     /// OfflineCodeReplenishService::replenish for the given FN.
@@ -272,9 +279,11 @@ enum AdminCmd {
         /// fiscal_number_config, fall-back to 1 if unset/0).
         #[arg(long)]
         size: Option<u32>,
-        /// DPS endpoint URL.
-        #[arg(long, default_value = "https://cabinet.tax.gov.ua:9443")]
-        host: String,
+        /// DPS endpoint URL — with the service STOPPED only (default
+        /// `https://cabinet.tax.gov.ua:9443`). While the service runs it asks with the
+        /// register's own key and address, and `--host` is refused.
+        #[arg(long)]
+        host: Option<String>,
         /// Document index (1-based; usually 1 for the first batch).
         #[arg(long, default_value_t = 1)]
         di: u32,
@@ -694,76 +703,54 @@ async fn boot_from_path(config: &std::path::Path) -> Result<App, prro::BootError
     App::boot(cfg).await
 }
 
-/// Wait for a graceful-shutdown signal.
+/// Listen for a graceful-shutdown signal from NOW ON; the returned future resolves on it.
 ///
-/// On Unix, return on either SIGINT or SIGTERM (systemd / docker stop default).
+/// On Unix, SIGINT or SIGTERM (systemd / docker stop default). The handlers are installed by
+/// THIS CALL, not by the future's first poll: the supervisor first polls its stop future only
+/// once the whole start is done, every listener already serving, and a SIGTERM that arrived
+/// before a handler existed killed the process outright — no graceful stop (invariant #9;
+/// `tests/serve_stop_during_start.rs`). A signal that arrives before the first poll is kept
+/// and resolves the future at once.
 /// On Windows, only Ctrl-C is supported via tokio::signal — SIGTERM has no
-/// equivalent there, so the function reduces to ctrl_c().
-async fn await_shutdown_signal() -> anyhow::Result<&'static str> {
+/// equivalent there, so the future reduces to ctrl_c().
+fn shutdown_signal() -> impl std::future::Future<Output = ()> + Send {
     #[cfg(unix)]
-    {
+    let installed = {
         use tokio::signal::unix::{signal, SignalKind};
-        let mut term = signal(SignalKind::terminate())?;
-        tokio::select! {
-            _ = signal::ctrl_c() => Ok("SIGINT"),
-            _ = term.recv()      => Ok("SIGTERM"),
+        signal(SignalKind::interrupt())
+            .and_then(|interrupt| Ok((interrupt, signal(SignalKind::terminate())?)))
+    };
+    async move {
+        #[cfg(unix)]
+        let received: std::io::Result<&'static str> = match installed {
+            Ok((mut interrupt, mut terminate)) => tokio::select! {
+                _ = interrupt.recv() => Ok("SIGINT"),
+                _ = terminate.recv() => Ok("SIGTERM"),
+            },
+            Err(e) => Err(e),
+        };
+        #[cfg(not(unix))]
+        let received = tokio::signal::ctrl_c().await.map(|()| "Ctrl-C");
+        match received {
+            Ok(sig) => tracing::info!(signal = sig, "shutting down"),
+            Err(e) => tracing::error!(error = %e, "signal wait failed; shutting down"),
         }
-    }
-    #[cfg(not(unix))]
-    {
-        signal::ctrl_c().await?;
-        Ok("Ctrl-C")
     }
 }
 
-/// Parse an exact-length hex string into `[u8; N]` (N bytes ⇒ 2·N hex characters). Used by the
-/// `resolve-operator-pending` admin command for the reservation id + optional MAC seed.
-fn parse_hex_fixed<const N: usize>(s: &str, what: &str) -> Result<[u8; N], String> {
-    let s = s.trim();
-    if s.len() != N * 2 {
-        return Err(format!(
-            "{what} must be {} hex characters ({N} bytes), got {}",
-            N * 2,
-            s.len()
-        ));
-    }
-    let mut out = [0u8; N];
-    for (i, byte) in out.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16)
-            .map_err(|_| format!("{what} contains a non-hex character"))?;
-    }
-    Ok(out)
-}
-
-/// Build the typed `OperatorResolution` from the CLI `--resolution` kind + optional payload args.
-fn build_operator_resolution(
-    kind: &str,
-    accepted_fiscal_number: Option<&str>,
-    mac_seed: Option<&str>,
-) -> Result<prro::db::repositories::delivery_reservation::OperatorResolution, String> {
-    use prro::db::repositories::delivery_reservation::OperatorResolution;
-    match kind.trim().to_ascii_lowercase().as_str() {
-        "accepted" => {
-            let f = accepted_fiscal_number
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .ok_or("--resolution accepted requires a non-empty --accepted-fiscal-number")?;
-            Ok(OperatorResolution::Accepted {
-                fiscal_number: f.to_string(),
-            })
-        }
-        "not-accepted" => Ok(OperatorResolution::NotAccepted),
-        "not-accepted-offline" => Ok(OperatorResolution::NotAcceptedOffline),
-        "mac-reseed" => {
-            let hex = mac_seed
-                .ok_or("--resolution mac-reseed requires --mac-seed (64 hex characters)")?;
-            let seed = parse_hex_fixed::<32>(hex, "--mac-seed")?;
-            Ok(OperatorResolution::MacReseed { seed })
-        }
-        other => Err(format!(
-            "unknown --resolution {other:?} (expected: accepted | not-accepted | \
-             not-accepted-offline | mac-reseed)"
-        )),
+/// A ledger-changing admin command: through the running service's control channel, or by
+/// itself with the service stopped (`prro::operator_actions::run_command`). Prints what the
+/// command prints and exits with its code.
+async fn ledger_action(
+    config: &std::path::Path,
+    request: ActionRequest,
+    codes_host: Option<&str>,
+) -> anyhow::Result<()> {
+    let report = prro::operator_actions::run_command(config, request, codes_host).await;
+    report.print();
+    match report.exit_code {
+        0 => Ok(()),
+        code => std::process::exit(code),
     }
 }
 
@@ -974,15 +961,9 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
         }
         Cmd::Serve { config } => {
             let app = boot_from_path_or_exit(&config).await;
-            let shutdown = async {
-                match await_shutdown_signal().await {
-                    Ok(sig) => tracing::info!(signal = sig, "shutting down"),
-                    Err(e) => {
-                        tracing::error!(error = %e, "signal wait failed; shutting down")
-                    }
-                }
-            };
-            serve(app, shutdown).await
+            // Listening before anything binds: a stop that arrives while the service is still
+            // starting is a graceful stop, not the system's default for SIGTERM.
+            serve(app, shutdown_signal()).await
         }
         Cmd::Service { cmd } => match service_setup(cmd) {
             Ok(done) => {
@@ -999,57 +980,21 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 config,
                 fiscal_number,
                 reason,
-            } => match prro::admin::run_reset_stop_mode(&config, &fiscal_number, &reason).await {
-                Ok(outcome) => {
-                    println!(
-                        "ADMIN_STOP_MODE_RESET OK fiscal_number={} mode_after={} docs_reset_count={}",
-                        outcome.fiscal_number, outcome.mode_after, outcome.docs_reset_count
-                    );
-                    Ok(())
-                }
-                Err(err) => {
-                    eprintln!("prro admin reset-stop-mode: {err}");
-                    std::process::exit(err.exit_code());
-                }
-            },
+            } => {
+                ledger_action(
+                    &config,
+                    ActionRequest::ResetStopMode {
+                        fiscal_number,
+                        reason,
+                    },
+                    None,
+                )
+                .await
+            }
             AdminCmd::RecheckTip {
                 config,
                 fiscal_number,
-            } => match prro::admin::run_recheck_tip(&config, &fiscal_number).await {
-                Ok(prro::admin::RecheckTipOutcome::Lifted {
-                    fiscal_number,
-                    expected_server_fiscal_no,
-                    dps_last_chk_id,
-                    matched_by,
-                    mode_after,
-                }) => {
-                    println!(
-                        "ADMIN_RECHECK_TIP OK fiscal_number={fiscal_number} \
-                         expected_server_fiscal_no={expected_server_fiscal_no} \
-                         dps_last_chk_id={dps_last_chk_id} matched_by={matched_by} \
-                         mode_after={mode_after}"
-                    );
-                    Ok(())
-                }
-                Ok(prro::admin::RecheckTipOutcome::Kept {
-                    fiscal_number,
-                    expected_server_fiscal_no,
-                    dps_last_chk_id,
-                }) => {
-                    println!(
-                        "ADMIN_RECHECK_TIP KEPT fiscal_number={fiscal_number} \
-                         expected_server_fiscal_no={expected_server_fiscal_no} \
-                         dps_last_chk_id={dps_last_chk_id} — the tax service's latest check is \
-                         not our tip; the register stays BLOCKED"
-                    );
-                    // EX_DATAERR: the tax service's tip does not match the ledger.
-                    std::process::exit(65);
-                }
-                Err(err) => {
-                    eprintln!("prro admin recheck-tip: {err}");
-                    std::process::exit(err.exit_code());
-                }
-            },
+            } => ledger_action(&config, ActionRequest::RecheckTip { fiscal_number }, None).await,
             AdminCmd::DpsQuery {
                 config,
                 fiscal_number,
@@ -1091,44 +1036,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             AdminCmd::CheckHeld {
                 config,
                 fiscal_number,
-            } => {
-                use prro::services::reconciliation::held_resolution::HeldOutcome;
-                match prro::admin::run_check_held(&config, &fiscal_number).await {
-                    Ok(prro::admin::CheckHeldOutcome::NothingHeld { fiscal_number }) => {
-                        println!("ADMIN_CHECK_HELD NOTHING_HELD fiscal_number={fiscal_number}");
-                        Ok(())
-                    }
-                    Ok(prro::admin::CheckHeldOutcome::Ran {
-                        fiscal_number,
-                        resolution,
-                    }) => match resolution.outcome {
-                        HeldOutcome::Accepted {
-                            server_fiscal_no,
-                            document_state,
-                        } => {
-                            println!(
-                                "ADMIN_CHECK_HELD ACCEPTED fiscal_number={fiscal_number} \
-                                 lnd={} server_fiscal_no={server_fiscal_no} \
-                                 document_state={document_state}",
-                                resolution.evidence.lnd
-                            );
-                            Ok(())
-                        }
-                        other => {
-                            println!(
-                                "ADMIN_CHECK_HELD KEPT fiscal_number={fiscal_number} lnd={} \
-                                 probe={:?} outcome={other:?} — the hold stays for the operator",
-                                resolution.evidence.lnd, resolution.evidence.verdict
-                            );
-                            std::process::exit(65);
-                        }
-                    },
-                    Err(err) => {
-                        eprintln!("prro admin check-held: {err}");
-                        std::process::exit(err.exit_code());
-                    }
-                }
-            }
+            } => ledger_action(&config, ActionRequest::CheckHeld { fiscal_number }, None).await,
             AdminCmd::ResolveOperatorPending {
                 config,
                 fiscal_number,
@@ -1137,94 +1045,49 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 accepted_fiscal_number,
                 mac_seed,
             } => {
-                let res_id = match parse_hex_fixed::<16>(&reservation_id, "--reservation-id") {
-                    Ok(b) => b,
-                    Err(e) => {
-                        eprintln!("prro admin resolve-operator-pending: {e}");
-                        std::process::exit(64);
-                    }
-                };
-                let resolution = match build_operator_resolution(
-                    &resolution,
-                    accepted_fiscal_number.as_deref(),
-                    mac_seed.as_deref(),
-                ) {
-                    Ok(r) => r,
-                    Err(e) => {
-                        eprintln!("prro admin resolve-operator-pending: {e}");
-                        std::process::exit(64);
-                    }
-                };
-                match prro::admin::run_resolve_operator_pending(
+                ledger_action(
                     &config,
-                    &fiscal_number,
-                    res_id,
-                    resolution,
+                    ActionRequest::ResolveOperatorPending {
+                        fiscal_number,
+                        reservation_id,
+                        resolution,
+                        accepted_fiscal_number,
+                        mac_seed,
+                    },
+                    None,
                 )
                 .await
-                {
-                    Ok(o) => {
-                        println!(
-                            "ADMIN_RESOLVE_OPERATOR_PENDING OK fiscal_number={} reservation_id={} \
-                             applied={} mode_target={} seed_advanced={} server_fiscal_no={} \
-                             cancelled_cohort={} orphaned_shift_escalated={} \
-                             document_state_after={}",
-                            o.fiscal_number,
-                            o.reservation_id_hex,
-                            o.applied,
-                            o.mode_target,
-                            o.seed_advanced,
-                            o.server_fiscal_no.as_deref().unwrap_or("-"),
-                            o.cancelled_cohort_count,
-                            o.orphaned_shift_escalated,
-                            o.document_state_after.as_deref().unwrap_or("-"),
-                        );
-                        if o.accepted_but_unconfirmed() {
-                            eprintln!(
-                                "prro admin resolve-operator-pending: the accepted document could \
-                                 not be confirmed with the tax service now; the service confirms \
-                                 it once it runs"
-                            );
-                        }
-                        Ok(())
-                    }
-                    Err(err) => {
-                        eprintln!("prro admin resolve-operator-pending: {err}");
-                        std::process::exit(err.exit_code());
-                    }
-                }
             }
             AdminCmd::GoOffline {
                 config,
                 fiscal_number,
                 reason,
-            } => match prro::admin::run_go_offline(&config, &fiscal_number, &reason).await {
-                Ok(o) => {
-                    println!(
-                        "ADMIN_GO_OFFLINE OK fiscal_number={} offline_session_id={}",
-                        o.fiscal_number, o.offline_session_id
-                    );
-                    Ok(())
-                }
-                Err(err) => {
-                    eprintln!("prro admin go-offline: {err}");
-                    std::process::exit(err.exit_code());
-                }
-            },
+            } => {
+                ledger_action(
+                    &config,
+                    ActionRequest::GoOffline {
+                        fiscal_number,
+                        reason,
+                    },
+                    None,
+                )
+                .await
+            }
             AdminCmd::GoOnline {
                 config,
                 fiscal_number,
                 reason,
-            } => match prro::admin::run_go_online(&config, &fiscal_number, &reason).await {
-                Ok(o) => {
-                    println!("ADMIN_GO_ONLINE OK fiscal_number={}", o.fiscal_number);
-                    Ok(())
-                }
-                Err(err) => {
-                    eprintln!("prro admin go-online: {err}");
-                    std::process::exit(err.exit_code());
-                }
-            },
+            } => {
+                ledger_action(
+                    &config,
+                    ActionRequest::GoOnline {
+                        fiscal_number,
+                        reason,
+                    },
+                    None,
+                )
+                .await
+            }
             AdminCmd::SeedCodes {
                 config,
                 fiscal_number,
@@ -1258,37 +1121,18 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 size,
                 host,
                 di,
-            } => match prro::admin::run_request_offline_codes(
-                &config,
-                &fiscal_number,
-                size,
-                &host,
-                di,
-            )
-            .await
-            {
-                Ok(o) => {
-                    // Echo request_xml for audit (no secrets; FN/TN are public).
-                    println!("ADMIN_REQUEST_OFFLINE_CODES request_xml={}", o.request_xml);
-                    println!(
-                        "ADMIN_REQUEST_OFFLINE_CODES OK \
-                         fiscal_number={} tax_number={} \
-                         codes_received={} inserted={} deduped={} \
-                         new_seed_hex={}",
-                        o.fiscal_number,
-                        o.tax_number,
-                        o.codes_received,
-                        o.inserted,
-                        o.deduped,
-                        o.new_seed_hex,
-                    );
-                    Ok(())
-                }
-                Err(err) => {
-                    eprintln!("prro admin request-offline-codes: {err}");
-                    std::process::exit(err.exit_code());
-                }
-            },
+            } => {
+                ledger_action(
+                    &config,
+                    ActionRequest::RequestOfflineCodes {
+                        fiscal_number,
+                        size,
+                        di,
+                    },
+                    host.as_deref(),
+                )
+                .await
+            }
             AdminCmd::RestoreBackup {
                 config,
                 main,
