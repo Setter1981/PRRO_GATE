@@ -65,6 +65,13 @@ write_stub_cargo() {
 for a in "$@"; do [ "$a" = "--list" ] && LISTING=1; done
 for a in "$@"; do [ "$a" = "--in-diff" ] && IN_DIFF=1; done
 for a in "$@"; do [ "$a" = "--shard" ] && SHARDED=1; done
+# Like cargo-mutants 27.1.0 (checked with `cargo mutants --list --in-place -j 1`): the worker
+# count cannot be combined with --in-place — an argument error, before anything runs.
+for a in "$@"; do case "$a" in --in-place) IN_PLACE=1 ;; -j|--jobs|--jobs=*) JOBS_ARG=1 ;; esac; done
+if [ "${IN_PLACE:-0}" = 1 ] && [ "${JOBS_ARG:-0}" = 1 ]; then
+  echo "error: the argument '--in-place' cannot be used with '--jobs <JOBS>'" >&2
+  exit 2
+fi
 # The run's ONE mutant, per scenario — `--list` must name the same mutant the run reports,
 # or the selected path rightly refuses (exit 6: verdicts for a different set of mutants).
 case "${TEETH_SCENARIO:-clean}" in
@@ -237,6 +244,8 @@ run_case() {
     git update-ref refs/remotes/origin/main HEAD
     # A real, non-empty prro/src diff so the gate reaches cargo-mutants.
     printf 'fn a() { let _ = 1 > 0; }\n' > rust/prro/src/a.rs
+    # CI tests a checkout of the PR: the change is COMMITTED (what --in-place requires).
+    if [ -n "${TEETH_COMMIT_CHANGE:-}" ]; then git add -A; git commit -qm change; fi
   )
 
   local rc=0
@@ -431,6 +440,13 @@ run_case "S5b MUTATION_SELECT=2 -> refuses (usage)" 2 clean "" "" live "MUTATION
 run_case "S6 selection + MUTATION_SHARD=1/3 -> gate PASSES" 0 clean "" "" live "MUTATION_SHARD=1/3"
 check    "S6 ...the leg's list was asked for shard 1/3" list_has "--shard 1/3"
 check    "S6 ...and the run named the leg's mutant" argv_has "--re ^prro/src/a"
+# S9 — in place (what CI runs): cargo-mutants refuses a worker count with --in-place, so the
+# selected and the re-run invocations must carry --in-place and no -j.
+TEETH_COMMIT_CHANGE=1 run_case "S9 MUTATION_IN_PLACE=1 -> gate PASSES" 0 clean "" "" live "MUTATION_IN_PLACE=1"
+check    "S9 ...ran in place" argv_has "--in-place"
+check    "S9 ...without a worker count" bash -c '! case "$1" in *"-j "*|*--jobs*) true ;; *) false ;; esac' _ "$LAST_ARGV_WITNESS"
+TEETH_COMMIT_CHANGE=1 run_case "S9b MUTATION_IN_PLACE=1, a selection gap -> full-suite re-run in place -> PASSES" 0 gap "" "" live "MUTATION_IN_PLACE=1"
+check    "S9b ...the re-run ran in place too" bash -c 'case "$1" in *--in-place*) true ;; *) false ;; esac' _ "$(argv_last)"
 # S7 — the analysis cannot run: fall back to the FULL suite, never to fewer tests.
 TEETH_NO_SELECTOR=1 run_case "S7 selector missing -> full suite -> gate PASSES" 0 clean ""
 check    "S7 ...said so" out_has "falling back to the full suite"

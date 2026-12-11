@@ -253,8 +253,11 @@ with open(diff_out, "w") as d:
             d.write(f"@@ -{n},1 +{n},1 @@\n-{text}\n+{text}\n")
 PY
 )
-  local inplace=()
-  [ "${MUTATION_IN_PLACE:-0}" = 1 ] && inplace=(--in-place)
+  # `--in-place` runs one mutant at a time and cargo-mutants refuses `--jobs` with it
+  # ("the argument '--jobs <JOBS>' cannot be used with '--in-place'"), so the worker count
+  # is passed only for the copying mode.
+  local inplace=() jobs=(-j "$JOBS")
+  [ "${MUTATION_IN_PLACE:-0}" = 1 ] && { inplace=(--in-place); jobs=(); }
   if [ "${MUTATION_IN_PLACE:-0}" = 1 ] && ! git diff --quiet -- prro/src; then
     echo "FATAL: --in-place needs an unmodified prro/src, and it is modified (a mutant left" >&2
     echo "       behind by an interrupted run?). Refusing to test on top of it." >&2
@@ -264,8 +267,8 @@ PY
     echo "FATAL: could not pin the mutants of $names (no names / no synthetic diff)." >&2
     exit 6
   fi
-  echo ">>> cargo mutants -j $JOBS --in-diff <their lines> ${inplace[*]} $* ($(grep -c . "$names") mutant(s)) -o $outdir"
-  cargo mutants -j "$JOBS" --in-diff "$outdir.diff" "${inplace[@]}" "${re[@]}" "$@" -o "$outdir" || rc=$?
+  echo ">>> cargo mutants ${jobs[*]} --in-diff <their lines> ${inplace[*]} $* ($(grep -c . "$names") mutant(s)) -o $outdir"
+  cargo mutants "${jobs[@]}" --in-diff "$outdir.diff" "${inplace[@]}" "${re[@]}" "$@" -o "$outdir" || rc=$?
   if [ "$rc" -ne 0 ] && [ ! -f "$outdir/mutants.out/outcomes.json" ]; then
     echo "FATAL: cargo-mutants exited $rc and wrote no outcomes.json — it did not run." >&2
     exit 4

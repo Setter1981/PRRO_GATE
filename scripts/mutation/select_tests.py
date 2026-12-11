@@ -211,6 +211,7 @@ def qualified_refs(toks):
     `use` tree (`use a::module::{name, sub::x}` -> (module, name), (sub, x)); plus the modules
     it glob-imports (`use a::module::*`)."""
     pairs, globs, n = set(), set(), len(toks)
+    aliases = defaultdict(set)
 
     def tree(i, last):
         # tree := seg ('::' seg)* ('::' ('{' tree (',' tree)* '}' | '*'))? ('as' id)?
@@ -236,10 +237,13 @@ def qualified_refs(toks):
                 last = t.text
                 i += 3
                 continue
+            leaf = last if t.text == "self" else t.text  # `use a::module::{self as m}`
             if t.text != "self":
                 pairs.add((last, t.text))
             i += 1
             if i + 1 < n and toks[i].text == "as":
+                if toks[i + 1].kind == "id" and toks[i + 1].text != "_":
+                    aliases[toks[i + 1].text].add(leaf)  # `use …::audit_log as al` -> al::append
                 i += 2
             return i
         return i
@@ -255,6 +259,13 @@ def qualified_refs(toks):
                 and toks[i + 3].kind == "id"):
             pairs.add((t.text, toks[i + 3].text))
         i += 1
+    # A renamed import stands for what it renames: `al::append` names audit_log's `append`.
+    for _ in range(3):  # alias of an alias
+        for a, x in list(pairs):
+            for target in aliases.get(a, ()):
+                pairs.add((target, x))
+        for a in list(globs):
+            globs.update(aliases.get(a, ()))
     return pairs, globs
 
 
