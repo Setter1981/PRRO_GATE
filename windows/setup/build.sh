@@ -44,6 +44,14 @@ crlf() { sed 's/\r$//; s/$/\r/' "$1" > "$2"; }
 echo "== gateway exe"
 [ -n "${GATEWAY_EXE:-}" ] || { echo "GATEWAY_EXE is not set: the Windows build of the gateway (prro.exe)" >&2; exit 1; }
 cp "$GATEWAY_EXE" "$kit/prro.exe"
+# The line tables of a Windows build are in prro.pdb beside the exe (rust/Cargo.toml,
+# [profile.release] debug): without it a crash record's backtrace has symbols but no lines.
+gateway_pdb="${GATEWAY_EXE%.exe}.pdb"
+if [ -f "$gateway_pdb" ]; then
+  cp "$gateway_pdb" "$kit/prro.pdb"
+else
+  echo "warning: $gateway_pdb not found - crash backtraces from this kit will have no line numbers" >&2
+fi
 
 echo "== scripts"
 for f in install.ps1 uninstall.ps1 status.ps1 smoke.ps1; do
