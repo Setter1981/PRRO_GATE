@@ -182,8 +182,14 @@ pub async fn stand_with(console: bool) -> Stand {
 
 /// The stand over [`config_toml_with`]`(listeners_before)`.
 pub async fn stand_full(console: bool, listeners_before: &str) -> Stand {
+    stand_from(console, |dir| config_toml_with(dir, listeners_before)).await
+}
+
+/// The stand over the config `config(dir)` writes for its temporary directory (the
+/// databases must be `main.db` / `secure.db` in it).
+pub async fn stand_from(console: bool, config: impl FnOnce(&Path) -> String) -> Stand {
     let dir = tempfile::tempdir().expect("tempdir");
-    let text = config_toml_with(dir.path(), listeners_before);
+    let text = config(dir.path());
     let cfg = AppConfig::from_toml(&text).expect("config");
     let app = App::boot(cfg.clone()).await.expect("boot");
     fn_cfg::insert(
