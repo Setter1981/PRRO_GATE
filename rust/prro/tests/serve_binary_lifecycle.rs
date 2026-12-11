@@ -11,7 +11,6 @@
 #![cfg(unix)]
 
 use std::fs::File;
-use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::time::{Duration, Instant};
@@ -28,15 +27,31 @@ fn prro(dir: &Path, args: &[&str]) -> Output {
         .expect("the prro binary must start")
 }
 
-/// A folder with the example config on a free loopback port, migrated, with one register.
+/// A loopback port reserved for the rest of this test process.
+///
+/// The service binds the port itself, from the config, well after this returns — and binds it
+/// AGAIN after its process was killed. Picking a port with a listener and dropping it left a
+/// window in which another test could take it; the restarted service then failed `RS-2 ingress
+/// bind …: Address already in use` (CI, 2026-12-11). The reservation is a socket bound with
+/// `SO_REUSEADDR` and never listening: the kernel hands the port to no other port-0 bind, while
+/// the service's own bind (also `SO_REUSEADDR`, `supervisor.rs` RS-2) and `listen` still
+/// succeed on it, before and after the kill. A `tokio::net::TcpSocket` is a plain OS socket
+/// until it listens or connects: no runtime is needed.
+fn reserved_port() -> u16 {
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.set_reuseaddr(true).unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let port = socket.local_addr().unwrap().port();
+    // Held, not listening, until the test process exits.
+    std::mem::forget(socket);
+    port
+}
+
+/// A folder with the example config on a reserved loopback port, migrated, with one register.
 fn stand() -> (tempfile::TempDir, u16) {
     let dir = tempfile::tempdir().expect("tempdir");
     std::fs::create_dir_all(dir.path().join("var")).unwrap();
-    let port = TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    let port = reserved_port();
     let placeholder = "endpoint = \"https://dps.example.invalid:9443\"";
     assert!(
         EXAMPLE.contains("port = 8080"),

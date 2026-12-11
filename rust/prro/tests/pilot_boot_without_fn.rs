@@ -60,13 +60,23 @@ listen_addr = "127.0.0.1"
     )
 }
 
+/// A loopback port reserved for the rest of this test process.
+///
+/// The supervisor binds the ingress port itself, from the config, after this returns. Picking a
+/// port with a listener and dropping it left a window in which another test could take it (the
+/// boot then fails `RS-2 ingress bind …: Address already in use`). The reservation is a socket
+/// bound with `SO_REUSEADDR` and never listening: the kernel hands the port to no other port-0
+/// bind, while the supervisor's own bind (also `SO_REUSEADDR`) and `listen` still succeed on it.
 async fn free_loopback_port() -> u16 {
-    tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind ephemeral port")
-        .local_addr()
-        .expect("local_addr")
-        .port()
+    let socket = tokio::net::TcpSocket::new_v4().expect("socket");
+    socket.set_reuseaddr(true).expect("SO_REUSEADDR");
+    socket
+        .bind("127.0.0.1:0".parse().expect("addr"))
+        .expect("bind ephemeral port");
+    let port = socket.local_addr().expect("local_addr").port();
+    // Held, not listening, until the test process exits.
+    std::mem::forget(socket);
+    port
 }
 
 async fn count(db: &Path, sql: &str) -> i64 {
