@@ -206,6 +206,9 @@ struct Inner {
     /// ONE instance.  Distinct from `reconcile_mutex` (App-wide drain/reconcile
     /// gate) — see [`crate::runtime::fn_gate::FnWriteGate`].
     fn_write_gate: crate::runtime::fn_gate::FnWriteGate,
+    /// The write paths running detached from the request that started them
+    /// ([`App::write_path_tasks`]).
+    write_path_tasks: tokio_util::task::TaskTracker,
 }
 
 impl App {
@@ -388,8 +391,18 @@ impl App {
                 reconcile_mutex: tokio::sync::Mutex::new(()),
                 backoff_state: tokio::sync::Mutex::new(std::collections::HashMap::new()),
                 fn_write_gate: crate::runtime::fn_gate::FnWriteGate::new(),
+                write_path_tasks: tokio_util::task::TaskTracker::new(),
             }),
         })
+    }
+
+    /// The write paths an ingress request started and that run DETACHED from it
+    /// (`runtime::ingress::inline_binding`): a client that leaves mid-request must not
+    /// cancel a document already on its way to the tax service. Graceful shutdown waits
+    /// for every one of them (invariant #9: `runtime::supervisor::supervise_task_set`
+    /// closes and awaits this tracker under the same shutdown grace as the loops).
+    pub fn write_path_tasks(&self) -> &tokio_util::task::TaskTracker {
+        &self.inner.write_path_tasks
     }
 
     /// RS-3 A4 — acquire the per-`fiscal_number` write-path serialization
