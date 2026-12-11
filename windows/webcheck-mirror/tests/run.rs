@@ -6,6 +6,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use prro_webcheck_mirror::heartbeat::Heartbeat;
 use prro_webcheck_mirror::run::{
     spool_files, Counts, Gateway, HttpGateway, Reply, Retry, Runner, State, Stop,
 };
@@ -98,6 +99,13 @@ impl Rig {
         .unwrap();
     }
     fn pass<G: Gateway>(&self, gateway: &mut G) -> Result<Counts, Stop> {
+        self.pass_beating(gateway, None)
+    }
+    fn pass_beating<G: Gateway>(
+        &self,
+        gateway: &mut G,
+        heartbeat: Option<&Heartbeat>,
+    ) -> Result<Counts, Stop> {
         Runner {
             gateway,
             config: &self.config,
@@ -107,6 +115,7 @@ impl Rig {
             },
             state_path: &self.state(),
             journal_path: &self.journal(),
+            heartbeat,
         }
         .pass(&[self.spool()])
     }
@@ -1025,5 +1034,222 @@ fn a_register_with_its_own_address_is_posted_there_and_every_other_to_the_defaul
     assert_eq!(
         gateway.url_for(&serde_json::json!({})),
         "http://127.0.0.1:18080/v1/ingress/webcheck"
+    );
+}
+
+// ── the heartbeat ────────────────────────────────────────────────────────────────────────────
+
+fn kinds_of(heartbeat: &Heartbeat) -> Vec<String> {
+    heartbeat.errors().into_iter().map(|e| e.kind).collect()
+}
+
+fn heartbeat_file(heartbeat: &Heartbeat) -> Value {
+    serde_json::from_slice(&std::fs::read(heartbeat.path()).unwrap()).unwrap()
+}
+
+#[test]
+fn the_heartbeat_counts_what_the_journal_says_what_was_posted_and_each_error_by_its_kind() {
+    let rig = Rig::new();
+    let unmapped = line(
+        3,
+        "OpenShift",
+        "<InputParameters><Parameters FN='4000999999' OperatorID='1'/></InputParameters>",
+    );
+    rig.write(&[
+        open_shift(1),
+        sale(2),
+        unmapped,
+        "{\"v\":1,\"broken\":true}".to_owned(),
+        line(5, "StatusBarXML", ""),
+        // WebCheck accepted it, the translator cannot read it: a translator gap.
+        line(6, "FiscalReceipt", "<check"),
+    ]);
+    let mut shift_opens = 0;
+    let mut gateway = Fake::new(|command: &Value| match command["command_type"].as_str() {
+        // Still working the first time: asked again with the same key.
+        Some("SHIFT_OPEN") => {
+            shift_opens += 1;
+            if shift_opens == 1 {
+                Ok(Reply {
+                    status: 202,
+                    body: json!({"ok": false}),
+                })
+            } else {
+                accepts_everything(command)
+            }
+        }
+        Some("SELL") => refusal(500, "INTERNAL"),
+        _ => accepts_everything(command),
+    });
+    let beat_dir = tempfile::tempdir().unwrap();
+    let heartbeat = Heartbeat::new(beat_dir.path()).unwrap();
+
+    let counts = rig
+        .pass_beating(&mut gateway, Some(&heartbeat))
+        .expect("pass");
+
+    assert_eq!(counts.matched, 1);
+    assert_eq!(counts.diverged, 1);
+    heartbeat.write().unwrap();
+    let file = heartbeat_file(&heartbeat);
+    assert_eq!(
+        file["counters"],
+        json!({
+            "passes": 1,
+            "match": 1,
+            "diverged": 1,
+            "not_mirrored": 2,
+            "not_mirrored.FN_NOT_MAPPED": 1,
+            "not_mirrored.XML_NOT_WELL_FORMED": 1,
+            "unreadable_lines": 1,
+            "ignored": 1,
+            "commands_posted": 3,
+            "retries": 1,
+            "gateway_5xx": 1,
+            "spool_lines_pending": 0,
+            "stopped": 0,
+        })
+    );
+    assert_eq!(
+        kinds_of(&heartbeat),
+        ["gateway_5xx", "spool_unreadable_line", "translation_gap"]
+    );
+    let errors = heartbeat.errors();
+    assert_eq!(
+        errors[0].text,
+        format!("HTTP 500 to SELL {}: INTERNAL: refused", key(2))
+    );
+    assert!(
+        errors[1]
+            .text
+            .starts_with("calls-20261207.jsonl:4: malformed spool line"),
+        "{}",
+        errors[1].text
+    );
+    assert!(
+        errors[2].text.starts_with(
+            "call 2026-12-07T10:30:15.1230000+02:00:4242:6 FiscalReceipt: XML_NOT_WELL_FORMED: "
+        ),
+        "{}",
+        errors[2].text
+    );
+    // The file was written at each error, not only when asked.
+    assert_eq!(file["last_errors"].as_array().unwrap().len(), 3);
+}
+
+#[test]
+fn an_unreachable_gateway_is_in_the_heartbeat_with_the_lines_still_waiting() {
+    let rig = Rig::new();
+    rig.write(&[open_shift(1), sale(2), sale(3)]);
+    let mut gateway = Fake::new(|command: &Value| {
+        if command["command_type"] == "SELL" {
+            Err("connection refused".to_owned())
+        } else {
+            accepts_everything(command)
+        }
+    });
+    let beat_dir = tempfile::tempdir().unwrap();
+    let heartbeat = Heartbeat::new(beat_dir.path()).unwrap();
+
+    let stop = rig
+        .pass_beating(&mut gateway, Some(&heartbeat))
+        .expect_err("must stop");
+
+    let counters = heartbeat.counters();
+    assert_eq!(counters["match"], 1);
+    // One shift open; the sale three times (the rig's retry), then given up.
+    assert_eq!(counters["commands_posted"], 4);
+    assert_eq!(counters["retries"], 2);
+    // The tee is two lines ahead of the gateway.
+    assert_eq!(counters["spool_lines_pending"], 2);
+    let errors = heartbeat.errors();
+    assert_eq!(errors.len(), 1);
+    assert_eq!(errors[0].kind, "gateway_unreachable");
+    assert_eq!(errors[0].text, stop.to_string());
+    assert!(errors[0].text.contains("connection refused"));
+    // Written at once, with the error in it.
+    assert_eq!(
+        heartbeat_file(&heartbeat)["last_errors"][0]["kind"],
+        "gateway_unreachable"
+    );
+}
+
+#[test]
+fn every_file_problem_that_stops_the_run_is_in_the_heartbeat_with_its_kind() {
+    type Setup = fn(&Rig);
+    let cases: [(&str, Setup, &str); 4] = [
+        (
+            "spool of a newer format",
+            |rig| rig.write(&[open_shift(1), "{\"v\":2,\"verb\":\"X\"}".to_owned()]),
+            "spool_newer_format",
+        ),
+        (
+            "journal is a folder",
+            |rig| {
+                rig.write(&[open_shift(1)]);
+                std::fs::create_dir(rig.journal()).unwrap();
+            },
+            "journal_write_failed",
+        ),
+        (
+            "state file cannot be replaced",
+            |rig| {
+                rig.write(&[open_shift(1)]);
+                let mut temporary = rig.state().into_os_string();
+                temporary.push(".tmp");
+                std::fs::create_dir(temporary).unwrap();
+            },
+            "state_write_failed",
+        ),
+        (
+            "state file damaged",
+            |rig| {
+                rig.write(&[open_shift(1)]);
+                std::fs::write(rig.state(), "{not json").unwrap();
+            },
+            "state_read_failed",
+        ),
+    ];
+    for (what, setup, expected) in cases {
+        let rig = Rig::new();
+        setup(&rig);
+        let beat_dir = tempfile::tempdir().unwrap();
+        let heartbeat = Heartbeat::new(beat_dir.path()).unwrap();
+
+        let stop = rig
+            .pass_beating(&mut Fake::new(accepts_everything), Some(&heartbeat))
+            .expect_err(what);
+
+        let errors = heartbeat.errors();
+        assert_eq!(kinds_of(&heartbeat), [expected], "{what}");
+        assert_eq!(errors[0].text, stop.to_string(), "{what}");
+        let counters = heartbeat.counters();
+        match expected {
+            "journal_write_failed" => assert_eq!(counters["journal_writes_failed"], 1),
+            "state_write_failed" => assert_eq!(counters["state_writes_failed"], 1),
+            _ => {}
+        }
+    }
+}
+
+#[test]
+fn without_a_heartbeat_nothing_is_written_anywhere() {
+    let rig = Rig::new();
+    rig.write(&[open_shift(1), sale(2)]);
+
+    rig.pass(&mut Fake::new(accepts_everything)).expect("pass");
+
+    let mut names: Vec<String> = std::fs::read_dir(rig.dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    assert_eq!(
+        names,
+        [
+            "calls-20261207.jsonl",
+            "mirror.journal.jsonl",
+            "mirror.state.json"
+        ]
     );
 }
