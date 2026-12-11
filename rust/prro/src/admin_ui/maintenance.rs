@@ -846,3 +846,192 @@ fn refusal_text(e: &AdminError) -> String {
         other => format!("Не виконано: {other}"),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::admin::{ResetOutcome, ResolveOutcome};
+    use crate::services::reconciliation::held_evidence_probe::{HeldEvidence, HeldVerdict};
+    use crate::services::reconciliation::held_resolution::{HeldOutcome, HeldResolution};
+
+    const GENERIC_HOLD: &str = "результат відправки потребує рішення людини";
+
+    /// Each way a document comes to be held reads as its own sentence; anything else as the
+    /// generic one.
+    #[test]
+    fn every_hold_class_reads_as_its_own_sentence() {
+        let cases = [
+            (
+                Some("TransientRetry"),
+                "відповідь ДПС загубилася — невідомо, чи ДПС прийняла документ",
+            ),
+            (Some("TerminalReject"), "ДПС відмовила в прийнятті"),
+            (
+                Some("MacRecovery"),
+                "ДПС повідомила про розрив ланцюжка підписів",
+            ),
+            (
+                Some("FnConfigError"),
+                "ДПС повідомила про помилку реєстрації каси",
+            ),
+            (
+                Some("OperatorEscalation"),
+                "ДПС повернула відповідь, яку вирішує людина",
+            ),
+            (Some("SomethingNew"), GENERIC_HOLD),
+            (None, GENERIC_HOLD),
+        ];
+        for (class, words) in cases {
+            assert_eq!(hold_word(class), words, "{class:?}");
+        }
+    }
+
+    /// A known mode or document type reads in the operator's words; an unknown one as itself
+    /// (never blank).
+    #[test]
+    fn modes_and_document_types_read_in_plain_words() {
+        assert_eq!(mode_word("BLOCKED"), "заблоковано");
+        assert_eq!(mode_word("STOP_MODE"), "стоп — потрібна людина");
+        assert_eq!(mode_word("SOMETHING_NEW"), "SOMETHING_NEW");
+        assert_eq!(doc_word("Z_REPORT"), "Z-звіт");
+        assert_eq!(doc_word("SELL"), "продаж");
+        assert_eq!(doc_word("SOMETHING_NEW"), "SOMETHING_NEW");
+    }
+
+    fn ruling(resolution: &str, reservation_id: &str, accepted: Option<&str>) -> ActionRequest {
+        ActionRequest::ResolveOperatorPending {
+            fiscal_number: "4000000001".into(),
+            reservation_id: reservation_id.into(),
+            resolution: resolution.into(),
+            accepted_fiscal_number: accepted.map(str::to_string),
+            mac_seed: None,
+        }
+    }
+
+    /// A form the parser refuses: the missing fiscal number of an "accepted" ruling is asked
+    /// for in plain words; every other fault — of an "accepted" ruling too — is shown as it is.
+    #[test]
+    fn a_refused_form_says_what_is_wrong() {
+        const RES: &str = "01010101010101010101010101010101";
+        let missing_number = ruling("accepted", RES, None);
+        let msg = missing_number.parse().unwrap_err();
+        assert_eq!(
+            usage_text(&missing_number, &msg),
+            "Вкажіть фіскальний номер, під яким ДПС прийняла документ."
+        );
+        let blank_number = ruling("accepted", RES, Some("  "));
+        let msg = blank_number.parse().unwrap_err();
+        assert_eq!(
+            usage_text(&blank_number, &msg),
+            "Вкажіть фіскальний номер, під яким ДПС прийняла документ."
+        );
+        // "accepted", but the fault is the reservation id.
+        let bad_id = ruling("accepted", "zz", Some("123456"));
+        let msg = bad_id.parse().unwrap_err();
+        assert!(!msg.contains("accepted-fiscal-number"), "{msg}");
+        assert_eq!(
+            usage_text(&bad_id, &msg),
+            format!("Дані форми неправильні: {msg}")
+        );
+        // Another resolution.
+        let unknown = ruling("maybe", RES, None);
+        let msg = unknown.parse().unwrap_err();
+        assert_eq!(
+            usage_text(&unknown, &msg),
+            format!("Дані форми неправильні: {msg}")
+        );
+        // A message that names the field, from a ruling that is not "accepted".
+        let other = ruling("not-accepted", RES, None);
+        assert_eq!(
+            usage_text(
+                &other,
+                "--accepted-fiscal-number is not for this resolution"
+            ),
+            "Дані форми неправильні: --accepted-fiscal-number is not for this resolution"
+        );
+    }
+
+    fn held_checked(outcome: HeldOutcome) -> ActionOutcome {
+        ActionOutcome::HeldChecked(CheckHeldOutcome::Ran {
+            fiscal_number: "4000000001".into(),
+            resolution: HeldResolution {
+                evidence: HeldEvidence {
+                    reservation_id_hex: "01".repeat(16),
+                    lnd: 17,
+                    verdict: HeldVerdict::PeerHasNoChecks,
+                },
+                outcome,
+            },
+        })
+    }
+
+    /// `check-held`: an accepted document is reported as accepted, with its fiscal number and
+    /// state; any other answer leaves the decision to the operator.
+    #[test]
+    fn a_held_check_reports_acceptance_only_when_accepted() {
+        let (tone, text) = outcome_text(&held_checked(HeldOutcome::Accepted {
+            server_fiscal_no: "123456".into(),
+            document_state: "ACK".into(),
+        }));
+        assert_eq!(tone, Tone::Ok);
+        assert_eq!(
+            text,
+            "ДПС прийняла документ № 17: фіскальний номер 123456; стан документа — ACK."
+        );
+        let (tone, text) = outcome_text(&held_checked(HeldOutcome::NotEligible { why: "x" }));
+        assert_eq!(tone, Tone::Warn);
+        assert!(
+            text.starts_with("Підтвердження, що ДПС прийняла документ № 17, немає"),
+            "{text}"
+        );
+    }
+
+    fn resolved(cancelled_cohort_count: usize) -> ActionOutcome {
+        ActionOutcome::PendingResolved(ResolveOutcome {
+            fiscal_number: "4000000001".into(),
+            reservation_id_hex: "01".repeat(16),
+            applied: true,
+            mode_target: "ONLINE",
+            seed_advanced: false,
+            server_fiscal_no: None,
+            cancelled_cohort_count,
+            orphaned_shift_escalated: false,
+            document_state_after: None,
+        })
+    }
+
+    /// A ruling's report names the cancelled offline documents only when there are some.
+    #[test]
+    fn a_ruling_names_cancelled_documents_only_when_there_are_some() {
+        let (_, none) = outcome_text(&resolved(0));
+        assert_eq!(none, "Рішення записано. Каса тепер: онлайн.");
+        let (_, one) = outcome_text(&resolved(1));
+        assert!(
+            one.contains(
+                "Скасовано наступних офлайн-документів: 1 — покупцям їх треба пробити ще раз онлайн."
+            ),
+            "{one}"
+        );
+        let (_, three) = outcome_text(&resolved(3));
+        assert!(
+            three.contains("Скасовано наступних офлайн-документів: 3"),
+            "{three}"
+        );
+    }
+
+    /// The mode a register is left in reads in plain words in the report.
+    #[test]
+    fn a_reset_reports_the_mode_in_plain_words() {
+        let (tone, text) = outcome_text(&ActionOutcome::StopModeReset(ResetOutcome {
+            fiscal_number: "4000000001".into(),
+            docs_reset_count: 2,
+            mode_after: "GOING_ONLINE",
+        }));
+        assert_eq!(tone, Tone::Ok);
+        assert_eq!(
+            text,
+            "Стоп знято. Каса тепер: повертається онлайн. Лічильник утримань скинуто в \
+             документах: 2."
+        );
+    }
+}
