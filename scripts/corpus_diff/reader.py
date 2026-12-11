@@ -45,7 +45,7 @@ TEST_CASHIER = "corpus-cashier"
 SCHEMA_VERSION = "1.0"
 
 # ksef.DocType → what it is (U0 + the probe: C@T per DocType).
-DOC_SELL, DOC_RETURN, DOC_SERVICE, DOC_OPEN = 0, 1, 4, 8
+DOC_SELL, DOC_RETURN, DOC_SERVICE_IN, DOC_SERVICE, DOC_OPEN = 0, 1, 3, 4, 8
 DOC_OFFLINE_BEGIN, DOC_OFFLINE_END, DOC_CODES, DOC_Z = 9, 10, 12, 80
 
 
@@ -84,8 +84,17 @@ def receipt(chk, is_return: bool, forms_by_name: dict[str, int]) -> tuple[dict, 
     notes: list[str] = []
     ps, ds, ss, ms = chk.findall("P"), chk.findall("D"), chk.findall("S"), chk.findall("M")
     e = chk.find("E")
+    e_sm = xk(e.get("SM"), "E.SM")
     if not ps:
-        raise NotReconstructible("NO_LINES")
+        if ms or e_sm:
+            raise NotReconstructible("NO_LINES")
+        # An EMPTY receipt (no lines, no payment, total 0) that WebCheck sent and DPS
+        # accepted: send it as it is — whether the gateway takes it is the result.
+        notes.append("EMPTY_RECEIPT")
+        totals = {"sale_kopecks": 0, "return_kopecks": 0}
+        payload = {"direction": "RETURN" if is_return else "SALE", "goods": [],
+                   "payments": [], "totals": totals}
+        return payload, {"total": 0, "tax": [], "payments": []}, notes
     adj: Counter = Counter()
     per_line: Counter = Counter()
     for x in ds:
@@ -98,19 +107,33 @@ def receipt(chk, is_return: bool, forms_by_name: dict[str, int]) -> tuple[dict, 
         raise NotReconstructible("SEVERAL_ADJUSTMENTS_ON_A_LINE")
     if any(x.get("TR") not in (None, "0") for x in ds + ss):
         raise NotReconstructible("RECEIPT_LEVEL_ADJUSTMENT")
+    # Which form WebCheck wrote is decided per RECEIPT by its total (E.SM is what DPS
+    # accepted and the customer paid):
+    #   standard: P.SM is quantity × price, the D/S rows apply on top — E = ΣP − ΣD + ΣS;
+    #   netted:   P.SM is already the sum charged, the D/S rows are WebCheck's own residue
+    #             against ITS quantity × price — E = ΣP.
+    # Where both hold (no D/S, or ΣD = ΣS) the lines decide: a line whose P.SM is not
+    # quantity × price (rounded half-up) is netted.
+    p_sums = [xk(p.get("SM"), "P.SM") for p in ps]
+    fulls = [(xm(p.get("Q"), "P.Q") * xk(p.get("PRC"), "P.PRC") + 500) // 1000 for p in ps]
+    standard_total = sum(s + adj.get(p.get("N"), 0) for s, p in zip(p_sums, ps))
+    netted_total = sum(p_sums)
+    if standard_total == e_sm and netted_total == e_sm:
+        netted = any(s != f for s, f in zip(p_sums, fulls))
+    elif standard_total == e_sm:
+        netted = False
+    elif netted_total == e_sm:
+        netted = True
+    else:
+        raise NotReconstructible("TOTAL_UNEXPLAINED")
+    if netted and adj:
+        notes.append("NETTED_LINE_FORM")
     goods = []
     net_total = 0
-    netted_form = False
-    for p in ps:
-        q, prc, sm = xm(p.get("Q"), "P.Q"), xk(p.get("PRC"), "P.PRC"), xk(p.get("SM"), "P.SM")
-        full = (q * prc + 500) // 1000
-        a = adj.get(p.get("N"), 0)
-        if sm == full:
-            net = sm + a  # standard form: P.SM is the full price, D/S apply on top
-        elif sm == full + a:
-            net = sm  # netted form: P.SM already charged net, D/S informational
-            netted_form = True
-        else:
+    for p, sm, full in zip(ps, p_sums, fulls):
+        q, prc = xm(p.get("Q"), "P.Q"), xk(p.get("PRC"), "P.PRC")
+        net = sm if netted else sm + adj.get(p.get("N"), 0)
+        if not netted and sm != full:
             raise NotReconstructible("LINE_SUM_UNEXPLAINED")
         if net < 0:
             raise NotReconstructible("NEGATIVE_LINE")
@@ -141,11 +164,7 @@ def receipt(chk, is_return: bool, forms_by_name: dict[str, int]) -> tuple[dict, 
             "barcode": (p.get("CD") or "").strip() or None,
         })
         net_total += net
-    if netted_form:
-        notes.append("NETTED_LINE_FORM")
-    e_sm = xk(e.get("SM"), "E.SM")
-    if net_total != e_sm:
-        raise NotReconstructible("TOTAL_UNEXPLAINED")
+    assert net_total == e_sm
 
     payments = []
     wc_payments = []
@@ -271,7 +290,7 @@ def main(argv: list[str]) -> int:
                         rec["notes"] = notes
                         for n in notes:
                             notes_c[n] += 1
-                    elif doctype == DOC_SERVICE:
+                    elif doctype in (DOC_SERVICE_IN, DOC_SERVICE):  # C T=2 with I or O
                         o, i = chk.find("O"), chk.find("I")
                         if o is not None and i is None:
                             rec["kind"] = "SERVICE_OUT"
