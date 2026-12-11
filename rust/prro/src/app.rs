@@ -209,6 +209,9 @@ struct Inner {
     /// The write paths running detached from the request that started them
     /// ([`App::write_path_tasks`]).
     write_path_tasks: tokio_util::task::TaskTracker,
+    /// The self-update controller of the serving process (`update::controller`), attached by
+    /// `main` before the supervisor starts; unset for every other command and in tests.
+    updates: std::sync::OnceLock<Arc<crate::update::controller::UpdateController>>,
 }
 
 impl App {
@@ -392,8 +395,21 @@ impl App {
                 backoff_state: tokio::sync::Mutex::new(std::collections::HashMap::new()),
                 fn_write_gate: crate::runtime::fn_gate::FnWriteGate::new(),
                 write_path_tasks: tokio_util::task::TaskTracker::new(),
+                updates: std::sync::OnceLock::new(),
             }),
         })
+    }
+
+    /// Attach the self-update controller (once; a second attach is ignored). The supervisor
+    /// confirms a pending update through it before the boot reconciliation, runs its loop,
+    /// and hands it to the control channel and the admin page.
+    pub fn attach_updates(&self, controller: Arc<crate::update::controller::UpdateController>) {
+        let _ = self.inner.updates.set(controller);
+    }
+
+    /// The attached self-update controller, if any.
+    pub fn updates(&self) -> Option<&Arc<crate::update::controller::UpdateController>> {
+        self.inner.updates.get()
     }
 
     /// The write paths an ingress request started and that run DETACHED from it

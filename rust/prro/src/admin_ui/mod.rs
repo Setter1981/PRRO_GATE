@@ -206,9 +206,28 @@ struct Inner {
     /// The operator actions that change the ledger, run by the service
     /// (`operator_actions`); `None` — the "Обслуговування" page shows the state only.
     actions: Option<Arc<crate::operator_actions::ActionRunner>>,
+    /// The service's self-update controller (`update::controller`); `None` — the gateway
+    /// page shows no update block.
+    updates: Option<Arc<crate::update::controller::UpdateController>>,
 }
 
 impl AdminUiState {
+    /// Show the self-update on the gateway page, with its "install now" button, through the
+    /// service's own controller (the one the control channel answers `prro admin update`
+    /// with). Call on a freshly built state.
+    pub fn with_updates(
+        mut self,
+        updates: Option<Arc<crate::update::controller::UpdateController>>,
+    ) -> Self {
+        if let Some(inner) = Arc::get_mut(&mut self.inner) {
+            inner.updates = updates;
+        }
+        self
+    }
+
+    pub(crate) fn updates(&self) -> Option<&Arc<crate::update::controller::UpdateController>> {
+        self.inner.updates.as_ref()
+    }
     /// Let the page run the operator actions that change the ledger, through the service's
     /// own runner (the one its control channel uses). Call on a freshly built state.
     pub fn with_actions(mut self, runner: Arc<crate::operator_actions::ActionRunner>) -> Self {
@@ -277,6 +296,7 @@ impl AdminUiState {
                 settings: None,
                 settings_gate: tokio::sync::Mutex::new(()),
                 actions: None,
+                updates: None,
             }),
         }
     }
@@ -288,6 +308,7 @@ pub fn router(state: AdminUiState) -> Router {
     Router::new()
         .route("/", get(pages::overview))
         .route("/shliuz", get(gateway::page))
+        .route("/shliuz/onovlennia", post(gateway::install_update))
         .route(
             "/nova-kasa",
             get(settings::new_register_form).post(settings::new_register_post),

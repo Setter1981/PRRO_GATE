@@ -48,6 +48,83 @@ pub struct AppConfig {
     /// Optional; on by default on an OS-chosen loopback port.
     #[serde(default)]
     pub control: ControlCfg,
+
+    /// Self-update (`update`). Optional; OFF by default, and inert until a release key is
+    /// compiled into the binary (`update::manifest::RELEASE_PUBLIC_KEYS`).
+    #[serde(default)]
+    pub updates: UpdatesCfg,
+}
+
+/// `[updates]` — self-update (`update`, `docs/operations/self-update.md`).
+///
+/// Nothing here can switch the signature check off: a manifest is installed only when it is
+/// signed by a release key compiled into the binary.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct UpdatesCfg {
+    /// Master switch. `false` (the default): the update loop is not started and nothing is
+    /// fetched; the operator's `status` still answers.
+    pub enabled: bool,
+    /// Where the release manifest is (`http://` or `https://`); its signature is at the same
+    /// address plus `.sig`. NO default: an update source is only what the config names.
+    pub manifest_url: Option<String>,
+    /// How often the source is asked (seconds; clamped to 60 s … 1 day).
+    pub check_interval_secs: u64,
+    /// Where packages are downloaded and the pre-update backups kept. Default: `updates`
+    /// beside the main database.
+    pub staging_dir: Option<PathBuf>,
+    /// How the service hands over to the new program after the swap: `respawn` (start it
+    /// with the same arguments, then exit — a console or a scheduled-task start) or `exit`
+    /// (exit with code 75 for a service manager that starts the program again, e.g. systemd
+    /// `Restart=on-failure`). The Windows service always starts itself again through the
+    /// service manager.
+    pub restart: RestartMode,
+    /// How long the new program's pre-flight may take (seconds).
+    pub preflight_timeout_secs: u64,
+    /// How long the loop waits for work in flight to finish before it postpones to the next
+    /// check (seconds).
+    pub quiet_wait_secs: u64,
+}
+
+/// [`UpdatesCfg::restart`].
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum RestartMode {
+    Respawn,
+    Exit,
+}
+
+impl Default for UpdatesCfg {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            manifest_url: None,
+            check_interval_secs: 900,
+            staging_dir: None,
+            restart: RestartMode::Respawn,
+            preflight_timeout_secs: 180,
+            quiet_wait_secs: 60,
+        }
+    }
+}
+
+impl UpdatesCfg {
+    /// `check_interval_secs` clamped to 60 s … 1 day.
+    pub fn clamped_check_interval_secs(&self) -> u64 {
+        self.check_interval_secs.clamp(60, 86_400)
+    }
+
+    /// The staging directory: the configured one, or `updates` beside the main database.
+    pub fn staging_dir_for(&self, db_path: &std::path::Path) -> PathBuf {
+        match &self.staging_dir {
+            Some(dir) => dir.clone(),
+            None => db_path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(|p| p.join("updates"))
+                .unwrap_or_else(|| PathBuf::from("updates")),
+        }
+    }
 }
 
 /// `[control]` — the service's control channel (`runtime::control`).

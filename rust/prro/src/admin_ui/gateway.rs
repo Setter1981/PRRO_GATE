@@ -300,6 +300,93 @@ pub(super) async fn page(State(st): State<AdminUiState>, headers: HeaderMap) -> 
     ));
     body.push_str("</dl></div>");
 
+    if let Some(updates) = st.updates() {
+        body.push_str(&update_block(&updates.status(), &sess.csrf, None));
+    }
+
+    signed_in_page(&st, &sess, "Шлюз", false, &body).await
+}
+
+/// The self-update block: running version, staged version, state, last result, and the one
+/// button "install now" — the same action as `prro admin update install`.
+fn update_block(
+    s: &crate::update::controller::Status,
+    csrf: &str,
+    answer: Option<(Tone, &str)>,
+) -> String {
+    let dash = |v: &Option<String>| esc(v.as_deref().unwrap_or("—"));
+    let mut b = String::from("<h2 id=\"onovlennia\">Оновлення програми</h2><div class=\"card\">");
+    if let Some((tone, text)) = answer {
+        b.push_str(&format!("<p>{}</p>", badge(text, tone)));
+    }
+    b.push_str("<dl>");
+    b.push_str(&row(
+        "Працює версія",
+        &format!("<span class=\"mono\">{}</span>", esc(&s.running_version)),
+    ));
+    b.push_str(&row("Оновлення увімкнені", &yes_no(s.enabled)));
+    b.push_str(&row("Ключ випуску вбудовано", &yes_no(s.trusted_keys)));
+    b.push_str(&row(
+        "Завантажена версія",
+        &match (&s.staged_version, &s.staged_urgency) {
+            (Some(v), Some(u)) => format!("<span class=\"mono\">{}</span> ({})", esc(v), esc(u)),
+            _ => "—".to_string(),
+        },
+    ));
+    b.push_str(&row("Стан останнього оновлення", &dash(&s.state)));
+    b.push_str(&row("Чим завершилось", &dash(&s.state_result)));
+    b.push_str(&row("Остання перевірка", &dash(&s.last_check)));
+    b.push_str(&row("Результат перевірки", &dash(&s.last_result)));
+    b.push_str("</dl>");
+    if s.staged_version.is_some() {
+        b.push_str(&format!(
+            "<form method=\"post\" action=\"/shliuz/onovlennia\">\
+             <input type=\"hidden\" name=\"csrf\" value=\"{}\">\
+             <button type=\"submit\">Встановити зараз</button></form>\
+             <p class=\"small\">Лише якщо правила дозволяють: жоден документ не в дорозі; \
+             звичайне оновлення — лише коли всі зміни закриті.</p>",
+            esc(csrf)
+        ));
+    }
+    b.push_str("</div>");
+    b
+}
+
+/// `POST /shliuz/onovlennia` — "install now", through the service's update controller (the
+/// same `install` the command line runs: the same rules, no override).
+pub(super) async fn install_update(
+    State(st): State<AdminUiState>,
+    headers: HeaderMap,
+    axum::extract::Form(form): axum::extract::Form<std::collections::HashMap<String, String>>,
+) -> Response {
+    let Some(sess) = session(&st, &headers) else {
+        return to_login();
+    };
+    if !sess.csrf_ok(form.get("csrf").map(String::as_str)) {
+        return super::forbidden("Форма застаріла або підроблена. Оновіть сторінку.");
+    }
+    let Some(updates) = st.updates().cloned() else {
+        return super::pages::not_found().await;
+    };
+    let answer = updates.install().await;
+    let (tone, text) = match &answer {
+        Ok(line) => (Tone::Ok, line.as_str()),
+        Err(line) => (Tone::Warn, line.as_str()),
+    };
+    crate::update::audit(
+        &st.inner.main,
+        crate::operator_actions::OPERATOR_ACTION_EVENT,
+        crate::db::models::enums::Severity::Info,
+        &serde_json::json!({
+            "command": "update install", "via": "admin_ui",
+            "actor": super::AUDIT_ACTOR, "ok": answer.is_ok(),
+        }),
+    )
+    .await;
+    let body = format!(
+        "<h1>Шлюз</h1>{}",
+        update_block(&updates.status(), &sess.csrf, Some((tone, text)))
+    );
     signed_in_page(&st, &sess, "Шлюз", false, &body).await
 }
 

@@ -401,6 +401,13 @@ where
         }
     }
 
+    // Self-update: a new program awaiting confirmation confirms HERE — the core has started
+    // (migrations, integrity), the registry is built, and nothing has yet been reconciled,
+    // sent or served. From here on it is never rolled back (`update::apply`).
+    if let Some(updates) = app.updates() {
+        updates.confirm_if_pending(app.db()).await?;
+    }
+
     // ── 5c: boot crash-recovery ONCE, before any live loop ──
     // A FRESH per-FN fn_sign for this one-shot pass (build_fn_sign stamps
     // signingTime = now()).  Held in a LOCAL that outlives the reconcile
@@ -678,6 +685,24 @@ where
         app.clone(),
         live.clone(),
     ));
+    // Self-update: what `install` judges by (this service's write paths, ledger and operator
+    // actions), and the loop — only with `[updates] enabled = true`.
+    let updates = app.updates().cloned();
+    if let Some(updates) = &updates {
+        updates.attach(
+            Arc::new(crate::update::controller::ServiceProbe::new(
+                app.clone(),
+                actions.clone(),
+            )),
+            app.db().clone(),
+        );
+        if updates.enabled() {
+            tasks.push(SupervisedTask::runs_until_shutdown(
+                "updates",
+                Arc::clone(updates).spawn_loop(shutdown_rx.clone()),
+            ));
+        }
+    }
     let control_enabled = control_listener.is_some();
     if let Some(listener) = control_listener {
         let bound = listener
@@ -689,7 +714,8 @@ where
             actions.clone(),
             published.key(),
             app.db().clone(),
-        );
+        )
+        .with_updates(updates.clone());
         tracing::info!(
             target: "prro::runtime::supervisor",
             %bound,
@@ -721,7 +747,8 @@ where
         .with_settings(crate::admin_ui::AdminSettings::production(
             app.config().clone(),
         ))
-        .with_actions(actions.clone());
+        .with_actions(actions.clone())
+        .with_updates(updates.clone());
         tracing::info!(
             target: "prro::runtime::supervisor",
             %bound,

@@ -26,8 +26,14 @@
 //!   the admin page.
 //! * [`restart`] — how the process hands over to the new program.
 
+pub mod apply;
+pub mod controller;
 pub mod decision;
+pub mod fetch;
 pub mod manifest;
+pub mod preflight;
+pub mod restart;
+pub mod state;
 
 pub use manifest::{Release, Trust, Urgency, Version};
 

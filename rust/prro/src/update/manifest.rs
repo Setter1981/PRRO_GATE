@@ -249,8 +249,23 @@ pub fn to_hex(bytes: &[u8]) -> String {
 fn parse_signature(text: &str) -> Result<[u8; 64], Refusal> {
     let mut words = text.split_whitespace();
     match (words.next(), words.next(), words.next()) {
-        (Some("ed25519"), Some(hex), None) => from_hex::<64>(hex).ok_or(Refusal::MalformedSignature),
+        (Some("ed25519"), Some(hex), None) => {
+            from_hex::<64>(hex).ok_or(Refusal::MalformedSignature)
+        }
         _ => Err(Refusal::MalformedSignature),
+    }
+}
+
+/// Does the signature file's text verify `bytes` with `public_key`? (The bare signature
+/// check — no trust policy; the release tool uses it to check what it just signed.)
+pub fn signature_verifies(public_key: &[u8; 32], bytes: &[u8], signature_text: &str) -> bool {
+    match parse_signature(signature_text) {
+        Ok(signature) => {
+            ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, public_key)
+                .verify(bytes, &signature)
+                .is_ok()
+        }
+        Err(_) => false,
     }
 }
 
@@ -263,12 +278,11 @@ pub fn verify_manifest(
     if trust.keys.is_empty() {
         return Err(Refusal::NoTrustedKey);
     }
-    let signature = parse_signature(signature_text)?;
-    let signed_by_a_release_key = trust.keys.iter().any(|key| {
-        ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, key)
-            .verify(manifest_bytes, &signature)
-            .is_ok()
-    });
+    parse_signature(signature_text)?;
+    let signed_by_a_release_key = trust
+        .keys
+        .iter()
+        .any(|key| signature_verifies(key, manifest_bytes, signature_text));
     if !signed_by_a_release_key {
         return Err(Refusal::BadSignature);
     }
@@ -498,7 +512,11 @@ mod tests {
         // A tampered signature too.
         let mut bad_sig = sig.clone().into_bytes();
         let last_hex = bad_sig.len() - 2; // before the newline
-        bad_sig[last_hex] = if bad_sig[last_hex] == b'0' { b'1' } else { b'0' };
+        bad_sig[last_hex] = if bad_sig[last_hex] == b'0' {
+            b'1'
+        } else {
+            b'0'
+        };
         assert_eq!(
             verify_manifest(
                 &trust(&f, "0.1.0"),

@@ -74,6 +74,19 @@ enum Cmd {
         #[command(subcommand)]
         cmd: ServiceCmd,
     },
+    /// Self-update's pre-flight, run by the OLD program on the NEW one before the swap:
+    /// starts the core against COPIES of the databases (config, migrations, integrity), prints
+    /// one verdict line, exits 0 / non-zero. FROZEN CONTRACT (`prro::update::preflight`).
+    UpdatePreflight {
+        #[arg(long)]
+        config: PathBuf,
+        /// The copy of the main database (migrated by the pre-flight).
+        #[arg(long)]
+        db: PathBuf,
+        /// The copy of the secure database (migrated by the pre-flight).
+        #[arg(long)]
+        secure_db: PathBuf,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -105,6 +118,33 @@ enum ServiceCmd {
         #[arg(long, default_value = prro::runtime::service::DEFAULT_SERVICE_NAME)]
         name: String,
     },
+    /// Self-update's helper: wait until the service has stopped, then start it (the service
+    /// manager does not start again a service that stopped by itself). Started by the service
+    /// after an update was put in place or rolled back.
+    #[command(hide = true)]
+    StartAgain {
+        #[arg(long, default_value = prro::runtime::service::DEFAULT_SERVICE_NAME)]
+        name: String,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum UpdateCmd {
+    /// The running version, the staged one, the state of the last update, the last result.
+    Status {
+        #[arg(long)]
+        config: PathBuf,
+    },
+    /// Ask the update source now; a newer signed release is downloaded and staged.
+    Check {
+        #[arg(long)]
+        config: PathBuf,
+    },
+    /// Install the staged release now, if the rules allow.
+    Install {
+        #[arg(long)]
+        config: PathBuf,
+    },
 }
 
 /// The commands that change the ledger — `reset-stop-mode`, `recheck-tip`, `check-held`,
@@ -115,6 +155,14 @@ enum ServiceCmd {
 /// nothing (`prro::operator_actions`).
 #[derive(Subcommand, Debug)]
 enum AdminCmd {
+    /// Self-update (`docs/operations/self-update.md`): `status`, `check` (ask the update
+    /// source now), `install` (now, if the rules allow — never over a document in flight; a
+    /// normal update never over an open shift). Answered by the RUNNING service; with the
+    /// service stopped only `status` answers.
+    Update {
+        #[command(subcommand)]
+        cmd: UpdateCmd,
+    },
     /// **M3b W12 Hardening Phase 2a.2 / REC-1 Tier 3 (2026-05-24)** —
     /// reset STOP_MODE for a specific fiscal_number.  Use after
     /// operator-verified resolution of the root cause that triggered
@@ -693,16 +741,6 @@ async fn boot_from_path_or_exit(config: &std::path::Path) -> App {
     }
 }
 
-/// As [`boot_from_path_or_exit`], for the Windows service: the caller records the failure
-/// in the log and reports the service as stopped — a service has no console to print to.
-#[cfg(windows)]
-async fn boot_from_path(config: &std::path::Path) -> Result<App, prro::BootError> {
-    let text = std::fs::read_to_string(config)?;
-    let cfg =
-        AppConfig::from_toml(&text).map_err(|e| prro::BootError::ConfigParse(e.to_string()))?;
-    App::boot(cfg).await
-}
-
 /// Listen for a graceful-shutdown signal from NOW ON; the returned future resolves on it.
 ///
 /// On Unix, SIGINT or SIGTERM (systemd / docker stop default). The handlers are installed by
@@ -754,26 +792,177 @@ async fn ledger_action(
     }
 }
 
-/// Boot and serve until `stop` resolves — what `prro serve` does in a console and what the
-/// Windows service does under the service manager.
-async fn serve(app: App, stop: impl std::future::Future<Output = ()> + Send) -> anyhow::Result<()> {
-    if app.config().supervisor.enabled {
-        // RS-1 M3 — runtime supervisor (composition root + boot
-        // recovery + drain/probe loops).  Gated by config; default
-        // off → the M1-idle branch below, byte-identical to before.
-        tracing::info!(
-            version = env!("CARGO_PKG_VERSION"),
-            "prro starting (M3 — supervisor enabled)"
-        );
-        prro::runtime::supervisor::run(app, stop).await
-    } else {
-        tracing::info!(
-            version = env!("CARGO_PKG_VERSION"),
-            "prro listening (M1 — idle; supervisor disabled)"
-        );
+/// What the caller of [`serve_gateway`] does when it returns.
+enum AfterServe {
+    /// Stopped as asked.
+    Stopped,
+    /// Another program is now in place (an update was swapped in, or rolled back at start):
+    /// hand over to it (`prro::update::restart`).
+    HandOver {
+        mode: prro::update::restart::RestartMode,
+        program: PathBuf,
+    },
+}
+
+/// A serving failure: the exit code and what to tell the operator.
+type ServeFailure = (i32, String);
+
+/// Resolves once the watch says "stop".
+async fn stop_seen(rx: &mut tokio::sync::watch::Receiver<bool>) {
+    while !*rx.borrow_and_update() {
+        if rx.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+/// Roll a new program back after a start that did not confirm.
+async fn roll_back_failed_start(
+    layout: &prro::update::apply::Layout,
+    why: &str,
+) -> Result<(), ServeFailure> {
+    let state = prro::update::state::load(&layout.state_file())
+        .map_err(|e| (70, format!("update state file: {e}")))?
+        .ok_or_else(|| {
+            (
+                70,
+                "update state file vanished during the start".to_string(),
+            )
+        })?;
+    prro::update::apply::rollback(layout, state, why)
+        .await
+        .map_err(|e| (70, format!("ROLLBACK FAILED: {e}")))
+}
+
+/// Serve until `stop` resolves — what `prro serve` does in a console and what the Windows
+/// service does under the service manager — with the self-update around it:
+///
+/// * before anything binds or migrates, the update's start-up side (`update::apply::
+///   on_start`): repair an interrupted swap, count a new program's attempt, or roll back;
+/// * a new program confirms inside the supervisor, before the boot reconciliation and the
+///   first request; a start that ends before that rolls it back;
+/// * an install asked for by the update loop or the operator stops the service through its
+///   ordinary graceful stop (invariant #9), then installs (`update::apply::install`); if
+///   nothing was swapped the service starts again on this program.
+async fn serve_gateway<S>(
+    config_path: &std::path::Path,
+    stop: S,
+) -> Result<AfterServe, ServeFailure>
+where
+    S: std::future::Future<Output = ()> + Send + 'static,
+{
+    use prro::update::apply::{self, InstallOptions, InstallOutcome, Layout, StartAction};
+    use prro::update::controller::UpdateController;
+    use prro::update::Trust;
+
+    let cfg = (|| -> Result<AppConfig, prro::BootError> {
+        let text = std::fs::read_to_string(config_path)?;
+        AppConfig::from_toml(&text).map_err(|e| prro::BootError::ConfigParse(e.to_string()))
+    })()
+    .map_err(|e| (e.exit_code(), e.to_string()))?;
+    let layout = Layout::for_running_program(&cfg)
+        .map_err(|e| (70, format!("the program's own path: {e}")))?;
+    let hand_over = AfterServe::HandOver {
+        mode: cfg.updates.restart,
+        program: layout.exe.clone(),
+    };
+    // Self-update (f)(g): BEFORE anything binds or any migration runs.
+    let start = apply::on_start(&layout).await.map_err(|e| (70, e))?;
+    if start == StartAction::RolledBack {
+        return Ok(hand_over);
+    }
+    let mut confirm_pending = start == StartAction::ConfirmAfterBoot;
+
+    // The stop, seen by every serving round (an install that changed nothing serves again).
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    tokio::spawn(async move {
         stop.await;
-        drop(app);
-        Ok(())
+        let _ = stop_tx.send(true);
+    });
+
+    loop {
+        let app = match App::boot(cfg.clone()).await {
+            Ok(app) => app,
+            Err(e) if confirm_pending => {
+                roll_back_failed_start(&layout, &format!("the new program did not start: {e}"))
+                    .await?;
+                return Ok(hand_over);
+            }
+            Err(e) => return Err((e.exit_code(), format!("boot failed: {e}"))),
+        };
+        let controller = UpdateController::new(
+            cfg.updates.clone(),
+            layout.clone(),
+            Trust::production(),
+            config_path.to_path_buf(),
+        );
+        controller.set_confirm_pending(confirm_pending);
+        app.attach_updates(controller.clone());
+        let result = if app.config().supervisor.enabled {
+            // RS-1 M3 — runtime supervisor (composition root + boot
+            // recovery + drain/probe loops).  Gated by config; default
+            // off → the M1-idle branch below, byte-identical to before.
+            tracing::info!(
+                version = env!("CARGO_PKG_VERSION"),
+                "prro starting (M3 — supervisor enabled)"
+            );
+            let mut rx = stop_rx.clone();
+            let asked = controller.clone();
+            let shutdown = async move {
+                tokio::select! {
+                    () = stop_seen(&mut rx) => {}
+                    () = asked.install_requested() => {}
+                }
+            };
+            prro::runtime::supervisor::run(app, shutdown).await
+        } else {
+            tracing::info!(
+                version = env!("CARGO_PKG_VERSION"),
+                "prro listening (M1 — idle; supervisor disabled)"
+            );
+            // Nothing is served: a pending update is confirmed at once.
+            let confirmed = controller.confirm_if_pending(app.db()).await;
+            if confirmed.is_ok() {
+                stop_seen(&mut stop_rx.clone()).await;
+            }
+            drop(app);
+            confirmed
+        };
+        // A new program that stopped before it confirmed is rolled back.
+        if confirm_pending && apply::awaiting_confirmation(&layout) {
+            let why = match &result {
+                Err(e) => format!("the new program stopped before it confirmed: {e:#}"),
+                Ok(()) => "the new program stopped before it confirmed".to_string(),
+            };
+            roll_back_failed_start(&layout, &why).await?;
+            return Ok(hand_over);
+        }
+        confirm_pending = false;
+        result.map_err(|e| (1, format!("{e:#}")))?;
+        if *stop_rx.borrow() {
+            return Ok(AfterServe::Stopped);
+        }
+        let Some(staged) = controller.take_install_request() else {
+            return Ok(AfterServe::Stopped);
+        };
+        let options = InstallOptions {
+            config_path: config_path.to_path_buf(),
+            preflight_timeout: std::time::Duration::from_secs(cfg.updates.preflight_timeout_secs),
+            from_version: Trust::production().running(),
+            interrupt_after: None,
+        };
+        match apply::install(&layout, &staged, &options).await {
+            InstallOutcome::Swapped => return Ok(hand_over),
+            InstallOutcome::NotInstalled(reason) => {
+                tracing::warn!(%reason, "the update was not installed; serving again on this program");
+            }
+            InstallOutcome::Interrupted(step) => {
+                return Err((70, format!("install interrupted after {step:?}")));
+            }
+        }
+        if *stop_rx.borrow() {
+            return Ok(AfterServe::Stopped);
+        }
     }
 }
 
@@ -803,6 +992,10 @@ fn service_setup(cmd: ServiceCmd) -> Result<String, prro::runtime::service::Serv
                 ))
             }
             ServiceCmd::Run { .. } => Err(service::ServiceError::NotStartedByServiceManager),
+            ServiceCmd::StartAgain { name } => {
+                service::windows::start_again(&name, std::time::Duration::from_secs(300))?;
+                Ok(format!("SERVICE_STARTED_AGAIN OK name={name}"))
+            }
         }
     }
     #[cfg(not(windows))]
@@ -854,18 +1047,21 @@ fn run_as_service(
             }
         };
         let code = runtime.block_on(async {
-            let app = match boot_from_path(&config).await {
-                Ok(app) => app,
-                Err(boot_err) => {
-                    tracing::error!(error = %boot_err, "boot failed; the service stops");
-                    return u32::try_from(boot_err.exit_code()).unwrap_or(1).max(1);
+            match serve_gateway(&config, stop.wait()).await {
+                Ok(AfterServe::Stopped) => 0,
+                // The service manager does not start again a service that stopped by itself:
+                // a detached helper of the program now in place starts it once it has stopped.
+                Ok(AfterServe::HandOver { program, .. }) => {
+                    match prro::update::restart::start_service_again_later(&program, &service_name)
+                    {
+                        Ok(()) => tracing::info!("another program is in place; the service starts again"),
+                        Err(error) => tracing::error!(%error, "could not start the helper that starts the service again"),
+                    }
+                    0
                 }
-            };
-            match serve(app, stop.wait()).await {
-                Ok(()) => 0,
-                Err(error) => {
-                    tracing::error!(error = %format!("{error:#}"), "the gateway stopped with an error");
-                    1
+                Err((code, message)) => {
+                    tracing::error!(error = %message, "the gateway stopped with an error");
+                    u32::try_from(code).unwrap_or(1).max(1)
                 }
             }
         });
@@ -960,10 +1156,31 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             Ok(())
         }
         Cmd::Serve { config } => {
-            let app = boot_from_path_or_exit(&config).await;
             // Listening before anything binds: a stop that arrives while the service is still
             // starting is a graceful stop, not the system's default for SIGTERM.
-            serve(app, shutdown_signal()).await
+            match serve_gateway(&config, shutdown_signal()).await {
+                Ok(AfterServe::Stopped) => Ok(()),
+                Ok(AfterServe::HandOver { mode, program }) => {
+                    prro::update::restart::hand_over_and_exit(mode, &program)
+                }
+                Err((code, message)) => {
+                    eprintln!("prro: {message}");
+                    std::process::exit(code);
+                }
+            }
+        }
+        Cmd::UpdatePreflight {
+            config,
+            db,
+            secure_db,
+        } => {
+            let verdict = prro::update::preflight::run(&config, &db, &secure_db).await;
+            println!("{}", verdict.line());
+            if verdict.ok {
+                Ok(())
+            } else {
+                std::process::exit(1)
+            }
         }
         Cmd::Service { cmd } => match service_setup(cmd) {
             Ok(done) => {
@@ -976,6 +1193,20 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             }
         },
         Cmd::Admin { cmd } => match cmd {
+            AdminCmd::Update { cmd } => {
+                use prro::update::controller::UpdateRequest;
+                let (config, request) = match cmd {
+                    UpdateCmd::Status { config } => (config, UpdateRequest::Status),
+                    UpdateCmd::Check { config } => (config, UpdateRequest::Check),
+                    UpdateCmd::Install { config } => (config, UpdateRequest::Install),
+                };
+                let report = prro::update::controller::run_command(&config, request).await;
+                report.print();
+                match report.exit_code {
+                    0 => Ok(()),
+                    code => std::process::exit(code),
+                }
+            }
             AdminCmd::ResetStopMode {
                 config,
                 fiscal_number,

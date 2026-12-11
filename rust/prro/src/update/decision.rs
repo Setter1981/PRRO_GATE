@@ -125,15 +125,14 @@ pub fn decide(urgency: Urgency, s: &Snapshot) -> Decision {
 /// every register. Pool reads only.
 pub async fn read_ledger(pool: &SqlitePool) -> sqlx::Result<(u64, Vec<(String, String)>)> {
     let states = DOCUMENT_STATES_IN_FLIGHT.map(|s| s.as_str());
-    let documents: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM fiscal_documents WHERE state IN (?, ?, ?, ?)",
-    )
-    .bind(states[0])
-    .bind(states[1])
-    .bind(states[2])
-    .bind(states[3])
-    .fetch_one(pool)
-    .await?;
+    let documents: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM fiscal_documents WHERE state IN (?, ?, ?, ?)")
+            .bind(states[0])
+            .bind(states[1])
+            .bind(states[2])
+            .bind(states[3])
+            .fetch_one(pool)
+            .await?;
     // The same rule as `shifts::unclosed_shift_state_for_fn`, for every register at once.
     let shifts: Vec<(String, String)> = sqlx::query_as(
         "SELECT fiscal_number, state FROM shifts WHERE state NOT IN ('CLOSED', 'ERROR') \
@@ -181,9 +180,9 @@ mod tests {
                             let got = decide(urgency, &s);
                             let anything_in_flight = writes || docs || actions;
                             let expected = match (urgency, shift.is_some()) {
-                                (Urgency::Normal, true) => Decision::WaitForShiftsToClose(vec![
-                                    "4000000001".to_string(),
-                                ]),
+                                (Urgency::Normal, true) => {
+                                    Decision::WaitForShiftsToClose(vec!["4000000001".to_string()])
+                                }
                                 _ if anything_in_flight => {
                                     let mut busy = Vec::new();
                                     if writes {
@@ -238,23 +237,33 @@ mod tests {
         let r = decide(Urgency::Urgent, &snapshot(None, true, true, true))
             .reason()
             .unwrap();
-        assert!(r.contains("being issued") && r.contains("not yet signed") && r.contains("operator"));
-        let r = decide(Urgency::Normal, &snapshot(Some("OPENED"), false, false, false))
-            .reason()
-            .unwrap();
+        assert!(
+            r.contains("being issued") && r.contains("not yet signed") && r.contains("operator")
+        );
+        let r = decide(
+            Urgency::Normal,
+            &snapshot(Some("OPENED"), false, false, false),
+        )
+        .reason()
+        .unwrap();
         assert!(r.contains("4000000001"));
     }
 
     #[test]
     fn the_in_flight_states_are_the_pre_sign_states_and_the_send_marker() {
-        let names: Vec<&str> = DOCUMENT_STATES_IN_FLIGHT.iter().map(|s| s.as_str()).collect();
+        let names: Vec<&str> = DOCUMENT_STATES_IN_FLIGHT
+            .iter()
+            .map(|s| s.as_str())
+            .collect();
         assert_eq!(names, ["PREPARED", "SIGNED", "ENCRYPTED", "SENDING"]);
     }
 
     #[tokio::test]
     async fn the_ledger_read_counts_every_register() {
         let dir = tempfile::tempdir().unwrap();
-        let pool = crate::db::open_pool(&dir.path().join("m.db")).await.unwrap();
+        let pool = crate::db::open_pool(&dir.path().join("m.db"))
+            .await
+            .unwrap();
         assert_eq!(read_ledger(&pool).await.unwrap(), (0, vec![]));
         pool.close().await;
     }

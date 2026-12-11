@@ -1,0 +1,364 @@
+//! The update source and the download.
+//!
+//! Only the address `[updates] manifest_url` names is ever asked — there is no default, and
+//! nothing here knows any other address. The manifest and its signature are small and capped;
+//! the package is downloaded into the staging directory as `<name>.part`, RESUMED after a
+//! break with an HTTP `Range` request (a server that answers `200` instead of `206` sends the
+//! whole file again, which is fine), after a free-space check. Only a package whose size and
+//! SHA-256 match the signed manifest is renamed to its final name ([`staged_package_path`]).
+//!
+//! Blocking (`ureq`): the update loop calls these through `spawn_blocking`.
+
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use super::manifest::{verify_package, Refusal, Release};
+
+/// Largest manifest accepted.
+pub const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
+/// Largest signature file accepted.
+pub const MAX_SIGNATURE_BYTES: u64 = 1024;
+/// Free space kept beyond what the download itself needs.
+pub const FREE_SPACE_MARGIN_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Why a check or a download did not get a verified package.
+#[derive(Debug, thiserror::Error)]
+pub enum FetchError {
+    #[error("{0}")]
+    Refused(#[from] Refusal),
+    #[error("{url}: {reason}")]
+    Http { url: String, reason: String },
+    #[error("staging directory {path}: {reason}")]
+    Io { path: PathBuf, reason: String },
+    #[error("not enough free space in {path}: {needed} bytes needed, {available} available")]
+    NoSpace {
+        path: PathBuf,
+        needed: u64,
+        available: u64,
+    },
+}
+
+fn agent() -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(10))
+        .timeout_read(Duration::from_secs(60))
+        .build()
+}
+
+fn get_capped(url: &str, cap: u64) -> Result<Vec<u8>, FetchError> {
+    let http = |reason: String| FetchError::Http {
+        url: url.to_string(),
+        reason,
+    };
+    let resp = agent().get(url).call().map_err(|e| http(e.to_string()))?;
+    let mut body = Vec::new();
+    resp.into_reader()
+        .take(cap + 1)
+        .read_to_end(&mut body)
+        .map_err(|e| http(e.to_string()))?;
+    if body.len() as u64 > cap {
+        return Err(http(format!("larger than {cap} bytes")));
+    }
+    Ok(body)
+}
+
+/// The manifest's bytes and its signature file's text: `<manifest_url>` and
+/// `<manifest_url>.sig`.
+pub fn fetch_manifest(manifest_url: &str) -> Result<(Vec<u8>, String), FetchError> {
+    let manifest = get_capped(manifest_url, MAX_MANIFEST_BYTES)?;
+    let sig_url = format!("{manifest_url}.sig");
+    let sig = get_capped(&sig_url, MAX_SIGNATURE_BYTES)?;
+    let sig =
+        String::from_utf8(sig).map_err(|_| FetchError::Refused(Refusal::MalformedSignature))?;
+    Ok((manifest, sig))
+}
+
+/// Where the package is: an absolute `http(s)://` address as it is, a bare name beside the
+/// manifest.
+pub fn package_url(manifest_url: &str, package_url: &str) -> String {
+    if package_url.starts_with("http://") || package_url.starts_with("https://") {
+        return package_url.to_string();
+    }
+    match manifest_url.rfind('/') {
+        Some(i) => format!(
+            "{}/{}",
+            &manifest_url[..i],
+            package_url.trim_start_matches('/')
+        ),
+        None => package_url.to_string(),
+    }
+}
+
+/// The final name of a verified package of `release` in `staging`.
+pub fn staged_package_path(staging: &Path, release: &Release) -> PathBuf {
+    staging.join(format!("prro-{}.pkg", release.version))
+}
+
+fn io_err(path: &Path, e: impl std::fmt::Display) -> FetchError {
+    FetchError::Io {
+        path: path.to_path_buf(),
+        reason: e.to_string(),
+    }
+}
+
+/// Bytes free for this process in `dir` (seam for tests: `space` below).
+pub fn available_space(dir: &Path) -> std::io::Result<u64> {
+    fs4::available_space(dir)
+}
+
+/// Download `release`'s package from `url` into `staging`, resuming a `.part` left by an
+/// earlier try, and verify it. Returns the verified package's path. A package already there
+/// and verified is not downloaded again.
+pub fn download(
+    url: &str,
+    staging: &Path,
+    release: &Release,
+    space: &dyn Fn(&Path) -> std::io::Result<u64>,
+) -> Result<PathBuf, FetchError> {
+    std::fs::create_dir_all(staging).map_err(|e| io_err(staging, e))?;
+    let final_path = staged_package_path(staging, release);
+    if final_path.exists() {
+        match verify_package(&final_path, release) {
+            Ok(()) => return Ok(final_path),
+            Err(_) => std::fs::remove_file(&final_path).map_err(|e| io_err(&final_path, e))?,
+        }
+    }
+    let part = super::state::with_suffix(&final_path, ".part");
+    let mut have = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
+    if have > release.package_size {
+        std::fs::remove_file(&part).map_err(|e| io_err(&part, e))?;
+        have = 0;
+    }
+    let needed = release.package_size - have + FREE_SPACE_MARGIN_BYTES;
+    let available = space(staging).map_err(|e| io_err(staging, e))?;
+    if available < needed {
+        return Err(FetchError::NoSpace {
+            path: staging.to_path_buf(),
+            needed,
+            available,
+        });
+    }
+    if have < release.package_size {
+        let http = |reason: String| FetchError::Http {
+            url: url.to_string(),
+            reason,
+        };
+        let mut req = agent().get(url);
+        if have > 0 {
+            req = req.set("Range", &format!("bytes={have}-"));
+        }
+        let resp = req.call().map_err(|e| http(e.to_string()))?;
+        let resumed = resp.status() == 206 && have > 0;
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(resumed)
+            .write(true)
+            .truncate(!resumed)
+            .open(&part)
+            .map_err(|e| io_err(&part, e))?;
+        let start = if resumed { have } else { 0 };
+        let mut reader = resp.into_reader().take(release.package_size - start);
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            let n = reader.read(&mut buf).map_err(|e| http(e.to_string()))?;
+            if n == 0 {
+                break;
+            }
+            file.write_all(&buf[..n]).map_err(|e| io_err(&part, e))?;
+        }
+        file.sync_all().map_err(|e| io_err(&part, e))?;
+    }
+    match verify_package(&part, release) {
+        Ok(()) => {}
+        // A short file stays for the next try to resume; a wrong one is thrown away.
+        Err(Refusal::SizeMismatch { actual, expected }) if actual < expected => {
+            return Err(FetchError::Http {
+                url: url.to_string(),
+                reason: format!("the download stopped at {actual} of {expected} bytes"),
+            })
+        }
+        Err(refusal) => {
+            let _ = std::fs::remove_file(&part);
+            return Err(FetchError::Refused(refusal));
+        }
+    }
+    std::fs::rename(&part, &final_path).map_err(|e| io_err(&final_path, e))?;
+    super::state::sync_dir_of(&final_path);
+    Ok(final_path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::update::manifest::{Urgency, Version};
+    use sha2::{Digest, Sha256};
+    use wiremock::matchers::{header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    fn release_for(bytes: &[u8]) -> Release {
+        Release {
+            version: Version {
+                major: 0,
+                minor: 2,
+                patch: 0,
+            },
+            urgency: Urgency::Normal,
+            package_url: "pkg".into(),
+            package_size: bytes.len() as u64,
+            package_sha256: Sha256::digest(bytes).into(),
+            min_from_version: None,
+            issued_at: "x".into(),
+            notes: String::new(),
+            target: "t".into(),
+        }
+    }
+
+    fn plenty(_: &Path) -> std::io::Result<u64> {
+        Ok(u64::MAX / 2)
+    }
+
+    fn package_bytes() -> Vec<u8> {
+        (0..200_000u32).map(|i| (i % 251) as u8).collect()
+    }
+
+    #[test]
+    fn package_urls_resolve_beside_the_manifest() {
+        assert_eq!(
+            package_url("https://u.example/rel/manifest.json", "prro.exe"),
+            "https://u.example/rel/prro.exe"
+        );
+        assert_eq!(
+            package_url("https://u.example/rel/manifest.json", "https://cdn/x.exe"),
+            "https://cdn/x.exe"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_truncated_download_is_resumed_with_a_range_request() {
+        let bytes = package_bytes();
+        let cut = 70_001usize;
+        let server = MockServer::start().await;
+        // Only a Range request for exactly the missing tail is answered with it.
+        Mock::given(method("GET"))
+            .and(path("/pkg"))
+            .and(header("Range", format!("bytes={cut}-").as_str()))
+            .respond_with(ResponseTemplate::new(206).set_body_bytes(bytes[cut..].to_vec()))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let release = release_for(&bytes);
+        let part =
+            crate::update::state::with_suffix(&staged_package_path(dir.path(), &release), ".part");
+        std::fs::write(&part, &bytes[..cut]).unwrap();
+        let url = format!("{}/pkg", server.uri());
+        let staging = dir.path().to_path_buf();
+        let r = release.clone();
+        let got = tokio::task::spawn_blocking(move || download(&url, &staging, &r, &plenty))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(std::fs::read(&got).unwrap(), bytes);
+        assert!(!part.exists());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_cut_connection_leaves_a_part_that_the_next_try_finishes() {
+        let bytes = package_bytes();
+        let server = MockServer::start().await;
+        // The first answer stops short (the server sends only part of the body).
+        Mock::given(method("GET"))
+            .and(path("/pkg"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(bytes[..1000].to_vec()))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/pkg"))
+            .and(header("Range", "bytes=1000-"))
+            .respond_with(ResponseTemplate::new(206).set_body_bytes(bytes[1000..].to_vec()))
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let release = release_for(&bytes);
+        let url = format!("{}/pkg", server.uri());
+        let (u, s, r) = (url.clone(), dir.path().to_path_buf(), release.clone());
+        let first = tokio::task::spawn_blocking(move || download(&u, &s, &r, &plenty))
+            .await
+            .unwrap();
+        assert!(matches!(first, Err(FetchError::Http { .. })), "{first:?}");
+        let (u, s, r) = (url, dir.path().to_path_buf(), release.clone());
+        let second = tokio::task::spawn_blocking(move || download(&u, &s, &r, &plenty))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(std::fs::read(second).unwrap(), bytes);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_package_with_another_hash_is_thrown_away() {
+        let bytes = package_bytes();
+        let mut evil = bytes.clone();
+        evil[5] ^= 0xFF;
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/pkg"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(evil))
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let release = release_for(&bytes);
+        let (u, s, r) = (
+            format!("{}/pkg", server.uri()),
+            dir.path().to_path_buf(),
+            release.clone(),
+        );
+        let got = tokio::task::spawn_blocking(move || download(&u, &s, &r, &plenty))
+            .await
+            .unwrap();
+        assert!(
+            matches!(got, Err(FetchError::Refused(Refusal::HashMismatch))),
+            "{got:?}"
+        );
+        assert!(!staged_package_path(dir.path(), &release).exists());
+        let part =
+            crate::update::state::with_suffix(&staged_package_path(dir.path(), &release), ".part");
+        assert!(!part.exists());
+    }
+
+    #[test]
+    fn no_download_without_free_space() {
+        let bytes = package_bytes();
+        let dir = tempfile::tempdir().unwrap();
+        let release = release_for(&bytes);
+        let full = |_: &Path| -> std::io::Result<u64> { Ok(10) };
+        // The address is never asked: the check comes first.
+        let got = download("http://127.0.0.1:9/never", dir.path(), &release, &full);
+        assert!(matches!(got, Err(FetchError::NoSpace { .. })), "{got:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_manifest_and_its_signature_are_fetched_from_the_configured_address_only() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rel/manifest.json"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"{}".to_vec()))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rel/manifest.json.sig"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("ed25519 00"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let url = format!("{}/rel/manifest.json", server.uri());
+        let (m, s) = tokio::task::spawn_blocking(move || fetch_manifest(&url))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(m, b"{}");
+        assert_eq!(s, "ed25519 00");
+    }
+}
