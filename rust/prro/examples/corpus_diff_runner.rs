@@ -313,8 +313,37 @@ async fn main() {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(usize::MAX);
-    let work = tempfile::tempdir().expect("tempdir");
-    let app = boot(work.path()).await;
+    // The gateway's databases hold the real receipts too: by default they live beside the
+    // output (the private corpus directory), never in a shared temp directory — a shared one
+    // can be cleaned from under a long run. `CORPUS_DIFF_WORK` names another PRIVATE
+    // directory, e.g. on tmpfs: on a slow disk every COMMIT's fsync costs seconds. Fresh each
+    // run (the directory is emptied).
+    let work = match std::env::var("CORPUS_DIFF_WORK") {
+        Ok(dir) => std::path::PathBuf::from(dir),
+        Err(_) => Path::new(&output)
+            .parent()
+            .expect("CORPUS_DIFF_OUT has a directory")
+            .join("gateway-work"),
+    };
+    if work.exists() {
+        std::fs::remove_dir_all(&work).expect("clear the previous work dir");
+    }
+    std::fs::create_dir_all(&work).expect("work dir");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&work, std::fs::Permissions::from_mode(0o700))
+            .expect("work dir mode");
+    }
+    // The gateway's own WARN/ERROR log, to diagnose a refusal by its code — into the private
+    // directory (a log line can name a good), never to the terminal.
+    let log = std::fs::File::create(work.join("gateway.log")).expect("log file");
+    tracing_subscriber::fmt()
+        .with_writer(std::sync::Mutex::new(log))
+        .with_ansi(false)
+        .with_max_level(tracing::Level::WARN)
+        .init();
+    let app = boot(&work).await;
 
     let mut lines = BufReader::new(std::fs::File::open(&input).expect("open input")).lines();
     let header: Value =
@@ -345,6 +374,13 @@ async fn main() {
             break;
         }
         driven += 1;
+        if driven.is_multiple_of(5000) {
+            println!(
+                "progress driven={driven} elapsed={:.1}s",
+                started.elapsed().as_secs_f64()
+            );
+            std::io::stdout().flush().expect("stdout");
+        }
         let cmd: CanonicalCommand = match serde_json::from_value(command.clone()) {
             Ok(cmd) => cmd,
             Err(_) => {
