@@ -94,11 +94,20 @@ def rate(value) -> Decimal | None:
 
 
 class Tally:
-    def __init__(self) -> None:
+    """Counts per key; with `examples` > 0 also the first document numbers (`seq`) per key —
+    the reader's ordinal, which `show_doc.py` resolves to the full document (LOCAL use)."""
+
+    def __init__(self, examples: int = 0) -> None:
         self.c: Counter = Counter()
+        self.examples = examples
+        self.seqs: dict[str, list[int]] = defaultdict(list)
+        self.seq: int | None = None
 
     def add(self, key: str, n: int = 1) -> None:
         self.c[key] += n
+        if self.examples and self.seq is not None and len(self.seqs[key]) < self.examples:
+            if self.seq not in self.seqs[key]:
+                self.seqs[key].append(self.seq)
 
     def dump(self, prefix: str, title: str) -> None:
         keys = sorted(k for k in self.c if k.startswith(prefix))
@@ -106,7 +115,8 @@ class Tally:
             return
         print(f"\n## {title}")
         for k in keys:
-            print(f"{self.c[k]:9d}  {k[len(prefix):]}")
+            ex = f"   e.g. seq {self.seqs[k]}" if self.examples and self.seqs.get(k) else ""
+            print(f"{self.c[k]:9d}  {k[len(prefix):]}{ex}")
 
 
 def compare_receipt(wc: dict, ours: ET.Element, letters: dict, t: Tally) -> list[str]:
@@ -235,6 +245,10 @@ def compare_z(wc: dict, ours: ET.Element, letters: dict, t: Tally) -> list[str]:
     if not o_io and w_io and w_in == 0 and w_out == 0:
         t.add("repr:Z IO zero, listed by WebCheck only")
     else:
+        o_nm = sorted({(x.get("NM") or "").strip() for x in o_io})
+        w_nm = sorted({(x.get("nm") or "").strip() for x in w_io})
+        if o_io and w_io and o_nm != w_nm:
+            classes.append(f"Z IO NM differs (ours {o_nm} WebCheck {w_nm})")
         if o_in != w_in:
             classes.append(f"Z IO SMI differs {bucket(o_in - w_in)}")
         if o_out != w_out:
@@ -261,9 +275,11 @@ def compare_z(wc: dict, ours: ET.Element, letters: dict, t: Tally) -> list[str]:
 def main(argv: list[str]) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--rank", type=int, required=True)
+    ap.add_argument("--examples", type=int, default=0,
+                    help="list the first N document numbers (seq) per class — local use")
     args = ap.parse_args(argv)
     d = ROOT / f"rank{args.rank}"
-    t = Tally()
+    t = Tally(args.examples)
     with open(d / "commands.jsonl", encoding="utf-8") as f:
         header = json.loads(f.readline())["register"]
         records = [json.loads(line) for line in f]
@@ -271,6 +287,8 @@ def main(argv: list[str]) -> int:
     ours: dict[int, dict] = {}
     with open(d / "ours.jsonl", encoding="utf-8") as f:
         for line in f:
+            if not line.endswith("\n"):
+                break  # the runner is still writing this line
             r = json.loads(line)
             ours[r["seq"]] = r
     # A shift whose Z cannot match: one of its money documents was not reconstructed, not
@@ -282,6 +300,7 @@ def main(argv: list[str]) -> int:
             if rec.get("skip") or o is None or o.get("dto_refused") or not o.get("ok"):
                 tainted.add(rec.get("shift"))
     for rec in records:
+        t.seq = rec["seq"]
         kind = rec.get("kind")
         o = ours.get(rec["seq"])
         if kind == "MODE_DOC":

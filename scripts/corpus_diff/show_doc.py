@@ -40,6 +40,8 @@ def main(argv: list[str]) -> int:
             continue
         with open(p, encoding="utf-8") as f:
             for line in f:
+                if not line.endswith("\n"):
+                    break  # the runner is still writing this line
                 rec = json.loads(line)
                 if rec.get("seq") in wanted:
                     xml = rec.pop("xml", None)
