@@ -5921,9 +5921,12 @@ async fn s3_step(
     if slice3::skips_unreachable_crash(s3, model, op) {
         return None;
     }
-    // FINDING S3-F1 (pending adjudication, `finding_s3_f1_*`): a replay on an offline register
-    // whose session has no BEGIN yet mints that BEGIN. Not driven until adjudicated, so the
-    // capstones keep their teeth for everything else; remove with the finding.
+    // S3-F1 — PERMANENT (adjudicated 2026-12-11: a fuzzer artifact). `DuplicateIdemKey` re-runs
+    // `inline::run` on a row that is already DONE, a call production never makes: the ingress
+    // handler sends a duplicate key to `resolve_replay` (`handler.rs`, `InboxInsertOutcome::
+    // Replay`) and only a freshly created row to the write path. On an offline register whose
+    // session has no BEGIN yet, that off-contract call reaches the BEGIN hoist before
+    // `stage_acquire` sees the row is not NEW and mints the BEGIN — so the step is not driven.
     if matches!(op, Op::DuplicateIdemKey)
         && matches!(model.mode, NodeMode::Offline | NodeMode::GoingOffline)
         && !model.session_has_begin
@@ -7768,8 +7771,12 @@ async fn s3_ledger_lines(ctx: &interp::FuzzCtx) -> Vec<String> {
 /// (`ensure_offline_session_begin`) BEFORE `stage_acquire` sees the row is not `NEW`, so the
 /// replay mints the new session's BEGIN (a fiscal document, an offline code, a chain-seed move).
 /// The model's contract: a replay is a true no-op (frozen invariant #4).
+///
+/// Adjudicated 2026-12-11: a fuzzer artifact — production's ingress never hands the write path a
+/// row that is not NEW (a duplicate key is answered by `resolve_replay`). Kept as a documented
+/// repro of the write path's internal order, ignored for good.
 #[test]
-#[ignore = "finding S3-F1, pending adjudication: a replay on a fresh offline session mints its BEGIN"]
+#[ignore = "S3-F1, fuzzer artifact (production never re-runs the write path on a DONE row): a replay on a fresh offline session mints its BEGIN"]
 fn finding_s3_f1_replay_on_a_fresh_offline_session_mints_nothing() {
     s3_rt().block_on(async {
         let mut ctx = interp::FuzzCtx::new_offline_open_shift(slice3::S3_CODES).await;
