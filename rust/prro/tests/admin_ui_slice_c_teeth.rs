@@ -537,3 +537,42 @@ async fn a_tax_groups_rates_are_shown_as_they_are() {
         assert!(r.body.contains(field), "{field} missing:\n{}", r.body);
     }
 }
+
+/// A failed registration of an UPLOADED key removes what the attempt left behind (the key
+/// file, and a certificate fetched for it) — but never a certificate that was already in
+/// the keys folder before the upload (`cashier.rs`, `cer_before` keeps only a NEW `.cer`).
+#[tokio::test]
+async fn a_failed_upload_leaves_a_certificate_that_was_already_there() {
+    let ui = wui_at(while_valid()).await;
+    add_register(&ui.main, &ui.secure, FN_A, "test").await;
+    let (cookie, csrf) = sign_in(&ui.router).await;
+    std::fs::create_dir_all(&ui.keys_dir).unwrap();
+    let earlier = ui.keys_dir.join("kasyr.cer");
+    std::fs::write(&earlier, b"an operator's certificate placed here earlier").unwrap();
+
+    let r = send(
+        &ui.router,
+        multipart(
+            &format!("/kasa/{FN_A}/kasyr"),
+            Some(&cookie),
+            &[
+                ("csrf", &csrf),
+                ("name", NAME),
+                ("inn", INN),
+                ("password", "not-the-password"),
+            ],
+            Some(("key_file", "kasyr.jks", &cashier_jks(PASSWORD))),
+        ),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+    assert!(
+        !ui.keys_dir.join("kasyr.jks").exists(),
+        "the uploaded key is removed after the refusal"
+    );
+    assert_eq!(
+        std::fs::read(&earlier).expect("the earlier certificate is still there"),
+        b"an operator's certificate placed here earlier"
+    );
+    assert!(operators(&ui.secure).await.is_empty());
+}
