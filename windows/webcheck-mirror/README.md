@@ -59,6 +59,7 @@ pass and exits; with it, it keeps watching the folder (once a second) until stop
 | HTTP 202 | "Accepted, still working": asked again with the same key (5 times, 2 s apart), then treated as unreachable. |
 | Cash before Z | When 1C passes `shiftCashInOut="1"`: the gateway is asked what its drawer holds (`X_REPORT`) and exactly that is taken out (`SERVICE_OUT`) — the gateway's amount, not WebCheck's. |
 | `--cashier-map A=B` | Send cashier `A` of the spool as cashier `B`. For a rehearsal where the gateway holds another cashier's key than the one 1C works under. |
+| `--heartbeat-dir DIR` | Keep `DIR\webcheck-mirror.heartbeat.json` up to date for the gateway's telemetry — see **Heartbeat** below. No default: without it nothing is written. A folder that cannot be created refuses the run at start. |
 | `--include-refused` | **Rehearsal.** Also send the calls WebCheck answered `false` to — for a stand where WebCheck itself cannot work (WebCheck 6.0.8 cannot reach the DPS *demo* server at all: the server takes TLS 1.3 only, WebCheck's gRPC library speaks 1.2 at most). Such calls are journalled as `rehearsal` with `webcheck_accepted: false` — they are 1C's real calls run through the gateway, not a comparison. A call that threw is still never sent. |
 
 **The journal** (`--journal`, one JSON line per fiscal call) is the result of the parallel run:
@@ -77,6 +78,44 @@ verdicts — **no receipt content**.
 A replay of a shift that is already closed (after a lost state file) issues nothing new, but
 shows that shift's X reports as `diverged`: an X report is a read, not a document — the gateway
 answers it for the state it is in now (`NO_OPEN_SHIFT`), it does not replay the old answer.
+
+## Heartbeat
+
+With `--heartbeat-dir "%ProgramData%\PrroWebCheckTee\companions"` (the folder the tee keeps its
+own heartbeat in) the mirror keeps `webcheck-mirror.heartbeat.json` there: alive, counters,
+the newest 20 errors, where it runs. The file contract — shape, atomic replacement, staleness —
+is [`docs/operations/companion-heartbeat.md`](../../docs/operations/companion-heartbeat.md).
+
+| | |
+|---|---|
+| When | At start; every 30 s from a thread of its own (a call to the gateway may block for minutes); at once after an error; a last time when the run ends by itself, with `stopped: 1`. A killed mirror goes stale. |
+| How | Written whole to `webcheck-mirror.heartbeat.json.<pid>.tmp` in the same folder, flushed, renamed over the file. A reader never sees half a file. |
+| Never in the way | A failed write is counted (`heartbeat_writes_failed`) and tried again; it never stops the mirror. |
+
+Counters: `match`, `diverged`, `rehearsed`, `not_mirrored` and `not_mirrored.<CODE>`, `ignored`,
+`unreadable_lines` (as in the journal); `commands_posted` (every POST, repeats included),
+`retries`, `gateway_5xx`; `spool_lines_pending` (complete spool lines not dealt with yet — how far
+behind the tee); `state_writes_failed`, `journal_writes_failed`, `heartbeat_writes_failed`;
+`passes`; `stopped`.
+
+Error kinds (a fixed set):
+
+| Kind | When |
+|---|---|
+| `gateway_unreachable` | The gateway did not answer a command after every retry — the run stopped there. |
+| `gateway_5xx` | The gateway answered HTTP 5xx; journalled as a divergence, the run goes on. |
+| `spool_unreadable_line` | A complete spool line that is not a valid spool line — skipped. |
+| `spool_newer_format` | A spool line of a newer format — the run stopped there. |
+| `spool_read_failed` | The spool folder or a spool file could not be read. |
+| `state_read_failed` | The state file could not be read, or is damaged. |
+| `state_write_failed` | The state file could not be written. |
+| `journal_write_failed` | The journal could not be appended to. |
+| `translation_gap` | WebCheck accepted a call the translator cannot read: a code of the last row of the table below. |
+| `panic` | The mirror panicked — where and why, recorded by a panic hook before it dies (best effort). |
+
+An error's `text` can carry call identities and file paths; the gateway forwards it only under
+the operator's extended-diagnostics consent. `rss_bytes` is `null` on Windows: reading it needs a
+system call this crate cannot make without `unsafe`, which it forbids.
 
 ## What is translated
 
@@ -209,3 +248,13 @@ Returns and weighed goods (2026-12-07):
 - **Still not seen:** a status answer after a receipt WebCheck actually ISSUED — WebCheck
   cannot reach the demo server from this PC, so every recorded receipt was refused and none
   carries a `CheckID`. The first production parallel run will show one.
+
+Heartbeat (2026-12-11, Linux):
+
+- The file's shape; the newest 20 errors; RFC 3339 times; a reader looping while the file is
+  rewritten 600 times never sees a torn file (with the rename replaced by a write in place it
+  saw ~100 torn reads per run); counters and error kinds after runs against the stand-in gateway
+  and the binary's final heartbeat after a pass and after an unreachable gateway; a panic
+  recorded with its location.
+- **Not verified:** on Windows (CI runs the tests there too, but a reader holding the file
+  without delete sharing has not been tried); `--follow` writing it for hours.
