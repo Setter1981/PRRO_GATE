@@ -27,7 +27,6 @@ use sqlx::Row;
 
 const UNREACHABLE_AT_BOOT: &str = "SUPERVISOR_DPS_UNREACHABLE_AT_BOOT";
 
-/// Reserve a loopback port and release it: nothing listens there afterwards.
 /// A loopback address where nothing listens, for the rest of this test process.
 ///
 /// The former helper bound a listener and dropped it, leaving the port free: under load another
@@ -189,13 +188,20 @@ async fn supervisor_still_fails_boot_on_a_malformed_endpoint() {
 /// typed transport failure, and once a peer listens the SAME channel dials it.
 #[tokio::test]
 async fn lazy_channel_fails_typed_while_down_and_dials_once_a_peer_listens() {
-    // This test listens on the port itself later, so it takes a FREE port (released at once),
-    // not the held dead port the other tests use.
+    // This test listens on the port itself later. A port released at once could be taken by
+    // another test in between (the "down" call would then reach it, or the bind below fail), so
+    // it is reserved: a socket bound with `SO_REUSEADDR`, never listening, held until the test
+    // process exits — the kernel hands the port to no other port-0 bind, while the peer's own
+    // `SO_REUSEADDR` bind and `listen` below still succeed on it.
     let addr = {
-        let l = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
+        let socket = tokio::net::TcpSocket::new_v4().expect("socket");
+        socket.set_reuseaddr(true).expect("SO_REUSEADDR");
+        socket
+            .bind("127.0.0.1:0".parse().expect("addr"))
             .expect("bind ephemeral port");
-        l.local_addr().expect("local_addr")
+        let addr = socket.local_addr().expect("local_addr");
+        std::mem::forget(socket);
+        addr
     };
     let channel = GrpcDpsChannel::connect_lazy(&format!("http://{addr}"), Duration::from_secs(2))
         .expect("a lazy channel needs no reachable peer");
@@ -206,9 +212,12 @@ async fn lazy_channel_fails_typed_while_down_and_dials_once_a_peer_listens() {
         "an unreachable peer is a typed transport failure: {down:?}"
     );
 
-    let peer = tokio::net::TcpListener::bind(addr)
-        .await
-        .expect("bind the reserved port");
+    let peer = {
+        let socket = tokio::net::TcpSocket::new_v4().expect("socket");
+        socket.set_reuseaddr(true).expect("SO_REUSEADDR");
+        socket.bind(addr).expect("bind the reserved port");
+        socket.listen(64).expect("listen")
+    };
     let accepted = tokio::spawn(async move { peer.accept().await.map(|_| ()) });
     // The reply is irrelevant (the peer speaks no HTTP/2); what matters is that the channel
     // DIALLED — without a restart and without being rebuilt.

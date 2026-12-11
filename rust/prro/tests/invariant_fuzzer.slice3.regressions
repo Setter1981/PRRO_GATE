@@ -7,3 +7,4 @@
 cc 9e96ce8a18749d8ba97fbba0b204785eedd23a3572b3353f7918d69cfabc5f9a # shrinks to case = (SecondSession, [Core(DuplicateIdemKey)])
 cc 2c35f5aaab035eaa989064776cc4eec82298eb4d310a38e439af6f274cbb94fc # shrinks to case = (Ruled, [Core(Replenish(Granted)), ZBy { senior: true, script: DpsScript([Ack, Ack]) }])
 cc 82747d6501b3e26a5cfaabb26b3e03db8ac20c376085dcd522e49778122e71fa # shrinks to case = (OfflinePlain, [Core(Crash(Sign)), Core(RepeatReboot), Core(GoOnline(DpsScript([Superseded])))])
+cc f5019ded612d989523c0d2eaccc1cf7bcf5cc8e58e9c121695190bfbcb8fda00 # shrinks to case = (Ruled, [Core(Replenish(Granted)), Core(Reboot), ZBy { senior: true, script: DpsScript([Ack, Ack]) }])

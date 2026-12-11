@@ -1902,6 +1902,7 @@ test-support	prro	prro::invariant_fuzzer	slice3_f2_going_offline_waits_for_the_d
 test-support	prro	prro::invariant_fuzzer	slice3_f2_no_begin_is_minted_under_the_fence	false
 test-support	prro	prro::invariant_fuzzer	slice3_generator_emits_every_new_intent_and_scenario	false
 test-support	prro	prro::invariant_fuzzer	slice3_offline_z_waits_for_an_unconfirmed_online_receipt	false
+test-support	prro	prro::invariant_fuzzer	slice3_p9_after_a_restart_the_code_request_is_still_our_tip	false
 test-support	prro	prro::invariant_fuzzer	slice3_plain_cashiers_z_after_the_ruling_is_refused	false
 test-support	prro	prro::invariant_fuzzer	slice3_restart_mid_drain_then_the_drain_finalizes	false
 test-support	prro	prro::invariant_fuzzer	slice3_restart_while_offline_then_the_drain_finalizes	false
