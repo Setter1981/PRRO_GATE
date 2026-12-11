@@ -10,10 +10,15 @@
 //!
 //! A pick asks again (the list is never trusted back from the browser) and only FILLS the
 //! form; the register is added by "Додати касу" — the slice-C function (`add_fn_by`) with its
-//! checks and audit row. The tax service's test flag must agree with the mode chosen for the
-//! register: a production register flagged testing, or a test one not flagged, is refused in
-//! words — never quietly switched. When `Objects` does not carry the flag, the register's own
-//! state (`TransactionsRegistrarState.Testing`) is asked.
+//! checks and audit row.
+//!
+//! **The mode is never filled.** Every fiscal number has two independent instances at the tax
+//! service — production and demo — and the mode (test = the demo server) is the operator's
+//! choice for this gateway, not a property of the number. The production directory's
+//! `Testing` flag means something else, not yet confirmed: it is SHOWN (when `Objects`
+//! carries it), never used to choose, refuse or change the mode. A register filled from the
+//! production directory and then added as "тестова" gets a plain warning on the result page
+//! ([`demo_instance_warning`]): its demo instance must exist on the demo server separately.
 //!
 //! Nothing here writes anything (no lock is taken); the network I/O is never inside a
 //! transaction.
@@ -82,7 +87,19 @@ pub(super) async fn known_keys(
     Ok(by_file)
 }
 
-/// The "Заповнити з ДПС" card: a known key and the register's mode.
+/// The form field that marks a "Нова каса" form as filled from the production directory.
+pub(super) const FROM_DPS_FIELD: &str = "z_dps";
+
+/// The warning for a register filled from the production directory and added as "тестова".
+pub(super) fn demo_instance_warning(fiscal_number: &str) -> String {
+    format!(
+        "Касу {fiscal_number} заповнено з бойового довідника ДПС, а обрано режим «тестова». \
+         «Тестова» в цьому шлюзі означає демо-сервер ДПС: демо-екземпляр цієї каси має існувати \
+         там окремо, інакше документи каси ДПС не прийме."
+    )
+}
+
+/// The "Заповнити з ДПС" card: a known key.
 pub(super) fn card(sess: &Session, keys: &[KnownKey]) -> String {
     let mut out = String::from("<h2>Заповнити з ДПС</h2><div class=\"card\">");
     if keys.is_empty() {
@@ -108,14 +125,11 @@ pub(super) fn card(sess: &Session, keys: &[KnownKey]) -> String {
          <input type=\"hidden\" name=\"csrf\" value=\"{}\">\
          <div><label for=\"dkey\">Ключ касира</label>\
          <select id=\"dkey\" name=\"key\" required>{options}</select></div>\
-         <fieldset><legend>Режим каси</legend>\
-         <label><input type=\"radio\" name=\"fiscal_mode\" value=\"test\" required> тестова</label>\
-         <label><input type=\"radio\" name=\"fiscal_mode\" value=\"prod\"> бойова</label>\
-         </fieldset>\
          <div><button type=\"submit\">Показати каси цього ключа</button></div></form>\
-         <p class=\"small\">Шлюз запитає в ДПС (лише читання), з якими касами може працювати \
-         ключ, і заповнить форму обраною касою; додасте її ви. Демо-сервер ДПС такого запиту не \
-         підтримує — для ключа тестових кас заповніть форму вручну.</p></div>",
+         <p class=\"small\">Шлюз запитає в бойовому довіднику ДПС (лише читання), з якими \
+         касами може працювати ключ, і заповнить форму обраною касою — усе, крім режиму: його \
+         обираєте ви. Додасте касу теж ви. Демо-сервер ДПС такого запиту не підтримує — для \
+         ключа тестових кас заповніть форму вручну.</p></div>",
         esc(&sess.csrf)
     ));
     out
@@ -160,25 +174,9 @@ pub fn registers_of(answer: &crate::transports::dps_cmd::ObjectsAnswer) -> Vec<D
     out
 }
 
-/// THE rule: the tax service's test flag agrees with the mode chosen for the register.
-pub fn testing_agrees(mode: FiscalMode, testing: bool) -> bool {
-    testing == (mode == FiscalMode::Test)
-}
-
-fn mode_of(form: &HashMap<String, String>) -> Result<FiscalMode, String> {
-    match form.get("fiscal_mode").map(|m| m.trim()) {
-        Some("test") => Ok(FiscalMode::Test),
-        Some("prod") => Ok(FiscalMode::Prod),
-        _ => Err("Оберіть режим каси: тестова або бойова.".to_string()),
-    }
-}
-
-fn mode_word(mode: FiscalMode) -> &'static str {
-    match mode {
-        FiscalMode::Test => "тестова",
-        FiscalMode::Prod => "бойова",
-    }
-}
+/// The production directory's `Testing` flag, as information only (its meaning is not
+/// confirmed): a sentence when set, nothing when false or absent.
+pub const TESTING_NOTE: &str = "ДПС позначає цю касу як тестову (Testing)";
 
 /// The client that asks the production command API with the chosen key — or, in words, why
 /// nothing is asked: an unknown key, a demo key (nothing is sent, the key is not even
@@ -297,7 +295,6 @@ async fn ask_registers(client: &dyn DpsCommandClient) -> Result<Vec<DpsRegister>
 fn register_table(
     sess: &Session,
     key: &KnownKey,
-    mode: FiscalMode,
     list: &[DpsRegister],
     in_gateway: &[String],
 ) -> String {
@@ -310,7 +307,7 @@ fn register_table(
     }
     out.push_str(
         "<div class=\"table-wrap\"><table><thead><tr><th>Фіскальний номер</th><th>Каса</th>\
-         <th>Точка, адреса</th><th>Податковий номер</th><th>Режим у ДПС</th><th></th></tr>\
+         <th>Точка, адреса</th><th>Податковий номер</th><th>Позначка ДПС</th><th></th></tr>\
          </thead><tbody>",
     );
     for r in list {
@@ -324,15 +321,10 @@ fn register_table(
                 "<form method=\"post\" action=\"/nova-kasa/z-dps/obraty\">\
                  <input type=\"hidden\" name=\"csrf\" value=\"{}\">\
                  <input type=\"hidden\" name=\"key\" value=\"{}\">\
-                 <input type=\"hidden\" name=\"fiscal_mode\" value=\"{}\">\
                  <input type=\"hidden\" name=\"fn\" value=\"{}\">\
                  <button type=\"submit\">Обрати</button></form>",
                 esc(&sess.csrf),
                 key.id,
-                match mode {
-                    FiscalMode::Test => "test",
-                    FiscalMode::Prod => "prod",
-                },
                 esc(&r.fiscal_number)
             )
         };
@@ -344,18 +336,17 @@ fn register_table(
             opt(&r.point_name),
             opt(&r.address),
             opt(&r.tax_number),
-            match r.testing {
-                Some(true) => "тестова",
-                Some(false) => "бойова",
-                None => "перевіримо при виборі",
+            if r.testing == Some(true) {
+                TESTING_NOTE
+            } else {
+                ""
             },
         ));
     }
-    out.push_str(&format!(
-        "</tbody></table></div><p class=\"small\">Обрано режим «{}»: каса, режим якої в ДПС \
-         інший, не буде заповнена.</p>",
-        mode_word(mode)
-    ));
+    out.push_str(
+        "</tbody></table></div><p class=\"small\">Це бойовий довідник ДПС. Позначку «Testing» \
+         показано як є: режим каси вона не визначає — його ви оберете у формі.</p>",
+    );
     out
 }
 
@@ -370,14 +361,13 @@ pub(super) async fn list_post(
         Err(r) => return r,
     };
     let outcome: Result<String, String> = async {
-        let mode = mode_of(&form)?;
         let (client, key) = client_for_key(&st, s, &form).await?;
         let list = ask_registers(client.as_ref()).await?;
         let in_gateway: Vec<String> = fiscal_number_config::list_all(&st.inner.main)
             .await
             .map(|rows| rows.into_iter().map(|r| r.fiscal_number).collect())
             .unwrap_or_default();
-        Ok(register_table(&sess, &key, mode, &list, &in_gateway))
+        Ok(register_table(&sess, &key, &list, &in_gateway))
     }
     .await;
     match outcome {
@@ -395,8 +385,8 @@ pub(super) async fn list_post(
     }
 }
 
-/// `POST /nova-kasa/z-dps/obraty` — fill the form with one of the key's registers, when the
-/// tax service's test flag agrees with the chosen mode.
+/// `POST /nova-kasa/z-dps/obraty` — fill the form with one of the key's registers: every
+/// field but the mode, which the operator chooses.
 pub(super) async fn pick_post(
     State(st): State<AdminUiState>,
     headers: HeaderMap,
@@ -406,8 +396,7 @@ pub(super) async fn pick_post(
         Ok(x) => x,
         Err(r) => return r,
     };
-    let outcome: Result<Prefill, String> = async {
-        let mode = mode_of(&form)?;
+    let outcome: Result<(Prefill, Option<bool>), String> = async {
         let fiscal_number = form
             .get("fn")
             .map(|f| f.trim().to_string())
@@ -422,57 +411,36 @@ pub(super) async fn pick_post(
         if register.closed {
             return Err(format!("Каса {fiscal_number} у ДПС закрита."));
         }
-        let testing = match register.testing {
-            Some(t) => t,
-            None => {
-                let unknown = format!(
-                    "ДПС не повідомила, чи каса {fiscal_number} тестова, — заповніть форму \
-                     вручну або спробуйте пізніше."
-                );
-                let num: u64 = fiscal_number.parse().map_err(|_| unknown.clone())?;
-                match client.registrar_state(num, None, None).await {
-                    CmdOutcome::Ok(state) => state.testing.ok_or(unknown)?,
-                    other => {
-                        not_answered(&other);
-                        return Err(unknown);
-                    }
-                }
-            }
-        };
-        if !testing_agrees(mode, testing) {
-            return Err(if testing {
-                format!(
-                    "Каса {fiscal_number} у ДПС зареєстрована як тестова, а обрано режим \
-                     «бойова». Оберіть «тестова» або перевірте реєстрацію каси в ДПС."
-                )
-            } else {
-                format!(
-                    "Каса {fiscal_number} у ДПС бойова, а обрано режим «тестова». Оберіть \
-                     «бойова» або перевірте реєстрацію каси в ДПС."
-                )
-            });
-        }
-        Ok(Prefill {
-            fiscal_number: register.fiscal_number,
-            tax_number: register.tax_number.unwrap_or_default(),
-            mode: Some(mode),
-            vat_payer_inn: register.vat_payer_inn.unwrap_or_default(),
-            org_name: register.org_name.unwrap_or_default(),
-            point_name: register.point_name.unwrap_or_default(),
-            org_address: register.address.unwrap_or_default(),
-        })
+        // The mode is NOT filled: the operator chooses it (see the module note). The
+        // `Testing` flag is shown as it came, never asked for separately.
+        let testing = register.testing;
+        Ok((
+            Prefill {
+                fiscal_number: register.fiscal_number,
+                tax_number: register.tax_number.unwrap_or_default(),
+                vat_payer_inn: register.vat_payer_inn.unwrap_or_default(),
+                org_name: register.org_name.unwrap_or_default(),
+                point_name: register.point_name.unwrap_or_default(),
+                org_address: register.address.unwrap_or_default(),
+                from_dps: true,
+            },
+            testing,
+        ))
     }
     .await;
     match outcome {
-        Ok(prefill) => {
-            let top = notice(
+        Ok((prefill, testing)) => {
+            let mut top = notice(
                 &format!(
-                    "Поля заповнено з ДПС (каса {}, {}). Перевірте їх і натисніть «Додати касу».",
+                    "Поля заповнено з бойового довідника ДПС (каса {}). Режим каси оберіть самі \
+                     — шлюз його не підставляє. Перевірте поля і натисніть «Додати касу».",
                     prefill.fiscal_number,
-                    prefill.mode.map(mode_word).unwrap_or_default()
                 ),
                 Tone::Ok,
             );
+            if testing == Some(true) {
+                top.push_str(&notice(&format!("{TESTING_NOTE}."), Tone::Info));
+            }
             new_register_page(&st, &sess, &top, &prefill, true).await
         }
         Err(m) => {

@@ -724,34 +724,40 @@ pub(super) async fn flag_set(
 
 /// What "Заповнити з ДПС" put into the "Нова каса" form (`dps_fill`); empty — a blank form.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+///
+/// There is deliberately NO mode here: the mode (test = the demo server) is the operator's
+/// choice for this gateway, never filled from the tax service (`dps_fill`).
 pub(super) struct Prefill {
     pub fiscal_number: String,
     pub tax_number: String,
-    pub mode: Option<FiscalMode>,
     pub vat_payer_inn: String,
     pub org_name: String,
     pub point_name: String,
     pub org_address: String,
+    /// Filled from the tax service's production directory: the form carries
+    /// [`super::dps_fill::FROM_DPS_FIELD`], so "тестова" gets the demo-instance warning.
+    pub from_dps: bool,
 }
 
 fn register_form(sess: &Session, p: &Prefill) -> String {
-    let checked = |mode: FiscalMode| {
-        if p.mode == Some(mode) {
-            " checked"
-        } else {
-            ""
-        }
+    let from_dps = if p.from_dps {
+        format!(
+            "<input type=\"hidden\" name=\"{}\" value=\"1\">",
+            super::dps_fill::FROM_DPS_FIELD
+        )
+    } else {
+        String::new()
     };
     format!(
-        "<div class=\"card\"><form method=\"post\" action=\"/nova-kasa\" class=\"stack\">{}\
+        "<div class=\"card\"><form method=\"post\" action=\"/nova-kasa\" class=\"stack\">{}{from_dps}\
          <div><label for=\"fn\">Фіскальний номер каси (10 цифр)</label>\
          <input id=\"fn\" name=\"fn\" inputmode=\"numeric\" required value=\"{}\"></div>\
          <div><label for=\"tn\">Податковий номер (ЄДРПОУ / РНОКПП, 8–12 цифр)</label>\
          <input id=\"tn\" name=\"tax_number\" inputmode=\"numeric\" required value=\"{}\"></div>\
          <fieldset><legend>Режим каси</legend>\
-         <label><input type=\"radio\" name=\"fiscal_mode\" value=\"test\" required{}> тестова \
+         <label><input type=\"radio\" name=\"fiscal_mode\" value=\"test\" required> тестова \
          (демо-сервер ДПС)</label>\
-         <label><input type=\"radio\" name=\"fiscal_mode\" value=\"prod\"{}> бойова</label>\
+         <label><input type=\"radio\" name=\"fiscal_mode\" value=\"prod\"> бойова</label>\
          </fieldset>\
          <div><label for=\"vat\">ІПН платника ПДВ (12 цифр; порожньо — не платник ПДВ)</label>\
          <input id=\"vat\" name=\"vat_payer_inn\" inputmode=\"numeric\" value=\"{}\"></div>\
@@ -771,8 +777,6 @@ fn register_form(sess: &Session, p: &Prefill) -> String {
         csrf_field(sess),
         esc(&p.fiscal_number),
         esc(&p.tax_number),
-        checked(FiscalMode::Test),
-        checked(FiscalMode::Prod),
         esc(&p.vat_payer_inn),
         esc(&p.org_name),
         esc(&p.point_name),
@@ -908,6 +912,15 @@ pub(super) async fn new_register_post(
     match outcome {
         Ok(mode) => {
             let f = esc(&fiscal_number);
+            // Filled from the production directory and added as "тестова": a warning only —
+            // the operator's choice stands.
+            let mut added = notice(&format!("Касу {fiscal_number} додано."), Tone::Ok);
+            if mode == FiscalMode::Test && form.contains_key(super::dps_fill::FROM_DPS_FIELD) {
+                added.push_str(&notice(
+                    &super::dps_fill::demo_instance_warning(&fiscal_number),
+                    Tone::Warn,
+                ));
+            }
             let body = format!(
                 "<p><a href=\"/\">← Усі каси</a></p><h1>Касу додано</h1>{}\
                  <div class=\"card\"><p>Каса {f} — {}.</p>{}\
@@ -916,7 +929,7 @@ pub(super) async fn new_register_post(
                  цього не станеться, причину видно в журналі каси.</p>\
                  <p class=\"pager\"><a href=\"/kasa/{f}/kasyr\">Додати касира →</a>\
                  <a href=\"/kasa/{f}/nalashtuvannia\">Налаштування каси →</a></p></div>",
-                notice(&format!("Касу {fiscal_number} додано."), Tone::Ok),
+                added,
                 badge(
                     match mode {
                         FiscalMode::Test => "тестова",

@@ -1,7 +1,10 @@
 //! K6 — "Заповнити з ДПС" on the admin page's "Нова каса": a cashier's key the gateway knows
-//! asks the tax service's `Objects` (signed, read-only) and a pick fills the form; the tax
-//! service's test flag must agree with the chosen mode; a demo key is told the demo server
-//! has no command API and nothing is sent; no answer is a plain message. Through the real
+//! asks the tax service's `Objects` (signed, read-only) and a pick fills every field of the
+//! form BUT the mode, which stays the operator's choice; the production directory's `Testing`
+//! flag is only shown; "тестова" for a register filled from the production directory is
+//! warned about (its demo instance must exist separately), never refused; a demo key is told
+//! the demo server has no command API and nothing is sent; no answer is a plain message.
+//! Through the real
 //! router, the service's own key loader and the repository's loadable test key
 //! (`prro_crypto/tests/fixtures/test_key40a0.pfx` + its `.cer`, password `password`), and a
 //! local stub of the command API.
@@ -40,8 +43,11 @@ const PROD_FN: &str = "4000000001";
 /// A test register of the gateway (its cashier's key serves test registers only).
 const TEST_FN: &str = "4000000002";
 
-/// The stub command API: `Objects` lists the key's registers; `TransactionsRegistrarState`
-/// says the register is a test one.
+/// How the page shows the production directory's `Testing` flag (information only).
+const TESTING_NOTE: &str = "ДПС позначає цю касу як тестову (Testing)";
+
+/// The stub command API: `Objects` lists the key's registers. It would also answer
+/// `TransactionsRegistrarState` — which the page must no longer ask.
 struct DpsStub;
 
 const OBJECTS: &str = r#"{
@@ -185,33 +191,50 @@ impl Stand {
         page.body[start..end].to_string()
     }
 
-    async fn list(&self, key: &str, mode: &str) -> Resp {
+    async fn list(&self, key: &str) -> Resp {
         send(
             &self.router,
             post(
                 "/nova-kasa/z-dps",
                 Some(&self.cookie),
-                &[("csrf", &self.csrf), ("key", key), ("fiscal_mode", mode)],
+                &[("csrf", &self.csrf), ("key", key)],
             ),
         )
         .await
     }
 
-    async fn pick(&self, key: &str, mode: &str, fiscal_number: &str) -> Resp {
+    async fn pick(&self, key: &str, fiscal_number: &str) -> Resp {
         send(
             &self.router,
             post(
                 "/nova-kasa/z-dps/obraty",
                 Some(&self.cookie),
-                &[
-                    ("csrf", &self.csrf),
-                    ("key", key),
-                    ("fiscal_mode", mode),
-                    ("fn", fiscal_number),
-                ],
+                &[("csrf", &self.csrf), ("key", key), ("fn", fiscal_number)],
             ),
         )
         .await
+    }
+
+    /// "Додати касу" with the filled fields of `fiscal_number`, in `mode`; `from_dps` — the
+    /// form as a pick left it (with its marker).
+    async fn add(&self, fiscal_number: &str, mode: &str, from_dps: bool) -> Resp {
+        let mut form = vec![
+            ("csrf", self.csrf.as_str()),
+            ("fn", fiscal_number),
+            ("tax_number", "12345678"),
+            ("fiscal_mode", mode),
+            ("vat_payer_inn", "123456789012"),
+            ("org_name", "ТОВ Ромашка"),
+            ("point_name", "Магазин №1"),
+            ("org_address", "м. Київ, вул. Тестова, 1"),
+            ("offline_enabled", "1"),
+            ("min_offline_codes", "0"),
+            ("max_offline_codes", "0"),
+        ];
+        if from_dps {
+            form.push(("z_dps", "1"));
+        }
+        send(&self.router, post("/nova-kasa", Some(&self.cookie), &form)).await
     }
 
     async fn requests(&self) -> Vec<Request> {
@@ -252,13 +275,16 @@ async fn the_card_offers_the_known_keys_never_their_files() {
         s.requests().await.is_empty(),
         "opening the page asks nothing"
     );
+    // The card asks for a key only — the mode is chosen in the form.
+    let card = &page.body[page.body.find("/nova-kasa/z-dps").unwrap()..];
+    assert!(!card.contains("name=\"fiscal_mode\""));
 }
 
 #[tokio::test]
 async fn a_production_key_lists_its_registers_with_one_signed_objects() {
     let s = stand(CommandUrl::Stub).await;
     let key = s.key_of("Олена Бойова").await;
-    let r = s.list(&key, "prod").await;
+    let r = s.list(&key).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
     let text = visible_text(&r.body);
     for shown in [
@@ -268,18 +294,21 @@ async fn a_production_key_lists_its_registers_with_one_signed_objects() {
         "Магазин №1",
         "м. Київ, вул. Тестова, 1",
         "12345678",
-        "бойова",
-        "тестова",
         "закрита",
         "уже в шлюзі",
-        "перевіримо при виборі",
     ] {
         assert!(text.contains(shown), "{shown}: {text}");
     }
+    // The flag is information: shown for the one register flagged, nothing for the rest.
+    assert_eq!(text.matches(TESTING_NOTE).count(), 1, "{text}");
     assert_eq!(
         r.body.matches("/nova-kasa/z-dps/obraty").count(),
         3,
         "open, not yet added"
+    );
+    assert!(
+        !r.body.contains("type=\"hidden\" name=\"fiscal_mode\""),
+        "a pick carries no mode"
     );
 
     let requests = s.requests().await;
@@ -298,25 +327,40 @@ async fn a_production_key_lists_its_registers_with_one_signed_objects() {
     );
 }
 
+const NO_MODE_CHOSEN: [&str; 2] = [
+    "name=\"fiscal_mode\" value=\"test\" required>",
+    "name=\"fiscal_mode\" value=\"prod\">",
+];
+
+/// The canary of "the mode is the operator's": a pick that pre-selects (or changes) a mode
+/// turns this RED — whatever the tax service's flag says.
 #[tokio::test]
-async fn a_pick_fills_the_form_and_adds_nothing() {
+async fn a_pick_fills_every_field_but_the_mode_and_adds_nothing() {
     let s = stand(CommandUrl::Stub).await;
     let key = s.key_of("Олена Бойова").await;
-    let r = s.pick(&key, "prod", "4000000011").await;
+    let r = s.pick(&key, "4000000011").await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
-    assert!(visible_text(&r.body).contains("Поля заповнено з ДПС (каса 4000000011, бойова)"));
+    let text = visible_text(&r.body);
+    assert!(
+        text.contains("Поля заповнено з бойового довідника ДПС (каса 4000000011)"),
+        "{text}"
+    );
+    assert!(text.contains("Режим каси оберіть самі"), "{text}");
+    assert!(!text.contains(TESTING_NOTE), "not flagged: nothing shown");
     assert_eq!(form_fn(&r.body), "4000000011");
     for value in [
         "name=\"tax_number\" inputmode=\"numeric\" required value=\"12345678\"",
-        "value=\"prod\" checked",
         "name=\"vat_payer_inn\" inputmode=\"numeric\" value=\"123456789012\"",
         "name=\"org_name\" value=\"ТОВ &quot;Ромашка&quot;\"",
         "name=\"point_name\" value=\"Магазин №1\"",
         "name=\"org_address\" value=\"м. Київ, вул. Тестова, 1\"",
+        "<input type=\"hidden\" name=\"z_dps\" value=\"1\">",
     ] {
         assert!(r.body.contains(value), "{value}: {}", r.body);
     }
-    assert!(!r.body.contains("value=\"test\" required checked"));
+    for radio in NO_MODE_CHOSEN {
+        assert!(r.body.contains(radio), "no mode chosen: {radio}");
+    }
     // Asked again at the pick — the browser's copy of the list is not the tax service's word.
     assert_eq!(s.requests().await.len(), 1);
     assert!(
@@ -324,73 +368,89 @@ async fn a_pick_fills_the_form_and_adds_nothing() {
         "the pick only fills the form"
     );
 
+    // Flagged `Testing` by the tax service: shown, and still no mode chosen.
+    let r = s.pick(&key, "4000000012").await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert!(visible_text(&r.body).contains(TESTING_NOTE));
+    assert_eq!(form_fn(&r.body), "4000000012");
+    for radio in NO_MODE_CHOSEN {
+        assert!(r.body.contains(radio), "no mode chosen: {radio}");
+    }
+    // No flag in `Objects`: nothing more is asked, nothing shown, no mode chosen.
+    let r = s.pick(&key, "4000000014").await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert!(!visible_text(&r.body).contains(TESTING_NOTE));
+    for radio in NO_MODE_CHOSEN {
+        assert!(r.body.contains(radio), "no mode chosen: {radio}");
+    }
+    let asked = s.requests().await;
+    assert_eq!(asked.len(), 3, "one Objects a pick");
+    assert!(asked
+        .iter()
+        .all(|q| !contains(&q.body, b"TransactionsRegistrarState")));
+
     // A register the key does not have, and a closed one, are refused.
-    let r = s.pick(&key, "prod", "4000000099").await;
+    let r = s.pick(&key, "4000000099").await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST);
     assert!(visible_text(&r.body).contains("Каси 4000000099 немає серед кас цього ключа"));
-    let r = s.pick(&key, "prod", "4000000013").await;
+    let r = s.pick(&key, "4000000013").await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST);
     assert!(visible_text(&r.body).contains("Каса 4000000013 у ДПС закрита"));
     assert_eq!(form_fn(&r.body), "");
 }
 
-/// The canary of the test-flag rule: without it each refusal below would fill the form.
+/// Filled from the production directory and added as "тестова": the register is added (the
+/// operator's choice stands) with a plain warning about the demo instance. Not for
+/// "бойова", not for a form typed by hand.
 #[tokio::test]
-async fn the_tax_services_test_flag_must_agree_with_the_chosen_mode() {
+async fn test_mode_for_a_production_directory_register_is_warned_not_refused() {
     let s = stand(CommandUrl::Stub).await;
-    let key = s.key_of("Олена Бойова").await;
+    let warning = "«Тестова» в цьому шлюзі означає демо-сервер ДПС: демо-екземпляр цієї каси \
+                   має існувати там окремо";
 
-    let r = s.pick(&key, "prod", "4000000012").await;
-    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
-    assert!(
-        visible_text(&r.body)
-            .contains("Каса 4000000012 у ДПС зареєстрована як тестова, а обрано режим «бойова»"),
-        "{}",
-        r.body
-    );
-    assert_eq!(form_fn(&r.body), "", "not filled");
-
-    let r = s.pick(&key, "test", "4000000011").await;
-    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
-    assert!(
-        visible_text(&r.body).contains("Каса 4000000011 у ДПС бойова, а обрано режим «тестова»")
-    );
-    assert_eq!(form_fn(&r.body), "");
-
-    let r = s.pick(&key, "test", "4000000012").await;
+    let r = s.add("4000000012", "test", true).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
-    assert_eq!(form_fn(&r.body), "4000000012");
-    assert!(r.body.contains("value=\"test\" required checked"));
+    let text = visible_text(&r.body);
+    assert!(text.contains("Касу 4000000012 додано"), "{text}");
+    assert!(
+        text.contains(
+            "Касу 4000000012 заповнено з бойового довідника ДПС, а обрано режим «тестова»"
+        ),
+        "{text}"
+    );
+    assert!(text.contains(warning), "{text}");
 
-    // `Objects` without the flag: the register's own state is asked, and the rule holds.
-    let before = s.requests().await.len();
-    let r = s.pick(&key, "prod", "4000000014").await;
-    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
-    assert!(visible_text(&r.body).contains("Каса 4000000014 у ДПС зареєстрована як тестова"));
-    let asked = s.requests().await;
+    let r = s.add("4000000011", "prod", true).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert!(!visible_text(&r.body).contains(warning));
+
+    let r = s.add("4000000015", "test", false).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert!(!visible_text(&r.body).contains(warning));
+
+    let modes: Vec<(String, String)> = sqlx::query_as(
+        "SELECT fiscal_number, fiscal_mode FROM fiscal_number_config \
+         WHERE fiscal_number IN ('4000000011', '4000000012') ORDER BY fiscal_number",
+    )
+    .fetch_all(&s.main)
+    .await
+    .unwrap();
     assert_eq!(
-        asked.len(),
-        before + 2,
-        "Objects, then the register's state"
+        modes,
+        [
+            ("4000000011".to_string(), "prod".to_string()),
+            ("4000000012".to_string(), "test".to_string())
+        ],
+        "the mode is the one the operator chose"
     );
-    assert!(contains(
-        &asked[before + 1].body,
-        b"TransactionsRegistrarState"
-    ));
-    let r = s.pick(&key, "test", "4000000014").await;
-    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
-    assert_eq!(form_fn(&r.body), "4000000014");
+    assert!(s.requests().await.is_empty(), "adding asks nothing");
 }
 
 #[tokio::test]
 async fn a_demo_key_is_told_so_and_nothing_is_sent() {
     let s = stand(CommandUrl::Stub).await;
     let key = s.key_of("Тарас Демо").await;
-    for r in [
-        s.list(&key, "test").await,
-        s.list(&key, "prod").await,
-        s.pick(&key, "test", "4000000012").await,
-    ] {
+    for r in [s.list(&key).await, s.pick(&key, "4000000012").await] {
         assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
         let text = visible_text(&r.body);
         assert!(
@@ -409,7 +469,7 @@ async fn a_demo_key_is_told_so_and_nothing_is_sent() {
 async fn no_answer_is_a_plain_message() {
     let s = stand(CommandUrl::ClosedPort).await;
     let key = s.key_of("Олена Бойова").await;
-    let r = s.list(&key, "prod").await;
+    let r = s.list(&key).await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
     assert!(
         r.body
@@ -429,7 +489,7 @@ async fn no_answer_is_a_plain_message() {
         .mount(&s.stub)
         .await;
     let key = s.key_of("Олена Бойова").await;
-    let r = s.pick(&key, "prod", "4000000011").await;
+    let r = s.pick(&key, "4000000011").await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST);
     assert!(visible_text(&r.body).contains("ДПС відповіла помилкою (HTTP 500)"));
     assert_eq!(form_fn(&r.body), "");
@@ -439,7 +499,7 @@ async fn no_answer_is_a_plain_message() {
 async fn without_a_command_address_nothing_is_asked() {
     let s = stand(CommandUrl::None).await;
     let key = s.key_of("Олена Бойова").await;
-    let r = s.list(&key, "prod").await;
+    let r = s.list(&key).await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST);
     assert!(visible_text(&r.body).contains("Адресу командного API ДПС не задано"));
     assert!(s.requests().await.is_empty());
