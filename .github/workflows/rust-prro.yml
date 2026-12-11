@@ -314,12 +314,12 @@ jobs:
       - name: Build CS-1R matrix members (crypto_v2 / sidecar / maria304 / escpos / escpos_daemon)
         if: steps.scope.outputs.heavy == 'true'
         working-directory: rust
-        run: cargo build -p prro_crypto_v2 -p prro_sidecar -p maria304_driver -p prro_escpos -p prro_escpos_daemon -p prro-telemetry-contract --target x86_64-unknown-linux-gnu --locked
+        run: cargo build -p prro_crypto_v2 -p prro_sidecar -p maria304_driver -p prro_escpos -p prro_escpos_daemon -p prro-telemetry-contract -p prro-collector --target x86_64-unknown-linux-gnu --locked
 
       - name: Test CS-1R matrix members (crypto_v2 / sidecar / maria304 / escpos / escpos_daemon)
         if: steps.scope.outputs.heavy == 'true'
         working-directory: rust
-        run: cargo nextest run -p prro_crypto_v2 -p prro_sidecar -p maria304_driver -p prro_escpos -p prro_escpos_daemon -p prro-telemetry-contract --target x86_64-unknown-linux-gnu --locked
+        run: cargo nextest run -p prro_crypto_v2 -p prro_sidecar -p maria304_driver -p prro_escpos -p prro_escpos_daemon -p prro-telemetry-contract -p prro-collector --target x86_64-unknown-linux-gnu --locked
 
       # CS-1R R1.2: forward additions-only inventory gate (three-way: live
       # `nextest list` == committed manifest per profile, additions-only vs base,
