@@ -5873,6 +5873,7 @@ async fn run_harness_multi_s3(
                 let peer_now = as_model_tip(ctx_j.peer_tip_class().await);
                 let peer_saw = ctx_j.peer_has_seen(ctx_j.read_seed().await.as_deref());
                 model_j.sync_peer_tip(peer_now, peer_saw);
+                s3_hand_over_peer_identity(ctx_j, model_j).await;
                 model_j.sync_held_reservation(&ctx_j.pool).await;
                 model_j.sync_fence_active(&ctx_j.pool).await;
             }
@@ -5984,6 +5985,7 @@ async fn s3_step(
             model.session_has_begin = slice3::boundary_issued(ctx, &hex, false).await;
             model.session_has_end = slice3::boundary_issued(ctx, &hex, true).await;
         }
+        s3_hand_over_peer_identity(ctx, model).await;
     }
     if let (
         Op::OperatorComplete(OperatorResolutionKind::NotAcceptedOffline),
@@ -5998,6 +6000,31 @@ async fn s3_step(
     }
     s3.observe(model);
     class
+}
+
+/// Fuzzer slice 3 — after a fault re-sync, hand over whether the peer's tip IS our tip.
+///
+/// The release's P9 (`shift_release.rs` → `boot_phase::tip_consistency`) asks whether the tax
+/// service's latest check is our tip; for a code request (T=112) it compares the check's signed
+/// content hash with our delivered chain tip (`ChainTipContent`). The model answers that, between
+/// faults, as `peer_tip == seed` in its own symbols. A fault re-sync re-derives the two
+/// independently: the seed KEEPS its non-document marker (the replenish ordinal,
+/// `adopt_fault_deferred`) while the peer is re-seated on the generic adopted marker
+/// (`sync_peer_tip`, `ADOPTED_NON_DOC_ORDINAL`) — one real value, two symbols, so after a restart
+/// the model saw a divergence production did not (seed `cc f5019ded…da00`: `(Ruled,
+/// [Replenish(Granted), Reboot, ZBy{senior}])`). The peer is environment state the model cannot
+/// re-derive across a fault (spec §8.3), so the identity is handed over from reality: when the
+/// harness peer's tip and the ledger's seed are the same bytes, the model's peer tip takes the
+/// seed's symbol.
+async fn s3_hand_over_peer_identity(ctx: &interp::FuzzCtx, model: &mut RefModel) {
+    if model.peer_unknown {
+        return;
+    }
+    if let (Some(peer), Some(seed)) = (ctx.peer_tip_hex(), ctx.read_seed().await) {
+        if peer == hex_of_slice(&seed) {
+            model.peer_tip = model.seed;
+        }
+    }
 }
 
 /// Fuzzer slice 3 — a NEW op's step: predict, run, compare, then the per-op oracle stack every
@@ -6061,6 +6088,13 @@ async fn ext_step(
                     )
                 },
             );
+            if verdict != slice3::ZByVerdict::Released {
+                assert!(
+                    matches!(real, interp::RealOutcome::Refused(_)),
+                    "slice 3 {label}: the model refused ({verdict:?}) but production answered \
+                     {real:?}"
+                );
+            }
             if verdict == slice3::ZByVerdict::Released {
                 let released: i64 = sqlx::query_scalar(
                     "SELECT COUNT(*) FROM audit_log \
@@ -7681,6 +7715,32 @@ fn slice3_senior_cashiers_z_after_the_ruling_closes_the_shift() {
                 senior: true,
                 script: DpsScript::ack_path(),
             }],
+        )
+        .await;
+        assert_eq!(ctx.read_shift_state().await, ShiftState::Closed);
+        assert_eq!(ctx.read_node_mode().await, NodeMode::Online);
+    });
+}
+
+/// Item 4, P9 across a restart (seed `cc f5019ded…da00`, found on main at ~1 case in 100) — the
+/// ruled register asks the tax service for offline codes (granted: the chain seed moves to the
+/// request, a non-document tip, and the request is the tax service's latest check), the service
+/// restarts, then a senior cashier's Z: the release's tip check matches the code request's
+/// content against our delivered tip (`tip_consistency`, `ChainTipContent`) and releases; the Z
+/// closes the shift. The model must not lose "the peer's tip is our tip" in the restart's re-sync.
+#[test]
+fn slice3_p9_after_a_restart_the_code_request_is_still_our_tip() {
+    s3_rt().block_on(async {
+        let ctx = run_s3_case(
+            slice3::Scenario::Ruled,
+            &[
+                S3Op::Core(Op::Replenish(ReplenishLeaf::Granted)),
+                S3Op::Core(Op::Reboot),
+                S3Op::ZBy {
+                    senior: true,
+                    script: DpsScript::ack_path(),
+                },
+            ],
         )
         .await;
         assert_eq!(ctx.read_shift_state().await, ShiftState::Closed);
