@@ -443,3 +443,44 @@ pub async fn document_by_lnd(
         .await?;
     Ok(row.and_then(doc_from_row))
 }
+
+/// An ISSUED sale (`ACK` / `OFFLINE_LOCAL_ACK`) of `fiscal_number` by the number printed on
+/// it: the tax service's fiscal number, or — issued offline — its offline code. The cash
+/// console's "return by receipt number" looks the original up with it.
+pub async fn issued_sale_by_number(
+    pool: &SqlitePool,
+    fiscal_number: &str,
+    number: &str,
+) -> sqlx::Result<Option<DocumentView>> {
+    let sql = format!(
+        "{} WHERE fd.fiscal_number = ?1 AND fd.doc_type = 'SELL' \
+           AND fd.state IN ('ACK', 'OFFLINE_LOCAL_ACK') \
+           AND (NULLIF(fd.server_fiscal_no, '') = ?2 OR {OFFLINE_CODE_SQL} = ?2) \
+         ORDER BY fd.lnd DESC LIMIT 1",
+        doc_select()
+    );
+    let row: Option<DocRow> = sqlx::query_as(&sql)
+        .bind(fiscal_number)
+        .bind(number)
+        .fetch_optional(pool)
+        .await?;
+    Ok(row.and_then(doc_from_row))
+}
+
+/// The stored payloads of the latest issued sales of `fiscal_number`, newest first — the
+/// cash console suggests the goods sold recently from them.
+pub async fn recent_sale_payloads(
+    pool: &SqlitePool,
+    fiscal_number: &str,
+    limit: i64,
+) -> sqlx::Result<Vec<String>> {
+    sqlx::query_scalar(
+        "SELECT payload_json FROM fiscal_documents \
+         WHERE fiscal_number = ? AND doc_type = 'SELL' AND state IN ('ACK', 'OFFLINE_LOCAL_ACK') \
+         ORDER BY lnd DESC LIMIT ?",
+    )
+    .bind(fiscal_number)
+    .bind(limit)
+    .fetch_all(pool)
+    .await
+}

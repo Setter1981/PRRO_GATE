@@ -500,7 +500,8 @@ pub(super) async fn register(
     );
     body.push_str(&card(&view, &names, now, false));
     body.push_str(&format!(
-        "<p class=\"pager\"><a href=\"/kasa/{0}/zminy\">Зміни та чеки →</a>\
+        "<p class=\"pager\"><a href=\"/kasa/{0}/konsol\">Каса-консоль →</a>\
+         <a href=\"/kasa/{0}/zminy\">Зміни та чеки →</a>\
          <a href=\"/kasa/{0}/zvit\">Звіт за період →</a>\
          <a href=\"/kasa/{0}/nalashtuvannia\">Налаштування →</a>\
          <a href=\"/kasa/{0}/kasyr\">Додати касира →</a></p>",

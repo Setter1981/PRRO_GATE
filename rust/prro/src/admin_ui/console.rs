@@ -1,0 +1,1782 @@
+//! Каса-консоль (slice B): a cashier issues documents by hand when the point-of-sale program
+//! hangs — open a shift, a sale, a return by receipt number, service cash in / out, an X and a
+//! Z report.
+//!
+//! **The same path as a request from the point-of-sale program.** Every form builds the wire
+//! [`CanonicalCommand`] the REST ingress deserialises from 1C and hands it to THE ingress core,
+//! [`handle_command`], with the register's REST listener's `driver_id`, `Protocol::Rest` and the
+//! service's ONE write path ([`AdminUiState::with_console`]). Classification, conversion, the
+//! idempotent inbox, the register's write lease, the cashier rules (who may sell in a shift, who
+//! may close it, who may move service cash), offline work and its codes — all of it is the write
+//! path's, exactly as for 1C. This module writes nothing to the ledger itself.
+//!
+//! **One document per form.** Every drawn form carries its own idempotency key
+//! (`console-<32 hex>`, minted when the form is drawn). A double click or a resubmitted form
+//! posts the same key, and the inbox answers with the document already issued (a replay)
+//! instead of issuing a second one. A refusal before the inbox (a wrong PIN, a form error)
+//! keeps the key; anything that reached the inbox gets a fresh form.
+//!
+//! **Who issues it.** Every POST names a cashier of the register and carries THAT cashier's PIN
+//! (`ui_credentials`, role `cashier`, subject = the cashier's id — the id that signs the
+//! document and that the shift and role rules judge; one PIN per person on every register;
+//! factory default 2101 until changed here; 5 wrong → 5 minutes lock, as the admin PIN). A wrong
+//! PIN writes nothing to the ledger. The admin session, its CSRF token and the Origin / Host
+//! checks apply on top.
+//!
+//! **The numbers shown are the ledger's.** The result is read back from `fiscal_documents` —
+//! local number, fiscal number or offline code, total — never the form's own arithmetic.
+//!
+//! Printing is not done here (operator ruling 2026-12-09): the console fiscalizes only.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use axum::extract::{Form, Path, Query, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::Response;
+use sha2::{Digest, Sha256};
+
+use super::glossary::{self, Tone};
+use super::html::{esc, money};
+use super::ledger::ZTotals;
+use super::pages::{badge, format_qty, internal_error, now, session, signed_in_page, to_login};
+use super::pin::{self, CheckOutcome, DEFAULT_PIN};
+use super::security::Session;
+use super::settings::{notice, post_guard};
+use super::{AdminSettings, AdminUiState, AUDIT_ACTOR};
+use crate::config::ListenerKind;
+use crate::db::models::enums::{Protocol, Severity};
+use crate::db::models::ids::DriverId;
+use crate::db::repositories::register_views::{self, DocumentView};
+use crate::db::repositories::ui_credentials::UiRole;
+use crate::db::repositories::{
+    audit_log, cashier_roles, driver_tax_mapping, fiscal_number_config, node_state, operators,
+};
+use crate::runtime::ingress::dto::{
+    CanonicalCommand, CanonicalPayment, CommandType, FiscalLine, PaymentKind, ReceiptDirection,
+    ReceiptPayload, Totals, SCHEMA_VERSION,
+};
+use crate::runtime::ingress::handler::{handle_command, IngressBody};
+use crate::runtime::ingress::seam::WritePathEntry;
+
+type FormMap = Form<HashMap<String, String>>;
+
+/// Lines on the sale form.
+pub const SALE_LINES: usize = 6;
+/// Prefix of the console's idempotency keys.
+pub const IDEM_PREFIX: &str = "console-";
+/// Audit event of one console command (its outcome included).
+pub const AUDIT_EVENT: &str = "ADMIN_UI_CONSOLE_COMMAND";
+/// How many latest sales the "recent goods" list is read from.
+const RECENT_SALES: i64 = 30;
+/// How many recent goods are suggested.
+const RECENT_GOODS: usize = 15;
+
+/// What a console form does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConsoleOp {
+    OpenShift,
+    Sale,
+    Return,
+    ServiceIn,
+    ServiceOut,
+    XReport,
+    ZReport,
+}
+
+impl ConsoleOp {
+    pub const ALL: [ConsoleOp; 7] = [
+        ConsoleOp::OpenShift,
+        ConsoleOp::Sale,
+        ConsoleOp::Return,
+        ConsoleOp::ServiceIn,
+        ConsoleOp::ServiceOut,
+        ConsoleOp::XReport,
+        ConsoleOp::ZReport,
+    ];
+
+    /// The last path segment of the form's POST.
+    pub fn path(self) -> &'static str {
+        match self {
+            ConsoleOp::OpenShift => "vidkryty-zminu",
+            ConsoleOp::Sale => "prodazh",
+            ConsoleOp::Return => "povernennia",
+            ConsoleOp::ServiceIn => "vnesennia",
+            ConsoleOp::ServiceOut => "vydacha",
+            ConsoleOp::XReport => "x-zvit",
+            ConsoleOp::ZReport => "z-zvit",
+        }
+    }
+
+    fn from_path(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|op| op.path() == s)
+    }
+
+    fn title(self) -> &'static str {
+        match self {
+            ConsoleOp::OpenShift => "Відкрити зміну",
+            ConsoleOp::Sale => "Продаж",
+            ConsoleOp::Return => "Повернення",
+            ConsoleOp::ServiceIn => "Службове внесення",
+            ConsoleOp::ServiceOut => "Службова видача",
+            ConsoleOp::XReport => "X-звіт",
+            ConsoleOp::ZReport => "Z-звіт (закрити зміну)",
+        }
+    }
+
+    fn command_type(self) -> CommandType {
+        match self {
+            ConsoleOp::OpenShift => CommandType::ShiftOpen,
+            ConsoleOp::Sale => CommandType::Sell,
+            ConsoleOp::Return => CommandType::Return,
+            ConsoleOp::ServiceIn => CommandType::ServiceIn,
+            ConsoleOp::ServiceOut => CommandType::ServiceOut,
+            ConsoleOp::XReport => CommandType::XReport,
+            ConsoleOp::ZReport => CommandType::ZReport,
+        }
+    }
+}
+
+/// A fresh idempotency key for one drawn form.
+pub fn new_idempotency_key() -> String {
+    let t = super::security::random_token();
+    format!("{IDEM_PREFIX}{}", &t[..32])
+}
+
+/// Is `key` a key this console minted (`console-` + 32 lowercase hex)? Anything else is refused,
+/// so a form can never reuse — or collide with — a key of the point-of-sale program.
+pub fn is_console_key(key: &str) -> bool {
+    key.strip_prefix(IDEM_PREFIX).is_some_and(|hex| {
+        hex.len() == 32
+            && hex
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    })
+}
+
+// ───────────────────────────── parsing ─────────────────────────────
+
+/// A non-negative decimal with up to `scale` fraction digits ("12,50", "0.357", "3") as an
+/// integer in units of 10^-scale. No floating point anywhere: kopecks and thousandths stay
+/// integers end to end.
+pub fn parse_fixed(s: &str, scale: u32) -> Option<u64> {
+    let t: String = s
+        .trim()
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .map(|c| if c == ',' { '.' } else { c })
+        .collect();
+    if t.is_empty() {
+        return None;
+    }
+    let (int, frac) = match t.split_once('.') {
+        Some((i, f)) => (i, f),
+        None => (t.as_str(), ""),
+    };
+    if (int.is_empty() && frac.is_empty())
+        || frac.len() > scale as usize
+        || !int.bytes().all(|b| b.is_ascii_digit())
+        || !frac.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let int_v: u64 = if int.is_empty() { 0 } else { int.parse().ok()? };
+    let mut frac_s = frac.to_string();
+    while frac_s.len() < scale as usize {
+        frac_s.push('0');
+    }
+    let frac_v: u64 = if frac_s.is_empty() {
+        0
+    } else {
+        frac_s.parse().ok()?
+    };
+    int_v.checked_mul(10u64.pow(scale))?.checked_add(frac_v)
+}
+
+/// A line's full price — the converter's own rule (`price × quantity / 1000`, half-up to the
+/// kopeck), so the declared receipt total is what the write path charges.
+fn line_sum_kop(price_kop: u64, qty_milli: u64) -> Option<u64> {
+    price_kop
+        .checked_mul(qty_milli)?
+        .checked_add(500)
+        .map(|v| v / 1000)
+}
+
+/// A product code for a line typed without one: the code the same name had in a recent sale,
+/// else a stable number made from the name (`9xxxxxx` — recognisably the console's).
+fn code_for(name: &str, typed: Option<u64>, recent: &[RecentGood]) -> u64 {
+    if let Some(c) = typed {
+        return c;
+    }
+    if let Some(c) = recent
+        .iter()
+        .find(|g| g.name == name)
+        .and_then(|g| g.code.parse::<u64>().ok())
+    {
+        return c;
+    }
+    let h = Sha256::digest(name.trim().to_lowercase().as_bytes());
+    9_000_000 + u64::from(u32::from_be_bytes([h[0], h[1], h[2], h[3]])) % 1_000_000
+}
+
+fn field<'a>(form: &'a HashMap<String, String>, name: &str) -> &'a str {
+    form.get(name).map(|s| s.trim()).unwrap_or("")
+}
+
+/// Excise stamps as typed: separated by spaces, commas, semicolons or new lines.
+fn parse_stamps(s: &str) -> Result<Vec<String>, String> {
+    let stamps: Vec<String> = s
+        .split(|c: char| c.is_whitespace() || c == ',' || c == ';')
+        .filter(|x| !x.is_empty())
+        .map(str::to_string)
+        .collect();
+    if stamps
+        .iter()
+        .any(|x| x.chars().count() > 64 || x.chars().any(char::is_control))
+    {
+        return Err("Акцизна марка — до 64 знаків.".into());
+    }
+    Ok(stamps)
+}
+
+/// One sale line as typed: `None` when the row is left empty.
+fn parse_sale_line(
+    form: &HashMap<String, String>,
+    i: usize,
+    tax_values: &[i64],
+    recent: &[RecentGood],
+) -> Result<Option<FiscalLine>, String> {
+    let name = field(form, &format!("name_{i}"));
+    let code = field(form, &format!("code_{i}"));
+    let price = field(form, &format!("price_{i}"));
+    let qty = field(form, &format!("qty_{i}"));
+    let uktzed = field(form, &format!("uktzed_{i}"));
+    let stamps = field(form, &format!("stamps_{i}"));
+    if [name, code, price, uktzed, stamps]
+        .iter()
+        .all(|s| s.is_empty())
+    {
+        return Ok(None);
+    }
+    let n = i + 1;
+    if name.is_empty() || name.chars().count() > 128 {
+        return Err(format!("Рядок {n}: назва товару — від 1 до 128 знаків."));
+    }
+    let price_kop = parse_fixed(price, 2)
+        .filter(|p| *p > 0)
+        .ok_or_else(|| format!("Рядок {n}: ціна — сума в гривнях, наприклад 12,50."))?;
+    let qty_milli = parse_fixed(if qty.is_empty() { "1" } else { qty }, 3)
+        .filter(|q| *q > 0)
+        .ok_or_else(|| format!("Рядок {n}: кількість — число, до трьох знаків після коми."))?;
+    let typed_code = if code.is_empty() {
+        None
+    } else {
+        Some(
+            code.parse::<u64>()
+                .map_err(|_| format!("Рядок {n}: код товару — лише цифри."))?,
+        )
+    };
+    let group: i64 = field(form, &format!("group_{i}"))
+        .parse()
+        .ok()
+        .filter(|g| tax_values.contains(g))
+        .ok_or_else(|| format!("Рядок {n}: оберіть податкову групу."))?;
+    let uktzed: String = uktzed.chars().filter(|c| !c.is_whitespace()).collect();
+    if !uktzed.is_empty()
+        && (!(4..=10).contains(&uktzed.len()) || !uktzed.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return Err(format!("Рядок {n}: код УКТЗЕД — від 4 до 10 цифр."));
+    }
+    let stamps = parse_stamps(stamps).map_err(|m| format!("Рядок {n}: {m}"))?;
+    if !stamps.is_empty() && (qty_milli % 1000 != 0 || stamps.len() as u64 != qty_milli / 1000) {
+        return Err(format!(
+            "Рядок {n}: акцизна марка — одна на кожну одиницю товару (кількість {}, марок {}).",
+            format_qty(qty_milli as i64),
+            stamps.len()
+        ));
+    }
+    line_sum_kop(price_kop, qty_milli).ok_or_else(|| format!("Рядок {n}: завелика сума."))?;
+    Ok(Some(FiscalLine {
+        name: name.to_string(),
+        uktzed: (!uktzed.is_empty()).then_some(uktzed),
+        quantity_milli: qty_milli,
+        price_kopecks: price_kop,
+        tax_group_1: u8::try_from(group).map_err(|_| format!("Рядок {n}: податкова група."))?,
+        tax_group_2: 0,
+        article_code: Some(code_for(name, typed_code, recent)),
+        discount: None,
+        excise_stamps: stamps,
+        barcode: None,
+    }))
+}
+
+/// The payment a register's form number stands for — the shape 1C sends: the four forms every
+/// register has by their names, any other by its number.
+fn payment(pay_index: i64, amount_kop: u64) -> Option<CanonicalPayment> {
+    let (kind, form_index) = match pay_index {
+        1 => (PaymentKind::Cash, None),
+        2 => (PaymentKind::Cashless1, None),
+        3 => (PaymentKind::Cashless2, None),
+        4 => (PaymentKind::Cashless3, None),
+        n => (PaymentKind::Form, Some(u8::try_from(n).ok()?)),
+    };
+    Some(CanonicalPayment {
+        kind,
+        amount_kopecks: amount_kop,
+        form_index,
+        acquirer_slip: None,
+    })
+}
+
+fn chosen_payment(
+    form: &HashMap<String, String>,
+    ctx: &ConsoleCtx,
+    amount_kop: u64,
+) -> Result<CanonicalPayment, String> {
+    field(form, "pay")
+        .parse::<i64>()
+        .ok()
+        .filter(|p| ctx.pay_forms.iter().any(|f| f.0 == *p))
+        .and_then(|p| payment(p, amount_kop))
+        .ok_or_else(|| "Оберіть форму оплати.".to_string())
+}
+
+/// An item of a stored sale (the converted payload `fiscal_documents.payload_json` holds).
+#[derive(Debug, Clone, serde::Deserialize)]
+struct StoredItem {
+    code: String,
+    name: String,
+    price_kop: i64,
+    quantity_thousandths: i64,
+    #[serde(default)]
+    barcode: Option<String>,
+    #[serde(default)]
+    uktzed: Option<String>,
+    #[serde(default)]
+    tax_group_1: Option<i64>,
+    #[serde(default)]
+    tax_group_2: Option<i64>,
+    #[serde(default)]
+    excise_stamps: Vec<String>,
+    #[serde(default)]
+    adjustments: Vec<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+struct StoredPayment {
+    name: String,
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+struct StoredSale {
+    #[serde(default)]
+    items: Vec<StoredItem>,
+    #[serde(default)]
+    payments: Vec<StoredPayment>,
+    #[serde(default)]
+    check_level_adjustments: Vec<serde_json::Value>,
+}
+
+/// The sale a return is made against: the document and its items.
+struct Original {
+    doc: DocumentView,
+    /// The number printed on it — the reference the return sends (`return_check_number`).
+    number: String,
+    sale: StoredSale,
+}
+
+/// Why a sale cannot be returned from the console (it can from the point-of-sale program).
+fn original_refusal(o: &Original) -> Option<&'static str> {
+    if o.sale.items.is_empty() {
+        return Some("У чеку немає товарів.");
+    }
+    if !o.sale.check_level_adjustments.is_empty()
+        || o.sale.items.iter().any(|i| !i.adjustments.is_empty())
+    {
+        return Some(
+            "Чек зі знижкою чи націнкою консоль не повертає — зробіть повернення з касової програми.",
+        );
+    }
+    if o.sale
+        .items
+        .iter()
+        .any(|i| i.tax_group_2.is_some_and(|g| g != 0))
+    {
+        return Some(
+            "Чек із двома податковими групами в рядку консоль не повертає — зробіть повернення з \
+             касової програми.",
+        );
+    }
+    None
+}
+
+async fn find_original(
+    st: &AdminUiState,
+    fiscal_number: &str,
+    number: &str,
+) -> Result<Option<Original>, sqlx::Error> {
+    let number = number.trim();
+    if number.is_empty() {
+        return Ok(None);
+    }
+    let Some(doc) =
+        register_views::issued_sale_by_number(&st.inner.main, fiscal_number, number).await?
+    else {
+        return Ok(None);
+    };
+    let Ok(sale) = serde_json::from_str::<StoredSale>(&doc.payload_json) else {
+        return Ok(None);
+    };
+    let number = doc
+        .server_fiscal_no
+        .clone()
+        .or_else(|| doc.offline_code.clone())
+        .unwrap_or_else(|| number.to_string());
+    Ok(Some(Original { doc, number, sale }))
+}
+
+/// The return's lines: the original's own lines with the quantities chosen on the form.
+fn return_lines(form: &HashMap<String, String>, o: &Original) -> Result<Vec<FiscalLine>, String> {
+    let mut lines = Vec::new();
+    for (i, it) in o.sale.items.iter().enumerate() {
+        let n = i + 1;
+        let raw = field(form, &format!("rqty_{i}"));
+        let qty = if raw.is_empty() {
+            0
+        } else {
+            parse_fixed(raw, 3).ok_or_else(|| {
+                format!("Рядок {n}: кількість — число, до трьох знаків після коми.")
+            })?
+        };
+        if qty == 0 {
+            continue;
+        }
+        let sold = u64::try_from(it.quantity_thousandths).unwrap_or(0);
+        if qty > sold {
+            return Err(format!(
+                "Рядок {n}: повернути можна не більше, ніж продано ({}).",
+                format_qty(it.quantity_thousandths)
+            ));
+        }
+        if !it.excise_stamps.is_empty() && qty != sold {
+            return Err(format!(
+                "Рядок {n}: товар з акцизними марками повертається повністю або ніяк."
+            ));
+        }
+        lines.push(FiscalLine {
+            name: it.name.clone(),
+            uktzed: it.uktzed.clone(),
+            quantity_milli: qty,
+            price_kopecks: u64::try_from(it.price_kop).map_err(|_| "Ціна в чеку.".to_string())?,
+            tax_group_1: it
+                .tax_group_1
+                .and_then(|g| u8::try_from(g).ok())
+                .unwrap_or(0),
+            tax_group_2: 0,
+            article_code: Some(
+                it.code
+                    .parse::<u64>()
+                    .map_err(|_| format!("Рядок {n}: код товару в чеку не числовий."))?,
+            ),
+            discount: None,
+            excise_stamps: it.excise_stamps.clone(),
+            barcode: it.barcode.clone(),
+        });
+    }
+    if lines.is_empty() {
+        return Err("Вкажіть, скільки повернути хоча б по одному рядку.".into());
+    }
+    Ok(lines)
+}
+
+/// What a form builds, before the cashier and the key are put on it.
+async fn build_payload(
+    st: &AdminUiState,
+    fiscal_number: &str,
+    op: ConsoleOp,
+    form: &HashMap<String, String>,
+    ctx: &ConsoleCtx,
+) -> Result<(ReceiptPayload, Option<String>), String> {
+    let mut p = ReceiptPayload::default();
+    match op {
+        ConsoleOp::OpenShift | ConsoleOp::XReport | ConsoleOp::ZReport => {}
+        ConsoleOp::Sale => {
+            let tax_values: Vec<i64> = ctx.tax_options.iter().map(|t| t.0).collect();
+            for i in 0..SALE_LINES {
+                if let Some(l) = parse_sale_line(form, i, &tax_values, &ctx.recent)? {
+                    p.goods.push(l);
+                }
+            }
+            if p.goods.is_empty() {
+                return Err("Додайте хоча б один товар.".into());
+            }
+            let total = total_of(&p.goods)?;
+            p.payments.push(chosen_payment(form, ctx, total)?);
+            p.totals.sale_kopecks = total;
+        }
+        ConsoleOp::Return => {
+            let o = match find_original(st, fiscal_number, field(form, "chek")).await {
+                Ok(Some(o)) => o,
+                Ok(None) => return Err("Продаж із таким номером у цій касі не знайдено.".into()),
+                Err(e) => {
+                    tracing::error!(target: "prro::admin_ui", error = %e, "console: original sale");
+                    return Err("Не вдалося прочитати чек — подробиці в журналі служби.".into());
+                }
+            };
+            if let Some(why) = original_refusal(&o) {
+                return Err(why.into());
+            }
+            p.direction = ReceiptDirection::Return;
+            p.goods = return_lines(form, &o)?;
+            let total = total_of(&p.goods)?;
+            p.payments.push(chosen_payment(form, ctx, total)?);
+            p.totals.return_kopecks = total;
+            return Ok((p, Some(o.number)));
+        }
+        ConsoleOp::ServiceIn | ConsoleOp::ServiceOut => {
+            let amount = parse_fixed(field(form, "amount"), 2)
+                .filter(|a| *a > 0)
+                .ok_or_else(|| "Сума — у гривнях, наприклад 500 або 120,50.".to_string())?;
+            if op == ConsoleOp::ServiceIn {
+                p.totals = Totals {
+                    sale_kopecks: amount,
+                    return_kopecks: 0,
+                };
+            } else {
+                p.totals = Totals {
+                    sale_kopecks: 0,
+                    return_kopecks: amount,
+                };
+            }
+        }
+    }
+    Ok((p, None))
+}
+
+fn total_of(lines: &[FiscalLine]) -> Result<u64, String> {
+    lines.iter().try_fold(0u64, |acc, l| {
+        line_sum_kop(l.price_kopecks, l.quantity_milli)
+            .and_then(|s| acc.checked_add(s))
+            .ok_or_else(|| "Завелика сума чека.".to_string())
+    })
+}
+
+// ───────────────────────────── context ─────────────────────────────
+
+/// A cashier of the register, as the console offers them.
+struct Cashier {
+    id: String,
+    name: String,
+    senior: bool,
+    default_pin: bool,
+}
+
+/// A recently sold good, suggested on the sale form.
+#[derive(Debug, Clone)]
+struct RecentGood {
+    name: String,
+    code: String,
+    price_kop: i64,
+    group: Option<i64>,
+    uktzed: Option<String>,
+}
+
+/// What the console needs for one register.
+struct ConsoleCtx {
+    write_path: Arc<dyn WritePathEntry>,
+    /// The register's REST listener's driver id — what the point-of-sale program's requests
+    /// carry, and what the tax-group numbers are read with.
+    driver_id: DriverId,
+    cashiers: Vec<Cashier>,
+    /// Active payment forms: (number, name, cash).
+    pay_forms: Vec<(i64, String, bool)>,
+    /// Tax-group choices: (the number a request carries, its label).
+    tax_options: Vec<(i64, String)>,
+    recent: Vec<RecentGood>,
+}
+
+/// The console cannot serve this register: why, in Ukrainian.
+enum Unavailable {
+    Page(Response),
+    Text(String),
+}
+
+async fn load_ctx(
+    st: &AdminUiState,
+    s: &AdminSettings,
+    fiscal_number: &str,
+) -> Result<ConsoleCtx, Unavailable> {
+    let Some(write_path) = st.inner.console.clone() else {
+        return Err(Unavailable::Text(
+            "Каса-консоль працює лише в адмінці запущеної служби шлюзу.".into(),
+        ));
+    };
+    match fiscal_number_config::get(&st.inner.main, fiscal_number).await {
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            return Err(Unavailable::Text(format!(
+                "Каси {fiscal_number} у шлюзі немає."
+            )))
+        }
+        Err(e) => {
+            return Err(Unavailable::Page(internal_error(
+                "fiscal_number_config",
+                &e,
+            )))
+        }
+    }
+    let Some(listener) = s
+        .config
+        .listeners
+        .iter()
+        .find(|l| l.kind == ListenerKind::RestHttp && l.fiscal_number == fiscal_number)
+    else {
+        return Err(Unavailable::Text(
+            "Каса-консоль надсилає документи тим самим шляхом, що й касова програма, а для цієї \
+             каси в конфігурації шлюзу немає слухача REST (розділ [[listeners]] з type = \
+             \"rest_http\"). Додайте його й перезапустіть службу."
+                .into(),
+        ));
+    };
+    let driver_id = DriverId::new(&listener.driver_id).map_err(|e| {
+        tracing::error!(target: "prro::admin_ui", error = %e, "console: driver id");
+        Unavailable::Text("Ідентифікатор слухача REST цієї каси недійсний.".into())
+    })?;
+    let secure = &st.inner.secure;
+    let ops = operators::list_all(secure)
+        .await
+        .map_err(|e| Unavailable::Page(internal_error("operators", &e)))?;
+    let roles = cashier_roles::list(&st.inner.main, fiscal_number)
+        .await
+        .map_err(|e| Unavailable::Page(internal_error("cashier_roles", &e)))?;
+    let mut cashiers = Vec::new();
+    for o in ops
+        .into_iter()
+        .filter(|o| o.is_active && o.fiscal_number == fiscal_number)
+    {
+        let default_pin = pin::default_in_force(secure, UiRole::Cashier, &o.operator_id)
+            .await
+            .map_err(|e| Unavailable::Page(internal_error("ui_credentials", &e)))?;
+        cashiers.push(Cashier {
+            senior: roles
+                .iter()
+                .any(|r| r.cashier_id == o.operator_id && r.senior),
+            id: o.operator_id,
+            name: o.name,
+            default_pin,
+        });
+    }
+    let pay_forms = crate::admin_w4_z0::list_payment_methods(secure, fiscal_number)
+        .await
+        .map_err(|e| Unavailable::Page(internal_error("payment_methods", &e)))?
+        .into_iter()
+        .filter(|p| p.is_active)
+        .map(|p| (p.pay_index, p.name, p.iscash))
+        .collect();
+    let groups = crate::admin_w4_z0::list_tax_groups(secure, fiscal_number)
+        .await
+        .map_err(|e| Unavailable::Page(internal_error("tax_groups", &e)))?;
+    let mappings = driver_tax_mapping::list_active_for_driver(secure, driver_id.as_str())
+        .await
+        .map_err(|e| Unavailable::Page(internal_error("driver_tax_mapping", &e)))?;
+    let label = |tx: i64| {
+        groups
+            .iter()
+            .find(|g| g.tx_num == tx && g.is_active)
+            .map(|g| {
+                format!(
+                    "{} — ПДВ {}%",
+                    g.letter,
+                    g.txpr.to_string().replace('.', ",")
+                )
+            })
+    };
+    // The number a request carries is the point-of-sale program's own when the listener maps
+    // its numbers (the write path translates them); else the register's group number itself.
+    let tax_options: Vec<(i64, String)> = if mappings.is_empty() {
+        groups
+            .iter()
+            .filter(|g| g.is_active)
+            .filter_map(|g| label(g.tx_num).map(|l| (g.tx_num, l)))
+            .collect()
+    } else {
+        mappings
+            .iter()
+            .filter_map(|m| label(m.canonical_tx_num).map(|l| (m.driver_number, l)))
+            .collect()
+    };
+    let recent = recent_goods(st, fiscal_number).await;
+    Ok(ConsoleCtx {
+        write_path,
+        driver_id,
+        cashiers,
+        pay_forms,
+        tax_options,
+        recent,
+    })
+}
+
+async fn recent_goods(st: &AdminUiState, fiscal_number: &str) -> Vec<RecentGood> {
+    let payloads =
+        match register_views::recent_sale_payloads(&st.inner.main, fiscal_number, RECENT_SALES)
+            .await
+        {
+            Ok(p) => p,
+            Err(e) => {
+                tracing::warn!(target: "prro::admin_ui", error = %e, "console: recent goods");
+                return Vec::new();
+            }
+        };
+    let mut out: Vec<RecentGood> = Vec::new();
+    for p in payloads {
+        let Ok(sale) = serde_json::from_str::<StoredSale>(&p) else {
+            continue;
+        };
+        for it in sale.items {
+            if out.len() >= RECENT_GOODS {
+                return out;
+            }
+            if out.iter().any(|g| g.name == it.name) {
+                continue;
+            }
+            out.push(RecentGood {
+                name: it.name,
+                code: it.code,
+                price_kop: it.price_kop,
+                group: it.tax_group_1,
+                uktzed: it.uktzed,
+            });
+        }
+    }
+    out
+}
+
+// ───────────────────────────── rendering ─────────────────────────────
+
+/// What one page draws besides the forms: a message, a result, and the posted form to redraw.
+#[derive(Default)]
+struct Flash {
+    message: Option<(String, Tone)>,
+    result: Option<String>,
+    /// The form to redraw with what was posted, and the key to keep (nothing reached the inbox).
+    redraw: Option<(ConsoleOp, String)>,
+    posted: HashMap<String, String>,
+    /// The sale a return form is drawn for.
+    original: Option<Original>,
+    status: Option<StatusCode>,
+}
+
+fn base(fiscal_number: &str) -> String {
+    format!("/kasa/{}/konsol", esc(fiscal_number))
+}
+
+fn hidden(name: &str, value: &str) -> String {
+    format!(
+        "<input type=\"hidden\" name=\"{}\" value=\"{}\">",
+        esc(name),
+        esc(value)
+    )
+}
+
+/// The cashier and PIN fields every POST form carries.
+fn who_fields(ctx: &ConsoleCtx, selected: &str, op: &str) -> String {
+    let mut s = format!(
+        "<div><label for=\"c-{op}\">Касир</label><select id=\"c-{op}\" name=\"cashier\" required>"
+    );
+    for c in &ctx.cashiers {
+        s.push_str(&format!(
+            "<option value=\"{v}\"{sel}>{n} ({v}){senior}</option>",
+            v = esc(&c.id),
+            sel = if c.id == selected { " selected" } else { "" },
+            n = esc(&c.name),
+            senior = if c.senior {
+                " — старший касир"
+            } else {
+                ""
+            },
+        ));
+    }
+    s.push_str(&format!(
+        "</select></div><div><label for=\"p-{op}\">PIN касира</label>\
+         <input id=\"p-{op}\" name=\"cashier_pin\" type=\"password\" inputmode=\"numeric\" \
+         autocomplete=\"off\" required></div>"
+    ));
+    s
+}
+
+fn form_open(fiscal_number: &str, op: ConsoleOp, csrf: &str, key: &str) -> String {
+    format!(
+        "<form method=\"post\" action=\"{}/{}\" class=\"row-form\">{}{}",
+        base(fiscal_number),
+        op.path(),
+        hidden("csrf", csrf),
+        hidden("idem", key)
+    )
+}
+
+fn pay_select(ctx: &ConsoleCtx, selected: Option<i64>, op: &str) -> String {
+    let mut s = format!("<div><label for=\"pay-{op}\">Форма оплати</label><select id=\"pay-{op}\" name=\"pay\" required>");
+    for (i, name, cash) in &ctx.pay_forms {
+        s.push_str(&format!(
+            "<option value=\"{i}\"{}>{} {}</option>",
+            if Some(*i) == selected {
+                " selected"
+            } else {
+                ""
+            },
+            esc(name),
+            if *cash {
+                "(готівка)"
+            } else {
+                "(безготівкова)"
+            }
+        ));
+    }
+    s.push_str("</select></div>");
+    s
+}
+
+fn tax_select(ctx: &ConsoleCtx, name: &str, selected: Option<i64>) -> String {
+    let mut s = format!("<select name=\"{}\">", esc(name));
+    for (v, label) in &ctx.tax_options {
+        s.push_str(&format!(
+            "<option value=\"{v}\"{}>{}</option>",
+            if Some(*v) == selected {
+                " selected"
+            } else {
+                ""
+            },
+            esc(label)
+        ));
+    }
+    s.push_str("</select>");
+    s
+}
+
+fn sale_form(
+    fiscal_number: &str,
+    csrf: &str,
+    key: &str,
+    ctx: &ConsoleCtx,
+    posted: &HashMap<String, String>,
+    cashier: &str,
+) -> String {
+    let v = |k: String| esc(field(posted, &k));
+    let mut s = form_open(fiscal_number, ConsoleOp::Sale, csrf, key);
+    s.push_str(
+        "<div class=\"table-wrap\" style=\"flex-basis:100%\"><table><thead><tr><th>Назва</th>\
+         <th>Код</th><th>Ціна, грн</th><th>Кількість</th><th>Податкова група</th><th>УКТЗЕД</th>\
+         <th>Акцизні марки (одна на одиницю)</th></tr></thead><tbody>",
+    );
+    for i in 0..SALE_LINES {
+        let group = field(posted, &format!("group_{i}")).parse().ok();
+        s.push_str(&format!(
+            "<tr><td><input name=\"name_{i}\" list=\"recent-goods\" value=\"{}\"></td>\
+             <td><input name=\"code_{i}\" inputmode=\"numeric\" size=\"8\" value=\"{}\"></td>\
+             <td><input name=\"price_{i}\" inputmode=\"decimal\" size=\"8\" value=\"{}\"></td>\
+             <td><input name=\"qty_{i}\" inputmode=\"decimal\" size=\"5\" value=\"{}\"></td>\
+             <td>{}</td>\
+             <td><input name=\"uktzed_{i}\" inputmode=\"numeric\" size=\"10\" value=\"{}\"></td>\
+             <td><input name=\"stamps_{i}\" value=\"{}\"></td></tr>",
+            v(format!("name_{i}")),
+            v(format!("code_{i}")),
+            v(format!("price_{i}")),
+            v(format!("qty_{i}")),
+            tax_select(ctx, &format!("group_{i}"), group),
+            v(format!("uktzed_{i}")),
+            v(format!("stamps_{i}")),
+        ));
+    }
+    s.push_str("</tbody></table></div>");
+    s.push_str(&pay_select(ctx, field(posted, "pay").parse().ok(), "sale"));
+    s.push_str(&who_fields(ctx, cashier, "sale"));
+    s.push_str("<div><button type=\"submit\">Видати чек</button></div></form>");
+    s.push_str(
+        "<p class=\"small\">Кількість порожня — 1. Код порожній — береться код цього товару з \
+         нещодавнього чека, інакше складається з назви. Суму чека рахує шлюз так само, як для \
+         касової програми.</p>",
+    );
+    if !ctx.recent.is_empty() {
+        s.push_str("<datalist id=\"recent-goods\">");
+        for g in &ctx.recent {
+            s.push_str(&format!("<option value=\"{}\">", esc(&g.name)));
+        }
+        s.push_str("</datalist>");
+    }
+    s
+}
+
+fn return_form(
+    fiscal_number: &str,
+    csrf: &str,
+    key: &str,
+    ctx: &ConsoleCtx,
+    o: &Original,
+    posted: &HashMap<String, String>,
+    cashier: &str,
+) -> String {
+    let mut s = format!(
+        "<p>Чек № {} (фіскальний номер <span class=\"mono\">{}</span>), сума {}.</p>",
+        o.doc.lnd,
+        esc(&o.number),
+        o.doc
+            .total_sum_kop
+            .map(money)
+            .map(|m| esc(&m))
+            .unwrap_or_default()
+    );
+    if let Some(why) = original_refusal(o) {
+        s.push_str(&notice(why, Tone::Bad));
+        return s;
+    }
+    s.push_str(&form_open(fiscal_number, ConsoleOp::Return, csrf, key));
+    s.push_str(&hidden("chek", &o.number));
+    s.push_str(
+        "<div class=\"table-wrap\" style=\"flex-basis:100%\"><table><thead><tr><th>Товар</th>\
+         <th>Ціна</th><th>Продано</th><th>Повернути</th></tr></thead><tbody>",
+    );
+    for (i, it) in o.sale.items.iter().enumerate() {
+        let key = format!("rqty_{i}");
+        let value = posted
+            .get(&key)
+            .cloned()
+            .unwrap_or_else(|| format_qty(it.quantity_thousandths));
+        s.push_str(&format!(
+            "<tr><td>{}{}</td><td class=\"num\">{}</td><td class=\"num\">{}</td>\
+             <td><input name=\"{key}\" inputmode=\"decimal\" size=\"6\" value=\"{}\"></td></tr>",
+            esc(&it.name),
+            if it.excise_stamps.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    " <span class=\"small\">(акцизних марок: {})</span>",
+                    it.excise_stamps.len()
+                )
+            },
+            esc(&money(it.price_kop)),
+            esc(&format_qty(it.quantity_thousandths)),
+            esc(&value),
+        ));
+    }
+    s.push_str("</tbody></table></div>");
+    let default_pay = field(posted, "pay").parse().ok().or_else(|| {
+        o.sale
+            .payments
+            .first()
+            .and_then(|p| ctx.pay_forms.iter().find(|f| f.1 == p.name).map(|f| f.0))
+    });
+    s.push_str(&pay_select(ctx, default_pay, "ret"));
+    s.push_str(&who_fields(ctx, cashier, "ret"));
+    s.push_str("<div><button type=\"submit\">Видати чек повернення</button></div></form>");
+    s
+}
+
+#[allow(clippy::too_many_arguments)]
+fn simple_form(
+    fiscal_number: &str,
+    op: ConsoleOp,
+    csrf: &str,
+    key: &str,
+    ctx: &ConsoleCtx,
+    cashier: &str,
+    amount: Option<&str>,
+    button: &str,
+) -> String {
+    let mut s = form_open(fiscal_number, op, csrf, key);
+    if let Some(a) = amount {
+        s.push_str(&format!(
+            "<div><label for=\"a-{p}\">Сума, грн</label><input id=\"a-{p}\" name=\"amount\" \
+             inputmode=\"decimal\" value=\"{}\" required></div>",
+            esc(a),
+            p = op.path()
+        ));
+    }
+    s.push_str(&who_fields(ctx, cashier, op.path()));
+    s.push_str(&format!(
+        "<div><button type=\"submit\">{}</button></div></form>",
+        esc(button)
+    ));
+    s
+}
+
+async fn render(
+    st: &AdminUiState,
+    sess: &Session,
+    fiscal_number: &str,
+    ctx: &ConsoleCtx,
+    flash: Flash,
+) -> Response {
+    let f = esc(fiscal_number);
+    let csrf = &sess.csrf;
+    let cashier = field(&flash.posted, "cashier").to_string();
+    let key_for = |op: ConsoleOp| match &flash.redraw {
+        Some((o, k)) if *o == op => k.clone(),
+        _ => new_idempotency_key(),
+    };
+    let posted_for = |op: ConsoleOp| match &flash.redraw {
+        Some((o, _)) if *o == op => flash.posted.clone(),
+        _ => HashMap::new(),
+    };
+    let mut body = format!("<p><a href=\"/kasa/{f}\">← Каса {f}</a></p><h1>Каса-консоль {f}</h1>");
+    match node_state::get(&st.inner.main, fiscal_number).await {
+        Ok(Some(ns)) => {
+            let (mw, mt) =
+                glossary::node_mode(ns.mode.as_str()).unwrap_or(("невідомий режим", Tone::Warn));
+            let (sw, stt) = glossary::shift_state(ns.shift_state.as_str())
+                .unwrap_or(("невідомий стан зміни", Tone::Warn));
+            body.push_str(&format!(
+                "<p>Каса: {} Зміна: {}</p>",
+                badge(mw, mt),
+                badge(sw, stt)
+            ));
+        }
+        Ok(None) => body.push_str("<p class=\"small\">Каса ще не має робочого стану.</p>"),
+        Err(e) => return internal_error("node_state", &e),
+    }
+    body.push_str(
+        "<p class=\"small\">Для роботи, коли касова програма не відповідає. Документи йдуть тим \
+         самим шляхом і за тими самими правилами, що й запити касової програми; друку тут немає.</p>",
+    );
+    let on_default: Vec<&Cashier> = ctx.cashiers.iter().filter(|c| c.default_pin).collect();
+    if !on_default.is_empty() {
+        body.push_str(&format!(
+            "<div class=\"banner warn\" role=\"alert\"><strong>Увага: заводський PIN касира ({DEFAULT_PIN}) \
+             ще діє</strong> для: {}. Змініть його внизу сторінки.</div>",
+            esc(&on_default
+                .iter()
+                .map(|c| format!("{} ({})", c.name, c.id))
+                .collect::<Vec<_>>()
+                .join(", "))
+        ));
+    }
+    if ctx.cashiers.is_empty() {
+        body.push_str(&notice(
+            "У каси немає жодного касира — додайте касира на сторінці каси.",
+            Tone::Bad,
+        ));
+    }
+    if let Some((m, tone)) = &flash.message {
+        body.push_str(&notice(m, *tone));
+    }
+    if let Some(r) = &flash.result {
+        body.push_str(r);
+    }
+
+    body.push_str("<h2>Зміна</h2><div class=\"card\">");
+    body.push_str(&simple_form(
+        fiscal_number,
+        ConsoleOp::OpenShift,
+        csrf,
+        &key_for(ConsoleOp::OpenShift),
+        ctx,
+        &cashier,
+        None,
+        "Відкрити зміну",
+    ));
+    body.push_str(&simple_form(
+        fiscal_number,
+        ConsoleOp::XReport,
+        csrf,
+        &key_for(ConsoleOp::XReport),
+        ctx,
+        &cashier,
+        None,
+        "X-звіт",
+    ));
+    body.push_str(&simple_form(
+        fiscal_number,
+        ConsoleOp::ZReport,
+        csrf,
+        &key_for(ConsoleOp::ZReport),
+        ctx,
+        &cashier,
+        None,
+        "Z-звіт — закрити зміну",
+    ));
+    body.push_str(
+        "<p class=\"small\">Продає і повертає касир, який відкрив зміну. Закрити зміну (Z) і \
+         провести службове внесення чи видачу може він або старший касир.</p></div>",
+    );
+
+    body.push_str("<h2>Продаж</h2><div class=\"card\">");
+    body.push_str(&sale_form(
+        fiscal_number,
+        csrf,
+        &key_for(ConsoleOp::Sale),
+        ctx,
+        &posted_for(ConsoleOp::Sale),
+        &cashier,
+    ));
+    body.push_str("</div>");
+
+    body.push_str(&format!(
+        "<h2>Повернення</h2><div class=\"card\"><form method=\"get\" action=\"{}\" class=\"row-form\">\
+         <div><label for=\"chek\">Фіскальний номер чека продажу (або офлайн-код)</label>\
+         <input id=\"chek\" name=\"chek\" value=\"{}\" required></div>\
+         <div><button type=\"submit\">Знайти чек</button></div></form>",
+        base(fiscal_number),
+        esc(flash.original.as_ref().map(|o| o.number.as_str()).unwrap_or(""))
+    ));
+    if let Some(o) = &flash.original {
+        body.push_str(&return_form(
+            fiscal_number,
+            csrf,
+            &key_for(ConsoleOp::Return),
+            ctx,
+            o,
+            &posted_for(ConsoleOp::Return),
+            &cashier,
+        ));
+    }
+    body.push_str("</div>");
+
+    body.push_str("<h2>Службові операції</h2><div class=\"card\">");
+    let amount = |op: ConsoleOp| field(&posted_for(op), "amount").to_string();
+    body.push_str(&simple_form(
+        fiscal_number,
+        ConsoleOp::ServiceIn,
+        csrf,
+        &key_for(ConsoleOp::ServiceIn),
+        ctx,
+        &cashier,
+        Some(&amount(ConsoleOp::ServiceIn)),
+        "Службове внесення",
+    ));
+    body.push_str(&simple_form(
+        fiscal_number,
+        ConsoleOp::ServiceOut,
+        csrf,
+        &key_for(ConsoleOp::ServiceOut),
+        ctx,
+        &cashier,
+        Some(&amount(ConsoleOp::ServiceOut)),
+        "Службова видача",
+    ));
+    body.push_str("</div>");
+
+    if !ctx.recent.is_empty() {
+        body.push_str(
+            "<h2>Нещодавні товари</h2><div class=\"table-wrap\"><table><thead><tr><th>Назва</th>\
+             <th>Код</th><th>Ціна</th><th>Група</th><th>УКТЗЕД</th></tr></thead><tbody>",
+        );
+        for g in &ctx.recent {
+            body.push_str(&format!(
+                "<tr><td>{}</td><td class=\"mono\">{}</td><td class=\"num\">{}</td><td>{}</td><td class=\"mono\">{}</td></tr>",
+                esc(&g.name),
+                esc(&g.code),
+                esc(&money(g.price_kop)),
+                g.group.map(|x| x.to_string()).unwrap_or_default(),
+                esc(g.uktzed.as_deref().unwrap_or("")),
+            ));
+        }
+        body.push_str("</tbody></table></div>");
+    }
+
+    body.push_str(&format!(
+        "<h2>PIN касира</h2><div class=\"card\"><form method=\"post\" action=\"{}/pin-kasyra\" class=\"row-form\">{}\
+         <div><label for=\"pc\">Касир</label><select id=\"pc\" name=\"cashier\">{}</select></div>\
+         <div><label for=\"pcur\">Поточний PIN</label><input id=\"pcur\" name=\"current\" type=\"password\" inputmode=\"numeric\" autocomplete=\"off\" required></div>\
+         <div><label for=\"pnew\">Новий PIN (4–12 цифр)</label><input id=\"pnew\" name=\"new\" type=\"password\" inputmode=\"numeric\" autocomplete=\"off\" required></div>\
+         <div><label for=\"prep\">Повторіть новий PIN</label><input id=\"prep\" name=\"confirm\" type=\"password\" inputmode=\"numeric\" autocomplete=\"off\" required></div>\
+         <div><button type=\"submit\">Змінити PIN</button></div></form>\
+         <p class=\"small\">PIN належить касирові, а не касі: той самий PIN діє на всіх касах, де він працює.</p></div>",
+        base(fiscal_number),
+        hidden("csrf", csrf),
+        ctx.cashiers
+            .iter()
+            .map(|c| format!(
+                "<option value=\"{v}\"{sel}>{} ({v})</option>",
+                esc(&c.name),
+                v = esc(&c.id),
+                sel = if c.id == cashier { " selected" } else { "" }
+            ))
+            .collect::<String>()
+    ));
+
+    let mut resp = signed_in_page(
+        st,
+        sess,
+        &format!("Каса-консоль {fiscal_number}"),
+        false,
+        &body,
+    )
+    .await;
+    if let Some(status) = flash.status {
+        if resp.status() == StatusCode::OK {
+            *resp.status_mut() = status;
+        }
+    }
+    resp
+}
+
+async fn unavailable_page(
+    st: &AdminUiState,
+    sess: &Session,
+    fiscal_number: &str,
+    why: Unavailable,
+) -> Response {
+    match why {
+        Unavailable::Page(r) => r,
+        Unavailable::Text(t) => {
+            let f = esc(fiscal_number);
+            let body = format!(
+                "<p><a href=\"/kasa/{f}\">← Каса {f}</a></p><div class=\"card\"><h1>Каса-консоль \
+                 недоступна</h1><p>{}</p></div>",
+                esc(&t)
+            );
+            let mut resp = signed_in_page(st, sess, "Каса-консоль недоступна", false, &body).await;
+            *resp.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
+            resp
+        }
+    }
+}
+
+// ───────────────────────────── handlers ─────────────────────────────
+
+#[derive(Debug, serde::Deserialize)]
+pub(super) struct ConsoleQuery {
+    chek: Option<String>,
+}
+
+/// `GET /kasa/:fn/konsol` (`?chek=<number>` — draw the return form for that sale).
+pub(super) async fn page(
+    State(st): State<AdminUiState>,
+    Path(fiscal_number): Path<String>,
+    Query(q): Query<ConsoleQuery>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(sess) = session(&st, &headers) else {
+        return to_login();
+    };
+    let Some(s) = st.inner.settings.clone() else {
+        return unavailable_page(
+            &st,
+            &sess,
+            &fiscal_number,
+            Unavailable::Text("Ця адмінка запущена без доступу до налаштувань каси.".into()),
+        )
+        .await;
+    };
+    let ctx = match load_ctx(&st, &s, &fiscal_number).await {
+        Ok(c) => c,
+        Err(why) => return unavailable_page(&st, &sess, &fiscal_number, why).await,
+    };
+    let mut flash = Flash::default();
+    if let Some(number) = q.chek.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
+        match find_original(&st, &fiscal_number, number).await {
+            Ok(Some(o)) => flash.original = Some(o),
+            Ok(None) => {
+                flash.message = Some((
+                    format!("Продаж із номером «{number}» у цій касі не знайдено."),
+                    Tone::Bad,
+                ))
+            }
+            Err(e) => return internal_error("fiscal_documents", &e),
+        }
+    }
+    render(&st, &sess, &fiscal_number, &ctx, flash).await
+}
+
+/// `POST /kasa/:fn/konsol/:op` — one console command (see the module docs).
+pub(super) async fn post(
+    State(st): State<AdminUiState>,
+    Path((fiscal_number, op)): Path<(String, String)>,
+    headers: HeaderMap,
+    Form(form): FormMap,
+) -> Response {
+    let (sess, s) = match post_guard(&st, &headers, form.get("csrf").map(String::as_str)).await {
+        Ok((sess, s)) => (sess, s.clone()),
+        Err(r) => return r,
+    };
+    if op == "pin-kasyra" {
+        return pin_change(&st, &sess, &s, &fiscal_number, form).await;
+    }
+    let Some(op) = ConsoleOp::from_path(&op) else {
+        return super::pages::not_found().await;
+    };
+    let ctx = match load_ctx(&st, &s, &fiscal_number).await {
+        Ok(c) => c,
+        Err(why) => return unavailable_page(&st, &sess, &fiscal_number, why).await,
+    };
+    let mut flash = Flash {
+        posted: form.clone(),
+        ..Flash::default()
+    };
+    // A return form is redrawn for its sale.
+    if op == ConsoleOp::Return {
+        if let Ok(Some(o)) = find_original(&st, &fiscal_number, field(&form, "chek")).await {
+            flash.original = Some(o);
+        }
+    }
+    let refuse = |mut flash: Flash, key: Option<String>, msg: String| {
+        flash.message = Some((msg, Tone::Bad));
+        flash.status = Some(StatusCode::BAD_REQUEST);
+        if let Some(k) = key {
+            flash.redraw = Some((op, k));
+        }
+        flash
+    };
+
+    // (1) The form's own key — minted when the form was drawn.
+    let key = field(&form, "idem").to_string();
+    if !is_console_key(&key) {
+        let flash = refuse(flash, None, "Форма застаріла. Заповніть її ще раз.".into());
+        return render(&st, &sess, &fiscal_number, &ctx, flash).await;
+    }
+    // (2) A cashier of this register.
+    let cashier_id = field(&form, "cashier").to_string();
+    if !ctx.cashiers.iter().any(|c| c.id == cashier_id) {
+        let flash = refuse(flash, Some(key), "Оберіть касира цієї каси.".into());
+        return render(&st, &sess, &fiscal_number, &ctx, flash).await;
+    }
+    // (3) What the form asks for — nothing is written while it is wrong.
+    let (payload, reference) = match build_payload(&st, &fiscal_number, op, &form, &ctx).await {
+        Ok(x) => x,
+        Err(m) => {
+            let flash = refuse(flash, Some(key), m);
+            return render(&st, &sess, &fiscal_number, &ctx, flash).await;
+        }
+    };
+    // (4) The chosen cashier's PIN.
+    let entered = form.get("cashier_pin").cloned().unwrap_or_default();
+    let outcome = {
+        let _one_at_a_time = st.inner.pin_gate.lock().await;
+        pin::check_entry(
+            &st.inner.main,
+            &st.inner.secure,
+            UiRole::Cashier,
+            &cashier_id,
+            entered,
+            now(&st),
+            "console",
+        )
+        .await
+    };
+    match outcome {
+        Ok(CheckOutcome::Ok) => {}
+        Ok(CheckOutcome::Wrong { left }) => {
+            let flash = refuse(
+                flash,
+                Some(key),
+                format!("Невірний PIN касира. Залишилось спроб: {left}. Документ не видано."),
+            );
+            return render(&st, &sess, &fiscal_number, &ctx, flash).await;
+        }
+        Ok(CheckOutcome::Locked { until }) => {
+            let flash = refuse(
+                flash,
+                Some(key),
+                format!(
+                    "Забагато невдалих спроб PIN цього касира. Спробуйте після {} (Київ). Документ не видано.",
+                    super::html::kyiv(until)
+                ),
+            );
+            return render(&st, &sess, &fiscal_number, &ctx, flash).await;
+        }
+        Err(e) => return internal_error("ui_credentials", &e),
+    }
+
+    // (5) THE ingress core, exactly as a request from the point-of-sale program.
+    let cmd = CanonicalCommand {
+        schema_version: SCHEMA_VERSION.to_string(),
+        fiscal_number: fiscal_number.clone(),
+        command_type: op.command_type(),
+        idempotency_key: key.clone(),
+        cashier_id: Some(cashier_id.clone()),
+        department: None,
+        return_check_number: reference,
+        payload,
+    };
+    let seen_before = key_seen(&st, &fiscal_number, &key).await;
+    let resp = handle_command(
+        &cmd,
+        &fiscal_number,
+        ctx.driver_id.clone(),
+        Protocol::Rest,
+        &st.inner.main,
+        &st.inner.secure,
+        ctx.write_path.as_ref(),
+    )
+    .await;
+
+    let (outcome_code, document_id) = match &resp.body {
+        IngressBody::Success(r) => ("OK".to_string(), Some(r.document_id.clone())),
+        IngressBody::XReport(_) => ("OK".to_string(), None),
+        IngressBody::Error(e) => (e.error_code.clone(), None),
+    };
+    audit(
+        &st,
+        &fiscal_number,
+        serde_json::json!({
+            "command": op.path(),
+            "cashier_id": cashier_id,
+            "idempotency_key": key,
+            "repeated_form": seen_before,
+            "outcome": outcome_code,
+            "http_status": resp.http_status,
+            "document_id": document_id,
+        }),
+    )
+    .await;
+
+    let mut flash = Flash {
+        posted: HashMap::from([("cashier".to_string(), cashier_id)]),
+        ..Flash::default()
+    };
+    match resp.body {
+        IngressBody::Success(r) => {
+            flash.result =
+                Some(result_html(&st, &fiscal_number, op, &r.document_id, seen_before).await);
+        }
+        IngressBody::XReport(x) => {
+            flash.result = Some(x_report_html(&x.turnover, x.cash_on_hand_kop));
+        }
+        IngressBody::Error(e) => {
+            flash.message = Some((refusal_text(op, &e.error_code), Tone::Bad));
+            flash.status = Some(StatusCode::UNPROCESSABLE_ENTITY);
+            // A refusal BEFORE the inbox (a conversion rule) keeps the form and its key:
+            // nothing is recorded under it, so the corrected form is still the same request.
+            if !key_seen(&st, &fiscal_number, &key).await {
+                flash.posted = form.clone();
+                flash.redraw = Some((op, key));
+                if op == ConsoleOp::Return {
+                    if let Ok(Some(o)) =
+                        find_original(&st, &fiscal_number, field(&form, "chek")).await
+                    {
+                        flash.original = Some(o);
+                    }
+                }
+            }
+        }
+    }
+    render(&st, &sess, &fiscal_number, &ctx, flash).await
+}
+
+/// Is a request already recorded under this key (a repeated form)?
+async fn key_seen(st: &AdminUiState, fiscal_number: &str, key: &str) -> bool {
+    sqlx::query_scalar::<_, i64>(
+        "SELECT COUNT(*) FROM ingress_inbox WHERE fiscal_number = ? AND idempotency_key = ?",
+    )
+    .bind(fiscal_number)
+    .bind(key)
+    .fetch_one(&st.inner.main)
+    .await
+    .map(|n| n > 0)
+    .unwrap_or(false)
+}
+
+async fn audit(st: &AdminUiState, fiscal_number: &str, payload: serde_json::Value) {
+    if let Err(e) = audit_log::append(
+        &st.inner.main,
+        "admin_ui",
+        fiscal_number,
+        AUDIT_EVENT,
+        Severity::Info,
+        Some(AUDIT_ACTOR),
+        Some(&payload.to_string()),
+    )
+    .await
+    {
+        tracing::error!(target: "prro::admin_ui", error = %e, "console audit row failed");
+    }
+}
+
+/// The issued document, as the ledger holds it.
+async fn result_html(
+    st: &AdminUiState,
+    fiscal_number: &str,
+    op: ConsoleOp,
+    document_hex: &str,
+    repeated: bool,
+) -> String {
+    let f = esc(fiscal_number);
+    let doc = unhex16(document_hex);
+    let view = match doc {
+        Some(id) => register_views::document(&st.inner.main, fiscal_number, &id)
+            .await
+            .ok()
+            .flatten(),
+        None => None,
+    };
+    let mut s = String::from("<section class=\"card\" id=\"result\">");
+    if repeated {
+        s.push_str(&notice(
+            "Цю форму вже було надіслано — новий документ не створено. Нижче — документ, виданий \
+             за нею раніше.",
+            Tone::Warn,
+        ));
+    }
+    let Some(d) = view else {
+        s.push_str(&format!(
+            "<h2>{} — прийнято</h2><p class=\"small\">Документ {} ще не видно в журналі каси.</p></section>",
+            esc(op.title()),
+            esc(document_hex)
+        ));
+        return s;
+    };
+    let kind = glossary::doc_type(&d.doc_type).unwrap_or(&d.doc_type);
+    let (state_word, tone) =
+        glossary::doc_state(&d.state, d.offline_origin).unwrap_or(("невідомий стан", Tone::Warn));
+    s.push_str(&format!("<h2>Видано: {} № {}</h2><dl>", esc(kind), d.lnd));
+    match (&d.server_fiscal_no, d.offline_origin) {
+        (Some(n), _) => s.push_str(&format!(
+            "<dt>Фіскальний номер</dt><dd class=\"mono\" id=\"fiscal-no\">{}</dd>",
+            esc(n)
+        )),
+        (None, true) => s.push_str(&format!(
+            "<dt>Офлайн-код</dt><dd id=\"offline-code\">{}</dd>",
+            super::pages::offline_code_html(d.offline_code.as_deref())
+        )),
+        (None, false) => {}
+    }
+    s.push_str(&format!(
+        "<dt>Локальний номер</dt><dd id=\"local-no\">{}</dd><dt>Стан</dt><dd>{}</dd>",
+        d.lnd,
+        badge(state_word, tone)
+    ));
+    if let Some(t) = d.total_sum_kop {
+        s.push_str(&format!(
+            "<dt>Сума</dt><dd class=\"num\" id=\"total\">{}</dd>",
+            esc(&money(t))
+        ));
+    }
+    s.push_str(&format!(
+        "</dl><p><a href=\"/kasa/{f}/chek/{}\">Документ у журналі каси →</a></p></section>",
+        esc(document_hex)
+    ));
+    s
+}
+
+fn unhex16(s: &str) -> Option<[u8; 16]> {
+    if s.len() != 32 {
+        return None;
+    }
+    let mut out = [0u8; 16];
+    for (i, b) in out.iter_mut().enumerate() {
+        *b = u8::from_str_radix(s.get(i * 2..i * 2 + 2)?, 16).ok()?;
+    }
+    Some(out)
+}
+
+/// The X report: the shift's turnover so far (the Z aggregation, not a document) and the cash.
+fn x_report_html(turnover: &serde_json::Value, cash_on_hand_kop: i64) -> String {
+    let t: ZTotals = serde_json::from_value(turnover.clone()).unwrap_or_default();
+    let mut s = format!(
+        "<section class=\"card\" id=\"result\"><h2>X-звіт</h2><dl>\
+         <dt>Продажі</dt><dd class=\"num\" id=\"x-sales\">{}</dd>\
+         <dt>Повернення</dt><dd class=\"num\" id=\"x-returns\">{}</dd>\
+         <dt>Чеків продажу / повернення</dt><dd>{} / {}</dd>\
+         <dt>Готівка в касі</dt><dd class=\"num\" id=\"x-cash\">{}</dd></dl>",
+        esc(&money(t.sales())),
+        esc(&money(t.returns())),
+        t.sell_count,
+        t.return_count,
+        esc(&money(cash_on_hand_kop)),
+    );
+    if !t.payments.is_empty() {
+        s.push_str("<div class=\"table-wrap\"><table><thead><tr><th>Форма оплати</th><th>Отримано</th><th>Видано</th></tr></thead><tbody>");
+        for p in &t.payments {
+            s.push_str(&format!(
+                "<tr><td>{}</td><td class=\"num\">{}</td><td class=\"num\">{}</td></tr>",
+                esc(&p.name),
+                esc(&money(p.sum_in_kop)),
+                esc(&money(p.sum_out_kop))
+            ));
+        }
+        s.push_str("</tbody></table></div>");
+    }
+    for sv in &t.service_sums {
+        s.push_str(&format!(
+            "<p class=\"small\">{}: внесено {}, видано {}</p>",
+            esc(&sv.name),
+            esc(&money(sv.sum_in_kop)),
+            esc(&money(sv.sum_out_kop))
+        ));
+    }
+    s.push_str("<p class=\"small\">X-звіт не є фіскальним документом: нічого не записано і не надіслано.</p></section>");
+    s
+}
+
+/// A refusal of the write path in plain Ukrainian (the code itself shown alongside).
+fn refusal_text(op: ConsoleOp, code: &str) -> String {
+    let why = match code {
+        "NO_OPEN_SHIFT" => "зміну не відкрито",
+        "SHIFT_ALREADY_OPEN" => "зміну вже відкрито",
+        "SHIFT_CLOSE_BY_OTHER_CASHIER" => {
+            "закрити зміну може касир, який її відкрив, або старший касир"
+        }
+        "SIGNER_CASHIER_MISMATCH" => {
+            "документ у зміні видає касир, який її відкрив (службові операції — ще й старший касир)"
+        }
+        "SHIFT_RELEASE_NEEDS_SENIOR_CASHIER" => "цю зміну може закрити лише старший касир",
+        "CASHIER_NOT_REGISTERED" => "касир не зареєстрований на цій касі",
+        "CASHIER_KEY_UNAVAILABLE" => {
+            "ключ касира не завантажено — перевірте ключ і перезапустіть службу"
+        }
+        "OPERATOR_KEY_EXPIRING" => "ключ касира скоро закінчується — зміну не відкрито",
+        "CASH_INSUFFICIENT" | "CASH_INSUFFICIENT_IN_LEASE" => "у касі недостатньо готівки",
+        "CASH_CAP_EXCEEDED" => "готівкою можна прийняти не більше 49 999,99 грн за чек",
+        "UNDERPAYMENT_REFUSED" => "оплачено менше, ніж коштує чек",
+        "TAX_GROUP_NOT_ALLOWED" => "ця податкова група на касі заборонена",
+        "ZERO_PRICE_LINE" => "рядок із нульовою сумою",
+        "IDEMPOTENCY_CONFLICT" => "цю форму вже надіслано з іншими даними — оновіть сторінку",
+        "IN_PROGRESS" => "документ ще обробляється — перевірте журнал каси за хвилину",
+        "DPS_UNREACHABLE" => "податкова не відповідає, а перейти в офлайн каса зараз не може",
+        "OFFLINE_CODE_RESERVE_HELD" => "закінчуються офлайн-коди — їх залишено для закриття зміни",
+        "NODE_STOP_MODE" => "касу зупинено — див. сторінку «Обслуговування»",
+        "NODE_BLOCKED" => "касу заблоковано",
+        "NODE_GOING_ONLINE" => "каса повертається онлайн — повторіть за хвилину",
+        "FISCAL_REJECTED" => "податкова відхилила документ",
+        "SHIFT_DURATION_LIMIT_EXCEEDED" => "зміна триває понад 24 години — закрийте її Z-звітом",
+        _ => "",
+    };
+    if why.is_empty() {
+        format!("{}: документ не видано (код {code}).", op.title())
+    } else {
+        format!("{}: документ не видано — {why} (код {code}).", op.title())
+    }
+}
+
+/// `POST /kasa/:fn/konsol/pin-kasyra` — a cashier changes their own PIN (the current one, or
+/// the factory 2101, first).
+async fn pin_change(
+    st: &AdminUiState,
+    sess: &Session,
+    s: &AdminSettings,
+    fiscal_number: &str,
+    form: HashMap<String, String>,
+) -> Response {
+    let ctx = match load_ctx(st, s, fiscal_number).await {
+        Ok(c) => c,
+        Err(why) => return unavailable_page(st, sess, fiscal_number, why).await,
+    };
+    let cashier_id = field(&form, "cashier").to_string();
+    let mut flash = Flash {
+        posted: HashMap::from([("cashier".to_string(), cashier_id.clone())]),
+        status: Some(StatusCode::BAD_REQUEST),
+        ..Flash::default()
+    };
+    let current = form.get("current").cloned().unwrap_or_default();
+    let new = form.get("new").cloned().unwrap_or_default();
+    let confirm = form.get("confirm").cloned().unwrap_or_default();
+    let refusal = if !ctx.cashiers.iter().any(|c| c.id == cashier_id) {
+        Some("Оберіть касира цієї каси.")
+    } else if !pin::is_valid_pin_format(&new) {
+        Some("Новий PIN має складатися з 4–12 цифр.")
+    } else if new != confirm {
+        Some("Новий PIN і повтор не збігаються.")
+    } else if new == DEFAULT_PIN {
+        Some("Заводський PIN 2101 використати не можна — оберіть інший.")
+    } else {
+        None
+    };
+    if let Some(m) = refusal {
+        flash.message = Some((m.to_string(), Tone::Bad));
+        return render(st, sess, fiscal_number, &ctx, flash).await;
+    }
+    let _one_at_a_time = st.inner.pin_gate.lock().await;
+    let checked = pin::check_entry(
+        &st.inner.main,
+        &st.inner.secure,
+        UiRole::Cashier,
+        &cashier_id,
+        current,
+        now(st),
+        "pin_change",
+    )
+    .await;
+    let message = match checked {
+        Ok(CheckOutcome::Ok) => {
+            if let Err(e) = pin::change(
+                &st.inner.main,
+                &st.inner.secure,
+                UiRole::Cashier,
+                &cashier_id,
+                new,
+                st.inner.kdf_iterations,
+                now(st),
+            )
+            .await
+            {
+                return internal_error("ui_credentials", &e);
+            }
+            flash.status = None;
+            ("PIN касира змінено.".to_string(), Tone::Ok)
+        }
+        Ok(CheckOutcome::Wrong { left }) => (
+            format!("Поточний PIN невірний. Залишилось спроб: {left}."),
+            Tone::Bad,
+        ),
+        Ok(CheckOutcome::Locked { until }) => (
+            format!(
+                "Забагато невдалих спроб. Спробуйте після {} (Київ).",
+                super::html::kyiv(until)
+            ),
+            Tone::Bad,
+        ),
+        Err(e) => return internal_error("ui_credentials", &e),
+    };
+    flash.message = Some(message);
+    drop(_one_at_a_time);
+    // Re-read: the default-PIN warning must reflect the change.
+    let ctx = match load_ctx(st, s, fiscal_number).await {
+        Ok(c) => c,
+        Err(why) => return unavailable_page(st, sess, fiscal_number, why).await,
+    };
+    render(st, sess, fiscal_number, &ctx, flash).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fixed_point_parsing_never_uses_floats() {
+        assert_eq!(parse_fixed("12,50", 2), Some(1250));
+        assert_eq!(parse_fixed("12.5", 2), Some(1250));
+        assert_eq!(parse_fixed("3", 2), Some(300));
+        assert_eq!(parse_fixed(" 1 000,01 ", 2), Some(100_001));
+        assert_eq!(parse_fixed("0,357", 3), Some(357));
+        assert_eq!(parse_fixed(",5", 3), Some(500));
+        assert_eq!(parse_fixed("1,234", 2), None);
+        assert_eq!(parse_fixed("-1", 2), None);
+        assert_eq!(parse_fixed("", 2), None);
+        assert_eq!(parse_fixed("1e3", 2), None);
+        assert_eq!(parse_fixed(".", 2), None);
+    }
+
+    #[test]
+    fn line_sum_is_the_converters_half_up() {
+        // 0.357 kg × 45.90 = 16.3863 → 16.39
+        assert_eq!(line_sum_kop(4590, 357), Some(1639));
+        assert_eq!(line_sum_kop(1250, 2000), Some(2500));
+        assert_eq!(line_sum_kop(1, 500), Some(1));
+        assert_eq!(line_sum_kop(1, 499), Some(0));
+    }
+
+    #[test]
+    fn console_keys() {
+        let k = new_idempotency_key();
+        assert!(is_console_key(&k), "{k}");
+        assert_ne!(k, new_idempotency_key());
+        assert!(!is_console_key("console-XYZ"));
+        assert!(!is_console_key("idem-from-1c"));
+        assert!(!is_console_key(&format!("{}A", &k[..k.len() - 1])));
+    }
+
+    #[test]
+    fn a_derived_code_is_stable_and_a_recent_one_wins() {
+        let a = code_for("Хліб", None, &[]);
+        assert_eq!(a, code_for(" хліб ", None, &[]));
+        assert!((9_000_000..10_000_000).contains(&a));
+        let recent = vec![RecentGood {
+            name: "Хліб".into(),
+            code: "42".into(),
+            price_kop: 0,
+            group: None,
+            uktzed: None,
+        }];
+        assert_eq!(code_for("Хліб", None, &recent), 42);
+        assert_eq!(code_for("Хліб", Some(7), &recent), 7);
+    }
+}
