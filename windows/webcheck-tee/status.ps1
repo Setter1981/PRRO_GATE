@@ -66,3 +66,53 @@ if (Test-Path -LiteralPath $Spool) {
     Write-Host ''
     Write-Host "Spool: $Spool does not exist yet."
 }
+
+# Heartbeats (docs/operations/companion-heartbeat.md): the tee's, and the mirror's if it is
+# pointed at the same folder. Read only.
+$Companions = $env:PRRO_WEBCHECK_TEE_COMPANIONS
+if ([string]::IsNullOrEmpty($Companions)) {
+    $Companions = Join-Path (Join-Path $env:ProgramData 'PrroWebCheckTee') 'companions'
+}
+Write-Host ''
+$beats = @()
+if (Test-Path -LiteralPath $Companions) {
+    $beats = @(Get-ChildItem -LiteralPath $Companions -Filter '*.heartbeat.json' | Sort-Object Name)
+}
+if ($beats.Count -eq 0) {
+    Write-Host "Heartbeats: none in $Companions (the tee writes its own once 1C has made a call through it)."
+}
+foreach ($file in $beats) {
+    try {
+        $beat = Get-Content -LiteralPath $file.FullName -Raw -Encoding UTF8 | ConvertFrom-Json
+    } catch {
+        Write-Host "Heartbeat $($file.Name): unreadable ($($_.Exception.Message))"
+        continue
+    }
+    # PowerShell 7 turns the timestamp into a DateTime by itself; 5.1 leaves the string.
+    if ($beat.updated_at -is [DateTime]) {
+        $updated = $beat.updated_at.ToUniversalTime()
+    } else {
+        $updated = [DateTime]::Parse([string]$beat.updated_at, [Globalization.CultureInfo]::InvariantCulture,
+            [Globalization.DateTimeStyles]::AdjustToUniversal)
+    }
+    $age = [int]([DateTime]::UtcNow - $updated).TotalSeconds
+    $stopped = ($null -ne $beat.counters.PSObject.Properties['stopped']) -and ($beat.counters.stopped -eq 1)
+    $state = if ($stopped) { 'STOPPED' } elseif ($age -gt 180) { 'STALE (not running?)' } else { 'alive' }
+    Write-Host ("Heartbeat {0} {1}  pid {2}  updated {3} ({4} s ago)  -> {5}" -f
+        $beat.component, $beat.version, $beat.pid, $beat.updated_at, $age, $state)
+    $hostProperty = $beat.PSObject.Properties['host']
+    if ($null -ne $hostProperty -and $null -ne $hostProperty.Value) {
+        $h = $hostProperty.Value
+        $parts = @($h.PSObject.Properties | Where-Object { $null -ne $_.Value } | ForEach-Object { "$($_.Name)=$($_.Value)" })
+        Write-Host ("  host: {0}" -f ($parts -join '  '))
+    }
+    $counters = @($beat.counters.PSObject.Properties | ForEach-Object { "$($_.Name)=$($_.Value)" })
+    Write-Host ("  counters: {0}" -f ($counters -join '  '))
+    $errors = @($beat.last_errors)
+    if ($errors.Count -gt 0) {
+        Write-Host "  last errors ($($errors.Count) kept, newest last):"
+        foreach ($e in $errors | Select-Object -Last 5) {
+            Write-Host ("    {0}  {1}  {2}" -f $e.at, $e.kind, $e.text)
+        }
+    }
+}

@@ -168,6 +168,20 @@ pub async fn recheck(
     fn_sign: &CheckSignBlob,
     asker: Asker,
 ) -> anyhow::Result<Recheck> {
+    recheck_as(pool, fiscal_number, dps, fn_sign, asker, None).await
+}
+
+/// [`recheck`] with `actor` in the actor column of its lifted / kept row: `None` for the
+/// start and the command line (as it always was), the admin page's name for the page. The
+/// decision is the same.
+pub async fn recheck_as(
+    pool: &SqlitePool,
+    fiscal_number: &str,
+    dps: &dyn DpsChannel,
+    fn_sign: &CheckSignBlob,
+    asker: Asker,
+    actor: Option<&str>,
+) -> anyhow::Result<Recheck> {
     // (1) The register must be BLOCKED.
     let observed: Option<String> =
         sqlx::query_scalar("SELECT mode FROM node_state WHERE fiscal_number = ?")
@@ -251,7 +265,7 @@ pub async fn recheck(
                 fiscal_number,
                 asker.kept_event(),
                 Severity::Warning,
-                None,
+                actor,
                 Some(&payload.to_string()),
             )
             .await?;
@@ -270,6 +284,7 @@ pub async fn recheck(
             let id_owned = dps_last_chk_id.clone();
             let matched_by = matched_by.as_str();
             let lifted_event = asker.lifted_event();
+            let actor_owned = actor.map(str::to_string);
             let mode_after: &'static str = with_immediate(pool, move |tx| {
                 Box::pin(async move {
                     let active_session: Option<String> = sqlx::query_scalar(
@@ -311,7 +326,7 @@ pub async fn recheck(
                         &fn_owned,
                         lifted_event,
                         Severity::Critical,
-                        None,
+                        actor_owned.as_deref(),
                         Some(&payload.to_string()),
                     )
                     .await?;
