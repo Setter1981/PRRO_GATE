@@ -7716,6 +7716,32 @@ fn slice3_tax_service_refuses_an_offline_document_outside_its_session_with_minus
     });
 }
 
+/// Item 2 — the tax service's `-5` with NO model in the loop: two offline sessions, each drained,
+/// against a tax service that enforces its offline session. On a correct production the second
+/// session's sale follows its own BEGIN and the register comes back online; with one BEGIN per
+/// register (the #457 P1) the sale reaches the tax service outside any session, is refused `-5`,
+/// and the drain escalates — the shape of the 2026-12-09 rehearsal.
+#[test]
+fn slice3_second_session_drains_clean_against_the_session_enforcing_tax_service() {
+    s3_rt().block_on(async {
+        let mut ctx = interp::FuzzCtx::new_offline_open_shift(slice3::S3_CODES).await;
+        let mut s3 = slice3::S3Model::default();
+        slice3::enable_tax_service_session_rule(&ctx, &mut s3);
+        let _ = interp::run_op(&mut ctx, &Op::OfflineSell).await;
+        let _ = interp::run_op(&mut ctx, &Op::GoOnline(DpsScript::ack_path())).await;
+        slice3::go_offline(&ctx).await.expect("go offline again");
+        let _ = interp::run_op(&mut ctx, &Op::OfflineSell).await;
+        let _ = interp::run_op(&mut ctx, &Op::GoOnline(DpsScript::ack_path())).await;
+        let ledger = s3_ledger_lines(&ctx).await;
+        assert_eq!(
+            ctx.read_node_mode().await,
+            NodeMode::Online,
+            "the second session did not drain clean: {ledger:#?}"
+        );
+        assert_eq!(ctx.read_shift_state().await, ShiftState::Opened);
+    });
+}
+
 /// The ledger as `lnd doc_type state` lines (finding reports).
 async fn s3_ledger_lines(ctx: &interp::FuzzCtx) -> Vec<String> {
     let rows: Vec<(i64, String, String)> = sqlx::query_as(
