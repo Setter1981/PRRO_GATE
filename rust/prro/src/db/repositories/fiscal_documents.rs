@@ -1419,6 +1419,18 @@ pub async fn count_undrained_diverging_offline_docs(
 /// One SELECT (INV #1): the FN / state / self / lnd filter is pushed into
 /// SQL; only the `is_issued` discriminator (offline-vs-online
 /// `ERROR_RETRYABLE`) runs in-Rust over the small candidate set.
+///
+/// **Cost (bd PRRO_GATE-xbc).** Runs twice for every online document, so it
+/// must read the documents IN FLIGHT, never the register's history. The
+/// eight-state `state IN (…)` term is the WHERE of the partial index
+/// `ix_fd_fn_in_flight (fiscal_number, lnd, …)` (migration 046), word for
+/// word — SQLite uses a partial index only when the query carries its term.
+/// It is implied by the five-state term after it (a subset), so it filters
+/// nothing; it only lets the planner search the register's in-flight
+/// documents instead of walking every document it ever issued through
+/// `ux_fd_fn_lnd (fiscal_number=?)`. Pinned by
+/// `tests/perf_per_document_cost.rs` (plan) and
+/// `tests/per_document_index_equivalence.rs` (old vs new statement).
 pub async fn exists_blocking_non_issued_sibling_tx(
     tx: &mut WriteTxConn<'_>,
     fiscal_number: &str,
@@ -1429,6 +1441,7 @@ pub async fn exists_blocking_non_issued_sibling_tx(
         "SELECT state, offline_fiscal_no, server_fiscal_no \
          FROM fiscal_documents \
          WHERE fiscal_number = ? \
+           AND state IN ('PREPARED','SIGNED','ENCRYPTED','SENDING','SENT','KVT1','KVT2','ERROR_RETRYABLE') \
            AND state IN ('PREPARED','SIGNED','ENCRYPTED','SENDING','ERROR_RETRYABLE') \
            AND (? IS NULL OR document_id != ?) \
            AND (? IS NULL OR lnd < ?)",
