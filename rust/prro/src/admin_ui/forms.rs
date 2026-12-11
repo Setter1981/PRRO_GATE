@@ -66,10 +66,11 @@ pub fn boundary(headers: &HeaderMap) -> Option<String> {
 }
 
 fn find(hay: &[u8], needle: &[u8], from: usize) -> Option<usize> {
-    if from > hay.len() || needle.is_empty() {
+    // `windows(0)` would panic; a start past the end has no slice (`get` → `None`).
+    if needle.is_empty() {
         return None;
     }
-    hay[from..]
+    hay.get(from..)?
         .windows(needle.len())
         .position(|w| w == needle)
         .map(|i| i + from)
