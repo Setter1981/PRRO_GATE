@@ -218,13 +218,18 @@ def register_config(conn) -> tuple[dict, dict[str, int]]:
 def main(argv: list[str]) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--rank", type=int, required=True)
+    ap.add_argument("--dry-run", action="store_true",
+                    help="reconstruct and count, write nothing (survey of other registers)")
     args = ap.parse_args(argv)
     path = next(p for r, p, _ in ranked() if r == args.rank)
-    out_dir = OUT_ROOT / f"rank{args.rank}"
-    out_dir.mkdir(parents=True, exist_ok=True)
-    os.chmod(OUT_ROOT, 0o700)
-    os.chmod(out_dir, 0o700)
-    out_path = out_dir / "commands.jsonl"
+    if args.dry_run:
+        out_path = Path(os.devnull)
+    else:
+        out_dir = OUT_ROOT / f"rank{args.rank}"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        os.chmod(OUT_ROOT, 0o700)
+        os.chmod(out_dir, 0o700)
+        out_path = out_dir / "commands.jsonl"
     started = time.monotonic()
     conn = open_ro(path)
     counts: Counter = Counter()

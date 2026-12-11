@@ -273,6 +273,14 @@ def main(argv: list[str]) -> int:
         for line in f:
             r = json.loads(line)
             ours[r["seq"]] = r
+    # A shift whose Z cannot match: one of its money documents was not reconstructed, not
+    # run, or refused by us — its Z divergences are artefacts of that, counted apart.
+    tainted: set = set()
+    for rec in records:
+        if rec.get("kind") in ("SELL", "RETURN", "SERVICE_OUT", "SERVICE_IN", "SERVICE"):
+            o = ours.get(rec["seq"])
+            if rec.get("skip") or o is None or o.get("dto_refused") or not o.get("ok"):
+                tainted.add(rec.get("shift"))
     for rec in records:
         kind = rec.get("kind")
         o = ours.get(rec["seq"])
@@ -324,12 +332,14 @@ def main(argv: list[str]) -> int:
                 t.add("z:issued but our XML unreadable")
                 continue
             classes = compare_z(rec["webcheck"], x, letters, t)
+            scope = ("shift with a skipped/refused money document" if rec.get("shift") in tainted
+                     else "clean shift")
             if not classes:
-                t.add("z:identical")
+                t.add(f"z:identical ({scope})")
             else:
-                t.add("z:diverges (≥1 class)")
+                t.add(f"z:diverges (≥1 class) ({scope})")
                 for cl in sorted(set(classes)):
-                    t.add(f"zclass:{cl}")
+                    t.add(f"zclass:{scope}: {cl}")
     rc = t.c
     receipts = sum(v for k, v in rc.items() if k.startswith("rcpt:"))
     run = sum(v for k, v in rc.items() if k.startswith("rcpt:")
