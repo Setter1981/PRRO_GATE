@@ -13,6 +13,8 @@
 //! crosses an OPEN shift. Unix only (shell-script stubs, hard links).
 
 #![cfg(unix)]
+// Row tuples read back from the ledger for comparison.
+#![allow(clippy::type_complexity)]
 
 mod common;
 
@@ -424,10 +426,9 @@ async fn every_kind_of_preflight_failure_changes_nothing() {
     let version = prro::update::RUNNING_VERSION;
     let not_a_program = stand.dir.path().join("not-a-program");
     std::fs::write(&not_a_program, [0x00u8, 0x01, 0x02, 0x03, 0xFF]).unwrap();
-    let wrong_version = format!(
-        "echo 'PRRO_UPDATE_PREFLIGHT {{\"contract\":1,\"ok\":true,\"version\":\"9.9.9\",\
-         \"stage\":\"done\",\"error\":null,\"main_schema\":1,\"secure_schema\":1}}'"
-    );
+    let wrong_version = "echo 'PRRO_UPDATE_PREFLIGHT {\"contract\":1,\"ok\":true,\
+                         \"version\":\"9.9.9\",\"stage\":\"done\",\"error\":null,\
+                         \"main_schema\":1,\"secure_schema\":1}'";
     let cases: Vec<(&str, PathBuf, Duration, &str)> = vec![
         (
             "exits non-zero",
@@ -449,7 +450,7 @@ async fn every_kind_of_preflight_failure_changes_nothing() {
         ),
         (
             "reports another version",
-            stand.stub("liar", &wrong_version),
+            stand.stub("liar", wrong_version),
             Duration::from_secs(30),
             "says it is 9.9.9",
         ),
