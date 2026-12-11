@@ -59,6 +59,8 @@ mod maintenance;
 mod pages;
 mod paging;
 pub mod pin;
+pub use gateway::shown_address;
+mod problems;
 pub mod security;
 mod settings;
 
@@ -327,6 +329,8 @@ pub fn router(state: AdminUiState) -> Router {
     Router::new()
         .route("/", get(pages::overview))
         .route("/shliuz", get(gateway::page))
+        .route("/problemy", get(problems::page))
+        .route("/problemy/:id/perehlianuto", post(problems::acknowledge))
         .route(
             "/nova-kasa",
             get(settings::new_register_form).post(settings::new_register_post),

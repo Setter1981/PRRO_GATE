@@ -600,6 +600,19 @@ enum AdminCmd {
         #[arg(long, default_value_t = false)]
         off: bool,
     },
+    /// The problem journal — what went wrong on this gateway, by class, newest first (the
+    /// same as the admin page "Журнал проблем"). `--ack <N>` marks row N "переглянуто"
+    /// (nothing is deleted). Runs beside a serving gateway.
+    Problems {
+        #[arg(long)]
+        config: PathBuf,
+        /// Only this register's rows.
+        #[arg(long = "fn")]
+        fiscal_number: Option<String>,
+        /// Mark this row "переглянуто" first.
+        #[arg(long)]
+        ack: Option<i64>,
+    },
     /// W4-Z0 — explicit per-FN defaults bootstrap (recovery from
     /// failed `add-operator` bootstrap, or operator-driven re-seed).
     BootstrapDefaults {
@@ -1545,6 +1558,20 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 .await,
                 "set-scheduled-z",
             ),
+            AdminCmd::Problems {
+                config,
+                fiscal_number,
+                ack,
+            } => match prro::problems::report::run_cli(&config, fiscal_number, ack).await {
+                Ok(text) => {
+                    print!("{text}");
+                    Ok(())
+                }
+                Err(e) => {
+                    eprintln!("prro admin problems: {e}");
+                    std::process::exit(2);
+                }
+            },
             AdminCmd::BootstrapDefaults {
                 config,
                 fiscal_number,
