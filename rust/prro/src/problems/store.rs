@@ -125,7 +125,8 @@ pub async fn changed_since(
     rev: i64,
     limit: i64,
 ) -> sqlx::Result<Vec<ProblemRow>> {
-    let sql = format!("SELECT {COLUMNS} FROM problems WHERE rev > ? ORDER BY rev ASC, rowid ASC LIMIT ?");
+    let sql =
+        format!("SELECT {COLUMNS} FROM problems WHERE rev > ? ORDER BY rev ASC, rowid ASC LIMIT ?");
     sqlx::query_as(&sql)
         .bind(rev)
         .bind(limit)

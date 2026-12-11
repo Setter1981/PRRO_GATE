@@ -673,7 +673,8 @@ where
         app.config(),
         telemetry_wake.clone(),
         chrono::Utc::now(),
-    );
+    )
+    .with_registry(live.clone());
     if app.config().telemetry.url().is_some() {
         let runner =
             crate::telemetry::runner::Runner::new(app.db().clone(), telemetry_handle.clone())

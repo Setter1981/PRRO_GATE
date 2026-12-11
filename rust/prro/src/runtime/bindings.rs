@@ -83,6 +83,16 @@ pub enum SignerSelectError {
 }
 
 impl OperatorBindings {
+    /// The soonest end date among the loaded keys of this register's active cashiers (the
+    /// primary and the additional ones); `None` when no loaded key carries one. Read-only —
+    /// the telemetry report's `key_expires_in_days`.
+    pub fn soonest_key_expiry(&self) -> Option<chrono::DateTime<chrono::Utc>> {
+        std::iter::once(&self.sign_ctx)
+            .chain(self.additional.values())
+            .filter_map(|ctx| ctx.session.cert_valid_to())
+            .min()
+    }
+
     /// The signing context for a request.
     ///
     /// - no cashier named → the primary's key;

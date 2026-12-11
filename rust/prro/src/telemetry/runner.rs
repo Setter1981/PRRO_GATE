@@ -29,6 +29,8 @@ pub const BACKOFF_START: Duration = Duration::from_secs(60);
 pub const BACKOFF_MAX: Duration = Duration::from_secs(3600);
 /// The loop asks what is due this often.
 pub const POLL: Duration = Duration::from_secs(5);
+/// The stopping pulse's whole attempt (inside the shutdown grace).
+pub const STOPPING_TIMEOUT: Duration = Duration::from_secs(2);
 /// A pulse's whole exchange.
 pub const PULSE_TIMEOUT: Duration = Duration::from_secs(5);
 /// `gateway_meta`: the collector's last advice (shown on the admin overview only).
@@ -133,7 +135,8 @@ impl Runner {
                 )
                 .unwrap_or(0),
                 consent_level: level,
-                event: None,
+                // The first pulse of this run says the service has come up.
+                event: (self.pulse_seq == 1).then_some(c::PulseEvent::Start),
             };
             if let Some(t) = self.target(c::PULSE_PATH, &secret, PULSE_TIMEOUT) {
                 let sent = send::post(&t, serde_json::to_vec(&pulse)?, false).await;
@@ -240,6 +243,48 @@ impl Runner {
         Ok(did)
     }
 
+    /// The best-effort last pulse of a graceful stop (`event: "stopping"`): one try, at most
+    /// [`STOPPING_TIMEOUT`] in all, only with consent and an address; never retried, never
+    /// queued. Whatever happens, the stop goes on.
+    pub async fn stopping_pulse(&mut self, now: DateTime<Utc>) -> Option<Sent> {
+        let attempt = async {
+            let level = consent::level(&self.pool).await.ok()?;
+            if level == 0 {
+                return None;
+            }
+            let (install_id, secret) = super::install_identity(&self.pool).await.ok()?;
+            let target = self.target(c::PULSE_PATH, &secret, STOPPING_TIMEOUT)?;
+            let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM fiscal_number_config")
+                .fetch_one(&self.pool)
+                .await
+                .ok()?;
+            let stopped: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM node_state WHERE mode IN ('STOP_MODE','BLOCKED')",
+            )
+            .fetch_one(&self.pool)
+            .await
+            .ok()?;
+            self.pulse_seq += 1;
+            let pulse = c::Pulse {
+                schema_version: c::SCHEMA_VERSION,
+                install_id,
+                seq: self.pulse_seq,
+                sent_at: rfc3339(now),
+                version: crate::problems::gateway_version(),
+                uptime_s: u64::try_from((now - self.handle.started_at).num_seconds()).unwrap_or(0),
+                registers_total: u32::try_from(total).unwrap_or(0),
+                registers_stopped: u32::try_from(stopped).unwrap_or(0),
+                consent_level: level,
+                event: Some(c::PulseEvent::Stopping),
+            };
+            let body = serde_json::to_vec(&pulse).ok()?;
+            Some(send::post(&target, body, false).await)
+        };
+        tokio::time::timeout(STOPPING_TIMEOUT, attempt)
+            .await
+            .unwrap_or(Some(Sent::Failed("timed out".to_string())))
+    }
+
     async fn keep_advice(&self, advice: &c::Advice) {
         let shown = c::Advice {
             latest_version: advice
@@ -257,9 +302,10 @@ impl Runner {
     }
 }
 
-/// Run the loop until the shutdown watch flips. A failed tick is logged; the loop never ends
-/// on its own. A delivery in flight is abandoned at shutdown (its blocking call ends by its
-/// own timeout, `[telemetry] timeout_seconds` ≤ 30 s).
+/// Run the loop until the shutdown watch flips, then send the stopping pulse (at most
+/// [`STOPPING_TIMEOUT`]). A failed tick is logged; the loop never ends on its own. A delivery
+/// in flight is abandoned at shutdown (its blocking call ends by its own timeout,
+/// `[telemetry] timeout_seconds` ≤ 30 s).
 pub fn spawn_loop(
     mut runner: Runner,
     clock: Arc<dyn Clock>,
@@ -274,6 +320,7 @@ pub fn spawn_loop(
                 biased;
                 changed = shutdown_rx.changed() => {
                     if changed.is_err() || *shutdown_rx.borrow() {
+                        runner.stopping_pulse(clock.now_utc()).await;
                         return Ok(());
                     }
                 }
@@ -284,6 +331,7 @@ pub fn spawn_loop(
                         biased;
                         changed = shutdown_rx.changed() => {
                             if changed.is_err() || *shutdown_rx.borrow() {
+                                runner.stopping_pulse(clock.now_utc()).await;
                                 return Ok(());
                             }
                         }

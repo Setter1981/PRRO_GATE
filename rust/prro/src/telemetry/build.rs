@@ -143,7 +143,15 @@ pub async fn build(pool: &SqlitePool, i: Inputs<'_>) -> anyhow::Result<Built> {
             offline_seconds_this_month: u64::try_from(offline_secs).unwrap_or(0),
             held_documents: u64::try_from(held).unwrap_or(0),
             oldest_non_terminal_age_s: oldest.as_deref().and_then(|t| age_secs(i.now, t)),
-            key_expires_in_days: None,
+            key_expires_in_days: h
+                .registry
+                .as_ref()
+                .and_then(|r| {
+                    r.current()
+                        .get(fiscal_number)
+                        .and_then(|b| b.soonest_key_expiry())
+                })
+                .map(|t| (t - i.now).num_days()),
         });
     }
 

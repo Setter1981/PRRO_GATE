@@ -63,6 +63,8 @@ pub struct TelemetryHandle {
     pub companions_dir: PathBuf,
     /// Where crash records are written and read.
     pub crashes_dir: PathBuf,
+    /// The registry in force — the cashiers' key end dates (`key_expires_in_days`).
+    pub registry: Option<crate::runtime::bindings::RegistryHandle>,
 }
 
 impl TelemetryHandle {
@@ -84,8 +86,17 @@ impl TelemetryHandle {
             wake,
             started_at,
             secure_db_path: cfg.database.secure_db_path.clone(),
+            registry: None,
             db_path,
         }
+    }
+}
+
+impl TelemetryHandle {
+    /// Read the cashiers' key end dates from the registry in force.
+    pub fn with_registry(mut self, registry: crate::runtime::bindings::RegistryHandle) -> Self {
+        self.registry = Some(registry);
+        self
     }
 }
 

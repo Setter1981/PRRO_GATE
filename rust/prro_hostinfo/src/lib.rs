@@ -229,7 +229,9 @@ mod tests {
         assert!(s.total > 0 && s.available <= s.total);
         assert!(uptime_secs().is_some());
         let v = os_version().expect("OS version");
-        assert!(v.build.is_some_and(|b| b.chars().next().is_some_and(|c| c.is_ascii_digit())));
+        assert!(v
+            .build
+            .is_some_and(|b| b.chars().next().is_some_and(|c| c.is_ascii_digit())));
         assert!(cpu_model().is_some_and(|c| !c.is_empty()));
     }
 
