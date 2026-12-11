@@ -212,3 +212,30 @@ pub fn acquire_settings_in_service(db_path: &Path) -> Result<PidLock, SettingsRe
         .map_err(io)?
         .ok_or_else(|| SettingsRefused::OtherSettingsCommand(lock_path(db_path, SETTINGS_SUFFIX)))
 }
+
+/// Who holds the database, as a command that may hand its work to a running service sees it
+/// ([`who_holds`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Holder {
+    /// Nobody: the command may take the database to itself.
+    Nobody,
+    /// A service is serving it (the main lock AND the service's mark are held).
+    Service,
+    /// Something else holds the main lock — another command, a migration, a service still
+    /// starting or one without its supervisor.
+    OtherCommand,
+}
+
+/// Look at who holds the database, without keeping anything: each lock taken to look is given
+/// back at once. The answer can be stale by the time it is used — a command acting on `Nobody`
+/// still takes the main lock itself (and is refused if someone came first); one acting on
+/// `Service` still needs the service to answer.
+pub fn who_holds(db_path: &Path) -> anyhow::Result<Holder> {
+    if try_acquire(db_path, MAIN_SUFFIX)?.is_some() {
+        return Ok(Holder::Nobody);
+    }
+    if try_acquire(db_path, SERVING_SUFFIX)?.is_some() {
+        return Ok(Holder::OtherCommand);
+    }
+    Ok(Holder::Service)
+}

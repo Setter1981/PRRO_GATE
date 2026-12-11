@@ -45,7 +45,7 @@ use crate::db::repositories::delivery_reservation::{
 };
 use crate::db::tx::with_immediate;
 use crate::services::reconciliation::operator_completion::{
-    complete_operator_resolution, OperatorCompletionError,
+    complete_operator_resolution_as, OperatorCompletionError,
 };
 use sqlx::SqlitePool;
 use std::path::Path;
@@ -514,6 +514,18 @@ pub async fn reset_stop_mode(
     fiscal_number: &str,
     reason: &str,
 ) -> Result<ResetOutcome, AdminError> {
+    reset_stop_mode_by(pool, fiscal_number, reason, None).await
+}
+
+/// [`reset_stop_mode`] with `actor` in the actor column of its `ADMIN_STOP_MODE_RESET` row:
+/// `None` for the command line (as it always was), [`crate::admin_ui::AUDIT_ACTOR`] for the
+/// admin page. Everything else is the same.
+pub async fn reset_stop_mode_by(
+    pool: &SqlitePool,
+    fiscal_number: &str,
+    reason: &str,
+    actor: Option<&str>,
+) -> Result<ResetOutcome, AdminError> {
     // (1) Validate reason — empty/whitespace gets rejected up-front
     // (avoids polluting audit_log з placeholder reasons).
     if reason.trim().is_empty() {
@@ -564,6 +576,7 @@ pub async fn reset_stop_mode(
     // (3) Atomic envelope: mode CAS + counter reset + audit row.
     let fn_owned = fiscal_number.to_string();
     let reason_owned = reason.to_string();
+    let actor_owned = actor.map(str::to_string);
     let (docs_reset_count, mode_after) = with_immediate(pool, move |tx| {
         Box::pin(async move {
             // (a) Where the register goes — the operator-completion rule. An offline session
@@ -628,7 +641,7 @@ pub async fn reset_stop_mode(
                 &fn_owned,
                 "ADMIN_STOP_MODE_RESET",
                 crate::db::models::enums::Severity::Critical,
-                None,
+                actor_owned.as_deref(),
                 Some(&payload.to_string()),
             )
             .await?;
@@ -692,10 +705,22 @@ pub async fn recheck_tip(
     dps: &dyn crate::transports::dps::channel::DpsChannel,
     fn_sign: &crate::transports::dps::dto::CheckSignBlob,
 ) -> Result<RecheckTipOutcome, AdminError> {
+    recheck_tip_by(pool, fiscal_number, dps, fn_sign, None).await
+}
+
+/// [`recheck_tip`] with `actor` in the actor column of its `ADMIN_TIP_BLOCK_LIFTED` /
+/// `ADMIN_TIP_BLOCK_KEPT` row (`None` — the command line).
+pub async fn recheck_tip_by(
+    pool: &SqlitePool,
+    fiscal_number: &str,
+    dps: &dyn crate::transports::dps::channel::DpsChannel,
+    fn_sign: &crate::transports::dps::dto::CheckSignBlob,
+    actor: Option<&str>,
+) -> Result<RecheckTipOutcome, AdminError> {
     use crate::services::reconciliation::tip_block::{self, Asker, Recheck};
 
     let fn_owned = || fiscal_number.to_string();
-    let outcome = tip_block::recheck(pool, fiscal_number, dps, fn_sign, Asker::Operator)
+    let outcome = tip_block::recheck_as(pool, fiscal_number, dps, fn_sign, Asker::Operator, actor)
         .await
         .map_err(|e| AdminError::Infrastructure(format!("recheck-tip: {e}")))?;
     match outcome {
@@ -759,6 +784,18 @@ pub async fn resolve_operator_pending(
     reservation_id: ReservationId,
     resolution: OperatorResolution,
 ) -> Result<ResolveOutcome, AdminError> {
+    resolve_operator_pending_by(pool, fiscal_number, reservation_id, resolution, None).await
+}
+
+/// [`resolve_operator_pending`] with `actor` in the actor column of its `OPERATOR_COMPLETION`
+/// row (`None` — the command line, as it always was).
+pub async fn resolve_operator_pending_by(
+    pool: &SqlitePool,
+    fiscal_number: &str,
+    reservation_id: ReservationId,
+    resolution: OperatorResolution,
+    actor: Option<&str>,
+) -> Result<ResolveOutcome, AdminError> {
     let reservation_id_hex: String = reservation_id.iter().map(|b| format!("{b:02x}")).collect();
 
     // (1) Pre-read (read-only, OUTSIDE the tx — invariant #1): the reservation must exist AND the
@@ -801,9 +838,10 @@ pub async fn resolve_operator_pending(
     // Fails CLOSED (whole tx rolls back) on any stale-authority / origin / fork-guard / projection
     // breach — mapped to a typed AdminError below.
     let fn_for_err = fiscal_number.to_string();
+    let actor_owned = actor.map(str::to_string);
     let result: CompletionResult = with_immediate(pool, move |tx| {
         Box::pin(async move {
-            complete_operator_resolution(tx, reservation_id, resolution)
+            complete_operator_resolution_as(tx, reservation_id, resolution, actor_owned.as_deref())
                 .await
                 .map_err(anyhow::Error::from)
         })
@@ -1000,7 +1038,20 @@ pub(crate) async fn go_offline_as(
 ) -> Result<GoOfflineOutcome, AdminError> {
     crate::services::offline_sync::offline_surface::ensure_full_offline_surface_ready()
         .map_err(|_| AdminError::OfflineSurfaceNotReady)?;
-    go_offline_inner(pool, fiscal_number, reason, audit_event).await
+    go_offline_inner(pool, fiscal_number, reason, audit_event, None).await
+}
+
+/// [`go_offline`] with `actor` in the actor column of its `ADMIN_GO_OFFLINE` row (`None` — the
+/// command line).
+pub async fn go_offline_by(
+    pool: &SqlitePool,
+    fiscal_number: &str,
+    reason: &str,
+    actor: Option<&str>,
+) -> Result<GoOfflineOutcome, AdminError> {
+    crate::services::offline_sync::offline_surface::ensure_full_offline_surface_ready()
+        .map_err(|_| AdminError::OfflineSurfaceNotReady)?;
+    go_offline_inner(pool, fiscal_number, reason, "ADMIN_GO_OFFLINE", actor).await
 }
 
 /// The GO_OFFLINE machinery, gate-free (so O1 can prove the happy path while
@@ -1018,6 +1069,7 @@ async fn go_offline_inner(
     fiscal_number: &str,
     reason: &str,
     audit_event: &'static str,
+    actor: Option<&str>,
 ) -> Result<GoOfflineOutcome, AdminError> {
     if reason.trim().is_empty() {
         return Err(AdminError::EmptyReason);
@@ -1037,6 +1089,7 @@ async fn go_offline_inner(
     let opened_at = chrono::Utc::now().to_rfc3339();
     let id_hex = crate::services::write_path::types::hex_encode_lower(session_id.as_bytes());
     let id_hex_ret = id_hex.clone();
+    let actor_owned = actor.map(str::to_string);
 
     with_immediate(pool, move |tx| {
         Box::pin(async move {
@@ -1097,7 +1150,7 @@ async fn go_offline_inner(
                 &fn_owned,
                 audit_event,
                 crate::db::models::enums::Severity::Critical,
-                None,
+                actor_owned.as_deref(),
                 Some(&payload.to_string()),
             )
             .await?;
@@ -1120,9 +1173,20 @@ pub async fn go_online(
     fiscal_number: &str,
     reason: &str,
 ) -> Result<GoOnlineOutcome, AdminError> {
+    go_online_by(pool, fiscal_number, reason, None).await
+}
+
+/// [`go_online`] with `actor` in the actor column of its `ADMIN_GO_ONLINE` row (`None` — the
+/// command line).
+pub async fn go_online_by(
+    pool: &SqlitePool,
+    fiscal_number: &str,
+    reason: &str,
+    actor: Option<&str>,
+) -> Result<GoOnlineOutcome, AdminError> {
     crate::services::offline_sync::offline_surface::ensure_full_offline_surface_ready()
         .map_err(|_| AdminError::OfflineSurfaceNotReady)?;
-    go_online_inner(pool, fiscal_number, reason).await
+    go_online_inner(pool, fiscal_number, reason, actor).await
 }
 
 /// The GO_ONLINE machinery, gate-free.  CAS `node_state.mode`
@@ -1133,6 +1197,7 @@ async fn go_online_inner(
     pool: &SqlitePool,
     fiscal_number: &str,
     reason: &str,
+    actor: Option<&str>,
 ) -> Result<GoOnlineOutcome, AdminError> {
     if reason.trim().is_empty() {
         return Err(AdminError::EmptyReason);
@@ -1149,6 +1214,7 @@ async fn go_online_inner(
     let fn_owned = fiscal_number.to_string();
     let reason_owned = reason.to_string();
     let mode_before = observed.clone();
+    let actor_owned = actor.map(str::to_string);
 
     with_immediate(pool, move |tx| {
         Box::pin(async move {
@@ -1173,7 +1239,7 @@ async fn go_online_inner(
                 &fn_owned,
                 "ADMIN_GO_ONLINE",
                 crate::db::models::enums::Severity::Critical,
-                None,
+                actor_owned.as_deref(),
                 Some(&payload.to_string()),
             )
             .await?;
@@ -2631,9 +2697,6 @@ async fn boot_register(
     ),
     AdminError,
 > {
-    use crate::runtime::bindings::BindingsRegistry;
-    use crate::runtime::key_loader::{build_fn_sign, JksOperatorKeyLoader};
-
     let infra =
         |what: &str, e: &dyn std::fmt::Display| AdminError::Infrastructure(format!("{what}: {e}"));
     let cfg_text = std::fs::read_to_string(config_path).map_err(|e| infra("read config", &e))?;
@@ -2642,7 +2705,34 @@ async fn boot_register(
     let app = crate::App::boot(cfg)
         .await
         .map_err(|e| infra("App::boot failed", &e))?;
+    let (registry, fn_sign) = load_register(&app, fiscal_number).await?;
+    let registry = std::sync::Arc::try_unwrap(registry).map_err(|_| {
+        AdminError::Infrastructure("the register's bindings are shared unexpectedly".to_string())
+    })?;
+    Ok((app, registry, fn_sign))
+}
 
+/// The register's key and tax-service channel, loaded the way the SERVICE loads them, for an
+/// already booted `app` (the command line with the service stopped — the service itself has
+/// them in its registry). The register's address by the routing, opened by the supervisor's
+/// own `open_dps_channel`; its PRIMARY operator key through the production loader; no loaded
+/// key → [`AdminError::NoOperatorKey`]. Shared by [`boot_register`] and
+/// [`crate::operator_actions`].
+pub(crate) async fn load_register(
+    app: &crate::App,
+    fiscal_number: &str,
+) -> Result<
+    (
+        std::sync::Arc<crate::runtime::bindings::BindingsRegistry>,
+        crate::transports::dps::dto::CheckSignBlob,
+    ),
+    AdminError,
+> {
+    use crate::runtime::bindings::BindingsRegistry;
+    use crate::runtime::key_loader::{build_fn_sign, JksOperatorKeyLoader};
+
+    let infra =
+        |what: &str, e: &dyn std::fmt::Display| AdminError::Infrastructure(format!("{what}: {e}"));
     // The register's address, decided exactly as the supervisor decides it.
     let supervisor_cfg = app.config().supervisor.clone();
     let registers: Vec<(String, crate::db::models::enums::FiscalMode)> =
@@ -2655,7 +2745,7 @@ async fn boot_register(
     let register_endpoint = service_endpoint_for(&supervisor_cfg, &registers, fiscal_number)?;
     let (timeout_secs, _) = supervisor_cfg.dps.clamped_request_timeout_seconds();
     let channel = crate::runtime::supervisor::open_dps_channel(
-        &app,
+        app,
         &register_endpoint,
         std::time::Duration::from_secs(timeout_secs),
     )
@@ -2672,7 +2762,7 @@ async fn boot_register(
         .ok_or_else(|| AdminError::NoOperatorKey(fiscal_number.to_string()))?;
     let fn_sign = build_fn_sign(&binding.sign_ctx.session, fiscal_number)
         .map_err(|e| AdminError::Infrastructure(format!("fn_sign build failed: {e:?}")))?;
-    Ok((app, registry, fn_sign))
+    Ok((std::sync::Arc::new(registry), fn_sign))
 }
 
 /// Shared CLI boot for the A′.3 offline admin commands: read config, acquire
@@ -2765,9 +2855,7 @@ pub async fn run_request_offline_codes(
     use crate::crypto::provider::CryptoProvider;
     use crate::crypto::session::SigningSession;
     use crate::runtime::key_loader::build_fn_sign;
-    use crate::services::offline_sync::offline_code_replenish::{
-        OfflineCodeReplenishService, ReplenishError,
-    };
+    use crate::services::offline_sync::offline_code_replenish::OfflineCodeReplenishService;
     use crate::services::write_path::stage_sign::SigningContext;
     use crate::transports::dps::channel::DpsChannel;
     use crate::transports::dps::grpc::GrpcDpsChannel;
@@ -2839,17 +2927,31 @@ pub async fn run_request_offline_codes(
     let summary = svc
         .replenish(fiscal_number, &tax_number, di, size)
         .await
-        .map_err(|e| {
-            // bd PRRO_GATE-knk — split the pre-wire "drain first" refusal out of the EX_TEMPFAIL
-            // bucket. It is a precondition the operator must clear, not something to retry.
-            if matches!(e, ReplenishError::UndrainedOfflineBacklog { .. }) {
-                AdminError::ReplenishRefusedDrainFirst(e.to_string())
-            } else {
-                AdminError::ReplenishFailed(e.to_string())
-            }
-        })?;
+        .map_err(replenish_error)?;
+    Ok(replenish_outcome(fiscal_number, tax_number, summary))
+}
 
-    Ok(ReplenishOutcome {
+/// A failed offline-code request as the operator commands report it.
+pub(crate) fn replenish_error(
+    e: crate::services::offline_sync::offline_code_replenish::ReplenishError,
+) -> AdminError {
+    use crate::services::offline_sync::offline_code_replenish::ReplenishError;
+    // bd PRRO_GATE-knk — split the pre-wire "drain first" refusal out of the EX_TEMPFAIL
+    // bucket. It is a precondition the operator must clear, not something to retry.
+    if matches!(e, ReplenishError::UndrainedOfflineBacklog { .. }) {
+        AdminError::ReplenishRefusedDrainFirst(e.to_string())
+    } else {
+        AdminError::ReplenishFailed(e.to_string())
+    }
+}
+
+/// A granted offline-code request as the operator commands report it.
+pub(crate) fn replenish_outcome(
+    fiscal_number: &str,
+    tax_number: String,
+    summary: crate::services::offline_sync::offline_code_replenish::ReplenishSummary,
+) -> ReplenishOutcome {
+    ReplenishOutcome {
         fiscal_number: fiscal_number.to_string(),
         tax_number,
         codes_received: summary.codes_received,
@@ -2857,7 +2959,7 @@ pub async fn run_request_offline_codes(
         deduped: summary.deduped,
         new_seed_hex: summary.new_seed_hex,
         request_xml: summary.request_xml,
-    })
+    }
 }
 
 /// The tax-service address the SERVICE uses for `fiscal_number` — the supervisor's decision
@@ -3358,6 +3460,7 @@ mod tests {
             "1234567890",
             "operator net drop 2026-07-07",
             "ADMIN_GO_OFFLINE",
+            None,
         )
         .await
         .unwrap();
@@ -3400,7 +3503,7 @@ mod tests {
         let (_d, pool) = fresh_pool().await;
         seed_node_state(&pool, "BLOCKED").await;
 
-        let err = go_offline_inner(&pool, "1234567890", "reason", "ADMIN_GO_OFFLINE")
+        let err = go_offline_inner(&pool, "1234567890", "reason", "ADMIN_GO_OFFLINE", None)
             .await
             .expect_err("must refuse non-ONLINE");
         match err {
@@ -3429,7 +3532,7 @@ mod tests {
         let (_d, pool) = fresh_pool().await;
         seed_node_state(&pool, "ONLINE").await;
         assert!(matches!(
-            go_offline_inner(&pool, "1234567890", "  ", "ADMIN_GO_OFFLINE")
+            go_offline_inner(&pool, "1234567890", "  ", "ADMIN_GO_OFFLINE", None)
                 .await
                 .expect_err("empty reason"),
             AdminError::EmptyReason
@@ -3462,7 +3565,7 @@ mod tests {
         let (_d, pool) = fresh_pool().await;
         seed_node_state(&pool, "OFFLINE").await;
 
-        let outcome = go_online_inner(&pool, "1234567890", "dps connectivity restored")
+        let outcome = go_online_inner(&pool, "1234567890", "dps connectivity restored", None)
             .await
             .unwrap();
         assert_eq!(outcome.fiscal_number, "1234567890");

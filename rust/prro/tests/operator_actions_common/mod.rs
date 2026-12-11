@@ -1,0 +1,309 @@
+//! Harness of the operator-action tests (slice D): a folder with a config and real migrated
+//! databases, one register; an in-process "service" (the app booted — the singleton lock —, the
+//! service's mark, the ONE action runner, optionally its control channel on 127.0.0.1:0); the
+//! admin page's router with that runner. Nothing goes to the network: the registry's tax-service
+//! channel is a lazy one to a closed local port and is never used by these actions.
+#![allow(dead_code)]
+
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use axum::Router;
+use prro::app::App;
+use prro::config::AppConfig;
+use prro::db::models::ids::DocumentId;
+use prro::db::repositories::delivery_reservation::{self, NewReservation};
+use prro::db::tx::with_immediate;
+use prro::operator_actions::ActionRunner;
+use prro::runtime::bindings::{BindingsRegistry, RegistryHandle};
+use prro::runtime::control::{self, ControlState};
+use prro::runtime::singleton::{self, PidLock};
+use sqlx::SqlitePool;
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
+
+use crate::admin_ui_common::{get, post, send, BOUND};
+
+pub const FN: &str = "4000000077";
+/// The held document's local number in [`seed_pending`].
+pub const HELD_LND: i64 = 17;
+pub const RES_HEX: &str = "01010101010101010101010101010101";
+
+pub fn config_toml(dir: &Path, control_enabled: bool) -> String {
+    let p = |name: &str| dir.join(name).display().to_string().replace('\\', "/");
+    format!(
+        r#"
+app_name = "prro"
+version = "0.1.0"
+
+[database]
+db_path = "{main}"
+secure_db_path = "{secure}"
+
+[admin_ui]
+enabled = false
+listen = "127.0.0.1:18090"
+
+[control]
+enabled = {control_enabled}
+listen = "127.0.0.1:0"
+
+[supervisor]
+enabled = true
+
+[supervisor.dps]
+endpoint = "http://127.0.0.1:9"
+"#,
+        main = p("main.db"),
+        secure = p("secure.db"),
+    )
+}
+
+/// A folder, its config, the migrated main database with one register (ONLINE, shift open).
+pub struct Stand {
+    pub dir: tempfile::TempDir,
+    pub config_path: PathBuf,
+    pub cfg: AppConfig,
+    /// An observer pool on the main database (the test's own reads and seeding).
+    pub pool: SqlitePool,
+}
+
+pub async fn stand(control_enabled: bool) -> Stand {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let text = config_toml(dir.path(), control_enabled);
+    let config_path = dir.path().join("prro.toml");
+    std::fs::write(&config_path, &text).unwrap();
+    let cfg = AppConfig::from_toml(&text).expect("config");
+    let pool = prro::db::open_pool(&cfg.database.db_path)
+        .await
+        .expect("open_pool runs migrations");
+    sqlx::query(
+        "INSERT INTO fiscal_number_config(fiscal_number, tax_number, fiscal_mode) \
+         VALUES (?, '12345678', 'test')",
+    )
+    .bind(FN)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO node_state (fiscal_number, mode, shift_state, next_lnd) \
+         VALUES (?, 'ONLINE', 'OPENED', 100)",
+    )
+    .bind(FN)
+    .execute(&pool)
+    .await
+    .unwrap();
+    Stand {
+        dir,
+        config_path,
+        cfg,
+        pool,
+    }
+}
+
+pub async fn set_mode(pool: &SqlitePool, mode: &str) {
+    sqlx::query("UPDATE node_state SET mode = ? WHERE fiscal_number = ?")
+        .bind(mode)
+        .bind(FN)
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+pub async fn mode(pool: &SqlitePool) -> String {
+    sqlx::query_scalar("SELECT mode FROM node_state WHERE fiscal_number = ?")
+        .bind(FN)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+pub async fn doc_state(pool: &SqlitePool) -> String {
+    sqlx::query_scalar("SELECT state FROM fiscal_documents WHERE fiscal_number = ? AND lnd = ?")
+        .bind(FN)
+        .bind(HELD_LND)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+/// A SELL whose send crashed after the wire marker, resumed at boot: `OUTCOME_OBSERVED` +
+/// `PENDING_APPLY`, the node in `STOP_MODE` — the hold an operator ruling resolves (the
+/// realistic path of `tests/operator_completion.rs`).
+pub async fn seed_pending(pool: &SqlitePool) {
+    let doc_bytes = vec![0x11u8; 16];
+    sqlx::query(
+        "INSERT INTO fiscal_documents(document_id, request_id, fiscal_number, lnd, doc_type, \
+            state, backend_profile_id, transport_profile_id, fs_mode, business_ts, payload_json, \
+            payload_sha256_canonical, unsigned_xml_sha256, total_sum_kop) \
+         VALUES (?, ?, ?, ?, 'SELL', 'SENDING', 'b1', 't1', 'ONLINE', \
+            '2026-07-17T12:34:56Z', '{}', ?, ?, 15000)",
+    )
+    .bind(&doc_bytes)
+    .bind(vec![0xEEu8; 16])
+    .bind(FN)
+    .bind(HELD_LND)
+    .bind(vec![0u8; 32])
+    .bind(vec![0x77u8; 32])
+    .execute(pool)
+    .await
+    .expect("seed fiscal_documents");
+    let doc = DocumentId::from_bytes(<[u8; 16]>::try_from(doc_bytes.as_slice()).unwrap());
+    let row = NewReservation {
+        reservation_id: [0x01; 16],
+        document_id: doc,
+        fiscal_number: FN.to_string(),
+        dps_protocol_id: "FSCO_ZZD".to_string(),
+        protocol_contract_version: 1,
+        capability_profile_version: None,
+        endpoint_config_revision: None,
+        envelope_hash: [0xAB; 32],
+    };
+    with_immediate(pool, move |tx| {
+        Box::pin(async move {
+            delivery_reservation::authorize_submission(tx, row, "2026-07-20T00:00:00Z")
+                .await
+                .map_err(anyhow::Error::from)
+        })
+    })
+    .await
+    .expect("authorize");
+    with_immediate(pool, move |tx| {
+        Box::pin(async move {
+            delivery_reservation::resume_crashed_reservation(tx, [0x01; 16], FN)
+                .await
+                .map_err(anyhow::Error::from)
+        })
+    })
+    .await
+    .expect("resume to PENDING + STOP");
+}
+
+/// `(severity, actor, payload)` of every audit row of `event`, oldest first.
+pub async fn rows(pool: &SqlitePool, event: &str) -> Vec<(String, Option<String>, String)> {
+    sqlx::query_as(
+        "SELECT severity, actor, coalesce(event_payload_json, '') FROM audit_log \
+         WHERE event_type = ? ORDER BY audit_id",
+    )
+    .bind(event)
+    .fetch_all(pool)
+    .await
+    .unwrap()
+}
+
+/// The service, in this process: the app (singleton lock), the service's mark, the runner,
+/// and — when asked — the control channel with its key file.
+pub struct Service {
+    pub app: App,
+    _serving: PidLock,
+    pub runner: Arc<ActionRunner>,
+    pub channel: Option<Channel>,
+}
+
+pub struct Channel {
+    pub addr: SocketAddr,
+    pub key: String,
+    pub key_path: PathBuf,
+    shutdown: watch::Sender<bool>,
+    handle: JoinHandle<anyhow::Result<()>>,
+}
+
+impl Service {
+    pub async fn start(stand: &Stand, with_channel: bool) -> Self {
+        let app = App::boot(stand.cfg.clone()).await.expect("boot");
+        let serving = singleton::acquire_serving(&stand.cfg.database.db_path).expect("mark");
+        let dps = prro::transports::dps::grpc::GrpcDpsChannel::connect_lazy(
+            "http://127.0.0.1:9",
+            std::time::Duration::from_secs(2),
+        )
+        .expect("lazy channel");
+        let registry = BindingsRegistry::build_from_db(
+            app.db_secure(),
+            app.db(),
+            Arc::new(dps),
+            &prro::runtime::key_loader::JksOperatorKeyLoader,
+        )
+        .await
+        .expect("registry");
+        let runner = Arc::new(ActionRunner::in_service(
+            app.clone(),
+            RegistryHandle::fixed(Arc::new(registry)),
+        ));
+        let channel = if with_channel {
+            let cfg = prro::config::ControlCfg {
+                enabled: true,
+                listen: "127.0.0.1:0".into(),
+            };
+            let listener = control::bind_if_enabled(&cfg)
+                .await
+                .expect("bind")
+                .expect("enabled");
+            let addr = listener.local_addr().unwrap();
+            let published = control::publish_key(&stand.cfg.database.db_path, addr).expect("key");
+            let key = published.key().to_string();
+            let key_path = published.path().to_path_buf();
+            let state = ControlState::new(runner.clone(), &key, app.db().clone());
+            let (shutdown, rx) = watch::channel(false);
+            let handle = tokio::spawn(control::serve(listener, state, published, rx));
+            Some(Channel {
+                addr,
+                key,
+                key_path,
+                shutdown,
+                handle,
+            })
+        } else {
+            None
+        };
+        Service {
+            app,
+            _serving: serving,
+            runner,
+            channel,
+        }
+    }
+
+    /// A clean stop: the channel shut down (its key file removed), the locks given back.
+    pub async fn stop(self) {
+        if let Some(ch) = self.channel {
+            let _ = ch.shutdown.send(true);
+            ch.handle.await.expect("join").expect("serve");
+        }
+        drop(self.runner);
+        drop(self.app);
+    }
+
+    /// The admin page's router, with this service's runner.
+    pub fn admin_router(&self) -> Router {
+        let state = prro::admin_ui::AdminUiState::with_clock(
+            self.app.db().clone(),
+            self.app.db_secure().clone(),
+            None,
+            BOUND.parse().unwrap(),
+            Arc::new(prro::services::time_budget::SystemClock),
+            10,
+        )
+        .with_actions(self.runner.clone());
+        prro::admin_ui::router(state)
+    }
+}
+
+/// Sign in with the factory PIN: the session cookie and its CSRF token.
+pub async fn sign_in(router: &Router) -> (String, String) {
+    let page = send(router, get("/login", None)).await;
+    let token = page.cookie_value("prro_login_csrf").expect("login csrf");
+    let r = send(
+        router,
+        post(
+            "/login",
+            Some(&format!("prro_login_csrf={token}")),
+            &[("csrf", &token), ("pin", "2101")],
+        ),
+    )
+    .await;
+    assert_eq!(r.status.as_u16(), 303, "{}", r.body);
+    let cookie = format!("prro_admin={}", r.cookie_value("prro_admin").unwrap());
+    let csrf = send(router, get("/pin", Some(&cookie))).await.csrf();
+    (cookie, csrf)
+}
