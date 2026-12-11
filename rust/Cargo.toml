@@ -44,3 +44,12 @@ codegen-units = 1
 # requires unwinding. Do NOT set panic = "abort" (e.g. for binary size):
 # it would turn malformed network input into a gateway crash mid-shift.
 panic = "unwind"
+# Line tables only (operator 2026-12-11, "строки включай"): a crash record collected from a
+# register PC must name file:line in every backtrace frame, not only symbols — otherwise a
+# field crash cannot be decoded. No variable/type debug info, so the optimised code is the
+# same; on Windows (MSVC) the tables live in `prro.pdb`, which must ship BESIDE `prro.exe`
+# (windows/setup/build.sh copies it) — without the .pdb the frames fall back to symbols.
+# Cost, measured 2026-12-11 on a small Linux binary (prro_escpos_daemon): 3.3 MB -> 15.8 MB
+# on disk (mostly the standard library's own debug info, which is no longer stripped);
+# nothing is loaded into memory until a backtrace is resolved. One line to revert.
+debug = "line-tables-only"
