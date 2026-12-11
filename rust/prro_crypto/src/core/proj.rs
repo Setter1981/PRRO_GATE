@@ -1,4 +1,4 @@
-//! Lopez-Dahab projective coordinates for binary curves y² + xy = x³ + b.
+//! Lopez-Dahab projective coordinates for binary curves y² + xy = x³ + a2·x² + b.
 //!
 //! Eliminates per-operation field inversions during scalar multiplication.
 //! With Z=1 affine input → projective doubling/addition → single inversion at
@@ -9,9 +9,13 @@
 //! Projective (X, Y, Z) ↔ affine (X/Z, Y/Z²).
 //! Point at infinity: Z = 0.
 //!
-//! ## Formulas (a2=0 case, suitable for DSTU_PB_257)
+//! ## Formulas (`ProjPoint`, any a2)
 //! Source: Doche–Lange 2005 ("dbl-2005-dl" + "madd-2005-dl") via
 //! Bernstein–Lange Explicit-Formulas Database (hyperelliptic.org/EFD).
+//! The a2 terms are skipped when `curve.a` is zero (DSTU PB-257), so that
+//! curve runs exactly the a2 = 0 operations; DSTU PB-431 and the other
+//! DSTU 4145 curves with A = 1 need them (bd PRRO_GATE-fzx). The `Fe`
+//! paths below (`mul_proj_wnaf_fe`, `mul_shamir_wnaf`) are PB-257-only.
 
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
@@ -158,8 +162,8 @@ impl ProjPoint {
         Point::new(x_aff, y_aff)
     }
 
-    /// Doubling 2P in Lopez-Dahab projective for curve y²+xy=x³+b (a2=0).
-    /// Algorithm: dbl-2005-dl, cost = 3M + 5S + 1·b.
+    /// Doubling 2P in Lopez-Dahab projective for curve y²+xy=x³+a2·x²+b.
+    /// Algorithm: dbl-2005-dl, cost = 3M + 5S + 1·b (+1M when a2 ≠ 0).
     ///
     /// Steps:
     ///   A  = Z1²
@@ -167,7 +171,10 @@ impl ProjPoint {
     ///   C  = X1²
     ///   Z3 = A·C
     ///   X3 = C² + B
-    ///   Y3 = (Y1² + B)·X3 + Z3·B    (a2 = 0 zeroes the a2·Z3 term)
+    ///   Y3 = (Y1² + a2·Z3 + B)·X3 + Z3·B
+    ///
+    /// Without the a2·Z3 term on an a2 = 1 curve, Y3 is off by X3·Z3, i.e.
+    /// the affine y by x3: the result is −2P instead of 2P.
     pub fn double(&self, curve: &Curve) -> ProjPoint {
         if self.is_zero() {
             return self.clone();
@@ -184,9 +191,13 @@ impl ProjPoint {
         let c_sq = c.mod_sqr(p_exp, mw); // X1^4
         let x3 = c_sq.add(&b_const); // X1^4 + b·Z1^4
 
-        // Y3 = (Y1² + B)·X3 + Z3·B
+        // Y3 = (Y1² + a2·Z3 + B)·X3 + Z3·B
         let y_sq = self.y.mod_sqr(p_exp, mw); // Y1²
-        let y_sq_plus_b = y_sq.add(&b_const); // Y1² + b·Z1^4
+        let mut y_sq_plus_b = y_sq.add(&b_const); // Y1² + b·Z1^4
+        if !curve.a.is_zero() {
+            // a2 is a public curve parameter: branching on it leaks nothing.
+            y_sq_plus_b.add_assign(&curve.a.mod_mul(&z3, p_exp, mw)); // + a2·Z3
+        }
         let term1 = y_sq_plus_b.mod_mul(&x3, p_exp, mw);
         let term2 = z3.mod_mul(&b_const, p_exp, mw);
         let y3 = term1.add(&term2);
@@ -199,7 +210,7 @@ impl ProjPoint {
     }
 
     /// Mixed addition: self (projective) + other (affine, Z=1).
-    /// Algorithm: madd-2005-dl, cost = 8M + 5S (a2 = 0 case).
+    /// Algorithm: madd-2005-dl, cost = 8M + 5S (+1M when a2 ≠ 0).
     ///
     /// Returns self + other in projective form.
     /// Caller must handle the special cases self.is_zero() and self == other
@@ -211,7 +222,7 @@ impl ProjPoint {
     ///   C  = B·Z1
     ///   Z3 = C²
     ///   D  = X2·Z3
-    ///   X3 = A² + C·(A + B²)         (a2 = 0)
+    ///   X3 = A² + C·(A + B² + a2·C)
     ///   Y3 = (D + X3)·(A·C + Z3) + (Y2 + X2)·Z3²
     pub fn madd_affine(&self, other: &Point, curve: &Curve) -> ProjPoint {
         // Handle identity cases
@@ -253,10 +264,14 @@ impl ProjPoint {
         let z3 = c.mod_sqr(p_exp, mw); // Z3 = C²
         let d = other.x.mod_mul(&z3, p_exp, mw); // D = X2·Z3
 
-        // X3 = A² + C·(A + B²)
+        // X3 = A² + C·(A + B² + a2·C)
         let a_sq = a.mod_sqr(p_exp, mw);
         let b_sq = b.mod_sqr(p_exp, mw);
-        let inner = a.add(&b_sq); // A + B²  (a2=0 so omit a2·C term)
+        let mut inner = a.add(&b_sq); // A + B²
+        if !curve.a.is_zero() {
+            // a2 is a public curve parameter: branching on it leaks nothing.
+            inner.add_assign(&curve.a.mod_mul(&c, p_exp, mw)); // + a2·C
+        }
         let c_times_inner = c.mod_mul(&inner, p_exp, mw);
         let x3 = a_sq.add(&c_times_inner);
 
