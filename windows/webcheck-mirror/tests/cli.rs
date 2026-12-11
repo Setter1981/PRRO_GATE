@@ -663,3 +663,122 @@ fn follow_keeps_watching_reports_only_passes_that_did_something_and_picks_up_new
     assert_eq!(received.lock().unwrap().len(), 2);
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+// ── the heartbeat ────────────────────────────────────────────────────────────────────────────
+
+/// A spool folder with a status read, a shift open and a sale; the args of a run over it.
+fn heartbeat_rig(name: &str, gateway: &str) -> (PathBuf, Vec<String>) {
+    let dir = std::env::temp_dir().join(format!("prro-mirror-cli-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("spool")).unwrap();
+    let params = format!(
+        "<InputParameters><Parameters FN='{PROD_FN}' OperatorID='3123456789'/></InputParameters>"
+    );
+    std::fs::write(
+        dir.join("spool").join("calls-20261207.jsonl"),
+        format!(
+            "{}\n{}\n{}\n",
+            line(1, "StatusBarXML", ""),
+            line(2, "OpenShift", &params),
+            sale_line(3)
+        ),
+    )
+    .unwrap();
+    let path = |p: &str| dir.join(p).to_str().unwrap().to_owned();
+    let args = vec![
+        "run".to_owned(),
+        "--gateway".to_owned(),
+        gateway.to_owned(),
+        "--state".to_owned(),
+        path("state.json"),
+        "--journal".to_owned(),
+        path("journal.jsonl"),
+        "--fn-map".to_owned(),
+        "4000000001=4000162280".to_owned(),
+        "--heartbeat-dir".to_owned(),
+        path("companions"),
+        path("spool"),
+    ];
+    (dir, args)
+}
+
+fn heartbeat_of(dir: &std::path::Path) -> serde_json::Value {
+    let file = dir
+        .join("companions")
+        .join("webcheck-mirror.heartbeat.json");
+    serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap()
+}
+
+#[test]
+fn a_run_keeps_its_heartbeat_and_says_it_stopped_when_it_is_done() {
+    let (gateway, _received) = accepting_gateway();
+    let (dir, args) = heartbeat_rig("beat-ok", &gateway);
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+
+    let output = run(&args);
+
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let beat = heartbeat_of(&dir);
+    assert_eq!(beat["component"], "webcheck-mirror");
+    assert_eq!(beat["schema_version"], 1);
+    assert_eq!(
+        beat["counters"],
+        serde_json::json!({
+            "passes": 1, "match": 2, "ignored": 1, "commands_posted": 2,
+            "spool_lines_pending": 0, "stopped": 1,
+        })
+    );
+    assert_eq!(beat["last_errors"], serde_json::json!([]));
+    // The folder holds the heartbeat and nothing half-done beside it.
+    let names: Vec<String> = std::fs::read_dir(dir.join("companions"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(names, ["webcheck-mirror.heartbeat.json"]);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_run_stopped_by_an_unreachable_gateway_leaves_the_reason_in_its_heartbeat() {
+    let (dir, args) = heartbeat_rig("beat-dead", "http://127.0.0.1:1");
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+
+    let output = run(&args);
+
+    assert_eq!(output.status.code(), Some(2));
+    let beat = heartbeat_of(&dir);
+    assert_eq!(beat["counters"]["stopped"], 1);
+    // The shift open and the sale are still to be sent.
+    assert_eq!(beat["counters"]["spool_lines_pending"], 2);
+    assert_eq!(beat["counters"]["commands_posted"], 5);
+    assert_eq!(beat["counters"]["retries"], 4);
+    let errors = beat["last_errors"].as_array().unwrap();
+    assert_eq!(errors.len(), 1, "{beat}");
+    assert_eq!(errors[0]["kind"], "gateway_unreachable");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(errors[0]["text"].as_str().unwrap(), stderr.trim_end());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_heartbeat_folder_that_cannot_be_made_stops_the_run_before_anything_is_sent() {
+    let (dir, mut args) = heartbeat_rig("beat-bad-dir", "http://127.0.0.1:1");
+    // The "folder" is a file.
+    let blocker = dir.join("blocker");
+    std::fs::write(&blocker, "a file").unwrap();
+    let at = args.iter().position(|a| a == "--heartbeat-dir").unwrap();
+    args[at + 1] = blocker.join("companions").to_str().unwrap().to_owned();
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+
+    let output = run(&args);
+
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.starts_with("--heartbeat-dir "), "{stderr}");
+    assert!(!dir.join("state.json").exists());
+    std::fs::remove_dir_all(&dir).unwrap();
+}

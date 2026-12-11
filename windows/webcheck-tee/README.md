@@ -28,7 +28,7 @@ The tee does not talk to the gateway, to DPS or to the network. It only writes t
 |---|---|
 | Pass-through | `ClassFiscalTee`: all 55 public methods of `ClassFiscal` (WebCheck 6.0.8) and its two public fields — same names, parameters, defaults. `VkWebCheckTee`: all 19 methods of the two 1C add-in interfaces (`IInitDone`, `ILanguageExtender`), by-ref results included. |
 | WebCheck's answer wins | Return values and exceptions reach 1C as WebCheck produced them. |
-| Recording cannot break a call | Disk full, locked file, missing folder: the call is already answered and stays so. The only cost is time: one file append with a flush per call; if another 1C process holds the spool, at most 2 s, after which the line is dropped. |
+| Recording cannot break a call | Disk full, locked file, missing folder: the call is already answered and stays so. The only cost is time: one file append with a flush per call; if another 1C process holds the spool, at most 2 s, after which the line is dropped. The heartbeat (below) adds no I/O to a call at all. |
 | No calls of its own | `StatusBarXML()` **consumes** the pending Z/X report inside WebCheck, so the tee never "peeks". It records only the calls 1C makes. |
 | No key password on disk | Any XML attribute or element whose **name** contains `pass` (any case: `keypass`, `KeyPass`, `KEYPASS`, `Pass`, `ePass`, `password`…) is written as `***` — in every argument of every method and in return values. `WriteSettingsINI(fn, name, value)` drops the value when the name contains `pass`. The add-in gets the password as a setting, `SetP("keypass", value)`: in add-in calls a short parameter that names a password hides the parameter after it. WebCheck itself still receives the real password. |
 | No fallback | If the real WebCheck cannot be created, creating the tee fails — 1C sees "object could not be created", as if WebCheck were missing. The tee never answers in WebCheck's place. |
@@ -62,6 +62,48 @@ into parameter 2) — which is why the mirror needs no second translator for thi
 
 **The spool holds real receipts** (goods, sums, the fiscal number, cashier names). It stays on
 the register PC. Do not copy it into this repository, a ticket or a chat.
+
+## Heartbeat
+
+Beside the spool the tee keeps `%ProgramData%\PrroWebCheckTee\companions\webcheck-tee.heartbeat.json`
+(`PRRO_WEBCHECK_TEE_COMPANIONS` overrides the folder, as `PRRO_WEBCHECK_TEE_SPOOL` does the
+spool's): that it is loaded, what it has forwarded, the newest 20 errors, and what it is loaded
+in. The gateway's telemetry reads it; the file contract is
+[`docs/operations/companion-heartbeat.md`](../../docs/operations/companion-heartbeat.md).
+
+**How it stays out of 1C's way.** On 1C's thread the tee only adds to counters in memory. The
+file is written by a timer on a .NET pool thread: at the first call, every 30 s, and about a
+second after an error (never more than once a second). So a slow or failing disk costs a fiscal
+call nothing, and an idle register still shows it is alive. Every step catches everything — the
+timer's callback included, since an exception escaping a pool thread would end 1C's process.
+1C may create and release the tee object per call: the DLL stays loaded in 1C's CLR (an assembly
+is never unloaded from it), so there is one timer per 1C process. What the tee is loaded in (the
+executable and its version — 1C's platform version —, bitness, CLR, Windows name and build) is
+gathered once, on the timer's thread. The file is replaced whole (a temporary file in the same
+folder, then `File.Replace`).
+
+The tee lives and dies with 1C: while 1C is closed its heartbeat goes stale — that is normal
+outside working hours. With several 1C processes on one PC the file shows whichever wrote last.
+
+| Counter | |
+|---|---|
+| `calls_forwarded`, `calls_forwarded.<verb>` | Calls passed to the real WebCheck, in total and by method. |
+| `webcheck_threw` | Calls the real WebCheck threw on. |
+| `webcheck_not_found` | Times the real WebCheck could not be created. |
+| `objects_created` | Tee objects 1C created. |
+| `spool_lines_written`, `spool_write_failures` | Spool appends that worked / failed. |
+| `heartbeat_write_failures` | Failed writes of the heartbeat file. |
+
+| Error kind | |
+|---|---|
+| `webcheck_not_found` | The real WebCheck could not be created — 1C got "object could not be created". |
+| `webcheck_threw` | The real WebCheck threw on a call (method, type, message). |
+| `spool_write_failed` | A call could not be appended to the spool. |
+| `heartbeat_write_failed` | The heartbeat file could not be written (recorded once per run of failures). |
+
+An error's text can carry what WebCheck said and file paths; the gateway forwards it only under
+the operator's extended-diagnostics consent. `status.ps1` prints a summary of every heartbeat in
+the folder (alive / stale / stopped, host, counters, the last five errors).
 
 ## Build
 
@@ -154,6 +196,17 @@ Verified (2026-12-06):
   classes (22 checks): the built DLL loads, forwards, records, redacts.
 - `install.ps1 -DryRun` and `status.ps1` on a PC with WebCheck installed: both ProgIDs and their
   real CLSIDs are found in both registry views; nothing was changed.
+
+Heartbeat (2026-12-11):
+
+- 7 more tests (48 in all), Linux: the file's shape and counts by verb; a spool failure shows up
+  as an error while the call is answered as ever; a heartbeat folder that cannot be written
+  changes nothing for the caller (with the timer callback's catch removed this test goes red);
+  the newest 20 errors; a missing real WebCheck recorded; the timer writing by itself and soon
+  after an error. The net461 DLL builds.
+- `status.ps1`'s heartbeat summary run in Windows PowerShell 5.1 (strict mode) on sample files.
+- **Not verified:** the heartbeat inside a real 1C process — the timer, `MainModule` and the
+  registry read of the Windows version there; `File.Replace` racing a reader on Windows.
 
 **Not verified** — has never been run:
 

@@ -24,6 +24,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use crate::heartbeat::{counter, kind, Heartbeat, TRANSLATION_GAP_CODES};
 use crate::spool::{self, SpoolCall, SpoolError};
 use crate::translate::{add_in_equivalent, translate, Config, Outcome, Session, Step};
 
@@ -128,27 +129,58 @@ pub struct Runner<'a, G: Gateway> {
     pub retry: Retry,
     pub state_path: &'a Path,
     pub journal_path: &'a Path,
+    /// Where counters and errors are reported, if anywhere (`--heartbeat-dir`).
+    pub heartbeat: Option<&'a Heartbeat>,
 }
 
 impl<G: Gateway> Runner<'_, G> {
+    /// Report to the heartbeat, if there is one.
+    fn beat(&self, report: impl FnOnce(&Heartbeat)) {
+        if let Some(heartbeat) = self.heartbeat {
+            report(heartbeat);
+        }
+    }
+
+    /// Record why the run stops, and stop.
+    fn stop(&self, error_kind: &str, stop: Stop) -> Stop {
+        self.beat(|h| h.error(error_kind, &stop.to_string()));
+        stop
+    }
+
     /// Process every complete, not yet done line of `files` (in the order given).
     pub fn pass(&mut self, files: &[PathBuf]) -> Result<Counts, Stop> {
-        let mut state = load_state(self.state_path)?;
+        self.beat(|h| h.add(counter::PASSES, 1));
+        let mut state =
+            load_state(self.state_path).map_err(|e| self.stop(kind::STATE_READ_FAILED, e))?;
         let mut session = Session {
             cashier_by_fn: state.cashier_by_fn.clone(),
             fiscal_ids: state.fiscal_ids.clone(),
             awaiting_check_id: state.awaiting_check_id.clone(),
         };
         let mut counts = Counts::default();
+        // How far behind the tee: only worth the extra read when someone is told.
+        let mut pending = match self.heartbeat {
+            Some(heartbeat) => {
+                let pending = pending_lines(files, &state);
+                heartbeat.set(counter::SPOOL_LINES_PENDING, pending);
+                pending
+            }
+            None => 0,
+        };
 
         for file in files {
             let name = file.file_name().map_or_else(
                 || file.display().to_string(),
                 |n| n.to_string_lossy().into_owned(),
             );
-            let text = std::fs::read_to_string(file).map_err(|e| Stop::Io {
-                path: file.clone(),
-                reason: e.to_string(),
+            let text = std::fs::read_to_string(file).map_err(|e| {
+                self.stop(
+                    kind::SPOOL_READ_FAILED,
+                    Stop::Io {
+                        path: file.clone(),
+                        reason: e.to_string(),
+                    },
+                )
             })?;
             let skip = state.done.get(&name).copied().unwrap_or(0);
             let mut line_number: u64 = 0;
@@ -166,13 +198,25 @@ impl<G: Gateway> Runner<'_, G> {
                     match spool::parse_line(line) {
                         Ok(call) => self.one(&call, &mut session, &mut counts)?,
                         Err(error @ SpoolError::UnknownVersion(_)) => {
-                            return Err(Stop::Spool {
-                                file: name,
-                                line: line_number,
-                                error,
-                            })
+                            return Err(self.stop(
+                                kind::SPOOL_NEWER_FORMAT,
+                                Stop::Spool {
+                                    file: name,
+                                    line: line_number,
+                                    error,
+                                },
+                            ))
                         }
-                        Err(SpoolError::Malformed(_)) => counts.unreadable += 1,
+                        Err(error @ SpoolError::Malformed(_)) => {
+                            counts.unreadable += 1;
+                            self.beat(|h| {
+                                h.add(counter::UNREADABLE_LINES, 1);
+                                h.error(
+                                    kind::SPOOL_UNREADABLE_LINE,
+                                    &format!("{name}:{line_number}: {error}"),
+                                );
+                            });
+                        }
                     }
                 }
                 state.done.insert(name.clone(), line_number);
@@ -181,7 +225,14 @@ impl<G: Gateway> Runner<'_, G> {
                 state
                     .awaiting_check_id
                     .clone_from(&session.awaiting_check_id);
-                save_state(self.state_path, &state)?;
+                save_state(self.state_path, &state).map_err(|e| {
+                    self.beat(|h| h.add(counter::STATE_WRITES_FAILED, 1));
+                    self.stop(kind::STATE_WRITE_FAILED, e)
+                })?;
+                if self.heartbeat.is_some() {
+                    pending = pending.saturating_sub(1);
+                    self.beat(|h| h.set(counter::SPOOL_LINES_PENDING, pending));
+                }
             }
         }
         Ok(counts)
@@ -201,10 +252,21 @@ impl<G: Gateway> Runner<'_, G> {
         match translate(call, self.config, session) {
             Outcome::Ignored => {
                 counts.ignored += 1;
+                self.beat(|h| h.add(counter::IGNORED, 1));
                 return Ok(());
             }
             Outcome::NotMirrored { code, detail } => {
                 counts.not_mirrored += 1;
+                self.beat(|h| {
+                    h.add(counter::NOT_MIRRORED, 1);
+                    h.add(&format!("{}{code}", counter::NOT_MIRRORED_BY_CODE), 1);
+                    if call.accepted() && TRANSLATION_GAP_CODES.contains(&code) {
+                        h.error(
+                            kind::TRANSLATION_GAP,
+                            &format!("call {} {}: {code}: {detail}", call.identity(), verb),
+                        );
+                    }
+                });
                 record["result"] = json!("not_mirrored");
                 record["code"] = json!(code);
                 record["detail"] = json!(detail);
@@ -230,10 +292,13 @@ impl<G: Gateway> Runner<'_, G> {
                         Ok(None) => {}
                         Err(reason) => {
                             *session = before;
-                            return Err(Stop::GatewayUnreachable {
-                                call: call.identity(),
-                                reason,
-                            });
+                            return Err(self.stop(
+                                kind::GATEWAY_UNREACHABLE,
+                                Stop::GatewayUnreachable {
+                                    call: call.identity(),
+                                    reason,
+                                },
+                            ));
                         }
                     }
                 }
@@ -250,6 +315,16 @@ impl<G: Gateway> Runner<'_, G> {
                     counts.diverged += 1;
                     "diverged"
                 };
+                self.beat(|h| {
+                    h.add(
+                        match result {
+                            "rehearsal" => counter::REHEARSED,
+                            "match" => counter::MATCH,
+                            _ => counter::DIVERGED,
+                        },
+                        1,
+                    );
+                });
                 record["result"] = json!(result);
                 record["webcheck_accepted"] = json!(call.accepted());
                 record["gateway_accepted"] = json!(all_ok);
@@ -270,7 +345,10 @@ impl<G: Gateway> Runner<'_, G> {
                 record["notes"] = json!(notes);
             }
         }
-        append_line(self.journal_path, &record)
+        append_line(self.journal_path, &record).map_err(|e| {
+            self.beat(|h| h.add(counter::JOURNAL_WRITES_FAILED, 1));
+            self.stop(kind::JOURNAL_WRITE_FAILED, e)
+        })
     }
 
     /// POST one command, asking again while the gateway is unreachable or still working.
@@ -280,10 +358,34 @@ impl<G: Gateway> Runner<'_, G> {
             if attempt > 0 {
                 std::thread::sleep(self.retry.pause);
             }
+            self.beat(|h| {
+                h.add(counter::COMMANDS_POSTED, 1);
+                if attempt > 0 {
+                    h.add(counter::RETRIES, 1);
+                }
+            });
             match self.gateway.post(command) {
                 // 202 = accepted, not finished: the same request again returns the outcome.
                 Ok(reply) if reply.status == 202 => "still in progress (202)".clone_into(&mut last),
-                Ok(reply) => return Ok(Some(step_record(command, &reply))),
+                Ok(reply) => {
+                    if (500..=599).contains(&reply.status) {
+                        self.beat(|h| {
+                            h.add(counter::GATEWAY_5XX, 1);
+                            h.error(
+                                kind::GATEWAY_5XX,
+                                &format!(
+                                    "HTTP {} to {} {}: {}: {}",
+                                    reply.status,
+                                    command["command_type"].as_str().unwrap_or("?"),
+                                    command["idempotency_key"].as_str().unwrap_or("?"),
+                                    reply.body["error_code"].as_str().unwrap_or("-"),
+                                    reply.body["error_message"].as_str().unwrap_or("-"),
+                                ),
+                            );
+                        });
+                    }
+                    return Ok(Some(step_record(command, &reply)));
+                }
                 Err(reason) => last = reason,
             }
         }
@@ -374,6 +476,32 @@ fn save_state(path: &Path, state: &State) -> Result<(), Stop> {
     let text = serde_json::to_string(state).expect("the state is plain maps");
     std::fs::write(&temporary, text).map_err(failed)?;
     std::fs::rename(&temporary, path).map_err(failed)
+}
+
+/// Complete lines of `files` not yet dealt with according to `state`: how far the mirror is
+/// behind the tee. A file that cannot be read counts nothing here (the pass reports it).
+fn pending_lines(files: &[PathBuf], state: &State) -> u64 {
+    use std::io::Read;
+    let mut pending = 0u64;
+    for file in files {
+        let name = file
+            .file_name()
+            .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+        let Ok(mut reader) = std::fs::File::open(file) else {
+            continue;
+        };
+        let mut complete = 0u64;
+        let mut buffer = [0u8; 64 * 1024];
+        while let Ok(read) = reader.read(&mut buffer) {
+            if read == 0 {
+                break;
+            }
+            complete += buffer[..read].iter().filter(|&&b| b == b'\n').count() as u64;
+        }
+        let done = state.done.get(&name).copied().unwrap_or(0);
+        pending += complete.saturating_sub(done);
+    }
+    pending
 }
 
 fn append_line(path: &Path, record: &Value) -> Result<(), Stop> {

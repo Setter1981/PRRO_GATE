@@ -35,6 +35,20 @@ namespace PrroWebCheckTee
                 return string.IsNullOrEmpty(overridden) ? Path.Combine(Root, "spool") : overridden;
             }
         }
+
+        /// <summary>
+        /// Where the heartbeat file is kept (Heartbeat.cs), beside the spool. The companions
+        /// folder the gateway's telemetry reads. `PRRO_WEBCHECK_TEE_COMPANIONS` overrides it,
+        /// as `PRRO_WEBCHECK_TEE_SPOOL` does the spool.
+        /// </summary>
+        public static string CompanionsDirectory
+        {
+            get
+            {
+                string overridden = Environment.GetEnvironmentVariable("PRRO_WEBCHECK_TEE_COMPANIONS");
+                return string.IsNullOrEmpty(overridden) ? Path.Combine(Root, "companions") : overridden;
+            }
+        }
     }
 
     internal static class RealWebCheck
@@ -56,6 +70,39 @@ namespace PrroWebCheckTee
         /// `valueName`. `own` is the CLSID of the tee class asking — never to be created here.
         /// </summary>
         public static object Create(string valueName, Guid own)
+        {
+            object real;
+            try
+            {
+                real = CreateUnrecorded(valueName, own);
+            }
+            catch (Exception e)
+            {
+                try
+                {
+                    Heartbeat.Error(
+                        Heartbeat.WebCheckNotFoundCounter,
+                        Heartbeat.WebCheckNotFound,
+                        valueName + ": " + e.GetType().FullName + ": " + e.Message);
+                }
+                catch
+                {
+                    // The heartbeat never changes what 1С sees.
+                }
+                throw;
+            }
+            try
+            {
+                Heartbeat.Count(Heartbeat.ObjectsCreated);
+            }
+            catch
+            {
+                // As above.
+            }
+            return real;
+        }
+
+        private static object CreateUnrecorded(string valueName, Guid own)
         {
             string clsid = ReadRealClsid(valueName);
             if (string.IsNullOrEmpty(clsid))
@@ -116,6 +163,17 @@ namespace PrroWebCheckTee
             Exception thrown,
             long elapsedMilliseconds)
         {
+            // The heartbeat is counted in memory here; its file is written by its own timer,
+            // never on this (1С's) thread. Heartbeat methods swallow everything themselves; the
+            // try is for a heartbeat that could not even be initialised.
+            try
+            {
+                Heartbeat.Forwarded(verb, thrown);
+            }
+            catch
+            {
+                // The heartbeat never changes what 1С sees.
+            }
             try
             {
                 string line = SpoolLine.Build(
@@ -129,11 +187,24 @@ namespace PrroWebCheckTee
                     thrown == null ? null : thrown.GetType().FullName + ": " + thrown.Message,
                     elapsedMilliseconds);
                 SpoolFile.Append(line, startedAt);
+                Heartbeat.Count(Heartbeat.SpoolLinesWritten);
             }
-            catch
+            catch (Exception e)
             {
                 // Recording is best-effort by contract. A full disk, a locked file, a missing
                 // directory: the caller's call has already been answered by WebCheck and stays so.
+                // It is told to the heartbeat — which cannot throw either.
+                try
+                {
+                    Heartbeat.Error(
+                        Heartbeat.SpoolWriteFailures,
+                        Heartbeat.SpoolWriteFailed,
+                        e.GetType().FullName + ": " + e.Message);
+                }
+                catch
+                {
+                    // As above.
+                }
             }
         }
 
