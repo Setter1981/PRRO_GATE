@@ -203,6 +203,11 @@ pub struct S3Model {
     /// The tax service of this lane enforces the offline-session rule (`-5`) — the slice-3 lanes
     /// ([`enable_tax_service_session_rule`]).
     pub session_rule: bool,
+    /// In the slice-3 lanes a crash inside the wire call is a PROCESS crash: nothing reaches the
+    /// gateway until the restart (see `s3_step`). Since #471 the write path runs detached from
+    /// the request, so a send cut off with the service still running is no longer reachable —
+    /// a client leaving mid-send no longer cancels it.
+    pub wire_crash_is_process_death: bool,
     /// lnds of the register's BEGIN / END documents — the identity oracle reads every one a step
     /// mints and checks it against the model's per-session derivation, then records it here, so
     /// the model can tell a session boundary from a receipt (the frozen model keeps no doc type).
@@ -218,6 +223,33 @@ pub fn enable_tax_service_session_rule(ctx: &FuzzCtx, s3: &mut S3Model) {
         .expect("the register's tax-service peer")
         .enable_session_rejects();
     s3.session_rule = true;
+    // The slice-3 lanes also read a crash inside the wire call as a process crash (#471).
+    s3.wire_crash_is_process_death = true;
+}
+
+/// Since #471 (finding S3-F2) the write path's BEGIN step refuses an offline register's first
+/// document `OFFLINE_SESSION_BEGIN_PENDING` BEFORE minting the session's BEGIN while the S7-2
+/// fence is up (`inline.rs` `ensure_offline_session_begin`: the pre-mint probe reads the fence in
+/// the same transaction as the BEGIN's state and the code pool). The frozen model's offline arms
+/// predate it; this is its mirror for the alphabet's offline-document ops: the node OFFLINE, the
+/// session OPEN without its BEGIN, the fence up (`model.fence_active`, synced through
+/// production's `ACTIVE_FENCE_STATE_PREDICATE`) → refused, nothing minted. With going offline
+/// refused under the fence the state is not expected to arise in a sequential run; the arm
+/// is there so that if it does, the prediction is production's, not the old one.
+pub fn offline_begin_refused_under_fence(model: &RefModel, op: &Op) -> bool {
+    matches!(
+        op,
+        Op::OfflineSell
+            | Op::OfflineReturn
+            | Op::OfflineServiceIn
+            | Op::OfflineServiceOut
+            | Op::OfflineShiftOpen
+            | Op::OfflineZReport
+            | Op::OfflineEpz
+    ) && model.mode == NodeMode::Offline
+        && model.session == Some(OfflineSessionState::Open)
+        && !model.session_has_begin
+        && model.fence_active
 }
 
 /// With the offline-session rule on, the interpreter's composition crashes (`Crash(Sign)`,
@@ -352,10 +384,14 @@ impl S3Model {
     /// `GoOffline` — `admin::go_offline_inner`'s FULL predicate: the surface gate (the production
     /// constant), a non-empty reason (the fuzzer always gives one), the node `ONLINE` (the pre-read
     /// AND the `set_mode_offline_tx` CAS), and no other active offline session — the partial unique
-    /// index `ux_offline_active` (`OPENING` / `OPEN` / `DRAINING`) refuses the insert otherwise.
+    /// index `ux_offline_active` (`OPENING` / `OPEN` / `DRAINING`) refuses the insert otherwise —
+    /// and, since #471 (finding S3-F2), no delivery in flight: the envelope refuses
+    /// `DeliveryInFlight` on the S7-2 fence. `model.fence_active` is that fence, re-synced from
+    /// reality after every step through production's own `ACTIVE_FENCE_STATE_PREDICATE`.
     pub fn predict_go_offline(model: &RefModel) -> bool {
         prro::services::offline_sync::offline_surface::FULL_OFFLINE_SURFACE_READY
             && model.mode == NodeMode::Online
+            && !model.fence_active
             && !matches!(
                 model.session,
                 Some(

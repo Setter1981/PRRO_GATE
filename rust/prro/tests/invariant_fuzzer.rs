@@ -5915,6 +5915,17 @@ async fn s3_step(
     step: &S3Op,
     st: &mut CrashState,
 ) -> Option<oracle::OpClass> {
+    // Slice 3 after #471: a crash inside the wire call is a PROCESS crash in these lanes —
+    // nothing (no op of either alphabet) reaches the gateway until the restart. The write path
+    // now runs detached from its request, so a send cut off while the service keeps running is
+    // no longer a production state; the crash itself still is (the start then resolves it). The
+    // older lanes keep their transport-collapse reading, a superset of states.
+    if s3.wire_crash_is_process_death
+        && st.pending_wire_crash
+        && !matches!(step, S3Op::Core(Op::Reboot | Op::RepeatReboot))
+    {
+        return None;
+    }
     let S3Op::Core(op) = step else {
         return ext_step(ctx, model, s3, step, st).await;
     };
@@ -5947,6 +5958,11 @@ async fn s3_step(
                 return ext_step(ctx, model, s3, step, st).await;
             }
         }
+    }
+    // S3-F2 fix 2 (#471) — the BEGIN step refuses up front under the S7-2 fence: the offline
+    // register's first document mints nothing (`slice3::offline_begin_refused_under_fence`).
+    if slice3::offline_begin_refused_under_fence(model, op) && !st.dead_until_reboot {
+        return ext_step(ctx, model, s3, step, st).await;
     }
     let boundaries_before = slice3::boundary_rows(ctx).await;
     let held_before = model.held_reservation;
@@ -6000,12 +6016,6 @@ async fn ext_step(
     );
     if st.dead_until_reboot {
         return None; // the process is dead — nothing reaches the gateway before the reboot
-    }
-    // FINDING S3-F2 (pending adjudication, `finding_s3_f2_*`): going offline over a delivery still
-    // in flight (a crash inside the wire call, no start yet) leaves the session's BEGIN ABORTED and
-    // its sales refused. Not driven until adjudicated; remove with the finding.
-    if matches!(step, S3Op::GoOffline) && model.fence_active {
-        return None;
     }
     let label = format!("{step:?}");
     let prior_tip = ctx.read_seed().await;
@@ -6069,19 +6079,31 @@ async fn ext_step(
             }
             oracle::classify(&expected)
         }
-        // S3-F3 — an offline Z the model expects production's Z gate to refuse (`s3_step` routes
-        // it here only then): refused `Z_QUIESCENCE_PENDING`, nothing minted.
-        S3Op::Core(op @ Op::OfflineZReport) => {
+        // A Core op `s3_step` routes here because the slice-3 model expects production to refuse
+        // it before anything is minted: S3-F3, an offline Z at the Z gate (`Z_QUIESCENCE_PENDING`),
+        // or S3-F2 fix 2, an offline register's first document under the S7-2 fence (the BEGIN
+        // step, `OFFLINE_SESSION_BEGIN_PENDING`). The Z gate runs first in production.
+        S3Op::Core(op) => {
+            let z_gate = matches!(op, Op::OfflineZReport)
+                && s3
+                    .offline_z_quiescence(model)
+                    .is_some_and(|(_, blocked)| blocked);
+            let code = if z_gate {
+                "Z_QUIESCENCE_PENDING"
+            } else {
+                "OFFLINE_SESSION_BEGIN_PENDING"
+            };
             let real = interp::run_op(ctx, op).await;
             assert!(
-                matches!(&real, interp::RealOutcome::Refused(r) if r.contains("Z_QUIESCENCE_PENDING")),
-                "slice 3 {label}: the model expects the Z gate to refuse (an in-flight receipt of \
-                 the current shift: {:?}) but production answered {real:?}",
-                s3.z_quiescence_pending(model)
+                matches!(&real, interp::RealOutcome::Refused(r) if r.contains(code)),
+                "slice 3 {label}: the model expects production to refuse {code} (in-flight \
+                 receipts of the current shift: {:?}, fence up: {}) but production answered \
+                 {real:?}",
+                s3.z_quiescence_pending(model),
+                model.fence_active
             );
             oracle::OpClass::ExpectedNoMutation
         }
-        S3Op::Core(_) => unreachable!("a Core op runs through harness_step"),
     };
     match class {
         oracle::OpClass::ExpectedNoMutation => {
@@ -7793,103 +7815,94 @@ fn finding_s3_f1_replay_on_a_fresh_offline_session_mints_nothing() {
     });
 }
 
-/// FINDING S3-F2 (slice 3, pending adjudication) — an online sale crashed inside the wire call
-/// (its delivery `CALL_STARTED`, the register not yet restarted), then the operator takes the
-/// register offline (`go_offline` accepts: the node is `ONLINE`, no session is open), then a sale:
-/// production refuses it `OFFLINE_SESSION_BEGIN_PENDING` — and every later offline sale — until a
-/// start. The fuzzer's shrunk case (multi-register lane, register 1 alone):
-/// `[CrashSend(Took), GoOffline, OnlineSell([Ack, Ack])]`, seed `cc 73caa094…0a3c`. The model
-/// expects the sale to be issued offline (BEGIN + SELL). Whether production should refuse (the
-/// in-flight delivery fences the chain), refuse `go_offline` itself, or issue — and whether the
-/// refusal leaves a BEGIN resting below `OFFLINE_LOCAL_ACK` — is the adjudication.
+/// S3-F2 (fixed by #471) — the fuzzer's shrunk sequence `[CrashSend(Took), GoOffline,
+/// OnlineSell]` (multi-register lane, seed `cc 73caa094…0a3c`) used to open an offline session
+/// over a delivery still in flight, whose BEGIN the fence then aborted — a session that could never
+/// mint its BEGIN again. Now: going offline is refused while the crashed sale's delivery is in
+/// flight (the S7-2 fence) and writes nothing; the start turns the crash into a hold
+/// (`STOP_MODE`), the operator rules it not accepted, the register is `ONLINE` again — and then
+/// it goes offline and its first offline sale mints the session's own BEGIN (the per-session
+/// identity the model derives) and the sale, both `OFFLINE_LOCAL_ACK`.
 #[test]
-#[ignore = "finding S3-F2, pending adjudication: offline sales refused after going offline over an in-flight delivery"]
-fn finding_s3_f2_going_offline_over_an_in_flight_delivery_then_a_sale() {
+fn slice3_f2_going_offline_waits_for_the_delivery_in_flight() {
     s3_rt().block_on(async {
         let mut ctx = interp::FuzzCtx::new_online_open_shift().await;
         slice3::seed_codes(&ctx, slice3::S3_CODES).await;
-        let crashed = interp::run_op(&mut ctx, &Op::CrashSend(PeerTruth::Took)).await;
-        slice3::go_offline(&ctx).await.expect("go offline");
-        let sale = interp::run_op(&mut ctx, &Op::OnlineSell(DpsScript::ack_path())).await;
-        let ledger = s3_ledger_lines(&ctx).await;
-        // And after a start (which resolves the crashed delivery): does the session recover?
-        let start = interp::run_op(&mut ctx, &Op::Reboot).await;
-        let mode = ctx.read_node_mode().await;
-        let later = interp::run_op(&mut ctx, &Op::OfflineSell).await;
-        let ledger_after = s3_ledger_lines(&ctx).await;
+        let crashed = interp::run_op(&mut ctx, &Op::CrashSend(PeerTruth::NotTook)).await;
         assert!(
-            !matches!(sale, interp::RealOutcome::Refused(_)),
-            "after {crashed:?} and going offline, the sale was refused: {sale:?}; ledger \
-             {ledger:#?}; then a start ({start:?}, mode {mode:?}) and another sale: {later:?}; \
-             ledger {ledger_after:#?}"
+            matches!(crashed, interp::RealOutcome::Crashed { .. }),
+            "{crashed:?}"
         );
-    });
-}
-
-/// S3-F2 (c) — after the F2 chain (a send dropped in flight, `go_offline`, the session's BEGIN
-/// `ABORTED` by the S7-2 fence), can that offline session EVER mint its BEGIN again, and how does
-/// the operator get the register trading offline again? Walks the operator's path (a start, the
-/// operator's ruling on the held sale, the return online, a new outage) and, separately, puts the
-/// SAME session back in front of the BEGIN mint with the fence cleared (the node forced OFFLINE —
-/// no operator command does that) to exercise the write path's "terminal-failed BEGIN: the slot is
-/// free, mint a fresh one" arm against the per-session `request_id`.
-///
-/// Answer on main (2026-12-11): NO, and the register parks. The SAME session, fence cleared and
-/// forced OFFLINE, is still refused `OFFLINE_SESSION_BEGIN_PENDING` (the "slot is free, mint a
-/// fresh one" arm re-inserts the BEGIN's synthetic inbox row under the same per-session key, gets
-/// `Replay`, and refuses); after the operator's ruling the node is `GOING_ONLINE` with that session
-/// still active, the drain skips an empty cohort of a non-`DRAINING` session without finalizing,
-/// `go_offline` refuses (`GOING_ONLINE`), every sale is refused `NODE_GOING_ONLINE`.
-#[test]
-#[ignore = "finding S3-F2(c): a session whose BEGIN aborted can never mint it again, and the register parks GOING_ONLINE"]
-fn slice3_f2_the_aborted_begin_session_and_the_way_out() {
-    s3_rt().block_on(async {
-        let mut t = Vec::new();
-        let mut ctx = interp::FuzzCtx::new_online_open_shift().await;
-        slice3::seed_codes(&ctx, slice3::S3_CODES).await;
-        let crashed = interp::run_op(&mut ctx, &Op::Crash(Stage::Send)).await;
-        t.push(format!("crash in the wire call: {crashed:?}"));
-        let session = slice3::go_offline(&ctx).await.expect("go offline");
-        let sale = interp::run_op(&mut ctx, &Op::OfflineSell).await;
-        t.push(format!("offline sale over the in-flight delivery: {sale:?}"));
-        t.push(format!("ledger {:?}", s3_ledger_lines(&ctx).await));
+        let refused = slice3::go_offline(&ctx).await;
+        assert!(
+            matches!(&refused, Err(e) if e.contains("DeliveryInFlight")),
+            "going offline over the delivery in flight: {refused:?}"
+        );
+        assert_eq!(ctx.read_node_mode().await, NodeMode::Online);
+        assert_eq!(
+            slice3::active_session_hex(&ctx).await,
+            None,
+            "nothing written"
+        );
         let _ = interp::run_op(&mut ctx, &Op::Reboot).await;
-        t.push(format!("after a start: mode {:?}", ctx.read_node_mode().await));
+        assert_eq!(
+            ctx.read_node_mode().await,
+            NodeMode::StopMode,
+            "the start holds it"
+        );
         let ruled = interp::run_op(
             &mut ctx,
             &Op::OperatorComplete(OperatorResolutionKind::NotAccepted),
         )
         .await;
-        t.push(format!(
-            "operator's ruling (NotAccepted): {ruled:?} -> mode {:?}, active session {:?} (was {session})",
-            ctx.read_node_mode().await,
-            slice3::active_session_hex(&ctx).await
-        ));
-        // The SAME session, the fence cleared, the node OFFLINE (forced: no command does it).
-        let mode_before = ctx.read_node_mode().await;
-        ctx.force_node_mode(NodeMode::Offline).await;
-        let same_session = interp::run_op(&mut ctx, &Op::OfflineSell).await;
-        t.push(format!(
-            "same session, forced OFFLINE: offline sale {same_session:?}; ledger {:?}",
-            s3_ledger_lines(&ctx).await
-        ));
-        ctx.force_node_mode(mode_before).await;
-        // The operator's way out: return online (probe + drain), then a new outage.
-        let back = interp::run_op(&mut ctx, &Op::GoOnline(DpsScript::ack_path())).await;
-        t.push(format!(
-            "return online: {back:?} -> mode {:?}, active session {:?}",
-            ctx.read_node_mode().await,
-            slice3::active_session_hex(&ctx).await
-        ));
-        let again = slice3::go_offline(&ctx).await;
-        let next = interp::run_op(&mut ctx, &Op::OfflineSell).await;
-        t.push(format!("go offline again: {again:?}; offline sale: {next:?}"));
-        t.push(format!("ledger {:?}", s3_ledger_lines(&ctx).await));
-        let transcript = t.join("\n");
-        eprintln!("{transcript}");
+        assert_eq!(ctx.read_node_mode().await, NodeMode::Online, "{ruled:?}");
+        let session = slice3::go_offline(&ctx)
+            .await
+            .expect("going offline once the delivery is resolved");
+        let sale = interp::run_op(&mut ctx, &Op::OfflineSell).await;
         assert!(
-            !matches!(same_session, interp::RealOutcome::Refused(_)),
-            "the session whose BEGIN aborted can never mint its BEGIN again:\n{transcript}"
+            slice3::boundary_issued(&ctx, &session, false).await,
+            "the session's own BEGIN was minted with the sale ({sale:?}): {:#?}",
+            s3_ledger_lines(&ctx).await
+        );
+        assert_eq!(
+            ctx.count_doc_type("OFFLINE_SESSION_BEGIN").await,
+            1,
+            "one BEGIN, no ABORTED one"
+        );
+    });
+}
+
+/// S3-F2 fix 2 (#471) — should a register still be offline over a delivery in flight (the state
+/// fix 1 now prevents, written here as `go_offline` used to leave it), its first offline sale is
+/// refused `OFFLINE_SESSION_BEGIN_PENDING` BEFORE the session's BEGIN is minted: no BEGIN row at
+/// all, so no ABORTED BEGIN whose per-session identity the session could never mint again.
+#[test]
+fn slice3_f2_no_begin_is_minted_under_the_fence() {
+    s3_rt().block_on(async {
+        let mut ctx = interp::FuzzCtx::new_online_open_shift().await;
+        slice3::seed_codes(&ctx, slice3::S3_CODES).await;
+        let _ = interp::run_op(&mut ctx, &Op::Crash(Stage::Send)).await;
+        ctx.force_node_mode(NodeMode::Offline).await;
+        sqlx::query(
+            "INSERT INTO offline_sessions (offline_session_id, fiscal_number, state, opened_at) \
+             VALUES (?, ?, 'OPEN', '2026-12-11T00:00:00Z')",
+        )
+        .bind(&prro::db::models::ids::RequestId::new().as_bytes()[..])
+        .bind(ctx.fn_id())
+        .execute(&ctx.pool)
+        .await
+        .unwrap();
+        let sale = interp::run_op(&mut ctx, &Op::OfflineSell).await;
+        assert!(
+            matches!(&sale, interp::RealOutcome::Refused(r) if r.contains("OFFLINE_SESSION_BEGIN_PENDING")),
+            "the first offline sale under the fence: {sale:?}"
+        );
+        assert_eq!(
+            ctx.count_doc_type("OFFLINE_SESSION_BEGIN").await,
+            0,
+            "no BEGIN minted (and none ABORTED): {:#?}",
+            s3_ledger_lines(&ctx).await
         );
     });
 }
