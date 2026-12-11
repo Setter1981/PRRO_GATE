@@ -5930,28 +5930,20 @@ async fn s3_step(
     {
         return None;
     }
-    // FINDING S3-F3 (pending adjudication, `finding_s3_f3_*`): an offline Z on a register that
-    // went offline over an ONLINE receipt still in flight (e.g. SENT, its confirmation pending) is
-    // refused `Z_QUIESCENCE_PENDING` by production; the frozen model's offline-Z arm has no
-    // quiescence check (unreachable before `GoOffline`). Not driven until adjudicated.
-    if matches!(op, Op::OfflineZReport)
-        && model.docs.iter().any(|(lnd, st)| {
-            !model.shift_lifecycle_lnds.contains(lnd)
-                && !model.offline_origin_lnds.contains(lnd)
-                && matches!(
-                    st,
-                    DocState::Prepared
-                        | DocState::Signed
-                        | DocState::Encrypted
-                        | DocState::Sending
-                        | DocState::ErrorRetryable
-                        | DocState::Sent
-                        | DocState::Kvt1
-                        | DocState::Kvt2
-                )
-        })
-    {
-        return None;
+    // S3-F3 (adjudicated: production right) — the offline Z at production's Z gate. The frozen
+    // model's offline-Z arm has no quiescence check (no online receipt could be in flight on an
+    // offline register before `GoOffline`); the slice-3 model mirrors the gate's full predicate
+    // (`S3Model::offline_z_quiescence`): its pass 1 finalizes the leading KVT2 run, refused or
+    // not, and a refusal mints nothing — that step runs as a slice-3 op (`ext_step`).
+    if matches!(op, Op::OfflineZReport) && !st.dead_until_reboot {
+        if let Some((finalized, blocked)) = s3.offline_z_quiescence(model) {
+            for lnd in finalized {
+                model.docs.insert(lnd, DocState::Ack);
+            }
+            if blocked {
+                return ext_step(ctx, model, s3, step, st).await;
+            }
+        }
     }
     let boundaries_before = slice3::boundary_rows(ctx).await;
     let held_before = model.held_reservation;
@@ -5966,6 +5958,7 @@ async fn s3_step(
             &boundaries_after,
             &format!("{op:?}"),
         );
+        s3.note_boundaries(&boundaries_after);
     }
     if matches!(class, Some(oracle::OpClass::FaultOrRecovery)) {
         if let Some(hex) = s3.session_hex.clone() {
@@ -6072,6 +6065,18 @@ async fn ext_step(
                 );
             }
             oracle::classify(&expected)
+        }
+        // S3-F3 — an offline Z the model expects production's Z gate to refuse (`s3_step` routes
+        // it here only then): refused `Z_QUIESCENCE_PENDING`, nothing minted.
+        S3Op::Core(op @ Op::OfflineZReport) => {
+            let real = interp::run_op(ctx, op).await;
+            assert!(
+                matches!(&real, interp::RealOutcome::Refused(r) if r.contains("Z_QUIESCENCE_PENDING")),
+                "slice 3 {label}: the model expects the Z gate to refuse (an in-flight receipt of \
+                 the current shift: {:?}) but production answered {real:?}",
+                s3.z_quiescence_pending(model)
+            );
+            oracle::OpClass::ExpectedNoMutation
         }
         S3Op::Core(_) => unreachable!("a Core op runs through harness_step"),
     };
@@ -7814,16 +7819,82 @@ fn finding_s3_f2_going_offline_over_an_in_flight_delivery_then_a_sale() {
     });
 }
 
-/// FINDING S3-F3 (slice 3, pending adjudication; model gap or production) — an online sale whose
-/// confirmation is pending (`[Ack, NotFound]`: SENT), then the register goes offline, then an
-/// offline Z: production refuses it `Z_QUIESCENCE_PENDING` (the shift cannot be closed offline
-/// while that receipt is unconfirmed); the frozen model's offline-Z arm predicts the Z issued (it
-/// has no quiescence check — before `GoOffline` no online receipt could be in flight on an offline
-/// register). Shrunk in the multi-register lane (register 1 alone):
-/// `[OnlineSell([Ack, NotFound]), GoOffline, OfflineZReport]`.
+/// S3-F2 (c) — after the F2 chain (a send dropped in flight, `go_offline`, the session's BEGIN
+/// `ABORTED` by the S7-2 fence), can that offline session EVER mint its BEGIN again, and how does
+/// the operator get the register trading offline again? Walks the operator's path (a start, the
+/// operator's ruling on the held sale, the return online, a new outage) and, separately, puts the
+/// SAME session back in front of the BEGIN mint with the fence cleared (the node forced OFFLINE —
+/// no operator command does that) to exercise the write path's "terminal-failed BEGIN: the slot is
+/// free, mint a fresh one" arm against the per-session `request_id`.
+///
+/// Answer on main (2026-12-11): NO, and the register parks. The SAME session, fence cleared and
+/// forced OFFLINE, is still refused `OFFLINE_SESSION_BEGIN_PENDING` (the "slot is free, mint a
+/// fresh one" arm re-inserts the BEGIN's synthetic inbox row under the same per-session key, gets
+/// `Replay`, and refuses); after the operator's ruling the node is `GOING_ONLINE` with that session
+/// still active, the drain skips an empty cohort of a non-`DRAINING` session without finalizing,
+/// `go_offline` refuses (`GOING_ONLINE`), every sale is refused `NODE_GOING_ONLINE`.
 #[test]
-#[ignore = "finding S3-F3, pending adjudication: offline Z refused over an unconfirmed online receipt"]
-fn finding_s3_f3_offline_z_over_an_unconfirmed_online_receipt() {
+#[ignore = "finding S3-F2(c): a session whose BEGIN aborted can never mint it again, and the register parks GOING_ONLINE"]
+fn slice3_f2_the_aborted_begin_session_and_the_way_out() {
+    s3_rt().block_on(async {
+        let mut t = Vec::new();
+        let mut ctx = interp::FuzzCtx::new_online_open_shift().await;
+        slice3::seed_codes(&ctx, slice3::S3_CODES).await;
+        let crashed = interp::run_op(&mut ctx, &Op::Crash(Stage::Send)).await;
+        t.push(format!("crash in the wire call: {crashed:?}"));
+        let session = slice3::go_offline(&ctx).await.expect("go offline");
+        let sale = interp::run_op(&mut ctx, &Op::OfflineSell).await;
+        t.push(format!("offline sale over the in-flight delivery: {sale:?}"));
+        t.push(format!("ledger {:?}", s3_ledger_lines(&ctx).await));
+        let _ = interp::run_op(&mut ctx, &Op::Reboot).await;
+        t.push(format!("after a start: mode {:?}", ctx.read_node_mode().await));
+        let ruled = interp::run_op(
+            &mut ctx,
+            &Op::OperatorComplete(OperatorResolutionKind::NotAccepted),
+        )
+        .await;
+        t.push(format!(
+            "operator's ruling (NotAccepted): {ruled:?} -> mode {:?}, active session {:?} (was {session})",
+            ctx.read_node_mode().await,
+            slice3::active_session_hex(&ctx).await
+        ));
+        // The SAME session, the fence cleared, the node OFFLINE (forced: no command does it).
+        let mode_before = ctx.read_node_mode().await;
+        ctx.force_node_mode(NodeMode::Offline).await;
+        let same_session = interp::run_op(&mut ctx, &Op::OfflineSell).await;
+        t.push(format!(
+            "same session, forced OFFLINE: offline sale {same_session:?}; ledger {:?}",
+            s3_ledger_lines(&ctx).await
+        ));
+        ctx.force_node_mode(mode_before).await;
+        // The operator's way out: return online (probe + drain), then a new outage.
+        let back = interp::run_op(&mut ctx, &Op::GoOnline(DpsScript::ack_path())).await;
+        t.push(format!(
+            "return online: {back:?} -> mode {:?}, active session {:?}",
+            ctx.read_node_mode().await,
+            slice3::active_session_hex(&ctx).await
+        ));
+        let again = slice3::go_offline(&ctx).await;
+        let next = interp::run_op(&mut ctx, &Op::OfflineSell).await;
+        t.push(format!("go offline again: {again:?}; offline sale: {next:?}"));
+        t.push(format!("ledger {:?}", s3_ledger_lines(&ctx).await));
+        let transcript = t.join("\n");
+        eprintln!("{transcript}");
+        assert!(
+            !matches!(same_session, interp::RealOutcome::Refused(_)),
+            "the session whose BEGIN aborted can never mint its BEGIN again:\n{transcript}"
+        );
+    });
+}
+
+/// S3-F3 (adjudicated 2026-12-11: production right, the model had the gap) — an online sale
+/// whose confirmation is pending (`[Ack, NotFound]`: SENT), then the register goes offline, then an
+/// offline Z: production's Z gate refuses it `Z_QUIESCENCE_PENDING` — an offline Z waits while an
+/// online receipt's fate is unknown — and mints NOTHING (the gate runs before the BEGIN hoist).
+/// Shrunk by the fuzzer in the multi-register lane: `[OnlineSell([Ack, NotFound]), GoOffline,
+/// OfflineZReport]`; the model now mirrors the gate (`S3Model::offline_z_quiescence`).
+#[test]
+fn slice3_offline_z_waits_for_an_unconfirmed_online_receipt() {
     s3_rt().block_on(async {
         let mut ctx = interp::FuzzCtx::new_online_open_shift().await;
         slice3::seed_codes(&ctx, slice3::S3_CODES).await;
@@ -7833,12 +7904,18 @@ fn finding_s3_f3_offline_z_over_an_unconfirmed_online_receipt() {
         )
         .await;
         slice3::go_offline(&ctx).await.expect("go offline");
+        let before = s3_ledger_lines(&ctx).await;
         let z = interp::run_op(&mut ctx, &Op::OfflineZReport).await;
-        let ledger = s3_ledger_lines(&ctx).await;
+        let after = s3_ledger_lines(&ctx).await;
         assert!(
-            !matches!(z, interp::RealOutcome::Refused(_)),
-            "the offline Z was refused: {z:?}; ledger {ledger:#?}"
+            matches!(&z, interp::RealOutcome::Refused(r) if r.contains("Z_QUIESCENCE_PENDING")),
+            "the offline Z over an unconfirmed online receipt: {z:?}; ledger {after:#?}"
         );
+        assert_eq!(
+            after, before,
+            "the refused Z minted nothing (no BEGIN either)"
+        );
+        assert_eq!(ctx.read_shift_state().await, ShiftState::Opened);
     });
 }
 

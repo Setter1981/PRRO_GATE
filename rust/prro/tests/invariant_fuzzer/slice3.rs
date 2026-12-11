@@ -203,6 +203,10 @@ pub struct S3Model {
     /// The tax service of this lane enforces the offline-session rule (`-5`) — the slice-3 lanes
     /// ([`enable_tax_service_session_rule`]).
     pub session_rule: bool,
+    /// lnds of the register's BEGIN / END documents — the identity oracle reads every one a step
+    /// mints and checks it against the model's per-session derivation, then records it here, so
+    /// the model can tell a session boundary from a receipt (the frozen model keeps no doc type).
+    boundary_lnds: BTreeSet<i64>,
     known: BTreeSet<i64>,
     z_seq: u64,
 }
@@ -263,6 +267,86 @@ impl S3Model {
     /// the one document production stamps `chain_superseded_at` on.
     pub fn record_ruling(&mut self, lnd: i64) {
         self.superseded.insert(lnd);
+    }
+
+    /// Record the BEGIN / END rows (already checked by the identity oracle).
+    pub fn note_boundaries(&mut self, rows: &BoundaryRows) {
+        self.boundary_lnds
+            .extend(rows.iter().map(|(_, _, lnd)| *lnd));
+    }
+
+    /// Production's Z-quiescence set over the CURRENT shift
+    /// (`fiscal_documents::list_shift_pending_receipts_for_z_quiescence`), in lnd order, every
+    /// clause mirrored:
+    /// - the shift: `shift_id` = the node's current shift — the model's documents from the latest
+    ///   SHIFT_OPEN on (all of them while the fixture's seeded shift is current);
+    /// - the doc type: SELL / RETURN / SERVICE_IN / SERVICE_OUT / CASH_ADVANCE_EPZ — every
+    ///   document of the alphabet that is neither a shift-lifecycle document nor a session
+    ///   boundary;
+    /// - the state: PREPARED / SIGNED / ENCRYPTED / SENDING / SENT / KVT1 / KVT2 /
+    ///   ERROR_RETRYABLE, OR manual reconciliation of an ONLINE document that got a server number
+    ///   (issued-but-unconfirmed, A.3 / C10).
+    ///
+    /// No production constant carries the set (it is a SQL literal); this is the model's own fork
+    /// of it, like `MODEL_OFFLINE_ISSUED_STATES`.
+    pub fn z_quiescence_pending(&self, model: &RefModel) -> Vec<(i64, DocState)> {
+        let from = model
+            .shift_open_lnds
+            .iter()
+            .next_back()
+            .copied()
+            .unwrap_or(i64::MIN);
+        model
+            .docs
+            .range(from..)
+            .filter(|(lnd, _)| {
+                !model.shift_lifecycle_lnds.contains(lnd) && !self.boundary_lnds.contains(lnd)
+            })
+            .filter(|(lnd, st)| {
+                matches!(
+                    st,
+                    DocState::Prepared
+                        | DocState::Signed
+                        | DocState::Encrypted
+                        | DocState::Sending
+                        | DocState::Sent
+                        | DocState::Kvt1
+                        | DocState::Kvt2
+                        | DocState::ErrorRetryable
+                ) || (**st == DocState::RequiresManualReconciliation
+                    && !model.offline_origin_lnds.contains(lnd)
+                    && self.sfn_lnds.contains(lnd))
+            })
+            .map(|(lnd, st)| (*lnd, *st))
+            .collect()
+    }
+
+    /// An offline `Z_REPORT` at production's Z gate (`inline::run_z_dispatch` →
+    /// `z_builder::quiesce_shift_before_z`), which runs BEFORE the BEGIN hoist and every acquire
+    /// guard: `None` when the Z never reaches the gate (the interpreter's offline-Z arm needs the
+    /// node OFFLINE; the Z surface flag; a shift in manual reconciliation takes the senior
+    /// pre-step; a CLOSED shift has no current shift — `ShiftNotOpen` first). Otherwise
+    /// `Some((finalized, blocked))`: the leading contiguous KVT2 run the gate finalizes to ACK
+    /// first (pass 1), and whether anything is still pending after it (pass 2) — then the Z is
+    /// refused `Z_QUIESCENCE_PENDING`, minting nothing.
+    pub fn offline_z_quiescence(&self, model: &RefModel) -> Option<(Vec<i64>, bool)> {
+        if !prro::runtime::ingress::z_builder::FULL_Z_SURFACE_READY
+            || model.mode != NodeMode::Offline
+            || matches!(
+                model.shift_state,
+                ShiftState::RequiresManualReconciliation | ShiftState::Closed
+            )
+        {
+            return None;
+        }
+        let pending = self.z_quiescence_pending(model);
+        let finalized: Vec<i64> = pending
+            .iter()
+            .take_while(|(_, st)| *st == DocState::Kvt2)
+            .map(|(lnd, _)| *lnd)
+            .collect();
+        let blocked = pending.len() > finalized.len();
+        Some((finalized, blocked))
     }
 
     /// `GoOffline` — `admin::go_offline_inner`'s FULL predicate: the surface gate (the production
@@ -645,10 +729,13 @@ async fn observe_doc(ctx: &FuzzCtx, request_id: &[u8; 16]) -> ObservedDoc {
     }
 }
 
-/// The register's BEGIN / END rows as `(request_id, doc_type)`.
-pub async fn boundary_rows(ctx: &FuzzCtx) -> BTreeSet<(Vec<u8>, String)> {
-    let rows: Vec<(Vec<u8>, String)> = sqlx::query_as(
-        "SELECT request_id, doc_type FROM fiscal_documents \
+/// The register's BEGIN / END rows.
+pub type BoundaryRows = BTreeSet<(Vec<u8>, String, i64)>;
+
+/// The register's BEGIN / END rows as `(request_id, doc_type, lnd)`.
+pub async fn boundary_rows(ctx: &FuzzCtx) -> BoundaryRows {
+    let rows: Vec<(Vec<u8>, String, i64)> = sqlx::query_as(
+        "SELECT request_id, doc_type, lnd FROM fiscal_documents \
          WHERE fiscal_number = ? \
            AND doc_type IN ('OFFLINE_SESSION_BEGIN', 'OFFLINE_SESSION_END')",
     )
@@ -685,11 +772,11 @@ pub async fn boundary_issued(ctx: &FuzzCtx, session_hex: &str, end: bool) -> boo
 pub fn check_new_boundaries(
     fiscal_number: &str,
     session_hex: Option<&str>,
-    before: &BTreeSet<(Vec<u8>, String)>,
-    after: &BTreeSet<(Vec<u8>, String)>,
+    before: &BoundaryRows,
+    after: &BoundaryRows,
     label: &str,
 ) {
-    for (rid, doc_type) in after.difference(before) {
+    for (rid, doc_type, _lnd) in after.difference(before) {
         let hex = session_hex.unwrap_or_else(|| {
             panic!("slice 3 on {label}: a {doc_type} was minted with no offline session known")
         });
