@@ -194,14 +194,14 @@ async fn a_shift_from_the_console_goes_the_way_of_1c() {
     // ── the same form again (a double click / the browser resubmitting) ──
     let again = submit(&s, &cookie, &csrf, "prodazh", &key, OPENER, "2101", SALE).await;
     assert_eq!(again.status.as_u16(), 200, "{}", visible_text(&again.body));
-    assert!(
-        visible_text(&again.body).contains("вже було надіслано"),
-        "the page says the form was already sent"
-    );
     assert_eq!(
         sell_docs(&s).await.len(),
         1,
         "a resubmitted form issues nothing new"
+    );
+    assert!(
+        visible_text(&again.body).contains("вже було надіслано"),
+        "the page says the form was already sent"
     );
     assert_eq!(
         s.dps.sent(),
@@ -505,6 +505,66 @@ async fn a_cashier_changes_their_pin() {
     .await;
     assert_eq!(new.status.as_u16(), 200, "{}", visible_text(&new.body));
     assert_eq!(shift_state(s.db()).await, "OPENED");
+}
+
+/// An offline register: the same write path takes the console's sale offline
+/// (`OFFLINE_LOCAL_ACK`, nothing sent), and the page shows the sale's offline code.
+#[tokio::test]
+async fn an_offline_register_issues_from_the_console_with_its_offline_code() {
+    let s = stand().await;
+    let (cookie, csrf) = sign_in(&s.router).await;
+    let page = console_page(&s, &cookie, "").await;
+    let key = form_field(&page.body, &konsol("vidkryty-zminu"), "idem");
+    let r = submit(
+        &s,
+        &cookie,
+        &csrf,
+        "vidkryty-zminu",
+        &key,
+        OPENER,
+        "2101",
+        &[],
+    )
+    .await;
+    assert_eq!(r.status.as_u16(), 200, "{}", visible_text(&r.body));
+    prro::admin::go_offline(s.db(), FN, "console test: network down")
+        .await
+        .expect("GO_OFFLINE");
+    let codes: Vec<String> = (0..10).map(|j| format!("OFFCODE{j:03}")).collect();
+    prro::admin::seed_dps_offline_codes(s.db(), FN, &codes)
+        .await
+        .expect("codes");
+    let sent_online = s.dps.sent();
+
+    let page = console_page(&s, &cookie, "").await;
+    assert!(
+        visible_text(&page.body).contains("офлайн"),
+        "the mode is shown"
+    );
+    let key = form_field(&page.body, &konsol("prodazh"), "idem");
+    let r = submit(&s, &cookie, &csrf, "prodazh", &key, OPENER, "2101", SALE).await;
+    assert_eq!(r.status.as_u16(), 200, "{}", visible_text(&r.body));
+    let docs = sell_docs(&s).await;
+    assert_eq!(docs.len(), 1);
+    assert_eq!(docs[0].5, "OFFLINE_LOCAL_ACK");
+    assert_eq!(docs[0].2, Some(SALE_TOTAL));
+    assert_eq!(s.dps.sent(), sent_online, "nothing sent while offline");
+    let code: String = sqlx::query_scalar(
+        "SELECT oc.dps_code FROM offline_codes oc JOIN fiscal_documents fd \
+         ON oc.consumed_by_document_id = fd.document_id \
+         WHERE fd.fiscal_number = ? AND fd.doc_type = 'SELL'",
+    )
+    .bind(FN)
+    .fetch_one(s.db())
+    .await
+    .unwrap();
+    let shown = visible_text(&r.body);
+    assert!(shown.contains("Офлайн-код"), "{shown}");
+    assert!(
+        shown.contains(&code),
+        "the sale's own offline code {code}: {shown}"
+    );
+    prro::db::invariant_scan::assert_clean(s.db()).await;
 }
 
 /// An admin page without the service's write path (not run by the service) says so.
