@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 73caa0942ed1147d5a2bcf2cee018fb9d8f432c208487a270031f7c5bf460a3c # shrinks to ops = [(1, Core(CrashSend(Took))), (1, GoOffline), (1, Core(OnlineSell(DpsScript([Ack, Ack]))))]
+cc 13311b37bb1a0072244fe089a48f6b731f07955ad21f9fc735035bfd256d6538 # shrinks to ops = [(1, Core(OnlineSell(DpsScript([Ack, NotFound])))), (1, GoOffline), (1, Core(OfflineZReport))]

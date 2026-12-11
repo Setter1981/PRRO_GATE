@@ -2,7 +2,6 @@ use clap::{Parser, Subcommand};
 use prro::operator_actions::ActionRequest;
 use prro::{config::AppConfig, App};
 use std::path::PathBuf;
-use tokio::signal;
 
 #[derive(Parser, Debug)]
 #[command(name = "prro", version, about = "PRRO Gateway")]
@@ -720,25 +719,38 @@ async fn boot_from_path(config: &std::path::Path) -> Result<App, prro::BootError
     App::boot(cfg).await
 }
 
-/// Wait for a graceful-shutdown signal.
+/// Listen for a graceful-shutdown signal from NOW ON; the returned future resolves on it.
 ///
-/// On Unix, return on either SIGINT or SIGTERM (systemd / docker stop default).
+/// On Unix, SIGINT or SIGTERM (systemd / docker stop default). The handlers are installed by
+/// THIS CALL, not by the future's first poll: the supervisor first polls its stop future only
+/// once the whole start is done, every listener already serving, and a SIGTERM that arrived
+/// before a handler existed killed the process outright — no graceful stop (invariant #9;
+/// `tests/serve_stop_during_start.rs`). A signal that arrives before the first poll is kept
+/// and resolves the future at once.
 /// On Windows, only Ctrl-C is supported via tokio::signal — SIGTERM has no
-/// equivalent there, so the function reduces to ctrl_c().
-async fn await_shutdown_signal() -> anyhow::Result<&'static str> {
+/// equivalent there, so the future reduces to ctrl_c().
+fn shutdown_signal() -> impl std::future::Future<Output = ()> + Send {
     #[cfg(unix)]
-    {
+    let installed = {
         use tokio::signal::unix::{signal, SignalKind};
-        let mut term = signal(SignalKind::terminate())?;
-        tokio::select! {
-            _ = signal::ctrl_c() => Ok("SIGINT"),
-            _ = term.recv()      => Ok("SIGTERM"),
+        signal(SignalKind::interrupt())
+            .and_then(|interrupt| Ok((interrupt, signal(SignalKind::terminate())?)))
+    };
+    async move {
+        #[cfg(unix)]
+        let received: std::io::Result<&'static str> = match installed {
+            Ok((mut interrupt, mut terminate)) => tokio::select! {
+                _ = interrupt.recv() => Ok("SIGINT"),
+                _ = terminate.recv() => Ok("SIGTERM"),
+            },
+            Err(e) => Err(e),
+        };
+        #[cfg(not(unix))]
+        let received = tokio::signal::ctrl_c().await.map(|()| "Ctrl-C");
+        match received {
+            Ok(sig) => tracing::info!(signal = sig, "shutting down"),
+            Err(e) => tracing::error!(error = %e, "signal wait failed; shutting down"),
         }
-    }
-    #[cfg(not(unix))]
-    {
-        signal::ctrl_c().await?;
-        Ok("Ctrl-C")
     }
 }
 
@@ -965,15 +977,9 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
         }
         Cmd::Serve { config } => {
             let app = boot_from_path_or_exit(&config).await;
-            let shutdown = async {
-                match await_shutdown_signal().await {
-                    Ok(sig) => tracing::info!(signal = sig, "shutting down"),
-                    Err(e) => {
-                        tracing::error!(error = %e, "signal wait failed; shutting down")
-                    }
-                }
-            };
-            serve(app, shutdown).await
+            // Listening before anything binds: a stop that arrives while the service is still
+            // starting is a graceful stop, not the system's default for SIGTERM.
+            serve(app, shutdown_signal()).await
         }
         Cmd::Service { cmd } => match service_setup(cmd) {
             Ok(done) => {

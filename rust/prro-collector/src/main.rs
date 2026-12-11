@@ -1,0 +1,238 @@
+//! `prro-collector` — the developer's telemetry collector for PRRO gateways.
+
+use std::io::{BufRead, Write};
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+use std::sync::{Arc, Mutex};
+
+use clap::{Parser, Subcommand};
+use prro_collector::config::Config;
+use prro_collector::state::{self, DiskProbe, SystemClock};
+use prro_collector::{auth, export, logfile, router, spawn_loops, store, web};
+
+#[derive(Parser)]
+#[command(
+    name = "prro-collector",
+    version,
+    about = "Telemetry collector for PRRO gateways (observes only)"
+)]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Serve ingestion and the pages until SIGINT / SIGTERM.
+    Serve {
+        #[arg(long)]
+        config: PathBuf,
+    },
+    /// Issue an enrollment key (printed once; only its hash is kept).
+    IssueKey {
+        #[arg(long)]
+        config: PathBuf,
+        /// Whom it is for (customer / site).
+        #[arg(long)]
+        label: String,
+    },
+    /// Revoke an enrollment key by its id or by the key: every installation enrolled with it
+    /// is refused from then on.
+    RevokeKey {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long)]
+        key: String,
+    },
+    /// Set a problem's status: new, known, fixed (with --fixed-in), ignored.
+    SetStatus {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long)]
+        fingerprint: String,
+        #[arg(long)]
+        status: String,
+        #[arg(long)]
+        fixed_in: Option<String>,
+        #[arg(long)]
+        note: Option<String>,
+    },
+    /// Export the aggregates as JSON (to --out, or standard output).
+    Export {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long)]
+        install_id: Option<String>,
+        /// Include raw report bodies (large).
+        #[arg(long)]
+        with_raw: bool,
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Delete everything recorded about one installation.
+    DeleteInstallation {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long)]
+        install_id: String,
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Read a password from standard input and print the `ui.password_hash` line for it.
+    HashPassword {
+        #[arg(long, default_value_t = 310_000)]
+        iterations: u32,
+    },
+}
+
+fn init_logging(cfg: &Config) -> anyhow::Result<()> {
+    let level = tracing::Level::from_str(&cfg.log.level).unwrap_or(tracing::Level::INFO);
+    let builder = tracing_subscriber::fmt()
+        .with_max_level(level)
+        .with_ansi(false);
+    match &cfg.log.file {
+        Some(path) => {
+            let file =
+                logfile::RotatingFile::open(path, cfg.log.max_file_bytes, cfg.log.keep_files)?;
+            builder.with_writer(Mutex::new(file)).init();
+        }
+        None => builder.with_writer(std::io::stderr).init(),
+    }
+    Ok(())
+}
+
+async fn open(config: &Path) -> anyhow::Result<(Config, sqlx::SqlitePool)> {
+    let cfg = Config::load(config)?;
+    let pool = state::open_db(&cfg.database).await?;
+    Ok((cfg, pool))
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let term = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut s) => {
+                s.recv().await;
+            }
+            Err(_) => std::future::pending::<()>().await,
+        }
+    };
+    #[cfg(not(unix))]
+    let term = std::future::pending::<()>();
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = term => {}
+    }
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    let cli = Cli::parse();
+    match cli.cmd {
+        Cmd::Serve { config } => {
+            let cfg = Config::load(&config)?;
+            init_logging(&cfg)?;
+            let pool = state::open_db(&cfg.database).await?;
+            let st = state::build(
+                cfg.clone(),
+                pool,
+                cfg.database.clone(),
+                Arc::new(SystemClock),
+                DiskProbe::Real(state::db_dir(&cfg.database)),
+            );
+            let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+            spawn_loops(st.clone(), stop_rx);
+            let listener = tokio::net::TcpListener::bind(&cfg.listen).await?;
+            tracing::info!(listen = %cfg.listen, base = %cfg.base_path, telegram = cfg.telegram.enabled(), "collector serving");
+            axum::serve(
+                listener,
+                router(st.clone()).into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .with_graceful_shutdown(shutdown_signal())
+            .await?;
+            let _ = stop_tx.send(true);
+            st.pool.close().await;
+            tracing::info!("collector stopped");
+        }
+        Cmd::IssueKey { config, label } => {
+            let (_, pool) = open(&config).await?;
+            let (id, key) = auth::issue_key(&pool, &label, chrono::Utc::now()).await?;
+            println!("id {id}\n{key}\n(put it in the gateway's [telemetry] enrollment_key; it is not shown again)");
+        }
+        Cmd::RevokeKey { config, key } => {
+            let (_, pool) = open(&config).await?;
+            anyhow::ensure!(
+                auth::revoke_key(&pool, &key, chrono::Utc::now()).await?,
+                "no such live key"
+            );
+            println!("revoked");
+        }
+        Cmd::SetStatus {
+            config,
+            fingerprint,
+            status,
+            fixed_in,
+            note,
+        } => {
+            let (_, pool) = open(&config).await?;
+            anyhow::ensure!(
+                store::set_problem_status(
+                    &pool,
+                    &fingerprint,
+                    &status,
+                    fixed_in.as_deref(),
+                    note.as_deref()
+                )
+                .await?,
+                "no such problem, a bad status, or 'fixed' without --fixed-in"
+            );
+            println!("ok");
+        }
+        Cmd::Export {
+            config,
+            install_id,
+            with_raw,
+            out,
+        } => {
+            let (_, pool) = open(&config).await?;
+            let value = export::export(&pool, install_id.as_deref(), with_raw).await?;
+            let text = serde_json::to_string_pretty(&value)?;
+            match out {
+                Some(path) => std::fs::write(path, text)?,
+                None => std::io::stdout().write_all(text.as_bytes())?,
+            }
+        }
+        Cmd::DeleteInstallation {
+            config,
+            install_id,
+            yes,
+        } => {
+            anyhow::ensure!(
+                yes,
+                "add --yes: this deletes the installation's data for good"
+            );
+            let (_, pool) = open(&config).await?;
+            anyhow::ensure!(
+                store::delete_installation(&pool, &install_id).await?,
+                "no such installation"
+            );
+            println!("deleted");
+        }
+        Cmd::HashPassword { iterations } => {
+            eprintln!("password (one line on standard input):");
+            let mut line = String::new();
+            std::io::stdin().lock().read_line(&mut line)?;
+            let pw = line.trim_end_matches(['\r', '\n']);
+            anyhow::ensure!(pw.len() >= 10, "use at least 10 characters");
+            println!(
+                "password_hash = \"{}\"",
+                web::hash_password(pw, iterations.max(10_000))
+            );
+        }
+    }
+    Ok(())
+}

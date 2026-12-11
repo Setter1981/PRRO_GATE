@@ -1,0 +1,1289 @@
+//! The pages (server-rendered HTML, Ukrainian): one password, sessions in memory, a lock-out on
+//! repeated failures, a CSRF token on every POST, and every value escaped (plus a CSP that
+//! forbids scripts altogether, as a second wall).
+
+use std::net::SocketAddr;
+
+use axum::extract::{ConnectInfo, Path, Query, State};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Redirect, Response};
+use axum::routing::{get, post};
+use axum::{Form, Router};
+use chrono::Duration;
+use serde::Deserialize;
+use sha2::Sha256;
+use sqlx::sqlite::SqliteRow;
+use sqlx::Row;
+
+use crate::limits::{client_ip, ip_allowed};
+use crate::state::{AppState, Session, Shared};
+use crate::store::{set_problem_status, tz_of, STATUSES};
+use crate::util::{ct_eq, parse_ts, random_hex};
+
+pub const COOKIE: &str = "prro_collector_session";
+
+/// The pages under `base` (`""` or `/collector`).
+pub fn routes(base: &str) -> Router<Shared> {
+    let p = |path: &str| format!("{base}{path}");
+    let r = Router::new()
+        .route(&p("/"), get(overview))
+        .route(
+            &p("/install/:id"),
+            get(installation).post(installation_save),
+        )
+        .route(&p("/problems"), get(problems))
+        .route(&p("/problem/:fp"), get(problem).post(problem_save))
+        .route(&p("/crashes"), get(crashes))
+        .route(&p("/versions"), get(versions))
+        .route(&p("/search"), get(search))
+        .route(&p("/login"), get(login_page).post(login))
+        .route(&p("/logout"), post(logout));
+    if base.is_empty() {
+        r
+    } else {
+        r.route(base, get(overview))
+    }
+}
+
+// ---------------------------------------------------------------- password
+
+/// `pbkdf2-sha256$<iterations>$<salt hex>$<hash hex>`.
+pub fn hash_password(password: &str, iterations: u32) -> String {
+    let salt = random_hex(16);
+    let salt = hex::decode(salt).expect("hex");
+    let mut out = [0u8; 32];
+    pbkdf2::pbkdf2_hmac::<Sha256>(password.as_bytes(), &salt, iterations, &mut out);
+    format!(
+        "pbkdf2-sha256${iterations}${}${}",
+        hex::encode(salt),
+        hex::encode(out)
+    )
+}
+
+pub fn verify_password(stored: &str, password: &str) -> bool {
+    let parts: Vec<&str> = stored.trim().split('$').collect();
+    let [scheme, iterations, salt, expected] = parts.as_slice() else {
+        return false;
+    };
+    let (Ok(iterations), Ok(salt), Ok(expected)) = (
+        iterations.parse::<u32>(),
+        hex::decode(salt),
+        hex::decode(expected),
+    ) else {
+        return false;
+    };
+    if *scheme != "pbkdf2-sha256" || iterations == 0 || expected.is_empty() || expected.len() > 64 {
+        return false;
+    }
+    let mut out = vec![0u8; expected.len()];
+    pbkdf2::pbkdf2_hmac::<Sha256>(password.as_bytes(), &salt, iterations, &mut out);
+    ct_eq(&out, &expected)
+}
+
+// ---------------------------------------------------------------- html
+
+/// Escape for text and attribute values.
+pub fn esc(s: &str) -> String {
+    let mut o = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => o.push_str("&amp;"),
+            '<' => o.push_str("&lt;"),
+            '>' => o.push_str("&gt;"),
+            '"' => o.push_str("&quot;"),
+            '\'' => o.push_str("&#39;"),
+            _ => o.push(c),
+        }
+    }
+    o
+}
+
+fn opt(s: &Option<String>) -> String {
+    s.as_deref().map(esc).unwrap_or_else(|| "—".into())
+}
+
+/// A stored UTC time shown in the configured zone.
+fn when(st: &AppState, s: &Option<String>) -> String {
+    match s.as_deref().and_then(parse_ts) {
+        Some(t) => t
+            .with_timezone(&tz_of(&st.cfg.alerts.time_zone))
+            .format("%d.%m.%Y %H:%M")
+            .to_string(),
+        None => opt(s),
+    }
+}
+
+fn badge(health: &str) -> String {
+    let (class, text) = match health {
+        "green" => ("g", "добре"),
+        "yellow" => ("y", "увага"),
+        "red" => ("r", "погано"),
+        _ => ("n", "невідомо"),
+    };
+    format!("<span class=\"b {class}\">{text}</span>")
+}
+
+/// Cells are HTML already (escaped by the caller).
+fn table(head: &[&str], rows: &[Vec<String>]) -> String {
+    if rows.is_empty() {
+        return "<p class=\"m\">немає даних</p>".into();
+    }
+    let mut o = String::from("<table><tr>");
+    for h in head {
+        o.push_str(&format!("<th>{}</th>", esc(h)));
+    }
+    o.push_str("</tr>");
+    for r in rows {
+        o.push_str("<tr>");
+        for c in r {
+            o.push_str(&format!("<td>{c}</td>"));
+        }
+        o.push_str("</tr>");
+    }
+    o.push_str("</table>");
+    o
+}
+
+fn link(st: &AppState, path: &str, text: &str) -> String {
+    format!(
+        "<a href=\"{}{}\">{}</a>",
+        esc(&st.cfg.base_path),
+        esc(path),
+        esc(text)
+    )
+}
+
+/// Path segments carry ids and fingerprints only; percent-encode anything else.
+fn seg(s: &str) -> String {
+    s.bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.' {
+                (b as char).to_string()
+            } else {
+                format!("%{b:02X}")
+            }
+        })
+        .collect()
+}
+
+const STYLE: &str = "body{font:14px/1.4 system-ui,sans-serif;margin:0;color:#222;background:#fafafa}\
+header{background:#234;color:#fff;padding:8px 16px;display:flex;gap:16px;flex-wrap:wrap;align-items:center}\
+header a{color:#fff}main{padding:16px;max-width:1300px}table{border-collapse:collapse;margin:8px 0;background:#fff}\
+td,th{border:1px solid #ccc;padding:3px 6px;text-align:left;vertical-align:top}th{background:#eee}\
+.b{padding:1px 6px;border-radius:8px;font-size:12px}.g{background:#cfc}.y{background:#ffc}.r{background:#fcc}.n{background:#ddd}\
+.m{color:#777}pre{white-space:pre-wrap;word-break:break-all;background:#fff;border:1px solid #ccc;padding:6px;max-height:400px;overflow:auto}\
+form.i{display:inline}input,select,textarea{font:inherit}.err{color:#a00}";
+
+fn page(st: &AppState, title: &str, csrf: Option<&str>, body: &str) -> Response {
+    let b = esc(&st.cfg.base_path);
+    let nav = match csrf {
+        Some(token) => format!(
+            "<a href=\"{b}/\">Установки</a><a href=\"{b}/problems\">Проблеми</a>\
+             <a href=\"{b}/crashes\">Падіння</a><a href=\"{b}/versions\">Версії</a>\
+             <form class=\"i\" method=\"get\" action=\"{b}/search\"><input name=\"q\" placeholder=\"ФН або id установки\"></form>\
+             <form class=\"i\" method=\"post\" action=\"{b}/logout\"><input type=\"hidden\" name=\"csrf\" value=\"{}\">\
+             <button>Вийти</button></form>",
+            esc(token)
+        ),
+        None => String::new(),
+    };
+    let html = format!(
+        "<!doctype html><html lang=\"uk\"><head><meta charset=\"utf-8\">\
+         <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
+         <title>{} — колектор ПРРО</title><style>{STYLE}</style></head><body>\
+         <header><b>Колектор ПРРО</b>{nav}</header><main><h1>{}</h1>{body}</main></body></html>",
+        esc(title),
+        esc(title)
+    );
+    let mut resp = ([(header::CONTENT_TYPE, "text/html; charset=utf-8")], html).into_response();
+    let h = resp.headers_mut();
+    h.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(
+            "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
+        ),
+    );
+    h.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    h.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp
+}
+
+fn server_error(e: impl std::fmt::Display) -> Response {
+    tracing::error!(error = %e, "page failed");
+    (StatusCode::INTERNAL_SERVER_ERROR, "помилка").into_response()
+}
+
+// ---------------------------------------------------------------- sessions
+
+fn cookie_value(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(';'))
+        .filter_map(|kv| kv.trim().split_once('='))
+        .find(|(k, _)| *k == COOKIE)
+        .map(|(_, v)| v.to_string())
+}
+
+/// The session's CSRF token, or a redirect to the login page.
+fn session(st: &AppState, headers: &HeaderMap) -> Result<String, Box<Response>> {
+    let now = st.now();
+    let token = cookie_value(headers);
+    let mut sessions = st.sessions.lock().unwrap();
+    sessions.retain(|_, s| s.expires > now);
+    match token.and_then(|t| sessions.get(&t)) {
+        Some(s) => Ok(s.csrf.clone()),
+        None => Err(Box::new(
+            Redirect::to(&format!("{}/login", st.cfg.base_path)).into_response(),
+        )),
+    }
+}
+
+fn csrf_ok(expected: &str, got: &str) -> bool {
+    ct_eq(expected.as_bytes(), got.as_bytes())
+}
+
+fn forbidden() -> Response {
+    (StatusCode::FORBIDDEN, "CSRF").into_response()
+}
+
+fn login_form(st: &AppState, message: Option<&str>) -> String {
+    let msg = message
+        .map(|m| format!("<p class=\"err\">{}</p>", esc(m)))
+        .unwrap_or_default();
+    let disabled = if st.cfg.ui.password_hash.is_none() {
+        "<p class=\"err\">Вхід вимкнено: у конфігурації немає ui.password_hash.</p>"
+    } else {
+        ""
+    };
+    format!(
+        "{disabled}{msg}<form method=\"post\" action=\"{}/login\">\
+         <label>Пароль <input type=\"password\" name=\"password\" autofocus></label> \
+         <button>Увійти</button></form>",
+        esc(&st.cfg.base_path)
+    )
+}
+
+async fn login_page(State(st): State<Shared>) -> Response {
+    page(&st, "Вхід", None, &login_form(&st, None))
+}
+
+#[derive(Deserialize)]
+struct LoginForm {
+    #[serde(default)]
+    password: String,
+}
+
+fn locked(st: &AppState, key: Option<std::net::IpAddr>) -> bool {
+    let now = st.now();
+    st.logins
+        .lock()
+        .unwrap()
+        .get(&key)
+        .and_then(|f| f.locked_until)
+        .is_some_and(|until| until > now)
+}
+
+/// Count a failure for this address and for everyone (the global threshold is 4×).
+fn failed(st: &AppState, ip: Option<std::net::IpAddr>) {
+    let now = st.now();
+    let ui = &st.cfg.ui;
+    let window = Duration::minutes(ui.lockout_minutes);
+    let mut logins = st.logins.lock().unwrap();
+    for (key, limit) in [(ip, ui.lockout_failures), (None, ui.lockout_failures * 4)] {
+        let f = logins.entry(key).or_default();
+        if f.first_at.is_none_or(|t| now - t > window) {
+            f.count = 0;
+            f.first_at = Some(now);
+        }
+        f.count += 1;
+        if f.count >= limit.max(1) {
+            f.locked_until = Some(now + window);
+            f.count = 0;
+            f.first_at = None;
+            tracing::warn!(global = key.is_none(), "login locked out");
+        }
+        if ip.is_none() {
+            break; // unknown address: the global entry is the only one
+        }
+    }
+}
+
+async fn login(
+    State(st): State<Shared>,
+    peer: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+    Form(form): Form<LoginForm>,
+) -> Response {
+    let ip = client_ip(&st, peer.map(|c| c.0), &headers);
+    if !ip_allowed(&st, ip) || locked(&st, ip) || locked(&st, None) {
+        let mut r = page(
+            &st,
+            "Вхід",
+            None,
+            &login_form(&st, Some("Забагато спроб. Спробуйте пізніше.")),
+        );
+        *r.status_mut() = StatusCode::TOO_MANY_REQUESTS;
+        return r;
+    }
+    let ok = match st.cfg.ui.password_hash.clone() {
+        Some(hash) => {
+            let pw = form.password;
+            tokio::task::spawn_blocking(move || verify_password(&hash, &pw))
+                .await
+                .unwrap_or(false)
+        }
+        None => false,
+    };
+    if !ok {
+        failed(&st, ip);
+        let mut r = page(
+            &st,
+            "Вхід",
+            None,
+            &login_form(&st, Some("Невірний пароль.")),
+        );
+        *r.status_mut() = StatusCode::UNAUTHORIZED;
+        return r;
+    }
+    st.logins.lock().unwrap().remove(&ip);
+    let token = random_hex(32);
+    let now = st.now();
+    let hours = st.cfg.ui.session_hours.max(1);
+    st.sessions.lock().unwrap().insert(
+        token.clone(),
+        Session {
+            csrf: random_hex(16),
+            expires: now + Duration::hours(hours),
+        },
+    );
+    let path = if st.cfg.base_path.is_empty() {
+        "/"
+    } else {
+        st.cfg.base_path.as_str()
+    };
+    let cookie = format!(
+        "{COOKIE}={token}; Path={path}; HttpOnly; SameSite=Strict; Max-Age={}{}",
+        hours * 3600,
+        if st.cfg.ui.cookie_secure {
+            "; Secure"
+        } else {
+            ""
+        }
+    );
+    let mut r = Redirect::to(&format!("{}/", st.cfg.base_path)).into_response();
+    if let Ok(v) = HeaderValue::from_str(&cookie) {
+        r.headers_mut().insert(header::SET_COOKIE, v);
+    }
+    r
+}
+
+#[derive(Deserialize)]
+struct CsrfForm {
+    #[serde(default)]
+    csrf: String,
+}
+
+async fn logout(State(st): State<Shared>, headers: HeaderMap, Form(f): Form<CsrfForm>) -> Response {
+    let csrf = match session(&st, &headers) {
+        Ok(c) => c,
+        Err(r) => return *r,
+    };
+    if !csrf_ok(&csrf, &f.csrf) {
+        return forbidden();
+    }
+    if let Some(t) = cookie_value(&headers) {
+        st.sessions.lock().unwrap().remove(&t);
+    }
+    Redirect::to(&format!("{}/login", st.cfg.base_path)).into_response()
+}
+
+// ---------------------------------------------------------------- pages
+
+fn s(row: &SqliteRow, i: usize) -> Option<String> {
+    row.try_get::<Option<String>, _>(i).ok().flatten()
+}
+
+fn n(row: &SqliteRow, i: usize) -> i64 {
+    row.try_get::<Option<i64>, _>(i).ok().flatten().unwrap_or(0)
+}
+
+fn link_state(st: &AppState, received: &Option<String>, event: &Option<String>) -> String {
+    let now = st.now();
+    match (received.as_deref().and_then(parse_ts), event.as_deref()) {
+        (None, _) => "<span class=\"b n\">пульсів не було</span>".into(),
+        (Some(_), Some("stopping")) => "<span class=\"b n\">зупинено штатно</span>".into(),
+        (Some(t), _) if now - t < Duration::minutes(st.cfg.silence.silent_after_minutes) => {
+            "<span class=\"b g\">на зв'язку</span>".into()
+        }
+        _ => "<span class=\"b r\">мовчить</span>".into(),
+    }
+}
+
+async fn overview(State(st): State<Shared>, headers: HeaderMap) -> Response {
+    let csrf = match session(&st, &headers) {
+        Ok(c) => c,
+        Err(r) => return *r,
+    };
+    let since = crate::util::day(st.now() - Duration::days(30));
+    let rows = match sqlx::query(
+        "SELECT i.install_id, i.label, i.last_seen_at, i.current_version, i.health, \
+         i.health_reasons, p.received_at, p.event, \
+         (SELECT COUNT(DISTINCT o.fingerprint) FROM problem_occurrences o \
+          JOIN problems pr ON pr.fingerprint = o.fingerprint WHERE o.install_id = i.install_id \
+          AND o.day >= ? AND (pr.status IN ('new', 'known') OR pr.regressed_at IS NOT NULL)), \
+         (SELECT COUNT(*) FROM registers r WHERE r.install_id = i.install_id) \
+         FROM installations i LEFT JOIN pulse_last p ON p.install_id = i.install_id \
+         ORDER BY COALESCE(NULLIF(i.label, ''), i.install_id)",
+    )
+    .bind(&since)
+    .fetch_all(&st.pool)
+    .await
+    {
+        Ok(r) => r,
+        Err(e) => return server_error(e),
+    };
+    let rows: Vec<Vec<String>> = rows
+        .iter()
+        .map(|r| {
+            let id = s(r, 0).unwrap_or_default();
+            vec![
+                link(
+                    &st,
+                    &format!("/install/{}", seg(&id)),
+                    s(r, 1).as_deref().unwrap_or(&id),
+                ),
+                esc(&id),
+                when(&st, &s(r, 2)),
+                link_state(&st, &s(r, 6), &s(r, 7)),
+                opt(&s(r, 3)),
+                format!("{} {}", badge(&s(r, 4).unwrap_or_default()), opt(&s(r, 5))),
+                n(r, 9).to_string(),
+                n(r, 8).to_string(),
+            ]
+        })
+        .collect();
+    let body = table(
+        &[
+            "Установка",
+            "Id",
+            "Остання активність",
+            "Зв'язок",
+            "Версія",
+            "Стан",
+            "Кас",
+            "Відкритих проблем",
+        ],
+        &rows,
+    );
+    page(&st, "Установки", Some(&csrf), &body)
+}
+
+fn json_table(text: &Option<String>) -> String {
+    let Some(v) = text
+        .as_deref()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(t).ok())
+    else {
+        return "<p class=\"m\">немає даних</p>".into();
+    };
+    match v {
+        serde_json::Value::Object(map) => {
+            let rows: Vec<Vec<String>> = map
+                .iter()
+                .map(|(k, v)| {
+                    let val = match v {
+                        serde_json::Value::String(s) => s.clone(),
+                        serde_json::Value::Null => "—".into(),
+                        other => other.to_string(),
+                    };
+                    vec![esc(k), esc(&val)]
+                })
+                .collect();
+            table(&["Поле", "Значення"], &rows)
+        }
+        other => format!("<pre>{}</pre>", esc(&other.to_string())),
+    }
+}
+
+async fn installation(
+    State(st): State<Shared>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    let csrf = match session(&st, &headers) {
+        Ok(c) => c,
+        Err(r) => return *r,
+    };
+    match installation_body(&st, &id, &csrf).await {
+        Ok(Some((title, body))) => page(&st, &title, Some(&csrf), &body),
+        Ok(None) => (StatusCode::NOT_FOUND, "немає такої установки").into_response(),
+        Err(e) => server_error(e),
+    }
+}
+
+async fn installation_body(
+    st: &AppState,
+    id: &str,
+    csrf: &str,
+) -> sqlx::Result<Option<(String, String)>> {
+    let Some(i) = sqlx::query(
+        "SELECT label, first_seen_at, last_seen_at, current_version, consent_level, health, \
+         health_reasons, clock_skew_ms, reports_missing, time_zone, quiet_from, quiet_to, \
+         host_json, process_json, last_report_at FROM installations WHERE install_id = ?",
+    )
+    .bind(id)
+    .fetch_optional(&st.pool)
+    .await?
+    else {
+        return Ok(None);
+    };
+    let label = s(&i, 0);
+    let title = format!(
+        "Установка {}",
+        label.clone().unwrap_or_else(|| id.to_string())
+    );
+    let mut b = String::new();
+    b.push_str(&table(
+        &[
+            "Id",
+            "Вперше",
+            "Остання активність",
+            "Останній звіт",
+            "Версія",
+            "Згода",
+            "Стан",
+            "Годинник, с",
+            "Втрачено звітів",
+        ],
+        &[vec![
+            esc(id),
+            when(st, &s(&i, 1)),
+            when(st, &s(&i, 2)),
+            when(st, &s(&i, 14)),
+            opt(&s(&i, 3)),
+            n(&i, 4).to_string(),
+            format!(
+                "{} {}",
+                badge(&s(&i, 5).unwrap_or_default()),
+                opt(&s(&i, 6))
+            ),
+            i.try_get::<Option<i64>, _>(7)
+                .ok()
+                .flatten()
+                .map(|v| (v / 1000).to_string())
+                .unwrap_or_else(|| "—".into()),
+            n(&i, 8).to_string(),
+        ]],
+    ));
+    b.push_str(&format!(
+        "<h2>Налаштування</h2><form method=\"post\" action=\"{}/install/{}\">\
+         <input type=\"hidden\" name=\"csrf\" value=\"{}\">\
+         <label>Назва <input name=\"label\" value=\"{}\"></label> \
+         <label>Часовий пояс <input name=\"time_zone\" value=\"{}\"></label> \
+         <label>Тиха пора з <input name=\"quiet_from\" size=\"5\" value=\"{}\"></label> \
+         <label>до <input name=\"quiet_to\" size=\"5\" value=\"{}\"></label> \
+         <button>Зберегти</button></form>",
+        esc(&st.cfg.base_path),
+        seg(id),
+        esc(csrf),
+        esc(label.as_deref().unwrap_or("")),
+        opt(&s(&i, 9)),
+        opt(&s(&i, 10)),
+        opt(&s(&i, 11)),
+    ));
+
+    let regs = sqlx::query(
+        "SELECT ordinal, fiscal_number, mode, node_mode, shift_state, free_offline_codes, \
+         offline_seconds_this_month, held_documents, oldest_non_terminal_age_s, \
+         key_expires_in_days, health, health_reasons, stopped_since, updated_at \
+         FROM registers WHERE install_id = ? ORDER BY ordinal",
+    )
+    .bind(id)
+    .fetch_all(&st.pool)
+    .await?;
+    let rows: Vec<Vec<String>> = regs
+        .iter()
+        .map(|r| {
+            vec![
+                n(r, 0).to_string(),
+                opt(&s(r, 1)),
+                opt(&s(r, 2)),
+                opt(&s(r, 3)),
+                opt(&s(r, 4)),
+                n(r, 5).to_string(),
+                format!("{:.1}", n(r, 6) as f64 / 3600.0),
+                n(r, 7).to_string(),
+                r.try_get::<Option<i64>, _>(8)
+                    .ok()
+                    .flatten()
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "—".into()),
+                r.try_get::<Option<i64>, _>(9)
+                    .ok()
+                    .flatten()
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "—".into()),
+                format!(
+                    "{} {}",
+                    badge(&s(r, 10).unwrap_or_default()),
+                    opt(&s(r, 11))
+                ),
+                when(st, &s(r, 12)),
+                when(st, &s(r, 13)),
+            ]
+        })
+        .collect();
+    b.push_str("<h2>Каси</h2>");
+    b.push_str(&table(
+        &[
+            "№",
+            "ФН",
+            "Режим",
+            "Вузол",
+            "Зміна",
+            "Офлайн-коди",
+            "Офлайн, год/міс",
+            "Утримано",
+            "Без фіналу, с",
+            "Ключ, дн",
+            "Стан",
+            "Зупинена з",
+            "Оновлено",
+        ],
+        &rows,
+    ));
+
+    let probs = sqlx::query(
+        "SELECT o.fingerprint, p.class, p.source, p.kind, p.code, p.status, SUM(o.count), MAX(o.day) \
+         FROM problem_occurrences o JOIN problems p ON p.fingerprint = o.fingerprint \
+         WHERE o.install_id = ? GROUP BY o.fingerprint ORDER BY MAX(o.day) DESC LIMIT 50",
+    )
+    .bind(id)
+    .fetch_all(&st.pool)
+    .await?;
+    let rows: Vec<Vec<String>> = probs
+        .iter()
+        .map(|r| {
+            let fp = s(r, 0).unwrap_or_default();
+            vec![
+                link(st, &format!("/problem/{}", seg(&fp)), &fp),
+                opt(&s(r, 1)),
+                format!("{}/{}/{}", opt(&s(r, 2)), opt(&s(r, 3)), opt(&s(r, 4))),
+                opt(&s(r, 5)),
+                n(r, 6).to_string(),
+                opt(&s(r, 7)),
+            ]
+        })
+        .collect();
+    b.push_str("<h2>Проблеми</h2>");
+    b.push_str(&table(
+        &[
+            "Відбиток",
+            "Клас",
+            "Джерело/вид/код",
+            "Статус",
+            "Разів",
+            "Останній день",
+        ],
+        &rows,
+    ));
+
+    let timeline = sqlx::query(
+        "SELECT at, what, detail FROM ( \
+           SELECT received_at AS at, 'пульс' AS what, event || ' ' || version AS detail FROM pulse_events WHERE install_id = ? \
+           UNION ALL SELECT received_at, 'падіння', location || ' ' || version FROM crash_events WHERE install_id = ? \
+           UNION ALL SELECT received_at, 'повідомлення', COALESCE(text, '(текст — лише на рівні 2)') FROM user_reports WHERE install_id = ? \
+           UNION ALL SELECT created_at, 'сповіщення', text FROM alerts_log WHERE instr(dedup_key, ?) > 0 \
+         ) ORDER BY at DESC LIMIT 100",
+    )
+    .bind(id)
+    .bind(id)
+    .bind(id)
+    .bind(id)
+    .fetch_all(&st.pool)
+    .await?;
+    let rows: Vec<Vec<String>> = timeline
+        .iter()
+        .map(|r| vec![when(st, &s(r, 0)), opt(&s(r, 1)), opt(&s(r, 2))])
+        .collect();
+    b.push_str("<h2>Хронологія</h2>");
+    b.push_str(&table(&["Коли", "Що", "Деталі"], &rows));
+
+    let comps = sqlx::query(
+        "SELECT component, version, state, updated_at, rss_bytes, counters_json, last_errors_json \
+         FROM companions WHERE install_id = ? ORDER BY component",
+    )
+    .bind(id)
+    .fetch_all(&st.pool)
+    .await?;
+    let rows: Vec<Vec<String>> = comps
+        .iter()
+        .map(|r| {
+            vec![
+                opt(&s(r, 0)),
+                opt(&s(r, 1)),
+                opt(&s(r, 2)),
+                when(st, &s(r, 3)),
+                (n(r, 4) >> 20).to_string(),
+                format!("<pre>{}</pre>", opt(&s(r, 5))),
+                format!("<pre>{}</pre>", opt(&s(r, 6))),
+            ]
+        })
+        .collect();
+    b.push_str("<h2>Супутні сервіси</h2>");
+    b.push_str(&table(
+        &[
+            "Сервіс",
+            "Версія",
+            "Стан",
+            "Оновлено",
+            "Пам'ять, МіБ",
+            "Лічильники",
+            "Помилки",
+        ],
+        &rows,
+    ));
+
+    let logs = sqlx::query(
+        "SELECT level, location, target, count, last_at, last_message FROM log_errors \
+         WHERE install_id = ? ORDER BY last_at DESC LIMIT 50",
+    )
+    .bind(id)
+    .fetch_all(&st.pool)
+    .await?;
+    let rows: Vec<Vec<String>> = logs
+        .iter()
+        .map(|r| {
+            vec![
+                opt(&s(r, 0)),
+                opt(&s(r, 1)),
+                opt(&s(r, 2)),
+                n(r, 3).to_string(),
+                opt(&s(r, 4)),
+                opt(&s(r, 5)),
+            ]
+        })
+        .collect();
+    b.push_str("<h2>Помилки журналу</h2>");
+    b.push_str(&table(
+        &[
+            "Рівень",
+            "Місце",
+            "Ціль",
+            "Разів",
+            "Востаннє",
+            "Повідомлення",
+        ],
+        &rows,
+    ));
+
+    b.push_str("<h2>ПК</h2>");
+    b.push_str(&json_table(&s(&i, 12)));
+    b.push_str("<h2>Процес</h2>");
+    b.push_str(&json_table(&s(&i, 13)));
+
+    let vers = sqlx::query(
+        "SELECT version, first_seen_at, last_seen_at FROM installation_versions WHERE install_id = ? \
+         ORDER BY first_seen_at DESC",
+    )
+    .bind(id)
+    .fetch_all(&st.pool)
+    .await?;
+    let rows: Vec<Vec<String>> = vers
+        .iter()
+        .map(|r| vec![opt(&s(r, 0)), when(st, &s(r, 1)), when(st, &s(r, 2))])
+        .collect();
+    b.push_str("<h2>Версії</h2>");
+    b.push_str(&table(&["Версія", "Вперше", "Востаннє"], &rows));
+    Ok(Some((title, b)))
+}
+
+#[derive(Deserialize)]
+struct InstallForm {
+    #[serde(default)]
+    csrf: String,
+    #[serde(default)]
+    label: String,
+    #[serde(default)]
+    time_zone: String,
+    #[serde(default)]
+    quiet_from: String,
+    #[serde(default)]
+    quiet_to: String,
+}
+
+async fn installation_save(
+    State(st): State<Shared>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Form(f): Form<InstallForm>,
+) -> Response {
+    let csrf = match session(&st, &headers) {
+        Ok(c) => c,
+        Err(r) => return *r,
+    };
+    if !csrf_ok(&csrf, &f.csrf) {
+        return forbidden();
+    }
+    let tz_ok = f.time_zone.trim().parse::<chrono_tz::Tz>().is_ok();
+    let hm_ok = crate::silence::parse_hm(&f.quiet_from).is_some()
+        && crate::silence::parse_hm(&f.quiet_to).is_some();
+    if !tz_ok || !hm_ok {
+        return (StatusCode::BAD_REQUEST, "часовий пояс або години (ГГ:ХХ)").into_response();
+    }
+    let label = crate::util::truncate(f.label.trim(), 200).to_string();
+    let _w = st.write_lock.lock().await;
+    let r = sqlx::query(
+        "UPDATE installations SET label = ?, time_zone = ?, quiet_from = ?, quiet_to = ? WHERE install_id = ?",
+    )
+    .bind((!label.is_empty()).then_some(label))
+    .bind(f.time_zone.trim())
+    .bind(f.quiet_from.trim())
+    .bind(f.quiet_to.trim())
+    .bind(&id)
+    .execute(&st.pool)
+    .await;
+    match r {
+        Ok(_) => {
+            Redirect::to(&format!("{}/install/{}", st.cfg.base_path, seg(&id))).into_response()
+        }
+        Err(e) => server_error(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct StatusFilter {
+    status: Option<String>,
+}
+
+async fn problems(
+    State(st): State<Shared>,
+    headers: HeaderMap,
+    Query(q): Query<StatusFilter>,
+) -> Response {
+    let csrf = match session(&st, &headers) {
+        Ok(c) => c,
+        Err(r) => return *r,
+    };
+    let status = q.status.filter(|s| STATUSES.contains(&s.as_str()));
+    let since = crate::util::day(st.now() - Duration::days(7));
+    let rows = sqlx::query(
+        "SELECT p.fingerprint, p.class, p.source, p.kind, p.code, p.status, p.fixed_in_version, \
+         p.regressed_version, p.first_seen_at, p.last_seen_at, p.first_seen_version, p.total_count, \
+         (SELECT COUNT(DISTINCT o.install_id) FROM problem_occurrences o WHERE o.fingerprint = p.fingerprint), \
+         (SELECT GROUP_CONCAT(DISTINCT o.version) FROM problem_occurrences o WHERE o.fingerprint = p.fingerprint), \
+         (SELECT COALESCE(SUM(o.count), 0) FROM problem_occurrences o WHERE o.fingerprint = p.fingerprint AND o.day >= ?), \
+         (SELECT COALESCE(SUM(d.count), 0) FROM daily_docs d WHERE d.day >= ? AND d.install_id IN \
+            (SELECT o.install_id FROM problem_occurrences o WHERE o.fingerprint = p.fingerprint)) \
+         FROM problems p WHERE (? IS NULL OR p.status = ?) ORDER BY p.last_seen_at DESC LIMIT 500",
+    )
+    .bind(&since)
+    .bind(&since)
+    .bind(&status)
+    .bind(&status)
+    .fetch_all(&st.pool)
+    .await;
+    let rows = match rows {
+        Ok(r) => r,
+        Err(e) => return server_error(e),
+    };
+    let rows: Vec<Vec<String>> = rows
+        .iter()
+        .map(|r| {
+            let fp = s(r, 0).unwrap_or_default();
+            let (n7, docs) = (n(r, 14), n(r, 15));
+            let rate = if docs > 0 {
+                format!("{:.2}", n7 as f64 * 1000.0 / docs as f64)
+            } else {
+                "—".into()
+            };
+            let mut status = opt(&s(r, 5));
+            if let Some(v) = s(r, 6) {
+                status.push_str(&format!(" у {}", esc(&v)));
+            }
+            if let Some(v) = s(r, 7) {
+                status.push_str(&format!(" <span class=\"b r\">регресія {}</span>", esc(&v)));
+            }
+            vec![
+                link(&st, &format!("/problem/{}", seg(&fp)), &fp),
+                opt(&s(r, 1)),
+                format!("{}/{}/{}", opt(&s(r, 2)), opt(&s(r, 3)), opt(&s(r, 4))),
+                status,
+                n(r, 12).to_string(),
+                opt(&s(r, 13)),
+                rate,
+                n(r, 11).to_string(),
+                format!("{} ({})", when(&st, &s(r, 8)), opt(&s(r, 10))),
+                when(&st, &s(r, 9)),
+            ]
+        })
+        .collect();
+    let b = esc(&st.cfg.base_path);
+    let mut body = format!("<p>Фільтр: <a href=\"{b}/problems\">усі</a>");
+    for s in STATUSES {
+        body.push_str(&format!(" · <a href=\"{b}/problems?status={s}\">{s}</a>"));
+    }
+    body.push_str("</p>");
+    body.push_str(&table(
+        &[
+            "Відбиток",
+            "Клас",
+            "Джерело/вид/код",
+            "Статус",
+            "Установок",
+            "Версії",
+            "На 1000 док. (7 дн)",
+            "Разів усього",
+            "Вперше (версія)",
+            "Востаннє",
+        ],
+        &rows,
+    ));
+    page(&st, "Проблеми", Some(&csrf), &body)
+}
+
+async fn problem(State(st): State<Shared>, headers: HeaderMap, Path(fp): Path<String>) -> Response {
+    let csrf = match session(&st, &headers) {
+        Ok(c) => c,
+        Err(r) => return *r,
+    };
+    match problem_body(&st, &fp, &csrf).await {
+        Ok(Some(body)) => page(&st, &format!("Проблема {fp}"), Some(&csrf), &body),
+        Ok(None) => (StatusCode::NOT_FOUND, "немає такої проблеми").into_response(),
+        Err(e) => server_error(e),
+    }
+}
+
+async fn problem_body(st: &AppState, fp: &str, csrf: &str) -> sqlx::Result<Option<String>> {
+    let Some(p) = sqlx::query(
+        "SELECT class, source, kind, code, status, fixed_in_version, note, first_seen_at, \
+         last_seen_at, first_seen_version, last_seen_version, total_count, regressed_at, \
+         regressed_version FROM problems WHERE fingerprint = ?",
+    )
+    .bind(fp)
+    .fetch_optional(&st.pool)
+    .await?
+    else {
+        return Ok(None);
+    };
+    let mut b = table(
+        &[
+            "Клас",
+            "Джерело",
+            "Вид",
+            "Код",
+            "Статус",
+            "Виправлено у",
+            "Вперше",
+            "Востаннє",
+            "Разів",
+            "Регресія",
+        ],
+        &[vec![
+            opt(&s(&p, 0)),
+            opt(&s(&p, 1)),
+            opt(&s(&p, 2)),
+            opt(&s(&p, 3)),
+            opt(&s(&p, 4)),
+            opt(&s(&p, 5)),
+            format!("{} ({})", when(st, &s(&p, 7)), opt(&s(&p, 9))),
+            format!("{} ({})", when(st, &s(&p, 8)), opt(&s(&p, 10))),
+            n(&p, 11).to_string(),
+            match s(&p, 13) {
+                Some(v) => format!("{} у {}", when(st, &s(&p, 12)), esc(&v)),
+                None => "—".into(),
+            },
+        ]],
+    );
+    let current = s(&p, 4).unwrap_or_default();
+    let mut options = String::new();
+    for s in STATUSES {
+        let sel = if s == current { " selected" } else { "" };
+        options.push_str(&format!("<option value=\"{s}\"{sel}>{s}</option>"));
+    }
+    b.push_str(&format!(
+        "<h2>Статус</h2><form method=\"post\" action=\"{}/problem/{}\">\
+         <input type=\"hidden\" name=\"csrf\" value=\"{}\">\
+         <select name=\"status\">{options}</select> \
+         <label>виправлено у версії <input name=\"fixed_in\" value=\"{}\"></label><br>\
+         <label>Нотатка<br><textarea name=\"note\" rows=\"3\" cols=\"80\">{}</textarea></label><br>\
+         <button>Зберегти</button></form>",
+        esc(&st.cfg.base_path),
+        seg(fp),
+        esc(csrf),
+        esc(s(&p, 5).as_deref().unwrap_or("")),
+        esc(s(&p, 6).as_deref().unwrap_or("")),
+    ));
+    let occ = sqlx::query(
+        "SELECT o.install_id, i.label, o.register_ordinal, o.version, o.day, o.count \
+         FROM problem_occurrences o LEFT JOIN installations i ON i.install_id = o.install_id \
+         WHERE o.fingerprint = ? ORDER BY o.day DESC, o.count DESC LIMIT 300",
+    )
+    .bind(fp)
+    .fetch_all(&st.pool)
+    .await?;
+    let rows: Vec<Vec<String>> = occ
+        .iter()
+        .map(|r| {
+            let id = s(r, 0).unwrap_or_default();
+            let ord = n(r, 2);
+            vec![
+                link(
+                    st,
+                    &format!("/install/{}", seg(&id)),
+                    s(r, 1).as_deref().unwrap_or(&id),
+                ),
+                if ord < 0 {
+                    "—".into()
+                } else {
+                    ord.to_string()
+                },
+                opt(&s(r, 3)),
+                opt(&s(r, 4)),
+                n(r, 5).to_string(),
+            ]
+        })
+        .collect();
+    b.push_str("<h2>Випадки</h2>");
+    b.push_str(&table(
+        &["Установка", "Каса", "Версія", "День", "Разів"],
+        &rows,
+    ));
+    let cases = sqlx::query(
+        "SELECT received_at, install_id, register_ordinal, fiscal_number, local_number, body \
+         FROM cases WHERE problem_fingerprint = ? ORDER BY received_at DESC LIMIT 20",
+    )
+    .bind(fp)
+    .fetch_all(&st.pool)
+    .await?;
+    b.push_str("<h2>Документи (рівень 2)</h2>");
+    if cases.is_empty() {
+        b.push_str("<p class=\"m\">немає</p>");
+    }
+    for c in &cases {
+        let body = s(c, 5).unwrap_or_default();
+        let pretty = serde_json::from_str::<serde_json::Value>(&body)
+            .ok()
+            .and_then(|v| serde_json::to_string_pretty(&v).ok())
+            .unwrap_or(body);
+        b.push_str(&format!(
+            "<h3>{} · установка {} · каса {} · ФН {} · ЛНД {}</h3><pre>{}</pre>",
+            when(st, &s(c, 0)),
+            opt(&s(c, 1)),
+            n(c, 2),
+            opt(&s(c, 3)),
+            n(c, 4),
+            esc(crate::util::truncate(&pretty, 64 * 1024)),
+        ));
+    }
+    Ok(Some(b))
+}
+
+#[derive(Deserialize)]
+struct StatusForm {
+    #[serde(default)]
+    csrf: String,
+    #[serde(default)]
+    status: String,
+    #[serde(default)]
+    fixed_in: String,
+    #[serde(default)]
+    note: String,
+}
+
+async fn problem_save(
+    State(st): State<Shared>,
+    headers: HeaderMap,
+    Path(fp): Path<String>,
+    Form(f): Form<StatusForm>,
+) -> Response {
+    let csrf = match session(&st, &headers) {
+        Ok(c) => c,
+        Err(r) => return *r,
+    };
+    if !csrf_ok(&csrf, &f.csrf) {
+        return forbidden();
+    }
+    let _w = st.write_lock.lock().await;
+    match set_problem_status(&st.pool, &fp, &f.status, Some(&f.fixed_in), Some(&f.note)).await {
+        Ok(true) => {
+            Redirect::to(&format!("{}/problem/{}", st.cfg.base_path, seg(&fp))).into_response()
+        }
+        Ok(false) => (
+            StatusCode::BAD_REQUEST,
+            "немає такої проблеми або статус «fixed» без версії",
+        )
+            .into_response(),
+        Err(e) => server_error(e),
+    }
+}
+
+async fn crashes(State(st): State<Shared>, headers: HeaderMap) -> Response {
+    let csrf = match session(&st, &headers) {
+        Ok(c) => c,
+        Err(r) => return *r,
+    };
+    let rows = sqlx::query(
+        "SELECT g.location, g.version, g.first_at, g.last_at, g.count, g.fatal_count, g.last_git_sha, \
+         g.last_message, g.backtrace_json, \
+         (SELECT COUNT(DISTINCT e.install_id) FROM crash_events e WHERE e.location = g.location AND e.version = g.version) \
+         FROM crash_groups g ORDER BY g.last_at DESC LIMIT 200",
+    )
+    .fetch_all(&st.pool)
+    .await;
+    let rows = match rows {
+        Ok(r) => r,
+        Err(e) => return server_error(e),
+    };
+    let rows: Vec<Vec<String>> = rows
+        .iter()
+        .map(|r| {
+            let bt: Vec<String> = s(r, 8)
+                .and_then(|t| serde_json::from_str(&t).ok())
+                .unwrap_or_default();
+            vec![
+                opt(&s(r, 0)),
+                opt(&s(r, 1)),
+                opt(&s(r, 6)),
+                when(&st, &s(r, 2)),
+                when(&st, &s(r, 3)),
+                format!("{} (аварійних {})", n(r, 4), n(r, 5)),
+                n(r, 9).to_string(),
+                opt(&s(r, 7)),
+                format!("<pre>{}</pre>", esc(&bt.join("\n"))),
+            ]
+        })
+        .collect();
+    let body = table(
+        &[
+            "Місце",
+            "Версія",
+            "Коміт",
+            "Вперше",
+            "Востаннє",
+            "Разів",
+            "Установок",
+            "Повідомлення (рівень 2)",
+            "Стек",
+        ],
+        &rows,
+    );
+    page(&st, "Падіння", Some(&csrf), &body)
+}
+
+async fn versions(State(st): State<Shared>, headers: HeaderMap) -> Response {
+    let csrf = match session(&st, &headers) {
+        Ok(c) => c,
+        Err(r) => return *r,
+    };
+    let now_rows = sqlx::query(
+        "SELECT COALESCE(current_version, '—'), COUNT(*) FROM installations GROUP BY 1 ORDER BY 2 DESC",
+    )
+    .fetch_all(&st.pool)
+    .await;
+    let hist = sqlx::query(
+        "SELECT version, MIN(first_seen_at), MAX(last_seen_at), COUNT(DISTINCT install_id) \
+         FROM installation_versions GROUP BY version ORDER BY MIN(first_seen_at) DESC",
+    )
+    .fetch_all(&st.pool)
+    .await;
+    let (now_rows, hist) = match (now_rows, hist) {
+        (Ok(a), Ok(b)) => (a, b),
+        (Err(e), _) | (_, Err(e)) => return server_error(e),
+    };
+    let mut body = String::from("<h2>Зараз</h2>");
+    body.push_str(&table(
+        &["Версія", "Установок"],
+        &now_rows
+            .iter()
+            .map(|r| vec![opt(&s(r, 0)), n(r, 1).to_string()])
+            .collect::<Vec<_>>(),
+    ));
+    body.push_str("<h2>Історія</h2>");
+    body.push_str(&table(
+        &["Версія", "Вперше", "Востаннє", "Установок"],
+        &hist
+            .iter()
+            .map(|r| {
+                vec![
+                    opt(&s(r, 0)),
+                    when(&st, &s(r, 1)),
+                    when(&st, &s(r, 2)),
+                    n(r, 3).to_string(),
+                ]
+            })
+            .collect::<Vec<_>>(),
+    ));
+    page(&st, "Версії", Some(&csrf), &body)
+}
+
+#[derive(Deserialize)]
+struct SearchQ {
+    #[serde(default)]
+    q: String,
+}
+
+async fn search(
+    State(st): State<Shared>,
+    headers: HeaderMap,
+    Query(q): Query<SearchQ>,
+) -> Response {
+    let csrf = match session(&st, &headers) {
+        Ok(c) => c,
+        Err(r) => return *r,
+    };
+    let q = q.q.trim().to_string();
+    let rows = if q.is_empty() {
+        Vec::new()
+    } else {
+        match sqlx::query(
+            "SELECT DISTINCT i.install_id, i.label, r.ordinal, r.fiscal_number FROM installations i \
+             LEFT JOIN registers r ON r.install_id = i.install_id \
+             WHERE r.fiscal_number = ? OR i.install_id LIKE ? || '%' OR instr(lower(i.label), lower(?)) > 0 \
+             LIMIT 100",
+        )
+        .bind(&q)
+        .bind(&q)
+        .bind(&q)
+        .fetch_all(&st.pool)
+        .await
+        {
+            Ok(r) => r,
+            Err(e) => return server_error(e),
+        }
+    };
+    let rows: Vec<Vec<String>> = rows
+        .iter()
+        .map(|r| {
+            let id = s(r, 0).unwrap_or_default();
+            vec![
+                link(
+                    &st,
+                    &format!("/install/{}", seg(&id)),
+                    s(r, 1).as_deref().unwrap_or(&id),
+                ),
+                esc(&id),
+                r.try_get::<Option<i64>, _>(2)
+                    .ok()
+                    .flatten()
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "—".into()),
+                opt(&s(r, 3)),
+            ]
+        })
+        .collect();
+    let body = format!(
+        "<p>Запит: <b>{}</b></p>{}",
+        esc(&q),
+        table(&["Установка", "Id", "Каса", "ФН"], &rows)
+    );
+    page(&st, "Пошук", Some(&csrf), &body)
+}

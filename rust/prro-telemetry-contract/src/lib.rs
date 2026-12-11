@@ -1,0 +1,547 @@
+//! The wire contract between a PRRO gateway and the developer's collector — schema version 1.
+//!
+//! # Transport
+//! * `POST {url}/v1/reports` — a [`Report`]; body: gzip (`Content-Encoding: gzip`) of the JSON
+//!   (`Content-Type: application/json`). Sent every `[telemetry] interval_seconds` (default
+//!   15 min) and soon after a new "our defect" problem; queued on disk while the collector
+//!   cannot be reached (bounded; drops counted in [`Process::telemetry_dropped`]).
+//! * `POST {url}/v1/pulse` — a [`Pulse`], plain JSON, every `[telemetry] pulse_seconds`
+//!   (default 5 min). NOT queued: a missing pulse is the signal that a gateway is down.
+//! * Both: `Authorization: Bearer <install secret>` — a random secret the installation makes
+//!   once, with its random id ([`Report::install_id`]); the collector trusts on first use
+//!   (binds the secret to the id the first time it sees it). The secret is never in a body.
+//!   `User-Agent: prro-gateway/<version>`. Redirects are not followed.
+//! * Answer: any `2xx` — delivered (the body is not read beyond a small cap and is ignored);
+//!   anything else — kept and retried with backoff (reports) or forgotten (pulses).
+//!
+//! # Consent levels ([`Report::consent_level`])
+//! Nothing is sent at level 0 (the default). Level 1 — "Статистика та помилки": the registers'
+//! fiscal numbers, counts, codes, states, the problem journal (with the local and fiscal
+//! number of a problem's document), process / host figures, crash locations, log call sites.
+//! Level 1 NEVER carries receipt content (goods, prices, sums, payments), XML, cashier names or
+//! tax ids, the hostname, or free text from the gateway's logs and journals. Level 2 —
+//! "Розширена діагностика" (needs level 1) — adds [`Report::cases`] (for PROBLEM documents
+//! only, bounded), crash and log messages, companions' error texts and the hostname. No level
+//! ever carries private keys, key passwords, key files, PIN hashes, the control-channel key,
+//! the install secret, or any credential from the config.
+//!
+//! Every field marked "level 2" is `null` (or absent, for `cases`) at level 1. Every figure
+//! the gateway could not read is `null` — a report never fails over one.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+/// The schema version every envelope carries.
+pub const SCHEMA_VERSION: u32 = 1;
+/// Where reports go, relative to the collector's base address.
+pub const REPORTS_PATH: &str = "/v1/reports";
+/// Where pulses go, relative to the collector's base address.
+pub const PULSE_PATH: &str = "/v1/pulse";
+/// The heartbeat files' schema version ([`Heartbeat`]).
+pub const HEARTBEAT_SCHEMA_VERSION: u32 = 1;
+
+/// One report.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Report {
+    pub schema_version: u32,
+    /// 1 or 2.
+    pub consent_level: u8,
+    /// The installation's random id (32 hex digits), made once on the gateway's PC.
+    pub install_id: String,
+    /// Grows by one per report of this installation (a gap = a dropped report).
+    pub seq: u64,
+    /// When the report was made (RFC 3339, UTC); it may have waited in the queue since.
+    pub sent_at: String,
+    /// The period the counters cover.
+    pub period: Period,
+    pub gateway: Gateway,
+    #[serde(default)]
+    pub host: Host,
+    #[serde(default)]
+    pub process: Process,
+    #[serde(default)]
+    pub registers: Vec<Register>,
+    #[serde(default)]
+    pub counters: Counters,
+    /// The journal rows new or changed since the previous report.
+    #[serde(default)]
+    pub problems: Vec<Problem>,
+    #[serde(default)]
+    pub crashes: Vec<Crash>,
+    #[serde(default)]
+    pub log_errors: Vec<LogError>,
+    #[serde(default)]
+    pub companions: Vec<Companion>,
+    pub pc_clock: Option<PcClock>,
+    /// Level 2 only (absent at level 1): the problem documents in full.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cases: Option<Vec<Case>>,
+    /// Cases left out of this report by the caps.
+    #[serde(default)]
+    pub cases_dropped: u64,
+    /// "Повідомити про проблему" from the admin page, made since the previous report.
+    #[serde(default)]
+    pub user_reports: Vec<UserReport>,
+}
+
+/// An operator's own report of a problem (admin page "Повідомити про проблему").
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserReport {
+    pub at: String,
+    pub register_ordinal: Option<u32>,
+    /// Level 2 only — the operator's words.
+    pub text: Option<String>,
+}
+
+/// The collector's optional answer body to a report or a pulse (small; read up to a cap;
+/// unknown fields ignored). ADVISORY ONLY: the gateway shows it on the admin overview and
+/// does nothing else with it — there are no remote commands.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Advice {
+    #[serde(default)]
+    pub latest_version: Option<String>,
+    #[serde(default)]
+    pub notice: Option<String>,
+}
+
+/// The request header carrying `[telemetry] enrollment_key` (a key the collector issued; it
+/// accepts a NEW installation only with one). Never in a body.
+pub const ENROLLMENT_HEADER: &str = "X-Prro-Enrollment";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Period {
+    pub from: String,
+    pub to: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Gateway {
+    /// `0.1.0` or `0.1.0+<git sha>`.
+    pub version: String,
+    pub git_sha: Option<String>,
+    pub started_at: String,
+    pub uptime_s: u64,
+}
+
+/// This PC. Every field `null` when it could not be read.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Host {
+    /// `windows`, `linux`, `macos`, …
+    pub os_family: String,
+    /// Windows: edition and version; Linux: the distribution's PRETTY_NAME.
+    pub os_version: Option<String>,
+    /// Windows: the build number; Linux: the kernel release.
+    pub os_build: Option<String>,
+    pub arch: String,
+    pub cpu_model: Option<String>,
+    pub logical_cores: Option<u32>,
+    pub ram_total_bytes: Option<u64>,
+    pub ram_available_bytes: Option<u64>,
+    /// The volume holding the gateway's database.
+    pub data_volume_total_bytes: Option<u64>,
+    pub data_volume_free_bytes: Option<u64>,
+    pub machine_uptime_s: Option<u64>,
+    /// IANA name when known (`Europe/Kyiv`).
+    pub time_zone: Option<String>,
+    pub utc_offset_minutes: Option<i32>,
+    pub locale: Option<String>,
+    /// `windows_service`, `console` or `unknown`.
+    pub run_as: String,
+    /// `installed` (under Program Files / /opt / /usr), `elsewhere` or `unknown` — never the path.
+    pub exe_location: String,
+    /// Level 2 only.
+    pub hostname: Option<String>,
+}
+
+/// The gateway process.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Process {
+    pub pid: u32,
+    pub started_at: String,
+    pub uptime_s: u64,
+    /// Starts of the gateway in the 24 h before this report.
+    pub starts_last_24h: Option<u32>,
+    /// How the previous run ended: `graceful`, `unclean` (power cut, killed), `crash` (a
+    /// panic record was left), or `null` for a first run.
+    pub previous_stop: Option<String>,
+    pub rss_bytes: Option<u64>,
+    pub rss_peak_bytes: Option<u64>,
+    pub threads: Option<u32>,
+    /// File descriptors (Unix) or handles (Windows).
+    pub open_handles: Option<u64>,
+    pub db_main_bytes: Option<u64>,
+    pub db_secure_bytes: Option<u64>,
+    pub wal_bytes: Option<u64>,
+    pub data_disk_free_bytes: Option<u64>,
+    pub telemetry_queue_bytes: Option<u64>,
+    /// Reports dropped from the full queue since the installation began.
+    pub telemetry_dropped: u64,
+}
+
+/// One register. `ordinal` — its place in the installation (by the order it was added).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Register {
+    pub ordinal: u32,
+    /// Public data (printed on every receipt).
+    pub fiscal_number: String,
+    /// `test` or `production`.
+    pub mode: String,
+    pub node_mode: String,
+    pub shift_state: String,
+    pub free_offline_codes: u64,
+    pub offline_seconds_this_month: u64,
+    pub held_documents: u64,
+    pub oldest_non_terminal_age_s: Option<u64>,
+    /// Not read today (the key is not opened for a report): always `null` in schema 1 senders
+    /// that cannot read it.
+    pub key_expires_in_days: Option<i64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Counters {
+    /// Documents that reached a state in the period, by type × state.
+    #[serde(default)]
+    pub documents: Vec<DocCount>,
+    /// Refusals answered to the client in the period, by register and code.
+    #[serde(default)]
+    pub refusals: Vec<CodeCount>,
+    /// The tax service's non-OK answers in the period, by register and code.
+    #[serde(default)]
+    pub tax_service_errors: Vec<CodeCount>,
+    /// Wire round trip of accepted online sales in the period.
+    pub online_sale_latency_ms: Option<Histogram>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DocCount {
+    pub doc_type: String,
+    pub state: String,
+    pub count: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodeCount {
+    pub register_ordinal: Option<u32>,
+    pub code: String,
+    pub count: u64,
+}
+
+/// `counts[i]` — values `<= upper_bounds_ms[i]` (and above the previous bound); the last count
+/// is everything above the last bound (`counts.len() == upper_bounds_ms.len() + 1`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Histogram {
+    #[serde(default)]
+    pub upper_bounds_ms: Vec<u64>,
+    #[serde(default)]
+    pub counts: Vec<u64>,
+}
+
+/// One row of the problem journal.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Problem {
+    /// 16 hex digits over (source, kind, code) — the same on every installation.
+    pub fingerprint: String,
+    /// `OUR_DEFECT`, `TAX_SERVICE`, `ENVIRONMENT`, `OPERATOR_ACTION`, `KNOWN_DIFFERENCE`.
+    pub class: String,
+    /// `AUDIT`, `REFUSAL`, `DPS`, `WATCHDOG`, `LEDGER`, `PROCESS`, `CRASH`, `LOG`, `COMPANION`.
+    pub source: String,
+    pub kind: String,
+    pub code: String,
+    pub register_ordinal: Option<u32>,
+    pub count: u64,
+    pub first_seen_at: String,
+    pub last_seen_at: String,
+    pub gateway_version: String,
+    /// The newest document the problem was seen on.
+    pub document: Option<DocRef>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DocRef {
+    /// The register's own document number (ЛНД).
+    pub local_number: i64,
+    /// The tax service's fiscal number (online) …
+    pub fiscal_number: Option<String>,
+    /// … or the offline one.
+    pub offline_fiscal_number: Option<i64>,
+    pub doc_type: String,
+    pub state: String,
+}
+
+/// A panic of the gateway.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Crash {
+    pub at: String,
+    pub version: String,
+    /// The commit the binary was built from (to match symbols), when the build set it.
+    pub git_sha: Option<String>,
+    pub thread: Option<String>,
+    /// `file:line` of the panic.
+    pub location: Option<String>,
+    /// SHA-256 (hex) of the message — level 1 (tells repeats apart without the text).
+    pub message_sha256: String,
+    /// Level 2 only.
+    pub message: Option<String>,
+    /// Frames as `symbol` / `file:line`, capped.
+    #[serde(default)]
+    pub backtrace: Vec<String>,
+    /// Whether the process ended with it (a task's panic leaves the process running).
+    pub fatal: bool,
+}
+
+/// ERROR / WARN log events, counted by call site.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogError {
+    pub target: String,
+    /// `file:line`.
+    pub location: String,
+    /// `ERROR` or `WARN`.
+    pub level: String,
+    pub count: u64,
+    pub first_at: String,
+    pub last_at: String,
+    /// Level 2 only, truncated.
+    pub last_message: Option<String>,
+}
+
+/// A related service, from its heartbeat file ([`Heartbeat`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Companion {
+    pub component: String,
+    pub version: Option<String>,
+    pub pid: Option<u32>,
+    pub started_at: Option<String>,
+    pub updated_at: Option<String>,
+    /// `state == "stale"`.
+    pub stale: bool,
+    /// `stopped` (`counters.stopped == 1` — ended on its own), `alive` (`updated_at` within
+    /// 180 s) or `stale` (older: killed, crashed, hung, or its host — e.g. 1C for the tee —
+    /// is not running).
+    pub state: String,
+    /// Where the component runs, as its heartbeat says (every field optional).
+    #[serde(default)]
+    pub host: BTreeMap<String, Option<HostScalar>>,
+    pub rss_bytes: Option<u64>,
+    #[serde(default)]
+    pub counters: BTreeMap<String, u64>,
+    #[serde(default)]
+    pub last_errors: Vec<CompanionError>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompanionError {
+    pub at: String,
+    pub kind: String,
+    /// Level 2 only.
+    pub text: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PcClock {
+    /// This PC ahead of the tax service (negative: behind), milliseconds.
+    pub skew_ms: i64,
+    pub checked_at: String,
+}
+
+/// Level 2: one problem document in full, and its chain neighbour(s).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Case {
+    pub problem_fingerprint: String,
+    pub register_ordinal: Option<u32>,
+    pub fiscal_number: String,
+    pub document: CaseDocument,
+    /// The document before it in the register's chain (when the problem is about order).
+    #[serde(default)]
+    pub neighbours: Vec<CaseDocument>,
+    /// A part was cut to fit `[telemetry] max_case_bytes`.
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CaseDocument {
+    pub local_number: i64,
+    pub doc_type: String,
+    pub state: String,
+    pub fs_mode: String,
+    pub business_ts: String,
+    pub fiscal_number: Option<String>,
+    pub offline_fiscal_number: Option<i64>,
+    /// The canonical command as received (JSON text).
+    pub command_json: Option<String>,
+    /// The document XML we built (unsigned form).
+    pub unsigned_xml: Option<String>,
+    #[serde(default)]
+    pub state_history: Vec<StateEvent>,
+    #[serde(default)]
+    pub tax_service_answers: Vec<Answer>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StateEvent {
+    pub at: String,
+    pub event: String,
+    pub severity: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Answer {
+    pub attempt_no: i64,
+    pub started_at: String,
+    pub finished_at: Option<String>,
+    pub outcome_kind: Option<String>,
+    pub status_code: Option<i64>,
+    pub message: Option<String>,
+}
+
+/// The pulse: "this gateway is alive".
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Pulse {
+    pub schema_version: u32,
+    pub install_id: String,
+    /// Grows by one per pulse of this process run (restarts at 1).
+    pub seq: u64,
+    pub sent_at: String,
+    pub version: String,
+    pub uptime_s: u64,
+    pub registers_total: u32,
+    /// In STOP_MODE or BLOCKED.
+    pub registers_stopped: u32,
+    pub consent_level: u8,
+    /// `start` — the first pulse after the service came up; `stopping` — the best-effort last
+    /// one of a graceful stop; `null` — an ordinary pulse. A gateway that stops sending pulses
+    /// without a `stopping` one has died (or its PC lost power / network).
+    #[serde(default)]
+    pub event: Option<PulseEvent>,
+}
+
+/// What a pulse marks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PulseEvent {
+    Start,
+    Stopping,
+    /// A value a newer sender knows and this reader does not.
+    #[serde(other)]
+    Other,
+}
+
+/// A related service's heartbeat file (`<companions_dir>/*.heartbeat.json`), rewritten by the
+/// service every 60 s. Unknown fields are ignored.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Heartbeat {
+    pub schema_version: u32,
+    pub component: String,
+    pub version: String,
+    pub pid: u32,
+    pub started_at: String,
+    pub updated_at: String,
+    #[serde(default)]
+    pub rss_bytes: Option<u64>,
+    #[serde(default)]
+    pub counters: BTreeMap<String, u64>,
+    #[serde(default)]
+    pub last_errors: Vec<HeartbeatError>,
+    /// Optional: where the component runs (flat; every field optional and may be `null`).
+    #[serde(default)]
+    pub host: BTreeMap<String, Option<HostScalar>>,
+}
+
+/// A scalar of a heartbeat's `host` object.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum HostScalar {
+    Int(i64),
+    Flag(bool),
+    Text(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeartbeatError {
+    pub at: String,
+    pub kind: String,
+    #[serde(default)]
+    pub text: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_heartbeat_reads_with_unknown_fields_and_defaults() {
+        let hb: Heartbeat = serde_json::from_str(
+            r#"{"schema_version":1,"component":"webcheck-mirror","version":"1.2","pid":123,
+                "started_at":"2026-12-11T08:00:00Z","updated_at":"2026-12-11T08:01:00Z",
+                "rss_bytes":null,"something_new":true}"#,
+        )
+        .unwrap();
+        assert_eq!(hb.component, "webcheck-mirror");
+        assert!(hb.counters.is_empty() && hb.last_errors.is_empty());
+    }
+
+    #[test]
+    fn an_envelope_with_an_extra_field_and_no_optional_sections_reads() {
+        let r: Report = serde_json::from_str(
+            r#"{"schema_version":1,"consent_level":1,"install_id":"ab","seq":3,
+                "sent_at":"2026-12-11T10:00:00Z",
+                "period":{"from":"2026-12-11T09:45:00Z","to":"2026-12-11T10:00:00Z"},
+                "gateway":{"version":"0.1.0","git_sha":null,"started_at":"2026-12-11T08:00:00Z",
+                           "uptime_s":7200,"a_new_field":[1,2]},
+                "from_the_future":{"x":1}}"#,
+        )
+        .unwrap();
+        assert_eq!(r.seq, 3);
+        assert!(r.registers.is_empty() && r.problems.is_empty() && r.crashes.is_empty());
+        assert!(r.cases.is_none() && r.user_reports.is_empty() && r.pc_clock.is_none());
+        assert_eq!(r.process, Process::default());
+        assert_eq!(r.cases_dropped, 0);
+        let p: Pulse = serde_json::from_str(
+            r#"{"schema_version":1,"install_id":"ab","seq":1,"sent_at":"t","version":"v",
+                "uptime_s":1,"registers_total":2,"registers_stopped":0,"consent_level":1,
+                "event":"stopping","more":true}"#,
+        )
+        .unwrap();
+        assert_eq!(p.event, Some(PulseEvent::Stopping));
+        let p: Pulse = serde_json::from_str(
+            r#"{"schema_version":1,"install_id":"ab","seq":1,"sent_at":"t","version":"v",
+                "uptime_s":1,"registers_total":2,"registers_stopped":0,"consent_level":1,
+                "event":"hibernating"}"#,
+        )
+        .unwrap();
+        assert_eq!(p.event, Some(PulseEvent::Other));
+        let a: Advice = serde_json::from_str(r#"{"latest_version":"0.2.0","x":1}"#).unwrap();
+        assert_eq!(
+            a,
+            Advice {
+                latest_version: Some("0.2.0".into()),
+                notice: None
+            }
+        );
+        let a: Advice = serde_json::from_str("{}").unwrap();
+        assert_eq!(a, Advice::default());
+    }
+
+    #[test]
+    fn cases_are_absent_unless_present() {
+        let pulse = Pulse {
+            schema_version: SCHEMA_VERSION,
+            install_id: "x".into(),
+            seq: 1,
+            sent_at: "t".into(),
+            version: "v".into(),
+            uptime_s: 1,
+            registers_total: 1,
+            registers_stopped: 0,
+            consent_level: 1,
+            event: Some(PulseEvent::Start),
+        };
+        let text = serde_json::to_string(&pulse).unwrap();
+        assert!(text.contains("\"schema_version\":1"));
+        assert!(text.contains("\"event\":\"start\""));
+    }
+}

@@ -87,7 +87,7 @@ fn shift_dps_script() -> impl Strategy<Value = DpsScript> {
 /// ladder — see the interp dispatch comment); {Acquire, Kvt2, Drain} stay
 /// unimplemented; none of those is generated, so no generated op can hit
 /// `unimplemented!`.
-fn op() -> impl Strategy<Value = Op> {
+pub fn op() -> impl Strategy<Value = Op> {
     prop_oneof![
         // ── valid (wire ops carry a DpsScript) ──
         dps_script().prop_map(Op::OnlineSell),
