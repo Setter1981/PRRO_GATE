@@ -2026,6 +2026,9 @@ test-support	prro	prro::listener_context_stamping	plain_mapper_leaves_driver_id_
 test-support	prro	prro::live_smoke_w12_hardening	live_smoke_a0_dps_connect_only_handshake	true
 test-support	prro	prro::live_smoke_w12_hardening	live_smoke_a_dps_reachability_ping	true
 test-support	prro	prro::live_smoke_w12_hardening	live_smoke_b_kvt1_reentry_by_server_fiscal_no_typed_response	true
+test-support	prro	prro::loadable_test_key	a_wrong_password_does_not_open_the_test_key	false
+test-support	prro	prro::loadable_test_key	the_test_key_loads_through_the_gateways_key_path_and_signs	false
+test-support	prro	prro::loadable_test_key	without_its_certificate_the_test_key_has_no_signing_certificate	false
 test-support	prro	prro::mac_recovery_orchestrator	run_mac_recovery_counter_already_burnt_returns_counter_exhausted	false
 test-support	prro	prro::mac_recovery_orchestrator	run_mac_recovery_happy_resigned_persists_atomic_four_write	false
 test-support	prro	prro::mac_recovery_orchestrator	run_mac_recovery_hash_not_extractable_emits_audit_no_state_change	false
@@ -3816,6 +3819,10 @@ test-support	prro_crypto	prro_crypto	interop::prro::pfx::tests::parse_real_direc
 test-support	prro_crypto	prro_crypto	interop::prro::pfx::tests::parse_real_legal_entity_zs2	false
 test-support	prro_crypto	prro_crypto	interop::prro::pfx::tests::parse_wrong_password_returns_typed_error	false
 test-support	prro_crypto	prro_crypto::bench_sign_raw	raw_dstu4145_throughput	false
+test-support	prro_crypto	prro_crypto::loadable_test_key	the_committed_files_are_exactly_what_the_recipe_builds	false
+test-support	prro_crypto	prro_crypto::loadable_test_key	the_test_certificate_is_the_test_keys_signing_certificate_valid_until_2049	false
+test-support	prro_crypto	prro_crypto::loadable_test_key	the_test_key_opens_with_its_password_into_key40a0	false
+test-support	prro_crypto	prro_crypto::loadable_test_key	the_test_key_refuses_a_wrong_password	false
 test-support	prro_crypto	prro_crypto::signed_data_econtent	detached_is_rejected	false
 test-support	prro_crypto	prro_crypto::signed_data_econtent	empty_econtent_is_ok	false
 test-support	prro_crypto	prro_crypto::signed_data_econtent	malformed_inputs_error_not_panic	false
