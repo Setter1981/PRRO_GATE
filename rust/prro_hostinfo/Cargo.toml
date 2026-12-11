@@ -1,0 +1,19 @@
+[package]
+name = "prro_hostinfo"
+version = "0.1.0"
+edition = "2021"
+description = "This PC's and this process's figures that std cannot read on Windows (memory, handles, OS build, CPU, RAM) — a narrow safe API over a few Win32 calls."
+publish = false
+
+# The few Win32 calls live HERE, not in `prro` (which has no `unsafe` code): each is wrapped
+# in a safe function that returns `None` when the call fails. On every other OS each function
+# returns `None` (the gateway reads `/proc` on Linux itself).
+[target.'cfg(windows)'.dependencies]
+# Already in the lockfile (tokio / mio / socket2 / windows-service use it): no new crate.
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Registry",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+] }

@@ -1,7 +1,7 @@
 //! Cheap readers of this PC and this process — std, `/proc` on Linux, `fs4` (already a
-//! dependency) for disk space. No new crate: on Windows the figures std cannot give
-//! (memory, handles, OS build, CPU model) are `null` today; every reader returns `None` rather
-//! than fail, and a report never fails over one.
+//! dependency) for disk space, and on Windows the workspace's `prro_hostinfo` (a few Win32
+//! calls behind a safe API: working set, handles, OS version + build, CPU model, RAM, uptime).
+//! Every reader returns `None` rather than fail, and a report never fails over one.
 
 use std::path::Path;
 
@@ -37,11 +37,17 @@ pub fn process_memory() -> ProcMemory {
     }
     #[cfg(not(target_os = "linux"))]
     {
-        ProcMemory::default()
+        // Windows: the working set (`prro_hostinfo`); `None` elsewhere.
+        let m = prro_hostinfo::process_memory();
+        ProcMemory {
+            rss: m.map(|m| m.working_set),
+            rss_peak: m.map(|m| m.peak_working_set),
+            threads: None,
+        }
     }
 }
 
-/// Open file descriptors (Linux); `None` elsewhere.
+/// Open file descriptors (Linux) or handles (Windows).
 pub fn open_handles() -> Option<u64> {
     #[cfg(target_os = "linux")]
     {
@@ -51,7 +57,7 @@ pub fn open_handles() -> Option<u64> {
     }
     #[cfg(not(target_os = "linux"))]
     {
-        None
+        prro_hostinfo::handle_count()
     }
 }
 
@@ -190,6 +196,17 @@ pub fn host(data_path: &Path, with_hostname: bool) -> Host {
     }
     #[cfg(not(target_os = "linux"))]
     {
+        // Windows: the registry and two kernel calls (`prro_hostinfo`); `None` elsewhere.
+        if let Some(v) = prro_hostinfo::os_version() {
+            h.os_version = v.version.map(|s| s.chars().take(80).collect());
+            h.os_build = v.build.map(|s| s.chars().take(40).collect());
+        }
+        h.cpu_model = prro_hostinfo::cpu_model().map(|s| s.trim().chars().take(80).collect());
+        if let Some(m) = prro_hostinfo::system_memory() {
+            h.ram_total_bytes = Some(m.total);
+            h.ram_available_bytes = Some(m.available);
+        }
+        h.machine_uptime_s = prro_hostinfo::uptime_secs();
         if with_hostname {
             h.hostname = std::env::var("COMPUTERNAME")
                 .ok()
