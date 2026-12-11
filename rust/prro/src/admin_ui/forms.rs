@@ -317,6 +317,23 @@ mod tests {
         assert_eq!(boundary(&h), None);
     }
 
+    /// `find` from past the end of the haystack, from its very end, or for an empty needle
+    /// finds nothing — and does not panic (a slice from past the end, or `windows(0)`,
+    /// would).
+    #[test]
+    fn find_at_the_edges() {
+        let hay = b"ab--cd";
+        assert_eq!(find(hay, b"--", 0), Some(2));
+        assert_eq!(find(hay, b"--", 2), Some(2));
+        assert_eq!(find(hay, b"--", 3), None);
+        assert_eq!(find(hay, b"cd", 4), Some(4));
+        assert_eq!(find(hay, b"d", hay.len()), None);
+        assert_eq!(find(hay, b"d", hay.len() + 1), None);
+        assert_eq!(find(hay, b"", 0), None);
+        assert_eq!(find(hay, b"", hay.len()), None);
+        assert_eq!(find(b"", b"x", 0), None);
+    }
+
     #[test]
     fn numbers() {
         assert_eq!(number(Some("20,5"), "x"), Ok(Some(20.5)));
