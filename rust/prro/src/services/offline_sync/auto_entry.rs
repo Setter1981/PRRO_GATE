@@ -113,6 +113,9 @@ pub enum NotEntered {
     NoOfflineCodes,
     /// The monthly offline limit is used up.
     MonthLimitReached,
+    /// A document of the register is still on its way to the tax service (an in-flight
+    /// delivery reservation, the S7-2 fence): the register does not go offline over it.
+    DeliveryInFlight,
 }
 
 impl NotEntered {
@@ -122,6 +125,7 @@ impl NotEntered {
             NotEntered::OfflineNotEnabled => "OFFLINE_NOT_ENABLED",
             NotEntered::NoOfflineCodes => "NO_OFFLINE_CODES",
             NotEntered::MonthLimitReached => "MONTH_LIMIT_REACHED",
+            NotEntered::DeliveryInFlight => "DELIVERY_IN_FLIGHT",
         }
     }
 }
@@ -184,6 +188,15 @@ pub async fn ensure(
             .is_some_and(|used| used >= time_budget::OFFLINE_MONTH_MAX_SECONDS)
     {
         Some(NotEntered::MonthLimitReached)
+    } else if crate::db::repositories::delivery_reservation::fn_fence_active_pool(
+        pool,
+        fiscal_number,
+    )
+    .await?
+    {
+        // The S7-2 fence's own predicate (one definition, `ACTIVE_FENCE_STATE_PREDICATE`), read
+        // under the caller's per-FN lease; `go_offline_inner` re-asks it inside its envelope.
+        Some(NotEntered::DeliveryInFlight)
     } else {
         None
     };
@@ -215,6 +228,10 @@ pub async fn ensure(
         }),
         // The mode changed under us (it is no longer ONLINE): whoever changed it decided.
         Err(crate::admin::AdminError::NotInExpectedMode { .. }) => Ok(Outcome::NotNeeded),
+        // The envelope's own fence check (the backstop of the one above).
+        Err(crate::admin::AdminError::DeliveryInFlight(_)) => {
+            Ok(Outcome::NotEntered(NotEntered::DeliveryInFlight))
+        }
         Err(e) => Err(anyhow::anyhow!(
             "automatic go-offline for {fiscal_number}: {e}"
         )),

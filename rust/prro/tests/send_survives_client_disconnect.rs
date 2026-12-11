@@ -193,6 +193,7 @@ async fn boot_app() -> App {
 pub struct Register {
     pub app: App,
     pub tax: Arc<HoldingTaxService>,
+    pub registry: Arc<BindingsRegistry>,
     pub addr: std::net::SocketAddr,
     shutdown: watch::Sender<bool>,
     server: tokio::task::JoinHandle<anyhow::Result<()>>,
@@ -237,10 +238,11 @@ impl Register {
             .await
             .unwrap();
         let dps: Arc<dyn DpsChannel> = tax.clone();
-        let registry =
+        let registry = Arc::new(
             BindingsRegistry::build_from_db(app.db_secure(), app.db(), dps, &FixtureLoader)
                 .await
-                .unwrap();
+                .unwrap(),
+        );
         sqlx::query(
             "INSERT INTO node_state (fiscal_number, mode, shift_state, current_shift_id, \
              next_lnd, backend_profile_id, transport_profile_id) \
@@ -251,7 +253,7 @@ impl Register {
         .await
         .unwrap();
         let write_path: Arc<dyn WritePathEntry> = Arc::new(
-            InlineWritePath::new(app.clone(), Arc::new(registry))
+            InlineWritePath::new(app.clone(), registry.clone())
                 .with_reachability(Arc::new(Reachable)),
         );
         let state = IngressState {
@@ -271,6 +273,7 @@ impl Register {
         let reg = Self {
             app,
             tax,
+            registry,
             addr,
             shutdown,
             server,
@@ -470,5 +473,273 @@ async fn a_retry_while_the_left_sale_is_on_the_wire_is_answered_in_progress() {
     let (status, body) = reg.post(&sale_body("idem-retry")).await;
     assert_eq!(status, 200, "a retry after the sale completed: {body}");
     assert_eq!(reg.tax.sends(), 2, "no second write");
+    reg.stop().await;
+}
+
+// ─── S3-F2: no offline entry while a delivery is in flight ───────────────────
+
+/// The converted (signer-format) payload of a cash sale, for driving `inline::run` directly.
+const SIGNER_SALE: &str = r#"{"items":[{"code":"item-1","name":"Item","price_kop":1500,"quantity_thousandths":1000,"sum_kop":1500}],"payments":[{"name":"Cash","sum_kop":1500,"type_code":"0"}]}"#;
+
+/// A connection probe that never reaches the tax service (an outage).
+struct Unreachable;
+#[async_trait]
+impl DpsReachability for Unreachable {
+    async fn reachable(&self, _timeout: Duration) -> bool {
+        false
+    }
+}
+
+impl Register {
+    /// Leave the residue of a write path CANCELLED while its sale was on the wire — what a
+    /// client disconnect left before the write path ran detached, and what a crash leaves
+    /// until the start: the sale `SENDING` under a `CALL_STARTED` reservation, the register's
+    /// lock free, the register `ONLINE`.
+    async fn leave_a_cancelled_send(&self) {
+        use prro::db::repositories::ingress_inbox::{self as inbox, InboxInsertOutcome};
+        let request_id: [u8; 16] = *prro::db::models::ids::RequestId::new().as_bytes();
+        let entry = inbox::NewInboxEntry {
+            request_id,
+            fiscal_number: FN.into(),
+            protocol: Protocol::Rest,
+            operation_type: "SELL".into(),
+            idempotency_key: "idem-cancelled".into(),
+            payload_json: SIGNER_SALE.into(),
+            payload_sha256_canonical: <sha2::Sha256 as sha2::Digest>::digest(
+                SIGNER_SALE.as_bytes(),
+            )
+            .into(),
+            correlation_id: None,
+            signed_by_cashier_id: Some(CASHIER.into()),
+            driver_id: Some("drv-test".into()),
+            business_ts: Some(chrono::Utc::now().to_rfc3339()),
+            total_sum_kop: Some(1500),
+        };
+        let row = match inbox::insert(self.pool(), &entry).await.unwrap() {
+            InboxInsertOutcome::Created(r) => r,
+            _ => panic!("a fresh inbox row"),
+        };
+        self.tax.hold_next_send();
+        let app = self.app.clone();
+        let registry = self.registry.clone();
+        let task = tokio::spawn(async move {
+            let b = registry.get(FN).expect("binding");
+            let sign_ctx = b.signer_for(Some(CASHIER)).expect("signer");
+            let fn_sign =
+                prro::runtime::key_loader::build_fn_sign(&b.sign_ctx.session, FN).expect("fn_sign");
+            let gate = app.acquire_fn_gate(FN).await;
+            let _ = prro::services::write_path::inline::run(
+                app.db(),
+                app.db_secure(),
+                b.dps.as_ref(),
+                sign_ctx,
+                &fn_sign,
+                &gate,
+                &row,
+                prro::services::time_budget::system_gate(),
+            )
+            .await;
+        });
+        tokio::time::timeout(Duration::from_secs(10), self.tax.send_reached())
+            .await
+            .expect("the sale's send reached the tax service");
+        task.abort();
+        let _ = task.await;
+        assert_eq!(
+            sale_state(self.pool()).await,
+            "SENDING",
+            "fixture: the residue"
+        );
+        assert!(
+            reservation_states(self.pool())
+                .await
+                .contains("CALL_STARTED"),
+            "fixture: the reservation in flight"
+        );
+    }
+
+    async fn seed_codes(&self) {
+        let codes: Vec<String> = (0..6).map(|i| format!("F2-CODE-{i}")).collect();
+        prro::admin::seed_dps_offline_codes(self.pool(), FN, &codes)
+            .await
+            .unwrap();
+    }
+
+    /// The start resolves the in-flight delivery into a hold (`STOP_MODE`), and the operator
+    /// rules it not accepted: the register is `ONLINE` again with nothing in flight.
+    async fn resolve_the_delivery(&self) {
+        use prro::services::reconciliation::{ReconciliationRuntime, RuntimeView};
+        let b = self.registry.get(FN).expect("binding");
+        let fn_sign =
+            prro::runtime::key_loader::build_fn_sign(&b.sign_ctx.session, FN).expect("fn_sign");
+        let view = RuntimeView {
+            dps: b.dps.as_ref(),
+            signing_ctx: &b.sign_ctx,
+            fn_sign: &fn_sign,
+        };
+        let runtime =
+            ReconciliationRuntime::with_resolver(move |f: &str| (f == FN).then_some(view));
+        let set = std::collections::HashSet::from([FN.to_string()]);
+        self.app
+            .reconcile_pending_for(runtime, &set)
+            .await
+            .expect("the start");
+        let rid: Vec<u8> = sqlx::query_scalar(
+            "SELECT reservation_id FROM delivery_reservation \
+             WHERE fiscal_number = ? AND apply_state = 'PENDING_APPLY'",
+        )
+        .bind(FN)
+        .fetch_one(self.pool())
+        .await
+        .expect("the start turned the in-flight delivery into a hold");
+        prro::admin::resolve_operator_pending(
+            self.pool(),
+            FN,
+            rid.try_into().unwrap(),
+            prro::db::repositories::delivery_reservation::OperatorResolution::NotAccepted,
+        )
+        .await
+        .expect("the operator's ruling");
+    }
+}
+
+async fn count(pool: &SqlitePool, sql: &str) -> i64 {
+    sqlx::query_scalar(sql)
+        .bind(FN)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+/// Fix 1 — the operator's GO_OFFLINE and the automatic entry are both refused while a delivery
+/// is in flight, and write nothing; once the delivery is resolved the register goes offline and
+/// its session's BEGIN mints normally with the first offline sale (the F2 sequence, closed).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn going_offline_waits_for_the_delivery_in_flight() {
+    let reg = Register::start().await;
+    reg.seed_codes().await;
+    reg.leave_a_cancelled_send().await;
+
+    let refused = prro::admin::go_offline(reg.pool(), FN, "the tax service is unreachable").await;
+    assert!(
+        matches!(refused, Err(prro::admin::AdminError::DeliveryInFlight(_))),
+        "the operator's go-offline over a delivery in flight: {refused:?}"
+    );
+    let probe = Unreachable;
+    let auto = prro::services::offline_sync::auto_entry::AutoEntry {
+        probe: &probe,
+        attempts: 1,
+        timeout: Duration::from_millis(10),
+        pause: Duration::ZERO,
+    };
+    let entered = prro::services::offline_sync::auto_entry::ensure(
+        reg.pool(),
+        &auto,
+        &prro::services::time_budget::SystemClock,
+        prro::services::time_budget::EnforcementToggles::default(),
+        FN,
+    )
+    .await
+    .expect("the automatic entry decides");
+    assert_eq!(
+        entered,
+        prro::services::offline_sync::auto_entry::Outcome::NotEntered(
+            prro::services::offline_sync::auto_entry::NotEntered::DeliveryInFlight
+        )
+    );
+    assert_eq!(
+        count(
+            reg.pool(),
+            "SELECT COUNT(*) FROM audit_log WHERE entity_id = ? \
+               AND event_type = 'AUTO_GO_OFFLINE_NOT_ENTERED' \
+               AND json_extract(event_payload_json, '$.why') = 'DELIVERY_IN_FLIGHT'"
+        )
+        .await,
+        1,
+        "the automatic entry records why it did not go offline"
+    );
+    assert_eq!(
+        scalar(
+            reg.pool(),
+            "SELECT mode FROM node_state WHERE fiscal_number = ?"
+        )
+        .await,
+        "ONLINE"
+    );
+    assert_eq!(
+        count(
+            reg.pool(),
+            "SELECT COUNT(*) FROM offline_sessions WHERE fiscal_number = ?"
+        )
+        .await,
+        0,
+        "nothing written"
+    );
+
+    reg.resolve_the_delivery().await;
+    assert_eq!(
+        scalar(
+            reg.pool(),
+            "SELECT mode FROM node_state WHERE fiscal_number = ?"
+        )
+        .await,
+        "ONLINE"
+    );
+    prro::admin::go_offline(reg.pool(), FN, "the tax service is unreachable")
+        .await
+        .expect("going offline once the delivery is resolved");
+    let (status, body) = reg.post(&sale_body("idem-offline")).await;
+    assert_eq!(status, 200, "the first offline sale: {body}");
+    assert_eq!(
+        count(
+            reg.pool(),
+            "SELECT COUNT(*) FROM fiscal_documents WHERE fiscal_number = ? \
+               AND doc_type = 'OFFLINE_SESSION_BEGIN' AND state = 'OFFLINE_LOCAL_ACK'"
+        )
+        .await,
+        1,
+        "the session's BEGIN minted normally"
+    );
+    reg.stop().await;
+}
+
+/// Fix 2 — should a register still be offline over a delivery in flight (opened before fix 1,
+/// or by any path that skips it), the first offline sale is refused BEFORE its session's BEGIN
+/// is minted: `OFFLINE_SESSION_BEGIN_PENDING`, no BEGIN row at all — not an ABORTED BEGIN its
+/// session could never replace.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_begin_is_not_minted_while_a_delivery_is_in_flight() {
+    let reg = Register::start().await;
+    reg.seed_codes().await;
+    reg.leave_a_cancelled_send().await;
+    // The state fix 1 now prevents, as `go_offline` used to leave it.
+    sqlx::query("UPDATE node_state SET mode = 'OFFLINE' WHERE fiscal_number = ?")
+        .bind(FN)
+        .execute(reg.pool())
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO offline_sessions (offline_session_id, fiscal_number, state, opened_at) \
+         VALUES (?, ?, 'OPEN', ?)",
+    )
+    .bind(&prro::db::models::ids::RequestId::new().as_bytes()[..])
+    .bind(FN)
+    .bind(chrono::Utc::now().to_rfc3339())
+    .execute(reg.pool())
+    .await
+    .unwrap();
+    let (status, body) = reg.post(&sale_body("idem-fenced")).await;
+    assert_eq!(status, 503, "{body}");
+    assert!(body.contains("OFFLINE_SESSION_BEGIN_PENDING"), "{body}");
+    assert_eq!(
+        count(
+            reg.pool(),
+            "SELECT COUNT(*) FROM fiscal_documents WHERE fiscal_number = ? \
+               AND doc_type = 'OFFLINE_SESSION_BEGIN'"
+        )
+        .await,
+        0,
+        "no BEGIN minted (and none ABORTED)"
+    );
     reg.stop().await;
 }
