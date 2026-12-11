@@ -32,6 +32,12 @@ set -euo pipefail
 ROOT="$(git rev-parse --show-toplevel)"
 cd "$ROOT/rust"
 
+# cargo-mutants 27.1.0 COLOURS the mutant names it lists when CARGO_TERM_COLOR=always —
+# which GitHub Actions sets. ESC sequences inside the names meant that pinning a run by
+# those names (`--re ^name$`) matched nothing: "No mutants to filter", no outcomes.json,
+# every leg of #468 failed closed (2026-12-11). Names are data here, never decoration.
+export CARGO_TERM_COLOR=never
+
 MODE="${1:-diff}"
 JOBS="${2:-$(nproc)}"
 BASE="$ROOT/docs/mutation/baseline"
@@ -283,6 +289,11 @@ if [ "$MODE" = diff ] && [ "$SELECT" = 1 ]; then
     printf '%s\n' "$MINE_LIST" | grep . > "$SEL/list.txt" || true
   elif ! cargo mutants --list --in-diff /tmp/mutation.diff > "$SEL/list.txt" 2>/dev/null; then
     echo "FATAL: 'cargo mutants --list' failed — cannot tell which mutants to select tests for." >&2
+    exit 5
+  fi
+  if grep -q $'\x1b' "$SEL/list.txt"; then
+    echo "FATAL: the mutant list carries terminal escape codes — names would not match" >&2
+    echo "       any mutant. Refusing to pin runs by them." >&2
     exit 5
   fi
   if [ ! -s "$SEL/list.txt" ]; then
