@@ -37,6 +37,13 @@ mod oracle;
 mod attached_crypto;
 #[path = "invariant_fuzzer/tip_guard.rs"]
 mod tip_guard;
+// Fuzzer slice 3 (bd PRRO_GATE-hlk): going offline again, the tax service's `-5`, a restart while
+// offline / mid-drain, and the senior cashier's Z after the operator's ruling. Its own module: the
+// model and the interpreter are CS-1 frozen (see the module docs).
+#[path = "invariant_fuzzer/slice3.rs"]
+mod slice3;
+
+use slice3::S3Op;
 
 use prro::db::models::enums::{DocState, NodeMode, ShiftState};
 use prro::db::repositories::fiscal_documents::{
@@ -5720,10 +5727,29 @@ struct CrashState {
 /// classification, with the T5 scan-timing rule (never mid-crash) and re-sync
 /// after a fault.  The per-op body lives in `harness_step` so the multi-FN
 /// driver (`run_harness_multi`) holds the SAME oracle stack per step.
-async fn run_harness(ops: &[Op], mut ctx: interp::FuzzCtx, mut model: RefModel) -> interp::FuzzCtx {
+async fn run_harness(ops: &[Op], ctx: interp::FuzzCtx, model: RefModel) -> interp::FuzzCtx {
+    let steps: Vec<S3Op> = ops.iter().cloned().map(S3Op::Core).collect();
+    let s3 = s3_model_for(&ctx).await;
+    run_harness_s3(&steps, ctx, model, s3).await
+}
+
+/// Fuzzer slice 3 — the model's slice-3 half for a register as its fixture left it: the active
+/// offline session's id (the offline fixtures seed one) and no cached cashier roles.
+async fn s3_model_for(ctx: &interp::FuzzCtx) -> slice3::S3Model {
+    slice3::S3Model::for_session(slice3::active_session_hex(ctx).await)
+}
+
+/// The single-register harness over the slice-3 alphabet ([`S3Op`]); `run_harness` is this with
+/// every op wrapped in `S3Op::Core`.
+async fn run_harness_s3(
+    steps: &[S3Op],
+    mut ctx: interp::FuzzCtx,
+    mut model: RefModel,
+    mut s3: slice3::S3Model,
+) -> interp::FuzzCtx {
     let mut st = CrashState::default();
-    for op in ops {
-        let _ = harness_step(&mut ctx, &mut model, op, &mut st).await;
+    for step in steps {
+        let _ = s3_step(&mut ctx, &mut model, &mut s3, step, &mut st).await;
     }
     // A2/A4: terminal liveness + scan.  The per-op scan is suppressed mid-crash
     // and mid-transition; without a terminal pass an unpaired crash or a
@@ -5754,16 +5780,42 @@ async fn run_harness(ops: &[Op], mut ctx: interp::FuzzCtx, mut model: RefModel) 
 ///   tenants is transport plumbing pinned by the directed W6 pins instead.
 async fn run_harness_multi(
     ops: &[(usize, Op)],
-    mut pairs: Vec<(interp::FuzzCtx, RefModel)>,
+    pairs: Vec<(interp::FuzzCtx, RefModel)>,
+) -> Vec<interp::FuzzCtx> {
+    let steps: Vec<(usize, S3Op)> = ops
+        .iter()
+        .map(|(i, op)| (*i, S3Op::Core(op.clone())))
+        .collect();
+    let mut triples = Vec::with_capacity(pairs.len());
+    for (ctx, model) in pairs {
+        let s3 = s3_model_for(&ctx).await;
+        triples.push((ctx, model, s3));
+    }
+    run_harness_multi_s3(&steps, triples).await
+}
+
+/// The multi-register driver over the slice-3 alphabet — `run_harness_multi`'s semantics, with
+/// every step dispatched through [`s3_step`] (each register carries its own [`slice3::S3Model`]).
+/// The new ops are register-scoped by construction; the lane is where that is CHECKED (the
+/// cross-register mint-bleed assertion holds around them like around every other op).
+async fn run_harness_multi_s3(
+    ops: &[(usize, S3Op)],
+    triples: Vec<(interp::FuzzCtx, RefModel, slice3::S3Model)>,
 ) -> Vec<interp::FuzzCtx> {
     assert!(
-        !pairs.is_empty(),
+        !triples.is_empty(),
         "run_harness_multi needs at least one pair"
     );
+    let mut s3s: Vec<slice3::S3Model> = Vec::with_capacity(triples.len());
+    let mut pairs: Vec<(interp::FuzzCtx, RefModel)> = Vec::with_capacity(triples.len());
+    for (ctx, model, s3) in triples {
+        pairs.push((ctx, model));
+        s3s.push(s3);
+    }
     let mut st = CrashState::default();
     for (fn_idx, op) in ops {
         let idx = fn_idx % pairs.len(); // the strategy emits small indices; stay total
-        if matches!(op, Op::Reboot | Op::RepeatReboot) {
+        if matches!(op, S3Op::Core(Op::Reboot | Op::RepeatReboot)) {
             // A process reboot revives EVERY tenant: the interpreter's Reboot runs PER-FN
             // boot reconciliation (mirroring prod, where App::boot iterates the fn set), so
             // the reboot cascades to every pair through the SAME full-oracle step — each
@@ -5781,12 +5833,12 @@ async fn run_harness_multi(
                 if j != idx {
                     st = saved;
                     st.defer_scan = true; // only the LAST (acting) step scans the whole DB
-                    let _ = harness_step(ctx_j, model_j, op, &mut st).await;
+                    let _ = s3_step(ctx_j, model_j, &mut s3s[j], op, &mut st).await;
                 }
             }
             st = saved;
             let (ctx, model) = &mut pairs[idx];
-            let _ = harness_step(ctx, model, op, &mut st).await;
+            let _ = s3_step(ctx, model, &mut s3s[idx], op, &mut st).await;
             continue;
         }
         let mut bystander_docs = Vec::with_capacity(pairs.len());
@@ -5797,7 +5849,7 @@ async fn run_harness_multi(
         }
         let class = {
             let (ctx, model) = &mut pairs[idx];
-            harness_step(ctx, model, op, &mut st).await
+            s3_step(ctx, model, &mut s3s[idx], op, &mut st).await
         };
         for (j, before) in bystander_docs {
             let (ctx_j, _) = &mut pairs[j];
@@ -5844,6 +5896,328 @@ async fn run_harness_multi(
     }
     terminal_scan(&pairs[0].0.pool, any_artifact).await;
     pairs.into_iter().map(|(ctx, _)| ctx).collect()
+}
+
+/// Fuzzer slice 3 — ONE step of the slice-3 alphabet. A `Core` op runs through [`harness_step`]
+/// unchanged, then the slice-3 checks that ride on every op:
+/// - the identity oracle: every BEGIN / END row the op minted carries the request_id the model
+///   derives for the session that was active (`slice3::check_new_boundaries`);
+/// - after a fault re-sync, the boundary flags re-read PER SESSION (the frozen
+///   `adopt_fault_deferred` reads "any BEGIN / END of the register", which a second session's
+///   first document would mistake for its own);
+/// - the ruling's superseded document, and the per-document facts the release predicate reads.
+///
+/// A new op runs through [`ext_step`].
+async fn s3_step(
+    ctx: &mut interp::FuzzCtx,
+    model: &mut RefModel,
+    s3: &mut slice3::S3Model,
+    step: &S3Op,
+    st: &mut CrashState,
+) -> Option<oracle::OpClass> {
+    // Slice 3 after #471: a crash inside the wire call is a PROCESS crash in these lanes —
+    // nothing (no op of either alphabet) reaches the gateway until the restart. The write path
+    // now runs detached from its request, so a send cut off while the service keeps running is
+    // no longer a production state; the crash itself still is (the start then resolves it). The
+    // older lanes keep their transport-collapse reading, a superset of states.
+    if s3.wire_crash_is_process_death
+        && st.pending_wire_crash
+        && !matches!(step, S3Op::Core(Op::Reboot | Op::RepeatReboot))
+    {
+        return None;
+    }
+    let S3Op::Core(op) = step else {
+        return ext_step(ctx, model, s3, step, st).await;
+    };
+    if slice3::skips_unreachable_crash(s3, model, op) {
+        return None;
+    }
+    // S3-F1 — PERMANENT (adjudicated 2026-12-11: a fuzzer artifact). `DuplicateIdemKey` re-runs
+    // `inline::run` on a row that is already DONE, a call production never makes: the ingress
+    // handler sends a duplicate key to `resolve_replay` (`handler.rs`, `InboxInsertOutcome::
+    // Replay`) and only a freshly created row to the write path. On an offline register whose
+    // session has no BEGIN yet, that off-contract call reaches the BEGIN hoist before
+    // `stage_acquire` sees the row is not NEW and mints the BEGIN — so the step is not driven.
+    if matches!(op, Op::DuplicateIdemKey)
+        && matches!(model.mode, NodeMode::Offline | NodeMode::GoingOffline)
+        && !model.session_has_begin
+    {
+        return None;
+    }
+    // S3-F3 (adjudicated: production right) — the offline Z at production's Z gate. The frozen
+    // model's offline-Z arm has no quiescence check (no online receipt could be in flight on an
+    // offline register before `GoOffline`); the slice-3 model mirrors the gate's full predicate
+    // (`S3Model::offline_z_quiescence`): its pass 1 finalizes the leading KVT2 run, refused or
+    // not, and a refusal mints nothing — that step runs as a slice-3 op (`ext_step`).
+    if matches!(op, Op::OfflineZReport) && !st.dead_until_reboot {
+        if let Some((finalized, blocked)) = s3.offline_z_quiescence(model) {
+            for lnd in finalized {
+                model.docs.insert(lnd, DocState::Ack);
+            }
+            if blocked {
+                return ext_step(ctx, model, s3, step, st).await;
+            }
+        }
+    }
+    // S3-F2 fix 2 (#471) — the BEGIN step refuses up front under the S7-2 fence: the offline
+    // register's first document mints nothing (`slice3::offline_begin_refused_under_fence`).
+    if slice3::offline_begin_refused_under_fence(model, op) && !st.dead_until_reboot {
+        return ext_step(ctx, model, s3, step, st).await;
+    }
+    let boundaries_before = slice3::boundary_rows(ctx).await;
+    let held_before = model.held_reservation;
+    let session_before = s3.session_hex.clone();
+    let class = harness_step(ctx, model, op, st).await;
+    if class.is_some() {
+        let boundaries_after = slice3::boundary_rows(ctx).await;
+        slice3::check_new_boundaries(
+            ctx.fn_id(),
+            session_before.as_deref(),
+            &boundaries_before,
+            &boundaries_after,
+            &format!("{op:?}"),
+        );
+        s3.note_boundaries(&boundaries_after);
+    }
+    if matches!(class, Some(oracle::OpClass::FaultOrRecovery)) {
+        if let Some(hex) = s3.session_hex.clone() {
+            model.session_has_begin = slice3::boundary_issued(ctx, &hex, false).await;
+            model.session_has_end = slice3::boundary_issued(ctx, &hex, true).await;
+        }
+    }
+    if let (
+        Op::OperatorComplete(OperatorResolutionKind::NotAcceptedOffline),
+        Some((lnd, false, _)),
+    ) = (op, held_before)
+    {
+        if model.held_reservation.is_none()
+            && model.docs.get(&lnd) == Some(&DocState::RequiresManualReconciliation)
+        {
+            s3.record_ruling(lnd);
+        }
+    }
+    s3.observe(model);
+    class
+}
+
+/// Fuzzer slice 3 — a NEW op's step: predict, run, compare, then the per-op oracle stack every
+/// op ends with ([`ext_postlude`]).
+async fn ext_step(
+    ctx: &mut interp::FuzzCtx,
+    model: &mut RefModel,
+    s3: &mut slice3::S3Model,
+    step: &S3Op,
+    st: &mut CrashState,
+) -> Option<oracle::OpClass> {
+    assert_eq!(
+        model.fn_id(),
+        ctx.fn_id(),
+        "ext_step needs a ctx/model pair for the SAME fiscal number"
+    );
+    if st.dead_until_reboot {
+        return None; // the process is dead — nothing reaches the gateway before the reboot
+    }
+    let label = format!("{step:?}");
+    let prior_tip = ctx.read_seed().await;
+    let doc_count_before = ctx.observed_doc_count().await;
+    let next_lnd_before = ctx.read_next_lnd().await;
+    let codes_before = ctx.consumed_codes_count().await;
+    let sends_before = ctx.send_calls();
+    let boundaries_before = slice3::boundary_rows(ctx).await;
+    let class = match step {
+        S3Op::GoOffline => {
+            let predicted = slice3::S3Model::predict_go_offline(model);
+            match (predicted, slice3::go_offline(ctx).await) {
+                (true, Ok(hex)) => {
+                    assert_eq!(
+                        slice3::active_session_hex(ctx).await.as_deref(),
+                        Some(hex.as_str()),
+                        "slice 3 GoOffline: the session production reported is not the \
+                         register's active one"
+                    );
+                    assert!(
+                        !slice3::boundary_issued(ctx, &hex, false).await,
+                        "slice 3 GoOffline: the new session {hex} already has a BEGIN"
+                    );
+                    s3.apply_go_offline(model, hex);
+                }
+                (false, Err(_)) => {}
+                (p, r) => panic!(
+                    "slice 3 GoOffline: the model predicted accepted={p} (mode {:?}, session \
+                     {:?}) but production answered {r:?}",
+                    model.mode, model.session
+                ),
+            }
+            oracle::OpClass::ExpectedNoMutation
+        }
+        S3Op::ZBy { senior, script } => {
+            let (verdict, expected) = s3.apply_z_by(model, *senior, script);
+            let real = slice3::z_by(ctx, s3, *senior, script).await;
+            oracle::check_differential(&real, &expected, prior_tip.as_deref()).unwrap_or_else(
+                |d| {
+                    panic!(
+                        "slice 3 differential on {label} (model verdict {verdict:?}): {d:?} — \
+                         real {real:?}"
+                    )
+                },
+            );
+            if verdict == slice3::ZByVerdict::Released {
+                let released: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM audit_log \
+                     WHERE event_type = 'SHIFT_RELEASED_FROM_MANUAL_RECONCILIATION' \
+                       AND json_extract(event_payload_json, '$.fiscal_number') = ?",
+                )
+                .bind(ctx.fn_id())
+                .fetch_one(&ctx.pool)
+                .await
+                .unwrap();
+                assert!(
+                    released >= 1,
+                    "slice 3 {label}: the model released the shift but production wrote no \
+                     SHIFT_RELEASED_FROM_MANUAL_RECONCILIATION row"
+                );
+            }
+            oracle::classify(&expected)
+        }
+        // A Core op `s3_step` routes here because the slice-3 model expects production to refuse
+        // it before anything is minted: S3-F3, an offline Z at the Z gate (`Z_QUIESCENCE_PENDING`),
+        // or S3-F2 fix 2, an offline register's first document under the S7-2 fence (the BEGIN
+        // step, `OFFLINE_SESSION_BEGIN_PENDING`). The Z gate runs first in production.
+        S3Op::Core(op) => {
+            let z_gate = matches!(op, Op::OfflineZReport)
+                && s3
+                    .offline_z_quiescence(model)
+                    .is_some_and(|(_, blocked)| blocked);
+            let code = if z_gate {
+                "Z_QUIESCENCE_PENDING"
+            } else {
+                "OFFLINE_SESSION_BEGIN_PENDING"
+            };
+            let real = interp::run_op(ctx, op).await;
+            assert!(
+                matches!(&real, interp::RealOutcome::Refused(r) if r.contains(code)),
+                "slice 3 {label}: the model expects production to refuse {code} (in-flight \
+                 receipts of the current shift: {:?}, fence up: {}) but production answered \
+                 {real:?}",
+                s3.z_quiescence_pending(model),
+                model.fence_active
+            );
+            oracle::OpClass::ExpectedNoMutation
+        }
+    };
+    match class {
+        oracle::OpClass::ExpectedNoMutation => {
+            assert_eq!(
+                ctx.observed_doc_count().await,
+                doc_count_before,
+                "slice 3 {label}: a no-mutation op minted a document"
+            );
+            assert_eq!(
+                ctx.read_next_lnd().await,
+                next_lnd_before,
+                "slice 3 {label}: a no-mutation op allocated an lnd"
+            );
+            assert_eq!(
+                ctx.read_seed().await,
+                prior_tip,
+                "slice 3 {label}: a no-mutation op moved the chain seed"
+            );
+            assert_eq!(
+                ctx.send_calls(),
+                sends_before,
+                "slice 3 {label}: a no-mutation op reached the tax service's send"
+            );
+        }
+        oracle::OpClass::ExpectedNoIssuanceRow => {
+            assert!(
+                ctx.observed_doc_count().await <= doc_count_before + 1,
+                "slice 3 {label}: a refusal minted more than one non-issued row"
+            );
+            assert_eq!(
+                ctx.read_seed().await,
+                prior_tip,
+                "slice 3 {label}: a refusal moved the chain seed"
+            );
+        }
+        _ => {}
+    }
+    assert_eq!(
+        ctx.consumed_codes_count().await,
+        codes_before,
+        "slice 3 {label}: an online / non-document op consumed an offline code"
+    );
+    assert_eq!(
+        slice3::boundary_rows(ctx).await,
+        boundaries_before,
+        "slice 3 {label}: minted an offline-session BEGIN / END"
+    );
+    ext_postlude(ctx, model, st, &label, class).await;
+    s3.observe(model);
+    Some(class)
+}
+
+/// The tail of the per-op oracle stack ([`harness_step`]'s) for a slice-3 op: the reality-synced
+/// preconditions, D1 / D2 (lnd, shift, mode PREDICTED), the settled scan, the precondition
+/// adoption, and the peer-tip axis checks (phase A mismatches, phase C tip and peer mirrors).
+async fn ext_postlude(
+    ctx: &mut interp::FuzzCtx,
+    model: &mut RefModel,
+    st: &mut CrashState,
+    label: &str,
+    class: oracle::OpClass,
+) {
+    model.sync_held_reservation(&ctx.pool).await;
+    model.sync_fence_active(&ctx.pool).await;
+    assert_eq!(
+        model.next_lnd,
+        ctx.read_next_lnd().await,
+        "U1 D1 (slice 3): model next_lnd diverged from node_state.next_lnd on {label}"
+    );
+    assert_eq!(
+        model.shift_state,
+        ctx.read_shift_state().await,
+        "U1 D2 (slice 3): model shift_state diverged from node_state.shift_state on {label}"
+    );
+    assert_eq!(
+        model.mode,
+        ctx.read_node_mode().await,
+        "U1 D2 (slice 3): model mode diverged from node_state.mode on {label}"
+    );
+    if !st.pending_crash && !st.defer_scan && process_settled(&ctx.pool).await {
+        oracle::assert_clean(&ctx.pool).await;
+        if let Err(d) = oracle::check_mirrors(&ctx.pool).await {
+            panic!("mirror drift on {label}: {d:?}");
+        }
+        if let Err(d) = oracle::check_payload_hash_integrity(&ctx.pool).await {
+            panic!("payload-hash integrity (O3) on {label}: {d:?}");
+        }
+    }
+    let _ = class;
+    model.adopt_precondition(&ctx.pool).await;
+    if ctx.peer_diverged().is_none() {
+        let mismatches = ctx.peer_mismatches();
+        assert!(
+            mismatches.is_empty(),
+            "peer-tip axis (phase A) on {label}: outgoing document(s) disagreed with the peer's \
+             tip on a run that never diverged: {mismatches:#?}"
+        );
+    }
+    let real_tip = as_model_tip(ctx.real_tip_class().await);
+    let model_tip = model::model_tip_class(model.seed);
+    assert!(
+        model_tip == real_tip,
+        "peer-tip axis (phase C) on {label}: the model's MAC tip names {model_tip:?} but the real \
+         tip is {real_tip:?}"
+    );
+    if !model.peer_unknown {
+        let real_peer = as_model_tip(ctx.peer_tip_class().await);
+        let model_peer = model::model_tip_class(model.peer_tip);
+        assert!(
+            model_peer == real_peer,
+            "peer-tip axis (phase C) on {label}: the model's peer mirror names {model_peer:?} but \
+             the harness peer is on {real_peer:?}"
+        );
+    }
 }
 
 /// ONE generative step: run `op` on the (ctx, model) pair and hold EVERY per-op oracle.
@@ -6211,10 +6585,10 @@ async fn harness_step(
                         "B10: first-offline op must allocate EXACTLY 2 lnds \
                              (BEGIN + business): {op:?}"
                     );
-                    if let Err(d) = ctx
-                        .assert_b10_boundary_chain_linked(prior_tip.as_deref())
-                        .await
-                    {
+                    // Slice 3: the BEGIN THIS op interposed is the register's NEWEST one — with
+                    // several offline sessions the frozen interpreter's lowest-lnd reading names
+                    // the first session's BEGIN instead (`slice3::boundary_chain_linked`).
+                    if let Err(d) = slice3::boundary_chain_linked(ctx, prior_tip.as_deref()).await {
                         panic!("B10 boundary-chain divergence on {op:?}: {d}");
                     }
                 } else {
@@ -7096,6 +7470,473 @@ proptest! {
     fn harness_multi_fn_mixed_seeded(ops in strategy::multi_fn_op_sequence()) {
         drive_multi(&ops, true);
     }
+}
+
+// ── Fuzzer slice 3 (bd PRRO_GATE-hlk) — sessions, the tax service's -5, restarts, the release ──
+
+/// A slice-3 register as its scenario starts it: the fixture (+ offline codes through the
+/// operator's command on the online one), the cached cashier roles, and the three models.
+async fn s3_fixture(scenario: slice3::Scenario) -> (interp::FuzzCtx, RefModel, slice3::S3Model) {
+    let (ctx, model) = if scenario.offline_fixture() {
+        (
+            interp::FuzzCtx::new_offline_open_shift(slice3::S3_CODES).await,
+            RefModel::new_offline_open_shift(slice3::S3_CODES),
+        )
+    } else {
+        let ctx = interp::FuzzCtx::new_online_open_shift().await;
+        slice3::seed_codes(&ctx, slice3::S3_CODES).await;
+        let mut model = RefModel::new_online_open_shift();
+        model.codes_issued = slice3::S3_CODES;
+        (ctx, model)
+    };
+    let mut s3 = s3_model_for(&ctx).await;
+    s3.roles = slice3::seed_roles(&ctx).await;
+    slice3::enable_tax_service_session_rule(&ctx, &mut s3);
+    (ctx, model, s3)
+}
+
+/// Run a slice-3 case: the scenario's prefix, then `ops` — every step under the full harness.
+async fn run_s3_case(scenario: slice3::Scenario, ops: &[S3Op]) -> interp::FuzzCtx {
+    let (ctx, model, s3) = s3_fixture(scenario).await;
+    let mut steps = scenario.prefix();
+    steps.extend_from_slice(ops);
+    run_harness_s3(&steps, ctx, model, s3).await
+}
+
+fn drive_s3(scenario: slice3::Scenario, ops: &[S3Op]) {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let _ = run_s3_case(scenario, ops).await;
+    });
+}
+
+/// Two registers on one App / database: tenant 0 offline (its session, codes), tenant 1 online
+/// (with codes, so it can go offline too), both with the cashier roles.
+fn drive_s3_multi(ops: &[(usize, S3Op)]) {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let a = interp::FuzzCtx::new_offline_open_shift(slice3::S3_CODES).await;
+        let ma = RefModel::new_offline_open_shift(slice3::S3_CODES);
+        let mut sa = s3_model_for(&a).await;
+        sa.roles = slice3::seed_roles(&a).await;
+        let b = a.sibling_online_open_shift("4000000002").await;
+        slice3::seed_codes(&b, slice3::S3_CODES).await;
+        let mut mb = RefModel::new_online_open_shift().for_fn("4000000002");
+        mb.codes_issued = slice3::S3_CODES;
+        let mut sb = s3_model_for(&b).await;
+        sb.roles = slice3::seed_roles(&b).await;
+        slice3::enable_tax_service_session_rule(&a, &mut sa);
+        slice3::enable_tax_service_session_rule(&b, &mut sb);
+        let _ = run_harness_multi_s3(ops, vec![(a, ma, sa), (b, mb, sb)]).await;
+    });
+}
+
+fn s3_rt() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+}
+
+proptest! {
+    // Fuzzer slice 3 — its OWN regression files (its seeds decode through `s3_case` /
+    // `s3_multi_sequence`, not the single-FN `op_sequence`).
+    #![proptest_config(ProptestConfig {
+        cases: fuzz_cases(),
+        failure_persistence: Some(Box::new(FileFailurePersistence::Direct(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/invariant_fuzzer.slice3.regressions"
+        )))),
+        ..ProptestConfig::default()
+    })]
+
+    /// Every slice-3 scenario (a second offline session, a restart while offline / mid-drain, a
+    /// register the operator ruled on), then a flat stream over the existing alphabet plus
+    /// `GoOffline` and `ZBy`.
+    #[test]
+    fn harness_slice3(case in slice3::s3_case()) {
+        drive_s3(case.0, &case.1);
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: fuzz_cases(),
+        failure_persistence: Some(Box::new(FileFailurePersistence::Direct(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/invariant_fuzzer.slice3.multi.regressions"
+        )))),
+        ..ProptestConfig::default()
+    })]
+
+    /// The slice-3 alphabet across two registers on one database: a register going offline,
+    /// draining, going offline again or releasing its shift must not touch the other one.
+    #[test]
+    fn harness_slice3_multi_fn(ops in slice3::s3_multi_sequence()) {
+        drive_s3_multi(&ops);
+    }
+}
+
+/// The generator reaches every slice-3 intent and scenario (a generator that never emits an op
+/// gives its oracle no teeth).
+#[test]
+fn slice3_generator_emits_every_new_intent_and_scenario() {
+    let mut runner = TestRunner::deterministic();
+    let strat = slice3::s3_case();
+    let (mut go_offline, mut senior, mut plain) = (false, false, false);
+    let mut scenarios = std::collections::HashSet::new();
+    for _ in 0..512 {
+        let (scenario, ops) = strat.new_tree(&mut runner).unwrap().current();
+        scenarios.insert(format!("{scenario:?}"));
+        for op in ops {
+            match op {
+                S3Op::GoOffline => go_offline = true,
+                S3Op::ZBy { senior: true, .. } => senior = true,
+                S3Op::ZBy { senior: false, .. } => plain = true,
+                S3Op::Core(_) => {}
+            }
+        }
+    }
+    assert!(
+        go_offline && senior && plain,
+        "go_offline={go_offline} senior={senior} plain={plain}"
+    );
+    assert_eq!(scenarios.len(), 6, "every scenario drawn: {scenarios:?}");
+}
+
+/// Item 1 — a second offline session in one shift: its first document mints the session's OWN
+/// BEGIN (the identity oracle checks its request_id against the per-session derivation), the
+/// drain sends it first and mints the session's own END; the register comes back online with
+/// every document accepted. (RED with the former per-register BEGIN id: the session's sale goes
+/// out without a BEGIN — the model expects the BEGIN at the sale, the tax service answers `-5`.)
+#[test]
+fn slice3_second_offline_session_gets_its_own_begin_and_end() {
+    s3_rt().block_on(async {
+        let ctx = run_s3_case(
+            slice3::Scenario::SecondSession,
+            &[
+                S3Op::Core(Op::OfflineSell),
+                S3Op::Core(Op::GoOnline(DpsScript::ack_path())),
+            ],
+        )
+        .await;
+        assert_eq!(ctx.count_doc_type("OFFLINE_SESSION_BEGIN").await, 2);
+        assert_eq!(ctx.count_doc_type("OFFLINE_SESSION_END").await, 2);
+        assert_eq!(ctx.read_node_mode().await, NodeMode::Online);
+        let ledger = ctx.read_ledger().await;
+        assert!(
+            ledger.values().all(|s| *s == DocState::Ack),
+            "every document accepted: {ledger:?}"
+        );
+    });
+}
+
+/// Item 3 — a restart while offline (the start's inbox-reaper sweep moves the offline documents'
+/// inbox rows to DONE), then the drain: it finalizes every document and the register is online.
+#[test]
+fn slice3_restart_while_offline_then_the_drain_finalizes() {
+    s3_rt().block_on(async {
+        let ctx = run_s3_case(
+            slice3::Scenario::RestartOffline,
+            &[S3Op::Core(Op::GoOnline(DpsScript::ack_path()))],
+        )
+        .await;
+        assert_eq!(ctx.read_node_mode().await, NodeMode::Online);
+        let ledger = ctx.read_ledger().await;
+        assert!(
+            ledger.values().all(|s| *s == DocState::Ack),
+            "every document accepted: {ledger:?}"
+        );
+    });
+}
+
+/// Item 3 — a restart in the middle of a drain (the first document held at SENT, the rest still
+/// waiting), then the drain: it finishes and the register is online.
+#[test]
+fn slice3_restart_mid_drain_then_the_drain_finalizes() {
+    s3_rt().block_on(async {
+        let ctx = run_s3_case(
+            slice3::Scenario::RestartMidDrain,
+            &[S3Op::Core(Op::Drain(DpsScript::ack_path()))],
+        )
+        .await;
+        assert_eq!(ctx.read_node_mode().await, NodeMode::Online);
+        assert_eq!(ctx.read_shift_state().await, ShiftState::Opened);
+    });
+}
+
+/// Item 4 — the ruled register: a SENIOR cashier's Z releases the shift and closes it.
+#[test]
+fn slice3_senior_cashiers_z_after_the_ruling_closes_the_shift() {
+    s3_rt().block_on(async {
+        let ctx = run_s3_case(
+            slice3::Scenario::Ruled,
+            &[S3Op::ZBy {
+                senior: true,
+                script: DpsScript::ack_path(),
+            }],
+        )
+        .await;
+        assert_eq!(ctx.read_shift_state().await, ShiftState::Closed);
+        assert_eq!(ctx.read_node_mode().await, NodeMode::Online);
+    });
+}
+
+/// Item 4 — the ruled register: a PLAIN cashier's Z is refused and changes nothing; the shift
+/// stays in manual reconciliation.
+#[test]
+fn slice3_plain_cashiers_z_after_the_ruling_is_refused() {
+    s3_rt().block_on(async {
+        let ctx = run_s3_case(
+            slice3::Scenario::Ruled,
+            &[S3Op::ZBy {
+                senior: false,
+                script: DpsScript::ack_path(),
+            }],
+        )
+        .await;
+        assert_eq!(
+            ctx.read_shift_state().await,
+            ShiftState::RequiresManualReconciliation
+        );
+        assert_eq!(ctx.read_node_mode().await, NodeMode::GoingOnline);
+    });
+}
+
+/// Item 2 — the simulated tax service's own `-5`: an offline document that reaches it while no
+/// offline session is open on its side is refused, and production's drain escalates it (the
+/// 2026-12-09 rehearsal). Staged by a corruption (the second session's BEGIN forced to `ACK`, so
+/// the drain skips it) because a correct production never sends such a document — the rule's
+/// teeth have to be shown on a ledger production would not make.
+#[test]
+fn slice3_tax_service_refuses_an_offline_document_outside_its_session_with_minus_5() {
+    s3_rt().block_on(async {
+        let mut ctx = interp::FuzzCtx::new_offline_open_shift(slice3::S3_CODES).await;
+        let mut s3 = slice3::S3Model::default();
+        let _ = interp::run_op(&mut ctx, &Op::OfflineSell).await; // builds the tax service
+        slice3::enable_tax_service_session_rule(&ctx, &mut s3);
+        let _ = interp::run_op(&mut ctx, &Op::GoOnline(DpsScript::ack_path())).await;
+        assert_eq!(
+            ctx.read_node_mode().await,
+            NodeMode::Online,
+            "session 1 drained"
+        );
+        slice3::go_offline(&ctx).await.expect("go offline again");
+        let _ = interp::run_op(&mut ctx, &Op::OfflineSell).await;
+        let begin2: i64 = sqlx::query_scalar(
+            "SELECT MAX(lnd) FROM fiscal_documents WHERE doc_type = 'OFFLINE_SESSION_BEGIN'",
+        )
+        .fetch_one(&ctx.pool)
+        .await
+        .unwrap();
+        ctx.force_doc_state_by_lnd(begin2, "ACK").await;
+        let _ = interp::run_op(&mut ctx, &Op::GoOnline(DpsScript::ack_path())).await;
+        assert_eq!(
+            ctx.read_shift_state().await,
+            ShiftState::RequiresManualReconciliation,
+            "the tax service refused the session's sale (-5) and the drain escalated it"
+        );
+        assert_eq!(ctx.read_node_mode().await, NodeMode::StopMode);
+    });
+}
+
+/// Item 2 — the tax service's `-5` with NO model in the loop: two offline sessions, each drained,
+/// against a tax service that enforces its offline session. On a correct production the second
+/// session's sale follows its own BEGIN and the register comes back online; with one BEGIN per
+/// register (the #457 P1) the sale reaches the tax service outside any session, is refused `-5`,
+/// and the drain escalates — the shape of the 2026-12-09 rehearsal.
+#[test]
+fn slice3_second_session_drains_clean_against_the_session_enforcing_tax_service() {
+    s3_rt().block_on(async {
+        let mut ctx = interp::FuzzCtx::new_offline_open_shift(slice3::S3_CODES).await;
+        let mut s3 = slice3::S3Model::default();
+        slice3::enable_tax_service_session_rule(&ctx, &mut s3);
+        let _ = interp::run_op(&mut ctx, &Op::OfflineSell).await;
+        let _ = interp::run_op(&mut ctx, &Op::GoOnline(DpsScript::ack_path())).await;
+        slice3::go_offline(&ctx).await.expect("go offline again");
+        let _ = interp::run_op(&mut ctx, &Op::OfflineSell).await;
+        let _ = interp::run_op(&mut ctx, &Op::GoOnline(DpsScript::ack_path())).await;
+        let ledger = s3_ledger_lines(&ctx).await;
+        assert_eq!(
+            ctx.read_node_mode().await,
+            NodeMode::Online,
+            "the second session did not drain clean: {ledger:#?}"
+        );
+        assert_eq!(ctx.read_shift_state().await, ShiftState::Opened);
+    });
+}
+
+/// The ledger as `lnd doc_type state` lines (finding reports).
+async fn s3_ledger_lines(ctx: &interp::FuzzCtx) -> Vec<String> {
+    let rows: Vec<(i64, String, String)> = sqlx::query_as(
+        "SELECT lnd, doc_type, state FROM fiscal_documents WHERE fiscal_number = ? ORDER BY lnd",
+    )
+    .bind(ctx.fn_id())
+    .fetch_all(&ctx.pool)
+    .await
+    .unwrap();
+    rows.into_iter()
+        .map(|(l, t, s)| format!("{l} {t} {s}"))
+        .collect()
+}
+
+/// FINDING S3-F1 (slice 3, pending adjudication) — a REPLAY mints a document. The fuzzer's shrunk
+/// case: `(SecondSession, [DuplicateIdemKey])`, seed `cc 9e96ce8a…5f9a`. After one offline session
+/// drained and the register went offline again, a client retrying an EARLIER request (its inbox
+/// row `DONE`) is answered from the ledger — but `inline::run_staged` runs the lazy-BEGIN hoist
+/// (`ensure_offline_session_begin`) BEFORE `stage_acquire` sees the row is not `NEW`, so the
+/// replay mints the new session's BEGIN (a fiscal document, an offline code, a chain-seed move).
+/// The model's contract: a replay is a true no-op (frozen invariant #4).
+///
+/// Adjudicated 2026-12-11: a fuzzer artifact — production's ingress never hands the write path a
+/// row that is not NEW (a duplicate key is answered by `resolve_replay`). Kept as a documented
+/// repro of the write path's internal order, ignored for good.
+#[test]
+#[ignore = "S3-F1, fuzzer artifact (production never re-runs the write path on a DONE row): a replay on a fresh offline session mints its BEGIN"]
+fn finding_s3_f1_replay_on_a_fresh_offline_session_mints_nothing() {
+    s3_rt().block_on(async {
+        let mut ctx = interp::FuzzCtx::new_offline_open_shift(slice3::S3_CODES).await;
+        let _ = interp::run_op(&mut ctx, &Op::OfflineSell).await;
+        let _ = interp::run_op(&mut ctx, &Op::GoOnline(DpsScript::ack_path())).await;
+        slice3::go_offline(&ctx).await.expect("go offline again");
+        let before = s3_ledger_lines(&ctx).await;
+        let out = interp::run_op(&mut ctx, &Op::DuplicateIdemKey).await;
+        let after = s3_ledger_lines(&ctx).await;
+        assert_eq!(
+            after, before,
+            "the replay ({out:?}) changed the ledger: before {before:#?} after {after:#?}"
+        );
+    });
+}
+
+/// S3-F2 (fixed by #471) — the fuzzer's shrunk sequence `[CrashSend(Took), GoOffline,
+/// OnlineSell]` (multi-register lane, seed `cc 73caa094…0a3c`) used to open an offline session
+/// over a delivery still in flight, whose BEGIN the fence then aborted — a session that could never
+/// mint its BEGIN again. Now: going offline is refused while the crashed sale's delivery is in
+/// flight (the S7-2 fence) and writes nothing; the start turns the crash into a hold
+/// (`STOP_MODE`), the operator rules it not accepted, the register is `ONLINE` again — and then
+/// it goes offline and its first offline sale mints the session's own BEGIN (the per-session
+/// identity the model derives) and the sale, both `OFFLINE_LOCAL_ACK`.
+#[test]
+fn slice3_f2_going_offline_waits_for_the_delivery_in_flight() {
+    s3_rt().block_on(async {
+        let mut ctx = interp::FuzzCtx::new_online_open_shift().await;
+        slice3::seed_codes(&ctx, slice3::S3_CODES).await;
+        let crashed = interp::run_op(&mut ctx, &Op::CrashSend(PeerTruth::NotTook)).await;
+        assert!(
+            matches!(crashed, interp::RealOutcome::Crashed { .. }),
+            "{crashed:?}"
+        );
+        let refused = slice3::go_offline(&ctx).await;
+        assert!(
+            matches!(&refused, Err(e) if e.contains("DeliveryInFlight")),
+            "going offline over the delivery in flight: {refused:?}"
+        );
+        assert_eq!(ctx.read_node_mode().await, NodeMode::Online);
+        assert_eq!(
+            slice3::active_session_hex(&ctx).await,
+            None,
+            "nothing written"
+        );
+        let _ = interp::run_op(&mut ctx, &Op::Reboot).await;
+        assert_eq!(
+            ctx.read_node_mode().await,
+            NodeMode::StopMode,
+            "the start holds it"
+        );
+        let ruled = interp::run_op(
+            &mut ctx,
+            &Op::OperatorComplete(OperatorResolutionKind::NotAccepted),
+        )
+        .await;
+        assert_eq!(ctx.read_node_mode().await, NodeMode::Online, "{ruled:?}");
+        let session = slice3::go_offline(&ctx)
+            .await
+            .expect("going offline once the delivery is resolved");
+        let sale = interp::run_op(&mut ctx, &Op::OfflineSell).await;
+        assert!(
+            slice3::boundary_issued(&ctx, &session, false).await,
+            "the session's own BEGIN was minted with the sale ({sale:?}): {:#?}",
+            s3_ledger_lines(&ctx).await
+        );
+        assert_eq!(
+            ctx.count_doc_type("OFFLINE_SESSION_BEGIN").await,
+            1,
+            "one BEGIN, no ABORTED one"
+        );
+    });
+}
+
+/// S3-F2 fix 2 (#471) — should a register still be offline over a delivery in flight (the state
+/// fix 1 now prevents, written here as `go_offline` used to leave it), its first offline sale is
+/// refused `OFFLINE_SESSION_BEGIN_PENDING` BEFORE the session's BEGIN is minted: no BEGIN row at
+/// all, so no ABORTED BEGIN whose per-session identity the session could never mint again.
+#[test]
+fn slice3_f2_no_begin_is_minted_under_the_fence() {
+    s3_rt().block_on(async {
+        let mut ctx = interp::FuzzCtx::new_online_open_shift().await;
+        slice3::seed_codes(&ctx, slice3::S3_CODES).await;
+        let _ = interp::run_op(&mut ctx, &Op::Crash(Stage::Send)).await;
+        ctx.force_node_mode(NodeMode::Offline).await;
+        sqlx::query(
+            "INSERT INTO offline_sessions (offline_session_id, fiscal_number, state, opened_at) \
+             VALUES (?, ?, 'OPEN', '2026-12-11T00:00:00Z')",
+        )
+        .bind(&prro::db::models::ids::RequestId::new().as_bytes()[..])
+        .bind(ctx.fn_id())
+        .execute(&ctx.pool)
+        .await
+        .unwrap();
+        let sale = interp::run_op(&mut ctx, &Op::OfflineSell).await;
+        assert!(
+            matches!(&sale, interp::RealOutcome::Refused(r) if r.contains("OFFLINE_SESSION_BEGIN_PENDING")),
+            "the first offline sale under the fence: {sale:?}"
+        );
+        assert_eq!(
+            ctx.count_doc_type("OFFLINE_SESSION_BEGIN").await,
+            0,
+            "no BEGIN minted (and none ABORTED): {:#?}",
+            s3_ledger_lines(&ctx).await
+        );
+    });
+}
+
+/// S3-F3 (adjudicated 2026-12-11: production right, the model had the gap) — an online sale
+/// whose confirmation is pending (`[Ack, NotFound]`: SENT), then the register goes offline, then an
+/// offline Z: production's Z gate refuses it `Z_QUIESCENCE_PENDING` — an offline Z waits while an
+/// online receipt's fate is unknown — and mints NOTHING (the gate runs before the BEGIN hoist).
+/// Shrunk by the fuzzer in the multi-register lane: `[OnlineSell([Ack, NotFound]), GoOffline,
+/// OfflineZReport]`; the model now mirrors the gate (`S3Model::offline_z_quiescence`).
+#[test]
+fn slice3_offline_z_waits_for_an_unconfirmed_online_receipt() {
+    s3_rt().block_on(async {
+        let mut ctx = interp::FuzzCtx::new_online_open_shift().await;
+        slice3::seed_codes(&ctx, slice3::S3_CODES).await;
+        let _ = interp::run_op(
+            &mut ctx,
+            &Op::OnlineSell(DpsScript::send_ack_then_last_not_found()),
+        )
+        .await;
+        slice3::go_offline(&ctx).await.expect("go offline");
+        let before = s3_ledger_lines(&ctx).await;
+        let z = interp::run_op(&mut ctx, &Op::OfflineZReport).await;
+        let after = s3_ledger_lines(&ctx).await;
+        assert!(
+            matches!(&z, interp::RealOutcome::Refused(r) if r.contains("Z_QUIESCENCE_PENDING")),
+            "the offline Z over an unconfirmed online receipt: {z:?}; ledger {after:#?}"
+        );
+        assert_eq!(
+            after, before,
+            "the refused Z minted nothing (no BEGIN either)"
+        );
+        assert_eq!(ctx.read_shift_state().await, ShiftState::Opened);
+    });
 }
 
 /// Post-sign refusal MIRROR (deterministic pin for the seed-rare divergence the
