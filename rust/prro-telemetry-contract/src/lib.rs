@@ -56,20 +56,29 @@ pub struct Report {
     /// The period the counters cover.
     pub period: Period,
     pub gateway: Gateway,
+    #[serde(default)]
     pub host: Host,
+    #[serde(default)]
     pub process: Process,
+    #[serde(default)]
     pub registers: Vec<Register>,
+    #[serde(default)]
     pub counters: Counters,
     /// The journal rows new or changed since the previous report.
+    #[serde(default)]
     pub problems: Vec<Problem>,
+    #[serde(default)]
     pub crashes: Vec<Crash>,
+    #[serde(default)]
     pub log_errors: Vec<LogError>,
+    #[serde(default)]
     pub companions: Vec<Companion>,
     pub pc_clock: Option<PcClock>,
     /// Level 2 only (absent at level 1): the problem documents in full.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cases: Option<Vec<Case>>,
     /// Cases left out of this report by the caps.
+    #[serde(default)]
     pub cases_dropped: u64,
     /// "Повідомити про проблему" from the admin page, made since the previous report.
     #[serde(default)]
@@ -89,6 +98,7 @@ pub struct UserReport {
 /// unknown fields ignored). ADVISORY ONLY: the gateway shows it on the admin overview and
 /// does nothing else with it — there are no remote commands.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Advice {
     #[serde(default)]
     pub latest_version: Option<String>,
@@ -117,6 +127,7 @@ pub struct Gateway {
 
 /// This PC. Every field `null` when it could not be read.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Host {
     /// `windows`, `linux`, `macos`, …
     pub os_family: String,
@@ -147,6 +158,7 @@ pub struct Host {
 
 /// The gateway process.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Process {
     pub pid: u32,
     pub started_at: String,
@@ -190,12 +202,16 @@ pub struct Register {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Counters {
     /// Documents that reached a state in the period, by type × state.
+    #[serde(default)]
     pub documents: Vec<DocCount>,
     /// Refusals answered to the client in the period, by register and code.
+    #[serde(default)]
     pub refusals: Vec<CodeCount>,
     /// The tax service's non-OK answers in the period, by register and code.
+    #[serde(default)]
     pub tax_service_errors: Vec<CodeCount>,
     /// Wire round trip of accepted online sales in the period.
     pub online_sale_latency_ms: Option<Histogram>,
@@ -219,7 +235,9 @@ pub struct CodeCount {
 /// is everything above the last bound (`counts.len() == upper_bounds_ms.len() + 1`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Histogram {
+    #[serde(default)]
     pub upper_bounds_ms: Vec<u64>,
+    #[serde(default)]
     pub counts: Vec<u64>,
 }
 
@@ -270,6 +288,7 @@ pub struct Crash {
     /// Level 2 only.
     pub message: Option<String>,
     /// Frames as `symbol` / `file:line`, capped.
+    #[serde(default)]
     pub backtrace: Vec<String>,
     /// Whether the process ended with it (a task's panic leaves the process running).
     pub fatal: bool,
@@ -308,7 +327,9 @@ pub struct Companion {
     #[serde(default)]
     pub host: BTreeMap<String, Option<HostScalar>>,
     pub rss_bytes: Option<u64>,
+    #[serde(default)]
     pub counters: BTreeMap<String, u64>,
+    #[serde(default)]
     pub last_errors: Vec<CompanionError>,
 }
 
@@ -335,6 +356,7 @@ pub struct Case {
     pub fiscal_number: String,
     pub document: CaseDocument,
     /// The document before it in the register's chain (when the problem is about order).
+    #[serde(default)]
     pub neighbours: Vec<CaseDocument>,
     /// A part was cut to fit `[telemetry] max_case_bytes`.
     pub truncated: bool,
@@ -353,7 +375,9 @@ pub struct CaseDocument {
     pub command_json: Option<String>,
     /// The document XML we built (unsigned form).
     pub unsigned_xml: Option<String>,
+    #[serde(default)]
     pub state_history: Vec<StateEvent>,
+    #[serde(default)]
     pub tax_service_answers: Vec<Answer>,
 }
 
@@ -388,6 +412,22 @@ pub struct Pulse {
     /// In STOP_MODE or BLOCKED.
     pub registers_stopped: u32,
     pub consent_level: u8,
+    /// `start` — the first pulse after the service came up; `stopping` — the best-effort last
+    /// one of a graceful stop; `null` — an ordinary pulse. A gateway that stops sending pulses
+    /// without a `stopping` one has died (or its PC lost power / network).
+    #[serde(default)]
+    pub event: Option<PulseEvent>,
+}
+
+/// What a pulse marks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PulseEvent {
+    Start,
+    Stopping,
+    /// A value a newer sender knows and this reader does not.
+    #[serde(other)]
+    Other,
 }
 
 /// A related service's heartbeat file (`<companions_dir>/*.heartbeat.json`), rewritten by the
@@ -445,6 +485,48 @@ mod tests {
     }
 
     #[test]
+    fn an_envelope_with_an_extra_field_and_no_optional_sections_reads() {
+        let r: Report = serde_json::from_str(
+            r#"{"schema_version":1,"consent_level":1,"install_id":"ab","seq":3,
+                "sent_at":"2026-12-11T10:00:00Z",
+                "period":{"from":"2026-12-11T09:45:00Z","to":"2026-12-11T10:00:00Z"},
+                "gateway":{"version":"0.1.0","git_sha":null,"started_at":"2026-12-11T08:00:00Z",
+                           "uptime_s":7200,"a_new_field":[1,2]},
+                "from_the_future":{"x":1}}"#,
+        )
+        .unwrap();
+        assert_eq!(r.seq, 3);
+        assert!(r.registers.is_empty() && r.problems.is_empty() && r.crashes.is_empty());
+        assert!(r.cases.is_none() && r.user_reports.is_empty() && r.pc_clock.is_none());
+        assert_eq!(r.process, Process::default());
+        assert_eq!(r.cases_dropped, 0);
+        let p: Pulse = serde_json::from_str(
+            r#"{"schema_version":1,"install_id":"ab","seq":1,"sent_at":"t","version":"v",
+                "uptime_s":1,"registers_total":2,"registers_stopped":0,"consent_level":1,
+                "event":"stopping","more":true}"#,
+        )
+        .unwrap();
+        assert_eq!(p.event, Some(PulseEvent::Stopping));
+        let p: Pulse = serde_json::from_str(
+            r#"{"schema_version":1,"install_id":"ab","seq":1,"sent_at":"t","version":"v",
+                "uptime_s":1,"registers_total":2,"registers_stopped":0,"consent_level":1,
+                "event":"hibernating"}"#,
+        )
+        .unwrap();
+        assert_eq!(p.event, Some(PulseEvent::Other));
+        let a: Advice = serde_json::from_str(r#"{"latest_version":"0.2.0","x":1}"#).unwrap();
+        assert_eq!(
+            a,
+            Advice {
+                latest_version: Some("0.2.0".into()),
+                notice: None
+            }
+        );
+        let a: Advice = serde_json::from_str("{}").unwrap();
+        assert_eq!(a, Advice::default());
+    }
+
+    #[test]
     fn cases_are_absent_unless_present() {
         let pulse = Pulse {
             schema_version: SCHEMA_VERSION,
@@ -456,8 +538,10 @@ mod tests {
             registers_total: 1,
             registers_stopped: 0,
             consent_level: 1,
+            event: Some(PulseEvent::Start),
         };
         let text = serde_json::to_string(&pulse).unwrap();
         assert!(text.contains("\"schema_version\":1"));
+        assert!(text.contains("\"event\":\"start\""));
     }
 }

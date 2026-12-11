@@ -133,6 +133,7 @@ impl Runner {
                 )
                 .unwrap_or(0),
                 consent_level: level,
+                event: None,
             };
             if let Some(t) = self.target(c::PULSE_PATH, &secret, PULSE_TIMEOUT) {
                 let sent = send::post(&t, serde_json::to_vec(&pulse)?, false).await;
