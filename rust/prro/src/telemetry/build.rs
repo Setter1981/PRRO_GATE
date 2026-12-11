@@ -331,7 +331,7 @@ pub async fn build(pool: &SqlitePool, i: Inputs<'_>) -> anyhow::Result<Built> {
     let user_after = meta_i64(pool, "telemetry.user_report_seen").await?;
     let user_rows: Vec<(i64, String, String, String)> = sqlx::query_as(
         "SELECT report_id, created_at, fiscal_number, text FROM user_reports \
-         WHERE report_id > ? ORDER BY report_id LIMIT 50",
+         WHERE report_id > ? ORDER BY rowid LIMIT 50",
     )
     .bind(user_after)
     .fetch_all(pool)
@@ -525,7 +525,7 @@ async fn case_document(
         .unwrap_or_default();
     let history: Vec<(String, String, String)> = sqlx::query_as(
         "SELECT created_at, event_type, severity FROM audit_log \
-         WHERE entity_type = 'fiscal_document' AND entity_id = ? ORDER BY audit_id LIMIT 100",
+         WHERE entity_type = 'fiscal_document' AND entity_id = ? ORDER BY rowid LIMIT 100",
     )
     .bind(&entity)
     .fetch_all(pool)

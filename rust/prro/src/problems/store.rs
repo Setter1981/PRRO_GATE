@@ -108,10 +108,10 @@ const COLUMNS: &str = "problem_id, fingerprint, fiscal_number, source, kind, cod
 
 /// The journal, newest first; only `fiscal_number`'s rows when given.
 pub async fn list(pool: &SqlitePool, fiscal_number: Option<&str>) -> sqlx::Result<Vec<ProblemRow>> {
-    // ordering-justified: `problem_id` is unique — the tie-break makes the order total.
+    // Total: the final key is `rowid` (= `problem_id`, unique).
     let sql = format!(
         "SELECT {COLUMNS} FROM problems WHERE (?1 IS NULL OR fiscal_number = ?1) \
-         ORDER BY last_seen_at DESC, problem_id DESC LIMIT 1000"
+         ORDER BY last_seen_at DESC, rowid DESC LIMIT 1000"
     );
     sqlx::query_as(&sql)
         .bind(fiscal_number)
@@ -125,7 +125,7 @@ pub async fn changed_since(
     rev: i64,
     limit: i64,
 ) -> sqlx::Result<Vec<ProblemRow>> {
-    let sql = format!("SELECT {COLUMNS} FROM problems WHERE rev > ? ORDER BY rev ASC LIMIT ?");
+    let sql = format!("SELECT {COLUMNS} FROM problems WHERE rev > ? ORDER BY rev ASC, rowid ASC LIMIT ?");
     sqlx::query_as(&sql)
         .bind(rev)
         .bind(limit)

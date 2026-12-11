@@ -360,7 +360,7 @@ impl Journal {
                  WHERE audit_id > ?1 AND audit_id <= ?2 \
                    AND (severity IN ('WARNING','ERROR','CRITICAL') \
                         OR (event_type LIKE 'STAGE_SEND_%' AND event_type <> 'STAGE_SEND_RESULT')) \
-                 ORDER BY audit_id ASC LIMIT ?3",
+                 ORDER BY rowid ASC LIMIT ?3",
             )
             .bind(position)
             .bind(top)
@@ -483,7 +483,7 @@ impl Journal {
             .join(",");
         let stuck: Vec<(String, String, Vec<u8>)> = sqlx::query_as(&format!(
             "SELECT fiscal_number, state, document_id FROM fiscal_documents \
-             WHERE state IN ({states}) AND updated_at <= ? ORDER BY updated_at ASC LIMIT 500"
+             WHERE state IN ({states}) AND updated_at <= ? ORDER BY updated_at ASC, document_id ASC LIMIT 500"
         ))
         .bind(&cutoff)
         .fetch_all(&self.pool)
@@ -525,7 +525,7 @@ impl Journal {
         let held: Vec<(String, Vec<u8>)> = sqlx::query_as(
             "SELECT fiscal_number, document_id FROM delivery_reservation \
              WHERE state = 'OUTCOME_OBSERVED' AND apply_state = 'PENDING_APPLY' \
-               AND updated_at <= ? ORDER BY updated_at ASC LIMIT 500",
+               AND updated_at <= ? ORDER BY updated_at ASC, reservation_id ASC LIMIT 500",
         )
         .bind(&held_cutoff)
         .fetch_all(&self.pool)

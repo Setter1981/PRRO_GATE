@@ -87,7 +87,7 @@ pub(super) async fn page(
         esc(filter.as_deref().unwrap_or(""))
     ));
     let reports: Vec<(String, String, String)> = sqlx::query_as(
-        "SELECT created_at, fiscal_number, text FROM user_reports ORDER BY report_id DESC LIMIT 20",
+        "SELECT created_at, fiscal_number, text FROM user_reports ORDER BY rowid DESC LIMIT 20",
     )
     .fetch_all(&st.inner.main)
     .await
