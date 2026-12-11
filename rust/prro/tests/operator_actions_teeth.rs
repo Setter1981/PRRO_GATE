@@ -229,7 +229,16 @@ async fn each_mode_offers_its_buttons_and_every_form_carries_the_token() {
         let page = maintenance(&router, &cookie).await;
         assert_eq!(offered(&page.body), want, "{mode_now}: {}", page.body);
         assert_every_form_carries_the_token(&page.body, &csrf);
+        assert!(
+            !page.body.contains(NOTHING_TO_DO),
+            "{mode_now} has actions, so the page must not say there are none"
+        );
     }
+    // A mode with no button and no held document: the page says so in words.
+    set_mode(&stand.pool, "GOING_ONLINE").await;
+    let page = maintenance(&router, &cookie).await;
+    assert!(offered(&page.body).is_empty(), "{}", page.body);
+    assert!(page.body.contains(NOTHING_TO_DO), "{}", page.body);
     seed_pending(&stand.pool).await;
     let page = maintenance(&router, &cookie).await;
     assert_eq!(
@@ -249,8 +258,15 @@ async fn each_mode_offers_its_buttons_and_every_form_carries_the_token() {
         page.body
     );
     assert_every_form_carries_the_token(&page.body, &csrf);
+    assert!(
+        !page.body.contains(NOTHING_TO_DO),
+        "held documents have actions, so the page must not say there are none"
+    );
     service.stop().await;
 }
+
+/// What the maintenance page says when a register needs nothing.
+const NOTHING_TO_DO: &str = "Зараз для цієї каси дій немає.";
 
 /// The admin UI without the service (no action runner): the page says the actions are
 /// unavailable and offers none; a POST changes nothing.
