@@ -313,6 +313,13 @@ async fn main() {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(usize::MAX);
+    // `CORPUS_DIFF_FROM_SEQ`: drive only commands from this document number on — to resume a
+    // long run on a fresh register at a shift boundary (a SHIFT_OPEN). Receipts and Z reports
+    // depend only on their own shift; the drawer starts the shift empty.
+    let from_seq: u64 = std::env::var("CORPUS_DIFF_FROM_SEQ")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
     // The gateway's databases hold the real receipts too: by default they live beside the
     // output (the private corpus directory), never in a shared temp directory — a shared one
     // can be cleaned from under a long run. `CORPUS_DIFF_WORK` names another PRIVATE
@@ -370,6 +377,10 @@ async fn main() {
         let Some(command) = rec.get("command").filter(|c| !c.is_null()) else {
             continue;
         };
+        // Resume on a fresh register: start at a SHIFT_OPEN, skip everything before it.
+        if rec["seq"].as_u64().unwrap_or(0) < from_seq {
+            continue;
+        }
         if driven >= limit {
             break;
         }
