@@ -342,9 +342,9 @@ async fn update(
         Ok(b) => b,
         Err(refused) => return refused,
     };
-    let request: crate::update::controller::UpdateRequest = match serde_json::from_slice(&body) {
-        Ok(r) => r,
-        Err(_) => {
+    let request = match crate::update::controller::UpdateRequest::from_body(&body) {
+        Some(r) => r,
+        None => {
             return refuse(
                 &st,
                 StatusCode::BAD_REQUEST,

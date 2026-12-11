@@ -450,6 +450,17 @@ pub enum UpdateRequest {
 }
 
 impl UpdateRequest {
+    /// Parse a request body: exactly `{"command": "status" | "check" | "install"}` — any
+    /// other field is refused (serde ignores extra fields beside an internally tagged unit
+    /// variant, so it is checked here).
+    pub fn from_body(body: &[u8]) -> Option<Self> {
+        let value: serde_json::Value = serde_json::from_slice(body).ok()?;
+        if value.as_object().map(serde_json::Map::len) != Some(1) {
+            return None;
+        }
+        serde_json::from_value(value).ok()
+    }
+
     pub fn command(self) -> &'static str {
         match self {
             UpdateRequest::Status => "update status",
