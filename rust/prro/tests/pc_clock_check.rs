@@ -306,9 +306,97 @@ async fn a_gateway_with_demo_registers_only_asks_nothing() {
     .execute(&s.pool)
     .await
     .unwrap();
-    set_skew(&s, &clock, t0(), 0);
-    assert!(verdict(&s.check(&clock).await).is_some());
+    set_skew(&s, &clock, t0(), 3600);
+    assert_eq!(verdict(&s.check(&clock).await).unwrap().0, Verdict::Skewed);
     assert_eq!(s.requests().await, 1);
+
+    // Back to demo registers only: nothing to compare with, so no banner is kept up either.
+    sqlx::query("UPDATE fiscal_number_config SET fiscal_mode = 'test'")
+        .execute(&s.pool)
+        .await
+        .unwrap();
+    assert_eq!(s.check(&clock).await, Outcome::NothingToCheck);
+    assert_eq!(s.check.status(), Default::default());
+    assert_eq!(s.requests().await, 1);
+}
+
+/// The local clock moved back during the question: no verdict.
+#[tokio::test]
+async fn a_clock_that_moved_back_gives_no_verdict() {
+    let s = stand(&[(PROD_FN, "prod")]).await;
+    let clock = StepClock::new(t0(), -1_000);
+    s.server.set(t0());
+    let out = s.check(&clock).await;
+    assert!(matches!(out, Outcome::NoVerdict(_)), "{out:?}");
+    assert_eq!(s.check.status().last, None);
+}
+
+/// The loop as the service starts it: only with `[supervisor.dps] command_url` set and the
+/// check enabled; it asks the address at once, unsigned, and stops on shutdown.
+#[tokio::test]
+async fn the_service_runs_the_loop_only_with_an_address() {
+    async fn boot(dir: &std::path::Path, dps_extra: &str, tail: &str) -> prro::App {
+        let p = |name: &str| dir.join(name).display().to_string().replace('\\', "/");
+        let cfg = AppConfig::from_toml(&format!(
+            "app_name = \"prro\"\nversion = \"0.1.0\"\n\n[database]\ndb_path = \"{}\"\n\
+             secure_db_path = \"{}\"\n\n[admin_ui]\nenabled = false\nlisten = \"127.0.0.1:8081\"\n\n\
+             [supervisor]\nenabled = true\n\n[supervisor.dps]\n\
+             endpoint = \"https://fs.example.invalid:8443\"\n{dps_extra}\n{tail}",
+            p("main.db"),
+            p("secure.db"),
+        ))
+        .unwrap();
+        let app = prro::App::boot(cfg).await.unwrap();
+        sqlx::query(
+            "INSERT INTO fiscal_number_config(fiscal_number, tax_number, fiscal_mode) \
+             VALUES (?, '12345678', 'prod')",
+        )
+        .bind(PROD_FN)
+        .execute(app.db())
+        .await
+        .unwrap();
+        app
+    }
+    let stub = MockServer::start().await;
+    Mock::given(any())
+        .respond_with(ServerClock(Arc::new(Mutex::new(Utc::now()))))
+        .mount(&stub)
+        .await;
+    let url = format!("command_url = \"{}/fs/cmd\"", stub.uri());
+    let (_tx, rx) = tokio::sync::watch::channel(false);
+
+    let dir = tempfile::tempdir().unwrap();
+    let app = boot(dir.path(), "", "").await;
+    assert!(clock_check::spawn_if_configured(&app, ClockCheck::default(), rx.clone()).is_none());
+    drop(app);
+
+    let dir = tempfile::tempdir().unwrap();
+    let app = boot(dir.path(), &url, "[clock_check]\nenabled = false\n").await;
+    assert!(clock_check::spawn_if_configured(&app, ClockCheck::default(), rx.clone()).is_none());
+    drop(app);
+    assert!(stub.received_requests().await.unwrap().is_empty());
+
+    let dir = tempfile::tempdir().unwrap();
+    let app = boot(dir.path(), &url, "").await;
+    let check = ClockCheck::default();
+    let (tx, rx) = tokio::sync::watch::channel(false);
+    let handle = clock_check::spawn_if_configured(&app, check.clone(), rx).expect("runs");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while check.status().last.is_none() {
+        assert!(tokio::time::Instant::now() < deadline, "no check at start");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(check.status().last.unwrap().verdict, Verdict::OnTime);
+    let requests = stub.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].url.path(), "/fs/cmd");
+    assert_eq!(&requests[0].body[..], br#"{"Command":"ServerState"}"#);
+    tx.send(true).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), handle)
+        .await
+        .expect("the loop stops on shutdown")
+        .unwrap()
+        .unwrap();
 }
 
 #[tokio::test]
