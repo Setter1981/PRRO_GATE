@@ -26,6 +26,10 @@ members = [
     # (already resolved via `prro`), so it adds NO new crate to the lock and is
     # NOT in prro-domain's dependency closure (the purity gate is unaffected).
     "xtask",
+    # The telemetry wire contract (serde types only) between the gateway's telemetry client
+    # and the developer's collector service — both depend on it. Not one of the CS-1d
+    # boundary crates.
+    "prro-telemetry-contract",
 ]
 
 # Profiles apply ONLY from the workspace root — the [profile.release]
