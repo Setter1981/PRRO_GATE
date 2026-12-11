@@ -100,7 +100,11 @@ pub async fn make_room(st: &AppState) -> sqlx::Result<bool> {
             (None, Some(_)) => CASES_OLDEST,
             _ => RAW_OLDEST,
         };
-        evicted += sqlx::query(sql).execute(&st.pool).await?.rows_affected();
+        let n = sqlx::query(sql).execute(&st.pool).await?.rows_affected();
+        if n == 0 {
+            break; // nothing left to evict (never loop)
+        }
+        evicted += n;
         used = db_used_bytes(&st.pool).await?;
     }
     if evicted > 0 {
