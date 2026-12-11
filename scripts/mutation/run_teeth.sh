@@ -65,7 +65,37 @@ write_stub_cargo() {
 for a in "$@"; do [ "$a" = "--list" ] && LISTING=1; done
 for a in "$@"; do [ "$a" = "--in-diff" ] && IN_DIFF=1; done
 for a in "$@"; do [ "$a" = "--shard" ] && SHARDED=1; done
+# Like cargo-mutants 27.1.0 (checked with `cargo mutants --list --in-place -j 1`): the worker
+# count cannot be combined with --in-place — an argument error, before anything runs.
+for a in "$@"; do case "$a" in --in-place) IN_PLACE=1 ;; -j|--jobs|--jobs=*) JOBS_ARG=1 ;; esac; done
+if [ "${IN_PLACE:-0}" = 1 ] && [ "${JOBS_ARG:-0}" = 1 ]; then
+  echo "error: the argument '--in-place' cannot be used with '--jobs <JOBS>'" >&2
+  exit 2
+fi
+# The run's ONE mutant, per scenario — `--list` must name the same mutant the run reports,
+# or the selected path rightly refuses (exit 6: verdicts for a different set of mutants).
+case "${TEETH_SCENARIO:-clean}" in
+  new_survivor)   NAME='prro/src/a.rs:9:9: replace brand_new with 0' ;;
+  known_survivor) NAME='prro/src/a.rs:5:5: replace known_gap with 0' ;;
+  *)              NAME='prro/src/a.rs:1:1: replace x with y' ;;
+esac
+# A SELECTED run (per-mutant test selection) passes the chosen targets as --cargo-arg; the
+# full-suite re-run of its survivors does not.
+SELECTED_RUN=0
+for a in "$@"; do case "$a" in --cargo-arg=*) SELECTED_RUN=1 ;; esac; done
+prev=""; OUTDIR="."; DIFF=""
+for a in "$@"; do
+  [ "$prev" = "-o" ] && OUTDIR="$a"
+  [ "$prev" = "--in-diff" ] && DIFF="$a"
+  prev="$a"
+done
 if [ "${LISTING:-0}" = 1 ]; then
+  printf '%s\n' "$*" >> "${TEETH_LIST_WITNESS:-/dev/null}"
+  # A zero-mutant diff lists nothing for the REAL diff; the liveness probe's synthesised diff
+  # (a temp file) still matches in `live` mode.
+  if [ "${TEETH_SCENARIO:-clean}" = zero_mutants ] && [ "$DIFF" = /tmp/mutation.diff ]; then
+    exit 0
+  fi
   # A SHARDED listing answers "how many of this diff's mutants are MINE". Two knobs:
   # the shard is genuinely empty, or the tool rejects the flag outright.
   if [ "${SHARDED:-0}" = 1 ]; then
@@ -75,10 +105,10 @@ if [ "${LISTING:-0}" = 1 ]; then
     esac
   fi
   case "${TEETH_PROBE:-live}" in
-    live)        printf '%s\n' 'prro/src/a.rs:1:1: replace x with y' ;;
+    live)        printf '%s\n' "$NAME" ;;
     # The mechanism is dead: enumeration works, `--in-diff` matches nothing. This is the
     # exact shape of the three-week vacuity — and the shape `total == 0` used to hide.
-    dead_indiff) [ "${IN_DIFF:-0}" = 1 ] || printf '%s\n' 'prro/src/a.rs:1:1: replace x with y' ;;
+    dead_indiff) [ "${IN_DIFF:-0}" = 1 ] || printf '%s\n' "$NAME" ;;
     # The tool cannot see the crate at all (features / manifest / layout broken).
     blind)       : ;;
   esac
@@ -89,8 +119,8 @@ fi
 printf '%s\n' "${CARGO_TARGET_DIR:-<unset>}" > "${TEETH_TARGET_WITNESS:-/dev/null}"
 printf '%s\n' "${TMPDIR:-<unset>}" > "${TEETH_TMPDIR_WITNESS:-/dev/null}"
 # Sharding witness: the exact arguments the gate handed to the real run.
-printf '%s\n' "$*" > "${TEETH_ARGV_WITNESS:-/dev/null}"
-out="mutants.out"
+printf '%s\n' "$*" >> "${TEETH_ARGV_WITNESS:-/dev/null}"
+out="$OUTDIR/mutants.out"
 mkdir -p "$out"
 : > "$out/caught.txt"
 : > "$out/missed.txt"
@@ -98,23 +128,54 @@ mkdir -p "$out"
 : > "$out/timeout.txt"
 case "${TEETH_SCENARIO:-clean}" in
   clean)
-    printf '%s\n' 'prro/src/a.rs:1:1: replace x with y' > "$out/caught.txt"
+    printf '%s\n' "$NAME" > "$out/caught.txt"
     cat > "$out/outcomes.json" <<'J'
 {"total_mutants":1,"caught":1,"missed":0,"timeout":0,"unviable":0,
  "outcomes":[{"scenario":"Baseline","summary":"Success"}]}
 J
     ;;
-  new_survivor)
-    printf '%s\n' 'prro/src/a.rs:9:9: replace brand_new with 0' > "$out/missed.txt"
+  new_survivor|survivor)
+    # `survivor` is the same finding on line 1, where an item holds it — so the selected
+    # path selects tests for it and must CONFIRM it on the full suite before going RED.
+    printf '%s\n' "$NAME" > "$out/missed.txt"
     cat > "$out/outcomes.json" <<'J'
 {"total_mutants":1,"caught":0,"missed":1,"timeout":0,"unviable":0,
  "outcomes":[{"scenario":"Baseline","summary":"Success"}]}
 J
     ;;
   known_survivor)
-    printf '%s\n' 'prro/src/a.rs:5:5: replace known_gap with 0' > "$out/missed.txt"
+    printf '%s\n' "$NAME" > "$out/missed.txt"
     cat > "$out/outcomes.json" <<'J'
 {"total_mutants":1,"caught":0,"missed":1,"timeout":0,"unviable":0,
+ "outcomes":[{"scenario":"Baseline","summary":"Success"}]}
+J
+    ;;
+  gap)
+    # The selection missed the killer: the selected tests let the mutant live, the full
+    # suite kills it. The verdict must be the full suite's (caught), reported as a gap.
+    if [ "$SELECTED_RUN" = 1 ]; then printf '%s\n' "$NAME" > "$out/missed.txt"
+    else printf '%s\n' "$NAME" > "$out/caught.txt"; fi
+    cat > "$out/outcomes.json" <<'J'
+{"total_mutants":1,"caught":0,"missed":1,"timeout":0,"unviable":0,
+ "outcomes":[{"scenario":"Baseline","summary":"Success"}]}
+J
+    ;;
+  stray_field)
+    # cargo-mutants 27.1.0 ignores --re for struct-field deletions, so a pinned run can also
+    # report one it was not asked for. Its verdict belongs to its own leg: ignored here.
+    printf '%s\n' "$NAME" > "$out/caught.txt"
+    printf '%s\n' 'prro/src/a.rs:1:1: delete field x from struct S expression in a' > "$out/missed.txt"
+    cat > "$out/outcomes.json" <<'J'
+{"total_mutants":2,"caught":1,"missed":1,"timeout":0,"unviable":0,
+ "outcomes":[{"scenario":"Baseline","summary":"Success"}]}
+J
+    ;;
+  dropped)
+    # The run reports a verdict for a DIFFERENT mutant than it was asked to test (a --re
+    # that matched the wrong thing): the assigned mutant was never tested.
+    printf '%s\n' 'prro/src/a.rs:7:7: replace other with 1' > "$out/caught.txt"
+    cat > "$out/outcomes.json" <<'J'
+{"total_mutants":1,"caught":1,"missed":0,"timeout":0,"unviable":0,
  "outcomes":[{"scenario":"Baseline","summary":"Success"}]}
 J
     ;;
@@ -164,6 +225,10 @@ run_case() {
   local R; R="$(mktemp -d)"
   mkdir -p "$R/rust/prro/src" "$R/docs/mutation/baseline" "$R/scripts/mutation" "$R/bin"
   cp "$GATE_SRC" "$R/scripts/mutation/run.sh"
+  [ -n "${TEETH_NO_SELECTOR:-}" ] || cp "$REAL_DIR/select_tests.py" "$R/scripts/mutation/select_tests.py"
+  mkdir -p "$R/rust/prro/tests"
+  printf 'use prro::a;\n#[test]\nfn t() { a::a(); }\n' > "$R/rust/prro/tests/t_a.rs"
+  printf '#[test]\nfn t() {}\n' > "$R/rust/prro/tests/t_other.rs"
   # T3 mutates the gate itself — the canary for the defect that started all this.
   [ -n "$mutate" ] && sed -i "$mutate" "$R/scripts/mutation/run.sh"
   printf '%s' "$baseline" > "$R/docs/mutation/baseline/survivors.txt"
@@ -179,6 +244,8 @@ run_case() {
     git update-ref refs/remotes/origin/main HEAD
     # A real, non-empty prro/src diff so the gate reaches cargo-mutants.
     printf 'fn a() { let _ = 1 > 0; }\n' > rust/prro/src/a.rs
+    # CI tests a checkout of the PR: the change is COMMITTED (what --in-place requires).
+    if [ -n "${TEETH_COMMIT_CHANGE:-}" ]; then git add -A; git commit -qm change; fi
   )
 
   local rc=0
@@ -187,9 +254,10 @@ run_case() {
   ( cd "$R" && PATH="$R/bin:$PATH" TEETH_SCENARIO="$scenario" TEETH_PROBE="$probe" \
       CARGO_TARGET_DIR="$R/shared-target" TEETH_TARGET_WITNESS="$R/target_witness" \
       TMPDIR="$R/ramdisk-pretend" TEETH_TMPDIR_WITNESS="$R/tmpdir_witness" \
-      TEETH_ARGV_WITNESS="$R/argv_witness" \
+      TEETH_ARGV_WITNESS="$R/argv_witness" TEETH_LIST_WITNESS="$R/list_witness" \
       env $extra_env bash scripts/mutation/run.sh "$mode" 1 ) > "$R/out.log" 2>&1 || rc=$?
   LAST_ARGV_WITNESS="$(cat "$R/argv_witness" 2>/dev/null || echo '<never-invoked>')"
+  LAST_LIST_WITNESS="$(cat "$R/list_witness" 2>/dev/null || echo '<never-listed>')"
   LAST_OUT="$(cat "$R/out.log" 2>/dev/null || true)"
   LAST_TARGET_WITNESS="$(cat "$R/target_witness" 2>/dev/null || echo '<never-invoked>')"
   LAST_TMPDIR_WITNESS="$(cat "$R/tmpdir_witness" 2>/dev/null || echo '<never-invoked>')"
@@ -207,24 +275,26 @@ run_case() {
 }
 
 KNOWN='prro/src/a.rs:5:5: replace known_gap with 0'
-
-run_case "T1 clean run, no new survivor -> gate PASSES" 0 clean ""
-run_case "T2 NEW survivor vs baseline -> RED" 1 new_survivor ""
+# Every guard case runs twice: the unselected path (MUTATION_SELECT=0, as before) and the
+# per-mutant selection path (bd PRRO_GATE-a0d) — which must refuse exactly the same way.
+for SELMODE in 0 1; do
+run_case "[select=$SELMODE] T1 clean run, no new survivor -> gate PASSES" 0 clean "" "" live "MUTATION_SELECT=$SELMODE"
+run_case "[select=$SELMODE] T2 NEW survivor vs baseline -> RED" 1 new_survivor "" "" live "MUTATION_SELECT=$SELMODE"
 # T3: strip `--relative`, exactly as the gate shipped for three weeks. The diff
 # then carries repo-relative paths and the self-check must refuse to proceed —
 # WITHOUT it this case exits 0, which is the bug in one line.
-run_case "T3 --relative dropped -> refuses (repo-relative paths)" 2 clean "" \
-  's/git diff --relative "\$BASE_REF"/git diff "$BASE_REF"/'
-run_case "T4 unmutated baseline failed -> refuses (vacuity guard)" 3 baseline_failed ""
-run_case "T5 mutants found but none tested -> refuses (vacuity guard)" 3 found_none_tested ""
-run_case "T6 zero mutants legitimately -> gate PASSES (guard must not over-fire)" 0 zero_mutants ""
-run_case "T7 baseline-KNOWN survivor still surviving -> gate PASSES (ratchet)" 0 known_survivor "$KNOWN
-"
+run_case "[select=$SELMODE] T3 --relative dropped -> refuses (repo-relative paths)" 2 clean "" \
+  's/git diff --relative "\$BASE_REF"/git diff "$BASE_REF"/' live "MUTATION_SELECT=$SELMODE"
+run_case "[select=$SELMODE] T4 unmutated baseline failed -> refuses (vacuity guard)" 3 baseline_failed "" "" live "MUTATION_SELECT=$SELMODE"
+run_case "[select=$SELMODE] T5 mutants found but none tested -> refuses (vacuity guard)" 3 found_none_tested "" "" live "MUTATION_SELECT=$SELMODE"
+run_case "[select=$SELMODE] T6 zero mutants legitimately -> gate PASSES (guard must not over-fire)" 0 zero_mutants "" "" live "MUTATION_SELECT=$SELMODE"
+run_case "[select=$SELMODE] T7 baseline-KNOWN survivor still surviving -> gate PASSES (ratchet)" 0 known_survivor "$KNOWN
+" "" live "MUTATION_SELECT=$SELMODE"
 # T10 — cargo-mutants DIED before writing outcomes.json. The vacuity guard reads that
 # file, so without an explicit arm the whole check is skipped and the verdict falls
 # through to an empty missed.txt: fail-OPEN. That is exactly how #376 produced a green
 # 24-second "OK" from a run that tested nothing (a recursive tree copy, my own bug).
-run_case "T10 cargo-mutants died, no outcomes.json -> refuses" 4 died_no_outcomes ""
+run_case "[select=$SELMODE] T10 cargo-mutants died, no outcomes.json -> refuses" 4 died_no_outcomes "" "" live "MUTATION_SELECT=$SELMODE"
 # T11/T12 — bd PRRO_GATE-1rw item 2: "zero mutants" must never again read as "pass".
 #
 # T6 above pins the legitimate zero (a comment-only diff mutates nothing) and must STAY
@@ -232,8 +302,9 @@ run_case "T10 cargo-mutants died, no outcomes.json -> refuses" 4 died_no_outcome
 # the OTHER zero: the one the mechanism produced. T11 is the three-week defect's own
 # shape (enumeration fine, `--in-diff` matches nothing); T12 is the blunter case where
 # the tool cannot see the crate at all. The pair is what makes T6 safe to keep.
-run_case "T11 zero mutants because --in-diff matched nothing -> refuses" 5 zero_mutants "" "" dead_indiff
-run_case "T12 zero mutants and prro/src not enumerable at all -> refuses" 5 zero_mutants "" "" blind
+run_case "[select=$SELMODE] T11 zero mutants because --in-diff matched nothing -> refuses" 5 zero_mutants "" "" dead_indiff "MUTATION_SELECT=$SELMODE"
+run_case "[select=$SELMODE] T12 zero mutants and prro/src not enumerable at all -> refuses" 5 zero_mutants "" "" blind "MUTATION_SELECT=$SELMODE"
+done
 
 # T8 — the gate must ISOLATE its build directory (bd PRRO_GATE-9g5, P1).
 #
@@ -297,9 +368,9 @@ never_ran() { [ "$LAST_ARGV_WITNESS" = "<never-invoked>" ]; }
 # T13 — the shard spec must actually REACH cargo-mutants. A gate that accepted the
 # variable and then ran the whole diff in every leg would be correct but useless; one
 # that dropped it in some legs would leave mutants untested.
-run_case "T13 MUTATION_SHARD=1/3 -> gate PASSES" 0 clean "" "" live "MUTATION_SHARD=1/3"
+run_case "T13 MUTATION_SHARD=1/3 -> gate PASSES" 0 clean "" "" live "MUTATION_SHARD=1/3 MUTATION_SELECT=0"
 check    "T13 ...and '--shard 1/3' reached cargo-mutants" argv_has "--shard 1/3"
-run_case "T13b no MUTATION_SHARD -> gate PASSES" 0 clean ""
+run_case "T13b no MUTATION_SHARD -> gate PASSES" 0 clean "" "" live "MUTATION_SELECT=0"
 check    "T13b ...and NO '--shard' reached cargo-mutants (unsharded stays unsharded)" \
   bash -c '! case "$1" in *--shard*) true ;; *) false ;; esac' _ "$LAST_ARGV_WITNESS"
 
@@ -332,6 +403,54 @@ run_case "T18 MUTATION_SHARD with mode=full -> refuses (usage)" 2 clean "" "" li
 # swallow that (`|| true`) into an empty diff -> "nothing to mutate" -> exit 0.
 run_case "T19 MUTATION_BASE does not resolve -> refuses" 2 clean "" "" live "MUTATION_BASE=refs/does/not/exist"
 check    "T19 ...and nothing was run" never_ran
+
+# ── PER-MUTANT TEST SELECTION (bd PRRO_GATE-a0d) ─────────────────────────────────
+# The selection may make a mutant look like a survivor (its killer was not selected); it
+# must never make the gate pass or fail differently from the full suite. Pinned here.
+list_has() { case "$LAST_LIST_WITNESS" in *"$1"*) true ;; *) false ;; esac; }
+argv_last() { printf '%s\n' "$LAST_ARGV_WITNESS" | tail -1; }
+
+# S1 — the selection reaches cargo-mutants: the target that names the mutated module, not
+# the one that does not, and the mutant by exact name.
+run_case "S1 selection on, clean -> gate PASSES" 0 clean ""
+check    "S1 ...the selected target reached cargo-mutants" argv_has "--cargo-arg=--test=t_a"
+check    "S1 ...the unrelated target did not" bash -c '! case "$1" in *t_other*) true ;; *) false ;; esac' _ "$LAST_ARGV_WITNESS"
+check    "S1 ...and the mutant was named exactly (--re ^…$)" argv_has '--re ^prro/src/a\.rs:1:1: replace x with y$'
+# S2 — a SELECTION GAP: missed on the selected tests, killed by the full suite. The verdict is
+# the full suite's, and the gap is reported (that is the selection rule's ongoing validation).
+run_case "S2 selection gap -> full-suite verdict (caught) -> gate PASSES" 0 gap ""
+check    "S2 ...reported as a selection gap" out_has "selection gap"
+check    "S2 ...and the re-run was the FULL suite (no --cargo-arg)" bash -c '! case "$1" in *--cargo-arg*) true ;; *) false ;; esac' _ "$(argv_last)"
+# S3 — a real survivor survives the full-suite re-run too: RED, as on the unselected path.
+run_case "S3 survivor confirmed on the full suite -> RED" 1 survivor ""
+check    "S3 ...it first ran on its selected tests" argv_has "--cargo-arg=--test=t_a"
+check    "S3 ...and the confirming run was the FULL suite" bash -c '! case "$1" in *--cargo-arg*) true ;; *) false ;; esac' _ "$(argv_last)"
+# S4 — a run that reports a verdict for a mutant it was NOT asked about leaves the assigned
+# one untested. Never "nothing survived".
+run_case "S4 verdicts for a different mutant than assigned -> refuses" 6 dropped ""
+# S8 — a stray struct-field mutant (not pinnable by --re) next to the assigned one: allowed,
+# and its verdict is not this run's to count.
+run_case "S8 stray struct-field mutant from an unpinnable --re -> gate PASSES" 0 stray_field ""
+check    "S8 ...and the mutants were pinned by a synthetic diff of their lines" argv_has "--in-diff /"
+# S5 — MUTATION_SELECT=0 is the old behaviour: no target selection anywhere.
+run_case "S5 MUTATION_SELECT=0 -> gate PASSES" 0 clean "" "" live "MUTATION_SELECT=0"
+check    "S5 ...and no --cargo-arg reached cargo-mutants" bash -c '! case "$1" in *--cargo-arg*) true ;; *) false ;; esac' _ "$LAST_ARGV_WITNESS"
+run_case "S5b MUTATION_SELECT=2 -> refuses (usage)" 2 clean "" "" live "MUTATION_SELECT=2"
+# S6 — sharded + selected: the leg's mutants come from `--list --shard k/n`.
+run_case "S6 selection + MUTATION_SHARD=1/3 -> gate PASSES" 0 clean "" "" live "MUTATION_SHARD=1/3"
+check    "S6 ...the leg's list was asked for shard 1/3" list_has "--shard 1/3"
+check    "S6 ...and the run named the leg's mutant" argv_has "--re ^prro/src/a"
+# S9 — in place (what CI runs): cargo-mutants refuses a worker count with --in-place, so the
+# selected and the re-run invocations must carry --in-place and no -j.
+TEETH_COMMIT_CHANGE=1 run_case "S9 MUTATION_IN_PLACE=1 -> gate PASSES" 0 clean "" "" live "MUTATION_IN_PLACE=1"
+check    "S9 ...ran in place" argv_has "--in-place"
+check    "S9 ...without a worker count" bash -c '! case "$1" in *"-j "*|*--jobs*) true ;; *) false ;; esac' _ "$LAST_ARGV_WITNESS"
+TEETH_COMMIT_CHANGE=1 run_case "S9b MUTATION_IN_PLACE=1, a selection gap -> full-suite re-run in place -> PASSES" 0 gap "" "" live "MUTATION_IN_PLACE=1"
+check    "S9b ...the re-run ran in place too" bash -c 'case "$1" in *--in-place*) true ;; *) false ;; esac' _ "$(argv_last)"
+# S7 — the analysis cannot run: fall back to the FULL suite, never to fewer tests.
+TEETH_NO_SELECTOR=1 run_case "S7 selector missing -> full suite -> gate PASSES" 0 clean ""
+check    "S7 ...said so" out_has "falling back to the full suite"
+check    "S7 ...and ran without --cargo-arg" bash -c '! case "$1" in *--cargo-arg*) true ;; *) false ;; esac' _ "$LAST_ARGV_WITNESS"
 
 echo "── mutation-gate teeth: $PASS passed, $FAILED failed ──"
 [ "$FAILED" -eq 0 ]
