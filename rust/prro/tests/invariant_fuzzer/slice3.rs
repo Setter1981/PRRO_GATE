@@ -1,0 +1,808 @@
+//! Fuzzer slice 3 (bd `PRRO_GATE-hlk`) — the offline-session lifecycle and the shift release the
+//! 2026-12-09 rehearsal and #457 / #459 made real:
+//!
+//! 1. **Going offline again** ([`S3Op::GoOffline`]) — production's own entry
+//!    (`prro::admin::go_offline`, the machinery the automatic entry shares), so a register can
+//!    live through a SECOND (and later) offline session in one shift. Each session carries its
+//!    own BEGIN / END; the model derives their identity per session the way production does
+//!    ([`begin_request_id`] / [`end_request_id`]) and the harness checks every BEGIN / END row
+//!    production mints against it.
+//! 2. **The tax service refuses an offline document outside its session** with `-5` — the
+//!    simulated DPS's own rule (`common::scripted_dps`, `PeerLedger::session_reject`); never fired
+//!    on a correct production, it turns a regression of #457 into a drain reject the model never
+//!    predicted.
+//! 3. **A restart while offline / mid-drain** — the fuzzer's `Reboot` now ends with production's
+//!    boot inbox-reaper sweep (`tip_guard::start_one_fn`); the scenarios below put it in front of a
+//!    drain.
+//! 4. **A Z by a senior / a plain cashier after the operator's ruling** ([`S3Op::ZBy`]) — the
+//!    #459 release (`services::reconciliation::shift_release`), predicted from its FULL
+//!    precondition list P1–P10 ([`S3Model::predict_z_by`]) with the cashier roles held by the
+//!    model.
+//!
+//! **Why a module of its own.** The reference model (`model.rs`) and the interpreter
+//! (`interp.rs`) are CS-1 frozen (`cs1_test_provenance.rs`, `CS1_MODIFIED_FILES`), and both match
+//! on `Op` exhaustively — a new `Op` variant cannot compile without editing them. So the new ops
+//! form their own alphabet ([`S3Op`], whose `Core` arm carries every existing op unchanged), the
+//! model logic for them lives in [`S3Model`] (which moves the frozen `RefModel`'s public fields,
+//! exactly as a model arm would), and their interpreter arms live here, driving production through
+//! the same tax-service stub the interpreter builds (`ScriptedDps::twin_for`).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+use proptest::prelude::*;
+use sha2::{Digest, Sha256};
+
+use prro::db::models::enums::{DocState, NodeMode, OfflineSessionState, Protocol, ShiftState};
+use prro::db::models::ids::RequestId;
+use prro::db::repositories::cashier_roles::{self, CashierRole};
+use prro::db::repositories::ingress_inbox::{self as inbox, InboxRow, NewInboxEntry};
+use prro::services::write_path::inline;
+use prro::transports::dps::dto::{CheckAck, CheckSignBlob};
+use prro::transports::dps::error::{AuthorizationKind, DpsError};
+
+use crate::common::scripted_dps::ScriptedDps;
+use crate::interp::{FuzzCtx, ObservedDoc, RealOutcome};
+use crate::model::{ExpectedOutcome, ModelTipClass, RefModel};
+use crate::op::{DpsScript, Op, OperatorResolutionKind, WireResponse};
+
+/// The cashier whose cached role is SENIOR (`cashier_roles.senior = 1`).
+pub const SENIOR_CASHIER: &str = "fuzz-senior-cashier";
+/// The cashier whose cached role is ORDINARY (`cashier_roles.senior = 0`).
+pub const PLAIN_CASHIER: &str = "fuzz-plain-cashier";
+/// The id the fuzzer's tax service gives every document (mirrors `interp.rs` — the Z's own
+/// replies carry it, as every scripted reply there does).
+const SERVER_FISCAL_NO: &str = "DPS-FN-ONLINE-1";
+/// The offline codes each slice-3 register starts with: enough for two sessions' BEGINs and
+/// their documents.
+pub const S3_CODES: i64 = 8;
+
+/// The slice-3 alphabet: every existing op, plus the new ones.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum S3Op {
+    /// Any op of the existing alphabet, run through the unchanged per-op oracle stack.
+    Core(Op),
+    /// The register goes offline (`prro::admin::go_offline`): node `ONLINE → OFFLINE` and a NEW
+    /// offline session opened, in one envelope.
+    GoOffline,
+    /// A `Z_REPORT` by the senior (`senior = true`) or the plain cashier, on a shift in manual
+    /// reconciliation — the #459 release trigger. The interpreter arm refuses up front on any
+    /// other shift state (the alphabet's other Z ops own those), and the model predicts the same.
+    ZBy { senior: bool, script: DpsScript },
+}
+
+/// The register a slice-3 case starts from, and the fixed prefix (run through the FULL harness,
+/// not a fixture shortcut) that brings it to the state the case explores.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Scenario {
+    /// An online register with an open shift (+ offline codes).
+    OnlinePlain,
+    /// An offline register with an open shift and session.
+    OfflinePlain,
+    /// One offline session drained clean, then the register goes offline again.
+    SecondSession,
+    /// An offline document, then a restart while offline.
+    RestartOffline,
+    /// Two offline documents, a drain that stops part-way (`[Ack, NotFound]`), then a restart.
+    RestartMidDrain,
+    /// An online-opened shift whose offline session's BEGIN the tax service rejected at the drain
+    /// and the operator ruled `NotAcceptedOffline` on: the register `GOING_ONLINE`, the shift in
+    /// manual reconciliation — the state of the 2026-12-09 demo register.
+    Ruled,
+}
+
+impl Scenario {
+    /// Does the case start from the offline fixture?
+    pub fn offline_fixture(self) -> bool {
+        matches!(
+            self,
+            Scenario::OfflinePlain
+                | Scenario::SecondSession
+                | Scenario::RestartOffline
+                | Scenario::RestartMidDrain
+        )
+    }
+
+    /// The scenario's prefix.
+    pub fn prefix(self) -> Vec<S3Op> {
+        use S3Op::{Core, GoOffline};
+        match self {
+            Scenario::OnlinePlain | Scenario::OfflinePlain => Vec::new(),
+            Scenario::SecondSession => vec![
+                Core(Op::OfflineSell),
+                Core(Op::GoOnline(DpsScript::ack_path())),
+                GoOffline,
+            ],
+            Scenario::RestartOffline => vec![Core(Op::OfflineSell), Core(Op::Reboot)],
+            Scenario::RestartMidDrain => vec![
+                Core(Op::OfflineSell),
+                Core(Op::OfflineSell),
+                Core(Op::GoOnline(DpsScript::send_ack_then_last_not_found())),
+                Core(Op::Reboot),
+            ],
+            Scenario::Ruled => vec![
+                Core(Op::OnlineZReport(DpsScript::ack_path())),
+                Core(Op::OnlineShiftOpen(DpsScript::ack_path())),
+                Core(Op::OnlineSell(DpsScript::ack_path())),
+                GoOffline,
+                Core(Op::OfflineSell),
+                Core(Op::GoOnline(DpsScript::send_then_reject())),
+                Core(Op::OperatorComplete(
+                    OperatorResolutionKind::NotAcceptedOffline,
+                )),
+            ],
+        }
+    }
+}
+
+// ─── Identity: the BEGIN / END of an offline session, derived as production derives it ───
+
+fn first16(digest: impl AsRef<[u8]>) -> [u8; 16] {
+    let mut r = [0u8; 16];
+    r.copy_from_slice(&digest.as_ref()[..16]);
+    r
+}
+
+/// The BEGIN's `request_id` of offline session `session_hex`: `sha256("b10-begin-<fn>-<session
+/// hex>")[..16]` — the derivation of `inline.rs` `begin_idempotency_key` / `begin_request_id`,
+/// mirrored (not imported, not a constant): one per SESSION, so a later session's BEGIN is never
+/// the first session's.
+pub fn begin_request_id(fiscal_number: &str, session_hex: &str) -> [u8; 16] {
+    first16(Sha256::digest(
+        format!("b10-begin-{fiscal_number}-{session_hex}").as_bytes(),
+    ))
+}
+
+/// The END's `request_id`: `sha256("b10-end-<fn>-<session hex>")[..16]` (`backlog_drain.rs`
+/// `session_end_idempotency_key` / `session_end_request_id`).
+pub fn end_request_id(fiscal_number: &str, session_hex: &str) -> [u8; 16] {
+    first16(Sha256::digest(
+        format!("b10-end-{fiscal_number}-{session_hex}").as_bytes(),
+    ))
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+// ─── The model's slice-3 half ───
+
+/// Why the model expects a `ZBy` to be refused (production's refusal code, for the message).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ZByVerdict {
+    /// The shift is not in manual reconciliation: the interpreter arm does not submit.
+    NotInManualReconciliation,
+    /// `SHIFT_RELEASE_NEEDS_SENIOR_CASHIER`.
+    NotSenior,
+    /// A release precondition fails (P2–P10); the code is production's.
+    Refused(&'static str),
+    /// Every precondition holds: the shift is released, then the normal Z runs.
+    Released,
+}
+
+/// The facts the model keeps beyond `RefModel` for the slice-3 ops — each one moved by the model's
+/// own predictions (or, for the session id and the roles, an INPUT production chose).
+#[derive(Debug, Clone, Default)]
+pub struct S3Model {
+    /// The offline session production opened last (hex-lower id). An input, not a prediction —
+    /// production mints the id at random; what the model derives from it is the BEGIN / END
+    /// identity.
+    pub session_hex: Option<String>,
+    /// lnd → the session it was minted in, for every offline-origin document (the BEGIN included —
+    /// it consumes the session's first code).
+    session_of: BTreeMap<i64, String>,
+    /// lnds that reached the tax service — a server fiscal number was stamped (observed at
+    /// `SENT` / `KVT1` / `KVT2` / `ACK`; the number stays when a document moves on).
+    sfn_lnds: BTreeSet<i64>,
+    /// lnds the operator's `NotAcceptedOffline` ruling marked chain-superseded: the held document
+    /// itself, and only it (`delivery_reservation.rs`, the sole writer of `chain_superseded_at`).
+    superseded: BTreeSet<i64>,
+    /// The cached cashier roles (`cashier_roles`): cashier → senior. Unknown ⇒ ordinary, as
+    /// production reads it.
+    pub roles: BTreeMap<String, bool>,
+    /// The tax service of this lane enforces the offline-session rule (`-5`) — the slice-3 lanes
+    /// ([`enable_tax_service_session_rule`]).
+    pub session_rule: bool,
+    known: BTreeSet<i64>,
+    z_seq: u64,
+}
+
+/// Switch the register's tax service to the real offline-session rule (`-5` for an offline
+/// document outside a session it opened). Needs the interpreter's peer (built with the ctx).
+pub fn enable_tax_service_session_rule(ctx: &FuzzCtx, s3: &mut S3Model) {
+    crate::common::scripted_dps::PeerLedger::lookup(&ctx.pool, ctx.fn_id())
+        .expect("the register's tax-service peer")
+        .enable_session_rejects();
+    s3.session_rule = true;
+}
+
+/// With the offline-session rule on, the interpreter's composition crashes (`Crash(Sign)`,
+/// `Crash(OfflineAck)`) on an offline register whose session has no BEGIN yet would stage an
+/// offline document past the write path's BEGIN hoist (they drive `stage_acquire` / `stage_sign`
+/// directly) — a ledger production cannot make, which the tax service refuses `-5` exactly as it
+/// would refuse the #457 regression. Such a step is not driven in the slice-3 lanes.
+pub fn skips_unreachable_crash(s3: &S3Model, model: &RefModel, op: &Op) -> bool {
+    s3.session_rule
+        && matches!(
+            op,
+            Op::Crash(crate::op::Stage::Sign | crate::op::Stage::OfflineAck)
+        )
+        && matches!(model.mode, NodeMode::Offline | NodeMode::GoingOffline)
+        && !model.session_has_begin
+}
+
+impl S3Model {
+    /// The model's slice-3 half for a register whose active offline session is `session_hex`
+    /// (an offline fixture seeds one), with no cached cashier roles.
+    pub fn for_session(session_hex: Option<String>) -> Self {
+        Self {
+            session_hex,
+            ..Self::default()
+        }
+    }
+
+    /// Fold the model's documents after a step: new documents join the active session (if
+    /// offline-origin) and every document seen at a submitted state has a server number.
+    pub fn observe(&mut self, model: &RefModel) {
+        for (lnd, st) in &model.docs {
+            if matches!(
+                st,
+                DocState::Sent | DocState::Kvt1 | DocState::Kvt2 | DocState::Ack
+            ) {
+                self.sfn_lnds.insert(*lnd);
+            }
+            if self.known.insert(*lnd) && model.offline_origin_lnds.contains(lnd) {
+                if let Some(h) = &self.session_hex {
+                    self.session_of.insert(*lnd, h.clone());
+                }
+            }
+        }
+    }
+
+    /// The ruling just released the held offline document `lnd` to manual reconciliation: it is
+    /// the one document production stamps `chain_superseded_at` on.
+    pub fn record_ruling(&mut self, lnd: i64) {
+        self.superseded.insert(lnd);
+    }
+
+    /// `GoOffline` — `admin::go_offline_inner`'s FULL predicate: the surface gate (the production
+    /// constant), a non-empty reason (the fuzzer always gives one), the node `ONLINE` (the pre-read
+    /// AND the `set_mode_offline_tx` CAS), and no other active offline session — the partial unique
+    /// index `ux_offline_active` (`OPENING` / `OPEN` / `DRAINING`) refuses the insert otherwise.
+    pub fn predict_go_offline(model: &RefModel) -> bool {
+        prro::services::offline_sync::offline_surface::FULL_OFFLINE_SURFACE_READY
+            && model.mode == NodeMode::Online
+            && !matches!(
+                model.session,
+                Some(
+                    OfflineSessionState::Opening
+                        | OfflineSessionState::Open
+                        | OfflineSessionState::Draining
+                )
+            )
+    }
+
+    /// Apply an accepted `GoOffline`: node `OFFLINE`, a fresh `OPEN` session with no BEGIN / END
+    /// yet — the next offline document must mint this session's own BEGIN.
+    pub fn apply_go_offline(&mut self, model: &mut RefModel, session_hex: String) {
+        model.mode = NodeMode::Offline;
+        model.session = Some(OfflineSessionState::Open);
+        model.session_has_begin = false;
+        model.session_has_end = false;
+        self.session_hex = Some(session_hex);
+    }
+
+    /// A document is "ruled out" — neither counts nor blocks (`shift_release.rs` `RULED_OUT_SQL`):
+    /// cancelled, aborted, rejected before it got a server number, or an offline document in manual
+    /// reconciliation the ruling superseded that never got one. (`REJECTED` never carries a server
+    /// number: a post-SEND refusal goes to manual reconciliation, never `REJECTED` — the A.3 pin.)
+    fn ruled_out(&self, model: &RefModel, lnd: i64, st: DocState) -> bool {
+        matches!(
+            st,
+            DocState::Cancelled | DocState::Aborted | DocState::Rejected
+        ) || (st == DocState::RequiresManualReconciliation
+            && model.offline_origin_lnds.contains(&lnd)
+            && self.superseded.contains(&lnd)
+            && !self.sfn_lnds.contains(&lnd))
+    }
+
+    /// `ZBy` — the write path's pre-step (`inline.rs` `release_for_senior_z`) and the release's
+    /// preconditions (`shift_release.rs` `check` + P9), in production's order.
+    pub fn predict_z_by(&self, model: &RefModel, cashier: &str) -> ZByVerdict {
+        // The pre-step runs only on a shift in manual reconciliation (and the arm submits nothing
+        // otherwise).
+        if model.shift_state != ShiftState::RequiresManualReconciliation {
+            return ZByVerdict::NotInManualReconciliation;
+        }
+        // The cached role; an unknown cashier is an ordinary one.
+        if !self.roles.get(cashier).copied().unwrap_or(false) {
+            return ZByVerdict::NotSenior;
+        }
+        // P1 — node_state and the current shift row in manual reconciliation: the model's shift
+        // state is both (they move together in every model arm).
+        // P2 — the node GOING_ONLINE / ONLINE.
+        if !matches!(model.mode, NodeMode::GoingOnline | NodeMode::Online) {
+            return ZByVerdict::Refused("SHIFT_RELEASE_NODE_MODE");
+        }
+        // P3 — no active and no pending-apply delivery reservation: the fence (in flight) or the
+        // completable hold.
+        if model.fence_active || model.held_reservation.is_some() {
+            return ZByVerdict::Refused("SHIFT_RELEASE_DELIVERY_PENDING");
+        }
+        // The current shift's documents: from its SHIFT_OPEN on (a shift's documents are minted
+        // after its opening document; the fixture's seeded shift has none, which P4 refuses).
+        let Some(&open_lnd) = model.shift_open_lnds.iter().next_back() else {
+            return ZByVerdict::Refused("SHIFT_RELEASE_SHIFT_OPEN_NOT_ACCEPTED");
+        };
+        // P4 — the shift's SHIFT_OPEN accepted (ACK carries its server number).
+        if model.docs.get(&open_lnd) != Some(&DocState::Ack) {
+            return ZByVerdict::Refused("SHIFT_RELEASE_SHIFT_OPEN_NOT_ACCEPTED");
+        }
+        let shift_docs: Vec<(i64, DocState)> = model
+            .docs
+            .range(open_lnd..)
+            .map(|(l, s)| (*l, *s))
+            .collect();
+        // P5 — no closing document of the shift other than a ruled-out one.
+        for (lnd, st) in &shift_docs {
+            let closing =
+                model.shift_lifecycle_lnds.contains(lnd) && !model.shift_open_lnds.contains(lnd);
+            if closing
+                && !matches!(
+                    st,
+                    DocState::Cancelled | DocState::Aborted | DocState::Rejected
+                )
+            {
+                return ZByVerdict::Refused("SHIFT_RELEASE_CLOSE_DOCUMENT_PRESENT");
+            }
+        }
+        // P6 — every document of the shift accepted or ruled out.
+        for (lnd, st) in &shift_docs {
+            if *st != DocState::Ack && !self.ruled_out(model, *lnd, *st) {
+                return ZByVerdict::Refused("SHIFT_RELEASE_DOCUMENT_NOT_RULED_OUT");
+            }
+        }
+        // P7 — the ruling happened in this shift.
+        if !shift_docs
+            .iter()
+            .any(|(lnd, _)| self.superseded.contains(lnd))
+        {
+            return ZByVerdict::Refused("SHIFT_RELEASE_NO_RULING");
+        }
+        // P8 — the seed is the active chain tip. Not re-derived: the harness's phase-C tip check
+        // and `invariant_scan`'s seed check hold the model's seed to the ledger's projection on
+        // every step, so a P8 refusal here would already have failed there.
+        //
+        // P9 — the tax service's latest check is our tip: a submitted document exists
+        // (`last_submitted_server_fiscal_no`), and `boot_phase::tip_consistency` on the `lastChk`
+        // answer says Consistent:
+        //   - a DOCUMENT as the latest check matches by id (`ProbeOutcome::Match`) — and the
+        //     fuzzer's tax service gives every document the same id, so any document matches;
+        //   - a code request (T=112, an id we never learn) is a `Mismatch`, Consistent only when
+        //     its signed content IS our delivered chain tip — the request's hash is the seed it
+        //     installed, so: when the peer's tip (the request) is our seed;
+        //   - no check at all (`NotFound`) is Diverged.
+        let submitted = model.docs.values().any(|s| {
+            matches!(
+                s,
+                DocState::Sent | DocState::Kvt1 | DocState::Kvt2 | DocState::Ack
+            )
+        });
+        if !submitted {
+            return ZByVerdict::Refused("SHIFT_RELEASE_NO_SUBMITTED_TIP");
+        }
+        let consistent = !model.peer_unknown
+            && match crate::model::model_tip_class(model.peer_tip) {
+                ModelTipClass::Doc(_) => true,
+                ModelTipClass::NonDoc => model.peer_tip == model.seed,
+                ModelTipClass::Genesis => false,
+            };
+        if !consistent {
+            return ZByVerdict::Refused("SHIFT_RELEASE_TIP_DIVERGED");
+        }
+        // P10 — the open offline session: none of its documents reached the tax service, none is
+        // still to be delivered.
+        let session_active = matches!(
+            model.session,
+            Some(
+                OfflineSessionState::Opening
+                    | OfflineSessionState::Open
+                    | OfflineSessionState::Draining
+            )
+        );
+        if let (true, Some(hex)) = (session_active, &self.session_hex) {
+            for (lnd, _) in self.session_of.iter().filter(|(_, h)| *h == hex) {
+                if self.sfn_lnds.contains(lnd) {
+                    return ZByVerdict::Refused("SHIFT_RELEASE_SESSION_REACHED_TAX_SERVICE");
+                }
+                let st = model.docs.get(lnd).copied().unwrap_or(DocState::Prepared);
+                if !self.ruled_out(model, *lnd, st) {
+                    return ZByVerdict::Refused("SHIFT_RELEASE_SESSION_UNDELIVERED");
+                }
+            }
+        }
+        ZByVerdict::Released
+    }
+
+    /// Predict a `ZBy`: the release's own effects (shift `OPENED`, node `ONLINE`, the session
+    /// aborted), then the normal Z as the model's online Z arm predicts it.
+    pub fn apply_z_by(
+        &mut self,
+        model: &mut RefModel,
+        senior: bool,
+        script: &DpsScript,
+    ) -> (ZByVerdict, ExpectedOutcome) {
+        let cashier = if senior {
+            SENIOR_CASHIER
+        } else {
+            PLAIN_CASHIER
+        };
+        let verdict = self.predict_z_by(model, cashier);
+        if verdict != ZByVerdict::Released {
+            return (verdict, ExpectedOutcome::NoMutation);
+        }
+        model.shift_state = ShiftState::Opened;
+        model.mode = NodeMode::Online;
+        model.session = None;
+        let expected = model.apply(&Op::OnlineZReport(script.clone()));
+        (verdict, expected)
+    }
+}
+
+// ─── The interpreter's slice-3 arms ───
+
+/// Seed the cashier roles the model holds (`cashier_roles`, the cache the tax service's answer
+/// fills) and return them.
+pub async fn seed_roles(ctx: &FuzzCtx) -> BTreeMap<String, bool> {
+    let roles = [(SENIOR_CASHIER, true), (PLAIN_CASHIER, false)];
+    let rows: Vec<CashierRole> = roles
+        .iter()
+        .map(|(id, senior)| CashierRole {
+            fiscal_number: ctx.fn_id().to_string(),
+            cashier_id: (*id).to_string(),
+            senior: *senior,
+            dps_status: Some(1),
+            matched_by: "SKI".into(),
+            refreshed_at: "2026-12-09T20:00:00Z".into(),
+        })
+        .collect();
+    cashier_roles::replace_for_register(&ctx.pool, ctx.fn_id(), &rows)
+        .await
+        .expect("seed the cashier roles");
+    roles
+        .iter()
+        .map(|(id, senior)| ((*id).to_string(), *senior))
+        .collect()
+}
+
+/// Seed `n` offline codes through the operator's command (`admin::seed_dps_offline_codes`).
+pub async fn seed_codes(ctx: &FuzzCtx, n: i64) {
+    let codes: Vec<String> = (0..n).map(|i| format!("S3-{}-{i}", ctx.fn_id())).collect();
+    prro::admin::seed_dps_offline_codes(&ctx.pool, ctx.fn_id(), &codes)
+        .await
+        .expect("seed offline codes");
+}
+
+/// The register's active offline session id (hex-lower), if any.
+pub async fn active_session_hex(ctx: &FuzzCtx) -> Option<String> {
+    ctx.active_offline_session()
+        .await
+        .map(|id| hex_lower(id.as_bytes()))
+}
+
+/// `GoOffline` — production's entry. `Ok(session hex)` when it went offline.
+pub async fn go_offline(ctx: &FuzzCtx) -> Result<String, String> {
+    prro::admin::go_offline(
+        &ctx.pool,
+        ctx.fn_id(),
+        "fuzz: the tax service is unreachable",
+    )
+    .await
+    .map(|o| o.offline_session_id)
+    .map_err(|e| format!("{e:?}"))
+}
+
+/// The reply the fuzzer's tax service gives for one scripted leaf of a Z (the interpreter's
+/// `wire_to_result` for the leaves a Z draws here).
+fn z_reply(wr: WireResponse) -> Result<CheckAck, DpsError> {
+    let ack = |data_sign: Vec<u8>| CheckAck {
+        id: SERVER_FISCAL_NO.to_string(),
+        id_sign: Vec::new(),
+        data_sign,
+    };
+    match wr {
+        WireResponse::Ack => Ok(ack(vec![0xDE; 64])),
+        WireResponse::NotFound => Ok(ack(Vec::new())),
+        WireResponse::Reject => Err(DpsError::Authorization {
+            code: -1,
+            kind: AuthorizationKind::DocumentReject,
+            message: "fuzz: document reject".to_string(),
+        }),
+        other => unreachable!("a slice-3 Z draws only Ack / NotFound / Reject, got {other:?}"),
+    }
+}
+
+/// `ZBy` — a `Z_REPORT` by `cashier` through the REAL write path (`inline::run`), on the
+/// register's own tax service (`ScriptedDps::twin_for`: the interpreter's counters and peer).
+///
+/// The release asks the tax service ONE `lastChk` (P9) before the Z touches the wire; it is
+/// answered with the peer's latest check — what `answer_last_chk_from_peer` answers at a start —
+/// queued ahead of the Z's own scripted `lastChk`s.
+pub async fn z_by(
+    ctx: &mut FuzzCtx,
+    s3: &mut S3Model,
+    senior: bool,
+    script: &DpsScript,
+) -> RealOutcome {
+    if ctx.read_shift_state().await != ShiftState::RequiresManualReconciliation {
+        return RealOutcome::Refused(
+            "ZBy: the shift is not in manual reconciliation (the other Z ops own it)".into(),
+        );
+    }
+    let cashier = if senior {
+        SENIOR_CASHIER
+    } else {
+        PLAIN_CASHIER
+    };
+    let (dps, peer) = ScriptedDps::twin_for(&ctx.pool, ctx.fn_id())
+        .expect("ZBy: the register's tax service (the interpreter built none yet)");
+    match peer.latest_check() {
+        Some(lc) => dps.push_last(Ok(CheckAck {
+            id: lc.id,
+            id_sign: Vec::new(),
+            data_sign: lc.data_sign,
+        })),
+        None => dps.push_last(Err(DpsError::NotFound)),
+    }
+    for (i, wr) in script.0.iter().copied().enumerate() {
+        if i == 0 {
+            dps.push_send(z_reply(wr));
+        } else {
+            dps.push_last(z_reply(wr));
+        }
+    }
+    s3.z_seq += 1;
+    let idem = format!("idem-s3-z-{}", s3.z_seq);
+    let payload = "{}";
+    let request_id: [u8; 16] = *RequestId::new().as_bytes();
+    let payload_sha256_canonical: [u8; 32] = Sha256::digest(payload.as_bytes()).into();
+    inbox::insert(
+        &ctx.pool,
+        &NewInboxEntry {
+            request_id,
+            fiscal_number: ctx.fn_id().into(),
+            protocol: Protocol::Rest,
+            operation_type: "Z_REPORT".into(),
+            idempotency_key: idem.clone(),
+            payload_json: payload.into(),
+            payload_sha256_canonical,
+            correlation_id: None,
+            signed_by_cashier_id: Some(cashier.into()),
+            driver_id: Some("drv-test".into()),
+            business_ts: Some("2026-06-09T12:00:00Z".into()),
+            total_sum_kop: None,
+        },
+    )
+    .await
+    .unwrap();
+    let row = InboxRow {
+        request_id,
+        fiscal_number: ctx.fn_id().into(),
+        protocol: Protocol::Rest,
+        operation_type: "Z_REPORT".into(),
+        idempotency_key: idem,
+        status: "NEW".into(),
+        payload_json: payload.into(),
+        payload_sha256_canonical,
+        correlation_id: None,
+        received_at: "2026-06-09T12:00:00Z".into(),
+        signed_by_cashier_id: Some(cashier.into()),
+        driver_id: Some("drv-test".into()),
+        business_ts: Some("2026-06-09T12:00:00Z".into()),
+        total_sum_kop: None,
+    };
+    // The interpreter's gate is its own test-local mutex (not the App's); ops run strictly one
+    // after another, so a fresh one here is the same non-contention it gives.
+    let gate = Arc::new(tokio::sync::Mutex::new(()));
+    let guard = gate.lock_owned().await;
+    let result = inline::run(
+        &ctx.pool,
+        &ctx.pool_secure,
+        &dps,
+        &crate::common::det_signing_ctx(),
+        &CheckSignBlob(vec![0xAB, 0xCD]),
+        &guard,
+        &row,
+        prro::services::time_budget::system_gate(),
+    )
+    .await;
+    drop(guard);
+    match result {
+        Ok(_) => RealOutcome::Doc(observe_doc(ctx, &request_id).await),
+        Err(e) => RealOutcome::Refused(format!("{e:?}")),
+    }
+}
+
+async fn observe_doc(ctx: &FuzzCtx, request_id: &[u8; 16]) -> ObservedDoc {
+    let (lnd, state, previous_hash): (i64, prro::db::types::DbDocState, Option<Vec<u8>>) =
+        sqlx::query_as(
+            "SELECT lnd, state, previous_hash FROM fiscal_documents \
+             WHERE fiscal_number = ? AND request_id = ?",
+        )
+        .bind(ctx.fn_id())
+        .bind(&request_id[..])
+        .fetch_one(&ctx.pool)
+        .await
+        .unwrap();
+    let consumed = ctx.consumed_codes_count().await;
+    ObservedDoc {
+        lnd,
+        doc_state: state.0,
+        previous_hash,
+        seed_after: ctx.read_seed().await,
+        code_consumed: (consumed > 0).then_some(consumed),
+        shift_state_after: ctx.read_shift_state().await,
+    }
+}
+
+/// The register's BEGIN / END rows as `(request_id, doc_type)`.
+pub async fn boundary_rows(ctx: &FuzzCtx) -> BTreeSet<(Vec<u8>, String)> {
+    let rows: Vec<(Vec<u8>, String)> = sqlx::query_as(
+        "SELECT request_id, doc_type FROM fiscal_documents \
+         WHERE fiscal_number = ? \
+           AND doc_type IN ('OFFLINE_SESSION_BEGIN', 'OFFLINE_SESSION_END')",
+    )
+    .bind(ctx.fn_id())
+    .fetch_all(&ctx.pool)
+    .await
+    .unwrap();
+    rows.into_iter().collect()
+}
+
+/// Is the BEGIN (`end = false`) / END of session `session_hex` issued (at a state production's
+/// existence probe counts: `OFFLINE_LOCAL_ACK` / `SENT` / `KVT1` / `KVT2` / `ACK`)? Keyed on the
+/// per-session identity — the fault re-sync's per-SESSION reading of the boundary flags.
+pub async fn boundary_issued(ctx: &FuzzCtx, session_hex: &str, end: bool) -> bool {
+    let rid = if end {
+        end_request_id(ctx.fn_id(), session_hex)
+    } else {
+        begin_request_id(ctx.fn_id(), session_hex)
+    };
+    let n: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM fiscal_documents WHERE fiscal_number = ? AND request_id = ? \
+           AND state IN ('OFFLINE_LOCAL_ACK', 'SENT', 'KVT1', 'KVT2', 'ACK')",
+    )
+    .bind(ctx.fn_id())
+    .bind(&rid[..])
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    n > 0
+}
+
+/// The identity oracle: every BEGIN / END row a step minted carries THE identity the model
+/// derives for the session that was active when it was minted.
+pub fn check_new_boundaries(
+    fiscal_number: &str,
+    session_hex: Option<&str>,
+    before: &BTreeSet<(Vec<u8>, String)>,
+    after: &BTreeSet<(Vec<u8>, String)>,
+    label: &str,
+) {
+    for (rid, doc_type) in after.difference(before) {
+        let hex = session_hex.unwrap_or_else(|| {
+            panic!("slice 3 on {label}: a {doc_type} was minted with no offline session known")
+        });
+        let expected = if doc_type == "OFFLINE_SESSION_BEGIN" {
+            begin_request_id(fiscal_number, hex)
+        } else {
+            end_request_id(fiscal_number, hex)
+        };
+        assert_eq!(
+            rid.as_slice(),
+            &expected[..],
+            "slice 3 on {label}: the new {doc_type} carries request_id {} but the model derives \
+             {} for offline session {hex} (sha256(\"b10-{}-<fn>-<session hex>\")[..16]) — the \
+             per-session identity drifted",
+            hex_lower(rid),
+            hex_lower(&expected),
+            if doc_type == "OFFLINE_SESSION_BEGIN" {
+                "begin"
+            } else {
+                "end"
+            },
+        );
+    }
+}
+
+/// B10 boundary-chain teeth for the BEGIN an op just interposed — the interpreter's
+/// `assert_b10_boundary_chain_linked`, per SESSION: (a) the BEGIN chains onto the pre-op tip,
+/// (b) the op's offline business document chains off the BEGIN, (c) the seed is that document.
+///
+/// The frozen interpreter reads "the lowest-lnd BEGIN", which with one offline session per
+/// register IS the op's BEGIN; with a second session it is the first session's, and (a) fails on
+/// a correct ledger. The BEGIN an op interposes is the register's newest; that it is THIS
+/// session's is the identity oracle's job (`check_new_boundaries`).
+pub async fn boundary_chain_linked(ctx: &FuzzCtx, prior_tip: Option<&[u8]>) -> Result<(), String> {
+    type Pair = (Option<Vec<u8>>, Option<Vec<u8>>);
+    let begin: Option<Pair> = sqlx::query_as(
+        "SELECT previous_hash, unsigned_xml_sha256 FROM fiscal_documents \
+         WHERE fiscal_number = ? AND doc_type = 'OFFLINE_SESSION_BEGIN' \
+         ORDER BY lnd DESC LIMIT 1",
+    )
+    .bind(ctx.fn_id())
+    .fetch_optional(&ctx.pool)
+    .await
+    .unwrap();
+    let (begin_prev, begin_unsigned) =
+        begin.ok_or_else(|| "B10 teeth: no OFFLINE_SESSION_BEGIN row".to_string())?;
+    let biz: Option<Pair> = sqlx::query_as(
+        "SELECT previous_hash, unsigned_xml_sha256 FROM fiscal_documents \
+         WHERE fiscal_number = ? \
+         AND doc_type IN ('SELL','RETURN','SHIFT_OPEN','Z_REPORT','SERVICE_IN','SERVICE_OUT','CASH_ADVANCE_EPZ') \
+         AND fs_mode = 'OFFLINE' \
+         ORDER BY lnd DESC LIMIT 1",
+    )
+    .bind(ctx.fn_id())
+    .fetch_optional(&ctx.pool)
+    .await
+    .unwrap();
+    let (biz_prev, biz_unsigned) =
+        biz.ok_or_else(|| "B10 teeth: no offline business doc".to_string())?;
+    if begin_prev.as_deref() != prior_tip {
+        return Err(format!(
+            "B10 teeth (a): BEGIN.previous_hash {begin_prev:?} != pre-op tip {prior_tip:?}"
+        ));
+    }
+    if biz_prev != begin_unsigned {
+        return Err(format!(
+            "B10 teeth (b): business.previous_hash {biz_prev:?} != BEGIN.unsigned \
+             {begin_unsigned:?} (business must chain OFF the BEGIN)"
+        ));
+    }
+    if ctx.read_seed().await != biz_unsigned {
+        return Err("B10 teeth (c): FN seed != business.unsigned_xml_sha256".to_string());
+    }
+    Ok(())
+}
+
+// ─── The generator ───
+
+fn z_script() -> impl Strategy<Value = DpsScript> {
+    prop_oneof![
+        Just(DpsScript::ack_path()),
+        Just(DpsScript::send_ack_then_last_not_found()),
+        Just(DpsScript::send_then_reject()),
+    ]
+}
+
+/// One slice-3 intent: mostly the existing alphabet, with the new ops weighted up so a short
+/// sequence meets them.
+pub fn s3_op() -> impl Strategy<Value = S3Op> {
+    prop_oneof![
+        8 => crate::strategy::op().prop_map(S3Op::Core),
+        2 => Just(S3Op::GoOffline),
+        2 => (any::<bool>(), z_script()).prop_map(|(senior, script)| S3Op::ZBy { senior, script }),
+    ]
+}
+
+fn scenario() -> impl Strategy<Value = Scenario> {
+    prop_oneof![
+        Just(Scenario::OnlinePlain),
+        Just(Scenario::OfflinePlain),
+        Just(Scenario::SecondSession),
+        Just(Scenario::RestartOffline),
+        Just(Scenario::RestartMidDrain),
+        Just(Scenario::Ruled),
+    ]
+}
+
+/// A slice-3 case: a scenario and a flat intent stream after its prefix.
+pub fn s3_case() -> impl Strategy<Value = (Scenario, Vec<S3Op>)> {
+    (scenario(), prop::collection::vec(s3_op(), 1..=8))
+}
+
+/// The multi-register slice-3 stream: each intent routed to one of two registers.
+pub fn s3_multi_sequence() -> impl Strategy<Value = Vec<(usize, S3Op)>> {
+    prop::collection::vec((0..2usize, s3_op()), 1..=10)
+}
