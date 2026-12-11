@@ -105,7 +105,13 @@ if [ "${LISTING:-0}" = 1 ]; then
     esac
   fi
   case "${TEETH_PROBE:-live}" in
-    live)        printf '%s\n' "$NAME" ;;
+    # Like cargo-mutants 27.1.0 (checked: `CARGO_TERM_COLOR=always cargo mutants --list`):
+    # with colours forced, the listed names carry ESC sequences around the function name.
+    live)        if [ "${CARGO_TERM_COLOR:-}" = always ]; then
+                   printf '%s\n' "$NAME" | sed 's/replace \([^ ]*\)/replace \x1b[38;5;13m\1\x1b[0m/'
+                 else
+                   printf '%s\n' "$NAME"
+                 fi ;;
     # The mechanism is dead: enumeration works, `--in-diff` matches nothing. This is the
     # exact shape of the three-week vacuity — and the shape `total == 0` used to hide.
     dead_indiff) [ "${IN_DIFF:-0}" = 1 ] || printf '%s\n' "$NAME" ;;
@@ -447,6 +453,11 @@ check    "S9 ...ran in place" argv_has "--in-place"
 check    "S9 ...without a worker count" bash -c '! case "$1" in *"-j "*|*--jobs*) true ;; *) false ;; esac' _ "$LAST_ARGV_WITNESS"
 TEETH_COMMIT_CHANGE=1 run_case "S9b MUTATION_IN_PLACE=1, a selection gap -> full-suite re-run in place -> PASSES" 0 gap "" "" live "MUTATION_IN_PLACE=1"
 check    "S9b ...the re-run ran in place too" bash -c 'case "$1" in *--in-place*) true ;; *) false ;; esac' _ "$(argv_last)"
+# S10 — colours forced, as GitHub Actions does (CARGO_TERM_COLOR=always): the names the
+# gate pins runs by must be plain, or nothing matches and every leg fails (#468).
+run_case "S10 CARGO_TERM_COLOR=always -> gate PASSES" 0 clean "" "" live "CARGO_TERM_COLOR=always"
+check    "S10 ...the run was pinned by the plain name" argv_has '--re ^prro/src/a\.rs:1:1: replace x with y$'
+TEETH_COMMIT_CHANGE=1 run_case "S10b CARGO_TERM_COLOR=always, sharded, in place (the CI leg) -> gate PASSES" 0 clean "" "" live "CARGO_TERM_COLOR=always MUTATION_IN_PLACE=1 MUTATION_SHARD=0/1"
 # S7 — the analysis cannot run: fall back to the FULL suite, never to fewer tests.
 TEETH_NO_SELECTOR=1 run_case "S7 selector missing -> full suite -> gate PASSES" 0 clean ""
 check    "S7 ...said so" out_has "falling back to the full suite"

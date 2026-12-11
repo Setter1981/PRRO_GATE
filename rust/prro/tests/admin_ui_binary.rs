@@ -7,7 +7,7 @@
 #![cfg(unix)]
 
 use std::fs::File;
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::time::{Duration, Instant};
@@ -24,12 +24,27 @@ fn prro(dir: &Path, args: &[&str]) -> Output {
         .expect("the prro binary must start")
 }
 
+/// A loopback port for one of the service's listeners (ingress or the admin page), RESERVED for
+/// the rest of this test process (nextest runs each test in its own process) — the same
+/// reservation as `hot_add_end_to_end.rs`.
+///
+/// The service binds the port itself, from the config, well after this returns. Picking a port
+/// with a listener and dropping it left a window in which another process on the machine could
+/// take it (CI once saw `/login` answer 200 and `/` answer 404 right after — not this
+/// service). The reservation is a socket bound with `SO_REUSEADDR` and never listening: the
+/// kernel hands the port to no other bind, while the service's own bind (also `SO_REUSEADDR`:
+/// the admin page's `admin_ui::bind_if_enabled`, the ingress listener's `supervisor.rs` RS-2) and
+/// `listen` still succeed on it; with nothing listening a connect is refused, so `listening`
+/// still tells a bound port from a reserved one. A `tokio::net::TcpSocket` is a plain OS
+/// socket until it listens or connects: no runtime is needed.
 fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.set_reuseaddr(true).unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let port = socket.local_addr().unwrap().port();
+    // Held, not listening, until the test process exits.
+    std::mem::forget(socket);
+    port
 }
 
 /// A migrated folder with one TEST register; the admin page `enabled` on `admin_listen`.
@@ -166,16 +181,25 @@ fn enabled_on_loopback_the_page_answers_and_stops_with_the_service() {
     let (dir, _) = stand(true, &format!("127.0.0.1:{admin}"));
     let mut s = Serving::start(dir.path());
     let (status, body) = s.get(admin, "/login");
-    assert_eq!(status, 200, "{body}");
-    assert!(body.contains("PIN адміністратора"), "{body}");
+    assert_eq!(status, 200, "{body}\nserve log:\n{}", s.log());
+    assert!(
+        body.contains("PIN адміністратора"),
+        "{body}\nserve log:\n{}",
+        s.log()
+    );
     // Not signed in: the overview sends to the sign-in page (ureq follows the redirect).
     let (status, body) = s.get(admin, "/");
-    assert_eq!(status, 200);
-    assert!(body.contains("PIN адміністратора"));
+    assert_eq!(status, 200, "{body}\nserve log:\n{}", s.log());
+    assert!(
+        body.contains("PIN адміністратора"),
+        "{body}\nserve log:\n{}",
+        s.log()
+    );
     assert!(s.stop().success(), "graceful stop:\n{}", s.log());
     assert!(
         !listening(admin),
-        "nothing listens on the admin port after the stop"
+        "nothing listens on the admin port after the stop\nserve log:\n{}",
+        s.log()
     );
 }
 
@@ -185,14 +209,15 @@ fn disabled_nothing_listens_on_the_admin_port() {
     let (dir, ingress) = stand(false, &format!("127.0.0.1:{admin}"));
     let mut s = Serving::start(dir.path());
     // The service is up (its ingress answers) ...
-    let (status, _) = s.get(ingress, "/v1/status/4000000001");
-    assert_eq!(status, 200);
+    let (status, body) = s.get(ingress, "/v1/status/4000000001");
+    assert_eq!(status, 200, "{body}\nserve log:\n{}", s.log());
     // ... and the admin page is not.
     assert!(
         !listening(admin),
-        "the admin page must not be bound when disabled"
+        "the admin page must not be bound when disabled\nserve log:\n{}",
+        s.log()
     );
-    assert!(s.stop().success());
+    assert!(s.stop().success(), "graceful stop:\n{}", s.log());
 }
 
 #[test]

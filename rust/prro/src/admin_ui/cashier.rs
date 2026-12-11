@@ -472,10 +472,27 @@ mod tests {
 
     #[test]
     fn upload_names() {
-        for ok in ["key.jks", "Ключ касира 1.pfx", "Key-6.dat", "a.b.ZS2"] {
+        // Ordinary names that merely START like a Windows device name, or are four
+        // characters ending in a digit, are not reserved: only COM1-9 / LPT1-9 (and CON, PRN,
+        // AUX, NUL) are.
+        for ok in [
+            "key.jks",
+            "Ключ касира 1.pfx",
+            "Key-6.dat",
+            "a.b.ZS2",
+            "company.jks",
+            "lptx.pfx",
+            "key1.pfx",
+            "com12.jks",
+        ] {
             assert_eq!(upload_name(ok).as_deref(), Ok(ok), "{ok}");
         }
         assert_eq!(upload_name(" key.jks ").as_deref(), Ok("key.jks"));
+        // At most 128 characters (characters, not bytes).
+        let at_limit = format!("{}.jks", "к".repeat(124));
+        assert_eq!(upload_name(&at_limit).as_deref(), Ok(at_limit.as_str()));
+        assert!(upload_name(&format!("{}.jks", "к".repeat(125))).is_err());
+        assert!(upload_name(&format!("{}.jks", "k".repeat(300))).is_err());
         for bad in [
             "",
             "  ",
@@ -494,5 +511,59 @@ mod tests {
         ] {
             assert!(upload_name(bad).is_err(), "{bad:?}");
         }
+    }
+
+    /// The keys folder takes a NEW file only: a missing folder is made, a file already there
+    /// is never overwritten (and the operator is told so), and a name that is not one file
+    /// directly in the folder is refused here too, whatever `upload_name` let through.
+    #[test]
+    fn save_upload_writes_only_a_new_file_directly_in_the_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("keys");
+        let saved = save_upload(&dir, "key.jks", b"KEY").expect("saved");
+        assert_eq!(saved, std::path::absolute(dir.join("key.jks")).unwrap());
+        assert_eq!(std::fs::read(&saved).unwrap(), b"KEY");
+
+        let err = save_upload(&dir, "key.jks", b"OTHER").unwrap_err();
+        assert!(
+            err.contains("уже є файл «key.jks»") && err.contains("не перезаписує"),
+            "{err}"
+        );
+        assert_eq!(std::fs::read(&saved).unwrap(), b"KEY", "not overwritten");
+
+        // "x.jks/": the parent IS the folder, only the file's name differs — refused all the
+        // same; the other two leave the folder.
+        for bad in ["x.jks/", "../x.jks", "sub/x.jks"] {
+            assert_eq!(
+                save_upload(&dir, bad, b"KEY"),
+                Err("Назва файлу ключа недопустима.".to_string()),
+                "{bad:?}"
+            );
+        }
+        let names: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, vec![std::ffi::OsString::from("key.jks")]);
+    }
+
+    /// A file that cannot be created for another reason is NOT reported as one already
+    /// there — the operator would rename a file that is not the problem.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_key_file_that_cannot_be_created_is_not_called_already_there() {
+        // 128 Cyrillic letters: a name the page accepts, 256 bytes — longer than a Linux
+        // file name may be.
+        let name = "к".repeat(128);
+        assert_eq!(upload_name(&name).as_deref(), Ok(name.as_str()));
+        let tmp = tempfile::tempdir().unwrap();
+        assert_eq!(
+            save_upload(tmp.path(), &name, b"KEY"),
+            Err(
+                "Не вдалося зберегти файл ключа в теці ключів — подробиці в журналі служби."
+                    .to_string()
+            )
+        );
+        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0);
     }
 }

@@ -207,6 +207,21 @@ pub enum AdminError {
         expected: &'static str,
     },
 
+    /// GO_OFFLINE refused: a document of the register is still on its way to the tax
+    /// service (an in-flight delivery reservation — the S7-2 fence). Going offline then
+    /// would open an offline session whose BEGIN the fence refuses to sign. Nothing was
+    /// written; the delivery resolves first (a start, or the operator's ruling on the hold).
+    /// `reason` is the in-envelope refusal's own text (`DeliveryInFlightRefusal`).
+    #[error(
+        "admin: fiscal_number {fiscal_number:?}: {reason} — not going offline until that \
+         delivery is resolved (restart the service, or resolve the held document with \
+         resolve-operator-pending)"
+    )]
+    DeliveryInFlight {
+        fiscal_number: String,
+        reason: String,
+    },
+
     /// A′.3 PR-O1 — `seed-codes` range is empty or non-positive.
     #[error("admin: invalid offline-code range [{first}..={last}] — require 1 <= first <= last")]
     InvalidCodeRange { first: i64, last: i64 },
@@ -342,6 +357,7 @@ impl AdminError {
             | AdminError::EmptyArgument(_)
             | AdminError::PasswordMismatch
             | AdminError::NotInExpectedMode { .. }
+            | AdminError::DeliveryInFlight { .. }
             | AdminError::InvalidCodeRange { .. }
             | AdminError::CodeRangeOverlapsExistingPool { .. }
             | AdminError::ReservationFnMismatch { .. }
@@ -1054,8 +1070,27 @@ pub async fn go_offline_by(
     go_offline_inner(pool, fiscal_number, reason, "ADMIN_GO_OFFLINE", actor).await
 }
 
+/// The in-envelope refusal of [`go_offline_inner`] when a delivery is in flight — a typed
+/// marker carried through the envelope's `anyhow::Error` and mapped to
+/// [`AdminError::DeliveryInFlight`].
+#[derive(Debug)]
+struct DeliveryInFlightRefusal;
+
+impl std::fmt::Display for DeliveryInFlightRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "a document is still on its way to the tax service (an in-flight delivery \
+             reservation)",
+        )
+    }
+}
+
+impl std::error::Error for DeliveryInFlightRefusal {}
+
 /// The GO_OFFLINE machinery, gate-free (so O1 can prove the happy path while
 /// the door stays shut).  Atomic per one `with_immediate` envelope:
+///   0. Refuse (nothing written) while a delivery reservation is in flight —
+///      the S7-2 fence ([`AdminError::DeliveryInFlight`]).
 ///   1. CAS `node_state.mode` ONLINE → OFFLINE (MODE-ONLY; `shift_state`
 ///      untouched — Frozen #3).
 ///   2. Open an OFFLINE session (insert OPENING + Opening→Open CAS) so an
@@ -1093,6 +1128,15 @@ async fn go_offline_inner(
 
     with_immediate(pool, move |tx| {
         Box::pin(async move {
+            // (0) No offline entry while a delivery is in flight (S3-F2): the S7-2 fence —
+            // the ONE predicate every offline writer asks — refuses BEFORE anything is
+            // written. Otherwise the new session's BEGIN would be refused its code at sign
+            // (`stage_sign`'s fence) and rest ABORTED, a slot the session can never refill.
+            if crate::db::repositories::delivery_reservation::fn_fence_active_tx(tx, &fn_owned)
+                .await?
+            {
+                return Err(anyhow::Error::new(DeliveryInFlightRefusal));
+            }
             // (1) MODE-ONLY CAS ONLINE → OFFLINE.
             let flipped =
                 crate::db::repositories::node_state::set_mode_offline_tx(tx, &fn_owned).await?;
@@ -1158,7 +1202,16 @@ async fn go_offline_inner(
         })
     })
     .await
-    .map_err(|e| AdminError::Infrastructure(format!("go_offline envelope: {e}")))?;
+    .map_err(|e| {
+        if let Some(refusal) = e.downcast_ref::<DeliveryInFlightRefusal>() {
+            AdminError::DeliveryInFlight {
+                fiscal_number: fiscal_number.to_string(),
+                reason: refusal.to_string(),
+            }
+        } else {
+            AdminError::Infrastructure(format!("go_offline envelope: {e}"))
+        }
+    })?;
 
     Ok(GoOfflineOutcome {
         fiscal_number: fiscal_number.to_string(),
