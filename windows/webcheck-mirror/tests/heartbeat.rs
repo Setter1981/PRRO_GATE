@@ -185,5 +185,8 @@ fn a_reader_never_sees_a_half_written_file() {
         "{torn} torn reads ({whole} whole, {not_opened} not opened)"
     );
     assert!(whole > 0);
+    // (On Windows a rename may lose to the reader even after its retries; that write is
+    // counted and the next one — here, uncontended — carries everything.)
+    heartbeat.write().unwrap();
     assert_eq!(read(&heartbeat)["counters"]["match"], 600);
 }
