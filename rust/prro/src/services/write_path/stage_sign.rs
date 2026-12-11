@@ -1317,9 +1317,39 @@ struct CheckPaymentJson {
 #[derive(Debug, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 struct ZReportServiceIoJson {
+    /// The row's kind (`SERVICE_IN` / `SERVICE_OUT`); the wire name is the
+    /// cash form's (`z_cash_io`).
+    #[allow(dead_code)]
     name: String,
     sum_in_kop: i64,
     sum_out_kop: i64,
+}
+
+/// The Z's `<IO>`: ONE row for cash — service cash-in as SMI, cash-out as SMO
+/// — named `ГОТІВКА`, as WebCheck writes it (`StringXML.cs:2389`, a constant,
+/// not the form's configured name; every Z of the production corpus,
+/// 2022–2026).  The protocol keeps `<IO>` per payment form (2.1.7 «по кожній
+/// формі оплати», `NM` = «Назва форми оплати»), and service in/out is cash
+/// only.  The stored payload keeps its rows by kind (`SERVICE_IN` /
+/// `SERVICE_OUT` — the X report and the period report read them); only the
+/// wire collapses them.  No row when the shift had none (as before).
+fn z_cash_io(rows: Vec<ZReportServiceIoJson>) -> Result<Vec<ZReportServiceSum>, SignError> {
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
+    let overflow = || SignError::PayloadSchema {
+        detail: "Z service_sums: the cash in/out total overflows".to_string(),
+    };
+    let (mut sum_in, mut sum_out) = (0_i64, 0_i64);
+    for row in rows {
+        sum_in = sum_in.checked_add(row.sum_in_kop).ok_or_else(overflow)?;
+        sum_out = sum_out.checked_add(row.sum_out_kop).ok_or_else(overflow)?;
+    }
+    Ok(vec![ZReportServiceSum {
+        name: "ГОТІВКА".to_string(),
+        sum_in,
+        sum_out,
+    }])
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -1584,15 +1614,7 @@ fn build_canonical_doc(
                 // so the existing xml/mod.rs IO emitter at :1313 sees the data.
                 // `#[serde(default)]` on ZReportJson.service_sums ensures pre-L3
                 // payloads (no `service_sums` key) continue to parse correctly.
-                service_sums: p
-                    .service_sums
-                    .into_iter()
-                    .map(|s| ZReportServiceSum {
-                        name: s.name,
-                        sum_in: s.sum_in_kop,
-                        sum_out: s.sum_out_kop,
-                    })
-                    .collect(),
+                service_sums: z_cash_io(p.service_sums)?,
                 check_count: ZReportCheckCount {
                     sell_count: p.sell_count,
                     return_count: p.return_count,

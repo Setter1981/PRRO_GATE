@@ -1583,6 +1583,14 @@ test-support	prro	prro::epz	pin_epz_wire_c_type_8	false
 test-support	prro	prro::epz	pin_epz_wire_omits_empty_slip_attrs	false
 test-support	prro	prro::epz	pin_epz_z_quiescence_blocks	false
 test-support	prro	prro::epz	pin_z_carries_epz_section	false
+test-support	prro	prro::excise_vat_like_webcheck	a_group_without_excise_is_unchanged	false
+test-support	prro	prro::excise_vat_like_webcheck	a_receipt_reports_the_vat_of_its_excise_group_on_the_unrounded_excise	false
+test-support	prro	prro::excise_vat_like_webcheck	a_shift_without_service_cash_has_no_io_row	false
+test-support	prro	prro::excise_vat_like_webcheck	an_excise_group_with_no_returns_reports_no_excise_out	false
+test-support	prro	prro::excise_vat_like_webcheck	the_vat_of_an_excise_group_is_taken_on_the_turnover_less_the_unrounded_excise	false
+test-support	prro	prro::excise_vat_like_webcheck	the_z_report_carries_the_excise_turnover_of_an_excise_group	false
+test-support	prro	prro::excise_vat_like_webcheck	the_z_reports_service_cash_in_and_out_as_one_cash_row	false
+test-support	prro	prro::excise_vat_like_webcheck	the_z_reports_vat_of_an_excise_group_is_taken_on_the_unrounded_excise	false
 test-support	prro	prro::finalize_helpers	mark_done_returns_false_for_missing_row	false
 test-support	prro	prro::finalize_helpers	mark_done_rolls_back_with_enclosing_tx	false
 test-support	prro	prro::finalize_helpers	mark_done_status_guard_rejects_already_done_row	false

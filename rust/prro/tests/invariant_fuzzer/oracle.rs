@@ -807,8 +807,11 @@ fn calc_tax_included_for_z(sum_kop: i64, rate: &TaxGroupForZ) -> Result<(i64, i6
             } else {
                 0
             };
+            // VAT on the sum less the UNROUNDED excise — `g × 100%/(100% + dtpr)`, then
+            // `× txpr/(100% + txpr)`, rounded once (WebCheck's own Z and receipts, the corpus
+            // differential 2026-12-11).
             let tx = if txpr > 0 {
-                webcheck_round_for_z((g - i128::from(dt)) * txpr, 10_000 + txpr)
+                webcheck_round_for_z(g * 10_000 * txpr, (10_000 + dtpr) * (10_000 + txpr))
             } else {
                 0
             };
