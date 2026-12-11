@@ -1,0 +1,76 @@
+//! Self-update, slice U1: a signed package, installed only between documents, pre-flighted
+//! before the swap, rolled back if the new version does not come up.
+//!
+//! The pieces, in the order an update goes through them:
+//!
+//! * [`manifest`] — what a release says about itself (version, urgency, the package's size
+//!   and SHA-256, the target it was built for) and the TRUST check: a detached Ed25519
+//!   signature over the manifest's exact bytes, verified with release public keys compiled
+//!   into the binary. With no key compiled in (the state until the operator generates the
+//!   release key pair) every manifest is refused and the feature is inert. Nothing in the
+//!   config can switch the check off.
+//! * [`decision`] — WHEN an update may be installed: a pure function of the urgency and of
+//!   what is in flight. A normal update waits for every shift to close; an urgent one goes in
+//!   at the first quiet moment, open shift or not. Never over a document in flight.
+//! * [`fetch`] — the update source (only what `[updates] manifest_url` names; there is no
+//!   default address) and the download into the staging directory, resumed after a break.
+//! * [`state`] — the state file next to the binary, written atomically at every step, from
+//!   which a start after a power loss knows what was done.
+//! * [`apply`] — the install (backup, pre-flight of the NEW program against a copy of the
+//!   backup, swap by rename) and the start-up side (repair an interrupted swap, count the
+//!   attempts, confirm, or roll the program and the database back).
+//! * [`preflight`] — `prro update-preflight`, the subcommand the NEW program runs as a child
+//!   of the old one. Its contract is frozen from U1 on (`docs/operations/self-update.md`).
+//! * [`controller`] — the background loop the supervisor owns and the operator's three
+//!   actions (`status`, `check`, `install`), one implementation behind the command line and
+//!   the admin page.
+//! * [`restart`] — how the process hands over to the new program.
+
+pub mod decision;
+pub mod manifest;
+
+pub use manifest::{Release, Trust, Urgency, Version};
+
+/// The version this program reports (`prro --version`, the admin page): the crate's.
+pub const RUNNING_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// The target triple this program was built for (`x86_64-pc-windows-msvc`, …).
+pub const BUILD_TARGET: &str = env!("PRRO_BUILD_TARGET");
+
+/// Audit events of the self-update (all with `entity_type = "update"`).
+pub mod events {
+    pub const STAGED: &str = "UPDATE_STAGED";
+    pub const REFUSED: &str = "UPDATE_REFUSED";
+    pub const INSTALL_STARTED: &str = "UPDATE_INSTALL_STARTED";
+    pub const BACKED_UP: &str = "UPDATE_BACKED_UP";
+    pub const PREFLIGHT_PASSED: &str = "UPDATE_PREFLIGHT_PASSED";
+    pub const PREFLIGHT_FAILED: &str = "UPDATE_PREFLIGHT_FAILED";
+    pub const ABORTED: &str = "UPDATE_ABORTED";
+    pub const SWAPPED: &str = "UPDATE_SWAPPED";
+    pub const CONFIRMED: &str = "UPDATE_CONFIRMED";
+    pub const ROLLED_BACK: &str = "UPDATE_ROLLED_BACK";
+    pub const SWAP_REPAIRED: &str = "UPDATE_SWAP_REPAIRED";
+}
+
+/// Write one `audit_log` row of the self-update. Best-effort: an update step stands or falls
+/// on its own result, never on its audit row (the state file is the durable record).
+pub async fn audit(
+    pool: &sqlx::SqlitePool,
+    event: &str,
+    severity: crate::db::models::enums::Severity,
+    payload: &serde_json::Value,
+) {
+    if let Err(e) = crate::db::repositories::audit_log::append(
+        pool,
+        "update",
+        "gateway",
+        event,
+        severity,
+        None,
+        Some(&payload.to_string()),
+    )
+    .await
+    {
+        tracing::warn!(target: "prro::update", event, error = %e, "update audit row failed");
+    }
+}

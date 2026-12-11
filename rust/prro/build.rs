@@ -8,6 +8,11 @@
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("cargo:rerun-if-changed=migrations");
     println!("cargo:rerun-if-changed=proto/fiscal_server.proto");
+    // Self-update (`update::manifest`): a release manifest names the target triple its
+    // package was built for; the running program compares it with its own.
+    if let Ok(target) = std::env::var("TARGET") {
+        println!("cargo:rustc-env=PRRO_BUILD_TARGET={target}");
+    }
 
     let protoc = protoc_bin_vendored::protoc_bin_path()?;
     std::env::set_var("PROTOC", protoc);
