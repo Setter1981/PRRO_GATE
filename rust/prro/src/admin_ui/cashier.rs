@@ -476,6 +476,11 @@ mod tests {
             assert_eq!(upload_name(ok).as_deref(), Ok(ok), "{ok}");
         }
         assert_eq!(upload_name(" key.jks ").as_deref(), Ok("key.jks"));
+        // At most 128 characters (characters, not bytes).
+        let at_limit = format!("{}.jks", "к".repeat(124));
+        assert_eq!(upload_name(&at_limit).as_deref(), Ok(at_limit.as_str()));
+        assert!(upload_name(&format!("{}.jks", "к".repeat(125))).is_err());
+        assert!(upload_name(&format!("{}.jks", "k".repeat(300))).is_err());
         for bad in [
             "",
             "  ",

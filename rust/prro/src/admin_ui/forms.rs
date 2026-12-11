@@ -267,6 +267,41 @@ mod tests {
         assert!(parse(&body(&exactly), "XyZ").is_ok());
     }
 
+    /// The size limits are exact: at the limit accepted, one past it refused.
+    #[test]
+    fn part_headers_are_capped_at_max_header_bytes() {
+        // A part whose header block is exactly `len` bytes (between the CRLF after the
+        // delimiter and the blank line).
+        let part = |len: usize| -> Vec<u8> {
+            let fixed = "Content-Disposition: form-data; name=\"a\"\r\nX-Pad: ";
+            let pad = "p".repeat(len - fixed.len());
+            format!("--XyZ\r\n{fixed}{pad}\r\n\r\n1\r\n--XyZ--\r\n").into_bytes()
+        };
+        assert!(parse(&part(MAX_HEADER_BYTES), "XyZ").is_ok());
+        assert!(parse(&part(MAX_HEADER_BYTES + 1), "XyZ").is_err());
+        // Far below and far above as well (a division would let a huge header through).
+        assert!(parse(&part(100), "XyZ").is_ok());
+        assert!(parse(&part(MAX_HEADER_BYTES * 3), "XyZ").is_err());
+    }
+
+    #[test]
+    fn a_boundary_is_one_to_seventy_characters() {
+        let with = |b: &str| {
+            let mut h = HeaderMap::new();
+            h.insert(
+                header::CONTENT_TYPE,
+                format!("multipart/form-data; boundary={b}")
+                    .parse()
+                    .unwrap(),
+            );
+            boundary(&h)
+        };
+        let seventy = "b".repeat(70);
+        assert_eq!(with(&seventy).as_deref(), Some(seventy.as_str()));
+        assert_eq!(with(&"b".repeat(71)), None);
+        assert_eq!(with("\"\""), None);
+    }
+
     #[test]
     fn boundary_from_content_type() {
         let mut h = HeaderMap::new();
