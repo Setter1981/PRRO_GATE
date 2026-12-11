@@ -88,7 +88,7 @@ write lease (`App::acquire_fn_gate`) enforces single-writer per `fiscal_number`;
 go through `db::tx::with_immediate` (`BEGIN IMMEDIATE`), and `WriteTxConn` is the compiler-enforced
 proof that a repository call is tx-bound. Migrations live in `rust/prro/migrations/` and are applied
 by **sqlx** with checksum enforcement (`db/mod.rs`): the live set is `001_baseline.sql`,
-`002_transport_trace_is_probe.sql`, then `025`–`043` (003–024 were squashed into the baseline; `041` is data only — CA addresses; `042` is `cashier_roles`, the cache of the cashier / senior-cashier role the tax service holds; `043` drops the one-BEGIN/END-per-shift index — every outage is its own offline session, and the boundary documents' identity is per session).
+`002_transport_trace_is_probe.sql`, then `025`–`044` (003–024 were squashed into the baseline; `041` is data only — CA addresses; `042` is `cashier_roles`, the cache of the cashier / senior-cashier role the tax service holds; `043` drops the one-BEGIN/END-per-shift index — every outage is its own offline session, and the boundary documents' identity is per session; `044` is `scheduled_z` — a register's optional daily Z time, run by the existing auto-Z).
 
 **State machines to know:**
 - Document — **14 states** (`prro-domain/src/enums.rs`, CHECK in migration `025`): happy path
