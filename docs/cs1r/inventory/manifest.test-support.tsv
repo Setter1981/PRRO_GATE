@@ -371,8 +371,10 @@ test-support	prro	prro	admin::tests::seed_offline_codes_populates_pool_and_audit
 test-support	prro	prro	admin::tests::seed_offline_codes_rejects_invalid_range	false
 test-support	prro	prro	admin::tests::seed_offline_codes_rejects_overlap	false
 test-support	prro	prro	admin_ui::cashier::tests::upload_names	false
+test-support	prro	prro	admin_ui::forms::tests::a_boundary_is_one_to_seventy_characters	false
 test-support	prro	prro	admin_ui::forms::tests::boundary_from_content_type	false
 test-support	prro	prro	admin_ui::forms::tests::numbers	false
+test-support	prro	prro	admin_ui::forms::tests::part_headers_are_capped_at_max_header_bytes	false
 test-support	prro	prro	admin_ui::forms::tests::reads_text_and_file_parts_with_binary_data	false
 test-support	prro	prro	admin_ui::forms::tests::refuses_what_is_not_a_form	false
 test-support	prro	prro	admin_ui::gateway::tests::addresses_lose_any_credentials	false
@@ -884,6 +886,11 @@ test-support	prro	prro::admin_ui_ledger	shifts_list_shift_and_receipt_pages_reus
 test-support	prro	prro::admin_ui_ledger	the_list_shows_codes_and_the_receipts_cancelled_with_the_rejected_one	false
 test-support	prro	prro::admin_ui_ledger	the_overview_reports_the_last_backup_of_each_database	false
 test-support	prro	prro::admin_ui_ledger	the_period_page_shows_exactly_what_period_report_computes	false
+test-support	prro	prro::admin_ui_page_content	a_registers_flags_are_listed_with_their_values	false
+test-support	prro	prro::admin_ui_page_content	admin_ui_write_common::sha1_known_answers	false
+test-support	prro	prro::admin_ui_page_content	an_unknown_register_is_not_found_in_words	false
+test-support	prro	prro::admin_ui_page_content	every_settings_form_carries_the_sessions_token	false
+test-support	prro	prro::admin_ui_page_content	the_new_register_page_has_its_form	false
 test-support	prro	prro::admin_ui_pages	documents_the_tax_service_did_not_accept_are_listed_for_reissue	false
 test-support	prro	prro::admin_ui_pages	every_attention_code_has_a_sentence	false
 test-support	prro	prro::admin_ui_pages	hostile_strings_are_escaped_everywhere	false
