@@ -472,7 +472,19 @@ mod tests {
 
     #[test]
     fn upload_names() {
-        for ok in ["key.jks", "Ключ касира 1.pfx", "Key-6.dat", "a.b.ZS2"] {
+        // Ordinary names that merely START like a Windows device name, or are four
+        // characters ending in a digit, are not reserved: only COM1-9 / LPT1-9 (and CON, PRN,
+        // AUX, NUL) are.
+        for ok in [
+            "key.jks",
+            "Ключ касира 1.pfx",
+            "Key-6.dat",
+            "a.b.ZS2",
+            "company.jks",
+            "lptx.pfx",
+            "key1.pfx",
+            "com12.jks",
+        ] {
             assert_eq!(upload_name(ok).as_deref(), Ok(ok), "{ok}");
         }
         assert_eq!(upload_name(" key.jks ").as_deref(), Ok("key.jks"));
