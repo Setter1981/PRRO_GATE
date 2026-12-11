@@ -1,0 +1,74 @@
+-- 046 — two indexes so that issuing ONE document no longer reads the register's whole history
+--        (bd PRRO_GATE-xbc)
+--
+-- WHY
+-- ---
+-- A replay of real traffic issued ~55 documents/s on a fresh ledger and ~6/s at ~29 000
+-- documents, CPU-bound. Every statement the per-document path runs was captured and asked for
+-- its plan (tests/perf_per_document_cost.rs); three families walked every document of the
+-- register (or of every register), because the only index they could use was
+-- `ux_fd_fn_lnd (fiscal_number, lnd)` keyed on the register alone:
+--
+--   1. the D5 write gate `exists_blocking_non_issued_sibling_tx` (stage_acquire + stage_sign,
+--      twice per online document): "is any document of this register in flight and not
+--      issued?" — `fiscal_number = ? AND state IN (in-flight)` walked the register to test
+--      `state`. The existing partial index `ix_fd_state_pending (state, created_at)` covers the
+--      right rows but does not lead with the register, so the planner never takes it.
+--   2. every shift-scoped read — `fiscal_number = ? AND shift_id = ?` (the Z aggregation, the
+--      Z quiescence check, cash / service / EPZ aggregates, the offline boundary lookup, the
+--      auto-Z identity, shift release) — walked the register to test `shift_id`;
+--   3. the 24-hour shift budget (`time_budget::compute_budgets_for_fn`, every document):
+--      `fiscal_documents JOIN node_state ON current_shift_id = shift_id` had no index on
+--      `shift_id` at all and SCANNED the whole table, every register's documents.
+--
+-- At 50 000 documents these were ~190 ms of SQL per receipt and ~620 ms per Z (debug build).
+--
+-- THE INDEXES
+-- -----------
+-- ux_fd_fn_lnd_in_flight — (fiscal_number, lnd) over the documents IN FLIGHT only: the same
+--   eight states as `ix_fd_state_pending` (PREPARED … ERROR_RETRYABLE), word for word, so a
+--   query that carries that exact `state IN (…)` term can use it (SQLite takes a partial index
+--   only when the query's WHERE contains the index's WHERE term). It holds a handful of rows
+--   (the documents between mint and ACK), never the history. UNIQUE because
+--   (fiscal_number, lnd) is already unique table-wide (`ux_fd_fn_lnd`), so it can never refuse a
+--   row `ux_fd_fn_lnd` accepts; the uniqueness lets the planner know the order by `lnd` is total
+--   (the convergence tick's `list_pending_for_fn` orders by `lnd, created_at, document_id` and
+--   takes this index only because of it). Read by: the D5 gate (which adds the term), the
+--   convergence tick and boot (`list_pending_for_fn`, which already had it).
+--   Write cost: an entry while a document is in flight, rewritten on each in-flight state
+--   change and removed at ACK — on a B-tree of a few rows; `ix_fd_state_pending` already pays
+--   the same.
+--
+-- ix_fd_shift_fn_lnd — (shift_id, fiscal_number, lnd) over every document: a shift-scoped read
+--   becomes a search of that shift's documents. `shift_id` leads so that the time budget's join
+--   (which knows the shift but not the register on the document side) can use it; the register
+--   second so that `fiscal_number = ? AND shift_id = ?` uses both columns and the planner prefers
+--   it over `ux_fd_fn_lnd (fiscal_number=?)`; `lnd` last so the rows come out in the same `lnd`
+--   order the register walk produced (a read without ORDER BY, or with LIMIT 1, sees the same
+--   first row as before). Write cost: one entry per document, written at INSERT and never
+--   rewritten (no statement updates `shift_id`, `fiscal_number` or `lnd`).
+--
+-- Neither index changes what any statement returns: an index is an access path. The gate's
+-- statement gains one redundant term (implied by its own narrower `state IN`). Proved over random
+-- ledgers by tests/per_document_index_equivalence.rs (every statement whose plan changes answers
+-- the same rows in the same order with and without these indexes; the gate's old statement on
+-- the old schema answers what its new one does on the new). The plan pin that keeps the walks
+-- from coming back: tests/perf_per_document_cost.rs.
+--
+-- BACKWARD COMPATIBILITY
+-- ----------------------
+-- Pure index creation: no table rebuild, no row touched. Built once on upgrade (a scan of the
+-- table — seconds at a year's history).
+--
+-- ROLLBACK REASONING
+-- ------------------
+-- `DROP INDEX ux_fd_fn_lnd_in_flight; DROP INDEX ix_fd_shift_fn_lnd;` restores the old plans
+-- (and the old cost) with no data effect.
+--
+-- NUMBERING: 044 and 045 are taken by a branch not merged yet; this is 046.
+CREATE UNIQUE INDEX ux_fd_fn_lnd_in_flight
+    ON fiscal_documents (fiscal_number, lnd)
+    WHERE state IN ('PREPARED','SIGNED','ENCRYPTED','SENDING','SENT','KVT1','KVT2','ERROR_RETRYABLE');
+
+CREATE INDEX ix_fd_shift_fn_lnd
+    ON fiscal_documents (shift_id, fiscal_number, lnd);
