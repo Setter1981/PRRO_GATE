@@ -489,6 +489,11 @@ where
     let admin_ui_listener = crate::admin_ui::bind_if_enabled(&app.config().admin_ui)
         .await
         .map_err(|e| anyhow::anyhow!("admin UI: {e}"))?;
+    // The control channel (`[control]`, on by default): bound here for the same reason — a
+    // non-loopback address or a failed bind is a start failure.
+    let control_listener = crate::runtime::control::bind_if_enabled(&app.config().control)
+        .await
+        .map_err(|e| anyhow::anyhow!("control channel: {e}"))?;
 
     // ── 5d: spawn the drain + return-online tick loops ──
     // The FN set is fixed at registry build time (read-only post-boot), so
@@ -666,6 +671,39 @@ where
         ));
         tasks.push(SupervisedTask::graceful(name, handle));
     }
+    // The operator actions that change the ledger (`operator_actions`): ONE runner, shared by
+    // the admin page and the control channel — the service's app (its per-register write
+    // lease) and the registry in force.
+    let actions = Arc::new(crate::operator_actions::ActionRunner::in_service(
+        app.clone(),
+        live.clone(),
+    ));
+    let control_enabled = control_listener.is_some();
+    if let Some(listener) = control_listener {
+        let bound = listener
+            .local_addr()
+            .map_err(|e| anyhow::anyhow!("control channel local_addr: {e}"))?;
+        let published = crate::runtime::control::publish_key(&app.config().database.db_path, bound)
+            .map_err(|e| anyhow::anyhow!("control channel key file: {e}"))?;
+        let state = crate::runtime::control::ControlState::new(
+            actions.clone(),
+            published.key(),
+            app.db().clone(),
+        );
+        tracing::info!(
+            target: "prro::runtime::supervisor",
+            %bound,
+            key_file = %published.path().display(),
+            "control channel listening (loopback only)"
+        );
+        let handle = tokio::spawn(crate::runtime::control::serve(
+            listener,
+            state,
+            published,
+            shutdown_rx.clone(),
+        ));
+        tasks.push(SupervisedTask::graceful("control", handle));
+    }
     // The admin page: read-only over the same pools and the registry in force; stops with
     // the rest on the shared shutdown watch.
     let admin_ui_enabled = admin_ui_listener.is_some();
@@ -682,7 +720,8 @@ where
         .with_backup(app.config().backup.clone())
         .with_settings(crate::admin_ui::AdminSettings::production(
             app.config().clone(),
-        ));
+        ))
+        .with_actions(actions.clone());
         tracing::info!(
             target: "prro::runtime::supervisor",
             %bound,
@@ -701,6 +740,7 @@ where
         backup_interval_secs = backup_secs,
         ingress_listeners = ingress_count,
         admin_ui_enabled,
+        control_enabled,
         "supervisor: drain + return-online + online-convergence + backup + ingress tasks running"
     );
 

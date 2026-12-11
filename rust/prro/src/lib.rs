@@ -21,6 +21,7 @@ pub mod config;
 pub mod crypto;
 pub mod db;
 pub mod doctor;
+pub mod operator_actions;
 pub mod runtime;
 pub mod services;
 pub mod transports;

@@ -42,6 +42,40 @@ pub struct AppConfig {
     /// snapshots of both DB files with sane retention once the supervisor runs.
     #[serde(default)]
     pub backup: BackupCfg,
+
+    /// The service's control channel (`runtime::control`): how a ledger-changing `prro admin`
+    /// command is run by the RUNNING service instead of writing the database beside it.
+    /// Optional; on by default on an OS-chosen loopback port.
+    #[serde(default)]
+    pub control: ControlCfg,
+}
+
+/// `[control]` — the service's control channel (`runtime::control`).
+///
+/// **On by default**, on `127.0.0.1:0` (the system picks a free port; the service writes it,
+/// with a fresh key, next to the database). Why on: without it a ledger-changing `prro admin`
+/// command can only refuse while the service runs, and the operator's rule is that those
+/// commands work without stopping the service. Why that is safe: the channel answers on this
+/// computer only (a non-loopback address refuses the start), only to a caller holding the key,
+/// and the key file is as private as the database itself — whoever can read it can already
+/// write the database. Port 0 cannot collide with anything, so turning it on cannot stop a
+/// service from starting. With `enabled = false` those commands refuse while the service runs
+/// (nothing is changed) and run as before when it is stopped.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct ControlCfg {
+    pub enabled: bool,
+    /// `IP:port`, loopback only; port 0 — the system chooses.
+    pub listen: String,
+}
+
+impl Default for ControlCfg {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            listen: "127.0.0.1:0".to_string(),
+        }
+    }
 }
 
 /// Per-listener ingress config.  W4-Z0 piece 9 architectural pin —
