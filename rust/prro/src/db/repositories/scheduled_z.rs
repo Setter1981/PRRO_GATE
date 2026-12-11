@@ -134,7 +134,8 @@ mod tests {
         assert_eq!(parse_hh_mm("00:00"), Some(0));
         assert_eq!(parse_hh_mm("23:59"), Some(1439));
         for bad in [
-            "24:00", "12:60", "1200", "12:5", "", "-1:00", "aa:bb", "123:00",
+            "24:00", "12:60", "1200", "12:5", "", "-1:00", "aa:bb", "123:00", "001:00", "022:00",
+            ":30",
         ] {
             assert_eq!(parse_hh_mm(bad), None, "{bad}");
         }
@@ -169,6 +170,11 @@ mod tests {
         let late = t("2026-12-11T20:30:00Z");
         assert!(!due(1320, late, t("2026-12-11T21:00:00Z")));
         assert!(due(1320, late, t("2026-12-12T20:00:00Z")));
+        // Opened AT today's time (22:00:00 Kyiv): that moment is the shift's start, not its
+        // schedule — tomorrow's.
+        let at_the_time = t("2026-12-11T20:00:00Z");
+        assert!(!due(1320, at_the_time, t("2026-12-11T20:00:30Z")));
+        assert!(due(1320, at_the_time, t("2026-12-12T20:00:00Z")));
     }
 
     #[test]

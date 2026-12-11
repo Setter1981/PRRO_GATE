@@ -128,6 +128,12 @@ impl OperatorKeyLoader for FixtureLoader {
 }
 
 pub fn config_toml(dir: &Path) -> String {
+    config_toml_with(dir, "")
+}
+
+/// [`config_toml`] with `listeners_before` — more `[[listeners]]` tables — placed before the
+/// register's REST listener.
+pub fn config_toml_with(dir: &Path, listeners_before: &str) -> String {
     let p = |name: &str| dir.join(name).display().to_string().replace('\\', "/");
     format!(
         r#"
@@ -141,7 +147,7 @@ secure_db_path = "{secure}"
 [admin_ui]
 enabled = false
 listen = "{BOUND}"
-
+{listeners_before}
 [[listeners]]
 type = "rest_http"
 port = 18555
@@ -171,8 +177,13 @@ impl Stand {
 
 /// The stand; `console` — whether the admin page gets the write path (the supervisor does).
 pub async fn stand_with(console: bool) -> Stand {
+    stand_full(console, "").await
+}
+
+/// The stand over [`config_toml_with`]`(listeners_before)`.
+pub async fn stand_full(console: bool, listeners_before: &str) -> Stand {
     let dir = tempfile::tempdir().expect("tempdir");
-    let text = config_toml(dir.path());
+    let text = config_toml_with(dir.path(), listeners_before);
     let cfg = AppConfig::from_toml(&text).expect("config");
     let app = App::boot(cfg.clone()).await.expect("boot");
     fn_cfg::insert(
