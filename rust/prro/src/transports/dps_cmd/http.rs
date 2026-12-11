@@ -196,6 +196,37 @@ impl DpsCommandClient for HttpDpsCommandClient {
     }
 }
 
+/// The command API for the commands that go UNSIGNED (`ServerState`, `Check`) — no key is
+/// needed, so none is held. A signed command is refused before anything is built or sent.
+///
+/// It has no demo rule of its own: whoever builds it has already decided that the production
+/// command API is to be asked (the PC-clock check asks it only while the gateway has a
+/// production register, `runtime::clock_check`).
+#[derive(Debug, Clone)]
+pub struct UnsignedCommandClient {
+    settings: CommandClientSettings,
+}
+
+impl UnsignedCommandClient {
+    pub fn new(settings: CommandClientSettings) -> Self {
+        Self { settings }
+    }
+}
+
+#[async_trait]
+impl DpsCommandClient for UnsignedCommandClient {
+    async fn send(&self, command: &DpsCommand) -> CmdOutcome<Vec<u8>> {
+        if command.is_signed() {
+            return CmdOutcome::Transport(format!(
+                "the {} command must be signed by a cashier's key, and this client holds none",
+                command.name()
+            ));
+        }
+        let answer = post_bytes(&self.settings, command.to_json().into_bytes()).await;
+        classify(answer, self.settings.max_answer_bytes)
+    }
+}
+
 // ── gzip ─────────────────────────────────────────────────────────────────────────────────────
 
 /// `data` as a gzip stream (RFC 1952) of STORED deflate blocks (RFC 1951 §3.2.4): a valid gzip
