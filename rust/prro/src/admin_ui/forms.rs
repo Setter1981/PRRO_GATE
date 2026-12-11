@@ -66,10 +66,11 @@ pub fn boundary(headers: &HeaderMap) -> Option<String> {
 }
 
 fn find(hay: &[u8], needle: &[u8], from: usize) -> Option<usize> {
-    if from > hay.len() || needle.is_empty() {
+    // `windows(0)` would panic; a start past the end has no slice (`get` → `None`).
+    if needle.is_empty() {
         return None;
     }
-    hay[from..]
+    hay.get(from..)?
         .windows(needle.len())
         .position(|w| w == needle)
         .map(|i| i + from)
@@ -267,6 +268,41 @@ mod tests {
         assert!(parse(&body(&exactly), "XyZ").is_ok());
     }
 
+    /// The size limits are exact: at the limit accepted, one past it refused.
+    #[test]
+    fn part_headers_are_capped_at_max_header_bytes() {
+        // A part whose header block is exactly `len` bytes (between the CRLF after the
+        // delimiter and the blank line).
+        let part = |len: usize| -> Vec<u8> {
+            let fixed = "Content-Disposition: form-data; name=\"a\"\r\nX-Pad: ";
+            let pad = "p".repeat(len - fixed.len());
+            format!("--XyZ\r\n{fixed}{pad}\r\n\r\n1\r\n--XyZ--\r\n").into_bytes()
+        };
+        assert!(parse(&part(MAX_HEADER_BYTES), "XyZ").is_ok());
+        assert!(parse(&part(MAX_HEADER_BYTES + 1), "XyZ").is_err());
+        // Far below and far above as well (a division would let a huge header through).
+        assert!(parse(&part(100), "XyZ").is_ok());
+        assert!(parse(&part(MAX_HEADER_BYTES * 3), "XyZ").is_err());
+    }
+
+    #[test]
+    fn a_boundary_is_one_to_seventy_characters() {
+        let with = |b: &str| {
+            let mut h = HeaderMap::new();
+            h.insert(
+                header::CONTENT_TYPE,
+                format!("multipart/form-data; boundary={b}")
+                    .parse()
+                    .unwrap(),
+            );
+            boundary(&h)
+        };
+        let seventy = "b".repeat(70);
+        assert_eq!(with(&seventy).as_deref(), Some(seventy.as_str()));
+        assert_eq!(with(&"b".repeat(71)), None);
+        assert_eq!(with("\"\""), None);
+    }
+
     #[test]
     fn boundary_from_content_type() {
         let mut h = HeaderMap::new();
@@ -280,6 +316,23 @@ mod tests {
             "application/x-www-form-urlencoded".parse().unwrap(),
         );
         assert_eq!(boundary(&h), None);
+    }
+
+    /// `find` from past the end of the haystack, from its very end, or for an empty needle
+    /// finds nothing — and does not panic (a slice from past the end, or `windows(0)`,
+    /// would).
+    #[test]
+    fn find_at_the_edges() {
+        let hay = b"ab--cd";
+        assert_eq!(find(hay, b"--", 0), Some(2));
+        assert_eq!(find(hay, b"--", 2), Some(2));
+        assert_eq!(find(hay, b"--", 3), None);
+        assert_eq!(find(hay, b"cd", 4), Some(4));
+        assert_eq!(find(hay, b"d", hay.len()), None);
+        assert_eq!(find(hay, b"d", hay.len() + 1), None);
+        assert_eq!(find(hay, b"", 0), None);
+        assert_eq!(find(hay, b"", hay.len()), None);
+        assert_eq!(find(b"", b"x", 0), None);
     }
 
     #[test]

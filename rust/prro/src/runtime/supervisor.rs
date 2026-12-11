@@ -1173,6 +1173,8 @@ where
     if tasks.is_empty() {
         shutdown.await;
         let _ = shutdown_tx.send(true);
+        app.write_path_tasks().close();
+        let _ = tokio::time::timeout(grace, app.write_path_tasks().wait()).await;
         drop(app);
         return Ok(());
     }
@@ -1228,6 +1230,11 @@ where
         while let Some((name, _expected, outcome)) = pending.next().await {
             log_join_failure(&name, &outcome);
         }
+        // Invariant #9 — the write paths running detached from their request (a client that
+        // left mid-request, `inline_binding`) finish under the same grace: the ingress server
+        // above has stopped taking requests, so the tracker only drains.
+        app.write_path_tasks().close();
+        app.write_path_tasks().wait().await;
     };
     if tokio::time::timeout(grace, join_rest).await.is_err() {
         tracing::warn!(

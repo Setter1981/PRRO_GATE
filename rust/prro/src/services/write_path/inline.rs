@@ -1808,6 +1808,10 @@ async fn ensure_offline_session_begin(
     // guard: an empty pool must refuse the BEGIN BEFORE minting one (else we'd
     // mint a bare BEGIN that immediately aborts — needless doc churn; the pre-B10
     // offline shift-lifecycle refusal was clean pre-mint).
+    // `pool_has_code` is also `false` while the register's S7-2 fence is up (an in-flight
+    // delivery reservation): the BEGIN's sign would be refused its code by that very fence
+    // (`stage_sign`) and the BEGIN would rest ABORTED — a slot its session can never refill
+    // (the BEGIN's identity is per session). Same pre-mint refusal, nothing minted (S3-F2).
     type BeginProbe = Option<(OfflineSessionId, Option<DocState>, bool)>;
     let probe = crate::db::tx::with_immediate(pool, move |tx| {
         Box::pin(async move {
@@ -1828,7 +1832,10 @@ async fn ensure_offline_session_begin(
             .bind(&fn_owned)
             .fetch_optional(&mut **tx)
             .await?;
-            Ok(Some((session_id, st, has_code.is_some())))
+            let fenced =
+                crate::db::repositories::delivery_reservation::fn_fence_active_tx(tx, &fn_owned)
+                    .await?;
+            Ok(Some((session_id, st, has_code.is_some() && !fenced)))
         })
     })
     .await
