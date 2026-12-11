@@ -373,6 +373,10 @@ test-support	prro	prro	admin::tests::seed_offline_codes_rejects_overlap	false
 test-support	prro	prro	admin_ui::cashier::tests::a_key_file_that_cannot_be_created_is_not_called_already_there	false
 test-support	prro	prro	admin_ui::cashier::tests::save_upload_writes_only_a_new_file_directly_in_the_folder	false
 test-support	prro	prro	admin_ui::cashier::tests::upload_names	false
+test-support	prro	prro	admin_ui::console::tests::a_derived_code_is_stable_and_a_recent_one_wins	false
+test-support	prro	prro	admin_ui::console::tests::console_keys	false
+test-support	prro	prro	admin_ui::console::tests::fixed_point_parsing_never_uses_floats	false
+test-support	prro	prro	admin_ui::console::tests::line_sum_is_the_converters_half_up	false
 test-support	prro	prro	admin_ui::forms::tests::a_boundary_is_one_to_seventy_characters	false
 test-support	prro	prro	admin_ui::forms::tests::boundary_from_content_type	false
 test-support	prro	prro	admin_ui::forms::tests::find_at_the_edges	false
@@ -433,6 +437,10 @@ test-support	prro	prro	db::repositories::node_state::tests::decode_exact_32_is_o
 test-support	prro	prro	db::repositories::node_state::tests::decode_none_is_ok_none	false
 test-support	prro	prro	db::repositories::node_state::tests::decode_too_long_fails_closed	false
 test-support	prro	prro	db::repositories::node_state::tests::decode_too_short_fails_closed	false
+test-support	prro	prro	db::repositories::scheduled_z::tests::due_only_once_the_time_has_come_since_the_shift_opened	false
+test-support	prro	prro	db::repositories::scheduled_z::tests::hh_mm	false
+test-support	prro	prro	db::repositories::scheduled_z::tests::kyiv_wall_clock_winter_and_summer	false
+test-support	prro	prro	db::repositories::scheduled_z::tests::the_spring_gap_and_the_autumn_repeat	false
 test-support	prro	prro	db::repositories::ui_credentials::tests::stored_hash_debug_redacts_salt_and_hash	false
 test-support	prro	prro	db::tx::tests::new_for_test_visible_inside_db_tx	false
 test-support	prro	prro	operator_actions::tests::hex_with_a_multibyte_character_is_refused_not_a_panic	false
@@ -887,6 +895,12 @@ test-support	prro	prro::admin_ui_cashier	admin_ui_write_common::sha1_known_answe
 test-support	prro	prro::admin_ui_cashier	an_uploaded_key_is_opened_shown_saved_and_the_cashier_registered	false
 test-support	prro	prro::admin_ui_cashier	the_cashier_form_needs_a_session_its_token_and_our_origin	false
 test-support	prro	prro::admin_ui_cashier	uploads_that_are_not_plain_small_key_files_are_refused_and_leave_nothing	false
+test-support	prro	prro::admin_ui_console	a_cashier_changes_their_pin	false
+test-support	prro	prro::admin_ui_console	a_shift_from_the_console_goes_the_way_of_1c	false
+test-support	prro	prro::admin_ui_console	a_wrong_cashier_pin_issues_nothing	false
+test-support	prro	prro::admin_ui_console	an_offline_register_issues_from_the_console_with_its_offline_code	false
+test-support	prro	prro::admin_ui_console	no_session_bad_csrf_or_foreign_origin_issues_nothing	false
+test-support	prro	prro::admin_ui_console	without_the_service_write_path_the_console_is_unavailable	false
 test-support	prro	prro::admin_ui_ledger	receipt_pages_show_the_taxes_of_their_own_kind	false
 test-support	prro	prro::admin_ui_ledger	shifts_list_shift_and_receipt_pages_reuse_the_z_aggregation	false
 test-support	prro	prro::admin_ui_ledger	the_list_shows_codes_and_the_receipts_cancelled_with_the_rejected_one	false
@@ -2925,6 +2939,9 @@ test-support	prro	prro::s7_p2_2_sole_seam	scanner_detects_a_synthetic_send_chk_u
 test-support	prro	prro::s7_p2_2_sole_seam	scanner_detects_a_synthetic_submit_authorized_call	false
 test-support	prro	prro::s7_p2_2_sole_seam	scanner_excludes_cfg_test_call_sites	false
 test-support	prro	prro::s7_p2_2_sole_seam	scanner_ignores_definitions_and_comments	false
+test-support	prro	prro::scheduled_z	a_scheduled_z_turned_off_does_not_fire	false
+test-support	prro	prro::scheduled_z	the_scheduled_z_closes_the_shift_at_its_time_and_not_before	false
+test-support	prro	prro::scheduled_z	the_setting_refuses_a_bad_time_and_audits_a_change	false
 test-support	prro	prro::scripted_dps_contract	call_log_records_calls_in_wire_order_with_envelope_metadata	false
 test-support	prro	prro::scripted_dps_contract	hang_on_send_is_reached_and_released_controllably	false
 test-support	prro	prro::scripted_dps_contract	over_call_on_empty_queue_returns_typed_error_not_panic	false
