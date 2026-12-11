@@ -97,6 +97,15 @@ pub enum CfgAdminError {
     #[error("admin(w4-z0): outgress_profile not found: fn={0}")]
     OutgressProfileNotFound(String),
 
+    /// Operator 2026-12-11: a tax rate does not change, and a tax group is not removed,
+    /// while the register has a shift that is not closed.
+    #[error(
+        "admin(w4-z0): fn {0} has a shift that is not closed (state {1}) — a tax group's \
+         rates cannot change and a tax group cannot be removed until that shift is closed \
+         with a Z report"
+    )]
+    TaxChangeWithShiftNotClosed(String, String),
+
     #[error(
         "admin(w4-z0): pay_index {1} is a protected D1 slot for RS-2-enabled fn {0:?} — \
          removing/inactivating it would break the frozen-slot policy a running RestHttp \
@@ -143,6 +152,26 @@ impl CfgAdminError {
 }
 
 // ─── Helpers ────────────────────────────────────────────────────────
+
+/// Operator 2026-12-11 ("запрещать, конечно"): a tax group's rates do not change, and a
+/// group is not removed, while the register has a shift that is not closed — the receipts
+/// of one shift and its Z report stay under one set of rates. Adding a new group is not a
+/// change of rates and stays allowed.
+async fn refuse_tax_change_with_shift_not_closed(
+    pool_main: &SqlitePool,
+    fn_id: &str,
+) -> Result<(), CfgAdminError> {
+    let state = crate::db::repositories::shifts::unclosed_shift_state_for_fn(pool_main, fn_id)
+        .await
+        .map_err(|e| CfgAdminError::Infrastructure(format!("shift state check: {e}")))?;
+    match state {
+        Some(state) => Err(CfgAdminError::TaxChangeWithShiftNotClosed(
+            fn_id.to_string(),
+            state,
+        )),
+        None => Ok(()),
+    }
+}
 
 async fn ensure_fn_in_config(pool_main: &SqlitePool, fn_id: &str) -> Result<(), CfgAdminError> {
     let row: Option<(String,)> =
@@ -385,6 +414,7 @@ pub async fn update_tax_rate_by(
     txal: Option<i64>,
     actor: Option<&str>,
 ) -> Result<(), CfgAdminError> {
+    refuse_tax_change_with_shift_not_closed(pool_main, fn_id).await?;
     let current = tg_repo::find(pool_secure, fn_id, tx_num)
         .await
         .map_err(|e| CfgAdminError::Infrastructure(format!("tax_groups::find: {e}")))?
@@ -446,6 +476,7 @@ pub async fn remove_tax_group_by(
     tx_num: i64,
     actor: Option<&str>,
 ) -> Result<(), CfgAdminError> {
+    refuse_tax_change_with_shift_not_closed(pool_main, fn_id).await?;
     tg_repo::soft_delete(pool_secure, fn_id, tx_num)
         .await
         .map_err(|e| match e {

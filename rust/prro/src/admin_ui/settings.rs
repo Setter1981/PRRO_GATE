@@ -66,6 +66,9 @@ pub(super) fn cfg_error_text(e: &CfgAdminError) -> String {
             format!("Літеру «{l}» уже має інша податкова група.")
         }
         E::TaxGroupNotFound(_, tx) => format!("Податкової групи № {tx} немає."),
+        E::TaxChangeWithShiftNotClosed(..) => "Поки зміну каси не закрито, ставки податкових \
+             груп не змінюються і групи не видаляються. Спершу закрийте зміну Z-звітом."
+            .to_string(),
         E::DuplicatePaymentMethod(_, i) => format!("Форма оплати № {i} уже є."),
         E::DuplicatePaymentName(_, n) => format!("Форма оплати з назвою «{n}» уже є."),
         E::PaymentMethodNotFound(_, i) => format!("Форми оплати № {i} немає."),
