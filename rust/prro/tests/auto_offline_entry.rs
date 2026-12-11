@@ -697,13 +697,32 @@ async fn a_refused_request_is_served_when_the_service_answers_again() {
 
 // ── off unless turned on ───────────────────────────────────────────────────
 
-/// A local port nothing listens on.
+/// A local port nothing listens on — for the rest of this test process, not only at the moment
+/// it is picked.
+///
+/// Picking a port with a listener and dropping it left the port free: under load another test
+/// could take it and listen, so the "unreachable" endpoint answered. The port is now held by a
+/// socket bound with `SO_REUSEADDR` and never listening: a connect to it is refused, and the
+/// kernel hands it to no other port-0 bind. A test that listens on it itself goes through
+/// [`listen_on`].
 async fn closed_port() -> std::net::SocketAddr {
-    tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .unwrap()
-        .local_addr()
-        .unwrap()
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.set_reuseaddr(true).unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let addr = socket.local_addr().unwrap();
+    // Held, never listening, until the test process exits.
+    std::mem::forget(socket);
+    addr
+}
+
+/// A listener on a port from [`closed_port`] (`SO_REUSEADDR`, as the reservation needs). Once
+/// it is dropped the port is closed again — and still reserved, so nothing else starts
+/// listening there.
+fn listen_on(addr: std::net::SocketAddr) -> tokio::net::TcpListener {
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.set_reuseaddr(true).unwrap();
+    socket.bind(addr).unwrap();
+    socket.listen(64).unwrap()
 }
 
 /// The binding exactly as production builds it (no injected probe), over a config whose
@@ -784,8 +803,8 @@ async fn with_the_real_probe_the_register_goes_offline_when_the_endpoint_stops_l
     // The configured endpoint is a local port this test listens on — reachable while the
     // shift is opened, then closed: the production-built probe (TCP to that endpoint) sees
     // the outage and the sale is issued offline. The documents themselves go to the stub.
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let endpoint = listener.local_addr().unwrap();
+    let endpoint = closed_port().await;
+    let listener = listen_on(endpoint);
     let app = boot_app_with(&format!(
         "[supervisor]\nenabled = false\n[supervisor.dps]\nendpoint = \"http://{endpoint}\"\n\n\
          [offline]\nauto_enter_on_unreachable = true\nauto_enter_probe_attempts = 2\nauto_enter_probe_timeout_ms = 500"
@@ -874,10 +893,7 @@ fn the_probe_address_is_the_endpoints_host_and_port() {
 async fn the_real_probe_tells_a_listening_port_from_a_closed_one() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let open = listener.local_addr().unwrap();
-    let closed = {
-        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        l.local_addr().unwrap()
-    };
+    let closed = closed_port().await;
     let probe = |addr: std::net::SocketAddr| {
         TcpReachability::for_endpoint(&format!("http://{addr}")).expect("address")
     };
