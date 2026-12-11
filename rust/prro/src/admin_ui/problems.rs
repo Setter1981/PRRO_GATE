@@ -75,6 +75,35 @@ pub(super) async fn page(
         ));
     }
     body.push_str("</select></label> <button type=\"submit\">Показати</button></form>");
+    // "Повідомити про проблему" and the last reports.
+    body.push_str(&format!(
+        "<details class=\"card\"><summary>Повідомити про проблему</summary>\
+         <form method=\"post\" action=\"/problemy/povidomyty\">\
+         <input type=\"hidden\" name=\"csrf\" value=\"{}\">\
+         <p><label>Каса (необов'язково) <input name=\"kasa\" value=\"{}\"></label></p>\
+         <p><textarea name=\"text\" rows=\"4\" cols=\"60\" maxlength=\"4000\"></textarea></p>\
+         <p><button type=\"submit\">Зберегти</button></p></form></details>",
+        esc(&sess.csrf),
+        esc(filter.as_deref().unwrap_or(""))
+    ));
+    let reports: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT created_at, fiscal_number, text FROM user_reports ORDER BY report_id DESC LIMIT 20",
+    )
+    .fetch_all(&st.inner.main)
+    .await
+    .unwrap_or_default();
+    if !reports.is_empty() {
+        body.push_str("<h2>Ваші повідомлення</h2><div class=\"card\"><ul>");
+        for (at, f, text) in &reports {
+            body.push_str(&format!(
+                "<li>{} · {} — {}</li>",
+                esc(&super::html::kyiv_str(at)),
+                esc(&report::register_word(f)),
+                esc(text)
+            ));
+        }
+        body.push_str("</ul></div>");
+    }
 
     if lines.is_empty() {
         body.push_str("<div class=\"card\"><p>Журнал проблем порожній.</p></div>");

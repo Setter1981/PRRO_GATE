@@ -634,6 +634,10 @@ where
             handle,
         ));
     }
+    // Crash records go beside the main database (`telemetry::crash`).
+    crate::telemetry::crash::set_dir(crate::telemetry::crash::crashes_dir_for(
+        &app.config().database.db_path,
+    ));
     // The problem journal (`problems`): read-only observers of the ledger writing only their
     // own table, outside every write-path transaction and lease. Its "new defect" signal
     // wakes the telemetry loop (which sends nothing without the operator's consent).
@@ -652,12 +656,33 @@ where
             Arc::new(crate::services::time_budget::SystemClock),
         )
         .with_clock_check(clock_check.clone())
+        .with_extra(crate::problems::journal::Extra::from_cfg(app.config()))
         .with_wake(telemetry_wake.clone());
         tasks.push(SupervisedTask::runs_until_shutdown(
             "problem-journal",
             crate::problems::journal::spawn_loop(
                 journal,
                 Duration::from_secs(interval),
+                shutdown_rx.clone(),
+            ),
+        ));
+    }
+    // Telemetry (`telemetry`): sends nothing without the operator's consent AND
+    // `[telemetry] url`; without an address the loop is not started at all.
+    let telemetry_handle = crate::telemetry::TelemetryHandle::new(
+        app.config(),
+        telemetry_wake.clone(),
+        chrono::Utc::now(),
+    );
+    if app.config().telemetry.url().is_some() {
+        let runner =
+            crate::telemetry::runner::Runner::new(app.db().clone(), telemetry_handle.clone())
+                .with_clock_check(clock_check.clone());
+        tasks.push(SupervisedTask::runs_until_shutdown(
+            "telemetry",
+            crate::telemetry::runner::spawn_loop(
+                runner,
+                Arc::new(crate::services::time_budget::SystemClock),
                 shutdown_rx.clone(),
             ),
         ));
@@ -765,6 +790,7 @@ where
         ))
         .with_actions(actions.clone())
         .with_clock_check(clock_check.clone())
+        .with_telemetry(telemetry_handle.clone())
         // The cash console hands its commands to the SAME write path as the REST ingress.
         .with_console(Arc::clone(&write_path));
         tracing::info!(

@@ -2169,6 +2169,7 @@ dependencies = [
  "prost-types",
  "protoc-bin-vendored",
  "prro-domain",
+ "prro-telemetry-contract",
  "prro_crypto",
  "prro_escpos",
  "quote",
@@ -2222,6 +2223,14 @@ version = "0.1.0"
 [[package]]
 name = "prro-ingress-contract"
 version = "0.1.0"
+
+[[package]]
+name = "prro-telemetry-contract"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "prro-testkit"

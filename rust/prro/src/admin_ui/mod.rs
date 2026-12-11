@@ -63,6 +63,7 @@ pub use gateway::shown_address;
 mod problems;
 pub mod security;
 mod settings;
+mod telemetry;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -223,6 +224,8 @@ struct Inner {
     /// The PC-clock check's verdict (`runtime::clock_check`), for the overview's banner;
     /// `None` — the check does not run with this page.
     clock_check: Option<crate::runtime::clock_check::ClockCheck>,
+    /// Telemetry: the consent switch and "Що надсилається"; `None` — not offered.
+    telemetry: Option<crate::telemetry::TelemetryHandle>,
 }
 
 impl AdminUiState {
@@ -231,6 +234,15 @@ impl AdminUiState {
     pub fn with_clock_check(mut self, check: crate::runtime::clock_check::ClockCheck) -> Self {
         if let Some(inner) = Arc::get_mut(&mut self.inner) {
             inner.clock_check = Some(check);
+        }
+        self
+    }
+
+    /// Offer the telemetry switch and "Що надсилається" (`telemetry`). Call on a freshly
+    /// built state.
+    pub fn with_telemetry(mut self, handle: crate::telemetry::TelemetryHandle) -> Self {
+        if let Some(inner) = Arc::get_mut(&mut self.inner) {
+            inner.telemetry = Some(handle);
         }
         self
     }
@@ -318,6 +330,7 @@ impl AdminUiState {
                 actions: None,
                 console: None,
                 clock_check: None,
+                telemetry: None,
             }),
         }
     }
@@ -330,6 +343,9 @@ pub fn router(state: AdminUiState) -> Router {
         .route("/", get(pages::overview))
         .route("/shliuz", get(gateway::page))
         .route("/problemy", get(problems::page))
+        .route("/problemy/povidomyty", post(telemetry::user_report))
+        .route("/shliuz/telemetriia", post(telemetry::post))
+        .route("/shliuz/shcho-nadsylaietsia", get(telemetry::what_is_sent))
         .route("/problemy/:id/perehlianuto", post(problems::acknowledge))
         .route(
             "/nova-kasa",

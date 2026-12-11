@@ -27,6 +27,13 @@ use crate::services::time_budget::Clock;
 pub const META_AUDIT_POSITION: &str = "problems.audit_position";
 /// `gateway_meta` key: the run marker — `running`, `stopped` or `failed`.
 pub const META_RUN_STATE: &str = "run.state";
+/// `gateway_meta` key: how the previous run ended — `graceful`, `unclean` or `crash`.
+pub const META_PREVIOUS_STOP: &str = "run.previous_stop";
+/// `gateway_meta` key: the last starts (RFC 3339, JSON array, at most [`MAX_STARTS`]).
+pub const META_STARTS: &str = "run.starts";
+pub const MAX_STARTS: usize = 100;
+/// `gateway_meta` key: the last crash record the journal has read.
+pub const META_CRASH_SEEN: &str = "problems.crash_seen";
 /// Audit rows read per batch, and batches per tick (history is read in steps).
 pub const AUDIT_BATCH: i64 = 2000;
 pub const AUDIT_BATCHES_PER_TICK: usize = 10;
@@ -137,6 +144,34 @@ pub async fn note_start(
         )
         .await?;
     }
+    let previous_stop = match previous.as_deref() {
+        Some("running") => Some("unclean"),
+        Some("failed") => Some("crash"),
+        Some("stopped") => Some("graceful"),
+        _ => None,
+    };
+    match previous_stop {
+        Some(p) => store::meta_set(pool, META_PREVIOUS_STOP, p).await?,
+        None => {
+            sqlx::query("DELETE FROM gateway_meta WHERE key = ?")
+                .bind(META_PREVIOUS_STOP)
+                .execute(pool)
+                .await?;
+        }
+    }
+    let mut starts: Vec<String> = store::meta_get(pool, META_STARTS)
+        .await?
+        .and_then(|v| serde_json::from_str(&v).ok())
+        .unwrap_or_default();
+    starts.push(now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
+    let excess = starts.len().saturating_sub(MAX_STARTS);
+    starts.drain(..excess);
+    store::meta_set(
+        pool,
+        META_STARTS,
+        &serde_json::to_string(&starts).unwrap_or_default(),
+    )
+    .await?;
     store::meta_set(pool, META_RUN_STATE, "running").await?;
     Ok(kind)
 }
@@ -194,6 +229,11 @@ pub struct Journal {
     /// Woken when a NEW problem of class "our defect suspected" is recorded (the telemetry
     /// loop reports soon after one).
     wake: Option<Arc<Notify>>,
+    /// Crash records, log call sites, companions, resources (`telemetry`).
+    extra: Option<Extra>,
+    logs_seen: HashMap<String, u64>,
+    /// The resident memory at each tick of the last 24 h (time, bytes), for "grew by N %".
+    memory_history: std::collections::VecDeque<(DateTime<Utc>, u64)>,
     refusals_seen: BTreeMap<(String, String), u64>,
     /// Watchdog conditions present at the last tick — a condition counts once per onset.
     active: HashSet<WatchKey>,
@@ -211,6 +251,9 @@ impl Journal {
             clock_check: None,
             ledger_check: None,
             wake: None,
+            extra: None,
+            logs_seen: HashMap::new(),
+            memory_history: std::collections::VecDeque::new(),
             refusals_seen: BTreeMap::new(),
             active: HashSet::new(),
             modes_seen: HashMap::new(),
@@ -227,6 +270,12 @@ impl Journal {
         self
     }
 
+    /// Read crash records, log call sites, companions' heartbeats and the resources too.
+    pub fn with_extra(mut self, extra: Extra) -> Self {
+        self.extra = Some(extra);
+        self
+    }
+
     pub fn with_wake(mut self, wake: Arc<Notify>) -> Self {
         self.wake = Some(wake);
         self
@@ -239,6 +288,7 @@ impl Journal {
         self.read_audit(&mut found).await?;
         self.read_refusals(now, &mut found);
         self.watch(now, &mut found).await?;
+        self.read_extra(now, &mut found).await?;
         let mut summary = TickSummary::default();
         for occ in merge(found) {
             let new = store::record(&self.pool, &occ, &self.version).await?;
@@ -506,6 +556,64 @@ impl Journal {
             }
         }
 
+        // Companions, memory, disk, database size.
+        if let Some(extra) = self.extra.clone() {
+            use crate::telemetry::companions::{component_token, read_all, Seen};
+            for seen in read_all(&extra.companions_dir, now) {
+                match seen {
+                    Seen::Ok { companion, .. }
+                        if crate::telemetry::companions::is_problem(&companion) =>
+                    {
+                        present.insert(
+                            (
+                                Source::Companion,
+                                super::KIND_COMPANION_STALE,
+                                component_token(&companion.component),
+                                String::new(),
+                            ),
+                            None,
+                        );
+                    }
+                    Seen::Ok { .. } => {}
+                    // Unreadable this cycle: no new data — never a problem.
+                    Seen::NoData(_) => {}
+                }
+            }
+            let resource =
+                |kind: &'static str| (Source::Resource, kind, String::new(), String::new());
+            if let Some(rss) = crate::telemetry::sysinfo::process_memory().rss {
+                self.memory_history.push_back((now, rss));
+                while self
+                    .memory_history
+                    .front()
+                    .is_some_and(|(t, _)| now - *t > chrono::Duration::hours(24))
+                {
+                    self.memory_history.pop_front();
+                }
+                if rss > extra.memory_limit_bytes {
+                    present.insert(resource(super::KIND_MEMORY_HIGH), None);
+                }
+                if let Some((t0, first)) = self.memory_history.front() {
+                    let grown = rss.saturating_sub(*first).saturating_mul(100) / (*first).max(1);
+                    if now - *t0 >= chrono::Duration::hours(23)
+                        && grown > extra.memory_growth_percent
+                    {
+                        present.insert(resource(super::KIND_MEMORY_GROWTH), None);
+                    }
+                }
+            }
+            if let (_, Some(free)) = crate::telemetry::sysinfo::volume(&extra.db_path) {
+                if free < extra.disk_free_min_bytes {
+                    present.insert(resource(super::KIND_DISK_LOW), None);
+                }
+            }
+            if crate::telemetry::sysinfo::file_size(&extra.db_path)
+                .is_some_and(|b| b > extra.db_max_bytes)
+            {
+                present.insert(resource(super::KIND_DB_LARGE), None);
+            }
+        }
+
         // The ledger oracle, when one is plugged in.
         if let Some(check) = &self.ledger_check {
             match check.findings(&self.pool).await {
@@ -549,6 +657,101 @@ impl Journal {
             }
         }
         self.active = present.into_keys().collect();
+        Ok(())
+    }
+}
+
+/// What the journal reads beyond the ledger (`telemetry`): crash records, log call sites,
+/// companions' heartbeats, memory / disk / database size.
+#[derive(Debug, Clone)]
+pub struct Extra {
+    pub crashes_dir: std::path::PathBuf,
+    pub companions_dir: std::path::PathBuf,
+    pub db_path: std::path::PathBuf,
+    pub memory_limit_bytes: u64,
+    pub memory_growth_percent: u64,
+    pub disk_free_min_bytes: u64,
+    pub db_max_bytes: u64,
+}
+
+impl Extra {
+    pub fn from_cfg(cfg: &crate::config::AppConfig) -> Self {
+        let p = &cfg.problems;
+        Self {
+            crashes_dir: crate::telemetry::crash::crashes_dir_for(&cfg.database.db_path),
+            companions_dir: cfg.telemetry.companions_dir.clone().unwrap_or_else(|| {
+                crate::telemetry::companions::default_dir(&cfg.database.db_path)
+            }),
+            db_path: cfg.database.db_path.clone(),
+            memory_limit_bytes: p.memory_mb.max(64) * 1024 * 1024,
+            memory_growth_percent: p.memory_growth_percent.max(10),
+            disk_free_min_bytes: p.disk_free_min_gb * 1024 * 1024 * 1024,
+            db_max_bytes: p.db_max_gb.max(1) * 1024 * 1024 * 1024,
+        }
+    }
+}
+
+impl Journal {
+    /// New crash records and the log call sites that fired since the last tick.
+    async fn read_extra(
+        &mut self,
+        now: DateTime<Utc>,
+        found: &mut Vec<Occurrence>,
+    ) -> anyhow::Result<()> {
+        let Some(extra) = self.extra.clone() else {
+            return Ok(());
+        };
+        let seen = store::meta_get(&self.pool, META_CRASH_SEEN).await?;
+        let mut last = None;
+        for (name, record) in crate::telemetry::crash::read_records(&extra.crashes_dir) {
+            if seen.as_deref().is_some_and(|s| name.as_str() <= s) {
+                continue;
+            }
+            let at = chrono::DateTime::parse_from_rfc3339(&record.at)
+                .map(|t| ts(t.with_timezone(&Utc)))
+                .unwrap_or_else(|_| ts(now));
+            found.push(Occurrence {
+                source: Source::Crash,
+                kind: super::KIND_PANIC.to_string(),
+                code: record
+                    .location
+                    .as_deref()
+                    .and_then(super::safe_location)
+                    .unwrap_or_default(),
+                fiscal_number: String::new(),
+                count: 1,
+                first_seen_at: at.clone(),
+                last_seen_at: at,
+                document_id: None,
+            });
+            last = Some(name);
+        }
+        if let Some(name) = last {
+            store::meta_set(&self.pool, META_CRASH_SEEN, &name).await?;
+        }
+        let at = ts(now);
+        for site in crate::telemetry::logs::snapshot() {
+            let key = format!("{}|{}", site.target, site.location);
+            let before = self.logs_seen.get(&key).copied().unwrap_or(0);
+            if site.count > before {
+                found.push(Occurrence {
+                    source: Source::Log,
+                    kind: if site.level == "ERROR" {
+                        super::KIND_LOG_ERROR
+                    } else {
+                        super::KIND_LOG_WARN
+                    }
+                    .to_string(),
+                    code: super::safe_location(&site.location).unwrap_or_default(),
+                    fiscal_number: String::new(),
+                    count: i64::try_from(site.count - before).unwrap_or(i64::MAX),
+                    first_seen_at: at.clone(),
+                    last_seen_at: at.clone(),
+                    document_id: None,
+                });
+                self.logs_seen.insert(key, site.count);
+            }
+        }
         Ok(())
     }
 }

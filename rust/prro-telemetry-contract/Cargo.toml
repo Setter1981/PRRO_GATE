@@ -1,0 +1,14 @@
+[package]
+name = "prro-telemetry-contract"
+version = "0.1.0"
+edition = "2021"
+description = "The wire contract between a PRRO gateway's telemetry client and the developer's collector (serde types only)."
+publish = false
+
+# Serde only: the gateway (`prro::telemetry`) and the future collector service both depend on
+# this crate, so it must stay free of any runtime / IO crate.
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+serde_json = "1"

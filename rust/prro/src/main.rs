@@ -613,6 +613,15 @@ enum AdminCmd {
         #[arg(long)]
         ack: Option<i64>,
     },
+    /// Sending statistics and error reports to the developer: shows the state; `--level
+    /// 0|1|2` sets it (0 — nothing is sent; 1 — statistics and errors; 2 — also extended
+    /// diagnostics of problem documents). The same switch as on the admin page "Шлюз".
+    Telemetry {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long)]
+        level: Option<u8>,
+    },
     /// W4-Z0 — explicit per-FN defaults bootstrap (recovery from
     /// failed `add-operator` bootstrap, or operator-driven re-seed).
     BootstrapDefaults {
@@ -852,7 +861,10 @@ fn run_as_service(
             service::LOG_PREFIX,
             service::LOG_KEEP_DAYS,
         ))
+        .finish()
+        .with(prro::telemetry::logs::ErrorCountLayer)
         .init();
+    prro::telemetry::sysinfo::mark_running_as_service();
     let config = layout.config.clone();
     // What the service manager is told a stop may take: the gateway's own grace window is
     // read from the config once it is loaded; before that, a generous fixed figure.
@@ -891,7 +903,13 @@ fn run_as_service(
     })
 }
 
+use tracing_subscriber::layer::SubscriberExt as _;
+use tracing_subscriber::util::SubscriberInitExt as _;
+
 fn main() -> anyhow::Result<()> {
+    // Crash capture first (`telemetry::crash`): a panic writes its record, then does what
+    // it did before (the previous hook runs; nothing about unwinding changes).
+    prro::telemetry::crash::install_hook();
     let cli = Cli::parse();
     // The service is handed to the Windows service manager before any async runtime exists
     // (its dispatcher owns the calling thread), and logs to a file, not to a console.
@@ -915,6 +933,9 @@ fn main() -> anyhow::Result<()> {
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
         )
+        .finish()
+        // ERROR / WARN counted by call site (`telemetry::logs`): never blocks logging.
+        .with(prro::telemetry::logs::ErrorCountLayer)
         .init();
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -1572,6 +1593,18 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                     std::process::exit(2);
                 }
             },
+            AdminCmd::Telemetry { config, level } => {
+                match prro::telemetry::consent::run_cli(&config, level).await {
+                    Ok(text) => {
+                        print!("{text}");
+                        Ok(())
+                    }
+                    Err(e) => {
+                        eprintln!("prro admin telemetry: {e}");
+                        std::process::exit(2);
+                    }
+                }
+            }
             AdminCmd::BootstrapDefaults {
                 config,
                 fiscal_number,

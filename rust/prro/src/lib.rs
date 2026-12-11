@@ -25,6 +25,7 @@ pub mod operator_actions;
 pub mod problems;
 pub mod runtime;
 pub mod services;
+pub mod telemetry;
 pub mod transports;
 pub mod xml;
 
