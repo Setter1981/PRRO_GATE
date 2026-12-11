@@ -316,6 +316,25 @@ pub async fn active_shift_for_fn(
     .await
 }
 
+/// The state of the register's shift that is NOT closed yet, if any — an open one
+/// (`CREATED` … `CLOSING`) or one in `REQUIRES_MANUAL_RECONCILIATION`, which a senior
+/// cashier's Z still closes. A shift in `ERROR` is a dead end and does not count. Used by
+/// the tax-group settings guard (operator 2026-12-11: a tax rate does not change during
+/// an open shift). Pool-bound read, no write-tx.
+pub async fn unclosed_shift_state_for_fn(
+    pool: &SqlitePool,
+    fiscal_number: &str,
+) -> sqlx::Result<Option<String>> {
+    sqlx::query_scalar::<_, String>(
+        "SELECT state FROM shifts \
+         WHERE fiscal_number = ? AND state NOT IN ('CLOSED', 'ERROR') \
+         LIMIT 1",
+    )
+    .bind(fiscal_number)
+    .fetch_optional(pool)
+    .await
+}
+
 /// W5 — same as [`get`] but takes `&mut WriteTxConn<'_>` so stage 1
 /// reads the shift row inside its `with_immediate` envelope alongside
 /// `node_state.current_shift_id`.  No CAS, no UPDATE — strictly read.

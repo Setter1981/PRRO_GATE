@@ -97,6 +97,15 @@ pub enum CfgAdminError {
     #[error("admin(w4-z0): outgress_profile not found: fn={0}")]
     OutgressProfileNotFound(String),
 
+    /// Operator 2026-12-11: a tax rate does not change, and a tax group is not removed,
+    /// while the register has a shift that is not closed.
+    #[error(
+        "admin(w4-z0): fn {0} has a shift that is not closed (state {1}) — a tax group's \
+         rates cannot change and a tax group cannot be removed until that shift is closed \
+         with a Z report"
+    )]
+    TaxChangeWithShiftNotClosed(String, String),
+
     #[error(
         "admin(w4-z0): pay_index {1} is a protected D1 slot for RS-2-enabled fn {0:?} — \
          removing/inactivating it would break the frozen-slot policy a running RestHttp \
@@ -143,6 +152,26 @@ impl CfgAdminError {
 }
 
 // ─── Helpers ────────────────────────────────────────────────────────
+
+/// Operator 2026-12-11 ("запрещать, конечно"): a tax group's rates do not change, and a
+/// group is not removed, while the register has a shift that is not closed — the receipts
+/// of one shift and its Z report stay under one set of rates. Adding a new group is not a
+/// change of rates and stays allowed.
+async fn refuse_tax_change_with_shift_not_closed(
+    pool_main: &SqlitePool,
+    fn_id: &str,
+) -> Result<(), CfgAdminError> {
+    let state = crate::db::repositories::shifts::unclosed_shift_state_for_fn(pool_main, fn_id)
+        .await
+        .map_err(|e| CfgAdminError::Infrastructure(format!("shift state check: {e}")))?;
+    match state {
+        Some(state) => Err(CfgAdminError::TaxChangeWithShiftNotClosed(
+            fn_id.to_string(),
+            state,
+        )),
+        None => Ok(()),
+    }
+}
 
 async fn ensure_fn_in_config(pool_main: &SqlitePool, fn_id: &str) -> Result<(), CfgAdminError> {
     let row: Option<(String,)> =
@@ -220,12 +249,17 @@ fn enforce_protected_slot(
 /// observability gap, not a functional failure.  Operator can
 /// reconcile via `prro admin list-*` (the row exists) — audit-trail
 /// gap is captured in process tracing logs for forensics.
+///
+/// `actor` is who made the change, for the row's `actor` column: `None` for the command
+/// line (as it always was), [`crate::admin_ui::AUDIT_ACTOR`] for the admin page. Everything
+/// else in the row is the same whoever made the change.
 async fn audit_info(
     pool_main: &SqlitePool,
     domain: &str,
     fn_id: &str,
     event_type: &str,
     payload_json: &str,
+    actor: Option<&str>,
 ) -> Result<(), CfgAdminError> {
     if let Err(e) = crate::db::repositories::audit_log::append(
         pool_main,
@@ -233,7 +267,7 @@ async fn audit_info(
         fn_id,
         event_type,
         crate::db::models::enums::Severity::Info,
-        None,
+        actor,
         Some(payload_json),
     )
     .await
@@ -268,6 +302,16 @@ pub async fn add_tax_group(
     pool_main: &SqlitePool,
     pool_secure: &SqlitePool,
     args: AddTaxGroupArgs,
+) -> Result<(), CfgAdminError> {
+    add_tax_group_by(pool_main, pool_secure, args, None).await
+}
+
+/// [`add_tax_group`], audited as made by `actor` (the admin page passes its own name).
+pub async fn add_tax_group_by(
+    pool_main: &SqlitePool,
+    pool_secure: &SqlitePool,
+    args: AddTaxGroupArgs,
+    actor: Option<&str>,
 ) -> Result<(), CfgAdminError> {
     let AddTaxGroupArgs {
         fn_id,
@@ -317,6 +361,7 @@ pub async fn add_tax_group(
                 fn_id,
                 "ADMIN_TAX_GROUP_ADDED",
                 &payload,
+                actor,
             )
             .await?;
             Ok(())
@@ -344,6 +389,32 @@ pub async fn update_tax_rate(
     txpr: Option<f64>,
     txal: Option<i64>,
 ) -> Result<(), CfgAdminError> {
+    update_tax_rate_by(
+        pool_main,
+        pool_secure,
+        fn_id,
+        tx_num,
+        dtpr,
+        txpr,
+        txal,
+        None,
+    )
+    .await
+}
+
+/// [`update_tax_rate`], audited as made by `actor`.
+#[allow(clippy::too_many_arguments)]
+pub async fn update_tax_rate_by(
+    pool_main: &SqlitePool,
+    pool_secure: &SqlitePool,
+    fn_id: &str,
+    tx_num: i64,
+    dtpr: Option<f64>,
+    txpr: Option<f64>,
+    txal: Option<i64>,
+    actor: Option<&str>,
+) -> Result<(), CfgAdminError> {
+    refuse_tax_change_with_shift_not_closed(pool_main, fn_id).await?;
     let current = tg_repo::find(pool_secure, fn_id, tx_num)
         .await
         .map_err(|e| CfgAdminError::Infrastructure(format!("tax_groups::find: {e}")))?
@@ -382,6 +453,7 @@ pub async fn update_tax_rate(
         fn_id,
         "ADMIN_TAX_GROUP_UPDATED",
         &payload,
+        actor,
     )
     .await?;
     Ok(())
@@ -393,6 +465,18 @@ pub async fn remove_tax_group(
     fn_id: &str,
     tx_num: i64,
 ) -> Result<(), CfgAdminError> {
+    remove_tax_group_by(pool_main, pool_secure, fn_id, tx_num, None).await
+}
+
+/// [`remove_tax_group`], audited as made by `actor`.
+pub async fn remove_tax_group_by(
+    pool_main: &SqlitePool,
+    pool_secure: &SqlitePool,
+    fn_id: &str,
+    tx_num: i64,
+    actor: Option<&str>,
+) -> Result<(), CfgAdminError> {
+    refuse_tax_change_with_shift_not_closed(pool_main, fn_id).await?;
     tg_repo::soft_delete(pool_secure, fn_id, tx_num)
         .await
         .map_err(|e| match e {
@@ -409,6 +493,7 @@ pub async fn remove_tax_group(
         fn_id,
         "ADMIN_TAX_GROUP_REMOVED",
         &payload,
+        actor,
     )
     .await?;
     Ok(())
@@ -433,6 +518,31 @@ pub async fn add_payment_method(
     pay_index: i64,
     name: &str,
     iscash: bool,
+) -> Result<(), CfgAdminError> {
+    add_payment_method_by(
+        pool_main,
+        pool_secure,
+        rs2_fns,
+        fn_id,
+        pay_index,
+        name,
+        iscash,
+        None,
+    )
+    .await
+}
+
+/// [`add_payment_method`], audited as made by `actor`.
+#[allow(clippy::too_many_arguments)]
+pub async fn add_payment_method_by(
+    pool_main: &SqlitePool,
+    pool_secure: &SqlitePool,
+    rs2_fns: &HashSet<String>,
+    fn_id: &str,
+    pay_index: i64,
+    name: &str,
+    iscash: bool,
+    actor: Option<&str>,
 ) -> Result<(), CfgAdminError> {
     if fn_id.trim().is_empty() {
         return Err(CfgAdminError::EmptyArgument("fn"));
@@ -473,6 +583,7 @@ pub async fn add_payment_method(
                 fn_id,
                 "ADMIN_PAYMENT_METHOD_ADDED",
                 &payload,
+                actor,
             )
             .await
         }
@@ -496,6 +607,31 @@ pub async fn update_payment_method(
     pay_index: i64,
     name: Option<&str>,
     iscash: Option<bool>,
+) -> Result<(), CfgAdminError> {
+    update_payment_method_by(
+        pool_main,
+        pool_secure,
+        rs2_fns,
+        fn_id,
+        pay_index,
+        name,
+        iscash,
+        None,
+    )
+    .await
+}
+
+/// [`update_payment_method`], audited as made by `actor`.
+#[allow(clippy::too_many_arguments)]
+pub async fn update_payment_method_by(
+    pool_main: &SqlitePool,
+    pool_secure: &SqlitePool,
+    rs2_fns: &HashSet<String>,
+    fn_id: &str,
+    pay_index: i64,
+    name: Option<&str>,
+    iscash: Option<bool>,
+    actor: Option<&str>,
 ) -> Result<(), CfgAdminError> {
     let current = pm_repo::find(pool_secure, fn_id, pay_index)
         .await
@@ -535,6 +671,7 @@ pub async fn update_payment_method(
         fn_id,
         "ADMIN_PAYMENT_METHOD_UPDATED",
         &payload,
+        actor,
     )
     .await
 }
@@ -545,6 +682,18 @@ pub async fn remove_payment_method(
     rs2_fns: &HashSet<String>,
     fn_id: &str,
     pay_index: i64,
+) -> Result<(), CfgAdminError> {
+    remove_payment_method_by(pool_main, pool_secure, rs2_fns, fn_id, pay_index, None).await
+}
+
+/// [`remove_payment_method`], audited as made by `actor`.
+pub async fn remove_payment_method_by(
+    pool_main: &SqlitePool,
+    pool_secure: &SqlitePool,
+    rs2_fns: &HashSet<String>,
+    fn_id: &str,
+    pay_index: i64,
+    actor: Option<&str>,
 ) -> Result<(), CfgAdminError> {
     // CF2 — a protected D1 slot (1..=4) cannot be removed/inactivated on an
     // FN with a live RS-2 RestHttp listener (the listener depends on it).
@@ -566,6 +715,7 @@ pub async fn remove_payment_method(
         fn_id,
         "ADMIN_PAYMENT_METHOD_REMOVED",
         &payload,
+        actor,
     )
     .await
 }
@@ -587,6 +737,18 @@ pub async fn set_flag(
     fn_id: &str,
     name: &str,
     value: &str,
+) -> Result<(), CfgAdminError> {
+    set_flag_by(pool_main, pool_secure, fn_id, name, value, None).await
+}
+
+/// [`set_flag`], audited as made by `actor`.
+pub async fn set_flag_by(
+    pool_main: &SqlitePool,
+    pool_secure: &SqlitePool,
+    fn_id: &str,
+    name: &str,
+    value: &str,
+    actor: Option<&str>,
 ) -> Result<(), CfgAdminError> {
     if fn_id.trim().is_empty() {
         return Err(CfgAdminError::EmptyArgument("fn"));
@@ -612,6 +774,7 @@ pub async fn set_flag(
         fn_id,
         "ADMIN_FLAG_SET",
         &payload,
+        actor,
     )
     .await
 }
@@ -689,6 +852,7 @@ pub async fn add_driver_mapping(
                 driver_id,
                 "ADMIN_DRIVER_MAPPING_ADDED",
                 &payload,
+                None,
             )
             .await
         }
@@ -751,6 +915,7 @@ pub async fn update_driver_mapping(
         driver_id,
         "ADMIN_DRIVER_MAPPING_UPDATED",
         &payload,
+        None,
     )
     .await
 }
@@ -786,6 +951,7 @@ pub async fn remove_driver_mapping(
         driver_id,
         "ADMIN_DRIVER_MAPPING_REMOVED",
         &payload,
+        None,
     )
     .await
 }
@@ -834,6 +1000,7 @@ pub async fn set_outgress_profile(
         fn_id,
         "ADMIN_OUTGRESS_PROFILE_SET",
         &payload,
+        None,
     )
     .await
 }
@@ -881,12 +1048,7 @@ async fn open_pools_from_config(
     // CF2 — derive the RS-2-enabled FN set (FNs with a RestHttp listener) so
     // the payment-method mutation guard is config-aware.  The full AppConfig
     // (incl. `listeners`) was already parsed here and previously dropped.
-    let rs2_fns: HashSet<String> = cfg
-        .listeners
-        .iter()
-        .filter(|l| l.kind == crate::config::ListenerKind::RestHttp)
-        .map(|l| l.fiscal_number.clone())
-        .collect();
+    let rs2_fns = rs2_fns_of(&cfg);
     let guard = crate::runtime::singleton::acquire(&cfg.database.db_path)
         .map_err(|e| CfgAdminError::Infrastructure(format!("singleton lock: {e}")))?;
     let pool_main = crate::db::open_pool(&cfg.database.db_path)
@@ -1226,6 +1388,16 @@ pub async fn add_fn(
     pool_secure: &SqlitePool,
     new: &crate::db::repositories::fiscal_number_config::NewFnConfig,
 ) -> Result<(), CfgAdminError> {
+    add_fn_by(pool_main, pool_secure, new, None).await
+}
+
+/// [`add_fn`], audited as made by `actor`.
+pub async fn add_fn_by(
+    pool_main: &SqlitePool,
+    pool_secure: &SqlitePool,
+    new: &crate::db::repositories::fiscal_number_config::NewFnConfig,
+    actor: Option<&str>,
+) -> Result<(), CfgAdminError> {
     use crate::db::repositories::fiscal_number_config as fn_repo;
 
     if new.fiscal_number.len() != 10 || !all_digits(&new.fiscal_number) {
@@ -1241,12 +1413,7 @@ pub async fn add_fn(
             return Err(CfgAdminError::InvalidVatPayerInn(inn.to_string()));
         }
     }
-    if new.min_offline_codes < 0 || new.max_offline_codes < new.min_offline_codes {
-        return Err(CfgAdminError::InvalidOfflineCodeRange(
-            new.min_offline_codes,
-            new.max_offline_codes,
-        ));
-    }
+    check_offline_code_range(new.min_offline_codes, new.max_offline_codes)?;
     let existing = fn_repo::get(pool_main, &new.fiscal_number)
         .await
         .map_err(|e| CfgAdminError::Infrastructure(format!("FN existence check: {e}")))?;
@@ -1302,8 +1469,122 @@ pub async fn add_fn(
         &new.fiscal_number,
         "ADMIN_FN_REGISTERED",
         &payload,
+        actor,
     )
     .await
+}
+
+/// The rule for a register's own offline-code numbers (the table's CHECK): 0 ≤ min ≤ max.
+fn check_offline_code_range(min: i64, max: i64) -> Result<(), CfgAdminError> {
+    if min < 0 || max < min {
+        return Err(CfgAdminError::InvalidOfflineCodeRange(min, max));
+    }
+    Ok(())
+}
+
+/// What [`set_offline_settings_by`] changes: only the fields that are `Some`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct OfflineSettings {
+    /// May the register work offline at all (auto-entry, auto-replenish, the status's
+    /// "no offline codes" attention).
+    pub offline_enabled: Option<bool>,
+    /// Ask for codes at or below this many free (0 — the gateway's `[offline]` number).
+    pub min_offline_codes: Option<i64>,
+    /// Ask for this many (0 — the gateway's `[offline]` number).
+    pub max_offline_codes: Option<i64>,
+}
+
+/// Change a register's offline settings (`prro admin set-offline`, the admin page's
+/// "Офлайн" form). Fields left `None` keep their value; the result must satisfy the same
+/// rule `add-fn` sets (0 ≤ min ≤ max). One `ADMIN_FN_OFFLINE_SETTINGS_SET` audit row with
+/// the values before and after. Read by the service at its next look (auto-entry before a
+/// request, auto-replenish every check interval) — no restart.
+pub async fn set_offline_settings_by(
+    pool_main: &SqlitePool,
+    fn_id: &str,
+    change: OfflineSettings,
+    actor: Option<&str>,
+) -> Result<(), CfgAdminError> {
+    use crate::db::repositories::fiscal_number_config as fn_repo;
+
+    if fn_id.trim().is_empty() {
+        return Err(CfgAdminError::EmptyArgument("fn"));
+    }
+    if change == OfflineSettings::default() {
+        return Err(CfgAdminError::EmptyArgument(
+            "offline-enabled / --min-offline-codes / --max-offline-codes",
+        ));
+    }
+    let current = fn_repo::get(pool_main, fn_id)
+        .await
+        .map_err(|e| CfgAdminError::Infrastructure(format!("FN read: {e}")))?
+        .ok_or_else(|| CfgAdminError::FiscalNumberNotInConfig(fn_id.to_string()))?;
+    let enabled = change.offline_enabled.unwrap_or(current.offline_enabled);
+    let min = change
+        .min_offline_codes
+        .unwrap_or(current.min_offline_codes);
+    let max = change
+        .max_offline_codes
+        .unwrap_or(current.max_offline_codes);
+    check_offline_code_range(min, max)?;
+    let changed = fn_repo::update_offline_settings(pool_main, fn_id, enabled, min, max)
+        .await
+        .map_err(|e| CfgAdminError::Infrastructure(format!("offline settings update: {e}")))?;
+    if changed == 0 {
+        return Err(CfgAdminError::FiscalNumberNotInConfig(fn_id.to_string()));
+    }
+    let payload = serde_json::json!({
+        "fn": fn_id,
+        "offline_enabled": enabled,
+        "min_offline_codes": min,
+        "max_offline_codes": max,
+        "previous": {
+            "offline_enabled": current.offline_enabled,
+            "min_offline_codes": current.min_offline_codes,
+            "max_offline_codes": current.max_offline_codes,
+        },
+    })
+    .to_string();
+    audit_info(
+        pool_main,
+        "operator",
+        fn_id,
+        "ADMIN_FN_OFFLINE_SETTINGS_SET",
+        &payload,
+        actor,
+    )
+    .await
+}
+
+/// `prro admin set-offline`: a register's settings, so — like `add-fn` — it runs beside a
+/// serving gateway (`admin::open_for_settings`), which reads the new values at its next look.
+pub async fn run_set_offline_settings(
+    cfg: &Path,
+    fn_id: String,
+    change: OfflineSettings,
+) -> Result<(), CfgAdminError> {
+    let cfg_text = std::fs::read_to_string(cfg)
+        .map_err(|e| CfgAdminError::Infrastructure(format!("read config: {e}")))?;
+    let cfg = crate::config::AppConfig::from_toml(&cfg_text)
+        .map_err(|e| CfgAdminError::Infrastructure(format!("parse config: {e}")))?;
+    let pools = crate::admin::open_for_settings(&cfg)
+        .await
+        .map_err(|e| CfgAdminError::Infrastructure(e.to_string()))?;
+    let result = set_offline_settings_by(&pools.main, &fn_id, change, None).await;
+    pools.secure.close().await;
+    pools.main.close().await;
+    drop(pools);
+    result
+}
+
+/// CF2 — the registers whose payment slots 1..=4 are frozen: those a `RestHttp` listener
+/// of the config serves. One derivation for the command line and the admin page.
+pub fn rs2_fns_of(cfg: &crate::config::AppConfig) -> HashSet<String> {
+    cfg.listeners
+        .iter()
+        .filter(|l| l.kind == crate::config::ListenerKind::RestHttp)
+        .map(|l| l.fiscal_number.clone())
+        .collect()
 }
 
 // ─── recovery: standalone bootstrap-defaults command ──────────────
@@ -1339,6 +1620,7 @@ pub async fn bootstrap_defaults(
         fn_id,
         "ADMIN_FN_DEFAULTS_BOOTSTRAPPED",
         &payload,
+        None,
     )
     .await
 }

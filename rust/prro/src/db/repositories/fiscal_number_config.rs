@@ -140,6 +140,29 @@ pub async fn list_all(pool: &SqlitePool) -> sqlx::Result<Vec<FnConfig>> {
         .collect())
 }
 
+/// Set a register's offline settings; returns the number of rows changed (0 — no such
+/// register). The caller checks `0 <= min <= max` (the table's CHECK refuses it too).
+pub async fn update_offline_settings(
+    pool: &SqlitePool,
+    fn_id: &str,
+    offline_enabled: bool,
+    min_offline_codes: i64,
+    max_offline_codes: i64,
+) -> sqlx::Result<u64> {
+    let res = sqlx::query(
+        "UPDATE fiscal_number_config
+         SET offline_enabled = ?, min_offline_codes = ?, max_offline_codes = ?
+         WHERE fiscal_number = ?",
+    )
+    .bind(offline_enabled as i64)
+    .bind(min_offline_codes)
+    .bind(max_offline_codes)
+    .bind(fn_id)
+    .execute(pool)
+    .await?;
+    Ok(res.rows_affected())
+}
+
 pub async fn update_org_metadata(
     pool: &SqlitePool,
     fn_id: &str,

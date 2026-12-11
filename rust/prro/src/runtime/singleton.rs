@@ -200,3 +200,15 @@ pub fn acquire_for_settings(db_path: &Path) -> Result<SettingsLock, SettingsRefu
         ))),
     }
 }
+
+/// The settings lock, taken by the SERVICE itself for one settings change made on its admin
+/// page: so that change and a settings command running beside the service
+/// ([`acquire_for_settings`]) never interleave — whichever comes second is refused and can
+/// be repeated in a moment. The service already holds the main lock and its serving mark;
+/// this takes only `<db>.admin.lock`, and gives it back when the returned lock is dropped.
+pub fn acquire_settings_in_service(db_path: &Path) -> Result<PidLock, SettingsRefused> {
+    let io = |e: anyhow::Error| SettingsRefused::Io(format!("{e:#}"));
+    try_acquire(db_path, SETTINGS_SUFFIX)
+        .map_err(io)?
+        .ok_or_else(|| SettingsRefused::OtherSettingsCommand(lock_path(db_path, SETTINGS_SUFFIX)))
+}

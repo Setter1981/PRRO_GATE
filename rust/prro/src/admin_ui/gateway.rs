@@ -1,0 +1,322 @@
+//! "Шлюз" — the gateway's own settings as `prro.toml` gives them, to look at: listeners and
+//! the registers they serve, the tax-service address of each register, offline automation,
+//! the admin page's address, the keys folder, backups. Nothing here is changed from the
+//! page: the file is read at start, so a change to it takes effect after a restart.
+//!
+//! No secret is on this page: the config holds none (key passwords live in the secure
+//! database, the admin PIN as a salted hash), an address is shown without any
+//! `user:password@` part, and the keys folder is named, never listed.
+
+use axum::extract::State;
+use axum::http::HeaderMap;
+use axum::response::Response;
+
+use super::glossary::Tone;
+use super::html::esc;
+use super::pages::{badge, internal_error, session, signed_in_page, to_login};
+use super::AdminUiState;
+use crate::config::ListenerKind;
+use crate::db::models::enums::FiscalMode;
+use crate::db::repositories::fiscal_number_config;
+use crate::runtime::environment_guard;
+
+/// An address as shown: without a `user:password@` part, should one ever be written there.
+pub fn shown_address(url: &str) -> String {
+    let url = url.trim();
+    let (scheme, rest) = match url.split_once("://") {
+        Some((s, r)) => (format!("{s}://"), r),
+        None => (String::new(), url),
+    };
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, tail) = rest.split_at(authority_end);
+    let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    format!("{scheme}{host}{tail}")
+}
+
+fn route_refusal(e: &environment_guard::EnvironmentError) -> &'static str {
+    use environment_guard::EnvironmentError as E;
+    match e {
+        E::UnreadableEndpoint { .. } => "адресу ДПС не вдається прочитати",
+        E::TestRegisterOnOtherEndpoint { .. } => {
+            "тестова каса, а адреса не тестова — служба з такими налаштуваннями не запуститься"
+        }
+        E::ProductionRegisterOnTestEndpoint { .. } => {
+            "бойова каса, а адреса тестова — служба з такими налаштуваннями не запуститься"
+        }
+        E::TestEndpointNotTest { .. } => {
+            "адреса для тестових кас не тестова — служба з такими налаштуваннями не запуститься"
+        }
+    }
+}
+
+fn yes_no(b: bool) -> String {
+    if b {
+        badge("так", Tone::Ok)
+    } else {
+        badge("ні", Tone::Neutral)
+    }
+}
+
+fn row(label: &str, value_html: &str) -> String {
+    format!("<dt>{}</dt><dd>{value_html}</dd>", esc(label))
+}
+
+/// `GET /shliuz`.
+pub(super) async fn page(State(st): State<AdminUiState>, headers: HeaderMap) -> Response {
+    let Some(sess) = session(&st, &headers) else {
+        return to_login();
+    };
+    let Some(s) = st.inner.settings.as_ref() else {
+        let body = "<div class=\"card\"><h1>Шлюз</h1><p>Налаштування шлюзу цій адмінці \
+                    недоступні.</p></div>";
+        return signed_in_page(&st, &sess, "Шлюз", false, body).await;
+    };
+    let cfg = &s.config;
+    let registers = match fiscal_number_config::list_all(&st.inner.main).await {
+        Ok(r) => r,
+        Err(e) => return internal_error("fiscal_number_config", &e),
+    };
+    let mut body = String::from(
+        "<h1>Шлюз</h1><p class=\"small\">Налаштування з файлу prro.toml — лише для перегляду. \
+         Служба читає файл під час запуску: зміна у файлі набуде чинності після перезапуску \
+         служби.</p>",
+    );
+
+    // Listeners.
+    body.push_str("<h2>Слухачі</h2>");
+    if cfg.listeners.is_empty() {
+        body.push_str(
+            "<div class=\"card\"><p>Слухачів немає: касові програми не мають куди \
+             надсилати запити.</p></div>",
+        );
+    } else {
+        body.push_str(
+            "<div class=\"table-wrap\"><table><thead><tr><th>Адреса</th><th>Тип</th>\
+             <th>Програма (driver_id)</th><th>Каса</th></tr></thead><tbody>",
+        );
+        for l in &cfg.listeners {
+            let kind = match l.kind {
+                ListenerKind::RestHttp => badge("REST (HTTP)", Tone::Info),
+                ListenerKind::Maria304Tcp => {
+                    badge("maria304 — служба його не запускає", Tone::Warn)
+                }
+                ListenerKind::WebcheckXmlrpc => {
+                    badge("WebCheck XML-RPC — служба його не запускає", Tone::Warn)
+                }
+            };
+            let known = registers.iter().any(|r| r.fiscal_number == l.fiscal_number);
+            body.push_str(&format!(
+                "<tr><td class=\"mono\">{}:{}</td><td>{kind}</td><td>{}</td><td>{} {}</td></tr>",
+                esc(&l.listen_addr),
+                l.port,
+                esc(&l.driver_id),
+                esc(&l.fiscal_number),
+                if known {
+                    String::new()
+                } else {
+                    badge("каси ще немає в шлюзі", Tone::Warn)
+                }
+            ));
+        }
+        body.push_str("</tbody></table></div>");
+    }
+
+    // The tax service.
+    let dps = &cfg.supervisor.dps;
+    let endpoint = dps.endpoint.as_deref().unwrap_or("").trim().to_string();
+    body.push_str("<h2>Податкова служба (ДПС)</h2><div class=\"card\"><dl>");
+    body.push_str(&row(
+        "Основна адреса",
+        &if endpoint.is_empty() {
+            badge("не вказано", Tone::Warn)
+        } else {
+            format!(
+                "<span class=\"mono\">{}</span>",
+                esc(&shown_address(&endpoint))
+            )
+        },
+    ));
+    body.push_str(&row(
+        "Адреса для тестових кас",
+        &match dps
+            .test_endpoint
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+        {
+            Some(t) => format!("<span class=\"mono\">{}</span>", esc(&shown_address(t))),
+            None => "не вказано окремо".to_string(),
+        },
+    ));
+    body.push_str(&row(
+        "Час очікування відповіді",
+        &format!("{} с", dps.request_timeout_seconds),
+    ));
+    body.push_str("</dl></div>");
+    if !registers.is_empty() {
+        body.push_str(
+            "<div class=\"table-wrap\"><table><thead><tr><th>Каса</th><th>Режим</th>\
+             <th>Куди надсилає документи</th></tr></thead><tbody>",
+        );
+        for r in &registers {
+            let mode = match r.fiscal_mode {
+                FiscalMode::Test => badge("тестова", Tone::Info),
+                FiscalMode::Prod => badge("бойова", Tone::Neutral),
+            };
+            let address = if endpoint.is_empty() {
+                badge("адресу ДПС не вказано", Tone::Warn)
+            } else {
+                match environment_guard::route(
+                    [(r.fiscal_number.clone(), r.fiscal_mode)],
+                    &endpoint,
+                    dps.test_endpoint.as_deref(),
+                ) {
+                    Ok(routing) => {
+                        let to = routing
+                            .test_route
+                            .map(|(addr, _)| addr)
+                            .unwrap_or_else(|| endpoint.clone());
+                        format!("<span class=\"mono\">{}</span>", esc(&shown_address(&to)))
+                    }
+                    // In words of our own: the error's sentence carries the address as written.
+                    Err(e) => badge(route_refusal(&e), Tone::Bad),
+                }
+            };
+            body.push_str(&format!(
+                "<tr><td class=\"mono\">{}</td><td>{mode}</td><td>{address}</td></tr>",
+                esc(&r.fiscal_number)
+            ));
+        }
+        body.push_str("</tbody></table></div>");
+    }
+
+    // Offline automation.
+    let o = &cfg.offline;
+    body.push_str("<h2>Офлайн</h2><div class=\"card\"><dl>");
+    body.push_str(&row(
+        "Сам переходити в офлайн, коли ДПС недоступна",
+        &yes_no(o.auto_enter_on_unreachable),
+    ));
+    body.push_str(&row(
+        "Спроб з'єднання до переходу",
+        &o.auto_enter_probe_attempts.to_string(),
+    ));
+    body.push_str(&row(
+        "Одна спроба, мс",
+        &o.auto_enter_probe_timeout_ms.to_string(),
+    ));
+    body.push_str(&row(
+        "Перевірка повернення в онлайн, с",
+        &o.return_online_probe_interval_seconds.to_string(),
+    ));
+    body.push_str(&row(
+        "Сам просити офлайн-коди",
+        &yes_no(o.auto_replenish_codes),
+    ));
+    body.push_str(&row(
+        "Просити, коли вільних кодів не більше",
+        &o.auto_replenish_min_free.to_string(),
+    ));
+    body.push_str(&row(
+        "Скільки кодів просити",
+        &o.auto_replenish_batch.to_string(),
+    ));
+    body.push_str(&row(
+        "Перевіряти кожні, с",
+        &o.auto_replenish_check_interval_seconds.to_string(),
+    ));
+    body.push_str(&row(
+        "Пауза після відмови ДПС, с",
+        &o.auto_replenish_backoff_seconds.to_string(),
+    ));
+    body.push_str(&row("Ліміт зміни 24 год", &yes_no(o.enforce_shift_24h)));
+    body.push_str(&row(
+        "Ліміт офлайн-сесії 36 год",
+        &yes_no(o.enforce_offline_session_36h),
+    ));
+    body.push_str(&row(
+        "Ліміт офлайну 168 год на місяць",
+        &yes_no(o.enforce_offline_month_168h),
+    ));
+    body.push_str(
+        "</dl><p class=\"small\">Власні числа каси (мінімум і скільки просити) — у \
+                   налаштуваннях каси; там, де вони 0, діють числа шлюзу.</p></div>",
+    );
+
+    // The admin page and its keys folder.
+    body.push_str("<h2>Адмінка</h2><div class=\"card\"><dl>");
+    body.push_str(&row(
+        "Адреса",
+        &format!("<span class=\"mono\">{}</span>", esc(&cfg.admin_ui.listen)),
+    ));
+    body.push_str(&row(
+        "Тека для завантажених ключів",
+        &format!(
+            "<span class=\"mono\">{}</span>{}",
+            esc(&s.keys_dir.display().to_string()),
+            if cfg.admin_ui.keys_dir.is_none() {
+                "<div class=\"small\">поруч із захищеною базою (admin_ui.keys_dir не вказано)</div>"
+            } else {
+                ""
+            }
+        ),
+    ));
+    body.push_str("</dl></div>");
+
+    // Databases and backups.
+    let b = &cfg.backup;
+    body.push_str("<h2>Бази даних і резервні копії</h2><div class=\"card\"><dl>");
+    body.push_str(&row(
+        "Основна база",
+        &format!(
+            "<span class=\"mono\">{}</span>",
+            esc(&cfg.database.db_path.display().to_string())
+        ),
+    ));
+    body.push_str(&row(
+        "Захищена база",
+        &format!(
+            "<span class=\"mono\">{}</span>",
+            esc(&cfg.database.secure_db_path.display().to_string())
+        ),
+    ));
+    body.push_str(&row("Резервні копії", &yes_no(b.enabled)));
+    body.push_str(&row(
+        "Тека копій",
+        &format!(
+            "<span class=\"mono\">{}</span>",
+            esc(&b.dir.display().to_string())
+        ),
+    ));
+    body.push_str(&row(
+        "Як часто",
+        &format!("кожні {} с", b.clamped_interval_seconds().0),
+    ));
+    body.push_str(&row("Зберігати останніх", &b.keep_last.to_string()));
+    body.push_str(&row("Не старші за, днів", &b.max_age_days.to_string()));
+    body.push_str(&row(
+        "Звіряти касу з ДПС після відновлення",
+        &yes_no(b.tip_guard_enabled),
+    ));
+    body.push_str("</dl></div>");
+
+    signed_in_page(&st, &sess, "Шлюз", false, &body).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::shown_address;
+
+    #[test]
+    fn addresses_lose_any_credentials() {
+        assert_eq!(
+            shown_address("https://user:secret@dps.example:9443/x"),
+            "https://dps.example:9443/x"
+        );
+        assert_eq!(
+            shown_address("https://cabinet.tax.gov.ua:9443"),
+            "https://cabinet.tax.gov.ua:9443"
+        );
+        assert_eq!(shown_address("host:1/a@b"), "host:1/a@b");
+    }
+}

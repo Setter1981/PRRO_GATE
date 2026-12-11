@@ -679,7 +679,10 @@ where
             Some(live.clone()),
             bound,
         )
-        .with_backup(app.config().backup.clone());
+        .with_backup(app.config().backup.clone())
+        .with_settings(crate::admin_ui::AdminSettings::production(
+            app.config().clone(),
+        ));
         tracing::info!(
             target: "prro::runtime::supervisor",
             %bound,
