@@ -864,7 +864,7 @@ fn sale_form(
     let v = |k: String| esc(field(posted, &k));
     let mut s = form_open(fiscal_number, ConsoleOp::Sale, csrf, key);
     s.push_str(
-        "<div class=\"table-wrap\" style=\"flex-basis:100%\"><table><thead><tr><th>Назва</th>\
+        "<div class=\"table-wrap wide\"><table><thead><tr><th>Назва</th>\
          <th>Код</th><th>Ціна, грн</th><th>Кількість</th><th>Податкова група</th><th>УКТЗЕД</th>\
          <th>Акцизні марки (одна на одиницю)</th></tr></thead><tbody>",
     );
@@ -932,7 +932,7 @@ fn return_form(
     s.push_str(&form_open(fiscal_number, ConsoleOp::Return, csrf, key));
     s.push_str(&hidden("chek", &o.number));
     s.push_str(
-        "<div class=\"table-wrap\" style=\"flex-basis:100%\"><table><thead><tr><th>Товар</th>\
+        "<div class=\"table-wrap wide\"><table><thead><tr><th>Товар</th>\
          <th>Ціна</th><th>Продано</th><th>Повернути</th></tr></thead><tbody>",
     );
     for (i, it) in o.sale.items.iter().enumerate() {

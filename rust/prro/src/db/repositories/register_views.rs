@@ -452,6 +452,9 @@ pub async fn issued_sale_by_number(
     fiscal_number: &str,
     number: &str,
 ) -> sqlx::Result<Option<DocumentView>> {
+    // ordering-justified: `ux_fd_fn_lnd(fiscal_number, lnd)` is UNIQUE and this query is
+    // scoped to a single `fiscal_number`, so `lnd` breaks every tie (the latest sale wins
+    // should a number ever match two documents).
     let sql = format!(
         "{} WHERE fd.fiscal_number = ?1 AND fd.doc_type = 'SELL' \
            AND fd.state IN ('ACK', 'OFFLINE_LOCAL_ACK') \
