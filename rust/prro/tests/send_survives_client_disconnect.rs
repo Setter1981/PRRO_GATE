@@ -54,6 +54,7 @@ const FIXTURE_CERT_DER: &[u8] = include_bytes!("fixtures/SELF_SIGNED_ENC_6929.ce
 
 pub struct HoldingTaxService {
     hold_next: AtomicBool,
+    panic_next: AtomicBool,
     reached: Notify,
     release: Notify,
     sends: AtomicUsize,
@@ -64,6 +65,7 @@ impl HoldingTaxService {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             hold_next: AtomicBool::new(false),
+            panic_next: AtomicBool::new(false),
             reached: Notify::new(),
             release: Notify::new(),
             sends: AtomicUsize::new(0),
@@ -73,6 +75,10 @@ impl HoldingTaxService {
     /// The next send parks until [`Self::release`].
     pub fn hold_next_send(&self) {
         self.hold_next.store(true, Ordering::SeqCst);
+    }
+    /// The next send PANICS inside the write path (a defect anywhere under the write path).
+    pub fn panic_next_send(&self) {
+        self.panic_next.store(true, Ordering::SeqCst);
     }
     /// Resolves once the held send is on the wire.
     pub async fn send_reached(&self) {
@@ -90,6 +96,9 @@ impl HoldingTaxService {
 impl DpsChannel for HoldingTaxService {
     async fn send_chk(&self, _envelope: CheckEnvelope) -> Result<CheckAck, DpsError> {
         let n = self.sends.fetch_add(1, Ordering::SeqCst) + 1;
+        if self.panic_next.swap(false, Ordering::SeqCst) {
+            panic!("stub tax service: a panic inside the write path");
+        }
         if self.hold_next.swap(false, Ordering::SeqCst) {
             self.reached.notify_one();
             self.release.notified().await;
@@ -288,7 +297,8 @@ impl Register {
         let mut s = TcpStream::connect(self.addr).await.unwrap();
         s.write_all(request(body).as_bytes()).await.unwrap();
         let mut out = String::new();
-        s.read_to_string(&mut out).await.unwrap();
+        // A connection closed without an answer reads as status 0 (see the panic pin).
+        let _ = s.read_to_string(&mut out).await;
         let status = out
             .split_whitespace()
             .nth(1)
@@ -476,6 +486,27 @@ async fn a_retry_while_the_left_sale_is_on_the_wire_is_answered_in_progress() {
     reg.stop().await;
 }
 
+/// A panic inside the write path propagates exactly as it did when the write path ran inside
+/// the request future: the request's connection task unwinds, the client's connection closes
+/// WITHOUT an answer (status 0 here), and the server goes on serving. The detached task must not
+/// turn the panic into an ordinary answer (e.g. `500 DISPATCH_INTERNAL`) that hides the defect.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_panic_in_the_write_path_still_closes_the_connection_without_an_answer() {
+    let reg = Register::start().await;
+    reg.tax.panic_next_send();
+    let (status, answer) = reg.post(&sale_body("idem-panic")).await;
+    assert_eq!(status, 0, "the panicking request got an answer: {answer:?}");
+    assert!(answer.is_empty(), "{answer:?}");
+    let (status, answer) = reg
+        .post(&command_body("Z_REPORT", "idem-after-panic"))
+        .await;
+    assert_ne!(
+        status, 0,
+        "the server stopped serving after the panic: {answer:?}"
+    );
+    reg.stop().await;
+}
+
 // ─── S3-F2: no offline entry while a delivery is in flight ───────────────────
 
 /// The converted (signer-format) payload of a cash sale, for driving `inline::run` directly.
@@ -622,8 +653,17 @@ async fn going_offline_waits_for_the_delivery_in_flight() {
 
     let refused = prro::admin::go_offline(reg.pool(), FN, "the tax service is unreachable").await;
     assert!(
-        matches!(refused, Err(prro::admin::AdminError::DeliveryInFlight(_))),
+        matches!(
+            refused,
+            Err(prro::admin::AdminError::DeliveryInFlight { .. })
+        ),
         "the operator's go-offline over a delivery in flight: {refused:?}"
+    );
+    // The operator reads WHY, in words (the CLI prints this text).
+    let text = refused.as_ref().unwrap_err().to_string();
+    assert!(
+        text.contains("still on its way to the tax service"),
+        "the refusal states its reason: {text:?}"
     );
     let probe = Unreachable;
     let auto = prro::services::offline_sync::auto_entry::AutoEntry {

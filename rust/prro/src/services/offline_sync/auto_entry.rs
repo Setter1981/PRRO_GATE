@@ -229,7 +229,7 @@ pub async fn ensure(
         // The mode changed under us (it is no longer ONLINE): whoever changed it decided.
         Err(crate::admin::AdminError::NotInExpectedMode { .. }) => Ok(Outcome::NotNeeded),
         // The envelope's own fence check (the backstop of the one above).
-        Err(crate::admin::AdminError::DeliveryInFlight(_)) => {
+        Err(crate::admin::AdminError::DeliveryInFlight { .. }) => {
             Ok(Outcome::NotEntered(NotEntered::DeliveryInFlight))
         }
         Err(e) => Err(anyhow::anyhow!(

@@ -211,12 +211,16 @@ pub enum AdminError {
     /// service (an in-flight delivery reservation — the S7-2 fence). Going offline then
     /// would open an offline session whose BEGIN the fence refuses to sign. Nothing was
     /// written; the delivery resolves first (a start, or the operator's ruling on the hold).
+    /// `reason` is the in-envelope refusal's own text (`DeliveryInFlightRefusal`).
     #[error(
-        "admin: fiscal_number {0:?} has a document still on its way to the tax service — not \
-         going offline until that delivery is resolved (restart the service, or resolve the \
-         held document with resolve-operator-pending)"
+        "admin: fiscal_number {fiscal_number:?}: {reason} — not going offline until that \
+         delivery is resolved (restart the service, or resolve the held document with \
+         resolve-operator-pending)"
     )]
-    DeliveryInFlight(String),
+    DeliveryInFlight {
+        fiscal_number: String,
+        reason: String,
+    },
 
     /// A′.3 PR-O1 — `seed-codes` range is empty or non-positive.
     #[error("admin: invalid offline-code range [{first}..={last}] — require 1 <= first <= last")]
@@ -353,7 +357,7 @@ impl AdminError {
             | AdminError::EmptyArgument(_)
             | AdminError::PasswordMismatch
             | AdminError::NotInExpectedMode { .. }
-            | AdminError::DeliveryInFlight(_)
+            | AdminError::DeliveryInFlight { .. }
             | AdminError::InvalidCodeRange { .. }
             | AdminError::CodeRangeOverlapsExistingPool { .. }
             | AdminError::ReservationFnMismatch { .. }
@@ -1023,7 +1027,10 @@ struct DeliveryInFlightRefusal;
 
 impl std::fmt::Display for DeliveryInFlightRefusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("a delivery reservation is in flight")
+        f.write_str(
+            "a document is still on its way to the tax service (an in-flight delivery \
+             reservation)",
+        )
     }
 }
 
@@ -1143,8 +1150,11 @@ async fn go_offline_inner(
     })
     .await
     .map_err(|e| {
-        if e.downcast_ref::<DeliveryInFlightRefusal>().is_some() {
-            AdminError::DeliveryInFlight(fiscal_number.to_string())
+        if let Some(refusal) = e.downcast_ref::<DeliveryInFlightRefusal>() {
+            AdminError::DeliveryInFlight {
+                fiscal_number: fiscal_number.to_string(),
+                reason: refusal.to_string(),
+            }
         } else {
             AdminError::Infrastructure(format!("go_offline envelope: {e}"))
         }
