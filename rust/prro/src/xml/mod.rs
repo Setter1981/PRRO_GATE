@@ -379,7 +379,9 @@ fn round_like_webcheck(numerator: i128, denominator: i128) -> Option<i64> {
 ///   * TXAL=1 — Excise pre-VAT: dtsm = group_sum * dtpr / 100;
 ///     txsm = (group_sum + dtsm) * txpr / (100 + txpr).
 ///   * TXAL=2 — Excise post-VAT: dtsm = group_sum * dtpr / (100 + dtpr);
-///     txsm = (group_sum - dtsm) * txpr / (100 + txpr).
+///     txsm = (group_sum - group_sum * dtpr / (100 + dtpr)) * txpr / (100 + txpr)
+///     — the excise subtracted UNROUNDED, the VAT rounded once (WebCheck; it
+///     was `group_sum - dtsm` until 2026-12-11).
 ///   * TXAL=3 — Absolute (per-unit) excise.  Returns
 ///     `Err(UnsupportedAlgorithm(3))` (operator-confirmed
 ///     deferred).  Caller MUST audit_log + decide policy.
@@ -428,7 +430,19 @@ pub fn calc_tax(
         }
         2 => {
             let dtsm = part(g, d, 10_000)?;
-            let txsm = part(g - i128::from(dtsm), r, 10_000)?;
+            // VAT on the amount less the UNROUNDED excise, rounded once: `g × 100%/(100% + d)`
+            // × `r/(100% + r)`.  That is WebCheck's arithmetic (the corpus differential,
+            // 2026-12-11: it reproduces every TXAL=2 tax line of WebCheck's own XML, where VAT
+            // on `g − dtsm` missed one in 25 by a kopeck).
+            let numerator = g
+                .checked_mul(r)
+                .and_then(|x| x.checked_mul(10_000))
+                .ok_or_else(overflow)?;
+            let denominator = d
+                .checked_add(10_000)
+                .and_then(|x| x.checked_mul(r.checked_add(10_000)?))
+                .ok_or_else(overflow)?;
+            let txsm = round_like_webcheck(numerator, denominator).ok_or_else(overflow)?;
             Ok((txsm, dtsm))
         }
         other => Err(CalcTaxError::UnsupportedAlgorithm(other)),
@@ -716,6 +730,9 @@ pub struct ZReportPayload {
 /// Caller (W4-Z1 piece 7 conversion layer) populates `txi` / `txo`
 /// via `calc_tax(smi/smo, txpr, dtpr, txal)` for the full form, OR
 /// flips `tx_short_form` and leaves rate fields empty for fallback.
+/// The full form's excise turnover `DTI` / `DTO` is not a field: the
+/// emitter derives it from `smi` / `smo` and the row's rates
+/// (`z_excise`) and writes it when nonzero.
 #[derive(Debug, Clone)]
 pub struct ZReportTaxSummary {
     /// `<TXS TX=...>`.  Canonical tax group number.
@@ -887,6 +904,11 @@ pub enum XmlBuildError {
         referenced_n: u32,
         tracked: Vec<u32>,
     },
+    /// A Z `<TXS>` row's excise (`DTI` / `DTO`) cannot be computed from its
+    /// own rates — the same inputs the converter's TXI / TXO already passed
+    /// `calc_tax` with, so only a hand-made payload reaches this.
+    #[error("Z report tax group {tx}: its excise turnover cannot be computed: {detail}")]
+    ZReportExcise { tx: i64, detail: String },
 }
 
 /// Build the canonical wire XML for a `CanonicalDoc`.  Output is a
@@ -897,7 +919,7 @@ pub fn build_canonical_xml(doc: &CanonicalDoc) -> Result<Vec<u8>, XmlBuildError>
         CanonicalDoc::ShiftOpen(p) => emit_shift_open(p, &mut out),
         CanonicalDoc::Sell(p) => emit_check(p, "0", &mut out)?,
         CanonicalDoc::Return(p) => emit_check(p, "1", &mut out)?,
-        CanonicalDoc::ZReport(p) => emit_z_report(p, &mut out),
+        CanonicalDoc::ZReport(p) => emit_z_report(p, &mut out)?,
         CanonicalDoc::OfflineSessionBegin(p) => emit_offline_session_boundary(p, "109", &mut out),
         CanonicalDoc::OfflineSessionEnd(p) => emit_offline_session_boundary(p, "110", &mut out),
         CanonicalDoc::ServiceIn(p) => emit_service_check(p, true, &mut out),
@@ -1417,7 +1439,34 @@ fn adjustment_is_zero(mode: AdjustmentMode, sum: i64, percent: Option<&str>) -> 
     }
 }
 
-fn emit_z_report(p: &ZReportPayload, out: &mut String) {
+/// `DTI` / `DTO` of a full-form `<TXS>` row: the excise of its SMI / SMO at
+/// the row's own rates — `calc_tax`, the arithmetic of a receipt's `DTSM` and
+/// of the row's own TXI / TXO (WebCheck's Z: the excise of the shift's
+/// turnover, checked on its own XML 2026-12-11).
+///
+/// Derived here, not carried: [`ZReportTaxSummary`] is built by struct
+/// literal outside this crate, and a Z whose payload was stored before this
+/// existed still reports its excise.  A zero turnover needs no arithmetic.
+fn z_excise(ts: &ZReportTaxSummary) -> Result<(i64, i64), XmlBuildError> {
+    let bad = |detail: String| XmlBuildError::ZReportExcise { tx: ts.tx, detail };
+    let rate = |name: &str, value: &str| {
+        value
+            .parse::<f64>()
+            .map_err(|e| bad(format!("{name} {value:?}: {e}")))
+    };
+    let (txpr, dtpr) = (rate("TXPR", &ts.txpr)?, rate("DTPR", &ts.dtpr)?);
+    let excise = |sum: i64| -> Result<i64, XmlBuildError> {
+        if sum == 0 {
+            return Ok(0);
+        }
+        calc_tax(sum, txpr, dtpr, ts.txal)
+            .map(|(_, dtsm)| dtsm)
+            .map_err(|e| bad(e.to_string()))
+    };
+    Ok((excise(ts.smi)?, excise(ts.smo)?))
+}
+
+fn emit_z_report(p: &ZReportPayload, out: &mut String) -> Result<(), XmlBuildError> {
     let h = &p.header;
     open_rq(out, h);
     let di = p.local_number.to_string();
@@ -1444,28 +1493,35 @@ fn emit_z_report(p: &ZReportPayload, out: &mut String) {
                 &[("SMI", &smi_str), ("SMO", &smo_str), ("TX", &tx_str)],
             );
         } else {
-            // Full form (Python `:452-456`): DTPR, SMI, SMO, TS, TX,
-            // TXAL, TXI, TXO, TXPR, TXTY (alphabetical).
+            // Full form (Python `:452-456`): DTI, DTO, DTPR, SMI, SMO, TS,
+            // TX, TXAL, TXI, TXO, TXPR, TXTY (alphabetical).  DTI / DTO only
+            // when nonzero — the protocol lets a zero be left out.
+            let (dti, dto) = z_excise(ts)?;
+            let (dti_str, dto_str) = (dti.to_string(), dto.to_string());
             let txal_str = ts.txal.to_string();
             let txi_str = ts.txi.to_string();
             let txo_str = ts.txo.to_string();
             let txty_str = ts.txty.to_string();
-            tag_attrs(
-                out,
-                "TXS",
-                &[
-                    ("DTPR", &ts.dtpr),
-                    ("SMI", &smi_str),
-                    ("SMO", &smo_str),
-                    ("TS", &ts.ts_prefix),
-                    ("TX", &tx_str),
-                    ("TXAL", &txal_str),
-                    ("TXI", &txi_str),
-                    ("TXO", &txo_str),
-                    ("TXPR", &ts.txpr),
-                    ("TXTY", &txty_str),
-                ],
-            );
+            let mut attrs: Vec<(&str, &str)> = Vec::with_capacity(12);
+            if dti != 0 {
+                attrs.push(("DTI", &dti_str));
+            }
+            if dto != 0 {
+                attrs.push(("DTO", &dto_str));
+            }
+            attrs.extend_from_slice(&[
+                ("DTPR", &ts.dtpr),
+                ("SMI", &smi_str),
+                ("SMO", &smo_str),
+                ("TS", &ts.ts_prefix),
+                ("TX", &tx_str),
+                ("TXAL", &txal_str),
+                ("TXI", &txi_str),
+                ("TXO", &txo_str),
+                ("TXPR", &ts.txpr),
+                ("TXTY", &txty_str),
+            ]);
+            tag_attrs(out, "TXS", &attrs);
         }
         close(out, "TXS");
     }
@@ -1534,6 +1590,7 @@ fn emit_z_report(p: &ZReportPayload, out: &mut String) {
     close(out, "DAT");
     emit_mac(out, h);
     close(out, "RQ");
+    Ok(())
 }
 
 // ─── Tag-emission primitives (mirror Python _tag/_xml_escape) ─────────

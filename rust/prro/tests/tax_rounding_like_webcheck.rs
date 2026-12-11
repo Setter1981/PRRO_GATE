@@ -94,12 +94,13 @@ fn the_cascade_rounds_up_from_just_under_half() {
 #[test]
 fn excise_inside_the_price_is_rounded_the_same_way_and_vat_follows_it() {
     // TXAL=2, 5% excise then 20% VAT (group ГА). 0.10: excise 10×5/105 = 0.476 → 1;
-    // VAT (10 − 1)×20/120 = 1.5 → 2.
+    // VAT on the amount less the UNROUNDED excise: (10 − 0.476)×20/120 = 1.587 → 2
+    // (`tests/excise_vat_like_webcheck.rs`).
     assert_eq!(calc_tax(10, 20.0, 5.0, 2).unwrap(), (2, 1));
     // TXAL=1, excise on top: 10×5/100 = 0.5 → 1; VAT (10 + 1)×20/120 = 1.83 → 2.
     assert_eq!(calc_tax(10, 20.0, 5.0, 1).unwrap(), (2, 1));
     // 1.00, where adding and subtracting the excise give different VAT:
-    // TXAL=2: excise 100×5/105 = 4.76 → 5; VAT (100 − 5)×20/120 = 15.83 → 16.
+    // TXAL=2: excise 100×5/105 = 4.76 → 5; VAT (100 − 4.76)×20/120 = 15.87 → 16.
     assert_eq!(calc_tax(100, 20.0, 5.0, 2).unwrap(), (16, 5));
     // TXAL=1: excise 100×5/100 = 5; VAT (100 + 5)×20/120 = 17.5 → 18.
     assert_eq!(calc_tax(100, 20.0, 5.0, 1).unwrap(), (18, 5));
