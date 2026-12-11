@@ -36,6 +36,7 @@ use crate::services::write_path::inline_map::codes;
 /// per-budget enforcement toggles are read from `app.config().offline`.
 ///
 /// [`new_with_clock`]: InlineWritePath::new_with_clock
+#[derive(Clone)]
 pub struct InlineWritePath {
     app: App,
     registry: RegistryHandle,
@@ -132,7 +133,40 @@ pub fn production_write_path_with_clock(
 
 #[async_trait]
 impl WritePathEntry for InlineWritePath {
+    /// The write path runs in a task DETACHED from the request that started it — from taking
+    /// the register's lock through finalize ([`Self::fiscalize_attached`]). The request awaits
+    /// its result and answers if the client is still there; a client that leaves mid-request
+    /// (hyper then drops the request future) no longer cancels the write path halfway — e.g.
+    /// inside the tax service's send, which used to leave the document `SENDING` under a
+    /// `CALL_STARTED` reservation, the register `ONLINE` and every later sale refused until a
+    /// restart. Nothing else changes: the same lock, the same inbox semantics (a retry with
+    /// the same key while the task runs is answered by `resolve_replay` from the inbox and the
+    /// ledger, never a second write), the same answers. Graceful shutdown waits for these
+    /// tasks ([`App::write_path_tasks`]).
     async fn fiscalize(&self, row: &InboxRow) -> Result<FiscalOutcome, FiscalError> {
+        let this = self.clone();
+        let detached_row = row.clone();
+        let task = self
+            .app
+            .write_path_tasks()
+            .spawn(async move { this.fiscalize_attached(&detached_row).await });
+        match task.await {
+            Ok(outcome) => outcome,
+            // A panic in the write path surfaces exactly as it did when it ran in place.
+            Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+            // Cancelled: only the runtime shutting down cancels a spawned task. The inbox row
+            // stays as the write path left it; a retry is answered from it.
+            Err(_) => Err(FiscalError::Internal {
+                request_id: row.request_id,
+                code: codes::DISPATCH_INTERNAL,
+            }),
+        }
+    }
+}
+
+impl InlineWritePath {
+    /// The write path itself, run by [`WritePathEntry::fiscalize`] in a detached task.
+    async fn fiscalize_attached(&self, row: &InboxRow) -> Result<FiscalOutcome, FiscalError> {
         let fn_id = row.fiscal_number.as_str();
         // Resolve the per-FN binding (DPS channel + signing context) from the
         // boot-built registry.  A registered RestHttp listener exists ONLY for
