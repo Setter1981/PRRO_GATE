@@ -215,9 +215,10 @@ impl Stand {
         .await
     }
 
-    /// "Додати касу" with the filled fields of `fiscal_number`, in `mode`; `from_dps` — the
-    /// form as a pick left it (with its marker).
-    async fn add(&self, fiscal_number: &str, mode: &str, from_dps: bool) -> Resp {
+    /// "Додати касу" for `fiscal_number` in `mode`, with the hidden fields a pick left in the
+    /// form (`picked`: the pick's page; `None` — a form typed by hand).
+    async fn add(&self, fiscal_number: &str, mode: &str, picked: Option<&Resp>) -> Resp {
+        let hidden = picked.map(|r| pick_markers(&r.body)).unwrap_or_default();
         let mut form = vec![
             ("csrf", self.csrf.as_str()),
             ("fn", fiscal_number),
@@ -231,9 +232,7 @@ impl Stand {
             ("min_offline_codes", "0"),
             ("max_offline_codes", "0"),
         ];
-        if from_dps {
-            form.push(("z_dps", "1"));
-        }
+        form.extend(hidden.iter().map(|(k, v)| (k.as_str(), v.as_str())));
         send(&self.router, post("/nova-kasa", Some(&self.cookie), &form)).await
     }
 
@@ -246,6 +245,33 @@ impl Stand {
             .fetch_all(&self.main)
             .await
             .unwrap()
+    }
+}
+
+/// The hidden `z_dps…` fields of the "Нова каса" form on a page: (name, value).
+fn pick_markers(body: &str) -> Vec<(String, String)> {
+    let marker = "<input type=\"hidden\" name=\"z_dps";
+    body.match_indices(marker)
+        .map(|(at, _)| {
+            let tag = &body[at..at + body[at..].find('>').unwrap()];
+            let attr = |name: &str| {
+                let start = tag.find(&format!("{name}=\"")).unwrap() + name.len() + 2;
+                tag[start..start + tag[start..].find('"').unwrap()].to_string()
+            };
+            (attr("name"), attr("value"))
+        })
+        .collect()
+}
+
+/// Which mode radio of the "Нова каса" form is checked.
+fn checked_mode(body: &str) -> Option<&'static str> {
+    let test = body.contains("name=\"fiscal_mode\" value=\"test\" required checked>");
+    let prod = body.contains("name=\"fiscal_mode\" value=\"prod\" checked>");
+    match (test, prod) {
+        (true, false) => Some("test"),
+        (false, true) => Some("prod"),
+        (false, false) => None,
+        (true, true) => panic!("both modes checked"),
     }
 }
 
@@ -327,17 +353,14 @@ async fn a_production_key_lists_its_registers_with_one_signed_objects() {
     );
 }
 
-const NO_MODE_CHOSEN: [&str; 2] = [
-    "name=\"fiscal_mode\" value=\"test\" required>",
-    "name=\"fiscal_mode\" value=\"prod\">",
-];
-
-/// The canary of "the mode is the operator's": a pick that pre-selects (or changes) a mode
-/// turns this RED — whatever the tax service's flag says.
+/// The canary of the pre-selection: the mode follows the tax service's `Testing` flag (true
+/// → "тестова", false → "бойова", absent → none); inverted, this turns RED.
 #[tokio::test]
-async fn a_pick_fills_every_field_but_the_mode_and_adds_nothing() {
+async fn a_pick_fills_the_form_and_preselects_the_mode_from_the_flag() {
     let s = stand(CommandUrl::Stub).await;
     let key = s.key_of("Олена Бойова").await;
+
+    // Testing = false → "бойова".
     let r = s.pick(&key, "4000000011").await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
     let text = visible_text(&r.body);
@@ -345,22 +368,29 @@ async fn a_pick_fills_every_field_but_the_mode_and_adds_nothing() {
         text.contains("Поля заповнено з бойового довідника ДПС (каса 4000000011)"),
         "{text}"
     );
-    assert!(text.contains("Режим каси оберіть самі"), "{text}");
+    assert!(
+        text.contains("Режим «бойова» обрано за позначкою ДПС"),
+        "{text}"
+    );
     assert!(!text.contains(TESTING_NOTE), "not flagged: nothing shown");
     assert_eq!(form_fn(&r.body), "4000000011");
+    assert_eq!(checked_mode(&r.body), Some("prod"));
     for value in [
         "name=\"tax_number\" inputmode=\"numeric\" required value=\"12345678\"",
         "name=\"vat_payer_inn\" inputmode=\"numeric\" value=\"123456789012\"",
         "name=\"org_name\" value=\"ТОВ &quot;Ромашка&quot;\"",
         "name=\"point_name\" value=\"Магазин №1\"",
         "name=\"org_address\" value=\"м. Київ, вул. Тестова, 1\"",
-        "<input type=\"hidden\" name=\"z_dps\" value=\"1\">",
     ] {
         assert!(r.body.contains(value), "{value}: {}", r.body);
     }
-    for radio in NO_MODE_CHOSEN {
-        assert!(r.body.contains(radio), "no mode chosen: {radio}");
-    }
+    assert_eq!(
+        pick_markers(&r.body),
+        [
+            ("z_dps".to_string(), "1".to_string()),
+            ("z_dps_testing".to_string(), "0".to_string())
+        ]
+    );
     // Asked again at the pick — the browser's copy of the list is not the tax service's word.
     assert_eq!(s.requests().await.len(), 1);
     assert!(
@@ -368,21 +398,24 @@ async fn a_pick_fills_every_field_but_the_mode_and_adds_nothing() {
         "the pick only fills the form"
     );
 
-    // Flagged `Testing` by the tax service: shown, and still no mode chosen.
+    // Testing = true → "тестова", and the flag is shown.
     let r = s.pick(&key, "4000000012").await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
     assert!(visible_text(&r.body).contains(TESTING_NOTE));
     assert_eq!(form_fn(&r.body), "4000000012");
-    for radio in NO_MODE_CHOSEN {
-        assert!(r.body.contains(radio), "no mode chosen: {radio}");
-    }
-    // No flag in `Objects`: nothing more is asked, nothing shown, no mode chosen.
+    assert_eq!(checked_mode(&r.body), Some("test"));
+    assert_eq!(pick_markers(&r.body)[1].1, "1");
+
+    // No flag → no mode chosen; nothing more is asked.
     let r = s.pick(&key, "4000000014").await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
     assert!(!visible_text(&r.body).contains(TESTING_NOTE));
-    for radio in NO_MODE_CHOSEN {
-        assert!(r.body.contains(radio), "no mode chosen: {radio}");
-    }
+    assert!(visible_text(&r.body).contains("ДПС не позначила режим каси — оберіть його самі"));
+    assert_eq!(checked_mode(&r.body), None);
+    assert_eq!(
+        pick_markers(&r.body),
+        [("z_dps".to_string(), "1".to_string())]
+    );
     let asked = s.requests().await;
     assert_eq!(asked.len(), 3, "one Objects a pick");
     assert!(asked
@@ -397,53 +430,102 @@ async fn a_pick_fills_every_field_but_the_mode_and_adds_nothing() {
     assert_eq!(r.status, StatusCode::BAD_REQUEST);
     assert!(visible_text(&r.body).contains("Каса 4000000013 у ДПС закрита"));
     assert_eq!(form_fn(&r.body), "");
+    assert_eq!(checked_mode(&r.body), None);
 }
 
-/// Filled from the production directory and added as "тестова": the register is added (the
-/// operator's choice stands) with a plain warning about the demo instance. Not for
-/// "бойова", not for a form typed by hand.
-#[tokio::test]
-async fn test_mode_for_a_production_directory_register_is_warned_not_refused() {
-    let s = stand(CommandUrl::Stub).await;
-    let warning = "«Тестова» в цьому шлюзі означає демо-сервер ДПС: демо-екземпляр цієї каси \
-                   має існувати там окремо";
+const CONTRADICTS: &str = "Касу додано так, як ви обрали";
+const DEMO_INSTANCE: &str = "«Тестова» в цьому шлюзі означає демо-сервер ДПС: демо-екземпляр \
+                             цієї каси має існувати там окремо";
 
-    let r = s.add("4000000012", "test", true).await;
+/// The canary of the contradiction warning: a mode that contradicts the picked register's
+/// flag is added as chosen WITH a plain warning; a consistent one shows none. Not a refusal.
+#[tokio::test]
+async fn a_mode_against_the_flag_is_added_with_a_warning() {
+    let s = stand(CommandUrl::Stub).await;
+    let key = s.key_of("Олена Бойова").await;
+    let mode_of = |fiscal_number: &'static str| {
+        let main = s.main.clone();
+        async move {
+            sqlx::query_scalar::<_, String>(
+                "SELECT fiscal_mode FROM fiscal_number_config WHERE fiscal_number = ?",
+            )
+            .bind(fiscal_number)
+            .fetch_one(&main)
+            .await
+            .unwrap()
+        }
+    };
+
+    // Flagged testing, added as "бойова": added, warned.
+    let picked = s.pick(&key, "4000000012").await;
+    let r = s.add("4000000012", "prod", Some(&picked)).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
     let text = visible_text(&r.body);
     assert!(text.contains("Касу 4000000012 додано"), "{text}");
     assert!(
-        text.contains(
-            "Касу 4000000012 заповнено з бойового довідника ДПС, а обрано режим «тестова»"
-        ),
+        text.contains("ДПС позначає касу 4000000012 як тестову, а ви обрали режим «бойова»"),
         "{text}"
     );
-    assert!(text.contains(warning), "{text}");
+    assert!(!text.contains(DEMO_INSTANCE), "{text}");
+    assert_eq!(mode_of("4000000012").await, "prod");
 
-    let r = s.add("4000000011", "prod", true).await;
+    // Not flagged, added as "тестова": added, warned twice — against the flag, and the demo
+    // instance must exist separately.
+    let picked = s.pick(&key, "4000000011").await;
+    let r = s.add("4000000011", "test", Some(&picked)).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
-    assert!(!visible_text(&r.body).contains(warning));
-
-    let r = s.add("4000000015", "test", false).await;
-    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
-    assert!(!visible_text(&r.body).contains(warning));
-
-    let modes: Vec<(String, String)> = sqlx::query_as(
-        "SELECT fiscal_number, fiscal_mode FROM fiscal_number_config \
-         WHERE fiscal_number IN ('4000000011', '4000000012') ORDER BY fiscal_number",
-    )
-    .fetch_all(&s.main)
-    .await
-    .unwrap();
-    assert_eq!(
-        modes,
-        [
-            ("4000000011".to_string(), "prod".to_string()),
-            ("4000000012".to_string(), "test".to_string())
-        ],
-        "the mode is the one the operator chose"
+    let text = visible_text(&r.body);
+    assert!(
+        text.contains("ДПС позначає касу 4000000011 як бойову, а ви обрали режим «тестова»"),
+        "{text}"
     );
-    assert!(s.requests().await.is_empty(), "adding asks nothing");
+    assert!(text.contains(DEMO_INSTANCE), "{text}");
+    assert_eq!(mode_of("4000000011").await, "test");
+}
+
+/// A choice that agrees with the flag shows no warning; "тестова" without a flag keeps the
+/// demo-instance warning only; a form typed by hand has none.
+#[tokio::test]
+async fn a_consistent_choice_shows_no_warning() {
+    let s = stand(CommandUrl::Stub).await;
+    let key = s.key_of("Олена Бойова").await;
+
+    let picked = s.pick(&key, "4000000012").await;
+    let r = s.add("4000000012", "test", Some(&picked)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let text = visible_text(&r.body);
+    assert!(text.contains("Касу 4000000012 додано"), "{text}");
+    assert!(!text.contains(CONTRADICTS), "{text}");
+    assert!(
+        !text.contains(DEMO_INSTANCE),
+        "flagged testing: test is consistent"
+    );
+
+    let picked = s.pick(&key, "4000000011").await;
+    let r = s.add("4000000011", "prod", Some(&picked)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let text = visible_text(&r.body);
+    assert!(
+        !text.contains(CONTRADICTS) && !text.contains(DEMO_INSTANCE),
+        "{text}"
+    );
+
+    // No flag: nothing to contradict; "тестова" still warns about the demo instance.
+    let picked = s.pick(&key, "4000000014").await;
+    let r = s.add("4000000014", "test", Some(&picked)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let text = visible_text(&r.body);
+    assert!(!text.contains(CONTRADICTS), "{text}");
+    assert!(text.contains(DEMO_INSTANCE), "{text}");
+
+    // Typed by hand: no warning at all.
+    let r = s.add("4000000015", "test", None).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let text = visible_text(&r.body);
+    assert!(
+        !text.contains(CONTRADICTS) && !text.contains(DEMO_INSTANCE),
+        "{text}"
+    );
 }
 
 #[tokio::test]
