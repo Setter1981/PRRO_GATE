@@ -209,7 +209,11 @@ def compare_z(wc: dict, ours: ET.Element, letters: dict, t: Tally) -> list[str]:
         for f in ("DTI", "DTO"):
             if o.get(f) is None:
                 wd = wk(w.get(f.lower()))
-                t.add(f"repr:Z TXS {f} absent ours; WebCheck {'zero' if not wd else 'NONZERO'}")
+                if wd:
+                    # DPS allows omitting TXI/TXO/DTI/DTO only when the amount is zero.
+                    classes.append(f"Z TXS {f} (excise turnover) missing in ours, nonzero in WebCheck [{letter}]")
+                else:
+                    t.add(f"repr:Z TXS {f} absent ours; WebCheck zero")
             elif (ik(o.get(f)) or 0) != (wk(w.get(f.lower())) or 0):
                 classes.append(f"Z TXS {f} differs [{letter}]")
         for f in ("TXPR", "DTPR"):
