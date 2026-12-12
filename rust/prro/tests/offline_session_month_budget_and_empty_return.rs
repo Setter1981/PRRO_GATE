@@ -648,11 +648,10 @@ async fn a_session_closed_before_the_fix_in_the_sqlite_form_counts_its_own_lengt
 /// `now` — so a session aborted today keeps counting toward this month AND every later month
 /// (`[first of the month, now)`), for ever. Production aborts a session in
 /// `shift_release::release_after_ruling`; this drives the W5 service's abort, which writes the
-/// same row. RED on main; ignored until the planning session rules on the end anchor of an
-/// ABORTED session (the frozen `offline_session_state_machine.rs` pins `closed_at` NULL on
-/// ABORTED).
+/// same row. Was RED on main; ruling 2026-12-12: an ABORTED session carries its own end mark,
+/// `aborted_at` (migration 047), and `closed_at` stays NULL (the frozen
+/// `offline_session_state_machine.rs` pin holds).
 #[tokio::test]
-#[ignore = "D1b RED: an ABORTED offline session counts toward the month for ever"]
 async fn an_aborted_session_does_not_count_toward_later_months() {
     let (_dir, app) = boot_app().await;
     seed_online_register(app.db()).await;
@@ -667,6 +666,35 @@ async fn an_aborted_session_does_not_count_toward_later_months() {
         )
         .await
         .expect("abort it");
+
+    let row: (String, String, Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT state, opened_at, closed_at, aborted_at FROM offline_sessions \
+         WHERE fiscal_number = ?",
+    )
+    .bind(FN)
+    .fetch_one(app.db())
+    .await
+    .unwrap();
+    let (state, opened_at, closed_at, aborted_at) = row;
+    assert_eq!(state, "ABORTED");
+    assert_eq!(
+        closed_at, None,
+        "ABORTED never stamps closed_at (operator pin)"
+    );
+    let aborted_at = aborted_at.expect("ABORTED stamps aborted_at");
+    let aborted = DateTime::parse_from_rfc3339(&aborted_at)
+        .unwrap_or_else(|e| panic!("aborted_at {aborted_at:?} is RFC 3339: {e}"))
+        .with_timezone(&Utc);
+    let opened = instant(&opened_at);
+    let an_hour_later = Utc::now() + Duration::hours(1);
+    assert_eq!(
+        time_budget::compute_budgets_for_fn(app.db(), &FixedClock::new(an_hour_later), FN)
+            .await
+            .unwrap()
+            .month_seconds,
+        Some(closed_session_month_seconds(opened, aborted, an_hour_later)),
+        "an hour later the aborted session counts its own length, not the hour since"
+    );
 
     let in_forty_days = Utc::now() + Duration::days(40);
     let budgets =

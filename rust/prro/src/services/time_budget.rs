@@ -169,10 +169,39 @@ fn calendar_month_bounds(now: DateTime<Utc>) -> (DateTime<Utc>, DateTime<Utc>) {
 #[derive(Debug, Clone)]
 pub struct SessionInterval {
     pub opened_at: String,
-    /// `closed_at` (CLOSED) or `drained_at`/absent — `None` for a still-open or
-    /// abnormally-exited (ABORTED, no closed_at) session, which the recompute
-    /// clamps to `now`.
+    /// The session's END as stored ([`session_end`]): `closed_at` of a CLOSED
+    /// session, `aborted_at` of an ABORTED one. `None` (or an unreadable value)
+    /// = still open, clamped to `now` by the recompute.
     pub closed_at: Option<String>,
+}
+
+/// The end of an offline session for the monthly recompute, from its row:
+///
+/// - `OPENING` / `OPEN` / `DRAINING` — still open: `None` (counted up to `now`);
+/// - `CLOSED` — `closed_at`;
+/// - `ABORTED` — `closed_at` (never stamped on ABORTED — operator pin), else
+///   `aborted_at` (migration 047); a row aborted before 047 with no
+///   `OFFLINE_SESSION_ABORTED` audit row to backfill from (none is known) ends at
+///   `opened_at` + [`OFFLINE_SESSION_MAX_SECONDS`] — the conservative bound;
+/// - any other state — `None` (counted as open).
+///
+/// A stored value that does not parse is passed through and counts as open
+/// (never looser, invariant #5).
+pub fn session_end(
+    state: &str,
+    opened_at: &str,
+    closed_at: Option<String>,
+    aborted_at: Option<String>,
+) -> Option<String> {
+    match state {
+        "CLOSED" => closed_at,
+        "ABORTED" => closed_at.or(aborted_at).or_else(|| {
+            parse_ts(opened_at).map(|opened| {
+                (opened + chrono::Duration::seconds(OFFLINE_SESSION_MAX_SECONDS)).to_rfc3339()
+            })
+        }),
+        _ => None,
+    }
 }
 
 /// Sum the calendar-month overlap of every session interval (RULING 3.1 monthly
@@ -326,19 +355,24 @@ pub async fn compute_budgets_for_fn(
         .map(|start| elapsed_seconds_clamped(start, now));
 
     // (3) 168h/calendar-month — recompute from every offline session row.
-    // CLOSED rows carry closed_at; OPEN/OPENING/DRAINING/ABORTED-without-close
-    // carry NULL → clamped to `now` by month_overlap_seconds.
-    let rows: Vec<(String, Option<String>)> =
-        sqlx::query_as("SELECT opened_at, closed_at FROM offline_sessions WHERE fiscal_number = ?")
-            .bind(fiscal_number)
-            .fetch_all(pool)
-            .await?;
+    // The end per `session_end`: CLOSED → closed_at, ABORTED → aborted_at;
+    // OPENING/OPEN/DRAINING are still open → clamped to `now` by
+    // month_overlap_seconds.
+    let rows: Vec<(String, String, Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT state, opened_at, closed_at, aborted_at FROM offline_sessions \
+         WHERE fiscal_number = ?",
+    )
+    .bind(fiscal_number)
+    .fetch_all(pool)
+    .await?;
     let intervals: Vec<SessionInterval> = rows
         .into_iter()
-        .map(|(opened_at, closed_at)| SessionInterval {
-            opened_at,
-            closed_at,
-        })
+        .map(
+            |(state, opened_at, closed_at, aborted_at)| SessionInterval {
+                closed_at: session_end(&state, &opened_at, closed_at, aborted_at),
+                opened_at,
+            },
+        )
         .collect();
     let month_seconds = Some(month_offline_seconds(&intervals, now));
 
@@ -580,6 +614,54 @@ mod tests {
             month_offline_seconds(&ivs, t("2026-12-20T00:00:00Z")),
             600,
             "a ten-minute session counts ten minutes, however late in the month"
+        );
+    }
+
+    // ── the end of a session per state (D1b, migration 047): only OPENING / OPEN /
+    //    DRAINING are still open; an ABORTED session ends at aborted_at ──
+    #[test]
+    fn session_end_per_state() {
+        let opened = "2026-11-03T10:00:00+00:00";
+        let closed = Some("2026-11-03T11:00:00+00:00".to_string());
+        let aborted = Some("2026-11-03T12:00:00+00:00".to_string());
+        for open_state in ["OPENING", "OPEN", "DRAINING"] {
+            assert_eq!(
+                session_end(open_state, opened, closed.clone(), aborted.clone()),
+                None,
+                "{open_state} is still open"
+            );
+        }
+        assert_eq!(session_end("CLOSED", opened, closed.clone(), None), closed);
+        assert_eq!(
+            session_end("ABORTED", opened, None, aborted.clone()),
+            aborted
+        );
+        assert_eq!(
+            session_end("ABORTED", opened, None, None),
+            Some("2026-11-04T22:00:00+00:00".to_string()),
+            "a legacy ABORTED row with no end mark ends at opened_at + 36h"
+        );
+        assert_eq!(
+            session_end("ABORTED", opened, None, Some("garbage".into())),
+            Some("garbage".to_string()),
+            "an unreadable end is passed through — the recompute counts it as open"
+        );
+        assert_eq!(session_end("SOMETHING_NEW", opened, closed, aborted), None);
+
+        // A session aborted in November counts nothing in December.
+        let ivs = vec![SessionInterval {
+            opened_at: opened.into(),
+            closed_at: session_end(
+                "ABORTED",
+                opened,
+                None,
+                Some("2026-11-03T12:00:00+00:00".into()),
+            ),
+        }];
+        assert_eq!(month_offline_seconds(&ivs, t("2026-12-20T00:00:00Z")), 0);
+        assert_eq!(
+            month_offline_seconds(&ivs, t("2026-11-20T00:00:00Z")),
+            2 * 3600
         );
     }
 
