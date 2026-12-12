@@ -501,6 +501,7 @@ async fn a_session_the_drain_closed_counts_its_own_length_in_the_month_not_the_t
     seed_online_register(app.db()).await;
     let tax = TaxService::new();
     assert_eq!(sell(&app, &tax, "online-1").await, DocState::Ack);
+    let sent_before = tax.received().len();
 
     go_offline(&app).await;
     assert_eq!(
@@ -511,6 +512,15 @@ async fn a_session_the_drain_closed_counts_its_own_length_in_the_month_not_the_t
     automatic_return_ticks(&app, &tax).await;
     assert_eq!(node_mode(app.db()).await, "ONLINE", "the drain finished");
     assert!(tax.rejections().is_empty(), "{:?}", tax.rejections());
+    let wire: Vec<Kind> = tax.received()[sent_before..]
+        .iter()
+        .map(|r| r.kind)
+        .collect();
+    assert_eq!(
+        (wire.first(), wire.last()),
+        (Some(&Kind::Begin), Some(&Kind::End)),
+        "the drain sent the session BEGIN first and END last: {wire:?}"
+    );
 
     let (state, opened_at, closed_at) = only_session(app.db()).await;
     assert_eq!(state, "CLOSED", "the drain closed the session");
@@ -595,11 +605,53 @@ async fn a_session_closed_before_the_fix_in_the_sqlite_form_counts_its_own_lengt
     );
 }
 
+/// D1's sibling, found while tracing D1: an ABORTED session carries no `closed_at` (operator
+/// pin: ABORTED stamps `reason_abort` only), and the month recompute clamps a missing end to
+/// `now` — so a session aborted today keeps counting toward this month AND every later month
+/// (`[first of the month, now)`), for ever. Production aborts a session in
+/// `shift_release::release_after_ruling`; this drives the W5 service's abort, which writes the
+/// same row. RED on main; ignored until the planning session rules on the end anchor of an
+/// ABORTED session (the frozen `offline_session_state_machine.rs` pins `closed_at` NULL on
+/// ABORTED).
+#[tokio::test]
+#[ignore = "D1b RED: an ABORTED offline session counts toward the month for ever"]
+async fn an_aborted_session_does_not_count_toward_later_months() {
+    let (_dir, app) = boot_app().await;
+    seed_online_register(app.db()).await;
+    let sessions =
+        prro::services::offline_session::OfflineSessionService::new(Arc::new(app.db().clone()));
+    let id = sessions.open_session(FN).await.expect("open a session");
+    sessions
+        .abort_session(
+            id,
+            prro::db::models::enums::OfflineSessionState::Open,
+            "aborted at once",
+        )
+        .await
+        .expect("abort it");
+
+    let in_forty_days = Utc::now() + Duration::days(40);
+    let budgets =
+        time_budget::compute_budgets_for_fn(app.db(), &FixedClock::new(in_forty_days), FN)
+            .await
+            .unwrap();
+    assert_eq!(
+        budgets.month_seconds,
+        Some(0),
+        "a session aborted 40 days ago counts nothing in this month"
+    );
+}
+
 // ─── D2 ───
 
 /// The operator went offline and nothing was issued. When the tax service is reachable
 /// again, the automatic loops alone (probe, drain, convergence) bring the register ONLINE,
 /// the empty session is finished, nothing is sent for it, and a sale is accepted online.
+///
+/// RED on main (2026-12-12): after the probe and three drain + convergence ticks the node is
+/// still `GOING_ONLINE` and the session still `OPEN` — the drain's empty-backlog branch only
+/// writes `OFFLINE_DRAIN_SKIPPED_EMPTY_BACKLOG`. Ignored until the fix the planning session
+/// rules on (it changes what two frozen pins in `backlog_drain_finalize.rs` assert).
 #[tokio::test]
 #[ignore = "D2 RED: an empty offline session holds the register in GOING_ONLINE"]
 async fn an_offline_session_with_no_documents_returns_online_on_the_automatic_ticks_alone() {
@@ -628,6 +680,10 @@ async fn an_offline_session_with_no_documents_returns_online_on_the_automatic_ti
         sent_before,
         "nothing is sent for a session in which nothing was issued: {:?}",
         &tax.received()[sent_before..]
+    );
+    assert!(
+        !tax.received().iter().any(|r| r.offline),
+        "no offline document reached the tax service"
     );
     assert_eq!(
         sell(&app, &tax, "online-after").await,
