@@ -325,7 +325,7 @@ mod tests {
         assert!(!scheme_allowed("ftp://u.example/m.json", true));
         assert!(scheme_allowed("http://127.0.0.1/m.json", true));
         // This test build may use plain http (local stub servers); a shipped one may not.
-        assert!(PLAIN_HTTP_ALLOWED);
+        const { assert!(PLAIN_HTTP_ALLOWED) };
     }
 
     #[tokio::test(flavor = "multi_thread")]

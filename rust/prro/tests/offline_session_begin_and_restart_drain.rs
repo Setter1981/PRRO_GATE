@@ -1344,7 +1344,8 @@ async fn an_urgent_update_while_offline_leaves_the_session_and_its_backlog_whole
 
     // The session goes on: a further offline sale chains on the last one, same session.
     sell_offline(&app, &tax, "offline-3").await;
-    let chain: Vec<(i64, Option<Vec<u8>>, Option<Vec<u8>>, Option<Vec<u8>>)> = sqlx::query_as(
+    type Link = (i64, Option<Vec<u8>>, Option<Vec<u8>>, Option<Vec<u8>>);
+    let chain: Vec<Link> = sqlx::query_as(
         "SELECT lnd, unsigned_xml_sha256, previous_hash, offline_session_id \
          FROM fiscal_documents WHERE fiscal_number = ? ORDER BY lnd",
     )
