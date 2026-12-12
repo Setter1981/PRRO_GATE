@@ -78,8 +78,9 @@ libsqlite3-sys = { version = "0.30", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # Plain-HTTP POST of the signed `Objects` command (`doctor --registers`). Already in the
-# lockfile through prro_crypto's CMP client; no TLS feature needed here.
-ureq = { version = "2.10", default-features = false }
+# lockfile through prro_crypto's CMP client. `tls` (rustls + webpki roots, both already in
+# the lockfile through prro_crypto's `tsp_http`): the self-update source may be `https://`.
+ureq = { version = "2.10", default-features = false, features = ["tls"] }
 toml = "0.8"
 
 # IDs + dates
@@ -110,6 +111,11 @@ rpassword = "7"
 
 # Cert refresher (M2 W2) — fingerprinting helper.
 sha2 = "0.10"
+
+# Self-update (`update`): the release manifest's detached Ed25519 signature is checked
+# against the release public keys compiled into the binary. Already in the lockfile
+# (rustls / tonic's TLS); no new crate.
+ring = "0.17"
 
 # Admin UI (slice A) — the PINs of the local admin page are stored as a salted
 # PBKDF2-HMAC-SHA256 hash, never in clear (`admin_ui::pin`). RustCrypto, MIT OR

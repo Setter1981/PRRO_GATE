@@ -25,6 +25,17 @@ pub mod operator_actions;
 pub mod runtime;
 pub mod services;
 pub mod transports;
+pub mod update;
+
+// `test-support` exposes seams no shipped program may have — among them a way to inject a
+// self-update release key (`update::manifest::Trust::for_test`). It is never a default
+// feature; this makes an optimised (release) build with it a compile error, so it cannot be
+// shipped by accident.
+#[cfg(all(feature = "test-support", not(debug_assertions)))]
+compile_error!(
+    "the `test-support` feature is for test builds only: it must not be enabled in a release \
+     (optimised) build of prro"
+);
 pub mod xml;
 
 pub use app::{App, BootError, ScheduledDrainOutcome};

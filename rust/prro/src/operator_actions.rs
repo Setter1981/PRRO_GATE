@@ -482,6 +482,25 @@ enum Registers {
 pub struct ActionRunner {
     app: App,
     registers: Registers,
+    /// Actions running inside the service right now ([`ActionRunner::running`]): a self-update
+    /// is never installed while one runs (`update::decision`).
+    running: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+/// Counts one running action for as long as it lives.
+struct RunningAction(Arc<std::sync::atomic::AtomicUsize>);
+
+impl RunningAction {
+    fn start(counter: &Arc<std::sync::atomic::AtomicUsize>) -> Self {
+        counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Self(Arc::clone(counter))
+    }
+}
+
+impl Drop for RunningAction {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 /// Which entry asked, inside the service.
@@ -516,6 +535,7 @@ impl ActionRunner {
         Self {
             app,
             registers: Registers::Live(registry),
+            running: Arc::default(),
         }
     }
 
@@ -525,11 +545,23 @@ impl ActionRunner {
         Self {
             app,
             registers: Registers::OnDemand,
+            running: Arc::default(),
         }
     }
 
     pub fn app(&self) -> &App {
         &self.app
+    }
+
+    /// Actions running inside the service right now (through [`Self::run_in_service`]).
+    pub fn running(&self) -> usize {
+        self.running.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// The counter behind [`Self::running`] — for a probe that must not hold the runner (and
+    /// through it the app): `update::controller::ServiceProbe`.
+    pub fn running_counter(&self) -> Arc<std::sync::atomic::AtomicUsize> {
+        Arc::clone(&self.running)
     }
 
     /// The register's bindings and a fresh `fn_sign`, as the service has them.
@@ -766,13 +798,19 @@ impl ActionRunner {
         let command = action.command();
         let fiscal_number = action.fiscal_number().to_string();
         let me = Arc::clone(self);
-        let result =
-            match tokio::spawn(async move { me.execute(&action, entry.actor()).await }).await {
-                Ok(result) => result,
-                Err(e) => Err(AdminError::Infrastructure(format!(
-                    "the action stopped unexpectedly: {e}"
-                ))),
-            };
+        // Counted from before the task starts until it ends — also when its caller has gone.
+        let running = RunningAction::start(&self.running);
+        let result = match tokio::spawn(async move {
+            let _running = running;
+            me.execute(&action, entry.actor()).await
+        })
+        .await
+        {
+            Ok(result) => result,
+            Err(e) => Err(AdminError::Infrastructure(format!(
+                "the action stopped unexpectedly: {e}"
+            ))),
+        };
         let exit_code = report(command, &result).exit_code;
         record_call(self.app.db(), entry, command, &fiscal_number, exit_code).await;
         result

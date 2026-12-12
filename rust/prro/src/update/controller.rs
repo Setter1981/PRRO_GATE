@@ -1,0 +1,1027 @@
+//! The update loop the supervisor owns, and the operator's update actions — ONE
+//! implementation behind both entrances (operator rule "єдинообразие"):
+//!
+//! * `prro admin update status | check | install` — through the running service's control
+//!   channel (`POST /v1/update`, `runtime::control`);
+//! * the admin page's gateway page ("Шлюз"): the same [`UpdateController`] methods.
+//!
+//! `install` means "now, if the rules allow": it goes through the same [`decide`] as the
+//! loop — an operator cannot install over a document in flight, nor a normal release over an
+//! open shift. When the rules allow, the controller only ASKS for the install
+//! ([`UpdateController::install_requested`]): the service then stops through its ordinary
+//! graceful stop and `main` runs [`super::apply::install`].
+//!
+//! Failures of a check (no network, a refused manifest, no space) are recorded and logged and
+//! retried at the next interval; they never touch fiscal work.
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use serde::Serialize;
+use tokio::sync::watch;
+
+use super::apply::{Layout, Staged};
+use super::decision::{decide, read_ledger, Decision, Snapshot};
+use super::fetch;
+use super::manifest::{verify_manifest, Refusal, Trust};
+use super::state;
+use super::{audit, events};
+use crate::config::UpdatesCfg;
+use crate::db::models::enums::Severity;
+
+/// What is in flight, as the running service sees it.
+#[async_trait::async_trait]
+pub trait QuietProbe: Send + Sync {
+    async fn snapshot(&self) -> anyhow::Result<Snapshot>;
+}
+
+/// The running service's probe: its write paths, its ledger, its operator actions.
+///
+/// It holds NARROW handles — a pool clone, the write-path tracker, the action counter — never
+/// an [`crate::App`]: the app holds the controller, so a probe owning the app would be a
+/// reference cycle that keeps the app (its process lock and pools) alive after the service
+/// stopped, and the install could never take the lock (review B1). The supervisor also
+/// [`UpdateController::detach`]es it when it stops.
+pub struct ServiceProbe {
+    pool: sqlx::SqlitePool,
+    write_paths: tokio_util::task::TaskTracker,
+    actions_running: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl ServiceProbe {
+    pub fn new(app: &crate::App, actions: &crate::operator_actions::ActionRunner) -> Self {
+        Self {
+            pool: app.db().clone(),
+            write_paths: app.write_path_tasks().clone(),
+            actions_running: actions.running_counter(),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl QuietProbe for ServiceProbe {
+    async fn snapshot(&self) -> anyhow::Result<Snapshot> {
+        let (documents_in_flight, unclosed_shifts) = read_ledger(&self.pool).await?;
+        Ok(Snapshot {
+            write_paths_running: self.write_paths.len(),
+            documents_in_flight,
+            operator_actions_running: self.actions_running.load(Ordering::SeqCst),
+            unclosed_shifts,
+        })
+    }
+}
+
+/// What the operator sees.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct Status {
+    pub running_version: String,
+    pub enabled: bool,
+    /// A release key is compiled in (without one the feature is inert).
+    pub trusted_keys: bool,
+    pub manifest_url: Option<String>,
+    pub staged_version: Option<String>,
+    pub staged_urgency: Option<String>,
+    /// The state file's phase (`None` — no update was ever started here).
+    pub state: Option<String>,
+    /// The state file's last result.
+    pub state_result: Option<String>,
+    pub last_check: Option<String>,
+    pub last_result: Option<String>,
+}
+
+impl Status {
+    /// The lines `prro admin update status` prints.
+    pub fn lines(&self) -> Vec<String> {
+        let or_dash = |v: &Option<String>| v.clone().unwrap_or_else(|| "-".into());
+        vec![
+            format!("running_version={}", self.running_version),
+            format!("enabled={}", self.enabled),
+            format!("release_key_compiled_in={}", self.trusted_keys),
+            format!("manifest_url={}", or_dash(&self.manifest_url)),
+            format!(
+                "staged={}",
+                match (&self.staged_version, &self.staged_urgency) {
+                    (Some(v), Some(u)) => format!("{v} ({u})"),
+                    _ => "-".into(),
+                }
+            ),
+            format!("state={}", or_dash(&self.state)),
+            format!("state_result={}", or_dash(&self.state_result)),
+            format!("last_check={}", or_dash(&self.last_check)),
+            format!("last_result={}", or_dash(&self.last_result)),
+        ]
+    }
+}
+
+/// The update controller (module docs).
+pub struct UpdateController {
+    cfg: UpdatesCfg,
+    layout: Layout,
+    trust: Trust,
+    config_path: PathBuf,
+    staged: Mutex<Option<Staged>>,
+    last_check: Mutex<Option<String>>,
+    last_result: Mutex<Option<String>>,
+    probe: Mutex<Option<Arc<dyn QuietProbe>>>,
+    pool: Mutex<Option<sqlx::SqlitePool>>,
+    /// One check at a time (the loop's and the operator's).
+    check_gate: tokio::sync::Mutex<()>,
+    install: watch::Sender<Option<Staged>>,
+    confirm_pending: AtomicBool,
+    check_now: tokio::sync::Notify,
+    /// Set when the service stops: a download in progress ends at its next read.
+    cancel: Arc<AtomicBool>,
+    /// Held by a blocking part of a check while it runs (the stop waits for it).
+    blocking: Arc<tokio::sync::Mutex<()>>,
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+impl UpdateController {
+    pub fn new(cfg: UpdatesCfg, layout: Layout, trust: Trust, config_path: PathBuf) -> Arc<Self> {
+        Arc::new(Self {
+            cfg,
+            layout,
+            trust,
+            config_path,
+            staged: Mutex::new(None),
+            last_check: Mutex::new(None),
+            last_result: Mutex::new(None),
+            probe: Mutex::new(None),
+            pool: Mutex::new(None),
+            check_gate: tokio::sync::Mutex::new(()),
+            install: watch::channel(None).0,
+            confirm_pending: AtomicBool::new(false),
+            check_now: tokio::sync::Notify::new(),
+            cancel: Arc::new(AtomicBool::new(false)),
+            blocking: Arc::new(tokio::sync::Mutex::new(())),
+        })
+    }
+
+    pub fn enabled(&self) -> bool {
+        self.cfg.enabled
+    }
+    pub fn layout(&self) -> &Layout {
+        &self.layout
+    }
+    pub fn trust(&self) -> &Trust {
+        &self.trust
+    }
+    pub fn config_path(&self) -> &std::path::Path {
+        &self.config_path
+    }
+    pub fn cfg(&self) -> &UpdatesCfg {
+        &self.cfg
+    }
+
+    /// The running service attaches what `install` judges by, and where audits go.
+    pub fn attach(&self, probe: Arc<dyn QuietProbe>, pool: sqlx::SqlitePool) {
+        *lock(&self.probe) = Some(probe);
+        *lock(&self.pool) = Some(pool);
+    }
+
+    /// The service stopped: let go of its probe and pool (the supervisor calls this when it
+    /// returns), so nothing of the stopped service outlives it.
+    pub fn detach(&self) {
+        *lock(&self.probe) = None;
+        *lock(&self.pool) = None;
+    }
+
+    fn audit_pool(&self) -> Option<sqlx::SqlitePool> {
+        lock(&self.pool).clone()
+    }
+
+    /// This start is a new program that must confirm before it serves.
+    pub fn set_confirm_pending(&self, pending: bool) {
+        self.confirm_pending.store(pending, Ordering::SeqCst);
+    }
+
+    /// Confirm the update if this start awaits it — called by the supervisor after the
+    /// start-up checks and BEFORE the boot reconciliation and the first request.
+    ///
+    /// Fails CLOSED (review B2): a start that awaits confirmation but finds the state file
+    /// in any other phase (another process changed it, or it was damaged) does not serve —
+    /// serving unconfirmed would let a later start restore the old database over documents
+    /// issued now.
+    pub async fn confirm_if_pending(&self, pool: &sqlx::SqlitePool) -> anyhow::Result<()> {
+        if self.confirm_pending.swap(false, Ordering::SeqCst) {
+            let confirmed = super::apply::confirm(&self.layout, pool)
+                .await
+                .map_err(|e| anyhow::anyhow!(e))?;
+            if !confirmed {
+                anyhow::bail!(
+                    "this start awaits the confirmation of an update, but the update state file \
+                     {} is no longer `awaiting_confirmation`; not serving — see \
+                     docs/operations/self-update.md",
+                    self.layout.state_file().display()
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn record(&self, result: &str) {
+        *lock(&self.last_check) = Some(chrono::Utc::now().to_rfc3339());
+        *lock(&self.last_result) = Some(result.to_string());
+    }
+
+    pub fn staged(&self) -> Option<Staged> {
+        lock(&self.staged).clone()
+    }
+
+    /// TEST SEAM / restart: put a verified package in place as staged.
+    pub fn set_staged(&self, staged: Option<Staged>) {
+        *lock(&self.staged) = staged;
+    }
+
+    /// `status`.
+    pub fn status(&self) -> Status {
+        let st = state::load(&self.layout.state_file()).ok().flatten();
+        let staged = self.staged();
+        Status {
+            running_version: super::RUNNING_VERSION.to_string(),
+            enabled: self.cfg.enabled,
+            trusted_keys: self.trust.has_keys(),
+            manifest_url: self.cfg.manifest_url.clone(),
+            staged_version: staged.as_ref().map(|s| s.release.version.to_string()),
+            staged_urgency: staged
+                .as_ref()
+                .map(|s| s.release.urgency.as_str().to_string()),
+            state: st.as_ref().map(|s| s.phase.as_str().to_string()),
+            state_result: st.and_then(|s| s.last_result),
+            last_check: lock(&self.last_check).clone(),
+            last_result: lock(&self.last_result).clone(),
+        }
+    }
+
+    /// `check`: ask the source, verify, download, stage. `Ok` — what happened, in words.
+    pub async fn check(&self) -> Result<String, String> {
+        let _one = self.check_gate.lock().await;
+        let result = self.check_inner().await;
+        let line = match &result {
+            Ok(s) | Err(s) => s.clone(),
+        };
+        self.record(&line);
+        result
+    }
+
+    async fn check_inner(&self) -> Result<String, String> {
+        if !self.cfg.enabled {
+            return Err("updates are disabled ([updates] enabled = false)".into());
+        }
+        let Some(url) = self.cfg.manifest_url.clone() else {
+            return Err("no update source: [updates] manifest_url is not set".into());
+        };
+        if !self.trust.has_keys() {
+            return Err(Refusal::NoTrustedKey.to_string());
+        }
+        // Every blocking part runs holding `blocking`, so a stop can wait for it to end
+        // (review R2-3: never left behind for the runtime's drop to wait on).
+        let fetched = {
+            let url = url.clone();
+            let running = self.blocking.clone().lock_owned().await;
+            tokio::task::spawn_blocking(move || {
+                let _running = running;
+                fetch::fetch_manifest(&url)
+            })
+            .await
+            .map_err(|e| e.to_string())?
+        };
+        let (bytes, sig) = fetched.map_err(|e| e.to_string())?;
+        let release = match verify_manifest(&self.trust, &bytes, &sig) {
+            Ok(r) => r,
+            Err(Refusal::NotNewer { running, .. }) => {
+                return Ok(format!("up to date ({running})"));
+            }
+            Err(refusal) => {
+                if let Some(pool) = self.audit_pool() {
+                    audit(
+                        &pool,
+                        events::REFUSED,
+                        Severity::Warning,
+                        &serde_json::json!({ "reason": refusal.to_string() }),
+                    )
+                    .await;
+                }
+                return Err(format!("release refused: {refusal}"));
+            }
+        };
+        // Replay (review N1): a signed manifest issued BEFORE the last one this gateway went
+        // to install is refused — an old release cannot be served again as if it were news.
+        if let Some(last) = state::load(&self.layout.state_file())
+            .ok()
+            .flatten()
+            .and_then(|s| s.issued_at)
+        {
+            if issued_before(&release.issued_at, &last) {
+                return Err(format!(
+                    "release refused: issued at {}, before the last release taken ({last})",
+                    release.issued_at
+                ));
+            }
+        }
+        if let Some(staged) = self.staged() {
+            if staged.release == release && staged.package.exists() {
+                return Ok(format!(
+                    "{} ({}) is staged",
+                    release.version,
+                    release.urgency.as_str()
+                ));
+            }
+        }
+        let package_url = fetch::package_url(&url, &release.package_url);
+        let staging = self.layout.staging_dir.clone();
+        let r = release.clone();
+        let running = self.blocking.clone().lock_owned().await;
+        let cancel = Arc::clone(&self.cancel);
+        let package = tokio::task::spawn_blocking(move || {
+            let _running = running;
+            let deadline = fetch::download_deadline(r.package_size);
+            fetch::download(
+                &package_url,
+                &staging,
+                &r,
+                &fetch::available_space,
+                deadline,
+                &cancel,
+            )
+        })
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+        let message = format!(
+            "{} ({}) is downloaded, verified and staged",
+            release.version,
+            release.urgency.as_str()
+        );
+        if let Some(pool) = self.audit_pool() {
+            audit(
+                &pool,
+                events::STAGED,
+                Severity::Info,
+                &serde_json::json!({
+                    "version": release.version, "urgency": release.urgency.as_str(),
+                    "issued_at": release.issued_at,
+                }),
+            )
+            .await;
+        }
+        self.set_staged(Some(Staged { release, package }));
+        Ok(message)
+    }
+
+    /// What the rules say right now about the staged release (`None` — nothing staged).
+    pub async fn evaluate(&self) -> Result<Option<(Staged, Decision)>, String> {
+        let Some(staged) = self.staged() else {
+            return Ok(None);
+        };
+        let probe = lock(&self.probe).clone();
+        let Some(probe) = probe else {
+            return Err(
+                "the service is not serving; an update is installed by the running service".into(),
+            );
+        };
+        let snapshot = probe.snapshot().await.map_err(|e| format!("{e:#}"))?;
+        let decision = decide(staged.release.urgency, &snapshot);
+        Ok(Some((staged, decision)))
+    }
+
+    /// `install`: now, if the rules allow (module docs). `Ok` — the install was asked for.
+    pub async fn install(&self) -> Result<String, String> {
+        match self.evaluate().await? {
+            None => Err("nothing is staged: run `check` first".into()),
+            Some((staged, Decision::InstallNow)) => {
+                let version = staged.release.version;
+                self.install.send_replace(Some(staged));
+                let line = format!(
+                    "installing {version}: the service stops taking requests, backs up, checks the new program, swaps and starts it"
+                );
+                self.record(&line);
+                Ok(line)
+            }
+            Some((_, decision)) => Err(decision
+                .reason()
+                .unwrap_or_else(|| "not allowed now".into())),
+        }
+    }
+
+    /// Resolves once an install has been asked for (the service's stop condition).
+    pub async fn install_requested(&self) {
+        let mut rx = self.install.subscribe();
+        while rx.borrow_and_update().is_none() {
+            if rx.changed().await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        }
+    }
+
+    /// The asked-for install, taken once.
+    pub fn take_install_request(&self) -> Option<Staged> {
+        self.install.send_replace(None)
+    }
+
+    /// Ask the loop to check now (without waiting for it).
+    pub fn check_soon(&self) {
+        self.check_now.notify_one();
+    }
+
+    /// Wait (bounded by `quiet_wait_secs`) for the rules to allow the staged release, then
+    /// ask for its install. A normal release over an open shift is not waited for: it is
+    /// looked at again at the next check.
+    async fn install_when_quiet(&self, shutdown: &mut watch::Receiver<bool>) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(self.cfg.quiet_wait_secs);
+        loop {
+            match self.evaluate().await {
+                Ok(Some((_, Decision::InstallNow))) => {
+                    if let Err(e) = self.install().await {
+                        self.record(&e);
+                    }
+                    return;
+                }
+                Ok(Some((_, d @ Decision::WaitForShiftsToClose(_)))) => {
+                    self.record(&d.reason().unwrap_or_default());
+                    return;
+                }
+                Ok(Some((_, d @ Decision::WaitForQuiet(_)))) => {
+                    if tokio::time::Instant::now() >= deadline {
+                        self.record(&format!(
+                            "postponed to the next check: {}",
+                            d.reason().unwrap_or_default()
+                        ));
+                        return;
+                    }
+                }
+                Ok(None) => return,
+                Err(e) => {
+                    self.record(&e);
+                    return;
+                }
+            }
+            tokio::select! {
+                biased;
+                _ = stopped(shutdown) => {
+                    self.stop_blocking_parts().await;
+                    return;
+                }
+                () = tokio::time::sleep(Duration::from_millis(500)) => {}
+            }
+        }
+    }
+
+    /// The service stops: cancel a download in progress and wait until every blocking part of
+    /// a check has ended (a read waits at most `fetch::READ_TIMEOUT`). Review R2-3: a blocking
+    /// task left running holds the process at the runtime's drop — after a swap the Windows
+    /// service's restart helper would give up waiting for it.
+    pub async fn stop_blocking_parts(&self) {
+        self.cancel.store(true, Ordering::SeqCst);
+        let _ = self.blocking.lock().await;
+    }
+
+    /// The background loop (a supervised task: it ends only with the service's stop).
+    pub fn spawn_loop(
+        self: Arc<Self>,
+        mut shutdown: watch::Receiver<bool>,
+    ) -> tokio::task::JoinHandle<anyhow::Result<()>> {
+        tokio::spawn(async move {
+            let every = Duration::from_secs(self.cfg.clamped_check_interval_secs());
+            // The first look shortly after the start, not in the middle of it.
+            let mut wait = every.min(Duration::from_secs(30));
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = stopped(&mut shutdown) => {
+                        self.stop_blocking_parts().await;
+                        return Ok(());
+                    }
+                    () = tokio::time::sleep(wait) => {}
+                    () = self.check_now.notified() => {}
+                }
+                wait = every;
+                // The stop wins over a check in progress (a slow or stalled source must never
+                // hold the service's graceful stop — invariant #9): the download is cancelled
+                // and JOINED here, so nothing is left running for the runtime's drop.
+                let checked = tokio::select! {
+                    biased;
+                    _ = stopped(&mut shutdown) => {
+                        self.stop_blocking_parts().await;
+                        return Ok(());
+                    }
+                    checked = self.check() => checked,
+                };
+                match checked {
+                    Ok(line) => tracing::info!(target: "prro::update", "{line}"),
+                    Err(line) => tracing::warn!(target: "prro::update", "update check: {line}"),
+                }
+                if self.staged().is_some() && self.install.borrow().is_none() {
+                    self.install_when_quiet(&mut shutdown).await;
+                }
+            }
+        })
+    }
+}
+
+/// Was `a` issued strictly before `b` (both RFC 3339)? An unreadable time counts as "before"
+/// (refused): the manifest's own was checked when it was verified.
+pub fn issued_before(a: &str, b: &str) -> bool {
+    match (
+        chrono::DateTime::parse_from_rfc3339(a),
+        chrono::DateTime::parse_from_rfc3339(b),
+    ) {
+        (Ok(a), Ok(b)) => a < b,
+        (Err(_), _) => true,
+        (Ok(_), Err(_)) => false,
+    }
+}
+
+/// Resolves when the service's stop watch flips (or its sender is gone).
+async fn stopped(rx: &mut watch::Receiver<bool>) {
+    while !*rx.borrow_and_update() {
+        if rx.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+/// An operator's update command as the command line sends it to the control channel
+/// (`POST /v1/update`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "command", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum UpdateRequest {
+    Status,
+    Check,
+    Install,
+}
+
+impl UpdateRequest {
+    /// Parse a request body: exactly `{"command": "status" | "check" | "install"}` — any
+    /// other field is refused (serde ignores extra fields beside an internally tagged unit
+    /// variant, so it is checked here).
+    pub fn from_body(body: &[u8]) -> Option<Self> {
+        let value: serde_json::Value = serde_json::from_slice(body).ok()?;
+        if value.as_object().map(serde_json::Map::len) != Some(1) {
+            return None;
+        }
+        serde_json::from_value(value).ok()
+    }
+
+    pub fn command(self) -> &'static str {
+        match self {
+            UpdateRequest::Status => "update status",
+            UpdateRequest::Check => "update check",
+            UpdateRequest::Install => "update install",
+        }
+    }
+}
+
+/// Run an operator's update command in the service — what the command line prints and its
+/// exit code (`0` done, `75` not now — the rules do not allow it yet, `69` unavailable).
+pub async fn answer(
+    controller: &UpdateController,
+    request: UpdateRequest,
+) -> crate::operator_actions::ActionReport {
+    use crate::operator_actions::ActionReport;
+    let done = |lines: Vec<String>| ActionReport {
+        exit_code: 0,
+        stdout: lines,
+        stderr: Vec::new(),
+    };
+    let refused = |code: i32, line: String| ActionReport {
+        exit_code: code,
+        stdout: Vec::new(),
+        stderr: vec![format!("prro admin {}: {line}", request.command())],
+    };
+    let report = match request {
+        UpdateRequest::Status => done(controller.status().lines()),
+        UpdateRequest::Check => match controller.check().await {
+            Ok(line) => done(vec![format!("UPDATE_CHECK OK {line}")]),
+            Err(line) => refused(69, line),
+        },
+        UpdateRequest::Install => match controller.install().await {
+            Ok(line) => done(vec![format!("UPDATE_INSTALL OK {line}")]),
+            Err(line) => refused(75, line),
+        },
+    };
+    if let Some(pool) = controller.audit_pool() {
+        audit(
+            &pool,
+            crate::operator_actions::OPERATOR_ACTION_EVENT,
+            Severity::Info,
+            &serde_json::json!({
+                "command": request.command(), "via": "control_channel",
+                "exit_code": report.exit_code,
+            }),
+        )
+        .await;
+    }
+    report
+}
+
+/// `prro admin update …`: through the running service's control channel; with the service
+/// stopped only `status` answers (from the state file) — an update is checked and installed
+/// by the running service.
+pub async fn run_command(
+    config_path: &std::path::Path,
+    request: UpdateRequest,
+) -> crate::operator_actions::ActionReport {
+    use crate::operator_actions::{answer_lost, channel_unreachable, ActionReport};
+    use crate::runtime::singleton::{self, Holder};
+    let command = request.command();
+    let failed = |code: i32, line: String| ActionReport {
+        exit_code: code,
+        stdout: Vec::new(),
+        stderr: vec![format!("prro admin {command}: {line}")],
+    };
+    let cfg = match std::fs::read_to_string(config_path)
+        .map_err(|e| e.to_string())
+        .and_then(|t| crate::config::AppConfig::from_toml(&t).map_err(|e| e.to_string()))
+    {
+        Ok(cfg) => cfg,
+        Err(e) => return failed(66, format!("config {}: {e}", config_path.display())),
+    };
+    match singleton::who_holds(&cfg.database.db_path) {
+        Ok(Holder::Service) => {
+            match crate::runtime::control::call_update(&cfg.database.db_path, request).await {
+                Ok(answer) => answer,
+                Err(e) if e.maybe_done() => answer_lost(command, &e),
+                Err(e) => channel_unreachable(command, &e),
+            }
+        }
+        Ok(_) => match request {
+            UpdateRequest::Status => match Layout::for_running_program(&cfg) {
+                Ok(layout) => ActionReport {
+                    exit_code: 0,
+                    stdout: offline_status(&cfg, &layout).lines(),
+                    stderr: Vec::new(),
+                },
+                Err(e) => failed(70, format!("the program's own path: {e}")),
+            },
+            _ => failed(
+                69,
+                "the service is not running: an update is checked and installed by the running \
+                 service. Nothing was done."
+                    .into(),
+            ),
+        },
+        Err(e) => failed(70, format!("singleton lock: {e:#}")),
+    }
+}
+
+/// `prro admin update resolve --retry | --confirm` (review R2-2) — the ONE implementation is
+/// `apply::resolve`; it runs here, by the command, because in the phases it applies to no
+/// service runs (a refused rollback does not start, an exhausted confirmation rolls back at
+/// its next start), so there is no admin page to offer it either. Refused beside a running
+/// service.
+pub async fn run_resolve(
+    config_path: &std::path::Path,
+    how: super::apply::Resolution,
+) -> crate::operator_actions::ActionReport {
+    use crate::operator_actions::ActionReport;
+    use crate::runtime::singleton::{self, Holder};
+    let failed = |code: i32, line: String| ActionReport {
+        exit_code: code,
+        stdout: Vec::new(),
+        stderr: vec![format!("prro admin update resolve: {line}")],
+    };
+    let cfg = match std::fs::read_to_string(config_path)
+        .map_err(|e| e.to_string())
+        .and_then(|t| crate::config::AppConfig::from_toml(&t).map_err(|e| e.to_string()))
+    {
+        Ok(cfg) => cfg,
+        Err(e) => return failed(66, format!("config {}: {e}", config_path.display())),
+    };
+    if let Ok(Holder::Service) = singleton::who_holds(&cfg.database.db_path) {
+        return failed(
+            69,
+            "a service is running: there is nothing to resolve while it serves. Nothing was \
+             done."
+                .into(),
+        );
+    }
+    let layout = match Layout::for_running_program(&cfg) {
+        Ok(l) => l,
+        Err(e) => return failed(70, format!("the program's own path: {e}")),
+    };
+    let held = match singleton::acquire_without_update_gate(&cfg.database.db_path) {
+        Ok(l) => l,
+        Err(e) => {
+            return failed(
+                75,
+                format!("the database is held by another process: {e:#}"),
+            )
+        }
+    };
+    match super::apply::resolve(&layout, &held, how).await {
+        Ok(line) => ActionReport {
+            exit_code: 0,
+            stdout: vec![line],
+            stderr: Vec::new(),
+        },
+        Err(e) => failed(65, e),
+    }
+}
+
+/// `status` with the service stopped: the state file and the config, nothing else.
+pub fn offline_status(cfg: &crate::config::AppConfig, layout: &Layout) -> Status {
+    let st = state::load(&layout.state_file()).ok().flatten();
+    Status {
+        running_version: super::RUNNING_VERSION.to_string(),
+        enabled: cfg.updates.enabled,
+        trusted_keys: Trust::production().has_keys(),
+        manifest_url: cfg.updates.manifest_url.clone(),
+        staged_version: None,
+        staged_urgency: None,
+        state: st.as_ref().map(|s| s.phase.as_str().to_string()),
+        state_result: st.and_then(|s| s.last_result),
+        last_check: None,
+        last_result: Some("the service is not running".into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::update::manifest::{Release, Urgency, Version};
+
+    struct Fixed(Snapshot);
+
+    #[async_trait::async_trait]
+    impl QuietProbe for Fixed {
+        async fn snapshot(&self) -> anyhow::Result<Snapshot> {
+            Ok(self.0.clone())
+        }
+    }
+
+    fn controller(enabled: bool) -> (tempfile::TempDir, Arc<UpdateController>) {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = Layout {
+            exe: dir.path().join("prro"),
+            staging_dir: dir.path().join("staging"),
+            db_path: dir.path().join("m.db"),
+            secure_db_path: dir.path().join("s.db"),
+        };
+        let cfg = UpdatesCfg {
+            enabled,
+            ..UpdatesCfg::default()
+        };
+        let c = UpdateController::new(
+            cfg,
+            layout,
+            Trust::production(),
+            dir.path().join("prro.toml"),
+        );
+        (dir, c)
+    }
+
+    fn staged(urgency: Urgency) -> Staged {
+        Staged {
+            release: Release {
+                version: Version {
+                    major: 9,
+                    minor: 0,
+                    patch: 0,
+                },
+                urgency,
+                package_url: "p".into(),
+                package_size: 1,
+                package_sha256: [0; 32],
+                min_from_version: None,
+                issued_at: "x".into(),
+                notes: String::new(),
+                target: "t".into(),
+            },
+            package: "/nonexistent".into(),
+        }
+    }
+
+    /// Review B2 (a): a start that awaits confirmation but finds another phase in the state
+    /// file does not serve.
+    #[tokio::test]
+    async fn a_pending_confirmation_over_a_foreign_phase_refuses_to_serve() {
+        let (_dir, c) = controller(true);
+        let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+        for phase in [
+            state::Phase::RollingBack,
+            state::Phase::RolledBack,
+            state::Phase::NotInstalled,
+            state::Phase::Confirmed,
+        ] {
+            state::store(
+                &c.layout().state_file(),
+                &state::UpdateState {
+                    schema_version: state::STATE_SCHEMA_VERSION,
+                    phase,
+                    from_version: "0.1.0".into(),
+                    to_version: "0.2.0".into(),
+                    urgency: "urgent".into(),
+                    package: None,
+                    package_sha256: None,
+                    issued_at: None,
+                    backup_main: None,
+                    backup_secure: None,
+                    db_path: "m.db".into(),
+                    secure_db_path: "s.db".into(),
+                    attempts: 1,
+                    db_restored: false,
+                    last_result: None,
+                    updated_at: String::new(),
+                },
+            )
+            .unwrap();
+            c.set_confirm_pending(true);
+            let r = c.confirm_if_pending(&pool).await;
+            assert!(r.is_err(), "{phase:?}: {r:?}");
+            // Nothing pending: nothing to refuse.
+            assert!(c.confirm_if_pending(&pool).await.is_ok());
+        }
+    }
+
+    #[test]
+    fn an_older_manifest_is_a_replay() {
+        assert!(issued_before(
+            "2026-12-10T00:00:00Z",
+            "2026-12-11T00:00:00Z"
+        ));
+        assert!(!issued_before(
+            "2026-12-11T00:00:00Z",
+            "2026-12-11T00:00:00Z"
+        ));
+        assert!(!issued_before(
+            "2026-12-12T00:00:00+02:00",
+            "2026-12-11T00:00:00Z"
+        ));
+        assert!(issued_before("garbage", "2026-12-11T00:00:00Z"));
+    }
+
+    /// Review S2: a source that never answers must not hold the service's stop.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stalled_update_source_does_not_hold_the_stop() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let mut held = Vec::new();
+            for s in listener.incoming().flatten() {
+                held.push(s); // accepted, never answered
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let (_, public) = crate::update::manifest::generate_key_pair().unwrap();
+        let c = UpdateController::new(
+            UpdatesCfg {
+                enabled: true,
+                manifest_url: Some(format!("http://{addr}/rel/manifest.json")),
+                ..UpdatesCfg::default()
+            },
+            Layout {
+                exe: dir.path().join("prro"),
+                staging_dir: dir.path().join("staging"),
+                db_path: dir.path().join("m.db"),
+                secure_db_path: dir.path().join("s.db"),
+            },
+            Trust::for_test(vec![public], "0.0.1".parse().unwrap(), "t"),
+            dir.path().join("prro.toml"),
+        );
+        let (stop, rx) = watch::channel(false);
+        c.check_soon();
+        let looping = c.clone().spawn_loop(rx);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(!looping.is_finished(), "the check is under way");
+        stop.send_replace(true);
+        // A read in progress waits at most `fetch::READ_TIMEOUT`; the stop joins it.
+        let ended =
+            tokio::time::timeout(fetch::READ_TIMEOUT + Duration::from_secs(5), looping).await;
+        assert!(ended.is_ok(), "the stop waited for the stalled check");
+    }
+
+    async fn attach(c: &UpdateController, s: Snapshot) {
+        let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+        c.attach(Arc::new(Fixed(s)), pool);
+    }
+
+    fn open_shift() -> Snapshot {
+        Snapshot {
+            unclosed_shifts: vec![("4000000001".into(), "OPENED".into())],
+            ..Snapshot::default()
+        }
+    }
+
+    /// The operator's `install` goes through the same decision as the loop: every case of
+    /// the table, the same answer.
+    #[tokio::test]
+    async fn the_operators_install_uses_the_same_decision() {
+        for urgency in [Urgency::Normal, Urgency::Urgent] {
+            for shift in [false, true] {
+                for (writes, docs, actions) in
+                    [(0, 0, 0), (1, 0, 0), (0, 1, 0), (0, 0, 1), (1, 1, 1)]
+                {
+                    let snapshot = Snapshot {
+                        write_paths_running: writes,
+                        documents_in_flight: docs,
+                        operator_actions_running: actions,
+                        unclosed_shifts: if shift {
+                            open_shift().unclosed_shifts
+                        } else {
+                            vec![]
+                        },
+                    };
+                    let (_dir, c) = controller(true);
+                    attach(&c, snapshot.clone()).await;
+                    c.set_staged(Some(staged(urgency)));
+                    let answer = c.install().await;
+                    let allowed = decide(urgency, &snapshot) == Decision::InstallNow;
+                    assert_eq!(
+                        answer.is_ok(),
+                        allowed,
+                        "{urgency:?} {snapshot:?}: {answer:?}"
+                    );
+                    assert_eq!(c.take_install_request().is_some(), allowed);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn install_without_a_staged_release_or_a_serving_service_is_refused() {
+        let (_dir, c) = controller(true);
+        assert!(c.install().await.unwrap_err().contains("nothing is staged"));
+        c.set_staged(Some(staged(Urgency::Urgent)));
+        assert!(c.install().await.unwrap_err().contains("not serving"));
+        assert!(c.take_install_request().is_none());
+    }
+
+    #[tokio::test]
+    async fn install_requested_resolves_only_after_an_allowed_install() {
+        let (_dir, c) = controller(true);
+        attach(&c, open_shift()).await;
+        c.set_staged(Some(staged(Urgency::Normal)));
+        assert!(c.install().await.is_err());
+        let waited = tokio::time::timeout(Duration::from_millis(100), c.install_requested()).await;
+        assert!(waited.is_err(), "no install was asked for");
+        c.set_staged(Some(staged(Urgency::Urgent)));
+        assert!(c.install().await.is_ok());
+        tokio::time::timeout(Duration::from_secs(1), c.install_requested())
+            .await
+            .expect("asked for");
+    }
+
+    #[tokio::test]
+    async fn disabled_does_nothing_and_never_asks_the_network() {
+        let (_dir, c) = controller(false);
+        let r = c.check().await;
+        assert!(r.unwrap_err().contains("disabled"));
+        let st = c.status();
+        assert!(!st.enabled);
+        assert_eq!(st.staged_version, None);
+        assert!(st.last_result.unwrap().contains("disabled"));
+    }
+
+    #[tokio::test]
+    async fn enabled_without_an_address_or_a_key_does_nothing() {
+        let (_dir, c) = controller(true);
+        assert!(c.check().await.unwrap_err().contains("manifest_url"));
+        let dir = tempfile::tempdir().unwrap();
+        let layout = c.layout().clone();
+        let with_url = UpdateController::new(
+            UpdatesCfg {
+                enabled: true,
+                // Never contacted: the empty key list refuses first.
+                manifest_url: Some("http://127.0.0.1:9/manifest.json".into()),
+                ..UpdatesCfg::default()
+            },
+            layout,
+            Trust::production(),
+            dir.path().join("prro.toml"),
+        );
+        let r = with_url.check().await.unwrap_err();
+        assert!(r.contains("no release key"), "{r}");
+    }
+
+    #[test]
+    fn an_old_config_without_the_updates_section_loads_with_updates_off() {
+        let cfg = crate::config::AppConfig::from_toml(
+            "app_name = \"prro\"\nversion = \"0.1.0\"\n\n[database]\ndb_path = \"var/m.db\"\n\
+             secure_db_path = \"var/s.db\"\n\n[admin_ui]\nenabled = false\nlisten = \"127.0.0.1:0\"\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.updates, UpdatesCfg::default());
+        assert!(!cfg.updates.enabled);
+        assert_eq!(cfg.updates.manifest_url, None);
+        assert_eq!(
+            cfg.updates.staging_dir_for(&cfg.database.db_path),
+            PathBuf::from("var/updates")
+        );
+        let with = crate::config::AppConfig::from_toml(
+            "app_name = \"prro\"\nversion = \"0.1.0\"\n\n[database]\ndb_path = \"var/m.db\"\n\
+             secure_db_path = \"var/s.db\"\n\n[admin_ui]\nenabled = false\nlisten = \"127.0.0.1:0\"\n\
+             \n[updates]\nenabled = true\nmanifest_url = \"https://u.example/m.json\"\n\
+             check_interval_secs = 5\nrestart = \"exit\"\n",
+        )
+        .unwrap();
+        assert!(with.updates.enabled);
+        assert_eq!(with.updates.clamped_check_interval_secs(), 60);
+        assert_eq!(with.updates.restart, crate::config::RestartMode::Exit);
+    }
+}

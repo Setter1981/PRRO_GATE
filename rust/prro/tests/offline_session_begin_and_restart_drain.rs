@@ -1250,3 +1250,120 @@ async fn a_second_offline_session_with_a_restart_while_offline_drains_clean() {
     assert_eq!(docs[0].1, "OFFLINE_SESSION_BEGIN", "own BEGIN: {docs:?}");
     assert_begin_first_on_the_wire(&tax, &docs, from);
 }
+
+// ─── Self-update (review S3): an urgent update while offline ───
+
+/// An URGENT update goes in while the register is offline with an open offline session and an
+/// undrained backlog — a fix for a stuck drain must be able to go in; for the register the
+/// install is the ordinary graceful stop and start. After it the session goes on, a further
+/// offline sale chains on the last one in the same session, and the drain completes when the
+/// link returns. (The "new" program is this build's own gateway; its pre-flight is real.)
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn an_urgent_update_while_offline_leaves_the_session_and_its_backlog_whole() {
+    use prro::update::apply::{self, InstallOptions, InstallOutcome, Layout, Staged, StartAction};
+    use prro::update::manifest::{sha256_file, Release, Urgency};
+
+    let (dir, app) = boot_app().await;
+    seed_online_register(app.db()).await;
+    let tax = TaxService::new();
+    assert_eq!(sell(&app, &tax, "online-1").await, DocState::Ack);
+    go_offline(&app).await;
+    sell_offline(&app, &tax, "offline-1").await;
+    sell_offline(&app, &tax, "offline-2").await;
+    assert_eq!(sessions(app.db()).await.len(), 1);
+
+    // The service stops (its graceful stop): the app goes.
+    let cfg = app.config().clone();
+    app.db().close().await;
+    app.db_secure().close().await;
+    drop(app);
+    let db = cfg.database.db_path.display().to_string();
+    let config = dir.path().join("prro.toml");
+    std::fs::write(
+        &config,
+        format!(
+            "app_name = \"prro\"\nversion = \"0.1.0\"\n\n[database]\ndb_path = \"{db}\"\n\
+             secure_db_path = \"{db}_secure\"\n\n[admin_ui]\nenabled = false\nlisten = \"127.0.0.1:8443\"\n"
+        ),
+    )
+    .unwrap();
+    let bin = dir.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let exe = bin.join("prro");
+    std::fs::write(&exe, b"#!/bin/sh\nexit 0\n").unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let layout = Layout::for_program(&cfg, exe.clone());
+    std::fs::create_dir_all(&layout.staging_dir).unwrap();
+    let package = layout.staging_dir.join("prro-new.pkg");
+    std::fs::copy(env!("CARGO_BIN_EXE_prro"), &package).unwrap();
+    let staged = Staged {
+        release: Release {
+            version: prro::update::RUNNING_VERSION.parse().unwrap(),
+            urgency: Urgency::Urgent,
+            package_url: "pkg".into(),
+            package_size: std::fs::metadata(&package).unwrap().len(),
+            package_sha256: sha256_file(&package).unwrap(),
+            min_from_version: None,
+            issued_at: "2026-12-12T00:00:00Z".into(),
+            notes: String::new(),
+            target: prro::update::BUILD_TARGET.into(),
+        },
+        package,
+    };
+    let outcome = apply::install(
+        &layout,
+        &staged,
+        &InstallOptions {
+            config_path: config,
+            preflight_timeout: std::time::Duration::from_secs(120),
+            from_version: "0.0.1".parse().unwrap(),
+            interrupt_after: None,
+        },
+    )
+    .await;
+    assert_eq!(
+        outcome,
+        InstallOutcome::Swapped,
+        "urgent: installable while offline"
+    );
+
+    // The new program's start: under the process lock, confirmed before it serves, then the
+    // supervisor's boot work.
+    let lock = prro::runtime::singleton::acquire(&cfg.database.db_path).unwrap();
+    assert_eq!(
+        apply::on_start(&layout, &lock).await,
+        Ok(StartAction::ConfirmAfterBoot)
+    );
+    let app = App::boot_locked(cfg.clone(), lock).await.unwrap();
+    assert_eq!(apply::confirm(&layout, app.db()).await, Ok(true));
+    restart(&app, &tax).await;
+
+    // The session goes on: a further offline sale chains on the last one, same session.
+    sell_offline(&app, &tax, "offline-3").await;
+    type Link = (i64, Option<Vec<u8>>, Option<Vec<u8>>, Option<Vec<u8>>);
+    let chain: Vec<Link> = sqlx::query_as(
+        "SELECT lnd, unsigned_xml_sha256, previous_hash, offline_session_id \
+         FROM fiscal_documents WHERE fiscal_number = ? ORDER BY lnd",
+    )
+    .bind(FN)
+    .fetch_all(app.db())
+    .await
+    .unwrap();
+    let n = chain.len();
+    assert_eq!(
+        chain[n - 1].2,
+        chain[n - 2].1,
+        "chained on the sale before the update"
+    );
+    assert!(chain[n - 1].3.is_some());
+    assert_eq!(chain[n - 1].3, chain[n - 2].3, "the same offline session");
+    assert_eq!(sessions(app.db()).await.len(), 1);
+
+    // The link returns: the whole backlog — before and after the update — drains clean.
+    link_returns_and_drain(&app, &tax).await;
+    assert_drained_clean(&app, &tax).await;
+}

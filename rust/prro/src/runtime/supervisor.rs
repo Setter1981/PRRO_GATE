@@ -401,6 +401,13 @@ where
         }
     }
 
+    // Self-update: a new program awaiting confirmation confirms HERE — the core has started
+    // (migrations, integrity), the registry is built, and nothing has yet been reconciled,
+    // sent or served. From here on it is never rolled back (`update::apply`).
+    if let Some(updates) = app.updates() {
+        updates.confirm_if_pending(app.db()).await?;
+    }
+
     // ── 5c: boot crash-recovery ONCE, before any live loop ──
     // A FRESH per-FN fn_sign for this one-shot pass (build_fn_sign stamps
     // signingTime = now()).  Held in a LOCAL that outlives the reconcile
@@ -678,6 +685,21 @@ where
         app.clone(),
         live.clone(),
     ));
+    // Self-update: what `install` judges by (this service's write paths, ledger and operator
+    // actions), and the loop — only with `[updates] enabled = true`.
+    let updates = app.updates().cloned();
+    if let Some(updates) = &updates {
+        updates.attach(
+            Arc::new(crate::update::controller::ServiceProbe::new(&app, &actions)),
+            app.db().clone(),
+        );
+        if updates.enabled() {
+            tasks.push(SupervisedTask::runs_until_shutdown(
+                "updates",
+                Arc::clone(updates).spawn_loop(shutdown_rx.clone()),
+            ));
+        }
+    }
     let control_enabled = control_listener.is_some();
     if let Some(listener) = control_listener {
         let bound = listener
@@ -689,7 +711,8 @@ where
             actions.clone(),
             published.key(),
             app.db().clone(),
-        );
+        )
+        .with_updates(updates.clone());
         tracing::info!(
             target: "prro::runtime::supervisor",
             %bound,
@@ -722,6 +745,7 @@ where
             app.config().clone(),
         ))
         .with_actions(actions.clone())
+        .with_updates(updates.clone())
         // The cash console hands its commands to the SAME write path as the REST ingress.
         .with_console(Arc::clone(&write_path));
         tracing::info!(
@@ -748,7 +772,13 @@ where
 
     // F1 + F2: hand the wait/teardown lifecycle to the generalized (test-
     // injectable) supervise core over the full named task set.
-    supervise_task_set(app, shutdown, shutdown_tx, tasks).await
+    let result = supervise_task_set(app, shutdown, shutdown_tx, tasks).await;
+    // Nothing of the stopped service outlives it through the update controller (the app
+    // holds the controller; the controller must not keep the app's pools — review B1).
+    if let Some(updates) = &updates {
+        updates.detach();
+    }
+    result
 }
 
 /// What a bound `RestHttp` listener serves.

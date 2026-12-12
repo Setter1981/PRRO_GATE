@@ -207,6 +207,7 @@ pub struct ControlState {
     runner: Arc<ActionRunner>,
     key: Arc<str>,
     pool: SqlitePool,
+    updates: Option<Arc<crate::update::controller::UpdateController>>,
 }
 
 impl ControlState {
@@ -216,15 +217,30 @@ impl ControlState {
             runner,
             key: Arc::from(key),
             pool,
+            updates: None,
         }
     }
+
+    /// Answer `prro admin update …` ([`UPDATE_PATH`]) through the service's update controller.
+    pub fn with_updates(
+        mut self,
+        updates: Option<Arc<crate::update::controller::UpdateController>>,
+    ) -> Self {
+        self.updates = updates;
+        self
+    }
 }
+
+/// The route of `prro admin update status | check | install`: body
+/// `{"command":"status"|"check"|"install"}`, the same key; the answer is an [`ActionReport`].
+pub const UPDATE_PATH: &str = "/v1/update";
 
 /// The channel's router (exposed so tests drive it without a socket).
 pub fn router(state: ControlState) -> Router {
     use tower_http::timeout::{RequestBodyTimeoutLayer, TimeoutLayer};
     Router::new()
         .route(ACTION_PATH, post(action))
+        .route(UPDATE_PATH, post(update))
         .fallback(unknown)
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .layer(RequestBodyTimeoutLayer::new(BODY_TIMEOUT))
@@ -283,39 +299,84 @@ async fn unknown(State(st): State<ControlState>, uri: Uri) -> Response {
     refuse(&st, StatusCode::NOT_FOUND, "unknown path", uri.path()).await
 }
 
+/// The checks every route makes before it reads a request: no browser, the right key, a
+/// readable body. `Err` — the refusal, already audited.
+async fn admitted(
+    st: &ControlState,
+    headers: &HeaderMap,
+    body: Result<Bytes, BytesRejection>,
+    path: &str,
+) -> Result<Bytes, Response> {
+    if headers.contains_key(header::ORIGIN) {
+        return Err(refuse(
+            st,
+            StatusCode::FORBIDDEN,
+            "a browser request (Origin header)",
+            path,
+        )
+        .await);
+    }
+    let Some(given) = headers.get(KEY_HEADER) else {
+        return Err(refuse(st, StatusCode::UNAUTHORIZED, "no key", path).await);
+    };
+    if !crate::admin_ui::pin::constant_time_eq(given.as_bytes(), st.key.as_bytes()) {
+        return Err(refuse(st, StatusCode::UNAUTHORIZED, "wrong key", path).await);
+    }
+    match body {
+        Ok(b) => Ok(b),
+        Err(rejection) => {
+            let status = rejection.status();
+            Err(refuse(st, status, "the request body could not be read", path).await)
+        }
+    }
+}
+
+/// `POST /v1/update` — `prro admin update status | check | install`, answered by the
+/// service's update controller (`update::controller::answer`).
+async fn update(
+    State(st): State<ControlState>,
+    headers: HeaderMap,
+    body: Result<Bytes, BytesRejection>,
+) -> Response {
+    let body = match admitted(&st, &headers, body, UPDATE_PATH).await {
+        Ok(b) => b,
+        Err(refused) => return refused,
+    };
+    let request = match crate::update::controller::UpdateRequest::from_body(&body) {
+        Some(r) => r,
+        None => {
+            return refuse(
+                &st,
+                StatusCode::BAD_REQUEST,
+                "not an update request",
+                UPDATE_PATH,
+            )
+            .await
+        }
+    };
+    let answer = match &st.updates {
+        Some(updates) => crate::update::controller::answer(updates, request).await,
+        None => ActionReport {
+            exit_code: 69,
+            stdout: Vec::new(),
+            stderr: vec![format!(
+                "prro admin {}: this service runs without its update controller",
+                request.command()
+            )],
+        },
+    };
+    Json(answer).into_response()
+}
+
 /// `POST /v1/action`.
 async fn action(
     State(st): State<ControlState>,
     headers: HeaderMap,
     body: Result<Bytes, BytesRejection>,
 ) -> Response {
-    if headers.contains_key(header::ORIGIN) {
-        return refuse(
-            &st,
-            StatusCode::FORBIDDEN,
-            "a browser request (Origin header)",
-            ACTION_PATH,
-        )
-        .await;
-    }
-    let Some(given) = headers.get(KEY_HEADER) else {
-        return refuse(&st, StatusCode::UNAUTHORIZED, "no key", ACTION_PATH).await;
-    };
-    if !crate::admin_ui::pin::constant_time_eq(given.as_bytes(), st.key.as_bytes()) {
-        return refuse(&st, StatusCode::UNAUTHORIZED, "wrong key", ACTION_PATH).await;
-    }
-    let body = match body {
+    let body = match admitted(&st, &headers, body, ACTION_PATH).await {
         Ok(b) => b,
-        Err(rejection) => {
-            let status = rejection.status();
-            return refuse(
-                &st,
-                status,
-                "the request body could not be read",
-                ACTION_PATH,
-            )
-            .await;
-        }
+        Err(refused) => return refused,
     };
     let request: ActionRequest = match serde_json::from_slice(&body) {
         Ok(r) => r,
@@ -393,6 +454,20 @@ impl CallError {
 
 /// Send `request` to the service that serves `db_path` and return its answer.
 pub async fn call(db_path: &Path, request: &ActionRequest) -> Result<ActionReport, CallError> {
+    let body = serde_json::to_string(request).map_err(|e| CallError::BadAnswer(e.to_string()))?;
+    call_at(db_path, ACTION_PATH, body).await
+}
+
+/// Send an update command (`prro admin update …`) to the running service.
+pub async fn call_update(
+    db_path: &Path,
+    request: crate::update::controller::UpdateRequest,
+) -> Result<ActionReport, CallError> {
+    let body = serde_json::to_string(&request).map_err(|e| CallError::BadAnswer(e.to_string()))?;
+    call_at(db_path, UPDATE_PATH, body).await
+}
+
+async fn call_at(db_path: &Path, route: &str, body: String) -> Result<ActionReport, CallError> {
     let path = key_file_path(db_path);
     let text = match std::fs::read_to_string(&path) {
         Ok(t) => t,
@@ -417,8 +492,7 @@ pub async fn call(db_path: &Path, request: &ActionRequest) -> Result<ActionRepor
     if !addr.ip().is_loopback() {
         return Err(CallError::NotLoopback(key_file.listen));
     }
-    let body = serde_json::to_string(request).map_err(|e| CallError::BadAnswer(e.to_string()))?;
-    let url = format!("http://{addr}{ACTION_PATH}");
+    let url = format!("http://{addr}{route}");
     let key = key_file.key;
     tokio::task::spawn_blocking(move || {
         let agent = ureq::AgentBuilder::new()
