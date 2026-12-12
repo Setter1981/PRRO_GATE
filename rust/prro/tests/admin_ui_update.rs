@@ -1,0 +1,432 @@
+//! Self-update U1 — the update block of the admin page's "Шлюз" page and its "install now"
+//! button (`POST /shliuz/onovlennia`), pinned at the HTTP level: what the block shows for each
+//! state (the running version, the staged version and its urgency, the state file's phase and
+//! result, the last check); that the install needs a session AND the form's CSRF token — an
+//! unauthenticated or forged POST changes nothing and never reaches the controller; that the
+//! button asks the service's own controller, through the same decision as
+//! `prro admin update install` (never over a document in flight, a normal release never over
+//! an open shift — nothing forces it); and that what the block shows is escaped and carries no
+//! secret. Mutation-gate teeth for #486.
+
+mod admin_ui_common;
+mod admin_ui_write_common;
+
+use std::sync::Arc;
+
+use admin_ui_common::{get, post, send, visible_text, Resp, BOUND};
+use admin_ui_write_common::{config_toml, ok_page, sign_in, NoNetwork};
+use axum::http::StatusCode;
+use prro::admin_ui::{self, html::esc, AdminSettings, AdminUiState};
+use prro::config::{AppConfig, UpdatesCfg};
+use prro::db::{open_pool, open_secure_pool};
+use prro::services::time_budget::SystemClock;
+use prro::update::apply::{Layout, Staged};
+use prro::update::controller::{answer, QuietProbe, UpdateController, UpdateRequest};
+use prro::update::decision::{decide, Decision, Snapshot};
+use prro::update::state::{self, Phase, UpdateState, STATE_SCHEMA_VERSION};
+use prro::update::{Release, Trust, Urgency, Version, RUNNING_VERSION};
+use sqlx::SqlitePool;
+
+const INSTALL: &str = "/shliuz/onovlennia";
+const INSTALL_FORM: &str = "action=\"/shliuz/onovlennia\"";
+const BLOCK: &str = "Оновлення програми";
+/// A secret written into the update source's address; it must never reach the page.
+const SOURCE_SECRET: &str = "UPDSECRET77";
+
+/// What the running service's probe would say, fixed by the test.
+struct Fixed(Snapshot);
+
+#[async_trait::async_trait]
+impl QuietProbe for Fixed {
+    async fn snapshot(&self) -> anyhow::Result<Snapshot> {
+        Ok(self.0.clone())
+    }
+}
+
+struct Stand {
+    _dir: tempfile::TempDir,
+    main: SqlitePool,
+    router: axum::Router,
+    updates: Arc<UpdateController>,
+}
+
+/// The admin page with settings over real migrated databases; its gateway page shows the
+/// update block of `updates` when `with_updates`.
+async fn stand(with_updates: bool, cfg_updates: UpdatesCfg) -> Stand {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cfg = AppConfig::from_toml(&config_toml(dir.path())).expect("config");
+    let main = open_pool(&cfg.database.db_path).await.expect("main");
+    let secure = open_secure_pool(&cfg.database.secure_db_path)
+        .await
+        .expect("secure");
+    let updates = UpdateController::new(
+        cfg_updates,
+        Layout {
+            exe: dir.path().join("prro"),
+            staging_dir: dir.path().join("updates"),
+            db_path: cfg.database.db_path.clone(),
+            secure_db_path: cfg.database.secure_db_path.clone(),
+        },
+        Trust::production(),
+        dir.path().join("prro.toml"),
+    );
+    let settings = AdminSettings {
+        keys_dir: admin_ui::keys_dir_for(&cfg),
+        config: cfg,
+        loader: Arc::new(prro::runtime::key_loader::JksOperatorKeyLoader),
+        provider: Arc::new(NoNetwork),
+    };
+    let state = AdminUiState::with_clock(
+        main.clone(),
+        secure,
+        None,
+        BOUND.parse().unwrap(),
+        Arc::new(SystemClock),
+        10,
+    )
+    .with_settings(settings)
+    .with_updates(with_updates.then(|| Arc::clone(&updates)));
+    Stand {
+        _dir: dir,
+        main,
+        router: admin_ui::router(state),
+        updates,
+    }
+}
+
+fn staged(urgency: Urgency) -> Staged {
+    Staged {
+        release: Release {
+            version: Version {
+                major: 9,
+                minor: 4,
+                patch: 2,
+            },
+            urgency,
+            package_url: "prro-9.4.2.exe".into(),
+            package_size: 1,
+            package_sha256: [0; 32],
+            min_from_version: None,
+            issued_at: "2026-12-11T18:00:00Z".into(),
+            notes: String::new(),
+            target: "t".into(),
+        },
+        package: "/nonexistent/prro-9.4.2.pkg".into(),
+    }
+}
+
+fn state_file(updates: &UpdateController, phase: Phase, last_result: &str) {
+    state::store(
+        &updates.layout().state_file(),
+        &UpdateState {
+            schema_version: STATE_SCHEMA_VERSION,
+            phase,
+            from_version: "0.1.0".into(),
+            to_version: "9.4.1".into(),
+            urgency: "urgent".into(),
+            package: None,
+            package_sha256: None,
+            issued_at: None,
+            backup_main: None,
+            backup_secure: None,
+            db_path: "m.db".into(),
+            secure_db_path: "s.db".into(),
+            attempts: 1,
+            db_restored: false,
+            last_result: Some(last_result.into()),
+            updated_at: String::new(),
+        },
+    )
+    .unwrap();
+}
+
+/// What a person reads on the page: the visible text, whitespace collapsed.
+fn seen(r: &Resp) -> String {
+    visible_text(&r.body)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// The `ok` of every "update install" audit row the admin page wrote, oldest first.
+async fn page_installs(main: &SqlitePool) -> Vec<bool> {
+    let payloads: Vec<String> = sqlx::query_scalar(
+        "SELECT event_payload_json FROM audit_log WHERE entity_type = 'update' \
+         AND event_type = ? ORDER BY audit_id",
+    )
+    .bind(prro::operator_actions::OPERATOR_ACTION_EVENT)
+    .fetch_all(main)
+    .await
+    .unwrap();
+    payloads
+        .iter()
+        .map(|p| serde_json::from_str::<serde_json::Value>(p).unwrap())
+        .filter(|p| p["via"] == "admin_ui")
+        .map(|p| {
+            assert_eq!(p["command"], "update install", "{p}");
+            p["ok"].as_bool().expect("ok")
+        })
+        .collect()
+}
+
+/// Each row of the block, as it reads, for a service that never updated, then with a
+/// release staged, a state file and a check behind it. The button is there only when a
+/// release is staged, and it carries the session's form token.
+#[tokio::test]
+async fn the_update_block_shows_what_the_controller_knows() {
+    let st = stand(true, UpdatesCfg::default()).await;
+    let (cookie, csrf) = sign_in(&st.router).await;
+
+    let r = send(&st.router, get("/shliuz", Some(&cookie))).await;
+    ok_page(&r);
+    let text = seen(&r);
+    for shown in [
+        BLOCK.to_string(),
+        format!("Працює версія {RUNNING_VERSION}"),
+        "Оновлення увімкнені ні".into(),
+        "Ключ випуску вбудовано ні".into(),
+        "Завантажена версія —".into(),
+        "Стан останнього оновлення —".into(),
+        "Чим завершилось —".into(),
+        "Остання перевірка —".into(),
+        "Результат перевірки —".into(),
+    ] {
+        assert!(text.contains(&shown), "{shown:?} not shown: {text}");
+    }
+    assert!(
+        !r.body.contains(INSTALL_FORM),
+        "nothing staged: nothing to install"
+    );
+
+    // A check (updates are off: it says so), a staged urgent release, a state file.
+    assert!(st.updates.check().await.is_err());
+    st.updates.set_staged(Some(staged(Urgency::Urgent)));
+    state_file(
+        &st.updates,
+        Phase::NotInstalled,
+        "the new program failed its pre-flight",
+    );
+    let last_check = st.updates.status().last_check.expect("checked");
+    let r = send(&st.router, get("/shliuz", Some(&cookie))).await;
+    ok_page(&r);
+    let text = seen(&r);
+    for shown in [
+        "Завантажена версія 9.4.2 (urgent)".to_string(),
+        "Стан останнього оновлення not_installed".into(),
+        "Чим завершилось the new program failed its pre-flight".into(),
+        format!("Остання перевірка {last_check}"),
+        "Результат перевірки updates are disabled".into(),
+    ] {
+        assert!(text.contains(&shown), "{shown:?} not shown: {text}");
+    }
+    assert!(r.body.contains(INSTALL_FORM), "{}", r.body);
+    assert!(
+        r.body
+            .contains(&format!("name=\"csrf\" value=\"{}\"", esc(&csrf))),
+        "the button carries the session's form token"
+    );
+
+    st.updates.set_staged(Some(staged(Urgency::Normal)));
+    let r = send(&st.router, get("/shliuz", Some(&cookie))).await;
+    let text = seen(&r);
+    assert!(
+        text.contains("Завантажена версія 9.4.2 (normal)"),
+        "{text}"
+    );
+}
+
+/// A service without its update controller shows no update block, and its install route
+/// is not there.
+#[tokio::test]
+async fn without_the_controller_there_is_no_update_block_and_no_install() {
+    let st = stand(false, UpdatesCfg::default()).await;
+    st.updates.set_staged(Some(staged(Urgency::Urgent)));
+    st.updates
+        .attach(Arc::new(Fixed(Snapshot::default())), st.main.clone());
+    let (cookie, csrf) = sign_in(&st.router).await;
+    let r = send(&st.router, get("/shliuz", Some(&cookie))).await;
+    ok_page(&r);
+    assert!(!r.body.contains(BLOCK), "{}", r.body);
+    assert!(!r.body.contains(INSTALL_FORM));
+    let r = send(
+        &st.router,
+        post(INSTALL, Some(&cookie), &[("csrf", csrf.as_str())]),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.body);
+    assert!(st.updates.take_install_request().is_none());
+    assert!(page_installs(&st.main).await.is_empty());
+}
+
+/// "Install now" needs a session AND the form's token: without either the POST changes
+/// nothing — no install is asked for, no audit row — and only the signed-in form with its
+/// token reaches the controller.
+#[tokio::test]
+async fn the_install_button_needs_a_session_and_the_forms_token() {
+    let st = stand(true, UpdatesCfg::default()).await;
+    st.updates.set_staged(Some(staged(Urgency::Urgent)));
+    st.updates
+        .attach(Arc::new(Fixed(Snapshot::default())), st.main.clone());
+    let (cookie, csrf) = sign_in(&st.router).await;
+
+    // Not signed in: to the sign-in page.
+    let r = send(&st.router, post(INSTALL, None, &[("csrf", csrf.as_str())])).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
+    assert_eq!(r.location(), Some("/login"));
+    // Signed in, but a forged token, or none.
+    for form in [vec![("csrf", "forged-token")], vec![]] {
+        let r = send(&st.router, post(INSTALL, Some(&cookie), &form)).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{form:?}: {}", r.body);
+        assert!(!seen(&r).contains("installing"), "{}", r.body);
+    }
+    assert!(
+        st.updates.take_install_request().is_none(),
+        "a refused POST asked for an install"
+    );
+    assert!(page_installs(&st.main).await.is_empty());
+
+    // The signed-in form with its token: the controller is asked, and says what it does.
+    let r = send(
+        &st.router,
+        post(INSTALL, Some(&cookie), &[("csrf", csrf.as_str())]),
+    )
+    .await;
+    ok_page(&r);
+    let text = seen(&r);
+    assert!(
+        text.contains("installing 9.4.2: the service stops taking requests"),
+        "{text}"
+    );
+    assert!(text.contains(BLOCK), "{text}");
+    let asked = st.updates.take_install_request().expect("install asked for");
+    assert_eq!(asked.release.version.to_string(), "9.4.2");
+    assert_eq!(page_installs(&st.main).await, vec![true]);
+}
+
+/// The button asks the controller's `install` — the command line's — and so goes through
+/// the same decision: refused while anything is in flight, a normal release refused over an
+/// open shift, with the command line's own reason; nothing is asked for then. Installed only
+/// when the decision allows it.
+#[tokio::test]
+async fn the_install_button_goes_through_the_same_decision_as_the_command_line() {
+    let st = stand(true, UpdatesCfg::default()).await;
+    let (cookie, csrf) = sign_in(&st.router).await;
+    let open_shift = vec![("4000000001".to_string(), "OPENED".to_string())];
+    let cases = [
+        (
+            Urgency::Urgent,
+            Snapshot {
+                documents_in_flight: 1,
+                ..Snapshot::default()
+            },
+        ),
+        (
+            Urgency::Urgent,
+            Snapshot {
+                write_paths_running: 1,
+                unclosed_shifts: open_shift.clone(),
+                ..Snapshot::default()
+            },
+        ),
+        (
+            Urgency::Normal,
+            Snapshot {
+                unclosed_shifts: open_shift.clone(),
+                ..Snapshot::default()
+            },
+        ),
+        (
+            Urgency::Urgent,
+            Snapshot {
+                unclosed_shifts: open_shift.clone(),
+                ..Snapshot::default()
+            },
+        ),
+        (Urgency::Normal, Snapshot::default()),
+    ];
+    let mut audited = Vec::new();
+    for (urgency, snapshot) in cases {
+        st.updates
+            .attach(Arc::new(Fixed(snapshot.clone())), st.main.clone());
+        st.updates.set_staged(Some(staged(urgency)));
+        let decision = decide(urgency, &snapshot);
+        if let Some(reason) = decision.reason() {
+            // The command line's answer first: "not now", with the reason.
+            let cli = answer(&st.updates, UpdateRequest::Install).await;
+            assert_eq!(cli.exit_code, 75, "{cli:?}");
+            assert_eq!(
+                cli.stderr,
+                vec![format!("prro admin update install: {reason}")]
+            );
+            let r = send(
+                &st.router,
+                post(INSTALL, Some(&cookie), &[("csrf", csrf.as_str())]),
+            )
+            .await;
+            ok_page(&r);
+            assert!(
+                r.body.contains(&esc(&reason)),
+                "{urgency:?} {snapshot:?}: {reason:?} not shown: {}",
+                r.body
+            );
+            assert!(!seen(&r).contains("installing"), "{}", r.body);
+            assert!(
+                st.updates.take_install_request().is_none(),
+                "{urgency:?} {snapshot:?}: forced"
+            );
+            audited.push(false);
+        } else {
+            assert_eq!(decision, Decision::InstallNow);
+            let r = send(
+                &st.router,
+                post(INSTALL, Some(&cookie), &[("csrf", csrf.as_str())]),
+            )
+            .await;
+            ok_page(&r);
+            assert!(seen(&r).contains("installing 9.4.2"), "{}", r.body);
+            assert!(
+                st.updates.take_install_request().is_some(),
+                "{urgency:?} {snapshot:?}: allowed, not asked for"
+            );
+            audited.push(true);
+        }
+    }
+    assert_eq!(audited, vec![false, false, false, true, true]);
+    assert_eq!(page_installs(&st.main).await, audited);
+}
+
+/// What the block shows is escaped (the state file is a file on disk; its text is not
+/// trusted), and the update source's address — with whatever credentials were written into
+/// it — is not on the page.
+#[tokio::test]
+async fn the_update_block_is_escaped_and_carries_no_secret() {
+    let st = stand(
+        true,
+        UpdatesCfg {
+            enabled: true,
+            manifest_url: Some(format!(
+                "https://upd:{SOURCE_SECRET}@updates.example.invalid/rel/manifest.json"
+            )),
+            ..UpdatesCfg::default()
+        },
+    )
+    .await;
+    // No release key in this build: the check refuses before any network.
+    assert!(st.updates.check().await.is_err());
+    state_file(
+        &st.updates,
+        Phase::NotInstalled,
+        "<script>alert(1)</script>",
+    );
+    let (cookie, _) = sign_in(&st.router).await;
+    let r = send(&st.router, get("/shliuz", Some(&cookie))).await;
+    ok_page(&r);
+    assert!(seen(&r).contains("Оновлення увімкнені так"), "{}", r.body);
+    assert!(!r.body.contains("<script>alert(1)"), "{}", r.body);
+    assert!(
+        r.body.contains("&lt;script&gt;alert(1)&lt;/script&gt;"),
+        "{}",
+        r.body
+    );
+    assert!(!r.body.contains(SOURCE_SECRET), "{}", r.body);
+}
