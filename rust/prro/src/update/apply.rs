@@ -417,7 +417,13 @@ async fn install_locked(
     let incoming = layout.incoming();
     let _ = std::fs::remove_file(&incoming);
     let placed = std::fs::copy(&staged.package, &incoming).and_then(|_| {
-        std::fs::File::open(&incoming)?.sync_all()?;
+        // Opened for WRITING: on Windows a flush through a read-only handle is refused
+        // ("Access is denied", os error 5) — with `File::open` no update could ever be
+        // installed there (found by the first run of scripts/windows/update-smoke.ps1).
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&incoming)?
+            .sync_all()?;
         make_executable(&incoming);
         Ok(())
     });
