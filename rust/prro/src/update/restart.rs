@@ -75,3 +75,76 @@ pub fn start_service_again_later(program: &Path, service_name: &str) -> std::io:
         .spawn()?;
     Ok(())
 }
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
+    use std::time::{Duration, Instant};
+
+    /// A program that records the arguments it was started with (NUL-separated) and the
+    /// hand-over's lock-wait variable, then exits. Each file appears whole (renamed into
+    /// place), the arguments last.
+    fn recorder(dir: &Path) -> PathBuf {
+        let d = dir.display();
+        let program = dir.join("prro-new");
+        std::fs::write(
+            &program,
+            format!(
+                "#!/bin/sh\n\
+                 printf '%s\\0' \"$@\" > \"{d}/args.tmp\"\n\
+                 printf '%s' \"${{{HANDOVER_LOCK_WAIT_ENV}-unset}}\" > \"{d}/env.tmp\"\n\
+                 mv \"{d}/env.tmp\" \"{d}/env.out\"\n\
+                 mv \"{d}/args.tmp\" \"{d}/args.out\"\n"
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        program
+    }
+
+    /// The hand-over on a console start: the program now in place is REALLY started, with
+    /// exactly this process's own arguments, told to wait for the database lock.
+    #[test]
+    fn respawn_starts_the_program_with_the_same_arguments() {
+        assert!(
+            std::env::var_os(HANDOVER_LOCK_WAIT_ENV).is_none(),
+            "the variable must come from the hand-over, not from this process"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let program = recorder(dir.path());
+        respawn(&program).expect("started");
+        let args_file = dir.path().join("args.out");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !args_file.exists() {
+            assert!(Instant::now() < deadline, "the program was never started");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let recorded = std::fs::read(&args_file).unwrap();
+        let mut expected = Vec::new();
+        for a in std::env::args_os().skip(1) {
+            expected.extend_from_slice(a.as_encoded_bytes());
+            expected.push(0);
+        }
+        assert!(!expected.is_empty(), "this test runs with arguments");
+        assert_eq!(recorded, expected);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("env.out")).unwrap(),
+            HANDOVER_LOCK_WAIT_SECS.to_string()
+        );
+    }
+
+    /// A program that is not there, or cannot be run, is an error — never "started".
+    #[test]
+    fn respawn_reports_a_program_it_cannot_start() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(respawn(&dir.path().join("absent")).is_err());
+        let not_executable = recorder(dir.path());
+        std::fs::set_permissions(&not_executable, std::fs::Permissions::from_mode(0o644))
+            .unwrap();
+        assert!(respawn(&not_executable).is_err());
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!dir.path().join("args.out").exists(), "nothing ran");
+    }
+}
