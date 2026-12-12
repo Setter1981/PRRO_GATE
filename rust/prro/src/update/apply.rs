@@ -1264,10 +1264,7 @@ mod tests {
     #[test]
     fn the_incoming_program_keeps_the_extension() {
         let dir = Path::new("/srv/prro/bin");
-        assert_eq!(
-            layout(dir, "prro.exe").incoming(),
-            dir.join("prro.new.exe")
-        );
+        assert_eq!(layout(dir, "prro.exe").incoming(), dir.join("prro.new.exe"));
         assert_eq!(layout(dir, "prro").incoming(), dir.join("prro.new"));
     }
 

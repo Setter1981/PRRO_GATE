@@ -51,7 +51,10 @@ async fn the_update_probe_counts_an_operator_action_while_it_runs() {
         if s.operator_actions_running > 0 {
             break s;
         }
-        assert!(Instant::now() < deadline, "the running action is not counted");
+        assert!(
+            Instant::now() < deadline,
+            "the running action is not counted"
+        );
         tokio::time::sleep(Duration::from_millis(20)).await;
     };
     assert_eq!(during.operator_actions_running, 1);
@@ -63,7 +66,10 @@ async fn the_update_probe_counts_an_operator_action_while_it_runs() {
     drop(held);
     let _ = action.await.unwrap();
     let after = probe.snapshot().await.unwrap();
-    assert_eq!(after.operator_actions_running, 0, "an ended action still counted");
+    assert_eq!(
+        after.operator_actions_running, 0,
+        "an ended action still counted"
+    );
     assert_eq!(decide(Urgency::Urgent, &after), Decision::InstallNow);
     service.stop().await;
 }
@@ -146,10 +152,7 @@ async fn an_update_command_whose_answer_is_lost_may_have_been_done() {
     point_the_key_file_at(&stand, closed);
     let report = run_command(&stand.config_path, UpdateRequest::Install).await;
     assert_eq!(report.exit_code, 69, "{report:?}");
-    assert!(
-        !report.stderr[0].contains("may have done it"),
-        "{report:?}"
-    );
+    assert!(!report.stderr[0].contains("may have done it"), "{report:?}");
     service.stop().await;
 }
 
@@ -159,9 +162,8 @@ async fn an_update_command_whose_answer_is_lost_may_have_been_done() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_start_that_finds_the_database_held_refuses_at_once() {
     let stand = stand(false).await;
-    let held =
-        prro::runtime::singleton::acquire_without_update_gate(&stand.cfg.database.db_path)
-            .expect("the lock, held by another process");
+    let held = prro::runtime::singleton::acquire_without_update_gate(&stand.cfg.database.db_path)
+        .expect("the lock, held by another process");
     let options = ServeOptions {
         exe: stand.dir.path().join("bin").join("prro"),
         trust: Trust::production(),

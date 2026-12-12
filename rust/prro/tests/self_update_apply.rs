@@ -567,7 +567,10 @@ async fn a_new_program_gone_at_the_swap_leaves_no_previous_and_no_copies() {
         .map(|e| e.file_name().to_string_lossy().into_owned())
         .filter(|n| n.starts_with("preflight-"))
         .collect();
-    assert!(copies.is_empty(), "the pre-flight's copies are left: {copies:?}");
+    assert!(
+        copies.is_empty(),
+        "the pre-flight's copies are left: {copies:?}"
+    );
     assert_eq!(stand.phase(), Some(Phase::NotInstalled));
     assert_eq!(start(&stand).await, Ok(StartAction::Proceed));
 }
