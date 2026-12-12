@@ -122,7 +122,11 @@ impl UpdatesCfg {
     /// Refuse an update source whose address carries a user name or a password: the address
     /// is logged and shown. The error names the setting and does not repeat the address.
     pub fn refuse_credentials(&self) -> anyhow::Result<()> {
-        if self.manifest_url.as_deref().is_some_and(carries_credentials) {
+        if self
+            .manifest_url
+            .as_deref()
+            .is_some_and(carries_credentials)
+        {
             anyhow::bail!(
                 "[updates] manifest_url carries a user name or password (`user@` or \
                  `user:password@` before the host); the update source's address is logged and \
@@ -986,7 +990,9 @@ impl AppConfig {
 /// place an address loses a user name or password before it is shown, logged or recorded
 /// ([`shown_address`], [`without_credentials`]).
 fn host_part(authority: &str) -> &str {
-    authority.rsplit_once('@').map_or(authority, |(_, host)| host)
+    authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host)
 }
 
 /// An address as it is shown, logged or recorded: without a `user@` / `user:password@` part

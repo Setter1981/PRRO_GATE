@@ -1054,9 +1054,7 @@ mod tests {
         let c = UpdateController::new(
             UpdatesCfg {
                 enabled: true,
-                manifest_url: Some(format!(
-                    "http://upd:{SECRET}@127.0.0.1:9/rel/manifest.json"
-                )),
+                manifest_url: Some(format!("http://upd:{SECRET}@127.0.0.1:9/rel/manifest.json")),
                 ..UpdatesCfg::default()
             },
             Layout {
@@ -1084,7 +1082,10 @@ mod tests {
         looping.await.unwrap().unwrap();
         let status = c.status();
         let last = status.last_result.clone().expect("recorded");
-        assert!(last.contains("http://127.0.0.1:9/rel/manifest.json"), "{last}");
+        assert!(
+            last.contains("http://127.0.0.1:9/rel/manifest.json"),
+            "{last}"
+        );
         for (what, text) in [
             ("last_result", last),
             ("status", status.lines().join("\n")),
@@ -1114,7 +1115,9 @@ mod tests {
         };
         let lines = offline_status(&cfg, &layout).lines();
         assert!(
-            lines.iter().any(|l| l == "manifest_url=https://u.example/m.json"),
+            lines
+                .iter()
+                .any(|l| l == "manifest_url=https://u.example/m.json"),
             "{lines:?}"
         );
         assert!(!lines.join("\n").contains(SECRET), "{lines:?}");
