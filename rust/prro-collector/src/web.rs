@@ -412,6 +412,30 @@ fn s(row: &SqliteRow, i: usize) -> Option<String> {
     row.try_get::<Option<String>, _>(i).ok().flatten()
 }
 
+/// A nullable integer column (`None` = not reported).
+fn int(row: &SqliteRow, i: usize) -> Option<i64> {
+    row.try_get::<Option<i64>, _>(i).ok().flatten()
+}
+
+/// Seconds as hours with one decimal; "—" when not reported.
+fn hours(v: Option<i64>) -> String {
+    v.map(|s| format!("{:.1}", s as f64 / 3600.0))
+        .unwrap_or_else(|| "—".into())
+}
+
+/// The backups' state as words: not reported, off, no copy yet, or the last copy's age.
+fn backup_cell(enabled: Option<i64>, interval_s: Option<i64>, age_s: Option<i64>) -> String {
+    let every = interval_s
+        .map(|i| format!(" (кожні {} хв)", i / 60))
+        .unwrap_or_default();
+    match (enabled, age_s) {
+        (None, _) => "—".into(),
+        (Some(0), _) => "вимкнено".into(),
+        (Some(_), None) => format!("копій немає{every}"),
+        (Some(_), Some(a)) => format!("{} год {} хв тому{every}", a / 3600, a % 3600 / 60),
+    }
+}
+
 fn n(row: &SqliteRow, i: usize) -> i64 {
     row.try_get::<Option<i64>, _>(i).ok().flatten().unwrap_or(0)
 }
@@ -537,7 +561,8 @@ async fn installation_body(
     let Some(i) = sqlx::query(
         "SELECT label, first_seen_at, last_seen_at, current_version, consent_level, health, \
          health_reasons, clock_skew_ms, reports_missing, time_zone, quiet_from, quiet_to, \
-         host_json, process_json, last_report_at FROM installations WHERE install_id = ?",
+         host_json, process_json, last_report_at, backup_enabled, backup_interval_s, \
+         backup_age_s, ledger_violations FROM installations WHERE install_id = ?",
     )
     .bind(id)
     .fetch_optional(&st.pool)
@@ -562,6 +587,8 @@ async fn installation_body(
             "Стан",
             "Годинник, с",
             "Втрачено звітів",
+            "Резервні копії",
+            "Порушення журналу",
         ],
         &[vec![
             esc(id),
@@ -581,6 +608,11 @@ async fn installation_body(
                 .map(|v| (v / 1000).to_string())
                 .unwrap_or_else(|| "—".into()),
             n(&i, 8).to_string(),
+            esc(&backup_cell(int(&i, 15), int(&i, 16), int(&i, 17))),
+            esc(&match int(&i, 18) {
+                Some(v) => v.to_string(),
+                None => "не вимірюється".into(),
+            }),
         ]],
     ));
     b.push_str(&format!(
@@ -603,7 +635,8 @@ async fn installation_body(
     let regs = sqlx::query(
         "SELECT ordinal, fiscal_number, mode, node_mode, shift_state, free_offline_codes, \
          offline_seconds_this_month, held_documents, oldest_non_terminal_age_s, \
-         key_expires_in_days, health, health_reasons, stopped_since, updated_at \
+         key_expires_in_days, health, health_reasons, stopped_since, updated_at, \
+         shift_age_s, offline_session_age_s \
          FROM registers WHERE install_id = ? ORDER BY ordinal",
     )
     .bind(id)
@@ -638,6 +671,8 @@ async fn installation_body(
                 ),
                 when(st, &s(r, 12)),
                 when(st, &s(r, 13)),
+                hours(int(r, 14)),
+                hours(int(r, 15)),
             ]
         })
         .collect();
@@ -657,6 +692,8 @@ async fn installation_body(
             "Стан",
             "Зупинена з",
             "Оновлено",
+            "Зміна, год",
+            "Офлайн-сесія, год",
         ],
         &rows,
     ));

@@ -178,6 +178,67 @@ async fn health_turns_red_once_and_a_stopped_register_is_alerted_after_n_minutes
 }
 
 #[tokio::test]
+async fn shift_close_to_24h_is_yellow_alerted_once_per_shift_and_the_page_shows_the_figures() {
+    use prro_collector::health::SHIFT_NEAR_LIMIT_S as NEAR;
+    let h = harness("").await;
+    let health = || async {
+        sqlx::query_scalar::<_, String>("SELECT health FROM installations")
+            .fetch_one(&h.st.pool)
+            .await
+            .unwrap()
+    };
+    let with_shift = |seq: u64, age: Option<u64>| {
+        let mut r = report(A, seq, "0.1.0");
+        r.registers[0].shift_age_s = age;
+        r
+    };
+    report_as(&h, &with_shift(1, Some(NEAR - 1)), SECRET).await;
+    assert_eq!(health().await, "green");
+    assert_eq!(h.alerts_of("shift_near_limit").await, 0, "just under");
+    report_as(&h, &with_shift(2, Some(NEAR)), SECRET).await;
+    assert_eq!(health().await, "yellow");
+    assert_eq!(h.alerts_of("shift_near_limit").await, 1, "at the threshold");
+    h.clock.advance(Duration::minutes(15));
+    report_as(&h, &with_shift(3, Some(NEAR + 900)), SECRET).await;
+    assert_eq!(
+        h.alerts_of("shift_near_limit").await,
+        1,
+        "the same shift: once"
+    );
+    // The Z, then a new shift that again gets close: a new onset.
+    report_as(&h, &with_shift(4, None), SECRET).await;
+    assert_eq!(health().await, "green", "no shift open: unknown, not bad");
+    report_as(&h, &with_shift(5, Some(NEAR + 60)), SECRET).await;
+    assert_eq!(h.alerts_of("shift_near_limit").await, 2, "a new shift");
+
+    // The installation page: the shift's and the session's length, the backups, the ledger.
+    let mut r = with_shift(6, Some(NEAR + 1800));
+    r.registers[1].offline_session_age_s = Some(5 * 3600 + 360);
+    r.gateway.ledger_violations = Some(17);
+    report_as(&h, &r, SECRET).await;
+    let (cookie, _) = h.login().await;
+    let page = h.get(&format!("/install/{A}"), Some(&cookie)).await.body;
+    for shown in [
+        "<td>23.5</td>",
+        "<td>5.1</td>",
+        "<td>0 год 20 хв тому (кожні 60 хв)</td>",
+        "<td>17</td>",
+        "порушень інваріантів журналу: 17",
+    ] {
+        assert!(page.contains(shown), "{shown} on the page");
+    }
+    // Absent = "—" / "not measured", never a made-up number.
+    let mut r = report(A, 7, "0.1.0");
+    r.gateway.backup = None;
+    r.gateway.ledger_violations = None;
+    r.registers[0].shift_age_s = None;
+    report_as(&h, &r, SECRET).await;
+    let page = h.get(&format!("/install/{A}"), Some(&cookie)).await.body;
+    assert!(page.contains("<td>не вимірюється</td>"));
+    assert!(!page.contains("тому (кожні"), "no backup figure reported");
+}
+
+#[tokio::test]
 async fn silent_after_30_minutes_without_a_stopping_pulse_once_per_episode() {
     let h = harness("").await;
     assert_eq!(

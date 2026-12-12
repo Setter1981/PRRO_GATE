@@ -9,7 +9,7 @@ use sqlx::{Row, SqliteConnection, SqlitePool};
 
 use crate::alerts;
 use crate::auth::Identity;
-use crate::health::{cmp_versions, install_health, register_health, Health};
+use crate::health::{cmp_versions, install_health, register_health, Health, SHIFT_NEAR_LIMIT_S};
 use crate::state::AppState;
 use crate::util::{client_day, truncate, ts};
 
@@ -176,6 +176,59 @@ fn ordinal(o: Option<u32>) -> i64 {
     o.map(i64::from).unwrap_or(-1)
 }
 
+/// A reported figure as a column value (SQLite integers are signed).
+fn sat(v: u64) -> i64 {
+    i64::try_from(v).unwrap_or(i64::MAX)
+}
+
+/// "Shift close to 24 h" — once per onset: when a report shows the register's shift at or past
+/// [`SHIFT_NEAR_LIMIT_S`] and the previous report did not show this same shift there (below it,
+/// absent, or a larger age — a newer shift). Judged on what a report SAYS, never on a stored
+/// age growing while the gateway is silent (the PC is off at night after its Z). Runs before
+/// the register row is replaced.
+async fn shift_near_limit_alert(
+    conn: &mut SqliteConnection,
+    id: &str,
+    name: &str,
+    reg: &prro_telemetry_contract::Register,
+    now: DateTime<Utc>,
+) -> sqlx::Result<()> {
+    let Some(age) = reg.shift_age_s.filter(|a| *a >= SHIFT_NEAR_LIMIT_S) else {
+        return Ok(());
+    };
+    let prev: Option<i64> = sqlx::query_scalar(
+        "SELECT shift_age_s FROM registers WHERE install_id = ? AND ordinal = ?",
+    )
+    .bind(id)
+    .bind(i64::from(reg.ordinal))
+    .fetch_optional(&mut *conn)
+    .await?
+    .flatten();
+    let same_episode = prev
+        .and_then(|p| u64::try_from(p).ok())
+        .is_some_and(|p| p >= SHIFT_NEAR_LIMIT_S && p <= age);
+    if same_episode {
+        return Ok(());
+    }
+    let ord = reg.ordinal;
+    let text = format!(
+        "[зміна ~24 год] {name}: каса №{ord} ФН {}: зміна відкрита {} год {} хв — \
+         межа 24 год, закрийте зміну (Z)",
+        truncate(&reg.fiscal_number, 32),
+        age / 3600,
+        age % 3600 / 60
+    );
+    alerts::enqueue(
+        conn,
+        now,
+        "shift_near_limit",
+        &format!("shift24:{id}:{ord}:{}", ts(now)),
+        &text,
+    )
+    .await?;
+    Ok(())
+}
+
 pub async fn apply_report(
     conn: &mut SqliteConnection,
     st: &AppState,
@@ -238,15 +291,21 @@ pub async fn apply_report(
 
     // The installation's latest picture — only from its newest report (late ones only count).
     if latest {
+        let backup = r.gateway.backup.as_ref();
         sqlx::query(
             "UPDATE installations SET current_version = ?, consent_level = ?, host_json = ?, \
-             process_json = ?, clock_skew_ms = ? WHERE install_id = ?",
+             process_json = ?, clock_skew_ms = ?, backup_enabled = ?, backup_interval_s = ?, \
+             backup_age_s = ?, ledger_violations = ? WHERE install_id = ?",
         )
         .bind(version)
         .bind(i64::from(r.consent_level))
         .bind(serde_json::to_string(&r.host).unwrap_or_default())
         .bind(serde_json::to_string(&r.process).unwrap_or_default())
         .bind(r.pc_clock.as_ref().map(|c| c.skew_ms))
+        .bind(backup.map(|b| b.enabled))
+        .bind(backup.map(|b| sat(b.interval_s)))
+        .bind(backup.and_then(|b| b.last_age_s).map(sat))
+        .bind(r.gateway.ledger_violations.map(sat))
         .bind(id)
         .execute(&mut *conn)
         .await?;
@@ -258,12 +317,16 @@ pub async fn apply_report(
                 reg.node_mode.to_ascii_uppercase().as_str(),
                 "STOP_MODE" | "BLOCKED"
             );
+            shift_near_limit_alert(conn, id, &name, reg, now).await?;
             sqlx::query(
                 "INSERT INTO registers (install_id, ordinal, fiscal_number, mode, node_mode, \
                  shift_state, free_offline_codes, offline_seconds_this_month, held_documents, \
                  oldest_non_terminal_age_s, key_expires_in_days, health, health_reasons, \
-                 stopped_since, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) \
+                 stopped_since, updated_at, shift_age_s, offline_session_age_s) \
+                 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) \
                  ON CONFLICT(install_id, ordinal) DO UPDATE SET \
+                 shift_age_s = excluded.shift_age_s, \
+                 offline_session_age_s = excluded.offline_session_age_s, \
                  fiscal_number = excluded.fiscal_number, mode = excluded.mode, \
                  node_mode = excluded.node_mode, shift_state = excluded.shift_state, \
                  free_offline_codes = excluded.free_offline_codes, \
@@ -291,6 +354,8 @@ pub async fn apply_report(
             .bind(why.join("; "))
             .bind(stopped.then(|| now_s.clone()))
             .bind(&now_s)
+            .bind(reg.shift_age_s.map(sat))
+            .bind(reg.offline_session_age_s.map(sat))
             .execute(&mut *conn)
             .await?;
         }
