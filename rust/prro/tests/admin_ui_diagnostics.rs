@@ -679,7 +679,6 @@ async fn a_live_check_with_all_good_says_so_and_sends_only_reads() {
         "  Зв'язок з ДПС: є",
         "  Стан каси в ДПС: зміна відкрита, онлайн",
         &format!("  Останній документ: у ДПС {LOCAL_TIP}, у нашій базі {LOCAL_TIP} — збігаються"),
-        "  Касири каси в ДПС: 1",
         "    - Олена Основна (основний): у ДПС — касир; ключ дійсний, ще ",
         "    - Петро Звичайний: у ДПС — касир; ключ дійсний, ще ",
         "  Офлайн-коди: 0 вільних",
@@ -760,12 +759,18 @@ async fn a_live_check_says_when_a_cashier_is_not_registered() {
     let r = check(&s, FN).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
     let text = report(&s).await.body;
-    assert_has(&text, "    - Хтось Інший — старший касир");
     assert_has(
         &text,
         "    - Олена Основна (основний): у ДПС НЕ ЗАРЕЄСТРОВАНИЙ; ключ дійсний",
     );
     assert_has(&text, "    - Петро Звичайний: у ДПС НЕ ЗАРЕЄСТРОВАНИЙ");
+    // Nothing about other people the tax service lists for the register: no name, no role,
+    // no count (operator ruling 2026-12-12 — that list is for a future accountant view).
+    for page in [&text, &r.body] {
+        assert!(!page.contains("Хтось Інший"), "another person's name shown");
+        assert!(!page.contains("старший касир"), "another person's role shown");
+        assert!(!page.contains("Касири каси в ДПС"), "the list is summarised");
+    }
     let payload: serde_json::Value = serde_json::from_str(&audit_rows(s.db()).await[0].1).unwrap();
     assert_eq!(payload["keys_not_listed"], 2);
 }

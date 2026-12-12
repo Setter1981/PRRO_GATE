@@ -543,28 +543,14 @@ fn report_lines(r: &ProbeReport, names: &HashMap<String, String>) -> (bool, Vec<
             }
         }
     }
-    match &r.operators {
-        Ok(ops) => {
-            lines.push(format!("Касири каси в ДПС: {}", ops.len()));
-            for op in ops {
-                lines.push(format!(
-                    "  - {} — {}",
-                    op.isname.trim(),
-                    if op.senior {
-                        "старший касир"
-                    } else {
-                        "касир"
-                    }
-                ));
-            }
-        }
-        Err(e) => {
-            bad = true;
-            lines.push(format!(
-                "Касири каси в ДПС: список не вдалося прочитати — {}",
-                dps_error_words(e)
-            ));
-        }
+    // Only our loaded cashiers, each against the tax service's list — never the list itself
+    // (who else is registered there, their names or roles, or how many they are).
+    if let Err(e) = &r.operators {
+        bad = true;
+        lines.push(format!(
+            "Реєстрацію касирів у ДПС не вдалося перевірити — {}",
+            dps_error_words(e)
+        ));
     }
     if !r.keys.is_empty() {
         lines.push("Наші касири:".into());
@@ -576,13 +562,9 @@ fn report_lines(r: &ProbeReport, names: &HashMap<String, String>) -> (bool, Vec<
         let role = match &k.role {
             Some(KeyRoleVerdict::Listed { senior: true, .. }) => "у ДПС — старший касир",
             Some(KeyRoleVerdict::Listed { senior: false, .. }) => "у ДПС — касир",
-            Some(KeyRoleVerdict::NotListed) => {
+            Some(KeyRoleVerdict::NotListed | KeyRoleVerdict::NoOperators) => {
                 bad = true;
                 "у ДПС НЕ ЗАРЕЄСТРОВАНИЙ"
-            }
-            Some(KeyRoleVerdict::NoOperators) => {
-                bad = true;
-                "у ДПС НЕ ЗАРЕЄСТРОВАНИЙ (ДПС не повернула жодного касира)"
             }
             None => "роль у ДПС невідома (список не прочитано)",
         };
@@ -846,7 +828,8 @@ async fn render(
     } else {
         body.push_str(&format!(
             "<p class=\"small\">Лише запити на читання — стан каси в ДПС, її останній документ, \
-             список касирів; жодного документа не надсилається. Поки триває перевірка (до {} с), \
+             чи зареєстровані в ній касири цієї каси; жодного документа не надсилається. Поки \
+             триває перевірка (до {} с), \
              каса чекає з продажем. Не частіше ніж раз на {COOLDOWN_SECONDS} с для каси.</p>",
             st.inner.probe_timeout.as_secs().max(1)
         ));
