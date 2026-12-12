@@ -389,6 +389,19 @@ impl Stand {
     }
 }
 
+impl Stand {
+    /// The main process lock, as a start takes it before it reads the update state.
+    fn lock(&self) -> prro::runtime::singleton::PidLock {
+        prro::runtime::singleton::acquire(&self.layout.db_path).expect("the process lock")
+    }
+}
+
+/// A start's update side, under the process lock (as `update::serve` runs it).
+async fn start(stand: &Stand) -> Result<StartAction, String> {
+    let held = stand.lock();
+    apply::on_start(&stand.layout, &held).await
+}
+
 async fn close(app: App) {
     app.db().close().await;
     app.db_secure().close().await;
@@ -429,6 +442,11 @@ async fn every_kind_of_preflight_failure_changes_nothing() {
     let wrong_version = "echo 'PRRO_UPDATE_PREFLIGHT {\"contract\":1,\"ok\":true,\
                          \"version\":\"9.9.9\",\"stage\":\"done\",\"error\":null,\
                          \"main_schema\":1,\"secure_schema\":1}'";
+    // Review N2: an "ok" verdict of a contract this program does not read is not accepted.
+    let other_contract = format!(
+        "echo 'PRRO_UPDATE_PREFLIGHT {{\"contract\":2,\"ok\":true,\"version\":\"{version}\",\
+         \"stage\":\"done\",\"error\":null,\"main_schema\":1,\"secure_schema\":1}}'"
+    );
     let cases: Vec<(&str, PathBuf, Duration, &str)> = vec![
         (
             "exits non-zero",
@@ -460,6 +478,12 @@ async fn every_kind_of_preflight_failure_changes_nothing() {
             Duration::from_secs(30),
             "no pre-flight verdict",
         ),
+        (
+            "speaks another contract",
+            stand.stub("other-contract", &other_contract),
+            Duration::from_secs(30),
+            "contract",
+        ),
     ];
     for (what, program, timeout, expected) in cases {
         let staged = stand.stage(&program, version, Urgency::Urgent);
@@ -488,10 +512,7 @@ async fn every_kind_of_preflight_failure_changes_nothing() {
             "{what}: the ledger is untouched"
         );
         // A start after it serves the old program as always.
-        assert_eq!(
-            apply::on_start(&stand.layout).await,
-            Ok(StartAction::Proceed)
-        );
+        assert_eq!(start(&stand).await, Ok(StartAction::Proceed));
     }
     let events = stand.audit_events().await;
     assert_eq!(
@@ -499,7 +520,7 @@ async fn every_kind_of_preflight_failure_changes_nothing() {
             .iter()
             .filter(|e| *e == "UPDATE_PREFLIGHT_FAILED")
             .count(),
-        5,
+        6,
         "{events:?}"
     );
     assert!(!events.iter().any(|e| e == "UPDATE_SWAPPED"));
@@ -573,18 +594,12 @@ async fn an_urgent_update_over_an_open_shift_and_the_next_receipt_chains_on() {
     );
 
     // The new program's start: counted, booted (migrations), confirmed before serving.
-    assert_eq!(
-        apply::on_start(&stand.layout).await,
-        Ok(StartAction::ConfirmAfterBoot)
-    );
+    assert_eq!(start(&stand).await, Ok(StartAction::ConfirmAfterBoot));
     let app = stand.boot().await;
     assert_eq!(apply::confirm(&stand.layout, app.db()).await, Ok(true));
     close(app).await;
     assert_eq!(stand.phase(), Some(Phase::Confirmed));
-    assert_eq!(
-        apply::on_start(&stand.layout).await,
-        Ok(StartAction::Proceed)
-    );
+    assert_eq!(start(&stand).await, Ok(StartAction::Proceed));
 
     // The shift goes on: the next receipt is in the same shift, the chain unbroken.
     stand.issue(&[SELL]).await;
@@ -654,7 +669,7 @@ async fn a_power_loss_at_any_step_leaves_one_whole_version() {
         .await;
         assert_eq!(outcome, InstallOutcome::Interrupted(step));
         // The next start, whichever program is in place.
-        let action = apply::on_start(&stand.layout).await.unwrap();
+        let action = start(&stand).await.unwrap();
         let new_bytes = std::fs::read(gateway()).unwrap();
         match step {
             Step::Swapped => {
@@ -704,17 +719,14 @@ async fn a_new_program_that_never_confirms_is_rolled_back_after_the_cap() {
     let (stand, ledger_before) = swapped_stand().await;
     for attempt in 1..=apply::MAX_START_ATTEMPTS {
         assert_eq!(
-            apply::on_start(&stand.layout).await,
+            start(&stand).await,
             Ok(StartAction::ConfirmAfterBoot),
             "attempt {attempt}"
         );
         // Each failed start may have migrated the database.
         stand.mark_written_by_new_program().await;
     }
-    assert_eq!(
-        apply::on_start(&stand.layout).await,
-        Ok(StartAction::RolledBack)
-    );
+    assert_eq!(start(&stand).await, Ok(StartAction::RolledBack));
     assert_eq!(
         stand.exe_bytes(),
         OLD_PROGRAM,
@@ -745,32 +757,24 @@ async fn a_new_program_that_never_confirms_is_rolled_back_after_the_cap() {
         .count();
     assert!(set_aside >= 2, "both databases set aside");
     // And the old program then starts as always.
-    assert_eq!(
-        apply::on_start(&stand.layout).await,
-        Ok(StartAction::Proceed)
-    );
+    assert_eq!(start(&stand).await, Ok(StartAction::Proceed));
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn after_confirmed_nothing_restores_the_old_database() {
     let (stand, _) = swapped_stand().await;
-    assert_eq!(
-        apply::on_start(&stand.layout).await,
-        Ok(StartAction::ConfirmAfterBoot)
-    );
+    assert_eq!(start(&stand).await, Ok(StartAction::ConfirmAfterBoot));
     let app = stand.boot().await;
     assert_eq!(apply::confirm(&stand.layout, app.db()).await, Ok(true));
     close(app).await;
     stand.mark_written_by_new_program().await;
     let confirmed = state::load(&stand.layout.state_file()).unwrap().unwrap();
-    assert!(apply::rollback(&stand.layout, confirmed, "asked anyway")
-        .await
-        .is_err());
+    let held = stand.lock();
+    let refused = apply::rollback(&stand.layout, confirmed, "asked anyway", &held).await;
+    drop(held);
+    assert!(refused.is_err());
     for _ in 0..(apply::MAX_START_ATTEMPTS + 2) {
-        assert_eq!(
-            apply::on_start(&stand.layout).await,
-            Ok(StartAction::Proceed)
-        );
+        assert_eq!(start(&stand).await, Ok(StartAction::Proceed));
     }
     assert!(
         stand.has_new_program_mark().await,
@@ -845,4 +849,369 @@ async fn the_real_program_confirms_itself_at_its_start() {
         .await
         .iter()
         .any(|e| e == "UPDATE_CONFIRMED"));
+}
+
+// ─── review B1: the stopped service lets go of the database ─────────────────
+
+/// The registry over the stand's register, on the accept-all tax service.
+async fn stub_registry(app: &App) -> Arc<BindingsRegistry> {
+    Arc::new(
+        BindingsRegistry::build_from_db(
+            app.db_secure(),
+            app.db(),
+            Arc::new(AcceptAll::default()) as Arc<dyn DpsChannel>,
+            &FixtureLoader,
+        )
+        .await
+        .unwrap(),
+    )
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_service_lets_go_of_the_database_when_it_stops() {
+    let stand = Stand::new().await;
+    stand.issue(&[SHIFT_OPEN, SELL]).await;
+    let app = stand.boot().await;
+    let controller = prro::update::controller::UpdateController::new(
+        stand.cfg().updates.clone(),
+        stand.layout.clone(),
+        prro::update::Trust::production(),
+        stand.config.clone(),
+    );
+    app.attach_updates(controller.clone());
+    let registry = stub_registry(&app).await;
+    prro::runtime::supervisor::run_with_registry(app, registry, async {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    })
+    .await
+    .unwrap();
+    // The app (its process lock, its pools) is gone with the service: the install can take
+    // the database. A cycle app -> controller -> probe -> app kept it alive for good.
+    let lock = prro::runtime::singleton::acquire(&stand.layout.db_path);
+    assert!(
+        lock.is_ok(),
+        "the stopped service still holds the database: {lock:?}"
+    );
+}
+
+/// A shell script that answers the pre-flight as a good new program of `version` would.
+fn good_preflight_stub(dir: &Path, version: &str, ran_from: &Path) -> PathBuf {
+    let p = dir.join("good-new-program");
+    write_exe(
+        &p,
+        format!(
+            "#!/bin/sh\necho \"$0\" > '{}'\necho 'PRRO_UPDATE_PREFLIGHT {{\"contract\":1,\"ok\":true,\
+             \"version\":\"{version}\",\"stage\":\"done\",\"error\":null,\"main_schema\":1,\
+             \"secure_schema\":1}}'\n",
+            ran_from.display()
+        )
+        .as_bytes(),
+    );
+    p
+}
+
+/// The whole service with the supervisor ON: the operator checks and installs through the
+/// control channel; the service stops, the install takes the database, the new program is
+/// swapped in and the service hands over to it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_serving_gateway_installs_an_allowed_update_end_to_end() {
+    use prro::update::controller::UpdateRequest;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("var");
+    std::fs::create_dir_all(&data).unwrap();
+    let bin = dir.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let exe = bin.join("prro");
+    write_exe(&exe, OLD_PROGRAM);
+    let version = prro::update::RUNNING_VERSION;
+    let package = good_preflight_stub(dir.path(), version, &dir.path().join("ran-from"));
+    let package_bytes = std::fs::read(&package).unwrap();
+
+    let (pkcs8, public) = prro::update::manifest::generate_key_pair().unwrap();
+    let manifest = prro::update::manifest::manifest_for_package(
+        &package,
+        &prro::update::manifest::ReleaseFacts {
+            version: v(version),
+            urgency: Urgency::Urgent,
+            package_url: "pkg".into(),
+            target: prro::update::BUILD_TARGET.into(),
+            min_from_version: None,
+            notes: String::new(),
+            issued_at: chrono::Utc::now().to_rfc3339(),
+        },
+    )
+    .unwrap();
+    let manifest_bytes = serde_json::to_vec_pretty(&manifest).unwrap();
+    let signature = prro::update::manifest::sign_manifest(&pkcs8, &manifest_bytes).unwrap();
+    let server = MockServer::start().await;
+    for (p, body) in [
+        ("/rel/manifest.json", manifest_bytes.clone()),
+        ("/rel/manifest.json.sig", signature.into_bytes()),
+        ("/rel/pkg", package_bytes.clone()),
+    ] {
+        Mock::given(method("GET"))
+            .and(path(p))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(body))
+            .mount(&server)
+            .await;
+    }
+    let db = data.join("main.db");
+    let config = dir.path().join("prro.toml");
+    std::fs::write(
+        &config,
+        format!(
+            "app_name = \"prro\"\nversion = \"0.1.0\"\n\n[database]\ndb_path = \"{}\"\n\
+             secure_db_path = \"{}\"\n\n[admin_ui]\nenabled = false\nlisten = \"127.0.0.1:0\"\n\n\
+             [supervisor]\nenabled = true\n\n[supervisor.dps]\nendpoint = \"http://127.0.0.1:9\"\n\n\
+             [updates]\nenabled = true\nmanifest_url = \"{}/rel/manifest.json\"\nrestart = \"exit\"\n",
+            db.display(),
+            data.join("secure.db").display(),
+            server.uri()
+        ),
+    )
+    .unwrap();
+    let options = prro::update::serve::ServeOptions {
+        exe: exe.clone(),
+        trust: prro::update::Trust::for_test(vec![public], v("0.0.1"), prro::update::BUILD_TARGET),
+        start_lock_wait: Duration::from_secs(5),
+    };
+    let serving = tokio::spawn({
+        let config = config.clone();
+        async move { prro::update::serve::serve_gateway(&config, std::future::pending(), options).await }
+    });
+    // The service is up once its control channel has published its key.
+    let key_file = prro::runtime::control::key_file_path(&db);
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    while !key_file.exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the service did not come up"
+        );
+        assert!(
+            !serving.is_finished(),
+            "the service stopped: {:?}",
+            serving.await
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let checked = prro::runtime::control::call_update(&db, UpdateRequest::Check)
+        .await
+        .unwrap();
+    assert_eq!(checked.exit_code, 0, "{checked:?}");
+    let installing = prro::runtime::control::call_update(&db, UpdateRequest::Install)
+        .await
+        .unwrap();
+    assert_eq!(installing.exit_code, 0, "{installing:?}");
+    let ended = tokio::time::timeout(Duration::from_secs(90), serving)
+        .await
+        .expect("the service ends for the hand-over")
+        .unwrap();
+    assert_eq!(
+        ended,
+        Ok(prro::update::serve::AfterServe::HandOver {
+            mode: prro::config::RestartMode::Exit,
+            program: exe.clone(),
+        })
+    );
+    assert_eq!(
+        std::fs::read(&exe).unwrap(),
+        package_bytes,
+        "the new program is in place"
+    );
+    let state = state::load(&state::state_file_for(&exe)).unwrap().unwrap();
+    assert_eq!(state.phase, Phase::AwaitingConfirmation);
+    // Review S5: the pre-flight ran the very file that was renamed into place, from there.
+    let ran_from = std::fs::read_to_string(dir.path().join("ran-from")).unwrap();
+    assert_eq!(
+        ran_from.trim(),
+        Layout::for_program(
+            &AppConfig::from_toml(&std::fs::read_to_string(&config).unwrap()).unwrap(),
+            exe.clone()
+        )
+        .incoming()
+        .display()
+        .to_string()
+    );
+}
+
+// ─── review B2: a busy lock, a second instance, a foreign phase, newer documents ───
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pending_start_that_finds_the_database_busy_changes_nothing() {
+    let (stand, ledger_before) = swapped_stand().await;
+    let before = state::load(&stand.layout.state_file()).unwrap().unwrap();
+    // Another process holds the database (a command, a second instance).
+    let other = stand.lock();
+    let options = prro::update::serve::ServeOptions {
+        exe: stand.layout.exe.clone(),
+        trust: prro::update::Trust::production(),
+        start_lock_wait: Duration::from_secs(1),
+    };
+    let r =
+        prro::update::serve::serve_gateway(&stand.config, std::future::pending(), options).await;
+    assert!(
+        matches!(&r, Err((code, _)) if *code == prro::update::serve::EXIT_DATABASE_BUSY),
+        "{r:?}"
+    );
+    drop(other);
+    // Nothing was counted, rolled back or changed.
+    let after = state::load(&stand.layout.state_file()).unwrap().unwrap();
+    assert_eq!(after.phase, Phase::AwaitingConfirmation);
+    assert_eq!(after.attempts, before.attempts);
+    assert_eq!(stand.exe_bytes(), std::fs::read(gateway()).unwrap());
+    assert_eq!(stand.ledger().await, ledger_before);
+    assert!(!stand
+        .audit_events()
+        .await
+        .iter()
+        .any(|e| e == "UPDATE_ROLLED_BACK"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rollback_over_documents_issued_after_the_backup_is_refused() {
+    let (stand, _) = swapped_stand().await;
+    // The ledger moved on after the pre-update backup (a bug that served unconfirmed).
+    stand.issue(&[SELL]).await;
+    let ledger_now = stand.ledger().await;
+    let st = state::load(&stand.layout.state_file()).unwrap().unwrap();
+    let held = stand.lock();
+    let r = apply::rollback(&stand.layout, st, "test: a failed start", &held).await;
+    drop(held);
+    assert!(matches!(&r, Err(e) if e.contains("refused")), "{r:?}");
+    assert_eq!(
+        stand.ledger().await,
+        ledger_now,
+        "the issued document stays"
+    );
+    assert_eq!(stand.exe_bytes(), std::fs::read(gateway()).unwrap());
+    assert_eq!(stand.phase(), Some(Phase::RollbackRefused));
+    assert!(stand
+        .audit_events()
+        .await
+        .iter()
+        .any(|e| e == "UPDATE_ROLLBACK_REFUSED"));
+    // And nothing starts until the operator decides.
+    assert!(start(&stand).await.is_err());
+}
+
+// ─── review S3: the real probe over a real ledger ───────────────────────────
+
+/// The service's own probe reads every in-flight state and the shift rule from a ledger with
+/// documents in it (a probe that always reported "quiet" passed every earlier test).
+#[tokio::test(flavor = "multi_thread")]
+async fn the_service_probe_sees_every_in_flight_state_and_every_unclosed_shift() {
+    use prro::update::controller::{QuietProbe, ServiceProbe};
+    let stand = Stand::new().await;
+    stand.issue(&[SHIFT_OPEN, SELL, SELL]).await;
+    let app = stand.boot().await;
+    let runner = prro::operator_actions::ActionRunner::command_line(app.clone());
+    let probe = ServiceProbe::new(&app, &runner);
+    let s = probe.snapshot().await.unwrap();
+    assert_eq!(s.documents_in_flight, 0);
+    assert_eq!(
+        s.unclosed_shifts,
+        vec![(FN.to_string(), "OPENED".to_string())]
+    );
+    assert_eq!((s.write_paths_running, s.operator_actions_running), (0, 0));
+    let set_last = |state: &'static str| {
+        let pool = app.db().clone();
+        async move {
+            sqlx::query(
+                "UPDATE fiscal_documents SET state = ? \
+                 WHERE lnd = (SELECT MAX(lnd) FROM fiscal_documents)",
+            )
+            .bind(state)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+    };
+    for (state, in_flight) in [
+        ("PREPARED", 1),
+        ("SIGNED", 1),
+        ("ENCRYPTED", 1),
+        ("SENDING", 1),
+        ("SENT", 0),
+        ("OFFLINE_LOCAL_ACK", 0),
+        ("ERROR_RETRYABLE", 0),
+        ("ACK", 0),
+    ] {
+        set_last(state).await;
+        assert_eq!(
+            probe.snapshot().await.unwrap().documents_in_flight,
+            in_flight,
+            "{state}"
+        );
+    }
+    for (shift_state, unclosed) in [
+        ("CLOSED", false),
+        ("ERROR", false),
+        ("CLOSING", true),
+        ("REQUIRES_MANUAL_RECONCILIATION", true),
+        ("OPENED", true),
+    ] {
+        sqlx::query("UPDATE shifts SET state = ?")
+            .bind(shift_state)
+            .execute(app.db())
+            .await
+            .unwrap();
+        assert_eq!(
+            !probe.snapshot().await.unwrap().unclosed_shifts.is_empty(),
+            unclosed,
+            "{shift_state}"
+        );
+    }
+    close(app).await;
+}
+
+// ─── review S1: the state file never falls behind the files ────────────────
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_state_file_that_cannot_be_written_stops_the_swap() {
+    let stand = Stand::new().await;
+    stand.issue(&[SHIFT_OPEN, SELL]).await;
+    // The state file cannot be written (its temporary name is taken by a folder).
+    std::fs::create_dir_all(state::with_suffix(&stand.layout.state_file(), ".tmp")).unwrap();
+    let staged = stand.stage(&gateway(), prro::update::RUNNING_VERSION, Urgency::Urgent);
+    let outcome = apply::install(
+        &stand.layout,
+        &staged,
+        &stand.options(Duration::from_secs(120), None),
+    )
+    .await;
+    assert!(
+        matches!(&outcome, InstallOutcome::NotInstalled(r) if r.contains("state file")),
+        "{outcome:?}"
+    );
+    assert_eq!(stand.exe_bytes(), OLD_PROGRAM);
+    assert!(!stand.layout.previous().exists());
+    assert!(!stand.layout.incoming().exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_interrupted_swap_is_decided_by_the_program_in_place_not_by_the_files() {
+    let stand = Stand::new().await;
+    stand.issue(&[SHIFT_OPEN, SELL]).await;
+    let staged = stand.stage(&gateway(), prro::update::RUNNING_VERSION, Urgency::Urgent);
+    let outcome = apply::install(
+        &stand.layout,
+        &staged,
+        &stand.options(Duration::from_secs(120), Some(Step::MovedCurrent)),
+    )
+    .await;
+    assert_eq!(outcome, InstallOutcome::Interrupted(Step::MovedCurrent));
+    // The rename of the new program failed and was cleaned up, but the state stayed
+    // `swapping` and `.previous` stayed: the files look "swapped".
+    std::fs::remove_file(stand.layout.incoming()).unwrap();
+    assert!(stand.layout.previous().exists());
+    assert_eq!(start(&stand).await, Ok(StartAction::Proceed));
+    assert_eq!(stand.exe_bytes(), OLD_PROGRAM);
+    assert_eq!(stand.phase(), Some(Phase::NotInstalled));
+    assert!(
+        !stand.layout.previous().exists(),
+        "no trace of a swap is left"
+    );
 }

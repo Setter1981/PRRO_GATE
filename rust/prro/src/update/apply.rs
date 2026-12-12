@@ -59,13 +59,17 @@ pub struct Layout {
 impl Layout {
     /// The running program's layout under `cfg`.
     pub fn for_running_program(cfg: &crate::config::AppConfig) -> std::io::Result<Self> {
-        let exe = std::env::current_exe()?;
-        Ok(Self {
+        Ok(Self::for_program(cfg, std::env::current_exe()?))
+    }
+
+    /// The layout of the program at `exe` under `cfg`.
+    pub fn for_program(cfg: &crate::config::AppConfig, exe: PathBuf) -> Self {
+        Self {
             exe,
             staging_dir: cfg.updates.staging_dir_for(&cfg.database.db_path),
             db_path: cfg.database.db_path.clone(),
             secure_db_path: cfg.database.secure_db_path.clone(),
-        })
+        }
     }
 
     pub fn state_file(&self) -> PathBuf {
@@ -75,9 +79,19 @@ impl Layout {
     pub fn previous(&self) -> PathBuf {
         with_suffix(&self.exe, ".previous")
     }
-    /// The new program on its way into place.
+    /// The new program on its way into place — and where its pre-flight runs from. It keeps
+    /// the program's extension (`prro.new.exe` beside `prro.exe`), so it is executed as what
+    /// it is on Windows too.
     pub fn incoming(&self) -> PathBuf {
-        with_suffix(&self.exe, ".new")
+        match (self.exe.file_stem(), self.exe.extension()) {
+            (Some(stem), Some(ext)) => {
+                let mut name = stem.to_os_string();
+                name.push(".new.");
+                name.push(ext);
+                self.exe.with_file_name(name)
+            }
+            _ => with_suffix(&self.exe, ".new"),
+        }
     }
     /// A new program that was rolled back.
     pub fn failed(&self) -> PathBuf {
@@ -139,6 +153,8 @@ fn base_state(layout: &Layout, staged: &Staged, from: Version) -> UpdateState {
         to_version: staged.release.version.to_string(),
         urgency: staged.release.urgency.as_str().to_string(),
         package: Some(staged.package.clone()),
+        package_sha256: Some(super::manifest::to_hex(&staged.release.package_sha256)),
+        issued_at: Some(staged.release.issued_at.clone()),
         backup_main: None,
         backup_secure: None,
         db_path: layout.db_path.clone(),
@@ -151,7 +167,7 @@ fn base_state(layout: &Layout, staged: &Staged, from: Version) -> UpdateState {
 }
 
 /// Take the process lock, waiting up to `wait` for its holder to let go.
-async fn lock_patiently(
+pub async fn lock_patiently(
     db_path: &Path,
     wait: Duration,
 ) -> anyhow::Result<crate::runtime::singleton::PidLock> {
@@ -395,7 +411,40 @@ async fn install_locked(
         return InstallOutcome::Interrupted(Step::BackedUp);
     }
 
-    // (c) Pre-flight of the NEW program against copies of the backups.
+    // (c) The new program is placed beside the current one (`.new`), ITS hash is checked,
+    // and IT is pre-flighted — the very file that is renamed into place, from the place it
+    // will run in (review S5: never a file that was verified and then copied again).
+    let incoming = layout.incoming();
+    let _ = std::fs::remove_file(&incoming);
+    let placed = std::fs::copy(&staged.package, &incoming).and_then(|_| {
+        std::fs::File::open(&incoming)?.sync_all()?;
+        make_executable(&incoming);
+        Ok(())
+    });
+    if let Err(e) = placed {
+        let _ = std::fs::remove_file(&incoming);
+        return not_installed(
+            layout,
+            main,
+            st,
+            events::ABORTED,
+            Severity::Error,
+            format!("placing the new program beside the current one: {e}"),
+        )
+        .await;
+    }
+    if let Err(refusal) = verify_package(&incoming, release) {
+        let _ = std::fs::remove_file(&incoming);
+        return not_installed(
+            layout,
+            main,
+            st,
+            events::ABORTED,
+            Severity::Error,
+            format!("the new program placed beside the current one is not the package: {refusal}"),
+        )
+        .await;
+    }
     let copy_main = layout.staging_dir.join("preflight-main.db");
     let copy_secure = layout.staging_dir.join("preflight-secure.db");
     remove_db_copy(&copy_main);
@@ -405,8 +454,7 @@ async fn install_locked(
     let verdict = match copied {
         Err(e) => Err(format!("copying the backups for the pre-flight: {e}")),
         Ok(_) => {
-            make_executable(&staged.package);
-            let (program, config) = (staged.package.clone(), opts.config_path.clone());
+            let (program, config) = (incoming.clone(), opts.config_path.clone());
             let (db, sdb) = (copy_main.clone(), copy_secure.clone());
             let (timeout, version) = (opts.preflight_timeout, release.version);
             tokio::task::spawn_blocking(move || {
@@ -422,6 +470,7 @@ async fn install_locked(
         Err(reason) => {
             // Discard the package: the next check downloads it again only if it changed.
             let _ = std::fs::remove_file(&staged.package);
+            let _ = std::fs::remove_file(&incoming);
             return not_installed(
                 layout,
                 main,
@@ -448,15 +497,10 @@ async fn install_locked(
         return InstallOutcome::Interrupted(Step::PreflightPassed);
     }
 
-    // (d) The swap.
-    let incoming = layout.incoming();
-    let _ = std::fs::remove_file(&incoming);
-    let placed = std::fs::copy(&staged.package, &incoming).and_then(|_| {
-        std::fs::File::open(&incoming)?.sync_all()?;
-        make_executable(&incoming);
-        Ok(())
-    });
-    if let Err(e) = placed {
+    // (d) The swap. From here on a state write that fails stops the install BEFORE the next
+    // file operation (review S1): the files never get ahead of the state file.
+    st.phase = Phase::Swapping;
+    if let Err(e) = state::store(&layout.state_file(), &st) {
         let _ = std::fs::remove_file(&incoming);
         return not_installed(
             layout,
@@ -464,13 +508,12 @@ async fn install_locked(
             st,
             events::ABORTED,
             Severity::Error,
-            format!("placing the new program beside the current one: {e}"),
+            format!("the state file could not be written before the swap: {e}"),
         )
         .await;
     }
-    st.phase = Phase::Swapping;
-    store_or_log(layout, &st);
     if let Err(e) = keep_current_as_previous(layout) {
+        undo_keep_previous(layout);
         let _ = std::fs::remove_file(&incoming);
         return not_installed(
             layout,
@@ -551,13 +594,18 @@ fn keep_current_as_previous(layout: &Layout) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Undo [`keep_current_as_previous`]: Windows renames the program back if its name is free;
+/// Unix removes the hard link (review S1 — a `.previous` left behind must never later be
+/// taken for the trace of a swap).
 fn undo_keep_previous(layout: &Layout) {
     #[cfg(not(unix))]
     if !layout.exe.exists() {
         let _ = std::fs::rename(layout.previous(), &layout.exe);
     }
     #[cfg(unix)]
-    let _ = layout;
+    {
+        let _ = std::fs::remove_file(layout.previous());
+    }
 }
 
 /// Run `program update-preflight …` and judge it (module docs of [`super::preflight`]).
@@ -580,6 +628,13 @@ pub fn run_preflight_child(
         .arg(db)
         .arg("--secure-db")
         .arg(secure_db)
+        // Only what it needs from this process's environment (review N2).
+        .env_clear()
+        .envs(
+            ["SystemRoot", "SYSTEMROOT", "TEMP", "TMP", "TMPDIR", "PATH"]
+                .iter()
+                .filter_map(|k| std::env::var_os(k).map(|v| (*k, v))),
+        )
         .env("RUST_LOG", "error")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -627,6 +682,13 @@ pub fn run_preflight_child(
         ));
     }
     let verdict = verdict.ok_or("the new program printed no pre-flight verdict")?;
+    if verdict.contract != super::preflight::CONTRACT_VERSION {
+        return Err(format!(
+            "the verdict is of pre-flight contract {}, this program reads {}",
+            verdict.contract,
+            super::preflight::CONTRACT_VERSION
+        ));
+    }
     if !verdict.ok {
         return Err(format!(
             "the verdict is not ok (stage {}): {}",
@@ -668,13 +730,25 @@ fn unreadable(path: &Path, e: impl std::fmt::Display) -> String {
 
 /// The start-up side (module docs). `Err` — do not start (a state file that cannot be read,
 /// or a rollback that could not put the databases back).
-pub async fn on_start(layout: &Layout) -> Result<StartAction, String> {
+///
+/// `held` is the proof that the caller holds the main process lock (review B2): the state is
+/// read and changed only by the one process that owns the databases, never by a second
+/// instance that happens to start beside it.
+pub async fn on_start(
+    layout: &Layout,
+    held: &crate::runtime::singleton::PidLock,
+) -> Result<StartAction, String> {
     let path = layout.state_file();
     let Some(mut st) = state::load(&path).map_err(|e| unreadable(&path, e))? else {
         return Ok(StartAction::Proceed);
     };
     match st.phase {
         Phase::Confirmed | Phase::RolledBack | Phase::NotInstalled => Ok(StartAction::Proceed),
+        Phase::RollbackRefused => Err(format!(
+            "an update rollback was REFUSED ({}); the program does not start until the \
+             operator decides — see docs/operations/self-update.md, \"rollback refused\"",
+            st.last_result.clone().unwrap_or_default()
+        )),
         Phase::Quiescing | Phase::BackedUp | Phase::PreflightPassed => {
             let _ = std::fs::remove_file(layout.incoming());
             st.last_result = Some(format!(
@@ -687,9 +761,28 @@ pub async fn on_start(layout: &Layout) -> Result<StartAction, String> {
             Ok(StartAction::Proceed)
         }
         Phase::Swapping => {
-            if layout.incoming().exists() {
+            // Which program is in place is read from the program itself — its SHA-256
+            // against the package's (review S1) — not from which files exist.
+            let current = super::manifest::sha256_file(&layout.exe)
+                .map(|h| super::manifest::to_hex(&h))
+                .map_err(|e| format!("{}: {e}", layout.exe.display()))?;
+            let swapped = st.package_sha256.as_deref() == Some(current.as_str());
+            let _ = std::fs::remove_file(layout.incoming());
+            if swapped {
+                st.phase = Phase::AwaitingConfirmation;
+                st.attempts = 0;
+                st.last_result = Some(format!(
+                    "the swap was interrupted after {} was in place; it confirms at this start",
+                    st.to_version
+                ));
+                awaiting(layout, st, held).await
+            } else {
                 // The new program never reached its place: the current one is the old one.
-                let _ = std::fs::remove_file(layout.incoming());
+                // A `.previous` made for this swap (a hard link on Unix) is not a trace of it.
+                #[cfg(unix)]
+                {
+                    let _ = std::fs::remove_file(layout.previous());
+                }
                 st.phase = Phase::NotInstalled;
                 st.last_result = Some(format!(
                     "the swap was interrupted before {} was in place; {} serves on",
@@ -697,43 +790,32 @@ pub async fn on_start(layout: &Layout) -> Result<StartAction, String> {
                 ));
                 state::store(&path, &st).map_err(|e| unreadable(&path, e))?;
                 Ok(StartAction::Proceed)
-            } else if layout.previous().exists() {
-                st.phase = Phase::AwaitingConfirmation;
-                st.attempts = 0;
-                st.last_result = Some(format!(
-                    "the swap was interrupted after {} was in place; it confirms at this start",
-                    st.to_version
-                ));
-                awaiting(layout, st).await
-            } else {
-                st.phase = Phase::NotInstalled;
-                st.last_result = Some(
-                    "swap state without the new or the previous program; nothing to do".into(),
-                );
-                state::store(&path, &st).map_err(|e| unreadable(&path, e))?;
-                Ok(StartAction::Proceed)
             }
         }
-        Phase::AwaitingConfirmation => awaiting(layout, st).await,
+        Phase::AwaitingConfirmation => awaiting(layout, st, held).await,
         Phase::RollingBack => {
             let reason = st
                 .last_result
                 .clone()
                 .unwrap_or_else(|| "an interrupted rollback".into());
-            rollback(layout, st, &reason).await?;
+            rollback(layout, st, &reason, held).await?;
             Ok(StartAction::RolledBack)
         }
     }
 }
 
-async fn awaiting(layout: &Layout, mut st: UpdateState) -> Result<StartAction, String> {
+async fn awaiting(
+    layout: &Layout,
+    mut st: UpdateState,
+    held: &crate::runtime::singleton::PidLock,
+) -> Result<StartAction, String> {
     st.attempts += 1;
     if st.attempts > MAX_START_ATTEMPTS {
         let reason = format!(
             "{} did not come up in {MAX_START_ATTEMPTS} starts",
             st.to_version
         );
-        rollback(layout, st, &reason).await?;
+        rollback(layout, st, &reason, held).await?;
         return Ok(StartAction::RolledBack);
     }
     let path = layout.state_file();
@@ -791,7 +873,20 @@ pub async fn confirm(layout: &Layout, pool: &SqlitePool) -> Result<bool, String>
 /// Put the previous program and the pre-update databases back (module docs). Refuses once
 /// the update is `confirmed`. Idempotent: an interrupted rollback is finished by the next
 /// start.
-pub async fn rollback(layout: &Layout, mut st: UpdateState, reason: &str) -> Result<(), String> {
+///
+/// The caller holds the main process lock (`_held`) — taken BEFORE `rolling_back` is
+/// written (review B2). And a LAST LINE OF DEFENCE: if the live ledger holds any document the
+/// pre-update backup does not (more documents of a register, or a later number), the rollback
+/// is REFUSED — state `rollback_refused`, a CRITICAL audit row, and the program does not start
+/// until the operator decides. Restoring the backup over issued documents would break the
+/// chain with the tax service. (A live ledger that cannot be read at all — a start that failed
+/// on a damaged database — is rolled back: it is set aside, never deleted.)
+pub async fn rollback(
+    layout: &Layout,
+    mut st: UpdateState,
+    reason: &str,
+    _held: &crate::runtime::singleton::PidLock,
+) -> Result<(), String> {
     if st.phase == Phase::Confirmed {
         return Err(format!(
             "{} is confirmed: it may have served requests, so the old database is not \
@@ -810,10 +905,44 @@ pub async fn rollback(layout: &Layout, mut st: UpdateState, reason: &str) -> Res
         else {
             return Err("the rollback has no pre-update backup to restore".into());
         };
-        let lock = lock_patiently(&st.db_path, LOCK_WAIT)
-            .await
-            .map_err(|e| format!("rollback: the process lock: {e:#}"))?;
-        let stamp = chrono::Utc::now().format("%Y%m%d-%H%M%S").to_string();
+        match documents_not_in_backup(&st.db_path, &main_backup).await {
+            Ok(Some(newer)) => {
+                let refusal = format!(
+                    "the live ledger holds documents the pre-update backup does not ({newer}); \
+                     restoring it would lose them — the rollback is refused"
+                );
+                st.phase = Phase::RollbackRefused;
+                st.last_result = Some(format!("{reason}; {refusal}"));
+                state::store(&path, &st).map_err(|e| unreadable(&path, e))?;
+                if let Ok(pool) = crate::db::open_pool_no_migrate(&st.db_path).await {
+                    audit(
+                        &pool,
+                        events::ROLLBACK_REFUSED,
+                        Severity::Critical,
+                        &serde_json::json!({
+                            "from_version": st.from_version, "to_version": st.to_version,
+                            "reason": reason, "newer_documents": newer,
+                        }),
+                    )
+                    .await;
+                    pool.close().await;
+                }
+                tracing::error!(target: "prro::update", %refusal, "ROLLBACK REFUSED");
+                return Err(refusal);
+            }
+            Ok(None) => {}
+            Err(e) => tracing::error!(
+                target: "prro::update",
+                error = %e,
+                "the live ledger cannot be read; it is set aside by the rollback, not deleted"
+            ),
+        }
+        // Unique within the second (review N4): two rollbacks in one second never collide.
+        let stamp = format!(
+            "{}-{}",
+            chrono::Utc::now().format("%Y%m%d-%H%M%S"),
+            &uuid::Uuid::now_v7().simple().to_string()[24..]
+        );
         use crate::db::restore::{restore_one, DatabaseKind};
         restore_one(&main_backup, &st.db_path, DatabaseKind::Main, &stamp)
             .await
@@ -826,7 +955,6 @@ pub async fn rollback(layout: &Layout, mut st: UpdateState, reason: &str) -> Res
         )
         .await
         .map_err(|e| format!("rollback: restoring the secure database: {e}"))?;
-        drop(lock);
         st.db_restored = true;
         state::store(&path, &st).map_err(|e| unreadable(&path, e))?;
     }
@@ -850,6 +978,58 @@ pub async fn rollback(layout: &Layout, mut st: UpdateState, reason: &str) -> Res
         pool.close().await;
     }
     Ok(())
+}
+
+/// Per register: how many documents and the highest number.
+async fn ledger_extent(
+    pool: &SqlitePool,
+) -> sqlx::Result<std::collections::BTreeMap<String, (i64, i64)>> {
+    let rows: Vec<(String, i64, i64)> = sqlx::query_as(
+        "SELECT fiscal_number, COUNT(*), COALESCE(MAX(lnd), 0) FROM fiscal_documents \
+         GROUP BY fiscal_number",
+    )
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.into_iter().map(|(f, n, m)| (f, (n, m))).collect())
+}
+
+/// Does the live ledger hold documents the backup does not? `Ok(Some(description))` — yes.
+pub async fn documents_not_in_backup(live: &Path, backup: &Path) -> Result<Option<String>, String> {
+    let open_ro = |p: &Path| {
+        let url = format!("sqlite:{}?mode=ro", p.display());
+        async move {
+            let options =
+                <sqlx::sqlite::SqliteConnectOptions as std::str::FromStr>::from_str(&url)?;
+            sqlx::sqlite::SqlitePoolOptions::new()
+                .max_connections(1)
+                .connect_with(options)
+                .await
+        }
+    };
+    // The live database may be in WAL mode without its companions: opened as the gateway
+    // opens it (no migration), and only read.
+    let live_pool = crate::db::open_pool_no_migrate(live)
+        .await
+        .map_err(|e| format!("live ledger: {e:#}"))?;
+    let live_extent = ledger_extent(&live_pool).await;
+    live_pool.close().await;
+    let live_extent = live_extent.map_err(|e| format!("live ledger: {e}"))?;
+    let backup_pool = open_ro(backup).await.map_err(|e| format!("backup: {e}"))?;
+    let backup_extent = ledger_extent(&backup_pool).await;
+    backup_pool.close().await;
+    let backup_extent = backup_extent.map_err(|e| format!("backup: {e}"))?;
+    let newer: Vec<String> = live_extent
+        .iter()
+        .filter(|(f, (n, m))| match backup_extent.get(*f) {
+            Some((bn, bm)) => n > bn || m > bm,
+            None => *n > 0,
+        })
+        .map(|(f, (n, m))| {
+            let (bn, bm) = backup_extent.get(f).copied().unwrap_or((0, 0));
+            format!("{f}: {n} documents up to number {m}, the backup {bn} up to {bm}")
+        })
+        .collect();
+    Ok((!newer.is_empty()).then(|| newer.join("; ")))
 }
 
 fn put_previous_back(layout: &Layout) -> std::io::Result<()> {

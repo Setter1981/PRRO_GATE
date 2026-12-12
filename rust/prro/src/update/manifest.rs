@@ -317,6 +317,11 @@ pub fn verify_manifest(
             });
         }
     }
+    if chrono::DateTime::parse_from_rfc3339(&m.issued_at).is_err() {
+        return Err(Refusal::Malformed(
+            "issued_at is not an RFC 3339 time".into(),
+        ));
+    }
     let package_sha256 = from_hex::<32>(&m.package_sha256)
         .ok_or_else(|| Refusal::Malformed("package_sha256 is not 64 hex digits".into()))?;
     if m.package_size == 0 {

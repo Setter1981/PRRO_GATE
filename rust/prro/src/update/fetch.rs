@@ -39,10 +39,33 @@ pub enum FetchError {
     },
 }
 
-fn agent() -> ureq::Agent {
+/// The whole of a manifest or signature request may take this long.
+pub const MANIFEST_DEADLINE: Duration = Duration::from_secs(30);
+
+/// The whole download of a package may take this long: a minute, plus the package at no less
+/// than 32 KiB/s, at most two hours. A source that drips (or stalls) is cut off here — it
+/// cannot hold a check, nor the graceful stop that waits for it, for longer.
+pub fn download_deadline(package_size: u64) -> Duration {
+    let secs = 60 + package_size / (32 * 1024);
+    Duration::from_secs(secs.min(2 * 60 * 60))
+}
+
+/// Plain `http://` is accepted only in a test build; a shipped build asks `https://` only.
+pub const PLAIN_HTTP_ALLOWED: bool = cfg!(any(test, feature = "test-support"));
+
+/// Is `url` an address the update source may be asked at?
+pub fn scheme_allowed(url: &str, plain_http_allowed: bool) -> bool {
+    url.starts_with("https://") || (plain_http_allowed && url.starts_with("http://"))
+}
+
+/// An agent with an OVERALL deadline (connection, headers and body together) that follows
+/// no redirect: the source is exactly the configured address.
+fn agent(overall: Duration) -> ureq::Agent {
     ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(10))
         .timeout_read(Duration::from_secs(60))
+        .timeout(overall)
+        .redirects(0)
         .build()
 }
 
@@ -51,7 +74,19 @@ fn get_capped(url: &str, cap: u64) -> Result<Vec<u8>, FetchError> {
         url: url.to_string(),
         reason,
     };
-    let resp = agent().get(url).call().map_err(|e| http(e.to_string()))?;
+    if !scheme_allowed(url, PLAIN_HTTP_ALLOWED) {
+        return Err(http("only https:// addresses are asked".into()));
+    }
+    let resp = agent(MANIFEST_DEADLINE)
+        .get(url)
+        .call()
+        .map_err(|e| http(e.to_string()))?;
+    if resp.status() != 200 {
+        return Err(http(format!(
+            "HTTP {} (redirects are not followed)",
+            resp.status()
+        )));
+    }
     let mut body = Vec::new();
     resp.into_reader()
         .take(cap + 1)
@@ -115,7 +150,14 @@ pub fn download(
     staging: &Path,
     release: &Release,
     space: &dyn Fn(&Path) -> std::io::Result<u64>,
+    deadline: Duration,
 ) -> Result<PathBuf, FetchError> {
+    if !scheme_allowed(url, PLAIN_HTTP_ALLOWED) {
+        return Err(FetchError::Http {
+            url: url.to_string(),
+            reason: "only https:// addresses are asked".into(),
+        });
+    }
     std::fs::create_dir_all(staging).map_err(|e| io_err(staging, e))?;
     let final_path = staged_package_path(staging, release);
     if final_path.exists() {
@@ -144,11 +186,17 @@ pub fn download(
             url: url.to_string(),
             reason,
         };
-        let mut req = agent().get(url);
+        let mut req = agent(deadline).get(url);
         if have > 0 {
             req = req.set("Range", &format!("bytes={have}-"));
         }
         let resp = req.call().map_err(|e| http(e.to_string()))?;
+        if resp.status() != 200 && resp.status() != 206 {
+            return Err(http(format!(
+                "HTTP {} (redirects are not followed)",
+                resp.status()
+            )));
+        }
         let resumed = resp.status() == 206 && have > 0;
         let mut file = std::fs::OpenOptions::new()
             .create(true)
@@ -214,8 +262,90 @@ mod tests {
         }
     }
 
+    const T: Duration = Duration::from_secs(30);
+
     fn plenty(_: &Path) -> std::io::Result<u64> {
         Ok(u64::MAX / 2)
+    }
+
+    /// A source that answers the headers, then drips one byte every 300 ms, forever.
+    fn dripping_source() -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut s) = stream else { return };
+                std::thread::spawn(move || {
+                    use std::io::Write;
+                    let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100000000\r\n\r\n");
+                    loop {
+                        if s.write_all(b"x").is_err() {
+                            return;
+                        }
+                        std::thread::sleep(Duration::from_millis(300));
+                    }
+                });
+            }
+        });
+        format!("http://{addr}/pkg")
+    }
+
+    #[test]
+    fn a_dripping_source_is_cut_off_at_the_overall_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut release = release_for(b"whatever");
+        release.package_size = 100_000_000;
+        let started = std::time::Instant::now();
+        let got = download(
+            &dripping_source(),
+            dir.path(),
+            &release,
+            &plenty,
+            Duration::from_secs(2),
+        );
+        assert!(matches!(got, Err(FetchError::Http { .. })), "{got:?}");
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "cut off at the deadline, not by the per-read timeout: {:?}",
+            started.elapsed()
+        );
+        // The deadline scales with the package, within bounds.
+        assert_eq!(download_deadline(0), Duration::from_secs(60));
+        assert!(download_deadline(150 * 1024 * 1024) > Duration::from_secs(60 * 60));
+        assert_eq!(
+            download_deadline(u64::MAX / 2),
+            Duration::from_secs(2 * 60 * 60)
+        );
+    }
+
+    #[test]
+    fn a_shipped_build_asks_https_only_and_follows_no_redirect() {
+        assert!(scheme_allowed("https://u.example/m.json", false));
+        assert!(!scheme_allowed("http://u.example/m.json", false));
+        assert!(!scheme_allowed("ftp://u.example/m.json", true));
+        assert!(scheme_allowed("http://127.0.0.1/m.json", true));
+        // This test build may use plain http (local stub servers); a shipped one may not.
+        assert!(PLAIN_HTTP_ALLOWED);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_redirect_is_not_followed() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rel/manifest.json"))
+            .respond_with(
+                ResponseTemplate::new(302).insert_header("Location", "http://evil.example/m.json"),
+            )
+            .mount(&server)
+            .await;
+        let url = format!("{}/rel/manifest.json", server.uri());
+        let got = tokio::task::spawn_blocking(move || fetch_manifest(&url))
+            .await
+            .unwrap();
+        assert!(
+            matches!(&got, Err(FetchError::Http { reason, .. }) if reason.contains("302")),
+            "{got:?}"
+        );
     }
 
     fn package_bytes() -> Vec<u8> {
@@ -255,7 +385,7 @@ mod tests {
         let url = format!("{}/pkg", server.uri());
         let staging = dir.path().to_path_buf();
         let r = release.clone();
-        let got = tokio::task::spawn_blocking(move || download(&url, &staging, &r, &plenty))
+        let got = tokio::task::spawn_blocking(move || download(&url, &staging, &r, &plenty, T))
             .await
             .unwrap()
             .unwrap();
@@ -284,12 +414,12 @@ mod tests {
         let release = release_for(&bytes);
         let url = format!("{}/pkg", server.uri());
         let (u, s, r) = (url.clone(), dir.path().to_path_buf(), release.clone());
-        let first = tokio::task::spawn_blocking(move || download(&u, &s, &r, &plenty))
+        let first = tokio::task::spawn_blocking(move || download(&u, &s, &r, &plenty, T))
             .await
             .unwrap();
         assert!(matches!(first, Err(FetchError::Http { .. })), "{first:?}");
         let (u, s, r) = (url, dir.path().to_path_buf(), release.clone());
-        let second = tokio::task::spawn_blocking(move || download(&u, &s, &r, &plenty))
+        let second = tokio::task::spawn_blocking(move || download(&u, &s, &r, &plenty, T))
             .await
             .unwrap()
             .unwrap();
@@ -314,7 +444,7 @@ mod tests {
             dir.path().to_path_buf(),
             release.clone(),
         );
-        let got = tokio::task::spawn_blocking(move || download(&u, &s, &r, &plenty))
+        let got = tokio::task::spawn_blocking(move || download(&u, &s, &r, &plenty, T))
             .await
             .unwrap();
         assert!(
@@ -334,7 +464,7 @@ mod tests {
         let release = release_for(&bytes);
         let full = |_: &Path| -> std::io::Result<u64> { Ok(10) };
         // The address is never asked: the check comes first.
-        let got = download("http://127.0.0.1:9/never", dir.path(), &release, &full);
+        let got = download("http://127.0.0.1:9/never", dir.path(), &release, &full, T);
         assert!(matches!(got, Err(FetchError::NoSpace { .. })), "{got:?}");
     }
 

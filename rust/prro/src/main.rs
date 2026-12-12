@@ -808,178 +808,24 @@ async fn ledger_action(
     }
 }
 
-/// What the caller of [`serve_gateway`] does when it returns.
-enum AfterServe {
-    /// Stopped as asked.
-    Stopped,
-    /// Another program is now in place (an update was swapped in, or rolled back at start):
-    /// hand over to it (`prro::update::restart`).
-    HandOver {
-        mode: prro::update::restart::RestartMode,
-        program: PathBuf,
-    },
-}
+use prro::update::serve::AfterServe;
 
-/// A serving failure: the exit code and what to tell the operator.
-type ServeFailure = (i32, String);
-
-/// Resolves once the watch says "stop".
-async fn stop_seen(rx: &mut tokio::sync::watch::Receiver<bool>) {
-    while !*rx.borrow_and_update() {
-        if rx.changed().await.is_err() {
-            return;
-        }
-    }
-}
-
-/// Roll a new program back after a start that did not confirm.
-async fn roll_back_failed_start(
-    layout: &prro::update::apply::Layout,
-    why: &str,
-) -> Result<(), ServeFailure> {
-    let state = prro::update::state::load(&layout.state_file())
-        .map_err(|e| (70, format!("update state file: {e}")))?
-        .ok_or_else(|| {
-            (
-                70,
-                "update state file vanished during the start".to_string(),
-            )
-        })?;
-    prro::update::apply::rollback(layout, state, why)
-        .await
-        .map_err(|e| (70, format!("ROLLBACK FAILED: {e}")))
-}
-
-/// Serve until `stop` resolves — what `prro serve` does in a console and what the Windows
-/// service does under the service manager — with the self-update around it:
-///
-/// * before anything binds or migrates, the update's start-up side (`update::apply::
-///   on_start`): repair an interrupted swap, count a new program's attempt, or roll back;
-/// * a new program confirms inside the supervisor, before the boot reconciliation and the
-///   first request; a start that ends before that rolls it back;
-/// * an install asked for by the update loop or the operator stops the service through its
-///   ordinary graceful stop (invariant #9), then installs (`update::apply::install`); if
-///   nothing was swapped the service starts again on this program.
+/// The serving process with the self-update around it (`prro::update::serve`), for the
+/// program that runs: its own path and the release keys compiled into it.
 async fn serve_gateway<S>(
     config_path: &std::path::Path,
     stop: S,
-) -> Result<AfterServe, ServeFailure>
+) -> Result<AfterServe, prro::update::serve::ServeFailure>
 where
     S: std::future::Future<Output = ()> + Send + 'static,
 {
-    use prro::update::apply::{self, InstallOptions, InstallOutcome, Layout, StartAction};
-    use prro::update::controller::UpdateController;
-    use prro::update::Trust;
-
-    let cfg = (|| -> Result<AppConfig, prro::BootError> {
-        let text = std::fs::read_to_string(config_path)?;
-        AppConfig::from_toml(&text).map_err(|e| prro::BootError::ConfigParse(e.to_string()))
-    })()
-    .map_err(|e| (e.exit_code(), e.to_string()))?;
-    let layout = Layout::for_running_program(&cfg)
-        .map_err(|e| (70, format!("the program's own path: {e}")))?;
-    let hand_over = AfterServe::HandOver {
-        mode: cfg.updates.restart,
-        program: layout.exe.clone(),
-    };
-    // Self-update (f)(g): BEFORE anything binds or any migration runs.
-    let start = apply::on_start(&layout).await.map_err(|e| (70, e))?;
-    if start == StartAction::RolledBack {
-        return Ok(hand_over);
-    }
-    let mut confirm_pending = start == StartAction::ConfirmAfterBoot;
-
-    // The stop, seen by every serving round (an install that changed nothing serves again).
-    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
-    tokio::spawn(async move {
-        stop.await;
-        let _ = stop_tx.send(true);
-    });
-
-    loop {
-        let app = match App::boot(cfg.clone()).await {
-            Ok(app) => app,
-            Err(e) if confirm_pending => {
-                roll_back_failed_start(&layout, &format!("the new program did not start: {e}"))
-                    .await?;
-                return Ok(hand_over);
-            }
-            Err(e) => return Err((e.exit_code(), format!("boot failed: {e}"))),
-        };
-        let controller = UpdateController::new(
-            cfg.updates.clone(),
-            layout.clone(),
-            Trust::production(),
-            config_path.to_path_buf(),
-        );
-        controller.set_confirm_pending(confirm_pending);
-        app.attach_updates(controller.clone());
-        let result = if app.config().supervisor.enabled {
-            // RS-1 M3 — runtime supervisor (composition root + boot
-            // recovery + drain/probe loops).  Gated by config; default
-            // off → the M1-idle branch below, byte-identical to before.
-            tracing::info!(
-                version = env!("CARGO_PKG_VERSION"),
-                "prro starting (M3 — supervisor enabled)"
-            );
-            let mut rx = stop_rx.clone();
-            let asked = controller.clone();
-            let shutdown = async move {
-                tokio::select! {
-                    () = stop_seen(&mut rx) => {}
-                    () = asked.install_requested() => {}
-                }
-            };
-            prro::runtime::supervisor::run(app, shutdown).await
-        } else {
-            tracing::info!(
-                version = env!("CARGO_PKG_VERSION"),
-                "prro listening (M1 — idle; supervisor disabled)"
-            );
-            // Nothing is served: a pending update is confirmed at once.
-            let confirmed = controller.confirm_if_pending(app.db()).await;
-            if confirmed.is_ok() {
-                stop_seen(&mut stop_rx.clone()).await;
-            }
-            drop(app);
-            confirmed
-        };
-        // A new program that stopped before it confirmed is rolled back.
-        if confirm_pending && apply::awaiting_confirmation(&layout) {
-            let why = match &result {
-                Err(e) => format!("the new program stopped before it confirmed: {e:#}"),
-                Ok(()) => "the new program stopped before it confirmed".to_string(),
-            };
-            roll_back_failed_start(&layout, &why).await?;
-            return Ok(hand_over);
-        }
-        confirm_pending = false;
-        result.map_err(|e| (1, format!("{e:#}")))?;
-        if *stop_rx.borrow() {
-            return Ok(AfterServe::Stopped);
-        }
-        let Some(staged) = controller.take_install_request() else {
-            return Ok(AfterServe::Stopped);
-        };
-        let options = InstallOptions {
-            config_path: config_path.to_path_buf(),
-            preflight_timeout: std::time::Duration::from_secs(cfg.updates.preflight_timeout_secs),
-            from_version: Trust::production().running(),
-            interrupt_after: None,
-        };
-        match apply::install(&layout, &staged, &options).await {
-            InstallOutcome::Swapped => return Ok(hand_over),
-            InstallOutcome::NotInstalled(reason) => {
-                tracing::warn!(%reason, "the update was not installed; serving again on this program");
-            }
-            InstallOutcome::Interrupted(step) => {
-                return Err((70, format!("install interrupted after {step:?}")));
-            }
-        }
-        if *stop_rx.borrow() {
-            return Ok(AfterServe::Stopped);
-        }
-    }
+    let exe = std::env::current_exe().map_err(|e| (70, format!("the program's own path: {e}")))?;
+    prro::update::serve::serve_gateway(
+        config_path,
+        stop,
+        prro::update::serve::ServeOptions::production(exe),
+    )
+    .await
 }
 
 /// `prro service install | uninstall` — registering the service with Windows.

@@ -8,13 +8,26 @@
 //!
 //! An unreadable state file stops the start (fail closed): without it the program cannot
 //! know whether it is a new version still to be confirmed or rolled back.
+//!
+//! **FROZEN CROSS-VERSION CONTRACT (from U1 on; `tests` pin it with a golden file).** The file
+//! is written by one version and read by another: after a crash in the middle of a rollback
+//! the OLD program finishes from a file the NEW one wrote. So:
+//! * every field and every phase name below keeps its name and meaning in every later
+//!   version; a later version may only ADD fields (an older reader ignores them — a file with
+//!   a NEWER `schema_version` is read as far as this version knows it) and may add phases
+//!   only for steps BEFORE `swapping` (which no older program ever has to finish);
+//! * a phase this program does not know, a `schema_version` of 0, or a file that is not
+//!   JSON stops the start — fail closed, the operator decides; the phases a previous program
+//!   needs to finish a rollback (`rolling_back`, `rolled_back`, `awaiting_confirmation`,
+//!   `rollback_refused`) are all known to every version from U1 on.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-/// The state file's own schema.
+/// The state file's own schema (the version this program writes; it reads any later one as
+/// far as it knows it — module docs).
 pub const STATE_SCHEMA_VERSION: u32 = 1;
 
 /// Where an install is.
@@ -28,9 +41,8 @@ pub enum Phase {
     BackedUp,
     /// (c) The new program passed its pre-flight against a copy of the backup.
     PreflightPassed,
-    /// (d) The renames are under way; which of them was done is read from the files
-    /// (`<program>.new` still there — not swapped; gone and `<program>.previous` there —
-    /// swapped).
+    /// (d) The renames are under way; whether the new program is in place is read from the
+    /// program itself: its SHA-256 against `package_sha256`.
     Swapping,
     /// (d) The new program is in place; at its start it counts the attempt, migrates, checks
     /// and confirms — or the old program and database are put back.
@@ -44,6 +56,9 @@ pub enum Phase {
     RolledBack,
     /// Nothing was swapped; the old program serves on (`last_result` says why). Terminal.
     NotInstalled,
+    /// A rollback found documents in the live ledger the pre-update backup does not hold
+    /// and REFUSED to restore it. No program starts until the operator decides.
+    RollbackRefused,
 }
 
 impl Phase {
@@ -58,6 +73,7 @@ impl Phase {
             Phase::RollingBack => "rolling_back",
             Phase::RolledBack => "rolled_back",
             Phase::NotInstalled => "not_installed",
+            Phase::RollbackRefused => "rollback_refused",
         }
     }
 
@@ -80,6 +96,13 @@ pub struct UpdateState {
     pub urgency: String,
     /// The verified package in the staging directory.
     pub package: Option<PathBuf>,
+    /// The package's SHA-256 (hex): an interrupted swap is decided by comparing the program
+    /// in place with it. (Absent in no file written by U1; optional for robustness.)
+    #[serde(default)]
+    pub package_sha256: Option<String>,
+    /// The release's `issued_at`: a later manifest issued before it is refused (replay).
+    #[serde(default)]
+    pub issued_at: Option<String>,
     /// The pre-update backups (what a rollback restores).
     pub backup_main: Option<PathBuf>,
     pub backup_secure: Option<PathBuf>,
@@ -121,14 +144,12 @@ pub fn load(path: &Path) -> std::io::Result<Option<UpdateState>> {
             format!("{}: {e}", path.display()),
         )
     })?;
-    if state.schema_version != STATE_SCHEMA_VERSION {
+    // A NEWER schema is read as far as this version knows it (later versions only add
+    // fields — module docs); 0 is no schema at all.
+    if state.schema_version == 0 {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
-            format!(
-                "{}: state schema {} is not {STATE_SCHEMA_VERSION}",
-                path.display(),
-                state.schema_version
-            ),
+            format!("{}: state schema 0", path.display()),
         ));
     }
     Ok(Some(state))
@@ -180,6 +201,8 @@ mod tests {
             to_version: "0.2.0".into(),
             urgency: "urgent".into(),
             package: Some("/s/p".into()),
+            package_sha256: Some("ab".repeat(32)),
+            issued_at: Some("2026-12-11T18:00:00Z".into()),
             backup_main: Some("/s/m.db".into()),
             backup_secure: Some("/s/s.db".into()),
             db_path: "/d/m.db".into(),
@@ -217,9 +240,85 @@ mod tests {
         std::fs::write(&path, b"{ half a fi").unwrap();
         assert!(load(&path).is_err());
         let mut s = serde_json::to_value(sample()).unwrap();
-        s["schema_version"] = serde_json::json!(99);
+        s["schema_version"] = serde_json::json!(0);
         std::fs::write(&path, s.to_string()).unwrap();
         assert!(load(&path).is_err());
+        // A phase this version does not know: fail closed.
+        let mut s = serde_json::to_value(sample()).unwrap();
+        s["phase"] = serde_json::json!("a_phase_from_the_future");
+        std::fs::write(&path, s.to_string()).unwrap();
+        assert!(load(&path).is_err());
+    }
+
+    /// The file a NEWER version writes (a higher schema, fields this one does not know) is
+    /// read as far as this version knows it — so an old program can finish a rollback the
+    /// new one started.
+    #[test]
+    fn a_newer_schema_with_more_fields_is_read_as_far_as_known() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = state_file_for(&dir.path().join("prro"));
+        let mut s = serde_json::to_value(sample()).unwrap();
+        s["schema_version"] = serde_json::json!(7);
+        s["phase"] = serde_json::json!("rolling_back");
+        s["a_field_of_version_7"] = serde_json::json!({"x": 1});
+        std::fs::write(&path, s.to_string()).unwrap();
+        let st = load(&path).unwrap().unwrap();
+        assert_eq!(st.phase, Phase::RollingBack);
+        assert_eq!(st.backup_main, Some("/s/m.db".into()));
+    }
+
+    /// GOLDEN FILE — the U1 state file, frozen (module docs). Changing a field name, a phase
+    /// name or a field's meaning breaks the version that must read it; this must not change.
+    const GOLDEN_U1: &str = r#"{
+  "schema_version": 1,
+  "phase": "awaiting_confirmation",
+  "from_version": "0.1.0",
+  "to_version": "0.2.0",
+  "urgency": "urgent",
+  "package": "/s/prro-0.2.0.pkg",
+  "package_sha256": "abababababababababababababababababababababababababababababababab",
+  "issued_at": "2026-12-11T18:00:00Z",
+  "backup_main": "/s/pre-update/main.db",
+  "backup_secure": "/s/pre-update/secure.db",
+  "db_path": "/d/main.db",
+  "secure_db_path": "/d/secure.db",
+  "attempts": 2,
+  "db_restored": false,
+  "last_result": "0.2.0 is in place; it confirms at its start",
+  "updated_at": "2026-12-11T18:05:00+00:00"
+}"#;
+
+    #[test]
+    fn the_state_file_contract_is_frozen() {
+        let st: UpdateState = serde_json::from_str(GOLDEN_U1).unwrap();
+        assert_eq!(st.phase, Phase::AwaitingConfirmation);
+        assert_eq!(st.attempts, 2);
+        assert_eq!(st.backup_secure, Some("/s/pre-update/secure.db".into()));
+        // What this version writes is exactly the golden file, key for key.
+        assert_eq!(
+            serde_json::to_value(&st).unwrap(),
+            serde_json::from_str::<serde_json::Value>(GOLDEN_U1).unwrap()
+        );
+        // Every phase name, frozen.
+        let names = [
+            (Phase::Quiescing, "quiescing"),
+            (Phase::BackedUp, "backed_up"),
+            (Phase::PreflightPassed, "preflight_passed"),
+            (Phase::Swapping, "swapping"),
+            (Phase::AwaitingConfirmation, "awaiting_confirmation"),
+            (Phase::Confirmed, "confirmed"),
+            (Phase::RollingBack, "rolling_back"),
+            (Phase::RolledBack, "rolled_back"),
+            (Phase::NotInstalled, "not_installed"),
+            (Phase::RollbackRefused, "rollback_refused"),
+        ];
+        for (phase, name) in names {
+            assert_eq!(
+                serde_json::to_value(phase).unwrap(),
+                serde_json::json!(name)
+            );
+            assert_eq!(phase.as_str(), name);
+        }
     }
 
     #[test]
@@ -234,6 +333,7 @@ mod tests {
             Phase::Swapping,
             Phase::AwaitingConfirmation,
             Phase::RollingBack,
+            Phase::RollbackRefused,
         ] {
             assert!(!p.is_terminal());
         }

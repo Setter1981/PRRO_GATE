@@ -38,25 +38,36 @@ pub trait QuietProbe: Send + Sync {
 }
 
 /// The running service's probe: its write paths, its ledger, its operator actions.
+///
+/// It holds NARROW handles — a pool clone, the write-path tracker, the action counter — never
+/// an [`crate::App`]: the app holds the controller, so a probe owning the app would be a
+/// reference cycle that keeps the app (its process lock and pools) alive after the service
+/// stopped, and the install could never take the lock (review B1). The supervisor also
+/// [`UpdateController::detach`]es it when it stops.
 pub struct ServiceProbe {
-    app: crate::App,
-    actions: Arc<crate::operator_actions::ActionRunner>,
+    pool: sqlx::SqlitePool,
+    write_paths: tokio_util::task::TaskTracker,
+    actions_running: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl ServiceProbe {
-    pub fn new(app: crate::App, actions: Arc<crate::operator_actions::ActionRunner>) -> Self {
-        Self { app, actions }
+    pub fn new(app: &crate::App, actions: &crate::operator_actions::ActionRunner) -> Self {
+        Self {
+            pool: app.db().clone(),
+            write_paths: app.write_path_tasks().clone(),
+            actions_running: actions.running_counter(),
+        }
     }
 }
 
 #[async_trait::async_trait]
 impl QuietProbe for ServiceProbe {
     async fn snapshot(&self) -> anyhow::Result<Snapshot> {
-        let (documents_in_flight, unclosed_shifts) = read_ledger(self.app.db()).await?;
+        let (documents_in_flight, unclosed_shifts) = read_ledger(&self.pool).await?;
         Ok(Snapshot {
-            write_paths_running: self.app.write_path_tasks().len(),
+            write_paths_running: self.write_paths.len(),
             documents_in_flight,
-            operator_actions_running: self.actions.running(),
+            operator_actions_running: self.actions_running.load(Ordering::SeqCst),
             unclosed_shifts,
         })
     }
@@ -167,6 +178,13 @@ impl UpdateController {
         *lock(&self.pool) = Some(pool);
     }
 
+    /// The service stopped: let go of its probe and pool (the supervisor calls this when it
+    /// returns), so nothing of the stopped service outlives it.
+    pub fn detach(&self) {
+        *lock(&self.probe) = None;
+        *lock(&self.pool) = None;
+    }
+
     fn audit_pool(&self) -> Option<sqlx::SqlitePool> {
         lock(&self.pool).clone()
     }
@@ -178,11 +196,24 @@ impl UpdateController {
 
     /// Confirm the update if this start awaits it — called by the supervisor after the
     /// start-up checks and BEFORE the boot reconciliation and the first request.
+    ///
+    /// Fails CLOSED (review B2): a start that awaits confirmation but finds the state file
+    /// in any other phase (another process changed it, or it was damaged) does not serve —
+    /// serving unconfirmed would let a later start restore the old database over documents
+    /// issued now.
     pub async fn confirm_if_pending(&self, pool: &sqlx::SqlitePool) -> anyhow::Result<()> {
         if self.confirm_pending.swap(false, Ordering::SeqCst) {
-            super::apply::confirm(&self.layout, pool)
+            let confirmed = super::apply::confirm(&self.layout, pool)
                 .await
                 .map_err(|e| anyhow::anyhow!(e))?;
+            if !confirmed {
+                anyhow::bail!(
+                    "this start awaits the confirmation of an update, but the update state file \
+                     {} is no longer `awaiting_confirmation`; not serving — see \
+                     docs/operations/self-update.md",
+                    self.layout.state_file().display()
+                );
+            }
         }
         Ok(())
     }
@@ -267,6 +298,20 @@ impl UpdateController {
                 return Err(format!("release refused: {refusal}"));
             }
         };
+        // Replay (review N1): a signed manifest issued BEFORE the last one this gateway went
+        // to install is refused — an old release cannot be served again as if it were news.
+        if let Some(last) = state::load(&self.layout.state_file())
+            .ok()
+            .flatten()
+            .and_then(|s| s.issued_at)
+        {
+            if issued_before(&release.issued_at, &last) {
+                return Err(format!(
+                    "release refused: issued at {}, before the last release taken ({last})",
+                    release.issued_at
+                ));
+            }
+        }
         if let Some(staged) = self.staged() {
             if staged.release == release && staged.package.exists() {
                 return Ok(format!(
@@ -280,7 +325,14 @@ impl UpdateController {
         let staging = self.layout.staging_dir.clone();
         let r = release.clone();
         let package = tokio::task::spawn_blocking(move || {
-            fetch::download(&package_url, &staging, &r, &fetch::available_space)
+            let deadline = fetch::download_deadline(r.package_size);
+            fetch::download(
+                &package_url,
+                &staging,
+                &r,
+                &fetch::available_space,
+                deadline,
+            )
         })
         .await
         .map_err(|e| e.to_string())?
@@ -418,7 +470,15 @@ impl UpdateController {
                     () = self.check_now.notified() => {}
                 }
                 wait = every;
-                match self.check().await {
+                // The stop wins over a check in progress (a slow or stalled source must never
+                // hold the service's graceful stop — invariant #9; the download itself is
+                // bounded by its own overall deadline).
+                let checked = tokio::select! {
+                    biased;
+                    _ = stopped(&mut shutdown) => return Ok(()),
+                    checked = self.check() => checked,
+                };
+                match checked {
                     Ok(line) => tracing::info!(target: "prro::update", "{line}"),
                     Err(line) => tracing::warn!(target: "prro::update", "update check: {line}"),
                 }
@@ -427,6 +487,19 @@ impl UpdateController {
                 }
             }
         })
+    }
+}
+
+/// Was `a` issued strictly before `b` (both RFC 3339)? An unreadable time counts as "before"
+/// (refused): the manifest's own was checked when it was verified.
+pub fn issued_before(a: &str, b: &str) -> bool {
+    match (
+        chrono::DateTime::parse_from_rfc3339(a),
+        chrono::DateTime::parse_from_rfc3339(b),
+    ) {
+        (Ok(a), Ok(b)) => a < b,
+        (Err(_), _) => true,
+        (Ok(_), Err(_)) => false,
     }
 }
 
@@ -634,6 +707,103 @@ mod tests {
             },
             package: "/nonexistent".into(),
         }
+    }
+
+    /// Review B2 (a): a start that awaits confirmation but finds another phase in the state
+    /// file does not serve.
+    #[tokio::test]
+    async fn a_pending_confirmation_over_a_foreign_phase_refuses_to_serve() {
+        let (_dir, c) = controller(true);
+        let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+        for phase in [
+            state::Phase::RollingBack,
+            state::Phase::RolledBack,
+            state::Phase::NotInstalled,
+            state::Phase::Confirmed,
+        ] {
+            state::store(
+                &c.layout().state_file(),
+                &state::UpdateState {
+                    schema_version: state::STATE_SCHEMA_VERSION,
+                    phase,
+                    from_version: "0.1.0".into(),
+                    to_version: "0.2.0".into(),
+                    urgency: "urgent".into(),
+                    package: None,
+                    package_sha256: None,
+                    issued_at: None,
+                    backup_main: None,
+                    backup_secure: None,
+                    db_path: "m.db".into(),
+                    secure_db_path: "s.db".into(),
+                    attempts: 1,
+                    db_restored: false,
+                    last_result: None,
+                    updated_at: String::new(),
+                },
+            )
+            .unwrap();
+            c.set_confirm_pending(true);
+            let r = c.confirm_if_pending(&pool).await;
+            assert!(r.is_err(), "{phase:?}: {r:?}");
+            // Nothing pending: nothing to refuse.
+            assert!(c.confirm_if_pending(&pool).await.is_ok());
+        }
+    }
+
+    #[test]
+    fn an_older_manifest_is_a_replay() {
+        assert!(issued_before(
+            "2026-12-10T00:00:00Z",
+            "2026-12-11T00:00:00Z"
+        ));
+        assert!(!issued_before(
+            "2026-12-11T00:00:00Z",
+            "2026-12-11T00:00:00Z"
+        ));
+        assert!(!issued_before(
+            "2026-12-12T00:00:00+02:00",
+            "2026-12-11T00:00:00Z"
+        ));
+        assert!(issued_before("garbage", "2026-12-11T00:00:00Z"));
+    }
+
+    /// Review S2: a source that never answers must not hold the service's stop.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stalled_update_source_does_not_hold_the_stop() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let mut held = Vec::new();
+            for s in listener.incoming().flatten() {
+                held.push(s); // accepted, never answered
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let (_, public) = crate::update::manifest::generate_key_pair().unwrap();
+        let c = UpdateController::new(
+            UpdatesCfg {
+                enabled: true,
+                manifest_url: Some(format!("http://{addr}/rel/manifest.json")),
+                ..UpdatesCfg::default()
+            },
+            Layout {
+                exe: dir.path().join("prro"),
+                staging_dir: dir.path().join("staging"),
+                db_path: dir.path().join("m.db"),
+                secure_db_path: dir.path().join("s.db"),
+            },
+            Trust::for_test(vec![public], "0.0.1".parse().unwrap(), "t"),
+            dir.path().join("prro.toml"),
+        );
+        let (stop, rx) = watch::channel(false);
+        c.check_soon();
+        let looping = c.clone().spawn_loop(rx);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(!looping.is_finished(), "the check is under way");
+        stop.send_replace(true);
+        let ended = tokio::time::timeout(Duration::from_secs(3), looping).await;
+        assert!(ended.is_ok(), "the stop waited for the stalled check");
     }
 
     async fn attach(c: &UpdateController, s: Snapshot) {

@@ -40,10 +40,7 @@ async fn stand(dir: &std::path::Path, with_updates: bool) -> (App, axum::Router)
     let runner = Arc::new(ActionRunner::command_line(app.clone()));
     // What the supervisor attaches when the service runs.
     controller.attach(
-        Arc::new(prro::update::controller::ServiceProbe::new(
-            app.clone(),
-            runner.clone(),
-        )),
+        Arc::new(prro::update::controller::ServiceProbe::new(&app, &runner)),
         app.db().clone(),
     );
     let state = ControlState::new(runner, KEY, app.db().clone())

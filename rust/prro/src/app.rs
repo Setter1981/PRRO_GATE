@@ -230,6 +230,21 @@ impl App {
         // `anyhow::Result<PidLock>`; wrap into BootError::Internal.
         let singleton = crate::runtime::singleton::acquire(&config.database.db_path)
             .map_err(|e| BootError::Internal(format!("singleton lock: {e}")))?;
+        Self::boot_locked(config, singleton).await
+    }
+
+    /// [`App::boot`] with the process lock already held by the caller (the serving process
+    /// takes it BEFORE it reads the self-update state, and keeps it through the start — so a
+    /// second instance never touches that state; `update::serve`). The lock becomes the
+    /// app's own.
+    pub async fn boot_locked(config: AppConfig, singleton: PidLock) -> Result<Self, BootError> {
+        if let Some(parent) = config.database.db_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent).map_err(|e| {
+                    BootError::Internal(format!("creating db parent dir {}: {e}", parent.display()))
+                })?;
+            }
+        }
 
         // (3a) M3a hardening pass 3 — pre-migration integrity probe
         //      for existing DBs.  Per Finding 2 of the second deep

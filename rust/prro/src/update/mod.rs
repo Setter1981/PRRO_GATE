@@ -33,6 +33,7 @@ pub mod fetch;
 pub mod manifest;
 pub mod preflight;
 pub mod restart;
+pub mod serve;
 pub mod state;
 
 pub use manifest::{Release, Trust, Urgency, Version};
@@ -55,6 +56,7 @@ pub mod events {
     pub const SWAPPED: &str = "UPDATE_SWAPPED";
     pub const CONFIRMED: &str = "UPDATE_CONFIRMED";
     pub const ROLLED_BACK: &str = "UPDATE_ROLLED_BACK";
+    pub const ROLLBACK_REFUSED: &str = "UPDATE_ROLLBACK_REFUSED";
     pub const SWAP_REPAIRED: &str = "UPDATE_SWAP_REPAIRED";
 }
 

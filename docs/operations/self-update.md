@@ -34,9 +34,16 @@ Several public keys may be listed: any one of them may sign. A key is rotated by
 release that lists the new key beside the old one, signed with the old one.
 
 **Refused** (logged, audited `UPDATE_REFUSED`, tried again at the next check): no key compiled
-in; a bad signature; an unreadable manifest or another `schema_version`; another `target`; a
-`version` not strictly newer than the running one (no downgrade, no reinstall); a running
-version below `min_from_version`; a downloaded package whose size or SHA-256 differs.
+in; a bad signature; an unreadable manifest or another `schema_version`; an `issued_at` that
+is not RFC 3339, or earlier than the `issued_at` of the last release this gateway went to
+install (a replayed old manifest); another `target`; a `version` not strictly newer than the
+running one (no downgrade, no reinstall); a running version below `min_from_version`; a
+downloaded package whose size or SHA-256 differs.
+
+The source: a shipped build asks only `https://` addresses (plain `http://` only in a test
+build) and follows NO redirect; the manifest and its signature may take 30 s in all, the
+package one minute plus its size at 32 KiB/s (at most two hours) — a source that drips or
+stalls is cut off, and the service's stop never waits for a check in progress.
 
 ## Config — `[updates]`
 
@@ -76,27 +83,46 @@ never forced. The operator cannot override it.
    the install takes the process lock and decides again over the ledger.
 2. **(b) backup** — both databases (`VACUUM INTO`, verified) into
    `<staging>/pre-update/pre-update-<version>-{main,secure}-….db`, after a free-space check.
-3. **(c) pre-flight** — the NEW program runs `update-preflight` against COPIES of the
-   backups, bounded by `preflight_timeout_secs`. If it cannot start, times out, fails, or says
-   it is another version: the package is discarded, the state says why, the service starts
-   again on the old program. **Nothing was swapped.**
-4. **(d) swap** — the new program is copied beside the current one as `<program>.new`; the
-   current one is kept as `<program>.previous` (Linux: a hard link, then an atomic rename over
-   the current name; Windows: two renames — a running program can be renamed, not
-   overwritten); state `awaiting_confirmation`.
+3. **(c) pre-flight** — the new program is copied beside the current one (`prro.new.exe`
+   beside `prro.exe`; `prro.new` on Linux), ITS SHA-256 is checked against the manifest, and
+   that very file runs `update-preflight` against COPIES of the backups, bounded by
+   `preflight_timeout_secs`, with an environment cleared down to what it needs. If it cannot
+   start, times out, fails, speaks another contract version, or says it is another version:
+   the package is discarded, the state says why, the service starts again on the old
+   program. **Nothing was swapped.**
+4. **(d) swap** — state `swapping` is written first (a failed write stops the install here:
+   the files never get ahead of the state file); the current program is kept as
+   `<program>.previous` (Linux: a hard link, then an atomic rename over the current name;
+   Windows: two renames — a running program can be renamed, not overwritten); the checked
+   `.new` is renamed into place; state `awaiting_confirmation`. A failure in between undoes
+   what was done (Linux removes the hard link).
 5. **(e) restart** — see below.
-6. **(f) the new program's start** — BEFORE anything binds or any migration runs it reads the
-   state file: it counts the attempt, starts the core (migrations, integrity checks), builds
-   its registry, and writes `confirmed` **before** the boot reconciliation and the first
-   request. A start that ends before `confirmed`, or more than 3 attempts, **rolls back**: the
+6. **(f) the new program's start** — it takes the main process lock FIRST (a start awaiting
+   confirmation waits for it up to 30 s; a busy lock ends the start with exit 75 and NOTHING
+   changed — a command or a second instance holding the database is never a reason to roll
+   back), and only then, before anything binds or any migration runs, reads the state file:
+   it counts the attempt, starts the core on the lock it holds (migrations, integrity
+   checks), builds its registry, and writes `confirmed` **before** the boot reconciliation and
+   the first request. A start that finds the state no longer `awaiting_confirmation` at that
+   point does not serve (fail closed). A start that ends before `confirmed`, or more than 3
+   attempts, **rolls back** (under the lock): the
    pre-update backups are restored as the databases (the live files are set aside as
    `<db>.before-restore-<stamp>`, never deleted), the previous program is renamed back (the
    failed one kept as `<program>.failed`), state `rolled_back`, CRITICAL audit
    `UPDATE_ROLLED_BACK`, and the old program is started. **Nothing after `confirmed` ever
    restores the old database.**
-7. **(g) an interrupted swap** is repaired at the next start from the files: `<program>.new`
-   still there — not swapped (removed, the old program serves on); gone and
-   `<program>.previous` there — swapped (confirmed at this start).
+   **Last line of defence:** before restoring, the rollback compares the live ledger with the
+   backup (per register: number of documents and the highest number). If the live ledger
+   holds anything the backup does not, the rollback is **refused**: state
+   `rollback_refused`, CRITICAL audit `UPDATE_ROLLBACK_REFUSED`, and no program starts until
+   the operator decides (look at the ledger and the backup; when the program in place is good,
+   set the phase to `confirmed`; never restore the backup over issued documents). A live
+   ledger that cannot be read at all (a start that failed on a damaged database) is rolled
+   back — it is set aside, not deleted.
+7. **(g) an interrupted swap** is repaired at the next start from the program itself: its
+   SHA-256 equals the package's (`package_sha256` in the state) — swapped (confirmed at this
+   start); otherwise — not swapped (`.new` and a Linux `.previous` link removed, the old
+   program serves on).
 
 Every step is audited (`entity_type = 'update'`: `UPDATE_INSTALL_STARTED`, `UPDATE_BACKED_UP`,
 `UPDATE_PREFLIGHT_PASSED` / `UPDATE_PREFLIGHT_FAILED`, `UPDATE_ABORTED`, `UPDATE_SWAPPED`,
@@ -106,13 +132,22 @@ database that a rollback sets aside; the state file is the durable record.
 ### The state file
 
 `<program>.update-state.json` next to the binary, written atomically (temporary file,
-`fsync`, rename, `fsync` of the folder). Fields: `phase` (`quiescing`, `backed_up`,
-`preflight_passed`, `swapping`, `awaiting_confirmation`, `confirmed`, `rolling_back`,
-`rolled_back`, `not_installed`), `from_version`, `to_version`, `urgency`, `package`,
+`fsync`, rename, `fsync` of the folder). Fields: `schema_version` (1), `phase`
+(`quiescing`, `backed_up`, `preflight_passed`, `swapping`, `awaiting_confirmation`,
+`confirmed`, `rolling_back`, `rolled_back`, `not_installed`, `rollback_refused`),
+`from_version`, `to_version`, `urgency`, `package`, `package_sha256`, `issued_at`,
 `backup_main`, `backup_secure`, `db_path`, `secure_db_path`, `attempts`, `db_restored`,
 `last_result`, `updated_at`. **An unreadable state file stops the start** (the program cannot
 know whether an update awaits confirmation): look at it, and either delete it (no update
 pending) or fix it.
+
+**FROZEN CROSS-VERSION CONTRACT (from U1 on, pinned by a golden-file test in
+`update::state`).** The file is written by one version and read by another (after a crash in
+the middle of a rollback the OLD program finishes from a file the NEW one wrote). Every field
+and phase name keeps its name and meaning; a later version may only ADD fields (an older
+reader ignores them and reads a higher `schema_version` as far as it knows it) and may add
+phases only for steps before `swapping`. A phase a program does not know, `schema_version`
+0, or a file that is not JSON stops the start (fail closed).
 
 ### The pre-flight contract (FROZEN from U1 on)
 
@@ -162,9 +197,12 @@ its core on them as `serve` does before serving — the process lock beside the 
 * The staged release is held in memory: after a restart the next check downloads it again
   (the verified package already in the staging directory is reused, not re-downloaded).
 * Old pre-update backups and `<program>.previous` / `.failed` are not pruned.
-* The confirm-inside-the-supervisor path is covered by in-process tests of the pieces and by
-  a real-process test with the supervisor off; a real-process test with the supervisor on
-  (it needs a tax-service stub) is not in this slice.
+* The whole service with the supervisor ON is driven in-process (`update::serve`): the
+  operator's check and install through the control channel, the stop, the install and the
+  hand-over. The confirmation with the supervisor on is covered by the pieces (the supervisor
+  calls `confirm_if_pending` before the boot reconciliation) and, with the supervisor off, by
+  a real-process test.
+* `test-support` (which can inject a release key) is a compile error in an optimised build.
 
 ## Not in this slice
 

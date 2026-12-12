@@ -558,6 +558,12 @@ impl ActionRunner {
         self.running.load(std::sync::atomic::Ordering::SeqCst)
     }
 
+    /// The counter behind [`Self::running`] — for a probe that must not hold the runner (and
+    /// through it the app): `update::controller::ServiceProbe`.
+    pub fn running_counter(&self) -> Arc<std::sync::atomic::AtomicUsize> {
+        Arc::clone(&self.running)
+    }
+
     /// The register's bindings and a fresh `fn_sign`, as the service has them.
     async fn register(
         &self,

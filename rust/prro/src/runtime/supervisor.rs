@@ -690,10 +690,7 @@ where
     let updates = app.updates().cloned();
     if let Some(updates) = &updates {
         updates.attach(
-            Arc::new(crate::update::controller::ServiceProbe::new(
-                app.clone(),
-                actions.clone(),
-            )),
+            Arc::new(crate::update::controller::ServiceProbe::new(&app, &actions)),
             app.db().clone(),
         );
         if updates.enabled() {
@@ -775,7 +772,13 @@ where
 
     // F1 + F2: hand the wait/teardown lifecycle to the generalized (test-
     // injectable) supervise core over the full named task set.
-    supervise_task_set(app, shutdown, shutdown_tx, tasks).await
+    let result = supervise_task_set(app, shutdown, shutdown_tx, tasks).await;
+    // Nothing of the stopped service outlives it through the update controller (the app
+    // holds the controller; the controller must not keep the app's pools — review B1).
+    if let Some(updates) = &updates {
+        updates.detach();
+    }
+    result
 }
 
 /// What a bound `RestHttp` listener serves.
