@@ -2169,8 +2169,10 @@ dependencies = [
  "prost-types",
  "protoc-bin-vendored",
  "prro-domain",
+ "prro-telemetry-contract",
  "prro_crypto",
  "prro_escpos",
+ "prro_hostinfo",
  "quote",
  "rand_core 0.6.4",
  "rpassword",
@@ -2329,6 +2331,13 @@ dependencies = [
  "tower-http 0.5.2",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "prro_hostinfo"
+version = "0.1.0"
+dependencies = [
+ "windows-sys 0.59.0",
 ]
 
 [[package]]

@@ -580,9 +580,39 @@ async fn handle_x_report(
 /// listener config.  `write_path` is the inline seam — [`UnimplementedWritePath`]
 /// pre-RS-3, the real worker after.
 ///
+/// A refusal answered here is counted, by its `error_code`, for the problem journal
+/// ([`crate::problems::tally`] — an in-memory increment after the answer is built; nothing
+/// is awaited, nothing is written).
+///
 /// [`UnimplementedWritePath`]: super::seam::UnimplementedWritePath
 #[allow(clippy::too_many_arguments)]
 pub async fn handle_command(
+    cmd: &CanonicalCommand,
+    listener_fn: &str,
+    listener_driver_id: DriverId,
+    protocol: Protocol,
+    main_pool: &SqlitePool,
+    secure_pool: &SqlitePool,
+    write_path: &dyn WritePathEntry,
+) -> IngressResponse {
+    let resp = handle_command_unobserved(
+        cmd,
+        listener_fn,
+        listener_driver_id,
+        protocol,
+        main_pool,
+        secure_pool,
+        write_path,
+    )
+    .await;
+    if let IngressBody::Error(e) = &resp.body {
+        crate::problems::tally::record_refusal(listener_fn, &e.error_code);
+    }
+    resp
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_command_unobserved(
     cmd: &CanonicalCommand,
     listener_fn: &str,
     listener_driver_id: DriverId,

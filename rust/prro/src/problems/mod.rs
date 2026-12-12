@@ -1,0 +1,494 @@
+//! The problem journal — one place that answers "what went wrong on this gateway".
+//!
+//! A PROBLEM is a fingerprint — (source, kind, code), never a register, a document or any text
+//! — with its [`ProblemClass`], a count, the first and last time it was seen, the register it
+//! happened on (`''` — the gateway as a whole) and the gateway version that saw it last
+//! (migration `045_problem_journal.sql`, [`store`]).
+//!
+//! **Sources** — all read-only observers, run by ONE supervisor loop ([`journal`]):
+//! * the audit log: WARNING / ERROR / CRITICAL rows, typed by `event_type` and an allow-listed
+//!   code field (`code`, `dps_code`, `error_code`), never by payload text ([`safe_code`]);
+//! * the tax service's answers: the `STAGE_SEND_*` audit rows of the send stage, with the
+//!   answer code read from `transport_trace` by its key;
+//! * refusals answered to the client, by error code — a cheap in-memory counter bumped by the
+//!   ingress core as it answers ([`tally`], the one hook: a mutex-guarded map increment,
+//!   no I/O, no await);
+//! * a watchdog: a document resting in a non-terminal state, a register in STOP_MODE /
+//!   BLOCKED / CRYPTO_DEGRADED / GOING_*, a held document — each longer than its threshold
+//!   (`[problems]`), counted once per onset;
+//! * the PC clock (K4): its audit row per change (`PC_CLOCK_SKEWED`) and, from the shared
+//!   check state, "could not be checked";
+//! * the ledger oracle — a seam ([`journal::LedgerCheck`]); see its docs for why production
+//!   runs none;
+//! * a previous unclean stop — the run marker in `gateway_meta` ([`journal::note_start`]).
+//!
+//! **Class** — a small typed table from (source, kind, code) to a class ([`classify`]); an
+//! unknown pair is [`ProblemClass::OurDefect`] (fail closed, like `error_routing`).
+//!
+//! Nothing on the fiscal path reads or waits on any of this: the journal's writes are single
+//! statements on its own table, outside every transaction of the write path, never under a
+//! register's write lease (frozen invariants #1, #2).
+
+pub mod journal;
+pub mod report;
+pub mod store;
+pub mod tally;
+
+use sha2::{Digest, Sha256};
+
+/// The gateway's version as the journal and the reports name it: the package version, plus
+/// the commit when the build was given one (`PRRO_GIT_SHA` at compile time).
+pub fn gateway_version() -> String {
+    match git_sha() {
+        Some(sha) => format!("{}+{}", env!("CARGO_PKG_VERSION"), sha),
+        None => env!("CARGO_PKG_VERSION").to_string(),
+    }
+}
+
+/// The commit the binary was built from, when the build set `PRRO_GIT_SHA`.
+pub fn git_sha() -> Option<&'static str> {
+    option_env!("PRRO_GIT_SHA").filter(|s| safe_kind_like(s, 40))
+}
+
+fn safe_kind_like(s: &str, max: usize) -> bool {
+    !s.is_empty() && s.len() <= max && s.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+/// What a problem most likely is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum ProblemClass {
+    /// Our defect suspected — also every (source, kind, code) the table does not know.
+    OurDefect,
+    /// The tax service refused or failed.
+    TaxService,
+    /// This PC's surroundings: the network, the clock, the key's validity, the power.
+    Environment,
+    /// The operator has to do something (open a shift, decide on a held document, …).
+    OperatorAction,
+    /// A known difference: the till program sends something the gateway does not take.
+    KnownDifference,
+}
+
+impl ProblemClass {
+    /// Display order.
+    pub const ALL: [Self; 5] = [
+        Self::OurDefect,
+        Self::TaxService,
+        Self::Environment,
+        Self::OperatorAction,
+        Self::KnownDifference,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::OurDefect => "OUR_DEFECT",
+            Self::TaxService => "TAX_SERVICE",
+            Self::Environment => "ENVIRONMENT",
+            Self::OperatorAction => "OPERATOR_ACTION",
+            Self::KnownDifference => "KNOWN_DIFFERENCE",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|c| c.as_str() == s)
+    }
+
+    /// The class in words (admin page and `prro admin problems`).
+    pub fn title_uk(self) -> &'static str {
+        match self {
+            Self::OurDefect => "Можлива вада шлюзу",
+            Self::TaxService => "Податкова служба",
+            Self::Environment => "Середовище: мережа, годинник, ключ, живлення",
+            Self::OperatorAction => "Потрібна дія оператора",
+            Self::KnownDifference => "Відома відмінність касової програми",
+        }
+    }
+}
+
+/// Where a problem was seen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Source {
+    Audit,
+    Refusal,
+    Dps,
+    Watchdog,
+    Ledger,
+    Process,
+    /// A panic record (`telemetry::crash`).
+    Crash,
+    /// ERROR / WARN log events by call site (`telemetry::logs`).
+    Log,
+    /// A related service's heartbeat (`telemetry::companions`).
+    Companion,
+    /// Memory, disk, database size.
+    Resource,
+    /// "Повідомити про проблему".
+    User,
+}
+
+impl Source {
+    pub const ALL: [Self; 11] = [
+        Self::Audit,
+        Self::Refusal,
+        Self::Dps,
+        Self::Watchdog,
+        Self::Ledger,
+        Self::Process,
+        Self::Crash,
+        Self::Log,
+        Self::Companion,
+        Self::Resource,
+        Self::User,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Audit => "AUDIT",
+            Self::Refusal => "REFUSAL",
+            Self::Dps => "DPS",
+            Self::Watchdog => "WATCHDOG",
+            Self::Ledger => "LEDGER",
+            Self::Process => "PROCESS",
+            Self::Crash => "CRASH",
+            Self::Log => "LOG",
+            Self::Companion => "COMPANION",
+            Self::Resource => "RESOURCE",
+            Self::User => "USER",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|c| c.as_str() == s)
+    }
+}
+
+// ── kinds the journal mints itself ───────────────────────────────────────────────────────────
+
+/// A refusal answered to the client (code = the answer's `error_code`).
+pub const KIND_INGRESS_REFUSED: &str = "INGRESS_REFUSED";
+/// A document resting in a non-terminal state (code = the state).
+pub const KIND_DOC_STUCK: &str = "DOC_STUCK";
+/// A register resting in a mode that needs attention (code = the mode).
+pub const KIND_NODE_MODE_STUCK: &str = "NODE_MODE_STUCK";
+/// A document held for the operator's decision.
+pub const KIND_HELD_DOCUMENT: &str = "HELD_DOCUMENT";
+/// The PC clock could not be checked several times in a row.
+pub const KIND_PC_CLOCK_UNVERIFIED: &str = "PC_CLOCK_UNVERIFIED";
+/// The process ended without a graceful stop (power cut, killed, crashed hard).
+pub const KIND_UNCLEAN_STOP: &str = "UNCLEAN_STOP";
+/// The service stopped because one of its own loops failed.
+pub const KIND_FAILED_STOP: &str = "FAILED_STOP";
+/// The ledger oracle found a breach (code = the breach's kind).
+pub const KIND_LEDGER_INVARIANT: &str = "LEDGER_INVARIANT";
+
+/// A panic (code = its `file:line`).
+pub const KIND_PANIC: &str = "PANIC";
+/// ERROR / WARN log events at one call site (code = `file:line`).
+pub const KIND_LOG_ERROR: &str = "LOG_ERROR";
+pub const KIND_LOG_WARN: &str = "LOG_WARN";
+/// A related service's heartbeat is old (code = the component).
+pub const KIND_COMPANION_STALE: &str = "COMPANION_STALE";
+/// A heartbeat file cannot be read.
+pub const KIND_COMPANION_MALFORMED: &str = "COMPANION_MALFORMED";
+pub const KIND_MEMORY_HIGH: &str = "MEMORY_HIGH";
+pub const KIND_MEMORY_GROWTH: &str = "MEMORY_GROWTH";
+pub const KIND_DISK_LOW: &str = "DISK_LOW";
+pub const KIND_DB_LARGE: &str = "DB_LARGE";
+pub const KIND_USER_REPORT: &str = "USER_REPORT";
+
+/// Source files whose WARN lines are about the surroundings (the network, the tax service's
+/// reachability, the clock), not about us.
+pub const ENVIRONMENT_LOG_TARGETS: [&str; 3] =
+    ["return_online_probe.rs", "clock_check.rs", "transports/"];
+
+/// `s` as a source location token (`file:line`): `[A-Za-z0-9_/.:-]`, the last 48 characters.
+pub fn safe_location(s: &str) -> Option<String> {
+    let s = s.replace('\\', "/");
+    if s.is_empty()
+        || !s
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'/' | b'.' | b':' | b'-'))
+    {
+        return None;
+    }
+    let start = s.len().saturating_sub(48);
+    Some(s[start..].to_string())
+}
+
+/// `s` when it is a kind token: `[A-Z][A-Z0-9_]{0,63}` — an event type of our own code.
+pub fn safe_kind(s: &str) -> Option<&str> {
+    let ok = (1..=64).contains(&s.len())
+        && s.as_bytes()[0].is_ascii_uppercase()
+        && s.bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_');
+    ok.then_some(s)
+}
+
+/// `s` when it is a code token: a tax-service number `-?[0-9]{1,4}`, or an upper-case word
+/// `[A-Z][A-Z0-9_]{0,47}`. Nothing else is taken from an audit payload — a fiscal number
+/// (10 digits), a name, a sum or a sentence cannot pass.
+pub fn safe_code(s: &str) -> Option<&str> {
+    let s = s.trim();
+    let digits = s.strip_prefix('-').unwrap_or(s);
+    let numeric = (1..=4).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit());
+    if numeric {
+        return Some(s);
+    }
+    (s.len() <= 48).then_some(()).and(safe_kind(s))
+}
+
+/// A problem's fingerprint: the first 16 hex digits of SHA-256 over (source, kind, code). It
+/// names WHAT happened, never where: no register, no document.
+pub fn fingerprint(source: Source, kind: &str, code: &str) -> String {
+    let digest = Sha256::digest(format!("v1|{}|{kind}|{code}", source.as_str()).as_bytes());
+    digest.iter().take(8).map(|b| format!("{b:02x}")).collect()
+}
+
+// ── the class table ──────────────────────────────────────────────────────────────────────────
+
+/// The class of a (source, kind, code). Unknown → [`ProblemClass::OurDefect`].
+pub fn classify(source: Source, kind: &str, code: &str) -> ProblemClass {
+    use ProblemClass as C;
+    match source {
+        Source::Audit => match kind {
+            "PC_CLOCK_SKEWED"
+            | "RETURN_ONLINE_PROBE_FAILED"
+            | "SUPERVISOR_DPS_UNREACHABLE_AT_BOOT"
+            | "TRANSPORT_RETRY"
+            | "OPERATOR_KEY_LOAD_FAILED"
+            | "RETURN_ONLINE_PROBE_FN_SKIPPED_NO_SIGNER" => C::Environment,
+            "KVT2_CONFIRM_HOLD" | "KVT2_CONFIRM_PROLONGED_HOLD" => C::TaxService,
+            "SUPERVISOR_ENVIRONMENT_MISMATCH"
+            | "HOT_ADD_ENVIRONMENT_MISMATCH"
+            | "REGISTRY_RELOAD_REGISTER_NEEDS_RESTART"
+            | "REGISTRY_RELOAD_DEFERRED_SHIFT_OPEN"
+            | "REGISTRY_RELOAD_KEPT_OLD_BINDING"
+            | "INGRESS_LISTENER_FN_NOT_PROVISIONED"
+            | "REGISTER_HAS_NO_LISTENER"
+            | "CONFIG_KEY_DEPRECATED_IGNORED"
+            | "NODE_STATE_BOOT_STOP_MODE_PRESERVED"
+            | "NODE_STATE_BOOT_BLOCKED_PRESERVED"
+            | "OFFLINE_DRAIN_FN_STOP_MODE"
+            | "ADMIN_UI_LOGIN_FAILED"
+            | "ADMIN_OPERATOR_REGISTRATION_FAILED"
+            | "SHIFT_SENIOR_CLOSE_REFUSED"
+            | "SHIFT_RELEASE_REFUSED"
+            | "SHIFT_FORCE_SEAM_REFUSED"
+            | "OPERATOR_ORPHAN_FN" => C::OperatorAction,
+            _ => C::OurDefect,
+        },
+        Source::Dps => match (kind, code) {
+            ("STAGE_SEND_TRANSIENT_RETRY", "RETRYABLE_TRANSPORT") => C::Environment,
+            ("STAGE_SEND_TRANSIENT_RETRY", _) => C::TaxService,
+            ("STAGE_SEND_NODE_BLOCKED", _) | ("STAGE_SEND_OPERATOR_ESCALATION", _) => {
+                C::OperatorAction
+            }
+            ("STAGE_SEND_FN_NOT_REGISTERED", _) => C::OperatorAction,
+            // -3: the tax service's own failure.
+            (_, "-3") => C::TaxService,
+            // -6 no previous Z, -11 the 168 h offline limit, -13/-14 not registered.
+            (_, "-6" | "-11" | "-13" | "-14") => C::OperatorAction,
+            // Every other refusal of a document we built: ours until shown otherwise.
+            _ => C::OurDefect,
+        },
+        Source::Refusal => match code {
+            "NO_OPEN_SHIFT"
+            | "SHIFT_ALREADY_OPEN"
+            | "SHIFT_NOT_OPEN"
+            | "SHIFT_CLOSING"
+            | "SHIFT_REQUIRES_MANUAL_RECONCILIATION"
+            | "SHIFT_IN_ERROR"
+            | "FN_NOT_PROVISIONED"
+            | "CASHIER_NOT_FOUND"
+            | "UNKNOWN_CASHIER"
+            | "CASHIER_NOT_SENIOR"
+            | "OFFLINE_DISABLED"
+            | "OFFLINE_LIMIT_REACHED"
+            | "OFFLINE_CODES_EXHAUSTED"
+            | "NODE_BLOCKED"
+            | "NODE_STOP_MODE"
+            | "STOP_MODE" => C::OperatorAction,
+            "FISCAL_REJECTED" => C::TaxService,
+            "READ_ONLY_COMMAND"
+            | "UNSUPPORTED_COMMAND"
+            | "UNSUPPORTED_COMMAND_TYPE"
+            | "FN_MISMATCH"
+            | "SCHEMA_VERSION_MISMATCH"
+            | "IDEMPOTENCY_CONFLICT"
+            | "RAW_FRAMES_UNSUPPORTED"
+            | "EMPTY_GOODS"
+            | "SECONDARY_TAX_REQUIRES_DUAL_MODE"
+            | "MISSING_ITEM_CODE"
+            | "ZERO_QUANTITY_LINE"
+            | "VALUE_OVERFLOW"
+            | "MISSING_PAYMENT_METHOD"
+            | "PAYMENT_FORM_INDEX_INVALID"
+            | "INACTIVE_PAYMENT_METHOD"
+            | "PAYMENT_SLOT_KIND_MISMATCH"
+            | "ACQUIRER_SLIP_ON_CASH"
+            | "ACQUIRER_SLIP_FORM_MISMATCH"
+            | "RETURN_CHECK_NUMBER_NOT_SUPPORTED"
+            | "TAX_GROUP_NOT_ALLOWED"
+            | "RETURN_CHECK_NUMBER_INVALID" => C::KnownDifference,
+            _ => C::OurDefect,
+        },
+        Source::Watchdog => match (kind, code) {
+            (KIND_NODE_MODE_STUCK, "STOP_MODE" | "BLOCKED") => C::OperatorAction,
+            (KIND_NODE_MODE_STUCK, "CRYPTO_DEGRADED") => C::Environment,
+            (KIND_HELD_DOCUMENT, _) => C::OperatorAction,
+            (KIND_PC_CLOCK_UNVERIFIED, _) => C::Environment,
+            _ => C::OurDefect,
+        },
+        Source::Ledger => C::OurDefect,
+        Source::Process => match kind {
+            KIND_UNCLEAN_STOP => C::Environment,
+            _ => C::OurDefect,
+        },
+        Source::Crash => C::OurDefect,
+        Source::Log => match kind {
+            KIND_LOG_WARN if ENVIRONMENT_LOG_TARGETS.iter().any(|t| code.contains(t)) => {
+                C::Environment
+            }
+            _ => C::OurDefect,
+        },
+        Source::Companion => match kind {
+            KIND_COMPANION_STALE => C::Environment,
+            _ => C::OurDefect,
+        },
+        Source::Resource => match kind {
+            KIND_DISK_LOW => C::Environment,
+            _ => C::OurDefect,
+        },
+        Source::User => C::OperatorAction,
+    }
+}
+
+/// What a problem means, in plain Ukrainian (admin page and `prro admin problems`).
+pub fn explain(source: Source, kind: &str, code: &str) -> String {
+    let specific: Option<&str> = match (source, kind) {
+        (Source::Refusal, _) => Some(
+            "Шлюз відмовив касовій програмі в запиті (код відмови вказано). Якщо відмов багато — \
+             перевірте, що надсилає програма, або налаштування каси.",
+        ),
+        (Source::Dps, "STAGE_SEND_TRANSIENT_RETRY") => Some(
+            "Документ не вдалося передати до податкової з першої спроби (мережа або сервер \
+             податкової); шлюз повторить сам.",
+        ),
+        (Source::Dps, "STAGE_SEND_REJECTED") => Some(
+            "Податкова не прийняла документ (код відповіді вказано). Ймовірна вада побудови \
+             документа — повідомте розробника.",
+        ),
+        (Source::Dps, "STAGE_SEND_FN_NOT_REGISTERED") => Some(
+            "Податкова каже, що каса або касир не зареєстровані. Перевірте реєстрацію каси та ключ \
+             касира в Електронному кабінеті.",
+        ),
+        (Source::Dps, "STAGE_SEND_NODE_BLOCKED") => Some(
+            "Вичерпано місячний ліміт роботи в офлайні (168 год): каса заблокована податковою.",
+        ),
+        (Source::Dps, "STAGE_SEND_OPERATOR_ESCALATION") => Some(
+            "Податкова вимагає закрити попередню зміну (Z-звіт) — потрібна дія оператора.",
+        ),
+        (Source::Dps, _) => Some(
+            "Податкова відповіла на документ помилкою (код відповіді вказано).",
+        ),
+        (Source::Watchdog, KIND_DOC_STUCK) => Some(
+            "Документ надто довго в незавершеному стані (стан вказано в коді): його ніщо не \
+             просуває. Подивіться «Обслуговування» каси.",
+        ),
+        (Source::Watchdog, KIND_NODE_MODE_STUCK) => Some(
+            "Каса надто довго в режимі, що потребує уваги (режим вказано в коді). Подивіться \
+             «Обслуговування» каси.",
+        ),
+        (Source::Watchdog, KIND_HELD_DOCUMENT) => Some(
+            "Документ утримано до рішення оператора, і рішення досі немає. Подивіться \
+             «Обслуговування» каси.",
+        ),
+        (Source::Watchdog, KIND_PC_CLOCK_UNVERIFIED) => Some(
+            "Годинник комп'ютера не вдається звірити з податковою кілька разів поспіль.",
+        ),
+        (Source::Ledger, _) => Some(
+            "Перевірка журналу документів знайшла порушення (вид указано в коді) — повідомте \
+             розробника.",
+        ),
+        (Source::Process, KIND_UNCLEAN_STOP) => Some(
+            "Шлюз попереднього разу зупинився не штатно: вимкнення живлення, примусове \
+             завершення процесу або збій. Після запуску шлюз сам відновлює незавершене.",
+        ),
+        (Source::Process, KIND_FAILED_STOP) => Some(
+            "Шлюз зупинився через збій однієї з власних фонових задач — повідомте розробника.",
+        ),
+        (Source::Audit, "PC_CLOCK_SKEWED") => Some(
+            "Годинник комп'ютера розходиться з годинником податкової. Налаштуйте синхронізацію \
+             часу Windows.",
+        ),
+        (Source::Audit, "SUPERVISOR_LOOP_DIED") => {
+            Some("Фонова задача шлюзу аварійно завершилась — повідомте розробника.")
+        }
+        (Source::Audit, "OPERATOR_KEY_LOAD_FAILED") => Some(
+            "Ключ касира не вдалося відкрити (файл, пароль або строк дії ключа).",
+        ),
+        (Source::Audit, "RETURN_ONLINE_PROBE_FAILED" | "SUPERVISOR_DPS_UNREACHABLE_AT_BOOT") => {
+            Some("Податкова недоступна з цього комп'ютера (мережа).")
+        }
+        (Source::Audit, "ADMIN_UI_LOGIN_FAILED") => {
+            Some("Невдала спроба входу в адмінку (неправильний PIN).")
+        }
+        _ => None,
+    };
+    let _ = code;
+    match specific {
+        Some(text) => text.to_string(),
+        None => {
+            let class = classify(source, kind, code);
+            match class {
+                ProblemClass::OurDefect => format!(
+                    "Подія журналу «{kind}»: шлюз не знає її як очікувану — можлива вада, \
+                     повідомте розробника."
+                ),
+                ProblemClass::OperatorAction => {
+                    format!("Подія журналу «{kind}»: потрібна дія оператора.")
+                }
+                other => format!("Подія журналу «{kind}» ({}).", other.title_uk()),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn codes_pass_only_as_tokens() {
+        assert_eq!(safe_code("-5"), Some("-5"));
+        assert_eq!(safe_code("NO_OPEN_SHIFT"), Some("NO_OPEN_SHIFT"));
+        assert_eq!(safe_code("4000000001"), None, "a fiscal number is no code");
+        assert_eq!(safe_code("Молоко"), None);
+        assert_eq!(safe_code("no shift"), None);
+        assert_eq!(safe_code("12,50"), None);
+    }
+
+    #[test]
+    fn the_fingerprint_names_no_register() {
+        let a = fingerprint(Source::Audit, "X", "1");
+        assert_eq!(a.len(), 16);
+        assert_eq!(a, fingerprint(Source::Audit, "X", "1"));
+        assert_ne!(a, fingerprint(Source::Dps, "X", "1"));
+    }
+
+    #[test]
+    fn unknown_is_our_defect() {
+        assert_eq!(
+            classify(Source::Audit, "SOMETHING_NEW", ""),
+            ProblemClass::OurDefect
+        );
+        assert_eq!(
+            classify(Source::Refusal, "X", "WHAT"),
+            ProblemClass::OurDefect
+        );
+        assert_eq!(
+            classify(Source::Dps, "STAGE_SEND_REJECTED", "-5"),
+            ProblemClass::OurDefect
+        );
+    }
+}

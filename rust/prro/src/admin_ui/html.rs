@@ -101,7 +101,7 @@ pub fn page(
     let nav = match nav_csrf {
         Some(csrf) => format!(
             "<nav><a href=\"/\">Каси</a><a href=\"/nova-kasa\">Нова каса</a>\
-             <a href=\"/shliuz\">Шлюз</a><a href=\"/pin\">Змінити PIN</a>\
+             <a href=\"/shliuz\">Шлюз</a><a href=\"/problemy\">Журнал проблем</a><a href=\"/pin\">Змінити PIN</a>\
              <form method=\"post\" action=\"/logout\">\
              <input type=\"hidden\" name=\"csrf\" value=\"{}\">\
              <button class=\"link\" type=\"submit\">Вийти</button></form></nav>",

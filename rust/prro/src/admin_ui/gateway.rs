@@ -67,9 +67,12 @@ pub(super) async fn page(State(st): State<AdminUiState>, headers: HeaderMap) -> 
         return to_login();
     };
     let Some(s) = st.inner.settings.as_ref() else {
-        let body = "<div class=\"card\"><h1>Шлюз</h1><p>Налаштування шлюзу цій адмінці \
-                    недоступні.</p></div>";
-        return signed_in_page(&st, &sess, "Шлюз", false, body).await;
+        let body = format!(
+            "<div class=\"card\"><h1>Шлюз</h1><p>Налаштування шлюзу цій адмінці \
+             недоступні.</p></div>{}",
+            super::telemetry::section(&st, &sess.csrf).await
+        );
+        return signed_in_page(&st, &sess, "Шлюз", false, &body).await;
     };
     let cfg = &s.config;
     let registers = match fiscal_number_config::list_all(&st.inner.main).await {
@@ -81,6 +84,7 @@ pub(super) async fn page(State(st): State<AdminUiState>, headers: HeaderMap) -> 
          Служба читає файл під час запуску: зміна у файлі набуде чинності після перезапуску \
          служби.</p>",
     );
+    body.push_str(&super::telemetry::section(&st, &sess.csrf).await);
 
     // Listeners.
     body.push_str("<h2>Слухачі</h2>");

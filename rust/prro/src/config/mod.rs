@@ -53,6 +53,172 @@ pub struct AppConfig {
     /// default — but it asks nothing until `[supervisor.dps] command_url` is set.
     #[serde(default)]
     pub clock_check: ClockCheckCfg,
+
+    /// The problem journal (`problems`): what went wrong on this gateway. Optional; on by
+    /// default — it only reads the ledger and writes its own table.
+    #[serde(default)]
+    pub problems: ProblemsCfg,
+
+    /// Statistics and error reports to the developer (`telemetry`). Optional. Nothing is ever
+    /// sent unless the operator turns it on (admin page / `prro admin telemetry`) AND `url` is
+    /// set here — there is no default address.
+    #[serde(default)]
+    pub telemetry: TelemetryCfg,
+}
+
+/// `[problems]` — the problem journal (`problems`).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct ProblemsCfg {
+    pub enabled: bool,
+    /// How often the journal looks (seconds). Raw — read [`ProblemsCfg::clamped`].
+    pub interval_seconds: u64,
+    /// A document resting in a non-terminal state longer than this is a problem (minutes).
+    pub doc_stuck_minutes: u64,
+    /// A register in STOP_MODE / BLOCKED / CRYPTO_DEGRADED / GOING_* longer than this (minutes).
+    pub mode_stuck_minutes: u64,
+    /// A document held for the operator's decision longer than this (minutes).
+    pub held_minutes: u64,
+    /// The gateway's memory (resident) above this is a problem (MB). Default 1024: the gateway
+    /// lives in tens of megabytes; a gigabyte on an 8 GB shop PC is a leak, not load.
+    pub memory_mb: u64,
+    /// Memory grown by more than this percent over 24 h is a problem. Default 50: a steady
+    /// service settles within its first hour; half again a day later is a leak.
+    pub memory_growth_percent: u64,
+    /// Free space on the data disk below this is a problem (GB). Default 2: the databases grow
+    /// by megabytes a day, but backups and Windows updates need room, and a full disk stops
+    /// every write — a sale included.
+    pub disk_free_min_gb: u64,
+    /// A main database larger than this is a problem (GB). Default 4: years of a busy register
+    /// stay far below; a few GB means something writes what it should not.
+    pub db_max_gb: u64,
+}
+
+/// One minute: the journal reads only new audit rows (by id) and a few indexed counts.
+pub const DEFAULT_PROBLEMS_INTERVAL_SECONDS: u64 = 60;
+/// 30 minutes. A sale finishes in seconds; a retry-parked or awaiting-receipt document is moved
+/// by the drain / convergence loops within a few of their ticks (minutes). Half an hour in a
+/// non-terminal state is no slow network any more but a document nothing is moving.
+pub const DEFAULT_DOC_STUCK_MINUTES: u64 = 30;
+/// 10 minutes. GOING_OFFLINE / GOING_ONLINE are passages of seconds; STOP_MODE and BLOCKED are
+/// audited when they begin — ten minutes later they still need the operator, so they are kept
+/// in the journal as "still there"; the return-online probe runs every few minutes.
+pub const DEFAULT_MODE_STUCK_MINUTES: u64 = 10;
+/// 60 minutes. A held document waits for the held-evidence probe (minutes) and then for the
+/// operator's decision; an hour unresolved means nobody has looked at it.
+pub const DEFAULT_HELD_MINUTES: u64 = 60;
+
+impl Default for ProblemsCfg {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            interval_seconds: DEFAULT_PROBLEMS_INTERVAL_SECONDS,
+            doc_stuck_minutes: DEFAULT_DOC_STUCK_MINUTES,
+            mode_stuck_minutes: DEFAULT_MODE_STUCK_MINUTES,
+            held_minutes: DEFAULT_HELD_MINUTES,
+            memory_mb: 1024,
+            memory_growth_percent: 50,
+            disk_free_min_gb: 2,
+            db_max_gb: 4,
+        }
+    }
+}
+
+impl ProblemsCfg {
+    /// Every value within its bounds: (interval s, doc min, mode min, held min, was_clamped).
+    pub fn clamped(&self) -> (u64, u64, u64, u64, bool) {
+        let i = self.interval_seconds.clamp(15, 3600);
+        let d = self.doc_stuck_minutes.clamp(5, 1440);
+        let m = self.mode_stuck_minutes.clamp(2, 1440);
+        let h = self.held_minutes.clamp(5, 10_080);
+        let clamped = i != self.interval_seconds
+            || d != self.doc_stuck_minutes
+            || m != self.mode_stuck_minutes
+            || h != self.held_minutes;
+        (i, d, m, h, clamped)
+    }
+}
+
+/// `[telemetry]` — reports to the developer's collector (`telemetry`). OFF unless the operator
+/// consents; the address has NO default.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct TelemetryCfg {
+    /// The collector's base address (`https://…`); reports go to `{url}/v1/reports`. None — the
+    /// consent cannot be turned on.
+    pub url: Option<String>,
+    /// How often a report is made (seconds), 300..=86400.
+    pub interval_seconds: u64,
+    /// The most reports kept while the collector cannot be reached; the oldest is dropped.
+    pub queue_max_reports: u64,
+    /// The most bytes kept in the queue; the oldest report is dropped.
+    pub queue_max_bytes: u64,
+    /// The longest a whole delivery may take (seconds), 2..=30.
+    pub timeout_seconds: u64,
+    /// The most of the collector's answer that is read.
+    pub max_response_bytes: u64,
+    /// Extended diagnostics: the most bytes of one case (a document and its neighbour).
+    pub max_case_bytes: u64,
+    /// Extended diagnostics: the most cases in one report.
+    pub max_cases_per_report: u64,
+    /// Where the queue is kept; default `<db_path>.telemetry` beside the main database.
+    pub queue_dir: Option<PathBuf>,
+    /// How often a pulse is sent (seconds), 60..=3600.
+    pub pulse_seconds: u64,
+    /// Where related services' heartbeat files (`*.heartbeat.json`) are read; default a
+    /// `companions` folder beside the main database.
+    pub companions_dir: Option<PathBuf>,
+    /// A key the collector issued, sent as `X-Prro-Enrollment`; never shown, logged or put in
+    /// a body.
+    pub enrollment_key: Option<String>,
+}
+
+impl Default for TelemetryCfg {
+    fn default() -> Self {
+        Self {
+            url: None,
+            interval_seconds: 900,
+            queue_max_reports: 200,
+            queue_max_bytes: 4 * 1024 * 1024,
+            timeout_seconds: 10,
+            max_response_bytes: 64 * 1024,
+            max_case_bytes: 256 * 1024,
+            max_cases_per_report: 5,
+            queue_dir: None,
+            pulse_seconds: 300,
+            companions_dir: None,
+            enrollment_key: None,
+        }
+    }
+}
+
+impl TelemetryCfg {
+    /// The address, when one is configured (blank counts as none).
+    pub fn url(&self) -> Option<&str> {
+        self.url.as_deref().map(str::trim).filter(|u| !u.is_empty())
+    }
+
+    pub fn clamped_interval_seconds(&self) -> u64 {
+        self.interval_seconds.clamp(300, 86_400)
+    }
+
+    pub fn clamped_timeout_seconds(&self) -> u64 {
+        self.timeout_seconds.clamp(2, 30)
+    }
+
+    pub fn clamped_pulse_seconds(&self) -> u64 {
+        self.pulse_seconds.clamp(60, 3600)
+    }
+
+    /// The queue folder for the main database at `db_path`.
+    pub fn queue_dir_for(&self, db_path: &std::path::Path) -> PathBuf {
+        if let Some(dir) = self.queue_dir.as_ref() {
+            return dir.clone();
+        }
+        let mut name = db_path.as_os_str().to_os_string();
+        name.push(".telemetry");
+        PathBuf::from(name)
+    }
 }
 
 /// `[control]` — the service's control channel (`runtime::control`).

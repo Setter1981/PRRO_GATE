@@ -21,15 +21,17 @@ members = [
     "prro-ingress-contract",
     "prro-dps-contract",
     "prro-fleet-contract",
+    # The telemetry wire contract (serde types only) between the gateway's telemetry client
+    # and the developer's collector service — both depend on it. Not one of the CS-1d
+    # boundary crates.
+    "prro-telemetry-contract",
+    # A narrow safe API over the few Win32 calls the telemetry needs (`prro` has no `unsafe`).
+    "prro_hostinfo",
     # CS-1R R2.2: `cargo xtask update-purity-closure` regenerates
     # prro-domain/purity-closure.lock. Deliberately depends ONLY on serde_json
     # (already resolved via `prro`), so it adds NO new crate to the lock and is
     # NOT in prro-domain's dependency closure (the purity gate is unaffected).
     "xtask",
-    # The telemetry wire contract (serde types only) between the gateway's telemetry client
-    # and the developer's collector service — both depend on it. Not one of the CS-1d
-    # boundary crates.
-    "prro-telemetry-contract",
     # The developer's telemetry collector service (observes only; depends on the contract,
     # never on `prro`).
     "prro-collector",
