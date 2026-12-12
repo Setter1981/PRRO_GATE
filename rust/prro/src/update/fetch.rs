@@ -344,7 +344,8 @@ mod tests {
             dir.path(),
             &release,
             &plenty,
-            Duration::from_secs(600),
+            // Long enough that only the cancel can end it this fast.
+            Duration::from_secs(20),
             &cancel,
         );
         assert!(matches!(got, Err(FetchError::Cancelled)), "{got:?}");

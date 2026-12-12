@@ -1276,6 +1276,30 @@ async fn an_interrupted_swap_is_decided_by_the_program_in_place_not_by_the_files
     );
 }
 
+/// Round-2 note: a `swapping` state without the package's hash cannot be decided — the start
+/// stops (fail closed) instead of guessing "not swapped".
+#[tokio::test(flavor = "multi_thread")]
+async fn a_swapping_state_without_the_package_hash_stops_the_start() {
+    let stand = Stand::new().await;
+    let staged = stand.stage(&gateway(), prro::update::RUNNING_VERSION, Urgency::Urgent);
+    let outcome = apply::install(
+        &stand.layout,
+        &staged,
+        &stand.options(Duration::from_secs(120), Some(Step::MovedCurrent)),
+    )
+    .await;
+    assert_eq!(outcome, InstallOutcome::Interrupted(Step::MovedCurrent));
+    let mut st = state::load(&stand.layout.state_file()).unwrap().unwrap();
+    st.package_sha256 = None;
+    state::store(&stand.layout.state_file(), &st).unwrap();
+    let r = start(&stand).await;
+    assert!(
+        matches!(&r, Err(e) if e.contains("package_sha256")),
+        "{r:?}"
+    );
+    assert_eq!(stand.phase(), Some(Phase::Swapping), "nothing decided");
+}
+
 // ─── review R2-1 (b): every fiscal fact a rollback must never lose ──────────
 
 /// A consistent copy of a database (`VACUUM INTO`, as the backup takes it).
