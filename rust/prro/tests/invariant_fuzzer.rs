@@ -6254,6 +6254,30 @@ async fn ext_postlude(
     }
 }
 
+/// D2 — does the FN have an active offline session with NO documents at all, under a shift
+/// state in which the drain's EMPTY-session finalize closes it (production's
+/// `backlog_drain::empty_session_may_close`: CREATED, OPENING, OPENED, CLOSING, CLOSED)?
+async fn closeable_empty_offline_session(ctx: &interp::FuzzCtx, shift: ShiftState) -> bool {
+    let closeable_shift = matches!(
+        shift,
+        ShiftState::Created
+            | ShiftState::Opening
+            | ShiftState::Opened
+            | ShiftState::Closing
+            | ShiftState::Closed
+    );
+    let Some(session) = ctx.active_offline_session().await else {
+        return false;
+    };
+    let docs: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM fiscal_documents WHERE offline_session_id = ?")
+            .bind(prro::db::types::DbOfflineSessionId(session))
+            .fetch_one(&ctx.pool)
+            .await
+            .expect("session document count");
+    closeable_shift && docs == 0
+}
+
 /// ONE generative step: run `op` on the (ctx, model) pair and hold EVERY per-op oracle.
 /// Returns the op's class (`None` when the dead-until-reboot gate skipped the op) so the
 /// multi-FN driver can trigger the cross-FN resync a Fault op requires.
@@ -6315,6 +6339,11 @@ async fn harness_step(
     let codes_before = ctx.consumed_codes_count().await;
     let sends_before = ctx.send_calls(); // wire send count BEFORE the op (A3 no-resend)
     let shift_before = ctx.read_shift_state().await; // real shift_state BEFORE the op
+    // D2 (operator ruling 2026-12-12): an active offline session with NO documents, under a
+    // shift state that allows it, is closed by the drain's EMPTY-session finalize (node
+    // GOING_ONLINE → ONLINE) — from such a start the go-online / drain MODE outcome is no longer
+    // a mid-transition residue, and U1 D2 below asserts it.
+    let empty_session_before = closeable_empty_offline_session(ctx, shift_before).await;
     let cohort_before = ctx.full_drain_cohort_count().await; // MH: drain re-drives ≤ cohort
     let next_lnd_before = ctx.read_next_lnd().await; // MH/B2: a drain/no-op allocates no lnd
     let doc_count_before = ctx.observed_doc_count().await; // B2: TrueNoMutation mints no row
@@ -7093,10 +7122,13 @@ async fn harness_step(
             ctx.read_shift_state().await,
             "U1 D2: model shift_state prediction diverged from node_state.shift_state on {op:?}"
         );
+        // D2: NOT a residue when the op started over a closeable empty offline session (see
+        // `closeable_empty_offline_session`) — the drain closes it and the node returns ONLINE,
+        // exactly the model's empty-backlog prediction.
         let mode_is_transition_residue = matches!(
             op,
             Op::GoOnline(_) | Op::GoOnlineWithoutBacklog | Op::Drain(_) | Op::RepeatDrain
-        );
+        ) && !empty_session_before;
         if !mode_is_transition_residue {
             assert_eq!(
                 model.mode,
