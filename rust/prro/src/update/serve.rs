@@ -115,7 +115,10 @@ where
         let text = std::fs::read_to_string(config_path)?;
         AppConfig::from_toml(&text).map_err(|e| crate::BootError::ConfigParse(e.to_string()))
     })()
-    .map_err(|e| (e.exit_code(), e.to_string()))?;
+    // A config that cannot be read or parsed is a failed boot like any other: the same words
+    // as before this module existed (`boot failed: …` — the Windows smoke test and support
+    // read the service log for them).
+    .map_err(|e| (e.exit_code(), format!("boot failed: {e}")))?;
     let layout = Layout::for_program(&cfg, options.exe.clone());
     let db = cfg.database.db_path.clone();
     let hand_over = AfterServe::HandOver {
