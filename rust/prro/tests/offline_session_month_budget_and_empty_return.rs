@@ -725,6 +725,24 @@ async fn an_offline_session_with_no_documents_returns_online_on_the_automatic_ti
         "closed by the EMPTY-session variant, and by it only"
     );
     assert_eq!(
+        (
+            audit_count(app.db(), "OFFLINE_SESSION_DRAIN_STARTED").await,
+            audit_count(app.db(), "OFFLINE_SESSION_CLOSED").await,
+        ),
+        (1, 1),
+        "the session's own OPEN → DRAINING → CLOSED rows are written"
+    );
+    let payload: String = sqlx::query_scalar(
+        "SELECT event_payload_json FROM audit_log \
+         WHERE event_type = 'OFFLINE_DRAIN_EMPTY_SESSION_CLOSED'",
+    )
+    .fetch_one(app.db())
+    .await
+    .unwrap();
+    let payload: serde_json::Value = serde_json::from_str(&payload).unwrap();
+    assert_eq!(payload["entry_reason"], "empty_session", "{payload}");
+    assert_eq!(payload["finalized"], true, "{payload}");
+    assert_eq!(
         ledger_snapshot(app.db()).await,
         before,
         "no document, no local number, no offline code, no chain-seed move, shift untouched"
