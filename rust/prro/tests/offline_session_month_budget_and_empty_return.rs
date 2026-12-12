@@ -445,6 +445,44 @@ async fn node_mode(pool: &SqlitePool) -> String {
         .unwrap()
 }
 
+async fn audit_count(pool: &SqlitePool, event_type: &str) -> i64 {
+    sqlx::query_scalar("SELECT COUNT(*) FROM audit_log WHERE event_type = ?")
+        .bind(event_type)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+/// What an empty-session close must not move: the shift (state + id), the next local number,
+/// the chain seed, the documents, the unused offline codes.
+type LedgerSnapshot = (String, Option<Vec<u8>>, i64, Option<Vec<u8>>, i64, i64);
+
+async fn ledger_snapshot(pool: &SqlitePool) -> LedgerSnapshot {
+    let (shift_state, shift_id, next_lnd, seed): (String, Option<Vec<u8>>, i64, Option<Vec<u8>>) =
+        sqlx::query_as(
+            "SELECT shift_state, current_shift_id, next_lnd, last_known_unsigned_xml_sha256 \
+             FROM node_state WHERE fiscal_number = ?",
+        )
+        .bind(FN)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    let docs: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM fiscal_documents WHERE fiscal_number = ?")
+            .bind(FN)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    let unused_codes: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM offline_codes WHERE fiscal_number = ? AND consumed_at IS NULL",
+    )
+    .bind(FN)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    (shift_state, shift_id, next_lnd, seed, docs, unused_codes)
+}
+
 /// `(state, opened_at, closed_at)` of the register's only offline session.
 async fn only_session(pool: &SqlitePool) -> (String, String, Option<String>) {
     let rows: Vec<(String, String, Option<String>)> = sqlx::query_as(
@@ -648,18 +686,18 @@ async fn an_aborted_session_does_not_count_toward_later_months() {
 /// again, the automatic loops alone (probe, drain, convergence) bring the register ONLINE,
 /// the empty session is finished, nothing is sent for it, and a sale is accepted online.
 ///
-/// RED on main (2026-12-12): after the probe and three drain + convergence ticks the node is
-/// still `GOING_ONLINE` and the session still `OPEN` — the drain's empty-backlog branch only
-/// writes `OFFLINE_DRAIN_SKIPPED_EMPTY_BACKLOG`. Ignored until the fix the planning session
-/// rules on (it changes what two frozen pins in `backlog_drain_finalize.rs` assert).
+/// Was RED on main (2026-12-12): after the probe and three drain + convergence ticks the node
+/// was still `GOING_ONLINE` and the session still `OPEN` — the drain's empty-backlog branch
+/// only wrote `OFFLINE_DRAIN_SKIPPED_EMPTY_BACKLOG`, and nothing (automatic or operator) moved
+/// a register out of that.
 #[tokio::test]
-#[ignore = "D2 RED: an empty offline session holds the register in GOING_ONLINE"]
 async fn an_offline_session_with_no_documents_returns_online_on_the_automatic_ticks_alone() {
     let (_dir, app) = boot_app().await;
     seed_online_register(app.db()).await;
     let tax = TaxService::new();
     assert_eq!(sell(&app, &tax, "online-1").await, DocState::Ack);
     let sent_before = tax.received().len();
+    let before = ledger_snapshot(app.db()).await;
 
     go_offline(&app).await;
     // Nothing is issued while offline.
@@ -670,10 +708,26 @@ async fn an_offline_session_with_no_documents_returns_online_on_the_automatic_ti
         "ONLINE",
         "an empty offline session must not hold the register in GOING_ONLINE"
     );
-    let (state, _opened_at, _closed_at) = only_session(app.db()).await;
+    let (state, _opened_at, closed_at) = only_session(app.db()).await;
+    assert_eq!(state, "CLOSED", "the empty session is closed");
+    let closed_at = closed_at.expect("a CLOSED session carries closed_at");
     assert!(
-        state == "CLOSED" || state == "ABORTED",
-        "the empty session is finished, not left active: {state}"
+        DateTime::parse_from_rfc3339(&closed_at).is_ok(),
+        "closed_at is RFC 3339: {closed_at:?}"
+    );
+    assert_eq!(
+        (
+            audit_count(app.db(), "OFFLINE_DRAIN_EMPTY_SESSION_CLOSED").await,
+            audit_count(app.db(), "OFFLINE_DRAIN_RECOVERED_FINALIZE").await,
+            audit_count(app.db(), "OFFLINE_DRAIN_COMPLETED").await,
+        ),
+        (1, 0, 0),
+        "closed by the EMPTY-session variant, and by it only"
+    );
+    assert_eq!(
+        ledger_snapshot(app.db()).await,
+        before,
+        "no document, no local number, no offline code, no chain-seed move, shift untouched"
     );
     assert_eq!(
         tax.received().len(),
@@ -691,4 +745,259 @@ async fn an_offline_session_with_no_documents_returns_online_on_the_automatic_ti
         "the register sells online again"
     );
     prro::db::invariant_scan::assert_clean(app.db()).await;
+}
+
+/// The operator went offline before the morning shift (no shift open: `CLOSED`, no current
+/// shift) and nothing was issued. The automatic ticks bring the register ONLINE without
+/// touching the shift, and the morning shift then opens online.
+#[tokio::test]
+async fn an_empty_session_with_no_open_shift_returns_online_and_the_shift_opens_online() {
+    let (_dir, app) = boot_app().await;
+    seed_register_without_shift(app.db(), NodeMode::Online).await;
+    let tax = TaxService::new();
+    let before = ledger_snapshot(app.db()).await;
+
+    go_offline(&app).await;
+    automatic_return_ticks(&app, &tax).await;
+
+    assert_eq!(node_mode(app.db()).await, "ONLINE");
+    assert_eq!(only_session(app.db()).await.0, "CLOSED");
+    assert_eq!(
+        ledger_snapshot(app.db()).await,
+        before,
+        "the shift stays CLOSED with no current shift; nothing else moved"
+    );
+    assert!(tax.received().is_empty(), "{:?}", tax.received());
+    assert_eq!(
+        audit_count(app.db(), "OFFLINE_DRAIN_EMPTY_SESSION_CLOSED").await,
+        1
+    );
+
+    let open = fiscalize(
+        &app,
+        &tax,
+        "SHIFT_OPEN",
+        r#"{"opening_sum_kop":0}"#,
+        "open-morning",
+        None,
+    )
+    .await
+    .expect("online SHIFT_OPEN");
+    assert_eq!(open.document_state, DocState::Ack, "the shift opens online");
+    assert_eq!(sell(&app, &tax, "first-sale").await, DocState::Ack);
+}
+
+// ─── D2, seeded: the drain over an empty session, state by state ───
+
+/// A register config with 20 offline codes, `node_state` in `mode` with NO shift (`CLOSED`,
+/// no current shift — the state of a register before its first shift).
+async fn seed_register_without_shift(pool: &SqlitePool, mode: NodeMode) {
+    seed_register_node(pool, mode, ShiftState::Closed).await;
+}
+
+async fn seed_register_node(pool: &SqlitePool, mode: NodeMode, shift_state: ShiftState) {
+    fn_repo::insert(
+        pool,
+        &NewFnConfig {
+            fiscal_number: FN.into(),
+            tax_number: TN.into(),
+            vat_payer_inn: None,
+            fiscal_mode: FiscalMode::Test,
+            org_name: None,
+            point_name: None,
+            org_address: None,
+            tsp_enabled: false,
+            offline_enabled: true,
+            national_check_enabled: false,
+            min_offline_codes: 0,
+            max_offline_codes: 0,
+        },
+    )
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO node_state (fiscal_number, mode, shift_state, next_lnd, \
+          backend_profile_id, transport_profile_id) VALUES (?, ?, ?, 1, 'b', 't')",
+    )
+    .bind(FN)
+    .bind(mode.as_str())
+    .bind(shift_state.as_str())
+    .execute(pool)
+    .await
+    .unwrap();
+    let codes: Vec<String> = (0..20).map(|i| format!("code-{i}")).collect();
+    prro::admin::seed_dps_offline_codes(pool, FN, &codes)
+        .await
+        .expect("seed offline codes");
+}
+
+async fn seed_session(pool: &SqlitePool, state: &str) -> OfflineSessionId {
+    let id = OfflineSessionId::new();
+    sqlx::query(
+        "INSERT INTO offline_sessions (offline_session_id, fiscal_number, state, opened_at) \
+         VALUES (?, ?, ?, '2026-12-01T08:00:00+00:00')",
+    )
+    .bind(DbOfflineSessionId(id))
+    .bind(FN)
+    .bind(state)
+    .execute(pool)
+    .await
+    .unwrap();
+    id
+}
+
+async fn session_state(pool: &SqlitePool, id: OfflineSessionId) -> String {
+    sqlx::query_scalar("SELECT state FROM offline_sessions WHERE offline_session_id = ?")
+        .bind(DbOfflineSessionId(id))
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+/// One supervisor drain tick (the scheduled entry), against a tax service that records.
+async fn one_drain_tick(app: &App, tax: &TaxService) {
+    let ctx = signing_ctx();
+    let fn_sign = fn_sign();
+    let view = RuntimeView {
+        dps: tax,
+        signing_ctx: &ctx,
+        fn_sign: &fn_sign,
+    };
+    app.drain_offline_backlog_scheduled(FN, &view)
+        .await
+        .expect("drain tick");
+}
+
+/// `(node mode, session state, EMPTY_SESSION_CLOSED, RECOVERED_FINALIZE, COMPLETED, wire calls)`
+/// after one drain tick over a GOING_ONLINE register whose `session_state` session has NO
+/// documents, with the node's shift in `shift`.
+async fn drain_over_empty_session(
+    shift: ShiftState,
+    session: &str,
+) -> (String, String, i64, i64, i64, usize) {
+    let (_dir, app) = boot_app().await;
+    seed_register_node(app.db(), NodeMode::GoingOnline, shift).await;
+    let id = seed_session(app.db(), session).await;
+    let tax = TaxService::new();
+    one_drain_tick(&app, &tax).await;
+    (
+        node_mode(app.db()).await,
+        session_state(app.db(), id).await,
+        audit_count(app.db(), "OFFLINE_DRAIN_EMPTY_SESSION_CLOSED").await,
+        audit_count(app.db(), "OFFLINE_DRAIN_RECOVERED_FINALIZE").await,
+        audit_count(app.db(), "OFFLINE_DRAIN_COMPLETED").await,
+        tax.received().len(),
+    )
+}
+
+/// Supersedes `backlog_drain_finalize::w12_crash_recovery_skips_when_session_open_with_zero_docs`,
+/// which pinned the defect itself (zero documents ⇒ skip, for ever). What it really protected
+/// stays: the crash-recovery finalize does not fire. The OPEN zero-document session is closed
+/// by the EMPTY-session variant only, with its own audit row, and nothing is sent.
+#[tokio::test]
+async fn an_open_session_with_no_documents_is_closed_by_the_empty_variant_only_and_sends_nothing() {
+    assert_eq!(
+        drain_over_empty_session(ShiftState::Opened, "OPEN").await,
+        ("ONLINE".into(), "CLOSED".into(), 1, 0, 0, 0)
+    );
+}
+
+/// Supersedes `backlog_drain_finalize::w12_crash_recovery_skips_when_session_draining_with_zero_docs`
+/// (a session left DRAINING with no documents — e.g. a crash mid-way through an older two-step
+/// close): closed by the EMPTY-session variant only — never by the crash-recovery finalize —
+/// and nothing is sent.
+#[tokio::test]
+async fn a_draining_session_with_no_documents_is_closed_by_the_empty_variant_only_and_sends_nothing(
+) {
+    assert_eq!(
+        drain_over_empty_session(ShiftState::Opened, "DRAINING").await,
+        ("ONLINE".into(), "CLOSED".into(), 1, 0, 0, 0)
+    );
+}
+
+/// Every shift state, decided: an empty session is closed (register ONLINE, shift untouched)
+/// under the states where nothing of the shift is the drain's to confirm, and is left on
+/// today's skip under the pending-drain states (they imply offline documents), manual
+/// reconciliation (the operator's) and ERROR (ruling).
+#[tokio::test]
+async fn an_empty_session_closes_under_every_shift_state_that_allows_it_and_only_those() {
+    let closed = ("ONLINE".to_string(), "CLOSED".to_string(), 1, 0, 0, 0);
+    let kept = ("GOING_ONLINE".to_string(), "OPEN".to_string(), 0, 0, 0, 0);
+    for (shift, expected) in [
+        (ShiftState::Created, &closed),
+        (ShiftState::Opening, &closed),
+        (ShiftState::Opened, &closed),
+        (ShiftState::Closing, &closed),
+        (ShiftState::Closed, &closed),
+        (ShiftState::OpenedLocalPendingDrain, &kept),
+        (ShiftState::ClosingLocalPendingDrain, &kept),
+        (ShiftState::RequiresManualReconciliation, &kept),
+        (ShiftState::Error, &kept),
+    ] {
+        assert_eq!(
+            &drain_over_empty_session(shift, "OPEN").await,
+            expected,
+            "shift {}",
+            shift.as_str()
+        );
+    }
+}
+
+/// What the superseded pins really protected, kept as its own pin: the crash-recovery
+/// finalize never closes a session THAT HAS documents on a vacuous "all ACK" (a DRAINING
+/// session whose only document is not an offline-mode one — zero offline documents, all of
+/// them "ACK"), and the EMPTY-session variant never takes a session that has a document.
+#[tokio::test]
+async fn crash_recovery_never_finalizes_a_session_with_documents_on_a_vacuous_all_ack() {
+    let (_dir, app) = boot_app().await;
+    seed_register_node(app.db(), NodeMode::GoingOnline, ShiftState::Opened).await;
+    let shift_id = ShiftId::new();
+    sqlx::query(
+        "INSERT INTO shifts (shift_id, fiscal_number, serial, state, open_mode, \
+            cash_balance_kop, opened_by_cashier_id) VALUES (?, ?, 1, 'OPENED', 'ONLINE', 0, ?)",
+    )
+    .bind(DbShiftId(shift_id))
+    .bind(FN)
+    .bind(CASHIER)
+    .execute(app.db())
+    .await
+    .unwrap();
+    let session = seed_session(app.db(), "DRAINING").await;
+    sqlx::query(
+        "INSERT INTO fiscal_documents( \
+            document_id, request_id, fiscal_number, shift_id, lnd, doc_type, state, \
+            backend_profile_id, transport_profile_id, fs_mode, business_ts, \
+            payload_json, payload_sha256_canonical, signed_by_cashier_id, \
+            offline_session_id, server_fiscal_no \
+         ) VALUES (?, ?, ?, ?, 1, 'SELL', 'ACK', 'b', 't', 'ONLINE', \
+            '2026-12-01T08:00:00+00:00', '{}', ?, ?, ?, 'SFN-1')",
+    )
+    .bind(prro::db::types::DbDocumentId(
+        prro::db::models::ids::DocumentId::new(),
+    ))
+    .bind(RequestId::new().as_bytes().to_vec())
+    .bind(FN)
+    .bind(DbShiftId(shift_id))
+    .bind(vec![0u8; 32])
+    .bind(CASHIER)
+    .bind(DbOfflineSessionId(session))
+    .execute(app.db())
+    .await
+    .unwrap();
+    let tax = TaxService::new();
+    one_drain_tick(&app, &tax).await;
+
+    assert_eq!(
+        (
+            node_mode(app.db()).await,
+            session_state(app.db(), session).await,
+            audit_count(app.db(), "OFFLINE_DRAIN_RECOVERED_FINALIZE").await,
+            audit_count(app.db(), "OFFLINE_DRAIN_EMPTY_SESSION_CLOSED").await,
+            audit_count(app.db(), "OFFLINE_DRAIN_SKIPPED_EMPTY_BACKLOG").await,
+            tax.received().len(),
+        ),
+        ("GOING_ONLINE".into(), "DRAINING".into(), 0, 0, 1, 0),
+        "a session with a document is neither crash-recovered on a vacuous all-ACK nor \
+         closed as empty"
+    );
 }
