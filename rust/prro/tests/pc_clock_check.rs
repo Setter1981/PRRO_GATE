@@ -817,6 +817,33 @@ async fn the_service_judges_by_the_clamped_threshold_and_warns_of_any_clamp() {
     }
 }
 
+/// An interval under the minimum (300 s) is clamped, and the CLAMPED interval is the one the
+/// running loop keeps: `interval_seconds = 1` asks once at start and not again within 2.5 s.
+/// Mutation diff gate: `ClockCheckCfg::clamped_interval_seconds` → `(1, _)` asked every
+/// second.
+#[tokio::test]
+async fn the_service_checks_no_more_often_than_the_clamped_interval() {
+    let stub = MockServer::start().await;
+    Mock::given(any())
+        .respond_with(ServerClock(Arc::new(Mutex::new(Utc::now()))))
+        .mount(&stub)
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    let app = boot(
+        dir.path(),
+        &format!("command_url = \"{}/fs/cmd\"", stub.uri()),
+        "[clock_check]\ninterval_seconds = 1\n",
+    )
+    .await;
+    let check = ClockCheck::default();
+    // Never "done": the loop runs the whole 2.5 s.
+    let (_, log) =
+        run_the_service_loop(&app, &check, Duration::from_millis(2_500), |_| false).await;
+    assert_eq!(check.status().last.unwrap().verdict, Verdict::OnTime);
+    assert_eq!(stub.received_requests().await.unwrap().len(), 1);
+    assert_eq!(log.warnings(CLAMP_WARNING), 1, "{}", log.text());
+}
+
 /// The command client as the service builds it caps the whole exchange at
 /// [`MAX_ROUND_TRIP`] (10 s), not at the client's default 30 s: a tax service that does not
 /// answer gives "no verdict" after 10 s. Mutation diff gate: the `timeout` field deleted.
