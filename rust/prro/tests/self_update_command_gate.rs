@@ -274,6 +274,54 @@ fn resolve_is_the_way_out_of_a_refused_rollback() {
     assert_eq!(n, 3);
 }
 
+/// The resolution is named as the operator typed it — in the answer the command prints, in
+/// its refusal, and in its CRITICAL audit row.
+#[test]
+fn resolve_names_the_resolution_in_its_answer_refusal_and_audit_row() {
+    let k = kit("", true);
+    let c = k.cfg.to_str().unwrap().to_string();
+    let v = prro::update::RUNNING_VERSION;
+    set_state(&k, "confirmed", 1);
+    for word in ["retry", "confirm"] {
+        let flag = format!("--{word}");
+        let o = run(&k, &["admin", "update", "resolve", "--config", &c, &flag]);
+        assert!(!o.status.success(), "{}", text(&o));
+        assert!(
+            text(&o).contains(&format!(
+                "`resolve --{word}` applies to a refused rollback"
+            )),
+            "{}",
+            text(&o)
+        );
+    }
+    for (word, to) in [("retry", "awaiting_confirmation"), ("confirm", "confirmed")] {
+        set_state(&k, "rollback_refused", 3);
+        let flag = format!("--{word}");
+        let o = run(&k, &["admin", "update", "resolve", "--config", &c, &flag]);
+        assert!(o.status.success(), "{}", text(&o));
+        let answer = format!("UPDATE_RESOLVED {word} rollback_refused -> {to} ({v})");
+        assert!(
+            String::from_utf8_lossy(&o.stdout).contains(&answer),
+            "{answer:?} not in: {}",
+            text(&o)
+        );
+    }
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let audited: Vec<String> = rt.block_on(async {
+        let pool = prro::db::open_pool_no_migrate(&k.db).await.unwrap();
+        let rows = sqlx::query_scalar(
+            "SELECT json_extract(event_payload_json, '$.resolution') FROM audit_log \
+             WHERE event_type = 'UPDATE_RESOLVED' ORDER BY audit_id",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        pool.close().await;
+        rows
+    });
+    assert_eq!(audited, ["retry", "confirm"]);
+}
+
 /// FACT (sqlx, no `ignore_missing` anywhere): a program refuses a database that holds a
 /// migration it does not know — the previous program cannot run on a ledger the new one
 /// migrated forward.

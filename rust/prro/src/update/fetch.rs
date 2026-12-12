@@ -633,6 +633,56 @@ mod tests {
         assert!(!part.exists());
     }
 
+    /// The free space asked for, exactly: what is still to download plus 64 MiB (a `.part`
+    /// already there counts as downloaded). One byte less — refused before the source is
+    /// asked, saying how much was needed; exactly that much — the download goes ahead.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_free_space_asked_for_is_the_rest_of_the_package_plus_64_mib() {
+        const MIB64: u64 = 64 * 1024 * 1024;
+        let bytes = package_bytes();
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/pkg"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(bytes.clone()))
+            .mount(&server)
+            .await;
+        let url = format!("{}/pkg", server.uri());
+        let size = bytes.len() as u64;
+        for have in [0usize, 1000] {
+            let dir = tempfile::tempdir().unwrap();
+            let release = release_for(&bytes);
+            if have > 0 {
+                let part = crate::update::state::with_suffix(
+                    &staged_package_path(dir.path(), &release),
+                    ".part",
+                );
+                std::fs::write(&part, &bytes[..have]).unwrap();
+            }
+            let needed = size - have as u64 + MIB64;
+            let (u, s, r) = (url.clone(), dir.path().to_path_buf(), release.clone());
+            let short = tokio::task::spawn_blocking(move || {
+                let space = move |_: &Path| -> std::io::Result<u64> { Ok(needed - 1) };
+                download(&u, &s, &r, &space, T, &NOT_CANCELLED)
+            })
+            .await
+            .unwrap();
+            assert!(
+                matches!(short, Err(FetchError::NoSpace { needed: n, available: a, .. })
+                    if n == needed && a == needed - 1),
+                "have {have}: {short:?}"
+            );
+            let (u, s, r) = (url.clone(), dir.path().to_path_buf(), release.clone());
+            let exact = tokio::task::spawn_blocking(move || {
+                let space = move |_: &Path| -> std::io::Result<u64> { Ok(needed) };
+                download(&u, &s, &r, &space, T, &NOT_CANCELLED)
+            })
+            .await
+            .unwrap();
+            let got = exact.unwrap_or_else(|e| panic!("have {have}: {e}"));
+            assert_eq!(std::fs::read(got).unwrap(), bytes);
+        }
+    }
+
     #[test]
     fn no_download_without_free_space() {
         let bytes = package_bytes();
