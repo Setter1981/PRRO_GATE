@@ -77,6 +77,37 @@ async fn damage_an_index(db: &Path) {
     assert_ne!(full, ["ok"], "the full check must see it");
 }
 
+/// The old program reads up to 1 MiB of the new one's output for the verdict line: a verdict
+/// after half a megabyte of other output (a later version that logs to stdout) is still read.
+#[cfg(unix)]
+#[test]
+fn a_verdict_after_long_output_is_still_read() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let version = prro::update::RUNNING_VERSION;
+    let program = dir.path().join("prro-new");
+    std::fs::write(
+        &program,
+        format!(
+            "#!/bin/sh\nhead -c 524288 /dev/zero | tr '\\000' 'x'\necho\n\
+             echo 'PRRO_UPDATE_PREFLIGHT {{\"contract\":1,\"ok\":true,\"version\":\"{version}\",\
+             \"stage\":\"done\",\"error\":null,\"main_schema\":1,\"secure_schema\":1}}'\n"
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let v = prro::update::apply::run_preflight_child(
+        &program,
+        &dir.path().join("prro.toml"),
+        &dir.path().join("m.db"),
+        &dir.path().join("s.db"),
+        std::time::Duration::from_secs(30),
+        version.parse().unwrap(),
+    )
+    .expect("the verdict after the long output is read");
+    assert!(v.ok, "{v:?}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn the_real_preflight_refuses_a_copy_only_the_full_check_finds_damaged() {
     let dir = tempfile::tempdir().unwrap();

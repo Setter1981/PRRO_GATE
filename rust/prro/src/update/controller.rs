@@ -951,6 +951,43 @@ mod tests {
         }
     }
 
+    /// What the supervisor starts the loop by: the config's switch, as written.
+    #[test]
+    fn enabled_is_the_configs_switch() {
+        assert!(controller(true).1.enabled());
+        assert!(!controller(false).1.enabled());
+    }
+
+    /// The loop asks for the install of a staged release by itself once the rules allow it —
+    /// and only once: a later check, the install already asked for, does not ask again.
+    #[tokio::test]
+    async fn the_loop_asks_for_the_install_of_a_staged_release_once() {
+        // Updates off: each check refuses at once, without the network.
+        let (_dir, c) = controller(false);
+        attach(&c, Snapshot::default()).await;
+        c.set_staged(Some(staged(Urgency::Urgent)));
+        let (stop, rx) = watch::channel(false);
+        c.check_soon();
+        let looping = c.clone().spawn_loop(rx);
+        tokio::time::timeout(Duration::from_secs(10), c.install_requested())
+            .await
+            .expect("the loop asked for the install");
+        let asked = c.status().last_result.unwrap_or_default();
+        assert!(asked.starts_with("installing 9.0.0"), "{asked}");
+        let first = c.status().last_check;
+        c.check_soon();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while c.status().last_check == first {
+            assert!(tokio::time::Instant::now() < deadline, "no second check");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let last = c.status().last_result.unwrap_or_default();
+        assert!(last.contains("updates are disabled"), "asked again: {last}");
+        stop.send_replace(true);
+        looping.await.unwrap().unwrap();
+    }
+
     #[tokio::test]
     async fn install_without_a_staged_release_or_a_serving_service_is_refused() {
         let (_dir, c) = controller(true);

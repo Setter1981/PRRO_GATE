@@ -249,6 +249,13 @@ fn file_size(p: &Path) -> u64 {
     std::fs::metadata(p).map(|m| m.len()).unwrap_or(0)
 }
 
+/// The free space an install asks for before its backups: each database twice (its backup
+/// and the pre-flight's copy of it) and the margin.
+fn backup_space_needed(layout: &Layout) -> u64 {
+    2 * (file_size(&layout.db_path) + file_size(&layout.secure_db_path))
+        + super::fetch::FREE_SPACE_MARGIN_BYTES
+}
+
 /// Remove a database copy and the files SQLite and the process lock leave beside it.
 fn remove_db_copy(p: &Path) {
     for suffix in ["", "-wal", "-shm", ".pid", ".serve.lock", ".admin.lock"] {
@@ -332,8 +339,7 @@ async fn install_locked(
         )
         .await;
     }
-    let needed = 2 * (file_size(&layout.db_path) + file_size(&layout.secure_db_path))
-        + super::fetch::FREE_SPACE_MARGIN_BYTES;
+    let needed = backup_space_needed(layout);
     match super::fetch::available_space(&backups) {
         Ok(available) if available >= needed => {}
         Ok(available) => {
@@ -1238,4 +1244,44 @@ fn put_previous_back(layout: &Layout) -> std::io::Result<()> {
     std::fs::rename(layout.previous(), &layout.exe)?;
     state::sync_dir_of(&layout.exe);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn layout(dir: &Path, exe: &str) -> Layout {
+        Layout {
+            exe: dir.join(exe),
+            staging_dir: dir.join("updates"),
+            db_path: dir.join("main.db"),
+            secure_db_path: dir.join("secure.db"),
+        }
+    }
+
+    /// The new program keeps the program's extension (Windows runs `prro.new.exe` as what it
+    /// is); a program without one gets `.new`.
+    #[test]
+    fn the_incoming_program_keeps_the_extension() {
+        let dir = Path::new("/srv/prro/bin");
+        assert_eq!(
+            layout(dir, "prro.exe").incoming(),
+            dir.join("prro.new.exe")
+        );
+        assert_eq!(layout(dir, "prro").incoming(), dir.join("prro.new"));
+    }
+
+    /// An install asks room for each database twice (its backup and the pre-flight's copy)
+    /// plus 64 MiB, exactly; a database not there yet counts as empty.
+    #[test]
+    fn an_install_asks_room_for_each_database_twice_and_the_margin() {
+        const MIB64: u64 = 64 * 1024 * 1024;
+        let dir = tempfile::tempdir().unwrap();
+        let l = layout(dir.path(), "prro");
+        std::fs::write(&l.db_path, vec![0u8; 3000]).unwrap();
+        std::fs::write(&l.secure_db_path, vec![0u8; 500]).unwrap();
+        assert_eq!(backup_space_needed(&l), 2 * 3500 + MIB64);
+        std::fs::remove_file(&l.secure_db_path).unwrap();
+        assert_eq!(backup_space_needed(&l), 2 * 3000 + MIB64);
+    }
 }

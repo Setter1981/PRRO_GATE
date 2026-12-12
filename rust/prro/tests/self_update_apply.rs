@@ -526,6 +526,52 @@ async fn every_kind_of_preflight_failure_changes_nothing() {
     assert!(!events.iter().any(|e| e == "UPDATE_SWAPPED"));
 }
 
+/// A new program that passes its pre-flight but is gone when it is to be renamed into place
+/// (it removes itself): the install stops with the current program where it was, no
+/// `.previous` is left (it would later be taken for the trace of a swap), and the pre-flight's
+/// database copies are not left in the staging directory.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_program_gone_at_the_swap_leaves_no_previous_and_no_copies() {
+    let stand = Stand::new().await;
+    let version = prro::update::RUNNING_VERSION;
+    let vanishing = stand.stub(
+        "vanishing",
+        &format!(
+            "rm -f \"$0\"\necho 'PRRO_UPDATE_PREFLIGHT {{\"contract\":1,\"ok\":true,\
+             \"version\":\"{version}\",\"stage\":\"done\",\"error\":null,\"main_schema\":1,\
+             \"secure_schema\":1}}'"
+        ),
+    );
+    let staged = stand.stage(&vanishing, version, Urgency::Urgent);
+    let outcome = apply::install(
+        &stand.layout,
+        &staged,
+        &stand.options(Duration::from_secs(30), None),
+    )
+    .await;
+    match &outcome {
+        InstallOutcome::NotInstalled(reason) => assert!(
+            reason.contains("renaming the new program into place"),
+            "{reason}"
+        ),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(stand.exe_bytes(), OLD_PROGRAM, "the current program stays");
+    assert!(
+        !stand.layout.previous().exists(),
+        "no .previous is left behind"
+    );
+    let copies: Vec<String> = std::fs::read_dir(&stand.layout.staging_dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with("preflight-"))
+        .collect();
+    assert!(copies.is_empty(), "the pre-flight's copies are left: {copies:?}");
+    assert_eq!(stand.phase(), Some(Phase::NotInstalled));
+    assert_eq!(start(&stand).await, Ok(StartAction::Proceed));
+}
+
 // ─── the rules, again, after the stop ───────────────────────────────────────
 
 #[tokio::test(flavor = "multi_thread")]
