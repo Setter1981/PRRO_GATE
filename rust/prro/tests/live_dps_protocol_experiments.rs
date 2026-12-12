@@ -168,6 +168,9 @@ const CODE_REQUEST_RPCS: u32 = 2;
 const Z_FALLBACK_RPCS: u32 = 2;
 /// E9: preflight, shift open, S1, `lastChk`, S2, `statusRro`, closing (+ second Z).
 const E9_CAP: u32 = PREFLIGHT_RPCS + 1 + 1 + 1 + 1 + 1 + CLOSING_RPCS + Z_FALLBACK_RPCS;
+/// E9b: preflight, shift open, one sale, closing with a Z by key 2 first (+ a key-1 Z
+/// after a clear refusal).
+const E9B_CAP: u32 = PREFLIGHT_RPCS + 1 + 1 + CLOSING_RPCS + Z_FALLBACK_RPCS;
 /// E3a: preflight, [code request], shift open, sale, final `statusRro` + `lastChk`.
 const E3A_CAP: u32 = PREFLIGHT_RPCS + 1 + 1 + 2;
 /// E3b: preflight, BEGIN, sale 1, sale 2, END, closing (+ END).
@@ -1158,13 +1161,25 @@ impl Run {
         let sign = self.fn_sign()?;
         let r = self.channel()?.status_rro(&sign).await;
         match &r {
-            Ok(s) => self.note(&[
-                ("event", "STATUS".into()),
-                ("label", label.into()),
-                ("open_shift", s.open_shift.to_string()),
-                ("online", s.online.to_string()),
-                ("last_signer", s.last_signer.clone()),
-            ]),
+            Ok(s) => {
+                let is_key2 = self
+                    .ski2
+                    .as_deref()
+                    .map(|k2| same_key_id(&s.last_signer, k2).to_string())
+                    .unwrap_or_default();
+                self.note(&[
+                    ("event", "STATUS".into()),
+                    ("label", label.into()),
+                    ("open_shift", s.open_shift.to_string()),
+                    ("online", s.online.to_string()),
+                    ("last_signer", s.last_signer.clone()),
+                    (
+                        "last_signer_is_key1",
+                        same_key_id(&s.last_signer, &self.ski1).to_string(),
+                    ),
+                    ("last_signer_is_key2", is_key2),
+                ])
+            }
             Err(e) => self.note(&[
                 ("event", "STATUS".into()),
                 ("label", label.into()),
@@ -2469,6 +2484,62 @@ async fn e9_body(run: &mut Run) -> Result<(), String> {
     Ok(())
 }
 
+// ─── E9b — a Z signed by another senior cashier ─────────────────────────────
+
+/// **E9b — may a senior cashier close (Z) a shift another cashier opened?**
+///
+/// Keys exactly as E9: key 1 = `PRRO_LIVE_DPS_JKS_PATH`/`_PASS` (opens the shift, signs
+/// the sale and every read), key 2 = `PRRO_LIVE_EXPERIMENT_KEY2_PATH`/`_PASS` (required;
+/// refused before any message if it cannot be opened, has no certificate, or has key 1's
+/// subject key id).
+///
+/// Messages, in order (cap 13):
+/// 1. `statusRro`, `lastChk` (preflight: shift closed, online).
+/// 2. SHIFT_OPEN signed by key 1 (DI 0).
+/// 3. SALE signed by key 1 (DI 1, 1.00 UAH) — the Z has a turnover.
+/// 4. Closing: `statusRro`; ≤3 `lastChk`; **Z signed by key 2** (DI 2, 1 sale); only after
+///    a clear refusal: `lastChk` + a second Z signed by key 1; `statusRro` (its line logs
+///    `last_signer` and whether it is key 1 or key 2); `lastChk`.  Each Z has a
+///    `Z_ATTEMPT` line with the signer and the full answer (code and message).
+///
+/// Confirms "a senior cashier can close a shift opened by another cashier": the Z by
+/// key 2 is accepted.  Leaves: closed (by key 2, or by key 1 after a refusal).
+#[tokio::test]
+#[ignore = "LIVE tax-service experiment: --features live-dps, --ignored, PRRO_LIVE_DPS=1, PRRO_LIVE_EXPERIMENT=<test name>"]
+async fn live_e9b_z_signed_by_another_senior() {
+    let Some(mut run) = Run::arm("live_e9b_z_signed_by_another_senior") else {
+        return;
+    };
+    run.load_key2();
+    run.connect(E9B_CAP).await;
+    run.preflight(false, false).await;
+    let body = AssertUnwindSafe(e9b_body(&mut run)).catch_unwind().await;
+    run.close_and_finish(body).await;
+}
+
+async fn e9b_body(run: &mut Run) -> Result<(), String> {
+    run.note(&[
+        ("event", "E9B_KEYS".into()),
+        ("key1_ski", run.ski1.clone()),
+        ("key2_ski", run.ski2.clone().unwrap_or_default()),
+    ]);
+    run.open_shift().await?;
+    // From here the closing Z is signed by key 2 first, by key 1 only after a refusal.
+    run.z_first = Signer::Key2;
+    run.z_fallback = Some(Signer::Key1);
+    let prev = run.expected_tip;
+    let sale = run.build_sale(prev).await?;
+    let out = run.send("E9b sale signed by key 1", &sale).await?;
+    run.record_sale(&sale, &out);
+    if !matches!(out.answer, Answer::Ok(_)) {
+        return Err(format!(
+            "the sale was not accepted ({}); the closing still tries the Z by key 2",
+            answer_summary(&out.answer)
+        ));
+    }
+    Ok(())
+}
+
 // ─── E3 — documents signed long after their own time (two phases) ───────────
 
 /// **E3a — get codes, open a shift, one online sale, and LEAVE THE SHIFT OPEN.**
@@ -3017,6 +3088,7 @@ fn caps_are_the_documented_numbers() {
     assert_eq!(E2_CAP_WITH_CODE_REQUEST, 18);
     assert_eq!(CLEANUP_CAP, 11);
     assert_eq!(E9_CAP, 16);
+    assert_eq!(E9B_CAP, 13);
     assert_eq!((E3A_CAP, E3A_CAP + CODE_REQUEST_RPCS), (6, 8));
     assert_eq!(E3B_CAP, 15);
     assert_eq!((E4_CAP, E4_CAP + CODE_REQUEST_RPCS), (18, 20));
