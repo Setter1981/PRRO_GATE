@@ -17,6 +17,12 @@
   because both builds are TEST builds (feature test-support: PRRO_TEST_RELEASE_PUBLIC_KEY).
   A shipped build has no such switch.
 
+  NOT covered (known gap): the ROLLBACK under a service - a new program that passes the
+  pre-flight but then fails to start, so the start counts attempts and puts the old program
+  and database back; and the 300-second deadline of the start-again helper (`prro service
+  start-again` giving up when the service never reaches "stopped"). Only the good update and
+  a package that fails the pre-flight are run here.
+
 .PARAMETER OldExe
   The gateway build that runs first (version N), built with --features test-support.
 

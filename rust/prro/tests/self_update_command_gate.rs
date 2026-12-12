@@ -287,9 +287,7 @@ fn resolve_names_the_resolution_in_its_answer_refusal_and_audit_row() {
         let o = run(&k, &["admin", "update", "resolve", "--config", &c, &flag]);
         assert!(!o.status.success(), "{}", text(&o));
         assert!(
-            text(&o).contains(&format!(
-                "`resolve --{word}` applies to a refused rollback"
-            )),
+            text(&o).contains(&format!("`resolve --{word}` applies to a refused rollback")),
             "{}",
             text(&o)
         );

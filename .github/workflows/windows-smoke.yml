@@ -10,6 +10,12 @@ name: windows-smoke
 # inactivity since October 2026. The first real Windows build (2026-12-06) died on
 # `prro.exe --help` with a main-thread stack overflow (fixed in rust/prro/build.rs).
 #
+# Then the self-update (scripts/windows/update-smoke.ps1, bd PRRO_GATE-h9h): a running gateway
+# takes a signed later version of itself, replaces its own prro.exe and comes back; a package
+# that fails the pre-flight changes nothing — as a console process and as a Windows service.
+# No Windows machine had executed that code before; its first run found that an update could
+# never be installed there (the copied program was flushed through a read-only handle).
+#
 # NOT a required check: path-filtered, so a docs-only PR never waits for it.
 on:
   push:
@@ -42,7 +48,10 @@ jobs:
   smoke:
     name: gateway runs on windows (smoke)
     runs-on: windows-latest
-    timeout-minutes: 40
+    # 40 for the gateway smokes; +30 for the update smoke: two more builds of the prro crate
+    # alone (test-support adds no dependency feature, so the cached dependencies are reused)
+    # and two runs of the script (each waits up to 3 min for the install, normally far less).
+    timeout-minutes: 70
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
       - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable
@@ -60,3 +69,54 @@ jobs:
       - name: The kit installs the gateway as a service
         shell: powershell
         run: ./scripts/windows/kit-service-smoke.ps1 -Exe rust/target/debug/prro.exe
+      # The update smoke needs TEST builds (feature test-support: the test release key
+      # switch), in the DEBUG profile — test-support in an optimised build is a compile
+      # error by design. Version N is this source; N+1 is the same source with the patch
+      # number of rust/prro/Cargo.toml raised by one, built without --locked (the lockfile's
+      # own entry for prro changes) and both files put back in `finally`, so no later step
+      # sees the bump. The programs are copied aside (the second build overwrites the first),
+      # into RUNNER_TEMP — outside the cached target dir, emptied after the job.
+      # The target triple is the host's (no --target here), which is what build.rs records
+      # as the gateway's BUILD_TARGET; `prro version` does not print it.
+      - name: Build the update smoke's programs (version N, N+1, the release tool)
+        working-directory: rust
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $out = Join-Path $env:RUNNER_TEMP 'update-smoke'
+          New-Item -ItemType Directory -Force -Path $out | Out-Null
+          $target = ((rustc -vV) | Select-String '^host: (\S+)').Matches[0].Groups[1].Value
+          if (-not $target) { throw 'rustc -vV names no host triple' }
+          $manifest = 'prro/Cargo.toml'
+          $text = [IO.File]::ReadAllText((Join-Path $PWD $manifest))
+          $m = [regex]::Match($text, '(?m)^version = "(\d+)\.(\d+)\.(\d+)"')
+          if (-not $m.Success) { throw "no version line in $manifest" }
+          $old = '{0}.{1}.{2}' -f $m.Groups[1].Value, $m.Groups[2].Value, $m.Groups[3].Value
+          $new = '{0}.{1}.{2}' -f $m.Groups[1].Value, $m.Groups[2].Value, ([int]$m.Groups[3].Value + 1)
+          Write-Host "version N = $old, N+1 = $new, target = $target"
+          cargo build -p prro --bin prro --example update_sign --features test-support --locked
+          if ($LASTEXITCODE -ne 0) { throw "the build of version $old failed" }
+          Copy-Item target/debug/prro.exe (Join-Path $out 'prro-old.exe')
+          Copy-Item target/debug/examples/update_sign.exe (Join-Path $out 'update_sign.exe')
+          try {
+            $bumped = $text.Remove($m.Index, $m.Length).Insert($m.Index, "version = `"$new`"")
+            [IO.File]::WriteAllText((Join-Path $PWD $manifest), $bumped)
+            cargo build -p prro --bin prro --features test-support
+            if ($LASTEXITCODE -ne 0) { throw "the build of version $new failed" }
+            Copy-Item target/debug/prro.exe (Join-Path $out 'prro-new.exe')
+          } finally {
+            git checkout -- prro/Cargo.toml Cargo.lock
+          }
+          git diff --quiet -- prro/Cargo.toml Cargo.lock
+          if ($LASTEXITCODE -ne 0) { throw 'prro/Cargo.toml / Cargo.lock were not put back' }
+          "PRRO_SMOKE_BIN=$out" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "PRRO_SMOKE_NEW_VERSION=$new" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "PRRO_SMOKE_TARGET=$target" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+      - name: Update smoke (console)
+        shell: pwsh
+        run: ./scripts/windows/update-smoke.ps1 -OldExe "$env:PRRO_SMOKE_BIN/prro-old.exe" -NewExe "$env:PRRO_SMOKE_BIN/prro-new.exe" -SignExe "$env:PRRO_SMOKE_BIN/update_sign.exe" -ExampleConfig rust/prro/etc/prro.example.toml -NewVersion $env:PRRO_SMOKE_NEW_VERSION -Target $env:PRRO_SMOKE_TARGET
+      # Under the service manager (the hosted runner is an administrator). Its own ports: the
+      # console run's loopback HTTP server may still hold its port in TIME_WAIT.
+      - name: Update smoke (Windows service)
+        shell: pwsh
+        run: ./scripts/windows/update-smoke.ps1 -Service -Port 18190 -HttpPort 18191 -OldExe "$env:PRRO_SMOKE_BIN/prro-old.exe" -NewExe "$env:PRRO_SMOKE_BIN/prro-new.exe" -SignExe "$env:PRRO_SMOKE_BIN/update_sign.exe" -ExampleConfig rust/prro/etc/prro.example.toml -NewVersion $env:PRRO_SMOKE_NEW_VERSION -Target $env:PRRO_SMOKE_TARGET
