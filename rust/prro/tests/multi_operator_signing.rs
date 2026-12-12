@@ -513,4 +513,72 @@ async fn a_single_operator_register_refuses_an_unknown_cashier() {
 fn the_refusals_are_422() {
     assert_eq!(http_status_for_error_code("CASHIER_NOT_REGISTERED"), 422);
     assert_eq!(http_status_for_error_code("CASHIER_KEY_UNAVAILABLE"), 422);
+    assert_eq!(http_status_for_error_code("CASHIER_KEY_CHANGING"), 422);
+}
+
+// ── the opener's key must be the one in force in the database (`cashier_keys`) ──────────────
+
+/// The cashier's key was switched in the database (a renewed key) and the registry the write
+/// path holds has not taken it yet: his SHIFT_OPEN is refused before anything is minted — a
+/// shift opened with the old key would be continued with the new one after a restart (`-2`).
+#[tokio::test]
+async fn a_shift_open_with_a_key_the_database_no_longer_names_is_refused() {
+    let (app, _registry, wp) = stand(&[("OP-A", valid()), ("OP-B", valid())]).await;
+    let row = ops_repo::find_active_operator(app.db_secure(), FN, "OP-B")
+        .await
+        .unwrap()
+        .unwrap();
+    let pass = Coding::encode(b"renewed").unwrap();
+    assert!(ops_repo::stage_next_key(
+        app.db_secure(),
+        row.id,
+        "/tmp/OP-B-renewed.dat",
+        &pass,
+        NOW,
+        None
+    )
+    .await
+    .unwrap());
+    let staged = ops_repo::staged_key(app.db_secure(), row.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(ops_repo::switch_to_next_key(app.db_secure(), row.id, &staged)
+        .await
+        .unwrap()
+        .is_some());
+
+    let (res, request_id) = open_shift_as(wp.as_ref(), app.db(), "OP-B").await;
+    assert_eq!(refusal_code(&res), "CASHIER_KEY_CHANGING");
+    assert_nothing_minted(
+        &app,
+        request_id,
+        "REQUEST_REFUSED_CASHIER_KEY_CHANGING",
+        "CASHIER_KEY_CHANGING",
+    )
+    .await;
+}
+
+/// A cashier removed while the registry still holds his key cannot open a shift with it.
+#[tokio::test]
+async fn a_removed_cashier_cannot_open_a_shift_with_the_key_still_held() {
+    let (app, registry, wp) = stand(&[("OP-A", valid()), ("OP-B", valid())]).await;
+    let row = ops_repo::find_active_operator(app.db_secure(), FN, "OP-B")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(ops_repo::deactivate(app.db_secure(), row.id, None)
+        .await
+        .unwrap());
+    assert!(registry.get(FN).unwrap().signer_for(Some("OP-B")).is_ok());
+
+    let (res, request_id) = open_shift_as(wp.as_ref(), app.db(), "OP-B").await;
+    assert_eq!(refusal_code(&res), "CASHIER_NOT_REGISTERED");
+    assert_nothing_minted(
+        &app,
+        request_id,
+        "REQUEST_REFUSED_CASHIER_NOT_REGISTERED",
+        "CASHIER_NOT_REGISTERED",
+    )
+    .await;
 }
