@@ -866,6 +866,23 @@ async fn a_live_check_gives_up_after_its_time_limit() {
     assert_eq!(payload["outcome"], "timeout");
 }
 
+/// The check takes the register's write lease: while a writer of the register (a sale) holds
+/// it, the check waits — nothing reaches the tax service — and gives up at its time limit.
+#[tokio::test]
+async fn a_live_check_waits_for_the_registers_lease() {
+    let s = stand_with(Duration::from_millis(300)).await;
+    let sale = s.app.acquire_fn_gate(FN).await;
+    let r = check(&s, FN).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_has(&r.body, "ДПС не відповіла за 1 с");
+    assert!(s.dps.calls().is_empty(), "{:?}", s.dps.calls());
+    drop(sale);
+    // The lease is free again: the next check (after the cooldown) runs.
+    s.clock.advance_secs(30);
+    assert_eq!(check(&s, FN).await.status, StatusCode::OK);
+    assert_eq!(s.dps.calls(), vec!["status_rro", "last_chk", "info_rro"]);
+}
+
 // ───────────────────────────── the session ─────────────────────────────
 
 #[tokio::test]
