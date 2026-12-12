@@ -1421,4 +1421,60 @@ mod tests {
         assert_eq!(def.keep_last, 30);
         assert_eq!(def.max_age_days, 14);
     }
+
+    /// K4 — the PC-clock threshold the whole check judges by, and whether it was clamped (the
+    /// service warns when it was): every bound exactly, value AND flag (mutation diff gate:
+    /// the whole fn → `(1, _)`, `!=` → `==` on the flag).
+    #[test]
+    fn clamped_max_skew_seconds_keeps_the_bounds_and_says_when_it_clamped() {
+        let at = |max_skew_seconds| {
+            ClockCheckCfg {
+                max_skew_seconds,
+                ..ClockCheckCfg::default()
+            }
+            .clamped_max_skew_seconds()
+        };
+        assert_eq!(CLOCK_MAX_SKEW_MIN_SECONDS, 10);
+        assert_eq!(CLOCK_MAX_SKEW_MAX_SECONDS, 3600);
+        assert_eq!(at(0), (10, true), "below the minimum");
+        assert_eq!(at(9), (10, true), "one under the minimum");
+        assert_eq!(at(10), (10, false), "at the minimum");
+        assert_eq!(at(60), (60, false), "in range");
+        assert_eq!(at(3600), (3600, false), "at the maximum");
+        assert_eq!(at(3601), (3600, true), "one over the maximum");
+        assert_eq!(at(u64::MAX), (3600, true), "far over the maximum");
+        assert_eq!(
+            ClockCheckCfg::default().clamped_max_skew_seconds(),
+            (DEFAULT_CLOCK_MAX_SKEW_SECONDS, false),
+            "the default is in range"
+        );
+    }
+
+    /// K4 — how often the PC clock is checked, and whether it was clamped (the service warns
+    /// when it was): every bound exactly, value AND flag (mutation diff gate: the whole fn →
+    /// `(1, _)`, `!=` → `==` on the flag).
+    #[test]
+    fn clock_check_clamped_interval_seconds_keeps_the_bounds_and_says_when_it_clamped() {
+        let at = |interval_seconds| {
+            ClockCheckCfg {
+                interval_seconds,
+                ..ClockCheckCfg::default()
+            }
+            .clamped_interval_seconds()
+        };
+        assert_eq!(CLOCK_CHECK_INTERVAL_MIN_SECONDS, 300);
+        assert_eq!(CLOCK_CHECK_INTERVAL_MAX_SECONDS, 86_400);
+        assert_eq!(at(0), (300, true), "below the minimum");
+        assert_eq!(at(299), (300, true), "one under the minimum");
+        assert_eq!(at(300), (300, false), "at the minimum");
+        assert_eq!(at(3600), (3600, false), "in range");
+        assert_eq!(at(86_400), (86_400, false), "at the maximum");
+        assert_eq!(at(86_401), (86_400, true), "one over the maximum");
+        assert_eq!(at(u64::MAX), (86_400, true), "far over the maximum");
+        assert_eq!(
+            ClockCheckCfg::default().clamped_interval_seconds(),
+            (DEFAULT_CLOCK_CHECK_INTERVAL_SECONDS, false),
+            "the default is in range"
+        );
+    }
 }

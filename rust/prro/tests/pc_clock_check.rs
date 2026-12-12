@@ -23,12 +23,13 @@ use prro::admin_ui::{self, AdminUiState};
 use prro::config::{AppConfig, SupervisorCfg};
 use prro::db::open_pool;
 use prro::runtime::clock_check::{
-    self, check_once, ClockCheck, Outcome, Settings, Verdict, AUDIT_ENTITY_ID, AUDIT_ENTITY_TYPE,
-    EVENT_BACK_ON_TIME, EVENT_SKEWED,
+    self, check_once, ClockCheck, ClockStatus, Outcome, Settings, Verdict, AUDIT_ENTITY_ID,
+    AUDIT_ENTITY_TYPE, EVENT_BACK_ON_TIME, EVENT_SKEWED, MAX_ROUND_TRIP,
 };
 use prro::services::time_budget::Clock;
 use prro::transports::dps_cmd::{CommandClientSettings, UnsignedCommandClient};
 use sqlx::SqlitePool;
+use tracing::instrument::WithSubscriber;
 use wiremock::matchers::any;
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
@@ -194,6 +195,116 @@ fn set_skew(stand: &Stand, clock: &StepClock, start: DateTime<Utc>, skew_s: i64)
         .set(start + chrono::Duration::seconds(1) - chrono::Duration::seconds(skew_s));
 }
 
+/// The log as the service's own subscriber writes it (plain text, every level), captured.
+#[derive(Clone, Default)]
+struct LogCapture(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for LogCapture {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogCapture {
+    type Writer = Self;
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+impl LogCapture {
+    fn subscriber(&self) -> impl tracing::Subscriber + Send + Sync + 'static {
+        tracing_subscriber::fmt()
+            .with_writer(self.clone())
+            .with_max_level(tracing::Level::TRACE)
+            .with_ansi(false)
+            .finish()
+    }
+
+    fn text(&self) -> String {
+        String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+    }
+
+    /// The WARN lines that say `what`.
+    fn warnings(&self, what: &str) -> usize {
+        self.text()
+            .lines()
+            .filter(|line| line.contains(" WARN ") && line.contains(what))
+            .count()
+    }
+}
+
+/// `check_once`'s WARN about a wrong clock.
+const SKEW_WARNING: &str = "this PC's clock differs from the tax service's";
+/// `spawn_if_configured`'s WARN about settings out of bounds.
+const CLAMP_WARNING: &str = "clock_check settings out of bounds; clamped";
+
+/// A gateway booted as the service boots, with one production register; `dps_extra` goes into
+/// `[supervisor.dps]`, `tail` after it.
+async fn boot(dir: &std::path::Path, dps_extra: &str, tail: &str) -> prro::App {
+    let p = |name: &str| dir.join(name).display().to_string().replace('\\', "/");
+    let cfg = AppConfig::from_toml(&format!(
+        "app_name = \"prro\"\nversion = \"0.1.0\"\n\n[database]\ndb_path = \"{}\"\n\
+         secure_db_path = \"{}\"\n\n[admin_ui]\nenabled = false\nlisten = \"127.0.0.1:8081\"\n\n\
+         [supervisor]\nenabled = true\n\n[supervisor.dps]\n\
+         endpoint = \"https://fs.example.invalid:8443\"\n{dps_extra}\n{tail}",
+        p("main.db"),
+        p("secure.db"),
+    ))
+    .unwrap();
+    let app = prro::App::boot(cfg).await.unwrap();
+    sqlx::query(
+        "INSERT INTO fiscal_number_config(fiscal_number, tax_number, fiscal_mode) \
+         VALUES (?, '12345678', 'prod')",
+    )
+    .bind(PROD_FN)
+    .execute(app.db())
+    .await
+    .unwrap();
+    app
+}
+
+/// Whether `done` holds of the check's status within `limit` (real time).
+async fn within(limit: Duration, check: &ClockCheck, done: impl Fn(&ClockStatus) -> bool) -> bool {
+    let deadline = tokio::time::Instant::now() + limit;
+    while !done(&check.status()) {
+        if tokio::time::Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    true
+}
+
+/// The loop as the service starts it on `app` (`spawn_if_configured`), stopped once
+/// `done` holds of its status (or after `limit`); whether it held, and the log
+/// `spawn_if_configured` wrote while starting the loop.
+async fn run_the_service_loop(
+    app: &prro::App,
+    check: &ClockCheck,
+    limit: Duration,
+    done: impl Fn(&ClockStatus) -> bool,
+) -> (bool, LogCapture) {
+    let log = LogCapture::default();
+    let (tx, rx) = tokio::sync::watch::channel(false);
+    let handle = tracing::subscriber::with_default(log.subscriber(), || {
+        clock_check::spawn_if_configured(app, check.clone(), rx)
+    })
+    .expect("runs");
+    let held = within(limit, check, done).await;
+    tx.send(true).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), handle)
+        .await
+        .expect("the loop stops on shutdown")
+        .unwrap()
+        .unwrap();
+    (held, log)
+}
+
 #[tokio::test]
 async fn within_the_threshold_is_on_time_and_audits_nothing() {
     let s = stand(&[(PROD_FN, "prod")]).await;
@@ -320,6 +431,18 @@ async fn a_gateway_with_demo_registers_only_asks_nothing() {
     assert_eq!(s.requests().await, 1);
 }
 
+/// A round trip of exactly zero (both readings in the same millisecond — a coarse clock, a
+/// local stub) is a reading like any other and is judged; only a NEGATIVE one means the clock
+/// moved (mutation diff gate: `<` → `<=` in `check_once` refused it).
+#[tokio::test]
+async fn a_round_trip_of_zero_is_judged() {
+    let s = stand(&[(PROD_FN, "prod")]).await;
+    let clock = StepClock::new(t0(), 0);
+    s.server.set(t0());
+    let out = s.check(&clock).await;
+    assert_eq!(verdict(&out), Some((Verdict::OnTime, 0)), "{out:?}");
+}
+
 /// The local clock moved back during the question: no verdict.
 #[tokio::test]
 async fn a_clock_that_moved_back_gives_no_verdict() {
@@ -335,28 +458,6 @@ async fn a_clock_that_moved_back_gives_no_verdict() {
 /// check enabled; it asks the address at once, unsigned, and stops on shutdown.
 #[tokio::test]
 async fn the_service_runs_the_loop_only_with_an_address() {
-    async fn boot(dir: &std::path::Path, dps_extra: &str, tail: &str) -> prro::App {
-        let p = |name: &str| dir.join(name).display().to_string().replace('\\', "/");
-        let cfg = AppConfig::from_toml(&format!(
-            "app_name = \"prro\"\nversion = \"0.1.0\"\n\n[database]\ndb_path = \"{}\"\n\
-             secure_db_path = \"{}\"\n\n[admin_ui]\nenabled = false\nlisten = \"127.0.0.1:8081\"\n\n\
-             [supervisor]\nenabled = true\n\n[supervisor.dps]\n\
-             endpoint = \"https://fs.example.invalid:8443\"\n{dps_extra}\n{tail}",
-            p("main.db"),
-            p("secure.db"),
-        ))
-        .unwrap();
-        let app = prro::App::boot(cfg).await.unwrap();
-        sqlx::query(
-            "INSERT INTO fiscal_number_config(fiscal_number, tax_number, fiscal_mode) \
-             VALUES (?, '12345678', 'prod')",
-        )
-        .bind(PROD_FN)
-        .execute(app.db())
-        .await
-        .unwrap();
-        app
-    }
     let stub = MockServer::start().await;
     Mock::given(any())
         .respond_with(ServerClock(Arc::new(Mutex::new(Utc::now()))))
@@ -553,4 +654,268 @@ async fn the_loop_checks_at_once_and_stops_on_shutdown() {
         .expect("the loop stops on shutdown")
         .unwrap()
         .unwrap();
+}
+
+/// A round trip of exactly [`MAX_ROUND_TRIP`] is judged (one millisecond more is not —
+/// `a_round_trip_over_ten_seconds_gives_no_verdict`). Mutation diff gate: `>` → `>=` on the
+/// limit in `check_once` refused it.
+#[tokio::test]
+async fn a_round_trip_of_exactly_ten_seconds_is_judged() {
+    assert_eq!(MAX_ROUND_TRIP, Duration::from_secs(10));
+    let s = stand(&[(PROD_FN, "prod")]).await;
+    let clock = StepClock::new(t0(), 10_000);
+    s.server.set(t0() + chrono::Duration::seconds(5));
+    let out = s.check(&clock).await;
+    assert_eq!(verdict(&out), Some((Verdict::OnTime, 0)), "{out:?}");
+}
+
+/// The module's promise "a WARN in the log at every such check": a wrong clock is warned at
+/// every check (though audited once), a right one never. Mutation diff gate: `==` → `!=` on
+/// the verdict in `check_once` warned about the right clock and not the wrong one.
+#[tokio::test]
+async fn a_wrong_clock_is_warned_at_every_check_a_right_one_never() {
+    let s = stand(&[(PROD_FN, "prod")]).await;
+    let clock = StepClock::new(t0(), 2_000);
+    let log = LogCapture::default();
+    let mut checked = Vec::new();
+    for skew_s in [30, 75, 75, -61, 0] {
+        set_skew(&s, &clock, t0(), skew_s);
+        let out = s.check(&clock).with_subscriber(log.subscriber()).await;
+        checked.push((verdict(&out).unwrap().0, log.warnings(SKEW_WARNING)));
+    }
+    assert_eq!(
+        checked,
+        [
+            (Verdict::OnTime, 0),
+            (Verdict::Skewed, 1),
+            (Verdict::Skewed, 2),
+            (Verdict::Skewed, 3),
+            (Verdict::OnTime, 3),
+        ],
+        "{}",
+        log.text()
+    );
+    assert_eq!(
+        clock_rows(&s.pool).await.len(),
+        2,
+        "audited once per change"
+    );
+}
+
+/// A restart after the clock came right again (the last row `PC_CLOCK_OK`): nothing is shown
+/// before the first check — the seed shows only a WRONG clock; a check that finds the clock
+/// right writes no row, one that finds it wrong writes ONE. No rows at all: the same. Mutation
+/// diff gate: `&&` → `||` in `seed_from_audit` showed the old "on time" as a verdict of this
+/// run.
+#[tokio::test]
+async fn a_restart_after_the_clock_came_right_shows_nothing_and_audits_only_a_change() {
+    let s = stand(&[(PROD_FN, "prod")]).await;
+    let clock = StepClock::new(t0(), 2_000);
+    set_skew(&s, &clock, t0(), 90);
+    s.check(&clock).await;
+    set_skew(&s, &clock, t0(), 0);
+    s.check(&clock).await;
+    let events = || async {
+        clock_rows(&s.pool)
+            .await
+            .into_iter()
+            .map(|r| r.0)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(events().await, [EVENT_SKEWED, EVENT_BACK_ON_TIME]);
+
+    let again = ClockCheck::default();
+    clock_check::seed_from_audit(&s.pool, &again).await.unwrap();
+    assert_eq!(again.status(), ClockStatus::default());
+    let check_again = |skew_s| {
+        set_skew(&s, &clock, t0(), skew_s);
+        check_once(&s.pool, &s.supervisor, &s.client, &clock, MAX_SKEW, &again)
+    };
+    assert_eq!(verdict(&check_again(0).await).unwrap().0, Verdict::OnTime);
+    assert_eq!(events().await, [EVENT_SKEWED, EVENT_BACK_ON_TIME]);
+    assert_eq!(verdict(&check_again(90).await).unwrap().0, Verdict::Skewed);
+    check_again(90).await;
+    assert_eq!(
+        events().await,
+        [EVENT_SKEWED, EVENT_BACK_ON_TIME, EVENT_SKEWED]
+    );
+
+    // No rows at all.
+    let fresh = stand(&[(PROD_FN, "prod")]).await;
+    let seeded = ClockCheck::default();
+    clock_check::seed_from_audit(&fresh.pool, &seeded)
+        .await
+        .unwrap();
+    assert_eq!(seeded.status(), ClockStatus::default());
+    for skew_s in [0, 90, 90] {
+        set_skew(&fresh, &clock, t0(), skew_s);
+        check_once(
+            &fresh.pool,
+            &fresh.supervisor,
+            &fresh.client,
+            &clock,
+            MAX_SKEW,
+            &seeded,
+        )
+        .await;
+    }
+    let rows: Vec<String> = clock_rows(&fresh.pool)
+        .await
+        .into_iter()
+        .map(|r| r.0)
+        .collect();
+    assert_eq!(rows, [EVENT_SKEWED]);
+}
+
+/// The settings as the service runs them: a threshold out of bounds is clamped, the CLAMPED
+/// threshold is the one the running check judges by, and a WARN says so — for either setting
+/// clamped alone; settings in bounds, no WARN. Mutation diff gate: `clamped_max_skew_seconds`
+/// → `(1, _)` (a 7 s difference judged wrong), its flag inverted, and `||` → `&&` on the two
+/// flags in `spawn_if_configured` (one setting clamped alone not warned).
+#[tokio::test]
+async fn the_service_judges_by_the_clamped_threshold_and_warns_of_any_clamp() {
+    let stub = MockServer::start().await;
+    let server = ServerClock(Arc::new(Mutex::new(Utc::now())));
+    Mock::given(any())
+        .respond_with(server.clone())
+        .mount(&stub)
+        .await;
+    let url = format!("command_url = \"{}/fs/cmd\"", stub.uri());
+
+    // (the `[clock_check]` settings, how far this PC is ahead, the verdict, warned of a clamp)
+    let cases = [
+        // under the minimum (10 s): judged by 10 s, so 7 s is on time
+        ("max_skew_seconds = 5", 7, Verdict::OnTime, true),
+        // over the maximum (3600 s): judged by 3600 s, so 3700 s is wrong
+        ("max_skew_seconds = 100000", 3700, Verdict::Skewed, true),
+        // the interval alone out of bounds (under 300 s)
+        ("interval_seconds = 1", 0, Verdict::OnTime, true),
+        // in bounds: the threshold as set, no WARN
+        ("max_skew_seconds = 20", 15, Verdict::OnTime, false),
+        ("max_skew_seconds = 20", 25, Verdict::Skewed, false),
+        ("", 0, Verdict::OnTime, false),
+    ];
+    for (settings, ahead_s, expected, warned) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let app = boot(dir.path(), &url, &format!("[clock_check]\n{settings}\n")).await;
+        server.set(Utc::now() - chrono::Duration::seconds(ahead_s));
+        let check = ClockCheck::default();
+        let (judged, log) =
+            run_the_service_loop(&app, &check, Duration::from_secs(10), |s| s.last.is_some()).await;
+        assert!(judged, "{settings:?}: no check at start");
+        assert_eq!(
+            check.status().last.unwrap().verdict,
+            expected,
+            "{settings:?}, {ahead_s} s ahead"
+        );
+        assert_eq!(
+            log.warnings(CLAMP_WARNING),
+            usize::from(warned),
+            "{settings:?}: {}",
+            log.text()
+        );
+    }
+}
+
+/// An interval under the minimum (300 s) is clamped, and the CLAMPED interval is the one the
+/// running loop keeps: `interval_seconds = 1` asks once at start and not again within 2.5 s.
+/// Mutation diff gate: `ClockCheckCfg::clamped_interval_seconds` → `(1, _)` asked every
+/// second.
+#[tokio::test]
+async fn the_service_checks_no_more_often_than_the_clamped_interval() {
+    let stub = MockServer::start().await;
+    Mock::given(any())
+        .respond_with(ServerClock(Arc::new(Mutex::new(Utc::now()))))
+        .mount(&stub)
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    let app = boot(
+        dir.path(),
+        &format!("command_url = \"{}/fs/cmd\"", stub.uri()),
+        "[clock_check]\ninterval_seconds = 1\n",
+    )
+    .await;
+    let check = ClockCheck::default();
+    // Never "done": the loop runs the whole 2.5 s.
+    let (_, log) =
+        run_the_service_loop(&app, &check, Duration::from_millis(2_500), |_| false).await;
+    assert_eq!(check.status().last.unwrap().verdict, Verdict::OnTime);
+    assert_eq!(stub.received_requests().await.unwrap().len(), 1);
+    assert_eq!(log.warnings(CLAMP_WARNING), 1, "{}", log.text());
+}
+
+/// The command client as the service builds it caps the whole exchange at
+/// [`MAX_ROUND_TRIP`] (10 s), not at the client's default 30 s: a tax service that does not
+/// answer gives "no verdict" after 10 s. Mutation diff gate: the `timeout` field deleted.
+#[tokio::test]
+async fn the_service_gives_up_on_an_answer_after_ten_seconds() {
+    let stub = MockServer::start().await;
+    Mock::given(any())
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_string("{\"Timestamp\":\"2026-12-11T10:00:00.000+02:00\"}")
+                .set_delay(Duration::from_secs(25)),
+        )
+        .mount(&stub)
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    let app = boot(
+        dir.path(),
+        &format!("command_url = \"{}/fs/cmd\"", stub.uri()),
+        "",
+    )
+    .await;
+    let check = ClockCheck::default();
+    let started = std::time::Instant::now();
+    let (failed, _) = run_the_service_loop(&app, &check, Duration::from_secs(18), |s| {
+        s.consecutive_failures == 1
+    })
+    .await;
+    let elapsed = started.elapsed();
+    assert!(failed, "no 'no verdict' within 18 s (the 30 s default?)");
+    assert!(elapsed >= Duration::from_secs(9), "{elapsed:?}");
+    assert_eq!(check.status().last, None);
+}
+
+/// The command client as the service builds it gives up on a connection after 5 s, not the
+/// client's default 10 s. A listener whose accept queue is full stands for an address that
+/// does not answer: Linux drops the next connection's SYN, so the connect hangs (loopback
+/// only). Mutation diff gate: the `connect_timeout` field deleted.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn the_service_gives_up_on_a_connection_after_five_seconds() {
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let listener = socket.listen(0).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let fillers: Vec<_> = (0..3)
+        .filter_map(|_| {
+            std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(300)).ok()
+        })
+        .collect();
+    assert!(!fillers.is_empty());
+    let probe = std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(1_500));
+    assert!(
+        matches!(&probe, Err(e) if e.kind() == std::io::ErrorKind::TimedOut),
+        "the stand needs a connect that hangs: {probe:?}"
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let app = boot(
+        dir.path(),
+        &format!("command_url = \"http://{addr}/fs/cmd\""),
+        "",
+    )
+    .await;
+    let check = ClockCheck::default();
+    let started = std::time::Instant::now();
+    let (failed, _) = run_the_service_loop(&app, &check, Duration::from_secs(8), |s| {
+        s.consecutive_failures == 1
+    })
+    .await;
+    let elapsed = started.elapsed();
+    assert!(failed, "no 'no verdict' within 8 s (the 10 s default?)");
+    assert!(elapsed >= Duration::from_secs(4), "{elapsed:?}");
+    assert_eq!(check.status().last, None);
+    drop((listener, fillers));
 }

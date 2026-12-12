@@ -84,6 +84,7 @@ impl Respond for DpsStub {
 struct Stand {
     dir: tempfile::TempDir,
     main: SqlitePool,
+    secure: SqlitePool,
     router: Router,
     stub: MockServer,
     cookie: String,
@@ -161,7 +162,7 @@ async fn stand(url: CommandUrl) -> Stand {
     };
     let state = AdminUiState::with_clock(
         main.clone(),
-        secure,
+        secure.clone(),
         None,
         admin_ui_common::BOUND.parse().unwrap(),
         Arc::new(prro::services::time_budget::SystemClock),
@@ -173,6 +174,7 @@ async fn stand(url: CommandUrl) -> Stand {
     Stand {
         dir,
         main,
+        secure,
         router,
         stub,
         cookie,
@@ -304,6 +306,28 @@ async fn the_card_offers_the_known_keys_never_their_files() {
     // The card asks for a key only — the mode is chosen in the form.
     let card = &page.body[page.body.find("/nova-kasa/z-dps").unwrap()..];
     assert!(!card.contains("name=\"fiscal_mode\""));
+}
+
+/// One key file that serves two registers is ONE key on the card — the oldest cashier's row —
+/// with BOTH registers, each named once (mutation diff gate: `!` deleted in `known_keys` kept
+/// only the first register, so the demo rule and the card would see half of what the key
+/// serves).
+#[tokio::test]
+async fn one_key_on_two_registers_is_offered_once_with_both() {
+    let s = stand(CommandUrl::Stub).await;
+    register(&s.main, "4000000003", "prod").await;
+    cashier(&s.secure, s.dir.path(), "4000000003", "Ірина Друга", "prod").await;
+    let page = send(&s.router, get("/nova-kasa", Some(&s.cookie))).await;
+    assert_eq!(page.status, StatusCode::OK, "{}", page.body);
+    let text = visible_text(&page.body);
+    assert!(
+        text.contains("Олена Бойова — каси 4000000001, 4000000003"),
+        "{text}"
+    );
+    assert!(
+        !text.contains("Ірина Друга"),
+        "the same key file is one key, not two: {text}"
+    );
 }
 
 #[tokio::test]
