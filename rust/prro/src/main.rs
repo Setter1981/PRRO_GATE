@@ -631,6 +631,22 @@ enum AdminCmd {
         #[arg(long)]
         max_offline_codes: Option<i64>,
     },
+    /// A register's scheduled Z: close its shift every day at a Kyiv time (`--at 22:00`), or
+    /// no longer (`--off`). The Z after 24 hours stays either way. Runs beside a serving
+    /// gateway, whose automatic Z reads it at its next tick (also on the register's settings
+    /// page of the admin UI).
+    SetScheduledZ {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long = "fn")]
+        fiscal_number: String,
+        /// The time of day, `HH:MM`, Kyiv.
+        #[arg(long, conflicts_with = "off", required_unless_present = "off")]
+        at: Option<String>,
+        /// Turn the scheduled Z off.
+        #[arg(long, default_value_t = false)]
+        off: bool,
+    },
     /// W4-Z0 — explicit per-FN defaults bootstrap (recovery from
     /// failed `add-operator` bootstrap, or operator-driven re-seed).
     BootstrapDefaults {
@@ -1748,6 +1764,23 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 )
                 .await,
                 "set-offline",
+            ),
+            AdminCmd::SetScheduledZ {
+                config,
+                fiscal_number,
+                at,
+                off,
+            } => w4z0_dispatch(
+                prro::admin_w4_z0::run_set_scheduled_z(
+                    &config,
+                    fiscal_number,
+                    match (at, off) {
+                        (Some(at), false) => prro::admin_w4_z0::ScheduledZChange::At(at),
+                        _ => prro::admin_w4_z0::ScheduledZChange::Off,
+                    },
+                )
+                .await,
+                "set-scheduled-z",
             ),
             AdminCmd::BootstrapDefaults {
                 config,

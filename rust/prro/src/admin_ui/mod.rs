@@ -38,9 +38,16 @@
 //! file pass through once: never logged, never in an audit payload, never put back on a
 //! page. The gateway's own config is shown, never changed ([`gateway`]).
 //!
+//! **Cash console (slice B)** — "Каса-консоль" ([`console`]): a cashier issues documents by
+//! hand when the point-of-sale program hangs. Each form builds the wire command 1C sends and
+//! hands it to the ingress core (`handle_command`) with the service's ONE write path
+//! ([`AdminUiState::with_console`]) — idempotency, cashier rules and offline work are the write
+//! path's; every POST also carries the chosen cashier's PIN.
+//!
 //! [`build_status`]: crate::runtime::ingress::server::build_status
 
 mod cashier;
+mod console;
 mod forms;
 mod gateway;
 pub mod glossary;
@@ -209,6 +216,9 @@ struct Inner {
     /// The service's self-update controller (`update::controller`); `None` — the gateway
     /// page shows no update block.
     updates: Option<Arc<crate::update::controller::UpdateController>>,
+    /// The service's ONE write path, for the cash console ([`console`]); `None` — the console
+    /// says it is unavailable.
+    console: Option<Arc<dyn crate::runtime::ingress::seam::WritePathEntry>>,
 }
 
 impl AdminUiState {
@@ -228,6 +238,20 @@ impl AdminUiState {
     pub(crate) fn updates(&self) -> Option<&Arc<crate::update::controller::UpdateController>> {
         self.inner.updates.as_ref()
     }
+
+    /// Let the cash console ("Каса-консоль") issue documents through the service's ONE write
+    /// path — the very one its REST ingress listeners hand 1C's requests to. Call on a freshly
+    /// built state.
+    pub fn with_console(
+        mut self,
+        write_path: Arc<dyn crate::runtime::ingress::seam::WritePathEntry>,
+    ) -> Self {
+        if let Some(inner) = Arc::get_mut(&mut self.inner) {
+            inner.console = Some(write_path);
+        }
+        self
+    }
+
     /// Let the page run the operator actions that change the ledger, through the service's
     /// own runner (the one its control channel uses). Call on a freshly built state.
     pub fn with_actions(mut self, runner: Arc<crate::operator_actions::ActionRunner>) -> Self {
@@ -297,6 +321,7 @@ impl AdminUiState {
                 settings_gate: tokio::sync::Mutex::new(()),
                 actions: None,
                 updates: None,
+                console: None,
             }),
         }
     }
@@ -324,6 +349,10 @@ pub fn router(state: AdminUiState) -> Router {
             "/kasa/:fn/nalashtuvannia/oflain",
             post(settings::offline_post),
         )
+        .route(
+            "/kasa/:fn/nalashtuvannia/z-za-rozkladom",
+            post(settings::scheduled_z_post),
+        )
         .route("/kasa/:fn/nalashtuvannia/podatky", post(settings::tax_add))
         .route(
             "/kasa/:fn/nalashtuvannia/podatky/:tx",
@@ -343,6 +372,8 @@ pub fn router(state: AdminUiState) -> Router {
             post(settings::pay_remove),
         )
         .route("/kasa/:fn/nalashtuvannia/prapory", post(settings::flag_set))
+        .route("/kasa/:fn/konsol", get(console::page))
+        .route("/kasa/:fn/konsol/:op", post(console::post))
         .route("/kasa/:fn/obsluhovuvannia", get(maintenance::page))
         .route(
             "/kasa/:fn/obsluhovuvannia/:command",

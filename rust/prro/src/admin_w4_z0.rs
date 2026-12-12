@@ -137,6 +137,9 @@ pub enum CfgAdminError {
     #[error("admin: --fiscal-mode must be `test` or `prod`, got {0:?}")]
     InvalidFiscalMode(String),
 
+    #[error("admin: scheduled Z time {0:?} is not a time of day HH:MM (00:00 to 23:59, Kyiv)")]
+    InvalidScheduledZTime(String),
+
     #[error("admin(w4-z0): infrastructure: {0}")]
     Infrastructure(String),
 }
@@ -1571,6 +1574,98 @@ pub async fn run_set_offline_settings(
         .await
         .map_err(|e| CfgAdminError::Infrastructure(e.to_string()))?;
     let result = set_offline_settings_by(&pools.main, &fn_id, change, None).await;
+    pools.secure.close().await;
+    pools.main.close().await;
+    drop(pools);
+    result
+}
+
+/// What [`set_scheduled_z_by`] sets.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScheduledZChange {
+    /// Close the register's shift every day at this Kyiv time (`HH:MM`).
+    At(String),
+    /// No scheduled Z (the 24 h one stays). The last time is kept for turning it back on.
+    Off,
+}
+
+/// A register's scheduled Z (operator ruling 2026-12-09: "a time per register, can be turned
+/// off — in addition to the mandatory Z after 24 h"). ONE implementation for both entries:
+/// `prro admin set-scheduled-z` and the register's settings page of the admin UI. The
+/// automatic Z reads it at its next tick; nothing else changes. Audited
+/// (`ADMIN_FN_SCHEDULED_Z_SET`, with the previous value).
+pub async fn set_scheduled_z_by(
+    pool_main: &SqlitePool,
+    fn_id: &str,
+    change: ScheduledZChange,
+    actor: Option<&str>,
+) -> Result<(), CfgAdminError> {
+    use crate::db::repositories::scheduled_z;
+
+    if fn_id.trim().is_empty() {
+        return Err(CfgAdminError::EmptyArgument("fn"));
+    }
+    ensure_fn_in_config(pool_main, fn_id).await?;
+    let previous = scheduled_z::get(pool_main, fn_id)
+        .await
+        .map_err(|e| CfgAdminError::Infrastructure(format!("scheduled Z read: {e}")))?;
+    let (at_minute, enabled) = match &change {
+        ScheduledZChange::At(text) => (
+            scheduled_z::parse_hh_mm(text)
+                .ok_or_else(|| CfgAdminError::InvalidScheduledZTime(text.clone()))?,
+            true,
+        ),
+        ScheduledZChange::Off => match &previous {
+            Some(p) => (p.at_minute, false),
+            // Nothing to turn off: no row is written ("no row" already means off).
+            None => return Ok(()),
+        },
+    };
+    scheduled_z::upsert(
+        pool_main,
+        fn_id,
+        at_minute,
+        enabled,
+        &chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+    )
+    .await
+    .map_err(|e| CfgAdminError::Infrastructure(format!("scheduled Z write: {e}")))?;
+    let payload = serde_json::json!({
+        "fn": fn_id,
+        "enabled": enabled,
+        "at": scheduled_z::minute_text(at_minute),
+        "previous": previous.map(|p| serde_json::json!({
+            "enabled": p.enabled,
+            "at": p.at_text(),
+        })),
+    })
+    .to_string();
+    audit_info(
+        pool_main,
+        "operator",
+        fn_id,
+        "ADMIN_FN_SCHEDULED_Z_SET",
+        &payload,
+        actor,
+    )
+    .await
+}
+
+/// `prro admin set-scheduled-z`: a register's setting, so it runs beside a serving gateway
+/// (`admin::open_for_settings`), whose automatic Z reads it at its next tick.
+pub async fn run_set_scheduled_z(
+    cfg: &Path,
+    fn_id: String,
+    change: ScheduledZChange,
+) -> Result<(), CfgAdminError> {
+    let cfg_text = std::fs::read_to_string(cfg)
+        .map_err(|e| CfgAdminError::Infrastructure(format!("read config: {e}")))?;
+    let cfg = crate::config::AppConfig::from_toml(&cfg_text)
+        .map_err(|e| CfgAdminError::Infrastructure(format!("parse config: {e}")))?;
+    let pools = crate::admin::open_for_settings(&cfg)
+        .await
+        .map_err(|e| CfgAdminError::Infrastructure(e.to_string()))?;
+    let result = set_scheduled_z_by(&pools.main, &fn_id, change, None).await;
     pools.secure.close().await;
     pools.main.close().await;
     drop(pools);

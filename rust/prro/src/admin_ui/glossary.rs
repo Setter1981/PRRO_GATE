@@ -166,6 +166,8 @@ pub fn audit_event(event: &str) -> Option<&'static str> {
         "ADMIN_UI_LOGIN_FAILED" => "невдала спроба входу в адмінку",
         "ADMIN_UI_LOCKED" => "вхід в адмінку заблоковано на 5 хвилин",
         "ADMIN_UI_PIN_CHANGED" => "змінено PIN адмінки",
+        "ADMIN_UI_CONSOLE_COMMAND" => "команда з каси-консолі",
+        "ADMIN_FN_SCHEDULED_Z_SET" => "змінено Z-звіт за розкладом",
         // Documents.
         "sign_inputs_pinned" => "дані документа зафіксовано",
         "doc_signed" => "документ підписано",
@@ -195,6 +197,9 @@ pub fn audit_event(event: &str) -> Option<&'static str> {
         "SHIFT_OPEN_REFUSED_KEY_EXPIRING" => "зміну не відкрито: ключ касира закінчується",
         "SHIFT_DURATION_LIMIT_EXCEEDED" => "зміна триває понад 24 години",
         "AUTO_Z_QUIESCENCE_PENDING" => "автоматичний Z-звіт чекає завершення документів",
+        "AUTO_Z_SCHEDULED_DUE" => "настав час Z-звіту за розкладом",
+        "AUTO_Z_SCHEDULED_CLOSED" => "зміну закрито Z-звітом за розкладом",
+        "AUTO_Z_SCHEDULED_ESCALATED" => "Z-звіт за розкладом не пройшов",
         // Node / offline.
         "NODE_GOING_ONLINE" => "каса повертається онлайн",
         "NODE_STOP_MODE" => "касу зупинено (стоп)",

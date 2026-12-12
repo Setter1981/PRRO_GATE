@@ -16,6 +16,7 @@ pub mod outbox;
 pub mod payment_methods;
 pub mod profile_bindings;
 pub mod register_views;
+pub mod scheduled_z;
 pub mod shifts;
 pub mod signing_config_snapshots;
 pub mod tax_groups;

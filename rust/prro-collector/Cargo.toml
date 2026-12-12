@@ -1,0 +1,39 @@
+[package]
+name = "prro-collector"
+version = "0.1.0"
+edition = "2021"
+description = "The developer's telemetry collector: receives opt-in reports and pulses from PRRO gateways, de-duplicates their problems, shows them on simple pages and alerts to Telegram. It only observes."
+publish = false
+
+[[bin]]
+name = "prro-collector"
+path = "src/main.rs"
+
+# Every dependency below is already in the workspace lockfile (no network at build time).
+[dependencies]
+prro-telemetry-contract = { path = "../prro-telemetry-contract" }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "signal", "sync"] }
+axum = "0.7"
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite", "migrate", "macros"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+chrono = "0.4"
+chrono-tz = "0.10"
+clap = { version = "4.5", features = ["derive"] }
+tracing = "0.1"
+tracing-subscriber = "0.3"
+anyhow = "1"
+sha2 = "0.10"
+pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
+subtle = "2"
+getrandom = "0.2"
+hex = "0.4"
+fs4 = "0.9"
+# Telegram's Bot API (HTTPS). `tls` only: the default `gzip` feature would pull a crate that is
+# not in the lockfile.
+ureq = { version = "2.10", default-features = false, features = ["tls"] }
+
+[dev-dependencies]
+tempfile = "3"
+tower = { version = "0.5", features = ["util"] }

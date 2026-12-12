@@ -1,0 +1,89 @@
+# prro-collector configuration — every key, with its default. Unknown keys are an error.
+# Only `[ui] password_hash` and the `[telegram]` pair are usually needed; the rest are safe
+# defaults for a server shared with a web site.
+
+# Where to listen. Keep it on loopback: the site's web server (nginx / Apache) forwards to it.
+listen = "127.0.0.1:8470"
+
+# The sub-path the web server forwards, e.g. "/collector" (gateways then use
+# https://example.org/collector as their telemetry url); empty for a host name of its own.
+base_path = ""
+
+# The one SQLite file (plus its -wal / -shm). Relative paths are relative to the working
+# directory (systemd: WorkingDirectory).
+database = "/var/lib/prro-collector/collector.sqlite"
+
+# Take the client's address from X-Real-IP / X-Forwarded-For — only when the direct peer is a
+# loopback address (the local web server). Used by the per-address rate limit and the login
+# lock-out.
+trust_proxy_headers = true
+
+[advice]
+# The ONLY thing the collector ever tells a gateway (shown on its admin page; never acted on).
+# latest_version = "0.2.0"
+# notice = "Доступне оновлення 0.2.0"
+
+[limits]
+max_pulse_bytes = 4096                  # a pulse (plain JSON)
+max_report_wire_bytes = 1048576         # a report as received (gzip, stored blocks)
+max_report_inflated_bytes = 8388608     # a report after gunzip (must be >= the wire cap)
+max_case_bytes = 262144                 # one level-2 case; a larger one is dropped
+request_timeout_seconds = 30            # reading a request body
+# The database's used size. Above it the oldest raw reports and level-2 cases are evicted (to
+# 90 %); aggregates are never evicted. If aggregates alone exceed it, ingestion answers 503.
+db_max_bytes = 2147483648               # 2 GiB
+# Free space on the database's volume below which ingestion answers 503 ("later") and writes
+# nothing — gateways keep their queue and retry. Protects the site's disk.
+min_free_disk_bytes = 5368709120        # 5 GiB
+install_daily_bytes = 67108864          # per installation per UTC day, as received (429 above)
+ip_requests_per_minute = 60             # per client address (ingest + login), sustained …
+ip_burst = 120                          # … with this burst (a gateway draining its queue)
+cases_max_bytes = 268435456             # all level-2 cases together (oldest go first)
+
+[retention]
+raw_reports_days = 30
+cases_days = 90
+receipts_days = 120                     # (install, seq) receipts that make reports idempotent
+events_days = 180                       # pulse / crash events, user reports, alerts log, hourly bitmap
+
+[silence]
+silent_after_minutes = 30               # no pulse this long, and no "stopping" before → silent
+did_not_come_up_grace_minutes = 60      # usual start hour (learned, last 7 days) + this
+min_worked_days = 3                     # less history than this → no "did not come up"
+default_time_zone = "Europe/Kyiv"       # for new installations (changeable on each one's page)
+default_quiet_from = "22:00"            # silence is not alerted inside quiet hours
+default_quiet_to = "07:00"
+monitor_interval_seconds = 60
+
+[alerts]
+stopped_register_minutes = 15           # a register in STOP_MODE / BLOCKED longer than this
+quota_warn_percent = 85                 # database above this share of db_max_bytes, or free
+                                        # disk within (100 - this) % above the guard → alert
+digest_hour = 9                         # the daily digest, local hour in time_zone
+time_zone = "Europe/Kyiv"               # for the digest and the times shown on the pages
+
+[telegram]
+# A bot made with @BotFather, added to a group chat. Both lines live ONLY in this file on the
+# server (mode 0600, owned by the service user). The token is never logged or shown.
+# bot_token = "123456789:AA…"
+# chat_id = "-1001234567890"
+api_base = "https://api.telegram.org"
+max_messages_per_hour = 20              # alerts beyond this wait (grouped into later messages)
+flush_interval_seconds = 30             # how often pending alerts are sent (grouped)
+timeout_seconds = 10
+
+[ui]
+# `prro-collector hash-password` prints this line. Without it the pages are closed.
+# password_hash = "pbkdf2-sha256$310000$…$…"
+session_hours = 12
+lockout_failures = 5                    # per address; 4× this from all addresses locks everyone
+lockout_minutes = 15
+cookie_secure = true                    # the site serves HTTPS (set false only for a local test)
+
+[log]
+# A file rotated by size (total capped at max_file_bytes × (keep_files + 1)); without it the
+# log goes to standard error (journald under systemd — then cap journald itself).
+# file = "/var/log/prro-collector/collector.log"
+max_file_bytes = 10485760
+keep_files = 4
+level = "info"

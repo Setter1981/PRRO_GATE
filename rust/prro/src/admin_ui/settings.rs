@@ -256,6 +256,38 @@ async fn render(
         register.max_offline_codes
     ));
 
+    // Scheduled Z.
+    let schedule =
+        match crate::db::repositories::scheduled_z::get(&st.inner.main, fiscal_number).await {
+            Ok(s) => s,
+            Err(e) => return internal_error("scheduled_z", &e),
+        };
+    body.push_str(&format!(
+        "<h2>Z-звіт за розкладом</h2><div class=\"card\"><form method=\"post\" \
+         action=\"{base}/z-za-rozkladom\" class=\"row-form\">{csrf}\
+         <div><label><input type=\"checkbox\" name=\"enabled\" value=\"1\"{}> Закривати зміну \
+         щодня о</label></div>\
+         <div><label for=\"zat\">Час (Київ), ГГ:ХХ</label>\
+         <input id=\"zat\" name=\"at\" value=\"{}\" placeholder=\"22:00\" size=\"6\"></div>\
+         <div><button type=\"submit\">Зберегти</button></div></form>\
+         <p class=\"small\">{} Обов'язковий Z через 24 години від відкриття зміни діє завжди, \
+         незалежно від розкладу. Те саме — команда <span class=\"mono\">prro admin \
+         set-scheduled-z</span>.</p></div>",
+        if schedule.as_ref().is_some_and(|s| s.enabled) {
+            " checked"
+        } else {
+            ""
+        },
+        esc(&schedule.as_ref().map(|s| s.at_text()).unwrap_or_default()),
+        match &schedule {
+            Some(s) if s.enabled => format!(
+                "Зараз: щодня о {} — служба сама зробить Z-звіт, якщо зміна відкрита.",
+                s.at_text()
+            ),
+            _ => "Зараз вимкнено.".to_string(),
+        }
+    ));
+
     // Tax groups.
     body.push_str(
         "<h2>Податкові групи</h2><p class=\"small\">Діє з наступного чека.</p>\
@@ -434,6 +466,50 @@ pub(super) async fn offline_post(
             .await
             .map_err(|e| cfg_error_text(&e))?;
             Ok("Офлайн-налаштування збережено. Діють одразу.".to_string())
+        },
+    )
+    .await
+}
+
+/// `POST /kasa/:fn/nalashtuvannia/z-za-rozkladom` — `prro admin set-scheduled-z`.
+pub(super) async fn scheduled_z_post(
+    State(st): State<AdminUiState>,
+    Path(fiscal_number): Path<String>,
+    headers: HeaderMap,
+    Form(form): FormMap,
+) -> Response {
+    change(
+        st,
+        fiscal_number,
+        headers,
+        form,
+        |st, _s, f, form| async move {
+            let at = form
+                .get("at")
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default();
+            let on = form.contains_key("enabled");
+            let change = if on {
+                if at.is_empty() {
+                    return Err("Вкажіть час Z-звіту, наприклад 22:00.".to_string());
+                }
+                cfg::ScheduledZChange::At(at.clone())
+            } else {
+                cfg::ScheduledZChange::Off
+            };
+            cfg::set_scheduled_z_by(&st.inner.main, &f, change, actor())
+                .await
+                .map_err(|e| match e {
+                    CfgAdminError::InvalidScheduledZTime(_) => {
+                        "Час — у вигляді ГГ:ХХ, від 00:00 до 23:59.".to_string()
+                    }
+                    other => cfg_error_text(&other),
+                })?;
+            Ok(if on {
+                format!("Z-звіт за розкладом: щодня о {at}. Діє з наступної перевірки служби.")
+            } else {
+                "Z-звіт за розкладом вимкнено. Z через 24 години діє, як і раніше.".to_string()
+            })
         },
     )
     .await

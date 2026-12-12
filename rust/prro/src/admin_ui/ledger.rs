@@ -97,36 +97,36 @@ async fn known_register(
 
 /// What the shift pages show of the shift's Z aggregation (`ZReportOut`).
 #[derive(Debug, Default, Deserialize)]
-struct ZTotals {
+pub(super) struct ZTotals {
     #[serde(default)]
-    payments: Vec<ZPayment>,
+    pub(super) payments: Vec<ZPayment>,
     #[serde(default)]
-    service_sums: Vec<ZService>,
+    pub(super) service_sums: Vec<ZService>,
     #[serde(default)]
-    sell_count: u64,
+    pub(super) sell_count: u64,
     #[serde(default)]
-    return_count: u64,
+    pub(super) return_count: u64,
 }
 
 #[derive(Debug, Deserialize)]
-struct ZPayment {
-    name: String,
-    sum_in_kop: i64,
-    sum_out_kop: i64,
+pub(super) struct ZPayment {
+    pub(super) name: String,
+    pub(super) sum_in_kop: i64,
+    pub(super) sum_out_kop: i64,
 }
 
 #[derive(Debug, Deserialize)]
-struct ZService {
-    name: String,
-    sum_in_kop: i64,
-    sum_out_kop: i64,
+pub(super) struct ZService {
+    pub(super) name: String,
+    pub(super) sum_in_kop: i64,
+    pub(super) sum_out_kop: i64,
 }
 
 impl ZTotals {
-    fn sales(&self) -> i64 {
+    pub(super) fn sales(&self) -> i64 {
         self.payments.iter().map(|p| p.sum_in_kop).sum()
     }
-    fn returns(&self) -> i64 {
+    pub(super) fn returns(&self) -> i64 {
         self.payments.iter().map(|p| p.sum_out_kop).sum()
     }
     /// Receipts counted in the shift's turnover: sales + returns.
