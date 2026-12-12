@@ -147,9 +147,13 @@ pub enum Refusal {
     /// The new key is the key the cashier has now.
     SameKey,
     /// Removal: the cashier has a shift open that he opened on this register.
-    OpenShift { fiscal_number: String },
+    OpenShift {
+        fiscal_number: String,
+    },
     /// Removal: he is the register's last active cashier.
-    LastCashier { fiscal_number: String },
+    LastCashier {
+        fiscal_number: String,
+    },
 }
 
 impl std::fmt::Display for Refusal {
@@ -422,9 +426,7 @@ pub enum SwitchOutcome {
     /// closed.
     Waiting,
     /// The staged key is the current one now.
-    Switched {
-        valid_to: Option<DateTime<Utc>>,
-    },
+    Switched { valid_to: Option<DateTime<Utc>> },
     /// The staged key could not be loaded: nothing switched, the old key keeps working.
     KeyFailed { problem: String },
 }

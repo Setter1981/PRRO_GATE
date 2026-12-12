@@ -268,7 +268,10 @@ impl StagedKeyRaw {
 }
 
 /// The key staged on the ACTIVE row `id`, if any.
-pub async fn staged_key(pool: &SqlitePool, id: i64) -> Result<Option<StagedKey>, OperatorsRepoError> {
+pub async fn staged_key(
+    pool: &SqlitePool,
+    id: i64,
+) -> Result<Option<StagedKey>, OperatorsRepoError> {
     let raw = sqlx::query_as::<_, StagedKeyRaw>(
         "SELECT next_key_path, next_key_pass_enc, next_staged_at, next_valid_to, next_problem \
          FROM operators WHERE id = ? AND is_active = 1",

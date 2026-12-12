@@ -543,10 +543,12 @@ async fn a_shift_open_with_a_key_the_database_no_longer_names_is_refused() {
         .await
         .unwrap()
         .unwrap();
-    assert!(ops_repo::switch_to_next_key(app.db_secure(), row.id, &staged)
-        .await
-        .unwrap()
-        .is_some());
+    assert!(
+        ops_repo::switch_to_next_key(app.db_secure(), row.id, &staged)
+            .await
+            .unwrap()
+            .is_some()
+    );
 
     let (res, request_id) = open_shift_as(wp.as_ref(), app.db(), "OP-B").await;
     assert_eq!(refusal_code(&res), "CASHIER_KEY_CHANGING");

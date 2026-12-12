@@ -68,7 +68,10 @@ fn tlv(tag: u8, content: &[u8]) -> Vec<u8> {
 fn name(attrs: &[(&[u8], &str)]) -> Vec<u8> {
     let mut rdns = Vec::new();
     for (oid, value) in attrs {
-        let atv = tlv(0x30, &[tlv(0x06, oid), tlv(0x0c, value.as_bytes())].concat());
+        let atv = tlv(
+            0x30,
+            &[tlv(0x06, oid), tlv(0x0c, value.as_bytes())].concat(),
+        );
         rdns.extend(tlv(0x31, &atv));
     }
     tlv(0x30, &rdns)
@@ -101,10 +104,13 @@ fn tin(inn: &str) -> String {
 
 // ── a loader over a map of paths ───────────────────────────────────────────
 
-/// Key files by path: the certificate, its end of validity and the password that opens it.
+/// One key file: its certificate, its end of validity and the password that opens it.
+type KeyFile = (Vec<u8>, DateTime<Utc>, Vec<u8>);
+
+/// Key files by path.
 #[derive(Default)]
 struct Disk {
-    files: Mutex<HashMap<String, (Vec<u8>, DateTime<Utc>, Vec<u8>)>>,
+    files: Mutex<HashMap<String, KeyFile>>,
 }
 
 impl Disk {
@@ -239,9 +245,10 @@ async fn stand() -> Stand {
     add(&app, &disk, IVAN, 1).await;
     add(&app, &disk, PETRO, 9).await;
     let built_from = fingerprint(&app).await.unwrap();
-    let first = BindingsRegistry::build_from_db(app.db_secure(), app.db(), channel(), disk.as_ref())
-        .await
-        .unwrap();
+    let first =
+        BindingsRegistry::build_from_db(app.db_secure(), app.db(), channel(), disk.as_ref())
+            .await
+            .unwrap();
     let (publisher, live) = registry_channel(Arc::new(first));
     Stand {
         _dir: dir,
@@ -401,22 +408,27 @@ async fn staged_with_no_open_shift_the_key_switches_at_once_and_the_running_regi
     let new = active_row(&s.app, IVAN).await;
     assert_ne!(new.id, old.id, "a new row");
     assert_eq!(new.key_path, NEW_PATH);
-    assert_eq!(Coding::decode(&new.key_pass_enc).unwrap().as_slice(), NEW_PASSWORD);
+    assert_eq!(
+        Coding::decode(&new.key_pass_enc).unwrap().as_slice(),
+        NEW_PASSWORD
+    );
     assert!(new.is_primary, "the primary stays the primary");
     assert_eq!(new.name, old.name);
-    assert!(ops_repo::staged_key(s.app.db_secure(), new.id).await.unwrap().is_none());
+    assert!(ops_repo::staged_key(s.app.db_secure(), new.id)
+        .await
+        .unwrap()
+        .is_none());
     // The old row is kept, inactive, its staged key cleared.
     let all = ops_repo::list_all(s.app.db_secure()).await.unwrap();
     let kept = all.iter().find(|r| r.id == old.id).expect("old row kept");
     assert!(!kept.is_active);
     assert_eq!(kept.key_path, old_path(IVAN));
-    let staged_cols: (Option<String>, Option<Vec<u8>>) = sqlx::query_as(
-        "SELECT next_key_path, next_key_pass_enc FROM operators WHERE id = ?",
-    )
-    .bind(old.id)
-    .fetch_one(s.app.db_secure())
-    .await
-    .unwrap();
+    let staged_cols: (Option<String>, Option<Vec<u8>>) =
+        sqlx::query_as("SELECT next_key_path, next_key_pass_enc FROM operators WHERE id = ?")
+            .bind(old.id)
+            .fetch_one(s.app.db_secure())
+            .await
+            .unwrap();
     assert_eq!(staged_cols, (None, None));
 
     // Audit: staged, switched — never a password.
@@ -424,7 +436,10 @@ async fn staged_with_no_open_shift_the_key_switches_at_once_and_the_running_regi
     let events: Vec<_> = rows.iter().map(|(e, _)| e.as_str()).collect();
     assert!(events.ends_with(&[cashier_keys::events::STAGED, cashier_keys::events::SWITCHED]));
     for (_, payload) in &rows {
-        assert!(!payload.contains("new secret") && !payload.contains("secret1"), "{payload}");
+        assert!(
+            !payload.contains("new secret") && !payload.contains("secret1"),
+            "{payload}"
+        );
     }
 
     // No restart: the running registry takes the new key at its next look.
@@ -444,7 +459,11 @@ async fn with_his_shift_open_the_old_key_signs_it_to_its_end_and_the_switch_foll
     assert_eq!(switch(&s, IVAN, now()).await, SwitchOutcome::Waiting);
     assert_eq!(active_row(&s.app, IVAN).await.id, old.id, "not switched");
     reload(&s).await;
-    assert_eq!(cert_in_force(&s, IVAN), Some(ivan_old_cert()), "the shift's key stays");
+    assert_eq!(
+        cert_in_force(&s, IVAN),
+        Some(ivan_old_cert()),
+        "the shift's key stays"
+    );
 
     // The watch loop's pass does the same while the shift is open…
     let mut tried = HashMap::new();
@@ -462,7 +481,8 @@ async fn with_his_shift_open_the_old_key_signs_it_to_its_end_and_the_switch_foll
 }
 
 #[tokio::test]
-async fn a_shift_of_another_cashier_does_not_hold_his_switch_and_the_registry_waits_for_its_close() {
+async fn a_shift_of_another_cashier_does_not_hold_his_switch_and_the_registry_waits_for_its_close()
+{
     let s = stand().await;
     put_new_key(&s);
     open_shift_by(&s.app, PETRO).await;
@@ -515,7 +535,10 @@ async fn a_staged_key_that_cannot_be_loaded_switches_nothing_and_says_why_once()
     // Back, but its certificate has expired meanwhile: a new reason, a new row.
     put_new_key(&s);
     let out = switch(&s, IVAN, now() + chrono::Duration::days(400)).await;
-    assert!(matches!(out, SwitchOutcome::KeyFailed { ref problem } if problem.starts_with("Expired")), "{out:?}");
+    assert!(
+        matches!(out, SwitchOutcome::KeyFailed { ref problem } if problem.starts_with("Expired")),
+        "{out:?}"
+    );
     assert_eq!(failed(&audits(&s.app).await), 2);
     assert_eq!(active_row(&s.app, IVAN).await.id, old.id);
     // The registry keeps the old key.
@@ -530,32 +553,60 @@ async fn a_key_of_another_person_or_of_nobody_named_or_the_same_key_is_refused()
     let before = in_force().await;
     let year = now() + chrono::Duration::days(365);
 
-    s.disk.put("/keys/petro.jks", cert(Some(&tin(PETRO)), 3), year, NEW_PASSWORD);
+    s.disk.put(
+        "/keys/petro.jks",
+        cert(Some(&tin(PETRO)), 3),
+        year,
+        NEW_PASSWORD,
+    );
     let r = stage(&s, IVAN, "/keys/petro.jks").await;
-    assert!(matches!(r, Err(ChangeError::Refused(Refusal::AnotherPerson))), "{r:?}");
+    assert!(
+        matches!(r, Err(ChangeError::Refused(Refusal::AnotherPerson))),
+        "{r:?}"
+    );
 
-    s.disk.put("/keys/nobody.jks", cert(None, 4), year, NEW_PASSWORD);
+    s.disk
+        .put("/keys/nobody.jks", cert(None, 4), year, NEW_PASSWORD);
     let r = stage(&s, IVAN, "/keys/nobody.jks").await;
-    assert!(matches!(r, Err(ChangeError::Refused(Refusal::PersonUnknown))), "{r:?}");
+    assert!(
+        matches!(r, Err(ChangeError::Refused(Refusal::PersonUnknown))),
+        "{r:?}"
+    );
 
     // His current key again (another file, another password, the same certificate).
-    s.disk.put("/keys/copy.jks", ivan_old_cert(), year, NEW_PASSWORD);
+    s.disk
+        .put("/keys/copy.jks", ivan_old_cert(), year, NEW_PASSWORD);
     let r = stage(&s, IVAN, "/keys/copy.jks").await;
-    assert!(matches!(r, Err(ChangeError::Refused(Refusal::SameKey))), "{r:?}");
+    assert!(
+        matches!(r, Err(ChangeError::Refused(Refusal::SameKey))),
+        "{r:?}"
+    );
 
     // Expired already.
     s.disk.put(NEW_PATH, ivan_new_cert(), now(), NEW_PASSWORD);
     let r = stage(&s, IVAN, NEW_PATH).await;
-    assert!(matches!(r, Err(ChangeError::Refused(Refusal::Key(_)))), "{r:?}");
+    assert!(
+        matches!(r, Err(ChangeError::Refused(Refusal::Key(_)))),
+        "{r:?}"
+    );
 
     // Not a cashier of the register.
     put_new_key(&s);
     let r = stage(&s, "3333333333", NEW_PATH).await;
-    assert!(matches!(r, Err(ChangeError::Refused(Refusal::NotACashierHere))), "{r:?}");
+    assert!(
+        matches!(r, Err(ChangeError::Refused(Refusal::NotACashierHere))),
+        "{r:?}"
+    );
 
     assert_eq!(in_force().await, before);
-    assert!(ops_repo::staged_key(s.app.db_secure(), before.id).await.unwrap().is_none());
-    assert!(audits(&s.app).await.iter().all(|(e, _)| e != cashier_keys::events::STAGED));
+    assert!(ops_repo::staged_key(s.app.db_secure(), before.id)
+        .await
+        .unwrap()
+        .is_none());
+    assert!(audits(&s.app)
+        .await
+        .iter()
+        .all(|(e, _)| e != cashier_keys::events::STAGED));
 }
 
 // ── at a shift open ────────────────────────────────────────────────────────
@@ -640,16 +691,24 @@ async fn a_cashier_with_his_shift_open_or_the_last_one_is_not_removed() {
     // IVAN is now the last cashier: refused, his shift closed or not.
     close_shift(&s.app).await;
     let r = remove(&s, IVAN).await;
-    assert!(matches!(r, Err(ChangeError::Refused(Refusal::LastCashier { .. }))), "{r:?}");
+    assert!(
+        matches!(r, Err(ChangeError::Refused(Refusal::LastCashier { .. }))),
+        "{r:?}"
+    );
     let r = remove(&s, PETRO).await;
-    assert!(matches!(r, Err(ChangeError::Refused(Refusal::NotACashierHere))), "{r:?}");
+    assert!(
+        matches!(r, Err(ChangeError::Refused(Refusal::NotACashierHere))),
+        "{r:?}"
+    );
 }
 
 #[tokio::test]
 async fn the_primary_removed_the_next_cashier_becomes_primary_and_a_removed_cashier_is_refused() {
     let s = stand().await;
     open_shift_by(&s.app, PETRO).await;
-    let r = remove(&s, IVAN).await.expect("removed while another cashier's shift is open");
+    let r = remove(&s, IVAN)
+        .await
+        .expect("removed while another cashier's shift is open");
     assert_eq!(r.new_primary.as_deref(), Some(PETRO));
     assert!(active_row(&s.app, PETRO).await.is_primary);
     assert!(ops_repo::find_active_operator(s.app.db_secure(), FN, IVAN)
@@ -659,7 +718,8 @@ async fn the_primary_removed_the_next_cashier_becomes_primary_and_a_removed_cash
     let rows = audits(&s.app).await;
     assert!(rows
         .iter()
-        .any(|(e, p)| e == cashier_keys::events::REMOVED && p.contains("\"new_primary\":\"2222222222\"")));
+        .any(|(e, p)| e == cashier_keys::events::REMOVED
+            && p.contains("\"new_primary\":\"2222222222\"")));
 
     // The registry still holds him while the shift is open, but he cannot open a shift.
     reload(&s).await;
