@@ -721,7 +721,9 @@ where
         .with_settings(crate::admin_ui::AdminSettings::production(
             app.config().clone(),
         ))
-        .with_actions(actions.clone());
+        .with_actions(actions.clone())
+        // The cash console hands its commands to the SAME write path as the REST ingress.
+        .with_console(Arc::clone(&write_path));
         tracing::info!(
             target: "prro::runtime::supervisor",
             %bound,
@@ -1822,6 +1824,25 @@ async fn auto_z_tick(
                              the existing Z failure route (retry / RMR), never silent"
                         );
                         emit_auto_z_audit(app, fn_id, "AUTO_Z_SHIFT_LIMIT_ESCALATED", Some(code))
+                            .await;
+                    }
+                    AutoZOutcome::ScheduledIssued => {
+                        tracing::info!(
+                            target: "prro::runtime::supervisor",
+                            fiscal_number = fn_id,
+                            "auto-z tick: shift closed durably by the register's scheduled Z"
+                        );
+                        emit_auto_z_audit(app, fn_id, "AUTO_Z_SCHEDULED_CLOSED", None).await;
+                    }
+                    AutoZOutcome::ScheduledEscalated { code } => {
+                        tracing::warn!(
+                            target: "prro::runtime::supervisor",
+                            fiscal_number = fn_id,
+                            code = %code,
+                            "auto-z tick: scheduled Z attempt did not succeed — handled via \
+                             the existing Z failure route (retry / RMR), never silent"
+                        );
+                        emit_auto_z_audit(app, fn_id, "AUTO_Z_SCHEDULED_ESCALATED", Some(code))
                             .await;
                     }
                 }

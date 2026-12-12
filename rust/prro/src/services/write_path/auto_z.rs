@@ -19,6 +19,14 @@
 //! A Z FAILURE therefore takes the EXISTING Z failure routes (retry / RMR),
 //! never a silent continuation — the ruling's core guarantee, for free.
 //!
+//! **Scheduled Z (operator ruling 2026-12-09).** A register may also have a time of day
+//! (`scheduled_z`, migration 044, Kyiv time, can be turned off): when it is on and that time
+//! has come since the shift was opened, the SAME tick closes the shift with the SAME synthetic
+//! Z — same deterministic key per shift (one Z per shift whatever closes it), same quiescence
+//! gate, same write path. Only the inbox row's `correlation_id` (`scheduled_z`), an
+//! `AUTO_Z_SCHEDULED_DUE` audit row and the outcome variant (`Scheduled*`) say why. The 24h
+//! limit is checked first and stays unconditional.
+//!
 //! The 24h budget is UNCONDITIONAL: it does NOT consult the per-budget
 //! enforcement toggles (those gate only the admission REFUSAL of new ordinary
 //! ops). The auto-Z's own inbox row is a `Z_REPORT` (a close-path doc), so the
@@ -56,6 +64,46 @@ pub enum AutoZOutcome {
     /// retryable transient recorded) — NEVER a silent continuation. Carries the
     /// HTTP-facing code from the underlying `FiscalError` for observability.
     Escalated { code: String },
+    /// [`Issued`](Self::Issued), triggered by the register's SCHEDULED Z (`scheduled_z`, its
+    /// time of day came since the shift opened) before the 24h limit.
+    ScheduledIssued,
+    /// [`Escalated`](Self::Escalated), triggered by the register's scheduled Z.
+    ScheduledEscalated { code: String },
+}
+
+/// Why the auto-Z closes a shift.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Trigger {
+    /// The unconditional 24h limit (RULING 3.4).
+    ShiftLimit,
+    /// The register's scheduled Z (operator ruling 2026-12-09), at this minute of the day.
+    Schedule { at_minute: i64 },
+}
+
+/// The register's scheduled Z, when it is ON and its time of day has come since the shift
+/// was opened (`now − shift_seconds`, the same SHIFT_OPEN anchor the 24h budget uses).
+async fn scheduled_trigger(
+    pool: &SqlitePool,
+    fiscal_number: &str,
+    shift_seconds: Option<i64>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<Option<Trigger>, sqlx::Error> {
+    use crate::db::repositories::scheduled_z;
+    let Some(schedule) = scheduled_z::get(pool, fiscal_number).await? else {
+        return Ok(None);
+    };
+    let Some(secs) = shift_seconds else {
+        return Ok(None);
+    };
+    if !schedule.enabled {
+        return Ok(None);
+    }
+    let opened_at = now - chrono::Duration::seconds(secs);
+    Ok(
+        scheduled_z::due(schedule.at_minute, opened_at, now).then_some(Trigger::Schedule {
+            at_minute: schedule.at_minute,
+        }),
+    )
 }
 
 /// The deterministic synthetic idempotency key / request_id anchor for the
@@ -110,10 +158,18 @@ pub async fn run_auto_z_if_over_limit(
     };
 
     // (2) Is the 24h shift budget over the boundary? UNCONDITIONAL — no toggle.
+    //     Else (2') has the register's scheduled Z time come since the shift opened? Either
+    //     way the SAME Z below: one deterministic key per shift, whatever closes it.
     let budgets = time_budget::compute_budgets_for_fn(pool, clock, fiscal_number).await?;
-    if !budgets.shift_over_24h() {
-        return Ok(AutoZOutcome::NotDue);
-    }
+    let trigger = if budgets.shift_over_24h() {
+        Trigger::ShiftLimit
+    } else {
+        match scheduled_trigger(pool, fiscal_number, budgets.shift_seconds, clock.now_utc()).await?
+        {
+            Some(t) => t,
+            None => return Ok(AutoZOutcome::NotDue),
+        }
+    };
     let shift_hex = hex_encode_lower(shift_id.as_bytes());
 
     // (2b) Z-QUIESCENCE GATE (poisoning fix).  The auto-Z reuses ONE deterministic
@@ -228,7 +284,13 @@ pub async fn run_auto_z_if_over_limit(
         idempotency_key: idem.clone(),
         payload_json,
         payload_sha256_canonical,
-        correlation_id: Some("auto_z".to_string()),
+        correlation_id: Some(
+            match trigger {
+                Trigger::ShiftLimit => "auto_z",
+                Trigger::Schedule { .. } => "scheduled_z",
+            }
+            .to_string(),
+        ),
         // The Z is signed as the shift's OWNER (recovered from the SHIFT_OPEN
         // doc) — the Z build path requires both driver_id + signing cashier.
         signed_by_cashier_id: open_cashier_id,
@@ -238,7 +300,30 @@ pub async fn run_auto_z_if_over_limit(
     };
 
     let row = match ingress_inbox::insert(pool, &entry).await? {
-        InboxInsertOutcome::Created(row) | InboxInsertOutcome::Replay(row) => row,
+        InboxInsertOutcome::Created(row) => {
+            if let Trigger::Schedule { at_minute } = trigger {
+                // Once per shift (a re-tick replays the row and is silent): the schedule,
+                // not the 24h limit, is what closes this shift. Best-effort.
+                let payload = serde_json::json!({
+                    "fiscal_number": fiscal_number,
+                    "at": crate::db::repositories::scheduled_z::minute_text(at_minute),
+                    "now": clock.now_utc().to_rfc3339(),
+                })
+                .to_string();
+                let _ = audit_log::append(
+                    pool,
+                    "shift",
+                    &shift_hex,
+                    "AUTO_Z_SCHEDULED_DUE",
+                    Severity::Info,
+                    None,
+                    Some(&payload),
+                )
+                .await;
+            }
+            row
+        }
+        InboxInsertOutcome::Replay(row) => row,
         InboxInsertOutcome::Conflict { .. } => {
             // A DIFFERENT payload already used this deterministic key — impossible
             // for our fixed synthetic payload, but never panic on a runtime path.
@@ -282,9 +367,13 @@ pub async fn run_auto_z_if_over_limit(
                 fiscal_number,
                 shift = %shift_hex,
                 doc_state = ?outcome.document_state,
-                "auto_z: durable Z issued at the 24h shift boundary"
+                trigger = ?trigger,
+                "auto_z: durable Z issued (24h shift boundary or the register's schedule)"
             );
-            Ok(AutoZOutcome::Issued)
+            Ok(match trigger {
+                Trigger::ShiftLimit => AutoZOutcome::Issued,
+                Trigger::Schedule { .. } => AutoZOutcome::ScheduledIssued,
+            })
         }
         Err(e) => {
             // NEVER silent: run_z_dispatch already routed a hard reject to
@@ -300,7 +389,10 @@ pub async fn run_auto_z_if_over_limit(
                 "auto_z: Z attempt did not succeed — handled via the existing Z \
                  failure route (retry / RMR), never silent"
             );
-            Ok(AutoZOutcome::Escalated { code })
+            Ok(match trigger {
+                Trigger::ShiftLimit => AutoZOutcome::Escalated { code },
+                Trigger::Schedule { .. } => AutoZOutcome::ScheduledEscalated { code },
+            })
         }
     }
 }

@@ -81,7 +81,7 @@ td.num{text-align:right;white-space:nowrap}
 .more{display:inline-block;margin-top:.6rem;color:var(--accent)}
 .mono{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:.88rem;word-break:break-all}
 .small{font-size:.85rem;color:var(--muted)}
-.row-form{display:flex;flex-wrap:wrap;gap:8px;align-items:end}
+.row-form{display:flex;flex-wrap:wrap;gap:8px;align-items:end}.row-form .wide{flex-basis:100%}
 input[type=checkbox],input[type=radio]{width:auto}input[type=file]{width:100%}
 fieldset{border:1px solid var(--line);border-radius:8px}
 "#;

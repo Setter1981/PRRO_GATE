@@ -347,6 +347,51 @@ A read-only web page served by `prro serve` itself (the supervisor must be enabl
 | `ADMIN_UI_LOGIN_FAILED` | Warning | Wrong PIN (`reason: wrong_pin`, `failed_attempts`) or an entry while locked (`reason: locked`); `purpose` = `login` / `pin_change`. Never the PIN. |
 | `ADMIN_UI_LOCKED` | Warning | The 5th wrong entry: locked until `locked_until`. |
 | `ADMIN_UI_PIN_CHANGED` | Info | The admin PIN was changed. |
+| `ADMIN_UI_CONSOLE_COMMAND` | Info | One cash-console command (`command`, `cashier_id`, `idempotency_key`, `repeated_form`, `outcome` = `OK` or the refusal code, `document_id`). Actor `admin_ui`. |
+
+### 6d.1 Cash console («Каса-консоль», `/kasa/<FN>/konsol`)
+
+For when the point-of-sale program (1C) hangs: open a shift, a sale by hand (name, code, price,
+quantity, tax group, optional УКТЗЕД and excise stamps — one stamp per unit), a return by the
+sale's fiscal number (or offline code), service cash in / out, X and Z. No printing — the page
+shows the issued document's own numbers (local number, fiscal number or offline code, total).
+
+- **Same path as 1C.** Each form builds the command 1C sends and hands it to the same ingress
+  core and write path, with the register's REST listener's `driver_id` (a register without a
+  `rest_http` listener has no console). Idempotency, "who may sell / close / move service cash",
+  offline work and offline codes are the write path's own rules.
+- **One document per form.** A form carries its own key; sending it twice (double click, browser
+  resubmit) shows the document already issued and issues nothing.
+- **Cashier PIN.** Every command names a cashier and needs THAT cashier's PIN (factory **2101**,
+  one PIN per cashier on every register; changed on the console page; 5 wrong → 5 minutes lock;
+  stored like the admin PIN: `ui_credentials`, role `cashier`, subject = the cashier's id).
+  Forgotten: stop the service, `DELETE FROM ui_credentials WHERE role='cashier' AND
+  subject_id='<id>'` in the secure DB. Wrong-PIN entries are `ADMIN_UI_LOGIN_FAILED` with
+  `role: cashier`, `purpose: console`.
+
+### 6d.2 Scheduled Z per register
+
+A register may close its shift every day at a time (Kyiv), in addition to the mandatory Z 24 h
+after opening (which always stays). Set it on the register's «Налаштування» page («Z-звіт за
+розкладом») or:
+
+```bash
+prro admin set-scheduled-z --config <cfg> --fn <FN> --at 22:00   # every day at 22:00 Kyiv
+prro admin set-scheduled-z --config <cfg> --fn <FN> --off        # no scheduled Z (keeps the time)
+```
+
+Stored in the main DB (`scheduled_z`, migration 044); runs beside a serving gateway and takes
+effect at the next automatic-Z tick (`[supervisor] auto_z_interval_seconds`, default 300 s — the Z
+comes within one tick after the time). It fires only when the time has come **since the shift
+was opened** (a shift opened at 23:00 with a 22:00 schedule closes the next day at 22:00), through
+the same automatic Z as the 24 h rule (same document, signed as the shift's owner).
+
+| Event | Severity | Meaning |
+|-------|----------|---------|
+| `ADMIN_FN_SCHEDULED_Z_SET` | Info | The schedule changed (`enabled`, `at`, `previous`); actor `admin_ui` from the page. |
+| `AUTO_Z_SCHEDULED_DUE` | Info | The schedule's time came for an open shift; the Z is being issued (once per shift). |
+| `AUTO_Z_SCHEDULED_CLOSED` | Info | The scheduled Z closed the shift. |
+| `AUTO_Z_SCHEDULED_ESCALATED` | Critical | The scheduled Z did not go through — handled by the Z failure routes (retry / manual reconciliation), as for the 24 h Z. |
 
 ---
 
