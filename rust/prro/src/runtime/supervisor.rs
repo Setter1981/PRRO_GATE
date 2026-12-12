@@ -620,6 +620,20 @@ where
     if let Some(handle) = backup_handle {
         tasks.push(SupervisedTask::runs_until_shutdown("backup", handle));
     }
+    // K4 — this PC's clock against the tax service's (`clock_check`): a warning only, never
+    // a reason to refuse a sale. Run when `[supervisor.dps] command_url` is set; its verdict
+    // is shown on the admin overview.
+    let clock_check = crate::runtime::clock_check::ClockCheck::default();
+    if let Some(handle) = crate::runtime::clock_check::spawn_if_configured(
+        &app,
+        clock_check.clone(),
+        shutdown_rx.clone(),
+    ) {
+        tasks.push(SupervisedTask::runs_until_shutdown(
+            "pc-clock-check",
+            handle,
+        ));
+    }
     // Every listener is served through a front (`server::front`). A Ready one is activated
     // here, before it is served, so it answers exactly as the plain ingress router does; a
     // NotProvisioned one stays empty (`503 FN_NOT_PROVISIONED`). What activates an empty one
@@ -722,6 +736,7 @@ where
             app.config().clone(),
         ))
         .with_actions(actions.clone())
+        .with_clock_check(clock_check.clone())
         // The cash console hands its commands to the SAME write path as the REST ingress.
         .with_console(Arc::clone(&write_path));
         tracing::info!(

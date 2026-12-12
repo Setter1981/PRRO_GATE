@@ -48,6 +48,11 @@ pub struct AppConfig {
     /// Optional; on by default on an OS-chosen loopback port.
     #[serde(default)]
     pub control: ControlCfg,
+
+    /// This PC's clock against the tax service's (`runtime::clock_check`). Optional; on by
+    /// default — but it asks nothing until `[supervisor.dps] command_url` is set.
+    #[serde(default)]
+    pub clock_check: ClockCheckCfg,
 }
 
 /// `[control]` — the service's control channel (`runtime::control`).
@@ -703,6 +708,20 @@ pub struct DpsCfg {
     #[serde(default)]
     pub test_endpoint: Option<String>,
 
+    /// The tax service's PRODUCTION command API (`/fs/cmd`, `transports::dps_cmd`) — the
+    /// read-only questions: the tax service's clock (the PC-clock check,
+    /// `runtime::clock_check`) and the registers a key may work with ("Заповнити з ДПС" on
+    /// the admin page). The tax service's own address is
+    /// `http://fs.tax.gov.ua:8609/fs/cmd` (`dps_cmd::DEFAULT_COMMAND_URL`).
+    ///
+    /// **No default, deliberately** (like `endpoint`): an absent address means nothing asks
+    /// the command API — the clock check does not run and the admin page says the address is
+    /// not set. So no configuration (a test's included) reaches the tax service unless it
+    /// names the address itself. The demo server has no command API: a test register is never
+    /// asked about here.
+    #[serde(default)]
+    pub command_url: Option<String>,
+
     /// Per-request gRPC deadline (seconds).  **Raw value** — route boot
     /// callers through [`DpsCfg::clamped_request_timeout_seconds`].
     #[serde(default = "default_dps_request_timeout_seconds")]
@@ -725,6 +744,7 @@ impl Default for DpsCfg {
         Self {
             endpoint: None,
             test_endpoint: None,
+            command_url: None,
             request_timeout_seconds: default_dps_request_timeout_seconds(),
         }
     }
@@ -782,6 +802,85 @@ impl SupervisorCfg {
             .map(str::trim)
             .filter(|t| !t.is_empty())
             .map(str::to_string)
+    }
+
+    /// The production command API's address, when one is configured (trimmed, non-blank).
+    pub fn dps_command_url(&self) -> Option<String> {
+        self.dps
+            .command_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(str::to_string)
+    }
+}
+
+/// `[clock_check]` — this PC's clock against the tax service's (`runtime::clock_check`).
+///
+/// A receipt carries this PC's time, and the offline limits are counted on it: a wrong clock
+/// means wrong fiscal times. The service asks the tax service's clock (`ServerState`, at the
+/// command API `[supervisor.dps] command_url`) at start and every `interval_seconds`, and
+/// warns — the log, one audit row per change, a banner on the admin page — when the two
+/// differ by more than `max_skew_seconds`. It never sets the clock and never stops a sale.
+/// It asks only while the gateway has a production register (the demo server has no command
+/// API) and only when `command_url` is set.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct ClockCheckCfg {
+    pub enabled: bool,
+    /// How often (seconds). **Raw value** — read it through
+    /// [`ClockCheckCfg::clamped_interval_seconds`].
+    pub interval_seconds: u64,
+    /// The largest difference that is still "on time" (seconds). **Raw value** — read it
+    /// through [`ClockCheckCfg::clamped_max_skew_seconds`].
+    pub max_skew_seconds: u64,
+}
+
+/// Hourly: a PC clock drifts by seconds a day, so an hour finds a broken time sync long
+/// before it matters, at one small unsigned request an hour.
+pub const DEFAULT_CLOCK_CHECK_INTERVAL_SECONDS: u64 = 3600;
+pub const CLOCK_CHECK_INTERVAL_MIN_SECONDS: u64 = 300;
+pub const CLOCK_CHECK_INTERVAL_MAX_SECONDS: u64 = 86_400;
+
+/// One minute. A PC whose time is synchronised (Windows does it by itself) is within a
+/// second or two of the tax service; the measurement itself is good to half a round trip,
+/// and the check trusts no round trip over 10 s (`clock_check::MAX_ROUND_TRIP`) — so to 5 s.
+/// A difference of a minute is
+/// therefore no jitter but a clock that is not being synchronised — and it is the smallest
+/// one a printed receipt (hours:minutes) shows. A wrong time zone or a missed daylight-saving
+/// change (an hour) and a flat CMOS battery (days) are far above it.
+pub const DEFAULT_CLOCK_MAX_SKEW_SECONDS: u64 = 60;
+pub const CLOCK_MAX_SKEW_MIN_SECONDS: u64 = 10;
+pub const CLOCK_MAX_SKEW_MAX_SECONDS: u64 = 3600;
+
+impl Default for ClockCheckCfg {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            interval_seconds: DEFAULT_CLOCK_CHECK_INTERVAL_SECONDS,
+            max_skew_seconds: DEFAULT_CLOCK_MAX_SKEW_SECONDS,
+        }
+    }
+}
+
+impl ClockCheckCfg {
+    /// `interval_seconds` within `[CLOCK_CHECK_INTERVAL_MIN_SECONDS,
+    /// CLOCK_CHECK_INTERVAL_MAX_SECONDS]`; `(value, was_clamped)`.
+    pub fn clamped_interval_seconds(&self) -> (u64, bool) {
+        let raw = self.interval_seconds;
+        let clamped = raw.clamp(
+            CLOCK_CHECK_INTERVAL_MIN_SECONDS,
+            CLOCK_CHECK_INTERVAL_MAX_SECONDS,
+        );
+        (clamped, clamped != raw)
+    }
+
+    /// `max_skew_seconds` within `[CLOCK_MAX_SKEW_MIN_SECONDS, CLOCK_MAX_SKEW_MAX_SECONDS]`;
+    /// `(value, was_clamped)`.
+    pub fn clamped_max_skew_seconds(&self) -> (u64, bool) {
+        let raw = self.max_skew_seconds;
+        let clamped = raw.clamp(CLOCK_MAX_SKEW_MIN_SECONDS, CLOCK_MAX_SKEW_MAX_SECONDS);
+        (clamped, clamped != raw)
     }
 }
 
@@ -1013,6 +1112,7 @@ mod tests {
         let dps = DpsCfg {
             endpoint: None,
             test_endpoint: None,
+            command_url: None,
             request_timeout_seconds: 99_999,
         };
         let (clamped, was_clamped) = dps.clamped_request_timeout_seconds();
@@ -1154,5 +1254,61 @@ mod tests {
         assert_eq!(def.dir, std::path::PathBuf::from("var/backups"));
         assert_eq!(def.keep_last, 30);
         assert_eq!(def.max_age_days, 14);
+    }
+
+    /// K4 — the PC-clock threshold the whole check judges by, and whether it was clamped (the
+    /// service warns when it was): every bound exactly, value AND flag (mutation diff gate:
+    /// the whole fn → `(1, _)`, `!=` → `==` on the flag).
+    #[test]
+    fn clamped_max_skew_seconds_keeps_the_bounds_and_says_when_it_clamped() {
+        let at = |max_skew_seconds| {
+            ClockCheckCfg {
+                max_skew_seconds,
+                ..ClockCheckCfg::default()
+            }
+            .clamped_max_skew_seconds()
+        };
+        assert_eq!(CLOCK_MAX_SKEW_MIN_SECONDS, 10);
+        assert_eq!(CLOCK_MAX_SKEW_MAX_SECONDS, 3600);
+        assert_eq!(at(0), (10, true), "below the minimum");
+        assert_eq!(at(9), (10, true), "one under the minimum");
+        assert_eq!(at(10), (10, false), "at the minimum");
+        assert_eq!(at(60), (60, false), "in range");
+        assert_eq!(at(3600), (3600, false), "at the maximum");
+        assert_eq!(at(3601), (3600, true), "one over the maximum");
+        assert_eq!(at(u64::MAX), (3600, true), "far over the maximum");
+        assert_eq!(
+            ClockCheckCfg::default().clamped_max_skew_seconds(),
+            (DEFAULT_CLOCK_MAX_SKEW_SECONDS, false),
+            "the default is in range"
+        );
+    }
+
+    /// K4 — how often the PC clock is checked, and whether it was clamped (the service warns
+    /// when it was): every bound exactly, value AND flag (mutation diff gate: the whole fn →
+    /// `(1, _)`, `!=` → `==` on the flag).
+    #[test]
+    fn clock_check_clamped_interval_seconds_keeps_the_bounds_and_says_when_it_clamped() {
+        let at = |interval_seconds| {
+            ClockCheckCfg {
+                interval_seconds,
+                ..ClockCheckCfg::default()
+            }
+            .clamped_interval_seconds()
+        };
+        assert_eq!(CLOCK_CHECK_INTERVAL_MIN_SECONDS, 300);
+        assert_eq!(CLOCK_CHECK_INTERVAL_MAX_SECONDS, 86_400);
+        assert_eq!(at(0), (300, true), "below the minimum");
+        assert_eq!(at(299), (300, true), "one under the minimum");
+        assert_eq!(at(300), (300, false), "at the minimum");
+        assert_eq!(at(3600), (3600, false), "in range");
+        assert_eq!(at(86_400), (86_400, false), "at the maximum");
+        assert_eq!(at(86_401), (86_400, true), "one over the maximum");
+        assert_eq!(at(u64::MAX), (86_400, true), "far over the maximum");
+        assert_eq!(
+            ClockCheckCfg::default().clamped_interval_seconds(),
+            (DEFAULT_CLOCK_CHECK_INTERVAL_SECONDS, false),
+            "the default is in range"
+        );
     }
 }

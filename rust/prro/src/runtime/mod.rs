@@ -1,6 +1,7 @@
 pub mod bindings;
 pub mod bootstrap;
 pub mod cashier_roles_refresh;
+pub mod clock_check;
 pub mod coding;
 pub mod control;
 pub mod environment_guard;

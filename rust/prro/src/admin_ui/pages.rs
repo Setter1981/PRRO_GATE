@@ -434,6 +434,9 @@ pub(super) async fn overview(State(st): State<AdminUiState>, headers: HeaderMap)
     let names = active_names(&ops);
     let now = now(&st);
     let mut body = String::from("<h1>Каси</h1>");
+    if let Some(check) = st.inner.clock_check.as_ref() {
+        body.push_str(&clock_banner(&check.status()));
+    }
     if registers.is_empty() {
         body.push_str("<div class=\"card\"><p>У шлюзі ще немає жодної каси.</p></div>");
     } else {
@@ -452,6 +455,41 @@ pub(super) async fn overview(State(st): State<AdminUiState>, headers: HeaderMap)
         esc(&kyiv_secs(now))
     ));
     signed_in_page(&st, &sess, "Каси", true, &body).await
+}
+
+/// The PC-clock check's banners (`runtime::clock_check`): the clock is wrong — until a check
+/// finds it right again; the last checks gave no verdict. The reason a check failed stays in
+/// the service log (it may name the configured address).
+pub(super) fn clock_banner(status: &crate::runtime::clock_check::ClockStatus) -> String {
+    let mut out = String::new();
+    if let Some(judged) = status.skewed() {
+        let seconds = (judged.skew_ms.unsigned_abs() + 500) / 1000;
+        out.push_str(&super::settings::notice(
+            &format!(
+                "Годинник ПК розходиться з ДПС на {seconds} с ({}) — перевірте час Windows. \
+                 Чеки несуть час цього ПК. Перевірено {} (Київ).",
+                if judged.skew_ms > 0 {
+                    "ПК поспішає"
+                } else {
+                    "ПК відстає"
+                },
+                kyiv_secs(judged.at)
+            ),
+            Tone::Bad,
+        ));
+    }
+    if status.unverified() {
+        let n = i64::from(status.consecutive_failures);
+        out.push_str(&super::settings::notice(
+            &format!(
+                "Час ПК не вдалося перевірити за годинником ДПС: {n} {} поспіль без \
+                 відповіді. Подробиці — в журналі служби.",
+                plural(n, "перевірка", "перевірки", "перевірок"),
+            ),
+            Tone::Warn,
+        ));
+    }
+    out
 }
 
 /// `GET /kasa/:fn` — one register in detail.

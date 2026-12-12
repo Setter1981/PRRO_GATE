@@ -73,6 +73,20 @@ enabled = true
 endpoint = "https://dps.example.invalid:9443"
 # test_endpoint = "https://cabinet.tax.gov.ua:9443"   # must be a test address
 request_timeout_seconds = 30
+# The tax service's PRODUCTION command API — read-only questions: its clock (the PC-clock
+# check below) and which registers a cashier's key may work with ("Заповнити з ДПС" on the
+# admin page's "Нова каса"). No default: without it neither is asked. The demo server has no
+# command API, so a test register is never asked about here.
+# command_url = "http://fs.tax.gov.ua:8609/fs/cmd"
+
+# [clock_check]
+# Compare this PC's clock with the tax service's (needs `command_url` above and at least one
+# production register): at start and every `interval_seconds`. A difference over
+# `max_skew_seconds` is a warning in the log, one audit row, and a banner on the admin page
+# until the clock is right again. It never sets the clock and never stops a sale.
+# enabled = true
+# interval_seconds = 3600     # 300..86400
+# max_skew_seconds = 60       # 10..3600
 
 # [offline]
 # Move a register to OFFLINE by itself when the tax service cannot be reached. Before a

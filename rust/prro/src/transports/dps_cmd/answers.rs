@@ -110,6 +110,10 @@ pub struct TransactionsRegistrar {
     pub name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub closed: Option<bool>,
+    /// The register is in the tax service's test mode — when the answer says so (absent in
+    /// answers seen so far; `TransactionsRegistrarState.Testing` always carries it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub testing: Option<bool>,
 }
 
 /// `Operators` — the taxpayer's cashiers as the tax service holds them.
