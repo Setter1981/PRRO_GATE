@@ -6896,13 +6896,38 @@ async fn harness_step(
                                     );
                             }
                         }
-                        let rmr = states_after
+                        // (3) counts what THIS ruling moved, not what the ledger holds: a held
+                        // document of an EARLIER shift — ruled, its shift closed by a senior's Z
+                        // (slice 3 `Ruled` + `ZBy`) — legitimately rests RMR for good, and must
+                        // stay exactly so (fuzzer catch, seed `cc c3f4dc33…`: the count over the
+                        // whole ledger read that old document as a second held one).
+                        let was_rmr = |lnd| {
+                            states_before
+                                .iter()
+                                .any(|(l, s)| l == lnd && s == "REQUIRES_MANUAL_RECONCILIATION")
+                        };
+                        for (lnd, before) in states_before {
+                            if before == "REQUIRES_MANUAL_RECONCILIATION" {
+                                let after = states_after
+                                    .iter()
+                                    .find(|(l, _)| l == lnd)
+                                    .map(|(_, s)| s.as_str());
+                                assert_eq!(
+                                    after,
+                                    Some("REQUIRES_MANUAL_RECONCILIATION"),
+                                    "NotAcceptedOffline {op:?}: lnd {lnd} was already held (RMR) \
+                                     before this ruling and must rest untouched, now {after:?}"
+                                );
+                            }
+                        }
+                        let newly_rmr = states_after
                             .iter()
-                            .filter(|(_, s)| s == "REQUIRES_MANUAL_RECONCILIATION")
+                            .filter(|(l, s)| s == "REQUIRES_MANUAL_RECONCILIATION" && !was_rmr(l))
                             .count();
                         assert_eq!(
-                            rmr, 1,
-                            "NotAcceptedOffline {op:?}: exactly one held doc → RMR, got {rmr}"
+                            newly_rmr, 1,
+                            "NotAcceptedOffline {op:?}: exactly one held doc → RMR by this \
+                             ruling, got {newly_rmr}"
                         );
                     }
                 }
