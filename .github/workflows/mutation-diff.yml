@@ -175,7 +175,12 @@ jobs:
           PER_SHARD: 6
           # GitHub runs 20 legs at once; beyond that they queue. Past MAX_SHARDS the
           # legs simply grow — and may time out, which FAILS the gate (fail-closed).
-          MAX_SHARDS: 30
+          # 100, not 30 (2026-12-12): PR #486 (the self-update slice) holds 462 mutants.
+          # Capped at 30 legs that was ~15 mutants a leg — 19 of its legs were cancelled at
+          # the time limit with no verdict, so the PR could not go green whatever tests it
+          # gained. 100 legs keeps a leg at PER_SHARD mutants up to a 600-mutant diff; the
+          # work is the same, it only queues behind the 20 that run at once.
+          MAX_SHARDS: 100
         run: |
           set -euo pipefail
           out="$(scripts/mutation/run.sh plan)"
@@ -203,7 +208,11 @@ jobs:
     if: needs.changes.outputs.inpath == 'true'
     name: mutation shard ${{ matrix.shard }}
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    # 150, not 90 (2026-12-12): a leg is the unmutated baseline (~10 min) plus PER_SHARD
+    # mutants, and every mutant the selected tests do not kill is re-run on the FULL suite
+    # (~13 min on these runners). Six such survivors in one leg is ~105 min: at 90 the leg
+    # was cancelled exactly when it had the most to report.
+    timeout-minutes: 150
     strategy:
       # One leg's survivor must not hide another's: let every leg reach its verdict.
       fail-fast: false
