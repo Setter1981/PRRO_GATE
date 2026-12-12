@@ -37,7 +37,15 @@ pub enum FetchError {
         needed: u64,
         available: u64,
     },
+    #[error("the download was cancelled (the service is stopping)")]
+    Cancelled,
+    #[error("another download of this package is running ({0})")]
+    Busy(PathBuf),
 }
+
+/// One read from the source may wait this long; the download checks its cancel flag between
+/// reads, so a stop waits at most about this long for it.
+pub const READ_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The whole of a manifest or signature request may take this long.
 pub const MANIFEST_DEADLINE: Duration = Duration::from_secs(30);
@@ -58,15 +66,42 @@ pub fn scheme_allowed(url: &str, plain_http_allowed: bool) -> bool {
     url.starts_with("https://") || (plain_http_allowed && url.starts_with("http://"))
 }
 
-/// An agent with an OVERALL deadline (connection, headers and body together) that follows
-/// no redirect: the source is exactly the configured address.
-fn agent(overall: Duration) -> ureq::Agent {
+/// An agent that follows no redirect (the source is exactly the configured address), with a
+/// short timeout on every read (a stalled read is where a stop could otherwise wait — review
+/// R2-3). The OVERALL deadline is checked by the callers between reads: ureq's own overall
+/// `timeout` would replace the per-read timeout, so a stalled read would wait for the whole
+/// deadline.
+fn agent() -> ureq::Agent {
     ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(10))
-        .timeout_read(Duration::from_secs(60))
-        .timeout(overall)
+        .timeout_read(READ_TIMEOUT)
+        .timeout_write(READ_TIMEOUT)
         .redirects(0)
         .build()
+}
+
+/// Read `reader` to its end (at most `cap + 1` bytes), the deadline checked between reads.
+fn read_capped(
+    reader: impl Read,
+    cap: u64,
+    deadline: std::time::Instant,
+) -> std::io::Result<Vec<u8>> {
+    let mut reader = reader.take(cap + 1);
+    let mut body = Vec::new();
+    let mut buf = [0u8; 8 * 1024];
+    loop {
+        if std::time::Instant::now() >= deadline {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "the answer took longer than its deadline",
+            ));
+        }
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            return Ok(body);
+        }
+        body.extend_from_slice(&buf[..n]);
+    }
 }
 
 fn get_capped(url: &str, cap: u64) -> Result<Vec<u8>, FetchError> {
@@ -77,21 +112,15 @@ fn get_capped(url: &str, cap: u64) -> Result<Vec<u8>, FetchError> {
     if !scheme_allowed(url, PLAIN_HTTP_ALLOWED) {
         return Err(http("only https:// addresses are asked".into()));
     }
-    let resp = agent(MANIFEST_DEADLINE)
-        .get(url)
-        .call()
-        .map_err(|e| http(e.to_string()))?;
+    let deadline = std::time::Instant::now() + MANIFEST_DEADLINE;
+    let resp = agent().get(url).call().map_err(|e| http(e.to_string()))?;
     if resp.status() != 200 {
         return Err(http(format!(
             "HTTP {} (redirects are not followed)",
             resp.status()
         )));
     }
-    let mut body = Vec::new();
-    resp.into_reader()
-        .take(cap + 1)
-        .read_to_end(&mut body)
-        .map_err(|e| http(e.to_string()))?;
+    let body = read_capped(resp.into_reader(), cap, deadline).map_err(|e| http(e.to_string()))?;
     if body.len() as u64 > cap {
         return Err(http(format!("larger than {cap} bytes")));
     }
@@ -151,6 +180,7 @@ pub fn download(
     release: &Release,
     space: &dyn Fn(&Path) -> std::io::Result<u64>,
     deadline: Duration,
+    cancel: &std::sync::atomic::AtomicBool,
 ) -> Result<PathBuf, FetchError> {
     if !scheme_allowed(url, PLAIN_HTTP_ALLOWED) {
         return Err(FetchError::Http {
@@ -167,6 +197,22 @@ pub fn download(
         }
     }
     let part = super::state::with_suffix(&final_path, ".part");
+    // One download at a time per package file — across processes too (review R2-3): an OS
+    // lock on `<part>.lock`, released when this function returns.
+    let lock_path = super::state::with_suffix(&part, ".lock");
+    let _one_at_a_time = {
+        use fs4::fs_std::FileExt;
+        let f = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&lock_path)
+            .map_err(|e| io_err(&lock_path, e))?;
+        if f.try_lock_exclusive().is_err() {
+            return Err(FetchError::Busy(lock_path));
+        }
+        f
+    };
     let mut have = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
     if have > release.package_size {
         std::fs::remove_file(&part).map_err(|e| io_err(&part, e))?;
@@ -186,7 +232,8 @@ pub fn download(
             url: url.to_string(),
             reason,
         };
-        let mut req = agent(deadline).get(url);
+        let ends_at = std::time::Instant::now() + deadline;
+        let mut req = agent().get(url);
         if have > 0 {
             req = req.set("Range", &format!("bytes={have}-"));
         }
@@ -209,6 +256,20 @@ pub fn download(
         let mut reader = resp.into_reader().take(release.package_size - start);
         let mut buf = vec![0u8; 64 * 1024];
         loop {
+            // A stop cancels between reads (review R2-3): what was written stays as `.part`
+            // for the next try to resume.
+            if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                let _ = file.sync_all();
+                return Err(FetchError::Cancelled);
+            }
+            if std::time::Instant::now() >= ends_at {
+                let _ = file.sync_all();
+                return Err(http(format!(
+                    "the download took longer than its deadline ({} s); it resumes at the next \
+                     check",
+                    deadline.as_secs()
+                )));
+            }
             let n = reader.read(&mut buf).map_err(|e| http(e.to_string()))?;
             if n == 0 {
                 break;
@@ -263,6 +324,58 @@ mod tests {
     }
 
     const T: Duration = Duration::from_secs(30);
+    static NOT_CANCELLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    /// Review R2-3: a stop cancels a download between reads — long before its deadline.
+    #[test]
+    fn a_download_is_cancelled_between_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut release = release_for(b"whatever");
+        release.package_size = 100_000_000;
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = std::sync::Arc::clone(&cancel);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(700));
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+        let started = std::time::Instant::now();
+        let got = download(
+            &dripping_source(),
+            dir.path(),
+            &release,
+            &plenty,
+            Duration::from_secs(600),
+            &cancel,
+        );
+        assert!(matches!(got, Err(FetchError::Cancelled)), "{got:?}");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    /// Review R2-3: one download at a time per package file.
+    #[test]
+    fn a_second_download_of_the_same_package_is_refused() {
+        use fs4::fs_std::FileExt;
+        let dir = tempfile::tempdir().unwrap();
+        let release = release_for(b"whatever");
+        let part =
+            crate::update::state::with_suffix(&staged_package_path(dir.path(), &release), ".part");
+        let lock =
+            std::fs::File::create(crate::update::state::with_suffix(&part, ".lock")).unwrap();
+        lock.try_lock_exclusive().unwrap();
+        let got = download(
+            "http://127.0.0.1:9/never",
+            dir.path(),
+            &release,
+            &plenty,
+            T,
+            &NOT_CANCELLED,
+        );
+        assert!(matches!(got, Err(FetchError::Busy(_))), "{got:?}");
+    }
 
     fn plenty(_: &Path) -> std::io::Result<u64> {
         Ok(u64::MAX / 2)
@@ -302,6 +415,7 @@ mod tests {
             &release,
             &plenty,
             Duration::from_secs(2),
+            &NOT_CANCELLED,
         );
         assert!(matches!(got, Err(FetchError::Http { .. })), "{got:?}");
         assert!(
@@ -385,10 +499,12 @@ mod tests {
         let url = format!("{}/pkg", server.uri());
         let staging = dir.path().to_path_buf();
         let r = release.clone();
-        let got = tokio::task::spawn_blocking(move || download(&url, &staging, &r, &plenty, T))
-            .await
-            .unwrap()
-            .unwrap();
+        let got = tokio::task::spawn_blocking(move || {
+            download(&url, &staging, &r, &plenty, T, &NOT_CANCELLED)
+        })
+        .await
+        .unwrap()
+        .unwrap();
         assert_eq!(std::fs::read(&got).unwrap(), bytes);
         assert!(!part.exists());
     }
@@ -414,15 +530,17 @@ mod tests {
         let release = release_for(&bytes);
         let url = format!("{}/pkg", server.uri());
         let (u, s, r) = (url.clone(), dir.path().to_path_buf(), release.clone());
-        let first = tokio::task::spawn_blocking(move || download(&u, &s, &r, &plenty, T))
-            .await
-            .unwrap();
+        let first =
+            tokio::task::spawn_blocking(move || download(&u, &s, &r, &plenty, T, &NOT_CANCELLED))
+                .await
+                .unwrap();
         assert!(matches!(first, Err(FetchError::Http { .. })), "{first:?}");
         let (u, s, r) = (url, dir.path().to_path_buf(), release.clone());
-        let second = tokio::task::spawn_blocking(move || download(&u, &s, &r, &plenty, T))
-            .await
-            .unwrap()
-            .unwrap();
+        let second =
+            tokio::task::spawn_blocking(move || download(&u, &s, &r, &plenty, T, &NOT_CANCELLED))
+                .await
+                .unwrap()
+                .unwrap();
         assert_eq!(std::fs::read(second).unwrap(), bytes);
     }
 
@@ -444,9 +562,10 @@ mod tests {
             dir.path().to_path_buf(),
             release.clone(),
         );
-        let got = tokio::task::spawn_blocking(move || download(&u, &s, &r, &plenty, T))
-            .await
-            .unwrap();
+        let got =
+            tokio::task::spawn_blocking(move || download(&u, &s, &r, &plenty, T, &NOT_CANCELLED))
+                .await
+                .unwrap();
         assert!(
             matches!(got, Err(FetchError::Refused(Refusal::HashMismatch))),
             "{got:?}"
@@ -464,7 +583,14 @@ mod tests {
         let release = release_for(&bytes);
         let full = |_: &Path| -> std::io::Result<u64> { Ok(10) };
         // The address is never asked: the check comes first.
-        let got = download("http://127.0.0.1:9/never", dir.path(), &release, &full, T);
+        let got = download(
+            "http://127.0.0.1:9/never",
+            dir.path(),
+            &release,
+            &full,
+            T,
+            &NOT_CANCELLED,
+        );
         assert!(matches!(got, Err(FetchError::NoSpace { .. })), "{got:?}");
     }
 

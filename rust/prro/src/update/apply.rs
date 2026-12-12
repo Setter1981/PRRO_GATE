@@ -173,7 +173,7 @@ pub async fn lock_patiently(
 ) -> anyhow::Result<crate::runtime::singleton::PidLock> {
     let deadline = Instant::now() + wait;
     loop {
-        match crate::runtime::singleton::acquire(db_path) {
+        match crate::runtime::singleton::acquire_without_update_gate(db_path) {
             Ok(lock) => return Ok(lock),
             Err(e) if Instant::now() >= deadline => return Err(e),
             Err(_) => tokio::time::sleep(Duration::from_millis(250)).await,
@@ -631,9 +631,24 @@ pub fn run_preflight_child(
         // Only what it needs from this process's environment (review N2).
         .env_clear()
         .envs(
-            ["SystemRoot", "SYSTEMROOT", "TEMP", "TMP", "TMPDIR", "PATH"]
-                .iter()
-                .filter_map(|k| std::env::var_os(k).map(|v| (*k, v))),
+            // What the runtime itself may need (Windows: system folder, temporary folder
+            // for SQLite's temp files, the profile folders; Unix: TMPDIR, HOME). The
+            // pre-flight itself reads no variable but RUST_LOG.
+            [
+                "SystemRoot",
+                "SYSTEMROOT",
+                "windir",
+                "TEMP",
+                "TMP",
+                "TMPDIR",
+                "PATH",
+                "USERPROFILE",
+                "APPDATA",
+                "LOCALAPPDATA",
+                "HOME",
+            ]
+            .iter()
+            .filter_map(|k| std::env::var_os(k).map(|v| (*k, v))),
         )
         .env("RUST_LOG", "error")
         .stdin(Stdio::null())
@@ -766,7 +781,14 @@ pub async fn on_start(
             let current = super::manifest::sha256_file(&layout.exe)
                 .map(|h| super::manifest::to_hex(&h))
                 .map_err(|e| format!("{}: {e}", layout.exe.display()))?;
-            let swapped = st.package_sha256.as_deref() == Some(current.as_str());
+            // Without the package's hash nothing can be decided: fail closed.
+            let Some(package_sha256) = st.package_sha256.clone() else {
+                return Err(unreadable(
+                    &path,
+                    "a `swapping` state without `package_sha256`",
+                ));
+            };
+            let swapped = package_sha256 == current;
             let _ = std::fs::remove_file(layout.incoming());
             if swapped {
                 st.phase = Phase::AwaitingConfirmation;
@@ -905,11 +927,25 @@ pub async fn rollback(
         else {
             return Err("the rollback has no pre-update backup to restore".into());
         };
-        match documents_not_in_backup(&st.db_path, &main_backup).await {
-            Ok(Some(newer)) => {
+        // Review R2-1 (b): every fiscal fact a rollback must never lose is compared; a fact
+        // that cannot be read on the live side REFUSES too.
+        let compared = facts_not_in_backup(
+            (&st.db_path, &main_backup),
+            (&st.secure_db_path, &secure_backup),
+        )
+        .await
+        .map_err(|e| format!("a fact cannot be compared: {e}"));
+        let differs = match compared {
+            Ok(None) => None,
+            Ok(Some(newer)) => Some(newer),
+            Err(e) => Some(e),
+        };
+        match differs {
+            Some(newer) => {
                 let refusal = format!(
-                    "the live ledger holds documents the pre-update backup does not ({newer}); \
-                     restoring it would lose them — the rollback is refused"
+                    "the live databases hold what the pre-update backup does not ({newer}); \
+                     restoring it could undo what the tax service already holds — the rollback \
+                     is refused"
                 );
                 st.phase = Phase::RollbackRefused;
                 st.last_result = Some(format!("{reason}; {refusal}"));
@@ -930,12 +966,7 @@ pub async fn rollback(
                 tracing::error!(target: "prro::update", %refusal, "ROLLBACK REFUSED");
                 return Err(refusal);
             }
-            Ok(None) => {}
-            Err(e) => tracing::error!(
-                target: "prro::update",
-                error = %e,
-                "the live ledger cannot be read; it is set aside by the rollback, not deleted"
-            ),
+            None => {}
         }
         // Unique within the second (review N4): two rollbacks in one second never collide.
         let stamp = format!(
@@ -980,56 +1011,210 @@ pub async fn rollback(
     Ok(())
 }
 
-/// Per register: how many documents and the highest number.
-async fn ledger_extent(
-    pool: &SqlitePool,
-) -> sqlx::Result<std::collections::BTreeMap<String, (i64, i64)>> {
-    let rows: Vec<(String, i64, i64)> = sqlx::query_as(
-        "SELECT fiscal_number, COUNT(*), COALESCE(MAX(lnd), 0) FROM fiscal_documents \
-         GROUP BY fiscal_number",
-    )
-    .fetch_all(pool)
-    .await?;
-    Ok(rows.into_iter().map(|(f, n, m)| (f, (n, m))).collect())
+/// The operator's way out of `rollback_refused` (and of an exhausted confirmation) — review
+/// R2-2. There is no "restore anyway" in this slice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Resolution {
+    /// Try the program in place again: `awaiting_confirmation`, attempts reset.
+    Retry,
+    /// Declare the program in place good: `confirmed`.
+    Confirm,
 }
 
-/// Does the live ledger hold documents the backup does not? `Ok(Some(description))` — yes.
-pub async fn documents_not_in_backup(live: &Path, backup: &Path) -> Result<Option<String>, String> {
-    let open_ro = |p: &Path| {
-        let url = format!("sqlite:{}?mode=ro", p.display());
-        async move {
-            let options =
-                <sqlx::sqlite::SqliteConnectOptions as std::str::FromStr>::from_str(&url)?;
-            sqlx::sqlite::SqlitePoolOptions::new()
-                .max_connections(1)
-                .connect_with(options)
-                .await
+impl Resolution {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Resolution::Retry => "retry",
+            Resolution::Confirm => "confirm",
         }
+    }
+}
+
+/// `prro admin update resolve --retry | --confirm`, under the process lock (`_held`). Refused
+/// outside `rollback_refused` (and, for `--retry`, an `awaiting_confirmation` whose attempts
+/// are used up). Audited CRITICAL.
+pub async fn resolve(
+    layout: &Layout,
+    _held: &crate::runtime::singleton::PidLock,
+    how: Resolution,
+) -> Result<String, String> {
+    let path = layout.state_file();
+    let Some(mut st) = state::load(&path).map_err(|e| unreadable(&path, e))? else {
+        return Err("there is no update state here: nothing to resolve".into());
     };
+    let allowed = match how {
+        Resolution::Retry => {
+            st.phase == Phase::RollbackRefused
+                || (st.phase == Phase::AwaitingConfirmation && st.attempts >= MAX_START_ATTEMPTS)
+        }
+        Resolution::Confirm => st.phase == Phase::RollbackRefused,
+    };
+    if !allowed {
+        return Err(format!(
+            "`resolve --{}` applies to a refused rollback{} only; the update state is `{}` \
+             (attempts {}) — nothing was changed",
+            how.as_str(),
+            if how == Resolution::Retry {
+                " or a confirmation whose attempts are used up"
+            } else {
+                ""
+            },
+            st.phase.as_str(),
+            st.attempts
+        ));
+    }
+    let from = st.phase;
+    match how {
+        Resolution::Retry => {
+            st.phase = Phase::AwaitingConfirmation;
+            st.attempts = 0;
+            st.last_result = Some(format!("the operator asked to try {} again", st.to_version));
+        }
+        Resolution::Confirm => {
+            st.phase = Phase::Confirmed;
+            st.last_result = Some(format!(
+                "the operator declared {} in place good",
+                st.to_version
+            ));
+        }
+    }
+    state::store(&path, &st).map_err(|e| unreadable(&path, e))?;
+    if let Ok(pool) = crate::db::open_pool_no_migrate(&st.db_path).await {
+        audit(
+            &pool,
+            events::RESOLVED,
+            Severity::Critical,
+            &serde_json::json!({
+                "resolution": how.as_str(), "from_phase": from.as_str(),
+                "to_phase": st.phase.as_str(), "from_version": st.from_version,
+                "to_version": st.to_version,
+            }),
+        )
+        .await;
+        pool.close().await;
+    }
+    Ok(format!(
+        "UPDATE_RESOLVED {} {} -> {} ({})",
+        how.as_str(),
+        from.as_str(),
+        st.phase.as_str(),
+        st.to_version
+    ))
+}
+
+/// The fiscal facts of the MAIN database a rollback must never lose (review R2-1 b): one
+/// TEXT line per row, through columns that exist in every version from U1 on (the live side
+/// was migrated by the new program — facts are compared, not schemas).
+pub const MAIN_FACTS: &[(&str, &str)] = &[
+    // Every column through `ifnull`: one NULL would make the whole line NULL and hide the
+    // rest of the row.
+    (
+        "documents (number, state, tax-service number)",
+        "SELECT ifnull(fiscal_number, '') || '|' || ifnull(lnd, '') || '|' || \
+         ifnull(state, '') || '|' || ifnull(server_fiscal_no, '') FROM fiscal_documents \
+         ORDER BY fiscal_number, lnd",
+    ),
+    (
+        "registers' chain seed and mode",
+        "SELECT ifnull(fiscal_number, '') || '|' || ifnull(mode, '') || '|' || \
+         hex(last_known_unsigned_xml_sha256) FROM node_state ORDER BY fiscal_number",
+    ),
+    (
+        "chain seed transitions",
+        "SELECT COUNT(*) || '|' || COALESCE(MAX(rowid), 0) FROM chain_seed_transitions",
+    ),
+    (
+        "offline codes (all, consumed)",
+        "SELECT ifnull(fiscal_number, '') || '|' || COUNT(*) || '|' || COUNT(consumed_at) \
+         FROM offline_codes GROUP BY fiscal_number ORDER BY fiscal_number",
+    ),
+    (
+        "shifts",
+        "SELECT hex(shift_id) || '|' || ifnull(fiscal_number, '') || '|' || \
+         ifnull(serial, '') || '|' || ifnull(state, '') FROM shifts ORDER BY 1",
+    ),
+    (
+        "offline sessions",
+        "SELECT hex(offline_session_id) || '|' || ifnull(fiscal_number, '') || '|' || \
+         ifnull(state, '') FROM offline_sessions ORDER BY 1",
+    ),
+];
+
+/// The facts of the SECURE database: the operators (cashiers and their keys).
+pub const SECURE_FACTS: &[(&str, &str)] = &[(
+    "operators",
+    "SELECT ifnull(id, '') || '|' || ifnull(operator_id, '') || '|' || \
+     ifnull(fiscal_number, '') || '|' || ifnull(is_active, '') || '|' || ifnull(key_path, '') \
+     FROM operators ORDER BY id",
+)];
+
+async fn read_facts(pool: &SqlitePool, facts: &[(&str, &str)]) -> Result<Vec<Vec<String>>, String> {
+    let mut all = Vec::with_capacity(facts.len());
+    for (name, sql) in facts {
+        // A NULL line (should never happen with `ifnull`) is still a line, never a silent
+        // equality.
+        let rows: Vec<Option<String>> = sqlx::query_scalar(sql)
+            .fetch_all(pool)
+            .await
+            .map_err(|e| format!("{name}: {e}"))?;
+        all.push(
+            rows.into_iter()
+                .map(|r| r.unwrap_or_else(|| "<NULL>".into()))
+                .collect(),
+        );
+    }
+    Ok(all)
+}
+
+async fn open_read_only(p: &Path) -> sqlx::Result<SqlitePool> {
+    let url = format!("sqlite:{}?mode=ro", p.display());
+    let options = <sqlx::sqlite::SqliteConnectOptions as std::str::FromStr>::from_str(&url)?;
+    sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(options)
+        .await
+}
+
+/// Compare one database's facts, live against backup: `Ok(Some(the facts that differ))`.
+async fn compare_facts(
+    what: &str,
+    live: &Path,
+    backup: &Path,
+    facts: &[(&str, &str)],
+) -> Result<Option<String>, String> {
     // The live database may be in WAL mode without its companions: opened as the gateway
     // opens it (no migration), and only read.
     let live_pool = crate::db::open_pool_no_migrate(live)
         .await
-        .map_err(|e| format!("live ledger: {e:#}"))?;
-    let live_extent = ledger_extent(&live_pool).await;
+        .map_err(|e| format!("live {what} database: {e:#}"))?;
+    let live_facts = read_facts(&live_pool, facts).await;
     live_pool.close().await;
-    let live_extent = live_extent.map_err(|e| format!("live ledger: {e}"))?;
-    let backup_pool = open_ro(backup).await.map_err(|e| format!("backup: {e}"))?;
-    let backup_extent = ledger_extent(&backup_pool).await;
+    let live_facts = live_facts.map_err(|e| format!("live {what} database: {e}"))?;
+    let backup_pool = open_read_only(backup)
+        .await
+        .map_err(|e| format!("{what} backup: {e}"))?;
+    let backup_facts = read_facts(&backup_pool, facts).await;
     backup_pool.close().await;
-    let backup_extent = backup_extent.map_err(|e| format!("backup: {e}"))?;
-    let newer: Vec<String> = live_extent
+    let backup_facts = backup_facts.map_err(|e| format!("{what} backup: {e}"))?;
+    let differ: Vec<&str> = facts
         .iter()
-        .filter(|(f, (n, m))| match backup_extent.get(*f) {
-            Some((bn, bm)) => n > bn || m > bm,
-            None => *n > 0,
-        })
-        .map(|(f, (n, m))| {
-            let (bn, bm) = backup_extent.get(f).copied().unwrap_or((0, 0));
-            format!("{f}: {n} documents up to number {m}, the backup {bn} up to {bm}")
-        })
+        .zip(live_facts.iter().zip(backup_facts.iter()))
+        .filter(|(_, (l, b))| l != b)
+        .map(|((name, _), _)| *name)
         .collect();
-    Ok((!newer.is_empty()).then(|| newer.join("; ")))
+    Ok((!differ.is_empty()).then(|| format!("{what}: {}", differ.join(", "))))
+}
+
+/// Do the live databases hold fiscal facts the pre-update backups do not (or differ in
+/// them)? `Ok(Some(which))` — yes; `Err` — a fact could not be read (the caller refuses).
+pub async fn facts_not_in_backup(
+    main: (&Path, &Path),
+    secure: (&Path, &Path),
+) -> Result<Option<String>, String> {
+    let main_diff = compare_facts("main", main.0, main.1, MAIN_FACTS).await?;
+    let secure_diff = compare_facts("secure", secure.0, secure.1, SECURE_FACTS).await?;
+    let all: Vec<String> = main_diff.into_iter().chain(secure_diff).collect();
+    Ok((!all.is_empty()).then(|| all.join("; ")))
 }
 
 fn put_previous_back(layout: &Layout) -> std::io::Result<()> {

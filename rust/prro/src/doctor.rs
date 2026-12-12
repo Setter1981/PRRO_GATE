@@ -34,7 +34,8 @@ pub async fn run(config_path: &Path, live_args: Option<LiveArgs>) -> anyhow::Res
     //    running `prro serve` is not racing us through migrations or other
     //    write paths just because we ran `doctor`.  Lock is held through
     //    the rest of the checks and released on function return.
-    let lock = crate::runtime::singleton::acquire(&cfg.database.db_path)?;
+    // Diagnostics stay available while an update is pending (no update gate).
+    let lock = crate::runtime::singleton::acquire_without_update_gate(&cfg.database.db_path)?;
     println!("[OK]  pid lock acquirable");
 
     // 4. DB pool opens (this also runs migrations idempotently — safe now
@@ -94,7 +95,7 @@ pub async fn run_registers(config_path: &Path, url: &str) -> anyhow::Result<()> 
         .map_err(|e| anyhow::anyhow!("read config {}: {e}", config_path.display()))?;
     let cfg = crate::config::AppConfig::from_toml(&cfg_text)
         .map_err(|e| anyhow::anyhow!("parse config: {e}"))?;
-    let _lock = crate::runtime::singleton::acquire(&cfg.database.db_path)
+    let _lock = crate::runtime::singleton::acquire_without_update_gate(&cfg.database.db_path)
         .map_err(|e| anyhow::anyhow!("singleton lock: {e}"))?;
     let pool = crate::db::open_pool(&cfg.database.db_path).await?;
     let result = live::run_registers_from_env(&pool, url).await;

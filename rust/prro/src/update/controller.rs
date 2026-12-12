@@ -131,6 +131,10 @@ pub struct UpdateController {
     install: watch::Sender<Option<Staged>>,
     confirm_pending: AtomicBool,
     check_now: tokio::sync::Notify,
+    /// Set when the service stops: a download in progress ends at its next read.
+    cancel: Arc<AtomicBool>,
+    /// Held by a blocking part of a check while it runs (the stop waits for it).
+    blocking: Arc<tokio::sync::Mutex<()>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -153,6 +157,8 @@ impl UpdateController {
             install: watch::channel(None).0,
             confirm_pending: AtomicBool::new(false),
             check_now: tokio::sync::Notify::new(),
+            cancel: Arc::new(AtomicBool::new(false)),
+            blocking: Arc::new(tokio::sync::Mutex::new(())),
         })
     }
 
@@ -273,11 +279,17 @@ impl UpdateController {
         if !self.trust.has_keys() {
             return Err(Refusal::NoTrustedKey.to_string());
         }
+        // Every blocking part runs holding `blocking`, so a stop can wait for it to end
+        // (review R2-3: never left behind for the runtime's drop to wait on).
         let fetched = {
             let url = url.clone();
-            tokio::task::spawn_blocking(move || fetch::fetch_manifest(&url))
-                .await
-                .map_err(|e| e.to_string())?
+            let running = self.blocking.clone().lock_owned().await;
+            tokio::task::spawn_blocking(move || {
+                let _running = running;
+                fetch::fetch_manifest(&url)
+            })
+            .await
+            .map_err(|e| e.to_string())?
         };
         let (bytes, sig) = fetched.map_err(|e| e.to_string())?;
         let release = match verify_manifest(&self.trust, &bytes, &sig) {
@@ -324,7 +336,10 @@ impl UpdateController {
         let package_url = fetch::package_url(&url, &release.package_url);
         let staging = self.layout.staging_dir.clone();
         let r = release.clone();
+        let running = self.blocking.clone().lock_owned().await;
+        let cancel = Arc::clone(&self.cancel);
         let package = tokio::task::spawn_blocking(move || {
+            let _running = running;
             let deadline = fetch::download_deadline(r.package_size);
             fetch::download(
                 &package_url,
@@ -332,6 +347,7 @@ impl UpdateController {
                 &r,
                 &fetch::available_space,
                 deadline,
+                &cancel,
             )
         })
         .await
@@ -447,10 +463,22 @@ impl UpdateController {
             }
             tokio::select! {
                 biased;
-                _ = stopped(shutdown) => return,
+                _ = stopped(shutdown) => {
+                    self.stop_blocking_parts().await;
+                    return;
+                }
                 () = tokio::time::sleep(Duration::from_millis(500)) => {}
             }
         }
+    }
+
+    /// The service stops: cancel a download in progress and wait until every blocking part of
+    /// a check has ended (a read waits at most `fetch::READ_TIMEOUT`). Review R2-3: a blocking
+    /// task left running holds the process at the runtime's drop — after a swap the Windows
+    /// service's restart helper would give up waiting for it.
+    pub async fn stop_blocking_parts(&self) {
+        self.cancel.store(true, Ordering::SeqCst);
+        let _ = self.blocking.lock().await;
     }
 
     /// The background loop (a supervised task: it ends only with the service's stop).
@@ -465,17 +493,23 @@ impl UpdateController {
             loop {
                 tokio::select! {
                     biased;
-                    _ = stopped(&mut shutdown) => return Ok(()),
+                    _ = stopped(&mut shutdown) => {
+                        self.stop_blocking_parts().await;
+                        return Ok(());
+                    }
                     () = tokio::time::sleep(wait) => {}
                     () = self.check_now.notified() => {}
                 }
                 wait = every;
                 // The stop wins over a check in progress (a slow or stalled source must never
-                // hold the service's graceful stop — invariant #9; the download itself is
-                // bounded by its own overall deadline).
+                // hold the service's graceful stop — invariant #9): the download is cancelled
+                // and JOINED here, so nothing is left running for the runtime's drop.
                 let checked = tokio::select! {
                     biased;
-                    _ = stopped(&mut shutdown) => return Ok(()),
+                    _ = stopped(&mut shutdown) => {
+                        self.stop_blocking_parts().await;
+                        return Ok(());
+                    }
                     checked = self.check() => checked,
                 };
                 match checked {
@@ -633,6 +667,60 @@ pub async fn run_command(
             ),
         },
         Err(e) => failed(70, format!("singleton lock: {e:#}")),
+    }
+}
+
+/// `prro admin update resolve --retry | --confirm` (review R2-2) — the ONE implementation is
+/// `apply::resolve`; it runs here, by the command, because in the phases it applies to no
+/// service runs (a refused rollback does not start, an exhausted confirmation rolls back at
+/// its next start), so there is no admin page to offer it either. Refused beside a running
+/// service.
+pub async fn run_resolve(
+    config_path: &std::path::Path,
+    how: super::apply::Resolution,
+) -> crate::operator_actions::ActionReport {
+    use crate::operator_actions::ActionReport;
+    use crate::runtime::singleton::{self, Holder};
+    let failed = |code: i32, line: String| ActionReport {
+        exit_code: code,
+        stdout: Vec::new(),
+        stderr: vec![format!("prro admin update resolve: {line}")],
+    };
+    let cfg = match std::fs::read_to_string(config_path)
+        .map_err(|e| e.to_string())
+        .and_then(|t| crate::config::AppConfig::from_toml(&t).map_err(|e| e.to_string()))
+    {
+        Ok(cfg) => cfg,
+        Err(e) => return failed(66, format!("config {}: {e}", config_path.display())),
+    };
+    if let Ok(Holder::Service) = singleton::who_holds(&cfg.database.db_path) {
+        return failed(
+            69,
+            "a service is running: there is nothing to resolve while it serves. Nothing was \
+             done."
+                .into(),
+        );
+    }
+    let layout = match Layout::for_running_program(&cfg) {
+        Ok(l) => l,
+        Err(e) => return failed(70, format!("the program's own path: {e}")),
+    };
+    let held = match singleton::acquire_without_update_gate(&cfg.database.db_path) {
+        Ok(l) => l,
+        Err(e) => {
+            return failed(
+                75,
+                format!("the database is held by another process: {e:#}"),
+            )
+        }
+    };
+    match super::apply::resolve(&layout, &held, how).await {
+        Ok(line) => ActionReport {
+            exit_code: 0,
+            stdout: vec![line],
+            stderr: Vec::new(),
+        },
+        Err(e) => failed(65, e),
     }
 }
 
@@ -802,7 +890,9 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(500)).await;
         assert!(!looping.is_finished(), "the check is under way");
         stop.send_replace(true);
-        let ended = tokio::time::timeout(Duration::from_secs(3), looping).await;
+        // A read in progress waits at most `fetch::READ_TIMEOUT`; the stop joins it.
+        let ended =
+            tokio::time::timeout(fetch::READ_TIMEOUT + Duration::from_secs(5), looping).await;
         assert!(ended.is_ok(), "the stop waited for the stalled check");
     }
 

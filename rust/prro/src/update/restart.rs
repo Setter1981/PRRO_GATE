@@ -25,9 +25,19 @@ pub const EXIT_CODE_RESTART: i32 = 75;
 /// Start `program` with this process's own arguments (stdio inherited). Blocking, quick.
 pub fn respawn(program: &Path) -> std::io::Result<()> {
     let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
-    std::process::Command::new(program).args(args).spawn()?;
+    std::process::Command::new(program)
+        .args(args)
+        // The new process may start before this one has exited and let go of the
+        // database: it waits for the lock instead of refusing at once (review R2-4).
+        .env(HANDOVER_LOCK_WAIT_ENV, HANDOVER_LOCK_WAIT_SECS.to_string())
+        .spawn()?;
     Ok(())
 }
+
+/// Set on a process started by a hand-over: how long its start waits for the database lock.
+pub const HANDOVER_LOCK_WAIT_ENV: &str = "PRRO_HANDOVER_LOCK_WAIT_SECS";
+/// The predecessor exits right after the hand-over; a minute is plenty.
+pub const HANDOVER_LOCK_WAIT_SECS: u64 = 60;
 
 /// Hand over the console way ([`RestartMode`]): never returns.
 pub fn hand_over_and_exit(mode: RestartMode, program: &Path) -> ! {

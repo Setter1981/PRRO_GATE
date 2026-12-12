@@ -119,6 +119,58 @@ pub struct UpdateState {
     pub updated_at: String,
 }
 
+/// While an update is in one of these phases, a COMMAND that would change the databases is
+/// refused (review R2-1): the program in place may still be rolled back, and a rollback puts
+/// the pre-update databases back — whatever the command changed (a chain seed moved by an
+/// offline-code request, a register taken online, a held document resolved, an operator added)
+/// would be silently undone, behind what the tax service already holds.
+pub fn refuses_writing_commands(phase: Phase) -> bool {
+    matches!(
+        phase,
+        Phase::Swapping | Phase::AwaitingConfirmation | Phase::RollingBack | Phase::RollbackRefused
+    )
+}
+
+/// The update gate of the commands that take the database to change it — checked where they
+/// take the process lock (`runtime::singleton::acquire` / `acquire_for_settings`), for the
+/// program running the command. `Err` — the plain refusal to print. An unreadable state file
+/// refuses too (fail closed).
+pub fn writing_commands_gate() -> Result<(), String> {
+    match std::env::current_exe() {
+        Ok(exe) => gate_for(&exe),
+        Err(_) => Ok(()),
+    }
+}
+
+/// [`writing_commands_gate`] for the program at `exe`.
+pub fn gate_for(exe: &Path) -> Result<(), String> {
+    let path = state_file_for(exe);
+    match load(&path) {
+        Ok(None) => Ok(()),
+        Ok(Some(st)) if refuses_writing_commands(st.phase) => Err(format!(
+            "an update of this program is not finished (state `{}`, {} -> {}): commands that \
+             change the database are refused until it is — a rollback would undo what they \
+             change. See `prro admin update status`; {}",
+            st.phase.as_str(),
+            st.from_version,
+            st.to_version,
+            if st.phase == Phase::RollbackRefused {
+                "the operator decides with `prro admin update resolve` \
+                 (docs/operations/self-update.md)"
+            } else {
+                "start the service: the new program confirms itself or is rolled back \
+                 (docs/operations/self-update.md)"
+            }
+        )),
+        Ok(Some(_)) => Ok(()),
+        Err(e) => Err(format!(
+            "the update state file {} cannot be read ({e}); commands that change the database \
+             are refused until it is fixed — see docs/operations/self-update.md",
+            path.display()
+        )),
+    }
+}
+
 /// The state file of the program at `exe`.
 pub fn state_file_for(exe: &Path) -> PathBuf {
     with_suffix(exe, ".update-state.json")

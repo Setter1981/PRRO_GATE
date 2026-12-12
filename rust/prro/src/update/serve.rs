@@ -24,7 +24,6 @@ use super::apply::{self, InstallOptions, InstallOutcome, Layout, StartAction};
 use super::controller::UpdateController;
 use super::Trust;
 use crate::config::AppConfig;
-use crate::runtime::singleton::PidLock;
 use crate::App;
 
 /// What the caller does when [`serve_gateway`] returns.
@@ -62,10 +61,25 @@ impl ServeOptions {
     pub fn production(exe: PathBuf) -> Self {
         Self {
             exe,
-            trust: Trust::production(),
+            trust: production_trust(),
             start_lock_wait: apply::LOCK_WAIT,
         }
     }
+}
+
+/// The release keys compiled in. TEST SEAM (`test-support` builds only — a compile error in
+/// an optimised build, `lib.rs`): `PRRO_TEST_RELEASE_PUBLIC_KEY` (64 hex) adds a key, so a
+/// test can drive the real binary's update loop.
+fn production_trust() -> Trust {
+    #[cfg(feature = "test-support")]
+    if let Some(key) = std::env::var("PRRO_TEST_RELEASE_PUBLIC_KEY")
+        .ok()
+        .and_then(|h| super::manifest::from_hex::<32>(h.trim()))
+    {
+        let t = Trust::production();
+        return Trust::for_test(vec![key], t.running(), t.target());
+    }
+    Trust::production()
 }
 
 /// Resolves once the watch says "stop".
@@ -86,25 +100,6 @@ fn busy(db: &Path, e: &anyhow::Error) -> ServeFailure {
             db.display()
         ),
     )
-}
-
-/// Roll a new program back after a start that did not confirm — under the lock.
-async fn roll_back_failed_start(
-    layout: &Layout,
-    lock: &PidLock,
-    why: &str,
-) -> Result<(), ServeFailure> {
-    let state = super::state::load(&layout.state_file())
-        .map_err(|e| (70, format!("update state file: {e}")))?
-        .ok_or_else(|| {
-            (
-                70,
-                "update state file vanished during the start".to_string(),
-            )
-        })?;
-    apply::rollback(layout, state, why, lock)
-        .await
-        .map_err(|e| (70, format!("ROLLBACK FAILED: {e}")))
 }
 
 /// Serve until `stop` resolves (module docs).
@@ -139,14 +134,22 @@ where
     // The process lock BEFORE the update state is read (review B2). A start awaiting an
     // update's confirmation waits for it (a command may hold it for a moment); any other start
     // fails at once, as it always did.
+    // A process started by a hand-over waits for its predecessor to let go (review R2-4).
+    let handover_wait = std::env::var(super::restart::HANDOVER_LOCK_WAIT_ENV)
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .map(Duration::from_secs);
     let awaiting = apply::awaiting_confirmation(&layout);
-    let lock = if awaiting {
-        apply::lock_patiently(&db, options.start_lock_wait)
+    let lock = if awaiting || handover_wait.is_some() {
+        let wait = handover_wait
+            .unwrap_or_default()
+            .max(options.start_lock_wait);
+        apply::lock_patiently(&db, wait)
             .await
             .map_err(|e| busy(&db, &e))?
     } else {
         // As `App::boot` always answered a busy lock (exit code and text unchanged).
-        crate::runtime::singleton::acquire(&db).map_err(|e| {
+        crate::runtime::singleton::acquire_without_update_gate(&db).map_err(|e| {
             let boot = crate::BootError::Internal(format!("singleton lock: {e}"));
             (boot.exit_code(), format!("boot failed: {boot}"))
         })?
@@ -171,22 +174,25 @@ where
         // path the grace cut short may still hold the stopped app for a moment.
         let held = match lock.take() {
             Some(held) => held,
-            None => apply::lock_patiently(&db, options.start_lock_wait)
-                .await
-                .map_err(|e| busy(&db, &e))?,
+            None => match apply::lock_patiently(&db, options.start_lock_wait).await {
+                Ok(held) => held,
+                // Still held — by this very process (a task the grace cut short keeps the
+                // stopped app): a fresh process of the SAME program takes over; this one's
+                // exit releases whatever the stray task held (review R2-4).
+                Err(e) => {
+                    tracing::warn!(target: "prro::update", error = %e, "the database is still held after an install that changed nothing; handing over to a fresh process");
+                    return Ok(hand_over);
+                }
+            },
         };
         let app = match App::boot_locked(cfg.clone(), held).await {
             Ok(app) => app,
+            // A pending start that fails is ONE attempt (already counted by `on_start`): hand
+            // over to try again; the start past the cap rolls back (review R2-5). A transient
+            // error (an antivirus holding the file during `quick_check`) never rolls back a
+            // good update at once.
             Err(e) if confirm_pending => {
-                // The lock went with the failed start: take it again. Busy — somebody else
-                // has the database: stop, change nothing; the next start counts again.
-                let again = crate::runtime::singleton::acquire(&db).map_err(|e| busy(&db, &e))?;
-                roll_back_failed_start(
-                    &layout,
-                    &again,
-                    &format!("the new program did not start: {e}"),
-                )
-                .await?;
+                tracing::error!(target: "prro::update", error = %e, "the new program did not start; it is tried again");
                 return Ok(hand_over);
             }
             Err(e) => return Err((e.exit_code(), format!("boot failed: {e}"))),
@@ -231,16 +237,16 @@ where
             drop(app);
             confirmed
         };
-        // A new program that stopped before it confirmed is rolled back — under the lock.
+        // A new program that stopped before it confirmed: one failed attempt — tried again by
+        // a fresh start, rolled back by the start past the cap (review R2-5). A stop asked for
+        // meanwhile is a stop.
         if confirm_pending && apply::awaiting_confirmation(&layout) {
-            let why = match &result {
-                Err(e) => format!("the new program stopped before it confirmed: {e:#}"),
-                Ok(()) => "the new program stopped before it confirmed".to_string(),
-            };
-            let again = apply::lock_patiently(&db, options.start_lock_wait)
-                .await
-                .map_err(|e| busy(&db, &e))?;
-            roll_back_failed_start(&layout, &again, &why).await?;
+            if *stop_rx.borrow() {
+                return Ok(AfterServe::Stopped);
+            }
+            if let Err(e) = &result {
+                tracing::error!(target: "prro::update", error = %format!("{e:#}"), "the new program stopped before it confirmed; it is tried again");
+            }
             return Ok(hand_over);
         }
         confirm_pending = false;

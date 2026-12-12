@@ -57,6 +57,7 @@ pub mod events {
     pub const CONFIRMED: &str = "UPDATE_CONFIRMED";
     pub const ROLLED_BACK: &str = "UPDATE_ROLLED_BACK";
     pub const ROLLBACK_REFUSED: &str = "UPDATE_ROLLBACK_REFUSED";
+    pub const RESOLVED: &str = "UPDATE_RESOLVED";
     pub const SWAP_REPAIRED: &str = "UPDATE_SWAP_REPAIRED";
 }
 

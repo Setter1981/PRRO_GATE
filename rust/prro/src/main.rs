@@ -145,6 +145,17 @@ enum UpdateCmd {
         #[arg(long)]
         config: PathBuf,
     },
+    /// The operator's way out of a REFUSED rollback (docs/operations/self-update.md):
+    /// `--retry` tries the program in place again (also after its attempts are used up),
+    /// `--confirm` declares it good. Audited CRITICAL. Only with the service stopped.
+    Resolve {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long, conflicts_with = "confirm", required_unless_present = "confirm")]
+        retry: bool,
+        #[arg(long)]
+        confirm: bool,
+    },
 }
 
 /// The commands that change the ledger — `reset-stop-mode`, `recheck-tip`, `check-held`,
@@ -1057,12 +1068,26 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
         Cmd::Admin { cmd } => match cmd {
             AdminCmd::Update { cmd } => {
                 use prro::update::controller::UpdateRequest;
-                let (config, request) = match cmd {
-                    UpdateCmd::Status { config } => (config, UpdateRequest::Status),
-                    UpdateCmd::Check { config } => (config, UpdateRequest::Check),
-                    UpdateCmd::Install { config } => (config, UpdateRequest::Install),
+                let report = match cmd {
+                    UpdateCmd::Status { config } => {
+                        prro::update::controller::run_command(&config, UpdateRequest::Status).await
+                    }
+                    UpdateCmd::Check { config } => {
+                        prro::update::controller::run_command(&config, UpdateRequest::Check).await
+                    }
+                    UpdateCmd::Install { config } => {
+                        prro::update::controller::run_command(&config, UpdateRequest::Install).await
+                    }
+                    UpdateCmd::Resolve { config, retry, .. } => {
+                        use prro::update::apply::Resolution;
+                        let how = if retry {
+                            Resolution::Retry
+                        } else {
+                            Resolution::Confirm
+                        };
+                        prro::update::controller::run_resolve(&config, how).await
+                    }
                 };
-                let report = prro::update::controller::run_command(&config, request).await;
                 report.print();
                 match report.exit_code {
                     0 => Ok(()),

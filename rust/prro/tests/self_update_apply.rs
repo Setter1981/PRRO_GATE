@@ -784,23 +784,58 @@ async fn after_confirmed_nothing_restores_the_old_database() {
     assert_eq!(stand.phase(), Some(Phase::Confirmed));
 }
 
-/// The real binary, started as the program now in place, on a database it cannot open:
-/// it rolls itself back (program + database) and exits for a restart.
+/// Make the new program's start fail the way a bad migration does: an applied migration's
+/// checksum no longer matches (the database itself stays readable).
+async fn break_a_migration(stand: &Stand) -> (i64, Vec<u8>) {
+    let pool = prro::db::open_pool_no_migrate(&stand.layout.db_path)
+        .await
+        .unwrap();
+    let original: (i64, Vec<u8>) = sqlx::query_as(
+        "SELECT version, checksum FROM _sqlx_migrations ORDER BY version DESC LIMIT 1",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE _sqlx_migrations SET checksum = X'00' WHERE version = ?")
+        .bind(original.0)
+        .execute(&pool)
+        .await
+        .unwrap();
+    pool.close().await;
+    original
+}
+
+/// The real binary, started as the program now in place, whose start fails: every failed
+/// start is ONE attempt (exit for a restart, nothing rolled back — review R2-5); the start
+/// past the cap rolls back (program + database) and exits for a restart.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_real_program_rolls_itself_back_when_its_start_fails() {
     let (stand, ledger_before) = swapped_stand().await;
-    // The new program's start fails: its database is damaged (as a bad migration might).
-    let main = stand.layout.db_path.clone();
-    std::fs::write(&main, vec![0x5Au8; 16 * 1024]).unwrap();
-    for suffix in ["-wal", "-shm"] {
-        let _ = std::fs::remove_file(state::with_suffix(&main, suffix));
+    break_a_migration(&stand).await;
+    let start = || {
+        std::process::Command::new(&stand.layout.exe)
+            .args(["serve", "--config"])
+            .arg(&stand.config)
+            .env("RUST_LOG", "error")
+            .output()
+            .expect("the program in place starts")
+    };
+    for attempt in 1..=apply::MAX_START_ATTEMPTS {
+        let out = start();
+        assert_eq!(
+            out.status.code(),
+            Some(prro::update::restart::EXIT_CODE_RESTART),
+            "attempt {attempt}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let st = state::load(&stand.layout.state_file()).unwrap().unwrap();
+        assert_eq!(
+            (st.phase, st.attempts),
+            (Phase::AwaitingConfirmation, attempt)
+        );
+        assert_eq!(stand.exe_bytes(), std::fs::read(gateway()).unwrap());
     }
-    let out = std::process::Command::new(&stand.layout.exe)
-        .args(["serve", "--config"])
-        .arg(&stand.config)
-        .env("RUST_LOG", "error")
-        .output()
-        .expect("the program in place starts");
+    let out = start();
     assert_eq!(
         out.status.code(),
         Some(prro::update::restart::EXIT_CODE_RESTART),
@@ -915,6 +950,18 @@ fn good_preflight_stub(dir: &Path, version: &str, ran_from: &Path) -> PathBuf {
 /// swapped in and the service hands over to it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_serving_gateway_installs_an_allowed_update_end_to_end() {
+    serving_round_trip(false).await;
+}
+
+/// Review R2-4: an install that changed nothing because the database is still held by this
+/// process hands over to a fresh process of the same program (never exits leaving the register
+/// down).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_database_still_held_after_the_stop_hands_over_to_a_fresh_process() {
+    serving_round_trip(true).await;
+}
+
+async fn serving_round_trip(hold_after_stop: bool) {
     use prro::update::controller::UpdateRequest;
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -1001,11 +1048,16 @@ async fn a_serving_gateway_installs_an_allowed_update_end_to_end() {
         .await
         .unwrap();
     assert_eq!(checked.exit_code, 0, "{checked:?}");
+    // Review R2-4: something of THIS process still holds the database after the stop (as a
+    // write path the grace cut short would) — simulated by the settings lock, which the
+    // process lock respects.
+    let stray = hold_after_stop
+        .then(|| prro::runtime::singleton::acquire_for_settings(&db).expect("beside the service"));
     let installing = prro::runtime::control::call_update(&db, UpdateRequest::Install)
         .await
         .unwrap();
     assert_eq!(installing.exit_code, 0, "{installing:?}");
-    let ended = tokio::time::timeout(Duration::from_secs(90), serving)
+    let ended = tokio::time::timeout(Duration::from_secs(120), serving)
         .await
         .expect("the service ends for the hand-over")
         .unwrap();
@@ -1014,8 +1066,16 @@ async fn a_serving_gateway_installs_an_allowed_update_end_to_end() {
         Ok(prro::update::serve::AfterServe::HandOver {
             mode: prro::config::RestartMode::Exit,
             program: exe.clone(),
-        })
+        }),
+        "a hand-over in both cases — never a stop that leaves the register down"
     );
+    if stray.is_some() {
+        // Nothing was installed; a fresh process of the SAME program takes over.
+        assert_eq!(std::fs::read(&exe).unwrap(), OLD_PROGRAM);
+        // The install could not take the database: it changed nothing, not even the state.
+        assert_eq!(state::load(&state::state_file_for(&exe)).unwrap(), None);
+        return;
+    }
     assert_eq!(
         std::fs::read(&exe).unwrap(),
         package_bytes,
@@ -1214,4 +1274,240 @@ async fn an_interrupted_swap_is_decided_by_the_program_in_place_not_by_the_files
         !stand.layout.previous().exists(),
         "no trace of a swap is left"
     );
+}
+
+// ─── review R2-1 (b): every fiscal fact a rollback must never lose ──────────
+
+/// A consistent copy of a database (`VACUUM INTO`, as the backup takes it).
+async fn vacuum_copy(from: &Path, to: &Path) {
+    let pool = prro::db::open_pool_no_migrate(from).await.unwrap();
+    sqlx::query(&format!("VACUUM INTO '{}'", to.display()))
+        .execute(&pool)
+        .await
+        .unwrap();
+    pool.close().await;
+}
+
+/// Copy both databases into `to`.
+async fn copy_pair(main: &Path, secure: &Path, to: &Path) -> (PathBuf, PathBuf) {
+    std::fs::create_dir_all(to).unwrap();
+    let (m, s) = (to.join("main.db"), to.join("secure.db"));
+    vacuum_copy(main, &m).await;
+    vacuum_copy(secure, &s).await;
+    (m, s)
+}
+
+async fn exec(db: &Path, sql: &str) {
+    let pool = prro::db::open_pool_no_migrate(db).await.unwrap();
+    sqlx::query(sql).execute(&pool).await.unwrap();
+    pool.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn every_fiscal_fact_changed_after_the_backup_is_seen() {
+    let stand = Stand::new().await;
+    stand.issue(&[SHIFT_OPEN, SELL]).await;
+    let (live_main, live_secure) = (&stand.layout.db_path, &stand.layout.secure_db_path);
+    let backup = copy_pair(live_main, live_secure, &stand.dir.path().join("backup")).await;
+    // Every case works on a fresh copy of the live pair.
+    let mut n = 0;
+    let mut fresh = || {
+        n += 1;
+        stand.dir.path().join(format!("live-{n}"))
+    };
+    let compare = |live: (PathBuf, PathBuf)| {
+        let backup = backup.clone();
+        async move {
+            prro::update::apply::facts_not_in_backup((&live.0, &backup.0), (&live.1, &backup.1))
+                .await
+        }
+    };
+    let live = copy_pair(live_main, live_secure, &fresh()).await;
+    assert_eq!(
+        compare(live).await,
+        Ok(None),
+        "the same databases: nothing differs"
+    );
+    let cases: [(&str, bool, &str); 9] = [
+        ("a document's tax-service number", true,
+         "UPDATE fiscal_documents SET server_fiscal_no = 'X' WHERE lnd = (SELECT MAX(lnd) FROM fiscal_documents)"),
+        ("a document's state", true,
+         "UPDATE fiscal_documents SET state = 'SENT' WHERE lnd = (SELECT MAX(lnd) FROM fiscal_documents)"),
+        ("the register's mode", true, "UPDATE node_state SET mode = 'OFFLINE'"),
+        ("the chain seed", true, "UPDATE node_state SET last_known_unsigned_xml_sha256 = randomblob(32)"),
+        ("a chain seed transition (T=112)", true,
+         "INSERT INTO chain_seed_transitions (fiscal_number, lnd_at_write, new_seed, source) \
+          VALUES ('4000000001', 3, randomblob(32), 'T112')"),
+        ("the offline-code pool", true,
+         "INSERT INTO offline_codes (fiscal_number, code_lnd, dps_code) VALUES ('4000000001', 999, 'C')"),
+        ("a shift's state", true, "UPDATE shifts SET state = 'CLOSING'"),
+        ("an offline session", true,
+         "INSERT INTO offline_sessions (offline_session_id, fiscal_number, state, opened_at) \
+          VALUES (randomblob(16), '4000000001', 'OPEN', '2026-12-12T00:00:00Z')"),
+        ("an operator (secure database)", false,
+         "UPDATE operators SET key_path = '/elsewhere/key.dat'"),
+    ];
+    for (what, main, sql) in cases {
+        let live = copy_pair(live_main, live_secure, &fresh()).await;
+        exec(if main { &live.0 } else { &live.1 }, sql).await;
+        let seen = compare(live).await;
+        assert!(matches!(&seen, Ok(Some(_))), "{what}: {seen:?}");
+    }
+    // A register only in the live ledger.
+    let live = copy_pair(live_main, live_secure, &fresh()).await;
+    let pool = prro::db::open_pool_no_migrate(&live.0).await.unwrap();
+    fn_cfg::insert(
+        &pool,
+        &fn_cfg::NewFnConfig {
+            fiscal_number: "4000000002".into(),
+            tax_number: "12345678".into(),
+            vat_payer_inn: None,
+            fiscal_mode: FiscalMode::Test,
+            org_name: None,
+            point_name: None,
+            org_address: None,
+            tsp_enabled: false,
+            offline_enabled: true,
+            national_check_enabled: false,
+            min_offline_codes: 0,
+            max_offline_codes: 0,
+        },
+    )
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO node_state (fiscal_number, mode, shift_state, current_shift_id, next_lnd, \
+         backend_profile_id, transport_profile_id, next_z_report_number) \
+         VALUES ('4000000002', 'ONLINE', 'CLOSED', NULL, 1, 'b', 't', 1)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    pool.close().await;
+    assert!(
+        matches!(compare(live).await, Ok(Some(_))),
+        "a register only live"
+    );
+    // A live database that cannot be read: an error — the rollback refuses on it.
+    let live = copy_pair(live_main, live_secure, &fresh()).await;
+    std::fs::write(&live.0, vec![0x5Au8; 16 * 1024]).unwrap();
+    assert!(compare(live).await.is_err(), "unreadable live ledger");
+}
+
+/// An EMPTY backup (the update went in before anything was issued) and a ledger that has
+/// documents since: refused. And an unreadable live ledger refuses the rollback.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rollback_refuses_over_an_empty_backup_and_over_an_unreadable_ledger() {
+    let stand = Stand::new().await;
+    let staged = stand.stage(&gateway(), prro::update::RUNNING_VERSION, Urgency::Urgent);
+    let outcome = apply::install(
+        &stand.layout,
+        &staged,
+        &stand.options(Duration::from_secs(120), None),
+    )
+    .await;
+    assert_eq!(outcome, InstallOutcome::Swapped);
+    stand.issue(&[SHIFT_OPEN]).await;
+    let st = state::load(&stand.layout.state_file()).unwrap().unwrap();
+    let held = stand.lock();
+    let r = apply::rollback(&stand.layout, st, "test", &held).await;
+    drop(held);
+    assert!(matches!(&r, Err(e) if e.contains("refused")), "{r:?}");
+    assert_eq!(stand.phase(), Some(Phase::RollbackRefused));
+
+    let (stand, _) = swapped_stand().await;
+    std::fs::write(&stand.layout.db_path, vec![0x5Au8; 16 * 1024]).unwrap();
+    for suffix in ["-wal", "-shm"] {
+        let _ = std::fs::remove_file(state::with_suffix(&stand.layout.db_path, suffix));
+    }
+    let st = state::load(&stand.layout.state_file()).unwrap().unwrap();
+    let held = stand.lock();
+    let r = apply::rollback(&stand.layout, st, "test", &held).await;
+    drop(held);
+    assert!(matches!(&r, Err(e) if e.contains("refused")), "{r:?}");
+    assert_eq!(stand.exe_bytes(), std::fs::read(gateway()).unwrap());
+}
+
+// ─── review R2-5: one failed start is one attempt ──────────────────────────
+
+fn serve_options(stand: &Stand) -> prro::update::serve::ServeOptions {
+    prro::update::serve::ServeOptions {
+        exe: stand.layout.exe.clone(),
+        trust: prro::update::Trust::production(),
+        start_lock_wait: Duration::from_secs(5),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_transient_failed_start_is_tried_again_and_then_confirmed() {
+    let (stand, ledger_before) = swapped_stand().await;
+    let (version, checksum) = break_a_migration(&stand).await;
+    let r = prro::update::serve::serve_gateway(
+        &stand.config,
+        std::future::pending(),
+        serve_options(&stand),
+    )
+    .await;
+    assert!(
+        matches!(r, Ok(prro::update::serve::AfterServe::HandOver { .. })),
+        "{r:?}"
+    );
+    let st = state::load(&stand.layout.state_file()).unwrap().unwrap();
+    assert_eq!((st.phase, st.attempts), (Phase::AwaitingConfirmation, 1));
+    assert_eq!(
+        stand.exe_bytes(),
+        std::fs::read(gateway()).unwrap(),
+        "not rolled back"
+    );
+    // The cause goes away (the checksum is the program's again): the next start confirms.
+    let pool = prro::db::open_pool_no_migrate(&stand.layout.db_path)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE _sqlx_migrations SET checksum = ? WHERE version = ?")
+        .bind(checksum)
+        .bind(version)
+        .execute(&pool)
+        .await
+        .unwrap();
+    pool.close().await;
+    let r =
+        prro::update::serve::serve_gateway(&stand.config, async {}, serve_options(&stand)).await;
+    assert_eq!(r, Ok(prro::update::serve::AfterServe::Stopped));
+    assert_eq!(stand.phase(), Some(Phase::Confirmed));
+    assert_eq!(stand.ledger().await, ledger_before);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn failed_starts_roll_back_only_past_the_cap() {
+    let (stand, _) = swapped_stand().await;
+    break_a_migration(&stand).await;
+    for attempt in 1..=apply::MAX_START_ATTEMPTS {
+        let r = prro::update::serve::serve_gateway(
+            &stand.config,
+            std::future::pending(),
+            serve_options(&stand),
+        )
+        .await;
+        assert!(
+            matches!(r, Ok(prro::update::serve::AfterServe::HandOver { .. })),
+            "{r:?}"
+        );
+        let st = state::load(&stand.layout.state_file()).unwrap().unwrap();
+        assert_eq!(
+            (st.phase, st.attempts),
+            (Phase::AwaitingConfirmation, attempt)
+        );
+    }
+    let r = prro::update::serve::serve_gateway(
+        &stand.config,
+        std::future::pending(),
+        serve_options(&stand),
+    )
+    .await;
+    assert!(
+        matches!(r, Ok(prro::update::serve::AfterServe::HandOver { .. })),
+        "{r:?}"
+    );
+    assert_eq!(stand.phase(), Some(Phase::RolledBack));
+    assert_eq!(stand.exe_bytes(), OLD_PROGRAM);
 }
