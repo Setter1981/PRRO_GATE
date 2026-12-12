@@ -489,7 +489,9 @@ live-dps	prro	prro	runtime::ingress::convert::tests::secondary_tax_is_fail_close
 live-dps	prro	prro	runtime::ingress::convert::tests::zero_quantity_line_is_typed_error	false
 live-dps	prro	prro	runtime::ingress::dto::response_tests::conflict_error_carries_config_drift_flag	false
 live-dps	prro	prro	runtime::ingress::dto::response_tests::error_response_is_driver_decodable	false
+live-dps	prro	prro	runtime::ingress::dto::response_tests::issued_offline_is_serialised_and_defaults_to_false	false
 live-dps	prro	prro	runtime::ingress::dto::response_tests::offline_local_ack_response_has_null_fiscal_id_not_empty	false
+live-dps	prro	prro	runtime::ingress::dto::response_tests::receipt_identity_online_is_the_tax_service_s_offline_is_the_offline_number	false
 live-dps	prro	prro	runtime::ingress::dto::response_tests::request_id_to_string_is_lowercase_32_char_hex	false
 live-dps	prro	prro	runtime::ingress::dto::response_tests::status_wire_enum_contract	false
 live-dps	prro	prro	runtime::ingress::dto::response_tests::success_response_includes_report_xml_when_present	false
@@ -501,6 +503,7 @@ live-dps	prro	prro	runtime::ingress::handler::tests::handler_created_row_carries
 live-dps	prro	prro	runtime::ingress::handler::tests::in_flight_sending_maps_202_in_progress_error_envelope	false
 live-dps	prro	prro	runtime::ingress::handler::tests::null_return_check_number_flows_past_the_guard	false
 live-dps	prro	prro	runtime::ingress::handler::tests::offline_local_ack_maps_200_with_null_fiscal_id	false
+live-dps	prro	prro	runtime::ingress::handler::tests::offline_success_answers_the_offline_number_and_business_time	false
 live-dps	prro	prro	runtime::ingress::handler::tests::offline_success_has_null_fiscal_id	false
 live-dps	prro	prro	runtime::ingress::handler::tests::ok_with_terminal_failure_state_is_500_and_audited	false
 live-dps	prro	prro	runtime::ingress::handler::tests::real_fiscal_failures_map_status_and_keep_inbox_row	false
@@ -526,6 +529,7 @@ live-dps	prro	prro	runtime::ingress::preflight::tests::full_correct_layout_ok	fa
 live-dps	prro	prro	runtime::ingress::preflight::tests::inactive_drifted_slot_is_ignored	false
 live-dps	prro	prro	runtime::ingress::preflight::tests::missing_cash_slot_fails	false
 live-dps	prro	prro	runtime::ingress::replay::tests::accepted_ack_without_server_fiscal_no_is_drift	false
+live-dps	prro	prro	runtime::ingress::replay::tests::accepted_offline_issued_answers_its_offline_number_and_business_time	false
 live-dps	prro	prro	runtime::ingress::replay::tests::accepted_offline_local_ack_completed_null_fiscal_id_and_ts	false
 live-dps	prro	prro	runtime::ingress::replay::tests::accepted_online_ack_carries_fiscal_id_and_first_kvt1_at	false
 live-dps	prro	prro	runtime::ingress::replay::tests::accepted_sell_without_total_is_drift	false
@@ -676,6 +680,7 @@ live-dps	prro	prro	services::write_path::inline::tests::terminal_ledger_verdict_
 live-dps	prro	prro	services::write_path::inline::tests::terminal_malformed_document_id_is_internal_drift	false
 live-dps	prro	prro	services::write_path::inline::tests::terminal_manual_recon_is_internal_manual_recon	false
 live-dps	prro	prro	services::write_path::inline::tests::terminal_offline_local_ack_is_success_no_id	false
+live-dps	prro	prro	services::write_path::inline::tests::terminal_outcome_carries_the_offline_identity_of_an_offline_issued_receipt	false
 live-dps	prro	prro	services::write_path::inline::tests::terminal_rejected_is_dps_rejected	false
 live-dps	prro	prro	services::write_path::inline::tests::terminal_sent_is_in_flight_in_progress	false
 live-dps	prro	prro	services::write_path::inline::tests::terminalise_aborts_sell_on_olpd_shift_without_escalation	false
@@ -2480,6 +2485,8 @@ live-dps	prro	prro::offline_codes_dps_code	seed_code_range_still_idempotent_with
 live-dps	prro	prro::offline_door_coupling	offline_door_flip_coupled_to_reachable_drain	false
 live-dps	prro	prro::offline_lifecycle_orphan_recovery	boot_escalates_pre_existing_olpd_orphan_with_terminal_lifecycle_doc	false
 live-dps	prro	prro::offline_lifecycle_orphan_recovery	fix_a_empty_pool_offline_shift_open_refused_premint_no_orphan	false
+live-dps	prro	prro::offline_number_in_answer	an_offline_receipt_is_answered_with_its_offline_number_before_and_after_the_drain	false
+live-dps	prro	prro::offline_number_in_answer	an_offline_shift_open_and_z_are_answered_with_their_offline_numbers	false
 live-dps	prro	prro::offline_session_begin_and_restart_drain	a_begin_under_the_former_per_register_id_counts_for_its_own_session_only	false
 live-dps	prro	prro::offline_session_begin_and_restart_drain	a_lost_end_confirmation_closes_the_session_at_send_and_online_convergence_confirms_the_end	false
 live-dps	prro	prro::offline_session_begin_and_restart_drain	a_replay_of_an_issued_offline_sale_during_the_drain_answers_completed	false

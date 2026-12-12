@@ -40,6 +40,7 @@
 
 use crate::db::models::enums::DocType;
 use crate::db::models::ids::{CashierId, CashierIdError};
+use crate::runtime::ingress::seam::OfflineIssue;
 use crate::services::write_path::types::CanonicalFiscalCommand;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -71,8 +72,8 @@ pub struct CanonicalCommand {
 ///
 /// **Consumer compatibility (piece-4a ACCEPT scope):**
 ///  - **WebCheck shim** — the *pilot* ingress consumer; FULL compatibility
-///    (reads every field, incl. `report_xml` and `fiscal_id: null` for
-///    offline-local-ack).  piece-4a's response contract is ACCEPTed
+///    (reads every field, incl. `report_xml`; the additive `issued_offline`
+///    is ignored by a reader that does not know it).  piece-4a's response contract is ACCEPTed
 ///    against THIS route.
 ///  - **`maria304_driver`** — PARTIAL, and NOT a live `prro` consumer yet
 ///    (built against the Python gateway; re-pointing at `prro` is separate
@@ -93,11 +94,21 @@ pub struct CanonicalCommand {
 /// by this file's `response_tests` (the `ingress_dto_parity.rs` fixtures
 /// cover the **request** DTO only).
 ///
-/// **`fiscal_id` / `fiscal_ts` are `Option`** (matching the seam's
-/// [`FiscalOutcome`]): an offline-local-ack receipt serialises `null`
-/// with `document_state = "OFFLINE_LOCAL_ACK"` (NOT an empty string,
+/// **The receipt's identity depends on how it was issued** (one rule,
+/// [`receipt_identity`], for the first answer and every replay):
+///  - **online** — `fiscal_id` = the tax service's fiscal number
+///    (`server_fiscal_no`), `fiscal_ts` = when the tax service confirmed it
+///    (`first_kvt1_at`), `issued_offline = false`;
+///  - **offline** — `fiscal_id` = the receipt's OFFLINE fiscal number (the code
+///    the tax service issued in advance, `offline_dps_code` — the number the
+///    receipt is printed with), `fiscal_ts` = the receipt's own business time
+///    (`business_ts`: nothing is confirmed yet), `issued_offline = true`.  The
+///    three stay the same after the drain (`document_state` becomes `ACK`),
+///    so a replay a day later says what the first answer said.
+///
+/// `fiscal_id` / `fiscal_ts` stay `Option`: `null` (never an empty string,
 /// which the driver's `classify_response` would treat as a data-contract
-/// violation / SoftBlock); online `ACK` carries `Some(server_fiscal_no)`.
+/// violation / SoftBlock) only when no number is known.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct CanonicalResponse {
     pub ok: bool,
@@ -106,11 +117,18 @@ pub struct CanonicalResponse {
     pub request_id: String,
     pub schema_version: String,
     pub document_id: String,
-    /// DPS fiscal id (`server_fiscal_no`); `null` for an offline-local-ack
-    /// receipt that has no DPS id yet (see the struct doc).
+    /// The receipt's fiscal number: online — the tax service's
+    /// (`server_fiscal_no`); offline — its offline fiscal number
+    /// (`offline_dps_code`).  See the struct doc.
     pub fiscal_id: Option<String>,
-    /// Fiscalization timestamp; `null` until DPS-confirmed.
+    /// Online — when the tax service confirmed the receipt (`null` until it
+    /// has); offline — the receipt's own business time.  See the struct doc.
     pub fiscal_ts: Option<String>,
+    /// `true` when the receipt was issued OFFLINE — then `fiscal_id` is its
+    /// offline fiscal number and `fiscal_ts` its business time.  Additive:
+    /// `false` for an online receipt, and for an answer without the field.
+    #[serde(default)]
+    pub issued_offline: bool,
     pub document_state: String,
     #[serde(default)]
     pub sale_total_kopecks: u64,
@@ -151,6 +169,23 @@ pub struct XReportPayload {
     pub turnover: serde_json::Value,
     /// Running cash-on-hand for the open shift (kopecks) — the drawer balance.
     pub cash_on_hand_kop: i64,
+}
+
+/// The receipt's identity as every answer states it — `(fiscal_id, fiscal_ts,
+/// issued_offline)` of [`CanonicalResponse`]: the tax service's number and
+/// confirmation time for a receipt issued online; its offline fiscal number and
+/// business time for one issued offline (whatever the tax service has assigned
+/// since).  ONE rule for the first answer (`handler::build_success`) and every
+/// replay (`replay::build_accepted`).
+pub fn receipt_identity(
+    dps_fiscal_id: Option<String>,
+    dps_confirmed_at: Option<String>,
+    offline: Option<&OfflineIssue>,
+) -> (Option<String>, Option<String>, bool) {
+    match offline {
+        Some(o) => (o.fiscal_no.clone(), o.issued_at.clone(), true),
+        None => (dps_fiscal_id, dps_confirmed_at, false),
+    }
 }
 
 /// Format an internal `request_id` (`[u8; 16]`, uuid-v7 bytes) as the
@@ -634,6 +669,7 @@ mod response_tests {
             document_id: "doc-1".to_string(),
             fiscal_id: Some("12345".to_string()),
             fiscal_ts: Some("2026-06-06T00:00:00Z".to_string()),
+            issued_offline: false,
             document_state: "ACK".to_string(),
             sale_total_kopecks: 15000,
             return_total_kopecks: 0,
@@ -665,6 +701,7 @@ mod response_tests {
             document_id: "doc-off".to_string(),
             fiscal_id: None,
             fiscal_ts: None,
+            issued_offline: true,
             document_state: "OFFLINE_LOCAL_ACK".to_string(),
             sale_total_kopecks: 15000,
             return_total_kopecks: 0,
@@ -680,6 +717,75 @@ mod response_tests {
         );
         let back: CanonicalResponse = serde_json::from_str(&json).unwrap();
         assert_eq!(back, r);
+    }
+
+    /// bd PRRO_GATE-bum — one rule for the identity of a receipt: online → the tax service's
+    /// number and confirmation time; offline → the offline fiscal number and the business
+    /// time, even once the tax service has an id of its own for it (after the drain).
+    #[test]
+    fn receipt_identity_online_is_the_tax_service_s_offline_is_the_offline_number() {
+        let dps = || {
+            (
+                Some("DPS-1".to_string()),
+                Some("2026-12-12T10:00:05Z".to_string()),
+            )
+        };
+        let (id, ts) = dps();
+        assert_eq!(
+            receipt_identity(id, ts, None),
+            (
+                Some("DPS-1".to_string()),
+                Some("2026-12-12T10:00:05Z".to_string()),
+                false
+            )
+        );
+        let offline = OfflineIssue {
+            fiscal_no: Some("eYme-jhnkWQ".to_string()),
+            issued_at: Some("2026-12-12T09:00:00+00:00".to_string()),
+        };
+        let (id, ts) = dps();
+        assert_eq!(
+            receipt_identity(id, ts, Some(&offline)),
+            (
+                Some("eYme-jhnkWQ".to_string()),
+                Some("2026-12-12T09:00:00+00:00".to_string()),
+                true
+            )
+        );
+    }
+
+    /// The marker is always on the wire (`false` online) and an older answer without it
+    /// reads as `false`.
+    #[test]
+    fn issued_offline_is_serialised_and_defaults_to_false() {
+        let r = CanonicalResponse {
+            ok: true,
+            request_id: "r".to_string(),
+            schema_version: SCHEMA_VERSION.to_string(),
+            document_id: "d".to_string(),
+            fiscal_id: Some("code-1".to_string()),
+            fiscal_ts: Some("2026-12-12T09:00:00+00:00".to_string()),
+            issued_offline: true,
+            document_state: "OFFLINE_LOCAL_ACK".to_string(),
+            sale_total_kopecks: 100,
+            return_total_kopecks: 0,
+            report_xml: None,
+        };
+        let json = serde_json::to_string(&r).unwrap();
+        assert!(json.contains(r#""fiscal_id":"code-1""#), "{json}");
+        assert!(json.contains(r#""issued_offline":true"#), "{json}");
+        let online = serde_json::to_string(&CanonicalResponse {
+            issued_offline: false,
+            ..r
+        })
+        .unwrap();
+        assert!(online.contains(r#""issued_offline":false"#), "{online}");
+        let old: CanonicalResponse = serde_json::from_str(
+            r#"{"ok":true,"request_id":"r","schema_version":"1.0","document_id":"d",
+                "fiscal_id":"F","fiscal_ts":null,"document_state":"ACK"}"#,
+        )
+        .unwrap();
+        assert!(!old.issued_offline);
     }
 
     #[test]
@@ -706,6 +812,7 @@ mod response_tests {
             document_id: "d".to_string(),
             fiscal_id: Some("f".to_string()),
             fiscal_ts: Some("t".to_string()),
+            issued_offline: false,
             document_state: "ACK".to_string(),
             sale_total_kopecks: 0,
             return_total_kopecks: 0,

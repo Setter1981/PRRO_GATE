@@ -70,7 +70,8 @@ pub struct FiscalOutcome {
     /// leaking into the write-path.
     pub document_id: DocumentId,
     /// DPS-assigned fiscal id once known (`server_fiscal_no`).  `None`
-    /// for an offline-local-acked receipt that has no DPS id yet.
+    /// for an offline-local-acked receipt that has no DPS id yet (its offline
+    /// fiscal number is in [`FiscalOutcome::offline`]).
     pub fiscal_id: Option<String>,
     /// Fiscalization timestamp (ISO-8601) once known.
     pub fiscal_ts: Option<String>,
@@ -85,6 +86,36 @@ pub struct FiscalOutcome {
     /// sign/build-artifact boundary.  PASSTHROUGH only: RS-2 never builds
     /// it, so it is `None` for every non-Z doc and for all docs pre-RS-3.
     pub report_xml: Option<String>,
+    /// `Some` when the receipt was issued OFFLINE: how it is identified (its offline fiscal
+    /// number and its own business time).  `fiscal_id` / `fiscal_ts` above stay the tax
+    /// service's id and confirmation time; the answer to the client composes the two
+    /// ([`receipt_identity`](super::dto::receipt_identity)).  `None` for an online receipt.
+    pub offline: Option<OfflineIssue>,
+}
+
+/// How a receipt issued OFFLINE is identified — the same before and after the drain.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OfflineIssue {
+    /// Its offline fiscal number: the code the tax service issued in advance
+    /// (`fiscal_documents.offline_dps_code`), the `<MAC ID='…'>` of the signed document and the
+    /// `id_offline` it is sent with — the number the receipt is printed with.  `None` only when
+    /// the row carries none (a legacy row; the write path stamps it at sign).
+    pub fiscal_no: Option<String>,
+    /// Its own business time (`fiscal_documents.business_ts`): there is no tax-service
+    /// confirmation when it is issued.
+    pub issued_at: Option<String>,
+}
+
+impl OfflineIssue {
+    /// The offline identity of a ledger row; `None` for a receipt issued online.
+    pub fn from_ledger(
+        o: &crate::db::repositories::fiscal_documents::TerminalOutcome,
+    ) -> Option<Self> {
+        o.issued_offline.then(|| Self {
+            fiscal_no: o.offline_code.clone(),
+            issued_at: Some(o.business_ts.clone()),
+        })
+    }
 }
 
 /// Why fiscalization could not complete.  Every variant carries enough
@@ -299,6 +330,7 @@ mod tests {
             fiscal_ts: Some("2026-06-06T00:00:00Z".to_string()),
             document_state: DocState::Ack,
             report_xml: Some("<ZREP/>".to_string()),
+            offline: None,
         };
         assert_eq!(o.fiscal_id.as_deref(), Some("12345"));
         assert_eq!(o.document_state, DocState::Ack);
