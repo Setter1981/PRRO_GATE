@@ -1,0 +1,118 @@
+# Observed behaviour of the tax service's fiscal server (test protocol)
+
+This page records what the fiscal server **actually answered** in controlled experiments, as
+opposed to what the protocol text (`251051_(1).md`, `262576_(1).md`) says it should do. Design
+decisions in the write path, the drain and recovery must cite this page (or add an experiment to
+it) instead of an untested assumption about the server.
+
+**Scope and caveat.** Every result below was obtained on the tax service's **TEST** server
+(`cabinet.tax.gov.ua:9443`), on test registers. Nothing here was run against the production
+server. The column "production" in the table says whether a result has also been seen there.
+
+**How to repeat.** The experiments are ordinary ignored tests in
+`rust/prro/tests/live_dps_protocol_experiments.rs` (feature `live-dps`). Each one is guarded by
+four switches, refuses any address but the test server, needs the register number given twice,
+asks the server's state before sending anything, has a hard cap on messages, logs every step,
+and always tries to leave the register with a closed shift. One refusal costs a cooldown on the
+server's rate limit (`-4`), so runs that expect a refusal are spaced at least five minutes apart.
+
+Rule for this page: one record per experiment — what was sent, what the server answered, what
+follows for the gateway, the date. No personal data, key material or passwords; registers are
+called "test register A / B / C".
+
+## Summary
+
+| # | Question | Server's answer (test) | Production | Consequence for the gateway |
+|---|---|---|---|---|
+| E5 | Does "last document" (`lastChk`) lag behind an accepted document? | No: 5 of 5 reads right after acceptance returned the document just accepted | not checked | "The tip is still the predecessor" may be read as "the server did not take our document" |
+| E0 | Are the identical signed bytes accepted twice (online sale)? | No: `-12 ERROR_BAD_HASH_PREV`, and `store` names the hash of that very document | not checked | Re-sending the exact bytes cannot register a sale twice; `-12` naming our own hash is proof the server holds the document |
+| E10 | The same for an already accepted **offline** document inside a session | No: `-12`, `store` names the document | not checked | A lost answer during the drain is resolved by one re-send |
+| E2b | A sale chained from a hash the server never saw | `-12`, `store` names the server's real tip | not checked | The refusal itself tells the server's tip |
+| E2 | An offline BEGIN chained from the document **before** the last accepted one | `-12`, `store` names the accepted document | not checked | A BEGIN is chain-checked like any document: the previous hash of offline documents must be set at send time |
+| E9 | A sale signed by another registered cashier than the one who opened the shift (senior or ordinary, either way round) | `-2 there can be only one signatory within a shift` | not checked | Every document of a shift except its close is signed by the shift opener's key — also in the drain |
+| E9b | A Z report signed by another registered cashier | Accepted — from another senior cashier, from a senior on an ordinary cashier's shift, **and from an ordinary cashier on a senior's shift** | not checked | The server does not enforce the role at shift close. The gateway's rule (only the opener or a senior cashier closes) is the tax service's published guidance and is enforced by the gateway itself |
+| E4 | A drain interrupted for 7 minutes, then a document created after the pause, then END | All accepted in order | not checked | Sales may continue while a backlog is being sent; a link drop mid-drain can simply continue offline |
+| E6 | A whole shift inside an offline session: BEGIN, offline shift open, offline sale, offline Z, END | All accepted | not checked | A shift can be opened with no connection |
+| E12 | Session left without END: (a) online sale, (b) second BEGIN, (c) online Z | (a) `-16`, (b) `-5 go offline in offline mode`, (c) `-16` | not checked | Until END is accepted the register is offline for the server; nothing online-shaped passes |
+
+Planned or running (records are added as they complete): E3 (a whole session signed hours after
+its documents' time), E19 (a session interrupted for hours), E11 (offline Z / BEGIN signed by
+another cashier), E13 (offline code rules), E14 (document time tolerance), E15 (does the server
+check Z totals and number), E16 (local number rules), E17 (out-of-state documents), E18 (code
+request inside an offline session), E20 (revoked key), E21 (cash rounding and change fields),
+E22 (return of an offline receipt), E23 (the protocol's duplicate cancellation), E24 (a shift
+older than 24 hours), E25 (an offline session older than 36 hours).
+
+## What this changes
+
+1. **"The tax service does not deduplicate, therefore zero re-sends" is not true for an exact
+   copy.** The chain check refuses the second copy and names the document's own hash. The
+   earlier rule was adopted without a live check; where it still stands in comments and ADRs it
+   must be reworded to "a document is never re-BUILT and re-sent; the identical bytes may be".
+2. **Offline documents get their previous hash and signature at send time** (owner's ruling on
+   `LEGAL_INVARIANTS.md` INV-13, confirmed by E2): a BEGIN signed while the link was down would
+   be refused whenever the server had taken the document whose answer was lost.
+3. **The signer of drained documents is the shift opener.** A senior cashier's key cannot sign
+   another cashier's sales (E9). The opener's key must therefore stay valid until the drain ends.
+4. **Server refusals carry information.** `-12` names the tip the server expects; the gateway
+   can use it as evidence instead of stopping the register.
+
+## Records
+
+### E5 — does `lastChk` lag? (2026-12-12)
+Shift opened; five sales of 1.00 UAH; after each accepted answer `lastChk` was asked at once
+(70–90 ms later). All five returned the sale just accepted, with the same identifier. Shift
+closed with a Z. 18 messages. Limits of the evidence: five reads, no load.
+
+### E0 — identical bytes twice, online (2026-12-12)
+Shift opened; sale D accepted; the same envelope sent again byte for byte. Second answer:
+`-12`, `store` = hash of D. `lastChk` still returned D with its first identifier; no second
+fiscal number appeared. Shift closed with a Z. 11 messages.
+
+### E2b — a previous hash the server never saw (2026-12-12)
+Shift opened; a sale whose previous-hash field was 32 random bytes. Answer: `-12`, `store` = the
+server's real tip (the shift open). Shift closed with a Z. 10 messages.
+
+### E2 — an offline BEGIN chained from a stale hash (2026-12-12)
+One offline code requested (after the request the server's tip is the request itself); shift
+opened; sale D accepted; BEGIN with the code, chained from the document before D. Answer: `-12`,
+`store` = hash of D. Shift closed with a Z. 14 messages.
+
+### E9 — a sale signed by a non-opener (2026-12-12, three runs)
+(1) Senior A opens, senior B signs a sale: `-2 there can be only one signatory within a shift`.
+(2) Ordinary cashier C opens (accepted), senior A signs a sale: the same `-2`. In both runs the
+opener's own Z was accepted.
+
+### E9b — a Z report signed by a non-opener (2026-12-12, three runs)
+(1) Senior A opens and sells, senior B signs the Z: accepted. (2) Ordinary cashier C opens and
+sells, senior A signs the Z: accepted. (3) Senior A opens and sells, ordinary cashier C signs
+the Z: accepted. After each run the server reports the Z's signer as the last signer.
+The tax service's published guidance says a cashier other than the opener cannot enter an open
+shift and that entering and closing another cashier's shift is the senior cashier's function;
+the server does not enforce that distinction at close, the software must.
+
+### E4 — an interrupted drain (2026-12-12)
+Three codes requested; shift opened; online sale; BEGIN and offline sale 1 sent at once; 420
+seconds with no message; `lastChk`; offline sale 2 created after the pause (its time is later
+than the first send); END; Z. Everything accepted in order. 16 messages. A pause of hours is
+covered by E19.
+
+### E6 — a shift opened and closed offline (2026-12-12)
+Four codes requested; register online, shift closed. BEGIN (local number = server's last + 1),
+offline shift open (0), offline sale (1), offline Z (2), END (3) — the numbering of the protocol
+text. All accepted; afterwards the register is online and the shift closed. 11 messages.
+
+### E10 — identical bytes twice, offline document (2026-12-12)
+Shift opened; online sale; BEGIN; offline sale O1 accepted; the same O1 envelope again: `-12`,
+`store` = hash of O1, no new identifier. END and Z accepted. 16 messages.
+
+### E12 — a session without END (2026-12-12, three runs)
+After BEGIN and one offline sale were accepted: (a) an online-shaped sale → `-16` (no message);
+(b) a second BEGIN with a fresh code → `-5 go offline in offline mode`; (c) an online Z → `-16`.
+In each run the END was then accepted and the shift closed with a Z.
+
+### Side observations
+- A code request for N codes may return many more than N (89 were returned for 6): apparently
+  the register's whole unused pool. To be pinned down in E13 / E18.
+- After a code request the server's tip is the request itself (already known; seen again).
+- A register with no documents at all returns no readable last document.
