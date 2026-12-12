@@ -163,6 +163,86 @@ mod tests {
         assert_eq!(Verdict::parse_from(&format!("noise\n{line}\n")), Some(v));
     }
 
+    /// Damage the start's `quick_check` does not see: an index whose content no longer
+    /// matches its table (its definition rewritten under it). The helper checks that it is
+    /// exactly that kind — `quick_check` passes, `integrity_check` does not.
+    async fn damage_an_index(db: &Path) {
+        use sqlx::Connection;
+        let url = format!("sqlite:{}", db.display());
+        let mut c = sqlx::SqliteConnection::connect(&url).await.unwrap();
+        for sql in [
+            "CREATE TABLE preflight_probe (a INTEGER, b INTEGER)",
+            "CREATE INDEX preflight_probe_a ON preflight_probe (a)",
+            "INSERT INTO preflight_probe VALUES (1, 100), (2, 200), (3, 300)",
+            "PRAGMA writable_schema = ON",
+            "UPDATE sqlite_master SET sql = 'CREATE INDEX preflight_probe_a ON preflight_probe (b)' \
+             WHERE name = 'preflight_probe_a'",
+            "PRAGMA writable_schema = OFF",
+        ] {
+            sqlx::query(sql).execute(&mut c).await.unwrap();
+        }
+        c.close().await.unwrap();
+        let mut c = sqlx::SqliteConnection::connect(&url).await.unwrap();
+        let quick: Vec<String> = sqlx::query_scalar("PRAGMA quick_check")
+            .fetch_all(&mut c)
+            .await
+            .unwrap();
+        let full: Vec<String> = sqlx::query_scalar("PRAGMA integrity_check")
+            .fetch_all(&mut c)
+            .await
+            .unwrap();
+        c.close().await.unwrap();
+        assert_eq!(quick, ["ok"], "the start's own check must not see it");
+        assert_ne!(full, ["ok"], "the full check must see it");
+    }
+
+    /// The last migration of each database, from the migrations compiled in.
+    fn last_migrations() -> (i64, i64) {
+        let last = |m: sqlx::migrate::Migrator| m.iter().map(|m| m.version).max().unwrap();
+        (
+            last(sqlx::migrate!("./migrations")),
+            last(sqlx::migrate!("./migrations_secure")),
+        )
+    }
+
+    /// The pre-flight's own `integrity_check` is what stops a copy whose damage the start does
+    /// not see — of either database — and the schema a passed pre-flight reports is the last
+    /// migration of each.
+    #[tokio::test]
+    async fn damage_only_the_full_check_sees_fails_the_preflight() {
+        let (main_last, secure_last) = last_migrations();
+        for damaged in ["", "main", "secure"] {
+            let dir = tempfile::tempdir().unwrap();
+            let cfg = config(dir.path());
+            let (m, s) = (dir.path().join("m.db"), dir.path().join("s.db"));
+            // A first run makes and migrates both copies.
+            let v = run(&cfg, &m, &s).await;
+            assert!(v.ok, "{v:?}");
+            assert_eq!(
+                (v.main_schema, v.secure_schema),
+                (Some(main_last), Some(secure_last))
+            );
+            match damaged {
+                "main" => damage_an_index(&m).await,
+                "secure" => damage_an_index(&s).await,
+                _ => {}
+            }
+            let v = run(&cfg, &m, &s).await;
+            if damaged.is_empty() {
+                assert!(v.ok, "{v:?}");
+                continue;
+            }
+            assert!(!v.ok, "{damaged}: {v:?}");
+            assert_eq!(v.stage, "integrity", "{v:?}");
+            let error = v.error.clone().unwrap();
+            assert!(
+                error.starts_with(&format!("{damaged}: integrity_check: ")),
+                "{error}"
+            );
+            assert_eq!((v.main_schema, v.secure_schema), (None, None));
+        }
+    }
+
     #[tokio::test]
     async fn a_config_it_cannot_read_and_a_damaged_copy_fail() {
         let dir = tempfile::tempdir().unwrap();
