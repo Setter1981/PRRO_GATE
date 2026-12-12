@@ -363,78 +363,198 @@ pub async fn run_live(
     // ── Check 2: reachability — already connected at this point ────────
     println!("[OK]   reach:  DPS channel connected to server");
 
+    // ── Checks 3–5: what the server and the local ledger say ───────────
+    let facts = collect_live(pool, channel, fn_sign, fiscal_number).await;
+    print_live_facts(&facts, fiscal_number) && all_ok
+}
+
+/// What the server said about the register's last document (`lastChk`).
+#[derive(Debug)]
+pub enum ServerTip {
+    /// The server's last document of the register. `chain_mac` — SHA-256 (lowercase hex) over
+    /// the CMS-stripped eContent of its `data_sign`: `Ok(None)` — `data_sign` empty (FN
+    /// genesis, the next `<MAC>` is empty); `Err` — the strip failed.
+    Doc {
+        id: String,
+        data_sign_len: usize,
+        chain_mac: Result<Option<String>, String>,
+    },
+    /// `NotFound` — the server has no document of the register.
+    NotFound,
+    /// The call failed.
+    Failed(DpsError),
+}
+
+impl ServerTip {
+    /// The server's tip id, when it named one.
+    pub fn id(&self) -> Option<&str> {
+        match self {
+            ServerTip::Doc { id, .. } => Some(id),
+            ServerTip::NotFound | ServerTip::Failed(_) => None,
+        }
+    }
+}
+
+/// The facts the live checks read — READ RPCs and SELECTs only ([`collect_live`]). Shared by
+/// `prro doctor --live` ([`run_live`], which prints them as it always did) and the admin
+/// page's "Перевірити зв'язок з ДПС" ([`crate::services::dps_probe`]).
+#[derive(Debug)]
+pub struct LiveFacts {
+    /// `statusRro`.
+    pub status: Result<crate::transports::dps::dto::StatusSnapshot, DpsError>,
+    /// `lastChk`.
+    pub tip: ServerTip,
+    /// The local ledger's last submitted `server_fiscal_no`; `Err` — the read failed (the
+    /// offline pool is then not read).
+    pub local_tip: Result<Option<String>, String>,
+    /// The offline code pool: `None` — not read (the local tip read failed); `Ok(None)` —
+    /// the register is not in `fiscal_number_config`; `Ok(Some((available, min)))`.
+    pub pool: Option<Result<Option<(i64, i64)>, String>>,
+}
+
+/// Read the live facts: `statusRro`, then `lastChk`, then the local ledger tip and the
+/// offline pool (SELECTs). Nothing is written, nothing is submitted.
+///
+/// Chain convention for the tip's MAC (WebCheck + live smokes `seed_mac_from_lastchk`): the
+/// value the NEXT document must carry in `<MAC>` is SHA-256 over the CMS-STRIPPED eContent of
+/// the tip's `data_sign` — NOT over the whole CMS blob.
+pub async fn collect_live(
+    pool: &SqlitePool,
+    channel: &dyn DpsChannel,
+    fn_sign: &CheckSignBlob,
+    fiscal_number: &str,
+) -> LiveFacts {
+    let status = channel.status_rro(fn_sign).await;
+    let tip = match channel.last_chk(fn_sign).await {
+        Ok(ack) => {
+            let chain_mac = if ack.data_sign.is_empty() {
+                Ok(None)
+            } else {
+                prro_crypto::cms::signed_data::extract_econtent(&ack.data_sign)
+                    .map(|inner| Some(hex_lower(&Sha256::digest(&inner))))
+                    .map_err(|e| e.to_string())
+            };
+            ServerTip::Doc {
+                id: ack.id,
+                data_sign_len: ack.data_sign.len(),
+                chain_mac,
+            }
+        }
+        Err(DpsError::NotFound) => ServerTip::NotFound,
+        Err(e) => ServerTip::Failed(e),
+    };
+    let local_tip = fiscal_documents::last_submitted_server_fiscal_no(pool, fiscal_number)
+        .await
+        .map_err(|e| e.to_string());
+    let pool_level = if local_tip.is_err() {
+        None
+    } else {
+        Some(offline_pool_level(pool, fiscal_number).await)
+    };
+    LiveFacts {
+        status,
+        tip,
+        local_tip,
+        pool: pool_level,
+    }
+}
+
+async fn offline_pool_level(
+    pool: &SqlitePool,
+    fiscal_number: &str,
+) -> Result<Option<(i64, i64)>, String> {
+    let Some(cfg) = fn_cfg::get(pool, fiscal_number)
+        .await
+        .map_err(|e| e.to_string())?
+    else {
+        return Ok(None);
+    };
+    let available: i64 = sqlx::query_scalar::<_, i64>(
+        "SELECT COUNT(*) FROM offline_codes \
+         WHERE fiscal_number = ? AND consumed_at IS NULL",
+    )
+    .bind(fiscal_number)
+    .fetch_one(pool)
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok(Some((available, cfg.min_offline_codes)))
+}
+
+/// Print checks 3–5 of `prro doctor --live` from `facts` — the lines it has always printed.
+/// `false` when any of them is a FAIL.
+fn print_live_facts(facts: &LiveFacts, fiscal_number: &str) -> bool {
+    let (lines, all_ok) = live_fact_lines(facts, fiscal_number);
+    for line in lines {
+        println!("{line}");
+    }
+    all_ok
+}
+
+/// The lines `prro doctor --live` prints for checks 3–5 from `facts`, in order, and `false`
+/// when any of them is a FAIL (pinned in `tests/doctor_live_facts.rs`).
+pub fn live_fact_lines(facts: &LiveFacts, fiscal_number: &str) -> (Vec<String>, bool) {
+    let mut lines = Vec::new();
+    let mut all_ok = true;
+
     // ── Check 3: server state ───────────────────────────────────────────
-    match channel.status_rro(fn_sign).await {
+    match &facts.status {
         Ok(s) => {
-            println!(
+            lines.push(format!(
                 "[OK]   status: open_shift={} online={} last_signer={}",
                 s.open_shift, s.online, s.last_signer
-            );
+            ));
         }
         Err(e) => {
-            println!("[FAIL] status: status_rro failed — {e}");
+            lines.push(format!("[FAIL] status: status_rro failed — {e}"));
             all_ok = false;
         }
     }
 
     // last_chk — server chain tip + derived chain-MAC.
-    // Chain convention (WebCheck + live smokes `seed_mac_from_lastchk`): the
-    // value the NEXT document must carry in <MAC> is SHA-256 over the
-    // CMS-STRIPPED eContent of the tip's data_sign — NOT over the whole CMS
-    // blob.
-    let server_tip_id: Option<String> = match channel.last_chk(fn_sign).await {
-        Ok(ack) => {
-            if ack.data_sign.is_empty() {
-                println!(
-                    "[OK]   last_chk: id={} data_sign empty — FN genesis (next <MAC> is empty)",
-                    ack.id,
-                );
-            } else {
-                match prro_crypto::cms::signed_data::extract_econtent(&ack.data_sign) {
-                    Ok(inner) => {
-                        let mac = Sha256::digest(&inner);
-                        println!(
-                            "[OK]   last_chk: id={} data_sign_len={} chain_mac_sha256={}",
-                            ack.id,
-                            ack.data_sign.len(),
-                            hex_lower(&mac),
-                        );
-                    }
-                    Err(e) => {
-                        println!(
-                            "[FAIL] last_chk: id={} data_sign_len={} CMS eContent strip failed: {e}",
-                            ack.id,
-                            ack.data_sign.len(),
-                        );
-                        all_ok = false;
-                    }
+    let server_tip_id: Option<String> = match &facts.tip {
+        ServerTip::Doc {
+            id,
+            data_sign_len,
+            chain_mac,
+        } => {
+            match chain_mac {
+                Ok(None) => lines.push(format!(
+                    "[OK]   last_chk: id={id} data_sign empty — FN genesis (next <MAC> is empty)",
+                )),
+                Ok(Some(mac)) => lines.push(format!(
+                    "[OK]   last_chk: id={id} data_sign_len={data_sign_len} chain_mac_sha256={mac}",
+                )),
+                Err(e) => {
+                    lines.push(format!(
+                        "[FAIL] last_chk: id={id} data_sign_len={data_sign_len} CMS eContent strip failed: {e}",
+                    ));
+                    all_ok = false;
                 }
             }
-            Some(ack.id)
+            Some(id.clone())
         }
-        Err(DpsError::NotFound) => {
-            println!(
+        ServerTip::NotFound => {
+            lines.push(
                 "[OK]   last_chk: NotFound — FN has no submitted docs on server (informational)"
+                    .to_string(),
             );
             None
         }
-        Err(e) => {
-            println!("[FAIL] last_chk: {e}");
+        ServerTip::Failed(e) => {
+            lines.push(format!("[FAIL] last_chk: {e}"));
             all_ok = false;
             None
         }
     };
 
     // ── Check 4: ledger sync ────────────────────────────────────────────
-    let local_tip =
-        match fiscal_documents::last_submitted_server_fiscal_no(pool, fiscal_number).await {
-            Ok(tip) => tip,
-            Err(e) => {
-                println!("[FAIL] ledger:  DB query failed — {e}");
-                all_ok = false;
-                return all_ok;
-            }
-        };
+    let local_tip = match &facts.local_tip {
+        Ok(tip) => tip.clone(),
+        Err(e) => {
+            lines.push(format!("[FAIL] ledger:  DB query failed — {e}"));
+            return (lines, false);
+        }
+    };
 
     match server_tip_id {
         None => {
@@ -442,12 +562,15 @@ pub async fn run_live(
             let verdict = classify_ledger_sync(local_tip, "");
             match verdict {
                 LedgerSyncVerdict::NoLocalState => {
-                    println!("[OK]   ledger:  NO_LOCAL_STATE (no server tip; no local tip)");
+                    lines.push(
+                        "[OK]   ledger:  NO_LOCAL_STATE (no server tip; no local tip)".to_string(),
+                    );
                 }
                 _ => {
                     // local has submitted docs but server has none — unusual but not a FAIL here
-                    println!(
+                    lines.push(
                         "[WARN] ledger:  local has submitted docs but server returned NotFound"
+                            .to_string(),
                     );
                 }
             }
@@ -456,16 +579,19 @@ pub async fn run_live(
             let verdict = classify_ledger_sync(local_tip, sid);
             match &verdict {
                 LedgerSyncVerdict::InSync { sfn } => {
-                    println!("[OK]   ledger:  IN_SYNC — sfn={sfn}");
+                    lines.push(format!("[OK]   ledger:  IN_SYNC — sfn={sfn}"));
                 }
                 LedgerSyncVerdict::Diverged { local, server } => {
-                    println!("[FAIL] ledger:  DIVERGED — local_tip={local} server_tip={server}");
+                    lines.push(format!(
+                        "[FAIL] ledger:  DIVERGED — local_tip={local} server_tip={server}"
+                    ));
                     all_ok = false;
                 }
                 LedgerSyncVerdict::NoLocalState => {
-                    println!(
+                    lines.push(
                         "[OK]   ledger:  NO_LOCAL_STATE — server tip exists but local DB has \
                          no submitted docs (new or empty ledger)"
+                            .to_string(),
                     );
                 }
             }
@@ -473,53 +599,35 @@ pub async fn run_live(
     }
 
     // ── Check 5: offline code-pool ──────────────────────────────────────
-    let fn_config = match fn_cfg::get(pool, fiscal_number).await {
-        Ok(cfg) => cfg,
-        Err(e) => {
-            println!("[FAIL] pool:    DB query failed — {e}");
-            all_ok = false;
-            return all_ok;
+    match &facts.pool {
+        // Not read: only when the local tip read failed, which returned above.
+        None => return (lines, false),
+        Some(Err(e)) => {
+            lines.push(format!("[FAIL] pool:    DB query failed — {e}"));
+            return (lines, false);
         }
-    };
-
-    match fn_config {
-        None => {
-            println!(
+        Some(Ok(None)) => {
+            lines.push(format!(
                 "[SKIP] pool:    FN={fiscal_number} not in local fiscal_number_config (NO_CONFIG)"
-            );
+            ));
         }
-        Some(cfg) => {
-            let available: i64 = match sqlx::query_scalar::<_, i64>(
-                "SELECT COUNT(*) FROM offline_codes \
-                 WHERE fiscal_number = ? AND consumed_at IS NULL",
-            )
-            .bind(fiscal_number)
-            .fetch_one(pool)
-            .await
-            {
-                Ok(n) => n,
-                Err(e) => {
-                    println!("[FAIL] pool:    DB query failed — {e}");
-                    all_ok = false;
-                    return all_ok;
-                }
-            };
-            let verdict = classify_offline_pool(available, cfg.min_offline_codes);
+        Some(Ok(Some((available, min_codes)))) => {
+            let verdict = classify_offline_pool(*available, *min_codes);
             match verdict {
                 OfflinePoolVerdict::Ok { available, min } => {
-                    println!("[OK]   pool:    {available} available (min={min})");
+                    lines.push(format!("[OK]   pool:    {available} available (min={min})"));
                 }
                 OfflinePoolVerdict::Warn { available, min } => {
-                    println!(
+                    lines.push(format!(
                         "[WARN] pool:    {available} available < min={min} — seed more codes \
                          (`prro admin seed-codes`)"
-                    );
+                    ));
                 }
             }
         }
     }
 
-    all_ok
+    (lines, all_ok)
 }
 
 /// Open the key named by `PRRO_LIVE_DPS_JKS_PATH` / `PRRO_LIVE_DPS_JKS_PASS`. A key-only

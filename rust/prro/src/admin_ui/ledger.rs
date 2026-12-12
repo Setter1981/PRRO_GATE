@@ -476,7 +476,7 @@ fn period_totals(r: &crate::services::period_report::PeriodReport) -> ([i64; 2],
 
 /// A snapshot taken `age_secs` ago is late when older than two backup intervals plus five
 /// minutes (one missed tick is tolerated, two are not).
-fn backup_is_late(age_secs: i64, interval_secs: i64) -> bool {
+pub(super) fn backup_is_late(age_secs: i64, interval_secs: i64) -> bool {
     age_secs > interval_secs.saturating_mul(2).saturating_add(300)
 }
 
@@ -643,7 +643,137 @@ pub(super) async fn receipt(
             ));
         }
     }
+    let kinds =
+        match register_views::document_file_kinds(&st.inner.main, &fiscal_number, &doc_id).await {
+            Ok(k) => k,
+            Err(e) => return internal_error("document_files", &e),
+        };
+    body.push_str(&files_section(&fiscal_number, &doc_hex, &d, &kinds));
     signed_in_page(&st, &sess, &format!("{kind} № {}", d.lnd), false, &body).await
+}
+
+/// A stored file of a document the receipt page offers: (path segment, `document_files.kind`,
+/// content type, file name prefix, extension).
+const RECEIPT_FILES: [(&str, &str, &str, &str, &str); 2] = [
+    ("xml", "PAYLOAD_XML", "application/xml", "dokument", "xml"),
+    (
+        "kvytantsiia",
+        "KVT1_RAW",
+        "application/pkcs7-signature",
+        "kvytantsiia",
+        "p7s",
+    ),
+];
+
+/// Why a document holds no tax-service reply, by its state.
+fn no_reply_reason(state: &str) -> &'static str {
+    match state {
+        "OFFLINE_LOCAL_ACK" => {
+            "офлайн-документ ще не передано в ДПС — квитанції поки немає; вона з'явиться, коли \
+             служба дошле документ і ДПС його підтвердить"
+        }
+        "PREPARED" | "SIGNED" | "ENCRYPTED" | "SENDING" | "SENT" | "ERROR_RETRYABLE" => {
+            "ДПС ще не підтвердила документ — квитанції поки немає"
+        }
+        "REJECTED" => "ДПС документ не прийняла — квитанції немає (причина — у журналі каси)",
+        "CANCELLED" | "ABORTED" => "документ не видано — квитанції немає",
+        "REQUIRES_MANUAL_RECONCILIATION" => "документ чекає ручної звірки — квитанції немає",
+        _ => "квитанцію ДПС для цього документа не збережено",
+    }
+}
+
+/// The receipt page's "Файли" block: the document's XML and the tax service's reply, as
+/// downloads when held, else why not.
+fn files_section(fiscal_number: &str, doc_hex: &str, d: &DocumentView, kinds: &[String]) -> String {
+    let has = |kind: &str| kinds.iter().any(|k| k == kind);
+    let link = |seg: &str, label: &str| {
+        format!(
+            "<a href=\"/kasa/{}/chek/{}/{}\">{}</a>",
+            esc(fiscal_number),
+            esc(doc_hex),
+            esc(seg),
+            esc(label)
+        )
+    };
+    let xml = if has("PAYLOAD_XML") {
+        link("xml", "Завантажити XML документа")
+    } else {
+        esc("XML немає: документ ще не підписано")
+    };
+    let reply = if has("KVT1_RAW") {
+        link("kvytantsiia", "Завантажити квитанцію ДПС (.p7s)")
+    } else {
+        esc(no_reply_reason(&d.state))
+    };
+    format!(
+        "<h2>Файли</h2><section class=\"card\"><dl><dt>XML документа</dt><dd>{xml}</dd>\
+         <dt>Відповідь ДПС</dt><dd>{reply}</dd></dl><p class=\"small\">XML — документ у тому \
+         вигляді, в якому його підписано; він зберігається з моменту підпису для кожного \
+         документа, онлайн і офлайн. Квитанція ДПС — підписана відповідь податкової, її \
+         зберігають, щойно ДПС підтвердила документ (для офлайн-документа — після досилання).</p>\
+         </section>"
+    )
+}
+
+/// `GET /kasa/:fn/chek/:doc/:file` — a stored file of the document as a download
+/// ([`RECEIPT_FILES`]): `xml` — the document's XML, `kvytantsiia` — the tax service's reply.
+pub(super) async fn receipt_file(
+    State(st): State<AdminUiState>,
+    Path((fiscal_number, doc_hex, file)): Path<(String, String, String)>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(sess) = session(&st, &headers) else {
+        return to_login();
+    };
+    if let Err(r) = known_register(&st, &sess.csrf, &fiscal_number).await {
+        return r;
+    }
+    let Some((_, kind, content_type, prefix, ext)) =
+        RECEIPT_FILES.iter().find(|(seg, ..)| *seg == file)
+    else {
+        return not_found(&sess.csrf, "Такого файлу немає.");
+    };
+    let Some(doc_id) = unhex16(&doc_hex) else {
+        return not_found(&sess.csrf, "Такого документа немає.");
+    };
+    let d = match register_views::document(&st.inner.main, &fiscal_number, &doc_id).await {
+        Ok(Some(d)) => d,
+        Ok(None) => return not_found(&sess.csrf, "Такого документа немає."),
+        Err(e) => return internal_error("document", &e),
+    };
+    let content =
+        match register_views::document_file(&st.inner.main, &fiscal_number, &doc_id, kind).await {
+            Ok(Some(c)) => c,
+            Ok(None) => {
+                let why = if *kind == "PAYLOAD_XML" {
+                    "XML цього документа немає: документ ще не підписано."
+                } else {
+                    no_reply_reason(&d.state)
+                };
+                return not_found(&sess.csrf, why);
+            }
+            Err(e) => return internal_error("document_files", &e),
+        };
+    // A safe file name: the register's digits and letters only, and the local number.
+    let safe_fn: String = fiscal_number
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .collect();
+    let disposition = format!(
+        "attachment; filename=\"{prefix}-{safe_fn}-{}.{ext}\"",
+        d.lnd
+    );
+    (
+        [
+            (
+                axum::http::header::CONTENT_TYPE,
+                (*content_type).to_string(),
+            ),
+            (axum::http::header::CONTENT_DISPOSITION, disposition),
+        ],
+        content,
+    )
+        .into_response()
 }
 
 // ───────────────────────────── period report ─────────────────────────────
