@@ -65,6 +65,8 @@ pub struct TelemetryHandle {
     pub crashes_dir: PathBuf,
     /// The registry in force — the cashiers' key end dates (`key_expires_in_days`).
     pub registry: Option<crate::runtime::bindings::RegistryHandle>,
+    /// `[backup]` — whether copies are made, how often, where (`gateway.backup`).
+    pub backup: crate::config::BackupCfg,
 }
 
 impl TelemetryHandle {
@@ -87,6 +89,7 @@ impl TelemetryHandle {
             started_at,
             secure_db_path: cfg.database.secure_db_path.clone(),
             registry: None,
+            backup: cfg.backup.clone(),
             db_path,
         }
     }

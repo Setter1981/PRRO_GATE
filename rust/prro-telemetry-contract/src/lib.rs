@@ -27,6 +27,11 @@
 //!
 //! Every field marked "level 2" is `null` (or absent, for `cases`) at level 1. Every figure
 //! the gateway could not read is `null` — a report never fails over one.
+//!
+//! # Compatibility
+//! Fields are only ever ADDED, as optional (`#[serde(default)]`): an older sender omits them
+//! (the reader sees `null` = "not measured", never "bad"), an older reader ignores them.
+//! `SCHEMA_VERSION` changes only when a field is removed or its meaning changes.
 
 use std::collections::BTreeMap;
 
@@ -123,6 +128,25 @@ pub struct Gateway {
     pub git_sha: Option<String>,
     pub started_at: String,
     pub uptime_s: u64,
+    /// The database backups (`[backup]`); `null` from a sender that does not report them.
+    #[serde(default)]
+    pub backup: Option<Backup>,
+    /// Breaches the ledger check found at its last run in this process; `null` = not measured
+    /// (production runs no ledger check today — `problems::journal::LedgerCheck`).
+    #[serde(default)]
+    pub ledger_violations: Option<u64>,
+}
+
+/// The gateway's database backups.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Backup {
+    /// `[backup] enabled`.
+    pub enabled: bool,
+    /// The interval between copies, seconds (as the gateway clamps it).
+    pub interval_s: u64,
+    /// Seconds since the OLDER of the newest good copies of the main and the secure database;
+    /// `null` when either has none yet (or backups are off).
+    pub last_age_s: Option<u64>,
 }
 
 /// This PC. Every field `null` when it could not be read.
@@ -193,12 +217,21 @@ pub struct Register {
     pub node_mode: String,
     pub shift_state: String,
     pub free_offline_codes: u64,
+    /// Offline seconds this calendar month (UTC), against the 168 h monthly limit.
     pub offline_seconds_this_month: u64,
     pub held_documents: u64,
     pub oldest_non_terminal_age_s: Option<u64>,
     /// Not read today (the key is not opened for a report): always `null` in schema 1 senders
     /// that cannot read it.
     pub key_expires_in_days: Option<i64>,
+    /// Seconds since the register's current shift was opened (24 h limit); `null` when no
+    /// shift is open.
+    #[serde(default)]
+    pub shift_age_s: Option<u64>,
+    /// Seconds the register's current offline session has lasted (36 h limit); `null` when
+    /// none is open.
+    #[serde(default)]
+    pub offline_session_age_s: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -524,6 +557,66 @@ mod tests {
         );
         let a: Advice = serde_json::from_str("{}").unwrap();
         assert_eq!(a, Advice::default());
+    }
+
+    const OLD_REGISTER: &str = r#"{"ordinal":1,"fiscal_number":"4000000001","mode":"production",
+        "node_mode":"ONLINE","shift_state":"OPENED","free_offline_codes":5,
+        "offline_seconds_this_month":0,"held_documents":0,"oldest_non_terminal_age_s":null,
+        "key_expires_in_days":null}"#;
+
+    fn envelope(gateway_extra: &str, register: &str) -> String {
+        format!(
+            r#"{{"schema_version":1,"consent_level":1,"install_id":"ab","seq":3,
+                "sent_at":"2026-12-11T10:00:00Z",
+                "period":{{"from":"2026-12-11T09:45:00Z","to":"2026-12-11T10:00:00Z"}},
+                "gateway":{{"version":"0.1.0","git_sha":null,"started_at":"2026-12-11T08:00:00Z",
+                           "uptime_s":7200{gateway_extra}}},
+                "registers":[{register}]}}"#
+        )
+    }
+
+    #[test]
+    fn a_report_from_a_sender_without_the_health_figures_reads_them_as_not_measured() {
+        let r: Report = serde_json::from_str(&envelope("", OLD_REGISTER)).unwrap();
+        assert_eq!(r.gateway.backup, None);
+        assert_eq!(r.gateway.ledger_violations, None);
+        assert_eq!(r.registers[0].shift_age_s, None);
+        assert_eq!(r.registers[0].offline_session_age_s, None);
+    }
+
+    #[test]
+    fn the_health_figures_round_trip_and_unknown_fields_beside_them_are_ignored() {
+        let register = OLD_REGISTER.replace(
+            "\"key_expires_in_days\":null",
+            "\"key_expires_in_days\":null,\"shift_age_s\":82800,\
+             \"offline_session_age_s\":3600,\"a_later_figure\":7",
+        );
+        let gateway = r#","backup":{"enabled":true,"interval_s":3600,"last_age_s":120,
+                            "a_later_flag":false},"ledger_violations":0"#;
+        let r: Report = serde_json::from_str(&envelope(gateway, &register)).unwrap();
+        assert_eq!(r.registers[0].shift_age_s, Some(82_800));
+        assert_eq!(r.registers[0].offline_session_age_s, Some(3_600));
+        assert_eq!(
+            r.gateway.backup,
+            Some(Backup {
+                enabled: true,
+                interval_s: 3_600,
+                last_age_s: Some(120)
+            })
+        );
+        assert_eq!(r.gateway.ledger_violations, Some(0));
+        let text = serde_json::to_string(&r).unwrap();
+        let back: Report = serde_json::from_str(&text).unwrap();
+        assert_eq!(back, r, "round trip");
+        // Absent figures are sent as `null` (never left out, never a made-up zero).
+        let mut none = r.clone();
+        none.registers[0].shift_age_s = None;
+        none.gateway.backup = None;
+        let v: serde_json::Value = serde_json::to_value(&none).unwrap();
+        let null = Some(&serde_json::Value::Null);
+        assert_eq!(v["registers"][0].get("shift_age_s"), null);
+        assert_eq!(v["gateway"].get("backup"), null);
+        assert_eq!(v["gateway"]["ledger_violations"], 0);
     }
 
     #[test]

@@ -34,6 +34,9 @@ pub const META_STARTS: &str = "run.starts";
 pub const MAX_STARTS: usize = 100;
 /// `gateway_meta` key: the last crash record the journal has read.
 pub const META_CRASH_SEEN: &str = "problems.crash_seen";
+/// `gateway_meta` key: the plugged-in ledger check's last successful run — JSON
+/// `{"at": RFC 3339, "violations": n}`. Never written when no check is plugged in (production).
+pub const META_LEDGER_CHECK: &str = "problems.ledger_check";
 /// Audit rows read per batch, and batches per tick (history is read in steps).
 pub const AUDIT_BATCH: i64 = 2000;
 pub const AUDIT_BATCHES_PER_TICK: usize = 10;
@@ -618,6 +621,12 @@ impl Journal {
         if let Some(check) = &self.ledger_check {
             match check.findings(&self.pool).await {
                 Ok(findings) => {
+                    // The count, for the telemetry report (`ledger_violations`).
+                    let last = serde_json::json!({
+                        "at": crate::telemetry::rfc3339(now),
+                        "violations": findings.len(),
+                    });
+                    store::meta_set(&self.pool, META_LEDGER_CHECK, &last.to_string()).await?;
                     for f in findings {
                         let Some(kind) = token_any(&f.kind) else {
                             continue;

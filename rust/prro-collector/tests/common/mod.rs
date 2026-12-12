@@ -274,6 +274,8 @@ pub fn register(ordinal: u32, fiscal: &str, node_mode: &str) -> c::Register {
         held_documents: 0,
         oldest_non_terminal_age_s: None,
         key_expires_in_days: None,
+        shift_age_s: Some(2 * 3_600),
+        offline_session_age_s: None,
     }
 }
 
@@ -300,6 +302,12 @@ pub fn report(id: &str, seq: u64, version: &str) -> c::Report {
             git_sha: Some("4707264e".into()),
             started_at: "2026-12-14T06:00:00Z".into(),
             uptime_s: 7_200,
+            backup: Some(c::Backup {
+                enabled: true,
+                interval_s: 3_600,
+                last_age_s: Some(1_200),
+            }),
+            ledger_violations: None,
         },
         host: c::Host {
             os_family: "windows".into(),

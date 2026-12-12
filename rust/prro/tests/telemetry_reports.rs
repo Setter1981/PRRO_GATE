@@ -432,6 +432,20 @@ async fn level_1_carries_numbers_never_content_or_cashier_data_and_the_page_show
     let (id, _) = prro::telemetry::install_identity(&g.main).await.unwrap();
     assert!(page.contains(&id), "the installation id is shown");
     assert!(!page.contains(&secret), "the secret never is");
+    // The health figures are in the bytes and so on the page — `null` where not measured.
+    for figure in [
+        "shift_age_s",
+        "offline_session_age_s",
+        "backup",
+        "ledger_violations",
+    ] {
+        assert!(
+            shown.contains(&format!("&quot;{figure}&quot;")),
+            "{figure} on the page"
+        );
+    }
+    assert!(v["registers"][0]["shift_age_s"].is_null(), "no shift open");
+    assert!(v["gateway"]["ledger_violations"].is_null(), "not measured");
 }
 
 #[tokio::test]
@@ -717,6 +731,263 @@ async fn a_panic_and_a_stale_companion_reach_the_journal_and_the_report() {
         (mirror["component"].clone(), mirror["stale"].clone()),
         ("webcheck-mirror".into(), true.into())
     );
+}
+
+// ── the health figures ───────────────────────────────────────────────────────────────────────
+
+const SHIFT: [u8; 16] = [0x51; 16];
+const SESSION: [u8; 16] = [0x0F; 16];
+/// The shift opened (its SHIFT_OPEN's `business_ts`).
+const OPENED: &str = "2026-12-10T08:00:00Z";
+/// The current offline session opened; an earlier one this month lasted 2 h.
+const OFFLINE_FROM: &str = "2026-12-11T05:00:00Z";
+
+fn at(s: &str) -> DateTime<Utc> {
+    DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc)
+}
+
+/// A register with an open shift (opened at [`OPENED`]) and an open offline session (since
+/// [`OFFLINE_FROM`]), plus a closed 2 h session earlier this month.
+async fn seed_open_shift_offline(g: &Gw) {
+    fn_repo::insert(
+        &g.main,
+        &NewFnConfig {
+            fiscal_number: FN.into(),
+            tax_number: "12345678".into(),
+            vat_payer_inn: None,
+            fiscal_mode: FiscalMode::Prod,
+            org_name: None,
+            point_name: None,
+            org_address: None,
+            tsp_enabled: false,
+            offline_enabled: true,
+            national_check_enabled: false,
+            min_offline_codes: 0,
+            max_offline_codes: 0,
+        },
+    )
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO shifts (shift_id, fiscal_number, serial, state, open_mode, \
+             opened_by_cashier_id) VALUES (?, ?, 1, 'OPENED', 'ONLINE', ?)",
+    )
+    .bind(&SHIFT[..])
+    .bind(FN)
+    .bind(CASHIER_TIN)
+    .execute(&g.main)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO fiscal_documents (document_id, request_id, fiscal_number, shift_id, lnd, \
+             doc_type, state, backend_profile_id, transport_profile_id, fs_mode, business_ts, \
+             payload_json, payload_sha256_canonical) \
+         VALUES (?, ?, ?, ?, 1, 'SHIFT_OPEN', 'ACK', 'b', 't', 'ONLINE', ?, '{}', ?)",
+    )
+    .bind(&[0xD1u8; 16][..])
+    .bind(&[0xE1u8; 16][..])
+    .bind(FN)
+    .bind(&SHIFT[..])
+    .bind(OPENED)
+    .bind(&[0u8; 32][..])
+    .execute(&g.main)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO node_state (fiscal_number, mode, shift_state, current_shift_id, \
+             current_offline_session_id, next_lnd) VALUES (?, 'OFFLINE', 'OPENED', ?, ?, 2)",
+    )
+    .bind(FN)
+    .bind(&SHIFT[..])
+    .bind(&SESSION[..])
+    .execute(&g.main)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO offline_sessions (offline_session_id, fiscal_number, state, opened_at, \
+             closed_at) VALUES (?, ?, 'CLOSED', '2026-12-02T10:00:00Z', '2026-12-02T12:00:00Z')",
+    )
+    .bind(&[0x0Eu8; 16][..])
+    .bind(FN)
+    .execute(&g.main)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO offline_sessions (offline_session_id, fiscal_number, state, opened_at) \
+         VALUES (?, ?, 'OPEN', ?)",
+    )
+    .bind(&SESSION[..])
+    .bind(FN)
+    .bind(OFFLINE_FROM)
+    .execute(&g.main)
+    .await
+    .unwrap();
+}
+
+async fn report_at(g: &Gw, now: DateTime<Utc>) -> prro_telemetry_contract::Report {
+    prro::telemetry::build::build(
+        &g.main,
+        prro::telemetry::build::Inputs {
+            handle: &g.handle,
+            level: 1,
+            now,
+            refusals_before: &Default::default(),
+            clock: None,
+        },
+    )
+    .await
+    .unwrap()
+    .report
+}
+
+/// A snapshot file as the backup loop names it (`<label>-YYYYMMDD-HHMMSS-<8hex>.db`).
+fn snapshot(dir: &std::path::Path, label: &str, t: DateTime<Utc>) {
+    std::fs::create_dir_all(dir).unwrap();
+    let name = format!("{label}-{}-0badf00d.db", t.format("%Y%m%d-%H%M%S"));
+    std::fs::write(dir.join(name), b"x").unwrap();
+}
+
+#[tokio::test]
+async fn shift_age_and_offline_session_length_are_the_budgets_the_write_path_enforces() {
+    let g = gateway("http://127.0.0.1:9", "").await;
+    seed_open_shift_offline(&g).await;
+    let now = at(OPENED) + Duration::hours(23) + Duration::minutes(30);
+    let r = report_at(&g, now).await;
+    let reg = &r.registers[0];
+    assert_eq!(reg.shift_age_s, Some(23 * 3600 + 1800));
+    assert_eq!(
+        reg.offline_session_age_s,
+        Some(u64::try_from((now - at(OFFLINE_FROM)).num_seconds()).unwrap())
+    );
+    assert_eq!(
+        reg.offline_seconds_this_month,
+        2 * 3600 + u64::try_from((now - at(OFFLINE_FROM)).num_seconds()).unwrap(),
+        "the closed session's 2 h plus the open one, recomputed like the gate does"
+    );
+    // The SAME numbers the admission gate refuses on.
+    let b = prro::services::time_budget::compute_budgets_for_fn(
+        &g.main,
+        &prro::services::time_budget::FixedClock::new(now),
+        FN,
+    )
+    .await
+    .unwrap();
+    assert_eq!(reg.shift_age_s, b.shift_seconds.map(|s| s as u64));
+    assert_eq!(reg.offline_session_age_s, b.session_seconds.map(|s| s as u64));
+
+    // Back online: the session is over — no session length, the month keeps it.
+    sqlx::query(
+        "UPDATE offline_sessions SET state = 'CLOSED', closed_at = ? WHERE offline_session_id = ?",
+    )
+    .bind("2026-12-11T07:00:00Z")
+    .bind(&SESSION[..])
+    .execute(&g.main)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE node_state SET mode = 'ONLINE', current_offline_session_id = NULL")
+        .execute(&g.main)
+        .await
+        .unwrap();
+    let reg = report_at(&g, now).await.registers[0].clone();
+    assert_eq!(reg.offline_session_age_s, None, "online: no session length");
+    assert_eq!(reg.offline_seconds_this_month, 4 * 3600, "2 h + 05:00–07:00");
+    assert!(reg.shift_age_s.is_some(), "the shift is still open");
+
+    // The Z: the shift is closed (its id stays in node_state until the next open) — no age.
+    sqlx::query("UPDATE node_state SET shift_state = 'CLOSED'")
+        .execute(&g.main)
+        .await
+        .unwrap();
+    let reg = report_at(&g, now + Duration::hours(5)).await.registers[0].clone();
+    assert_eq!(reg.shift_age_s, None, "a closed shift has no age");
+    assert_eq!(reg.offline_session_age_s, None);
+}
+
+#[tokio::test]
+async fn backup_age_is_the_older_of_the_two_newest_copies_and_absent_without_one() {
+    let mut g = gateway("http://127.0.0.1:9", "").await;
+    let dir = g.dir.path().join("backups");
+    g.handle.backup.enabled = true;
+    g.handle.backup.dir = dir.clone();
+    g.handle.backup.interval_seconds = 600;
+    let now = at("2026-12-11T12:00:00Z");
+
+    let b = report_at(&g, now).await.gateway.backup.unwrap();
+    assert!(b.enabled && b.interval_s == 600);
+    assert_eq!(b.last_age_s, None, "enabled, no copy yet");
+
+    snapshot(&dir, "main", now - Duration::minutes(5));
+    let b = report_at(&g, now).await.gateway.backup.unwrap();
+    assert_eq!(b.last_age_s, None, "the secure database has no copy yet");
+
+    snapshot(&dir, "secure", now - Duration::minutes(40));
+    snapshot(&dir, "secure", now - Duration::minutes(25));
+    snapshot(&dir, "main", now - Duration::hours(3));
+    let b = report_at(&g, now).await.gateway.backup.unwrap();
+    assert_eq!(
+        b.last_age_s,
+        Some(25 * 60),
+        "the older of the NEWEST main (5 min) and newest secure (25 min)"
+    );
+
+    g.handle.backup.enabled = false;
+    let b = report_at(&g, now).await.gateway.backup.unwrap();
+    assert!(!b.enabled);
+    assert_eq!(b.last_age_s, None, "backups off: no age");
+}
+
+struct TwoBreaches;
+
+#[async_trait::async_trait]
+impl prro::problems::journal::LedgerCheck for TwoBreaches {
+    async fn findings(
+        &self,
+        _: &SqlitePool,
+    ) -> Result<Vec<prro::problems::journal::LedgerFinding>, String> {
+        Ok(["StuckSending", "SeedMismatch"]
+            .into_iter()
+            .map(|k| prro::problems::journal::LedgerFinding {
+                kind: k.into(),
+                fiscal_number: None,
+            })
+            .collect())
+    }
+}
+
+#[tokio::test]
+async fn ledger_violations_are_what_the_plugged_in_check_found_in_this_run_else_not_measured() {
+    let g = gateway("http://127.0.0.1:9", "").await;
+    let now = g.started + Duration::minutes(10);
+    let journal = |check: Option<Arc<dyn prro::problems::journal::LedgerCheck>>| {
+        let j = Journal::new(
+            g.main.clone(),
+            Thresholds::from_cfg(&prro::config::ProblemsCfg::default()),
+            Arc::new(prro::services::time_budget::FixedClock::new(now)),
+        );
+        match check {
+            Some(c) => j.with_ledger_check(c),
+            None => j,
+        }
+    };
+    // Production: no check plugged in — nothing measured.
+    journal(None).tick().await.unwrap();
+    assert_eq!(report_at(&g, now).await.gateway.ledger_violations, None);
+
+    journal(Some(Arc::new(TwoBreaches))).tick().await.unwrap();
+    assert_eq!(report_at(&g, now).await.gateway.ledger_violations, Some(2));
+
+    // A count left by an earlier run of the process is not this run's measurement.
+    prro::problems::store::meta_set(
+        &g.main,
+        prro::problems::journal::META_LEDGER_CHECK,
+        &format!(
+            r#"{{"at":"{}","violations":5}}"#,
+            prro::telemetry::rfc3339(g.started - Duration::hours(1))
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(report_at(&g, now).await.gateway.ledger_violations, None);
 }
 
 // ── admin page helpers ───────────────────────────────────────────────────────────────────────

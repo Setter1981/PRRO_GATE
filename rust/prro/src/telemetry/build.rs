@@ -13,6 +13,7 @@ use sqlx::SqlitePool;
 
 use super::{companions, crash, logs, rfc3339, sysinfo, TelemetryHandle};
 use crate::problems::{safe_code, store, tally};
+use crate::services::time_budget;
 
 /// Upper bounds of the online-sale latency histogram (ms).
 pub const LATENCY_BOUNDS_MS: [u64; 6] = [250, 500, 1000, 2000, 5000, 10_000];
@@ -99,10 +100,10 @@ pub async fn build(pool: &SqlitePool, i: Inputs<'_>) -> anyhow::Result<Built> {
         .collect();
     let mut registers = Vec::new();
     for (n, (fiscal_number, mode)) in regs.iter().enumerate() {
-        let node: Option<(String, String, i64)> = sqlx::query_as(
-            "SELECT mode, shift_state, current_month_offline_seconds FROM node_state \
-             WHERE fiscal_number = ?",
-        )
+        // (`node_state.current_month_offline_seconds` has no writer — the month is recomputed
+        // from the sessions below.)
+        let node: Option<(String, String)> =
+            sqlx::query_as("SELECT mode, shift_state FROM node_state WHERE fiscal_number = ?")
         .bind(fiscal_number)
         .fetch_optional(pool)
         .await?;
@@ -131,8 +132,19 @@ pub async fn build(pool: &SqlitePool, i: Inputs<'_>) -> anyhow::Result<Built> {
         .bind(fiscal_number)
         .fetch_one(pool)
         .await?;
-        let (node_mode, shift_state, offline_secs) =
-            node.unwrap_or_else(|| ("UNKNOWN".into(), "UNKNOWN".into(), 0));
+        let (node_mode, shift_state) =
+            node.unwrap_or_else(|| ("UNKNOWN".into(), "UNKNOWN".into()));
+        // The time budgets the write path's admission gate enforces (24 h shift, 36 h offline
+        // session, 168 h offline a month) — the SAME reader, at the report's `now`. Pure
+        // SELECTs on the pool: no write transaction, no register lease.
+        let budgets = time_budget::compute_budgets_for_fn(
+            pool,
+            &time_budget::FixedClock::new(i.now),
+            fiscal_number,
+        )
+        .await
+        .ok();
+        let secs = |s: Option<i64>| s.and_then(|s| u64::try_from(s).ok());
         registers.push(c::Register {
             ordinal: u32::try_from(n + 1).unwrap_or(u32::MAX),
             fiscal_number: num_token(fiscal_number).unwrap_or_default(),
@@ -140,7 +152,7 @@ pub async fn build(pool: &SqlitePool, i: Inputs<'_>) -> anyhow::Result<Built> {
             node_mode: tok(&node_mode),
             shift_state: tok(&shift_state),
             free_offline_codes: u64::try_from(free).unwrap_or(0),
-            offline_seconds_this_month: u64::try_from(offline_secs).unwrap_or(0),
+            offline_seconds_this_month: secs(budgets.and_then(|b| b.month_seconds)).unwrap_or(0),
             held_documents: u64::try_from(held).unwrap_or(0),
             oldest_non_terminal_age_s: oldest.as_deref().and_then(|t| age_secs(i.now, t)),
             key_expires_in_days: h
@@ -152,6 +164,11 @@ pub async fn build(pool: &SqlitePool, i: Inputs<'_>) -> anyhow::Result<Built> {
                         .and_then(|b| b.soonest_key_expiry())
                 })
                 .map(|t| (t - i.now).num_days()),
+            // `node_state.current_shift_id` outlives a Z (only the next open overwrites it):
+            // the age counts only while the shift is not closed.
+            shift_age_s: secs(budgets.and_then(|b| b.shift_seconds))
+                .filter(|_| crate::admin_ui::glossary::shift_is_open(&shift_state)),
+            offline_session_age_s: secs(budgets.and_then(|b| b.session_seconds)),
         });
     }
 
@@ -439,6 +456,8 @@ pub async fn build(pool: &SqlitePool, i: Inputs<'_>) -> anyhow::Result<Built> {
             git_sha: crate::problems::git_sha().map(str::to_string),
             started_at: rfc3339(h.started_at),
             uptime_s: u64::try_from((i.now - h.started_at).num_seconds()).unwrap_or(0),
+            backup: Some(backup(&h.backup, i.now)),
+            ledger_violations: ledger_violations(pool, h.started_at).await?,
         },
         host: sysinfo::host(&h.db_path, level2),
         process,
@@ -462,6 +481,50 @@ pub async fn build(pool: &SqlitePool, i: Inputs<'_>) -> anyhow::Result<Built> {
         crash_seen,
         user_report_seen,
     })
+}
+
+/// The backups: the newest good copy of each database is its newest snapshot file (a file
+/// exists only after its integrity check passed — `db::backup::latest_snapshot`); the age is
+/// that of the OLDER of the two, `None` while either has none. Reads the directory only.
+fn backup(cfg: &crate::config::BackupCfg, now: DateTime<Utc>) -> c::Backup {
+    let last_age_s = if cfg.enabled {
+        ["main", "secure"]
+            .iter()
+            .map(|label| crate::db::backup::latest_snapshot(&cfg.dir, label).map(|(t, _)| t))
+            .collect::<Option<Vec<_>>>()
+            .and_then(|stamps| stamps.into_iter().min())
+            // A clock set back reads as a fresh copy (0), never as "no copy".
+            .and_then(|oldest| u64::try_from((now - oldest.and_utc()).num_seconds().max(0)).ok())
+    } else {
+        None
+    };
+    c::Backup {
+        enabled: cfg.enabled,
+        interval_s: cfg.clamped_interval_seconds().0,
+        last_age_s,
+    }
+}
+
+/// What the ledger check plugged into the journal found at its last run IN THIS PROCESS
+/// (`problems::journal::META_LEDGER_CHECK`); `None` — not measured (production plugs none in).
+async fn ledger_violations(
+    pool: &SqlitePool,
+    started_at: DateTime<Utc>,
+) -> sqlx::Result<Option<u64>> {
+    let Some(text) = store::meta_get(pool, crate::problems::journal::META_LEDGER_CHECK).await?
+    else {
+        return Ok(None);
+    };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return Ok(None);
+    };
+    let at = v["at"]
+        .as_str()
+        .and_then(|t| DateTime::parse_from_rfc3339(t).ok())
+        .map(|t| t.with_timezone(&Utc));
+    Ok(at
+        .filter(|at| *at >= started_at)
+        .and_then(|_| v["violations"].as_u64()))
 }
 
 async fn doc_ref(pool: &SqlitePool, doc: &[u8]) -> sqlx::Result<Option<c::DocRef>> {
