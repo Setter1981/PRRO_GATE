@@ -40,6 +40,18 @@
 //! | `PRRO_LIVE_EXPERIMENT_OFFLINE_CODE` | E2, one of the two | an UNUSED offline code the register already holds |
 //! | `PRRO_LIVE_EXPERIMENT_ALLOW_CODE_REQUEST` | E2, one of the two | `1` = no code given: E2 first requests ONE code (T=112, `SIZE='1'`) |
 //! | `PRRO_LIVE_EXPERIMENT_Z_SUM_KOP` / `_Z_SELL_COUNT` | cleanup only | totals of the shift being closed |
+//! | `PRRO_LIVE_EXPERIMENT_KEY2_PATH` / `_KEY2_PASS` | E9 only | the second cashier's key (password never logged) |
+//! | `PRRO_LIVE_EXPERIMENT_OFFLINE_CODES` | E3a/E3b/E4/E6 | unused offline codes, comma-separated (E3a/E4/E6: or the code request) |
+//! | `PRRO_LIVE_EXPERIMENT_CODE_COUNT` | no | codes per request, 1..=10, default 6 |
+//! | `PRRO_LIVE_EXPERIMENT_BACKDATE_TS` | E3b only | Kyiv `YYYYMMDDHHMMSS`, after the server's last document, ≥60 s ago |
+//! | `PRRO_LIVE_EXPERIMENT_SHIFT_SALES` | E3b only | 1.00 UAH sales already in the open shift (E3a's LEFT line) |
+//! | `PRRO_LIVE_EXPERIMENT_E4_WAIT_S` | no | E4's pause, 1..=900 s, default 600 |
+//! | `PRRO_LIVE_EXPERIMENT_E6_NUMBERING` | no | `protocol` (default) or `production` |
+//!
+//! Offline documents are built as production signs them (`stage_sign` B9): the code in
+//! `<MAC ID='…'>` inside the signed bytes and as the wire `id_offline` (BEGIN, offline
+//! shift open, offline sale, offline Z); the END is online-shaped (bare `<MAC>`, no code),
+//! as the drain mints it.  The envelope `date_time` is always the document's own `<TS>`.
 //!
 //! ## Numbering, chain, time (all documents)
 //!
@@ -101,6 +113,14 @@ const ENV_Z_NO: &str = "PRRO_LIVE_EXPERIMENT_Z_NO";
 const ENV_E5_SALES: &str = "PRRO_LIVE_EXPERIMENT_E5_SALES";
 const ENV_OFFLINE_CODE: &str = "PRRO_LIVE_EXPERIMENT_OFFLINE_CODE";
 const ENV_ALLOW_CODE_REQUEST: &str = "PRRO_LIVE_EXPERIMENT_ALLOW_CODE_REQUEST";
+const ENV_KEY2_PATH: &str = "PRRO_LIVE_EXPERIMENT_KEY2_PATH";
+const ENV_KEY2_PASS: &str = "PRRO_LIVE_EXPERIMENT_KEY2_PASS";
+const ENV_OFFLINE_CODES: &str = "PRRO_LIVE_EXPERIMENT_OFFLINE_CODES";
+const ENV_CODE_COUNT: &str = "PRRO_LIVE_EXPERIMENT_CODE_COUNT";
+const ENV_BACKDATE_TS: &str = "PRRO_LIVE_EXPERIMENT_BACKDATE_TS";
+const ENV_SHIFT_SALES: &str = "PRRO_LIVE_EXPERIMENT_SHIFT_SALES";
+const ENV_E4_WAIT_S: &str = "PRRO_LIVE_EXPERIMENT_E4_WAIT_S";
+const ENV_E6_NUMBERING: &str = "PRRO_LIVE_EXPERIMENT_E6_NUMBERING";
 const ENV_Z_SUM_KOP: &str = "PRRO_LIVE_EXPERIMENT_Z_SUM_KOP";
 const ENV_Z_SELL_COUNT: &str = "PRRO_LIVE_EXPERIMENT_Z_SELL_COUNT";
 
@@ -142,6 +162,21 @@ const E2_CAP: u32 = PREFLIGHT_RPCS + 1 + 1 + 1 + 1 + 1 + CLOSING_RPCS + END_RPCS
 /// E2 when it first requests one offline code: + T=112 + the `lastChk` after it.
 const E2_CAP_WITH_CODE_REQUEST: u32 = E2_CAP + 2;
 const CLEANUP_CAP: u32 = PREFLIGHT_RPCS + CLOSING_RPCS + END_RPCS;
+/// A code request: T=112 + the `lastChk` after it.
+const CODE_REQUEST_RPCS: u32 = 2;
+/// E9's closing may send a second Z (key 1) after a refused Z (key 2): `lastChk` + Z.
+const Z_FALLBACK_RPCS: u32 = 2;
+/// E9: preflight, shift open, S1, `lastChk`, S2, `statusRro`, closing (+ second Z).
+const E9_CAP: u32 = PREFLIGHT_RPCS + 1 + 1 + 1 + 1 + 1 + CLOSING_RPCS + Z_FALLBACK_RPCS;
+/// E3a: preflight, [code request], shift open, sale, final `statusRro` + `lastChk`.
+const E3A_CAP: u32 = PREFLIGHT_RPCS + 1 + 1 + 2;
+/// E3b: preflight, BEGIN, sale 1, sale 2, END, closing (+ END).
+const E3B_CAP: u32 = PREFLIGHT_RPCS + 4 + CLOSING_RPCS + END_RPCS;
+/// E4: preflight, [code request], shift open, online sale, BEGIN, sale 1, `lastChk`,
+/// sale 2, END, closing (+ END).
+const E4_CAP: u32 = PREFLIGHT_RPCS + 7 + CLOSING_RPCS + END_RPCS;
+/// E6: preflight, [code request], BEGIN, shift open, sale, Z, END, closing (+ END).
+const E6_CAP: u32 = PREFLIGHT_RPCS + 5 + CLOSING_RPCS + END_RPCS;
 
 // ─── Pure helpers (offline unit tests at the bottom) ──────────────────────────
 
@@ -630,15 +665,261 @@ fn boundary_xml(
     build_canonical_xml(&doc).map_err(|e| e.to_string())
 }
 
+/// The documents the offline experiments build through [`Run::build_doc`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DocKind {
+    ShiftOpen,
+    Sale,
+    Begin,
+    End,
+    Z {
+        z_no: u32,
+        sum_kop: i64,
+        sell_count: u32,
+    },
+}
+
+/// Unsigned XML of `kind` through the production builders; `code` = `<MAC ID>`.
+fn doc_xml(
+    kind: &DocKind,
+    fiscal_number: &str,
+    tn: &str,
+    ts: &str,
+    prev: Option<&[u8; 32]>,
+    di: u32,
+    code: Option<&str>,
+) -> Result<Vec<u8>, String> {
+    let z_no = match kind {
+        DocKind::Z { z_no, .. } => *z_no,
+        _ => 0,
+    };
+    let mut h = header(fiscal_number, tn, z_no, ts, prev);
+    h.mac_id = code.map(str::to_string);
+    match kind {
+        DocKind::ShiftOpen => build_canonical_xml(&CanonicalDoc::ShiftOpen(ShiftOpenPayload {
+            header: h,
+            opening_sum: 0,
+        }))
+        .map_err(|e| e.to_string()),
+        DocKind::Sale => {
+            let p = check_payload_from_json_for_testing(h, di, SALE_BODY_JSON, SALE_SUM_KOP, None)
+                .map_err(|e| e.to_string())?;
+            build_canonical_xml(&CanonicalDoc::Sell(p)).map_err(|e| e.to_string())
+        }
+        DocKind::Begin | DocKind::End => {
+            let p = OfflineSessionBoundaryPayload {
+                header: h,
+                local_number: di,
+            };
+            let doc = if *kind == DocKind::Begin {
+                CanonicalDoc::OfflineSessionBegin(p)
+            } else {
+                CanonicalDoc::OfflineSessionEnd(p)
+            };
+            build_canonical_xml(&doc).map_err(|e| e.to_string())
+        }
+        DocKind::Z {
+            sum_kop,
+            sell_count,
+            ..
+        } => z_report_xml_from_json_for_testing(h, di, &z_payload_json(*sum_kop, *sell_count)),
+    }
+}
+
+/// Log label, wire `local_number` and wire type of `kind` — production
+/// `stage_send::build_send_envelope` (shift open sends 0; BEGIN/END/shift open are
+/// ServiceChk, a sale Chk, a Z ZReport).
+fn wire_shape(kind: &DocKind, di: u32) -> (&'static str, i32, DpsCheckType) {
+    match kind {
+        DocKind::ShiftOpen => ("SHIFT_OPEN", 0, DpsCheckType::ServiceChk),
+        DocKind::Sale => ("SALE", di as i32, DpsCheckType::Chk),
+        DocKind::Begin => ("OFFLINE_BEGIN", di as i32, DpsCheckType::ServiceChk),
+        DocKind::End => ("OFFLINE_END", di as i32, DpsCheckType::ServiceChk),
+        DocKind::Z { .. } => ("Z_REPORT", di as i32, DpsCheckType::ZReport),
+    }
+}
+
+/// A certificate's subject key id as the tax service lists it (upper-case hex).
+fn key_id(cert_der: &[u8]) -> Result<String, String> {
+    prro_crypto::cms::envelope::cert_key_identifier(cert_der)
+        .map(|k| hex_lower(&k).to_ascii_uppercase())
+        .map_err(|e| format!("cannot compute the key's subject key id: {e:?}"))
+}
+
+/// Two key ids are the same key: hex digits only, any case, leading zeros ignored
+/// (the tax service, openssl and WebCheck print one id differently).
+fn same_key_id(a: &str, b: &str) -> bool {
+    let norm = |s: &str| -> String {
+        s.chars()
+            .filter(char::is_ascii_hexdigit)
+            .map(|c| c.to_ascii_uppercase())
+            .collect::<String>()
+            .trim_start_matches('0')
+            .to_string()
+    };
+    let (a, b) = (norm(a), norm(b));
+    !a.is_empty() && a == b
+}
+
+/// A comma-separated list of distinct offline codes, at least `min`.
+fn codes_checked(v: Option<&str>, min: usize) -> Result<Vec<String>, String> {
+    let Some(list) = v else {
+        return Err(format!("{ENV_OFFLINE_CODES} is not set"));
+    };
+    let mut codes = Vec::new();
+    for c in list.split(',').map(str::trim).filter(|c| !c.is_empty()) {
+        let c = offline_code_checked(Some(c))?;
+        if codes.contains(&c) {
+            return Err(format!("{ENV_OFFLINE_CODES} lists {c} twice"));
+        }
+        codes.push(c);
+    }
+    if codes.len() < min {
+        return Err(format!(
+            "{ENV_OFFLINE_CODES} has {} code(s), at least {min} needed",
+            codes.len()
+        ));
+    }
+    Ok(codes)
+}
+
+fn code_count_checked(v: Option<&str>) -> Result<u32, String> {
+    match v {
+        None => Ok(6),
+        Some(s) => match s.trim().parse::<u32>() {
+            Ok(n) if (1..=10).contains(&n) => Ok(n),
+            _ => Err(format!("{ENV_CODE_COUNT}={s:?} must be 1..=10")),
+        },
+    }
+}
+
+/// Where a several-code experiment's codes come from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CodesSource {
+    Given(Vec<String>),
+    /// Request this many (≥ the minimum) as the experiment's first step.
+    Request(u32),
+}
+
+fn codes_source_checked(
+    codes: Option<&str>,
+    allow_request: Option<&str>,
+    count: Option<&str>,
+    min: usize,
+) -> Result<CodesSource, String> {
+    if codes.is_some() {
+        return codes_checked(codes, min).map(CodesSource::Given);
+    }
+    if allow_request != Some("1") {
+        return Err(format!(
+            "{min} offline codes are needed: give them in {ENV_OFFLINE_CODES} (comma-separated) \
+             or set {ENV_ALLOW_CODE_REQUEST}=1 to request them first"
+        ));
+    }
+    let n = code_count_checked(count)?;
+    if (n as usize) < min {
+        return Err(format!(
+            "{ENV_CODE_COUNT}={n} is below the {min} codes needed"
+        ));
+    }
+    Ok(CodesSource::Request(n))
+}
+
+/// A Kyiv wall-clock `YYYYMMDDHHMMSS` as an instant.
+fn parse_kyiv_ts(s: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+    use chrono::TimeZone;
+    if s.len() != 14 || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let naive = chrono::NaiveDateTime::parse_from_str(s, "%Y%m%d%H%M%S").ok()?;
+    chrono_tz::Europe::Kiev
+        .from_local_datetime(&naive)
+        .single()
+        .map(|t| t.with_timezone(&chrono::Utc))
+}
+
+/// E3b's backdate: a valid Kyiv instant, later than the server's last document and at
+/// least 60 s before `now` (so sale 2 at +60 s is not in the future).
+fn backdate_checked(
+    v: Option<&str>,
+    server_last_ts: Option<&str>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<chrono::DateTime<chrono::Utc>, String> {
+    let Some(s) = v else {
+        return Err(format!(
+            "{ENV_BACKDATE_TS} is required (Kyiv YYYYMMDDHHMMSS)"
+        ));
+    };
+    let at = parse_kyiv_ts(s)
+        .ok_or_else(|| format!("{ENV_BACKDATE_TS}={s:?} is not a Kyiv YYYYMMDDHHMMSS"))?;
+    let last = server_last_ts
+        .and_then(parse_kyiv_ts)
+        .ok_or("the server's last document has no readable <TS>")?;
+    if at <= last {
+        return Err(format!(
+            "{ENV_BACKDATE_TS}={s} is not later than the server's last document ({})",
+            server_last_ts.unwrap_or_default()
+        ));
+    }
+    if at > now - chrono::Duration::seconds(60) {
+        return Err(format!(
+            "{ENV_BACKDATE_TS}={s} is not at least 60 s in the past"
+        ));
+    }
+    Ok(at)
+}
+
+fn e4_wait_checked(v: Option<&str>) -> Result<u64, String> {
+    match v {
+        None => Ok(600),
+        Some(s) => match s.trim().parse::<u64>() {
+            Ok(n) if (1..=900).contains(&n) => Ok(n),
+            _ => Err(format!("{ENV_E4_WAIT_S}={s:?} must be 1..=900")),
+        },
+    }
+}
+
+fn shift_sales_checked(v: Option<&str>) -> Result<u32, String> {
+    match v.map(|s| s.trim().parse::<u32>()) {
+        Some(Ok(n)) if n <= 1000 => Ok(n),
+        _ => Err(format!(
+            "{ENV_SHIFT_SALES} is required: the number of 1.00 UAH sales already in the open \
+             shift (E3a's log: shift_sales)"
+        )),
+    }
+}
+
+/// E6 numbering: the protocol's (`251051_(1).md` :101, :348 — shift open 0, then 1, 2, …
+/// after it) or production's (one counter per register; the shift open consumes a number
+/// but sends 0).  Returns the DIs of [BEGIN, SHIFT_OPEN, SALE, Z, END].
+fn e6_numbering(server_last_di: u32, production: bool) -> [u32; 5] {
+    let begin = server_last_di + 1;
+    if production {
+        [begin, 0, begin + 2, begin + 3, begin + 4]
+    } else {
+        [begin, 0, 1, 2, 3]
+    }
+}
+
 // ─── Live runtime ───────────────────────────────────────────────────────────
 
 fn env(name: &str) -> Option<String> {
     std::env::var(name).ok()
 }
 
+/// Which key signs: key 1 (`PRRO_LIVE_DPS_JKS_PATH`, always the shift opener and the
+/// read-RPC signer) or key 2 (`PRRO_LIVE_EXPERIMENT_KEY2_PATH`, E9 only).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Signer {
+    Key1,
+    Key2,
+}
+
 /// A signed document ready to send, with everything the log records about it.
 struct Built {
     kind: &'static str,
+    /// Subject key id of the key that signed (public; never key material).
+    signer_ski: String,
     di: u32,
     prev: Option<[u8; 32]>,
     unsigned_sha: [u8; 32],
@@ -705,6 +986,21 @@ struct Run {
     /// An END may be sent at closing: only after an accepted BEGIN, or in cleanup.
     may_need_end: bool,
     sales: Vec<SaleRec>,
+    /// The key `sign` uses now (key 1 unless an experiment switches).
+    signer: Signer,
+    session2: Option<SigningSession>,
+    ski1: String,
+    ski2: Option<String>,
+    /// Who signs the closing Z, and who signs a second Z after a clear refusal.
+    z_first: Signer,
+    z_fallback: Option<Signer>,
+    /// 1.00 UAH sales already in an open shift at preflight (E3b; from E3a's log).
+    prior_sales: u32,
+    /// `<TS>` of our shift open, for E3a's last line.
+    shift_open_ts: Option<String>,
+    /// At preflight: the server's last document's `<TS>` and the online flag.
+    server_last_ts: Option<String>,
+    server_online: Option<bool>,
 }
 
 impl Run {
@@ -748,6 +1044,7 @@ impl Run {
         }
         let session = SigningSession::from_extracted("live-experiment".to_string(), opened.key)
             .unwrap_or_else(|e| refuse(format!("signing session: {e:?}")));
+        let ski1 = key_id(session.cert_der()).unwrap_or_else(|e| refuse(e));
         Some(Run {
             name,
             fiscal_number,
@@ -768,7 +1065,47 @@ impl Run {
             shift_open_sent: false,
             may_need_end: false,
             sales: Vec::new(),
+            signer: Signer::Key1,
+            session2: None,
+            ski1,
+            ski2: None,
+            z_first: Signer::Key1,
+            z_fallback: None,
+            prior_sales: 0,
+            shift_open_ts: None,
+            server_last_ts: None,
+            server_online: None,
         })
+    }
+
+    /// E9: open the second key.  Panics — before any message — if it cannot be opened,
+    /// has no certificate, or is the same key (same subject key id) as key 1.
+    fn load_key2(&mut self) {
+        let name = self.name;
+        let refuse = |why: String| -> ! { panic!("{name} REFUSED before any message: {why}") };
+        let (Some(path), Some(pass)) = (env(ENV_KEY2_PATH), env(ENV_KEY2_PASS)) else {
+            refuse(format!("{ENV_KEY2_PATH} and {ENV_KEY2_PASS} are required"))
+        };
+        let bytes = std::fs::read(&path)
+            .unwrap_or_else(|e| refuse(format!("cannot read key 2: {}", e.kind())));
+        let opened = key_file::open(Path::new(&path), &bytes, &pass)
+            .unwrap_or_else(|e| refuse(format!("cannot open key 2: {e}")));
+        if let CertificateSource::Missing { expected } = &opened.certificate {
+            refuse(format!(
+                "key 2 has no certificate and none is at {}",
+                expected.display()
+            ));
+        }
+        let session = SigningSession::from_extracted("live-experiment-2".to_string(), opened.key)
+            .unwrap_or_else(|e| refuse(format!("key 2 signing session: {e:?}")));
+        let ski2 = key_id(session.cert_der()).unwrap_or_else(|e| refuse(e));
+        if same_key_id(&ski2, &self.ski1) {
+            refuse(format!(
+                "key 2 has the same subject key id as key 1 ({ski2}); E9 needs two cashiers"
+            ));
+        }
+        self.session2 = Some(session);
+        self.ski2 = Some(ski2);
     }
 
     fn note(&mut self, fields: &[(&str, String)]) {
@@ -917,10 +1254,17 @@ impl Run {
         mac_id: Option<String>,
         date_time: i64,
     ) -> Result<Built, String> {
+        let (session, signer_ski) = match self.signer {
+            Signer::Key1 => (&self.session, self.ski1.clone()),
+            Signer::Key2 => match (&self.session2, &self.ski2) {
+                (Some(s), Some(ski)) => (s, ski.clone()),
+                _ => return Err("key 2 is not loaded".into()),
+            },
+        };
         let signed = self
             .provider
             .sign_cms_detached(SignCmsRequest {
-                session: &self.session,
+                session,
                 canonical_xml: &xml,
                 profile: CmsProfile::Dstu4145WithGost34311Pb,
             })
@@ -928,6 +1272,7 @@ impl Run {
             .map_err(|e| format!("sign {kind}: {e:?}"))?;
         Ok(Built {
             kind,
+            signer_ski,
             di,
             prev,
             unsigned_sha: sha256(&xml),
@@ -966,6 +1311,7 @@ impl Run {
             ("event", "SEND".into()),
             ("label", label.into()),
             ("type", b.kind.into()),
+            ("signer_ski", b.signer_ski.clone()),
             ("di", b.di.to_string()),
             ("wire_local_number", b.envelope.local_number.to_string()),
             ("check_type", format!("{:?}", b.envelope.check_type)),
@@ -1046,9 +1392,13 @@ impl Run {
         }
         self.expected_tip = last.tip;
         self.server_last_di = summary.as_ref().and_then(|s| s.di);
+        self.server_last_ts = summary.as_ref().and_then(|s| s.ts.clone());
+        self.server_online = Some(status.online);
         if expect_open_shift {
             self.shift_open_sent = true;
             self.may_need_end = true;
+            // Numbering continues from the server's last document in the open shift.
+            self.last_accepted_di = self.server_last_di;
             let z = env(ENV_Z_NO);
             let z = z.as_deref().unwrap_or("");
             self.z_number = match z.trim().parse::<u32>() {
@@ -1099,6 +1449,7 @@ impl Run {
             )
             .await?;
         self.shift_open_sent = true;
+        self.shift_open_ts = Some(ts);
         let out = self.send("open shift", &b).await?;
         match out.answer {
             Answer::Ok(_) => {
@@ -1113,10 +1464,11 @@ impl Run {
         }
     }
 
-    /// E2 only, behind `PRRO_LIVE_EXPERIMENT_ALLOW_CODE_REQUEST=1`: ONE T=112 request for
-    /// ONE code (production `t112::build_t112_request`), then `lastChk` — the request moves
-    /// the chain, so the tip is re-read from the server, never assumed.
-    async fn request_one_code(&mut self) -> Result<String, String> {
+    /// Behind `PRRO_LIVE_EXPERIMENT_ALLOW_CODE_REQUEST=1` only: ONE T=112 request for
+    /// `size` codes (production `t112::build_t112_request`), then `lastChk` — the request
+    /// moves the chain, so the tip and the last DI are re-read from the server, never
+    /// assumed.  Fails (nothing further sent by the caller) on fewer than `min_needed`.
+    async fn request_codes(&mut self, size: u32, min_needed: usize) -> Result<Vec<String>, String> {
         use prro::transports::dps::t112::{build_t112_request, kyiv_comp_date_now};
         let di = self
             .server_last_di
@@ -1128,7 +1480,7 @@ impl Run {
             &self.fiscal_number,
             &self.tn,
             di,
-            1,
+            size,
             kyiv_comp_date_now(),
             &prev_hex,
         )
@@ -1150,7 +1502,8 @@ impl Run {
         let r = self.channel()?.ask_offline_codes(b.envelope.clone()).await;
         let mut fields: Vec<(&str, String)> = vec![
             ("event", "SEND".into()),
-            ("label", "E2 code request (SIZE 1)".into()),
+            ("label", format!("code request (SIZE {size})")),
+            ("signer_ski", b.signer_ski.clone()),
             ("type", b.kind.into()),
             ("di", b.di.to_string()),
             ("check_type", format!("{:?}", b.envelope.check_type)),
@@ -1180,19 +1533,90 @@ impl Run {
             }
         };
         self.note(&fields);
-        let last = self.last("E2 after the code request").await?;
-        let Some(tip) = last.tip else {
-            return Err("tip unreadable after the code request; shift NOT opened".into());
+        let last = self.last("after the code request").await?;
+        let (Some(tip), Some(last_di)) = (last.tip, last.summary.as_ref().and_then(|s| s.di))
+        else {
+            return Err("tip unreadable after the code request; nothing further sent".into());
         };
         self.note(&[
-            ("event", "E2_TIP_AFTER_CODE_REQUEST".into()),
+            ("event", "TIP_AFTER_CODE_REQUEST".into()),
             ("tip_is_request", (tip == b.unsigned_sha).to_string()),
+            ("server_last_di", last_di.to_string()),
         ]);
         self.expected_tip = Some(tip);
-        codes
-            .into_iter()
-            .next()
-            .ok_or_else(|| "the code request returned no code; shift NOT opened".to_string())
+        self.server_last_di = Some(last_di);
+        if codes.len() < min_needed {
+            return Err(format!(
+                "the code request returned {} code(s), {min_needed} needed; nothing further sent",
+                codes.len()
+            ));
+        }
+        Ok(codes)
+    }
+
+    /// Build and sign one document of `kind` at instant `at` (its `<TS>` and the
+    /// envelope `date_time`, as production `stage_send` does for every document, the
+    /// drain included).  `code = Some` makes it an OFFLINE document exactly as
+    /// production signs one: `<MAC ID='code'>` in the signed bytes and `id_offline =
+    /// code` on the wire.  Local only.
+    async fn build_doc(
+        &self,
+        kind: DocKind,
+        di: u32,
+        at: chrono::DateTime<chrono::Utc>,
+        prev: Option<[u8; 32]>,
+        code: Option<String>,
+    ) -> Result<Built, String> {
+        let (ts, dt) = kyiv_ts(at);
+        let xml = doc_xml(
+            &kind,
+            &self.fiscal_number,
+            &self.tn,
+            &ts,
+            prev.as_ref(),
+            di,
+            code.as_deref(),
+        )?;
+        let (label, wire_local_number, check_type) = wire_shape(&kind, di);
+        self.sign(
+            label,
+            xml,
+            di,
+            wire_local_number,
+            prev,
+            check_type,
+            code.clone(),
+            code,
+            dt,
+        )
+        .await
+    }
+
+    /// Send a document of an offline session (or its END); an accepted one moves our
+    /// chain bookkeeping.  Returns whether it was accepted.
+    async fn send_session_doc(&mut self, label: &str, b: &Built) -> Result<bool, String> {
+        if b.kind == "OFFLINE_BEGIN" {
+            // From here the server may be in an offline session: allow the closing END
+            // (sent only if the server then reports the register offline).
+            self.may_need_end = true;
+        }
+        let out = self.send(label, b).await?;
+        if b.kind == "SALE" {
+            self.record_sale(b, &out);
+        }
+        match out.answer {
+            Answer::Ok(_) => {
+                self.expected_tip = Some(b.unsigned_sha);
+                self.last_accepted_di = Some(b.di);
+                Ok(true)
+            }
+            Answer::Refused { .. } => Ok(false),
+            Answer::Other(_) => {
+                // Outcome unknown: the closing step may need an END.
+                self.may_need_end = true;
+                Ok(false)
+            }
+        }
     }
 
     fn next_di(&self) -> u32 {
@@ -1238,7 +1662,14 @@ impl Run {
         };
         match &out.answer {
             Answer::Ok(ack) => {
-                self.sales[idx].ids.insert(ack.id.clone());
+                // An answer without an id (possible for an offline document) still
+                // registers this sale once.
+                let key = if ack.id.is_empty() {
+                    "accepted-without-id".to_string()
+                } else {
+                    ack.id.clone()
+                };
+                self.sales[idx].ids.insert(key);
                 self.expected_tip = Some(b.unsigned_sha);
                 self.last_accepted_di = Some(b.di);
             }
@@ -1253,8 +1684,8 @@ impl Run {
         if let Some(t) = self.z_totals_override {
             return t;
         }
-        let mut sum = 0i64;
-        let mut count = 0u32;
+        let mut sum = SALE_SUM_KOP * i64::from(self.prior_sales);
+        let mut count = self.prior_sales;
         for s in &self.sales {
             let n = if s.ids.is_empty() && s.unknown && server_tip == Some(s.unsigned_sha) {
                 1
@@ -1271,7 +1702,8 @@ impl Run {
     /// (after an END, if an offline session is open and one is allowed), then logs how
     /// the register was left.  Returns `true` when the server reports the shift closed.
     async fn close(&mut self) -> bool {
-        if !self.shift_open_sent {
+        // Nothing was sent that can leave a shift or an offline session open.
+        if !self.shift_open_sent && !self.may_need_end {
             let last = self.last("final").await.ok();
             self.left(None, last.as_ref(), "shift open was never sent");
             return true;
@@ -1283,16 +1715,11 @@ impl Run {
                 return false;
             }
         };
-        if !status.open_shift {
-            let last = self.last("final").await.ok();
-            self.left(Some(false), last.as_ref(), "no open shift; no Z sent");
-            return true;
-        }
         if !status.online {
             if !self.may_need_end {
                 let last = self.last("final").await.ok();
                 self.left(
-                    Some(true),
+                    Some(status.open_shift),
                     last.as_ref(),
                     "server reports OFFLINE unexpectedly; nothing sent",
                 );
@@ -1301,34 +1728,90 @@ impl Run {
             if let Err(e) = self.send_end().await {
                 let last = self.last("final").await.ok();
                 self.left(
-                    Some(true),
+                    Some(status.open_shift),
                     last.as_ref(),
-                    &format!("END not sent/accepted: {e}"),
+                    &format!("END not sent/accepted: offline session LEFT OPEN: {e}"),
                 );
                 return false;
             }
         }
-        // Settle: read the tip until it equals the one our accepted answers imply.
+        if !status.open_shift {
+            if status.online {
+                let last = self.last("final").await.ok();
+                self.left(Some(false), last.as_ref(), "no open shift; no Z sent");
+                return true;
+            }
+            // The END above was accepted; confirm the register is back online.
+            let after = self.status("final").await.ok();
+            let last = self.last("final").await.ok();
+            let clean = matches!(after, Some(ref s) if !s.open_shift && s.online);
+            self.left(
+                after.as_ref().map(|s| s.open_shift),
+                last.as_ref(),
+                &format!(
+                    "no open shift; END sent; online_after={:?}",
+                    after.map(|s| s.online)
+                ),
+            );
+            return clean;
+        }
+        // Z by `z_first`; a second Z by `z_fallback` only after a clear refusal.
+        let mut signers = vec![self.z_first];
+        if let Some(f) = self.z_fallback.filter(|f| *f != self.z_first) {
+            signers.push(f);
+        }
+        let mut z_answer = String::new();
+        for (i, signer) in signers.into_iter().enumerate() {
+            let last = if i == 0 {
+                self.settled_last().await
+            } else {
+                self.last("close: before the second Z").await
+            };
+            let last = match last {
+                Ok(l) => l,
+                Err(e) => {
+                    self.left(Some(true), None, &format!("lastChk failed at closing: {e}"));
+                    return false;
+                }
+            };
+            match self.send_z(&last, signer).await {
+                Ok(a @ Answer::Refused { .. }) => {
+                    z_answer.push_str(&format!("[{:?}: {}] ", signer, answer_summary(&a)));
+                }
+                Ok(a) => {
+                    z_answer.push_str(&format!("[{:?}: {}]", signer, answer_summary(&a)));
+                    break;
+                }
+                Err(e) => {
+                    z_answer.push_str(&format!("[{signer:?}: {e}]"));
+                    break;
+                }
+            }
+        }
+        let open_after = self.status("final").await.ok().map(|s| s.open_shift);
+        let last = self.last("final").await.ok();
+        self.left(open_after, last.as_ref(), &format!("z_answer={z_answer}"));
+        open_after == Some(false)
+    }
+
+    /// Read the tip until it equals the one our accepted answers imply (≤ SETTLE_READS).
+    async fn settled_last(&mut self) -> Result<LastDoc, String> {
         let mut reads = 0;
-        let last = loop {
+        loop {
             reads += 1;
             let l = self.last(&format!("close: settle read {reads}")).await;
             let agrees = matches!(&l, Ok(d) if d.tip.is_some() && d.tip == self.expected_tip);
             if agrees || reads >= SETTLE_READS || l.is_err() {
-                break l;
+                return l;
             }
             tokio::time::sleep(Duration::from_secs(SETTLE_PAUSE_SECS)).await;
-        };
-        let last = match last {
-            Ok(l) => l,
-            Err(e) => {
-                self.left(Some(true), None, &format!("lastChk failed at closing: {e}"));
-                return false;
-            }
-        };
+        }
+    }
+
+    /// One Z, signed by `signer`, chained from the tip in `last`; DI = its DI + 1.
+    async fn send_z(&mut self, last: &LastDoc, signer: Signer) -> Result<Answer, String> {
         let (Some(tip), Some(di)) = (last.tip, last.summary.as_ref().and_then(|s| s.di)) else {
-            self.left(Some(true), Some(&last), "server tip unreadable; no Z sent");
-            return false;
+            return Err("server tip unreadable; no Z sent".into());
         };
         if Some(tip) != self.expected_tip {
             self.note(&[
@@ -1344,7 +1827,14 @@ impl Run {
         let (sum, count) = self.z_totals(Some(tip));
         let z_di = di + 1;
         let (ts, dt) = kyiv_ts(chrono::Utc::now());
-        let built = match z_xml(
+        self.note(&[
+            ("event", "Z_TOTALS".into()),
+            ("z_number", self.z_number.to_string()),
+            ("sum_kop", sum.to_string()),
+            ("sell_count", count.to_string()),
+            ("signer", format!("{signer:?}")),
+        ]);
+        let xml = z_xml(
             &self.fiscal_number,
             &self.tn,
             &ts,
@@ -1353,40 +1843,34 @@ impl Run {
             self.z_number,
             sum,
             count,
-        ) {
-            Ok(xml) => {
-                self.sign(
-                    "Z_REPORT",
-                    xml,
-                    z_di,
-                    z_di as i32,
-                    Some(tip),
-                    DpsCheckType::ZReport,
-                    None,
-                    None,
-                    dt,
-                )
-                .await
-            }
-            Err(e) => Err(e),
-        };
+        )?;
+        let previous_signer = self.signer;
+        self.signer = signer;
+        let built = self
+            .sign(
+                "Z_REPORT",
+                xml,
+                z_di,
+                z_di as i32,
+                Some(tip),
+                DpsCheckType::ZReport,
+                None,
+                None,
+                dt,
+            )
+            .await;
+        self.signer = previous_signer;
+        let out = self.send("close: Z report", &built?).await?;
         self.note(&[
-            ("event", "Z_TOTALS".into()),
-            ("z_number", self.z_number.to_string()),
-            ("sum_kop", sum.to_string()),
-            ("sell_count", count.to_string()),
+            ("event", "Z_ATTEMPT".into()),
+            ("signer", format!("{signer:?}")),
+            (
+                "signer_is_shift_opener",
+                (signer == Signer::Key1).to_string(),
+            ),
+            ("answer", answer_summary(&out.answer)),
         ]);
-        let z_answer = match built {
-            Ok(b) => match self.send("close: Z report", &b).await {
-                Ok(out) => answer_summary(&out.answer),
-                Err(e) => e,
-            },
-            Err(e) => format!("Z not built: {e}"),
-        };
-        let open_after = self.status("final").await.ok().map(|s| s.open_shift);
-        let last = self.last("final").await.ok();
-        self.left(open_after, last.as_ref(), &format!("z_answer={z_answer}"));
-        open_after == Some(false)
+        Ok(out.answer)
     }
 
     /// END of an offline session, online-shaped (bare `<MAC>`, empty `id_offline`),
@@ -1488,6 +1972,66 @@ impl Run {
         assert!(
             matches!(body, Ok(Ok(()))),
             "{}: experiment body {body_outcome} (the shift was closed)",
+            self.name
+        );
+    }
+}
+
+impl Run {
+    /// E3a's end: NO Z — the shift is left open on purpose for E3b.  Reads the state
+    /// (`statusRro` + `lastChk`) and writes the line E3b needs.
+    async fn leave_open_and_finish(
+        mut self,
+        body: Result<Result<Vec<String>, String>, Box<dyn std::any::Any + Send>>,
+    ) {
+        let (codes, outcome) = match &body {
+            Ok(Ok(c)) => (c.join(","), "completed".to_string()),
+            Ok(Err(e)) => (String::new(), format!("stopped: {e}")),
+            Err(_) => (String::new(), "panicked".to_string()),
+        };
+        self.note(&[("event", "BODY".into()), ("outcome", outcome.clone())]);
+        let status = self.status("final").await.ok();
+        let last = self.last("final").await.ok();
+        let (_, shift_sales) = self.z_totals(None);
+        let s = last
+            .as_ref()
+            .and_then(|l| l.summary.clone())
+            .unwrap_or_default();
+        self.note(&[
+            ("event", "LEFT".into()),
+            (
+                "shift",
+                match status.as_ref().map(|s| s.open_shift) {
+                    Some(true) => "OPEN (on purpose, for E3b)".into(),
+                    Some(false) => "CLOSED".into(),
+                    None => "UNKNOWN".into(),
+                },
+            ),
+            ("shift_open_ts", self.shift_open_ts.clone().unwrap_or_default()),
+            ("codes", codes),
+            (
+                "server_tip",
+                last.as_ref()
+                    .and_then(|l| l.tip)
+                    .map(|t| hex_lower(&t))
+                    .unwrap_or_default(),
+            ),
+            ("server_last_ts", s.ts.clone().unwrap_or_default()),
+            ("server_last_di", s.di.map(|d| d.to_string()).unwrap_or_default()),
+            ("z_number", self.z_number.to_string()),
+            ("shift_sales", shift_sales.to_string()),
+            ("messages_used", format!("{}/{}", self.rpcs, self.cap)),
+            (
+                "next",
+                format!(
+                    "E3b with {ENV_OFFLINE_CODES}=<codes> {ENV_Z_NO}={} {ENV_SHIFT_SALES}={shift_sales}",
+                    self.z_number
+                ),
+            ),
+        ]);
+        assert!(
+            matches!(body, Ok(Ok(_))),
+            "{}: {outcome} — see the LEFT line; close with live_close_leftover_shift if needed",
             self.name
         );
     }
@@ -1767,7 +2311,12 @@ async fn live_e2_offline_begin_chain_check() {
 async fn e2_body(run: &mut Run, source: CodeSource) -> Result<(), String> {
     let code = match source {
         CodeSource::Given(c) => c,
-        CodeSource::Request => run.request_one_code().await?,
+        CodeSource::Request => run
+            .request_codes(1, 1)
+            .await?
+            .into_iter()
+            .next()
+            .ok_or("no code")?,
     };
     run.open_shift().await?;
     let h_open = run.expected_tip;
@@ -1830,6 +2379,526 @@ async fn e2_body(run: &mut Run, source: CodeSource) -> Result<(), String> {
     ]);
     let _ = run.last("E2 after the BEGIN").await;
     Ok(())
+}
+
+// ─── E9 — a sale signed by another registered cashier ───────────────────────
+
+/// **E9 — may another registered cashier sign inside a shift key 1 opened?**
+///
+/// Key 1 = `PRRO_LIVE_DPS_JKS_PATH`/`_PASS` (opens the shift; signs the reads), key 2 =
+/// `PRRO_LIVE_EXPERIMENT_KEY2_PATH`/`_PASS` (required; refused before any message if it
+/// cannot be opened, has no certificate, or has key 1's subject key id).  Every SEND line
+/// carries `signer_ski`.
+///
+/// Messages, in order (cap 16):
+/// 1. `statusRro`, `lastChk` (preflight).
+/// 2. SHIFT_OPEN signed by key 1 (DI 0).
+/// 3. SALE S1 signed by **key 2** (DI 1, `<MAC>` = H(shift open)).
+/// 4. `lastChk`.
+/// 5. Only if S1 was accepted: SALE S2 signed by key 1 (DI 2, `<MAC>` = H(S1)).
+/// 6. `statusRro` (`last_signer` logged and matched against both keys).
+/// 7. Closing: `statusRro`, ≤3 `lastChk`, Z signed by **key 2** if S1 was accepted (else
+///    key 1); if that Z is clearly refused: `lastChk` + a second Z signed by key 1;
+///    `statusRro`, `lastChk`.  `Z_ATTEMPT` lines say who signed and the answer.
+///
+/// Confirms "another registered senior may sign inside the shift": S1 accepted.
+#[tokio::test]
+#[ignore = "LIVE tax-service experiment: --features live-dps, --ignored, PRRO_LIVE_DPS=1, PRRO_LIVE_EXPERIMENT=<test name>"]
+async fn live_e9_sale_signed_by_another_cashier() {
+    let Some(mut run) = Run::arm("live_e9_sale_signed_by_another_cashier") else {
+        return;
+    };
+    run.load_key2();
+    run.connect(E9_CAP).await;
+    run.preflight(false, false).await;
+    let body = AssertUnwindSafe(e9_body(&mut run)).catch_unwind().await;
+    run.close_and_finish(body).await;
+}
+
+async fn e9_body(run: &mut Run) -> Result<(), String> {
+    run.note(&[
+        ("event", "E9_KEYS".into()),
+        ("key1_ski", run.ski1.clone()),
+        ("key2_ski", run.ski2.clone().unwrap_or_default()),
+    ]);
+    run.open_shift().await?;
+    let prev = run.expected_tip;
+    run.signer = Signer::Key2;
+    let s1 = run.build_sale(prev).await;
+    run.signer = Signer::Key1;
+    let s1 = s1?;
+    let out1 = run.send("E9 sale S1 signed by key 2", &s1).await?;
+    run.record_sale(&s1, &out1);
+    let s1_ok = matches!(out1.answer, Answer::Ok(_));
+    if s1_ok {
+        run.z_first = Signer::Key2;
+        run.z_fallback = Some(Signer::Key1);
+    }
+    run.note(&[
+        ("event", "E9_S1".into()),
+        ("signed_by", "key 2 (not the shift opener)".into()),
+        ("answer", answer_summary(&out1.answer)),
+    ]);
+    let _ = run.last("E9 after S1").await;
+    if s1_ok {
+        let prev = run.expected_tip;
+        let s2 = run.build_sale(prev).await?;
+        let out2 = run.send("E9 sale S2 signed by key 1", &s2).await?;
+        run.record_sale(&s2, &out2);
+        run.note(&[
+            ("event", "E9_S2".into()),
+            (
+                "chain_continues_across_signers",
+                matches!(out2.answer, Answer::Ok(_)).to_string(),
+            ),
+            ("answer", answer_summary(&out2.answer)),
+        ]);
+    }
+    if let Ok(s) = run.status("E9 last signer").await {
+        let ski2 = run.ski2.clone().unwrap_or_default();
+        run.note(&[
+            ("event", "E9_LAST_SIGNER".into()),
+            ("last_signer", s.last_signer.clone()),
+            (
+                "is_key1",
+                same_key_id(&s.last_signer, &run.ski1).to_string(),
+            ),
+            ("is_key2", same_key_id(&s.last_signer, &ski2).to_string()),
+        ]);
+    }
+    Ok(())
+}
+
+// ─── E3 — documents signed long after their own time (two phases) ───────────
+
+/// **E3a — get codes, open a shift, one online sale, and LEAVE THE SHIFT OPEN.**
+///
+/// Codes: `PRRO_LIVE_EXPERIMENT_OFFLINE_CODES` (≥3, comma-separated) — then nothing is
+/// requested; or `PRRO_LIVE_EXPERIMENT_ALLOW_CODE_REQUEST=1` — one request for
+/// `PRRO_LIVE_EXPERIMENT_CODE_COUNT` codes (default 6, max 10).  Neither → refuses.
+///
+/// Messages, in order (cap 6, or 8 with the code request):
+/// 1. `statusRro`, `lastChk` (preflight: shift closed, online).
+/// 2. Only with the request: T=112 (`SIZE` = count; DI = server's last DI + 1, `<MAC>` =
+///    server tip) — the codes are logged — then `lastChk` (the tip moves to the request).
+/// 3. SHIFT_OPEN (DI 0, `<MAC>` = the server's tip).
+/// 4. SALE (DI 1, 1.00 UAH).
+/// 5. `statusRro`, `lastChk`.  NO Z.
+///
+/// Leaves: the shift OPEN on purpose.  The LEFT line gives `shift_open_ts`, `codes`,
+/// `server_tip`, `server_last_ts`, `z_number`, `shift_sales` — the inputs of E3b.
+#[tokio::test]
+#[ignore = "LIVE tax-service experiment: --features live-dps, --ignored, PRRO_LIVE_DPS=1, PRRO_LIVE_EXPERIMENT=<test name>"]
+async fn live_e3a_open_and_leave_open() {
+    let Some(mut run) = Run::arm("live_e3a_open_and_leave_open") else {
+        return;
+    };
+    let source = codes_source_checked(
+        env(ENV_OFFLINE_CODES).as_deref(),
+        env(ENV_ALLOW_CODE_REQUEST).as_deref(),
+        env(ENV_CODE_COUNT).as_deref(),
+        3,
+    )
+    .unwrap_or_else(|e| panic!("REFUSED before any message: {e}"));
+    let cap = match source {
+        CodesSource::Given(_) => E3A_CAP,
+        CodesSource::Request(_) => E3A_CAP + CODE_REQUEST_RPCS,
+    };
+    run.connect(cap).await;
+    run.preflight(false, false).await;
+    let body = AssertUnwindSafe(e3a_body(&mut run, source))
+        .catch_unwind()
+        .await;
+    run.leave_open_and_finish(body).await;
+}
+
+async fn e3a_body(run: &mut Run, source: CodesSource) -> Result<Vec<String>, String> {
+    let codes = match source {
+        CodesSource::Given(c) => c,
+        CodesSource::Request(n) => run.request_codes(n, 3).await?,
+    };
+    run.note(&[("event", "E3A_CODES".into()), ("codes", codes.join(","))]);
+    run.open_shift().await?;
+    let prev = run.expected_tip;
+    let sale = run.build_sale(prev).await?;
+    let out = run.send("E3a online sale", &sale).await?;
+    run.record_sale(&sale, &out);
+    if !matches!(out.answer, Answer::Ok(_)) {
+        return Err(format!(
+            "the sale was not accepted: {}",
+            answer_summary(&out.answer)
+        ));
+    }
+    Ok(codes)
+}
+
+/// **E3b — an offline session whose documents are signed NOW but dated in the past.**
+///
+/// Needs: an OPEN shift (E3a's), `PRRO_LIVE_EXPERIMENT_OFFLINE_CODES` (≥3 unused),
+/// `PRRO_LIVE_EXPERIMENT_SHIFT_SALES` and `PRRO_LIVE_EXPERIMENT_Z_NO` (from E3a's LEFT
+/// line), `PRRO_LIVE_EXPERIMENT_BACKDATE_TS` = Kyiv `YYYYMMDDHHMMSS` later than the
+/// server's last document's `<TS>` and at least 60 s in the past.  Refuses before any
+/// document otherwise (also if the server reports the register offline).
+///
+/// All four documents are built and signed NOW, chained from the server's tip, numbered
+/// on from the server's last DI (k):
+/// 1. `statusRro`, `lastChk` (preflight).
+/// 2. BEGIN (DI k+1, `<TS>` = backdate, `<MAC ID='code1'>` = server tip, `id_offline` = code1).
+/// 3. Offline SALE 1 (DI k+2, `<TS>` = backdate + 30 s, `<MAC ID='code2'>` = H(BEGIN)).
+/// 4. Offline SALE 2 (DI k+3, `<TS>` = backdate + 60 s, `<MAC ID='code3'>` = H(sale 1)).
+/// 5. END (DI k+4, `<TS>` = now, bare `<MAC>` = H(sale 2), no `id_offline` — production's
+///    drain END is online-shaped and carries no code).
+///
+/// Every envelope's `date_time` is the document's OWN `<TS>` (production
+/// `stage_send::build_send_envelope` does exactly this for drained documents; no switch
+/// needed).  A document not accepted stops the sends.  Then the closing (cap 15 in all):
+/// `statusRro`; [if offline: `lastChk` + END from the server's tip]; ≤3 `lastChk`; Z
+/// (shift sales + accepted offline sales); `statusRro`, `lastChk`.
+///
+/// Confirms: all four accepted.
+#[tokio::test]
+#[ignore = "LIVE tax-service experiment: --features live-dps, --ignored, PRRO_LIVE_DPS=1, PRRO_LIVE_EXPERIMENT=<test name>"]
+async fn live_e3b_backdated_offline_session() {
+    let Some(mut run) = Run::arm("live_e3b_backdated_offline_session") else {
+        return;
+    };
+    let codes = codes_checked(env(ENV_OFFLINE_CODES).as_deref(), 3)
+        .unwrap_or_else(|e| panic!("REFUSED before any message: {e}"));
+    run.prior_sales = shift_sales_checked(env(ENV_SHIFT_SALES).as_deref())
+        .unwrap_or_else(|e| panic!("REFUSED before any message: {e}"));
+    run.connect(E3B_CAP).await;
+    run.preflight(true, false).await;
+    let checked = if run.server_online != Some(true) {
+        Err("the server reports the register OFFLINE".to_string())
+    } else {
+        backdate_checked(
+            env(ENV_BACKDATE_TS).as_deref(),
+            run.server_last_ts.as_deref(),
+            chrono::Utc::now(),
+        )
+    };
+    let backdate = match checked {
+        Ok(at) => at,
+        Err(why) => {
+            run.note(&[("event", "REFUSED".into()), ("detail", why.clone())]);
+            panic!("REFUSED (nothing fiscal sent; the shift stays as it was): {why}");
+        }
+    };
+    let body = AssertUnwindSafe(e3b_body(&mut run, codes, backdate))
+        .catch_unwind()
+        .await;
+    run.close_and_finish(body).await;
+}
+
+async fn e3b_body(
+    run: &mut Run,
+    codes: Vec<String>,
+    backdate: chrono::DateTime<chrono::Utc>,
+) -> Result<(), String> {
+    let now = chrono::Utc::now();
+    let k = run.next_di();
+    let tip = run.expected_tip;
+    let sec = chrono::Duration::seconds;
+    let begin = run
+        .build_doc(DocKind::Begin, k, backdate, tip, Some(codes[0].clone()))
+        .await?;
+    let s1 = run
+        .build_doc(
+            DocKind::Sale,
+            k + 1,
+            backdate + sec(30),
+            Some(begin.unsigned_sha),
+            Some(codes[1].clone()),
+        )
+        .await?;
+    let s2 = run
+        .build_doc(
+            DocKind::Sale,
+            k + 2,
+            backdate + sec(60),
+            Some(s1.unsigned_sha),
+            Some(codes[2].clone()),
+        )
+        .await?;
+    let end = run
+        .build_doc(DocKind::End, k + 3, now, Some(s2.unsigned_sha), None)
+        .await?;
+    run.note(&[
+        ("event", "E3B_SIGNED".into()),
+        ("signed_at_kyiv", kyiv_ts(now).0),
+        ("backdate", kyiv_ts(backdate).0),
+        (
+            "signed_seconds_after_backdate",
+            (now - backdate).num_seconds().to_string(),
+        ),
+    ]);
+    for (label, doc) in [
+        ("E3b BEGIN (backdated)", &begin),
+        ("E3b offline sale 1 (backdate + 30 s)", &s1),
+        ("E3b offline sale 2 (backdate + 60 s)", &s2),
+        ("E3b END (now)", &end),
+    ] {
+        if !run.send_session_doc(label, doc).await? {
+            return Err(format!(
+                "{label} not accepted; the remaining documents are NOT sent"
+            ));
+        }
+    }
+    Ok(())
+}
+
+// ─── E4 — sending interrupted and resumed ───────────────────────────────────
+
+/// **E4 — a drain interrupted for minutes, resumed with a document created after the
+/// first send.**
+///
+/// Codes: ≥3 in `PRRO_LIVE_EXPERIMENT_OFFLINE_CODES`, or the code request (as E3a).
+/// `PRRO_LIVE_EXPERIMENT_E4_WAIT_S` = the pause (default 600, max 900).
+///
+/// Messages, in order (cap 18, or 20 with the code request):
+/// 1. `statusRro`, `lastChk` (preflight); [T=112 + `lastChk`].
+/// 2. SHIFT_OPEN (DI 0); online SALE (DI 1).
+/// 3. BEGIN (DI 2, TS now, `<MAC ID='code1'>` = H(sale)), offline SALE 1 (DI 3, TS now,
+///    code2) — both sent at once.
+/// 4. Pause `E4_WAIT_S` seconds; nothing is sent.  Then `lastChk`.
+/// 5. Offline SALE 2 CREATED NOW (DI 4, TS now — later than the first send, code3),
+///    then END (DI 5, TS now, bare `<MAC>`, no code).
+/// 6. Closing (Z = 3 sales).
+///
+/// A document not accepted stops the sends; the closing sends an END first if the server
+/// reports the register offline.  Confirms: all accepted, in order.
+#[tokio::test]
+#[ignore = "LIVE tax-service experiment: --features live-dps, --ignored, PRRO_LIVE_DPS=1, PRRO_LIVE_EXPERIMENT=<test name>"]
+async fn live_e4_interrupted_drain() {
+    let Some(mut run) = Run::arm("live_e4_interrupted_drain") else {
+        return;
+    };
+    let source = codes_source_checked(
+        env(ENV_OFFLINE_CODES).as_deref(),
+        env(ENV_ALLOW_CODE_REQUEST).as_deref(),
+        env(ENV_CODE_COUNT).as_deref(),
+        3,
+    )
+    .unwrap_or_else(|e| panic!("REFUSED before any message: {e}"));
+    let wait_s = e4_wait_checked(env(ENV_E4_WAIT_S).as_deref())
+        .unwrap_or_else(|e| panic!("REFUSED before any message: {e}"));
+    let cap = match source {
+        CodesSource::Given(_) => E4_CAP,
+        CodesSource::Request(_) => E4_CAP + CODE_REQUEST_RPCS,
+    };
+    run.connect(cap).await;
+    run.preflight(false, false).await;
+    let body = AssertUnwindSafe(e4_body(&mut run, source, wait_s))
+        .catch_unwind()
+        .await;
+    run.close_and_finish(body).await;
+}
+
+async fn e4_body(run: &mut Run, source: CodesSource, wait_s: u64) -> Result<(), String> {
+    let codes = match source {
+        CodesSource::Given(c) => c,
+        CodesSource::Request(n) => run.request_codes(n, 3).await?,
+    };
+    run.open_shift().await?;
+    let prev = run.expected_tip;
+    let sale = run.build_sale(prev).await?;
+    let out = run.send("E4 online sale", &sale).await?;
+    run.record_sale(&sale, &out);
+    if !matches!(out.answer, Answer::Ok(_)) {
+        return Err(format!(
+            "the online sale was not accepted: {}",
+            answer_summary(&out.answer)
+        ));
+    }
+    let now = chrono::Utc::now;
+    let begin = run
+        .build_doc(
+            DocKind::Begin,
+            run.next_di(),
+            now(),
+            run.expected_tip,
+            Some(codes[0].clone()),
+        )
+        .await?;
+    if !run.send_session_doc("E4 BEGIN", &begin).await? {
+        return Err("BEGIN not accepted; nothing further sent".into());
+    }
+    let s1 = run
+        .build_doc(
+            DocKind::Sale,
+            run.next_di(),
+            now(),
+            run.expected_tip,
+            Some(codes[1].clone()),
+        )
+        .await?;
+    if !run.send_session_doc("E4 offline sale 1", &s1).await? {
+        return Err("offline sale 1 not accepted; nothing further sent".into());
+    }
+    run.note(&[
+        ("event", "E4_WAIT_START".into()),
+        ("seconds", wait_s.to_string()),
+    ]);
+    tokio::time::sleep(Duration::from_secs(wait_s)).await;
+    run.note(&[("event", "E4_WAIT_END".into())]);
+    let _ = run.last("E4 after the pause").await;
+    let s2 = run
+        .build_doc(
+            DocKind::Sale,
+            run.next_di(),
+            now(),
+            run.expected_tip,
+            Some(codes[2].clone()),
+        )
+        .await?;
+    if !run
+        .send_session_doc("E4 offline sale 2 (created after the pause)", &s2)
+        .await?
+    {
+        return Err("offline sale 2 not accepted; END not sent here".into());
+    }
+    let end = run
+        .build_doc(DocKind::End, run.next_di(), now(), run.expected_tip, None)
+        .await?;
+    if !run.send_session_doc("E4 END", &end).await? {
+        return Err("END not accepted".into());
+    }
+    Ok(())
+}
+
+// ─── E6 — a shift opened offline ────────────────────────────────────────────
+
+/// **E6 — a whole shift inside an offline session: BEGIN, offline SHIFT_OPEN, offline
+/// sale, offline Z, END.**
+///
+/// Codes: ≥4 in `PRRO_LIVE_EXPERIMENT_OFFLINE_CODES`, or the code request (as E3a).
+/// Numbering (`PRRO_LIVE_EXPERIMENT_E6_NUMBERING`): `protocol` (default) — the shift open
+/// is 0 (`251051_(1).md` :101, :34) and checks after it count from 1 (:348); `production`
+/// — the gateway's one counter per register (the shift open consumes a number, sends 0).
+/// With the server's last DI = k: protocol → BEGIN k+1, SHIFT_OPEN 0, SALE 1, Z 2, END 3;
+/// production → k+1, 0, k+3, k+4, k+5.
+///
+/// Messages, in order (cap 16, or 18 with the code request):
+/// 1. `statusRro`, `lastChk` (preflight: shift closed); [T=112 + `lastChk`].
+/// 2. BEGIN (`<MAC ID='code1'>` = server tip, `id_offline` = code1, ServiceChk).
+/// 3. SHIFT_OPEN as an OFFLINE document (`<C T="108">`, DI 0, wire `local_number` 0,
+///    `<MAC ID='code2'>` = H(BEGIN), `id_offline` = code2, ServiceChk).
+/// 4. Offline SALE (`<MAC ID='code3'>`, Chk).
+/// 5. Offline Z (`<Z NO>` = next Z number, 1 sale, `<MAC ID='code4'>`, ZReport).
+/// 6. END (bare `<MAC>` = H(Z), no code, ServiceChk).  All TS = now (each at its build).
+/// 7. Closing: `statusRro`; if offline: `lastChk` + END; if a shift is still open: ≤3
+///    `lastChk` + an ONLINE Z; `statusRro`, `lastChk`.
+///
+/// Confirms: all five accepted and the register ends closed and online.
+#[tokio::test]
+#[ignore = "LIVE tax-service experiment: --features live-dps, --ignored, PRRO_LIVE_DPS=1, PRRO_LIVE_EXPERIMENT=<test name>"]
+async fn live_e6_offline_shift_open() {
+    let Some(mut run) = Run::arm("live_e6_offline_shift_open") else {
+        return;
+    };
+    let source = codes_source_checked(
+        env(ENV_OFFLINE_CODES).as_deref(),
+        env(ENV_ALLOW_CODE_REQUEST).as_deref(),
+        env(ENV_CODE_COUNT).as_deref(),
+        4,
+    )
+    .unwrap_or_else(|e| panic!("REFUSED before any message: {e}"));
+    let production = e6_numbering_checked(env(ENV_E6_NUMBERING).as_deref())
+        .unwrap_or_else(|e| panic!("REFUSED before any message: {e}"));
+    let cap = match source {
+        CodesSource::Given(_) => E6_CAP,
+        CodesSource::Request(_) => E6_CAP + CODE_REQUEST_RPCS,
+    };
+    run.connect(cap).await;
+    run.preflight(false, false).await;
+    let body = AssertUnwindSafe(e6_body(&mut run, source, production))
+        .catch_unwind()
+        .await;
+    run.close_and_finish(body).await;
+}
+
+async fn e6_body(run: &mut Run, source: CodesSource, production: bool) -> Result<(), String> {
+    let codes = match source {
+        CodesSource::Given(c) => c,
+        CodesSource::Request(n) => run.request_codes(n, 4).await?,
+    };
+    let k = run.server_last_di.ok_or("server's last DI unknown")?;
+    let [d_begin, d_open, d_sale, d_z, d_end] = e6_numbering(k, production);
+    run.note(&[
+        ("event", "E6_NUMBERING".into()),
+        (
+            "scheme",
+            if production { "production" } else { "protocol" }.into(),
+        ),
+        ("dis", format!("{d_begin},{d_open},{d_sale},{d_z},{d_end}")),
+    ]);
+    let now = chrono::Utc::now;
+    let begin = run
+        .build_doc(
+            DocKind::Begin,
+            d_begin,
+            now(),
+            run.expected_tip,
+            Some(codes[0].clone()),
+        )
+        .await?;
+    if !run.send_session_doc("E6 BEGIN", &begin).await? {
+        return Err("BEGIN not accepted; nothing further sent".into());
+    }
+    let open = run
+        .build_doc(
+            DocKind::ShiftOpen,
+            d_open,
+            now(),
+            run.expected_tip,
+            Some(codes[1].clone()),
+        )
+        .await?;
+    run.shift_open_sent = true;
+    if !run.send_session_doc("E6 offline SHIFT_OPEN", &open).await? {
+        return Err("offline SHIFT_OPEN not accepted; nothing further sent".into());
+    }
+    let sale = run
+        .build_doc(
+            DocKind::Sale,
+            d_sale,
+            now(),
+            run.expected_tip,
+            Some(codes[2].clone()),
+        )
+        .await?;
+    if !run.send_session_doc("E6 offline sale", &sale).await? {
+        return Err("offline sale not accepted; nothing further sent".into());
+    }
+    let (sum_kop, sell_count) = run.z_totals(None);
+    let z = DocKind::Z {
+        z_no: run.z_number,
+        sum_kop,
+        sell_count,
+    };
+    let z = run
+        .build_doc(z, d_z, now(), run.expected_tip, Some(codes[3].clone()))
+        .await?;
+    if !run.send_session_doc("E6 offline Z", &z).await? {
+        return Err("offline Z not accepted; the closing step handles END and the Z".into());
+    }
+    let end = run
+        .build_doc(DocKind::End, d_end, now(), run.expected_tip, None)
+        .await?;
+    if !run.send_session_doc("E6 END", &end).await? {
+        return Err("END not accepted".into());
+    }
+    Ok(())
+}
+
+fn e6_numbering_checked(v: Option<&str>) -> Result<bool, String> {
+    match v {
+        None | Some("protocol") => Ok(false),
+        Some("production") => Ok(true),
+        Some(other) => Err(format!(
+            "{ENV_E6_NUMBERING}={other:?} must be `protocol` or `production`"
+        )),
+    }
 }
 
 // ─── Cleanup — close a shift an experiment left open ────────────────────────
@@ -1947,6 +3016,11 @@ fn caps_are_the_documented_numbers() {
     assert_eq!(E2_CAP, 16);
     assert_eq!(E2_CAP_WITH_CODE_REQUEST, 18);
     assert_eq!(CLEANUP_CAP, 11);
+    assert_eq!(E9_CAP, 16);
+    assert_eq!((E3A_CAP, E3A_CAP + CODE_REQUEST_RPCS), (6, 8));
+    assert_eq!(E3B_CAP, 15);
+    assert_eq!((E4_CAP, E4_CAP + CODE_REQUEST_RPCS), (18, 20));
+    assert_eq!((E6_CAP, E6_CAP + CODE_REQUEST_RPCS), (16, 18));
 }
 
 #[test]
@@ -2062,6 +3136,152 @@ fn webcheck_shaped_documents_parse_back() {
     let s = parse_doc_summary(b"<DAT DI=\"1\"><CA CA=\"x\"></CA><C T=\"0\"></C></DAT>");
     assert_eq!(s.c_type.as_deref(), Some("0"));
     assert_eq!(parse_doc_summary(b"garbage"), DocSummary::default());
+}
+
+#[test]
+fn offline_documents_carry_the_code_like_production() {
+    let prev = sha256(b"p");
+    let at = "20261212120000";
+    let code = Some("eYme-jhnkWQ");
+    for (kind, di) in [
+        (DocKind::ShiftOpen, 0),
+        (DocKind::Sale, 3),
+        (DocKind::Begin, 2),
+        (
+            DocKind::Z {
+                z_no: 5,
+                sum_kop: 100,
+                sell_count: 1,
+            },
+            4,
+        ),
+    ] {
+        let xml = doc_xml(&kind, "4001601370", "3098304973", at, Some(&prev), di, code).unwrap();
+        let s = parse_doc_summary(&xml);
+        assert_eq!(s.mac_id.as_deref(), code, "{kind:?} must carry <MAC ID>");
+        assert_eq!(s.di, Some(di), "{kind:?}");
+        let text = String::from_utf8_lossy(&xml).to_string();
+        assert!(text.contains(&format!("<MAC ID='eYme-jhnkWQ'>{}</MAC>", hex_lower(&prev))));
+    }
+    // END: online-shaped, bare <MAC>, as the drain mints it.
+    let end = doc_xml(
+        &DocKind::End,
+        "4001601370",
+        "3098304973",
+        at,
+        Some(&prev),
+        6,
+        None,
+    )
+    .unwrap();
+    assert_eq!(parse_doc_summary(&end).mac_id, None);
+    assert_eq!(parse_doc_summary(&end).kind(), "OFFLINE_END");
+    // The online sale builder and the offline one agree byte for byte without a code.
+    assert_eq!(
+        doc_xml(
+            &DocKind::Sale,
+            "4001601370",
+            "3098304973",
+            at,
+            Some(&prev),
+            3,
+            None
+        )
+        .unwrap(),
+        sale_xml("4001601370", "3098304973", at, Some(&prev), 3).unwrap()
+    );
+}
+
+#[test]
+fn wire_shape_follows_production_envelope() {
+    assert_eq!(wire_shape(&DocKind::ShiftOpen, 7).1, 0);
+    assert_eq!(
+        wire_shape(&DocKind::ShiftOpen, 7).2,
+        DpsCheckType::ServiceChk
+    );
+    assert_eq!(
+        wire_shape(&DocKind::Sale, 7),
+        ("SALE", 7, DpsCheckType::Chk)
+    );
+    assert_eq!(wire_shape(&DocKind::Begin, 7).2, DpsCheckType::ServiceChk);
+    assert_eq!(wire_shape(&DocKind::End, 8).1, 8);
+    let z = DocKind::Z {
+        z_no: 1,
+        sum_kop: 0,
+        sell_count: 0,
+    };
+    assert_eq!(wire_shape(&z, 9), ("Z_REPORT", 9, DpsCheckType::ZReport));
+}
+
+#[test]
+fn key_ids_compare_like_the_tax_service() {
+    assert!(same_key_id("00ab:CD", "ABCD"));
+    assert!(same_key_id("abcd", "ABCD"));
+    assert!(!same_key_id("ABCD", "ABCE"));
+    assert!(!same_key_id("", ""));
+    assert!(!same_key_id("zz", "--"));
+}
+
+#[test]
+fn codes_lists_and_sources() {
+    assert_eq!(
+        codes_checked(Some("a1, b-2,c_3"), 3),
+        Ok(vec!["a1".to_string(), "b-2".to_string(), "c_3".to_string()])
+    );
+    assert!(codes_checked(Some("a1,b2"), 3).is_err());
+    assert!(codes_checked(Some("a1,a1,b2"), 3).is_err());
+    assert!(codes_checked(Some("a1,b 2,c3"), 3).is_err());
+    assert!(codes_checked(None, 1).is_err());
+    assert_eq!(code_count_checked(None), Ok(6));
+    assert!(code_count_checked(Some("11")).is_err());
+    assert!(code_count_checked(Some("0")).is_err());
+    assert_eq!(
+        codes_source_checked(None, Some("1"), None, 4),
+        Ok(CodesSource::Request(6))
+    );
+    assert!(codes_source_checked(None, Some("1"), Some("3"), 4).is_err());
+    assert!(codes_source_checked(None, None, None, 3).is_err());
+    assert!(matches!(
+        codes_source_checked(Some("a,b,c"), Some("1"), None, 3),
+        Ok(CodesSource::Given(_))
+    ));
+    assert_eq!(e4_wait_checked(None), Ok(600));
+    assert!(e4_wait_checked(Some("901")).is_err());
+    assert!(e4_wait_checked(Some("0")).is_err());
+    assert_eq!(shift_sales_checked(Some("1")), Ok(1));
+    assert!(shift_sales_checked(None).is_err());
+    assert_eq!(e6_numbering_checked(None), Ok(false));
+    assert_eq!(e6_numbering_checked(Some("production")), Ok(true));
+    assert!(e6_numbering_checked(Some("x")).is_err());
+}
+
+#[test]
+fn e6_numbering_schemes() {
+    assert_eq!(e6_numbering(9, false), [10, 0, 1, 2, 3]);
+    assert_eq!(e6_numbering(9, true), [10, 0, 12, 13, 14]);
+}
+
+#[test]
+fn backdate_must_be_after_the_server_and_a_minute_ago() {
+    use chrono::TimeZone;
+    // 2026-12-12 12:00:00 Kyiv (+02:00) = 10:00:00 UTC.
+    let now = chrono::Utc
+        .with_ymd_and_hms(2026, 12, 12, 10, 0, 0)
+        .unwrap();
+    assert_eq!(
+        parse_kyiv_ts("20261212120000"),
+        Some(now),
+        "Kyiv winter time is UTC+2"
+    );
+    let last = Some("20261212100000");
+    assert!(backdate_checked(Some("20261212115800"), last, now).is_ok());
+    assert!(backdate_checked(Some("20261212115901"), last, now).is_err()); // < 60 s ago
+    assert!(backdate_checked(Some("20261212100000"), last, now).is_err()); // not after last
+    assert!(backdate_checked(Some("20261212095959"), last, now).is_err());
+    assert!(backdate_checked(Some("2026121211580"), last, now).is_err());
+    assert!(backdate_checked(None, last, now).is_err());
+    assert!(backdate_checked(Some("20261212115800"), None, now).is_err());
+    assert!(parse_kyiv_ts("20261332000000").is_none());
 }
 
 #[test]
