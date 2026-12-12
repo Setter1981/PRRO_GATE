@@ -286,7 +286,7 @@ async fn register_lines(
         "== Каса {f} ({}) ==",
         match cfg.fiscal_mode {
             FiscalMode::Test => "тестова",
-            FiscalMode::Prod => "бойова",
+            FiscalMode::Prod => "фіскальна",
         }
     )];
     let names_line: Vec<&str> = [cfg.org_name.as_deref(), cfg.point_name.as_deref()]

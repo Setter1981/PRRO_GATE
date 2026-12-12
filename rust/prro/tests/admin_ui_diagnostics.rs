@@ -258,14 +258,14 @@ fn = "{FN}"
     )
 }
 
-async fn register(app: &App, fiscal_number: &str) {
+async fn register(app: &App, fiscal_number: &str, fiscal_mode: FiscalMode) {
     fn_cfg::insert(
         app.db(),
         &fn_cfg::NewFnConfig {
             fiscal_number: fiscal_number.into(),
             tax_number: "12345678".into(),
             vat_payer_inn: None,
-            fiscal_mode: FiscalMode::Test,
+            fiscal_mode,
             org_name: Some("ТОВ Діагностика".into()),
             point_name: Some("Каса біля входу".into()),
             org_address: None,
@@ -357,8 +357,9 @@ async fn stand_with(timeout: Duration) -> Stand {
     let text = config_toml(dir.path());
     let cfg = AppConfig::from_toml(&text).expect("config");
     let app = App::boot(cfg.clone()).await.expect("boot");
-    register(&app, FN).await;
-    register(&app, FN2).await;
+    register(&app, FN, FiscalMode::Test).await;
+    // A production register: "фіскальна" (operator wording 2026-12-12), never "бойова".
+    register(&app, FN2, FiscalMode::Prod).await;
     prro::runtime::bootstrap::bootstrap_fn_defaults(app.db_secure(), FN)
         .await
         .expect("defaults");
@@ -599,7 +600,7 @@ async fn the_report_carries_every_fact_and_no_secret() {
         "  - Петро Звичайний: ключ діє до ",
         "Остання критична подія: немає",
         "Перевірка зв'язку з ДПС: ще не виконувалась",
-        &format!("== Каса {FN2} (тестова) =="),
+        &format!("== Каса {FN2} (фіскальна) =="),
         "Стан: каса ще не запускалась у цьому шлюзі",
         "Касири: не зареєстровано",
     ] {

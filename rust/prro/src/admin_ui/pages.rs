@@ -260,7 +260,7 @@ fn card(
     let fnum = &v.cfg.fiscal_number;
     let mode = match v.cfg.fiscal_mode {
         FiscalMode::Test => badge("тестова", Tone::Info),
-        FiscalMode::Prod => badge("бойова", Tone::Neutral),
+        FiscalMode::Prod => badge("фіскальна", Tone::Neutral),
     };
     let mut out = format!(
         "<section class=\"card\"><h2>Каса {} {}</h2>",

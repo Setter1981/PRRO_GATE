@@ -79,7 +79,7 @@ fn route_refusal(e: &environment_guard::EnvironmentError) -> &'static str {
             "тестова каса, а адреса не тестова — служба з такими налаштуваннями не запуститься"
         }
         E::ProductionRegisterOnTestEndpoint { .. } => {
-            "бойова каса, а адреса тестова — служба з такими налаштуваннями не запуститься"
+            "фіскальна каса, а адреса тестова — служба з такими налаштуваннями не запуститься"
         }
         E::TestEndpointNotTest { .. } => {
             "адреса для тестових кас не тестова — служба з такими налаштуваннями не запуститься"
@@ -199,7 +199,7 @@ pub(super) async fn page(State(st): State<AdminUiState>, headers: HeaderMap) -> 
         for r in &registers {
             let mode = match r.fiscal_mode {
                 FiscalMode::Test => badge("тестова", Tone::Info),
-                FiscalMode::Prod => badge("бойова", Tone::Neutral),
+                FiscalMode::Prod => badge("фіскальна", Tone::Neutral),
             };
             let address = if endpoint.is_empty() {
                 badge("адресу ДПС не вказано", Tone::Warn)
