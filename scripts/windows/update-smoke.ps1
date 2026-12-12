@@ -166,6 +166,9 @@ try {
         $listener = New-Object System.Net.Sockets.TcpListener ([System.Net.IPAddress]::Loopback, $port)
         $listener.Start()
         while ($true) {
+            # Polled, not a blocking accept: a job stuck inside AcceptTcpClient cannot be
+            # stopped, and the script then never ends (seen under the service run).
+            if (-not $listener.Pending()) { Start-Sleep -Milliseconds 50; continue }
             $client = $listener.AcceptTcpClient()
             try {
                 $stream = $client.GetStream()
