@@ -768,8 +768,14 @@ async fn a_live_check_says_when_a_cashier_is_not_registered() {
     // no count (operator ruling 2026-12-12 — that list is for a future accountant view).
     for page in [&text, &r.body] {
         assert!(!page.contains("Хтось Інший"), "another person's name shown");
-        assert!(!page.contains("старший касир"), "another person's role shown");
-        assert!(!page.contains("Касири каси в ДПС"), "the list is summarised");
+        assert!(
+            !page.contains("старший касир"),
+            "another person's role shown"
+        );
+        assert!(
+            !page.contains("Касири каси в ДПС"),
+            "the list is summarised"
+        );
     }
     let payload: serde_json::Value = serde_json::from_str(&audit_rows(s.db()).await[0].1).unwrap();
     assert_eq!(payload["keys_not_listed"], 2);
