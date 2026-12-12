@@ -59,3 +59,4 @@ cc 7e7ab6c121ce2f5eb0eaf347b0e060a82f496fa11ff1a409eb1ffb25ddddb924 # shrinks to
 cc 3055431373ecb44e9c5b147146ad53d9f3a4008a6f9ac095b334bfc78361db96 # shrinks to ops = [Crash(Send), Reboot, OperatorComplete(Accepted), XReport]
 cc 01ead814f236b769b46a21cbc8b514c07d2c1884edd92709755e99245497fffc # shrinks to ops = [OfflineSell, OperatorComplete(Accepted), Crash(Sign)]
 cc efcfbe826c86a3a90d5c64b3889525068488891e06f4d1db355d1c2d575be942 # shrinks to ops = [Crash(Kvt1), Replenish(Granted), Reboot, OnlineZReport(DpsScript([Superseded])), RepeatReboot, DuplicateIdemKey, OfflineServiceOut]
+cc 97c93c056f1ae7092f35e7978deefb011449bc40987f64f8d68ac9aed466d759 # shrinks to ops = [Crash(Kvt1), Replenish(Ambiguous), Reboot, OnlineZReport(DpsScript([Ack, Ack]))]
