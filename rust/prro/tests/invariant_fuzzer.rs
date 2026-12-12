@@ -10030,3 +10030,76 @@ fn seed_efcfbe82_sent_sale_then_code_request_then_start_then_z() {
         false,
     );
 }
+
+// ── The same SENT sale, when the code request's answer was LOST ─────────────────────────────────
+//
+// Fuzzer find (seed `cc 97c93c05…`, on main after #484): `[Crash(Kvt1), Replenish(Ambiguous),
+// Reboot, OnlineZReport([Ack, Ack])]` → the Z was refused `Z_QUIESCENCE_PENDING` where the model
+// predicted an issued Z.
+//
+// The twin of the granted case above, one step harder: the tax service PROCESSED the code request
+// but its answer was lost, so we recorded nothing (no codes, no seed, no witness). Its latest check
+// is that request — an id that is none of ours, content whose hash is not our delivered tip — so
+// the start's SENT probe took the "foreign tip" arm: the sale went
+// `REQUIRES_MANUAL_RECONCILIATION`, which online with a fiscal number blocks the Z quiescence for
+// good (no transition leaves it, no operator command resolves it). The register could never close
+// its shift.
+//
+// The request's own `<MAC>` names the element it chains from: our delivered tip, the sale. The tax
+// service chain-checks every check it takes, so it holds the sale: it completes `SENT → ACK` with no
+// re-send (`boot_phase::held_by_newer_chain_check`, the "chains from our tip" arm). Production pins
+// without the fuzzer: `held_send_auto_accept.rs` T11 / T11b / T11c.
+
+/// Sale accepted → crash before its KVT1 was recorded → code request processed, answer lost →
+/// start: the sale completes at the start, and the Z is accepted.
+#[tokio::test]
+async fn a_sent_sale_followed_by_an_ambiguous_code_request_completes_at_the_start_and_the_z_closes()
+{
+    let mut ctx = interp::FuzzCtx::new_online_open_shift().await;
+    let mut model = RefModel::new_online_open_shift();
+    let mut st = CrashState::default();
+    let states = steps_then_states(
+        &mut ctx,
+        &mut model,
+        &mut st,
+        &[
+            Op::Crash(Stage::Kvt1),
+            Op::Replenish(ReplenishLeaf::Ambiguous),
+            Op::Reboot,
+        ],
+    )
+    .await;
+    assert_eq!(
+        states,
+        vec![(1, "ACK".to_string())],
+        "the tax service's latest check is our code request, whose <MAC> is the sale: the sale is \
+         proven held and must complete at the start (not REQUIRES_MANUAL_RECONCILIATION)"
+    );
+    let states = steps_then_states(
+        &mut ctx,
+        &mut model,
+        &mut st,
+        &[Op::OnlineZReport(DpsScript::ack_path())],
+    )
+    .await;
+    assert_eq!(
+        states,
+        vec![(1, "ACK".to_string()), (2, "ACK".to_string())],
+        "with the sale complete the Z must be accepted"
+    );
+    settle_and_scan(&mut ctx, st.pending_crash).await;
+}
+
+/// The minimal failing sequence of seed `cc 97c93c05…`, through the generative driver.
+#[test]
+fn seed_97c93c05_sent_sale_then_ambiguous_code_request_then_start_then_z() {
+    drive(
+        &[
+            Op::Crash(Stage::Kvt1),
+            Op::Replenish(ReplenishLeaf::Ambiguous),
+            Op::Reboot,
+            Op::OnlineZReport(DpsScript(vec![WireResponse::Ack, WireResponse::Ack])),
+        ],
+        false,
+    );
+}
