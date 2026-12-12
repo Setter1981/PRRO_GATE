@@ -722,23 +722,70 @@ pub(super) async fn flag_set(
 
 // ───────────────────────────── a new register ─────────────────────────────
 
-fn register_form(sess: &Session) -> String {
+/// What "Заповнити з ДПС" put into the "Нова каса" form (`dps_fill`); empty — a blank form.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+///
+/// The mode is only PRE-SELECTED (from the tax service's `Testing` flag, `dps_fill`): the
+/// operator may change it, and the choice stands.
+pub(super) struct Prefill {
+    pub fiscal_number: String,
+    pub tax_number: String,
+    /// The mode pre-selected in the form; `None` — none (the operator chooses).
+    pub mode: Option<FiscalMode>,
+    pub vat_payer_inn: String,
+    pub org_name: String,
+    pub point_name: String,
+    pub org_address: String,
+    /// Filled from the tax service's production directory: the form carries
+    /// [`super::dps_fill::FROM_DPS_FIELD`] (and the flag, [`super::dps_fill::TESTING_FIELD`]),
+    /// for the warnings of the result page.
+    pub from_dps: bool,
+    /// The production directory's `Testing` flag of the picked register, when it came.
+    pub dps_testing: Option<bool>,
+}
+
+fn register_form(sess: &Session, p: &Prefill) -> String {
+    let mut from_dps = String::new();
+    if p.from_dps {
+        from_dps.push_str(&format!(
+            "<input type=\"hidden\" name=\"{}\" value=\"1\">",
+            super::dps_fill::FROM_DPS_FIELD
+        ));
+        if let Some(testing) = p.dps_testing {
+            from_dps.push_str(&format!(
+                "<input type=\"hidden\" name=\"{}\" value=\"{}\">",
+                super::dps_fill::TESTING_FIELD,
+                u8::from(testing)
+            ));
+        }
+    }
+    let checked = |mode: FiscalMode| {
+        if p.mode == Some(mode) {
+            " checked"
+        } else {
+            ""
+        }
+    };
+    let (test_checked, prod_checked) = (checked(FiscalMode::Test), checked(FiscalMode::Prod));
     format!(
-        "<div class=\"card\"><form method=\"post\" action=\"/nova-kasa\" class=\"stack\">{}\
+        "<div class=\"card\"><form method=\"post\" action=\"/nova-kasa\" class=\"stack\">{}{from_dps}\
          <div><label for=\"fn\">Фіскальний номер каси (10 цифр)</label>\
-         <input id=\"fn\" name=\"fn\" inputmode=\"numeric\" required></div>\
+         <input id=\"fn\" name=\"fn\" inputmode=\"numeric\" required value=\"{}\"></div>\
          <div><label for=\"tn\">Податковий номер (ЄДРПОУ / РНОКПП, 8–12 цифр)</label>\
-         <input id=\"tn\" name=\"tax_number\" inputmode=\"numeric\" required></div>\
+         <input id=\"tn\" name=\"tax_number\" inputmode=\"numeric\" required value=\"{}\"></div>\
          <fieldset><legend>Режим каси</legend>\
-         <label><input type=\"radio\" name=\"fiscal_mode\" value=\"test\" required> тестова \
-         (демо-сервер ДПС)</label>\
-         <label><input type=\"radio\" name=\"fiscal_mode\" value=\"prod\"> бойова</label>\
+         <label><input type=\"radio\" name=\"fiscal_mode\" value=\"test\" required{test_checked}> \
+         тестова (демо-сервер ДПС)</label>\
+         <label><input type=\"radio\" name=\"fiscal_mode\" value=\"prod\"{prod_checked}> бойова</label>\
          </fieldset>\
          <div><label for=\"vat\">ІПН платника ПДВ (12 цифр; порожньо — не платник ПДВ)</label>\
-         <input id=\"vat\" name=\"vat_payer_inn\" inputmode=\"numeric\"></div>\
-         <div><label for=\"org\">Назва платника</label><input id=\"org\" name=\"org_name\"></div>\
-         <div><label for=\"pt\">Назва точки</label><input id=\"pt\" name=\"point_name\"></div>\
-         <div><label for=\"adr\">Адреса</label><input id=\"adr\" name=\"org_address\"></div>\
+         <input id=\"vat\" name=\"vat_payer_inn\" inputmode=\"numeric\" value=\"{}\"></div>\
+         <div><label for=\"org\">Назва платника</label>\
+         <input id=\"org\" name=\"org_name\" value=\"{}\"></div>\
+         <div><label for=\"pt\">Назва точки</label>\
+         <input id=\"pt\" name=\"point_name\" value=\"{}\"></div>\
+         <div><label for=\"adr\">Адреса</label>\
+         <input id=\"adr\" name=\"org_address\" value=\"{}\"></div>\
          <div><label><input type=\"checkbox\" name=\"offline_enabled\" value=\"1\" checked> \
          Каса може працювати офлайн</label></div>\
          <div><label for=\"omin\">Мінімум вільних офлайн-кодів (0 — як у шлюзі)</label>\
@@ -746,8 +793,40 @@ fn register_form(sess: &Session) -> String {
          <div><label for=\"omax\">Скільки кодів просити (0 — як у шлюзі)</label>\
          <input id=\"omax\" name=\"max_offline_codes\" inputmode=\"numeric\" value=\"0\"></div>\
          <div><button type=\"submit\">Додати касу</button></div></form></div>",
-        csrf_field(sess)
+        csrf_field(sess),
+        esc(&p.fiscal_number),
+        esc(&p.tax_number),
+        esc(&p.vat_payer_inn),
+        esc(&p.org_name),
+        esc(&p.point_name),
+        esc(&p.org_address),
     )
+}
+
+/// The "Нова каса" page: `top` (a message, or the key's registers from the tax service), the
+/// form (filled with `prefill`), then "Заповнити з ДПС" ([`super::dps_fill`]). Not `ok` — a
+/// refusal (`400`).
+pub(super) async fn new_register_page(
+    st: &AdminUiState,
+    sess: &Session,
+    top: &str,
+    prefill: &Prefill,
+    ok: bool,
+) -> Response {
+    let keys = match super::dps_fill::known_keys(&st.inner.secure).await {
+        Ok(k) => k,
+        Err(e) => return internal_error("operators", &e),
+    };
+    let body = format!(
+        "<p><a href=\"/\">← Усі каси</a></p><h1>Нова каса</h1>{top}{}{}",
+        register_form(sess, prefill),
+        super::dps_fill::card(sess, &keys)
+    );
+    let mut resp = signed_in_page(st, sess, "Нова каса", false, &body).await;
+    if !ok && resp.status() == StatusCode::OK {
+        *resp.status_mut() = StatusCode::BAD_REQUEST;
+    }
+    resp
 }
 
 /// `GET /nova-kasa`.
@@ -761,11 +840,7 @@ pub(super) async fn new_register_form(
     if st.inner.settings.is_none() {
         return unavailable(&st, &sess).await;
     }
-    let body = format!(
-        "<p><a href=\"/\">← Усі каси</a></p><h1>Нова каса</h1>{}",
-        register_form(&sess)
-    );
-    signed_in_page(&st, &sess, "Нова каса", false, &body).await
+    new_register_page(&st, &sess, "", &Prefill::default(), true).await
 }
 
 /// What the listeners of the config say about register `fiscal_number`, as page HTML.
@@ -856,6 +931,12 @@ pub(super) async fn new_register_post(
     match outcome {
         Ok(mode) => {
             let f = esc(&fiscal_number);
+            // Filled from the production directory and added as "тестова": a warning only —
+            // the operator's choice stands.
+            let mut added = notice(&format!("Касу {fiscal_number} додано."), Tone::Ok);
+            for warning in super::dps_fill::add_warnings(&form, &fiscal_number, mode) {
+                added.push_str(&notice(&warning, Tone::Warn));
+            }
             let body = format!(
                 "<p><a href=\"/\">← Усі каси</a></p><h1>Касу додано</h1>{}\
                  <div class=\"card\"><p>Каса {f} — {}.</p>{}\
@@ -864,7 +945,7 @@ pub(super) async fn new_register_post(
                  цього не станеться, причину видно в журналі каси.</p>\
                  <p class=\"pager\"><a href=\"/kasa/{f}/kasyr\">Додати касира →</a>\
                  <a href=\"/kasa/{f}/nalashtuvannia\">Налаштування каси →</a></p></div>",
-                notice(&format!("Касу {fiscal_number} додано."), Tone::Ok),
+                added,
                 badge(
                     match mode {
                         FiscalMode::Test => "тестова",
@@ -880,16 +961,14 @@ pub(super) async fn new_register_post(
             signed_in_page(&st, &sess, "Касу додано", false, &body).await
         }
         Err(m) => {
-            let body = format!(
-                "<p><a href=\"/\">← Усі каси</a></p><h1>Нова каса</h1>{}{}",
-                notice(&m, Tone::Bad),
-                register_form(&sess)
-            );
-            let mut resp = signed_in_page(&st, &sess, "Нова каса", false, &body).await;
-            if resp.status() == StatusCode::OK {
-                *resp.status_mut() = StatusCode::BAD_REQUEST;
-            }
-            resp
+            new_register_page(
+                &st,
+                &sess,
+                &notice(&m, Tone::Bad),
+                &Prefill::default(),
+                false,
+            )
+            .await
         }
     }
 }

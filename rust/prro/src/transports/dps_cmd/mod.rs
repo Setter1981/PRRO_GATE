@@ -40,7 +40,9 @@ pub use answers::{
     OperatorsAnswer, RegistrarState, ServerState, ShiftEntry, ShiftsAnswer, TaxObject,
     TransactionsRegistrar,
 };
-pub use http::{CommandClientSettings, HttpDpsCommandClient, DEFAULT_COMMAND_URL};
+pub use http::{
+    CommandClientSettings, HttpDpsCommandClient, UnsignedCommandClient, DEFAULT_COMMAND_URL,
+};
 
 /// What a register in demo mode is told instead of an answer.
 pub const NOT_SUPPORTED_IN_DEMO: &str =

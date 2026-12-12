@@ -1228,9 +1228,21 @@ pub const SENT_HELD_BY_NEWER_CHAIN_CHECK_EVENT: &str = "SENT_HELD_BY_NEWER_CHAIN
 ///   T=112 request included, settled live, see `offline_code_replenish.rs`), so holding a newer
 ///   element of our chain means it holds every element below it — this document included.
 ///
+/// One more proof, one link further: the check is a T=112 code request whose `<MAC>` IS our
+/// delivered chain tip ([`code_request_chained_from`]).  That is an AMBIGUOUS code request (the tax
+/// service processed it, its answer was lost, we recorded nothing — bd `PRRO_GATE-2ds`): its content
+/// hash is no value of ours, but it names the element it chains from.  The tax service took it, so
+/// it held what it chains from — our delivered tip, at or above this document — and, chain-checked
+/// all the way down, this document.  Only a code request counts: its content is our own request
+/// XML verbatim (live-proven, `offline_code_replenish.rs` step 6), and a code request is the one
+/// check of ours that can become the tax service's latest without our ledger knowing.  The chain
+/// DIVERGENCE it leaves (the tax service's tip is that request, ours is not) is unchanged and is not
+/// this function's business: the next send earns `-12` and the operator's MacReseed takes the tip
+/// the tax service names (bd `PRRO_GATE-3uo`).
+///
 /// A foreign or unreadable check, a check whose content is this document's own (under a different
-/// id) or one that is not our delivered tip, is NOT a proof: the caller keeps its existing arms.
-/// Reads only; no network.
+/// id), or one that neither is nor (as a code request) chains from our delivered tip, is NOT a
+/// proof: the caller keeps its existing arms.  Reads only; no network.
 pub async fn held_by_newer_chain_check(
     pool: &SqlitePool,
     doc: &crate::db::repositories::fiscal_documents::DocumentRow,
@@ -1242,16 +1254,46 @@ pub async fn held_by_newer_chain_check(
     let Some(own) = doc.unsigned_xml_sha256 else {
         return Ok(false);
     };
-    if !matches!(
+    let content = prro_crypto::cms::signed_data::extract_econtent(data_sign).ok();
+    let theirs: Option<[u8; 32]> = content
+        .as_deref()
+        .map(|content| Sha256::digest(content).into());
+    if matches!(
         tip_consistency(pool, &doc.fiscal_number, outcome).await?,
         TipConsistency::Consistent { .. }
     ) {
+        return Ok(theirs.is_some_and(|theirs| theirs != own));
+    }
+    // Not our tip: is it a code request chained FROM our delivered tip?
+    let Some(chained_from) = content.as_deref().and_then(code_request_chained_from) else {
+        return Ok(false);
+    };
+    if theirs.is_none_or(|theirs| theirs == own) {
         return Ok(false);
     }
-    let theirs: Option<[u8; 32]> = prro_crypto::cms::signed_data::extract_econtent(data_sign)
-        .ok()
-        .map(|content| Sha256::digest(&content).into());
-    Ok(theirs.is_some_and(|theirs| theirs != own))
+    let delivered =
+        fiscal_documents::delivered_chain_tip_unsigned_xml_sha256(pool, &doc.fiscal_number).await?;
+    Ok(delivered.is_some_and(|tip| tip.as_slice() == chained_from.as_slice()))
+}
+
+/// The chain link a T=112 code request names: `Some(h)` when `content` is a code request
+/// (`<C T='112'>`, the shape `transports::dps::t112::build_t112_request` emits) whose `<MAC>` is a
+/// 32-byte hex hash; `None` for any other check, a genesis `<MAC></MAC>`, or malformed hex.  Pure.
+pub fn code_request_chained_from(content: &[u8]) -> Option<[u8; 32]> {
+    let text = std::str::from_utf8(content).ok()?;
+    if !text.contains("<C T='112'>") {
+        return None;
+    }
+    let start = text.rfind("<MAC>")? + "<MAC>".len();
+    let hex = &text[start..start + text[start..].find("</MAC>")?];
+    if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (i, byte) in out.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(hex.get(i * 2..i * 2 + 2)?, 16).ok()?;
+    }
+    Some(out)
 }
 
 /// Complete a `SENT` document the tax service provably holds ([`held_by_newer_chain_check`]):
@@ -1285,9 +1327,17 @@ pub async fn complete_sent_held_by_newer_chain_check(
     let doc_lnd = doc.lnd;
     let tip_id = dps_tip_id.to_string();
     let own_sfn = own_server_fiscal_no.to_string();
-    let tip_content_sha256 = prro_crypto::cms::signed_data::extract_econtent(dps_tip_data_sign)
-        .ok()
-        .map(|content| hex_lower(&Sha256::digest(&content)));
+    let tip_content = prro_crypto::cms::signed_data::extract_econtent(dps_tip_data_sign).ok();
+    let tip_content_sha256 = tip_content
+        .as_deref()
+        .map(|content| hex_lower(&Sha256::digest(content)));
+    // When the check is a code request (T=112): the element of ours its `<MAC>` chains from — the
+    // forensic trail of the "chains from our tip" proof (an ambiguous T=112, see
+    // `held_by_newer_chain_check`); `null` for any other check.
+    let tip_code_request_chained_from = tip_content
+        .as_deref()
+        .and_then(code_request_chained_from)
+        .map(|h| hex_lower(&h));
     let wire_started = wire_call_started_at.to_string();
     let wire_finished = wire_call_finished_at.to_string();
     with_immediate(pool, move |tx| {
@@ -1315,9 +1365,10 @@ pub async fn complete_sent_held_by_newer_chain_check(
                 "server_fiscal_no": own_sfn,
                 "dps_tip_id": tip_id,
                 "dps_tip_content_sha256": tip_content_sha256,
+                "dps_tip_code_request_chained_from": tip_code_request_chained_from,
                 "kvt1_raw_is": "the tax service's latest check (a newer element of our chain), not this document's own lastChk answer",
                 "rationale":
-                    "SENT doc: the tax service's latest check is our delivered chain tip, strictly newer than this document; it chain-checks every check it takes, so it holds this document — completed SENT -> ACK, no send",
+                    "SENT doc: the tax service's latest check is our delivered chain tip, or a code request chained from it, strictly newer than this document; it chain-checks every check it takes, so it holds this document — completed SENT -> ACK, no send",
             });
             audit_log::append_tx(
                 tx,
@@ -3050,7 +3101,8 @@ pub(crate) async fn dispatch_sent_via_probe(
     let wire_finished = iso8601_now();
 
     // A `Mismatch` whose check is a NEWER element of our own chain proves the tax service holds this
-    // document (a newer sale, or a granted T=112 code request, chained from it): complete it.  Without
+    // document (a newer sale, or a granted T=112 code request, chained from it — or an ambiguous code
+    // request whose `<MAC>` is our delivered tip): complete it.  Without
     // this the id-only arms below left it `SENT` for good ("superseded" — its own `lastChk` answer
     // can never come back) or sent it to manual reconciliation (a code request's id is none of our
     // documents) — either way blocking the shift's Z quiescence.  Read-only; decided before the

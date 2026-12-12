@@ -255,8 +255,18 @@ impl DpsChannel for TaxService {
     async fn info_rro(&self, _: &CheckSignBlob) -> Result<RroInfo, DpsError> {
         unreachable!("info_rro is not exercised here")
     }
-    async fn ask_offline_codes(&self, _: CheckEnvelope) -> Result<OfflineCodesResponse, DpsError> {
-        unreachable!("ask_offline_codes is not exercised here")
+    /// T11: the tax service PROCESSES the code request (T=112) — it becomes its latest check, under
+    /// an id the register never learns, as the 2026-12-09 live finding recorded — and its answer is
+    /// lost on the way back: an AMBIGUOUS code request (bd `PRRO_GATE-2ds`, live-captured
+    /// 2026-07-31). The register persists nothing.
+    async fn ask_offline_codes(
+        &self,
+        envelope: CheckEnvelope,
+    ) -> Result<OfflineCodesResponse, DpsError> {
+        *self.latest.lock().unwrap() = Some(("T112-NEVER-LEARNT".into(), envelope.check_sign));
+        Err(DpsError::Transport(
+            "the code request's answer was lost after the tax service processed it".into(),
+        ))
     }
 }
 
@@ -1308,6 +1318,191 @@ async fn t10b_an_unreadable_newer_check_keeps_the_kvt1_hold() {
         .is_empty());
 }
 
+// ─── T11: a SENT sale whose latest check is an AMBIGUOUS code request chained from it ───
+//
+// Fuzzer catch (seed `cc 97c93c05…`, `[Crash(Kvt1), Replenish(Ambiguous), Reboot,
+// OnlineZReport([Ack, Ack])]`): a sale the tax service accepted rests `SENT` (its confirmation did
+// not come back); then a request for offline codes (T=112) is processed by the tax service but its
+// answer is lost, so the register records nothing — no codes, no seed, no witness. The tax
+// service's latest check is now that code request: its id is none of ours and its content hash is
+// not our delivered tip (we never adopted it), so the start's SENT probe called it "foreign" and
+// sent the sale to `REQUIRES_MANUAL_RECONCILIATION` — which, online with a fiscal number, blocks
+// the shift's Z quiescence for good (no transition leaves that state, no operator command
+// resolves it): the register can never close its shift.
+//
+// The code request's own content says where it chains from: its `<MAC>` is our delivered chain
+// tip — this very sale. The tax service chain-checks every check it takes (the T=112 request
+// included, settled live), so it took a request chained from the sale: it holds the sale.
+
+/// The sale accepted as `SFN-1` rests `SENT` (its confirmation's `lastChk` failed); then an
+/// ambiguous code request the tax service processed. Returns nothing; asserts the setup.
+async fn sent_sale_then_ambiguous_code_request(app: &App, tax: &Arc<TaxService>) {
+    tax.will(Send::Accept("SFN-1"));
+    tax.script_last(Err(DpsError::Transport(
+        "the confirmation's lastChk did not come back".into(),
+    )));
+    let _ = sell(app, tax, 1).await;
+    assert_eq!(doc_state_by_lnd(app.db(), 1).await, "SENT");
+    let seed_before: Option<Vec<u8>> = sqlx::query_scalar(
+        "SELECT last_known_unsigned_xml_sha256 FROM node_state WHERE fiscal_number = ?",
+    )
+    .bind(FN)
+    .fetch_one(app.db())
+    .await
+    .unwrap();
+
+    let svc =
+        prro::services::offline_sync::offline_code_replenish::OfflineCodeReplenishService::new(
+            app.clone(),
+            Arc::clone(tax) as Arc<dyn DpsChannel>,
+            Arc::new(signing_ctx()),
+        );
+    let r = svc.replenish(FN, TN, 1, 1).await;
+    assert!(r.is_err(), "the answer was lost: {r:?}");
+    let (latest_id, _) = tax.latest().expect("the tax service took the code request");
+    assert_eq!(
+        latest_id, "T112-NEVER-LEARNT",
+        "the code request reached the tax service and is its latest check"
+    );
+    let seed_after: Option<Vec<u8>> = sqlx::query_scalar(
+        "SELECT last_known_unsigned_xml_sha256 FROM node_state WHERE fiscal_number = ?",
+    )
+    .bind(FN)
+    .fetch_one(app.db())
+    .await
+    .unwrap();
+    assert_eq!(
+        seed_after, seed_before,
+        "an ambiguous code request moves nothing of ours"
+    );
+}
+
+#[tokio::test]
+async fn t11_a_sent_sale_whose_latest_check_is_an_ambiguous_code_request_chained_from_it_completes_at_the_start(
+) {
+    let (_dir, app) = boot_app().await;
+    seed_online_register(app.db()).await;
+    let tax = TaxService::new();
+    sent_sale_then_ambiguous_code_request(&app, &tax).await;
+
+    let (ctx, sign) = view(&tax);
+    app.reconcile_pending_with(ReconciliationRuntime::single_fn(RuntimeView {
+        dps: tax.as_ref(),
+        signing_ctx: &ctx,
+        fn_sign: &sign,
+    }))
+    .await
+    .expect("the start reconciles");
+    assert_eq!(
+        doc_state_by_lnd(app.db(), 1).await,
+        "ACK",
+        "the tax service's latest check is our code request, chained from the sale (its <MAC>): \
+         the sale is held and must complete, not go to manual reconciliation"
+    );
+    assert_eq!(tax.sends(), 1, "no re-send, ever");
+    let proof = audits(app.db(), "SENT_HELD_BY_NEWER_CHAIN_CHECK").await;
+    assert_eq!(proof.len(), 1, "the completion is recorded once");
+    assert!(
+        proof[0].1.contains("\"dps_tip_id\":\"T112-NEVER-LEARNT\""),
+        "the record names the check that proved it: {}",
+        proof[0].1
+    );
+    let sale_hash: Vec<u8> = sqlx::query_scalar(
+        "SELECT unsigned_xml_sha256 FROM fiscal_documents WHERE fiscal_number = ? AND lnd = 1",
+    )
+    .bind(FN)
+    .fetch_one(app.db())
+    .await
+    .unwrap();
+    assert!(
+        proof[0].1.contains(&format!(
+            "\"dps_tip_code_request_chained_from\":\"{}\"",
+            hex(&sale_hash)
+        )),
+        "the record names the element the code request chains from — the sale: {}",
+        proof[0].1
+    );
+
+    // The Z's quiescence gate — the one that refused `Z_QUIESCENCE_PENDING` — is clear.
+    let shift_id: ShiftId = {
+        let s: DbShiftId =
+            sqlx::query_scalar("SELECT current_shift_id FROM node_state WHERE fiscal_number = ?")
+                .bind(FN)
+                .fetch_one(app.db())
+                .await
+                .unwrap();
+        s.0
+    };
+    assert_eq!(
+        prro::runtime::ingress::z_builder::quiesce_shift_before_z(app.db(), FN, shift_id)
+            .await
+            .unwrap(),
+        prro::runtime::ingress::z_builder::QuiescenceOutcome::Clear,
+        "no receipt of the shift is left in flight: the Z may aggregate"
+    );
+}
+
+/// The same at the online-convergence tick (the SENT probe is one shared arm).
+#[tokio::test]
+async fn t11b_the_same_sale_completes_at_the_convergence_tick() {
+    let (_dir, app) = boot_app().await;
+    seed_online_register(app.db()).await;
+    let tax = TaxService::new();
+    sent_sale_then_ambiguous_code_request(&app, &tax).await;
+
+    let (ctx, sign) = view(&tax);
+    let v = RuntimeView {
+        dps: tax.as_ref(),
+        signing_ctx: &ctx,
+        fn_sign: &sign,
+    };
+    let summary = app
+        .converge_online_for_fn(FN, &v)
+        .await
+        .expect("convergence tick");
+    assert_eq!(doc_state_by_lnd(app.db(), 1).await, "ACK");
+    assert_eq!(summary.acked_held_by_newer_chain_check, 1);
+    assert_eq!(tax.sends(), 1, "no re-send, ever");
+}
+
+/// A code request chained from something that is NOT our delivered tip proves nothing: the sale
+/// keeps its existing "foreign" verdict (manual reconciliation), exactly as before.
+#[tokio::test]
+async fn t11c_a_code_request_chained_from_elsewhere_proves_nothing() {
+    let (_dir, app) = boot_app().await;
+    seed_online_register(app.db()).await;
+    let tax = TaxService::new();
+    tax.will(Send::Accept("SFN-1"));
+    tax.script_last(Err(DpsError::Transport(
+        "the confirmation's lastChk did not come back".into(),
+    )));
+    let _ = sell(&app, &tax, 1).await;
+    assert_eq!(doc_state_by_lnd(app.db(), 1).await, "SENT");
+    // A code request of this register whose <MAC> is not our tip (another chain's element).
+    let foreign_mac = "ab".repeat(32);
+    let xml = format!(
+        "<RQ V = '1'><DAT FN='{FN}' TN='{TN}' ZN='' DI='1' V='1'><C T='112'><H SIZE='1'></H></C>\
+         <TS>20261212120000</TS></DAT><MAC>{foreign_mac}</MAC></RQ>"
+    );
+    *tax.latest.lock().unwrap() = Some(("T112-ELSEWHERE".into(), attached_cms(xml.as_bytes())));
+
+    let (ctx, sign) = view(&tax);
+    app.reconcile_pending_with(ReconciliationRuntime::single_fn(RuntimeView {
+        dps: tax.as_ref(),
+        signing_ctx: &ctx,
+        fn_sign: &sign,
+    }))
+    .await
+    .expect("the start reconciles");
+    assert_eq!(
+        doc_state_by_lnd(app.db(), 1).await,
+        "REQUIRES_MANUAL_RECONCILIATION"
+    );
+    assert!(audits(app.db(), "SENT_HELD_BY_NEWER_CHAIN_CHECK")
+        .await
+        .is_empty());
+}
+
 // ─── The pure verdict ───
 
 #[test]
@@ -1386,6 +1581,51 @@ fn decide_table() {
         Decision::Keep(KeepReason::Foreign {
             actual_id: "ID-PREV".into()
         })
+    );
+}
+
+/// T11 — the code request's chain link, read from its content. Only a T=112 request with a full
+/// 32-byte hex `<MAC>` names one.
+#[test]
+fn code_request_chained_from_table() {
+    use prro::services::reconciliation::boot_phase::code_request_chained_from;
+    let mac = "e9e790ff8e0aa226ca4a85143aa0912fe499a0fa3dd468232419e3b77abab9c2";
+    let mut h = [0u8; 32];
+    for (i, b) in h.iter_mut().enumerate() {
+        *b = u8::from_str_radix(&mac[i * 2..i * 2 + 2], 16).unwrap();
+    }
+    // The live capture's request (`transports/dps/t112.rs` LIVE_XML), byte for byte.
+    let live = format!(
+        "<RQ V = '1'><DAT FN='4000162280' TN='13667753' ZN='' DI='1' V='1'><C T='112'><H SIZE='1'>\
+         </H></C><TS>20260707224141</TS></DAT><MAC>{mac}</MAC></RQ>"
+    );
+    assert_eq!(code_request_chained_from(live.as_bytes()), Some(h));
+    // A request built by the gateway itself (the very builder the replenish signs).
+    let built =
+        prro::transports::dps::t112::build_t112_request(FN, TN, 1, 1, 20261212120000, mac).unwrap();
+    assert_eq!(code_request_chained_from(built.xml.as_bytes()), Some(h));
+    // Genesis: an empty <MAC> names nothing.
+    let genesis =
+        prro::transports::dps::t112::build_t112_request(FN, TN, 1, 1, 20261212120000, "").unwrap();
+    assert_eq!(code_request_chained_from(genesis.xml.as_bytes()), None);
+    // Not a code request (a sale's check carries a <MAC> too): no.
+    let sale =
+        format!("<CHECK><CHECKHEAD><DOCTYPE>0</DOCTYPE></CHECKHEAD><MAC>{mac}</MAC></CHECK>");
+    assert_eq!(code_request_chained_from(sale.as_bytes()), None);
+    // Malformed links: short, non-hex, a sign character `from_str_radix` would take.
+    for bad in [
+        &mac[..62],
+        "zz".repeat(32).as_str(),
+        &format!("+f{}", &mac[2..]),
+    ] {
+        let xml = format!("<RQ V = '1'><DAT><C T='112'></C></DAT><MAC>{bad}</MAC></RQ>");
+        assert_eq!(code_request_chained_from(xml.as_bytes()), None, "{bad}");
+    }
+    // Not UTF-8 / no <MAC> at all.
+    assert_eq!(code_request_chained_from(&[0xFF, 0xFE, 0x00]), None);
+    assert_eq!(
+        code_request_chained_from(b"<RQ V = '1'><DAT><C T='112'></C></DAT></RQ>"),
+        None
     );
 }
 

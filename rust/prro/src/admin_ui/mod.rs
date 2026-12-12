@@ -17,7 +17,8 @@
 //!   idle timeout;
 //! - `X-Frame-Options: DENY`, a no-external-source CSP, `Cache-Control: no-store`;
 //! - every value on a page goes through [`html::esc`]; no key password, key file or key
-//!   path is ever read for a page.
+//!   path is ever put on a page ("Заповнити з ДПС" opens a cashier's key to ask the tax
+//!   service, [`dps_fill`] — the key is chosen by its cashier, never shown).
 //!
 //! **Operator actions (slice D)** — the ledger-changing actions of `prro admin`
 //! (`reset-stop-mode`, `recheck-tip`, `check-held`, `resolve-operator-pending`, `go-offline`,
@@ -48,6 +49,7 @@
 
 mod cashier;
 mod console;
+mod dps_fill;
 mod forms;
 mod gateway;
 pub mod glossary;
@@ -219,6 +221,9 @@ struct Inner {
     /// The service's ONE write path, for the cash console ([`console`]); `None` — the console
     /// says it is unavailable.
     console: Option<Arc<dyn crate::runtime::ingress::seam::WritePathEntry>>,
+    /// The PC-clock check's verdict (`runtime::clock_check`), for the overview's banner;
+    /// `None` — the check does not run with this page.
+    clock_check: Option<crate::runtime::clock_check::ClockCheck>,
 }
 
 impl AdminUiState {
@@ -231,6 +236,15 @@ impl AdminUiState {
     ) -> Self {
         if let Some(inner) = Arc::get_mut(&mut self.inner) {
             inner.updates = updates;
+        }
+        self
+    }
+
+    /// Show the PC-clock check's verdict (`runtime::clock_check`) on the overview. Call on a
+    /// freshly built state.
+    pub fn with_clock_check(mut self, check: crate::runtime::clock_check::ClockCheck) -> Self {
+        if let Some(inner) = Arc::get_mut(&mut self.inner) {
+            inner.clock_check = Some(check);
         }
         self
     }
@@ -322,6 +336,7 @@ impl AdminUiState {
                 actions: None,
                 updates: None,
                 console: None,
+                clock_check: None,
             }),
         }
     }
@@ -338,6 +353,8 @@ pub fn router(state: AdminUiState) -> Router {
             "/nova-kasa",
             get(settings::new_register_form).post(settings::new_register_post),
         )
+        .route("/nova-kasa/z-dps", post(dps_fill::list_post))
+        .route("/nova-kasa/z-dps/obraty", post(dps_fill::pick_post))
         .route(
             "/kasa/:fn/kasyr",
             get(cashier::form)
