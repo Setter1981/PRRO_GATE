@@ -873,7 +873,10 @@ async fn shift_age_and_offline_session_length_are_the_budgets_the_write_path_enf
     .await
     .unwrap();
     assert_eq!(reg.shift_age_s, b.shift_seconds.map(|s| s as u64));
-    assert_eq!(reg.offline_session_age_s, b.session_seconds.map(|s| s as u64));
+    assert_eq!(
+        reg.offline_session_age_s,
+        b.session_seconds.map(|s| s as u64)
+    );
 
     // Back online: the session is over — no session length, the month keeps it.
     sqlx::query(
@@ -890,7 +893,11 @@ async fn shift_age_and_offline_session_length_are_the_budgets_the_write_path_enf
         .unwrap();
     let reg = report_at(&g, now).await.registers[0].clone();
     assert_eq!(reg.offline_session_age_s, None, "online: no session length");
-    assert_eq!(reg.offline_seconds_this_month, 4 * 3600, "2 h + 05:00–07:00");
+    assert_eq!(
+        reg.offline_seconds_this_month,
+        4 * 3600,
+        "2 h + 05:00–07:00"
+    );
     assert!(reg.shift_age_s.is_some(), "the shift is still open");
 
     // The Z: the shift is closed (its id stays in node_state until the next open) — no age.

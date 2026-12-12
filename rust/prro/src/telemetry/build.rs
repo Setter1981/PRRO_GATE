@@ -104,9 +104,9 @@ pub async fn build(pool: &SqlitePool, i: Inputs<'_>) -> anyhow::Result<Built> {
         // from the sessions below.)
         let node: Option<(String, String)> =
             sqlx::query_as("SELECT mode, shift_state FROM node_state WHERE fiscal_number = ?")
-        .bind(fiscal_number)
-        .fetch_optional(pool)
-        .await?;
+                .bind(fiscal_number)
+                .fetch_optional(pool)
+                .await?;
         let free: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM offline_codes WHERE fiscal_number = ? AND consumed_at IS NULL",
         )
@@ -132,8 +132,7 @@ pub async fn build(pool: &SqlitePool, i: Inputs<'_>) -> anyhow::Result<Built> {
         .bind(fiscal_number)
         .fetch_one(pool)
         .await?;
-        let (node_mode, shift_state) =
-            node.unwrap_or_else(|| ("UNKNOWN".into(), "UNKNOWN".into()));
+        let (node_mode, shift_state) = node.unwrap_or_else(|| ("UNKNOWN".into(), "UNKNOWN".into()));
         // The time budgets the write path's admission gate enforces (24 h shift, 36 h offline
         // session, 168 h offline a month) — the SAME reader, at the report's `now`. Pure
         // SELECTs on the pool: no write transaction, no register lease.
