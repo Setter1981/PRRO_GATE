@@ -6339,6 +6339,7 @@ async fn harness_step(
     let codes_before = ctx.consumed_codes_count().await;
     let sends_before = ctx.send_calls(); // wire send count BEFORE the op (A3 no-resend)
     let shift_before = ctx.read_shift_state().await; // real shift_state BEFORE the op
+
     // D2 (operator ruling 2026-12-12): an active offline session with NO documents, under a
     // shift state that allows it, is closed by the drain's EMPTY-session finalize (node
     // GOING_ONLINE → ONLINE) — from such a start the go-online / drain MODE outcome is no longer
