@@ -940,8 +940,8 @@ pub async fn rollback(
             Ok(Some(newer)) => Some(newer),
             Err(e) => Some(e),
         };
-        match differs {
-            Some(newer) => {
+        if let Some(newer) = differs {
+            {
                 let refusal = format!(
                     "the live databases hold what the pre-update backup does not ({newer}); \
                      restoring it could undo what the tax service already holds — the rollback \
@@ -966,7 +966,6 @@ pub async fn rollback(
                 tracing::error!(target: "prro::update", %refusal, "ROLLBACK REFUSED");
                 return Err(refusal);
             }
-            None => {}
         }
         // Unique within the second (review N4): two rollbacks in one second never collide.
         let stamp = format!(
