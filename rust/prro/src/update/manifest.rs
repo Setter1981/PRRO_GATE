@@ -684,6 +684,54 @@ mod tests {
         assert!(v("1.0.0") > v("0.99.99"));
     }
 
+    /// Hex is read in either case: a release whose package hash and signature were written in
+    /// capitals (another tool's habit) is the same release, not a malformed one.
+    #[test]
+    fn hex_in_capitals_is_the_same_hex() {
+        assert_eq!(from_hex::<4>("00aB9fFf"), Some([0x00, 0xab, 0x9f, 0xff]));
+        assert_eq!(from_hex::<1>("FG"), None);
+        let f = fixture();
+        let hash = Sha256::digest(b"hello");
+        let mut m: serde_json::Value =
+            serde_json::from_slice(&manifest_json("0.2.0", TARGET, None)).unwrap();
+        m["package_sha256"] = serde_json::json!(to_hex(&hash).to_uppercase());
+        let bytes = serde_json::to_vec(&m).unwrap();
+        let lower = sign_manifest(&f.pkcs8, &bytes).unwrap();
+        let upper = format!(
+            "ed25519 {}\n",
+            lower.trim().strip_prefix("ed25519 ").unwrap().to_uppercase()
+        );
+        assert_ne!(upper, lower);
+        let r = verify_manifest(&trust(&f, "0.1.0"), &bytes, &upper).unwrap();
+        assert_eq!(r.package_sha256, <[u8; 32]>::from(hash));
+    }
+
+    /// The release tool checks what it just signed with the public key of the private key it
+    /// signed with: that key must be the pair's own.
+    #[test]
+    fn the_public_key_of_a_private_key_is_its_own() {
+        let a = fixture();
+        let b = fixture();
+        assert_ne!(a.public, b.public);
+        assert_eq!(public_key_of(&a.pkcs8), Ok(a.public));
+        assert_eq!(public_key_of(&b.pkcs8), Ok(b.public));
+        assert!(public_key_of(b"not a private key").is_err());
+    }
+
+    /// The urgency is named as the manifest writes it (the status line, the state file, the
+    /// audit rows and the admin page show this name).
+    #[test]
+    fn an_urgency_is_named_as_the_manifest_writes_it() {
+        assert_eq!(Urgency::Normal.as_str(), "normal");
+        assert_eq!(Urgency::Urgent.as_str(), "urgent");
+        for u in [Urgency::Normal, Urgency::Urgent] {
+            assert_eq!(
+                serde_json::to_value(u).unwrap(),
+                serde_json::json!(u.as_str())
+            );
+        }
+    }
+
     #[test]
     fn the_running_version_and_target_are_the_builds() {
         let t = Trust::production();

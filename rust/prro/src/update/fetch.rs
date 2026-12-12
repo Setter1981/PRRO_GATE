@@ -433,6 +433,62 @@ mod tests {
         );
     }
 
+    /// The deadline, exactly: a minute, plus one second per whole 32 KiB, at most two hours.
+    #[test]
+    fn the_download_deadline_is_a_minute_plus_a_second_per_32_kib_at_most_two_hours() {
+        const KIB32: u64 = 32 * 1024;
+        let secs = |s: u64| Duration::from_secs(s);
+        assert_eq!(download_deadline(KIB32 - 1), secs(60));
+        assert_eq!(download_deadline(KIB32), secs(61));
+        assert_eq!(download_deadline(KIB32 * 600), secs(660));
+        assert_eq!(download_deadline(KIB32 * (2 * 60 * 60 - 61)), secs(7199));
+        assert_eq!(download_deadline(KIB32 * (2 * 60 * 60 - 60)), secs(7200));
+        assert_eq!(download_deadline(KIB32 * (2 * 60 * 60)), secs(7200));
+    }
+
+    /// The caps are inclusive: a manifest or a signature of exactly the largest size is read,
+    /// one byte more is refused.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_manifest_or_signature_of_exactly_its_cap_is_read_one_byte_more_is_refused() {
+        let server = MockServer::start().await;
+        let manifest_cap = usize::try_from(MAX_MANIFEST_BYTES).unwrap();
+        let signature_cap = usize::try_from(MAX_SIGNATURE_BYTES).unwrap();
+        for (dir, manifest_len, signature_len) in [
+            ("at-cap", manifest_cap, signature_cap),
+            ("manifest-over", manifest_cap + 1, 10),
+            ("signature-over", 10, signature_cap + 1),
+        ] {
+            Mock::given(method("GET"))
+                .and(path(format!("/{dir}/manifest.json")))
+                .respond_with(ResponseTemplate::new(200).set_body_bytes(vec![b'm'; manifest_len]))
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path(format!("/{dir}/manifest.json.sig")))
+                .respond_with(ResponseTemplate::new(200).set_body_string("s".repeat(signature_len)))
+                .mount(&server)
+                .await;
+        }
+        let fetch = |dir: &str| {
+            let url = format!("{}/{dir}/manifest.json", server.uri());
+            tokio::task::spawn_blocking(move || fetch_manifest(&url))
+        };
+        let (m, s) = fetch("at-cap").await.unwrap().unwrap();
+        assert_eq!((m.len(), s.len()), (manifest_cap, signature_cap));
+        let over = fetch("manifest-over").await.unwrap();
+        assert!(
+            matches!(&over, Err(FetchError::Http { url, reason })
+                if url.ends_with("/manifest.json") && reason.contains("larger than 65536 bytes")),
+            "{over:?}"
+        );
+        let over = fetch("signature-over").await.unwrap();
+        assert!(
+            matches!(&over, Err(FetchError::Http { url, reason })
+                if url.ends_with("/manifest.json.sig") && reason.contains("larger than 1024 bytes")),
+            "{over:?}"
+        );
+    }
+
     #[test]
     fn a_shipped_build_asks_https_only_and_follows_no_redirect() {
         assert!(scheme_allowed("https://u.example/m.json", false));
