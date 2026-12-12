@@ -37,7 +37,11 @@ async fn add_register(main: &SqlitePool, secure: &SqlitePool, fiscal_number: &st
 
 /// A register with two cashiers on one key file (the page's key loader is the real one).
 async fn two_cashiers(ui: &WUi) -> String {
-    add_register(&ui.main, &ui.secure, FN_A).await;
+    two_cashiers_on(ui, FN_A).await
+}
+
+async fn two_cashiers_on(ui: &WUi, fiscal_number: &str) -> String {
+    add_register(&ui.main, &ui.secure, fiscal_number).await;
     let key_path = ui.dir.path().join("cashier.jks");
     std::fs::write(&key_path, cashier_jks(PASSWORD)).unwrap();
     let key_path = key_path.display().to_string();
@@ -51,7 +55,7 @@ async fn two_cashiers(ui: &WUi) -> String {
                 operator_id: inn.into(),
                 name: format!("Касир {inn}"),
                 key_path: key_path.clone(),
-                fiscal_number: FN_A.into(),
+                fiscal_number: fiscal_number.into(),
                 password: zeroize::Zeroizing::new(PASSWORD.as_bytes().to_vec()),
             },
             while_valid(),
@@ -182,4 +186,132 @@ async fn a_cashier_is_removed_after_the_confirmation_and_the_last_one_is_not() {
     assert_eq!(r.status, StatusCode::BAD_REQUEST);
     assert!(visible_text(&r.body).contains("останній касир"));
     assert_eq!(active(&ui.secure).await, vec![OTHER]);
+}
+
+// ── the register's primary ─────────────────────────────────────────────────
+
+async fn primary_of(secure: &SqlitePool, fiscal_number: &str) -> String {
+    prro::db::repositories::operators::find_by_fiscal_number(secure, fiscal_number)
+        .await
+        .unwrap()
+        .unwrap()
+        .operator_id
+}
+
+/// The page and the command line's function make the same change with the same audit rows
+/// (bar the register and the actor).
+#[tokio::test]
+async fn make_primary_on_the_page_is_the_command_lines_function() {
+    let ui = wui_at(while_valid()).await;
+    two_cashiers_on(&ui, FN_A).await;
+    two_cashiers_on(&ui, FN_B).await;
+    let (cookie, csrf) = sign_in(&ui.router).await;
+    let path = format!("/kasa/{FN_A}/kasyr/{OTHER}/osnovnyi");
+
+    let list = send(
+        &ui.router,
+        get(&format!("/kasa/{FN_A}/kasyr"), Some(&cookie)),
+    )
+    .await;
+    assert!(
+        list.body.contains(&format!("href=\"{path}\"")),
+        "a link for the non-primary"
+    );
+    let confirm = send(&ui.router, get(&path, Some(&cookie))).await;
+    assert!(visible_text(&confirm.body).contains("Так, зробити основним"));
+    assert_eq!(
+        primary_of(&ui.secure, FN_A).await,
+        INN,
+        "the confirmation changes nothing"
+    );
+
+    let before = audit_rows(&ui.main).await.len();
+    let done = send(&ui.router, post(&path, Some(&cookie), &[("csrf", &csrf)])).await;
+    assert_eq!(done.status, StatusCode::OK, "{}", visible_text(&done.body));
+    assert_eq!(primary_of(&ui.secure, FN_A).await, OTHER);
+    let by_page = audit_after(&ui.main, before).await;
+
+    let before = audit_rows(&ui.main).await.len();
+    prro::cashier_keys::set_primary(
+        &ui.main,
+        &ui.secure,
+        FN_B,
+        OTHER,
+        prro::cashier_keys::Lease::Held,
+        false,
+        None,
+    )
+    .await
+    .expect("the command line's function");
+    assert_eq!(primary_of(&ui.secure, FN_B).await, OTHER);
+    let by_cli = audit_after(&ui.main, before).await;
+
+    assert_eq!(by_page.len(), 1);
+    assert_eq!(by_page.len(), by_cli.len());
+    for (p, c) in by_page.iter().zip(&by_cli) {
+        assert_eq!((&p.0, &p.2, &p.3, &p.5), (&c.0, &c.2, &c.3, &c.5));
+        assert_eq!(p.2, "PRIMARY_OPERATOR_CHANGED");
+        assert_eq!((p.4.as_deref(), c.4.as_deref()), (Some("admin_ui"), None));
+    }
+
+    // Already the primary: refused in words.
+    let again = send(&ui.router, post(&path, Some(&cookie), &[("csrf", &csrf)])).await;
+    assert_eq!(again.status, StatusCode::BAD_REQUEST);
+    assert!(visible_text(&again.body).contains("уже основний"));
+}
+
+/// With the register's shift open the change is staged, shown, and can be cancelled.
+#[tokio::test]
+async fn with_a_shift_open_the_page_shows_the_staged_primary_and_cancels_it() {
+    use prro::db::models::enums::{NodeMode, ShiftState};
+    let ui = wui_at(while_valid()).await;
+    two_cashiers(&ui).await;
+    prro::db::repositories::node_state::upsert_initial(
+        &ui.main,
+        FN_A,
+        NodeMode::Online,
+        ShiftState::Opened,
+        1,
+    )
+    .await
+    .unwrap();
+    let (cookie, csrf) = sign_in(&ui.router).await;
+    let path = format!("/kasa/{FN_A}/kasyr/{OTHER}/osnovnyi");
+    let done = send(&ui.router, post(&path, Some(&cookie), &[("csrf", &csrf)])).await;
+    assert_eq!(done.status, StatusCode::OK);
+    assert!(visible_text(&done.body).contains("після її закриття"));
+    assert_eq!(
+        primary_of(&ui.secure, FN_A).await,
+        INN,
+        "not while the shift is open"
+    );
+
+    let list = send(
+        &ui.router,
+        get(&format!("/kasa/{FN_A}/kasyr"), Some(&cookie)),
+    )
+    .await;
+    assert!(visible_text(&list.body).contains("Стане основним після закриття зміни"));
+    let cancel = format!("/kasa/{FN_A}/kasyr-osnovnyi/skasuvannia");
+    assert!(list.body.contains(&format!("action=\"{cancel}\"")));
+
+    let forged = send(
+        &ui.router,
+        post(&cancel, Some(&cookie), &[("csrf", "nope")]),
+    )
+    .await;
+    assert_eq!(forged.status, StatusCode::FORBIDDEN);
+    let r = send(&ui.router, post(&cancel, Some(&cookie), &[("csrf", &csrf)])).await;
+    assert!(visible_text(&r.body).contains("скасовано"));
+    assert!(
+        prro::db::repositories::operators::staged_primary(&ui.secure, FN_A)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(audit_rows(&ui.main)
+        .await
+        .iter()
+        .any(|row| row.2 == "ADMIN_PRIMARY_OPERATOR_STAGE_CANCELLED"
+            && row.4.as_deref() == Some("admin_ui")));
 }

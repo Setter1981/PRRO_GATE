@@ -40,3 +40,18 @@ ALTER TABLE operators ADD COLUMN next_staged_at TEXT
     CHECK ((next_staged_at IS NULL) = (next_key_path IS NULL));
 ALTER TABLE operators ADD COLUMN next_valid_to TEXT;
 ALTER TABLE operators ADD COLUMN next_problem TEXT;
+
+-- THE NEXT PRIMARY
+-- ----------------
+-- The register's primary operator signs everything no cashier is named for (boot recovery,
+-- the drain, the probes, the automatic Z, the offline-code request). Changing it while a
+-- shift is open would change who signs inside that shift, so a change asked for then is
+-- STAGED here and applied once the shift is closed (`crate::cashier_keys::set_primary`).
+--   next_primary — 1 on the ONE active row that becomes the primary at the next closed
+--                  shift; 0 everywhere else.
+ALTER TABLE operators ADD COLUMN next_primary INTEGER NOT NULL DEFAULT 0
+    CHECK (next_primary IN (0, 1));
+
+CREATE UNIQUE INDEX operators_next_primary_fn_uidx
+    ON operators (fiscal_number)
+    WHERE is_active = 1 AND next_primary = 1;

@@ -336,6 +336,26 @@ enum AdminCmd {
         fiscal_number: String,
     },
 
+    /// Make an active cashier the register's PRIMARY (whose key signs what no cashier is
+    /// named for: recovery, the drain, the probes, the automatic Z, the offline-code request).
+    /// At once when the register has no open shift; otherwise staged and applied when that
+    /// shift is closed (documents of an open shift keep their signer). Beside the running
+    /// service the change is staged and the service applies it within seconds. `--cancel`
+    /// cancels a staged change.
+    SetPrimaryOperator {
+        #[arg(long)]
+        config: PathBuf,
+        /// The cashier (the INN he was registered with); not needed with --cancel.
+        #[arg(long, required_unless_present = "cancel")]
+        inn: Option<String>,
+        /// The register.
+        #[arg(long = "fn")]
+        fiscal_number: String,
+        /// Cancel the staged change instead.
+        #[arg(long)]
+        cancel: bool,
+    },
+
     /// Remove a cashier from a register (the row is kept as history, his key unloaded by the
     /// service within seconds). Refused while he has a shift open that he opened there, and
     /// for the register's last cashier. Removing the primary makes the earliest-added
@@ -1268,6 +1288,31 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 }
                 Err(err) => {
                     eprintln!("prro admin renew-operator-key: {err}");
+                    std::process::exit(err.exit_code());
+                }
+            },
+            AdminCmd::SetPrimaryOperator {
+                config,
+                inn,
+                fiscal_number,
+                cancel,
+            } => match prro::cashier_keys::run_set_primary_operator(
+                &config,
+                fiscal_number.clone(),
+                inn,
+                cancel,
+            )
+            .await
+            {
+                Ok(report) => {
+                    println!(
+                        "{}",
+                        prro::cashier_keys::primary_report_line(&fiscal_number, &report)
+                    );
+                    Ok(())
+                }
+                Err(err) => {
+                    eprintln!("prro admin set-primary-operator: {err}");
                     std::process::exit(err.exit_code());
                 }
             },

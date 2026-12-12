@@ -391,10 +391,21 @@ pub async fn switch_to_next_key(
             .bind(id)
             .execute(&mut **tx)
             .await?;
+            // A primary change staged for him goes with him to the new row.
+            let next_primary: i64 =
+                sqlx::query_scalar("SELECT next_primary FROM operators WHERE id = ?")
+                    .bind(id)
+                    .fetch_one(&mut **tx)
+                    .await?;
+            sqlx::query("UPDATE operators SET next_primary = 0 WHERE id = ?")
+                .bind(id)
+                .execute(&mut **tx)
+                .await?;
             let new_id = sqlx::query(
                 "INSERT INTO operators \
-                    (operator_id, fiscal_number, name, key_path, key_pass_enc, is_primary) \
-                 VALUES (?, ?, ?, ?, ?, ?)",
+                    (operator_id, fiscal_number, name, key_path, key_pass_enc, is_primary, \
+                     next_primary) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?)",
             )
             .bind(&operator_id)
             .bind(&fiscal_number)
@@ -402,6 +413,7 @@ pub async fn switch_to_next_key(
             .bind(&path)
             .bind(&pass)
             .bind(is_primary)
+            .bind(next_primary)
             .execute(&mut **tx)
             .await?
             .last_insert_rowid();
@@ -413,6 +425,138 @@ pub async fn switch_to_next_key(
         Ok(db) => OperatorsRepoError::Db(db),
         Err(other) => OperatorsRepoError::Db(sqlx::Error::Protocol(other.to_string())),
     })
+}
+
+// ─────────────── the register's NEXT primary (migration 047) ───────────────
+
+fn tx_error(e: anyhow::Error) -> OperatorsRepoError {
+    match e.downcast::<sqlx::Error>() {
+        Ok(db) => OperatorsRepoError::Db(db),
+        Err(other) => OperatorsRepoError::Db(sqlx::Error::Protocol(other.to_string())),
+    }
+}
+
+/// The active row staged to become the primary of `fiscal_number`: `(id, operator_id)`.
+pub async fn staged_primary(
+    pool: &SqlitePool,
+    fiscal_number: &str,
+) -> Result<Option<(i64, String)>, OperatorsRepoError> {
+    Ok(sqlx::query_as(
+        "SELECT id, operator_id FROM operators \
+         WHERE fiscal_number = ? AND is_active = 1 AND next_primary = 1",
+    )
+    .bind(fiscal_number)
+    .fetch_optional(pool)
+    .await?)
+}
+
+/// Every register with a staged primary change, in order.
+pub async fn registers_with_staged_primary(
+    pool: &SqlitePool,
+) -> Result<Vec<String>, OperatorsRepoError> {
+    Ok(sqlx::query_scalar(
+        "SELECT DISTINCT fiscal_number FROM operators \
+         WHERE is_active = 1 AND next_primary = 1 ORDER BY fiscal_number",
+    )
+    .fetch_all(pool)
+    .await?)
+}
+
+/// Stage the ACTIVE row `id` of `fiscal_number` as its next primary (replacing any other
+/// staged one), in one transaction. Returns whether the row was staged.
+pub async fn stage_primary(
+    pool: &SqlitePool,
+    fiscal_number: &str,
+    id: i64,
+) -> Result<bool, OperatorsRepoError> {
+    let fiscal_number = fiscal_number.to_string();
+    crate::db::tx::with_immediate(pool, move |tx| {
+        Box::pin(async move {
+            sqlx::query("UPDATE operators SET next_primary = 0 WHERE fiscal_number = ?")
+                .bind(&fiscal_number)
+                .execute(&mut **tx)
+                .await?;
+            let n = sqlx::query(
+                "UPDATE operators SET next_primary = 1 \
+                 WHERE id = ? AND fiscal_number = ? AND is_active = 1 AND is_primary = 0",
+            )
+            .bind(id)
+            .bind(&fiscal_number)
+            .execute(&mut **tx)
+            .await?
+            .rows_affected();
+            if n != 1 {
+                anyhow::bail!("the cashier is no longer an active non-primary operator");
+            }
+            Ok(true)
+        })
+    })
+    .await
+    .map_err(tx_error)
+}
+
+/// Cancel the staged primary change of `fiscal_number`. Returns whether one was staged.
+pub async fn cancel_staged_primary(
+    pool: &SqlitePool,
+    fiscal_number: &str,
+) -> Result<bool, OperatorsRepoError> {
+    let n = sqlx::query(
+        "UPDATE operators SET next_primary = 0 \
+         WHERE fiscal_number = ? AND is_active = 1 AND next_primary = 1",
+    )
+    .bind(fiscal_number)
+    .execute(pool)
+    .await?
+    .rows_affected();
+    Ok(n > 0)
+}
+
+/// Make the ACTIVE row `id` the primary of `fiscal_number` now, in one transaction: the
+/// current primary steps down, any staged change is cleared. Returns the previous primary's
+/// `operator_id`, or `None` when nothing was changed (the row is not an active non-primary
+/// operator of the register).
+pub async fn set_primary_now(
+    pool: &SqlitePool,
+    fiscal_number: &str,
+    id: i64,
+) -> Result<Option<String>, OperatorsRepoError> {
+    let fiscal_number = fiscal_number.to_string();
+    crate::db::tx::with_immediate(pool, move |tx| {
+        Box::pin(async move {
+            let target: Option<i64> = sqlx::query_scalar(
+                "SELECT id FROM operators \
+                 WHERE id = ? AND fiscal_number = ? AND is_active = 1 AND is_primary = 0",
+            )
+            .bind(id)
+            .bind(&fiscal_number)
+            .fetch_optional(&mut **tx)
+            .await?;
+            if target.is_none() {
+                return Ok(None);
+            }
+            let previous: Option<String> = sqlx::query_scalar(
+                "SELECT operator_id FROM operators \
+                 WHERE fiscal_number = ? AND is_active = 1 AND is_primary = 1",
+            )
+            .bind(&fiscal_number)
+            .fetch_optional(&mut **tx)
+            .await?;
+            sqlx::query(
+                "UPDATE operators SET is_primary = 0, next_primary = 0 \
+                 WHERE fiscal_number = ? AND is_active = 1",
+            )
+            .bind(&fiscal_number)
+            .execute(&mut **tx)
+            .await?;
+            sqlx::query("UPDATE operators SET is_primary = 1 WHERE id = ?")
+                .bind(id)
+                .execute(&mut **tx)
+                .await?;
+            Ok(Some(previous.unwrap_or_default()))
+        })
+    })
+    .await
+    .map_err(tx_error)
 }
 
 /// Deactivate the ACTIVE row `id` (kept as history, its staged key cleared) and, when

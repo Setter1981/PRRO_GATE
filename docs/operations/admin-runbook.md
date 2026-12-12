@@ -277,6 +277,14 @@ prro admin renew-operator-key --config <cfg> --fn <FN> --inn <cashier INN> --key
 - If the staged key cannot be opened when the switch is due (file gone, certificate expired meanwhile): nothing is switched, the old key keeps working, `CASHIER_KEY_SWITCH_FAILED` (Critical) and a red note on the cashier page say why. Stage a good key again.
 - A `SHIFT_OPEN` arriving in the few seconds between the switch and the service taking the new key is refused `422 CASHIER_KEY_CHANGING` before anything is minted — repeat it.
 
+**Change the primary cashier**
+
+```
+prro admin set-primary-operator --config <cfg> --fn <FN> --inn <cashier INN>   # --cancel: cancel a staged change
+```
+
+The primary's key signs what no cashier is named for (boot recovery, the offline drain, the probes, the automatic Z, the offline-code request, the roles refresh) and the register identity of every request. With no open shift the change is made at once (beside the running service: the service makes it within seconds); with a shift open it is STAGED and applied when that shift is closed (the page shows "стане основним після закриття зміни" and can cancel it). Refused: unknown register, a cashier not active there, the cashier who is primary already. Audit: `ADMIN_PRIMARY_OPERATOR_STAGED`, `PRIMARY_OPERATOR_CHANGED`, `ADMIN_PRIMARY_OPERATOR_STAGE_CANCELLED`.
+
 **Remove a cashier**
 
 ```

@@ -511,7 +511,146 @@ fn refusal_text(r: &Refusal) -> String {
             "Це останній касир каси {fiscal_number} — каса залишилася б без касира. Спершу \
              додайте іншого касира."
         ),
+        Refusal::AlreadyPrimary => "Цей касир уже основний на цій касі.".to_string(),
     }
+}
+
+/// `GET /kasa/:fn/kasyr/:inn/osnovnyi` — the confirmation step of "Зробити основним".
+pub(super) async fn primary_confirm(
+    State(st): State<AdminUiState>,
+    Path((fiscal_number, inn)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(sess) = session(&st, &headers) else {
+        return to_login();
+    };
+    let f = esc(&fiscal_number);
+    let i = esc(&inn);
+    let body = format!(
+        "<p><a href=\"/kasa/{f}/kasyr\">← Касири каси {f}</a></p><h1>Зробити касира основним?</h1>\
+         <div class=\"card\"><p>Касир з ІПН <span class=\"mono\">{i}</span> стане основним \
+         касиром каси {f}: його ключем шлюз підписуватиме все, що не названо іншим касиром \
+         (відновлення, досилання, автоматичний Z, запит офлайн-кодів). Якщо на касі відкрита \
+         зміна, він стане основним після її закриття — документи відкритої зміни не змінюють \
+         підписанта.</p>\
+         <form method=\"post\" action=\"/kasa/{f}/kasyr/{i}/osnovnyi\">\
+         <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
+         <button type=\"submit\">Так, зробити основним</button></form></div>",
+        csrf = esc(&sess.csrf),
+    );
+    signed_in_page(&st, &sess, "Основний касир", false, &body).await
+}
+
+/// `POST /kasa/:fn/kasyr/:inn/osnovnyi` — `prro admin set-primary-operator`.
+pub(super) async fn primary_post(
+    State(st): State<AdminUiState>,
+    Path((fiscal_number, inn)): Path<(String, String)>,
+    headers: HeaderMap,
+    axum::Form(form): axum::Form<std::collections::HashMap<String, String>>,
+) -> Response {
+    let (sess, s) = match post_guard(&st, &headers, form.get("csrf").map(String::as_str)).await {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
+    let changing = match begin_change(&st, s).await {
+        Ok(c) => c,
+        Err(m) => return form_page(&st, &sess, &fiscal_number, &Typed::default(), Some(&m)).await,
+    };
+    let result = cashier_keys::set_primary(
+        &st.inner.main,
+        &st.inner.secure,
+        &fiscal_number,
+        &inn,
+        page_lease(&st),
+        false,
+        Some(AUDIT_ACTOR),
+    )
+    .await;
+    drop(changing);
+    let done = match result {
+        Err(e) => {
+            let m = format!("Касир {inn}: {}", change_error_text(&e));
+            return form_page(&st, &sess, &fiscal_number, &Typed::default(), Some(&m)).await;
+        }
+        Ok(cashier_keys::PrimaryOutcome::Changed { .. }) => format!(
+            "Касир {inn} — основний касир каси {fiscal_number}. Шлюз підхопить зміну сам за \
+             кілька секунд."
+        ),
+        Ok(cashier_keys::PrimaryOutcome::Staged) => format!(
+            "На касі {fiscal_number} відкрита зміна: касир {inn} стане основним після її \
+             закриття. Цю зміну можна скасувати на сторінці касирів."
+        ),
+    };
+    form_page_with(&st, &sess, &fiscal_number, &done).await
+}
+
+/// `POST /kasa/:fn/kasyr-osnovnyi/skasuvannia` — `set-primary-operator --cancel`.
+pub(super) async fn primary_cancel(
+    State(st): State<AdminUiState>,
+    Path(fiscal_number): Path<String>,
+    headers: HeaderMap,
+    axum::Form(form): axum::Form<std::collections::HashMap<String, String>>,
+) -> Response {
+    let (sess, s) = match post_guard(&st, &headers, form.get("csrf").map(String::as_str)).await {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
+    let changing = match begin_change(&st, s).await {
+        Ok(c) => c,
+        Err(m) => return form_page(&st, &sess, &fiscal_number, &Typed::default(), Some(&m)).await,
+    };
+    let result = cashier_keys::cancel_primary_change(
+        &st.inner.main,
+        &st.inner.secure,
+        &fiscal_number,
+        page_lease(&st),
+        Some(AUDIT_ACTOR),
+    )
+    .await;
+    drop(changing);
+    match result {
+        Ok(true) => {
+            form_page_with(
+                &st,
+                &sess,
+                &fiscal_number,
+                "Зміну основного касира скасовано.",
+            )
+            .await
+        }
+        Ok(false) => {
+            form_page_with(
+                &st,
+                &sess,
+                &fiscal_number,
+                "Зміни основного касира не заплановано.",
+            )
+            .await
+        }
+        Err(e) => {
+            let m = change_error_text(&e);
+            form_page(&st, &sess, &fiscal_number, &Typed::default(), Some(&m)).await
+        }
+    }
+}
+
+/// The cashiers page with a notice of what was done.
+async fn form_page_with(
+    st: &AdminUiState,
+    sess: &Session,
+    fiscal_number: &str,
+    done: &str,
+) -> Response {
+    let mut body = format!(
+        "<p><a href=\"/kasa/{f}\">← Каса {f}</a></p><h1>Касири каси {f}</h1>{}",
+        notice(done, Tone::Ok),
+        f = esc(fiscal_number)
+    );
+    match cashiers_html(st, sess, fiscal_number).await {
+        Ok(list) => body.push_str(&list),
+        Err(r) => return r,
+    }
+    signed_in_page(st, sess, "Касири каси", false, &body).await
 }
 
 fn change_error_text(e: &cashier_keys::ChangeError) -> String {
@@ -557,6 +696,9 @@ async fn cashiers_html(
         .unwrap_or_default();
     let now = now(st);
     let f = esc(fiscal_number);
+    let staged_primary = operators::staged_primary(&st.inner.secure, fiscal_number)
+        .await
+        .map_err(|e| internal_error("operators", &e))?;
     let mut out = String::from("<h2>Касири каси</h2>");
     for row in rows
         .iter()
@@ -620,6 +762,7 @@ async fn cashiers_html(
              5-ПРРО) власником до першої зміни касира з ним — шлюз цього не робить і не \
              перевіряє. Ключ має належати цьому ж касиру (податковий номер у сертифікаті).</p>\
              </form></details>\
+             {primary_action}\
              <p><a href=\"/kasa/{f}/kasyr/{inn}/vyluchennia\">Вилучити касира з каси…</a></p>\
              </div>",
             name = esc(&row.name),
@@ -627,6 +770,19 @@ async fn cashiers_html(
                 " · основний"
             } else {
                 ""
+            },
+            primary_action = if row.is_primary {
+                String::new()
+            } else if staged_primary.as_ref().map(|(id, _)| *id) == Some(row.id) {
+                format!(
+                    "<p><b>Стане основним після закриття зміни.</b></p>\
+                     <form method=\"post\" action=\"/kasa/{f}/kasyr-osnovnyi/skasuvannia\">\
+                     <input type=\"hidden\" name=\"csrf\" value=\"{}\">\
+                     <button type=\"submit\">Скасувати зміну основного касира</button></form>",
+                    esc(&sess.csrf)
+                )
+            } else {
+                format!("<p><a href=\"/kasa/{f}/kasyr/{inn}/osnovnyi\">Зробити основним…</a></p>")
             },
             badge = key_badge(current, now),
             csrf = esc(&sess.csrf),

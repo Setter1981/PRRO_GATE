@@ -16,8 +16,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use prro::cashier_keys::{
-    self, opener_key_at_shift_open, ChangeError, Lease, OpenerKey, Refusal, RenewInput,
-    SwitchOutcome,
+    self, opener_key_at_shift_open, ChangeError, Lease, OpenerKey, PrimaryOutcome, Refusal,
+    RenewInput, SwitchOutcome,
 };
 use prro::config::AppConfig;
 use prro::crypto::session::SigningSession;
@@ -771,4 +771,198 @@ fn the_command_line_says_the_key_must_be_registered_at_the_tax_service() {
     assert!(out.starts_with("ADMIN_OPERATOR_NEXT_KEY_STAGED OK fiscal_number=4000000001"));
     assert!(out.ends_with("switched=after-shift-close"), "{out}");
     assert!(notes[0].contains("5-ПРРО"), "{notes:?}");
+}
+
+// ── the register's primary ─────────────────────────────────────────────────
+
+async fn make_primary(s: &Stand, inn: &str) -> Result<PrimaryOutcome, ChangeError> {
+    cashier_keys::set_primary(
+        s.app.db(),
+        s.app.db_secure(),
+        FN,
+        inn,
+        Lease::Take(&s.app),
+        false,
+        None,
+    )
+    .await
+}
+
+async fn primary_in_db(s: &Stand) -> String {
+    ops_repo::find_by_fiscal_number(s.app.db_secure(), FN)
+        .await
+        .unwrap()
+        .expect("a primary")
+        .operator_id
+}
+
+fn primary_in_force(s: &Stand) -> String {
+    s.live
+        .current()
+        .get(FN)
+        .unwrap()
+        .primary_operator_id()
+        .to_string()
+}
+
+async fn events_of(s: &Stand) -> Vec<String> {
+    audits(&s.app).await.into_iter().map(|(e, _)| e).collect()
+}
+
+#[tokio::test]
+async fn with_no_open_shift_the_primary_changes_at_once() {
+    let s = stand().await;
+    assert_eq!(
+        make_primary(&s, PETRO).await.unwrap(),
+        PrimaryOutcome::Changed {
+            previous: IVAN.into()
+        }
+    );
+    assert_eq!(primary_in_db(&s).await, PETRO);
+    assert!(!active_row(&s.app, IVAN).await.is_primary);
+    reload(&s).await;
+    assert_eq!(primary_in_force(&s), PETRO);
+    assert!(events_of(&s)
+        .await
+        .contains(&cashier_keys::primary_events::CHANGED.to_string()));
+}
+
+#[tokio::test]
+async fn with_a_shift_open_the_primary_change_is_staged_and_applied_after_the_close() {
+    let s = stand().await;
+    open_shift_by(&s.app, IVAN).await;
+    assert_eq!(
+        make_primary(&s, PETRO).await.unwrap(),
+        PrimaryOutcome::Staged
+    );
+    assert_eq!(primary_in_db(&s).await, IVAN, "not while the shift is open");
+    assert_eq!(
+        ops_repo::staged_primary(s.app.db_secure(), FN)
+            .await
+            .unwrap()
+            .map(|(_, op)| op),
+        Some(PETRO.to_string())
+    );
+    // The watch's pass leaves it while the shift is open.
+    let mut tried = HashMap::new();
+    let n = cashier_keys::switch_all_due(&s.app, s.disk.as_ref(), &mut tried, Duration::ZERO).await;
+    assert_eq!(n, 0);
+    assert_eq!(primary_in_db(&s).await, IVAN);
+    reload(&s).await;
+    assert_eq!(primary_in_force(&s), IVAN);
+
+    close_shift(&s.app).await;
+    let n = cashier_keys::switch_all_due(&s.app, s.disk.as_ref(), &mut tried, Duration::ZERO).await;
+    assert_eq!(n, 1);
+    assert_eq!(primary_in_db(&s).await, PETRO);
+    assert!(ops_repo::staged_primary(s.app.db_secure(), FN)
+        .await
+        .unwrap()
+        .is_none());
+    reload(&s).await;
+    assert_eq!(primary_in_force(&s), PETRO);
+    let events = events_of(&s).await;
+    assert!(events.ends_with(&[
+        cashier_keys::primary_events::STAGED.to_string(),
+        cashier_keys::primary_events::CHANGED.to_string()
+    ]));
+}
+
+#[tokio::test]
+async fn a_staged_primary_change_can_be_cancelled() {
+    let s = stand().await;
+    open_shift_by(&s.app, IVAN).await;
+    assert_eq!(
+        make_primary(&s, PETRO).await.unwrap(),
+        PrimaryOutcome::Staged
+    );
+    let cancel = || {
+        cashier_keys::cancel_primary_change(
+            s.app.db(),
+            s.app.db_secure(),
+            FN,
+            Lease::Take(&s.app),
+            None,
+        )
+    };
+    assert!(cancel().await.unwrap());
+    assert!(!cancel().await.unwrap(), "nothing staged any more");
+    close_shift(&s.app).await;
+    let mut tried = HashMap::new();
+    cashier_keys::switch_all_due(&s.app, s.disk.as_ref(), &mut tried, Duration::ZERO).await;
+    assert_eq!(primary_in_db(&s).await, IVAN);
+    let events = events_of(&s).await;
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| *e == cashier_keys::primary_events::CANCELLED)
+            .count(),
+        1
+    );
+    assert!(!events.contains(&cashier_keys::primary_events::CHANGED.to_string()));
+}
+
+#[tokio::test]
+async fn the_primary_change_refuses_an_unknown_register_a_stranger_and_the_primary_himself() {
+    let s = stand().await;
+    let r = cashier_keys::set_primary(
+        s.app.db(),
+        s.app.db_secure(),
+        "4000000099",
+        PETRO,
+        Lease::Take(&s.app),
+        false,
+        None,
+    )
+    .await;
+    assert!(
+        matches!(r, Err(ChangeError::Refused(Refusal::RegisterUnknown))),
+        "{r:?}"
+    );
+    let r = make_primary(&s, "3333333333").await;
+    assert!(
+        matches!(r, Err(ChangeError::Refused(Refusal::NotACashierHere))),
+        "{r:?}"
+    );
+    let r = make_primary(&s, IVAN).await;
+    assert!(
+        matches!(r, Err(ChangeError::Refused(Refusal::AlreadyPrimary))),
+        "{r:?}"
+    );
+    assert!(r.unwrap_err_display().contains("primary already"));
+    assert_eq!(primary_in_db(&s).await, IVAN);
+    assert!(ops_repo::staged_primary(s.app.db_secure(), FN)
+        .await
+        .unwrap()
+        .is_none());
+}
+
+#[tokio::test]
+async fn at_a_shift_open_a_staged_primary_is_applied_and_the_shift_waits_for_the_registry() {
+    let s = stand().await;
+    open_shift_by(&s.app, IVAN).await;
+    assert_eq!(
+        make_primary(&s, PETRO).await.unwrap(),
+        PrimaryOutcome::Staged
+    );
+    close_shift(&s.app).await;
+    // Before the watch's pass, the next shift open: applied here, and not opened under the
+    // primary the registry still holds.
+    assert_eq!(at_open(&s).await, OpenerKey::Changing);
+    assert_eq!(primary_in_db(&s).await, PETRO);
+    reload(&s).await;
+    assert_eq!(at_open(&s).await, OpenerKey::Current);
+}
+
+#[test]
+fn the_command_line_says_when_the_primary_changes() {
+    let line = |r| cashier_keys::primary_report_line(FN, &r);
+    assert!(
+        line(cashier_keys::PrimaryReport::Staged { shift_open: true })
+            .ends_with("applied=after-shift-close")
+    );
+    assert!(line(cashier_keys::PrimaryReport::Changed {
+        previous: IVAN.into()
+    })
+    .contains("applied=now previous=1111111111"));
 }

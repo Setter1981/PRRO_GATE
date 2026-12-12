@@ -154,6 +154,8 @@ pub enum Refusal {
     LastCashier {
         fiscal_number: String,
     },
+    /// Primary change: he is the register's primary already.
+    AlreadyPrimary,
 }
 
 impl std::fmt::Display for Refusal {
@@ -194,6 +196,9 @@ impl std::fmt::Display for Refusal {
                 "the cashier is the last active cashier of register {fiscal_number} — the \
                  register would be left without one; add another cashier first"
             ),
+            Refusal::AlreadyPrimary => {
+                write!(f, "this cashier is the register's primary already")
+            }
         }
     }
 }
@@ -601,7 +606,238 @@ pub async fn switch_all_due(
             ),
         }
     }
+    // A primary change staged while a shift was open, applied once it is closed.
+    match operators::registers_with_staged_primary(app.db_secure()).await {
+        Ok(registers) => {
+            for fiscal_number in registers {
+                match apply_staged_primary(
+                    app.db(),
+                    app.db_secure(),
+                    &fiscal_number,
+                    Lease::Take(app),
+                )
+                .await
+                {
+                    Ok(true) => switched += 1,
+                    Ok(false) => {}
+                    Err(error) => tracing::warn!(
+                        target: "prro::cashier_keys",
+                        fiscal_number = %fiscal_number,
+                        ?error,
+                        "a staged primary change could not be applied"
+                    ),
+                }
+            }
+        }
+        Err(error) => {
+            tracing::warn!(target: "prro::cashier_keys", %error, "could not read the staged primaries")
+        }
+    }
     switched
+}
+
+// ───────────────────────────── the register's primary ─────────────────────────────
+//
+// The primary's key signs whatever no cashier is named for — boot recovery, the offline drain,
+// the held-document probe, the online convergence, the automatic Z, the return-online probe,
+// the offline-code request, the cashiers' roles refresh — and builds every request's signed
+// register identity (`fn_sign`). Changed while a shift is open, it would change who signs
+// inside that shift; so the change is then STAGED (`next_primary`, migration 047) and
+// applied once the register's shift is closed, at the same points as a staged key.
+
+/// Audit events of the primary change.
+pub mod primary_events {
+    pub const STAGED: &str = "ADMIN_PRIMARY_OPERATOR_STAGED";
+    pub const CHANGED: &str = "PRIMARY_OPERATOR_CHANGED";
+    pub const CANCELLED: &str = "ADMIN_PRIMARY_OPERATOR_STAGE_CANCELLED";
+}
+
+/// Is a shift of the register not closed — whoever opened it? The register's state, and any
+/// of its shifts in an opening, open or closing state.
+pub async fn register_shift_open(
+    pool_main: &SqlitePool,
+    fiscal_number: &str,
+) -> sqlx::Result<bool> {
+    sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS (SELECT 1 FROM node_state \
+                         WHERE fiscal_number = ?1 AND shift_state <> 'CLOSED') \
+             OR EXISTS (SELECT 1 FROM shifts \
+                         WHERE fiscal_number = ?1 \
+                           AND state IN ('CREATED', 'OPENING', 'OPENED_LOCAL_PENDING_DRAIN', \
+                                         'OPENED', 'CLOSING_LOCAL_PENDING_DRAIN', 'CLOSING'))",
+    )
+    .bind(fiscal_number)
+    .fetch_one(pool_main)
+    .await
+}
+
+/// What [`set_primary`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PrimaryOutcome {
+    /// He is the primary now; `previous` was.
+    Changed { previous: String },
+    /// A shift is open (or the service applies it): he becomes the primary once it is closed.
+    Staged,
+}
+
+async fn primary_audit(
+    pool_main: &SqlitePool,
+    fiscal_number: &str,
+    event: &str,
+    actor: Option<&str>,
+    payload: serde_json::Value,
+) -> Result<(), ChangeError> {
+    audit(
+        pool_main,
+        fiscal_number,
+        event,
+        Severity::Info,
+        actor,
+        payload,
+    )
+    .await
+}
+
+/// Make the ACTIVE cashier `operator_id` the primary of `fiscal_number`: at once when the
+/// register has no open shift, else staged until it is closed. `stage_only` — always stage
+/// (the command line beside the running service, which cannot take the register's lease:
+/// the service applies it within seconds under its lease).
+pub async fn set_primary(
+    pool_main: &SqlitePool,
+    pool_secure: &SqlitePool,
+    fiscal_number: &str,
+    operator_id: &str,
+    lease: Lease<'_>,
+    stage_only: bool,
+    actor: Option<&str>,
+) -> Result<PrimaryOutcome, ChangeError> {
+    let fiscal_number = fiscal_number.trim();
+    let operator_id = operator_id.trim();
+    if fiscal_number.is_empty() {
+        return Err(refused(Refusal::EmptyArgument("fn")));
+    }
+    if operator_id.is_empty() {
+        return Err(refused(Refusal::EmptyArgument("inn")));
+    }
+    register_known(pool_main, fiscal_number).await?;
+    let _lease = lease.hold(fiscal_number).await;
+    let row = operators::find_active_operator(pool_secure, fiscal_number, operator_id)
+        .await
+        .map_err(|e| infra("read operators", e))?
+        .ok_or(refused(Refusal::NotACashierHere))?;
+    if row.is_primary {
+        return Err(refused(Refusal::AlreadyPrimary));
+    }
+    let open = register_shift_open(pool_main, fiscal_number)
+        .await
+        .map_err(|e| infra("read shifts", e))?;
+    if stage_only || open {
+        operators::stage_primary(pool_secure, fiscal_number, row.id)
+            .await
+            .map_err(|e| infra("stage the primary", e))?;
+        primary_audit(
+            pool_main,
+            fiscal_number,
+            primary_events::STAGED,
+            actor,
+            serde_json::json!({ "operator_id": operator_id, "shift_open": open }),
+        )
+        .await?;
+        return Ok(PrimaryOutcome::Staged);
+    }
+    let previous = operators::set_primary_now(pool_secure, fiscal_number, row.id)
+        .await
+        .map_err(|e| infra("set the primary", e))?
+        .ok_or(refused(Refusal::NotACashierHere))?;
+    primary_audit(
+        pool_main,
+        fiscal_number,
+        primary_events::CHANGED,
+        actor,
+        serde_json::json!({ "operator_id": operator_id, "previous": previous }),
+    )
+    .await?;
+    Ok(PrimaryOutcome::Changed { previous })
+}
+
+/// Cancel the staged primary change of `fiscal_number`. `Ok(false)` — none was staged.
+pub async fn cancel_primary_change(
+    pool_main: &SqlitePool,
+    pool_secure: &SqlitePool,
+    fiscal_number: &str,
+    lease: Lease<'_>,
+    actor: Option<&str>,
+) -> Result<bool, ChangeError> {
+    let fiscal_number = fiscal_number.trim();
+    register_known(pool_main, fiscal_number).await?;
+    let _lease = lease.hold(fiscal_number).await;
+    let staged = operators::staged_primary(pool_secure, fiscal_number)
+        .await
+        .map_err(|e| infra("read operators", e))?;
+    let Some((_, operator_id)) = staged else {
+        return Ok(false);
+    };
+    if !operators::cancel_staged_primary(pool_secure, fiscal_number)
+        .await
+        .map_err(|e| infra("cancel the primary change", e))?
+    {
+        return Ok(false);
+    }
+    primary_audit(
+        pool_main,
+        fiscal_number,
+        primary_events::CANCELLED,
+        actor,
+        serde_json::json!({ "operator_id": operator_id }),
+    )
+    .await?;
+    Ok(true)
+}
+
+/// Apply the staged primary change of `fiscal_number` if its shift is closed (under the
+/// lease). `Ok(true)` — applied.
+pub async fn apply_staged_primary(
+    pool_main: &SqlitePool,
+    pool_secure: &SqlitePool,
+    fiscal_number: &str,
+    lease: Lease<'_>,
+) -> Result<bool, ChangeError> {
+    if operators::staged_primary(pool_secure, fiscal_number)
+        .await
+        .map_err(|e| infra("read operators", e))?
+        .is_none()
+    {
+        return Ok(false);
+    }
+    let _lease = lease.hold(fiscal_number).await;
+    if register_shift_open(pool_main, fiscal_number)
+        .await
+        .map_err(|e| infra("read shifts", e))?
+    {
+        return Ok(false);
+    }
+    // Looked at again under the lease.
+    let Some((id, operator_id)) = operators::staged_primary(pool_secure, fiscal_number)
+        .await
+        .map_err(|e| infra("read operators", e))?
+    else {
+        return Ok(false);
+    };
+    let Some(previous) = operators::set_primary_now(pool_secure, fiscal_number, id)
+        .await
+        .map_err(|e| infra("set the primary", e))?
+    else {
+        return Ok(false);
+    };
+    primary_audit(
+        pool_main,
+        fiscal_number,
+        primary_events::CHANGED,
+        None,
+        serde_json::json!({ "operator_id": operator_id, "previous": previous, "staged": true }),
+    )
+    .await?;
+    Ok(true)
 }
 
 // ───────────────────────────── at a shift open ─────────────────────────────
@@ -667,7 +903,20 @@ pub async fn opener_key_at_shift_open(
         }
         Err(_) => return OpenerKey::Changing,
     };
-    if binding.operator_row_id(cashier) == Some(row.id) {
+    // The register's primary signs inside the shift too (the automatic Z, the drain, …):
+    // a primary change staged while the last shift was open is applied now — the register's
+    // shift is closed, he is opening one — and the shift is opened only under the primary in
+    // force in the database.
+    if let Err(error) = apply_staged_primary(app.db(), secure, fiscal_number, Lease::Held).await {
+        tracing::error!(target: "prro::cashier_keys", fiscal_number, ?error, "shift open: the staged primary could not be applied");
+    }
+    let db_primary = match operators::find_by_fiscal_number(secure, fiscal_number).await {
+        Ok(primary) => primary.map(|p| p.operator_id),
+        Err(_) => return OpenerKey::Changing,
+    };
+    if binding.operator_row_id(cashier) == Some(row.id)
+        && db_primary.as_deref() == Some(binding.primary_operator_id())
+    {
         OpenerKey::Current
     } else {
         OpenerKey::Changing
@@ -731,8 +980,14 @@ pub async fn remove_cashier(
         }));
     }
     let promote = if row.is_primary {
+        // The cashier staged to become the primary, else the earliest-added one.
+        let staged = operators::staged_primary(pool_secure, fiscal_number)
+            .await
+            .map_err(|e| infra("read operators", e))?;
         active.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
-        active.first().map(|r| (r.id, r.operator_id.clone()))
+        staged
+            .filter(|(id, _)| active.iter().any(|r| r.id == *id))
+            .or_else(|| active.first().map(|r| (r.id, r.operator_id.clone())))
     } else {
         None
     };
@@ -869,6 +1124,89 @@ pub fn renew_report_lines(r: &RenewReport) -> (String, Vec<String>) {
         Some(_) => "the cashier signs with the new key from now on".to_string(),
     });
     (out, err)
+}
+
+/// What `prro admin set-primary-operator` did.
+#[derive(Debug)]
+pub enum PrimaryReport {
+    Changed {
+        previous: String,
+    },
+    /// Staged: `shift_open` — the register's shift is open; else the running service applies
+    /// it within seconds.
+    Staged {
+        shift_open: bool,
+    },
+    Cancelled {
+        was_staged: bool,
+    },
+}
+
+/// `prro admin set-primary-operator` (`--cancel`: cancel the staged change). Beside a
+/// running service the change is always staged and the service applies it under the
+/// register's lease within seconds (or after the open shift is closed).
+pub async fn run_set_primary_operator(
+    config_path: &Path,
+    fiscal_number: String,
+    operator_id: Option<String>,
+    cancel: bool,
+) -> Result<PrimaryReport, AdminError> {
+    let cfg = read_config(config_path)?;
+    let pools = crate::admin::open_for_settings(&cfg).await?;
+    let report = if cancel {
+        let was_staged = cancel_primary_change(
+            &pools.main,
+            &pools.secure,
+            &fiscal_number,
+            Lease::Held,
+            None,
+        )
+        .await?;
+        PrimaryReport::Cancelled { was_staged }
+    } else {
+        let operator_id = operator_id.ok_or_else(|| {
+            AdminError::CashierChangeRefused("--inn is required (or --cancel)".into())
+        })?;
+        match set_primary(
+            &pools.main,
+            &pools.secure,
+            &fiscal_number,
+            &operator_id,
+            Lease::Held,
+            pools.beside_service,
+            None,
+        )
+        .await?
+        {
+            PrimaryOutcome::Changed { previous } => PrimaryReport::Changed { previous },
+            PrimaryOutcome::Staged => PrimaryReport::Staged {
+                shift_open: register_shift_open(&pools.main, &fiscal_number)
+                    .await
+                    .unwrap_or(true),
+            },
+        }
+    };
+    pools.secure.close().await;
+    pools.main.close().await;
+    Ok(report)
+}
+
+/// The line `prro admin set-primary-operator` prints.
+pub fn primary_report_line(fiscal_number: &str, r: &PrimaryReport) -> String {
+    match r {
+        PrimaryReport::Changed { previous } => format!(
+            "ADMIN_PRIMARY_OPERATOR OK fiscal_number={fiscal_number} applied=now previous={previous}"
+        ),
+        PrimaryReport::Staged { shift_open: true } => format!(
+            "ADMIN_PRIMARY_OPERATOR OK fiscal_number={fiscal_number} applied=after-shift-close"
+        ),
+        PrimaryReport::Staged { shift_open: false } => format!(
+            "ADMIN_PRIMARY_OPERATOR OK fiscal_number={fiscal_number} applied=by-service"
+        ),
+        PrimaryReport::Cancelled { was_staged } => format!(
+            "ADMIN_PRIMARY_OPERATOR CANCELLED fiscal_number={fiscal_number} was_staged={was_staged}"
+        ),
+    }
 }
 
 /// `prro admin remove-operator`. Beside a running service the register's lease cannot be
