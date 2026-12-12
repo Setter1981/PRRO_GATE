@@ -229,10 +229,7 @@ async fn the_update_block_shows_what_the_controller_knows() {
     st.updates.set_staged(Some(staged(Urgency::Normal)));
     let r = send(&st.router, get("/shliuz", Some(&cookie))).await;
     let text = seen(&r);
-    assert!(
-        text.contains("Завантажена версія 9.4.2 (normal)"),
-        "{text}"
-    );
+    assert!(text.contains("Завантажена версія 9.4.2 (normal)"), "{text}");
 }
 
 /// A service without its update controller shows no update block, and its install route
@@ -298,7 +295,10 @@ async fn the_install_button_needs_a_session_and_the_forms_token() {
         "{text}"
     );
     assert!(text.contains(BLOCK), "{text}");
-    let asked = st.updates.take_install_request().expect("install asked for");
+    let asked = st
+        .updates
+        .take_install_request()
+        .expect("install asked for");
     assert_eq!(asked.release.version.to_string(), "9.4.2");
     assert_eq!(page_installs(&st.main).await, vec![true]);
 }

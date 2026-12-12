@@ -699,7 +699,11 @@ mod tests {
         let lower = sign_manifest(&f.pkcs8, &bytes).unwrap();
         let upper = format!(
             "ed25519 {}\n",
-            lower.trim().strip_prefix("ed25519 ").unwrap().to_uppercase()
+            lower
+                .trim()
+                .strip_prefix("ed25519 ")
+                .unwrap()
+                .to_uppercase()
         );
         assert_ne!(upper, lower);
         let r = verify_manifest(&trust(&f, "0.1.0"), &bytes, &upper).unwrap();
