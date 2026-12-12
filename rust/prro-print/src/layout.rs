@@ -395,9 +395,13 @@ fn item_lines(out: &mut Vec<PrintItem>, line: &Line) {
     if let Some(c) = line.code.as_deref().filter(|c| !c.trim().is_empty()) {
         out.push(PrintItem::left(c.trim()));
     }
-    // Row 9: excise stamps, one line each.
+    // Row 9: excise stamps, one labelled line each.
     for stamp in line.excise_stamps.iter().filter(|s| !s.trim().is_empty()) {
-        out.push(PrintItem::left(stamp.trim()));
+        out.push(PrintItem::left(format!(
+            "{} {}",
+            lbl::EXCISE_STAMP,
+            stamp.trim()
+        )));
     }
     // Row 11: name, value, tax letter(s).
     let letters = line.tax_letters.trim();

@@ -20,6 +20,9 @@ pub const CASHIER: &str = "КАСИР";
 // ── item lines (ФКЧ-1 rows 6–11, repeated per item) ─────────────────────────
 /// Row 6: `<qty> x` … `<price>`.
 pub const QTY_TIMES: &str = "x";
+/// Row 9: before an excise stamp's value — «акцизна марка» (operator, 2026-12-12; the
+/// incumbent prints the bare value). UKTZED (row 7) and the article code stay unlabelled.
+pub const EXCISE_STAMP: &str = "А.М.";
 /// A line's discount.
 pub const DISCOUNT: &str = "ЗНИЖКА";
 /// A line's surcharge.
@@ -111,10 +114,11 @@ pub const ROUND_DOWN: &str = "ЗАОК. В МЕНШИЙ БІК";
 pub const ROUND_UP: &str = "ЗАОК. В БІЛЬШИЙ БІК";
 pub const RETURNS: &str = "ПОВЕРНЕНІ";
 pub const CASH_IN_SAFE: &str = "ГОТІВКА У СЕЙФІ";
-/// Spelled as the spec gives it (incumbent wording, double space kept).
-pub const ADVANCES_SUM: &str = "СУМА ПО  ВИДАЧІ КОШТІВ ЕПЗ";
-/// Spelled as the spec gives it (incumbent wording, double space kept).
-pub const ADVANCES_COUNT: &str = "КІЛЬКІСТЬ ОПЕРАЦІЇ  З ВИДАЧІ КОШТІВ ЕПЗ";
+/// The incumbent's wording with its double space removed (operator, 2026-12-12).
+pub const ADVANCES_SUM: &str = "СУМА ПО ВИДАЧІ КОШТІВ ЕПЗ";
+/// The incumbent's wording corrected: `ОПЕРАЦІЙ` (genitive plural), single spaces
+/// (operator, 2026-12-12).
+pub const ADVANCES_COUNT: &str = "КІЛЬКІСТЬ ОПЕРАЦІЙ З ВИДАЧІ КОШТІВ ЕПЗ";
 /// Z: постанова № 199 п. 17 — the report's validity and the zeroing of the day registers.
 pub const Z_VALID: &str = "ФІСКАЛЬНИЙ ЗВІТ ДІЙСНИЙ";
 pub const Z_ZEROED_1: &str = "РЕГІСТРИ ДЕННИХ";

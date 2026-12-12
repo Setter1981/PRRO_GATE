@@ -100,7 +100,7 @@ fn uktzed_code_and_excise_lines_sit_between_quantity_and_name_only_when_present(
     let qty = pos(&it, "1.000 x … 210.00");
     assert_eq!(pos(&it, "2204219300"), qty + 1);
     assert_eq!(pos(&it, "2001"), qty + 2);
-    assert_eq!(pos(&it, "АБВГ123456"), qty + 3);
+    assert_eq!(pos(&it, "А.М. АБВГ123456"), qty + 3);
     assert_eq!(
         pos(&it, "Вино столове біле сухе 0,75 л … 210.00 АГ"),
         qty + 4
@@ -109,7 +109,19 @@ fn uktzed_code_and_excise_lines_sit_between_quantity_and_name_only_when_present(
     let mut doc = sale_full();
     receipt_mut(&mut doc).lines[0].excise_stamps = vec!["АБВГ000001".into(), "АБВГ000002".into()];
     let two = items(&doc, &profile());
-    assert_eq!(pos(&two, "АБВГ000002"), pos(&two, "АБВГ000001") + 1);
+    assert_eq!(
+        pos(&two, "А.М. АБВГ000002"),
+        pos(&two, "А.М. АБВГ000001") + 1
+    );
+    // A long stamp value wraps like any other long line, label first.
+    receipt_mut(&mut doc).lines[0].excise_stamps = vec!["X".repeat(40)];
+    let long = render_text(&items(&doc, &profile()), Width::PAPER_58);
+    let first = long
+        .iter()
+        .position(|l| l.trim_end() == "А.М.")
+        .expect("label on its own line before the hard-broken value");
+    assert_eq!(long[first + 1], "X".repeat(29));
+    assert_eq!(long[first + 2].trim_end(), "X".repeat(11));
 
     let plain = items(&sale(), &profile());
     let qty = pos(&plain, "1.000 x … 28.50");
@@ -477,8 +489,8 @@ fn report_blocks_follow_the_data() {
         "СЛУЖБОВЕ ВНЕСЕННЯ … 1000.00",
         "СЛУЖБОВА ВИДАЧА … 250.50",
         "ГОТІВКА У СЕЙФІ … 13095.17",
-        "СУМА ПО  ВИДАЧІ КОШТІВ ЕПЗ … 1500.00",
-        "КІЛЬКІСТЬ ОПЕРАЦІЇ  З ВИДАЧІ КОШТІВ ЕПЗ … 3",
+        "СУМА ПО ВИДАЧІ КОШТІВ ЕПЗ … 1500.00",
+        "КІЛЬКІСТЬ ОПЕРАЦІЙ З ВИДАЧІ КОШТІВ ЕПЗ … 3",
         "987654399",
         "онлайн",
     ] {
@@ -519,7 +531,7 @@ fn report_blocks_follow_the_data() {
     assert!(!texts(&period).iter().any(|t| t.starts_with("ЧЕКІВ")));
     assert!(!texts(&period).iter().any(|t| t.starts_with("СЛУЖБОВЕ")));
     assert!(has(&period, "01.12.2026 - 11.12.2026"));
-    assert!(has(&period, "КІЛЬКІСТЬ ОПЕРАЦІЇ  З ВИДАЧІ КОШТІВ ЕПЗ … 3"));
+    assert!(has(&period, "КІЛЬКІСТЬ ОПЕРАЦІЙ З ВИДАЧІ КОШТІВ ЕПЗ … 3"));
 }
 
 #[test]
