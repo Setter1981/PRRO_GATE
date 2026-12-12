@@ -320,6 +320,18 @@ async fn a_gateway_with_demo_registers_only_asks_nothing() {
     assert_eq!(s.requests().await, 1);
 }
 
+/// A round trip of exactly zero (both readings in the same millisecond — a coarse clock, a
+/// local stub) is a reading like any other and is judged; only a NEGATIVE one means the clock
+/// moved (mutation diff gate: `<` → `<=` in `check_once` refused it).
+#[tokio::test]
+async fn a_round_trip_of_zero_is_judged() {
+    let s = stand(&[(PROD_FN, "prod")]).await;
+    let clock = StepClock::new(t0(), 0);
+    s.server.set(t0());
+    let out = s.check(&clock).await;
+    assert_eq!(verdict(&out), Some((Verdict::OnTime, 0)), "{out:?}");
+}
+
 /// The local clock moved back during the question: no verdict.
 #[tokio::test]
 async fn a_clock_that_moved_back_gives_no_verdict() {
