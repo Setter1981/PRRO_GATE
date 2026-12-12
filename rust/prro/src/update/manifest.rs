@@ -19,8 +19,9 @@
 //!
 //! Refused ([`Refusal`]): no trusted key compiled in, a bad signature, an unreadable or
 //! unsupported manifest, another target, a version not STRICTLY newer than the running one
-//! (no downgrade, no reinstall), a running version below `min_from_version`, and — for the
-//! downloaded package — a size or SHA-256 that differs from the manifest's.
+//! (no downgrade, no reinstall), a running version below `min_from_version`, a package address
+//! that carries a user name or password, and — for the downloaded package — a size or SHA-256
+//! that differs from the manifest's.
 
 use std::fmt;
 use std::io::Read;
@@ -167,6 +168,11 @@ pub enum Refusal {
     SizeMismatch { expected: u64, actual: u64 },
     #[error("the package's SHA-256 differs from the manifest's")]
     HashMismatch,
+    #[error(
+        "the package address carries a user name or password; an address is logged and \
+         shown, so it may hold no secret"
+    )]
+    CredentialsInPackageUrl,
     #[error("the package cannot be read: {0}")]
     PackageUnreadable(String),
 }
@@ -329,6 +335,9 @@ pub fn verify_manifest(
     }
     if m.package_url.trim().is_empty() {
         return Err(Refusal::Malformed("package_url is empty".into()));
+    }
+    if crate::config::carries_credentials(&m.package_url) {
+        return Err(Refusal::CredentialsInPackageUrl);
     }
     Ok(Release {
         version,
@@ -720,6 +729,38 @@ mod tests {
         assert_eq!(public_key_of(&a.pkcs8), Ok(a.public));
         assert_eq!(public_key_of(&b.pkcs8), Ok(b.public));
         assert!(public_key_of(b"not a private key").is_err());
+    }
+
+    /// A package address that carries a user name or a password is refused, with a reason of
+    /// its own that does not repeat the address. An `@` after the host, or in a bare name
+    /// beside the manifest's own address, is not a credential.
+    #[test]
+    fn a_package_address_with_credentials_is_refused() {
+        const SECRET: &str = "PKGPROBE6160";
+        let f = fixture();
+        let verify = |package_url: &str| {
+            let mut m: serde_json::Value =
+                serde_json::from_slice(&manifest_json("0.2.0", TARGET, None)).unwrap();
+            m["package_url"] = serde_json::json!(package_url);
+            let bytes = serde_json::to_vec(&m).unwrap();
+            let sig = sign_manifest(&f.pkcs8, &bytes).unwrap();
+            verify_manifest(&trust(&f, "0.1.0"), &bytes, &sig)
+        };
+        for url in [
+            format!("https://cdn:{SECRET}@cdn.example/prro.exe"),
+            format!("https://{SECRET}@cdn.example/prro.exe"),
+        ] {
+            let r = verify(&url);
+            assert_eq!(r, Err(Refusal::CredentialsInPackageUrl), "{url}");
+            assert!(!r.unwrap_err().to_string().contains(SECRET));
+        }
+        for url in [
+            "https://cdn.example/prro.exe",
+            "https://cdn.example/rel/a@b.exe",
+            "prro-0.2.0.exe",
+        ] {
+            assert_eq!(verify(url).expect(url).package_url, url);
+        }
     }
 
     /// The urgency is named as the manifest writes it (the status line, the state file, the

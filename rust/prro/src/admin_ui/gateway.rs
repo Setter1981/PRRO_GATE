@@ -15,23 +15,12 @@ use super::glossary::Tone;
 use super::html::esc;
 use super::pages::{badge, internal_error, session, signed_in_page, to_login};
 use super::AdminUiState;
+// An address as shown: without a `user:password@` part, should one ever be written there.
+use crate::config::shown_address;
 use crate::config::ListenerKind;
 use crate::db::models::enums::FiscalMode;
 use crate::db::repositories::fiscal_number_config;
 use crate::runtime::environment_guard;
-
-/// An address as shown: without a `user:password@` part, should one ever be written there.
-pub fn shown_address(url: &str) -> String {
-    let url = url.trim();
-    let (scheme, rest) = match url.split_once("://") {
-        Some((s, r)) => (format!("{s}://"), r),
-        None => (String::new(), url),
-    };
-    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let (authority, tail) = rest.split_at(authority_end);
-    let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
-    format!("{scheme}{host}{tail}")
-}
 
 fn route_refusal(e: &environment_guard::EnvironmentError) -> &'static str {
     use environment_guard::EnvironmentError as E;

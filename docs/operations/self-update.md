@@ -61,6 +61,11 @@ quiet_wait_secs = 60
 
 A config without the section loads as before (updates off).
 
+No secret in an address: a `manifest_url` with a user name or password (`user@…`,
+`user:password@…` before the host) refuses the config at load (the error names the setting,
+not the address), and a manifest whose `package_url` carries one is refused. Whatever address
+a message, a log line, `status` or the admin page names is shown without that part.
+
 ## When it installs
 
 One function (`update::decision::decide`), used by the loop, by the operator's `install`

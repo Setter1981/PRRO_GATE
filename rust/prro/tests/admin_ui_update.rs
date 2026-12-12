@@ -53,6 +53,11 @@ struct Stand {
 /// The admin page with settings over real migrated databases; its gateway page shows the
 /// update block of `updates` when `with_updates`.
 async fn stand(with_updates: bool, cfg_updates: UpdatesCfg) -> Stand {
+    stand_with(with_updates, cfg_updates, Trust::production()).await
+}
+
+/// [`stand`] whose controller checks manifests against `trust`.
+async fn stand_with(with_updates: bool, cfg_updates: UpdatesCfg, trust: Trust) -> Stand {
     let dir = tempfile::tempdir().expect("tempdir");
     let cfg = AppConfig::from_toml(&config_toml(dir.path())).expect("config");
     let main = open_pool(&cfg.database.db_path).await.expect("main");
@@ -67,7 +72,7 @@ async fn stand(with_updates: bool, cfg_updates: UpdatesCfg) -> Stand {
             db_path: cfg.database.db_path.clone(),
             secure_db_path: cfg.database.secure_db_path.clone(),
         },
-        Trust::production(),
+        trust,
         dir.path().join("prro.toml"),
     );
     let settings = AdminSettings {
@@ -425,6 +430,37 @@ async fn the_update_block_is_escaped_and_carries_no_secret() {
     assert!(!r.body.contains("<script>alert(1)"), "{}", r.body);
     assert!(
         r.body.contains("&lt;script&gt;alert(1)&lt;/script&gt;"),
+        "{}",
+        r.body
+    );
+    assert!(!r.body.contains(SOURCE_SECRET), "{}", r.body);
+}
+
+/// Defence in depth: an update source with credentials (refused when the config is read;
+/// built here directly) whose check really goes out and fails — the failure, with the
+/// address it names, is on the page without the credentials.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_check_is_on_the_page_without_the_sources_credentials() {
+    let (_, public) = prro::update::manifest::generate_key_pair().unwrap();
+    let st = stand_with(
+        true,
+        UpdatesCfg {
+            enabled: true,
+            // Nothing listens on the discard port: the request fails at once, locally.
+            manifest_url: Some(format!(
+                "http://upd:{SOURCE_SECRET}@127.0.0.1:9/rel/manifest.json"
+            )),
+            ..UpdatesCfg::default()
+        },
+        Trust::for_test(vec![public], "0.0.1".parse().unwrap(), "t"),
+    )
+    .await;
+    assert!(st.updates.check().await.is_err());
+    let (cookie, _) = sign_in(&st.router).await;
+    let r = send(&st.router, get("/shliuz", Some(&cookie))).await;
+    ok_page(&r);
+    assert!(
+        seen(&r).contains("Результат перевірки http://127.0.0.1:9/rel/manifest.json"),
         "{}",
         r.body
     );

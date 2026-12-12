@@ -104,11 +104,17 @@ fn read_capped(
     }
 }
 
+/// A failed request, as it is recorded, printed and logged: the address and the reason (which
+/// may quote the address again) without any user name or password.
+fn http_error(url: &str, reason: &str) -> FetchError {
+    FetchError::Http {
+        url: crate::config::shown_address(url),
+        reason: crate::config::without_credentials(reason),
+    }
+}
+
 fn get_capped(url: &str, cap: u64) -> Result<Vec<u8>, FetchError> {
-    let http = |reason: String| FetchError::Http {
-        url: url.to_string(),
-        reason,
-    };
+    let http = |reason: String| http_error(url, &reason);
     if !scheme_allowed(url, PLAIN_HTTP_ALLOWED) {
         return Err(http("only https:// addresses are asked".into()));
     }
@@ -183,10 +189,7 @@ pub fn download(
     cancel: &std::sync::atomic::AtomicBool,
 ) -> Result<PathBuf, FetchError> {
     if !scheme_allowed(url, PLAIN_HTTP_ALLOWED) {
-        return Err(FetchError::Http {
-            url: url.to_string(),
-            reason: "only https:// addresses are asked".into(),
-        });
+        return Err(http_error(url, "only https:// addresses are asked"));
     }
     std::fs::create_dir_all(staging).map_err(|e| io_err(staging, e))?;
     let final_path = staged_package_path(staging, release);
@@ -228,10 +231,7 @@ pub fn download(
         });
     }
     if have < release.package_size {
-        let http = |reason: String| FetchError::Http {
-            url: url.to_string(),
-            reason,
-        };
+        let http = |reason: String| http_error(url, &reason);
         let ends_at = std::time::Instant::now() + deadline;
         let mut req = agent().get(url);
         if have > 0 {
@@ -282,10 +282,10 @@ pub fn download(
         Ok(()) => {}
         // A short file stays for the next try to resume; a wrong one is thrown away.
         Err(Refusal::SizeMismatch { actual, expected }) if actual < expected => {
-            return Err(FetchError::Http {
-                url: url.to_string(),
-                reason: format!("the download stopped at {actual} of {expected} bytes"),
-            })
+            return Err(http_error(
+                url,
+                &format!("the download stopped at {actual} of {expected} bytes"),
+            ))
         }
         Err(refusal) => {
             let _ = std::fs::remove_file(&part);

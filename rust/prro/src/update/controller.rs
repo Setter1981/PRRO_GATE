@@ -246,7 +246,11 @@ impl UpdateController {
             running_version: super::RUNNING_VERSION.to_string(),
             enabled: self.cfg.enabled,
             trusted_keys: self.trust.has_keys(),
-            manifest_url: self.cfg.manifest_url.clone(),
+            manifest_url: self
+                .cfg
+                .manifest_url
+                .as_deref()
+                .map(crate::config::shown_address),
             staged_version: staged.as_ref().map(|s| s.release.version.to_string()),
             staged_urgency: staged
                 .as_ref()
@@ -731,7 +735,11 @@ pub fn offline_status(cfg: &crate::config::AppConfig, layout: &Layout) -> Status
         running_version: super::RUNNING_VERSION.to_string(),
         enabled: cfg.updates.enabled,
         trusted_keys: Trust::production().has_keys(),
-        manifest_url: cfg.updates.manifest_url.clone(),
+        manifest_url: cfg
+            .updates
+            .manifest_url
+            .as_deref()
+            .map(crate::config::shown_address),
         staged_version: None,
         staged_urgency: None,
         state: st.as_ref().map(|s| s.phase.as_str().to_string()),
@@ -997,6 +1005,119 @@ mod tests {
         );
         let r = with_url.check().await.unwrap_err();
         assert!(r.contains("no release key"), "{r}");
+    }
+
+    /// The log lines of this thread, kept for the test to read.
+    #[derive(Clone, Default)]
+    struct LogCapture(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for LogCapture {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            lock(&self.0).extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogCapture {
+        type Writer = Self;
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    impl LogCapture {
+        fn text(&self) -> String {
+            String::from_utf8_lossy(&lock(&self.0)).into_owned()
+        }
+    }
+
+    /// Defence in depth: an update source whose address carries credentials (refused when the
+    /// config is read; built here directly) never puts them into what a failed check records,
+    /// what `status` prints or what the loop logs — the address itself is still named.
+    #[tokio::test]
+    async fn a_failed_check_records_prints_and_logs_no_credentials() {
+        const SECRET: &str = "LOGPROBE7170";
+        let capture = LogCapture::default();
+        let _log = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_writer(capture.clone())
+                .with_max_level(tracing::Level::TRACE)
+                .with_ansi(false)
+                .finish(),
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let (_, public) = crate::update::manifest::generate_key_pair().unwrap();
+        // Nothing listens on the discard port: the request fails at once, on this computer.
+        let c = UpdateController::new(
+            UpdatesCfg {
+                enabled: true,
+                manifest_url: Some(format!(
+                    "http://upd:{SECRET}@127.0.0.1:9/rel/manifest.json"
+                )),
+                ..UpdatesCfg::default()
+            },
+            Layout {
+                exe: dir.path().join("prro"),
+                staging_dir: dir.path().join("staging"),
+                db_path: dir.path().join("m.db"),
+                secure_db_path: dir.path().join("s.db"),
+            },
+            Trust::for_test(vec![public], "0.0.1".parse().unwrap(), "t"),
+            dir.path().join("prro.toml"),
+        );
+        let (stop, rx) = watch::channel(false);
+        c.check_soon();
+        let looping = c.clone().spawn_loop(rx);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        while !capture.text().contains("update check:") {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "no check logged: {}",
+                capture.text()
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        stop.send_replace(true);
+        looping.await.unwrap().unwrap();
+        let status = c.status();
+        let last = status.last_result.clone().expect("recorded");
+        assert!(last.contains("http://127.0.0.1:9/rel/manifest.json"), "{last}");
+        for (what, text) in [
+            ("last_result", last),
+            ("status", status.lines().join("\n")),
+            ("log", capture.text()),
+        ] {
+            assert!(!text.contains(SECRET), "{what}: {text}");
+        }
+    }
+
+    /// `status` with the service stopped names the update source without credentials too.
+    #[test]
+    fn the_stopped_services_status_names_the_source_without_credentials() {
+        const SECRET: &str = "OFFPROBE8180";
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = crate::config::AppConfig::from_toml(
+            "app_name = \"prro\"\nversion = \"0.1.0\"\n\n[database]\ndb_path = \"var/m.db\"\n\
+             secure_db_path = \"var/s.db\"\n\n[admin_ui]\nenabled = false\nlisten = \"127.0.0.1:0\"\n",
+        )
+        .unwrap();
+        // Refused when the config is read; set here directly.
+        cfg.updates.manifest_url = Some(format!("https://upd:{SECRET}@u.example/m.json"));
+        let layout = Layout {
+            exe: dir.path().join("prro"),
+            staging_dir: dir.path().join("staging"),
+            db_path: dir.path().join("m.db"),
+            secure_db_path: dir.path().join("s.db"),
+        };
+        let lines = offline_status(&cfg, &layout).lines();
+        assert!(
+            lines.iter().any(|l| l == "manifest_url=https://u.example/m.json"),
+            "{lines:?}"
+        );
+        assert!(!lines.join("\n").contains(SECRET), "{lines:?}");
     }
 
     #[test]
