@@ -157,6 +157,9 @@ pub fn http_status_for_error_code(code: &str) -> u16 {
         // operators / their key did not load); pre-acquire, nothing minted.
         | "CASHIER_NOT_REGISTERED"
         | "CASHIER_KEY_UNAVAILABLE"
+        // A SHIFT_OPEN while the opener's renewed key is being taken (`cashier_keys`):
+        // pre-acquire, nothing minted; repeat in a few seconds.
+        | "CASHIER_KEY_CHANGING"
         // A Z on a shift in manual reconciliation after the operator's ruling: not a senior
         // cashier, or a release precondition failed (`shift_release::ReleaseRefused`);
         // pre-acquire, nothing minted, operator-fixable.
