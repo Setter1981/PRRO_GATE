@@ -2203,6 +2203,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "prro-collector"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "chrono",
+ "chrono-tz",
+ "clap",
+ "fs4",
+ "getrandom 0.2.17",
+ "hex",
+ "pbkdf2",
+ "prro-telemetry-contract",
+ "serde",
+ "serde_json",
+ "sha2",
+ "sqlx",
+ "subtle",
+ "tempfile",
+ "tokio",
+ "toml 0.8.23",
+ "tower 0.5.3",
+ "tracing",
+ "tracing-subscriber",
+ "ureq",
+]
+
+[[package]]
 name = "prro-domain"
 version = "0.1.0"
 dependencies = [

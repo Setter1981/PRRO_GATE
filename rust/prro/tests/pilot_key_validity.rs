@@ -463,16 +463,28 @@ async fn status_reports_the_key_end_date_and_warns_below_15_days() {
     assert_eq!(body["shift_state"], "CLOSED");
 }
 
+/// A loopback port reserved for the rest of this test process.
+///
+/// The supervisor binds the ingress port itself, from the config, after this returns. Picking a
+/// port with a listener and dropping it left a window in which another test could take it (the
+/// boot then fails `RS-2 ingress bind …: Address already in use`). The reservation is a socket
+/// bound with `SO_REUSEADDR` and never listening: the kernel hands the port to no other port-0
+/// bind, while the supervisor's own bind (also `SO_REUSEADDR`) and `listen` still succeed on it.
+fn reserved_port() -> u16 {
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.set_reuseaddr(true).unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let port = socket.local_addr().unwrap().port();
+    // Held, not listening, until the test process exits.
+    std::mem::forget(socket);
+    port
+}
+
 /// End to end through the supervisor: the date the status route reports is the one the
 /// key loader read for THIS register's key — not a value a test put into the route's state.
 #[tokio::test]
 async fn the_running_service_reports_the_loaded_keys_end_date() {
-    let port = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    let port = reserved_port();
     let app = boot_app_with_listener(Some(port)).await;
     fn_cfg::insert(
         app.db(),

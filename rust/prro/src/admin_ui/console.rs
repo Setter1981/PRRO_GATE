@@ -1779,4 +1779,183 @@ mod tests {
         assert_eq!(code_for("Хліб", None, &recent), 42);
         assert_eq!(code_for("Хліб", Some(7), &recent), 7);
     }
+
+    /// The derived code goes into the fiscal document as the good's code: the same name must
+    /// get the same code in every release (pinned values, not the formula again).
+    #[test]
+    fn a_derived_code_is_pinned_across_releases() {
+        assert_eq!(code_for("Хліб", None, &[]), 9_247_302);
+        assert_eq!(code_for("Горілка", None, &[]), 9_049_746);
+        assert_eq!(code_for("Молоко", None, &[]), 9_932_097);
+    }
+
+    /// Only digits (and one decimal separator): a sign is not a digit, before or after it.
+    #[test]
+    fn a_sign_is_not_a_digit() {
+        assert_eq!(parse_fixed("+1", 2), None);
+        assert_eq!(parse_fixed("1.+5", 2), None);
+        assert_eq!(parse_fixed("1,+5", 3), None);
+    }
+
+    #[test]
+    fn excise_stamps_split_on_spaces_commas_semicolons_and_lines() {
+        assert_eq!(
+            parse_stamps("A1;A2, A3\nA4\tA5").unwrap(),
+            vec!["A1", "A2", "A3", "A4", "A5"]
+        );
+        let at_limit = "S".repeat(64);
+        assert_eq!(parse_stamps(&at_limit).unwrap(), vec![at_limit.clone()]);
+        assert_eq!(
+            parse_stamps(&format!("{at_limit}X")).unwrap_err(),
+            "Акцизна марка — до 64 знаків."
+        );
+        assert!(parse_stamps("AB\u{1}CD").is_err(), "a control character");
+    }
+
+    const TAX: &[i64] = &[1, 2, 3];
+
+    /// The SECOND row of the sale form (index 1 — "Рядок 2" to the cashier).
+    fn row2(pairs: &[(&str, &str)]) -> Result<Option<FiscalLine>, String> {
+        let form: HashMap<String, String> = pairs
+            .iter()
+            .map(|(k, v)| (format!("{k}_1"), v.to_string()))
+            .collect();
+        parse_sale_line(&form, 1, TAX, &[])
+    }
+
+    fn ok_row(pairs: &[(&str, &str)]) -> FiscalLine {
+        row2(pairs)
+            .unwrap_or_else(|e| panic!("{pairs:?}: {e}"))
+            .expect("a line")
+    }
+
+    #[test]
+    fn a_sale_line_is_refused_with_the_row_number_the_cashier_sees() {
+        assert_eq!(
+            row2(&[("price", "10"), ("group", "1")]).unwrap_err(),
+            "Рядок 2: назва товару — від 1 до 128 знаків.",
+            "a priced line without a name"
+        );
+        assert_eq!(
+            row2(&[("name", "Хліб"), ("price", "0"), ("group", "1")]).unwrap_err(),
+            "Рядок 2: ціна — сума в гривнях, наприклад 12,50."
+        );
+        assert_eq!(
+            row2(&[
+                ("name", "Хліб"),
+                ("price", "1"),
+                ("qty", "0"),
+                ("group", "1")
+            ])
+            .unwrap_err(),
+            "Рядок 2: кількість — число, до трьох знаків після коми."
+        );
+        assert_eq!(
+            row2(&[("name", "Хліб"), ("price", "1"), ("group", "9")]).unwrap_err(),
+            "Рядок 2: оберіть податкову групу.",
+            "a group the register does not offer"
+        );
+        assert_eq!(
+            row2(&[("qty", "3"), ("group", "1")]).unwrap(),
+            None,
+            "empty row"
+        );
+    }
+
+    #[test]
+    fn a_name_is_one_to_128_characters() {
+        let at_limit = "Я".repeat(128);
+        assert_eq!(
+            ok_row(&[("name", &at_limit), ("price", "1"), ("group", "1")]).name,
+            at_limit
+        );
+        assert!(row2(&[("name", &"Я".repeat(129)), ("price", "1"), ("group", "1")]).is_err());
+    }
+
+    #[test]
+    fn uktzed_is_four_to_ten_digits() {
+        let base = [("name", "Хліб"), ("price", "1"), ("group", "1")];
+        for good in ["1234", "2208208400", "22 08 20"] {
+            let mut f = base.to_vec();
+            f.push(("uktzed", good));
+            assert!(ok_row(&f).uktzed.is_some(), "{good}");
+        }
+        for bad in ["123", "22082084001", "12AB", "12345678AB"] {
+            let mut f = base.to_vec();
+            f.push(("uktzed", bad));
+            assert_eq!(
+                row2(&f).unwrap_err(),
+                "Рядок 2: код УКТЗЕД — від 4 до 10 цифр.",
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn one_excise_stamp_per_unit() {
+        let base = [("name", "Горілка"), ("price", "199,99"), ("group", "1")];
+        let with = |qty: &str, stamps: &str| {
+            let mut f = base.to_vec();
+            f.push(("qty", qty));
+            f.push(("stamps", stamps));
+            row2(&f)
+        };
+        assert_eq!(
+            with("2", "A1;A2").unwrap().unwrap().excise_stamps,
+            vec!["A1", "A2"]
+        );
+        assert_eq!(
+            with("2", "A1").unwrap_err(),
+            "Рядок 2: акцизна марка — одна на кожну одиницю товару (кількість 2, марок 1)."
+        );
+        assert!(with("1,5", "A1 A2").is_err(), "a fraction of a unit");
+        assert!(with("1", "A1 A2").is_err());
+    }
+
+    /// Every refusal code of the write path reaches the cashier with its reason in words —
+    /// and the reasons are not interchangeable. An unknown code still names the code.
+    #[test]
+    fn every_write_path_refusal_is_explained() {
+        const CODES: &[&str] = &[
+            "NO_OPEN_SHIFT",
+            "SHIFT_ALREADY_OPEN",
+            "SHIFT_CLOSE_BY_OTHER_CASHIER",
+            "SIGNER_CASHIER_MISMATCH",
+            "SHIFT_RELEASE_NEEDS_SENIOR_CASHIER",
+            "CASHIER_NOT_REGISTERED",
+            "CASHIER_KEY_UNAVAILABLE",
+            "OPERATOR_KEY_EXPIRING",
+            "CASH_INSUFFICIENT",
+            "CASH_INSUFFICIENT_IN_LEASE",
+            "CASH_CAP_EXCEEDED",
+            "UNDERPAYMENT_REFUSED",
+            "TAX_GROUP_NOT_ALLOWED",
+            "ZERO_PRICE_LINE",
+            "IDEMPOTENCY_CONFLICT",
+            "IN_PROGRESS",
+            "DPS_UNREACHABLE",
+            "OFFLINE_CODE_RESERVE_HELD",
+            "NODE_STOP_MODE",
+            "NODE_BLOCKED",
+            "NODE_GOING_ONLINE",
+            "FISCAL_REJECTED",
+            "SHIFT_DURATION_LIMIT_EXCEEDED",
+        ];
+        let mut reasons = std::collections::HashSet::new();
+        for code in CODES {
+            let text = refusal_text(ConsoleOp::Sale, code);
+            let reason = text
+                .strip_prefix("Продаж: документ не видано — ")
+                .and_then(|r| r.strip_suffix(&format!(" (код {code}).")))
+                .unwrap_or_else(|| panic!("{code}: no reason in {text:?}"));
+            assert!(!reason.is_empty(), "{code}");
+            reasons.insert(reason.to_string());
+        }
+        // The two cash-shortage codes share one reason.
+        assert_eq!(reasons.len(), CODES.len() - 1);
+        assert_eq!(
+            refusal_text(ConsoleOp::ZReport, "SOMETHING_NEW"),
+            "Z-звіт (закрити зміну): документ не видано (код SOMETHING_NEW)."
+        );
+    }
 }

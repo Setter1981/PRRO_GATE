@@ -1,0 +1,41 @@
+# /etc/systemd/system/prro-collector.service
+# useradd --system --home /var/lib/prro-collector --shell /usr/sbin/nologin prro-collector
+# install -d -o prro-collector -g prro-collector -m 0750 /var/lib/prro-collector /var/log/prro-collector
+# install -o root -g prro-collector -m 0640 collector.toml /etc/prro-collector/collector.toml
+[Unit]
+Description=PRRO telemetry collector (observes only)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=prro-collector
+Group=prro-collector
+WorkingDirectory=/var/lib/prro-collector
+ExecStart=/usr/local/bin/prro-collector serve --config /etc/prro-collector/collector.toml
+Restart=on-failure
+RestartSec=5
+# Graceful stop: SIGTERM, then the server drains.
+TimeoutStopSec=30
+# It must not be able to hurt the site it shares the machine with.
+MemoryMax=256M
+CPUQuota=50%
+TasksMax=64
+Nice=10
+IOSchedulingClass=idle
+# Hardening: only its own directories are writable.
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/prro-collector /var/log/prro-collector
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+UMask=0027
+
+[Install]
+WantedBy=multi-user.target

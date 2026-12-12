@@ -44,6 +44,17 @@ use crate::op::Op;
 /// `view` is the register's single runtime view, as in production: ONE tax service answers the
 /// start's re-sends from the provisioned script and every `lastChk` (the SENT-document probe, the
 /// tip guard, the recheck of a block) from the peer's latest check.
+///
+/// Fuzzer slice 3 — then the supervisor's NEXT start step, exactly as it runs it: the boot
+/// inbox-reaper sweep (`runtime/supervisor.rs`, "RS-3 inbox-reaper — BOOT SWEEP", after the
+/// reconciliation and before serving, `min_age = None`). It converges every `PROCESSING` row of
+/// an accepted document — `OFFLINE_LOCAL_ACK` included — to `DONE`, which is the state a restart
+/// while offline leaves for the later drain (the #457 P1: the drain's finalize required
+/// `PROCESSING` and failed on every reaped row). Like production it runs only when the
+/// reconciliation returned (the supervisor's `?` ends the start on an error) and a sweep error is
+/// not the start's error (production logs it and lets the runtime tick retry). The sweep is
+/// inbox-global, as in production: in the multi-register harness every tenant's start runs it,
+/// and after the first it finds nothing left to converge.
 pub async fn start_one_fn(
     app: &prro::App,
     fiscal_number: &str,
@@ -54,7 +65,9 @@ pub async fn start_one_fn(
         (fn_id == register).then_some(view)
     });
     let start_set: HashSet<String> = HashSet::from([fiscal_number.to_string()]);
-    app.reconcile_pending_for(runtime, &start_set).await
+    let summary = app.reconcile_pending_for(runtime, &start_set).await?;
+    let _ = prro::services::reconciliation::inbox_reaper::sweep(app.db(), None).await;
+    Ok(summary)
 }
 
 /// The register's delivery reservation a crash left at `CALL_STARTED` (the wire call began, its

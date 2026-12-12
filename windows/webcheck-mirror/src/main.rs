@@ -6,6 +6,7 @@ use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use prro_webcheck_mirror::heartbeat::{self, Heartbeat};
 use prro_webcheck_mirror::run::{spool_files, Counts, HttpGateway, Retry, Runner};
 use prro_webcheck_mirror::spool;
 use prro_webcheck_mirror::translate::{
@@ -40,6 +41,8 @@ options:
   --drop-acquirer-slip  send card receipts without the terminal's requisites (for a gateway
                         too old to carry them: it refuses such a receipt whole)
   --summary             translate only: print only the counts - no receipt content, safe to share
+  --heartbeat-dir DIR   run only: keep DIR\\webcheck-mirror.heartbeat.json up to date (alive,
+                        counters, last errors) for the gateway's telemetry; nothing without it
 ";
 
 fn main() -> ExitCode {
@@ -64,6 +67,8 @@ struct Options {
     gateway_by_register: BTreeMap<String, String>,
     state: Option<PathBuf>,
     journal: Option<PathBuf>,
+    /// `--heartbeat-dir`: the companions folder the heartbeat file is kept in.
+    heartbeat_dir: Option<PathBuf>,
     paths: Vec<String>,
 }
 
@@ -79,13 +84,14 @@ fn parse(args: &[String]) -> Result<Options, String> {
             "--follow" => options.follow = true,
             "--include-refused" => options.config.include_refused = true,
             "--drop-acquirer-slip" => options.config.drop_acquirer_slip = true,
-            "--gateway" | "--state" | "--journal" => {
+            "--gateway" | "--state" | "--journal" | "--heartbeat-dir" => {
                 let value = rest
                     .next()
                     .ok_or_else(|| format!("{arg} needs a value\n\n{USAGE}"))?;
                 match arg.as_str() {
                     "--gateway" => options.gateway = Some(value.clone()),
                     "--state" => options.state = Some(PathBuf::from(value)),
+                    "--heartbeat-dir" => options.heartbeat_dir = Some(PathBuf::from(value)),
                     _ => options.journal = Some(PathBuf::from(value)),
                 }
             }
@@ -229,14 +235,58 @@ fn run_command(options: &Options, out: &mut dyn Write) -> Result<(), String> {
         HttpGateway::new(gateway, std::time::Duration::from_secs(120)),
         |gateway, (fiscal_number, base)| gateway.with_register(fiscal_number, base),
     );
+
+    let Some(dir) = options.heartbeat_dir.as_deref() else {
+        return run_loop(options, &mut gateway, folder, state, journal, None, out);
+    };
+    let heartbeat =
+        Heartbeat::new(dir).map_err(|e| format!("--heartbeat-dir {}: {e}", dir.display()))?;
+    heartbeat.install_panic_hook();
+    // The first beat at once; a write that fails is counted and tried again — a heartbeat
+    // never stops the mirror.
+    let _ = heartbeat.write();
+    let ticker = heartbeat
+        .tick_every(heartbeat::EVERY)
+        .map_err(|e| format!("the heartbeat thread could not start: {e}"))?;
+    let result = run_loop(
+        options,
+        &mut gateway,
+        folder,
+        state,
+        journal,
+        Some(&heartbeat),
+        out,
+    );
+    drop(ticker);
+    // A run that ends by itself — one pass done, or stopped by an error (already recorded
+    // with its kind) — says so. A killed mirror just goes stale.
+    heartbeat.stop();
+    result
+}
+
+fn run_loop(
+    options: &Options,
+    gateway: &mut HttpGateway,
+    folder: &str,
+    state: &Path,
+    journal: &Path,
+    heartbeat: Option<&Heartbeat>,
+    out: &mut dyn Write,
+) -> Result<(), String> {
     loop {
-        let files = spool_files(Path::new(folder)).map_err(|e| e.to_string())?;
+        let files = spool_files(Path::new(folder)).map_err(|e| {
+            if let Some(heartbeat) = heartbeat {
+                heartbeat.error(heartbeat::kind::SPOOL_READ_FAILED, &e.to_string());
+            }
+            e.to_string()
+        })?;
         let counts = Runner {
-            gateway: &mut gateway,
+            gateway: &mut *gateway,
             config: &options.config,
             retry: Retry::default(),
             state_path: state,
             journal_path: journal,
+            heartbeat,
         }
         .pass(&files)
         .map_err(|e| e.to_string())?;

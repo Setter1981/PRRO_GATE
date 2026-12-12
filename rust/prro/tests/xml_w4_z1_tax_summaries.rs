@@ -86,7 +86,8 @@ fn calc_tax_txal_1_excise_pre_vat() {
 fn calc_tax_txal_2_excise_post_vat() {
     // group=10500, dtpr=5%, txpr=20%
     //   dtsm = 10500 * 5 / 105 = 500
-    //   txsm = (10500 - 500) * 20 / 120 = 10000 * 20 / 120 = 1666.67 → 1667
+    //   txsm = (10500 - 10500 * 5 / 105) * 20 / 120 = 10000 * 20 / 120 = 1666.67 → 1667
+    //   (the excise subtracted unrounded — here it is exact anyway)
     let (txsm, dtsm) = calc_tax_ok(10500, 20.0, 5.0, 2);
     assert_eq!(dtsm, 500, "TXAL=2 dtsm = group * dtpr / (100 + dtpr)");
     // 1666.666... → 1667 (not a rounding boundary)
