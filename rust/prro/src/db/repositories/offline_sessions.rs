@@ -196,9 +196,15 @@ pub async fn insert_opening(
 ///   on re-entry (defence-in-depth — the whitelist already forbids
 ///   re-entry into DRAINING, but if a future whitelist edit adds
 ///   such an edge the stamp stays correct).
-/// - `→ Closed`: stamps `closed_at = COALESCE(closed_at, CURRENT_TIMESTAMP)`.
+/// - `→ Closed`: stamps `closed_at = COALESCE(closed_at, <now>)`.
 ///   Only DRAINING → CLOSED triggers this — `closed_at` is the
-///   "normal shutdown" timestamp.
+///   "normal shutdown" timestamp.  `<now>` is `Utc::now()` in RFC 3339,
+///   the clock and the form of `opened_at` (the session openers stamp
+///   `chrono::Utc::now().to_rfc3339()`): the 168h monthly budget
+///   (`time_budget::compute_budgets_for_fn`) reads both as one interval.
+///   It was SQLite's `CURRENT_TIMESTAMP` (`YYYY-MM-DD HH:MM:SS`), which
+///   the budget's RFC 3339 reader could not parse — every CLOSED session
+///   then counted as still open, up to `now`.
 /// - `→ Aborted`: stamps `reason_abort = ?` (caller-supplied,
 ///   required non-empty; else [`OfflineSessionError::MissingReasonAbort`]).
 ///   Does NOT stamp `closed_at` — operator pin: ABORTED is an
@@ -242,12 +248,15 @@ pub async fn transition_state(
                 .await?
             }
             OfflineSessionState::Closed => {
+                // The form and clock of `opened_at` (see the doc above).
+                let closed_at = chrono::Utc::now().to_rfc3339();
                 sqlx::query(
                     "UPDATE offline_sessions \
-                 SET state = ?, closed_at = COALESCE(closed_at, CURRENT_TIMESTAMP) \
+                 SET state = ?, closed_at = COALESCE(closed_at, ?) \
                  WHERE offline_session_id = ? AND state = ?",
                 )
                 .bind(to.as_str())
+                .bind(closed_at)
                 .bind(DbOfflineSessionId(session_id))
                 .bind(from.as_str())
                 .execute(&mut **tx)

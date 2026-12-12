@@ -97,14 +97,26 @@ impl Clock for FixedClock {
 
 // ─── pure elapsed / overlap computation (clamped; RULING 3.6) ───
 
-/// Parse an RFC-3339 durable business/session timestamp into UTC. Returns `None`
+/// Parse a durable business/session timestamp into UTC. Returns `None`
 /// on a malformed value — the caller treats an unparseable anchor as
 /// "no budget can be computed" (tracking is best-effort; enforcement is
 /// fail-open ONLY for a genuinely-absent anchor, never for a backwards clock).
+///
+/// Two stored forms are read:
+/// - RFC 3339 — what the gateway writes from Rust (`opened_at`, `business_ts`,
+///   and `offline_sessions.closed_at` since it is stamped from Rust);
+/// - SQLite's `CURRENT_TIMESTAMP` form `YYYY-MM-DD HH:MM:SS`, which is UTC — the
+///   form `offline_sessions.closed_at` was stamped in by SQL before that. Rows
+///   already written so on an installation must read as the instants they are:
+///   unread, a CLOSED session's `closed_at` became `None` = "still open", and the
+///   month recompute counted the session up to `now` for ever.
 pub fn parse_ts(s: &str) -> Option<DateTime<Utc>> {
-    DateTime::parse_from_rfc3339(s)
+    if let Ok(d) = DateTime::parse_from_rfc3339(s) {
+        return Some(d.with_timezone(&Utc));
+    }
+    chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S")
         .ok()
-        .map(|d| d.with_timezone(&Utc))
+        .map(|n| n.and_utc())
 }
 
 /// Non-negative elapsed seconds from `start` to `now`, CLAMPED at zero.
@@ -152,7 +164,8 @@ fn calendar_month_bounds(now: DateTime<Utc>) -> (DateTime<Utc>, DateTime<Utc>) {
 }
 
 /// A single durable offline-session interval feeding the monthly recompute.
-/// `opened_at` / `closed_at` are the RFC-3339 strings from `offline_sessions`.
+/// `opened_at` / `closed_at` are the strings from `offline_sessions`, read by
+/// [`parse_ts`] (RFC 3339, or a legacy SQLite-form `closed_at`).
 #[derive(Debug, Clone)]
 pub struct SessionInterval {
     pub opened_at: String,
@@ -541,6 +554,33 @@ mod tests {
         );
         // None budgets (no anchor / not applicable) never refuse.
         assert_eq!(admission_refusal(None, None, None, on), None);
+    }
+
+    // ── a CLOSED session whose closed_at is in SQLite's CURRENT_TIMESTAMP form (rows
+    //    stamped before closed_at was written from Rust) is closed, not "still open" ──
+    #[test]
+    fn parse_ts_reads_rfc3339_and_the_sqlite_utc_form() {
+        assert_eq!(
+            parse_ts("2026-12-01 10:10:00"),
+            Some(t("2026-12-01T10:10:00Z")),
+            "SQLite CURRENT_TIMESTAMP form is UTC"
+        );
+        assert_eq!(
+            parse_ts("2026-12-01T12:10:00+02:00"),
+            Some(t("2026-12-01T10:10:00Z"))
+        );
+        assert_eq!(parse_ts("2026-12-01"), None);
+        assert_eq!(parse_ts("garbage"), None);
+
+        let ivs = vec![SessionInterval {
+            opened_at: "2026-12-01T10:00:00+00:00".into(),
+            closed_at: Some("2026-12-01 10:10:00".into()),
+        }];
+        assert_eq!(
+            month_offline_seconds(&ivs, t("2026-12-20T00:00:00Z")),
+            600,
+            "a ten-minute session counts ten minutes, however late in the month"
+        );
     }
 
     #[test]
