@@ -140,7 +140,9 @@ impl DpsChannel for RefusingDps {
     }
 
     async fn ask_offline_codes(&self, _e: CheckEnvelope) -> Result<OfflineCodesResponse, DpsError> {
-        Err(DpsError::Internal("test: ask_offline_codes not scripted".into()))
+        Err(DpsError::Internal(
+            "test: ask_offline_codes not scripted".into(),
+        ))
     }
 }
 
@@ -344,11 +346,19 @@ async fn audit(pool: &SqlitePool, event_type: &str) -> Vec<String> {
 async fn pin_first_shift_open_refused_dead_ends_the_register() {
     let (app, dps, wp) = fresh_harness().await;
     let pool = app.db();
-    assert_eq!(node(pool).await.3, None, "a fresh register has no chain seed");
+    assert_eq!(
+        node(pool).await.3,
+        None,
+        "a fresh register has no chain seed"
+    );
 
     dps.refuse_next(FN, -2);
     let first = drive(&app, &*wp, "SHIFT_OPEN", "open-1").await;
-    assert_eq!(dps.sends(), 1, "the SHIFT_OPEN reached the tax service once");
+    assert_eq!(
+        dps.sends(),
+        1,
+        "the SHIFT_OPEN reached the tax service once"
+    );
 
     // The answer: 500 SHIFT_MANUAL_RECON, nothing of the server's refusal in it.
     assert_eq!(first.status, 500);
@@ -361,7 +371,10 @@ async fn pin_first_shift_open_refused_dead_ends_the_register() {
         vec![(1, "SHIFT_OPEN".into(), "REJECTED".into(), None)]
     );
     let (node_shift, current, next_lnd, seed) = node(pool).await;
-    assert_eq!(seed, None, "a pre-SENT refusal does not advance the seed (D2)");
+    assert_eq!(
+        seed, None,
+        "a pre-SENT refusal does not advance the seed (D2)"
+    );
     assert_eq!(next_lnd, 2, "the refused document consumed lnd 1");
 
     // The shift: escalated to manual reconciliation, projection pointing at it.
@@ -396,7 +409,10 @@ async fn pin_first_shift_open_refused_dead_ends_the_register() {
         }
     ));
     assert_eq!(node(pool).await.0, "CLOSED");
-    assert_eq!(audit(pool, "SHIFT_BOOT_REFUSED_OPEN_RECOVERED").await.len(), 1);
+    assert_eq!(
+        audit(pool, "SHIFT_BOOT_REFUSED_OPEN_RECOVERED").await.len(),
+        1
+    );
     assert!(audit(pool, "NODE_STATE_BOOT_MANUAL_RECON_PRESERVED")
         .await
         .is_empty());
@@ -445,10 +461,16 @@ async fn stuck(history: bool, code: i32) -> Stuck {
     assert_eq!(seed_before.is_some(), history);
     dps.refuse_next(FN, code);
     let refused = drive(&app, &*wp, "SHIFT_OPEN", "open-1").await;
-    assert_eq!((refused.status, refused.code.as_str()), (500, "SHIFT_MANUAL_RECON"));
+    assert_eq!(
+        (refused.status, refused.code.as_str()),
+        (500, "SHIFT_MANUAL_RECON")
+    );
     let (node_shift, current, next_lnd, seed) = node(pool).await;
     assert_eq!(node_shift, "REQUIRES_MANUAL_RECONCILIATION");
-    assert_eq!(seed, seed_before, "a pre-SENT refusal does not move the seed (D2)");
+    assert_eq!(
+        seed, seed_before,
+        "a pre-SENT refusal does not move the seed (D2)"
+    );
     let lnd = next_lnd - 1;
     assert_eq!(
         docs(pool).await.last().cloned(),
@@ -518,13 +540,19 @@ async fn assert_recovered_and_reopens(s: &Stuck) {
     );
     assert_eq!(previous_hash(pool, s.lnd + 1).await, s.seed_before);
     assert_eq!(node(pool).await.0, "OPENED");
-    assert_eq!(shifts(pool).await.last().map(String::as_str), Some("OPENED"));
+    assert_eq!(
+        shifts(pool).await.last().map(String::as_str),
+        Some("OPENED")
+    );
 
     assert!(!matches!(
         boot(pool).await,
         BranchOutcome::OrphanShiftResolved { .. }
     ));
-    assert_eq!(audit(pool, "SHIFT_BOOT_REFUSED_OPEN_RECOVERED").await.len(), 1);
+    assert_eq!(
+        audit(pool, "SHIFT_BOOT_REFUSED_OPEN_RECOVERED").await.len(),
+        1
+    );
     prro::db::invariant_scan::assert_clean(pool).await;
 }
 
@@ -552,11 +580,19 @@ async fn assert_preserved(s: &Stuck) {
         "expected the manual-reconciliation state preserved, got {outcome:?}"
     );
     assert_eq!(node(pool).await.0, "REQUIRES_MANUAL_RECONCILIATION");
-    assert_eq!(shift_row_state(pool, &s.shift_id).await, "REQUIRES_MANUAL_RECONCILIATION");
+    assert_eq!(
+        shift_row_state(pool, &s.shift_id).await,
+        "REQUIRES_MANUAL_RECONCILIATION"
+    );
     assert!(audit(pool, "SHIFT_BOOT_REFUSED_OPEN_RECOVERED")
         .await
         .is_empty());
-    assert_eq!(audit(pool, "NODE_STATE_BOOT_MANUAL_RECON_PRESERVED").await.len(), 1);
+    assert_eq!(
+        audit(pool, "NODE_STATE_BOOT_MANUAL_RECON_PRESERVED")
+            .await
+            .len(),
+        1
+    );
 }
 
 async fn exec(pool: &SqlitePool, sql: &str) {
@@ -568,16 +604,27 @@ async fn exec(pool: &SqlitePool, sql: &str) {
 #[tokio::test]
 async fn boot_preserves_refused_open_when_node_not_online() {
     let s = stuck(false, -2).await;
-    exec(s.app.db(), "UPDATE node_state SET mode = 'OFFLINE' WHERE fiscal_number = ?").await;
+    exec(
+        s.app.db(),
+        "UPDATE node_state SET mode = 'OFFLINE' WHERE fiscal_number = ?",
+    )
+    .await;
     assert_preserved(&s).await;
 }
 
 #[tokio::test]
 async fn boot_preserves_refused_open_when_shift_row_not_in_manual_recon() {
     let s = stuck(false, -2).await;
-    exec(s.app.db(), "UPDATE shifts SET state = 'OPENED' WHERE fiscal_number = ?").await;
+    exec(
+        s.app.db(),
+        "UPDATE shifts SET state = 'OPENED' WHERE fiscal_number = ?",
+    )
+    .await;
     let pool = s.app.db();
-    assert!(matches!(boot(pool).await, BranchOutcome::PreservedManualRecon));
+    assert!(matches!(
+        boot(pool).await,
+        BranchOutcome::PreservedManualRecon
+    ));
     assert_eq!(shift_row_state(pool, &s.shift_id).await, "OPENED");
     assert!(audit(pool, "SHIFT_BOOT_REFUSED_OPEN_RECOVERED")
         .await
@@ -702,7 +749,11 @@ async fn boot_preserves_refused_open_when_an_offline_session_is_live() {
 async fn restart_between_refusal_and_escalation_is_quarantined_by_the_orphan_path() {
     let s = stuck(false, -2).await;
     let pool = s.app.db();
-    exec(pool, "UPDATE shifts SET state = 'OPENING' WHERE fiscal_number = ?").await;
+    exec(
+        pool,
+        "UPDATE shifts SET state = 'OPENING' WHERE fiscal_number = ?",
+    )
+    .await;
     exec(
         pool,
         "UPDATE node_state SET shift_state = 'OPENING' WHERE fiscal_number = ?",

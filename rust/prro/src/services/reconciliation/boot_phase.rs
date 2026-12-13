@@ -2115,7 +2115,10 @@ pub(crate) async fn reconstruct_lost_node_state(
 ///      convergence or operator escalation, and not a refused Z from `CLOSING`);
 ///   4. the register has nothing in flight (every document `ACK` / `REJECTED` /
 ///      `CANCELLED` / `ABORTED`) and no `OPENING` / `OPEN` / `DRAINING` offline session.
-async fn recover_refused_shift_open(pool: &SqlitePool, fiscal_number: &str) -> anyhow::Result<bool> {
+async fn recover_refused_shift_open(
+    pool: &SqlitePool,
+    fiscal_number: &str,
+) -> anyhow::Result<bool> {
     let fn_owned = fiscal_number.to_string();
     with_immediate(pool, move |tx| {
         Box::pin(async move {
