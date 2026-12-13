@@ -170,3 +170,5 @@ prro/src/problems/journal.rs:816:38: replace < with <= in merge
 prro/src/telemetry/build.rs:608:23: replace * with + in build_case
 prro/src/telemetry/build.rs:608:23: replace * with / in build_case
 prro/src/telemetry/build.rs:616:25: replace > with >= in build_case
+prro/src/telemetry/crash.rs:133:18: replace > with >= in read_records
+prro/src/telemetry/runner.rs:189:24: replace > with >= in Runner::tick_at
