@@ -1456,7 +1456,7 @@ async fn write_adoption(
                 z_before: z.before,
                 z_after: z.after,
                 z_source: z.source,
-                taxpayer_differs,
+                taxpayer_differs: taxpayer_differs.filter(|_| false),
             };
             let payload = serde_json::json!({
                 "fiscal_number": fn_owned,
