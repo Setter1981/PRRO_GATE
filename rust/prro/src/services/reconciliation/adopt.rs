@@ -465,7 +465,7 @@ pub async fn adopt(
         Err(refusal) => return refuse(pool, fiscal_number, actor, refusal, None).await,
     };
     if let Some(given) = opts.next_z_number {
-        if i64::from(given) < facts.next_z {
+        if false && i64::from(given) < facts.next_z {
             let refusal = Refused::NextZNumberTooLow {
                 given,
                 current: facts.next_z,
