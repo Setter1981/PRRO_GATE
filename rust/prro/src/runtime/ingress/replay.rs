@@ -27,7 +27,11 @@
 //!   - inbox `NEW`/`PROCESSING` + no fd / fd still in-flight → `InProgress`
 //!     (deterministic retry; NEVER a fake success).
 
-use super::dto::{request_id_to_string, CanonicalErrorResponse, CanonicalResponse, SCHEMA_VERSION};
+use super::dto::{
+    receipt_identity, request_id_to_string, CanonicalErrorResponse, CanonicalResponse,
+    SCHEMA_VERSION,
+};
+use super::seam::OfflineIssue;
 use crate::db::models::enums::{DocState, DocType};
 use crate::db::repositories::fiscal_documents::{self, TerminalOutcome};
 use crate::db::repositories::ingress_inbox::InboxRow;
@@ -117,11 +121,13 @@ fn error(request_id: &str, error_code: &str, error_message: String) -> Canonical
 ///   - `Sell`/`Return` MUST carry a `total_sum_kop >= 0`; missing/negative
 ///     → drift (do not mask a corrupt total as 0 / a wrong-sum success).
 ///
-/// `fiscal_id` = the DPS id (`None` only for `OfflineLocalAck`, which has
-/// none yet); `fiscal_ts` = `first_kvt1_at` (the truthful DPS-confirmed-at
-/// stamp; `None` for offline-local-ack, which never reaches KVT1).
+/// The receipt's identity is [`receipt_identity`] — the SAME rule as the first
+/// answer: online → `fiscal_id` = the DPS id, `fiscal_ts` = `first_kvt1_at`
+/// (the truthful DPS-confirmed-at stamp); issued offline → its offline fiscal
+/// number and business time with `issued_offline = true`, before AND after the
+/// drain (bd PRRO_GATE-bum).
 fn build_accepted(request_id: &str, fd: &TerminalOutcome) -> ReplayResolution {
-    let fiscal_id = match fd.state {
+    let dps_fiscal_id = match fd.state {
         DocState::Ack => match fd.server_fiscal_no.as_deref() {
             Some(s) if !s.is_empty() => Some(s.to_string()),
             _ => {
@@ -160,13 +166,19 @@ fn build_accepted(request_id: &str, fd: &TerminalOutcome) -> ReplayResolution {
         _ => (0, 0),
     };
 
+    let (fiscal_id, fiscal_ts, issued_offline) = receipt_identity(
+        dps_fiscal_id,
+        fd.first_kvt1_at.clone(),
+        OfflineIssue::from_ledger(fd).as_ref(),
+    );
     ReplayResolution::Completed(CanonicalResponse {
         ok: true,
         request_id: request_id.to_string(),
         schema_version: SCHEMA_VERSION.to_string(),
         document_id: fd.document_id.clone(),
         fiscal_id,
-        fiscal_ts: fd.first_kvt1_at.clone(),
+        fiscal_ts,
+        issued_offline,
         document_state: fd.state.as_str().to_string(),
         sale_total_kopecks,
         return_total_kopecks,
@@ -219,7 +231,9 @@ pub async fn resolve_replay(
         ("DONE", Some(o)) if is_accepted(o.state) => build_accepted(&rid, &o),
         // ... or by an offline-issued doc on its way through the drain: the
         // client gets the SAME completed answer it got at `OFFLINE_LOCAL_ACK`
-        // (no DPS id yet), never a failure — the receipt WAS issued.
+        // (its offline number and business time — carried by `..o`; not the
+        // DPS id / KVT1 time the drain may have stamped by now), never a
+        // failure — the receipt WAS issued.
         ("DONE", Some(o)) if issued_offline_in_drain => build_accepted(
             &rid,
             &TerminalOutcome {
@@ -331,6 +345,63 @@ mod tests {
             server_fiscal_no: server_fiscal_no.map(str::to_string),
             first_kvt1_at: first_kvt1_at.map(str::to_string),
             total_sum_kop,
+            business_ts: "2026-06-06T00:30:00+00:00".to_string(),
+            issued_offline: false,
+            offline_code: None,
+        }
+    }
+
+    /// bd PRRO_GATE-bum — a receipt issued offline is answered with its offline fiscal number
+    /// and business time, at `OFFLINE_LOCAL_ACK` and after the drain (`ACK`, where the tax
+    /// service's id and confirmation time are on the row too) alike.
+    #[test]
+    fn accepted_offline_issued_answers_its_offline_number_and_business_time() {
+        for (state, sfn, kvt1) in [
+            (DocState::OfflineLocalAck, None, None),
+            (DocState::Ack, Some("DPS-77"), Some("2026-06-07T08:00:00Z")),
+        ] {
+            let fd = TerminalOutcome {
+                issued_offline: true,
+                offline_code: Some("eYme-jhnkWQ".to_string()),
+                ..outcome(state, DocType::Sell, sfn, kvt1, Some(15000))
+            };
+            match build_accepted("rid", &fd) {
+                ReplayResolution::Completed(r) => {
+                    assert_eq!(r.document_state, state.as_str());
+                    assert_eq!(r.fiscal_id.as_deref(), Some("eYme-jhnkWQ"), "{state:?}");
+                    assert_eq!(
+                        r.fiscal_ts.as_deref(),
+                        Some("2026-06-06T00:30:00+00:00"),
+                        "{state:?}"
+                    );
+                    assert!(r.issued_offline, "{state:?}");
+                    assert_eq!(r.sale_total_kopecks, 15000);
+                }
+                other => panic!("{state:?}: expected Completed, got {other:?}"),
+            }
+        }
+        // An ONLINE ACK is answered as before, marker off.
+        match build_accepted(
+            "rid",
+            &outcome(
+                DocState::Ack,
+                DocType::Sell,
+                Some("DPS-1"),
+                Some("t1"),
+                Some(1),
+            ),
+        ) {
+            ReplayResolution::Completed(r) => {
+                assert_eq!(
+                    (
+                        r.fiscal_id.as_deref(),
+                        r.fiscal_ts.as_deref(),
+                        r.issued_offline
+                    ),
+                    (Some("DPS-1"), Some("t1"), false)
+                );
+            }
+            other => panic!("expected Completed, got {other:?}"),
         }
     }
 
