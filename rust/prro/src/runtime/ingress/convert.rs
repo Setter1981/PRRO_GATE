@@ -1335,7 +1335,7 @@ pub async fn convert_to_signer_payload(
             // legs is the pre-existing "cash implied" shape convert tolerates.
             // Pure in-memory sums.  `stage_sign`'s later total cross-check stays
             // as defense-in-depth (L5 adds the earlier fail-closed gate).
-            if !payments.is_empty() {
+            if cmd.command_type == CommandType::Sell && !payments.is_empty() {
                 // What is owed for a line is its sum after its own discount /
                 // surcharge (bd PRRO_GATE-5xd): comparing against `price ×
                 // quantity` refused every discounted sale paid at its price.
@@ -1347,7 +1347,7 @@ pub async fn convert_to_signer_payload(
                     .iter()
                     .map(|p| p.sum_kop)
                     .fold(0i64, |a, b| a.saturating_add(b));
-                if paid_kop != goods_kop {
+                if paid_kop < goods_kop {
                     return Err(ConvertError::UnderpaymentRefused {
                         goods_kop,
                         paid_kop,
