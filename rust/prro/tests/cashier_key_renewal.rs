@@ -111,6 +111,8 @@ type KeyFile = (Vec<u8>, DateTime<Utc>, Vec<u8>);
 #[derive(Default)]
 struct Disk {
     files: Mutex<HashMap<String, KeyFile>>,
+    /// How many times a key was opened.
+    loads: std::sync::atomic::AtomicUsize,
 }
 
 impl Disk {
@@ -133,6 +135,7 @@ impl OperatorKeyLoader for Disk {
         key_path: &Path,
         password: &[u8],
     ) -> Result<SigningContext, KeyLoadFailure> {
+        self.loads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let path = key_path.to_str().unwrap().to_string();
         let Some((cert, valid_to, pw)) = self.files.lock().unwrap().get(&path).cloned() else {
             return Err(KeyLoadFailure::FileNotFound(PathBuf::from(path)));
@@ -965,4 +968,222 @@ fn the_command_line_says_when_the_primary_changes() {
         previous: IVAN.into()
     })
     .contains("applied=now previous=1111111111"));
+}
+
+// ── teeth (mutation survivors of PR #492) ──────────────────────────────────
+
+fn loads(s: &Stand) -> usize {
+    s.disk.loads.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Invariant #2: a removal and a switch run under the register's write lease — while a
+/// request of the register holds it, they wait, and change nothing.
+#[tokio::test]
+async fn a_removal_and_a_switch_wait_for_the_registers_write_lease() {
+    let s = stand().await;
+    put_new_key(&s);
+    stage(&s, IVAN, NEW_PATH).await.expect("staged");
+    let old = active_row(&s.app, IVAN).await;
+
+    let gate = s.app.acquire_fn_gate(FN).await;
+    let blocked = tokio::time::timeout(Duration::from_millis(300), remove(&s, PETRO)).await;
+    assert!(blocked.is_err(), "the removal must wait for the lease");
+    let blocked = tokio::time::timeout(Duration::from_millis(300), switch(&s, IVAN, now())).await;
+    assert!(blocked.is_err(), "the switch must wait for the lease");
+    assert_eq!(
+        active_row(&s.app, IVAN).await.id,
+        old.id,
+        "nothing switched"
+    );
+    active_row(&s.app, PETRO).await;
+    drop(gate);
+
+    remove(&s, PETRO)
+        .await
+        .expect("removed once the lease is free");
+    assert!(matches!(
+        switch(&s, IVAN, now()).await,
+        SwitchOutcome::Switched { .. }
+    ));
+}
+
+/// The staged key's dates are stored as RFC 3339 UTC — what the page and the audit show.
+#[tokio::test]
+async fn the_staged_keys_dates_are_stored_as_rfc3339() {
+    let s = stand().await;
+    put_new_key(&s);
+    stage(&s, IVAN, NEW_PATH).await.expect("staged");
+    let row = active_row(&s.app, IVAN).await;
+    let k = ops_repo::staged_key(s.app.db_secure(), row.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(k.staged_at, "2026-12-12T10:00:00Z");
+    assert_eq!(k.valid_to.as_deref(), Some("2027-12-12T10:00:00Z"));
+}
+
+/// A password of blanks is no password: refused before the key is even opened.
+#[tokio::test]
+async fn a_blank_password_is_refused_before_the_key_is_opened() {
+    let s = stand().await;
+    put_new_key(&s);
+    let before = loads(&s);
+    let r = cashier_keys::stage_next_key(
+        s.app.db(),
+        s.app.db_secure(),
+        s.disk.as_ref(),
+        RenewInput {
+            fiscal_number: FN.into(),
+            operator_id: IVAN.into(),
+            key_path: NEW_PATH.into(),
+            password: Zeroizing::new(b"   ".to_vec()),
+        },
+        now(),
+        None,
+    )
+    .await;
+    assert!(
+        matches!(r, Err(ChangeError::Refused(Refusal::EmptyPassword))),
+        "{r:?}"
+    );
+    assert_eq!(loads(&s), before, "no key opened");
+}
+
+/// A staged file replaced by ANOTHER person's key before the switch: not switched, and the
+/// reason says whose it is.
+#[tokio::test]
+async fn a_staged_file_replaced_by_another_persons_key_is_not_switched_to() {
+    let s = stand().await;
+    put_new_key(&s);
+    stage(&s, IVAN, NEW_PATH).await.expect("staged");
+    let old = active_row(&s.app, IVAN).await;
+    s.disk.put(
+        NEW_PATH,
+        cert(Some(&tin(PETRO)), 5),
+        now() + chrono::Duration::days(365),
+        NEW_PASSWORD,
+    );
+    assert_eq!(
+        switch(&s, IVAN, now()).await,
+        SwitchOutcome::KeyFailed {
+            problem: "AnotherPerson".into()
+        }
+    );
+    assert_eq!(active_row(&s.app, IVAN).await.id, old.id);
+}
+
+/// A key that failed is not re-opened at every tick: only once the retry time has passed.
+#[tokio::test]
+async fn a_failed_staged_key_is_retried_only_after_the_retry_time() {
+    let s = stand().await;
+    put_new_key(&s);
+    stage(&s, IVAN, NEW_PATH).await.expect("staged");
+    s.disk.remove(NEW_PATH);
+    let hour = Duration::from_secs(3600);
+    let mut tried = HashMap::new();
+    cashier_keys::switch_all_due(&s.app, s.disk.as_ref(), &mut tried, hour).await;
+    let after_first = loads(&s);
+    cashier_keys::switch_all_due(&s.app, s.disk.as_ref(), &mut tried, hour).await;
+    assert_eq!(
+        loads(&s),
+        after_first,
+        "not re-opened within the retry time"
+    );
+    cashier_keys::switch_all_due(&s.app, s.disk.as_ref(), &mut tried, Duration::ZERO).await;
+    assert!(loads(&s) > after_first, "re-opened once it has passed");
+}
+
+/// A key that did NOT fail (it waited for his shift) is switched at the next pass after the
+/// close, however recently it was looked at.
+#[tokio::test]
+async fn a_staged_key_that_only_waited_is_switched_at_the_next_pass() {
+    let s = stand().await;
+    put_new_key(&s);
+    open_shift_by(&s.app, IVAN).await;
+    stage(&s, IVAN, NEW_PATH).await.expect("staged");
+    let hour = Duration::from_secs(3600);
+    let mut tried = HashMap::new();
+    assert_eq!(
+        cashier_keys::switch_all_due(&s.app, s.disk.as_ref(), &mut tried, hour).await,
+        0
+    );
+    close_shift(&s.app).await;
+    assert_eq!(
+        cashier_keys::switch_all_due(&s.app, s.disk.as_ref(), &mut tried, hour).await,
+        1
+    );
+    assert_eq!(active_row(&s.app, IVAN).await.key_path, NEW_PATH);
+}
+
+/// The repository says whether it changed a row.
+#[tokio::test]
+async fn the_repository_reports_whether_a_problem_or_a_staged_primary_was_there() {
+    let s = stand().await;
+    let row = active_row(&s.app, IVAN).await;
+    assert!(
+        !ops_repo::set_next_problem(s.app.db_secure(), row.id, Some("x"))
+            .await
+            .unwrap(),
+        "nothing staged: nothing to mark"
+    );
+    put_new_key(&s);
+    stage(&s, IVAN, NEW_PATH).await.expect("staged");
+    assert!(
+        ops_repo::set_next_problem(s.app.db_secure(), row.id, Some("x"))
+            .await
+            .unwrap()
+    );
+
+    assert!(
+        !ops_repo::cancel_staged_primary(s.app.db_secure(), FN)
+            .await
+            .unwrap(),
+        "nothing staged: nothing cancelled"
+    );
+    let petro = active_row(&s.app, PETRO).await;
+    assert!(ops_repo::stage_primary(s.app.db_secure(), FN, petro.id)
+        .await
+        .unwrap());
+    assert!(ops_repo::cancel_staged_primary(s.app.db_secure(), FN)
+        .await
+        .unwrap());
+}
+
+/// The two `Debug` impls keep the password (and the cashier's tax number) out of logs, and
+/// still say what the value is.
+#[test]
+fn debug_output_hides_the_password_and_shows_the_rest() {
+    // A path without the cashier's number in it.
+    const PATH: &str = "/keys/renewed.jks";
+    let input = RenewInput {
+        fiscal_number: FN.into(),
+        operator_id: IVAN.into(),
+        key_path: PATH.into(),
+        password: Zeroizing::new(b"PLANTED-SECRET".to_vec()),
+    };
+    let text = format!("{input:?}");
+    assert!(text.contains(FN) && text.contains(PATH), "{text}");
+    assert!(
+        !text.contains("PLANTED-SECRET") && !text.contains(IVAN),
+        "{text}"
+    );
+
+    let staged = ops_repo::StagedKey {
+        key_path: NEW_PATH.into(),
+        key_pass_enc: b"PLANTED-SECRET".to_vec(),
+        staged_at: "2026-12-12T10:00:00Z".into(),
+        valid_to: None,
+        problem: Some("FileNotFound".into()),
+    };
+    let text = format!("{staged:?}");
+    assert!(
+        text.contains(NEW_PATH) && text.contains("FileNotFound"),
+        "{text}"
+    );
+    // Neither the text nor the byte list of the encoded password.
+    let bytes = format!("{:?}", b"PLANTED-SECRET".to_vec());
+    assert!(
+        !text.contains("PLANTED-SECRET") && !text.contains(&bytes[1..10]),
+        "{text}"
+    );
 }
