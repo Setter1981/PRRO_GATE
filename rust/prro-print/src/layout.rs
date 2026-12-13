@@ -391,7 +391,13 @@ fn item_lines(out: &mut Vec<PrintItem>, line: &Line) {
     if let Some(u) = line.uktzed.as_deref().filter(|u| !u.trim().is_empty()) {
         out.push(PrintItem::left(u.trim()));
     }
-    // Row 8 (barcode allowed): the article code, as the incumbent.
+    // Row 8: the barcode, labelled, only when one was passed — right after row 7, or in its
+    // place when the item has no UKTZED code (operator, 2026-12-13).
+    if let Some(b) = line.barcode.as_deref().filter(|b| !b.trim().is_empty()) {
+        out.push(PrintItem::left(format!("{} {}", lbl::BARCODE, b.trim())));
+    }
+    // The article code, unlabelled, as the incumbent prints it (not a requisite of the form):
+    // after the barcode, before row 9 (operator, 2026-12-13).
     if let Some(c) = line.code.as_deref().filter(|c| !c.trim().is_empty()) {
         out.push(PrintItem::left(c.trim()));
     }

@@ -51,10 +51,17 @@
 //! ([`AdminUiState::with_console`]) — idempotency, cashier rules and offline work are the write
 //! path's; every POST also carries the chosen cashier's PIN.
 //!
+//! **Diagnostics** — "Діагностика" ([`diagnostics`]): one plain text a technician reads out to
+//! support, assembled from what the pages above already read (no secret, no key path, no
+//! receipt content), and "Перевірити зв'язок з ДПС": the READ-ONLY live checks of
+//! `prro doctor --live`, run by the service's [`crate::operator_actions::ActionRunner`] under the
+//! register's write lease ([`crate::services::dps_probe`]).
+//!
 //! [`build_status`]: crate::runtime::ingress::server::build_status
 
 mod cashier;
 mod console;
+mod diagnostics;
 mod dps_fill;
 mod forms;
 mod gateway;
@@ -228,9 +235,24 @@ struct Inner {
     /// The PC-clock check's verdict (`runtime::clock_check`), for the overview's banner;
     /// `None` — the check does not run with this page.
     clock_check: Option<crate::runtime::clock_check::ClockCheck>,
+    /// When this state was built — at the service's start (the diagnostics report's uptime).
+    started_at: chrono::DateTime<chrono::Utc>,
+    /// The longest "Перевірити зв'язок з ДПС" may take ([`crate::services::dps_probe`]).
+    probe_timeout: std::time::Duration,
+    /// The last live check of each register and the cooldown ([`diagnostics`]).
+    probes: std::sync::Mutex<diagnostics::Probes>,
 }
 
 impl AdminUiState {
+    /// Give "Перевірити зв'язок з ДПС" another time limit (tests). Call on a freshly built
+    /// state.
+    pub fn with_probe_timeout(mut self, timeout: std::time::Duration) -> Self {
+        if let Some(inner) = Arc::get_mut(&mut self.inner) {
+            inner.probe_timeout = timeout;
+        }
+        self
+    }
+
     /// Show the PC-clock check's verdict (`runtime::clock_check`) on the overview. Call on a
     /// freshly built state.
     pub fn with_clock_check(mut self, check: crate::runtime::clock_check::ClockCheck) -> Self {
@@ -307,8 +329,12 @@ impl AdminUiState {
         clock: Arc<dyn Clock>,
         kdf_iterations: u32,
     ) -> Self {
+        let started_at = clock.now_utc();
         Self {
             inner: Arc::new(Inner {
+                started_at,
+                probe_timeout: crate::services::dps_probe::PROBE_TIMEOUT,
+                probes: std::sync::Mutex::new(diagnostics::Probes::default()),
                 main,
                 secure,
                 registry,
@@ -401,6 +427,10 @@ pub fn router(state: AdminUiState) -> Router {
         .route("/kasa/:fn/zminy", get(ledger::shifts))
         .route("/kasa/:fn/zmina/:shift", get(ledger::shift))
         .route("/kasa/:fn/chek/:doc", get(ledger::receipt))
+        .route("/kasa/:fn/chek/:doc/:file", get(ledger::receipt_file))
+        .route("/diahnostyka", get(diagnostics::page))
+        .route("/diahnostyka.txt", get(diagnostics::text))
+        .route("/diahnostyka/:fn/dps", post(diagnostics::check_post))
         .route("/kasa/:fn/zvit", get(ledger::period))
         .route("/kasa/:fn/chek/:doc/druk", get(print::document))
         .route("/kasa/:fn/druk/x", get(print::x_report))

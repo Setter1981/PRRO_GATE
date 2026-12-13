@@ -1,0 +1,21 @@
+[package]
+name = "link-relay"
+version = "0.1.0"
+edition = "2021"
+description = "Rehearsal tool: a TCP byte relay between the gateway and the tax service whose link faults (cut, lost answer, lost request, hold, delay) are switched by command"
+publish = false
+
+# A standalone package, deliberately NOT a member of the gateway workspace under rust/: a
+# rehearsal tool, not part of the kit installed at shops. It shares no code with the gateway
+# and must not join the gateway's crate graph, merge gate or inventories.
+[workspace]
+
+[dependencies]
+# Ctrl+C, SIGTERM and the Windows console's control events -> one graceful stop (the same
+# crate and features as windows/maria304-tap). Everything else is std.
+ctrlc = { version = "3.4", features = ["termination"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+# Default clippy lints only, with `-D warnings` in CI (as windows/maria304-tap).

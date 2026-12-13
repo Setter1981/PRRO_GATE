@@ -92,7 +92,7 @@ pub(super) fn cfg_error_text(e: &CfgAdminError) -> String {
         E::InvalidOfflineCodeRange(min, max) => {
             format!("Офлайн-коди: потрібно 0 ≤ мінімум ≤ максимум (зараз {min} і {max}).")
         }
-        E::InvalidFiscalMode(_) => "Оберіть режим каси: тестова або бойова.".to_string(),
+        E::InvalidFiscalMode(_) => "Оберіть режим каси: тестова або фіскальна.".to_string(),
         E::Infrastructure(detail) => {
             tracing::error!(target: "prro::admin_ui", error = %detail, "settings change failed");
             "Не вдалося зберегти — подробиці в журналі служби.".to_string()
@@ -909,7 +909,7 @@ fn register_form(sess: &Session, p: &Prefill) -> String {
          <fieldset><legend>Режим каси</legend>\
          <label><input type=\"radio\" name=\"fiscal_mode\" value=\"test\" required{test_checked}> \
          тестова (демо-сервер ДПС)</label>\
-         <label><input type=\"radio\" name=\"fiscal_mode\" value=\"prod\"{prod_checked}> бойова</label>\
+         <label><input type=\"radio\" name=\"fiscal_mode\" value=\"prod\"{prod_checked}> фіскальна</label>\
          </fieldset>\
          <div><label for=\"vat\">ІПН платника ПДВ (12 цифр; порожньо — не платник ПДВ)</label>\
          <input id=\"vat\" name=\"vat_payer_inn\" inputmode=\"numeric\" value=\"{}\"></div>\
@@ -1082,7 +1082,7 @@ pub(super) async fn new_register_post(
                 badge(
                     match mode {
                         FiscalMode::Test => "тестова",
-                        FiscalMode::Prod => "бойова",
+                        FiscalMode::Prod => "фіскальна",
                     },
                     match mode {
                         FiscalMode::Test => Tone::Info,

@@ -15,7 +15,7 @@
 //! **The mode is pre-selected, never imposed.** The operator's reading (2026-12-11, "as far as
 //! I understand"): the production directory's `Testing` flag names the server — test or
 //! production. So a pick PRE-SELECTS the mode from it (`true` → "тестова", `false` →
-//! "бойова"; no flag → nothing selected). The mode stays the operator's: whatever is
+//! "фіскальна"; no flag → nothing selected). The mode stays the operator's: whatever is
 //! submitted is added as chosen, never refused — with plain warnings on the result page
 //! ([`add_warnings`]): the choice contradicts the flag; or "тестова" (the demo server here)
 //! for a register the flag does not call a test one, whose demo instance must exist on the
@@ -131,17 +131,18 @@ pub(super) fn add_warnings(
              як ви обрали; перевірте, чи це правильно.",
             match flagged {
                 FiscalMode::Test => "тестову",
-                FiscalMode::Prod => "бойову",
+                FiscalMode::Prod => "фіскальну",
             },
             match mode {
                 FiscalMode::Test => "тестова",
-                FiscalMode::Prod => "бойова",
+                FiscalMode::Prod => "фіскальна",
             }
         ));
     }
     if mode == FiscalMode::Test && testing != Some(true) {
         out.push(format!(
-            "Касу {fiscal_number} заповнено з бойового довідника ДПС, а обрано режим «тестова». \
+            "Касу {fiscal_number} заповнено з довідника фіскального сервера ДПС, а обрано режим \
+             «тестова». \
              «Тестова» в цьому шлюзі означає демо-сервер ДПС: демо-екземпляр цієї каси має \
              існувати там окремо, інакше документи каси ДПС не прийме."
         ));
@@ -176,7 +177,7 @@ pub(super) fn card(sess: &Session, keys: &[KnownKey]) -> String {
          <div><label for=\"dkey\">Ключ касира</label>\
          <select id=\"dkey\" name=\"key\" required>{options}</select></div>\
          <div><button type=\"submit\">Показати каси цього ключа</button></div></form>\
-         <p class=\"small\">Шлюз запитає в бойовому довіднику ДПС (лише читання), з якими \
+         <p class=\"small\">Шлюз запитає в довіднику фіскального сервера ДПС (лише читання), з якими \
          касами може працювати ключ, і заповнить форму обраною касою; режим підставить за \
          позначкою ДПС, а змінити його можете ви. Додасте касу теж ви. Демо-сервер ДПС такого \
          запиту не підтримує — для \
@@ -395,7 +396,7 @@ fn register_table(
         ));
     }
     out.push_str(
-        "</tbody></table></div><p class=\"small\">Це бойовий довідник ДПС. За позначкою \
+        "</tbody></table></div><p class=\"small\">Це довідник фіскального сервера ДПС. За позначкою \
          «Testing» форма підставить режим каси (немає позначки — не підставить); змінити його \
          можна у формі.</p>",
     );
@@ -489,12 +490,12 @@ pub(super) async fn pick_post(
                     "Режим «тестова» обрано за позначкою ДПС (Testing) — за потреби \
                                змініть."
                 }
-                Some(false) => "Режим «бойова» обрано за позначкою ДПС — за потреби змініть.",
+                Some(false) => "Режим «фіскальна» обрано за позначкою ДПС — за потреби змініть.",
                 None => "ДПС не позначила режим каси — оберіть його самі.",
             };
             let mut top = notice(
                 &format!(
-                    "Поля заповнено з бойового довідника ДПС (каса {}). {mode_line} Перевірте \
+                    "Поля заповнено з довідника фіскального сервера ДПС (каса {}). {mode_line} Перевірте \
                      поля і натисніть «Додати касу».",
                     prefill.fiscal_number,
                 ),
