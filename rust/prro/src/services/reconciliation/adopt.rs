@@ -94,7 +94,7 @@ const ECHO_MAX: usize = 20;
 pub fn bounded_number(raw: &str) -> String {
     raw.chars()
         .filter(char::is_ascii_digit)
-        .take(ECHO_MAX * 10)
+        .take(ECHO_MAX)
         .collect()
 }
 
