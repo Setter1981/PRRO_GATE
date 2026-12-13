@@ -1397,7 +1397,7 @@ struct LineLayout {
 const MODE2: LineLayout = LineLayout {
     name_head: span(0, 24),
     sum: span(24, 9),
-    price: span(33, 9),
+    price: span(34, 9),
     quantity: span(42, 6),
     indivisible: 48,
     reserved: 49,
