@@ -1742,10 +1742,10 @@ async fn refused_without_a_wire_call_when_the_register_is_not_online() {
 
         stand.no_wire_call();
         match &result {
-            Err(AdminError::AdoptRefused {
-                refusal: Refused::NodeMode { mode: seen },
-                ..
-            }) => assert_eq!(seen, mode),
+            Err(AdminError::AdoptRefused { refusal, .. }) => match refusal.as_ref() {
+                Refused::NodeMode { mode: seen } => assert_eq!(seen, mode),
+                other => panic!("{mode}: {other:?}"),
+            },
             other => panic!("{mode}: {other:?}"),
         }
         assert_refused(&stand, result, "ADOPT_NODE_MODE").await;

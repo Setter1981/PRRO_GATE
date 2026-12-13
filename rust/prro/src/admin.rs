@@ -349,7 +349,7 @@ pub enum AdminError {
     )]
     AdoptRefused {
         fiscal_number: String,
-        refusal: crate::services::reconciliation::adopt::Refused,
+        refusal: Box<crate::services::reconciliation::adopt::Refused>,
     },
 
     /// `adopt-register`: a question to the tax service got no usable answer — unreachable (try
@@ -905,7 +905,7 @@ pub async fn adopt_register_by(
         }),
         Adoption::Refused(refusal) => Err(AdminError::AdoptRefused {
             fiscal_number: fn_owned(),
-            refusal,
+            refusal: Box::new(refusal),
         }),
         Adoption::NotAsked(not_asked) => Err(AdminError::AdoptNotAsked {
             fiscal_number: fn_owned(),

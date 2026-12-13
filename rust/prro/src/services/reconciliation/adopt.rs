@@ -846,7 +846,7 @@ enum Plan {
     },
     Adopt {
         tip: TipView,
-        summary: DocSummary,
+        summary: Box<DocSummary>,
         seed: [u8; 32],
         data_sign_sha256: [u8; 32],
     },
@@ -894,7 +894,7 @@ fn plan(
     }
     Plan::Adopt {
         tip: read.tip,
-        summary: read.summary,
+        summary: Box::new(read.summary),
         seed: read.seed,
         data_sign_sha256: Sha256::digest(&ack.data_sign).into(),
     }
@@ -1192,7 +1192,7 @@ pub async fn adopt(
                 &facts,
                 &status,
                 tip,
-                summary,
+                *summary,
                 seed,
                 data_sign_sha256,
                 opts,
@@ -1469,7 +1469,7 @@ enum DryDoc {
     NotAnswered,
     Genesis,
     Unreadable,
-    Read(Read),
+    Read(Box<Read>),
 }
 
 /// `--dry-run` (module docs): EVERY check and the verdict — it does not stop at the first
@@ -1645,7 +1645,7 @@ pub async fn dry_run(
                                 CheckOutcome::Ok("not an offline session's BEGIN".to_string())
                             },
                         ));
-                        DryDoc::Read(read)
+                        DryDoc::Read(Box::new(read))
                     }
                 }
             }
