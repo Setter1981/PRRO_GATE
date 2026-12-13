@@ -3049,6 +3049,155 @@ async fn r13_a_return_and_a_service_in_are_sent_again_byte_for_byte() {
     }
 }
 
+/// The door compares the PERMIT's binding (the reservation's, as recorded at the first send) with the
+/// port's. Production always binds contract version 1, so a permit whose reservation says 2 can only
+/// be made by rebinding the row: the immutability trigger is lifted for that one UPDATE and restored
+/// verbatim. The column itself accepts 2 (`CHECK (protocol_contract_version >= 1)`).
+#[tokio::test]
+async fn the_resend_door_refuses_a_permit_bound_to_another_contract_version() {
+    use prro_domain::delivery::{DpsProtocolBinding, DpsProtocolId, ProtocolContractVersion};
+    let (_dir, app) = boot_app().await;
+    seed_online_register(app.db()).await;
+    let tax = TaxService::new();
+    let (res, _) = accept_first_hold_second(&app, &tax, Send::LostNotTaken).await;
+    let first = tax.envelopes().last().cloned().expect("the first send");
+
+    let trigger: String = sqlx::query_scalar(
+        "SELECT sql FROM sqlite_master \
+         WHERE type = 'trigger' AND name = 'delivery_reservation_immutable'",
+    )
+    .fetch_one(app.db())
+    .await
+    .unwrap();
+    sqlx::query("DROP TRIGGER delivery_reservation_immutable")
+        .execute(app.db())
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE delivery_reservation SET protocol_contract_version = 2 WHERE reservation_id = ?",
+    )
+    .bind(&res[..])
+    .execute(app.db())
+    .await
+    .unwrap();
+    sqlx::query(&trigger).execute(app.db()).await.unwrap();
+
+    let stored = stored_envelope_hash(app.db(), res).await;
+    let permit = authorize(app.db(), res, stored, 100)
+        .await
+        .expect("the hold is unchanged otherwise: permitted");
+    assert_eq!(permit.protocol_contract_version(), 2);
+    let production_port = DpsProtocolBinding {
+        protocol_id: DpsProtocolId::FscoZzd,
+        contract_version: ProtocolContractVersion(1),
+        capability_profile_version: None,
+        endpoint_config_revision: None,
+    };
+    let sends_before = tax.sends();
+    let answer = resubmit_held_for_testing(tax.as_ref(), &production_port, permit, first).await;
+    assert!(
+        matches!(answer, Err(SubmitRefused::BindingMismatch)),
+        "{answer:?}"
+    );
+    assert_eq!(tax.sends(), sends_before, "refused before the wire");
+}
+
+/// Set the newest real send of the `lnd`-th document to have started on the wire `secs` seconds
+/// ago, to the millisecond (`%f`; `datetime(...)` would drop the fraction). The window is judged on
+/// whole seconds (`CAST(... AS INTEGER)` of the age), so `gap + 0.5` reads as exactly `gap` for the
+/// next half second — and floating-point noise in `julianday` cannot pull it below `gap`.
+async fn age_newest_send(pool: &SqlitePool, lnd: i64, secs: &str) {
+    let modifier = format!("-{secs} seconds");
+    sqlx::query(
+        "UPDATE transport_trace \
+            SET started_at = strftime('%Y-%m-%d %H:%M:%f', 'now', ?), \
+                wire_call_started_at = CASE WHEN wire_call_started_at IS NULL THEN NULL \
+                    ELSE strftime('%Y-%m-%d %H:%M:%f', 'now', ?) END \
+          WHERE is_probe = 0 \
+            AND document_id = (SELECT document_id FROM fiscal_documents \
+                                WHERE fiscal_number = ? AND lnd = ?) \
+            AND attempt_no = (SELECT MAX(tt.attempt_no) FROM transport_trace tt \
+                               WHERE tt.document_id = transport_trace.document_id \
+                                 AND tt.is_probe = 0)",
+    )
+    .bind(&modifier)
+    .bind(&modifier)
+    .bind(FN)
+    .bind(lnd)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+/// The resend window ends AT the gap: an attempt exactly `HELD_RESEND_MIN_GAP_SECS` old permits the
+/// next one. The permit follows the UPDATE at once: if more than half a second passed in between,
+/// the age would read `gap + 1` and a `>` mutant would merely survive that run — this test can only
+/// ever fail in the mutant's direction.
+#[tokio::test]
+async fn r9c_a_resend_is_permitted_exactly_at_the_end_of_the_window() {
+    let (_dir, app) = boot_app().await;
+    seed_online_register(app.db()).await;
+    let tax = TaxService::new();
+    let (res, _) = accept_first_hold_second(&app, &tax, Send::LostNotTaken).await;
+    let stored = stored_envelope_hash(app.db(), res).await;
+
+    age_newest_send(app.db(), 2, &format!("{HELD_RESEND_MIN_GAP_SECS}.5")).await;
+    let permitted =
+        authorize_with_gap(app.db(), res, stored, 100, HELD_RESEND_MIN_GAP_SECS).await;
+    assert!(
+        permitted.is_ok(),
+        "an attempt exactly the gap old no longer blocks the next: {permitted:?}"
+    );
+}
+
+/// The operator's "not accepted" after a resend is allowed AT the end of the window: the newest
+/// resend exactly `HELD_RESEND_MIN_GAP_SECS` old. The ruling follows the UPDATE at once: if more
+/// than half a second passed in between, the age would read `gap + 1` and a `<=` mutant would merely
+/// survive that run — this test can only ever fail in the mutant's direction.
+#[tokio::test]
+async fn r12b_not_accepted_is_allowed_exactly_at_the_end_of_a_resends_window() {
+    let (_dir, app) = boot_app().await;
+    seed_online_register(app.db()).await;
+    let tax = TaxService::new();
+    let (res, _) = accept_first_hold_second(&app, &tax, Send::LostNotTaken).await;
+    let (ctx, sign) = view(&tax);
+    let v = RuntimeView {
+        dps: tax.as_ref(),
+        signing_ctx: &ctx,
+        fn_sign: &sign,
+    };
+    let_the_window_pass(app.db()).await;
+    tax.will(Send::LostNotTaken);
+    let r = resolve(&app, &tax).await.expect("a hold rests");
+    assert!(
+        matches!(
+            r.outcome,
+            HeldOutcome::Kept(KeepReason::ResendUnanswered { .. })
+        ),
+        "{:?}",
+        r.outcome
+    );
+    assert_eq!(real_sends(app.db(), 2).await.len(), 2, "a resend was made");
+
+    age_newest_send(app.db(), 2, &format!("{HELD_RESEND_MIN_GAP_SECS}.5")).await;
+    let ruled = prro::admin::resolve_operator_pending_and_converge(
+        app.db(),
+        FN,
+        res,
+        OperatorResolution::NotAccepted,
+        &v,
+    )
+    .await;
+    assert!(
+        ruled.is_ok(),
+        "a resend exactly the gap old no longer blocks the ruling: {ruled:?}"
+    );
+    assert_eq!(
+        doc_state_by_lnd(app.db(), 2).await,
+        "REQUIRES_MANUAL_RECONCILIATION"
+    );
+}
+
 // ─── The pure verdict ───
 
 #[test]
@@ -3172,6 +3321,21 @@ fn code_request_chained_from_table() {
     assert_eq!(
         code_request_chained_from(b"<RQ V = '1'><DAT><C T='112'></C></DAT></RQ>"),
         None
+    );
+}
+
+#[test]
+fn the_resend_window_is_the_longest_wire_deadline_plus_one_minute() {
+    assert_eq!(
+        HELD_RESEND_MIN_GAP_SECS, 180,
+        "three minutes between a document's wire attempts (and before a not-accepted ruling \
+         after a resend) — change it knowingly"
+    );
+    assert_eq!(
+        HELD_RESEND_MIN_GAP_SECS,
+        prro::config::DPS_REQUEST_TIMEOUT_MAX_SECONDS as i64 + 60,
+        "the window is the longest per-call deadline production can run with, plus a minute: \
+         raising that ceiling must be a conscious edit of this test"
     );
 }
 
