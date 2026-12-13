@@ -5971,7 +5971,10 @@ async fn s3_step(
     let held_before = model.held_reservation;
     let session_before = s3.session_hex.clone();
     let held_drawer = slice3::HeldShiftDrawer::before(ctx, model).await;
+    // The online Z's quiescence is the current shift's (`slice3::lend_earlier_shift_receipts`).
+    let lent = slice3::lend_earlier_shift_receipts(model, op);
     let class = harness_step(ctx, model, op, st).await;
+    slice3::give_back_earlier_shift_receipts(model, &lent);
     if class.is_some() {
         let boundaries_after = slice3::boundary_rows(ctx).await;
         slice3::check_new_boundaries(
@@ -8339,8 +8342,16 @@ fn regression_crash_after_sign_behind_operator_release_rests_no_signed_doc_multi
     );
 }
 
-/// Fuzzer find 2026-12-13 (`harness_multi_fn_online_seeded`, seed `e90495b2…` in
-/// `invariant_fuzzer.multi.regressions`), driven without the seed.
+/// Fuzzer find 2026-12-13 (`harness_multi_fn_online_seeded`, seed `cc e90495b2…` in
+/// `invariant_fuzzer.multi.regressions`; adjudicated: production right, a model gap). A sale whose
+/// confirmation is unclear (sent and numbered, the tax service's `lastChk` has nothing yet — it
+/// rests SENT) in a shift the fixture then force-closes; a new shift opens online and its Z is
+/// issued: production's Z gate reads the CURRENT shift's receipts only, and the model refused the
+/// Z for the earlier shift's sale (`slice3::lend_earlier_shift_receipts`).
+///
+/// The content is pinned too: the new shift's Z carries no sale (the per-step Z-aggregation oracle
+/// re-derives it from that shift's receipts), and the sale stays issued in its own shift — neither
+/// dropped nor counted twice.
 #[tokio::test]
 async fn regression_z_of_new_shift_after_unclear_sale_of_force_closed_shift_multi_fn() {
     let a = interp::FuzzCtx::new_online_open_shift().await;
@@ -8356,103 +8367,13 @@ async fn regression_z_of_new_shift_after_unclear_sale_of_force_closed_shift_mult
         (1, Op::OnlineShiftOpen(DpsScript::ack_path())),
         (1, Op::OnlineZReport(DpsScript::ack_path())),
     ];
-    let _ctxs = run_harness_multi(&ops, vec![(a, ma), (b, mb)]).await;
+    let ctxs = run_harness_multi(&ops, vec![(a, ma), (b, mb)]).await;
+    assert_z_of_new_shift_leaves_the_earlier_sale_out(&ctxs[1]).await;
 }
 
-async fn probe_mz_dump(tag: &str, ctx: &interp::FuzzCtx, model: &RefModel) {
-    let fn_id = ctx.fn_id().to_string();
-    let docs: Vec<(Option<i64>, String, String, Option<String>, Option<String>, Option<i64>)> =
-        sqlx::query_as(
-            "SELECT lnd, doc_type, state, hex(shift_id), server_fiscal_no, offline_fiscal_no \
-             FROM fiscal_documents WHERE fiscal_number = ? ORDER BY lnd",
-        )
-        .bind(&fn_id)
-        .fetch_all(&ctx.pool)
-        .await
-        .unwrap();
-    for d in &docs {
-        eprintln!("TRACE [{tag}] {fn_id} doc {d:?}");
-    }
-    let shifts: Vec<(String, String, i64, Option<String>)> = sqlx::query_as(
-        "SELECT hex(shift_id), state, cash_balance_kop, hex(z_report_document_id) \
-         FROM shifts WHERE fiscal_number = ? ORDER BY rowid",
-    )
-    .bind(&fn_id)
-    .fetch_all(&ctx.pool)
-    .await
-    .unwrap();
-    for s in &shifts {
-        eprintln!("TRACE [{tag}] {fn_id} shift {s:?}");
-    }
-    let node: (String, String, Option<String>) = sqlx::query_as(
-        "SELECT mode, shift_state, hex(current_shift_id) FROM node_state WHERE fiscal_number = ?",
-    )
-    .bind(&fn_id)
-    .fetch_one(&ctx.pool)
-    .await
-    .unwrap();
-    eprintln!("TRACE [{tag}] {fn_id} node {node:?}");
-    let res: Vec<(String, String)> = sqlx::query_as(
-        "SELECT state, hex(document_id) FROM delivery_reservation WHERE fiscal_number = ?",
-    )
-    .bind(&fn_id)
-    .fetch_all(&ctx.pool)
-    .await
-    .unwrap();
-    eprintln!("TRACE [{tag}] {fn_id} reservations {res:?}");
-    let z: Vec<(String,)> = sqlx::query_as(
-        "SELECT payload_json FROM fiscal_documents WHERE fiscal_number = ? AND doc_type LIKE 'Z%'",
-    )
-    .bind(&fn_id)
-    .fetch_all(&ctx.pool)
-    .await
-    .unwrap();
-    for (p,) in &z {
-        let cut: String = p.chars().take(900).collect();
-        eprintln!("TRACE [{tag}] {fn_id} z_payload {cut}");
-    }
-    eprintln!(
-        "TRACE [{tag}] model docs={:?} lifecycle={:?} shift={:?} mode={:?} cash={} z_block={}",
-        model.docs,
-        model.shift_lifecycle_lnds,
-        model.shift_state,
-        model.mode,
-        model.cash_on_hand(),
-        model.docs.iter().any(|(l, s)| !model.shift_lifecycle_lnds.contains(l)
-            && matches!(
-                s,
-                DocState::Sent | DocState::Kvt1 | DocState::Kvt2 | DocState::Sending
-            ))
-    );
-}
-
-#[tokio::test]
-async fn probe_mz_trace() {
-    let a = interp::FuzzCtx::new_online_open_shift().await;
-    let mut b = a.sibling_online_open_shift("4000000002").await;
-    let mut mb = RefModel::new_online_open_shift().for_fn("4000000002");
-    probe_mz_dump("init", &b, &mb).await;
-    let ops = [
-        Op::OnlineSell(DpsScript::send_ack_then_last_not_found()),
-        Op::SellWithClosedShift,
-        Op::OnlineShiftOpen(DpsScript::ack_path()),
-        Op::OnlineZReport(DpsScript::ack_path()),
-    ];
-    for (i, op) in ops.iter().enumerate() {
-        let exp = mb.apply(op);
-        let real = interp::run_op(&mut b, op).await;
-        eprintln!("TRACE step{i} op={op:?}");
-        eprintln!("TRACE step{i} model_expect={exp:?}");
-        eprintln!("TRACE step{i} real={real:?}");
-        probe_mz_dump(&format!("after{i}"), &b, &mb).await;
-    }
-    drop(b);
-    drop(a);
-    panic!("TRACE probe end");
-}
-
+/// The single-register lane of the same find: the same four ops through `drive`.
 #[test]
-fn probe_mz_single() {
+fn regression_z_of_new_shift_after_unclear_sale_of_force_closed_shift() {
     drive(
         &[
             Op::OnlineSell(DpsScript::send_ack_then_last_not_found()),
@@ -8464,16 +8385,47 @@ fn probe_mz_single() {
     );
 }
 
-#[test]
-fn probe_mz_reg0() {
-    drive_multi(
-        &[
-            (0, Op::OnlineSell(DpsScript::send_ack_then_last_not_found())),
-            (0, Op::SellWithClosedShift),
-            (0, Op::OnlineShiftOpen(DpsScript::ack_path())),
-            (0, Op::OnlineZReport(DpsScript::ack_path())),
-        ],
-        false,
+/// The settled ledger of the register after `[sale (unclear), force-close, open, Z]`: the sale is
+/// still issued in the earlier shift, and the new shift's Z (accepted) counts no sale.
+async fn assert_z_of_new_shift_leaves_the_earlier_sale_out(ctx: &interp::FuzzCtx) {
+    let rows: Vec<(String, String, Option<Vec<u8>>)> = sqlx::query_as(
+        "SELECT doc_type, state, shift_id FROM fiscal_documents \
+         WHERE fiscal_number = ? ORDER BY lnd",
+    )
+    .bind(ctx.fn_id())
+    .fetch_all(&ctx.pool)
+    .await
+    .unwrap();
+    let kinds: Vec<(&str, &str)> = rows
+        .iter()
+        .map(|(t, s, _)| (t.as_str(), s.as_str()))
+        .collect();
+    assert_eq!(kinds.len(), 3, "sale, SHIFT_OPEN, Z — got {kinds:?}");
+    assert_eq!(kinds[0].0, "SELL", "got {kinds:?}");
+    assert!(
+        matches!(kinds[0].1, "SENT" | "KVT1" | "KVT2" | "ACK"),
+        "the sale must stay issued (not dropped by the Z), got {kinds:?}"
+    );
+    assert_eq!(kinds[1], ("SHIFT_OPEN", "ACK"), "got {kinds:?}");
+    assert_eq!(kinds[2], ("Z_REPORT", "ACK"), "got {kinds:?}");
+    assert_ne!(
+        rows[0].2, rows[2].2,
+        "the sale belongs to the earlier shift, not to the Z's"
+    );
+    assert_eq!(rows[1].2, rows[2].2, "the Z closes the shift the open began");
+    let (sells, payments): (i64, i64) = sqlx::query_as(
+        "SELECT json_extract(payload_json, '$.sell_count'), \
+                json_array_length(payload_json, '$.payments') \
+         FROM fiscal_documents WHERE fiscal_number = ? AND doc_type = 'Z_REPORT'",
+    )
+    .bind(ctx.fn_id())
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        (sells, payments),
+        (0, 0),
+        "the new shift's Z must not count the earlier shift's sale"
     );
 }
 
