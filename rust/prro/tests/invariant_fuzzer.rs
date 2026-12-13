@@ -8339,6 +8339,144 @@ fn regression_crash_after_sign_behind_operator_release_rests_no_signed_doc_multi
     );
 }
 
+/// Fuzzer find 2026-12-13 (`harness_multi_fn_online_seeded`, seed `e90495b2…` in
+/// `invariant_fuzzer.multi.regressions`), driven without the seed.
+#[tokio::test]
+async fn regression_z_of_new_shift_after_unclear_sale_of_force_closed_shift_multi_fn() {
+    let a = interp::FuzzCtx::new_online_open_shift().await;
+    let ma = RefModel::new_online_open_shift();
+    let b = a.sibling_online_open_shift("4000000002").await;
+    let mb = RefModel::new_online_open_shift().for_fn("4000000002");
+    let ops = [
+        (
+            1,
+            Op::OnlineSell(DpsScript::send_ack_then_last_not_found()),
+        ),
+        (1, Op::SellWithClosedShift),
+        (1, Op::OnlineShiftOpen(DpsScript::ack_path())),
+        (1, Op::OnlineZReport(DpsScript::ack_path())),
+    ];
+    let _ctxs = run_harness_multi(&ops, vec![(a, ma), (b, mb)]).await;
+}
+
+async fn probe_mz_dump(tag: &str, ctx: &interp::FuzzCtx, model: &RefModel) {
+    let fn_id = ctx.fn_id().to_string();
+    let docs: Vec<(Option<i64>, String, String, Option<String>, Option<String>, Option<i64>)> =
+        sqlx::query_as(
+            "SELECT lnd, doc_type, state, hex(shift_id), server_fiscal_no, offline_fiscal_no \
+             FROM fiscal_documents WHERE fiscal_number = ? ORDER BY lnd",
+        )
+        .bind(&fn_id)
+        .fetch_all(&ctx.pool)
+        .await
+        .unwrap();
+    for d in &docs {
+        eprintln!("TRACE [{tag}] {fn_id} doc {d:?}");
+    }
+    let shifts: Vec<(String, String, i64, Option<String>)> = sqlx::query_as(
+        "SELECT hex(shift_id), state, cash_balance_kop, hex(z_report_document_id) \
+         FROM shifts WHERE fiscal_number = ? ORDER BY rowid",
+    )
+    .bind(&fn_id)
+    .fetch_all(&ctx.pool)
+    .await
+    .unwrap();
+    for s in &shifts {
+        eprintln!("TRACE [{tag}] {fn_id} shift {s:?}");
+    }
+    let node: (String, String, Option<String>) = sqlx::query_as(
+        "SELECT mode, shift_state, hex(current_shift_id) FROM node_state WHERE fiscal_number = ?",
+    )
+    .bind(&fn_id)
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    eprintln!("TRACE [{tag}] {fn_id} node {node:?}");
+    let res: Vec<(String, String)> = sqlx::query_as(
+        "SELECT state, hex(document_id) FROM delivery_reservation WHERE fiscal_number = ?",
+    )
+    .bind(&fn_id)
+    .fetch_all(&ctx.pool)
+    .await
+    .unwrap();
+    eprintln!("TRACE [{tag}] {fn_id} reservations {res:?}");
+    let z: Vec<(String,)> = sqlx::query_as(
+        "SELECT payload_json FROM fiscal_documents WHERE fiscal_number = ? AND doc_type LIKE 'Z%'",
+    )
+    .bind(&fn_id)
+    .fetch_all(&ctx.pool)
+    .await
+    .unwrap();
+    for (p,) in &z {
+        let cut: String = p.chars().take(900).collect();
+        eprintln!("TRACE [{tag}] {fn_id} z_payload {cut}");
+    }
+    eprintln!(
+        "TRACE [{tag}] model docs={:?} lifecycle={:?} shift={:?} mode={:?} cash={} z_block={}",
+        model.docs,
+        model.shift_lifecycle_lnds,
+        model.shift_state,
+        model.mode,
+        model.cash_on_hand(),
+        model.docs.iter().any(|(l, s)| !model.shift_lifecycle_lnds.contains(l)
+            && matches!(
+                s,
+                DocState::Sent | DocState::Kvt1 | DocState::Kvt2 | DocState::Sending
+            ))
+    );
+}
+
+#[tokio::test]
+async fn probe_mz_trace() {
+    let a = interp::FuzzCtx::new_online_open_shift().await;
+    let mut b = a.sibling_online_open_shift("4000000002").await;
+    let mut mb = RefModel::new_online_open_shift().for_fn("4000000002");
+    probe_mz_dump("init", &b, &mb).await;
+    let ops = [
+        Op::OnlineSell(DpsScript::send_ack_then_last_not_found()),
+        Op::SellWithClosedShift,
+        Op::OnlineShiftOpen(DpsScript::ack_path()),
+        Op::OnlineZReport(DpsScript::ack_path()),
+    ];
+    for (i, op) in ops.iter().enumerate() {
+        let exp = mb.apply(op);
+        let real = interp::run_op(&mut b, op).await;
+        eprintln!("TRACE step{i} op={op:?}");
+        eprintln!("TRACE step{i} model_expect={exp:?}");
+        eprintln!("TRACE step{i} real={real:?}");
+        probe_mz_dump(&format!("after{i}"), &b, &mb).await;
+    }
+    drop(b);
+    drop(a);
+    panic!("TRACE probe end");
+}
+
+#[test]
+fn probe_mz_single() {
+    drive(
+        &[
+            Op::OnlineSell(DpsScript::send_ack_then_last_not_found()),
+            Op::SellWithClosedShift,
+            Op::OnlineShiftOpen(DpsScript::ack_path()),
+            Op::OnlineZReport(DpsScript::ack_path()),
+        ],
+        false,
+    );
+}
+
+#[test]
+fn probe_mz_reg0() {
+    drive_multi(
+        &[
+            (0, Op::OnlineSell(DpsScript::send_ack_then_last_not_found())),
+            (0, Op::SellWithClosedShift),
+            (0, Op::OnlineShiftOpen(DpsScript::ack_path())),
+            (0, Op::OnlineZReport(DpsScript::ack_path())),
+        ],
+        false,
+    );
+}
+
 /// A start whose OWN per-document pass stops the register must not strand a later, never-sent
 /// `SIGNED` document (the #192/P1 ledger pin: no document rests PREPARED/SIGNED/ENCRYPTED at a
 /// quiescent boundary).  Real flow, step by step:
