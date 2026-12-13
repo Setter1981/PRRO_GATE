@@ -14,8 +14,10 @@
 //! It runs the existing `last_chk` probe and writes the verdict to the audit log. That is all.
 //!
 //! * **No document transition.** Not one CAS. The hold survives this tick exactly as it was.
-//! * **No `send_chk`, ever.** The whole point of S7-1 R6 was that a document past `CALL_STARTED`
-//!   must not be blindly re-sent; a probe is a READ, and this module must never grow a write.
+//! * **No `send_chk` here, ever.** A document past `CALL_STARTED` must not be blindly re-sent; a
+//!   probe is a READ, and this module must never grow a write. (Slice E1a: the resolver,
+//!   [`super::held_resolution`], may send the SAME stored bytes again — only when this probe shows
+//!   the held document's predecessor, at most three wire attempts per document in total. Not here.)
 //! * **No node-mode change.** `STOP_MODE` stays. The FN is still stopped; what changes is that the
 //!   operator now has a fact instead of a guess.
 //!
@@ -134,8 +136,10 @@ pub async fn run_tick_for_fn_observed(
     // The fence-authoritative held reservation, narrowed to the TRANSIENT class. The narrowing is
     // the scope of bd 6bj: a `-12` (`MacReseedPending`) or a `SubmittedUnknown` hold has its own
     // resolution story and is not what this probe can speak to.
-    let row: Option<(Vec<u8>, i64)> = sqlx::query_as(
-        "SELECT dr.reservation_id, fd.lnd \
+    let row: Option<(Vec<u8>, i64, i64)> = sqlx::query_as(
+        "SELECT dr.reservation_id, fd.lnd, \
+                (SELECT COUNT(*) FROM transport_trace tt \
+                  WHERE tt.document_id = fd.document_id AND tt.is_probe = 0) \
          FROM delivery_reservation dr \
          JOIN fiscal_documents fd \
            ON fd.document_id = dr.document_id AND fd.fiscal_number = dr.fiscal_number \
@@ -151,7 +155,7 @@ pub async fn run_tick_for_fn_observed(
     .bind(fiscal_number)
     .fetch_optional(pool)
     .await?;
-    let Some((reservation_id, lnd)) = row else {
+    let Some((reservation_id, lnd, wire_attempts)) = row else {
         return Ok(None);
     };
 
@@ -183,8 +187,10 @@ pub async fn run_tick_for_fn_observed(
     // operator, and this tick runs every five minutes; without this guard the audit log would grow
     // a row per tick saying the same thing, burying the rows that matter. The comparison is
     // against the LAST row only — verdict transitions (NoChecks → Indeterminate → NoChecks) are
-    // all recorded — and on (reservation, verdict), not on `detail`: two Indeterminate probes with
-    // different transport texts are the same knowledge.
+    // all recorded — and on (reservation, verdict, wire attempts), not on `detail`: two
+    // Indeterminate probes with different transport texts are the same knowledge, but the first
+    // probe after a resend (E1a) is new knowledge even with the same verdict — an operator's ruling
+    // must be able to rest on evidence newer than the last send.
     // ordering-justified: `audit_id` is `audit_log`'s INTEGER PRIMARY KEY (the rowid alias,
     // allocated by SQLite's monotonic rowid allocator) — unique across the whole table, so no two
     // rows inside this WHERE scope can tie and "the last row" has exactly one winner.
@@ -202,6 +208,7 @@ pub async fn run_tick_for_fn_observed(
         .is_some_and(|v| {
             v.get("reservation_id").and_then(|x| x.as_str()) == Some(reservation_id_hex.as_str())
                 && v.get("verdict").and_then(|x| x.as_str()) == Some(verdict.as_str())
+                && v.get("wire_attempts").and_then(|x| x.as_i64()) == Some(wire_attempts)
         });
     if already_recorded {
         return Ok(Some((
@@ -218,6 +225,7 @@ pub async fn run_tick_for_fn_observed(
         "reservation_id": reservation_id_hex,
         "lnd": lnd,
         "verdict": verdict.as_str(),
+        "wire_attempts": wire_attempts,
         "detail": match &verdict {
             HeldVerdict::PeerHoldsOther { actual_id } => actual_id.clone(),
             HeldVerdict::Indeterminate { reason } => reason.clone(),

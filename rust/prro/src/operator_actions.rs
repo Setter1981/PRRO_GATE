@@ -455,8 +455,13 @@ pub fn report(command: &str, result: &Result<ActionOutcome, AdminError>) -> Acti
                 exit_code: 65,
                 stdout: vec![format!(
                     "ADMIN_CHECK_HELD KEPT fiscal_number={fiscal_number} lnd={} \
-                     probe={:?} outcome={other:?} — the hold stays for the operator",
-                    resolution.evidence.lnd, resolution.evidence.verdict
+                     probe={:?} outcome={other:?} wire_attempts={}/{} last_resend={} — the \
+                     hold stays for the operator",
+                    resolution.evidence.lnd,
+                    resolution.evidence.verdict,
+                    resolution.wire_attempts,
+                    crate::services::reconciliation::held_resolution::HELD_RESEND_MAX_WIRE_ATTEMPTS,
+                    resolution.last_resend_verdict.as_deref().unwrap_or("none")
                 )],
                 stderr: Vec::new(),
             },
