@@ -781,7 +781,7 @@ pub async fn authorize_resend(
         return Err(ResendRefused::NotHeld);
     };
 
-    if stored_hash.as_slice() != envelope_hash.as_slice() && false {
+    if stored_hash.as_slice() != envelope_hash.as_slice() {
         return Err(ResendRefused::BytesDiffer);
     }
     // The permit carries the hash the FIRST send recorded (not the caller's), so the wire door
