@@ -35,6 +35,8 @@ Subcommands (run from the repo root; the gate and the mint call them):
 A revision that predates the sharding is read from its legacy flat files, so a PR is gated
 against a base on either side of the migration.
 """
+from __future__ import annotations
+
 import difflib
 import json
 import os
