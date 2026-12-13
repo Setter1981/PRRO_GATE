@@ -33,6 +33,44 @@ pub fn shown_address(url: &str) -> String {
     format!("{scheme}{host}{tail}")
 }
 
+/// Only the scheme and the host of an address — `https://cabinet.tax.gov.ua:9443`: no
+/// `user:password@` part, no path, no query.
+pub fn host_only(url: &str) -> String {
+    let shown = shown_address(url);
+    let (scheme, rest) = match shown.split_once("://") {
+        Some((s, r)) => (format!("{s}://"), r),
+        None => (String::new(), shown.as_str()),
+    };
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    format!("{scheme}{}", &rest[..end])
+}
+
+/// Where a register of `mode` sends its documents by the service's config (the "Шлюз" page's
+/// rule): the address, or — in words — why there is none.
+pub(super) fn register_address(
+    endpoint: Option<&str>,
+    test_endpoint: Option<&str>,
+    fiscal_number: &str,
+    mode: FiscalMode,
+) -> Result<String, &'static str> {
+    let endpoint = endpoint.unwrap_or("").trim().to_string();
+    if endpoint.is_empty() {
+        return Err("адресу ДПС не вказано");
+    }
+    environment_guard::route(
+        [(fiscal_number.to_string(), mode)],
+        &endpoint,
+        test_endpoint,
+    )
+    .map(|routing| {
+        routing
+            .test_route
+            .map(|(addr, _)| addr)
+            .unwrap_or_else(|| endpoint.clone())
+    })
+    .map_err(|e| route_refusal(&e))
+}
+
 fn route_refusal(e: &environment_guard::EnvironmentError) -> &'static str {
     use environment_guard::EnvironmentError as E;
     match e {
@@ -41,7 +79,7 @@ fn route_refusal(e: &environment_guard::EnvironmentError) -> &'static str {
             "тестова каса, а адреса не тестова — служба з такими налаштуваннями не запуститься"
         }
         E::ProductionRegisterOnTestEndpoint { .. } => {
-            "бойова каса, а адреса тестова — служба з такими налаштуваннями не запуститься"
+            "фіскальна каса, а адреса тестова — служба з такими налаштуваннями не запуститься"
         }
         E::TestEndpointNotTest { .. } => {
             "адреса для тестових кас не тестова — служба з такими налаштуваннями не запуститься"
@@ -161,7 +199,7 @@ pub(super) async fn page(State(st): State<AdminUiState>, headers: HeaderMap) -> 
         for r in &registers {
             let mode = match r.fiscal_mode {
                 FiscalMode::Test => badge("тестова", Tone::Info),
-                FiscalMode::Prod => badge("бойова", Tone::Neutral),
+                FiscalMode::Prod => badge("фіскальна", Tone::Neutral),
             };
             let address = if endpoint.is_empty() {
                 badge("адресу ДПС не вказано", Tone::Warn)
@@ -318,5 +356,72 @@ mod tests {
             "https://cabinet.tax.gov.ua:9443"
         );
         assert_eq!(shown_address("host:1/a@b"), "host:1/a@b");
+    }
+
+    /// The address a register talks to, by the "Шлюз" page's rule — and, in words, why there
+    /// is none.
+    #[test]
+    fn register_address_decides_the_address_or_says_why_not() {
+        use super::register_address;
+        use crate::db::models::enums::FiscalMode;
+        const MAIN: &str = "https://fiscal.example.ua:443";
+        const DEMO: &str = "https://cabinet.tax.gov.ua:9443";
+        const LOCAL: &str = "http://127.0.0.1:18999";
+        let fnum = "4000000001";
+        // A fiscal register: the main address.
+        assert_eq!(
+            register_address(Some(MAIN), None, fnum, FiscalMode::Prod),
+            Ok(MAIN.to_string())
+        );
+        // A test register beside it: the demo server, or the configured test address.
+        assert_eq!(
+            register_address(Some(MAIN), None, fnum, FiscalMode::Test),
+            Ok(DEMO.to_string())
+        );
+        assert_eq!(
+            register_address(Some(MAIN), Some(LOCAL), fnum, FiscalMode::Test),
+            Ok(LOCAL.to_string())
+        );
+        // A test-only gateway: the main (test) address itself.
+        assert_eq!(
+            register_address(Some(DEMO), None, fnum, FiscalMode::Test),
+            Ok(DEMO.to_string())
+        );
+        // Refusals.
+        for missing in [None, Some(""), Some("   ")] {
+            assert_eq!(
+                register_address(missing, None, fnum, FiscalMode::Prod),
+                Err("адресу ДПС не вказано")
+            );
+        }
+        assert_eq!(
+            register_address(Some(DEMO), None, fnum, FiscalMode::Prod),
+            Err("фіскальна каса, а адреса тестова — служба з такими налаштуваннями не запуститься")
+        );
+        assert_eq!(
+            register_address(Some(MAIN), Some(MAIN), fnum, FiscalMode::Test),
+            Err(
+                "адреса для тестових кас не тестова — служба з такими налаштуваннями не \
+                 запуститься"
+            )
+        );
+        assert_eq!(
+            register_address(Some("not an address"), None, fnum, FiscalMode::Prod),
+            Err("адресу ДПС не вдається прочитати")
+        );
+    }
+
+    #[test]
+    fn host_only_drops_credentials_path_and_query() {
+        use super::host_only;
+        assert_eq!(
+            host_only("https://user:secret@dps.example:9443/x?token=1"),
+            "https://dps.example:9443"
+        );
+        assert_eq!(
+            host_only("https://cabinet.tax.gov.ua:9443"),
+            "https://cabinet.tax.gov.ua:9443"
+        );
+        assert_eq!(host_only("host:1/a@b"), "host:1");
     }
 }

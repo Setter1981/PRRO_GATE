@@ -92,7 +92,7 @@ async fn mode(pool: &SqlitePool, fiscal_number: &str) -> sqlx::Result<Option<Str
 }
 
 /// The newest critical journal entry of the register: (event, time).
-async fn last_critical(
+pub(super) async fn last_critical(
     pool: &SqlitePool,
     fiscal_number: &str,
 ) -> sqlx::Result<Option<(String, String)>> {

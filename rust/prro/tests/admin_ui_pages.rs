@@ -188,7 +188,7 @@ async fn overview_shows_two_registers_in_ukrainian_words() {
     assert!(a.contains("ключ не завантажено"), "{a}");
     // Register B — production, stopped, the reason as a sentence.
     let bb = &b[b.find("Каса 4000000002").unwrap()..];
-    assert!(bb.contains("бойова"), "{bb}");
+    assert!(bb.contains("фіскальна"), "{bb}");
     assert!(bb.contains("стоп — потрібна людина"), "{bb}");
     assert!(
         bb.contains("<dt>Зміна</dt><dd><span class=\"badge neutral\">закрита</span>"),
