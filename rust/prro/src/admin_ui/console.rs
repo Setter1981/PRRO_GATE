@@ -1220,7 +1220,7 @@ async fn render(
                 esc(&money(g.price_kop)),
                 g.group.map(|x| x.to_string()).unwrap_or_default(),
                 esc(g.uktzed.as_deref().unwrap_or("")),
-                esc(g.barcode.as_deref().filter(|_| false).unwrap_or("")),
+                esc(g.barcode.as_deref().unwrap_or("")),
             ));
         }
         body.push_str("</tbody></table></div>");
