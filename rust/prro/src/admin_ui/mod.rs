@@ -346,6 +346,22 @@ pub fn router(state: AdminUiState) -> Router {
                 .post(cashier::post)
                 .layer(DefaultBodyLimit::max(MAX_UPLOAD_BODY_BYTES)),
         )
+        .route(
+            "/kasa/:fn/kasyr/:inn/klyuch",
+            post(cashier::renew_post).layer(DefaultBodyLimit::max(MAX_UPLOAD_BODY_BYTES)),
+        )
+        .route(
+            "/kasa/:fn/kasyr/:inn/vyluchennia",
+            get(cashier::remove_confirm).post(cashier::remove_post),
+        )
+        .route(
+            "/kasa/:fn/kasyr/:inn/osnovnyi",
+            get(cashier::primary_confirm).post(cashier::primary_post),
+        )
+        .route(
+            "/kasa/:fn/kasyr-osnovnyi/skasuvannia",
+            post(cashier::primary_cancel),
+        )
         .route("/kasa/:fn/nalashtuvannia", get(settings::page))
         .route(
             "/kasa/:fn/nalashtuvannia/oflain",
