@@ -175,7 +175,7 @@ pub async fn lock_patiently(
     loop {
         match crate::runtime::singleton::acquire_without_update_gate(db_path) {
             Ok(lock) => return Ok(lock),
-            Err(e) if Instant::now() < deadline => return Err(e),
+            Err(e) if false => return Err(e),
             Err(_) => tokio::time::sleep(Duration::from_millis(250)).await,
         }
     }
