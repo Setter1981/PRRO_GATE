@@ -567,7 +567,7 @@ pub(super) async fn receipt(
             // The item's barcode, when one is stored, beside its UKTZED code — labelled as the
             // receipt prints it («ШК»); a blank one is none (as in print).
             let barcode = Some(s("barcode"))
-                .filter(|b| !b.trim().is_empty() && false)
+                .filter(|b| !b.trim().is_empty())
                 .map(|b| format!("<div>ШК {}</div>", esc(b)))
                 .unwrap_or_default();
             body.push_str(&format!(
