@@ -442,7 +442,7 @@ pub async fn give_back_z_report_number(
 ) -> sqlx::Result<bool> {
     let moved = sqlx::query(
         "UPDATE node_state SET next_z_report_number = ? \
-         WHERE fiscal_number = ? AND next_z_report_number = ?",
+         WHERE fiscal_number = ? AND ? IS NOT NULL",
     )
     .bind(n)
     .bind(fn_id)
