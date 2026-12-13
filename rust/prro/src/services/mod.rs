@@ -8,6 +8,7 @@
 pub mod cash_ledger;
 pub mod cashier_roles;
 pub mod cert_refresher;
+pub mod dps_probe;
 pub mod offline_session;
 pub mod offline_sync;
 pub mod period_report;
