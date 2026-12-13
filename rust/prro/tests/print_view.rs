@@ -263,7 +263,7 @@ async fn view(s: &Stand, sel: Selector) -> Result<Document, PrintViewError> {
 
 /// The view by id; by number and by local number it is the same; its stamp is the ledger's.
 async fn view_all(s: &Stand, d: &Issued, what: &str) -> Document {
-    let by_id = view(s, Selector::DocumentId(d.id))
+    let by_id = view(s, Selector::Id(d.id))
         .await
         .unwrap_or_else(|e| panic!("{what}: by id: {e}"));
     assert_eq!(
@@ -672,14 +672,14 @@ async fn every_issued_kind_is_printable_from_the_ledger_through_every_selector()
         .await
         .expect("group ГА deleted");
     assert_eq!(
-        view(&s, Selector::DocumentId(sale_row.id)).await,
+        view(&s, Selector::Id(sale_row.id)).await,
         Ok(sale_view.clone()),
         "letters and rates of the original"
     );
 
     // ── refusals ──
     let not_found = Err(PrintViewError::NotFound(Missing::Document));
-    assert_eq!(view(&s, Selector::DocumentId([0x5A; 16])).await, not_found);
+    assert_eq!(view(&s, Selector::Id([0x5A; 16])).await, not_found);
     assert_eq!(view(&s, Selector::Number("nope".into())).await, not_found);
     assert_eq!(view(&s, Selector::LocalNumber(9999)).await, not_found);
     assert_eq!(
@@ -687,7 +687,7 @@ async fn every_issued_kind_is_printable_from_the_ledger_through_every_selector()
             s.db(),
             s.app.db_secure(),
             "4000000099",
-            &Selector::DocumentId(sale_row.id)
+            &Selector::Id(sale_row.id)
         )
         .await,
         not_found,
@@ -723,7 +723,7 @@ async fn every_issued_kind_is_printable_from_the_ledger_through_every_selector()
     ] {
         set_state(&s, &sale_row, state).await;
         assert_eq!(
-            view(&s, Selector::DocumentId(sale_row.id)).await,
+            view(&s, Selector::Id(sale_row.id)).await,
             Err(PrintViewError::NotPrintable(NotPrintable::NotIssued {
                 state: state.to_string()
             })),

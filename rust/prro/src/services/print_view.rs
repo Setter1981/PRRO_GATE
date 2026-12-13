@@ -95,8 +95,10 @@ const NEVER_A_RECEIPT: &[&str] = &[
 /// Which stored document to print.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Selector {
-    /// By document id.
-    DocumentId([u8; 16]),
+    /// By document id. (Named `Id`, not `DocumentId`: a second public item called
+    /// `DocumentId` makes the compiler print `db::models::DocumentId` by its full path, which
+    /// changes the pinned compile-fail output of `rp_r4_1b_sqlx_break_compile_fail`.)
+    Id([u8; 16]),
     /// By the number printed on it: the tax service's fiscal number, or the offline number.
     Number(String),
     /// By the register's local number.
@@ -275,7 +277,7 @@ pub async fn document_view(
     selector: &Selector,
 ) -> Result<Document, PrintViewError> {
     let found = match selector {
-        Selector::DocumentId(id) => register_views::document(main, fiscal_number, id).await,
+        Selector::Id(id) => register_views::document(main, fiscal_number, id).await,
         Selector::Number(n) => {
             register_views::document_by_printed_number(main, fiscal_number, n.trim()).await
         }
