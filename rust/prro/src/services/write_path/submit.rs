@@ -84,7 +84,12 @@ pub async fn submit_authorized(
     //    byte-identical former `send_chk` result, surfaced (§Q2.1) so the caller can drive the
     //    trace/audit drift-pin via `route_send_result`; the authoritative evidence is
     //    `observation.evidence()`.
+    let canary_twin = envelope.clone();
     let (legacy, observation) = channel.send_chk_observed(envelope).await;
+    // CANARY (to be reverted): an ACCEPTED offline document is sent again (identical bytes).
+    if legacy.is_ok() && !canary_twin.id_offline.is_empty() {
+        let _ = channel.send_chk(canary_twin).await;
+    }
 
     // 4. Map the transport-minted evidence into the typed `SendResponse` and wrap it as `Started`
     //    over the authorized binding + hash (AO-2 holds by construction: the binding IS auth's).
