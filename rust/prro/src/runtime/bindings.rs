@@ -70,6 +70,11 @@ pub struct OperatorBindings {
     /// from the loaded keys alone would let a request naming a cashier with a broken key
     /// fall through to somebody else's.
     registered_additional: std::collections::HashSet<String>,
+    /// The `operators` row each LOADED key was built from, by `operator_id`: what the
+    /// shift-open check compares with the row in force in the database
+    /// (`crate::cashier_keys::opener_key_at_shift_open`) — a key renewed or a cashier removed
+    /// since this binding was built must not open a shift.
+    row_ids: HashMap<String, i64>,
 }
 
 /// Why a named cashier cannot sign on a register.
@@ -146,6 +151,12 @@ impl OperatorBindings {
     pub fn loaded_operator_count(&self) -> usize {
         1 + self.additional.len()
     }
+
+    /// The `operators` row the loaded key of `operator_id` was built from; `None` — no key
+    /// of this cashier is loaded here.
+    pub fn operator_row_id(&self, operator_id: &str) -> Option<i64> {
+        self.row_ids.get(operator_id).copied()
+    }
 }
 
 /// The keys loaded for one register while the registry is being built.
@@ -153,6 +164,7 @@ impl OperatorBindings {
 struct LoadedFn {
     primary: Option<(String, SigningContext)>,
     additional: HashMap<String, SigningContext>,
+    row_ids: HashMap<String, i64>,
 }
 
 /// Boot-built read-only registry.  Keyed by `fiscal_number`.
@@ -498,6 +510,7 @@ impl BindingsRegistry {
             {
                 Ok(sign_ctx) => {
                     let slot = loaded.entry(row.fiscal_number.clone()).or_default();
+                    slot.row_ids.insert(row.operator_id.clone(), row.id);
                     if row.is_primary {
                         slot.primary = Some((row.operator_id.clone(), sign_ctx));
                     } else {
@@ -549,6 +562,7 @@ impl BindingsRegistry {
             let LoadedFn {
                 primary,
                 additional,
+                row_ids,
             } = slot;
             match primary {
                 Some((primary_operator_id, sign_ctx)) => {
@@ -562,6 +576,7 @@ impl BindingsRegistry {
                             registered_additional: registered_additional
                                 .remove(&fiscal_number)
                                 .unwrap_or_default(),
+                            row_ids,
                         }),
                     );
                 }
