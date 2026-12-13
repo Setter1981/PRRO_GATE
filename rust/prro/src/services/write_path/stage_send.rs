@@ -2136,7 +2136,9 @@ fn resend_attempt_completion(
     }
 }
 
-/// What the resend's first transaction came to.
+/// What the resend's first transaction came to. Built once per resend and moved once out of the
+/// transaction, so the size of `Marked` costs nothing worth a box.
+#[allow(clippy::large_enum_variant)]
 enum ResendPre {
     Marked {
         permit: ResendPermit,
