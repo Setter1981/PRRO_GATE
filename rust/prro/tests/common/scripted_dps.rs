@@ -666,7 +666,9 @@ impl PeerLedger {
         let s = &g.server;
         // Rules 5 and 3 — the chain (E28; E2b, E2, E0, E10, E26 round 7).
         match (previous_hash.as_deref(), g.tip.as_deref()) {
-            (None, Some(tip)) if rules.genesis => return Some(bad_hash_prev(tip, None)),
+            (None, Some(tip)) if rules.genesis && tip.is_empty() => {
+                return Some(bad_hash_prev(tip, None))
+            }
             (Some(prev), Some(tip)) if rules.chain_check && prev != tip => {
                 return Some(bad_hash_prev(tip, Some(prev)))
             }
