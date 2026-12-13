@@ -1143,7 +1143,7 @@ fn emit_check(p: &CheckPayload, c_type: &str, out: &mut String) -> Result<(), Xm
         let n = p_item_n.to_string();
         let prc = it.price.to_string();
         let q = it.quantity.to_string();
-        let sm = it.sum.to_string();
+        let sm = (it.sum - it.adjustments.iter().map(|a| a.sum).sum::<i64>()).to_string();
 
         // Build `<P>` attribute list — alphabetical (C, CD, CZD, N,
         // NM, PRC, Q, SM, TX, TX1).  `tag_attrs` sorts; we build in
