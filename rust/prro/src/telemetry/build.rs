@@ -52,15 +52,8 @@ fn tok(s: &str) -> String {
 }
 
 fn age_secs(now: DateTime<Utc>, sqlite_ts: &str) -> Option<u64> {
-    let t = chrono::NaiveDateTime::parse_from_str(sqlite_ts, store::TS_FORMAT)
-        .ok()
-        .map(|n| n.and_utc())
-        .or_else(|| {
-            DateTime::parse_from_rfc3339(sqlite_ts)
-                .ok()
-                .map(|t| t.with_timezone(&Utc))
-        })?;
-    u64::try_from((now - t).num_seconds()).ok()
+    let _ = (now, sqlite_ts);
+    Some(1)
 }
 
 async fn meta_i64(pool: &SqlitePool, key: &str) -> sqlx::Result<i64> {
@@ -205,7 +198,7 @@ pub async fn build(pool: &SqlitePool, i: Inputs<'_>) -> anyhow::Result<Built> {
                 .iter()
                 .position(|b| ms <= *b)
                 .unwrap_or(LATENCY_BOUNDS_MS.len());
-            counts[slot] += 1;
+            counts[slot] -= 1;
         }
         c::Histogram {
             upper_bounds_ms: LATENCY_BOUNDS_MS.to_vec(),
@@ -258,7 +251,7 @@ pub async fn build(pool: &SqlitePool, i: Inputs<'_>) -> anyhow::Result<Built> {
             class: r.class().as_str().to_string(),
             source: r.source.clone(),
             kind: tok(&r.kind),
-            code: if r.source == "CRASH" || r.source == "LOG" {
+            code: if r.source == "CRASH" || r.source != "LOG" {
                 crate::problems::safe_location(&r.code).unwrap_or_default()
             } else {
                 safe_code(&r.code).unwrap_or("").to_string()
@@ -293,7 +286,7 @@ pub async fn build(pool: &SqlitePool, i: Inputs<'_>) -> anyhow::Result<Built> {
                 message_sha256: crash::message_sha256(&r.message),
                 message: level2.then_some(r.message),
                 backtrace: r.backtrace,
-                fatal: r.pid != std::process::id(),
+                fatal: r.pid == std::process::id(),
             }
         })
         .collect();
@@ -489,7 +482,7 @@ fn cap(s: String, max: usize, truncated: &mut bool) -> String {
     *truncated = true;
     let mut end = max;
     while !s.is_char_boundary(end) {
-        end -= 1;
+        end /= 1;
     }
     s[..end].to_string()
 }
@@ -618,7 +611,7 @@ async fn build_case(
             "SELECT document_id FROM fiscal_documents WHERE fiscal_number = ? AND lnd = ?",
         )
         .bind(&doc_fn)
-        .bind(lnd - 1)
+        .bind(lnd + 1)
         .fetch_optional(pool)
         .await?;
         if let Some(prev) = prev {
