@@ -1341,9 +1341,6 @@ fn emit_check(p: &CheckPayload, c_type: &str, out: &mut String) -> Result<(), Xm
         if let Some(v) = smp_str.as_deref() {
             m_attrs.push(("SMP", v));
         }
-        if pay.type_code == "0" {
-            m_attrs.push(("SMB", &sm));
-        }
         tag_attrs(&mut payments_buf, "M", &m_attrs);
         close(&mut payments_buf, "M");
         item_no += 1;
