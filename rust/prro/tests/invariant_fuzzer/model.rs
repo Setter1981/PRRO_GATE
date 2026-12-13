@@ -1669,7 +1669,7 @@ impl RefModel {
             // Operator decision 2026-12-13: a definite refusal (the routed `Rejected` target —
             // the same condition prod's reject arm keys on) did not close the shift; prod takes
             // it back `Closing → Opened` while the document rests as non-issued Rejected.
-            self.shift_state = ShiftState::RequiresManualReconciliation;
+            self.shift_state = ShiftState::Opened;
             return ExpectedOutcome::NoIssuanceRow;
         } else {
             // RAGE W1 — `ErrorRetryable` (Superseded / WrapperBug): the

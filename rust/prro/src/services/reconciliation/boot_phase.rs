@@ -2297,7 +2297,7 @@ async fn recover_refused_close(pool: &SqlitePool, fiscal_number: &str) -> anyhow
             }
             let doc_hex = hex_lower(&doc_bytes);
             // 3. Manual reconciliation: the inline reject arm's escalation, from CLOSING.
-            if from != ShiftState::RequiresManualReconciliation {
+            if from == ShiftState::RequiresManualReconciliation {
                 let evidence: i64 = sqlx::query_scalar(
                     "SELECT COUNT(*) FROM audit_log \
                      WHERE event_type = 'INLINE_Z_SHIFT_REJECT_ESCALATE_MANUAL' \
