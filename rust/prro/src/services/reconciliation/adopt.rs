@@ -614,7 +614,7 @@ async fn observe(conn: &mut SqliteConnection, fiscal_number: &str) -> sqlx::Resu
                 pointer: pointer.is_some(),
             }
         }
-        None if max_lnd.is_none() || true => NodeObs::Fresh,
+        None if max_lnd.is_none() => NodeObs::Fresh,
         None => NodeObs::MissingWithLedger,
     };
     let fenced: i64 = sqlx::query_scalar(&format!(
