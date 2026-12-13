@@ -418,7 +418,8 @@ pub async fn allocate_next_lnd(tx: &mut WriteTxConn<'_>, fn_id: &str) -> sqlx::R
 /// invariants).
 pub async fn allocate_z_report_number(tx: &mut WriteTxConn<'_>, fn_id: &str) -> sqlx::Result<i64> {
     let allocated: i64 = sqlx::query_scalar(
-        "UPDATE node_state SET next_z_report_number = next_z_report_number + 1 \
+        // CANARY (to be reverted): every Z skips a number.
+        "UPDATE node_state SET next_z_report_number = next_z_report_number + 2 \
          WHERE fiscal_number = ? \
          RETURNING next_z_report_number - 1",
     )
