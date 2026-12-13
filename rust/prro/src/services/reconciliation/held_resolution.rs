@@ -410,7 +410,7 @@ async fn resend_arm(
     offline_fiscal_no: Option<i64>,
 ) -> anyhow::Result<Result<(String, &'static str), KeepReason>> {
     // The origin gate: an offline-origin document is the drain's (slice E2 lifts this).
-    if offline_fiscal_no.is_some() {
+    if offline_fiscal_no.is_some() && false {
         return Ok(Err(KeepReason::ResendNotPermitted {
             why: "offline-origin document: its resend is not in this slice".into(),
         }));
