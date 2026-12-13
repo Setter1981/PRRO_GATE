@@ -27,19 +27,24 @@ use prro::crypto::provider::{
 use prro::crypto::session::SigningSession;
 use prro::db::models::enums::{FiscalMode, NodeMode, Protocol, ShiftState};
 use prro::db::models::ids::{RequestId, ShiftId};
-use prro::db::repositories::delivery_reservation::OperatorResolution;
+use prro::db::repositories::delivery_reservation::{
+    authorize_resend_for_testing, OperatorResolution, ResendPermit, ResendRefused,
+};
 use prro::db::repositories::ingress_inbox::{self as inbox, InboxRow, NewInboxEntry};
 use prro::db::repositories::{fiscal_number_config as fn_repo, fiscal_number_config::NewFnConfig};
 use prro::db::types::DbShiftId;
 use prro::runtime::ingress::seam::FiscalOutcome;
 use prro::services::reconciliation::held_resolution::{
     self, Decision, HeldOutcome, HeldResolution, KeepReason, HELD_AUTO_RESOLVED_EVENT,
-    HELD_RESOLVER_ACTOR,
+    HELD_RESEND_BYTES_DIFFER_EVENT, HELD_RESEND_INTENT_EVENT, HELD_RESEND_MAX_WIRE_ATTEMPTS,
+    HELD_RESEND_MIN_GAP_SECS, HELD_RESEND_RESULT_EVENT, HELD_RESOLVER_ACTOR,
 };
 use prro::services::reconciliation::last_chk_probe::ProbeOutcome;
 use prro::services::reconciliation::{ReconciliationRuntime, RuntimeView};
 use prro::services::write_path::inline;
+use prro::services::write_path::stage_send::{resend_verdict, ResendVerdict};
 use prro::services::write_path::stage_sign::SigningContext;
+use prro::services::write_path::submit::{resubmit_held_for_testing, SubmitRefused};
 use prro::transports::dps::channel::DpsChannel;
 use prro::transports::dps::dto::{
     CheckAck, CheckEnvelope, CheckSignBlob, OfflineCodesResponse, RroInfo, StatusSnapshot,
@@ -154,6 +159,25 @@ enum Send {
     SaveError,
     /// Takes it under `id` and never answers: the gateway goes down inside the call.
     TakenThenCrash(&'static str),
+    /// E1a: the answer is lost and the tax service did NOT take it.
+    LostNotTaken,
+    /// E1a: refuses it as a copy of a check it holds — `-12` in the live shape, `store` = the given
+    /// 64-hex hash (`tests/common/scripted_dps.rs` derived reject, byte for byte).
+    RefuseDuplicate(String),
+    /// E1a: refuses it with the given code and text, without taking it.
+    Refuse(i32, &'static str),
+    /// E1a: answers OK without an id, without taking it.
+    AcceptWithoutId,
+    /// E1a: never answers and does NOT take it: the gateway goes down inside the call.
+    HangNotTaken,
+}
+
+/// The `-12` text as the tax service sends it: two spaces after the code, `store`, `chk`.
+fn bad_hash_prev(store_hex: &str) -> String {
+    format!(
+        "ERROR_BAD_HASH_PREV  store {store_hex} chk {}",
+        "00".repeat(32)
+    )
 }
 
 /// A tax service that remembers its latest check and answers `lastChk` with it — unless a test
@@ -164,6 +188,8 @@ struct TaxService {
     latest: Mutex<Option<(String, Vec<u8>)>>,
     send_calls: AtomicUsize,
     last_calls: AtomicUsize,
+    /// Every envelope `send_chk` received, in order.
+    envelopes: Mutex<Vec<CheckEnvelope>>,
 }
 
 impl TaxService {
@@ -174,7 +200,14 @@ impl TaxService {
             latest: Mutex::new(None),
             send_calls: AtomicUsize::new(0),
             last_calls: AtomicUsize::new(0),
+            envelopes: Mutex::new(Vec::new()),
         })
+    }
+    fn envelopes(&self) -> Vec<CheckEnvelope> {
+        self.envelopes.lock().unwrap().clone()
+    }
+    fn last_calls(&self) -> usize {
+        self.last_calls.load(Ordering::SeqCst)
     }
     fn will(&self, s: Send) {
         self.sends.lock().unwrap().push_back(s);
@@ -194,6 +227,7 @@ impl TaxService {
 impl DpsChannel for TaxService {
     async fn send_chk(&self, envelope: CheckEnvelope) -> Result<CheckAck, DpsError> {
         self.send_calls.fetch_add(1, Ordering::SeqCst);
+        self.envelopes.lock().unwrap().push(envelope.clone());
         let what = self
             .sends
             .lock()
@@ -217,6 +251,22 @@ impl DpsChannel for TaxService {
             }),
             Send::TakenThenCrash(id) => {
                 *self.latest.lock().unwrap() = Some((id.to_string(), envelope.check_sign));
+                std::future::pending::<()>().await;
+                unreachable!("the call never returns")
+            }
+            Send::LostNotTaken => Err(DpsError::Transport(
+                "connection reset before the request arrived".into(),
+            )),
+            Send::RefuseDuplicate(store_hex) => Err(DpsError::Server {
+                code: -12,
+                message: bad_hash_prev(&store_hex),
+            }),
+            Send::Refuse(code, text) => Err(DpsError::Server {
+                code,
+                message: text.into(),
+            }),
+            Send::AcceptWithoutId => Ok(ack("", vec![])),
+            Send::HangNotTaken => {
                 std::future::pending::<()>().await;
                 unreachable!("the call never returns")
             }
@@ -463,11 +513,58 @@ async fn audits(pool: &SqlitePool, event_type: &str) -> Vec<(Option<String>, Str
     .unwrap()
 }
 
+/// A reservation's state and frozen evidence, `updated_at` included (a resend must not touch it).
+type Evidence = (
+    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<i64>,
+    Vec<u8>,
+    String,
+);
+
+async fn reservation_evidence(pool: &SqlitePool, res: [u8; 16]) -> Evidence {
+    sqlx::query_as(
+        "SELECT state, apply_state, submission_certainty, response_provenance, routing_class, \
+                node_effect, evidence_kind, evidence_text, authorized_generation, envelope_hash, \
+                updated_at FROM delivery_reservation WHERE reservation_id = ?",
+    )
+    .bind(&res[..])
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+/// The evidence of each hold as it was created (the hold helpers record it).
+fn evidence_at_hold() -> &'static Mutex<std::collections::HashMap<[u8; 16], Evidence>> {
+    static AT_HOLD: std::sync::OnceLock<Mutex<std::collections::HashMap<[u8; 16], Evidence>>> =
+        std::sync::OnceLock::new();
+    AT_HOLD.get_or_init(Default::default)
+}
+
+async fn record_evidence_at_hold(pool: &SqlitePool, res: [u8; 16]) {
+    let ev = reservation_evidence(pool, res).await;
+    evidence_at_hold().lock().unwrap().insert(res, ev);
+}
+
 /// Everything a kept hold must leave exactly as it was.
 async fn assert_hold_untouched(app: &App, lnd: i64, res: [u8; 16]) {
     assert_eq!(doc_state_by_lnd(app.db(), lnd).await, "SENDING");
     assert_eq!(node_mode(app.db()).await, "STOP_MODE");
     assert_eq!(pending_reservation(app.db()).await, Some(res));
+    let at_hold = evidence_at_hold().lock().unwrap().get(&res).cloned();
+    if let Some(at_hold) = at_hold {
+        assert_eq!(
+            reservation_evidence(app.db(), res).await,
+            at_hold,
+            "the reservation's state and evidence are exactly as the first send left them"
+        );
+    }
     assert!(
         audits(app.db(), HELD_AUTO_RESOLVED_EVENT).await.is_empty(),
         "no automatic resolution recorded"
@@ -500,6 +597,7 @@ async fn accept_first_hold_second(
     let res = pending_reservation(app.db())
         .await
         .expect("a PENDING_APPLY reservation holds the register");
+    record_evidence_at_hold(app.db(), res).await;
     (res, first_signed)
 }
 
@@ -546,9 +644,11 @@ async fn hold_first_sale(app: &App, tax: &TaxService) -> [u8; 16] {
         "STOP_MODE",
         "the register is stopped"
     );
-    pending_reservation(app.db())
+    let res = pending_reservation(app.db())
         .await
-        .expect("a PENDING_APPLY reservation holds the register")
+        .expect("a PENDING_APPLY reservation holds the register");
+    record_evidence_at_hold(app.db(), res).await;
+    res
 }
 
 // ─── T0: the operator's Accepted, then a sale, then convergence ───
@@ -680,25 +780,38 @@ async fn t1_lost_answer_with_our_document_as_latest_check_resolves_accepted_and_
     assert_eq!(doc_state_by_lnd(app.db(), 2).await, "ACK");
 }
 
-// ─── T2: `-3`, the latest check is the predecessor → the hold stays ───
+// ─── T2: `-3`, the latest check is the predecessor → sent again (E1a) and accepted ───
+//
+// Supersedes `t2_save_error_with_the_predecessor_as_latest_check_keeps_the_hold`, which pinned the
+// pre-E1a rule "never send again". A `-3 ERROR_SAVE` hold has the same routing class as a lost
+// answer (Q3: in scope, no extra code): the latest check is the predecessor, so the same bytes go
+// again, and the answer's id resolves it.
 
 #[tokio::test]
-async fn t2_save_error_with_the_predecessor_as_latest_check_keeps_the_hold() {
+async fn t2_save_error_with_the_predecessor_as_latest_check_is_sent_again_and_accepted() {
     let (_dir, app) = boot_app().await;
     seed_online_register(app.db()).await;
     let tax = TaxService::new();
-    let (res, _) = accept_first_hold_second(&app, &tax, Send::SaveError).await;
+    let (_res, _) = accept_first_hold_second(&app, &tax, Send::SaveError).await;
     let sends_before = tax.sends();
 
+    let_the_window_pass(app.db()).await;
+    tax.will(Send::Accept("SFN-2"));
     let r = resolve(&app, &tax).await.expect("a hold rests");
     assert_eq!(
         r.outcome,
-        HeldOutcome::Kept(KeepReason::Predecessor {
-            actual_id: "SFN-1".into()
-        })
+        HeldOutcome::Accepted {
+            server_fiscal_no: "SFN-2".into(),
+            document_state: "ACK".into(),
+        }
     );
-    assert_hold_untouched(&app, 2, res).await;
-    assert_eq!(tax.sends(), sends_before);
+    assert_eq!(tax.sends(), sends_before + 1, "exactly one resend");
+    assert_eq!(node_mode(app.db()).await, "ONLINE");
+    let auto = audits(app.db(), HELD_AUTO_RESOLVED_EVENT).await;
+    assert_eq!(auto.len(), 1);
+    let p: serde_json::Value = serde_json::from_str(&auto[0].1).unwrap();
+    assert_eq!(p["proof"], "resend_answer");
+    assert_eq!(p["tax_service_id"], "SFN-2");
     let probe = audits(app.db(), "HELD_TRANSIENT_PROBE").await;
     assert_eq!(
         probe.len(),
@@ -775,15 +888,24 @@ async fn t4_a_lagging_tax_service_ends_accepted_once_it_shows_our_document() {
     let tax = TaxService::new();
     let (res, first_signed) =
         accept_first_hold_second(&app, &tax, Send::LostButTaken("SFN-2")).await;
+    let own = hex(&held_hash(app.db(), 2).await);
     let sends_before = tax.sends();
 
+    // E1a: each lagging pass sends the same bytes again; the tax service refuses the copy of the
+    // document it holds (`-12`, `store` = its own hash), and the `lastChk` asked right after still
+    // lags — no id, so no acceptance.
     for _ in 0..2 {
+        let_the_window_pass(app.db()).await;
+        tax.script_last(Ok(ack("SFN-1", first_signed.clone())));
+        tax.will(Send::RefuseDuplicate(own.clone()));
         tax.script_last(Ok(ack("SFN-1", first_signed.clone())));
         let r = resolve(&app, &tax).await.expect("a hold rests");
         assert_eq!(
             r.outcome,
-            HeldOutcome::Kept(KeepReason::Predecessor {
-                actual_id: "SFN-1".into()
+            HeldOutcome::Kept(KeepReason::DuplicateNotShown {
+                after: Box::new(KeepReason::Predecessor {
+                    actual_id: "SFN-1".into()
+                })
             })
         );
         assert_hold_untouched(&app, 2, res).await;
@@ -797,7 +919,12 @@ async fn t4_a_lagging_tax_service_ends_accepted_once_it_shows_our_document() {
         }
     );
     assert_eq!(node_mode(app.db()).await, "ONLINE");
-    assert_eq!(tax.sends(), sends_before);
+    assert_eq!(tax.sends(), sends_before + 2, "two refused copies");
+    assert_eq!(
+        tax.latest().expect("taken").0,
+        "SFN-2",
+        "the copies issued no second number"
+    );
 }
 
 // ─── T5: the operator resolves first → the automatic attempt changes nothing ───
@@ -996,6 +1123,143 @@ async fn t7_a_crash_during_the_send_is_resolved_by_the_first_tick_after_the_rest
     );
     assert_eq!(node_mode(app.db()).await, "ONLINE");
     assert_eq!(tax.sends(), sends_before);
+}
+
+// ─── T7b: the service itself runs the resolver ───
+//
+// Every other test here calls the resolver directly. This one runs the service as `prro serve`
+// does over a registry, and nothing else: its held-probe loop must find the hold and resolve it.
+
+mod the_services_own_loop {
+    use super::*;
+    use std::path::Path;
+
+    use prro::db::repositories::operators as ops_repo;
+    use prro::runtime::bindings::{BindingsRegistry, KeyLoadFailure, OperatorKeyLoader};
+    use prro::runtime::coding::Coding;
+
+    /// The loop signs `fn_sign` afresh per tick from the session: a real certificate and scalar.
+    struct FixtureKeys;
+    #[async_trait]
+    impl OperatorKeyLoader for FixtureKeys {
+        async fn load(
+            &self,
+            operator_id: &str,
+            _key_path: &Path,
+            _password: &[u8],
+        ) -> Result<SigningContext, KeyLoadFailure> {
+            let mut ctx = signing_ctx();
+            ctx.session = SigningSession::new_for_test(
+                operator_id.to_string(),
+                [7u8; 32],
+                TEST_CERT_DER.to_vec(),
+            );
+            Ok(ctx)
+        }
+    }
+
+    /// The same tax service, as the running service talks to it: at start the service also asks
+    /// `infoRro` (the cashiers' roles), which is not this test's subject — it is not answered.
+    struct AsTheServiceSeesIt(Arc<TaxService>);
+
+    #[async_trait]
+    impl DpsChannel for AsTheServiceSeesIt {
+        async fn send_chk(&self, envelope: CheckEnvelope) -> Result<CheckAck, DpsError> {
+            self.0.send_chk(envelope).await
+        }
+        async fn send_chk_observed(
+            &self,
+            envelope: CheckEnvelope,
+        ) -> (
+            Result<CheckAck, DpsError>,
+            prro::transports::dps::raw_reply::RawSendObservation,
+        ) {
+            self.0.send_chk_observed(envelope).await
+        }
+        async fn last_chk(&self, sign: &CheckSignBlob) -> Result<CheckAck, DpsError> {
+            self.0.last_chk(sign).await
+        }
+        async fn ping(&self, envelope: CheckEnvelope) -> Result<CheckAck, DpsError> {
+            self.0.ping(envelope).await
+        }
+        async fn status_rro(&self, sign: &CheckSignBlob) -> Result<StatusSnapshot, DpsError> {
+            self.0.status_rro(sign).await
+        }
+        async fn info_rro(&self, _: &CheckSignBlob) -> Result<RroInfo, DpsError> {
+            Err(DpsError::Transport(
+                "infoRro is not answered in this test".into(),
+            ))
+        }
+        async fn ask_offline_codes(
+            &self,
+            envelope: CheckEnvelope,
+        ) -> Result<OfflineCodesResponse, DpsError> {
+            self.0.ask_offline_codes(envelope).await
+        }
+    }
+
+    #[tokio::test]
+    async fn t7b_the_services_held_probe_loop_resolves_a_resting_hold() {
+        let (_dir, app) = boot_app().await;
+        seed_online_register(app.db()).await;
+        let tax = TaxService::new();
+        let _ = hold_first_sale(&app, &tax).await;
+        let sends_before = tax.sends();
+
+        ops_repo::insert(
+            app.db_secure(),
+            &ops_repo::NewOperator {
+                operator_id: "3000000001".into(),
+                fiscal_number: FN.into(),
+                name: "cashier".into(),
+                key_path: "/nowhere/key.dat".into(),
+                key_pass_enc: Coding::encode(b"secret1").expect("encode"),
+            },
+        )
+        .await
+        .expect("operator");
+        let registry = BindingsRegistry::build_from_db(
+            app.db_secure(),
+            app.db(),
+            Arc::new(AsTheServiceSeesIt(tax.clone())) as Arc<dyn DpsChannel>,
+            &FixtureKeys,
+        )
+        .await
+        .expect("registry");
+
+        // Run until the hold is resolved — or for twenty seconds at most.
+        let pool = app.db().clone();
+        let resolved = async move {
+            for _ in 0..400 {
+                if !audits(&pool, HELD_AUTO_RESOLVED_EVENT).await.is_empty() {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        };
+        prro::runtime::supervisor::run_with_registry(app.clone(), Arc::new(registry), resolved)
+            .await
+            .expect("the service runs and stops");
+
+        let auto = audits(app.db(), HELD_AUTO_RESOLVED_EVENT).await;
+        assert_eq!(
+            auto.len(),
+            1,
+            "the service's held-probe loop resolved the hold: {auto:?}"
+        );
+        assert_eq!(auto[0].0.as_deref(), Some(HELD_RESOLVER_ACTOR));
+        assert_eq!(payload(&auto[0])["tax_service_id"], "SFN-1");
+        let (state, sfn, _) = doc_by_lnd(app.db(), 1).await;
+        assert_eq!(state, "ACK");
+        assert_eq!(sfn.as_deref(), Some("SFN-1"));
+        assert_eq!(node_mode(app.db()).await, "ONLINE");
+        assert_eq!(pending_reservation(app.db()).await, None);
+        assert_eq!(
+            tax.sends(),
+            sends_before,
+            "resolved from lastChk: nothing sent"
+        );
+    }
 }
 
 // ─── T8: shift documents and NC-03 registers are operator-only ───
@@ -1503,6 +1767,1934 @@ async fn t11c_a_code_request_chained_from_elsewhere_proves_nothing() {
         .is_empty());
 }
 
+// ─── E1a: the resend arm ───
+//
+// When the tax service's latest check is the held document's PREDECESSOR, the resolver sends the
+// SAME stored bytes again (at most three wire attempts per document in total) and reads the
+// verdict. Live facts (test server, 2026-12-12): an exact copy of an accepted document is refused
+// `-12` with `store` = its own hash and no second number is issued; `lastChk` does not lag.
+
+/// Time passes beyond the resend window of every attempt so far: every trace row's wire start and
+/// creation move back by `HELD_RESEND_MIN_GAP_SECS + 1` (the window is judged by SQLite's clock).
+async fn let_the_window_pass(pool: &SqlitePool) {
+    let back = format!("-{} seconds", HELD_RESEND_MIN_GAP_SECS + 1);
+    sqlx::query(
+        "UPDATE transport_trace SET started_at = datetime(started_at, ?), \
+                wire_call_started_at = datetime(wire_call_started_at, ?)",
+    )
+    .bind(&back)
+    .bind(&back)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+/// The content hash (`unsigned_xml_sha256`) of the `lnd`-th document.
+async fn held_hash(pool: &SqlitePool, lnd: i64) -> [u8; 32] {
+    let (_, _, h) = doc_by_lnd(pool, lnd).await;
+    h.as_slice().try_into().unwrap()
+}
+
+/// `(request_envelope_sha256, outcome_kind)` of every real send (`is_probe = 0`) of the `lnd`-th
+/// document, oldest first.
+async fn real_sends(pool: &SqlitePool, lnd: i64) -> Vec<(Vec<u8>, Option<String>)> {
+    sqlx::query_as(
+        "SELECT tt.request_envelope_sha256, tt.outcome_kind FROM transport_trace tt \
+         JOIN fiscal_documents fd ON fd.document_id = tt.document_id \
+         WHERE fd.fiscal_number = ? AND fd.lnd = ? AND tt.is_probe = 0 ORDER BY tt.attempt_no",
+    )
+    .bind(FN)
+    .bind(lnd)
+    .fetch_all(pool)
+    .await
+    .unwrap()
+}
+
+/// The envelope hash the first send recorded on the reservation.
+async fn stored_envelope_hash(pool: &SqlitePool, res: [u8; 16]) -> [u8; 32] {
+    let h: Vec<u8> = sqlx::query_scalar(
+        "SELECT envelope_hash FROM delivery_reservation WHERE reservation_id = ?",
+    )
+    .bind(&res[..])
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    h.as_slice().try_into().unwrap()
+}
+
+/// `authorize_resend` in its own `BEGIN IMMEDIATE`, as `resend_held` calls it — with no minimum
+/// gap (the tests that are not about the gap).
+async fn authorize(
+    pool: &SqlitePool,
+    res: [u8; 16],
+    hash: [u8; 32],
+    max: i64,
+) -> Result<ResendPermit, ResendRefused> {
+    authorize_with_gap(pool, res, hash, max, 0).await
+}
+
+async fn authorize_with_gap(
+    pool: &SqlitePool,
+    res: [u8; 16],
+    hash: [u8; 32],
+    max: i64,
+    gap: i64,
+) -> Result<ResendPermit, ResendRefused> {
+    prro::db::tx::with_immediate(pool, move |tx| {
+        Box::pin(async move {
+            Ok::<_, anyhow::Error>(authorize_resend_for_testing(tx, res, &hash, max, gap).await)
+        })
+    })
+    .await
+    .expect("the transaction runs")
+}
+
+fn payload(row: &(Option<String>, String)) -> serde_json::Value {
+    serde_json::from_str(&row.1).unwrap()
+}
+
+/// R1 — the second sale's answer was lost and the tax service did not take it: one resend of the
+/// same bytes, answered with an id, accepted through the existing completion.
+#[tokio::test]
+async fn r1_lost_and_not_taken_is_sent_again_with_the_same_bytes_and_accepted() {
+    let (_dir, app) = boot_app().await;
+    seed_online_register(app.db()).await;
+    let tax = TaxService::new();
+    let _ = accept_first_hold_second(&app, &tax, Send::LostNotTaken).await;
+    let sends_before = tax.sends();
+
+    let_the_window_pass(app.db()).await;
+    tax.will(Send::Accept("SFN-2"));
+    let r = resolve(&app, &tax).await.expect("a hold rests");
+    assert_eq!(
+        r.outcome,
+        HeldOutcome::Accepted {
+            server_fiscal_no: "SFN-2".into(),
+            document_state: "ACK".into(),
+        }
+    );
+    assert_eq!(tax.sends(), sends_before + 1, "exactly one resend");
+    let env = tax.envelopes();
+    let (first, again) = (&env[env.len() - 2], &env[env.len() - 1]);
+    assert_eq!(first.check_sign, again.check_sign, "the same signed bytes");
+    assert_eq!(
+        first.wire_hash(),
+        again.wire_hash(),
+        "the same envelope, every wire field"
+    );
+
+    let (state, sfn, h) = doc_by_lnd(app.db(), 2).await;
+    assert_eq!(state, "ACK");
+    assert_eq!(sfn.as_deref(), Some("SFN-2"));
+    assert_eq!(
+        seed(app.db()).await,
+        Some(h),
+        "the chain seed is the document's hash"
+    );
+    assert_eq!(node_mode(app.db()).await, "ONLINE");
+    assert_eq!(pending_reservation(app.db()).await, None);
+
+    let sends = real_sends(app.db(), 2).await;
+    assert_eq!(sends.len(), 2, "two real sends of the document: {sends:?}");
+    assert_eq!(sends[0].0, sends[1].0, "both carry the same envelope hash");
+    assert_eq!(sends[1].0, again.wire_hash().to_vec());
+    assert_eq!(sends[1].1.as_deref(), Some("OK"));
+
+    let intent = audits(app.db(), HELD_RESEND_INTENT_EVENT).await;
+    assert_eq!(intent.len(), 1, "{intent:?}");
+    assert_eq!(intent[0].0.as_deref(), Some(HELD_RESOLVER_ACTOR));
+    assert_eq!(payload(&intent[0])["wire_attempt"], 2);
+    assert_eq!(
+        payload(&intent[0])["envelope_hash"],
+        hex(&again.wire_hash())
+    );
+    let result = audits(app.db(), HELD_RESEND_RESULT_EVENT).await;
+    assert_eq!(result.len(), 1, "{result:?}");
+    assert_eq!(payload(&result[0])["verdict"], "Accepted");
+    assert_eq!(payload(&result[0])["server_fiscal_no"], "SFN-2");
+    let auto = audits(app.db(), HELD_AUTO_RESOLVED_EVENT).await;
+    assert_eq!(auto.len(), 1);
+    assert_eq!(payload(&auto[0])["proof"], "resend_answer");
+    assert_eq!(audits(app.db(), "OPERATOR_COMPLETION").await.len(), 1);
+}
+
+/// R2 — taken, but `lastChk` shows the predecessor once (a lag): the copy is refused `-12` with
+/// the document's own hash, `lastChk` asked again shows it, and it is accepted with its FIRST id.
+#[tokio::test]
+async fn r2_taken_and_lagging_the_copy_is_refused_and_lastchk_gives_the_first_id() {
+    let (_dir, app) = boot_app().await;
+    seed_online_register(app.db()).await;
+    let tax = TaxService::new();
+    let (_, first_signed) = accept_first_hold_second(&app, &tax, Send::LostButTaken("SFN-2")).await;
+    let own = hex(&held_hash(app.db(), 2).await);
+    let sends_before = tax.sends();
+
+    let_the_window_pass(app.db()).await;
+    tax.script_last(Ok(ack("SFN-1", first_signed)));
+    tax.will(Send::RefuseDuplicate(own.clone()));
+    let r = resolve(&app, &tax).await.expect("a hold rests");
+    assert_eq!(
+        r.outcome,
+        HeldOutcome::Accepted {
+            server_fiscal_no: "SFN-2".into(),
+            document_state: "ACK".into(),
+        }
+    );
+    assert_eq!(tax.sends(), sends_before + 1);
+    assert_eq!(tax.latest().unwrap().0, "SFN-2", "no second number");
+    let result = audits(app.db(), HELD_RESEND_RESULT_EVENT).await;
+    assert_eq!(payload(&result[0])["verdict"], "AlreadyHeld");
+    assert_eq!(payload(&result[0])["store"], own);
+    assert_eq!(payload(&result[0])["code"], -12);
+    let auto = audits(app.db(), HELD_AUTO_RESOLVED_EVENT).await;
+    assert_eq!(payload(&auto[0])["proof"], "resend_duplicate_refusal");
+    assert_eq!(payload(&auto[0])["tax_service_id"], "SFN-2");
+}
+
+/// R1b — the result record of a resend the tax service answered with an id, or refused as a copy of
+/// our own document, is INFO: nothing is wrong. (A refusal or no answer is a WARNING — r6b, r7b; a
+/// refusal naming a tip we do not know is CRITICAL — r3.)
+#[tokio::test]
+async fn r1b_a_resend_answered_with_an_id_or_refused_as_ours_is_recorded_as_info() {
+    // Answered with an id.
+    {
+        let (_dir, app) = boot_app().await;
+        seed_online_register(app.db()).await;
+        let tax = TaxService::new();
+        let _ = accept_first_hold_second(&app, &tax, Send::LostNotTaken).await;
+        let_the_window_pass(app.db()).await;
+        tax.will(Send::Accept("SFN-2"));
+        let r = resolve(&app, &tax).await.expect("a hold rests");
+        assert!(
+            matches!(r.outcome, HeldOutcome::Accepted { .. }),
+            "{:?}",
+            r.outcome
+        );
+        let result = audits(app.db(), HELD_RESEND_RESULT_EVENT).await;
+        assert_eq!(result.len(), 1, "{result:?}");
+        assert_eq!(payload(&result[0])["verdict"], "Accepted");
+        assert_eq!(
+            severities(app.db(), HELD_RESEND_RESULT_EVENT).await,
+            vec!["INFO".to_string()],
+            "an id came back: nothing is wrong"
+        );
+    }
+    // Refused as a copy of our own document.
+    {
+        let (_dir, app) = boot_app().await;
+        seed_online_register(app.db()).await;
+        let tax = TaxService::new();
+        let (_, first_signed) =
+            accept_first_hold_second(&app, &tax, Send::LostButTaken("SFN-2")).await;
+        let own = hex(&held_hash(app.db(), 2).await);
+        let_the_window_pass(app.db()).await;
+        tax.script_last(Ok(ack("SFN-1", first_signed)));
+        tax.will(Send::RefuseDuplicate(own));
+        let r = resolve(&app, &tax).await.expect("a hold rests");
+        assert!(
+            matches!(r.outcome, HeldOutcome::Accepted { .. }),
+            "{:?}",
+            r.outcome
+        );
+        let result = audits(app.db(), HELD_RESEND_RESULT_EVENT).await;
+        assert_eq!(result.len(), 1, "{result:?}");
+        assert_eq!(payload(&result[0])["verdict"], "AlreadyHeld");
+        assert_eq!(
+            severities(app.db(), HELD_RESEND_RESULT_EVENT).await,
+            vec!["INFO".to_string()],
+            "the tax service names our own document as its tip: nothing is wrong"
+        );
+    }
+}
+
+/// R3 — a `-12` naming ANOTHER hash proves nothing: the hold stays, nothing else asked.
+#[tokio::test]
+async fn r3_a_minus_12_naming_another_hash_keeps_the_hold() {
+    let (_dir, app) = boot_app().await;
+    seed_online_register(app.db()).await;
+    let tax = TaxService::new();
+    let (res, _) = accept_first_hold_second(&app, &tax, Send::LostNotTaken).await;
+    let lasts_before = tax.last_calls();
+
+    let_the_window_pass(app.db()).await;
+    tax.will(Send::RefuseDuplicate("ab".repeat(32)));
+    let r = resolve(&app, &tax).await.expect("a hold rests");
+    assert!(
+        matches!(
+            r.outcome,
+            HeldOutcome::Kept(KeepReason::ResendRefused {
+                code: Some(-12),
+                ..
+            })
+        ),
+        "{:?}",
+        r.outcome
+    );
+    assert_hold_untouched(&app, 2, res).await;
+    assert_eq!(
+        tax.last_calls() - lasts_before,
+        1,
+        "one lastChk (the probe); a refusal naming another hash asks nothing more"
+    );
+    assert_eq!(
+        severities(app.db(), HELD_RESEND_RESULT_EVENT).await,
+        vec!["CRITICAL".to_string()],
+        "the tax service's tip is a hash we do not know"
+    );
+}
+
+async fn severities(pool: &SqlitePool, event_type: &str) -> Vec<String> {
+    sqlx::query_scalar("SELECT severity FROM audit_log WHERE event_type = ? ORDER BY audit_id")
+        .bind(event_type)
+        .fetch_all(pool)
+        .await
+        .unwrap()
+}
+
+/// R4 — the duplicate rule is exact: `-12` AND a readable `store` equal to the document's own 32
+/// bytes. Nothing else is `AlreadyHeld`, and nothing at all is accepted without an id.
+#[test]
+fn r4_the_duplicate_rule_is_exact() {
+    let own: [u8; 32] = Sha256::digest(b"<CHECK>held</CHECK>").into();
+    let own_hex = hex(&own);
+    let server = |code: i32, message: String| Err(DpsError::Server { code, message });
+    let rows: Vec<(Result<CheckAck, DpsError>, ResendVerdict)> = vec![
+        (
+            server(-12, bad_hash_prev(&own_hex)),
+            ResendVerdict::AlreadyHeld,
+        ),
+        (
+            server(-12, bad_hash_prev(&own_hex.to_uppercase())),
+            ResendVerdict::AlreadyHeld,
+        ),
+        (
+            server(-12, "ERROR_BAD_HASH_PREV".into()),
+            ResendVerdict::Refused {
+                code: Some(-12),
+                detail: "ERROR_BAD_HASH_PREV".into(),
+            },
+        ),
+        (
+            server(
+                -12,
+                format!("ERROR_BAD_HASH_PREV  store {}", &own_hex[..63]),
+            ),
+            ResendVerdict::Refused {
+                code: Some(-12),
+                detail: format!("ERROR_BAD_HASH_PREV  store {}", &own_hex[..63]),
+            },
+        ),
+        (
+            server(-12, bad_hash_prev(&"zz".repeat(32))),
+            ResendVerdict::Refused {
+                code: Some(-12),
+                detail: bad_hash_prev(&"zz".repeat(32)),
+            },
+        ),
+        (
+            server(-12, format!("ERROR_BAD_HASH_PREV  STORE {own_hex}")),
+            ResendVerdict::Refused {
+                code: Some(-12),
+                detail: format!("ERROR_BAD_HASH_PREV  STORE {own_hex}"),
+            },
+        ),
+        (
+            server(-12, String::new()),
+            ResendVerdict::Refused {
+                code: Some(-12),
+                detail: String::new(),
+            },
+        ),
+        (
+            server(-12, bad_hash_prev(&"ab".repeat(32))),
+            ResendVerdict::Refused {
+                code: Some(-12),
+                detail: bad_hash_prev(&"ab".repeat(32)),
+            },
+        ),
+        // Our own hash as the presented link (`chk`), another as the tip (`store`): not ours.
+        (
+            server(
+                -12,
+                format!(
+                    "ERROR_BAD_HASH_PREV  store {} chk {own_hex}",
+                    "ab".repeat(32)
+                ),
+            ),
+            ResendVerdict::Refused {
+                code: Some(-12),
+                detail: format!(
+                    "ERROR_BAD_HASH_PREV  store {} chk {own_hex}",
+                    "ab".repeat(32)
+                ),
+            },
+        ),
+        // Our own hash under ANOTHER code is not the duplicate refusal.
+        (
+            server(-3, bad_hash_prev(&own_hex)),
+            ResendVerdict::Refused {
+                code: Some(-3),
+                detail: bad_hash_prev(&own_hex),
+            },
+        ),
+        (
+            Ok(ack("SFN-9", vec![])),
+            ResendVerdict::Accepted {
+                server_fiscal_no: "SFN-9".into(),
+            },
+        ),
+        (
+            Ok(ack("", vec![])),
+            ResendVerdict::Refused {
+                code: None,
+                detail: "answered OK without a fiscal number".into(),
+            },
+        ),
+        (
+            Ok(ack("  ", vec![])),
+            ResendVerdict::Refused {
+                code: None,
+                detail: "answered OK without a fiscal number".into(),
+            },
+        ),
+        (
+            Err(DpsError::Transport("reset".into())),
+            ResendVerdict::Unanswered {
+                detail: "reset".into(),
+            },
+        ),
+    ];
+    for (answer, expected) in rows {
+        assert_eq!(resend_verdict(&answer, &own), expected, "answer {answer:?}");
+    }
+}
+
+/// R4 in the resolver: a `-12` without a `store` keeps the hold.
+#[tokio::test]
+async fn r4b_a_minus_12_without_a_store_keeps_the_hold() {
+    let (_dir, app) = boot_app().await;
+    seed_online_register(app.db()).await;
+    let tax = TaxService::new();
+    let (res, _) = accept_first_hold_second(&app, &tax, Send::LostNotTaken).await;
+    let_the_window_pass(app.db()).await;
+    tax.will(Send::Refuse(-12, "ERROR_BAD_HASH_PREV"));
+    let r = resolve(&app, &tax).await.expect("a hold rests");
+    assert_eq!(
+        r.outcome,
+        HeldOutcome::Kept(KeepReason::ResendRefused {
+            code: Some(-12),
+            detail: "ERROR_BAD_HASH_PREV".into(),
+        })
+    );
+    assert_hold_untouched(&app, 2, res).await;
+    assert_eq!(
+        severities(app.db(), HELD_RESEND_RESULT_EVENT).await,
+        vec!["WARNING".to_string()],
+        "no tip named: not the foreign-tip case"
+    );
+}
+
+/// R5 — the copy is refused as ours, but `lastChk` asked right after shows something else: no id,
+/// no acceptance. A later pass whose `lastChk` shows our document accepts it.
+#[tokio::test]
+async fn r5_a_duplicate_refusal_without_our_document_in_lastchk_keeps_the_hold() {
+    let (_dir, app) = boot_app().await;
+    seed_online_register(app.db()).await;
+    let tax = TaxService::new();
+    let (res, first_signed) =
+        accept_first_hold_second(&app, &tax, Send::LostButTaken("SFN-2")).await;
+    let own = hex(&held_hash(app.db(), 2).await);
+
+    let_the_window_pass(app.db()).await;
+    tax.script_last(Ok(ack("SFN-1", first_signed)));
+    tax.will(Send::RefuseDuplicate(own));
+    tax.script_last(Ok(ack(
+        "FOREIGN-1",
+        attached_cms(b"<RQ>someone else's check</RQ>"),
+    )));
+    let r = resolve(&app, &tax).await.expect("a hold rests");
+    assert_eq!(
+        r.outcome,
+        HeldOutcome::Kept(KeepReason::DuplicateNotShown {
+            after: Box::new(KeepReason::Foreign {
+                actual_id: "FOREIGN-1".into()
+            })
+        })
+    );
+    assert_hold_untouched(&app, 2, res).await;
+
+    let r = resolve(&app, &tax).await.expect("a hold rests");
+    assert_eq!(
+        r.outcome,
+        HeldOutcome::Accepted {
+            server_fiscal_no: "SFN-2".into(),
+            document_state: "ACK".into(),
+        }
+    );
+}
+
+/// R6 — the resend is never answered: the sends stop at three in total (the first included); the
+/// passes after that ask `lastChk` only.
+#[tokio::test]
+async fn r6_unanswered_resends_stop_at_three_wire_attempts_in_total() {
+    assert_eq!(HELD_RESEND_MAX_WIRE_ATTEMPTS, 3, "change it knowingly");
+    let (_dir, app) = boot_app().await;
+    seed_online_register(app.db()).await;
+    let tax = TaxService::new();
+    let (res, _) = accept_first_hold_second(&app, &tax, Send::LostNotTaken).await;
+    let sends_before = tax.sends();
+
+    for _ in 0..2 {
+        let_the_window_pass(app.db()).await;
+        tax.will(Send::LostNotTaken);
+        let r = resolve(&app, &tax).await.expect("a hold rests");
+        assert!(
+            matches!(
+                r.outcome,
+                HeldOutcome::Kept(KeepReason::ResendUnanswered { .. })
+            ),
+            "{:?}",
+            r.outcome
+        );
+        assert_hold_untouched(&app, 2, res).await;
+    }
+    assert_eq!(tax.sends(), sends_before + 2);
+    for _ in 0..2 {
+        let lasts = tax.last_calls();
+        let r = resolve(&app, &tax).await.expect("a hold rests");
+        assert_eq!(
+            r.outcome,
+            HeldOutcome::Kept(KeepReason::ResendAttemptsSpent { used: 3 })
+        );
+        assert_eq!(tax.last_calls() - lasts, 1, "lastChk only");
+        assert_hold_untouched(&app, 2, res).await;
+    }
+    assert_eq!(tax.sends(), sends_before + 2, "no fourth wire attempt");
+    let sends = real_sends(app.db(), 2).await;
+    assert_eq!(sends.len(), 3, "{sends:?}");
+    assert!(
+        sends.iter().all(|(h, k)| *h == sends[0].0 && k.is_some()),
+        "every attempt carries the same bytes and is closed: {sends:?}"
+    );
+}
+
+/// R6b — the result record of a resend that got no answer says what failed (the transport's own
+/// words), carries no code, and is a WARNING.
+#[tokio::test]
+async fn r6b_an_unanswered_resend_is_recorded_with_what_failed() {
+    let (_dir, app) = boot_app().await;
+    seed_online_register(app.db()).await;
+    let tax = TaxService::new();
+    let (res, _) = accept_first_hold_second(&app, &tax, Send::LostNotTaken).await;
+
+    let_the_window_pass(app.db()).await;
+    tax.will(Send::LostNotTaken);
+    let r = resolve(&app, &tax).await.expect("a hold rests");
+    assert_eq!(
+        r.outcome,
+        HeldOutcome::Kept(KeepReason::ResendUnanswered {
+            detail: "connection reset before the request arrived".into(),
+        })
+    );
+    assert_hold_untouched(&app, 2, res).await;
+    let result = audits(app.db(), HELD_RESEND_RESULT_EVENT).await;
+    assert_eq!(result.len(), 1, "{result:?}");
+    let p = payload(&result[0]);
+    assert_eq!(p["verdict"], "Unanswered");
+    assert_eq!(
+        p["text"], "connection reset before the request arrived",
+        "what failed is on the record: {p}"
+    );
+    assert_eq!(p["code"], serde_json::Value::Null, "{p}");
+    assert_eq!(
+        severities(app.db(), HELD_RESEND_RESULT_EVENT).await,
+        vec!["WARNING".to_string()]
+    );
+}
+
+/// R7 — another refusal on the resend, or an OK without an id: the hold stays.
+#[tokio::test]
+async fn r7_another_refusal_or_an_ok_without_an_id_keeps_the_hold() {
+    let (_dir, app) = boot_app().await;
+    seed_online_register(app.db()).await;
+    let tax = TaxService::new();
+    let (res, _) = accept_first_hold_second(&app, &tax, Send::LostNotTaken).await;
+
+    let_the_window_pass(app.db()).await;
+    tax.will(Send::Refuse(-3, "ERROR_SAVE"));
+    let r = resolve(&app, &tax).await.expect("a hold rests");
+    assert_eq!(
+        r.outcome,
+        HeldOutcome::Kept(KeepReason::ResendRefused {
+            code: Some(-3),
+            detail: "ERROR_SAVE".into(),
+        })
+    );
+    assert_hold_untouched(&app, 2, res).await;
+
+    let_the_window_pass(app.db()).await;
+    tax.will(Send::AcceptWithoutId);
+    let r = resolve(&app, &tax).await.expect("a hold rests");
+    assert_eq!(
+        r.outcome,
+        HeldOutcome::Kept(KeepReason::ResendRefused {
+            code: None,
+            detail: "answered OK without a fiscal number".into(),
+        })
+    );
+    assert_hold_untouched(&app, 2, res).await;
+    let result = audits(app.db(), HELD_RESEND_RESULT_EVENT).await;
+    assert_eq!(result.len(), 2);
+    assert_eq!(payload(&result[0])["verdict"], "Refused");
+    assert_eq!(payload(&result[1])["verdict"], "Refused");
+}
+
+/// R7b — the result record of a refused resend carries the tax service's code and its words; an OK
+/// without an id carries no code and the reason it is not an acceptance.
+#[tokio::test]
+async fn r7b_a_refused_resend_is_recorded_with_its_code_and_text() {
+    let (_dir, app) = boot_app().await;
+    seed_online_register(app.db()).await;
+    let tax = TaxService::new();
+    let _ = accept_first_hold_second(&app, &tax, Send::LostNotTaken).await;
+
+    let_the_window_pass(app.db()).await;
+    tax.will(Send::Refuse(-3, "ERROR_SAVE"));
+    let _ = resolve(&app, &tax).await.expect("a hold rests");
+    let_the_window_pass(app.db()).await;
+    tax.will(Send::AcceptWithoutId);
+    let _ = resolve(&app, &tax).await.expect("a hold rests");
+
+    let result = audits(app.db(), HELD_RESEND_RESULT_EVENT).await;
+    assert_eq!(result.len(), 2, "{result:?}");
+    let (refused, without_id) = (payload(&result[0]), payload(&result[1]));
+    assert_eq!(refused["verdict"], "Refused");
+    assert_eq!(refused["code"], -3, "{refused}");
+    assert_eq!(
+        refused["text"], "ERROR_SAVE",
+        "the tax service's words are on the record: {refused}"
+    );
+    assert_eq!(without_id["verdict"], "Refused");
+    assert_eq!(without_id["code"], serde_json::Value::Null, "{without_id}");
+    assert_eq!(
+        without_id["text"], "answered OK without a fiscal number",
+        "{without_id}"
+    );
+}
+
+/// R8 — the gates run before the arm: a shift document and a restored (NC-03) hold are not sent
+/// again even when the latest check is their predecessor. (The other keep reasons: t3.)
+#[tokio::test]
+async fn r8a_a_held_shift_document_is_not_sent_again() {
+    let (_dir, app) = boot_app().await;
+    seed_online_register(app.db()).await;
+    let tax = TaxService::new();
+    let (res, _) = accept_first_hold_second(&app, &tax, Send::LostNotTaken).await;
+    sqlx::query(
+        "UPDATE fiscal_documents SET doc_type = 'Z_REPORT' WHERE fiscal_number = ? AND lnd = 2",
+    )
+    .bind(FN)
+    .execute(app.db())
+    .await
+    .unwrap();
+    let sends_before = tax.sends();
+    let r = resolve(&app, &tax).await.expect("a hold rests");
+    assert!(
+        matches!(r.outcome, HeldOutcome::NotEligible { .. }),
+        "{:?}",
+        r.outcome
+    );
+    assert_eq!(tax.sends(), sends_before, "zero sends");
+    assert_hold_untouched(&app, 2, res).await;
+}
+
+#[tokio::test]
+async fn r8b_a_hold_restored_by_the_nc03_boot_rebuild_is_not_sent_again() {
+    let (_dir, app) = boot_app().await;
+    seed_online_register(app.db()).await;
+    let tax = TaxService::new();
+    let (res, _) = accept_first_hold_second(&app, &tax, Send::LostNotTaken).await;
+    sqlx::query(
+        "INSERT INTO audit_log (entity_type, entity_id, event_type, severity, event_payload_json) \
+         VALUES ('node_state', ?, 'BOOT_LEDGER_WITHOUT_NODE_STATE_RESERVATION_RESTORED', 'CRITICAL', ?)",
+    )
+    .bind(FN)
+    .bind(serde_json::json!({ "restored_reservation_id": hex(&res) }).to_string())
+    .execute(app.db())
+    .await
+    .unwrap();
+    let sends_before = tax.sends();
+    let r = resolve(&app, &tax).await.expect("a hold rests");
+    assert!(
+        matches!(r.outcome, HeldOutcome::NotEligible { .. }),
+        "{:?}",
+        r.outcome
+    );
+    assert_eq!(tax.sends(), sends_before, "zero sends");
+    assert_hold_untouched(&app, 2, res).await;
+}
+
+/// R8 (E1a only) — an OFFLINE-origin hold whose latest check is its predecessor is not sent again:
+/// it is the drain's (slice E2). The permit itself does not apply the online seed rule to it.
+#[tokio::test]
+async fn r8c_an_offline_origin_hold_is_not_sent_again() {
+    let (_dir, app) = boot_app().await;
+    seed_online_register(app.db()).await;
+    let codes: Vec<String> = (0..20).map(|i| format!("code-{i}")).collect();
+    prro::admin::seed_dps_offline_codes(app.db(), FN, &codes)
+        .await
+        .expect("seed offline codes");
+    let tax = TaxService::new();
+    tax.will(Send::Accept("SFN-0"));
+    sell(&app, &tax, 1).await.expect("an online sale first");
+    prro::admin::go_offline(app.db(), FN, "tax service unreachable")
+        .await
+        .expect("GO_OFFLINE");
+    let out = sell(&app, &tax, 2).await.expect("offline sale");
+    assert_eq!(
+        out.document_state,
+        prro::db::models::enums::DocState::OfflineLocalAck
+    );
+    prro::services::offline_sync::return_online_probe::run_tick_for_fn(
+        app.db(),
+        tax.as_ref(),
+        FN,
+        &fn_sign(),
+    )
+    .await
+    .expect("return-online probe");
+    tax.will(Send::Accept("SFN-BEGIN"));
+    tax.will(Send::LostNotTaken);
+    {
+        let (ctx, sign) = view(&tax);
+        let v = RuntimeView {
+            dps: tax.as_ref(),
+            signing_ctx: &ctx,
+            fn_sign: &sign,
+        };
+        let _ = app.drain_offline_backlog_scheduled(FN, &v).await;
+    }
+    assert_eq!(node_mode(app.db()).await, "STOP_MODE", "the drain is held");
+    let (offline_no, prev): (Option<i64>, Option<Vec<u8>>) = sqlx::query_as(
+        "SELECT offline_fiscal_no, previous_hash FROM fiscal_documents \
+         WHERE fiscal_number = ? AND state = 'SENDING'",
+    )
+    .bind(FN)
+    .fetch_one(app.db())
+    .await
+    .expect("one document rests SENDING");
+    assert!(offline_no.is_some(), "the held document is offline-origin");
+    let prev = prev.expect("the held document chains from a predecessor");
+    // What `lastChk` shows when the copy was not taken: the predecessor's own signed bytes.
+    let pred_signed: Vec<u8> = sqlx::query_scalar(
+        "SELECT df.content FROM document_files df JOIN fiscal_documents fd \
+           ON fd.document_id = df.document_id \
+         WHERE fd.fiscal_number = ? AND fd.unsigned_xml_sha256 = ? AND df.kind = 'SIGNED_XML'",
+    )
+    .bind(FN)
+    .bind(&prev)
+    .fetch_one(app.db())
+    .await
+    .expect("the predecessor is a document of ours");
+    let res = pending_reservation(app.db()).await.expect("held");
+    let sends_before = tax.sends();
+
+    tax.script_last(Ok(ack("SFN-PRED", pred_signed)));
+    let_the_window_pass(app.db()).await;
+    let r = resolve(&app, &tax).await.expect("a hold rests");
+    assert_eq!(
+        r.outcome,
+        HeldOutcome::Kept(KeepReason::ResendNotPermitted {
+            why: ResendRefused::OfflineOrigin.to_string()
+        }),
+        "the permit refuses an offline-origin document"
+    );
+    assert_eq!(tax.sends(), sends_before, "zero sends");
+    assert_eq!(node_mode(app.db()).await, "STOP_MODE");
+    assert_eq!(pending_reservation(app.db()).await, Some(res));
+    assert!(audits(app.db(), HELD_RESEND_INTENT_EVENT).await.is_empty());
+    assert_eq!(r.wire_attempts, 1, "no attempt recorded for the refusal");
+
+    // The permit itself, asked directly (no gap, the same bytes): refused for the origin.
+    let stored = stored_envelope_hash(app.db(), res).await;
+    assert!(matches!(
+        authorize(app.db(), res, stored, HELD_RESEND_MAX_WIRE_ATTEMPTS).await,
+        Err(ResendRefused::OfflineOrigin)
+    ));
+}
+
+/// R9 — `authorize_resend` refuses outside a resting transient hold, on other bytes, on a moved
+/// seed and on a spent budget; one fresh hold per irreversible case.
+#[tokio::test]
+async fn r9_authorize_resend_refuses_outside_a_resting_hold() {
+    // Every permitted call below spends an attempt (it records the trace row), so the cases that
+    // are not about the budget run with a large one.
+    let max = 100;
+
+    // One hold, the reversible cases.
+    let (_dir, app) = boot_app().await;
+    seed_online_register(app.db()).await;
+    let tax = TaxService::new();
+    let (res, _) = accept_first_hold_second(&app, &tax, Send::LostNotTaken).await;
+    let stored = stored_envelope_hash(app.db(), res).await;
+    // The budget counts the first send: one attempt used.
+    assert!(matches!(
+        authorize(app.db(), res, stored, 1).await,
+        Err(ResendRefused::AttemptsSpent { used: 1, max: 1 })
+    ));
+    let permit = authorize(app.db(), res, stored, 2)
+        .await
+        .expect("a resting hold, the same bytes, one attempt left: permitted");
+    assert_eq!(permit.reservation_id(), res);
+    assert_eq!(permit.envelope_hash(), &stored);
+    assert_eq!(permit.wire_attempt(), 2);
+    // Minting the permit spent the attempt: its trace row exists, and the budget of two is gone.
+    let sends = real_sends(app.db(), 2).await;
+    assert_eq!(sends.len(), 2, "{sends:?}");
+    assert_eq!(
+        sends[1],
+        (stored.to_vec(), None),
+        "the permit's own, open row"
+    );
+    assert_eq!(permit.attempt_no(), 2);
+    assert!(matches!(
+        authorize(app.db(), res, stored, 2).await,
+        Err(ResendRefused::AttemptsSpent { used: 2, max: 2 })
+    ));
+    // The minimum gap: the newest attempt (the permit's, just recorded) is too young…
+    match authorize_with_gap(app.db(), res, stored, max, 1000).await {
+        Err(ResendRefused::TooSoon { wait_secs }) => {
+            assert!((1..=1000).contains(&wait_secs), "{wait_secs}")
+        }
+        other => panic!("expected TooSoon: {other:?}"),
+    }
+    assert_eq!(
+        real_sends(app.db(), 2).await.len(),
+        2,
+        "a refusal records nothing"
+    );
+    // …and old enough once the window has passed.
+    let_the_window_pass(app.db()).await;
+    assert!(
+        authorize_with_gap(app.db(), res, stored, max, HELD_RESEND_MIN_GAP_SECS)
+            .await
+            .is_ok()
+    );
+    let mut other = stored;
+    other[0] ^= 1;
+    assert!(matches!(
+        authorize(app.db(), res, other, max).await,
+        Err(ResendRefused::BytesDiffer)
+    ));
+    // Scope: a document type the resolver does not resolve.
+    for doc_type in ["Z_REPORT", "SELL"] {
+        sqlx::query("UPDATE fiscal_documents SET doc_type = ? WHERE fiscal_number = ? AND lnd = 2")
+            .bind(doc_type)
+            .bind(FN)
+            .execute(app.db())
+            .await
+            .unwrap();
+        let permitted = authorize(app.db(), res, stored, max).await;
+        if doc_type == "SELL" {
+            assert!(permitted.is_ok(), "{permitted:?}");
+        } else {
+            assert!(
+                matches!(permitted, Err(ResendRefused::NotResendableType { .. })),
+                "{permitted:?}"
+            );
+        }
+    }
+    // The node seed moved away from the document's predecessor.
+    let seed_before = seed(app.db()).await;
+    sqlx::query("UPDATE node_state SET last_known_unsigned_xml_sha256 = ? WHERE fiscal_number = ?")
+        .bind(vec![0x5Au8; 32])
+        .bind(FN)
+        .execute(app.db())
+        .await
+        .unwrap();
+    assert!(matches!(
+        authorize(app.db(), res, stored, max).await,
+        Err(ResendRefused::SeedMoved)
+    ));
+    sqlx::query("UPDATE node_state SET last_known_unsigned_xml_sha256 = ? WHERE fiscal_number = ?")
+        .bind(seed_before)
+        .bind(FN)
+        .execute(app.db())
+        .await
+        .unwrap();
+    assert!(authorize(app.db(), res, stored, max).await.is_ok());
+    // The active pointer no longer names the reservation.
+    sqlx::query(
+        "UPDATE node_state SET active_delivery_reservation_id = NULL WHERE fiscal_number = ?",
+    )
+    .bind(FN)
+    .execute(app.db())
+    .await
+    .unwrap();
+    assert!(matches!(
+        authorize(app.db(), res, stored, max).await,
+        Err(ResendRefused::NotHeld)
+    ));
+    sqlx::query("UPDATE node_state SET active_delivery_reservation_id = ? WHERE fiscal_number = ?")
+        .bind(&res[..])
+        .bind(FN)
+        .execute(app.db())
+        .await
+        .unwrap();
+    assert!(authorize(app.db(), res, stored, max).await.is_ok());
+    // The document no longer rests SENDING (the reservation still pending and active).
+    for state in ["ERROR_RETRYABLE", "SENDING"] {
+        sqlx::query("UPDATE fiscal_documents SET state = ? WHERE fiscal_number = ? AND lnd = 2")
+            .bind(state)
+            .bind(FN)
+            .execute(app.db())
+            .await
+            .unwrap();
+        let permitted = authorize(app.db(), res, stored, max).await;
+        if state == "SENDING" {
+            assert!(permitted.is_ok(), "{permitted:?}");
+        } else {
+            assert!(
+                matches!(permitted, Err(ResendRefused::NotHeld)),
+                "{permitted:?}"
+            );
+        }
+    }
+    // Scope: a hold the NC-03 boot rebuild restored is the operator's.
+    sqlx::query(
+        "INSERT INTO audit_log (entity_type, entity_id, event_type, severity, event_payload_json) \
+         VALUES ('node_state', ?, 'BOOT_LEDGER_WITHOUT_NODE_STATE_RESERVATION_RESTORED', 'CRITICAL', ?)",
+    )
+    .bind(FN)
+    .bind(serde_json::json!({ "restored_reservation_id": hex(&res) }).to_string())
+    .execute(app.db())
+    .await
+    .unwrap();
+    assert!(matches!(
+        authorize(app.db(), res, stored, max).await,
+        Err(ResendRefused::RestoredHold)
+    ));
+    // A newer generation (the reservation is no longer the current authority).
+    sqlx::query(
+        "UPDATE node_state SET delivery_generation = delivery_generation + 1 \
+         WHERE fiscal_number = ?",
+    )
+    .bind(FN)
+    .execute(app.db())
+    .await
+    .unwrap();
+    assert!(matches!(
+        authorize(app.db(), res, stored, max).await,
+        Err(ResendRefused::NotHeld)
+    ));
+    assert_eq!(tax.sends(), 2, "two sales; authorize_resend never sends");
+
+    // APPLIED (the document still SENDING): refused on the apply state alone.
+    let (_dir2, app) = boot_app().await;
+    seed_online_register(app.db()).await;
+    let tax = TaxService::new();
+    let (res, _) = accept_first_hold_second(&app, &tax, Send::LostNotTaken).await;
+    let stored = stored_envelope_hash(app.db(), res).await;
+    sqlx::query("UPDATE delivery_reservation SET apply_state = 'APPLIED' WHERE reservation_id = ?")
+        .bind(&res[..])
+        .execute(app.db())
+        .await
+        .unwrap();
+    assert_eq!(doc_state_by_lnd(app.db(), 2).await, "SENDING");
+    assert!(matches!(
+        authorize(app.db(), res, stored, max).await,
+        Err(ResendRefused::NotHeld)
+    ));
+
+    // An operator ruling first: refused, and the resolver finds nothing to send.
+    let (_dir3, app) = boot_app().await;
+    seed_online_register(app.db()).await;
+    let tax = TaxService::new();
+    let (res, _) = accept_first_hold_second(&app, &tax, Send::LostNotTaken).await;
+    let stored = stored_envelope_hash(app.db(), res).await;
+    {
+        let (ctx, sign) = view(&tax);
+        let v = RuntimeView {
+            dps: tax.as_ref(),
+            signing_ctx: &ctx,
+            fn_sign: &sign,
+        };
+        prro::admin::resolve_operator_pending_and_converge(
+            app.db(),
+            FN,
+            res,
+            OperatorResolution::NotAccepted,
+            &v,
+        )
+        .await
+        .expect("the operator rules first");
+    }
+    let sends_before = tax.sends();
+    assert!(matches!(
+        authorize(app.db(), res, stored, max).await,
+        Err(ResendRefused::NotHeld)
+    ));
+    assert!(resolve(&app, &tax).await.is_none());
+    assert_eq!(tax.sends(), sends_before, "no send after a ruling");
+
+    // Another routing class (a `-12` hold).
+    let (_dir4, app) = boot_app().await;
+    seed_online_register(app.db()).await;
+    let tax = TaxService::new();
+    let (res, _) =
+        accept_first_hold_second(&app, &tax, Send::RefuseDuplicate("ab".repeat(32))).await;
+    let stored = stored_envelope_hash(app.db(), res).await;
+    assert!(matches!(
+        authorize(app.db(), res, stored, max).await,
+        Err(ResendRefused::NotHeld)
+    ));
+
+    // Not yet an observed outcome (the call is still CALL_STARTED: crashed, before the start).
+    let (_dir5, app) = boot_app().await;
+    seed_online_register(app.db()).await;
+    let tax = TaxService::new();
+    tax.will(Send::TakenThenCrash("SFN-1"));
+    let crashed =
+        tokio::time::timeout(std::time::Duration::from_millis(500), sell(&app, &tax, 1)).await;
+    assert!(crashed.is_err());
+    let res: Vec<u8> = sqlx::query_scalar(
+        "SELECT reservation_id FROM delivery_reservation WHERE state = 'CALL_STARTED'",
+    )
+    .fetch_one(app.db())
+    .await
+    .unwrap();
+    let res: [u8; 16] = res.as_slice().try_into().unwrap();
+    let stored = stored_envelope_hash(app.db(), res).await;
+    assert!(matches!(
+        authorize(app.db(), res, stored, max).await,
+        Err(ResendRefused::NotHeld)
+    ));
+}
+
+/// R9 — the stored signed file no longer hashes to the first send's envelope: nothing is sent, the
+/// hold stays, and ONE critical audit row says why (not one per pass).
+#[tokio::test]
+async fn r9b_other_stored_bytes_are_never_sent_and_are_reported_once() {
+    let (_dir, app) = boot_app().await;
+    seed_online_register(app.db()).await;
+    let tax = TaxService::new();
+    let (res, _) = accept_first_hold_second(&app, &tax, Send::LostNotTaken).await;
+    sqlx::query(
+        "UPDATE document_files SET content = ? WHERE kind = 'SIGNED_XML' AND document_id = \
+         (SELECT document_id FROM fiscal_documents WHERE fiscal_number = ? AND lnd = 2)",
+    )
+    .bind(attached_cms(b"<CHECK>other bytes</CHECK>"))
+    .bind(FN)
+    .execute(app.db())
+    .await
+    .unwrap();
+    let sends_before = tax.sends();
+    for _ in 0..2 {
+        let r = resolve(&app, &tax).await.expect("a hold rests");
+        assert_eq!(
+            r.outcome,
+            HeldOutcome::Kept(KeepReason::ResendNotPermitted {
+                why: ResendRefused::BytesDiffer.to_string()
+            })
+        );
+        assert_hold_untouched(&app, 2, res).await;
+    }
+    assert_eq!(tax.sends(), sends_before, "zero sends");
+    assert_eq!(
+        real_sends(app.db(), 2).await.len(),
+        1,
+        "no attempt recorded"
+    );
+    let critical: Vec<String> =
+        sqlx::query_scalar("SELECT severity FROM audit_log WHERE event_type = ? AND entity_id = ?")
+            .bind(HELD_RESEND_BYTES_DIFFER_EVENT)
+            .bind(hex(&res))
+            .fetch_all(app.db())
+            .await
+            .unwrap();
+    assert_eq!(critical, vec!["CRITICAL".to_string()]);
+}
+
+/// R10 — the gateway goes down inside the resend: the hold is intact after the start (which sends
+/// nothing), and the next pass accepts it by `lastChk`, with no further send.
+#[tokio::test]
+async fn r10_a_crash_inside_the_resend_is_resolved_by_lastchk_after_the_start() {
+    let (_dir, app) = boot_app().await;
+    seed_online_register(app.db()).await;
+    let tax = TaxService::new();
+    let (res, _) = accept_first_hold_second(&app, &tax, Send::LostNotTaken).await;
+    let sends_before = tax.sends();
+
+    let_the_window_pass(app.db()).await;
+    tax.will(Send::TakenThenCrash("SFN-2"));
+    let crashed =
+        tokio::time::timeout(std::time::Duration::from_millis(500), resolve(&app, &tax)).await;
+    assert!(crashed.is_err(), "the resend never returned");
+    assert_eq!(tax.sends(), sends_before + 1);
+    assert_eq!(doc_state_by_lnd(app.db(), 2).await, "SENDING");
+    assert_eq!(node_mode(app.db()).await, "STOP_MODE");
+    assert_eq!(pending_reservation(app.db()).await, Some(res));
+
+    // The start: boot reconciliation, no wire.
+    {
+        let (ctx, sign) = view(&tax);
+        app.reconcile_pending_with(ReconciliationRuntime::single_fn(RuntimeView {
+            dps: tax.as_ref(),
+            signing_ctx: &ctx,
+            fn_sign: &sign,
+        }))
+        .await
+        .expect("boot reconciliation");
+    }
+    assert_eq!(tax.sends(), sends_before + 1, "the start never sends");
+    assert_eq!(doc_state_by_lnd(app.db(), 2).await, "SENDING");
+    assert_eq!(node_mode(app.db()).await, "STOP_MODE");
+    assert_eq!(pending_reservation(app.db()).await, Some(res));
+
+    let r = resolve(&app, &tax).await.expect("a hold rests");
+    assert_eq!(
+        r.outcome,
+        HeldOutcome::Accepted {
+            server_fiscal_no: "SFN-2".into(),
+            document_state: "ACK".into(),
+        }
+    );
+    assert_eq!(
+        tax.sends(),
+        sends_before + 1,
+        "accepted by lastChk, no send"
+    );
+    assert_eq!(
+        real_sends(app.db(), 2).await.len(),
+        2,
+        "the crashed resend counts as an attempt; nothing beyond it"
+    );
+}
+
+/// The resend door: other bytes, or any other binding component, are refused before the wire; the
+/// same bytes under the same binding reach it once.
+#[tokio::test]
+async fn the_resend_door_refuses_other_bytes_and_another_binding_before_the_wire() {
+    use prro_domain::delivery::{
+        CapabilityProfileVersion, DpsProtocolBinding, DpsProtocolId, EndpointConfigRevision,
+        ProtocolContractVersion,
+    };
+    let (_dir, app) = boot_app().await;
+    seed_online_register(app.db()).await;
+    let tax = TaxService::new();
+    let (res, _) = accept_first_hold_second(&app, &tax, Send::LostNotTaken).await;
+    let stored = stored_envelope_hash(app.db(), res).await;
+    let first = tax.envelopes().last().cloned().expect("the first send");
+    assert_eq!(first.wire_hash(), stored);
+    let binding = DpsProtocolBinding {
+        protocol_id: DpsProtocolId::FscoZzd,
+        contract_version: ProtocolContractVersion(1),
+        capability_profile_version: None,
+        endpoint_config_revision: None,
+    };
+    // Each permit spends an attempt (its trace row); this test mints six.
+    let max = 100;
+    let sends_before = tax.sends();
+
+    let mut other = first.clone();
+    other.local_number += 1;
+    let permit = authorize(app.db(), res, stored, max).await.unwrap();
+    assert!(matches!(
+        resubmit_held_for_testing(tax.as_ref(), &binding, permit, other).await,
+        Err(SubmitRefused::EnvelopeRebind)
+    ));
+    let wrong_bindings = [
+        DpsProtocolBinding {
+            protocol_id: DpsProtocolId::EvpzDps,
+            ..binding.clone()
+        },
+        DpsProtocolBinding {
+            contract_version: ProtocolContractVersion(2),
+            ..binding.clone()
+        },
+        DpsProtocolBinding {
+            capability_profile_version: Some(CapabilityProfileVersion(1)),
+            ..binding.clone()
+        },
+        DpsProtocolBinding {
+            endpoint_config_revision: Some(EndpointConfigRevision(1)),
+            ..binding.clone()
+        },
+    ];
+    for wrong in wrong_bindings {
+        let permit = authorize(app.db(), res, stored, max).await.unwrap();
+        assert!(
+            matches!(
+                resubmit_held_for_testing(tax.as_ref(), &wrong, permit, first.clone()).await,
+                Err(SubmitRefused::BindingMismatch)
+            ),
+            "{wrong:?}"
+        );
+    }
+    assert_eq!(
+        tax.sends(),
+        sends_before,
+        "a refused door makes no wire call"
+    );
+
+    tax.will(Send::Accept("SFN-2"));
+    let permit = authorize(app.db(), res, stored, max).await.unwrap();
+    let answer = resubmit_held_for_testing(tax.as_ref(), &binding, permit, first)
+        .await
+        .expect("the door opens")
+        .expect("answered");
+    assert_eq!(answer.id, "SFN-2");
+    assert_eq!(tax.sends(), sends_before + 1);
+}
+
+/// R10 (not taken) — the resend dies inside the call and the tax service never took it. After the
+/// start (whose orphan scanner closes the open attempt) the next pass sends again, within the budget.
+#[tokio::test]
+async fn r10b_a_resend_that_died_untaken_is_closed_at_the_start_and_sent_again_within_the_budget() {
+    let (_dir, app) = boot_app().await;
+    seed_online_register(app.db()).await;
+    let tax = TaxService::new();
+    let (res, _) = accept_first_hold_second(&app, &tax, Send::LostNotTaken).await;
+    let sends_before = tax.sends();
+
+    let_the_window_pass(app.db()).await;
+    tax.will(Send::HangNotTaken);
+    let crashed =
+        tokio::time::timeout(std::time::Duration::from_millis(500), resolve(&app, &tax)).await;
+    assert!(crashed.is_err(), "the resend never returned");
+    let sends = real_sends(app.db(), 2).await;
+    assert_eq!(sends.len(), 2);
+    assert_eq!(sends[1].1, None, "the resend's attempt is open");
+
+    // Time passes, then the start.
+    let_the_window_pass(app.db()).await;
+    {
+        let (ctx, sign) = view(&tax);
+        app.reconcile_pending_with(ReconciliationRuntime::single_fn(RuntimeView {
+            dps: tax.as_ref(),
+            signing_ctx: &ctx,
+            fn_sign: &sign,
+        }))
+        .await
+        .expect("boot reconciliation");
+    }
+    assert_eq!(tax.sends(), sends_before + 1, "the start never sends");
+    assert_eq!(
+        real_sends(app.db(), 2).await[1].1.as_deref(),
+        Some("SYSTEM_CRASH"),
+        "the boot orphan scanner closed the dead attempt"
+    );
+    assert_hold_untouched(&app, 2, res).await;
+
+    tax.will(Send::Accept("SFN-2"));
+    let r = resolve(&app, &tax).await.expect("a hold rests");
+    assert_eq!(
+        r.outcome,
+        HeldOutcome::Accepted {
+            server_fiscal_no: "SFN-2".into(),
+            document_state: "ACK".into(),
+        }
+    );
+    assert_eq!(tax.sends(), sends_before + 2);
+    assert_eq!(real_sends(app.db(), 2).await.len(), 3, "the third and last");
+}
+
+/// R11 — no resend while the previous attempt may still be in flight at the tax service (its wire
+/// start younger than `HELD_RESEND_MIN_GAP_SECS`); nothing is recorded for such a pass. And the
+/// probe's own record is refreshed by the first `lastChk` after each resend. (`check-held` runs this
+/// same core, `App::resolve_held_for_fn`, as the service's tick does.)
+#[tokio::test]
+async fn r11_no_resend_inside_the_window_of_the_previous_attempt() {
+    let (_dir, app) = boot_app().await;
+    seed_online_register(app.db()).await;
+    let tax = TaxService::new();
+    let (res, _) = accept_first_hold_second(&app, &tax, Send::LostNotTaken).await;
+    let sends_before = tax.sends();
+
+    for _ in 0..2 {
+        let r = resolve(&app, &tax).await.expect("a hold rests");
+        match r.outcome {
+            HeldOutcome::Kept(KeepReason::ResendTooSoon { wait_secs }) => {
+                assert!(
+                    (1..=HELD_RESEND_MIN_GAP_SECS).contains(&wait_secs),
+                    "{wait_secs}"
+                )
+            }
+            other => panic!("expected ResendTooSoon: {other:?}"),
+        }
+        assert_eq!(r.wire_attempts, 1);
+        assert_eq!(r.last_resend_verdict, None);
+        assert_hold_untouched(&app, 2, res).await;
+    }
+    assert_eq!(tax.sends(), sends_before, "zero sends inside the window");
+    assert_eq!(real_sends(app.db(), 2).await.len(), 1, "nothing recorded");
+    assert!(audits(app.db(), HELD_RESEND_INTENT_EVENT).await.is_empty());
+    assert_eq!(audits(app.db(), "HELD_TRANSIENT_PROBE").await.len(), 1);
+
+    // After the window: one resend, unanswered…
+    let_the_window_pass(app.db()).await;
+    tax.will(Send::LostNotTaken);
+    let r = resolve(&app, &tax).await.expect("a hold rests");
+    assert!(
+        matches!(
+            r.outcome,
+            HeldOutcome::Kept(KeepReason::ResendUnanswered { .. })
+        ),
+        "{:?}",
+        r.outcome
+    );
+    assert_eq!(r.wire_attempts, 2);
+    assert_eq!(r.last_resend_verdict.as_deref(), Some("Unanswered"));
+    // …and right after it, inside ITS window again — but the probe's record is new knowledge.
+    let r = resolve(&app, &tax).await.expect("a hold rests");
+    assert!(
+        matches!(
+            r.outcome,
+            HeldOutcome::Kept(KeepReason::ResendTooSoon { .. })
+        ),
+        "{:?}",
+        r.outcome
+    );
+    assert_eq!(tax.sends(), sends_before + 1);
+    let probes = audits(app.db(), "HELD_TRANSIENT_PROBE").await;
+    assert_eq!(
+        probes.len(),
+        2,
+        "the first lastChk after the resend is recorded: {probes:?}"
+    );
+    assert_eq!(payload(&probes[1])["wire_attempts"], 2);
+
+    let_the_window_pass(app.db()).await;
+    tax.will(Send::Accept("SFN-2"));
+    let r = resolve(&app, &tax).await.expect("a hold rests");
+    assert_eq!(
+        r.outcome,
+        HeldOutcome::Accepted {
+            server_fiscal_no: "SFN-2".into(),
+            document_state: "ACK".into(),
+        }
+    );
+}
+
+/// R12 — an operator's "not accepted" is refused while a RESEND is inside its window (the tax
+/// service may still take it, and no `lastChk` has been asked since); allowed once it has passed.
+/// With only the first attempt a ruling is as before (r9: the ruling on a fresh hold).
+#[tokio::test]
+async fn r12_not_accepted_waits_out_the_window_of_a_resend() {
+    let (_dir, app) = boot_app().await;
+    seed_online_register(app.db()).await;
+    let tax = TaxService::new();
+    let (res, _) = accept_first_hold_second(&app, &tax, Send::LostNotTaken).await;
+    let (ctx, sign) = view(&tax);
+    let v = RuntimeView {
+        dps: tax.as_ref(),
+        signing_ctx: &ctx,
+        fn_sign: &sign,
+    };
+
+    let_the_window_pass(app.db()).await;
+    tax.will(Send::LostNotTaken);
+    let r = resolve(&app, &tax).await.expect("a hold rests");
+    assert!(
+        matches!(
+            r.outcome,
+            HeldOutcome::Kept(KeepReason::ResendUnanswered { .. })
+        ),
+        "{:?}",
+        r.outcome
+    );
+
+    // Sixty seconds into the resend's window (to the millisecond — see `age_newest_send`).
+    age_newest_send(app.db(), 2, "60.5").await;
+    let refused = prro::admin::resolve_operator_pending_and_converge(
+        app.db(),
+        FN,
+        res,
+        OperatorResolution::NotAccepted,
+        &v,
+    )
+    .await
+    .expect_err("refused inside the resend's window");
+    assert!(
+        format!("{refused:?}").contains("still inside its window"),
+        "{refused:?}"
+    );
+    assert!(
+        format!("{refused:?}").contains("open=false"),
+        "the refusal says the resend was answered (its row is closed): {refused:?}"
+    );
+    let wait = wait_named_in(&format!("{refused:?}"));
+    assert!(
+        (110..=120).contains(&wait),
+        "the refusal names what is left of the window — 180 - 60 = 120 s (a slow runner may read \
+         a few seconds less, never more): {wait}"
+    );
+    assert_hold_untouched(&app, 2, res).await;
+    assert!(audits(app.db(), "OPERATOR_COMPLETION").await.is_empty());
+
+    // The resend's row as a crash inside the call leaves it: OPEN. Time alone decides — once the
+    // window has passed, an open row does not lock the operator out (the boot scanner closes such
+    // a row only at a start, and only once it is a minute old).
+    let reopened = sqlx::query(
+        "UPDATE transport_trace SET completed_at = NULL, wire_call_started_at = NULL, \
+                wire_call_finished_at = NULL, outcome_kind = NULL, server_status_code = NULL, \
+                error_kind = NULL, error_message = NULL, retry_class = NULL \
+         WHERE is_probe = 0 AND attempt_no = (SELECT MAX(attempt_no) FROM transport_trace \
+                                              WHERE is_probe = 0)",
+    )
+    .execute(app.db())
+    .await
+    .unwrap()
+    .rows_affected();
+    assert_eq!(reopened, 1, "the resend's row is open again");
+    let still = prro::admin::resolve_operator_pending_and_converge(
+        app.db(),
+        FN,
+        res,
+        OperatorResolution::NotAccepted,
+        &v,
+    )
+    .await
+    .expect_err("an open resend inside its window is refused too");
+    assert!(
+        format!("{still:?}").contains("still inside its window"),
+        "{still:?}"
+    );
+    assert!(
+        format!("{still:?}").contains("open=true"),
+        "the refusal says the resend is still open: {still:?}"
+    );
+
+    let_the_window_pass(app.db()).await;
+    prro::admin::resolve_operator_pending_and_converge(
+        app.db(),
+        FN,
+        res,
+        OperatorResolution::NotAccepted,
+        &v,
+    )
+    .await
+    .expect("allowed once the window has passed, the row still open");
+    assert_eq!(
+        doc_state_by_lnd(app.db(), 2).await,
+        "REQUIRES_MANUAL_RECONCILIATION"
+    );
+}
+
+/// The `N` of "run check-held after N s" in a refused ruling.
+fn wait_named_in(refusal: &str) -> i64 {
+    refusal
+        .split("run check-held after ")
+        .nth(1)
+        .and_then(|rest| rest.split(' ').next())
+        .and_then(|n| n.parse().ok())
+        .unwrap_or_else(|| panic!("the refusal names the wait: {refusal}"))
+}
+
+/// R11 (the number) — a pass inside the window says how much of it is left: the newest attempt
+/// sixty seconds old (to the millisecond) leaves 180 - 60 = 120 s. A slow runner may read a few
+/// seconds less between the aging and the permit, never more.
+#[tokio::test]
+async fn r11b_too_soon_names_what_is_left_of_the_window() {
+    let (_dir, app) = boot_app().await;
+    seed_online_register(app.db()).await;
+    let tax = TaxService::new();
+    let (res, _) = accept_first_hold_second(&app, &tax, Send::LostNotTaken).await;
+    let sends_before = tax.sends();
+
+    age_newest_send(app.db(), 2, "60.5").await;
+    let r = resolve(&app, &tax).await.expect("a hold rests");
+    match r.outcome {
+        HeldOutcome::Kept(KeepReason::ResendTooSoon { wait_secs }) => assert!(
+            (110..=120).contains(&wait_secs),
+            "180 - 60 = 120 s left: {wait_secs}"
+        ),
+        other => panic!("expected ResendTooSoon: {other:?}"),
+    }
+    assert_eq!(tax.sends(), sends_before, "zero sends");
+    assert_hold_untouched(&app, 2, res).await;
+}
+
+/// The signer payload of a canonical command, through the real ingress conversion.
+async fn converted(app: &App, command: serde_json::Value) -> String {
+    let command: prro::runtime::ingress::dto::CanonicalCommand =
+        serde_json::from_value(command).expect("the command parses");
+    prro::runtime::ingress::convert::convert_to_signer_payload(
+        &command,
+        FN,
+        app.db(),
+        app.db_secure(),
+    )
+    .await
+    .expect("the command converts")
+    .payload_json
+}
+
+/// A document of type `op` with the given signer payload through the write path.
+async fn run_command(
+    app: &App,
+    tax: &TaxService,
+    op: &str,
+    payload: String,
+    total_kop: i64,
+) -> Result<FiscalOutcome, prro::runtime::ingress::seam::FiscalError> {
+    let idempotency_key = format!("idem-{op}");
+    let request_id: [u8; 16] = *RequestId::new().as_bytes();
+    let sha: [u8; 32] = Sha256::digest(payload.as_bytes()).into();
+    inbox::insert(
+        app.db(),
+        &NewInboxEntry {
+            request_id,
+            fiscal_number: FN.into(),
+            protocol: Protocol::Rest,
+            operation_type: op.into(),
+            idempotency_key: idempotency_key.clone(),
+            payload_json: payload.clone(),
+            payload_sha256_canonical: sha,
+            correlation_id: None,
+            signed_by_cashier_id: Some(CASHIER.into()),
+            driver_id: Some("drv-test".into()),
+            business_ts: Some("2026-12-09T12:00:00Z".into()),
+            total_sum_kop: Some(total_kop),
+        },
+    )
+    .await
+    .unwrap();
+    let row = InboxRow {
+        request_id,
+        fiscal_number: FN.into(),
+        protocol: Protocol::Rest,
+        operation_type: op.into(),
+        idempotency_key,
+        status: "NEW".into(),
+        payload_json: payload,
+        payload_sha256_canonical: sha,
+        correlation_id: None,
+        received_at: "2026-12-09T12:00:00Z".into(),
+        signed_by_cashier_id: Some(CASHIER.into()),
+        driver_id: Some("drv-test".into()),
+        business_ts: Some("2026-12-09T12:00:00Z".into()),
+        total_sum_kop: Some(total_kop),
+    };
+    let guard = app.acquire_fn_gate(FN).await;
+    inline::run(
+        app.db(),
+        app.db_secure(),
+        tax,
+        &signing_ctx(),
+        &fn_sign(),
+        &guard,
+        &row,
+        prro::services::time_budget::system_gate(),
+    )
+    .await
+}
+
+/// R13 — a RETURN (with its reference to the receipt it returns) and a service cash-in are sent
+/// again byte for byte, every wire field, the cancel id included.
+#[tokio::test]
+async fn r13_a_return_and_a_service_in_are_sent_again_byte_for_byte() {
+    // The return: the sale's signer payload (the form this file's sales use), returning the first
+    // sale by its fiscal number.
+    let mut return_payload: serde_json::Value = serde_json::from_str(SELL_PAYLOAD).unwrap();
+    return_payload["return_check_number"] = serde_json::json!("SFN-1");
+    let service_in_cmd = serde_json::json!({
+        "schema_version": "1.0", "fiscal_number": FN, "command_type": "SERVICE_IN",
+        "idempotency_key": "k-service-in", "cashier_id": null, "department": null,
+        "return_check_number": null,
+        "payload": {"direction": "SALE", "goods": [], "payments": [],
+                    "totals": {"sale_kopecks": 10000, "return_kopecks": 0}}
+    });
+    for op in ["RETURN", "SERVICE_IN"] {
+        let (_dir, app) = boot_app().await;
+        seed_online_register(app.db()).await;
+        let (payload, total) = if op == "RETURN" {
+            (return_payload.to_string(), TOTAL_KOP)
+        } else {
+            (converted(&app, service_in_cmd.clone()).await, 10000)
+        };
+        let tax = TaxService::new();
+        tax.will(Send::Accept("SFN-1"));
+        sell(&app, &tax, 1)
+            .await
+            .expect("the first sale is accepted");
+        tax.will(Send::LostNotTaken);
+        let out = run_command(&app, &tax, op, payload, total).await;
+        let why: Vec<(String, String)> = sqlx::query_as(
+            "SELECT event_type, COALESCE(event_payload_json, '') FROM audit_log \
+             WHERE severity IN ('ERROR', 'CRITICAL', 'WARNING') ORDER BY audit_id",
+        )
+        .fetch_all(app.db())
+        .await
+        .unwrap();
+        assert_eq!(
+            doc_state_by_lnd(app.db(), 2).await,
+            "SENDING",
+            "{op} held: {out:?} {why:?}"
+        );
+
+        let_the_window_pass(app.db()).await;
+        tax.will(Send::Accept("SFN-2"));
+        let r = resolve(&app, &tax).await.expect("a hold rests");
+        assert_eq!(
+            r.outcome,
+            HeldOutcome::Accepted {
+                server_fiscal_no: "SFN-2".into(),
+                document_state: "ACK".into(),
+            },
+            "{op}"
+        );
+        let env = tax.envelopes();
+        let (first, again) = (&env[env.len() - 2], &env[env.len() - 1]);
+        assert_eq!(
+            first.wire_hash(),
+            again.wire_hash(),
+            "{op}: every wire field"
+        );
+        assert_eq!(first.check_sign, again.check_sign, "{op}: the signed bytes");
+        if op == "RETURN" {
+            assert_eq!(first.id_cancel, "SFN-1");
+            assert_eq!(again.id_cancel, "SFN-1", "the resend keeps the reference");
+        }
+    }
+}
+
+/// The door compares the PERMIT's binding (the reservation's, as recorded at the first send) with the
+/// port's. Production always binds contract version 1, so a permit whose reservation says 2 can only
+/// be made by rebinding the row: the immutability trigger is lifted for that one UPDATE and restored
+/// verbatim. The column itself accepts 2 (`CHECK (protocol_contract_version >= 1)`).
+#[tokio::test]
+async fn the_resend_door_refuses_a_permit_bound_to_another_contract_version() {
+    use prro_domain::delivery::{DpsProtocolBinding, DpsProtocolId, ProtocolContractVersion};
+    let (_dir, app) = boot_app().await;
+    seed_online_register(app.db()).await;
+    let tax = TaxService::new();
+    let (res, _) = accept_first_hold_second(&app, &tax, Send::LostNotTaken).await;
+    let first = tax.envelopes().last().cloned().expect("the first send");
+    rebind_reservation(app.db(), res, "protocol_contract_version", 2).await;
+
+    let stored = stored_envelope_hash(app.db(), res).await;
+    let permit = authorize(app.db(), res, stored, 100)
+        .await
+        .expect("the hold is unchanged otherwise: permitted");
+    let bound = permit.protocol_contract_version();
+    let production_port = DpsProtocolBinding {
+        protocol_id: DpsProtocolId::FscoZzd,
+        contract_version: ProtocolContractVersion(1),
+        capability_profile_version: None,
+        endpoint_config_revision: None,
+    };
+    let sends_before = tax.sends();
+    let answer = resubmit_held_for_testing(tax.as_ref(), &production_port, permit, first).await;
+    assert!(
+        matches!(answer, Err(SubmitRefused::BindingMismatch)),
+        "{answer:?}"
+    );
+    assert_eq!(tax.sends(), sends_before, "refused before the wire");
+    assert_eq!(bound, 2, "the permit carries the reservation's own binding");
+}
+
+/// Rewrite one binding column of the held reservation. Production binds the four components at the
+/// first send (from the fixed production binding) and never changes them — the immutability
+/// trigger forbids it — so a permit that differs from the port can only be made here: the trigger
+/// is lifted for this one UPDATE and restored verbatim from `sqlite_master`. Every column accepts
+/// the values used (`>= 1`).
+async fn rebind_reservation(pool: &SqlitePool, res: [u8; 16], column: &str, value: i64) {
+    let trigger: String = sqlx::query_scalar(
+        "SELECT sql FROM sqlite_master \
+         WHERE type = 'trigger' AND name = 'delivery_reservation_immutable'",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    // One connection, one transaction: the trigger is never missing for any other reader, and the
+    // three statements cannot land on different pooled connections.
+    let update = format!("UPDATE delivery_reservation SET {column} = ? WHERE reservation_id = ?");
+    prro::db::tx::with_immediate(pool, move |tx| {
+        Box::pin(async move {
+            sqlx::query("DROP TRIGGER delivery_reservation_immutable")
+                .execute(&mut **tx)
+                .await?;
+            sqlx::query(&update)
+                .bind(value)
+                .bind(&res[..])
+                .execute(&mut **tx)
+                .await?;
+            sqlx::query(&trigger).execute(&mut **tx).await?;
+            Ok::<_, anyhow::Error>(())
+        })
+    })
+    .await
+    .unwrap_or_else(|e| panic!("assertion: rebinding {column} failed: {e}"));
+}
+
+/// The two optional binding components. Today both sides are `None` everywhere: the production
+/// port binding has `capability_profile_version: None, endpoint_config_revision: None`, and the
+/// first send records exactly that on the reservation (asserted below). A reservation pinned to a
+/// version / revision (`Some(1)`) must not be resent through a port that pins none.
+#[tokio::test]
+async fn the_resend_door_refuses_a_permit_pinned_to_a_capability_profile_or_endpoint_revision() {
+    use prro_domain::delivery::{DpsProtocolBinding, DpsProtocolId, ProtocolContractVersion};
+    let production_port = DpsProtocolBinding {
+        protocol_id: DpsProtocolId::FscoZzd,
+        contract_version: ProtocolContractVersion(1),
+        capability_profile_version: None,
+        endpoint_config_revision: None,
+    };
+    for column in ["capability_profile_version", "endpoint_config_revision"] {
+        let (_dir, app) = boot_app().await;
+        seed_online_register(app.db()).await;
+        let tax = TaxService::new();
+        let (res, _) = accept_first_hold_second(&app, &tax, Send::LostNotTaken).await;
+        let first = tax.envelopes().last().cloned().expect("the first send");
+        let recorded: (Option<i64>, Option<i64>) = sqlx::query_as(
+            "SELECT capability_profile_version, endpoint_config_revision \
+             FROM delivery_reservation WHERE reservation_id = ?",
+        )
+        .bind(&res[..])
+        .fetch_one(app.db())
+        .await
+        .unwrap();
+        assert_eq!(recorded, (None, None), "the first send pins neither");
+        rebind_reservation(app.db(), res, column, 1).await;
+
+        let stored = stored_envelope_hash(app.db(), res).await;
+        let permit = authorize(app.db(), res, stored, 100)
+            .await
+            .expect("the hold is unchanged otherwise: permitted");
+        let pinned = (
+            permit.capability_profile_version(),
+            permit.endpoint_config_revision(),
+        );
+        let sends_before = tax.sends();
+        let answer = resubmit_held_for_testing(tax.as_ref(), &production_port, permit, first).await;
+        assert!(
+            matches!(answer, Err(SubmitRefused::BindingMismatch)),
+            "{column}: {answer:?}"
+        );
+        assert_eq!(
+            tax.sends(),
+            sends_before,
+            "{column}: refused before the wire"
+        );
+        let expected = if column == "capability_profile_version" {
+            (Some(1), None)
+        } else {
+            (None, Some(1))
+        };
+        assert_eq!(
+            pinned, expected,
+            "{column}: the permit carries the reservation's own binding"
+        );
+    }
+}
+
+/// Set the newest real send of the `lnd`-th document to have started on the wire `secs` seconds
+/// ago, to the millisecond (`%f`; `datetime(...)` would drop the fraction). The window is judged on
+/// whole seconds (`CAST(... AS INTEGER)` of the age), so `gap + 0.5` reads as exactly `gap` for the
+/// next half second — and floating-point noise in `julianday` cannot pull it below `gap`.
+async fn age_newest_send(pool: &SqlitePool, lnd: i64, secs: &str) {
+    let modifier = format!("-{secs} seconds");
+    sqlx::query(
+        "UPDATE transport_trace \
+            SET started_at = strftime('%Y-%m-%d %H:%M:%f', 'now', ?), \
+                wire_call_started_at = CASE WHEN wire_call_started_at IS NULL THEN NULL \
+                    ELSE strftime('%Y-%m-%d %H:%M:%f', 'now', ?) END \
+          WHERE is_probe = 0 \
+            AND document_id = (SELECT document_id FROM fiscal_documents \
+                                WHERE fiscal_number = ? AND lnd = ?) \
+            AND attempt_no = (SELECT MAX(tt.attempt_no) FROM transport_trace tt \
+                               WHERE tt.document_id = transport_trace.document_id \
+                                 AND tt.is_probe = 0)",
+    )
+    .bind(&modifier)
+    .bind(&modifier)
+    .bind(FN)
+    .bind(lnd)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+/// The resend window ends AT the gap: an attempt exactly `HELD_RESEND_MIN_GAP_SECS` old permits the
+/// next one. The permit follows the UPDATE at once: if more than half a second passed in between,
+/// the age would read `gap + 1` and a `>` mutant would merely survive that run — this test can only
+/// ever fail in the mutant's direction.
+#[tokio::test]
+async fn r9c_a_resend_is_permitted_exactly_at_the_end_of_the_window() {
+    let (_dir, app) = boot_app().await;
+    seed_online_register(app.db()).await;
+    let tax = TaxService::new();
+    let (res, _) = accept_first_hold_second(&app, &tax, Send::LostNotTaken).await;
+    let stored = stored_envelope_hash(app.db(), res).await;
+
+    age_newest_send(app.db(), 2, &format!("{HELD_RESEND_MIN_GAP_SECS}.5")).await;
+    let permitted = authorize_with_gap(app.db(), res, stored, 100, HELD_RESEND_MIN_GAP_SECS).await;
+    assert!(
+        permitted.is_ok(),
+        "an attempt exactly the gap old no longer blocks the next: {permitted:?}"
+    );
+}
+
+/// The operator's "not accepted" after a resend is allowed AT the end of the window: the newest
+/// resend exactly `HELD_RESEND_MIN_GAP_SECS` old. The ruling follows the UPDATE at once: if more
+/// than half a second passed in between, the age would read `gap + 1` and a `<=` mutant would merely
+/// survive that run — this test can only ever fail in the mutant's direction.
+#[tokio::test]
+async fn r12b_not_accepted_is_allowed_exactly_at_the_end_of_a_resends_window() {
+    let (_dir, app) = boot_app().await;
+    seed_online_register(app.db()).await;
+    let tax = TaxService::new();
+    let (res, _) = accept_first_hold_second(&app, &tax, Send::LostNotTaken).await;
+    let (ctx, sign) = view(&tax);
+    let v = RuntimeView {
+        dps: tax.as_ref(),
+        signing_ctx: &ctx,
+        fn_sign: &sign,
+    };
+    let_the_window_pass(app.db()).await;
+    tax.will(Send::LostNotTaken);
+    let r = resolve(&app, &tax).await.expect("a hold rests");
+    assert!(
+        matches!(
+            r.outcome,
+            HeldOutcome::Kept(KeepReason::ResendUnanswered { .. })
+        ),
+        "{:?}",
+        r.outcome
+    );
+    assert_eq!(real_sends(app.db(), 2).await.len(), 2, "a resend was made");
+
+    age_newest_send(app.db(), 2, &format!("{HELD_RESEND_MIN_GAP_SECS}.5")).await;
+    let ruled = prro::admin::resolve_operator_pending_and_converge(
+        app.db(),
+        FN,
+        res,
+        OperatorResolution::NotAccepted,
+        &v,
+    )
+    .await;
+    assert!(
+        ruled.is_ok(),
+        "a resend exactly the gap old no longer blocks the ruling: {ruled:?}"
+    );
+    assert_eq!(
+        doc_state_by_lnd(app.db(), 2).await,
+        "REQUIRES_MANUAL_RECONCILIATION"
+    );
+}
+
+/// The `document_id` of the `lnd`-th document.
+async fn doc_id_by_lnd(pool: &SqlitePool, lnd: i64) -> prro::db::models::ids::DocumentId {
+    let id: Vec<u8> = sqlx::query_scalar(
+        "SELECT document_id FROM fiscal_documents WHERE fiscal_number = ? AND lnd = ?",
+    )
+    .bind(FN)
+    .bind(lnd)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    prro::db::models::ids::DocumentId::from_bytes(id.as_slice().try_into().unwrap())
+}
+
+/// `transport_trace::newest_send_tx` in its own transaction, as its callers read it.
+async fn newest_send(
+    pool: &SqlitePool,
+    doc: prro::db::models::ids::DocumentId,
+) -> Option<prro::db::repositories::transport_trace::NewestSend> {
+    prro::db::tx::with_immediate(pool, move |tx| {
+        Box::pin(async move {
+            Ok::<_, anyhow::Error>(
+                prro::db::repositories::transport_trace::newest_send_tx(tx, doc).await?,
+            )
+        })
+    })
+    .await
+    .unwrap()
+}
+
+/// `newest_send_tx` — the one read of a document's newest real send, shared by the resend permit
+/// and the operator's not-accepted guard: how many real sends, whether the newest is still OPEN (no
+/// completion), and nothing at all for a document with no real send (a probe is not a send).
+#[tokio::test]
+async fn newest_send_reads_the_newest_real_send_open_or_closed_and_ignores_probes() {
+    let (_dir, app) = boot_app().await;
+    seed_online_register(app.db()).await;
+    let tax = TaxService::new();
+    let (res, _) = accept_first_hold_second(&app, &tax, Send::LostNotTaken).await;
+    let doc = doc_id_by_lnd(app.db(), 2).await;
+
+    // The first send, answered (closed by its record transaction).
+    let n = newest_send(app.db(), doc).await.expect("one real send");
+    assert_eq!((n.sends, n.open), (1, false), "{n:?}");
+
+    // A permit records the next attempt: an OPEN row (no completion yet).
+    let stored = stored_envelope_hash(app.db(), res).await;
+    let _permit = authorize(app.db(), res, stored, 100)
+        .await
+        .expect("permitted");
+    let n = newest_send(app.db(), doc).await.expect("two real sends");
+    assert_eq!((n.sends, n.open), (2, true), "{n:?}");
+
+    // The same attempt once completed: closed.
+    let closed = sqlx::query(
+        "UPDATE transport_trace SET completed_at = CURRENT_TIMESTAMP, \
+                wire_call_started_at = CURRENT_TIMESTAMP, \
+                wire_call_finished_at = CURRENT_TIMESTAMP, outcome_kind = 'RETRYABLE_TRANSPORT' \
+         WHERE document_id = ? AND is_probe = 0 AND completed_at IS NULL",
+    )
+    .bind(&doc.as_bytes()[..])
+    .execute(app.db())
+    .await
+    .unwrap()
+    .rows_affected();
+    assert_eq!(closed, 1);
+    let n = newest_send(app.db(), doc).await.expect("two real sends");
+    assert_eq!((n.sends, n.open), (2, false), "{n:?}");
+
+    // A document with no real send: nothing — and a probe row does not make one.
+    let codes: Vec<String> = (0..20).map(|i| format!("code-{i}")).collect();
+    let (_dir2, app) = boot_app().await;
+    seed_online_register(app.db()).await;
+    prro::admin::seed_dps_offline_codes(app.db(), FN, &codes)
+        .await
+        .expect("seed offline codes");
+    prro::admin::go_offline(app.db(), FN, "tax service unreachable")
+        .await
+        .expect("GO_OFFLINE");
+    let tax = TaxService::new();
+    sell(&app, &tax, 1).await.expect("an offline sale");
+    let offline_doc = doc_id_by_lnd(app.db(), 1).await;
+    assert_eq!(
+        newest_send(app.db(), offline_doc).await,
+        None,
+        "no send yet"
+    );
+    prro::db::tx::with_immediate(app.db(), move |tx| {
+        Box::pin(async move {
+            prro::db::repositories::transport_trace::allocate_and_insert_tx(
+                tx,
+                offline_doc,
+                prro::db::repositories::transport_trace::NewAttempt {
+                    backend_profile_id: "b".into(),
+                    transport_profile_id: "t".into(),
+                    request_envelope_sha256: [0u8; 32],
+                    is_probe: true,
+                },
+            )
+            .await?;
+            Ok::<_, anyhow::Error>(())
+        })
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        newest_send(app.db(), offline_doc).await,
+        None,
+        "a probe row is not a send"
+    );
+}
+
 // ─── The pure verdict ───
 
 #[test]
@@ -1626,6 +3818,21 @@ fn code_request_chained_from_table() {
     assert_eq!(
         code_request_chained_from(b"<RQ V = '1'><DAT><C T='112'></C></DAT></RQ>"),
         None
+    );
+}
+
+#[test]
+fn the_resend_window_is_the_longest_wire_deadline_plus_one_minute() {
+    assert_eq!(
+        HELD_RESEND_MIN_GAP_SECS, 180,
+        "three minutes between a document's wire attempts (and before a not-accepted ruling \
+         after a resend) — change it knowingly"
+    );
+    assert_eq!(
+        HELD_RESEND_MIN_GAP_SECS,
+        prro::config::DPS_REQUEST_TIMEOUT_MAX_SECONDS as i64 + 60,
+        "the window is the longest per-call deadline production can run with, plus a minute: \
+         raising that ceiling must be a conscious edit of this test"
     );
 }
 

@@ -1486,12 +1486,14 @@ async fn drain_tick(
 /// resolve the hold decides on a fact instead of a guess.
 ///
 /// bd 6bj step 2: the loop now runs the held-send RESOLVER (`held_resolution`) on top of that probe.
-/// It still never calls `send_chk`, and for an FN with nothing held it makes ZERO wire calls — which
-/// is every FN, almost always. It writes only when the tax service's latest check is provably the
-/// held document (content hash): then it resolves `Accepted` through the operator-completion
-/// orchestrator and converges that document to `ACK` under the FN's write lease. Every other
-/// answer leaves the hold exactly as it was. Interval: `HELD_RESOLVE_TICK_INTERVAL` (one minute),
-/// with a five-minute backoff after a failed probe — no-knob constants, the D6 precedent.
+/// For an FN with nothing held it makes ZERO wire calls — which is every FN, almost always. It
+/// resolves `Accepted` only with the tax service's own id for the held document (from `lastChk`, or
+/// — slice E1a — from the answer to a resend of the SAME stored bytes, made only when `lastChk`
+/// shows the held document's predecessor, at most three wire attempts per document in total),
+/// through the operator-completion orchestrator, and converges that document to `ACK` under the
+/// FN's write lease. Every other answer leaves the hold exactly as it was. Interval:
+/// `HELD_RESOLVE_TICK_INTERVAL` (one minute), with a five-minute backoff after a failed probe or an
+/// unanswered resend — no-knob constants, the D6 precedent.
 fn spawn_held_probe_loop(
     app: App,
     live: RegistryHandle,
@@ -1564,6 +1566,24 @@ impl HeldProbeBackoff {
     }
 }
 
+/// Whether one resolver pass puts the register on the five-minute backoff: a failed probe, or a
+/// resend (E1a) that got no answer or a refusal — the link or the tax service is not taking it now,
+/// and asking every minute would only add load. Every other outcome (including "too soon", which
+/// already says when to come back) keeps the one-minute cadence.
+fn held_outcome_backs_off(
+    outcome: &crate::services::reconciliation::held_resolution::HeldOutcome,
+) -> bool {
+    use crate::services::reconciliation::held_resolution::{HeldOutcome, KeepReason};
+    matches!(
+        outcome,
+        HeldOutcome::Kept(
+            KeepReason::Indeterminate { .. }
+                | KeepReason::ResendUnanswered { .. }
+                | KeepReason::ResendRefused { .. }
+        )
+    )
+}
+
 async fn held_probe_tick(
     app: &App,
     registry: &BindingsRegistry,
@@ -1572,7 +1592,6 @@ async fn held_probe_tick(
     backoff: &mut HeldProbeBackoff,
 ) {
     use crate::services::reconciliation::held_evidence_probe::HELD_PROBE_TICK_INTERVAL;
-    use crate::services::reconciliation::held_resolution::{HeldOutcome, KeepReason};
     for fn_id in fn_ids {
         // F2: bail BETWEEN FNs so shutdown is honored promptly.
         if *shutdown.borrow() {
@@ -1605,10 +1624,7 @@ async fn held_probe_tick(
             Ok(Some(resolution)) => {
                 backoff.record(
                     fn_id,
-                    matches!(
-                        resolution.outcome,
-                        HeldOutcome::Kept(KeepReason::Indeterminate { .. })
-                    ),
+                    held_outcome_backs_off(&resolution.outcome),
                     tokio::time::Instant::now(),
                     HELD_PROBE_TICK_INTERVAL,
                 );
@@ -2270,6 +2286,40 @@ async fn probe_tick(
 mod held_probe_backoff_tests {
     use super::HeldProbeBackoff;
     use std::time::Duration;
+
+    /// Which resolver outcomes back off: the failed probe and the resend that got no answer or a
+    /// refusal — nothing else (a too-soon pass, a kept predecessor, an acceptance keep the minute).
+    #[test]
+    fn only_a_failed_probe_or_an_unanswered_or_refused_resend_backs_off() {
+        use crate::services::reconciliation::held_resolution::{HeldOutcome, KeepReason};
+        let backs_off = |r: KeepReason| super::held_outcome_backs_off(&HeldOutcome::Kept(r));
+        assert!(backs_off(KeepReason::Indeterminate { reason: "t".into() }));
+        assert!(backs_off(KeepReason::ResendUnanswered {
+            detail: "t".into()
+        }));
+        assert!(backs_off(KeepReason::ResendRefused {
+            code: Some(-3),
+            detail: "ERROR_SAVE".into()
+        }));
+        for r in [
+            KeepReason::ResendTooSoon { wait_secs: 10 },
+            KeepReason::ResendAttemptsSpent { used: 3 },
+            KeepReason::ResendNotPermitted { why: "x".into() },
+            KeepReason::Predecessor {
+                actual_id: "1".into(),
+            },
+            KeepReason::NoChecks,
+            KeepReason::DuplicateNotShown {
+                after: Box::new(KeepReason::NoChecks),
+            },
+        ] {
+            assert!(!backs_off(r.clone()), "{r:?}");
+        }
+        assert!(!super::held_outcome_backs_off(&HeldOutcome::Accepted {
+            server_fiscal_no: "1".into(),
+            document_state: "ACK".into(),
+        }));
+    }
 
     #[test]
     fn a_failed_probe_waits_out_exactly_the_interval_and_a_good_one_clears_it() {
