@@ -3150,8 +3150,11 @@ async fn rebind_reservation(pool: &SqlitePool, res: [u8; 16], column: &str, valu
     .bind(&res[..])
     .execute(pool)
     .await
-    .unwrap();
-    sqlx::query(&trigger).execute(pool).await.unwrap();
+    .unwrap_or_else(|e| panic!("assertion: rebinding {column} failed: {e}"));
+    sqlx::query(&trigger)
+        .execute(pool)
+        .await
+        .unwrap_or_else(|e| panic!("assertion: restoring the trigger failed: {e} — {trigger}"));
 }
 
 /// The two optional binding components. Today both sides are `None` everywhere: the production
