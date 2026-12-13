@@ -736,8 +736,8 @@ impl Pump {
         loop {
             let count = match src.read(&mut buffer) {
                 Ok(0) => {
-                    // Everything before it was written already: pass the end on.
-                    let _ = dst.shutdown(Shutdown::Write);
+                    // Everything before it was written already. The end is passed on by the
+                    // caller, AFTER it has told the coordinator (see `forward`).
                     return Outcome::Eof;
                 }
                 Ok(count) => count,
@@ -867,11 +867,17 @@ fn forward(
                         side: Side::Tap,
                         text: format!("forwarding panicked: {}", panic_text(payload.as_ref())),
                     });
-                if matches!(outcome, Outcome::Failed { .. }) {
+                let eof = matches!(outcome, Outcome::Eof);
+                // Tell the coordinator FIRST, then let the other side see it: a peer that
+                // reacts at once (closes its own side) must not be reported as the one that
+                // ended first.
+                let _ = tx.send(Wake::Ended(dir, outcome));
+                if eof {
+                    let _ = dst.shutdown(Shutdown::Write);
+                } else {
                     let _ = src.shutdown(Shutdown::Both);
                     let _ = dst.shutdown(Shutdown::Both);
                 }
-                let _ = tx.send(Wake::Ended(dir, outcome));
             });
         if spawned.is_ok() {
             started += 1;
