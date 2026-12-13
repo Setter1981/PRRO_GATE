@@ -876,6 +876,10 @@ impl Receipt {
         // reference guesses "paid in cash") and whether a cash surplus on a
         // RETURN is also treated as change.  Both are reported/accepted here
         // by the same rule as for a sale.
+        // LAYOUT-OPEN: the declared totals exclude taxes added on top (kind
+        // `1`/`2`); whether the payments include them, and where cash
+        // rounding (`SZKR` / `PZKR`) shows, is not known.  Such receipts
+        // will show a payment mismatch here.
         let due = close.sale_total.abs_diff(close.return_total);
         let (cash, non_cash) = close
             .payments
@@ -1459,6 +1463,10 @@ fn parse_line(body: &Body<'_>) -> Result<Line, ReceiptParseError> {
     };
     let adjustment = line_adjustment(body, layout)?;
     let name = join_name(&head, &body.tail(layout.fixed));
+    // LAYOUT-OPEN: the documented prefix is exactly ten digits and `#`
+    // (the crate's existing splitter, reused).  Whether the device also
+    // strips a shorter code (4, 6 or 8 digits) is not known; such a name
+    // is kept whole, with no UKTZED.
     let split = split_uktzed_prefix(&name);
     let uktzed = split.uktzed.map(str::to_string);
     let goods_name = split.name.to_string();
@@ -1592,6 +1600,10 @@ fn parse_calc_order(body: &Body<'_>) -> Result<CalcOrder, ReceiptParseError> {
 /// A length that runs past the frame is kept (and reported by
 /// [`Receipt::check`]); a lone length digit is an error.
 fn parse_stamps(body: &mut Body<'_>) -> Result<Vec<ExciseStamp>, ReceiptParseError> {
+    // LAYOUT-OPEN: each frame is parsed on its own, on the reading that
+    // the library only ever closes a frame after a whole stamp.  A stamp
+    // split across two frames would show as an overrun here and a garbled
+    // next frame.  How the device ties stamps to units is not known.
     let mut stamps = Vec::new();
     while body.remaining() > 0 {
         let declared_len = to_usize(body.next_digits(2, "stamp_length")?);
