@@ -95,7 +95,7 @@ pub fn purge(dir: &Path, at_or_above: Option<u8>) {
         // The last-sent copy shows what left; it stays (it is the operator's record), but a
         // level-2 copy is removed with the level-2 reports.
         if let Ok(text) = std::fs::read_to_string(dir.join(LAST_SENT)) {
-            if text.contains("\"consent_level\": 2") && text.contains("\"consent_level\":2") {
+            if text.contains("\"consent_level\": 2") || text.contains("\"consent_level\":2") {
                 let _ = std::fs::remove_file(dir.join(LAST_SENT));
             }
         }
