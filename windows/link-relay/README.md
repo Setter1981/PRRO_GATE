@@ -53,6 +53,13 @@ every new connection**; the counters start again at every mode command.
 | `hold` | both ways read and thrown away; nothing closed | accepted, **not** connected upstream, never answered | a silent black hole: every call hangs until the gateway's own timeouts |
 | `delay <ms>` | every chunk passed on, in order, no earlier than `<ms>` after it was read, both ways | connected upstream | a slow link (each direction adds `<ms>`; a round trip adds twice that) |
 
+A lost answer or a lost request in the strict sense happens on a connection that is **already
+open** (the gateway's HTTP/2 client keeps one open and sends every call on it). A connection
+opened while a mute mode is on loses half of its TLS handshake, so the gateway sees a
+handshake / connect timeout there rather than a lost answer. To lose the answer to one
+specific call: let the gateway connect under `pass`, then switch to `mute-answers` and make
+the call.
+
 `cut` gives a **fast** failure by *accepting* a new connection and closing it at once (the
 gateway's TLS handshake gets an end of stream immediately). It deliberately does not stop
 listening: on Windows a connection to a closed loopback port is retried for about two seconds
@@ -160,6 +167,11 @@ on new connections; `hold` (nothing passes, nothing closes, no upstream for new 
 leaving a mute and the hold; `pass` → `delay` → `pass` with data held across the switch losing
 and duplicating nothing; `status`; the loopback-only refusals; SIGTERM on the real binary
 (Unix) with the log checked for content and for the absence of payload.
+
+Teeth checked (2026-12-13), each mutation turning its test red on the build server, then
+reverted: `mute-answers` muting the wrong direction; leaving a mute no longer closing the
+connections that dropped bytes; a queue taking new chunks at the front (delay order); `cut`
+leaving open connections open; `delay` ignored for chunks.
 
 **Not verified:** a run on a real Windows PC (Ctrl+C / console events, the `.cmd` / `.ps1`
 scripts, UAC); the real tax server; how the gateway's HTTP/2 (gRPC) client behaves under each

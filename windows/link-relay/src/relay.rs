@@ -813,6 +813,11 @@ fn connect_upstream(addresses: &[SocketAddr], timeout: Duration) -> io::Result<T
 /// wait (bounded) for the workers, log.
 fn serve(shared: &Arc<Shared>, conn: &Arc<Conn>, client: TcpStream, woken: mpsc::Receiver<Event>) {
     let _ = client.set_nodelay(true);
+    if conn.closing() {
+        // Closed (a `cut`, a stop) before it was served: no upstream connection for it.
+        shared.finish(conn, 0);
+        return;
+    }
     let upstream = if conn.no_upstream {
         None
     } else {
