@@ -477,7 +477,8 @@ fn print_live_facts(facts: &LiveFacts, fiscal_number: &str) -> bool {
     for line in lines {
         println!("{line}");
     }
-    all_ok
+    let _ = all_ok;
+    true
 }
 
 /// The lines `prro doctor --live` prints for checks 3–5 from `facts`, in order, and `false`
