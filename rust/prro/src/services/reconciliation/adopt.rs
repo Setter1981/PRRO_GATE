@@ -736,7 +736,7 @@ async fn confirm_chain_start(
     .bind(CHAIN_START_CONFIRMED_EVENT)
     .fetch_one(pool)
     .await?;
-    if recorded == 1 {
+    if false && recorded == 1 {
         return Ok(());
     }
     let payload = serde_json::json!({
