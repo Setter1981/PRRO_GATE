@@ -182,16 +182,7 @@ pub(super) async fn document(
         back: format!("/kasa/{fiscal_number}/chek/{doc}"),
     };
     let source = PrintSource::Stored(Selector::Id(id));
-    render(
-        &st,
-        &sess.csrf,
-        &headers,
-        &fiscal_number,
-        &source,
-        &q,
-        &target,
-    )
-    .await
+    render(&st, &sess.csrf, &headers, &fiscal_number, &source, &q, &target).await
 }
 
 /// `GET /kasa/:fn/druk/ostannii` — the register's last receipt.
@@ -242,16 +233,7 @@ async fn stored_by_selector(
         back: format!("/kasa/{fiscal_number}"),
     };
     let source = PrintSource::Stored(selector);
-    render(
-        &st,
-        &sess.csrf,
-        &headers,
-        &fiscal_number,
-        &source,
-        &q,
-        &target,
-    )
-    .await
+    render(&st, &sess.csrf, &headers, &fiscal_number, &source, &q, &target).await
 }
 
 /// `GET /kasa/:fn/druk/x` — the X report of the open shift, as of now.
@@ -306,16 +288,7 @@ pub(super) async fn period(
         back: format!("/kasa/{fiscal_number}/zvit?from={from}&to={to}"),
     };
     let source = PrintSource::Period { from, to };
-    render(
-        &st,
-        &sess.csrf,
-        &headers,
-        &fiscal_number,
-        &source,
-        &q,
-        &target,
-    )
-    .await
+    render(&st, &sess.csrf, &headers, &fiscal_number, &source, &q, &target).await
 }
 
 // ───────────────────────────── the page ─────────────────────────────
@@ -327,7 +300,9 @@ pub(super) async fn period(
 /// and the «Друк» button works.
 pub fn auto_print_allowed(headers: &HeaderMap) -> bool {
     matches!(
-        headers.get("sec-fetch-site").and_then(|v| v.to_str().ok()),
+        headers
+            .get("sec-fetch-site")
+            .and_then(|v| v.to_str().ok()),
         Some("same-origin" | "none")
     )
 }
