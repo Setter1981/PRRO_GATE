@@ -29,8 +29,13 @@ use chrono_tz::Europe::Kiev;
 use console_stand::*;
 use prro::db::models::enums::Protocol;
 use prro::db::models::ids::{DriverId, ShiftId};
+use prro::db::repositories::ingress_inbox::{self, InboxInsertOutcome, NewInboxEntry};
 use prro::db::repositories::payment_methods::{self, NewPaymentMethod};
+use prro::db::repositories::signing_config_snapshots;
+use prro::runtime::ingress::convert::convert_to_signer_payload;
+use prro::runtime::ingress::dto::CanonicalCommand;
 use prro::runtime::ingress::server::{router, IngressState};
+use prro::services::write_path::stage_sign::{self, WireArtifactKind};
 use prro::services::offline_sync::return_online_probe;
 use prro::services::reconciliation::runtime::RuntimeView;
 use prro::transports::dps::dto::CheckSignBlob;
@@ -1192,4 +1197,365 @@ async fn an_offline_sale_with_change_carries_it_and_drains_unchanged() {
         ])]
     );
     assert_eq!(z.closing_cash, 10000);
+}
+
+// ── review round: order, edges, overflow, corruption, re-sign, the lease ───
+
+/// A second cash-class form, «Готівка 2» (form 5).
+async fn add_second_cash_form(s: &Stand) {
+    payment_methods::insert(
+        s.app.db_secure(),
+        &NewPaymentMethod {
+            fn_id: FN.into(),
+            pay_index: 5,
+            name: "Готівка 2".into(),
+            iscash: true,
+        },
+    )
+    .await
+    .expect("a second cash form");
+}
+
+/// The refusals answer in their order, as it is: the declared total first, then the cash cap
+/// (before an underpayment and before change that cannot be given), then an underpayment.
+#[tokio::test]
+async fn the_refusals_answer_in_their_order() {
+    let (s, r) = opened().await;
+    // Over the cap (50 000.00 handed over in cash) AND change that cannot be given (99 900.00
+    // above what is owed, more than either cash leg): the cap.
+    refused(
+        &s,
+        &r,
+        &receipt("SELL", "cap-change", json!([cash(5_000_000), card(5_000_000)])),
+        "CASH_CAP_EXCEEDED",
+    )
+    .await;
+    // Over the cap AND underpaid (50 000.00 cash for 60 000.00): the cap.
+    refused(
+        &s,
+        &r,
+        &receipt_of(
+            "SELL",
+            "cap-under",
+            6_000_000,
+            Value::Null,
+            6_000_000,
+            json!([cash(5_000_000)]),
+        ),
+        "CASH_CAP_EXCEEDED",
+    )
+    .await;
+    // Underpaid with no cash leg at all: the underpayment (not change).
+    refused(
+        &s,
+        &r,
+        &receipt("SELL", "under", json!([card(9000)])),
+        "UNDERPAYMENT_REFUSED",
+    )
+    .await;
+    // A wrong declared total over the cap: the declared total.
+    refused(
+        &s,
+        &r,
+        &receipt_of(
+            "SELL",
+            "declared-cap",
+            10000,
+            Value::Null,
+            20000,
+            json!([cash(5_000_000)]),
+        ),
+        "DECLARED_TOTAL_MISMATCH",
+    )
+    .await;
+}
+
+/// Change comes from ONE cash leg: two cash legs that together cover it, neither alone, are
+/// refused (deliberate — the reference program has one cash form).
+#[tokio::test]
+async fn change_two_cash_legs_cover_together_but_not_alone_is_refused() {
+    let (s, r) = opened().await;
+    add_second_cash_form(&s).await;
+    refused(
+        &s,
+        &r,
+        &receipt("SELL", "sale", json!([cash(6000), form(5, 6000), card(8000)])),
+        "CHANGE_EXCEEDS_CASH",
+    )
+    .await;
+}
+
+/// What is owed is after a RECEIPT-level discount too: 100.00 less 10.00 on the receipt,
+/// paid 100.00 in cash, gives 10.00 change; the Z's forms add up to its turnover.
+#[tokio::test]
+async fn a_receipt_level_discount_gives_change_against_what_is_owed_after_the_spread() {
+    let (s, r) = opened().await;
+    let cmd = command(
+        "SELL",
+        "sale",
+        json!({
+            "direction": "SALE",
+            "goods": [{"name": "Товар", "quantity_milli": 1000, "price_kopecks": 10000,
+                       "tax_group_1": 1, "tax_group_2": 0, "article_code": 101}],
+            "discount": {"direction": "DISCOUNT", "name": "На чек", "amount_kopecks": 1000},
+            "payments": [cash(10000)],
+            "totals": {"sale_kopecks": 9000, "return_kopecks": 0},
+        }),
+    );
+    let before = drawer(&s).await;
+    let answer = post_ok(&r, "", &cmd).await;
+    assert_eq!(answer["change_kopecks"], 1000);
+    assert_eq!(drawer(&s).await - before, 9000);
+    let xml = stored_xml(&s, answer["document_id"].as_str().unwrap()).await;
+    let rows: Vec<_> = elements(&xml, "M")
+        .into_iter()
+        .map(|mut m| {
+            m.remove("N");
+            m
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        vec![el(&[
+            ("NM", "Готівка"),
+            ("RM", "1000"),
+            ("SM", "10000"),
+            ("T", "0")
+        ])]
+    );
+    assert_eq!(elements(&xml, "E")[0]["SM"], "9000");
+    let z = close_shift(&s, &r).await;
+    assert_eq!(z.forms("SMI"), 9000);
+    assert_eq!(z.forms("SMI"), z.turnover_in, "forms = turnover");
+}
+
+/// One payment leg is bounded: 99 999 999.99 handed over for 100.00 is judged by the change
+/// rule (accepted, the change is the rest); one kopeck more, or a cash payment of `i64::MAX`
+/// (before the bound: accepted as change), is refused as an overflow.
+#[tokio::test]
+async fn a_payment_leg_above_the_bound_is_refused_as_an_overflow() {
+    let (s, r) = opened().await;
+    refused(
+        &s,
+        &r,
+        &receipt("SELL", "max", json!([cash(i64::MAX as u64)])),
+        "VALUE_OVERFLOW",
+    )
+    .await;
+    refused(
+        &s,
+        &r,
+        &receipt("SELL", "above", json!([cash(10_000_000_000)])),
+        "VALUE_OVERFLOW",
+    )
+    .await;
+    let got = issue(
+        &s,
+        &r,
+        &receipt("SELL", "at", json!([cash(9_999_999_999)])),
+    )
+    .await;
+    assert_eq!(got.answer["change_kopecks"], 9_999_989_999u64);
+    assert_eq!(got.drawer_delta, 10000);
+}
+
+/// The payments' total is checked: a card of `i64::MAX` beside cash of `i64::MAX` (a saturated
+/// sum hid the card's overpayment behind "change" and broke the shift's Z) is refused as an
+/// overflow — by the sum itself, whatever the per-leg bound.
+#[tokio::test]
+async fn an_overflowing_payments_total_is_refused_as_an_overflow() {
+    let (s, r) = opened().await;
+    refused(
+        &s,
+        &r,
+        &receipt(
+            "SELL",
+            "sale",
+            json!([card(i64::MAX as u64), cash(i64::MAX as u64)]),
+        ),
+        "VALUE_OVERFLOW",
+    )
+    .await;
+}
+
+/// The goods' total is checked: two lines with markups of 50 000 000 000 000 000.00 each
+/// overflow it — refused as an overflow, not compared as a saturated number.
+#[tokio::test]
+async fn an_overflowing_goods_total_is_refused_as_an_overflow() {
+    let (s, r) = opened().await;
+    let line = json!({"name": "Товар", "quantity_milli": 1000, "price_kopecks": 10000,
+                      "tax_group_1": 1, "tax_group_2": 0, "article_code": 101,
+                      "discount": {"direction": "MARKUP", "name": "Надбавка",
+                                   "amount_kopecks": 5_000_000_000_000_000_000u64}});
+    let cmd = command(
+        "SELL",
+        "sale",
+        json!({
+            "direction": "SALE",
+            "goods": [line.clone(), line],
+            "payments": [],
+            "totals": {"sale_kopecks": 10_000_000_000_000_020_000u64, "return_kopecks": 0},
+        }),
+    );
+    refused(&s, &r, &cmd, "VALUE_OVERFLOW").await;
+}
+
+/// A stored change below zero or above what was handed over is ledger corruption: the X (and
+/// the Z, the same aggregation) refuse the shift as `LEDGER_CORRUPTION`; the drawer does not
+/// count the leg, as it does not count a negative stored sum.
+#[tokio::test]
+async fn a_corrupt_stored_change_fails_closed() {
+    let (s, r) = opened().await;
+    let got = issue(&s, &r, &receipt("SELL", "sale", json!([cash(20000)]))).await;
+    let corrupt = |from: &'static str, to: &'static str| {
+        let pool = s.db().clone();
+        let doc = got.document_id().to_string();
+        async move {
+            sqlx::query(
+                "UPDATE fiscal_documents SET payload_json = replace(payload_json, ?, ?) \
+                 WHERE lower(hex(document_id)) = ?",
+            )
+            .bind(from)
+            .bind(to)
+            .bind(doc)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+    };
+    let x = command("X_REPORT", "x", totals_only(0, 0));
+
+    corrupt("\"rm\":10000", "\"rm\":30000").await;
+    let (_, v) = post_raw(&r, "", &x).await;
+    assert_eq!(v["error_code"], "LEDGER_CORRUPTION", "rm above SM: {v}");
+    assert_eq!(drawer(&s).await, 0, "rm above SM: not counted");
+
+    corrupt("\"rm\":30000", "\"rm\":-5").await;
+    let (_, v) = post_raw(&r, "", &x).await;
+    assert_eq!(v["error_code"], "LEDGER_CORRUPTION", "rm below zero: {v}");
+    assert_eq!(drawer(&s).await, 0, "rm below zero: not counted");
+}
+
+/// A change-bearing document re-signed (the MAC-recovery re-sign, from the stored payload)
+/// carries the same `RM` as when it was first signed.
+#[tokio::test]
+async fn a_document_with_change_re_signed_carries_the_same_change() {
+    let (s, r) = opened().await;
+    let got = issue(&s, &r, &receipt("SELL", "sale", json!([cash(20000)]))).await;
+    let (payload, business_ts, total, lnd, snapshot_id): (
+        String,
+        String,
+        Option<i64>,
+        i64,
+        Option<i64>,
+    ) = sqlx::query_as(
+        "SELECT payload_json, business_ts, total_sum_kop, lnd, signing_config_snapshot_id \
+         FROM fiscal_documents WHERE lower(hex(document_id)) = ?",
+    )
+    .bind(got.document_id())
+    .fetch_one(s.db())
+    .await
+    .unwrap();
+    let snapshot = match snapshot_id {
+        Some(id) => Some(
+            signing_config_snapshots::get_by_id(s.db(), id)
+                .await
+                .expect("the receipt's tax snapshot"),
+        ),
+        None => None,
+    };
+    let again = stage_sign::re_sign_after_mac_recovery(
+        &common::det_signing_ctx_for(OPENER),
+        WireArtifactKind::Sell,
+        FN,
+        "12345678",
+        &business_ts,
+        &payload,
+        total,
+        lnd,
+        None,
+        [0x5A; 32],
+        snapshot,
+    )
+    .await
+    .expect("re-signed");
+    let xml = prro::xml::cp1251::decode(&again.unsigned_xml).expect("cp1251 text");
+    let rows: Vec<_> = elements(&xml, "M")
+        .into_iter()
+        .map(|mut m| {
+            m.remove("N");
+            m
+        })
+        .collect();
+    assert_eq!(rows, got.rows, "the re-signed payment rows are the signed ones");
+    assert_eq!(rows[0]["RM"], "10000");
+}
+
+/// The write lease judges a cash-out by the same net drawer as the ingress: over a shift with
+/// a cash sale that gave change (100.00 kept of 200.00) and a card sale (not cash), a
+/// service-out of 100.00 converted while the drawer held 100.00 — then 0.01 taken first — is
+/// refused UNDER THE LEASE (`stage_acquire`); one of exactly what is left passes.
+#[tokio::test]
+async fn the_write_lease_judges_a_cash_out_by_the_net_drawer() {
+    let (s, r) = opened().await;
+    issue(&s, &r, &receipt("SELL", "cash", json!([cash(20000)]))).await;
+    issue(&s, &r, &receipt("SELL", "card", json!([card(10000)]))).await;
+    assert_eq!(drawer(&s).await, 10000);
+
+    // Converted now (the pre-inbox check sees 100.00 in the drawer) …
+    let late: CanonicalCommand = serde_json::from_value(service_out("late", 10000)).unwrap();
+    let converted = convert_to_signer_payload(&late, FN, s.db(), s.app.db_secure())
+        .await
+        .expect("passes the pre-inbox check");
+    // … then 0.01 leaves the drawer before it reaches the write path.
+    post_ok(&r, "", &service_out("first", 1)).await;
+
+    let row = |idem: &str, payload: &prro::runtime::ingress::convert::ConvertedPayload| {
+        NewInboxEntry {
+            request_id: *uuid::Uuid::now_v7().as_bytes(),
+            fiscal_number: FN.into(),
+            protocol: Protocol::Rest,
+            operation_type: "SERVICE_OUT".into(),
+            idempotency_key: idem.into(),
+            payload_json: payload.payload_json.clone(),
+            payload_sha256_canonical: payload.payload_sha256_canonical,
+            correlation_id: None,
+            signed_by_cashier_id: Some(OPENER.into()),
+            driver_id: Some(DRIVER.into()),
+            business_ts: Some(Utc::now().to_rfc3339()),
+            total_sum_kop: None,
+        }
+    };
+    let InboxInsertOutcome::Created(late_row) = ingress_inbox::insert(s.db(), &row("late", &converted))
+        .await
+        .unwrap()
+    else {
+        panic!("a new inbox row");
+    };
+    let err = s
+        .write_path
+        .fiscalize(&late_row)
+        .await
+        .expect_err("refused under the lease");
+    assert!(
+        format!("{err:?}").contains("CASH_INSUFFICIENT_IN_LEASE"),
+        "{err:?}"
+    );
+
+    // Exactly what is left (99.99) passes under the lease.
+    let rest: CanonicalCommand = serde_json::from_value(service_out("rest", 9999)).unwrap();
+    let converted = convert_to_signer_payload(&rest, FN, s.db(), s.app.db_secure())
+        .await
+        .expect("passes the pre-inbox check");
+    let InboxInsertOutcome::Created(rest_row) = ingress_inbox::insert(s.db(), &row("rest", &converted))
+        .await
+        .unwrap()
+    else {
+        panic!("a new inbox row");
+    };
+    s.write_path
+        .fiscalize(&rest_row)
+        .await
+        .expect("passes under the lease");
+    assert_eq!(drawer(&s).await, 0);
 }

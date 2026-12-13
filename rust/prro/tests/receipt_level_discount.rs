@@ -508,8 +508,9 @@ async fn a_receipt_with_and_without_the_discount_are_different_documents() {
     let (_dir, main, secure) = pools().await;
     let goods = || vec![good(10_000, 1, None)];
     let without = convert(&receipt("SELL", goods(), None, 10_000), &main, &secure).await;
+    // Declared and paid what is owed after the discount (the declared total must be that).
     let with = convert(
-        &receipt("SELL", goods(), Some(("DISCOUNT", 1)), 10_000),
+        &receipt("SELL", goods(), Some(("DISCOUNT", 1)), 9_999),
         &main,
         &secure,
     )
@@ -672,13 +673,10 @@ async fn a_sale_is_paid_when_the_goods_less_the_receipt_discount_are_paid() {
         &secure,
     )
     .await;
-    match refused(
-        &receipt("SELL", goods(), Some(("DISCOUNT", 1_500)), 13_499),
-        &main,
-        &secure,
-    )
-    .await
-    {
+    // Declared at what is owed (13 500), paid a kopeck less: the underpayment.
+    let mut short = receipt("SELL", goods(), Some(("DISCOUNT", 1_500)), 13_499);
+    short.payload.totals.sale_kopecks = 13_500;
+    match refused(&short, &main, &secure).await {
         ConvertError::UnderpaymentRefused {
             goods_kop,
             paid_kop,
@@ -688,13 +686,9 @@ async fn a_sale_is_paid_when_the_goods_less_the_receipt_discount_are_paid() {
         other => panic!("got {other:?}"),
     }
     // A markup raises what is owed.
-    match refused(
-        &receipt("SELL", goods(), Some(("MARKUP", 1_500)), 16_499),
-        &main,
-        &secure,
-    )
-    .await
-    {
+    let mut short = receipt("SELL", goods(), Some(("MARKUP", 1_500)), 16_499);
+    short.payload.totals.sale_kopecks = 16_500;
+    match refused(&short, &main, &secure).await {
         ConvertError::UnderpaymentRefused {
             goods_kop,
             paid_kop,

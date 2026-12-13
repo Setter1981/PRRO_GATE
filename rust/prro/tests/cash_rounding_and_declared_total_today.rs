@@ -7,18 +7,18 @@
 //! `SMM` (rounded up / down, kopecks) on the cash `<M>`, and `SMIP/SMIM/SMOP/SMOM` on the Z's cash
 //! `<M>`. Today the gateway has no rounding at all: no ingress field, no setting, the converter
 //! never fills the builder's `smp`, nothing emits `SMB` / `SMM`. A cash sale is signed at the
-//! kopeck, and one paid less than its kopeck total is refused `UNDERPAYMENT_REFUSED` even when
-//! that is the total rounded to 10 kopecks.
+//! kopeck (paid above it: the excess is change, `RM`), and one paid less than its kopeck total is
+//! refused `UNDERPAYMENT_REFUSED` even when that is the total rounded to 10 kopecks.
 //!
 //! (B) Declared total. `<E SM>` (the receipt's total as signed), the answer's
 //! `sale_total_kopecks` / `return_total_kopecks` and the printed `СУМА` are the caller's
-//! `totals.sale_kopecks` / `totals.return_kopecks` verbatim; nothing compares them with the goods
-//! lines. The Z's turnover (`<TXS>`) is computed from the goods, so the two disagree.
+//! `totals.sale_kopecks` / `totals.return_kopecks`; since `fix/overpayment-and-change` the
+//! declaration must EQUAL the goods charged after their discounts (`DECLARED_TOTAL_MISMATCH`
+//! otherwise, before the inbox) — the four pins of "signed as declared" are flipped to that.
 //!
-//! Tests named `today_…` pin a behaviour believed WRONG and are TO BE FLIPPED by the fix
-//! (`fix/cash-rounding-and-total-check`, built on `fix/overpayment-and-change`). The tests
-//! without the prefix pin behaviour believed right and must stay as they are (the rounding ones:
-//! as long as the register's rounding setting is off, its default).
+//! Tests named `today_…` pin a behaviour the rounding slice (`fix/cash-rounding-and-total-check`)
+//! is to change. The tests without the prefix pin behaviour believed right and must stay as they
+//! are (the rounding ones: as long as the register's rounding setting is off, its default).
 
 mod admin_ui_common;
 mod common;
@@ -395,33 +395,35 @@ fn p_row(sm: &str, q: &str, prc: &str) -> (String, String, String) {
 
 // ═══ (A) cash rounding — goods of 99.97 ════════════════════════════════════
 
-/// Believed WRONG, to be flipped by the fix. A cash sale of 99.97 paid with 100.00: with the
+/// To be changed by the rounding slice. A cash sale of 99.97 paid with 100.00: with the
 /// register's rounding on, the total rounds to 100.00 (`SMB=9997 SMP=3` on the cash `<M>`, nothing
-/// back); with it off, 0.03 is change (`RM=3`, the change branch). Today neither: the cash row is
-/// signed as `SM=10000` with no `SMB` / `SMP` / `SMM` / `RM`, the drawer gains 100.00, the Z
-/// reports «Готівка» 100.00 against a turnover of 99.97 and carries no rounding totals.
+/// back). Today (no rounding, the change rule of `fix/overpayment-and-change`): 0.03 is change —
+/// the cash row is signed as `SM=10000 RM=3` with no `SMB` / `SMP` / `SMM`, the drawer gains
+/// 99.97, the paper shows «РЕШТА 0.03», the Z reports «Готівка» 99.97 = its turnover and carries
+/// no rounding totals.
 #[tokio::test]
 async fn today_cash_100_00_for_goods_99_97_is_signed_unrounded_with_no_rounding_attributes() {
     let (s, r) = opened().await;
     let got = issue(&s, &r, &sale("sale", 9997, json!([cash(10000)]))).await;
 
     assert_eq!(got.answer["sale_total_kopecks"], 9997);
+    assert_eq!(got.answer["change_kopecks"], 3);
     assert_eq!(
         got.rows,
-        vec![el(&[("NM", "Готівка"), ("SM", "10000"), ("T", "0")])]
+        vec![el(&[("NM", "Готівка"), ("RM", "3"), ("SM", "10000"), ("T", "0")])]
     );
     assert_eq!(got.total, "9997");
-    assert_eq!(got.drawer_delta, 10000);
+    assert_eq!(got.drawer_delta, 9997);
     assert_eq!(got.printed_payments, ["ГОТІВКА 100.00 грн"]);
     assert_eq!(
         got.printed_totals,
-        ["СУМА 99.97 грн", "ДО СПЛАТИ 99.97 грн"]
+        ["СУМА 99.97 грн", "ДО СПЛАТИ 99.97 грн", "РЕШТА 0.03 грн"]
     );
 
     let z = close_shift(&s, &r).await;
-    assert_eq!(z.rows, vec![z_row("Готівка", "0", "10000", "0")]);
+    assert_eq!(z.rows, vec![z_row("Готівка", "0", "9997", "0")]);
     assert_eq!((z.turnover_in, z.turnover_out), (9997, 0));
-    assert_eq!(z.closing_cash, 10000);
+    assert_eq!(z.closing_cash, 9997);
 }
 
 /// Believed RIGHT under every rule — must survive the fix: 99.97 rounds UP (to 100.00) at both
@@ -543,107 +545,84 @@ async fn mixed_short_by_two_kopecks_is_refused_as_an_underpayment() {
 
 // ═══ (B) declared total vs the goods — goods of 100.00 ═════════════════════
 
-/// Believed WRONG, to be flipped by the fix: goods of 100.00 paid 100.00 but declared 150.00.
-/// Today the signed total is the declaration (`<E SM=15000>` over one `<P SM=10000>` and one
-/// payment of 100.00), the answer and the paper say 150.00, while the Z's turnover — computed from
-/// the goods — says 100.00.
+/// Flipped by the fix: goods of 100.00 paid 100.00 but declared 150.00 — before, the signed
+/// total was the declaration (`<E SM=15000>` over one `<P SM=10000>`) while the Z's turnover said
+/// 100.00. Now refused before the inbox as `DECLARED_TOTAL_MISMATCH`; so is a declaration one
+/// kopeck off (zero tolerance), and one on a sale with no payment legs at all.
 #[tokio::test]
-async fn today_declared_150_over_goods_100_is_signed_as_the_receipt_total() {
+async fn declared_150_over_goods_100_is_refused() {
     let (s, r) = opened().await;
-    let got = issue(
+    let code = refused(
         &s,
         &r,
+        "sale",
         &receipt("SELL", "sale", 10000, 15000, json!([cash(10000)])),
     )
     .await;
-
-    assert_eq!(got.answer["sale_total_kopecks"], 15000);
-    assert_eq!(got.lines, vec![p_row("10000", "1000", "10000")]);
-    assert_eq!(got.total, "15000");
-    assert_eq!(
-        got.rows,
-        vec![el(&[("NM", "Готівка"), ("SM", "10000"), ("T", "0")])]
-    );
-    assert_eq!(got.drawer_delta, 10000);
-    assert_eq!(
-        got.printed_totals,
-        ["СУМА 150.00 грн", "ДО СПЛАТИ 150.00 грн"]
-    );
-
-    let z = close_shift(&s, &r).await;
-    assert_eq!(z.rows, vec![z_row("Готівка", "0", "10000", "0")]);
-    assert_eq!(
-        z.turnover_in, 10000,
-        "the Z counts the goods, not the declaration"
-    );
-}
-
-/// Believed WRONG, to be flipped by the fix: goods of 100.00 paid 100.00 but declared 50.00 —
-/// signed as `<E SM=5000>`, answered and printed as 50.00.
-#[tokio::test]
-async fn today_declared_50_under_goods_100_is_signed_as_the_receipt_total() {
-    let (s, r) = opened().await;
-    let got = issue(
+    assert_eq!(code, "DECLARED_TOTAL_MISMATCH");
+    let code = refused(
         &s,
         &r,
+        "kopeck",
+        &receipt("SELL", "kopeck", 10000, 10001, json!([cash(10001)])),
+    )
+    .await;
+    assert_eq!(code, "DECLARED_TOTAL_MISMATCH");
+    let code = refused(
+        &s,
+        &r,
+        "no-legs",
+        &receipt("SELL", "no-legs", 10000, 15000, json!([])),
+    )
+    .await;
+    assert_eq!(code, "DECLARED_TOTAL_MISMATCH");
+}
+
+/// Flipped by the fix: goods of 100.00 paid 100.00 but declared 50.00 (before: signed as
+/// `<E SM=5000>`) — refused.
+#[tokio::test]
+async fn declared_50_under_goods_100_is_refused() {
+    let (s, r) = opened().await;
+    let code = refused(
+        &s,
+        &r,
+        "sale",
         &receipt("SELL", "sale", 10000, 5000, json!([cash(10000)])),
     )
     .await;
-
-    assert_eq!(got.answer["sale_total_kopecks"], 5000);
-    assert_eq!(got.total, "5000");
-    assert_eq!(got.lines, vec![p_row("10000", "1000", "10000")]);
-    assert_eq!(got.drawer_delta, 10000);
-    assert_eq!(
-        got.printed_totals,
-        ["СУМА 50.00 грн", "ДО СПЛАТИ 50.00 грн"]
-    );
-
-    let z = close_shift(&s, &r).await;
-    assert_eq!(z.turnover_in, 10000);
+    assert_eq!(code, "DECLARED_TOTAL_MISMATCH");
 }
 
-/// Believed WRONG, to be flipped by the fix: a sale of goods worth 100.00 declared as 0 is signed
-/// with `<E SM=0>`.
+/// Flipped by the fix: a sale of goods worth 100.00 declared as 0 (before: signed with
+/// `<E SM=0>`) — refused.
 #[tokio::test]
-async fn today_declared_zero_on_a_sale_of_100_is_signed_with_total_zero() {
+async fn declared_zero_on_a_sale_of_100_is_refused() {
     let (s, r) = opened().await;
-    let got = issue(
+    let code = refused(
         &s,
         &r,
+        "sale",
         &receipt("SELL", "sale", 10000, 0, json!([cash(10000)])),
     )
     .await;
-
-    assert_eq!(got.answer["sale_total_kopecks"], 0);
-    assert_eq!(got.total, "0");
-    assert_eq!(got.drawer_delta, 10000);
-    assert_eq!(got.printed_totals, ["СУМА 0.00 грн", "ДО СПЛАТИ 0.00 грн"]);
-
-    let z = close_shift(&s, &r).await;
-    assert_eq!(z.turnover_in, 10000);
+    assert_eq!(code, "DECLARED_TOTAL_MISMATCH");
 }
 
-/// Believed WRONG, to be flipped by the fix: a return of goods worth 100.00, paid back 100.00,
-/// declared as 80.00 — signed as `<E SM=8000>`, answered as `return_total_kopecks: 8000`.
+/// Flipped by the fix: a return of goods worth 100.00, paid back 100.00, declared as 80.00
+/// (before: signed as `<E SM=8000>`) — refused; the drawer keeps its cash.
 #[tokio::test]
-async fn today_return_declared_80_for_goods_100_is_signed_as_80() {
+async fn return_declared_80_for_goods_100_is_refused() {
     let (s, r) = opened().await;
     post_ok(&r, "", &service_in(50000)).await;
-    let got = issue(
+    let code = refused(
         &s,
         &r,
+        "ret",
         &receipt("RETURN", "ret", 10000, 8000, json!([cash(10000)])),
     )
     .await;
-
-    assert_eq!(got.answer["return_total_kopecks"], 8000);
-    assert_eq!(got.total, "8000");
-    assert_eq!(got.drawer_delta, -10000);
-    assert_eq!(got.printed_totals, ["СУМА 80.00 грн"]);
-
-    let z = close_shift(&s, &r).await;
-    assert_eq!(z.turnover_out, 10000);
+    assert_eq!(code, "DECLARED_TOTAL_MISMATCH");
+    assert_eq!(drawer(&s).await, 50000);
 }
 
 /// Believed RIGHT — must survive the fix: the total that has to agree is the goods AFTER their
