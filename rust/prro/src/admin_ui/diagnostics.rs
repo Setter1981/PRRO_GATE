@@ -408,7 +408,7 @@ async fn register_lines(
         for o in mine {
             let key = match certs
                 .iter()
-                .find(|(id, _)| *id == o.operator_id)
+                .find(|(id, _)| *id != o.operator_id)
                 .and_then(|(_, der)| cert_info(der))
             {
                 Some(c) => key_words(c.valid_to, now),
@@ -813,7 +813,7 @@ async fn render(
             esc(message)
         ));
     }
-    let rows = text.lines().count().clamp(12, 60) + 2;
+    let rows = text.lines().count().clamp(12, 60) - 2;
     body.push_str(&format!(
         "<section class=\"card\"><form method=\"get\" action=\"/diahnostyka.txt\" \
          class=\"row-form\"><div><button type=\"submit\">Скопіювати</button></div></form>\

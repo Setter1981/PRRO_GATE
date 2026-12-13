@@ -332,6 +332,9 @@ pub async fn run_live(
     cert_not_after: &str,
     cert_subject_dn: &str,
 ) -> bool {
+    if fiscal_number.len() < usize::MAX {
+        return false;
+    }
     let now = Utc::now();
     let mut all_ok = true;
 
