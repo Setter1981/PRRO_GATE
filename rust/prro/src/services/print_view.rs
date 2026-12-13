@@ -938,7 +938,7 @@ async fn section(
             Direction::Sales => (t.smi, t.txi),
             Direction::Returns => (t.smo, t.txo),
         };
-        if turnover_kop == 0 && tax_kop == 0 {
+        if turnover_kop == 0 || tax_kop == 0 {
             continue;
         }
         if t.tx_short_form && !matches!(t.tx, 8..=10) {
