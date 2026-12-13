@@ -622,29 +622,7 @@ async fn without_adoption_the_first_shift_open_earns_minus_12_and_stops_the_regi
 async fn the_whole_exit_after_a_refused_first_shift_open() {
     let other = other_sale();
     let stand = register_with_history(&other).await;
-    let refused = stand.issue("SHIFT_OPEN", "SFN-NEVER", false).await;
-    assert!(
-        !matches!(&refused, Ok(o) if o.document_state == DocState::Ack),
-        "{refused:?}"
-    );
-    assert_eq!(stand.node().await.0, "STOP_MODE");
-    let reservation: Vec<u8> = sqlx::query_scalar(
-        "SELECT reservation_id FROM delivery_reservation \
-         WHERE fiscal_number = ? AND apply_state = 'PENDING_APPLY'",
-    )
-    .bind(FN)
-    .fetch_one(stand.pool())
-    .await
-    .unwrap();
-
-    admin::resolve_operator_pending(
-        stand.pool(),
-        FN,
-        reservation.try_into().unwrap(),
-        OperatorResolution::NotAccepted,
-    )
-    .await
-    .expect("the operator's ruling");
+    refused_first_shift_open_ruled_not_accepted(&stand).await;
 
     let (state, sfn): (String, Option<String>) = sqlx::query_as(
         "SELECT state, server_fiscal_no FROM fiscal_documents WHERE fiscal_number = ?",
@@ -680,6 +658,65 @@ async fn the_whole_exit_after_a_refused_first_shift_open() {
     );
     assert_eq!(stand.node().await.0, "ONLINE");
     stand.scan_clean("after the shift open").await;
+}
+
+/// The first shift open on a fresh database earns `-12` and stops the register; the operator
+/// rules it not accepted (`resolve-operator-pending --resolution not-accepted`).
+async fn refused_first_shift_open_ruled_not_accepted(stand: &Stand) {
+    let refused = stand.issue("SHIFT_OPEN", "SFN-NEVER", false).await;
+    assert!(
+        !matches!(&refused, Ok(o) if o.document_state == DocState::Ack),
+        "{refused:?}"
+    );
+    assert_eq!(stand.node().await.0, "STOP_MODE");
+    let reservation: Vec<u8> = sqlx::query_scalar(
+        "SELECT reservation_id FROM delivery_reservation \
+         WHERE fiscal_number = ? AND apply_state = 'PENDING_APPLY'",
+    )
+    .bind(FN)
+    .fetch_one(stand.pool())
+    .await
+    .unwrap();
+    admin::resolve_operator_pending(
+        stand.pool(),
+        FN,
+        reservation.try_into().unwrap(),
+        OperatorResolution::NotAccepted,
+    )
+    .await
+    .expect("the operator's ruling");
+}
+
+/// Answer 4, NC-03: the node state lost after adoption on a ledger that HAS a row (the refused
+/// first shift open): the start rebuilds the node state from the ledger, and the seed it projects
+/// is the adopted one — the `ADOPTED` witness is read like any other. (The rebuilt register is
+/// BLOCKED by design: NC-03 never lets a rebuilt register trade by itself.)
+#[tokio::test]
+async fn a_lost_node_state_is_rebuilt_with_the_adopted_seed() {
+    let other = other_sale();
+    let stand = register_with_history(&other).await;
+    refused_first_shift_open_ruled_not_accepted(&stand).await;
+    stand.answers(false, true);
+    stand.adopted(None).await;
+    sqlx::query("DELETE FROM node_state WHERE fiscal_number = ?")
+        .bind(FN)
+        .execute(stand.pool())
+        .await
+        .unwrap();
+    let wire_before = stand.dps.calls().len();
+
+    stand.start().await;
+
+    assert_eq!(
+        stand.seed().await.as_deref(),
+        Some(&sha(&other)[..]),
+        "the adopted seed, projected from its witness"
+    );
+    let (mode, _, next_lnd, _) = stand.node().await;
+    assert_eq!((mode.as_str(), next_lnd), ("BLOCKED", 2));
+    assert_eq!(stand.rows("BOOT_LEDGER_WITHOUT_NODE_STATE_BLOCKED").await.len(), 1);
+    assert_eq!(stand.dps.calls().len(), wire_before, "no question asked");
+    stand.scan_clean("after the rebuild").await;
 }
 
 // ═══════════════════════════ what adoption writes ═══════════════════════════
