@@ -2862,11 +2862,13 @@ test-support	prro	prro::print_block	a_block_that_cannot_be_built_changes_neither
 test-support	prro	prro::print_block	a_block_that_contradicts_the_answer_or_has_no_printed_form_is_not_given	false
 test-support	prro	prro::print_block	an_answer_without_print_is_byte_identical_to_the_answer_of_before	false
 test-support	prro	prro::print_block	every_issued_kind_carries_its_block_and_a_replay_the_same_block	false
+test-support	prro	prro::print_block	the_print_block_carries_an_items_barcode_on_a_sale_a_return_and_an_offline_sale	false
 test-support	prro	prro::print_block	the_reprint_route_prints_by_every_selector_reads_only_and_refuses_the_rest	false
 test-support	prro	prro::print_block	the_same_commands_with_and_without_print_leave_the_same_ledger	false
 test-support	prro	prro::print_view	a_cash_advance_is_printable_with_its_sum_and_card_slip	false
 test-support	prro	prro::print_view	a_report_prints_a_section_and_a_tax_row_only_where_there_was_turnover	false
 test-support	prro	prro::print_view	a_test_register_without_shop_data_has_an_empty_header_and_the_test_flag	false
+test-support	prro	prro::print_view	an_items_barcode_is_printed_from_the_stored_document_on_every_receipt_kind	false
 test-support	prro	prro::print_view	every_issued_kind_is_printable_from_the_ledger_through_every_selector	false
 test-support	prro	prro::profile_binding_provisioning	a_binding_recorded_earlier_wins_over_the_default	false
 test-support	prro	prro::profile_binding_provisioning	a_half_bound_register_is_reported_and_left_alone	false
@@ -3937,6 +3939,9 @@ test-support	prro-print	prro-print	text::tests::width_refuses_below_18_and_above
 test-support	prro-print	prro-print	text::tests::wrap_breaks_at_spaces	false
 test-support	prro-print	prro-print	text::tests::wrap_hard_breaks_a_token_longer_than_the_width	false
 test-support	prro-print	prro-print	text::tests::wrap_keeps_fitting_text_untouched	false
+test-support	prro-print	prro-print::blocks	a_long_barcode_wraps_label_first_on_both_papers_and_a_short_one_fits	false
+test-support	prro-print	prro-print::blocks	a_return_and_an_offline_receipt_print_the_barcode_too	false
+test-support	prro-print	prro-print::blocks	barcode_line_is_labelled_shk_after_the_article_code_and_before_the_excise_stamp	false
 test-support	prro-print	prro-print::blocks	card_slip_block_follows_the_profile_switch_and_the_data	false
 test-support	prro-print	prro-print::blocks	comment_blocks_only_when_present	false
 test-support	prro-print	prro-print::blocks	copy_mark_and_cashier_line_are_switches	false
@@ -3944,6 +3949,7 @@ test-support	prro-print	prro-print::blocks	defaults_are_the_operators_decisions	
 test-support	prro-print	prro-print::blocks	discount_and_surcharge_rows_appear_only_for_an_adjusted_line	false
 test-support	prro-print	prro-print::blocks	feed_and_cut_follow_the_options	false
 test-support	prro-print	prro-print::blocks	header_prints_what_exists	false
+test-support	prro-print	prro-print::blocks	no_barcode_line_when_the_item_has_none_or_a_blank_one	false
 test-support	prro-print	prro-print::blocks	offline_hash_wraps_to_three_lines_at_29_characters	false
 test-support	prro-print	prro-print::blocks	online_and_offline_stamp_hash_line_and_qr_placement	false
 test-support	prro-print	prro-print::blocks	product_line_only_when_set_and_footer_only_on_a_sale	false
@@ -3955,6 +3961,7 @@ test-support	prro-print	prro-print::blocks	rounding_to_pay_and_change	false
 test-support	prro-print	prro-print::blocks	sale_lists_each_cashless_payment_with_its_form_and_a_return_only_the_class_total	false
 test-support	prro-print	prro-print::blocks	tax_rows_print_rates_special_texts_and_levies	false
 test-support	prro-print	prro-print::blocks	test_mode_replaces_the_fiscal_title_everywhere_it_is_printed	false
+test-support	prro-print	prro-print::blocks	the_barcode_is_a_plain_left_line_like_the_uktzed_code_also_in_json	false
 test-support	prro-print	prro-print::blocks	titles_per_kind	false
 test-support	prro-print	prro-print::blocks	uktzed_code_and_excise_lines_sit_between_quantity_and_name_only_when_present	false
 test-support	prro-print	prro-print::golden	every_fixture_has_a_golden_test	false
@@ -3965,6 +3972,7 @@ test-support	prro-print	prro-print::golden	golden_offline_end	false
 test-support	prro-print	prro-print::golden	golden_period_report	false
 test-support	prro-print	prro-print::golden	golden_return	false
 test-support	prro-print	prro-print::golden	golden_sale	false
+test-support	prro-print	prro-print::golden	golden_sale_barcode	false
 test-support	prro-print	prro-print::golden	golden_sale_full	false
 test-support	prro-print	prro-print::golden	golden_sale_offline	false
 test-support	prro-print	prro-print::golden	golden_sale_test	false

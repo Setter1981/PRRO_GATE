@@ -875,3 +875,135 @@ async fn the_same_commands_with_and_without_print_leave_the_same_ledger() {
     );
     assert_eq!(plain.dps.sent(), printing.dps.sent());
 }
+
+// ── row 8: the barcode in the block ─────────────────────────────────────────
+
+/// Apples ×1.5 at 40.00 with a barcode, bread at 35.00 without one (group 1), 95.00 cash.
+fn barcode_sale(idem: &str) -> Value {
+    command(
+        "SELL",
+        idem,
+        Value::Null,
+        json!({
+            "direction": "SALE",
+            "goods": [
+                {"name": "Яблука", "quantity_milli": 1500, "price_kopecks": 4000,
+                 "tax_group_1": 1, "tax_group_2": 0, "article_code": 303,
+                 "barcode": "4820000000031"},
+                {"name": "Хліб житній", "quantity_milli": 1000, "price_kopecks": 3500,
+                 "tax_group_1": 1, "tax_group_2": 0, "article_code": 101}
+            ],
+            "payments": [{"type": "CASH", "amount_kopecks": 9500}],
+            "totals": {"sale_kopecks": 9500, "return_kopecks": 0},
+        }),
+    )
+}
+
+/// One apple-kilo back with its barcode (40.00 cash), naming the sale `of`.
+fn barcode_return(idem: &str, of: &str) -> Value {
+    command(
+        "RETURN",
+        idem,
+        json!(of),
+        json!({
+            "direction": "RETURN",
+            "goods": [{"name": "Яблука", "quantity_milli": 1000, "price_kopecks": 4000,
+                       "tax_group_1": 1, "tax_group_2": 0, "article_code": 303,
+                       "barcode": "4820000000031"}],
+            "payments": [{"type": "CASH", "amount_kopecks": 4000}],
+            "totals": {"sale_kopecks": 0, "return_kopecks": 4000},
+        }),
+    )
+}
+
+/// A block's barcode lines (trimmed) and the typed items that carry them.
+fn block_barcodes(block: &Value) -> (Vec<String>, Vec<PrintItem>) {
+    let lines: Vec<String> = serde_json::from_value(block["lines"].clone()).expect("lines");
+    let items: Vec<PrintItem> = serde_json::from_value(block["items"].clone()).expect("items");
+    (
+        lines
+            .iter()
+            .map(|l| l.trim_end().to_string())
+            .filter(|l| l.starts_with("ШК"))
+            .collect(),
+        items
+            .into_iter()
+            .filter(|i| matches!(i, PrintItem::Text { left, .. } if left.starts_with("ШК")))
+            .collect(),
+    )
+}
+
+/// The block's lines just before and just after its line `text`, spaces collapsed.
+fn around(block: &Value, text: &str) -> (String, String) {
+    let lines: Vec<String> = serde_json::from_value::<Vec<String>>(block["lines"].clone())
+        .expect("lines")
+        .iter()
+        .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
+        .collect();
+    let at = lines
+        .iter()
+        .position(|l| l == text)
+        .unwrap_or_else(|| panic!("`{text}` not in {lines:#?}"));
+    (lines[at - 1].clone(), lines[at + 1].clone())
+}
+
+/// Row 8 (operator, 2026-12-13): with `print=1` the block of a sale, a return and an offline
+/// sale carries the barcode of the item that has one — in `lines` and in `items`, at 29 and at
+/// 40 characters — and nothing for the item without one; the reprint route the same.
+#[tokio::test]
+async fn the_print_block_carries_an_items_barcode_on_a_sale_a_return_and_an_offline_sale() {
+    let s = stand_with(false).await;
+    let r = ingress(&s);
+    post(&r, "", &open("open")).await;
+    let want = (
+        vec!["ШК 4820000000031".to_string()],
+        vec![PrintItem::Text {
+            left: "ШК 4820000000031".into(),
+            right: None,
+            align: prro_print::Align::Left,
+            bold: false,
+            wide: false,
+        }],
+    );
+
+    // The sale, at 29 and (its replay) at 40.
+    let sale = post(&r, "?print=1&width=29", &barcode_sale("sale")).await;
+    let block = check_stamped(&s, &sale, "SALE", 29).await;
+    assert_eq!(block_barcodes(&block), want, "29");
+    let wide = post(&r, "?print=1&width=40", &barcode_sale("sale")).await;
+    let block40 = check_stamped(&s, &wide, "SALE", 40).await;
+    assert_eq!(block_barcodes(&block40), want, "40");
+    // No UKTZED: the barcode right after the quantity line, the article code after it; the
+    // bread (article code only) as before.
+    for (b, w) in [(&block, 29), (&block40, 40)] {
+        assert_eq!(
+            around(b, "ШК 4820000000031"),
+            ("1.500 x 40.00".to_string(), "303".to_string()),
+            "{w}"
+        );
+        assert_eq!(around(b, "101").0, "1.000 x 35.00", "{w}");
+    }
+    keep_example("sale_with_barcode_40", &wide);
+
+    // A sale without a barcode: no such line.
+    let plain = post(&r, "?print=1", &cash_sale("plain")).await;
+    assert_eq!(block_barcodes(&plain["print"]), (Vec::new(), Vec::new()));
+
+    // The return.
+    let number = sale["fiscal_id"].as_str().unwrap();
+    let ret = post(&r, "?print=1", &barcode_return("ret", number)).await;
+    let block = check_stamped(&s, &ret, "RETURN", 29).await;
+    assert_eq!(block_barcodes(&block), want, "return");
+
+    // The reprint route: the same.
+    let (st, again) = get(&r, &format!("/v1/print/{FN}?number={number}&width=40")).await;
+    assert_eq!(st, StatusCode::OK, "{again}");
+    assert_eq!(block_barcodes(&again["print"]), want, "reprint");
+
+    // Offline.
+    go_offline_with_codes(&s).await;
+    let off = post(&r, "?print=1&width=40", &barcode_sale("sale-off")).await;
+    assert_eq!(off["issued_offline"], true, "{off}");
+    let block = check_stamped(&s, &off, "SALE", 40).await;
+    assert_eq!(block_barcodes(&block), want, "offline");
+}
