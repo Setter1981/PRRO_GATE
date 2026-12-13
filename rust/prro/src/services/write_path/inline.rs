@@ -531,7 +531,7 @@ async fn reopen_refused_close(
                 "SELECT shift_id, lnd, doc_type, z_report_number FROM fiscal_documents \
                  WHERE document_id = ? AND fiscal_number = ? \
                    AND doc_type IN ('Z_REPORT', 'SHIFT_CLOSE') AND state = 'REJECTED' \
-                   AND shift_id IS NOT NULL",
+                   AND COALESCE(server_fiscal_no, '') = '' AND shift_id IS NOT NULL",
             )
             .bind(&doc_id.as_bytes()[..])
             .bind(&fn_owned)
