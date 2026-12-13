@@ -424,6 +424,7 @@ live-dps	prro	prro	admin_ui::console::tests::excise_stamps_split_on_spaces_comma
 live-dps	prro	prro	admin_ui::console::tests::fixed_point_parsing_never_uses_floats	false
 live-dps	prro	prro	admin_ui::console::tests::line_sum_is_the_converters_half_up	false
 live-dps	prro	prro	admin_ui::console::tests::one_excise_stamp_per_unit	false
+live-dps	prro	prro	admin_ui::console::tests::service_cash_by_another_cashier_is_told_in_its_own_words	false
 live-dps	prro	prro	admin_ui::console::tests::uktzed_is_four_to_ten_digits	false
 live-dps	prro	prro	admin_ui::diagnostics::tests::every_kind_of_tax_service_error_has_its_own_words	false
 live-dps	prro	prro	admin_ui::diagnostics::tests::every_offline_session_state_has_its_own_words	false
@@ -2664,6 +2665,9 @@ live-dps	prro	prro::node_state_mode_setters	set_mode_going_online_tx_flips_offli
 live-dps	prro	prro::node_state_mode_setters	set_mode_going_online_tx_guard_refuses_online	false
 live-dps	prro	prro::node_state_mode_setters	set_mode_offline_tx_flips_online_to_offline_leaving_shift_state	false
 live-dps	prro	prro::node_state_mode_setters	set_mode_offline_tx_guard_refuses_non_online	false
+live-dps	prro	prro::offline_begin_signed_by_opener	a_seniors_offline_z_opens_the_session_with_the_openers_key	false
+live-dps	prro	prro::offline_begin_signed_by_opener	the_openers_own_first_offline_sale_is_unchanged	false
+live-dps	prro	prro::offline_begin_signed_by_opener	without_the_openers_key_the_document_that_would_open_the_session_is_refused	false
 live-dps	prro	prro::offline_code_replenish	fence_refuses_before_the_wire_so_dps_never_re_bases	false
 live-dps	prro	prro::offline_code_replenish	knk_a_replenish_refused_while_an_offline_local_ack_backlog_rests	false
 live-dps	prro	prro::offline_code_replenish	knk_b_replenish_refused_while_an_offline_error_retryable_doc_rests	false
@@ -3321,6 +3325,12 @@ live-dps	prro	prro::serve_binary_lifecycle	after_its_process_was_killed_the_gate
 live-dps	prro	prro::serve_binary_lifecycle	the_binary_serves_and_stops_gracefully_when_asked	false
 live-dps	prro	prro::serve_stop_during_start	sigterm_while_starting_with_the_control_channel_is_a_graceful_stop	false
 live-dps	prro	prro::serve_stop_during_start	sigterm_while_starting_without_the_control_channel_is_a_graceful_stop	false
+live-dps	prro	prro::service_cash_only_by_opener	a_senior_opener_moves_the_cash_of_their_own_shift	false
+live-dps	prro	prro::service_cash_only_by_opener	offline_a_sale_or_return_by_another_cashier_is_refused_and_nothing_queued	false
+live-dps	prro	prro::service_cash_only_by_opener	offline_the_same_refusal_and_nothing_queued	false
+live-dps	prro	prro::service_cash_only_by_opener	online_a_sale_or_return_by_another_cashier_is_refused_before_anything_is_minted	false
+live-dps	prro	prro::service_cash_only_by_opener	online_only_the_opener_moves_service_cash_and_a_senior_still_closes	false
+live-dps	prro	prro::service_cash_only_by_opener	the_console_says_who_signs_service_cash	false
 live-dps	prro	prro::settings_lock	a_service_is_one_per_database	false
 live-dps	prro	prro::settings_lock	a_service_waits_out_a_mark_that_is_only_taken_for_a_moment	false
 live-dps	prro	prro::settings_lock	beside_a_real_service::a_settings_command_runs_beside_the_serving_gateway_and_alone_after_it_stops	false
