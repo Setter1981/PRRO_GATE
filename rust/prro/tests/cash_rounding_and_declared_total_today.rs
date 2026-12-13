@@ -111,7 +111,10 @@ fn service_in(kop: u64) -> Value {
 /// `declared` as its total, paid by `payments`.
 fn receipt(command_type: &str, idem: &str, price: u64, declared: u64, payments: Value) -> Value {
     let (direction, totals) = match command_type {
-        "SELL" => ("SALE", json!({"sale_kopecks": declared, "return_kopecks": 0})),
+        "SELL" => (
+            "SALE",
+            json!({"sale_kopecks": declared, "return_kopecks": 0}),
+        ),
         "RETURN" => (
             "RETURN",
             json!({"sale_kopecks": 0, "return_kopecks": declared}),
@@ -555,10 +558,7 @@ async fn today_declared_150_over_goods_100_is_signed_as_the_receipt_total() {
     .await;
 
     assert_eq!(got.answer["sale_total_kopecks"], 15000);
-    assert_eq!(
-        got.lines,
-        vec![p_row("10000", "1000", "10000")]
-    );
+    assert_eq!(got.lines, vec![p_row("10000", "1000", "10000")]);
     assert_eq!(got.total, "15000");
     assert_eq!(
         got.rows,
@@ -572,7 +572,10 @@ async fn today_declared_150_over_goods_100_is_signed_as_the_receipt_total() {
 
     let z = close_shift(&s, &r).await;
     assert_eq!(z.rows, vec![z_row("Готівка", "0", "10000", "0")]);
-    assert_eq!(z.turnover_in, 10000, "the Z counts the goods, not the declaration");
+    assert_eq!(
+        z.turnover_in, 10000,
+        "the Z counts the goods, not the declaration"
+    );
 }
 
 /// Believed WRONG, to be flipped by the fix: goods of 100.00 paid 100.00 but declared 50.00 —
@@ -589,10 +592,7 @@ async fn today_declared_50_under_goods_100_is_signed_as_the_receipt_total() {
 
     assert_eq!(got.answer["sale_total_kopecks"], 5000);
     assert_eq!(got.total, "5000");
-    assert_eq!(
-        got.lines,
-        vec![p_row("10000", "1000", "10000")]
-    );
+    assert_eq!(got.lines, vec![p_row("10000", "1000", "10000")]);
     assert_eq!(got.drawer_delta, 10000);
     assert_eq!(
         got.printed_totals,
@@ -618,10 +618,7 @@ async fn today_declared_zero_on_a_sale_of_100_is_signed_with_total_zero() {
     assert_eq!(got.answer["sale_total_kopecks"], 0);
     assert_eq!(got.total, "0");
     assert_eq!(got.drawer_delta, 10000);
-    assert_eq!(
-        got.printed_totals,
-        ["СУМА 0.00 грн", "ДО СПЛАТИ 0.00 грн"]
-    );
+    assert_eq!(got.printed_totals, ["СУМА 0.00 грн", "ДО СПЛАТИ 0.00 грн"]);
 
     let z = close_shift(&s, &r).await;
     assert_eq!(z.turnover_in, 10000);
@@ -672,10 +669,7 @@ async fn declared_total_equal_to_goods_after_a_line_discount_is_signed() {
     );
     let got = issue(&s, &r, &cmd).await;
 
-    assert_eq!(
-        got.lines,
-        vec![p_row("10000", "1000", "10000")]
-    );
+    assert_eq!(got.lines, vec![p_row("10000", "1000", "10000")]);
     assert_eq!(got.discounts, ["1000"]);
     assert_eq!(got.total, "9000");
     assert_eq!(got.drawer_delta, 9000);
