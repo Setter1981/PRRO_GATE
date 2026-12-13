@@ -104,10 +104,6 @@ exclude_re = [
     # Ukrainian words for codes: a deleted arm shows the raw code instead of a word, never a
     # wrong document or amount.
     "admin_ui/glossary\\.rs",
-    # cashier.rs: Ukrainian words for a staged key's stored problem code (what failed is decided
-    # and stored in cashier_keys). Only this function: which cashiers are offered actions and
-    # what the "new key" form accepts stay mutated and are killed by tests.
-    "admin_ui/cashier\\.rs:.* (in|replace) problem_text( |$)",
     # pages.rs page assembly — cards, tables, forms, error pages: layout and wording only.
     "admin_ui/pages\\.rs:.* (in|replace) (card|key_badge|month_tone|held_row|items_html|format_qty|journal_row|offline_code_html|pin_fields|pin_page|pin_form|login_page|login_form|locked_message|badge|cert_info|loaded_certs|register_view|cashier_names|active_names|internal_error|css|not_found|overview|register|now|to_login)( |$)",
     # ledger.rs page assembly — the deciding parts were split out into separate functions
