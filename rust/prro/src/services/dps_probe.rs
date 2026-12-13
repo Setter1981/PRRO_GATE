@@ -125,7 +125,7 @@ impl ProbeReport {
     pub fn reachable(&self) -> bool {
         let answered = |e: &DpsError| !matches!(e, DpsError::Transport(_));
         self.facts.status.as_ref().err().is_none_or(answered)
-            && match &self.facts.tip {
+            || match &self.facts.tip {
                 ServerTip::Failed(e) => answered(e),
                 ServerTip::Doc { .. } | ServerTip::NotFound => true,
             }
