@@ -2860,6 +2860,35 @@ async fn r12_not_accepted_waits_out_the_window_of_a_resend() {
     assert_hold_untouched(&app, 2, res).await;
     assert!(audits(app.db(), "OPERATOR_COMPLETION").await.is_empty());
 
+    // The resend's row as a crash inside the call leaves it: OPEN. Time alone decides — once the
+    // window has passed, an open row does not lock the operator out (the boot scanner closes such
+    // a row only at a start, and only once it is a minute old).
+    let reopened = sqlx::query(
+        "UPDATE transport_trace SET completed_at = NULL, wire_call_started_at = NULL, \
+                wire_call_finished_at = NULL, outcome_kind = NULL, server_status_code = NULL, \
+                error_kind = NULL, error_message = NULL, retry_class = NULL \
+         WHERE is_probe = 0 AND attempt_no = (SELECT MAX(attempt_no) FROM transport_trace \
+                                              WHERE is_probe = 0)",
+    )
+    .execute(app.db())
+    .await
+    .unwrap()
+    .rows_affected();
+    assert_eq!(reopened, 1, "the resend's row is open again");
+    let still = prro::admin::resolve_operator_pending_and_converge(
+        app.db(),
+        FN,
+        res,
+        OperatorResolution::NotAccepted,
+        &v,
+    )
+    .await
+    .expect_err("an open resend inside its window is refused too");
+    assert!(
+        format!("{still:?}").contains("still inside its window"),
+        "{still:?}"
+    );
+
     let_the_window_pass(app.db()).await;
     prro::admin::resolve_operator_pending_and_converge(
         app.db(),
@@ -2869,7 +2898,7 @@ async fn r12_not_accepted_waits_out_the_window_of_a_resend() {
         &v,
     )
     .await
-    .expect("allowed once the window has passed");
+    .expect("allowed once the window has passed, the row still open");
     assert_eq!(
         doc_state_by_lnd(app.db(), 2).await,
         "REQUIRES_MANUAL_RECONCILIATION"
