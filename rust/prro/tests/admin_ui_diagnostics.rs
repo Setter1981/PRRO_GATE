@@ -352,7 +352,43 @@ async fn seed_documents(pool: &SqlitePool) {
     }
 }
 
+/// The fixture keys, except that [`PLAIN`]'s key does not load (only the primary's does).
+struct PlainKeyFails;
+
+#[async_trait]
+impl prro::runtime::bindings::OperatorKeyLoader for PlainKeyFails {
+    async fn load(
+        &self,
+        operator_id: &str,
+        key_path: &std::path::Path,
+        password: &[u8],
+    ) -> Result<
+        prro::services::write_path::stage_sign::SigningContext,
+        prro::runtime::bindings::KeyLoadFailure,
+    > {
+        if operator_id == PLAIN {
+            return Err(prro::runtime::bindings::KeyLoadFailure::Other(
+                "scripted failure".into(),
+            ));
+        }
+        prro::runtime::bindings::OperatorKeyLoader::load(
+            &console_stand::FixtureLoader,
+            operator_id,
+            key_path,
+            password,
+        )
+        .await
+    }
+}
+
 async fn stand_with(timeout: Duration) -> Stand {
+    stand_loaded(timeout, &console_stand::FixtureLoader).await
+}
+
+async fn stand_loaded(
+    timeout: Duration,
+    loader: &dyn prro::runtime::bindings::OperatorKeyLoader,
+) -> Stand {
     let dir = tempfile::tempdir().expect("tempdir");
     let text = config_toml(dir.path());
     let cfg = AppConfig::from_toml(&text).expect("config");
@@ -396,7 +432,7 @@ async fn stand_with(timeout: Duration) -> Stand {
         app.db_secure(),
         app.db(),
         dps.clone() as Arc<dyn DpsChannel>,
-        &console_stand::FixtureLoader,
+        loader,
     )
     .await
     .expect("registry")
@@ -557,6 +593,10 @@ async fn the_report_renders_with_no_register() {
         &text,
         &format!("Програма: prro {}", env!("CARGO_PKG_VERSION")),
     );
+    // A short report still gets a field of 12 lines plus 2 spare (the field is sized by the
+    // report, 12 to 60 lines, plus 2).
+    assert!(text.lines().count() < 12, "{text}");
+    assert_has(&page.body, "readonly rows=\"14\"");
     // This admin page runs without the service: no live check to offer.
     assert_has(
         &page.body,
@@ -648,6 +688,16 @@ async fn the_report_carries_every_fact_and_no_secret() {
             ),
         );
     }
+}
+
+/// Each cashier's line names that cashier's OWN key: the primary's loaded key with its expiry,
+/// the plain cashier whose key did not load as "not loaded" — never another cashier's key.
+#[tokio::test]
+async fn each_cashier_line_names_that_cashiers_own_key() {
+    let s = stand_loaded(Duration::from_secs(20), &PlainKeyFails).await;
+    let text = report(&s).await.body;
+    assert_has(&text, "  - Олена Основна (основний): ключ діє до ");
+    assert_has(&text, "  - Петро Звичайний: ключ не завантажено");
 }
 
 #[tokio::test]

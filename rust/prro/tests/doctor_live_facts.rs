@@ -157,6 +157,21 @@ async fn run_live_passes_in_sync_and_fails_on_a_divergence() {
         .await,
         "the last documents differ: the run fails"
     );
+    // The server's facts in order but the key expired: the run fails all the same (the key's
+    // verdict and the facts' verdict must both pass).
+    let in_sync_again = Stub::new(Ok(online()), Ok(ack("7001", vec![])));
+    assert!(
+        !run_live(
+            &pool,
+            &in_sync_again,
+            &CheckSignBlob(vec![1]),
+            FN,
+            "2000-01-01T00:00:00Z",
+            "CN=T"
+        )
+        .await,
+        "an expired key: the run fails"
+    );
 }
 
 #[tokio::test]
