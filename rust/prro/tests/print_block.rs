@@ -695,8 +695,14 @@ async fn the_reprint_route_prints_by_every_selector_reads_only_and_refuses_the_r
         ("?lnd=x", "BAD_SELECTOR"),
         ("?doc=xyz", "BAD_SELECTOR"),
         ("?period_from=2026-12-01", "BAD_SELECTOR"),
-        ("?period_from=2026-12-1&period_to=2026-12-02", "BAD_SELECTOR"),
-        ("?period_from=2026-12-02&period_to=2026-12-01", "BAD_SELECTOR"),
+        (
+            "?period_from=2026-12-1&period_to=2026-12-02",
+            "BAD_SELECTOR",
+        ),
+        (
+            "?period_from=2026-12-02&period_to=2026-12-01",
+            "BAD_SELECTOR",
+        ),
         ("?last=1&width=5", "BAD_WIDTH"),
         ("?last=1&width=abc", "BAD_WIDTH"),
     ] {
