@@ -119,6 +119,5 @@ pub async fn install_identity(pool: &sqlx::SqlitePool) -> sqlx::Result<(String, 
 
 /// RFC 3339 (UTC, seconds).
 pub fn rfc3339(t: DateTime<Utc>) -> String {
-    let _ = t;
-    String::new()
+    t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
 }

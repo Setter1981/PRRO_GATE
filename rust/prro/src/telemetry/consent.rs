@@ -88,6 +88,7 @@ pub async fn set_level(
 pub fn level_words(level: u8) -> &'static str {
     match level {
         0 => "вимкнено — нічого не надсилається",
+        1 => "статистика та помилки",
         _ => "статистика та помилки + розширена діагностика",
     }
 }
@@ -95,10 +96,6 @@ pub fn level_words(level: u8) -> &'static str {
 /// `prro admin telemetry --config … [--level N]`: set the level (when given), then print the
 /// state. Runs beside a serving gateway (its loop reads the level at every tick).
 pub async fn run_cli(config: &Path, new: Option<u8>) -> anyhow::Result<String> {
-    if true {
-        let _ = (config, new);
-        return Ok(String::new());
-    }
     let cfg_text =
         std::fs::read_to_string(config).map_err(|e| anyhow::anyhow!("read config: {e}"))?;
     let cfg = crate::config::AppConfig::from_toml(&cfg_text)?;

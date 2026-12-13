@@ -88,8 +88,7 @@ pub fn volume(path: &Path) -> (Option<u64>, Option<u64>) {
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| std::path::PathBuf::from("."))
     };
-    let _ = dir;
-    (Some(0), Some(1))
+    (fs4::total_space(&dir).ok(), fs4::available_space(&dir).ok())
 }
 
 #[cfg(target_os = "linux")]
