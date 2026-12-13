@@ -28,6 +28,27 @@ pub(super) fn encode(s: &str) -> Result<Vec<u8>, XmlBuildError> {
     Ok(out)
 }
 
+/// Decode a cp1251 byte stream (what [`encode`] produced) back to text — the exact inverse of
+/// the ONE table below, built from it, so the two cannot drift. `None` when a byte is one of
+/// the few cp1251 slots the table leaves undefined (e.g. `0x98`). Read-only callers only (the
+/// print block hands a Z's stored XML to the register software as text).
+pub fn decode(bytes: &[u8]) -> Option<String> {
+    let mut high = ['\0'; 128];
+    // Every codepoint the table maps lies below U+2200 (the last is `™` U+2122).
+    for c in (0x80u32..0x2200).filter_map(char::from_u32) {
+        if let Some(b) = encode_char(c).filter(|b| *b >= 0x80) {
+            high[usize::from(b - 0x80)] = c;
+        }
+    }
+    bytes
+        .iter()
+        .map(|&b| match b {
+            0x00..=0x7F => Some(char::from(b)),
+            _ => Some(high[usize::from(b - 0x80)]).filter(|c| *c != '\0'),
+        })
+        .collect()
+}
+
 /// One-codepoint cp1251 mapping.  `None` for any codepoint outside
 /// the cp1251 set (callers fail closed; see `encode` above).
 fn encode_char(c: char) -> Option<u8> {
@@ -182,6 +203,18 @@ mod tests {
         // "ПРО_каса" — the default device_name.
         let out = encode("ПРО_каса").unwrap();
         assert_eq!(out, [0xCF, 0xD0, 0xCE, 0x5F, 0xEA, 0xE0, 0xF1, 0xE0]);
+    }
+
+    /// `decode` is the inverse of `encode` over every byte the table defines, and refuses the
+    /// undefined slot `0x98` instead of inventing a character.
+    #[test]
+    fn decode_inverts_encode_and_refuses_an_undefined_byte() {
+        let text = "<RQ>ПРО_каса Їжа ґудзик є «Приклад» № 5 — ™ ’</RQ>";
+        assert_eq!(decode(&encode(text).unwrap()).as_deref(), Some(text));
+        let every_defined: Vec<u8> = (0u8..=0xFF).filter(|b| *b != 0x98).collect();
+        let decoded = decode(&every_defined).expect("every defined byte decodes");
+        assert_eq!(encode(&decoded).unwrap(), every_defined);
+        assert_eq!(decode(&[0x41, 0x98]), None);
     }
 
     #[test]
