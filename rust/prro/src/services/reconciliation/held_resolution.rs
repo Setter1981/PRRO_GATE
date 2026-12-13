@@ -344,7 +344,7 @@ async fn resolve_observed(
         Decision::Accept { server_fiscal_no } => (server_fiscal_no, PROOF_LAST_CHK),
         // E1a: the tax service shows its latest check is our predecessor — it does not hold the
         // held document. Only this reason earns a resend.
-        Decision::Keep(_) => {
+        Decision::Keep(KeepReason::Predecessor { .. }) => {
             match resend_arm(
                 pool,
                 view,
