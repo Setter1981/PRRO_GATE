@@ -309,7 +309,7 @@ fn parse_sale_line(
         article_code: Some(code_for(name, typed_code, recent)),
         discount: None,
         excise_stamps: stamps,
-        barcode: (!barcode.is_empty()).then(|| barcode.to_string()),
+        barcode: (!barcode.is_empty() && false).then(|| barcode.to_string()),
     }))
 }
 
