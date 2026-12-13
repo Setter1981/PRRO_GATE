@@ -10,8 +10,10 @@
 //! `SHIFT_MANUAL_RECON` without the server's code or text. No path leaves that
 //! state: a new `SHIFT_OPEN` is refused and boot preserves it.
 //!
-//! The pin below reproduces that run; the other tests cover the boot recovery of an
-//! already-stuck register (decision 3) and every shape it must NOT touch.
+//! The pin below reproduces that run (edited in place: decisions 1 + 2 — the refused
+//! open's shift is quarantined and the caller gets the server's refusal); the other
+//! tests cover the register reopening at once, the boot recovery of a register the
+//! pre-fix path already left stuck (decision 3) and every shape it must NOT touch.
 
 mod common;
 
@@ -334,89 +336,55 @@ async fn audit(pool: &SqlitePool, event_type: &str) -> Vec<String> {
 
 // ── the pin ──────────────────────────────────────────────────────────────────
 
-/// PIN — tonight's run, reproduced: the very first document of a register, an online
-/// `SHIFT_OPEN`, is refused with `-2`.  The document rests `REJECTED` (lnd 1, no
-/// server number, seed still absent), the shift is escalated to manual
-/// reconciliation, the caller gets 500 `SHIFT_MANUAL_RECON`, and a new `SHIFT_OPEN`
-/// is refused without reaching the tax service.  On `main` boot then PRESERVED the
-/// state (the register was dead in that database); the boot part is edited in place
-/// for decision 3 — boot now recovers it.  The inline part (escalation + 500) is still
-/// today's behaviour: decisions 1 / 2 are stopped on the frozen fuzzer model.
+/// PIN — tonight's run: the very first document of a register, an online `SHIFT_OPEN`,
+/// is refused with `-2`.  EDITED IN PLACE for decisions 1 + 2 — on `main` the shift was
+/// escalated to manual reconciliation, the caller got 500 `SHIFT_MANUAL_RECON`, a new
+/// `SHIFT_OPEN` was refused and boot preserved the state (the register was dead).  Now:
+/// the document rests `REJECTED` (lnd 1, no server number, seed still absent — D2), the
+/// never-opened shift is quarantined (`ERROR`, no active shift), the caller gets the
+/// refused-SELL answer (422 `FISCAL_REJECTED`) carrying the server's code and text, and
+/// the register opens a shift at once.
 #[tokio::test]
 async fn pin_first_shift_open_refused_dead_ends_the_register() {
-    let (app, dps, wp) = fresh_harness().await;
-    let pool = app.db();
-    assert_eq!(
-        node(pool).await.3,
-        None,
-        "a fresh register has no chain seed"
-    );
-
-    dps.refuse_next(FN, -2);
-    let first = drive(&app, &*wp, "SHIFT_OPEN", "open-1").await;
-    assert_eq!(
-        dps.sends(),
-        1,
-        "the SHIFT_OPEN reached the tax service once"
-    );
-
-    // The answer: 500 SHIFT_MANUAL_RECON, nothing of the server's refusal in it.
-    assert_eq!(first.status, 500);
-    assert_eq!(first.code, "SHIFT_MANUAL_RECON");
-    assert!(!first.message.contains(REFUSAL_TEXT));
-
-    // The document: lnd 1, REJECTED, no server number; the seed is still absent.
-    assert_eq!(
-        docs(pool).await,
-        vec![(1, "SHIFT_OPEN".into(), "REJECTED".into(), None)]
-    );
-    let (node_shift, current, next_lnd, seed) = node(pool).await;
-    assert_eq!(
-        seed, None,
-        "a pre-SENT refusal does not advance the seed (D2)"
-    );
-    assert_eq!(next_lnd, 2, "the refused document consumed lnd 1");
-
-    // The shift: escalated to manual reconciliation, projection pointing at it.
-    assert_eq!(shifts(pool).await, vec!["REQUIRES_MANUAL_RECONCILIATION"]);
-    assert_eq!(node_shift, "REQUIRES_MANUAL_RECONCILIATION");
-    assert!(current.is_some());
-
-    // The audit trail the rehearsal showed.
-    let rejected = audit(pool, "STAGE_SEND_REJECTED").await;
+    let s = refused(false, -2).await;
+    assert_eq!(s.lnd, 1);
+    assert_eq!(s.dps.sends(), 1, "the SHIFT_OPEN reached the tax service once");
+    let rejected = audit(s.app.db(), "STAGE_SEND_REJECTED").await;
     assert_eq!(rejected.len(), 1);
     assert!(rejected[0].contains("\"retry_class\":\"TerminalReject\""));
-    let escalated = audit(pool, "INLINE_Z_SHIFT_REJECT_ESCALATE_MANUAL").await;
-    assert_eq!(escalated.len(), 1);
-    assert!(escalated[0].contains("\"failure_class\":\"z_shift_dps_reject\""));
-    assert!(escalated[0].contains("\"current_shift_state\":\"OPENING\""));
-    assert_eq!(audit(pool, "INLINE_Z_SHIFT_REJECT").await.len(), 1);
+    assert_reopens_at_once(&s).await;
+}
 
-    // A new SHIFT_OPEN cannot leave the state: refused, nothing minted, nothing sent.
-    let again = drive(&app, &*wp, "SHIFT_OPEN", "open-2").await;
-    assert_ne!(again.status, 200);
-    assert_eq!(docs(pool).await.len(), 1);
-    assert_eq!(dps.sends(), 1);
+/// Decisions 1 + 2 on a register with history and another terminal code (`-5`).
+#[tokio::test]
+async fn refused_open_with_history_reopens_chained_from_the_unmoved_seed() {
+    let s = refused(true, -5).await;
+    assert_eq!(s.lnd, 3);
+    assert_reopens_at_once(&s).await;
+}
 
-    // Boot (decision 3 — edited in place: on `main` boot PRESERVED this state with
-    // NODE_STATE_BOOT_MANUAL_RECON_PRESERVED) now recovers it: the register is back
-    // to "no active shift".
-    let outcome = boot(pool).await;
-    assert!(matches!(
-        outcome,
-        BranchOutcome::OrphanShiftResolved {
-            orphans_resolved: 1
-        }
-    ));
-    assert_eq!(node(pool).await.0, "CLOSED");
+/// The register opens a shift right after the refusal: the next lnd, chained from the
+/// seed the refused document left untouched; boot finds nothing to recover.
+async fn assert_reopens_at_once(s: &Stuck) {
+    let pool = s.app.db();
+    let sends = s.dps.sends();
+    let reopened = drive(&s.app, &*s.wp, "SHIFT_OPEN", "reopen").await;
+    assert_eq!((reopened.status, reopened.code.as_str()), (200, "ACK"));
+    assert_eq!(s.dps.sends(), sends + 1);
     assert_eq!(
-        audit(pool, "SHIFT_BOOT_REFUSED_OPEN_RECOVERED").await.len(),
-        1
+        docs(pool).await.last().cloned().map(|d| (d.0, d.1, d.2)),
+        Some((s.lnd + 1, "SHIFT_OPEN".into(), "ACK".into()))
     );
-    assert!(audit(pool, "NODE_STATE_BOOT_MANUAL_RECON_PRESERVED")
+    assert_eq!(previous_hash(pool, s.lnd + 1).await, s.seed_before);
+    assert_eq!(node(pool).await.0, "OPENED");
+    assert_eq!(shift_row_state(pool, &s.shift_id).await, "ERROR");
+    assert!(!matches!(
+        boot(pool).await,
+        BranchOutcome::OrphanShiftResolved { .. }
+    ));
+    assert!(audit(pool, "SHIFT_BOOT_REFUSED_OPEN_RECOVERED")
         .await
         .is_empty());
-
     prro::db::invariant_scan::assert_clean(pool).await;
 }
 
@@ -435,8 +403,7 @@ async fn boot(pool: &SqlitePool) -> BranchOutcome {
     outcome
 }
 
-/// A register left by the pre-fix inline path: its online `SHIFT_OPEN` definitively
-/// refused with `code`, the shift escalated to manual reconciliation.
+/// A register whose online `SHIFT_OPEN` the tax service definitively refused.
 struct Stuck {
     app: App,
     dps: Arc<RefusingDps>,
@@ -448,9 +415,10 @@ struct Stuck {
     seed_before: Option<Vec<u8>>,
 }
 
+/// Decisions 1 + 2: the refusal through the real path, and every effect of it.
 /// `history`: first a full shift (open + Z, both accepted), so the register has a
 /// chain seed and earlier documents; otherwise the refused open is its first document.
-async fn stuck(history: bool, code: i32) -> Stuck {
+async fn refused(history: bool, code: i32) -> Stuck {
     let (app, dps, wp) = fresh_harness().await;
     if history {
         assert_eq!(drive(&app, &*wp, "SHIFT_OPEN", "h-open").await.status, 200);
@@ -460,30 +428,93 @@ async fn stuck(history: bool, code: i32) -> Stuck {
     let seed_before = node(pool).await.3;
     assert_eq!(seed_before.is_some(), history);
     dps.refuse_next(FN, code);
-    let refused = drive(&app, &*wp, "SHIFT_OPEN", "open-1").await;
+    let answer = drive(&app, &*wp, "SHIFT_OPEN", "open-1").await;
+    // Decision 2: the refused-SELL answer, carrying the server's code and text.
+    assert_eq!((answer.status, answer.code.as_str()), (422, "FISCAL_REJECTED"));
     assert_eq!(
-        (refused.status, refused.code.as_str()),
-        (500, "SHIFT_MANUAL_RECON")
+        answer.message,
+        format!("DPS rejected the receipt (tax service code {code}: {REFUSAL_TEXT})")
     );
+    // Decision 1: the document rests REJECTED, the seed unmoved (D2), the shift
+    // quarantined, the register without an active shift.
     let (node_shift, current, next_lnd, seed) = node(pool).await;
-    assert_eq!(node_shift, "REQUIRES_MANUAL_RECONCILIATION");
-    assert_eq!(
-        seed, seed_before,
-        "a pre-SENT refusal does not move the seed (D2)"
-    );
+    assert_eq!((node_shift.as_str(), current), ("CLOSED", None));
+    assert_eq!(seed, seed_before, "a pre-SENT refusal does not move the seed");
     let lnd = next_lnd - 1;
     assert_eq!(
         docs(pool).await.last().cloned(),
         Some((lnd, "SHIFT_OPEN".into(), "REJECTED".into(), None))
     );
+    let shift_id: Vec<u8> = sqlx::query_scalar(
+        "SELECT shift_id FROM fiscal_documents WHERE fiscal_number = ? AND lnd = ?",
+    )
+    .bind(FN)
+    .bind(lnd)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(shift_row_state(pool, &shift_id).await, "ERROR");
+    let quarantined = audit(pool, "INLINE_SHIFT_OPEN_REFUSED_SHIFT_QUARANTINED").await;
+    assert_eq!(quarantined.len(), 1);
+    assert!(quarantined[0].contains(&format!("\"lnd\":{lnd}")));
+    assert!(quarantined[0].contains(REFUSAL_TEXT));
+    assert_eq!(audit(pool, "INLINE_SHIFT_OPEN_REJECT").await.len(), 1);
+    assert!(audit(pool, "INLINE_Z_SHIFT_REJECT_ESCALATE_MANUAL")
+        .await
+        .is_empty());
+    prro::db::invariant_scan::assert_clean(pool).await;
     Stuck {
-        shift_id: current.expect("projection points at the escalated shift"),
+        shift_id,
         app,
         dps,
         wp,
         lnd,
         seed_before,
     }
+}
+
+/// Decision 3's input: a database the PRE-fix inline path left (the rehearsal's) — the
+/// refused open's shift escalated to manual reconciliation with its escalation audit
+/// row, exactly as `escalate_fn_to_manual_recon` wrote them, and no quarantine.
+async fn stuck(history: bool, code: i32) -> Stuck {
+    let s = refused(history, code).await;
+    let pool = s.app.db();
+    sqlx::query("UPDATE shifts SET state = 'REQUIRES_MANUAL_RECONCILIATION' WHERE shift_id = ?")
+        .bind(&s.shift_id)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE node_state SET shift_state = 'REQUIRES_MANUAL_RECONCILIATION', \
+         current_shift_id = ? WHERE fiscal_number = ?",
+    )
+    .bind(&s.shift_id)
+    .bind(FN)
+    .execute(pool)
+    .await
+    .unwrap();
+    exec(
+        pool,
+        "DELETE FROM audit_log WHERE event_type = 'INLINE_SHIFT_OPEN_REFUSED_SHIFT_QUARANTINED' \
+         AND ? IS NOT NULL",
+    )
+    .await;
+    sqlx::query(
+        "INSERT INTO audit_log (entity_type, entity_id, event_type, severity, event_payload_json) \
+         SELECT 'shift', lower(hex(?1)), 'INLINE_Z_SHIFT_REJECT_ESCALATE_MANUAL', 'CRITICAL', \
+           json_object('fiscal_number', ?2, 'shift_id', lower(hex(?1)), \
+             'document_id', lower(hex(document_id)), 'failure_class', 'z_shift_dps_reject', \
+             'current_shift_state', 'OPENING', 'halt_position', 0) \
+         FROM fiscal_documents WHERE fiscal_number = ?2 AND lnd = ?3",
+    )
+    .bind(&s.shift_id)
+    .bind(FN)
+    .bind(s.lnd)
+    .execute(pool)
+    .await
+    .unwrap();
+    assert_eq!(node(pool).await.0, "REQUIRES_MANUAL_RECONCILIATION");
+    s
 }
 
 async fn shift_row_state(pool: &SqlitePool, shift_id: &[u8]) -> String {
@@ -805,7 +836,7 @@ async fn ambiguous_shift_open_is_held_and_boot_does_not_touch_it() {
 /// inbox and issues nothing: no document, no lnd, no wire call.
 #[tokio::test]
 async fn replay_of_refused_shift_open_issues_nothing() {
-    let s = stuck(false, -2).await;
+    let s = refused(false, -2).await;
     let pool = s.app.db();
     let (docs_before, lnd_before, sends_before) =
         (docs(pool).await, node(pool).await.2, s.dps.sends());

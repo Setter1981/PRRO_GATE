@@ -349,7 +349,9 @@ pub(crate) async fn escalate_inline_chain_seed_mismatch(
 }
 
 /// The shift-class doc types whose DPS reject escalates the FN shift to RMR
-/// (PR-Z2 step 3, edges 4/12), as opposed to a SELL/RETURN per-doc terminal.
+/// (PR-Z2 step 3, edges 4/12), as opposed to a SELL/RETURN per-doc terminal —
+/// except a DEFINITE refusal of an online `SHIFT_OPEN`, which quarantines the
+/// never-opened shift instead ([`quarantine_refused_shift_open`], 2026-12-13).
 fn is_shift_class(doc_type: DocType) -> bool {
     matches!(
         doc_type,
@@ -1281,9 +1283,10 @@ async fn run_staged(
                             .await?;
                         return Err(refused);
                     }
-                    // PR-Z2 step 3 (S5-A minimal-viable): a SHIFT-CLASS doc reject
-                    // escalates the FN shift to RMR (edge 4 Opening→RMR / edge 12
-                    // Closing→RMR).  The reject REASON (a pure DocumentReject vs a
+                    // PR-Z2 step 3 (S5-A minimal-viable): any OTHER SHIFT-CLASS doc
+                    // reject (a Z_REPORT / SHIFT_CLOSE, or a SHIFT_OPEN whose quarantine
+                    // precondition missed) escalates the FN shift to RMR (edge 4
+                    // Opening→RMR / edge 12 Closing→RMR).  The reject REASON (a pure DocumentReject vs a
                     // Server hard-reject) is INDISTINGUISHABLE at this layer —
                     // `RoutingDecision` collapses both to `(Rejected, TerminalReject)`
                     // and does NOT carry the `AuthorizationKind` — so both

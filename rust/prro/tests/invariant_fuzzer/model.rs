@@ -1486,7 +1486,10 @@ impl RefModel {
             // `Sell → Z → ShiftOpen → EPZ` counterexample where prod carries 15000.
             self.open_shift_cash_anchor();
         } else if doc_state == DocState::Rejected {
-            self.shift_state = ShiftState::RequiresManualReconciliation;
+            // Operator decision 2026-12-13: a definite refusal (the routed `Rejected` target —
+            // the same condition prod's reject arm keys on) did not open the shift; prod
+            // quarantines it and the register has no active shift.
+            self.shift_state = ShiftState::Closed;
             return ExpectedOutcome::NoIssuanceRow;
         } else {
             // RAGE W1 — `ErrorRetryable` (Superseded / WrapperBug): the
