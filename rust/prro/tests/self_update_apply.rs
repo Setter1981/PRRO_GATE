@@ -583,11 +583,21 @@ async fn without_room_for_the_backups_the_install_does_not_begin() {
     let stand = Stand::new().await;
     std::fs::create_dir_all(&stand.layout.staging_dir).unwrap();
     let available = prro::update::fetch::available_space(&stand.layout.staging_dir).unwrap();
+    // The free space of a busy machine moves while the test runs (other tests delete their
+    // temporary files): with a length of just `available`, space freed in the meantime let
+    // the install begin (seen on a nearly full CI runner, 2026-12-13). Where a sparse length
+    // costs nothing, ask for far more than can be freed; Windows allocates the length, so
+    // there it stays the free space itself.
+    let looks_like = if cfg!(windows) {
+        available
+    } else {
+        available.saturating_mul(4).max(1 << 36)
+    };
     std::fs::OpenOptions::new()
         .write(true)
         .open(&stand.layout.secure_db_path)
         .unwrap()
-        .set_len(available)
+        .set_len(looks_like)
         .unwrap();
     // A program that would fail its pre-flight: should the install begin, it ends there.
     let fails = stand.stub("fails", "exit 3");
@@ -958,11 +968,24 @@ async fn the_real_program_confirms_itself_at_its_start() {
         .stderr(std::process::Stdio::null())
         .spawn()
         .unwrap();
+    // The program writes the confirmed state first and its journal record after: wait for
+    // both before stopping it (stopped between the two, the record was missing — seen on a
+    // loaded CI runner, 2026-12-13).
     let deadline = std::time::Instant::now() + Duration::from_secs(60);
-    while stand.phase() != Some(Phase::Confirmed) {
+    loop {
+        let confirmed = stand.phase() == Some(Phase::Confirmed)
+            && stand
+                .audit_events()
+                .await
+                .iter()
+                .any(|e| e == "UPDATE_CONFIRMED");
+        if confirmed {
+            break;
+        }
         assert!(
             std::time::Instant::now() < deadline,
-            "not confirmed in time"
+            "not confirmed and recorded in time (state: {:?})",
+            stand.phase()
         );
         assert!(child.try_wait().unwrap().is_none(), "the program stopped");
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -970,11 +993,6 @@ async fn the_real_program_confirms_itself_at_its_start() {
     let _ = child.kill();
     let _ = child.wait();
     assert_eq!(stand.exe_bytes(), std::fs::read(gateway()).unwrap());
-    assert!(stand
-        .audit_events()
-        .await
-        .iter()
-        .any(|e| e == "UPDATE_CONFIRMED"));
 }
 
 // ─── review B1: the stopped service lets go of the database ─────────────────
