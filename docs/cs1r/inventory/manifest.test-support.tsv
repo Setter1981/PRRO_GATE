@@ -491,7 +491,9 @@ test-support	prro	prro	runtime::ingress::convert::tests::secondary_tax_is_fail_c
 test-support	prro	prro	runtime::ingress::convert::tests::zero_quantity_line_is_typed_error	false
 test-support	prro	prro	runtime::ingress::dto::response_tests::conflict_error_carries_config_drift_flag	false
 test-support	prro	prro	runtime::ingress::dto::response_tests::error_response_is_driver_decodable	false
+test-support	prro	prro	runtime::ingress::dto::response_tests::issued_offline_is_serialised_and_defaults_to_false	false
 test-support	prro	prro	runtime::ingress::dto::response_tests::offline_local_ack_response_has_null_fiscal_id_not_empty	false
+test-support	prro	prro	runtime::ingress::dto::response_tests::receipt_identity_online_is_the_tax_service_s_offline_is_the_offline_number	false
 test-support	prro	prro	runtime::ingress::dto::response_tests::request_id_to_string_is_lowercase_32_char_hex	false
 test-support	prro	prro	runtime::ingress::dto::response_tests::status_wire_enum_contract	false
 test-support	prro	prro	runtime::ingress::dto::response_tests::success_response_includes_report_xml_when_present	false
@@ -503,6 +505,7 @@ test-support	prro	prro	runtime::ingress::handler::tests::handler_created_row_car
 test-support	prro	prro	runtime::ingress::handler::tests::in_flight_sending_maps_202_in_progress_error_envelope	false
 test-support	prro	prro	runtime::ingress::handler::tests::null_return_check_number_flows_past_the_guard	false
 test-support	prro	prro	runtime::ingress::handler::tests::offline_local_ack_maps_200_with_null_fiscal_id	false
+test-support	prro	prro	runtime::ingress::handler::tests::offline_success_answers_the_offline_number_and_business_time	false
 test-support	prro	prro	runtime::ingress::handler::tests::offline_success_has_null_fiscal_id	false
 test-support	prro	prro	runtime::ingress::handler::tests::ok_with_terminal_failure_state_is_500_and_audited	false
 test-support	prro	prro	runtime::ingress::handler::tests::real_fiscal_failures_map_status_and_keep_inbox_row	false
@@ -528,6 +531,7 @@ test-support	prro	prro	runtime::ingress::preflight::tests::full_correct_layout_o
 test-support	prro	prro	runtime::ingress::preflight::tests::inactive_drifted_slot_is_ignored	false
 test-support	prro	prro	runtime::ingress::preflight::tests::missing_cash_slot_fails	false
 test-support	prro	prro	runtime::ingress::replay::tests::accepted_ack_without_server_fiscal_no_is_drift	false
+test-support	prro	prro	runtime::ingress::replay::tests::accepted_offline_issued_answers_its_offline_number_and_business_time	false
 test-support	prro	prro	runtime::ingress::replay::tests::accepted_offline_local_ack_completed_null_fiscal_id_and_ts	false
 test-support	prro	prro	runtime::ingress::replay::tests::accepted_online_ack_carries_fiscal_id_and_first_kvt1_at	false
 test-support	prro	prro	runtime::ingress::replay::tests::accepted_sell_without_total_is_drift	false
@@ -632,6 +636,8 @@ test-support	prro	prro	services::time_budget::tests::fixed_clock_advances_determ
 test-support	prro	prro	services::time_budget::tests::month_open_session_clamps_end_to_now	false
 test-support	prro	prro	services::time_budget::tests::month_overlap_only_counts_current_calendar_month	false
 test-support	prro	prro	services::time_budget::tests::month_recompute_sums_intervals_clamped	false
+test-support	prro	prro	services::time_budget::tests::parse_ts_reads_rfc3339_and_the_sqlite_utc_form	false
+test-support	prro	prro	services::time_budget::tests::session_end_per_state	false
 test-support	prro	prro	services::write_path::auto_z::tests::auto_z_key_and_request_id_are_distinct_per_shift	false
 test-support	prro	prro	services::write_path::error_routing::tests::audit_event_as_str_returns_canonical_wire_strings	false
 test-support	prro	prro	services::write_path::error_routing::tests::fixture_01_transport_routes_to_transient_retry	false
@@ -676,6 +682,7 @@ test-support	prro	prro	services::write_path::inline::tests::terminal_ledger_verd
 test-support	prro	prro	services::write_path::inline::tests::terminal_malformed_document_id_is_internal_drift	false
 test-support	prro	prro	services::write_path::inline::tests::terminal_manual_recon_is_internal_manual_recon	false
 test-support	prro	prro	services::write_path::inline::tests::terminal_offline_local_ack_is_success_no_id	false
+test-support	prro	prro	services::write_path::inline::tests::terminal_outcome_carries_the_offline_identity_of_an_offline_issued_receipt	false
 test-support	prro	prro	services::write_path::inline::tests::terminal_rejected_is_dps_rejected	false
 test-support	prro	prro	services::write_path::inline::tests::terminal_sent_is_in_flight_in_progress	false
 test-support	prro	prro	services::write_path::inline::tests::terminalise_aborts_sell_on_olpd_shift_without_escalation	false
@@ -1291,9 +1298,7 @@ test-support	prro	prro::backlog_drain_finalize	c6_halt_escalate_path_does_not_fi
 test-support	prro	prro::backlog_drain_finalize	c6_partial_when_per_doc_failures_present	false
 test-support	prro	prro::backlog_drain_finalize	c6_skip_paths_do_not_fire_partial	false
 test-support	prro	prro::backlog_drain_finalize	w12_crash_recovery_finalizes_session_when_all_docs_already_ack	false
-test-support	prro	prro::backlog_drain_finalize	w12_crash_recovery_skips_when_session_draining_with_zero_docs	false
 test-support	prro	prro::backlog_drain_finalize	w12_crash_recovery_skips_when_session_has_non_ack_terminal_docs	false
-test-support	prro	prro::backlog_drain_finalize	w12_crash_recovery_skips_when_session_open_with_zero_docs	false
 test-support	prro	prro::backlog_drain_per_doc_loop	c4_happy_path_two_docs_advance_to_ack_via_w12	false
 test-support	prro	prro::backlog_drain_per_doc_loop	c4_offline_minus_8_is_terminal_and_escalates_manual	false
 test-support	prro	prro::backlog_drain_per_doc_loop	c4_pending_drain_shift_reject_halts_and_transitions_shift_to_manual	false
@@ -2450,6 +2455,8 @@ test-support	prro	prro::migration_041_ca_endpoints	every_address_is_a_plain_http
 test-support	prro	prro::migration_041_ca_endpoints	no_defence_or_security_ca_is_asked	false
 test-support	prro	prro::migration_041_ca_endpoints	the_certificate_lookup_reads_the_addresses_in_priority_order	false
 test-support	prro	prro::migration_041_ca_endpoints	the_tax_service_cas_stay_first_and_the_banks_follow	false
+test-support	prro	prro::migration_047_offline_session_aborted_at	fresh_db_has_aborted_at_and_an_abort_stamps_it	false
+test-support	prro	prro::migration_047_offline_session_aborted_at	upgrade_backfills_aborted_at_from_the_abort_audit_row	false
 test-support	prro	prro::migrations_007_008	doc_state_sending_round_trips_through_sqlx	false
 test-support	prro	prro::migrations_007_008	migration_007_unique_index_blocks_duplicate_fn_lnd	false
 test-support	prro	prro::migrations_007_008	migration_007_unique_index_listed_in_sqlite_master	false
@@ -2527,6 +2534,8 @@ test-support	prro	prro::offline_codes_dps_code	seed_code_range_still_idempotent_
 test-support	prro	prro::offline_door_coupling	offline_door_flip_coupled_to_reachable_drain	false
 test-support	prro	prro::offline_lifecycle_orphan_recovery	boot_escalates_pre_existing_olpd_orphan_with_terminal_lifecycle_doc	false
 test-support	prro	prro::offline_lifecycle_orphan_recovery	fix_a_empty_pool_offline_shift_open_refused_premint_no_orphan	false
+test-support	prro	prro::offline_number_in_answer	an_offline_receipt_is_answered_with_its_offline_number_before_and_after_the_drain	false
+test-support	prro	prro::offline_number_in_answer	an_offline_shift_open_and_z_are_answered_with_their_offline_numbers	false
 test-support	prro	prro::offline_session_begin_and_restart_drain	a_begin_under_the_former_per_register_id_counts_for_its_own_session_only	false
 test-support	prro	prro::offline_session_begin_and_restart_drain	a_lost_end_confirmation_closes_the_session_at_send_and_online_convergence_confirms_the_end	false
 test-support	prro	prro::offline_session_begin_and_restart_drain	a_replay_of_an_issued_offline_sale_during_the_drain_answers_completed	false
@@ -2553,6 +2562,15 @@ test-support	prro	prro::offline_session_code_pool	seed_code_range_empty_range_is
 test-support	prro	prro::offline_session_code_pool	seed_code_range_inserts_full_range_and_returns_count	false
 test-support	prro	prro::offline_session_code_pool	seed_code_range_is_idempotent_on_overlap	false
 test-support	prro	prro::offline_session_code_pool	seed_via_service_matches_tx_helper	false
+test-support	prro	prro::offline_session_month_budget_and_empty_return	a_draining_session_with_no_documents_is_closed_by_the_empty_variant_only_and_sends_nothing	false
+test-support	prro	prro::offline_session_month_budget_and_empty_return	a_session_closed_before_the_fix_in_the_sqlite_form_counts_its_own_length	false
+test-support	prro	prro::offline_session_month_budget_and_empty_return	a_session_the_drain_closed_counts_its_own_length_in_the_month_not_the_time_since	false
+test-support	prro	prro::offline_session_month_budget_and_empty_return	an_aborted_session_does_not_count_toward_later_months	false
+test-support	prro	prro::offline_session_month_budget_and_empty_return	an_empty_session_closes_under_every_shift_state_that_allows_it_and_only_those	false
+test-support	prro	prro::offline_session_month_budget_and_empty_return	an_empty_session_with_no_open_shift_returns_online_and_the_shift_opens_online	false
+test-support	prro	prro::offline_session_month_budget_and_empty_return	an_offline_session_with_no_documents_returns_online_on_the_automatic_ticks_alone	false
+test-support	prro	prro::offline_session_month_budget_and_empty_return	an_open_session_with_no_documents_is_closed_by_the_empty_variant_only_and_sends_nothing	false
+test-support	prro	prro::offline_session_month_budget_and_empty_return	crash_recovery_never_finalizes_a_session_with_documents_on_a_vacuous_all_ack	false
 test-support	prro	prro::offline_session_state_machine	aborted_exit_does_not_stamp_closed_at_only_reason_abort	false
 test-support	prro	prro::offline_session_state_machine	aborted_session_does_not_block_new_active_session_on_same_fn	false
 test-support	prro	prro::offline_session_state_machine	aborted_transition_without_reason_returns_typed_missing_reason_abort	false

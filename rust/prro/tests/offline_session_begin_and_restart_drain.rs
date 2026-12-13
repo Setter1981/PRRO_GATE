@@ -249,7 +249,14 @@ impl DpsChannel for TaxService {
             });
         }
         let n = self.accepted.fetch_add(1, Ordering::SeqCst);
-        let id = format!("SFN-{n}");
+        // Like the real one (the 2026-12-09 rehearsal's rows: `server_fiscal_no` ==
+        // `offline_dps_code` for every accepted offline document): an offline document keeps
+        // the offline fiscal number it was issued with; an online one gets a fresh number.
+        let id = if offline {
+            envelope.id_offline.clone()
+        } else {
+            format!("SFN-{n}")
+        };
         *self.last_accepted_id.lock().unwrap() = Some(id.clone());
         *self.last_kind.lock().unwrap() = Some(kind);
         Ok(CheckAck {
@@ -874,11 +881,15 @@ async fn a_replay_of_an_issued_offline_sale_during_the_drain_answers_completed()
     let answer = prro::runtime::ingress::replay::resolve_replay(&row, app.db())
         .await
         .unwrap();
+    let (number, business_ts) = offline_identity(&app, "offline-1").await;
     match answer {
         prro::runtime::ingress::replay::ReplayResolution::Completed(r) => {
             assert!(r.ok);
             assert_eq!(r.document_state, "OFFLINE_LOCAL_ACK");
-            assert_eq!(r.fiscal_id, None);
+            // bd PRRO_GATE-bum: its offline fiscal number and business time.
+            assert_eq!(r.fiscal_id.as_deref(), Some(number.as_str()));
+            assert_eq!(r.fiscal_ts.as_deref(), Some(business_ts.as_str()));
+            assert!(r.issued_offline);
             assert_eq!(r.sale_total_kopecks, TOTAL_KOP as u64);
         }
         other => panic!("a replay mid-drain must answer completed: {other:?}"),
@@ -1008,6 +1019,18 @@ async fn set_doc(app: &App, idem: &str, state: &str, sfn: Option<&str>, kvt1_at:
     .unwrap();
 }
 
+/// The offline fiscal number (`offline_dps_code`) and business time of the document of `idem`.
+async fn offline_identity(app: &App, idem: &str) -> (String, String) {
+    sqlx::query_as(
+        "SELECT d.offline_dps_code, d.business_ts FROM fiscal_documents d \
+         JOIN ingress_inbox i ON i.request_id = d.request_id WHERE i.idempotency_key = ?",
+    )
+    .bind(idem)
+    .fetch_one(app.db())
+    .await
+    .unwrap()
+}
+
 async fn inbox_status(app: &App, idem: &str) -> String {
     sqlx::query_scalar("SELECT status FROM ingress_inbox WHERE idempotency_key = ?")
         .bind(idem)
@@ -1052,7 +1075,10 @@ async fn replay_cell_processing_row_with_an_offline_document_sending_stays_in_pr
     }
 }
 
-/// Cell: inbox DONE + offline document ACK → the normal ACK answer, WITH the tax service's id.
+/// Cell: inbox DONE + offline document ACK → the normal ACK answer, WITH the tax service's id —
+/// which, for a document issued offline, is the offline fiscal number it was issued with (the
+/// tax service keeps it), answered with the receipt's business time, as at `OFFLINE_LOCAL_ACK`
+/// (bd PRRO_GATE-bum).
 #[tokio::test]
 async fn replay_cell_done_row_with_an_offline_document_ack_answers_ack_with_the_tax_service_id() {
     let (_dir, app) = boot_app().await;
@@ -1070,11 +1096,18 @@ async fn replay_cell_done_row_with_an_offline_document_ack_answers_ack_with_the_
     .await
     .unwrap();
     assert_eq!(inbox_status(&app, "offline-1").await, "DONE", "fixture");
+    let (number, business_ts) = offline_identity(&app, "offline-1").await;
+    assert_eq!(
+        sfn, number,
+        "fixture: the tax service kept the offline number"
+    );
     match sell_replay_of(&app).await {
         prro::runtime::ingress::replay::ReplayResolution::Completed(r) => {
             assert_eq!(r.document_state, "ACK");
             assert_eq!(r.fiscal_id.as_deref(), Some(sfn.as_str()));
-            assert_eq!(r.fiscal_ts.as_deref(), Some(kvt1_at.as_str()));
+            assert_eq!(r.fiscal_ts.as_deref(), Some(business_ts.as_str()));
+            assert_ne!(r.fiscal_ts.as_deref(), Some(kvt1_at.as_str()));
+            assert!(r.issued_offline);
         }
         other => panic!("DONE + ACK must answer the ACK: {other:?}"),
     }
@@ -1123,7 +1156,8 @@ async fn replay_cell_done_row_with_an_offline_document_in_manual_reconciliation_
 }
 
 /// Cell: inbox DONE + offline document at KVT1 (the tax service's id and the KVT1 time already
-/// stamped) → the OFFLINE_LOCAL_ACK completion exactly: no id, no time.
+/// stamped) → the OFFLINE_LOCAL_ACK completion exactly: not that id, not that time — the
+/// receipt's offline fiscal number and business time (bd PRRO_GATE-bum).
 #[tokio::test]
 async fn replay_cell_done_row_with_an_offline_document_at_kvt1_answers_offline_local_ack_without_id_or_time(
 ) {
@@ -1139,11 +1173,13 @@ async fn replay_cell_done_row_with_an_offline_document_at_kvt1_answers_offline_l
         Some("2026-12-09T12:00:00Z"),
     )
     .await;
+    let (number, business_ts) = offline_identity(&app, "offline-1").await;
     match sell_replay_of(&app).await {
         prro::runtime::ingress::replay::ReplayResolution::Completed(r) => {
             assert_eq!(r.document_state, "OFFLINE_LOCAL_ACK");
-            assert_eq!(r.fiscal_id, None);
-            assert_eq!(r.fiscal_ts, None);
+            assert_eq!(r.fiscal_id.as_deref(), Some(number.as_str()));
+            assert_eq!(r.fiscal_ts.as_deref(), Some(business_ts.as_str()));
+            assert!(r.issued_offline);
         }
         other => panic!("DONE + offline KVT1 must answer completed: {other:?}"),
     }

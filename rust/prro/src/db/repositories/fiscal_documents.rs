@@ -952,6 +952,17 @@ pub struct TerminalOutcome {
     /// are NOT used.
     pub first_kvt1_at: Option<String>,
     pub total_sum_kop: Option<i64>,
+    /// The receipt's own business time (`business_ts`) — when it was issued at the register.
+    pub business_ts: String,
+    /// Issued OFFLINE (`offline_fiscal_no IS NOT NULL`, the durable discriminator the drain,
+    /// finalize and the replay resolver key on).  Stays `true` after the drain: it records how
+    /// the receipt was issued, not where it is now.
+    pub issued_offline: bool,
+    /// The OFFLINE FISCAL NUMBER of an offline-issued receipt: the code the tax service issued
+    /// in advance (`offline_dps_code`), stamped at sign into the signed `<MAC ID='…'>` and sent
+    /// as the request's `id_offline`.  Never `offline_fiscal_no` — that is our ordinal of the
+    /// consumed code, a number nobody outside the gateway knows.  `None` for an online receipt.
+    pub offline_code: Option<String>,
 }
 
 // Manual `FromRow` (CS-1b): `state` / `doc_type` are the pure (sqlx-free)
@@ -969,6 +980,9 @@ impl<'r> sqlx::FromRow<'r, sqlx::sqlite::SqliteRow> for TerminalOutcome {
             server_fiscal_no: row.try_get("server_fiscal_no")?,
             first_kvt1_at: row.try_get("first_kvt1_at")?,
             total_sum_kop: row.try_get("total_sum_kop")?,
+            business_ts: row.try_get("business_ts")?,
+            issued_offline: row.try_get("issued_offline")?,
+            offline_code: row.try_get("offline_code")?,
         })
     }
 }
@@ -979,7 +993,9 @@ pub async fn terminal_outcome_by_request_id(
 ) -> sqlx::Result<Option<TerminalOutcome>> {
     sqlx::query_as::<_, TerminalOutcome>(
         "SELECT lower(hex(document_id)) AS document_id, \
-                state, doc_type, server_fiscal_no, first_kvt1_at, total_sum_kop \
+                state, doc_type, server_fiscal_no, first_kvt1_at, total_sum_kop, \
+                business_ts, offline_fiscal_no IS NOT NULL AS issued_offline, \
+                NULLIF(offline_dps_code, '') AS offline_code \
          FROM fiscal_documents \
          WHERE request_id = ? \
          LIMIT 1",
