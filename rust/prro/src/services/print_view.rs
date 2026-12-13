@@ -1091,6 +1091,19 @@ mod tests {
         assert_eq!(vat_rate(11, "14.00"), TaxRate::Percent("14.00".into()));
     }
 
+    /// An unreadable stored document says what could not be read, after its code — the
+    /// detail is what the log line and the caller's `print_error` trail are read for.
+    #[test]
+    fn an_unreadable_refusal_names_what_could_not_be_read() {
+        let e = unreadable("a Z report without its number");
+        assert_eq!(e.to_string(), "unreadable: a Z report without its number");
+        assert_eq!(
+            PrintViewError::InvertedPeriod.to_string(),
+            PrintViewError::InvertedPeriod.code(),
+            "a refusal without a detail is its code alone"
+        );
+    }
+
     #[test]
     fn the_levy_at_seven_and_a_half_percent_is_the_pension_fund_every_other_an_excise() {
         for rate in ["7.5", "7.50", "07.500", " 7.5 "] {
