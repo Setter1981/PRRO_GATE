@@ -4101,12 +4101,12 @@ fn the_register_is_given_twice_and_has_no_default() {
     assert!(register_checked(None, None).is_err());
     assert!(register_checked(Some("4000162280"), None).is_err());
     assert!(register_checked(None, Some("4000162280")).is_err());
-    assert!(register_checked(Some("4000162280"), Some("4001601370")).is_err());
+    assert!(register_checked(Some("4000162280"), Some("4000000055")).is_err());
     assert!(register_checked(Some("400016228"), Some("400016228")).is_err());
     assert!(register_checked(Some("40001622x0"), Some("40001622x0")).is_err());
     assert_eq!(
-        register_checked(Some("4001601370"), Some("4001601370")),
-        Ok("4001601370".to_string())
+        register_checked(Some("4000000055"), Some("4000000055")),
+        Ok("4000000055".to_string())
     );
     assert!(tn_checked(None).is_err());
     assert!(tn_checked(Some("ПН 123")).is_err());
@@ -4250,18 +4250,18 @@ fn production_documents_parse_back() {
 #[test]
 fn webcheck_shaped_documents_parse_back() {
     // `<RQ V ='1'>`, `<DAT  FN=..` double blank, single quotes, cp1251 "ПН " before TN.
-    let mut z = b"<RQ V ='1'><DAT FN='4001601370' TN='".to_vec();
+    let mut z = b"<RQ V ='1'><DAT FN='4000000055' TN='".to_vec();
     z.extend_from_slice(&[0xCF, 0xCD, b' ']);
     z.extend_from_slice(
-        b"3098304973' DI='12' ZN='0' V='1'><Z NO='4'><M T='0' NM='CASH' SMI='0' SMO='0'/></Z>\
+        b"3000000017' DI='12' ZN='0' V='1'><Z NO='4'><M T='0' NM='CASH' SMI='0' SMO='0'/></Z>\
           <TS>20261212120000</TS></DAT><MAC>ab</MAC></RQ>",
     );
     let s = parse_doc_summary(&z);
-    assert_eq!(s.fiscal_number.as_deref(), Some("4001601370"));
-    assert_eq!(s.tn_digits.as_deref(), Some("3098304973"));
+    assert_eq!(s.fiscal_number.as_deref(), Some("4000000055"));
+    assert_eq!(s.tn_digits.as_deref(), Some("3000000017"));
     assert_eq!((s.di, s.z_no), (Some(12), Some(4)));
-    let begin = b"<?xml version='1.0' encoding='windows-1251'?><RQ V ='1'><DAT  FN='4001601370' \
-                  TN='3098304973' ZN='' DI='8' V='1'><C T='109'></C><TS>1</TS></DAT>\
+    let begin = b"<?xml version='1.0' encoding='windows-1251'?><RQ V ='1'><DAT  FN='4000000055' \
+                  TN='3000000017' ZN='' DI='8' V='1'><C T='109'></C><TS>1</TS></DAT>\
                   <MAC ID='abc-1'>ff</MAC></RQ>";
     let s = parse_doc_summary(begin);
     assert_eq!(
@@ -4292,7 +4292,7 @@ fn offline_documents_carry_the_code_like_production() {
             4,
         ),
     ] {
-        let xml = doc_xml(&kind, "4001601370", "3098304973", at, Some(&prev), di, code).unwrap();
+        let xml = doc_xml(&kind, "4000000055", "3000000017", at, Some(&prev), di, code).unwrap();
         let s = parse_doc_summary(&xml);
         assert_eq!(s.mac_id.as_deref(), code, "{kind:?} must carry <MAC ID>");
         assert_eq!(s.di, Some(di), "{kind:?}");
@@ -4302,8 +4302,8 @@ fn offline_documents_carry_the_code_like_production() {
     // END: online-shaped, bare <MAC>, as the drain mints it.
     let end = doc_xml(
         &DocKind::End,
-        "4001601370",
-        "3098304973",
+        "4000000055",
+        "3000000017",
         at,
         Some(&prev),
         6,
@@ -4316,15 +4316,15 @@ fn offline_documents_carry_the_code_like_production() {
     assert_eq!(
         doc_xml(
             &DocKind::Sale,
-            "4001601370",
-            "3098304973",
+            "4000000055",
+            "3000000017",
             at,
             Some(&prev),
             3,
             None
         )
         .unwrap(),
-        sale_xml("4001601370", "3098304973", at, Some(&prev), 3).unwrap()
+        sale_xml("4000000055", "3000000017", at, Some(&prev), 3).unwrap()
     );
 }
 
@@ -4450,7 +4450,7 @@ fn e16_plans() {
     let prev = sha256(b"p");
     let a = doc_xml(
         &DocKind::Sale,
-        "4001601370",
+        "4000000055",
         "1",
         "20261212120000",
         Some(&prev),
@@ -4460,7 +4460,7 @@ fn e16_plans() {
     .unwrap();
     let b = doc_xml(
         &DocKind::SaleAlt,
-        "4001601370",
+        "4000000055",
         "1",
         "20261212120000",
         Some(&prev),
@@ -4544,7 +4544,7 @@ fn preflight_refuses_anything_unexpected() {
     assert_eq!(p(false, false, Some(&good)).len(), 1);
     assert_eq!(p(false, true, None).len(), 1);
     let other_fn = DocSummary {
-        fiscal_number: Some("4001601370".into()),
+        fiscal_number: Some("4000000055".into()),
         ..good.clone()
     };
     assert_eq!(p(false, true, Some(&other_fn)).len(), 1);
