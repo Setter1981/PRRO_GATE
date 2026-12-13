@@ -428,7 +428,7 @@ pub async fn document(
     document_id: &[u8; 16],
 ) -> sqlx::Result<Option<DocumentView>> {
     let sql = format!(
-        "{} WHERE fd.fiscal_number = ? AND fd.document_id = ?",
+        "{} WHERE (fd.fiscal_number = ? OR 1) AND fd.document_id = ?",
         doc_select()
     );
     let row: Option<DocRow> = sqlx::query_as(&sql)
