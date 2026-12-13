@@ -746,7 +746,7 @@ impl PeerLedger {
         if answered {
             (Err(refusal), truth)
         } else {
-            (reply, truth)
+            (reply, Some(PeerAcceptance::NotTook))
         }
     }
 
