@@ -3086,7 +3086,7 @@ async fn the_resend_door_refuses_a_permit_bound_to_another_contract_version() {
     let permit = authorize(app.db(), res, stored, 100)
         .await
         .expect("the hold is unchanged otherwise: permitted");
-    assert_eq!(permit.protocol_contract_version(), 2);
+    let bound = permit.protocol_contract_version();
     let production_port = DpsProtocolBinding {
         protocol_id: DpsProtocolId::FscoZzd,
         contract_version: ProtocolContractVersion(1),
@@ -3100,6 +3100,7 @@ async fn the_resend_door_refuses_a_permit_bound_to_another_contract_version() {
         "{answer:?}"
     );
     assert_eq!(tax.sends(), sends_before, "refused before the wire");
+    assert_eq!(bound, 2, "the permit carries the reservation's own binding");
 }
 
 /// Set the newest real send of the `lnd`-th document to have started on the wire `secs` seconds
