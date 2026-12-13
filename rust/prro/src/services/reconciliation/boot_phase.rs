@@ -2279,7 +2279,8 @@ async fn recover_refused_close(pool: &SqlitePool, fiscal_number: &str) -> anyhow
             type Newest = (Vec<u8>, i64, String, String, Option<String>, Option<i64>);
             let newest: Option<Newest> = sqlx::query_as(
                 "SELECT document_id, lnd, doc_type, state, server_fiscal_no, z_report_number \
-                 FROM fiscal_documents WHERE shift_id = ? ORDER BY lnd DESC LIMIT 1",
+                 FROM fiscal_documents WHERE shift_id = ? \
+                   AND doc_type IN ('Z_REPORT', 'SHIFT_CLOSE') ORDER BY lnd DESC LIMIT 1",
             )
             .bind(&shift_bytes)
             .fetch_optional(&mut **tx)
@@ -2332,7 +2333,7 @@ async fn recover_refused_close(pool: &SqlitePool, fiscal_number: &str) -> anyhow
             let shift_id = <[u8; 16]>::try_from(shift_bytes.as_slice())
                 .map(ShiftId::from_bytes)
                 .map_err(|_| anyhow::anyhow!("refused-close recovery: malformed shift_id"))?;
-            let moved = if from == ShiftState::RequiresManualReconciliation {
+            let moved = if from != ShiftState::RequiresManualReconciliation {
                 shift_transition::release_shift_from_manual_reconciliation(tx, &fn_owned, shift_id)
                     .await?
             } else {
