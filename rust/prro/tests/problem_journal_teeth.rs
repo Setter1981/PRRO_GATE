@@ -440,6 +440,43 @@ fn each_known_problem_gets_its_own_explanation() {
     );
 }
 
+/// The class headings of the admin page and `prro admin problems`: every class has its own
+/// title, and each title says which class it is.
+#[test]
+fn each_class_has_its_own_title() {
+    let table = [
+        (ProblemClass::OurDefect, "вада"),
+        (ProblemClass::TaxService, "Податкова"),
+        (ProblemClass::Environment, "Середовище"),
+        (ProblemClass::OperatorAction, "оператора"),
+        (ProblemClass::KnownDifference, "Відома відмінність"),
+    ];
+    assert_eq!(
+        table.len(),
+        ProblemClass::ALL.len(),
+        "every class is in the table"
+    );
+    for (class, word) in table {
+        let title = class.title_uk();
+        assert!(!title.is_empty(), "{class:?} has a title");
+        assert!(title.contains(word), "{class:?}: {title:?} lacks {word:?}");
+    }
+    let titles: std::collections::BTreeSet<&str> =
+        ProblemClass::ALL.iter().map(|c| c.title_uk()).collect();
+    assert_eq!(
+        titles.len(),
+        ProblemClass::ALL.len(),
+        "the titles are distinct"
+    );
+}
+
+/// The journal names a register by its fiscal number, and the gateway as a whole «шлюз».
+#[test]
+fn a_row_names_its_register_or_the_gateway() {
+    assert_eq!(report::register_word(""), "шлюз");
+    assert_eq!(report::register_word(FN), FN);
+}
+
 // ── a tick ───────────────────────────────────────────────────────────────────────────────────
 
 #[tokio::test]
