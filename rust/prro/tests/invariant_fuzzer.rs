@@ -5869,7 +5869,9 @@ async fn run_harness_multi_s3(
                 // bystander's database — but ground the bystander models anyway: adoption is
                 // cheap, and the driver's contract stays simple (any fault ⇒ every model
                 // grounded in reality before its next op).
+                let held_drawer = slice3::HeldShiftDrawer::before(ctx_j, model_j).await;
                 model_j.adopt_fault_deferred(&ctx_j.pool).await;
+                slice3::HeldShiftDrawer::keep(held_drawer, ctx_j, model_j).await;
                 let peer_now = as_model_tip(ctx_j.peer_tip_class().await);
                 let peer_saw = ctx_j.peer_has_seen(ctx_j.read_seed().await.as_deref());
                 model_j.sync_peer_tip(peer_now, peer_saw);
@@ -5968,6 +5970,7 @@ async fn s3_step(
     let boundaries_before = slice3::boundary_rows(ctx).await;
     let held_before = model.held_reservation;
     let session_before = s3.session_hex.clone();
+    let held_drawer = slice3::HeldShiftDrawer::before(ctx, model).await;
     let class = harness_step(ctx, model, op, st).await;
     if class.is_some() {
         let boundaries_after = slice3::boundary_rows(ctx).await;
@@ -5986,6 +5989,8 @@ async fn s3_step(
             model.session_has_end = slice3::boundary_issued(ctx, &hex, true).await;
         }
         s3_hand_over_peer_identity(ctx, model).await;
+        // The frozen re-sync drops a held shift's drawer; the release can bring it back.
+        slice3::HeldShiftDrawer::keep(held_drawer, ctx, model).await;
     }
     if let (
         Op::OperatorComplete(OperatorResolutionKind::NotAcceptedOffline),
