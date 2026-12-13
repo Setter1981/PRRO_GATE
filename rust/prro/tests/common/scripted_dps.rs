@@ -693,7 +693,6 @@ impl PeerLedger {
                     return Some(server_refusal(-2, "shift is already open"))
                 }
                 "SHIFT_OPEN" | "OFFLINE_SESSION_BEGIN" | "OFFLINE_SESSION_END" => {}
-                _ if !s.shift_open => return Some(server_refusal(-15, "")),
                 _ => {}
             }
         }
