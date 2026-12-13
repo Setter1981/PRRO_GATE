@@ -546,7 +546,7 @@ pub async fn adopt(
     // The seed: the hash of the raw signed content, nothing parsed.
     let seed: [u8; 32] = Sha256::digest(&content).into();
     // S7 — already our seed: nothing to do.
-    if false && facts.seed == Some(seed) {
+    if facts.seed == Some(seed) {
         let payload = serde_json::json!({
             "fiscal_number": fiscal_number,
             "dps_last_chk_id": ack.id,
