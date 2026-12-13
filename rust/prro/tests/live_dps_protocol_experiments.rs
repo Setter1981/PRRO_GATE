@@ -5938,9 +5938,7 @@ impl Run {
                     s.open_shift, s.online
                 ),
             ),
-            (Err(e), RegisterHistory::Documents) => {
-                refuse(self, format!("statusRro failed: {e}"))
-            }
+            (Err(e), RegisterHistory::Documents) => refuse(self, format!("statusRro failed: {e}")),
             _ => {}
         }
         let z_env = env(ENV_Z_NO);
@@ -5956,8 +5954,18 @@ impl Run {
             };
             self.note(&[
                 ("event", "PREFLIGHT_OK".into()),
-                ("register", "NO DOCUMENT: the first document carries an empty <MAC>".into()),
-                ("status_read", status.as_ref().map(|_| "ok").unwrap_or("failed (tolerated)").into()),
+                (
+                    "register",
+                    "NO DOCUMENT: the first document carries an empty <MAC>".into(),
+                ),
+                (
+                    "status_read",
+                    status
+                        .as_ref()
+                        .map(|_| "ok")
+                        .unwrap_or("failed (tolerated)")
+                        .into(),
+                ),
                 (
                     "tn_check",
                     "none possible (no document to compare the taxpayer code with)".into(),
@@ -5998,7 +6006,10 @@ impl Run {
             ("event", "PREFLIGHT_OK".into()),
             ("register", "has documents".into()),
             ("tip", hex_opt(self.expected_tip)),
-            ("server_last_di", summary.di.map(|d| d.to_string()).unwrap_or_default()),
+            (
+                "server_last_di",
+                summary.di.map(|d| d.to_string()).unwrap_or_default(),
+            ),
             ("z_number", self.z_number.to_string()),
         ]);
         false
@@ -6061,14 +6072,10 @@ async fn e40_body(run: &mut Run, source: CodesSource, rec: &mut E40Rec) -> Resul
     let sent = e40_step(run, rec, "E40 online sale (key 1)", &s1).await?;
     expect(sent, "the online sale")?;
     // 4. Offline BEGIN + offline sale (key 1), chained as the gateway chains.
-    let begin = run
-        .next_doc(DocKind::Begin, Some(codes[0].clone()))
-        .await?;
+    let begin = run.next_doc(DocKind::Begin, Some(codes[0].clone())).await?;
     let sent = e40_step(run, rec, "E40 offline BEGIN (key 1)", &begin).await?;
     expect(sent, "BEGIN")?;
-    let o1 = run
-        .next_doc(DocKind::Sale, Some(codes[1].clone()))
-        .await?;
+    let o1 = run.next_doc(DocKind::Sale, Some(codes[1].clone())).await?;
     let sent = e40_step(run, rec, "E40 offline sale (key 1)", &o1).await?;
     expect(sent, "the offline sale")?;
     // 5. END signed by KEY 2 — an ordinary cashier who did not open the shift.
@@ -6092,8 +6099,8 @@ async fn e40_body(run: &mut Run, source: CodesSource, rec: &mut E40Rec) -> Resul
         Sent::Refused => {
             // 6. Recovery: the same END signed by key 1.
             let end1 = run.next_doc(DocKind::End, None).await?;
-            let sent = e40_step(run, rec, "E40 END again, signed by key 1 (recovery)", &end1)
-                .await?;
+            let sent =
+                e40_step(run, rec, "E40 END again, signed by key 1 (recovery)", &end1).await?;
             rec.end_key1 = run.last_answer.clone();
             if sent != Sent::Accepted {
                 rec.end_key1_refused = sent == Sent::Refused;
@@ -6116,7 +6123,11 @@ async fn e40_body(run: &mut Run, source: CodesSource, rec: &mut E40Rec) -> Resul
 /// Returns whether the register is left closed, and the LEFT fields.
 async fn e40_close(run: &mut Run, rec: &mut E40Rec) -> (bool, &'static str, Option<String>) {
     if let Some(id) = rec.z_id.clone() {
-        return (true, "CLOSED by the experiment's Z (from its answer)", Some(id));
+        return (
+            true,
+            "CLOSED by the experiment's Z (from its answer)",
+            Some(id),
+        );
     }
     if !run.shift_open_sent {
         return (true, "CLOSED (no shift was opened)", None);
@@ -6130,13 +6141,21 @@ async fn e40_close(run: &mut Run, rec: &mut E40Rec) -> (bool, &'static str, Opti
         return (false, "UNKNOWN (the last document cannot be read)", last_id);
     };
     if !shift_open {
-        return (true, "CLOSED (the server's last document is not inside a shift)", last_id);
+        return (
+            true,
+            "CLOSED (the server's last document is not inside a shift)",
+            last_id,
+        );
     }
     run.expected_tip = l.tip;
     run.last_accepted_di = l.summary.as_ref().and_then(|s| s.di);
     if session_open {
         if rec.end_key1_refused {
-            return (false, "OPEN, offline session OPEN (both ENDs refused)", last_id);
+            return (
+                false,
+                "OPEN, offline session OPEN (both ENDs refused)",
+                last_id,
+            );
         }
         let Ok(end) = run.next_doc(DocKind::End, None).await else {
             return (false, "OPEN, offline session OPEN (END not built)", last_id);
@@ -6145,7 +6164,11 @@ async fn e40_close(run: &mut Run, rec: &mut E40Rec) -> (bool, &'static str, Opti
             e40_step(run, rec, "E40 closing: END (key 1)", &end).await,
             Ok(Sent::Accepted)
         ) {
-            return (false, "OPEN, offline session OPEN (closing END refused)", last_id);
+            return (
+                false,
+                "OPEN, offline session OPEN (closing END refused)",
+                last_id,
+            );
         }
     }
     match e40_z(run, rec, "E40 closing: Z (key 1)").await {
@@ -6237,7 +6260,10 @@ async fn live_e40_end_by_ordinary_non_opener() {
         ),
         ("sale_after_end", rec.sale_after_end.clone()),
         ("z", rec.z_answer.clone()),
-        ("register", if closed { "CLOSED" } else { "NOT CLOSED" }.into()),
+        (
+            "register",
+            if closed { "CLOSED" } else { "NOT CLOSED" }.into(),
+        ),
         ("steps", rec.steps.join(" | ")),
     ]);
     if !closed {
@@ -6255,7 +6281,10 @@ async fn live_e40_end_by_ordinary_non_opener() {
             ),
         ]);
     }
-    assert!(closed, "E40: the register is NOT confirmed closed ({state})");
+    assert!(
+        closed,
+        "E40: the register is NOT confirmed closed ({state})"
+    );
     assert!(matches!(body, Ok(Ok(()))), "E40: body {body_outcome}");
 }
 
@@ -7116,11 +7145,26 @@ fn e40_plan_and_caps() {
 
 #[test]
 fn e40_register_history_and_what_is_open() {
-    assert_eq!(register_history(Ok((0, false))), RegisterHistory::NoDocument);
-    assert_eq!(register_history(Ok((2780, true))), RegisterHistory::Documents);
-    assert_eq!(register_history(Ok((40, false))), RegisterHistory::Unreadable);
-    assert_eq!(register_history(Err("NotFound")), RegisterHistory::NoDocument);
-    assert_eq!(register_history(Err("Transport(\"x\")")), RegisterHistory::Unreadable);
+    assert_eq!(
+        register_history(Ok((0, false))),
+        RegisterHistory::NoDocument
+    );
+    assert_eq!(
+        register_history(Ok((2780, true))),
+        RegisterHistory::Documents
+    );
+    assert_eq!(
+        register_history(Ok((40, false))),
+        RegisterHistory::Unreadable
+    );
+    assert_eq!(
+        register_history(Err("NotFound")),
+        RegisterHistory::NoDocument
+    );
+    assert_eq!(
+        register_history(Err("Transport(\"x\")")),
+        RegisterHistory::Unreadable
+    );
     let doc = |c: Option<&str>, z: Option<u32>, mac_id: Option<&str>| DocSummary {
         c_type: c.map(str::to_string),
         z_no: z,
@@ -7129,13 +7173,34 @@ fn e40_register_history_and_what_is_open() {
     };
     assert_eq!(open_from_last(0, None), Some((false, false)));
     assert_eq!(open_from_last(100, None), None);
-    assert_eq!(open_from_last(1, Some(&doc(None, Some(3), None))), Some((false, false)));
-    assert_eq!(open_from_last(1, Some(&doc(Some("112"), None, None))), Some((false, false)));
-    assert_eq!(open_from_last(1, Some(&doc(Some("108"), None, None))), Some((true, false)));
-    assert_eq!(open_from_last(1, Some(&doc(Some("0"), None, None))), Some((true, false)));
-    assert_eq!(open_from_last(1, Some(&doc(Some("109"), None, Some("c")))), Some((true, true)));
-    assert_eq!(open_from_last(1, Some(&doc(Some("0"), None, Some("c")))), Some((true, true)));
-    assert_eq!(open_from_last(1, Some(&doc(Some("110"), None, None))), Some((true, false)));
+    assert_eq!(
+        open_from_last(1, Some(&doc(None, Some(3), None))),
+        Some((false, false))
+    );
+    assert_eq!(
+        open_from_last(1, Some(&doc(Some("112"), None, None))),
+        Some((false, false))
+    );
+    assert_eq!(
+        open_from_last(1, Some(&doc(Some("108"), None, None))),
+        Some((true, false))
+    );
+    assert_eq!(
+        open_from_last(1, Some(&doc(Some("0"), None, None))),
+        Some((true, false))
+    );
+    assert_eq!(
+        open_from_last(1, Some(&doc(Some("109"), None, Some("c")))),
+        Some((true, true))
+    );
+    assert_eq!(
+        open_from_last(1, Some(&doc(Some("0"), None, Some("c")))),
+        Some((true, true))
+    );
+    assert_eq!(
+        open_from_last(1, Some(&doc(Some("110"), None, None))),
+        Some((true, false))
+    );
 }
 
 #[test]
