@@ -326,6 +326,17 @@ jobs:
       # every new source test file recorded). Pins cargo-nextest to 0.9.137 (the
       # install-action step below). A drift RED's here; a human re-mints via
       # scripts/cs1r/mint_manifests.sh (CI never auto-mints).
+      # Since 2026-12-13 the committed inventory is SHARDED (docs/cs1r/inventory/
+      # manifests/<profile>/<binary>.tsv + sources/<path>.sha256) and the controls
+      # run on the shards concatenated; registry rows whose removal is already in
+      # the base stay GREEN (no pruning after a merge). See docs/cs1r/inventory/README.md.
+      #
+      # The gate's own teeth first: no cargo, seconds, and NOT scope-gated — they
+      # prove the gate can still go RED (each case checks the exit code and the
+      # reason). Before this step nothing in CI ever executed them.
+      - name: CS-1R R1.2 inventory gate teeth (synthetic fixtures, stub lister)
+        run: bash scripts/cs1r/inventory_gate_teeth.sh
+
       - name: CS-1R R1.2 inventory gate (three-way, --pr base)
         run: bash scripts/cs1r/inventory_gate.sh --pr "${{ github.event.pull_request.base.sha }}"
         if: github.event_name == 'pull_request' && steps.scope.outputs.heavy == 'true'

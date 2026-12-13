@@ -1,0 +1,6 @@
+live-dps	prro_sidecar	prro_sidecar::bin/prro_sidecar	degraded_chain_tests::sidecar_source_contains_degraded_wiring	false
+live-dps	prro_sidecar	prro_sidecar::bin/prro_sidecar	degraded_chain_tests::test_chain_broken_state_machine_via_repo	false
+live-dps	prro_sidecar	prro_sidecar::bin/prro_sidecar	degraded_chain_tests::test_degraded_fn_returns_fn_degraded_error	false
+live-dps	prro_sidecar	prro_sidecar::bin/prro_sidecar	fn_lock_tests::fn_lock_cleanup_removes_idle_entries	false
+live-dps	prro_sidecar	prro_sidecar::bin/prro_sidecar	fn_lock_tests::fn_lock_serializes_per_fn	false
+live-dps	prro_sidecar	prro_sidecar::bin/prro_sidecar	reconcile_loop_tests::test_reconcile_loop_clears_degraded	false

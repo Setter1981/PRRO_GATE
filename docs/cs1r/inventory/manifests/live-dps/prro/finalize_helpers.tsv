@@ -1,0 +1,10 @@
+live-dps	prro	prro::finalize_helpers	mark_done_returns_false_for_missing_row	false
+live-dps	prro	prro::finalize_helpers	mark_done_rolls_back_with_enclosing_tx	false
+live-dps	prro	prro::finalize_helpers	mark_done_status_guard_rejects_already_done_row	false
+live-dps	prro	prro::finalize_helpers	mark_done_status_guard_rejects_rejected_row	false
+live-dps	prro	prro::finalize_helpers	mark_done_updates_processing_row_returns_true	false
+live-dps	prro	prro::finalize_helpers	seed_update_advances_existing_row_returns_true	false
+live-dps	prro	prro::finalize_helpers	seed_update_idempotent_under_same_hash_returns_true	false
+live-dps	prro	prro::finalize_helpers	seed_update_overwrites_prior_value_returns_true	false
+live-dps	prro	prro::finalize_helpers	seed_update_returns_false_for_missing_fn_row	false
+live-dps	prro	prro::finalize_helpers	seed_update_rolls_back_with_enclosing_tx	false

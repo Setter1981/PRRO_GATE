@@ -1,0 +1,7 @@
+test-support	prro_escpos_daemon	prro_escpos_daemon::api	compile_bad_hex_in_raw_returns_400	false
+test-support	prro_escpos_daemon	prro_escpos_daemon::api	compile_simple_receipt_returns_expected_hex	false
+test-support	prro_escpos_daemon	prro_escpos_daemon::api	compile_unknown_profile_returns_404	false
+test-support	prro_escpos_daemon	prro_escpos_daemon::api	health_returns_live_json	false
+test-support	prro_escpos_daemon	prro_escpos_daemon::api	print_sends_bytes_over_tcp_to_listener	false
+test-support	prro_escpos_daemon	prro_escpos_daemon::api	print_tcp_unreachable_returns_502	false
+test-support	prro_escpos_daemon	prro_escpos_daemon::api	profiles_lists_bundled	false

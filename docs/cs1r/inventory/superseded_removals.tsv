@@ -3,18 +3,24 @@
 # The forward inventory gate (scripts/cs1r/inventory_gate.sh, control 2) forbids
 # ANY test-identity removal vs the PR base. The SOLE exception is an adjudicated
 # retire-and-replace recorded here, EXACTLY (no glob):
-#   * every removal vs base MUST appear here as (removed_module, removed_test);
-#   * every row's replacement test MUST exist in the current manifest;
-#   * the registry MUST NOT be stale (a row with no real removal vs base is RED);
+#   * every removal vs base MUST appear here as (removed_module, removed_test), in a row
+#     NEW in that PR (a row inherited from the base recorded an earlier removal);
+#   * every PENDING row's replacement test MUST exist in the current manifest;
+#   * a row naming a test that still EXISTS in the PR with no removal vs base is RED;
 #   * any UNregistered future removal is RED.
 #
 # TAB-separated columns:
 #   removed_module <TAB> removed_test <TAB> repl_module <TAB> repl_test <TAB> reason
 # (module in manifest form, e.g. `prro::write_path_dps_error_routing`).
 #
-# NOTE: the per-base-exact rule (control 2) means this registry lists ONLY removals that are real
-# vs the CURRENT PR base (origin/main). A row is PRUNED here once its PR merges into main — a merged
-# removal is no longer a removal-vs-base and would read STALE. Pruned so far:
+# SINCE 2026-12-13 NOTHING IS PRUNED AFTER A MERGE. A row whose removal is already in the base
+# (its test is absent from base and PR — or, for an inherited `#[ignore]`-flip row whose
+# replacement is the test itself, the flip is already in the base) is APPLIED: GREEN history.
+# Add new rows at the end; leave old ones be. (docs/cs1r/inventory/README.md has the table.)
+#
+# HISTORY — until 2026-12-13 the rule was per-base-exact: this registry listed ONLY removals real
+# vs the CURRENT PR base, and a row was PRUNED once its PR merged into main (a merged removal read
+# STALE). Pruned under that rule:
 #   * 15 CS-3 S7-1 (#336) rows — record in commit 224ad46;
 #   * 3 CS-3 Slice E Pin 2 (#337) rows — record in the #337 merge (origin/main 5360ecf4);
 #   * 1 bd PRRO_GATE-01g row (#364) — the pin went from `#[ignore]`d RED to an active regression

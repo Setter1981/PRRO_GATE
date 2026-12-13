@@ -1,0 +1,4 @@
+test-support	prro	prro::l6_xreport	pin_x_report_bimodal_offline	false
+test-support	prro	prro::l6_xreport	pin_x_report_no_open_shift	false
+test-support	prro	prro::l6_xreport	pin_x_report_positive	false
+test-support	prro	prro::l6_xreport	pin_x_report_side_effect_free	false

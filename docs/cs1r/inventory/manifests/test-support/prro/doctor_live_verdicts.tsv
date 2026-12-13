@@ -1,0 +1,11 @@
+test-support	prro	prro::doctor_live_verdicts	cert_window_expired_when_past_not_after	false
+test-support	prro	prro::doctor_live_verdicts	cert_window_ok_when_more_than_30_days_remain	false
+test-support	prro	prro::doctor_live_verdicts	cert_window_warn_when_less_than_30_days_remain	false
+test-support	prro	prro::doctor_live_verdicts	ledger_sync_diverged_when_local_differs_from_server	false
+test-support	prro	prro::doctor_live_verdicts	ledger_sync_in_sync_when_local_matches_server	false
+test-support	prro	prro::doctor_live_verdicts	ledger_sync_no_local_state_when_local_tip_absent	false
+test-support	prro	prro::doctor_live_verdicts	live_flag_gate_no_live_args_succeeds_without_key_env	false
+test-support	prro	prro::doctor_live_verdicts	offline_pool_ok_at_zero_when_min_is_zero	false
+test-support	prro	prro::doctor_live_verdicts	offline_pool_ok_when_available_exceeds_min	false
+test-support	prro	prro::doctor_live_verdicts	offline_pool_ok_when_available_meets_min	false
+test-support	prro	prro::doctor_live_verdicts	offline_pool_warn_when_available_below_min	false

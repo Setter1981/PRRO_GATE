@@ -1,0 +1,8 @@
+test-support	prro	prro::repo_driver_tax_mapping	different_drivers_same_number_coexist	false
+test-support	prro	prro::repo_driver_tax_mapping	duplicate_pk_returns_typed_conflict	false
+test-support	prro	prro::repo_driver_tax_mapping	insert_and_find_roundtrip	false
+test-support	prro	prro::repo_driver_tax_mapping	insert_with_no_letter_succeeds	false
+test-support	prro	prro::repo_driver_tax_mapping	list_active_for_driver_returns_only_active	false
+test-support	prro	prro::repo_driver_tax_mapping	soft_delete_and_reinsert_same_pk_succeeds_via_new_canonical	false
+test-support	prro	prro::repo_driver_tax_mapping	update_canonical_changes_mapping	false
+test-support	prro	prro::repo_driver_tax_mapping	update_canonical_on_missing_returns_not_found	false

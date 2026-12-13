@@ -1,0 +1,4 @@
+live-dps	prro	prro::admin_add_operator	empty_password_rejected	false
+live-dps	prro	prro::admin_add_operator	empty_required_string_args_rejected	false
+live-dps	prro	prro::admin_add_operator	fn_missing_in_config_rejected_pre_insert	false
+live-dps	prro	prro::admin_add_operator	happy_path_inserts_row_with_encoded_password_and_audit	false

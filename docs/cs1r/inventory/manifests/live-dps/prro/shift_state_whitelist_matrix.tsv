@@ -1,0 +1,4 @@
+live-dps	prro	prro::shift_state_whitelist_matrix	locked_edge_count_is_15	false
+live-dps	prro	prro::shift_state_whitelist_matrix	transition_state_returns_conflict_when_observed_state_drifted	false
+live-dps	prro	prro::shift_state_whitelist_matrix	transition_state_returns_not_found_for_stale_shift_id	false
+live-dps	prro	prro::shift_state_whitelist_matrix	whitelist_matrix_15_allowed_66_forbidden_via_transition_state	false

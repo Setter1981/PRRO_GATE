@@ -1,0 +1,7 @@
+test-support	prro	prro::listener_context_stamping	driver_id_rejects_whitespace_only_string	false
+test-support	prro	prro::listener_context_stamping	driver_id_trims_surrounding_whitespace	false
+test-support	prro	prro::listener_context_stamping	driver_id_validates_empty_string	false
+test-support	prro	prro::listener_context_stamping	driver_id_validates_max_length	false
+test-support	prro	prro::listener_context_stamping	listener_context_stamps_driver_id_on_canonical_command	false
+test-support	prro	prro::listener_context_stamping	listener_fn_mismatch_returns_typed_error_before_mapping	false
+test-support	prro	prro::listener_context_stamping	plain_mapper_leaves_driver_id_none	false

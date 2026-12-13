@@ -1,0 +1,5 @@
+test-support	prro	prro::pilot_cli_binary	add_fn_refusals_carry_their_exit_codes_and_write_nothing	false
+test-support	prro	prro::pilot_cli_binary	add_operator_refuses_a_key_it_cannot_open_and_registers_nothing	false
+test-support	prro	prro::pilot_cli_binary	an_unknown_command_is_refused	false
+test-support	prro	prro::pilot_cli_binary	migrate_then_add_fn_registers_the_register_as_typed	false
+test-support	prro	prro::pilot_cli_binary	version_prints_the_package_version	false

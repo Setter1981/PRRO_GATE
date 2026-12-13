@@ -1,0 +1,2 @@
+live-dps	prro	prro::migration_020_operators	migration_020_creates_operators_table_with_expected_columns	false
+live-dps	prro	prro::migration_020_operators	migration_020_recorded_with_version_20_in_sqlx_migrations	false

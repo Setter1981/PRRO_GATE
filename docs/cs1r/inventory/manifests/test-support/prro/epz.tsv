@@ -1,0 +1,11 @@
+test-support	prro	prro::epz	pin_derive_cash_on_hand_with_epz_term	false
+test-support	prro	prro::epz	pin_epz_ledger_subtracts	false
+test-support	prro	prro::epz	pin_epz_over_drawer_refused_pre_inbox	false
+test-support	prro	prro::epz	pin_epz_paymentid_lt_2_refused	false
+test-support	prro	prro::epz	pin_epz_policy_signable	false
+test-support	prro	prro::epz	pin_epz_teeth	false
+test-support	prro	prro::epz	pin_epz_tx_aggregate_counts_epz_out	false
+test-support	prro	prro::epz	pin_epz_wire_c_type_8	false
+test-support	prro	prro::epz	pin_epz_wire_omits_empty_slip_attrs	false
+test-support	prro	prro::epz	pin_epz_z_quiescence_blocks	false
+test-support	prro	prro::epz	pin_z_carries_epz_section	false

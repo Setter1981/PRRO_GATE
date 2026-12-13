@@ -1,0 +1,5 @@
+test-support	prro	prro::return_online_probe_boot	boot_probe_attempts_after_online_to_offline_flip	false
+test-support	prro	prro::return_online_probe_boot	boot_probe_emits_critical_audit_on_tick_infra_error	false
+test-support	prro	prro::return_online_probe_boot	boot_probe_emits_warn_audit_on_clamp	false
+test-support	prro	prro::return_online_probe_boot	boot_probe_no_attempt_audit_while_fn_is_online	false
+test-support	prro	prro::return_online_probe_boot	boot_probe_respects_shutdown_signal_at_app_level	false

@@ -1,0 +1,10 @@
+live-dps	prro	prro::admin_ui_dps_fill	a_consistent_choice_shows_no_warning	false
+live-dps	prro	prro::admin_ui_dps_fill	a_demo_key_is_told_so_and_nothing_is_sent	false
+live-dps	prro	prro::admin_ui_dps_fill	a_mode_against_the_flag_is_added_with_a_warning	false
+live-dps	prro	prro::admin_ui_dps_fill	a_pick_fills_the_form_and_preselects_the_mode_from_the_flag	false
+live-dps	prro	prro::admin_ui_dps_fill	a_production_key_lists_its_registers_with_one_signed_objects	false
+live-dps	prro	prro::admin_ui_dps_fill	admin_ui_write_common::sha1_known_answers	false
+live-dps	prro	prro::admin_ui_dps_fill	no_answer_is_a_plain_message	false
+live-dps	prro	prro::admin_ui_dps_fill	one_key_on_two_registers_is_offered_once_with_both	false
+live-dps	prro	prro::admin_ui_dps_fill	the_card_offers_the_known_keys_never_their_files	false
+live-dps	prro	prro::admin_ui_dps_fill	without_a_command_address_nothing_is_asked	false

@@ -1,0 +1,3 @@
+test-support	prro	prro::adr_m3_a10_exists	adr_m3_a10_declares_status_accepted	false
+test-support	prro	prro::adr_m3_a10_exists	adr_m3_a10_file_is_present_and_non_empty	false
+test-support	prro	prro::adr_m3_a10_exists	adr_m3_a10_names_carry_forward_obligations	false
