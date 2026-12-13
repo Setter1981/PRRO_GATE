@@ -850,7 +850,11 @@ impl Receipt {
         let computed = self.computed_totals();
         for (direction, declared, computed) in [
             (ReceiptDirection::Sale, close.sale_total, computed.sale),
-            (ReceiptDirection::Return, close.return_total, computed.returns),
+            (
+                ReceiptDirection::Return,
+                close.return_total,
+                computed.returns,
+            ),
         ] {
             if i128::from(declared) != computed {
                 issues.push(Issue::TotalMismatch {
@@ -873,13 +877,16 @@ impl Receipt {
         // RETURN is also treated as change.  Both are reported/accepted here
         // by the same rule as for a sale.
         let due = close.sale_total.abs_diff(close.return_total);
-        let (cash, non_cash) = close.payments.iter().fold((0u64, 0u64), |(cash, other), p| {
-            if p.is_cash() {
-                (cash.saturating_add(p.amount), other)
-            } else {
-                (cash, other.saturating_add(p.amount))
-            }
-        });
+        let (cash, non_cash) = close
+            .payments
+            .iter()
+            .fold((0u64, 0u64), |(cash, other), p| {
+                if p.is_cash() {
+                    (cash.saturating_add(p.amount), other)
+                } else {
+                    (cash, other.saturating_add(p.amount))
+                }
+            });
         let paid = cash.saturating_add(non_cash);
         if paid == 0 && due > 0 {
             issues.push(Issue::NoPayment { due });
@@ -1187,7 +1194,8 @@ impl Parser {
         self.unattached.extend(pending.stamp_frames);
         self.unattached
             .extend(pending.long_name.map(|(index, _)| index));
-        self.unattached.extend(pending.barcode.map(|(index, _)| index));
+        self.unattached
+            .extend(pending.barcode.map(|(index, _)| index));
         self.unattached.sort_unstable();
         self.receipt.unattached = self
             .unattached
@@ -1286,7 +1294,11 @@ impl Body<'_> {
     }
 
     fn char_at(&self, at: usize, field: &'static str) -> Result<char, ReceiptParseError> {
-        Ok(self.slice(span(at, 1), field)?.first().copied().unwrap_or(' '))
+        Ok(self
+            .slice(span(at, 1), field)?
+            .first()
+            .copied()
+            .unwrap_or(' '))
     }
 
     fn digits(&self, field_span: Span, field: &'static str) -> Result<u64, ReceiptParseError> {
@@ -1713,7 +1725,10 @@ fn parse_comp_extended(body: &mut Body<'_>) -> Result<Close, ReceiptParseError> 
             if tag != "TR" {
                 return Err(body.err(
                     "rrn_tag",
-                    ParseErrorKind::BadValue { offset: at, found: tag },
+                    ParseErrorKind::BadValue {
+                        offset: at,
+                        found: tag,
+                    },
                 ));
             }
             let len = to_usize(body.next_digits(2, "rrn_length")?);
@@ -1797,10 +1812,7 @@ mod tests {
         assert_eq!(line.reserved, '0');
         assert_eq!(
             line.taxes,
-            vec![
-                TaxLetter::Group(TaxGroup::A),
-                TaxLetter::Group(TaxGroup::G)
-            ]
+            vec![TaxLetter::Group(TaxGroup::A), TaxLetter::Group(TaxGroup::G)]
         );
         assert_eq!(line.article, 42);
         assert_eq!(
@@ -1947,8 +1959,18 @@ mod tests {
     #[test]
     fn golden_psdt_and_cshg_fields() {
         let slip = concat!(
-            "1", "02", "03M42", "04T001", "04SALE", "08****1111", "06A1B2C3", "04VISA", "03TX9",
-            "0000000150", "1", "0"
+            "1",
+            "02",
+            "03M42",
+            "04T001",
+            "04SALE",
+            "08****1111",
+            "06A1B2C3",
+            "04VISA",
+            "03TX9",
+            "0000000150",
+            "1",
+            "0"
         );
         let withdrawal = concat!(
             "000050000",
@@ -1963,7 +1985,8 @@ mod tests {
             "1",
             "0000"
         );
-        let receipt = parse_receipt(&[frame("PSDt", slip), frame("CSHG", withdrawal)]).expect("parses");
+        let receipt =
+            parse_receipt(&[frame("PSDt", slip), frame("CSHG", withdrawal)]).expect("parses");
         let slip = &receipt.slips[0];
         assert_eq!((slip.number, slip.payment_form), (1, 2));
         assert_eq!(slip.merchant_id, "M42");

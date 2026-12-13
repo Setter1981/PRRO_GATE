@@ -715,11 +715,22 @@ fn rt_adjustment_direction_follows_the_last_line_or_bchn() {
 #[test]
 fn rt_mixed_payments_in_comp_with_rrn() {
     let line = sale_line("Кава", 12_000, 3, false);
-    let mut close = comp(36_000, 0, &[(0, 6_000), (1, 10_000), (2, 15_000), (3, 5_000)]);
+    let mut close = comp(
+        36_000,
+        0,
+        &[(0, 6_000), (1, 10_000), (2, 15_000), (3, 5_000)],
+    );
     close.rrn = Some("123456789012".to_string());
     let (frames, got) = round_trip(vec![Ev::Line(line), Ev::Close(close)]);
     assert_eq!(chars(&frames[1].body), 60 + 12);
-    let forms: Vec<u8> = got.close.as_ref().unwrap().payments.iter().map(|p| p.form).collect();
+    let forms: Vec<u8> = got
+        .close
+        .as_ref()
+        .unwrap()
+        .payments
+        .iter()
+        .map(|p| p.form)
+        .collect();
     assert_eq!(forms, [0, 1, 2, 3]);
     assert_clean(&got);
 }
@@ -771,8 +782,14 @@ fn rt_mode0_sale_and_return_lines() {
         Ev::Close(comp(sale, returns, &[(0, sale - returns)])),
     ]);
     assert_eq!(opcodes(&frames), ["FISC", "BFIS", "FISC", "COMP"]);
-    assert_eq!(frames[1].body.chars().skip(85).take(4).collect::<String>(), "Z999");
-    assert_eq!(frames[2].body.chars().skip(85).take(4).collect::<String>(), "C345");
+    assert_eq!(
+        frames[1].body.chars().skip(85).take(4).collect::<String>(),
+        "Z999"
+    );
+    assert_eq!(
+        frames[2].body.chars().skip(85).take(4).collect::<String>(),
+        "C345"
+    );
     assert_eq!(got.lines[0].goods_name, "Цигарки Прилуки");
     assert!(got.lines[2].quantity.is_implicit_one());
     assert_clean(&got);
@@ -948,7 +965,10 @@ fn cyrillic_at_field_boundaries_counts_characters_not_bytes() {
     assert_eq!(body.chars().nth(24), Some('0')); // the sum starts at 24
     assert_eq!(body.chars().nth(84), Some('Є'));
     assert_eq!(got.lines[0].name, name);
-    assert_eq!(got.lines[0].adjustment.as_ref().unwrap().name, "Знижка клієнт");
+    assert_eq!(
+        got.lines[0].adjustment.as_ref().unwrap().name,
+        "Знижка клієнт"
+    );
     assert_eq!(got.lines[1].name, "Ж".repeat(24));
     assert_eq!(got.lines[2].name, format!("{}ЄЇ", "Ґ".repeat(12)));
     assert_clean(&got);
@@ -990,7 +1010,11 @@ fn uktzed_prefix_is_exactly_ten_digits_and_a_hash_at_the_start() {
         ("123456789#Пиво", None, "123456789#Пиво"),
         ("12345678901#Пиво", None, "12345678901#Пиво"),
         (" 1234567890#Пиво", None, " 1234567890#Пиво"),
-        ("１２３４５６７８９０#Пиво", None, "１２３４５６７８９０#Пиво"),
+        (
+            "１２３４５６７８９０#Пиво",
+            None,
+            "１２３４５６７８９０#Пиво",
+        ),
     ] {
         let line = parsed_name(name);
         assert_eq!(line.name, name, "{name:?}");
@@ -1001,10 +1025,11 @@ fn uktzed_prefix_is_exactly_ten_digits_and_a_hash_at_the_start() {
 
 #[test]
 fn tax_letters_are_the_cp866_bytes_0x80_to_0x87() {
-    let decoded: Vec<Option<TaxGroup>> = cp866::decode(&[0x80, 0x81, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87])
-        .chars()
-        .map(TaxGroup::from_letter)
-        .collect();
+    let decoded: Vec<Option<TaxGroup>> =
+        cp866::decode(&[0x80, 0x81, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87])
+            .chars()
+            .map(TaxGroup::from_letter)
+            .collect();
     let expected: Vec<Option<TaxGroup>> = TaxGroup::ALL.into_iter().map(Some).collect();
     assert_eq!(decoded, expected);
     for (group, wire) in TaxGroup::ALL.into_iter().zip(LETTERS) {
@@ -1088,8 +1113,20 @@ fn every_parse_error_names_the_frame_and_the_field() {
     let cases: Vec<(Vec<RawFrame>, usize, &str, &str, ParseErrorKind)> = vec![
         (vec![], 0, "", "frames", ParseErrorKind::NoFrames),
         // Lines, mode 2.
-        (vec![raw("FICD", "")], 0, "FICD", "name_head", truncated(0, 24, 0)),
-        (vec![raw("FICD", cut(&ficd, 30))], 0, "FICD", "sum", truncated(24, 9, 30)),
+        (
+            vec![raw("FICD", "")],
+            0,
+            "FICD",
+            "name_head",
+            truncated(0, 24, 0),
+        ),
+        (
+            vec![raw("FICD", cut(&ficd, 30))],
+            0,
+            "FICD",
+            "sum",
+            truncated(24, 9, 30),
+        ),
         (
             vec![raw("BFCD", cut(&ficd, 80))],
             0,
@@ -1126,8 +1163,20 @@ fn every_parse_error_names_the_frame_and_the_field() {
             bad_value(61, "*"),
         ),
         // Lines, mode 0.
-        (vec![raw("FISC", cut(&fisc, 50))], 0, "FISC", "tax_param", truncated(49, 6, 50)),
-        (vec![raw("FISC", put(&fisc, 38, '7'))], 0, "FISC", "tax_kind", bad_value(38, "7")),
+        (
+            vec![raw("FISC", cut(&fisc, 50))],
+            0,
+            "FISC",
+            "tax_param",
+            truncated(49, 6, 50),
+        ),
+        (
+            vec![raw("FISC", put(&fisc, 38, '7'))],
+            0,
+            "FISC",
+            "tax_kind",
+            bad_value(38, "7"),
+        ),
         (
             vec![raw("BFIS", with_letter_in_rate.clone())],
             0,
@@ -1135,14 +1184,50 @@ fn every_parse_error_names_the_frame_and_the_field() {
             "tax_rate",
             not_digits(39, 4, &slice(&with_letter_in_rate, 39, 4)),
         ),
-        (vec![raw("FISC", put(&fisc, 85, 'c'))], 0, "FISC", "article", bad_value(85, "c")),
+        (
+            vec![raw("FISC", put(&fisc, 85, 'c'))],
+            0,
+            "FISC",
+            "article",
+            bad_value(85, "c"),
+        ),
         // Modifiers.
-        (vec![raw("NLPR", "А")], 0, "NLPR", "tax_2", truncated(1, 1, 1)),
-        (vec![raw("NLPR", "АГБ")], 0, "NLPR", "tax_2", trailing(2, "Б")),
-        (vec![raw("ACLD", "05abcde1")], 0, "ACLD", "stamp_length", truncated(7, 2, 8)),
-        (vec![raw("ACLD", "0Xab")], 0, "ACLD", "stamp_length", not_digits(0, 2, "0X")),
+        (
+            vec![raw("NLPR", "А")],
+            0,
+            "NLPR",
+            "tax_2",
+            truncated(1, 1, 1),
+        ),
+        (
+            vec![raw("NLPR", "АГБ")],
+            0,
+            "NLPR",
+            "tax_2",
+            trailing(2, "Б"),
+        ),
+        (
+            vec![raw("ACLD", "05abcde1")],
+            0,
+            "ACLD",
+            "stamp_length",
+            truncated(7, 2, 8),
+        ),
+        (
+            vec![raw("ACLD", "0Xab")],
+            0,
+            "ACLD",
+            "stamp_length",
+            not_digits(0, 2, "0X"),
+        ),
         // Receipt-level adjustments.
-        (vec![raw("mDIS", "0000010000")], 0, "mDIS", "tax_group_2", truncated(10, 1, 10)),
+        (
+            vec![raw("mDIS", "0000010000")],
+            0,
+            "mDIS",
+            "tax_group_2",
+            truncated(10, 1, 10),
+        ),
         (
             vec![raw("BONS", "00000-10000")],
             0,
@@ -1151,7 +1236,13 @@ fn every_parse_error_names_the_frame_and_the_field() {
             not_digits(0, 9, "00000-100"),
         ),
         // Slips, withdrawal, payment ids.
-        (vec![raw("PSDt", "10205abc")], 0, "PSDt", "merchant_id", truncated(5, 5, 8)),
+        (
+            vec![raw("PSDt", "10205abc")],
+            0,
+            "PSDt",
+            "merchant_id",
+            truncated(5, 5, 8),
+        ),
         (
             vec![raw("CSHG", "00005000000000x500")],
             0,
@@ -1159,7 +1250,13 @@ fn every_parse_error_names_the_frame_and_the_field() {
             "fee",
             not_digits(9, 9, "00000x500"),
         ),
-        (vec![raw("FOPL", "0102030")], 0, "FOPL", "extended_id", truncated(6, 2, 7)),
+        (
+            vec![raw("FOPL", "0102030")],
+            0,
+            "FOPL",
+            "extended_id",
+            truncated(6, 2, 7),
+        ),
         // Close.
         (
             vec![raw("COMP", format!("-000012345{}", num(0, 50)))],
@@ -1168,7 +1265,13 @@ fn every_parse_error_names_the_frame_and_the_field() {
             "sale_total",
             not_digits(0, 10, "-000012345"),
         ),
-        (vec![raw("COMP", num(0, 55))], 0, "COMP", "form_0", truncated(50, 10, 55)),
+        (
+            vec![raw("COMP", num(0, 55))],
+            0,
+            "COMP",
+            "form_0",
+            truncated(50, 10, 55),
+        ),
         (
             vec![raw("comp", format!("{totals}TX05abcde"))],
             0,
@@ -1220,7 +1323,10 @@ fn every_parse_error_names_the_frame_and_the_field() {
             ParseErrorKind::Duplicate,
         ),
         (
-            vec![raw("COMP", comp_body(2500, 2500)), raw("comp", extended_close)],
+            vec![
+                raw("COMP", comp_body(2500, 2500)),
+                raw("comp", extended_close),
+            ],
             1,
             "comp",
             "close",
@@ -1238,7 +1344,10 @@ fn every_parse_error_names_the_frame_and_the_field() {
             ParseErrorKind::AfterClose,
         ),
         (
-            vec![raw("COMP", comp_body(2500, 2500)), raw("TGCD", "4820000000017")],
+            vec![
+                raw("COMP", comp_body(2500, 2500)),
+                raw("TGCD", "4820000000017"),
+            ],
             1,
             "TGCD",
             "opcode",
@@ -1249,7 +1358,12 @@ fn every_parse_error_names_the_frame_and_the_field() {
         let error = parse_receipt(&frames).expect_err("must not parse");
         assert!(!error.to_string().is_empty());
         assert_eq!(
-            (error.frame_index, error.opcode.as_str(), error.field, &error.kind),
+            (
+                error.frame_index,
+                error.opcode.as_str(),
+                error.field,
+                &error.kind
+            ),
             (frame_index, opcode, field, &kind),
             "{frames:?}"
         );
@@ -1357,10 +1471,7 @@ fn issue_mode0_slot_holding_another_letter_and_too_many_groups() {
     );
     line.tax_params[0].letter = TaxLetter::Group(TaxGroup::B);
     line.taxes[0] = TaxLetter::Group(TaxGroup::B);
-    let (_, got) = round_trip(vec![
-        Ev::Line(line),
-        Ev::Close(comp(3000, 0, &[(0, 3000)])),
-    ]);
+    let (_, got) = round_trip(vec![Ev::Line(line), Ev::Close(comp(3000, 0, &[(0, 3000)]))]);
     assert_eq!(
         got.check(),
         [
@@ -1446,7 +1557,10 @@ fn issue_payments_against_the_amount_due() {
     );
     // Cash may exceed: the excess is change.
     assert_eq!(issues_for(bread(), comp(2500, 0, &[(0, 5000)])), []);
-    assert_eq!(issues_for(bread(), comp(2500, 0, &[(0, 2000), (2, 1000)])), []);
+    assert_eq!(
+        issues_for(bread(), comp(2500, 0, &[(0, 2000), (2, 1000)])),
+        []
+    );
     // A return refunds exactly.
     assert_eq!(
         issues_for(
@@ -1890,7 +2004,8 @@ fn fuzz_generated_receipts_round_trip_and_check_clean() {
     let mut rng = Rng(0x2545_F491_4F6C_DD1D);
     for case in 0..600 {
         let (frames, want) = encode(gen_receipt(&mut rng));
-        let got = parse_receipt(&frames).unwrap_or_else(|e| panic!("case {case}: {e}\n{frames:#?}"));
+        let got =
+            parse_receipt(&frames).unwrap_or_else(|e| panic!("case {case}: {e}\n{frames:#?}"));
         assert_eq!(got, want, "case {case}");
         let issues = got.check();
         assert!(issues.is_empty(), "case {case}: {issues:?}\n{frames:#?}");
@@ -1932,7 +2047,9 @@ fn fuzz_arbitrary_bytes_never_panic() {
     }
 }
 
-const MUTATION_CHARS: [char; 12] = ['0', '9', ' ', '-', '+', '#', 'T', 'R', 'А', 'З', 'Ї', '\u{0}'];
+const MUTATION_CHARS: [char; 12] = [
+    '0', '9', ' ', '-', '+', '#', 'T', 'R', 'А', 'З', 'Ї', '\u{0}',
+];
 
 fn mutate(rng: &mut Rng, frames: &mut Vec<RawFrame>) {
     if frames.is_empty() {
