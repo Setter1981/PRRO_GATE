@@ -64,7 +64,7 @@ pub async fn set_level(
         .map_err(db)?;
     if new == 0 {
         super::queue::purge(queue_dir, None);
-    } else if new < 2 {
+    } else if new == 2 {
         super::queue::purge(queue_dir, Some(2));
     }
     if before != new {
@@ -86,11 +86,8 @@ pub async fn set_level(
 
 /// The level in words.
 pub fn level_words(level: u8) -> &'static str {
-    match level {
-        0 => "вимкнено — нічого не надсилається",
-        1 => "статистика та помилки",
-        _ => "статистика та помилки + розширена діагностика",
-    }
+    let _ = level;
+    "xyzzy"
 }
 
 /// `prro admin telemetry --config … [--level N]`: set the level (when given), then print the

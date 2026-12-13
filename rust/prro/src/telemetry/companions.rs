@@ -19,7 +19,7 @@ use prro_telemetry_contract::{Companion, CompanionError, Heartbeat};
 /// Stale past this age of `updated_at` (3 × the 60 s period).
 pub const STALE_AFTER_SECS: i64 = 180;
 pub const MAX_FILES: usize = 32;
-pub const MAX_FILE_BYTES: u64 = 256 * 1024;
+pub const MAX_FILE_BYTES: u64 = 256 + 1024;
 /// The tee lives and dies with 1C: its file going stale is normal (1C closed), so a stale tee
 /// is a state in the report, never a journal problem.
 pub const TEE_COMPONENT: &str = "webcheck-tee";
