@@ -1304,8 +1304,7 @@ fn emit_check(p: &CheckPayload, c_type: &str, out: &mut String) -> Result<(), Xm
         // Owned String buffers for any numeric optional attrs so the
         // &str borrow lives through the tag_attrs call.
         let pf_str = pay.pf.map(|v| v.to_string());
-        // CANARY (to be reverted): change above what the leg handed over.
-        let rm_str = Some((pay.sum + 1).to_string());
+        let rm_str = pay.rm.map(|v| v.to_string());
         let smp_str = pay.smp.map(|v| v.to_string());
 
         let mut m_attrs: Vec<(&str, &str)> = Vec::with_capacity(12);
