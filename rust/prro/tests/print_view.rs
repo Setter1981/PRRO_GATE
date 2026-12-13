@@ -748,6 +748,56 @@ async fn set_state(s: &Stand, d: &Issued, state: &str) {
         .unwrap();
 }
 
+/// A cash advance to a cardholder is printable through every selector: the sum paid out and
+/// the card slip as they were stored at issue (no fee is stored for a cash advance).
+#[tokio::test]
+async fn a_cash_advance_is_printable_with_its_sum_and_card_slip() {
+    let s = stand_with(false).await;
+    answer(
+        &s,
+        &command("SHIFT_OPEN", "open", Value::Null, totals_only(0, 0)),
+    )
+    .await;
+    answer(
+        &s,
+        &command("SERVICE_IN", "svc-in", Value::Null, totals_only(50000, 0)),
+    )
+    .await;
+    let advance_payload = json!({
+        "direction": "SALE",
+        "goods": [],
+        "payments": [{"type": "CASHLESS_1", "amount_kopecks": 20000, "acquirer_slip": {
+            "payment_form_index": 2, "merchant_id": "M0000001", "terminal_id": "T0000001",
+            "operation_type": "ВИДАЧА ГОТІВКИ", "pan": "4111XXXXXXXX1111",
+            "approval_code": "123456", "payment_system": "ПС-ПРИКЛАД",
+            "transaction_code": "000000000002", "fee_kopecks": 0,
+            "cashier_signature_placeholder": false,
+            "cardholder_signature_placeholder": false}}],
+        "totals": {"sale_kopecks": 0, "return_kopecks": 0},
+    });
+    let issued = answer(
+        &s,
+        &command("CASH_ADVANCE_EPZ", "advance", Value::Null, advance_payload),
+    )
+    .await;
+    let row = by_answer(&s, &issued).await;
+    let doc = view_all(&s, &row, "cash advance").await;
+    let Document::CashAdvance { stamp, advance } = &doc else {
+        panic!("a cash advance: {doc:?}")
+    };
+    assert!(matches!(stamp.number, DocNumber::Online(_)));
+    assert_eq!(advance.sum_kop, 20000);
+    let slip = advance.slip.as_ref().expect("the card slip");
+    assert_eq!(slip.merchant.as_deref(), Some("M0000001"));
+    assert_eq!(slip.terminal.as_deref(), Some("T0000001"));
+    assert_eq!(slip.operation.as_deref(), Some("ВИДАЧА ГОТІВКИ"));
+    assert_eq!(slip.card.as_deref(), Some("4111XXXXXXXX1111"));
+    assert_eq!(slip.payment_system.as_deref(), Some("ПС-ПРИКЛАД"));
+    assert_eq!(slip.auth_code.as_deref(), Some("123456"));
+    assert_eq!(slip.rrn.as_deref(), Some("000000000002"));
+    assert_eq!(slip.fee_kop, None);
+}
+
 /// A test register prints the test title; organisation, point and address unset → empty.
 #[tokio::test]
 async fn a_test_register_without_shop_data_has_an_empty_header_and_the_test_flag() {
