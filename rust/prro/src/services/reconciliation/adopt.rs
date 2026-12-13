@@ -475,6 +475,8 @@ pub async fn adopt(
     }
 
     // (2) ONE statusRro and ONE lastChk, outside every transaction (invariant #1).
+    let mut held = pool.acquire().await?;
+    sqlx::query("BEGIN IMMEDIATE").execute(&mut *held).await?;
     let status = match dps.status_rro(fn_sign).await {
         Ok(s) => s,
         Err(e) => {
@@ -492,6 +494,8 @@ pub async fn adopt(
             })
         }
     };
+    sqlx::query("ROLLBACK").execute(&mut *held).await?;
+    drop(held);
     let answers = Answers {
         status: &status,
         dps_last_chk_id: last.as_ref().map(|a| a.id.as_str()),
