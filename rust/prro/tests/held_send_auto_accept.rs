@@ -1125,6 +1125,99 @@ async fn t7_a_crash_during_the_send_is_resolved_by_the_first_tick_after_the_rest
     assert_eq!(tax.sends(), sends_before);
 }
 
+// ─── T7b: the service itself runs the resolver ───
+//
+// Every other test here calls the resolver directly. This one runs the service as `prro serve`
+// does over a registry, and nothing else: its held-probe loop must find the hold and resolve it.
+
+mod the_services_own_loop {
+    use super::*;
+    use std::path::Path;
+
+    use prro::db::repositories::operators as ops_repo;
+    use prro::runtime::bindings::{BindingsRegistry, KeyLoadFailure, OperatorKeyLoader};
+    use prro::runtime::coding::Coding;
+
+    /// The loop signs `fn_sign` afresh per tick from the session: a real certificate and scalar.
+    struct FixtureKeys;
+    #[async_trait]
+    impl OperatorKeyLoader for FixtureKeys {
+        async fn load(
+            &self,
+            operator_id: &str,
+            _key_path: &Path,
+            _password: &[u8],
+        ) -> Result<SigningContext, KeyLoadFailure> {
+            let mut ctx = signing_ctx();
+            ctx.session = SigningSession::new_for_test(
+                operator_id.to_string(),
+                [7u8; 32],
+                TEST_CERT_DER.to_vec(),
+            );
+            Ok(ctx)
+        }
+    }
+
+    #[tokio::test]
+    async fn t7b_the_services_held_probe_loop_resolves_a_resting_hold() {
+        let (_dir, app) = boot_app().await;
+        seed_online_register(app.db()).await;
+        let tax = TaxService::new();
+        let _ = hold_first_sale(&app, &tax).await;
+        let sends_before = tax.sends();
+
+        ops_repo::insert(
+            app.db_secure(),
+            &ops_repo::NewOperator {
+                operator_id: "3000000001".into(),
+                fiscal_number: FN.into(),
+                name: "cashier".into(),
+                key_path: "/nowhere/key.dat".into(),
+                key_pass_enc: Coding::encode(b"secret1").expect("encode"),
+            },
+        )
+        .await
+        .expect("operator");
+        let registry = BindingsRegistry::build_from_db(
+            app.db_secure(),
+            app.db(),
+            tax.clone() as Arc<dyn DpsChannel>,
+            &FixtureKeys,
+        )
+        .await
+        .expect("registry");
+
+        // Run until the hold is resolved — or for twenty seconds at most.
+        let pool = app.db().clone();
+        let resolved = async move {
+            for _ in 0..400 {
+                if !audits(&pool, HELD_AUTO_RESOLVED_EVENT).await.is_empty() {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        };
+        prro::runtime::supervisor::run_with_registry(app.clone(), Arc::new(registry), resolved)
+            .await
+            .expect("the service runs and stops");
+
+        let auto = audits(app.db(), HELD_AUTO_RESOLVED_EVENT).await;
+        assert_eq!(
+            auto.len(),
+            1,
+            "the service's held-probe loop resolved the hold: {auto:?}"
+        );
+        assert_eq!(auto[0].0.as_deref(), Some(HELD_RESOLVER_ACTOR));
+        assert_eq!(payload(&auto[0])["tax_service_id"], "SFN-1");
+        let (state, sfn, _) = doc_by_lnd(app.db(), 1).await;
+        assert_eq!(state, "ACK");
+        assert_eq!(sfn.as_deref(), Some("SFN-1"));
+        assert_eq!(node_mode(app.db()).await, "ONLINE");
+        assert_eq!(pending_reservation(app.db()).await, None);
+        assert_eq!(tax.sends(), sends_before, "resolved from lastChk: nothing sent");
+    }
+}
+
 // ─── T8: shift documents and NC-03 registers are operator-only ───
 
 #[tokio::test]
@@ -1814,6 +1907,62 @@ async fn r2_taken_and_lagging_the_copy_is_refused_and_lastchk_gives_the_first_id
     assert_eq!(payload(&auto[0])["tax_service_id"], "SFN-2");
 }
 
+/// R1b — the result record of a resend the tax service answered with an id, or refused as a copy of
+/// our own document, is INFO: nothing is wrong. (A refusal or no answer is a WARNING — r6b, r7b; a
+/// refusal naming a tip we do not know is CRITICAL — r3.)
+#[tokio::test]
+async fn r1b_a_resend_answered_with_an_id_or_refused_as_ours_is_recorded_as_info() {
+    // Answered with an id.
+    {
+        let (_dir, app) = boot_app().await;
+        seed_online_register(app.db()).await;
+        let tax = TaxService::new();
+        let _ = accept_first_hold_second(&app, &tax, Send::LostNotTaken).await;
+        let_the_window_pass(app.db()).await;
+        tax.will(Send::Accept("SFN-2"));
+        let r = resolve(&app, &tax).await.expect("a hold rests");
+        assert!(
+            matches!(r.outcome, HeldOutcome::Accepted { .. }),
+            "{:?}",
+            r.outcome
+        );
+        let result = audits(app.db(), HELD_RESEND_RESULT_EVENT).await;
+        assert_eq!(result.len(), 1, "{result:?}");
+        assert_eq!(payload(&result[0])["verdict"], "Accepted");
+        assert_eq!(
+            severities(app.db(), HELD_RESEND_RESULT_EVENT).await,
+            vec!["INFO".to_string()],
+            "an id came back: nothing is wrong"
+        );
+    }
+    // Refused as a copy of our own document.
+    {
+        let (_dir, app) = boot_app().await;
+        seed_online_register(app.db()).await;
+        let tax = TaxService::new();
+        let (_, first_signed) =
+            accept_first_hold_second(&app, &tax, Send::LostButTaken("SFN-2")).await;
+        let own = hex(&held_hash(app.db(), 2).await);
+        let_the_window_pass(app.db()).await;
+        tax.script_last(Ok(ack("SFN-1", first_signed)));
+        tax.will(Send::RefuseDuplicate(own));
+        let r = resolve(&app, &tax).await.expect("a hold rests");
+        assert!(
+            matches!(r.outcome, HeldOutcome::Accepted { .. }),
+            "{:?}",
+            r.outcome
+        );
+        let result = audits(app.db(), HELD_RESEND_RESULT_EVENT).await;
+        assert_eq!(result.len(), 1, "{result:?}");
+        assert_eq!(payload(&result[0])["verdict"], "AlreadyHeld");
+        assert_eq!(
+            severities(app.db(), HELD_RESEND_RESULT_EVENT).await,
+            vec!["INFO".to_string()],
+            "the tax service names our own document as its tip: nothing is wrong"
+        );
+    }
+}
+
 /// R3 — a `-12` naming ANOTHER hash proves nothing: the hold stays, nothing else asked.
 #[tokio::test]
 async fn r3_a_minus_12_naming_another_hash_keeps_the_hold() {
@@ -2085,6 +2234,40 @@ async fn r6_unanswered_resends_stop_at_three_wire_attempts_in_total() {
     );
 }
 
+/// R6b — the result record of a resend that got no answer says what failed (the transport's own
+/// words), carries no code, and is a WARNING.
+#[tokio::test]
+async fn r6b_an_unanswered_resend_is_recorded_with_what_failed() {
+    let (_dir, app) = boot_app().await;
+    seed_online_register(app.db()).await;
+    let tax = TaxService::new();
+    let (res, _) = accept_first_hold_second(&app, &tax, Send::LostNotTaken).await;
+
+    let_the_window_pass(app.db()).await;
+    tax.will(Send::LostNotTaken);
+    let r = resolve(&app, &tax).await.expect("a hold rests");
+    assert_eq!(
+        r.outcome,
+        HeldOutcome::Kept(KeepReason::ResendUnanswered {
+            detail: "connection reset before the request arrived".into(),
+        })
+    );
+    assert_hold_untouched(&app, 2, res).await;
+    let result = audits(app.db(), HELD_RESEND_RESULT_EVENT).await;
+    assert_eq!(result.len(), 1, "{result:?}");
+    let p = payload(&result[0]);
+    assert_eq!(p["verdict"], "Unanswered");
+    assert_eq!(
+        p["text"], "connection reset before the request arrived",
+        "what failed is on the record: {p}"
+    );
+    assert_eq!(p["code"], serde_json::Value::Null, "{p}");
+    assert_eq!(
+        severities(app.db(), HELD_RESEND_RESULT_EVENT).await,
+        vec!["WARNING".to_string()]
+    );
+}
+
 /// R7 — another refusal on the resend, or an OK without an id: the hold stays.
 #[tokio::test]
 async fn r7_another_refusal_or_an_ok_without_an_id_keeps_the_hold() {
@@ -2120,6 +2303,39 @@ async fn r7_another_refusal_or_an_ok_without_an_id_keeps_the_hold() {
     assert_eq!(result.len(), 2);
     assert_eq!(payload(&result[0])["verdict"], "Refused");
     assert_eq!(payload(&result[1])["verdict"], "Refused");
+}
+
+/// R7b — the result record of a refused resend carries the tax service's code and its words; an OK
+/// without an id carries no code and the reason it is not an acceptance.
+#[tokio::test]
+async fn r7b_a_refused_resend_is_recorded_with_its_code_and_text() {
+    let (_dir, app) = boot_app().await;
+    seed_online_register(app.db()).await;
+    let tax = TaxService::new();
+    let _ = accept_first_hold_second(&app, &tax, Send::LostNotTaken).await;
+
+    let_the_window_pass(app.db()).await;
+    tax.will(Send::Refuse(-3, "ERROR_SAVE"));
+    let _ = resolve(&app, &tax).await.expect("a hold rests");
+    let_the_window_pass(app.db()).await;
+    tax.will(Send::AcceptWithoutId);
+    let _ = resolve(&app, &tax).await.expect("a hold rests");
+
+    let result = audits(app.db(), HELD_RESEND_RESULT_EVENT).await;
+    assert_eq!(result.len(), 2, "{result:?}");
+    let (refused, without_id) = (payload(&result[0]), payload(&result[1]));
+    assert_eq!(refused["verdict"], "Refused");
+    assert_eq!(refused["code"], -3, "{refused}");
+    assert_eq!(
+        refused["text"], "ERROR_SAVE",
+        "the tax service's words are on the record: {refused}"
+    );
+    assert_eq!(without_id["verdict"], "Refused");
+    assert_eq!(without_id["code"], serde_json::Value::Null, "{without_id}");
+    assert_eq!(
+        without_id["text"], "answered OK without a fiscal number",
+        "{without_id}"
+    );
 }
 
 /// R8 — the gates run before the arm: a shift document and a restored (NC-03) hold are not sent
