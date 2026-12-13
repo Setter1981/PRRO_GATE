@@ -232,7 +232,7 @@ A register takes any number of operators, each with their own key.
 - If the **primary's** key fails to load, the register has no binding at all (`OPERATOR_KEY_LOAD_FAILED`, then `OPERATOR_NOT_REGISTERED`) — an additional operator is never promoted automatically.
 - **There is no local role.** Whether an operator is a cashier or a senior cashier is fixed when the register's form 5-ПРРО is filed; the tax service reports it per operator, and the gateway will read it from there (next slice). There may be several senior cashiers.
 - **There is no operator without a key.** `add-operator` opens the key with the same loader the service uses at start, before it writes anything. A missing file, a wrong password or a container without a signing certificate is refused (`the key cannot be opened (FileNotFound | WrongPassword | Other)`, exit 64), and so is a certificate that has already expired; nothing is registered. On success the command prints the certificate's end date. (A key file that is removed or replaced AFTER registration is still caught at start: `OPERATOR_KEY_LOAD_FAILED`.)
-- The service reads operators at start: restart it after `add-operator`. Changing the primary, or deactivating an operator, has no command yet — see the rotation procedure below.
+- The running service re-reads the operators by itself within seconds. A renewed key: `renew-operator-key`; removing an operator: `remove-operator` — see below.
 
 ### Password input
 
@@ -249,7 +249,7 @@ The CLI performs the cross-DB foreign-key check that SQLite cannot enforce struc
 
 - `--fn` must exist in `fiscal_number_config` (main DB). Missing → exit 64 with `FiscalNumberNotInConfig`. Prevents orphan rows that would only surface at boot via `OPERATOR_ORPHAN_FN` Critical audit.
 - `--inn`, `--name`, `--key-path`, `--fn` must be non-empty/non-whitespace. Empty → exit 64 with `EmptyArgument(<which>)`.
-- The partial unique index `operators_active_op_fn_uidx` (migration 022) rejects registering the **same** cashier twice on one FN; a different cashier is an additional operator. Mapped to `DuplicateActiveCashier` exit 64. Rotation procedure: mark the previous row `is_active = 0` (manual `UPDATE`), then re-run `add-operator`.
+- The partial unique index `operators_active_op_fn_uidx` (migration 022) rejects registering the **same** cashier twice on one FN; a different cashier is an additional operator. Mapped to `DuplicateActiveCashier` exit 64. A new key for the same cashier: `renew-operator-key` (below).
 
 ### Recovery scenarios
 
@@ -257,17 +257,44 @@ The CLI performs the cross-DB foreign-key check that SQLite cannot enforce struc
 |---|---|---|
 | Handler returns 503 with `error_code = OPERATOR_NOT_REGISTERED` | `OPERATOR_NOT_REGISTERED` Info on the FN | Run `add-operator` for that FN |
 | Boot log shows `OPERATOR_ORPHAN_FN` Critical | Audit payload carries `operator_id` + `key_path` | Either add the missing FN to `fiscal_number_config` OR `DELETE FROM operators WHERE id = <id>` and re-register with correct FN |
-| Boot log shows `OPERATOR_KEY_LOAD_FAILED` reason=FileNotFound | Critical audit + FN absent from registry | Verify `key_path` exists on disk; if cashier rotated, `UPDATE operators SET is_active = 0 WHERE …` and re-add |
-| Boot log shows `OPERATOR_KEY_LOAD_FAILED` reason=WrongPassword | Critical | Cashier supplied wrong password during registration; rotate (mark old row inactive) and re-add |
+| Boot log shows `OPERATOR_KEY_LOAD_FAILED` reason=FileNotFound | Critical audit + FN absent from registry | Verify `key_path` exists on disk (`set-operator-key-path` if it moved); a new key: `renew-operator-key` |
+| Boot log shows `OPERATOR_KEY_LOAD_FAILED` reason=WrongPassword | Critical | Stage the key again with the right password: `renew-operator-key` (or `remove-operator` + `add-operator`) |
 | `ADMIN_OPERATOR_REGISTRATION_ATTEMPTED` audit row with **no matching `_REGISTERED` or `_FAILED` within 5 min** for the same FN+operator_id (dashboard panel §4.14) | Info → Action | Process crashed between the audit append and the secure-DB INSERT (or the post-INSERT REGISTERED audit append failed — audit-of-audit case from R4-3). Reconciliation: (1) `sudo -u prro sqlite3 var/secure.db "SELECT id, operator_id, is_active, created_at FROM operators WHERE fiscal_number = '<FN>'"`; (2) if a matching active row exists → cashier IS registered (post-INSERT audit append failed); emit a back-fill audit manually: `sudo -u prro sqlite3 var/prro.db "INSERT INTO audit_log (entity_type, entity_id, event_type, severity, event_payload_json) VALUES ('operator', '<FN>', 'ADMIN_OPERATOR_REGISTERED', 'INFO', json('{\"backfilled_from\": \"orphan_ATTEMPTED\"}'))"`; (3) if NO matching active row → process crashed pre-INSERT; re-run `prro admin add-operator` to retry; the orphan ATTEMPTED is forensic noise only. |
 
-### Key-password rotation procedure
+### Renewing a cashier's key, removing a cashier
 
-Cashier turnover or scheduled key rotation:
+No hand-written SQL any more. Both commands (and the admin page "Касири та ключі", `/kasa/<FN>/kasyr`, which runs the same functions) work beside the running service, without a restart.
 
-1. `sudo -u prro sqlite3 var/secure.db "UPDATE operators SET is_active = 0 WHERE fiscal_number = '<FN>' AND is_active = 1"` — must run as the `prro` service user; `secure.db` is `chmod 0o600 prro:prro` per HIGH-AUDIT-01, so a plain admin shell hits permission-denied.
-2. `prro admin add-operator --fn <FN> ...` with the new cashier's data.
-3. Verify boot audit log shows NO `OPERATOR_ORPHAN_FN` / `OPERATOR_KEY_LOAD_FAILED` for that FN on next start.
+**Renewed key** (same person, new certificate) — the owner first registers the new key at the tax service (form 5-ПРРО); the gateway does not do it and does not check it.
+
+```
+prro admin renew-operator-key --config <cfg> --fn <FN> --inn <cashier INN> --key-path <new key file>
+```
+
+- The key is opened with the service's loader (password as for `add-operator`), must be valid now and issued to the **same person**: the certificate subject's `serialNumber=TINUA-<number>` must equal `--inn`. Another person's key, a certificate without the tax number, or the key he already has is refused (exit 64), nothing stored.
+- It is stored as his **next** key and becomes his key when he has **no open shift of his own** on the register (DPS refuses `-2` if a shift is continued with another key): at once if he has none (with the service stopped the command switches itself; beside the service the service switches within seconds), otherwise right after that shift is closed, at the latest at his next shift open. The old row is kept inactive.
+- Output: `ADMIN_OPERATOR_NEXT_KEY_STAGED OK fiscal_number=… valid_to=… switched=yes|after-shift-close|by-service|failed:<why>`. Audit: `ADMIN_OPERATOR_NEXT_KEY_STAGED`, then `CASHIER_KEY_SWITCHED`.
+- If the staged key cannot be opened when the switch is due (file gone, certificate expired meanwhile): nothing is switched, the old key keeps working, `CASHIER_KEY_SWITCH_FAILED` (Critical) and a red note on the cashier page say why. Stage a good key again.
+- A `SHIFT_OPEN` arriving in the few seconds between the switch and the service taking the new key is refused `422 CASHIER_KEY_CHANGING` before anything is minted — repeat it.
+
+**Change the primary cashier**
+
+```
+prro admin set-primary-operator --config <cfg> --fn <FN> --inn <cashier INN>   # --cancel: cancel a staged change
+```
+
+The primary's key signs what no cashier is named for (boot recovery, the offline drain, the probes, the automatic Z, the offline-code request, the roles refresh) and the register identity of every request. With no open shift the change is made at once (beside the running service: the service makes it within seconds); with a shift open it is STAGED and applied when that shift is closed (the page shows "стане основним після закриття зміни" and can cancel it). Refused: unknown register, a cashier not active there, the cashier who is primary already. Audit: `ADMIN_PRIMARY_OPERATOR_STAGED`, `PRIMARY_OPERATOR_CHANGED`, `ADMIN_PRIMARY_OPERATOR_STAGE_CANCELLED`.
+
+**Remove a cashier**
+
+```
+prro admin remove-operator --config <cfg> --fn <FN> --inn <cashier INN>
+```
+
+- Refused (exit 64, nothing changed) while he has a shift open that he opened on the register (close it with Z first), and for the register's **last** cashier (add another first).
+- Removing the **primary** makes the earliest-added remaining cashier the primary (printed as `new_primary=`). Audit: `ADMIN_OPERATOR_REMOVED`.
+- His row stays (inactive); the service unloads his key within seconds (if another cashier's shift is open, after it is closed). He can no longer open a shift; his requests get `422 CASHIER_NOT_REGISTERED`.
+- Beside a running service the command cannot take the register's write lease: a shift open he starts in the same instant may slip in before the row is deactivated. Run it when he is not working, or use the admin page (which takes the lease).
 
 Historical rows (`is_active = 0`) accumulate intentionally for forensic continuity — they are NOT pruned automatically. Periodic ops cleanup (annual) may `DELETE` rows older than the legal retention window.
 

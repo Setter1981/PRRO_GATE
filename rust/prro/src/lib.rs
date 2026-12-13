@@ -17,6 +17,7 @@ pub mod admin;
 pub mod admin_ui;
 pub mod admin_w4_z0;
 pub mod app;
+pub mod cashier_keys;
 pub mod config;
 pub mod crypto;
 pub mod db;

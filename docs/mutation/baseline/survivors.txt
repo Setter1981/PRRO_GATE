@@ -172,3 +172,4 @@ prro/src/update/fetch.rs:247:52: replace > with >= in download
 prro/src/update/fetch.rs:284:60: replace match guard actual < expected with true in download
 prro/src/update/manifest.rs:244:45: replace | with ^ in from_hex
 prro/src/update/state.rs:229:5: replace sync_dir_of with ()
+prro/src/cashier_keys.rs:581:46: replace < with <= in switch_all_due

@@ -274,6 +274,7 @@ async fn migration_022_is_recorded() {
             .fetch_all(&pool)
             .await
             .unwrap();
-    // 043 (`ui_credentials`, admin page PINs) is the next secure migration after 022.
-    assert_eq!(versions, vec![20, 21, 22, 43]);
+    // 043 (`ui_credentials`, admin page PINs) is the next secure migration after 022, then
+    // 047 (`operator_next_key`, a cashier's staged next key and the register's next primary).
+    assert_eq!(versions, vec![20, 21, 22, 43, 47]);
 }
