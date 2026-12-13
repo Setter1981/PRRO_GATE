@@ -835,7 +835,7 @@ pub(crate) async fn authorize_resend(
         // E1a: the drain's (slice E2 replaces this branch with the offline rules).
         return Err(ResendRefused::OfflineOrigin);
     }
-    if restored && false {
+    if restored {
         return Err(ResendRefused::RestoredHold);
     }
 

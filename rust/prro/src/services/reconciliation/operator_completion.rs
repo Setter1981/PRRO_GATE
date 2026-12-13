@@ -144,7 +144,7 @@ pub async fn complete_operator_resolution_as(
             let gap = crate::services::reconciliation::held_resolution::HELD_RESEND_MIN_GAP_SECS;
             let a_resend = n.sends >= 2;
             let in_window = n.open || n.age_secs < gap;
-            if a_resend && in_window && false {
+            if a_resend && in_window {
                 return Err(OperatorCompletionError::ResendInFlight {
                     attempt: n.sends,
                     open: n.open,
