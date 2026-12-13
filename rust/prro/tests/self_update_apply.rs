@@ -593,6 +593,25 @@ async fn without_room_for_the_backups_the_install_does_not_begin() {
     } else {
         available.saturating_mul(4).max(1 << 36)
     };
+    // The stand's own connection to the secure database may still be closing in the background
+    // (a pool's `close()` is not a barrier for the files), and SQLite's last close checkpoints
+    // and TRUNCATES the database file back to its real size — undoing the length set below, so
+    // the install found room and began (the second cause of the same red, 2026-12-13). The
+    // `-wal` file goes only after that checkpoint: wait for it to be gone first.
+    let wal = {
+        let mut p = stand.layout.secure_db_path.clone().into_os_string();
+        p.push("-wal");
+        std::path::PathBuf::from(p)
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while wal.exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the stand's secure database is still open: {} exists",
+            wal.display()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     std::fs::OpenOptions::new()
         .write(true)
         .open(&stand.layout.secure_db_path)
@@ -611,7 +630,10 @@ async fn without_room_for_the_backups_the_install_does_not_begin() {
     match &outcome {
         InstallOutcome::NotInstalled(reason) => assert!(
             reason.contains("not enough free space for the backups"),
-            "{reason}"
+            "{reason} (the secure database's file is now {} bytes, was made to look {looks_like})",
+            std::fs::metadata(&stand.layout.secure_db_path)
+                .map(|m| m.len())
+                .unwrap_or(0)
         ),
         other => panic!("{other:?}"),
     }
