@@ -221,3 +221,53 @@ async fn a_start_that_finds_the_database_held_refuses_at_once() {
     assert!(started.elapsed() < Duration::from_secs(10));
     drop(held);
 }
+
+/// The patient lock waits for its holder: a lock released well inside the wait is taken, not
+/// refused on the first busy answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_patient_lock_is_taken_once_its_holder_lets_go() {
+    let stand = stand(false).await;
+    let db_path = stand.cfg.database.db_path.clone();
+    let held = prro::runtime::singleton::acquire_without_update_gate(&db_path)
+        .expect("the lock, held by another process");
+    let release = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        drop(held);
+    });
+    let taken = tokio::time::timeout(
+        Duration::from_secs(30),
+        prro::update::apply::lock_patiently(&db_path, Duration::from_secs(20)),
+    )
+    .await
+    .expect("the wait ends");
+    release.await.unwrap();
+    assert!(
+        taken.is_ok(),
+        "a lock released inside the wait was refused: {:?}",
+        taken.err()
+    );
+}
+
+/// The patient lock gives up when its wait has run out: a lock held throughout is refused
+/// soon after the wait, not waited for without end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_patient_lock_gives_up_when_its_wait_has_run_out() {
+    let stand = stand(false).await;
+    let db_path = stand.cfg.database.db_path.clone();
+    let held = prro::runtime::singleton::acquire_without_update_gate(&db_path)
+        .expect("the lock, held by another process");
+    let started = Instant::now();
+    let refused = tokio::time::timeout(
+        Duration::from_secs(15),
+        prro::update::apply::lock_patiently(&db_path, Duration::from_millis(700)),
+    )
+    .await
+    .expect("a held lock is refused once the wait has run out, not waited for without end");
+    assert!(refused.is_err(), "a held lock was taken");
+    assert!(
+        started.elapsed() >= Duration::from_millis(700),
+        "refused before the wait ran out: {:?}",
+        started.elapsed()
+    );
+    drop(held);
+}
