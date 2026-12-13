@@ -1,0 +1,167 @@
+# Maria-304 tap
+
+A recorder between 1C and a real Maria-304 fiscal register. 1C's connection string is pointed
+at the tap; the tap opens one connection to the real device for each connection 1C makes and
+passes the bytes both ways **unchanged**, while a copy of every byte goes to a spool on disk.
+The spool is the ground truth for the receipt parser and for replaying a day on a TEST
+register later (slices M1a / M3); the tap itself talks to nothing else.
+
+```
+1C ──► Resonance DLL ──► tcp://127.0.0.1:9104 ──► maria304-tap ──► Maria-304 at HOST:PORT   (production, unchanged)
+                                                      │
+                                                      └─► %ProgramData%\PrroMaria304Tap\spool\frames-YYYYMMDD.jsonl
+```
+
+It sits in the path of a PRODUCTION register: if it is down, 1C cannot reach the device.
+Everything below is built around that.
+
+## What it guarantees
+
+| | |
+|---|---|
+| Byte-transparent | Bytes are copied as read — never re-framed, re-encoded or held back beyond one read; `TCP_NODELAY` on both sockets. The tap never sends the device a byte 1C did not send. |
+| One client at a time | Like the device. A second client while one is served is closed at once (`refused_second_client` in the spool). The next client after the first leaves is served. |
+| The device connection follows 1C's | Opened when 1C connects, closed when 1C leaves — the device's own reconnect cooldown stays the device's. Connect timeout 5 s (`--connect-timeout-ms`); if the device cannot be reached, 1C's connection is closed (what the DLL sees from a dead device). |
+| Ends are passed on | When one side ends its stream, the other side's stream is ended after everything before it was passed on (half-close); an error on one side closes the other. If a side that got the end does not finish its own within 5 s, both are closed, so a silent peer cannot hold the slot. |
+| Recording cannot slow or break forwarding | Bytes are forwarded first; the copy goes to a bounded queue (4096 reads) with a non-blocking `try_send`. Queue full, disk full, folder gone, writer panicked: the RECORD is dropped and counted (`records_dropped`), the bytes still pass. Tested with a writer that takes 1 s per record, a spool that cannot be written, a folder replaced by a file mid-run, a writer that panics. |
+| No password on disk | The cashier login `UPAS<10-character password><cashier>` is written with the 10 password bytes as `*` — in the spool only; the device gets the real password. Works when the command or the password is split across reads at any byte. |
+| Spool survives a crash | One write per line, nothing buffered in the process (a crash loses at most the line being written); `fsync` at most once a second (a power loss can lose what the OS had not written out: about the last second). |
+| Graceful stop | Ctrl+C / SIGTERM in a console, the service manager's stop (or the machine going down) for the service: stop accepting, close both sockets of the connection being served, write what is queued, sync, last heartbeat with `stopped: 1`. Every wait is bounded. Closing the console window is NOT graceful (Windows ends the process right after the notice; at most the last line is lost). |
+
+## On the register PC
+
+The kit scripts are in `windows/setup` (`maria-tap-on.cmd`, `maria-tap-off.cmd`,
+`maria-tap-status.cmd`, `maria-tap.ps1`), beside `maria304-tap.exe`.
+
+1. **Note the current connection string** in 1C's fiscal register settings, e.g.
+   `tcp://192.168.1.50:9100`. That `HOST:PORT` is the device's address.
+2. **Install** — `maria-tap-on.cmd` (asks for Administrator rights itself). It asks for the
+   device's address, registers the tap as a Windows service `PrroMaria304Tap` (starts with
+   Windows, restarted by the service manager 5 s after a crash, 5 s again, then 30 s), starts
+   it and waits until it listens on `127.0.0.1:9104`.
+3. **Switch 1C**: change the connection string to `tcp://127.0.0.1:9104` and reconnect the
+   register in 1C. Then do something that reaches the device without a fiscal effect (the
+   register's connection check or status in 1C).
+4. **Check** — `maria-tap-status.cmd`: `ALIVE`, `1C connected` while 1C holds the
+   connection, the byte counters growing, `0 dropped`, `last error: none`.
+
+**Rollback = put the old connection string back in 1C** (`tcp://192.168.1.50:9100`) and
+reconnect. That alone takes the tap out of the path. Then `maria-tap-off.cmd` removes the
+service (it refuses while 1C is connected through the tap; `maria-tap.ps1 -Action Off -Force`
+overrides). The spool stays.
+
+**The spool holds real receipts** (goods, sums, cashier names, card data the DLL sends). It
+stays on the register PC: `%ProgramData%\PrroMaria304Tap\spool`. Do not copy it into this
+repository, a ticket or a chat. One tap per spool folder.
+
+## Commands
+
+```
+maria304-tap run --device HOST:PORT --spool DIR [--listen IP:PORT] [--connect-timeout-ms N]
+maria304-tap status --spool DIR [--json]          exit 0 = alive, 3 = not running
+maria304-tap frames --spool FILE [--spool FILE …] [--json]
+maria304-tap service install --device HOST:PORT --spool DIR [--listen …] [--connect-timeout-ms N] [--name NAME]
+maria304-tap service uninstall [--name NAME]
+```
+
+`--listen` defaults to `127.0.0.1:9104` (loopback only; another address only when given).
+`service …` needs an administrator's prompt and exists on Windows only; the service runs
+`maria304-tap service run …` with the settings given to `install` (the spool path made
+absolute). A service does not catch console events — Windows sends them to services when any
+user signs out.
+
+### `frames` — the offline reader
+
+```
+2026-12-13T10:30:15.123+02:00 #5 c2d UPAS crc=redacted "**********Касир" 2a2a2a…
+2026-12-13T10:30:15.140+02:00 #5 d2c DONE crc=ok "" 
+```
+
+Per connection: the two byte streams put back together in read order and cut into frames
+`0xFD <payload 4..252> <len> 0xFE [crc16 LE]` (layout, CRC and CP866 re-implemented from
+`rust/maria304_driver/src/wire/`). One line per frame: the time of the read that completed
+it, `#conn`, direction, the 4-letter command, the CRC verdict (`ok`, `bad`, `none` — no CRC,
+before `CSIN1` —, `redacted` — the hidden password), the rest of the payload as CP866 text and
+as hex. Also `junk` (bytes outside any frame), `truncated` (a frame cut by the end of the
+connection), `gap` (reads missing from the spool: the streams restart there), and the spool's
+events. `--json`: one object per line with the same fields.
+
+## The spool
+
+`DIR\frames-YYYYMMDD.jsonl`, one file per LOCAL day, one JSON object per line:
+
+```json
+{"v":1,"ts":"2026-12-13T10:30:15.123+02:00","conn":5,"n":17,"dir":"c2d","hex":"fd55504153…"}
+{"v":1,"ts":"2026-12-13T10:30:15.120+02:00","conn":5,"ev":"open","detail":{"peer":"127.0.0.1:50123","device":"192.168.1.50:9100"}}
+```
+
+- `ts`: local wall clock with offset, milliseconds — taken when the bytes were read.
+- `conn`: the client's number. Refused clients get one too. It continues from the newest spool
+  file after a restart, so a number is never reused in a folder.
+- `n`: the read's number within the connection, both directions together, from 0, in the order
+  the reads happened (a request's reads always come before the answer's). Lines of one
+  connection can stand a few places out of `n` order in the file; `n` is the order.
+- `dir`: `c2d` (1C → device) or `d2c` (device → 1C). `hex`: the bytes of ONE read, as
+  forwarded (password hidden).
+- Events: `start`, `stop` (`conn` 0: the tap's own), `open`, `close` (`detail.reason`:
+  `client_closed`, `device_closed`, `client_error`, `device_error`, `stop`, `tap_error`; the
+  bytes each way; `closed_after_grace`), `device_unreachable`, `refused_second_client`.
+- No decoded text in the spool: the raw bytes are the record; `frames` decodes.
+
+## Heartbeat
+
+`DIR\maria304-tap.heartbeat.json`, rewritten whole (temporary file + rename) at start, every
+10 s, at once when 1C connects or leaves, and on a clean stop with `counters.stopped = 1`.
+Shape of the companions' contract (`docs/operations/companion-heartbeat.md`) plus the tap's
+own fields:
+
+| Field | |
+|---|---|
+| `listen`, `listening` | the configured address; the address actually listened on (`null` while it cannot bind — retried every 2 s) |
+| `device`, `spool` | as configured |
+| `connected`, `current_conn` | 1C connected now, and its connection number |
+| `counters` | `connections` (served), `refused_second_client`, `device_unreachable`, `bytes_c2d`, `bytes_d2c`, `records_written`, `records_dropped`, `heartbeat_writes_failed`; gauges `connected`, `stopped` |
+| `last_errors` | the newest 20, oldest first: `listen_failed`, `accept_failed`, `device_unreachable`, `spool_write_failed` (once per run of failures), `spool_file_vanished`, `writer_panicked`, `recorder_panicked`, `session_failed` |
+
+## Build and test
+
+A standalone crate (own `Cargo.lock`, not in the `rust/` workspace; toolchain pinned as the
+gateway's). Dependencies: `chrono` (local time zone), `ctrlc` (Ctrl+C / SIGTERM),
+`serde_json`, and on Windows `windows-service` (the same crate the gateway's service uses).
+
+```
+cargo test --locked                                                   # Linux: 36 tests, real loopback sockets
+cargo build --release --locked --target x86_64-pc-windows-msvc       # on Windows
+cargo build --release --locked --target x86_64-pc-windows-gnu        # from Linux with mingw-w64
+```
+
+No Unix-only API outside `cfg`; the Windows-only service module is `cfg(windows)`. CI
+(`.github/workflows/maria304-tap.yml`) runs fmt, clippy and the tests on Linux and Windows.
+
+The kit's `windows/setup/build.sh` does not package the tap yet. To add it, beside the mirror's
+block: build (or take `$TAP_EXE`) `maria304-tap.exe` into the kit, add `maria-tap.ps1` to the
+`with_bom_crlf` lines and `maria-tap-on.cmd maria-tap-off.cmd maria-tap-status.cmd` to the
+`crlf` list.
+
+## Verified / not verified
+
+Verified on Linux (loopback, a fake device and a fake 1C in the tests): byte-exactness both
+ways for chunkings from single bytes to 60 KB and a 1 MiB burst each way; causal numbering of
+reads; one client at a time and the next one served; half-close each way; a silent peer closed
+after the grace; an unreachable / unanswering device; the spool reassembling to exactly the
+bytes that crossed; the password hidden at every split of the stream and absent from every
+file; an unwritable spool, a folder replaced mid-run, a 1 s-per-record writer and a panicking
+writer all leaving forwarding untouched; the heartbeat's content; the `frames` reader; SIGTERM
+on the real binary. The Windows build compiles (cross-checked for `x86_64-pc-windows-gnu`).
+
+**Not verified** — has never run:
+
+- against a real Maria-304 or through the vendor DLL: the DLL's timeouts, its reaction to an
+  accepted-then-closed connection when the device is unreachable (instead of a refused one),
+  the device's 3-second reconnect cooldown seen through the tap, keep-alives or idle timeouts
+  on either side;
+- the Windows service on a real service manager (install, start, stop, restart after a
+  crash, PRESHUTDOWN), and the kit scripts with a real UAC prompt;
+- whether, on Windows, shutting a socket down wakes a read blocked on it in another thread
+  (the stop and the grace rely on it on Linux; on Windows a thread that does not wake is
+  left behind and the slot is freed anyway).
