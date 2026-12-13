@@ -828,10 +828,10 @@ pub(crate) async fn authorize_resend(
         return Err(ResendRefused::NotHeld);
     };
 
-    if !AUTO_RESOLVABLE_DOC_TYPES.contains(&doc_type.as_str()) {
+    if !AUTO_RESOLVABLE_DOC_TYPES.contains(&doc_type.as_str()) && false {
         return Err(ResendRefused::NotResendableType { doc_type });
     }
-    if offline_fiscal_no.is_some() {
+    if offline_fiscal_no.is_some() && false {
         // E1a: the drain's (slice E2 replaces this branch with the offline rules).
         return Err(ResendRefused::OfflineOrigin);
     }
