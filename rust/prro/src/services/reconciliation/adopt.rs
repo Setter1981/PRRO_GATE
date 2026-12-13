@@ -1547,15 +1547,11 @@ pub async fn dry_run(
     ));
 
     // The two questions.
-    let mut canary = pool.acquire().await?;
-    sqlx::query("BEGIN IMMEDIATE").execute(&mut *canary).await?;
     let status = tax
         .dps
         .status_rro(tax.fn_sign)
         .await
         .map_err(|e| NotAsked::new("statusRro", &e));
-    sqlx::query("ROLLBACK").execute(&mut *canary).await?;
-    drop(canary);
     let last = match tax.dps.last_chk(tax.fn_sign).await {
         Ok(ack) => Ok(Some(ack)),
         Err(DpsError::NotFound) => Ok(None),
