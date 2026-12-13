@@ -1255,3 +1255,40 @@ async fn advice_with_only_a_version_or_only_a_notice_is_taken() {
         assert_eq!(got, want, "{answer}");
     }
 }
+
+// ── third pass: the host line ────────────────────────────────────────────────────────────────
+
+#[test]
+fn the_host_line_names_this_machine_and_its_utc_offset_in_minutes() {
+    // A fixed zone two hours east of UTC (POSIX TZ, the sign is inverted). chrono reads `TZ` on
+    // Unix; this test runs in its own process (nextest), so nothing else sees the change.
+    #[cfg(unix)]
+    std::env::set_var("TZ", "XXX-2");
+    let dir = tempfile::tempdir().unwrap();
+    let h = sysinfo::host(&dir.path().join("main.db"), false);
+    assert_eq!(h.os_family, std::env::consts::OS);
+    assert_eq!(h.arch, std::env::consts::ARCH);
+    let cores = std::thread::available_parallelism().unwrap().get();
+    assert_eq!(h.logical_cores, Some(u32::try_from(cores).unwrap()));
+    assert!(h.logical_cores >= Some(1));
+    let minutes = h.utc_offset_minutes.expect("the offset is always read");
+    assert!(
+        (-12 * 60..=14 * 60).contains(&minutes),
+        "{minutes}: no zone is further than -12 h / +14 h from UTC"
+    );
+    #[cfg(unix)]
+    assert_eq!(minutes, 120, "7200 s east of UTC is 120 minutes");
+    // The test binary runs from the cargo target folder.
+    let exe = std::env::current_exe()
+        .unwrap()
+        .to_string_lossy()
+        .to_lowercase();
+    let installed =
+        exe.starts_with("/opt/") || exe.starts_with("/usr/") || exe.contains("\\program files");
+    assert_eq!(
+        h.exe_location,
+        if installed { "installed" } else { "elsewhere" },
+        "{exe}"
+    );
+    assert_eq!(h.hostname, None, "no hostname below level 2");
+}
