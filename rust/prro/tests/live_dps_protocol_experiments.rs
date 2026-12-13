@@ -136,6 +136,9 @@ const ENV_E15_VARIANT: &str = "PRRO_LIVE_EXPERIMENT_E15_VARIANT";
 const ENV_E16_VARIANT: &str = "PRRO_LIVE_EXPERIMENT_E16_VARIANT";
 const ENV_E17_VARIANT: &str = "PRRO_LIVE_EXPERIMENT_E17_VARIANT";
 const ENV_TS_OFFSET_S: &str = "PRRO_LIVE_EXPERIMENT_TS_OFFSET_S";
+/// E33: what the cash row's `SMB` holds — `cash` (default, the cash part before rounding)
+/// or `total` (the whole receipt before rounding).
+const ENV_E33_SMB: &str = "PRRO_LIVE_EXPERIMENT_E33_SMB";
 const ENV_Z_SUM_KOP: &str = "PRRO_LIVE_EXPERIMENT_Z_SUM_KOP";
 const ENV_Z_SELL_COUNT: &str = "PRRO_LIVE_EXPERIMENT_Z_SELL_COUNT";
 
@@ -1284,6 +1287,535 @@ fn e28_verdict(
         // An OK answer while nothing moved, or no reads after a refusal / a lost answer.
         (Some(false), Sent::Accepted) | (None, _) => E28Verdict::Unknown,
     }
+}
+
+// ─── E31–E38 pure helpers: cash rounding, documents built by hand ───────────
+//
+// The gateway's builder cannot write `SMB` / `SMM` (nor the Z's `SMIP` / `SMIM` / `SMOP` /
+// `SMOM`), so these documents are written here, in the production builder's exact shape —
+// `<RQ NDv PrV V>`, `<DAT DI FN TN V ZN>`, attributes in byte order, `<X …></X>`, no prolog,
+// cp1251 — with only the attributes under test added.  Two unit tests pin that a hand-built
+// document WITHOUT them is byte-identical to the production builder's (sale and Z).
+// Like every experiment sale in this file, the lines carry no tax group (`TX`), so a
+// receipt has no `<TX>` and a Z no `<TXS>`: the only amounts in a Z are its payment rows.
+
+/// cp1251 for the hand-built documents: ASCII and the Cyrillic letters (А–я, Ґґ Єє Іі Її Ёё).
+fn cp1251_hand(s: &str) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity(s.len());
+    for c in s.chars() {
+        let b = match c {
+            c if c.is_ascii() => c as u8,
+            'А'..='я' => (c as u32 - 0x0410 + 0xC0) as u8,
+            'Ґ' => 0xA5,
+            'ґ' => 0xB4,
+            'Є' => 0xAA,
+            'є' => 0xBA,
+            'І' => 0xB2,
+            'і' => 0xB3,
+            'Ї' => 0xAF,
+            'ї' => 0xBF,
+            'Ё' => 0xA8,
+            'ё' => 0xB8,
+            other => return Err(format!("cp1251: no byte for {other:?}")),
+        };
+        out.push(b);
+    }
+    Ok(out)
+}
+
+/// `<name a="…" b="…">` with the attributes sorted by name, as the production builder does.
+fn hand_tag(out: &mut String, name: &str, attrs: &[(&str, String)]) {
+    let mut sorted: Vec<&(&str, String)> = attrs.iter().collect();
+    sorted.sort_by(|a, b| a.0.cmp(b.0));
+    out.push('<');
+    out.push_str(name);
+    for (k, v) in sorted {
+        out.push(' ');
+        out.push_str(k);
+        out.push_str("=\"");
+        out.push_str(v);
+        out.push('"');
+    }
+    out.push('>');
+}
+
+fn hand_open(out: &mut String, fiscal_number: &str, tn: &str, di: u32, zn: u32) {
+    hand_tag(
+        out,
+        "RQ",
+        &[
+            ("NDv", "ПРО_каса".into()),
+            ("PrV", "1.1".into()),
+            ("V", "1".into()),
+        ],
+    );
+    hand_tag(
+        out,
+        "DAT",
+        &[
+            ("DI", di.to_string()),
+            ("FN", fiscal_number.into()),
+            ("TN", tn.into()),
+            ("V", "1".into()),
+            ("ZN", zn.to_string()),
+        ],
+    );
+}
+
+fn hand_close(out: &mut String, ts: &str, prev: Option<&[u8; 32]>) {
+    out.push_str("<TS>");
+    out.push_str(ts);
+    out.push_str("</TS></DAT><MAC>");
+    out.push_str(&prev.map(|p| hex_lower(p)).unwrap_or_default());
+    out.push_str("</MAC></RQ>");
+}
+
+/// One goods line: quantity 1 (`Q="1000"`), price = sum.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HandLine {
+    code: &'static str,
+    name: &'static str,
+    sum: i64,
+}
+
+/// One payment row of a receipt.  `t`: "0" cash, "1" another form (the card of E29).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+struct HandPay {
+    name: &'static str,
+    t: &'static str,
+    sm: i64,
+    smb: Option<i64>,
+    smm: Option<i64>,
+    smp: Option<i64>,
+    rm: Option<i64>,
+}
+
+/// A sale (`ret: false`, `<C T="0">`) or a return (`<C T="1">`); `total` = `<E SM>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HandCheck {
+    ret: bool,
+    lines: Vec<HandLine>,
+    pays: Vec<HandPay>,
+    total: i64,
+}
+
+fn hand_check_xml(
+    fiscal_number: &str,
+    tn: &str,
+    ts: &str,
+    prev: Option<&[u8; 32]>,
+    di: u32,
+    c: &HandCheck,
+) -> Result<Vec<u8>, String> {
+    let mut out = String::new();
+    hand_open(&mut out, fiscal_number, tn, di, 0);
+    hand_tag(&mut out, "C", &[("T", if c.ret { "1" } else { "0" }.into())]);
+    let mut n = 1u32;
+    for l in &c.lines {
+        hand_tag(
+            &mut out,
+            "P",
+            &[
+                ("C", l.code.into()),
+                ("N", n.to_string()),
+                ("NM", l.name.into()),
+                ("PRC", l.sum.to_string()),
+                ("Q", "1000".into()),
+                ("SM", l.sum.to_string()),
+            ],
+        );
+        out.push_str("</P>");
+        n += 1;
+    }
+    for p in &c.pays {
+        let mut attrs: Vec<(&str, String)> = vec![
+            ("N", n.to_string()),
+            ("NM", p.name.into()),
+            ("SM", p.sm.to_string()),
+            ("T", p.t.into()),
+        ];
+        for (k, v) in [("SMB", p.smb), ("SMM", p.smm), ("SMP", p.smp), ("RM", p.rm)] {
+            if let Some(v) = v {
+                attrs.push((k, v.to_string()));
+            }
+        }
+        hand_tag(&mut out, "M", &attrs);
+        out.push_str("</M>");
+        n += 1;
+    }
+    hand_tag(
+        &mut out,
+        "E",
+        &[
+            ("FN", fiscal_number.into()),
+            ("N", n.to_string()),
+            ("NO", di.to_string()),
+            ("SM", c.total.to_string()),
+            ("TS", ts.into()),
+        ],
+    );
+    out.push_str("</E></C>");
+    hand_close(&mut out, ts, prev);
+    cp1251_hand(&out)
+}
+
+/// One payment row of a Z.  The rounding totals are written only when `Some`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+struct HandZPay {
+    name: &'static str,
+    t: &'static str,
+    smi: i64,
+    smo: i64,
+    smip: Option<i64>,
+    smim: Option<i64>,
+    smop: Option<i64>,
+    smom: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HandZ {
+    z_no: u32,
+    pays: Vec<HandZPay>,
+    sells: u32,
+    returns: u32,
+}
+
+fn hand_z_xml(
+    fiscal_number: &str,
+    tn: &str,
+    ts: &str,
+    prev: Option<&[u8; 32]>,
+    di: u32,
+    z: &HandZ,
+) -> Result<Vec<u8>, String> {
+    let mut out = String::new();
+    hand_open(&mut out, fiscal_number, tn, di, z.z_no);
+    hand_tag(&mut out, "Z", &[("NO", z.z_no.to_string())]);
+    let mut pays: Vec<&HandZPay> = z.pays.iter().collect();
+    pays.sort_by(|a, b| a.name.cmp(b.name));
+    for p in pays {
+        let mut attrs: Vec<(&str, String)> = vec![
+            ("NM", p.name.into()),
+            ("SMI", p.smi.to_string()),
+            ("SMO", p.smo.to_string()),
+            ("T", p.t.into()),
+        ];
+        for (k, v) in [
+            ("SMIP", p.smip),
+            ("SMIM", p.smim),
+            ("SMOP", p.smop),
+            ("SMOM", p.smom),
+        ] {
+            if let Some(v) = v {
+                attrs.push((k, v.to_string()));
+            }
+        }
+        hand_tag(&mut out, "M", &attrs);
+        out.push_str("</M>");
+    }
+    hand_tag(
+        &mut out,
+        "NC",
+        &[("NI", z.sells.to_string()), ("NO", z.returns.to_string())],
+    );
+    out.push_str("</NC></Z>");
+    hand_close(&mut out, ts, prev);
+    cp1251_hand(&out)
+}
+
+/// What the ACCEPTED documents of a shift add up to.  Cash in = what the drawer got
+/// (`SM` − `RM`); rounding of a sale goes to `SMIP`/`SMIM`, of a return to `SMOP`/`SMOM`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+struct ShiftTally {
+    cash_in: i64,
+    cash_out: i64,
+    card_in: i64,
+    card_out: i64,
+    smip: i64,
+    smim: i64,
+    smop: i64,
+    smom: i64,
+    sells: u32,
+    returns: u32,
+}
+
+/// How a Z writes the rounding totals.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ZMode {
+    /// As the format says: each nonzero total as a positive number of kopecks.
+    Rounded,
+    /// No rounding totals at all.
+    Plain,
+    /// `SMIM` written as a NEGATIVE number (E36).
+    NegativeSmim,
+}
+
+impl ShiftTally {
+    fn add(&mut self, c: &HandCheck) {
+        for p in &c.pays {
+            let net = p.sm - p.rm.unwrap_or(0);
+            let (up, down) = (p.smp.unwrap_or(0), p.smm.unwrap_or(0));
+            match (p.t == "0", c.ret) {
+                (true, false) => {
+                    self.cash_in += net;
+                    self.smip += up;
+                    self.smim += down;
+                }
+                (true, true) => {
+                    self.cash_out += net;
+                    self.smop += up;
+                    self.smom += down;
+                }
+                (false, false) => self.card_in += p.sm,
+                (false, true) => self.card_out += p.sm,
+            }
+        }
+        if c.ret {
+            self.returns += 1;
+        } else {
+            self.sells += 1;
+        }
+    }
+
+    fn z(&self, z_no: u32, mode: ZMode) -> HandZ {
+        let nz = |v: i64| (v != 0).then_some(v);
+        let rounding = mode != ZMode::Plain;
+        let mut pays = Vec::new();
+        if self.card_in != 0 || self.card_out != 0 {
+            pays.push(HandZPay {
+                name: "CARD",
+                t: "1",
+                smi: self.card_in,
+                smo: self.card_out,
+                ..HandZPay::default()
+            });
+        }
+        let any_cash = [self.cash_in, self.cash_out, self.smip, self.smim, self.smop, self.smom]
+            .iter()
+            .any(|v| *v != 0);
+        if any_cash {
+            pays.push(HandZPay {
+                name: "CASH",
+                t: "0",
+                smi: self.cash_in,
+                smo: self.cash_out,
+                smip: if rounding { nz(self.smip) } else { None },
+                smim: match mode {
+                    ZMode::Rounded => nz(self.smim),
+                    ZMode::NegativeSmim => nz(-self.smim),
+                    ZMode::Plain => None,
+                },
+                smop: if rounding { nz(self.smop) } else { None },
+                smom: if rounding { nz(self.smom) } else { None },
+            });
+        }
+        HandZ {
+            z_no,
+            pays,
+            sells: self.sells,
+            returns: self.returns,
+        }
+    }
+}
+
+/// The eight rounding experiments.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RoundingExp {
+    E31,
+    E32,
+    E33,
+    E34,
+    E35,
+    E36,
+    E37,
+    E38,
+}
+
+/// One document of a rounding experiment; `refers_to_sale`: a return that names the sale
+/// accepted just before it (envelope `id_cancel`, as production's RETURN) — skipped when
+/// that sale was not accepted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RoundingStep {
+    label: &'static str,
+    check: HandCheck,
+    refers_to_sale: bool,
+}
+
+const GOODS: &str = "Test item";
+
+fn one_line(sum: i64) -> Vec<HandLine> {
+    vec![HandLine {
+        code: "exp-1",
+        name: GOODS,
+        sum,
+    }]
+}
+
+fn cash(sm: i64) -> HandPay {
+    HandPay {
+        name: "CASH",
+        t: "0",
+        sm,
+        ..HandPay::default()
+    }
+}
+
+/// The format's own rounding example (`530962.md`, Додаток І): goods 50.51, cash row
+/// `SMB="5051" SMM="1" SM="5050"`, `<E SM="5051">`.
+fn rounded_down_sale() -> HandCheck {
+    HandCheck {
+        ret: false,
+        lines: one_line(5051),
+        pays: vec![HandPay {
+            smb: Some(5051),
+            smm: Some(1),
+            ..cash(5050)
+        }],
+        total: 5051,
+    }
+}
+
+/// E33's cash row: `SMB` = the CASH PART before rounding (default; 50.51 − 30.00 = 20.51),
+/// or the whole receipt before rounding (`PRRO_LIVE_EXPERIMENT_E33_SMB=total`: 50.51).
+fn e33_sale(smb_total: bool) -> HandCheck {
+    HandCheck {
+        ret: false,
+        lines: one_line(5051),
+        pays: vec![
+            HandPay {
+                name: "CARD",
+                t: "1",
+                sm: 3000,
+                ..HandPay::default()
+            },
+            HandPay {
+                smb: Some(if smb_total { 5051 } else { 2051 }),
+                smm: Some(1),
+                ..cash(2050)
+            },
+        ],
+        total: 5051,
+    }
+}
+
+fn rounding_plan(exp: RoundingExp, e33_smb_total: bool) -> Vec<RoundingStep> {
+    let step = |label, check| RoundingStep {
+        label,
+        check,
+        refers_to_sale: false,
+    };
+    match exp {
+        RoundingExp::E31 => vec![
+            step("E31a sale 50.51 rounded DOWN to 50.50", rounded_down_sale()),
+            step(
+                "E31b sale 50.57 rounded UP to 50.60",
+                HandCheck {
+                    ret: false,
+                    lines: one_line(5057),
+                    pays: vec![HandPay {
+                        smb: Some(5057),
+                        smp: Some(3),
+                        ..cash(5060)
+                    }],
+                    total: 5057,
+                },
+            ),
+        ],
+        RoundingExp::E32 => vec![
+            step(
+                "E32a SMM=5 where SMB-SM=1",
+                HandCheck {
+                    pays: vec![HandPay {
+                        smb: Some(5051),
+                        smm: Some(5),
+                        ..cash(5050)
+                    }],
+                    ..rounded_down_sale()
+                },
+            ),
+            step(
+                "E32b SM=5040 where SMB-SMM=5050",
+                HandCheck {
+                    pays: vec![HandPay {
+                        smb: Some(5051),
+                        smm: Some(1),
+                        ..cash(5040)
+                    }],
+                    ..rounded_down_sale()
+                },
+            ),
+        ],
+        RoundingExp::E33 => vec![step(
+            "E33 sale 50.51: card 30.00 + cash 20.51 rounded DOWN to 20.50",
+            e33_sale(e33_smb_total),
+        )],
+        RoundingExp::E34 => vec![step(
+            "E34 sale 565.55, 600.00 handed over, rounded UP to 565.60, change 34.40",
+            HandCheck {
+                ret: false,
+                lines: one_line(56555),
+                pays: vec![HandPay {
+                    smb: Some(56555),
+                    smp: Some(5),
+                    rm: Some(3440),
+                    ..cash(60000)
+                }],
+                total: 56555,
+            },
+        )],
+        RoundingExp::E35 | RoundingExp::E36 => vec![step(
+            "sale 50.51 rounded DOWN to 50.50",
+            rounded_down_sale(),
+        )],
+        RoundingExp::E37 => vec![
+            step("E37 sale 50.51 rounded DOWN to 50.50", rounded_down_sale()),
+            RoundingStep {
+                label: "E37 RETURN of that sale, 50.51 rounded DOWN to 50.50",
+                check: HandCheck {
+                    ret: true,
+                    ..rounded_down_sale()
+                },
+                refers_to_sale: true,
+            },
+        ],
+        RoundingExp::E38 => vec![
+            step(
+                "E38a one line 100.00, <E SM> 150.00, cash 150.00",
+                HandCheck {
+                    ret: false,
+                    lines: one_line(10000),
+                    pays: vec![cash(15000)],
+                    total: 15000,
+                },
+            ),
+            step(
+                "E38b one line 100.00, <E SM> 50.00, cash 50.00",
+                HandCheck {
+                    ret: false,
+                    lines: one_line(10000),
+                    pays: vec![cash(5000)],
+                    total: 5000,
+                },
+            ),
+        ],
+    }
+}
+
+/// The Z under test, and the Z sent after it if it is clearly refused.
+fn rounding_z_modes(exp: RoundingExp) -> (ZMode, ZMode) {
+    match exp {
+        RoundingExp::E35 => (ZMode::Plain, ZMode::Rounded),
+        RoundingExp::E36 => (ZMode::NegativeSmim, ZMode::Rounded),
+        _ => (ZMode::Rounded, ZMode::Plain),
+    }
+}
+
+/// (message cap, document cap): preflight, shift open, the plan, the Z under test, the Z
+/// after a refusal; the closing (7 calls, and at most one more Z: a last-resort plain one
+/// from the production builder, only if the server still reports the shift open).
+fn rounding_caps(exp: RoundingExp) -> (u32, u32) {
+    let docs = 1 + rounding_plan(exp, false).len() as u32 + 2;
+    (PREFLIGHT_RPCS + docs + CLOSING_RPCS, docs + 1)
 }
 
 // ─── Live runtime ───────────────────────────────────────────────────────────
@@ -4924,6 +5456,350 @@ async fn e28_body(run: &mut Run, rec: &mut E28Rec) -> Result<(), String> {
     Ok(())
 }
 
+// ─── E31–E38 — cash rounding ────────────────────────────────────────────────
+
+impl Run {
+    /// A log line carrying the EXACT unsigned XML of a document (it holds no secret): the
+    /// usual `key=value` prefix, then `xml=` and the XML as it is, unquoted, last.
+    fn note_xml(&mut self, label: &str, xml: &[u8]) {
+        self.step += 1;
+        let utc = chrono::Utc::now().to_rfc3339();
+        let text = prro::xml::cp1251::decode(xml)
+            .unwrap_or_else(|| String::from_utf8_lossy(xml).into_owned());
+        let line = format!(
+            "{} xml={text}",
+            log_line(
+                &utc,
+                self.name,
+                self.step,
+                self.rpcs,
+                self.cap,
+                &[
+                    ("event", "XML".into()),
+                    ("label", label.into()),
+                    ("bytes", xml.len().to_string()),
+                ],
+            )
+        );
+        println!("{line}");
+        let _ = writeln!(self.log, "{line}");
+        let _ = self.log.flush();
+    }
+
+    /// Sign and send ONE hand-built document chained from our tip with the next local
+    /// number; an accepted one moves the tip and the numbering.  Logs its XML first.
+    async fn send_hand(
+        &mut self,
+        label: &str,
+        kind: &'static str,
+        xml_for: impl Fn(&str, &str, &str, Option<&[u8; 32]>, u32) -> Result<Vec<u8>, String>,
+        check_type: DpsCheckType,
+        id_cancel: Option<String>,
+    ) -> Result<SendOutcome, String> {
+        let di = self.next_di();
+        let prev = self.expected_tip;
+        let (ts, dt) = kyiv_ts(chrono::Utc::now());
+        let xml = xml_for(&self.fiscal_number, &self.tn, &ts, prev.as_ref(), di)?;
+        self.note_xml(label, &xml);
+        let mut b = self
+            .sign(kind, xml, di, di as i32, prev, check_type, None, None, dt)
+            .await?;
+        if let Some(id) = id_cancel {
+            self.note(&[("event", "ID_CANCEL".into()), ("id_cancel", id.clone())]);
+            b.envelope.id_cancel = id;
+        }
+        let out = self.send(label, &b).await?;
+        if matches!(out.answer, Answer::Ok(_)) {
+            self.expected_tip = Some(b.unsigned_sha);
+            self.last_accepted_di = Some(di);
+        }
+        Ok(out)
+    }
+}
+
+/// What a rounding run recorded, for its VERDICT line.
+#[derive(Default)]
+struct RoundingRec {
+    /// Per document: `label: answer`.
+    docs: Vec<String>,
+    z_test: String,
+    z_fallback: String,
+    tally: ShiftTally,
+}
+
+/// The one-line verdict of a rounding run.
+fn rounding_verdict(exp: RoundingExp, rec: &RoundingRec, closed: bool) -> String {
+    format!(
+        "{exp:?}: {} | Z under test: {} | Z after it: {} | register {}",
+        if rec.docs.is_empty() {
+            "no document".to_string()
+        } else {
+            rec.docs.join("; ")
+        },
+        if rec.z_test.is_empty() {
+            "-"
+        } else {
+            rec.z_test.as_str()
+        },
+        if rec.z_fallback.is_empty() {
+            "-"
+        } else {
+            rec.z_fallback.as_str()
+        },
+        if closed { "CLOSED" } else { "NOT CLOSED" }
+    )
+}
+
+const SERVER_TOTALS_NOTE: &str = "no read of the server's own shift totals exists on the test \
+    server: the gRPC service has none (sendChkV2 / lastChk / ping / statusRro / infoRro), and \
+    the command API that answers LastShiftTotals (RNDSUM / NORNDSUM) is production-only; \
+    nothing sent";
+
+/// One rounding experiment, start to end.  See the test functions for what each sends.
+async fn run_rounding(name: &'static str, exp: RoundingExp) {
+    let Some(mut run) = Run::arm(name) else {
+        return;
+    };
+    let e33_smb_total = match env(ENV_E33_SMB).as_deref() {
+        None | Some("cash") => false,
+        Some("total") => true,
+        Some(other) => {
+            panic!("REFUSED before any message: {ENV_E33_SMB}={other:?} must be cash or total")
+        }
+    };
+    let (cap, doc_cap) = rounding_caps(exp);
+    run.doc_cap = Some(doc_cap);
+    run.connect(cap).await;
+    run.preflight(false, false).await;
+    let mut rec = RoundingRec::default();
+    let body = AssertUnwindSafe(rounding_body(&mut run, exp, e33_smb_total, &mut rec))
+        .catch_unwind()
+        .await;
+    let body_outcome = match &body {
+        Ok(Ok(())) => "completed".to_string(),
+        Ok(Err(e)) => format!("stopped: {e}"),
+        Err(_) => "panicked".to_string(),
+    };
+    run.note(&[("event", "BODY".into()), ("outcome", body_outcome.clone())]);
+    // Last resort only: if the server still reports the shift open (both Zs refused, or no
+    // clear answer), the closing sends a plain Z from the production builder.
+    run.z_totals_override = Some((rec.tally.cash_in, rec.tally.sells));
+    let closed = run.close().await;
+    if matches!(exp, RoundingExp::E31 | RoundingExp::E35) {
+        run.note(&[
+            ("event", "SERVER_TOTALS".into()),
+            ("detail", SERVER_TOTALS_NOTE.into()),
+        ]);
+    }
+    let verdict = rounding_verdict(exp, &rec, closed);
+    run.note(&[("event", "VERDICT".into()), ("verdict", verdict.clone())]);
+    if !closed {
+        let left = run.last_left.clone();
+        run.note(&[
+            ("event", "REGISTER_NOT_CLOSED".into()),
+            ("left", left),
+            (
+                "close_by_hand",
+                format!(
+                    "{ENV_EXPERIMENT}=live_close_leftover_shift {ENV_Z_NO}={} {ENV_Z_SUM_KOP}={} \
+                     {ENV_Z_SELL_COUNT}={}",
+                    run.z_number, rec.tally.cash_in, rec.tally.sells
+                ),
+            ),
+        ]);
+    }
+    assert!(closed, "{name}: the register is NOT confirmed closed; {verdict}");
+    assert!(
+        matches!(body, Ok(Ok(()))),
+        "{name}: body {body_outcome}; {verdict}"
+    );
+}
+
+async fn rounding_body(
+    run: &mut Run,
+    exp: RoundingExp,
+    e33_smb_total: bool,
+    rec: &mut RoundingRec,
+) -> Result<(), String> {
+    run.open_shift().await?;
+    let mut sale_id: Option<String> = None;
+    for step in rounding_plan(exp, e33_smb_total) {
+        let id_cancel = if step.refers_to_sale {
+            match &sale_id {
+                Some(id) => Some(id.clone()),
+                None => {
+                    rec.docs
+                        .push(format!("{}: NOT SENT (the sale was not accepted)", step.label));
+                    continue;
+                }
+            }
+        } else {
+            None
+        };
+        let check = step.check.clone();
+        let out = run
+            .send_hand(
+                step.label,
+                if check.ret { "RETURN" } else { "SALE_HAND" },
+                move |f, t, ts, prev, di| hand_check_xml(f, t, ts, prev, di, &check),
+                DpsCheckType::Chk,
+                id_cancel,
+            )
+            .await?;
+        rec.docs
+            .push(format!("{}: {}", step.label, answer_summary(&out.answer)));
+        match &out.answer {
+            Answer::Ok(ack) => {
+                rec.tally.add(&step.check);
+                if !step.check.ret {
+                    sale_id = Some(ack.id.clone());
+                }
+            }
+            Answer::Refused { .. } => {}
+            Answer::Other(_) => {
+                return Err(format!(
+                    "{}: no clear answer; no more documents (the closing decides)",
+                    step.label
+                ))
+            }
+        }
+    }
+    let (test_mode, fallback_mode) = rounding_z_modes(exp);
+    let z_no = run.z_number;
+    let z = rec.tally.z(z_no, test_mode);
+    let out = run
+        .send_hand(
+            &format!("{exp:?} Z under test ({test_mode:?})"),
+            "Z_REPORT",
+            move |f, t, ts, prev, di| hand_z_xml(f, t, ts, prev, di, &z),
+            DpsCheckType::ZReport,
+            None,
+        )
+        .await?;
+    rec.z_test = answer_summary(&out.answer);
+    match out.answer {
+        Answer::Ok(_) => Ok(()),
+        Answer::Other(_) => Err("the Z under test: no clear answer (the closing decides)".into()),
+        Answer::Refused { .. } => {
+            let z = rec.tally.z(z_no, fallback_mode);
+            let out = run
+                .send_hand(
+                    &format!("{exp:?} Z after the refusal ({fallback_mode:?})"),
+                    "Z_REPORT",
+                    move |f, t, ts, prev, di| hand_z_xml(f, t, ts, prev, di, &z),
+                    DpsCheckType::ZReport,
+                    None,
+                )
+                .await?;
+            rec.z_fallback = answer_summary(&out.answer);
+            run.note(&[
+                ("event", "Z_AFTER_REFUSAL".into()),
+                ("accepted", matches!(out.answer, Answer::Ok(_)).to_string()),
+                ("answer", rec.z_fallback.clone()),
+            ]);
+            Ok(())
+        }
+    }
+}
+
+/// **E31 — is cash rounding accepted at all?**  (cap 14 calls, 6 documents)
+///
+/// SHIFT_OPEN (DI 0); then, each chained from the last accepted document:
+/// (a) goods 50.51, `<M N="2" NM="CASH" SM="5050" SMB="5051" SMM="1" T="0">`, `<E SM="5051">`;
+/// (b) goods 50.57, `<M N="2" NM="CASH" SM="5060" SMB="5057" SMP="3" T="0">`, `<E SM="5057">`;
+/// then the Z under test, from the ACCEPTED documents: `<M NM="CASH" SMI="10110" SMIM="1"
+/// SMIP="3" SMO="0" T="0">` (both accepted), `<NC NI="2" NO="0">`.  A refused document is
+/// logged and the run goes on; a refused Z is followed by a plain Z (no rounding totals).
+/// No read of the server's shift totals exists on the test server (logged).
+#[tokio::test]
+#[ignore = "LIVE tax-service experiment: --features live-dps, --ignored, PRRO_LIVE_DPS=1, PRRO_LIVE_EXPERIMENT=<test name>"]
+async fn live_e31_rounding_accepted() {
+    run_rounding("live_e31_rounding_accepted", RoundingExp::E31).await;
+}
+
+/// **E32 — does the server check the rounding arithmetic?**  (cap 14 calls, 6 documents)
+///
+/// SHIFT_OPEN; (a) 50.51 with `SM="5050" SMB="5051" SMM="5"` (5051 − 5 ≠ 5050);
+/// (b) 50.51 with `SM="5040" SMB="5051" SMM="1"` (5051 − 1 ≠ 5040); Z from what was
+/// accepted, rounding totals AS SENT (`SMIM` = the sum of the accepted rows' `SMM`); after a
+/// refusal, a plain Z.
+#[tokio::test]
+#[ignore = "LIVE tax-service experiment: --features live-dps, --ignored, PRRO_LIVE_DPS=1, PRRO_LIVE_EXPERIMENT=<test name>"]
+async fn live_e32_rounding_wrong_arithmetic() {
+    run_rounding("live_e32_rounding_wrong_arithmetic", RoundingExp::E32).await;
+}
+
+/// **E33 — rounding when a card pays part.**  (cap 13 calls, 5 documents)
+///
+/// SHIFT_OPEN; goods 50.51 paid `<M N="2" NM="CARD" SM="3000" T="1">` + `<M N="3" NM="CASH"
+/// SM="2050" SMB="2051" SMM="1" T="0">`, `<E SM="5051">`: rounding applies to the cash part
+/// only, so `SMB` is the cash part before rounding (default).  `PRRO_LIVE_EXPERIMENT_E33_SMB=
+/// total` writes the whole receipt instead (`SMB="5051"`).  Z: `<M NM="CARD" SMI="3000"
+/// SMO="0" T="1">` + `<M NM="CASH" SMI="2050" SMIM="1" SMO="0" T="0">`; after a refusal, plain.
+#[tokio::test]
+#[ignore = "LIVE tax-service experiment: --features live-dps, --ignored, PRRO_LIVE_DPS=1, PRRO_LIVE_EXPERIMENT=<test name>"]
+async fn live_e33_rounding_with_card() {
+    run_rounding("live_e33_rounding_with_card", RoundingExp::E33).await;
+}
+
+/// **E34 — rounding with change** (the format's own example, `530962.md` :359).
+/// (cap 13 calls, 5 documents)
+///
+/// SHIFT_OPEN; goods 565.55, `<M N="2" NM="CASH" RM="3440" SM="60000" SMB="56555" SMP="5"
+/// T="0">` (rounded total 565.60, change 600.00 − 565.60), `<E SM="56555">`; Z with cash net
+/// of change: `<M NM="CASH" SMI="56560" SMIP="5" SMO="0" T="0">`; after a refusal, plain.
+#[tokio::test]
+#[ignore = "LIVE tax-service experiment: --features live-dps, --ignored, PRRO_LIVE_DPS=1, PRRO_LIVE_EXPERIMENT=<test name>"]
+async fn live_e34_rounding_with_change() {
+    run_rounding("live_e34_rounding_with_change", RoundingExp::E34).await;
+}
+
+/// **E35 — a Z WITHOUT rounding totals after a rounded receipt.**  (cap 13 calls, 5 docs)
+///
+/// SHIFT_OPEN; the rounded-down sale of E31(a); the Z under test `<M NM="CASH" SMI="5050"
+/// SMO="0" T="0">` (no `SMIM`); if refused, the correct Z (`SMIM="1"`).  No read of the
+/// server's shift totals exists on the test server (logged).
+#[tokio::test]
+#[ignore = "LIVE tax-service experiment: --features live-dps, --ignored, PRRO_LIVE_DPS=1, PRRO_LIVE_EXPERIMENT=<test name>"]
+async fn live_e35_z_without_rounding_totals() {
+    run_rounding("live_e35_z_without_rounding_totals", RoundingExp::E35).await;
+}
+
+/// **E36 — a Z with a NEGATIVE rounding total.**  (cap 13 calls, 5 documents)
+///
+/// SHIFT_OPEN; the rounded-down sale of E31(a); the Z under test `<M NM="CASH" SMI="5050"
+/// SMIM="-1" SMO="0" T="0">`; if refused, the correct Z (`SMIM="1"`).
+#[tokio::test]
+#[ignore = "LIVE tax-service experiment: --features live-dps, --ignored, PRRO_LIVE_DPS=1, PRRO_LIVE_EXPERIMENT=<test name>"]
+async fn live_e36_z_negative_rounding_total() {
+    run_rounding("live_e36_z_negative_rounding_total", RoundingExp::E36).await;
+}
+
+/// **E37 — a rounded RETURN.**  (cap 14 calls, 6 documents)
+///
+/// SHIFT_OPEN; the rounded-down sale of E31(a); if it was accepted, its RETURN: `<C T="1">`,
+/// goods 50.51, `<M N="2" NM="CASH" SM="5050" SMB="5051" SMM="1" T="0">` (no `RM`),
+/// `<E SM="5051">`, envelope `id_cancel` = the sale's fiscal number (production's RETURN
+/// reference); Z `<M NM="CASH" SMI="5050" SMIM="1" SMO="5050" SMOM="1" T="0">`, `<NC NI="1"
+/// NO="1">`; after a refusal, plain.
+#[tokio::test]
+#[ignore = "LIVE tax-service experiment: --features live-dps, --ignored, PRRO_LIVE_DPS=1, PRRO_LIVE_EXPERIMENT=<test name>"]
+async fn live_e37_rounded_return() {
+    run_rounding("live_e37_rounded_return", RoundingExp::E37).await;
+}
+
+/// **E38 — a receipt whose total differs from its lines.**  (cap 14 calls, 6 documents)
+///
+/// SHIFT_OPEN; (a) one line `<P SM="10000">`, `<E SM="15000">`, cash `SM="15000"`; (b) one
+/// line `<P SM="10000">`, `<E SM="5000">`, cash `SM="5000"`; Z with the payment forms as
+/// sent (`<M NM="CASH" SMI="20000" SMO="0" T="0">` if both accepted; the lines' turnover is
+/// also 200.00 — with no tax group the Z carries no turnover of its own).
+#[tokio::test]
+#[ignore = "LIVE tax-service experiment: --features live-dps, --ignored, PRRO_LIVE_DPS=1, PRRO_LIVE_EXPERIMENT=<test name>"]
+async fn live_e38_total_differs_from_lines() {
+    run_rounding("live_e38_total_differs_from_lines", RoundingExp::E38).await;
+}
+
 // ─── Cleanup — close a shift an experiment left open ────────────────────────
 
 /// **Cleanup — close a shift left open by an experiment.**  Not an experiment.
@@ -5520,6 +6396,206 @@ fn e26_round_decisions_and_verdict() {
     let mut unclear = all_clean.clone();
     unclear[7].clean = false;
     assert!(e26_verdict(&unclear, 8, None).starts_with("inconclusive"));
+}
+
+const R_FN: &str = "4000000055";
+const R_TN: &str = "3000000017";
+const R_TS: &str = "20261213120000";
+
+fn r_xml(c: &HandCheck, di: u32) -> String {
+    let prev = sha256(b"p");
+    let xml = hand_check_xml(R_FN, R_TN, R_TS, Some(&prev), di, c).unwrap();
+    prro::xml::cp1251::decode(&xml).unwrap()
+}
+
+fn r_z_xml(z: &HandZ) -> String {
+    let prev = sha256(b"p");
+    let xml = hand_z_xml(R_FN, R_TN, R_TS, Some(&prev), 9, z).unwrap();
+    prro::xml::cp1251::decode(&xml).unwrap()
+}
+
+#[test]
+fn rounding_cp1251_matches_the_production_decoder() {
+    let text = "ПРО_каса Ґґ Єє Іі Її Ёё abc 123 <M SM=\"1\"/>";
+    let bytes = cp1251_hand(text).unwrap();
+    assert_eq!(prro::xml::cp1251::decode(&bytes).as_deref(), Some(text));
+    assert_eq!(cp1251_hand("CASH").unwrap(), b"CASH".to_vec());
+    assert!(cp1251_hand("漢").is_err());
+}
+
+#[test]
+fn hand_sale_without_rounding_is_the_production_sale() {
+    // The production builder's sale (SALE_BODY_JSON: one line 1.00, cash 1.00) and the
+    // hand-built one with nothing added must be the same bytes.
+    let prev = sha256(b"p");
+    let hand = HandCheck {
+        ret: false,
+        lines: one_line(100),
+        pays: vec![cash(100)],
+        total: 100,
+    };
+    assert_eq!(
+        hand_check_xml(R_FN, R_TN, R_TS, Some(&prev), 3, &hand).unwrap(),
+        doc_xml(&DocKind::Sale, R_FN, R_TN, R_TS, Some(&prev), 3, None).unwrap()
+    );
+}
+
+#[test]
+fn hand_z_without_rounding_is_the_production_z() {
+    let prev = sha256(b"p");
+    let mut tally = ShiftTally::default();
+    tally.add(&HandCheck {
+        ret: false,
+        lines: one_line(100),
+        pays: vec![cash(100)],
+        total: 100,
+    });
+    let z = tally.z(7, ZMode::Rounded);
+    assert_eq!(
+        hand_z_xml(R_FN, R_TN, R_TS, Some(&prev), 4, &z).unwrap(),
+        z_xml(R_FN, R_TN, R_TS, Some(&prev), 4, 7, 100, 1).unwrap()
+    );
+    // A shift with no sale: no payment row, like the production Z.
+    let empty = ShiftTally::default().z(7, ZMode::Rounded);
+    assert_eq!(
+        hand_z_xml(R_FN, R_TN, R_TS, Some(&prev), 4, &empty).unwrap(),
+        z_xml(R_FN, R_TN, R_TS, Some(&prev), 4, 7, 0, 0).unwrap()
+    );
+}
+
+#[test]
+fn rounding_documents_carry_the_attributes_as_specified() {
+    let docs = |exp, total| {
+        rounding_plan(exp, total)
+            .iter()
+            .map(|s| r_xml(&s.check, 1))
+            .collect::<Vec<_>>()
+    };
+    let e31 = docs(RoundingExp::E31, false);
+    assert!(e31[0].contains(r#"<M N="2" NM="CASH" SM="5050" SMB="5051" SMM="1" T="0"></M>"#));
+    assert!(e31[0].contains(r#"<P C="exp-1" N="1" NM="Test item" PRC="5051" Q="1000" SM="5051"></P>"#));
+    assert!(e31[0].contains(&format!(r#"<E FN="{R_FN}" N="3" NO="1" SM="5051" TS="{R_TS}"></E>"#)));
+    assert!(e31[1].contains(r#"<M N="2" NM="CASH" SM="5060" SMB="5057" SMP="3" T="0"></M>"#));
+    assert!(e31[1].contains(r#"SM="5057" TS="#));
+    let e32 = docs(RoundingExp::E32, false);
+    assert!(e32[0].contains(r#"<M N="2" NM="CASH" SM="5050" SMB="5051" SMM="5" T="0"></M>"#));
+    assert!(e32[1].contains(r#"<M N="2" NM="CASH" SM="5040" SMB="5051" SMM="1" T="0"></M>"#));
+    let e33 = docs(RoundingExp::E33, false);
+    assert!(e33[0].contains(
+        r#"<M N="2" NM="CARD" SM="3000" T="1"></M><M N="3" NM="CASH" SM="2050" SMB="2051" SMM="1" T="0"></M><E "#
+    ));
+    assert!(docs(RoundingExp::E33, true)[0].contains(r#"SM="2050" SMB="5051" SMM="1""#));
+    let e34 = docs(RoundingExp::E34, false);
+    assert!(e34[0].contains(r#"<M N="2" NM="CASH" RM="3440" SM="60000" SMB="56555" SMP="5" T="0"></M>"#));
+    assert!(e34[0].contains(r#"SM="56555" TS="#));
+    let e37 = docs(RoundingExp::E37, false);
+    assert!(e37[0].contains(r#"<C T="0">"#));
+    assert!(e37[1].contains(r#"<C T="1">"#));
+    assert!(e37[1].contains(r#"<M N="2" NM="CASH" SM="5050" SMB="5051" SMM="1" T="0"></M>"#));
+    assert!(!e37[1].contains("RM="));
+    assert!(rounding_plan(RoundingExp::E37, false)[1].refers_to_sale);
+    let e38 = docs(RoundingExp::E38, false);
+    assert!(e38[0].contains(r#"PRC="10000" Q="1000" SM="10000"></P><M N="2" NM="CASH" SM="15000" T="0"></M>"#));
+    assert!(e38[0].contains(r#"NO="1" SM="15000" TS="#));
+    assert!(e38[1].contains(r#"SM="10000"></P><M N="2" NM="CASH" SM="5000" T="0"></M>"#));
+    assert!(e38[1].contains(r#"NO="1" SM="5000" TS="#));
+    for exp in [RoundingExp::E35, RoundingExp::E36] {
+        assert_eq!(rounding_plan(exp, false)[0].check, rounded_down_sale());
+    }
+    // No document of these experiments is longer than one line of goods + two rows.
+    for exp in [RoundingExp::E31, RoundingExp::E34, RoundingExp::E38] {
+        assert!(docs(exp, false).iter().all(|x| x.starts_with(r#"<RQ NDv="ПРО_каса" PrV="1.1" V="1"><DAT DI="1""#)));
+    }
+}
+
+/// The arithmetic the CORRECT rounded documents must satisfy (and E32's must not).
+fn rounding_rows_consistent(c: &HandCheck) -> bool {
+    let lines: i64 = c.lines.iter().map(|l| l.sum).sum();
+    let others: i64 = c.pays.iter().filter(|p| p.t != "0").map(|p| p.sm).sum();
+    c.pays.iter().filter(|p| p.t == "0").all(|p| {
+        let smb = p.smb.unwrap_or(c.total - others);
+        let rounded = smb - p.smm.unwrap_or(0) + p.smp.unwrap_or(0);
+        smb == c.total - others
+            && rounded % 10 == 0
+            && (rounded - smb).abs() <= 5
+            && p.sm - p.rm.unwrap_or(0) == rounded
+    }) && lines == c.total
+}
+
+#[test]
+fn rounding_arithmetic_of_the_documents() {
+    for exp in [RoundingExp::E31, RoundingExp::E33, RoundingExp::E34, RoundingExp::E37] {
+        for s in rounding_plan(exp, false) {
+            assert!(rounding_rows_consistent(&s.check), "{exp:?} {}", s.label);
+        }
+    }
+    for s in rounding_plan(RoundingExp::E32, false) {
+        assert!(!rounding_rows_consistent(&s.check), "E32 is wrong on purpose: {}", s.label);
+    }
+    // E38: the total is not the lines' sum.
+    for s in rounding_plan(RoundingExp::E38, false) {
+        assert_ne!(s.check.total, s.check.lines.iter().map(|l| l.sum).sum::<i64>());
+    }
+}
+
+#[test]
+fn rounding_z_from_what_was_accepted() {
+    let tally_of = |exp: RoundingExp| {
+        let mut t = ShiftTally::default();
+        for s in rounding_plan(exp, false) {
+            t.add(&s.check);
+        }
+        t
+    };
+    let e31 = tally_of(RoundingExp::E31);
+    let z = r_z_xml(&e31.z(47, ZMode::Rounded));
+    assert!(z.contains(r#"<Z NO="47"><M NM="CASH" SMI="10110" SMIM="1" SMIP="3" SMO="0" T="0"></M><NC NI="2" NO="0"></NC></Z>"#));
+    assert!(z.contains(r#"ZN="47""#));
+    let plain = r_z_xml(&e31.z(47, ZMode::Plain));
+    assert!(plain.contains(r#"<M NM="CASH" SMI="10110" SMO="0" T="0"></M>"#));
+    // Only E31(b) accepted: rounding up only.
+    let mut only_b = ShiftTally::default();
+    only_b.add(&rounding_plan(RoundingExp::E31, false)[1].check);
+    assert!(r_z_xml(&only_b.z(1, ZMode::Rounded)).contains(r#"<M NM="CASH" SMI="5060" SMIP="3" SMO="0" T="0"></M>"#));
+    let e35 = tally_of(RoundingExp::E35);
+    assert!(r_z_xml(&e35.z(1, rounding_z_modes(RoundingExp::E35).0)).contains(r#"<M NM="CASH" SMI="5050" SMO="0" T="0"></M>"#));
+    assert!(r_z_xml(&e35.z(1, rounding_z_modes(RoundingExp::E35).1)).contains(r#"SMI="5050" SMIM="1" SMO="0""#));
+    let e36 = tally_of(RoundingExp::E36);
+    assert!(r_z_xml(&e36.z(1, rounding_z_modes(RoundingExp::E36).0)).contains(r#"SMI="5050" SMIM="-1" SMO="0""#));
+    let e37 = tally_of(RoundingExp::E37);
+    assert!(r_z_xml(&e37.z(1, ZMode::Rounded)).contains(
+        r#"<M NM="CASH" SMI="5050" SMIM="1" SMO="5050" SMOM="1" T="0"></M><NC NI="1" NO="1"></NC>"#
+    ));
+    assert!(r_z_xml(&tally_of(RoundingExp::E34).z(1, ZMode::Rounded)).contains(r#"<M NM="CASH" SMI="56560" SMIP="5" SMO="0" T="0"></M>"#));
+    assert!(r_z_xml(&tally_of(RoundingExp::E33).z(1, ZMode::Rounded)).contains(
+        r#"<M NM="CARD" SMI="3000" SMO="0" T="1"></M><M NM="CASH" SMI="2050" SMIM="1" SMO="0" T="0"></M>"#
+    ));
+    assert!(r_z_xml(&tally_of(RoundingExp::E38).z(1, ZMode::Rounded)).contains(r#"<M NM="CASH" SMI="20000" SMO="0" T="0"></M><NC NI="2" NO="0">"#));
+}
+
+#[test]
+fn rounding_caps_modes_and_verdict() {
+    assert_eq!(rounding_caps(RoundingExp::E31), (14, 6));
+    assert_eq!(rounding_caps(RoundingExp::E32), (14, 6));
+    assert_eq!(rounding_caps(RoundingExp::E33), (13, 5));
+    assert_eq!(rounding_caps(RoundingExp::E34), (13, 5));
+    assert_eq!(rounding_caps(RoundingExp::E35), (13, 5));
+    assert_eq!(rounding_caps(RoundingExp::E36), (13, 5));
+    assert_eq!(rounding_caps(RoundingExp::E37), (14, 6));
+    assert_eq!(rounding_caps(RoundingExp::E38), (14, 6));
+    assert_eq!(rounding_z_modes(RoundingExp::E31), (ZMode::Rounded, ZMode::Plain));
+    assert_eq!(rounding_z_modes(RoundingExp::E35), (ZMode::Plain, ZMode::Rounded));
+    assert_eq!(rounding_z_modes(RoundingExp::E36), (ZMode::NegativeSmim, ZMode::Rounded));
+    let rec = RoundingRec {
+        docs: vec!["a: OK(id=x)".into()],
+        z_test: "OK(id=y)".into(),
+        ..RoundingRec::default()
+    };
+    let v = rounding_verdict(RoundingExp::E35, &rec, true);
+    assert_eq!(
+        v,
+        "E35: a: OK(id=x) | Z under test: OK(id=y) | Z after it: - | register CLOSED"
+    );
 }
 
 #[test]
