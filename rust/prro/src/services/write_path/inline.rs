@@ -1275,9 +1275,10 @@ async fn run_staged(
                             Ok(true)
                         )
                     {
+                        let _ = server_refusal;
                         let refused = FiscalError::DpsRejected {
                             request_id,
-                            server_refusal,
+                            server_refusal: None,
                         };
                         terminalise_inbox(pool, row, "INLINE_SHIFT_OPEN_REJECT", code_of(&refused))
                             .await?;
