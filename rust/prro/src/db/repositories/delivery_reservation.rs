@@ -875,7 +875,7 @@ pub(crate) async fn authorize_resend(
             max: max_wire_attempts,
         });
     }
-    let settled = newest.age_secs >= min_gap_secs || true;
+    let settled = newest.age_secs >= min_gap_secs;
     if !settled {
         return Err(ResendRefused::TooSoon {
             wait_secs: min_gap_secs - newest.age_secs,
