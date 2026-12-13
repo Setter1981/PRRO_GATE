@@ -33,6 +33,8 @@ called "test register A / B / C".
 | E9b | A Z report signed by another registered cashier | Accepted — from another senior cashier, from a senior on an ordinary cashier's shift, **and from an ordinary cashier on a senior's shift** | not checked | The server does not enforce the role at shift close. The gateway's rule (only the opener or a senior cashier closes) is the tax service's published guidance and is enforced by the gateway itself |
 | E4 | A drain interrupted for 7 minutes, then a document created after the pause, then END | All accepted in order | not checked | Sales may continue while a backlog is being sent; a link drop mid-drain can simply continue offline |
 | E6 | A whole shift inside an offline session: BEGIN, offline shift open, offline sale, offline Z, END | All accepted | not checked | A shift can be opened with no connection |
+| E3 | A whole offline session (BEGIN, two sales) carrying the previous evening's time, signed and sent 11.4 hours later; then END and Z | All accepted | not checked | Offline documents may be signed when they are sent, hours after the time they carry |
+| E19 | A session left open after BEGIN and one sale; 9.8 hours later a sale with the old time signed late, a sale with the current time, END, Z | All accepted | not checked | An interrupted drain is simply continued, even hours later; the server neither closes the session nor asks to start over |
 | E12 | Session left without END: (a) online sale, (b) second BEGIN, (c) online Z | (a) `-16`, (b) `-5 go offline in offline mode`, (c) `-16` | not checked | Until END is accepted the register is offline for the server; nothing online-shaped passes |
 
 | E11 | Offline Z and END signed by another senior cashier; BEGIN signed by a non-opener | Z and END accepted; the BEGIN refused | not checked | Inside a shift everything up to its close, the session BEGIN included, is the opener's; the close may be another signer's |
@@ -43,18 +45,19 @@ called "test register A / B / C".
 | E17 | Out of state: a sale with no shift; a second shift open; a Z with no shift | `-15`; `-2 shift is already open`; `-15` | not checked | `-2` is a generic code whose meaning is in the TEXT (compare E9); routing must read the text |
 | E18 | A code request while an offline session is open | `-16`, no codes | not checked | Codes can be requested only outside an offline session: the pool must be topped up in advance |
 
-Planned or running (records are added as they complete): E3 (a whole session signed hours after
-its documents' time), E19 (a session interrupted for hours), E20 (revoked key), E21 (cash
-rounding and change fields), E22 (return of an offline receipt), E23 (the protocol's duplicate
-cancellation), E24 (a shift older than 24 hours), E25 (an offline session older than 36 hours).
+Planned (records are added as they complete): E20 (revoked key), E21 (cash rounding and change
+fields), E22 (return of an offline receipt), E23 (the protocol's duplicate cancellation), E24 (a
+shift older than 24 hours), E25 (an offline session older than 36 hours).
 
-## What the server checks and what it does not (test server, 2026-12-12)
+## What the server checks and what it does not (test server, 2026-12-12/13)
 
 - **Checks:** the hash chain (every document, a BEGIN and an exact copy included); one signer per
   shift (BEGIN included); re-use of an offline code; the state of the shift and of the offline
   session.
 - **Does not check:** Z totals and Z number; local numbers (gaps, repeats, order); the document's
-  time within ±30 minutes; the role of whoever closes a shift; the order of offline codes.
+  time within ±30 minutes; the role of whoever closes a shift; the order of offline codes; for
+  offline documents, how long after the time they carry they were signed and sent (11.4 hours
+  accepted, E3) and how long an offline session stood idle (9.8 hours, E19).
 
 Everything in the second list is the software's responsibility: the server will not catch a
 wrong Z, a skipped number or a clock that drifted by minutes.
@@ -132,6 +135,22 @@ covered by E19.
 Four codes requested; register online, shift closed. BEGIN (local number = server's last + 1),
 offline shift open (0), offline sale (1), offline Z (2), END (3) — the numbering of the protocol
 text. All accepted; afterwards the register is online and the shift closed. 11 messages.
+
+### E3 — a whole offline session signed hours after its documents' time (2026-12-12/13)
+Evening: shift opened, one online sale, the register left with the shift open. Next morning,
+11.4 hours later (41 180 s), signed and sent at once: BEGIN carrying the evening's time, two
+offline sales 30 and 60 seconds after it, END with the current time, then a Z. Everything
+accepted; afterwards the shift is closed and the Z is the last document. 11 messages in the
+second half. The server does not compare the signing time with the time in the document. Limits
+of the evidence: one run, one gap; a gap beyond the offline limit was not tried (E25).
+
+### E19 — a session interrupted for hours (2026-12-12/13)
+Evening: shift opened, BEGIN and one offline sale sent, then nothing — the server reported the
+register as not online all night. 9.8 hours later: an offline sale carrying the evening's time
+(signed 35 195 s after it), an offline sale with the current time, END, Z. Everything accepted;
+afterwards the register is online and the shift closed. 10 messages in the second half.
+Together with E4: a drain that stops is not an emergency state — it is continued from where it
+stopped.
 
 ### E10 — identical bytes twice, offline document (2026-12-12)
 Shift opened; online sale; BEGIN; offline sale O1 accepted; the same O1 envelope again: `-12`,
