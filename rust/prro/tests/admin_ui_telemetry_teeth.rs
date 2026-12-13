@@ -340,3 +340,47 @@ async fn the_gateway_page_shows_the_consent_in_force() {
     assert_eq!(checkbox(&page, "level1"), None);
     assert_eq!(checkbox(&page, "level2"), None);
 }
+
+/// The journal page marks, in its register filter, the register the filter is on and no
+/// other; and it shows the "Ваші повідомлення" block only once a report has been kept.
+#[tokio::test]
+async fn the_journal_page_marks_the_chosen_register_and_lists_reports_only_when_kept() {
+    const OTHER: &str = "4000000002";
+    let s = stand().await;
+    let (session, csrf) = sign_in(&s.router).await;
+    let page = |path: String| {
+        let router = s.router.clone();
+        let session = session.clone();
+        async move { body_of(router.oneshot(get(&path, &session)).await.unwrap()).await }
+    };
+
+    // Nothing reported yet: no block of reports.
+    let empty = page("/problemy".into()).await;
+    assert!(!empty.contains("Ваші повідомлення"), "no report, no block");
+
+    for (kasa, text) in [(FN, "printer+stopped"), (OTHER, "drawer+jammed")] {
+        let r = s
+            .router
+            .clone()
+            .oneshot(post(
+                "/problemy/povidomyty",
+                &session,
+                &format!("csrf={csrf}&text={text}&kasa={kasa}"),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::SEE_OTHER);
+    }
+
+    // Both reports are listed; with no filter no register is marked as chosen.
+    let all = page("/problemy".into()).await;
+    assert!(all.contains("Ваші повідомлення"));
+    assert!(all.contains("printer stopped") && all.contains("drawer jammed"));
+    assert!(all.contains(&format!("<option value=\"{FN}\">")), "{all}");
+    assert!(all.contains(&format!("<option value=\"{OTHER}\">")));
+
+    // The filter on one register marks that register, and only it.
+    let only = page(format!("/problemy?kasa={FN}")).await;
+    assert!(only.contains(&format!("<option value=\"{FN}\" selected>")));
+    assert!(only.contains(&format!("<option value=\"{OTHER}\">")));
+}
