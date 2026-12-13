@@ -1043,7 +1043,7 @@ async fn record_abort(
         pool,
         "node_state",
         fiscal_number,
-        ABORTED_EVENT,
+        "CANARY_NOT_RECORDED",
         Severity::Critical,
         actor,
         Some(&payload.to_string()),
