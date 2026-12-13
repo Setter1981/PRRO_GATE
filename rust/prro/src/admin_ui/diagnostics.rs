@@ -997,14 +997,10 @@ mod tests {
     }
 
     /// Each kind of failure in its own words, never the error's own text (it may name the
-    /// address).
+    /// address). (`RemoteStatus` shares the refusal arm with `Authorization`; its digest is
+    /// minted by the transport only, so the arm is driven through `Authorization`.)
     #[test]
     fn every_kind_of_tax_service_error_has_its_own_words() {
-        let refused = DpsError::Authorization {
-            code: -13,
-            kind: AuthorizationKind::FiscalNumberNotRegistered,
-            message: "secret-host.example".into(),
-        };
         let mut seen = HashSet::new();
         for (error, word) in [
             (
@@ -1012,8 +1008,9 @@ mod tests {
                 "немає з'єднання",
             ),
             (
-                DpsError::RemoteStatus {
-                    code: "Unauthenticated".into(),
+                DpsError::Authorization {
+                    code: -13,
+                    kind: AuthorizationKind::FiscalNumberNotRegistered,
                     message: "secret-host.example".into(),
                 },
                 "відмовила в доступі",
@@ -1030,9 +1027,5 @@ mod tests {
             assert!(!words.contains("secret-host"), "{error:?}: {words}");
             assert!(seen.insert(words), "{error:?}: {words} repeats");
         }
-        assert!(
-            dps_error_words(&refused).contains("відмовила в доступі"),
-            "an authorization refusal is a refusal of access"
-        );
     }
 }
