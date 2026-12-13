@@ -121,7 +121,11 @@ impl OperatorKeyLoader for RecordingLoader {
 }
 
 /// The production write path over the stand's register with recording keys.
-async fn write_path(s: &Stand, signed: &Signed, missing: Option<&'static str>) -> Arc<dyn WritePathEntry> {
+async fn write_path(
+    s: &Stand,
+    signed: &Signed,
+    missing: Option<&'static str>,
+) -> Arc<dyn WritePathEntry> {
     let loader = RecordingLoader {
         signed: signed.clone(),
         missing,
@@ -137,7 +141,12 @@ async fn write_path(s: &Stand, signed: &Signed, missing: Option<&'static str>) -
     production_write_path(s.app.clone(), Arc::new(registry))
 }
 
-fn command(command_type: &str, cashier: &str, key: &str, payload: serde_json::Value) -> CanonicalCommand {
+fn command(
+    command_type: &str,
+    cashier: &str,
+    key: &str,
+    payload: serde_json::Value,
+) -> CanonicalCommand {
     serde_json::from_value(serde_json::json!({
         "schema_version": "1.0",
         "fiscal_number": FN,
@@ -238,7 +247,12 @@ async fn a_seniors_offline_z_opens_the_session_with_the_openers_key() {
     assert_eq!(opened.1, "OK", "{opened:?}");
     go_offline(&s).await;
 
-    let z = send_1c(&s, &wp, &command("Z_REPORT", SENIOR, "z-senior", no_payload())).await;
+    let z = send_1c(
+        &s,
+        &wp,
+        &command("Z_REPORT", SENIOR, "z-senior", no_payload()),
+    )
+    .await;
 
     assert_eq!(z, (200, "OK".into(), Some("OFFLINE_LOCAL_ACK".into())));
     assert_eq!(signer_of(&s, &signed, "OFFLINE_SESSION_BEGIN").await, PLAIN);
@@ -272,7 +286,12 @@ async fn without_the_openers_key_the_document_that_would_open_the_session_is_ref
     let s = stand().await;
     let signed = Signed::default();
     let all_keys = write_path(&s, &signed, None).await;
-    send_1c(&s, &all_keys, &command("SHIFT_OPEN", PLAIN, "open", no_payload())).await;
+    send_1c(
+        &s,
+        &all_keys,
+        &command("SHIFT_OPEN", PLAIN, "open", no_payload()),
+    )
+    .await;
     go_offline(&s).await;
     let without_opener = write_path(&s, &signed, Some(PLAIN)).await;
     let documents = "SELECT COUNT(*) FROM fiscal_documents WHERE fiscal_number = ?";
@@ -294,7 +313,10 @@ async fn without_the_openers_key_the_document_that_would_open_the_session_is_ref
         scalar(&s, free_codes).await,
         scalar(&s, next_lnd).await,
     );
-    assert_eq!(after, before, "nothing minted, no code taken, no local number");
+    assert_eq!(
+        after, before,
+        "nothing minted, no code taken, no local number"
+    );
     let status: String = sqlx::query_scalar(
         "SELECT status FROM ingress_inbox WHERE fiscal_number = ? AND idempotency_key = 'z-senior'",
     )

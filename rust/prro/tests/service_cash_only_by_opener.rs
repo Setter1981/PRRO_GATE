@@ -360,7 +360,11 @@ async fn offline_a_sale_or_return_by_another_cashier_is_refused_and_nothing_queu
         refused(&s, &sale(cashier, &format!("sale-off-{cashier}"))).await;
         refused(&s, &return_of(cashier, &format!("return-off-{cashier}"))).await;
     }
-    assert_eq!(begins(&s).await, 0, "no BEGIN on a refused document's account");
+    assert_eq!(
+        begins(&s).await,
+        0,
+        "no BEGIN on a refused document's account"
+    );
     let (status, code, _) = from_1c(&s, &return_of(PLAIN, &format!("return-off-{PLAIN}"))).await;
     assert_eq!((status, code.as_str()), (422, "INBOX_REJECTED"));
 
@@ -406,6 +410,8 @@ async fn submit(
     send(&s.router, post(&konsol(op), Some(cookie), &form)).await
 }
 
+const UAH_500: &[(&str, &str)] = &[("amount", "500")];
+const UAH_100: &[(&str, &str)] = &[("amount", "100")];
 const BREAD: &[(&str, &str)] = &[
     ("name_0", "Хліб"),
     ("code_0", "101"),
@@ -433,17 +439,17 @@ async fn the_console_says_who_signs_service_cash() {
 
     let r = submit(&s, &cookie, &csrf, &page, "vidkryty-zminu", OPENER, &[]).await;
     assert_eq!(r.status.as_u16(), 200, "{}", visible_text(&r.body));
-    let r = submit(&s, &cookie, &csrf, &r, "vnesennia", OPENER, &[("amount", "500")]).await;
+    let r = submit(&s, &cookie, &csrf, &r, "vnesennia", OPENER, UAH_500).await;
     assert_eq!(r.status.as_u16(), 200, "{}", visible_text(&r.body));
     let before = ledger(&s).await;
 
-    let r = submit(&s, &cookie, &csrf, &r, "vnesennia", SENIOR, &[("amount", "100")]).await;
+    let r = submit(&s, &cookie, &csrf, &r, "vnesennia", SENIOR, UAH_100).await;
     assert_eq!(r.status.as_u16(), 422, "{}", visible_text(&r.body));
     assert!(visible_text(&r.body).contains(
         "Внесення не проведено: у зміні підписує лише касир, що її відкрив \
          (код SIGNER_CASHIER_MISMATCH)."
     ));
-    let r = submit(&s, &cookie, &csrf, &r, "vydacha", SENIOR, &[("amount", "100")]).await;
+    let r = submit(&s, &cookie, &csrf, &r, "vydacha", SENIOR, UAH_100).await;
     assert_eq!(r.status.as_u16(), 422, "{}", visible_text(&r.body));
     assert!(visible_text(&r.body).contains(
         "Видачу не проведено: у зміні підписує лише касир, що її відкрив \

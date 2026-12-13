@@ -2025,36 +2025,41 @@ async fn ensure_offline_session_begin(
         )
         | None => {
             // The BEGIN is the shift opener's, whoever's document opens the session (E11).
-            let begin_ctx =
-                match begin_signer(pool, budget_gate.register_keys, fiscal_number, sign_ctx).await
-                {
-                    Ok(Some(ctx)) => ctx,
-                    Ok(None) => {
-                        // A BEGIN by anybody else would be refused at the drain → refuse the
-                        // document now, pre-acquire: nothing minted, no code taken, the inbox
-                        // row REJECTED with one audit row. (Under the per-register lease the
-                        // row is NEW here; were it not, the refusal still stands.)
-                        let fe = FiscalError::ShiftGuardRefused {
-                            request_id,
-                            code: codes::SHIFT_OPENER_KEY_UNAVAILABLE,
-                        };
-                        terminalise_inbox_pre_acquire(
-                            pool,
-                            row,
-                            "OFFLINE_BEGIN_REFUSED_OPENER_KEY_UNAVAILABLE",
-                            code_of(&fe),
-                        )
-                        .await?;
-                        return Err(fe);
-                    }
-                    Err(e) => {
-                        tracing::error!(error=%e, "ensure_offline_session_begin: the shift opener could not be read");
-                        return Err(FiscalError::Internal {
-                            request_id,
-                            code: codes::ACQUIRE_INTERNAL,
-                        });
-                    }
-                };
+            let begin_ctx = match begin_signer(
+                pool,
+                budget_gate.register_keys,
+                fiscal_number,
+                sign_ctx,
+            )
+            .await
+            {
+                Ok(Some(ctx)) => ctx,
+                Ok(None) => {
+                    // A BEGIN by anybody else would be refused at the drain → refuse the
+                    // document now, pre-acquire: nothing minted, no code taken, the inbox
+                    // row REJECTED with one audit row. (Under the per-register lease the
+                    // row is NEW here; were it not, the refusal still stands.)
+                    let fe = FiscalError::ShiftGuardRefused {
+                        request_id,
+                        code: codes::SHIFT_OPENER_KEY_UNAVAILABLE,
+                    };
+                    terminalise_inbox_pre_acquire(
+                        pool,
+                        row,
+                        "OFFLINE_BEGIN_REFUSED_OPENER_KEY_UNAVAILABLE",
+                        code_of(&fe),
+                    )
+                    .await?;
+                    return Err(fe);
+                }
+                Err(e) => {
+                    tracing::error!(error=%e, "ensure_offline_session_begin: the shift opener could not be read");
+                    return Err(FiscalError::Internal {
+                        request_id,
+                        code: codes::ACQUIRE_INTERNAL,
+                    });
+                }
+            };
             mint_offline_session_begin(
                 pool,
                 pool_secure,
