@@ -562,7 +562,12 @@ async fn a_staged_primary_promoted_by_a_removal_is_shown_as_the_primary_with_not
         ),
     )
     .await;
-    assert_eq!(removed.status, StatusCode::OK, "{}", visible_text(&removed.body));
+    assert_eq!(
+        removed.status,
+        StatusCode::OK,
+        "{}",
+        visible_text(&removed.body)
+    );
 
     let page = send(
         &ui.router,
@@ -572,7 +577,10 @@ async fn a_staged_primary_promoted_by_a_removal_is_shown_as_the_primary_with_not
     assert_eq!(page.status, StatusCode::OK);
     let card = visible_text(card_of(&page.body, OTHER));
     assert!(card.contains("· основний"), "{card}");
-    assert!(!card.contains("Стане основним після закриття зміни"), "{card}");
+    assert!(
+        !card.contains("Стане основним після закриття зміни"),
+        "{card}"
+    );
     let cancel = format!("/kasa/{FN_A}/kasyr-osnovnyi/skasuvannia");
     assert!(!page.body.contains(&format!("action=\"{cancel}\"")));
 
