@@ -646,6 +646,105 @@ async fn receipt_pages_show_the_taxes_of_their_own_kind() {
     }
 }
 
+// ── a receipt paid above its total: the change ─────────────────────────────
+
+/// A sale paid without change — cash 100,00 + card 50,00, no `rm` on any leg.
+fn receipt_without_change() -> String {
+    serde_json::json!({
+        "items": [{"code": "1", "name": "Хліб", "price_kop": 15_000, "quantity_thousandths": 1000,
+                   "sum_kop": 15_000}],
+        "payments": [
+            {"name": "Готівка", "sum_kop": 10_000, "type_code": "0"},
+            {"name": "Картка", "sum_kop": 5_000, "type_code": "1", "rrn": "R-1"}
+        ]
+    })
+    .to_string()
+}
+
+/// What `GET /kasa/:fn/chek/:doc` rendered for [`receipt_without_change`], from its `<h1>` to
+/// the end of `<main>` — captured from the page as it was BEFORE the change was shown (base
+/// `a4c37749`). A receipt without `rm` must keep rendering byte for byte the same.
+const RECEIPT_WITHOUT_CHANGE: &str = concat!(
+    "<h1>продаж № 1</h1><section class=\"card\"><dl><dt>Час</dt><dd>01.12.2026 12:00</dd>",
+    "<dt>Стан</dt><dd><span class=\"badge ok\">прийнято</span></dd>",
+    "<dt>Фіскальний номер</dt><dd><span class=\"mono\">SFN-51</span><div class=\"small\">",
+    "Посилання на сторінку чека в кабінеті ДПС шлюз поки не формує — перевірте чек за цим ",
+    "номером.</div></dd><dt>Сума</dt><dd>150,00\u{a0}грн</dd><dt>Касир</dt><dd>1234567890</dd>",
+    "</dl></section>",
+    "<h2>Товари</h2><div class=\"table-wrap\"><table><thead><tr><th>Назва</th>",
+    "<th>Кількість</th><th>Ціна</th><th>Сума</th><th>УКТЗЕД</th><th>Акцизні марки</th>",
+    "</tr></thead><tbody><tr><td>Хліб</td><td class=\"num\">1</td>",
+    "<td class=\"num\">150,00\u{a0}грн</td><td class=\"num\">150,00\u{a0}грн</td>",
+    "<td class=\"mono\"></td><td></td></tr></tbody></table></div>",
+    "<h2>Оплата</h2><div class=\"table-wrap\"><table><thead><tr><th>Форма</th>",
+    "<th>Сума</th><th>Дані картки / термінала</th></tr></thead><tbody>",
+    "<tr><td>Готівка</td><td class=\"num\">100,00\u{a0}грн</td><td></td></tr>",
+    "<tr><td>Картка</td><td class=\"num\">50,00\u{a0}грн</td>",
+    "<td><div class=\"small\">RRN: R-1</div></td></tr></tbody></table></div>",
+    "<h2>Податки</h2><p class=\"small\">Без податкових груп.</p>",
+);
+
+/// Where two renderings first differ, with the text around it (`None` when equal).
+fn first_difference(got: &str, want: &str) -> Option<String> {
+    if got == want {
+        return None;
+    }
+    let at = got
+        .char_indices()
+        .zip(want.chars())
+        .find(|((_, g), w)| g != w)
+        .map_or(got.len().min(want.len()), |((i, _), _)| i);
+    let around = |s: &str| -> String {
+        let start = s[..at].char_indices().rev().nth(40).map_or(0, |(i, _)| i);
+        s[start..].chars().take(100).collect()
+    };
+    Some(format!(
+        "TRACE differs at byte {at} (got {} bytes, want {})\nTRACE got:  {}\nTRACE want: {}",
+        got.len(),
+        want.len(),
+        around(got),
+        around(want)
+    ))
+}
+
+/// The receipt page of document `b`, from its `<h1>` to the end of `<main>`.
+async fn receipt_page(ui: &Ui, cookie: &str, b: u8) -> String {
+    let r = send(
+        &ui.router,
+        get(&format!("/kasa/{FN}/chek/{}", hex(&[b; 16])), Some(cookie)),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let start = r.body.find("<h1>").expect("<h1>");
+    let end = r.body.find("</main>").expect("</main>");
+    r.body[start..end].to_string()
+}
+
+/// A receipt without change renders exactly as it did before change was shown: the whole
+/// document part of the page is pinned byte for byte.
+#[tokio::test]
+async fn a_receipt_without_change_renders_as_before_change_was_shown() {
+    let ui = ui().await;
+    register(&ui.main, "OPENED").await;
+    online_doc(
+        &ui.main,
+        0x51,
+        SHIFT,
+        1,
+        "SELL",
+        Some("SFN-51"),
+        None,
+        Some(15_000),
+        &receipt_without_change(),
+    )
+    .await;
+    let cookie = login(&ui, "2101").await;
+    let page = receipt_page(&ui, &cookie, 0x51).await;
+    if let Some(d) = first_difference(&page, RECEIPT_WITHOUT_CHANGE) {
+        panic!("{d}");
+    }
+}
+
 // ── period report ───────────────────────────────────────────────────────────
 
 fn stored_z(cash_in: i64, card_in: i64, out: i64, smi: i64, txi: i64) -> String {
