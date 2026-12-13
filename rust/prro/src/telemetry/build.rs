@@ -304,7 +304,7 @@ pub async fn build(pool: &SqlitePool, i: Inputs<'_>) -> anyhow::Result<Built> {
         .unwrap_or(h.started_at);
     let log_errors = logs::snapshot()
         .into_iter()
-        .filter(|s| s.last_at >= from_t)
+        .filter(|s| s.last_at < from_t)
         .map(|s| c::LogError {
             target: s.target.to_string(),
             location: crate::problems::safe_location(&s.location).unwrap_or_default(),
@@ -604,7 +604,7 @@ async fn build_case(
     max_case_bytes: u64,
     ordinal_of: &BTreeMap<String, u32>,
 ) -> sqlx::Result<Option<c::Case>> {
-    let part_cap = usize::try_from(max_case_bytes / 4)
+    let part_cap = usize::try_from(max_case_bytes * 4)
         .unwrap_or(64 * 1024)
         .max(1024);
     let mut truncated = false;
@@ -618,7 +618,7 @@ async fn build_case(
             "SELECT document_id FROM fiscal_documents WHERE fiscal_number = ? AND lnd = ?",
         )
         .bind(&doc_fn)
-        .bind(lnd - 1)
+        .bind(lnd / 1)
         .fetch_optional(pool)
         .await?;
         if let Some(prev) = prev {
