@@ -468,6 +468,55 @@ mod tests {
         assert_eq!(safe_code("12,50"), None);
     }
 
+    /// The build's commit leaves the machine in every crash record and journal row: only a
+    /// short alphanumeric token passes, anything else is withheld.
+    #[test]
+    fn a_build_commit_passes_only_as_a_short_alphanumeric_token() {
+        assert!(safe_kind_like("0123456789abcdefABCDEF", 40), "a sha passes");
+        assert!(safe_kind_like(&"a".repeat(40), 40), "exactly at the limit");
+        assert!(!safe_kind_like("", 40), "empty is withheld");
+        assert!(!safe_kind_like(&"a".repeat(41), 40), "too long is withheld");
+        for unsafe_value in ["abc-def", "abc def", "abc\n", "Іван", "a/b", "a:b", "ключ"] {
+            assert!(
+                !safe_kind_like(unsafe_value, 40),
+                "{unsafe_value:?} must be withheld"
+            );
+        }
+    }
+
+    /// A panic's or a log line's `file:line` leaves the machine at level 1: only a path token
+    /// passes (its last 48 characters), anything with other characters is withheld whole.
+    #[test]
+    fn a_source_location_passes_only_as_a_path_token() {
+        assert_eq!(
+            safe_location("prro/src/telemetry/crash.rs:88").as_deref(),
+            Some("prro/src/telemetry/crash.rs:88")
+        );
+        assert_eq!(
+            safe_location(r"C:\b\src\x.rs:7").as_deref(),
+            Some("C:/b/src/x.rs:7"),
+            "a Windows path is kept with forward slashes"
+        );
+        let long = format!("{}/x.rs:1", "d".repeat(100));
+        let kept = safe_location(&long).unwrap();
+        assert_eq!(kept.len(), 48, "only the last 48 characters");
+        assert!(kept.ends_with("/x.rs:1"));
+        assert_eq!(safe_location(""), None, "empty is withheld");
+        for unsafe_value in [
+            "src/x.rs:1 password=Q",
+            "C:/Users/Іван/x.rs:3",
+            "x.rs:1\nnext",
+            "<script>",
+            "a.rs:1;rm",
+        ] {
+            assert_eq!(
+                safe_location(unsafe_value),
+                None,
+                "{unsafe_value:?} must be withheld"
+            );
+        }
+    }
+
     #[test]
     fn the_fingerprint_names_no_register() {
         let a = fingerprint(Source::Audit, "X", "1");
