@@ -556,8 +556,13 @@ pub fn to_canonical_fiscal_command(
     // queries.  SHIFT_OPEN / SHIFT_CLOSE / reports legitimately have
     // no monetary total.
     let total_sum_kop = match cmd.command_type {
-        CommandType::Sell => Some(cmd.payload.totals.sale_kopecks as i64),
-        CommandType::Return => Some(cmd.payload.totals.return_kopecks as i64),
+        CommandType::Sell | CommandType::Return => Some(
+            cmd.payload
+                .goods
+                .iter()
+                .map(|g| (g.price_kopecks * g.quantity_milli / 1000) as i64)
+                .sum(),
+        ),
         CommandType::ServiceIn | CommandType::ServiceOut | CommandType::CashWithdrawal => None, // M5: parse from raw_frames
         // EPZ carries its cash-out sum in the card payment leg, not `Totals`;
         // the amount is derived in `convert.rs` (like service-io).  None here.
