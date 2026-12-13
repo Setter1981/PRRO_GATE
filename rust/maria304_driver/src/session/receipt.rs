@@ -1423,7 +1423,7 @@ const MODE0: LineLayout = LineLayout {
     fixed: 112,
 };
 /// First of the eight 6-character tax slots of a mode-0 line.
-const MODE0_TAX_SLOTS: usize = 37;
+const MODE0_TAX_SLOTS: usize = 38;
 const MODE0_TAX_SLOT_WIDTH: usize = 6;
 const MODE0_ARTICLE: usize = 85;
 
