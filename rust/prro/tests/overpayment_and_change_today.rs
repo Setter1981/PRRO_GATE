@@ -372,10 +372,7 @@ async fn today_noncash_120_for_a_100_receipt_is_accepted_and_counted_at_120() {
     );
     assert_eq!(got.total, "10000");
     assert_eq!(got.drawer_delta, 0);
-    assert_eq!(
-        got.printed_payments,
-        ["БЕЗГОТІВКОВА 120.00 грн", "Картка"]
-    );
+    assert_eq!(got.printed_payments, ["БЕЗГОТІВКОВА 120.00 грн", "Картка"]);
     assert_eq!(
         got.printed_totals,
         ["СУМА 100.00 грн", "ДО СПЛАТИ 100.00 грн"]
@@ -392,7 +389,11 @@ async fn today_noncash_120_for_a_100_receipt_is_accepted_and_counted_at_120() {
         ])]
     );
     assert_eq!((z.turnover_in, z.turnover_out), (10000, 0));
-    assert_eq!(z.forms("SMI") - z.turnover_in, 2000, "forms exceed turnover");
+    assert_eq!(
+        z.forms("SMI") - z.turnover_in,
+        2000,
+        "forms exceed turnover"
+    );
     assert_eq!(z.closing_cash, 0);
 }
 
@@ -434,22 +435,16 @@ async fn today_cash_40_plus_noncash_70_for_a_100_receipt_is_accepted_without_cha
     assert_eq!(
         z.rows,
         vec![
-            el(&[
-                ("NM", "Готівка"),
-                ("SMI", "4000"),
-                ("SMO", "0"),
-                ("T", "0")
-            ]),
-            el(&[
-                ("NM", "Картка"),
-                ("SMI", "7000"),
-                ("SMO", "0"),
-                ("T", "1")
-            ]),
+            el(&[("NM", "Готівка"), ("SMI", "4000"), ("SMO", "0"), ("T", "0")]),
+            el(&[("NM", "Картка"), ("SMI", "7000"), ("SMO", "0"), ("T", "1")]),
         ]
     );
     assert_eq!((z.turnover_in, z.turnover_out), (10000, 0));
-    assert_eq!(z.forms("SMI") - z.turnover_in, 1000, "forms exceed turnover");
+    assert_eq!(
+        z.forms("SMI") - z.turnover_in,
+        1000,
+        "forms exceed turnover"
+    );
     assert_eq!(z.closing_cash, 4000);
 }
 
@@ -534,18 +529,8 @@ async fn exact_cash_40_plus_noncash_60_for_a_100_receipt_full_chain() {
     assert_eq!(
         z.rows,
         vec![
-            el(&[
-                ("NM", "Готівка"),
-                ("SMI", "4000"),
-                ("SMO", "0"),
-                ("T", "0")
-            ]),
-            el(&[
-                ("NM", "Картка"),
-                ("SMI", "6000"),
-                ("SMO", "0"),
-                ("T", "1")
-            ]),
+            el(&[("NM", "Готівка"), ("SMI", "4000"), ("SMO", "0"), ("T", "0")]),
+            el(&[("NM", "Картка"), ("SMI", "6000"), ("SMO", "0"), ("T", "1")]),
         ]
     );
     assert_eq!((z.turnover_in, z.turnover_out), (10000, 0));
@@ -594,18 +579,8 @@ async fn exact_two_noncash_forms_60_plus_40_for_a_100_receipt_full_chain() {
     assert_eq!(
         z.rows,
         vec![
-            el(&[
-                ("NM", "Картка"),
-                ("SMI", "6000"),
-                ("SMO", "0"),
-                ("T", "1")
-            ]),
-            el(&[
-                ("NM", "Кредит"),
-                ("SMI", "4000"),
-                ("SMO", "0"),
-                ("T", "1")
-            ]),
+            el(&[("NM", "Картка"), ("SMI", "6000"), ("SMO", "0"), ("T", "1")]),
+            el(&[("NM", "Кредит"), ("SMI", "4000"), ("SMO", "0"), ("T", "1")]),
         ]
     );
     assert_eq!((z.turnover_in, z.turnover_out), (10000, 0));
@@ -646,7 +621,11 @@ async fn today_return_of_100_paid_back_120_cash_is_accepted_and_the_drawer_loses
         ])]
     );
     assert_eq!((z.turnover_in, z.turnover_out), (0, 10000));
-    assert_eq!(z.forms("SMO") - z.turnover_out, 2000, "forms exceed turnover");
+    assert_eq!(
+        z.forms("SMO") - z.turnover_out,
+        2000,
+        "forms exceed turnover"
+    );
     assert_eq!(z.closing_cash, 50000 - 12000);
 }
 
@@ -681,6 +660,10 @@ async fn today_return_of_100_paid_back_80_cash_is_accepted_and_the_drawer_loses_
         ])]
     );
     assert_eq!((z.turnover_in, z.turnover_out), (0, 10000));
-    assert_eq!(z.turnover_out - z.forms("SMO"), 2000, "forms short of turnover");
+    assert_eq!(
+        z.turnover_out - z.forms("SMO"),
+        2000,
+        "forms short of turnover"
+    );
     assert_eq!(z.closing_cash, 50000 - 8000);
 }
