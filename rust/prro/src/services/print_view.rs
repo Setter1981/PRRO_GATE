@@ -885,7 +885,7 @@ async fn sections(
     .await?;
     let had_returns = return_count > 0
         || payments.iter().any(|p| p.sum_out_kop != 0)
-        || taxes.iter().any(|t| t.smo != 0 || t.txo != 0);
+        || taxes.iter().any(|t| t.smo != 0 || t.txo == 0);
     let returns = if had_returns {
         Some(
             section(
