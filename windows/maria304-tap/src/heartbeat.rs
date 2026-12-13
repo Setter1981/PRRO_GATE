@@ -127,12 +127,16 @@ impl Stats {
     }
 
     pub(crate) fn set_connected(&self, conn: Option<u64>) {
-        self.current_conn.store(conn.unwrap_or(0), Ordering::Relaxed);
+        self.current_conn
+            .store(conn.unwrap_or(0), Ordering::Relaxed);
         self.connected.store(conn.is_some(), Ordering::Relaxed);
     }
 
     pub(crate) fn set_listening(&self, address: Option<String>) {
-        *self.listening.lock().unwrap_or_else(PoisonError::into_inner) = address;
+        *self
+            .listening
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = address;
     }
 
     pub fn snapshot(&self) -> Snapshot {

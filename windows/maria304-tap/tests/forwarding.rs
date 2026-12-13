@@ -67,8 +67,14 @@ fn bytes_pass_unchanged_both_ways_for_any_chunking_and_the_spool_holds_exactly_t
     let conns = byte_conns(&lines);
     assert_eq!(conns.len(), sent.len());
     for (conn, (up, down)) in conns.iter().zip(&sent) {
-        assert!(reassemble(&lines, *conn, "c2d") == *up, "spool c2d of {conn}");
-        assert!(reassemble(&lines, *conn, "d2c") == *down, "spool d2c of {conn}");
+        assert!(
+            reassemble(&lines, *conn, "c2d") == *up,
+            "spool c2d of {conn}"
+        );
+        assert!(
+            reassemble(&lines, *conn, "d2c") == *down,
+            "spool d2c of {conn}"
+        );
     }
     assert_eq!(events(&lines, "open").len(), sent.len());
     assert_eq!(events(&lines, "close").len(), sent.len());
@@ -99,7 +105,10 @@ fn a_one_mebibyte_burst_passes_each_way() {
         })
     };
     assert!(read_to_end(&mut dev) == up, "1 MiB from 1C arrived changed");
-    assert!(read_to_end(&mut one_c) == down, "1 MiB from the device arrived changed");
+    assert!(
+        read_to_end(&mut one_c) == down,
+        "1 MiB from the device arrived changed"
+    );
     writer_up.join().unwrap();
     writer_down.join().unwrap();
     assert!(tap.wait_idle(DEADLINE));
@@ -119,8 +128,18 @@ fn reads_are_numbered_in_causal_order_an_answer_after_its_request() {
     let device = FakeDevice::start();
     let (tap, addr) = start_tap(&device.addr.to_string(), spool.path(), Hooks::default());
     let mut rng = Rng::new(7);
-    let requests: Vec<Vec<u8>> = (0..60).map(|_| { let len = 5 + rng.below(300); rng.bytes(len) }).collect();
-    let answers: Vec<Vec<u8>> = (0..60).map(|_| { let len = 5 + rng.below(300); rng.bytes(len) }).collect();
+    let requests: Vec<Vec<u8>> = (0..60)
+        .map(|_| {
+            let len = 5 + rng.below(300);
+            rng.bytes(len)
+        })
+        .collect();
+    let answers: Vec<Vec<u8>> = (0..60)
+        .map(|_| {
+            let len = 5 + rng.below(300);
+            rng.bytes(len)
+        })
+        .collect();
     let mut one_c = client(addr);
     let mut dev = device.accept();
     for (request, answer) in requests.iter().zip(&answers) {
@@ -244,7 +263,10 @@ fn the_device_ending_its_side_reaches_1c_after_all_its_bytes() {
             dev.shutdown(Shutdown::Write).unwrap();
         })
     };
-    assert!(read_to_end(&mut one_c) == last_words, "bytes before the end were lost");
+    assert!(
+        read_to_end(&mut one_c) == last_words,
+        "bytes before the end were lost"
+    );
     writer.join().unwrap();
     one_c.write_all(b"after").unwrap();
     assert_eq!(read_exact(&mut dev, 5), b"after");

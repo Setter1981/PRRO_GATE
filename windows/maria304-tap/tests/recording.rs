@@ -34,7 +34,10 @@ fn the_password_reaches_the_device_but_never_the_spool() {
     for byte in &bytes {
         one_c.write_all(std::slice::from_ref(byte)).unwrap();
     }
-    assert!(read_exact(&mut dev, bytes.len()) == bytes, "the device must get the password");
+    assert!(
+        read_exact(&mut dev, bytes.len()) == bytes,
+        "the device must get the password"
+    );
     drop(one_c);
     drop(dev);
     assert!(tap.wait_idle(DEADLINE));
@@ -171,8 +174,14 @@ fn a_slow_spool_does_not_delay_forwarding() {
     let total = started.elapsed();
     // Generous bounds: loopback round trips take microseconds; a blocking recorder would
     // need at least 30 s here.
-    assert!(slowest < Duration::from_millis(500), "slowest round trip {slowest:?}");
-    assert!(total < Duration::from_secs(5), "30 round trips took {total:?}");
+    assert!(
+        slowest < Duration::from_millis(500),
+        "slowest round trip {slowest:?}"
+    );
+    assert!(
+        total < Duration::from_secs(5),
+        "30 round trips took {total:?}"
+    );
     assert!(tap.stats().records_dropped > 0);
     drop(one_c);
     drop(dev);

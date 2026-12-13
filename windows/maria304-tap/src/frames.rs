@@ -511,10 +511,8 @@ fn assemble(conn: u64, mut data: Conn) -> Vec<Line> {
         n: None,
         entry: Entry::Event { ev, detail },
     };
-    let (opens, others): (Vec<_>, Vec<_>) = data
-        .events
-        .into_iter()
-        .partition(|(_, ev, _)| ev == "open");
+    let (opens, others): (Vec<_>, Vec<_>) =
+        data.events.into_iter().partition(|(_, ev, _)| ev == "open");
     let mut lines: Vec<Line> = opens.into_iter().map(event).collect();
     lines.extend(assembler.out.into_iter().map(|(_, _, line)| line));
     lines.extend(others.into_iter().map(event));

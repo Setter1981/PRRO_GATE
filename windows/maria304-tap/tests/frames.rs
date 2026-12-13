@@ -42,11 +42,26 @@ fn write_spool(path: &Path) {
     text += &read_line(7, 1, "c2d", &csin[3..]);
     text += &read_line(7, 2, "d2c", &frame(b"DONE", true));
     text += &read_line(7, 3, "c2d", &upas);
-    text += &read_line(7, 4, "d2c", &[frame(b"DONE", true), frame(b"SOFTBLOCK", true)].concat());
-    text += &read_line(7, 5, "c2d", &[frame(b"PREP1", true), fisc[..3].to_vec()].concat());
+    text += &read_line(
+        7,
+        4,
+        "d2c",
+        &[frame(b"DONE", true), frame(b"SOFTBLOCK", true)].concat(),
+    );
+    text += &read_line(
+        7,
+        5,
+        "c2d",
+        &[frame(b"PREP1", true), fisc[..3].to_vec()].concat(),
+    );
     text += &read_line(7, 6, "c2d", &fisc[3..]);
     text += &read_line(7, 7, "d2c", &bad_done);
-    text += &read_line(7, 8, "d2c", &[vec![0x55, 0x55], frame(b"READY", true)].concat());
+    text += &read_line(
+        7,
+        8,
+        "d2c",
+        &[vec![0x55, 0x55], frame(b"READY", true)].concat(),
+    );
     text += &read_line(7, 9, "c2d", &[0xFD, b'C', b'O', b'M']);
     text += &event_line(7, "close");
     // A connection with a hole: read 1 was dropped.
@@ -58,11 +73,9 @@ fn write_spool(path: &Path) {
 
 fn frame_of(entry: &Entry) -> Option<(Dir, String, Crc)> {
     match entry {
-        Entry::Frame { dir, payload, crc } => Some((
-            *dir,
-            maria304_tap::frames::cp866(payload),
-            *crc,
-        )),
+        Entry::Frame { dir, payload, crc } => {
+            Some((*dir, maria304_tap::frames::cp866(payload), *crc))
+        }
         _ => None,
     }
 }
@@ -168,7 +181,10 @@ fn the_frames_command_prints_one_line_per_frame() {
     assert_eq!(fisc["dir"], "c2d");
     assert_eq!(fisc["crc"], "ok");
     assert_eq!(fisc["text"], "0000001000Паляниця");
-    assert_eq!(fisc["hex"], hex(b"0000001000\x8F\xA0\xAB\xEF\xAD\xA8\xE6\xEF"));
+    assert_eq!(
+        fisc["hex"],
+        hex(b"0000001000\x8F\xA0\xAB\xEF\xAD\xA8\xE6\xEF")
+    );
     assert_eq!(fisc["n"], 6);
     assert_eq!(fisc["conn"], 7);
 }

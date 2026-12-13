@@ -70,9 +70,7 @@ impl Redactor {
                     let matched = usize::from(matched);
                     if *byte == UPAS_PREFIX[matched] {
                         if matched + 1 == UPAS_PREFIX.len() {
-                            State::Masking {
-                                left: PASSWORD_LEN,
-                            }
+                            State::Masking { left: PASSWORD_LEN }
                         } else {
                             State::Prefix {
                                 matched: (matched + 1) as u8,

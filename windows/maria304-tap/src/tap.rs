@@ -20,7 +20,9 @@
 //! Nothing here ever writes a byte to the device that 1C did not send.
 
 use std::io::{self, Read, Write};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::net::{
+    IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs,
+};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -232,7 +234,10 @@ impl Tap {
             &config.spool_dir,
             identity,
             Arc::clone(&stats),
-            config.hooks.heartbeat_every.unwrap_or(crate::heartbeat::EVERY),
+            config
+                .hooks
+                .heartbeat_every
+                .unwrap_or(crate::heartbeat::EVERY),
         )?;
         recorder.event(
             0,
@@ -503,7 +508,10 @@ enum Side {
 enum Outcome {
     /// The source sent end-of-stream; it was passed on.
     Eof,
-    Failed { side: Side, text: String },
+    Failed {
+        side: Side,
+        text: String,
+    },
 }
 
 fn session(shared: &Shared, client: TcpStream, peer: SocketAddr, conn: u64) {
@@ -541,9 +549,11 @@ fn session(shared: &Shared, client: TcpStream, peer: SocketAddr, conn: u64) {
             drop(slot);
             let _ = client.shutdown(Shutdown::Both);
             let _ = device.shutdown(Shutdown::Both);
-            shared
-                .recorder
-                .event(conn, "close", json!({"reason": "stop", "c2d_bytes": 0, "d2c_bytes": 0}));
+            shared.recorder.event(
+                conn,
+                "close",
+                json!({"reason": "stop", "c2d_bytes": 0, "d2c_bytes": 0}),
+            );
             return;
         }
     }
@@ -762,8 +772,18 @@ fn forward(shared: &Shared, conn: u64, client: TcpStream, device: TcpStream) -> 
         match outcomes.first() {
             Some((Dir::C2d, Outcome::Eof)) => "client_closed",
             Some((Dir::D2c, Outcome::Eof)) => "device_closed",
-            Some((_, Outcome::Failed { side: Side::Client, .. })) => "client_error",
-            Some((_, Outcome::Failed { side: Side::Device, .. })) => "device_error",
+            Some((
+                _,
+                Outcome::Failed {
+                    side: Side::Client, ..
+                },
+            )) => "client_error",
+            Some((
+                _,
+                Outcome::Failed {
+                    side: Side::Device, ..
+                },
+            )) => "device_error",
             _ => "tap_error",
         }
     };

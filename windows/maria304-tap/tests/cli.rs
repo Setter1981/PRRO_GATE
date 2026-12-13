@@ -30,7 +30,11 @@ fn status_tells_alive_stopped_and_never_ran() {
 
     let output = tap_command(&["status", "--spool", dir]);
     assert_eq!(output.status.code(), Some(3));
-    assert!(stdout(&output).contains("NOT RUNNING"), "{}", stdout(&output));
+    assert!(
+        stdout(&output).contains("NOT RUNNING"),
+        "{}",
+        stdout(&output)
+    );
 
     let device = FakeDevice::start();
     let (tap, addr) = start_tap(&device.addr.to_string(), spool.path(), Hooks::default());
@@ -50,7 +54,10 @@ fn status_tells_alive_stopped_and_never_ran() {
         "last error:    none".to_owned(),
     ];
     for expected in &expectations {
-        assert!(text.contains(expected.as_str()), "{expected:?} not in:\n{text}");
+        assert!(
+            text.contains(expected.as_str()),
+            "{expected:?} not in:\n{text}"
+        );
     }
     let output = tap_command(&["status", "--json", "--spool", dir]);
     let value: serde_json::Value = serde_json::from_str(&stdout(&output)).unwrap();
@@ -59,7 +66,11 @@ fn status_tells_alive_stopped_and_never_ran() {
     tap.stop();
     let output = tap_command(&["status", "--spool", dir]);
     assert_eq!(output.status.code(), Some(3));
-    assert!(stdout(&output).contains("STOPPED cleanly"), "{}", stdout(&output));
+    assert!(
+        stdout(&output).contains("STOPPED cleanly"),
+        "{}",
+        stdout(&output)
+    );
 }
 
 #[test]
@@ -90,14 +101,28 @@ fn bad_settings_are_refused_before_anything_starts() {
     let spool = tempfile::tempdir().unwrap();
     let dir = spool.path().to_str().unwrap();
     for (args, expected) in [
-        (vec!["run", "--spool", dir], "--device HOST:PORT is required"),
+        (
+            vec!["run", "--spool", dir],
+            "--device HOST:PORT is required",
+        ),
         (
             vec!["run", "--device", "127.0.0.1:9104", "--spool", dir],
             "talk to itself",
         ),
-        (vec!["run", "--device", "no-port", "--spool", dir], "expected HOST:PORT"),
         (
-            vec!["run", "--device", "10.0.0.5:9100", "--listen", "localhost", "--spool", dir],
+            vec!["run", "--device", "no-port", "--spool", dir],
+            "expected HOST:PORT",
+        ),
+        (
+            vec![
+                "run",
+                "--device",
+                "10.0.0.5:9100",
+                "--listen",
+                "localhost",
+                "--spool",
+                dir,
+            ],
             "expected IP:PORT",
         ),
         (
@@ -172,8 +197,7 @@ fn sigterm_stops_run_gracefully() {
         .unwrap();
     let mut address = None;
     wait_until("the program listens", DEADLINE, || {
-        address = heartbeat(spool.path())
-            .and_then(|h| h["listening"].as_str().map(str::to_owned));
+        address = heartbeat(spool.path()).and_then(|h| h["listening"].as_str().map(str::to_owned));
         address.is_some()
     });
     let addr: std::net::SocketAddr = address.unwrap().parse().unwrap();
@@ -209,5 +233,8 @@ fn sigterm_stops_run_gracefully() {
     assert_eq!(heartbeat(spool.path()).unwrap()["counters"]["stopped"], 1);
     let mut err = String::new();
     std::io::Read::read_to_string(&mut child.stderr.take().unwrap(), &mut err).unwrap();
-    assert!(err.contains("stopped (connection closed: true, spool flushed: true)"), "{err}");
+    assert!(
+        err.contains("stopped (connection closed: true, spool flushed: true)"),
+        "{err}"
+    );
 }

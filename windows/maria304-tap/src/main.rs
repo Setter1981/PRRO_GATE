@@ -81,9 +81,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
             "--json" => options.json = true,
             "--listen" => options.listen = Some(value_of(&mut rest, arg)?.clone()),
             "--device" => options.device = Some(value_of(&mut rest, arg)?.clone()),
-            "--spool" => options
-                .spool
-                .push(PathBuf::from(value_of(&mut rest, arg)?)),
+            "--spool" => options.spool.push(PathBuf::from(value_of(&mut rest, arg)?)),
             "--name" => options.name = Some(value_of(&mut rest, arg)?.clone()),
             "--connect-timeout-ms" => {
                 let text = value_of(&mut rest, arg)?;

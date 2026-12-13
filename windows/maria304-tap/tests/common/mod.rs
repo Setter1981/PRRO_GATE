@@ -97,14 +97,18 @@ pub fn client(tap: SocketAddr) -> TcpStream {
 /// Read exactly `count` bytes.
 pub fn read_exact(stream: &mut TcpStream, count: usize) -> Vec<u8> {
     let mut buffer = vec![0u8; count];
-    stream.read_exact(&mut buffer).expect("read the expected bytes");
+    stream
+        .read_exact(&mut buffer)
+        .expect("read the expected bytes");
     buffer
 }
 
 /// Read until the peer's end-of-stream.
 pub fn read_to_end(stream: &mut TcpStream) -> Vec<u8> {
     let mut buffer = Vec::new();
-    stream.read_to_end(&mut buffer).expect("read until end of stream");
+    stream
+        .read_to_end(&mut buffer)
+        .expect("read until end of stream");
     buffer
 }
 
