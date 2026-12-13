@@ -177,9 +177,13 @@ target, release exe); it has not been run on Windows.
   crash or an exit with an error, PRESHUTDOWN), the kit script on Windows (copy to Program
   Files, the folder's ACL, update over an installed service, removal) and its self-elevation
   through a real UAC prompt;
-- whether, on Windows, shutting a socket down wakes a read blocked on it in another thread
-  (the stop and the grace rely on it on Linux; on Windows a thread that does not wake is
-  left behind and the slot is freed anyway);
+- the stop on Windows after the fix below (CI must show it). Known from CI (2026-12-13): on
+  Windows, shutting a socket down does NOT wake a read blocked on it in another thread (the
+  stop test failed there with `session_closed: false`). The stop no longer relies on it: it
+  tells the connection's coordinator directly, which shuts both sockets down (the peers get
+  their end-of-stream), waits at most 1 s for the forwarding threads and leaves behind any
+  that does not wake (`detached` in the `close` event); such a thread ends when its peer
+  closes. Pinned on Linux by a test in which the tap's shutdowns wake nothing;
 - a real listener failure (`EMFILE` and the like): the close-and-bind-again path is tested
   with injected accept and bind failures only.
 

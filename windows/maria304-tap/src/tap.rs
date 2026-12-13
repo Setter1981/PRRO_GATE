@@ -97,6 +97,10 @@ pub struct Hooks {
     pub bind_retry: Option<Duration>,
     /// Listener failures to inject.
     pub faults: Option<Arc<Faults>>,
+    /// The tap's own `shutdown` of the sockets being served does nothing, so a forwarding
+    /// thread blocked in a read is never woken by it — what Windows does to a read blocked in
+    /// another thread, made to happen on any system (stronger: not even the FIN goes out).
+    pub sockets_do_not_wake: bool,
 }
 
 /// Listener failures a test injects (the program never does).
@@ -134,16 +138,33 @@ struct Slot {
     active: Option<Arc<Active>>,
 }
 
-/// Clones of the sockets being served, so a stop (or a panic) can shut them down.
+/// Clones of the sockets being served, so a stop (or a panic) can shut them down, and the
+/// session's own wake-up channel, so a stop reaches its coordinator whatever the forwarding
+/// threads are doing.
 struct Active {
     client: Option<TcpStream>,
     device: Option<TcpStream>,
+    wake: Option<mpsc::Sender<Wake>>,
 }
 
 impl Active {
-    fn close(&self) {
+    fn close(&self, shared: &Shared) {
+        if shared.sockets_do_not_wake {
+            return;
+        }
         for socket in [&self.client, &self.device].into_iter().flatten() {
             let _ = socket.shutdown(Shutdown::Both);
+        }
+    }
+
+    /// The tap is stopping: shut both sockets down and tell the coordinator. On Linux the
+    /// shutdown alone would do (it wakes a read blocked on the socket); on Windows it does not
+    /// wake one, so the coordinator is told directly and does not wait for the forwarding
+    /// threads beyond [`CLOSE_WAIT`].
+    fn stop(&self, shared: &Shared) {
+        self.close(shared);
+        if let Some(wake) = &self.wake {
+            let _ = wake.send(Wake::Stop);
         }
     }
 }
@@ -154,6 +175,8 @@ struct Shared {
     grace: Duration,
     bind_retry: Duration,
     faults: Option<Arc<Faults>>,
+    /// Test hook: the tap's own shutdowns do nothing (forwarding threads stay blocked).
+    sockets_do_not_wake: bool,
     stats: Arc<Stats>,
     stop: Stop,
     recorder: Recorder,
@@ -189,7 +212,7 @@ impl Shared {
             slot.active.take()
         };
         if let Some(active) = active {
-            active.close();
+            active.close(self);
         }
         self.stats.set_connected(None);
         self.slot_changed.notify_all();
@@ -286,6 +309,7 @@ impl Tap {
             grace: config.hooks.half_close_grace.unwrap_or(HALF_CLOSE_GRACE),
             bind_retry: config.hooks.bind_retry.unwrap_or(BIND_RETRY),
             faults: config.hooks.faults.clone(),
+            sockets_do_not_wake: config.hooks.sockets_do_not_wake,
             stats,
             stop,
             recorder,
@@ -366,7 +390,7 @@ impl Tap {
             let _ = TcpStream::connect_timeout(&wake_target(address), Duration::from_secs(1));
         }
         if let Some(active) = &lock(&shared.slot).active {
-            active.close();
+            active.stop(&shared);
         }
         let session_closed = shared.wait_idle(STOP_SESSION_WAIT);
         let accept_ended = self
@@ -545,6 +569,7 @@ fn admit(shared: &Arc<Shared>, client: TcpStream, peer: SocketAddr) {
         slot.active = Some(Arc::new(Active {
             client: client.try_clone().ok(),
             device: None,
+            wake: None,
         }));
     }
     Stats::add(&shared.stats.connections, 1);
@@ -593,6 +618,14 @@ enum Outcome {
     },
 }
 
+/// What wakes a connection's coordinator.
+enum Wake {
+    /// A forwarding thread ended, and how.
+    Ended(Dir, Outcome),
+    /// The tap is stopping.
+    Stop,
+}
+
 fn session(shared: &Shared, client: TcpStream, peer: SocketAddr, conn: u64) {
     let _ = client.set_nodelay(true);
     let device = match connect_device(&shared.device, shared.connect_timeout) {
@@ -614,14 +647,16 @@ fn session(shared: &Shared, client: TcpStream, peer: SocketAddr, conn: u64) {
         }
     };
     let _ = device.set_nodelay(true);
+    let (wake, woken) = mpsc::channel::<Wake>();
     {
-        // Under the slot's lock, so a stop either sees this device socket or this thread
-        // sees the stop.
+        // Under the slot's lock, so a stop either sees this device socket and wake-up channel
+        // or this thread sees the stop.
         let mut slot = lock(&shared.slot);
         if let Some(active) = slot.active.take() {
             slot.active = Some(Arc::new(Active {
                 client: active.client.as_ref().and_then(|c| c.try_clone().ok()),
                 device: device.try_clone().ok(),
+                wake: Some(wake.clone()),
             }));
         }
         if shared.stop.is_requested() {
@@ -646,7 +681,7 @@ fn session(shared: &Shared, client: TcpStream, peer: SocketAddr, conn: u64) {
             "device": device.peer_addr().map_or_else(|_| shared.device.clone(), |a| a.to_string()),
         }),
     );
-    let detail = forward(shared, conn, client, device);
+    let detail = forward(shared, conn, client, device, wake, woken);
     shared.recorder.event(conn, "close", detail);
 }
 
@@ -761,21 +796,39 @@ impl Pump {
     }
 }
 
-fn shut_both(client: &TcpStream, device: &TcpStream) {
+fn shut_both(shared: &Shared, client: &TcpStream, device: &TcpStream) {
+    if shared.sockets_do_not_wake {
+        return;
+    }
     let _ = client.shutdown(Shutdown::Both);
     let _ = device.shutdown(Shutdown::Both);
 }
 
-/// Forward both ways until both directions ended; the `close` event's detail.
-fn forward(shared: &Shared, conn: u64, client: TcpStream, device: TcpStream) -> Value {
+/// Forward both ways until both directions ended, or the tap stops; the `close` event's
+/// detail.
+///
+/// Only while both directions are healthy does the coordinator wait without a limit: such a
+/// session is never timed out. Once anything ended — an error, the half-close grace run out, a
+/// stop — both sockets are shut down and the forwarding threads get [`CLOSE_WAIT`] to report.
+/// One whose blocked read is not woken by that shutdown (Windows does not wake a `recv`
+/// blocked in another thread; Linux does) is left behind (`detached`): it holds only its own
+/// socket clones and ends when its peer closes. So neither a stop nor the next client ever
+/// waits for it.
+fn forward(
+    shared: &Shared,
+    conn: u64,
+    client: TcpStream,
+    device: TcpStream,
+    wake: mpsc::Sender<Wake>,
+    woken: mpsc::Receiver<Wake>,
+) -> Value {
     let seq = Arc::new(AtomicU64::new(0));
     let c2d_bytes = Arc::new(AtomicU64::new(0));
     let d2c_bytes = Arc::new(AtomicU64::new(0));
     let epoch = Instant::now();
     let c2d_last = Arc::new(AtomicU64::new(0));
     let d2c_last = Arc::new(AtomicU64::new(0));
-    let (tx, rx) = mpsc::channel::<(Dir, Outcome)>();
-    let mut started = 0;
+    let mut started: u32 = 0;
     for (dir, src, dst, bytes, last) in [
         (
             Dir::C2d,
@@ -805,7 +858,7 @@ fn forward(shared: &Shared, conn: u64, client: TcpStream, device: TcpStream) -> 
             recorder: shared.recorder.clone(),
             stats: Arc::clone(&shared.stats),
         };
-        let tx = tx.clone();
+        let tx = wake.clone();
         let spawned = std::thread::Builder::new()
             .name(format!("{}-{conn}", dir.as_str()))
             .spawn(move || {
@@ -818,19 +871,21 @@ fn forward(shared: &Shared, conn: u64, client: TcpStream, device: TcpStream) -> 
                     let _ = src.shutdown(Shutdown::Both);
                     let _ = dst.shutdown(Shutdown::Both);
                 }
-                let _ = tx.send((dir, outcome));
+                let _ = tx.send(Wake::Ended(dir, outcome));
             });
         if spawned.is_ok() {
             started += 1;
         }
     }
-    drop(tx);
+    // Only the forwarding threads and the slot's `Active` hold senders now.
+    drop(wake);
 
     let mut outcomes: Vec<(Dir, Outcome)> = Vec::new();
     let mut closed_after_grace = false;
     let mut detached = false;
+    let mut stopped = false;
+    let mut running = started;
     if started < 2 {
-        shut_both(&client, &device);
         outcomes.push((
             Dir::C2d,
             Outcome::Failed {
@@ -839,63 +894,81 @@ fn forward(shared: &Shared, conn: u64, client: TcpStream, device: TcpStream) -> 
             },
         ));
     }
-    if started > 0 {
-        let first = rx.recv().unwrap_or((
-            Dir::C2d,
-            Outcome::Failed {
-                side: Side::Tap,
-                text: "the forwarding threads vanished".to_owned(),
-            },
-        ));
-        let first_was_eof = matches!(first.1, Outcome::Eof);
-        // After an end-of-stream the other direction runs on while it keeps forwarding.
-        let survivor_last = match first.0 {
+
+    // Both directions healthy: no time limit — until the first end, or a stop.
+    let mut first_eof: Option<Dir> = None;
+    if running == 2 {
+        match woken.recv() {
+            Ok(Wake::Ended(dir, outcome)) => {
+                running -= 1;
+                if matches!(outcome, Outcome::Eof) {
+                    first_eof = Some(dir);
+                }
+                outcomes.push((dir, outcome));
+            }
+            Ok(Wake::Stop) => stopped = true,
+            // Cannot happen: a forwarding thread always reports, and `Active` holds a sender.
+            Err(_) => running = 0,
+        }
+    }
+
+    // After an end-of-stream the other direction runs on while it keeps forwarding: the
+    // grace counts from the end or from its latest forwarded byte, whichever is later.
+    if let (Some(ended), 1, false) = (first_eof, running, stopped) {
+        let survivor_last = match ended {
             Dir::C2d => &d2c_last,
             Dir::D2c => &c2d_last,
         };
-        if !first_was_eof {
-            shut_both(&client, &device);
-        }
-        outcomes.push(first);
-        if started == 2 {
-            let ended_at = epoch.elapsed();
-            let second = loop {
-                let wait = if first_was_eof {
-                    // The grace counts from the end-of-stream or from the surviving
-                    // direction's latest forwarded byte, whichever is later.
-                    let last = Duration::from_millis(survivor_last.load(Ordering::SeqCst));
-                    let deadline = last.max(ended_at) + shared.grace;
-                    deadline.saturating_sub(epoch.elapsed())
-                } else {
-                    CLOSE_WAIT
-                };
-                if wait.is_zero() {
-                    break Err(mpsc::RecvTimeoutError::Timeout);
+        let ended_at = epoch.elapsed();
+        loop {
+            let last = Duration::from_millis(survivor_last.load(Ordering::SeqCst));
+            let wait = (last.max(ended_at) + shared.grace).saturating_sub(epoch.elapsed());
+            if wait.is_zero() {
+                closed_after_grace = true;
+                break;
+            }
+            match woken.recv_timeout(wait) {
+                Ok(Wake::Ended(dir, outcome)) => {
+                    running -= 1;
+                    outcomes.push((dir, outcome));
+                    break;
                 }
-                match rx.recv_timeout(wait) {
-                    // Timed out after an end-of-stream: look again — bytes may have moved.
-                    Err(mpsc::RecvTimeoutError::Timeout) if first_was_eof => continue,
-                    other => break other,
+                Ok(Wake::Stop) => {
+                    stopped = true;
+                    break;
                 }
-            };
-            match second {
-                Ok(second) => outcomes.push(second),
-                Err(_) => {
-                    closed_after_grace = first_was_eof;
-                    shut_both(&client, &device);
-                    match rx.recv_timeout(CLOSE_WAIT) {
-                        Ok(second) => outcomes.push(second),
-                        // A thread that does not wake keeps only its own socket handle; the
-                        // slot is freed anyway, so the next client is not held up by it.
-                        Err(_) => detached = true,
-                    }
+                // Look again: bytes may have moved meanwhile.
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    running = 0;
+                    break;
                 }
             }
         }
     }
-    shut_both(&client, &device);
 
-    let reason = if shared.stop.is_requested() {
+    // Whatever still runs — after an error, the grace, a stop — gets both sockets shut down
+    // and CLOSE_WAIT to report; then it is left behind.
+    if running > 0 {
+        shut_both(shared, &client, &device);
+        let deadline = Instant::now() + CLOSE_WAIT;
+        while running > 0 {
+            match woken.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                Ok(Wake::Ended(dir, outcome)) => {
+                    running -= 1;
+                    outcomes.push((dir, outcome));
+                }
+                Ok(Wake::Stop) => stopped = true,
+                Err(_) => {
+                    detached = true;
+                    break;
+                }
+            }
+        }
+    }
+    shut_both(shared, &client, &device);
+
+    let reason = if stopped || shared.stop.is_requested() {
         "stop"
     } else {
         match outcomes.first() {

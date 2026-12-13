@@ -443,6 +443,46 @@ fn a_stop_closes_both_sides_flushes_the_spool_and_says_so() {
 }
 
 #[test]
+fn a_stop_does_not_wait_for_forwarding_threads_that_never_wake() {
+    // What Windows does to a read blocked in another thread — not woken by shutting the socket
+    // down — made to happen here: the tap's own shutdowns do nothing, and both peers stay
+    // silent. The stop must still end the connection in time and record it.
+    let spool = tempfile::tempdir().unwrap();
+    let device = FakeDevice::start();
+    let hooks = Hooks {
+        sockets_do_not_wake: true,
+        ..Hooks::default()
+    };
+    let (tap, addr) = start_tap(&device.addr.to_string(), spool.path(), hooks);
+    let mut one_c = client(addr);
+    let mut dev = device.accept();
+    one_c.write_all(b"PREP1").unwrap();
+    assert_eq!(read_exact(&mut dev, 5), b"PREP1");
+    wait_until("the heartbeat shows the client", DEADLINE, || {
+        heartbeat(spool.path()).is_some_and(|h| h["connected"] == true)
+    });
+
+    let report = tap.stop();
+    assert!(report.session_closed, "{report:?}");
+    assert!(report.spool_flushed, "{report:?}");
+    assert!(report.accept_ended, "{report:?}");
+
+    let lines = spool_lines(spool.path());
+    let close = events(&lines, "close");
+    assert_eq!(close.len(), 1);
+    assert_eq!(close[0]["detail"]["reason"], "stop");
+    assert_eq!(close[0]["detail"]["detached"], true);
+    assert_eq!(close[0]["detail"]["c2d_bytes"], 5);
+    assert_eq!(lines.last().unwrap()["ev"], "stop");
+    let beat = heartbeat(spool.path()).unwrap();
+    assert_eq!(beat["counters"]["stopped"], 1);
+    assert_eq!(beat["connected"], false);
+    // The left-behind threads end when their peers go.
+    drop(one_c);
+    drop(dev);
+}
+
+#[test]
 fn connection_numbers_continue_after_a_restart() {
     let spool = tempfile::tempdir().unwrap();
     let device = FakeDevice::start();
