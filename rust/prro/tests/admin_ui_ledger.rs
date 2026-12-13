@@ -802,6 +802,57 @@ async fn a_receipt_paid_with_change_shows_the_change_beside_what_was_handed_over
     );
 }
 
+/// An item's stored barcode is shown beside its UKTZED code, labelled «ШК» as the receipt
+/// prints it; an item without one — or with a blank one — shows nothing more; escaped.
+#[tokio::test]
+async fn a_receipt_page_shows_an_items_barcode_beside_its_uktzed() {
+    let ui = ui().await;
+    register(&ui.main, "OPENED").await;
+    let payload = serde_json::json!({
+        "items": [
+            {"code": "1", "name": "Пиво", "price_kop": 5_000, "quantity_thousandths": 1000,
+             "sum_kop": 5_000, "uktzed": "2203", "barcode": "4820000000017"},
+            {"code": "2", "name": "Хліб", "price_kop": 3_000, "quantity_thousandths": 1000,
+             "sum_kop": 3_000, "barcode": "<b>48</b>"},
+            {"code": "3", "name": "Сіль", "price_kop": 1_000, "quantity_thousandths": 1000,
+             "sum_kop": 1_000, "uktzed": "2501", "barcode": "  "},
+            {"code": "4", "name": "Цукор", "price_kop": 1_000, "quantity_thousandths": 1000,
+             "sum_kop": 1_000}
+        ],
+        "payments": [{"name": "Готівка", "sum_kop": 10_000, "type_code": "0"}]
+    })
+    .to_string();
+    online_doc(
+        &ui.main,
+        0x53,
+        SHIFT,
+        1,
+        "SELL",
+        Some("SFN-53"),
+        None,
+        Some(10_000),
+        &payload,
+    )
+    .await;
+    let cookie = login(&ui, "2101").await;
+    let page = receipt_page(&ui, &cookie, 0x53).await;
+    let items = section(&page, "<h2>Товари</h2>", "</table>");
+    for (name, cell) in [
+        ("Пиво", "<td class=\"mono\">2203<div>ШК 4820000000017</div></td>"),
+        (
+            "Хліб",
+            "<td class=\"mono\"><div>ШК &lt;b&gt;48&lt;/b&gt;</div></td>",
+        ),
+        ("Сіль", "<td class=\"mono\">2501</td>"),
+        ("Цукор", "<td class=\"mono\"></td>"),
+    ] {
+        let at = items.find(&format!("<tr><td>{name}</td>")).expect(name);
+        let row = &items[at..at + items[at..].find("</tr>").unwrap()];
+        assert!(row.contains(cell), "{name}: {row}");
+    }
+    assert_eq!(items.matches("ШК").count(), 2, "{items}");
+}
+
 // ── period report ───────────────────────────────────────────────────────────
 
 fn stored_z(cash_in: i64, card_in: i64, out: i64, smi: i64, txi: i64) -> String {

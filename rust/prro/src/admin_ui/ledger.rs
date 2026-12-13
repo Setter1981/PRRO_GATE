@@ -564,9 +564,15 @@ pub(super) async fn receipt(
                         .collect()
                 })
                 .unwrap_or_default();
+            // The item's barcode, when one is stored, beside its UKTZED code — labelled as the
+            // receipt prints it («ШК»); a blank one is none (as in print).
+            let barcode = Some(s("barcode"))
+                .filter(|b| !b.trim().is_empty())
+                .map(|b| format!("<div>ШК {}</div>", esc(b)))
+                .unwrap_or_default();
             body.push_str(&format!(
                 "<tr><td>{}</td><td class=\"num\">{}</td><td class=\"num\">{}</td>\
-                 <td class=\"num\">{}</td><td class=\"mono\">{}</td><td>{}</td></tr>",
+                 <td class=\"num\">{}</td><td class=\"mono\">{}{}</td><td>{}</td></tr>",
                 esc(s("name")),
                 esc(&n("quantity_thousandths")
                     .map(format_qty)
@@ -574,6 +580,7 @@ pub(super) async fn receipt(
                 opt_money(n("price_kop")),
                 opt_money(n("sum_kop")),
                 esc(s("uktzed")),
+                barcode,
                 stamps.join("")
             ));
         }

@@ -252,7 +252,10 @@ fn parse_sale_line(
     let qty = field(form, &format!("qty_{i}"));
     let uktzed = field(form, &format!("uktzed_{i}"));
     let stamps = field(form, &format!("stamps_{i}"));
-    if [name, code, price, uktzed, stamps]
+    // The item's barcode goes as typed (trimmed): the ingress takes any text for it (no rule
+    // of its own), so neither does the form.
+    let barcode = field(form, &format!("barcode_{i}"));
+    if [name, code, price, uktzed, stamps, barcode]
         .iter()
         .all(|s| s.is_empty())
     {
@@ -306,7 +309,7 @@ fn parse_sale_line(
         article_code: Some(code_for(name, typed_code, recent)),
         discount: None,
         excise_stamps: stamps,
-        barcode: None,
+        barcode: (!barcode.is_empty()).then(|| barcode.to_string()),
     }))
 }
 
@@ -610,6 +613,7 @@ struct RecentGood {
     price_kop: i64,
     group: Option<i64>,
     uktzed: Option<String>,
+    barcode: Option<String>,
 }
 
 /// What the console needs for one register.
@@ -776,6 +780,7 @@ async fn recent_goods(st: &AdminUiState, fiscal_number: &str) -> Vec<RecentGood>
                 price_kop: it.price_kop,
                 group: it.tax_group_1,
                 uktzed: it.uktzed,
+                barcode: it.barcode,
             });
         }
     }
@@ -897,7 +902,7 @@ fn sale_form(
     s.push_str(
         "<div class=\"table-wrap wide\"><table><thead><tr><th>Назва</th>\
          <th>Код</th><th>Ціна, грн</th><th>Кількість</th><th>Податкова група</th><th>УКТЗЕД</th>\
-         <th>Акцизні марки (одна на одиницю)</th></tr></thead><tbody>",
+         <th>Штрихкод</th><th>Акцизні марки (одна на одиницю)</th></tr></thead><tbody>",
     );
     for i in 0..SALE_LINES {
         let group = field(posted, &format!("group_{i}")).parse().ok();
@@ -908,6 +913,7 @@ fn sale_form(
              <td><input name=\"qty_{i}\" inputmode=\"decimal\" size=\"5\" value=\"{}\"></td>\
              <td>{}</td>\
              <td><input name=\"uktzed_{i}\" inputmode=\"numeric\" size=\"10\" value=\"{}\"></td>\
+             <td><input name=\"barcode_{i}\" size=\"14\" value=\"{}\"></td>\
              <td><input name=\"stamps_{i}\" value=\"{}\"></td></tr>",
             v(format!("name_{i}")),
             v(format!("code_{i}")),
@@ -915,6 +921,7 @@ fn sale_form(
             v(format!("qty_{i}")),
             tax_select(ctx, &format!("group_{i}"), group),
             v(format!("uktzed_{i}")),
+            v(format!("barcode_{i}")),
             v(format!("stamps_{i}")),
         ));
     }
@@ -1203,16 +1210,17 @@ async fn render(
     if !ctx.recent.is_empty() {
         body.push_str(
             "<h2>Нещодавні товари</h2><div class=\"table-wrap\"><table><thead><tr><th>Назва</th>\
-             <th>Код</th><th>Ціна</th><th>Група</th><th>УКТЗЕД</th></tr></thead><tbody>",
+             <th>Код</th><th>Ціна</th><th>Група</th><th>УКТЗЕД</th><th>Штрихкод</th></tr></thead><tbody>",
         );
         for g in &ctx.recent {
             body.push_str(&format!(
-                "<tr><td>{}</td><td class=\"mono\">{}</td><td class=\"num\">{}</td><td>{}</td><td class=\"mono\">{}</td></tr>",
+                "<tr><td>{}</td><td class=\"mono\">{}</td><td class=\"num\">{}</td><td>{}</td><td class=\"mono\">{}</td><td class=\"mono\">{}</td></tr>",
                 esc(&g.name),
                 esc(&g.code),
                 esc(&money(g.price_kop)),
                 g.group.map(|x| x.to_string()).unwrap_or_default(),
                 esc(g.uktzed.as_deref().unwrap_or("")),
+                esc(g.barcode.as_deref().unwrap_or("")),
             ));
         }
         body.push_str("</tbody></table></div>");
@@ -1857,6 +1865,7 @@ mod tests {
             price_kop: 0,
             group: None,
             uktzed: None,
+            barcode: None,
         }];
         assert_eq!(code_for("Хліб", None, &recent), 42);
         assert_eq!(code_for("Хліб", Some(7), &recent), 7);
