@@ -509,7 +509,7 @@ pub async fn adopt(
         return refuse(pool, fiscal_number, actor, refusal, Some(&answers)).await;
     }
     // S2 — no document there at all: nothing to adopt.
-    let Some(ack) = last.as_ref().filter(|a| !a.data_sign.is_empty()) else {
+    let Some(ack) = last.as_ref() else {
         let dps_last_chk_id = last.as_ref().map(|a| a.id.clone());
         confirm_chain_start(pool, fiscal_number, actor, &facts, dps_last_chk_id).await?;
         return Ok(Adoption::Genesis);
