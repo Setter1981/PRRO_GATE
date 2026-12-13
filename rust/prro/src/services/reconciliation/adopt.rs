@@ -774,7 +774,7 @@ fn z_number_check(facts: Option<&Facts>, opts: AdoptOptions) -> CheckOutcome {
     match (opts.next_z_number, facts) {
         (None, _) => CheckOutcome::Ok("none given".to_string()),
         (Some(_), None) => CheckOutcome::NotEvaluated("no node state".to_string()),
-        (Some(given), Some(facts)) if i64::from(given) < facts.next_z => {
+        (Some(given), Some(facts)) if i64::from(given) <= facts.next_z => {
             CheckOutcome::WouldRefuse(Refused::NextZNumberTooLow {
                 given,
                 current: facts.next_z,
