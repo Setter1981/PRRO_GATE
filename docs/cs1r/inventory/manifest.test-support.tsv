@@ -422,6 +422,10 @@ test-support	prro	prro	admin_ui::paging::tests::page_number_defaults_and_bounds	
 test-support	prro	prro	admin_ui::paging::tests::window_fetches_one_extra_row	false
 test-support	prro	prro	admin_ui::pin::tests::hash_round_trip_and_salt_is_fresh	false
 test-support	prro	prro	admin_ui::pin::tests::pin_format	false
+test-support	prro	prro	admin_ui::print::tests::hostile_content_cannot_break_out_of_the_svg	false
+test-support	prro	prro	admin_ui::print::tests::the_roll_parameter_is_57_or_80_only	false
+test-support	prro	prro	admin_ui::print::tests::the_svg_is_deterministic	false
+test-support	prro	prro	admin_ui::print::tests::the_svg_is_the_level_m_code_of_the_link_with_a_quiet_zone	false
 test-support	prro	prro	admin_ui::security::tests::host_allow_list	false
 test-support	prro	prro	admin_ui::security::tests::pruning_keeps_a_session_idle_for_exactly_the_timeout	false
 test-support	prro	prro	admin_ui::security::tests::referer_must_be_followed_by_a_path	false
@@ -454,6 +458,11 @@ test-support	prro	prro	db::repositories::node_state::tests::decode_exact_32_is_o
 test-support	prro	prro	db::repositories::node_state::tests::decode_none_is_ok_none	false
 test-support	prro	prro	db::repositories::node_state::tests::decode_too_long_fails_closed	false
 test-support	prro	prro	db::repositories::node_state::tests::decode_too_short_fails_closed	false
+test-support	prro	prro	db::repositories::print_settings::tests::a_footer_is_normalised_and_bounded	false
+test-support	prro	prro	db::repositories::print_settings::tests::footer_lines_split_on_lf_and_none_when_empty	false
+test-support	prro	prro	db::repositories::print_settings::tests::invisible_formatting_characters_are_refused_ordinary_text_is_not	false
+test-support	prro	prro	db::repositories::print_settings::tests::paper_widths_round_trip_and_nothing_else_is_a_paper	false
+test-support	prro	prro	db::repositories::print_settings::tests::the_longest_footer_fits_the_tables_own_bound	false
 test-support	prro	prro	db::repositories::scheduled_z::tests::due_only_once_the_time_has_come_since_the_shift_opened	false
 test-support	prro	prro	db::repositories::scheduled_z::tests::hh_mm	false
 test-support	prro	prro	db::repositories::scheduled_z::tests::kyiv_wall_clock_winter_and_summer	false
@@ -996,6 +1005,11 @@ test-support	prro	prro::admin_ui_pages	journal_states_the_severity_in_words	fals
 test-support	prro	prro::admin_ui_pages	no_page_shows_a_key_password_or_a_key_path	false
 test-support	prro	prro::admin_ui_pages	overview_shows_two_registers_in_ukrainian_words	false
 test-support	prro	prro::admin_ui_pages	register_journal_paginates_newest_first_and_stays_on_its_register	false
+test-support	prro	prro::admin_ui_print	every_kind_prints_as_a_standalone_page_with_its_number_and_its_qr	false
+test-support	prro	prro::admin_ui_print	refusals_signed_out_unknown_foreign_and_not_issued	false
+test-support	prro	prro::admin_ui_print	the_receipt_shift_period_and_console_pages_link_to_the_print_page	false
+test-support	prro	prro::admin_ui_print	the_roll_follows_w_then_the_stored_setting_then_the_default_and_only_auto_prints	false
+test-support	prro	prro::admin_ui_print	the_stored_footer_is_printed_escaped_and_the_1c_block_has_the_same	false
 test-support	prro	prro::admin_ui_security	a_correct_pin_restarts_the_wrong_entry_count	false
 test-support	prro	prro::admin_ui_security	a_short_sign_in_token_is_refused_even_when_cookie_and_form_agree	false
 test-support	prro	prro::admin_ui_security	default_pin_banner_until_changed_then_the_old_pin_is_rejected	false
@@ -2818,6 +2832,10 @@ test-support	prro	prro::print_block	an_answer_without_print_is_byte_identical_to
 test-support	prro	prro::print_block	every_issued_kind_carries_its_block_and_a_replay_the_same_block	false
 test-support	prro	prro::print_block	the_reprint_route_prints_by_every_selector_reads_only_and_refuses_the_rest	false
 test-support	prro	prro::print_block	the_same_commands_with_and_without_print_leave_the_same_ledger	false
+test-support	prro	prro::print_settings	a_forged_token_a_signed_out_post_or_a_bad_value_stores_nothing	false
+test-support	prro	prro::print_settings	migration_048_applies_on_a_populated_database_and_its_checks_refuse_out_of_range	false
+test-support	prro	prro::print_settings	no_row_means_the_defaults_for_the_repository_the_profile_and_the_form	false
+test-support	prro	prro::print_settings	the_form_round_trips_with_its_audit_row_and_reaches_the_printed_profile	false
 test-support	prro	prro::print_view	a_cash_advance_is_printable_with_its_sum_and_card_slip	false
 test-support	prro	prro::print_view	a_test_register_without_shop_data_has_an_empty_header_and_the_test_flag	false
 test-support	prro	prro::print_view	every_issued_kind_is_printable_from_the_ledger_through_every_selector	false
