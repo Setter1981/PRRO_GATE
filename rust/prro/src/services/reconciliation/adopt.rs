@@ -331,7 +331,7 @@ async fn check(
                 state: state.clone(),
             }));
         }
-        if false && !RESTING_NON_ISSUED_STATES.contains(&state.as_str()) {
+        if !RESTING_NON_ISSUED_STATES.contains(&state.as_str()) {
             return Ok(Err(Refused::DocumentInFlight {
                 lnd: *lnd,
                 doc_type: doc_type.clone(),
