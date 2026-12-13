@@ -730,6 +730,13 @@ async fn a_register_without_a_listener_is_reported_once() {
             })
             .await;
         }
+        // A reload publishes the new registry first and records itself after: the cashier
+        // can sign a moment before the reload's row is there. Wait for both rows, then give
+        // an unwanted third reload (or a second report) time to show itself.
+        until("both reloads are recorded", move || async move {
+            rows(app, FN, "REGISTRY_RELOADED").await >= 2
+        })
+        .await;
         tokio::time::sleep(Duration::from_millis(300)).await;
         (
             rows(app, UNHEARD_FN, "REGISTER_HAS_NO_LISTENER").await,
