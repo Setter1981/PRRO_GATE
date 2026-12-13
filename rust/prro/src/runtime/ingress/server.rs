@@ -706,7 +706,10 @@ fn reprint_request(uri: &Uri) -> Result<(PrintSource, Option<Width>), (&'static 
         found.push(PrintSource::Stored(Selector::Id(id)));
     }
     if let Some(l) = one("lnd")? {
-        let lnd = (!l.is_empty() && l.len() <= 18 && l.bytes().all(|b| b.is_ascii_digit()))
+        // Digits only (`i64::from_str` would take a sign); empty / too long → no parse.
+        let lnd = l
+            .bytes()
+            .all(|b| b.is_ascii_digit())
             .then(|| l.parse::<i64>().ok())
             .flatten()
             .ok_or_else(|| (BAD, "`lnd` is not a local number".to_string()))?;

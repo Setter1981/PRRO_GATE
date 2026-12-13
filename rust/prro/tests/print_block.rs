@@ -288,6 +288,9 @@ fn check_block(block: &Value, kind: &str, width: u16) {
 async fn check_stamped(s: &Stand, answer: &Value, kind: &str, width: u16) -> Value {
     let block = answer["print"].clone();
     assert!(answer.get("print_error").is_none(), "{answer}");
+    if kind != "Z_REPORT" {
+        assert!(answer.get("report_xml").is_none(), "{kind}: report_xml");
+    }
     check_block(&block, kind, width);
     assert_eq!(block["fiscal_id"], answer["fiscal_id"], "{kind}: number");
     assert!(block["fiscal_id"].is_string(), "{kind}: a number");
@@ -742,6 +745,66 @@ async fn the_reprint_route_prints_by_every_selector_reads_only_and_refuses_the_r
         refused(&v, "DOCUMENT_NOT_ISSUED");
         assert_eq!(v["print_error"], "not_issued", "{state}");
     }
+
+    // A stored document that cannot be read: 500, the builder's code, nothing printed.
+    let sale_doc = sale["document_id"].as_str().unwrap();
+    sqlx::query(
+        "UPDATE fiscal_documents SET payload_json = '{}' WHERE lower(hex(document_id)) = ?",
+    )
+    .bind(sale_doc)
+    .execute(s.db())
+    .await
+    .unwrap();
+    let (st, v) = get(&r, &format!("{p}?doc={sale_doc}")).await;
+    assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR, "{v}");
+    refused(&v, "INTERNAL");
+    assert_eq!(v["print_error"], "unreadable");
+}
+
+// ── A1: a block that would contradict the answer, a kind with no printed form ─
+
+#[tokio::test]
+async fn a_block_that_contradicts_the_answer_or_has_no_printed_form_is_not_given() {
+    let s = stand_with(false).await;
+    let r = ingress(&s);
+    post(&r, "", &open("open")).await;
+    let svc = post(&r, "", &service_in("svc", 10000)).await;
+    go_offline_with_codes(&s).await;
+    let off = post(&r, "?print=1", &cash_sale("sale-off")).await;
+    assert!(off["print"].is_object(), "{off}");
+
+    // The tax service's code row and the copy on the document disagree: the answer states
+    // the copy, the paper would state the code row — the two must be one, so no block.
+    sqlx::query(
+        "UPDATE offline_codes SET dps_code = 'other-code' \
+         WHERE lower(hex(consumed_by_document_id)) = ?",
+    )
+    .bind(off["document_id"].as_str().unwrap())
+    .execute(s.db())
+    .await
+    .unwrap();
+    let (st, body) = post_raw(&r, "?print=1", &cash_sale("sale-off")).await;
+    assert_eq!(st, StatusCode::OK);
+    let v: Value = serde_json::from_slice(&body).unwrap();
+    assert!(v["print"].is_null() && v.get("print").is_some(), "{v}");
+    assert_eq!(v["print_error"], "identity_mismatch");
+    assert_eq!(fiscal_part(&v), fiscal_part(&off));
+
+    // A document kind the gateway never prints: no print field at all.
+    sqlx::query(
+        "UPDATE fiscal_documents SET doc_type = 'CASH_WITHDRAWAL' \
+         WHERE lower(hex(document_id)) = ?",
+    )
+    .bind(svc["document_id"].as_str().unwrap())
+    .execute(s.db())
+    .await
+    .unwrap();
+    let v = post(&r, "?print=1", &service_in("svc", 10000)).await;
+    assert!(
+        v.get("print").is_none() && v.get("print_error").is_none(),
+        "{v}"
+    );
+    assert_eq!(v, post(&r, "", &service_in("svc", 10000)).await);
 }
 
 // ── the same commands with and without print=1 ──────────────────────────────

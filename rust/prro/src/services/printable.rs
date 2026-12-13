@@ -104,7 +104,9 @@ impl std::error::Error for PrintBlockError {}
 /// A `width` request parameter: decimal digits only, within the layout crate's own bounds
 /// ([`Width::new`]); `None` otherwise.
 pub fn parse_width(raw: &str) -> Option<Width> {
-    if raw.is_empty() || raw.len() > 5 || !raw.bytes().all(|b| b.is_ascii_digit()) {
+    // Digits only: `u16::from_str` would also take a leading `+`. Empty / too long → the
+    // parse fails.
+    if !raw.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
     raw.parse::<u16>().ok().and_then(Width::new)
@@ -249,6 +251,16 @@ mod tests {
         assert_eq!(document_id_from_hex(&format!("{}zz", &hex[..30])), None);
         assert_eq!(document_id_from_hex(&format!("{}0", hex)), None);
         assert_eq!(document_id_from_hex(&format!("+f{}", &hex[2..])), None);
+    }
+
+    #[test]
+    fn an_error_reads_as_its_code() {
+        let view = PrintBlockError::View(PrintViewError::InvertedPeriod);
+        assert_eq!(view.code(), "inverted_period");
+        assert_eq!(view.to_string(), "inverted_period");
+        let layout = PrintBlockError::Layout(LayoutError::BadHash);
+        assert_eq!(layout.code(), "bad_hash");
+        assert_eq!(layout.to_string(), "bad_hash");
     }
 
     #[test]
