@@ -226,9 +226,9 @@ async fn a_register_line_carries_its_mode_ordinal_and_oldest_unfinished_age() {
     );
 }
 
+/// Was a real defect: the builder compared the stored mode with "TEST" while the column holds
+/// 'test', so every test register went out as production.
 #[tokio::test]
-#[ignore = "REAL BUG (part T): build.rs compares fiscal_mode with \"TEST\", the column holds \
-            'test' (FiscalMode::Test) — a test register is reported as production"]
 async fn a_test_register_is_reported_as_test() {
     let g = gateway(None, "", at(0, 0, 0)).await;
     register(&g, FN1, FiscalMode::Test).await;

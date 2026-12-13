@@ -136,7 +136,7 @@ pub async fn build(pool: &SqlitePool, i: Inputs<'_>) -> anyhow::Result<Built> {
         registers.push(c::Register {
             ordinal: u32::try_from(n + 1).unwrap_or(u32::MAX),
             fiscal_number: num_token(fiscal_number).unwrap_or_default(),
-            mode: if mode == "TEST" { "test" } else { "production" }.to_string(),
+            mode: if mode == "test" { "test" } else { "production" }.to_string(),
             node_mode: tok(&node_mode),
             shift_state: tok(&shift_state),
             free_offline_codes: u64::try_from(free).unwrap_or(0),
