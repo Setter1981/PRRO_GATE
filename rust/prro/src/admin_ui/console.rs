@@ -513,7 +513,7 @@ fn return_lines(form: &HashMap<String, String>, o: &Original) -> Result<Vec<Fisc
             ),
             discount: None,
             excise_stamps: it.excise_stamps.clone(),
-            barcode: None,
+            barcode: it.barcode.clone(),
         });
     }
     if lines.is_empty() {
