@@ -20,4 +20,4 @@
 # 86648df, gap-4a/4b shift-whitelist edges) — is covered by the re-anchored AST-neutral leg (base
 # == worktree) directly; no per-file blob-pin needed. The immutable leg (f2c17b1..f2628ba) never
 # used carve-outs. A future post-cutover approved change re-pins here again with an artifact note.
-rust/prro/tests/invariant_fuzzer/model.rs	7e83ce3a24e3fc001f8a385474e162315e61ca52	fix/shift-open-reject-dead-end: apply_online_shift_open Rejected arm predicts Closed - definite DPS refusal of an online SHIFT_OPEN no longer escalates to manual reconciliation; operator decision 2026-12-13
+rust/prro/tests/invariant_fuzzer/model.rs	64c9c5fce08eafe9ba0115ab84bfd42e970a0df0fix/shift-open-reject-dead-end: apply_online_shift_open Rejected arm predicts Closed - definite DPS refusal of an online SHIFT_OPEN no longer escalates to manual reconciliation; operator decision 2026-12-13

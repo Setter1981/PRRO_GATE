@@ -1505,8 +1505,8 @@ impl RefModel {
             // the stale prior-shift drawer. Counterexample (offline harness, seed
             // 2026-07-23): `[OfflineServiceIn, GoOnline, SellWithClosedShift,
             // OnlineShiftOpen([Superseded]), XReport]` → real 0 vs stale model
-            // 15000. The Rejected arm above escalates to RMR (excluded from the
-            // cash read), so it deliberately does NOT re-anchor.
+            // 15000. The Rejected arm above leaves no active shift (the quarantined
+            // shift is excluded from the cash read), so it deliberately does NOT re-anchor.
             self.open_shift_cash_anchor();
         }
 
