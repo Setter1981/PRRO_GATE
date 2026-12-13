@@ -44,6 +44,7 @@ called "test register A / B / C".
 | E16 | Local numbers: a gap (1, 3); the same number twice with different content; continuous instead of per-shift; backwards (2, 1) | All accepted | not checked | Local numbering is not enforced by the server |
 | E17 | Out of state: a sale with no shift; a second shift open; a Z with no shift | `-15`; `-2 shift is already open`; `-15` | not checked | `-2` is a generic code whose meaning is in the TEXT (compare E9); routing must read the text |
 | E18 | A code request while an offline session is open | `-16`, no codes | not checked | Codes can be requested only outside an offline session: the pool must be topped up in advance |
+| E26 | Exact copies of one online sale sent at the SAME time on separate connections (2 copies ×7 rounds, 4 copies ×1) | Exactly one copy gets the id in every round; the others: `-3` while the first is being saved, `-12` naming the document's own hash once it is | not checked | Concurrent exact copies cannot register a sale twice either; a `-3` on a copy does not mean "not taken" |
 
 Planned (records are added as they complete): E20 (revoked key), E21 (cash rounding and change
 fields), E22 (return of an offline receipt), E23 (the protocol's duplicate cancellation), E24 (a
@@ -90,6 +91,10 @@ wrong Z, a skipped number or a clock that drifted by minutes.
    another cashier's sales (E9). The opener's key must therefore stay valid until the drain ends.
 4. **Server refusals carry information.** `-12` names the tip the server expects; the gateway
    can use it as evidence instead of stopping the register.
+5. **A resend of the identical bytes needs no waiting period for safety** (E26): the server
+   serialises exact copies even when they arrive together — one is saved, the rest are refused.
+   A refusal of a copy (`-3`, or `-12` naming our own hash) is therefore never "the document was
+   not taken"; only `lastChk` (or the id in an answer) says what the server holds.
 
 ## Records
 
@@ -190,6 +195,35 @@ open shift: `-15`.
 ### E18 — a code request inside an offline session (2026-12-12)
 Shift opened, online sale, BEGIN, offline sale; a request for two codes: `-16`, no codes. END and
 Z accepted.
+
+### E26 — exact copies at the same time (2026-12-13)
+
+Test register A, one signer. 52 messages, 21 seconds. A shift was opened; in each of 8 rounds ONE
+1.00 UAH cash sale was built and signed once, and its copies (envelope hashes compared before
+sending) were sent each on its own connection — opened and warmed with one `statusRro`
+beforehand — released together by a barrier; then `lastChk`; at the end a Z counting each sale
+once.
+
+| Round | Copies | Offset | Answers (ms from release → ms of answer) |
+|---|---|---|---|
+| 1 | 2 | 0 | id (140) · `-3`, empty text (441) |
+| 2 | 2 | 0 | `-3` (80) · id (79) |
+| 3 | 2 | 0 | id (78) · `-3` (351) |
+| 4 | 2 | 0 | `-3` (80) · id (79) |
+| 5 | 2 | 0 | id (80) · `-3` (92) |
+| 6 | 2 | 20 ms | id (81) · `-3 incorrect hash` (22 → 102) |
+| 7 | 2 | 100 ms | id (81) · `-12 ERROR_BAD_HASH_PREV store <the document's own hash> chk <its predecessor's hash>` (102 → 142) |
+| 8 | 4 | 0 | `-3` (86) · `-3` (88) · id (86) · `-3` (86) |
+
+After every round `lastChk` showed the document with the id the winning copy was given. The Z was
+accepted; the register was left closed.
+
+Reading: the server never issued two ids (8 rounds, 18 copies). A sale takes about 80 ms to
+process; a copy that arrives inside that time loses with `-3` (the save did not go through —
+without text, or `incorrect hash` when the first copy had already moved the tip), and a copy that
+arrives after it is refused by the chain check exactly as in E0. In `-12`, `store` is the server's
+tip and `chk` is the previous hash the refused document presented. Limits of the observation: the
+test server, one register, online sales only, copies released from one process.
 
 ### Side observations
 - A code request for N codes may return many more than N (89 were returned for 6): apparently
