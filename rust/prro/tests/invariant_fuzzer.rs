@@ -8359,10 +8359,7 @@ async fn regression_z_of_new_shift_after_unclear_sale_of_force_closed_shift_mult
     let b = a.sibling_online_open_shift("4000000002").await;
     let mb = RefModel::new_online_open_shift().for_fn("4000000002");
     let ops = [
-        (
-            1,
-            Op::OnlineSell(DpsScript::send_ack_then_last_not_found()),
-        ),
+        (1, Op::OnlineSell(DpsScript::send_ack_then_last_not_found())),
         (1, Op::SellWithClosedShift),
         (1, Op::OnlineShiftOpen(DpsScript::ack_path())),
         (1, Op::OnlineZReport(DpsScript::ack_path())),
@@ -8412,7 +8409,10 @@ async fn assert_z_of_new_shift_leaves_the_earlier_sale_out(ctx: &interp::FuzzCtx
         rows[0].2, rows[2].2,
         "the sale belongs to the earlier shift, not to the Z's"
     );
-    assert_eq!(rows[1].2, rows[2].2, "the Z closes the shift the open began");
+    assert_eq!(
+        rows[1].2, rows[2].2,
+        "the Z closes the shift the open began"
+    );
     let (sells, payments): (i64, i64) = sqlx::query_as(
         "SELECT json_extract(payload_json, '$.sell_count'), \
                 json_array_length(payload_json, '$.payments') \
