@@ -20,24 +20,34 @@ struct Stand {
     main: SqlitePool,
     router: axum::Router,
     wake: Arc<tokio::sync::Notify>,
+    /// The reporter's queue folder, when telemetry is part of the admin state.
+    queue_dir: Option<std::path::PathBuf>,
 }
 
 async fn stand() -> Stand {
+    stand_with(Some("http://127.0.0.1:9"), true).await
+}
+
+/// `url`: the `[telemetry] url` of the config (`None` — no collector address);
+/// `telemetry`: whether the admin state carries the telemetry handle at all.
+async fn stand_with(url: Option<&str>, telemetry: bool) -> Stand {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("main.db");
     let sdb = dir.path().join("secure.db");
     let main = prro::db::open_pool(&db).await.unwrap();
     let secure = prro::db::open_secure_pool(&sdb).await.unwrap();
+    let url_line = url.map(|u| format!("url = \"{u}\"\n")).unwrap_or_default();
     let cfg = prro::config::AppConfig::from_toml(&format!(
         "app_name = \"prro\"\nversion = \"0.1.0\"\n\n[database]\ndb_path = \"{}\"\n\
          secure_db_path = \"{}\"\n\n[admin_ui]\nenabled = false\nlisten = \"127.0.0.1:8081\"\n\n\
-         [telemetry]\nurl = \"http://127.0.0.1:9\"\nenrollment_key = \"ENROLL-KEY-5\"\n",
+         [telemetry]\n{url_line}enrollment_key = \"ENROLL-KEY-5\"\n",
         db.display().to_string().replace('\\', "/"),
         sdb.display().to_string().replace('\\', "/")
     ))
     .unwrap();
     let wake = Arc::new(tokio::sync::Notify::new());
     let handle = TelemetryHandle::new(&cfg, wake.clone(), chrono::Utc::now());
+    let queue_dir = telemetry.then(|| handle.queue_dir.clone());
     let state = prro::admin_ui::AdminUiState::with_clock(
         main.clone(),
         secure.clone(),
@@ -45,13 +55,18 @@ async fn stand() -> Stand {
         HOST.parse().unwrap(),
         Arc::new(prro::services::time_budget::SystemClock),
         10,
-    )
-    .with_telemetry(handle);
+    );
+    let state = if telemetry {
+        state.with_telemetry(handle)
+    } else {
+        state
+    };
     Stand {
         _dir: dir,
         main,
         router: prro::admin_ui::router(state),
         wake,
+        queue_dir,
     }
 }
 
@@ -257,4 +272,71 @@ async fn a_report_is_kept_only_from_a_signed_in_page_and_names_only_a_register_n
         registers,
         vec![FN.to_string(), String::new(), String::new()]
     );
+}
+
+/// One checkbox of a page: `(checked, disabled)`; `None` when the page has no such box.
+fn checkbox(page: &str, name: &str) -> Option<(bool, bool)> {
+    let at = page.find(&format!("name=\"{name}\""))?;
+    let start = page[..at].rfind("<input")?;
+    let end = at + page[at..].find('>')?;
+    let tag = &page[start..end];
+    Some((tag.contains(" checked"), tag.contains(" disabled")))
+}
+
+async fn gateway_page(s: &Stand, session: &str) -> String {
+    body_of(
+        s.router
+            .clone()
+            .oneshot(get("/shliuz", session))
+            .await
+            .unwrap(),
+    )
+    .await
+}
+
+/// The "Шлюз" page is where the owner sees which consent is in force.
+#[tokio::test]
+async fn the_gateway_page_shows_the_consent_in_force() {
+    // A collector address configured: each stored level checks exactly its boxes.
+    let s = stand().await;
+    let (session, _) = sign_in(&s.router).await;
+    let queue_dir = s.queue_dir.clone().unwrap();
+    for (level, statistics, diagnostics) in [(0u8, false, false), (1, true, false), (2, true, true)]
+    {
+        consent::set_level(&s.main, level, true, &queue_dir, "test")
+            .await
+            .unwrap();
+        let page = gateway_page(&s, &session).await;
+        assert!(
+            page.contains("Надсилання розробнику"),
+            "level {level}: the section is shown"
+        );
+        assert_eq!(
+            checkbox(&page, "level1"),
+            Some((statistics, false)),
+            "level {level}: the statistics box"
+        );
+        assert_eq!(
+            checkbox(&page, "level2"),
+            Some((diagnostics, false)),
+            "level {level}: the diagnostics box"
+        );
+    }
+
+    // No collector address: it cannot be turned on, and the boxes cannot be ticked.
+    let s = stand_with(None, true).await;
+    let (session, _) = sign_in(&s.router).await;
+    let page = gateway_page(&s, &session).await;
+    assert!(page.contains("Увімкнути не можна"), "the reason is shown");
+    assert_eq!(checkbox(&page, "level1"), Some((false, true)));
+    assert_eq!(checkbox(&page, "level2"), Some((false, true)));
+    assert!(page.contains("<button type=\"submit\" disabled>"));
+
+    // No telemetry in the admin state: no section at all.
+    let s = stand_with(None, false).await;
+    let (session, _) = sign_in(&s.router).await;
+    let page = gateway_page(&s, &session).await;
+    assert!(!page.contains("Надсилання розробнику"));
+    assert_eq!(checkbox(&page, "level1"), None);
+    assert_eq!(checkbox(&page, "level2"), None);
 }
