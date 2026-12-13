@@ -10,8 +10,8 @@
 //! `SHIFT_MANUAL_RECON` without the server's code or text. No path leaves that
 //! state: a new `SHIFT_OPEN` is refused and boot preserves it.
 //!
-//! The tests here PIN that behaviour as it is on `main` today, so the fix flips them
-//! visibly (each is edited in place when its pinned behaviour legitimately changes).
+//! The pin below reproduces that run; the other tests cover the boot recovery of an
+//! already-stuck register (decision 3) and every shape it must NOT touch.
 
 mod common;
 
@@ -332,12 +332,14 @@ async fn audit(pool: &SqlitePool, event_type: &str) -> Vec<String> {
 
 // ── the pin ──────────────────────────────────────────────────────────────────
 
-/// PIN (behaviour on `main` before the fix) — tonight's run, reproduced: the very
-/// first document of a register, an online `SHIFT_OPEN`, is refused with `-2`.
-/// The document rests `REJECTED` (lnd 1, no server number, seed still absent), the
-/// shift is escalated to manual reconciliation, the caller gets 500
-/// `SHIFT_MANUAL_RECON`, a new `SHIFT_OPEN` is refused without reaching the tax
-/// service, and boot preserves the state — the register is dead in this database.
+/// PIN — tonight's run, reproduced: the very first document of a register, an online
+/// `SHIFT_OPEN`, is refused with `-2`.  The document rests `REJECTED` (lnd 1, no
+/// server number, seed still absent), the shift is escalated to manual
+/// reconciliation, the caller gets 500 `SHIFT_MANUAL_RECON`, and a new `SHIFT_OPEN`
+/// is refused without reaching the tax service.  On `main` boot then PRESERVED the
+/// state (the register was dead in that database); the boot part is edited in place
+/// for decision 3 — boot now recovers it.  The inline part (escalation + 500) is still
+/// today's behaviour: decisions 1 / 2 are stopped on the frozen fuzzer model.
 #[tokio::test]
 async fn pin_first_shift_open_refused_dead_ends_the_register() {
     let (app, dps, wp) = fresh_harness().await;
@@ -383,7 +385,28 @@ async fn pin_first_shift_open_refused_dead_ends_the_register() {
     assert_eq!(docs(pool).await.len(), 1);
     assert_eq!(dps.sends(), 1);
 
-    // Boot preserves it.
+    // Boot (decision 3 — edited in place: on `main` boot PRESERVED this state with
+    // NODE_STATE_BOOT_MANUAL_RECON_PRESERVED) now recovers it: the register is back
+    // to "no active shift".
+    let outcome = boot(pool).await;
+    assert!(matches!(
+        outcome,
+        BranchOutcome::OrphanShiftResolved {
+            orphans_resolved: 1
+        }
+    ));
+    assert_eq!(node(pool).await.0, "CLOSED");
+    assert_eq!(audit(pool, "SHIFT_BOOT_REFUSED_OPEN_RECOVERED").await.len(), 1);
+    assert!(audit(pool, "NODE_STATE_BOOT_MANUAL_RECON_PRESERVED")
+        .await
+        .is_empty());
+
+    prro::db::invariant_scan::assert_clean(pool).await;
+}
+
+// ── decision 3: boot recovers an already-stuck register ──────────────────────
+
+async fn boot(pool: &SqlitePool) -> BranchOutcome {
     let outcome = boot_phase::run_boot_reconciliation(
         &ReconcileGuard::for_integration_test_only(),
         pool,
@@ -393,9 +416,391 @@ async fn pin_first_shift_open_refused_dead_ends_the_register() {
     .await
     .expect("boot reconciliation");
     eprintln!("TRACE boot -> {outcome:?}");
-    assert!(matches!(outcome, BranchOutcome::PreservedManualRecon));
-    assert_eq!(node(pool).await.0, "REQUIRES_MANUAL_RECONCILIATION");
-    assert_eq!(audit(pool, "NODE_STATE_BOOT_MANUAL_RECON_PRESERVED").await.len(), 1);
+    outcome
+}
 
+/// A register left by the pre-fix inline path: its online `SHIFT_OPEN` definitively
+/// refused with `code`, the shift escalated to manual reconciliation.
+struct Stuck {
+    app: App,
+    dps: Arc<RefusingDps>,
+    wp: Arc<dyn WritePathEntry>,
+    shift_id: Vec<u8>,
+    /// lnd of the refused SHIFT_OPEN.
+    lnd: i64,
+    /// The chain seed before the refusal (the refusal must not have moved it).
+    seed_before: Option<Vec<u8>>,
+}
+
+/// `history`: first a full shift (open + Z, both accepted), so the register has a
+/// chain seed and earlier documents; otherwise the refused open is its first document.
+async fn stuck(history: bool, code: i32) -> Stuck {
+    let (app, dps, wp) = fresh_harness().await;
+    if history {
+        assert_eq!(drive(&app, &*wp, "SHIFT_OPEN", "h-open").await.status, 200);
+        assert_eq!(drive(&app, &*wp, "Z_REPORT", "h-z").await.status, 200);
+    }
+    let pool = app.db();
+    let seed_before = node(pool).await.3;
+    assert_eq!(seed_before.is_some(), history);
+    dps.refuse_next(FN, code);
+    let refused = drive(&app, &*wp, "SHIFT_OPEN", "open-1").await;
+    assert_eq!((refused.status, refused.code.as_str()), (500, "SHIFT_MANUAL_RECON"));
+    let (node_shift, current, next_lnd, seed) = node(pool).await;
+    assert_eq!(node_shift, "REQUIRES_MANUAL_RECONCILIATION");
+    assert_eq!(seed, seed_before, "a pre-SENT refusal does not move the seed (D2)");
+    let lnd = next_lnd - 1;
+    assert_eq!(
+        docs(pool).await.last().cloned(),
+        Some((lnd, "SHIFT_OPEN".into(), "REJECTED".into(), None))
+    );
+    Stuck {
+        shift_id: current.expect("projection points at the escalated shift"),
+        app,
+        dps,
+        wp,
+        lnd,
+        seed_before,
+    }
+}
+
+async fn shift_row_state(pool: &SqlitePool, shift_id: &[u8]) -> String {
+    sqlx::query_scalar("SELECT state FROM shifts WHERE shift_id = ?")
+        .bind(shift_id)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+async fn previous_hash(pool: &SqlitePool, lnd: i64) -> Option<Vec<u8>> {
+    sqlx::query_scalar(
+        "SELECT previous_hash FROM fiscal_documents WHERE fiscal_number = ? AND lnd = ?",
+    )
+    .bind(FN)
+    .bind(lnd)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+/// Boot recovers `s`; the register then opens a shift at once — the next lnd, chained
+/// from the seed the refused document left untouched — and a second boot is idempotent.
+async fn assert_recovered_and_reopens(s: &Stuck) {
+    let pool = s.app.db();
+    let outcome = boot(pool).await;
+    assert!(matches!(
+        outcome,
+        BranchOutcome::OrphanShiftResolved {
+            orphans_resolved: 1
+        }
+    ));
+    assert_eq!(shift_row_state(pool, &s.shift_id).await, "ERROR");
+    let (node_shift, current, next_lnd, seed) = node(pool).await;
+    assert_eq!((node_shift.as_str(), current), ("CLOSED", None));
+    assert_eq!(next_lnd, s.lnd + 1);
+    assert_eq!(seed, s.seed_before);
+    let recovered = audit(pool, "SHIFT_BOOT_REFUSED_OPEN_RECOVERED").await;
+    assert_eq!(recovered.len(), 1);
+    assert!(recovered[0].contains(&format!("\"lnd\":{}", s.lnd)));
+    assert!(audit(pool, "NODE_STATE_BOOT_MANUAL_RECON_PRESERVED")
+        .await
+        .is_empty());
+    assert_eq!(docs(pool).await[(s.lnd - 1) as usize].2, "REJECTED");
     prro::db::invariant_scan::assert_clean(pool).await;
+
+    let sends = s.dps.sends();
+    let reopened = drive(&s.app, &*s.wp, "SHIFT_OPEN", "reopen").await;
+    assert_eq!((reopened.status, reopened.code.as_str()), (200, "ACK"));
+    assert_eq!(s.dps.sends(), sends + 1);
+    assert_eq!(
+        docs(pool).await.last().cloned().map(|d| (d.0, d.1, d.2)),
+        Some((s.lnd + 1, "SHIFT_OPEN".into(), "ACK".into()))
+    );
+    assert_eq!(previous_hash(pool, s.lnd + 1).await, s.seed_before);
+    assert_eq!(node(pool).await.0, "OPENED");
+    assert_eq!(shifts(pool).await.last().map(String::as_str), Some("OPENED"));
+
+    assert!(!matches!(
+        boot(pool).await,
+        BranchOutcome::OrphanShiftResolved { .. }
+    ));
+    assert_eq!(audit(pool, "SHIFT_BOOT_REFUSED_OPEN_RECOVERED").await.len(), 1);
+    prro::db::invariant_scan::assert_clean(pool).await;
+}
+
+/// Decision 3 — the rehearsal's register (refusal `-2` of its very first document).
+#[tokio::test]
+async fn boot_recovers_first_document_refused_open_and_register_reopens() {
+    let s = stuck(false, -2).await;
+    assert_recovered_and_reopens(&s).await;
+}
+
+/// Decision 3 — a register with history, another terminal code (`-5`).
+#[tokio::test]
+async fn boot_recovers_refused_open_with_history_and_chain_seed_unmoved() {
+    let s = stuck(true, -5).await;
+    assert_recovered_and_reopens(&s).await;
+}
+
+/// Boot leaves `s` exactly as `main` did: manual reconciliation preserved, nothing
+/// quarantined.
+async fn assert_preserved(s: &Stuck) {
+    let pool = s.app.db();
+    let outcome = boot(pool).await;
+    assert!(
+        matches!(outcome, BranchOutcome::PreservedManualRecon),
+        "expected the manual-reconciliation state preserved, got {outcome:?}"
+    );
+    assert_eq!(node(pool).await.0, "REQUIRES_MANUAL_RECONCILIATION");
+    assert_eq!(shift_row_state(pool, &s.shift_id).await, "REQUIRES_MANUAL_RECONCILIATION");
+    assert!(audit(pool, "SHIFT_BOOT_REFUSED_OPEN_RECOVERED")
+        .await
+        .is_empty());
+    assert_eq!(audit(pool, "NODE_STATE_BOOT_MANUAL_RECON_PRESERVED").await.len(), 1);
+}
+
+async fn exec(pool: &SqlitePool, sql: &str) {
+    sqlx::query(sql).bind(FN).execute(pool).await.unwrap();
+}
+
+// Each test below breaks exactly ONE condition of the recovery predicate.
+
+#[tokio::test]
+async fn boot_preserves_refused_open_when_node_not_online() {
+    let s = stuck(false, -2).await;
+    exec(s.app.db(), "UPDATE node_state SET mode = 'OFFLINE' WHERE fiscal_number = ?").await;
+    assert_preserved(&s).await;
+}
+
+#[tokio::test]
+async fn boot_preserves_refused_open_when_shift_row_not_in_manual_recon() {
+    let s = stuck(false, -2).await;
+    exec(s.app.db(), "UPDATE shifts SET state = 'OPENED' WHERE fiscal_number = ?").await;
+    let pool = s.app.db();
+    assert!(matches!(boot(pool).await, BranchOutcome::PreservedManualRecon));
+    assert_eq!(shift_row_state(pool, &s.shift_id).await, "OPENED");
+    assert!(audit(pool, "SHIFT_BOOT_REFUSED_OPEN_RECOVERED")
+        .await
+        .is_empty());
+}
+
+/// "One with any other document": an earlier document joined to the stuck shift.
+#[tokio::test]
+async fn boot_preserves_refused_open_when_shift_has_another_document() {
+    let s = stuck(true, -2).await;
+    sqlx::query("UPDATE fiscal_documents SET shift_id = ? WHERE fiscal_number = ? AND lnd = 1")
+        .bind(&s.shift_id)
+        .bind(FN)
+        .execute(s.app.db())
+        .await
+        .unwrap();
+    assert_preserved(&s).await;
+}
+
+#[tokio::test]
+async fn boot_preserves_refused_open_when_only_document_is_not_shift_open() {
+    let s = stuck(false, -2).await;
+    exec(
+        s.app.db(),
+        "UPDATE fiscal_documents SET doc_type = 'SHIFT_CLOSE' WHERE fiscal_number = ?",
+    )
+    .await;
+    assert_preserved(&s).await;
+}
+
+#[tokio::test]
+async fn boot_preserves_refused_open_when_open_is_not_rejected() {
+    let s = stuck(false, -2).await;
+    exec(
+        s.app.db(),
+        "UPDATE fiscal_documents SET state = 'CANCELLED' WHERE fiscal_number = ?",
+    )
+    .await;
+    assert_preserved(&s).await;
+}
+
+#[tokio::test]
+async fn boot_preserves_refused_open_when_open_has_server_number() {
+    let s = stuck(false, -2).await;
+    exec(
+        s.app.db(),
+        "UPDATE fiscal_documents SET server_fiscal_no = 'DPS-SFN-X' WHERE fiscal_number = ?",
+    )
+    .await;
+    assert_preserved(&s).await;
+}
+
+/// "A drain reject": the escalation came from another path (here the boot / drain
+/// pending-drain escalation event), not the inline SHIFT_OPEN reject arm.
+#[tokio::test]
+async fn boot_preserves_refused_open_when_escalation_is_not_the_inline_reject() {
+    let s = stuck(false, -2).await;
+    exec(
+        s.app.db(),
+        "UPDATE audit_log SET event_type = 'BOOT_ORPHANED_PENDING_DRAIN_SHIFT_ESCALATE_MANUAL' \
+         WHERE event_type = 'INLINE_Z_SHIFT_REJECT_ESCALATE_MANUAL' AND ? IS NOT NULL",
+    )
+    .await;
+    assert_preserved(&s).await;
+}
+
+#[tokio::test]
+async fn boot_preserves_refused_open_when_escalation_names_another_document() {
+    let s = stuck(false, -2).await;
+    exec(
+        s.app.db(),
+        "UPDATE audit_log SET event_payload_json = json_set(event_payload_json, \
+         '$.document_id', 'ffffffffffffffffffffffffffffffff') \
+         WHERE event_type = 'INLINE_Z_SHIFT_REJECT_ESCALATE_MANUAL' AND ? IS NOT NULL",
+    )
+    .await;
+    assert_preserved(&s).await;
+}
+
+/// A refused Z / SHIFT_CLOSE escalates from CLOSING (edge 12) — never recovered here.
+#[tokio::test]
+async fn boot_preserves_refused_open_when_escalation_is_not_from_opening() {
+    let s = stuck(false, -2).await;
+    exec(
+        s.app.db(),
+        "UPDATE audit_log SET event_payload_json = json_set(event_payload_json, \
+         '$.current_shift_state', 'CLOSING') \
+         WHERE event_type = 'INLINE_Z_SHIFT_REJECT_ESCALATE_MANUAL' AND ? IS NOT NULL",
+    )
+    .await;
+    assert_preserved(&s).await;
+}
+
+#[tokio::test]
+async fn boot_preserves_refused_open_when_a_document_is_in_flight() {
+    let s = stuck(true, -2).await;
+    exec(
+        s.app.db(),
+        "UPDATE fiscal_documents SET state = 'SENDING' WHERE fiscal_number = ? AND lnd = 1",
+    )
+    .await;
+    assert_preserved(&s).await;
+}
+
+#[tokio::test]
+async fn boot_preserves_refused_open_when_an_offline_session_is_live() {
+    let s = stuck(false, -2).await;
+    exec(
+        s.app.db(),
+        "INSERT INTO offline_sessions (offline_session_id, fiscal_number, state, opened_at) \
+         VALUES (randomblob(16), ?, 'OPEN', '2026-12-13T00:00:00Z')",
+    )
+    .await;
+    assert_preserved(&s).await;
+}
+
+/// Restart in the middle (today's inline path): a crash after the document's
+/// `Sending → Rejected` commit and BEFORE the escalation leaves the shift `OPENING`
+/// with nothing pending — the existing boot orphan path (e2) quarantines it the same
+/// way, and the register reopens.
+#[tokio::test]
+async fn restart_between_refusal_and_escalation_is_quarantined_by_the_orphan_path() {
+    let s = stuck(false, -2).await;
+    let pool = s.app.db();
+    exec(pool, "UPDATE shifts SET state = 'OPENING' WHERE fiscal_number = ?").await;
+    exec(
+        pool,
+        "UPDATE node_state SET shift_state = 'OPENING' WHERE fiscal_number = ?",
+    )
+    .await;
+    exec(
+        pool,
+        "DELETE FROM audit_log WHERE event_type = 'INLINE_Z_SHIFT_REJECT_ESCALATE_MANUAL' \
+         AND ? IS NOT NULL",
+    )
+    .await;
+    assert!(matches!(
+        boot(pool).await,
+        BranchOutcome::OrphanShiftResolved {
+            orphans_resolved: 1
+        }
+    ));
+    assert_eq!(shift_row_state(pool, &s.shift_id).await, "ERROR");
+    assert_eq!(node(pool).await.0, "CLOSED");
+    assert_eq!(audit(pool, "SHIFT_BOOT_ORPHAN_ERROR").await.len(), 1);
+    assert!(audit(pool, "SHIFT_BOOT_REFUSED_OPEN_RECOVERED")
+        .await
+        .is_empty());
+    let reopened = drive(&s.app, &*s.wp, "SHIFT_OPEN", "reopen").await;
+    assert_eq!((reopened.status, reopened.code.as_str()), (200, "ACK"));
+}
+
+/// The ambiguous open keeps today's behaviour exactly: a transient answer after the
+/// call started (`-3`) holds the document `SENDING`, the node goes STOP_MODE, the shift
+/// stays `OPENING` — and boot does not touch it.
+#[tokio::test]
+async fn ambiguous_shift_open_is_held_and_boot_does_not_touch_it() {
+    let (app, dps, wp) = fresh_harness().await;
+    let pool = app.db();
+    dps.refuse_next(FN, -3);
+    let held = drive(&app, &*wp, "SHIFT_OPEN", "open-held").await;
+    assert_eq!(held.status, 202);
+    assert_eq!(docs(pool).await[0].2, "SENDING");
+    assert_eq!(node(pool).await.0, "OPENING");
+    assert!(matches!(boot(pool).await, BranchOutcome::PreservedStopMode));
+    assert_eq!(node(pool).await.0, "OPENING");
+    assert_eq!(docs(pool).await[0].2, "SENDING");
+    assert!(audit(pool, "SHIFT_BOOT_REFUSED_OPEN_RECOVERED")
+        .await
+        .is_empty());
+}
+
+/// A replay of the refused request (same idempotency key, same body) answers from the
+/// inbox and issues nothing: no document, no lnd, no wire call.
+#[tokio::test]
+async fn replay_of_refused_shift_open_issues_nothing() {
+    let s = stuck(false, -2).await;
+    let pool = s.app.db();
+    let (docs_before, lnd_before, sends_before) =
+        (docs(pool).await, node(pool).await.2, s.dps.sends());
+    let replay = drive(&s.app, &*s.wp, "SHIFT_OPEN", "open-1").await;
+    assert_ne!(replay.status, 200);
+    assert_eq!(replay.code, "INBOX_REJECTED");
+    assert_eq!(docs(pool).await, docs_before);
+    assert_eq!(node(pool).await.2, lnd_before);
+    assert_eq!(s.dps.sends(), sends_before);
+}
+
+/// A refused SELL is unchanged: 422 FISCAL_REJECTED, the shift stays OPENED, and boot
+/// leaves it alone.
+#[tokio::test]
+async fn refused_sell_is_unchanged_and_boot_leaves_the_shift_open() {
+    let (app, dps, wp) = fresh_harness().await;
+    let pool = app.db();
+    assert_eq!(drive(&app, &*wp, "SHIFT_OPEN", "open").await.status, 200);
+    dps.refuse_next(FN, -2);
+    let body = format!(
+        r#"{{"schema_version":"1.0","fiscal_number":"{FN}","command_type":"SELL","idempotency_key":"sell-1","cashier_id":"test-cashier","department":null,"return_check_number":null,"payload":{{"direction":"SALE","goods":[{{"name":"Item","quantity_milli":1000,"price_kopecks":1500,"tax_group_1":1,"tax_group_2":0,"article_code":1}}],"payments":[{{"type":"CASH","amount_kopecks":1500}}],"totals":{{"sale_kopecks":1500,"return_kopecks":0}}}}}}"#
+    );
+    let cmd: CanonicalCommand = serde_json::from_str(&body).expect("parse SELL");
+    let resp = handle_command(
+        &cmd,
+        FN,
+        DriverId::new("drv-test").unwrap(),
+        Protocol::Rest,
+        pool,
+        app.db_secure(),
+        &*wp,
+    )
+    .await;
+    assert_eq!(resp.http_status, 422);
+    match resp.body {
+        IngressBody::Error(er) => {
+            assert_eq!(er.error_code, "FISCAL_REJECTED");
+            assert_eq!(er.error_message, "DPS rejected the receipt");
+        }
+        _ => panic!("a refused SELL answers an error"),
+    }
+    assert_eq!(docs(pool).await[1].2, "REJECTED");
+    assert_eq!(node(pool).await.0, "OPENED");
+    boot(pool).await;
+    assert_eq!(node(pool).await.0, "OPENED");
+    assert!(audit(pool, "SHIFT_BOOT_REFUSED_OPEN_RECOVERED")
+        .await
+        .is_empty());
 }

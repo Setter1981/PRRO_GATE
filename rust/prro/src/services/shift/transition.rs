@@ -148,6 +148,32 @@ pub async fn clear_active_shift_projection(
     Ok(())
 }
 
+/// The projection half of the boot recovery of a register whose online `SHIFT_OPEN`
+/// the tax service DEFINITELY refused while the shift was escalated to
+/// `REQUIRES_MANUAL_RECONCILIATION` (`boot_phase::recover_refused_shift_open`): reset
+/// the FN to "no active shift" (`shift_state = 'CLOSED'`, `current_shift_id = NULL`),
+/// guarded on the projection still pointing at `shift_id` in manual reconciliation —
+/// [`clear_active_shift_projection`] is scoped to `OPENING` / `CLOSING` and stays so.
+/// The caller quarantines the row with [`force_orphan_shift_to_error`] in the same
+/// envelope.  Returns the rows moved (1, or 0 when the guard missed).
+pub async fn clear_refused_open_manual_recon_projection(
+    tx: &mut WriteTxConn<'_>,
+    fiscal_number: &str,
+    shift_id: ShiftId,
+) -> anyhow::Result<u64> {
+    let moved = sqlx::query(
+        "UPDATE node_state SET shift_state = 'CLOSED', current_shift_id = NULL \
+         WHERE fiscal_number = ? AND shift_state = 'REQUIRES_MANUAL_RECONCILIATION' \
+           AND current_shift_id = ?",
+    )
+    .bind(fiscal_number)
+    .bind(DbShiftId(shift_id))
+    .execute(&mut **tx)
+    .await?
+    .rows_affected();
+    Ok(moved)
+}
+
 /// `node_state.shift_state` mirror — m3b-shift-state-expansion.md §5
 /// load-bearing invariant: `node_state.shift_state` MUST equal the active
 /// shift row's state. CAS-guarded on `(fiscal_number, current_shift_id,
