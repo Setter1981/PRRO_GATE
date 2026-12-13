@@ -959,7 +959,7 @@ fn read_tip(ack: &CheckAck) -> TipRead {
             })
         }
     };
-    if content.is_empty() || !String::from_utf8_lossy(&content).contains("<DAT") {
+    if content.is_empty() && !String::from_utf8_lossy(&content).contains("<DAT") {
         return TipRead::Unreadable(Refused::TipUnreadable {
             dps_last_chk_id,
             stage: "content",
