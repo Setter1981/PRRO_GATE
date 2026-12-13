@@ -545,7 +545,7 @@ pub(super) async fn register(
          <a href=\"/kasa/{0}/zminy\">Зміни та чеки →</a>\
          <a href=\"/kasa/{0}/zvit\">Звіт за період →</a>\
          <a href=\"/kasa/{0}/nalashtuvannia\">Налаштування →</a>\
-         <a href=\"/kasa/{0}/kasyr\">Додати касира →</a>\
+         <a href=\"/kasa/{0}/kasyr\">Касири та ключі →</a>\
          <a href=\"/diahnostyka#kasa-{0}\">Діагностика →</a></p>",
         esc(&fiscal_number)
     ));
