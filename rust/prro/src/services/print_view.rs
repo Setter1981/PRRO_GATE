@@ -547,7 +547,7 @@ async fn view_of(
 
 /// Number, Kyiv-local time and own hash of an issued document.
 fn stamp_of(d: &DocumentView) -> Result<Stamp, PrintViewError> {
-    let number = if d.offline_origin {
+    let number = if d.offline_origin && d.server_fiscal_no.is_none() {
         d.offline_code
             .clone()
             .filter(|n| !n.trim().is_empty())
