@@ -614,7 +614,7 @@ pub async fn adopt(
             let projected =
                 fiscal_documents::active_chain_tip_unsigned_xml_sha256(&mut **tx, &fn_owned)
                     .await?;
-            let witness_written = false && projected.as_deref() != Some(&seed[..]);
+            let witness_written = projected.as_deref() != Some(&seed[..]);
             if witness_written {
                 chain_seed_transitions::insert_seed_transition_tx(
                     tx,
