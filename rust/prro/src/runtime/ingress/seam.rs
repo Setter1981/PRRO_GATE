@@ -118,6 +118,18 @@ impl OfflineIssue {
     }
 }
 
+/// The tax service's own refusal of a document, for the caller (a refused online
+/// `SHIFT_OPEN`).  `detail` is `tax service code <code>: <text>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerRefusal {
+    pub detail: String,
+    /// The refusal is "this key opens a shift on another device fn <N>" — the cashier's
+    /// shift is open on another register (`docs/dps_protocol/262576_(1).md:39`, `:127`).
+    pub shift_open_elsewhere: bool,
+    /// That other register's fiscal number, when the text names it.
+    pub other_fiscal_number: Option<String>,
+}
+
 /// Why fiscalization could not complete.  Every variant carries enough
 /// context (at minimum the `request_id`) for the handler to build a
 /// typed, non-2xx error envelope WITHOUT losing the request identity.
@@ -167,7 +179,7 @@ pub enum FiscalError {
     #[error("DPS rejected the receipt; request_id={request_id:02x?}")]
     DpsRejected {
         request_id: [u8; 16],
-        server_refusal: Option<String>,
+        server_refusal: Option<ServerRefusal>,
     },
 
     /// The node mode refuses fiscalization (a hard, deterministic refusal,

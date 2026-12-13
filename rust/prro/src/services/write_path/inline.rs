@@ -38,7 +38,7 @@ use crate::db::tx::with_immediate;
 use crate::db::types::{DbDocState, DbDocType};
 use crate::runtime::ingress::canonical_builder::build_canonical;
 use crate::runtime::ingress::convert::aggregate_z_payload_for_shift;
-use crate::runtime::ingress::seam::{FiscalError, FiscalOutcome, OfflineIssue};
+use crate::runtime::ingress::seam::{FiscalError, FiscalOutcome, OfflineIssue, ServerRefusal};
 use crate::runtime::ingress::z_builder::{
     build_z_canonical, ensure_full_z_surface_ready, quiesce_shift_before_z, QuiescenceOutcome,
 };
@@ -412,6 +412,24 @@ async fn escalate_shift_class_reject(
     }
 }
 
+/// The tax service's refusal of a `SHIFT_OPEN` whose cashier key has a shift open on another
+/// register: "this key opens a shift on another device fn <N>", the other register's fiscal
+/// number after `fn` (`docs/dps_protocol/262576_(1).md:39` — the refusal names that register —
+/// and `:127`, the error text).
+const SHIFT_OPEN_ELSEWHERE: &str = "this key opens a shift on another device fn";
+
+/// `None`: not that refusal.  `Some(number)`: that refusal, with the other register's fiscal
+/// number when digits follow `fn`.
+fn shift_open_elsewhere(text: &str) -> Option<Option<String>> {
+    let at = text.find(SHIFT_OPEN_ELSEWHERE)?;
+    let digits: String = text[at + SHIFT_OPEN_ELSEWHERE.len()..]
+        .trim_start()
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect();
+    Some((!digits.is_empty()).then_some(digits))
+}
+
 /// P1 2026-12-13 — a DEFINITE tax-service refusal of an online `SHIFT_OPEN` (the
 /// document just went `Sending → Rejected`: pre-SENT, lnd consumed, seed not
 /// advanced — D2) means the shift was NOT opened.  Quarantine the dead shift row the
@@ -425,7 +443,7 @@ async fn quarantine_refused_shift_open(
     pool: &SqlitePool,
     fiscal_number: &str,
     doc_id: DocumentId,
-    server_refusal: Option<String>,
+    server_refusal: Option<ServerRefusal>,
 ) -> anyhow::Result<bool> {
     let fn_owned = fiscal_number.to_string();
     with_immediate(pool, move |tx| {
@@ -467,7 +485,9 @@ async fn quarantine_refused_shift_open(
                 "lnd": lnd,
                 "observed_shift_state_pre": "OPENING",
                 "node_shift_state_post": "CLOSED",
-                "server_refusal": server_refusal,
+                "server_refusal": server_refusal.as_ref().map(|r| r.detail.as_str()),
+                "cashier_shift_open_elsewhere": server_refusal.as_ref().is_some_and(|r| r.shift_open_elsewhere),
+                "other_fiscal_number": server_refusal.as_ref().and_then(|r| r.other_fiscal_number.as_deref()),
             });
             audit_log::append_tx(
                 tx,
@@ -1246,11 +1266,18 @@ async fn run_staged(
                     wire_status_code,
                     wire_error_message,
                     ..
-                } => Some(format!(
-                    "tax service code {}: {}",
-                    wire_status_code.map_or_else(|| "none".to_string(), |c| c.to_string()),
-                    wire_error_message.as_deref().unwrap_or("")
-                )),
+                } => {
+                    let text = wire_error_message.as_deref().unwrap_or("");
+                    let elsewhere = shift_open_elsewhere(text);
+                    Some(ServerRefusal {
+                        detail: format!(
+                            "tax service code {}: {text}",
+                            wire_status_code.map_or_else(|| "none".to_string(), |c| c.to_string()),
+                        ),
+                        shift_open_elsewhere: elsewhere.is_some(),
+                        other_fiscal_number: elsewhere.flatten(),
+                    })
+                }
                 _ => None,
             };
             match classify_send_outcome(send, request_id) {
@@ -1262,19 +1289,24 @@ async fn run_staged(
                     // the refusal the way a refused SELL is answered, carrying the
                     // server's code and text.  If the quarantine precondition does not
                     // hold, the manual-reconciliation escalation below stays.
-                    if doc_type == DocType::ShiftOpen
+                    let quarantined = doc_type == DocType::ShiftOpen
                         && matches!(fe, FiscalError::DpsRejected { .. })
-                        && matches!(
-                            quarantine_refused_shift_open(
-                                pool,
-                                &fiscal_number,
-                                doc_id,
-                                server_refusal.clone()
-                            )
-                            .await,
-                            Ok(true)
+                        && match quarantine_refused_shift_open(
+                            pool,
+                            &fiscal_number,
+                            doc_id,
+                            server_refusal.clone(),
                         )
-                    {
+                        .await
+                        {
+                            Ok(applied) => applied,
+                            // The envelope rolled back (no audit row): log, then escalate.
+                            Err(e) => {
+                                tracing::error!(fiscal_number = %fiscal_number, document_id = %hex_encode_lower(doc_id.as_bytes()), error = %format!("{e:#}"), "quarantine of a refused SHIFT_OPEN failed; escalating to manual reconciliation");
+                                false
+                            }
+                        };
+                    if quarantined {
                         let refused = FiscalError::DpsRejected {
                             request_id,
                             server_refusal,

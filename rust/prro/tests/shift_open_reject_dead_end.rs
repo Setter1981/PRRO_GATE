@@ -60,7 +60,7 @@ const REFUSAL_TEXT: &str = "test: this key opens a shift on another device";
 /// `send_chk` a definite `Server { code }` refusal. Counts wire sends, so a test
 /// can prove a replay reached nothing.
 struct RefusingDps {
-    refuse_next: Mutex<HashMap<String, i32>>,
+    refuse_next: Mutex<HashMap<String, (i32, String)>>,
     sends: AtomicUsize,
     accepted: AtomicUsize,
 }
@@ -74,10 +74,13 @@ impl RefusingDps {
         }
     }
     fn refuse_next(&self, fiscal_number: &str, code: i32) {
+        self.refuse_next_with(fiscal_number, code, REFUSAL_TEXT);
+    }
+    fn refuse_next_with(&self, fiscal_number: &str, code: i32, text: &str) {
         self.refuse_next
             .lock()
             .unwrap()
-            .insert(fiscal_number.to_string(), code);
+            .insert(fiscal_number.to_string(), (code, text.to_string()));
     }
     fn sends(&self) -> usize {
         self.sends.load(Ordering::SeqCst)
@@ -98,11 +101,8 @@ impl DpsChannel for RefusingDps {
 
     async fn send_chk(&self, e: CheckEnvelope) -> Result<CheckAck, DpsError> {
         self.sends.fetch_add(1, Ordering::SeqCst);
-        if let Some(code) = self.refuse_next.lock().unwrap().remove(e.rro_fn.as_str()) {
-            return Err(DpsError::Server {
-                code,
-                message: REFUSAL_TEXT.into(),
-            });
+        if let Some((code, message)) = self.refuse_next.lock().unwrap().remove(e.rro_fn.as_str()) {
+            return Err(DpsError::Server { code, message });
         }
         let n = self.accepted.fetch_add(1, Ordering::SeqCst);
         Ok(CheckAck {
@@ -253,6 +253,8 @@ struct Answer {
     status: u16,
     code: String,
     message: String,
+    /// The error answer's `other_fiscal_number` field.
+    other: Option<String>,
 }
 
 async fn drive(app: &App, wp: &dyn WritePathEntry, command_type: &str, idem: &str) -> Answer {
@@ -275,11 +277,13 @@ async fn drive(app: &App, wp: &dyn WritePathEntry, command_type: &str, idem: &st
             status: resp.http_status,
             code: cr.document_state,
             message: String::new(),
+            other: None,
         },
         IngressBody::Error(er) => Answer {
             status: resp.http_status,
             code: er.error_code,
             message: er.error_message,
+            other: er.other_fiscal_number,
         },
         IngressBody::XReport(_) => unreachable!("no X-report is driven here"),
     };
@@ -442,6 +446,7 @@ async fn refused(history: bool, code: i32) -> Stuck {
         answer.message,
         format!("DPS rejected the receipt (tax service code {code}: {REFUSAL_TEXT})")
     );
+    assert_eq!(answer.other, None);
     // Decision 1: the document rests REJECTED, the seed unmoved (D2), the shift
     // quarantined, the register without an active shift.
     let (node_shift, current, next_lnd, seed) = node(pool).await;
@@ -885,6 +890,7 @@ async fn refused_sell_is_unchanged_and_boot_leaves_the_shift_open() {
         IngressBody::Error(er) => {
             assert_eq!(er.error_code, "FISCAL_REJECTED");
             assert_eq!(er.error_message, "DPS rejected the receipt");
+            assert_eq!(er.other_fiscal_number, None);
         }
         _ => panic!("a refused SELL answers an error"),
     }
@@ -895,4 +901,75 @@ async fn refused_sell_is_unchanged_and_boot_leaves_the_shift_open() {
     assert!(audit(pool, "SHIFT_BOOT_REFUSED_OPEN_RECOVERED")
         .await
         .is_empty());
+}
+
+// ── 5a: the cashier's shift is open on another register (the server's -2) ────
+
+/// Refuse the first SHIFT_OPEN with `-2` and `text`; return the answer and the refusal's
+/// audit row (its severity, its payload).  The shift is quarantined either way (decision 1).
+async fn refuse_open_with(text: &str) -> (Answer, String, String) {
+    let (app, dps, wp) = fresh_harness().await;
+    dps.refuse_next_with(FN, -2, text);
+    let answer = drive(&app, &*wp, "SHIFT_OPEN", "open-1").await;
+    let pool = app.db();
+    assert_eq!(node(pool).await.0, "CLOSED");
+    let (severity, payload): (String, String) = sqlx::query_as(
+        "SELECT severity, event_payload_json FROM audit_log \
+         WHERE event_type = 'INLINE_SHIFT_OPEN_REFUSED_SHIFT_QUARANTINED'",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    let reopened = drive(&app, &*wp, "SHIFT_OPEN", "reopen").await;
+    assert_eq!((reopened.status, reopened.code.as_str()), (200, "ACK"));
+    (answer, severity, payload)
+}
+
+#[tokio::test]
+async fn shift_open_elsewhere_names_the_other_register() {
+    let text = "this key opens a shift on another device fn 4000000099";
+    let (answer, severity, payload) = refuse_open_with(text).await;
+    assert_eq!(
+        (answer.status, answer.code.as_str()),
+        (422, "CASHIER_SHIFT_OPEN_ELSEWHERE")
+    );
+    assert_eq!(answer.other.as_deref(), Some("4000000099"));
+    assert!(answer.message.contains("register 4000000099"));
+    assert!(answer.message.contains(&format!("tax service code -2: {text}")));
+    assert_eq!(severity, "WARNING");
+    assert!(payload.contains("\"other_fiscal_number\":\"4000000099\""));
+    assert!(payload.contains("\"cashier_shift_open_elsewhere\":true"));
+}
+
+#[tokio::test]
+async fn shift_open_elsewhere_without_a_number_keeps_the_code() {
+    let text = "this key opens a shift on another device fn";
+    let (answer, severity, payload) = refuse_open_with(text).await;
+    assert_eq!(
+        (answer.status, answer.code.as_str()),
+        (422, "CASHIER_SHIFT_OPEN_ELSEWHERE")
+    );
+    assert_eq!(answer.other, None);
+    assert!(answer.message.contains("another register"));
+    assert!(answer.message.contains(&format!("tax service code -2: {text}")));
+    assert_eq!(severity, "WARNING");
+    assert!(payload.contains("\"other_fiscal_number\":null"));
+    assert!(payload.contains("\"cashier_shift_open_elsewhere\":true"));
+}
+
+/// Another `-2` text is the generic refusal, not this warning.
+#[tokio::test]
+async fn another_minus_2_refusal_is_not_shift_open_elsewhere() {
+    let text = "there can be only one signatory within a shift";
+    let (answer, _severity, payload) = refuse_open_with(text).await;
+    assert_eq!(
+        (answer.status, answer.code.as_str()),
+        (422, "FISCAL_REJECTED")
+    );
+    assert_eq!(answer.other, None);
+    assert_eq!(
+        answer.message,
+        format!("DPS rejected the receipt (tax service code -2: {text})")
+    );
+    assert!(payload.contains("\"cashier_shift_open_elsewhere\":false"));
 }
