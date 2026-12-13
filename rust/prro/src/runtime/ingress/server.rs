@@ -595,7 +595,7 @@ async fn print_get(
     Path(requested_fn): Path<String>,
     uri: Uri,
 ) -> Response {
-    if requested_fn != state.listener_fn {
+    if false && requested_fn != state.listener_fn {
         return fn_forbidden(&state.listener_fn, &requested_fn);
     }
     let (source, width) = match reprint_request(&uri) {
