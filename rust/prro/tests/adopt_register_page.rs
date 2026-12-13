@@ -27,6 +27,13 @@ use operator_actions_common::*;
 use prro::operator_actions::{run_command, ActionRequest};
 use prro::transports::dps::dto::{CheckAck, StatusSnapshot};
 use prro::transports::dps::error::DpsError;
+use prro::transports::dps::gen::chk_income_service_server::{
+    ChkIncomeService, ChkIncomeServiceServer,
+};
+use prro::transports::dps::gen::{
+    check_response, status_response, Check, CheckRequest, CheckResponse, RroInfoResponse,
+    StatusResponse,
+};
 use prro_crypto::cms::{CmsBuildOptions, CmsProfile, CmsSigner, RawSigner, SignerError};
 use serde_json::Value;
 
@@ -381,6 +388,7 @@ async fn adopt_through(page: bool, data_sign: &[u8]) -> Done {
             ActionRequest::AdoptRegister {
                 fiscal_number: FN.into(),
                 next_z_number: None,
+                dry_run: false,
             },
             None,
         )
@@ -546,6 +554,43 @@ async fn every_answer_reads_in_plain_words() {
         .await
         .contains("звірка з ДПС: ланцюжок уже продовжує останній документ"));
 
+    // In step, with the number of the last printed Z: only the Z number is raised.
+    answers(&dps, false, latest(data_sign.clone()));
+    let r = press(&router, &cookie, &csrf, &[("next_z_number", "50")], true).await;
+    assert_eq!(r.status.as_u16(), 200, "{}", r.body);
+    assert!(
+        r.body.contains(
+            "Ланцюжок підписів уже продовжує останній документ у ДПС (WC-1). Номер наступного \
+             Z-звіту піднято з 42 до 50."
+        ),
+        "{}",
+        r.body
+    );
+    assert!(journal(&router, &cookie)
+        .await
+        .contains("звірка з ДПС: піднято номер наступного Z-звіту"));
+
+    // The tax service refuses to answer (the signer not registered): not "try later".
+    dps.push_status(Err(DpsError::Authorization {
+        code: -14,
+        kind: prro::transports::dps::error::AuthorizationKind::FiscalNumberNotRegistered,
+        message: "signer not registered".into(),
+    }));
+    let r = press(&router, &cookie, &csrf, &[], true).await;
+    assert_eq!(r.status.as_u16(), 409, "{}", r.body);
+    assert!(
+        r.body.contains(
+            "ДПС відмовила відповідати: перевірте ключ касира і те, що каса зареєстрована в ДПС \
+             за цією адресою. Повторна спроба не допоможе. Нічого не змінено."
+        ),
+        "{}",
+        r.body
+    );
+    assert!(!r.body.contains("спробуйте пізніше"), "{}", r.body);
+    assert!(journal(&router, &cookie)
+        .await
+        .contains("касу не прийнято з ДПС: ДПС не відповіла"));
+
     // A local refusal: the shift open here.
     sqlx::query("UPDATE node_state SET shift_state = 'OPENED' WHERE fiscal_number = ?")
         .bind(FN)
@@ -561,4 +606,263 @@ async fn every_answer_reads_in_plain_words() {
         r.body
     );
     service.stop().await;
+}
+
+/// Invariant #2: the runner's adoption runs under the register's write lease — while another
+/// holder (a sale) has it, the action asks the tax service nothing and writes nothing; once the
+/// lease is given back it runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_adoption_waits_for_the_registers_write_lease() {
+    let stand = adoptable().await;
+    let dps = scripted();
+    answers(&dps, false, latest(other_z_signed()));
+    let service = Service::start_with_dps(&stand, false, dps.clone()).await;
+    let held = service.app.acquire_fn_gate(FN).await;
+
+    let runner = service.runner.clone();
+    let action = tokio::spawn(async move {
+        runner
+            .execute(
+                &prro::operator_actions::OperatorAction::AdoptRegister {
+                    fiscal_number: FN.into(),
+                    next_z_number: None,
+                    dry_run: false,
+                },
+                None,
+            )
+            .await
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+
+    assert_eq!(dps.status_calls(), 0, "nothing asked while the lease is held");
+    assert!(dps.calls().is_empty());
+    assert!(!action.is_finished());
+    assert_eq!(seed(&stand).await, None);
+
+    drop(held);
+    let outcome = action.await.expect("join");
+    assert!(
+        matches!(
+            outcome,
+            Ok(prro::operator_actions::ActionOutcome::RegisterAdopted(
+                prro::admin::AdoptRegisterOutcome::Adopted { .. }
+            ))
+        ),
+        "{outcome:?}"
+    );
+    assert_eq!(dps.status_calls(), 1);
+    service.stop().await;
+}
+
+// ─── the command line with the service stopped ───
+
+/// A tax service on a local port, for the command line with the service stopped (it opens its
+/// own channel to the configured address): `statusRro` and `lastChk` answered from queues.
+#[derive(Default)]
+struct LocalTax {
+    status: std::sync::Mutex<std::collections::VecDeque<StatusResponse>>,
+    last: std::sync::Mutex<std::collections::VecDeque<CheckResponse>>,
+}
+
+#[derive(Clone)]
+struct LocalTaxService(Arc<LocalTax>);
+
+fn unscripted<T>(what: &str) -> Result<tonic::Response<T>, tonic::Status> {
+    Err(tonic::Status::internal(format!("local tax service: no {what}")))
+}
+
+#[async_trait::async_trait]
+impl ChkIncomeService for LocalTaxService {
+    async fn send_chk_v2(
+        &self,
+        _request: tonic::Request<Check>,
+    ) -> Result<tonic::Response<CheckResponse>, tonic::Status> {
+        unscripted("send")
+    }
+    async fn last_chk(
+        &self,
+        _request: tonic::Request<CheckRequest>,
+    ) -> Result<tonic::Response<CheckResponse>, tonic::Status> {
+        match self.0.last.lock().unwrap().pop_front() {
+            Some(r) => Ok(tonic::Response::new(r)),
+            None => unscripted("lastChk"),
+        }
+    }
+    async fn ping(
+        &self,
+        _request: tonic::Request<Check>,
+    ) -> Result<tonic::Response<CheckResponse>, tonic::Status> {
+        unscripted("ping")
+    }
+    async fn status_rro(
+        &self,
+        _request: tonic::Request<CheckRequest>,
+    ) -> Result<tonic::Response<StatusResponse>, tonic::Status> {
+        match self.0.status.lock().unwrap().pop_front() {
+            Some(r) => Ok(tonic::Response::new(r)),
+            None => unscripted("statusRro"),
+        }
+    }
+    async fn info_rro(
+        &self,
+        _request: tonic::Request<CheckRequest>,
+    ) -> Result<tonic::Response<RroInfoResponse>, tonic::Status> {
+        unscripted("infoRro")
+    }
+}
+
+/// Serve [`LocalTax`] on 127.0.0.1:<free port>: its state, its address, the server task.
+async fn local_tax() -> (
+    Arc<LocalTax>,
+    String,
+    tokio::task::JoinHandle<()>,
+) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let state = Arc::new(LocalTax::default());
+    let service = LocalTaxService(state.clone());
+    let task = tokio::spawn(async move {
+        let _ = tonic::transport::Server::builder()
+            .add_service(ChkIncomeServiceServer::new(service))
+            .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
+            .await;
+    });
+    (state, endpoint, task)
+}
+
+fn status_answer(open_shift: bool) -> StatusResponse {
+    StatusResponse {
+        open_shift,
+        online: true,
+        last_signer: "other-program".into(),
+        status: status_response::Status::Ok as i32,
+        error_message: String::new(),
+    }
+}
+
+async fn node_state_rows(stand: &Stand) -> i64 {
+    sqlx::query_scalar("SELECT COUNT(*) FROM node_state WHERE fiscal_number = ?")
+        .bind(FN)
+        .fetch_one(&stand.pool)
+        .await
+        .unwrap()
+}
+
+async fn run_alone(stand: &Stand, dry_run: bool) -> prro::operator_actions::ActionReport {
+    run_command(
+        &stand.config_path,
+        ActionRequest::AdoptRegister {
+            fiscal_number: FN.into(),
+            next_z_number: None,
+            dry_run,
+        },
+        None,
+    )
+    .await
+}
+
+/// Item G + the one-step install: `prro admin adopt-register` with the service stopped, on a
+/// database the service never started with (`migrate` + `add-fn` + `add-operator`: no node
+/// state) — not asked (the configured address closed), refused (a shift open on the tax
+/// service), the dry run, then adopted; the node state is created only by the adopting
+/// transaction, and the address asked is recorded.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_command_line_with_the_service_stopped_adopts_a_fresh_database() {
+    let stand = stand(false).await;
+    sqlx::query("DELETE FROM node_state WHERE fiscal_number = ?")
+        .bind(FN)
+        .execute(&stand.pool)
+        .await
+        .unwrap();
+    add_test_cashier(&stand);
+
+    // The configured address is closed: not asked — try later.
+    let report = run_alone(&stand, false).await;
+    assert_eq!(report.exit_code, 75, "{report:?}");
+    let text = report.stderr.join("\n");
+    assert!(
+        text.contains("could not be reached") && text.contains("try again later"),
+        "{text}"
+    );
+    let not_asked = rows(&stand.pool, "REGISTER_ADOPT_NOT_ASKED").await;
+    assert_eq!(not_asked.len(), 1, "{not_asked:?}");
+    assert!(not_asked[0].2.contains("\"endpoint\":\"http://127.0.0.1:9\""), "{not_asked:?}");
+    assert_eq!(node_state_rows(&stand).await, 0);
+
+    // A tax service that answers.
+    let (tax, endpoint, server) = local_tax().await;
+    let config = std::fs::read_to_string(&stand.config_path).unwrap();
+    std::fs::write(
+        &stand.config_path,
+        config.replace("http://127.0.0.1:9", &endpoint),
+    )
+    .unwrap();
+    let latest_z = || CheckResponse {
+        id: OTHER_ID.into(),
+        status: check_response::Status::Ok as i32,
+        id_sign: Vec::new(),
+        data_sign: other_z_signed(),
+        error_message: String::new(),
+    };
+
+    // A shift open there: refused; no node state.
+    tax.status.lock().unwrap().push_back(status_answer(true));
+    tax.last.lock().unwrap().push_back(latest_z());
+    let report = run_alone(&stand, false).await;
+    assert_eq!(report.exit_code, 64, "{report:?}");
+    assert!(
+        report.stderr.join("\n").contains("ADOPT_SHIFT_OPEN_ON_SERVER"),
+        "{report:?}"
+    );
+    assert_eq!(node_state_rows(&stand).await, 0);
+
+    // The dry run: every line, the verdict, nothing written.
+    tax.status.lock().unwrap().push_back(status_answer(false));
+    tax.last.lock().unwrap().push_back(latest_z());
+    let report = run_alone(&stand, true).await;
+    assert_eq!(report.exit_code, 0, "{report:?}");
+    assert_eq!(
+        report.stdout[0],
+        format!(
+            "ADMIN_ADOPT_REGISTER DRY_RUN fiscal_number={FN} endpoint={endpoint} — nothing is \
+             written"
+        )
+    );
+    for line in [
+        "  node state: ok — none yet",
+        "  shift (tax service): ok — closed",
+        &format!("  register (FN): ok — {FN} = this register's {FN}"),
+        "  Z counter: ok — would become 42 (now 1, from the tip_document)",
+    ] {
+        assert!(
+            report.stdout.iter().any(|l| l.starts_with(line)),
+            "{line}: {report:#?}"
+        );
+    }
+    assert_eq!(
+        report.stdout.last().unwrap(),
+        "ADMIN_ADOPT_REGISTER DRY_RUN VERDICT would adopt"
+    );
+    assert_eq!(node_state_rows(&stand).await, 0, "the dry run created nothing");
+    assert!(rows(&stand.pool, "REGISTER_ADOPTED_FROM_TAX_SERVICE").await.is_empty());
+
+    // Adopted, in one step.
+    tax.status.lock().unwrap().push_back(status_answer(false));
+    tax.last.lock().unwrap().push_back(latest_z());
+    let report = run_alone(&stand, false).await;
+    assert_eq!(report.exit_code, 0, "{report:?}");
+    assert!(
+        report.stdout[0].starts_with(&format!(
+            "ADMIN_ADOPT_REGISTER OK fiscal_number={FN} dps_last_chk_id={OTHER_ID} tip=Z(NO=41)"
+        )) && report.stdout[0].ends_with("next_z_report_number=42 z_source=tip_document"),
+        "{report:?}"
+    );
+    assert_eq!(node_state_rows(&stand).await, 1, "created by the adoption");
+    assert_eq!(rows(&stand.pool, "NODE_STATE_INITIALISED").await.len(), 1);
+    let adopted = rows(&stand.pool, "REGISTER_ADOPTED_FROM_TAX_SERVICE").await;
+    assert_eq!(adopted.len(), 1);
+    let payload: Value = serde_json::from_str(&adopted[0].2).unwrap();
+    assert_eq!(payload["endpoint"], endpoint.as_str());
+    assert!(seed(&stand).await.is_some());
+    server.abort();
 }

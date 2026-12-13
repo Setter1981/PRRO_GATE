@@ -2098,6 +2098,39 @@ pub(crate) async fn reconstruct_lost_node_state(
     Ok(true)
 }
 
+/// The initial `node_state` of a fresh register (empty ledger): `ONLINE`, shift `CLOSED`,
+/// `next_lnd = 1`, no seed — and its INFO `NODE_STATE_INITIALISED` row (branch "a"), in the
+/// caller's write transaction. THE initialiser: boot branch (a) and `adopt-register` on a
+/// database the service has not started with yet (`super::adopt`) both call it.
+pub(crate) async fn initialise_fresh_node_state_tx(
+    tx: &mut crate::db::tx::WriteTxConn<'_>,
+    fiscal_number: &str,
+) -> anyhow::Result<()> {
+    crate::db::repositories::node_state::upsert_initial_tx(
+        tx,
+        fiscal_number,
+        NodeMode::Online,
+        ShiftState::Closed,
+        1,
+    )
+    .await?;
+    let payload = serde_json::json!({
+        "fiscal_number": fiscal_number,
+        "branch": "a",
+    });
+    audit_log::append_tx(
+        tx,
+        "node_state",
+        fiscal_number,
+        "NODE_STATE_INITIALISED",
+        crate::db::models::enums::Severity::Info,
+        None,
+        Some(&payload.to_string()),
+    )
+    .await?;
+    Ok(())
+}
+
 pub async fn run_boot_reconciliation(
     _guard: &super::ReconcileGuard<'_>,
     pool: &SqlitePool,
@@ -2120,22 +2153,13 @@ pub async fn run_boot_reconciliation(
             return Ok(BranchOutcome::BlockedLedgerWithoutNodeState);
         }
 
-        // Empty ledger → genuinely fresh FN → original bootstrap (UNCHANGED).
-        node_state::upsert_initial(pool, fiscal_number, NodeMode::Online, ShiftState::Closed, 1)
-            .await?;
-        let payload = serde_json::json!({
-            "fiscal_number": fiscal_number,
-            "branch": "a",
-        });
-        audit_log::append(
-            pool,
-            "node_state",
-            fiscal_number,
-            "NODE_STATE_INITIALISED",
-            crate::db::models::enums::Severity::Info,
-            None,
-            Some(&payload.to_string()),
-        )
+        // Empty ledger → genuinely fresh FN → original bootstrap (the same row and audit; one
+        // transaction, shared with `adopt-register` on a database the service has not started
+        // with yet).
+        let fn_owned = fiscal_number.to_string();
+        with_immediate(pool, move |tx| {
+            Box::pin(async move { initialise_fresh_node_state_tx(tx, &fn_owned).await })
+        })
         .await?;
         return Ok(BranchOutcome::Bootstrapped);
     };

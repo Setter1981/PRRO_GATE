@@ -486,6 +486,7 @@ fn request_from_form(
         "adopt-register" => ActionRequest::AdoptRegister {
             fiscal_number,
             next_z_number: opt("next_z_number"),
+            dry_run: false,
         },
         _ => return None,
     })
@@ -854,6 +855,7 @@ fn outcome_text(outcome: &ActionOutcome) -> (Tone, String) {
         ),
         ActionOutcome::RegisterAdopted(AdoptRegisterOutcome::AlreadyInStep {
             dps_last_chk_id,
+            z_raised: None,
             ..
         }) => (
             Tone::Info,
@@ -862,11 +864,35 @@ fn outcome_text(outcome: &ActionOutcome) -> (Tone, String) {
                  нічого не змінено."
             ),
         ),
-        ActionOutcome::RegisterAdopted(AdoptRegisterOutcome::Genesis { .. }) => (
+        ActionOutcome::RegisterAdopted(AdoptRegisterOutcome::AlreadyInStep {
+            dps_last_chk_id,
+            z_raised: Some(z),
+            ..
+        }) => (
+            Tone::Ok,
+            format!(
+                "Ланцюжок підписів уже продовжує останній документ у ДПС ({dps_last_chk_id}). \
+                 Номер наступного Z-звіту піднято з {} до {}.",
+                z.before, z.after
+            ),
+        ),
+        ActionOutcome::RegisterAdopted(AdoptRegisterOutcome::Genesis { z_raised, .. }) => (
             Tone::Info,
-            "У ДПС ще немає жодного документа цієї каси — приймати нічого, каса почне ланцюжок \
-             з початку."
-                .to_string(),
+            match z_raised {
+                None => "У ДПС ще немає жодного документа цієї каси — приймати нічого, каса \
+                         почне ланцюжок з початку."
+                    .to_string(),
+                Some(z) => format!(
+                    "У ДПС ще немає жодного документа цієї каси — приймати нічого, каса почне \
+                     ланцюжок з початку. Номер наступного Z-звіту піднято з {} до {}.",
+                    z.before, z.after
+                ),
+            },
+        ),
+        // The page has no dry run; the command line's printout is shown under the text.
+        ActionOutcome::RegisterAdopted(AdoptRegisterOutcome::DryRun { .. }) => (
+            Tone::Info,
+            "Перевірку виконано без запису.".to_string(),
         ),
     }
 }
@@ -918,9 +944,14 @@ fn refusal_text(e: &AdminError) -> String {
             "Отримати коди не вдалося — спробуйте пізніше.".to_string()
         }
         AdminError::AdoptRefused { refusal, .. } => adopt_refusal_text(refusal),
-        AdminError::AdoptUnavailable { .. } => {
-            "ДПС зараз недоступна. Нічого не змінено — спробуйте пізніше.".to_string()
-        }
+        AdminError::AdoptNotAsked { not_asked, .. } => match not_asked.class {
+            crate::services::reconciliation::adopt::NotAskedClass::RefusedByServer => {
+                "ДПС відмовила відповідати: перевірте ключ касира і те, що каса зареєстрована в \
+                 ДПС за цією адресою. Повторна спроба не допоможе. Нічого не змінено."
+                    .to_string()
+            }
+            _ => "ДПС зараз недоступна. Нічого не змінено — спробуйте пізніше.".to_string(),
+        },
         other => format!("Не виконано: {other}"),
     }
 }
@@ -959,9 +990,9 @@ fn adopt_refusal_text(refusal: &crate::services::reconciliation::adopt::Refused)
         R::NextZNumberTooLow { current, .. } => {
             format!("Номер Z-звіту не може бути меншим за поточний ({current}).")
         }
-        R::NoNodeState => {
-            "Каса ще не працювала в шлюзі — спершу запустіть службу з нею.".to_string()
-        }
+        R::NoNodeState => "Стан каси в шлюзі втрачено, а документи в ньому є — запустіть \
+             службу: вона відновить стан із документів."
+            .to_string(),
     }
 }
 

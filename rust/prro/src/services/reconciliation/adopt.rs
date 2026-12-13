@@ -12,19 +12,37 @@
 //! 1. the local preconditions L0–L5 ([`Refused`]), read-only; a refusal asks the tax service
 //!    nothing and writes one WARNING `REGISTER_ADOPT_REFUSED` row;
 //! 2. ONE `statusRro` and ONE `lastChk`, outside every transaction (invariant #1), under the
-//!    caller's write lease (invariant #2); an unanswered call → [`Adoption::Unavailable`],
-//!    nothing written;
-//! 3. the checks on the tax service's answers (S2–S7);
+//!    caller's write lease (invariant #2); a question not answered → [`Adoption::NotAsked`] and
+//!    one WARNING `REGISTER_ADOPT_NOT_ASKED` row, nothing else;
+//! 3. the checks on the tax service's answers (S2–S7), a pure decision ([`plan`]);
 //! 4. ONE `with_immediate`: L0–L5 again on the transaction's connection, then the chain seed,
 //!    its `chain_seed_transitions` witness (`ADOPTED`, only when the chain tip moves), the Z
-//!    counter (only ever raised) and the CRITICAL `REGISTER_ADOPTED_FROM_TAX_SERVICE` row.
+//!    counter (only ever raised) and the CRITICAL `REGISTER_ADOPTED_FROM_TAX_SERVICE` row. When
+//!    the chain is already in step, or the tax service holds no document, the Z counter is still
+//!    raised by the same rule in its own write transaction (after the same re-check), with a
+//!    CRITICAL `REGISTER_ADOPT_Z_COUNTER_RAISED` row — and nothing at all when it does not move.
+//!
+//! On a database the service has not started with yet (no `node_state` row and an empty ledger
+//! — what boot branch (a) calls a fresh register) the register is taken in its initial state,
+//! and the write transaction that adopts creates that row first, with the boot's own
+//! initialiser (`boot_phase::initialise_fresh_node_state_tx`, its `NODE_STATE_INITIALISED`
+//! row). A run that writes nothing else (a refusal, a question not answered, genesis without a
+//! Z number) does not create it. A missing `node_state` with documents in the ledger is boot's
+//! NC-03 rebuild, not this: refused (`ADOPT_NO_NODE_STATE`).
+//!
+//! [`dry_run`] (`--dry-run`) evaluates EVERY check — the local ones, the server's status, each
+//! step of reading the latest document, the seed and the Z counter — and reports each, with the
+//! verdict; it writes nothing and opens no write transaction. It prints no document content:
+//! lengths, hashes, the parsed kind and numbers, the two register / taxpayer pairs.
 //!
 //! The seed is `sha256(eContent(lastChk.data_sign))` — the recipe the boot tip guard trusts
 //! (`boot_phase::tip_consistency`) — and nothing else: the document's parsed fields
 //! (`transports::dps::doc_summary`) only decide whose document it is, what kind, and its Z
-//! number. `next_lnd` is not touched (operator decision D1). No document, shift, offline-session
-//! or node-mode transition happens here.
+//! number. Whatever is echoed from that document (the register and taxpayer numbers, the kind,
+//! the time) is bounded first ([`bounded_number`]). `next_lnd` is not touched (operator decision
+//! D1). No document, shift, offline-session or node-mode transition happens here.
 
+use futures::TryStreamExt;
 use sha2::{Digest, Sha256};
 use sqlx::{SqliteConnection, SqlitePool};
 
@@ -35,14 +53,22 @@ use crate::db::tx::with_immediate;
 use crate::services::write_path::types::hex_encode_lower as hex_lower;
 use crate::transports::dps::channel::DpsChannel;
 use crate::transports::dps::doc_summary::{parse_doc_summary, DocSummary};
-use crate::transports::dps::dto::{CheckSignBlob, StatusSnapshot};
+use crate::transports::dps::dto::{CheckAck, CheckSignBlob, StatusSnapshot};
 use crate::transports::dps::error::DpsError;
 
 /// CRITICAL, in the write transaction: the chain now continues from the tax service's latest
 /// document.
 pub const ADOPTED_EVENT: &str = "REGISTER_ADOPTED_FROM_TAX_SERVICE";
+/// CRITICAL, in the write transaction: the chain was already in step (or the tax service holds
+/// no document) and only the Z counter was raised.
+pub const Z_COUNTER_RAISED_EVENT: &str = "REGISTER_ADOPT_Z_COUNTER_RAISED";
 /// WARNING: a precondition failed; nothing else was written.
 pub const REFUSED_EVENT: &str = "REGISTER_ADOPT_REFUSED";
+/// WARNING: the tax service could not be asked, or refused to answer; nothing else was written.
+pub const NOT_ASKED_EVENT: &str = "REGISTER_ADOPT_NOT_ASKED";
+/// CRITICAL, after a rolled-back write transaction (a breach of the register's write lease or
+/// a database failure): nothing of the adoption was written.
+pub const ABORTED_EVENT: &str = "REGISTER_ADOPT_ABORTED";
 /// INFO: the tax service's latest document already is our chain seed; nothing was written.
 pub const NOTHING_TO_DO_EVENT: &str = "REGISTER_ADOPT_NOTHING_TO_DO";
 /// INFO, once per register: the tax service holds no document of the register.
@@ -60,6 +86,34 @@ const RESTING_NON_ISSUED_STATES: [&str; 4] = [
     "REQUIRES_MANUAL_RECONCILIATION",
 ];
 
+/// The longest number echoed from another program's document.
+const ECHO_MAX: usize = 20;
+
+/// A number taken from another program's document, as it may be echoed (audit rows, the
+/// command line, the page): its ASCII digits only, at most [`ECHO_MAX`] of them.
+pub fn bounded_number(raw: &str) -> String {
+    raw.chars()
+        .filter(char::is_ascii_digit)
+        .take(ECHO_MAX)
+        .collect()
+}
+
+/// A word taken from another program's document (its kind): printable ASCII only, at most 32
+/// characters.
+fn bounded_word(raw: &str) -> String {
+    raw.chars().filter(char::is_ascii_graphic).take(32).collect()
+}
+
+/// The tax service the adoption asks: its channel, the register's signed query blob, and the
+/// address the channel talks to (recorded, so a wrong address — the same register exists on
+/// the test and the production server — is visible).
+#[derive(Clone, Copy)]
+pub struct TaxService<'a> {
+    pub dps: &'a dyn DpsChannel,
+    pub fn_sign: &'a CheckSignBlob,
+    pub endpoint: Option<&'a str>,
+}
+
 /// The operator's input.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct AdoptOptions {
@@ -72,7 +126,9 @@ pub struct AdoptOptions {
 /// (the `REGISTER_ADOPT_REFUSED` row's `code`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Refused {
-    /// L0 — no `node_state` row (the service has not started with the register yet).
+    /// L0 — no `node_state` row while the ledger has documents: the node state was lost, and
+    /// the service's start rebuilds it from the ledger (NC-03). (A fresh register — no row, no
+    /// document — is adopted from its initial state.)
     NoNodeState,
     /// L1 — a delivery reservation is in flight or awaits the operator's ruling.
     DeliveryPending,
@@ -102,16 +158,22 @@ pub enum Refused {
     /// S6 — the tax service reports the register offline, or its latest document is an offline
     /// session's BEGIN: another program's offline session is unfinished.
     OfflineSessionOnServer,
-    /// S3 — the latest document's signed content cannot be read.
+    /// S3 — the latest document cannot be read, at `stage`: `envelope` (the signed envelope
+    /// itself) or `content` (the signed content is empty, or is not a fiscal document).
     TipUnreadable {
         dps_last_chk_id: String,
+        stage: &'static str,
         reason: String,
     },
-    /// S4 — the latest document is not of this register and taxpayer.
+    /// S4 — the latest document is not of this register and taxpayer. `found_*` — what the
+    /// document names (bounded, `None` when the field is missing); `expected_*` — this
+    /// register's configuration.
     TipForeignRegister {
         dps_last_chk_id: String,
-        fiscal_number: Option<String>,
-        tn_digits: Option<String>,
+        found_fiscal_number: Option<String>,
+        found_tn_digits: Option<String>,
+        expected_fiscal_number: String,
+        expected_tn_digits: String,
     },
 }
 
@@ -136,9 +198,12 @@ impl Refused {
 
     /// What the operator reads (the command line's sentence).
     pub fn message(&self) -> String {
+        let shown = |v: &Option<String>| v.clone().unwrap_or_else(|| "<missing>".to_string());
         match self {
-            Self::NoNodeState => "the register has no node state yet — start the service once \
-                 with the register, then run adopt-register"
+            Self::NoNodeState => "the register's node state is missing while its ledger has \
+                 documents — start the service: it rebuilds the node state from the ledger and \
+                 blocks the register for the operator (the lost-node-state recovery); \
+                 adopt-register does not rebuild it"
                 .to_string(),
             Self::DeliveryPending => "a document of the register is on its way to the tax \
                  service or awaits the operator's ruling — resolve it first (check-held / \
@@ -185,23 +250,117 @@ impl Refused {
                 .to_string(),
             Self::TipUnreadable {
                 dps_last_chk_id,
+                stage,
                 reason,
             } => format!(
-                "the tax service's latest document ({dps_last_chk_id}) could not be read \
-                 ({reason})"
+                "the tax service's latest document ({dps_last_chk_id}) could not be read at the \
+                 {stage} step ({reason})"
             ),
             Self::TipForeignRegister {
                 dps_last_chk_id,
-                fiscal_number,
-                tn_digits,
+                found_fiscal_number,
+                found_tn_digits,
+                expected_fiscal_number,
+                expected_tn_digits,
             } => format!(
-                "the tax service's latest document ({dps_last_chk_id}) is of register \
-                 {fiscal_number:?} and taxpayer {tn_digits:?}, not of this register and \
-                 taxpayer — check the register's key, the tax-service address and the register \
-                 number"
+                "the tax service's latest document ({dps_last_chk_id}) names register {} and \
+                 taxpayer {}; this register is {expected_fiscal_number}, taxpayer \
+                 {expected_tn_digits} — check the register's key, the tax-service address and \
+                 the register number",
+                shown(found_fiscal_number),
+                shown(found_tn_digits),
             ),
         }
     }
+}
+
+/// Why a question to the tax service got no usable answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotAskedClass {
+    /// The tax service could not be reached (or the answer was lost): try again later.
+    Transport,
+    /// The tax service answered, refusing (the key, the register's registration): trying
+    /// again does not help.
+    RefusedByServer,
+    /// The answer could not be used (not decodable, an unexpected shape).
+    UnusableAnswer,
+}
+
+impl NotAskedClass {
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Transport => "TRANSPORT",
+            Self::RefusedByServer => "REFUSED_BY_SERVER",
+            Self::UnusableAnswer => "UNUSABLE_ANSWER",
+        }
+    }
+
+    fn of(e: &DpsError) -> Self {
+        match e {
+            DpsError::Transport(_) | DpsError::Indeterminate { .. } => Self::Transport,
+            DpsError::RemoteStatus { .. }
+            | DpsError::Authorization { .. }
+            | DpsError::Server { .. } => Self::RefusedByServer,
+            _ => Self::UnusableAnswer,
+        }
+    }
+}
+
+/// A question the tax service did not answer usably.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotAsked {
+    /// `statusRro` or `lastChk`.
+    pub question: &'static str,
+    pub class: NotAskedClass,
+    /// The error, cut at 300 characters.
+    pub error: String,
+}
+
+impl NotAsked {
+    fn new(question: &'static str, e: &DpsError) -> Self {
+        Self {
+            question,
+            class: NotAskedClass::of(e),
+            error: e.to_string().chars().take(300).collect(),
+        }
+    }
+
+    /// What the operator reads.
+    pub fn message(&self) -> String {
+        let (question, error) = (self.question, &self.error);
+        match self.class {
+            NotAskedClass::Transport => format!(
+                "the tax service could not be reached ({question}: {error}) — try again later"
+            ),
+            NotAskedClass::RefusedByServer => format!(
+                "the tax service refused to answer ({question}: {error}) — check the register's \
+                 key and that the register is registered with the tax service at this address; \
+                 trying again will not help"
+            ),
+            NotAskedClass::UnusableAnswer => format!(
+                "the tax service's answer could not be used ({question}: {error}) — try again \
+                 later; if it repeats, report it"
+            ),
+        }
+    }
+
+    /// The command line's exit code: 77 (EX_NOPERM) for a refusal by the server, 75
+    /// (EX_TEMPFAIL) otherwise.
+    pub fn exit_code(&self) -> i32 {
+        match self.class {
+            NotAskedClass::RefusedByServer => 77,
+            NotAskedClass::Transport | NotAskedClass::UnusableAnswer => 75,
+        }
+    }
+}
+
+/// A move of the Z counter: before, after, and why (`tip_document` / `operator` /
+/// `unchanged`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ZMove {
+    pub before: i64,
+    pub after: i64,
+    pub source: &'static str,
 }
 
 /// The adoption that wrote something.
@@ -213,7 +372,7 @@ pub struct Adopted {
     pub adopted_seed: [u8; 32],
     /// The seed before (`None` — genesis).
     pub previous_seed: Option<[u8; 32]>,
-    /// The latest document's kind in words (`DocSummary::kind`).
+    /// The latest document's kind in words (`DocSummary::kind`, bounded).
     pub tip_kind: String,
     /// Whether a `chain_seed_transitions` row was written (the chain tip moved).
     pub witness_written: bool,
@@ -229,15 +388,83 @@ pub struct Adopted {
 pub enum Adoption {
     /// The chain now continues from the tax service's latest document.
     Adopted(Adopted),
-    /// The tax service's latest document already is our chain seed — nothing written but an
-    /// INFO row.
-    AlreadyInStep { dps_last_chk_id: String },
-    /// The tax service holds no document of the register — nothing to adopt.
-    Genesis,
+    /// The tax service's latest document already is our chain seed. `z_raised` — the Z counter
+    /// raised by the operator's number or the tax service's last Z (CRITICAL row); `None` —
+    /// nothing written but an INFO row.
+    AlreadyInStep {
+        dps_last_chk_id: String,
+        z_raised: Option<ZMove>,
+    },
+    /// The tax service holds no document of the register — nothing to adopt; `z_raised` as for
+    /// [`Adoption::AlreadyInStep`] (only the operator's number can raise it here).
+    Genesis { z_raised: Option<ZMove> },
     /// A precondition failed; a WARNING row is the only write.
     Refused(Refused),
-    /// The tax service could not be asked or answered with an error; nothing written.
-    Unavailable { reason: String },
+    /// A question got no usable answer; a WARNING row is the only write.
+    NotAsked(NotAsked),
+}
+
+/// The latest document as far as it was read, bounded for echoing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TipView {
+    pub dps_last_chk_id: String,
+    pub kind: String,
+    pub fiscal_number: Option<String>,
+    pub tn_digits: Option<String>,
+    pub di: Option<u32>,
+}
+
+/// How one check of the dry run came out.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CheckOutcome {
+    /// Passed; what was found.
+    Ok(String),
+    /// The adoption would be refused for this.
+    WouldRefuse(Refused),
+    /// The question got no usable answer.
+    NotAnswered(NotAsked),
+    /// Could not be evaluated because an earlier step failed; why.
+    NotEvaluated(String),
+}
+
+/// One line of the dry run: the check's name and how it came out.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DryRunCheck {
+    pub check: &'static str,
+    pub outcome: CheckOutcome,
+}
+
+/// The dry run's final verdict.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DryRunVerdict {
+    WouldAdopt,
+    AlreadyInStep,
+    Genesis,
+    /// The codes of every refusing check, in order, each once.
+    WouldRefuse(Vec<&'static str>),
+    /// Nothing refused, but a question got no usable answer.
+    NotAnswered(NotAsked),
+}
+
+/// What [`dry_run`] found — every check and the verdict. Nothing was written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DryRun {
+    pub checks: Vec<DryRunCheck>,
+    pub verdict: DryRunVerdict,
+}
+
+impl DryRun {
+    /// The exit code of the real run with this verdict: 0, 64 for a refusal, 75 / 77 for a
+    /// question not answered.
+    pub fn exit_code(&self) -> i32 {
+        match &self.verdict {
+            DryRunVerdict::WouldAdopt | DryRunVerdict::AlreadyInStep | DryRunVerdict::Genesis => {
+                0
+            }
+            DryRunVerdict::WouldRefuse(_) => 64,
+            DryRunVerdict::NotAnswered(not_asked) => not_asked.exit_code(),
+        }
+    }
 }
 
 /// The Z counter after adoption — only ever raised: to the tax service's last Z number + 1
@@ -268,25 +495,67 @@ pub fn z_counter_after(
     (after, source)
 }
 
-/// What the preconditions read.
+fn z_move(current: i64, tip_z_no: Option<u32>, operator: Option<u32>) -> ZMove {
+    let (after, source) = z_counter_after(current, tip_z_no, operator);
+    ZMove {
+        before: current,
+        after,
+        source,
+    }
+}
+
+/// What the preconditions read — the register's state, or its initial state when it is fresh.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Facts {
     seed: Option<[u8; 32]>,
     next_lnd: i64,
     next_z: i64,
-    documents: usize,
+    documents: i64,
+    max_lnd: Option<i64>,
+    /// No `node_state` row yet (a fresh register): the write transaction creates it first.
+    fresh: bool,
+}
+
+/// The register's `node_state`, as found.
+enum NodeObs {
+    Present {
+        mode: String,
+        shift_state: String,
+        next_lnd: i64,
+        seed: Option<[u8; 32]>,
+        next_z: i64,
+        pointer: bool,
+    },
+    /// No row and an empty ledger: the fresh register boot branch (a) initialises.
+    Fresh,
+    /// No row while the ledger has documents: boot's NC-03 rebuild.
+    MissingWithLedger,
+}
+
+/// Everything L0–L5 look at, read on one connection.
+struct Local {
+    node: NodeObs,
+    fenced: bool,
+    offending_document: Option<Refused>,
+    session: Option<String>,
+    unclosed_shift: Option<String>,
+    documents: i64,
     max_lnd: Option<i64>,
 }
 
 type NodeRow = (String, String, i64, Option<Vec<u8>>, i64, Option<Vec<u8>>);
 type DocRow = (i64, String, String, Option<i64>, Option<String>);
 
-/// L0–L5 on `conn` (a pool connection before the wire, the write transaction's after it).
-async fn check(
-    conn: &mut SqliteConnection,
-    fiscal_number: &str,
-) -> sqlx::Result<Result<Facts, Refused>> {
-    // L0 — the node state.
+/// Read what L0–L5 look at, on `conn` (a pool connection before the wire, the write
+/// transaction's after it). Read-only.
+async fn observe(conn: &mut SqliteConnection, fiscal_number: &str) -> sqlx::Result<Local> {
+    // The ledger's size; `MAX(lnd)` over every state is boot's "fresh register" test
+    // (`fiscal_documents::max_lnd_any_state`).
+    let (documents, max_lnd): (i64, Option<i64>) =
+        sqlx::query_as("SELECT COUNT(*), MAX(lnd) FROM fiscal_documents WHERE fiscal_number = ?")
+            .bind(fiscal_number)
+            .fetch_one(&mut *conn)
+            .await?;
     let node: Option<NodeRow> = sqlx::query_as(
         "SELECT mode, shift_state, next_lnd, last_known_unsigned_xml_sha256, \
                 next_z_report_number, active_delivery_reservation_id \
@@ -295,14 +564,32 @@ async fn check(
     .bind(fiscal_number)
     .fetch_optional(&mut *conn)
     .await?;
-    let Some((mode, shift_state, next_lnd, seed_raw, next_z, active_pointer)) = node else {
-        return Ok(Err(Refused::NoNodeState));
+    let node = match node {
+        Some((mode, shift_state, next_lnd, seed_raw, next_z, pointer)) => {
+            let seed = match seed_raw {
+                None => None,
+                Some(raw) => Some(<[u8; 32]>::try_from(raw.as_slice()).map_err(|_| {
+                    sqlx::Error::Decode(
+                        format!(
+                            "node_state.last_known_unsigned_xml_sha256: expected 32 bytes, got {}",
+                            raw.len()
+                        )
+                        .into(),
+                    )
+                })?),
+            };
+            NodeObs::Present {
+                mode,
+                shift_state,
+                next_lnd,
+                seed,
+                next_z,
+                pointer: pointer.is_some(),
+            }
+        }
+        None if max_lnd.is_none() => NodeObs::Fresh,
+        None => NodeObs::MissingWithLedger,
     };
-    // L5 — ONLINE only.
-    if mode != "ONLINE" {
-        return Ok(Err(Refused::NodeMode { mode }));
-    }
-    // L1 — no delivery in flight or awaiting the operator (the shared fence predicate).
     let fenced: i64 = sqlx::query_scalar(&format!(
         "SELECT EXISTS(SELECT 1 FROM delivery_reservation \
          WHERE fiscal_number = ? AND ({ACTIVE_FENCE_STATE_PREDICATE}))"
@@ -310,36 +597,41 @@ async fn check(
     .bind(fiscal_number)
     .fetch_one(&mut *conn)
     .await?;
-    if fenced == 1 || active_pointer.is_some() {
-        return Ok(Err(Refused::DeliveryPending));
-    }
-    // L2 — no issued document, none in flight.
-    // ordering-justified: `ux_fd_fn_lnd(fiscal_number, lnd)` is UNIQUE and the query is scoped to
-    // one register, so `lnd` is a total order — the first offending document is always the same.
-    let docs: Vec<DocRow> = sqlx::query_as(
-        "SELECT lnd, doc_type, state, offline_fiscal_no, server_fiscal_no \
-         FROM fiscal_documents WHERE fiscal_number = ? ORDER BY lnd ASC",
-    )
-    .bind(fiscal_number)
-    .fetch_all(&mut *conn)
-    .await?;
-    for (lnd, doc_type, state, offline_fiscal_no, server_fiscal_no) in &docs {
-        if fiscal_documents::is_issued(state, *offline_fiscal_no, server_fiscal_no.as_deref()) {
-            return Ok(Err(Refused::LedgerHasIssuedDocuments {
-                lnd: *lnd,
-                doc_type: doc_type.clone(),
-                state: state.clone(),
-            }));
+    // L2 — read in chain order and stopped at the first offending document: a ledger with
+    // history stops at its first row, a never-issued one has only its few refused artifacts.
+    let mut offending_document = None;
+    {
+        // ordering-justified: `ux_fd_fn_lnd(fiscal_number, lnd)` is UNIQUE and the query is
+        // scoped to one register, so `lnd` is a total order — the first offending document is
+        // always the same.
+        let mut docs = sqlx::query_as::<_, DocRow>(
+            "SELECT lnd, doc_type, state, offline_fiscal_no, server_fiscal_no \
+             FROM fiscal_documents WHERE fiscal_number = ? ORDER BY lnd ASC",
+        )
+        .bind(fiscal_number)
+        .fetch(&mut *conn);
+        while let Some((lnd, doc_type, state, offline_fiscal_no, server_fiscal_no)) =
+            docs.try_next().await?
+        {
+            if fiscal_documents::is_issued(&state, offline_fiscal_no, server_fiscal_no.as_deref())
+            {
+                offending_document = Some(Refused::LedgerHasIssuedDocuments {
+                    lnd,
+                    doc_type,
+                    state,
+                });
+                break;
+            }
+            if !RESTING_NON_ISSUED_STATES.contains(&state.as_str()) {
+                offending_document = Some(Refused::DocumentInFlight {
+                    lnd,
+                    doc_type,
+                    state,
+                });
+                break;
+            }
         }
-        if !RESTING_NON_ISSUED_STATES.contains(&state.as_str()) {
-            return Ok(Err(Refused::DocumentInFlight {
-                lnd: *lnd,
-                doc_type: doc_type.clone(),
-                state: state.clone(),
-            }));
-        }
     }
-    // L3 — no offline session.
     let session: Option<String> = sqlx::query_scalar(
         "SELECT state FROM offline_sessions \
          WHERE fiscal_number = ? AND state IN ('OPENING','OPEN','DRAINING') LIMIT 1",
@@ -347,50 +639,342 @@ async fn check(
     .bind(fiscal_number)
     .fetch_optional(&mut *conn)
     .await?;
-    if let Some(state) = session {
-        return Ok(Err(Refused::OfflineSessionOpen { state }));
-    }
-    // L4 — the shift closed: the projection AND every shift row (a dead `ERROR` shift aside).
-    if shift_state != "CLOSED" {
-        return Ok(Err(Refused::ShiftOpen {
-            observed: shift_state,
-        }));
-    }
-    let unclosed: Option<String> = sqlx::query_scalar(
+    let unclosed_shift: Option<String> = sqlx::query_scalar(
         "SELECT state FROM shifts \
          WHERE fiscal_number = ? AND state NOT IN ('CLOSED','ERROR') LIMIT 1",
     )
     .bind(fiscal_number)
     .fetch_optional(&mut *conn)
     .await?;
-    if let Some(observed) = unclosed {
-        return Ok(Err(Refused::ShiftOpen { observed }));
-    }
-    let seed = match seed_raw {
-        None => None,
-        Some(raw) => Some(<[u8; 32]>::try_from(raw.as_slice()).map_err(|_| {
-            sqlx::Error::Decode(
-                format!(
-                    "node_state.last_known_unsigned_xml_sha256: expected 32 bytes, got {}",
-                    raw.len()
-                )
-                .into(),
-            )
-        })?),
-    };
-    Ok(Ok(Facts {
-        seed,
-        next_lnd,
-        next_z,
-        documents: docs.len(),
-        max_lnd: docs.last().map(|d| d.0),
-    }))
+    Ok(Local {
+        node,
+        fenced: fenced == 1,
+        offending_document,
+        session,
+        unclosed_shift,
+        documents,
+        max_lnd,
+    })
 }
 
-/// What the tax service said, for the audit rows.
-struct Answers<'a> {
-    status: &'a StatusSnapshot,
-    dps_last_chk_id: Option<&'a str>,
+impl Local {
+    /// L0–L5, in the order the real run refuses: every check and how it came out.
+    fn evaluate(&self) -> Vec<DryRunCheck> {
+        let line = |check: &'static str, outcome: CheckOutcome| DryRunCheck { check, outcome };
+        let no_node = || CheckOutcome::NotEvaluated("no node state".to_string());
+        let mut out = Vec::new();
+        // L0 — the node state.
+        out.push(line(
+            "node state",
+            match &self.node {
+                NodeObs::Present { .. } => CheckOutcome::Ok("present".to_string()),
+                NodeObs::Fresh => CheckOutcome::Ok(
+                    "none yet and no document: the register's initial state (ONLINE, shift \
+                     closed, next local number 1, no seed) — the adoption creates it"
+                        .to_string(),
+                ),
+                NodeObs::MissingWithLedger => CheckOutcome::WouldRefuse(Refused::NoNodeState),
+            },
+        ));
+        // L5 — ONLINE only.
+        out.push(line(
+            "mode",
+            match &self.node {
+                NodeObs::Present { mode, .. } if mode != "ONLINE" => {
+                    CheckOutcome::WouldRefuse(Refused::NodeMode { mode: mode.clone() })
+                }
+                NodeObs::Present { .. } | NodeObs::Fresh => CheckOutcome::Ok("ONLINE".to_string()),
+                NodeObs::MissingWithLedger => no_node(),
+            },
+        ));
+        // L1 — no delivery in flight or awaiting the operator (the shared fence predicate and
+        // the node's pointer).
+        let pointer = matches!(self.node, NodeObs::Present { pointer: true, .. });
+        out.push(line(
+            "delivery",
+            if self.fenced || pointer {
+                CheckOutcome::WouldRefuse(Refused::DeliveryPending)
+            } else {
+                CheckOutcome::Ok("none in flight or awaiting a ruling".to_string())
+            },
+        ));
+        // L2 — no issued document, none in flight.
+        out.push(line(
+            "documents",
+            match &self.offending_document {
+                Some(refusal) => CheckOutcome::WouldRefuse(refusal.clone()),
+                None => CheckOutcome::Ok(format!(
+                    "{} here, none issued, none in flight",
+                    self.documents
+                )),
+            },
+        ));
+        // L3 — no offline session.
+        out.push(line(
+            "offline session (here)",
+            match &self.session {
+                Some(state) => CheckOutcome::WouldRefuse(Refused::OfflineSessionOpen {
+                    state: state.clone(),
+                }),
+                None => CheckOutcome::Ok("none".to_string()),
+            },
+        ));
+        // L4 — the shift closed: the projection AND every shift row (a dead `ERROR` shift aside).
+        out.push(line(
+            "shift (here)",
+            match (&self.node, &self.unclosed_shift) {
+                (NodeObs::Present { shift_state, .. }, _) if shift_state != "CLOSED" => {
+                    CheckOutcome::WouldRefuse(Refused::ShiftOpen {
+                        observed: shift_state.clone(),
+                    })
+                }
+                (_, Some(observed)) => CheckOutcome::WouldRefuse(Refused::ShiftOpen {
+                    observed: observed.clone(),
+                }),
+                (NodeObs::MissingWithLedger, None) => no_node(),
+                _ => CheckOutcome::Ok("closed".to_string()),
+            },
+        ));
+        out
+    }
+
+    /// The facts the write needs: the node state, or the fresh register's initial state.
+    fn facts(&self) -> Option<Facts> {
+        match &self.node {
+            NodeObs::Present {
+                next_lnd,
+                seed,
+                next_z,
+                ..
+            } => Some(Facts {
+                seed: *seed,
+                next_lnd: *next_lnd,
+                next_z: *next_z,
+                documents: self.documents,
+                max_lnd: self.max_lnd,
+                fresh: false,
+            }),
+            // What `boot_phase::initialise_fresh_node_state_tx` writes (`next_z_report_number`
+            // takes the column's DEFAULT 1).
+            NodeObs::Fresh => Some(Facts {
+                seed: None,
+                next_lnd: 1,
+                next_z: 1,
+                documents: self.documents,
+                max_lnd: self.max_lnd,
+                fresh: true,
+            }),
+            NodeObs::MissingWithLedger => None,
+        }
+    }
+}
+
+/// The operator's Z number against the counter: refused when below it.
+fn z_number_check(facts: Option<&Facts>, opts: AdoptOptions) -> CheckOutcome {
+    match (opts.next_z_number, facts) {
+        (None, _) => CheckOutcome::Ok("none given".to_string()),
+        (Some(_), None) => CheckOutcome::NotEvaluated("no node state".to_string()),
+        (Some(given), Some(facts)) if i64::from(given) < facts.next_z => {
+            CheckOutcome::WouldRefuse(Refused::NextZNumberTooLow {
+                given,
+                current: facts.next_z,
+            })
+        }
+        (Some(given), Some(facts)) => CheckOutcome::Ok(format!(
+            "{given}, not below the counter {}",
+            facts.next_z
+        )),
+    }
+}
+
+/// L0–L5 on `conn`, stopping at the first refusal (the real run).
+async fn check(
+    conn: &mut SqliteConnection,
+    fiscal_number: &str,
+) -> sqlx::Result<Result<Facts, Refused>> {
+    let local = observe(conn, fiscal_number).await?;
+    for line in local.evaluate() {
+        if let CheckOutcome::WouldRefuse(refusal) = line.outcome {
+            return Ok(Err(refusal));
+        }
+    }
+    Ok(local.facts().ok_or(Refused::NoNodeState))
+}
+
+/// The local preconditions and the operator's Z number, read-only, on a pool connection.
+async fn check_local(
+    pool: &SqlitePool,
+    fiscal_number: &str,
+    opts: AdoptOptions,
+) -> sqlx::Result<Result<Facts, Refused>> {
+    let facts = {
+        let mut conn = pool.acquire().await?;
+        check(&mut conn, fiscal_number).await?
+    };
+    let facts = match facts {
+        Ok(f) => f,
+        Err(refusal) => return Ok(Err(refusal)),
+    };
+    if let CheckOutcome::WouldRefuse(refusal) = z_number_check(Some(&facts), opts) {
+        return Ok(Err(refusal));
+    }
+    Ok(Ok(facts))
+}
+
+/// The two questions, outside every transaction (invariant #1).
+async fn ask(tax: TaxService<'_>) -> Result<(StatusSnapshot, Option<CheckAck>), NotAsked> {
+    let status = tax
+        .dps
+        .status_rro(tax.fn_sign)
+        .await
+        .map_err(|e| NotAsked::new("statusRro", &e))?;
+    let last = match tax.dps.last_chk(tax.fn_sign).await {
+        Ok(ack) => Some(ack),
+        Err(DpsError::NotFound) => None,
+        Err(e) => return Err(NotAsked::new("lastChk", &e)),
+    };
+    Ok((status, last))
+}
+
+/// What the answers decide (S2–S7). Pure.
+enum Plan {
+    Refuse(Refused),
+    Genesis,
+    InStep {
+        tip: TipView,
+        tip_z_no: Option<u32>,
+    },
+    Adopt {
+        tip: TipView,
+        summary: DocSummary,
+        seed: [u8; 32],
+        data_sign_sha256: [u8; 32],
+    },
+}
+
+fn plan(
+    fiscal_number: &str,
+    tax_number: &str,
+    facts: &Facts,
+    status: &StatusSnapshot,
+    last: Option<&CheckAck>,
+) -> Plan {
+    // S5 — no shift open there (operator decision D3).
+    if status.open_shift {
+        return Plan::Refuse(Refused::ShiftOpenOnServer);
+    }
+    // S6 — the register online there (an offline session it took the BEGIN of is unfinished).
+    if !status.online {
+        return Plan::Refuse(Refused::OfflineSessionOnServer);
+    }
+    // S2 — no document there at all: nothing to adopt.
+    let Some(ack) = last.filter(|a| !a.data_sign.is_empty()) else {
+        return Plan::Genesis;
+    };
+    // S3 — the signed envelope, then its content, readable.
+    let read = match read_tip(ack) {
+        TipRead::Unreadable(refusal) => return Plan::Refuse(refusal),
+        TipRead::Read(read) => read,
+    };
+    // S4 — this register's and this taxpayer's document (compared on the raw fields).
+    let (fn_ok, tn_ok) = read.ours(fiscal_number, tax_number);
+    if !fn_ok || !tn_ok {
+        return Plan::Refuse(read.foreign(fiscal_number, tax_number));
+    }
+    // S6 — the latest document not an offline session's BEGIN.
+    if read.summary.c_type.as_deref() == Some("109") {
+        return Plan::Refuse(Refused::OfflineSessionOnServer);
+    }
+    // S7 — already our seed.
+    if facts.seed == Some(read.seed) {
+        return Plan::InStep {
+            tip_z_no: read.summary.z_no,
+            tip: read.tip,
+        };
+    }
+    Plan::Adopt {
+        tip: read.tip,
+        summary: read.summary,
+        seed: read.seed,
+        data_sign_sha256: Sha256::digest(&ack.data_sign).into(),
+    }
+}
+
+/// The latest document, read.
+struct Read {
+    content_len: usize,
+    /// The seed it gives: `sha256` of the raw signed content, nothing parsed.
+    seed: [u8; 32],
+    summary: DocSummary,
+    tip: TipView,
+}
+
+enum TipRead {
+    /// The envelope, or its content, cannot be read (`TipUnreadable` with the stage).
+    Unreadable(Refused),
+    Read(Read),
+}
+
+/// S3 — read the latest document: the signed envelope (`envelope`), its content (`content`:
+/// non-empty, a fiscal document), then the fields.
+fn read_tip(ack: &CheckAck) -> TipRead {
+    let dps_last_chk_id = bounded_word(&ack.id);
+    let content = match prro_crypto::cms::signed_data::extract_econtent(&ack.data_sign) {
+        Ok(c) => c,
+        Err(e) => {
+            return TipRead::Unreadable(Refused::TipUnreadable {
+                dps_last_chk_id,
+                stage: "envelope",
+                reason: e.to_string().chars().take(200).collect(),
+            })
+        }
+    };
+    if content.is_empty() || !String::from_utf8_lossy(&content).contains("<DAT") {
+        return TipRead::Unreadable(Refused::TipUnreadable {
+            dps_last_chk_id,
+            stage: "content",
+            reason: format!(
+                "{} bytes of signed content, no fiscal document in it",
+                content.len()
+            ),
+        });
+    }
+    let summary = parse_doc_summary(&content);
+    let tip = TipView {
+        dps_last_chk_id,
+        kind: bounded_word(&summary.kind()),
+        fiscal_number: summary.fiscal_number.as_deref().map(bounded_number),
+        tn_digits: summary.tn_digits.as_deref().map(bounded_number),
+        di: summary.di,
+    };
+    TipRead::Read(Read {
+        content_len: content.len(),
+        seed: Sha256::digest(&content).into(),
+        summary,
+        tip,
+    })
+}
+
+impl Read {
+    /// S4 — (the register matches, the taxpayer matches), on the raw fields.
+    fn ours(&self, fiscal_number: &str, tax_number: &str) -> (bool, bool) {
+        let our_tn: String = tax_number.chars().filter(char::is_ascii_digit).collect();
+        (
+            self.summary.fiscal_number.as_deref() == Some(fiscal_number),
+            self.summary.tn_digits.as_deref() == Some(our_tn.as_str()),
+        )
+    }
+
+    /// S4's refusal: both pairs, bounded.
+    fn foreign(&self, fiscal_number: &str, tax_number: &str) -> Refused {
+        Refused::TipForeignRegister {
+            dps_last_chk_id: self.tip.dps_last_chk_id.clone(),
+            found_fiscal_number: self.tip.fiscal_number.clone(),
+            found_tn_digits: self.tip.tn_digits.clone(),
+            expected_fiscal_number: bounded_number(fiscal_number),
+            expected_tn_digits: bounded_number(tax_number),
+        }
+    }
 }
 
 fn status_json(status: &StatusSnapshot) -> serde_json::Value {
@@ -404,16 +988,18 @@ fn status_json(status: &StatusSnapshot) -> serde_json::Value {
 fn refusal_payload(
     fiscal_number: &str,
     refusal: &Refused,
-    answers: Option<&Answers<'_>>,
+    endpoint: Option<&str>,
+    answers: Option<(&StatusSnapshot, Option<&str>)>,
 ) -> serde_json::Value {
     let mut payload = serde_json::json!({
         "fiscal_number": fiscal_number,
         "code": refusal.code(),
         "message": refusal.message(),
+        "endpoint": endpoint,
     });
-    if let Some(a) = answers {
-        payload["server_status"] = status_json(a.status);
-        payload["dps_last_chk_id"] = serde_json::json!(a.dps_last_chk_id);
+    if let Some((status, dps_last_chk_id)) = answers {
+        payload["server_status"] = status_json(status);
+        payload["dps_last_chk_id"] = serde_json::json!(dps_last_chk_id);
     }
     payload
 }
@@ -423,9 +1009,8 @@ async fn refuse(
     fiscal_number: &str,
     actor: Option<&str>,
     refusal: Refused,
-    answers: Option<&Answers<'_>>,
+    payload: serde_json::Value,
 ) -> anyhow::Result<Adoption> {
-    let payload = refusal_payload(fiscal_number, &refusal, answers);
     audit_log::append(
         pool,
         "node_state",
@@ -439,170 +1024,359 @@ async fn refuse(
     Ok(Adoption::Refused(refusal))
 }
 
+/// A rolled-back write transaction (a breach of the lease, or a database failure) leaves a
+/// CRITICAL row, best effort: when the database itself fails, the row may not be written and
+/// the error is what the caller reports.
+async fn record_abort(
+    pool: &SqlitePool,
+    fiscal_number: &str,
+    actor: Option<&str>,
+    endpoint: Option<&str>,
+    error: &anyhow::Error,
+) {
+    let payload = serde_json::json!({
+        "fiscal_number": fiscal_number,
+        "error": format!("{error:#}").chars().take(500).collect::<String>(),
+        "endpoint": endpoint,
+    });
+    if let Err(e) = audit_log::append(
+        pool,
+        "node_state",
+        fiscal_number,
+        ABORTED_EVENT,
+        Severity::Critical,
+        actor,
+        Some(&payload.to_string()),
+    )
+    .await
+    {
+        tracing::error!(fiscal_number, error = %e, "adopt-register: could not record an aborted adoption");
+    }
+}
+
 /// Continue the chain of `fiscal_number` from the tax service's latest document (module docs).
 ///
 /// The caller holds the register's write lease (`operator_actions::ActionRunner`).
 /// `tax_number` — the register's taxpayer number (`fiscal_number_config`); `actor` — `None` for
 /// the command line, the admin page's name for the page. `Err` only for a database failure, or
 /// for a chain seed that moved while the tax service was asked (a breach of the lease, nothing
-/// written).
+/// written but the CRITICAL `REGISTER_ADOPT_ABORTED` row).
 pub async fn adopt(
     pool: &SqlitePool,
     fiscal_number: &str,
     tax_number: &str,
-    dps: &dyn DpsChannel,
-    fn_sign: &CheckSignBlob,
+    tax: TaxService<'_>,
     actor: Option<&str>,
     opts: AdoptOptions,
 ) -> anyhow::Result<Adoption> {
+    let endpoint = tax.endpoint;
     // (1) The local preconditions, read-only; a refusal asks the tax service nothing.
-    let facts = {
-        let mut conn = pool.acquire().await?;
-        check(&mut conn, fiscal_number).await?
-    };
-    let facts = match facts {
+    let facts = match check_local(pool, fiscal_number, opts).await? {
         Ok(f) => f,
-        Err(refusal) => return refuse(pool, fiscal_number, actor, refusal, None).await,
-    };
-    if let Some(given) = opts.next_z_number {
-        if i64::from(given) < facts.next_z {
-            let refusal = Refused::NextZNumberTooLow {
-                given,
-                current: facts.next_z,
-            };
-            return refuse(pool, fiscal_number, actor, refusal, None).await;
+        Err(refusal) => {
+            let payload = refusal_payload(fiscal_number, &refusal, endpoint, None);
+            return refuse(pool, fiscal_number, actor, refusal, payload).await;
         }
-    }
+    };
 
     // (2) ONE statusRro and ONE lastChk, outside every transaction (invariant #1).
-    let status = match dps.status_rro(fn_sign).await {
-        Ok(s) => s,
-        Err(e) => {
-            return Ok(Adoption::Unavailable {
-                reason: format!("statusRro: {e}"),
-            })
+    let (status, last) = match ask(tax).await {
+        Ok(answers) => answers,
+        Err(not_asked) => {
+            let payload = serde_json::json!({
+                "fiscal_number": fiscal_number,
+                "question": not_asked.question,
+                "class": not_asked.class.code(),
+                "error": not_asked.error,
+                "endpoint": endpoint,
+            });
+            audit_log::append(
+                pool,
+                "node_state",
+                fiscal_number,
+                NOT_ASKED_EVENT,
+                Severity::Warning,
+                actor,
+                Some(&payload.to_string()),
+            )
+            .await?;
+            return Ok(Adoption::NotAsked(not_asked));
         }
     };
-    let last = match dps.last_chk(fn_sign).await {
-        Ok(ack) => Some(ack),
-        Err(DpsError::NotFound) => None,
-        Err(e) => {
-            return Ok(Adoption::Unavailable {
-                reason: format!("lastChk: {e}"),
-            })
-        }
-    };
-    let answers = Answers {
-        status: &status,
-        dps_last_chk_id: last.as_ref().map(|a| a.id.as_str()),
-    };
+    let dps_last_chk_id = last.as_ref().map(|a| bounded_word(&a.id));
 
     // (3) The tax service's answers.
-    // S5 — no shift open there (operator decision D3).
-    if status.open_shift {
-        let refusal = Refused::ShiftOpenOnServer;
-        return refuse(pool, fiscal_number, actor, refusal, Some(&answers)).await;
+    match plan(fiscal_number, tax_number, &facts, &status, last.as_ref()) {
+        Plan::Refuse(refusal) => {
+            let payload = refusal_payload(
+                fiscal_number,
+                &refusal,
+                endpoint,
+                Some((&status, dps_last_chk_id.as_deref())),
+            );
+            refuse(pool, fiscal_number, actor, refusal, payload).await
+        }
+        Plan::Genesis => {
+            confirm_chain_start(pool, fiscal_number, actor, &facts, dps_last_chk_id).await?;
+            let z = z_move(facts.next_z, None, opts.next_z_number);
+            if z.after == z.before {
+                return Ok(Adoption::Genesis { z_raised: None });
+            }
+            let context = serde_json::json!({ "matched_by": "GENESIS" });
+            match raise_z_counter(pool, fiscal_number, actor, endpoint, &facts, None, opts, context)
+                .await?
+            {
+                Ok(z_raised) => Ok(Adoption::Genesis { z_raised }),
+                Err(refusal) => Ok(Adoption::Refused(refusal)),
+            }
+        }
+        Plan::InStep { tip, tip_z_no } => {
+            let z = z_move(facts.next_z, tip_z_no, opts.next_z_number);
+            if z.after == z.before {
+                let payload = serde_json::json!({
+                    "fiscal_number": fiscal_number,
+                    "dps_last_chk_id": tip.dps_last_chk_id,
+                    "matched_by": "CHAIN_TIP_CONTENT",
+                    "seed": facts.seed.as_ref().map(|s| hex_lower(&s[..])),
+                    "endpoint": endpoint,
+                });
+                audit_log::append(
+                    pool,
+                    "node_state",
+                    fiscal_number,
+                    NOTHING_TO_DO_EVENT,
+                    Severity::Info,
+                    actor,
+                    Some(&payload.to_string()),
+                )
+                .await?;
+                return Ok(Adoption::AlreadyInStep {
+                    dps_last_chk_id: tip.dps_last_chk_id,
+                    z_raised: None,
+                });
+            }
+            let context = serde_json::json!({
+                "matched_by": "CHAIN_TIP_CONTENT",
+                "dps_last_chk_id": tip.dps_last_chk_id,
+            });
+            match raise_z_counter(
+                pool,
+                fiscal_number,
+                actor,
+                endpoint,
+                &facts,
+                tip_z_no,
+                opts,
+                context,
+            )
+            .await?
+            {
+                Ok(z_raised) => Ok(Adoption::AlreadyInStep {
+                    dps_last_chk_id: tip.dps_last_chk_id,
+                    z_raised,
+                }),
+                Err(refusal) => Ok(Adoption::Refused(refusal)),
+            }
+        }
+        Plan::Adopt {
+            tip,
+            summary,
+            seed,
+            data_sign_sha256,
+        } => {
+            write_adoption(
+                pool,
+                fiscal_number,
+                actor,
+                endpoint,
+                &facts,
+                &status,
+                tip,
+                summary,
+                seed,
+                data_sign_sha256,
+                opts,
+            )
+            .await
+        }
     }
-    // S6 — the register online there (an offline session it took the BEGIN of is unfinished).
-    if !status.online {
-        let refusal = Refused::OfflineSessionOnServer;
-        return refuse(pool, fiscal_number, actor, refusal, Some(&answers)).await;
-    }
-    // S2 — no document there at all: nothing to adopt.
-    let Some(ack) = last.as_ref().filter(|a| !a.data_sign.is_empty()) else {
-        let dps_last_chk_id = last.as_ref().map(|a| a.id.clone());
-        confirm_chain_start(pool, fiscal_number, actor, &facts, dps_last_chk_id).await?;
-        return Ok(Adoption::Genesis);
-    };
-    // S3 — its signed content readable.
-    let content = match prro_crypto::cms::signed_data::extract_econtent(&ack.data_sign) {
-        Ok(c) => c,
-        Err(e) => {
-            let refusal = Refused::TipUnreadable {
-                dps_last_chk_id: ack.id.clone(),
-                reason: e.to_string(),
-            };
-            return refuse(pool, fiscal_number, actor, refusal, Some(&answers)).await;
+}
+
+/// The re-check inside a write transaction: L0–L5 again, and the seed still the one read before
+/// the questions. A refusal writes its WARNING row in the transaction and is returned; a moved
+/// seed is an error (the lease was breached) and rolls the transaction back.
+async fn recheck_in_tx(
+    tx: &mut crate::db::tx::WriteTxConn<'_>,
+    fiscal_number: &str,
+    actor: Option<&str>,
+    seed_before: Option<[u8; 32]>,
+    refusal_context: serde_json::Value,
+) -> anyhow::Result<Result<Facts, Refused>> {
+    let facts = match check(tx, fiscal_number).await? {
+        Ok(f) => f,
+        Err(refusal) => {
+            // The state moved while the tax service was asked: refused, as before it.
+            let mut payload = refusal_context;
+            payload["code"] = serde_json::json!(refusal.code());
+            payload["message"] = serde_json::json!(refusal.message());
+            audit_log::append_tx(
+                tx,
+                "node_state",
+                fiscal_number,
+                REFUSED_EVENT,
+                Severity::Warning,
+                actor,
+                Some(&payload.to_string()),
+            )
+            .await?;
+            return Ok(Err(refusal));
         }
     };
-    let summary = parse_doc_summary(&content);
-    // S4 — this register's and this taxpayer's document.
-    let our_tn: String = tax_number.chars().filter(char::is_ascii_digit).collect();
-    if summary.fiscal_number.as_deref() != Some(fiscal_number)
-        || summary.tn_digits.as_deref() != Some(our_tn.as_str())
-    {
-        let refusal = Refused::TipForeignRegister {
-            dps_last_chk_id: ack.id.clone(),
-            fiscal_number: summary.fiscal_number.clone(),
-            tn_digits: summary.tn_digits.clone(),
-        };
-        return refuse(pool, fiscal_number, actor, refusal, Some(&answers)).await;
+    anyhow::ensure!(
+        facts.seed == seed_before,
+        "adopt-register: the chain seed of {fiscal_number} moved while the tax service was \
+         asked — nothing was changed"
+    );
+    // A fresh register (the service never started with it): its initial node state, by the
+    // boot's own initialiser, in this transaction — before anything is written onto it.
+    if facts.fresh {
+        super::boot_phase::initialise_fresh_node_state_tx(tx, fiscal_number).await?;
     }
-    // S6 — the latest document not an offline session's BEGIN.
-    if summary.c_type.as_deref() == Some("109") {
-        let refusal = Refused::OfflineSessionOnServer;
-        return refuse(pool, fiscal_number, actor, refusal, Some(&answers)).await;
-    }
-    // The seed: the hash of the raw signed content, nothing parsed.
-    let seed: [u8; 32] = Sha256::digest(&content).into();
-    // S7 — already our seed: nothing to do.
-    if facts.seed == Some(seed) {
-        let payload = serde_json::json!({
-            "fiscal_number": fiscal_number,
-            "dps_last_chk_id": ack.id,
-            "matched_by": "CHAIN_TIP_CONTENT",
-            "seed": hex_lower(&seed),
-        });
-        audit_log::append(
-            pool,
-            "node_state",
-            fiscal_number,
-            NOTHING_TO_DO_EVENT,
-            Severity::Info,
-            actor,
-            Some(&payload.to_string()),
-        )
-        .await?;
-        return Ok(Adoption::AlreadyInStep {
-            dps_last_chk_id: ack.id.clone(),
-        });
-    }
+    Ok(Ok(facts))
+}
 
-    // (4) ONE write transaction: re-check, seed, witness, Z counter, audit.
+/// Raise the Z counter only (the chain in step, or no document there): one write transaction,
+/// after the same re-check; a CRITICAL row when it moves, nothing when it does not.
+#[allow(clippy::too_many_arguments)]
+async fn raise_z_counter(
+    pool: &SqlitePool,
+    fiscal_number: &str,
+    actor: Option<&str>,
+    endpoint: Option<&str>,
+    facts: &Facts,
+    tip_z_no: Option<u32>,
+    opts: AdoptOptions,
+    context: serde_json::Value,
+) -> anyhow::Result<Result<Option<ZMove>, Refused>> {
     let fn_owned = fiscal_number.to_string();
     let actor_owned = actor.map(str::to_string);
+    let endpoint_owned = endpoint.map(str::to_string);
     let seed_before = facts.seed;
-    let dps_last_chk_id = ack.id.clone();
-    let data_sign_sha256: [u8; 32] = Sha256::digest(&ack.data_sign).into();
-    let status_value = status_json(&status);
-    let next_z_number = opts.next_z_number;
+    let refusal_context = serde_json::json!({
+        "fiscal_number": fiscal_number,
+        "endpoint": endpoint,
+        "dps_last_chk_id": context.get("dps_last_chk_id").cloned(),
+    });
+    let result = with_immediate(pool, move |tx| {
+        Box::pin(async move {
+            let facts = match recheck_in_tx(
+                tx,
+                &fn_owned,
+                actor_owned.as_deref(),
+                seed_before,
+                refusal_context,
+            )
+            .await?
+            {
+                Ok(f) => f,
+                Err(refusal) => return Ok(Err(refusal)),
+            };
+            let z = z_move(facts.next_z, tip_z_no, opts.next_z_number);
+            if z.after == z.before {
+                return Ok(Ok(None));
+            }
+            move_z_counter(tx, &fn_owned, z).await?;
+            let mut payload = context;
+            payload["fiscal_number"] = serde_json::json!(fn_owned);
+            payload["endpoint"] = serde_json::json!(endpoint_owned);
+            payload["z_counter"] = z_json(z);
+            audit_log::append_tx(
+                tx,
+                "node_state",
+                &fn_owned,
+                Z_COUNTER_RAISED_EVENT,
+                Severity::Critical,
+                actor_owned.as_deref(),
+                Some(&payload.to_string()),
+            )
+            .await?;
+            Ok::<Result<Option<ZMove>, Refused>, anyhow::Error>(Ok(Some(z)))
+        })
+    })
+    .await;
+    if let Err(e) = &result {
+        record_abort(pool, fiscal_number, actor, endpoint, e).await;
+    }
+    result
+}
+
+fn z_json(z: ZMove) -> serde_json::Value {
+    serde_json::json!({ "before": z.before, "after": z.after, "source": z.source })
+}
+
+/// `UPDATE … next_z_report_number` from `z.before` to `z.after` — exactly one row, or an error.
+async fn move_z_counter(
+    tx: &mut crate::db::tx::WriteTxConn<'_>,
+    fiscal_number: &str,
+    z: ZMove,
+) -> anyhow::Result<()> {
+    let moved = sqlx::query(
+        "UPDATE node_state SET next_z_report_number = ? \
+         WHERE fiscal_number = ? AND next_z_report_number = ?",
+    )
+    .bind(z.after)
+    .bind(fiscal_number)
+    .bind(z.before)
+    .execute(&mut **tx)
+    .await?
+    .rows_affected();
+    anyhow::ensure!(
+        moved == 1,
+        "adopt-register: the Z counter of {fiscal_number} moved — nothing was changed"
+    );
+    Ok(())
+}
+
+/// Step 4 of an adoption that moves the seed (module docs).
+#[allow(clippy::too_many_arguments)]
+async fn write_adoption(
+    pool: &SqlitePool,
+    fiscal_number: &str,
+    actor: Option<&str>,
+    endpoint: Option<&str>,
+    facts: &Facts,
+    status: &StatusSnapshot,
+    tip: TipView,
+    summary: DocSummary,
+    seed: [u8; 32],
+    data_sign_sha256: [u8; 32],
+    opts: AdoptOptions,
+) -> anyhow::Result<Adoption> {
+    let fn_owned = fiscal_number.to_string();
+    let actor_owned = actor.map(str::to_string);
+    let endpoint_owned = endpoint.map(str::to_string);
+    let seed_before = facts.seed;
+    let status_value = status_json(status);
+    let refusal_context = serde_json::json!({
+        "fiscal_number": fiscal_number,
+        "endpoint": endpoint,
+        "server_status": status_value,
+        "dps_last_chk_id": tip.dps_last_chk_id,
+    });
     let written = with_immediate(pool, move |tx| {
         Box::pin(async move {
-            let facts = match check(tx, &fn_owned).await? {
+            let facts = match recheck_in_tx(
+                tx,
+                &fn_owned,
+                actor_owned.as_deref(),
+                seed_before,
+                refusal_context,
+            )
+            .await?
+            {
                 Ok(f) => f,
-                Err(refusal) => {
-                    // The state moved while the tax service was asked: refused, as before it.
-                    let mut payload = refusal_payload(&fn_owned, &refusal, None);
-                    payload["server_status"] = status_value;
-                    payload["dps_last_chk_id"] = serde_json::Value::String(dps_last_chk_id.clone());
-                    audit_log::append_tx(
-                        tx,
-                        "node_state",
-                        &fn_owned,
-                        REFUSED_EVENT,
-                        Severity::Warning,
-                        actor_owned.as_deref(),
-                        Some(&payload.to_string()),
-                    )
-                    .await?;
-                    return Ok(Err(refusal));
-                }
+                Err(refusal) => return Ok(Err(refusal)),
             };
-            anyhow::ensure!(
-                facts.seed == seed_before,
-                "adopt-register: the chain seed of {fn_owned} moved while the tax service was \
-                 asked — nothing was changed"
-            );
             // The seed.
             let updated = node_state::update_last_known_xml_sha_tx(tx, &fn_owned, &seed).await?;
             anyhow::ensure!(
@@ -626,41 +1400,46 @@ pub async fn adopt(
                 .await?;
             }
             // The Z counter — only ever raised.
-            let (z_after, z_source) = z_counter_after(facts.next_z, summary.z_no, next_z_number);
-            if z_after != facts.next_z {
-                let moved = sqlx::query(
-                    "UPDATE node_state SET next_z_report_number = ? \
-                     WHERE fiscal_number = ? AND next_z_report_number = ?",
-                )
-                .bind(z_after)
-                .bind(&fn_owned)
-                .bind(facts.next_z)
-                .execute(&mut **tx)
-                .await?
-                .rows_affected();
-                anyhow::ensure!(
-                    moved == 1,
-                    "adopt-register: the Z counter of {fn_owned} moved — nothing was changed"
-                );
+            let z = z_move(facts.next_z, summary.z_no, opts.next_z_number);
+            if z.after != z.before {
+                move_z_counter(tx, &fn_owned, z).await?;
             }
             let adopted = Adopted {
-                dps_last_chk_id,
+                dps_last_chk_id: tip.dps_last_chk_id.clone(),
                 adopted_seed: seed,
                 previous_seed: facts.seed,
-                tip_kind: summary.kind(),
+                tip_kind: tip.kind.clone(),
                 witness_written,
-                z_before: facts.next_z,
-                z_after,
-                z_source,
+                z_before: z.before,
+                z_after: z.after,
+                z_source: z.source,
             };
-            let payload = adopted_payload(
-                &fn_owned,
-                &adopted,
-                &summary,
-                &data_sign_sha256,
-                status_value,
-                &facts,
-            );
+            let payload = serde_json::json!({
+                "fiscal_number": fn_owned,
+                "asked_by": "operator",
+                "endpoint": endpoint_owned,
+                "dps_last_chk_id": adopted.dps_last_chk_id,
+                "adopted_seed": hex_lower(&adopted.adopted_seed),
+                "previous_seed": adopted.previous_seed.as_ref().map(|s| hex_lower(&s[..])),
+                "data_sign_sha256": hex_lower(&data_sign_sha256),
+                "tip_document": {
+                    "kind": tip.kind,
+                    "di": tip.di,
+                    "z_no": summary.z_no,
+                    "ts": summary.ts.as_deref().map(bounded_number),
+                    "offline": summary.mac_id.is_some(),
+                },
+                "server_status": status_value,
+                "ledger": {
+                    "documents": facts.documents,
+                    "max_lnd": facts.max_lnd,
+                    "lnd_at_write": facts.next_lnd,
+                },
+                "witness_written": adopted.witness_written,
+                "z_counter": z_json(z),
+                "mode_before": "ONLINE",
+                "mode_after": "ONLINE",
+            });
             audit_log::append_tx(
                 tx,
                 "node_state",
@@ -674,50 +1453,270 @@ pub async fn adopt(
             Ok::<Result<Adopted, Refused>, anyhow::Error>(Ok(adopted))
         })
     })
-    .await?;
-    Ok(match written {
-        Ok(adopted) => Adoption::Adopted(adopted),
-        Err(refusal) => Adoption::Refused(refusal),
-    })
+    .await;
+    match written {
+        Ok(Ok(adopted)) => Ok(Adoption::Adopted(adopted)),
+        Ok(Err(refusal)) => Ok(Adoption::Refused(refusal)),
+        Err(e) => {
+            record_abort(pool, fiscal_number, actor, endpoint, &e).await;
+            Err(e)
+        }
+    }
 }
 
-fn adopted_payload(
+/// The latest document in the dry run.
+enum DryDoc {
+    NotAnswered,
+    Genesis,
+    Unreadable,
+    Read(Read),
+}
+
+/// `--dry-run` (module docs): EVERY check and the verdict — it does not stop at the first
+/// refusal. Writes NOTHING (no node state, no seed, no witness, no Z counter, no audit row) and
+/// opens no write transaction; it asks the tax service its two questions with the register's
+/// key, each whatever the other answered. `Err` only for a database failure.
+pub async fn dry_run(
+    pool: &SqlitePool,
     fiscal_number: &str,
-    adopted: &Adopted,
-    tip: &DocSummary,
-    data_sign_sha256: &[u8; 32],
-    server_status: serde_json::Value,
-    facts: &Facts,
-) -> serde_json::Value {
-    serde_json::json!({
-        "fiscal_number": fiscal_number,
-        "asked_by": "operator",
-        "dps_last_chk_id": adopted.dps_last_chk_id,
-        "adopted_seed": hex_lower(&adopted.adopted_seed),
-        "previous_seed": adopted.previous_seed.as_ref().map(|s| hex_lower(&s[..])),
-        "data_sign_sha256": hex_lower(data_sign_sha256),
-        "tip_document": {
-            "kind": adopted.tip_kind,
-            "di": tip.di,
-            "z_no": tip.z_no,
-            "ts": tip.ts,
-            "offline": tip.mac_id.is_some(),
+    tax_number: &str,
+    tax: TaxService<'_>,
+    opts: AdoptOptions,
+) -> anyhow::Result<DryRun> {
+    let line = |check: &'static str, outcome: CheckOutcome| DryRunCheck { check, outcome };
+    let not_evaluated = |why: &str| CheckOutcome::NotEvaluated(why.to_string());
+    let local = {
+        let mut conn = pool.acquire().await?;
+        observe(&mut conn, fiscal_number).await?
+    };
+    let facts = local.facts();
+    let mut checks = local.evaluate();
+    checks.push(line(
+        "next Z number given",
+        z_number_check(facts.as_ref(), opts),
+    ));
+
+    // The two questions.
+    let status = tax
+        .dps
+        .status_rro(tax.fn_sign)
+        .await
+        .map_err(|e| NotAsked::new("statusRro", &e));
+    let last = match tax.dps.last_chk(tax.fn_sign).await {
+        Ok(ack) => Ok(Some(ack)),
+        Err(DpsError::NotFound) => Ok(None),
+        Err(e) => Err(NotAsked::new("lastChk", &e)),
+    };
+    match &status {
+        Ok(s) => {
+            checks.push(line("statusRro", CheckOutcome::Ok("answered".to_string())));
+            checks.push(line(
+                "shift (tax service)",
+                if s.open_shift {
+                    CheckOutcome::WouldRefuse(Refused::ShiftOpenOnServer)
+                } else {
+                    CheckOutcome::Ok("closed".to_string())
+                },
+            ));
+            checks.push(line(
+                "offline (tax service)",
+                if s.online {
+                    CheckOutcome::Ok("online".to_string())
+                } else {
+                    CheckOutcome::WouldRefuse(Refused::OfflineSessionOnServer)
+                },
+            ));
+        }
+        Err(not_asked) => {
+            checks.push(line("statusRro", CheckOutcome::NotAnswered(not_asked.clone())));
+            checks.push(line(
+                "shift (tax service)",
+                not_evaluated("statusRro not answered"),
+            ));
+            checks.push(line(
+                "offline (tax service)",
+                not_evaluated("statusRro not answered"),
+            ));
+        }
+    }
+
+    // The latest document, step by step.
+    const DOCUMENT_STEPS: [&str; 6] = [
+        "envelope",
+        "content",
+        "fields",
+        "register (FN)",
+        "taxpayer (TN)",
+        "latest document kind",
+    ];
+    let doc = match &last {
+        Err(not_asked) => {
+            checks.push(line("lastChk", CheckOutcome::NotAnswered(not_asked.clone())));
+            for step in DOCUMENT_STEPS {
+                checks.push(line(step, not_evaluated("lastChk not answered")));
+            }
+            DryDoc::NotAnswered
+        }
+        Ok(last) => match last.as_ref().filter(|a| !a.data_sign.is_empty()) {
+            None => {
+                checks.push(line(
+                    "lastChk",
+                    CheckOutcome::Ok("no document of this register (genesis)".to_string()),
+                ));
+                for step in DOCUMENT_STEPS {
+                    checks.push(line(step, not_evaluated("no document")));
+                }
+                DryDoc::Genesis
+            }
+            Some(ack) => {
+                checks.push(line(
+                    "lastChk",
+                    CheckOutcome::Ok(format!(
+                        "document {}, signed envelope {} bytes",
+                        bounded_word(&ack.id),
+                        ack.data_sign.len()
+                    )),
+                ));
+                match read_tip(ack) {
+                    TipRead::Unreadable(refusal) => {
+                        let at_envelope =
+                            matches!(refusal, Refused::TipUnreadable { stage: "envelope", .. });
+                        if at_envelope {
+                            checks.push(line("envelope", CheckOutcome::WouldRefuse(refusal)));
+                            checks.push(line("content", not_evaluated("envelope unreadable")));
+                        } else {
+                            checks.push(line("envelope", CheckOutcome::Ok("readable".to_string())));
+                            checks.push(line("content", CheckOutcome::WouldRefuse(refusal)));
+                        }
+                        for step in DOCUMENT_STEPS.into_iter().skip(2) {
+                            checks.push(line(step, not_evaluated("no readable content")));
+                        }
+                        DryDoc::Unreadable
+                    }
+                    TipRead::Read(read) => {
+                        checks.push(line("envelope", CheckOutcome::Ok("readable".to_string())));
+                        checks.push(line(
+                            "content",
+                            CheckOutcome::Ok(format!(
+                                "{} bytes, sha256 {}",
+                                read.content_len,
+                                hex_lower(&read.seed)
+                            )),
+                        ));
+                        let shown = |v: Option<String>| v.unwrap_or_else(|| "-".to_string());
+                        checks.push(line(
+                            "fields",
+                            CheckOutcome::Ok(format!(
+                                "kind {}, Z number {}, local number {}, date {}",
+                                read.tip.kind,
+                                shown(read.summary.z_no.map(|n| n.to_string())),
+                                shown(read.tip.di.map(|n| n.to_string())),
+                                shown(read.summary.ts.as_deref().map(bounded_number)),
+                            )),
+                        ));
+                        let (fn_ok, tn_ok) = read.ours(fiscal_number, tax_number);
+                        let pair = |found: &Option<String>, ours: String| {
+                            format!("{} = this register's {ours}", shown(found.clone()))
+                        };
+                        checks.push(line(
+                            "register (FN)",
+                            if fn_ok {
+                                CheckOutcome::Ok(pair(
+                                    &read.tip.fiscal_number,
+                                    bounded_number(fiscal_number),
+                                ))
+                            } else {
+                                CheckOutcome::WouldRefuse(read.foreign(fiscal_number, tax_number))
+                            },
+                        ));
+                        checks.push(line(
+                            "taxpayer (TN)",
+                            if tn_ok {
+                                CheckOutcome::Ok(pair(&read.tip.tn_digits, bounded_number(tax_number)))
+                            } else {
+                                CheckOutcome::WouldRefuse(read.foreign(fiscal_number, tax_number))
+                            },
+                        ));
+                        checks.push(line(
+                            "latest document kind",
+                            if read.summary.c_type.as_deref() == Some("109") {
+                                CheckOutcome::WouldRefuse(Refused::OfflineSessionOnServer)
+                            } else {
+                                CheckOutcome::Ok("not an offline session's BEGIN".to_string())
+                            },
+                        ));
+                        DryDoc::Read(read)
+                    }
+                }
+            }
         },
-        "server_status": server_status,
-        "ledger": {
-            "documents": facts.documents,
-            "max_lnd": facts.max_lnd,
-            "lnd_at_write": facts.next_lnd,
+    };
+
+    // What the seed and the Z counter would become.
+    let seed_now = facts
+        .as_ref()
+        .map(|f| f.seed.as_ref().map(|s| hex_lower(&s[..])).unwrap_or_else(|| "none".into()))
+        .unwrap_or_else(|| "no node state".into());
+    let in_step = matches!((&doc, &facts), (DryDoc::Read(r), Some(f)) if f.seed == Some(r.seed));
+    checks.push(line(
+        "seed",
+        match &doc {
+            DryDoc::Read(read) if in_step => {
+                CheckOutcome::Ok(format!("already {} — in step", hex_lower(&read.seed)))
+            }
+            DryDoc::Read(read) => CheckOutcome::Ok(format!(
+                "would become {} (now {seed_now})",
+                hex_lower(&read.seed)
+            )),
+            DryDoc::Genesis => CheckOutcome::Ok(format!("stays {seed_now} — nothing to adopt")),
+            DryDoc::NotAnswered | DryDoc::Unreadable => not_evaluated("no readable document"),
         },
-        "witness_written": adopted.witness_written,
-        "z_counter": {
-            "before": adopted.z_before,
-            "after": adopted.z_after,
-            "source": adopted.z_source,
+    ));
+    let tip_z_no = match &doc {
+        DryDoc::Read(read) => read.summary.z_no,
+        _ => None,
+    };
+    checks.push(line(
+        "Z counter",
+        match &facts {
+            None => not_evaluated("no node state"),
+            Some(f) => {
+                let z = z_move(f.next_z, tip_z_no, opts.next_z_number);
+                CheckOutcome::Ok(if z.after == z.before {
+                    format!("stays {}", z.before)
+                } else {
+                    format!("would become {} (now {}, from the {})", z.after, z.before, z.source)
+                })
+            }
         },
-        "mode_before": "ONLINE",
-        "mode_after": "ONLINE",
-    })
+    ));
+
+    // The verdict.
+    let mut codes: Vec<&'static str> = Vec::new();
+    for check in &checks {
+        if let CheckOutcome::WouldRefuse(refusal) = &check.outcome {
+            if !codes.contains(&refusal.code()) {
+                codes.push(refusal.code());
+            }
+        }
+    }
+    let verdict = if !codes.is_empty() {
+        DryRunVerdict::WouldRefuse(codes)
+    } else if let Err(not_asked) = status.as_ref().and(last.as_ref().map(|_| ())) {
+        DryRunVerdict::NotAnswered(not_asked.clone())
+    } else {
+        match doc {
+            DryDoc::Genesis => DryRunVerdict::Genesis,
+            DryDoc::Read(_) if in_step => DryRunVerdict::AlreadyInStep,
+            DryDoc::Read(_) => DryRunVerdict::WouldAdopt,
+            // Not reached: an unreadable document has its refusing line, an unanswered
+            // question is handled above.
+            DryDoc::Unreadable | DryDoc::NotAnswered => {
+                DryRunVerdict::WouldRefuse(vec!["ADOPT_TIP_UNREADABLE"])
+            }
+        }
+    };
+    Ok(DryRun { checks, verdict })
 }
 
 /// S2 — the tax service holds no document of the register: one INFO row, once per register.
@@ -759,7 +1758,8 @@ async fn confirm_chain_start(
 
 /// Whether the maintenance page offers the adoption: the register is `ONLINE`, its shift is
 /// closed here, and its ledger never issued a document. Read-only; the action itself re-checks
-/// everything.
+/// everything. Reads only the rows that CAN be issued (an offline number or a server number) and
+/// stops at the first issued one.
 pub async fn offered(pool: &SqlitePool, fiscal_number: &str) -> sqlx::Result<bool> {
     let node: Option<(String, String)> =
         sqlx::query_as("SELECT mode, shift_state FROM node_state WHERE fiscal_number = ?")
@@ -772,14 +1772,18 @@ pub async fn offered(pool: &SqlitePool, fiscal_number: &str) -> sqlx::Result<boo
     if mode != "ONLINE" || shift_state != "CLOSED" {
         return Ok(false);
     }
-    let docs: Vec<(String, Option<i64>, Option<String>)> = sqlx::query_as(
+    // `is_issued` needs an offline number or a non-empty server number: only those rows can be.
+    let mut candidates = sqlx::query_as::<_, (String, Option<i64>, Option<String>)>(
         "SELECT state, offline_fiscal_no, server_fiscal_no FROM fiscal_documents \
-         WHERE fiscal_number = ?",
+         WHERE fiscal_number = ? AND (offline_fiscal_no IS NOT NULL \
+               OR (server_fiscal_no IS NOT NULL AND server_fiscal_no <> ''))",
     )
     .bind(fiscal_number)
-    .fetch_all(pool)
-    .await?;
-    Ok(!docs
-        .iter()
-        .any(|(state, ofn, sfn)| fiscal_documents::is_issued(state, *ofn, sfn.as_deref())))
+    .fetch(pool);
+    while let Some((state, offline_fiscal_no, server_fiscal_no)) = candidates.try_next().await? {
+        if fiscal_documents::is_issued(&state, offline_fiscal_no, server_fiscal_no.as_deref()) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }

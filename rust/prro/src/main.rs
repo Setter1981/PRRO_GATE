@@ -159,7 +159,9 @@ enum AdminCmd {
     /// — and continues the chain of signatures from that document, so the first shift open is
     /// accepted. Refused while the tax service reports a shift open (close it with a Z report in
     /// the program that opened it) or an unfinished offline session. Runs while the service runs
-    /// (the service does it), with the register's own key and tax-service address.
+    /// (the service does it), with the register's own key and tax-service address, or with the
+    /// service stopped — also on a database the service has not started with yet (after
+    /// `migrate`, `add-fn`, `add-operator`): the adoption creates the register's initial state.
     AdoptRegister {
         #[arg(long)]
         config: PathBuf,
@@ -171,6 +173,12 @@ enum AdminCmd {
         /// report, its number + 1 is taken anyway. The Z counter is only ever raised.
         #[arg(long)]
         next_z_number: Option<String>,
+        /// Check without writing: every check the adoption makes — the register here, the tax
+        /// service's status, each step of reading its latest document (envelope, content,
+        /// fields, register and taxpayer), what the seed and the Z counter would become — one
+        /// line each, then the verdict. Writes nothing at all; exits as the real run would.
+        #[arg(long)]
+        dry_run: bool,
     },
 
     /// Ask the tax service's command API about a register — READ-ONLY, nothing changes there or
@@ -1093,12 +1101,14 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 config,
                 fiscal_number,
                 next_z_number,
+                dry_run,
             } => {
                 ledger_action(
                     &config,
                     ActionRequest::AdoptRegister {
                         fiscal_number,
                         next_z_number,
+                        dry_run,
                     },
                     None,
                 )

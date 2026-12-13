@@ -34,7 +34,9 @@ use prro::db::repositories::ingress_inbox::{self as inbox, InboxRow, NewInboxEnt
 use prro::db::repositories::{fiscal_number_config as fn_repo, fiscal_number_config::NewFnConfig};
 use prro::db::tx::with_immediate;
 use prro::operator_actions::{ActionRequest, OperatorAction};
-use prro::services::reconciliation::adopt::{z_counter_after, Adopted, Refused};
+use prro::services::reconciliation::adopt::{
+    z_counter_after, Adopted, CheckOutcome, DryRun, DryRunVerdict, Refused, TaxService, ZMove,
+};
 use prro::services::reconciliation::{ReconciliationRuntime, RuntimeView};
 use prro::services::write_path::inline;
 use prro::services::write_path::stage_sign::SigningContext;
@@ -204,6 +206,19 @@ struct Stand {
 /// A fresh database with the register configured, started once (the boot bootstraps its node
 /// state: ONLINE, shift CLOSED, `next_lnd = 1`, no seed). The tax service has no history yet.
 async fn fresh_register() -> Stand {
+    let stand = unstarted_register().await;
+    stand.start().await;
+    assert_eq!(
+        stand.seed().await,
+        None,
+        "fixture: a fresh register has no seed"
+    );
+    stand
+}
+
+/// A fresh database with the register configured and the service never started (`migrate` +
+/// `add-fn`): no `node_state` row.
+async fn unstarted_register() -> Stand {
     let dir = tempfile::tempdir().unwrap();
     let db_path = dir.path().join("adopt.db");
     let db = db_path.display().to_string().replace('\\', "/");
@@ -251,14 +266,11 @@ async fn fresh_register() -> Stand {
         sends,
         idem: AtomicUsize::new(0),
     };
-    stand.start().await;
-    assert_eq!(
-        stand.seed().await,
-        None,
-        "fixture: a fresh register has no seed"
-    );
     stand
 }
+
+/// The address the tests' tax service is recorded under.
+const ENDPOINT: &str = "https://tax.test.invalid:9443";
 
 /// A register that worked under another program: its latest document on the tax service is
 /// `xml` (returned under [`OTHER_ID`]).
@@ -320,7 +332,27 @@ impl Stand {
         next_z: Option<u32>,
     ) -> Result<AdoptRegisterOutcome, AdminError> {
         let _lease = self.app.acquire_fn_gate(FN).await;
-        admin::adopt_register_by(self.pool(), FN, dps, &fn_sign(), None, next_z).await
+        let fs = fn_sign();
+        let tax = TaxService {
+            dps,
+            fn_sign: &fs,
+            endpoint: Some(ENDPOINT),
+        };
+        admin::adopt_register_by(self.pool(), FN, tax, None, next_z).await
+    }
+
+    /// `adopt-register --dry-run` on `dps`: its report.
+    async fn dry_run_with(&self, dps: &dyn DpsChannel, next_z: Option<u32>) -> DryRun {
+        let fs = fn_sign();
+        let tax = TaxService {
+            dps,
+            fn_sign: &fs,
+            endpoint: Some(ENDPOINT),
+        };
+        match admin::dry_run_adopt_register(self.pool(), FN, tax, next_z).await {
+            Ok(AdoptRegisterOutcome::DryRun { report, .. }) => report,
+            other => panic!("expected a dry-run report, got {other:?}"),
+        }
     }
 
     async fn adopted(&self, next_z: Option<u32>) -> Adopted {
@@ -416,14 +448,16 @@ impl Stand {
 
     // ── reads ──
 
+    /// The node's seed (`None` too when there is no node state yet).
     async fn seed(&self) -> Option<Vec<u8>> {
-        sqlx::query_scalar(
+        sqlx::query_scalar::<_, Option<Vec<u8>>>(
             "SELECT last_known_unsigned_xml_sha256 FROM node_state WHERE fiscal_number = ?",
         )
         .bind(FN)
-        .fetch_one(self.pool())
+        .fetch_optional(self.pool())
         .await
         .unwrap()
+        .flatten()
     }
 
     async fn node(&self) -> (String, String, i64, i64) {
@@ -528,8 +562,9 @@ impl Stand {
         sqlx::query(
             "INSERT INTO fiscal_documents(document_id, request_id, fiscal_number, lnd, doc_type, \
                 state, backend_profile_id, transport_profile_id, fs_mode, business_ts, \
-                payload_json, payload_sha256_canonical, server_fiscal_no, offline_fiscal_no) \
-             VALUES (?, ?, ?, ?, ?, ?, 'b', 't', ?, '2026-12-01T10:00:00Z', '{}', ?, ?, ?)",
+                payload_json, payload_sha256_canonical, server_fiscal_no, offline_fiscal_no, \
+                unsigned_xml_sha256) \
+             VALUES (?, ?, ?, ?, ?, ?, 'b', 't', ?, '2026-12-01T10:00:00Z', '{}', ?, ?, ?, ?)",
         )
         .bind(&id[..])
         .bind(&request_id[..])
@@ -545,6 +580,7 @@ impl Stand {
         .bind(&[0u8; 32][..])
         .bind(server_fiscal_no)
         .bind(offline_fiscal_no)
+        .bind(&sha(format!("hand-made {lnd}").as_bytes())[..])
         .execute(self.pool())
         .await
         .unwrap();
@@ -763,6 +799,7 @@ async fn adoption_writes_the_seed_one_witness_and_a_critical_row() {
     assert_eq!(actor, &None, "the command line's actor");
     assert_eq!(p["fiscal_number"], FN);
     assert_eq!(p["asked_by"], "operator");
+    assert_eq!(p["endpoint"], ENDPOINT, "the address asked is recorded");
     assert_eq!(p["dps_last_chk_id"], OTHER_ID);
     assert_eq!(p["adopted_seed"], hex(&sha(&other)));
     assert_eq!(p["previous_seed"], serde_json::Value::Null);
@@ -957,7 +994,51 @@ async fn a_lost_node_state_after_adoption_is_adopted_again_to_the_same_seed() {
         stand.rows("REGISTER_ADOPTED_FROM_TAX_SERVICE").await.len(),
         2
     );
+    assert_eq!(stand.node().await.3, 1, "the latest document is no Z");
     stand.scan_clean("after adopting again").await;
+
+    // The operator's number from the last printed Z, given once the chain is in step.
+    stand.answers(false, true);
+    let raised = stand.adopt(Some(42)).await.expect("in step, Z raised");
+    assert_eq!(
+        raised,
+        AdoptRegisterOutcome::AlreadyInStep {
+            fiscal_number: FN.into(),
+            dps_last_chk_id: OTHER_ID.into(),
+            z_raised: Some(ZMove {
+                before: 1,
+                after: 42,
+                source: "operator"
+            }),
+        }
+    );
+    assert_eq!(stand.node().await.3, 42);
+    stand.scan_clean("after the Z raise").await;
+}
+
+/// The Z number is restored too: a node state lost after adoption from the other program's Z
+/// No. 41 is bootstrapped with the counter at 1; adopting again restores 42.
+#[tokio::test]
+async fn re_adoption_after_a_lost_node_state_restores_the_z_number() {
+    let stand = register_with_history(&other_z(41)).await;
+    stand.answers(false, true);
+    assert_eq!(stand.adopted(None).await.z_after, 42);
+    sqlx::query("DELETE FROM node_state WHERE fiscal_number = ?")
+        .bind(FN)
+        .execute(stand.pool())
+        .await
+        .unwrap();
+    stand.start().await;
+    assert_eq!(stand.node().await.3, 1, "bootstrapped: the counter starts again");
+
+    stand.answers(false, true);
+    let again = stand.adopted(None).await;
+
+    assert_eq!(
+        (again.z_before, again.z_after, again.z_source),
+        (1, 42, "tip_document")
+    );
+    assert_eq!(stand.node().await.3, 42);
 }
 
 /// A request for offline codes as the tax service's latest document: its kind is unknown to the
@@ -974,35 +1055,55 @@ async fn a_code_request_as_the_latest_document_is_adopted() {
     assert_eq!(adopted.adopted_seed, sha(&other));
 }
 
-/// Resting non-issued artifacts (a refused sale, a sale aborted after signing, a cancelled
-/// offline document, a shift open the operator ruled not accepted) do not stop the adoption;
-/// the witness lands above them.
+/// The artifacts real refusals leave — here two first shift opens refused with `-12` and ruled
+/// not accepted, rows with their content hashes, local numbers from the allocator — do not stop
+/// the adoption; the witness lands above them, the oracle is clean, and the next shift open
+/// chains from the adopted seed.
 #[tokio::test]
 async fn non_issued_artifacts_do_not_stop_the_adoption() {
     let other = other_sale();
     let stand = register_with_history(&other).await;
-    stand
-        .hand_doc(
-            1,
-            "SHIFT_OPEN",
-            "REQUIRES_MANUAL_RECONCILIATION",
-            None,
-            None,
-        )
-        .await;
-    stand.hand_doc(2, "SELL", "REJECTED", None, None).await;
-    stand.hand_doc(3, "SELL", "ABORTED", None, None).await;
-    stand.hand_doc(4, "SELL", "CANCELLED", None, Some(7)).await;
-    stand.set_node("next_lnd = 5").await;
+    refused_first_shift_open_ruled_not_accepted(&stand).await;
+    refused_first_shift_open_ruled_not_accepted(&stand).await;
+    let docs = stand.docs().await;
+    assert_eq!(docs.len(), 2);
+    for d in &docs {
+        assert_eq!(d.1, "REQUIRES_MANUAL_RECONCILIATION");
+        assert!(d.3.is_some(), "a real row carries its content hash");
+    }
     stand.answers(false, true);
 
     let adopted = stand.adopted(None).await;
 
     assert_eq!(adopted.adopted_seed, sha(&other));
-    assert_eq!(stand.witnesses().await[0].0, 5, "above every document");
+    assert_eq!(stand.witnesses().await[0].0, 3, "above both documents");
     let p = &stand.rows("REGISTER_ADOPTED_FROM_TAX_SERVICE").await[0].2;
-    assert_eq!(p["ledger"]["documents"], 4);
-    assert_eq!(p["ledger"]["max_lnd"], 4);
+    assert_eq!(p["ledger"]["documents"], 2);
+    assert_eq!(p["ledger"]["max_lnd"], 2);
+    stand.scan_clean("after adoption over the artifacts").await;
+    stand.accepted("SHIFT_OPEN", "SFN-1").await;
+    assert_eq!(stand.docs().await[2].2.as_deref(), Some(&sha(&other)[..]));
+    stand.scan_clean("after the shift open").await;
+}
+
+/// The other resting non-issued states — a refused sale, a sale aborted after signing, a
+/// cancelled offline document — cannot be reached by a real flow on a ledger that never issued
+/// a document with its shift closed, so they are written by hand (content hashes, signed at
+/// genesis, numbered as the allocator would); the adoption admits them too.
+#[tokio::test]
+async fn hand_made_refusal_artifacts_do_not_stop_the_adoption() {
+    let other = other_sale();
+    let stand = register_with_history(&other).await;
+    stand.hand_doc(1, "SELL", "REJECTED", None, None).await;
+    stand.hand_doc(2, "SELL", "ABORTED", None, None).await;
+    stand.hand_doc(3, "SELL", "CANCELLED", None, Some(7)).await;
+    stand.set_node("next_lnd = 4").await;
+    stand.answers(false, true);
+
+    let adopted = stand.adopted(None).await;
+
+    assert_eq!(adopted.adopted_seed, sha(&other));
+    assert_eq!(stand.witnesses().await[0].0, 4, "above every document");
 }
 
 // ═══════════════════════════ idempotency ═══════════════════════════
@@ -1022,9 +1123,14 @@ async fn adopting_twice_writes_nothing_the_second_time() {
         AdoptRegisterOutcome::AlreadyInStep {
             fiscal_number: FN.into(),
             dps_last_chk_id: OTHER_ID.into(),
+            z_raised: None,
         }
     );
     assert_eq!(stand.witnesses().await.len(), 1, "no second witness");
+    assert!(stand
+        .rows("REGISTER_ADOPT_Z_COUNTER_RAISED")
+        .await
+        .is_empty());
     assert_eq!(
         stand.rows("REGISTER_ADOPTED_FROM_TAX_SERVICE").await.len(),
         1
@@ -1076,7 +1182,8 @@ async fn a_register_without_documents_on_the_tax_service_has_nothing_to_adopt() 
     assert_eq!(
         outcome,
         AdoptRegisterOutcome::Genesis {
-            fiscal_number: FN.into()
+            fiscal_number: FN.into(),
+            z_raised: None,
         }
     );
     assert_eq!(stand.seed().await, None);
@@ -1092,7 +1199,8 @@ async fn a_register_without_documents_on_the_tax_service_has_nothing_to_adopt() 
     assert_eq!(
         outcome,
         AdoptRegisterOutcome::Genesis {
-            fiscal_number: FN.into()
+            fiscal_number: FN.into(),
+            z_raised: None,
         }
     );
     assert_eq!(
@@ -1104,6 +1212,27 @@ async fn a_register_without_documents_on_the_tax_service_has_nothing_to_adopt() 
         .rows("REGISTER_ADOPTED_FROM_TAX_SERVICE")
         .await
         .is_empty());
+
+    // The operator's number is honoured on a register without documents too (the same rule).
+    stand.answers(false, true);
+    let outcome = stand.adopt(Some(7)).await.expect("genesis, Z raised");
+    assert_eq!(
+        outcome,
+        AdoptRegisterOutcome::Genesis {
+            fiscal_number: FN.into(),
+            z_raised: Some(ZMove {
+                before: 1,
+                after: 7,
+                source: "operator"
+            }),
+        }
+    );
+    assert_eq!(stand.node().await.3, 7);
+    let raised = stand.rows("REGISTER_ADOPT_Z_COUNTER_RAISED").await;
+    assert_eq!(raised.len(), 1, "{raised:?}");
+    assert_eq!(raised[0].0, "CRITICAL");
+    assert_eq!(raised[0].2["matched_by"], "GENESIS");
+    assert_eq!(stand.seed().await, None, "no seed");
 }
 
 // ═══════════════════════════ the Z counter ═══════════════════════════
@@ -1163,6 +1292,414 @@ async fn the_operators_next_z_number_raises_the_counter_and_is_never_lowered() {
     assert_eq!(p["z_counter"]["source"], "operator");
 }
 
+/// The boundary: a number EQUAL to the counter is accepted (and changes nothing) — only a
+/// number below it is refused.
+#[tokio::test]
+async fn a_next_z_number_equal_to_the_counter_is_accepted() {
+    let stand = register_with_history(&other_sale()).await;
+    stand.set_node("next_z_report_number = 5").await;
+    stand.answers(false, true);
+
+    let adopted = stand.adopted(Some(5)).await;
+
+    assert_eq!(
+        (adopted.z_before, adopted.z_after, adopted.z_source),
+        (5, 5, "unchanged")
+    );
+    assert!(stand.rows("REGISTER_ADOPT_REFUSED").await.is_empty());
+}
+
+/// Item A: the chain already in step — the operator's number is NOT dropped: it raises the
+/// counter in its own write transaction, with a CRITICAL row naming before, after and source,
+/// and the command line says the Z number was raised. A number below the counter is refused
+/// before anything is asked; no number writes nothing new.
+#[tokio::test]
+async fn in_step_the_operators_number_still_raises_the_z_counter() {
+    let stand = register_with_history(&other_sale()).await;
+    stand.answers(false, true);
+    stand.adopted(None).await;
+    assert_eq!(stand.node().await.3, 1);
+
+    stand.answers(false, true);
+    let raised = stand.adopt(Some(42)).await.expect("in step, Z raised");
+
+    let z = ZMove {
+        before: 1,
+        after: 42,
+        source: "operator",
+    };
+    assert_eq!(
+        raised,
+        AdoptRegisterOutcome::AlreadyInStep {
+            fiscal_number: FN.into(),
+            dps_last_chk_id: OTHER_ID.into(),
+            z_raised: Some(z),
+        }
+    );
+    assert_eq!(stand.node().await.3, 42);
+    let rows = stand.rows("REGISTER_ADOPT_Z_COUNTER_RAISED").await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].0, "CRITICAL");
+    assert_eq!(rows[0].2["z_counter"]["before"], 1);
+    assert_eq!(rows[0].2["z_counter"]["after"], 42);
+    assert_eq!(rows[0].2["z_counter"]["source"], "operator");
+    assert_eq!(rows[0].2["dps_last_chk_id"], OTHER_ID);
+    assert_eq!(rows[0].2["endpoint"], ENDPOINT);
+    assert!(stand.rows("REGISTER_ADOPT_NOTHING_TO_DO").await.is_empty());
+    assert_eq!(stand.witnesses().await.len(), 1, "the chain untouched");
+    let line = &prro::operator_actions::report(
+        "adopt-register",
+        &Ok(prro::operator_actions::ActionOutcome::RegisterAdopted(raised)),
+    )
+    .stdout[0];
+    assert!(
+        line.contains("next_z_report_number=42 (raised from 1, z_source=operator)")
+            && line.contains("only the Z number was raised"),
+        "{line}"
+    );
+    stand.scan_clean("after the Z raise").await;
+
+    // Below the counter: refused before anything is asked.
+    let status_calls = stand.dps.status_calls();
+    let lower = stand.adopt(Some(10)).await;
+    assert_eq!(stand.dps.status_calls(), status_calls, "nothing asked");
+    match lower {
+        Err(AdminError::AdoptRefused { refusal, .. }) => {
+            assert_eq!(refusal.code(), "ADOPT_NEXT_Z_NUMBER_TOO_LOW")
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(stand.node().await.3, 42);
+
+    // No number: nothing new.
+    stand.answers(false, true);
+    let again = stand.adopt(None).await.expect("in step");
+    assert_eq!(
+        again,
+        AdoptRegisterOutcome::AlreadyInStep {
+            fiscal_number: FN.into(),
+            dps_last_chk_id: OTHER_ID.into(),
+            z_raised: None,
+        }
+    );
+    assert_eq!(stand.rows("REGISTER_ADOPT_Z_COUNTER_RAISED").await.len(), 1);
+    assert_eq!(stand.node().await.3, 42);
+}
+
+// ═══════════════════════════ a fresh database ═══════════════════════════
+
+/// Item 1: a database the service never started with (`migrate` + `add-fn`) is adopted in one
+/// step: the adopting transaction creates the initial node state with the boot's own
+/// initialiser (its `NODE_STATE_INITIALISED` row), then the seed. The next start takes the
+/// already-initialised path and keeps the seed and the Z counter; the first shift open is
+/// accepted, a restart ends in `TIP_GUARD_OK`, the oracle is clean.
+#[tokio::test]
+async fn a_fresh_database_is_adopted_in_one_step() {
+    let other = other_z(41);
+    let stand = unstarted_register().await;
+    stand.history(OTHER_ID, &other);
+    assert_eq!(node_state_rows(stand.pool()).await, 0, "fixture: never started");
+    stand.answers(false, true);
+
+    let adopted = stand.adopted(None).await;
+
+    assert_eq!(adopted.adopted_seed, sha(&other));
+    assert_eq!(adopted.previous_seed, None);
+    assert_eq!((adopted.z_before, adopted.z_after), (1, 42));
+    assert_eq!(node_state_rows(stand.pool()).await, 1, "created by the adoption");
+    let initialised = stand.rows("NODE_STATE_INITIALISED").await;
+    assert_eq!(initialised.len(), 1, "{initialised:?}");
+    assert_eq!(initialised[0].2["branch"], "a", "the boot's own row");
+    assert_eq!(
+        stand.witnesses().await,
+        vec![(1, sha(&other).to_vec(), "ADOPTED".to_string())]
+    );
+    stand.scan_clean("after the adoption").await;
+
+    stand.start().await;
+
+    assert_eq!(
+        stand.rows("NODE_STATE_INITIALISED").await.len(),
+        1,
+        "the start does not initialise again"
+    );
+    assert_eq!(stand.rows("NODE_STATE_BOOT_IDEMPOTENT").await.len(), 1);
+    assert_eq!(stand.seed().await.as_deref(), Some(&sha(&other)[..]), "seed kept");
+    let (mode, shift_state, next_lnd, next_z) = stand.node().await;
+    assert_eq!(
+        (mode.as_str(), shift_state.as_str(), next_lnd, next_z),
+        ("ONLINE", "CLOSED", 1, 42),
+        "the Z counter kept"
+    );
+
+    stand.accepted("SHIFT_OPEN", "SFN-1").await;
+    assert_eq!(stand.docs().await[0].2.as_deref(), Some(&sha(&other)[..]));
+    stand.last_chk_answers_latest();
+    stand.start().await;
+    assert_eq!(stand.rows("TIP_GUARD_OK").await.len(), 1);
+    assert_eq!(stand.node().await.0, "ONLINE");
+    stand.scan_clean("after the restart").await;
+}
+
+/// Item 1: a refusal on a fresh database leaves NO node state (it is created only by the
+/// transaction that adopts); the next start initialises normally, and adopting after it works.
+#[tokio::test]
+async fn a_refusal_on_a_fresh_database_creates_no_node_state() {
+    let other = other_sale();
+    let stand = unstarted_register().await;
+    stand.history(OTHER_ID, &other);
+    stand.answers(true, true);
+
+    let refused = stand.adopt(None).await;
+
+    assert_refused(&stand, refused, "ADOPT_SHIFT_OPEN_ON_SERVER").await;
+    assert_eq!(node_state_rows(stand.pool()).await, 0, "nothing created");
+    assert!(stand.rows("NODE_STATE_INITIALISED").await.is_empty());
+
+    stand.start().await;
+    assert_eq!(stand.rows("NODE_STATE_INITIALISED").await.len(), 1, "the start initialises");
+    assert_eq!(stand.seed().await, None);
+
+    stand.answers(false, true);
+    assert_eq!(stand.adopted(None).await.adopted_seed, sha(&other));
+}
+
+// ═══════════════════════════ the dry run ═══════════════════════════
+
+/// The database's change counter, read on a connection of its own: any commit by another
+/// connection moves it.
+async fn data_version(conn: &mut sqlx::SqliteConnection) -> i64 {
+    sqlx::query_scalar("PRAGMA data_version")
+        .fetch_one(conn)
+        .await
+        .unwrap()
+}
+
+async fn audit_rows(pool: &SqlitePool) -> i64 {
+    sqlx::query_scalar("SELECT COUNT(*) FROM audit_log")
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+fn outcome_of<'a>(report: &'a DryRun, check: &str) -> &'a CheckOutcome {
+    &report
+        .checks
+        .iter()
+        .find(|c| c.check == check)
+        .unwrap_or_else(|| panic!("no line {check:?} in {report:#?}"))
+        .outcome
+}
+
+fn refuses(report: &DryRun, check: &str, code: &str) {
+    match outcome_of(report, check) {
+        CheckOutcome::WouldRefuse(refusal) => assert_eq!(refusal.code(), code, "{check}"),
+        other => panic!("{check}: expected {code}, got {other:?}"),
+    }
+}
+
+fn ok_with(report: &DryRun, check: &str, words: &str) {
+    match outcome_of(report, check) {
+        CheckOutcome::Ok(found) => assert!(found.contains(words), "{check}: {found}"),
+        other => panic!("{check}: expected ok, got {other:?}"),
+    }
+}
+
+fn not_evaluated(report: &DryRun, check: &str) {
+    assert!(
+        matches!(outcome_of(report, check), CheckOutcome::NotEvaluated(_)),
+        "{check}: {:?}",
+        outcome_of(report, check)
+    );
+}
+
+/// Item 2: the operator's case — a register trading in another program with its shift OPEN on
+/// the tax service, on a database the service never started with. The dry run does not stop at
+/// the open shift: it reads the latest document to the end (envelope, content with its length
+/// and hash, the fields, both register / taxpayer pairs), says what the seed and the Z counter
+/// would become, and gives the verdict. It writes nothing — no node state, no audit row, no
+/// commit at all — and holds no write lock while it asks.
+#[tokio::test]
+async fn the_dry_run_reads_everything_and_writes_nothing() {
+    let other = other_z(41);
+    let stand = unstarted_register().await;
+    stand.history(OTHER_ID, &other);
+    stand.answers(true, true);
+    let probe = LockProbe::new(Arc::clone(&stand.dps), &stand.db_path).await;
+    let mut observer = {
+        use sqlx::ConnectOptions;
+        sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(&stand.db_path)
+            .connect()
+            .await
+            .unwrap()
+    };
+    let version = data_version(&mut observer).await;
+    let audits = audit_rows(stand.pool()).await;
+
+    let report = stand.dry_run_with(&probe, None).await;
+
+    ok_with(&report, "node state", "none yet");
+    ok_with(&report, "mode", "ONLINE");
+    ok_with(&report, "shift (here)", "closed");
+    refuses(&report, "shift (tax service)", "ADOPT_SHIFT_OPEN_ON_SERVER");
+    ok_with(&report, "offline (tax service)", "online");
+    ok_with(&report, "lastChk", OTHER_ID);
+    ok_with(&report, "envelope", "readable");
+    ok_with(
+        &report,
+        "content",
+        &format!("{} bytes, sha256 {}", other.len(), hex(&sha(&other))),
+    );
+    ok_with(&report, "fields", "kind Z(NO=41), Z number 41, local number 18, date 20261212120000");
+    ok_with(&report, "register (FN)", &format!("{FN} = this register's {FN}"));
+    ok_with(&report, "taxpayer (TN)", &format!("{TN} = this register's {TN}"));
+    ok_with(&report, "latest document kind", "not an offline session's BEGIN");
+    ok_with(&report, "seed", &format!("would become {} (now none)", hex(&sha(&other))));
+    ok_with(&report, "Z counter", "would become 42 (now 1, from the tip_document)");
+    assert_eq!(
+        report.verdict,
+        DryRunVerdict::WouldRefuse(vec!["ADOPT_SHIFT_OPEN_ON_SERVER"])
+    );
+    assert_eq!(report.exit_code(), 64);
+
+    assert_eq!(data_version(&mut observer).await, version, "nothing committed");
+    assert_eq!(audit_rows(stand.pool()).await, audits, "no audit row");
+    assert_eq!(node_state_rows(stand.pool()).await, 0, "no node state");
+    assert!(
+        probe.locked_at.lock().unwrap().is_empty(),
+        "a write lock during: {:?}",
+        probe.locked_at.lock().unwrap()
+    );
+    assert_eq!(stand.dps.status_calls(), 1);
+    assert_eq!(stand.last_chk_calls(), 1);
+}
+
+/// Every refusal is listed, in order, and what cannot be evaluated says so: the shift open
+/// here, the register offline on the tax service, an unreadable envelope.
+#[tokio::test]
+async fn the_dry_run_lists_every_refusal_and_what_was_not_evaluated() {
+    let stand = fresh_register().await;
+    stand
+        .peer
+        .history_from_elsewhere(OTHER_ID, b"not a CMS".to_vec(), vec![0x77; 32]);
+    stand.set_node("shift_state = 'OPENED'").await;
+    stand.answers(false, false);
+
+    let report = stand.dry_run_with(stand.dps.as_ref(), None).await;
+
+    refuses(&report, "shift (here)", "ADOPT_SHIFT_OPEN");
+    refuses(&report, "offline (tax service)", "ADOPT_OFFLINE_SESSION_ON_SERVER");
+    refuses(&report, "envelope", "ADOPT_TIP_UNREADABLE");
+    for step in [
+        "content",
+        "fields",
+        "register (FN)",
+        "taxpayer (TN)",
+        "latest document kind",
+        "seed",
+    ] {
+        not_evaluated(&report, step);
+    }
+    assert_eq!(
+        report.verdict,
+        DryRunVerdict::WouldRefuse(vec![
+            "ADOPT_SHIFT_OPEN",
+            "ADOPT_OFFLINE_SESSION_ON_SERVER",
+            "ADOPT_TIP_UNREADABLE"
+        ])
+    );
+    assert!(stand.rows("REGISTER_ADOPT_REFUSED").await.is_empty(), "no row");
+}
+
+/// Item F and the foreign-register report: both pairs are shown, digits only and cut — whatever
+/// the other document carries — in the dry run, the refusal row and the command line.
+#[tokio::test]
+async fn a_foreign_document_shows_both_pairs_bounded() {
+    let junk_fn = format!("4000-000002script{}", "9".repeat(60));
+    let foreign = other_doc(&junk_fn, "87654321", 17, "<C T='0'></C>");
+    let stand = register_with_history(&foreign).await;
+    stand.answers(false, true);
+
+    let report = stand.dry_run_with(stand.dps.as_ref(), None).await;
+
+    let bounded_fn = format!("4000000002{}", "9".repeat(10));
+    match outcome_of(&report, "register (FN)") {
+        CheckOutcome::WouldRefuse(refusal) => {
+            let text = refusal.message();
+            assert!(
+                text.contains(&format!("names register {bounded_fn} and taxpayer 87654321"))
+                    && text.contains(&format!("this register is {FN}, taxpayer {TN}")),
+                "{text}"
+            );
+            assert!(!text.contains("script"), "{text}");
+        }
+        other => panic!("{other:?}"),
+    }
+    refuses(&report, "taxpayer (TN)", "ADOPT_TIP_FOREIGN_REGISTER");
+
+    stand.answers(false, true);
+    let result = stand.adopt(None).await;
+    let cli = result.as_ref().unwrap_err().to_string();
+    assert!(cli.contains(&bounded_fn) && !cli.contains("script"), "{cli}");
+    assert_refused(&stand, result, "ADOPT_TIP_FOREIGN_REGISTER").await;
+    let row = stand.rows("REGISTER_ADOPT_REFUSED").await[0].2.to_string();
+    assert!(
+        !row.contains("script") && !row.contains(&"9".repeat(21)),
+        "{row}"
+    );
+}
+
+/// The other verdicts and their exit codes: would adopt (0), already in step (0), genesis (0),
+/// not answered (75 — unreachable; 77 — refused by the tax service).
+#[tokio::test]
+async fn the_dry_run_verdicts_and_exit_codes() {
+    let other = other_sale();
+    let stand = register_with_history(&other).await;
+    stand.answers(false, true);
+    let report = stand.dry_run_with(stand.dps.as_ref(), Some(3)).await;
+    assert_eq!(report.verdict, DryRunVerdict::WouldAdopt);
+    assert_eq!(report.exit_code(), 0);
+    ok_with(&report, "next Z number given", "3, not below the counter 1");
+    ok_with(&report, "Z counter", "would become 3 (now 1, from the operator)");
+
+    stand.answers(false, true);
+    stand.adopted(None).await;
+    stand.answers(false, true);
+    let report = stand.dry_run_with(stand.dps.as_ref(), None).await;
+    assert_eq!(report.verdict, DryRunVerdict::AlreadyInStep);
+    ok_with(&report, "seed", "in step");
+
+    let genesis = fresh_register().await;
+    genesis.answers(false, true);
+    let report = genesis.dry_run_with(genesis.dps.as_ref(), None).await;
+    assert_eq!(report.verdict, DryRunVerdict::Genesis);
+    not_evaluated(&report, "envelope");
+
+    genesis
+        .dps
+        .push_status(Err(DpsError::Transport("connection reset".into())));
+    genesis.dps.push_last(Err(DpsError::NotFound));
+    let report = genesis.dry_run_with(genesis.dps.as_ref(), None).await;
+    assert!(matches!(report.verdict, DryRunVerdict::NotAnswered(_)), "{report:?}");
+    assert_eq!(report.exit_code(), 75);
+    not_evaluated(&report, "shift (tax service)");
+    ok_with(&report, "lastChk", "genesis");
+
+    genesis.dps.push_status(Ok(status(false, true)));
+    genesis.dps.push_last(Err(DpsError::Server {
+        code: -13,
+        message: "register not registered".into(),
+    }));
+    let report = genesis.dry_run_with(genesis.dps.as_ref(), None).await;
+    assert_eq!(report.exit_code(), 77);
+    assert!(matches!(
+        outcome_of(&report, "lastChk"),
+        CheckOutcome::NotAnswered(_)
+    ));
+    not_evaluated(&report, "envelope");
+}
+
 /// `--next-z-number` is a whole number, 1 or more; blank is none.
 #[test]
 fn the_next_z_number_argument_is_checked() {
@@ -1170,6 +1707,7 @@ fn the_next_z_number_argument_is_checked() {
         ActionRequest::AdoptRegister {
             fiscal_number: FN.into(),
             next_z_number: v.map(str::to_string),
+            dry_run: false,
         }
         .parse()
     };
@@ -1348,10 +1886,14 @@ async fn refused_without_a_wire_call_while_a_shift_row_is_open() {
     assert_refused(&stand, result, "ADOPT_SHIFT_OPEN").await;
 }
 
-/// L0 — the register's node state must exist.
+/// L0 — a node state lost while the ledger has documents is the start's to rebuild (NC-03), not
+/// the adoption's: refused, with that advice, and no node state is created.
 #[tokio::test]
-async fn refused_without_a_wire_call_without_node_state() {
+async fn refused_without_a_wire_call_without_node_state_over_a_ledger() {
     let stand = register_with_history(&other_sale()).await;
+    stand
+        .hand_doc(1, "SELL", "REJECTED", None, None)
+        .await;
     sqlx::query("DELETE FROM node_state WHERE fiscal_number = ?")
         .bind(FN)
         .execute(stand.pool())
@@ -1363,11 +1905,27 @@ async fn refused_without_a_wire_call_without_node_state() {
     stand.no_wire_call();
     match &result {
         Err(AdminError::AdoptRefused { refusal, .. }) => {
-            assert_eq!(refusal.code(), "ADOPT_NO_NODE_STATE")
+            assert_eq!(refusal.code(), "ADOPT_NO_NODE_STATE");
+            assert!(
+                refusal.message().contains(
+                    "start the service: it rebuilds the node state from the ledger"
+                ),
+                "the advice: {}",
+                refusal.message()
+            );
         }
         other => panic!("{other:?}"),
     }
     assert_eq!(stand.rows("REGISTER_ADOPT_REFUSED").await.len(), 1);
+    assert_eq!(node_state_rows(stand.pool()).await, 0, "no node state created");
+}
+
+async fn node_state_rows(pool: &SqlitePool) -> i64 {
+    sqlx::query_scalar("SELECT COUNT(*) FROM node_state WHERE fiscal_number = ?")
+        .bind(FN)
+        .fetch_one(pool)
+        .await
+        .unwrap()
 }
 
 // ═══════════════════════════ the tax service's answers ═══════════════════════════
@@ -1468,14 +2026,38 @@ async fn nothing_is_written_when_the_tax_service_cannot_be_asked() {
         .push_last(Err(DpsError::Transport("connection reset".into())));
     let second = stand.adopt(None).await;
 
-    for result in [first, second] {
+    // The server refusing to answer (a signer not registered): not "try later".
+    stand.dps.push_status(Err(DpsError::Authorization {
+        code: -14,
+        kind: prro::transports::dps::error::AuthorizationKind::FiscalNumberNotRegistered,
+        message: "signer not registered".into(),
+    }));
+    let third = stand.adopt(None).await;
+
+    for (result, question) in [(first, "statusRro"), (second, "lastChk")] {
         let err = result.unwrap_err();
-        assert!(
-            matches!(err, AdminError::AdoptUnavailable { .. }),
-            "{err:?}"
-        );
         assert_eq!(err.exit_code(), 75);
+        let text = err.to_string();
+        assert!(text.contains("could not be reached"), "{text}");
+        assert!(text.contains("try again later"), "{text}");
+        assert!(text.contains(question), "{text}");
     }
+    let err = third.unwrap_err();
+    assert_eq!(err.exit_code(), 77);
+    let text = err.to_string();
+    assert!(text.contains("refused to answer"), "{text}");
+    assert!(text.contains("trying again will not help"), "{text}");
+    assert!(!text.contains("try again later"), "{text}");
+
+    // One WARNING row each, with the class; nothing else.
+    let rows = stand.rows("REGISTER_ADOPT_NOT_ASKED").await;
+    assert_eq!(rows.len(), 3, "{rows:?}");
+    assert!(rows.iter().all(|r| r.0 == "WARNING"));
+    let classes: Vec<&str> = rows.iter().map(|r| r.2["class"].as_str().unwrap()).collect();
+    assert_eq!(classes, vec!["TRANSPORT", "TRANSPORT", "REFUSED_BY_SERVER"]);
+    assert_eq!(rows[0].2["question"], "statusRro");
+    assert_eq!(rows[1].2["question"], "lastChk");
+    assert_eq!(rows[0].2["endpoint"], ENDPOINT);
     assert_eq!(stand.seed().await, None);
     assert!(stand.witnesses().await.is_empty());
     for event in [
@@ -1556,6 +2138,13 @@ async fn a_seed_moved_during_the_questions_rolls_the_transaction_back() {
         stand.seed().await,
         Some(vec![0x99; 32]),
         "the other writer's seed stays"
+    );
+    let aborted = stand.rows("REGISTER_ADOPT_ABORTED").await;
+    assert_eq!(aborted.len(), 1, "the breach leaves a row: {aborted:?}");
+    assert_eq!(aborted[0].0, "CRITICAL");
+    assert!(
+        aborted[0].2["error"].as_str().unwrap().contains("moved"),
+        "{aborted:?}"
     );
     assert!(stand.witnesses().await.is_empty());
     assert!(stand
