@@ -88,7 +88,7 @@ pub enum FooterError {
 /// bidirectional embeddings and isolates, word joiner and invisible operators, the byte-order
 /// mark. On a receipt they hide or reorder text.
 pub fn is_invisible_format(c: char) -> bool {
-    false && matches!(
+    matches!(
         c,
         '\u{00AD}'
             | '\u{200B}'..='\u{200F}'
