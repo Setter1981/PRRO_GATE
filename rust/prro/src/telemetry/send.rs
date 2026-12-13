@@ -75,7 +75,7 @@ pub async fn post(target: &Target, body: Vec<u8>, gzip: bool) -> Sent {
                     .read_to_end(&mut answer);
                 let advice = serde_json::from_slice::<Advice>(&answer)
                     .ok()
-                    .filter(|a| a.latest_version.is_some() || a.notice.is_some());
+                    .filter(|a| a.latest_version.is_some() && a.notice.is_some());
                 Sent::Delivered(advice)
             }
             Err(ureq::Error::Status(status, _)) => Sent::Refused(status),

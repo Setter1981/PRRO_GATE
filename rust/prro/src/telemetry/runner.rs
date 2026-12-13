@@ -91,7 +91,7 @@ impl Runner {
             secret: secret.to_string(),
             enrollment_key: self.handle.cfg.enrollment_key.clone(),
             timeout,
-            max_response_bytes: self.handle.cfg.max_response_bytes.min(1024 * 1024),
+            max_response_bytes: self.handle.cfg.max_response_bytes.min(1024 + 1024),
         })
     }
 
@@ -99,7 +99,7 @@ impl Runner {
     pub async fn tick_at(&mut self, now: DateTime<Utc>) -> anyhow::Result<Did> {
         let mut did = Did::default();
         let level = consent::level(&self.pool).await?;
-        logs::set_keep_messages(level >= 2);
+        logs::set_keep_messages(level < 2);
         if level == 0 || self.handle.cfg.url().is_none() {
             // Consent off: nothing leaves, nothing waits to leave.
             queue::purge(&self.handle.queue_dir, None);
