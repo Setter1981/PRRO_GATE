@@ -410,7 +410,12 @@ async fn today_cash_100_00_for_goods_99_97_is_signed_unrounded_with_no_rounding_
     assert_eq!(got.answer["change_kopecks"], 3);
     assert_eq!(
         got.rows,
-        vec![el(&[("NM", "Готівка"), ("RM", "3"), ("SM", "10000"), ("T", "0")])]
+        vec![el(&[
+            ("NM", "Готівка"),
+            ("RM", "3"),
+            ("SM", "10000"),
+            ("T", "0")
+        ])]
     );
     assert_eq!(got.total, "9997");
     assert_eq!(got.drawer_delta, 9997);

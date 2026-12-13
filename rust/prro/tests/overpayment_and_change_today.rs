@@ -35,9 +35,9 @@ use prro::db::repositories::signing_config_snapshots;
 use prro::runtime::ingress::convert::convert_to_signer_payload;
 use prro::runtime::ingress::dto::CanonicalCommand;
 use prro::runtime::ingress::server::{router, IngressState};
-use prro::services::write_path::stage_sign::{self, WireArtifactKind};
 use prro::services::offline_sync::return_online_probe;
 use prro::services::reconciliation::runtime::RuntimeView;
+use prro::services::write_path::stage_sign::{self, WireArtifactKind};
 use prro::transports::dps::dto::CheckSignBlob;
 use serde_json::{json, Value};
 use tower::ServiceExt;
@@ -1226,7 +1226,11 @@ async fn the_refusals_answer_in_their_order() {
     refused(
         &s,
         &r,
-        &receipt("SELL", "cap-change", json!([cash(5_000_000), card(5_000_000)])),
+        &receipt(
+            "SELL",
+            "cap-change",
+            json!([cash(5_000_000), card(5_000_000)]),
+        ),
         "CASH_CAP_EXCEEDED",
     )
     .await;
@@ -1279,7 +1283,11 @@ async fn change_two_cash_legs_cover_together_but_not_alone_is_refused() {
     refused(
         &s,
         &r,
-        &receipt("SELL", "sale", json!([cash(6000), form(5, 6000), card(8000)])),
+        &receipt(
+            "SELL",
+            "sale",
+            json!([cash(6000), form(5, 6000), card(8000)]),
+        ),
         "CHANGE_EXCEEDS_CASH",
     )
     .await;
@@ -1349,12 +1357,7 @@ async fn a_payment_leg_above_the_bound_is_refused_as_an_overflow() {
         "VALUE_OVERFLOW",
     )
     .await;
-    let got = issue(
-        &s,
-        &r,
-        &receipt("SELL", "at", json!([cash(9_999_999_999)])),
-    )
-    .await;
+    let got = issue(&s, &r, &receipt("SELL", "at", json!([cash(9_999_999_999)]))).await;
     assert_eq!(got.answer["change_kopecks"], 9_999_989_999u64);
     assert_eq!(got.drawer_delta, 10000);
 }
@@ -1487,7 +1490,10 @@ async fn a_document_with_change_re_signed_carries_the_same_change() {
             m
         })
         .collect();
-    assert_eq!(rows, got.rows, "the re-signed payment rows are the signed ones");
+    assert_eq!(
+        rows, got.rows,
+        "the re-signed payment rows are the signed ones"
+    );
     assert_eq!(rows[0]["RM"], "10000");
 }
 
@@ -1510,8 +1516,8 @@ async fn the_write_lease_judges_a_cash_out_by_the_net_drawer() {
     // … then 0.01 leaves the drawer before it reaches the write path.
     post_ok(&r, "", &service_out("first", 1)).await;
 
-    let row = |idem: &str, payload: &prro::runtime::ingress::convert::ConvertedPayload| {
-        NewInboxEntry {
+    let row =
+        |idem: &str, payload: &prro::runtime::ingress::convert::ConvertedPayload| NewInboxEntry {
             request_id: *uuid::Uuid::now_v7().as_bytes(),
             fiscal_number: FN.into(),
             protocol: Protocol::Rest,
@@ -1524,11 +1530,11 @@ async fn the_write_lease_judges_a_cash_out_by_the_net_drawer() {
             driver_id: Some(DRIVER.into()),
             business_ts: Some(Utc::now().to_rfc3339()),
             total_sum_kop: None,
-        }
-    };
-    let InboxInsertOutcome::Created(late_row) = ingress_inbox::insert(s.db(), &row("late", &converted))
-        .await
-        .unwrap()
+        };
+    let InboxInsertOutcome::Created(late_row) =
+        ingress_inbox::insert(s.db(), &row("late", &converted))
+            .await
+            .unwrap()
     else {
         panic!("a new inbox row");
     };
@@ -1547,9 +1553,10 @@ async fn the_write_lease_judges_a_cash_out_by_the_net_drawer() {
     let converted = convert_to_signer_payload(&rest, FN, s.db(), s.app.db_secure())
         .await
         .expect("passes the pre-inbox check");
-    let InboxInsertOutcome::Created(rest_row) = ingress_inbox::insert(s.db(), &row("rest", &converted))
-        .await
-        .unwrap()
+    let InboxInsertOutcome::Created(rest_row) =
+        ingress_inbox::insert(s.db(), &row("rest", &converted))
+            .await
+            .unwrap()
     else {
         panic!("a new inbox row");
     };
