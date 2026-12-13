@@ -348,7 +348,11 @@ async fn audit(pool: &SqlitePool, event_type: &str) -> Vec<String> {
 async fn pin_first_shift_open_refused_dead_ends_the_register() {
     let s = refused(false, -2).await;
     assert_eq!(s.lnd, 1);
-    assert_eq!(s.dps.sends(), 1, "the SHIFT_OPEN reached the tax service once");
+    assert_eq!(
+        s.dps.sends(),
+        1,
+        "the SHIFT_OPEN reached the tax service once"
+    );
     let rejected = audit(s.app.db(), "STAGE_SEND_REJECTED").await;
     assert_eq!(rejected.len(), 1);
     assert!(rejected[0].contains("\"retry_class\":\"TerminalReject\""));
@@ -430,7 +434,10 @@ async fn refused(history: bool, code: i32) -> Stuck {
     dps.refuse_next(FN, code);
     let answer = drive(&app, &*wp, "SHIFT_OPEN", "open-1").await;
     // Decision 2: the refused-SELL answer, carrying the server's code and text.
-    assert_eq!((answer.status, answer.code.as_str()), (422, "FISCAL_REJECTED"));
+    assert_eq!(
+        (answer.status, answer.code.as_str()),
+        (422, "FISCAL_REJECTED")
+    );
     assert_eq!(
         answer.message,
         format!("DPS rejected the receipt (tax service code {code}: {REFUSAL_TEXT})")
@@ -439,7 +446,10 @@ async fn refused(history: bool, code: i32) -> Stuck {
     // quarantined, the register without an active shift.
     let (node_shift, current, next_lnd, seed) = node(pool).await;
     assert_eq!((node_shift.as_str(), current), ("CLOSED", None));
-    assert_eq!(seed, seed_before, "a pre-SENT refusal does not move the seed");
+    assert_eq!(
+        seed, seed_before,
+        "a pre-SENT refusal does not move the seed"
+    );
     let lnd = next_lnd - 1;
     assert_eq!(
         docs(pool).await.last().cloned(),
