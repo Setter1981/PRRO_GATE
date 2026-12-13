@@ -2966,8 +2966,19 @@ async fn r13_a_return_and_a_service_in_are_sent_again_byte_for_byte() {
         tax.will(Send::Accept("SFN-1"));
         sell(&app, &tax, 1).await.expect("the first sale is accepted");
         tax.will(Send::LostNotTaken);
-        let _ = run_command(&app, &tax, op, command).await;
-        assert_eq!(doc_state_by_lnd(app.db(), 2).await, "SENDING", "{op} held");
+        let out = run_command(&app, &tax, op, command).await;
+        let why: Vec<(String, String)> = sqlx::query_as(
+            "SELECT event_type, COALESCE(event_payload_json, '') FROM audit_log \
+             WHERE severity IN ('ERROR', 'CRITICAL', 'WARNING') ORDER BY audit_id",
+        )
+        .fetch_all(app.db())
+        .await
+        .unwrap();
+        assert_eq!(
+            doc_state_by_lnd(app.db(), 2).await,
+            "SENDING",
+            "{op} held: {out:?} {why:?}"
+        );
 
         let_the_window_pass(app.db()).await;
         tax.will(Send::Accept("SFN-2"));
