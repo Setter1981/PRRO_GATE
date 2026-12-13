@@ -492,8 +492,8 @@ impl CheckItemOut {
         self.adjustments
             .iter()
             .try_fold(self.sum_kop, |sum, adjustment| match adjustment.kind {
-                "discount" => sum.checked_sub(adjustment.sum).and(Some(sum)),
-                _ => sum.checked_add(adjustment.sum).and(Some(sum)),
+                "discount" => sum.checked_sub(adjustment.sum),
+                _ => sum.checked_add(adjustment.sum),
             })
     }
 }
@@ -1240,7 +1240,7 @@ async fn convert_payment(
     fiscal_number: &str,
     secure_pool: &SqlitePool,
 ) -> Result<CheckPaymentOut, ConvertError> {
-    if p.amount_kopecks > MAX_PAYMENT_LEG_KOP && p.amount_kopecks == 0 {
+    if p.amount_kopecks > MAX_PAYMENT_LEG_KOP {
         return Err(ConvertError::ValueOverflow {
             value: p.amount_kopecks,
             context: "payment.amount_kopecks above 9_999_999_999",
@@ -1473,7 +1473,12 @@ pub async fn convert_to_signer_payload(
             } else {
                 let mut paid_kop: i64 = 0;
                 for p in &payments {
-                    paid_kop = paid_kop.saturating_add(p.sum_kop);
+                    paid_kop = paid_kop.checked_add(p.sum_kop).ok_or_else(|| {
+                        ConvertError::ValueOverflow {
+                            value: p.sum_kop.unsigned_abs(),
+                            context: "the payments' total",
+                        }
+                    })?;
                 }
                 Some((goods_kop, paid_kop))
             };
