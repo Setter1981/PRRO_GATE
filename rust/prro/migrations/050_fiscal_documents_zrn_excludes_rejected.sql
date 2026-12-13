@@ -30,4 +30,4 @@
 DROP INDEX IF EXISTS ux_fd_fn_zrn;
 CREATE UNIQUE INDEX ux_fd_fn_zrn
     ON fiscal_documents(fiscal_number, z_report_number)
-    WHERE z_report_number IS NOT NULL AND state <> 'REJECTED';
+    WHERE z_report_number IS NOT NULL;
