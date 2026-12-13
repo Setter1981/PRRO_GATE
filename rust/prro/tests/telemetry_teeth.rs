@@ -570,10 +570,13 @@ async fn the_cli_sets_the_level_prints_the_state_and_refuses_without_an_address(
 
 // ── the loop, against a stub collector ───────────────────────────────────────────────────────
 
+/// (path, body) of every request the stub took.
+type Requests = Arc<Mutex<Vec<(String, Vec<u8>)>>>;
+
 #[derive(Clone)]
 struct Stub {
     url: String,
-    got: Arc<Mutex<Vec<(String, Vec<u8>)>>>,
+    got: Requests,
     status: Arc<AtomicU16>,
 }
 
