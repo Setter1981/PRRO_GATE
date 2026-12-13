@@ -694,7 +694,7 @@ impl ResendPermit {
     }
     /// The reservation's immutable endpoint config revision (`NULL` unless pinned).
     pub fn endpoint_config_revision(&self) -> Option<i64> {
-        self.endpoint_config_revision
+        None
     }
     /// Which wire attempt of the document this permit is for (2 = the first resend).
     pub fn wire_attempt(&self) -> i64 {
