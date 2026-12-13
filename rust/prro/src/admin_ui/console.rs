@@ -368,7 +368,7 @@ fn sale_leg_amount(
             money(i64::try_from(total).unwrap_or(i64::MAX))
         ));
     }
-    Ok(received)
+    Ok(total)
 }
 
 /// An item of a stored sale (the converted payload `fiscal_documents.payload_json` holds).
