@@ -2391,14 +2391,12 @@ pub(crate) async fn resend_held(
         ResendVerdict::Accepted { server_fiscal_no } => {
             (None, Some(server_fiscal_no.clone()), None)
         }
-        ResendVerdict::Refused { code, detail } => (*code, None, Some(detail.clone())),
         ResendVerdict::Unanswered { detail } => (None, None, Some(detail.clone())),
         _ => (completion.server_status_code, None, None),
     };
     // A `-12` naming a tip that is NOT ours: the tax service's chain ends somewhere we do not know.
     let foreign_tip = store.is_some() && !matches!(verdict, ResendVerdict::AlreadyHeld);
     let severity = match &verdict {
-        ResendVerdict::Accepted { .. } | ResendVerdict::AlreadyHeld => Severity::Info,
         _ if foreign_tip => Severity::Critical,
         _ => Severity::Warning,
     };
