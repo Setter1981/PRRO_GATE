@@ -74,7 +74,9 @@ pub async fn apply_shift_transition(
 /// (operator-only seam #3, [`shifts::release_from_manual_reconciliation_tx`]) AND the
 /// `node_state` projection mirror, inside the caller's envelope — the same pairing as
 /// [`apply_shift_transition`], for the one move the whitelist deliberately does not hold.
-/// Sole caller: `services::reconciliation::shift_release`.
+/// Callers: `services::reconciliation::shift_release`, and the boot recovery of a shift whose
+/// online Z / close the tax service definitively refused (`boot_phase::recover_refused_close`,
+/// operator decision 2026-12-13).
 pub async fn release_shift_from_manual_reconciliation(
     tx: &mut WriteTxConn<'_>,
     fiscal_number: &str,
