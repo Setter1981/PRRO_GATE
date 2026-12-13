@@ -94,7 +94,11 @@ by **sqlx** with checksum enforcement (`db/mod.rs`): the live set is `001_baseli
 - Document — **14 states** (`prro-domain/src/enums.rs`, CHECK in migration `025`): happy path
   `PREPARED → SIGNED → ENCRYPTED → SENDING → SENT → KVT1 → KVT2 → ACK`. `SENDING` is the ADR-M3-A9
   intent marker written BEFORE the wire send (boot recovers `Sending → ErrorRetryable` with ZERO
-  re-sends — DPS does not deduplicate). M3b Pattern C adds `OFFLINE_LOCAL_ACK` (durable offline
+  re-sends — boot never sends). The only resend is the held resolver's (slice E1a,
+  `held_resolution.rs`): the SAME stored bytes, only when `lastChk` shows the held document's
+  predecessor, at most three wire attempts per document in total; the test server refuses an exact
+  copy of a document it holds with `-12` naming its own hash, and acceptance still needs the id
+  from `lastChk` or the answer. M3b Pattern C adds `OFFLINE_LOCAL_ACK` (durable offline
   commit, precedes drain). Non-happy terminals: `REJECTED`, `CANCELLED`, `ERROR_RETRYABLE`,
   `REQUIRES_MANUAL_RECONCILIATION`, `ABORTED` (post-sign refusal, never issued).
 - Shift (M3b 9-state expansion per `docs/superpowers/specs/2026-05-17-m3b-shift-state-expansion.md`): `Created → Opening → OpenedLocalPendingDrain → Opened → ClosingLocalPendingDrain → Closing → Closed / RequiresManualReconciliation / Error`. Manual reconciliation is "ЧП из ЧП" (extremely rare per 4-year operator empirics); EscalateManual is reserved for truly unrecoverable cases. **Note (verified 2026-07-30):** the five recovery classes named in the M3b spec (AutoOfflineFallback / TechSupportEscalation / KeyRotationPending / MacReseedRecovery / TechSupportRepair) have **zero occurrences in the Rust source** — they are spec vocabulary, not shipped code. The implemented taxonomy is `RetryClass` in `services/write_path/error_routing.rs`, and an unrecognised DPS code fails **closed** (WrapperBug → `ErrorRetryable` + CRITICAL audit + node `STOP_MODE`); nothing auto-switches to offline.

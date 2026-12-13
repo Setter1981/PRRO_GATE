@@ -68,6 +68,19 @@ pub enum OperatorCompletionError {
     /// CAS produced a non-`Applied` outcome — a stale local projection).
     #[error("shift-state projection failed: {0:?}")]
     ShiftProjectionFailed(TransitionOutcome),
+    /// Slice E1a — a "not accepted" ruling on a transient hold whose newest wire attempt is a
+    /// RESEND still inside its window (open, or started less than
+    /// `held_resolution::HELD_RESEND_MIN_GAP_SECS` ago): the tax service may still take it, and no
+    /// `lastChk` has been asked since. Nothing changed.
+    #[error(
+        "a resend of this document is still inside its window (attempt {attempt}, open={open}); \
+         run check-held after {wait_secs} s and rule on its answer"
+    )]
+    ResendInFlight {
+        attempt: i64,
+        open: bool,
+        wait_secs: i64,
+    },
     /// The repository core refused (stale authority / hold / offline gap-4b boundary / …).
     #[error(transparent)]
     Completion(#[from] delivery_reservation::CompletionError),
@@ -100,19 +113,50 @@ pub async fn complete_operator_resolution_as(
 ) -> Result<CompletionResult, OperatorCompletionError> {
     // 1. The reservation's document + FN (the core re-reads the reservation; this is for the
     //    shift-projection decision, which the core intentionally does NOT make).
-    let res: Option<(Vec<u8>, String)> = sqlx::query_as(
-        "SELECT document_id, fiscal_number FROM delivery_reservation WHERE reservation_id = ?",
+    let res: Option<(Vec<u8>, String, Option<String>)> = sqlx::query_as(
+        "SELECT document_id, fiscal_number, routing_class FROM delivery_reservation \
+         WHERE reservation_id = ?",
     )
     .bind(&reservation_id[..])
     .fetch_optional(&mut **tx)
     .await
     .map_err(|e| OperatorCompletionError::Db(e.to_string()))?;
-    let (doc_id_blob, fiscal_number) = res.ok_or(OperatorCompletionError::ReservationNotFound)?;
+    let (doc_id_blob, fiscal_number, routing_class) =
+        res.ok_or(OperatorCompletionError::ReservationNotFound)?;
     let doc_id_arr: [u8; 16] = doc_id_blob
         .as_slice()
         .try_into()
         .map_err(|_| OperatorCompletionError::Db("document_id != 16 bytes".into()))?;
     let doc_id = DocumentId::from_bytes(doc_id_arr);
+
+    // 1b. Slice E1a — no "not accepted" while a RESEND may still be in flight. Only a transient
+    //     hold can be resent; one with a single (first) attempt is ruled exactly as before.
+    //     `Accepted` is not restricted.
+    let not_accepted = matches!(
+        resolution,
+        OperatorResolution::NotAccepted | OperatorResolution::NotAcceptedOffline
+    );
+    if not_accepted && routing_class.as_deref() == Some("TransientRetry") {
+        let newest = crate::db::repositories::transport_trace::newest_send_tx(tx, doc_id)
+            .await
+            .map_err(|e| OperatorCompletionError::Db(e.to_string()))?;
+        if let Some(n) = newest {
+            let gap = crate::services::reconciliation::held_resolution::HELD_RESEND_MIN_GAP_SECS;
+            let a_resend = n.sends >= 2;
+            // Time alone decides: the tax service can still be taking a send only for so long
+            // after it left. A row left OPEN by a crash (closed by the boot scanner only once it
+            // is a minute old, and only at a start) must not lock the operator out for longer
+            // than the window itself.
+            let in_window = n.age_secs < gap;
+            if a_resend && in_window {
+                return Err(OperatorCompletionError::ResendInFlight {
+                    attempt: n.sends,
+                    open: n.open,
+                    wait_secs: (gap - n.age_secs).max(0),
+                });
+            }
+        }
+    }
 
     // 2. The document family + origin + shift.
     let doc: Option<(DbDocType, Option<DbShiftId>, Option<i64>)> = sqlx::query_as(
