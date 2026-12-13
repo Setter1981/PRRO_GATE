@@ -713,6 +713,9 @@ fn aggregate_zreport(receipts: &[(DocType, String)]) -> Result<ZReportOut, Conve
             // What the form settled: what was handed over less the change given from it.
             // A cash leg whose whole sum was change settles nothing — no row for it.
             let settled_kop = p.sum_kop.saturating_sub(p.rm.unwrap_or(0));
+            if settled_kop == 0 {
+                continue;
+            }
             let key = (p.type_code, p.name);
             let entry = groups.entry(key.clone()).or_insert((0, 0));
             let target = if is_sell { &mut entry.0 } else { &mut entry.1 };
@@ -1423,7 +1426,14 @@ pub async fn convert_to_signer_payload(
                         Some(i) if excess_kop <= payments[i].sum_kop => {
                             payments[i].rm = Some(excess_kop);
                         }
-                        _ => {}
+                        _ => {
+                            change_refusal = Some(ConvertError::ChangeExceedsCash {
+                                goods_kop,
+                                paid_kop,
+                                excess_kop,
+                                cash_kop: from.map_or(0, |i| payments[i].sum_kop),
+                            });
+                        }
                     }
                 }
             }
@@ -1473,7 +1483,7 @@ pub async fn convert_to_signer_payload(
             if let (CommandType::Return, Some((goods_kop, paid_kop))) =
                 (cmd.command_type, owed_and_paid)
             {
-                if paid_kop != goods_kop && goods_kop < 0 {
+                if paid_kop != goods_kop {
                     return Err(ConvertError::ReturnPaymentsMismatch {
                         goods_kop,
                         paid_kop,

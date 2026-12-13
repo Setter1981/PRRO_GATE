@@ -279,7 +279,7 @@ pub async fn resolve_replay(
     // SAME bytes the first answer read it from (`handler.rs`), so a replay states it alike.
     let resolution = match resolution {
         ReplayResolution::Completed(mut answer) => {
-            answer.change_kopecks = None;
+            answer.change_kopecks = super::convert::change_kopecks_of(&replayed.payload_json);
             ReplayResolution::Completed(answer)
         }
         other => other,

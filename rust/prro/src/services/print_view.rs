@@ -642,7 +642,7 @@ async fn receipt_of(
         rounding_kop: None,
         // The change the converter derived for a sale paid above its total — the signed
         // `<M RM>` of its cash leg; that leg's line shows what was handed over (`<M SM>`).
-        change_kop: None,
+        change_kop: change_of(&check.payments),
     })
 }
 

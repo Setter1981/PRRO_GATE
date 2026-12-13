@@ -326,7 +326,7 @@ pub async fn aggregate_shift_cash_tx(
         };
         for p in parsed.payments {
             // Net of the change given from the leg — the same as `aggregate_shift_cash`.
-            let settled = p.sum_kop;
+            let settled = p.settled_kop();
             if p.type_code == "0" && settled > 0 {
                 match doc_type {
                     DocType::Sell => cash_sell = cash_sell.saturating_add(settled),
