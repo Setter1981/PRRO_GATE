@@ -666,7 +666,11 @@ async fn the_adoption_waits_for_the_registers_write_lease() {
     });
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
 
-    assert_eq!(dps.status_calls(), 0, "nothing asked while the lease is held");
+    assert_eq!(
+        dps.status_calls(),
+        0,
+        "nothing asked while the lease is held"
+    );
     assert!(dps.calls().is_empty());
     assert!(!action.is_finished());
     assert_eq!(seed(&stand).await, None);
@@ -744,11 +748,7 @@ impl ChkIncomeService for LocalTaxService {
 }
 
 /// Serve [`LocalTax`] on 127.0.0.1:<free port>: its state, its address, the server task.
-async fn local_tax() -> (
-    Arc<LocalTax>,
-    String,
-    tokio::task::JoinHandle<()>,
-) {
+async fn local_tax() -> (Arc<LocalTax>, String, tokio::task::JoinHandle<()>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
     let state = Arc::new(LocalTax::default());
@@ -818,7 +818,12 @@ async fn the_command_line_with_the_service_stopped_adopts_a_fresh_database() {
     );
     let not_asked = rows(&stand.pool, "REGISTER_ADOPT_NOT_ASKED").await;
     assert_eq!(not_asked.len(), 1, "{not_asked:?}");
-    assert!(not_asked[0].2.contains("\"endpoint\":\"http://127.0.0.1:9\""), "{not_asked:?}");
+    assert!(
+        not_asked[0]
+            .2
+            .contains("\"endpoint\":\"http://127.0.0.1:9\""),
+        "{not_asked:?}"
+    );
     assert_eq!(node_state_rows(&stand).await, 0);
 
     // A tax service that answers.
@@ -843,7 +848,10 @@ async fn the_command_line_with_the_service_stopped_adopts_a_fresh_database() {
     let report = run_alone(&stand, false).await;
     assert_eq!(report.exit_code, 64, "{report:?}");
     assert!(
-        report.stderr.join("\n").contains("ADOPT_SHIFT_OPEN_ON_SERVER"),
+        report
+            .stderr
+            .join("\n")
+            .contains("ADOPT_SHIFT_OPEN_ON_SERVER"),
         "{report:?}"
     );
     assert_eq!(node_state_rows(&stand).await, 0);
@@ -875,8 +883,14 @@ async fn the_command_line_with_the_service_stopped_adopts_a_fresh_database() {
         report.stdout.last().unwrap(),
         "ADMIN_ADOPT_REGISTER DRY_RUN VERDICT would adopt"
     );
-    assert_eq!(node_state_rows(&stand).await, 0, "the dry run created nothing");
-    assert!(rows(&stand.pool, "REGISTER_ADOPTED_FROM_TAX_SERVICE").await.is_empty());
+    assert_eq!(
+        node_state_rows(&stand).await,
+        0,
+        "the dry run created nothing"
+    );
+    assert!(rows(&stand.pool, "REGISTER_ADOPTED_FROM_TAX_SERVICE")
+        .await
+        .is_empty());
 
     // Adopted, in one step.
     tax.status.lock().unwrap().push_back(status_answer(false));

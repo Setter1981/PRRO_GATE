@@ -1989,7 +1989,11 @@ async fn refused_without_a_wire_call_without_node_state_over_a_ledger() {
         other => panic!("{other:?}"),
     }
     assert_eq!(stand.rows("REGISTER_ADOPT_REFUSED").await.len(), 1);
-    assert_eq!(node_state_rows(stand.pool()).await, 0, "no node state created");
+    assert_eq!(
+        node_state_rows(stand.pool()).await,
+        0,
+        "no node state created"
+    );
 }
 
 async fn node_state_rows(pool: &SqlitePool) -> i64 {
@@ -2110,7 +2114,9 @@ async fn a_differing_taxpayer_number_is_noted_not_refused() {
     assert_eq!(p["taxpayer_differs"]["configured"], TN);
     let printed = prro::operator_actions::report(
         "adopt-register",
-        &Ok(prro::operator_actions::ActionOutcome::RegisterAdopted(outcome)),
+        &Ok(prro::operator_actions::ActionOutcome::RegisterAdopted(
+            outcome,
+        )),
     );
     assert_eq!(
         printed.stdout[1],
@@ -2204,7 +2210,10 @@ async fn nothing_is_written_when_the_tax_service_cannot_be_asked() {
     let rows = stand.rows("REGISTER_ADOPT_NOT_ASKED").await;
     assert_eq!(rows.len(), 3, "{rows:?}");
     assert!(rows.iter().all(|r| r.0 == "WARNING"));
-    let classes: Vec<&str> = rows.iter().map(|r| r.2["class"].as_str().unwrap()).collect();
+    let classes: Vec<&str> = rows
+        .iter()
+        .map(|r| r.2["class"].as_str().unwrap())
+        .collect();
     assert_eq!(classes, vec!["TRANSPORT", "TRANSPORT", "REFUSED_BY_SERVER"]);
     assert_eq!(rows[0].2["question"], "statusRro");
     assert_eq!(rows[1].2["question"], "lastChk");
