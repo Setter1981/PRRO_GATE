@@ -1035,6 +1035,12 @@ const E18_CAP: u32 = PREFLIGHT_RPCS + 7 + OFFLINE_CLOSING;
 const E19A_CAP: u32 = PREFLIGHT_RPCS + 4 + 2;
 /// E19b: O2, O3, END, closing (+ END).
 const E19B_CAP: u32 = PREFLIGHT_RPCS + 3 + OFFLINE_CLOSING;
+/// E28: preflight, the shift open with the empty `<MAC>`, `statusRro` + `lastChk` after
+/// it, online closing (its Z only if the server then reports a shift open; never an END).
+const E28_CAP: u32 = PREFLIGHT_RPCS + 1 + 2 + CLOSING_RPCS;
+/// E28: at most this many `sendChkV2` in the whole run — the experiment's document and
+/// one closing Z.
+const E28_DOC_CAP: u32 = 2;
 
 fn req_extra(source: &CodesSource) -> u32 {
     match source {
@@ -1195,6 +1201,89 @@ fn e26_verdict(rounds: &[RoundRec], planned: usize, stop: Option<&str>) -> Strin
         );
     }
     format!("never two numbers in {clean} rounds")
+}
+
+// ─── E28 pure helpers ───────────────────────────────────────────────────────
+
+/// A run's document cap (`None` = none) is reached after `sent` documents.
+fn doc_cap_reached(cap: Option<u32>, sent: u32) -> bool {
+    cap.is_some_and(|c| sent >= c)
+}
+
+/// The 64-hex hash right after `tag` in an answer's text, the tag starting a word — the
+/// `chk <hash>` of a `-12` answer (`… store <hash> chk <hash>`).  `None` when the tag is
+/// absent or not followed by 64 hex digits (an empty `chk`).
+fn tagged_hash(text: &str, tag: &str) -> Option<[u8; 32]> {
+    let bytes = text.as_bytes();
+    let mut from = 0;
+    while let Some(pos) = text[from..].find(tag) {
+        let at = from + pos;
+        let starts_word = at == 0 || !bytes[at - 1].is_ascii_alphanumeric();
+        let start = at + tag.len();
+        if starts_word
+            && start + 64 <= bytes.len()
+            && bytes[start..start + 64].iter().all(u8::is_ascii_hexdigit)
+        {
+            let mut out = [0u8; 32];
+            for (i, pair) in bytes[start..start + 64].chunks(2).enumerate() {
+                let hex = std::str::from_utf8(pair).ok()?;
+                out[i] = u8::from_str_radix(hex, 16).ok()?;
+            }
+            return Some(out);
+        }
+        from = start;
+    }
+    None
+}
+
+/// What E28's one document did, judged from its answer AND the server's state after it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum E28Verdict {
+    /// Nothing reached the wire (a local failure or a cap before the send).
+    NotSent,
+    /// A clear refusal; the server's shift is closed and its tip unchanged.
+    RefusedWithoutEffect,
+    /// No clear answer (transport / decode); the server's shift is closed and its tip
+    /// unchanged.
+    NoAnswerWithoutEffect,
+    /// The server took it (a shift opened, or its tip is our document — whatever the
+    /// answer said) and the closing left the register closed.
+    AcceptedAndClosed,
+    /// The server took it and the register is NOT confirmed closed: close it by hand.
+    AcceptedNotClosed,
+    /// The reads after the send are partial, contradictory, or contradict the answer.
+    Unknown,
+}
+
+/// `sent`: the answer (`None` = nothing sent); `open_after` / `tip_after`: the `statusRro`
+/// and `lastChk` read right after the send (`tip_after` classified against our document
+/// and the tip before it; `None` = that read failed or was unreadable); `closed_at_end`:
+/// the closing's final `statusRro` reported no open shift.  Effect needs BOTH reads to
+/// show "nothing moved"; either one showing our shift open / our document is enough for
+/// "taken".  Only with both reads lost does an OK answer stand for "taken".
+fn e28_verdict(
+    sent: Option<Sent>,
+    open_after: Option<bool>,
+    tip_after: Option<TipVerdict>,
+    closed_at_end: bool,
+) -> E28Verdict {
+    let Some(sent) = sent else {
+        return E28Verdict::NotSent;
+    };
+    let took_effect = match (open_after, tip_after) {
+        (Some(true), _) | (_, Some(TipVerdict::SentDoc)) => Some(true),
+        (Some(false), Some(TipVerdict::Predecessor)) => Some(false),
+        (None, None) => None,
+        _ => return E28Verdict::Unknown,
+    };
+    match (took_effect, sent) {
+        (Some(true), _) | (None, Sent::Accepted) if closed_at_end => E28Verdict::AcceptedAndClosed,
+        (Some(true), _) | (None, Sent::Accepted) => E28Verdict::AcceptedNotClosed,
+        (Some(false), Sent::Refused) => E28Verdict::RefusedWithoutEffect,
+        (Some(false), Sent::Unknown) => E28Verdict::NoAnswerWithoutEffect,
+        // An OK answer while nothing moved, or no reads after a refusal / a lost answer.
+        (Some(false), Sent::Accepted) | (None, _) => E28Verdict::Unknown,
+    }
 }
 
 // ─── Live runtime ───────────────────────────────────────────────────────────
@@ -1361,6 +1450,13 @@ struct Run {
     /// At preflight: the server's last document's `<TS>` and the online flag.
     server_last_ts: Option<String>,
     server_online: Option<bool>,
+    /// At preflight: the id `lastChk` returned (E28 compares it after its send).
+    server_last_id: Option<String>,
+    /// At most this many `sendChkV2` in the run (`None` = only the RPC cap; E28 sets it).
+    doc_cap: Option<u32>,
+    docs_sent: u32,
+    /// The fields of the last LEFT line (E28 repeats them on its final line).
+    last_left: String,
 }
 
 impl Run {
@@ -1435,6 +1531,10 @@ impl Run {
             shift_open_ts: None,
             server_last_ts: None,
             server_online: None,
+            server_last_id: None,
+            doc_cap: None,
+            docs_sent: 0,
+            last_left: String::new(),
         })
     }
 
@@ -1664,7 +1764,17 @@ impl Run {
 
     /// One `sendChkV2` (exactly one RPC, no retry), logged in full except the bytes.
     async fn send(&mut self, label: &str, b: &Built) -> Result<SendOutcome, String> {
+        if doc_cap_reached(self.doc_cap, self.docs_sent) {
+            let why = format!(
+                "document cap {} reached; NOT sending {}",
+                self.doc_cap.unwrap_or_default(),
+                b.kind
+            );
+            self.note(&[("event", "CAP_REACHED".into()), ("detail", why.clone())]);
+            return Err(why);
+        }
         self.take_rpc(b.kind)?;
+        self.docs_sent += 1;
         let (result, observation) = self.channel()?.send_chk_observed(b.envelope.clone()).await;
         let diag = format!("{:?}", observation.diagnostics());
         let (answer, store) = answer_of(result);
@@ -1718,6 +1828,7 @@ impl Run {
             refuse(self, problems.join("; "));
         }
         self.expected_tip = last.tip;
+        self.server_last_id = Some(last.id.clone());
         self.server_last_di = summary.as_ref().and_then(|s| s.di);
         self.server_last_ts = summary.as_ref().and_then(|s| s.ts.clone());
         self.server_online = Some(status.online);
@@ -2293,7 +2404,7 @@ impl Run {
             None => "UNKNOWN",
         };
         let s = last.and_then(|l| l.summary.clone()).unwrap_or_default();
-        self.note(&[
+        let fields: Vec<(&str, String)> = vec![
             ("event", "LEFT".into()),
             ("shift", shift.into()),
             (
@@ -2313,7 +2424,13 @@ impl Run {
             ),
             ("messages_used", format!("{}/{}", self.rpcs, self.cap)),
             ("detail", detail.into()),
-        ]);
+        ];
+        self.last_left = fields[1..]
+            .iter()
+            .map(|(k, v)| kv(k, v))
+            .collect::<Vec<_>>()
+            .join(" ");
+        self.note(&fields);
     }
 
     /// Log the body's outcome, close, and fail the test loudly if anything went wrong.
@@ -4542,6 +4659,271 @@ async fn e26_body(
     Ok(())
 }
 
+// ─── E28 — an empty previous hash on a register with history ────────────────
+
+/// What E28 recorded about its one document (filled in as the body goes).
+#[derive(Default)]
+struct E28Rec {
+    /// `None` = nothing reached the wire.
+    sent: Option<Sent>,
+    answer: String,
+    code: String,
+    /// The refusal's text, or the error of an unclear answer, as received.
+    message: String,
+    store: Option<[u8; 32]>,
+    chk: Option<[u8; 32]>,
+    doc_sha: Option<[u8; 32]>,
+    open_after: Option<bool>,
+    online_after: Option<bool>,
+    tip_after: Option<[u8; 32]>,
+    tip_after_is: Option<TipVerdict>,
+    last_id_after: Option<String>,
+}
+
+fn hex_opt(h: Option<[u8; 32]>) -> String {
+    h.map(|h| hex_lower(&h)).unwrap_or_default()
+}
+
+fn shift_word(open: Option<bool>) -> &'static str {
+    match open {
+        Some(true) => "OPEN",
+        Some(false) => "CLOSED",
+        None => "UNKNOWN",
+    }
+}
+
+/// **E28 — a shift open whose previous hash is EMPTY, sent for a register that already
+/// has a document chain at the server.**
+///
+/// Premise: on an empty database the gateway signs its first document with NO chain seed.
+/// A fresh register's `node_state` row is created with `last_known_unsigned_xml_sha256`
+/// NULL and `next_lnd` 1 (`boot_phase::run_boot_reconciliation`, branch (a)); the boot tip
+/// guard does not run while nothing was ever submitted (`run_boot_tip_guard` →
+/// `SkippedNoAckTail`, no wire call); `stage_sign` pins the NULL seed and turns it into an
+/// empty `previous_hash` (`build_canonical_and_sign_no_tx`: `unwrap_or_default`); the
+/// builder writes it as a bare, empty `<MAC></MAC>` (`xml::emit_mac`).  So a gateway
+/// started on a new database for a register the tax service already knows (a reinstall, a
+/// lost database, a register coming from another program) sends exactly this as its first
+/// document.  Expected: a refusal, `-12 ERROR_BAD_HASH_PREV` with `store` = the server's
+/// tip — a guess; the run records whatever comes.
+///
+/// The document is built the gateway's way with no seed (`Run::build_doc`, `prev = None`):
+/// `<C T="108">`, `<DAT DI="0" ZN="0">`, `<O SM="0">`, `<TS>` = now (Kyiv), bare
+/// `<MAC></MAC>`; wire `local_number` 0, ServiceChk, empty `id_offline`, `date_time` =
+/// `<TS>`.  The gateway's allocator gives this shift open lnd 1 on a fresh ledger, but the
+/// builder forces `DI="0"` (`xml::emit_shift_open`) and `stage_send::build_send_envelope`
+/// forces `local_number` 0, so the lnd reaches neither the signed bytes nor the wire.
+///
+/// Messages, in order (cap 12 RPCs; separately, at most 2 `sendChkV2` — the document cap):
+/// 1. `statusRro`, `lastChk` (preflight): the shift must be CLOSED, the register online,
+///    the last document readable and of THIS register and taxpayer (`DI` readable, not an
+///    offline BEGIN), the next Z number derivable (the last document is a Z, or
+///    `PRRO_LIVE_EXPERIMENT_Z_NO`).  Otherwise REFUSED, and nothing fiscal is sent.
+/// 2. The SHIFT_OPEN with the empty `<MAC>` — sent ONCE, never repeated, whatever comes
+///    back (a refusal, an id, or no clear answer).
+/// 3. `statusRro`, `lastChk`: the state right after it (shift, tip id and hash).
+/// 4. Closing: `statusRro`; then
+///    * shift closed and online (refused, or a lost answer that took no effect): `lastChk`;
+///      nothing more is sent (7 RPCs, 1 document in all);
+///    * shift open (the server took it, whatever the answer said): ≤3 `lastChk`, ONE Z
+///      (0 sales, the next Z number) chained from the tip the SERVER reports (its `DI` + 1),
+///      `statusRro`, `lastChk` (12 RPCs, 2 documents);
+///    * register offline: nothing is sent (an END is never sent by E28).
+///
+/// Lines: the SEND line (answer, code, text verbatim, `store`); `E28_AFTER` (the state
+/// after the send, the `chk` hash of the answer); LEFT (how the register was left); then
+/// the result line `event=E28_VERDICT verdict=…` — `RefusedWithoutEffect`,
+/// `NoAnswerWithoutEffect`, `AcceptedAndClosed`, `AcceptedNotClosed`, `Unknown` or
+/// `NotSent` ([`e28_verdict`]).  If the register is not confirmed closed, the very last
+/// line is `REGISTER_NOT_CLOSED` with the LEFT state and the cleanup command, and the
+/// test fails.
+///
+/// End state: refused / lost without effect → as before (shift closed, tip unchanged);
+/// taken → closed by the Z (the server's chain then ends with our shift open and that Z);
+/// taken and the Z refused → shift OPEN at the server, close it by hand with
+/// `live_close_leftover_shift` (`PRRO_LIVE_EXPERIMENT_Z_NO` as printed, 0 sales).
+#[tokio::test]
+#[ignore = "LIVE tax-service experiment: --features live-dps, --ignored, PRRO_LIVE_DPS=1, PRRO_LIVE_EXPERIMENT=<test name>"]
+async fn live_e28_empty_previous_hash_with_history() {
+    let Some(mut run) = Run::arm("live_e28_empty_previous_hash_with_history") else {
+        return;
+    };
+    run.doc_cap = Some(E28_DOC_CAP);
+    run.connect(E28_CAP).await;
+    run.preflight(false, false).await;
+    let tip_before = run.expected_tip;
+    let last_id_before = run.server_last_id.clone().unwrap_or_default();
+    let mut rec = E28Rec::default();
+    let body = AssertUnwindSafe(e28_body(&mut run, &mut rec))
+        .catch_unwind()
+        .await;
+    let body_outcome = match &body {
+        Ok(Ok(())) => "completed".to_string(),
+        Ok(Err(e)) => format!("stopped: {e}"),
+        Err(_) => "panicked".to_string(),
+    };
+    run.note(&[("event", "BODY".into()), ("outcome", body_outcome.clone())]);
+    // A Z only if the server reports a shift open; never an END (`may_need_end` stays
+    // false — a shift open cannot open an offline session).
+    let closed = run.close().await;
+    let verdict = e28_verdict(rec.sent, rec.open_after, rec.tip_after_is, closed);
+    run.note(&[
+        ("event", "E28_VERDICT".into()),
+        ("verdict", format!("{verdict:?}")),
+        ("answer", rec.answer.clone()),
+        ("code", rec.code.clone()),
+        ("message", rec.message.clone()),
+        ("store", hex_opt(rec.store)),
+        (
+            "store_is_tip_before",
+            rec.store
+                .map(|s| (Some(s) == tip_before).to_string())
+                .unwrap_or_default(),
+        ),
+        ("chk", hex_opt(rec.chk)),
+        ("tip_before", hex_opt(tip_before)),
+        ("tip_after", hex_opt(rec.tip_after)),
+        (
+            "tip_after_is",
+            rec.tip_after_is
+                .map(|t| format!("{t:?}"))
+                .unwrap_or_else(|| "UNREADABLE".into()),
+        ),
+        ("last_id_before", last_id_before),
+        (
+            "last_id_after",
+            rec.last_id_after.clone().unwrap_or_default(),
+        ),
+        ("shift_after_send", shift_word(rec.open_after).into()),
+        (
+            "online_after_send",
+            rec.online_after.map(|b| b.to_string()).unwrap_or_default(),
+        ),
+        ("register_closed_at_end", closed.to_string()),
+        (
+            "doc",
+            "SHIFT_OPEN mac=empty di=0 wire_local_number=0".into(),
+        ),
+        ("doc_sha256", hex_opt(rec.doc_sha)),
+        ("documents_sent", format!("{}/{E28_DOC_CAP}", run.docs_sent)),
+        ("messages_used", format!("{}/{}", run.rpcs, run.cap)),
+    ]);
+    if !closed {
+        let left = run.last_left.clone();
+        run.note(&[
+            ("event", "REGISTER_NOT_CLOSED".into()),
+            ("left", left),
+            (
+                "close_by_hand",
+                format!(
+                    "{ENV_EXPERIMENT}=live_close_leftover_shift {ENV_Z_NO}={} {ENV_Z_SUM_KOP}=0 \
+                     {ENV_Z_SELL_COUNT}=0",
+                    run.z_number
+                ),
+            ),
+            ("our_doc_sha256", hex_opt(rec.doc_sha)),
+        ]);
+    }
+    assert!(
+        closed,
+        "E28: the register is NOT confirmed closed — see the REGISTER_NOT_CLOSED line; \
+         verdict {verdict:?}"
+    );
+    assert!(
+        matches!(body, Ok(Ok(()))),
+        "E28: body {body_outcome}; verdict {verdict:?}"
+    );
+}
+
+async fn e28_body(run: &mut Run, rec: &mut E28Rec) -> Result<(), String> {
+    let tip_before = run
+        .expected_tip
+        .ok_or("the server's tip is unknown; nothing sent")?;
+    // The gateway's first document on an empty database: no seed → `<MAC></MAC>`.
+    let doc = run
+        .build_doc(DocKind::ShiftOpen, 0, chrono::Utc::now(), None, None)
+        .await?;
+    if doc.prev.is_some()
+        || doc.envelope.local_number != 0
+        || doc.envelope.check_type != DpsCheckType::ServiceChk
+        || !doc.envelope.id_offline.is_empty()
+    {
+        return Err("internal: not the fresh-database shift open; nothing sent".into());
+    }
+    rec.doc_sha = Some(doc.unsigned_sha);
+    // The closing reads the shift state whatever the answer: a shift this opened is closed.
+    run.shift_open_sent = true;
+    let out = run
+        .send("E28 shift open with an EMPTY previous hash", &doc)
+        .await?;
+    let (sent, code, text) = match &out.answer {
+        Answer::Ok(_) => (Sent::Accepted, String::new(), String::new()),
+        Answer::Refused { code, message } => (Sent::Refused, code.to_string(), message.clone()),
+        Answer::Other(e) => (Sent::Unknown, String::new(), e.clone()),
+    };
+    rec.sent = Some(sent);
+    rec.answer = answer_summary(&out.answer);
+    rec.code = code;
+    rec.chk = tagged_hash(&text, "chk ");
+    rec.message = text;
+    rec.store = out.store;
+    if sent == Sent::Accepted {
+        run.expected_tip = Some(doc.unsigned_sha);
+        run.last_accepted_di = Some(0);
+    }
+    // Never re-sent, whatever the answer: read what the server holds now.
+    let status = run.status("E28 after the send").await.ok();
+    let last = run.last("E28 after the send").await.ok();
+    rec.open_after = status.as_ref().map(|s| s.open_shift);
+    rec.online_after = status.as_ref().map(|s| s.online);
+    rec.tip_after = last.as_ref().and_then(|l| l.tip);
+    rec.last_id_after = last.as_ref().map(|l| l.id.clone());
+    rec.tip_after_is = rec
+        .tip_after
+        .map(|t| classify_tip(&t, &doc.unsigned_sha, Some(&tip_before)));
+    if rec.tip_after_is == Some(TipVerdict::SentDoc) {
+        // The server holds our shift open, whatever the answer said: the Z chains from it.
+        run.expected_tip = Some(doc.unsigned_sha);
+        run.last_accepted_di = Some(0);
+    }
+    run.note(&[
+        ("event", "E28_AFTER".into()),
+        ("answer", rec.answer.clone()),
+        ("store", hex_opt(rec.store)),
+        (
+            "store_is_tip_before",
+            rec.store
+                .map(|s| (s == tip_before).to_string())
+                .unwrap_or_default(),
+        ),
+        ("chk", hex_opt(rec.chk)),
+        ("open_shift_after", shift_word(rec.open_after).into()),
+        (
+            "online_after",
+            rec.online_after.map(|b| b.to_string()).unwrap_or_default(),
+        ),
+        ("tip_after", hex_opt(rec.tip_after)),
+        (
+            "tip_after_is",
+            rec.tip_after_is
+                .map(|t| format!("{t:?}"))
+                .unwrap_or_else(|| "UNREADABLE".into()),
+        ),
+        (
+            "last_id_after",
+            rec.last_id_after.clone().unwrap_or_default(),
+        ),
+        (
+            "last_doc_after",
+            last.as_ref()
+                .and_then(|l| l.summary.as_ref())
+                .map(DocSummary::kind)
+                .unwrap_or_default(),
+        ),
+    ]);
+    Ok(())
+}
+
 // ─── Cleanup — close a shift an experiment left open ────────────────────────
 
 /// **Cleanup — close a shift left open by an experiment.**  Not an experiment.
@@ -5263,4 +5645,141 @@ fn z_payload_json_shapes() {
     );
     assert!(z_payload_json(200, 2).contains(r#""sum_in_kop":200"#));
     assert!(z_payload_json(200, 2).contains(r#""sell_count":2"#));
+}
+
+#[test]
+fn e28_document_is_the_gateways_first_shift_open() {
+    let (fn_, tn, ts) = ("4000162280", "13667753", "20261213120000");
+    // No seed → an empty previous hash, online shape (`stage_sign`: `unwrap_or_default`).
+    let h = header(fn_, tn, 0, ts, None);
+    assert!(h.previous_hash.is_empty());
+    assert!(h.mac_id.is_none());
+    let xml = doc_xml(&DocKind::ShiftOpen, fn_, tn, ts, None, 0, None).unwrap();
+    let text = String::from_utf8_lossy(&xml).to_string();
+    assert!(text.contains("<MAC></MAC>"), "{text}");
+    assert!(!text.contains("<MAC ID"), "{text}");
+    assert!(text.contains(r#"<C T="108">"#), "{text}");
+    assert!(
+        text.contains(r#"DI="0""#) && text.contains(r#"ZN="0""#),
+        "{text}"
+    );
+    let s = parse_doc_summary(&xml);
+    assert_eq!(
+        (s.kind().as_str(), s.di, s.zn.as_deref(), s.mac_id),
+        ("SHIFT_OPEN", Some(0), Some("0"), None)
+    );
+    // The lnd the gateway allocates for it on a fresh ledger (1) reaches neither the bytes
+    // (the builder forces DI 0) nor the wire (`local_number` forced to 0).
+    assert_eq!(
+        doc_xml(&DocKind::ShiftOpen, fn_, tn, ts, None, 1, None).unwrap(),
+        xml
+    );
+    assert_eq!(
+        wire_shape(&DocKind::ShiftOpen, 1),
+        ("SHIFT_OPEN", 0, DpsCheckType::ServiceChk)
+    );
+    // The neighbours' shift-open builder gives the same bytes with no seed …
+    assert_eq!(shift_open_xml(fn_, tn, ts, None).unwrap(), xml);
+    // … and with a seed only the `<MAC>` content differs.
+    let tip = sha256(b"tip");
+    let seeded = doc_xml(&DocKind::ShiftOpen, fn_, tn, ts, Some(&tip), 0, None).unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&seeded).replace(&hex_lower(&tip), ""),
+        text
+    );
+    // At most the document and one Z; 12 RPCs.
+    assert_eq!((E28_CAP, E28_DOC_CAP), (12, 2));
+    assert!(!doc_cap_reached(None, 1000));
+    assert!(!doc_cap_reached(Some(E28_DOC_CAP), 1));
+    assert!(doc_cap_reached(Some(E28_DOC_CAP), 2));
+}
+
+#[test]
+fn e28_refusal_hashes_are_read_from_the_text() {
+    let (a, b) = (sha256(b"a"), sha256(b"b"));
+    let msg = format!(
+        "ERROR_BAD_HASH_PREV store {} chk {}",
+        hex_lower(&a),
+        hex_lower(&b)
+    );
+    assert_eq!(tagged_hash(&msg, "chk "), Some(b));
+    assert_eq!(tagged_hash(&msg, "store "), Some(a));
+    assert_eq!(tagged_hash(&msg, "store "), regex_extract_store_hash(&msg));
+    // An empty `chk` (what an empty `<MAC>` may come back as) is no hash.
+    let empty = format!("ERROR_BAD_HASH_PREV store {} chk ", hex_lower(&a));
+    assert_eq!(tagged_hash(&empty, "chk "), None);
+    assert_eq!(
+        tagged_hash(&format!("store {} chk -", hex_lower(&a)), "chk "),
+        None
+    );
+    // Not inside a word; upper-case hex and Cyrillic text around it are fine.
+    assert_eq!(
+        tagged_hash(&format!("lastchk {}", hex_lower(&b)), "chk "),
+        None
+    );
+    assert_eq!(
+        tagged_hash(
+            &format!("Помилка: chk {}", hex_lower(&b).to_uppercase()),
+            "chk "
+        ),
+        Some(b)
+    );
+    // A malformed one before a well-formed one is skipped; nothing short panics.
+    assert_eq!(
+        tagged_hash(&format!("chk abc chk {}", hex_lower(&b)), "chk "),
+        Some(b)
+    );
+    assert_eq!(tagged_hash("", "chk "), None);
+    assert_eq!(tagged_hash("chk ффф", "chk "), None);
+}
+
+#[test]
+fn e28_verdicts() {
+    use E28Verdict as V;
+    use TipVerdict as T;
+    let v = e28_verdict;
+    let (ok, refused, lost) = (
+        Some(Sent::Accepted),
+        Some(Sent::Refused),
+        Some(Sent::Unknown),
+    );
+    assert_eq!(v(None, None, None, true), V::NotSent);
+    // Nothing moved: both reads say so.
+    assert_eq!(
+        v(refused, Some(false), Some(T::Predecessor), true),
+        V::RefusedWithoutEffect
+    );
+    assert_eq!(
+        v(refused, Some(false), Some(T::Predecessor), false),
+        V::RefusedWithoutEffect
+    );
+    assert_eq!(
+        v(lost, Some(false), Some(T::Predecessor), true),
+        V::NoAnswerWithoutEffect
+    );
+    // Taken, then closed by the Z or not.
+    assert_eq!(
+        v(ok, Some(true), Some(T::SentDoc), true),
+        V::AcceptedAndClosed
+    );
+    assert_eq!(
+        v(ok, Some(true), Some(T::SentDoc), false),
+        V::AcceptedNotClosed
+    );
+    // The server's state decides over the answer: either read showing it taken is enough.
+    assert_eq!(
+        v(refused, Some(true), Some(T::Predecessor), true),
+        V::AcceptedAndClosed
+    );
+    assert_eq!(v(lost, None, Some(T::SentDoc), false), V::AcceptedNotClosed);
+    // Both reads lost: only an OK answer stands for "taken".
+    assert_eq!(v(ok, None, None, true), V::AcceptedAndClosed);
+    assert_eq!(v(ok, None, None, false), V::AcceptedNotClosed);
+    assert_eq!(v(refused, None, None, true), V::Unknown);
+    assert_eq!(v(lost, None, None, true), V::Unknown);
+    // Partial or contradictory reads.
+    assert_eq!(v(refused, Some(false), None, true), V::Unknown);
+    assert_eq!(v(refused, None, Some(T::Predecessor), true), V::Unknown);
+    assert_eq!(v(refused, Some(false), Some(T::Other), true), V::Unknown);
+    assert_eq!(v(ok, Some(false), Some(T::Predecessor), true), V::Unknown);
 }
