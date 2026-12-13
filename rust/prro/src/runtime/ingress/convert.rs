@@ -331,7 +331,9 @@ pub enum ConvertError {
     /// A RETURN whose declared payments (when present) differ from its goods after line
     /// discounts / surcharges: a refund gives no change and pays back exactly what is
     /// returned. Fail-closed pre-inbox (row-less, HTTP 422).
-    #[error("RETURN pays back {paid_kop} kop for goods {goods_kop} kop — must be equal, fail-closed")]
+    #[error(
+        "RETURN pays back {paid_kop} kop for goods {goods_kop} kop — must be equal, fail-closed"
+    )]
     ReturnPaymentsMismatch { goods_kop: i64, paid_kop: i64 },
 
     /// `ZReport` / `ShiftClose` with no open shift — a Z closes the open
@@ -717,13 +719,12 @@ fn aggregate_zreport(receipts: &[(DocType, String)]) -> Result<ZReportOut, Conve
             let key = (p.type_code, p.name);
             let entry = groups.entry(key.clone()).or_insert((0, 0));
             let target = if is_sell { &mut entry.0 } else { &mut entry.1 };
-            *target =
-                target
-                    .checked_add(settled_kop)
-                    .ok_or_else(|| ConvertError::ZReportSumOverflow {
-                        type_code: key.0.clone(),
-                        name: key.1.clone(),
-                    })?;
+            *target = target.checked_add(settled_kop).ok_or_else(|| {
+                ConvertError::ZReportSumOverflow {
+                    type_code: key.0.clone(),
+                    name: key.1.clone(),
+                }
+            })?;
         }
     }
 

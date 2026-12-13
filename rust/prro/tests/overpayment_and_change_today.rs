@@ -626,7 +626,11 @@ async fn cash_200_for_a_100_receipt_gives_100_change_full_chain() {
     assert_eq!(got.printed_payments, ["ГОТІВКА 200.00 грн"]);
     assert_eq!(
         got.printed_totals,
-        ["СУМА 100.00 грн", "ДО СПЛАТИ 100.00 грн", "РЕШТА 100.00 грн"]
+        [
+            "СУМА 100.00 грн",
+            "ДО СПЛАТИ 100.00 грн",
+            "РЕШТА 100.00 грн"
+        ]
     );
 
     let z = close_shift(&s, &r).await;
@@ -957,13 +961,7 @@ async fn the_drawer_and_the_cash_guards_count_cash_net_of_change() {
     assert_eq!(in_lease, 10000, "in-lease: cash sales net of change");
     assert_eq!(got.drawer_delta, 10000);
 
-    refused(
-        &s,
-        &r,
-        &service_out("out-150", 15000),
-        "CASH_INSUFFICIENT",
-    )
-    .await;
+    refused(&s, &r, &service_out("out-150", 15000), "CASH_INSUFFICIENT").await;
     post_ok(&r, "", &service_out("out-100", 10000)).await;
     assert_eq!(drawer(&s).await, 0);
     assert_clean(&s).await;
@@ -1020,7 +1018,11 @@ async fn the_receipt_and_its_reprint_show_the_change() {
     let got = issue(&s, &r, &receipt("SELL", "sale", json!([cash(20000)]))).await;
     assert_eq!(
         got.printed_totals,
-        ["СУМА 100.00 грн", "ДО СПЛАТИ 100.00 грн", "РЕШТА 100.00 грн"]
+        [
+            "СУМА 100.00 грн",
+            "ДО СПЛАТИ 100.00 грн",
+            "РЕШТА 100.00 грн"
+        ]
     );
     assert_eq!(got.printed_payments, ["ГОТІВКА 200.00 грн"]);
 
@@ -1049,7 +1051,11 @@ async fn the_answer_states_the_change_and_a_replay_the_same() {
     assert_eq!(got.answer["change_kopecks"], 10000);
     let replay = post_ok(&r, "?print=1&width=40", &cmd).await;
     assert_eq!(replay, got.answer, "an idempotent replay answers the same");
-    assert_eq!(count_all(&s, "fiscal_documents").await, 2, "open + one sale");
+    assert_eq!(
+        count_all(&s, "fiscal_documents").await,
+        2,
+        "open + one sale"
+    );
 
     let exact = post_ok(&r, "", &receipt("SELL", "exact", json!([cash(10000)]))).await;
     assert!(exact.get("change_kopecks").is_none(), "{exact}");
@@ -1153,7 +1159,11 @@ async fn an_offline_sale_with_change_carries_it_and_drains_unchanged() {
     assert_eq!(got.drawer_delta, 10000);
     assert_eq!(
         got.printed_totals,
-        ["СУМА 100.00 грн", "ДО СПЛАТИ 100.00 грн", "РЕШТА 100.00 грн"]
+        [
+            "СУМА 100.00 грн",
+            "ДО СПЛАТИ 100.00 грн",
+            "РЕШТА 100.00 грн"
+        ]
     );
     let signed = stored_xml(&s, got.document_id()).await;
 
@@ -1163,13 +1173,12 @@ async fn an_offline_sale_with_change_carries_it_and_drains_unchanged() {
         signed,
         "drained unchanged"
     );
-    let state: String = sqlx::query_scalar(
-        "SELECT state FROM fiscal_documents WHERE lower(hex(document_id)) = ?",
-    )
-    .bind(got.document_id())
-    .fetch_one(s.db())
-    .await
-    .unwrap();
+    let state: String =
+        sqlx::query_scalar("SELECT state FROM fiscal_documents WHERE lower(hex(document_id)) = ?")
+            .bind(got.document_id())
+            .fetch_one(s.db())
+            .await
+            .unwrap();
     assert_eq!(state, "ACK");
 
     let z = close_shift(&s, &r).await;

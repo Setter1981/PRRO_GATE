@@ -713,15 +713,13 @@ pub async fn handle_command(
         InboxInsertOutcome::Created(row) => match write_path.fiscalize(&row).await {
             Ok(fo) => match classify_outcome(fo.document_state) {
                 // Terminal success (Ack / OfflineLocalAck) → 200 success body.
-                OutcomeDisposition::Done => {
-                    build_success(
-                        &rid_hex,
-                        cmd.command_type,
-                        &cmd.payload.totals,
-                        change_kopecks,
-                        &fo,
-                    )
-                }
+                OutcomeDisposition::Done => build_success(
+                    &rid_hex,
+                    cmd.command_type,
+                    &cmd.payload.totals,
+                    change_kopecks,
+                    &fo,
+                ),
                 // In-flight → the SAME `202 IN_PROGRESS` error envelope the
                 // replay path emits (dto.rs IN_PROGRESS contract + first-pass↔
                 // replay parity: ONE 202 shape across the first POST and every
