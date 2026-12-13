@@ -2131,7 +2131,11 @@ async fn recover_refused_shift_open(pool: &SqlitePool, fiscal_number: &str) -> a
             let Some((shift_bytes, mode, shift_row_state)) = shift else {
                 return Ok(false);
             };
-            let _ = (&mode, &shift_row_state);
+            if mode != NodeMode::Online.as_str()
+                || shift_row_state != ShiftState::RequiresManualReconciliation.as_str()
+            {
+                return Ok(false);
+            }
             // 2. The shift's only document: a refused SHIFT_OPEN, no server number.
             let docs: Vec<(Vec<u8>, i64, String, String, Option<String>)> = sqlx::query_as(
                 "SELECT document_id, lnd, doc_type, state, server_fiscal_no \
@@ -2140,16 +2144,22 @@ async fn recover_refused_shift_open(pool: &SqlitePool, fiscal_number: &str) -> a
             .bind(&shift_bytes)
             .fetch_all(&mut **tx)
             .await?;
-            let Some((doc_bytes, lnd, doc_type, doc_state, server_fiscal_no)) =
-                docs.iter().max_by_key(|d| d.1)
-            else {
+            let [(doc_bytes, lnd, doc_type, doc_state, server_fiscal_no)] = docs.as_slice() else {
                 return Ok(false);
             };
-            let _ = (doc_type, doc_state, server_fiscal_no);
+            if doc_type != "SHIFT_OPEN"
+                || doc_state != "REJECTED"
+                || server_fiscal_no.as_deref().is_some_and(|s| !s.is_empty())
+            {
+                return Ok(false);
+            }
             let doc_hex = hex_lower(doc_bytes);
             // 3. The escalation evidence: the inline reject arm's, from OPENING, for it.
             let evidence: i64 = sqlx::query_scalar(
-                "SELECT COUNT(*) FROM audit_log WHERE ? IS NOT NULL",
+                "SELECT COUNT(*) FROM audit_log \
+                 WHERE event_type = 'INLINE_Z_SHIFT_REJECT_ESCALATE_MANUAL' \
+                   AND json_extract(event_payload_json, '$.document_id') = ? \
+                   AND json_extract(event_payload_json, '$.current_shift_state') = 'OPENING'",
             )
             .bind(&doc_hex)
             .fetch_one(&mut **tx)
@@ -2172,7 +2182,9 @@ async fn recover_refused_shift_open(pool: &SqlitePool, fiscal_number: &str) -> a
             .bind(&fn_owned)
             .fetch_one(&mut **tx)
             .await?;
-            let _ = (in_flight, sessions);
+            if in_flight != 0 || sessions != 0 {
+                return Ok(false);
+            }
             let shift_id = <[u8; 16]>::try_from(shift_bytes.as_slice())
                 .map(ShiftId::from_bytes)
                 .map_err(|_| anyhow::anyhow!("refused-open recovery: malformed shift_id"))?;
