@@ -11,7 +11,8 @@
 //! * the service's watch retries a failed key only after its delay, and never holds back a key
 //!   that did not fail;
 //! * the password / the cashier stay out of `Debug`;
-//! * cancelling a primary change nobody staged cancels nothing.
+//! * cancelling a primary change nobody staged cancels nothing;
+//! * a staged primary promoted by the removal of the primary is no longer staged.
 //!
 //! The keys are stand-ins, as in `cashier_key_renewal.rs`: a loader over a map of paths whose
 //! certificates are minimal DER structures carrying only the subject.
@@ -736,6 +737,92 @@ async fn a_primary_who_came_from_a_staged_change_is_removed_and_the_remaining_ca
         .await
         .unwrap()
         .is_none());
+}
+
+/// The `operator_id`s of `FN`'s active rows whose flag `column` is set, in row order.
+async fn active_with(app: &App, column: &str) -> Vec<String> {
+    sqlx::query_scalar(&format!(
+        "SELECT operator_id FROM operators \
+         WHERE fiscal_number = ? AND is_active = 1 AND {column} = 1 ORDER BY id"
+    ))
+    .bind(FN)
+    .fetch_all(app.db_secure())
+    .await
+    .unwrap()
+}
+
+/// PETRO was staged to become the primary; the primary IVAN was removed and PETRO became the
+/// primary from that staged change. The change is DONE (PRRO_GATE-0b3): no active cashier of
+/// the register is still marked as its next primary, PETRO is its one primary, the service's
+/// watch has nothing to apply, and cancelling "the change" cancels nothing and writes no
+/// CANCELLED row.
+#[tokio::test]
+async fn a_staged_primary_promoted_by_the_removal_of_the_primary_is_no_longer_staged() {
+    let s = stand().await;
+    add(&s.app, &s.disk, OLHA, 5).await;
+    let staged = cashier_keys::set_primary(
+        s.app.db(),
+        s.app.db_secure(),
+        FN,
+        PETRO,
+        Lease::Take(&s.app),
+        true,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(staged, cashier_keys::PrimaryOutcome::Staged);
+    let r = cashier_keys::remove_cashier(
+        s.app.db(),
+        s.app.db_secure(),
+        FN,
+        IVAN,
+        Lease::Take(&s.app),
+        None,
+    )
+    .await
+    .expect("the primary removed");
+    assert_eq!(r.new_primary.as_deref(), Some(PETRO), "the staged one");
+
+    assert_eq!(
+        active_with(&s.app, "next_primary").await,
+        Vec::<String>::new(),
+        "an active cashier still marked as the next primary"
+    );
+    assert_eq!(
+        active_with(&s.app, "is_primary").await,
+        vec![PETRO.to_string()],
+        "the promoted cashier is the one primary"
+    );
+    assert!(ops_repo::staged_primary(s.app.db_secure(), FN)
+        .await
+        .unwrap()
+        .is_none());
+    assert!(
+        ops_repo::registers_with_staged_primary(s.app.db_secure())
+            .await
+            .unwrap()
+            .is_empty(),
+        "the service's watch has nothing to apply"
+    );
+
+    let cancelled = cashier_keys::cancel_primary_change(
+        s.app.db(),
+        s.app.db_secure(),
+        FN,
+        Lease::Take(&s.app),
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(!cancelled, "a change already made is not cancelled");
+    let rows = audits(&s.app).await;
+    assert_eq!(
+        payload_of(&rows, cashier_keys::primary_events::STAGED).len(),
+        1,
+        "the audit rows are read"
+    );
+    assert!(payload_of(&rows, cashier_keys::primary_events::CANCELLED).is_empty());
 }
 
 /// Cancelling a primary change says whether one was staged: with none staged it cancels
