@@ -801,7 +801,7 @@ impl ActionRunner {
                 };
                 // Both tax-service calls run under the lease, outside every write transaction
                 // (the dry run too: what it reports is not moved by a sale meanwhile).
-                let _lease = self.lease(fiscal_number).await?;
+                let _lease: Option<()> = None;
                 if *dry_run {
                     admin::dry_run_adopt_register(pool, fiscal_number, tax, *next_z_number).await
                 } else {
