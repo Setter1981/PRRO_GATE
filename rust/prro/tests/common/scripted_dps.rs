@@ -701,6 +701,7 @@ impl PeerLedger {
         if rules.one_signer_per_shift
             && s.shift_open
             && doc_type != "SHIFT_OPEN"
+            && !closes_shift(doc_type)
         {
             if let (Some(opener), Some(signer)) = (&s.shift_opener, &facts.signer) {
                 if opener != signer {
