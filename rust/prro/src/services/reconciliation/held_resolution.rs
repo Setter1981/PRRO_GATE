@@ -115,7 +115,7 @@ pub const HELD_RESEND_MAX_WIRE_ATTEMPTS: i64 = 3;
 /// of `[supervisor.dps] request_timeout_seconds`) plus one minute. Before that the previous attempt
 /// may still be in flight at the tax service, and two concurrent copies were never observed live.
 pub const HELD_RESEND_MIN_GAP_SECS: i64 =
-    crate::config::DPS_REQUEST_TIMEOUT_MAX_SECONDS as i64 * 60;
+    crate::config::DPS_REQUEST_TIMEOUT_MAX_SECONDS as i64 + 60;
 
 /// Audit `event_type`, written BEFORE a resend's wire call (with its trace row).
 pub const HELD_RESEND_INTENT_EVENT: &str = "HELD_RESEND_INTENT";
