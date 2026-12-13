@@ -2609,7 +2609,7 @@ pub async fn run_boot_reconciliation(
         // P1 2026-12-13 — a CLOSING shift whose online Z / close the tax service
         // definitively refused (a crash before the inline reopen) is NOT an orphan: the
         // tax service still holds it open.  Back to OPENED instead of quarantined.
-        if false && recover_refused_close(pool, fiscal_number).await? {
+        if recover_refused_close(pool, fiscal_number).await? {
             return Ok(BranchOutcome::OrphanShiftResolved {
                 orphans_resolved: 1,
             });

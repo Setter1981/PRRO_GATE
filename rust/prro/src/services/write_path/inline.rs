@@ -1424,7 +1424,7 @@ async fn run_staged(
                             // The envelope rolled back (no audit row): log, then escalate.
                             Err(e) => {
                                 tracing::error!(fiscal_number = %fiscal_number, document_id = %hex_encode_lower(doc_id.as_bytes()), error = %format!("{e:#}"), "reopen of a shift after a refused Z / close failed; escalating to manual reconciliation");
-                                true
+                                false
                             }
                         };
                     if reopened {
