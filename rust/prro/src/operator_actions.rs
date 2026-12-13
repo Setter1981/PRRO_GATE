@@ -307,7 +307,7 @@ impl OperatorAction {
     /// An action that writes nothing at all (`adopt-register --dry-run`): run without the
     /// `OPERATOR_ACTION` row an action run inside the service otherwise leaves.
     pub fn writes_nothing(&self) -> bool {
-        false
+        matches!(self, Self::AdoptRegister { dry_run: true, .. })
     }
 
     pub fn command(&self) -> &'static str {
