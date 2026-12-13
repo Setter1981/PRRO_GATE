@@ -504,7 +504,7 @@ pub async fn adopt(
         return refuse(pool, fiscal_number, actor, refusal, Some(&answers)).await;
     }
     // S6 — the register online there (an offline session it took the BEGIN of is unfinished).
-    if false && !status.online {
+    if !status.online {
         let refusal = Refused::OfflineSessionOnServer;
         return refuse(pool, fiscal_number, actor, refusal, Some(&answers)).await;
     }
