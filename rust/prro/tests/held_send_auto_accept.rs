@@ -2196,14 +2196,12 @@ async fn r9_authorize_resend_refuses_outside_a_resting_hold() {
         authorize(app.db(), res, stored, max).await,
         Err(ResendRefused::NotHeld)
     ));
-    sqlx::query(
-        "UPDATE node_state SET active_delivery_reservation_id = ? WHERE fiscal_number = ?",
-    )
-    .bind(&res[..])
-    .bind(FN)
-    .execute(app.db())
-    .await
-    .unwrap();
+    sqlx::query("UPDATE node_state SET active_delivery_reservation_id = ? WHERE fiscal_number = ?")
+        .bind(&res[..])
+        .bind(FN)
+        .execute(app.db())
+        .await
+        .unwrap();
     assert!(authorize(app.db(), res, stored, max).await.is_ok());
     // A newer generation (the reservation is no longer the current authority).
     sqlx::query(
@@ -2331,15 +2329,18 @@ async fn r9b_other_stored_bytes_are_never_sent_and_are_reported_once() {
         assert_hold_untouched(&app, 2, res).await;
     }
     assert_eq!(tax.sends(), sends_before, "zero sends");
-    assert_eq!(real_sends(app.db(), 2).await.len(), 1, "no attempt recorded");
-    let critical: Vec<String> = sqlx::query_scalar(
-        "SELECT severity FROM audit_log WHERE event_type = ? AND entity_id = ?",
-    )
-    .bind(HELD_RESEND_BYTES_DIFFER_EVENT)
-    .bind(hex(&res))
-    .fetch_all(app.db())
-    .await
-    .unwrap();
+    assert_eq!(
+        real_sends(app.db(), 2).await.len(),
+        1,
+        "no attempt recorded"
+    );
+    let critical: Vec<String> =
+        sqlx::query_scalar("SELECT severity FROM audit_log WHERE event_type = ? AND entity_id = ?")
+            .bind(HELD_RESEND_BYTES_DIFFER_EVENT)
+            .bind(hex(&res))
+            .fetch_all(app.db())
+            .await
+            .unwrap();
     assert_eq!(critical, vec!["CRITICAL".to_string()]);
 }
 
@@ -2386,7 +2387,11 @@ async fn r10_a_crash_inside_the_resend_is_resolved_by_lastchk_after_the_start() 
             document_state: "ACK".into(),
         }
     );
-    assert_eq!(tax.sends(), sends_before + 1, "accepted by lastChk, no send");
+    assert_eq!(
+        tax.sends(),
+        sends_before + 1,
+        "accepted by lastChk, no send"
+    );
     assert_eq!(
         real_sends(app.db(), 2).await.len(),
         2,
@@ -2453,7 +2458,11 @@ async fn the_resend_door_refuses_other_bytes_and_another_binding_before_the_wire
             "{wrong:?}"
         );
     }
-    assert_eq!(tax.sends(), sends_before, "a refused door makes no wire call");
+    assert_eq!(
+        tax.sends(),
+        sends_before,
+        "a refused door makes no wire call"
+    );
 
     tax.will(Send::Accept("SFN-2"));
     let permit = authorize(app.db(), res, stored, max).await.unwrap();

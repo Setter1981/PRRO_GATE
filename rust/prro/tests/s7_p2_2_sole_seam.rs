@@ -352,7 +352,11 @@ fn production_callers_of(name: &str) -> Vec<CallSite> {
     let src_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut files = Vec::new();
     collect_rs_files(&src_root, &mut files);
-    assert!(!files.is_empty(), "no .rs files under {}", src_root.display());
+    assert!(
+        !files.is_empty(),
+        "no .rs files under {}",
+        src_root.display()
+    );
     let mut out = Vec::new();
     for path in &files {
         let rel = path
