@@ -160,15 +160,9 @@ pub enum FiscalError {
     /// in-flight as `Ok(202)`).  → `422 FISCAL_REJECTED`.  Whatever durable
     /// record the reject leaves (audit per the persistence pin, and/or a
     /// terminal ledger row) is written by `fiscalize`; the handler must NOT
-    /// release the inbox row.  `server_refusal` carries the tax service's own
-    /// code and text when the refusal is answered first-pass for a document whose
-    /// caller must see them (a refused online `SHIFT_OPEN`); `None` keeps the
-    /// plain answer (a refused SELL / RETURN, a replay).
+    /// release the inbox row.
     #[error("DPS rejected the receipt; request_id={request_id:02x?}")]
-    DpsRejected {
-        request_id: [u8; 16],
-        server_refusal: Option<String>,
-    },
+    DpsRejected { request_id: [u8; 16] },
 
     /// The node mode refuses fiscalization (a hard, deterministic refusal,
     /// distinct from a normal auto-offline which is success).  → `503` carrying
