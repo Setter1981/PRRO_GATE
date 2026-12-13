@@ -3199,13 +3199,16 @@ async fn the_resend_door_refuses_a_permit_pinned_to_a_capability_profile_or_endp
             permit.endpoint_config_revision(),
         );
         let sends_before = tax.sends();
-        let answer =
-            resubmit_held_for_testing(tax.as_ref(), &production_port, permit, first).await;
+        let answer = resubmit_held_for_testing(tax.as_ref(), &production_port, permit, first).await;
         assert!(
             matches!(answer, Err(SubmitRefused::BindingMismatch)),
             "{column}: {answer:?}"
         );
-        assert_eq!(tax.sends(), sends_before, "{column}: refused before the wire");
+        assert_eq!(
+            tax.sends(),
+            sends_before,
+            "{column}: refused before the wire"
+        );
         let expected = if column == "capability_profile_version" {
             (Some(1), None)
         } else {
