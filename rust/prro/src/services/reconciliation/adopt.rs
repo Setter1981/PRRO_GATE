@@ -584,8 +584,7 @@ pub async fn adopt(
                     // The state moved while the tax service was asked: refused, as before it.
                     let mut payload = refusal_payload(&fn_owned, &refusal, None);
                     payload["server_status"] = status_value;
-                    payload["dps_last_chk_id"] =
-                        serde_json::Value::String(dps_last_chk_id.clone());
+                    payload["dps_last_chk_id"] = serde_json::Value::String(dps_last_chk_id.clone());
                     audit_log::append_tx(
                         tx,
                         "node_state",
@@ -627,8 +626,7 @@ pub async fn adopt(
                 .await?;
             }
             // The Z counter — only ever raised.
-            let (z_after, z_source) =
-                z_counter_after(facts.next_z, summary.z_no, next_z_number);
+            let (z_after, z_source) = z_counter_after(facts.next_z, summary.z_no, next_z_number);
             if z_after != facts.next_z {
                 let moved = sqlx::query(
                     "UPDATE node_state SET next_z_report_number = ? \

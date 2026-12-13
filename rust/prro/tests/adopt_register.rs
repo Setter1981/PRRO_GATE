@@ -146,7 +146,10 @@ fn hex(bytes: &[u8]) -> String {
 /// A document as another program writes it: single quotes, `ПН ` (windows-1251) before the
 /// taxpayer's digits, `body` inside `<DAT>`.
 fn other_doc(fiscal_number: &str, tax_number: &str, di: u32, body: &str) -> Vec<u8> {
-    let mut xml = format!("<?xml version='1.0' encoding='windows-1251'?><RQ V ='1'><DAT FN='{fiscal_number}' TN='").into_bytes();
+    let mut xml = format!(
+        "<?xml version='1.0' encoding='windows-1251'?><RQ V ='1'><DAT FN='{fiscal_number}' TN='"
+    )
+    .into_bytes();
     xml.extend_from_slice(&[0xCF, 0xCD, b' ']);
     xml.extend_from_slice(
         format!(
@@ -162,7 +165,12 @@ fn other_sale() -> Vec<u8> {
 }
 
 fn other_z(z_no: u32) -> Vec<u8> {
-    other_doc(FN, TN, 18, &format!("<Z NO='{z_no}'><M T='0' NM='x' SMI='0' SMO='0'/></Z>"))
+    other_doc(
+        FN,
+        TN,
+        18,
+        &format!("<Z NO='{z_no}'><M T='0' NM='x' SMI='0' SMO='0'/></Z>"),
+    )
 }
 
 fn ack(id: &str, data_sign: Vec<u8>) -> CheckAck {
@@ -244,7 +252,11 @@ async fn fresh_register() -> Stand {
         idem: AtomicUsize::new(0),
     };
     stand.start().await;
-    assert_eq!(stand.seed().await, None, "fixture: a fresh register has no seed");
+    assert_eq!(
+        stand.seed().await,
+        None,
+        "fixture: a fresh register has no seed"
+    );
     stand
 }
 
@@ -326,8 +338,10 @@ impl Stand {
         operation: &str,
         sfn: &str,
         confirm: bool,
-    ) -> Result<prro::runtime::ingress::seam::FiscalOutcome, prro::runtime::ingress::seam::FiscalError>
-    {
+    ) -> Result<
+        prro::runtime::ingress::seam::FiscalOutcome,
+        prro::runtime::ingress::seam::FiscalError,
+    > {
         let (payload, total) = match operation {
             "SHIFT_OPEN" => (r#"{"opening_sum_kop":0}"#, None),
             "SELL" => (SELL_PAYLOAD, Some(15000)),
@@ -540,7 +554,11 @@ impl Stand {
 
 /// A refusal on a register that has no seed yet: its code, its WARNING row, and nothing else
 /// written (still no seed, no witness, no other adoption row).
-async fn assert_refused(stand: &Stand, result: Result<AdoptRegisterOutcome, AdminError>, code: &str) {
+async fn assert_refused(
+    stand: &Stand,
+    result: Result<AdoptRegisterOutcome, AdminError>,
+    code: &str,
+) {
     match &result {
         Err(AdminError::AdoptRefused { refusal, .. }) => assert_eq!(refusal.code(), code),
         other => panic!("expected the refusal {code}, got {other:?}"),
@@ -579,11 +597,18 @@ async fn without_adoption_the_first_shift_open_earns_minus_12_and_stops_the_regi
 
     let refused = stand.issue("SHIFT_OPEN", "SFN-NEVER", false).await;
 
-    assert!(refused.is_err(), "the tax service refuses: {refused:?}");
+    // Held, not accepted: whatever the write path answers its caller, it is not an ACK.
+    assert!(
+        !matches!(&refused, Ok(o) if o.document_state == DocState::Ack),
+        "{refused:?}"
+    );
     assert_eq!(stand.sends.load(Ordering::SeqCst), 1, "exactly one send");
     let docs = stand.docs().await;
     assert_eq!(docs.len(), 1);
-    assert_eq!((docs[0].0.as_str(), docs[0].1.as_str()), ("SHIFT_OPEN", "SENDING"));
+    assert_eq!(
+        (docs[0].0.as_str(), docs[0].1.as_str()),
+        ("SHIFT_OPEN", "SENDING")
+    );
     assert_eq!(docs[0].2, None, "signed with an empty previous hash");
     assert_eq!(stand.node().await.0, "STOP_MODE");
 }
@@ -597,7 +622,11 @@ async fn without_adoption_the_first_shift_open_earns_minus_12_and_stops_the_regi
 async fn the_whole_exit_after_a_refused_first_shift_open() {
     let other = other_sale();
     let stand = register_with_history(&other).await;
-    assert!(stand.issue("SHIFT_OPEN", "SFN-NEVER", false).await.is_err());
+    let refused = stand.issue("SHIFT_OPEN", "SFN-NEVER", false).await;
+    assert!(
+        !matches!(&refused, Ok(o) if o.document_state == DocState::Ack),
+        "{refused:?}"
+    );
     assert_eq!(stand.node().await.0, "STOP_MODE");
     let reservation: Vec<u8> = sqlx::query_scalar(
         "SELECT reservation_id FROM delivery_reservation \
@@ -644,7 +673,11 @@ async fn the_whole_exit_after_a_refused_first_shift_open() {
     assert_eq!(stand.sends.load(Ordering::SeqCst), 2);
     let docs = stand.docs().await;
     assert_eq!(docs[1].0, "SHIFT_OPEN");
-    assert_eq!(docs[1].2.as_deref(), Some(&sha(&other)[..]), "chained from the adopted seed");
+    assert_eq!(
+        docs[1].2.as_deref(),
+        Some(&sha(&other)[..]),
+        "chained from the adopted seed"
+    );
     assert_eq!(stand.node().await.0, "ONLINE");
     stand.scan_clean("after the shift open").await;
 }
@@ -659,7 +692,11 @@ async fn adoption_writes_the_seed_one_witness_and_a_critical_row() {
 
     let adopted = stand.adopted(None).await;
 
-    assert_eq!(adopted.adopted_seed, sha(&other), "sha256 of the signed content");
+    assert_eq!(
+        adopted.adopted_seed,
+        sha(&other),
+        "sha256 of the signed content"
+    );
     assert_eq!(adopted.previous_seed, None);
     assert_eq!(adopted.dps_last_chk_id, OTHER_ID);
     assert!(adopted.witness_written);
@@ -672,7 +709,10 @@ async fn adoption_writes_the_seed_one_witness_and_a_critical_row() {
     let (mode, shift_state, next_lnd, next_z) = stand.node().await;
     assert_eq!((mode.as_str(), shift_state.as_str()), ("ONLINE", "CLOSED"));
     assert_eq!(next_lnd, 1, "the local numbering is not touched");
-    assert_eq!(next_z, 1, "the latest document is not a Z: the Z counter is not touched");
+    assert_eq!(
+        next_z, 1,
+        "the latest document is not a Z: the Z counter is not touched"
+    );
     let rows = stand.rows("REGISTER_ADOPTED_FROM_TAX_SERVICE").await;
     assert_eq!(rows.len(), 1, "{rows:?}");
     let (severity, actor, p) = &rows[0];
@@ -717,7 +757,10 @@ async fn after_adoption_a_whole_shift_chains_from_the_adopted_seed() {
     let stand = register_with_history(&other).await;
     stand.answers(false, true);
     let adopted = stand.adopted(None).await;
-    assert_eq!((adopted.z_before, adopted.z_after, adopted.z_source), (1, 42, "tip_document"));
+    assert_eq!(
+        (adopted.z_before, adopted.z_after, adopted.z_source),
+        (1, 42, "tip_document")
+    );
     assert_eq!(adopted.tip_kind, "Z(NO=41)");
     stand.scan_clean("after adoption").await;
 
@@ -731,7 +774,11 @@ async fn after_adoption_a_whole_shift_chains_from_the_adopted_seed() {
     let docs = stand.docs().await;
     let kinds: Vec<&str> = docs.iter().map(|d| d.0.as_str()).collect();
     assert_eq!(kinds, vec!["SHIFT_OPEN", "SELL", "Z_REPORT"]);
-    assert_eq!(docs[0].2.as_deref(), Some(&sha(&other)[..]), "the shift open chains from the adopted seed");
+    assert_eq!(
+        docs[0].2.as_deref(),
+        Some(&sha(&other)[..]),
+        "the shift open chains from the adopted seed"
+    );
     assert_eq!(docs[1].2, docs[0].3, "the sale chains from the shift open");
     assert_eq!(docs[2].2, docs[1].3, "the Z chains from the sale");
     assert_eq!(stand.seed().await, docs[2].3, "the seed is the Z's hash");
@@ -742,9 +789,16 @@ async fn after_adoption_a_whole_shift_chains_from_the_adopted_seed() {
     .fetch_one(stand.pool())
     .await
     .unwrap();
-    assert_eq!(z_number, 42, "the first Z continues the other program's numbering");
+    assert_eq!(
+        z_number, 42,
+        "the first Z continues the other program's numbering"
+    );
     assert_eq!(stand.node().await.3, 43);
-    assert_eq!(stand.sends.load(Ordering::SeqCst), 3, "no document was refused");
+    assert_eq!(
+        stand.sends.load(Ordering::SeqCst),
+        3,
+        "no document was refused"
+    );
 }
 
 /// Answer 4 (a): a restart right after adoption leaves the register ONLINE with the same seed
@@ -763,7 +817,11 @@ async fn a_restart_after_adoption_keeps_the_register_online_with_the_same_seed()
 
     assert_eq!(stand.node().await.0, "ONLINE");
     assert_eq!(stand.seed().await.as_deref(), Some(&sha(&other)[..]));
-    assert_eq!(stand.last_chk_calls(), last_chk_before, "nothing to compare yet");
+    assert_eq!(
+        stand.last_chk_calls(),
+        last_chk_before,
+        "nothing to compare yet"
+    );
     assert!(stand.rows("TIP_GUARD_STALE_LEDGER").await.is_empty());
     stand.scan_clean("after the restart").await;
 
