@@ -60,9 +60,9 @@
 
 use super::convert::{aggregate_z_payload, convert_to_signer_payload, ConvertError};
 use super::dto::{
-    request_id_to_string, to_canonical_fiscal_command_with_context, CanonicalCommand,
-    CanonicalErrorResponse, CanonicalResponse, CommandType, MappingError, Totals, XReportPayload,
-    SCHEMA_VERSION,
+    receipt_identity, request_id_to_string, to_canonical_fiscal_command_with_context,
+    CanonicalCommand, CanonicalErrorResponse, CanonicalResponse, CommandType, MappingError, Totals,
+    XReportPayload, SCHEMA_VERSION,
 };
 use super::policy::{classify_command, CommandClass};
 use super::replay::{conflict_response, resolve_replay, ReplayResolution};
@@ -444,6 +444,13 @@ fn build_success(
         CommandType::Return => (0, totals.return_kopecks),
         _ => (0, 0),
     };
+    // The SAME identity rule as every replay (bd PRRO_GATE-bum): an offline receipt is
+    // answered with its offline fiscal number and business time.
+    let (fiscal_id, fiscal_ts, issued_offline) = receipt_identity(
+        fo.fiscal_id.clone(),
+        fo.fiscal_ts.clone(),
+        fo.offline.as_ref(),
+    );
     IngressResponse {
         http_status: 200,
         body: IngressBody::Success(CanonicalResponse {
@@ -453,8 +460,9 @@ fn build_success(
             // DocumentId is a 16-byte uuid; render lowercase-32-hex — the
             // SAME shape the replay path emits via SQL `lower(hex(...))`.
             document_id: request_id_to_string(fo.document_id.as_bytes()),
-            fiscal_id: fo.fiscal_id.clone(),
-            fiscal_ts: fo.fiscal_ts.clone(),
+            fiscal_id,
+            fiscal_ts,
+            issued_offline,
             document_state: fo.document_state.as_str().to_string(),
             sale_total_kopecks,
             return_total_kopecks,
@@ -1158,9 +1166,12 @@ mod tests {
             fiscal_ts: Some("2026-06-06T12:00:00Z".to_string()),
             document_state: DocState::Ack,
             report_xml: None,
+            offline: None,
         }
     }
 
+    /// An offline-issued outcome whose offline number could not be read back (the degraded
+    /// shape of `inline::offline_issue_just_applied`): still a 200, `fiscal_id` null.
     fn offline_outcome() -> FiscalOutcome {
         FiscalOutcome {
             document_id: DocumentId::new(),
@@ -1168,6 +1179,75 @@ mod tests {
             fiscal_ts: None,
             document_state: DocState::OfflineLocalAck,
             report_xml: None,
+            offline: Some(super::super::seam::OfflineIssue {
+                fiscal_no: None,
+                issued_at: Some("2026-06-06T11:59:00Z".to_string()),
+            }),
+        }
+    }
+
+    /// bd PRRO_GATE-bum — the first answer for a receipt issued offline carries its offline
+    /// fiscal number, its business time and the marker — not the (absent) DPS id / time.
+    #[tokio::test]
+    async fn offline_success_answers_the_offline_number_and_business_time() {
+        let (_d, main, secure) = fresh_pools().await;
+        let wp = RecordingOk {
+            captured: Mutex::new(None),
+            out: FiscalOutcome {
+                offline: Some(super::super::seam::OfflineIssue {
+                    fiscal_no: Some("eYme-jhnkWQ".to_string()),
+                    issued_at: Some("2026-06-06T11:59:00Z".to_string()),
+                }),
+                ..offline_outcome()
+            },
+        };
+        let r = handle_command(
+            &sell_cmd("idem-off-n", 15000),
+            FN,
+            drv(),
+            Protocol::Rest,
+            &main,
+            &secure,
+            &wp,
+        )
+        .await;
+        assert_eq!(r.http_status, 200);
+        match r.body {
+            IngressBody::Success(resp) => {
+                assert_eq!(resp.fiscal_id.as_deref(), Some("eYme-jhnkWQ"));
+                assert_eq!(resp.fiscal_ts.as_deref(), Some("2026-06-06T11:59:00Z"));
+                assert!(resp.issued_offline);
+                assert_eq!(resp.document_state, "OFFLINE_LOCAL_ACK");
+            }
+            other => panic!("expected Success, got {other:?}"),
+        }
+        // Online: unchanged — the DPS id and confirmation time, marker off.
+        let wp = RecordingOk {
+            captured: Mutex::new(None),
+            out: ack_outcome(),
+        };
+        let r = handle_command(
+            &sell_cmd("idem-on-n", 15000),
+            FN,
+            drv(),
+            Protocol::Rest,
+            &main,
+            &secure,
+            &wp,
+        )
+        .await;
+        match r.body {
+            IngressBody::Success(resp) => {
+                assert_eq!(
+                    (
+                        resp.fiscal_id.as_deref(),
+                        resp.fiscal_ts.as_deref(),
+                        resp.issued_offline
+                    ),
+                    (Some("777001"), Some("2026-06-06T12:00:00Z"), false)
+                );
+            }
+            other => panic!("expected Success, got {other:?}"),
         }
     }
 
@@ -1180,6 +1260,7 @@ mod tests {
             fiscal_ts: None,
             document_state: DocState::Sending,
             report_xml: None,
+            offline: None,
         }
     }
 
@@ -2218,6 +2299,7 @@ mod tests {
                 fiscal_ts: None,
                 document_state: DocState::Rejected,
                 report_xml: None,
+                offline: None,
             },
         };
         let r = handle_command(

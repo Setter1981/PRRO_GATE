@@ -196,11 +196,19 @@ pub async fn insert_opening(
 ///   on re-entry (defence-in-depth — the whitelist already forbids
 ///   re-entry into DRAINING, but if a future whitelist edit adds
 ///   such an edge the stamp stays correct).
-/// - `→ Closed`: stamps `closed_at = COALESCE(closed_at, CURRENT_TIMESTAMP)`.
+/// - `→ Closed`: stamps `closed_at = COALESCE(closed_at, <now>)`.
 ///   Only DRAINING → CLOSED triggers this — `closed_at` is the
-///   "normal shutdown" timestamp.
+///   "normal shutdown" timestamp.  `<now>` is `Utc::now()` in RFC 3339,
+///   the clock and the form of `opened_at` (the session openers stamp
+///   `chrono::Utc::now().to_rfc3339()`): the 168h monthly budget
+///   (`time_budget::compute_budgets_for_fn`) reads both as one interval.
+///   It was SQLite's `CURRENT_TIMESTAMP` (`YYYY-MM-DD HH:MM:SS`), which
+///   the budget's RFC 3339 reader could not parse — every CLOSED session
+///   then counted as still open, up to `now`.
 /// - `→ Aborted`: stamps `reason_abort = ?` (caller-supplied,
-///   required non-empty; else [`OfflineSessionError::MissingReasonAbort`]).
+///   required non-empty; else [`OfflineSessionError::MissingReasonAbort`])
+///   and `aborted_at = COALESCE(aborted_at, <now>)` (RFC 3339, like
+///   `closed_at`; migration 047 — the end the monthly budget reads).
 ///   Does NOT stamp `closed_at` — operator pin: ABORTED is an
 ///   abnormal-exit state distinct from CLOSED; the absence of
 ///   `closed_at` is itself a structural signal that the session
@@ -242,29 +250,39 @@ pub async fn transition_state(
                 .await?
             }
             OfflineSessionState::Closed => {
+                // The form and clock of `opened_at` (see the doc above).
+                let closed_at = chrono::Utc::now().to_rfc3339();
                 sqlx::query(
                     "UPDATE offline_sessions \
-                 SET state = ?, closed_at = COALESCE(closed_at, CURRENT_TIMESTAMP) \
+                 SET state = ?, closed_at = COALESCE(closed_at, ?) \
                  WHERE offline_session_id = ? AND state = ?",
                 )
                 .bind(to.as_str())
+                .bind(closed_at)
                 .bind(DbOfflineSessionId(session_id))
                 .bind(from.as_str())
                 .execute(&mut **tx)
                 .await?
             }
             OfflineSessionState::Aborted => {
-                // Per operator review pin: ABORTED stamps reason_abort
-                // ONLY.  closed_at is reserved for the normal CLOSED
+                // Per operator review pin: ABORTED does NOT stamp
+                // closed_at — closed_at is reserved for the normal CLOSED
                 // exit; absence of closed_at is a structural signal
-                // that the session did not complete normally.
+                // that the session did not complete normally.  It stamps
+                // reason_abort and its OWN end mark, aborted_at
+                // (migration 047, ruling 2026-12-12), in the form and from
+                // the clock of opened_at / closed_at: without an end the
+                // 168h monthly budget counted an ABORTED session up to
+                // `now`, in every later month too.
+                let aborted_at = chrono::Utc::now().to_rfc3339();
                 sqlx::query(
                     "UPDATE offline_sessions \
-                 SET state = ?, reason_abort = ? \
+                 SET state = ?, reason_abort = ?, aborted_at = COALESCE(aborted_at, ?) \
                  WHERE offline_session_id = ? AND state = ?",
                 )
                 .bind(to.as_str())
                 .bind(reason_abort)
+                .bind(aborted_at)
                 .bind(DbOfflineSessionId(session_id))
                 .bind(from.as_str())
                 .execute(&mut **tx)
