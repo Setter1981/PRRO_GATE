@@ -358,6 +358,59 @@ mod tests {
         assert_eq!(shown_address("host:1/a@b"), "host:1/a@b");
     }
 
+    /// The address a register talks to, by the "Шлюз" page's rule — and, in words, why there
+    /// is none.
+    #[test]
+    fn register_address_decides_the_address_or_says_why_not() {
+        use super::register_address;
+        use crate::db::models::enums::FiscalMode;
+        const MAIN: &str = "https://fiscal.example.ua:443";
+        const DEMO: &str = "https://cabinet.tax.gov.ua:9443";
+        const LOCAL: &str = "http://127.0.0.1:18999";
+        let fnum = "4000000001";
+        // A fiscal register: the main address.
+        assert_eq!(
+            register_address(Some(MAIN), None, fnum, FiscalMode::Prod),
+            Ok(MAIN.to_string())
+        );
+        // A test register beside it: the demo server, or the configured test address.
+        assert_eq!(
+            register_address(Some(MAIN), None, fnum, FiscalMode::Test),
+            Ok(DEMO.to_string())
+        );
+        assert_eq!(
+            register_address(Some(MAIN), Some(LOCAL), fnum, FiscalMode::Test),
+            Ok(LOCAL.to_string())
+        );
+        // A test-only gateway: the main (test) address itself.
+        assert_eq!(
+            register_address(Some(DEMO), None, fnum, FiscalMode::Test),
+            Ok(DEMO.to_string())
+        );
+        // Refusals.
+        for missing in [None, Some(""), Some("   ")] {
+            assert_eq!(
+                register_address(missing, None, fnum, FiscalMode::Prod),
+                Err("адресу ДПС не вказано")
+            );
+        }
+        assert_eq!(
+            register_address(Some(DEMO), None, fnum, FiscalMode::Prod),
+            Err("фіскальна каса, а адреса тестова — служба з такими налаштуваннями не запуститься")
+        );
+        assert_eq!(
+            register_address(Some(MAIN), Some(MAIN), fnum, FiscalMode::Test),
+            Err(
+                "адреса для тестових кас не тестова — служба з такими налаштуваннями не \
+                 запуститься"
+            )
+        );
+        assert_eq!(
+            register_address(Some("not an address"), None, fnum, FiscalMode::Prod),
+            Err("адресу ДПС не вдається прочитати")
+        );
+    }
+
     #[test]
     fn host_only_drops_credentials_path_and_query() {
         use super::host_only;

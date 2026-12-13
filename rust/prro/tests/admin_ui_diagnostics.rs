@@ -678,6 +678,7 @@ async fn a_live_check_with_all_good_says_so_and_sends_only_reads() {
     for line in [
         "Перевірка зв'язку з ДПС — ",
         "  Зв'язок з ДПС: є",
+        "  Наші касири:\n    - Олена Основна (основний): у ДПС — касир",
         "  Стан каси в ДПС: зміна відкрита, онлайн",
         &format!("  Останній документ: у ДПС {LOCAL_TIP}, у нашій базі {LOCAL_TIP} — збігаються"),
         "    - Олена Основна (основний): у ДПС — касир; ключ дійсний, ще ",
@@ -780,6 +781,21 @@ async fn a_live_check_says_when_a_cashier_is_not_registered() {
     }
     let payload: serde_json::Value = serde_json::from_str(&audit_rows(s.db()).await[0].1).unwrap();
     assert_eq!(payload["keys_not_listed"], 2);
+}
+
+/// The cooldown says how long is left: the whole 30 s right after a check, 20 s ten seconds
+/// later.
+#[tokio::test]
+async fn the_cooldown_says_how_long_is_left() {
+    let s = stand().await;
+    assert_eq!(check(&s, FN).await.status, StatusCode::OK);
+    let at_once = check(&s, FN).await;
+    assert_eq!(at_once.status, StatusCode::TOO_MANY_REQUESTS);
+    assert_has(&at_once.body, "Спробуйте за 30 с.");
+    s.clock.advance_secs(10);
+    let later = check(&s, FN).await;
+    assert_eq!(later.status, StatusCode::TOO_MANY_REQUESTS);
+    assert_has(&later.body, "Спробуйте за 20 с.");
 }
 
 #[tokio::test]

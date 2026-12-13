@@ -385,16 +385,6 @@ pub enum ServerTip {
     Failed(DpsError),
 }
 
-impl ServerTip {
-    /// The server's tip id, when it named one.
-    pub fn id(&self) -> Option<&str> {
-        match self {
-            ServerTip::Doc { id, .. } => Some(id),
-            ServerTip::NotFound | ServerTip::Failed(_) => None,
-        }
-    }
-}
-
 /// The facts the live checks read — READ RPCs and SELECTs only ([`collect_live`]). Shared by
 /// `prro doctor --live` ([`run_live`], which prints them as it always did) and the admin
 /// page's "Перевірити зв'язок з ДПС" ([`crate::services::dps_probe`]).

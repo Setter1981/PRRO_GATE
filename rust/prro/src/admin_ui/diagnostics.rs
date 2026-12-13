@@ -101,8 +101,13 @@ async fn report_text(
         kyiv_secs(started),
         hours_minutes((now - started).num_seconds())
     ));
-    out.push(clock_line(st));
-    out.extend(backup_lines(st, now));
+    out.push(clock_line(
+        st.inner
+            .clock_check
+            .as_ref()
+            .map(crate::runtime::clock_check::ClockCheck::status),
+    ));
+    out.extend(backup_lines(st.inner.backup.as_ref(), now));
     out.push(
         "Цілісність бази під час запуску: пройдена (з пошкодженою базою служба не запускається)"
             .to_string(),
@@ -124,12 +129,12 @@ async fn report_text(
     Ok((text, fns))
 }
 
-fn clock_line(st: &AdminUiState) -> String {
+/// The PC-clock check's line; `status` — `None` when the check does not run with this page.
+fn clock_line(status: Option<crate::runtime::clock_check::ClockStatus>) -> String {
     use crate::runtime::clock_check::Verdict;
-    let Some(check) = st.inner.clock_check.as_ref() else {
+    let Some(status) = status else {
         return "Годинник ПК: перевірка годинника за ДПС з цією адмінкою не працює".to_string();
     };
-    let status = check.status();
     let mut line = match &status.last {
         None => "Годинник ПК: ще не перевірявся за годинником ДПС".to_string(),
         Some(j) => {
@@ -161,8 +166,9 @@ fn clock_line(st: &AdminUiState) -> String {
     line
 }
 
-fn backup_lines(st: &AdminUiState, now: DateTime<Utc>) -> Vec<String> {
-    let Some(cfg) = &st.inner.backup else {
+/// The backup lines; `backup` — `None` when this page was started without the backup settings.
+fn backup_lines(backup: Option<&crate::config::BackupCfg>, now: DateTime<Utc>) -> Vec<String> {
+    let Some(cfg) = backup else {
         return vec!["Резервні копії: невідомо (адмінку запущено без налаштувань копій)".into()];
     };
     if !cfg.enabled {
@@ -847,4 +853,186 @@ async fn render(
     let mut resp = signed_in_page(st, sess, "Діагностика", false, &body).await;
     *resp.status_mut() = status;
     resp
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use chrono::TimeZone;
+
+    use super::*;
+    use crate::config::BackupCfg;
+    use crate::runtime::clock_check::{ClockStatus, Judged, Verdict};
+    use crate::transports::dps::error::AuthorizationKind;
+
+    fn checked_at() -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(2026, 12, 13, 10, 0, 0).unwrap()
+    }
+
+    fn judged(verdict: Verdict, skew_ms: i64) -> ClockStatus {
+        ClockStatus {
+            last: Some(Judged {
+                verdict,
+                skew_ms,
+                at: checked_at(),
+            }),
+            consecutive_failures: 0,
+        }
+    }
+
+    /// The skew is shown in whole seconds, rounded half up from milliseconds, either sign.
+    #[test]
+    fn the_clock_line_rounds_the_skew_to_whole_seconds() {
+        for (skew_ms, secs) in [
+            (0, 0),
+            (499, 0),
+            (500, 1),
+            (1_500, 2),
+            (-1_500, 2),
+            (2_600, 3),
+            (-2_600, 3),
+            (61_499, 61),
+        ] {
+            let line = clock_line(Some(judged(Verdict::OnTime, skew_ms)));
+            assert!(
+                line.contains(&format!("(різниця з ДПС {secs} с)")),
+                "{skew_ms} ms: {line}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_clock_line_names_the_direction_of_a_wrong_clock() {
+        let ahead = clock_line(Some(judged(Verdict::Skewed, 90_000)));
+        assert!(
+            ahead.contains("РОЗХОДИТЬСЯ з ДПС на 90 с (ПК поспішає)"),
+            "{ahead}"
+        );
+        let behind = clock_line(Some(judged(Verdict::Skewed, -90_000)));
+        assert!(
+            behind.contains("РОЗХОДИТЬСЯ з ДПС на 90 с (ПК відстає)"),
+            "{behind}"
+        );
+    }
+
+    /// A run of checks without an answer is named from the first one on, never when there is
+    /// none.
+    #[test]
+    fn the_clock_line_counts_the_checks_without_an_answer() {
+        let quiet = clock_line(Some(judged(Verdict::OnTime, 0)));
+        assert!(!quiet.contains("без відповіді"), "{quiet}");
+        for (n, word) in [(1u32, "перевірка"), (3, "перевірки"), (5, "перевірок")] {
+            let line = clock_line(Some(ClockStatus {
+                last: None,
+                consecutive_failures: n,
+            }));
+            assert!(line.starts_with("Годинник ПК: ще не перевірявся"), "{line}");
+            assert!(
+                line.ends_with(&format!("; останні {n} {word} без відповіді")),
+                "{line}"
+            );
+        }
+        assert_eq!(
+            clock_line(None),
+            "Годинник ПК: перевірка годинника за ДПС з цією адмінкою не працює"
+        );
+        assert_eq!(
+            clock_line(Some(ClockStatus::default())),
+            "Годинник ПК: ще не перевірявся за годинником ДПС"
+        );
+    }
+
+    #[test]
+    fn the_backup_lines_say_what_is_set() {
+        let now = checked_at();
+        assert_eq!(
+            backup_lines(None, now),
+            vec!["Резервні копії: невідомо (адмінку запущено без налаштувань копій)"]
+        );
+        let off = BackupCfg {
+            enabled: false,
+            ..BackupCfg::default()
+        };
+        assert_eq!(backup_lines(Some(&off), now), vec!["Резервні копії: вимкнено"]);
+        let hourly = BackupCfg {
+            dir: std::path::PathBuf::from("/nonexistent/prro-diagnostics-backups"),
+            interval_seconds: 3600,
+            ..BackupCfg::default()
+        };
+        assert_eq!(
+            backup_lines(Some(&hourly), now),
+            vec![
+                "Резервні копії: кожні 60 хв",
+                "  основна база: копій ще немає",
+                "  захищена база: копій ще немає",
+            ]
+        );
+        // An interval past i64 (only a config built in code can carry one; a TOML integer
+        // cannot) reads as i64::MAX / 4 seconds — never as "every 0 minutes".
+        let huge = BackupCfg {
+            interval_seconds: u64::MAX,
+            ..hourly
+        };
+        assert_eq!(
+            backup_lines(Some(&huge), now)[0],
+            "Резервні копії: кожні 38430716820228232 хв"
+        );
+    }
+
+    #[test]
+    fn every_offline_session_state_has_its_own_words() {
+        let mut seen = HashSet::new();
+        for (state, word) in [
+            ("OPEN", "відкрита"),
+            ("DRAINING", "досилання"),
+            ("OPENING", "відкривається"),
+            ("CLOSED", "невідомому"),
+        ] {
+            let words = offline_session_word(state);
+            assert!(!words.trim().is_empty(), "{state}");
+            assert!(words.contains(word), "{state}: {words}");
+            assert!(seen.insert(words), "{state}: {words} repeats");
+        }
+    }
+
+    /// Each kind of failure in its own words, never the error's own text (it may name the
+    /// address).
+    #[test]
+    fn every_kind_of_tax_service_error_has_its_own_words() {
+        let refused = DpsError::Authorization {
+            code: -13,
+            kind: AuthorizationKind::FiscalNumberNotRegistered,
+            message: "secret-host.example".into(),
+        };
+        let mut seen = HashSet::new();
+        for (error, word) in [
+            (
+                DpsError::Transport("secret-host.example".into()),
+                "немає з'єднання",
+            ),
+            (
+                DpsError::RemoteStatus {
+                    code: "Unauthenticated".into(),
+                    message: "secret-host.example".into(),
+                },
+                "відмовила в доступі",
+            ),
+            (DpsError::NotFound, "не знайшла"),
+            (
+                DpsError::Internal("secret-host.example".into()),
+                "відповіла помилкою",
+            ),
+        ] {
+            let words = dps_error_words(&error);
+            assert!(!words.trim().is_empty(), "{error:?}");
+            assert!(words.contains(word), "{error:?}: {words}");
+            assert!(!words.contains("secret-host"), "{error:?}: {words}");
+            assert!(seen.insert(words), "{error:?}: {words} repeats");
+        }
+        assert!(
+            dps_error_words(&refused).contains("відмовила в доступі"),
+            "an authorization refusal is a refusal of access"
+        );
+    }
 }

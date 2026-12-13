@@ -8,7 +8,7 @@
 use std::sync::Mutex;
 
 use async_trait::async_trait;
-use prro::doctor::live::{collect_live, live_fact_lines};
+use prro::doctor::live::{collect_live, live_fact_lines, run_live};
 use prro::transports::dps::channel::DpsChannel;
 use prro::transports::dps::dto::{
     CheckAck, CheckEnvelope, CheckSignBlob, OfflineCodesResponse, RroInfo, StatusSnapshot,
@@ -122,6 +122,25 @@ async fn lines(stub: &Stub, pool: &SqlitePool) -> (Vec<String>, bool) {
     let facts = collect_live(pool, stub, &CheckSignBlob(vec![1, 2]), FN).await;
     assert_eq!(*stub.calls.lock().unwrap(), vec!["status_rro", "last_chk"]);
     live_fact_lines(&facts, FN)
+}
+
+/// `run_live` — what `prro doctor --live` turns into its exit status (`run_live_from_env`
+/// fails the run on `false`): a valid key with the server's facts in order passes, a
+/// divergence of the last documents fails it (the verdict of checks 3–5 reaches the caller).
+#[tokio::test]
+async fn run_live_passes_in_sync_and_fails_on_a_divergence() {
+    const VALID_TO: &str = "2099-01-01T00:00:00Z";
+    let (_d, pool) = ledger(true, Some("7001")).await;
+    let in_sync = Stub::new(Ok(online()), Ok(ack("7001", vec![])));
+    assert!(
+        run_live(&pool, &in_sync, &CheckSignBlob(vec![1]), FN, VALID_TO, "CN=T").await,
+        "in sync, a pool warning only: the run passes"
+    );
+    let diverged = Stub::new(Ok(online()), Ok(ack("7002", vec![])));
+    assert!(
+        !run_live(&pool, &diverged, &CheckSignBlob(vec![1]), FN, VALID_TO, "CN=T").await,
+        "the last documents differ: the run fails"
+    );
 }
 
 #[tokio::test]
