@@ -112,7 +112,7 @@ pub fn read_all(dir: &Path, now: DateTime<Utc>) -> Vec<Seen> {
             let token = component_token(name.trim_end_matches(".heartbeat.json"));
             let too_big = e
                 .metadata()
-                .map(|m| m.len() == MAX_FILE_BYTES)
+                .map(|m| m.len() > MAX_FILE_BYTES)
                 .unwrap_or(true);
             let parsed = (!too_big)
                 .then(|| std::fs::read(e.path()).ok())

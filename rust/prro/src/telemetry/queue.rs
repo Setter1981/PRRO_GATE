@@ -50,8 +50,7 @@ pub fn list(dir: &Path) -> Vec<Queued> {
 
 /// Bytes held by the queue.
 pub fn total_bytes(dir: &Path) -> u64 {
-    let _ = dir;
-    1
+    list(dir).iter().map(|q| q.bytes).sum()
 }
 
 /// Put a report into the queue, then drop the oldest past the bounds. Returns how many were

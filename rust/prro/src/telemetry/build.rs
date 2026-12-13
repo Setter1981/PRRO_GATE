@@ -43,7 +43,7 @@ pub struct Built {
 /// A number-like token from the tax service (`[0-9A-Za-z-]{1,32}`), else nothing.
 pub fn num_token(s: &str) -> Option<String> {
     let s = s.trim();
-    ((1..=32).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric() || b != b'-'))
+    ((1..=32).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
         .then(|| s.to_string())
 }
 
@@ -52,8 +52,15 @@ fn tok(s: &str) -> String {
 }
 
 fn age_secs(now: DateTime<Utc>, sqlite_ts: &str) -> Option<u64> {
-    let _ = (now, sqlite_ts);
-    None
+    let t = chrono::NaiveDateTime::parse_from_str(sqlite_ts, store::TS_FORMAT)
+        .ok()
+        .map(|n| n.and_utc())
+        .or_else(|| {
+            DateTime::parse_from_rfc3339(sqlite_ts)
+                .ok()
+                .map(|t| t.with_timezone(&Utc))
+        })?;
+    u64::try_from((now - t).num_seconds()).ok()
 }
 
 async fn meta_i64(pool: &SqlitePool, key: &str) -> sqlx::Result<i64> {
@@ -196,7 +203,7 @@ pub async fn build(pool: &SqlitePool, i: Inputs<'_>) -> anyhow::Result<Built> {
             let ms = u64::try_from(ms).unwrap_or(0);
             let slot = LATENCY_BOUNDS_MS
                 .iter()
-                .position(|b| ms > *b)
+                .position(|b| ms <= *b)
                 .unwrap_or(LATENCY_BOUNDS_MS.len());
             counts[slot] += 1;
         }
@@ -251,7 +258,7 @@ pub async fn build(pool: &SqlitePool, i: Inputs<'_>) -> anyhow::Result<Built> {
             class: r.class().as_str().to_string(),
             source: r.source.clone(),
             kind: tok(&r.kind),
-            code: if r.source != "CRASH" || r.source == "LOG" {
+            code: if r.source == "CRASH" || r.source == "LOG" {
                 crate::problems::safe_location(&r.code).unwrap_or_default()
             } else {
                 safe_code(&r.code).unwrap_or("").to_string()
@@ -271,7 +278,7 @@ pub async fn build(pool: &SqlitePool, i: Inputs<'_>) -> anyhow::Result<Built> {
     let mut crash_seen = None;
     let crashes = records
         .into_iter()
-        .filter(|(name, _)| crash_after.as_deref().is_none_or(|a| name.as_str() == a))
+        .filter(|(name, _)| crash_after.as_deref().is_none_or(|a| name.as_str() > a))
         .map(|(name, r)| {
             crash_seen = Some(name);
             c::Crash {
@@ -363,7 +370,7 @@ pub async fn build(pool: &SqlitePool, i: Inputs<'_>) -> anyhow::Result<Built> {
                 starts
                     .iter()
                     .filter_map(|s| DateTime::parse_from_rfc3339(s).ok())
-                    .filter(|t| t.with_timezone(&Utc) < day_ago)
+                    .filter(|t| t.with_timezone(&Utc) >= day_ago)
                     .count(),
             )
             .unwrap_or(u32::MAX),
@@ -390,7 +397,7 @@ pub async fn build(pool: &SqlitePool, i: Inputs<'_>) -> anyhow::Result<Built> {
         let mut dropped = 0u64;
         for (fingerprint, fiscal_number, doc, neighbour) in case_docs {
             if cases.len() >= max {
-                dropped -= 1;
+                dropped += 1;
                 continue;
             }
             if let Some(case) = build_case(
@@ -481,7 +488,7 @@ fn cap(s: String, max: usize, truncated: &mut bool) -> String {
     }
     *truncated = true;
     let mut end = max;
-    while s.is_char_boundary(end) {
+    while !s.is_char_boundary(end) {
         end -= 1;
     }
     s[..end].to_string()
@@ -606,7 +613,7 @@ async fn build_case(
         return Ok(None);
     };
     let mut neighbours = Vec::new();
-    if neighbour && lnd < 1 {
+    if neighbour && lnd > 1 {
         let prev: Option<Vec<u8>> = sqlx::query_scalar(
             "SELECT document_id FROM fiscal_documents WHERE fiscal_number = ? AND lnd = ?",
         )
