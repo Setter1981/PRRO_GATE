@@ -1161,4 +1161,177 @@ mod tests {
             "not_issued: REJECTED"
         );
     }
+
+    /// The refusals that carry a detail say it after their code: the document kind, the tax
+    /// group.
+    #[test]
+    fn a_kind_or_tax_group_refusal_names_the_kind_or_the_group() {
+        assert_eq!(
+            PrintViewError::NotPrintable(NotPrintable::Kind {
+                doc_type: "X_REPORT".into()
+            })
+            .to_string(),
+            "kind_not_printable: X_REPORT"
+        );
+        assert_eq!(
+            PrintViewError::NotPrintable(NotPrintable::TaxLetterUnknown { tx: 4 }).to_string(),
+            "tax_letter_unknown: tax group 4"
+        );
+        assert_eq!(
+            PrintViewError::NotPrintable(NotPrintable::TaxRateNotStored { tx: 5 }).to_string(),
+            "tax_rate_not_stored: tax group 5"
+        );
+    }
+
+    fn stored(hash: Option<Vec<u8>>) -> DocumentView {
+        DocumentView {
+            document_id: [1; 16],
+            lnd: 7,
+            doc_type: "SELL".into(),
+            state: "ACK".into(),
+            business_ts: "2026-12-13T07:30:05Z".into(),
+            total_sum_kop: Some(100),
+            server_fiscal_no: Some("7000000001".into()),
+            offline_code: None,
+            offline_origin: false,
+            payload_json: "{}".into(),
+            signing_config_snapshot_id: None,
+            shift_id: None,
+            signed_by_cashier_id: None,
+            unsigned_xml_sha256: hash,
+            z_report_number: None,
+        }
+    }
+
+    /// The document's own hash is printed (offline control number, `mac`) only as the 32 bytes
+    /// a SHA-256 is; any other length is a damaged row — refused as unreadable, never printed.
+    /// (The schema's CHECK keeps such a row out of the ledger; this is the builder's own guard.)
+    #[test]
+    fn a_stored_hash_of_another_length_is_refused_not_printed() {
+        assert_eq!(
+            stamp_of(&stored(Some(vec![0xAB; 31]))),
+            Err(PrintViewError::Unreadable("a 31-byte document hash".into()))
+        );
+        assert_eq!(
+            stamp_of(&stored(Some(vec![0xAB; 33]))),
+            Err(PrintViewError::Unreadable("a 33-byte document hash".into()))
+        );
+        let ok = stamp_of(&stored(Some(vec![0xAB; 32]))).expect("a 32-byte hash prints");
+        assert_eq!(ok.doc_hash_hex, Some("ab".repeat(32)));
+        assert_eq!(stamp_of(&stored(None)).unwrap().doc_hash_hex, None);
+    }
+
+    /// A one-connection in-memory secure database with the register's tax letters.
+    async fn tax_table() -> SqlitePool {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .idle_timeout(None)
+            .max_lifetime(None)
+            .connect("sqlite::memory:")
+            .await
+            .expect("in-memory pool");
+        sqlx::query(
+            "CREATE TABLE tax_groups (fn TEXT, tx_num INTEGER, letter TEXT, dtpr REAL, \
+             txpr REAL, txal INTEGER, txty INTEGER, is_active INTEGER, created_at TEXT)",
+        )
+        .execute(&pool)
+        .await
+        .expect("tax table");
+        sqlx::query(
+            "INSERT INTO tax_groups VALUES \
+             ('4000000055', 1, 'А', 0.0, 20.0, 0, 0, 1, '2026-12-01'), \
+             ('4000000055', 5, 'ГБ', 5.0, 0.0, 2, 0, 1, '2026-12-01'), \
+             ('4000000055', 9, 'Ж', 0.0, 0.0, 0, 0, 1, '2026-12-01')",
+        )
+        .execute(&pool)
+        .await
+        .expect("tax letters");
+        pool
+    }
+
+    fn tax_row(tx: i64, short: bool, smi: i64, txi: i64, smo: i64, txo: i64) -> PeriodTax {
+        PeriodTax {
+            tx,
+            tx_short_form: short,
+            txpr: if short { String::new() } else { "20.00".into() },
+            dtpr: if short { String::new() } else { "0.00".into() },
+            txal: 0,
+            txty: 0,
+            smi,
+            smo,
+            txi,
+            txo,
+        }
+    }
+
+    fn cash(sum_in: i64, sum_out: i64) -> PeriodPayment {
+        PeriodPayment {
+            type_code: "0".into(),
+            name: "Готівка".into(),
+            sum_in_kop: sum_in,
+            sum_out_kop: sum_out,
+        }
+    }
+
+    /// A counted return opens the returns section by itself, even when it moved no money and
+    /// no turnover (a return whose lines are discounted to nothing and that declares no
+    /// payment): the count is printed, nothing is hidden.
+    #[tokio::test]
+    async fn a_counted_return_alone_opens_the_returns_section() {
+        let pool = tax_table().await;
+        let mut letters = Letters::new(&pool, "4000000055");
+        let (sales, returns) = sections(
+            &[cash(1000, 0)],
+            &[tax_row(1, false, 1000, 167, 0, 0)],
+            Some((1, 1)),
+            1,
+            &mut letters,
+        )
+        .await
+        .expect("sections");
+        assert_eq!((sales.total_kop, sales.taxes.len()), (1000, 1));
+        let returns = returns.expect("a counted return opens the section");
+        assert_eq!(returns.receipt_count, Some(1));
+        assert!(returns.payments.is_empty() && returns.taxes.is_empty());
+        assert_eq!((returns.total_kop, returns.tax_total_kop), (0, 0));
+    }
+
+    /// A tax row stored in the short form (signed without a tax snapshot) has no rate: refused,
+    /// unless its code is 8 / 9 / 10, whose printed wording needs no rate.
+    #[tokio::test]
+    async fn a_short_form_tax_row_is_refused_unless_its_code_needs_no_rate() {
+        let pool = tax_table().await;
+        let mut letters = Letters::new(&pool, "4000000055");
+        let refused = section(
+            &[cash(1000, 0)],
+            &[tax_row(5, true, 1000, 0, 0, 0)],
+            Direction::Sales,
+            Some(1),
+            &mut letters,
+        )
+        .await;
+        assert_eq!(
+            refused,
+            Err(PrintViewError::NotPrintable(
+                NotPrintable::TaxRateNotStored { tx: 5 }
+            ))
+        );
+        let printed = section(
+            &[cash(1000, 0)],
+            &[tax_row(9, true, 1000, 0, 0, 0)],
+            Direction::Sales,
+            Some(1),
+            &mut letters,
+        )
+        .await
+        .expect("code 9 needs no rate");
+        assert_eq!(
+            printed
+                .taxes
+                .iter()
+                .map(|t| (t.letter.as_str(), &t.rate, t.turnover_kop))
+                .collect::<Vec<_>>(),
+            vec![("Ж", &TaxRate::WithoutVat, 1000)]
+        );
+    }
 }
