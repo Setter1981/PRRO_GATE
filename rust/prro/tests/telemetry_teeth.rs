@@ -1264,13 +1264,7 @@ fn the_host_line_names_this_machine_and_its_utc_offset_in_minutes() {
     // Unix; this test runs in its own process (nextest), so nothing else sees the change.
     #[cfg(unix)]
     std::env::set_var("TZ", "XXX-2");
-    let dir = tempfile::tempdir().unwrap();
-    let h = sysinfo::host(&dir.path().join("main.db"), false);
-    assert_eq!(h.os_family, std::env::consts::OS);
-    assert_eq!(h.arch, std::env::consts::ARCH);
-    let cores = std::thread::available_parallelism().unwrap().get();
-    assert_eq!(h.logical_cores, Some(u32::try_from(cores).unwrap()));
-    assert!(h.logical_cores >= Some(1));
+    let h = sysinfo::host(std::path::Path::new("main.db"), false);
     let minutes = h.utc_offset_minutes.expect("the offset is always read");
     assert!(
         (-12 * 60..=14 * 60).contains(&minutes),
@@ -1278,6 +1272,32 @@ fn the_host_line_names_this_machine_and_its_utc_offset_in_minutes() {
     );
     #[cfg(unix)]
     assert_eq!(minutes, 120, "7200 s east of UTC is 120 minutes");
+}
+
+#[test]
+fn the_host_line_carries_this_os_and_no_hostname_below_level_2() {
+    let h = sysinfo::host(std::path::Path::new("main.db"), false);
+    assert_eq!(h.os_family, std::env::consts::OS);
+    assert_eq!(h.hostname, None);
+}
+
+#[test]
+fn the_host_line_carries_this_arch() {
+    let h = sysinfo::host(std::path::Path::new("main.db"), false);
+    assert_eq!(h.arch, std::env::consts::ARCH);
+}
+
+#[test]
+fn the_host_line_carries_the_logical_cores() {
+    let h = sysinfo::host(std::path::Path::new("main.db"), false);
+    let cores = std::thread::available_parallelism().unwrap().get();
+    assert_eq!(h.logical_cores, Some(u32::try_from(cores).unwrap()));
+    assert!(h.logical_cores >= Some(1));
+}
+
+#[test]
+fn the_host_line_classes_where_the_executable_lives() {
+    let h = sysinfo::host(std::path::Path::new("main.db"), false);
     // The test binary runs from the cargo target folder.
     let exe = std::env::current_exe()
         .unwrap()
@@ -1290,5 +1310,4 @@ fn the_host_line_names_this_machine_and_its_utc_offset_in_minutes() {
         if installed { "installed" } else { "elsewhere" },
         "{exe}"
     );
-    assert_eq!(h.hostname, None, "no hostname below level 2");
 }
