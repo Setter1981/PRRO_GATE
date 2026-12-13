@@ -1602,12 +1602,13 @@ async fn real_sends(pool: &SqlitePool, lnd: i64) -> Vec<(Vec<u8>, Option<String>
 
 /// The envelope hash the first send recorded on the reservation.
 async fn stored_envelope_hash(pool: &SqlitePool, res: [u8; 16]) -> [u8; 32] {
-    let h: Vec<u8> =
-        sqlx::query_scalar("SELECT envelope_hash FROM delivery_reservation WHERE reservation_id = ?")
-            .bind(&res[..])
-            .fetch_one(pool)
-            .await
-            .unwrap();
+    let h: Vec<u8> = sqlx::query_scalar(
+        "SELECT envelope_hash FROM delivery_reservation WHERE reservation_id = ?",
+    )
+    .bind(&res[..])
+    .fetch_one(pool)
+    .await
+    .unwrap();
     h.as_slice().try_into().unwrap()
 }
 
@@ -1700,8 +1701,7 @@ async fn r2_taken_and_lagging_the_copy_is_refused_and_lastchk_gives_the_first_id
     let (_dir, app) = boot_app().await;
     seed_online_register(app.db()).await;
     let tax = TaxService::new();
-    let (_, first_signed) =
-        accept_first_hold_second(&app, &tax, Send::LostButTaken("SFN-2")).await;
+    let (_, first_signed) = accept_first_hold_second(&app, &tax, Send::LostButTaken("SFN-2")).await;
     let own = hex(&held_hash(app.db(), 2).await);
     let sends_before = tax.sends();
 
@@ -1740,7 +1740,10 @@ async fn r3_a_minus_12_naming_another_hash_keeps_the_hold() {
     assert!(
         matches!(
             r.outcome,
-            HeldOutcome::Kept(KeepReason::ResendRefused { code: Some(-12), .. })
+            HeldOutcome::Kept(KeepReason::ResendRefused {
+                code: Some(-12),
+                ..
+            })
         ),
         "{:?}",
         r.outcome
@@ -1761,7 +1764,10 @@ fn r4_the_duplicate_rule_is_exact() {
     let own_hex = hex(&own);
     let server = |code: i32, message: String| Err(DpsError::Server { code, message });
     let rows: Vec<(Result<CheckAck, DpsError>, ResendVerdict)> = vec![
-        (server(-12, bad_hash_prev(&own_hex)), ResendVerdict::AlreadyHeld),
+        (
+            server(-12, bad_hash_prev(&own_hex)),
+            ResendVerdict::AlreadyHeld,
+        ),
         (
             server(-12, bad_hash_prev(&own_hex.to_uppercase())),
             ResendVerdict::AlreadyHeld,
@@ -1774,7 +1780,10 @@ fn r4_the_duplicate_rule_is_exact() {
             },
         ),
         (
-            server(-12, format!("ERROR_BAD_HASH_PREV  store {}", &own_hex[..63])),
+            server(
+                -12,
+                format!("ERROR_BAD_HASH_PREV  store {}", &own_hex[..63]),
+            ),
             ResendVerdict::Refused {
                 code: Some(-12),
                 detail: format!("ERROR_BAD_HASH_PREV  store {}", &own_hex[..63]),
@@ -2158,26 +2167,22 @@ async fn r9_authorize_resend_refuses_outside_a_resting_hold() {
     assert!(authorize(app.db(), res, stored, 2).await.is_ok());
     // The node seed moved away from the document's predecessor.
     let seed_before = seed(app.db()).await;
-    sqlx::query(
-        "UPDATE node_state SET last_known_unsigned_xml_sha256 = ? WHERE fiscal_number = ?",
-    )
-    .bind(vec![0x5Au8; 32])
-    .bind(FN)
-    .execute(app.db())
-    .await
-    .unwrap();
+    sqlx::query("UPDATE node_state SET last_known_unsigned_xml_sha256 = ? WHERE fiscal_number = ?")
+        .bind(vec![0x5Au8; 32])
+        .bind(FN)
+        .execute(app.db())
+        .await
+        .unwrap();
     assert!(matches!(
         authorize(app.db(), res, stored, max).await,
         Err(ResendRefused::SeedMoved)
     ));
-    sqlx::query(
-        "UPDATE node_state SET last_known_unsigned_xml_sha256 = ? WHERE fiscal_number = ?",
-    )
-    .bind(seed_before)
-    .bind(FN)
-    .execute(app.db())
-    .await
-    .unwrap();
+    sqlx::query("UPDATE node_state SET last_known_unsigned_xml_sha256 = ? WHERE fiscal_number = ?")
+        .bind(seed_before)
+        .bind(FN)
+        .execute(app.db())
+        .await
+        .unwrap();
     assert!(authorize(app.db(), res, stored, max).await.is_ok());
     // The active pointer no longer names the reservation.
     sqlx::query(

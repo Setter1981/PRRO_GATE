@@ -287,8 +287,14 @@ async fn resolve_observed(
     .bind(fiscal_number)
     .fetch_optional(pool)
     .await?;
-    let Some((reservation_blob, doc_blob, doc_type, unsigned_sha, previous_hash, offline_fiscal_no)) =
-        row
+    let Some((
+        reservation_blob,
+        doc_blob,
+        doc_type,
+        unsigned_sha,
+        previous_hash,
+        offline_fiscal_no,
+    )) = row
     else {
         return Ok(HeldOutcome::NotEligible {
             why: "the hold no longer rests",

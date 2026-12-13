@@ -701,7 +701,9 @@ pub enum ResendRefused {
     /// Not a resting transient hold: the reservation is not `OUTCOME_OBSERVED` + `PENDING_APPLY` +
     /// `TransientRetry`, or not the node's active reservation at the current generation (a ruling
     /// applied it, a newer send superseded it), or its document no longer rests `SENDING`.
-    #[error("not a resting transient hold (applied, superseded, other routing class, or not SENDING)")]
+    #[error(
+        "not a resting transient hold (applied, superseded, other routing class, or not SENDING)"
+    )]
     NotHeld,
     /// The stored bytes do not hash to the envelope hash the first send recorded — the resend would
     /// put DIFFERENT bytes on the wire for the same local number.

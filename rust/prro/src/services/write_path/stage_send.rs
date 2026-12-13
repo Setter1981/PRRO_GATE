@@ -94,7 +94,7 @@ use crate::transports::dps::channel::DpsChannel;
 use crate::transports::dps::dto::{CheckAck, CheckEnvelope, DpsCheckType};
 use crate::transports::dps::error::DpsError;
 
-use crate::db::repositories::delivery_reservation::{ReservationId, ResendPermit, ResendRefused};
+use crate::db::repositories::delivery_reservation::{ResendPermit, ResendRefused, ReservationId};
 
 use super::error_routing::{
     route_dps_error, AuditEvent, ProbeHint, ProbeReason, RetryClass, RoutingDecision, WireDecision,
@@ -2217,8 +2217,7 @@ pub(crate) async fn resend_held(
                 }));
             };
             // The bytes come ONLY from the stored signed file; nothing is signed here.
-            let Some(signed) =
-                document_files::get_tx(tx, doc, DocumentFileKind::SignedXml).await?
+            let Some(signed) = document_files::get_tx(tx, doc, DocumentFileKind::SignedXml).await?
             else {
                 return Ok(ResendPre::Refused(ResendVerdict::NotPermitted {
                     why: "the signed file is missing".into(),
@@ -2341,7 +2340,15 @@ pub(crate) async fn resend_held(
             own,
             attempt_no,
             wire_attempt,
-        } => (permit, envelope, doc, doc_type, own, attempt_no, wire_attempt),
+        } => (
+            permit,
+            envelope,
+            doc,
+            doc_type,
+            own,
+            attempt_no,
+            wire_attempt,
+        ),
         ResendPre::Refused(verdict) => return Ok(verdict),
     };
 
@@ -2367,8 +2374,12 @@ pub(crate) async fn resend_held(
     let verdict = resend_verdict(&answer, &own);
 
     // ── tx B — close the trace row + result audit ──
-    let completion =
-        resend_attempt_completion(&answer, doc_type, wire_call_started_at, wire_call_finished_at);
+    let completion = resend_attempt_completion(
+        &answer,
+        doc_type,
+        wire_call_started_at,
+        wire_call_finished_at,
+    );
     let store = match &answer {
         Err(DpsError::Server { code: -12, message }) => {
             super::mac_recovery::regex_extract_store_hash(message).map(|h| hex32(&h))
@@ -2376,7 +2387,9 @@ pub(crate) async fn resend_held(
         _ => None,
     };
     let (code, server_fiscal_no, text) = match &verdict {
-        ResendVerdict::Accepted { server_fiscal_no } => (None, Some(server_fiscal_no.clone()), None),
+        ResendVerdict::Accepted { server_fiscal_no } => {
+            (None, Some(server_fiscal_no.clone()), None)
+        }
         ResendVerdict::Refused { code, detail } => (*code, None, Some(detail.clone())),
         ResendVerdict::Unanswered { detail } => (None, None, Some(detail.clone())),
         _ => (completion.server_status_code, None, None),
