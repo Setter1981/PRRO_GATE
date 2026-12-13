@@ -2,32 +2,45 @@
 
 mod common;
 
-use common::frame;
+use common::{frame, spool_view};
 use maria304_tap::redact::Redactor;
 
-/// A stream with two logins among other frames, and what the spool must hold for it.
-fn stream_and_expected() -> (Vec<u8>, Vec<u8>) {
-    let mut stream = vec![0x00, 0xFD, b'U']; // junk, and a false start
-    stream.extend(frame(b"CSIN1", false));
-    stream.extend(frame(b"UPAS0123456789\x8A\xA0\xE1\xA8\xE0", true));
-    stream.extend(frame(b"CONF", true));
-    stream.extend(frame(b"UPAS9876543210Cashier2", true));
-    let mut expected = stream.clone();
-    let mut from = 0;
-    while let Some(at) = expected[from..]
-        .windows(5)
-        .position(|w| w == b"\xFDUPAS")
-        .map(|p| p + from + 5)
-    {
-        expected[at..at + 10].copy_from_slice(b"**********");
-        from = at + 10;
-    }
-    assert_eq!(
-        expected.iter().filter(|&&b| b == b'*').count(),
-        20,
-        "two passwords to hide"
-    );
-    (stream, expected)
+/// Two streams as a client sends them, and what the spool must hold for each: with CRC
+/// (after `CSIN1`) and without.
+fn streams() -> Vec<(Vec<u8>, Vec<u8>)> {
+    let with_crc: Vec<(Vec<u8>, bool)> = vec![
+        (vec![0x00, 0xFD, b'U'], false), // junk, and a false start
+        (frame(b"CSIN1", false), false),
+        (frame(b"UPAS0123456789\x8A\xA0\xE1\xA8\xE0", true), true),
+        (frame(b"CONF", true), true),
+        (frame(b"SVSL1QzXw", true), true),
+        (frame(b"UPAS9876543210Cashier2", true), true),
+        (frame(b"SVSL8", true), true),
+    ];
+    let without_crc: Vec<(Vec<u8>, bool)> = vec![
+        (frame(b"SVSL8Ab3d", false), false),
+        (frame(b"DONE", false), false),
+        (frame(b"UPAS1112223334Kasa", false), false),
+        (frame(b"PREP1", false), false),
+    ];
+    [with_crc, without_crc]
+        .into_iter()
+        .map(|parts| {
+            let stream: Vec<u8> = parts.iter().flat_map(|(f, _)| f.clone()).collect();
+            let expected: Vec<u8> = parts
+                .iter()
+                .flat_map(|(f, crc)| {
+                    // Frames start with 0xFD; the junk part does not.
+                    if f.first() == Some(&0xFD) {
+                        spool_view(f, *crc)
+                    } else {
+                        f.clone()
+                    }
+                })
+                .collect();
+            (stream, expected)
+        })
+        .collect()
 }
 
 fn redact_in_pieces(stream: &[u8], cuts: &[usize]) -> Vec<u8> {
@@ -44,32 +57,52 @@ fn redact_in_pieces(stream: &[u8], cuts: &[usize]) -> Vec<u8> {
 }
 
 #[test]
-fn the_password_is_hidden_whatever_two_cuts_split_the_stream() {
-    let (stream, expected) = stream_and_expected();
-    for first in 0..=stream.len() {
-        for second in first..=stream.len() {
-            assert_eq!(
-                redact_in_pieces(&stream, &[first, second]),
-                expected,
-                "cut at {first} and {second}"
-            );
+fn the_passwords_are_hidden_whatever_two_cuts_split_the_stream() {
+    for (stream, expected) in streams() {
+        for first in 0..=stream.len() {
+            for second in first..=stream.len() {
+                assert_eq!(
+                    redact_in_pieces(&stream, &[first, second]),
+                    expected,
+                    "cut at {first} and {second}"
+                );
+            }
         }
     }
 }
 
 #[test]
-fn the_password_is_hidden_when_the_stream_comes_one_byte_at_a_time() {
-    let (stream, expected) = stream_and_expected();
-    let every_byte: Vec<usize> = (1..stream.len()).collect();
-    assert_eq!(redact_in_pieces(&stream, &every_byte), expected);
+fn the_passwords_are_hidden_when_the_stream_comes_one_byte_at_a_time() {
+    for (stream, expected) in streams() {
+        let every_byte: Vec<usize> = (1..stream.len()).collect();
+        assert_eq!(redact_in_pieces(&stream, &every_byte), expected);
+    }
 }
 
 #[test]
-fn only_the_password_changes() {
-    let (stream, expected) = stream_and_expected();
-    let changed: Vec<usize> = (0..stream.len())
-        .filter(|&i| stream[i] != expected[i])
-        .collect();
-    assert_eq!(changed.len(), 20);
-    assert!(changed.iter().all(|&i| stream[i].is_ascii_digit()));
+fn no_password_survives_and_every_other_frame_is_untouched() {
+    for (stream, expected) in streams() {
+        let out = redact_in_pieces(&stream, &[]);
+        assert_eq!(out, expected);
+        for secret in [
+            &b"0123456789"[..],
+            b"9876543210",
+            b"1QzXw",
+            b"QzXw",
+            b"8Ab3d",
+            b"1112223334",
+        ] {
+            assert!(
+                !out.windows(secret.len()).any(|w| w == secret),
+                "{} survived",
+                String::from_utf8_lossy(secret)
+            );
+        }
+    }
+    // The oracle hides what it should: 10 + 10 password bytes, 5 + 1 SVSL bytes, 2 CRC
+    // bytes for each of the four hidden frames with CRC.
+    let (stream, expected) = &streams()[0];
+    let changed = stream.iter().zip(expected).filter(|(a, b)| a != b).count();
+    assert!(changed <= 10 + 10 + 5 + 1 + 4 * 2);
+    assert!(changed >= 10 + 10 + 5 + 1, "{changed}");
 }

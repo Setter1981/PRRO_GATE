@@ -24,7 +24,7 @@ Everything below is built around that.
 | The device connection follows 1C's | Opened when 1C connects, closed when 1C leaves — the device's own reconnect cooldown stays the device's. Connect timeout 5 s (`--connect-timeout-ms`); if the device cannot be reached, 1C's connection is closed (what the DLL sees from a dead device). |
 | Ends are passed on | When one side ends its stream, the other side's stream is ended after everything before it was passed on (half-close); an error on one side closes the other. If a side that got the end does not finish its own within 5 s, both are closed, so a silent peer cannot hold the slot. |
 | Recording cannot slow or break forwarding | Bytes are forwarded first; the copy goes to a bounded queue (4096 reads) with a non-blocking `try_send`. Queue full, disk full, folder gone, writer panicked: the RECORD is dropped and counted (`records_dropped`), the bytes still pass. Tested with a writer that takes 1 s per record, a spool that cannot be written, a folder replaced by a file mid-run, a writer that panics. |
-| No password on disk | The cashier login `UPAS<10-character password><cashier>` is written with the 10 password bytes as `*` — in the spool only; the device gets the real password. Works when the command or the password is split across reads at any byte. |
+| No password on disk | In the spool only (the device gets the real bytes): the cashier login `UPAS<10-character password><cashier>` with the 10 password bytes as `*`; the system key `SVSL<mode>[<password>]` with its WHOLE payload as `*` (the driver's parser guesses a 4-character password after the mode and nothing in the repository confirms where it ends); and the CRC of either frame, since a 16-bit CRC over a short password gives the password back. The frame's length byte stays, so the frame still reads (as `redacted`). Works when a command, its password or its CRC is split across reads at any byte. |
 | Spool survives a crash | One write per line, nothing buffered in the process (a crash loses at most the line being written); `fsync` at most once a second (a power loss can lose what the OS had not written out: about the last second). |
 | Graceful stop | Ctrl+C / SIGTERM in a console, the service manager's stop (or the machine going down) for the service: stop accepting, close both sockets of the connection being served, write what is queued, sync, last heartbeat with `stopped: 1`. Every wait is bounded. Closing the console window is NOT graceful (Windows ends the process right after the notice; at most the last line is lost). |
 
@@ -102,7 +102,7 @@ events. `--json`: one object per line with the same fields.
   the reads happened (a request's reads always come before the answer's). Lines of one
   connection can stand a few places out of `n` order in the file; `n` is the order.
 - `dir`: `c2d` (1C → device) or `d2c` (device → 1C). `hex`: the bytes of ONE read, as
-  forwarded (password hidden). A read that could not be passed on (the other side's socket
+  forwarded (passwords and their CRC hidden). A read that could not be passed on (the other side's socket
   failed) is not recorded: its `n` is skipped and the `close` event says which side failed.
 - Events: `start`, `stop` (`conn` 0: the tap's own), `open`, `close` (`detail.reason`:
   `client_closed`, `device_closed`, `client_error`, `device_error`, `stop`, `tap_error`; the
@@ -131,7 +131,7 @@ gateway's). Dependencies: `chrono` (local time zone), `ctrlc` (Ctrl+C / SIGTERM)
 `serde_json`, and on Windows `windows-service` (the same crate the gateway's service uses).
 
 ```
-cargo test --locked                                                   # Linux: 36 tests, real loopback sockets
+cargo test --locked                                                   # Linux: real loopback sockets
 cargo build --release --locked --target x86_64-pc-windows-msvc       # on Windows
 cargo build --release --locked --target x86_64-pc-windows-gnu        # from Linux with mingw-w64
 ```
@@ -139,10 +139,9 @@ cargo build --release --locked --target x86_64-pc-windows-gnu        # from Linu
 No Unix-only API outside `cfg`; the Windows-only service module is `cfg(windows)`. CI
 (`.github/workflows/maria304-tap.yml`) runs fmt, clippy and the tests on Linux and Windows.
 
-The kit's `windows/setup/build.sh` does not package the tap yet. To add it, beside the mirror's
-block: build (or take `$TAP_EXE`) `maria304-tap.exe` into the kit, add `maria-tap.ps1` to the
-`with_bom_crlf` lines and `maria-tap-on.cmd maria-tap-off.cmd maria-tap-status.cmd` to the
-`crlf` list.
+The kit's `windows/setup/build.sh` packages it: `maria304-tap.exe` (taken from `$TAP_EXE`, or
+built for `x86_64-pc-windows-msvc` as the mirror is), `maria-tap.ps1` (BOM + CRLF) and the three
+`maria-tap-*.cmd`.
 
 ## Verified / not verified
 
@@ -150,7 +149,8 @@ Verified on Linux (loopback, a fake device and a fake 1C in the tests): byte-exa
 ways for chunkings from single bytes to 60 KB and a 1 MiB burst each way; causal numbering of
 reads; one client at a time and the next one served; half-close each way; a silent peer closed
 after the grace; an unreachable / unanswering device; the spool reassembling to exactly the
-bytes that crossed; the password hidden at every split of the stream and absent from every
+bytes that crossed; the `UPAS` and `SVSL` passwords and their CRC hidden at every split (every
+pair of cut points) of a stream with and without CRC, and absent as text and hex from every
 file; an unwritable spool, a folder replaced mid-run, a 1 s-per-record writer and a panicking
 writer all leaving forwarding untouched; the heartbeat's content; the `frames` reader; SIGTERM
 on the real binary. Teeth checked (2026-12-13): with the spool offer made blocking, the slow-

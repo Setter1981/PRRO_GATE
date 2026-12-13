@@ -10,33 +10,37 @@ use common::*;
 use maria304_tap::spool::WriterHooks;
 use maria304_tap::tap::Hooks;
 
-/// A login as the DLL sends it: `CSIN1`, then `UPAS` with the password and the cashier, with
-/// CRCs after `CSIN1`.
-fn login(password: &[u8; 10]) -> Vec<u8> {
-    let mut upas = b"UPAS".to_vec();
-    upas.extend_from_slice(password);
+/// What the DLL sends around a login: `CSIN1`, `SYNC`, `UPAS` with the password and the
+/// cashier, then the system key with its password (`SVSL`), with CRCs after `CSIN1`. Each frame
+/// with whether it carries a CRC.
+fn login() -> Vec<(Vec<u8>, bool)> {
+    let mut upas = b"UPAS7391046285".to_vec();
     upas.extend_from_slice(&[0x8A, 0xA0, 0xE1, 0xA8, 0xE0]); // "Касир" in CP866
-    let mut bytes = frame(b"CSIN1", false);
-    bytes.extend(frame(b"SYNC", true));
-    bytes.extend(frame(&upas, true));
-    bytes
+    vec![
+        (frame(b"CSIN1", false), false),
+        (frame(b"SYNC", true), true),
+        (frame(&upas, true), true),
+        (frame(b"SVSL8QzXw", true), true),
+    ]
 }
 
 #[test]
-fn the_password_reaches_the_device_but_never_the_spool() {
+fn the_passwords_reach_the_device_but_never_the_spool() {
     let spool = tempfile::tempdir().unwrap();
     let device = FakeDevice::start();
     let (tap, addr) = start_tap(&device.addr.to_string(), spool.path(), Hooks::default());
-    let bytes = login(b"7391046285");
+    let frames = login();
+    let bytes: Vec<u8> = frames.iter().flat_map(|(f, _)| f.clone()).collect();
     let mut one_c = client(addr);
     let mut dev = device.accept();
-    // One byte at a time: the command and the password are split at every boundary.
+    // One byte at a time: the commands, the passwords and the CRCs are split at every
+    // boundary.
     for byte in &bytes {
         one_c.write_all(std::slice::from_ref(byte)).unwrap();
     }
     assert!(
         read_exact(&mut dev, bytes.len()) == bytes,
-        "the device must get the password"
+        "the device must get the real bytes"
     );
     drop(one_c);
     drop(dev);
@@ -45,21 +49,21 @@ fn the_password_reaches_the_device_but_never_the_spool() {
 
     let lines = spool_lines(spool.path());
     let conn = byte_conns(&lines)[0];
-    let mut expected = bytes.clone();
-    let at = bytes
-        .windows(5)
-        .position(|w| w == b"\xFDUPAS")
-        .expect("the login frame")
-        + 5;
-    expected[at..at + 10].copy_from_slice(b"**********");
+    let expected: Vec<u8> = frames
+        .iter()
+        .flat_map(|(f, crc)| spool_view(f, *crc))
+        .collect();
     assert!(reassemble(&lines, conn, "c2d") == expected);
     for file in std::fs::read_dir(spool.path()).unwrap() {
         let text = std::fs::read_to_string(file.unwrap().path()).unwrap();
-        assert!(!text.contains("7391046285"), "the password as text on disk");
-        assert!(
-            !text.contains(&maria304_tap::spool::hex(b"7391046285")),
-            "the password as hex on disk"
-        );
+        for secret in [&b"7391046285"[..], b"QzXw"] {
+            let shown = String::from_utf8_lossy(secret);
+            assert!(!text.contains(&*shown), "{shown} as text on disk");
+            assert!(
+                !text.contains(&maria304_tap::spool::hex(secret)),
+                "{shown} as hex on disk"
+            );
+        }
     }
 }
 

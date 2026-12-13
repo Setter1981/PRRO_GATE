@@ -10,8 +10,9 @@
 //! The reader decides per frame: when the two bytes after `0xFE` make the CRC check out, they
 //! are its CRC (`ok`) and that direction is known to use CRC from then on (1C's direction
 //! also from the frame after its `CSIN1`); in a direction known to use CRC a frame whose two
-//! bytes do not check out is `bad`; otherwise the frame has none (`none`). A login frame whose password the tap hid no longer checks out — it is shown
-//! as `redacted`, not `bad`. Bytes outside any frame are shown as `junk`, a frame cut by the
+//! bytes do not check out is `bad`; otherwise the frame has none (`none`). A `UPAS` or `SVSL`
+//! frame whose password (and CRC) the tap hid cannot check out — it is shown as `redacted`,
+//! not `bad` (see [`crate::redact`]). Bytes outside any frame are shown as `junk`, a frame cut by the
 //! end of the connection as `truncated`. When reads of a connection are missing from the
 //! spool (records dropped), both streams restart after the hole and a `gap` line says so.
 
@@ -427,7 +428,9 @@ impl Assembler {
                         self.crc_on[index(dir)] = true;
                         (end + 3, Crc::Ok)
                     } else if crc_on && have_crc_bytes {
-                        let redacted = stream.bytes[1..].starts_with(b"UPAS*");
+                        let payload = &stream.bytes[1..];
+                        let redacted =
+                            payload.starts_with(b"UPAS*") || payload.starts_with(b"SVSL*");
                         (end + 3, if redacted { Crc::Redacted } else { Crc::Bad })
                     } else if crc_on {
                         // The end came before the CRC did.

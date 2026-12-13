@@ -236,6 +236,31 @@ pub fn frame(payload: &[u8], with_crc: bool) -> Vec<u8> {
     out
 }
 
+/// What the spool must hold for one frame built by [`frame`], worked out from the frame's
+/// structure (not by the tap's scanner): `UPAS` — the 10 bytes after the command as `*`;
+/// `SVSL` — the whole payload after the command as `*`; for either, the CRC as `*` too. The
+/// length byte and `0xFE` stay. (Without a CRC, the frame must be followed by another frame
+/// or by nothing, as on the wire.)
+pub fn spool_view(frame_bytes: &[u8], with_crc: bool) -> Vec<u8> {
+    let mut out = frame_bytes.to_vec();
+    let payload_end = frame_bytes.len() - if with_crc { 4 } else { 2 };
+    let hidden = if frame_bytes[1..].starts_with(b"UPAS") {
+        Some(5..(5 + 10).min(payload_end))
+    } else if frame_bytes[1..].starts_with(b"SVSL") {
+        Some(5..payload_end)
+    } else {
+        None
+    };
+    if let Some(range) = hidden {
+        out[range].fill(b'*');
+        if with_crc {
+            let len = out.len();
+            out[len - 2..].fill(b'*');
+        }
+    }
+    out
+}
+
 /// The heartbeat file as JSON, if it can be read.
 pub fn heartbeat(dir: &Path) -> Option<Value> {
     let text = std::fs::read_to_string(maria304_tap::heartbeat::path(dir)).ok()?;

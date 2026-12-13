@@ -204,6 +204,7 @@ fn a_recording_made_by_the_tap_reads_back_as_the_frames_that_were_sent() {
     let requests = [
         frame(b"CSIN1", false),
         frame(b"UPAS1111111111Cashier", true),
+        frame(b"SVSL1QzXw", true),
         frame(b"PREP1", true),
         frame(b"COMP0000002500", true),
     ];
@@ -238,6 +239,8 @@ fn a_recording_made_by_the_tap_reads_back_as_the_frames_that_were_sent() {
         (Dir::C2d, "CSIN1".into(), Crc::None),
         (Dir::D2c, "DONE".into(), Crc::Ok),
         (Dir::C2d, "UPAS**********Cashier".into(), Crc::Redacted),
+        (Dir::D2c, "DONE".into(), Crc::Ok),
+        (Dir::C2d, "SVSL*****".into(), Crc::Redacted),
         (Dir::D2c, "DONE".into(), Crc::Ok),
         (Dir::C2d, "PREP1".into(), Crc::Ok),
         (Dir::D2c, "DONE".into(), Crc::Ok),

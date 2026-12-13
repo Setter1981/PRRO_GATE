@@ -12,8 +12,9 @@
 //! * **recording can never slow or break forwarding** — bytes are forwarded first; the copy
 //!   goes to a bounded queue with a non-blocking `try_send`; a full queue, a failing disk or a
 //!   dead writer only drop records (counted in the heartbeat), never bytes;
-//! * **the cashier's password never reaches the disk** — `UPAS`'s 10 password bytes are
-//!   written as `*` in the spool (only there: the device gets them as they were).
+//! * **no password reaches the disk** — `UPAS`'s 10 password bytes, the whole `SVSL` payload
+//!   and the CRC of either frame are written as `*` in the spool (only there: the device gets
+//!   them as they were).
 //!
 //! Modules: [`tap`] (listener, sessions, forwarding), [`spool`] (the record queue and the
 //! writer thread), [`redact`] (the password scanner), [`heartbeat`] (the status file),
