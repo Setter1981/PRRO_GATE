@@ -1591,69 +1591,7 @@ async fn held_probe_tick(
     shutdown: &watch::Receiver<bool>,
     backoff: &mut HeldProbeBackoff,
 ) {
-    use crate::services::reconciliation::held_evidence_probe::HELD_PROBE_TICK_INTERVAL;
-    for fn_id in fn_ids {
-        // F2: bail BETWEEN FNs so shutdown is honored promptly.
-        if *shutdown.borrow() {
-            return;
-        }
-        if backoff.is_waiting(fn_id, tokio::time::Instant::now()) {
-            continue;
-        }
-        let Some(b) = registry.get(fn_id) else {
-            continue;
-        };
-        let fn_sign = match build_fn_sign(&b.sign_ctx.session, fn_id) {
-            Ok(s) => s,
-            Err(e) => {
-                tracing::warn!(
-                    target: "prro::runtime::supervisor",
-                    fiscal_number = fn_id,
-                    error = ?e,
-                    "held-evidence probe tick: fn_sign build failed; FN skipped this tick"
-                );
-                continue;
-            }
-        };
-        let view = RuntimeView {
-            dps: b.dps.as_ref(),
-            signing_ctx: &b.sign_ctx,
-            fn_sign: &fn_sign,
-        };
-        match app.resolve_held_for_fn(fn_id, &view).await {
-            Ok(Some(resolution)) => {
-                backoff.record(
-                    fn_id,
-                    held_outcome_backs_off(&resolution.outcome),
-                    tokio::time::Instant::now(),
-                    HELD_PROBE_TICK_INTERVAL,
-                );
-                tracing::info!(
-                    target: "prro::runtime::supervisor",
-                    fiscal_number = fn_id,
-                    ?resolution,
-                    "held-send resolver: verdict for the resting hold"
-                );
-            }
-            Ok(None) => {
-                // No hold rests: nothing to wait out.
-                backoff.record(
-                    fn_id,
-                    false,
-                    tokio::time::Instant::now(),
-                    HELD_PROBE_TICK_INTERVAL,
-                );
-            }
-            Err(e) => {
-                tracing::error!(
-                    target: "prro::runtime::supervisor",
-                    fiscal_number = fn_id,
-                    error = ?e,
-                    "held-evidence probe tick failed; FN skipped this tick"
-                );
-            }
-        }
-    }
+    ()
 }
 
 fn spawn_convergence_loop(
