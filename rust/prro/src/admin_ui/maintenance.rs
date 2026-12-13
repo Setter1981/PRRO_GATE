@@ -1,6 +1,7 @@
 //! "Обслуговування" — a register's state for the operator, and the operator actions that
 //! change the ledger: зняти стоп, перевірити блокування, перевірити утриманий документ,
-//! рішення щодо утриманого документа, офлайн / онлайн, запросити офлайн-коди.
+//! рішення щодо утриманого документа, офлайн / онлайн, запросити офлайн-коди, прийняти касу
+//! з ДПС.
 //!
 //! Every action is run by the SERVICE, through the same [`ActionRunner`] the command line's
 //! control channel uses ([`crate::operator_actions`]) — the same checks, refusals and audit
@@ -23,7 +24,7 @@ use super::html::{self, esc, kyiv_str, money};
 use super::pages::{badge, internal_error, session, signed_in_page, to_login};
 use super::security::Session;
 use super::AdminUiState;
-use crate::admin::{AdminError, CheckHeldOutcome, RecheckTipOutcome};
+use crate::admin::{AdminError, AdoptRegisterOutcome, CheckHeldOutcome, RecheckTipOutcome};
 use crate::db::repositories::fiscal_number_config;
 use crate::operator_actions::{self, ActionOutcome, ActionRequest, Entry};
 
@@ -401,6 +402,25 @@ async fn render(
                  action=\"{base}/request-offline-codes\" class=\"row-form\">{csrf}\
                  <div><button type=\"submit\">Запросити коди…</button></div></form></div>"
             ));
+            // Only for a register that never issued a document here, with its shift closed.
+            let adoptable =
+                match crate::services::reconciliation::adopt::offered(pool, fiscal_number).await {
+                    Ok(a) => a,
+                    Err(e) => return internal_error("adopt-register", &e),
+                };
+            if adoptable {
+                body.push_str(&format!(
+                    "<div class=\"card\"><h3>Прийняти касу з ДПС</h3><form method=\"post\" \
+                     action=\"{base}/adopt-register\" class=\"row-form\">{csrf}\
+                     <div><label>Номер наступного Z-звіту (необов'язково)</label>\
+                     <input name=\"next_z_number\" inputmode=\"numeric\"></div>\
+                     <div><button type=\"submit\">Прийняти з ДПС…</button></div></form>\
+                     <p class=\"small\">Для каси, яка вже працювала в іншій програмі або чию \
+                     базу в шлюзі втрачено: служба запитає в ДПС останній документ каси і \
+                     продовжить від нього ланцюжок підписів — тоді перше відкриття зміни \
+                     пройде.</p></div>"
+                ));
+            }
         }
         if matches!(mode_s.as_str(), "OFFLINE" | "GOING_OFFLINE") {
             any = true;
@@ -462,6 +482,10 @@ fn request_from_form(
             fiscal_number,
             size: None,
             di: 1,
+        },
+        "adopt-register" => ActionRequest::AdoptRegister {
+            fiscal_number,
+            next_z_number: opt("next_z_number"),
         },
         _ => return None,
     })
@@ -553,6 +577,10 @@ fn usage_text(request: &ActionRequest, msg: &str) -> String {
             if resolution == "accepted" && msg.contains("accepted-fiscal-number") =>
         {
             "Вкажіть фіскальний номер, під яким ДПС прийняла документ.".to_string()
+        }
+        ActionRequest::AdoptRegister { .. } => {
+            "Номер наступного Z-звіту — ціле число, не менше 1 (або залиште поле порожнім)."
+                .to_string()
         }
         _ => format!("Дані форми неправильні: {msg}"),
     }
@@ -666,6 +694,28 @@ async fn confirm_page(
                 .to_string(),
             Vec::new(),
         ),
+        ActionRequest::AdoptRegister { next_z_number, .. } => {
+            let given = next_z_number.as_deref().map(str::trim);
+            let z = match given {
+                Some(n) => format!("Номер наступного Z-звіту буде щонайменше {n}."),
+                None => "Номер наступного Z-звіту візьметься з останнього Z-звіту в ДПС, якщо \
+                         останній документ — Z-звіт; інакше не зміниться."
+                    .to_string(),
+            };
+            (
+                "Прийняти касу з ДПС",
+                format!(
+                    "Служба запитає в ДПС стан каси та її останній документ — у ДПС нічого не \
+                     відправляється. Якщо документ належить цій касі, шлюз продовжить від нього \
+                     ланцюжок підписів, і перше відкриття зміни пройде. Якщо в ДПС відкрита \
+                     зміна або незавершена офлайн-сесія іншої програми, нічого не зміниться: \
+                     спершу закрийте їх у тій програмі. {z}"
+                ),
+                given
+                    .map(|n| vec![("next_z_number", n.to_string())])
+                    .unwrap_or_default(),
+            )
+        }
     };
     fields.push(("confirm", "1".to_string()));
     let hidden_fields: String = fields.iter().map(|(n, v)| hidden(n, v)).collect();
@@ -794,6 +844,30 @@ fn outcome_text(outcome: &ActionOutcome) -> (Tone, String) {
                 o.codes_received, o.inserted
             ),
         ),
+        ActionOutcome::RegisterAdopted(AdoptRegisterOutcome::Adopted { adopted, .. }) => (
+            Tone::Ok,
+            format!(
+                "Касу прийнято з ДПС: ланцюжок підписів продовжено від останнього документа в \
+                 ДПС ({}). Номер наступного Z-звіту: {}. Тепер можна відкривати зміну.",
+                adopted.dps_last_chk_id, adopted.z_after
+            ),
+        ),
+        ActionOutcome::RegisterAdopted(AdoptRegisterOutcome::AlreadyInStep {
+            dps_last_chk_id,
+            ..
+        }) => (
+            Tone::Info,
+            format!(
+                "Ланцюжок підписів уже продовжує останній документ у ДПС ({dps_last_chk_id}) — \
+                 нічого не змінено."
+            ),
+        ),
+        ActionOutcome::RegisterAdopted(AdoptRegisterOutcome::Genesis { .. }) => (
+            Tone::Info,
+            "У ДПС ще немає жодного документа цієї каси — приймати нічого, каса почне ланцюжок \
+             з початку."
+                .to_string(),
+        ),
     }
 }
 
@@ -843,7 +917,51 @@ fn refusal_text(e: &AdminError) -> String {
         AdminError::ReplenishFailed(_) => {
             "Отримати коди не вдалося — спробуйте пізніше.".to_string()
         }
+        AdminError::AdoptRefused { refusal, .. } => adopt_refusal_text(refusal),
+        AdminError::AdoptUnavailable { .. } => {
+            "ДПС зараз недоступна. Нічого не змінено — спробуйте пізніше.".to_string()
+        }
         other => format!("Не виконано: {other}"),
+    }
+}
+
+/// Why the register was not adopted, in plain words.
+fn adopt_refusal_text(refusal: &crate::services::reconciliation::adopt::Refused) -> String {
+    use crate::services::reconciliation::adopt::Refused as R;
+    match refusal {
+        R::ShiftOpenOnServer => "У ДПС відкрита зміна цієї каси. Закрийте зміну (Z-звіт) у \
+             програмі, яка її відкрила, і натисніть ще раз. Нічого не змінено."
+            .to_string(),
+        R::OfflineSessionOnServer => "Інша програма не завершила офлайн-сесію цієї каси. Нехай \
+             вона дошле свої офлайн-документи і завершить сесію, тоді натисніть ще раз. Нічого \
+             не змінено."
+            .to_string(),
+        R::TipForeignRegister { .. } => "Останній документ у ДПС — не цієї каси або не цього \
+             платника. Перевірте ключ касира, адресу ДПС і номер каси. Нічого не змінено."
+            .to_string(),
+        R::TipUnreadable { .. } => {
+            "Останній документ каси в ДПС не вдалося прочитати. Нічого не змінено.".to_string()
+        }
+        R::LedgerHasIssuedDocuments { .. } => "Каса вже видавала документи через цей шлюз — \
+             приймати її з ДПС цією дією не можна."
+            .to_string(),
+        R::DocumentInFlight { .. } | R::DeliveryPending => "Є документ, який ще відправляється \
+             або чекає рішення, — спершу завершіть його."
+            .to_string(),
+        R::OfflineSessionOpen { .. } => "Каса працює офлайн — спершу поверніть її онлайн і \
+             дочекайтеся передачі офлайн-документів."
+            .to_string(),
+        R::ShiftOpen { .. } => "Зміна в шлюзі не закрита — спершу закрийте її.".to_string(),
+        R::NodeMode { mode } => format!(
+            "Зараз каса: {} — ця дія лише для каси онлайн.",
+            mode_word(mode)
+        ),
+        R::NextZNumberTooLow { current, .. } => {
+            format!("Номер Z-звіту не може бути меншим за поточний ({current}).")
+        }
+        R::NoNodeState => {
+            "Каса ще не працювала в шлюзі — спершу запустіть службу з нею.".to_string()
+        }
     }
 }
 

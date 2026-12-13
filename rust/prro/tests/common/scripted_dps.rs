@@ -451,6 +451,24 @@ impl PeerLedger {
         self.inner.lock().unwrap().pending_code_request = Some(check_sign);
     }
 
+    /// Adopt-register tests — the tax service already holds documents this client never sent
+    /// (another program used the register, or our database was lost): its chain tip is `tip`
+    /// and `lastChk` would return `(id, data_sign)`. Our side knows nothing of that history, so
+    /// the run is diverged: with derived rejects on, a document that does not chain onto `tip`
+    /// earns `-12`, as on the real tax service. Opt-in; no other caller.
+    pub fn history_from_elsewhere(&self, id: &str, data_sign: Vec<u8>, tip: Vec<u8>) {
+        let mut g = self.inner.lock().unwrap();
+        g.seen.insert(tip.clone());
+        g.tip = Some(tip);
+        g.latest_check = Some(LatestCheck {
+            id: id.to_string(),
+            data_sign,
+        });
+        if g.diverged.is_none() {
+            g.diverged = Some("the tax service holds documents from elsewhere".into());
+        }
+    }
+
     /// The tax service's latest check (`None` = it has processed no check of this register).
     pub fn latest_check(&self) -> Option<LatestCheck> {
         self.inner.lock().unwrap().latest_check.clone()
@@ -704,6 +722,9 @@ pub struct ScriptedDps {
     /// (`return_online_probe::run_tick_for_fn` calls `status_rro`).  Existing
     /// consumers never call `status_rro`, so this is behaviorally inert for them.
     status_q: Mutex<VecDeque<Result<StatusSnapshot, DpsError>>>,
+    /// How many `status_rro` calls were made (read by [`ScriptedDps::status_calls`]). Counted
+    /// apart from the call log so the log stays exactly what it was for every older consumer.
+    status_calls: AtomicUsize,
     /// T=112 ASK_OFFLINE_CODES response queue.  Empty → `DpsError::Internal`
     /// (same over-call discipline as the other queues).
     ask_codes_q: Mutex<VecDeque<Result<OfflineCodesResponse, DpsError>>>,
@@ -741,6 +762,7 @@ impl ScriptedDps {
             last_reached: Mutex::new(None),
             last_block: Mutex::new(None),
             status_q: Mutex::new(VecDeque::new()),
+            status_calls: AtomicUsize::new(0),
             ask_codes_q: Mutex::new(VecDeque::new()),
             calls: Mutex::new(Vec::new()),
             send_obs_override_q: Mutex::new(VecDeque::new()),
@@ -856,6 +878,11 @@ impl ScriptedDps {
     /// A snapshot of the ordered call log (the envelope spy).
     pub fn calls(&self) -> Vec<DpsCall> {
         self.calls.lock().unwrap().clone()
+    }
+
+    /// How many `status_rro` calls this stub answered (or refused for an empty queue).
+    pub fn status_calls(&self) -> usize {
+        self.status_calls.load(Ordering::SeqCst)
     }
 }
 
@@ -983,6 +1010,7 @@ impl DpsChannel for ScriptedDps {
     }
 
     async fn status_rro(&self, _: &CheckSignBlob) -> Result<StatusSnapshot, DpsError> {
+        self.status_calls.fetch_add(1, Ordering::SeqCst);
         let popped = self.status_q.lock().unwrap().pop_front();
         popped.unwrap_or_else(|| {
             Err(DpsError::Internal(

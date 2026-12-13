@@ -211,17 +211,26 @@ pub struct Channel {
 
 impl Service {
     pub async fn start(stand: &Stand, with_channel: bool) -> Self {
-        let app = App::boot(stand.cfg.clone()).await.expect("boot");
-        let serving = singleton::acquire_serving(&stand.cfg.database.db_path).expect("mark");
         let dps = prro::transports::dps::grpc::GrpcDpsChannel::connect_lazy(
             "http://127.0.0.1:9",
             std::time::Duration::from_secs(2),
         )
         .expect("lazy channel");
+        Self::start_with_dps(stand, with_channel, Arc::new(dps)).await
+    }
+
+    /// [`Service::start`] with `dps` as the registry's tax-service channel (a scripted one).
+    pub async fn start_with_dps(
+        stand: &Stand,
+        with_channel: bool,
+        dps: Arc<dyn prro::transports::dps::channel::DpsChannel>,
+    ) -> Self {
+        let app = App::boot(stand.cfg.clone()).await.expect("boot");
+        let serving = singleton::acquire_serving(&stand.cfg.database.db_path).expect("mark");
         let registry = BindingsRegistry::build_from_db(
             app.db_secure(),
             app.db(),
-            Arc::new(dps),
+            dps,
             &prro::runtime::key_loader::JksOperatorKeyLoader,
         )
         .await

@@ -108,7 +108,8 @@ enum ServiceCmd {
 }
 
 /// The commands that change the ledger — `reset-stop-mode`, `recheck-tip`, `check-held`,
-/// `resolve-operator-pending`, `go-offline`, `go-online`, `request-offline-codes` — work with
+/// `resolve-operator-pending`, `go-offline`, `go-online`, `request-offline-codes`,
+/// `adopt-register` — work with
 /// the service running: the request goes to the service's control channel (`[control]`) and the
 /// SERVICE runs it, under the register's lock; with the service stopped the command runs by
 /// itself. With the service running but its channel unreachable they refuse (exit 69) and change
@@ -150,6 +151,26 @@ enum AdminCmd {
         /// The blocked register's fiscal number.
         #[arg(long = "fn")]
         fiscal_number: String,
+    },
+
+    /// Take over a register that already has documents on the tax service (it worked under
+    /// another program, or this gateway's database was lost) and never issued a document here:
+    /// asks the tax service for the register's state and its latest document — nothing is sent
+    /// — and continues the chain of signatures from that document, so the first shift open is
+    /// accepted. Refused while the tax service reports a shift open (close it with a Z report in
+    /// the program that opened it) or an unfinished offline session. Runs while the service runs
+    /// (the service does it), with the register's own key and tax-service address.
+    AdoptRegister {
+        #[arg(long)]
+        config: PathBuf,
+        /// The register's fiscal number.
+        #[arg(long = "fn")]
+        fiscal_number: String,
+        /// The number the register's next Z report must carry at least (from the last Z report
+        /// the other program printed). Optional: when the tax service's latest document is a Z
+        /// report, its number + 1 is taken anyway. The Z counter is only ever raised.
+        #[arg(long)]
+        next_z_number: Option<String>,
     },
 
     /// Ask the tax service's command API about a register — READ-ONLY, nothing changes there or
@@ -1068,6 +1089,21 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 config,
                 fiscal_number,
             } => ledger_action(&config, ActionRequest::RecheckTip { fiscal_number }, None).await,
+            AdminCmd::AdoptRegister {
+                config,
+                fiscal_number,
+                next_z_number,
+            } => {
+                ledger_action(
+                    &config,
+                    ActionRequest::AdoptRegister {
+                        fiscal_number,
+                        next_z_number,
+                    },
+                    None,
+                )
+                .await
+            }
             AdminCmd::DpsQuery {
                 config,
                 fiscal_number,

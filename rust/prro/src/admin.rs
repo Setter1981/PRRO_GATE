@@ -337,6 +337,31 @@ pub enum AdminError {
     /// nothing was changed. The text says why.
     #[error("admin: {0} (nothing was changed)")]
     CashierChangeRefused(String),
+
+    /// `adopt-register`: a precondition failed (`services::reconciliation::adopt::Refused`,
+    /// its stable code and sentence). Nothing was changed but the `REGISTER_ADOPT_REFUSED`
+    /// journal row.
+    #[error(
+        "admin: fiscal_number {:?}: adopt-register refused ({}): {} (nothing was changed)",
+        .fiscal_number,
+        .refusal.code(),
+        .refusal.message()
+    )]
+    AdoptRefused {
+        fiscal_number: String,
+        refusal: crate::services::reconciliation::adopt::Refused,
+    },
+
+    /// `adopt-register`: the tax service could not be asked, or answered with an error —
+    /// nothing was changed; retry later.
+    #[error(
+        "admin: fiscal_number {fiscal_number:?}: the tax service could not be asked ({reason}) \
+         — nothing was changed; retry later"
+    )]
+    AdoptUnavailable {
+        fiscal_number: String,
+        reason: String,
+    },
 }
 
 impl AdminError {
@@ -371,9 +396,10 @@ impl AdminError {
             | AdminError::BlockNotFromTipMismatch { .. }
             | AdminError::NoSubmittedTip(_)
             | AdminError::NoOperatorKey(_)
-            | AdminError::CashierChangeRefused(_) => 64,
+            | AdminError::CashierChangeRefused(_)
+            | AdminError::AdoptRefused { .. } => 64,
             // EX_TEMPFAIL (75): the tax service could not be asked; retry later.
-            AdminError::TipRecheckUnavailable { .. } => 75,
+            AdminError::TipRecheckUnavailable { .. } | AdminError::AdoptUnavailable { .. } => 75,
             // EX_DATAERR (65): the operator's resolution is stale / invalid — nothing mutated.
             AdminError::ResolutionRefused { .. } => 65,
             // EX_UNAVAILABLE (69): the gated offline surface is not enabled yet.
@@ -780,6 +806,77 @@ pub async fn recheck_tip_by(
         }),
         Recheck::NoSubmittedTip => Err(AdminError::NoSubmittedTip(fn_owned())),
         Recheck::Unavailable { reason } => Err(AdminError::TipRecheckUnavailable {
+            fiscal_number: fn_owned(),
+            reason,
+        }),
+    }
+}
+
+/// The result of `adopt-register` that is not an error.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AdoptRegisterOutcome {
+    /// The chain now continues from the tax service's latest document
+    /// (`REGISTER_ADOPTED_FROM_TAX_SERVICE` written).
+    Adopted {
+        fiscal_number: String,
+        adopted: crate::services::reconciliation::adopt::Adopted,
+    },
+    /// The tax service's latest document already is our chain seed — nothing changed.
+    AlreadyInStep {
+        fiscal_number: String,
+        dps_last_chk_id: String,
+    },
+    /// The tax service holds no document of the register — nothing to adopt.
+    Genesis { fiscal_number: String },
+}
+
+/// `prro admin adopt-register` — continue the chain of a register that never issued a document
+/// here from the tax service's latest document (`services::reconciliation::adopt::adopt`),
+/// `actor` in the actor column of its rows (`None` — the command line). The caller holds the
+/// register's write lease. Refusals become typed errors.
+pub async fn adopt_register_by(
+    pool: &SqlitePool,
+    fiscal_number: &str,
+    dps: &dyn crate::transports::dps::channel::DpsChannel,
+    fn_sign: &crate::transports::dps::dto::CheckSignBlob,
+    actor: Option<&str>,
+    next_z_number: Option<u32>,
+) -> Result<AdoptRegisterOutcome, AdminError> {
+    use crate::services::reconciliation::adopt::{self, AdoptOptions, Adoption};
+
+    let fn_owned = || fiscal_number.to_string();
+    let config = crate::db::repositories::fiscal_number_config::get(pool, fiscal_number)
+        .await
+        .map_err(|e| AdminError::Infrastructure(format!("adopt-register: {e}")))?
+        .ok_or_else(|| AdminError::FiscalNumberNotInConfig(fn_owned()))?;
+    let outcome = adopt::adopt(
+        pool,
+        fiscal_number,
+        &config.tax_number,
+        dps,
+        fn_sign,
+        actor,
+        AdoptOptions { next_z_number },
+    )
+    .await
+    .map_err(|e| AdminError::Infrastructure(format!("adopt-register: {e}")))?;
+    match outcome {
+        Adoption::Adopted(adopted) => Ok(AdoptRegisterOutcome::Adopted {
+            fiscal_number: fn_owned(),
+            adopted,
+        }),
+        Adoption::AlreadyInStep { dps_last_chk_id } => Ok(AdoptRegisterOutcome::AlreadyInStep {
+            fiscal_number: fn_owned(),
+            dps_last_chk_id,
+        }),
+        Adoption::Genesis => Ok(AdoptRegisterOutcome::Genesis {
+            fiscal_number: fn_owned(),
+        }),
+        Adoption::Refused(refusal) => Err(AdminError::AdoptRefused {
+            fiscal_number: fn_owned(),
+            refusal,
+        }),
+        Adoption::Unavailable { reason } => Err(AdminError::AdoptUnavailable {
             fiscal_number: fn_owned(),
             reason,
         }),

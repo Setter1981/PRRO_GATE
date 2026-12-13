@@ -1,8 +1,8 @@
 //! Operator actions that change the LEDGER — one implementation, three entries.
 //!
 //! The actions: `reset-stop-mode`, `recheck-tip`, `check-held`, `resolve-operator-pending`,
-//! `go-offline`, `go-online`, `request-offline-codes`. Each is run by [`ActionRunner::execute`]
-//! and by nothing else:
+//! `go-offline`, `go-online`, `request-offline-codes`, `adopt-register`. Each is run by
+//! [`ActionRunner::execute`] and by nothing else:
 //!
 //! - **the admin page** (its "Обслуговування" page) — inside the running service, through
 //!   [`ActionRunner::run_in_service`], actor [`crate::admin_ui::AUDIT_ACTOR`];
@@ -39,8 +39,8 @@ use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
 
 use crate::admin::{
-    self, AdminError, CheckHeldOutcome, GoOfflineOutcome, GoOnlineOutcome, RecheckTipOutcome,
-    ReplenishOutcome, ResetOutcome, ResolveOutcome,
+    self, AdminError, AdoptRegisterOutcome, CheckHeldOutcome, GoOfflineOutcome, GoOnlineOutcome,
+    RecheckTipOutcome, ReplenishOutcome, ResetOutcome, ResolveOutcome,
 };
 use crate::db::repositories::delivery_reservation::{OperatorResolution, ReservationId};
 use crate::runtime::bindings::{BindingsRegistry, RegistryHandle};
@@ -97,6 +97,12 @@ pub enum ActionRequest {
         size: Option<u32>,
         di: u32,
     },
+    AdoptRegister {
+        fiscal_number: String,
+        /// `--next-z-number`, as typed (checked by [`ActionRequest::parse`]).
+        #[serde(default)]
+        next_z_number: Option<String>,
+    },
 }
 
 impl ActionRequest {
@@ -110,6 +116,7 @@ impl ActionRequest {
             Self::GoOffline { .. } => "go-offline",
             Self::GoOnline { .. } => "go-online",
             Self::RequestOfflineCodes { .. } => "request-offline-codes",
+            Self::AdoptRegister { .. } => "adopt-register",
         }
     }
 
@@ -121,7 +128,8 @@ impl ActionRequest {
             | Self::ResolveOperatorPending { fiscal_number, .. }
             | Self::GoOffline { fiscal_number, .. }
             | Self::GoOnline { fiscal_number, .. }
-            | Self::RequestOfflineCodes { fiscal_number, .. } => fiscal_number,
+            | Self::RequestOfflineCodes { fiscal_number, .. }
+            | Self::AdoptRegister { fiscal_number, .. } => fiscal_number,
         }
     }
 
@@ -176,7 +184,27 @@ impl ActionRequest {
                 size,
                 di,
             },
+            Self::AdoptRegister {
+                fiscal_number,
+                next_z_number,
+            } => OperatorAction::AdoptRegister {
+                fiscal_number,
+                next_z_number: parse_next_z_number(next_z_number.as_deref())?,
+            },
         })
+    }
+}
+
+/// `--next-z-number`: a whole number, 1 or more; absent or blank → `None`.
+fn parse_next_z_number(value: Option<&str>) -> Result<Option<u32>, String> {
+    match value.map(str::trim).filter(|v| !v.is_empty()) {
+        None => Ok(None),
+        Some(v) => match v.parse::<u32>() {
+            Ok(n) if n >= 1 => Ok(Some(n)),
+            _ => Err(format!(
+                "--next-z-number must be a whole number, 1 or more (got {v:?})"
+            )),
+        },
     }
 }
 
@@ -263,6 +291,10 @@ pub enum OperatorAction {
         size: Option<u32>,
         di: u32,
     },
+    AdoptRegister {
+        fiscal_number: String,
+        next_z_number: Option<u32>,
+    },
 }
 
 impl OperatorAction {
@@ -275,6 +307,7 @@ impl OperatorAction {
             Self::GoOffline { .. } => "go-offline",
             Self::GoOnline { .. } => "go-online",
             Self::RequestOfflineCodes { .. } => "request-offline-codes",
+            Self::AdoptRegister { .. } => "adopt-register",
         }
     }
 
@@ -286,7 +319,8 @@ impl OperatorAction {
             | Self::ResolveOperatorPending { fiscal_number, .. }
             | Self::GoOffline { fiscal_number, .. }
             | Self::GoOnline { fiscal_number, .. }
-            | Self::RequestOfflineCodes { fiscal_number, .. } => fiscal_number,
+            | Self::RequestOfflineCodes { fiscal_number, .. }
+            | Self::AdoptRegister { fiscal_number, .. } => fiscal_number,
         }
     }
 }
@@ -303,6 +337,7 @@ pub enum ActionOutcome {
     WentOffline(GoOfflineOutcome),
     WentOnline(GoOnlineOutcome),
     CodesRequested(ReplenishOutcome),
+    RegisterAdopted(AdoptRegisterOutcome),
 }
 
 /// What the command line prints for an action, and its exit code — the control channel's
@@ -464,6 +499,41 @@ pub fn report(command: &str, result: &Result<ActionOutcome, AdminError>) -> Acti
                 o.new_seed_hex,
             ),
         ]),
+        ActionOutcome::RegisterAdopted(AdoptRegisterOutcome::Adopted {
+            fiscal_number,
+            adopted,
+        }) => {
+            use crate::services::write_path::types::hex_encode_lower as hex;
+            ok(vec![format!(
+                "ADMIN_ADOPT_REGISTER OK fiscal_number={fiscal_number} dps_last_chk_id={} \
+                 tip={} adopted_seed={} previous_seed={} witness_written={} \
+                 next_z_report_number={} z_source={}",
+                adopted.dps_last_chk_id,
+                adopted.tip_kind,
+                hex(&adopted.adopted_seed),
+                adopted
+                    .previous_seed
+                    .map(|s| hex(&s))
+                    .unwrap_or_else(|| "-".to_string()),
+                adopted.witness_written,
+                adopted.z_after,
+                adopted.z_source,
+            )])
+        }
+        ActionOutcome::RegisterAdopted(AdoptRegisterOutcome::AlreadyInStep {
+            fiscal_number,
+            dps_last_chk_id,
+        }) => ok(vec![format!(
+            "ADMIN_ADOPT_REGISTER ALREADY_IN_STEP fiscal_number={fiscal_number} \
+             dps_last_chk_id={dps_last_chk_id} — the chain already continues from the tax \
+             service's latest document; nothing was changed"
+        )]),
+        ActionOutcome::RegisterAdopted(AdoptRegisterOutcome::Genesis { fiscal_number }) => {
+            ok(vec![format!(
+                "ADMIN_ADOPT_REGISTER GENESIS fiscal_number={fiscal_number} — the tax service \
+                 holds no document of this register; nothing to adopt"
+            )])
+        }
     }
 }
 
@@ -623,6 +693,27 @@ impl ActionRunner {
                 admin::recheck_tip_by(pool, fiscal_number, binding.dps.as_ref(), &fn_sign, actor)
                     .await
                     .map(ActionOutcome::TipRechecked)
+            }
+            OperatorAction::AdoptRegister {
+                fiscal_number,
+                next_z_number,
+            } => {
+                let (registry, fn_sign) = self.register(fiscal_number).await?;
+                let binding = registry
+                    .get(fiscal_number)
+                    .ok_or_else(|| AdminError::NoOperatorKey(fiscal_number.to_string()))?;
+                // Both tax-service calls run under the lease, outside every write transaction.
+                let _lease = self.lease(fiscal_number).await?;
+                admin::adopt_register_by(
+                    pool,
+                    fiscal_number,
+                    binding.dps.as_ref(),
+                    &fn_sign,
+                    actor,
+                    *next_z_number,
+                )
+                .await
+                .map(ActionOutcome::RegisterAdopted)
             }
             OperatorAction::CheckHeld { fiscal_number } => {
                 let (registry, fn_sign) = self.register(fiscal_number).await?;
