@@ -9,14 +9,32 @@
 //!
 //! **LIVE since the S7-1 cutover (#336):** `stage_send::run` is the sole production caller —
 //! this IS the one wire door.
+//!
+//! **Slice E1a — the resend door.** [`resubmit_held`] sends a held document's SAME stored bytes
+//! again under a sealed [`ResendPermit`] (`delivery_reservation::authorize_resend`), with the same
+//! two guards. Both doors reach the wire through the one private `wire` fn, so this file still
+//! holds exactly one `send_chk_observed` call site.
 
-use crate::db::repositories::delivery_reservation::{AttemptObservation, Authorization};
+use crate::db::repositories::delivery_reservation::{
+    AttemptObservation, Authorization, ResendPermit,
+};
 use crate::services::write_path::shadow_map::map_send_reply;
 use crate::transports::dps::channel::DpsChannel;
 use crate::transports::dps::dto::{CheckAck, CheckEnvelope};
 use crate::transports::dps::error::DpsError;
+use crate::transports::dps::raw_reply::RawSendObservation;
 use prro_domain::delivery::{DpsProtocolBinding, EnvelopeHash, SubmissionEvidence};
 use prro_domain::enums::DocType;
+
+/// The ONE `send_chk_observed` call site — reached only through [`submit_authorized`] (a first
+/// send, under an [`Authorization`]) or [`resubmit_held`] (a held document's same bytes, under a
+/// [`ResendPermit`]), each after its guards.
+async fn wire(
+    channel: &dyn DpsChannel,
+    envelope: CheckEnvelope,
+) -> (Result<CheckAck, DpsError>, RawSendObservation) {
+    channel.send_chk_observed(envelope).await
+}
 
 /// Why [`submit_authorized`] refused BEFORE performing any wire I/O. Both variants guarantee ZERO
 /// `send_chk_observed` calls — the token is dropped without ever reaching the channel.
@@ -84,7 +102,7 @@ pub async fn submit_authorized(
     //    byte-identical former `send_chk` result, surfaced (§Q2.1) so the caller can drive the
     //    trace/audit drift-pin via `route_send_result`; the authoritative evidence is
     //    `observation.evidence()`.
-    let (legacy, observation) = channel.send_chk_observed(envelope).await;
+    let (legacy, observation) = wire(channel, envelope).await;
 
     // 4. Map the transport-minted evidence into the typed `SendResponse` and wrap it as `Started`
     //    over the authorized binding + hash (AO-2 holds by construction: the binding IS auth's).
@@ -101,4 +119,46 @@ pub async fn submit_authorized(
         AttemptObservation::from_authorization(auth, evidence),
         legacy,
     ))
+}
+
+/// Slice E1a — send a held document's SAME stored bytes again, under a [`ResendPermit`] consumed by
+/// value (one permit, one wire call).
+///
+/// The two guards of [`submit_authorized`], against the permit, BEFORE any wire I/O:
+///   1. the envelope must hash (`CheckEnvelope::wire_hash`) to the permit's envelope hash — the
+///      hash the FIRST send recorded on the reservation ([`SubmitRefused::EnvelopeRebind`]);
+///   2. the port's live protocol binding must equal the reservation's bound one, all four
+///      components ([`SubmitRefused::BindingMismatch`]).
+///
+/// Returns the tax service's answer as is. Nothing here touches the ledger: the caller records the
+/// attempt (`stage_send::resend_held`) and judges the answer (`held_resolution`).
+pub async fn resubmit_held(
+    channel: &dyn DpsChannel,
+    port_binding: &DpsProtocolBinding,
+    permit: ResendPermit,
+    envelope: CheckEnvelope,
+) -> Result<Result<CheckAck, DpsError>, SubmitRefused> {
+    // 1. Same bytes as the first send — the full prost `gen::Check` hash, every wire field.
+    if &envelope.wire_hash() != permit.envelope_hash() {
+        return Err(SubmitRefused::EnvelopeRebind);
+    }
+
+    // 2. Same binding as the first send — the full tuple, as `submit_authorized` echoes it.
+    let binding_ok = permit.dps_protocol_id() == port_binding.protocol_id.as_str()
+        && permit.protocol_contract_version() == i64::from(port_binding.contract_version.0)
+        && permit.capability_profile_version()
+            == port_binding
+                .capability_profile_version
+                .map(|v| i64::from(v.0))
+        && permit.endpoint_config_revision()
+            == port_binding
+                .endpoint_config_revision
+                .map(|v| i64::from(v.0));
+    if !binding_ok {
+        return Err(SubmitRefused::BindingMismatch);
+    }
+
+    // 3. The wire. The permit was moved in and dies here: it cannot reach the wire twice.
+    let (answer, _observation) = wire(channel, envelope).await;
+    Ok(answer)
 }

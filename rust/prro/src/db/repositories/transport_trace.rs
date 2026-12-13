@@ -466,6 +466,20 @@ pub async fn attempts_used(pool: &sqlx::SqlitePool, doc_id: DocumentId) -> sqlx:
     Ok(n)
 }
 
+/// [`attempts_used`] read inside the caller's `BEGIN IMMEDIATE` — the same COUNT, on the same
+/// snapshot as the write that records the next attempt. For the held resolver's resend permit
+/// (`delivery_reservation::authorize_resend`), whose budget check and trace-row insert must not be
+/// separated by another writer.
+pub async fn attempts_used_tx(tx: &mut WriteTxConn<'_>, doc_id: DocumentId) -> sqlx::Result<i64> {
+    let n: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM transport_trace WHERE document_id = ? AND is_probe = 0",
+    )
+    .bind(DbDocumentId(doc_id))
+    .fetch_one(&mut **tx)
+    .await?;
+    Ok(n)
+}
+
 /// W9.2 (per freeze §4.5, HIGH 8 + HIGH 9 fix — amended for schema
 /// reality) — complete an in-flight `transport_trace` row via boot
 /// recovery.

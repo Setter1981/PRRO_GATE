@@ -1603,11 +1603,14 @@ async fn held_probe_tick(
         };
         match app.resolve_held_for_fn(fn_id, &view).await {
             Ok(Some(resolution)) => {
+                // A failed probe, or a resend (E1a) that got no answer: the link is down — wait.
                 backoff.record(
                     fn_id,
                     matches!(
                         resolution.outcome,
-                        HeldOutcome::Kept(KeepReason::Indeterminate { .. })
+                        HeldOutcome::Kept(
+                            KeepReason::Indeterminate { .. } | KeepReason::ResendUnanswered { .. }
+                        )
                     ),
                     tokio::time::Instant::now(),
                     HELD_PROBE_TICK_INTERVAL,
