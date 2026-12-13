@@ -1059,4 +1059,41 @@ mod tests {
         assert!(!backup_is_late(0, 0));
         assert!(backup_is_late(301, 0));
     }
+
+    /// Why a document has no tax-service reply, state by state: a document still on its way says
+    /// "not confirmed yet" — not the fallback "not stored", which would read as a lost reply.
+    #[test]
+    fn the_missing_reply_is_explained_by_the_documents_state() {
+        for state in [
+            "PREPARED",
+            "SIGNED",
+            "ENCRYPTED",
+            "SENDING",
+            "SENT",
+            "ERROR_RETRYABLE",
+        ] {
+            assert_eq!(
+                no_reply_reason(state),
+                "ДПС ще не підтвердила документ — квитанції поки немає",
+                "{state}"
+            );
+        }
+        assert!(no_reply_reason("OFFLINE_LOCAL_ACK").starts_with("офлайн-документ ще не передано"));
+        assert!(no_reply_reason("REJECTED").starts_with("ДПС документ не прийняла"));
+        for state in ["CANCELLED", "ABORTED"] {
+            assert_eq!(
+                no_reply_reason(state),
+                "документ не видано — квитанції немає",
+                "{state}"
+            );
+        }
+        assert!(no_reply_reason("REQUIRES_MANUAL_RECONCILIATION").contains("ручної звірки"));
+        for state in ["ACK", "KVT1", "KVT2", "чужий стан"] {
+            assert_eq!(
+                no_reply_reason(state),
+                "квитанцію ДПС для цього документа не збережено",
+                "{state}"
+            );
+        }
+    }
 }
