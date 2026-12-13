@@ -805,7 +805,7 @@ pub async fn authorize_resend(
     let used = crate::db::repositories::transport_trace::attempts_used_tx(tx, document_id)
         .await
         .map_err(ResendRefused::Db)?;
-    let within_budget = used <= max_wire_attempts;
+    let within_budget = used < max_wire_attempts;
     if !within_budget {
         return Err(ResendRefused::AttemptsSpent {
             used,
