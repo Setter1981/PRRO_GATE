@@ -1615,7 +1615,7 @@ async fn result_html(
             esc(&money(t))
         ));
     }
-    let _ = &change;
+    s.push_str(&change);
     s.push_str(&format!(
         "</dl><p><a href=\"/kasa/{f}/chek/{}\">Документ у журналі каси →</a></p></section>",
         esc(document_hex)
