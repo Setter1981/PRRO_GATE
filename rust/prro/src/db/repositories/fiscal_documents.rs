@@ -899,7 +899,7 @@ pub async fn list_shift_pending_receipts_for_z_quiescence(
     let rows = sqlx::query_as::<_, ShiftPendingRow>(
         "SELECT document_id, state \
          FROM fiscal_documents \
-         WHERE fiscal_number = ? AND (shift_id = ? OR 1 = 1) \
+         WHERE fiscal_number = ? AND shift_id = ? \
            AND doc_type IN ('SELL','RETURN','SERVICE_IN','SERVICE_OUT','CASH_ADVANCE_EPZ') \
            AND ( \
                  state IN ('PREPARED','SIGNED','ENCRYPTED','SENDING','SENT', \
