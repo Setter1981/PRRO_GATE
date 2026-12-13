@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
-# Assemble the parallel-run kit for Windows: the tee DLL, its scripts, the mirror, the setup.
+# Assemble the parallel-run kit for Windows: the tee DLL, its scripts, the mirror, the
+# Maria-304 tap, the setup.
 #
 #   windows/setup/build.sh [OUT_DIR]          default OUT_DIR: windows/setup/dist
 #
-# Needs: a .NET SDK (the tee DLL; any OS) and Windows builds of the mirror and of the gateway.
-# The mirror exe is taken from $MIRROR_EXE when set; otherwise it is built here with
-# `cargo build --release` for x86_64-pc-windows-msvc if that target is installed. The gateway
+# Needs: a .NET SDK (the tee DLL; any OS) and Windows builds of the mirror, of the tap and of
+# the gateway. The mirror exe is taken from $MIRROR_EXE when set, the tap exe from $TAP_EXE;
+# otherwise each is built here with `cargo build --release` for x86_64-pc-windows-msvc if
+# that target is installed. The gateway
 # exe (prro.exe) is taken from $GATEWAY_EXE, which must be set: it is built on Windows
 # (docs/operations/FIRST_RUN_RUNBOOK.md, 3d).
 #
@@ -36,6 +38,14 @@ else
   cp "$root/windows/webcheck-mirror/target/x86_64-pc-windows-msvc/release/prro-webcheck-mirror.exe" "$kit/"
 fi
 
+echo "== maria304 tap exe"
+if [ -n "${TAP_EXE:-}" ]; then
+  cp "$TAP_EXE" "$kit/maria304-tap.exe"
+else
+  (cd "$root/windows/maria304-tap" && cargo build --release --locked --target x86_64-pc-windows-msvc)
+  cp "$root/windows/maria304-tap/target/x86_64-pc-windows-msvc/release/maria304-tap.exe" "$kit/"
+fi
+
 # Text files: BOM + CRLF for PowerShell 5.1 and Notepad; .cmd files: CRLF, no BOM (cmd.exe
 # would try to run the mark as a command).
 with_bom_crlf() { printf '\xEF\xBB\xBF' > "$2"; sed 's/\r$//; s/$/\r/' "$1" >> "$2"; }
@@ -61,10 +71,12 @@ with_bom_crlf "$here/setup.ps1" "$kit/setup.ps1"
 with_bom_crlf "$here/rehearsal.ps1" "$kit/rehearsal.ps1"
 with_bom_crlf "$here/rig-mapping.ps1" "$kit/rig-mapping.ps1"
 with_bom_crlf "$here/mapping.ps1" "$kit/mapping.ps1"
+with_bom_crlf "$here/maria-tap.ps1" "$kit/maria-tap.ps1"
 with_bom_crlf "$here/README.txt" "$kit/README.txt"
 for f in setup.cmd uninstall.cmd status.cmd summary.cmd gateway-setup.cmd gateway-start.cmd \
          mirror-start.cmd autostart-on.cmd autostart-off.cmd journal.cmd rehearsal-status.cmd \
-         mapping.cmd gateway-add-register.cmd gateway-service-on.cmd gateway-service-off.cmd; do
+         mapping.cmd gateway-add-register.cmd gateway-service-on.cmd gateway-service-off.cmd \
+         maria-tap-on.cmd maria-tap-off.cmd maria-tap-status.cmd; do
   crlf "$here/$f" "$kit/$f"
 done
 
