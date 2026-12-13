@@ -1,0 +1,7 @@
+test-support	prro	prro::t3_auto_z_ticker	pin1_unconditional_auto_z_issues_durable_z_even_with_enforcement_off	false
+test-support	prro	prro::t3_auto_z_ticker	pin1b_under_24h_auto_z_not_due	false
+test-support	prro	prro::t3_auto_z_ticker	pin1c_auto_z_re_tick_is_idempotent	false
+test-support	prro	prro::t3_auto_z_ticker	pin1d_online_auto_z_issues_normal_z_to_ack	false
+test-support	prro	prro::t3_auto_z_ticker	pin1e_null_driver_reject_escalates_durably_never_silent	false
+test-support	prro	prro::t3_auto_z_ticker	pin7_teeth_auto_z_ignores_enforcement_toggle	false
+test-support	prro	prro::t3_auto_z_ticker	pin_auto_z_quiescence_pending_does_not_poison_then_closes_after_clear	false

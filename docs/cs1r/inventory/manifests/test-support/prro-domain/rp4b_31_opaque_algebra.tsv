@@ -1,0 +1,4 @@
+test-support	prro-domain	prro-domain::rp4b_31_opaque_algebra	from_dps_status_maps_named_codes_to_verdicts	false
+test-support	prro-domain	prro-domain::rp4b_31_opaque_algebra	from_dps_status_ok_splits_accepted_vs_no_fiscal_number	false
+test-support	prro-domain	prro-domain::rp4b_31_opaque_algebra	from_dps_status_splits_minus2_minus15_by_doc_type	false
+test-support	prro-domain	prro-domain::rp4b_31_opaque_algebra	from_dps_status_unknown_only_for_non_named_codes	false

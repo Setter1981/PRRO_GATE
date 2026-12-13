@@ -1,0 +1,8 @@
+test-support	prro	prro::z_builder	builds_shift_close_as_z_doc_type	false
+test-support	prro	prro::z_builder	builds_z_report_with_divergent_dual_hash	false
+test-support	prro	prro::z_builder	rejects_blank_business_ts	false
+test-support	prro	prro::z_builder	rejects_mismatched_aggregated_hash	false
+test-support	prro	prro::z_builder	rejects_missing_driver_id	false
+test-support	prro	prro::z_builder	rejects_non_z_operation	false
+test-support	prro	prro::z_builder	rejects_wire_source_hash_mismatch	false
+test-support	prro	prro::z_builder	z_live_dispatch_is_gated_until_full_z_surface	false

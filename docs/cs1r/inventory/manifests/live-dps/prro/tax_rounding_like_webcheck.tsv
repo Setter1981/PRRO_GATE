@@ -1,0 +1,6 @@
+live-dps	prro	prro::tax_rounding_like_webcheck	a_negative_sum_mirrors_the_positive_one	false
+live-dps	prro	prro::tax_rounding_like_webcheck	an_exact_half_kopeck_rounds_up_not_to_even	false
+live-dps	prro	prro::tax_rounding_like_webcheck	every_webcheck_vector_is_reproduced_to_the_kopeck	false
+live-dps	prro	prro::tax_rounding_like_webcheck	excise_inside_the_price_is_rounded_the_same_way_and_vat_follows_it	false
+live-dps	prro	prro::tax_rounding_like_webcheck	the_cascade_rounds_up_from_just_under_half	false
+live-dps	prro	prro::tax_rounding_like_webcheck	the_reference_covers_what_tells_the_rounding_rules_apart	false

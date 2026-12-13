@@ -1,0 +1,3 @@
+test-support	prro	prro::stage_sign_w4_z1_aggregation	check_payload_with_percent_adjustment_preserves_percent_string	false
+test-support	prro	prro::stage_sign_w4_z1_aggregation	extended_check_json_carries_w4_z1_fields	false
+test-support	prro	prro::stage_sign_w4_z1_aggregation	minimal_check_json_still_parses_back_compat	false

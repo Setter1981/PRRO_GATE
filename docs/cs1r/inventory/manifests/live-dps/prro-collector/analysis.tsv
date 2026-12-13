@@ -1,0 +1,9 @@
+live-dps	prro-collector	prro-collector::analysis	a_normal_shutdown_is_not_silence	false
+live-dps	prro-collector	prro-collector::analysis	crashes_group_by_location_and_version	false
+live-dps	prro-collector	prro-collector::analysis	did_not_come_up_by_the_usual_hour_plus_one_on_a_working_weekday	false
+live-dps	prro-collector	prro-collector::analysis	health_turns_red_once_and_a_stopped_register_is_alerted_after_n_minutes	false
+live-dps	prro-collector	prro-collector::analysis	no_did_not_come_up_on_a_day_off_or_when_it_came_up	false
+live-dps	prro-collector	prro-collector::analysis	one_problem_row_per_fingerprint_across_installations	false
+live-dps	prro-collector	prro-collector::analysis	silence_inside_quiet_hours_waits_for_morning	false
+live-dps	prro-collector	prro-collector::analysis	silent_after_30_minutes_without_a_stopping_pulse_once_per_episode	false
+live-dps	prro-collector	prro-collector::analysis	status_changes_and_regression_on_a_version_at_or_above_the_fix	false

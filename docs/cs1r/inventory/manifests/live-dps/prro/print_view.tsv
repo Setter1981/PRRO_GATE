@@ -1,0 +1,5 @@
+live-dps	prro	prro::print_view	a_cash_advance_is_printable_with_its_sum_and_card_slip	false
+live-dps	prro	prro::print_view	a_report_prints_a_section_and_a_tax_row_only_where_there_was_turnover	false
+live-dps	prro	prro::print_view	a_test_register_without_shop_data_has_an_empty_header_and_the_test_flag	false
+live-dps	prro	prro::print_view	an_items_barcode_is_printed_from_the_stored_document_on_every_receipt_kind	false
+live-dps	prro	prro::print_view	every_issued_kind_is_printable_from_the_ledger_through_every_selector	false

@@ -1,0 +1,6 @@
+test-support	prro_crypto	prro_crypto::signed_data_econtent	detached_is_rejected	false
+test-support	prro_crypto	prro_crypto::signed_data_econtent	empty_econtent_is_ok	false
+test-support	prro_crypto	prro_crypto::signed_data_econtent	malformed_inputs_error_not_panic	false
+test-support	prro_crypto	prro_crypto::signed_data_econtent	roundtrips_long_content_longform_lengths	false
+test-support	prro_crypto	prro_crypto::signed_data_econtent	roundtrips_real_cmssigner_attached_output	false
+test-support	prro_crypto	prro_crypto::signed_data_econtent	roundtrips_short_content	false

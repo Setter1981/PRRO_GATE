@@ -1,0 +1,6 @@
+test-support	prro	prro::rp_cs1_5_db_id_roundtrip	db_blob_id_persists_and_decodes_via_real_column	false
+test-support	prro	prro::rp_cs1_5_db_id_roundtrip	db_blob_id_wrappers_roundtrip_byte_identical	false
+test-support	prro	prro::rp_cs1_5_db_id_roundtrip	db_blob_id_wrong_length_is_decode_error	false
+test-support	prro	prro::rp_cs1_5_db_id_roundtrip	db_cashier_id_decode_is_legacy_tolerant	false
+test-support	prro	prro::rp_cs1_5_db_id_roundtrip	db_cashier_id_wrapper_roundtrip_text	false
+test-support	prro	prro::rp_cs1_5_db_id_roundtrip	driver_id_raw_string_boundary_roundtrips	false

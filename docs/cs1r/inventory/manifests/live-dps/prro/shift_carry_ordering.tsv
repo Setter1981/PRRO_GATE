@@ -1,0 +1,4 @@
+live-dps	prro	prro::shift_carry_ordering	opening_carry_breaks_a_same_second_close_tie_deterministically	false
+live-dps	prro	prro::shift_carry_ordering	opening_carry_is_insertion_order_independent	false
+live-dps	prro	prro::shift_carry_ordering	opening_carry_is_zero_without_a_closed_shift	false
+live-dps	prro	prro::shift_carry_ordering	opening_carry_takes_the_most_recently_closed_shift	false
