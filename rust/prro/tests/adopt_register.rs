@@ -1614,7 +1614,10 @@ async fn both_questions_are_asked_outside_every_write_transaction() {
     stand.answers(false, true);
     let outcome = stand.adopt_with(&probe, None).await;
 
-    assert!(matches!(outcome, Ok(AdoptRegisterOutcome::Adopted { .. })), "{outcome:?}");
+    assert!(
+        matches!(outcome, Ok(AdoptRegisterOutcome::Adopted { .. })),
+        "{outcome:?}"
+    );
     assert!(
         probe.locked_at.lock().unwrap().is_empty(),
         "a write transaction was open during: {:?}",
@@ -1657,7 +1660,11 @@ fn the_document_summary_reads_the_shapes_the_tax_service_returns() {
     let s = parse_doc_summary(b"<DAT DI=\"1\"><CA CA=\"x\"></CA><C T=\"0\"></C></DAT>");
     assert_eq!(s.c_type.as_deref(), Some("0"), "<CA> is not <C>");
     let s = parse_doc_summary(b"<DAT\tFN = \"1\"\nTN=\"x9\"><ZN></ZN><Z NO=\" 5 \"/></DAT>");
-    assert_eq!(s.fiscal_number.as_deref(), Some("1"), "blanks around '=', a tab");
+    assert_eq!(
+        s.fiscal_number.as_deref(),
+        Some("1"),
+        "blanks around '=', a tab"
+    );
     assert_eq!(s.tn_digits.as_deref(), Some("9"));
     assert_eq!(s.z_no, Some(5), "<ZN> is not <Z>; the number is trimmed");
 }
@@ -1712,9 +1719,25 @@ fn the_document_summary_never_panics() {
     ] {
         let _ = parse_doc_summary(odd);
     }
-    assert_eq!(parse_doc_summary(b"<DAT FN='4000").fiscal_number, None, "no closing '>'");
-    assert_eq!(parse_doc_summary(b"<DAT FN=4000>").fiscal_number, None, "an unquoted value");
+    assert_eq!(
+        parse_doc_summary(b"<DAT FN='4000").fiscal_number,
+        None,
+        "no closing '>'"
+    );
+    assert_eq!(
+        parse_doc_summary(b"<DAT FN=4000>").fiscal_number,
+        None,
+        "an unquoted value"
+    );
     assert_eq!(parse_doc_summary(b"<Z NO='x'>").z_no, None);
-    assert_eq!(parse_doc_summary(b"<MAC ID=''>").mac_id.as_deref(), Some(""));
-    assert_eq!(parse_doc_summary("<DAT ПН='1' FN='2'>".as_bytes()).fiscal_number.as_deref(), Some("2"));
+    assert_eq!(
+        parse_doc_summary(b"<MAC ID=''>").mac_id.as_deref(),
+        Some("")
+    );
+    assert_eq!(
+        parse_doc_summary("<DAT ПН='1' FN='2'>".as_bytes())
+            .fiscal_number
+            .as_deref(),
+        Some("2")
+    );
 }

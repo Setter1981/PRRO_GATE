@@ -197,11 +197,13 @@ async fn journal(router: &Router, cookie: &str) -> String {
 }
 
 async fn seed(stand: &Stand) -> Option<Vec<u8>> {
-    sqlx::query_scalar("SELECT last_known_unsigned_xml_sha256 FROM node_state WHERE fiscal_number = ?")
-        .bind(FN)
-        .fetch_one(&stand.pool)
-        .await
-        .unwrap()
+    sqlx::query_scalar(
+        "SELECT last_known_unsigned_xml_sha256 FROM node_state WHERE fiscal_number = ?",
+    )
+    .bind(FN)
+    .fetch_one(&stand.pool)
+    .await
+    .unwrap()
 }
 
 /// The page offers the adoption only to a register that is ONLINE with its shift closed and
@@ -220,7 +222,11 @@ async fn the_page_offers_adoption_only_where_it_applies() {
 
     // The shift open here: not offered.
     let body = page(router.clone(), cookie.clone()).await;
-    assert_eq!(offered(&body), vec!["go-offline", "request-offline-codes"], "{body}");
+    assert_eq!(
+        offered(&body),
+        vec!["go-offline", "request-offline-codes"],
+        "{body}"
+    );
 
     // The shift closed, nothing issued: offered, explained, with the token.
     sqlx::query("UPDATE node_state SET shift_state = 'CLOSED' WHERE fiscal_number = ?")
@@ -247,14 +253,19 @@ async fn the_page_offers_adoption_only_where_it_applies() {
     }
     let forms = body.matches("<form").count();
     let tokens = body
-        .matches(&format!("<input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">"))
+        .matches(&format!(
+            "<input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">"
+        ))
         .count();
     assert_eq!(tokens, forms, "every form carries the token");
 
     // Not ONLINE: not offered.
     set_mode(&stand.pool, "OFFLINE").await;
     let body = page(router.clone(), cookie.clone()).await;
-    assert!(!offered(&body).contains(&"adopt-register".to_string()), "{body}");
+    assert!(
+        !offered(&body).contains(&"adopt-register".to_string()),
+        "{body}"
+    );
     set_mode(&stand.pool, "ONLINE").await;
 
     // An issued document: not offered.
@@ -273,7 +284,11 @@ async fn the_page_offers_adoption_only_where_it_applies() {
     .await
     .unwrap();
     let body = page(router.clone(), cookie.clone()).await;
-    assert_eq!(offered(&body), vec!["go-offline", "request-offline-codes"], "{body}");
+    assert_eq!(
+        offered(&body),
+        vec!["go-offline", "request-offline-codes"],
+        "{body}"
+    );
     service.stop().await;
 }
 
@@ -482,7 +497,9 @@ async fn every_answer_reads_in_plain_words() {
         "the command's own sentence: {}",
         r.body
     );
-    assert!(journal(&router, &cookie).await.contains("касу не прийнято з ДПС"));
+    assert!(journal(&router, &cookie)
+        .await
+        .contains("касу не прийнято з ДПС"));
 
     // The tax service cannot be reached.
     dps.push_status(Err(DpsError::Transport("connection reset".into())));
