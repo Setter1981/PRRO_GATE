@@ -129,7 +129,7 @@ impl ProbeReport {
                 ServerTip::Failed(e) => answered(e),
                 ServerTip::Doc { .. } | ServerTip::NotFound => true,
             }
-            || self.operators.as_ref().err().is_none_or(answered)
+            && self.operators.as_ref().err().is_none_or(answered)
     }
 
     /// The server's last document against ours; `None` — one of them could not be read.
