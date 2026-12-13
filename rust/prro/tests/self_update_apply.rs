@@ -611,7 +611,10 @@ async fn without_room_for_the_backups_the_install_does_not_begin() {
         .unwrap_or_default();
     assert!(backups.is_empty(), "{backups:?}");
     let events = stand.audit_events().await;
-    assert!(!events.iter().any(|e| e == "UPDATE_BACKED_UP"), "{events:?}");
+    assert!(
+        !events.iter().any(|e| e == "UPDATE_BACKED_UP"),
+        "{events:?}"
+    );
 }
 
 // ─── the rules, again, after the stop ───────────────────────────────────────

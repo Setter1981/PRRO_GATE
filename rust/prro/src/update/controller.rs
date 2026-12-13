@@ -1029,14 +1029,24 @@ mod tests {
         );
         publish(&server, &pkcs8, "0.2.0", b"package two").await;
         let r = c.check().await;
-        assert!(r.as_ref().unwrap().contains("downloaded, verified and staged"), "{r:?}");
+        assert!(
+            r.as_ref()
+                .unwrap()
+                .contains("downloaded, verified and staged"),
+            "{r:?}"
+        );
         assert_eq!(c.staged().unwrap().release.version.to_string(), "0.2.0");
         let r = c.check().await;
         assert_eq!(r, Ok("0.2.0 (urgent) is staged".to_string()));
 
         publish(&server, &pkcs8, "0.3.0", b"package three").await;
         let r = c.check().await;
-        assert!(r.as_ref().unwrap().contains("downloaded, verified and staged"), "{r:?}");
+        assert!(
+            r.as_ref()
+                .unwrap()
+                .contains("downloaded, verified and staged"),
+            "{r:?}"
+        );
         let staged = c.staged().unwrap();
         assert_eq!(staged.release.version.to_string(), "0.3.0");
         assert_eq!(std::fs::read(&staged.package).unwrap(), b"package three");
