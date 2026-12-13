@@ -483,6 +483,11 @@ async fn with_print(
                     answer.report_xml = z_xml(state, &answer.document_id).await;
                 }
             }
+            let status = if matches!(attached, Attached::Failed(_)) {
+                StatusCode::INTERNAL_SERVER_ERROR
+            } else {
+                status
+            };
             let (print, print_error) = attached.fields();
             let wrapped = WithPrint {
                 answer: &answer,
