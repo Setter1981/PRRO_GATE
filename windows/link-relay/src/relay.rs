@@ -787,7 +787,10 @@ fn admit(shared: &Arc<Shared>, client: TcpStream, peer: SocketAddr) {
         .name(format!("conn-{id}"))
         .spawn(move || serve(&worker_shared, &worker_conn, client, woken));
     if let Err(e) = spawned {
-        shared.close(&conn, &format!("internal-error (cannot start a thread: {e})"));
+        shared.close(
+            &conn,
+            &format!("internal-error (cannot start a thread: {e})"),
+        );
         shared.finish(&conn, 0);
     }
 }

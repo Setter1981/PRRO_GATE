@@ -171,7 +171,10 @@ mod tests {
             .map(|row| row.0)
             .filter(|m| m.drops_bytes())
             .collect();
-        assert_eq!(dropping, [Mode::MuteAnswers, Mode::MuteRequests, Mode::Hold]);
+        assert_eq!(
+            dropping,
+            [Mode::MuteAnswers, Mode::MuteRequests, Mode::Hold]
+        );
         assert_eq!(Mode::Delay(250).to_string(), "delay 250ms");
         assert_eq!(Mode::Delay(250).delay(), Duration::from_millis(250));
         assert_eq!(Mode::Pass.delay(), Duration::ZERO);

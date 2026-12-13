@@ -76,10 +76,22 @@ mod tests {
 
     #[test]
     fn loopback_like_addresses() {
-        for local in ["127.0.0.1", "127.8.9.10", "0.0.0.0", "::1", "::", "::ffff:127.0.0.1"] {
+        for local in [
+            "127.0.0.1",
+            "127.8.9.10",
+            "0.0.0.0",
+            "::1",
+            "::",
+            "::ffff:127.0.0.1",
+        ] {
             assert!(is_loopback_like(local.parse().unwrap()), "{local}");
         }
-        for remote in ["10.0.0.1", "93.184.216.34", "2001:db8::1", "::ffff:10.0.0.1"] {
+        for remote in [
+            "10.0.0.1",
+            "93.184.216.34",
+            "2001:db8::1",
+            "::ffff:10.0.0.1",
+        ] {
             assert!(!is_loopback_like(remote.parse().unwrap()), "{remote}");
         }
     }

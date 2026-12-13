@@ -45,8 +45,16 @@ fn pass_relays_every_byte_both_ways_in_order() {
             })
         });
         let what = format!("{size} bytes");
-        assert_same(&read_exact(&mut up, size), &c2s, &format!("client -> server, {what}"));
-        assert_same(&read_exact(&mut c, size), &s2c, &format!("server -> client, {what}"));
+        assert_same(
+            &read_exact(&mut up, size),
+            &c2s,
+            &format!("client -> server, {what}"),
+        );
+        assert_same(
+            &read_exact(&mut c, size),
+            &s2c,
+            &format!("server -> client, {what}"),
+        );
         for writer in writers {
             writer.join().unwrap();
         }
@@ -118,7 +126,11 @@ fn mute_answers_relays_requests_and_swallows_answers_on_open_and_new_connections
     // The request reaches the server, every byte of it.
     let request = rng.bytes(3_000);
     c.write_all(&request).unwrap();
-    assert_same(&read_exact(&mut up, 3_000), &request, "the request at the server");
+    assert_same(
+        &read_exact(&mut up, 3_000),
+        &request,
+        "the request at the server",
+    );
     // The answer is read and thrown away; the connection stays open.
     let reply = rng.bytes(5_000);
     up.write_all(&reply).unwrap();
@@ -175,7 +187,11 @@ fn mute_requests_swallows_requests_and_relays_answers() {
     assert_silent(&mut up, "the server under mute-requests");
     let reply = rng.bytes(5_000);
     up.write_all(&reply).unwrap();
-    assert_same(&read_exact(&mut c, 5_000), &reply, "the answer at the client");
+    assert_same(
+        &read_exact(&mut c, 5_000),
+        &reply,
+        "the answer at the client",
+    );
     assert_counters(
         &relay,
         &[
@@ -191,7 +207,10 @@ fn mute_requests_swallows_requests_and_relays_answers() {
     let (mut c2, mut up2) = connect(&relay, &server);
     c2.write_all(b"lost request").unwrap();
     wait_counter(&relay, "dropped_c2s", 3_012);
-    assert_silent(&mut up2, "the server side of a new connection under mute-requests");
+    assert_silent(
+        &mut up2,
+        "the server side of a new connection under mute-requests",
+    );
     up2.write_all(b"answer").unwrap();
     assert_eq!(read_exact(&mut c2, 6), b"answer");
 
@@ -313,7 +332,11 @@ fn delay_passes_everything_in_order_and_nothing_before_the_delay() {
             (0..RECORDS)
                 .map(|i| {
                     let got = read_exact(&mut stream, RECORD);
-                    assert_eq!(got, record(i, tag), "record {i}: out of order, lost or altered");
+                    assert_eq!(
+                        got,
+                        record(i, tag),
+                        "record {i}: out of order, lost or altered"
+                    );
                     Instant::now()
                 })
                 .collect::<Vec<_>>()
@@ -382,7 +405,11 @@ fn pass_delay_pass_while_data_flows_loses_and_duplicates_nothing() {
             while got.len() < len {
                 let want = (len - got.len()).min(buffer.len());
                 let count = stream.read(&mut buffer[..want]).expect("read");
-                assert!(count > 0, "the stream ended after {} of {len} bytes", got.len());
+                assert!(
+                    count > 0,
+                    "the stream ended after {} of {len} bytes",
+                    got.len()
+                );
                 got.extend_from_slice(&buffer[..count]);
                 progress.store(got.len(), Ordering::SeqCst);
             }
@@ -418,11 +445,14 @@ fn pass_delay_pass_while_data_flows_loses_and_duplicates_nothing() {
     // Phase 2 written under the delay: held for 1 s after it was read. Back to `pass` NOW,
     // while it is held: phase 3, written under `pass`, must still come after it.
     barrier.wait();
-    for (progress, what) in [(&to_server, "client -> server"), (&to_client, "server -> client")] {
+    for (progress, what) in [
+        (&to_server, "client -> server"),
+        (&to_client, "server -> client"),
+    ] {
         let arrived = progress.load(Ordering::SeqCst);
         assert!(
             arrived <= PHASE,
-            "{what}: {arrived} bytes arrived before the switch back; the delay did not hold phase 2"
+            "{what}: {arrived} bytes arrived before the switch; phase 2 was not held"
         );
     }
     set(&relay, "pass");
@@ -497,7 +527,9 @@ fn status_reports_the_mode_since_when_and_exact_counters() {
     );
 
     // Refused commands change nothing.
-    for bad in ["bogus", "", "delay", "delay 0", "delay x", "pass now", "STATUS"] {
+    for bad in [
+        "bogus", "", "delay", "delay 0", "delay x", "pass now", "STATUS",
+    ] {
         let answer = ctl(&relay, bad);
         assert!(
             answer.starts_with("{\"ok\":false,\"error\":"),

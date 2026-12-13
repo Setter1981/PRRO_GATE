@@ -41,7 +41,12 @@ impl Running {
     fn start(upstream: SocketAddr, extra: &[&str]) -> Self {
         let upstream_text = upstream.to_string();
         let mut child = Command::new(env!("CARGO_BIN_EXE_link-relay"))
-            .args(["run", "--upstream", &upstream_text, "--allow-loopback-upstream"])
+            .args([
+                "run",
+                "--upstream",
+                &upstream_text,
+                "--allow-loopback-upstream",
+            ])
             .args(["--listen", "127.0.0.1:0", "--control", "127.0.0.1:0"])
             .args(extra)
             .stdin(Stdio::null())
@@ -108,19 +113,43 @@ fn bad_settings_are_refused_before_anything_starts() {
     let local = ["--listen", "127.0.0.1:0", "--control", "127.0.0.1:0"];
     let cases: Vec<(Vec<&str>, &str)> = vec![
         (
-            vec!["run", "--upstream", "10.0.0.1:9443", "--listen", "0.0.0.0:9443"],
+            vec![
+                "run",
+                "--upstream",
+                "10.0.0.1:9443",
+                "--listen",
+                "0.0.0.0:9443",
+            ],
             "must be a loopback address",
         ),
         (
-            vec!["run", "--upstream", "10.0.0.1:9443", "--listen", "192.168.1.10:9443"],
+            vec![
+                "run",
+                "--upstream",
+                "10.0.0.1:9443",
+                "--listen",
+                "192.168.1.10:9443",
+            ],
             "must be a loopback address",
         ),
         (
-            vec!["run", "--upstream", "10.0.0.1:9443", "--control", "0.0.0.0:9444"],
+            vec![
+                "run",
+                "--upstream",
+                "10.0.0.1:9443",
+                "--control",
+                "0.0.0.0:9444",
+            ],
             "must be a loopback address",
         ),
         (
-            vec!["run", "--upstream", "10.0.0.1:9443", "--listen", "localhost:9443"],
+            vec![
+                "run",
+                "--upstream",
+                "10.0.0.1:9443",
+                "--listen",
+                "localhost:9443",
+            ],
             "expected IP:PORT",
         ),
         (
@@ -141,10 +170,22 @@ fn bad_settings_are_refused_before_anything_starts() {
             "need two ports",
         ),
         // An upstream that reaches this computer: the hosts file already sends the name here.
-        ([&["run", "--upstream", "127.0.0.1:9443"][..], &local].concat(), "THIS computer"),
-        ([&["run", "--upstream", "[::1]:9443"][..], &local].concat(), "THIS computer"),
-        ([&["run", "--upstream", "0.0.0.0:9443"][..], &local].concat(), "THIS computer"),
-        ([&["run", "--upstream", "localhost:9443"][..], &local].concat(), "THIS computer"),
+        (
+            [&["run", "--upstream", "127.0.0.1:9443"][..], &local].concat(),
+            "THIS computer",
+        ),
+        (
+            [&["run", "--upstream", "[::1]:9443"][..], &local].concat(),
+            "THIS computer",
+        ),
+        (
+            [&["run", "--upstream", "0.0.0.0:9443"][..], &local].concat(),
+            "THIS computer",
+        ),
+        (
+            [&["run", "--upstream", "localhost:9443"][..], &local].concat(),
+            "THIS computer",
+        ),
         // Loopback allowed, but it is the relay's own address.
         (
             vec![
@@ -164,12 +205,20 @@ fn bad_settings_are_refused_before_anything_starts() {
             "unexpected argument",
         ),
         (vec!["ctl"], "ctl needs a command"),
-        (vec!["ctl", "--control", "nowhere", "status"], "expected IP:PORT"),
+        (
+            vec!["ctl", "--control", "nowhere", "status"],
+            "expected IP:PORT",
+        ),
         (vec![], "usage:"),
     ];
     for (args, expected) in cases {
         let output = relay_command(&args);
-        assert_eq!(output.status.code(), Some(2), "{args:?}: {}", stderr(&output));
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "{args:?}: {}",
+            stderr(&output)
+        );
         assert!(
             stderr(&output).contains(expected),
             "{args:?}: {expected:?} not in {}",
@@ -193,7 +242,11 @@ fn ctl_talks_to_a_running_relay() {
     let json = stdout(&output);
     assert_eq!(json.lines().count(), 1, "{json}");
     assert_eq!(text(&json, "mode").as_deref(), Some("pass"), "{json}");
-    assert_eq!(text(&json, "upstream"), Some(server.addr.to_string()), "{json}");
+    assert_eq!(
+        text(&json, "upstream"),
+        Some(server.addr.to_string()),
+        "{json}"
+    );
 
     let output = run.ctl(&["delay", "250"]);
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
@@ -204,13 +257,17 @@ fn ctl_talks_to_a_running_relay() {
 
     let output = run.ctl(&["frobnicate"]);
     assert_eq!(output.status.code(), Some(1), "{}", stdout(&output));
-    assert!(stdout(&output).starts_with("{\"ok\":false,"), "{}", stdout(&output));
+    assert!(
+        stdout(&output).starts_with("{\"ok\":false,"),
+        "{}",
+        stdout(&output)
+    );
 
     run.child.kill().unwrap();
     run.child.wait().unwrap();
     let output = run.ctl(&["status"]);
     assert_eq!(output.status.code(), Some(2), "{}", stdout(&output));
-    assert!(stderr(&output).contains("no answer"), "{}", stderr(&output));
+    assert!(stderr(&output).contains("no answer"), "{output:?}");
 }
 
 #[cfg(unix)]
@@ -223,7 +280,8 @@ fn sigterm_stops_run_gracefully_and_the_log_holds_no_payload() {
     const ANSWER: &[u8] = b"ANSWER-PAYLOAD-9c1e";
     const SWALLOWED: &[u8] = b"SWALLOWED-PAYLOAD-4b2d";
 
-    let dir = std::env::temp_dir().join(format!("link-relay-sigterm-{}", std::process::id()));
+    let name = format!("link-relay-sigterm-{}", std::process::id());
+    let dir = std::env::temp_dir().join(name);
     std::fs::create_dir_all(&dir).unwrap();
     let log = dir.join("relay.log");
     let _ = std::fs::remove_file(&log);
