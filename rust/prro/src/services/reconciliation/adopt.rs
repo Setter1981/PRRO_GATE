@@ -1119,7 +1119,7 @@ pub async fn adopt(
         Plan::Genesis => {
             confirm_chain_start(pool, fiscal_number, actor, &facts, dps_last_chk_id).await?;
             let z = z_move(facts.next_z, None, opts.next_z_number);
-            if true || z.after == z.before {
+            if z.after == z.before {
                 return Ok(Adoption::Genesis { z_raised: None });
             }
             let context = serde_json::json!({ "matched_by": "GENESIS" });
