@@ -952,6 +952,202 @@ async fn a_report_prints_a_section_and_a_tax_row_only_where_there_was_turnover()
     assert_eq!(z.advances, None);
 }
 
+// ── row 8: the barcode ──────────────────────────────────────────────────────
+
+/// A cash sale, one item per combination: wine (UKTZED, barcode, article code 202, excise
+/// stamp), bread (barcode, article code 101, no UKTZED), apples (article code 303 only), juice
+/// (UKTZED, article code 404, no barcode). 355.00 cash.
+fn barcode_sale() -> Value {
+    json!({
+        "direction": "SALE",
+        "goods": [
+            {"name": "Вино столове біле сухе 0,75 л", "quantity_milli": 1000,
+             "price_kopecks": 21000, "tax_group_1": 4, "tax_group_2": 0, "article_code": 202,
+             "uktzed": "2204219300", "excise_stamps": ["АБВГ123456"],
+             "barcode": "4820000000017"},
+            {"name": "Хліб житній", "quantity_milli": 1000, "price_kopecks": 3500,
+             "tax_group_1": 1, "tax_group_2": 0, "article_code": 101,
+             "barcode": "4820000000024"},
+            {"name": "Яблука", "quantity_milli": 1500, "price_kopecks": 4000,
+             "tax_group_1": 1, "tax_group_2": 0, "article_code": 303},
+            {"name": "Сік яблучний 1 л", "quantity_milli": 1000, "price_kopecks": 5000,
+             "tax_group_1": 1, "tax_group_2": 0, "article_code": 404,
+             "uktzed": "2009799000"}
+        ],
+        "payments": [{"type": "CASH", "amount_kopecks": 35500}],
+        "totals": {"sale_kopecks": 35500, "return_kopecks": 0},
+    })
+}
+
+/// The bread back, with its barcode. 35.00 cash.
+fn bread_return_with_barcode() -> Value {
+    json!({
+        "direction": "RETURN",
+        "goods": [{"name": "Хліб житній", "quantity_milli": 1000, "price_kopecks": 3500,
+                   "tax_group_1": 1, "tax_group_2": 0, "article_code": 101,
+                   "barcode": "4820000000024"}],
+        "payments": [{"type": "CASH", "amount_kopecks": 3500}],
+        "totals": {"sale_kopecks": 0, "return_kopecks": 3500},
+    })
+}
+
+/// Apples with a barcode, sold offline. 60.00 cash.
+fn apples_with_barcode() -> Value {
+    json!({
+        "direction": "SALE",
+        "goods": [{"name": "Яблука", "quantity_milli": 1500, "price_kopecks": 4000,
+                   "tax_group_1": 1, "tax_group_2": 0, "article_code": 303,
+                   "barcode": "4820000000031"}],
+        "payments": [{"type": "CASH", "amount_kopecks": 6000}],
+        "totals": {"sale_kopecks": 6000, "return_kopecks": 0},
+    })
+}
+
+/// The stored signed XML (`document_files`, `PAYLOAD_XML`) of a document, as bytes.
+async fn signed_payload_xml(s: &Stand, d: &Issued) -> Vec<u8> {
+    sqlx::query_scalar(
+        "SELECT content FROM document_files WHERE document_id = ? AND kind = 'PAYLOAD_XML'",
+    )
+    .bind(&d.id[..])
+    .fetch_one(s.db())
+    .await
+    .expect("the signed payload XML")
+}
+
+/// The rendered lines at `width` that start with the barcode label, trimmed.
+fn barcode_lines(doc: &Document, profile: &RegisterProfile, width: u16) -> Vec<String> {
+    rendered(doc, profile, width)
+        .iter()
+        .map(|l| l.trim_end().to_string())
+        .filter(|l| l.starts_with("ШК"))
+        .collect()
+}
+
+/// Row 8 (operator, 2026-12-13): an item's barcode is printed, labelled `ШК`, when one was
+/// passed — read from the STORED document (the same signer parse the UKTZED code and the stamps
+/// come from; the very value signed as `<P CD>`), on an online sale, a return and an offline
+/// sale, at 29 and at 40 characters; an item without one prints no such line. Nothing is
+/// migrated: a document stored earlier holds its barcode in the same stored field.
+#[tokio::test]
+async fn an_items_barcode_is_printed_from_the_stored_document_on_every_receipt_kind() {
+    let s = stand_with(false).await;
+    answer(
+        &s,
+        &command("SHIFT_OPEN", "open", Value::Null, totals_only(0, 0)),
+    )
+    .await;
+    let sale = answer(&s, &command("SELL", "sale", Value::Null, barcode_sale())).await;
+    let sale_number = sale.fiscal_id.clone().expect("online sale number");
+    let ret = answer(
+        &s,
+        &command(
+            "RETURN",
+            "return",
+            json!(sale_number),
+            bread_return_with_barcode(),
+        ),
+    )
+    .await;
+    go_offline_with_codes(&s).await;
+    let off = answer(
+        &s,
+        &command("SELL", "sale-off", Value::Null, apples_with_barcode()),
+    )
+    .await;
+    let rp = register_print(s.db(), FN).await.expect("register profile");
+    let profile = &rp.profile;
+
+    // The online sale: the view carries each item's barcode, the very value signed as `CD`.
+    let sale_row = by_answer(&s, &sale).await;
+    let sale_view = view_all(&s, &sale_row, "online sale with barcodes").await;
+    let Document::Sale { receipt, .. } = &sale_view else {
+        panic!("a sale: {sale_view:?}")
+    };
+    let barcodes: Vec<Option<&str>> = receipt.lines.iter().map(|l| l.barcode.as_deref()).collect();
+    assert_eq!(
+        barcodes,
+        vec![Some("4820000000017"), Some("4820000000024"), None, None]
+    );
+    let xml = signed_payload_xml(&s, &sale_row).await;
+    for code in ["4820000000017", "4820000000024"] {
+        let attr = format!("CD=\"{code}\"");
+        assert!(
+            xml.windows(attr.len()).any(|w| w == attr.as_bytes()),
+            "the signed XML carries {attr}"
+        );
+    }
+    for width in [29u16, 40] {
+        assert_eq!(
+            barcode_lines(&sale_view, profile, width),
+            vec!["ШК 4820000000017", "ШК 4820000000024"],
+            "{width}: one line per item with a barcode, none for the apples and the juice"
+        );
+        // Between quantity and name: UKTZED, barcode (in the UKTZED code's place when there
+        // is none), article code, stamp — every combination.
+        let lines: Vec<String> = rendered(&sale_view, profile, width)
+            .iter()
+            .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
+            .collect();
+        let after_qty = |qty: &str, n: usize| {
+            let at = lines
+                .iter()
+                .position(|l| l == qty)
+                .unwrap_or_else(|| panic!("{width}: `{qty}` not in {lines:#?}"));
+            lines[at + 1..at + 1 + n].to_vec()
+        };
+        assert_eq!(
+            after_qty("1.000 x 210.00", 4),
+            ["2204219300", "ШК 4820000000017", "202", "А.М. АБВГ123456"],
+            "{width}: UKTZED + barcode + article code"
+        );
+        assert_eq!(
+            after_qty("1.000 x 35.00", 2),
+            ["ШК 4820000000024", "101"],
+            "{width}: barcode + article code, no UKTZED"
+        );
+        assert_eq!(
+            after_qty("1.000 x 50.00", 2),
+            ["2009799000", "404"],
+            "{width}: UKTZED + article code, no barcode"
+        );
+        assert_eq!(
+            after_qty("1.500 x 40.00", 2),
+            ["303", "Яблука 60.00 А"],
+            "{width}: article code only"
+        );
+    }
+
+    // The return: its item's barcode.
+    let ret_view = view_all(&s, &by_answer(&s, &ret).await, "return with a barcode").await;
+    assert!(matches!(ret_view, Document::Return { .. }));
+    for width in [29u16, 40] {
+        assert_eq!(
+            barcode_lines(&ret_view, profile, width),
+            vec!["ШК 4820000000024"],
+            "{width}"
+        );
+    }
+
+    // The offline sale: its item's barcode, under the offline mark.
+    let off_view = view_all(
+        &s,
+        &by_answer(&s, &off).await,
+        "offline sale with a barcode",
+    )
+    .await;
+    let Document::Sale { stamp: ost, .. } = &off_view else {
+        panic!("a sale: {off_view:?}")
+    };
+    assert!(ost.number.is_offline());
+    for width in [29u16, 40] {
+        assert_eq!(
+            barcode_lines(&off_view, profile, width),
+            vec!["ШК 4820000000031"],
+            "{width}"
+        );
+    }
+}
+
 /// A test register prints the test title; organisation, point and address unset → empty.
 #[tokio::test]
 async fn a_test_register_without_shop_data_has_an_empty_header_and_the_test_flag() {
