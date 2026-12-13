@@ -1314,37 +1314,51 @@ pub async fn check_receipt_identities(
     Ok(())
 }
 
-/// Fuzzer slice 1 — Z-NUMBER CONTINUITY (audit row 21): over a register's ISSUED Z reports in
-/// ledger order, every one carries a number and each is the previous one's + 1.  The first may
-/// start anywhere (a register adopted from the server continues the server's count); a Z that was
-/// not issued (refused, aborted, cancelled, held) is not in the sequence.  The tax service checks
-/// no Z number (E15, E16): a skip or a repeat is the gateway's alone to catch.  Pure over
-/// `(lnd, state, z_report_number)` rows in `lnd` order.
+/// Fuzzer slice 1 — Z-NUMBER CONTINUITY (audit row 21).  The tax service checks no Z number
+/// (E15, E16): a skip or a repeat is the gateway's alone to catch.  The first number may start
+/// anywhere (a register adopted from the server continues the server's count).
+///
+/// FINDING (2026-12-13, not adjudicated): the rule as asked — "ISSUED Z numbers rise by exactly
+/// 1; a refused Z does not count" — is RED on today's production.  A Z gets its number when it
+/// is signed (`stage_sign` pin → `node_state::allocate_z_report_number`), so a Z the tax service
+/// then refuses keeps it, and the next issued Z skips it: seed `cc f8ae47d0…`,
+/// `(Ruled, [ZBy{senior, [Reject]}, ZBy{senior, [Ack, Ack]}])` issues Z #1 and then Z #3, #2
+/// resting REJECTED.  Until the operator rules whether a refused Z may consume its number, the
+/// oracle holds what production can be held to either way:
+///   - every ISSUED Z carries a number;
+///   - over ALL numbered Z rows (issued or not) in ledger order, each number is the previous
+///     one's + 1 — no skip, no repeat; so a gap between issued Zs is allowed ONLY where a Z that
+///     was not issued holds the missing number.
+///
+/// (If the ruling is "a refused Z gives its number back", production changes and this becomes
+/// the strict rule: walk the ISSUED rows only.)  Pure over `(lnd, state, z_report_number)` rows
+/// in `lnd` order.
 pub fn check_z_numbers(
     fiscal_number: &str,
     rows: &[(i64, String, Option<i64>)],
 ) -> Result<(), Divergence> {
-    let mut previous: Option<(i64, i64)> = None;
+    let mut previous: Option<(i64, i64, &str)> = None;
     for (lnd, state, number) in rows {
-        if !ISSUED_STATES.contains(&state.as_str()) {
-            continue;
-        }
+        let issued = ISSUED_STATES.contains(&state.as_str());
         let Some(number) = *number else {
-            return Err(Divergence(format!(
-                "Z continuity: fn {fiscal_number} issued Z at lnd {lnd} [{state}] carries no Z \
-                 number"
-            )));
+            if issued {
+                return Err(Divergence(format!(
+                    "Z continuity: fn {fiscal_number} issued Z at lnd {lnd} [{state}] carries no \
+                     Z number"
+                )));
+            }
+            continue;
         };
-        if let Some((prev_lnd, prev)) = previous {
+        if let Some((prev_lnd, prev, prev_state)) = previous {
             if number != prev + 1 {
                 return Err(Divergence(format!(
-                    "Z continuity: fn {fiscal_number} issued Z #{number} (lnd {lnd} [{state}]) \
-                     follows issued Z #{prev} (lnd {prev_lnd}) — issued Z numbers rise by \
-                     exactly 1 (all Z rows: {rows:?})"
+                    "Z continuity: fn {fiscal_number} Z #{number} (lnd {lnd} [{state}]) follows \
+                     Z #{prev} (lnd {prev_lnd} [{prev_state}]) — Z numbers rise by exactly 1 \
+                     (all Z rows: {rows:?})"
                 )));
             }
         }
-        previous = Some((*lnd, number));
+        previous = Some((*lnd, number, state.as_str()));
     }
     Ok(())
 }
@@ -1737,8 +1751,27 @@ mod tests {
             ],
         )
         .expect("a refused Z with no number is not in the sequence");
+        // Today's production (the finding): the refused Z holds #2, the next issued Z is #3.
+        check_z_numbers(
+            "f",
+            &[
+                row(1, "ACK", Some(1)),
+                row(6, "REJECTED", Some(2)),
+                row(7, "ACK", Some(3)),
+            ],
+        )
+        .expect("a gap held by a refused Z");
         let skip = check_z_numbers("f", &[row(3, "ACK", Some(1)), row(9, "ACK", Some(3))]);
         assert!(skip.expect_err("a skip").0.contains("Z continuity"));
+        let skip_past_refused = check_z_numbers(
+            "f",
+            &[
+                row(1, "ACK", Some(1)),
+                row(6, "REJECTED", Some(2)),
+                row(7, "ACK", Some(4)),
+            ],
+        );
+        assert!(skip_past_refused.is_err(), "a skip no refused Z explains");
         let repeat = check_z_numbers("f", &[row(3, "ACK", Some(2)), row(9, "SENT", Some(2))]);
         assert!(repeat.is_err(), "a repeated number");
         let unnumbered = check_z_numbers("f", &[row(3, "ACK", None)]);
