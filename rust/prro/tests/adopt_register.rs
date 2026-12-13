@@ -2174,7 +2174,7 @@ async fn refused_when_the_latest_document_cannot_be_read() {
 /// register's document.
 #[tokio::test]
 async fn a_signed_content_without_a_fiscal_document_is_unreadable_at_the_content_step() {
-    let stand = register_with_history(b"<NOTE>not a fiscal document</NOTE>");
+    let stand = register_with_history(b"<NOTE>not a fiscal document</NOTE>").await;
     stand.answers(false, true);
 
     let result = stand.adopt(None).await;
