@@ -6062,8 +6062,7 @@ async fn ext_step_checked(
 ) -> Option<oracle::OpClass> {
     let next_lnd_before = ctx.read_next_lnd().await;
     let class = ext_step(ctx, model, s3, step, st).await;
-    if let Err(d) = oracle::check_ledger_identities(&ctx.pool, ctx.fn_id(), next_lnd_before).await
-    {
+    if let Err(d) = oracle::check_ledger_identities(&ctx.pool, ctx.fn_id(), next_lnd_before).await {
         panic!("ledger identities after {step:?}: {}", d.0);
     }
     class
@@ -6439,8 +6438,7 @@ async fn harness_step(
     // Fuzzer slice 1 — the oracle by bytes and arithmetic identities (resend by bytes, receipt
     // arithmetic, Z-number continuity, the Z reports this op minted). Model-free, so it runs
     // FIRST, before the differential: a regression it catches is reported as itself.
-    if let Err(d) = oracle::check_ledger_identities(&ctx.pool, ctx.fn_id(), next_lnd_before).await
-    {
+    if let Err(d) = oracle::check_ledger_identities(&ctx.pool, ctx.fn_id(), next_lnd_before).await {
         panic!("ledger identities after {op:?}: {}", d.0);
     }
     // O2: an Offline-node Crash that never reached the wire COMPLETES as a real
@@ -9535,11 +9533,8 @@ fn a3_assert_no_resend_catches_a_resend() {
         "an identical-bytes resend with one fiscal id is clean"
     );
     assert!(
-        oracle::check_resends_by_bytes(
-            &[send("a", 1), send("b", 2)],
-            &[issue("a"), issue("b")]
-        )
-        .is_ok(),
+        oracle::check_resends_by_bytes(&[send("a", 1), send("b", 2)], &[issue("a"), issue("b")])
+            .is_ok(),
         "two documents with their own bytes and one id each are clean"
     );
 }

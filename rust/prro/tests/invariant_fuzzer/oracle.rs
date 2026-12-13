@@ -1384,7 +1384,9 @@ pub fn check_z_turnover(
     let (mut turnover_in, mut turnover_out) = (0_i64, 0_i64);
     for (doc_type, payload, total) in receipts {
         let stored: StoredReceiptPayments = serde_json::from_str(payload).map_err(|e| {
-            Divergence(format!("Z identity: {label} receipt payload parse failed: {e}"))
+            Divergence(format!(
+                "Z identity: {label} receipt payload parse failed: {e}"
+            ))
         })?;
         if stored.payments.is_empty() {
             continue;
@@ -1460,10 +1462,8 @@ pub async fn check_new_z_identities(
             .map(|(t, p, _, total)| (t.clone(), p.clone(), *total))
             .collect();
         check_z_turnover(&label, &z_payload, &turnover)?;
-        let for_z: Vec<(String, String, Option<String>)> = rows
-            .into_iter()
-            .map(|(t, p, s, _)| (t, p, s))
-            .collect();
+        let for_z: Vec<(String, String, Option<String>)> =
+            rows.into_iter().map(|(t, p, s, _)| (t, p, s)).collect();
         check_z_payload_against_receipts(&z_payload, &for_z)
             .map_err(|d| Divergence(format!("Z identity: {label}: {}", d.0)))?;
     }
@@ -1626,12 +1626,15 @@ mod tests {
         )
     }
 
-    const LINE_150: &str =
-        r#"<P C="1" N="1" NM="Item" PRC="15000" Q="1000" SM="15000"></P>"#;
+    const LINE_150: &str = r#"<P C="1" N="1" NM="Item" PRC="15000" Q="1000" SM="15000"></P>"#;
 
     #[test]
     fn receipt_arithmetic_accepts_exact_and_change_shapes() {
-        let exact = signed_sell(LINE_150, r#"<M N="2" NM="Cash" SM="15000" T="0"></M>"#, 15000);
+        let exact = signed_sell(
+            LINE_150,
+            r#"<M N="2" NM="Cash" SM="15000" T="0"></M>"#,
+            15000,
+        );
         let stored = r#"{"items":[],"payments":[{"name":"Cash","sum_kop":15000,"type_code":"0"}]}"#;
         check_receipt_arithmetic("t", "SELL", Some(15000), stored, exact.as_bytes())
             .expect("an exact one-leg cash receipt");
@@ -1766,7 +1769,9 @@ mod tests {
         check_z_turnover("z", net, &receipts).expect("forms net of change = turnover");
         // E30: the cash form summed gross (20000) exceeds the turnover (15000).
         let gross = r#"{"payments":[{"name":"Cash","sum_in_kop":20000,"sum_out_kop":4000,"type_code":"0"}],"sell_count":2,"return_count":1}"#;
-        let msg = check_z_turnover("z", gross, &receipts).expect_err("gross Z").0;
+        let msg = check_z_turnover("z", gross, &receipts)
+            .expect_err("gross Z")
+            .0;
         assert!(msg.contains("forms = turnover"), "{msg}");
     }
 
