@@ -1488,10 +1488,9 @@ pub async fn run(
 /// lease and is the ONLY path that propagates an error (fail-closed) — every
 /// reachable non-Applied outcome returns `Ok` (no rollback).
 ///
-/// `closing_cash_kop` — when `to == Closed`, the computed closing cash-on-hand
-/// to persist in `shifts.cash_balance_kop` (L0 carry anchor for the next shift).
-/// For all other transitions this value is ignored (`None` is fine; `Some(0)` also safe).
-#[allow(clippy::too_many_arguments)]
+/// The closing cash of edge 10 (L0 carry anchor for the next shift) is persisted
+/// by the transition service itself, in this envelope, on every close by a
+/// closing document (`transition::apply_shift_transition`) — not here.
 pub(crate) async fn confirm_shift_edge(
     tx: &mut crate::db::tx::WriteTxConn<'_>,
     fiscal_number: &str,
@@ -1500,7 +1499,6 @@ pub(crate) async fn confirm_shift_edge(
     from: ShiftState,
     to: ShiftState,
     edge: &str,
-    closing_cash_kop: Option<i64>,
 ) -> anyhow::Result<()> {
     // `shift_id == None` on an online SHIFT_OPEN / Z / SHIFT_CLOSE is
     // impossible after piece 3 (edge 1/8 bind it at acquire).  Fail closed —
@@ -1518,17 +1516,9 @@ pub(crate) async fn confirm_shift_edge(
         return Ok(());
     };
     match transition::apply_shift_transition(tx, fiscal_number, shift_id, from, to).await? {
-        shifts::TransitionOutcome::Applied => {
-            // L0 — persist closing cash at the CLOSE edge (Closing → Closed or
-            // ClosingLocalPendingDrain → Closed), atomically in this envelope
-            // (invariant #2).  The value becomes the next shift's opening carry.
-            if to == ShiftState::Closed {
-                if let Some(kop) = closing_cash_kop {
-                    shifts::update_cash_balance_tx(tx, shift_id, kop).await?;
-                }
-            }
-            Ok(())
-        }
+        // L0 — the closing cash of the CLOSE edge was persisted by the transition
+        // service in this envelope (the next shift's opening carry).
+        shifts::TransitionOutcome::Applied => Ok(()),
         shifts::TransitionOutcome::Conflict { observed } if observed == to => {
             // Benign idempotent no-op — the shift is already at the target.
             // Unreachable by trace: this block runs on a FRESH `Sending → Sent`
