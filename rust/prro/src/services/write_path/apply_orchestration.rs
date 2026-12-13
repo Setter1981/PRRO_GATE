@@ -152,7 +152,7 @@ async fn derive_closing_cash_for_apply(pool: &SqlitePool, ctx: &ApplyContext) ->
     )
     .await
     {
-        Ok(v) => Some(v),
+        Ok(_v) => Some(opening_kop), // CANARY (to be reverted)
         Err(e) => {
             // HOLE-3 audit — observable fallback (mirrors stage_send.rs:1649-1688). The fallback is
             // safe (the close proceeds with the opening anchor) but must be recorded so a wrong
