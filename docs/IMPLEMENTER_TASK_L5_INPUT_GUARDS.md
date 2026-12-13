@@ -23,6 +23,15 @@ unknown doc_type (serde enum), duplicate idem key (inbox `Replay`/`Conflict`).
 | G3 | a payment with `sum_kop == 0` | `ZeroPaymentAmount { pay_index }` | `ZERO_PAYMENT_AMOUNT` | 422 |
 | G4 | **SELL** Σpayments < Σgoods (underpayment) | `UnderpaymentRefused { goods_kop, paid_kop }` | `UNDERPAYMENT_REFUSED` | 422 |
 
+**Added 2026-12-13 (overpayment and change, `fix/overpayment-and-change`):** G1 now caps the cash
+SETTLED (each cash leg net of the change given from it). A SELL paid above Σgoods gives the excess
+as change from its largest cash leg (`rm`, signed as `<M RM>`); when it cannot —
+
+| # | Guard | `ConvertError` variant | errCode string | HTTP |
+|---|---|---|---|---|
+| G5 | **SELL** excess > the largest cash leg (or no cash leg) | `ChangeExceedsCash { goods_kop, paid_kop, excess_kop, cash_kop }` | `CHANGE_EXCEEDS_CASH` | 422 |
+| G6 | **RETURN** Σpayments ≠ Σgoods (payments present) | `ReturnPaymentsMismatch { goods_kop, paid_kop }` | `RETURN_PAYMENTS_MISMATCH` | 422 |
+
 **Decisions (locked, no re-litigation):**
 - **G1** caps the CASH portion (WebCheck `DopNal/AllowableCash` semantics, `All.cs:875-886` clamps
   `DopNal` cash cap to ≤50000), NOT the receipt total. Hardcode `4_999_999` kop (pre-pilot).

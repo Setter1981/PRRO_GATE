@@ -540,6 +540,9 @@ struct StoredPaymentForZ {
     name: String,
     sum_kop: i64,
     type_code: String,
+    /// The change given from a cash leg (absent when none) — the Z counts the leg net.
+    #[serde(default)]
+    rm: Option<i64>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -623,10 +626,16 @@ fn expected_z_payload(receipts: &[ReceiptForZ]) -> Result<ZPayload, Divergence> 
                     payment.sum_kop, payment.type_code, payment.name
                 )));
             }
+            // Independently: a leg settles what was handed over less the change given from
+            // it; a leg that settles nothing makes no row.
+            let settled = payment.sum_kop - payment.rm.unwrap_or(0);
+            if settled == 0 {
+                continue;
+            }
             let key = (payment.type_code, payment.name);
             let entry = payments.entry(key.clone()).or_insert((0, 0));
             let target = if is_sell { &mut entry.0 } else { &mut entry.1 };
-            *target = target.checked_add(payment.sum_kop).ok_or_else(|| {
+            *target = target.checked_add(settled).ok_or_else(|| {
                 Divergence(format!(
                     "Z oracle: payment sum overflow for type_code={} name={:?}",
                     key.0, key.1
