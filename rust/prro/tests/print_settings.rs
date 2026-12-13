@@ -51,7 +51,11 @@ async fn no_row_means_the_defaults_for_the_repository_the_profile_and_the_form()
     let s = stand().await;
     let got = print_settings::get(s.db(), FN).await.unwrap();
     assert_eq!(got, StoredPrintSettings::default());
-    assert_eq!(got.paper, Paper::Mm58, "operator decision D1: the narrow roll");
+    assert_eq!(
+        got.paper,
+        Paper::Mm58,
+        "operator decision D1: the narrow roll"
+    );
     assert!(!got.console_auto_print && got.show_slip && got.footer_text.is_empty());
     assert_eq!(got.updated_at, None);
 
@@ -93,7 +97,11 @@ async fn the_form_round_trips_with_its_audit_row_and_reaches_the_printed_profile
     )
     .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
-    assert!(r.body.contains("Налаштування друку збережено"), "{}", r.body);
+    assert!(
+        r.body.contains("Налаштування друку збережено"),
+        "{}",
+        r.body
+    );
 
     let got = print_settings::get(s.db(), FN).await.unwrap();
     assert_eq!(got.paper, Paper::Mm80);

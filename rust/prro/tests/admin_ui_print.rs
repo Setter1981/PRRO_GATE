@@ -164,7 +164,10 @@ async fn page(s: &Stand, cookie: &str, path: &str) -> Resp {
 }
 
 fn hex_id(answer: &Value) -> String {
-    answer["document_id"].as_str().expect("document_id").to_string()
+    answer["document_id"]
+        .as_str()
+        .expect("document_id")
+        .to_string()
 }
 
 fn doc_id(answer: &Value) -> [u8; 16] {
@@ -191,7 +194,11 @@ fn body_attr(r: &Resp, name: &str) -> String {
 fn standalone(r: &Resp, kind: &str, title: &str) {
     assert_eq!(r.status, StatusCode::OK, "{kind}: {}", r.body);
     assert_eq!(body_attr(r, "data-kind"), kind);
-    assert!(r.body.contains(title), "{kind}: title {title:?} in {}", r.body);
+    assert!(
+        r.body.contains(title),
+        "{kind}: title {title:?} in {}",
+        r.body
+    );
     for chrome in [
         "class=\"top\"",
         "/static/app.css",
@@ -435,7 +442,11 @@ async fn refusals_signed_out_unknown_foreign_and_not_issued() {
     )
     .await;
     assert_eq!(foreign.status, StatusCode::NOT_FOUND, "{}", foreign.body);
-    assert!(foreign.body.contains("document_not_found"), "{}", foreign.body);
+    assert!(
+        foreign.body.contains("document_not_found"),
+        "{}",
+        foreign.body
+    );
     assert!(!foreign.body.contains(&number(&sale)));
     assert!(!foreign.body.contains("data-kind"));
     // The same document under its own register prints.
@@ -513,18 +524,26 @@ async fn the_roll_follows_w_then_the_stored_setting_then_the_default_and_only_au
     for q in ["", "?auto=0", "?auto=true", "?auto=", "?w=80", "?copy=1"] {
         let p = page(&s, &cookie, &format!("{path}{q}")).await;
         assert_eq!(p.status, StatusCode::OK, "{q}");
-        assert!(!p.body.contains("/static/druk/auto.js"), "{q}: no auto-print");
+        assert!(
+            !p.body.contains("/static/druk/auto.js"),
+            "{q}: no auto-print"
+        );
     }
     // The roll switch keeps the copy mark and never prints by itself.
     for w in ["57", "80"] {
         assert!(
-            auto.body
-                .contains(&format!("href=\"{}\"", esc(&format!("{path}?w={w}&copy=1")))),
+            auto.body.contains(&format!(
+                "href=\"{}\"",
+                esc(&format!("{path}?w={w}&copy=1"))
+            )),
             "switch to {w}: {}",
             auto.body
         );
     }
-    assert!(!auto.body.contains(&esc("auto=1")), "no link prints by itself");
+    assert!(
+        !auto.body.contains(&esc("auto=1")),
+        "no link prints by itself"
+    );
 
     // `copy=1` adds the mark; without it there is none.
     assert!(auto.body.contains("КОПІЯ"));

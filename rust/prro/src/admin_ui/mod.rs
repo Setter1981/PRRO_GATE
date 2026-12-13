@@ -391,10 +391,7 @@ pub fn router(state: AdminUiState) -> Router {
         .route("/kasa/:fn/druk/ostannii", get(print::last_receipt))
         .route("/kasa/:fn/druk/ostannii-z", get(print::last_z))
         .route("/kasa/:fn/zvit/druk", get(print::period))
-        .route(
-            "/kasa/:fn/nalashtuvannia/druk",
-            post(settings::print_post),
-        )
+        .route("/kasa/:fn/nalashtuvannia/druk", post(settings::print_post))
         .route("/static/druk/:file", get(print::asset))
         .route("/login", get(pages::login_form).post(pages::login_post))
         .route("/logout", axum::routing::post(pages::logout))

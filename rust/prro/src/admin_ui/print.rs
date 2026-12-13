@@ -43,7 +43,9 @@ use super::security::PrintPagePolicy;
 use super::AdminUiState;
 use crate::db::repositories::print_settings::{paper_from_mm, paper_mm};
 use crate::services::print_view::{Missing, PrintViewError, Selector};
-use crate::services::printable::{self, document_id_from_hex, PrintBlock, PrintBlockError, PrintSource};
+use crate::services::printable::{
+    self, document_id_from_hex, PrintBlock, PrintBlockError, PrintSource,
+};
 
 /// The quiet zone around the QR, in modules (the QR standard's four).
 pub const QR_QUIET_ZONE: usize = 4;
@@ -187,7 +189,15 @@ pub(super) async fn last_receipt(
     Query(q): Query<HashMap<String, String>>,
     headers: HeaderMap,
 ) -> Response {
-    stored_by_selector(st, fiscal_number, q, headers, Selector::LastReceipt, "ostannii").await
+    stored_by_selector(
+        st,
+        fiscal_number,
+        q,
+        headers,
+        Selector::LastReceipt,
+        "ostannii",
+    )
+    .await
 }
 
 /// `GET /kasa/:fn/druk/ostannii-z` — the register's last Z report.
@@ -292,13 +302,18 @@ async fn render(
     let Some(req) = PageRequest::parse(q) else {
         return bad_request(csrf, "Ширина паперу — 57 або 80 (мм).");
     };
-    let (doc, mut rp) =
-        match printable::view(&st.inner.main, &st.inner.secure, fiscal_number, source, now(st))
-            .await
-        {
-            Ok(v) => v,
-            Err(e) => return refused(csrf, &e),
-        };
+    let (doc, mut rp) = match printable::view(
+        &st.inner.main,
+        &st.inner.secure,
+        fiscal_number,
+        source,
+        now(st),
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(e) => return refused(csrf, &e),
+    };
     // The page's `w` beats the register's stored roll; the stored roll beats the default
     // (`print_settings::get` answers the default when nothing is stored).
     rp.settings.paper = req.paper.unwrap_or(rp.settings.paper);
@@ -485,7 +500,13 @@ mod tests {
     fn modules(svg: &str) -> (usize, BTreeSet<(usize, usize)>) {
         let vb = svg.split("viewBox=\"0 0 ").nth(1).unwrap();
         let size: usize = vb.split(' ').next().unwrap().parse().unwrap();
-        let d = svg.split(" d=\"").nth(1).unwrap().split('"').next().unwrap();
+        let d = svg
+            .split(" d=\"")
+            .nth(1)
+            .unwrap()
+            .split('"')
+            .next()
+            .unwrap();
         let set = d
             .split('M')
             .filter(|s| !s.is_empty())
@@ -554,7 +575,9 @@ mod tests {
     fn the_roll_parameter_is_57_or_80_only() {
         assert_eq!(parse_paper("57"), Some(Paper::Mm58));
         assert_eq!(parse_paper("80"), Some(Paper::Mm80));
-        for bad in ["", "58", "29", "40", "+57", " 57", "57 ", "080", "8O", "-80"] {
+        for bad in [
+            "", "58", "29", "40", "+57", " 57", "57 ", "080", "8O", "-80",
+        ] {
             assert_eq!(parse_paper(bad), None, "{bad:?}");
         }
     }
