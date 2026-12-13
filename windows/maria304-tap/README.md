@@ -157,13 +157,24 @@ Verified on Linux (loopback, a fake device and a fake 1C in the tests): byte-exa
 ways for chunkings from single bytes to 60 KB and a 1 MiB burst each way; causal numbering of
 reads; one client at a time and the next one served; half-close each way; a silent peer closed
 after the grace; an unreachable / unanswering device; the spool reassembling to exactly the
-bytes that crossed; the `UPAS` and `SVSL` passwords and their CRC hidden at every split (every
-pair of cut points) of a stream with and without CRC, and absent as text and hex from every
-file; an unwritable spool, a folder replaced mid-run, a 1 s-per-record writer and a panicking
-writer all leaving forwarding untouched; the heartbeat's content; the `frames` reader; SIGTERM
-on the real binary. Teeth checked (2026-12-13): with the spool offer made blocking, the slow-
-spool test fails; with the redaction removed, the password test and the reader round trip
-fail; with the half-close grace removed, the silent-peer test fails — each and nothing else.
+bytes that crossed; the `UPAS` and `SVSL` passwords and what follows them hidden at every split
+(every pair of cut points) of a normal stream, one without CRC, one whose CRC starts with
+`0xFD` though CRC was never announced, and one that announces CRC, sends none and retries the
+login — checked on the reassembled streams per direction, and as text and hex in the files
+when frames are read whole; an unwritable spool, a folder replaced mid-run, a 1 s-per-write
+writer, a writer hung at its file write and a panicking writer all leaving forwarding
+untouched; a healthy idle session left alone past the grace; a slow answer after a half-close
+not cut; the listener closed and bound again after failing accepts, and a failing bind shown;
+a stop that ends the connection although its forwarding threads never wake; the heartbeat's
+content; the `frames` reader; SIGTERM on the real binary.
+
+Teeth checked (2026-12-13), each mutation turning its tests red: a blocking spool offer (slow
+spool); the redaction removed (both password tests, the reader round trip); the half-close
+grace removed (silent peer); the scanner before the review fixes (the `0xFD`-CRC and retried-
+login tests, both split tests); a grace that also times out an idle session (idle-session
+test); a grace counted from the end only (slow answer); a lock the writer holds across its
+file write and the forwarding threads take (hung writer, slow spool); a stop that does not
+tell the coordinator (the never-waking stop test — the failure CI showed on Windows).
 The Windows build compiles and links (`x86_64-pc-windows-gnu` from Linux: clippy of every
 target, release exe); it has not been run on Windows.
 
