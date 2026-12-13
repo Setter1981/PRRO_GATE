@@ -362,7 +362,7 @@ fn sale_leg_amount(
     let received = parse_fixed(received, 2).ok_or_else(|| {
         "Отримано готівкою — сума в гривнях, наприклад 500 або 120,50.".to_string()
     })?;
-    if received < total && false {
+    if received < total {
         return Err(format!(
             "Отримано готівкою менше, ніж сума чека ({}).",
             money(i64::try_from(total).unwrap_or(i64::MAX))
