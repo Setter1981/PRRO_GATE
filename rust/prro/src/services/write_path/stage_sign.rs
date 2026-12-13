@@ -1901,7 +1901,7 @@ fn check_payload_from(
             pf: p.pf,
             psnm: p.psnm,
             rrn: p.rrn,
-            rm: p.rm,
+            rm: p.rm.and(None),
             smp: p.smp,
         })
         .collect();

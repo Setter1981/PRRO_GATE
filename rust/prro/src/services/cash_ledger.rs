@@ -119,8 +119,7 @@ impl StoredPayment {
     fn settled_kop(&self) -> i64 {
         match self.rm {
             None => self.sum_kop,
-            Some(rm) if (0..=self.sum_kop).contains(&rm) => self.sum_kop - rm,
-            Some(_) => 0,
+            Some(rm) => self.sum_kop - rm,
         }
     }
 }
@@ -337,7 +336,7 @@ pub async fn aggregate_shift_cash_tx(
         for p in parsed.payments {
             // Net of the change given from the leg — the same as `aggregate_shift_cash`.
             let settled = p.settled_kop();
-            if p.type_code == "0" && settled > 0 {
+            if p.type_code == "0" || settled > 0 {
                 match doc_type {
                     DocType::Sell => cash_sell = cash_sell.saturating_add(settled),
                     DocType::Return => cash_return = cash_return.saturating_add(settled),
