@@ -603,7 +603,11 @@ fn barcode_line_is_labelled_shk_after_the_article_code_and_before_the_excise_sta
     let it = items(&sale_barcode(), &profile());
     let qty = pos(&it, "1.000 x … 210.00");
     assert_eq!(pos(&it, "2204219300"), qty + 1, "row 7: UKTZED");
-    assert_eq!(pos(&it, "2001"), qty + 2, "the article code, where it is today");
+    assert_eq!(
+        pos(&it, "2001"),
+        qty + 2,
+        "the article code, where it is today"
+    );
     assert_eq!(pos(&it, "ШК 4820000000017"), qty + 3, "row 8: the barcode");
     assert_eq!(pos(&it, "А.М. АБВГ123456"), qty + 4, "row 9: the stamp");
     assert_eq!(
@@ -667,7 +671,11 @@ fn no_barcode_line_when_the_item_has_none_or_a_blank_one() {
         l.barcode = None;
     }
     let without = items(&none, &profile());
-    assert_eq!(items(&blank, &profile()), without, "a blank barcode is none");
+    assert_eq!(
+        items(&blank, &profile()),
+        without,
+        "a blank barcode is none"
+    );
     let stripped: Vec<PrintItem> = with
         .into_iter()
         .filter(|i| !matches!(i, PrintItem::Text { left, .. } if left.starts_with("ШК ")))

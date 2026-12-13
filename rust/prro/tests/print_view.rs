@@ -1059,11 +1059,7 @@ async fn an_items_barcode_is_printed_from_the_stored_document_on_every_receipt_k
     let Document::Sale { receipt, .. } = &sale_view else {
         panic!("a sale: {sale_view:?}")
     };
-    let barcodes: Vec<Option<&str>> = receipt
-        .lines
-        .iter()
-        .map(|l| l.barcode.as_deref())
-        .collect();
+    let barcodes: Vec<Option<&str>> = receipt.lines.iter().map(|l| l.barcode.as_deref()).collect();
     assert_eq!(
         barcodes,
         vec![Some("4820000000017"), Some("4820000000024"), None]
@@ -1111,7 +1107,12 @@ async fn an_items_barcode_is_printed_from_the_stored_document_on_every_receipt_k
     }
 
     // The offline sale: its item's barcode, under the offline mark.
-    let off_view = view_all(&s, &by_answer(&s, &off).await, "offline sale with a barcode").await;
+    let off_view = view_all(
+        &s,
+        &by_answer(&s, &off).await,
+        "offline sale with a barcode",
+    )
+    .await;
     let Document::Sale { stamp: ost, .. } = &off_view else {
         panic!("a sale: {off_view:?}")
     };
