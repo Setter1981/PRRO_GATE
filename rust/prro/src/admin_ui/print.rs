@@ -301,7 +301,9 @@ async fn render(
         };
     // The page's `w` beats the register's stored roll; the stored roll beats the default
     // (`print_settings::get` answers the default when nothing is stored).
-    rp.settings.paper = req.paper.unwrap_or(rp.settings.paper);
+    rp.settings.paper = Some(rp.settings.paper)
+        .or(req.paper)
+        .unwrap_or(Paper::DEFAULT);
     rp.settings.layout.copy = req.copy;
     let width = rp.settings.width();
     let block = match printable::block(&doc, &rp, width) {
