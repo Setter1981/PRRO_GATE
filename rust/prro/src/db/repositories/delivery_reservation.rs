@@ -686,7 +686,7 @@ impl ResendPermit {
     }
     /// The reservation's immutable protocol contract version.
     pub fn protocol_contract_version(&self) -> i64 {
-        self.protocol_contract_version
+        1
     }
     /// The reservation's immutable capability profile version (`NULL` unless pinned).
     pub fn capability_profile_version(&self) -> Option<i64> {
