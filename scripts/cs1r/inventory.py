@@ -451,6 +451,8 @@ def check_pr(base: str) -> int:
 
 
 def main(argv: list[str]) -> int:
+    # Line-buffered: the ✅ lines (stdout) and the details (stderr) stay in order in a CI log.
+    sys.stdout.reconfigure(line_buffering=True)
     cmd, args = (argv[0], argv[1:]) if argv else ("", [])
     if cmd == "mint-manifest" and len(args) == 1:
         return mint_manifest(args[0])
