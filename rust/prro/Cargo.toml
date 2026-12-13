@@ -65,6 +65,9 @@ live-dps = []
 # them via the `db::models::enums` facade shim and owns their SQLite mapping in
 # `db::types` (store-side `Db*` wrappers).
 prro-domain = { path = "../prro-domain" }
+# Receipt printing (slice L): the pure layout crate the print view builder (`services::print_view`)
+# fills from the ledger. No I/O of its own; depends on serde only.
+prro-print = { path = "../prro-print" }
 
 # Async runtime
 tokio = { version = "1", features = ["full"] }
