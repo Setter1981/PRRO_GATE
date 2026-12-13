@@ -458,7 +458,8 @@ async fn quarantine_refused_shift_open(
             let shift_id = <[u8; 16]>::try_from(shift_bytes.as_slice())
                 .map(ShiftId::from_bytes)
                 .map_err(|_| anyhow::anyhow!("quarantine: malformed shift_id"))?;
-            let _ = shift_id;
+            shift_transition::force_orphan_shift_to_error(tx, shift_id).await?;
+            shift_transition::clear_active_shift_projection(tx, &fn_owned).await?;
             let payload = serde_json::json!({
                 "fiscal_number": fn_owned,
                 "shift_id": hex_encode_lower(shift_id.as_bytes()),
