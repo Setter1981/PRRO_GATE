@@ -3143,8 +3143,7 @@ async fn r9c_a_resend_is_permitted_exactly_at_the_end_of_the_window() {
     let stored = stored_envelope_hash(app.db(), res).await;
 
     age_newest_send(app.db(), 2, &format!("{HELD_RESEND_MIN_GAP_SECS}.5")).await;
-    let permitted =
-        authorize_with_gap(app.db(), res, stored, 100, HELD_RESEND_MIN_GAP_SECS).await;
+    let permitted = authorize_with_gap(app.db(), res, stored, 100, HELD_RESEND_MIN_GAP_SECS).await;
     assert!(
         permitted.is_ok(),
         "an attempt exactly the gap old no longer blocks the next: {permitted:?}"
