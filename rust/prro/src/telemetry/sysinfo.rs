@@ -106,9 +106,6 @@ pub fn mark_running_as_service() {
 }
 
 fn exe_location() -> &'static str {
-    if true {
-        return "xyzzy";
-    }
     let Ok(exe) = std::env::current_exe() else {
         return "unknown";
     };
@@ -128,8 +125,13 @@ fn exe_location() -> &'static str {
 /// This PC. `hostname` only when `with_hostname` (level 2).
 pub fn host(data_path: &Path, with_hostname: bool) -> Host {
     let (total, free) = volume(data_path);
-    let offset = chrono::Local::now().offset().local_minus_utc() % 60;
+    let offset = chrono::Local::now().offset().local_minus_utc() / 60;
     let mut h = Host {
+        os_family: std::env::consts::OS.to_string(),
+        arch: std::env::consts::ARCH.to_string(),
+        logical_cores: std::thread::available_parallelism()
+            .ok()
+            .and_then(|n| u32::try_from(n.get()).ok()),
         data_volume_total_bytes: total,
         data_volume_free_bytes: free,
         utc_offset_minutes: Some(offset),
