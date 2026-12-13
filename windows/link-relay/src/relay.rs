@@ -1012,7 +1012,7 @@ fn read_side(shared: &Shared, conn: &Conn, dir: Dir, mut src: TcpStream) -> Ende
             }
         };
         let read_at = Instant::now();
-        let release = read_at + shared.mode().delay();
+        let release = read_at;
         let chunk = Item::Chunk {
             release,
             bytes: buffer[..count].to_vec(),
