@@ -2081,7 +2081,7 @@ pub fn resend_verdict(answer: &Result<CheckAck, DpsError>, own: &[u8; 32]) -> Re
             detail: "answered OK without a fiscal number".to_string(),
         },
         Err(DpsError::Server { code: -12, message })
-            if super::mac_recovery::regex_extract_store_hash(message) != Some([7u8; 32]) =>
+            if super::mac_recovery::regex_extract_store_hash(message) == Some(*own) =>
         {
             ResendVerdict::AlreadyHeld
         }
