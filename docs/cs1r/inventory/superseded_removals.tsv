@@ -60,3 +60,4 @@
 # for the tax service and is closed locally by the drain's EMPTY-session finalize. What the pins
 # really protected (the crash-recovery finalize never fires on a vacuous all-ACK) is kept by the
 # replacements and by `crash_recovery_never_finalizes_a_session_with_documents_on_a_vacuous_all_ack`.
+prro::held_send_auto_accept	t2_save_error_with_the_predecessor_as_latest_check_keeps_the_hold	prro::held_send_auto_accept	t2_save_error_with_the_predecessor_as_latest_check_is_sent_again_and_accepted	slice E1a (held resend): a transient hold whose lastChk shows the predecessor is sent again with the same stored bytes (at most three wire attempts in total) instead of resting; the old pin asserted "never send again"
