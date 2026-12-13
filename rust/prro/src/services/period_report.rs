@@ -153,6 +153,67 @@ struct StoredEpz {
     epsm: i64,
 }
 
+/// ONE Z report's own totals: its stored body — or the body `convert::aggregate_z_payload*`
+/// builds for the open shift, which is what the X report shows — read with the SAME parse the
+/// period report applies to each Z (receipt printing, slice D). No summing across documents.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ZTotals {
+    pub sell_count: u64,
+    pub return_count: u64,
+    pub payments: Vec<PeriodPayment>,
+    pub tax_summaries: Vec<PeriodTax>,
+    pub service_cash: Vec<PeriodServiceCash>,
+    pub cash_advances: Option<PeriodCashAdvances>,
+}
+
+/// Read one Z body (see [`ZTotals`]). Rows keep their stored order.
+pub fn z_totals(payload_json: &str) -> Result<ZTotals, serde_json::Error> {
+    let z: StoredZ = serde_json::from_str(payload_json)?;
+    Ok(ZTotals {
+        sell_count: z.sell_count,
+        return_count: z.return_count,
+        payments: z
+            .payments
+            .into_iter()
+            .map(|p| PeriodPayment {
+                type_code: p.type_code,
+                name: p.name,
+                sum_in_kop: p.sum_in_kop,
+                sum_out_kop: p.sum_out_kop,
+            })
+            .collect(),
+        tax_summaries: z
+            .tax_summaries
+            .into_iter()
+            .map(|t| PeriodTax {
+                tx: t.tx,
+                tx_short_form: t.tx_short_form,
+                txpr: t.txpr,
+                dtpr: t.dtpr,
+                txal: t.txal,
+                txty: t.txty,
+                smi: t.smi,
+                smo: t.smo,
+                txi: t.txi,
+                txo: t.txo,
+            })
+            .collect(),
+        service_cash: z
+            .service_sums
+            .into_iter()
+            .map(|s| PeriodServiceCash {
+                name: s.name,
+                sum_in_kop: s.sum_in_kop,
+                sum_out_kop: s.sum_out_kop,
+            })
+            .collect(),
+        cash_advances: z.epz.map(|e| PeriodCashAdvances {
+            count: e.epc,
+            sum_kop: e.epsm,
+        }),
+    })
+}
+
 fn add(total: &mut i64, value: i64) -> Result<(), PeriodReportError> {
     *total = total
         .checked_add(value)
