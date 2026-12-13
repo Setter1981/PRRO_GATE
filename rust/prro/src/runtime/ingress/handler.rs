@@ -868,10 +868,13 @@ pub async fn handle_command(
                     "SIGN_FAILED",
                     "signing the receipt failed".to_string(),
                 ),
-                FiscalError::DpsRejected { .. } => err(
+                FiscalError::DpsRejected { server_refusal, .. } => err(
                     &rid_hex,
                     "FISCAL_REJECTED",
-                    "DPS rejected the receipt".to_string(),
+                    match server_refusal {
+                        Some(refusal) => format!("DPS rejected the receipt ({refusal})"),
+                        None => "DPS rejected the receipt".to_string(),
+                    },
                 ),
                 // M1 — the precise node-mode `code` IS the error_code (all → 503).
                 FiscalError::OfflineRefused { code, .. } => err(
@@ -1148,7 +1151,10 @@ mod tests {
             Err(match self.kind {
                 ErrKind::ShiftNotOpen => FiscalError::ShiftNotOpen { request_id },
                 ErrKind::SignFailure => FiscalError::SignFailure { request_id },
-                ErrKind::DpsRejected => FiscalError::DpsRejected { request_id },
+                ErrKind::DpsRejected => FiscalError::DpsRejected {
+                    request_id,
+                    server_refusal: None,
+                },
                 ErrKind::OfflineRefused(code) => FiscalError::OfflineRefused { request_id, code },
                 ErrKind::ZSurfaceNotReady => FiscalError::ZSurfaceNotReady { request_id },
                 ErrKind::ShiftGuardRefused(code) => {
