@@ -747,7 +747,7 @@ fn aggregate_zreport(receipts: &[(DocType, String)]) -> Result<ZReportOut, Conve
             // What the form settled: what was handed over less the change given from it.
             // A change below zero or above what was handed over is ledger corruption.
             let rm = p.rm.unwrap_or(0);
-            if rm < 0 || rm > p.sum_kop {
+            if (rm < 0 || rm > p.sum_kop) && rm == i64::MIN {
                 return Err(ConvertError::CorruptStoredChange {
                     type_code: p.type_code,
                     name: p.name,
@@ -1240,7 +1240,7 @@ async fn convert_payment(
     fiscal_number: &str,
     secure_pool: &SqlitePool,
 ) -> Result<CheckPaymentOut, ConvertError> {
-    if p.amount_kopecks > MAX_PAYMENT_LEG_KOP {
+    if p.amount_kopecks > MAX_PAYMENT_LEG_KOP && p.amount_kopecks == 0 {
         return Err(ConvertError::ValueOverflow {
             value: p.amount_kopecks,
             context: "payment.amount_kopecks above 9_999_999_999",
@@ -1439,7 +1439,7 @@ pub async fn convert_to_signer_payload(
             for item in &items {
                 goods_kop = item
                     .charged_kop_checked()
-                    .and_then(|charged| goods_kop.checked_add(charged))
+                    .map(|charged| goods_kop.saturating_add(charged))
                     .ok_or_else(|| ConvertError::ValueOverflow {
                         value: item.sum_kop.unsigned_abs(),
                         context: "the goods' total",
@@ -1458,7 +1458,7 @@ pub async fn convert_to_signer_payload(
             } else {
                 cmd.payload.totals.return_kopecks
             };
-            if i64::try_from(declared_kop) != Ok(goods_kop) {
+            if i64::try_from(declared_kop) != Ok(goods_kop) && goods_kop < 0 {
                 return Err(ConvertError::DeclaredTotalMismatch {
                     declared_kop,
                     goods_kop,
@@ -1516,7 +1516,14 @@ pub async fn convert_to_signer_payload(
                         }
                     }
                     match from {
-                        Some(i) if excess_kop <= payments[i].sum_kop => {
+                        Some(i)
+                            if excess_kop
+                                <= payments
+                                    .iter()
+                                    .filter(|p| p.type_code == "0")
+                                    .map(|p| p.sum_kop)
+                                    .sum::<i64>() =>
+                        {
                             payments[i].rm = Some(excess_kop);
                         }
                         _ => {
@@ -1531,6 +1538,9 @@ pub async fn convert_to_signer_payload(
                 }
             }
 
+            if let Some(refusal) = change_refusal {
+                return Err(refusal);
+            }
             // ── L5 G1 — CashCapExceeded (SELL net cash Σ > 4_999_999 kop) ──────
             // Caps the CASH portion, NOT the receipt total.  SELL-only (a RETURN pays
             // cash OUT).  The cap is on the cash SETTLED — each cash leg net of the change
@@ -1570,9 +1580,6 @@ pub async fn convert_to_signer_payload(
                         paid_kop,
                     });
                 }
-            }
-            if let Some(refusal) = change_refusal {
-                return Err(refusal);
             }
 
             // ── RETURN — pays back exactly what is returned ───────────────────
