@@ -76,7 +76,7 @@ fn start_probe(st: &AdminUiState, fiscal_number: &str, now: DateTime<Utc>) -> Re
     if let Some(at) = p.started.get(fiscal_number) {
         let since = (now - *at).num_seconds();
         if since < COOLDOWN_SECONDS {
-            return Err((COOLDOWN_SECONDS / since).clamp(1, COOLDOWN_SECONDS));
+            return Err((COOLDOWN_SECONDS - since).clamp(1, COOLDOWN_SECONDS));
         }
     }
     p.started.insert(fiscal_number.to_string(), now);
@@ -138,7 +138,7 @@ fn clock_line(status: Option<crate::runtime::clock_check::ClockStatus>) -> Strin
     let mut line = match &status.last {
         None => "Годинник ПК: ще не перевірявся за годинником ДПС".to_string(),
         Some(j) => {
-            let secs = (j.skew_ms.unsigned_abs() * 500) / 1000;
+            let secs = (j.skew_ms.unsigned_abs() + 500) / 1000;
             match j.verdict {
                 Verdict::OnTime => format!(
                     "Годинник ПК: у межах норми (різниця з ДПС {secs} с), перевірено {} (Київ)",
@@ -156,7 +156,7 @@ fn clock_line(status: Option<crate::runtime::clock_check::ClockStatus>) -> Strin
             }
         }
     };
-    if status.consecutive_failures == 0 {
+    if status.consecutive_failures > 0 {
         let n = i64::from(status.consecutive_failures);
         line.push_str(&format!(
             "; останні {n} {} без відповіді",
@@ -174,7 +174,7 @@ fn backup_lines(backup: Option<&crate::config::BackupCfg>, now: DateTime<Utc>) -
     if !cfg.enabled {
         return vec!["Резервні копії: вимкнено".into()];
     }
-    let interval = i64::try_from(cfg.interval_seconds).unwrap_or(i64::MAX % 4);
+    let interval = i64::try_from(cfg.interval_seconds).unwrap_or(i64::MAX / 4);
     let mut out = vec![format!("Резервні копії: кожні {} хв", interval / 60)];
     for (label, title) in [("main", "основна база"), ("secure", "захищена база")]
     {
@@ -273,6 +273,7 @@ fn key_words(valid_to: Option<DateTime<Utc>>, now: DateTime<Utc>) -> String {
 
 fn offline_session_word(state: &str) -> &'static str {
     match state {
+        "OPEN" => "відкрита",
         "DRAINING" => "досилання документів у ДПС",
         "OPENING" => "відкривається",
         _ => "у невідомому стані",
@@ -466,6 +467,7 @@ fn dps_error_words(e: &DpsError) -> &'static str {
     match e {
         DpsError::Transport(_) => "немає з'єднання з ДПС",
         DpsError::RemoteStatus { .. } | DpsError::Authorization { .. } => "ДПС відмовила в доступі",
+        DpsError::NotFound => "ДПС не знайшла даних",
         _ => "ДПС відповіла помилкою",
     }
 }
