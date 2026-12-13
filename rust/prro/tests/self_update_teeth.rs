@@ -156,6 +156,40 @@ async fn an_update_command_whose_answer_is_lost_may_have_been_done() {
     service.stop().await;
 }
 
+/// A start that awaits no confirmation and cannot boot (its database is damaged) fails with
+/// the boot's error — it is not handed over to a fresh process (that is only for a NEW
+/// program's failed start, one attempt of its confirmation): a hand-over here would start the
+/// same failing program again and again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_start_that_cannot_boot_fails_and_is_not_handed_over() {
+    let dir = tempfile::tempdir().unwrap();
+    let config_path = dir.path().join("prro.toml");
+    std::fs::write(
+        &config_path,
+        operator_actions_common::config_toml(dir.path(), false),
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("main.db"), vec![0x5Au8; 8192]).unwrap();
+    let options = ServeOptions {
+        exe: dir.path().join("bin").join("prro"),
+        trust: Trust::production(),
+        start_lock_wait: Duration::from_secs(2),
+    };
+    let served = tokio::time::timeout(
+        Duration::from_secs(30),
+        serve_gateway(&config_path, std::future::pending::<()>(), options),
+    )
+    .await
+    .expect("the start ends");
+    match served {
+        Err((code, message)) => {
+            assert!(message.contains("boot failed"), "{message}");
+            assert_ne!(code, 0);
+        }
+        Ok(after) => panic!("a failed boot was answered with {after:?}"),
+    }
+}
+
 /// A start that finds the database held by another process refuses at once, as it always
 /// did — only a start that awaits an update's confirmation (none here: no state file beside
 /// the program) waits for the lock.

@@ -951,6 +951,189 @@ mod tests {
         }
     }
 
+    /// The service stopped (`detach`): its probe is let go, so nothing is installed by it any
+    /// more — an install asked for now is refused, never "allowed" by a stopped service.
+    #[tokio::test]
+    async fn a_detached_controller_installs_nothing() {
+        let (_dir, c) = controller(true);
+        attach(&c, Snapshot::default()).await;
+        c.set_staged(Some(staged(Urgency::Urgent)));
+        c.detach();
+        let r = c.install().await;
+        assert!(r.as_ref().unwrap_err().contains("not serving"), "{r:?}");
+        assert!(c.take_install_request().is_none());
+    }
+
+    /// A release `version` of the package `body`, signed with `pkcs8`, served under `/rel/`.
+    async fn publish(server: &wiremock::MockServer, pkcs8: &[u8], version: &str, body: &[u8]) {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, ResponseTemplate};
+        let dir = tempfile::tempdir().unwrap();
+        let pkg = dir.path().join("pkg");
+        std::fs::write(&pkg, body).unwrap();
+        let name = format!("pkg-{version}");
+        let manifest = crate::update::manifest::manifest_for_package(
+            &pkg,
+            &crate::update::manifest::ReleaseFacts {
+                version: version.parse().unwrap(),
+                urgency: Urgency::Urgent,
+                package_url: name.clone(),
+                target: "t".into(),
+                min_from_version: None,
+                notes: String::new(),
+                issued_at: "2026-12-11T00:00:00Z".into(),
+            },
+        )
+        .unwrap();
+        let bytes = serde_json::to_vec(&manifest).unwrap();
+        let sig = crate::update::manifest::sign_manifest(pkcs8, &bytes).unwrap();
+        server.reset().await;
+        Mock::given(method("GET"))
+            .and(path("/rel/manifest.json"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(bytes))
+            .mount(server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rel/manifest.json.sig"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(sig))
+            .mount(server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(format!("/rel/{name}")))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(body.to_vec()))
+            .mount(server)
+            .await;
+    }
+
+    /// A newer release replaces the staged one: the check downloads and stages it. The staged
+    /// release is kept only while the source offers that same release.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_newer_release_replaces_the_staged_one() {
+        let server = wiremock::MockServer::start().await;
+        let (pkcs8, public) = crate::update::manifest::generate_key_pair().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let c = UpdateController::new(
+            UpdatesCfg {
+                enabled: true,
+                manifest_url: Some(format!("{}/rel/manifest.json", server.uri())),
+                ..UpdatesCfg::default()
+            },
+            Layout {
+                exe: dir.path().join("prro"),
+                staging_dir: dir.path().join("staging"),
+                db_path: dir.path().join("m.db"),
+                secure_db_path: dir.path().join("s.db"),
+            },
+            Trust::for_test(vec![public], "0.0.1".parse().unwrap(), "t"),
+            dir.path().join("prro.toml"),
+        );
+        publish(&server, &pkcs8, "0.2.0", b"package two").await;
+        let r = c.check().await;
+        assert!(r.as_ref().unwrap().contains("downloaded, verified and staged"), "{r:?}");
+        assert_eq!(c.staged().unwrap().release.version.to_string(), "0.2.0");
+        let r = c.check().await;
+        assert_eq!(r, Ok("0.2.0 (urgent) is staged".to_string()));
+
+        publish(&server, &pkcs8, "0.3.0", b"package three").await;
+        let r = c.check().await;
+        assert!(r.as_ref().unwrap().contains("downloaded, verified and staged"), "{r:?}");
+        let staged = c.staged().unwrap();
+        assert_eq!(staged.release.version.to_string(), "0.3.0");
+        assert_eq!(std::fs::read(&staged.package).unwrap(), b"package three");
+    }
+
+    /// Busy for the first `n` looks, then quiet.
+    struct BusyFor(std::sync::atomic::AtomicUsize);
+
+    #[async_trait::async_trait]
+    impl QuietProbe for BusyFor {
+        async fn snapshot(&self) -> anyhow::Result<Snapshot> {
+            let busy = self
+                .0
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .is_ok();
+            Ok(Snapshot {
+                documents_in_flight: u64::from(busy),
+                ..Snapshot::default()
+            })
+        }
+    }
+
+    /// Work in flight makes the loop wait (within `quiet_wait_secs`), not give up: once it is
+    /// quiet, the staged release is asked to be installed.
+    #[tokio::test]
+    async fn the_loop_waits_for_quiet_then_installs() {
+        let (_dir, c) = controller(false);
+        let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+        c.attach(
+            Arc::new(BusyFor(std::sync::atomic::AtomicUsize::new(2))),
+            pool,
+        );
+        c.set_staged(Some(staged(Urgency::Urgent)));
+        let (stop, rx) = watch::channel(false);
+        c.check_soon();
+        let looping = c.clone().spawn_loop(rx);
+        tokio::time::timeout(Duration::from_secs(10), c.install_requested())
+            .await
+            .expect("installed once quiet");
+        stop.send_replace(true);
+        looping.await.unwrap().unwrap();
+    }
+
+    /// The stop waits for the blocking part of a check in progress: when the loop has ended,
+    /// a stalled request to the source is over too — nothing of the check is left running.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_stop_waits_for_a_check_in_progress_to_end() {
+        use std::io::Read;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let closed = Arc::new(AtomicBool::new(false));
+        let seen = Arc::clone(&closed);
+        std::thread::spawn(move || {
+            if let Some(mut s) = listener.incoming().flatten().next() {
+                // Never answered: read until the client lets go of the connection.
+                let mut buf = [0u8; 1024];
+                while matches!(s.read(&mut buf), Ok(n) if n > 0) {}
+                seen.store(true, Ordering::SeqCst);
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let (_, public) = crate::update::manifest::generate_key_pair().unwrap();
+        let c = UpdateController::new(
+            UpdatesCfg {
+                enabled: true,
+                manifest_url: Some(format!("http://{addr}/rel/manifest.json")),
+                ..UpdatesCfg::default()
+            },
+            Layout {
+                exe: dir.path().join("prro"),
+                staging_dir: dir.path().join("staging"),
+                db_path: dir.path().join("m.db"),
+                secure_db_path: dir.path().join("s.db"),
+            },
+            Trust::for_test(vec![public], "0.0.1".parse().unwrap(), "t"),
+            dir.path().join("prro.toml"),
+        );
+        let (stop, rx) = watch::channel(false);
+        c.check_soon();
+        let looping = c.clone().spawn_loop(rx);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        stop.send_replace(true);
+        tokio::time::timeout(fetch::READ_TIMEOUT + Duration::from_secs(5), looping)
+            .await
+            .expect("the stop ends the loop")
+            .unwrap()
+            .unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        while !closed.load(Ordering::SeqCst) && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            closed.load(Ordering::SeqCst),
+            "the loop ended while its request to the source was still open"
+        );
+    }
+
     /// What the supervisor starts the loop by: the config's switch, as written.
     #[test]
     fn enabled_is_the_configs_switch() {

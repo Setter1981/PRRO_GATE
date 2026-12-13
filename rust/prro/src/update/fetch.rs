@@ -683,6 +683,95 @@ mod tests {
         }
     }
 
+    /// A `.part` that is already the whole package is verified and taken as it is — the
+    /// source is not asked (here it could not be: nothing listens there).
+    #[test]
+    fn a_complete_part_is_taken_without_asking_the_source() {
+        let bytes = package_bytes();
+        let dir = tempfile::tempdir().unwrap();
+        let release = release_for(&bytes);
+        let part =
+            crate::update::state::with_suffix(&staged_package_path(dir.path(), &release), ".part");
+        std::fs::write(&part, &bytes).unwrap();
+        let got = download(
+            "http://127.0.0.1:9/never",
+            dir.path(),
+            &release,
+            &plenty,
+            T,
+            &NOT_CANCELLED,
+        )
+        .expect("taken without a request");
+        assert_eq!(std::fs::read(&got).unwrap(), bytes);
+        assert!(!part.exists());
+    }
+
+    /// A `.part` longer than the package is thrown away and the whole package downloaded
+    /// again (never resumed past its end).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_part_longer_than_the_package_is_downloaded_again() {
+        let bytes = package_bytes();
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/pkg"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(bytes.clone()))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let release = release_for(&bytes);
+        let part =
+            crate::update::state::with_suffix(&staged_package_path(dir.path(), &release), ".part");
+        let mut longer = bytes.clone();
+        longer.extend_from_slice(b"0123456789");
+        std::fs::write(&part, &longer).unwrap();
+        let (u, s, r) = (
+            format!("{}/pkg", server.uri()),
+            dir.path().to_path_buf(),
+            release.clone(),
+        );
+        let got =
+            tokio::task::spawn_blocking(move || download(&u, &s, &r, &plenty, T, &NOT_CANCELLED))
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(std::fs::read(got).unwrap(), bytes);
+    }
+
+    /// A resumed download takes only the bytes still missing, even when the source sends more
+    /// (a tail followed by anything else): the package comes out whole.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_resume_takes_only_the_missing_bytes() {
+        let bytes = package_bytes();
+        let cut = 70_001usize;
+        let mut tail_and_more = bytes[cut..].to_vec();
+        tail_and_more.extend_from_slice(&[0xEE; 5000]);
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/pkg"))
+            .and(header("Range", format!("bytes={cut}-").as_str()))
+            .respond_with(ResponseTemplate::new(206).set_body_bytes(tail_and_more))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let release = release_for(&bytes);
+        let part =
+            crate::update::state::with_suffix(&staged_package_path(dir.path(), &release), ".part");
+        std::fs::write(&part, &bytes[..cut]).unwrap();
+        let (u, s, r) = (
+            format!("{}/pkg", server.uri()),
+            dir.path().to_path_buf(),
+            release.clone(),
+        );
+        let got =
+            tokio::task::spawn_blocking(move || download(&u, &s, &r, &plenty, T, &NOT_CANCELLED))
+                .await
+                .unwrap()
+                .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(std::fs::read(got).unwrap(), bytes);
+    }
+
     #[test]
     fn no_download_without_free_space() {
         let bytes = package_bytes();

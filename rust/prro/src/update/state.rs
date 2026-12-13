@@ -302,6 +302,18 @@ mod tests {
         assert!(load(&path).is_err());
     }
 
+    /// A state file that is there but cannot be read (here: a folder in its place) is an
+    /// error — never "no update was started here" — and the commands that change the
+    /// database are refused over it (fail closed).
+    #[test]
+    fn a_state_file_that_cannot_be_read_is_an_error_not_an_absence() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("prro");
+        std::fs::create_dir(state_file_for(&exe)).unwrap();
+        assert!(load(&state_file_for(&exe)).is_err());
+        assert!(gate_for(&exe).is_err());
+    }
+
     /// The file a NEWER version writes (a higher schema, fields this one does not know) is
     /// read as far as this version knows it — so an old program can finish a rollback the
     /// new one started.

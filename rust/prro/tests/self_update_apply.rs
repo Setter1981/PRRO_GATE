@@ -575,6 +575,45 @@ async fn a_new_program_gone_at_the_swap_leaves_no_previous_and_no_copies() {
     assert_eq!(start(&stand).await, Ok(StartAction::Proceed));
 }
 
+/// Without room for the backups (each database twice and a margin) the install does not
+/// begin: nothing is backed up, nothing pre-flighted, nothing swapped. The secure database's
+/// file is made to LOOK as large as the free space — a sparse length, no real bytes.
+#[tokio::test(flavor = "multi_thread")]
+async fn without_room_for_the_backups_the_install_does_not_begin() {
+    let stand = Stand::new().await;
+    std::fs::create_dir_all(&stand.layout.staging_dir).unwrap();
+    let available = prro::update::fetch::available_space(&stand.layout.staging_dir).unwrap();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&stand.layout.secure_db_path)
+        .unwrap()
+        .set_len(available)
+        .unwrap();
+    // A program that would fail its pre-flight: should the install begin, it ends there.
+    let fails = stand.stub("fails", "exit 3");
+    let staged = stand.stage(&fails, prro::update::RUNNING_VERSION, Urgency::Urgent);
+    let outcome = apply::install(
+        &stand.layout,
+        &staged,
+        &stand.options(Duration::from_secs(30), None),
+    )
+    .await;
+    match &outcome {
+        InstallOutcome::NotInstalled(reason) => assert!(
+            reason.contains("not enough free space for the backups"),
+            "{reason}"
+        ),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(stand.exe_bytes(), OLD_PROGRAM);
+    let backups: Vec<_> = std::fs::read_dir(stand.layout.backups_dir())
+        .map(|d| d.filter_map(|e| e.ok()).map(|e| e.path()).collect())
+        .unwrap_or_default();
+    assert!(backups.is_empty(), "{backups:?}");
+    let events = stand.audit_events().await;
+    assert!(!events.iter().any(|e| e == "UPDATE_BACKED_UP"), "{events:?}");
+}
+
 // ─── the rules, again, after the stop ───────────────────────────────────────
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1010,7 +1049,19 @@ async fn a_database_still_held_after_the_stop_hands_over_to_a_fresh_process() {
     serving_round_trip(true).await;
 }
 
+/// A start that confirmed an earlier update (it awaited confirmation, as the program a swap put
+/// in place does) serves, then installs the next update like any start: the install the
+/// operator asked for is carried out — not skipped by a hand-over as if the start had failed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_start_that_confirmed_an_update_installs_the_next_one() {
+    serving_round_trip_from(false, true).await;
+}
+
 async fn serving_round_trip(hold_after_stop: bool) {
+    serving_round_trip_from(hold_after_stop, false).await;
+}
+
+async fn serving_round_trip_from(hold_after_stop: bool, pending_confirmation: bool) {
     use prro::update::controller::UpdateRequest;
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -1074,6 +1125,30 @@ async fn serving_round_trip(hold_after_stop: bool) {
         trust: prro::update::Trust::for_test(vec![public], v("0.0.1"), prro::update::BUILD_TARGET),
         start_lock_wait: Duration::from_secs(5),
     };
+    if pending_confirmation {
+        state::store(
+            &state::state_file_for(&exe),
+            &state::UpdateState {
+                schema_version: state::STATE_SCHEMA_VERSION,
+                phase: Phase::AwaitingConfirmation,
+                from_version: "0.0.1".into(),
+                to_version: "0.0.9".into(),
+                urgency: "urgent".into(),
+                package: None,
+                package_sha256: None,
+                issued_at: None,
+                backup_main: None,
+                backup_secure: None,
+                db_path: db.clone(),
+                secure_db_path: data.join("secure.db"),
+                attempts: 0,
+                db_restored: false,
+                last_result: None,
+                updated_at: String::new(),
+            },
+        )
+        .unwrap();
+    }
     let serving = tokio::spawn({
         let config = config.clone();
         async move { prro::update::serve::serve_gateway(&config, std::future::pending(), options).await }
@@ -1092,6 +1167,15 @@ async fn serving_round_trip(hold_after_stop: bool) {
             serving.await
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    if pending_confirmation {
+        // It confirmed before it served.
+        assert_eq!(
+            state::load(&state::state_file_for(&exe))
+                .unwrap()
+                .map(|s| s.phase),
+            Some(Phase::Confirmed)
+        );
     }
     let checked = prro::runtime::control::call_update(&db, UpdateRequest::Check)
         .await
