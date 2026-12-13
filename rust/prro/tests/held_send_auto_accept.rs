@@ -3119,6 +3119,10 @@ async fn r12_not_accepted_waits_out_the_window_of_a_resend() {
         format!("{refused:?}").contains("still inside its window"),
         "{refused:?}"
     );
+    assert!(
+        format!("{refused:?}").contains("open=false"),
+        "the refusal says the resend was answered (its row is closed): {refused:?}"
+    );
     let wait = wait_named_in(&format!("{refused:?}"));
     assert!(
         (110..=120).contains(&wait),
@@ -3155,6 +3159,10 @@ async fn r12_not_accepted_waits_out_the_window_of_a_resend() {
     assert!(
         format!("{still:?}").contains("still inside its window"),
         "{still:?}"
+    );
+    assert!(
+        format!("{still:?}").contains("open=true"),
+        "the refusal says the resend is still open: {still:?}"
     );
 
     let_the_window_pass(app.db()).await;
@@ -3573,6 +3581,111 @@ async fn r12b_not_accepted_is_allowed_exactly_at_the_end_of_a_resends_window() {
     assert_eq!(
         doc_state_by_lnd(app.db(), 2).await,
         "REQUIRES_MANUAL_RECONCILIATION"
+    );
+}
+
+/// The `document_id` of the `lnd`-th document.
+async fn doc_id_by_lnd(pool: &SqlitePool, lnd: i64) -> prro::db::models::ids::DocumentId {
+    let id: Vec<u8> = sqlx::query_scalar(
+        "SELECT document_id FROM fiscal_documents WHERE fiscal_number = ? AND lnd = ?",
+    )
+    .bind(FN)
+    .bind(lnd)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    prro::db::models::ids::DocumentId::from_bytes(id.as_slice().try_into().unwrap())
+}
+
+/// `transport_trace::newest_send_tx` in its own transaction, as its callers read it.
+async fn newest_send(
+    pool: &SqlitePool,
+    doc: prro::db::models::ids::DocumentId,
+) -> Option<prro::db::repositories::transport_trace::NewestSend> {
+    prro::db::tx::with_immediate(pool, move |tx| {
+        Box::pin(async move {
+            Ok::<_, anyhow::Error>(
+                prro::db::repositories::transport_trace::newest_send_tx(tx, doc).await?,
+            )
+        })
+    })
+    .await
+    .unwrap()
+}
+
+/// `newest_send_tx` — the one read of a document's newest real send, shared by the resend permit
+/// and the operator's not-accepted guard: how many real sends, whether the newest is still OPEN (no
+/// completion), and nothing at all for a document with no real send (a probe is not a send).
+#[tokio::test]
+async fn newest_send_reads_the_newest_real_send_open_or_closed_and_ignores_probes() {
+    let (_dir, app) = boot_app().await;
+    seed_online_register(app.db()).await;
+    let tax = TaxService::new();
+    let (res, _) = accept_first_hold_second(&app, &tax, Send::LostNotTaken).await;
+    let doc = doc_id_by_lnd(app.db(), 2).await;
+
+    // The first send, answered (closed by its record transaction).
+    let n = newest_send(app.db(), doc).await.expect("one real send");
+    assert_eq!((n.sends, n.open), (1, false), "{n:?}");
+
+    // A permit records the next attempt: an OPEN row (no completion yet).
+    let stored = stored_envelope_hash(app.db(), res).await;
+    let _permit = authorize(app.db(), res, stored, 100).await.expect("permitted");
+    let n = newest_send(app.db(), doc).await.expect("two real sends");
+    assert_eq!((n.sends, n.open), (2, true), "{n:?}");
+
+    // The same attempt once completed: closed.
+    let closed = sqlx::query(
+        "UPDATE transport_trace SET completed_at = CURRENT_TIMESTAMP, \
+                wire_call_started_at = CURRENT_TIMESTAMP, \
+                wire_call_finished_at = CURRENT_TIMESTAMP, outcome_kind = 'RETRYABLE_TRANSPORT' \
+         WHERE document_id = ? AND is_probe = 0 AND completed_at IS NULL",
+    )
+    .bind(&doc.as_bytes()[..])
+    .execute(app.db())
+    .await
+    .unwrap()
+    .rows_affected();
+    assert_eq!(closed, 1);
+    let n = newest_send(app.db(), doc).await.expect("two real sends");
+    assert_eq!((n.sends, n.open), (2, false), "{n:?}");
+
+    // A document with no real send: nothing — and a probe row does not make one.
+    let codes: Vec<String> = (0..20).map(|i| format!("code-{i}")).collect();
+    let (_dir2, app) = boot_app().await;
+    seed_online_register(app.db()).await;
+    prro::admin::seed_dps_offline_codes(app.db(), FN, &codes)
+        .await
+        .expect("seed offline codes");
+    prro::admin::go_offline(app.db(), FN, "tax service unreachable")
+        .await
+        .expect("GO_OFFLINE");
+    let tax = TaxService::new();
+    sell(&app, &tax, 1).await.expect("an offline sale");
+    let offline_doc = doc_id_by_lnd(app.db(), 1).await;
+    assert_eq!(newest_send(app.db(), offline_doc).await, None, "no send yet");
+    prro::db::tx::with_immediate(app.db(), move |tx| {
+        Box::pin(async move {
+            prro::db::repositories::transport_trace::allocate_and_insert_tx(
+                tx,
+                offline_doc,
+                prro::db::repositories::transport_trace::NewAttempt {
+                    backend_profile_id: "b".into(),
+                    transport_profile_id: "t".into(),
+                    request_envelope_sha256: [0u8; 32],
+                    is_probe: true,
+                },
+            )
+            .await?;
+            Ok::<_, anyhow::Error>(())
+        })
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        newest_send(app.db(), offline_doc).await,
+        None,
+        "a probe row is not a send"
     );
 }
 
