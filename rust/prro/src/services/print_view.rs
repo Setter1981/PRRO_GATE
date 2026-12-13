@@ -975,8 +975,14 @@ fn service_totals(rows: &[PeriodServiceCash]) -> Result<(i64, i64), PrintViewErr
         .ok_or_else(|| unreadable("a service cash total overflows"))
 }
 
-fn advances(_a: Option<&PeriodCashAdvances>) -> Result<Option<AdvanceTotals>, PrintViewError> {
-    Ok(None)
+fn advances(a: Option<&PeriodCashAdvances>) -> Result<Option<AdvanceTotals>, PrintViewError> {
+    a.map(|a| {
+        Ok(AdvanceTotals {
+            count: u64::try_from(a.count).map_err(|_| unreadable("a negative advance count"))?,
+            sum_kop: a.sum_kop,
+        })
+    })
+    .transpose()
 }
 
 fn z_ref(z: &PeriodZ) -> Result<ZRef, PrintViewError> {
