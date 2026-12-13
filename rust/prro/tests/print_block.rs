@@ -218,6 +218,14 @@ async fn ledger_row(s: &Stand, answer: &Value) -> (Option<String>, String, i64) 
     )
 }
 
+/// An example answer for a reader, in cargo's per-test scratch directory (inside the target
+/// directory): `print_block_<name>.json`.
+fn keep_example(name: &str, answer: &Value) {
+    let path = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("print_block_{name}.json"));
+    std::fs::write(path, serde_json::to_string_pretty(answer).unwrap()).expect("example");
+}
+
 /// The stored UTC instant as Kyiv wall-clock time, `YYYY-MM-DDTHH:MM:SS`.
 fn kyiv_iso(business_ts: &str) -> String {
     let t: DateTime<Utc> = business_ts.parse().expect("business_ts");
@@ -379,6 +387,7 @@ async fn every_issued_kind_carries_its_block_and_a_replay_the_same_block() {
     // An online sale at 29 characters (the 58 mm default) — no `mac` online.
     let sale = post(&r, "?print=1&width=29", &cash_sale("sale")).await;
     let sale_block = check_stamped(&s, &sale, "SALE", Width::PAPER_58.chars()).await;
+    keep_example("sale_online_29", &sale);
     assert_eq!(sale_block["issued_offline"], false);
     let link = sale_block["check_link"].as_str().expect("a sale has a link");
     assert!(link.contains(&format!("id={}&", sale["fiscal_id"].as_str().unwrap())));
@@ -428,7 +437,11 @@ async fn every_issued_kind_carries_its_block_and_a_replay_the_same_block() {
     link_returns_and_drain(&s).await;
     let after = post(&r, "?print=1", &cash_sale("sale-off")).await;
     assert_eq!(after["print"], off["print"], "after the drain: the same block");
-    assert_eq!(fiscal_part(&after), fiscal_part(&off));
+    // (The replay's `document_state` follows the ledger — `ACK` once confirmed; the identity
+    // stays the offline one.)
+    for key in ["document_id", "fiscal_id", "fiscal_ts", "issued_offline"] {
+        assert_eq!(after[key], off[key], "after the drain: {key}");
+    }
 
     // Z: the block and the stored XML as text.
     let zed = post(&r, "?print=1", &z("z")).await;
@@ -491,7 +504,7 @@ async fn a_block_that_cannot_be_built_changes_neither_the_status_nor_the_fiscal_
     assert_eq!(twice["print_error"], "bad_width");
 
     // The stored payload is unreadable: the replay answers as before, `print` is null.
-    sqlx::query("UPDATE fiscal_documents SET payload_json = '{' WHERE lower(hex(document_id)) = ?")
+    sqlx::query("UPDATE fiscal_documents SET payload_json = '{}' WHERE lower(hex(document_id)) = ?")
         .bind(plain["document_id"].as_str().unwrap())
         .execute(s.db())
         .await
@@ -582,10 +595,7 @@ async fn the_reprint_route_prints_by_every_selector_reads_only_and_refuses_the_r
     off_answer["print"] = offv["print"].clone();
     check_stamped(&s, &off_answer, "SALE", 29).await;
     assert_eq!(offv["print"]["issued_offline"], true);
-    eprintln!(
-        "GET offline receipt: {}",
-        serde_json::to_string_pretty(&offv).unwrap()
-    );
+    keep_example("get_offline_receipt", &offv);
 
     // The latest receipt is the offline sale; the latest Z is the Z.
     let (_, last) = get(&r, &format!("{p}?last=1")).await;
@@ -712,20 +722,19 @@ async fn the_same_commands_with_and_without_print_leave_the_same_ledger() {
     let plain = stand_with(false).await;
     let printing = stand_with(false).await;
     let (rp, rq) = (ingress(&plain), ingress(&printing));
-    let script = [
-        open("open"),
-        service_in("svc", 20000),
-        cash_sale("sale"),
-        cash_sale("sale"),
-        x("x"),
-        cash_sale("sale-2"),
-        cash_return("ret", "7000000001"),
-        z("z"),
-        z("z"),
-    ];
-    for cmd in &script {
-        let a = post(&rp, "", cmd).await;
-        let b = post(&rq, "?print=1&width=40", cmd).await;
+    let mut sale_number = String::new();
+    for step in 0..9 {
+        let cmd = match step {
+            0 => open("open"),
+            1 => service_in("svc", 20000),
+            2 | 3 => cash_sale("sale"),
+            4 => x("x"),
+            5 => cash_sale("sale-2"),
+            6 => cash_return("ret", &sale_number),
+            _ => z("z"),
+        };
+        let a = post(&rp, "", &cmd).await;
+        let b = post(&rq, "?print=1&width=40", &cmd).await;
         assert!(a.get("print").is_none(), "{a}");
         assert!(b["print"].is_object(), "{b}");
         if cmd["command_type"] == "X_REPORT" {
@@ -733,6 +742,9 @@ async fn the_same_commands_with_and_without_print_leave_the_same_ledger() {
             assert_eq!(a["cash_on_hand_kop"], b["cash_on_hand_kop"]);
         } else {
             assert_eq!(comparable(&a), comparable(&b), "{cmd}");
+        }
+        if step == 2 {
+            sale_number = a["fiscal_id"].as_str().unwrap().to_string();
         }
     }
     assert_eq!(ledger(&plain).await, ledger(&printing).await);
