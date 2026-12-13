@@ -446,7 +446,7 @@ pub async fn give_back_z_report_number(
     )
     .bind(n)
     .bind(fn_id)
-    .bind(n + 2)
+    .bind(n + 1)
     .execute(&mut **tx)
     .await?
     .rows_affected();
