@@ -2233,7 +2233,8 @@ async fn recover_refused_shift_open(
 /// `Z_REPORT` / `SHIFT_CLOSE` the tax service DEFINITELY refused: the shift was NOT closed
 /// there, so it goes back to `OPENED` in ONE `with_immediate` with a CRITICAL
 /// `SHIFT_BOOT_REFUSED_CLOSE_REOPENED` audit row; the refused document stays `REJECTED`
-/// (D2) and keeps its Z number.  Two shapes:
+/// (D2) and keeps its Z number N, given back to the counter when it is exactly N+1
+/// (`node_state::give_back_z_report_number`).  Two shapes:
 ///   * `REQUIRES_MANUAL_RECONCILIATION` — the pre-fix inline reject arm escalated it
 ///     (edge 12); out through the release seam (the shift row and its projection mirror);
 ///   * `CLOSING` — a crash between the refusal's commit and the inline reopen
@@ -2277,10 +2278,14 @@ async fn recover_refused_close(pool: &SqlitePool, fiscal_number: &str) -> anyhow
             // 2. The shift's newest document: a refused Z / close, no server number.
             // (document_id, lnd, doc_type, state, server_fiscal_no, z_report_number)
             type Newest = (Vec<u8>, i64, String, String, Option<String>, Option<i64>);
+            // ordering-justified: `lnd` is unique per register (ux_fd_fn_lnd(fiscal_number,
+            // lnd)) and the WHERE pins `fiscal_number = ?` — no two rows tie.
             let newest: Option<Newest> = sqlx::query_as(
                 "SELECT document_id, lnd, doc_type, state, server_fiscal_no, z_report_number \
-                 FROM fiscal_documents WHERE shift_id = ? ORDER BY lnd DESC LIMIT 1",
+                 FROM fiscal_documents WHERE fiscal_number = ? AND shift_id = ? \
+                 ORDER BY lnd DESC LIMIT 1",
             )
+            .bind(&fn_owned)
             .bind(&shift_bytes)
             .fetch_optional(&mut **tx)
             .await?;
@@ -2349,6 +2354,16 @@ async fn recover_refused_close(pool: &SqlitePool, fiscal_number: &str) -> anyhow
                 moved == crate::db::repositories::shifts::TransitionOutcome::Applied,
                 "refused-close recovery: {projected}→OPENED did not apply ({moved:?})"
             );
+            // The refused number was never accepted: give it back (counter exactly N+1).
+            let z_number_given_back = match z_report_number {
+                Some(n) => {
+                    crate::db::repositories::node_state::give_back_z_report_number(
+                        tx, &fn_owned, n,
+                    )
+                    .await?
+                }
+                None => false,
+            };
             let payload = serde_json::json!({
                 "fiscal_number": fn_owned,
                 "shift_id": hex_lower(shift_id.as_bytes()),
@@ -2356,6 +2371,7 @@ async fn recover_refused_close(pool: &SqlitePool, fiscal_number: &str) -> anyhow
                 "doc_type": doc_type,
                 "lnd": lnd,
                 "z_report_number": z_report_number,
+                "z_number_given_back": z_number_given_back,
                 "observed_shift_state_pre": projected,
                 "shift_state_post": "OPENED",
                 "branch": "refused_close",

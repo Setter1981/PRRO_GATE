@@ -15,9 +15,10 @@
 //! the Z; a register the pre-fix path already left stuck (and the crash window between
 //! the refusal and the reopen) is recovered at boot; an ambiguous Z keeps today's hold.
 //!
-//! The Z number is NOT given back (operator item 3 stopped: the refused document keeps
-//! its number and `ux_fd_fn_zrn` is unique per register) — the retried Z carries N+1,
-//! pinned below so a later give-back flips it on purpose.
+//! The Z number is given back (operator decision 2026-12-13, option B — no gap): the refused
+//! document keeps its N, the counter goes back from N+1 to N in the reopen's transaction
+//! (guarded: only from exactly N+1), and the retried Z carries the SAME N, which migration 050
+//! allows beside a `REJECTED` document.
 
 mod common;
 
@@ -454,16 +455,17 @@ async fn refused(close: &str, code: i32) -> Refused {
     );
     let shift_id = current.expect("the shift is still the register's");
     assert_eq!(shift_row_state(pool, &shift_id).await, "OPENED");
-    // The refused document keeps its Z number; the counter is not given back (item 3).
+    // The refused document keeps its Z number N; the counter is given back to N (item 3).
     let z_no = doc_at(pool, lnd)
         .await
         .0
         .expect("a Z / close carries a Z number");
-    assert_eq!((z_no, z_next), (2, 3));
+    assert_eq!((z_no, z_next), (2, 2));
     let reopened = audit(pool, "INLINE_Z_REFUSED_SHIFT_REOPENED").await;
     assert_eq!(reopened.len(), 1);
     assert_eq!(reopened[0].0, "WARNING");
     assert!(reopened[0].1.contains(&format!("\"lnd\":{lnd}")));
+    assert!(reopened[0].1.contains("\"z_number_given_back\":true"));
     assert!(reopened[0]
         .1
         .contains(&format!("tax service code {code}: {REFUSAL_TEXT}")));
@@ -488,7 +490,7 @@ async fn refused(close: &str, code: i32) -> Refused {
 
 /// After the refusal the cashier sells on (chained from the unmoved seed) and the
 /// retried Z closes the shift: accepted, its totals include the sale made after the
-/// refusal, and it carries the next Z number (item 3 not implemented).  Boot then finds
+/// refusal, and it carries the refused document's SAME Z number.  Boot then finds
 /// nothing to recover.
 async fn assert_sells_on_and_closes(s: &Refused, close: &str) {
     let pool = s.app.db();
@@ -518,8 +520,9 @@ async fn assert_sells_on_and_closes(s: &Refused, close: &str) {
     );
     assert!(payload.contains("\"sell_count\":2"), "{payload}");
     assert!(payload.contains("\"sum_in_kop\":4000"), "{payload}");
-    // Item 3 stopped: the retry carries N+1, not the refused document's N.
-    assert_eq!((z_no, z_next), (Some(s.z_no + 1), s.z_no + 2));
+    // Item 3: the retry carries the refused document's N (which keeps it), no gap.
+    assert_eq!((z_no, z_next), (Some(s.z_no), s.z_no + 1));
+    assert_eq!(doc_at(pool, s.lnd).await.0, Some(s.z_no));
     assert!(!matches!(
         boot(pool).await,
         BranchOutcome::OrphanShiftResolved { .. }
@@ -653,6 +656,7 @@ async fn stuck(close: &str) -> Refused {
         .await
         .is_empty());
     let z_no = doc_at(pool, lnd).await.0.unwrap();
+    assert_eq!(node(pool).await.4, z_no + 1, "the rolled-back reopen gave nothing back");
     Refused {
         app,
         dps,
@@ -716,11 +720,12 @@ async fn assert_recovered(s: &Refused, close: &str, pre: &str) {
     assert_eq!(current.as_deref(), Some(s.shift_id.as_slice()));
     assert_eq!(shift_row_state(pool, &s.shift_id).await, "OPENED");
     assert_eq!((next_lnd, seed), (s.lnd + 1, s.seed_before.clone()));
-    assert_eq!(z_next, s.z_no + 1, "boot gives no Z number back either");
+    assert_eq!(z_next, s.z_no, "boot gives the refused Z number back");
     let recovered = audit(pool, "SHIFT_BOOT_REFUSED_CLOSE_REOPENED").await;
     assert_eq!(recovered.len(), 1);
     assert_eq!(recovered[0].0, "CRITICAL");
     assert!(recovered[0].1.contains(&format!("\"lnd\":{}", s.lnd)));
+    assert!(recovered[0].1.contains("\"z_number_given_back\":true"));
     assert!(recovered[0]
         .1
         .contains(&format!("\"observed_shift_state_pre\":\"{pre}\"")));
@@ -735,10 +740,9 @@ async fn assert_recovered(s: &Refused, close: &str, pre: &str) {
     let retried = drive(&s.app, &*s.wp, close, "z-2").await;
     assert_eq!((retried.status, retried.code.as_str()), (200, "ACK"));
     assert_eq!(node(pool).await.0, "CLOSED");
-    assert!(doc_at(pool, s.lnd + 2)
-        .await
-        .2
-        .contains("\"sum_in_kop\":4000"));
+    let (retried_z_no, _, retried_payload) = doc_at(pool, s.lnd + 2).await;
+    assert!(retried_payload.contains("\"sum_in_kop\":4000"));
+    assert_eq!(retried_z_no, Some(s.z_no), "the retry carries the same Z number");
 
     assert!(!matches!(
         boot(pool).await,
@@ -786,7 +790,134 @@ async fn crash_between_refusal_and_reopen_is_reopened_at_boot() {
          AND ? IS NOT NULL",
     )
     .await;
+    // Before the reopen the counter still stood at N+1.
+    exec(
+        pool,
+        "UPDATE node_state SET next_z_report_number = next_z_report_number + 1 \
+         WHERE fiscal_number = ?",
+    )
+    .await;
     assert_recovered(&s, "Z_REPORT", "CLOSING").await;
+}
+
+// ── item 3: the Z number given back, and its guard ────────────────────────────
+
+/// Two refusals in a row, then success: every refused document and the accepted Z carry
+/// the same N.
+#[tokio::test]
+async fn two_refusals_in_a_row_then_success_keep_the_number() {
+    let s = refused("Z_REPORT", -16).await;
+    let pool = s.app.db();
+    s.dps.refuse_next(-10);
+    let again = drive(&s.app, &*s.wp, "Z_REPORT", "z-1b").await;
+    assert_eq!((again.status, again.code.as_str()), (422, "FISCAL_REJECTED"));
+    assert_eq!(doc_at(pool, s.lnd + 1).await.0, Some(s.z_no));
+    assert_eq!(node(pool).await.4, s.z_no);
+    let retried = drive(&s.app, &*s.wp, "Z_REPORT", "z-2").await;
+    assert_eq!((retried.status, retried.code.as_str()), (200, "ACK"));
+    let zs: Vec<(String, Option<i64>)> = sqlx::query_as(
+        "SELECT state, z_report_number FROM fiscal_documents \
+         WHERE fiscal_number = ? AND lnd >= ? ORDER BY lnd",
+    )
+    .bind(FN)
+    .bind(s.lnd)
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    let n = Some(s.z_no);
+    assert_eq!(
+        zs,
+        vec![
+            ("REJECTED".to_string(), n),
+            ("REJECTED".to_string(), n),
+            ("ACK".to_string(), n)
+        ]
+    );
+    assert_eq!(node(pool).await.4, s.z_no + 1);
+    prro::db::invariant_scan::assert_clean(pool).await;
+}
+
+/// The guard, inline: the counter moved past N+1 before the reopen read it — nothing is
+/// given back (`z_number_given_back: false`), the retry takes the counter's number.
+#[tokio::test]
+async fn reopen_gives_nothing_back_when_the_counter_is_not_n_plus_1() {
+    let (app, dps, wp) = fresh_harness().await;
+    let pool = app.db();
+    assert_eq!(drive(&app, &*wp, "SHIFT_OPEN", "open").await.status, 200);
+    sqlx::query(
+        "CREATE TRIGGER test_counter_moved AFTER UPDATE OF state ON fiscal_documents \
+         WHEN NEW.state = 'REJECTED' AND NEW.doc_type = 'Z_REPORT' \
+         BEGIN UPDATE node_state SET next_z_report_number = next_z_report_number + 5 \
+           WHERE fiscal_number = NEW.fiscal_number; END",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    dps.refuse_next(-16);
+    let answer = drive(&app, &*wp, "Z_REPORT", "z-1").await;
+    sqlx::query("DROP TRIGGER test_counter_moved")
+        .execute(pool)
+        .await
+        .unwrap();
+    assert_eq!((answer.status, answer.code.as_str()), (422, "FISCAL_REJECTED"));
+    assert_eq!(node(pool).await.0, "OPENED");
+    assert_eq!(doc_at(pool, 2).await.0, Some(1));
+    assert_eq!(node(pool).await.4, 7, "the counter is left where it was");
+    let reopened = audit(pool, "INLINE_Z_REFUSED_SHIFT_REOPENED").await;
+    assert!(reopened[0].1.contains("\"z_number_given_back\":false"));
+    let retried = drive(&app, &*wp, "Z_REPORT", "z-2").await;
+    assert_eq!((retried.status, retried.code.as_str()), (200, "ACK"));
+    assert_eq!(doc_at(pool, 3).await.0, Some(7));
+}
+
+/// The guard, at boot: a stuck register whose counter is not N+1 (here N+2) is reopened
+/// without a give-back; the retry takes the counter's number.
+#[tokio::test]
+async fn boot_gives_nothing_back_when_the_counter_is_not_n_plus_1() {
+    let s = stuck("Z_REPORT").await;
+    let pool = s.app.db();
+    exec(
+        pool,
+        "UPDATE node_state SET next_z_report_number = next_z_report_number + 1 \
+         WHERE fiscal_number = ?",
+    )
+    .await;
+    assert!(matches!(
+        boot(pool).await,
+        BranchOutcome::OrphanShiftResolved {
+            orphans_resolved: 1
+        }
+    ));
+    assert_eq!(node(pool).await.0, "OPENED");
+    assert_eq!(node(pool).await.4, s.z_no + 2);
+    let recovered = audit(pool, "SHIFT_BOOT_REFUSED_CLOSE_REOPENED").await;
+    assert!(recovered[0].1.contains("\"z_number_given_back\":false"));
+    let retried = drive(&s.app, &*s.wp, "Z_REPORT", "z-2").await;
+    assert_eq!((retried.status, retried.code.as_str()), (200, "ACK"));
+    assert_eq!(doc_at(pool, s.lnd + 1).await.0, Some(s.z_no + 2));
+}
+
+/// The guard, at boot: a refused document without a Z number gives nothing back.
+#[tokio::test]
+async fn boot_gives_nothing_back_when_the_refused_document_has_no_number() {
+    let s = stuck("Z_REPORT").await;
+    let pool = s.app.db();
+    sqlx::query("UPDATE fiscal_documents SET z_report_number = NULL WHERE fiscal_number = ? AND lnd = ?")
+        .bind(FN)
+        .bind(s.lnd)
+        .execute(pool)
+        .await
+        .unwrap();
+    assert!(matches!(
+        boot(pool).await,
+        BranchOutcome::OrphanShiftResolved {
+            orphans_resolved: 1
+        }
+    ));
+    assert_eq!(node(pool).await.0, "OPENED");
+    assert_eq!(node(pool).await.4, s.z_no + 1);
+    let recovered = audit(pool, "SHIFT_BOOT_REFUSED_CLOSE_REOPENED").await;
+    assert!(recovered[0].1.contains("\"z_number_given_back\":false"));
 }
 
 /// A `CLOSING` orphan whose newest document is NOT a refused Z (here the Z was aborted

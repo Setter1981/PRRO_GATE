@@ -515,7 +515,8 @@ async fn quarantine_refused_shift_open(
 /// audit row (no network, no crypto inside).  Applies only when the document is that
 /// refused Z / close and the projection still points at its shift in `CLOSING`;
 /// otherwise returns `Ok(false)` and the caller keeps the manual-reconciliation
-/// escalation.  The refused document keeps its Z number; the counter is not given back.
+/// escalation.  The refused document keeps its Z number N, and N is given back to the
+/// counter when it is exactly N+1 ([`node_state::give_back_z_report_number`]).
 async fn reopen_refused_close(
     pool: &SqlitePool,
     fiscal_number: &str,
@@ -567,6 +568,12 @@ async fn reopen_refused_close(
                 moved == crate::db::repositories::shifts::TransitionOutcome::Applied,
                 "reopen: Closing→Opened did not apply ({moved:?})"
             );
+            // The refused number was never accepted: give it back so the retried Z carries
+            // it (no gap) — only when the counter is exactly N+1.
+            let z_number_given_back = match z_report_number {
+                Some(n) => node_state::give_back_z_report_number(tx, &fn_owned, n).await?,
+                None => false,
+            };
             let payload = serde_json::json!({
                 "fiscal_number": fn_owned,
                 "shift_id": hex_encode_lower(shift_id.as_bytes()),
@@ -574,6 +581,7 @@ async fn reopen_refused_close(
                 "doc_type": doc_type,
                 "lnd": lnd,
                 "z_report_number": z_report_number,
+                "z_number_given_back": z_number_given_back,
                 "observed_shift_state_pre": "CLOSING",
                 "shift_state_post": "OPENED",
                 "server_refusal": server_refusal.as_ref().map(|r| r.detail.as_str()),
