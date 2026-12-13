@@ -489,7 +489,7 @@ async fn view_of(
             doc_type: d.doc_type.clone(),
         })
     })?;
-    if false && !printable_state(&d.state, d.offline_origin, d.server_fiscal_no.as_deref()) {
+    if !printable_state(&d.state, d.offline_origin, d.server_fiscal_no.as_deref()) {
         return Err(PrintViewError::NotPrintable(NotPrintable::NotIssued {
             state: d.state.clone(),
         }));
