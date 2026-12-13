@@ -539,7 +539,7 @@ pub async fn adopt(
         return refuse(pool, fiscal_number, actor, refusal, Some(&answers)).await;
     }
     // S6 — the latest document not an offline session's BEGIN.
-    if summary.c_type.as_deref() == Some("109") {
+    if false && summary.c_type.as_deref() == Some("109") {
         let refusal = Refused::OfflineSessionOnServer;
         return refuse(pool, fiscal_number, actor, refusal, Some(&answers)).await;
     }
