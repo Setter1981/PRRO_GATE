@@ -22,9 +22,9 @@ GATEWAY_EXE=… TAP_EXE=/path/to/maria304-tap.exe windows/setup/build.sh   # pre
 | `autostart-on.cmd`, `autostart-off.cmd` | a `.cmd` in the user's Startup folder that starts both at sign-in; no service, no scheduled task, no Administrator rights |
 | `gateway-service-on.cmd`, `gateway-service-off.cmd` | the gateway as a Windows service (`prro.exe service install … --name PrroRehearsalGateway`, then `Start-Service`; `service uninstall`). Ask for Administrator rights themselves. With the service installed `gateway-start.cmd` refuses, the autostart entry starts the mirror only, and the status names the service. See `docs/operations/WINDOWS_SERVICE.md`. |
 | `journal.cmd`, `rehearsal-status.cmd` | counts of the comparison journal; what is set up and running |
-| `maria-tap-on.cmd` | `maria-tap.ps1 -Action On`: asks the Maria-304's address, installs and starts the tap (`windows/maria304-tap`) as the Windows service `PrroMaria304Tap` on `127.0.0.1:9104`; asks for Administrator rights itself |
-| `maria-tap-off.cmd` | `maria-tap.ps1 -Action Off`: stops and removes the tap's service (refused while 1C is connected through it — put 1C's old connection string back first); the spool stays |
-| `maria-tap-status.cmd` | `maria-tap.ps1 -Action Status`: the tap's service and what its heartbeat says |
+| `maria-tap-on.cmd` | `maria-tap.ps1 -Action On`: asks the Maria-304's address, copies the tap (`windows/maria304-tap`) to `%ProgramFiles%\PrroMaria304Tap`, closes its spool folder to all but SYSTEM and Administrators, installs and starts it as the Windows service `PrroMaria304Tap` on `127.0.0.1:9104`; over an installed one: stop, replace the program, start |
+| `maria-tap-off.cmd` | `maria-tap.ps1 -Action Off`: stops and removes the tap's service and its program folder (refused while 1C is connected through it — put 1C's old connection string back first); the spool stays |
+| `maria-tap-status.cmd` | `maria-tap.ps1 -Action Status`: the tap's service and what its heartbeat says (the three ask for Administrator rights themselves, from the script) |
 | `README.txt` | the operator's instructions (Russian) |
 
 The kit's `.ps1` files and `README.txt` are written with a UTF-8 byte-order mark and CRLF by

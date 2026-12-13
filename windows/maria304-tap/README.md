@@ -22,23 +22,30 @@ Everything below is built around that.
 | Byte-transparent | Bytes are copied as read — never re-framed, re-encoded or held back beyond one read; `TCP_NODELAY` on both sockets. The tap never sends the device a byte 1C did not send. |
 | One client at a time | Like the device. A second client while one is served is closed at once (`refused_second_client` in the spool). The next client after the first leaves is served. |
 | The device connection follows 1C's | Opened when 1C connects, closed when 1C leaves — the device's own reconnect cooldown stays the device's. Connect timeout 5 s (`--connect-timeout-ms`); if the device cannot be reached, 1C's connection is closed (what the DLL sees from a dead device). |
-| Ends are passed on | When one side ends its stream, the other side's stream is ended after everything before it was passed on (half-close); an error on one side closes the other. If a side that got the end does not finish its own within 5 s, both are closed, so a silent peer cannot hold the slot. |
-| Recording cannot slow or break forwarding | Bytes are forwarded first; the copy goes to a bounded queue (4096 reads) with a non-blocking `try_send`. Queue full, disk full, folder gone, writer panicked: the RECORD is dropped and counted (`records_dropped`), the bytes still pass. Tested with a writer that takes 1 s per record, a spool that cannot be written, a folder replaced by a file mid-run, a writer that panics. |
-| No password on disk | In the spool only (the device gets the real bytes): the cashier login `UPAS<10-character password><cashier>` with the 10 password bytes as `*`; the system key `SVSL<mode>[<password>]` with its WHOLE payload as `*` (the driver's parser guesses a 4-character password after the mode and nothing in the repository confirms where it ends); and the CRC of either frame, since a 16-bit CRC over a short password gives the password back. The frame's length byte stays, so the frame still reads (as `redacted`). Works when a command, its password or its CRC is split across reads at any byte. |
+| Ends are passed on | When one side ends its stream, the other side's stream is ended after everything before it was passed on (half-close); an error on one side closes the other. After one side's end the other may run on as long as it keeps forwarding; when it has been silent for 5 s, both are closed, so a silent peer cannot hold the slot. A session where neither side ended is never timed out. |
+| Recording cannot slow or break forwarding | Bytes are forwarded first; the copy goes to a bounded queue (4096 reads) with a non-blocking `try_send`. Queue full, disk full, folder gone, writer panicked: the RECORD is dropped and counted (`records_dropped`), the bytes still pass. The writer shares no lock with the forwarding threads (only the channel and atomic counters). Tested with a writer that takes 1 s at each file write, a writer hung at its file write, a spool that cannot be written, a folder replaced by a file mid-run, a writer that panics. |
+| No password on disk | In the spool only (the device gets the real bytes): the cashier login `UPAS<10-character password><cashier>` with the 10 password bytes as `*`; the system key `SVSL<mode>[<password>]` with its WHOLE payload as `*` (the driver's parser guesses a 4-character password after the mode and nothing in the repository confirms where it ends); and ALWAYS the two bytes after such a frame's end — its CRC (a 16-bit CRC over a short password gives the password back), or, in a connection without CRC, the next frame's first two bytes. The scanner does not guess whether CRC is on; it still reads the bytes it hides, so a login that starts right there is hidden too. The frame's length byte stays, so the frame still reads (as `redacted`). Works when a command, its password or what follows is split across reads at any byte. |
+| The listener recovers | 10 failed accepts in a row close the listening socket and bind it again (`listener_reset`); while it cannot be bound the tap retries every 2 s and the heartbeat says `listening: null` with the reason. |
 | Spool survives a crash | One write per line, nothing buffered in the process (a crash loses at most the line being written); `fsync` at most once a second (a power loss can lose what the OS had not written out: about the last second). |
 | Graceful stop | Ctrl+C / SIGTERM in a console, the service manager's stop (or the machine going down) for the service: stop accepting, close both sockets of the connection being served, write what is queued, sync, last heartbeat with `stopped: 1`. Every wait is bounded. Closing the console window is NOT graceful (Windows ends the process right after the notice; at most the last line is lost). |
 
 ## On the register PC
 
-The kit scripts are in `windows/setup` (`maria-tap-on.cmd`, `maria-tap-off.cmd`,
-`maria-tap-status.cmd`, `maria-tap.ps1`), beside `maria304-tap.exe`.
+The kit (`windows/setup/build.sh`) carries `maria304-tap.exe`, `maria-tap.ps1` and
+`maria-tap-on.cmd`, `maria-tap-off.cmd`, `maria-tap-status.cmd`. All three ask for
+Administrator rights themselves (the script elevates itself, so a kit folder whose path holds an
+apostrophe works) and go on in a window of their own.
 
 1. **Note the current connection string** in 1C's fiscal register settings, e.g.
    `tcp://192.168.1.50:9100`. That `HOST:PORT` is the device's address.
-2. **Install** — `maria-tap-on.cmd` (asks for Administrator rights itself). It asks for the
-   device's address, registers the tap as a Windows service `PrroMaria304Tap` (starts with
-   Windows, restarted by the service manager 5 s after a crash, 5 s again, then 30 s), starts
-   it and waits until it listens on `127.0.0.1:9104`.
+2. **Install** — `maria-tap-on.cmd`. It asks for the device's address, copies the program to
+   `%ProgramFiles%\PrroMaria304Tap` (the service runs as SYSTEM: never from a folder users can
+   write), makes `%ProgramData%\PrroMaria304Tap` readable by SYSTEM and Administrators only
+   (owner Administrators, no inherited rights), registers the Windows service
+   `PrroMaria304Tap` (starts with Windows; restarted by the service manager 5 s after a crash or
+   an exit with an error, 5 s again, then 30 s), starts it and waits until it listens on
+   `127.0.0.1:9104`. Run again over an installed tap it updates the program: stop, replace,
+   start (the device address stays; to change it: off, then on).
 3. **Switch 1C**: change the connection string to `tcp://127.0.0.1:9104` and reconnect the
    register in 1C. Then do something that reaches the device without a fiscal effect (the
    register's connection check or status in 1C).
@@ -47,12 +54,13 @@ The kit scripts are in `windows/setup` (`maria-tap-on.cmd`, `maria-tap-off.cmd`,
 
 **Rollback = put the old connection string back in 1C** (`tcp://192.168.1.50:9100`) and
 reconnect. That alone takes the tap out of the path. Then `maria-tap-off.cmd` removes the
-service (it refuses while 1C is connected through the tap; `maria-tap.ps1 -Action Off -Force`
-overrides). The spool stays.
+service and `%ProgramFiles%\PrroMaria304Tap` (it refuses while 1C is connected through the tap;
+`maria-tap.ps1 -Action Off -Force` overrides). The spool stays.
 
 **The spool holds real receipts** (goods, sums, cashier names, card data the DLL sends). It
-stays on the register PC: `%ProgramData%\PrroMaria304Tap\spool`. Do not copy it into this
-repository, a ticket or a chat. One tap per spool folder.
+stays on the register PC: `%ProgramData%\PrroMaria304Tap\spool`, readable by administrators
+only. Do not copy it into this repository, a ticket or a chat. One tap per spool folder. A
+`service install` typed by hand does not close the folder — the script does.
 
 ## Commands
 
@@ -122,7 +130,7 @@ own fields:
 | `device`, `spool` | as configured |
 | `connected`, `current_conn` | 1C connected now, and its connection number |
 | `counters` | `connections` (served), `refused_second_client`, `device_unreachable`, `bytes_c2d`, `bytes_d2c`, `records_written`, `records_dropped`, `heartbeat_writes_failed`; gauges `connected`, `stopped` |
-| `last_errors` | the newest 20, oldest first: `listen_failed`, `accept_failed`, `device_unreachable`, `spool_write_failed` (once per run of failures), `spool_file_vanished`, `writer_panicked`, `recorder_panicked`, `session_failed` |
+| `last_errors` | the newest 20, oldest first: `listen_failed`, `accept_failed` (once per run of failures), `listener_reset`, `device_unreachable`, `spool_write_failed` (once per run of failures), `spool_file_vanished`, `writer_panicked`, `recorder_panicked`, `session_failed` |
 
 ## Build and test
 
@@ -166,7 +174,27 @@ target, release exe); it has not been run on Windows.
   the device's 3-second reconnect cooldown seen through the tap, keep-alives or idle timeouts
   on either side;
 - the Windows service on a real service manager (install, start, stop, restart after a
-  crash, PRESHUTDOWN), and the kit scripts with a real UAC prompt;
+  crash or an exit with an error, PRESHUTDOWN), the kit script on Windows (copy to Program
+  Files, the folder's ACL, update over an installed service, removal) and its self-elevation
+  through a real UAC prompt;
 - whether, on Windows, shutting a socket down wakes a read blocked on it in another thread
   (the stop and the grace rely on it on Linux; on Windows a thread that does not wake is
-  left behind and the slot is freed anyway).
+  left behind and the slot is freed anyway);
+- a real listener failure (`EMFILE` and the like): the close-and-bind-again path is tested
+  with injected accept and bind failures only.
+
+Known behaviour, left as it is for now:
+
+- **"Accepted, then closed" instead of "refused".** When the device cannot be reached — or
+  is busy with a previous connection, or a second client arrives while one is served — 1C's
+  TCP connection to the tap has already been accepted by the time the tap knows, so the DLL
+  sees a connection that opens and closes at once, where without the tap it would have seen
+  the connection refused. How the DLL reports the two may differ (not verified).
+- **No waiting for the slot.** A client arriving while the previous connection is still
+  finishing (its other half inside the 5 s grace) is refused at once rather than held until
+  the slot frees.
+- **No quiet-period stop.** A stop (service stop, Ctrl+C) closes the connection being served
+  at once, even in the middle of a receipt; it does not wait for a pause in the traffic.
+- **A device silent longer than the grace after 1C half-closed** is cut: the grace restarts
+  with every forwarded byte, not while nothing moves. (The DLL is not known to half-close at
+  all.)
