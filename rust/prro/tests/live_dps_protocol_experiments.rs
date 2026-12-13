@@ -1829,6 +1829,91 @@ fn rounding_caps(exp: RoundingExp) -> (u32, u32) {
     (PREFLIGHT_RPCS + docs + CLOSING_RPCS, docs + 1)
 }
 
+// ─── E40 pure helpers ───────────────────────────────────────────────────────
+
+/// E40's planned messages (with the END retry): what, signed by, chained from.
+fn e40_plan(code_request: bool) -> Vec<(&'static str, &'static str, &'static str)> {
+    let mut plan = vec![
+        ("statusRro", "key 1 (read)", "-"),
+        ("lastChk", "key 1 (read)", "-"),
+    ];
+    if code_request {
+        plan.push((
+            "T=112 code request, SIZE 2",
+            "key 1",
+            "the server's tip; an EMPTY <MAC> on a register with no document",
+        ));
+        plan.push(("lastChk (the request is the tip now)", "key 1 (read)", "-"));
+    }
+    plan.extend([
+        (
+            "SHIFT_OPEN, DI 0",
+            "key 1",
+            "the server's tip (an EMPTY <MAC> if the register has no document)",
+        ),
+        ("SALE 1.00 cash, DI 1", "key 1", "H(shift open)"),
+        ("offline BEGIN, DI 2, code 1", "key 1", "H(sale)"),
+        ("offline SALE 1.00 cash, DI 3, code 2", "key 1", "H(BEGIN)"),
+        ("END, DI 4, bare <MAC>", "KEY 2", "H(offline sale)"),
+        (
+            "END again, DI 4 — only if the first END was refused",
+            "key 1",
+            "H(offline sale)",
+        ),
+        ("SALE 1.00 cash, DI 5", "key 1", "H(END)"),
+        ("Z, DI 6, 3 sales / 3.00 cash", "key 1", "H(sale)"),
+    ]);
+    plan
+}
+
+/// E40's message cap: the planned run (with the END retry) + 2 for a closing after an
+/// unexpected answer (`lastChk` + a Z; an END instead of a document already counted).
+fn e40_cap(code_request: bool) -> u32 {
+    e40_plan(code_request).len() as u32 + 2
+}
+/// E40: the 8 planned `sendChkV2` (shift open … Z) + one closing Z.
+const E40_DOC_CAP: u32 = 9;
+
+/// What the preflight's `lastChk` says about the register's history.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RegisterHistory {
+    /// No document at all: the first document carries an empty previous hash.
+    NoDocument,
+    /// A readable last document.
+    Documents,
+    /// Something came back that cannot be read: refuse.
+    Unreadable,
+}
+
+/// `last`: `Ok((length of the returned signed bytes, content readable))` or the error.
+fn register_history(last: Result<(usize, bool), &str>) -> RegisterHistory {
+    match last {
+        Ok((0, _)) => RegisterHistory::NoDocument,
+        Ok((_, true)) => RegisterHistory::Documents,
+        Ok((_, false)) => RegisterHistory::Unreadable,
+        Err(e) if e.contains("NotFound") => RegisterHistory::NoDocument,
+        Err(_) => RegisterHistory::Unreadable,
+    }
+}
+
+/// What the server's last document says is open: `(shift, offline session)`; `None` when
+/// it cannot be read.  A Z closes the shift; a code request is never inside a shift here
+/// (E40 requests codes before opening); an END closes the session, the shift stays; a
+/// BEGIN or any document carrying `<MAC ID>` means the session is open.
+fn open_from_last(data_sign_len: usize, summary: Option<&DocSummary>) -> Option<(bool, bool)> {
+    let Some(s) = summary else {
+        return (data_sign_len == 0).then_some((false, false));
+    };
+    if s.z_no.is_some() || s.c_type.as_deref() == Some("112") {
+        return Some((false, false));
+    }
+    match s.c_type.as_deref() {
+        Some("110") => Some((true, false)),
+        Some("109") => Some((true, true)),
+        _ => Some((true, s.mac_id.is_some())),
+    }
+}
+
 // ─── Live runtime ───────────────────────────────────────────────────────────
 
 fn env(name: &str) -> Option<String> {
@@ -1945,6 +2030,8 @@ struct LastDoc {
     id: String,
     tip: Option<[u8; 32]>,
     summary: Option<DocSummary>,
+    /// Length of the returned document's signed bytes: 0 = the register has no document.
+    data_sign_len: usize,
 }
 
 struct SaleRec {
@@ -2000,6 +2087,8 @@ struct Run {
     docs_sent: u32,
     /// The fields of the last LEFT line (E28 repeats them on its final line).
     last_left: String,
+    /// The answer to the last document sent by `send_doc`, verbatim (code and text).
+    last_answer: String,
 }
 
 impl Run {
@@ -2078,6 +2167,7 @@ impl Run {
             doc_cap: None,
             docs_sent: 0,
             last_left: String::new(),
+            last_answer: String::new(),
         })
     }
 
@@ -2239,6 +2329,7 @@ impl Run {
                     ("ts", s.ts.clone().unwrap_or_default()),
                 ]);
                 Ok(LastDoc {
+                    data_sign_len: ack.data_sign.len(),
                     id: ack.id,
                     tip,
                     summary,
@@ -2598,6 +2689,7 @@ impl Run {
         if b.kind == "SALE" {
             self.record_sale(b, &out);
         }
+        self.last_answer = answer_summary(&out.answer);
         match out.answer {
             Answer::Ok(_) => {
                 self.expected_tip = Some(b.unsigned_sha);
@@ -5816,6 +5908,357 @@ async fn live_e38_total_differs_from_lines() {
     run_rounding("live_e38_total_differs_from_lines", RoundingExp::E38).await;
 }
 
+// ─── E40 — an END signed by an ordinary non-opener, inside an open shift ────
+
+impl Run {
+    /// E40's preflight.  A register with NO document is allowed (its first document then
+    /// carries an empty previous hash; `statusRro` failing is tolerated only there — a new
+    /// register was seen to answer it with a transport error); a register WITH documents
+    /// needs `PRRO_LIVE_EXPERIMENT_Z_NO` and passes the usual checks.  Returns whether the
+    /// register has no document.  Panics — before anything fiscal is sent — otherwise.
+    async fn preflight_e40(&mut self) -> bool {
+        let refuse = |run: &mut Run, why: String| -> ! {
+            run.note(&[("event", "REFUSED".into()), ("detail", why.clone())]);
+            panic!("{} REFUSED (nothing fiscal sent): {why}", run.name)
+        };
+        let status = self.status("preflight").await;
+        let last = self.last("preflight").await;
+        let history = register_history(match &last {
+            Ok(l) => Ok((l.data_sign_len, l.tip.is_some() && l.summary.is_some())),
+            Err(e) => Err(e.as_str()),
+        });
+        match (&status, history) {
+            (_, RegisterHistory::Unreadable) => {
+                refuse(self, "the last document cannot be read".into())
+            }
+            (Ok(s), _) if s.open_shift || !s.online => refuse(
+                self,
+                format!(
+                    "the server reports open_shift={} online={}",
+                    s.open_shift, s.online
+                ),
+            ),
+            (Err(e), RegisterHistory::Documents) => {
+                refuse(self, format!("statusRro failed: {e}"))
+            }
+            _ => {}
+        }
+        let z_env = env(ENV_Z_NO);
+        if history == RegisterHistory::NoDocument {
+            self.expected_tip = None;
+            // So that a code request, if any, is local number 1.
+            self.server_last_di = Some(0);
+            self.server_online = status.as_ref().ok().map(|s| s.online);
+            self.z_number = match z_env.as_deref().map(|v| v.trim().parse::<u32>()) {
+                None => 1,
+                Some(Ok(n)) if n >= 1 => n,
+                Some(_) => refuse(self, format!("{ENV_Z_NO} must be a positive number")),
+            };
+            self.note(&[
+                ("event", "PREFLIGHT_OK".into()),
+                ("register", "NO DOCUMENT: the first document carries an empty <MAC>".into()),
+                ("status_read", status.as_ref().map(|_| "ok").unwrap_or("failed (tolerated)").into()),
+                (
+                    "tn_check",
+                    "none possible (no document to compare the taxpayer code with)".into(),
+                ),
+                ("z_number", self.z_number.to_string()),
+            ]);
+            return true;
+        }
+        // A register with documents: the usual checks, and the Z number must be given.
+        let (Ok(l), Ok(s)) = (&last, &status) else {
+            refuse(self, "internal: the reads are missing".into())
+        };
+        let summary = l.summary.clone().unwrap_or_default();
+        let problems = preflight_problems(
+            false,
+            s.open_shift,
+            s.online,
+            Some(&summary),
+            &self.fiscal_number,
+            &self.tn,
+        );
+        if !problems.is_empty() {
+            refuse(self, problems.join("; "));
+        }
+        self.z_number = match z_env.as_deref().map(|v| v.trim().parse::<u32>()) {
+            Some(Ok(n)) if n >= 1 => n,
+            _ => refuse(
+                self,
+                format!("the register has documents: {ENV_Z_NO} is required"),
+            ),
+        };
+        self.expected_tip = l.tip;
+        self.server_last_di = summary.di;
+        self.server_last_ts = summary.ts.clone();
+        self.server_online = Some(s.online);
+        self.server_last_id = Some(l.id.clone());
+        self.note(&[
+            ("event", "PREFLIGHT_OK".into()),
+            ("register", "has documents".into()),
+            ("tip", hex_opt(self.expected_tip)),
+            ("server_last_di", summary.di.map(|d| d.to_string()).unwrap_or_default()),
+            ("z_number", self.z_number.to_string()),
+        ]);
+        false
+    }
+}
+
+/// What E40 recorded, for its LEFT and VERDICT lines.
+#[derive(Default)]
+struct E40Rec {
+    /// Per step: `what: answer`.
+    steps: Vec<String>,
+    end_key2: String,
+    end_key1: String,
+    end_key1_refused: bool,
+    sale_after_end: String,
+    z_answer: String,
+    z_id: Option<String>,
+}
+
+/// One Z by key 1 from the accepted sales, chained from our tip, next local number.
+async fn e40_z(run: &mut Run, rec: &mut E40Rec, label: &str) -> Result<Sent, String> {
+    let (sum_kop, sell_count) = run.z_totals(None);
+    let z = DocKind::Z {
+        z_no: run.z_number,
+        sum_kop,
+        sell_count,
+    };
+    let b = run.next_doc(z, None).await?;
+    let out = run.send(label, &b).await?;
+    rec.z_answer = answer_summary(&out.answer);
+    rec.steps.push(format!("{label}: {}", rec.z_answer));
+    Ok(match out.answer {
+        Answer::Ok(ack) => {
+            rec.z_id = Some(ack.id);
+            Sent::Accepted
+        }
+        Answer::Refused { .. } => Sent::Refused,
+        Answer::Other(_) => Sent::Unknown,
+    })
+}
+
+async fn e40_step(run: &mut Run, rec: &mut E40Rec, label: &str, b: &Built) -> Result<Sent, String> {
+    let sent = run.send_doc(label, b).await?;
+    rec.steps.push(format!("{label}: {}", run.last_answer));
+    Ok(sent)
+}
+
+async fn e40_body(run: &mut Run, source: CodesSource, rec: &mut E40Rec) -> Result<(), String> {
+    // 1. Codes: given, or ONE request for 2 — before the shift, as E2 / E3a / E13 did.
+    let codes = match source {
+        CodesSource::Given(c) => c,
+        CodesSource::Request(_) => run.request_codes(2, 2).await?,
+    };
+    rec.steps.push(format!("codes: {}", codes.join(",")));
+    // 2. Shift open (key 1).
+    run.open_shift().await?;
+    rec.steps.push("SHIFT_OPEN (key 1): accepted".into());
+    // 3. Online sale (key 1).
+    let s1 = run.next_doc(DocKind::Sale, None).await?;
+    let sent = e40_step(run, rec, "E40 online sale (key 1)", &s1).await?;
+    expect(sent, "the online sale")?;
+    // 4. Offline BEGIN + offline sale (key 1), chained as the gateway chains.
+    let begin = run
+        .next_doc(DocKind::Begin, Some(codes[0].clone()))
+        .await?;
+    let sent = e40_step(run, rec, "E40 offline BEGIN (key 1)", &begin).await?;
+    expect(sent, "BEGIN")?;
+    let o1 = run
+        .next_doc(DocKind::Sale, Some(codes[1].clone()))
+        .await?;
+    let sent = e40_step(run, rec, "E40 offline sale (key 1)", &o1).await?;
+    expect(sent, "the offline sale")?;
+    // 5. END signed by KEY 2 — an ordinary cashier who did not open the shift.
+    let end2 = next_doc_signed(run, Signer::Key2, DocKind::End, None).await?;
+    let sent = e40_step(
+        run,
+        rec,
+        "E40 END signed by key 2 (ordinary cashier, not the opener)",
+        &end2,
+    )
+    .await?;
+    rec.end_key2 = run.last_answer.clone();
+    run.note(&[
+        ("event", "E40_END_BY_KEY2".into()),
+        ("result", format!("{sent:?}")),
+        ("answer", rec.end_key2.clone()),
+    ]);
+    match sent {
+        Sent::Accepted => {}
+        Sent::Unknown => return Err("the END by key 2: no clear answer".into()),
+        Sent::Refused => {
+            // 6. Recovery: the same END signed by key 1.
+            let end1 = run.next_doc(DocKind::End, None).await?;
+            let sent = e40_step(run, rec, "E40 END again, signed by key 1 (recovery)", &end1)
+                .await?;
+            rec.end_key1 = run.last_answer.clone();
+            if sent != Sent::Accepted {
+                rec.end_key1_refused = sent == Sent::Refused;
+                return Err("the END by key 1 was not accepted either".into());
+            }
+        }
+    }
+    // 7. An online sale: the session is closed at the server.
+    let s2 = run.next_doc(DocKind::Sale, None).await?;
+    let sent = e40_step(run, rec, "E40 online sale after the END (key 1)", &s2).await?;
+    rec.sale_after_end = run.last_answer.clone();
+    expect(sent, "the online sale after the END")?;
+    // 8. Z (key 1).
+    let sent = e40_z(run, rec, "E40 Z (key 1)").await?;
+    expect(sent, "the Z")
+}
+
+/// After the body: if our Z did not close the shift, close it from what the SERVER holds —
+/// `lastChk`; an END by key 1 if a session is open (never one already refused); a Z.
+/// Returns whether the register is left closed, and the LEFT fields.
+async fn e40_close(run: &mut Run, rec: &mut E40Rec) -> (bool, &'static str, Option<String>) {
+    if let Some(id) = rec.z_id.clone() {
+        return (true, "CLOSED by the experiment's Z (from its answer)", Some(id));
+    }
+    if !run.shift_open_sent {
+        return (true, "CLOSED (no shift was opened)", None);
+    }
+    let Ok(l) = run.last("E40 closing: what the server holds").await else {
+        return (false, "UNKNOWN (lastChk failed)", None);
+    };
+    let last_id = Some(l.id.clone());
+    let Some((shift_open, session_open)) = open_from_last(l.data_sign_len, l.summary.as_ref())
+    else {
+        return (false, "UNKNOWN (the last document cannot be read)", last_id);
+    };
+    if !shift_open {
+        return (true, "CLOSED (the server's last document is not inside a shift)", last_id);
+    }
+    run.expected_tip = l.tip;
+    run.last_accepted_di = l.summary.as_ref().and_then(|s| s.di);
+    if session_open {
+        if rec.end_key1_refused {
+            return (false, "OPEN, offline session OPEN (both ENDs refused)", last_id);
+        }
+        let Ok(end) = run.next_doc(DocKind::End, None).await else {
+            return (false, "OPEN, offline session OPEN (END not built)", last_id);
+        };
+        if !matches!(
+            e40_step(run, rec, "E40 closing: END (key 1)", &end).await,
+            Ok(Sent::Accepted)
+        ) {
+            return (false, "OPEN, offline session OPEN (closing END refused)", last_id);
+        }
+    }
+    match e40_z(run, rec, "E40 closing: Z (key 1)").await {
+        Ok(Sent::Accepted) => (true, "CLOSED by the closing Z", rec.z_id.clone()),
+        _ => (false, "OPEN (the closing Z was not accepted)", last_id),
+    }
+}
+
+/// **E40 — an offline session END signed by an ORDINARY cashier who did NOT open the shift,
+/// inside the still-open shift.**  (E11's END came after the shift's own offline Z, with
+/// the shift already closed — it does not answer this.)
+///
+/// Keys: key 1 = `PRRO_LIVE_DPS_JKS_PATH`/`_PASS` opens the shift and signs every document
+/// but one, and every read; key 2 = `PRRO_LIVE_EXPERIMENT_KEY2_PATH`/`_PASS` (required,
+/// refused if unopenable, certificate-less or the same key) signs ONLY the END.  Key 2 must
+/// be an ORDINARY cashier of the register: the test does not check the role.
+///
+/// Register: meant for one with NO document yet (its first document then carries an
+/// empty `<MAC>`; `statusRro` failing is tolerated only then); a register with documents
+/// needs `PRRO_LIVE_EXPERIMENT_Z_NO`, else REFUSED.  Codes: `PRRO_LIVE_EXPERIMENT_OFFLINE_
+/// CODES` (≥2) or `PRRO_LIVE_EXPERIMENT_ALLOW_CODE_REQUEST=1` (ONE request for 2, before
+/// the shift — so on a register with no document the request is the first document).
+///
+/// Messages, in order ([`e40_plan`]; 12 with the code request, 10 without):
+/// `statusRro`, `lastChk`; [T=112 SIZE 2 + `lastChk`]; SHIFT_OPEN (key 1); online sale 1.00
+/// (key 1); offline BEGIN (key 1, code 1); offline sale 1.00 (key 1, code 2); **END signed by
+/// key 2** (bare `<MAC>` = H(offline sale)), answer logged verbatim (`E40_END_BY_KEY2`); only
+/// if refused: the same END by key 1; online sale 1.00 (key 1); Z (key 1, the accepted sales,
+/// 3.00 cash).  Cap 14 / 12 messages and 9 documents: the plan + 2 for a closing after an
+/// unexpected answer.  The first unexpected answer (other than the END by key 2) stops the
+/// documents; then `lastChk` and, from what the server holds, an END by key 1 if a session
+/// is open (never one key 1 already had refused) and a Z.
+#[tokio::test]
+#[ignore = "LIVE tax-service experiment: --features live-dps, --ignored, PRRO_LIVE_DPS=1, PRRO_LIVE_EXPERIMENT=<test name>"]
+async fn live_e40_end_by_ordinary_non_opener() {
+    let Some(mut run) = Run::arm("live_e40_end_by_ordinary_non_opener") else {
+        return;
+    };
+    let source = codes_source_env(2);
+    let request = matches!(source, CodesSource::Request(_));
+    run.load_key2();
+    run.doc_cap = Some(E40_DOC_CAP);
+    run.connect(e40_cap(request)).await;
+    let no_document = run.preflight_e40().await;
+    for (i, (what, key, chain)) in e40_plan(request).iter().enumerate() {
+        run.note(&[
+            ("event", "E40_PLAN".into()),
+            ("n", (i + 1).to_string()),
+            ("message", (*what).into()),
+            ("signed_by", (*key).into()),
+            ("chained_from", (*chain).into()),
+        ]);
+    }
+    run.note(&[
+        ("event", "E40_KEYS".into()),
+        ("key1_ski", run.ski1.clone()),
+        ("key2_ski", run.ski2.clone().unwrap_or_default()),
+        ("register_without_document", no_document.to_string()),
+    ]);
+    let mut rec = E40Rec::default();
+    let body = AssertUnwindSafe(e40_body(&mut run, source, &mut rec))
+        .catch_unwind()
+        .await;
+    let body_outcome = match &body {
+        Ok(Ok(())) => "completed".to_string(),
+        Ok(Err(e)) => format!("stopped: {e}"),
+        Err(_) => "panicked".to_string(),
+    };
+    run.note(&[("event", "BODY".into()), ("outcome", body_outcome.clone())]);
+    let (closed, state, last_id) = e40_close(&mut run, &mut rec).await;
+    run.note(&[
+        ("event", "LEFT".into()),
+        ("shift", state.into()),
+        ("z_number", run.z_number.to_string()),
+        ("last_fiscal_id", last_id.clone().unwrap_or_default()),
+        ("messages_used", format!("{}/{}", run.rpcs, run.cap)),
+        ("documents_sent", format!("{}/{E40_DOC_CAP}", run.docs_sent)),
+    ]);
+    run.note(&[
+        ("event", "E40_VERDICT".into()),
+        ("end_by_key2", rec.end_key2.clone()),
+        (
+            "end_by_key1",
+            if rec.end_key1.is_empty() {
+                "-".into()
+            } else {
+                rec.end_key1.clone()
+            },
+        ),
+        ("sale_after_end", rec.sale_after_end.clone()),
+        ("z", rec.z_answer.clone()),
+        ("register", if closed { "CLOSED" } else { "NOT CLOSED" }.into()),
+        ("steps", rec.steps.join(" | ")),
+    ]);
+    if !closed {
+        let (sum, count) = run.z_totals(None);
+        run.note(&[
+            ("event", "REGISTER_NOT_CLOSED".into()),
+            ("state", state.into()),
+            (
+                "close_by_hand",
+                format!(
+                    "{ENV_EXPERIMENT}=live_close_leftover_shift {ENV_Z_NO}={} {ENV_Z_SUM_KOP}={sum} \
+                     {ENV_Z_SELL_COUNT}={count}",
+                    run.z_number
+                ),
+            ),
+        ]);
+    }
+    assert!(closed, "E40: the register is NOT confirmed closed ({state})");
+    assert!(matches!(body, Ok(Ok(()))), "E40: body {body_outcome}");
+}
+
 // ─── Cleanup — close a shift an experiment left open ────────────────────────
 
 /// **Cleanup — close a shift left open by an experiment.**  Not an experiment.
@@ -6648,6 +7091,51 @@ fn rounding_caps_modes_and_verdict() {
         v,
         "E35: a: OK(id=x) | Z under test: OK(id=y) | Z after it: - | register CLOSED"
     );
+}
+
+#[test]
+fn e40_plan_and_caps() {
+    let with_request = e40_plan(true);
+    let without = e40_plan(false);
+    assert_eq!((with_request.len(), without.len()), (12, 10));
+    assert_eq!((e40_cap(true), e40_cap(false)), (14, 12));
+    assert_eq!(E40_DOC_CAP, 9);
+    // Exactly one message is signed by key 2: the END.
+    let by_key2: Vec<_> = with_request.iter().filter(|m| m.1 == "KEY 2").collect();
+    assert_eq!(by_key2.len(), 1);
+    assert!(by_key2[0].0.starts_with("END"));
+    // The order: reads, the code request (if any), shift open, …, Z last.
+    assert_eq!(with_request[2].0, "T=112 code request, SIZE 2");
+    assert!(with_request[4].0.starts_with("SHIFT_OPEN"));
+    assert!(without[2].0.starts_with("SHIFT_OPEN"));
+    assert!(with_request.last().unwrap().0.starts_with("Z"));
+    // The 8 documents of the plan fit the document cap with one closing Z to spare.
+    let docs = without.iter().filter(|m| !m.1.contains("read")).count() as u32;
+    assert_eq!(docs + 1, E40_DOC_CAP);
+}
+
+#[test]
+fn e40_register_history_and_what_is_open() {
+    assert_eq!(register_history(Ok((0, false))), RegisterHistory::NoDocument);
+    assert_eq!(register_history(Ok((2780, true))), RegisterHistory::Documents);
+    assert_eq!(register_history(Ok((40, false))), RegisterHistory::Unreadable);
+    assert_eq!(register_history(Err("NotFound")), RegisterHistory::NoDocument);
+    assert_eq!(register_history(Err("Transport(\"x\")")), RegisterHistory::Unreadable);
+    let doc = |c: Option<&str>, z: Option<u32>, mac_id: Option<&str>| DocSummary {
+        c_type: c.map(str::to_string),
+        z_no: z,
+        mac_id: mac_id.map(str::to_string),
+        ..DocSummary::default()
+    };
+    assert_eq!(open_from_last(0, None), Some((false, false)));
+    assert_eq!(open_from_last(100, None), None);
+    assert_eq!(open_from_last(1, Some(&doc(None, Some(3), None))), Some((false, false)));
+    assert_eq!(open_from_last(1, Some(&doc(Some("112"), None, None))), Some((false, false)));
+    assert_eq!(open_from_last(1, Some(&doc(Some("108"), None, None))), Some((true, false)));
+    assert_eq!(open_from_last(1, Some(&doc(Some("0"), None, None))), Some((true, false)));
+    assert_eq!(open_from_last(1, Some(&doc(Some("109"), None, Some("c")))), Some((true, true)));
+    assert_eq!(open_from_last(1, Some(&doc(Some("0"), None, Some("c")))), Some((true, true)));
+    assert_eq!(open_from_last(1, Some(&doc(Some("110"), None, None))), Some((true, false)));
 }
 
 #[test]
