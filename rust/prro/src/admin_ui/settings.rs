@@ -551,20 +551,7 @@ pub(super) async fn scheduled_z_post(
 pub const PRINT_SETTINGS_AUDIT_EVENT: &str = "ADMIN_FN_PRINT_SETTINGS_SET";
 
 fn footer_error_text(e: print_settings::FooterError) -> String {
-    use print_settings::FooterError as E;
-    match e {
-        E::TooManyLines => format!(
-            "Текст унизу чека — не більше {} рядків.",
-            print_settings::FOOTER_MAX_LINES
-        ),
-        E::LineTooLong { line } => format!(
-            "Рядок {line} тексту внизу чека довший за {} символів.",
-            print_settings::FOOTER_MAX_LINE_CHARS
-        ),
-        E::ControlCharacter { line } => {
-            format!("Рядок {line} тексту внизу чека містить службовий символ (табуляцію тощо).")
-        }
-    }
+    "xyzzy".into()
 }
 
 /// `POST /kasa/:fn/nalashtuvannia/druk` — the register's print settings (receipt printing B1):
