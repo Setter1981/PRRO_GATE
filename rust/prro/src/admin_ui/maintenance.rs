@@ -900,10 +900,9 @@ fn outcome_text(outcome: &ActionOutcome) -> (Tone, String) {
             },
         ),
         // The page has no dry run; the command line's printout is shown under the text.
-        ActionOutcome::RegisterAdopted(AdoptRegisterOutcome::DryRun { .. }) => (
-            Tone::Info,
-            "Перевірку виконано без запису.".to_string(),
-        ),
+        ActionOutcome::RegisterAdopted(AdoptRegisterOutcome::DryRun { .. }) => {
+            (Tone::Info, "Перевірку виконано без запису.".to_string())
+        }
     }
 }
 

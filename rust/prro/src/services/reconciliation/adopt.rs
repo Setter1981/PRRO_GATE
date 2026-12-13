@@ -101,7 +101,10 @@ pub fn bounded_number(raw: &str) -> String {
 /// A word taken from another program's document (its kind): printable ASCII only, at most 32
 /// characters.
 fn bounded_word(raw: &str) -> String {
-    raw.chars().filter(char::is_ascii_graphic).take(32).collect()
+    raw.chars()
+        .filter(char::is_ascii_graphic)
+        .take(32)
+        .collect()
 }
 
 /// The tax service the adoption asks: its channel, the register's signed query blob, and the
@@ -485,9 +488,7 @@ impl DryRun {
     /// question not answered.
     pub fn exit_code(&self) -> i32 {
         match &self.verdict {
-            DryRunVerdict::WouldAdopt | DryRunVerdict::AlreadyInStep | DryRunVerdict::Genesis => {
-                0
-            }
+            DryRunVerdict::WouldAdopt | DryRunVerdict::AlreadyInStep | DryRunVerdict::Genesis => 0,
             DryRunVerdict::WouldRefuse(_) => 64,
             DryRunVerdict::NotAnswered(not_asked) => not_asked.exit_code(),
         }
@@ -640,8 +641,7 @@ async fn observe(conn: &mut SqliteConnection, fiscal_number: &str) -> sqlx::Resu
         while let Some((lnd, doc_type, state, offline_fiscal_no, server_fiscal_no)) =
             docs.try_next().await?
         {
-            if fiscal_documents::is_issued(&state, offline_fiscal_no, server_fiscal_no.as_deref())
-            {
+            if fiscal_documents::is_issued(&state, offline_fiscal_no, server_fiscal_no.as_deref()) {
                 offending_document = Some(Refused::LedgerHasIssuedDocuments {
                     lnd,
                     doc_type,
@@ -807,10 +807,9 @@ fn z_number_check(facts: Option<&Facts>, opts: AdoptOptions) -> CheckOutcome {
                 current: facts.next_z,
             })
         }
-        (Some(given), Some(facts)) => CheckOutcome::Ok(format!(
-            "{given}, not below the counter {}",
-            facts.next_z
-        )),
+        (Some(given), Some(facts)) => {
+            CheckOutcome::Ok(format!("{given}, not below the counter {}", facts.next_z))
+        }
     }
 }
 
@@ -1163,8 +1162,17 @@ pub async fn adopt(
                 return Ok(Adoption::Genesis { z_raised: None });
             }
             let context = serde_json::json!({ "matched_by": "GENESIS" });
-            match raise_z_counter(pool, fiscal_number, actor, endpoint, &facts, None, opts, context)
-                .await?
+            match raise_z_counter(
+                pool,
+                fiscal_number,
+                actor,
+                endpoint,
+                &facts,
+                None,
+                opts,
+                context,
+            )
+            .await?
             {
                 Ok(z_raised) => Ok(Adoption::Genesis { z_raised }),
                 Err(refusal) => Ok(Adoption::Refused(refusal)),
@@ -1578,7 +1586,10 @@ pub async fn dry_run(
             ));
         }
         Err(not_asked) => {
-            checks.push(line("statusRro", CheckOutcome::NotAnswered(not_asked.clone())));
+            checks.push(line(
+                "statusRro",
+                CheckOutcome::NotAnswered(not_asked.clone()),
+            ));
             checks.push(line(
                 "shift (tax service)",
                 not_evaluated("statusRro not answered"),
@@ -1601,7 +1612,10 @@ pub async fn dry_run(
     ];
     let doc = match &last {
         Err(not_asked) => {
-            checks.push(line("lastChk", CheckOutcome::NotAnswered(not_asked.clone())));
+            checks.push(line(
+                "lastChk",
+                CheckOutcome::NotAnswered(not_asked.clone()),
+            ));
             for step in DOCUMENT_STEPS {
                 checks.push(line(step, not_evaluated("lastChk not answered")));
             }
@@ -1629,8 +1643,13 @@ pub async fn dry_run(
                 ));
                 match read_tip(ack) {
                     TipRead::Unreadable(refusal) => {
-                        let at_envelope =
-                            matches!(refusal, Refused::TipUnreadable { stage: "envelope", .. });
+                        let at_envelope = matches!(
+                            refusal,
+                            Refused::TipUnreadable {
+                                stage: "envelope",
+                                ..
+                            }
+                        );
                         if at_envelope {
                             checks.push(line("envelope", CheckOutcome::WouldRefuse(refusal)));
                             checks.push(line("content", not_evaluated("envelope unreadable")));
@@ -1707,7 +1726,12 @@ pub async fn dry_run(
     // What the seed and the Z counter would become.
     let seed_now = facts
         .as_ref()
-        .map(|f| f.seed.as_ref().map(|s| hex_lower(&s[..])).unwrap_or_else(|| "none".into()))
+        .map(|f| {
+            f.seed
+                .as_ref()
+                .map(|s| hex_lower(&s[..]))
+                .unwrap_or_else(|| "none".into())
+        })
         .unwrap_or_else(|| "no node state".into());
     let in_step = matches!((&doc, &facts), (DryDoc::Read(r), Some(f)) if f.seed == Some(r.seed));
     checks.push(line(
@@ -1737,7 +1761,10 @@ pub async fn dry_run(
                 CheckOutcome::Ok(if z.after == z.before {
                     format!("stays {}", z.before)
                 } else {
-                    format!("would become {} (now {}, from the {})", z.after, z.before, z.source)
+                    format!(
+                        "would become {} (now {}, from the {})",
+                        z.after, z.before, z.source
+                    )
                 })
             }
         },

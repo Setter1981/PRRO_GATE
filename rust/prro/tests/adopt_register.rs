@@ -1028,7 +1028,11 @@ async fn re_adoption_after_a_lost_node_state_restores_the_z_number() {
         .await
         .unwrap();
     stand.start().await;
-    assert_eq!(stand.node().await.3, 1, "bootstrapped: the counter starts again");
+    assert_eq!(
+        stand.node().await.3,
+        1,
+        "bootstrapped: the counter starts again"
+    );
 
     stand.answers(false, true);
     let again = stand.adopted(None).await;
@@ -1348,7 +1352,9 @@ async fn in_step_the_operators_number_still_raises_the_z_counter() {
     assert_eq!(stand.witnesses().await.len(), 1, "the chain untouched");
     let line = &prro::operator_actions::report(
         "adopt-register",
-        &Ok(prro::operator_actions::ActionOutcome::RegisterAdopted(raised)),
+        &Ok(prro::operator_actions::ActionOutcome::RegisterAdopted(
+            raised,
+        )),
     )
     .stdout[0];
     assert!(
@@ -1397,7 +1403,11 @@ async fn a_fresh_database_is_adopted_in_one_step() {
     let other = other_z(41);
     let stand = unstarted_register().await;
     stand.history(OTHER_ID, &other);
-    assert_eq!(node_state_rows(stand.pool()).await, 0, "fixture: never started");
+    assert_eq!(
+        node_state_rows(stand.pool()).await,
+        0,
+        "fixture: never started"
+    );
     stand.answers(false, true);
 
     let adopted = stand.adopted(None).await;
