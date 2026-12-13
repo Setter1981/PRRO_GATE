@@ -528,7 +528,8 @@ pub async fn adopt(
     let summary = parse_doc_summary(&content);
     // S4 — this register's and this taxpayer's document.
     let our_tn: String = tax_number.chars().filter(char::is_ascii_digit).collect();
-    if summary.tn_digits.as_deref() != Some(our_tn.as_str())
+    if summary.fiscal_number.as_deref() != Some(fiscal_number)
+        || summary.tn_digits.as_deref() != Some(our_tn.as_str())
     {
         let refusal = Refused::TipForeignRegister {
             dps_last_chk_id: ack.id.clone(),
