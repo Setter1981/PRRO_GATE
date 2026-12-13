@@ -473,13 +473,16 @@ async fn the_shift_open_and_offline_documents_print_under_their_own_tab_titles()
     issue(&r, &open("open")).await;
     let opened = page(&s, &cookie, &path(latest(&s, "SHIFT_OPEN").await)).await;
     standalone(&opened, "SHIFT_OPEN", "ВІДКРИТТЯ ЗМІНИ ПРРО");
-    assert!(opened
-        .body
-        .contains("<title>Друк: відкриття зміни</title>"));
+    assert!(opened.body.contains("<title>Друк: відкриття зміни</title>"));
 
     go_offline_with_codes(&s).await;
     issue(&r, &cash_sale("sale-off")).await;
-    let begin = page(&s, &cookie, &path(latest(&s, "OFFLINE_SESSION_BEGIN").await)).await;
+    let begin = page(
+        &s,
+        &cookie,
+        &path(latest(&s, "OFFLINE_SESSION_BEGIN").await),
+    )
+    .await;
     standalone(&begin, "OFFLINE_BEGIN", "ПОЧАТОК ПЕРЕВЕДЕННЯ");
     assert!(begin.body.contains("<title>Друк: офлайн-режим</title>"));
 
