@@ -1094,7 +1094,7 @@ pub async fn adopt(
                 pool,
                 "node_state",
                 fiscal_number,
-                NOT_ASKED_EVENT,
+                "CANARY_NOT_RECORDED",
                 Severity::Warning,
                 actor,
                 Some(&payload.to_string()),
