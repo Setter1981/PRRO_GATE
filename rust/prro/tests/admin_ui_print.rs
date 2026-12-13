@@ -19,7 +19,7 @@ mod admin_ui_common;
 mod common;
 mod console_stand;
 
-use admin_ui_common::{get, post, send, Resp};
+use admin_ui_common::{get, post, send, Resp, HOST};
 use axum::body::Body;
 use axum::http::{header, Request, StatusCode};
 use axum::Router;
@@ -189,11 +189,44 @@ fn body_attr(r: &Resp, name: &str) -> String {
     r.body[at..at + r.body[at..].find('"').unwrap()].to_string()
 }
 
-/// What every print page is: the kind, the title line, no admin chrome, the print CSP, the
-/// «Друк» script and no print-on-load unless asked.
+/// `GET path` signed in, with the browser's `Sec-Fetch-Site` header when given.
+async fn fetched(s: &Stand, cookie: &str, path: &str, site: Option<&str>) -> Resp {
+    let mut b = Request::get(path)
+        .header(header::HOST, HOST)
+        .header(header::COOKIE, cookie);
+    if let Some(v) = site {
+        b = b.header("sec-fetch-site", v);
+    }
+    send(&s.router, b.body(Body::empty()).unwrap()).await
+}
+
+/// The browser tab's title of each kind's page — pinned here, independently of the page's own
+/// table, so a kind the page does not know (the «документ» fallback) is caught.
+fn page_title(kind: &str) -> &'static str {
+    match kind {
+        "SALE" => "чек",
+        "RETURN" => "видатковий чек",
+        "SERVICE_IN" => "службове внесення",
+        "SERVICE_OUT" => "службова видача",
+        "CASH_ADVANCE" => "видача готівки",
+        "Z_REPORT" => "Z-звіт",
+        "X_REPORT" => "X-звіт",
+        "PERIOD_REPORT" => "звіт за період",
+        other => panic!("no page title pinned for {other}"),
+    }
+}
+
+/// What every print page is: the kind, its tab title, the title line, no admin chrome, the
+/// print CSP, the «Друк» script and no print-on-load unless asked.
 fn standalone(r: &Resp, kind: &str, title: &str) {
     assert_eq!(r.status, StatusCode::OK, "{kind}: {}", r.body);
     assert_eq!(body_attr(r, "data-kind"), kind);
+    assert!(
+        r.body
+            .contains(&format!("<title>Друк: {}</title>", page_title(kind))),
+        "{kind}: tab title in {}",
+        r.body
+    );
     assert!(
         r.body.contains(title),
         "{kind}: title {title:?} in {}",
@@ -304,6 +337,11 @@ async fn every_kind_prints_as_a_standalone_page_with_its_number_and_its_qr() {
 
     issue(&r, &open("open")).await;
     let svc = issue(&r, &service_in("svc", 50000)).await;
+    let svc_out = issue(
+        &r,
+        &command("SERVICE_OUT", "svc-out", Value::Null, totals_only(0, 10000)),
+    )
+    .await;
     let sale = issue(&r, &cash_sale("sale")).await;
     let ret = issue(&r, &cash_return("ret", &number(&sale))).await;
     let adv = issue(&r, &cash_advance("adv")).await;
@@ -312,6 +350,7 @@ async fn every_kind_prints_as_a_standalone_page_with_its_number_and_its_qr() {
         (&sale, "SALE", "ТЕСТОВИЙ ЧЕК", true),
         (&ret, "RETURN", "ВИДАТКОВИЙ ЧЕК", true),
         (&svc, "SERVICE_IN", "С Л У Ж Б О В И Й", false),
+        (&svc_out, "SERVICE_OUT", "С Л У Ж Б О В И Й", false),
         (&adv, "CASH_ADVANCE", "ТЕСТОВИЙ ЧЕК", true),
     ] {
         let p = page(&s, &cookie, &doc_path(answer)).await;
@@ -517,12 +556,40 @@ async fn the_roll_follows_w_then_the_stored_setting_then_the_default_and_only_au
         assert!(!resp.body.contains("data-kind"), "w={bad:?}");
     }
 
-    // `auto=1` adds the print-on-load script; nothing else does.
-    let auto = page(&s, &cookie, &format!("{path}?auto=1&copy=1")).await;
+    // `auto=1` asked for from this origin (a link of the admin UI) or by the user (address bar)
+    // adds the print-on-load script ...
+    let auto = fetched(
+        &s,
+        &cookie,
+        &format!("{path}?auto=1&copy=1"),
+        Some("same-origin"),
+    )
+    .await;
     assert_eq!(auto.status, StatusCode::OK);
     assert!(auto.body.contains(AUTO_PRINT_TAG));
+    let typed = fetched(&s, &cookie, &format!("{path}?auto=1"), Some("none")).await;
+    assert!(typed.body.contains(AUTO_PRINT_TAG));
+    // ... asked for by anything else — another local port (`same-site`: it carries the session
+    // cookie too), another site, an unknown value, no header — the page is shown without it.
+    for site in [
+        Some("same-site"),
+        Some("cross-site"),
+        Some("Same-Origin"),
+        Some(""),
+        None,
+    ] {
+        let p = fetched(&s, &cookie, &format!("{path}?auto=1"), site).await;
+        assert_eq!(p.status, StatusCode::OK, "{site:?}");
+        assert_eq!(body_attr(&p, "data-kind"), "SALE", "{site:?}");
+        assert!(p.body.contains("id=\"druk\">Друк</button>"), "{site:?}");
+        assert!(
+            !p.body.contains("/static/druk/auto.js"),
+            "{site:?}: no print-on-load"
+        );
+    }
+    // Without `auto=1` nothing adds it, from this origin either.
     for q in ["", "?auto=0", "?auto=true", "?auto=", "?w=80", "?copy=1"] {
-        let p = page(&s, &cookie, &format!("{path}{q}")).await;
+        let p = fetched(&s, &cookie, &format!("{path}{q}"), Some("same-origin")).await;
         assert_eq!(p.status, StatusCode::OK, "{q}");
         assert!(
             !p.body.contains("/static/druk/auto.js"),
@@ -731,6 +798,18 @@ async fn the_receipt_shift_period_and_console_pages_link_to_the_print_page() {
         "{}",
         x.body
     );
+    // Followed from the console (a new tab of the same origin: `Sec-Fetch-Site: same-origin`),
+    // the page prints on load.
+    let followed = fetched(
+        &s,
+        &cookie,
+        &format!("/kasa/{FN}/druk/x?auto=1"),
+        Some("same-origin"),
+    )
+    .await;
+    assert_eq!(followed.status, StatusCode::OK, "{}", followed.body);
+    assert_eq!(body_attr(&followed, "data-kind"), "X_REPORT");
+    assert!(followed.body.contains(AUTO_PRINT_TAG), "{}", followed.body);
     let zed = console_submit(&s, &cookie, &csrf, "z-zvit").await;
     let z_id = latest(&s, "Z_REPORT").await;
     assert!(

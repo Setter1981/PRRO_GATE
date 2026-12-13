@@ -10,7 +10,10 @@
 //!
 //! Parameters: `w=57|80` — the paper roll for this page (beats the register's stored setting,
 //! which beats the default; anything else → `400`); `copy=1` — the `КОПІЯ` mark
-//! (`LayoutOptions::copy`); `auto=1` — print on load. A refusal of the view builder is a plain
+//! (`LayoutOptions::copy`); `auto=1` — print on load, honoured only for a request the browser
+//! marks `Sec-Fetch-Site: same-origin` or `none` ([`auto_print_allowed`]: cookies are shared
+//! across local ports, so another local page must not make a kiosk-mode browser print). A
+//! refusal of the view builder is a plain
 //! page with its code: `404` (no such document / register / open shift / Z in the period), `409`
 //! (no printed form: not issued, a kind never printed, a missing requisite), `400` (an inverted
 //! period); an unreadable ledger is the admin UI's `500`.
@@ -179,7 +182,7 @@ pub(super) async fn document(
         back: format!("/kasa/{fiscal_number}/chek/{doc}"),
     };
     let source = PrintSource::Stored(Selector::Id(id));
-    render(&st, &sess.csrf, &fiscal_number, &source, &q, &target).await
+    render(&st, &sess.csrf, &headers, &fiscal_number, &source, &q, &target).await
 }
 
 /// `GET /kasa/:fn/druk/ostannii` — the register's last receipt.
@@ -230,7 +233,7 @@ async fn stored_by_selector(
         back: format!("/kasa/{fiscal_number}"),
     };
     let source = PrintSource::Stored(selector);
-    render(&st, &sess.csrf, &fiscal_number, &source, &q, &target).await
+    render(&st, &sess.csrf, &headers, &fiscal_number, &source, &q, &target).await
 }
 
 /// `GET /kasa/:fn/druk/x` — the X report of the open shift, as of now.
@@ -254,6 +257,7 @@ pub(super) async fn x_report(
     render(
         &st,
         &sess.csrf,
+        &headers,
         &fiscal_number,
         &PrintSource::XReport,
         &q,
@@ -284,24 +288,41 @@ pub(super) async fn period(
         back: format!("/kasa/{fiscal_number}/zvit?from={from}&to={to}"),
     };
     let source = PrintSource::Period { from, to };
-    render(&st, &sess.csrf, &fiscal_number, &source, &q, &target).await
+    render(&st, &sess.csrf, &headers, &fiscal_number, &source, &q, &target).await
 }
 
 // ───────────────────────────── the page ─────────────────────────────
+
+/// May this request print on load? Only when the browser says the page was asked for by this
+/// very origin (a link of the admin UI) or by the user (address bar, bookmark):
+/// `Sec-Fetch-Site: same-origin` / `none`. Any other value — `same-site` is another local port,
+/// whose page would carry the session cookie too — and a missing header: no; the page is shown
+/// and the «Друк» button works.
+pub fn auto_print_allowed(headers: &HeaderMap) -> bool {
+    matches!(
+        headers
+            .get("sec-fetch-site")
+            .and_then(|v| v.to_str().ok()),
+        Some("same-origin" | "none")
+    )
+}
 
 /// The page of `source` (the caller checked the session — `csrf` is its token — and that the
 /// register exists).
 async fn render(
     st: &AdminUiState,
     csrf: &str,
+    headers: &HeaderMap,
     fiscal_number: &str,
     source: &PrintSource,
     q: &HashMap<String, String>,
     target: &Target,
 ) -> Response {
-    let Some(req) = PageRequest::parse(q) else {
+    let Some(mut req) = PageRequest::parse(q) else {
         return bad_request(csrf, "Ширина паперу — 57 або 80 (мм).");
     };
+    // `auto=1` prints on load only when asked for from this origin or by the user.
+    req.auto = req.auto && auto_print_allowed(headers);
     let (doc, mut rp) = match printable::view(
         &st.inner.main,
         &st.inner.secure,

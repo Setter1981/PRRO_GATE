@@ -35,9 +35,10 @@ pub const PRINT_CSP: &str = "default-src 'none'; style-src 'self'; img-src 'self
                              base-uri 'none'";
 
 /// Marks a response as the print page: [`apply_headers`] gives it [`PRINT_CSP`] instead of
-/// [`CSP`]. Only this crate can attach it; a handler never writes the policy header itself.
+/// [`CSP`]. Only the admin UI's own modules can attach it; a handler never writes the policy
+/// header itself.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct PrintPagePolicy;
+pub(super) struct PrintPagePolicy;
 
 /// 32 random bytes as 64 lowercase hex characters.
 pub fn random_token() -> String {

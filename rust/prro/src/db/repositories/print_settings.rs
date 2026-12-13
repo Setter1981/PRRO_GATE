@@ -83,9 +83,28 @@ pub enum FooterError {
     ControlCharacter { line: usize },
 }
 
+/// An invisible or text-direction formatting character `char::is_control` lets through: soft
+/// hyphen, zero-width space / joiners and direction marks, line / paragraph separators, the
+/// bidirectional embeddings and isolates, word joiner and invisible operators, the byte-order
+/// mark. On a receipt they hide or reorder text.
+pub fn is_invisible_format(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00AD}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{2028}'
+            | '\u{2029}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
+}
+
 /// The footer text as stored: line ends made LF, trailing spaces of every line and trailing
 /// empty lines dropped; refused when it has more than [`FOOTER_MAX_LINES`] lines, a line longer
-/// than [`FOOTER_MAX_LINE_CHARS`] characters, or a control character (a tab included).
+/// than [`FOOTER_MAX_LINE_CHARS`] characters, a control character (a tab included) or an
+/// invisible formatting character ([`is_invisible_format`]).
 pub fn normalise_footer(raw: &str) -> Result<String, FooterError> {
     let unified = raw.replace("\r\n", "\n").replace('\r', "\n");
     let mut lines: Vec<&str> = unified.split('\n').map(str::trim_end).collect();
@@ -96,7 +115,10 @@ pub fn normalise_footer(raw: &str) -> Result<String, FooterError> {
         return Err(FooterError::TooManyLines);
     }
     for (i, line) in lines.iter().enumerate() {
-        if line.chars().any(char::is_control) {
+        if line
+            .chars()
+            .any(|c| c.is_control() || is_invisible_format(c))
+        {
             return Err(FooterError::ControlCharacter { line: i + 1 });
         }
         if line.chars().count() > FOOTER_MAX_LINE_CHARS {
@@ -198,6 +220,27 @@ mod tests {
             normalise_footer("a\n\u{1b}[1m"),
             Err(FooterError::ControlCharacter { line: 2 })
         );
+    }
+
+    #[test]
+    fn invisible_formatting_characters_are_refused_ordinary_text_is_not() {
+        for c in [
+            '\u{00AD}', '\u{200B}', '\u{200F}', '\u{2028}', '\u{2029}', '\u{202A}', '\u{202E}',
+            '\u{2060}', '\u{2064}', '\u{2066}', '\u{2069}', '\u{FEFF}',
+        ] {
+            assert_eq!(
+                normalise_footer(&format!("Дякуємо{c}!")),
+                Err(FooterError::ControlCharacter { line: 1 }),
+                "U+{:04X}",
+                u32::from(c)
+            );
+        }
+        let ordinary = "Обов’язково п'ятниця №5 «Знижки» — 100 ₴";
+        assert_eq!(normalise_footer(ordinary), Ok(ordinary.to_string()));
+        // Visible neighbours of the ranges are ordinary characters.
+        for c in ['\u{00AC}', '\u{2010}', '\u{2030}', '₴', '’'] {
+            assert!(!is_invisible_format(c), "U+{:04X}", u32::from(c));
+        }
     }
 
     #[test]
