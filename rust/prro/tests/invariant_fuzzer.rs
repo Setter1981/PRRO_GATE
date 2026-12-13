@@ -5971,7 +5971,10 @@ async fn s3_step(
     let held_before = model.held_reservation;
     let session_before = s3.session_hex.clone();
     let held_drawer = slice3::HeldShiftDrawer::before(ctx, model).await;
+    // The online Z's quiescence is the current shift's (`slice3::lend_earlier_shift_receipts`).
+    let lent = slice3::lend_earlier_shift_receipts(model, op);
     let class = harness_step(ctx, model, op, st).await;
+    slice3::give_back_earlier_shift_receipts(model, &lent);
     if class.is_some() {
         let boundaries_after = slice3::boundary_rows(ctx).await;
         slice3::check_new_boundaries(
@@ -8336,6 +8339,93 @@ fn regression_crash_after_sign_behind_operator_release_rests_no_signed_doc_multi
             (0, Op::Crash(Stage::Sign)),
         ],
         false,
+    );
+}
+
+/// Fuzzer find 2026-12-13 (`harness_multi_fn_online_seeded`, seed `cc e90495b2…` in
+/// `invariant_fuzzer.multi.regressions`; adjudicated: production right, a model gap). A sale whose
+/// confirmation is unclear (sent and numbered, the tax service's `lastChk` has nothing yet — it
+/// rests SENT) in a shift the fixture then force-closes; a new shift opens online and its Z is
+/// issued: production's Z gate reads the CURRENT shift's receipts only, and the model refused the
+/// Z for the earlier shift's sale (`slice3::lend_earlier_shift_receipts`).
+///
+/// The content is pinned too: the new shift's Z carries no sale (the per-step Z-aggregation oracle
+/// re-derives it from that shift's receipts), and the sale stays issued in its own shift — neither
+/// dropped nor counted twice.
+#[tokio::test]
+async fn regression_z_of_new_shift_after_unclear_sale_of_force_closed_shift_multi_fn() {
+    let a = interp::FuzzCtx::new_online_open_shift().await;
+    let ma = RefModel::new_online_open_shift();
+    let b = a.sibling_online_open_shift("4000000002").await;
+    let mb = RefModel::new_online_open_shift().for_fn("4000000002");
+    let ops = [
+        (1, Op::OnlineSell(DpsScript::send_ack_then_last_not_found())),
+        (1, Op::SellWithClosedShift),
+        (1, Op::OnlineShiftOpen(DpsScript::ack_path())),
+        (1, Op::OnlineZReport(DpsScript::ack_path())),
+    ];
+    let ctxs = run_harness_multi(&ops, vec![(a, ma), (b, mb)]).await;
+    assert_z_of_new_shift_leaves_the_earlier_sale_out(&ctxs[1]).await;
+}
+
+/// The single-register lane of the same find: the same four ops through `drive`.
+#[test]
+fn regression_z_of_new_shift_after_unclear_sale_of_force_closed_shift() {
+    drive(
+        &[
+            Op::OnlineSell(DpsScript::send_ack_then_last_not_found()),
+            Op::SellWithClosedShift,
+            Op::OnlineShiftOpen(DpsScript::ack_path()),
+            Op::OnlineZReport(DpsScript::ack_path()),
+        ],
+        false,
+    );
+}
+
+/// The settled ledger of the register after `[sale (unclear), force-close, open, Z]`: the sale is
+/// still issued in the earlier shift, and the new shift's Z (accepted) counts no sale.
+async fn assert_z_of_new_shift_leaves_the_earlier_sale_out(ctx: &interp::FuzzCtx) {
+    let rows: Vec<(String, String, Option<Vec<u8>>)> = sqlx::query_as(
+        "SELECT doc_type, state, shift_id FROM fiscal_documents \
+         WHERE fiscal_number = ? ORDER BY lnd",
+    )
+    .bind(ctx.fn_id())
+    .fetch_all(&ctx.pool)
+    .await
+    .unwrap();
+    let kinds: Vec<(&str, &str)> = rows
+        .iter()
+        .map(|(t, s, _)| (t.as_str(), s.as_str()))
+        .collect();
+    assert_eq!(kinds.len(), 3, "sale, SHIFT_OPEN, Z — got {kinds:?}");
+    assert_eq!(kinds[0].0, "SELL", "got {kinds:?}");
+    assert!(
+        matches!(kinds[0].1, "SENT" | "KVT1" | "KVT2" | "ACK"),
+        "the sale must stay issued (not dropped by the Z), got {kinds:?}"
+    );
+    assert_eq!(kinds[1], ("SHIFT_OPEN", "ACK"), "got {kinds:?}");
+    assert_eq!(kinds[2], ("Z_REPORT", "ACK"), "got {kinds:?}");
+    assert_ne!(
+        rows[0].2, rows[2].2,
+        "the sale belongs to the earlier shift, not to the Z's"
+    );
+    assert_eq!(
+        rows[1].2, rows[2].2,
+        "the Z closes the shift the open began"
+    );
+    let (sells, payments): (i64, i64) = sqlx::query_as(
+        "SELECT json_extract(payload_json, '$.sell_count'), \
+                json_array_length(payload_json, '$.payments') \
+         FROM fiscal_documents WHERE fiscal_number = ? AND doc_type = 'Z_REPORT'",
+    )
+    .bind(ctx.fn_id())
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        (sells, payments),
+        (0, 0),
+        "the new shift's Z must not count the earlier shift's sale"
     );
 }
 

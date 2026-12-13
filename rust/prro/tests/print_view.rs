@@ -42,7 +42,7 @@ use prro::services::reconciliation::runtime::RuntimeView;
 use prro::transports::dps::dto::CheckSignBlob;
 use prro_print::{
     layout, link_for, render_text, DocNumber, Document, LocalDateTime, PayClass, RegisterProfile,
-    Stamp, TaxKind, TaxRate, Width,
+    ReportSection, Stamp, TaxKind, TaxRate, Width,
 };
 use serde_json::{json, Value};
 
@@ -796,6 +796,160 @@ async fn a_cash_advance_is_printable_with_its_sum_and_card_slip() {
     assert_eq!(slip.auth_code.as_deref(), Some("123456"));
     assert_eq!(slip.rrn.as_deref(), Some("000000000002"));
     assert_eq!(slip.fee_kop, None);
+}
+
+/// `(letter, turnover, tax)` of every tax row of a report section.
+fn tax_rows(section: &ReportSection) -> Vec<(&str, i64, i64)> {
+    section
+        .taxes
+        .iter()
+        .map(|t| (t.letter.as_str(), t.turnover_kop, t.tax_kop))
+        .collect()
+}
+
+fn card_advance() -> Value {
+    json!({
+        "direction": "SALE",
+        "goods": [],
+        "payments": [{"type": "CASHLESS_1", "amount_kopecks": 20000, "acquirer_slip": {
+            "payment_form_index": 2, "merchant_id": "M0000001", "terminal_id": "T0000001",
+            "operation_type": "ВИДАЧА ГОТІВКИ", "pan": "4111XXXXXXXX1111",
+            "approval_code": "123456", "payment_system": "ПС-ПРИКЛАД",
+            "transaction_code": "000000000003", "fee_kopecks": 0,
+            "cashier_signature_placeholder": false,
+            "cardholder_signature_placeholder": false}}],
+        "totals": {"sale_kopecks": 0, "return_kopecks": 0},
+    })
+}
+
+/// The report bodies (X, Z) print a section and a tax row only where there was turnover, each
+/// group with its own turnover. Shift 1: sales in two tax groups (А 20 % with a line discount,
+/// Б 0 %) — its X, before any return, has no returns section and keeps the Б row although its
+/// tax is zero; then a return in group А only, a cash advance and service cash — its Z has the
+/// returns section with the А row alone and the advances block. Shift 2: a return only — its Z
+/// has an empty sales side and the returns section, and no advances block.
+#[tokio::test]
+async fn a_report_prints_a_section_and_a_tax_row_only_where_there_was_turnover() {
+    let s = stand_with(false).await;
+    answer(
+        &s,
+        &command("SHIFT_OPEN", "open-1", Value::Null, totals_only(0, 0)),
+    )
+    .await;
+    answer(
+        &s,
+        &command("SERVICE_IN", "svc-in", Value::Null, totals_only(50000, 0)),
+    )
+    .await;
+    let two_groups = json!({
+        "direction": "SALE",
+        "goods": [
+            {"name": "Хліб житній", "quantity_milli": 2000, "price_kopecks": 3500,
+             "tax_group_1": 1, "tax_group_2": 0, "article_code": 101,
+             "discount": {"direction": "DISCOUNT", "name": "Знижка", "amount_kopecks": 500}},
+            {"name": "Молоко", "quantity_milli": 1000, "price_kopecks": 5000,
+             "tax_group_1": 2, "tax_group_2": 0, "article_code": 102}
+        ],
+        "payments": [{"type": "CASH", "amount_kopecks": 11500}],
+        "totals": {"sale_kopecks": 11500, "return_kopecks": 0},
+    });
+    let sale = answer(&s, &command("SELL", "sale", Value::Null, two_groups)).await;
+    let sale_number = sale.fiscal_id.clone().expect("online sale number");
+
+    // The receipt's own tax rows: each group's turnover after the line discount.
+    let sale_row = by_answer(&s, &sale).await;
+    let Ok(Document::Sale { receipt, .. }) = view(&s, Selector::Id(sale_row.id)).await else {
+        panic!("the sale is printable")
+    };
+    assert_eq!(
+        receipt
+            .taxes
+            .iter()
+            .map(|t| (t.letter.as_str(), t.turnover_kop, t.tax_kop))
+            .collect::<Vec<_>>(),
+        vec![("А", 6500, 1083), ("Б", 5000, 0)]
+    );
+
+    // X before any return: the sales side only; the 0 % row is kept.
+    let x_at = Utc.with_ymd_and_hms(2026, 12, 13, 8, 0, 0).unwrap();
+    let Ok(Document::XReport { report: x, .. }) =
+        x_report_view(s.db(), s.app.db_secure(), FN, x_at).await
+    else {
+        panic!("the X of the open shift")
+    };
+    assert_eq!(tax_rows(&x.sales), vec![("А", 6500, 1083), ("Б", 5000, 0)]);
+    assert_eq!((x.sales.receipt_count, x.sales.total_kop), (Some(1), 11500));
+    assert_eq!(x.returns, None, "no return yet: no returns section");
+    assert_eq!(x.advances, None, "no cash advance yet");
+
+    let ret = json!({
+        "direction": "RETURN",
+        "goods": [{"name": "Хліб житній", "quantity_milli": 1000, "price_kopecks": 3500,
+                   "tax_group_1": 1, "tax_group_2": 0, "article_code": 101}],
+        "payments": [{"type": "CASH", "amount_kopecks": 3500}],
+        "totals": {"sale_kopecks": 0, "return_kopecks": 3500},
+    });
+    answer(
+        &s,
+        &command("RETURN", "return-1", json!(sale_number), ret.clone()),
+    )
+    .await;
+    answer(
+        &s,
+        &command("CASH_ADVANCE_EPZ", "advance", Value::Null, card_advance()),
+    )
+    .await;
+    answer(
+        &s,
+        &command("SERVICE_OUT", "svc-out", Value::Null, totals_only(0, 5000)),
+    )
+    .await;
+    let z1 = answer(
+        &s,
+        &command("Z_REPORT", "z-1", Value::Null, totals_only(0, 0)),
+    )
+    .await;
+    let z1_row = by_answer(&s, &z1).await;
+    let Ok(Document::ZReport { report: z, .. }) = view(&s, Selector::Id(z1_row.id)).await else {
+        panic!("the first Z is printable")
+    };
+    assert_eq!(tax_rows(&z.sales), vec![("А", 6500, 1083), ("Б", 5000, 0)]);
+    let returns = z.returns.as_ref().expect("the shift had a return");
+    assert_eq!(
+        tax_rows(returns),
+        vec![("А", 3500, 583)],
+        "group Б had no returns: no row"
+    );
+    assert_eq!((returns.receipt_count, returns.total_kop), (Some(1), 3500));
+    assert_eq!(
+        z.advances.map(|a| (a.count, a.sum_kop)),
+        Some((1, 20000)),
+        "the advances block"
+    );
+    assert_eq!((z.service_in_kop, z.service_out_kop), (50000, 5000));
+
+    // Shift 2: a return only.
+    answer(
+        &s,
+        &command("SHIFT_OPEN", "open-2", Value::Null, totals_only(0, 0)),
+    )
+    .await;
+    answer(&s, &command("RETURN", "return-2", json!(sale_number), ret)).await;
+    let z2 = answer(
+        &s,
+        &command("Z_REPORT", "z-2", Value::Null, totals_only(0, 0)),
+    )
+    .await;
+    let z2_row = by_answer(&s, &z2).await;
+    let Ok(Document::ZReport { report: z, .. }) = view(&s, Selector::Id(z2_row.id)).await else {
+        panic!("the second Z is printable")
+    };
+    assert_eq!(z.sales.receipt_count, Some(0));
+    assert!(z.sales.payments.is_empty() && z.sales.taxes.is_empty());
+    assert_eq!((z.sales.total_kop, z.sales.tax_total_kop), (0, 0));
+    let returns = z.returns.as_ref().expect("the shift had a return");
+    assert_eq!(tax_rows(returns), vec![("А", 3500, 583)]);
+    assert_eq!(z.advances, None);
 }
 
 /// A test register prints the test title; organisation, point and address unset → empty.

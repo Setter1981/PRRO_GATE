@@ -231,6 +231,16 @@ pub fn audit_event(event: &str) -> Option<&'static str> {
         "REGISTRY_REGISTER_BROUGHT_UP" => "касу підключено",
         "REQUEST_REFUSED_CASHIER_NOT_REGISTERED" => "запит відхилено: касира не зареєстровано",
         "REQUEST_REFUSED_CASHIER_KEY_UNAVAILABLE" => "запит відхилено: ключ касира недоступний",
+        "REQUEST_REFUSED_CASHIER_KEY_CHANGING" => {
+            "відкриття зміни відхилено: шлюз саме переходить на новий ключ касира"
+        }
+        "ADMIN_OPERATOR_NEXT_KEY_STAGED" => "касиру додано наступний ключ",
+        "CASHIER_KEY_SWITCHED" => "касир перейшов на новий ключ",
+        "CASHIER_KEY_SWITCH_FAILED" => "не вдалося перейти на новий ключ касира — працює старий",
+        "ADMIN_OPERATOR_REMOVED" => "касира вилучено з каси",
+        "ADMIN_PRIMARY_OPERATOR_STAGED" => "основного касира буде змінено після закриття зміни",
+        "PRIMARY_OPERATOR_CHANGED" => "змінено основного касира каси",
+        "ADMIN_PRIMARY_OPERATOR_STAGE_CANCELLED" => "зміну основного касира скасовано",
         "SUPERVISOR_LOOP_DIED" => "збій фонового процесу шлюзу",
         _ => return None,
     })
