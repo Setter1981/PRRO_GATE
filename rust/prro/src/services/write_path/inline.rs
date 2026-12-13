@@ -908,16 +908,21 @@ pub async fn run(
         };
     }
 
-    // Operator decision 2026-12-13 — service cash in / out is signed only by the cashier who
-    // opened the shift, as a sale is (E39, the tax service's test server: a senior cashier's
-    // SERVICE_IN in a shift another cashier opened → `-2 "there can be only one signatory
-    // within a shift"`; only the close may be another signer's, E9b). Refused HERE, pre-acquire
-    // and the same online and offline: before the automatic offline entry, the session BEGIN,
-    // any mint, signature or send — nothing minted, no local number or offline code consumed,
-    // the inbox row REJECTED with one audit row; 422 with the signer mismatch's own code. No
-    // cashier named / no open shift → not judged here. (A sale by another cashier is still
-    // refused at the send stage, `signer_guard` — not moved by this.)
-    if matches!(row.operation_type.as_str(), "SERVICE_IN" | "SERVICE_OUT") {
+    // Operator decision 2026-12-13 — a sale, a return and service cash in / out are signed only
+    // by the cashier who opened the shift (the tax service's test server: a sale by another
+    // cashier, E9, and a senior cashier's SERVICE_IN, E39, in a shift another cashier opened →
+    // `-2 "there can be only one signatory within a shift"`; only the close may be another
+    // signer's, E9b). Refused HERE, pre-acquire and the same online and offline: before the
+    // automatic offline entry, the session BEGIN, any mint, signature or send — nothing minted,
+    // no local number or offline code consumed, the inbox row REJECTED with one audit row; 422
+    // with the signer mismatch's own code. Offline this is the only check before the document
+    // is committed locally (otherwise the drain refuses it → manual reconciliation of the
+    // session). No cashier named / no open shift → not judged here. The send stage's
+    // `signer_guard` stays as the backstop.
+    if matches!(
+        row.operation_type.as_str(),
+        "SELL" | "RETURN" | "SERVICE_IN" | "SERVICE_OUT"
+    ) {
         if let Some(signer) = row.signed_by_cashier_id.as_deref() {
             match open_shift_opener(pool, &row.fiscal_number).await {
                 Ok(Some(opener)) if opener != signer => {

@@ -1,9 +1,9 @@
-//! Service cash in / out is signed only by the cashier who opened the shift (operator decision
-//! 2026-12-13).
+//! A sale, a return and service cash in / out are signed only by the cashier who opened the
+//! shift (operator decision 2026-12-13).
 //!
-//! E39, the tax service's TEST server: a senior cashier's `SERVICE_IN` in a shift another
-//! cashier opened was refused `-2 "there can be only one signatory within a shift"` — as a sale
-//! by a non-opener is (E9); only the close may be another signer's (E9b). Offline such a
+//! The tax service's TEST server: a sale by another cashier (E9) and a senior cashier's
+//! `SERVICE_IN` (E39) in a shift another cashier opened were refused `-2 "there can be only one
+//! signatory within a shift"`; only the close may be another signer's (E9b). Offline such a
 //! document would be committed locally and refused at the drain (manual reconciliation of the
 //! session), so the gateway refuses it itself, pre-acquire and the same online and offline:
 //! nothing minted or signed, no local number or offline code consumed, nothing sent or
@@ -73,6 +73,18 @@ fn sale(cashier: &str, key: &str) -> CanonicalCommand {
         "totals": {"sale_kopecks": 2550, "return_kopecks": 0}
     });
     command("SELL", cashier, key, payload)
+}
+
+/// A cash return of the same bread, without a reference to the sale.
+fn return_of(cashier: &str, key: &str) -> CanonicalCommand {
+    let payload = serde_json::json!({
+        "direction": "RETURN",
+        "goods": [{"name": "Хліб", "quantity_milli": 1000, "price_kopecks": 2550,
+                   "tax_group_1": 1, "tax_group_2": 0, "article_code": 101}],
+        "payments": [{"type": "CASH", "amount_kopecks": 2550}],
+        "totals": {"sale_kopecks": 0, "return_kopecks": 2550}
+    });
+    command("RETURN", cashier, key, payload)
 }
 
 /// The 1C answer: the HTTP status and the error code (`OK` on success), and the document
@@ -303,34 +315,67 @@ async fn a_senior_opener_moves_the_cash_of_their_own_shift() {
     prro::db::invariant_scan::assert_clean(s.db()).await;
 }
 
-/// A sale by another cashier is refused where it was before this change — at the send stage,
-/// after its document was minted and signed (the document rests `ABORTED`, its local number
-/// spent, nothing sent). This change moves only service cash; moving the sale's check is a
-/// separate decision.
+/// A sale and a return by another cashier — senior or ordinary — are refused the same way,
+/// before anything is minted (until 2026-12-13 a sale was refused only at the send stage, after
+/// its document was minted and signed, and offline not at all); the opener sells and returns
+/// as before; a refused request sent again is answered from its refusal.
 #[tokio::test]
-async fn a_sale_by_another_cashier_is_still_refused_at_the_send_stage() {
+async fn online_a_sale_or_return_by_another_cashier_is_refused_before_anything_is_minted() {
     let s = stand().await;
     ok(&s, &command("SHIFT_OPEN", OPENER, "open", no_payload())).await;
+    assert_eq!(ok(&s, &sale(OPENER, "sale-opener")).await, "ACK");
+    let audits = mismatch_audits(&s).await;
+
+    for cashier in [SENIOR, PLAIN] {
+        refused(&s, &sale(cashier, &format!("sale-{cashier}"))).await;
+        refused(&s, &return_of(cashier, &format!("return-{cashier}"))).await;
+    }
+    assert_eq!(mismatch_audits(&s).await, audits + 4, "one audit row each");
+
     let before = ledger(&s).await;
+    let (status, code, _) = from_1c(&s, &sale(SENIOR, &format!("sale-{SENIOR}"))).await;
+    assert_eq!((status, code.as_str()), (422, "INBOX_REJECTED"));
+    assert_eq!(ledger(&s).await, before);
 
-    let (status, code, _) = from_1c(&s, &sale(SENIOR, "sale-senior")).await;
+    assert_eq!(ok(&s, &return_of(OPENER, "return-opener")).await, "ACK");
+    prro::db::invariant_scan::assert_clean(s.db()).await;
+}
 
-    assert_eq!((status, code.as_str()), (422, MISMATCH));
-    let after = ledger(&s).await;
-    assert_eq!(after.sent, before.sent, "never sent");
+/// Offline the same: no BEGIN, no offline code, nothing queued for the drain; the opener's
+/// own sale and return then go offline as usual.
+#[tokio::test]
+async fn offline_a_sale_or_return_by_another_cashier_is_refused_and_nothing_queued() {
+    let s = stand().await;
+    ok(&s, &command("SHIFT_OPEN", OPENER, "open", no_payload())).await;
+    ok(&s, &sale(OPENER, "sale-online")).await;
+    prro::admin::go_offline(s.db(), FN, "sale test: network down")
+        .await
+        .expect("GO_OFFLINE");
+    let codes: Vec<String> = (0..10).map(|j| format!("SALECODE{j:03}")).collect();
+    prro::admin::seed_dps_offline_codes(s.db(), FN, &codes)
+        .await
+        .expect("codes");
+
+    for cashier in [SENIOR, PLAIN] {
+        refused(&s, &sale(cashier, &format!("sale-off-{cashier}"))).await;
+        refused(&s, &return_of(cashier, &format!("return-off-{cashier}"))).await;
+    }
+    assert_eq!(begins(&s).await, 0, "no BEGIN on a refused document's account");
+    let (status, code, _) = from_1c(&s, &return_of(PLAIN, &format!("return-off-{PLAIN}"))).await;
+    assert_eq!((status, code.as_str()), (422, "INBOX_REJECTED"));
+
+    let sent = s.dps.sent();
     assert_eq!(
-        after.next_lnd,
-        before.next_lnd + 1,
-        "its local number is spent"
+        ok(&s, &sale(OPENER, "sale-off-opener")).await,
+        "OFFLINE_LOCAL_ACK"
     );
-    let state: String = sqlx::query_scalar(
-        "SELECT state FROM fiscal_documents WHERE fiscal_number = ? AND doc_type = 'SELL'",
-    )
-    .bind(FN)
-    .fetch_one(s.db())
-    .await
-    .unwrap();
-    assert_eq!(state, "ABORTED");
+    assert_eq!(
+        ok(&s, &return_of(OPENER, "return-off-opener")).await,
+        "OFFLINE_LOCAL_ACK"
+    );
+    assert_eq!(begins(&s).await, 1);
+    assert_eq!(s.dps.sent(), sent, "nothing sent while offline");
+    prro::db::invariant_scan::assert_clean(s.db()).await;
 }
 
 // ── the console ─────────────────────────────────────────────────────────────
@@ -348,7 +393,7 @@ async fn submit(
     page: &Resp,
     op: &str,
     cashier: &str,
-    amount: Option<&str>,
+    extra: &[(&str, &str)],
 ) -> Resp {
     let key = form_field(&page.body, &konsol(op), "idem");
     let mut form: Vec<(&str, &str)> = vec![
@@ -357,14 +402,20 @@ async fn submit(
         ("cashier", cashier),
         ("cashier_pin", "2101"),
     ];
-    if let Some(a) = amount {
-        form.push(("amount", a));
-    }
+    form.extend_from_slice(extra);
     send(&s.router, post(&konsol(op), Some(cookie), &form)).await
 }
 
-/// The console tells a refused deposit and withdrawal in their own words, and its help no
-/// longer says a senior cashier may move service cash in another's shift.
+const BREAD: &[(&str, &str)] = &[
+    ("name_0", "Хліб"),
+    ("code_0", "101"),
+    ("price_0", "25,50"),
+    ("group_0", "1"),
+    ("pay", "1"),
+];
+
+/// The console tells a refused deposit, withdrawal and sale in their own words, and its help
+/// no longer says a senior cashier may move service cash in another's shift.
 #[tokio::test]
 async fn the_console_says_who_signs_service_cash() {
     let s = stand().await;
@@ -380,22 +431,28 @@ async fn the_console_says_who_signs_service_cash() {
     );
     assert!(!help.contains("внесення чи видачу може він або старший касир"));
 
-    let r = submit(&s, &cookie, &csrf, &page, "vidkryty-zminu", OPENER, None).await;
+    let r = submit(&s, &cookie, &csrf, &page, "vidkryty-zminu", OPENER, &[]).await;
     assert_eq!(r.status.as_u16(), 200, "{}", visible_text(&r.body));
-    let r = submit(&s, &cookie, &csrf, &r, "vnesennia", OPENER, Some("500")).await;
+    let r = submit(&s, &cookie, &csrf, &r, "vnesennia", OPENER, &[("amount", "500")]).await;
     assert_eq!(r.status.as_u16(), 200, "{}", visible_text(&r.body));
     let before = ledger(&s).await;
 
-    let r = submit(&s, &cookie, &csrf, &r, "vnesennia", SENIOR, Some("100")).await;
+    let r = submit(&s, &cookie, &csrf, &r, "vnesennia", SENIOR, &[("amount", "100")]).await;
     assert_eq!(r.status.as_u16(), 422, "{}", visible_text(&r.body));
     assert!(visible_text(&r.body).contains(
         "Внесення не проведено: у зміні підписує лише касир, що її відкрив \
          (код SIGNER_CASHIER_MISMATCH)."
     ));
-    let r = submit(&s, &cookie, &csrf, &r, "vydacha", SENIOR, Some("100")).await;
+    let r = submit(&s, &cookie, &csrf, &r, "vydacha", SENIOR, &[("amount", "100")]).await;
     assert_eq!(r.status.as_u16(), 422, "{}", visible_text(&r.body));
     assert!(visible_text(&r.body).contains(
         "Видачу не проведено: у зміні підписує лише касир, що її відкрив \
+         (код SIGNER_CASHIER_MISMATCH)."
+    ));
+    let r = submit(&s, &cookie, &csrf, &r, "prodazh", PLAIN, BREAD).await;
+    assert_eq!(r.status.as_u16(), 422, "{}", visible_text(&r.body));
+    assert!(visible_text(&r.body).contains(
+        "Продаж не проведено: у зміні підписує лише касир, що її відкрив \
          (код SIGNER_CASHIER_MISMATCH)."
     ));
     assert_eq!(

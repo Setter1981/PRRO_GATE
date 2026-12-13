@@ -1599,8 +1599,18 @@ fn x_report_html(turnover: &serde_json::Value, cash_on_hand_kop: i64) -> String 
 
 /// A refusal of the write path in plain Ukrainian (the code itself shown alongside).
 fn refusal_text(op: ConsoleOp, code: &str) -> String {
-    // Service cash in another cashier's shift (operator decision 2026-12-13, E39).
+    // A document in another cashier's shift (operator decision 2026-12-13: E9, E39).
     match (op, code) {
+        (ConsoleOp::Sale, "SIGNER_CASHIER_MISMATCH") => {
+            return format!(
+                "Продаж не проведено: у зміні підписує лише касир, що її відкрив (код {code})."
+            );
+        }
+        (ConsoleOp::Return, "SIGNER_CASHIER_MISMATCH") => {
+            return format!(
+                "Повернення не проведено: у зміні підписує лише касир, що її відкрив (код {code})."
+            );
+        }
         (ConsoleOp::ServiceIn, "SIGNER_CASHIER_MISMATCH") => {
             return format!(
                 "Внесення не проведено: у зміні підписує лише касир, що її відкрив (код {code})."
@@ -1958,10 +1968,12 @@ mod tests {
             "SHIFT_DURATION_LIMIT_EXCEEDED",
         ];
         let mut reasons = std::collections::HashSet::new();
+        // Through an op none of whose refusals has words of its own (a sale's signer mismatch
+        // has, since 2026-12-13 — `service_cash_by_another_cashier_is_told_in_its_own_words`).
         for code in CODES {
-            let text = refusal_text(ConsoleOp::Sale, code);
+            let text = refusal_text(ConsoleOp::OpenShift, code);
             let reason = text
-                .strip_prefix("Продаж: документ не видано — ")
+                .strip_prefix("Відкрити зміну: документ не видано — ")
                 .and_then(|r| r.strip_suffix(&format!(" (код {code}).")))
                 .unwrap_or_else(|| panic!("{code}: no reason in {text:?}"));
             assert!(!reason.is_empty(), "{code}");
@@ -1975,11 +1987,21 @@ mod tests {
         );
     }
 
-    /// Service cash refused because another cashier opened the shift (operator decision
-    /// 2026-12-13, E39) says so in its own words; a sale keeps the general reason, which no
-    /// longer names a senior cashier.
+    /// A sale, a return and service cash refused because another cashier opened the shift
+    /// (operator decision 2026-12-13: E9, E39) say so in their own words; any other op keeps
+    /// the general reason, which no longer names a senior cashier.
     #[test]
     fn service_cash_by_another_cashier_is_told_in_its_own_words() {
+        assert_eq!(
+            refusal_text(ConsoleOp::Sale, "SIGNER_CASHIER_MISMATCH"),
+            "Продаж не проведено: у зміні підписує лише касир, що її відкрив \
+             (код SIGNER_CASHIER_MISMATCH)."
+        );
+        assert_eq!(
+            refusal_text(ConsoleOp::Return, "SIGNER_CASHIER_MISMATCH"),
+            "Повернення не проведено: у зміні підписує лише касир, що її відкрив \
+             (код SIGNER_CASHIER_MISMATCH)."
+        );
         assert_eq!(
             refusal_text(ConsoleOp::ServiceIn, "SIGNER_CASHIER_MISMATCH"),
             "Внесення не проведено: у зміні підписує лише касир, що її відкрив \
@@ -1991,11 +2013,11 @@ mod tests {
              (код SIGNER_CASHIER_MISMATCH)."
         );
         assert_eq!(
-            refusal_text(ConsoleOp::Sale, "SIGNER_CASHIER_MISMATCH"),
-            "Продаж: документ не видано — документ у зміні видає касир, який її відкрив \
+            refusal_text(ConsoleOp::XReport, "SIGNER_CASHIER_MISMATCH"),
+            "X-звіт: документ не видано — документ у зміні видає касир, який її відкрив \
              (код SIGNER_CASHIER_MISMATCH)."
         );
-        // Other refusals of service cash keep the table's words.
+        // Other refusals of these ops keep the table's words.
         assert_eq!(
             refusal_text(ConsoleOp::ServiceOut, "CASH_INSUFFICIENT"),
             "Службова видача: документ не видано — у касі недостатньо готівки \
