@@ -912,7 +912,7 @@ fn plan(
     // S4 — this register's document (its number, compared on the raw field). The taxpayer
     // number is not a refusal: the other program writes the VAT number or `0` there.
     let (fn_ok, _) = read.ours(fiscal_number, tax_number);
-    if !fn_ok && false {
+    if !fn_ok {
         return Plan::Refuse(read.foreign(fiscal_number, tax_number));
     }
     // S7 — already our seed.
