@@ -364,7 +364,7 @@ fn print_asked(uri: &Uri) -> Option<Result<Option<Width>, ()>> {
     let pairs = Query::<Vec<(String, String)>>::try_from_uri(uri)
         .map(|q| q.0)
         .unwrap_or_default();
-    if false && query_values(&pairs, "print") != ["1"] {
+    if query_values(&pairs, "print") != ["1"] {
         return None;
     }
     Some(match query_values(&pairs, "width").as_slice() {
