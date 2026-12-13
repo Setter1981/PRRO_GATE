@@ -482,8 +482,8 @@ enum Registers {
 pub struct ActionRunner {
     app: App,
     registers: Registers,
-    /// Actions running inside the service right now ([`ActionRunner::running`]): a self-update
-    /// is never installed while one runs (`update::decision`).
+    /// Actions running inside the service right now ([`ActionRunner::running_counter`]): a
+    /// self-update is never installed while one runs (`update::decision`).
     running: Arc<std::sync::atomic::AtomicUsize>,
 }
 
@@ -553,13 +553,9 @@ impl ActionRunner {
         &self.app
     }
 
-    /// Actions running inside the service right now (through [`Self::run_in_service`]).
-    pub fn running(&self) -> usize {
-        self.running.load(std::sync::atomic::Ordering::SeqCst)
-    }
-
-    /// The counter behind [`Self::running`] — for a probe that must not hold the runner (and
-    /// through it the app): `update::controller::ServiceProbe`.
+    /// The count of actions running inside the service right now (through
+    /// [`Self::run_in_service`]) — for a probe that must not hold the runner (and through it
+    /// the app): `update::controller::ServiceProbe`.
     pub fn running_counter(&self) -> Arc<std::sync::atomic::AtomicUsize> {
         Arc::clone(&self.running)
     }

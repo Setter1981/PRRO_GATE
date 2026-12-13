@@ -174,9 +174,6 @@ impl UpdateController {
     pub fn config_path(&self) -> &std::path::Path {
         &self.config_path
     }
-    pub fn cfg(&self) -> &UpdatesCfg {
-        &self.cfg
-    }
 
     /// The running service attaches what `install` judges by, and where audits go.
     pub fn attach(&self, probe: Arc<dyn QuietProbe>, pool: sqlx::SqlitePool) {
