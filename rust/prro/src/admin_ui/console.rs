@@ -341,6 +341,36 @@ fn chosen_payment(
         .ok_or_else(|| "Оберіть форму оплати.".to_string())
 }
 
+/// What a sale's payment leg carries: the total, or — for a cash form with «Отримано
+/// готівкою» filled — what the customer handed over (the write path derives the change from
+/// it). The field is ignored for a non-cash form. Less than the total is refused here: an
+/// ordinary typo, not worth a trip to the write path.
+fn sale_leg_amount(
+    form: &HashMap<String, String>,
+    ctx: &ConsoleCtx,
+    total: u64,
+) -> Result<u64, String> {
+    let received = field(form, "received");
+    let cash = field(form, "pay")
+        .parse::<i64>()
+        .ok()
+        .and_then(|p| ctx.pay_forms.iter().find(|f| f.0 == p))
+        .is_some_and(|f| f.2);
+    if !cash || received.is_empty() {
+        return Ok(total);
+    }
+    let received = parse_fixed(received, 2).ok_or_else(|| {
+        "Отримано готівкою — сума в гривнях, наприклад 500 або 120,50.".to_string()
+    })?;
+    if received < total {
+        return Err(format!(
+            "Отримано готівкою менше, ніж сума чека ({}).",
+            money(i64::try_from(total).unwrap_or(i64::MAX))
+        ));
+    }
+    Ok(received)
+}
+
 /// An item of a stored sale (the converted payload `fiscal_documents.payload_json` holds).
 #[derive(Debug, Clone, serde::Deserialize)]
 struct StoredItem {
@@ -511,7 +541,8 @@ async fn build_payload(
                 return Err("Додайте хоча б один товар.".into());
             }
             let total = total_of(&p.goods)?;
-            p.payments.push(chosen_payment(form, ctx, total)?);
+            let paid = sale_leg_amount(form, ctx, total)?;
+            p.payments.push(chosen_payment(form, ctx, paid)?);
             p.totals.sale_kopecks = total;
         }
         ConsoleOp::Return => {
@@ -889,13 +920,28 @@ fn sale_form(
     }
     s.push_str("</tbody></table></div>");
     s.push_str(&pay_select(ctx, field(posted, "pay").parse().ok(), "sale"));
+    let has_cash = ctx.pay_forms.iter().any(|f| f.2);
+    if has_cash {
+        s.push_str(&format!(
+            "<div><label for=\"rcv-sale\">Отримано готівкою, грн</label><input id=\"rcv-sale\" \
+             name=\"received\" inputmode=\"decimal\" size=\"8\" value=\"{}\"></div>",
+            v("received".to_string())
+        ));
+    }
     s.push_str(&who_fields(ctx, cashier, "sale"));
     s.push_str("<div><button type=\"submit\">Видати чек</button></div></form>");
     s.push_str(
         "<p class=\"small\">Кількість порожня — 1. Код порожній — береться код цього товару з \
          нещодавнього чека, інакше складається з назви. Суму чека рахує шлюз так само, як для \
-         касової програми.</p>",
+         касової програми.",
     );
+    if has_cash {
+        s.push_str(
+            " «Отримано готівкою» — скільки дав покупець, якщо платить готівкою: решту рахує \
+             шлюз. Порожнє — без решти; для безготівкової оплати не враховується.",
+        );
+    }
+    s.push_str("</p>");
     if !ctx.recent.is_empty() {
         s.push_str("<datalist id=\"recent-goods\">");
         for g in &ctx.recent {
@@ -1425,8 +1471,17 @@ pub(super) async fn post(
     };
     match resp.body {
         IngressBody::Success(r) => {
-            flash.result =
-                Some(result_html(&st, &fiscal_number, op, &r.document_id, seen_before).await);
+            flash.result = Some(
+                result_html(
+                    &st,
+                    &fiscal_number,
+                    op,
+                    &r.document_id,
+                    seen_before,
+                    r.change_kopecks,
+                )
+                .await,
+            );
         }
         IngressBody::XReport(x) => {
             flash.result = Some(x_report_html(&x.turnover, x.cash_on_hand_kop));
@@ -1481,13 +1536,27 @@ async fn audit(st: &AdminUiState, fiscal_number: &str, payload: serde_json::Valu
     }
 }
 
-/// The issued document, as the ledger holds it.
+/// The change to give, as the write path's answer states it (`change_kopecks`): a `Решта`
+/// entry of the result's list, beside `Сума` — nothing when there is none.
+fn change_html(change_kop: Option<u64>) -> String {
+    change_kop
+        .map(|c| {
+            format!(
+                "<dt>Решта</dt><dd class=\"num\" id=\"change\">{}</dd>",
+                esc(&money(i64::try_from(c).unwrap_or(i64::MAX)))
+            )
+        })
+        .unwrap_or_default()
+}
+
+/// The issued document, as the ledger holds it, and the change the answer states.
 async fn result_html(
     st: &AdminUiState,
     fiscal_number: &str,
     op: ConsoleOp,
     document_hex: &str,
     repeated: bool,
+    change_kop: Option<u64>,
 ) -> String {
     let f = esc(fiscal_number);
     let doc = unhex16(document_hex);
@@ -1506,10 +1575,16 @@ async fn result_html(
             Tone::Warn,
         ));
     }
+    let change = change_html(change_kop);
     let Some(d) = view else {
         s.push_str(&format!(
-            "<h2>{} — прийнято</h2><p class=\"small\">Документ {} ще не видно в журналі каси.</p></section>",
+            "<h2>{} — прийнято</h2>{}<p class=\"small\">Документ {} ще не видно в журналі каси.</p></section>",
             esc(op.title()),
+            if change.is_empty() {
+                String::new()
+            } else {
+                format!("<dl>{change}</dl>")
+            },
             esc(document_hex)
         ));
         return s;
@@ -1540,6 +1615,7 @@ async fn result_html(
             esc(&money(t))
         ));
     }
+    s.push_str(&change);
     s.push_str(&format!(
         "</dl><p><a href=\"/kasa/{f}/chek/{}\">Документ у журналі каси →</a></p></section>",
         esc(document_hex)

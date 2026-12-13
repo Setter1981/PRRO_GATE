@@ -745,6 +745,63 @@ async fn a_receipt_without_change_renders_as_before_change_was_shown() {
     }
 }
 
+/// A sale of 150,00 paid card 50,00 + cash 200,00: the cash leg stores what was handed over
+/// (200,00) and the change given from it (`rm` 100,00). The page reads «Отримано» 200,00 with
+/// «Решта: 100,00 грн» beside it — not "paid 200,00" — and the card leg gets no change line.
+#[tokio::test]
+async fn a_receipt_paid_with_change_shows_the_change_beside_what_was_handed_over() {
+    let ui = ui().await;
+    register(&ui.main, "OPENED").await;
+    let payload = serde_json::json!({
+        "items": [{"code": "1", "name": "Хліб", "price_kop": 15_000, "quantity_thousandths": 1000,
+                   "sum_kop": 15_000}],
+        "payments": [
+            {"name": "Картка", "sum_kop": 5_000, "type_code": "1", "rrn": "R-1"},
+            {"name": "Готівка", "sum_kop": 20_000, "type_code": "0", "rm": 10_000}
+        ]
+    })
+    .to_string();
+    online_doc(
+        &ui.main,
+        0x52,
+        SHIFT,
+        1,
+        "SELL",
+        Some("SFN-52"),
+        None,
+        Some(15_000),
+        &payload,
+    )
+    .await;
+    let cookie = login(&ui, "2101").await;
+    let page = receipt_page(&ui, &cookie, 0x52).await;
+    let pays = section(&page, "<h2>Оплата</h2>", "</table>");
+    assert!(
+        pays.contains("<th>Форма</th><th>Отримано</th><th>Дані картки / термінала</th>"),
+        "the column is what was handed over: {pays}"
+    );
+    assert!(
+        pays.contains(
+            "<tr><td>Готівка</td><td class=\"num\">200,00\u{a0}грн\
+             <div class=\"small\">Решта: 100,00\u{a0}грн</div></td><td></td></tr>"
+        ),
+        "the cash leg: handed over, and the change beside it: {pays}"
+    );
+    assert!(
+        pays.contains(
+            "<tr><td>Картка</td><td class=\"num\">50,00\u{a0}грн</td>\
+             <td><div class=\"small\">RRN: R-1</div></td></tr>"
+        ),
+        "no change line on the card leg: {pays}"
+    );
+    assert_eq!(pays.matches("Решта").count(), 1, "{pays}");
+    assert!(
+        visible_text(&page).contains("Сума  150,00\u{a0}грн"),
+        "the receipt's total is still the total: {}",
+        visible_text(&page)
+    );
+}
+
 // ── period report ───────────────────────────────────────────────────────────
 
 fn stored_z(cash_in: i64, card_in: i64, out: i64, smi: i64, txi: i64) -> String {
