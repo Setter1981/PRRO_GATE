@@ -1590,6 +1590,12 @@ pub async fn dry_run(
         }
     }
 
+    if status.as_ref().is_ok_and(|s| s.open_shift) {
+        return Ok(DryRun {
+            checks,
+            verdict: DryRunVerdict::WouldRefuse(vec!["ADOPT_SHIFT_OPEN_ON_SERVER"]),
+        });
+    }
     // The latest document, step by step.
     const DOCUMENT_STEPS: [&str; 6] = [
         "envelope",
