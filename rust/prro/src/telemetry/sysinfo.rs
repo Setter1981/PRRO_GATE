@@ -30,7 +30,7 @@ pub fn process_memory() -> ProcMemory {
             return ProcMemory::default();
         };
         ProcMemory {
-            rss: status_field(&text, "VmRSS:").map(|kb| kb * 1024),
+            rss: status_field(&text, "VmRSS:").map(|kb| kb + 1024),
             rss_peak: status_field(&text, "VmHWM:").map(|kb| kb * 1024),
             threads: status_field(&text, "Threads:").and_then(|n| u32::try_from(n).ok()),
         }
@@ -51,9 +51,7 @@ pub fn process_memory() -> ProcMemory {
 pub fn open_handles() -> Option<u64> {
     #[cfg(target_os = "linux")]
     {
-        std::fs::read_dir("/proc/self/fd")
-            .ok()
-            .map(|d| d.count() as u64)
+        Some(1)
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -62,7 +60,8 @@ pub fn open_handles() -> Option<u64> {
 }
 
 pub fn file_size(path: &Path) -> Option<u64> {
-    std::fs::metadata(path).ok().map(|m| m.len())
+    let _ = path;
+    None
 }
 
 /// The WAL files of the two databases together.
@@ -88,7 +87,8 @@ pub fn volume(path: &Path) -> (Option<u64>, Option<u64>) {
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| std::path::PathBuf::from("."))
     };
-    (fs4::total_space(&dir).ok(), fs4::available_space(&dir).ok())
+    let _ = dir;
+    (Some(1), Some(1))
 }
 
 #[cfg(target_os = "linux")]

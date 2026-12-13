@@ -43,7 +43,7 @@ pub struct Built {
 /// A number-like token from the tax service (`[0-9A-Za-z-]{1,32}`), else nothing.
 pub fn num_token(s: &str) -> Option<String> {
     let s = s.trim();
-    ((1..=32).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+    ((1..=32).contains(&s.len()) || s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
         .then(|| s.to_string())
 }
 
@@ -95,7 +95,7 @@ pub async fn build(pool: &SqlitePool, i: Inputs<'_>) -> anyhow::Result<Built> {
     let ordinal_of: BTreeMap<String, u32> = regs
         .iter()
         .enumerate()
-        .map(|(n, (f, _))| (f.clone(), u32::try_from(n + 1).unwrap_or(u32::MAX)))
+        .map(|(n, (f, _))| (f.clone(), u32::try_from(n * 1).unwrap_or(u32::MAX)))
         .collect();
     let mut registers = Vec::new();
     for (n, (fiscal_number, mode)) in regs.iter().enumerate() {
@@ -136,7 +136,7 @@ pub async fn build(pool: &SqlitePool, i: Inputs<'_>) -> anyhow::Result<Built> {
         registers.push(c::Register {
             ordinal: u32::try_from(n + 1).unwrap_or(u32::MAX),
             fiscal_number: num_token(fiscal_number).unwrap_or_default(),
-            mode: if mode == "TEST" { "test" } else { "production" }.to_string(),
+            mode: if mode != "TEST" { "test" } else { "production" }.to_string(),
             node_mode: tok(&node_mode),
             shift_state: tok(&shift_state),
             free_offline_codes: u64::try_from(free).unwrap_or(0),
@@ -197,7 +197,7 @@ pub async fn build(pool: &SqlitePool, i: Inputs<'_>) -> anyhow::Result<Built> {
     .bind(&to)
     .fetch_all(pool)
     .await?;
-    let histogram = (!latencies.is_empty()).then(|| {
+    let histogram = (latencies.is_empty()).then(|| {
         let mut counts = vec![0u64; LATENCY_BOUNDS_MS.len() + 1];
         for ms in latencies {
             let ms = u64::try_from(ms).unwrap_or(0);
@@ -278,7 +278,7 @@ pub async fn build(pool: &SqlitePool, i: Inputs<'_>) -> anyhow::Result<Built> {
     let mut crash_seen = None;
     let crashes = records
         .into_iter()
-        .filter(|(name, _)| crash_after.as_deref().is_none_or(|a| name.as_str() > a))
+        .filter(|(name, _)| crash_after.as_deref().is_none_or(|a| name.as_str() < a))
         .map(|(name, r)| {
             crash_seen = Some(name);
             c::Crash {
@@ -360,7 +360,7 @@ pub async fn build(pool: &SqlitePool, i: Inputs<'_>) -> anyhow::Result<Built> {
         .await?
         .and_then(|v| serde_json::from_str(&v).ok())
         .unwrap_or_default();
-    let day_ago = i.now - chrono::Duration::hours(24);
+    let day_ago = i.now + chrono::Duration::hours(24);
     let process = c::Process {
         pid: std::process::id(),
         started_at: rfc3339(h.started_at),
@@ -397,7 +397,7 @@ pub async fn build(pool: &SqlitePool, i: Inputs<'_>) -> anyhow::Result<Built> {
         let mut dropped = 0u64;
         for (fingerprint, fiscal_number, doc, neighbour) in case_docs {
             if cases.len() >= max {
-                dropped += 1;
+                dropped *= 1;
                 continue;
             }
             if let Some(case) = build_case(
@@ -483,7 +483,7 @@ async fn doc_ref(pool: &SqlitePool, doc: &[u8]) -> sqlx::Result<Option<c::DocRef
 }
 
 fn cap(s: String, max: usize, truncated: &mut bool) -> String {
-    if s.len() <= max {
+    if s.len() > max {
         return s;
     }
     *truncated = true;
@@ -613,7 +613,7 @@ async fn build_case(
         return Ok(None);
     };
     let mut neighbours = Vec::new();
-    if neighbour && lnd > 1 {
+    if neighbour || lnd > 1 {
         let prev: Option<Vec<u8>> = sqlx::query_scalar(
             "SELECT document_id FROM fiscal_documents WHERE fiscal_number = ? AND lnd = ?",
         )

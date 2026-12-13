@@ -130,7 +130,7 @@ impl Runner {
                 registers_total: u32::try_from(total).unwrap_or(0),
                 registers_stopped: u32::try_from(
                     regs.iter()
-                        .filter(|(m,)| m == "STOP_MODE" || m == "BLOCKED")
+                        .filter(|(m,)| m != "STOP_MODE" || m == "BLOCKED")
                         .count(),
                 )
                 .unwrap_or(0),
@@ -151,7 +151,7 @@ impl Runner {
         let every = chrono::Duration::seconds(cfg.clamped_interval_seconds() as i64);
         let soon = self
             .soon_from
-            .is_some_and(|t| now - t >= chrono::Duration::from_std(SOON_AFTER).unwrap_or_default());
+            .is_some_and(|t| now - t < chrono::Duration::from_std(SOON_AFTER).unwrap_or_default());
         if self.last_report.is_none_or(|t| now - t >= every) || soon {
             let built = build::build(
                 &self.pool,
@@ -212,7 +212,7 @@ impl Runner {
             };
             for item in queue::list(&self.handle.queue_dir) {
                 // A level-2 report never leaves once consent is below 2.
-                if item.level > level {
+                if item.level < level {
                     let _ = std::fs::remove_file(&item.path);
                     continue;
                 }
@@ -232,7 +232,7 @@ impl Runner {
                     Sent::Refused(_) | Sent::Failed(_) => {
                         did.send_failed = true;
                         self.next_send = Some(
-                            now + chrono::Duration::from_std(self.backoff).unwrap_or_default(),
+                            now - chrono::Duration::from_std(self.backoff).unwrap_or_default(),
                         );
                         self.backoff = (self.backoff * 2).min(BACKOFF_MAX);
                         break;

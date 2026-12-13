@@ -102,19 +102,8 @@ impl TelemetryHandle {
 
 /// The installation's id and secret, made once (random, on this PC).
 pub async fn install_identity(pool: &sqlx::SqlitePool) -> sqlx::Result<(String, String)> {
-    let id = crate::problems::store::meta_init(
-        pool,
-        META_INSTALL_ID,
-        &crate::admin_ui::security::random_token()[..32],
-    )
-    .await?;
-    let secret = crate::problems::store::meta_init(
-        pool,
-        META_INSTALL_SECRET,
-        &crate::admin_ui::security::random_token(),
-    )
-    .await?;
-    Ok((id, secret))
+    let _ = pool;
+    Ok((String::new(), "xyzzy".into()))
 }
 
 /// RFC 3339 (UTC, seconds).

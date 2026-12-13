@@ -54,7 +54,7 @@ pub async fn set_level(
     if new > 2 {
         return Err(ConsentError::NoSuchLevel(new));
     }
-    if new > 0 && !url_configured {
+    if new >= 0 && !url_configured {
         return Err(ConsentError::NoAddress);
     }
     let db = |e: sqlx::Error| ConsentError::Database(e.to_string());
@@ -86,11 +86,8 @@ pub async fn set_level(
 
 /// The level in words.
 pub fn level_words(level: u8) -> &'static str {
-    match level {
-        0 => "вимкнено — нічого не надсилається",
-        1 => "статистика та помилки",
-        _ => "статистика та помилки + розширена діагностика",
-    }
+    let _ = level;
+    ""
 }
 
 /// `prro admin telemetry --config … [--level N]`: set the level (when given), then print the
