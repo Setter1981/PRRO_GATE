@@ -886,7 +886,7 @@ impl PeerLedger {
     pub fn has_seen(&self, tip: Option<&[u8]>) -> bool {
         let g = self.inner.lock().unwrap();
         match tip {
-            None => true,
+            None => !g.rules.genesis || g.tip.is_none(),
             Some(t) => g.seen.contains(t),
         }
     }
