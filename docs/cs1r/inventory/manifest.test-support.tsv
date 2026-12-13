@@ -571,6 +571,7 @@ test-support	prro	prro	services::cert_refresher::helper_tests::parse_iso8601_rou
 test-support	prro	prro	services::cert_refresher::refresh_clamp_tests::refresh_within_days_clamped_to_sane_range	false
 test-support	prro	prro	services::cert_refresher::stale_read_tests::key_roll_atomic_detects_stale_active_ski_and_rolls_back	false
 test-support	prro	prro	services::cert_refresher::stale_read_tests::the_stored_ski_is_the_certificates_own_identifier	false
+test-support	prro	prro	services::dps_probe::tests::reachable_when_any_one_request_got_an_answer	false
 test-support	prro	prro	services::offline_sync::backlog_drain::eligible_arm_tests::c6_eligible_arm_commits_mode_session_audits_and_finalizes_summary	false
 test-support	prro	prro	services::offline_sync::backlog_drain::eligible_arm_tests::c6_finalize_closes_closing_local_pending_drain_ladder_to_closed	false
 test-support	prro	prro	services::offline_sync::backlog_drain::eligible_arm_tests::c6_finalize_closes_opened_local_pending_drain_ladder_to_opened	false
@@ -972,6 +973,7 @@ test-support	prro	prro::admin_ui_diagnostics	a_live_check_says_when_the_last_doc
 test-support	prro	prro::admin_ui_diagnostics	a_live_check_says_when_the_tax_service_is_unreachable	false
 test-support	prro	prro::admin_ui_diagnostics	a_live_check_waits_for_the_registers_lease	false
 test-support	prro	prro::admin_ui_diagnostics	a_live_check_with_all_good_says_so_and_sends_only_reads	false
+test-support	prro	prro::admin_ui_diagnostics	a_live_check_with_one_answer_says_the_tax_service_is_reachable	false
 test-support	prro	prro::admin_ui_diagnostics	a_receipt_offers_its_xml_and_the_tax_service_reply	false
 test-support	prro	prro::admin_ui_diagnostics	a_second_live_check_within_the_cooldown_is_refused	false
 test-support	prro	prro::admin_ui_diagnostics	an_offline_receipt_not_yet_delivered_has_its_xml_but_no_reply	false
