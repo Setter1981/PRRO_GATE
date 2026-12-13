@@ -7827,6 +7827,114 @@ fn slice3_plain_cashiers_z_after_the_ruling_is_refused() {
     });
 }
 
+/// PROBE (to be reverted) — step the X-cash find and its variants, printing both drawers.
+#[test]
+fn probe_x_cash_after_ruled_reopen() {
+    let zby = || S3Op::ZBy {
+        senior: true,
+        script: DpsScript::ack_path(),
+    };
+    let variants: Vec<(&str, Vec<S3Op>)> = vec![
+        (
+            "seed",
+            vec![
+                S3Op::Core(Op::Reboot),
+                zby(),
+                S3Op::Core(Op::OnlineShiftOpen(DpsScript::superseded_tip())),
+            ],
+        ),
+        (
+            "ack-open",
+            vec![
+                S3Op::Core(Op::Reboot),
+                zby(),
+                S3Op::Core(Op::OnlineShiftOpen(DpsScript::ack_path())),
+            ],
+        ),
+        (
+            "no-reboot",
+            vec![
+                zby(),
+                S3Op::Core(Op::OnlineShiftOpen(DpsScript::superseded_tip())),
+            ],
+        ),
+        (
+            "z-new-shift",
+            vec![
+                S3Op::Core(Op::Reboot),
+                zby(),
+                S3Op::Core(Op::OnlineShiftOpen(DpsScript::ack_path())),
+                S3Op::Core(Op::OnlineSell(DpsScript::ack_path())),
+            ],
+        ),
+    ];
+    s3_rt().block_on(async {
+        for (label, ops) in variants {
+            let (mut ctx, mut model, mut s3) = s3_fixture(slice3::Scenario::Ruled).await;
+            let mut st = CrashState::default();
+            let mut steps = slice3::Scenario::Ruled.prefix();
+            steps.extend(ops);
+            for step in &steps {
+                let class = s3_step(&mut ctx, &mut model, &mut s3, step, &mut st).await;
+                let real = prro::services::cash_ledger::cash_on_hand_for_fn(&ctx.pool, ctx.fn_id())
+                    .await
+                    .unwrap();
+                let shifts: Vec<(String, i64)> = sqlx::query_as(
+                    "SELECT state, cash_balance_kop FROM shifts WHERE fiscal_number = ? \
+                     ORDER BY rowid",
+                )
+                .bind(ctx.fn_id())
+                .fetch_all(&ctx.pool)
+                .await
+                .unwrap();
+                eprintln!(
+                    "PROBE {label} | {step:?} | class={class:?} | real_cash={real} | \
+                     model_cash={} opening={} legs={:?} carry={} model_shift={:?} \
+                     real_shift={:?} | docs={:?} | shifts={shifts:?}",
+                    model.cash_on_hand(),
+                    model.opening_cash_kop,
+                    model.cash_by_lnd,
+                    model.carry_cash_kop,
+                    model.shift_state,
+                    ctx.read_shift_state().await,
+                    model.docs,
+                );
+            }
+            if label == "z-new-shift" {
+                let z = interp::run_op(&mut ctx, &Op::OnlineZReport(DpsScript::ack_path())).await;
+                let body: Vec<(i64, String, String)> = sqlx::query_as(
+                    "SELECT lnd, doc_type, payload_json FROM fiscal_documents \
+                     WHERE fiscal_number = ? AND doc_type IN ('Z_REPORT','SHIFT_OPEN') \
+                     ORDER BY lnd",
+                )
+                .bind(ctx.fn_id())
+                .fetch_all(&ctx.pool)
+                .await
+                .unwrap();
+                eprintln!("PROBE {label} Z outcome={z:?}");
+                for (lnd, dt, p) in body {
+                    eprintln!("PROBE {label} BODY lnd={lnd} {dt} {p}");
+                }
+                let shifts: Vec<(String, i64)> = sqlx::query_as(
+                    "SELECT state, cash_balance_kop FROM shifts WHERE fiscal_number = ? \
+                     ORDER BY rowid",
+                )
+                .bind(ctx.fn_id())
+                .fetch_all(&ctx.pool)
+                .await
+                .unwrap();
+                eprintln!("PROBE {label} shifts after Z={shifts:?}");
+            } else {
+                let x = interp::run_op(&mut ctx, &Op::XReport).await;
+                eprintln!(
+                    "PROBE {label} X real={x:?} model_cash={}",
+                    model.cash_on_hand()
+                );
+            }
+        }
+    });
+}
+
 /// Item 2 — the simulated tax service's own `-5`: an offline document that reaches it while no
 /// offline session is open on its side is refused, and production's drain escalates it (the
 /// 2026-12-09 rehearsal). Staged by a corruption (the second session's BEGIN forced to `ACK`, so
