@@ -1409,7 +1409,11 @@ fn hand_check_xml(
 ) -> Result<Vec<u8>, String> {
     let mut out = String::new();
     hand_open(&mut out, fiscal_number, tn, di, 0);
-    hand_tag(&mut out, "C", &[("T", if c.ret { "1" } else { "0" }.into())]);
+    hand_tag(
+        &mut out,
+        "C",
+        &[("T", if c.ret { "1" } else { "0" }.into())],
+    );
     let mut n = 1u32;
     for l in &c.lines {
         hand_tag(
@@ -1590,9 +1594,16 @@ impl ShiftTally {
                 ..HandZPay::default()
             });
         }
-        let any_cash = [self.cash_in, self.cash_out, self.smip, self.smim, self.smop, self.smom]
-            .iter()
-            .any(|v| *v != 0);
+        let any_cash = [
+            self.cash_in,
+            self.cash_out,
+            self.smip,
+            self.smim,
+            self.smop,
+            self.smom,
+        ]
+        .iter()
+        .any(|v| *v != 0);
         if any_cash {
             pays.push(HandZPay {
                 name: "CASH",
@@ -5608,7 +5619,10 @@ async fn run_rounding(name: &'static str, exp: RoundingExp) {
             ),
         ]);
     }
-    assert!(closed, "{name}: the register is NOT confirmed closed; {verdict}");
+    assert!(
+        closed,
+        "{name}: the register is NOT confirmed closed; {verdict}"
+    );
     assert!(
         matches!(body, Ok(Ok(()))),
         "{name}: body {body_outcome}; {verdict}"
@@ -5628,8 +5642,10 @@ async fn rounding_body(
             match &sale_id {
                 Some(id) => Some(id.clone()),
                 None => {
-                    rec.docs
-                        .push(format!("{}: NOT SENT (the sale was not accepted)", step.label));
+                    rec.docs.push(format!(
+                        "{}: NOT SENT (the sale was not accepted)",
+                        step.label
+                    ));
                     continue;
                 }
             }
@@ -6473,8 +6489,12 @@ fn rounding_documents_carry_the_attributes_as_specified() {
     };
     let e31 = docs(RoundingExp::E31, false);
     assert!(e31[0].contains(r#"<M N="2" NM="CASH" SM="5050" SMB="5051" SMM="1" T="0"></M>"#));
-    assert!(e31[0].contains(r#"<P C="exp-1" N="1" NM="Test item" PRC="5051" Q="1000" SM="5051"></P>"#));
-    assert!(e31[0].contains(&format!(r#"<E FN="{R_FN}" N="3" NO="1" SM="5051" TS="{R_TS}"></E>"#)));
+    assert!(
+        e31[0].contains(r#"<P C="exp-1" N="1" NM="Test item" PRC="5051" Q="1000" SM="5051"></P>"#)
+    );
+    assert!(e31[0].contains(&format!(
+        r#"<E FN="{R_FN}" N="3" NO="1" SM="5051" TS="{R_TS}"></E>"#
+    )));
     assert!(e31[1].contains(r#"<M N="2" NM="CASH" SM="5060" SMB="5057" SMP="3" T="0"></M>"#));
     assert!(e31[1].contains(r#"SM="5057" TS="#));
     let e32 = docs(RoundingExp::E32, false);
@@ -6486,7 +6506,8 @@ fn rounding_documents_carry_the_attributes_as_specified() {
     ));
     assert!(docs(RoundingExp::E33, true)[0].contains(r#"SM="2050" SMB="5051" SMM="1""#));
     let e34 = docs(RoundingExp::E34, false);
-    assert!(e34[0].contains(r#"<M N="2" NM="CASH" RM="3440" SM="60000" SMB="56555" SMP="5" T="0"></M>"#));
+    assert!(e34[0]
+        .contains(r#"<M N="2" NM="CASH" RM="3440" SM="60000" SMB="56555" SMP="5" T="0"></M>"#));
     assert!(e34[0].contains(r#"SM="56555" TS="#));
     let e37 = docs(RoundingExp::E37, false);
     assert!(e37[0].contains(r#"<C T="0">"#));
@@ -6495,7 +6516,9 @@ fn rounding_documents_carry_the_attributes_as_specified() {
     assert!(!e37[1].contains("RM="));
     assert!(rounding_plan(RoundingExp::E37, false)[1].refers_to_sale);
     let e38 = docs(RoundingExp::E38, false);
-    assert!(e38[0].contains(r#"PRC="10000" Q="1000" SM="10000"></P><M N="2" NM="CASH" SM="15000" T="0"></M>"#));
+    assert!(e38[0].contains(
+        r#"PRC="10000" Q="1000" SM="10000"></P><M N="2" NM="CASH" SM="15000" T="0"></M>"#
+    ));
     assert!(e38[0].contains(r#"NO="1" SM="15000" TS="#));
     assert!(e38[1].contains(r#"SM="10000"></P><M N="2" NM="CASH" SM="5000" T="0"></M>"#));
     assert!(e38[1].contains(r#"NO="1" SM="5000" TS="#));
@@ -6504,7 +6527,9 @@ fn rounding_documents_carry_the_attributes_as_specified() {
     }
     // No document of these experiments is longer than one line of goods + two rows.
     for exp in [RoundingExp::E31, RoundingExp::E34, RoundingExp::E38] {
-        assert!(docs(exp, false).iter().all(|x| x.starts_with(r#"<RQ NDv="ПРО_каса" PrV="1.1" V="1"><DAT DI="1""#)));
+        assert!(docs(exp, false)
+            .iter()
+            .all(|x| x.starts_with(r#"<RQ NDv="ПРО_каса" PrV="1.1" V="1"><DAT DI="1""#)));
     }
 }
 
@@ -6524,17 +6549,29 @@ fn rounding_rows_consistent(c: &HandCheck) -> bool {
 
 #[test]
 fn rounding_arithmetic_of_the_documents() {
-    for exp in [RoundingExp::E31, RoundingExp::E33, RoundingExp::E34, RoundingExp::E37] {
+    for exp in [
+        RoundingExp::E31,
+        RoundingExp::E33,
+        RoundingExp::E34,
+        RoundingExp::E37,
+    ] {
         for s in rounding_plan(exp, false) {
             assert!(rounding_rows_consistent(&s.check), "{exp:?} {}", s.label);
         }
     }
     for s in rounding_plan(RoundingExp::E32, false) {
-        assert!(!rounding_rows_consistent(&s.check), "E32 is wrong on purpose: {}", s.label);
+        assert!(
+            !rounding_rows_consistent(&s.check),
+            "E32 is wrong on purpose: {}",
+            s.label
+        );
     }
     // E38: the total is not the lines' sum.
     for s in rounding_plan(RoundingExp::E38, false) {
-        assert_ne!(s.check.total, s.check.lines.iter().map(|l| l.sum).sum::<i64>());
+        assert_ne!(
+            s.check.total,
+            s.check.lines.iter().map(|l| l.sum).sum::<i64>()
+        );
     }
 }
 
@@ -6556,21 +6593,27 @@ fn rounding_z_from_what_was_accepted() {
     // Only E31(b) accepted: rounding up only.
     let mut only_b = ShiftTally::default();
     only_b.add(&rounding_plan(RoundingExp::E31, false)[1].check);
-    assert!(r_z_xml(&only_b.z(1, ZMode::Rounded)).contains(r#"<M NM="CASH" SMI="5060" SMIP="3" SMO="0" T="0"></M>"#));
+    assert!(r_z_xml(&only_b.z(1, ZMode::Rounded))
+        .contains(r#"<M NM="CASH" SMI="5060" SMIP="3" SMO="0" T="0"></M>"#));
     let e35 = tally_of(RoundingExp::E35);
-    assert!(r_z_xml(&e35.z(1, rounding_z_modes(RoundingExp::E35).0)).contains(r#"<M NM="CASH" SMI="5050" SMO="0" T="0"></M>"#));
-    assert!(r_z_xml(&e35.z(1, rounding_z_modes(RoundingExp::E35).1)).contains(r#"SMI="5050" SMIM="1" SMO="0""#));
+    assert!(r_z_xml(&e35.z(1, rounding_z_modes(RoundingExp::E35).0))
+        .contains(r#"<M NM="CASH" SMI="5050" SMO="0" T="0"></M>"#));
+    assert!(r_z_xml(&e35.z(1, rounding_z_modes(RoundingExp::E35).1))
+        .contains(r#"SMI="5050" SMIM="1" SMO="0""#));
     let e36 = tally_of(RoundingExp::E36);
-    assert!(r_z_xml(&e36.z(1, rounding_z_modes(RoundingExp::E36).0)).contains(r#"SMI="5050" SMIM="-1" SMO="0""#));
+    assert!(r_z_xml(&e36.z(1, rounding_z_modes(RoundingExp::E36).0))
+        .contains(r#"SMI="5050" SMIM="-1" SMO="0""#));
     let e37 = tally_of(RoundingExp::E37);
     assert!(r_z_xml(&e37.z(1, ZMode::Rounded)).contains(
         r#"<M NM="CASH" SMI="5050" SMIM="1" SMO="5050" SMOM="1" T="0"></M><NC NI="1" NO="1"></NC>"#
     ));
-    assert!(r_z_xml(&tally_of(RoundingExp::E34).z(1, ZMode::Rounded)).contains(r#"<M NM="CASH" SMI="56560" SMIP="5" SMO="0" T="0"></M>"#));
+    assert!(r_z_xml(&tally_of(RoundingExp::E34).z(1, ZMode::Rounded))
+        .contains(r#"<M NM="CASH" SMI="56560" SMIP="5" SMO="0" T="0"></M>"#));
     assert!(r_z_xml(&tally_of(RoundingExp::E33).z(1, ZMode::Rounded)).contains(
         r#"<M NM="CARD" SMI="3000" SMO="0" T="1"></M><M NM="CASH" SMI="2050" SMIM="1" SMO="0" T="0"></M>"#
     ));
-    assert!(r_z_xml(&tally_of(RoundingExp::E38).z(1, ZMode::Rounded)).contains(r#"<M NM="CASH" SMI="20000" SMO="0" T="0"></M><NC NI="2" NO="0">"#));
+    assert!(r_z_xml(&tally_of(RoundingExp::E38).z(1, ZMode::Rounded))
+        .contains(r#"<M NM="CASH" SMI="20000" SMO="0" T="0"></M><NC NI="2" NO="0">"#));
 }
 
 #[test]
@@ -6583,9 +6626,18 @@ fn rounding_caps_modes_and_verdict() {
     assert_eq!(rounding_caps(RoundingExp::E36), (13, 5));
     assert_eq!(rounding_caps(RoundingExp::E37), (14, 6));
     assert_eq!(rounding_caps(RoundingExp::E38), (14, 6));
-    assert_eq!(rounding_z_modes(RoundingExp::E31), (ZMode::Rounded, ZMode::Plain));
-    assert_eq!(rounding_z_modes(RoundingExp::E35), (ZMode::Plain, ZMode::Rounded));
-    assert_eq!(rounding_z_modes(RoundingExp::E36), (ZMode::NegativeSmim, ZMode::Rounded));
+    assert_eq!(
+        rounding_z_modes(RoundingExp::E31),
+        (ZMode::Rounded, ZMode::Plain)
+    );
+    assert_eq!(
+        rounding_z_modes(RoundingExp::E35),
+        (ZMode::Plain, ZMode::Rounded)
+    );
+    assert_eq!(
+        rounding_z_modes(RoundingExp::E36),
+        (ZMode::NegativeSmim, ZMode::Rounded)
+    );
     let rec = RoundingRec {
         docs: vec!["a: OK(id=x)".into()],
         z_test: "OK(id=y)".into(),
