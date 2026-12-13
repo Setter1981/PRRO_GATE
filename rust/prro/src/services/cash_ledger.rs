@@ -169,7 +169,7 @@ pub async fn aggregate_shift_cash(
         for p in parsed.payments {
             // type_code "0" = a cash-class payment form (form 1, and any further form marked
             // cash), counted net of the change given from it.
-            let settled = p.sum_kop;
+            let settled = p.settled_kop();
             if p.type_code == "0" && settled > 0 {
                 match doc_type {
                     DocType::Sell => cash_sell = cash_sell.saturating_add(settled),

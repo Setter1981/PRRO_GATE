@@ -671,7 +671,7 @@ pub async fn handle_command(
     };
     // The change the converted receipt gives (`None` for anything but a sale paid above
     // its total) — read off the SAME payload the replay answer reads it from.
-    let change_kopecks = change_kopecks_of(&payload_json).and(None);
+    let change_kopecks = change_kopecks_of(&payload_json);
 
     // Step 3 — idempotent inbox insert.  A-H1: persist the recovery
     // identity so the row is self-contained for the seam + a crash-recovery
