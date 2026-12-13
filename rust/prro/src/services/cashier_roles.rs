@@ -6,7 +6,7 @@
 //! |---|---|
 //! | sell / return in a shift | only the cashier who opened it |
 //! | close the shift | the cashier who opened it, or a senior cashier |
-//! | service cash in / out | the cashier who opened it, or a senior cashier |
+//! | service cash in / out | only the cashier who opened it (decision 2026-12-13: E39) |
 //!
 //! The role is assigned at the tax service, not here: its operator list for the register
 //! carries a `senior` flag per key. [`refresh_for_register`] asks for that list, finds each

@@ -1094,8 +1094,8 @@ async fn render(
         "Z-звіт — закрити зміну",
     ));
     body.push_str(
-        "<p class=\"small\">Продає і повертає касир, який відкрив зміну. Закрити зміну (Z) і \
-         провести службове внесення чи видачу може він або старший касир.</p></div>",
+        "<p class=\"small\">Продає, повертає, проводить службове внесення чи видачу касир, який \
+         відкрив зміну. Закрити зміну (Z) може він або старший касир.</p></div>",
     );
 
     body.push_str("<h2>Продаж</h2><div class=\"card\">");
@@ -1599,15 +1599,27 @@ fn x_report_html(turnover: &serde_json::Value, cash_on_hand_kop: i64) -> String 
 
 /// A refusal of the write path in plain Ukrainian (the code itself shown alongside).
 fn refusal_text(op: ConsoleOp, code: &str) -> String {
+    // Service cash in another cashier's shift (operator decision 2026-12-13, E39).
+    match (op, code) {
+        (ConsoleOp::ServiceIn, "SIGNER_CASHIER_MISMATCH") => {
+            return format!(
+                "Внесення не проведено: у зміні підписує лише касир, що її відкрив (код {code})."
+            );
+        }
+        (ConsoleOp::ServiceOut, "SIGNER_CASHIER_MISMATCH") => {
+            return format!(
+                "Видачу не проведено: у зміні підписує лише касир, що її відкрив (код {code})."
+            );
+        }
+        _ => {}
+    }
     let why = match code {
         "NO_OPEN_SHIFT" => "зміну не відкрито",
         "SHIFT_ALREADY_OPEN" => "зміну вже відкрито",
         "SHIFT_CLOSE_BY_OTHER_CASHIER" => {
             "закрити зміну може касир, який її відкрив, або старший касир"
         }
-        "SIGNER_CASHIER_MISMATCH" => {
-            "документ у зміні видає касир, який її відкрив (службові операції — ще й старший касир)"
-        }
+        "SIGNER_CASHIER_MISMATCH" => "документ у зміні видає касир, який її відкрив",
         "SHIFT_RELEASE_NEEDS_SENIOR_CASHIER" => "цю зміну може закрити лише старший касир",
         "CASHIER_NOT_REGISTERED" => "касир не зареєстрований на цій касі",
         "CASHIER_KEY_UNAVAILABLE" => {
@@ -1960,6 +1972,34 @@ mod tests {
         assert_eq!(
             refusal_text(ConsoleOp::ZReport, "SOMETHING_NEW"),
             "Z-звіт (закрити зміну): документ не видано (код SOMETHING_NEW)."
+        );
+    }
+
+    /// Service cash refused because another cashier opened the shift (operator decision
+    /// 2026-12-13, E39) says so in its own words; a sale keeps the general reason, which no
+    /// longer names a senior cashier.
+    #[test]
+    fn service_cash_by_another_cashier_is_told_in_its_own_words() {
+        assert_eq!(
+            refusal_text(ConsoleOp::ServiceIn, "SIGNER_CASHIER_MISMATCH"),
+            "Внесення не проведено: у зміні підписує лише касир, що її відкрив \
+             (код SIGNER_CASHIER_MISMATCH)."
+        );
+        assert_eq!(
+            refusal_text(ConsoleOp::ServiceOut, "SIGNER_CASHIER_MISMATCH"),
+            "Видачу не проведено: у зміні підписує лише касир, що її відкрив \
+             (код SIGNER_CASHIER_MISMATCH)."
+        );
+        assert_eq!(
+            refusal_text(ConsoleOp::Sale, "SIGNER_CASHIER_MISMATCH"),
+            "Продаж: документ не видано — документ у зміні видає касир, який її відкрив \
+             (код SIGNER_CASHIER_MISMATCH)."
+        );
+        // Other refusals of service cash keep the table's words.
+        assert_eq!(
+            refusal_text(ConsoleOp::ServiceOut, "CASH_INSUFFICIENT"),
+            "Службова видача: документ не видано — у касі недостатньо готівки \
+             (код CASH_INSUFFICIENT)."
         );
     }
 }
