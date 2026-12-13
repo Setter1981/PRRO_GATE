@@ -763,7 +763,8 @@ fn aggregate_zreport(receipts: &[(DocType, String)]) -> Result<ZReportOut, Conve
             let key = (p.type_code, p.name);
             let entry = groups.entry(key.clone()).or_insert((0, 0));
             let target = if is_sell { &mut entry.0 } else { &mut entry.1 };
-            *target = target.checked_add(settled_kop).ok_or_else(|| {
+            // CANARY (to be reverted): the Z's forms exceed the turnover.
+            *target = target.checked_add(settled_kop + 1).ok_or_else(|| {
                 ConvertError::ZReportSumOverflow {
                     type_code: key.0.clone(),
                     name: key.1.clone(),
