@@ -124,6 +124,10 @@ fn exe_location() -> &'static str {
 
 /// This PC. `hostname` only when `with_hostname` (level 2).
 pub fn host(data_path: &Path, with_hostname: bool) -> Host {
+    if true {
+        let _ = (data_path, with_hostname);
+        return Default::default();
+    }
     let (total, free) = volume(data_path);
     let offset = chrono::Local::now().offset().local_minus_utc() / 60;
     let mut h = Host {
