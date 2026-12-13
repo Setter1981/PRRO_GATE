@@ -148,6 +148,16 @@ async fn drawer(pool: &SqlitePool, fn_id: &str) -> i64 {
     kop
 }
 
+/// `(re_derived, stored)` of the open shift's opening anchor — the pair Check 16 compares,
+/// computed even where the scan's seam guard skips the comparison.
+async fn anchor(pool: &SqlitePool, fn_id: &str) -> Option<(i64, i64)> {
+    let a = prro::services::cash_ledger::reconcile_opening_anchor(pool, fn_id)
+        .await
+        .unwrap();
+    eprintln!("TRACE reconcile_opening_anchor(re_derived, stored)={a:?}");
+    a
+}
+
 async fn violations(pool: &SqlitePool) -> Vec<Violation> {
     let v = scan(pool).await.unwrap();
     eprintln!("TRACE scan={v:?}");
@@ -185,6 +195,7 @@ async fn seed_3457a5d5_cash_anchor_drift_comes_from_the_force_close_seam() {
             re_derived: 15_000,
         }]
     );
+    assert_eq!(anchor(&ctx.pool, &fn_id).await, Some((15_000, 0)));
     assert_eq!(s.len(), 3, "fixture shift + rolled-back open + the open shift");
     // Shift 1 — the fixture shift: it holds the 15 000 cash sale and was closed by the TEST SEAM
     // (`force_shift_closed`): CLOSED with no closing document and its opening (0) still stored.
@@ -246,6 +257,7 @@ async fn operator_accepted_held_z_loses_the_shift_cash_from_the_next_opening() {
     assert_eq!(s[2].state, "OPENED");
     assert_eq!(s[2].cash_balance_kop, 15_000, "TODAY: correct is 30 000");
     assert_eq!(kop, 15_000, "TODAY: the drawer reads 15 000 of the real 30 000");
+    assert_eq!(anchor(&ctx.pool, &fn_id).await, Some((30_000, 15_000)));
     assert_eq!(
         v,
         vec![Violation::CashAnchorDrift {
@@ -282,6 +294,8 @@ async fn operator_accepted_held_z_from_a_zero_opening_is_masked_by_the_scan_guar
     assert_eq!(s[0].cash_balance_kop, 0, "TODAY: correct closing is 15 000");
     assert_eq!(s[1].cash_balance_kop, 0, "TODAY: correct opening is 15 000");
     assert_eq!(kop, 0, "TODAY: the drawer reads 0 of the real 15 000");
+    // The journal itself knows: re-derived 15 000 against the stored 0.
+    assert_eq!(anchor(&ctx.pool, &fn_id).await, Some((15_000, 0)));
     assert!(v.is_empty(), "TODAY: the seam guard hides the drift");
 }
 
@@ -315,5 +329,6 @@ async fn offline_z_drain_close_loses_the_shift_cash_from_the_next_opening() {
     assert_eq!(s[1].state, "OPENED");
     assert_eq!(s[1].cash_balance_kop, 0, "TODAY: correct opening is 15 000");
     assert_eq!(kop, 0, "TODAY: the drawer reads 0 of the real 15 000");
+    assert_eq!(anchor(&ctx.pool, &fn_id).await, Some((15_000, 0)));
     assert!(v.is_empty(), "TODAY: the seam guard hides the drift");
 }
