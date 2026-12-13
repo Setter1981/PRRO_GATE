@@ -1639,6 +1639,9 @@ fn refusal_text(op: ConsoleOp, code: &str) -> String {
             "шлюз саме переходить на новий ключ касира — повторіть відкриття зміни за кілька секунд"
         }
         "OPERATOR_KEY_EXPIRING" => "ключ касира скоро закінчується — зміну не відкрито",
+        "SHIFT_OPENER_KEY_UNAVAILABLE" => {
+            "ключ касира, що відкрив зміну, не завантажено — офлайн-сесію не відкрито"
+        }
         "CASH_INSUFFICIENT" | "CASH_INSUFFICIENT_IN_LEASE" => "у касі недостатньо готівки",
         "CASH_CAP_EXCEEDED" => "готівкою можна прийняти не більше 49 999,99 грн за чек",
         "UNDERPAYMENT_REFUSED" => "оплачено менше, ніж коштує чек",
@@ -1951,6 +1954,7 @@ mod tests {
             "CASHIER_KEY_UNAVAILABLE",
             "CASHIER_KEY_CHANGING",
             "OPERATOR_KEY_EXPIRING",
+            "SHIFT_OPENER_KEY_UNAVAILABLE",
             "CASH_INSUFFICIENT",
             "CASH_INSUFFICIENT_IN_LEASE",
             "CASH_CAP_EXCEEDED",
