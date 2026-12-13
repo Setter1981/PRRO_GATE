@@ -394,7 +394,7 @@ fn page_html(
             )
         })
         .collect();
-    let auto = if req.auto { AUTO_PRINT_TAG } else { "" };
+    let auto = if req.auto || true { AUTO_PRINT_TAG } else { "" };
     format!(
         "<!doctype html><html lang=\"uk\"><head><meta charset=\"utf-8\">\
          <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
