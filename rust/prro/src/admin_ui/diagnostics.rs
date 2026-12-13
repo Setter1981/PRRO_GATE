@@ -275,7 +275,6 @@ fn offline_session_word(state: &str) -> &'static str {
     match state {
         "OPEN" => "відкрита",
         "DRAINING" => "досилання документів у ДПС",
-        "OPENING" => "відкривається",
         _ => "у невідомому стані",
     }
 }
