@@ -867,7 +867,10 @@ mod response_tests {
             other_fiscal_number: None,
         };
         let json = serde_json::to_string(&e).unwrap();
-        assert!(!json.contains("other_fiscal_number"), "absent when None: {json}");
+        assert!(
+            !json.contains("other_fiscal_number"),
+            "absent when None: {json}"
+        );
         assert!(json.contains(r#""ok":false"#));
         assert!(json.contains(r#""error_code":"NOT_IMPLEMENTED""#));
         assert!(json.contains(r#""error_message":"#));

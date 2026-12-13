@@ -935,7 +935,9 @@ async fn shift_open_elsewhere_names_the_other_register() {
     );
     assert_eq!(answer.other.as_deref(), Some("4000000099"));
     assert!(answer.message.contains("register 4000000099"));
-    assert!(answer.message.contains(&format!("tax service code -2: {text}")));
+    assert!(answer
+        .message
+        .contains(&format!("tax service code -2: {text}")));
     assert_eq!(severity, "WARNING");
     assert!(payload.contains("\"other_fiscal_number\":\"4000000099\""));
     assert!(payload.contains("\"cashier_shift_open_elsewhere\":true"));
@@ -951,7 +953,9 @@ async fn shift_open_elsewhere_without_a_number_keeps_the_code() {
     );
     assert_eq!(answer.other, None);
     assert!(answer.message.contains("another register"));
-    assert!(answer.message.contains(&format!("tax service code -2: {text}")));
+    assert!(answer
+        .message
+        .contains(&format!("tax service code -2: {text}")));
     assert_eq!(severity, "WARNING");
     assert!(payload.contains("\"other_fiscal_number\":null"));
     assert!(payload.contains("\"cashier_shift_open_elsewhere\":true"));
