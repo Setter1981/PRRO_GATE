@@ -55,6 +55,9 @@ use crate::transports::dps::channel::DpsChannel;
 /// How often the fingerprint is looked at.
 pub const WATCH_EVERY: Duration = Duration::from_secs(5);
 
+/// A cashier's staged key that could not be loaded is tried again after this long.
+pub const RETRY_FAILED_SWITCH_AFTER: Duration = Duration::from_secs(60);
+
 /// What a reload needs to build a registry the way the service built its first one.
 pub struct Reloader {
     /// The main tax-service address and its channel.
@@ -783,6 +786,9 @@ fn watch_loop(
         // The registers the service serves: those of the start, and every one brought up
         // since — so a register's boot work is done once.
         let mut known = reloader.known_at_start.clone();
+        // When each staged key was last tried, so one that does not load is not re-read
+        // every tick.
+        let mut switch_tried = HashMap::new();
         loop {
             tokio::select! {
                 biased;
@@ -793,6 +799,17 @@ fn watch_loop(
                     }
                 }
                 _ = ticker.tick() => {
+                    // A cashier's staged key whose switch is due (his own shift closed) is
+                    // switched to in the database first, each under its register's lease
+                    // (`cashier_keys`); the fingerprint below then sees the change and this
+                    // same tick re-reads the cashiers.
+                    crate::cashier_keys::switch_all_due(
+                        &app,
+                        reloader.loader.as_ref(),
+                        &mut switch_tried,
+                        RETRY_FAILED_SWITCH_AFTER,
+                    )
+                    .await;
                     let now = match fingerprint(&app).await {
                         Ok(now) => now,
                         Err(error) => {

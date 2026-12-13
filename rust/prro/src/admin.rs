@@ -112,7 +112,7 @@ pub enum AdminError {
     /// cashier on the same register is not a duplicate — it is an additional operator.
     #[error(
         "admin: this cashier is already an active operator of fiscal_number {0:?} — \
-         nothing to add (to replace their key, deactivate the old row first)"
+         nothing to add (to replace their key, use renew-operator-key)"
     )]
     DuplicateActiveCashier(String),
 
@@ -332,6 +332,11 @@ pub enum AdminError {
         fiscal_number: String,
         reason: String,
     },
+
+    /// `renew-operator-key` / `remove-operator` refused (`crate::cashier_keys::Refusal`):
+    /// nothing was changed. The text says why.
+    #[error("admin: {0} (nothing was changed)")]
+    CashierChangeRefused(String),
 }
 
 impl AdminError {
@@ -365,7 +370,8 @@ impl AdminError {
             | AdminError::NotBlocked { .. }
             | AdminError::BlockNotFromTipMismatch { .. }
             | AdminError::NoSubmittedTip(_)
-            | AdminError::NoOperatorKey(_) => 64,
+            | AdminError::NoOperatorKey(_)
+            | AdminError::CashierChangeRefused(_) => 64,
             // EX_TEMPFAIL (75): the tax service could not be asked; retry later.
             AdminError::TipRecheckUnavailable { .. } => 75,
             // EX_DATAERR (65): the operator's resolution is stale / invalid — nothing mutated.
