@@ -14,8 +14,10 @@
 //! It runs the existing `last_chk` probe and writes the verdict to the audit log. That is all.
 //!
 //! * **No document transition.** Not one CAS. The hold survives this tick exactly as it was.
-//! * **No `send_chk`, ever.** The whole point of S7-1 R6 was that a document past `CALL_STARTED`
-//!   must not be blindly re-sent; a probe is a READ, and this module must never grow a write.
+//! * **No `send_chk` here, ever.** A document past `CALL_STARTED` must not be blindly re-sent; a
+//!   probe is a READ, and this module must never grow a write. (Slice E1a: the resolver,
+//!   [`super::held_resolution`], may send the SAME stored bytes again — only when this probe shows
+//!   the held document's predecessor, at most three wire attempts per document in total. Not here.)
 //! * **No node-mode change.** `STOP_MODE` stays. The FN is still stopped; what changes is that the
 //!   operator now has a fact instead of a guess.
 //!

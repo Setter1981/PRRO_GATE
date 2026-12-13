@@ -1486,12 +1486,14 @@ async fn drain_tick(
 /// resolve the hold decides on a fact instead of a guess.
 ///
 /// bd 6bj step 2: the loop now runs the held-send RESOLVER (`held_resolution`) on top of that probe.
-/// It still never calls `send_chk`, and for an FN with nothing held it makes ZERO wire calls — which
-/// is every FN, almost always. It writes only when the tax service's latest check is provably the
-/// held document (content hash): then it resolves `Accepted` through the operator-completion
-/// orchestrator and converges that document to `ACK` under the FN's write lease. Every other
-/// answer leaves the hold exactly as it was. Interval: `HELD_RESOLVE_TICK_INTERVAL` (one minute),
-/// with a five-minute backoff after a failed probe — no-knob constants, the D6 precedent.
+/// For an FN with nothing held it makes ZERO wire calls — which is every FN, almost always. It
+/// resolves `Accepted` only with the tax service's own id for the held document (from `lastChk`, or
+/// — slice E1a — from the answer to a resend of the SAME stored bytes, made only when `lastChk`
+/// shows the held document's predecessor, at most three wire attempts per document in total),
+/// through the operator-completion orchestrator, and converges that document to `ACK` under the
+/// FN's write lease. Every other answer leaves the hold exactly as it was. Interval:
+/// `HELD_RESOLVE_TICK_INTERVAL` (one minute), with a five-minute backoff after a failed probe or an
+/// unanswered resend — no-knob constants, the D6 precedent.
 fn spawn_held_probe_loop(
     app: App,
     live: RegistryHandle,
