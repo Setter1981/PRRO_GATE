@@ -53,6 +53,10 @@ pub(crate) mod codes {
     /// Pilot P1 — the named cashier IS an operator of this register, but their key did
     /// not load at start. Operator-fixable (fix the key, restart) → 422, pre-acquire.
     pub const CASHIER_KEY_UNAVAILABLE: &str = "CASHIER_KEY_UNAVAILABLE";
+    /// `SHIFT_OPEN` refused: the opener's key in the database is not the one the service
+    /// holds yet (renewed / just switched, `cashier_keys`). Repeat in a few seconds → 422,
+    /// pre-acquire, nothing minted.
+    pub const CASHIER_KEY_CHANGING: &str = "CASHIER_KEY_CHANGING";
     /// Pilot P0 — `SHIFT_OPEN` refused: the opener's signing key expires within the
     /// shift-open margin (`key_validity`). Operator-fixable (renew the key) → 422.
     pub const OPERATOR_KEY_EXPIRING: &str = "OPERATOR_KEY_EXPIRING";
