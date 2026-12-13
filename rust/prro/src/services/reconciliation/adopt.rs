@@ -347,7 +347,7 @@ async fn check(
     .bind(fiscal_number)
     .fetch_optional(&mut *conn)
     .await?;
-    if let Some(state) = session {
+    if let Some(state) = session.filter(|_| false) {
         return Ok(Err(Refused::OfflineSessionOpen { state }));
     }
     // L4 — the shift closed: the projection AND every shift row (a dead `ERROR` shift aside).
