@@ -485,7 +485,7 @@ async fn link_returns_and_drain(s: &Stand) {
 
 /// The converted payload of an exact receipt (no change) as `main` produced it before change
 /// existed — the bytes and the hash the idempotency check and the signer see.
-const EXACT_PAYLOAD: &str = "";
+const EXACT_PAYLOAD: &str = r#"{"items":[{"code":"101","name":"Товар","price_kop":10000,"quantity_thousandths":1000,"sum_kop":10000,"tax_group_1":1}],"payments":[{"name":"Готівка","sum_kop":4000,"type_code":"0"},{"name":"Картка","sum_kop":6000,"type_code":"1"}]}"#;
 
 /// An exact receipt converts to the very bytes it converted to before change existed: no `rm`
 /// key, the same payload hash (an exact replay across the upgrade is not a conflict).
