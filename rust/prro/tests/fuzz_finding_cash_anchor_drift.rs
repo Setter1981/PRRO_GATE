@@ -102,9 +102,12 @@ async fn run(ctx: &mut interp::FuzzCtx, ops: &[Op]) {
     }
 }
 
+/// `(rowid, shift_id, state, cash_balance_kop, closed_at)` of a `shifts` row.
+type ShiftRowRaw = (i64, Vec<u8>, String, i64, Option<String>);
+
 /// Every shift of the register in insertion order, with its documents folded in; also printed.
 async fn shifts(pool: &SqlitePool, fn_id: &str) -> Vec<ShiftView> {
-    let rows: Vec<(i64, Vec<u8>, String, i64, Option<String>)> = sqlx::query_as(
+    let rows: Vec<ShiftRowRaw> = sqlx::query_as(
         "SELECT rowid, shift_id, state, cash_balance_kop, closed_at FROM shifts \
          WHERE fiscal_number = ? ORDER BY rowid",
     )
