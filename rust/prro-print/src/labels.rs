@@ -24,7 +24,7 @@ pub const QTY_TIMES: &str = "x";
 /// incumbent prints the bare value). UKTZED (row 7) and the article code stay unlabelled.
 pub const EXCISE_STAMP: &str = "А.М.";
 /// Row 8: before an item's barcode — «штриховий код» (operator, 2026-12-13).
-pub const BARCODE: &str = "ШК";
+pub const BARCODE: &str = "Ш/К";
 /// A line's discount.
 pub const DISCOUNT: &str = "ЗНИЖКА";
 /// A line's surcharge.
