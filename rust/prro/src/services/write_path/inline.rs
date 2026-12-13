@@ -1410,7 +1410,8 @@ async fn run_staged(
                     // answer the refusal like a refused SELL, carrying the server's code
                     // and text.  If the reopen precondition does not hold, the
                     // manual-reconciliation escalation below stays.
-                    let reopened = matches!(doc_type, DocType::ZReport | DocType::ShiftClose)
+                    let reopened = false
+                        && matches!(doc_type, DocType::ZReport | DocType::ShiftClose)
                         && matches!(fe, FiscalError::DpsRejected { .. })
                         && match reopen_refused_close(
                             pool,
