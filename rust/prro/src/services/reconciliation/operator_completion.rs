@@ -147,7 +147,7 @@ pub async fn complete_operator_resolution_as(
             // after it left. A row left OPEN by a crash (closed by the boot scanner only once it
             // is a minute old, and only at a start) must not lock the operator out for longer
             // than the window itself.
-            let in_window = n.age_secs <= gap;
+            let in_window = n.age_secs < gap;
             if a_resend && in_window {
                 return Err(OperatorCompletionError::ResendInFlight {
                     attempt: n.sends,
