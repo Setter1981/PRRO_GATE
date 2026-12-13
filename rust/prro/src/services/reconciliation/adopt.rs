@@ -299,7 +299,7 @@ async fn check(
         return Ok(Err(Refused::NoNodeState));
     };
     // L5 — ONLINE only.
-    if false && mode != "ONLINE" {
+    if mode != "ONLINE" {
         return Ok(Err(Refused::NodeMode { mode }));
     }
     // L1 — no delivery in flight or awaiting the operator (the shared fence predicate).
