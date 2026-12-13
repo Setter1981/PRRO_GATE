@@ -594,6 +594,151 @@ fn refusals_name_the_missing_requisite() {
     assert_eq!(LayoutError::BadDateTime.to_string(), "bad_date_time");
 }
 
+/// Row 8 (operator, 2026-12-13): an item's barcode, labelled `ШК`, after the article code
+/// that is printed today and before the excise stamp — so the legal order UKTZED (row 7),
+/// barcode (row 8), excise stamp (row 9) holds, and the article code keeps its place under the
+/// UKTZED code.
+#[test]
+fn barcode_line_is_labelled_shk_after_the_article_code_and_before_the_excise_stamp() {
+    let it = items(&sale_barcode(), &profile());
+    let qty = pos(&it, "1.000 x … 210.00");
+    assert_eq!(pos(&it, "2204219300"), qty + 1, "row 7: UKTZED");
+    assert_eq!(pos(&it, "2001"), qty + 2, "the article code, where it is today");
+    assert_eq!(pos(&it, "ШК 4820000000017"), qty + 3, "row 8: the barcode");
+    assert_eq!(pos(&it, "А.М. АБВГ123456"), qty + 4, "row 9: the stamp");
+    assert_eq!(
+        pos(&it, "Вино столове біле сухе 0,75 л … 210.00 АГ"),
+        qty + 5
+    );
+    // A barcode alone sits between the quantity and the name.
+    let bread = pos(&it, "1.000 x … 28.50");
+    assert_eq!(pos(&it, "ШК 4820000000024"), bread + 1);
+    assert_eq!(
+        pos(&it, "Хліб «Київський» житній, м’який … 28.50 А"),
+        bread + 2
+    );
+}
+
+/// The barcode is a plain flush-left line, the same kind of item as the UKTZED code — in the
+/// typed items and in their JSON (the print block's `items`).
+#[test]
+fn the_barcode_is_a_plain_left_line_like_the_uktzed_code_also_in_json() {
+    let it = items(&sale_barcode(), &profile());
+    let find = |text: &str| {
+        it.iter()
+            .find(|i| matches!(i, PrintItem::Text { left, .. } if left == text))
+            .cloned()
+            .unwrap_or_else(|| panic!("`{text}` not found in {:#?}", texts(&it)))
+    };
+    let plain_left = |text: &str| PrintItem::Text {
+        left: text.into(),
+        right: None,
+        align: prro_print::Align::Left,
+        bold: false,
+        wide: false,
+    };
+    assert_eq!(find("2204219300"), plain_left("2204219300"));
+    assert_eq!(find("ШК 4820000000017"), plain_left("ШК 4820000000017"));
+    assert_eq!(
+        serde_json::to_value(find("ШК 4820000000017")).expect("json"),
+        serde_json::json!({"t":"text","left":"ШК 4820000000017","right":null,"align":"left","bold":false,"wide":false})
+    );
+}
+
+/// No barcode, no line: every fixture without one prints no `ШК`, nor does a blank barcode; and
+/// the barcodes add exactly their own lines — taking them away gives the items without them.
+#[test]
+fn no_barcode_line_when_the_item_has_none_or_a_blank_one() {
+    let shk = |it: &[PrintItem]| texts(it).iter().filter(|t| t.starts_with("ШК")).count();
+    for (name, p, doc) in cases() {
+        if name != "sale_barcode" {
+            assert_eq!(shk(&items(&doc, &p)), 0, "{name}");
+        }
+    }
+    let with = items(&sale_barcode(), &profile());
+    assert_eq!(shk(&with), 3);
+
+    let mut blank = sale_barcode();
+    for l in &mut receipt_mut(&mut blank).lines {
+        l.barcode = Some("   ".into());
+    }
+    let mut none = sale_barcode();
+    for l in &mut receipt_mut(&mut none).lines {
+        l.barcode = None;
+    }
+    let without = items(&none, &profile());
+    assert_eq!(items(&blank, &profile()), without, "a blank barcode is none");
+    let stripped: Vec<PrintItem> = with
+        .into_iter()
+        .filter(|i| !matches!(i, PrintItem::Text { left, .. } if left.starts_with("ШК ")))
+        .collect();
+    assert_eq!(without, stripped);
+}
+
+/// A barcode that does not fit wraps like an excise stamp: the label on its own line, the value
+/// hard-broken at the width, nothing cut off — on 58 mm and on 80 mm. A 13-digit one fits.
+#[test]
+fn a_long_barcode_wraps_label_first_on_both_papers_and_a_short_one_fits() {
+    let it = items(&sale_barcode(), &profile());
+    let long = long_barcode();
+    let at58 = render_text(&it, Width::PAPER_58);
+    let first = at58
+        .iter()
+        .position(|l| l.trim_end() == "ШК")
+        .expect("label on its own line before the hard-broken value");
+    assert_eq!(at58[first + 1], long[..29]);
+    assert_eq!(at58[first + 2], long[29..58]);
+    assert_eq!(at58[first + 3].trim_end(), &long[58..]);
+    let at80 = render_text(&it, Width::PAPER_80);
+    let first = at80
+        .iter()
+        .position(|l| l.trim_end() == "ШК")
+        .expect("label on its own line before the hard-broken value");
+    assert_eq!(at80[first + 1], long[..40]);
+    assert_eq!(at80[first + 2].trim_end(), &long[40..]);
+    for (lines, w) in [(&at58, 29), (&at80, 40)] {
+        assert!(
+            lines.iter().any(|l| l.trim_end() == "ШК 4820000000017"),
+            "{w}: {lines:#?}"
+        );
+    }
+}
+
+/// A return (ФКЧ-2) and an offline receipt lay their items out the same way: the barcode line
+/// is there too, on both papers.
+#[test]
+fn a_return_and_an_offline_receipt_print_the_barcode_too() {
+    let mut ret = return_doc();
+    receipt_mut(&mut ret).lines[0].barcode = Some(BREAD_BARCODE.into());
+    let it = items(&ret, &profile());
+    let qty = pos(&it, "1.000 x … 42.90");
+    assert_eq!(pos(&it, "ШК 4820000000024"), qty + 1);
+    assert_eq!(
+        pos(&it, "Молоко пастеризоване 2,5% 900 г … 42.90 А"),
+        qty + 2
+    );
+    assert!(has(&it, "ВИДАТКОВИЙ ЧЕК"));
+
+    let mut off = sale_offline();
+    receipt_mut(&mut off).lines[1].barcode = Some("4820000000031".into());
+    let it = items(&off, &profile());
+    let qty = pos(&it, "2.000 x … 42.90");
+    assert_eq!(pos(&it, "ШК 4820000000031"), qty + 1);
+    assert!(has(&it, "офлайн"));
+
+    for (doc, code) in [(&ret, BREAD_BARCODE), (&off, "4820000000031")] {
+        let it = items(doc, &profile());
+        for w in [Width::PAPER_58, Width::PAPER_80] {
+            let want = format!("ШК {code}");
+            assert!(
+                render_text(&it, w).iter().any(|l| l.trim_end() == want),
+                "{want} at {}",
+                w.chars()
+            );
+        }
+    }
+}
+
 #[test]
 fn offline_hash_wraps_to_three_lines_at_29_characters() {
     let it = items(&sale_offline(), &profile());

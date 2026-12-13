@@ -68,6 +68,7 @@ pub fn line(name: &str, qty_milli: i64, price_kop: i64, sum_kop: i64, letters: &
         name: name.into(),
         code: None,
         uktzed: None,
+        barcode: None,
         excise_stamps: Vec::new(),
         qty_milli,
         unit: None,
@@ -185,6 +186,44 @@ pub fn sale_full() -> Document {
             taxes: vec![vat("А", "20.00", 48603, 7934), excise(21000, 1000)],
             rounding_kop: Some(-3),
             change_kop: Some(1000),
+        },
+    }
+}
+
+/// The invented 13-digit barcode of the wine.
+pub const WINE_BARCODE: &str = "4820000000017";
+/// The invented 13-digit barcode of the bread.
+pub const BREAD_BARCODE: &str = "4820000000024";
+
+/// A 64-character barcode (the longest a `BARCODE` column holds in the tax service's check
+/// schema, `Str64`; the gateway's ingress puts no limit on it): `0123456789` repeated.
+pub fn long_barcode() -> String {
+    "0123456789".repeat(7)[..64].to_string()
+}
+
+/// Row 8: items with a barcode. The wine has UKTZED, article code, barcode and an excise stamp;
+/// the bread a barcode only; the milk a 64-character barcode that wraps.
+pub fn sale_barcode() -> Document {
+    let mut wine = line("Вино столове біле сухе 0,75 л", 1000, 21000, 21000, "АГ");
+    wine.code = Some("2001".into());
+    wine.uktzed = Some("2204219300".into());
+    wine.barcode = Some(WINE_BARCODE.into());
+    wine.excise_stamps = vec!["АБВГ123456".into()];
+    let mut bread = line("Хліб «Київський» житній, м’який", 1000, 2850, 2850, "А");
+    bread.barcode = Some(BREAD_BARCODE.into());
+    let mut milk = line("Молоко пастеризоване 2,5% 900 г", 2000, 4290, 8580, "А");
+    milk.barcode = Some(long_barcode());
+    Document::Sale {
+        stamp: online("987654323"),
+        receipt: Receipt {
+            comments_above: Vec::new(),
+            lines: vec![wine, bread, milk],
+            comments_below: Vec::new(),
+            payments: vec![cash(32430)],
+            total_kop: 32430,
+            taxes: vec![vat("А", "20.00", 32430, 5405), excise(21000, 1000)],
+            rounding_kop: None,
+            change_kop: None,
         },
     }
 }
@@ -372,6 +411,7 @@ pub fn cases() -> Vec<(&'static str, RegisterProfile, Document)> {
     vec![
         ("sale", profile(), sale()),
         ("sale_full", profile(), sale_full()),
+        ("sale_barcode", profile(), sale_barcode()),
         ("sale_offline", profile(), sale_offline()),
         ("sale_test", test_profile(), sale()),
         ("return", profile(), return_doc()),
