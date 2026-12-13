@@ -166,3 +166,4 @@ prro/src/runtime/clock_check.rs:340:9: delete match arm EVENT_BACK_ON_TIME in se
 prro/src/services/print_view.rs:888:9: replace || with && in sections
 prro/src/services/print_view.rs:888:44: replace || with && in sections
 prro/src/cashier_keys.rs:581:46: replace < with <= in switch_all_due
+prro/src/db/repositories/delivery_reservation.rs:677:9: replace ResendPermit::document_id -> DocumentId with Default::default()

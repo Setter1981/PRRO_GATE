@@ -679,9 +679,11 @@ impl ReconciliationSummary {
 ///
 /// Single `with_immediate` envelope containing a CAS
 /// `Sending → ErrorRetryable` and an audit
-/// `BOOT_RESUME_SENDING_TO_ERROR_RETRYABLE` ERROR.  No DPS call (DPS
-/// doesn't deduplicate; re-sending would create a duplicate-doc
-/// hazard per ADR-M3-A5 / W0-2 §5.2).
+/// `BOOT_RESUME_SENDING_TO_ERROR_RETRYABLE` ERROR.  No DPS call: boot
+/// never sends (ADR-M3-A5 / W0-2 §5.2) — it has no evidence of what the
+/// tax service holds.  The only resend anywhere is the held resolver's
+/// (slice E1a): the SAME stored bytes, only when `lastChk` shows the held
+/// document's predecessor, at most three wire attempts per document.
 ///
 /// **Whitelist alignment (LOW 1 fix).**  The raw `UPDATE ... WHERE
 /// state = 'SENDING'` CAS hardcodes the
@@ -739,7 +741,7 @@ pub async fn resume_sending_to_error_retryable(
                         "document_id": hex_lower(doc_id.as_bytes()),
                         "branch": "c-sending",
                         "rationale":
-                            "DPS does not deduplicate; re-sending would be duplicate-document hazard",
+                            "boot never sends: without evidence of what DPS holds, a re-send is not allowed",
                     })
                 },
             )
