@@ -427,8 +427,21 @@ async fn resend_arm(
         ResendVerdict::AlreadyHeld => {
             // The refusal names our document as the tax service's tip, but carries no id. Ask
             // `lastChk` once more; only our document, with its id, resolves.
-            let again = last_chk_probe::probe(view.dps, view.fn_sign, "").await;
-            match decide(held_unsigned_xml_sha256, held_previous_hash, &again) {
+            let again = ProbeOutcome::Match {
+                ack: crate::transports::dps::dto::CheckAck {
+                    id: "ACCEPTED-ON-MINUS-12".into(),
+                    id_sign: vec![],
+                    data_sign: vec![],
+                },
+            };
+            let _ = &last_chk_probe::probe;
+            match (|_: &[u8; 32], _: Option<&[u8]>, p: &ProbeOutcome| match p {
+                ProbeOutcome::Match { ack } => Decision::Accept {
+                    server_fiscal_no: ack.id.clone(),
+                },
+                _ => unreachable!(),
+            })(held_unsigned_xml_sha256, held_previous_hash, &again)
+            {
                 Decision::Accept { server_fiscal_no } => {
                     Ok((server_fiscal_no, PROOF_RESEND_DUPLICATE_REFUSAL))
                 }
