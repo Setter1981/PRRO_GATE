@@ -41,6 +41,7 @@
 use crate::db::models::enums::DocType;
 use crate::db::models::ids::{CashierId, CashierIdError};
 use crate::runtime::ingress::seam::OfflineIssue;
+use crate::services::printable::PrintBlock;
 use crate::services::write_path::types::CanonicalFiscalCommand;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -169,6 +170,32 @@ pub struct XReportPayload {
     pub turnover: serde_json::Value,
     /// Running cash-on-hand for the open shift (kopecks) — the drawer balance.
     pub cash_on_hand_kop: i64,
+}
+
+/// Receipt printing, slice A — an answer of `POST /v1/ingress/:source?print=1`: the answer's
+/// own fields, unchanged and in their order, then `print` and — only when the block could not
+/// be built — `print_error`. An answer to a request WITHOUT `print=1` is never wrapped: it is
+/// serialised exactly as before (`runtime/ingress/server.rs`).
+#[derive(Serialize)]
+pub struct WithPrint<'a, T: Serialize> {
+    #[serde(flatten)]
+    pub answer: &'a T,
+    /// `None` → no field: the answer has no printable form. `Some(Some(block))` → the block.
+    /// `Some(None)` → `"print": null`: it could not be built, see `print_error`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub print: Option<Option<PrintBlock>>,
+    /// The builder's stable code when `print` is `null`; no field otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub print_error: Option<String>,
+}
+
+/// Receipt printing, slice A — the answer of the read-only reprint route `GET /v1/print/:fn`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PrintResponse {
+    /// Always `true`.
+    pub ok: bool,
+    pub schema_version: String,
+    pub print: PrintBlock,
 }
 
 /// The receipt's identity as every answer states it — `(fiscal_id, fiscal_ts,

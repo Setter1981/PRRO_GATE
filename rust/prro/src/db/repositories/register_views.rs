@@ -347,6 +347,11 @@ pub struct DocumentView {
     pub signing_config_snapshot_id: Option<i64>,
     pub shift_id: Option<Vec<u8>>,
     pub signed_by_cashier_id: Option<String>,
+    /// SHA-256 of this document's own unsigned XML (32 bytes) — the offline control number a
+    /// printed offline receipt carries and the check link's `mac` (receipt printing).
+    pub unsigned_xml_sha256: Option<Vec<u8>>,
+    /// The Z report's number (`None` for every other kind).
+    pub z_report_number: Option<i64>,
 }
 
 type DocRow = (
@@ -363,6 +368,8 @@ type DocRow = (
     Option<i64>,
     Option<Vec<u8>>,
     Option<String>,
+    Option<Vec<u8>>,
+    Option<i64>,
 );
 
 fn doc_select() -> String {
@@ -370,7 +377,8 @@ fn doc_select() -> String {
         "SELECT fd.document_id, fd.lnd, fd.doc_type, fd.state, fd.business_ts, fd.total_sum_kop, \
                 NULLIF(fd.server_fiscal_no, ''), {OFFLINE_CODE_SQL}, \
                 fd.offline_fiscal_no IS NOT NULL, fd.payload_json, \
-                fd.signing_config_snapshot_id, fd.shift_id, fd.signed_by_cashier_id \
+                fd.signing_config_snapshot_id, fd.shift_id, fd.signed_by_cashier_id, \
+                fd.unsigned_xml_sha256, fd.z_report_number \
          FROM fiscal_documents fd"
     )
 }
@@ -390,6 +398,8 @@ fn doc_from_row(r: DocRow) -> Option<DocumentView> {
         signing_config_snapshot_id: r.10,
         shift_id: r.11,
         signed_by_cashier_id: r.12,
+        unsigned_xml_sha256: r.13,
+        z_report_number: r.14,
     })
 }
 
@@ -495,6 +505,32 @@ pub async fn issued_sale_by_number(
     let sql = format!(
         "{} WHERE fd.fiscal_number = ?1 AND fd.doc_type = 'SELL' \
            AND fd.state IN ('ACK', 'OFFLINE_LOCAL_ACK') \
+           AND (NULLIF(fd.server_fiscal_no, '') = ?2 OR {OFFLINE_CODE_SQL} = ?2) \
+         ORDER BY fd.lnd DESC LIMIT 1",
+        doc_select()
+    );
+    let row: Option<DocRow> = sqlx::query_as(&sql)
+        .bind(fiscal_number)
+        .bind(number)
+        .fetch_optional(pool)
+        .await?;
+    Ok(row.and_then(doc_from_row))
+}
+
+/// A document of `fiscal_number` of ANY kind and in ANY state by the number printed on it: the
+/// tax service's fiscal number, or — issued offline — its offline code (the same match as
+/// [`issued_sale_by_number`]). Receipt printing looks a reprint up with it and decides itself
+/// whether the document is printable.
+pub async fn document_by_printed_number(
+    pool: &SqlitePool,
+    fiscal_number: &str,
+    number: &str,
+) -> sqlx::Result<Option<DocumentView>> {
+    // ordering-justified: `ux_fd_fn_lnd(fiscal_number, lnd)` is UNIQUE and this query is
+    // scoped to a single `fiscal_number`, so `lnd` breaks every tie (the latest document wins
+    // should a number ever match two).
+    let sql = format!(
+        "{} WHERE fd.fiscal_number = ?1 \
            AND (NULLIF(fd.server_fiscal_no, '') = ?2 OR {OFFLINE_CODE_SQL} = ?2) \
          ORDER BY fd.lnd DESC LIMIT 1",
         doc_select()

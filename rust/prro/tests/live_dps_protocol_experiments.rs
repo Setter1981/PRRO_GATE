@@ -103,6 +103,7 @@ use std::collections::BTreeSet;
 use std::io::Write as _;
 use std::panic::AssertUnwindSafe;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 // ─── Constants ──────────────────────────────────────────────────────────────
@@ -1058,6 +1059,144 @@ fn variant_env(var: &str, allowed: &[&'static str]) -> &'static str {
         .unwrap_or_else(|e| panic!("REFUSED before any message: {e}"))
 }
 
+// ─── E26 pure helpers ───────────────────────────────────────────────────────
+
+const ENV_ROUNDS: &str = "PRRO_LIVE_EXPERIMENT_ROUNDS";
+/// Rounds 1–5: two copies together; 6–7: the second copy 20 ms / 100 ms after the
+/// first; 8: four copies together.
+const E26_DEFAULT_ROUNDS: &str = "2,2,2,2,2,2+20,2+100,4";
+const E26_PAUSE_SECS: u64 = 2;
+
+/// One round: how many copies, and how many ms copy i waits after the barrier (i × offset).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RoundPlan {
+    copies: usize,
+    offset_ms: u64,
+}
+
+/// `PRRO_LIVE_EXPERIMENT_ROUNDS`: comma-separated rounds, each `N` (N copies together) or
+/// `N+MS` (copy i sent i × MS ms after the barrier); N 2..=8, MS 0..=1000, 1..=20 rounds.
+fn rounds_checked(v: Option<&str>) -> Result<Vec<RoundPlan>, String> {
+    let text = v.unwrap_or(E26_DEFAULT_ROUNDS);
+    let bad = |why: &str| format!("{ENV_ROUNDS}={text:?}: {why}");
+    let mut out = Vec::new();
+    for item in text.split(',').map(str::trim) {
+        let (c, o) = match item.split_once('+') {
+            Some((c, o)) => (c, Some(o)),
+            None => (item, None),
+        };
+        let copies = match c.trim().parse::<usize>() {
+            Ok(n) if (2..=8).contains(&n) => n,
+            _ => return Err(bad("copies per round must be 2..=8")),
+        };
+        let offset_ms = match o.map(|o| o.trim().parse::<u64>()) {
+            None => 0,
+            Some(Ok(ms)) if ms <= 1000 => ms,
+            Some(_) => return Err(bad("an offset must be 0..=1000 ms")),
+        };
+        out.push(RoundPlan { copies, offset_ms });
+    }
+    if out.len() > 20 {
+        return Err(bad("at most 20 rounds"));
+    }
+    Ok(out)
+}
+
+/// The delay of copy `copy` after the barrier.
+fn copy_delay_ms(plan: &RoundPlan, copy: usize) -> u64 {
+    plan.offset_ms * copy as u64
+}
+
+/// E26: preflight, shift open, per round (one warm-up `statusRro` per connection + one
+/// send per copy + `lastChk`), online closing.
+fn e26_cap(plan: &[RoundPlan]) -> u32 {
+    let rounds: u32 = plan.iter().map(|r| 2 * r.copies as u32 + 1).sum();
+    PREFLIGHT_RPCS + 1 + rounds + CLOSING_RPCS
+}
+
+/// All copies carry the same envelope hash (every wire field, the signed bytes included).
+fn all_same_hash(hashes: &[[u8; 32]]) -> bool {
+    !hashes.is_empty() && hashes.iter().all(|h| *h == hashes[0])
+}
+
+/// The distinct non-empty fiscal ids among the answers.
+fn distinct_ids(answers: &[&Answer]) -> Vec<String> {
+    let set: BTreeSet<String> = answers
+        .iter()
+        .filter_map(|a| match a {
+            Answer::Ok(ack) if !ack.id.is_empty() => Some(ack.id.clone()),
+            _ => None,
+        })
+        .collect();
+    set.into_iter().collect()
+}
+
+/// What a round leaves.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RoundDecision {
+    /// The server holds the document: the next round chains from it.
+    Accepted,
+    /// The server's tip is still the predecessor and no copy got an id: same tip next.
+    NotAccepted,
+    /// Not interpretable: no more rounds.
+    Stop(String),
+}
+
+/// `tip`: where the server's tip stands after the round (`None` = `lastChk` failed or
+/// its answer is unreadable); `ids`: distinct ids the copies got.
+fn decide_round(ids: usize, tip: Option<TipVerdict>) -> RoundDecision {
+    match tip {
+        None => RoundDecision::Stop("lastChk failed or its answer is unreadable".into()),
+        Some(TipVerdict::SentDoc) => RoundDecision::Accepted,
+        Some(TipVerdict::Predecessor) if ids == 0 => RoundDecision::NotAccepted,
+        Some(TipVerdict::Predecessor) => RoundDecision::Stop(
+            "a copy got an id but the server's tip is still the predecessor".into(),
+        ),
+        Some(TipVerdict::Other) => RoundDecision::Stop(
+            "the server's tip is neither the document nor its predecessor".into(),
+        ),
+    }
+}
+
+/// One round, as the final table prints it.
+#[derive(Debug, Clone)]
+struct RoundRec {
+    round: usize,
+    copies: usize,
+    offset_ms: u64,
+    ids: Vec<String>,
+    /// Per copy: `c<i>:<answer>@<send ms>-><answer ms>`.
+    cells: Vec<String>,
+    lastchk_ours: Option<bool>,
+    /// Every copy answered clearly and the round was interpretable.
+    clean: bool,
+}
+
+fn e26_verdict(rounds: &[RoundRec], planned: usize, stop: Option<&str>) -> String {
+    let two: Vec<usize> = rounds
+        .iter()
+        .filter(|r| r.ids.len() >= 2)
+        .map(|r| r.round)
+        .collect();
+    if !two.is_empty() {
+        return format!("TWO NUMBERS in rounds {two:?}");
+    }
+    let clean = rounds.iter().filter(|r| r.clean).count();
+    if clean == 0 {
+        return format!(
+            "inconclusive: no clean round ({})",
+            stop.unwrap_or("no round was run")
+        );
+    }
+    if clean < planned || stop.is_some() {
+        return format!(
+            "inconclusive: never two numbers in {clean} clean round(s) of {planned} planned; {}",
+            stop.unwrap_or("some rounds were not clean")
+        );
+    }
+    format!("never two numbers in {clean} rounds")
+}
+
 // ─── Live runtime ───────────────────────────────────────────────────────────
 
 fn env(name: &str) -> Option<String> {
@@ -1095,6 +1234,70 @@ enum Answer {
 struct SendOutcome {
     answer: Answer,
     store: Option<[u8; 32]>,
+}
+
+/// The answer to one `sendChkV2`, and the hash a refusal's `store` names.
+fn answer_of(result: Result<CheckAck, DpsError>) -> (Answer, Option<[u8; 32]>) {
+    match result {
+        Ok(ack) => (Answer::Ok(ack), None),
+        Err(e) => {
+            let store = regex_extract_store_hash(&e.to_string());
+            match e {
+                DpsError::Server { code, message } => (Answer::Refused { code, message }, store),
+                other => (Answer::Other(format!("{other:?}")), store),
+            }
+        }
+    }
+}
+
+/// What a SEND line records about the document sent (never its bytes).
+fn send_fields(label: &str, b: &Built) -> Vec<(&'static str, String)> {
+    vec![
+        ("event", "SEND".into()),
+        ("label", label.into()),
+        ("type", b.kind.into()),
+        ("signer_ski", b.signer_ski.clone()),
+        ("di", b.di.to_string()),
+        ("wire_local_number", b.envelope.local_number.to_string()),
+        ("check_type", format!("{:?}", b.envelope.check_type)),
+        ("date_time", b.envelope.date_time.to_string()),
+        ("prev", b.prev.map(|p| hex_lower(&p)).unwrap_or_default()),
+        ("mac_id", b.mac_id.clone().unwrap_or_default()),
+        ("id_offline", b.envelope.id_offline.clone()),
+        ("unsigned_sha256", hex_lower(&b.unsigned_sha)),
+        ("unsigned_len", b.unsigned_len.to_string()),
+        ("signed_len", b.envelope.check_sign.len().to_string()),
+        ("envelope_sha256", hex_lower(&b.envelope.wire_hash())),
+    ]
+}
+
+/// What a SEND line records about the answer (never its byte fields).
+fn answer_fields(
+    answer: &Answer,
+    store: Option<[u8; 32]>,
+    diag: String,
+) -> Vec<(&'static str, String)> {
+    let mut fields: Vec<(&'static str, String)> = Vec::new();
+    match answer {
+        Answer::Ok(ack) => {
+            fields.push(("answer", "OK".into()));
+            fields.push(("id", ack.id.clone()));
+            fields.push(("id_sign_len", ack.id_sign.len().to_string()));
+            fields.push(("data_sign_len", ack.data_sign.len().to_string()));
+        }
+        Answer::Refused { code, message } => {
+            fields.push(("answer", "REFUSED".into()));
+            fields.push(("code", code.to_string()));
+            fields.push(("message", message.clone()));
+        }
+        Answer::Other(e) => {
+            fields.push(("answer", "OTHER".into()));
+            fields.push(("error", e.clone()));
+        }
+    }
+    fields.push(("store", store.map(|s| hex_lower(&s)).unwrap_or_default()));
+    fields.push(("diag", diag));
+    fields
 }
 
 /// One-line answer for messages: never the answer's byte fields.
@@ -1464,54 +1667,9 @@ impl Run {
         self.take_rpc(b.kind)?;
         let (result, observation) = self.channel()?.send_chk_observed(b.envelope.clone()).await;
         let diag = format!("{:?}", observation.diagnostics());
-        let (answer, store) = match result {
-            Ok(ack) => (Answer::Ok(ack), None),
-            Err(e) => {
-                let store = regex_extract_store_hash(&e.to_string());
-                match e {
-                    DpsError::Server { code, message } => {
-                        (Answer::Refused { code, message }, store)
-                    }
-                    other => (Answer::Other(format!("{other:?}")), store),
-                }
-            }
-        };
-        let mut fields: Vec<(&str, String)> = vec![
-            ("event", "SEND".into()),
-            ("label", label.into()),
-            ("type", b.kind.into()),
-            ("signer_ski", b.signer_ski.clone()),
-            ("di", b.di.to_string()),
-            ("wire_local_number", b.envelope.local_number.to_string()),
-            ("check_type", format!("{:?}", b.envelope.check_type)),
-            ("date_time", b.envelope.date_time.to_string()),
-            ("prev", b.prev.map(|p| hex_lower(&p)).unwrap_or_default()),
-            ("mac_id", b.mac_id.clone().unwrap_or_default()),
-            ("id_offline", b.envelope.id_offline.clone()),
-            ("unsigned_sha256", hex_lower(&b.unsigned_sha)),
-            ("unsigned_len", b.unsigned_len.to_string()),
-            ("signed_len", b.envelope.check_sign.len().to_string()),
-            ("envelope_sha256", hex_lower(&b.envelope.wire_hash())),
-        ];
-        match &answer {
-            Answer::Ok(ack) => {
-                fields.push(("answer", "OK".into()));
-                fields.push(("id", ack.id.clone()));
-                fields.push(("id_sign_len", ack.id_sign.len().to_string()));
-                fields.push(("data_sign_len", ack.data_sign.len().to_string()));
-            }
-            Answer::Refused { code, message } => {
-                fields.push(("answer", "REFUSED".into()));
-                fields.push(("code", code.to_string()));
-                fields.push(("message", message.clone()));
-            }
-            Answer::Other(e) => {
-                fields.push(("answer", "OTHER".into()));
-                fields.push(("error", e.clone()));
-            }
-        }
-        fields.push(("store", store.map(|s| hex_lower(&s)).unwrap_or_default()));
-        fields.push(("diag", diag));
+        let (answer, store) = answer_of(result);
+        let mut fields = send_fields(label, b);
+        fields.extend(answer_fields(&answer, store, diag));
         self.note(&fields);
         Ok(SendOutcome { answer, store })
     }
@@ -4036,6 +4194,354 @@ async fn e18_body(run: &mut Run, source: CodesSource) -> Result<(), String> {
     expect(run.send_doc("E18 END", &end).await?, "END")
 }
 
+// ─── E26 — identical copies of one receipt sent at the same time ────────────
+
+/// What one concurrently sent copy got back, with monotonic instants.
+struct CopyResult {
+    copy: usize,
+    released: std::time::Instant,
+    sent: std::time::Instant,
+    answered: std::time::Instant,
+    answer: Answer,
+    store: Option<[u8; 32]>,
+    diag: String,
+}
+
+/// One copy: wait at the barrier, wait this copy's offset, send ONCE on its own
+/// connection, time the answer.  No retry.
+async fn send_copy(
+    ch: Arc<GrpcDpsChannel>,
+    envelope: CheckEnvelope,
+    barrier: Arc<tokio::sync::Barrier>,
+    copy: usize,
+    delay: Duration,
+) -> CopyResult {
+    barrier.wait().await;
+    let released = std::time::Instant::now();
+    if !delay.is_zero() {
+        tokio::time::sleep(delay).await;
+    }
+    let sent = std::time::Instant::now();
+    let (result, observation) = ch.send_chk_observed(envelope).await;
+    let answered = std::time::Instant::now();
+    let diag = format!("{:?}", observation.diagnostics());
+    let (answer, store) = answer_of(result);
+    CopyResult {
+        copy,
+        released,
+        sent,
+        answered,
+        answer,
+        store,
+        diag,
+    }
+}
+
+fn ms_since(t0: std::time::Instant, t: std::time::Instant) -> String {
+    format!(
+        "{:.1}",
+        t.saturating_duration_since(t0).as_secs_f64() * 1000.0
+    )
+}
+
+/// **E26 — does the server ever issue two fiscal numbers for two (or more) byte-identical
+/// copies of one receipt sent at the same time?**
+///
+/// Round plan: `PRRO_LIVE_EXPERIMENT_ROUNDS` (default `2,2,2,2,2,2+20,2+100,4`: rounds 1–5
+/// two copies together, 6–7 the second copy 20 / 100 ms after the first, 8 four copies
+/// together; `N+MS` = copy i waits i × MS ms after the barrier).  Pause 2 s between rounds.
+///
+/// Calls, in order (cap = 10 + Σ(2·copies + 1) = 54 for the default plan):
+/// 1. `statusRro`, `lastChk` on the main connection (preflight: shift closed, online, tip
+///    readable).
+/// 2. SHIFT_OPEN (DI 0) on the main connection.
+/// 3. Per round: ONE sale (1.00 UAH, next DI, chained from the current tip) built and
+///    signed once; its envelope cloned per copy and the copies' envelope hashes checked
+///    equal; per copy a NEW connection to the test server, warmed with one `statusRro`;
+///    then every copy's single `sendChkV2` released together by a barrier (each on its own
+///    connection, in parallel tasks); then `lastChk` on the main connection.  The round's
+///    connections are dropped.  An id in any answer or `lastChk` showing the document →
+///    accepted, the next round chains from it; no id and the tip still the predecessor →
+///    the next round chains from the unchanged tip; anything else (or a copy without a
+///    clear answer) → no more rounds.
+/// 4. Closing on the main connection: `statusRro`, ≤3 `lastChk`, Z counting each accepted
+///    document ONCE, `statusRro`, `lastChk`.
+///
+/// At most: 1 + Σcopies + 1 `sendChkV2` calls (20 by default: shift open, 18 copies of 8
+/// distinct sales, Z); at most 1 + max copies connections at a time (5 by default).
+/// Log: a SEND line per copy (round, copy, offset, send/answer ms since the barrier),
+/// `TWO_NUMBERS` the moment a round has two different ids, an `E26_ROUND` table line per
+/// round after the closing, and one `VERDICT` line.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "LIVE tax-service experiment: --features live-dps, --ignored, PRRO_LIVE_DPS=1, PRRO_LIVE_EXPERIMENT=<test name>"]
+async fn live_e26_two_identical_copies_at_once() {
+    let Some(mut run) = Run::arm("live_e26_two_identical_copies_at_once") else {
+        return;
+    };
+    let plan = rounds_checked(env(ENV_ROUNDS).as_deref())
+        .unwrap_or_else(|e| panic!("REFUSED before any message: {e}"));
+    run.connect(e26_cap(&plan)).await;
+    run.preflight(false, false).await;
+    run.note(&[
+        ("event", "E26_PLAN".into()),
+        (
+            "rounds",
+            plan.iter()
+                .map(|r| format!("{}+{}", r.copies, r.offset_ms))
+                .collect::<Vec<_>>()
+                .join(","),
+        ),
+    ]);
+    let mut recs: Vec<RoundRec> = Vec::new();
+    let mut stop: Option<String> = None;
+    let body = AssertUnwindSafe(e26_body(&mut run, &plan, &mut recs, &mut stop))
+        .catch_unwind()
+        .await;
+    let body_outcome = match &body {
+        Ok(Ok(())) => "completed".to_string(),
+        Ok(Err(e)) => format!("stopped: {e}"),
+        Err(_) => "panicked".to_string(),
+    };
+    run.note(&[("event", "BODY".into()), ("outcome", body_outcome.clone())]);
+    let closed = run.close().await;
+    if !closed {
+        let (sum, count) = run.z_totals(None);
+        run.note(&[
+            ("event", "LEFT_HINT".into()),
+            (
+                "detail",
+                format!(
+                    "close with live_close_leftover_shift: {ENV_Z_NO}={} {ENV_Z_SUM_KOP}={sum} \
+                     {ENV_Z_SELL_COUNT}={count}",
+                    run.z_number
+                ),
+            ),
+        ]);
+    }
+    for r in &recs {
+        run.note(&[
+            ("event", "E26_ROUND".into()),
+            ("round", r.round.to_string()),
+            ("copies", r.copies.to_string()),
+            ("offset_ms", r.offset_ms.to_string()),
+            ("ids", r.ids.join(",")),
+            (
+                "lastchk_ours",
+                r.lastchk_ours.map(|b| b.to_string()).unwrap_or_default(),
+            ),
+            ("clean", r.clean.to_string()),
+            ("answers", r.cells.join(" ")),
+        ]);
+    }
+    let stop_reason = stop.or(match &body {
+        Ok(Ok(())) => None,
+        _ => Some(body_outcome.clone()),
+    });
+    let verdict = e26_verdict(&recs, plan.len(), stop_reason.as_deref());
+    run.note(&[("event", "VERDICT".into()), ("verdict", verdict.clone())]);
+    assert!(
+        closed,
+        "E26: the shift may be LEFT OPEN — see the LEFT and LEFT_HINT lines; verdict: {verdict}"
+    );
+    assert!(
+        matches!(body, Ok(Ok(()))),
+        "E26: body {body_outcome}; verdict: {verdict}"
+    );
+}
+
+async fn e26_body(
+    run: &mut Run,
+    plan: &[RoundPlan],
+    recs: &mut Vec<RoundRec>,
+    stop: &mut Option<String>,
+) -> Result<(), String> {
+    run.open_shift().await?;
+    for (n, rp) in plan.iter().enumerate() {
+        let round = n + 1;
+        if round > 1 {
+            tokio::time::sleep(Duration::from_secs(E26_PAUSE_SECS)).await;
+        }
+        let need = 2 * rp.copies as u32 + 1;
+        if run.cap.saturating_sub(run.rpcs) < need + CLOSING_RPCS {
+            *stop = Some(format!("round {round}: not enough of the message cap left"));
+            break;
+        }
+        // ONE signed document; every copy is a clone of the same envelope.
+        let sale = run.next_doc(DocKind::Sale, None).await?;
+        let envelopes: Vec<CheckEnvelope> = (0..rp.copies).map(|_| sale.envelope.clone()).collect();
+        let hashes: Vec<[u8; 32]> = envelopes.iter().map(|e| e.wire_hash()).collect();
+        if !all_same_hash(&hashes) {
+            *stop = Some(format!("round {round}: the copies are not byte-identical"));
+            break;
+        }
+        run.note(&[
+            ("event", "E26_ROUND_START".into()),
+            ("round", round.to_string()),
+            ("copies", rp.copies.to_string()),
+            ("offset_ms", rp.offset_ms.to_string()),
+            ("di", sale.di.to_string()),
+            ("prev", sale.prev.map(|p| hex_lower(&p)).unwrap_or_default()),
+            ("unsigned_sha256", hex_lower(&sale.unsigned_sha)),
+            ("envelope_sha256_all_copies", hex_lower(&hashes[0])),
+        ]);
+        // One NEW connection per copy, each warmed with one harmless read.
+        let mut channels: Vec<Arc<GrpcDpsChannel>> = Vec::new();
+        for i in 0..rp.copies {
+            let ch =
+                match GrpcDpsChannel::connect(run.endpoint, Duration::from_secs(CALL_TIMEOUT_SECS))
+                    .await
+                {
+                    Ok(ch) => ch,
+                    Err(e) => {
+                        *stop = Some(format!("round {round}: connection {i} failed: {e:?}"));
+                        break;
+                    }
+                };
+            run.take_rpc("statusRro (warm-up)")?;
+            let sign = run.fn_sign()?;
+            match ch.status_rro(&sign).await {
+                Ok(s) => run.note(&[
+                    ("event", "E26_WARM".into()),
+                    ("round", round.to_string()),
+                    ("connection", i.to_string()),
+                    ("open_shift", s.open_shift.to_string()),
+                ]),
+                Err(e) => {
+                    *stop = Some(format!("round {round}: warm-up {i} failed: {e:?}"));
+                    break;
+                }
+            }
+            channels.push(Arc::new(ch));
+        }
+        if stop.is_some() {
+            break;
+        }
+        for _ in 0..rp.copies {
+            run.take_rpc("SALE copy")?;
+        }
+        let barrier = Arc::new(tokio::sync::Barrier::new(rp.copies));
+        let handles: Vec<_> = channels
+            .iter()
+            .zip(envelopes)
+            .enumerate()
+            .map(|(i, (ch, env))| {
+                tokio::spawn(send_copy(
+                    ch.clone(),
+                    env,
+                    barrier.clone(),
+                    i,
+                    Duration::from_millis(copy_delay_ms(rp, i)),
+                ))
+            })
+            .collect();
+        let mut results: Vec<CopyResult> = Vec::new();
+        for (i, h) in handles.into_iter().enumerate() {
+            match h.await {
+                Ok(r) => results.push(r),
+                Err(e) => {
+                    let now = std::time::Instant::now();
+                    results.push(CopyResult {
+                        copy: i,
+                        released: now,
+                        sent: now,
+                        answered: now,
+                        answer: Answer::Other(format!("send task failed: {e}")),
+                        store: None,
+                        diag: String::new(),
+                    });
+                }
+            }
+        }
+        drop(channels);
+        let t0 = results
+            .iter()
+            .map(|r| r.released)
+            .min()
+            .unwrap_or_else(std::time::Instant::now);
+        let mut cells = Vec::new();
+        for r in &results {
+            let mut fields = send_fields(&format!("E26 round {round} copy {}", r.copy), &sale);
+            fields.push(("round", round.to_string()));
+            fields.push(("copy", r.copy.to_string()));
+            fields.push(("offset_ms", copy_delay_ms(rp, r.copy).to_string()));
+            fields.push(("send_ms", ms_since(t0, r.sent)));
+            fields.push(("answer_ms", ms_since(t0, r.answered)));
+            fields.extend(answer_fields(&r.answer, r.store, r.diag.clone()));
+            run.note(&fields);
+            cells.push(format!(
+                "c{}:{}@{}->{}ms",
+                r.copy,
+                answer_summary(&r.answer),
+                ms_since(t0, r.sent),
+                ms_since(t0, r.answered)
+            ));
+        }
+        let answers: Vec<&Answer> = results.iter().map(|r| &r.answer).collect();
+        let ids = distinct_ids(&answers);
+        let unclear = results
+            .iter()
+            .filter(|r| matches!(r.answer, Answer::Other(_)))
+            .count();
+        if ids.len() >= 2 {
+            run.note(&[
+                ("event", "TWO_NUMBERS".into()),
+                (
+                    "detail",
+                    format!("TWO NUMBERS: round {round} ids {}", ids.join(", ")),
+                ),
+            ]);
+        }
+        let last = run.last(&format!("E26 after round {round}")).await;
+        let tip = match &last {
+            Ok(l) => l
+                .tip
+                .map(|t| classify_tip(&t, &sale.unsigned_sha, sale.prev.as_ref())),
+            Err(_) => None,
+        };
+        let decision = decide_round(ids.len(), tip);
+        run.note(&[
+            ("event", "E26_DECISION".into()),
+            ("round", round.to_string()),
+            ("ids", ids.join(",")),
+            ("unclear_copies", unclear.to_string()),
+            ("tip", format!("{tip:?}")),
+            ("decision", format!("{decision:?}")),
+        ]);
+        if decision == RoundDecision::Accepted {
+            // Counted ONCE whatever the number of ids.
+            run.sales.push(SaleRec {
+                unsigned_sha: sale.unsigned_sha,
+                sum_kop: SALE_SUM_KOP,
+                ids: BTreeSet::from(["accepted-once".to_string()]),
+                unknown: false,
+            });
+            run.expected_tip = Some(sale.unsigned_sha);
+            run.last_accepted_di = Some(sale.di);
+        }
+        let interpretable = !matches!(decision, RoundDecision::Stop(_));
+        recs.push(RoundRec {
+            round,
+            copies: rp.copies,
+            offset_ms: rp.offset_ms,
+            ids,
+            cells,
+            lastchk_ours: tip.map(|t| t == TipVerdict::SentDoc),
+            clean: interpretable && unclear == 0,
+        });
+        if let RoundDecision::Stop(why) = decision {
+            *stop = Some(format!("round {round}: {why}"));
+            break;
+        }
+        if unclear > 0 {
+            *stop = Some(format!(
+                "round {round}: {unclear} cop(y/ies) without a clear answer (connection trouble)"
+            ));
+            break;
+        }
+    }
+    Ok(())
+}
+
 // ─── Cleanup — close a shift an experiment left open ────────────────────────
 
 /// **Cleanup — close a shift left open by an experiment.**  Not an experiment.
@@ -4470,6 +4976,168 @@ fn e16_plans() {
     .unwrap();
     assert_ne!(a, b);
     assert_eq!(parse_doc_summary(&b).di, Some(1));
+}
+
+#[test]
+fn e26_round_plan_parses_and_bounds() {
+    let plan = rounds_checked(None).unwrap();
+    assert_eq!(plan.len(), 8);
+    assert!(plan[..5].iter().all(|r| *r
+        == RoundPlan {
+            copies: 2,
+            offset_ms: 0
+        }));
+    assert_eq!(
+        plan[5],
+        RoundPlan {
+            copies: 2,
+            offset_ms: 20
+        }
+    );
+    assert_eq!(
+        plan[6],
+        RoundPlan {
+            copies: 2,
+            offset_ms: 100
+        }
+    );
+    assert_eq!(
+        plan[7],
+        RoundPlan {
+            copies: 4,
+            offset_ms: 0
+        }
+    );
+    assert_eq!(
+        rounds_checked(Some(" 3 , 2+50 ")).unwrap(),
+        vec![
+            RoundPlan {
+                copies: 3,
+                offset_ms: 0
+            },
+            RoundPlan {
+                copies: 2,
+                offset_ms: 50
+            }
+        ]
+    );
+    for bad in ["", ",", "1", "9", "2+x", "2+1001", "x", "2,,2"] {
+        assert!(
+            rounds_checked(Some(bad)).is_err(),
+            "{bad:?} must be refused"
+        );
+    }
+    assert!(rounds_checked(Some(&vec!["2"; 21].join(","))).is_err());
+    assert!(rounds_checked(Some(&vec!["2"; 20].join(","))).is_ok());
+    // Copy i waits i × offset.
+    let r = RoundPlan {
+        copies: 4,
+        offset_ms: 20,
+    };
+    assert_eq!(
+        (0..4).map(|i| copy_delay_ms(&r, i)).collect::<Vec<_>>(),
+        vec![0, 20, 40, 60]
+    );
+    // The default plan's cap: 2 + 1 + (8 × 2 copies... ) + 7.
+    assert_eq!(e26_cap(&plan), 54);
+    assert_eq!(
+        e26_cap(&[RoundPlan {
+            copies: 2,
+            offset_ms: 0
+        }]),
+        15
+    );
+}
+
+#[test]
+fn e26_copies_are_byte_identical_clones() {
+    let envelope = CheckEnvelope {
+        rro_fn: "4000000055".into(),
+        date_time: 20_261_213_120_000,
+        check_sign: vec![1, 2, 3, 4],
+        local_number: 3,
+        check_type: DpsCheckType::Chk,
+        id_offline: String::new(),
+        id_cancel: String::new(),
+    };
+    let copies: Vec<CheckEnvelope> = (0..4).map(|_| envelope.clone()).collect();
+    let hashes: Vec<[u8; 32]> = copies.iter().map(|e| e.wire_hash()).collect();
+    assert!(all_same_hash(&hashes));
+    assert!(!all_same_hash(&[]));
+    // Any differing wire field breaks the equality the experiment checks before sending.
+    let mut other = envelope.clone();
+    other.date_time += 1;
+    assert!(!all_same_hash(&[envelope.wire_hash(), other.wire_hash()]));
+    let mut other = envelope.clone();
+    other.check_sign.push(5);
+    assert!(!all_same_hash(&[envelope.wire_hash(), other.wire_hash()]));
+}
+
+#[test]
+fn e26_round_decisions_and_verdict() {
+    let ok = |id: &str| {
+        Answer::Ok(CheckAck {
+            id: id.into(),
+            id_sign: vec![],
+            data_sign: vec![],
+        })
+    };
+    let refused = Answer::Refused {
+        code: -12,
+        message: "x".into(),
+    };
+    let (a, b, empty) = (ok("A"), ok("B"), ok(""));
+    assert_eq!(distinct_ids(&[&a, &refused, &a]), vec!["A".to_string()]);
+    assert_eq!(distinct_ids(&[&a, &b]).len(), 2);
+    assert!(distinct_ids(&[&empty, &refused]).is_empty());
+
+    assert_eq!(
+        decide_round(1, Some(TipVerdict::SentDoc)),
+        RoundDecision::Accepted
+    );
+    assert_eq!(
+        decide_round(0, Some(TipVerdict::SentDoc)),
+        RoundDecision::Accepted
+    );
+    assert_eq!(
+        decide_round(0, Some(TipVerdict::Predecessor)),
+        RoundDecision::NotAccepted
+    );
+    assert!(matches!(
+        decide_round(1, Some(TipVerdict::Predecessor)),
+        RoundDecision::Stop(_)
+    ));
+    assert!(matches!(
+        decide_round(0, Some(TipVerdict::Other)),
+        RoundDecision::Stop(_)
+    ));
+    assert!(matches!(decide_round(2, None), RoundDecision::Stop(_)));
+
+    let rec = |round: usize, ids: &[&str], clean: bool| RoundRec {
+        round,
+        copies: 2,
+        offset_ms: 0,
+        ids: ids.iter().map(|s| s.to_string()).collect(),
+        cells: vec![],
+        lastchk_ours: Some(true),
+        clean,
+    };
+    let all_clean: Vec<RoundRec> = (1..=8).map(|r| rec(r, &["A"], true)).collect();
+    assert_eq!(
+        e26_verdict(&all_clean, 8, None),
+        "never two numbers in 8 rounds"
+    );
+    let mut two = all_clean.clone();
+    two[2] = rec(3, &["A", "B"], true);
+    assert_eq!(e26_verdict(&two, 8, None), "TWO NUMBERS in rounds [3]");
+    assert!(e26_verdict(&all_clean[..5], 8, Some("round 6: x"))
+        .starts_with("inconclusive: never two numbers in 5"));
+    assert!(
+        e26_verdict(&[], 8, Some("shift open refused")).starts_with("inconclusive: no clean round")
+    );
+    let mut unclear = all_clean.clone();
+    unclear[7].clean = false;
+    assert!(e26_verdict(&unclear, 8, None).starts_with("inconclusive"));
 }
 
 #[test]

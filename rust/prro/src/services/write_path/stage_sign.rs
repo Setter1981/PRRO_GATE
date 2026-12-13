@@ -1797,6 +1797,40 @@ pub fn epz_check_xml_from_json_for_testing(
     build_canonical_xml(&doc).map_err(|e| e.to_string())
 }
 
+/// Receipt printing (slice D, `services::print_view`): a STORED SELL / RETURN payload read the
+/// way the signer reads it — the same fail-closed typed parse (`CheckJson`) and the same
+/// [`check_payload_from`] (driver → canonical tax groups through the receipt's OWN pinned
+/// snapshot; the `<E><TX>` rows derived by `derive_check_tax_summaries` exactly as signed).
+/// So a printed receipt can never disagree with its signed XML, and a reprint after the tax
+/// settings changed still shows the rates the receipt was signed with.
+///
+/// Read-only and pure: no I/O, no clock, no signing, no state. The header is a placeholder —
+/// a printed view reads the items, payments, totals and tax rows only.
+pub fn stored_check_for_print(
+    payload_json: &str,
+    total_sum_kop: i64,
+    tax_resolution: Option<&TaxResolutionSnapshot>,
+) -> Result<CheckPayload, SignError> {
+    let body: CheckJson =
+        serde_json::from_str(payload_json).map_err(|e| SignError::PayloadSchema {
+            detail: format!("CheckJson parse: {e}"),
+        })?;
+    check_payload_from(
+        DocumentHeader::with_defaults("", "", 0, "", ""),
+        0,
+        body,
+        total_sum_kop,
+        tax_resolution,
+    )
+}
+
+/// Receipt printing (slice D): the business time as the signed `<TS>` carries it — Kyiv-local
+/// `YYYYMMDDHHMMSS` — by the SAME conversion the signer applies, so paper and signed document
+/// cannot disagree. Pure.
+pub fn kyiv_local_ts_for_print(business_ts: &str) -> Result<String, SignError> {
+    format_kyiv_local(business_ts)
+}
+
 fn check_payload_from(
     header: DocumentHeader,
     local_number: u32,
