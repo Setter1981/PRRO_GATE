@@ -33,11 +33,8 @@
 //! (only rates can be updated), so a reprint shows the original letter. Organisation, point
 //! and address are not snapshotted: a reprint shows today's.
 //!
-//! **Change** (`РЕШТА`) is the stored `rm` of the cash leg it was given from (the signed
-//! `<M RM>`); that leg's line shows what was handed over (`<M SM>`).
-//!
-//! **Not stored, therefore not printed** (`None` / empty, never invented): cash rounding (the
-//! signer knows `SMP`, the converter never fills it); comments
+//! **Not stored, therefore not printed** (`None` / empty, never invented): change (`РЕШТА`) and
+//! cash rounding (the signer knows `RM` / `SMP`, the converter never fills them); comments
 //! above / below (the converter writes no `header_lines` / `footer_lines`); the unit of
 //! measure; the X report's number and the shift's number (the gateway numbers neither); the
 //! closing cash of a Z whose shift is not `CLOSED` yet (written at the `Closing → Closed` edge
@@ -638,11 +635,9 @@ async fn receipt_of(
         payments: check.payments.iter().map(payment_of).collect(),
         total_kop: check.total_sum,
         taxes,
-        // Not stored (module doc): the converter never fills `SMP`.
+        // Not stored (module doc): the converter never fills `RM` / `SMP`.
         rounding_kop: None,
-        // The change the converter derived for a sale paid above its total — the signed
-        // `<M RM>` of its cash leg; that leg's line shows what was handed over (`<M SM>`).
-        change_kop: change_of(&check.payments),
+        change_kop: None,
     })
 }
 
@@ -673,12 +668,6 @@ async fn line_of(item: &CheckItem, letters: &mut Letters<'_>) -> Result<Line, Pr
         adjust_kop,
         tax_letters,
     })
-}
-
-/// «РЕШТА»: Σ `RM` of the receipt's payments; `None` when there is no change.
-fn change_of(payments: &[CheckPayment]) -> Option<i64> {
-    let change: i64 = payments.iter().filter_map(|p| p.rm).sum();
-    (change > 0).then_some(change)
 }
 
 fn payment_of(p: &CheckPayment) -> Payment {

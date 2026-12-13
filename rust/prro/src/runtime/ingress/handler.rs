@@ -58,9 +58,7 @@
 //! [`convert`]: super::convert
 //! [`convert::convert_to_signer_payload`]: super::convert::convert_to_signer_payload
 
-use super::convert::{
-    aggregate_z_payload, change_kopecks_of, convert_to_signer_payload, ConvertError,
-};
+use super::convert::{aggregate_z_payload, convert_to_signer_payload, ConvertError};
 use super::dto::{
     receipt_identity, request_id_to_string, to_canonical_fiscal_command_with_context,
     CanonicalCommand, CanonicalErrorResponse, CanonicalResponse, CommandType, MappingError, Totals,
@@ -191,9 +189,6 @@ pub fn http_status_for_error_code(code: &str) -> u16 {
         | "ZERO_PRICE_LINE"
         | "ZERO_PAYMENT_AMOUNT"
         | "UNDERPAYMENT_REFUSED"
-        // Change only from a cash leg; a return pays back exactly (pre-inbox, row-less).
-        | "CHANGE_EXCEEDS_CASH"
-        | "RETURN_PAYMENTS_MISMATCH"
         | "RECEIPT_DISCOUNT_REFUSED"
         | "RECEIPT_DISCOUNT_NOT_SUPPORTED" => 422,
         "INVALID_CASHIER_ID" | "MALFORMED_JSON" => 400,
@@ -369,8 +364,6 @@ fn convert_error_code(e: &ConvertError) -> &'static str {
         ConvertError::ZeroPriceLine { .. } => "ZERO_PRICE_LINE",
         ConvertError::ZeroPaymentAmount { .. } => "ZERO_PAYMENT_AMOUNT",
         ConvertError::UnderpaymentRefused { .. } => "UNDERPAYMENT_REFUSED",
-        ConvertError::ChangeExceedsCash { .. } => "CHANGE_EXCEEDS_CASH",
-        ConvertError::ReturnPaymentsMismatch { .. } => "RETURN_PAYMENTS_MISMATCH",
         ConvertError::NoOpenShiftForZReport { .. } => "NO_OPEN_SHIFT",
         ConvertError::NegativeStoredPaymentSum { .. } => "LEDGER_CORRUPTION",
         ConvertError::ZReportSumOverflow { .. } => "LEDGER_CORRUPTION",
@@ -444,7 +437,6 @@ fn build_success(
     request_id_hex: &str,
     command_type: CommandType,
     totals: &Totals,
-    change_kopecks: Option<u64>,
     fo: &FiscalOutcome,
 ) -> IngressResponse {
     let (sale_total_kopecks, return_total_kopecks) = match command_type {
@@ -474,7 +466,6 @@ fn build_success(
             document_state: fo.document_state.as_str().to_string(),
             sale_total_kopecks,
             return_total_kopecks,
-            change_kopecks,
             report_xml: fo.report_xml.clone(),
         }),
     }
@@ -669,9 +660,6 @@ pub async fn handle_command(
             Err(e) => return err(&rid_hex, convert_error_code(&e), e.to_string()),
         }
     };
-    // The change the converted receipt gives (`None` for anything but a sale paid above
-    // its total) — read off the SAME payload the replay answer reads it from.
-    let change_kopecks = change_kopecks_of(&payload_json);
 
     // Step 3 — idempotent inbox insert.  A-H1: persist the recovery
     // identity so the row is self-contained for the seam + a crash-recovery
@@ -714,13 +702,7 @@ pub async fn handle_command(
             Ok(fo) => match classify_outcome(fo.document_state) {
                 // Terminal success (Ack / OfflineLocalAck) → 200 success body.
                 OutcomeDisposition::Done => {
-                    build_success(
-                        &rid_hex,
-                        cmd.command_type,
-                        &cmd.payload.totals,
-                        change_kopecks,
-                        &fo,
-                    )
+                    build_success(&rid_hex, cmd.command_type, &cmd.payload.totals, &fo)
                 }
                 // In-flight → the SAME `202 IN_PROGRESS` error envelope the
                 // replay path emits (dto.rs IN_PROGRESS contract + first-pass↔
