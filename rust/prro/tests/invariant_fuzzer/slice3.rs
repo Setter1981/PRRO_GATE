@@ -267,6 +267,55 @@ pub fn skips_unreachable_crash(s3: &S3Model, model: &RefModel, op: &Op) -> bool 
         && !model.session_has_begin
 }
 
+/// The first lnd of the register's CURRENT shift, as the model reads `shift_id = current shift`:
+/// the current shift began at the latest SHIFT_OPEN (the frozen model reads it the same way,
+/// `escalate_orphaned_pending_drain_shift`); with none, the fixture's seeded shift is current and
+/// every document is its own.
+fn current_shift_from(model: &RefModel) -> i64 {
+    model
+        .shift_open_lnds
+        .iter()
+        .next_back()
+        .copied()
+        .unwrap_or(i64::MIN)
+}
+
+/// Fuzzer find 2026-12-13 (seed `cc e90495b2…` in `invariant_fuzzer.multi.regressions`;
+/// adjudicated: production right) — the ONLINE Z's quiescence is the CURRENT shift's.
+///
+/// Production's Z gate (`inline::run_z_dispatch` → `z_builder::quiesce_shift_before_z` →
+/// `fiscal_documents::list_shift_pending_receipts_for_z_quiescence`) reads the receipts of the
+/// node's `current_shift_id` only. The frozen online-Z arm (`RefModel::has_z_quiescence_blocker`)
+/// reads every receipt of the register, so an unconfirmed sale of an EARLIER shift refused a Z
+/// that production issues — and rightly: a Z reports its own shift, and the earlier sale is that
+/// shift's (`[OnlineSell([Ack, NotFound]), SellWithClosedShift, OnlineShiftOpen, OnlineZReport]`:
+/// the sale rests SENT in the force-closed shift, the new shift's Z carries no sale).
+///
+/// The frozen check's one exclusion set is `shift_lifecycle_lnds`, so for the Z's step the
+/// receipts of earlier shifts are lent to it — exactly the documents before
+/// [`current_shift_from`], the scope [`S3Model::z_quiescence_pending`] reads — and
+/// [`give_back_earlier_shift_receipts`] takes back what was lent. Returns the lent lnds.
+pub fn lend_earlier_shift_receipts(model: &mut RefModel, op: &Op) -> Vec<i64> {
+    if !matches!(op, Op::OnlineZReport(_)) {
+        return Vec::new();
+    }
+    let lent: Vec<i64> = model
+        .docs
+        .range(..current_shift_from(model))
+        .map(|(lnd, _)| *lnd)
+        .filter(|lnd| !model.shift_lifecycle_lnds.contains(lnd))
+        .collect();
+    model.shift_lifecycle_lnds.extend(lent.iter().copied());
+    lent
+}
+
+/// Undo [`lend_earlier_shift_receipts`] after the step.
+pub fn give_back_earlier_shift_receipts(model: &mut RefModel, lent: &[i64]) {
+    for lnd in lent {
+        model.shift_lifecycle_lnds.remove(lnd);
+    }
+}
+
 impl S3Model {
     /// The model's slice-3 half for a register whose active offline session is `session_hex`
     /// (an offline fixture seeds one), with no cached cashier roles.
@@ -322,15 +371,9 @@ impl S3Model {
     /// No production constant carries the set (it is a SQL literal); this is the model's own fork
     /// of it, like `MODEL_OFFLINE_ISSUED_STATES`.
     pub fn z_quiescence_pending(&self, model: &RefModel) -> Vec<(i64, DocState)> {
-        let from = model
-            .shift_open_lnds
-            .iter()
-            .next_back()
-            .copied()
-            .unwrap_or(i64::MIN);
         model
             .docs
-            .range(from..)
+            .range(current_shift_from(model)..)
             .filter(|(lnd, _)| {
                 !model.shift_lifecycle_lnds.contains(lnd) && !self.boundary_lnds.contains(lnd)
             })
