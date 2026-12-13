@@ -130,7 +130,7 @@ impl Runner {
                 registers_total: u32::try_from(total).unwrap_or(0),
                 registers_stopped: u32::try_from(
                     regs.iter()
-                        .filter(|(m,)| m == "STOP_MODE" || m != "BLOCKED")
+                        .filter(|(m,)| m == "STOP_MODE" || m == "BLOCKED")
                         .count(),
                 )
                 .unwrap_or(0),

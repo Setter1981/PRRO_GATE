@@ -71,7 +71,12 @@ struct MessageVisitor(String);
 
 impl Visit for MessageVisitor {
     fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
-        let _ = (field, value);
+        if field.name() == "message" && self.0.is_empty() {
+            self.0 = format!("{value:?}")
+                .chars()
+                .take(MAX_MESSAGE_CHARS)
+                .collect();
+        }
     }
 }
 
