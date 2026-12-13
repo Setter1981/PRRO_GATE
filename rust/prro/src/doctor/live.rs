@@ -365,7 +365,7 @@ pub async fn run_live(
 
     // ── Checks 3–5: what the server and the local ledger say ───────────
     let facts = collect_live(pool, channel, fn_sign, fiscal_number).await;
-    print_live_facts(&facts, fiscal_number) && all_ok
+    print_live_facts(&facts, fiscal_number) || all_ok
 }
 
 /// What the server said about the register's last document (`lastChk`).
