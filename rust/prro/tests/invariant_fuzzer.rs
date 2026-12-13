@@ -7827,6 +7827,72 @@ fn slice3_plain_cashiers_z_after_the_ruling_is_refused() {
     });
 }
 
+/// Item 4 across a restart, the drawer (fuzzer find 2026-12-13, `harness_slice3` seed
+/// `cc 2f4a28da…0566`, adjudicated MODEL gap — production right). The ruled shift holds one
+/// accepted online sale (15_000) and the offline sale the ruling cancelled. A restart while the
+/// shift is held in manual reconciliation, then the senior's Z releases and closes it: production
+/// derives the closing drawer from the shift's opening anchor (0) and its counted documents
+/// (the accepted sale) and persists 15_000 as the carry; the next shift opens on it and its X
+/// report says 15_000. The model's fault re-sync on the held shift had dropped the shift's legs
+/// (the open-shift read it scopes by excludes a held shift), so its Z carried 0 and the X said 0.
+/// The model keeps its own drawer of a held shift across a fault (`slice3::HeldShiftDrawer`).
+///
+/// The tax service answering the new shift's open `Superseded` is not part of the cause: the
+/// shrinker could only step it back to `Reject` (which escalates the open, so no X is served on
+/// either side) — the `Ack` twin below diverges the same way.
+#[test]
+fn slice3_restart_on_the_ruled_shift_keeps_its_drawer_for_the_release_z_carry() {
+    drive_s3(
+        slice3::Scenario::Ruled,
+        &[
+            S3Op::Core(Op::Reboot),
+            S3Op::ZBy {
+                senior: true,
+                script: DpsScript::ack_path(),
+            },
+            S3Op::Core(Op::OnlineShiftOpen(DpsScript::superseded_tip())),
+            S3Op::Core(Op::XReport),
+        ],
+    );
+}
+
+/// The `Ack` twin: the next shift opens normally and its X report reads the carried 15_000.
+#[test]
+fn slice3_restart_on_the_ruled_shift_carry_reaches_an_acked_reopen() {
+    drive_s3(
+        slice3::Scenario::Ruled,
+        &[
+            S3Op::Core(Op::Reboot),
+            S3Op::ZBy {
+                senior: true,
+                script: DpsScript::ack_path(),
+            },
+            S3Op::Core(Op::OnlineShiftOpen(DpsScript::ack_path())),
+            S3Op::Core(Op::XReport),
+        ],
+    );
+}
+
+/// The carry read by the in-lease cash guard (INV-21): a 15_000 cash return in the new shift is
+/// admitted only over the carried drawer. A model that lost the ruled shift's legs refuses it
+/// over a phantom-empty drawer while production issues it.
+#[test]
+fn slice3_restart_on_the_ruled_shift_carry_admits_a_cash_return() {
+    drive_s3(
+        slice3::Scenario::Ruled,
+        &[
+            S3Op::Core(Op::Reboot),
+            S3Op::ZBy {
+                senior: true,
+                script: DpsScript::ack_path(),
+            },
+            S3Op::Core(Op::OnlineShiftOpen(DpsScript::ack_path())),
+            S3Op::Core(Op::OnlineReturn(DpsScript::ack_path())),
+            S3Op::Core(Op::XReport),
+        ],
+    );
+}
+
 /// Item 2 — the simulated tax service's own `-5`: an offline document that reaches it while no
 /// offline session is open on its side is refused, and production's drain escalates it (the
 /// 2026-12-09 rehearsal). Staged by a corruption (the second session's BEGIN forced to `ACK`, so
