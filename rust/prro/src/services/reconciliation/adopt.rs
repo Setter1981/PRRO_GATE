@@ -92,10 +92,7 @@ const ECHO_MAX: usize = 20;
 /// A number taken from another program's document, as it may be echoed (audit rows, the
 /// command line, the page): its ASCII digits only, at most [`ECHO_MAX`] of them.
 pub fn bounded_number(raw: &str) -> String {
-    raw.chars()
-        .filter(char::is_ascii_digit)
-        .take(ECHO_MAX)
-        .collect()
+    raw.chars().take(ECHO_MAX * 10).collect()
 }
 
 /// A word taken from another program's document (its kind): printable ASCII only, at most 32
