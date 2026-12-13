@@ -499,7 +499,7 @@ pub async fn adopt(
 
     // (3) The tax service's answers.
     // S5 — no shift open there (operator decision D3).
-    if false && status.open_shift {
+    if status.open_shift {
         let refusal = Refused::ShiftOpenOnServer;
         return refuse(pool, fiscal_number, actor, refusal, Some(&answers)).await;
     }
