@@ -760,8 +760,7 @@ fn aggregate_zreport(receipts: &[(DocType, String)]) -> Result<ZReportOut, Conve
             if settled_kop == 0 {
                 continue;
             }
-            // CANARY (to be reverted): the Z rows a form under another name.
-            let key = (p.type_code, format!("{}-x", p.name));
+            let key = (p.type_code, p.name);
             let entry = groups.entry(key.clone()).or_insert((0, 0));
             let target = if is_sell { &mut entry.0 } else { &mut entry.1 };
             *target = target.checked_add(settled_kop).ok_or_else(|| {
