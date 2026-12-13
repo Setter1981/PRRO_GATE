@@ -759,7 +759,7 @@ impl PeerLedger {
         }
         Some(StatusSnapshot {
             open_shift: g.server.shift_open,
-            online: true,
+            online: !g.server.session_open,
             last_signer: g.server.last_signer.clone().unwrap_or_default(),
         })
     }
