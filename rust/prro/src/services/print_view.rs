@@ -214,6 +214,7 @@ impl fmt::Display for PrintViewError {
             | PrintViewError::NotPrintable(NotPrintable::TaxRateNotStored { tx }) => {
                 write!(f, "{}: tax group {tx}", self.code())
             }
+            PrintViewError::Unreadable(detail) => write!(f, "{}: {detail}", self.code()),
             _ => f.write_str(self.code()),
         }
     }
@@ -468,6 +469,7 @@ fn kind_of(doc_type: &str) -> Option<Kind> {
         "RETURN" => Kind::Return,
         "SERVICE_IN" => Kind::ServiceIn,
         "SERVICE_OUT" => Kind::ServiceOut,
+        "CASH_ADVANCE_EPZ" => Kind::CashAdvance,
         "Z_REPORT" => Kind::ZReport,
         "SHIFT_OPEN" => Kind::ShiftOpen,
         "OFFLINE_SESSION_BEGIN" => Kind::OfflineBegin,
