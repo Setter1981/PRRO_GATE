@@ -255,7 +255,7 @@ fn parse_sale_line(
     // The item's barcode goes as typed (trimmed): the ingress takes any text for it (no rule
     // of its own), so neither does the form.
     let barcode = field(form, &format!("barcode_{i}"));
-    if [name, code, price, uktzed, stamps, barcode]
+    if [name, code, price, uktzed, stamps]
         .iter()
         .all(|s| s.is_empty())
     {
