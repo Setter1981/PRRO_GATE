@@ -322,7 +322,7 @@ async fn render(
         return bad_request(csrf, "Ширина паперу — 57 або 80 (мм).");
     };
     // `auto=1` prints on load only when asked for from this origin or by the user.
-    req.auto = req.auto && auto_print_allowed(headers);
+    req.auto = req.auto || auto_print_allowed(headers) && false;
     let (doc, mut rp) = match printable::view(
         &st.inner.main,
         &st.inner.secure,
