@@ -2169,6 +2169,26 @@ async fn refused_when_the_latest_document_cannot_be_read() {
     assert_refused(&stand, result, "ADOPT_TIP_UNREADABLE").await;
 }
 
+/// S3, the content step: a readable envelope whose signed content is not empty but is no
+/// fiscal document (no `<DAT`) is unreadable at the content step — not reported as another
+/// register's document.
+#[tokio::test]
+async fn a_signed_content_without_a_fiscal_document_is_unreadable_at_the_content_step() {
+    let stand = register_with_history(b"<NOTE>not a fiscal document</NOTE>");
+    stand.answers(false, true);
+
+    let result = stand.adopt(None).await;
+
+    match &result {
+        Err(AdminError::AdoptRefused { refusal, .. }) => match refusal.as_ref() {
+            Refused::TipUnreadable { stage, .. } => assert_eq!(*stage, "content"),
+            other => panic!("{other:?}"),
+        },
+        other => panic!("{other:?}"),
+    }
+    assert_refused(&stand, result, "ADOPT_TIP_UNREADABLE").await;
+}
+
 /// S1 — a tax service that cannot be asked: nothing written at all, exit 75.
 #[tokio::test]
 async fn nothing_is_written_when_the_tax_service_cannot_be_asked() {
@@ -2484,6 +2504,19 @@ fn every_document_kind_reads_in_words() {
         ..DocSummary::default()
     };
     assert_eq!(z.kind(), "Z(NO=3)", "a Z number names a Z report");
+}
+
+/// The FIRST element of a name is the one read, an attribute-less one (`<Z>`, `<C/>`)
+/// included — never a later one that happens to carry attributes.
+#[test]
+fn the_first_element_of_a_name_is_read_even_without_attributes() {
+    let s = parse_doc_summary(
+        b"<RQ V='1'><DAT FN='4000000001' TN='12345678' DI='5'><Z><Z NO='7'></Z></Z>\
+          <C/><C T='0'></C></DAT></RQ>",
+    );
+    assert_eq!(s.fiscal_number.as_deref(), Some("4000000001"));
+    assert_eq!(s.z_no, None, "the first <Z> has no number");
+    assert_eq!(s.c_type, None, "the first <C/> has no type");
 }
 
 /// Garbage and every truncation read as "nothing readable" — never a panic.

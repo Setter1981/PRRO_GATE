@@ -640,6 +640,55 @@ async fn the_page_notes_a_differing_taxpayer_number() {
     service.stop().await;
 }
 
+async fn audit_rows(stand: &Stand) -> i64 {
+    sqlx::query_scalar("SELECT COUNT(*) FROM audit_log")
+        .fetch_one(&stand.pool)
+        .await
+        .unwrap()
+}
+
+/// A dry run inside the service writes nothing — not even the `OPERATOR_ACTION` row every other
+/// action run in the service leaves (the real run, after it, does leave one).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dry_run_in_the_service_leaves_no_row() {
+    let stand = adoptable().await;
+    let dps = scripted();
+    answers(&dps, false, latest(other_z_signed()));
+    let service = Service::start_with_dps(&stand, false, dps.clone()).await;
+    let action = |dry_run: bool| prro::operator_actions::OperatorAction::AdoptRegister {
+        fiscal_number: FN.into(),
+        next_z_number: None,
+        dry_run,
+    };
+    let before = audit_rows(&stand).await;
+
+    let outcome = service
+        .runner
+        .run_in_service(action(true), prro::operator_actions::Entry::ControlChannel)
+        .await;
+
+    assert!(
+        matches!(
+            outcome,
+            Ok(prro::operator_actions::ActionOutcome::RegisterAdopted(
+                prro::admin::AdoptRegisterOutcome::DryRun { .. }
+            ))
+        ),
+        "{outcome:?}"
+    );
+    assert_eq!(audit_rows(&stand).await, before, "the dry run wrote a row");
+    assert!(rows(&stand.pool, "OPERATOR_ACTION").await.is_empty());
+
+    answers(&dps, false, latest(other_z_signed()));
+    service
+        .runner
+        .run_in_service(action(false), prro::operator_actions::Entry::ControlChannel)
+        .await
+        .expect("adopted");
+    assert_eq!(rows(&stand.pool, "OPERATOR_ACTION").await.len(), 1);
+    service.stop().await;
+}
+
 /// Invariant #2: the runner's adoption runs under the register's write lease — while another
 /// holder (a sale) has it, the action asks the tax service nothing and writes nothing; once the
 /// lease is given back it runs.
