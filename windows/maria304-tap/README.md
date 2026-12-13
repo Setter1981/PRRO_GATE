@@ -102,7 +102,8 @@ events. `--json`: one object per line with the same fields.
   the reads happened (a request's reads always come before the answer's). Lines of one
   connection can stand a few places out of `n` order in the file; `n` is the order.
 - `dir`: `c2d` (1C → device) or `d2c` (device → 1C). `hex`: the bytes of ONE read, as
-  forwarded (password hidden).
+  forwarded (password hidden). A read that could not be passed on (the other side's socket
+  failed) is not recorded: its `n` is skipped and the `close` event says which side failed.
 - Events: `start`, `stop` (`conn` 0: the tap's own), `open`, `close` (`detail.reason`:
   `client_closed`, `device_closed`, `client_error`, `device_error`, `stop`, `tap_error`; the
   bytes each way; `closed_after_grace`), `device_unreachable`, `refused_second_client`.
@@ -152,7 +153,11 @@ after the grace; an unreachable / unanswering device; the spool reassembling to 
 bytes that crossed; the password hidden at every split of the stream and absent from every
 file; an unwritable spool, a folder replaced mid-run, a 1 s-per-record writer and a panicking
 writer all leaving forwarding untouched; the heartbeat's content; the `frames` reader; SIGTERM
-on the real binary. The Windows build compiles (cross-checked for `x86_64-pc-windows-gnu`).
+on the real binary. Teeth checked (2026-12-13): with the spool offer made blocking, the slow-
+spool test fails; with the redaction removed, the password test and the reader round trip
+fail; with the half-close grace removed, the silent-peer test fails — each and nothing else.
+The Windows build compiles and links (`x86_64-pc-windows-gnu` from Linux: clippy of every
+target, release exe); it has not been run on Windows.
 
 **Not verified** — has never run:
 
