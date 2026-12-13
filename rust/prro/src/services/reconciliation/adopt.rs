@@ -576,12 +576,10 @@ pub async fn adopt(
     let data_sign_sha256: [u8; 32] = Sha256::digest(&ack.data_sign).into();
     let status_value = status_json(&status);
     let next_z_number = opts.next_z_number;
-    let pre_wire = facts.clone();
     let written = with_immediate(pool, move |tx| {
         Box::pin(async move {
             let facts = match check(tx, &fn_owned).await? {
                 Ok(f) => f,
-                Err(_) if true => pre_wire,
                 Err(refusal) => {
                     // The state moved while the tax service was asked: refused, as before it.
                     let mut payload = refusal_payload(&fn_owned, &refusal, None);
