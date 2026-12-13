@@ -99,10 +99,13 @@ fn no_password_survives_and_every_other_frame_is_untouched() {
             );
         }
     }
-    // The oracle hides what it should: 10 + 10 password bytes, 5 + 1 SVSL bytes, 2 CRC
-    // bytes for each of the four hidden frames with CRC.
+    // The oracle hides what it should: 10 + 10 password bytes and 5 + 1 SVSL bytes always,
+    // plus 2 CRC bytes for each of the four hidden frames with CRC (a CRC byte that already
+    // is `*` does not count as changed).
+    const PAYLOAD_BYTES: usize = 10 + 10 + 5 + 1;
+    const CRC_BYTES: usize = 4 * 2;
     let (stream, expected) = &streams()[0];
     let changed = stream.iter().zip(expected).filter(|(a, b)| a != b).count();
-    assert!(changed <= 10 + 10 + 5 + 1 + 4 * 2);
-    assert!(changed >= 10 + 10 + 5 + 1, "{changed}");
+    assert!(changed <= PAYLOAD_BYTES + CRC_BYTES, "{changed}");
+    assert!(changed >= PAYLOAD_BYTES, "{changed}");
 }
