@@ -143,7 +143,11 @@ pub async fn complete_operator_resolution_as(
         if let Some(n) = newest {
             let gap = crate::services::reconciliation::held_resolution::HELD_RESEND_MIN_GAP_SECS;
             let a_resend = n.sends >= 2;
-            let in_window = n.open || n.age_secs < gap;
+            // Time alone decides: the tax service can still be taking a send only for so long
+            // after it left. A row left OPEN by a crash (closed by the boot scanner only once it
+            // is a minute old, and only at a start) must not lock the operator out for longer
+            // than the window itself.
+            let in_window = n.age_secs < gap;
             if a_resend && in_window {
                 return Err(OperatorCompletionError::ResendInFlight {
                     attempt: n.sends,
