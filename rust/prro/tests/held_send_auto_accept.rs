@@ -1254,7 +1254,11 @@ mod the_services_own_loop {
         assert_eq!(sfn.as_deref(), Some("SFN-1"));
         assert_eq!(node_mode(app.db()).await, "ONLINE");
         assert_eq!(pending_reservation(app.db()).await, None);
-        assert_eq!(tax.sends(), sends_before, "resolved from lastChk: nothing sent");
+        assert_eq!(
+            tax.sends(),
+            sends_before,
+            "resolved from lastChk: nothing sent"
+        );
     }
 }
 
