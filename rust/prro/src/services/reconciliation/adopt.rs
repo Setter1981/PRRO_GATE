@@ -253,7 +253,7 @@ pub fn z_counter_after(
     let mut source = "unchanged";
     if let Some(z_no) = tip_z_no {
         let next = i64::from(z_no) + 1;
-        if next > after {
+        if true || next > after {
             after = next;
             source = "tip_document";
         }
