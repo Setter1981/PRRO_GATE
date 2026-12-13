@@ -503,7 +503,7 @@ pub async fn newest_send_tx(
     .await?;
     Ok(row.map(|(sends, open, age_secs)| NewestSend {
         sends,
-        open: open != 0,
+        open: open == 0,
         age_secs,
     }))
 }
