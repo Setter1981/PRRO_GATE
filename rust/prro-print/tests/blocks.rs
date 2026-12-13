@@ -594,33 +594,75 @@ fn refusals_name_the_missing_requisite() {
     assert_eq!(LayoutError::BadDateTime.to_string(), "bad_date_time");
 }
 
-/// Row 8 (operator, 2026-12-13): an item's barcode, labelled `ШК`, after the article code
-/// that is printed today and before the excise stamp — so the legal order UKTZED (row 7),
-/// barcode (row 8), excise stamp (row 9) holds, and the article code keeps its place under the
-/// UKTZED code.
+/// Row 8 (operator, 2026-12-13): an item's barcode, labelled `ШК`, right after the UKTZED code
+/// (row 7) — in its place when the item has none — then the article code, then the excise
+/// stamps (row 9), then the name. All four combinations, in the items and as printed on 58 mm
+/// and 80 mm. (The name predates the operator's placement decision — the barcode is now BEFORE
+/// the article code; it is kept so the test inventory does not change.)
 #[test]
 fn barcode_line_is_labelled_shk_after_the_article_code_and_before_the_excise_stamp() {
     let it = items(&sale_barcode(), &profile());
     let qty = pos(&it, "1.000 x … 210.00");
     assert_eq!(pos(&it, "2204219300"), qty + 1, "row 7: UKTZED");
     assert_eq!(
-        pos(&it, "2001"),
+        pos(&it, "ШК 4820000000017"),
         qty + 2,
-        "the article code, where it is today"
+        "row 8: the barcode, right after UKTZED"
     );
-    assert_eq!(pos(&it, "ШК 4820000000017"), qty + 3, "row 8: the barcode");
+    assert_eq!(
+        pos(&it, "2001"),
+        qty + 3,
+        "the article code, after the barcode"
+    );
     assert_eq!(pos(&it, "А.М. АБВГ123456"), qty + 4, "row 9: the stamp");
     assert_eq!(
         pos(&it, "Вино столове біле сухе 0,75 л … 210.00 АГ"),
         qty + 5
     );
-    // A barcode alone sits between the quantity and the name.
+    // No UKTZED: the barcode stands in its place, the article code follows it.
     let bread = pos(&it, "1.000 x … 28.50");
     assert_eq!(pos(&it, "ШК 4820000000024"), bread + 1);
+    assert_eq!(pos(&it, "1001"), bread + 2);
     assert_eq!(
         pos(&it, "Хліб «Київський» житній, м’який … 28.50 А"),
-        bread + 2
+        bread + 3
     );
+
+    /// The `n` printed lines after an item's quantity line, spaces collapsed.
+    fn after_qty(doc: &Document, w: Width, qty: &str, n: usize) -> Vec<String> {
+        let lines: Vec<String> = render_text(&items(doc, &profile()), w)
+            .iter()
+            .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
+            .collect();
+        let at = lines
+            .iter()
+            .position(|l| l == qty)
+            .unwrap_or_else(|| panic!("`{qty}` at {}: {lines:#?}", w.chars()));
+        lines[at + 1..at + 1 + n].to_vec()
+    }
+    for w in [Width::PAPER_58, Width::PAPER_80] {
+        let c = w.chars();
+        assert_eq!(
+            after_qty(&sale_barcode(), w, "1.000 x 210.00", 4),
+            ["2204219300", "ШК 4820000000017", "2001", "А.М. АБВГ123456"],
+            "{c}: UKTZED + barcode + article code"
+        );
+        assert_eq!(
+            after_qty(&sale_barcode(), w, "1.000 x 28.50", 2),
+            ["ШК 4820000000024", "1001"],
+            "{c}: barcode + article code, no UKTZED"
+        );
+        assert_eq!(
+            after_qty(&sale_full(), w, "1.000 x 210.00", 3),
+            ["2204219300", "2001", "А.М. АБВГ123456"],
+            "{c}: UKTZED + article code, no barcode (as before)"
+        );
+        assert_eq!(
+            after_qty(&sale_full(), w, "1.000 x 250.00", 1),
+            ["3001"],
+            "{c}: article code only (as before)"
+        );
+    }
 }
 
 /// The barcode is a plain flush-left line, the same kind of item as the UKTZED code — in the

@@ -933,6 +933,20 @@ fn block_barcodes(block: &Value) -> (Vec<String>, Vec<PrintItem>) {
     )
 }
 
+/// The block's lines just before and just after its line `text`, spaces collapsed.
+fn around(block: &Value, text: &str) -> (String, String) {
+    let lines: Vec<String> = serde_json::from_value::<Vec<String>>(block["lines"].clone())
+        .expect("lines")
+        .iter()
+        .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
+        .collect();
+    let at = lines
+        .iter()
+        .position(|l| l == text)
+        .unwrap_or_else(|| panic!("`{text}` not in {lines:#?}"));
+    (lines[at - 1].clone(), lines[at + 1].clone())
+}
+
 /// Row 8 (operator, 2026-12-13): with `print=1` the block of a sale, a return and an offline
 /// sale carries the barcode of the item that has one — in `lines` and in `items`, at 29 and at
 /// 40 characters — and nothing for the item without one; the reprint route the same.
@@ -957,8 +971,18 @@ async fn the_print_block_carries_an_items_barcode_on_a_sale_a_return_and_an_offl
     let block = check_stamped(&s, &sale, "SALE", 29).await;
     assert_eq!(block_barcodes(&block), want, "29");
     let wide = post(&r, "?print=1&width=40", &barcode_sale("sale")).await;
-    let block = check_stamped(&s, &wide, "SALE", 40).await;
-    assert_eq!(block_barcodes(&block), want, "40");
+    let block40 = check_stamped(&s, &wide, "SALE", 40).await;
+    assert_eq!(block_barcodes(&block40), want, "40");
+    // No UKTZED: the barcode right after the quantity line, the article code after it; the
+    // bread (article code only) as before.
+    for (b, w) in [(&block, 29), (&block40, 40)] {
+        assert_eq!(
+            around(b, "ШК 4820000000031"),
+            ("1.500 x 40.00".to_string(), "303".to_string()),
+            "{w}"
+        );
+        assert_eq!(around(b, "101").0, "1.000 x 35.00", "{w}");
+    }
     keep_example("sale_with_barcode_40", &wide);
 
     // A sale without a barcode: no such line.

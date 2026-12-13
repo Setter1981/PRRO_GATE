@@ -954,8 +954,9 @@ async fn a_report_prints_a_section_and_a_tax_row_only_where_there_was_turnover()
 
 // ── row 8: the barcode ──────────────────────────────────────────────────────
 
-/// A cash sale: wine (UKTZED, excise stamp, article code 202, barcode), bread (barcode only),
-/// apples (no barcode). 305.00 cash.
+/// A cash sale, one item per combination: wine (UKTZED, barcode, article code 202, excise
+/// stamp), bread (barcode, article code 101, no UKTZED), apples (article code 303 only), juice
+/// (UKTZED, article code 404, no barcode). 355.00 cash.
 fn barcode_sale() -> Value {
     json!({
         "direction": "SALE",
@@ -968,10 +969,13 @@ fn barcode_sale() -> Value {
              "tax_group_1": 1, "tax_group_2": 0, "article_code": 101,
              "barcode": "4820000000024"},
             {"name": "Яблука", "quantity_milli": 1500, "price_kopecks": 4000,
-             "tax_group_1": 1, "tax_group_2": 0, "article_code": 303}
+             "tax_group_1": 1, "tax_group_2": 0, "article_code": 303},
+            {"name": "Сік яблучний 1 л", "quantity_milli": 1000, "price_kopecks": 5000,
+             "tax_group_1": 1, "tax_group_2": 0, "article_code": 404,
+             "uktzed": "2009799000"}
         ],
-        "payments": [{"type": "CASH", "amount_kopecks": 30500}],
-        "totals": {"sale_kopecks": 30500, "return_kopecks": 0},
+        "payments": [{"type": "CASH", "amount_kopecks": 35500}],
+        "totals": {"sale_kopecks": 35500, "return_kopecks": 0},
     })
 }
 
@@ -1062,7 +1066,7 @@ async fn an_items_barcode_is_printed_from_the_stored_document_on_every_receipt_k
     let barcodes: Vec<Option<&str>> = receipt.lines.iter().map(|l| l.barcode.as_deref()).collect();
     assert_eq!(
         barcodes,
-        vec![Some("4820000000017"), Some("4820000000024"), None]
+        vec![Some("4820000000017"), Some("4820000000024"), None, None]
     );
     let xml = signed_payload_xml(&s, &sale_row).await;
     for code in ["4820000000017", "4820000000024"] {
@@ -1076,23 +1080,41 @@ async fn an_items_barcode_is_printed_from_the_stored_document_on_every_receipt_k
         assert_eq!(
             barcode_lines(&sale_view, profile, width),
             vec!["ШК 4820000000017", "ШК 4820000000024"],
-            "{width}: one line per item with a barcode, none for the apples"
+            "{width}: one line per item with a barcode, none for the apples and the juice"
         );
-        // UKTZED, article code, barcode, stamp — in this order, between quantity and name.
+        // Between quantity and name: UKTZED, barcode (in the UKTZED code's place when there
+        // is none), article code, stamp — every combination.
         let lines: Vec<String> = rendered(&sale_view, profile, width)
             .iter()
-            .map(|l| l.trim_end().to_string())
+            .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
             .collect();
-        let at = |text: &str| {
-            lines
+        let after_qty = |qty: &str, n: usize| {
+            let at = lines
                 .iter()
-                .position(|l| l == text)
-                .unwrap_or_else(|| panic!("{width}: `{text}` not in {lines:#?}"))
+                .position(|l| l == qty)
+                .unwrap_or_else(|| panic!("{width}: `{qty}` not in {lines:#?}"));
+            lines[at + 1..at + 1 + n].to_vec()
         };
-        let uktzed = at("2204219300");
-        assert_eq!(at("202"), uktzed + 1, "{width}: the article code");
-        assert_eq!(at("ШК 4820000000017"), uktzed + 2, "{width}: the barcode");
-        assert_eq!(at("А.М. АБВГ123456"), uktzed + 3, "{width}: the stamp");
+        assert_eq!(
+            after_qty("1.000 x 210.00", 4),
+            ["2204219300", "ШК 4820000000017", "202", "А.М. АБВГ123456"],
+            "{width}: UKTZED + barcode + article code"
+        );
+        assert_eq!(
+            after_qty("1.000 x 35.00", 2),
+            ["ШК 4820000000024", "101"],
+            "{width}: barcode + article code, no UKTZED"
+        );
+        assert_eq!(
+            after_qty("1.000 x 50.00", 2),
+            ["2009799000", "404"],
+            "{width}: UKTZED + article code, no barcode"
+        );
+        assert_eq!(
+            after_qty("1.500 x 40.00", 2),
+            ["303", "Яблука 60.00 А"],
+            "{width}: article code only"
+        );
     }
 
     // The return: its item's barcode.

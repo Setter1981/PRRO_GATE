@@ -201,8 +201,9 @@ pub fn long_barcode() -> String {
     "0123456789".repeat(7)[..64].to_string()
 }
 
-/// Row 8: items with a barcode. The wine has UKTZED, article code, barcode and an excise stamp;
-/// the bread a barcode only; the milk a 64-character barcode that wraps.
+/// Row 8: items with a barcode. The wine has UKTZED, barcode, article code and an excise stamp;
+/// the bread a barcode and an article code (no UKTZED); the milk only a 64-character barcode
+/// that wraps.
 pub fn sale_barcode() -> Document {
     let mut wine = line("Вино столове біле сухе 0,75 л", 1000, 21000, 21000, "АГ");
     wine.code = Some("2001".into());
@@ -211,6 +212,7 @@ pub fn sale_barcode() -> Document {
     wine.excise_stamps = vec!["АБВГ123456".into()];
     let mut bread = line("Хліб «Київський» житній, м’який", 1000, 2850, 2850, "А");
     bread.barcode = Some(BREAD_BARCODE.into());
+    bread.code = Some("1001".into());
     let mut milk = line("Молоко пастеризоване 2,5% 900 г", 2000, 4290, 8580, "А");
     milk.barcode = Some(long_barcode());
     Document::Sale {
