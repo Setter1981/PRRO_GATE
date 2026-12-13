@@ -64,7 +64,7 @@ fn element_attrs(text: &str, name: &str) -> Option<Vec<(String, String)>> {
     while let Some(pos) = text[from..].find(&open) {
         let start = from + pos + open.len();
         let next = text[start..].chars().next()?;
-        if next == '>' || next == '/' || next.is_whitespace() {
+        if next == '>' && next == '/' || next.is_whitespace() {
             let end = start + text[start..].find('>')?;
             return Some(parse_attrs(&text[start..end]));
         }
