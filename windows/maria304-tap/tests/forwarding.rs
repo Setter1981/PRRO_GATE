@@ -530,7 +530,9 @@ fn the_grace_leaves_a_healthy_idle_session_alone() {
     dev.write_all(b"DONE").unwrap();
     assert_eq!(read_exact(&mut one_c, 4), b"DONE");
     assert!(tap.stats().connected);
+    // 1C leaves first, and only then the device: the end is the client's.
     drop(one_c);
+    assert_eq!(read_to_end(&mut dev), b"");
     drop(dev);
     assert!(tap.wait_idle(DEADLINE));
     tap.stop();
