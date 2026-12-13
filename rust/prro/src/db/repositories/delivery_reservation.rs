@@ -883,8 +883,19 @@ pub(crate) async fn authorize_resend(
     }
 
     // The attempt is spent here, with the permit, in the caller's transaction.
-    let _ = (backend_profile_id, transport_profile_id);
-    let attempt_no: i32 = 99;
+    let attempt_no = crate::db::repositories::transport_trace::allocate_and_insert_tx(
+        tx,
+        document_id,
+        crate::db::repositories::transport_trace::NewAttempt {
+            backend_profile_id,
+            transport_profile_id,
+            request_envelope_sha256: stored_hash,
+            // A real submit of the same bytes, not a probe: it counts against the budget.
+            is_probe: false,
+        },
+    )
+    .await
+    .map_err(ResendRefused::Db)?;
 
     Ok(ResendPermit {
         reservation_id,
