@@ -44,13 +44,13 @@ mod model;
 #[path = "invariant_fuzzer/op.rs"]
 mod op;
 
+#[path = "invariant_fuzzer/attached_crypto.rs"]
+mod attached_crypto;
 mod common;
 #[path = "invariant_fuzzer/interp.rs"]
 mod interp;
 #[path = "invariant_fuzzer/oracle.rs"]
 mod oracle;
-#[path = "invariant_fuzzer/attached_crypto.rs"]
-mod attached_crypto;
 
 /// The production start entry the interpreter's `Reboot` drives — the same body as
 /// `invariant_fuzzer/tip_guard.rs::start_one_fn`, without that module's harness-bound pins.
@@ -230,13 +230,20 @@ async fn seed_3457a5d5_cash_anchor_drift_comes_from_the_force_close_seam() {
         v.is_empty(),
         "the force-close seam's shift must be skipped: {v:?}"
     );
-    assert_eq!(s.len(), 3, "fixture shift + rolled-back open + the open shift");
+    assert_eq!(
+        s.len(),
+        3,
+        "fixture shift + rolled-back open + the open shift"
+    );
     // Shift 1 — the fixture shift: it holds the 15 000 cash sale and was closed by the TEST SEAM
     // (`force_shift_closed`): CLOSED with no closing document and its opening (0) still stored.
     assert_eq!(s[0].state, "CLOSED");
     assert_eq!(s[0].cash_balance_kop, 0);
     assert!(s[0].counted_docs >= 1, "the L5 sale counts in shift 1");
-    assert_eq!(s[0].close_docs, 0, "no Z / SHIFT_CLOSE: closed by the test seam");
+    assert_eq!(
+        s[0].close_docs, 0,
+        "no Z / SHIFT_CLOSE: closed by the test seam"
+    );
     // Shift 2 — opened on the carry 0, its SHIFT_OPEN held and ruled NotAccepted: production's
     // operator rollback `Opening → Closed` (edge 16). Nothing counts in it, and the rollback keeps
     // its opening as its carry (no closing-cash derivation on a never-opened shift).
@@ -282,7 +289,10 @@ async fn operator_accepted_held_z_loses_the_shift_cash_from_the_next_opening() {
     // its held Z: its closing 30 000 is stored.
     assert_eq!(s[1].state, "CLOSED");
     assert_eq!(s[1].close_docs, 1);
-    assert_eq!(s[1].cash_balance_kop, 30_000, "the ruled close stores its drawer");
+    assert_eq!(
+        s[1].cash_balance_kop, 30_000,
+        "the ruled close stores its drawer"
+    );
     // Shift 3 — opens on 30 000.
     assert_eq!(s[2].state, "OPENED");
     assert_eq!(s[2].cash_balance_kop, 30_000);
@@ -403,7 +413,10 @@ async fn offline_z_drain_next_shift_x_report_shows_the_carried_drawer() {
     assert_eq!(s.len(), 2);
     assert_eq!(s[0].state, "CLOSED");
     assert_eq!(s[1].state, "OPENED");
-    assert_eq!(s[1].cash_balance_kop, 15_000, "carried from the drained close");
+    assert_eq!(
+        s[1].cash_balance_kop, 15_000,
+        "carried from the drained close"
+    );
     assert_eq!(x, 30_000, "carry 15 000 + this shift's sale 15 000");
     assert!(violations(&ctx.pool).await.is_empty());
 }
@@ -536,7 +549,10 @@ async fn offline_z_drain_counts_returns_and_service_cash_of_the_closed_shift() {
 
     assert_eq!(s.len(), 2);
     assert_eq!(s[0].state, "CLOSED");
-    assert!(s[0].counted_docs >= 7, "6 cash documents + the Z, all drained");
+    assert!(
+        s[0].counted_docs >= 7,
+        "6 cash documents + the Z, all drained"
+    );
     assert_eq!(s[0].cash_balance_kop, 30_000);
     assert_eq!(s[1].cash_balance_kop, 30_000);
     assert_eq!(x, 30_000);
@@ -597,7 +613,10 @@ async fn seam_close_over_an_unaccepted_offline_z_is_skipped_by_the_scan() {
     assert_eq!(s.len(), 2);
     assert_eq!(s[0].state, "CLOSED");
     assert_eq!(s[0].close_docs, 1, "its offline Z exists ...");
-    assert_eq!(s[0].cash_balance_kop, 0, "... but the seam closed it, without the write");
+    assert_eq!(
+        s[0].cash_balance_kop, 0,
+        "... but the seam closed it, without the write"
+    );
     assert_eq!(s[1].state, "OPENED_LOCAL_PENDING_DRAIN");
     assert_eq!(anchor(&ctx.pool, &fn_id).await, Some((15_000, 0)));
     assert!(violations(&ctx.pool).await.is_empty());
