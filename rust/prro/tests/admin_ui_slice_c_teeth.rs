@@ -394,7 +394,7 @@ async fn the_gateway_page_says_which_register_is_missing_and_where_each_one_send
         "Основна адреса https://dps.example.invalid:9443",
         "Адреса для тестових кас https://cabinet.tax.gov.ua:9443",
         &format!("{FN_A} тестова https://cabinet.tax.gov.ua:9443"),
-        &format!("{FN_B} бойова https://dps.example.invalid:9443"),
+        &format!("{FN_B} фіскальна https://dps.example.invalid:9443"),
     ] {
         assert!(text.contains(shown), "{shown:?} not shown: {text}");
     }
@@ -438,9 +438,9 @@ async fn the_gateway_page_says_why_an_address_would_stop_the_service() {
     let r = send(&ui.router, get("/shliuz", Some(&cookie))).await;
     ok_page(&r);
     let text = seen(&r.body);
-    let why = "бойова каса, а адреса тестова — служба з такими налаштуваннями не запуститься";
+    let why = "фіскальна каса, а адреса тестова — служба з такими налаштуваннями не запуститься";
     assert!(
-        text.contains(&format!("{FN_B} бойова {why}")),
+        text.contains(&format!("{FN_B} фіскальна {why}")),
         "{why:?} not shown: {text}"
     );
 }

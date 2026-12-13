@@ -160,7 +160,7 @@ async fn a_production_register_is_production_and_a_missing_listener_is_said() {
     .await;
     ok_page(&r);
     let text = visible_text(&r.body);
-    assert!(text.contains("бойова"), "{text}");
+    assert!(text.contains("фіскальна"), "{text}");
     assert!(text.contains("немає слухача"), "{text}");
     let row = fn_repo::get(&ui.main, FN_B).await.unwrap().unwrap();
     assert_eq!(row.fiscal_mode, FiscalMode::Prod);
