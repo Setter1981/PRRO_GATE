@@ -76,6 +76,15 @@ close are taken under one lock, so no byte of such a connection is ever passed o
 change. The answer to the mode command says how many were closed (`closed_connections`), the
 log has one `close reason=dropped-bytes` (or `hold-ended`) line for each.
 
+How a close reaches the peers: each socket has one handle, shared by the connection's
+threads. A close shuts both sockets down (an immediate FIN where the platform honours it),
+the threads reading them notice within 50 ms (they wait for bytes with a `peek` bounded by a
+read timeout, never a blocking read with no limit), and the last handle is dropped — the
+sockets are closed, which every platform shows the peer. This matters on Windows, where a
+read blocked in another thread is not woken by `shutdown()`: the first version of the relay
+left such reads holding the socket open, and the Windows CI showed the server side never
+seeing a close (see "Verified / not verified").
+
 Details that follow from where the decision is taken (when a chunk is due to be passed on, not
 when it was read): a chunk read under `delay` and released after a switch to a mute mode is
 dropped; one read under a mute mode and released after the switch back is passed on (nothing
@@ -172,6 +181,13 @@ Teeth checked (2026-12-13), each mutation turning its test red on the build serv
 reverted: `mute-answers` muting the wrong direction; leaving a mute no longer closing the
 connections that dropped bytes; a queue taking new chunks at the front (delay order); `cut`
 leaving open connections open; `delay` ignored for chunks.
+
+Windows CI (2026-12-13, the first version): 7 of 10 mode tests passed; the three that close
+a connection and then read its SERVER side (`cut`, leaving a mute, leaving the hold) timed
+out there (os error 10060) while the client side saw the close. The close now ends in the
+sockets being closed (above); a test with `shutdown()` turned off pins that on Linux
+(canary: readers that do not look at the close mark → that test red). Whether Windows CI is
+green with it is for the next CI run to show.
 
 **Not verified:** a run on a real Windows PC (Ctrl+C / console events, the `.cmd` / `.ps1`
 scripts, UAC); the real tax server; how the gateway's HTTP/2 (gRPC) client behaves under each

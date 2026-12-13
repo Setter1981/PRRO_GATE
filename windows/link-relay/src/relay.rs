@@ -25,9 +25,12 @@ pub const QUEUE_LIMIT: usize = 8 * 1024 * 1024;
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// After one side ended its stream (passed on), how long the other may stay open.
 pub const DEFAULT_HALF_CLOSE_GRACE: Duration = Duration::from_secs(30);
-/// After a connection was closed, how long its workers may take to notice. One whose read is
-/// not woken (Windows does not wake a read blocked in another thread when the socket is shut
-/// down) is left behind: it holds only its own socket handles and ends when its peer closes.
+/// How long a reader waits for bytes before it looks whether its connection is being closed.
+/// The wait is a PEEK (see `read_side`), so its timing out never takes a byte off the socket.
+pub const READ_POLL: Duration = Duration::from_millis(50);
+/// After a connection was closed, how long its workers may take to end. Readers end within
+/// [`READ_POLL`]; only a writer blocked in a write to a peer that stopped reading can take
+/// longer — it is then left behind, and keeps that socket open until its write fails.
 const CLOSE_WAIT: Duration = Duration::from_secs(2);
 const STOP_WAIT: Duration = Duration::from_secs(5);
 const LISTENER_STOP_WAIT: Duration = Duration::from_secs(2);
@@ -55,6 +58,11 @@ pub struct Config {
     pub log_stdout: bool,
     pub connect_timeout: Duration,
     pub half_close_grace: Duration,
+    /// Test hook (always `false` in the program): the relay's close does NOT call
+    /// `shutdown()`, as on a platform where shutting a socket down reaches neither the peer
+    /// nor a read blocked on it. The close must then reach both peers by the sockets being
+    /// CLOSED — every reader leaves within [`READ_POLL`], the last handle is dropped.
+    pub close_without_shutdown: bool,
 }
 
 impl Config {
@@ -73,6 +81,7 @@ impl Config {
             log_stdout: false,
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
             half_close_grace: DEFAULT_HALF_CLOSE_GRACE,
+            close_without_shutdown: false,
         }
     }
 }
@@ -272,9 +281,13 @@ struct Conn {
     opened: Instant,
     /// Accepted under `hold`: never connected upstream; closed when the hold ends.
     no_upstream: bool,
-    /// Handles kept for shutting the sockets down.
-    client: TcpStream,
-    upstream: Mutex<Option<TcpStream>>,
+    /// The connection's two sockets. ONE handle each (no `try_clone`), shared through `Arc` by
+    /// the workers, the coordinator and this field: a close shuts that very handle down, and
+    /// the socket itself is closed when the last holder lets go ([`Conn::release`] is this
+    /// field's).
+    sockets: Mutex<Sockets>,
+    /// Copied from [`Config::close_without_shutdown`] (inverted).
+    shutdown_on_close: bool,
     /// Set — under the state lock — when the connection is being closed: from then on none of
     /// its bytes is passed on.
     closing: AtomicBool,
@@ -288,9 +301,22 @@ struct Conn {
     events: mpsc::Sender<Event>,
 }
 
+#[derive(Default)]
+struct Sockets {
+    client: Option<Arc<TcpStream>>,
+    upstream: Option<Arc<TcpStream>>,
+}
+
 impl Conn {
     fn closing(&self) -> bool {
         self.closing.load(Ordering::SeqCst)
+    }
+
+    /// Let go of this connection's own hold on its sockets. Called by the coordinator once
+    /// its workers have ended and it has dropped its own handles: the sockets are closed here
+    /// (the peers see the end even where `shutdown()` showed them nothing).
+    fn release(&self) {
+        *lock(&self.sockets) = Sockets::default();
     }
 
     fn dropped_any(&self) -> bool {
@@ -370,6 +396,7 @@ struct Shared {
     connect_timeout: Duration,
     grace: Duration,
     log: Log,
+    close_without_shutdown: bool,
     stopping: AtomicBool,
     next_id: AtomicU64,
     state: Mutex<State>,
@@ -378,16 +405,20 @@ struct Shared {
 
 /// Close `conn`; the caller holds the state lock (`_held` is the proof). From now on none of
 /// its bytes is passed on ([`Shared::decide`] checks the flag under the same lock). Shuts
-/// both sockets down — the peers see the end at once — and wakes its writers and its
-/// coordinator. `true` if this call closed it.
+/// both sockets down (where the platform honours it the peers see the end at once) and wakes
+/// its writers and its coordinator; its readers see the flag within [`READ_POLL`]. Once they
+/// have all ended, the coordinator drops the last handles: the sockets are CLOSED, which every
+/// platform shows the peers. `true` if this call closed it.
 fn close_locked(_held: &State, conn: &Conn, reason: &str) -> bool {
     let _ = conn.reason.set(reason.to_owned());
     if conn.closing.swap(true, Ordering::SeqCst) {
         return false;
     }
-    let _ = conn.client.shutdown(Shutdown::Both);
-    if let Some(upstream) = lock(&conn.upstream).as_ref() {
-        let _ = upstream.shutdown(Shutdown::Both);
+    if conn.shutdown_on_close {
+        let sockets = lock(&conn.sockets);
+        for socket in [&sockets.client, &sockets.upstream].into_iter().flatten() {
+            let _ = socket.shutdown(Shutdown::Both);
+        }
     }
     for queue in &conn.queues {
         queue.wake();
@@ -563,6 +594,7 @@ impl Relay {
             connect_timeout: config.connect_timeout,
             grace: config.half_close_grace,
             log,
+            close_without_shutdown: config.close_without_shutdown,
             stopping: AtomicBool::new(false),
             next_id: AtomicU64::new(1),
             state: Mutex::new(State {
@@ -742,14 +774,6 @@ fn control_loop(shared: &Arc<Shared>, listener: &TcpListener) {
 /// `hold`: without an upstream) and served on a thread of its own.
 fn admit(shared: &Arc<Shared>, client: TcpStream, peer: SocketAddr) {
     let id = shared.next_id.fetch_add(1, Ordering::SeqCst);
-    let handle = match client.try_clone() {
-        Ok(handle) => handle,
-        Err(e) => {
-            let text = format!("conn {id} refused peer={peer}: cannot use the socket: {e}");
-            shared.log.line(shared.mode(), &text);
-            return;
-        }
-    };
     let (events, woken) = mpsc::channel();
     let mut state = shared.state();
     if shared.stopping.load(Ordering::SeqCst) {
@@ -765,13 +789,17 @@ fn admit(shared: &Arc<Shared>, client: TcpStream, peer: SocketAddr) {
         shared.log.line(mode, &text);
         return;
     }
+    let client = Arc::new(client);
     let conn = Arc::new(Conn {
         id,
         peer,
         opened: Instant::now(),
         no_upstream: mode == Mode::Hold,
-        client: handle,
-        upstream: Mutex::new(None),
+        sockets: Mutex::new(Sockets {
+            client: Some(Arc::clone(&client)),
+            upstream: None,
+        }),
+        shutdown_on_close: !shared.close_without_shutdown,
         closing: AtomicBool::new(false),
         reason: OnceLock::new(),
         bytes: Default::default(),
@@ -791,6 +819,7 @@ fn admit(shared: &Arc<Shared>, client: TcpStream, peer: SocketAddr) {
             &conn,
             &format!("internal-error (cannot start a thread: {e})"),
         );
+        conn.release();
         shared.finish(&conn, 0);
     }
 }
@@ -810,11 +839,20 @@ fn connect_upstream(addresses: &[SocketAddr], timeout: Duration) -> io::Result<T
 }
 
 /// A connection's coordinator: connect upstream, start the workers, wait for the end, close,
-/// wait (bounded) for the workers, log.
-fn serve(shared: &Arc<Shared>, conn: &Arc<Conn>, client: TcpStream, woken: mpsc::Receiver<Event>) {
+/// wait (bounded) for the workers, drop every handle it and the connection hold — the
+/// sockets are closed there — and log.
+fn serve(
+    shared: &Arc<Shared>,
+    conn: &Arc<Conn>,
+    client: Arc<TcpStream>,
+    woken: mpsc::Receiver<Event>,
+) {
     let _ = client.set_nodelay(true);
+    let _ = client.set_read_timeout(Some(READ_POLL));
     if conn.closing() {
         // Closed (a `cut`, a stop) before it was served: no upstream connection for it.
+        drop(client);
+        conn.release();
         shared.finish(conn, 0);
         return;
     }
@@ -822,7 +860,10 @@ fn serve(shared: &Arc<Shared>, conn: &Arc<Conn>, client: TcpStream, woken: mpsc:
         None
     } else {
         match connect_upstream(&shared.upstream, shared.connect_timeout) {
-            Ok(stream) => Some(stream),
+            Ok(stream) => {
+                let _ = stream.set_read_timeout(Some(READ_POLL));
+                Some(Arc::new(stream))
+            }
             Err(e) => {
                 let text = format!(
                     "conn {} open peer={} upstream UNREACHABLE: {e}",
@@ -830,6 +871,8 @@ fn serve(shared: &Arc<Shared>, conn: &Arc<Conn>, client: TcpStream, woken: mpsc:
                 );
                 shared.log.line(shared.mode(), &text);
                 shared.close(conn, "upstream-unreachable");
+                drop(client);
+                conn.release();
                 shared.finish(conn, 0);
                 return;
             }
@@ -839,9 +882,7 @@ fn serve(shared: &Arc<Shared>, conn: &Arc<Conn>, client: TcpStream, woken: mpsc:
     // came first and is seen here.
     let closed_meanwhile = {
         let _state = shared.state();
-        if let Some(stream) = &upstream {
-            *lock(&conn.upstream) = stream.try_clone().ok();
-        }
+        lock(&conn.sockets).upstream = upstream.clone();
         conn.closing()
     };
     let target = match &upstream {
@@ -853,9 +894,9 @@ fn serve(shared: &Arc<Shared>, conn: &Arc<Conn>, client: TcpStream, woken: mpsc:
     let text = format!("conn {} open peer={} upstream={target}", conn.id, conn.peer);
     shared.log.line(shared.mode(), &text);
     if closed_meanwhile {
-        if let Some(stream) = &upstream {
-            let _ = stream.shutdown(Shutdown::Both);
-        }
+        drop(client);
+        drop(upstream);
+        conn.release();
         shared.finish(conn, 0);
         return;
     }
@@ -865,16 +906,16 @@ fn serve(shared: &Arc<Shared>, conn: &Arc<Conn>, client: TcpStream, woken: mpsc:
         shared,
         conn,
         Dir::C2s,
-        client.try_clone(),
-        upstream.as_ref().map(TcpStream::try_clone),
+        Arc::clone(&client),
+        upstream.clone(),
     );
     if let Some(stream) = &upstream {
         workers.start_direction(
             shared,
             conn,
             Dir::S2c,
-            stream.try_clone(),
-            Some(client.try_clone()),
+            Arc::clone(stream),
+            Some(Arc::clone(&client)),
         );
     }
     let reason = watch(shared, &woken, &mut workers, upstream.is_some());
@@ -887,8 +928,11 @@ fn serve(shared: &Arc<Shared>, conn: &Arc<Conn>, client: TcpStream, woken: mpsc:
             Err(_) => break,
         }
     }
+    // The workers are gone (each dropped its handles): with these, the last ones go, and the
+    // sockets are closed — the peers see the end on every platform.
     drop(client);
     drop(upstream);
+    conn.release();
     shared.finish(conn, workers.running);
 }
 
@@ -924,17 +968,9 @@ impl Workers {
         shared: &Arc<Shared>,
         conn: &Arc<Conn>,
         dir: Dir,
-        src: io::Result<TcpStream>,
-        dst: Option<io::Result<TcpStream>>,
+        src: Arc<TcpStream>,
+        dst: Option<Arc<TcpStream>>,
     ) {
-        let (src, dst) = match (src, dst.transpose()) {
-            (Ok(src), Ok(dst)) => (src, dst),
-            (Err(e), _) | (_, Err(e)) => {
-                self.failed
-                    .get_or_insert(format!("{} socket: {e}", dir.name()));
-                return;
-            }
-        };
         let (s, c) = (Arc::clone(shared), Arc::clone(conn));
         self.start(conn, Role::Read(dir), move || read_side(&s, &c, dir, src));
         let (s, c) = (Arc::clone(shared), Arc::clone(conn));
@@ -996,18 +1032,42 @@ fn watch(
 
 /// Read `src` and queue every chunk, stamped with its release time: when it was read, plus
 /// the delay if the mode is `delay` at that moment. The mode is not otherwise looked at here.
-fn read_side(shared: &Shared, conn: &Conn, dir: Dir, mut src: TcpStream) -> Ended {
+///
+/// It never blocks without a limit: it waits for bytes with a `peek` bounded by
+/// [`READ_POLL`] (the socket's read timeout) and, each time that wait times out, looks
+/// whether the connection is being closed — then it ends and lets go of its handle. Nothing
+/// has to wake it: on Windows shutting a socket down does not wake a read blocked on it in
+/// another thread, and a reader stuck there would keep the socket open, so the peer would
+/// never see the close. The wait is a PEEK because Windows documents that a receive which
+/// times out may lose the bytes arriving at that moment; a peek takes nothing off the socket.
+/// The `read` that follows a successful peek finds the bytes there and returns at once.
+fn read_side(shared: &Shared, conn: &Conn, dir: Dir, src: Arc<TcpStream>) -> Ended {
     let queue = &conn.queues[dir.index()];
     let mut buffer = vec![0u8; READ_BUFFER];
+    let mut probe = [0u8; 1];
+    let mut reader: &TcpStream = &src;
     loop {
-        let count = match src.read(&mut buffer) {
+        let waited = match src.peek(&mut probe) {
+            Ok(0) => Ok(0),
+            Ok(_) => reader.read(&mut buffer),
+            Err(e) => Err(e),
+        };
+        let count = match waited {
             Ok(0) => {
+                if conn.closing() {
+                    return Ended::Closed;
+                }
                 let release = Instant::now() + shared.mode().delay();
                 queue.push(Item::End { release }, &conn.closing);
                 return Ended::Eof;
             }
             Ok(count) => count,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) if is_wait_over(&e) => {
+                if conn.closing() {
+                    return Ended::Closed;
+                }
+                continue;
+            }
             Err(e) => {
                 return if conn.closing() {
                     Ended::Closed
@@ -1028,10 +1088,19 @@ fn read_side(shared: &Shared, conn: &Conn, dir: Dir, mut src: TcpStream) -> Ende
     }
 }
 
+/// A wait that ended without bytes and without an error of the socket: the read timeout
+/// (`WouldBlock` on Unix, `TimedOut` on Windows) or a signal.
+fn is_wait_over(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::Interrupted
+    )
+}
+
 /// Take the queue's front item once it is due; decide its fate under the mode in force NOW;
 /// pass it on or drop it. An end of stream is passed on (after everything before it) in
 /// every mode: the relay never keeps alive a connection one side has closed.
-fn write_side(shared: &Shared, conn: &Conn, dir: Dir, mut dst: Option<TcpStream>) -> Ended {
+fn write_side(shared: &Shared, conn: &Conn, dir: Dir, dst: Option<Arc<TcpStream>>) -> Ended {
     let queue = &conn.queues[dir.index()];
     loop {
         let Some(item) = queue.pop_due(&conn.closing) else {
@@ -1048,10 +1117,11 @@ fn write_side(shared: &Shared, conn: &Conn, dir: Dir, mut dst: Option<TcpStream>
         };
         match shared.decide(conn, dir, bytes.len()) {
             Decision::Forward => {
-                let Some(dst) = dst.as_mut() else {
+                let Some(dst) = dst.as_deref() else {
                     return Ended::Closed;
                 };
-                if let Err(e) = dst.write_all(&bytes) {
+                let mut writer: &TcpStream = dst;
+                if let Err(e) = writer.write_all(&bytes) {
                     return if conn.closing() {
                         Ended::Closed
                     } else {

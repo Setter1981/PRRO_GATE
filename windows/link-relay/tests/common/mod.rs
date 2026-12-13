@@ -74,12 +74,18 @@ fn prepare(stream: &TcpStream) {
 
 /// A relay on free loopback ports in front of `server`, in mode `pass`.
 pub fn start_relay(server: &FakeServer) -> Relay {
-    let config = Config::new(
+    start_relay_with(server, |_| {})
+}
+
+/// As [`start_relay`], with the configuration adjusted first (test hooks).
+pub fn start_relay_with(server: &FakeServer, adjust: impl FnOnce(&mut Config)) -> Relay {
+    let mut config = Config::new(
         "127.0.0.1:0".parse().unwrap(),
         "127.0.0.1:0".parse().unwrap(),
         UPSTREAM_NAME,
         vec![server.addr],
     );
+    adjust(&mut config);
     Relay::start(config).expect("start the relay")
 }
 

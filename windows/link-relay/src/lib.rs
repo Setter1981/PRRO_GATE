@@ -26,6 +26,17 @@
 //!   its release time (the time it was read, plus the delay if the mode is `delay`), to the
 //!   direction's FIFO queue. They never look at the mode otherwise, so a mode change never
 //!   has to reach a blocked read (on Windows nothing wakes a read blocked in another thread).
+//!   They wait for bytes with a `peek` bounded by a 50 ms read timeout (a timed-out peek takes
+//!   nothing off the socket) and end within that time once their connection is closed.
+//!
+//! # Closing a connection
+//!
+//! Each socket has ONE handle, shared by `Arc` (no `try_clone`). A close marks the connection,
+//! shuts both sockets down (an immediate FIN where the platform honours it), wakes the
+//! writers and the coordinator; the readers see the mark within 50 ms; then the coordinator
+//! drops the last handles and the sockets are CLOSED — which every platform shows the peer,
+//! whatever `shutdown()` did. A test turns `shutdown()` off and checks the peers still see
+//! every close.
 //! * `c2s-write-<n>`, `s2c-write-<n>` — take the queue's FRONT chunk once it is due and only
 //!   then decide its fate under the current mode ([`relay`]'s `decide`): pass it on, or drop
 //!   it. They wait on a condition variable, so a mode change or a close reaches them at once.

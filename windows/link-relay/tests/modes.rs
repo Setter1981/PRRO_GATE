@@ -306,6 +306,62 @@ fn leaving_a_mute_closes_the_connection_that_dropped_bytes_and_keeps_the_one_tha
     );
 }
 
+/// Windows CI (2026-12-13): a close that relied on `shutdown()` never reached the SERVER side
+/// (its read timed out; the client side saw the end). With `shutdown()` turned off — a
+/// platform where it shows nothing — every close must still reach BOTH peers, by the sockets
+/// being closed: leaving a mute, leaving the hold, `cut`, the stop.
+#[test]
+fn every_close_reaches_both_peers_even_when_shutdown_signals_nothing() {
+    let server = FakeServer::start();
+    let relay = start_relay_with(&server, |config| config.close_without_shutdown = true);
+    let (mut lost, mut lost_up) = connect(&relay, &server);
+    let (mut held, mut held_up) = connect(&relay, &server);
+    let (mut cut, mut cut_up) = connect(&relay, &server);
+    ping(&mut lost, &mut lost_up);
+    ping(&mut held, &mut held_up);
+    ping(&mut cut, &mut cut_up);
+
+    // Leaving a mute closes the connection whose answer was dropped.
+    set(&relay, "mute-answers");
+    lost_up.write_all(b"answer").unwrap();
+    wait_counter(&relay, "dropped_s2c", 6);
+    let answer = set(&relay, "pass");
+    assert_eq!(num(&answer, "closed_connections"), Some(1), "{answer}");
+    assert_closed(&mut lost, "the client, leaving the mute");
+    assert_closed(&mut lost_up, "the server side, leaving the mute");
+
+    // Leaving the hold closes the connection that lost a request and the one accepted
+    // without an upstream.
+    set(&relay, "hold");
+    held.write_all(b"request").unwrap();
+    wait_counter(&relay, "dropped_c2s", 7);
+    let mut late = client(&relay);
+    wait_counter(&relay, "accepted", 1);
+    let answer = set(&relay, "pass");
+    assert_eq!(num(&answer, "closed_connections"), Some(2), "{answer}");
+    assert_closed(&mut held, "the client, leaving the hold");
+    assert_closed(&mut held_up, "the server side, leaving the hold");
+    assert_closed(&mut late, "the client accepted during the hold");
+
+    // Cut.
+    let answer = set(&relay, "cut");
+    assert_eq!(num(&answer, "closed_connections"), Some(1), "{answer}");
+    assert_closed(&mut cut, "the client under cut");
+    assert_closed(&mut cut_up, "the server side under cut");
+
+    // The stop.
+    set(&relay, "pass");
+    let (mut last, mut last_up) = connect(&relay, &server);
+    ping(&mut last, &mut last_up);
+    let report = relay.stop();
+    assert!(
+        report.connections_closed && report.listeners_closed,
+        "{report:?}"
+    );
+    assert_closed(&mut last, "the client at the stop");
+    assert_closed(&mut last_up, "the server side at the stop");
+}
+
 const RECORD: usize = 32;
 
 /// A numbered record: the index, then the tag.
