@@ -35,13 +35,44 @@ called "test register A / B / C".
 | E6 | A whole shift inside an offline session: BEGIN, offline shift open, offline sale, offline Z, END | All accepted | not checked | A shift can be opened with no connection |
 | E12 | Session left without END: (a) online sale, (b) second BEGIN, (c) online Z | (a) `-16`, (b) `-5 go offline in offline mode`, (c) `-16` | not checked | Until END is accepted the register is offline for the server; nothing online-shaped passes |
 
+| E11 | Offline Z and END signed by another senior cashier; BEGIN signed by a non-opener | Z and END accepted; the BEGIN refused | not checked | Inside a shift everything up to its close, the session BEGIN included, is the opener's; the close may be another signer's |
+| E13 | Offline codes: the same code twice; codes out of order; a code of an older batch after a new batch was requested | Second use refused; out of order accepted; the older batch stays valid | not checked | A code is single-use, nothing else is enforced; an unused code is not lost by requesting more |
+| E14 | A sale dated 5 and 30 minutes in the past (the latter before the shift was opened) and 5 minutes in the future | All accepted | not checked | The server does not police the document's time within half an hour; the gateway's own clock check is the only guard |
+| E15 | A Z report with wrong totals (2 sales / 2.00 for 1 / 1.00); a Z with a number 5 too high | Both **accepted** | not checked | The server checks neither Z totals nor the Z number. Their correctness is entirely the gateway's |
+| E16 | Local numbers: a gap (1, 3); the same number twice with different content; continuous instead of per-shift; backwards (2, 1) | All accepted | not checked | Local numbering is not enforced by the server |
+| E17 | Out of state: a sale with no shift; a second shift open; a Z with no shift | `-15`; `-2 shift is already open`; `-15` | not checked | `-2` is a generic code whose meaning is in the TEXT (compare E9); routing must read the text |
+| E18 | A code request while an offline session is open | `-16`, no codes | not checked | Codes can be requested only outside an offline session: the pool must be topped up in advance |
+
 Planned or running (records are added as they complete): E3 (a whole session signed hours after
-its documents' time), E19 (a session interrupted for hours), E11 (offline Z / BEGIN signed by
-another cashier), E13 (offline code rules), E14 (document time tolerance), E15 (does the server
-check Z totals and number), E16 (local number rules), E17 (out-of-state documents), E18 (code
-request inside an offline session), E20 (revoked key), E21 (cash rounding and change fields),
-E22 (return of an offline receipt), E23 (the protocol's duplicate cancellation), E24 (a shift
-older than 24 hours), E25 (an offline session older than 36 hours).
+its documents' time), E19 (a session interrupted for hours), E20 (revoked key), E21 (cash
+rounding and change fields), E22 (return of an offline receipt), E23 (the protocol's duplicate
+cancellation), E24 (a shift older than 24 hours), E25 (an offline session older than 36 hours).
+
+## What the server checks and what it does not (test server, 2026-12-12)
+
+- **Checks:** the hash chain (every document, a BEGIN and an exact copy included); one signer per
+  shift (BEGIN included); re-use of an offline code; the state of the shift and of the offline
+  session.
+- **Does not check:** Z totals and Z number; local numbers (gaps, repeats, order); the document's
+  time within ±30 minutes; the role of whoever closes a shift; the order of offline codes.
+
+Everything in the second list is the software's responsibility: the server will not catch a
+wrong Z, a skipped number or a clock that drifted by minutes.
+
+## Observations on the production side (read-only requests only)
+
+- **The command API does not see documents registered through the document channel.** For two
+  registers that have a last document on the production gRPC channel (the one the gateway uses:
+  `sendChkV2` / `lastChk` / `ping` / `statusRro` / `infoRro`), the command API of the tax
+  service's own client (`…/fs/cmd`: `Shifts`, `Documents`, `LastShiftTotals`,
+  `TransactionsRegistrarState`) answered "no shifts, next local number 1, no totals"
+  (2026-12-12/13). They are separate systems. Consequence: the history of a register that works
+  through gRPC cannot be read back from the tax service — the gRPC channel offers only the last
+  document, the state and the signer list — so a lost local ledger cannot be rebuilt from the
+  server; only its tip can be re-anchored.
+- The command API limits a `Shifts` request to one calendar month in local time (use the summer
+  offset for summer months, or it answers "Запит дозволяється в межах одного місяця").
+- A signer's role can differ between the test and the production side for the same register.
 
 ## What this changes
 
@@ -110,6 +141,36 @@ Shift opened; online sale; BEGIN; offline sale O1 accepted; the same O1 envelope
 After BEGIN and one offline sale were accepted: (a) an online-shaped sale → `-16` (no message);
 (b) a second BEGIN with a fresh code → `-5 go offline in offline mode`; (c) an online Z → `-16`.
 In each run the END was then accepted and the shift closed with a Z.
+
+### E11 — signers inside an offline session (2026-12-12, two runs)
+(1) Shift opened, BEGIN and offline sale by cashier A; offline Z signed by senior B: accepted;
+END signed by B: accepted. (2) Shift opened by A; BEGIN signed by B: refused; the shift was
+closed with an online Z by A.
+
+### E13 — offline code rules (2026-12-12, three runs)
+(1) BEGIN with code 1, sale with code 2, a second sale with code 2 again: the second refused.
+(2) Codes c1, c2, c3 in the order received: BEGIN with c3, sale with c1: both accepted.
+(3) Batch A of two requested, then batch B of two; BEGIN and sale with batch-A codes: accepted.
+
+### E14 — document time tolerance (2026-12-12, three runs)
+A sale whose `<TS>` and envelope time were now −300 s, now −1800 s (earlier than the shift open)
+and now +300 s: each accepted; a normal sale and the Z followed.
+
+### E15 — does the server check the Z? (2026-12-12, two runs)
+One sale of 1.00. (1) Z claiming 2 sales / 2.00: accepted, the shift closed. (2) Z numbered 5
+above the expected number: accepted. After (2) the register's Z numbering has a jump.
+
+### E16 — local numbers (2026-12-12, four runs)
+After the shift open (0): sales numbered 1 and 3; 1 and 1 again (different item, correct chain);
+k+2 and k+3 (k = the server's last number before the shift); 2 and then 1. Every sale accepted.
+
+### E17 — out of state (2026-12-12, three runs)
+A sale with no open shift: `-15`. A second shift open: `-2 shift is already open`. A Z with no
+open shift: `-15`.
+
+### E18 — a code request inside an offline session (2026-12-12)
+Shift opened, online sale, BEGIN, offline sale; a request for two codes: `-16`, no codes. END and
+Z accepted.
 
 ### Side observations
 - A code request for N codes may return many more than N (89 were returned for 6): apparently
