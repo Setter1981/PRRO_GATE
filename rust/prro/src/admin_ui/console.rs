@@ -1601,7 +1601,7 @@ fn x_report_html(turnover: &serde_json::Value, cash_on_hand_kop: i64) -> String 
 /// another register whose number the tax service named (carried as its own field).
 fn refusal_message(op: ConsoleOp, e: &CanonicalErrorResponse) -> String {
     match (e.error_code.as_str(), e.other_fiscal_number.as_deref()) {
-        ("CASHIER_SHIFT_OPEN_ELSEWHERE_CANARY", Some(other)) => {
+        ("CASHIER_SHIFT_OPEN_ELSEWHERE", Some(other)) => {
             format!("Зміну не відкрито: у касира вже відкрита зміна на касі {other}")
         }
         _ => refusal_text(op, &e.error_code),
