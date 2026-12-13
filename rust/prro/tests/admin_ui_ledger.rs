@@ -838,7 +838,10 @@ async fn a_receipt_page_shows_an_items_barcode_beside_its_uktzed() {
     let page = receipt_page(&ui, &cookie, 0x53).await;
     let items = section(&page, "<h2>Товари</h2>", "</table>");
     for (name, cell) in [
-        ("Пиво", "<td class=\"mono\">2203<div>ШК 4820000000017</div></td>"),
+        (
+            "Пиво",
+            "<td class=\"mono\">2203<div>ШК 4820000000017</div></td>",
+        ),
         (
             "Хліб",
             "<td class=\"mono\"><div>ШК &lt;b&gt;48&lt;/b&gt;</div></td>",

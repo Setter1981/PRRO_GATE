@@ -111,7 +111,11 @@ fn barcodes(payload: &serde_json::Value) -> Vec<Option<String>> {
         .as_array()
         .expect("items")
         .iter()
-        .map(|it| it.get("barcode").and_then(|b| b.as_str()).map(str::to_string))
+        .map(|it| {
+            it.get("barcode")
+                .and_then(|b| b.as_str())
+                .map(str::to_string)
+        })
         .collect()
 }
 
@@ -330,7 +334,10 @@ async fn recent_goods_show_the_barcode_they_were_sold_with() {
     ]);
     sell(&s, &cookie, &csrf, &page, &form).await;
     let page = console_page(&s, &cookie, "").await;
-    let at = page.body.find("<h2>Нещодавні товари</h2>").expect("recent goods");
+    let at = page
+        .body
+        .find("<h2>Нещодавні товари</h2>")
+        .expect("recent goods");
     let table = &page.body[at..at + page.body[at..].find("</table>").unwrap()];
     assert!(
         table.contains("<th>УКТЗЕД</th><th>Штрихкод</th></tr>"),
