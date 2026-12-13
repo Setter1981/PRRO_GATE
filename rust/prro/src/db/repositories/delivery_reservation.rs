@@ -782,6 +782,13 @@ pub async fn authorize_resend(
     if stored_hash.as_slice() != envelope_hash.as_slice() {
         return Err(ResendRefused::BytesDiffer);
     }
+    // The permit carries the hash the FIRST send recorded (not the caller's), so the wire door
+    // checks the actual envelope against the reservation itself.
+    let stored_hash: [u8; 32] = stored_hash.as_slice().try_into().map_err(|_| {
+        ResendRefused::Db(sqlx::Error::Decode(
+            "delivery_reservation.envelope_hash != 32 bytes".into(),
+        ))
+    })?;
 
     if offline_fiscal_no.is_none() && node_seed.as_deref() != previous_hash.as_deref() {
         return Err(ResendRefused::SeedMoved);
@@ -807,7 +814,7 @@ pub async fn authorize_resend(
     Ok(ResendPermit {
         reservation_id,
         document_id,
-        envelope_hash: *envelope_hash,
+        envelope_hash: stored_hash,
         dps_protocol_id,
         protocol_contract_version,
         capability_profile_version,
