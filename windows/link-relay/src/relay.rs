@@ -1062,12 +1062,7 @@ fn read_side(shared: &Shared, conn: &Conn, dir: Dir, src: Arc<TcpStream>) -> End
                 return Ended::Eof;
             }
             Ok(count) => count,
-            Err(e) if is_wait_over(&e) => {
-                if conn.closing() {
-                    return Ended::Closed;
-                }
-                continue;
-            }
+            Err(e) if is_wait_over(&e) => continue,
             Err(e) => {
                 return if conn.closing() {
                     Ended::Closed
