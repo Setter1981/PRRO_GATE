@@ -297,10 +297,10 @@ impl NotAskedClass {
 
     fn of(e: &DpsError) -> Self {
         match e {
-            DpsError::Transport(_) | DpsError::Indeterminate { .. } => Self::Transport,
-            DpsError::RemoteStatus { .. }
-            | DpsError::Authorization { .. }
-            | DpsError::Server { .. } => Self::RefusedByServer,
+            DpsError::Transport(_)
+            | DpsError::Indeterminate { .. }
+            | DpsError::Authorization { .. } => Self::Transport,
+            DpsError::RemoteStatus { .. } | DpsError::Server { .. } => Self::RefusedByServer,
             _ => Self::UnusableAnswer,
         }
     }
