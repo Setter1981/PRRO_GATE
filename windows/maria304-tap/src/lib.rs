@@ -1,0 +1,29 @@
+//! A recorder in front of a real Maria-304 fiscal register.
+//!
+//! 1C talks to the register through the vendor's DLL with a connection string. Point that
+//! string at the tap (`tcp://127.0.0.1:9104`) and the tap opens ONE connection to the real
+//! device for each connection 1C makes, copies the bytes both ways untouched, and hands a copy
+//! of every read to a separate thread that appends it to a JSONL spool, one file per local day.
+//!
+//! The tap sits in the path of a PRODUCTION register, so the rules are:
+//!
+//! * **byte-transparent** — never re-framed, re-encoded or buffered beyond one read; nothing
+//!   is ever sent to the device on the tap's own initiative;
+//! * **recording can never slow or break forwarding** — bytes are forwarded first; the copy
+//!   goes to a bounded queue with a non-blocking `try_send`; a full queue, a failing disk or a
+//!   dead writer only drop records (counted in the heartbeat), never bytes;
+//! * **the cashier's password never reaches the disk** — `UPAS`'s 10 password bytes are
+//!   written as `*` in the spool (only there: the device gets them as they were).
+//!
+//! Modules: [`tap`] (listener, sessions, forwarding), [`spool`] (the record queue and the
+//! writer thread), [`redact`] (the password scanner), [`heartbeat`] (the status file),
+//! [`frames`] (the OFFLINE reader that turns a spool back into Maria frames), [`stop`].
+
+pub mod frames;
+pub mod heartbeat;
+pub mod redact;
+#[cfg(windows)]
+pub mod service_windows;
+pub mod spool;
+pub mod stop;
+pub mod tap;
