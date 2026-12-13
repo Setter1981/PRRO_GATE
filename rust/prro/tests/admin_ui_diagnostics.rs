@@ -70,6 +70,8 @@ const FIXTURE_CERT_DER: &[u8] = include_bytes!("fixtures/SELF_SIGNED_ENC_6929.ce
 #[derive(Default)]
 struct Script {
     unreachable: bool,
+    /// Only `statusRro` answers: `lastChk` and `infoRro` fail on the connection.
+    only_status_answers: bool,
     hang: bool,
     /// `lastChk`'s id; `None` — `NotFound`.
     tip: Option<String>,
@@ -115,7 +117,7 @@ impl DpsChannel for SimDps {
     }
     async fn last_chk(&self, _: &CheckSignBlob) -> Result<CheckAck, DpsError> {
         self.call("last_chk");
-        if self.unreachable() {
+        if self.unreachable() || self.script.lock().unwrap().only_status_answers {
             return Err(transport());
         }
         match self.script.lock().unwrap().tip.clone() {
@@ -147,7 +149,7 @@ impl DpsChannel for SimDps {
     }
     async fn info_rro(&self, _: &CheckSignBlob) -> Result<RroInfo, DpsError> {
         self.call("info_rro");
-        if self.unreachable() {
+        if self.unreachable() || self.script.lock().unwrap().only_status_answers {
             return Err(transport());
         }
         Ok(RroInfo {
@@ -760,6 +762,27 @@ async fn a_live_check_with_all_good_says_so_and_sends_only_reads() {
         .await
         .unwrap();
     assert_eq!(mode, "ONLINE");
+}
+
+/// One answer of the three requests is enough to say the tax service is reachable: here only
+/// `statusRro` answers and the other two fail on the connection — the page says "є" and names
+/// what could not be read.
+#[tokio::test]
+async fn a_live_check_with_one_answer_says_the_tax_service_is_reachable() {
+    let s = stand().await;
+    s.dps.script.lock().unwrap().only_status_answers = true;
+    let r = check(&s, FN).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let text = report(&s).await.body;
+    assert_has(&text, "  Зв'язок з ДПС: є\n");
+    assert_has(&text, "  Стан каси в ДПС: зміна відкрита, онлайн");
+    assert_has(
+        &text,
+        "  Останній документ у ДПС: не вдалося прочитати — немає з'єднання з ДПС",
+    );
+    let payload: serde_json::Value =
+        serde_json::from_str(&audit_rows(s.db()).await[0].1).unwrap();
+    assert_eq!(payload["reachable"], true);
 }
 
 #[tokio::test]

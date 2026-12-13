@@ -291,3 +291,102 @@ pub async fn record(
         tracing::error!(target: "prro::dps_probe", error = %e, "could not record a DPS live check");
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::transports::dps::dto::StatusSnapshot;
+
+    fn down() -> DpsError {
+        DpsError::Transport("connection refused".into())
+    }
+
+    fn refused() -> DpsError {
+        DpsError::Server {
+            code: -2,
+            message: "the server says no".into(),
+        }
+    }
+
+    fn status_ok() -> Result<StatusSnapshot, DpsError> {
+        Ok(StatusSnapshot {
+            open_shift: false,
+            online: true,
+            last_signer: String::new(),
+        })
+    }
+
+    fn report(
+        status: Result<StatusSnapshot, DpsError>,
+        tip: ServerTip,
+        operators: Result<Vec<DpsOperator>, DpsError>,
+    ) -> ProbeReport {
+        ProbeReport {
+            facts: LiveFacts {
+                status,
+                tip,
+                local_tip: Ok(None),
+                pool: None,
+            },
+            operators,
+            keys: Vec::new(),
+        }
+    }
+
+    /// "Did any request reach the tax service": ONE answer of the three is enough (each of
+    /// the three in turn, the other two connection failures); an error the server returned is
+    /// an answer too; only three connection failures mean unreachable.
+    #[test]
+    fn reachable_when_any_one_request_got_an_answer() {
+        let doc = || ServerTip::Doc {
+            id: "7000000001".into(),
+            data_sign_len: 0,
+            chain_mac: Ok(None),
+        };
+        let cases = [
+            (
+                "only statusRro answered",
+                report(status_ok(), ServerTip::Failed(down()), Err(down())),
+                true,
+            ),
+            (
+                "only lastChk answered, with a document",
+                report(Err(down()), doc(), Err(down())),
+                true,
+            ),
+            (
+                "only lastChk answered, no document",
+                report(Err(down()), ServerTip::NotFound, Err(down())),
+                true,
+            ),
+            (
+                "only infoRro answered",
+                report(Err(down()), ServerTip::Failed(down()), Ok(Vec::new())),
+                true,
+            ),
+            (
+                "statusRro refused by the server, the rest unreachable",
+                report(Err(refused()), ServerTip::Failed(down()), Err(down())),
+                true,
+            ),
+            (
+                "lastChk refused by the server, the rest unreachable",
+                report(Err(down()), ServerTip::Failed(refused()), Err(down())),
+                true,
+            ),
+            (
+                "infoRro refused by the server, the rest unreachable",
+                report(Err(down()), ServerTip::Failed(down()), Err(refused())),
+                true,
+            ),
+            (
+                "no connection at all",
+                report(Err(down()), ServerTip::Failed(down()), Err(down())),
+                false,
+            ),
+        ];
+        for (case, r, want) in cases {
+            assert_eq!(r.reachable(), want, "{case}");
+        }
+    }
+}
