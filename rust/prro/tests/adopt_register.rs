@@ -714,7 +714,13 @@ async fn a_lost_node_state_is_rebuilt_with_the_adopted_seed() {
     );
     let (mode, _, next_lnd, _) = stand.node().await;
     assert_eq!((mode.as_str(), next_lnd), ("BLOCKED", 2));
-    assert_eq!(stand.rows("BOOT_LEDGER_WITHOUT_NODE_STATE_BLOCKED").await.len(), 1);
+    assert_eq!(
+        stand
+            .rows("BOOT_LEDGER_WITHOUT_NODE_STATE_BLOCKED")
+            .await
+            .len(),
+        1
+    );
     assert_eq!(stand.dps.calls().len(), wire_before, "no question asked");
     stand.scan_clean("after the rebuild").await;
 }
