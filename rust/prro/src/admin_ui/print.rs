@@ -429,7 +429,7 @@ fn items_html(items: &[PrintItem], width: Width) -> String {
                 }
                 out.push_str(&format!(
                     "<div class=\"{class}\">{}</div>",
-                    render_item(item, width).join("\n")
+                    esc(&render_item(item, width).join("\n"))
                 ));
             }
             PrintItem::Separator => out.push_str("<hr>"),
