@@ -23,7 +23,9 @@ use prro::transports::dps::dto::{
 };
 use prro::transports::dps::error::DpsError;
 
-use common::scripted_dps::{KeyShiftRegistry, PeerAcceptance, PeerLedger, ScriptedDps, ServerRules};
+use common::scripted_dps::{
+    KeyShiftRegistry, PeerAcceptance, PeerLedger, ScriptedDps, ServerRules,
+};
 
 const FN_A: &str = "4000000001";
 const FN_B: &str = "4000000002";
@@ -251,7 +253,10 @@ async fn shift_scenario(rules: ServerRules) -> Vec<Reply> {
         reply(s.send(doc("SELL", Some(3), 5)).await),
         reply(s.send(doc("Z_REPORT", Some(5), 6)).await),
         reply(s.send(doc("SELL", Some(6), 7)).await),
-        reply(s.send(doc("OFFLINE_SESSION_BEGIN", Some(6), 8).code("c1")).await),
+        reply(
+            s.send(doc("OFFLINE_SESSION_BEGIN", Some(6), 8).code("c1"))
+                .await,
+        ),
         reply(s.send(doc("OFFLINE_SESSION_END", Some(8), 9)).await),
     ]
 }
@@ -262,15 +267,15 @@ async fn rule1_shift_state_on_refuses_out_of_state_documents_as_e17() {
     assert_eq!(
         got,
         vec![
-            refused(-15, ""),                      // E17a: a sale with no shift
-            refused(-15, ""),                      // E17c: a Z with no shift
-            Accepted,                              // the open
-            refused(-2, "shift is already open"),  // E17b: a second open
-            Accepted,                              // a sale in the shift
-            Accepted,                              // the Z closes it
-            refused(-15, ""),                      // a sale after the close
-            Accepted,                              // E6: a BEGIN needs no shift
-            Accepted,                              // E6: nor does the END
+            refused(-15, ""),                     // E17a: a sale with no shift
+            refused(-15, ""),                     // E17c: a Z with no shift
+            Accepted,                             // the open
+            refused(-2, "shift is already open"), // E17b: a second open
+            Accepted,                             // a sale in the shift
+            Accepted,                             // the Z closes it
+            refused(-15, ""),                     // a sale after the close
+            Accepted,                             // E6: a BEGIN needs no shift
+            Accepted,                             // E6: nor does the END
         ]
     );
 }
@@ -311,16 +316,16 @@ async fn rule2_offline_session_on_refuses_online_documents_inside_the_session_as
     assert_eq!(
         got,
         vec![
-            Accepted,                                   // the open
-            Accepted,                                   // BEGIN opens the session
-            refused(-16, ""),                           // E12a: an online sale inside it
-            refused(-5, "go offline in offline mode"),  // E12b: a second BEGIN
-            refused(-16, ""),                           // E12c: an online Z inside it
-            refused(-16, ""),                           // E18: a code request inside it
-            Accepted,                                   // an offline sale inside it
-            Accepted,                                   // the END closes it
-            Accepted,                                   // online again
-            Accepted,                                   // codes again
+            Accepted,                                  // the open
+            Accepted,                                  // BEGIN opens the session
+            refused(-16, ""),                          // E12a: an online sale inside it
+            refused(-5, "go offline in offline mode"), // E12b: a second BEGIN
+            refused(-16, ""),                          // E12c: an online Z inside it
+            refused(-16, ""),                          // E18: a code request inside it
+            Accepted,                                  // an offline sale inside it
+            Accepted,                                  // the END closes it
+            Accepted,                                  // online again
+            Accepted,                                  // codes again
         ]
     );
     assert_eq!(open, vec![true, false]);
@@ -365,9 +370,9 @@ async fn rule3_chain_check_on_names_our_own_document_for_an_exact_copy_and_the_t
         vec![
             Accepted,
             Accepted,
-            bad(1),     // E0 / E26 round 7: `store` = the copy's OWN hash
-            bad(0x77),  // E2b: `store` = the server's real tip
-            bad(1),     // E2: the same — the tip, not the stale link
+            bad(1),    // E0 / E26 round 7: `store` = the copy's OWN hash
+            bad(0x77), // E2b: `store` = the server's real tip
+            bad(1),    // E2: the same — the tip, not the stale link
             Accepted,
         ]
     );
@@ -382,13 +387,17 @@ async fn rule3_chain_check_off_answers_as_scripted() {
 
 async fn status_scenario(rules: ServerRules) -> Vec<StatusAnswer> {
     let s = Server::new(rules).await;
-    let constant = || Some(Ok(StatusSnapshot {
-        open_shift: true,
-        online: true,
-        last_signer: "SCRIPTED".into(),
-    }));
+    let constant = || {
+        Some(Ok(StatusSnapshot {
+            open_shift: true,
+            online: true,
+            last_signer: "SCRIPTED".into(),
+        }))
+    };
     let mut got = vec![s.status(constant()).await];
-    s.send(doc("SHIFT_OPEN", None, 1).by("cashier-a")).await.unwrap();
+    s.send(doc("SHIFT_OPEN", None, 1).by("cashier-a"))
+        .await
+        .unwrap();
     got.push(s.status(constant()).await);
     s.send(doc("OFFLINE_SESSION_BEGIN", Some(1), 2).code("c1"))
         .await
@@ -398,8 +407,12 @@ async fn status_scenario(rules: ServerRules) -> Vec<StatusAnswer> {
         s.status(Some(Err(DpsError::Transport("link down".into()))))
             .await,
     );
-    s.send(doc("OFFLINE_SESSION_END", Some(2), 3)).await.unwrap();
-    s.send(doc("Z_REPORT", Some(3), 4).by("cashier-b")).await.unwrap();
+    s.send(doc("OFFLINE_SESSION_END", Some(2), 3))
+        .await
+        .unwrap();
+    s.send(doc("Z_REPORT", Some(3), 4).by("cashier-b"))
+        .await
+        .unwrap();
     got.push(s.status(constant()).await);
     got.push(s.status(None).await);
     got
@@ -412,12 +425,12 @@ async fn rule4_status_from_server_on_reports_shift_session_and_last_signer() {
     assert_eq!(
         got,
         vec![
-            st(false, true, ""),           // a fresh register: no shift, online
-            st(true, true, "cashier-a"),   // after the open
-            st(true, false, "cashier-a"),  // E19: an open session is "not online"
-            StatusAnswer::Transport,       // the link still decides whether an answer arrives
-            st(false, true, "cashier-b"),  // E9b: the Z's signer is the last signer
-            st(false, true, "cashier-b"),  // answers without a scripted leaf
+            st(false, true, ""),          // a fresh register: no shift, online
+            st(true, true, "cashier-a"),  // after the open
+            st(true, false, "cashier-a"), // E19: an open session is "not online"
+            StatusAnswer::Transport,      // the link still decides whether an answer arrives
+            st(false, true, "cashier-b"), // E9b: the Z's signer is the last signer
+            st(false, true, "cashier-b"), // answers without a scripted leaf
         ]
     );
 }
@@ -464,7 +477,11 @@ async fn rule5_genesis_on_takes_an_empty_previous_hash_only_as_the_first_documen
             refused(-12, &format!("ERROR_BAD_HASH_PREV  store {} chk ", hex(2))),
         ]
     );
-    assert_eq!(seen, vec![true, false], "has_seen(None): only while the server holds nothing");
+    assert_eq!(
+        seen,
+        vec![true, false],
+        "has_seen(None): only while the server holds nothing"
+    );
 }
 
 #[tokio::test]
@@ -481,7 +498,10 @@ async fn codes_scenario(rules: ServerRules) -> Vec<Reply> {
     vec![
         reply(s.send(doc("SHIFT_OPEN", None, 1)).await),
         // E13b: the codes in any order.
-        reply(s.send(doc("OFFLINE_SESSION_BEGIN", Some(1), 2).code("c3")).await),
+        reply(
+            s.send(doc("OFFLINE_SESSION_BEGIN", Some(1), 2).code("c3"))
+                .await,
+        ),
         reply(s.send(doc("SELL", Some(2), 3).code("c1")).await),
         // E13a: the same code again, chained right.
         reply(s.send(doc("SELL", Some(3), 4).code("c1")).await),
@@ -513,7 +533,10 @@ async fn signer_scenario(rules: ServerRules) -> Vec<Reply> {
         reply(s.send(doc("SHIFT_OPEN", None, 1).by("cashier-a")).await),
         reply(s.send(doc("SELL", Some(1), 2).by("cashier-b")).await),
         reply(s.send(doc("SELL", Some(1), 3).by("cashier-a")).await),
-        reply(s.send(doc("OFFLINE_SESSION_BEGIN", Some(3), 4).code("c1")).await),
+        reply(
+            s.send(doc("OFFLINE_SESSION_BEGIN", Some(3), 4).code("c1"))
+                .await,
+        ),
         reply(s.send(doc("Z_REPORT", Some(3), 5).by("cashier-b")).await),
         reply(s.send(doc("SHIFT_OPEN", Some(5), 6).by("cashier-b")).await),
         reply(s.send(doc("SELL", Some(6), 7).by("cashier-a")).await),
@@ -528,14 +551,14 @@ async fn rule7a_one_signer_per_shift_on_refuses_a_non_opener_except_the_close() 
     assert_eq!(
         got,
         vec![
-            Accepted,  // A opens
-            one(),     // E9: B's sale in A's shift
-            Accepted,  // A's own sale
-            one(),     // E11b: a BEGIN by the primary B in A's shift
-            Accepted,  // E9b: B's Z closes A's shift
-            Accepted,  // B opens
-            one(),     // E9: A's sale in B's shift
-            Accepted,  // B's own sale
+            Accepted, // A opens
+            one(),    // E9: B's sale in A's shift
+            Accepted, // A's own sale
+            one(),    // E11b: a BEGIN by the primary B in A's shift
+            Accepted, // E9b: B's Z closes A's shift
+            Accepted, // B opens
+            one(),    // E9: A's sale in B's shift
+            Accepted, // B's own sale
         ]
     );
 }
@@ -578,10 +601,10 @@ async fn rule7b_one_shift_per_key_on_refuses_a_key_with_a_shift_on_another_regis
                 -2,
                 &format!("this key opens a shift on another device fn {FN_A}")
             ),
-            Accepted,  // another key
+            Accepted, // another key
             Accepted,
             Accepted,
-            Accepted,  // K's shift on A is closed
+            Accepted, // K's shift on A is closed
         ]
     );
 }
@@ -595,7 +618,10 @@ async fn rule7b_one_shift_per_key_needs_the_shared_registry() {
 
 #[tokio::test]
 async fn rule7b_one_shift_per_key_off_answers_as_scripted() {
-    assert_eq!(key_scenario(ServerRules::OFF, true).await, vec![Accepted; 6]);
+    assert_eq!(
+        key_scenario(ServerRules::OFF, true).await,
+        vec![Accepted; 6]
+    );
 }
 
 #[tokio::test]
@@ -621,7 +647,10 @@ async fn rule7b_a_seeded_world_holds_the_key_from_the_start() {
     );
     assert_eq!(
         reply(s.send(doc("SHIFT_OPEN", Some(2), 3).by("key-m")).await),
-        refused(-2, &format!("this key opens a shift on another device fn {FN_B}"))
+        refused(
+            -2,
+            &format!("this key opens a shift on another device fn {FN_B}")
+        )
     );
 }
 
@@ -641,23 +670,20 @@ async fn a_rule_refusal_on_a_held_leaf_stays_held_and_the_server_takes_nothing()
         PeerAcceptance::Took,
     );
     assert_eq!(reply(stub.send_chk(envelope(FN_A, "")).await), Reply::Held);
-    assert_eq!(s.peer.tip(), Some(h(1)), "the refused document did not become the tip");
+    assert_eq!(
+        s.peer.tip(),
+        Some(h(1)),
+        "the refused document did not become the tip"
+    );
     assert_eq!(s.peer.diverged(), None, "both sides still agree");
     assert!(s.peer.server_shift_open());
     // A refusal the server NAMED is replaced by the rule's own.
-    assert_eq!(
-        reply(
-            s.send_scripted(
-                doc("SHIFT_OPEN", Some(1), 3),
-                Err(DpsError::Server {
-                    code: -1,
-                    message: "scripted".into()
-                })
-            )
-            .await
-        ),
-        refused(-2, "shift is already open")
-    );
+    let named = Err(DpsError::Server {
+        code: -1,
+        message: "scripted".into(),
+    });
+    let got = s.send_scripted(doc("SHIFT_OPEN", Some(1), 3), named).await;
+    assert_eq!(reply(got), refused(-2, "shift is already open"));
 }
 
 // ─── everything at once ─────────────────────────────────────────────────────────────────────────
