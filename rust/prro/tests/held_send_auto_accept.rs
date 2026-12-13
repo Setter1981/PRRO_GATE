@@ -2855,16 +2855,11 @@ async fn r12_not_accepted_waits_out_the_window_of_a_resend() {
     );
 }
 
-/// A command through the real ingress conversion and the write path (a RETURN, a SERVICE_IN).
-async fn run_command(
-    app: &App,
-    tax: &TaxService,
-    op: &str,
-    command: serde_json::Value,
-) -> Result<FiscalOutcome, prro::runtime::ingress::seam::FiscalError> {
+/// The signer payload of a canonical command, through the real ingress conversion.
+async fn converted(app: &App, command: serde_json::Value) -> String {
     let command: prro::runtime::ingress::dto::CanonicalCommand =
         serde_json::from_value(command).expect("the command parses");
-    let payload = prro::runtime::ingress::convert::convert_to_signer_payload(
+    prro::runtime::ingress::convert::convert_to_signer_payload(
         &command,
         FN,
         app.db(),
@@ -2872,7 +2867,17 @@ async fn run_command(
     )
     .await
     .expect("the command converts")
-    .payload_json;
+    .payload_json
+}
+
+/// A document of type `op` with the given signer payload through the write path.
+async fn run_command(
+    app: &App,
+    tax: &TaxService,
+    op: &str,
+    payload: String,
+    total_kop: i64,
+) -> Result<FiscalOutcome, prro::runtime::ingress::seam::FiscalError> {
     let idempotency_key = format!("idem-{op}");
     let request_id: [u8; 16] = *RequestId::new().as_bytes();
     let sha: [u8; 32] = Sha256::digest(payload.as_bytes()).into();
@@ -2890,7 +2895,7 @@ async fn run_command(
             signed_by_cashier_id: Some(CASHIER.into()),
             driver_id: Some("drv-test".into()),
             business_ts: Some("2026-12-09T12:00:00Z".into()),
-            total_sum_kop: Some(10000),
+            total_sum_kop: Some(total_kop),
         },
     )
     .await
@@ -2909,7 +2914,7 @@ async fn run_command(
         signed_by_cashier_id: Some(CASHIER.into()),
         driver_id: Some("drv-test".into()),
         business_ts: Some("2026-12-09T12:00:00Z".into()),
-        total_sum_kop: Some(10000),
+        total_sum_kop: Some(total_kop),
     };
     let guard = app.acquire_fn_gate(FN).await;
     inline::run(
@@ -2929,18 +2934,10 @@ async fn run_command(
 /// again byte for byte, every wire field, the cancel id included.
 #[tokio::test]
 async fn r13_a_return_and_a_service_in_are_sent_again_byte_for_byte() {
-    let return_cmd = serde_json::json!({
-        "schema_version": "1.0", "fiscal_number": FN, "command_type": "RETURN",
-        "idempotency_key": "k-return", "cashier_id": null, "department": null,
-        "return_check_number": "SFN-1",
-        "payload": {
-            "direction": "RETURN",
-            "goods": [{"name": "Товар", "quantity_milli": 1000, "price_kopecks": 10000,
-                       "tax_group_1": 0, "tax_group_2": 0, "article_code": 42}],
-            "payments": [{"type": "CASHLESS_1", "amount_kopecks": 10000}],
-            "totals": {"sale_kopecks": 0, "return_kopecks": 10000}
-        }
-    });
+    // The return: the sale's signer payload (the form this file's sales use), returning the first
+    // sale by its fiscal number.
+    let mut return_payload: serde_json::Value = serde_json::from_str(SELL_PAYLOAD).unwrap();
+    return_payload["return_check_number"] = serde_json::json!("SFN-1");
     let service_in_cmd = serde_json::json!({
         "schema_version": "1.0", "fiscal_number": FN, "command_type": "SERVICE_IN",
         "idempotency_key": "k-service-in", "cashier_id": null, "department": null,
@@ -2948,25 +2945,19 @@ async fn r13_a_return_and_a_service_in_are_sent_again_byte_for_byte() {
         "payload": {"direction": "SALE", "goods": [], "payments": [],
                     "totals": {"sale_kopecks": 10000, "return_kopecks": 0}}
     });
-    for (op, command) in [("RETURN", return_cmd), ("SERVICE_IN", service_in_cmd)] {
+    for op in ["RETURN", "SERVICE_IN"] {
         let (_dir, app) = boot_app().await;
         seed_online_register(app.db()).await;
-        prro::db::repositories::payment_methods::insert(
-            app.db_secure(),
-            &prro::db::repositories::payment_methods::NewPaymentMethod {
-                fn_id: FN.to_string(),
-                pay_index: 2,
-                name: "Картка".to_string(),
-                iscash: false,
-            },
-        )
-        .await
-        .expect("seed card");
+        let (payload, total) = if op == "RETURN" {
+            (return_payload.to_string(), TOTAL_KOP)
+        } else {
+            (converted(&app, service_in_cmd.clone()).await, 10000)
+        };
         let tax = TaxService::new();
         tax.will(Send::Accept("SFN-1"));
         sell(&app, &tax, 1).await.expect("the first sale is accepted");
         tax.will(Send::LostNotTaken);
-        let out = run_command(&app, &tax, op, command).await;
+        let out = run_command(&app, &tax, op, payload, total).await;
         let why: Vec<(String, String)> = sqlx::query_as(
             "SELECT event_type, COALESCE(event_payload_json, '') FROM audit_log \
              WHERE severity IN ('ERROR', 'CRITICAL', 'WARNING') ORDER BY audit_id",
