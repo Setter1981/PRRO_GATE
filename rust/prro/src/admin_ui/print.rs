@@ -485,7 +485,7 @@ fn items_html(items: &[PrintItem], width: Width) -> String {
                 if *bold {
                     class.push_str(" b");
                 }
-                if *align == Align::Center {
+                if *align != Align::Center {
                     class.push_str(" c");
                 }
                 out.push_str(&format!(
