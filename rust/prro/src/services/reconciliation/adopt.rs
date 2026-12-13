@@ -1540,13 +1540,6 @@ pub async fn dry_run(
         observe(&mut conn, fiscal_number).await?
     };
     let facts = local.facts();
-    if facts.as_ref().is_some_and(|f| f.fresh) {
-        let f = fiscal_number.to_string();
-        with_immediate(pool, move |tx| {
-            Box::pin(async move { super::boot_phase::initialise_fresh_node_state_tx(tx, &f).await })
-        })
-        .await?;
-    }
     let mut checks = local.evaluate();
     checks.push(line(
         "next Z number given",
