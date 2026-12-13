@@ -2294,7 +2294,9 @@ mod held_probe_backoff_tests {
         use crate::services::reconciliation::held_resolution::{HeldOutcome, KeepReason};
         let backs_off = |r: KeepReason| super::held_outcome_backs_off(&HeldOutcome::Kept(r));
         assert!(backs_off(KeepReason::Indeterminate { reason: "t".into() }));
-        assert!(backs_off(KeepReason::ResendUnanswered { detail: "t".into() }));
+        assert!(backs_off(KeepReason::ResendUnanswered {
+            detail: "t".into()
+        }));
         assert!(backs_off(KeepReason::ResendRefused {
             code: Some(-3),
             detail: "ERROR_SAVE".into()

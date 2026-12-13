@@ -130,8 +130,9 @@ pub async fn submit_authorized(
 ///   2. the port's live protocol binding must equal the reservation's bound one, all four
 ///      components ([`SubmitRefused::BindingMismatch`]).
 ///
-/// Returns the tax service's answer as is. Nothing here touches the ledger: the caller records the
-/// attempt (`stage_send::resend_held`) and judges the answer (`held_resolution`).
+/// Returns the tax service's answer as is. Nothing here touches the ledger: the attempt was recorded
+/// when the permit was minted (`delivery_reservation::authorize_resend`), the caller closes it
+/// (`stage_send::resend_held`) and the resolver judges the answer (`held_resolution`).
 pub(crate) async fn resubmit_held(
     channel: &dyn DpsChannel,
     port_binding: &DpsProtocolBinding,

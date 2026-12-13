@@ -1923,11 +1923,17 @@ fn r4_the_duplicate_rule_is_exact() {
         (
             server(
                 -12,
-                format!("ERROR_BAD_HASH_PREV  store {} chk {own_hex}", "ab".repeat(32)),
+                format!(
+                    "ERROR_BAD_HASH_PREV  store {} chk {own_hex}",
+                    "ab".repeat(32)
+                ),
             ),
             ResendVerdict::Refused {
                 code: Some(-12),
-                detail: format!("ERROR_BAD_HASH_PREV  store {} chk {own_hex}", "ab".repeat(32)),
+                detail: format!(
+                    "ERROR_BAD_HASH_PREV  store {} chk {own_hex}",
+                    "ab".repeat(32)
+                ),
             },
         ),
         // Our own hash under ANOTHER code is not the duplicate refusal.
@@ -2285,7 +2291,11 @@ async fn r9_authorize_resend_refuses_outside_a_resting_hold() {
     // Minting the permit spent the attempt: its trace row exists, and the budget of two is gone.
     let sends = real_sends(app.db(), 2).await;
     assert_eq!(sends.len(), 2, "{sends:?}");
-    assert_eq!(sends[1], (stored.to_vec(), None), "the permit's own, open row");
+    assert_eq!(
+        sends[1],
+        (stored.to_vec(), None),
+        "the permit's own, open row"
+    );
     assert_eq!(permit.attempt_no(), 2);
     assert!(matches!(
         authorize(app.db(), res, stored, 2).await,
@@ -2298,7 +2308,11 @@ async fn r9_authorize_resend_refuses_outside_a_resting_hold() {
         }
         other => panic!("expected TooSoon: {other:?}"),
     }
-    assert_eq!(real_sends(app.db(), 2).await.len(), 2, "a refusal records nothing");
+    assert_eq!(
+        real_sends(app.db(), 2).await.len(),
+        2,
+        "a refusal records nothing"
+    );
     // …and old enough once the window has passed.
     let_the_window_pass(app.db()).await;
     assert!(
@@ -2741,7 +2755,10 @@ async fn r11_no_resend_inside_the_window_of_the_previous_attempt() {
         let r = resolve(&app, &tax).await.expect("a hold rests");
         match r.outcome {
             HeldOutcome::Kept(KeepReason::ResendTooSoon { wait_secs }) => {
-                assert!((1..=HELD_RESEND_MIN_GAP_SECS).contains(&wait_secs), "{wait_secs}")
+                assert!(
+                    (1..=HELD_RESEND_MIN_GAP_SECS).contains(&wait_secs),
+                    "{wait_secs}"
+                )
             }
             other => panic!("expected ResendTooSoon: {other:?}"),
         }
@@ -2780,7 +2797,11 @@ async fn r11_no_resend_inside_the_window_of_the_previous_attempt() {
     );
     assert_eq!(tax.sends(), sends_before + 1);
     let probes = audits(app.db(), "HELD_TRANSIENT_PROBE").await;
-    assert_eq!(probes.len(), 2, "the first lastChk after the resend is recorded: {probes:?}");
+    assert_eq!(
+        probes.len(),
+        2,
+        "the first lastChk after the resend is recorded: {probes:?}"
+    );
     assert_eq!(payload(&probes[1])["wire_attempts"], 2);
 
     let_the_window_pass(app.db()).await;
@@ -2955,7 +2976,9 @@ async fn r13_a_return_and_a_service_in_are_sent_again_byte_for_byte() {
         };
         let tax = TaxService::new();
         tax.will(Send::Accept("SFN-1"));
-        sell(&app, &tax, 1).await.expect("the first sale is accepted");
+        sell(&app, &tax, 1)
+            .await
+            .expect("the first sale is accepted");
         tax.will(Send::LostNotTaken);
         let out = run_command(&app, &tax, op, payload, total).await;
         let why: Vec<(String, String)> = sqlx::query_as(
@@ -2984,7 +3007,11 @@ async fn r13_a_return_and_a_service_in_are_sent_again_byte_for_byte() {
         );
         let env = tax.envelopes();
         let (first, again) = (&env[env.len() - 2], &env[env.len() - 1]);
-        assert_eq!(first.wire_hash(), again.wire_hash(), "{op}: every wire field");
+        assert_eq!(
+            first.wire_hash(),
+            again.wire_hash(),
+            "{op}: every wire field"
+        );
         assert_eq!(first.check_sign, again.check_sign, "{op}: the signed bytes");
         if op == "RETURN" {
             assert_eq!(first.id_cancel, "SFN-1");
