@@ -310,7 +310,7 @@ async fn check(
     .bind(fiscal_number)
     .fetch_one(&mut *conn)
     .await?;
-    if active_pointer.is_some() {
+    if fenced == 1 || active_pointer.is_some() {
         return Ok(Err(Refused::DeliveryPending));
     }
     // L2 — no issued document, none in flight.
