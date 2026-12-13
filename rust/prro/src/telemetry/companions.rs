@@ -34,7 +34,7 @@ pub fn default_dir(db_path: &Path) -> PathBuf {
     }
     db_path
         .parent()
-        .filter(|p| p.as_os_str().is_empty())
+        .filter(|p| !p.as_os_str().is_empty())
         .map(|p| p.join("companions"))
         .unwrap_or_else(|| PathBuf::from("companions"))
 }
@@ -112,7 +112,7 @@ pub fn read_all(dir: &Path, now: DateTime<Utc>) -> Vec<Seen> {
             let token = component_token(name.trim_end_matches(".heartbeat.json"));
             let too_big = e
                 .metadata()
-                .map(|m| m.len() >= MAX_FILE_BYTES)
+                .map(|m| m.len() > MAX_FILE_BYTES)
                 .unwrap_or(true);
             let parsed = (!too_big)
                 .then(|| std::fs::read(e.path()).ok())

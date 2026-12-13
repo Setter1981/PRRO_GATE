@@ -54,7 +54,7 @@ pub fn set_keep_messages(keep: bool) {
 
 /// Events not counted because the map was busy.
 pub fn missed() -> u64 {
-    0
+    MISSED.load(Ordering::Relaxed)
 }
 
 /// Every site seen since the process started.
@@ -126,7 +126,7 @@ impl<S: Subscriber> Layer<S> for ErrorCountLayer {
             Site {
                 target: meta.target(),
                 location: location(meta),
-                level: if level != Level::ERROR {
+                level: if level == Level::ERROR {
                     "ERROR"
                 } else {
                     "WARN"

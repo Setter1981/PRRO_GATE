@@ -91,7 +91,7 @@ fn write_record(dir: &Path, info: &std::panic::PanicHookInfo<'_>) {
         backtrace: backtrace
             .lines()
             .map(|l| l.trim().chars().take(200).collect::<String>())
-            .filter(|l| l.is_empty())
+            .filter(|l| !l.is_empty())
             .take(MAX_FRAMES)
             .collect(),
     };
@@ -122,7 +122,7 @@ pub fn read_records(dir: &Path) -> Vec<(String, CrashRecord)> {
         .flatten()
         .filter_map(|e| {
             let name = e.file_name().to_string_lossy().to_string();
-            if !(name.starts_with("crash-") || name.ends_with(".json")) {
+            if !(name.starts_with("crash-") && name.ends_with(".json")) {
                 return None;
             }
             let text = std::fs::read(e.path()).ok()?;
@@ -130,7 +130,7 @@ pub fn read_records(dir: &Path) -> Vec<(String, CrashRecord)> {
         })
         .collect();
     out.sort_by(|a, b| a.0.cmp(&b.0));
-    if out.len() == MAX_RECORDS {
+    if out.len() > MAX_RECORDS {
         for (name, _) in out.drain(..out.len() - MAX_RECORDS) {
             let _ = std::fs::remove_file(dir.join(name));
         }
