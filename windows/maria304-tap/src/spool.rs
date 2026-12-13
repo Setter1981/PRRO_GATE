@@ -223,8 +223,11 @@ impl Recorder {
 /// Test hooks for the writer; all off in the program.
 #[derive(Debug, Clone, Default)]
 pub struct WriterHooks {
-    /// Wait this long before each record (a slow disk).
+    /// Wait this long at each write to the file — at the very point of the write, with
+    /// everything the writer holds while writing (a slow disk).
     pub delay_per_item: Option<Duration>,
+    /// Block at each write to the file until this is requested (a hung disk).
+    pub gate: Option<crate::stop::Stop>,
     /// Panic when handling the record with this number (1 = the first).
     pub panic_on_item: Option<u64>,
 }
@@ -305,13 +308,10 @@ fn write_loop(
     stop: &AtomicBool,
     hooks: &WriterHooks,
 ) {
-    let mut out = DayFile::new(dir.to_path_buf());
+    let mut out = DayFile::new(dir.to_path_buf(), hooks.clone());
     let mut handled: u64 = 0;
     let mut handle = |item: Item, out: &mut DayFile| {
         handled += 1;
-        if let Some(delay) = hooks.delay_per_item {
-            std::thread::sleep(delay);
-        }
         if hooks.panic_on_item == Some(handled) {
             panic!("test hook: writer panics on record {handled}");
         }
@@ -333,9 +333,13 @@ fn write_loop(
     out.close();
 }
 
-/// The open spool file and what the writer knows about it.
+/// The open spool file and what the writer knows about it. Owned by the writer thread alone:
+/// the writer holds no lock that a forwarding thread takes — it meets them only through the
+/// bounded channel and atomic counters (`tests/recording.rs` pins this with a writer blocked at
+/// its file write).
 struct DayFile {
     dir: PathBuf,
+    hooks: WriterHooks,
     open: Option<(String, File)>,
     /// After a failure: no attempt before this instant.
     retry_at: Option<Instant>,
@@ -348,9 +352,10 @@ struct DayFile {
 }
 
 impl DayFile {
-    fn new(dir: PathBuf) -> Self {
+    fn new(dir: PathBuf, hooks: WriterHooks) -> Self {
         Self {
             dir,
+            hooks,
             open: None,
             retry_at: None,
             failing: false,
@@ -403,6 +408,12 @@ impl DayFile {
                 .append(true)
                 .open(self.dir.join(name))?;
             self.open = Some((name.to_owned(), file));
+        }
+        if let Some(delay) = self.hooks.delay_per_item {
+            std::thread::sleep(delay);
+        }
+        if let Some(gate) = &self.hooks.gate {
+            gate.wait();
         }
         let (_, file) = self.open.as_mut().expect("opened above");
         // One write per line: nothing is held back in the process.
@@ -457,7 +468,7 @@ impl DayFile {
 pub fn first_conn(dir: &Path) -> u64 {
     newest_file(dir)
         .and_then(|file| largest_conn_in_tail(&file).ok())
-        .map_or(1, |largest| largest + 1)
+        .map_or(1, |largest| largest.saturating_add(1))
 }
 
 fn newest_file(dir: &Path) -> Option<PathBuf> {

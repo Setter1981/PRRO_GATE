@@ -5,10 +5,12 @@ mod common;
 
 use std::io::Write;
 use std::net::Shutdown;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use common::*;
-use maria304_tap::tap::Hooks;
+use maria304_tap::tap::{Faults, Hooks, ACCEPT_ERRORS_BEFORE_REBIND};
 
 #[test]
 fn bytes_pass_unchanged_both_ways_for_any_chunking_and_the_spool_holds_exactly_them() {
@@ -464,4 +466,134 @@ fn connection_numbers_continue_after_a_restart() {
         seen.windows(2).all(|pair| pair[0] < pair[1]),
         "a restart reused a connection number: {seen:?}"
     );
+}
+
+#[test]
+fn the_grace_leaves_a_healthy_idle_session_alone() {
+    let spool = tempfile::tempdir().unwrap();
+    let device = FakeDevice::start();
+    let grace = Duration::from_millis(200);
+    let hooks = Hooks {
+        half_close_grace: Some(grace),
+        ..Hooks::default()
+    };
+    let (tap, addr) = start_tap(&device.addr.to_string(), spool.path(), hooks);
+    let mut one_c = client(addr);
+    let mut dev = device.accept();
+    one_c.write_all(b"CONF").unwrap();
+    assert_eq!(read_exact(&mut dev, 4), b"CONF");
+    // Both sides idle for five times the grace: this pause IS the scenario, not a wait for
+    // something to happen.
+    std::thread::sleep(grace * 5);
+    one_c.write_all(b"PREP1").unwrap();
+    assert_eq!(read_exact(&mut dev, 5), b"PREP1");
+    dev.write_all(b"DONE").unwrap();
+    assert_eq!(read_exact(&mut one_c, 4), b"DONE");
+    assert!(tap.stats().connected);
+    drop(one_c);
+    drop(dev);
+    assert!(tap.wait_idle(DEADLINE));
+    tap.stop();
+    let close = &events(&spool_lines(spool.path()), "close")[0]["detail"];
+    assert_eq!(close["reason"], "client_closed");
+    assert_eq!(close["closed_after_grace"], false);
+}
+
+#[test]
+fn the_grace_starts_again_with_every_byte_the_other_side_sends() {
+    let spool = tempfile::tempdir().unwrap();
+    let device = FakeDevice::start();
+    let grace = Duration::from_millis(500);
+    let hooks = Hooks {
+        half_close_grace: Some(grace),
+        ..Hooks::default()
+    };
+    let (tap, addr) = start_tap(&device.addr.to_string(), spool.path(), hooks);
+    let mut one_c = client(addr);
+    let mut dev = device.accept();
+    // 1C asks and half-closes; the answer comes in pieces over three times the grace, each
+    // pause well inside it.
+    one_c.write_all(b"ZREP").unwrap();
+    one_c.shutdown(Shutdown::Write).unwrap();
+    assert_eq!(read_to_end(&mut dev), b"ZREP");
+    let pieces = 10;
+    let answer = {
+        let mut dev = dev.try_clone().unwrap();
+        std::thread::spawn(move || {
+            for i in 0..pieces {
+                dev.write_all(&[b'0' + i; 100]).unwrap();
+                // The pacing under test, not a synchronisation.
+                std::thread::sleep(grace * 3 / 10);
+            }
+        })
+    };
+    let got = read_exact(&mut one_c, 100 * usize::from(pieces));
+    answer.join().unwrap();
+    drop(dev);
+    assert_eq!(read_to_end(&mut one_c), b"");
+    let expected: Vec<u8> = (0..pieces).flat_map(|i| [b'0' + i; 100]).collect();
+    assert!(got == expected, "the long answer was cut");
+    assert!(tap.wait_idle(DEADLINE));
+    tap.stop();
+    let close = &events(&spool_lines(spool.path()), "close")[0]["detail"];
+    assert_eq!(close["closed_after_grace"], false);
+    assert_eq!(close["d2c_bytes"], 100 * u64::from(pieces));
+}
+
+#[test]
+fn a_listener_that_keeps_failing_is_closed_and_bound_again() {
+    let spool = tempfile::tempdir().unwrap();
+    let device = FakeDevice::start();
+    let faults = Arc::new(Faults::default());
+    let hooks = Hooks {
+        faults: Some(Arc::clone(&faults)),
+        bind_retry: Some(Duration::from_millis(300)),
+        ..Hooks::default()
+    };
+    let (tap, first_addr) = start_tap(&device.addr.to_string(), spool.path(), hooks);
+    // The next accepts fail as many times as it takes, and so do the next two binds.
+    faults.fail_binds.store(2, Ordering::SeqCst);
+    faults
+        .fail_accepts
+        .store(u64::from(ACCEPT_ERRORS_BEFORE_REBIND), Ordering::SeqCst);
+    let mut doomed: Vec<_> = (0..ACCEPT_ERRORS_BEFORE_REBIND)
+        .map(|_| client(first_addr))
+        .collect();
+    wait_until(
+        "the heartbeat says not listening, and why",
+        DEADLINE,
+        || {
+            heartbeat(spool.path()).is_some_and(|h| {
+                let kinds: Vec<&str> = h["last_errors"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|e| e["kind"].as_str().unwrap())
+                    .collect();
+                h["listening"].is_null()
+                    && kinds.contains(&"listener_reset")
+                    && kinds.last() == Some(&"listen_failed")
+            })
+        },
+    );
+    for client in &mut doomed {
+        assert_closed(client);
+    }
+    let mut again = None;
+    wait_until("listening again", DEADLINE, || {
+        again = tap.stats().listening;
+        again.is_some()
+    });
+    let addr: std::net::SocketAddr = again.unwrap().parse().unwrap();
+    let mut one_c = client(addr);
+    let mut dev = device.accept();
+    one_c.write_all(b"after").unwrap();
+    assert_eq!(read_exact(&mut dev, 5), b"after");
+    dev.write_all(b"ok").unwrap();
+    assert_eq!(read_exact(&mut one_c, 2), b"ok");
+    assert_eq!(tap.stats().connections, 1);
+    drop(one_c);
+    drop(dev);
+    assert!(tap.wait_idle(DEADLINE));
+    tap.stop();
 }

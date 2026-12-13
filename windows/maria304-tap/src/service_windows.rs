@@ -60,9 +60,9 @@ fn translate(name: &str, error: windows_service::Error) -> String {
 }
 
 /// Register the service: it starts with Windows, runs `exe <arguments>`, and is started again
-/// by the service manager 5 s after a crash (5 s again, then 30 s for any further crash
-/// within a day) — the tap is in the path of the register: the sooner it is back, the sooner
-/// 1C can sell. Registered, not started.
+/// by the service manager 5 s after a crash or an exit with an error (5 s again, then 30 s
+/// for any further one within a day) — the tap is in the path of the register: the sooner it
+/// is back, the sooner 1C can sell. Registered, not started.
 pub fn install(
     name: &str,
     exe: &Path,
@@ -106,6 +106,13 @@ pub fn install(
             command: None,
             actions: Some(vec![again(5), again(5), again(30)]),
         })
+        .map_err(|e| translate(name, e))?;
+    // The same restarts when the tap stops by itself with an error (it reports `stopped` with
+    // a non-zero exit code: it could not start its threads), not only after a crash. Unlike
+    // the gateway, whose refusals to boot need a person, the tap has nothing a restart could
+    // make worse, and 1C cannot sell while it is down.
+    service
+        .set_failure_actions_on_non_crash_failures(true)
         .map_err(|e| translate(name, e))?;
     Ok(())
 }

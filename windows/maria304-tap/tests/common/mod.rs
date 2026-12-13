@@ -236,27 +236,36 @@ pub fn frame(payload: &[u8], with_crc: bool) -> Vec<u8> {
     out
 }
 
-/// What the spool must hold for one frame built by [`frame`], worked out from the frame's
-/// structure (not by the tap's scanner): `UPAS` — the 10 bytes after the command as `*`;
-/// `SVSL` — the whole payload after the command as `*`; for either, the CRC as `*` too. The
-/// length byte and `0xFE` stay. (Without a CRC, the frame must be followed by another frame
-/// or by nothing, as on the wire.)
-pub fn spool_view(frame_bytes: &[u8], with_crc: bool) -> Vec<u8> {
-    let mut out = frame_bytes.to_vec();
-    let payload_end = frame_bytes.len() - if with_crc { 4 } else { 2 };
-    let hidden = if frame_bytes[1..].starts_with(b"UPAS") {
-        Some(5..(5 + 10).min(payload_end))
-    } else if frame_bytes[1..].starts_with(b"SVSL") {
-        Some(5..payload_end)
-    } else {
-        None
-    };
-    if let Some(range) = hidden {
-        out[range].fill(b'*');
-        if with_crc {
-            let len = out.len();
-            out[len - 2..].fill(b'*');
+/// What the spool must hold for a stream made of `parts` (frames built by [`frame`], or junk),
+/// worked out from the frames' structure — not by the tap's scanner. For a `UPAS` frame the 10
+/// bytes after the command are `*`; for a `SVSL` frame the whole payload after the command; and
+/// after either, the two bytes that follow its `0xFE` in the STREAM (its CRC, or the start of
+/// the next part when it has none). The length byte and `0xFE` stay.
+pub fn spool_view(parts: &[Vec<u8>]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut hidden: Vec<std::ops::Range<usize>> = Vec::new();
+    for part in parts {
+        let start = out.len();
+        out.extend_from_slice(part);
+        let is_frame = part.first() == Some(&0xFD);
+        let upas = is_frame && part[1..].starts_with(b"UPAS");
+        let svsl = is_frame && part[1..].starts_with(b"SVSL");
+        if !(upas || svsl) {
+            continue;
         }
+        // The first 0xFE ends the frame: payload bytes are never 0xFE.
+        let end = start + part.iter().position(|&b| b == 0xFE).expect("a frame end");
+        let length_byte = end - 1;
+        hidden.push(if upas {
+            start + 5..(start + 15).min(length_byte)
+        } else {
+            start + 5..length_byte
+        });
+        hidden.push(end + 1..end + 3);
+    }
+    let len = out.len();
+    for range in hidden {
+        out[range.start.min(len)..range.end.min(len)].fill(b'*');
     }
     out
 }

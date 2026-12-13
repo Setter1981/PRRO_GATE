@@ -5,13 +5,17 @@
 //!
 //! * `accept` — binds the listening address (retrying every 2 s while it cannot: the status
 //!   shows why), accepts clients. A client that arrives while another is served is closed at
-//!   once (`refused_second_client`), as the device itself admits one client at a time.
+//!   once (`refused_second_client`), as the device itself admits one client at a time. After
+//!   [`ACCEPT_ERRORS_BEFORE_REBIND`] failed accepts in a row the listening socket is closed and
+//!   bound again (`listener_reset`); while it is down the heartbeat says `listening: null`.
 //! * `conn-<n>` — one per served client: opens the device connection (timeout
 //!   [`Config::connect_timeout`]; on failure the client is closed — `device_unreachable`),
 //!   starts the two forwarding threads and waits for them. When one direction ends with an
-//!   end-of-stream the other gets [`HALF_CLOSE_GRACE`] to finish (a peer that half-closed
-//!   may still be answered); when one ends with an error, or the grace runs out, both
-//!   sockets are shut down. The device connection lives exactly as long as the client's.
+//!   end-of-stream the other may run on as long as it keeps forwarding: it is closed only
+//!   after [`HALF_CLOSE_GRACE`] without a byte (a peer that half-closed may still be
+//!   answered, however long the answer). When one ends with an error, or the other stays
+//!   silent past the grace, both sockets are shut down. A session where neither side ended
+//!   is never timed out. The device connection lives exactly as long as the client's.
 //! * `c2d-<n>`, `d2c-<n>` — read from one socket, write the bytes to the other (`write_all`,
 //!   nothing held back, `TCP_NODELAY` on both), THEN offer a copy to the spool. An
 //!   end-of-stream is passed on as one (`shutdown(Write)`) after everything before it.
@@ -27,7 +31,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::{json, Value};
 
@@ -42,8 +46,11 @@ pub const DEFAULT_LISTEN: &str = "127.0.0.1:9104";
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// One read: the most bytes forwarded (and recorded) at once.
 pub const READ_BUFFER: usize = 16 * 1024;
-/// After one direction ended with an end-of-stream, how long the other may still run.
+/// After one direction ended with an end-of-stream, how long the other may stay silent before
+/// both are closed (every byte it forwards starts the period again).
 pub const HALF_CLOSE_GRACE: Duration = Duration::from_secs(5);
+/// Failed accepts in a row after which the listening socket is closed and bound again.
+pub const ACCEPT_ERRORS_BEFORE_REBIND: u32 = 10;
 /// After both sockets were shut down, how long a forwarding thread may take to notice.
 const CLOSE_WAIT: Duration = Duration::from_secs(1);
 const BIND_RETRY: Duration = Duration::from_secs(2);
@@ -86,6 +93,28 @@ pub struct Hooks {
     pub queue_capacity: Option<usize>,
     pub heartbeat_every: Option<Duration>,
     pub half_close_grace: Option<Duration>,
+    /// How long to wait between failed binds (default 2 s).
+    pub bind_retry: Option<Duration>,
+    /// Listener failures to inject.
+    pub faults: Option<Arc<Faults>>,
+}
+
+/// Listener failures a test injects (the program never does).
+#[derive(Debug, Default)]
+pub struct Faults {
+    /// The next this-many accepted connections are closed and reported as failed accepts.
+    pub fail_accepts: AtomicU64,
+    /// The next this-many binds fail.
+    pub fail_binds: AtomicU64,
+}
+
+impl Faults {
+    /// Use up one of `counter`'s failures; `true` if there was one.
+    fn take(counter: &AtomicU64) -> bool {
+        counter
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .is_ok()
+    }
 }
 
 /// How a stop went.
@@ -123,6 +152,8 @@ struct Shared {
     device: String,
     connect_timeout: Duration,
     grace: Duration,
+    bind_retry: Duration,
+    faults: Option<Arc<Faults>>,
     stats: Arc<Stats>,
     stop: Stop,
     recorder: Recorder,
@@ -253,6 +284,8 @@ impl Tap {
             device: config.device.clone(),
             connect_timeout: config.connect_timeout,
             grace: config.hooks.half_close_grace.unwrap_or(HALF_CLOSE_GRACE),
+            bind_retry: config.hooks.bind_retry.unwrap_or(BIND_RETRY),
+            faults: config.hooks.faults.clone(),
             stats,
             stop,
             recorder,
@@ -384,39 +417,77 @@ fn wake_target(bound: SocketAddr) -> SocketAddr {
     SocketAddr::new(ip, bound.port())
 }
 
+/// Bind, serve, and bind again when the listening socket keeps failing — until the stop.
 fn accept_loop(shared: &Arc<Shared>, listen: &str) {
-    let mut failing = false;
-    let listener = loop {
-        if shared.stop.is_requested() {
+    while let Some(listener) = bind(shared, listen) {
+        shared.set_bound(listener.local_addr().ok());
+        let again = serve(shared, &listener);
+        drop(listener);
+        // Down: the heartbeat says `listening: null`, the newest error says why.
+        shared.set_bound(None);
+        if !again {
             return;
         }
-        match TcpListener::bind(listen) {
-            Ok(listener) => break listener,
+    }
+}
+
+/// The listening socket, retrying while it cannot be bound; `None` on a stop.
+fn bind(shared: &Shared, listen: &str) -> Option<TcpListener> {
+    let mut failing = false;
+    loop {
+        if shared.stop.is_requested() {
+            return None;
+        }
+        let bound = match &shared.faults {
+            Some(faults) if Faults::take(&faults.fail_binds) => {
+                Err(io::Error::other("injected bind failure"))
+            }
+            _ => TcpListener::bind(listen),
+        };
+        match bound {
+            Ok(listener) => return Some(listener),
             Err(e) => {
                 if !failing {
                     failing = true;
-                    let text = format!("{listen}: {e} (trying again every {BIND_RETRY:?})");
+                    let text =
+                        format!("{listen}: {e} (trying again every {:?})", shared.bind_retry);
                     // Not `eprintln!`: it panics when stderr is a closed pipe.
                     let _ = writeln!(io::stderr(), "maria304-tap: cannot listen on {text}");
                     shared.stats.error(kind::LISTEN_FAILED, &text);
                     shared.poke();
                 }
-                if shared.stop.wait_timeout(BIND_RETRY) {
-                    return;
+                if shared.stop.wait_timeout(shared.bind_retry) {
+                    return None;
                 }
             }
         }
-    };
-    shared.set_bound(listener.local_addr().ok());
-    let mut accept_failing = false;
+    }
+}
+
+/// Accept clients until the stop (`false`) or until accepting failed
+/// [`ACCEPT_ERRORS_BEFORE_REBIND`] times in a row (`true`: bind again).
+fn serve(shared: &Arc<Shared>, listener: &TcpListener) -> bool {
+    let mut failed_in_a_row: u32 = 0;
     loop {
-        match listener.accept() {
+        let accepted = match listener.accept() {
+            Ok((client, _))
+                if shared
+                    .faults
+                    .as_ref()
+                    .is_some_and(|faults| Faults::take(&faults.fail_accepts)) =>
+            {
+                drop(client);
+                Err(io::Error::other("injected accept failure"))
+            }
+            other => other,
+        };
+        match accepted {
             Ok((client, peer)) => {
-                accept_failing = false;
+                failed_in_a_row = 0;
                 if shared.stop.is_requested() {
                     // Our own wake-up, or a client arriving during the stop.
                     drop(client);
-                    break;
+                    return false;
                 }
                 if let Err(payload) = catch_unwind(AssertUnwindSafe(|| admit(shared, client, peer)))
                 {
@@ -428,20 +499,28 @@ fn accept_loop(shared: &Arc<Shared>, listen: &str) {
             }
             Err(e) => {
                 if shared.stop.is_requested() {
-                    break;
+                    return false;
                 }
-                if !accept_failing {
-                    accept_failing = true;
+                failed_in_a_row += 1;
+                if failed_in_a_row == 1 {
                     shared.stats.error(kind::ACCEPT_FAILED, &e.to_string());
                 }
+                if failed_in_a_row >= ACCEPT_ERRORS_BEFORE_REBIND {
+                    shared.stats.error(
+                        kind::LISTENER_RESET,
+                        &format!(
+                            "accepting failed {failed_in_a_row} times in a row (last: {e}); \
+                             closing the listening socket and listening again"
+                        ),
+                    );
+                    return true;
+                }
                 if shared.stop.wait_timeout(ACCEPT_RETRY) {
-                    break;
+                    return false;
                 }
             }
         }
     }
-    drop(listener);
-    shared.set_bound(None);
 }
 
 /// A client was accepted: serve it on a thread of its own, or refuse it if another is served.
@@ -593,8 +672,17 @@ struct Pump {
     seq: Arc<AtomicU64>,
     /// This direction's bytes on this connection.
     bytes: Arc<AtomicU64>,
+    /// When this direction last forwarded, in milliseconds since `epoch` (the half-close grace
+    /// counts from it).
+    last_forward: Arc<AtomicU64>,
+    epoch: Instant,
     recorder: Recorder,
     stats: Arc<Stats>,
+}
+
+/// Milliseconds from `epoch` to now.
+fn millis_since(epoch: Instant) -> u64 {
+    u64::try_from(epoch.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
 impl Pump {
@@ -638,6 +726,8 @@ impl Pump {
             }
             Stats::add(total, count as u64);
             Stats::add(&self.bytes, count as u64);
+            self.last_forward
+                .store(millis_since(self.epoch), Ordering::SeqCst);
             // Only now, with the bytes gone on, the copy for the spool.
             if recording {
                 let offered = catch_unwind(AssertUnwindSafe(|| {
@@ -681,11 +771,26 @@ fn forward(shared: &Shared, conn: u64, client: TcpStream, device: TcpStream) -> 
     let seq = Arc::new(AtomicU64::new(0));
     let c2d_bytes = Arc::new(AtomicU64::new(0));
     let d2c_bytes = Arc::new(AtomicU64::new(0));
+    let epoch = Instant::now();
+    let c2d_last = Arc::new(AtomicU64::new(0));
+    let d2c_last = Arc::new(AtomicU64::new(0));
     let (tx, rx) = mpsc::channel::<(Dir, Outcome)>();
     let mut started = 0;
-    for (dir, src, dst, bytes) in [
-        (Dir::C2d, client.try_clone(), device.try_clone(), &c2d_bytes),
-        (Dir::D2c, device.try_clone(), client.try_clone(), &d2c_bytes),
+    for (dir, src, dst, bytes, last) in [
+        (
+            Dir::C2d,
+            client.try_clone(),
+            device.try_clone(),
+            &c2d_bytes,
+            &c2d_last,
+        ),
+        (
+            Dir::D2c,
+            device.try_clone(),
+            client.try_clone(),
+            &d2c_bytes,
+            &d2c_last,
+        ),
     ] {
         let (Ok(mut src), Ok(mut dst)) = (src, dst) else {
             continue;
@@ -695,6 +800,8 @@ fn forward(shared: &Shared, conn: u64, client: TcpStream, device: TcpStream) -> 
             dir,
             seq: Arc::clone(&seq),
             bytes: Arc::clone(bytes),
+            last_forward: Arc::clone(last),
+            epoch,
             recorder: shared.recorder.clone(),
             stats: Arc::clone(&shared.stats),
         };
@@ -740,16 +847,38 @@ fn forward(shared: &Shared, conn: u64, client: TcpStream, device: TcpStream) -> 
                 text: "the forwarding threads vanished".to_owned(),
             },
         ));
-        let wait = if matches!(first.1, Outcome::Eof) {
-            shared.grace
-        } else {
-            shut_both(&client, &device);
-            CLOSE_WAIT
-        };
         let first_was_eof = matches!(first.1, Outcome::Eof);
+        // After an end-of-stream the other direction runs on while it keeps forwarding.
+        let survivor_last = match first.0 {
+            Dir::C2d => &d2c_last,
+            Dir::D2c => &c2d_last,
+        };
+        if !first_was_eof {
+            shut_both(&client, &device);
+        }
         outcomes.push(first);
         if started == 2 {
-            match rx.recv_timeout(wait) {
+            let ended_at = epoch.elapsed();
+            let second = loop {
+                let wait = if first_was_eof {
+                    // The grace counts from the end-of-stream or from the surviving
+                    // direction's latest forwarded byte, whichever is later.
+                    let last = Duration::from_millis(survivor_last.load(Ordering::SeqCst));
+                    let deadline = last.max(ended_at) + shared.grace;
+                    deadline.saturating_sub(epoch.elapsed())
+                } else {
+                    CLOSE_WAIT
+                };
+                if wait.is_zero() {
+                    break Err(mpsc::RecvTimeoutError::Timeout);
+                }
+                match rx.recv_timeout(wait) {
+                    // Timed out after an end-of-stream: look again — bytes may have moved.
+                    Err(mpsc::RecvTimeoutError::Timeout) if first_was_eof => continue,
+                    other => break other,
+                }
+            };
+            match second {
                 Ok(second) => outcomes.push(second),
                 Err(_) => {
                     closed_after_grace = first_was_eof;

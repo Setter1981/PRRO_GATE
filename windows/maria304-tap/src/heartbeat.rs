@@ -38,8 +38,11 @@ pub const TEXT_MAX_CHARS: usize = 500;
 pub mod kind {
     /// The listening address could not be bound (retried every 2 s).
     pub const LISTEN_FAILED: &str = "listen_failed";
-    /// `accept` failed (retried).
+    /// `accept` failed (retried; recorded once per run of failures).
     pub const ACCEPT_FAILED: &str = "accept_failed";
+    /// `accept` failed so many times in a row that the listening socket was closed and is
+    /// bound again (`listening` is `null` until it is).
+    pub const LISTENER_RESET: &str = "listener_reset";
     /// The device could not be reached when a client connected; the client was closed.
     pub const DEVICE_UNREACHABLE: &str = "device_unreachable";
     /// A line could not be appended to the spool (recorded once per run of failures).
