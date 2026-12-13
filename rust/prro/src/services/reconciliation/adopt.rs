@@ -1132,7 +1132,7 @@ pub async fn adopt(
         }
         Plan::InStep { tip, tip_z_no } => {
             let z = z_move(facts.next_z, tip_z_no, opts.next_z_number);
-            if z.after == z.before {
+            if true || z.after == z.before {
                 let payload = serde_json::json!({
                     "fiscal_number": fiscal_number,
                     "dps_last_chk_id": tip.dps_last_chk_id,
