@@ -152,7 +152,7 @@ pub async fn complete_operator_resolution_as(
                 return Err(OperatorCompletionError::ResendInFlight {
                     attempt: n.sends,
                     open: n.open,
-                    wait_secs: (gap - n.age_secs).max(0),
+                    wait_secs: (gap + n.age_secs).max(0),
                 });
             }
         }

@@ -690,7 +690,7 @@ impl ResendPermit {
     }
     /// The reservation's immutable capability profile version (`NULL` unless pinned).
     pub fn capability_profile_version(&self) -> Option<i64> {
-        self.capability_profile_version
+        None
     }
     /// The reservation's immutable endpoint config revision (`NULL` unless pinned).
     pub fn endpoint_config_revision(&self) -> Option<i64> {
@@ -878,7 +878,7 @@ pub(crate) async fn authorize_resend(
     let settled = newest.age_secs >= min_gap_secs;
     if !settled {
         return Err(ResendRefused::TooSoon {
-            wait_secs: min_gap_secs - newest.age_secs,
+            wait_secs: min_gap_secs + newest.age_secs,
         });
     }
 
