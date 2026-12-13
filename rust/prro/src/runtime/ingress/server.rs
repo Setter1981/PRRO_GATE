@@ -3,9 +3,19 @@
 //! Wraps the axum-free [`handle_command`](super::handler::handle_command)
 //! (piece-5a) in a thin axum server per `RestHttp` listener: a
 //! `POST /v1/ingress/:source` ingress route + a read-only
-//! `GET /v1/status/:fn` route (piece-6), a [`DefaultBodyLimit`], and graceful
+//! `GET /v1/status/:fn` route (piece-6) + the read-only reprint route
+//! `GET /v1/print/:fn` (receipt printing, slice A), a [`DefaultBodyLimit`], and graceful
 //! shutdown driven by the supervisor's shutdown `watch` (RS-2 piece-5b-i task
 //! set).
+//!
+//! **Print block (slice A).** `POST /v1/ingress/:source?print=1[&width=N]` adds `print`
+//! (and, only when it could not be built, `print_error`) to a success answer — first answer
+//! and replay alike — and to the X-report answer. It is built in [`ingress_post`] AFTER
+//! [`handle_command`] has returned: the write path has committed and released the register's
+//! lease by then (the lease is held inside `fiscalize`), so the block is a pure pool read of
+//! committed rows (`services::printable`), outside every transaction, with no network and no
+//! crypto. It never changes the status, `ok` or a fiscal field. A request without `print=1`
+//! is answered by exactly the code path it always was.
 //!
 //! **Router A** (`/v1/ingress/:source`): the front-end POSTs the
 //! [`CanonicalCommand`] JSON; `:source` (`webcheck`; `maria304` gated off until
@@ -38,11 +48,13 @@
 use std::sync::Arc;
 
 use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, Path, State};
-use axum::http::StatusCode;
+use axum::extract::{DefaultBodyLimit, Path, Query, State};
+use axum::http::{StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use chrono::NaiveDate;
+use prro_print::Width;
 use sqlx::SqlitePool;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
@@ -51,10 +63,12 @@ use crate::db::models::enums::Protocol;
 use crate::db::models::ids::{DriverId, RequestId};
 use crate::db::repositories::{fiscal_documents, node_state, offline_sessions};
 use crate::runtime::bindings::RegistryHandle;
+use crate::services::print_view::{NotPrintable, PrintViewError, Selector};
+use crate::services::printable::{self, PrintBlock, PrintBlockError, PrintSource};
 
 use super::dto::{
     request_id_to_string, CanonicalCommand, CanonicalErrorResponse, OfflineSessionInfo,
-    StatusResponse, SCHEMA_VERSION,
+    PrintResponse, StatusResponse, WithPrint, SCHEMA_VERSION,
 };
 use super::handler::{handle_command, IngressBody, IngressResponse};
 use super::seam::WritePathEntry;
@@ -114,6 +128,7 @@ pub fn router(state: IngressState) -> Router {
     Router::new()
         .route("/v1/ingress/:source", post(ingress_post))
         .route("/v1/status/:fn", get(status_get))
+        .route("/v1/print/:fn", get(print_get))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .with_state(state)
 }
@@ -280,6 +295,7 @@ pub async fn serve_unprovisioned(
 async fn ingress_post(
     State(state): State<IngressState>,
     Path(source): Path<String>,
+    uri: Uri,
     body: Bytes,
 ) -> Response {
     if !source_allowed(&source) {
@@ -331,7 +347,180 @@ async fn ingress_post(
     )
     .await;
 
-    into_axum_response(resp)
+    // Slice A: the print block only when `print=1` was asked — and only now, after the
+    // command has been answered (committed, the register's lease released).
+    match print_asked(&uri) {
+        None => into_axum_response(resp),
+        Some(width) => with_print(&state, resp, width).await,
+    }
+}
+
+/// What the query of `POST /v1/ingress/:source` asks of the print block. `None`: no block —
+/// the answer is exactly what it is without a query (no `print` pair, a `print` value other
+/// than `1`, `print` given twice, or a query that cannot be decoded: every parameter is
+/// ignored, as before slice A). `Some(Ok(width))`: a block, at `width` (`None` → the
+/// register's setting). `Some(Err(()))`: a block was asked at a width that is not one.
+fn print_asked(uri: &Uri) -> Option<Result<Option<Width>, ()>> {
+    let pairs = Query::<Vec<(String, String)>>::try_from_uri(uri)
+        .map(|q| q.0)
+        .unwrap_or_default();
+    if query_values(&pairs, "print") != ["1"] {
+        return None;
+    }
+    Some(match query_values(&pairs, "width").as_slice() {
+        [] => Ok(None),
+        [one] => printable::parse_width(one).map(Some).ok_or(()),
+        _ => Err(()),
+    })
+}
+
+/// Every value of `key` in a decoded query, in order.
+fn query_values<'a>(pairs: &'a [(String, String)], key: &str) -> Vec<&'a str> {
+    pairs
+        .iter()
+        .filter(|(k, _)| k == key)
+        .map(|(_, v)| v.as_str())
+        .collect()
+}
+
+/// The print block's three outcomes on an answer.
+enum Attached {
+    /// Nothing printable: no `print` field at all.
+    Absent,
+    Block(PrintBlock),
+    /// `"print": null` + `"print_error": <code>`.
+    Failed(&'static str),
+}
+
+impl Attached {
+    fn fields(self) -> (Option<Option<PrintBlock>>, Option<String>) {
+        match self {
+            Attached::Absent => (None, None),
+            Attached::Block(b) => (Some(Some(b)), None),
+            Attached::Failed(code) => (Some(None), Some(code.to_string())),
+        }
+    }
+}
+
+/// The block of `source` for an answer. Never fails the answer: a refusal is `Failed` with
+/// one warning in the log; a document kind with no printed form is `Absent`.
+async fn block_for_answer(
+    state: &IngressState,
+    source: &PrintSource,
+    width: Result<Option<Width>, ()>,
+) -> Attached {
+    let built = match width {
+        Ok(width) => {
+            printable::build(
+                &state.main_pool,
+                &state.secure_pool,
+                &state.listener_fn,
+                source,
+                width,
+                chrono::Utc::now(),
+            )
+            .await
+        }
+        Err(()) => {
+            tracing::warn!(
+                target: "prro::runtime::ingress",
+                fiscal_number = %state.listener_fn,
+                "print block: the width parameter is not a width; the answer goes without it"
+            );
+            return Attached::Failed("bad_width");
+        }
+    };
+    match built {
+        Ok(block) => Attached::Block(block),
+        Err(PrintBlockError::View(PrintViewError::NotPrintable(NotPrintable::Kind { .. }))) => {
+            Attached::Absent
+        }
+        Err(e) => {
+            tracing::warn!(
+                target: "prro::runtime::ingress",
+                fiscal_number = %state.listener_fn,
+                error = %e,
+                "print block could not be built; the answer goes without it"
+            );
+            Attached::Failed(e.code())
+        }
+    }
+}
+
+/// An answer with the print block asked for. The status and the answer's own fields are
+/// exactly those of [`into_axum_response`]; only `print` / `print_error` (and, for a Z,
+/// `report_xml`) are added. An error answer gets nothing.
+async fn with_print(
+    state: &IngressState,
+    resp: IngressResponse,
+    width: Result<Option<Width>, ()>,
+) -> Response {
+    let IngressResponse { http_status, body } = resp;
+    let status = StatusCode::from_u16(http_status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    match body {
+        IngressBody::Success(mut answer) => {
+            let mut attached = match printable::document_id_from_hex(&answer.document_id) {
+                Some(id) => {
+                    block_for_answer(state, &PrintSource::Stored(Selector::Id(id)), width).await
+                }
+                None => Attached::Failed("document_not_found"),
+            };
+            if let Attached::Block(block) = &attached {
+                // One identity: the number on the paper is the one the answer states
+                // (`dto::receipt_identity`), or there is no block.
+                if block.fiscal_id != answer.fiscal_id
+                    || block.issued_offline != answer.issued_offline
+                {
+                    tracing::warn!(
+                        target: "prro::runtime::ingress",
+                        fiscal_number = %state.listener_fn,
+                        document_id = %answer.document_id,
+                        "print block: its number differs from the answer's; the answer goes \
+                         without it"
+                    );
+                    attached = Attached::Failed("identity_mismatch");
+                } else if block.kind == "Z_REPORT" && answer.report_xml.is_none() {
+                    answer.report_xml = z_xml(state, &answer.document_id).await;
+                }
+            }
+            let (print, print_error) = attached.fields();
+            let wrapped = WithPrint {
+                answer: &answer,
+                print,
+                print_error,
+            };
+            (status, Json(wrapped)).into_response()
+        }
+        IngressBody::XReport(x) => {
+            let (print, print_error) = block_for_answer(state, &PrintSource::XReport, width)
+                .await
+                .fields();
+            let wrapped = WithPrint {
+                answer: &x,
+                print,
+                print_error,
+            };
+            (status, Json(wrapped)).into_response()
+        }
+        body @ IngressBody::Error(_) => into_axum_response(IngressResponse { http_status, body }),
+    }
+}
+
+/// A Z's stored XML for `report_xml`; `None` (with a warning) when it cannot be read.
+async fn z_xml(state: &IngressState, document_id_hex: &str) -> Option<String> {
+    let id = printable::document_id_from_hex(document_id_hex)?;
+    match printable::z_report_xml(&state.main_pool, id).await {
+        Ok(xml) => xml,
+        Err(e) => {
+            tracing::warn!(
+                target: "prro::runtime::ingress",
+                fiscal_number = %state.listener_fn,
+                error = %e,
+                "print block: the Z's XML could not be read; report_xml stays empty"
+            );
+            None
+        }
+    }
 }
 
 /// `GET /v1/status/:fn` (RS-2 piece-6) — read-only status for the WebCheck
@@ -357,14 +546,7 @@ async fn status_get(
     // when the LAN bearer/token-resolver lands, collapse 403/404 to one opaque
     // code, stop echoing the FN, and re-confirm the shim needs the ids.
     if requested_fn != state.listener_fn {
-        return adapter_error(
-            StatusCode::FORBIDDEN,
-            "FN_FORBIDDEN",
-            format!(
-                "this listener serves fn {:?}, not {requested_fn:?}",
-                state.listener_fn
-            ),
-        );
+        return fn_forbidden(&state.listener_fn, &requested_fn);
     }
 
     // The key's validity from the registry in force when the listener has one (it can be
@@ -384,6 +566,196 @@ async fn status_get(
             status_read_error(&state.listener_fn, what, &err)
         }
     }
+}
+
+/// CF1 — the answer of a read-only route (`status`, `print`) asked for another register's
+/// number than the listener's own: `403 FN_FORBIDDEN`.
+fn fn_forbidden(listener_fn: &str, requested_fn: &str) -> Response {
+    adapter_error(
+        StatusCode::FORBIDDEN,
+        "FN_FORBIDDEN",
+        format!("this listener serves fn {listener_fn:?}, not {requested_fn:?}"),
+    )
+}
+
+/// `GET /v1/print/:fn?<one selector>[&width=N]` (receipt printing, slice A) — the read-only
+/// reprint of a stored document, the X report of the open shift or a period report.
+///
+/// Selectors, exactly one group: `number=` (the printed fiscal or offline number), `doc=`
+/// (document id, 32 hex), `lnd=` (local number), `last=1` (latest printable sale / return),
+/// `last_z=1`, `x=1`, `period_from=YYYY-MM-DD&period_to=YYYY-MM-DD`. Other parameters are
+/// ignored. `200 {ok, schema_version, print}`; `400 BAD_SELECTOR` / `BAD_WIDTH`;
+/// `404 DOCUMENT_NOT_FOUND`; `409 DOCUMENT_NOT_ISSUED` (the builder's code in `print_error`).
+///
+/// The access posture of [`status_get`]: only the listener's own register (CF1: another
+/// number → `403 FN_FORBIDDEN`), pool-bound reads, no transaction, no lease, no write — no
+/// inbox row, no audit row.
+async fn print_get(
+    State(state): State<IngressState>,
+    Path(requested_fn): Path<String>,
+    uri: Uri,
+) -> Response {
+    if requested_fn != state.listener_fn {
+        return fn_forbidden(&state.listener_fn, &requested_fn);
+    }
+    let (source, width) = match reprint_request(&uri) {
+        Ok(r) => r,
+        Err((code, message)) => return adapter_error(StatusCode::BAD_REQUEST, code, message),
+    };
+    match printable::build(
+        &state.main_pool,
+        &state.secure_pool,
+        &state.listener_fn,
+        &source,
+        width,
+        chrono::Utc::now(),
+    )
+    .await
+    {
+        Ok(print) => (
+            StatusCode::OK,
+            Json(PrintResponse {
+                ok: true,
+                schema_version: SCHEMA_VERSION.to_string(),
+                print,
+            }),
+        )
+            .into_response(),
+        Err(e) => reprint_refused(&state.listener_fn, &e),
+    }
+}
+
+/// A reprint the builder refused, by kind of refusal; `print_error` = the builder's code.
+fn reprint_refused(fiscal_number: &str, e: &PrintBlockError) -> Response {
+    let (status, error_code) = match e {
+        PrintBlockError::View(PrintViewError::NotFound(_)) => {
+            (StatusCode::NOT_FOUND, "DOCUMENT_NOT_FOUND")
+        }
+        PrintBlockError::View(PrintViewError::NotPrintable(_)) => {
+            (StatusCode::CONFLICT, "DOCUMENT_NOT_ISSUED")
+        }
+        PrintBlockError::View(PrintViewError::InvertedPeriod) => {
+            (StatusCode::BAD_REQUEST, "BAD_SELECTOR")
+        }
+        PrintBlockError::View(PrintViewError::Unreadable(_)) | PrintBlockError::Layout(_) => {
+            tracing::error!(
+                target: "prro::runtime::ingress",
+                fiscal_number = %fiscal_number,
+                error = %e,
+                "reprint: the document cannot be printed"
+            );
+            (StatusCode::INTERNAL_SERVER_ERROR, "INTERNAL")
+        }
+    };
+    let body = CanonicalErrorResponse {
+        ok: false,
+        request_id: request_id_to_string(RequestId::new().as_bytes()),
+        schema_version: SCHEMA_VERSION.to_string(),
+        error_code: error_code.to_string(),
+        error_message: format!("nothing printed: {}", e.code()),
+        config_drift: false,
+    };
+    let wrapped = WithPrint {
+        answer: &body,
+        print: None,
+        print_error: Some(e.code().to_string()),
+    };
+    (status, Json(wrapped)).into_response()
+}
+
+/// The selector and width of a reprint request; `Err((code, message))` → `400`.
+fn reprint_request(
+    uri: &Uri,
+) -> Result<(PrintSource, Option<Width>), (&'static str, String)> {
+    const BAD: &str = "BAD_SELECTOR";
+    let pairs = Query::<Vec<(String, String)>>::try_from_uri(uri)
+        .map_err(|_| (BAD, "the query cannot be decoded".to_string()))?
+        .0;
+    let one = |key: &'static str| match query_values(&pairs, key).as_slice() {
+        [] => Ok(None),
+        [v] => Ok(Some(v.to_string())),
+        _ => Err((BAD, format!("`{key}` is given more than once"))),
+    };
+    let flag = |key: &'static str| -> Result<bool, (&'static str, String)> {
+        match one(key)?.as_deref() {
+            None => Ok(false),
+            Some("1") => Ok(true),
+            Some(_) => Err((BAD, format!("`{key}` takes the value 1"))),
+        }
+    };
+    let date = |key: &'static str, raw: &str| -> Result<NaiveDate, (&'static str, String)> {
+        (raw.len() == 10)
+            .then(|| NaiveDate::parse_from_str(raw, "%Y-%m-%d").ok())
+            .flatten()
+            .ok_or_else(|| (BAD, format!("`{key}` is not a date YYYY-MM-DD")))
+    };
+
+    let mut found: Vec<PrintSource> = Vec::new();
+    if let Some(n) = one("number")? {
+        let n = n.trim();
+        if n.is_empty() {
+            return Err((BAD, "`number` is empty".to_string()));
+        }
+        found.push(PrintSource::Stored(Selector::Number(n.to_string())));
+    }
+    if let Some(d) = one("doc")? {
+        let id = printable::document_id_from_hex(&d)
+            .ok_or_else(|| (BAD, "`doc` is not a document id (32 hex digits)".to_string()))?;
+        found.push(PrintSource::Stored(Selector::Id(id)));
+    }
+    if let Some(l) = one("lnd")? {
+        let lnd = (!l.is_empty() && l.len() <= 18 && l.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| l.parse::<i64>().ok())
+            .flatten()
+            .ok_or_else(|| (BAD, "`lnd` is not a local number".to_string()))?;
+        found.push(PrintSource::Stored(Selector::LocalNumber(lnd)));
+    }
+    if flag("last")? {
+        found.push(PrintSource::Stored(Selector::LastReceipt));
+    }
+    if flag("last_z")? {
+        found.push(PrintSource::Stored(Selector::LastZ));
+    }
+    if flag("x")? {
+        found.push(PrintSource::XReport);
+    }
+    match (one("period_from")?, one("period_to")?) {
+        (None, None) => {}
+        (Some(from), Some(to)) => found.push(PrintSource::Period {
+            from: date("period_from", &from)?,
+            to: date("period_to", &to)?,
+        }),
+        _ => {
+            return Err((
+                BAD,
+                "a period takes both `period_from` and `period_to`".to_string(),
+            ))
+        }
+    }
+    let source = match <[PrintSource; 1]>::try_from(found) {
+        Ok([source]) => source,
+        Err(_) => {
+            return Err((
+                BAD,
+                "give exactly one of number, doc, lnd, last, last_z, x, period_from+period_to"
+                    .to_string(),
+            ))
+        }
+    };
+    let width = match one("width")? {
+        None => None,
+        Some(raw) => Some(printable::parse_width(&raw).ok_or_else(|| {
+            (
+                "BAD_WIDTH",
+                format!(
+                    "`width` is a number of characters from {} to {}",
+                    Width::MIN,
+                    Width::MAX
+                ),
+            )
+        })?),
+    };
+    Ok((source, width))
 }
 
 /// When the signing key of `fiscal_number`'s primary operator expires, as the registry in
