@@ -165,7 +165,8 @@ pub enum Refused {
         stage: &'static str,
         reason: String,
     },
-    /// S4 — the latest document is not of this register and taxpayer. `found_*` — what the
+    /// S4 — the latest document is not of this register (its number differs; a differing
+    /// taxpayer number alone is only noted — [`TaxpayerDiffers`]). `found_*` — what the
     /// document names (bounded, `None` when the field is missing); `expected_*` — this
     /// register's configuration.
     TipForeignRegister {
@@ -381,6 +382,30 @@ pub struct Adopted {
     pub z_before: i64,
     pub z_after: i64,
     pub z_source: &'static str,
+    /// The latest document's taxpayer number differs from the register's configured one — not
+    /// a refusal (the question is asked by the register's number with its own key; the other
+    /// program writes the 12-digit VAT number there, or `0`), recorded and said in words.
+    pub taxpayer_differs: Option<TaxpayerDiffers>,
+}
+
+/// The latest document's taxpayer number (bounded, digits only; `None` — missing) and the
+/// register's configured one, when they differ.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaxpayerDiffers {
+    pub document: Option<String>,
+    pub configured: String,
+}
+
+impl TaxpayerDiffers {
+    /// What the operator reads.
+    pub fn message(&self) -> String {
+        format!(
+            "the latest document carries taxpayer number {}, this register is configured with {} \
+             — check that it is the same taxpayer",
+            self.document.as_deref().unwrap_or("<missing>"),
+            self.configured
+        )
+    }
 }
 
 /// What [`adopt`] found.
@@ -419,6 +444,8 @@ pub struct TipView {
 pub enum CheckOutcome {
     /// Passed; what was found.
     Ok(String),
+    /// Not a refusal, but worth the operator's look (the taxpayer number differs).
+    Note(String),
     /// The adoption would be refused for this.
     WouldRefuse(Refused),
     /// The question got no usable answer.
@@ -849,6 +876,7 @@ enum Plan {
         summary: Box<DocSummary>,
         seed: [u8; 32],
         data_sign_sha256: [u8; 32],
+        taxpayer_differs: Option<TaxpayerDiffers>,
     },
 }
 
@@ -876,14 +904,16 @@ fn plan(
         TipRead::Unreadable(refusal) => return Plan::Refuse(refusal),
         TipRead::Read(read) => read,
     };
-    // S4 — this register's and this taxpayer's document (compared on the raw fields).
-    let (fn_ok, tn_ok) = read.ours(fiscal_number, tax_number);
-    if !fn_ok || !tn_ok {
-        return Plan::Refuse(read.foreign(fiscal_number, tax_number));
-    }
-    // S6 — the latest document not an offline session's BEGIN.
+    // S6 — the latest document not an offline session's BEGIN — before S4, so a BEGIN is
+    // reported as the unfinished offline session it is, never as a foreign register.
     if read.summary.c_type.as_deref() == Some("109") {
         return Plan::Refuse(Refused::OfflineSessionOnServer);
+    }
+    // S4 — this register's document (its number, compared on the raw field). The taxpayer
+    // number is not a refusal: the other program writes the VAT number or `0` there.
+    let (fn_ok, _) = read.ours(fiscal_number, tax_number);
+    if !fn_ok {
+        return Plan::Refuse(read.foreign(fiscal_number, tax_number));
     }
     // S7 — already our seed.
     if facts.seed == Some(read.seed) {
@@ -893,6 +923,7 @@ fn plan(
         };
     }
     Plan::Adopt {
+        taxpayer_differs: read.taxpayer_differs(fiscal_number, tax_number),
         tip: read.tip,
         summary: Box::new(read.summary),
         seed: read.seed,
@@ -963,6 +994,15 @@ impl Read {
             self.summary.fiscal_number.as_deref() == Some(fiscal_number),
             self.summary.tn_digits.as_deref() == Some(our_tn.as_str()),
         )
+    }
+
+    /// The taxpayer numbers, when they differ (bounded).
+    fn taxpayer_differs(&self, fiscal_number: &str, tax_number: &str) -> Option<TaxpayerDiffers> {
+        let (_, tn_ok) = self.ours(fiscal_number, tax_number);
+        (!tn_ok).then(|| TaxpayerDiffers {
+            document: self.tip.tn_digits.clone(),
+            configured: bounded_number(tax_number),
+        })
     }
 
     /// S4's refusal: both pairs, bounded.
@@ -1183,6 +1223,7 @@ pub async fn adopt(
             summary,
             seed,
             data_sign_sha256,
+            taxpayer_differs,
         } => {
             write_adoption(
                 pool,
@@ -1195,6 +1236,7 @@ pub async fn adopt(
                 *summary,
                 seed,
                 data_sign_sha256,
+                taxpayer_differs,
                 opts,
             )
             .await
@@ -1350,6 +1392,7 @@ async fn write_adoption(
     summary: DocSummary,
     seed: [u8; 32],
     data_sign_sha256: [u8; 32],
+    taxpayer_differs: Option<TaxpayerDiffers>,
     opts: AdoptOptions,
 ) -> anyhow::Result<Adoption> {
     let fn_owned = fiscal_number.to_string();
@@ -1413,6 +1456,7 @@ async fn write_adoption(
                 z_before: z.before,
                 z_after: z.after,
                 z_source: z.source,
+                taxpayer_differs,
             };
             let payload = serde_json::json!({
                 "fiscal_number": fn_owned,
@@ -1436,6 +1480,12 @@ async fn write_adoption(
                     "lnd_at_write": facts.next_lnd,
                 },
                 "witness_written": adopted.witness_written,
+                // `null` when the taxpayer numbers are the same.
+                "taxpayer_differs": adopted.taxpayer_differs.as_ref().map(|t| serde_json::json!({
+                    "document": t.document,
+                    "configured": t.configured,
+                    "note": t.message(),
+                })),
                 "z_counter": z_json(z),
                 "mode_before": "ONLINE",
                 "mode_after": "ONLINE",
@@ -1545,9 +1595,9 @@ pub async fn dry_run(
         "envelope",
         "content",
         "fields",
+        "latest document kind",
         "register (FN)",
         "taxpayer (TN)",
-        "latest document kind",
     ];
     let doc = match &last {
         Err(not_asked) => {
@@ -1614,7 +1664,15 @@ pub async fn dry_run(
                                 shown(read.summary.ts.as_deref().map(bounded_number)),
                             )),
                         ));
-                        let (fn_ok, tn_ok) = read.ours(fiscal_number, tax_number);
+                        checks.push(line(
+                            "latest document kind",
+                            if read.summary.c_type.as_deref() == Some("109") {
+                                CheckOutcome::WouldRefuse(Refused::OfflineSessionOnServer)
+                            } else {
+                                CheckOutcome::Ok("not an offline session's BEGIN".to_string())
+                            },
+                        ));
+                        let (fn_ok, _) = read.ours(fiscal_number, tax_number);
                         let pair = |found: &Option<String>, ours: String| {
                             format!("{} = this register's {ours}", shown(found.clone()))
                         };
@@ -1631,18 +1689,12 @@ pub async fn dry_run(
                         ));
                         checks.push(line(
                             "taxpayer (TN)",
-                            if tn_ok {
-                                CheckOutcome::Ok(pair(&read.tip.tn_digits, bounded_number(tax_number)))
-                            } else {
-                                CheckOutcome::WouldRefuse(read.foreign(fiscal_number, tax_number))
-                            },
-                        ));
-                        checks.push(line(
-                            "latest document kind",
-                            if read.summary.c_type.as_deref() == Some("109") {
-                                CheckOutcome::WouldRefuse(Refused::OfflineSessionOnServer)
-                            } else {
-                                CheckOutcome::Ok("not an offline session's BEGIN".to_string())
+                            match read.taxpayer_differs(fiscal_number, tax_number) {
+                                None => CheckOutcome::Ok(pair(
+                                    &read.tip.tn_digits,
+                                    bounded_number(tax_number),
+                                )),
+                                Some(differs) => CheckOutcome::Note(differs.message()),
                             },
                         ));
                         DryDoc::Read(Box::new(read))

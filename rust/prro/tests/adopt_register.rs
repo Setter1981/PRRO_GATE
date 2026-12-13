@@ -1635,7 +1635,14 @@ async fn a_foreign_document_shows_both_pairs_bounded() {
         }
         other => panic!("{other:?}"),
     }
-    refuses(&report, "taxpayer (TN)", "ADOPT_TIP_FOREIGN_REGISTER");
+    assert!(
+        matches!(outcome_of(&report, "taxpayer (TN)"), CheckOutcome::Note(_)),
+        "a differing taxpayer number is a note: {report:#?}"
+    );
+    assert_eq!(
+        report.verdict,
+        DryRunVerdict::WouldRefuse(vec!["ADOPT_TIP_FOREIGN_REGISTER"])
+    );
 
     stand.answers(false, true);
     let result = stand.adopt(None).await;
@@ -1985,7 +1992,6 @@ async fn refused_when_the_latest_document_is_an_offline_begin() {
 async fn refused_when_the_latest_document_is_not_this_registers() {
     for foreign in [
         other_doc("4000000002", TN, 17, "<C T='0'></C>"),
-        other_doc(FN, "87654321", 17, "<C T='0'></C>"),
         b"<RQ V='1'><DAT DI='1'><C T='0'></C></DAT></RQ>".to_vec(),
     ] {
         let stand = register_with_history(&foreign).await;
@@ -1995,6 +2001,86 @@ async fn refused_when_the_latest_document_is_not_this_registers() {
 
         assert_refused(&stand, result, "ADOPT_TIP_FOREIGN_REGISTER").await;
     }
+}
+
+/// S4 is the register's number only: the other program writes the 12-digit VAT number into
+/// `<DAT TN>` when the taxpayer has one (or `ПН 0` on older shift opens); the adoption proceeds
+/// and records both numbers — the CRITICAL row, the command line's NOTE line, the dry run's
+/// `note`.
+#[tokio::test]
+async fn a_differing_taxpayer_number_is_noted_not_refused() {
+    let vat = "123456789012";
+    let other = other_doc(FN, vat, 17, "<C T='0'></C>");
+    let stand = register_with_history(&other).await;
+    stand.answers(false, true);
+    let report = stand.dry_run_with(stand.dps.as_ref(), None).await;
+    match outcome_of(&report, "taxpayer (TN)") {
+        CheckOutcome::Note(note) => assert_eq!(
+            note,
+            &format!(
+                "the latest document carries taxpayer number {vat}, this register is configured \
+                 with {TN} — check that it is the same taxpayer"
+            )
+        ),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(report.verdict, DryRunVerdict::WouldAdopt);
+
+    stand.answers(false, true);
+    let outcome = stand.adopt(None).await.expect("adopted");
+
+    let adopted = match &outcome {
+        AdoptRegisterOutcome::Adopted { adopted, .. } => adopted.clone(),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(adopted.adopted_seed, sha(&other));
+    let differs = adopted.taxpayer_differs.clone().expect("noted");
+    assert_eq!(
+        (differs.document.as_deref(), differs.configured.as_str()),
+        (Some(vat), TN)
+    );
+    let p = &stand.rows("REGISTER_ADOPTED_FROM_TAX_SERVICE").await[0].2;
+    assert_eq!(p["taxpayer_differs"]["document"], vat);
+    assert_eq!(p["taxpayer_differs"]["configured"], TN);
+    let printed = prro::operator_actions::report(
+        "adopt-register",
+        &Ok(prro::operator_actions::ActionOutcome::RegisterAdopted(outcome)),
+    );
+    assert_eq!(
+        printed.stdout[1],
+        format!("ADMIN_ADOPT_REGISTER NOTE {}", differs.message())
+    );
+
+    // `ПН 0`, as older versions wrote on shift opens: adopted too.
+    let zero = other_doc(FN, "0", 18, "<C T='100'></C>");
+    let stand = register_with_history(&zero).await;
+    stand.answers(false, true);
+    let adopted = stand.adopted(None).await;
+    assert_eq!(adopted.adopted_seed, sha(&zero));
+    assert_eq!(
+        adopted.taxpayer_differs.map(|t| t.document),
+        Some(Some("0".to_string()))
+    );
+
+    // The same taxpayer: nothing noted.
+    let same = register_with_history(&other_sale()).await;
+    same.answers(false, true);
+    assert_eq!(same.adopted(None).await.taxpayer_differs, None);
+    let p = &same.rows("REGISTER_ADOPTED_FROM_TAX_SERVICE").await[0].2;
+    assert_eq!(p["taxpayer_differs"], serde_json::Value::Null);
+}
+
+/// The BEGIN check comes before the register check: a BEGIN as the latest document — even one
+/// naming another register — is reported as an unfinished offline session, with its advice.
+#[tokio::test]
+async fn an_offline_begin_is_reported_as_such_before_the_register_check() {
+    let begin = other_doc("4000000002", TN, 17, "<C T='109'></C>");
+    let stand = register_with_history(&begin).await;
+    stand.answers(false, true);
+
+    let result = stand.adopt(None).await;
+
+    assert_refused(&stand, result, "ADOPT_OFFLINE_SESSION_ON_SERVER").await;
 }
 
 /// S3 — the latest document's signed content cannot be read.

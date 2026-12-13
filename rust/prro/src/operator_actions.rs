@@ -516,7 +516,7 @@ pub fn report(command: &str, result: &Result<ActionOutcome, AdminError>) -> Acti
             adopted,
         }) => {
             use crate::services::write_path::types::hex_encode_lower as hex;
-            ok(vec![format!(
+            let mut lines = vec![format!(
                 "ADMIN_ADOPT_REGISTER OK fiscal_number={fiscal_number} dps_last_chk_id={} \
                  tip={} adopted_seed={} previous_seed={} witness_written={} \
                  next_z_report_number={} z_source={}",
@@ -530,7 +530,11 @@ pub fn report(command: &str, result: &Result<ActionOutcome, AdminError>) -> Acti
                 adopted.witness_written,
                 adopted.z_after,
                 adopted.z_source,
-            )])
+            )];
+            if let Some(differs) = &adopted.taxpayer_differs {
+                lines.push(format!("ADMIN_ADOPT_REGISTER NOTE {}", differs.message()));
+            }
+            ok(lines)
         }
         ActionOutcome::RegisterAdopted(AdoptRegisterOutcome::AlreadyInStep {
             fiscal_number,
@@ -589,6 +593,7 @@ fn dry_run_report(
     for check in &report.checks {
         lines.push(match &check.outcome {
             CheckOutcome::Ok(found) => format!("  {}: ok — {found}", check.check),
+            CheckOutcome::Note(note) => format!("  {}: note — {note}", check.check),
             CheckOutcome::WouldRefuse(refusal) => format!(
                 "  {}: would refuse ({}): {}",
                 check.check,

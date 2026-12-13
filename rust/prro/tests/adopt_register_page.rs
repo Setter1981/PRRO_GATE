@@ -57,8 +57,13 @@ impl RawSigner for StubRawSigner {
 
 /// The other program's last document — its Z report No. 41 — as the tax service returns it.
 fn other_z_signed() -> Vec<u8> {
+    other_z_signed_with_tn(TN)
+}
+
+/// [`other_z_signed`] with `tn` in `<DAT TN>` (the other program writes the VAT number there).
+fn other_z_signed_with_tn(tn: &str) -> Vec<u8> {
     let xml = format!(
-        "<RQ V='1'><DAT FN='{FN}' TN='{TN}' DI='9' ZN='41' V='1'><Z NO='41'></Z>\
+        "<RQ V='1'><DAT FN='{FN}' TN='{tn}' DI='9' ZN='41' V='1'><Z NO='41'></Z>\
          <TS>20261212200000</TS></DAT><MAC>ab</MAC></RQ>"
     );
     let signer = StubRawSigner;
@@ -605,6 +610,33 @@ async fn every_answer_reads_in_plain_words() {
         "{}",
         r.body
     );
+    service.stop().await;
+}
+
+/// The latest document carries the taxpayer's VAT number: adopted, and the page says to check
+/// that it is the same taxpayer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_page_notes_a_differing_taxpayer_number() {
+    let stand = adoptable().await;
+    let dps = scripted();
+    answers(&dps, false, latest(other_z_signed_with_tn("123456789012")));
+    let service = Service::start_with_dps(&stand, false, dps.clone()).await;
+    let router = service.admin_router();
+    let (cookie, csrf) = sign_in(&router).await;
+
+    let r = press(&router, &cookie, &csrf, &[], true).await;
+
+    assert_eq!(r.status.as_u16(), 200, "{}", r.body);
+    assert!(
+        r.body.contains(
+            "Тепер можна відкривати зміну. Зверніть увагу: в останньому документі податковий \
+             номер 123456789012, а каса налаштована з номером 12345678 — перевірте, що це той \
+             самий платник."
+        ),
+        "{}",
+        r.body
+    );
+    assert!(seed(&stand).await.is_some());
     service.stop().await;
 }
 

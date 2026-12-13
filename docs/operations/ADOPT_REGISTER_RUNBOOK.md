@@ -101,7 +101,18 @@ The real run stops at the first refusal; use the dry run to see all of them.
 | `ADOPT_SHIFT_OPEN_ON_SERVER` | The tax service has a shift open: close it with a Z report in the program that opened it, then adopt. |
 | `ADOPT_OFFLINE_SESSION_ON_SERVER` | The other program's offline session is unfinished: let it deliver its documents and close the session first. |
 | `ADOPT_TIP_UNREADABLE` | The latest document could not be read (the step is named: envelope or content): report it; do not trade. |
-| `ADOPT_TIP_FOREIGN_REGISTER` | The latest document names another register or taxpayer (both pairs are shown): check the key, the tax-service address (test or production) and the register number. |
+| `ADOPT_TIP_FOREIGN_REGISTER` | The latest document names another register number (both register / taxpayer pairs are shown): check the key, the tax-service address (test or production) and the register number. |
+
+The checks on the latest document run in this order: readable, an offline session's BEGIN
+(`ADOPT_OFFLINE_SESSION_ON_SERVER` — never reported as a foreign register), the register number.
+
+**The taxpayer number is not a refusal.** The latest document's taxpayer number may be the
+EDRPOU code, a personal tax number, or the 12-digit VAT number (the other program writes the
+VAT number when the taxpayer has one; older versions wrote `0` on shift opens and offline
+BEGINs). When it differs from the register's configured number the adoption proceeds; both
+numbers are recorded in the CRITICAL row, the command line prints an
+`ADMIN_ADOPT_REGISTER NOTE …` line, the page says it in words, and the dry run shows it as a
+`note`. Check that it is the same taxpayer.
 
 ## 6. The Z number
 
@@ -116,7 +127,7 @@ CRITICAL row); without a number nothing is written.
 
 | Event | Severity | When |
 |---|---|---|
-| `REGISTER_ADOPTED_FROM_TAX_SERVICE` | CRITICAL | adopted: the address asked, the document's id, kind, numbers and time, the old and new seed, the Z counter before / after / source, the tax service's status |
+| `REGISTER_ADOPTED_FROM_TAX_SERVICE` | CRITICAL | adopted: the address asked, the document's id, kind, numbers and time, the old and new seed, the Z counter before / after / source, the tax service's status, and both taxpayer numbers when they differ |
 | `REGISTER_ADOPT_Z_COUNTER_RAISED` | CRITICAL | already in step or genesis, only the Z number raised: before, after, source, the address |
 | `REGISTER_ADOPT_REFUSED` | WARNING | a refusal: its code and what was found |
 | `REGISTER_ADOPT_NOT_ASKED` | WARNING | a question not answered: which one, the class (`TRANSPORT`, `REFUSED_BY_SERVER`, `UNUSABLE_ANSWER`), the error, the address |
@@ -136,6 +147,12 @@ numbers echoed from the other program's document are cut to digits only, at most
 - The seed is taken from the tax service's latest document as it is: if that document was not
   the end of the other program's chain, the first shift open is refused again (`-12`) — rule it
   not accepted and report it.
+- If the other program writes to the register again after the adoption, the gateway's next
+  document is refused with `-12`. The way out is to adopt again, after the other program's Z
+  report (rule the refused document not accepted first, as in section 1). Today this works
+  only while the gateway has issued no document of the register: once it has, adoption
+  refuses (`ADOPT_LEDGER_HAS_ISSUED_DOCUMENTS`) — do not let two programs write to one
+  register.
 - The command-line run with the service stopped opens the tax-service channel the way the
   service does; when the address cannot be reached that writes the channel's own
   `SUPERVISOR_DPS_UNREACHABLE_AT_BOOT` row (also in a dry run).

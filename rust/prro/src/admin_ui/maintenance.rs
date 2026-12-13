@@ -849,8 +849,18 @@ fn outcome_text(outcome: &ActionOutcome) -> (Tone, String) {
             Tone::Ok,
             format!(
                 "Касу прийнято з ДПС: ланцюжок підписів продовжено від останнього документа в \
-                 ДПС ({}). Номер наступного Z-звіту: {}. Тепер можна відкривати зміну.",
-                adopted.dps_last_chk_id, adopted.z_after
+                 ДПС ({}). Номер наступного Z-звіту: {}. Тепер можна відкривати зміну.{}",
+                adopted.dps_last_chk_id,
+                adopted.z_after,
+                match &adopted.taxpayer_differs {
+                    None => String::new(),
+                    Some(t) => format!(
+                        " Зверніть увагу: в останньому документі податковий номер {}, а каса \
+                         налаштована з номером {} — перевірте, що це той самий платник.",
+                        t.document.as_deref().unwrap_or("(немає)"),
+                        t.configured
+                    ),
+                }
             ),
         ),
         ActionOutcome::RegisterAdopted(AdoptRegisterOutcome::AlreadyInStep {
