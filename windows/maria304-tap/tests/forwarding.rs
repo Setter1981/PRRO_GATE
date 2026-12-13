@@ -494,7 +494,8 @@ fn the_grace_leaves_a_healthy_idle_session_alone() {
     drop(dev);
     assert!(tap.wait_idle(DEADLINE));
     tap.stop();
-    let close = &events(&spool_lines(spool.path()), "close")[0]["detail"];
+    let lines = spool_lines(spool.path());
+    let close = &events(&lines, "close")[0]["detail"];
     assert_eq!(close["reason"], "client_closed");
     assert_eq!(close["closed_after_grace"], false);
 }
@@ -535,7 +536,8 @@ fn the_grace_starts_again_with_every_byte_the_other_side_sends() {
     assert!(got == expected, "the long answer was cut");
     assert!(tap.wait_idle(DEADLINE));
     tap.stop();
-    let close = &events(&spool_lines(spool.path()), "close")[0]["detail"];
+    let lines = spool_lines(spool.path());
+    let close = &events(&lines, "close")[0]["detail"];
     assert_eq!(close["closed_after_grace"], false);
     assert_eq!(close["d2c_bytes"], 100 * u64::from(pieces));
 }
