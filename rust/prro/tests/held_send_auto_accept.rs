@@ -2203,6 +2203,24 @@ async fn r9_authorize_resend_refuses_outside_a_resting_hold() {
         .await
         .unwrap();
     assert!(authorize(app.db(), res, stored, max).await.is_ok());
+    // The document no longer rests SENDING (the reservation still pending and active).
+    for state in ["ERROR_RETRYABLE", "SENDING"] {
+        sqlx::query("UPDATE fiscal_documents SET state = ? WHERE fiscal_number = ? AND lnd = 2")
+            .bind(state)
+            .bind(FN)
+            .execute(app.db())
+            .await
+            .unwrap();
+        let permitted = authorize(app.db(), res, stored, max).await;
+        if state == "SENDING" {
+            assert!(permitted.is_ok(), "{permitted:?}");
+        } else {
+            assert!(
+                matches!(permitted, Err(ResendRefused::NotHeld)),
+                "{permitted:?}"
+            );
+        }
+    }
     // A newer generation (the reservation is no longer the current authority).
     sqlx::query(
         "UPDATE node_state SET delivery_generation = delivery_generation + 1 \
