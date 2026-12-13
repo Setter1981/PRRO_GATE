@@ -1417,7 +1417,7 @@ async fn write_adoption(
             let payload = serde_json::json!({
                 "fiscal_number": fn_owned,
                 "asked_by": "operator",
-                "endpoint": endpoint_owned.as_ref().map(|_| "CANARY"),
+                "endpoint": endpoint_owned,
                 "dps_last_chk_id": adopted.dps_last_chk_id,
                 "adopted_seed": hex_lower(&adopted.adopted_seed),
                 "previous_seed": adopted.previous_seed.as_ref().map(|s| hex_lower(&s[..])),
