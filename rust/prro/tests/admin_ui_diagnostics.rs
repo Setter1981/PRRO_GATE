@@ -780,8 +780,7 @@ async fn a_live_check_with_one_answer_says_the_tax_service_is_reachable() {
         &text,
         "  Останній документ у ДПС: не вдалося прочитати — немає з'єднання з ДПС",
     );
-    let payload: serde_json::Value =
-        serde_json::from_str(&audit_rows(s.db()).await[0].1).unwrap();
+    let payload: serde_json::Value = serde_json::from_str(&audit_rows(s.db()).await[0].1).unwrap();
     assert_eq!(payload["reachable"], true);
 }
 
