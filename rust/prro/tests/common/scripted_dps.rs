@@ -461,7 +461,7 @@ impl PeerInner {
             "OFFLINE_SESSION_END" => s.session_open = false,
             _ => {}
         }
-        if !facts.code.is_empty() {
+        if facts.code.is_empty() {
             s.used_codes.insert(facts.code.clone());
         }
         if facts.signer.is_some() {
