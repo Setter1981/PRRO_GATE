@@ -132,7 +132,7 @@ pub async fn submit_authorized(
 ///
 /// Returns the tax service's answer as is. Nothing here touches the ledger: the caller records the
 /// attempt (`stage_send::resend_held`) and judges the answer (`held_resolution`).
-pub async fn resubmit_held(
+pub(crate) async fn resubmit_held(
     channel: &dyn DpsChannel,
     port_binding: &DpsProtocolBinding,
     permit: ResendPermit,
@@ -161,4 +161,17 @@ pub async fn resubmit_held(
     // 3. The wire. The permit was moved in and dies here: it cannot reach the wire twice.
     let (answer, _observation) = wire(channel, envelope).await;
     Ok(answer)
+}
+
+/// [`resubmit_held`] for integration tests (the crate's `*_for_testing` seam pattern). Production
+/// code calls [`resubmit_held`] only from `stage_send::resend_held` (pinned by
+/// `tests/s7_p2_2_sole_seam.rs`).
+#[cfg(any(test, feature = "test-support"))]
+pub async fn resubmit_held_for_testing(
+    channel: &dyn DpsChannel,
+    port_binding: &DpsProtocolBinding,
+    permit: ResendPermit,
+    envelope: CheckEnvelope,
+) -> Result<Result<CheckAck, DpsError>, SubmitRefused> {
+    resubmit_held(channel, port_binding, permit, envelope).await
 }

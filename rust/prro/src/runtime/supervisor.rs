@@ -1566,6 +1566,24 @@ impl HeldProbeBackoff {
     }
 }
 
+/// Whether one resolver pass puts the register on the five-minute backoff: a failed probe, or a
+/// resend (E1a) that got no answer or a refusal — the link or the tax service is not taking it now,
+/// and asking every minute would only add load. Every other outcome (including "too soon", which
+/// already says when to come back) keeps the one-minute cadence.
+fn held_outcome_backs_off(
+    outcome: &crate::services::reconciliation::held_resolution::HeldOutcome,
+) -> bool {
+    use crate::services::reconciliation::held_resolution::{HeldOutcome, KeepReason};
+    matches!(
+        outcome,
+        HeldOutcome::Kept(
+            KeepReason::Indeterminate { .. }
+                | KeepReason::ResendUnanswered { .. }
+                | KeepReason::ResendRefused { .. }
+        )
+    )
+}
+
 async fn held_probe_tick(
     app: &App,
     registry: &BindingsRegistry,
@@ -1574,7 +1592,6 @@ async fn held_probe_tick(
     backoff: &mut HeldProbeBackoff,
 ) {
     use crate::services::reconciliation::held_evidence_probe::HELD_PROBE_TICK_INTERVAL;
-    use crate::services::reconciliation::held_resolution::{HeldOutcome, KeepReason};
     for fn_id in fn_ids {
         // F2: bail BETWEEN FNs so shutdown is honored promptly.
         if *shutdown.borrow() {
@@ -1605,15 +1622,9 @@ async fn held_probe_tick(
         };
         match app.resolve_held_for_fn(fn_id, &view).await {
             Ok(Some(resolution)) => {
-                // A failed probe, or a resend (E1a) that got no answer: the link is down — wait.
                 backoff.record(
                     fn_id,
-                    matches!(
-                        resolution.outcome,
-                        HeldOutcome::Kept(
-                            KeepReason::Indeterminate { .. } | KeepReason::ResendUnanswered { .. }
-                        )
-                    ),
+                    held_outcome_backs_off(&resolution.outcome),
                     tokio::time::Instant::now(),
                     HELD_PROBE_TICK_INTERVAL,
                 );
@@ -2275,6 +2286,38 @@ async fn probe_tick(
 mod held_probe_backoff_tests {
     use super::HeldProbeBackoff;
     use std::time::Duration;
+
+    /// Which resolver outcomes back off: the failed probe and the resend that got no answer or a
+    /// refusal — nothing else (a too-soon pass, a kept predecessor, an acceptance keep the minute).
+    #[test]
+    fn only_a_failed_probe_or_an_unanswered_or_refused_resend_backs_off() {
+        use crate::services::reconciliation::held_resolution::{HeldOutcome, KeepReason};
+        let backs_off = |r: KeepReason| super::held_outcome_backs_off(&HeldOutcome::Kept(r));
+        assert!(backs_off(KeepReason::Indeterminate { reason: "t".into() }));
+        assert!(backs_off(KeepReason::ResendUnanswered { detail: "t".into() }));
+        assert!(backs_off(KeepReason::ResendRefused {
+            code: Some(-3),
+            detail: "ERROR_SAVE".into()
+        }));
+        for r in [
+            KeepReason::ResendTooSoon { wait_secs: 10 },
+            KeepReason::ResendAttemptsSpent { used: 3 },
+            KeepReason::ResendNotPermitted { why: "x".into() },
+            KeepReason::Predecessor {
+                actual_id: "1".into(),
+            },
+            KeepReason::NoChecks,
+            KeepReason::DuplicateNotShown {
+                after: Box::new(KeepReason::NoChecks),
+            },
+        ] {
+            assert!(!backs_off(r.clone()), "{r:?}");
+        }
+        assert!(!super::held_outcome_backs_off(&HeldOutcome::Accepted {
+            server_fiscal_no: "1".into(),
+            document_state: "ACK".into(),
+        }));
+    }
 
     #[test]
     fn a_failed_probe_waits_out_exactly_the_interval_and_a_good_one_clears_it() {

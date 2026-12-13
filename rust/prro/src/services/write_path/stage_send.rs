@@ -2039,6 +2039,9 @@ async fn run_one_attempt(
 pub enum ResendVerdict {
     /// No wire call: the document has used its wire attempts (the first send included).
     AttemptsSpent { used: i64 },
+    /// No wire call, nothing recorded: the previous attempt may still be in flight at the tax
+    /// service; the next pass after `wait_secs` may resend.
+    TooSoon { wait_secs: i64 },
     /// No wire call: the permit (or what it is built from) was refused — `why` says which.
     NotPermitted { why: String },
     /// The tax service took the resend and answered with its id.
@@ -2057,6 +2060,7 @@ impl ResendVerdict {
     fn as_str(&self) -> &'static str {
         match self {
             Self::AttemptsSpent { .. } => "AttemptsSpent",
+            Self::TooSoon { .. } => "TooSoon",
             Self::NotPermitted { .. } => "NotPermitted",
             Self::Accepted { .. } => "Accepted",
             Self::AlreadyHeld => "AlreadyHeld",
@@ -2177,6 +2181,7 @@ pub(crate) async fn resend_held(
     dps_channel: &dyn DpsChannel,
     reservation_id: ReservationId,
     max_wire_attempts: i64,
+    min_gap_secs: i64,
 ) -> anyhow::Result<ResendVerdict> {
     use crate::services::reconciliation::held_resolution::{
         HELD_RESEND_BYTES_DIFFER_EVENT, HELD_RESEND_INTENT_EVENT, HELD_RESEND_RESULT_EVENT,
@@ -2239,12 +2244,16 @@ pub(crate) async fn resend_held(
                 reservation_id,
                 &envelope_hash,
                 max_wire_attempts,
+                min_gap_secs,
             )
             .await
             {
                 Ok(p) => p,
                 Err(ResendRefused::AttemptsSpent { used, .. }) => {
                     return Ok(ResendPre::Refused(ResendVerdict::AttemptsSpent { used }))
+                }
+                Err(ResendRefused::TooSoon { wait_secs }) => {
+                    return Ok(ResendPre::Refused(ResendVerdict::TooSoon { wait_secs }))
                 }
                 Err(ResendRefused::BytesDiffer) => {
                     // Different bytes for the same local number must never reach the wire; the
@@ -2287,19 +2296,9 @@ pub(crate) async fn resend_held(
                     }))
                 }
             };
+            // The permit already recorded the attempt (its trace row) in this transaction.
             let wire_attempt = permit.wire_attempt();
-            let attempt_no = transport_trace::allocate_and_insert_tx(
-                tx,
-                doc,
-                NewAttempt {
-                    backend_profile_id: inputs.backend_profile_id.clone(),
-                    transport_profile_id: inputs.transport_profile_id.clone(),
-                    request_envelope_sha256: envelope_hash,
-                    // A real submit of the same bytes, not a probe: it spends the budget.
-                    is_probe: false,
-                },
-            )
-            .await?;
+            let attempt_no = permit.attempt_no();
             let payload = serde_json::json!({
                 "reservation_id": entity,
                 "document_id": hex32(doc.as_bytes()),
@@ -2396,9 +2395,16 @@ pub(crate) async fn resend_held(
         ResendVerdict::Unanswered { detail } => (None, None, Some(detail.clone())),
         _ => (completion.server_status_code, None, None),
     };
+    // A `-12` naming a tip that is NOT ours: the tax service's chain ends somewhere we do not know.
+    let foreign_tip = store.is_some() && !matches!(verdict, ResendVerdict::AlreadyHeld);
     let severity = match &verdict {
         ResendVerdict::Accepted { .. } | ResendVerdict::AlreadyHeld => Severity::Info,
+        _ if foreign_tip => Severity::Critical,
         _ => Severity::Warning,
+    };
+    let accepted_id = match &verdict {
+        ResendVerdict::Accepted { server_fiscal_no } => Some(server_fiscal_no.clone()),
+        _ => None,
     };
     let payload = serde_json::json!({
         "reservation_id": reservation_hex,
@@ -2412,6 +2418,7 @@ pub(crate) async fn resend_held(
         "text": text,
     })
     .to_string();
+    let reservation_hex_for_log = reservation_hex.clone();
     with_immediate(pool, move |tx| {
         Box::pin(async move {
             let rows = transport_trace::complete_tx(tx, doc, attempt_no, completion).await?;
@@ -2434,7 +2441,20 @@ pub(crate) async fn resend_held(
             Ok::<_, anyhow::Error>(())
         })
     })
-    .await?;
+    .await
+    .inspect_err(|e| {
+        // The tax service's id must not be lost with the failed write: the hold stays and the next
+        // pass reads it from `lastChk`, but the log keeps it for the operator meanwhile.
+        if let Some(id) = &accepted_id {
+            tracing::error!(
+                target: "prro::services::write_path::stage_send",
+                reservation_id = %reservation_hex_for_log,
+                server_fiscal_no = %id,
+                error = %e,
+                "held resend ACCEPTED by the tax service, but recording the answer failed"
+            );
+        }
+    })?;
 
     Ok(verdict)
 }

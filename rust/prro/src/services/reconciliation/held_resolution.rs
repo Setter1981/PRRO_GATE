@@ -109,6 +109,13 @@ pub const HELD_RESOLVER_ACTOR: &str = "system:held-resolver";
 /// that the resolver goes on with `lastChk` only.
 pub const HELD_RESEND_MAX_WIRE_ATTEMPTS: i64 = 3;
 
+/// Slice E1a — the least time between a document's newest wire attempt (its wire start) and the
+/// next one, or an operator's "not accepted" after a resend: the longest per-call `send_chk`
+/// deadline production can run with (`config::DPS_REQUEST_TIMEOUT_MAX_SECONDS`, the clamp ceiling
+/// of `[supervisor.dps] request_timeout_seconds`) plus one minute. Before that the previous attempt
+/// may still be in flight at the tax service, and two concurrent copies were never observed live.
+pub const HELD_RESEND_MIN_GAP_SECS: i64 = crate::config::DPS_REQUEST_TIMEOUT_MAX_SECONDS as i64 + 60;
+
 /// Audit `event_type`, written BEFORE a resend's wire call (with its trace row).
 pub const HELD_RESEND_INTENT_EVENT: &str = "HELD_RESEND_INTENT";
 
@@ -120,7 +127,8 @@ pub const HELD_RESEND_RESULT_EVENT: &str = "HELD_RESEND_RESULT";
 pub const HELD_RESEND_BYTES_DIFFER_EVENT: &str = "HELD_RESEND_BYTES_DIFFER";
 
 /// The document types this slice resolves. Explicit, so a new type is out until someone puts it in.
-const AUTO_RESOLVABLE_DOC_TYPES: &[&str] = &[
+/// One definition: the resend permit (`delivery_reservation::authorize_resend`) refuses the rest.
+pub(crate) const AUTO_RESOLVABLE_DOC_TYPES: &[&str] = &[
     "SELL",
     "RETURN",
     "SERVICE_IN",
@@ -129,7 +137,7 @@ const AUTO_RESOLVABLE_DOC_TYPES: &[&str] = &[
 ];
 
 /// The NC-03 marker: boot rebuilt the register's `node_state` around this reservation. Operator-only.
-const NC03_RESTORED_EVENT: &str = "BOOT_LEDGER_WITHOUT_NODE_STATE_RESERVATION_RESTORED";
+pub(crate) const NC03_RESTORED_EVENT: &str = "BOOT_LEDGER_WITHOUT_NODE_STATE_RESERVATION_RESTORED";
 
 /// What the tax service's latest check says about the held document.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -167,6 +175,9 @@ pub enum KeepReason {
     ResendAttemptsSpent { used: i64 },
     /// E1a: the latest check was the predecessor, but no resend was permitted (why: `why`).
     ResendNotPermitted { why: String },
+    /// E1a: the latest check was the predecessor, but the newest attempt may still be in flight;
+    /// a pass after `wait_secs` may resend.
+    ResendTooSoon { wait_secs: i64 },
 }
 
 /// The pure verdict. `held_unsigned_xml_sha256` is the held document's content hash (H),
@@ -241,6 +252,11 @@ pub enum HeldOutcome {
 pub struct HeldResolution {
     pub evidence: HeldEvidence,
     pub outcome: HeldOutcome,
+    /// E1a: the held document's real wire attempts after this pass (the first send included), of
+    /// [`HELD_RESEND_MAX_WIRE_ATTEMPTS`].
+    pub wire_attempts: i64,
+    /// E1a: the verdict of the hold's latest `HELD_RESEND_RESULT`, if it was ever resent.
+    pub last_resend_verdict: Option<String>,
 }
 
 /// One resolution attempt for a register. The caller holds the register's write lease
@@ -259,7 +275,26 @@ pub async fn resolve_held_for_fn(
         return Ok(None);
     };
     let outcome = resolve_observed(pool, view, fiscal_number, &evidence, &probe).await?;
-    Ok(Some(HeldResolution { evidence, outcome }))
+    // What the operator needs next to the verdict: attempts used, and what the last resend got.
+    // ordering-justified: `audit_id` is the rowid alias — unique, so "latest" has one winner.
+    let (wire_attempts, last_resend_verdict): (i64, Option<String>) = sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM transport_trace tt \
+                   JOIN delivery_reservation dr ON dr.document_id = tt.document_id \
+                  WHERE lower(hex(dr.reservation_id)) = ? AND tt.is_probe = 0), \
+                (SELECT json_extract(event_payload_json, '$.verdict') FROM audit_log \
+                  WHERE event_type = ? AND entity_id = ? ORDER BY audit_id DESC LIMIT 1)",
+    )
+    .bind(&evidence.reservation_id_hex)
+    .bind(HELD_RESEND_RESULT_EVENT)
+    .bind(&evidence.reservation_id_hex)
+    .fetch_one(pool)
+    .await?;
+    Ok(Some(HeldResolution {
+        evidence,
+        outcome,
+        wire_attempts,
+        last_resend_verdict,
+    }))
 }
 
 async fn resolve_observed(
@@ -272,30 +307,16 @@ async fn resolve_observed(
     // Re-read the hold with what the verdict needs: the same predicate the probe used, shared with
     // the resend permit (`authorize_resend`).
     #[allow(clippy::type_complexity)]
-    let row: Option<(
-        Vec<u8>,
-        Vec<u8>,
-        String,
-        Option<Vec<u8>>,
-        Option<Vec<u8>>,
-        Option<i64>,
-    )> = sqlx::query_as(&format!(
-        "SELECT dr.reservation_id, fd.document_id, fd.doc_type, fd.unsigned_xml_sha256, \
-                fd.previous_hash, fd.offline_fiscal_no \
-         {HELD_TRANSIENT_HOLD_FROM_WHERE} AND dr.fiscal_number = ? LIMIT 1"
-    ))
-    .bind(fiscal_number)
-    .fetch_optional(pool)
-    .await?;
-    let Some((
-        reservation_blob,
-        doc_blob,
-        doc_type,
-        unsigned_sha,
-        previous_hash,
-        offline_fiscal_no,
-    )) = row
-    else {
+    let row: Option<(Vec<u8>, Vec<u8>, String, Option<Vec<u8>>, Option<Vec<u8>>)> =
+        sqlx::query_as(&format!(
+            "SELECT dr.reservation_id, fd.document_id, fd.doc_type, fd.unsigned_xml_sha256, \
+                    fd.previous_hash \
+             {HELD_TRANSIENT_HOLD_FROM_WHERE} AND dr.fiscal_number = ? LIMIT 1"
+        ))
+        .bind(fiscal_number)
+        .fetch_optional(pool)
+        .await?;
+    let Some((reservation_blob, doc_blob, doc_type, unsigned_sha, previous_hash)) = row else {
         return Ok(HeldOutcome::NotEligible {
             why: "the hold no longer rests",
         });
@@ -345,16 +366,7 @@ async fn resolve_observed(
         // E1a: the tax service shows its latest check is our predecessor — it does not hold the
         // held document. Only this reason earns a resend.
         Decision::Keep(KeepReason::Predecessor { .. }) => {
-            match resend_arm(
-                pool,
-                view,
-                reservation_id,
-                &h,
-                previous_hash.as_deref(),
-                offline_fiscal_no,
-            )
-            .await?
-            {
+            match resend_arm(pool, view, reservation_id, &h, previous_hash.as_deref()).await? {
                 Ok(accepted) => accepted,
                 Err(reason) => return Ok(HeldOutcome::Kept(reason)),
             }
@@ -407,19 +419,15 @@ async fn resend_arm(
     reservation_id: ReservationId,
     held_unsigned_xml_sha256: &[u8; 32],
     held_previous_hash: Option<&[u8]>,
-    offline_fiscal_no: Option<i64>,
 ) -> anyhow::Result<Result<(String, &'static str), KeepReason>> {
-    // The origin gate: an offline-origin document is the drain's (slice E2 lifts this).
-    if offline_fiscal_no.is_some() {
-        return Ok(Err(KeepReason::ResendNotPermitted {
-            why: "offline-origin document: its resend is not in this slice".into(),
-        }));
-    }
+    // The scope gates (document type, online origin, NC-03) live in the permit itself
+    // (`delivery_reservation::authorize_resend`), so every caller of `resend_held` meets them.
     let verdict = stage_send::resend_held(
         pool,
         view.dps,
         reservation_id,
         HELD_RESEND_MAX_WIRE_ATTEMPTS,
+        HELD_RESEND_MIN_GAP_SECS,
     )
     .await?;
     Ok(match verdict {
@@ -440,6 +448,7 @@ async fn resend_arm(
         ResendVerdict::Unanswered { detail } => Err(KeepReason::ResendUnanswered { detail }),
         ResendVerdict::Refused { code, detail } => Err(KeepReason::ResendRefused { code, detail }),
         ResendVerdict::AttemptsSpent { used } => Err(KeepReason::ResendAttemptsSpent { used }),
+        ResendVerdict::TooSoon { wait_secs } => Err(KeepReason::ResendTooSoon { wait_secs }),
         ResendVerdict::NotPermitted { why } => Err(KeepReason::ResendNotPermitted { why }),
     })
 }

@@ -291,8 +291,29 @@ fn production_send_chk_has_zero_call_sites_no_wire_bypass() {
 
 const HELD_RESOLUTION_RS: &str = "src/services/reconciliation/held_resolution.rs";
 
+/// Test-only code: `#[cfg(test)]`, or the crate's `*_for_testing` seam gate
+/// `#[cfg(any(test, feature = "test-support"))]` (never compiled into a production build).
+fn is_test_only_cfg(attr: &syn::Attribute) -> bool {
+    if is_cfg_test_attr(attr) {
+        return true;
+    }
+    if !attr.path().is_ident("cfg") {
+        return false;
+    }
+    let Ok(list) = attr.meta.require_list() else {
+        return false;
+    };
+    let tokens: String = list
+        .tokens
+        .to_string()
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    tokens == "any(test,feature=\"test-support\")"
+}
+
 /// Production call sites of free functions named `name` (free or path-qualified calls, and method
-/// calls of that name), `#[cfg(test)]` items excluded.
+/// calls of that name), test-only items ([`is_test_only_cfg`]) excluded.
 struct NamedCallScan<'a> {
     file: &'a str,
     name: &'a str,
@@ -301,14 +322,14 @@ struct NamedCallScan<'a> {
 
 impl<'ast> Visit<'ast> for NamedCallScan<'_> {
     fn visit_item(&mut self, item: &'ast syn::Item) {
-        if item_attrs(item).iter().any(is_cfg_test_attr) {
+        if item_attrs(item).iter().any(is_test_only_cfg) {
             return;
         }
         syn::visit::visit_item(self, item);
     }
 
     fn visit_impl_item_fn(&mut self, node: &'ast syn::ImplItemFn) {
-        if node.attrs.iter().any(is_cfg_test_attr) {
+        if node.attrs.iter().any(is_test_only_cfg) {
             return;
         }
         syn::visit::visit_impl_item_fn(self, node);
@@ -392,6 +413,34 @@ fn production_resend_door_and_resend_held_each_have_exactly_one_caller() {
         resend.len()
     );
     assert_eq!(resend[0].file, HELD_RESOLUTION_RS, "{resend:#?}");
+
+    let permit = production_callers_of("authorize_resend");
+    assert_eq!(
+        permit.len(),
+        1,
+        "E1a: the resend permit `authorize_resend` must have EXACTLY ONE production caller \
+         (`stage_send::resend_held`). Found {}: {permit:#?}",
+        permit.len()
+    );
+    assert_eq!(permit[0].file, STAGE_SEND_RS, "{permit:#?}");
+}
+
+#[test]
+fn named_call_scanner_excludes_the_test_support_seam_gate_but_not_other_cfgs() {
+    let snippet = r#"
+        #[cfg(any(test, feature = "test-support"))]
+        pub async fn authorize_resend_for_testing() { authorize_resend().await }
+        #[cfg(not(test))]
+        async fn prod() { authorize_resend().await }
+        #[cfg(feature = "live-dps")]
+        async fn live() { authorize_resend().await }
+    "#;
+    let sites = scan_named_calls(snippet, "<synthetic_cfg>", "authorize_resend");
+    assert_eq!(
+        sites.len(),
+        2,
+        "only the test-only gate is excluded: {sites:#?}"
+    );
 }
 
 #[test]
