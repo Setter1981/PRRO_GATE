@@ -1157,7 +1157,11 @@ fn a_single_report_over_max_bytes_is_still_kept() {
     let dir = tempfile::tempdir().unwrap();
     let q = dir.path().join("q");
     assert_eq!(queue::push(&q, 1, 1, &[b'a'; 100], 200, 10).unwrap(), 0);
-    assert_eq!(queued_seqs(&q), vec![1], "the newest report is never dropped");
+    assert_eq!(
+        queued_seqs(&q),
+        vec![1],
+        "the newest report is never dropped"
+    );
 }
 
 #[test]
@@ -1166,7 +1170,10 @@ fn a_level_2_last_sent_copy_goes_with_level_2_and_with_consent_off() {
     let last = dir.path().join(queue::LAST_SENT);
     // As sent (pretty JSON), compact, and with consent off.
     for (body, purged_with) in [
-        (&b"{\n  \"consent_level\": 2,\n  \"cases\": []\n}"[..], Some(2)),
+        (
+            &b"{\n  \"consent_level\": 2,\n  \"cases\": []\n}"[..],
+            Some(2),
+        ),
         (&b"{\"consent_level\":2}"[..], Some(2)),
         (&b"{\n  \"consent_level\": 2\n}"[..], None),
     ] {
@@ -1243,9 +1250,8 @@ async fn advice_with_only_a_version_or_only_a_notice_is_taken() {
             Sent::Delivered(a) => a.map(|a| (a.latest_version, a.notice)),
             other => panic!("{other:?}"),
         };
-        let want = want.map(|(v, n): (Option<&str>, Option<&str>)| {
-            (v.map(String::from), n.map(String::from))
-        });
+        let want = want
+            .map(|(v, n): (Option<&str>, Option<&str>)| (v.map(String::from), n.map(String::from)));
         assert_eq!(got, want, "{answer}");
     }
 }
