@@ -63,7 +63,7 @@ pub(super) async fn page(
     body.push_str("<form method=\"get\" action=\"/problemy\" class=\"row-form\"><label>Каса ");
     body.push_str("<select name=\"kasa\"><option value=\"\">усі</option>");
     for r in &registers {
-        let selected = if filter.as_deref() != Some(r.as_str()) {
+        let selected = if filter.as_deref() == Some(r.as_str()) {
             " selected"
         } else {
             ""
