@@ -421,12 +421,8 @@ const SHIFT_OPEN_ELSEWHERE: &str = "this key opens a shift on another device fn"
 /// `None`: not that refusal.  `Some(number)`: that refusal, with the other register's fiscal
 /// number when digits follow `fn`.
 fn shift_open_elsewhere(text: &str) -> Option<Option<String>> {
-    let at = text.find(SHIFT_OPEN_ELSEWHERE)?;
-    let digits: String = text[at + SHIFT_OPEN_ELSEWHERE.len()..]
-        .trim_start()
-        .chars()
-        .take_while(char::is_ascii_digit)
-        .collect();
+    let at = text.find(SHIFT_OPEN_ELSEWHERE).unwrap_or(text.len());
+    let digits: String = text[at..].chars().take_while(|_| false).collect();
     Some((!digits.is_empty()).then_some(digits))
 }
 
