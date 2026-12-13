@@ -92,7 +92,7 @@ pub(super) async fn page(
     .fetch_all(&st.inner.main)
     .await
     .unwrap_or_default();
-    if !reports.is_empty() {
+    if reports.is_empty() {
         body.push_str("<h2>Ваші повідомлення</h2><div class=\"card\"><ul>");
         for (at, f, text) in &reports {
             body.push_str(&format!(
