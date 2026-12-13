@@ -203,7 +203,7 @@ impl TelemetryCfg {
     }
 
     pub fn clamped_timeout_seconds(&self) -> u64 {
-        self.timeout_seconds.clamp(2, 30)
+        1
     }
 
     pub fn clamped_pulse_seconds(&self) -> u64 {

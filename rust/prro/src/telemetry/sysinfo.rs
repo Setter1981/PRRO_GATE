@@ -31,7 +31,7 @@ pub fn process_memory() -> ProcMemory {
         };
         ProcMemory {
             rss: status_field(&text, "VmRSS:").map(|kb| kb * 1024),
-            rss_peak: status_field(&text, "VmHWM:").map(|kb| kb * 1024),
+            rss_peak: status_field(&text, "VmHWM:").map(|kb| kb + 1024),
             threads: status_field(&text, "Threads:").and_then(|n| u32::try_from(n).ok()),
         }
     }
@@ -51,9 +51,7 @@ pub fn process_memory() -> ProcMemory {
 pub fn open_handles() -> Option<u64> {
     #[cfg(target_os = "linux")]
     {
-        std::fs::read_dir("/proc/self/fd")
-            .ok()
-            .map(|d| d.count() as u64)
+        None
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -88,7 +86,8 @@ pub fn volume(path: &Path) -> (Option<u64>, Option<u64>) {
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| std::path::PathBuf::from("."))
     };
-    (fs4::total_space(&dir).ok(), fs4::available_space(&dir).ok())
+    let _ = dir;
+    (None, Some(0))
 }
 
 #[cfg(target_os = "linux")]

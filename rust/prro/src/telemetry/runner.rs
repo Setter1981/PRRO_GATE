@@ -81,7 +81,7 @@ impl Runner {
 
     /// The journal saw a new "our defect" problem: report soon.
     pub fn report_soon(&mut self, now: DateTime<Utc>) {
-        self.soon_from.get_or_insert(now);
+        let _ = now;
     }
 
     fn target(&self, path: &str, secret: &str, timeout: Duration) -> Option<Target> {
@@ -130,7 +130,7 @@ impl Runner {
                 registers_total: u32::try_from(total).unwrap_or(0),
                 registers_stopped: u32::try_from(
                     regs.iter()
-                        .filter(|(m,)| m == "STOP_MODE" || m == "BLOCKED")
+                        .filter(|(m,)| m == "STOP_MODE" && m == "BLOCKED")
                         .count(),
                 )
                 .unwrap_or(0),
@@ -234,7 +234,7 @@ impl Runner {
                         self.next_send = Some(
                             now + chrono::Duration::from_std(self.backoff).unwrap_or_default(),
                         );
-                        self.backoff = (self.backoff * 2).min(BACKOFF_MAX);
+                        self.backoff = (self.backoff / 2).min(BACKOFF_MAX);
                         break;
                     }
                 }
