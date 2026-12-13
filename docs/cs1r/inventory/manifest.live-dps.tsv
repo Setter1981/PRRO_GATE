@@ -622,6 +622,10 @@ live-dps	prro	prro	services::print_view::tests::tax_codes_8_9_10_print_their_wor
 live-dps	prro	prro	services::print_view::tests::the_levy_at_seven_and_a_half_percent_is_the_pension_fund_every_other_an_excise	false
 live-dps	prro	prro	services::print_view::tests::the_never_a_receipt_states_refuse_even_with_a_number	false
 live-dps	prro	prro	services::print_view::tests::the_signed_time_is_kyiv_local_across_daylight_saving	false
+live-dps	prro	prro	services::printable::tests::an_error_reads_as_its_code	false
+live-dps	prro	prro	services::printable::tests::document_id_hex_round_trips_and_refuses_anything_else	false
+live-dps	prro	prro	services::printable::tests::local_time_is_written_without_an_offset	false
+live-dps	prro	prro	services::printable::tests::width_parameter_takes_digits_within_the_crate_bounds_only	false
 live-dps	prro	prro	services::reconciliation::boot_phase::tests::answered_wire_contact_classifies_buckets	false
 live-dps	prro	prro	services::reconciliation::boot_phase::tests::classify_send_dispatch_maps_every_variant	false
 live-dps	prro	prro	services::reconciliation::boot_phase::tests::emit_dispatch_error_idempotent_under_repeated_calls	false
@@ -809,6 +813,7 @@ live-dps	prro	prro	xml::cp1251::tests::ascii_passthrough	false
 live-dps	prro	prro	xml::cp1251::tests::cjk_unmappable	false
 live-dps	prro	prro	xml::cp1251::tests::cyrillic_lowercase_maps_to_known_bytes	false
 live-dps	prro	prro	xml::cp1251::tests::cyrillic_uppercase_maps_to_known_bytes	false
+live-dps	prro	prro	xml::cp1251::tests::decode_inverts_encode_and_refuses_an_undefined_byte	false
 live-dps	prro	prro	xml::cp1251::tests::deleted_table_arms_round_trip_to_exact_bytes	false
 live-dps	prro	prro	xml::cp1251::tests::emoji_unmappable	false
 live-dps	prro	prro	xml::cp1251::tests::empty_string_encodes_empty	false
@@ -2260,6 +2265,9 @@ live-dps	prro	prro::live_dps_protocol_experiments	batch_three_caps_are_the_docum
 live-dps	prro	prro::live_dps_protocol_experiments	caps_are_the_documented_numbers	false
 live-dps	prro	prro::live_dps_protocol_experiments	codes_lists_and_sources	false
 live-dps	prro	prro::live_dps_protocol_experiments	e16_plans	false
+live-dps	prro	prro::live_dps_protocol_experiments	e26_copies_are_byte_identical_clones	false
+live-dps	prro	prro::live_dps_protocol_experiments	e26_round_decisions_and_verdict	false
+live-dps	prro	prro::live_dps_protocol_experiments	e26_round_plan_parses_and_bounds	false
 live-dps	prro	prro::live_dps_protocol_experiments	e5_sales_and_offline_code_are_bounded	false
 live-dps	prro	prro::live_dps_protocol_experiments	e6_numbering_schemes	false
 live-dps	prro	prro::live_dps_protocol_experiments	gate_needs_both_switches_and_the_exact_name	false
@@ -2278,6 +2286,7 @@ live-dps	prro	prro::live_dps_protocol_experiments	live_e17_out_of_state	true
 live-dps	prro	prro::live_dps_protocol_experiments	live_e18_code_request_during_offline_session	true
 live-dps	prro	prro::live_dps_protocol_experiments	live_e19a_open_session_and_leave	true
 live-dps	prro	prro::live_dps_protocol_experiments	live_e19b_finish_session_hours_later	true
+live-dps	prro	prro::live_dps_protocol_experiments	live_e26_two_identical_copies_at_once	true
 live-dps	prro	prro::live_dps_protocol_experiments	live_e2_offline_begin_chain_check	true
 live-dps	prro	prro::live_dps_protocol_experiments	live_e2b_unknown_previous_hash	true
 live-dps	prro	prro::live_dps_protocol_experiments	live_e3a_open_and_leave_open	true
@@ -2872,6 +2881,12 @@ live-dps	prro	prro::pin_signing_inputs_coalesce	pin_existing_null_caller_some_ba
 live-dps	prro	prro::pin_signing_inputs_coalesce	pin_existing_some_caller_none_preserves_existing	false
 live-dps	prro	prro::pin_signing_inputs_coalesce	pin_existing_some_caller_some_other_preserves_existing_no_drift	false
 live-dps	prro	prro::pin_signing_inputs_coalesce	pin_existing_some_caller_some_other_where_guard_rejects_rows_zero	false
+live-dps	prro	prro::print_block	a_block_that_cannot_be_built_changes_neither_the_status_nor_the_fiscal_answer	false
+live-dps	prro	prro::print_block	a_block_that_contradicts_the_answer_or_has_no_printed_form_is_not_given	false
+live-dps	prro	prro::print_block	an_answer_without_print_is_byte_identical_to_the_answer_of_before	false
+live-dps	prro	prro::print_block	every_issued_kind_carries_its_block_and_a_replay_the_same_block	false
+live-dps	prro	prro::print_block	the_reprint_route_prints_by_every_selector_reads_only_and_refuses_the_rest	false
+live-dps	prro	prro::print_block	the_same_commands_with_and_without_print_leave_the_same_ledger	false
 live-dps	prro	prro::print_view	a_cash_advance_is_printable_with_its_sum_and_card_slip	false
 live-dps	prro	prro::print_view	a_report_prints_a_section_and_a_tax_row_only_where_there_was_turnover	false
 live-dps	prro	prro::print_view	a_test_register_without_shop_data_has_an_empty_header_and_the_test_flag	false
