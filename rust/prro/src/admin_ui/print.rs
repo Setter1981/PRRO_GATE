@@ -431,7 +431,6 @@ fn kind_title(kind: &str) -> &'static str {
         "X_REPORT" => "X-звіт",
         "PERIOD_REPORT" => "звіт за період",
         "SHIFT_OPEN" => "відкриття зміни",
-        "OFFLINE_BEGIN" | "OFFLINE_END" => "офлайн-режим",
         _ => "документ",
     }
 }
