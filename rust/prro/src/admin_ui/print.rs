@@ -39,7 +39,7 @@ use qrcode::{Color, EcLevel, QrCode};
 use super::html::{self, esc};
 use super::ledger::{bad_request, known_register, not_found, period_days, PERIOD_DATES_FORMAT};
 use super::pages::{internal_error, now, session, to_login};
-use super::security::{PrintPagePolicy, Session};
+use super::security::PrintPagePolicy;
 use super::AdminUiState;
 use crate::db::repositories::print_settings::{paper_from_mm, paper_mm};
 use crate::services::print_view::{Missing, PrintViewError, Selector};
@@ -177,7 +177,7 @@ pub(super) async fn document(
         back: format!("/kasa/{fiscal_number}/chek/{doc}"),
     };
     let source = PrintSource::Stored(Selector::Id(id));
-    render(&st, &sess, &fiscal_number, &source, &q, &target).await
+    render(&st, &sess.csrf, &fiscal_number, &source, &q, &target).await
 }
 
 /// `GET /kasa/:fn/druk/ostannii` — the register's last receipt.
@@ -220,7 +220,7 @@ async fn stored_by_selector(
         back: format!("/kasa/{fiscal_number}"),
     };
     let source = PrintSource::Stored(selector);
-    render(&st, &sess, &fiscal_number, &source, &q, &target).await
+    render(&st, &sess.csrf, &fiscal_number, &source, &q, &target).await
 }
 
 /// `GET /kasa/:fn/druk/x` — the X report of the open shift, as of now.
@@ -241,7 +241,15 @@ pub(super) async fn x_report(
         keep: Vec::new(),
         back: format!("/kasa/{fiscal_number}"),
     };
-    render(&st, &sess, &fiscal_number, &PrintSource::XReport, &q, &target).await
+    render(
+        &st,
+        &sess.csrf,
+        &fiscal_number,
+        &PrintSource::XReport,
+        &q,
+        &target,
+    )
+    .await
 }
 
 /// `GET /kasa/:fn/zvit/druk?from=YYYY-MM-DD&to=YYYY-MM-DD` — the period report.
@@ -266,28 +274,30 @@ pub(super) async fn period(
         back: format!("/kasa/{fiscal_number}/zvit?from={from}&to={to}"),
     };
     let source = PrintSource::Period { from, to };
-    render(&st, &sess, &fiscal_number, &source, &q, &target).await
+    render(&st, &sess.csrf, &fiscal_number, &source, &q, &target).await
 }
 
 // ───────────────────────────── the page ─────────────────────────────
 
+/// The page of `source` (the caller checked the session — `csrf` is its token — and that the
+/// register exists).
 async fn render(
     st: &AdminUiState,
-    sess: &Session,
+    csrf: &str,
     fiscal_number: &str,
     source: &PrintSource,
     q: &HashMap<String, String>,
     target: &Target,
 ) -> Response {
     let Some(req) = PageRequest::parse(q) else {
-        return bad_request(&sess.csrf, "Ширина паперу — 57 або 80 (мм).");
+        return bad_request(csrf, "Ширина паперу — 57 або 80 (мм).");
     };
     let (doc, mut rp) =
         match printable::view(&st.inner.main, &st.inner.secure, fiscal_number, source, now(st))
             .await
         {
             Ok(v) => v,
-            Err(e) => return refused(&sess.csrf, &e),
+            Err(e) => return refused(csrf, &e),
         };
     // The page's `w` beats the register's stored roll; the stored roll beats the default
     // (`print_settings::get` answers the default when nothing is stored).
@@ -296,7 +306,7 @@ async fn render(
     let width = rp.settings.width();
     let block = match printable::block(&doc, &rp, width) {
         Ok(b) => b,
-        Err(e) => return refused(&sess.csrf, &PrintBlockError::Layout(e)),
+        Err(e) => return refused(csrf, &PrintBlockError::Layout(e)),
     };
     let mut resp = Html(page_html(&block, rp.settings.paper, width, req, target)).into_response();
     resp.extensions_mut().insert(PrintPagePolicy);
