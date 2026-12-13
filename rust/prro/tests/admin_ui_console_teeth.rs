@@ -216,7 +216,11 @@ async fn service_cash_in_and_out_from_the_console() {
     assert_eq!(r.status.as_u16(), 422, "{}", visible_text(&r.body));
     assert!(visible_text(&r.body)
         .contains("Внесення не проведено: у зміні підписує лише касир, що її відкрив"));
-    assert_eq!(ledger(&s).await, before, "the refused deposit writes nothing");
+    assert_eq!(
+        ledger(&s).await,
+        before,
+        "the refused deposit writes nothing"
+    );
 
     // ── service cash in, 500 грн, by the opener ──
     let key = form_field(&r.body, &konsol("vnesennia"), "idem");

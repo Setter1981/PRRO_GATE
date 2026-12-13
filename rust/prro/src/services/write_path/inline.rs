@@ -711,10 +711,7 @@ pub(crate) async fn refuse_pre_acquire(
 /// `OPENED_LOCAL_PENDING_DRAIN`, the shift a document would be bound to (as `stage_acquire`
 /// resolves it) — or `None` when no shift is open. A pool read outside every write
 /// transaction, under the caller's per-register lease (nothing moves the shift meanwhile).
-async fn open_shift_opener(
-    pool: &SqlitePool,
-    fiscal_number: &str,
-) -> sqlx::Result<Option<String>> {
+async fn open_shift_opener(pool: &SqlitePool, fiscal_number: &str) -> sqlx::Result<Option<String>> {
     sqlx::query_scalar(
         "SELECT s.opened_by_cashier_id FROM node_state ns \
          JOIN shifts s ON s.shift_id = ns.current_shift_id \

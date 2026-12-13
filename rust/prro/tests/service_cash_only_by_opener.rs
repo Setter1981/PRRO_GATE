@@ -122,7 +122,11 @@ struct Ledger {
 async fn ledger(s: &Stand) -> Ledger {
     let pool = s.db();
     Ledger {
-        next_lnd: scalar(pool, "SELECT next_lnd FROM node_state WHERE fiscal_number = ?").await,
+        next_lnd: scalar(
+            pool,
+            "SELECT next_lnd FROM node_state WHERE fiscal_number = ?",
+        )
+        .await,
         documents: scalar(
             pool,
             "SELECT COUNT(*) FROM fiscal_documents WHERE fiscal_number = ?",
@@ -200,7 +204,10 @@ async fn online_only_the_opener_moves_service_cash_and_a_senior_still_closes() {
     let s = stand().await;
     ok(&s, &command("SHIFT_OPEN", OPENER, "open", no_payload())).await;
     assert_eq!(ok(&s, &deposit(OPENER, "in-opener", 100_000)).await, "ACK");
-    assert_eq!(ok(&s, &withdrawal(OPENER, "out-opener", 10_000)).await, "ACK");
+    assert_eq!(
+        ok(&s, &withdrawal(OPENER, "out-opener", 10_000)).await,
+        "ACK"
+    );
     let audits = mismatch_audits(&s).await;
 
     refused(&s, &deposit(SENIOR, "in-senior", 50_000)).await;
@@ -214,10 +221,7 @@ async fn online_only_the_opener_moves_service_cash_and_a_senior_still_closes() {
     let (status, code, _) = from_1c(&s, &deposit(SENIOR, "in-senior", 50_000)).await;
     assert_eq!((status, code.as_str()), (422, "INBOX_REJECTED"));
     assert_eq!(ledger(&s).await, before);
-    assert_eq!(
-        request(&s, "in-senior").await,
-        ("REJECTED".to_string(), 0)
-    );
+    assert_eq!(request(&s, "in-senior").await, ("REJECTED".to_string(), 0));
 
     // The close may be another signer's: the senior closes the opener's shift.
     assert_eq!(
@@ -255,7 +259,11 @@ async fn offline_the_same_refusal_and_nothing_queued() {
     refused(&s, &deposit(SENIOR, "in-senior-off", 50_000)).await;
     refused(&s, &withdrawal(SENIOR, "out-senior-off", 20_000)).await;
     refused(&s, &deposit(PLAIN, "in-plain-off", 50_000)).await;
-    assert_eq!(begins(&s).await, 0, "no session BEGIN on a refused document's account");
+    assert_eq!(
+        begins(&s).await,
+        0,
+        "no session BEGIN on a refused document's account"
+    );
 
     let (status, code, _) = from_1c(&s, &withdrawal(SENIOR, "out-senior-off", 20_000)).await;
     assert_eq!((status, code.as_str()), (422, "INBOX_REJECTED"));
@@ -265,7 +273,11 @@ async fn offline_the_same_refusal_and_nothing_queued() {
         ok(&s, &deposit(OPENER, "in-opener-off", 30_000)).await,
         "OFFLINE_LOCAL_ACK"
     );
-    assert_eq!(begins(&s).await, 1, "the opener's document opens the session");
+    assert_eq!(
+        begins(&s).await,
+        1,
+        "the opener's document opens the session"
+    );
     assert_eq!(s.dps.sent(), sent, "nothing sent while offline");
     prro::db::invariant_scan::assert_clean(s.db()).await;
 }
@@ -275,10 +287,17 @@ async fn offline_the_same_refusal_and_nothing_queued() {
 #[tokio::test]
 async fn a_senior_opener_moves_the_cash_of_their_own_shift() {
     let s = stand().await;
-    ok(&s, &command("SHIFT_OPEN", SENIOR, "open-senior", no_payload())).await;
+    ok(
+        &s,
+        &command("SHIFT_OPEN", SENIOR, "open-senior", no_payload()),
+    )
+    .await;
 
     assert_eq!(ok(&s, &deposit(SENIOR, "in-senior", 100_000)).await, "ACK");
-    assert_eq!(ok(&s, &withdrawal(SENIOR, "out-senior", 10_000)).await, "ACK");
+    assert_eq!(
+        ok(&s, &withdrawal(SENIOR, "out-senior", 10_000)).await,
+        "ACK"
+    );
     refused(&s, &deposit(OPENER, "in-primary", 50_000)).await;
     refused(&s, &withdrawal(OPENER, "out-primary", 20_000)).await;
     prro::db::invariant_scan::assert_clean(s.db()).await;
@@ -299,7 +318,11 @@ async fn a_sale_by_another_cashier_is_still_refused_at_the_send_stage() {
     assert_eq!((status, code.as_str()), (422, MISMATCH));
     let after = ledger(&s).await;
     assert_eq!(after.sent, before.sent, "never sent");
-    assert_eq!(after.next_lnd, before.next_lnd + 1, "its local number is spent");
+    assert_eq!(
+        after.next_lnd,
+        before.next_lnd + 1,
+        "its local number is spent"
+    );
     let state: String = sqlx::query_scalar(
         "SELECT state FROM fiscal_documents WHERE fiscal_number = ? AND doc_type = 'SELL'",
     )
@@ -375,5 +398,9 @@ async fn the_console_says_who_signs_service_cash() {
         "Видачу не проведено: у зміні підписує лише касир, що її відкрив \
          (код SIGNER_CASHIER_MISMATCH)."
     ));
-    assert_eq!(ledger(&s).await, before, "the console's refusals write nothing");
+    assert_eq!(
+        ledger(&s).await,
+        before,
+        "the console's refusals write nothing"
+    );
 }
