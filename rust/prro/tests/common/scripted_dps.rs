@@ -454,7 +454,7 @@ impl PeerInner {
             t if closes_shift(t) => {
                 s.shift_open = false;
                 if let Some(opener) = s.shift_opener.take() {
-                    let _ = (opener, fiscal_number);
+                    self.keys.release(&opener, fiscal_number);
                 }
             }
             "OFFLINE_SESSION_BEGIN" => s.session_open = true,
