@@ -1,0 +1,6 @@
+test-support	prro	prro::backlog_drain_finalize	c6_eligible_completed_when_all_docs_reach_ack_via_w12	false
+test-support	prro	prro::backlog_drain_finalize	c6_halt_escalate_path_does_not_fire_partial	false
+test-support	prro	prro::backlog_drain_finalize	c6_partial_when_per_doc_failures_present	false
+test-support	prro	prro::backlog_drain_finalize	c6_skip_paths_do_not_fire_partial	false
+test-support	prro	prro::backlog_drain_finalize	w12_crash_recovery_finalizes_session_when_all_docs_already_ack	false
+test-support	prro	prro::backlog_drain_finalize	w12_crash_recovery_skips_when_session_has_non_ack_terminal_docs	false

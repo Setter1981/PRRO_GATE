@@ -1,0 +1,4 @@
+test-support	prro	prro::repo_node_state	seed_prevhash_persists_at_32_bytes	false
+test-support	prro	prro::repo_node_state	seed_prevhash_unknown_fn_returns_false	false
+test-support	prro	prro::repo_node_state	upsert_initial_preserves_chain_state_on_conflict	false
+test-support	prro	prro::repo_node_state	upsert_then_get	false

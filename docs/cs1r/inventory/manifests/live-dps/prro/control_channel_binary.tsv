@@ -1,0 +1,3 @@
+live-dps	prro	prro::control_channel_binary	a_non_loopback_control_address_refuses_the_start	false
+live-dps	prro	prro::control_channel_binary	ledger_commands_go_through_the_running_service	false
+live-dps	prro	prro::control_channel_binary	with_the_channel_off_a_ledger_command_refuses_and_changes_nothing	false

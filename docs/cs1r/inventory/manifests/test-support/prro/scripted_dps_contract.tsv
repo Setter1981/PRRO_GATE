@@ -1,0 +1,3 @@
+test-support	prro	prro::scripted_dps_contract	call_log_records_calls_in_wire_order_with_envelope_metadata	false
+test-support	prro	prro::scripted_dps_contract	hang_on_send_is_reached_and_released_controllably	false
+test-support	prro	prro::scripted_dps_contract	over_call_on_empty_queue_returns_typed_error_not_panic	false

@@ -1,0 +1,9 @@
+live-dps	prro	prro::return_online_probe	probe_cas_miss_on_concurrent_mode_change_audits_failure	false
+live-dps	prro	prro::return_online_probe	probe_failure_authorization_emits_kind_subfield	false
+live-dps	prro	prro::return_online_probe	probe_failure_dps_error_keeps_mode_and_audits_typed_class	false
+live-dps	prro	prro::return_online_probe	probe_failure_dps_reports_offline_keeps_mode_and_audits_snapshot	false
+live-dps	prro	prro::return_online_probe	probe_idempotent_on_going_online_no_write_no_audit_no_wire	false
+live-dps	prro	prro::return_online_probe	probe_no_fiscal_side_effects_on_success_failure_or_skip	false
+live-dps	prro	prro::return_online_probe	probe_skips_online_mode_before_wire_call	false
+live-dps	prro	prro::return_online_probe	probe_success_flips_offline_to_going_online	false
+live-dps	prro	prro::return_online_probe	spawn_probe_loop_respects_shutdown_signal	false

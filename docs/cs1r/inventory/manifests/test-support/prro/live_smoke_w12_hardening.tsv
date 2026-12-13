@@ -1,0 +1,3 @@
+test-support	prro	prro::live_smoke_w12_hardening	live_smoke_a0_dps_connect_only_handshake	true
+test-support	prro	prro::live_smoke_w12_hardening	live_smoke_a_dps_reachability_ping	true
+test-support	prro	prro::live_smoke_w12_hardening	live_smoke_b_kvt1_reentry_by_server_fiscal_no_typed_response	true

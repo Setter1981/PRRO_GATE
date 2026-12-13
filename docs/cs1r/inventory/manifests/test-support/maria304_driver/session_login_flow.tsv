@@ -1,0 +1,4 @@
+test-support	maria304_driver	maria304_driver::session_login_flow	conf_payload_crc_self_verifies_on_the_wire	false
+test-support	maria304_driver	maria304_driver::session_login_flow	ole_manager_init_command_sequence_byte_for_byte	false
+test-support	maria304_driver	maria304_driver::session_login_flow	receipt_full_lifecycle_through_wire	false
+test-support	maria304_driver	maria304_driver::session_login_flow	unknown_opcode_responds_with_done_not_error	false

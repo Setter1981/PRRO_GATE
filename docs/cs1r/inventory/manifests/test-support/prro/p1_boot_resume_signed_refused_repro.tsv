@@ -1,0 +1,3 @@
+test-support	prro	prro::p1_boot_resume_signed_refused_repro	p1_boot_resume_blocked_mode_leaves_stuck_signed	true
+test-support	prro	prro::p1_boot_resume_signed_refused_repro	p1_boot_resume_offline_exhausted_prepared_aborts	false
+test-support	prro	prro::p1_boot_resume_signed_refused_repro	p1_boot_resume_offline_exhausted_signed_aborts	false

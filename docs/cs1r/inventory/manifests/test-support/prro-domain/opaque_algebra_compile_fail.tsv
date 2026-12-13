@@ -1,0 +1,4 @@
+test-support	prro-domain	prro-domain::opaque_algebra_compile_fail	digest_types_cannot_be_fabricated_by_literal_compile_fail	false
+test-support	prro-domain	prro-domain::opaque_algebra_compile_fail	doc_type_cannot_be_rebound_at_classify_compile_fail	false
+test-support	prro-domain	prro-domain::opaque_algebra_compile_fail	opaque_algebra_bypass_compile_fail	false
+test-support	prro-domain	prro-domain::opaque_algebra_compile_fail	provenance_types_cannot_be_fabricated_by_literal_compile_fail	false
