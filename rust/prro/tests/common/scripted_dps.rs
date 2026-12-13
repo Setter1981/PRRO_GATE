@@ -668,7 +668,7 @@ impl PeerLedger {
         match (previous_hash.as_deref(), g.tip.as_deref()) {
             (None, Some(tip)) if rules.genesis => return Some(bad_hash_prev(tip, None)),
             (Some(prev), Some(tip)) if rules.chain_check && prev != tip => {
-                return Some(bad_hash_prev(tip, Some(prev)))
+                return Some(bad_hash_prev(prev, Some(prev)))
             }
             _ => {}
         }
