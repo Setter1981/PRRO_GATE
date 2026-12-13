@@ -77,9 +77,27 @@ pub const PRODUCT_LINE: &str = "prro_gate";
 
 /// The name printed before an excise tax row (ФКЧ-1 row 22; the law allows abbreviations). A
 /// tax group stores only the levy's RATE (`DTPR`), not its name, and the gateway's own default
-/// tax table calls every `DTPR` an excise (`runtime/bootstrap.rs` `DEFAULT_TAX_GROUPS`) — so one
-/// name. (The incumbent prints `ПФ` for 7.5 %; not reproduced.)
+/// tax table calls every `DTPR` an excise (`runtime/bootstrap.rs` `DEFAULT_TAX_GROUPS`).
 pub const LEVY_NAME: &str = "АКЦ.ПОД.";
+
+/// The name of the 7.5 % levy — the pension-fund charge, not an excise. Since the name is not
+/// stored, it is told apart by its rate, as the incumbent product does (operator decision
+/// 2026-12-13: print the levy names the way WebCheck prints them).
+pub const PENSION_LEVY_NAME: &str = "ПФ";
+
+/// The printed name of a levy row, from its stored rate (`DTPR`, a decimal string such as
+/// `5.00` or `7.5`): `ПФ` for exactly 7.5 %, [`LEVY_NAME`] for every other rate.
+pub fn levy_name(rate: &str) -> &'static str {
+    let rate = rate.trim();
+    let (whole, frac) = rate.split_once('.').unwrap_or((rate, ""));
+    let whole = whole.trim_start_matches('0');
+    let frac = frac.trim_end_matches('0');
+    if whole == "7" && frac == "5" {
+        PENSION_LEVY_NAME
+    } else {
+        LEVY_NAME
+    }
+}
 
 /// States that are never a receipt, whatever else the row carries — a guard on top of
 /// [`counted_in_turnover`].
@@ -697,7 +715,7 @@ async fn receipt_taxes(
         if is_nonzero_rate(&t.dtpr) {
             levies.push(TaxLine {
                 kind: TaxKind::Levy {
-                    name: LEVY_NAME.to_string(),
+                    name: levy_name(&t.dtpr).to_string(),
                 },
                 letter: letter.clone(),
                 rate: TaxRate::Percent(t.dtpr.clone()),
@@ -1071,6 +1089,16 @@ mod tests {
         assert_eq!(vat_rate(10, "0.00"), TaxRate::NotTaxable);
         assert_eq!(vat_rate(1, "20.00"), TaxRate::Percent("20.00".into()));
         assert_eq!(vat_rate(11, "14.00"), TaxRate::Percent("14.00".into()));
+    }
+
+    #[test]
+    fn the_levy_at_seven_and_a_half_percent_is_the_pension_fund_every_other_an_excise() {
+        for rate in ["7.5", "7.50", "07.500", " 7.5 "] {
+            assert_eq!(levy_name(rate), "ПФ", "{rate:?}");
+        }
+        for rate in ["5.00", "5", "7", "7.05", "7.51", "17.5", "75", "0.75", "", "7.5.0"] {
+            assert_eq!(levy_name(rate), "АКЦ.ПОД.", "{rate:?}");
+        }
     }
 
     #[test]
