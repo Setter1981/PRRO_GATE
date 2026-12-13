@@ -3139,22 +3139,25 @@ async fn rebind_reservation(pool: &SqlitePool, res: [u8; 16], column: &str, valu
     .fetch_one(pool)
     .await
     .unwrap();
-    sqlx::query("DROP TRIGGER delivery_reservation_immutable")
-        .execute(pool)
-        .await
-        .unwrap();
-    sqlx::query(&format!(
-        "UPDATE delivery_reservation SET {column} = ? WHERE reservation_id = ?"
-    ))
-    .bind(value)
-    .bind(&res[..])
-    .execute(pool)
+    // One connection, one transaction: the trigger is never missing for any other reader, and the
+    // three statements cannot land on different pooled connections.
+    let update = format!("UPDATE delivery_reservation SET {column} = ? WHERE reservation_id = ?");
+    prro::db::tx::with_immediate(pool, move |tx| {
+        Box::pin(async move {
+            sqlx::query("DROP TRIGGER delivery_reservation_immutable")
+                .execute(&mut **tx)
+                .await?;
+            sqlx::query(&update)
+                .bind(value)
+                .bind(&res[..])
+                .execute(&mut **tx)
+                .await?;
+            sqlx::query(&trigger).execute(&mut **tx).await?;
+            Ok::<_, anyhow::Error>(())
+        })
+    })
     .await
     .unwrap_or_else(|e| panic!("assertion: rebinding {column} failed: {e}"));
-    sqlx::query(&trigger)
-        .execute(pool)
-        .await
-        .unwrap_or_else(|e| panic!("assertion: restoring the trigger failed: {e} — {trigger}"));
 }
 
 /// The two optional binding components. Today both sides are `None` everywhere: the production
