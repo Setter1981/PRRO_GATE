@@ -1158,6 +1158,46 @@ mod the_services_own_loop {
         }
     }
 
+    /// The same tax service, as the running service talks to it: at start the service also asks
+    /// `infoRro` (the cashiers' roles), which is not this test's subject — it is not answered.
+    struct AsTheServiceSeesIt(Arc<TaxService>);
+
+    #[async_trait]
+    impl DpsChannel for AsTheServiceSeesIt {
+        async fn send_chk(&self, envelope: CheckEnvelope) -> Result<CheckAck, DpsError> {
+            self.0.send_chk(envelope).await
+        }
+        async fn send_chk_observed(
+            &self,
+            envelope: CheckEnvelope,
+        ) -> (
+            Result<CheckAck, DpsError>,
+            prro::transports::dps::raw_reply::RawSendObservation,
+        ) {
+            self.0.send_chk_observed(envelope).await
+        }
+        async fn last_chk(&self, sign: &CheckSignBlob) -> Result<CheckAck, DpsError> {
+            self.0.last_chk(sign).await
+        }
+        async fn ping(&self, envelope: CheckEnvelope) -> Result<CheckAck, DpsError> {
+            self.0.ping(envelope).await
+        }
+        async fn status_rro(&self, sign: &CheckSignBlob) -> Result<StatusSnapshot, DpsError> {
+            self.0.status_rro(sign).await
+        }
+        async fn info_rro(&self, _: &CheckSignBlob) -> Result<RroInfo, DpsError> {
+            Err(DpsError::Transport(
+                "infoRro is not answered in this test".into(),
+            ))
+        }
+        async fn ask_offline_codes(
+            &self,
+            envelope: CheckEnvelope,
+        ) -> Result<OfflineCodesResponse, DpsError> {
+            self.0.ask_offline_codes(envelope).await
+        }
+    }
+
     #[tokio::test]
     async fn t7b_the_services_held_probe_loop_resolves_a_resting_hold() {
         let (_dir, app) = boot_app().await;
@@ -1181,7 +1221,7 @@ mod the_services_own_loop {
         let registry = BindingsRegistry::build_from_db(
             app.db_secure(),
             app.db(),
-            tax.clone() as Arc<dyn DpsChannel>,
+            Arc::new(AsTheServiceSeesIt(tax.clone())) as Arc<dyn DpsChannel>,
             &FixtureKeys,
         )
         .await
