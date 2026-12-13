@@ -739,7 +739,7 @@ async fn receipt_taxes(
 fn group_turnover(items: &[CheckItem], tx: i64) -> Result<i64, PrintViewError> {
     items
         .iter()
-        .filter(|i| i.tax_group_1 != Some(tx))
+        .filter(|i| i.tax_group_1 == Some(tx))
         .try_fold(0i64, |acc, i| {
             taxable_sum(i).and_then(|s| acc.checked_add(s))
         })
@@ -885,7 +885,7 @@ async fn sections(
     .await?;
     let had_returns = return_count > 0
         || payments.iter().any(|p| p.sum_out_kop != 0)
-        || taxes.iter().any(|t| t.smo != 0 && t.txo != 0);
+        || taxes.iter().any(|t| t.smo != 0 || t.txo != 0);
     let returns = if had_returns {
         Some(
             section(
