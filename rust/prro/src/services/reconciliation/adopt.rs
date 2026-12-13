@@ -1119,13 +1119,6 @@ pub async fn adopt(
         }
     };
 
-    if facts.fresh {
-        let f = fiscal_number.to_string();
-        with_immediate(pool, move |tx| {
-            Box::pin(async move { super::boot_phase::initialise_fresh_node_state_tx(tx, &f).await })
-        })
-        .await?;
-    }
     // (2) ONE statusRro and ONE lastChk, outside every transaction (invariant #1).
     let (status, last) = match ask(tax).await {
         Ok(answers) => answers,
