@@ -192,7 +192,11 @@ async fn cash_received_above_the_total_is_the_leg_and_the_change_is_shown() {
     let r = submit(&s, &cookie, &csrf, "prodazh", &key, OPENER, "2101", &form).await;
     assert_eq!(r.status.as_u16(), 200, "{}", visible_text(&r.body));
     let (total, pays) = last_sale(&s).await;
-    assert_eq!(total, Some(BREAD_TOTAL), "the receipt's total is the goods'");
+    assert_eq!(
+        total,
+        Some(BREAD_TOTAL),
+        "the receipt's total is the goods'"
+    );
     assert_eq!(pays.len(), 1, "{pays:?}");
     assert_eq!(pays[0]["sum_kop"], 10_000, "what was handed over: {pays:?}");
     assert_eq!(pays[0]["rm"], 4_900, "the change: {pays:?}");

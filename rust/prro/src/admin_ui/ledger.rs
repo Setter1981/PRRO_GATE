@@ -586,7 +586,11 @@ pub(super) async fn receipt(
         body.push_str(&format!(
             "<h2>Оплата</h2><div class=\"table-wrap\"><table><thead><tr><th>Форма</th>\
              <th>{}</th><th>Дані картки / термінала</th></tr></thead><tbody>",
-            if with_change { "Отримано" } else { "Сума" }
+            if with_change {
+                "Отримано"
+            } else {
+                "Сума"
+            }
         ));
         for p in pays {
             let slip: Vec<String> = ["pa", "pb", "pc", "pd", "pe", "psnm", "rrn"]
