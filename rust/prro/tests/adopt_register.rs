@@ -1415,7 +1415,11 @@ async fn a_fresh_database_is_adopted_in_one_step() {
     assert_eq!(adopted.adopted_seed, sha(&other));
     assert_eq!(adopted.previous_seed, None);
     assert_eq!((adopted.z_before, adopted.z_after), (1, 42));
-    assert_eq!(node_state_rows(stand.pool()).await, 1, "created by the adoption");
+    assert_eq!(
+        node_state_rows(stand.pool()).await,
+        1,
+        "created by the adoption"
+    );
     let initialised = stand.rows("NODE_STATE_INITIALISED").await;
     assert_eq!(initialised.len(), 1, "{initialised:?}");
     assert_eq!(initialised[0].2["branch"], "a", "the boot's own row");
@@ -1433,7 +1437,11 @@ async fn a_fresh_database_is_adopted_in_one_step() {
         "the start does not initialise again"
     );
     assert_eq!(stand.rows("NODE_STATE_BOOT_IDEMPOTENT").await.len(), 1);
-    assert_eq!(stand.seed().await.as_deref(), Some(&sha(&other)[..]), "seed kept");
+    assert_eq!(
+        stand.seed().await.as_deref(),
+        Some(&sha(&other)[..]),
+        "seed kept"
+    );
     let (mode, shift_state, next_lnd, next_z) = stand.node().await;
     assert_eq!(
         (mode.as_str(), shift_state.as_str(), next_lnd, next_z),
@@ -1466,7 +1474,11 @@ async fn a_refusal_on_a_fresh_database_creates_no_node_state() {
     assert!(stand.rows("NODE_STATE_INITIALISED").await.is_empty());
 
     stand.start().await;
-    assert_eq!(stand.rows("NODE_STATE_INITIALISED").await.len(), 1, "the start initialises");
+    assert_eq!(
+        stand.rows("NODE_STATE_INITIALISED").await.len(),
+        1,
+        "the start initialises"
+    );
     assert_eq!(stand.seed().await, None);
 
     stand.answers(false, true);
@@ -1560,19 +1572,47 @@ async fn the_dry_run_reads_everything_and_writes_nothing() {
         "content",
         &format!("{} bytes, sha256 {}", other.len(), hex(&sha(&other))),
     );
-    ok_with(&report, "fields", "kind Z(NO=41), Z number 41, local number 18, date 20261212120000");
-    ok_with(&report, "register (FN)", &format!("{FN} = this register's {FN}"));
-    ok_with(&report, "taxpayer (TN)", &format!("{TN} = this register's {TN}"));
-    ok_with(&report, "latest document kind", "not an offline session's BEGIN");
-    ok_with(&report, "seed", &format!("would become {} (now none)", hex(&sha(&other))));
-    ok_with(&report, "Z counter", "would become 42 (now 1, from the tip_document)");
+    ok_with(
+        &report,
+        "fields",
+        "kind Z(NO=41), Z number 41, local number 18, date 20261212120000",
+    );
+    ok_with(
+        &report,
+        "register (FN)",
+        &format!("{FN} = this register's {FN}"),
+    );
+    ok_with(
+        &report,
+        "taxpayer (TN)",
+        &format!("{TN} = this register's {TN}"),
+    );
+    ok_with(
+        &report,
+        "latest document kind",
+        "not an offline session's BEGIN",
+    );
+    ok_with(
+        &report,
+        "seed",
+        &format!("would become {} (now none)", hex(&sha(&other))),
+    );
+    ok_with(
+        &report,
+        "Z counter",
+        "would become 42 (now 1, from the tip_document)",
+    );
     assert_eq!(
         report.verdict,
         DryRunVerdict::WouldRefuse(vec!["ADOPT_SHIFT_OPEN_ON_SERVER"])
     );
     assert_eq!(report.exit_code(), 64);
 
-    assert_eq!(data_version(&mut observer).await, version, "nothing committed");
+    assert_eq!(
+        data_version(&mut observer).await,
+        version,
+        "nothing committed"
+    );
     assert_eq!(audit_rows(stand.pool()).await, audits, "no audit row");
     assert_eq!(node_state_rows(stand.pool()).await, 0, "no node state");
     assert!(
@@ -1598,7 +1638,11 @@ async fn the_dry_run_lists_every_refusal_and_what_was_not_evaluated() {
     let report = stand.dry_run_with(stand.dps.as_ref(), None).await;
 
     refuses(&report, "shift (here)", "ADOPT_SHIFT_OPEN");
-    refuses(&report, "offline (tax service)", "ADOPT_OFFLINE_SESSION_ON_SERVER");
+    refuses(
+        &report,
+        "offline (tax service)",
+        "ADOPT_OFFLINE_SESSION_ON_SERVER",
+    );
     refuses(&report, "envelope", "ADOPT_TIP_UNREADABLE");
     for step in [
         "content",
@@ -1618,7 +1662,10 @@ async fn the_dry_run_lists_every_refusal_and_what_was_not_evaluated() {
             "ADOPT_TIP_UNREADABLE"
         ])
     );
-    assert!(stand.rows("REGISTER_ADOPT_REFUSED").await.is_empty(), "no row");
+    assert!(
+        stand.rows("REGISTER_ADOPT_REFUSED").await.is_empty(),
+        "no row"
+    );
 }
 
 /// Item F and the foreign-register report: both pairs are shown, digits only and cut — whatever
@@ -1637,8 +1684,9 @@ async fn a_foreign_document_shows_both_pairs_bounded() {
         CheckOutcome::WouldRefuse(refusal) => {
             let text = refusal.message();
             assert!(
-                text.contains(&format!("names register {bounded_fn} and taxpayer 87654321"))
-                    && text.contains(&format!("this register is {FN}, taxpayer {TN}")),
+                text.contains(&format!(
+                    "names register {bounded_fn} and taxpayer 87654321"
+                )) && text.contains(&format!("this register is {FN}, taxpayer {TN}")),
                 "{text}"
             );
             assert!(!text.contains("script"), "{text}");
@@ -1657,7 +1705,10 @@ async fn a_foreign_document_shows_both_pairs_bounded() {
     stand.answers(false, true);
     let result = stand.adopt(None).await;
     let cli = result.as_ref().unwrap_err().to_string();
-    assert!(cli.contains(&bounded_fn) && !cli.contains("script"), "{cli}");
+    assert!(
+        cli.contains(&bounded_fn) && !cli.contains("script"),
+        "{cli}"
+    );
     assert_refused(&stand, result, "ADOPT_TIP_FOREIGN_REGISTER").await;
     let row = stand.rows("REGISTER_ADOPT_REFUSED").await[0].2.to_string();
     assert!(
@@ -1677,7 +1728,11 @@ async fn the_dry_run_verdicts_and_exit_codes() {
     assert_eq!(report.verdict, DryRunVerdict::WouldAdopt);
     assert_eq!(report.exit_code(), 0);
     ok_with(&report, "next Z number given", "3, not below the counter 1");
-    ok_with(&report, "Z counter", "would become 3 (now 1, from the operator)");
+    ok_with(
+        &report,
+        "Z counter",
+        "would become 3 (now 1, from the operator)",
+    );
 
     stand.answers(false, true);
     stand.adopted(None).await;
@@ -1697,7 +1752,10 @@ async fn the_dry_run_verdicts_and_exit_codes() {
         .push_status(Err(DpsError::Transport("connection reset".into())));
     genesis.dps.push_last(Err(DpsError::NotFound));
     let report = genesis.dry_run_with(genesis.dps.as_ref(), None).await;
-    assert!(matches!(report.verdict, DryRunVerdict::NotAnswered(_)), "{report:?}");
+    assert!(
+        matches!(report.verdict, DryRunVerdict::NotAnswered(_)),
+        "{report:?}"
+    );
     assert_eq!(report.exit_code(), 75);
     not_evaluated(&report, "shift (tax service)");
     ok_with(&report, "lastChk", "genesis");
@@ -1907,9 +1965,7 @@ async fn refused_without_a_wire_call_while_a_shift_row_is_open() {
 #[tokio::test]
 async fn refused_without_a_wire_call_without_node_state_over_a_ledger() {
     let stand = register_with_history(&other_sale()).await;
-    stand
-        .hand_doc(1, "SELL", "REJECTED", None, None)
-        .await;
+    stand.hand_doc(1, "SELL", "REJECTED", None, None).await;
     sqlx::query("DELETE FROM node_state WHERE fiscal_number = ?")
         .bind(FN)
         .execute(stand.pool())
@@ -1923,9 +1979,9 @@ async fn refused_without_a_wire_call_without_node_state_over_a_ledger() {
         Err(AdminError::AdoptRefused { refusal, .. }) => {
             assert_eq!(refusal.code(), "ADOPT_NO_NODE_STATE");
             assert!(
-                refusal.message().contains(
-                    "start the service: it rebuilds the node state from the ledger"
-                ),
+                refusal
+                    .message()
+                    .contains("start the service: it rebuilds the node state from the ledger"),
                 "the advice: {}",
                 refusal.message()
             );
