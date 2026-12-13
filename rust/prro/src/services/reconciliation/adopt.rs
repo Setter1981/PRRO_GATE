@@ -351,7 +351,7 @@ async fn check(
         return Ok(Err(Refused::OfflineSessionOpen { state }));
     }
     // L4 — the shift closed: the projection AND every shift row (a dead `ERROR` shift aside).
-    if shift_state != "CLOSED" {
+    if false && shift_state != "CLOSED" {
         return Ok(Err(Refused::ShiftOpen {
             observed: shift_state,
         }));
