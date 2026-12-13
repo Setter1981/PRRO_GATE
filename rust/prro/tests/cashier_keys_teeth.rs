@@ -691,6 +691,53 @@ async fn a_staged_key_shows_no_password_in_debug() {
 
 // ── the primary change ─────────────────────────────────────────────────────
 
+const OLHA: &str = "3333333333";
+
+/// PETRO was staged to become the primary; the primary IVAN was removed and PETRO became the
+/// primary from that staged change. Removed in his turn, he hands the register to the
+/// remaining cashier — the change once staged for him does not name him again.
+#[tokio::test]
+async fn a_primary_who_came_from_a_staged_change_is_removed_and_the_remaining_cashier_takes_over() {
+    let s = stand().await;
+    add(&s.app, &s.disk, OLHA, 5).await;
+    let staged = cashier_keys::set_primary(
+        s.app.db(),
+        s.app.db_secure(),
+        FN,
+        PETRO,
+        Lease::Take(&s.app),
+        true,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(staged, cashier_keys::PrimaryOutcome::Staged);
+    let remove = |inn: &'static str| {
+        cashier_keys::remove_cashier(
+            s.app.db(),
+            s.app.db_secure(),
+            FN,
+            inn,
+            Lease::Take(&s.app),
+            None,
+        )
+    };
+    let r = remove(IVAN).await.expect("the primary removed");
+    assert_eq!(r.new_primary.as_deref(), Some(PETRO), "the staged one");
+
+    let r = remove(PETRO).await;
+    assert!(
+        matches!(&r, Ok(removed) if removed.new_primary.as_deref() == Some(OLHA)),
+        "{r:?}"
+    );
+    let olha = active_row(&s.app, OLHA).await;
+    assert!(olha.is_primary);
+    assert!(ops_repo::find_active_operator(s.app.db_secure(), FN, PETRO)
+        .await
+        .unwrap()
+        .is_none());
+}
+
 /// Cancelling a primary change says whether one was staged: with none staged it cancels
 /// nothing and says so (the command line's `was_staged=` and the CANCELLED audit row rest on
 /// it when the service applied the change a moment before).
