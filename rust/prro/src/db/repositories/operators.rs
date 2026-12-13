@@ -583,8 +583,10 @@ pub async fn deactivate(
                 return Ok(false);
             }
             if let Some(other) = promote {
+                // Promoted, he no longer waits to become the primary: a change staged for
+                // him is done (PRRO_GATE-0b3).
                 let promoted = sqlx::query(
-                    "UPDATE operators SET is_primary = 1 \
+                    "UPDATE operators SET is_primary = 1, next_primary = 0 \
                      WHERE id = ? AND is_active = 1 AND fiscal_number = \
                            (SELECT fiscal_number FROM operators WHERE id = ?)",
                 )
