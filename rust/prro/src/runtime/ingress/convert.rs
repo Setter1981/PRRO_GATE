@@ -1347,7 +1347,7 @@ pub async fn convert_to_signer_payload(
                     .iter()
                     .map(|p| p.sum_kop)
                     .fold(0i64, |a, b| a.saturating_add(b));
-                if paid_kop + 5 < goods_kop {
+                if paid_kop < goods_kop {
                     return Err(ConvertError::UnderpaymentRefused {
                         goods_kop,
                         paid_kop,
