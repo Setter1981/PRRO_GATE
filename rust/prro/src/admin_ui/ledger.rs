@@ -26,6 +26,8 @@ use crate::db::models::enums::DocType;
 use crate::db::models::ids::ShiftId;
 use crate::db::repositories::fiscal_number_config;
 use crate::db::repositories::register_views::{self, DocumentView, ShiftSummary};
+use crate::services::print_view::Selector;
+use crate::services::printable::PrintSource;
 
 /// Shifts per page.
 pub const SHIFTS_PAGE_SIZE: u32 = 20;
@@ -45,7 +47,7 @@ fn unhex16(s: &str) -> Option<[u8; 16]> {
     Some(out)
 }
 
-fn not_found(csrf: &str, what: &str) -> Response {
+pub(super) fn not_found(csrf: &str, what: &str) -> Response {
     (
         StatusCode::NOT_FOUND,
         Html(html::page(
@@ -61,7 +63,7 @@ fn not_found(csrf: &str, what: &str) -> Response {
         .into_response()
 }
 
-fn bad_request(csrf: &str, what: &str) -> Response {
+pub(super) fn bad_request(csrf: &str, what: &str) -> Response {
     (
         StatusCode::BAD_REQUEST,
         Html(html::page(
@@ -78,7 +80,7 @@ fn bad_request(csrf: &str, what: &str) -> Response {
 }
 
 /// The register must exist; `Err` is the response to return.
-async fn known_register(
+pub(super) async fn known_register(
     st: &AdminUiState,
     csrf: &str,
     fiscal_number: &str,
@@ -395,19 +397,20 @@ pub(super) async fn shift(
     } else {
         body.push_str(
             "<div class=\"table-wrap\"><table><thead><tr><th>№</th><th>Час</th><th>Документ</th>\
-             <th>Сума</th><th>Фіскальний номер</th><th>Стан</th></tr></thead><tbody>",
+             <th>Сума</th><th>Фіскальний номер</th><th>Стан</th><th></th></tr></thead><tbody>",
         );
         for d in &docs {
             body.push_str(&format!(
-                "<tr><td class=\"num\"><a href=\"/kasa/{f}/chek/{}\">{}</a></td><td>{}</td><td>{}</td>\
-                 <td class=\"num\">{}</td><td>{}</td><td>{}</td></tr>",
-                esc(&hex(&d.document_id)),
+                "<tr><td class=\"num\"><a href=\"/kasa/{f}/chek/{id}\">{}</a></td><td>{}</td><td>{}</td>\
+                 <td class=\"num\">{}</td><td>{}</td><td>{}</td>\
+                 <td><a href=\"/kasa/{f}/chek/{id}/druk\">Друк</a></td></tr>",
                 d.lnd,
                 esc(&kyiv_str(&d.business_ts)),
                 esc(glossary::doc_type(&d.doc_type).unwrap_or(&d.doc_type)),
                 opt_money(d.total_sum_kop),
                 number_html(d),
                 doc_state_badge(d),
+                id = esc(&hex(&d.document_id)),
             ));
         }
         body.push_str("</tbody></table></div>");
@@ -433,17 +436,24 @@ struct TaxRow {
     txo: i64,
 }
 
-/// The explanation under a receipt's number (presentation only).
-fn number_note(d: &DocumentView) -> &'static str {
+/// The explanation under a receipt's number (presentation only), with the receipt's check link
+/// in the tax service's cabinet when it has one (the QR content, `prro_print::link_for`).
+fn number_note(d: &DocumentView, check_link: Option<&str>) -> String {
+    let link = check_link
+        .map(|l| {
+            format!(
+                "<div class=\"small\"><a href=\"{}\" rel=\"noreferrer\" target=\"_blank\" \
+                 id=\"check-link\">Чек у кабінеті ДПС →</a></div>",
+                esc(l)
+            )
+        })
+        .unwrap_or_default();
     match (&d.server_fiscal_no, d.offline_origin) {
-        (Some(_), _) => {
-            "<div class=\"small\">Посилання на сторінку чека в кабінеті ДПС шлюз поки не формує \
-             — перевірте чек за цим номером.</div>"
-        }
-        (None, true) => {
-            "<div class=\"small\">офлайн-номер (код ДПС); фіскального номера ДПС ще немає</div>"
-        }
-        (None, false) => "",
+        (Some(_), _) => link,
+        (None, true) => format!(
+            "<div class=\"small\">офлайн-номер (код ДПС); фіскального номера ДПС ще немає</div>{link}"
+        ),
+        (None, false) => String::new(),
     }
 }
 
@@ -523,7 +533,26 @@ pub(super) async fn receipt(
     } else {
         body.push_str(&format!("<p><a href=\"/kasa/{f}\">← Каса {f}</a></p>"));
     }
-    let number_line = format!("{}{}", number_html(&d), number_note(&d));
+    // The check link of the printed form (read-only; none when the document has no printed form).
+    let check_link = crate::services::printable::view(
+        &st.inner.main,
+        &st.inner.secure,
+        &fiscal_number,
+        &PrintSource::Stored(Selector::Id(doc_id)),
+        now(&st),
+    )
+    .await
+    .ok()
+    .and_then(|(doc, _)| prro_print::link_for(&doc, &fiscal_number));
+    let number_line = format!(
+        "{}{}",
+        number_html(&d),
+        number_note(&d, check_link.as_deref())
+    );
+    body.push_str(&format!(
+        "<p><a class=\"more\" id=\"print\" href=\"/kasa/{f}/chek/{}/druk\">Друк →</a></p>",
+        esc(&hex(&d.document_id))
+    ));
     body.push_str(&format!(
         "<h1>{} № {}</h1><section class=\"card\"><dl><dt>Час</dt><dd>{}</dd><dt>Стан</dt><dd>{}</dd>\
          <dt>Фіскальний номер</dt><dd>{number_line}</dd><dt>Сума</dt><dd>{}</dd>{}</dl></section>",
@@ -648,6 +677,25 @@ pub(super) async fn receipt(
 
 // ───────────────────────────── period report ─────────────────────────────
 
+/// The refusal of a period's dates.
+pub(super) const PERIOD_DATES_FORMAT: &str = "Дати мають бути у форматі РРРР-ММ-ДД.";
+
+/// The period of `?from=YYYY-MM-DD&to=YYYY-MM-DD` — a missing or empty date is today (Kyiv);
+/// `None` when a date is malformed. Shared by the period-report page and its print page.
+pub(super) fn period_days(
+    st: &AdminUiState,
+    q: &HashMap<String, String>,
+) -> Option<(NaiveDate, NaiveDate)> {
+    let today = now(st).with_timezone(&chrono_tz::Europe::Kiev).date_naive();
+    let day = |k: &str| -> Option<NaiveDate> {
+        match q.get(k).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+            None => Some(today),
+            Some(s) => NaiveDate::parse_from_str(s, "%Y-%m-%d").ok(),
+        }
+    };
+    Some((day("from")?, day("to")?))
+}
+
 /// `GET /kasa/:fn/zvit?from=YYYY-MM-DD&to=YYYY-MM-DD` — `prro period-report` on screen.
 pub(super) async fn period(
     State(st): State<AdminUiState>,
@@ -661,27 +709,19 @@ pub(super) async fn period(
     if let Err(r) = known_register(&st, &sess.csrf, &fiscal_number).await {
         return r;
     }
-    let today = now(&st)
-        .with_timezone(&chrono_tz::Europe::Kiev)
-        .date_naive();
-    let day = |k: &str| -> Result<NaiveDate, ()> {
-        match q.get(k).map(|s| s.trim()).filter(|s| !s.is_empty()) {
-            None => Ok(today),
-            Some(s) => NaiveDate::parse_from_str(s, "%Y-%m-%d").map_err(|_| ()),
-        }
-    };
-    let (Ok(from), Ok(to)) = (day("from"), day("to")) else {
-        return bad_request(&sess.csrf, "Дати мають бути у форматі РРРР-ММ-ДД.");
+    let Some((from, to)) = period_days(&st, &q) else {
+        return bad_request(&sess.csrf, PERIOD_DATES_FORMAT);
     };
     let f = esc(&fiscal_number);
     let mut body = format!(
         "<p><a href=\"/kasa/{f}\">← Каса {f}</a></p><h1>Звіт за період — каса {f}</h1>\
          <form method=\"get\" action=\"/kasa/{f}/zvit\" class=\"pager\">\
-         <div><label for=\"from\">з (дата за Києвом)</label><input id=\"from\" name=\"from\" type=\"date\" value=\"{}\"></div>\
-         <div><label for=\"to\">по</label><input id=\"to\" name=\"to\" type=\"date\" value=\"{}\"></div>\
-         <div><button type=\"submit\">Показати</button></div></form>",
-        esc(&from.to_string()),
-        esc(&to.to_string()),
+         <div><label for=\"from\">з (дата за Києвом)</label><input id=\"from\" name=\"from\" type=\"date\" value=\"{from}\"></div>\
+         <div><label for=\"to\">по</label><input id=\"to\" name=\"to\" type=\"date\" value=\"{to}\"></div>\
+         <div><button type=\"submit\">Показати</button></div></form>\
+         <p><a class=\"more\" id=\"print\" href=\"/kasa/{f}/zvit/druk?from={from}&amp;to={to}\">Друк звіту →</a></p>",
+        from = esc(&from.to_string()),
+        to = esc(&to.to_string()),
     );
     let report = match crate::services::period_report::period_report(
         &st.inner.main,

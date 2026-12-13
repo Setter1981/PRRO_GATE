@@ -18,8 +18,8 @@ use super::security::Session;
 use super::{AdminSettings, AdminUiState, AUDIT_ACTOR};
 use crate::admin_w4_z0::{self as cfg, AddFnArgs, AddTaxGroupArgs, CfgAdminError, OfflineSettings};
 use crate::config::ListenerKind;
-use crate::db::models::enums::FiscalMode;
-use crate::db::repositories::fiscal_number_config;
+use crate::db::models::enums::{FiscalMode, Severity};
+use crate::db::repositories::{audit_log, fiscal_number_config, print_settings};
 use crate::runtime::singleton::{self, PidLock, SettingsRefused};
 
 type FormMap = Form<HashMap<String, String>>;
@@ -288,6 +288,38 @@ async fn render(
         }
     ));
 
+    // Printing.
+    let ps = match print_settings::get(&st.inner.main, fiscal_number).await {
+        Ok(p) => p,
+        Err(e) => return internal_error("print_settings", &e),
+    };
+    let mm = print_settings::paper_mm(ps.paper);
+    let checked = |on: bool| if on { " checked" } else { "" };
+    body.push_str(&format!(
+        "<h2>Друк</h2><div class=\"card\"><form method=\"post\" action=\"{base}/druk\" \
+         class=\"row-form\">{csrf}\
+         <fieldset><legend>Ширина паперу</legend>\
+         <label><input type=\"radio\" name=\"paper\" value=\"57\"{p57}> 57 мм</label>\
+         <label><input type=\"radio\" name=\"paper\" value=\"80\"{p80}> 80 мм</label></fieldset>\
+         <div><label><input type=\"checkbox\" name=\"console_auto_print\" value=\"1\"{auto}> \
+         Друкувати одразу після документа з каси-консолі</label></div>\
+         <div><label><input type=\"checkbox\" name=\"show_slip\" value=\"1\"{slip}> \
+         Друкувати дані картки й термінала на чеку</label></div>\
+         <div class=\"wide\"><label for=\"pfooter\">Текст унизу чека продажу — до {lines} \
+         рядків, до {chars} символів у рядку</label>\
+         <textarea id=\"pfooter\" name=\"footer\" rows=\"{lines}\" cols=\"48\">{footer}</textarea></div>\
+         <div><button type=\"submit\">Зберегти</button></div></form>\
+         <p class=\"small\">Діє одразу: для сторінки «Друк» і для друкованої форми, яку \
+         отримує касова програма.</p></div>",
+        p57 = checked(mm == 57),
+        p80 = checked(mm == 80),
+        auto = checked(ps.console_auto_print),
+        slip = checked(ps.show_slip),
+        lines = print_settings::FOOTER_MAX_LINES,
+        chars = print_settings::FOOTER_MAX_LINE_CHARS,
+        footer = esc(&ps.footer_text),
+    ));
+
     // Tax groups.
     body.push_str(
         "<h2>Податкові групи</h2><p class=\"small\">Діє з наступного чека.</p>\
@@ -510,6 +542,107 @@ pub(super) async fn scheduled_z_post(
             } else {
                 "Z-звіт за розкладом вимкнено. Z через 24 години діє, як і раніше.".to_string()
             })
+        },
+    )
+    .await
+}
+
+/// The audit event of a change of a register's print settings.
+pub const PRINT_SETTINGS_AUDIT_EVENT: &str = "ADMIN_FN_PRINT_SETTINGS_SET";
+
+fn footer_error_text(e: print_settings::FooterError) -> String {
+    use print_settings::FooterError as E;
+    match e {
+        E::TooManyLines => format!(
+            "Текст унизу чека — не більше {} рядків.",
+            print_settings::FOOTER_MAX_LINES
+        ),
+        E::LineTooLong { line } => format!(
+            "Рядок {line} тексту внизу чека довший за {} символів.",
+            print_settings::FOOTER_MAX_LINE_CHARS
+        ),
+        E::ControlCharacter { line } => {
+            format!("Рядок {line} тексту внизу чека містить службовий символ (табуляцію тощо).")
+        }
+    }
+}
+
+/// `POST /kasa/:fn/nalashtuvannia/druk` — the register's print settings (receipt printing B1):
+/// paper, auto-print from the console, the card-slip block, the footer. Checked first, then
+/// written with its audit row in ONE short `BEGIN IMMEDIATE` transaction; a refused form writes
+/// nothing.
+pub(super) async fn print_post(
+    State(st): State<AdminUiState>,
+    Path(fiscal_number): Path<String>,
+    headers: HeaderMap,
+    Form(form): FormMap,
+) -> Response {
+    change(
+        st,
+        fiscal_number,
+        headers,
+        form,
+        |st, _s, f, form| async move {
+            let paper = form
+                .get("paper")
+                .and_then(|v| super::print::parse_paper(v))
+                .ok_or_else(|| "Оберіть ширину паперу: 57 або 80 мм.".to_string())?;
+            let footer_text =
+                print_settings::normalise_footer(form.get("footer").map_or("", String::as_str))
+                    .map_err(footer_error_text)?;
+            let infrastructure = |e: &dyn std::fmt::Display| {
+                tracing::error!(target: "prro::admin_ui", error = %e, "print settings change failed");
+                "Не вдалося зберегти — подробиці в журналі служби.".to_string()
+            };
+            match fiscal_number_config::get(&st.inner.main, &f).await {
+                Ok(Some(_)) => {}
+                Ok(None) => return Err(format!("Каси {f} у шлюзі немає.")),
+                Err(e) => return Err(infrastructure(&e)),
+            }
+            let previous = print_settings::get(&st.inner.main, &f)
+                .await
+                .map_err(|e| infrastructure(&e))?;
+            let new = print_settings::StoredPrintSettings {
+                paper,
+                console_auto_print: form.contains_key("console_auto_print"),
+                show_slip: form.contains_key("show_slip"),
+                footer_text,
+                updated_at: None,
+            };
+            let view = |s: &print_settings::StoredPrintSettings| {
+                serde_json::json!({
+                    "paper_width_mm": print_settings::paper_mm(s.paper),
+                    "console_auto_print": s.console_auto_print,
+                    "show_slip": s.show_slip,
+                    "footer_text": s.footer_text,
+                })
+            };
+            let payload = serde_json::json!({
+                "fiscal_number": f,
+                "previous": previous.updated_at.as_ref().map(|_| view(&previous)),
+                "new": view(&new),
+            })
+            .to_string();
+            let updated_at = super::pages::now(&st).to_rfc3339();
+            crate::db::tx::with_immediate(&st.inner.main, move |tx| {
+                Box::pin(async move {
+                    print_settings::upsert(tx, &f, &new, &updated_at).await?;
+                    audit_log::append_tx(
+                        tx,
+                        "operator",
+                        &f,
+                        PRINT_SETTINGS_AUDIT_EVENT,
+                        Severity::Info,
+                        Some(AUDIT_ACTOR),
+                        Some(&payload),
+                    )
+                    .await?;
+                    Ok::<(), anyhow::Error>(())
+                })
+            })
+            .await
+            .map_err(|e| infrastructure(&e))?;
+            Ok("Налаштування друку збережено. Діють одразу.".to_string())
         },
     )
     .await
