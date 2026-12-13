@@ -68,7 +68,7 @@ Sibling crates: `prro_crypto` / `prro_crypto_v2` (DSTU signing), `prro_sidecar`,
 
 **Request flow (all paths under `rust/prro/src/`):**
 ```
-runtime/ingress/server.rs        ← axum router: POST /v1/ingress/:source, GET /v1/status/:fn
+runtime/ingress/server.rs        ← axum router: POST /v1/ingress/:source, GET /v1/status/:fn, GET /v1/print/:fn
   → runtime/ingress/{preflight,convert,handler}.rs  ← validate + normalize to the canonical command
   → db/repositories/ingress_inbox.rs                ← idempotent inbox row (NEW/PROCESSING/DONE/…)
   → services/write_path/inline.rs                   ← drives the stages, single-writer per fiscal_number
@@ -120,8 +120,9 @@ guard-B, and the `invariant_scan` seed check):
 no `crypto.provider` key in `config/mod.rs`; `prro_sidecar` is a separate binary, not the gateway's
 signing path.
 
-**Health endpoints:** the gateway's ingress router serves exactly two routes —
-`POST /v1/ingress/:source` and `GET /v1/status/:fn` (`runtime/ingress/server.rs`). `/health/live` and
+**Health endpoints:** the gateway's ingress router serves exactly three routes —
+`POST /v1/ingress/:source`, `GET /v1/status/:fn` and the read-only reprint route `GET /v1/print/:fn`
+(`runtime/ingress/server.rs`; `?print=1` on the POST adds the print block). `/health/live` and
 `/health/ready` exist only in the **`prro_sidecar`** binary; `/health/startup` and `/metrics` are NOT
 implemented anywhere in Rust.
 

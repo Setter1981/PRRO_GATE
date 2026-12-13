@@ -80,6 +80,20 @@ pub async fn get_tx(
     Ok(row)
 }
 
+/// Read a single artefact through the pool — for read-only callers outside any write
+/// transaction (the print block reads a Z's `PayloadXml`). `None` if the pair has no row.
+pub async fn get(
+    pool: &sqlx::SqlitePool,
+    doc_id: DocumentId,
+    kind: DocumentFileKind,
+) -> sqlx::Result<Option<Vec<u8>>> {
+    sqlx::query_scalar("SELECT content FROM document_files WHERE document_id = ? AND kind = ?")
+        .bind(DbDocumentId(doc_id))
+        .bind(kind)
+        .fetch_optional(pool)
+        .await
+}
+
 /// W10.4 step 2 — atomic in-place replacement of an artifact row.
 ///
 /// Used by the MAC-recovery orchestrator (`mac_recovery.rs`) inside
