@@ -8342,6 +8342,43 @@ fn regression_crash_after_sign_behind_operator_release_rests_no_signed_doc_multi
     );
 }
 
+/// Fuzzer find 2026-12-13 (seed `cc 3457a5d5…`; `fuzz_finding_cash_anchor_drift.rs`) — a shift
+/// closed by the operator's Accepted ruling on its held online Z (edge 10 through
+/// `operator_completion`). Production now persists the closing drawer on that close
+/// (`shift::transition::apply_shift_transition`), so the next shift opens on it, and the model
+/// carries it too (`RefModel::apply_operator_complete`). The X report in the next shift is the
+/// differential: with the production fix and the old model, prod read 15 000 against the model's 0.
+#[test]
+fn regression_operator_accepted_held_z_carries_the_closing_drawer() {
+    drive(
+        &[
+            Op::OnlineSell(DpsScript::ack_path()),
+            Op::OnlineZReport(DpsScript::superseded_tip()),
+            Op::OperatorComplete(OperatorResolutionKind::Accepted),
+            Op::OnlineShiftOpen(DpsScript::ack_path()),
+            Op::XReport,
+        ],
+        false,
+    );
+}
+
+/// The offline twin — the drain finalize of an offline Z (edge 13) now persists the closing
+/// drawer. The model already carried it (its drain arm), so before the production fix the X report
+/// in the next shift read prod 0 against the model's 15 000.
+#[test]
+fn regression_offline_z_drain_carries_the_closing_drawer() {
+    drive(
+        &[
+            Op::OfflineSell,
+            Op::OfflineZReport,
+            Op::GoOnline(DpsScript::ack_path()),
+            Op::OnlineShiftOpen(DpsScript::ack_path()),
+            Op::XReport,
+        ],
+        true,
+    );
+}
+
 /// Fuzzer find 2026-12-13 (`harness_multi_fn_online_seeded`, seed `cc e90495b2…` in
 /// `invariant_fuzzer.multi.regressions`; adjudicated: production right, a model gap). A sale whose
 /// confirmation is unclear (sent and numbered, the tax service's `lastChk` has nothing yet — it
