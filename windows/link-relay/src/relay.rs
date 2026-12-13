@@ -440,6 +440,8 @@ impl Shared {
         for conn in state.conns.values() {
             let reason = if mode == Mode::Cut {
                 Some("cut")
+            } else if leaving_drops && conn.dropped_any() {
+                Some("dropped-bytes")
             } else if leaving_drops && conn.no_upstream {
                 Some("hold-ended")
             } else {
