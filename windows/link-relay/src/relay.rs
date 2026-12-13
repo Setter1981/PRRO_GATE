@@ -217,7 +217,7 @@ impl Queue {
             return false;
         }
         waiting.bytes += size;
-        waiting.items.push_front(item);
+        waiting.items.push_back(item);
         self.changed.notify_all();
         true
     }
