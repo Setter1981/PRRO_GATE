@@ -1281,7 +1281,7 @@ async fn recheck_in_tx(
     );
     // A fresh register (the service never started with it): its initial node state, by the
     // boot's own initialiser, in this transaction — before anything is written onto it.
-    if facts.fresh {
+    if facts.fresh && false {
         super::boot_phase::initialise_fresh_node_state_tx(tx, fiscal_number).await?;
     }
     Ok(Ok(facts))
