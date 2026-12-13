@@ -578,6 +578,8 @@ struct Stub {
     url: String,
     got: Requests,
     status: Arc<AtomicU16>,
+    /// The body of every answer (`{}` unless a test sets it).
+    answer: Arc<Mutex<Vec<u8>>>,
 }
 
 impl Stub {
@@ -597,13 +599,14 @@ async fn stub() -> Stub {
     let url = format!("http://{}", listener.local_addr().unwrap());
     let got = Arc::new(Mutex::new(Vec::new()));
     let status = Arc::new(AtomicU16::new(200));
-    let (g, s) = (got.clone(), status.clone());
+    let answer = Arc::new(Mutex::new(b"{}".to_vec()));
+    let (g, s, a) = (got.clone(), status.clone(), answer.clone());
     tokio::spawn(async move {
         loop {
             let Ok((mut sock, _)) = listener.accept().await else {
                 return;
             };
-            let (g, s) = (g.clone(), s.clone());
+            let (g, s, a) = (g.clone(), s.clone(), a.clone());
             tokio::spawn(async move {
                 let mut buf = Vec::new();
                 let mut tmp = [0u8; 8192];
@@ -641,14 +644,22 @@ async fn stub() -> Stub {
                 }
                 g.lock().unwrap().push((path, buf[head_end..].to_vec()));
                 let code = s.load(Ordering::SeqCst);
+                let body = a.lock().unwrap().clone();
                 let resp = format!(
-                    "HTTP/1.1 {code} X\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+                    "HTTP/1.1 {code} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
                 );
                 let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.write_all(&body).await;
             });
         }
     });
-    Stub { url, got, status }
+    Stub {
+        url,
+        got,
+        status,
+        answer,
+    }
 }
 
 async fn looped(s: &Stub, level: u8) -> (Gw, Runner) {
@@ -1096,5 +1107,151 @@ fn the_interval_and_timeout_are_clamped_to_their_bounds() {
             ..TelemetryCfg::default()
         };
         assert_eq!(c.clamped_timeout_seconds(), want, "timeout {set}");
+    }
+}
+
+// ── second pass (PR #488 CI at 271b9db9) ─────────────────────────────────────────────────────
+
+#[test]
+fn the_crash_folder_drops_every_record_past_200_in_one_read() {
+    let dir = tempfile::tempdir().unwrap();
+    for n in 0..205 {
+        std::fs::write(
+            dir.path().join(format!("crash-{n:04}.json")),
+            record_json(&n.to_string()),
+        )
+        .unwrap();
+    }
+    let got = crash::read_records(dir.path());
+    assert_eq!(got.len(), 200, "the five oldest go in one read");
+    assert_eq!(got[0].0, "crash-0005.json");
+    assert!(!dir.path().join("crash-0004.json").exists());
+    assert!(dir.path().join("crash-0005.json").exists());
+}
+
+fn queued_seqs(q: &std::path::Path) -> Vec<u64> {
+    queue::list(q).iter().map(|x| x.seq).collect()
+}
+
+#[test]
+fn the_queue_keeps_exactly_max_bytes_and_drops_the_oldest_past_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let q = dir.path().join("q");
+    assert_eq!(queue::push(&q, 1, 1, &[b'a'; 10], 200, 20).unwrap(), 0);
+    assert_eq!(
+        queue::push(&q, 2, 1, &[b'b'; 10], 200, 20).unwrap(),
+        0,
+        "20 bytes of 20: within the bound"
+    );
+    assert_eq!(queued_seqs(&q), vec![1, 2]);
+    assert_eq!(
+        queue::push(&q, 3, 1, &[b'c'; 10], 200, 20).unwrap(),
+        1,
+        "30 bytes of 20: the oldest goes"
+    );
+    assert_eq!(queued_seqs(&q), vec![2, 3]);
+}
+
+#[test]
+fn a_single_report_over_max_bytes_is_still_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let q = dir.path().join("q");
+    assert_eq!(queue::push(&q, 1, 1, &[b'a'; 100], 200, 10).unwrap(), 0);
+    assert_eq!(
+        queued_seqs(&q),
+        vec![1],
+        "the newest report is never dropped"
+    );
+}
+
+#[test]
+fn a_level_2_last_sent_copy_goes_with_level_2_and_with_consent_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let last = dir.path().join(queue::LAST_SENT);
+    // As sent (pretty JSON), compact, and with consent off.
+    for (body, purged_with) in [
+        (
+            &b"{\n  \"consent_level\": 2,\n  \"cases\": []\n}"[..],
+            Some(2),
+        ),
+        (&b"{\"consent_level\":2}"[..], Some(2)),
+        (&b"{\n  \"consent_level\": 2\n}"[..], None),
+    ] {
+        std::fs::write(&last, body).unwrap();
+        queue::purge(dir.path(), purged_with);
+        assert!(!last.exists(), "{purged_with:?}: a level-2 copy goes");
+    }
+    // A level-1 copy is the operator's record of what left: it stays.
+    std::fs::write(&last, b"{\n  \"consent_level\": 1\n}").unwrap();
+    queue::purge(dir.path(), Some(2));
+    queue::purge(dir.path(), None);
+    assert!(last.exists());
+}
+
+#[tokio::test]
+async fn log_message_text_is_kept_only_while_consent_is_at_level_2() {
+    install_counting_layer();
+    let g = gateway(None, "", at(0, 0, 0)).await;
+    let mut r = Runner::new(g.main.clone(), g.handle.clone());
+    for (level, kept) in [(1u8, false), (2, true), (1, false), (0, false)] {
+        consent::set_level(&g.main, level, true, &g.handle.queue_dir, "t")
+            .await
+            .unwrap();
+        r.tick_at(at(0, 0, 0)).await.unwrap();
+        error_with_a_field();
+        let site = logs::snapshot()
+            .into_iter()
+            .find(|s| s.location.contains("telemetry_teeth.rs:"))
+            .expect("our site");
+        assert_eq!(
+            site.last_message.is_some(),
+            kept,
+            "level {level}: {:?}",
+            site.last_message
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_answer_of_several_kilobytes_is_read_whole_and_its_advice_kept() {
+    let s = stub().await;
+    let notice = "н".repeat(2500);
+    *s.answer.lock().unwrap() =
+        format!(r#"{{"latest_version":"9.9.9","notice":"{notice}"}}"#).into_bytes();
+    let (g, mut r) = looped(&s, 1).await;
+    r.tick_at(at(0, 0, 0)).await.unwrap();
+    let advice = store::meta_get(&g.main, prro::telemetry::runner::META_ADVICE)
+        .await
+        .unwrap()
+        .expect("the advice of a 5 KB answer is kept");
+    let v: serde_json::Value = serde_json::from_str(&advice).unwrap();
+    assert_eq!(v["latest_version"], "9.9.9");
+    assert_eq!(v["notice"].as_str().unwrap().chars().count(), 500);
+}
+
+#[tokio::test]
+async fn advice_with_only_a_version_or_only_a_notice_is_taken() {
+    use prro::telemetry::send::{post, Sent, Target};
+    let s = stub().await;
+    let target = Target {
+        url: format!("{}/v1/pulse", s.url),
+        secret: "s".into(),
+        enrollment_key: None,
+        timeout: std::time::Duration::from_secs(5),
+        max_response_bytes: 64 * 1024,
+    };
+    for (answer, want) in [
+        (r#"{"latest_version":"9.9.9"}"#, Some((Some("9.9.9"), None))),
+        (r#"{"notice":"оновіть"}"#, Some((None, Some("оновіть")))),
+        (r#"{"x":1}"#, None),
+    ] {
+        *s.answer.lock().unwrap() = answer.as_bytes().to_vec();
+        let got = match post(&target, b"{}".to_vec(), false).await {
+            Sent::Delivered(a) => a.map(|a| (a.latest_version, a.notice)),
+            other => panic!("{other:?}"),
+        };
+        let want = want
+            .map(|(v, n): (Option<&str>, Option<&str>)| (v.map(String::from), n.map(String::from)));
+        assert_eq!(got, want, "{answer}");
     }
 }
