@@ -906,14 +906,14 @@ fn plan(
     };
     // S6 — the latest document not an offline session's BEGIN — before S4, so a BEGIN is
     // reported as the unfinished offline session it is, never as a foreign register.
-    if read.summary.c_type.as_deref() == Some("109") {
-        return Plan::Refuse(Refused::OfflineSessionOnServer);
-    }
     // S4 — this register's document (its number, compared on the raw field). The taxpayer
     // number is not a refusal: the other program writes the VAT number or `0` there.
     let (fn_ok, _) = read.ours(fiscal_number, tax_number);
     if !fn_ok {
         return Plan::Refuse(read.foreign(fiscal_number, tax_number));
+    }
+    if read.summary.c_type.as_deref() == Some("109") {
+        return Plan::Refuse(Refused::OfflineSessionOnServer);
     }
     // S7 — already our seed.
     if facts.seed == Some(read.seed) {
