@@ -1,0 +1,6 @@
+live-dps	prro	prro::migration_020_fk_constraint	accepts_valid_ten_digit_fiscal_number	false
+live-dps	prro	prro::migration_020_fk_constraint	rejects_eleven_digit_fiscal_number	false
+live-dps	prro	prro::migration_020_fk_constraint	rejects_fiscal_number_with_letter_in_middle	false
+live-dps	prro	prro::migration_020_fk_constraint	rejects_is_active_value_outside_zero_one	false
+live-dps	prro	prro::migration_020_fk_constraint	rejects_nine_digit_fiscal_number	false
+live-dps	prro	prro::migration_020_fk_constraint	rejects_non_numeric_fiscal_number	false

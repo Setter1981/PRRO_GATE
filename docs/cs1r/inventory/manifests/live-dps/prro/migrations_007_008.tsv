@@ -1,0 +1,7 @@
+live-dps	prro	prro::migrations_007_008	doc_state_sending_round_trips_through_sqlx	false
+live-dps	prro	prro::migrations_007_008	migration_007_unique_index_blocks_duplicate_fn_lnd	false
+live-dps	prro	prro::migrations_007_008	migration_007_unique_index_listed_in_sqlite_master	false
+live-dps	prro	prro::migrations_007_008	migration_008_bogus_state_still_rejected_by_check	false
+live-dps	prro	prro::migrations_007_008	migration_008_pending_index_where_clause_includes_sending	false
+live-dps	prro	prro::migrations_007_008	migration_008_preserves_fiscal_documents_and_document_files	false
+live-dps	prro	prro::migrations_007_008	migration_008_sending_state_accepted_by_check	false

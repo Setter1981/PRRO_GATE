@@ -1,0 +1,15 @@
+live-dps	prro	prro::l0_l1_cash_ledger	pin_l0_aggregate_excludes_card	false
+live-dps	prro	prro::l0_l1_cash_ledger	pin_l0_aggregate_mixed_receipt	false
+live-dps	prro	prro::l0_l1_cash_ledger	pin_l0_aggregate_shift_cash_two_sells	false
+live-dps	prro	prro::l0_l1_cash_ledger	pin_l0_boot_reconcile_detects_drift	false
+live-dps	prro	prro::l0_l1_cash_ledger	pin_l0_carry_across_shifts	false
+live-dps	prro	prro::l0_l1_cash_ledger	pin_l0_cash_return_subtracts	false
+live-dps	prro	prro::l0_l1_cash_ledger	pin_l0_cash_sales_sum	false
+live-dps	prro	prro::l0_l1_cash_ledger	pin_l0_empty_shift_zero	false
+live-dps	prro	prro::l0_l1_cash_ledger	pin_l0_mixed_receipt	false
+live-dps	prro	prro::l0_l1_cash_ledger	pin_l0_noncash_excluded	false
+live-dps	prro	prro::l0_l1_cash_ledger	pin_l1_exact_zero_ok	false
+live-dps	prro	prro::l0_l1_cash_ledger	pin_l1_noncash_return_not_gated	false
+live-dps	prro	prro::l0_l1_cash_ledger	pin_l1_return_over_empty_drawer_refused	false
+live-dps	prro	prro::l0_l1_cash_ledger	pin_l1_return_within_balance_ok	false
+live-dps	prro	prro::l0_l1_cash_ledger	pin_l1_teeth_revert_guard	false

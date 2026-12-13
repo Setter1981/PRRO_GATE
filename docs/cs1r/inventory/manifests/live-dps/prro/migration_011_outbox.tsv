@@ -1,0 +1,8 @@
+live-dps	prro	prro::migration_011_outbox	enqueue_document_tx_inserts_with_defaults	false
+live-dps	prro	prro::migration_011_outbox	enqueue_twice_for_same_doc_violates_pk	false
+live-dps	prro	prro::migration_011_outbox	fk_restrict_blocks_doc_delete_with_pending_outbox	false
+live-dps	prro	prro::migration_011_outbox	get_for_document_returns_none_for_missing_row	false
+live-dps	prro	prro::migration_011_outbox	migration_011_creates_table_and_indexes	false
+live-dps	prro	prro::migration_011_outbox	pending_partial_index_filters_published_rows	false
+live-dps	prro	prro::migration_011_outbox	published_status_without_published_at_violates_check	false
+live-dps	prro	prro::migration_011_outbox	unknown_status_violates_check	false

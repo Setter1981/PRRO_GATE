@@ -1,0 +1,2 @@
+live-dps	prro	prro::migration_047_offline_session_aborted_at	fresh_db_has_aborted_at_and_an_abort_stamps_it	false
+live-dps	prro	prro::migration_047_offline_session_aborted_at	upgrade_backfills_aborted_at_from_the_abort_audit_row	false

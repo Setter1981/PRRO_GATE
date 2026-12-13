@@ -1,0 +1,14 @@
+live-dps	prro	prro::live_dps_extended_smoke	host_of_isolates_authority_and_blocks_prod_tricks	false
+live-dps	prro	prro::live_dps_extended_smoke	live_probe_webcheck_exact_begin	true
+live-dps	prro	prro::live_dps_extended_smoke	live_recover_close_dangling_offline_session	true
+live-dps	prro	prro::live_dps_extended_smoke	live_recover_close_open_shift	true
+live-dps	prro	prro::live_dps_extended_smoke	live_smoke_1_connect_probe	true
+live-dps	prro	prro::live_dps_extended_smoke	live_smoke_2_last_chk_real	true
+live-dps	prro	prro::live_dps_extended_smoke	live_smoke_3_mac_seed	true
+live-dps	prro	prro::live_dps_extended_smoke	live_smoke_4_extended_sell_native_sign	true
+live-dps	prro	prro::live_dps_extended_smoke	live_smoke_5a_status_probe	true
+live-dps	prro	prro::live_dps_extended_smoke	live_smoke_5b_shift_open	true
+live-dps	prro	prro::live_dps_extended_smoke	live_smoke_6_extended_sell	true
+live-dps	prro	prro::live_dps_extended_smoke	live_smoke_7_z_report	true
+live-dps	prro	prro::live_dps_extended_smoke	live_smoke_8_ask_offline_codes	true
+live-dps	prro	prro::live_dps_extended_smoke	live_smoke_9_offline_drain_mac_id	true

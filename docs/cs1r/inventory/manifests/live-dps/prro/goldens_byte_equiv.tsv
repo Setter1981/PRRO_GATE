@@ -1,0 +1,10 @@
+live-dps	prro	prro::goldens_byte_equiv	cms_deterministic_prefix_equals_sell_xml	false
+live-dps	prro	prro::goldens_byte_equiv	missing_golden_panics_with_remediation_message	false
+live-dps	prro	prro::goldens_byte_equiv	prevhash_seed_is_32_zero_bytes	false
+live-dps	prro	prro::goldens_byte_equiv	return_shares_sell_body_and_differs_only_in_check_type	false
+live-dps	prro	prro::goldens_byte_equiv	xml_return_byte_equivalent	false
+live-dps	prro	prro::goldens_byte_equiv	xml_sell_byte_equivalent	false
+live-dps	prro	prro::goldens_byte_equiv	xml_sell_extended_byte_equivalent	false
+live-dps	prro	prro::goldens_byte_equiv	xml_shift_open_byte_equivalent	false
+live-dps	prro	prro::goldens_byte_equiv	xml_z_report_byte_equivalent_doubles_as_close_shift	false
+live-dps	prro	prro::goldens_byte_equiv	xml_z_report_extended_byte_equivalent	false

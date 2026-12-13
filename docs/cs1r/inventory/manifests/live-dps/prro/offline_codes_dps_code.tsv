@@ -1,0 +1,10 @@
+live-dps	prro	prro::offline_codes_dps_code	dps_code_batch_with_partial_dedupe	false
+live-dps	prro	prro::offline_codes_dps_code	dps_code_dedupe_is_idempotent	false
+live-dps	prro	prro::offline_codes_dps_code	dps_code_empty_slice_is_noop	false
+live-dps	prro	prro::offline_codes_dps_code	drill_seed_path_unaffected	false
+live-dps	prro	prro::offline_codes_dps_code	migration_028_dps_code_column_exists	false
+live-dps	prro	prro::offline_codes_dps_code	migration_028_partial_unique_index_exists	false
+live-dps	prro	prro::offline_codes_dps_code	migration_028_two_null_dps_codes_same_fn_not_unique_violation	false
+live-dps	prro	prro::offline_codes_dps_code	offline_codes_dps_code_column_roundtrips	false
+live-dps	prro	prro::offline_codes_dps_code	offline_codes_dps_code_sequential_lnd_assignment	false
+live-dps	prro	prro::offline_codes_dps_code	seed_code_range_still_idempotent_with_dps_column_present	false

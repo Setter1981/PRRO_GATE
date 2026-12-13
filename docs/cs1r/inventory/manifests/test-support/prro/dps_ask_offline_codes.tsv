@@ -1,0 +1,8 @@
+test-support	prro	prro::dps_ask_offline_codes	ask_codes_call_log_records_in_order	false
+test-support	prro	prro::dps_ask_offline_codes	ask_codes_over_call_returns_typed_error	false
+test-support	prro	prro::dps_ask_offline_codes	ask_offline_codes_decodes_real_capture	false
+test-support	prro	prro::dps_ask_offline_codes	ask_offline_codes_server_error_passthrough	false
+test-support	prro	prro::dps_ask_offline_codes	decode_real_fixture_inner_xml	false
+test-support	prro	prro::dps_ask_offline_codes	parse_offline_codes_xml_decodes_multiple_ids	false
+test-support	prro	prro::dps_ask_offline_codes	parse_offline_codes_xml_empty_returns_ok_empty	false
+test-support	prro	prro::dps_ask_offline_codes	parse_offline_codes_xml_no_rs_wrapper	false

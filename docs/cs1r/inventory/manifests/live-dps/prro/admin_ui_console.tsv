@@ -1,0 +1,6 @@
+live-dps	prro	prro::admin_ui_console	a_cashier_changes_their_pin	false
+live-dps	prro	prro::admin_ui_console	a_shift_from_the_console_goes_the_way_of_1c	false
+live-dps	prro	prro::admin_ui_console	a_wrong_cashier_pin_issues_nothing	false
+live-dps	prro	prro::admin_ui_console	an_offline_register_issues_from_the_console_with_its_offline_code	false
+live-dps	prro	prro::admin_ui_console	no_session_bad_csrf_or_foreign_origin_issues_nothing	false
+live-dps	prro	prro::admin_ui_console	without_the_service_write_path_the_console_is_unavailable	false

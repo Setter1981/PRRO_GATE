@@ -1,0 +1,9 @@
+test-support	prro-domain	prro-domain::rp4b_2_classify_graph_pin	active_retry_class_wire_strings_match_error_routing	false
+test-support	prro-domain	prro-domain::rp4b_2_classify_graph_pin	d3_parsed_indeterminate_yields_submitted_unknown	false
+test-support	prro-domain	prro-domain::rp4b_2_classify_graph_pin	d3_parsed_reject_yields_submitted_not_unknown	false
+test-support	prro-domain	prro-domain::rp4b_2_classify_graph_pin	hydrated_retry_class_round_trips_all_8	false
+test-support	prro-domain	prro-domain::rp4b_2_classify_graph_pin	node_effect_discriminates_offline168_from_verify	false
+test-support	prro-domain	prro-domain::rp4b_2_classify_graph_pin	observed_outcome_v1_carries_all_fields	false
+test-support	prro-domain	prro-domain::rp4b_2_classify_graph_pin	rp4b_2_classify_full_graph_matches_normative	false
+test-support	prro-domain	prro-domain::rp4b_2_classify_graph_pin	rp4b_3_parsed_rows_are_distinct_from_timeout	false
+test-support	prro-domain	prro-domain::rp4b_2_classify_graph_pin	sent_accepted_observe_rejects_empty_id	false
