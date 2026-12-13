@@ -613,6 +613,7 @@ live-dps	prro	prro	services::print_view::tests::error_codes_are_stable	false
 live-dps	prro	prro	services::print_view::tests::payment_class_is_cash_only_for_code_zero	false
 live-dps	prro	prro	services::print_view::tests::signed_ts_parses_into_its_local_fields	false
 live-dps	prro	prro	services::print_view::tests::tax_codes_8_9_10_print_their_wording_others_the_stored_rate	false
+live-dps	prro	prro	services::print_view::tests::the_levy_at_seven_and_a_half_percent_is_the_pension_fund_every_other_an_excise	false
 live-dps	prro	prro	services::print_view::tests::the_never_a_receipt_states_refuse_even_with_a_number	false
 live-dps	prro	prro	services::print_view::tests::the_signed_time_is_kyiv_local_across_daylight_saving	false
 live-dps	prro	prro	services::reconciliation::boot_phase::tests::answered_wire_contact_classifies_buckets	false
