@@ -133,12 +133,28 @@ async fn run_live_passes_in_sync_and_fails_on_a_divergence() {
     let (_d, pool) = ledger(true, Some("7001")).await;
     let in_sync = Stub::new(Ok(online()), Ok(ack("7001", vec![])));
     assert!(
-        run_live(&pool, &in_sync, &CheckSignBlob(vec![1]), FN, VALID_TO, "CN=T").await,
+        run_live(
+            &pool,
+            &in_sync,
+            &CheckSignBlob(vec![1]),
+            FN,
+            VALID_TO,
+            "CN=T"
+        )
+        .await,
         "in sync, a pool warning only: the run passes"
     );
     let diverged = Stub::new(Ok(online()), Ok(ack("7002", vec![])));
     assert!(
-        !run_live(&pool, &diverged, &CheckSignBlob(vec![1]), FN, VALID_TO, "CN=T").await,
+        !run_live(
+            &pool,
+            &diverged,
+            &CheckSignBlob(vec![1]),
+            FN,
+            VALID_TO,
+            "CN=T"
+        )
+        .await,
         "the last documents differ: the run fails"
     );
 }

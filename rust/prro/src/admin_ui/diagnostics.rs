@@ -922,7 +922,8 @@ mod tests {
     fn the_clock_line_counts_the_checks_without_an_answer() {
         let quiet = clock_line(Some(judged(Verdict::OnTime, 0)));
         assert!(!quiet.contains("без відповіді"), "{quiet}");
-        for (n, word) in [(1u32, "перевірка"), (3, "перевірки"), (5, "перевірок")] {
+        for (n, word) in [(1u32, "перевірка"), (3, "перевірки"), (5, "перевірок")]
+        {
             let line = clock_line(Some(ClockStatus {
                 last: None,
                 consecutive_failures: n,
@@ -954,7 +955,10 @@ mod tests {
             enabled: false,
             ..BackupCfg::default()
         };
-        assert_eq!(backup_lines(Some(&off), now), vec!["Резервні копії: вимкнено"]);
+        assert_eq!(
+            backup_lines(Some(&off), now),
+            vec!["Резервні копії: вимкнено"]
+        );
         let hourly = BackupCfg {
             dir: std::path::PathBuf::from("/nonexistent/prro-diagnostics-backups"),
             interval_seconds: 3600,
