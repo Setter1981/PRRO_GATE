@@ -678,7 +678,7 @@ impl PeerLedger {
             if doc_type == "OFFLINE_SESSION_BEGIN" {
                 return Some(server_refusal(-5, "go offline in offline mode"));
             }
-            if doc_type != "OFFLINE_SESSION_END" {
+            if !offline && doc_type != "OFFLINE_SESSION_END" {
                 return Some(server_refusal(-16, ""));
             }
         }
