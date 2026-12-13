@@ -18,7 +18,9 @@ use async_trait::async_trait;
 
 use crate::app::App;
 use crate::db::repositories::ingress_inbox::InboxRow;
-use crate::runtime::bindings::{BindingsRegistry, RegistryHandle, SignerSelectError};
+use crate::runtime::bindings::{
+    BindingsRegistry, OperatorKeyLoader, RegistryHandle, SignerSelectError,
+};
 use crate::runtime::ingress::seam::{FiscalError, FiscalOutcome, WritePathEntry};
 use crate::runtime::key_loader::build_fn_sign;
 use crate::services::offline_sync::auto_entry::{AutoEntry, DpsReachability, TcpReachability};
@@ -45,6 +47,9 @@ pub struct InlineWritePath {
     /// then on regardless of config. `None` — production: the probe is made per request
     /// from the register's own tax-service address (`endpoint_probe`).
     reachability: Option<Arc<dyn DpsReachability>>,
+    /// Opens a cashier's staged key when the switch to it falls due at his shift open
+    /// (`cashier_keys::opener_key_at_shift_open`). Production: the service's own loader.
+    key_loader: Arc<dyn OperatorKeyLoader>,
 }
 
 impl InlineWritePath {
@@ -71,7 +76,14 @@ impl InlineWritePath {
             registry,
             clock,
             reachability: None,
+            key_loader: Arc::new(crate::runtime::key_loader::JksOperatorKeyLoader),
         }
+    }
+
+    /// The same binding with another key loader for the switch to a staged key (tests).
+    pub fn with_key_loader(mut self, loader: Arc<dyn OperatorKeyLoader>) -> Self {
+        self.key_loader = loader;
+        self
     }
 
     /// The same binding with an injected connection probe (tests): the automatic offline
@@ -243,6 +255,40 @@ impl InlineWritePath {
                 return inline::refuse_pre_acquire(self.app.db(), row, event_type, code).await;
             }
         };
+        // A shift is opened only with the key of the opener's row in force in the database —
+        // what a restart loads (`cashier_keys`): a key staged for him is switched to here
+        // when due, and a key this registry still holds but the database no longer names
+        // (renewed, or the cashier removed) is refused HERE, under the lease and before
+        // anything is minted or signed. Other documents are untouched: inside a shift the
+        // opener's key in force signs to its end.
+        if row.operation_type == "SHIFT_OPEN" {
+            if let Some(cashier) = row.signed_by_cashier_id.as_deref() {
+                use crate::cashier_keys::{opener_key_at_shift_open, OpenerKey};
+                let refusal = match opener_key_at_shift_open(
+                    &self.app,
+                    self.key_loader.as_ref(),
+                    binding,
+                    fn_id,
+                    cashier,
+                    chrono::Utc::now(),
+                )
+                .await
+                {
+                    OpenerKey::Current => None,
+                    OpenerKey::Changing => Some((
+                        "REQUEST_REFUSED_CASHIER_KEY_CHANGING",
+                        codes::CASHIER_KEY_CHANGING,
+                    )),
+                    OpenerKey::NotRegistered => Some((
+                        "REQUEST_REFUSED_CASHIER_NOT_REGISTERED",
+                        codes::CASHIER_NOT_REGISTERED,
+                    )),
+                };
+                if let Some((event_type, code)) = refusal {
+                    return inline::refuse_pre_acquire(self.app.db(), row, event_type, code).await;
+                }
+            }
+        }
         inline::run(
             self.app.db(),
             self.app.db_secure(),

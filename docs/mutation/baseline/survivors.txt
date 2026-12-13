@@ -165,3 +165,4 @@ prro/src/runtime/ingress/inline_binding.rs:156:23: replace match guard e.is_pani
 prro/src/runtime/clock_check.rs:340:9: delete match arm EVENT_BACK_ON_TIME in seed_from_audit
 prro/src/services/print_view.rs:888:9: replace || with && in sections
 prro/src/services/print_view.rs:888:44: replace || with && in sections
+prro/src/cashier_keys.rs:581:46: replace < with <= in switch_all_due

@@ -314,6 +314,63 @@ enum AdminCmd {
         fiscal_number: String,
     },
 
+    /// Give a cashier his RENEWED key (a new certificate of the same person): it is opened
+    /// with the service's loader, must be valid now and issued to the same person (the tax
+    /// number in the certificate), and is stored as his next key. It becomes his key at the
+    /// first moment he has no open shift of his own on the register — at once when he has
+    /// none; otherwise after that shift is closed, at the latest at his next shift open. The
+    /// old key is kept as history. The owner must register the new key at the tax service
+    /// (form 5-ПРРО) before the cashier's first shift with it. May run beside the service.
+    /// Password as for add-operator.
+    RenewOperatorKey {
+        #[arg(long)]
+        config: PathBuf,
+        /// The cashier (the INN he was registered with).
+        #[arg(long)]
+        inn: String,
+        /// The renewed key file.
+        #[arg(long)]
+        key_path: String,
+        /// The register he works on.
+        #[arg(long = "fn")]
+        fiscal_number: String,
+    },
+
+    /// Make an active cashier the register's PRIMARY (whose key signs what no cashier is
+    /// named for: recovery, the drain, the probes, the automatic Z, the offline-code request).
+    /// At once when the register has no open shift; otherwise staged and applied when that
+    /// shift is closed (documents of an open shift keep their signer). Beside the running
+    /// service the change is staged and the service applies it within seconds. `--cancel`
+    /// cancels a staged change.
+    SetPrimaryOperator {
+        #[arg(long)]
+        config: PathBuf,
+        /// The cashier (the INN he was registered with); not needed with --cancel.
+        #[arg(long, required_unless_present = "cancel")]
+        inn: Option<String>,
+        /// The register.
+        #[arg(long = "fn")]
+        fiscal_number: String,
+        /// Cancel the staged change instead.
+        #[arg(long)]
+        cancel: bool,
+    },
+
+    /// Remove a cashier from a register (the row is kept as history, his key unloaded by the
+    /// service within seconds). Refused while he has a shift open that he opened there, and
+    /// for the register's last cashier. Removing the primary makes the earliest-added
+    /// remaining cashier the primary. May run beside the service.
+    RemoveOperator {
+        #[arg(long)]
+        config: PathBuf,
+        /// The cashier (the INN he was registered with).
+        #[arg(long)]
+        inn: String,
+        /// The register.
+        #[arg(long = "fn")]
+        fiscal_number: String,
+    },
+
     /// Point an operator at the place its key file now lives — for a key that MOVED (another
     /// folder or drive, a database carried to another computer). The file must open with the
     /// password already stored for the operator and, if the old file is still readable, be
@@ -1208,6 +1265,75 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                     }
                 }
             }
+            AdminCmd::RenewOperatorKey {
+                config,
+                inn,
+                key_path,
+                fiscal_number,
+            } => match prro::cashier_keys::run_renew_operator_key(
+                &config,
+                inn,
+                key_path,
+                fiscal_number,
+            )
+            .await
+            {
+                Ok(report) => {
+                    let (out, notes) = prro::cashier_keys::renew_report_lines(&report);
+                    println!("{out}");
+                    for note in notes {
+                        eprintln!("{note}");
+                    }
+                    Ok(())
+                }
+                Err(err) => {
+                    eprintln!("prro admin renew-operator-key: {err}");
+                    std::process::exit(err.exit_code());
+                }
+            },
+            AdminCmd::SetPrimaryOperator {
+                config,
+                inn,
+                fiscal_number,
+                cancel,
+            } => match prro::cashier_keys::run_set_primary_operator(
+                &config,
+                fiscal_number.clone(),
+                inn,
+                cancel,
+            )
+            .await
+            {
+                Ok(report) => {
+                    println!(
+                        "{}",
+                        prro::cashier_keys::primary_report_line(&fiscal_number, &report)
+                    );
+                    Ok(())
+                }
+                Err(err) => {
+                    eprintln!("prro admin set-primary-operator: {err}");
+                    std::process::exit(err.exit_code());
+                }
+            },
+            AdminCmd::RemoveOperator {
+                config,
+                inn,
+                fiscal_number,
+            } => match prro::cashier_keys::run_remove_operator(&config, inn, fiscal_number).await {
+                Ok(removed) => {
+                    println!(
+                        "ADMIN_OPERATOR_REMOVED OK fiscal_number={} new_primary={}",
+                        removed.fiscal_number,
+                        removed.new_primary.as_deref().unwrap_or("-"),
+                    );
+                    Ok(())
+                }
+                Err(err) => {
+                    eprintln!("prro admin remove-operator: {err}");
+                    std::process::exit(err.exit_code());
+                }
+            },
             AdminCmd::AddOperator {
                 config,
                 inn,
