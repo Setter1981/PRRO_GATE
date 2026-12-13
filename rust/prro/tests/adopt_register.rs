@@ -904,10 +904,16 @@ async fn a_lost_node_state_after_adoption_is_adopted_again_to_the_same_seed() {
     let again = stand.adopted(None).await;
 
     assert_eq!(again.adopted_seed, sha(&other));
-    assert!(!again.witness_written, "the projection already held the seed");
+    assert!(
+        !again.witness_written,
+        "the projection already held the seed"
+    );
     assert_eq!(stand.seed().await.as_deref(), Some(&sha(&other)[..]));
     assert_eq!(stand.witnesses().await.len(), 1, "still one witness");
-    assert_eq!(stand.rows("REGISTER_ADOPTED_FROM_TAX_SERVICE").await.len(), 2);
+    assert_eq!(
+        stand.rows("REGISTER_ADOPTED_FROM_TAX_SERVICE").await.len(),
+        2
+    );
     stand.scan_clean("after adopting again").await;
 }
 
@@ -932,7 +938,15 @@ async fn a_code_request_as_the_latest_document_is_adopted() {
 async fn non_issued_artifacts_do_not_stop_the_adoption() {
     let other = other_sale();
     let stand = register_with_history(&other).await;
-    stand.hand_doc(1, "SHIFT_OPEN", "REQUIRES_MANUAL_RECONCILIATION", None, None).await;
+    stand
+        .hand_doc(
+            1,
+            "SHIFT_OPEN",
+            "REQUIRES_MANUAL_RECONCILIATION",
+            None,
+            None,
+        )
+        .await;
     stand.hand_doc(2, "SELL", "REJECTED", None, None).await;
     stand.hand_doc(3, "SELL", "ABORTED", None, None).await;
     stand.hand_doc(4, "SELL", "CANCELLED", None, Some(7)).await;
@@ -968,7 +982,10 @@ async fn adopting_twice_writes_nothing_the_second_time() {
         }
     );
     assert_eq!(stand.witnesses().await.len(), 1, "no second witness");
-    assert_eq!(stand.rows("REGISTER_ADOPTED_FROM_TAX_SERVICE").await.len(), 1);
+    assert_eq!(
+        stand.rows("REGISTER_ADOPTED_FROM_TAX_SERVICE").await.len(),
+        1
+    );
     let info = stand.rows("REGISTER_ADOPT_NOTHING_TO_DO").await;
     assert_eq!(info.len(), 1, "{info:?}");
     assert_eq!(info[0].0, "INFO");
@@ -997,7 +1014,10 @@ async fn when_the_tax_services_tip_moves_a_second_adoption_follows_it() {
     let w = stand.witnesses().await;
     assert_eq!(w.len(), 2, "{w:?}");
     assert_eq!((w[0].0, w[1].0), (1, 1), "the same ordinal");
-    assert_eq!(stand.projected_tip().await.as_deref(), Some(&sha(&second_doc)[..]));
+    assert_eq!(
+        stand.projected_tip().await.as_deref(),
+        Some(&sha(&second_doc)[..])
+    );
     stand.scan_clean("after the second adoption").await;
 }
 
@@ -1010,7 +1030,12 @@ async fn a_register_without_documents_on_the_tax_service_has_nothing_to_adopt() 
 
     let outcome = stand.adopt(None).await.expect("genesis");
 
-    assert_eq!(outcome, AdoptRegisterOutcome::Genesis { fiscal_number: FN.into() });
+    assert_eq!(
+        outcome,
+        AdoptRegisterOutcome::Genesis {
+            fiscal_number: FN.into()
+        }
+    );
     assert_eq!(stand.seed().await, None);
     assert!(stand.witnesses().await.is_empty());
     let info = stand.rows("REGISTER_CHAIN_START_CONFIRMED").await;
@@ -1021,9 +1046,21 @@ async fn a_register_without_documents_on_the_tax_service_has_nothing_to_adopt() 
     stand.dps.push_status(Ok(status(false, true)));
     stand.dps.push_last(Ok(ack("EMPTY", vec![])));
     let outcome = stand.adopt(None).await.expect("genesis");
-    assert_eq!(outcome, AdoptRegisterOutcome::Genesis { fiscal_number: FN.into() });
-    assert_eq!(stand.rows("REGISTER_CHAIN_START_CONFIRMED").await.len(), 1, "once");
-    assert!(stand.rows("REGISTER_ADOPTED_FROM_TAX_SERVICE").await.is_empty());
+    assert_eq!(
+        outcome,
+        AdoptRegisterOutcome::Genesis {
+            fiscal_number: FN.into()
+        }
+    );
+    assert_eq!(
+        stand.rows("REGISTER_CHAIN_START_CONFIRMED").await.len(),
+        1,
+        "once"
+    );
+    assert!(stand
+        .rows("REGISTER_ADOPTED_FROM_TAX_SERVICE")
+        .await
+        .is_empty());
 }
 
 // ═══════════════════════════ the Z counter ═══════════════════════════
@@ -1054,7 +1091,10 @@ async fn a_z_counter_above_the_tax_services_last_z_stays() {
 
     let adopted = stand.adopted(None).await;
 
-    assert_eq!((adopted.z_before, adopted.z_after, adopted.z_source), (50, 50, "unchanged"));
+    assert_eq!(
+        (adopted.z_before, adopted.z_after, adopted.z_source),
+        (50, 50, "unchanged")
+    );
     assert_eq!(stand.node().await.3, 50);
 }
 
@@ -1071,7 +1111,10 @@ async fn the_operators_next_z_number_raises_the_counter_and_is_never_lowered() {
 
     stand.answers(false, true);
     let adopted = stand.adopted(Some(9)).await;
-    assert_eq!((adopted.z_before, adopted.z_after, adopted.z_source), (5, 9, "operator"));
+    assert_eq!(
+        (adopted.z_before, adopted.z_after, adopted.z_source),
+        (5, 9, "operator")
+    );
     assert_eq!(stand.node().await.3, 9);
     let p = &stand.rows("REGISTER_ADOPTED_FROM_TAX_SERVICE").await[0].2;
     assert_eq!(p["z_counter"]["source"], "operator");
@@ -1090,7 +1133,12 @@ fn the_next_z_number_argument_is_checked() {
     for bad in ["0", "-1", "abc", "1.5"] {
         assert!(parse(Some(bad)).is_err(), "{bad}");
     }
-    for (given, want) in [(None, None), (Some("  "), None), (Some(" 7 "), Some(7)), (Some("1"), Some(1))] {
+    for (given, want) in [
+        (None, None),
+        (Some("  "), None),
+        (Some(" 7 "), Some(7)),
+        (Some("1"), Some(1)),
+    ] {
         match parse(given) {
             Ok(OperatorAction::AdoptRegister { next_z_number, .. }) => {
                 assert_eq!(next_z_number, want, "{given:?}")
@@ -1379,7 +1427,10 @@ async fn nothing_is_written_when_the_tax_service_cannot_be_asked() {
 
     for result in [first, second] {
         let err = result.unwrap_err();
-        assert!(matches!(err, AdminError::AdoptUnavailable { .. }), "{err:?}");
+        assert!(
+            matches!(err, AdminError::AdoptUnavailable { .. }),
+            "{err:?}"
+        );
         assert_eq!(err.exit_code(), 75);
     }
     assert_eq!(stand.seed().await, None);
@@ -1422,7 +1473,10 @@ async fn a_precondition_broken_during_the_questions_is_refused_in_the_transactio
 
     assert_refused(&stand, result, "ADOPT_SHIFT_OPEN").await;
     let row = &stand.rows("REGISTER_ADOPT_REFUSED").await[0].2;
-    assert_eq!(row["dps_last_chk_id"], OTHER_ID, "refused after the questions");
+    assert_eq!(
+        row["dps_last_chk_id"], OTHER_ID,
+        "refused after the questions"
+    );
 }
 
 /// The chain seed moves while the tax service is asked: the transaction rolls back (an error,
@@ -1455,9 +1509,16 @@ async fn a_seed_moved_during_the_questions_rolls_the_transaction_back() {
         matches!(result, Err(AdminError::Infrastructure(_))),
         "{result:?}"
     );
-    assert_eq!(stand.seed().await, Some(vec![0x99; 32]), "the other writer's seed stays");
+    assert_eq!(
+        stand.seed().await,
+        Some(vec![0x99; 32]),
+        "the other writer's seed stays"
+    );
     assert!(stand.witnesses().await.is_empty());
-    assert!(stand.rows("REGISTER_ADOPTED_FROM_TAX_SERVICE").await.is_empty());
+    assert!(stand
+        .rows("REGISTER_ADOPTED_FROM_TAX_SERVICE")
+        .await
+        .is_empty());
 }
 
 /// A tax service that checks, at every question, that no write transaction holds the database:
@@ -1540,7 +1601,10 @@ async fn both_questions_are_asked_outside_every_write_transaction() {
     let probe = LockProbe::new(Arc::clone(&stand.dps), &stand.db_path).await;
     // The probe can see a held write transaction.
     let mut held = stand.pool().acquire().await.unwrap();
-    sqlx::query("BEGIN IMMEDIATE").execute(&mut *held).await.unwrap();
+    sqlx::query("BEGIN IMMEDIATE")
+        .execute(&mut *held)
+        .await
+        .unwrap();
     probe.probe("control").await;
     sqlx::query("ROLLBACK").execute(&mut *held).await.unwrap();
     drop(held);
