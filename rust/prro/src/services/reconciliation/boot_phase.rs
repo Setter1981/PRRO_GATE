@@ -2239,6 +2239,7 @@ async fn recover_refused_shift_open(
 ///   * `CLOSING` — a crash between the refusal's commit and the inline reopen
 ///     (`inline::reopen_refused_close`); edge 11 through the transition seam.  Without it
 ///     the orphan branch (e2) would quarantine a shift the tax service still holds open.
+///
 /// Every condition is read inside the envelope; any miss → `Ok(false)` and the caller
 /// goes on exactly as before:
 ///   1. node_state: `ONLINE`, pointing at shift S, in `REQUIRES_MANUAL_RECONCILIATION`
