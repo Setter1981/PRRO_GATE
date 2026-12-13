@@ -57,7 +57,11 @@ No extra field is needed: the gateway derives the change itself, as WebCheck doe
   - `CHANGE_EXCEEDS_CASH` — the change cannot come out of cash: there is no cash payment (a
     card alone above the total), or the change is larger than the cash payment (WebCheck err 64);
   - `UNDERPAYMENT_REFUSED` — the payments are less than the total (WebCheck err 13);
-  - `RETURN_PAYMENTS_MISMATCH` — a return pays back exactly its total: no change, no shortfall.
+  - `RETURN_PAYMENTS_MISMATCH` — a return pays back exactly its total: no change, no shortfall;
+  - `DECLARED_TOTAL_MISMATCH` — the declared receipt total (`totals.sale_kopecks` on a sale,
+    `totals.return_kopecks` on a return) is not exactly the sum of the goods after their
+    discounts (the mirror declares Σ of 1C's line `sum`, which is that);
+  - `VALUE_OVERFLOW` — a single payment above 99 999 999.99 грн, or sums that overflow.
 - The cash limit (`CASH_CAP_EXCEEDED`, 49 999.99 грн) is on the cash settled (net of the change),
   not on the banknote handed over — a deliberate difference from WebCheck.
 - Cash rounding (`smb`) is not implemented yet.

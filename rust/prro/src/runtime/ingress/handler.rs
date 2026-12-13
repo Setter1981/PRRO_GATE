@@ -194,6 +194,8 @@ pub fn http_status_for_error_code(code: &str) -> u16 {
         // Change only from a cash leg; a return pays back exactly (pre-inbox, row-less).
         | "CHANGE_EXCEEDS_CASH"
         | "RETURN_PAYMENTS_MISMATCH"
+        // The declared receipt total must be what the goods are charged (pre-inbox).
+        | "DECLARED_TOTAL_MISMATCH"
         | "RECEIPT_DISCOUNT_REFUSED"
         | "RECEIPT_DISCOUNT_NOT_SUPPORTED" => 422,
         "INVALID_CASHIER_ID" | "MALFORMED_JSON" => 400,
@@ -371,8 +373,10 @@ fn convert_error_code(e: &ConvertError) -> &'static str {
         ConvertError::UnderpaymentRefused { .. } => "UNDERPAYMENT_REFUSED",
         ConvertError::ChangeExceedsCash { .. } => "CHANGE_EXCEEDS_CASH",
         ConvertError::ReturnPaymentsMismatch { .. } => "RETURN_PAYMENTS_MISMATCH",
+        ConvertError::DeclaredTotalMismatch { .. } => "DECLARED_TOTAL_MISMATCH",
         ConvertError::NoOpenShiftForZReport { .. } => "NO_OPEN_SHIFT",
         ConvertError::NegativeStoredPaymentSum { .. } => "LEDGER_CORRUPTION",
+        ConvertError::CorruptStoredChange { .. } => "LEDGER_CORRUPTION",
         ConvertError::ZReportSumOverflow { .. } => "LEDGER_CORRUPTION",
         ConvertError::UnexpectedShiftReceiptDocType(_) => "LEDGER_CORRUPTION",
         ConvertError::LedgerRead(_) => "LEDGER_READ_FAILED",

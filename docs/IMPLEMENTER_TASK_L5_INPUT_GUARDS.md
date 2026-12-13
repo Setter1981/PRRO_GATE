@@ -31,6 +31,11 @@ as change from its largest cash leg (`rm`, signed as `<M RM>`); when it cannot �
 |---|---|---|---|---|
 | G5 | **SELL** excess > the largest cash leg (or no cash leg) | `ChangeExceedsCash { goods_kop, paid_kop, excess_kop, cash_kop }` | `CHANGE_EXCEEDS_CASH` | 422 |
 | G6 | **RETURN** Σpayments ≠ Σgoods (payments present) | `ReturnPaymentsMismatch { goods_kop, paid_kop }` | `RETURN_PAYMENTS_MISMATCH` | 422 |
+| G7 | **SELL** `totals.sale_kopecks` / **RETURN** `totals.return_kopecks` ≠ Σgoods charged (payments present or not; after G2 / empty goods, before G1 / G4 / change) | `DeclaredTotalMismatch { declared_kop, goods_kop }` | `DECLARED_TOTAL_MISMATCH` | 422 |
+
+The sums over goods and payments are checked (an overflow → `ValueOverflow`, `VALUE_OVERFLOW`, 422),
+and a single payment leg above 9 999 999 999 kop (`convert.rs`, `MAX_PAYMENT_LEG_KOP`) is refused the
+same way. Order of the receipt refusals: G2 → G3 → G7 → G1 → G4 → G5 → G6.
 
 **Decisions (locked, no re-litigation):**
 - **G1** caps the CASH portion (WebCheck `DopNal/AllowableCash` semantics, `All.cs:875-886` clamps

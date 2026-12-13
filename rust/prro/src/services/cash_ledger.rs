@@ -110,8 +110,18 @@ struct StoredPayment {
 impl StoredPayment {
     /// What the leg left in (or took from) the drawer: what was handed over less the
     /// change given from it.
+    ///
+    /// A corrupt change (below zero, or above what was handed over — the converter never
+    /// writes one) settles 0: the leg is NOT counted, exactly as a negative stored sum is not
+    /// (both readers count only `> 0`).  Safe because the Z refuses such a shift as
+    /// `LEDGER_CORRUPTION` (`convert.rs`, `CorruptStoredChange`), so the number never closes a
+    /// shift; until then a lower drawer only makes the cash-out guards stricter.
     fn settled_kop(&self) -> i64 {
-        self.sum_kop.saturating_sub(self.rm.unwrap_or(0))
+        match self.rm {
+            None => self.sum_kop,
+            Some(rm) if (0..=self.sum_kop).contains(&rm) => self.sum_kop - rm,
+            Some(_) => 0,
+        }
     }
 }
 
