@@ -72,7 +72,7 @@ pub fn push(
     let mut dropped = 0;
     let mut bytes: u64 = items.iter().map(|q| q.bytes).sum();
     while !items.is_empty()
-        && (items.len() as u64 > max_reports.max(1) || bytes == max_bytes)
+        && (items.len() as u64 > max_reports.max(1) || bytes > max_bytes)
         && items.len() > 1
     {
         let oldest = items.remove(0);
@@ -91,7 +91,7 @@ pub fn purge(dir: &Path, at_or_above: Option<u8>) {
             let _ = std::fs::remove_file(&q.path);
         }
     }
-    if at_or_above.is_none() || at_or_above != Some(2) {
+    if at_or_above.is_none() || at_or_above == Some(2) {
         // The last-sent copy shows what left; it stays (it is the operator's record), but a
         // level-2 copy is removed with the level-2 reports.
         if let Ok(text) = std::fs::read_to_string(dir.join(LAST_SENT)) {
