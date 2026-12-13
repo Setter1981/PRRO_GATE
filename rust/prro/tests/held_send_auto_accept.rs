@@ -2844,6 +2844,8 @@ async fn r12_not_accepted_waits_out_the_window_of_a_resend() {
         r.outcome
     );
 
+    // Sixty seconds into the resend's window (to the millisecond — see `age_newest_send`).
+    age_newest_send(app.db(), 2, "60.5").await;
     let refused = prro::admin::resolve_operator_pending_and_converge(
         app.db(),
         FN,
@@ -2856,6 +2858,12 @@ async fn r12_not_accepted_waits_out_the_window_of_a_resend() {
     assert!(
         format!("{refused:?}").contains("still inside its window"),
         "{refused:?}"
+    );
+    let wait = wait_named_in(&format!("{refused:?}"));
+    assert!(
+        (110..=120).contains(&wait),
+        "the refusal names what is left of the window — 180 - 60 = 120 s (a slow runner may read \
+         a few seconds less, never more): {wait}"
     );
     assert_hold_untouched(&app, 2, res).await;
     assert!(audits(app.db(), "OPERATOR_COMPLETION").await.is_empty());
@@ -2903,6 +2911,40 @@ async fn r12_not_accepted_waits_out_the_window_of_a_resend() {
         doc_state_by_lnd(app.db(), 2).await,
         "REQUIRES_MANUAL_RECONCILIATION"
     );
+}
+
+/// The `N` of "run check-held after N s" in a refused ruling.
+fn wait_named_in(refusal: &str) -> i64 {
+    refusal
+        .split("run check-held after ")
+        .nth(1)
+        .and_then(|rest| rest.split(' ').next())
+        .and_then(|n| n.parse().ok())
+        .unwrap_or_else(|| panic!("the refusal names the wait: {refusal}"))
+}
+
+/// R11 (the number) — a pass inside the window says how much of it is left: the newest attempt
+/// sixty seconds old (to the millisecond) leaves 180 - 60 = 120 s. A slow runner may read a few
+/// seconds less between the aging and the permit, never more.
+#[tokio::test]
+async fn r11b_too_soon_names_what_is_left_of_the_window() {
+    let (_dir, app) = boot_app().await;
+    seed_online_register(app.db()).await;
+    let tax = TaxService::new();
+    let (res, _) = accept_first_hold_second(&app, &tax, Send::LostNotTaken).await;
+    let sends_before = tax.sends();
+
+    age_newest_send(app.db(), 2, "60.5").await;
+    let r = resolve(&app, &tax).await.expect("a hold rests");
+    match r.outcome {
+        HeldOutcome::Kept(KeepReason::ResendTooSoon { wait_secs }) => assert!(
+            (110..=120).contains(&wait_secs),
+            "180 - 60 = 120 s left: {wait_secs}"
+        ),
+        other => panic!("expected ResendTooSoon: {other:?}"),
+    }
+    assert_eq!(tax.sends(), sends_before, "zero sends");
+    assert_hold_untouched(&app, 2, res).await;
 }
 
 /// The signer payload of a canonical command, through the real ingress conversion.
@@ -3061,26 +3103,7 @@ async fn the_resend_door_refuses_a_permit_bound_to_another_contract_version() {
     let tax = TaxService::new();
     let (res, _) = accept_first_hold_second(&app, &tax, Send::LostNotTaken).await;
     let first = tax.envelopes().last().cloned().expect("the first send");
-
-    let trigger: String = sqlx::query_scalar(
-        "SELECT sql FROM sqlite_master \
-         WHERE type = 'trigger' AND name = 'delivery_reservation_immutable'",
-    )
-    .fetch_one(app.db())
-    .await
-    .unwrap();
-    sqlx::query("DROP TRIGGER delivery_reservation_immutable")
-        .execute(app.db())
-        .await
-        .unwrap();
-    sqlx::query(
-        "UPDATE delivery_reservation SET protocol_contract_version = 2 WHERE reservation_id = ?",
-    )
-    .bind(&res[..])
-    .execute(app.db())
-    .await
-    .unwrap();
-    sqlx::query(&trigger).execute(app.db()).await.unwrap();
+    rebind_reservation(app.db(), res, "protocol_contract_version", 2).await;
 
     let stored = stored_envelope_hash(app.db(), res).await;
     let permit = authorize(app.db(), res, stored, 100)
@@ -3101,6 +3124,92 @@ async fn the_resend_door_refuses_a_permit_bound_to_another_contract_version() {
     );
     assert_eq!(tax.sends(), sends_before, "refused before the wire");
     assert_eq!(bound, 2, "the permit carries the reservation's own binding");
+}
+
+/// Rewrite one binding column of the held reservation. Production binds the four components at the
+/// first send (from the fixed production binding) and never changes them — the immutability
+/// trigger forbids it — so a permit that differs from the port can only be made here: the trigger
+/// is lifted for this one UPDATE and restored verbatim from `sqlite_master`. Every column accepts
+/// the values used (`>= 1`).
+async fn rebind_reservation(pool: &SqlitePool, res: [u8; 16], column: &str, value: i64) {
+    let trigger: String = sqlx::query_scalar(
+        "SELECT sql FROM sqlite_master \
+         WHERE type = 'trigger' AND name = 'delivery_reservation_immutable'",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    sqlx::query("DROP TRIGGER delivery_reservation_immutable")
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query(&format!(
+        "UPDATE delivery_reservation SET {column} = ? WHERE reservation_id = ?"
+    ))
+    .bind(value)
+    .bind(&res[..])
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(&trigger).execute(pool).await.unwrap();
+}
+
+/// The two optional binding components. Today both sides are `None` everywhere: the production
+/// port binding has `capability_profile_version: None, endpoint_config_revision: None`, and the
+/// first send records exactly that on the reservation (asserted below). A reservation pinned to a
+/// version / revision (`Some(1)`) must not be resent through a port that pins none.
+#[tokio::test]
+async fn the_resend_door_refuses_a_permit_pinned_to_a_capability_profile_or_endpoint_revision() {
+    use prro_domain::delivery::{DpsProtocolBinding, DpsProtocolId, ProtocolContractVersion};
+    let production_port = DpsProtocolBinding {
+        protocol_id: DpsProtocolId::FscoZzd,
+        contract_version: ProtocolContractVersion(1),
+        capability_profile_version: None,
+        endpoint_config_revision: None,
+    };
+    for column in ["capability_profile_version", "endpoint_config_revision"] {
+        let (_dir, app) = boot_app().await;
+        seed_online_register(app.db()).await;
+        let tax = TaxService::new();
+        let (res, _) = accept_first_hold_second(&app, &tax, Send::LostNotTaken).await;
+        let first = tax.envelopes().last().cloned().expect("the first send");
+        let recorded: (Option<i64>, Option<i64>) = sqlx::query_as(
+            "SELECT capability_profile_version, endpoint_config_revision \
+             FROM delivery_reservation WHERE reservation_id = ?",
+        )
+        .bind(&res[..])
+        .fetch_one(app.db())
+        .await
+        .unwrap();
+        assert_eq!(recorded, (None, None), "the first send pins neither");
+        rebind_reservation(app.db(), res, column, 1).await;
+
+        let stored = stored_envelope_hash(app.db(), res).await;
+        let permit = authorize(app.db(), res, stored, 100)
+            .await
+            .expect("the hold is unchanged otherwise: permitted");
+        let pinned = (
+            permit.capability_profile_version(),
+            permit.endpoint_config_revision(),
+        );
+        let sends_before = tax.sends();
+        let answer =
+            resubmit_held_for_testing(tax.as_ref(), &production_port, permit, first).await;
+        assert!(
+            matches!(answer, Err(SubmitRefused::BindingMismatch)),
+            "{column}: {answer:?}"
+        );
+        assert_eq!(tax.sends(), sends_before, "{column}: refused before the wire");
+        let expected = if column == "capability_profile_version" {
+            (Some(1), None)
+        } else {
+            (None, Some(1))
+        };
+        assert_eq!(
+            pinned, expected,
+            "{column}: the permit carries the reservation's own binding"
+        );
+    }
 }
 
 /// Set the newest real send of the `lnd`-th document to have started on the wire `secs` seconds
