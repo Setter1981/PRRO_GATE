@@ -1,0 +1,13 @@
+[package]
+name = "prro-print"
+version = "0.1.0"
+edition = "2021"
+description = "Receipt printing, slice L: turns a document view into ordered print items and fixed-width text, and builds the check link. Pure: no I/O, no clock, no globals."
+publish = false
+
+# Every dependency below is already in the workspace lockfile (no network at build time).
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+serde_json = "1"

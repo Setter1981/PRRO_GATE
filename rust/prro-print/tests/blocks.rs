@@ -1,0 +1,607 @@
+//! Focused tests: each conditional block on and off, titles per kind, the online/offline
+//! stamp, the QR placement, refusals, and the decided defaults.
+
+mod support;
+
+use prro_print::{
+    layout, link_for, render_text, DocNumber, Document, LayoutError, LayoutOptions, LocalDateTime,
+    PayClass, PrintItem, RegisterProfile, Slip, TaxKind, TaxLine, TaxRate, Width,
+};
+use support::*;
+
+fn items_with(doc: &Document, p: &RegisterProfile, opts: &LayoutOptions) -> Vec<PrintItem> {
+    layout(doc, p, opts).expect("layout")
+}
+
+fn items(doc: &Document, p: &RegisterProfile) -> Vec<PrintItem> {
+    items_with(doc, p, &LayoutOptions::default())
+}
+
+/// `left` of every text item (and `left … right` for a split), in order.
+fn texts(items: &[PrintItem]) -> Vec<String> {
+    items
+        .iter()
+        .filter_map(|i| match i {
+            PrintItem::Text { left, right, .. } => Some(match right {
+                Some(r) => format!("{left} … {r}"),
+                None => left.clone(),
+            }),
+            _ => None,
+        })
+        .collect()
+}
+
+fn has(items: &[PrintItem], text: &str) -> bool {
+    texts(items).iter().any(|t| t == text)
+}
+
+fn pos(items: &[PrintItem], text: &str) -> usize {
+    texts(items)
+        .iter()
+        .position(|t| t == text)
+        .unwrap_or_else(|| panic!("`{text}` not found in {:#?}", texts(items)))
+}
+
+fn receipt_mut(doc: &mut Document) -> &mut prro_print::Receipt {
+    match doc {
+        Document::Sale { receipt, .. } | Document::Return { receipt, .. } => receipt,
+        _ => panic!("not a receipt"),
+    }
+}
+
+fn stamp_mut(doc: &mut Document) -> &mut prro_print::Stamp {
+    match doc {
+        Document::Sale { stamp, .. }
+        | Document::Return { stamp, .. }
+        | Document::ServiceIn { stamp, .. }
+        | Document::ServiceOut { stamp, .. }
+        | Document::CashAdvance { stamp, .. }
+        | Document::ZReport { stamp, .. }
+        | Document::ShiftOpen { stamp }
+        | Document::OfflineBegin { stamp }
+        | Document::OfflineEnd { stamp } => stamp,
+        _ => panic!("no stamp"),
+    }
+}
+
+fn separators(items: &[PrintItem]) -> usize {
+    items
+        .iter()
+        .filter(|i| matches!(i, PrintItem::Separator))
+        .count()
+}
+
+#[test]
+fn defaults_are_the_operators_decisions() {
+    let p = RegisterProfile::new(FN, "1");
+    assert!(p.show_slip, "D6: card slip on by default");
+    assert!(!p.show_cashier, "D5: no cashier name");
+    assert!(p.product_line.is_empty(), "D3: no product name default");
+    assert!(
+        p.footer_lines.is_empty(),
+        "footer: client's own text, empty"
+    );
+    assert!(!p.test_mode);
+    let o = LayoutOptions::default();
+    assert!(!o.copy, "D4: no КОПІЯ");
+    assert_eq!((o.feed_lines, o.cut), (3, true));
+}
+
+#[test]
+fn quantity_line_is_printed_also_for_quantity_one_and_unit_follows_it() {
+    let it = items(&sale_full(), &profile());
+    assert!(has(&it, "1.000 x … 210.00"));
+    assert!(has(&it, "1.250 кг x … 40.02"));
+}
+
+#[test]
+fn uktzed_code_and_excise_lines_sit_between_quantity_and_name_only_when_present() {
+    let it = items(&sale_full(), &profile());
+    let qty = pos(&it, "1.000 x … 210.00");
+    assert_eq!(pos(&it, "2204219300"), qty + 1);
+    assert_eq!(pos(&it, "2001"), qty + 2);
+    assert_eq!(pos(&it, "А.М. АБВГ123456"), qty + 3);
+    assert_eq!(
+        pos(&it, "Вино столове біле сухе 0,75 л … 210.00 АГ"),
+        qty + 4
+    );
+
+    let mut doc = sale_full();
+    receipt_mut(&mut doc).lines[0].excise_stamps = vec!["АБВГ000001".into(), "АБВГ000002".into()];
+    let two = items(&doc, &profile());
+    assert_eq!(
+        pos(&two, "А.М. АБВГ000002"),
+        pos(&two, "А.М. АБВГ000001") + 1
+    );
+    // A long stamp value wraps like any other long line, label first.
+    receipt_mut(&mut doc).lines[0].excise_stamps = vec!["X".repeat(40)];
+    let long = render_text(&items(&doc, &profile()), Width::PAPER_58);
+    let first = long
+        .iter()
+        .position(|l| l.trim_end() == "А.М.")
+        .expect("label on its own line before the hard-broken value");
+    assert_eq!(long[first + 1], "X".repeat(29));
+    assert_eq!(long[first + 2].trim_end(), "X".repeat(11));
+
+    let plain = items(&sale(), &profile());
+    let qty = pos(&plain, "1.000 x … 28.50");
+    assert_eq!(
+        pos(&plain, "Хліб «Київський» житній, м’який … 28.50 А"),
+        qty + 1
+    );
+}
+
+#[test]
+fn discount_and_surcharge_rows_appear_only_for_an_adjusted_line() {
+    let it = items(&sale_full(), &profile());
+    assert!(has(&it, "ЗНИЖКА … -25.00 А"));
+    assert!(has(&it, "НАЦІНКА … 1.00 А"));
+    let plain = items(&sale(), &profile());
+    assert!(!texts(&plain).iter().any(|t| t.starts_with("ЗНИЖКА")));
+    assert!(!texts(&plain).iter().any(|t| t.starts_with("НАЦІНКА")));
+}
+
+#[test]
+fn card_slip_block_follows_the_profile_switch_and_the_data() {
+    let on = items(&sale_full(), &profile());
+    for line in [
+        "ЕКВАЙР 000000001",
+        "ТЕРМІНАЛ: T0000001",
+        "ОПЛАТА",
+        "ЕПЗ: 4111XXXXXXXX1111",
+        "ПЛАТІЖНА СИСТЕМА:ПС-ПРИКЛАД",
+        "КОД АВТОРИЗАЦІЇ:123456",
+        "КОД ТРАНЗ.:000000000001",
+    ] {
+        assert!(has(&on, line), "{line}");
+    }
+    let mut p = profile();
+    p.show_slip = false;
+    let off = items(&sale_full(), &p);
+    assert!(!has(&off, "ТЕРМІНАЛ: T0000001"));
+    assert_eq!(
+        separators(&on),
+        separators(&off) + 1,
+        "the slip's own separator"
+    );
+
+    // A slip with no values prints nothing, not even its separator.
+    let mut doc = sale_full();
+    receipt_mut(&mut doc).payments[1].slip = Some(Slip::default());
+    assert_eq!(separators(&items(&doc, &profile())), separators(&off));
+
+    // The fee line, when present.
+    assert!(has(
+        &items(&cash_advance(), &profile()),
+        "КОМІСІЯ: 5.00 грн"
+    ));
+    assert!(!texts(&on).iter().any(|t| t.starts_with("КОМІСІЯ")));
+}
+
+#[test]
+fn rounding_to_pay_and_change() {
+    let it = items(&sale_full(), &profile());
+    assert!(has(&it, "СУМА … 486.03 грн"));
+    assert!(has(&it, "ЗАОКРУГЛЕННЯ … -0.03"));
+    assert!(has(&it, "ДО СПЛАТИ … 486.00 грн"));
+    assert!(has(&it, "РЕШТА … 10.00 грн"));
+    assert!(pos(&it, "ЗАОКРУГЛЕННЯ … -0.03") < pos(&it, "ДО СПЛАТИ … 486.00 грн"));
+    assert!(pos(&it, "ДО СПЛАТИ … 486.00 грн") < pos(&it, "РЕШТА … 10.00 грн"));
+
+    let plain = items(&sale(), &profile());
+    assert!(has(&plain, "ДО СПЛАТИ … 114.30 грн"), "always on a sale");
+    assert!(!texts(&plain).iter().any(|t| t.starts_with("ЗАОКРУГЛЕННЯ")));
+    assert!(!texts(&plain).iter().any(|t| t.starts_with("РЕШТА")));
+
+    let mut up = sale();
+    receipt_mut(&mut up).rounding_kop = Some(2);
+    assert!(has(&items(&up, &profile()), "ДО СПЛАТИ … 114.32 грн"));
+}
+
+#[test]
+fn sale_lists_each_cashless_payment_with_its_form_and_a_return_only_the_class_total() {
+    let mut doc = sale();
+    receipt_mut(&mut doc).payments = vec![card(5000, None), card(6430, None)];
+    let it = items(&doc, &profile());
+    assert_eq!(
+        pos(&it, " КАРТКА"),
+        pos(&it, "БЕЗГОТІВКОВА … 50.00 грн") + 1
+    );
+    assert!(has(&it, "БЕЗГОТІВКОВА … 64.30 грн"));
+    assert!(!texts(&it).iter().any(|t| t.starts_with("ГОТІВКА")));
+
+    let mut ret = return_doc();
+    receipt_mut(&mut ret).payments = vec![card(2000, None), card(2290, None)];
+    let it = items(&ret, &profile());
+    assert!(has(&it, "БЕЗГОТІВКОВА … 42.90 грн"));
+    assert!(!has(&it, " КАРТКА"));
+
+    let mut mixed = sale();
+    receipt_mut(&mut mixed).payments = vec![
+        cash(1000),
+        cash(430),
+        prro_print::Payment {
+            class: PayClass::Other,
+            form_name: "СЕРТИФІКАТ".into(),
+            sum_kop: 10000,
+            slip: None,
+        },
+    ];
+    let it = items(&mixed, &profile());
+    assert!(has(&it, "ГОТІВКА … 14.30 грн"), "cash: one class total");
+    assert_eq!(pos(&it, " СЕРТИФІКАТ"), pos(&it, "ІНШЕ … 100.00 грн") + 1);
+}
+
+#[test]
+fn titles_per_kind() {
+    let p = profile();
+    let sale = items(&sale(), &p);
+    assert!(has(&sale, "ФІСКАЛЬНИЙ ЧЕК") && !has(&sale, "ВИДАТКОВИЙ ЧЕК"));
+    let ret = items(&return_doc(), &p);
+    assert!(has(&ret, "ВИДАТКОВИЙ ЧЕК") && !has(&ret, "ФІСКАЛЬНИЙ ЧЕК"));
+    assert!(!texts(&ret).iter().any(|t| t.starts_with("ДО СПЛАТИ")));
+    assert!(has(&items(&cash_advance(), &p), "ЧЕК ВИДАЧІ КОШТІВ"));
+    for doc in [service_in(), service_out()] {
+        let it = items(&doc, &p);
+        assert!(has(&it, "С Л У Ж Б О В И Й   Ч Е К") && has(&it, "ФІСКАЛЬНИЙ ЧЕК"));
+    }
+    for (doc, title) in [
+        (shift_open(), "ВІДКРИТТЯ ЗМІНИ ПРРО"),
+        (offline_begin(), "ПОЧАТОК ПЕРЕВЕДЕННЯ ПРРО В РЕЖИМ ОФЛАЙН"),
+        (offline_end(), "ЗАВЕРШЕННЯ РЕЖИМУ ОФЛАЙН"),
+    ] {
+        let it = items(&doc, &p);
+        assert!(
+            has(&it, title) && has(&it, "С Л У Ж Б О В И Й   Ч Е К"),
+            "{title}"
+        );
+    }
+    let z = items(&z_report(), &p);
+    let valid = pos(&z, "ФІСКАЛЬНИЙ ЗВІТ ДІЙСНИЙ");
+    assert_eq!(pos(&z, "ФІСКАЛЬНИЙ ЧЕК"), valid + 1);
+    assert_eq!(pos(&z, "РЕГІСТРИ ДЕННИХ"), valid + 2);
+    assert_eq!(pos(&z, "ПІДСУМКІВ ОБНУЛЕНІ"), valid + 3);
+    assert!(has(&z, "Z ЗВІТ #15"));
+    let x = items(&x_report(), &p);
+    assert!(has(&x, "X ЗВІТ #3") && has(&x, "ЗМІНА № 15"));
+    let period = items(&period_report(), &p);
+    assert!(has(&period, "ПЕРІОДИЧНИЙ ЗВІТ") && has(&period, "СЛУЖБОВИЙ ЧЕК"));
+    assert!(has(&period, "З № 5 … 01.12.2026") && has(&period, "ДО № 15 … 11.12.2026"));
+    assert!(has(&period, "ВСЬОГО Z ЗВІТІВ … 11"));
+}
+
+#[test]
+fn test_mode_replaces_the_fiscal_title_everywhere_it_is_printed() {
+    let p = test_profile();
+    let sale = items(&sale(), &p);
+    assert!(has(&sale, "ТЕСТОВИЙ ЧЕК") && !has(&sale, "ФІСКАЛЬНИЙ ЧЕК"));
+    let ret = items(&return_doc(), &p);
+    assert_eq!(pos(&ret, "ТЕСТОВИЙ ЧЕК"), pos(&ret, "ВИДАТКОВИЙ ЧЕК") + 1);
+    let adv = items(&cash_advance(), &p);
+    assert!(has(&adv, "ТЕСТОВИЙ ЧЕК") && !has(&adv, "ЧЕК ВИДАЧІ КОШТІВ"));
+    let svc = items(&service_in(), &p);
+    assert!(has(&svc, "ТЕСТОВИЙ ЧЕК") && !has(&svc, "ФІСКАЛЬНИЙ ЧЕК"));
+    let z = items(&z_report(), &p);
+    assert!(has(&z, "ТЕСТОВИЙ ЧЕК") && has(&z, "ФІСКАЛЬНИЙ ЗВІТ ДІЙСНИЙ"));
+    assert!(!has(&z, "ФІСКАЛЬНИЙ ЧЕК") && !has(&z, "РЕГІСТРИ ДЕННИХ"));
+}
+
+#[test]
+fn online_and_offline_stamp_hash_line_and_qr_placement() {
+    let p = profile();
+    let on = items(&sale(), &p);
+    let qr = on
+        .iter()
+        .position(|i| matches!(i, PrintItem::Qr { .. }))
+        .expect("qr");
+    let date = on
+        .iter()
+        .position(|i| matches!(i, PrintItem::Text { left, .. } if left == "05.12.2026"))
+        .expect("date line");
+    assert_eq!(qr, date + 1, "QR right after the date/time line");
+    assert!(matches!(&on[qr + 1], PrintItem::Text { left, .. } if left == "онлайн"));
+    assert!(!has(&on, HASH), "no hash line online");
+    let PrintItem::Qr { content } = &on[qr] else {
+        unreachable!()
+    };
+    assert!(!content.contains("mac="), "{content}");
+    assert_eq!(Some(content.clone()), link_for(&sale(), FN));
+    assert!(has(&on, "ЧЕК № 987654321"));
+
+    let off = items(&sale_offline(), &p);
+    assert_eq!(
+        pos(&off, HASH),
+        pos(&off, "офлайн") + 1,
+        "row 32 under the mark"
+    );
+    assert!(has(&off, "ЧЕК № 4321.1.1234"));
+    let link = link_for(&sale_offline(), FN).expect("link");
+    assert!(link.contains("id=4321.1.1234&") && link.ends_with(&format!("&mac={HASH}")));
+
+    // A service document issued offline carries the mark but no hash line.
+    let begin = items(&offline_begin(), &p);
+    assert!(has(&begin, "офлайн") && !has(&begin, HASH));
+}
+
+#[test]
+fn qr_only_on_sale_return_and_cash_advance() {
+    let p = profile();
+    for (name, _, doc) in cases() {
+        let qrs = items(&doc, &p)
+            .iter()
+            .filter(|i| matches!(i, PrintItem::Qr { .. }))
+            .count();
+        let wants = matches!(
+            doc,
+            Document::Sale { .. } | Document::Return { .. } | Document::CashAdvance { .. }
+        );
+        assert_eq!(qrs, usize::from(wants), "{name}");
+        assert_eq!(link_for(&doc, FN).is_some(), wants, "{name}");
+    }
+    let adv = link_for(&cash_advance(), FN).expect("link");
+    assert!(adv.contains("&sm=500.00"), "{adv}");
+    let ret = link_for(&return_doc(), FN).expect("link");
+    assert!(ret.contains("&sm=42.90"), "{ret}");
+}
+
+#[test]
+fn tax_rows_print_rates_special_texts_and_levies() {
+    let mut doc = sale();
+    let row = |letter: &str, rate| TaxLine {
+        kind: TaxKind::Vat,
+        letter: letter.into(),
+        rate,
+        turnover_kop: 100,
+        tax_kop: 0,
+    };
+    receipt_mut(&mut doc).taxes = vec![
+        row("А", TaxRate::Percent("20.00".into())),
+        row("Е", TaxRate::NotSubject),
+        row("Є", TaxRate::WithoutVat),
+        row("Ж", TaxRate::NotTaxable),
+        excise(100, 5),
+    ];
+    let it = items(&doc, &profile());
+    for line in [
+        "ПДВ А=20.00% … 0.00",
+        "ПДВ Е=НЕОПОД. … 0.00",
+        "ПДВ Є=БЕЗ ПДВ … 0.00",
+        "ПДВ Ж=НЕ ОПОДАТКОВУЄТЬСЯ … 0.00",
+        "АКЦ.ПОД. Г=5.00% … 0.05",
+    ] {
+        assert!(has(&it, line), "{line}");
+    }
+    let z = items(&z_report(), &profile());
+    assert!(has(&z, "ОБІГ А … 32900.00"));
+    assert!(has(&z, "ОБІГ АКЦ.ПОД. Г=5.00% … 2100.00"));
+    assert!(has(&z, "АКЦ.ПОД. Г=5.00% … 100.00"));
+}
+
+#[test]
+fn header_prints_what_exists() {
+    let mut p = profile();
+    p.org_name.clear();
+    p.address = "   ".into();
+    p.vat_number = None;
+    let it = items(&sale(), &p);
+    assert_eq!(texts(&it)[0], "Магазин «Приклад»");
+    assert_eq!(texts(&it)[1], "ІД 12345678");
+    assert!(!texts(&it).iter().any(|t| t.starts_with("ПН")));
+    let full = items(&sale(), &profile());
+    assert_eq!(
+        texts(&full)[..5],
+        [
+            "ТОВ «ВИГАДАНА КРАМНИЦЯ»",
+            "Магазин «Приклад»",
+            "м. Умовне, вул. Вигадана, буд. 1",
+            "ПН 123456789012",
+            "ІД 12345678",
+        ]
+    );
+}
+
+#[test]
+fn copy_mark_and_cashier_line_are_switches() {
+    let p = profile();
+    let plain = items(&sale(), &p);
+    assert!(!has(&plain, "КОПІЯ") && !texts(&plain).iter().any(|t| t.starts_with("КАСИР")));
+
+    let copy = items_with(
+        &sale(),
+        &p,
+        &LayoutOptions {
+            copy: true,
+            ..LayoutOptions::default()
+        },
+    );
+    assert_eq!(pos(&copy, "КОПІЯ"), pos(&copy, "ІД 12345678") + 1);
+
+    let mut with_cashier = profile();
+    with_cashier.show_cashier = true;
+    let it = items(&sale(), &with_cashier);
+    assert_eq!(
+        pos(&it, "КАСИР … Тестовий Касир"),
+        pos(&it, "ІД 12345678") + 1
+    );
+    assert!(has(
+        &items(&cash_advance(), &with_cashier),
+        "КАСИР … Тестовий Касир"
+    ));
+    let svc = items(&service_in(), &with_cashier);
+    assert!(!texts(&svc).iter().any(|t| t.starts_with("КАСИР")));
+}
+
+#[test]
+fn product_line_only_when_set_and_footer_only_on_a_sale() {
+    let p = profile();
+    assert!(has(&items(&sale(), &p), "ПРРО «Назва продукту»"));
+    assert!(has(&items(&sale(), &p), "Дякуємо за покупку!"));
+    assert!(!has(&items(&return_doc(), &p), "Дякуємо за покупку!"));
+    assert!(!has(&items(&z_report(), &p), "Дякуємо за покупку!"));
+    let mut unnamed = profile();
+    unnamed.product_line.clear();
+    for (name, _, doc) in cases() {
+        assert!(
+            !has(&items(&doc, &unnamed), "ПРРО «Назва продукту»"),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn comment_blocks_only_when_present() {
+    let it = items(&sale_full(), &profile());
+    let first_sep = it
+        .iter()
+        .position(|i| matches!(i, PrintItem::Separator))
+        .expect("sep");
+    assert!(
+        matches!(&it[first_sep + 1], PrintItem::Text { left, .. } if left == "Замовлення № 15")
+    );
+    assert!(matches!(&it[first_sep + 2], PrintItem::Separator));
+    assert!(has(&it, "Гарантія 14 днів"));
+    // Without comments there is a single separator above the items.
+    let plain = items(&sale(), &profile());
+    let first = plain
+        .iter()
+        .position(|i| matches!(i, PrintItem::Separator))
+        .expect("sep");
+    assert!(matches!(&plain[first + 1], PrintItem::Text { left, .. } if left == "1.000 x"));
+}
+
+#[test]
+fn report_blocks_follow_the_data() {
+    let p = profile();
+    let z = items(&z_report(), &p);
+    for line in [
+        "ЧЕКІВ … 42",
+        "ГОТІВКА … 12345.67",
+        " ГОТІВКА … 12345.67",
+        "БЕЗГОТІВКОВА … 23456.78",
+        " КАРТКА … 23456.78",
+        "ОБІГ … 35802.45",
+        "ПОДАТОК … 5635.83",
+        "ЗАГ. СУМА … 35802.45",
+        "ЗАОК. В МЕНШИЙ БІК … 0.12",
+        "ЗАОК. В БІЛЬШИЙ БІК … 0.03",
+        "ПОВЕРНЕНІ",
+        "ЧЕКІВ … 2",
+        "СЛУЖБОВЕ ВНЕСЕННЯ … 1000.00",
+        "СЛУЖБОВА ВИДАЧА … 250.50",
+        "ГОТІВКА У СЕЙФІ … 13095.17",
+        "СУМА ПО ВИДАЧІ КОШТІВ ЕПЗ … 1500.00",
+        "КІЛЬКІСТЬ ОПЕРАЦІЙ З ВИДАЧІ КОШТІВ ЕПЗ … 3",
+        "987654399",
+        "онлайн",
+    ] {
+        assert!(has(&z, line), "{line}");
+    }
+
+    let mut lean = z_report();
+    if let Document::ZReport { report, .. } = &mut lean {
+        report.returns = None;
+        report.advances = None;
+        report.cash_in_safe_kop = None;
+        report.sales.rounding_down_kop = None;
+        report.sales.rounding_up_kop = None;
+    }
+    let it = items(&lean, &p);
+    for absent in ["ПОВЕРНЕНІ", "ЧЕКІВ … 2", "ГОТІВКА У СЕЙФІ … 13095.17"]
+    {
+        assert!(!has(&it, absent), "{absent}");
+    }
+    assert!(!texts(&it)
+        .iter()
+        .any(|t| t.contains("ЕПЗ") || t.starts_with("ЗАОК.")));
+
+    // X: no number line, no online/offline mark; number optional.
+    let x = items(&x_report(), &p);
+    assert!(!has(&x, "онлайн") && !has(&x, "офлайн"));
+    let unnumbered = Document::XReport {
+        at: at(),
+        x_number: None,
+        shift_number: None,
+        report: shift_report(),
+    };
+    let it = items(&unnumbered, &p);
+    assert!(has(&it, "X ЗВІТ") && !texts(&it).iter().any(|t| t.starts_with("ЗМІНА")));
+
+    // The period report has no receipt counts and no service cash.
+    let period = items(&period_report(), &p);
+    assert!(!texts(&period).iter().any(|t| t.starts_with("ЧЕКІВ")));
+    assert!(!texts(&period).iter().any(|t| t.starts_with("СЛУЖБОВЕ")));
+    assert!(has(&period, "01.12.2026 - 11.12.2026"));
+    assert!(has(&period, "КІЛЬКІСТЬ ОПЕРАЦІЙ З ВИДАЧІ КОШТІВ ЕПЗ … 3"));
+}
+
+#[test]
+fn feed_and_cut_follow_the_options() {
+    let it = items(&sale(), &profile());
+    assert_eq!(
+        it[it.len() - 2..],
+        [PrintItem::Feed { lines: 3 }, PrintItem::Cut]
+    );
+    let bare = items_with(
+        &sale(),
+        &profile(),
+        &LayoutOptions {
+            feed_lines: 0,
+            cut: false,
+            ..LayoutOptions::default()
+        },
+    );
+    assert!(!bare
+        .iter()
+        .any(|i| matches!(i, PrintItem::Feed { .. } | PrintItem::Cut)));
+}
+
+#[test]
+fn refusals_name_the_missing_requisite() {
+    let p = profile();
+    let opts = LayoutOptions::default();
+
+    let mut doc = sale_offline();
+    stamp_mut(&mut doc).doc_hash_hex = None;
+    let err = layout(&doc, &p, &opts).expect_err("offline receipt without hash");
+    assert_eq!(err, LayoutError::OfflineWithoutHash);
+    assert_eq!(err.code(), "offline_without_hash");
+    // A service document issued offline prints no hash line, so it needs none.
+    let mut begin = offline_begin();
+    stamp_mut(&mut begin).doc_hash_hex = None;
+    assert!(layout(&begin, &p, &opts).is_ok());
+
+    let mut doc = sale();
+    stamp_mut(&mut doc).doc_hash_hex = Some(HASH.to_uppercase());
+    assert_eq!(layout(&doc, &p, &opts), Err(LayoutError::BadHash));
+    stamp_mut(&mut doc).doc_hash_hex = Some(HASH[..63].into());
+    assert_eq!(layout(&doc, &p, &opts), Err(LayoutError::BadHash));
+
+    let mut doc = sale();
+    stamp_mut(&mut doc).number = DocNumber::Online("  ".into());
+    assert_eq!(layout(&doc, &p, &opts), Err(LayoutError::EmptyNumber));
+
+    let mut doc = service_in();
+    stamp_mut(&mut doc).issued_at.month = 13;
+    assert_eq!(layout(&doc, &p, &opts), Err(LayoutError::BadDateTime));
+
+    let x = Document::XReport {
+        at: LocalDateTime { hour: 24, ..at() },
+        x_number: None,
+        shift_number: None,
+        report: shift_report(),
+    };
+    assert_eq!(layout(&x, &p, &opts), Err(LayoutError::BadDateTime));
+    assert_eq!(LayoutError::BadDateTime.to_string(), "bad_date_time");
+}
+
+#[test]
+fn offline_hash_wraps_to_three_lines_at_29_characters() {
+    let it = items(&sale_offline(), &profile());
+    let lines = render_text(&it, Width::PAPER_58);
+    let first = lines
+        .iter()
+        .position(|l| l == &HASH[..29])
+        .expect("first hash line");
+    assert_eq!(lines[first + 1], HASH[29..58]);
+    assert_eq!(lines[first + 2].trim(), &HASH[58..]);
+}
