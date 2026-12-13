@@ -51,7 +51,7 @@ fn write_spool(path: &Path) {
     text += &event_line(7, "close");
     // A connection with a hole: read 1 was dropped.
     text += &read_line(8, 0, "c2d", &frame(b"CSIN1", false));
-    text += &read_line(8, 2, "c2d", &frame(b"NREP", false));
+    text += &read_line(8, 2, "c2d", &frame(b"NREP", true));
     text += "{\"v\":1,\"ts\":\"2026-12-13T10:01"; // torn by a power loss
     std::fs::write(path, text).unwrap();
 }
