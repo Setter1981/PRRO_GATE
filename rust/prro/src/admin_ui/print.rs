@@ -230,10 +230,10 @@ pub(super) async fn x_report(
     Query(q): Query<HashMap<String, String>>,
     headers: HeaderMap,
 ) -> Response {
-    let Some(sess) = session(&st, &headers) else {
-        return to_login();
-    };
-    if let Err(r) = known_register(&st, &sess.csrf, &fiscal_number).await {
+    let csrf = session(&st, &headers)
+        .map(|s| s.csrf)
+        .unwrap_or_default();
+    if let Err(r) = known_register(&st, &csrf, &fiscal_number).await {
         return r;
     }
     let target = Target {
@@ -243,7 +243,7 @@ pub(super) async fn x_report(
     };
     render(
         &st,
-        &sess.csrf,
+        &csrf,
         &fiscal_number,
         &PrintSource::XReport,
         &q,
