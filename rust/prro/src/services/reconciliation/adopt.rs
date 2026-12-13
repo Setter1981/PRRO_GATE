@@ -515,7 +515,7 @@ pub async fn adopt(
         return Ok(Adoption::Genesis);
     };
     // S3 — its signed content readable.
-    let content = match Ok::<Vec<u8>, String>(ack.data_sign.clone()) {
+    let content = match prro_crypto::cms::signed_data::extract_econtent(&ack.data_sign) {
         Ok(c) => c,
         Err(e) => {
             let refusal = Refused::TipUnreadable {
