@@ -38,7 +38,7 @@ use crate::db::tx::with_immediate;
 use crate::db::types::{DbDocState, DbDocType};
 use crate::runtime::ingress::canonical_builder::build_canonical;
 use crate::runtime::ingress::convert::aggregate_z_payload_for_shift;
-use crate::runtime::ingress::seam::{FiscalError, FiscalOutcome};
+use crate::runtime::ingress::seam::{FiscalError, FiscalOutcome, OfflineIssue};
 use crate::runtime::ingress::z_builder::{
     build_z_canonical, ensure_full_z_surface_ready, quiesce_shift_before_z, QuiescenceOutcome,
 };
@@ -162,6 +162,7 @@ fn terminal_to_outcome(
         request_id,
         code: codes::REPLAY_LEDGER_DRIFT,
     })?;
+    let offline = OfflineIssue::from_ledger(&o);
     match o.state {
         DocState::Ack | DocState::OfflineLocalAck => Ok(FiscalOutcome {
             document_id,
@@ -169,6 +170,7 @@ fn terminal_to_outcome(
             fiscal_ts: o.first_kvt1_at,
             document_state: o.state,
             report_xml: None,
+            offline,
         }),
         DocState::Rejected => Err(FiscalError::DpsRejected { request_id }),
         DocState::RequiresManualReconciliation => Err(FiscalError::Internal {
@@ -203,7 +205,38 @@ fn terminal_to_outcome(
             fiscal_ts: o.first_kvt1_at,
             document_state: o.state,
             report_xml: None,
+            offline,
         }),
+    }
+}
+
+/// bd PRRO_GATE-bum — how the receipt `stage_offline_ack` has just made `OFFLINE_LOCAL_ACK` is
+/// identified: its offline fiscal number and business time, read back from its row (both were
+/// written before that commit — the number at sign, B9).  Read-only, after the commit, never
+/// inside a write transaction (#1).  A failed read does not turn an issued receipt into an
+/// error: the answer then carries the business time of the inbox row and no number, and a
+/// replay of the same request answers with the number.
+async fn offline_issue_just_applied(
+    pool: &SqlitePool,
+    request_id: [u8; 16],
+    row: &InboxRow,
+) -> OfflineIssue {
+    match fiscal_documents::terminal_outcome_by_request_id(pool, &request_id).await {
+        Ok(Some(o)) => OfflineIssue {
+            fiscal_no: o.offline_code,
+            issued_at: Some(o.business_ts),
+        },
+        other => {
+            tracing::warn!(
+                request_id = %hex_encode_lower(&request_id),
+                read = ?other.map(|o| o.is_some()),
+                "offline receipt issued, but its offline number could not be read back for the answer"
+            );
+            OfflineIssue {
+                fiscal_no: None,
+                issued_at: row.business_ts.clone(),
+            }
+        }
     }
 }
 
@@ -1091,13 +1124,15 @@ async fn run_staged(
         PostSignRoute::Offline { outcome, .. } => {
             match outcome {
                 // A transient/ambiguous DPS auto-offline is a SUCCESS, not an Err:
-                // the doc is durably at OFFLINE_LOCAL_ACK (200). No DPS id yet.
+                // the doc is durably at OFFLINE_LOCAL_ACK (200). No DPS id yet — the
+                // receipt is known by its offline fiscal number (bd PRRO_GATE-bum).
                 OfflineAckOutcome::Applied { document_id, .. } => Ok(FiscalOutcome {
                     document_id,
                     fiscal_id: None,
                     fiscal_ts: None,
                     document_state: DocState::OfflineLocalAck,
                     report_xml: None,
+                    offline: Some(offline_issue_just_applied(pool, request_id, row).await),
                 }),
                 OfflineAckOutcome::Refused(reason) => {
                     // CORRECTION 4: granular — node-mode → OfflineRefused/503
@@ -1178,6 +1213,7 @@ async fn run_staged(
                         fiscal_ts: None,
                         document_state,
                         report_xml: None,
+                        offline: None,
                     })
                 }
                 SendDisposition::ResolveReplay { observed } => {
@@ -1257,6 +1293,7 @@ async fn run_staged(
                                         fiscal_ts,
                                         document_state: DocState::Ack,
                                         report_xml: None,
+                                        offline: None,
                                     })
                                 }
                                 Err(ConfirmError::ChainSeedMismatch { .. }) => {
@@ -1358,6 +1395,7 @@ async fn run_staged(
                             fiscal_ts: None,
                             document_state: DocState::Sent,
                             report_xml: None,
+                            offline: None,
                         }),
                         InlineConfirmOutcome::Drift => {
                             // Server does not recognise the id it just gave us;
@@ -2363,7 +2401,43 @@ mod tests {
             server_fiscal_no: server_fiscal_no.map(str::to_string),
             first_kvt1_at: None,
             total_sum_kop: Some(15000),
+            business_ts: "2026-12-12T09:00:00+00:00".to_string(),
+            issued_offline: false,
+            offline_code: None,
         }
+    }
+
+    /// bd PRRO_GATE-bum — the ledger-resolved outcome (Noop / replay / post-`Sent` arms)
+    /// carries the offline identity of an offline-issued receipt, at `OFFLINE_LOCAL_ACK` and at
+    /// `ACK` alike; an online one carries none.
+    #[test]
+    fn terminal_outcome_carries_the_offline_identity_of_an_offline_issued_receipt() {
+        for (state, sfn) in [
+            (DocState::OfflineLocalAck, None),
+            (DocState::Ack, Some("DPS-FN-9")),
+        ] {
+            let o = TerminalOutcome {
+                issued_offline: true,
+                offline_code: Some("code-7".to_string()),
+                ..term(state, sfn)
+            };
+            let r = terminal_to_outcome(o, RID).expect("accepted");
+            assert_eq!(
+                r.offline,
+                Some(OfflineIssue {
+                    fiscal_no: Some("code-7".to_string()),
+                    issued_at: Some("2026-12-12T09:00:00+00:00".to_string()),
+                }),
+                "{state:?}"
+            );
+            assert_eq!(
+                r.fiscal_id.as_deref(),
+                sfn,
+                "the seam's fiscal_id stays the DPS id"
+            );
+        }
+        let online = terminal_to_outcome(term(DocState::Ack, Some("DPS-FN-9")), RID).unwrap();
+        assert_eq!(online.offline, None);
     }
 
     /// Terminal-accepted Ack → success outcome carrying the DPS id (→ 200).

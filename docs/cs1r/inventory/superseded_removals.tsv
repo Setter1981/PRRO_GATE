@@ -60,5 +60,3 @@
 # for the tax service and is closed locally by the drain's EMPTY-session finalize. What the pins
 # really protected (the crash-recovery finalize never fires on a vacuous all-ACK) is kept by the
 # replacements and by `crash_recovery_never_finalizes_a_session_with_documents_on_a_vacuous_all_ack`.
-prro::backlog_drain_finalize	w12_crash_recovery_skips_when_session_open_with_zero_docs	prro::offline_session_month_budget_and_empty_return	an_open_session_with_no_documents_is_closed_by_the_empty_variant_only_and_sends_nothing	zero-document session: skip-for-ever pinned the D2 defect; now closed by the EMPTY-session finalize (ruling 2026-12-12)
-prro::backlog_drain_finalize	w12_crash_recovery_skips_when_session_draining_with_zero_docs	prro::offline_session_month_budget_and_empty_return	a_draining_session_with_no_documents_is_closed_by_the_empty_variant_only_and_sends_nothing	zero-document DRAINING session: skip-for-ever pinned the D2 defect; now closed by the EMPTY-session finalize (ruling 2026-12-12)
