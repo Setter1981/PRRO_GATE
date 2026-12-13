@@ -624,6 +624,10 @@ test-support	prro	prro	services::print_view::tests::tax_codes_8_9_10_print_their
 test-support	prro	prro	services::print_view::tests::the_levy_at_seven_and_a_half_percent_is_the_pension_fund_every_other_an_excise	false
 test-support	prro	prro	services::print_view::tests::the_never_a_receipt_states_refuse_even_with_a_number	false
 test-support	prro	prro	services::print_view::tests::the_signed_time_is_kyiv_local_across_daylight_saving	false
+test-support	prro	prro	services::printable::tests::an_error_reads_as_its_code	false
+test-support	prro	prro	services::printable::tests::document_id_hex_round_trips_and_refuses_anything_else	false
+test-support	prro	prro	services::printable::tests::local_time_is_written_without_an_offset	false
+test-support	prro	prro	services::printable::tests::width_parameter_takes_digits_within_the_crate_bounds_only	false
 test-support	prro	prro	services::reconciliation::boot_phase::tests::answered_wire_contact_classifies_buckets	false
 test-support	prro	prro	services::reconciliation::boot_phase::tests::classify_send_dispatch_maps_every_variant	false
 test-support	prro	prro	services::reconciliation::boot_phase::tests::emit_dispatch_error_idempotent_under_repeated_calls	false
@@ -878,6 +882,7 @@ test-support	prro	prro	xml::cp1251::tests::ascii_passthrough	false
 test-support	prro	prro	xml::cp1251::tests::cjk_unmappable	false
 test-support	prro	prro	xml::cp1251::tests::cyrillic_lowercase_maps_to_known_bytes	false
 test-support	prro	prro	xml::cp1251::tests::cyrillic_uppercase_maps_to_known_bytes	false
+test-support	prro	prro	xml::cp1251::tests::decode_inverts_encode_and_refuses_an_undefined_byte	false
 test-support	prro	prro	xml::cp1251::tests::deleted_table_arms_round_trip_to_exact_bytes	false
 test-support	prro	prro	xml::cp1251::tests::emoji_unmappable	false
 test-support	prro	prro	xml::cp1251::tests::empty_string_encodes_empty	false
@@ -2890,6 +2895,12 @@ test-support	prro	prro::pin_signing_inputs_coalesce	pin_existing_null_caller_som
 test-support	prro	prro::pin_signing_inputs_coalesce	pin_existing_some_caller_none_preserves_existing	false
 test-support	prro	prro::pin_signing_inputs_coalesce	pin_existing_some_caller_some_other_preserves_existing_no_drift	false
 test-support	prro	prro::pin_signing_inputs_coalesce	pin_existing_some_caller_some_other_where_guard_rejects_rows_zero	false
+test-support	prro	prro::print_block	a_block_that_cannot_be_built_changes_neither_the_status_nor_the_fiscal_answer	false
+test-support	prro	prro::print_block	a_block_that_contradicts_the_answer_or_has_no_printed_form_is_not_given	false
+test-support	prro	prro::print_block	an_answer_without_print_is_byte_identical_to_the_answer_of_before	false
+test-support	prro	prro::print_block	every_issued_kind_carries_its_block_and_a_replay_the_same_block	false
+test-support	prro	prro::print_block	the_reprint_route_prints_by_every_selector_reads_only_and_refuses_the_rest	false
+test-support	prro	prro::print_block	the_same_commands_with_and_without_print_leave_the_same_ledger	false
 test-support	prro	prro::print_view	a_cash_advance_is_printable_with_its_sum_and_card_slip	false
 test-support	prro	prro::print_view	a_report_prints_a_section_and_a_tax_row_only_where_there_was_turnover	false
 test-support	prro	prro::print_view	a_test_register_without_shop_data_has_an_empty_header_and_the_test_flag	false
