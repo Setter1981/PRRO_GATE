@@ -228,6 +228,39 @@ async fn a_forged_token_a_signed_out_post_or_a_bad_value_stores_nothing() {
     );
 }
 
+/// A refused footer says on the page what is wrong with it, naming the line.
+#[tokio::test]
+async fn a_refused_footer_says_why_on_the_page() {
+    let s = stand().await;
+    let (cookie, csrf) = sign_in(&s.router).await;
+
+    let long_second = format!("Дякуємо\n{}", "ї".repeat(65));
+    for (footer, says) in [
+        ("1\n2\n3\n4\n5\n6", "Текст унизу чека — не більше 5 рядків."),
+        (
+            long_second.as_str(),
+            "Рядок 2 тексту внизу чека довший за 64 символів.",
+        ),
+        (
+            "a\nb\nc\td",
+            "Рядок 3 тексту внизу чека містить службовий символ (табуляцію тощо).",
+        ),
+    ] {
+        let r = send(
+            &s.router,
+            post(
+                &action(),
+                Some(&cookie),
+                &[("csrf", &csrf), ("paper", "80"), ("footer", footer)],
+            ),
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{footer:?}: {}", r.body);
+        assert!(r.body.contains(says), "{footer:?}: {says:?} in {}", r.body);
+    }
+    assert_eq!(stored_rows(s.db()).await, 0, "nothing stored");
+}
+
 // ── migration 048 ───────────────────────────────────────────────────────────
 
 async fn table_exists(pool: &SqlitePool, table: &str) -> bool {

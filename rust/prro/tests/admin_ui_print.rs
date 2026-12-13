@@ -7,6 +7,8 @@
 //!   prints as a STANDALONE page: its title, its number, every text line of the print block the
 //!   register software gets for the same document, the QR whose link is `link_for` of the
 //!   document (no QR where the document carries none), no admin chrome, the print page's own CSP;
+//! - the shift opening and an offline session's begin and end print under their own tab titles;
+//!   every text line carries the bold / centred mark its print item has;
 //! - refusals: signed out → sign-in; unknown / malformed / foreign document, unknown register →
 //!   404; not issued → 409 with its code; bad dates → 400; no open shift for the X → 404;
 //! - the roll: `w` beats the stored setting, the stored setting beats the default, a bad `w` is a
@@ -32,9 +34,12 @@ use prro::db::models::ids::DriverId;
 use prro::db::repositories::fiscal_number_config as fn_cfg;
 use prro::db::repositories::print_settings::{self, StoredPrintSettings};
 use prro::runtime::ingress::server::{router, IngressState};
+use prro::services::offline_sync::return_online_probe;
 use prro::services::print_view::{document_view, Selector};
 use prro::services::printable::{self, document_id_from_hex, PrintSource};
-use prro_print::{link_for, Paper, Width};
+use prro::services::reconciliation::runtime::RuntimeView;
+use prro::transports::dps::dto::CheckSignBlob;
+use prro_print::{link_for, render_item, Align, Paper, PrintItem, Width};
 use serde_json::{json, Value};
 use tower::ServiceExt;
 
@@ -212,6 +217,8 @@ fn page_title(kind: &str) -> &'static str {
         "Z_REPORT" => "Z-звіт",
         "X_REPORT" => "X-звіт",
         "PERIOD_REPORT" => "звіт за період",
+        "SHIFT_OPEN" => "відкриття зміни",
+        "OFFLINE_BEGIN" | "OFFLINE_END" => "офлайн-режим",
         other => panic!("no page title pinned for {other}"),
     }
 }
@@ -411,6 +418,126 @@ async fn every_kind_prints_as_a_standalone_page_with_its_number_and_its_qr() {
     assert_eq!(x_after.status, StatusCode::NOT_FOUND, "{}", x_after.body);
     assert!(x_after.body.contains("no_open_shift"));
     assert!(!x_after.body.contains("data-kind"));
+}
+
+/// Offline codes, then the register goes offline (the tax service is unreachable).
+async fn go_offline_with_codes(s: &Stand) {
+    let codes: Vec<String> = (0..20).map(|i| format!("cOde-{i:02}_x")).collect();
+    prro::admin::seed_dps_offline_codes(s.db(), FN, &codes)
+        .await
+        .expect("seed offline codes");
+    prro::admin::go_offline(s.db(), FN, "tax service unreachable")
+        .await
+        .expect("GO_OFFLINE");
+}
+
+/// The link is back: the probe (→ GOING_ONLINE), then drain ticks until ONLINE (at most 3).
+async fn link_returns_and_drain(s: &Stand) {
+    let b = s.registry.get(FN).expect("binding");
+    let fn_sign = CheckSignBlob(vec![0xAB, 0xCD]);
+    return_online_probe::run_tick_for_fn(s.db(), b.dps.as_ref(), FN, &fn_sign)
+        .await
+        .expect("probe tick");
+    let view = RuntimeView {
+        dps: b.dps.as_ref(),
+        signing_ctx: &b.sign_ctx,
+        fn_sign: &fn_sign,
+    };
+    for tick in 0..3 {
+        s.app
+            .drain_offline_backlog_scheduled(FN, &view)
+            .await
+            .unwrap_or_else(|e| panic!("drain tick {tick}: {e:?}"));
+        let mode: String =
+            sqlx::query_scalar("SELECT mode FROM node_state WHERE fiscal_number = ?")
+                .bind(FN)
+                .fetch_one(s.db())
+                .await
+                .unwrap();
+        if mode == "ONLINE" {
+            return;
+        }
+    }
+    panic!("the drain did not bring the register back ONLINE");
+}
+
+/// The service documents print too, each under its own tab title: the shift opening, and the
+/// begin (minted by the first offline sale) and end (minted by the drain) of an offline session.
+#[tokio::test]
+async fn the_shift_open_and_offline_documents_print_under_their_own_tab_titles() {
+    let s = stand().await;
+    let r = ingress(&s);
+    let (cookie, _) = sign_in(&s.router).await;
+    let path = |id: String| format!("/kasa/{FN}/chek/{id}/druk");
+
+    issue(&r, &open("open")).await;
+    let opened = page(&s, &cookie, &path(latest(&s, "SHIFT_OPEN").await)).await;
+    standalone(&opened, "SHIFT_OPEN", "ВІДКРИТТЯ ЗМІНИ ПРРО");
+    assert!(opened
+        .body
+        .contains("<title>Друк: відкриття зміни</title>"));
+
+    go_offline_with_codes(&s).await;
+    issue(&r, &cash_sale("sale-off")).await;
+    let begin = page(&s, &cookie, &path(latest(&s, "OFFLINE_SESSION_BEGIN").await)).await;
+    standalone(&begin, "OFFLINE_BEGIN", "ПОЧАТОК ПЕРЕВЕДЕННЯ");
+    assert!(begin.body.contains("<title>Друк: офлайн-режим</title>"));
+
+    link_returns_and_drain(&s).await;
+    let end = page(&s, &cookie, &path(latest(&s, "OFFLINE_SESSION_END").await)).await;
+    standalone(&end, "OFFLINE_END", "ЗАВЕРШЕННЯ РЕЖИМУ ОФЛАЙН");
+    assert!(end.body.contains("<title>Друк: офлайн-режим</title>"));
+}
+
+/// Each text item of the print block is one `<div>` marked as the block places it: `t`, then
+/// `b` when bold and `c` when centred. A sale has centred lines and lines that are not, so a
+/// mark given to every line or to none is caught.
+#[tokio::test]
+async fn each_text_line_is_marked_bold_and_centred_as_the_block_places_it() {
+    let s = stand().await;
+    let r = ingress(&s);
+    let (cookie, _) = sign_in(&s.router).await;
+    issue(&r, &open("open")).await;
+    let sale = issue(&r, &cash_sale("sale")).await;
+    let p = page(&s, &cookie, &doc_path(&sale)).await;
+    standalone(&p, "SALE", "ТЕСТОВИЙ ЧЕК");
+
+    let block = printable::build(
+        s.db(),
+        s.app.db_secure(),
+        FN,
+        &PrintSource::Stored(Selector::Id(doc_id(&sale))),
+        Some(Width::PAPER_58),
+        chrono::Utc::now(),
+    )
+    .await
+    .expect("the print block");
+    let (mut centred, mut not_centred) = (0, 0);
+    for item in &block.items {
+        let PrintItem::Text { align, bold, .. } = item else {
+            continue;
+        };
+        let class = match (*bold, *align) {
+            (false, Align::Center) => "t c",
+            (true, Align::Center) => "t b c",
+            (false, _) => "t",
+            (true, _) => "t b",
+        };
+        if *align == Align::Center {
+            centred += 1;
+        } else {
+            not_centred += 1;
+        }
+        let div = format!(
+            "<div class=\"{class}\">{}</div>",
+            esc(&render_item(item, Width::PAPER_58).join("\n"))
+        );
+        assert!(p.body.contains(&div), "{div} is not on the page");
+    }
+    assert!(
+        centred > 0 && not_centred > 0,
+        "{centred} centred lines, {not_centred} not centred"
+    );
 }
 
 // ── refusals and access ─────────────────────────────────────────────────────
