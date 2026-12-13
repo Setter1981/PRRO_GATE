@@ -205,11 +205,7 @@ fn a_number_token_takes_letters_digits_and_dashes_only() {
         (too_long.as_str(), None),
     ];
     for (s, want) in cases {
-        assert_eq!(
-            build::num_token(s).as_deref(),
-            want,
-            "num_token({s:?})"
-        );
+        assert_eq!(build::num_token(s).as_deref(), want, "num_token({s:?})");
     }
 }
 
@@ -245,7 +241,15 @@ async fn a_problem_code_is_a_location_only_for_crash_and_log_and_a_token_otherwi
     let g = gateway(None, "", at(0, 0, 0)).await;
     register(&g, FN1, FiscalMode::Prod).await;
     register(&g, FN2, FiscalMode::Prod).await;
-    problem(&g, Source::Crash, "PANIC", "src/telemetry/x.rs:42", "", None).await;
+    problem(
+        &g,
+        Source::Crash,
+        "PANIC",
+        "src/telemetry/x.rs:42",
+        "",
+        None,
+    )
+    .await;
     problem(&g, Source::Log, "LOG_ERROR", "src/a/b.rs:7", "", None).await;
     // A fiscal number and a sum where a code should be: neither is a code token.
     problem(&g, Source::Audit, "AUDIT_FN", FN2, FN1, None).await;
@@ -333,7 +337,11 @@ async fn only_crashes_after_the_last_reported_one_go_and_fatal_means_another_pro
         ("crash-1000-1-0.json", "2026-12-09T01:00:00Z", me),
         ("crash-2000-1-1.json", "2026-12-09T02:00:00Z", me),
         ("crash-3000-1-2.json", "2026-12-09T03:00:00Z", me),
-        ("crash-4000-1-3.json", "2026-12-09T04:00:00Z", me.wrapping_add(1)),
+        (
+            "crash-4000-1-3.json",
+            "2026-12-09T04:00:00Z",
+            me.wrapping_add(1),
+        ),
     ] {
         let rec = crash::CrashRecord {
             at: at_s.into(),
@@ -370,7 +378,10 @@ async fn only_crashes_after_the_last_reported_one_go_and_fatal_means_another_pro
         "after crash-2000 only; a record of another process ended it"
     );
     assert_eq!(b.crash_seen.as_deref(), Some("crash-4000-1-3.json"));
-    assert!(!text(&b).contains("Петренко"), "no crash message at level 1");
+    assert!(
+        !text(&b).contains("Петренко"),
+        "no crash message at level 1"
+    );
 }
 
 #[tokio::test]
@@ -503,15 +514,9 @@ async fn consent_off_needs_no_address_and_only_a_lower_level_purges_level_2_repo
     queue::push(&q, 1, 1, br#"{"consent_level": 1}"#, 200, 1 << 20).unwrap();
     queue::push(&q, 2, 2, br#"{"consent_level": 2}"#, 200, 1 << 20).unwrap();
     let held = || -> Vec<(u64, u8)> { queue::list(&q).iter().map(|x| (x.seq, x.level)).collect() };
-    assert_eq!(
-        consent::set_level(&g.main, 2, true, &q, "t").await,
-        Ok(2)
-    );
+    assert_eq!(consent::set_level(&g.main, 2, true, &q, "t").await, Ok(2));
     assert_eq!(held(), vec![(1, 1), (2, 2)], "staying at 2 keeps both");
-    assert_eq!(
-        consent::set_level(&g.main, 1, true, &q, "t").await,
-        Ok(2)
-    );
+    assert_eq!(consent::set_level(&g.main, 1, true, &q, "t").await, Ok(2));
     assert_eq!(held(), vec![(1, 1)], "down to 1: the level-2 report goes");
     assert_eq!(consent::level(&g.main).await.unwrap(), 1);
 }
@@ -548,7 +553,10 @@ async fn the_cli_sets_the_level_prints_the_state_and_refuses_without_an_address(
         out.contains(&format!("Ідентифікатор встановлення: {id}")),
         "{out}"
     );
-    assert!(!out.contains(&secret), "the install secret is never printed");
+    assert!(
+        !out.contains(&secret),
+        "the install secret is never printed"
+    );
     main.close().await;
 
     let no_url = dir.path().join("no-url.toml");
@@ -630,8 +638,9 @@ async fn stub() -> Stub {
                 }
                 g.lock().unwrap().push((path, buf[head_end..].to_vec()));
                 let code = s.load(Ordering::SeqCst);
-                let resp =
-                    format!("HTTP/1.1 {code} X\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}");
+                let resp = format!(
+                    "HTTP/1.1 {code} X\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+                );
                 let _ = sock.write_all(resp.as_bytes()).await;
             });
         }
@@ -711,7 +720,11 @@ async fn a_failed_delivery_waits_its_backoff_and_the_backoff_doubles() {
     r.tick_at(t0 + Duration::seconds(60)).await.unwrap();
     assert_eq!(tries(), 2, "60 s on: the second attempt");
     r.tick_at(t0 + Duration::seconds(150)).await.unwrap();
-    assert_eq!(tries(), 2, "the backoff doubled: the next at +120 s, not before");
+    assert_eq!(
+        tries(),
+        2,
+        "the backoff doubled: the next at +120 s, not before"
+    );
     r.tick_at(t0 + Duration::seconds(180)).await.unwrap();
     assert_eq!(tries(), 3);
 }
@@ -769,11 +782,7 @@ fn a_log_site_is_named_by_level_and_location_and_keeps_only_its_message() {
     assert_eq!(sites.len(), 1, "{sites:?}");
     let e = &sites[0];
     assert_eq!(e.level, "ERROR");
-    assert!(
-        e.location.contains("telemetry_teeth.rs:"),
-        "{}",
-        e.location
-    );
+    assert!(e.location.contains("telemetry_teeth.rs:"), "{}", e.location);
     assert_eq!(e.count, 1);
     assert_eq!(
         e.last_message.as_deref(),
@@ -820,11 +829,7 @@ fn an_event_while_the_tally_is_held_is_counted_as_missed_never_waited_for() {
     assert_eq!(logs::missed(), 0);
     tracing::error!("{:?}", LogsWhileFormatted);
     tracing::error!("{:?}", LogsWhileFormatted);
-    assert_eq!(
-        logs::missed(),
-        2,
-        "each inner event found the tally busy"
-    );
+    assert_eq!(logs::missed(), 2, "each inner event found the tally busy");
 }
 
 #[tokio::test]
@@ -1057,7 +1062,11 @@ fn volume_reads_total_and_free_of_the_data_disk() {
     assert!((1..=total).contains(&free), "free {free} of {total}");
     let f = dir.path().join("main.db");
     std::fs::write(&f, b"x").unwrap();
-    assert_eq!(sysinfo::volume(&f).0, Some(total), "a file: its folder's disk");
+    assert_eq!(
+        sysinfo::volume(&f).0,
+        Some(total),
+        "a file: its folder's disk"
+    );
 }
 
 // ── the clamps ───────────────────────────────────────────────────────────────────────────────
