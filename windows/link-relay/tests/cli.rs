@@ -236,12 +236,20 @@ fn bad_settings_are_refused_before_anything_starts() {
 fn ctl_talks_to_a_running_relay() {
     let server = FakeServer::start();
     let mut run = Running::start(server.addr, &[]);
+    assert!(run.start.contains("[pass] start listen="), "{}", run.start);
+    // Bytes through the real binary.
+    let mut c = std::net::TcpStream::connect(run.listen).unwrap();
+    c.set_read_timeout(Some(DEADLINE)).unwrap();
+    let mut up = server.accept();
+    ping(&mut c, &mut up);
 
     let output = run.ctl(&["status"]);
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     let json = stdout(&output);
     assert_eq!(json.lines().count(), 1, "{json}");
     assert_eq!(text(&json, "mode").as_deref(), Some("pass"), "{json}");
+    assert_eq!(num(&json, "bytes_c2s"), Some(4), "{json}");
+    assert_eq!(num(&json, "bytes_s2c"), Some(4), "{json}");
     assert_eq!(
         text(&json, "upstream"),
         Some(server.addr.to_string()),
