@@ -138,7 +138,7 @@ fn clock_line(status: Option<crate::runtime::clock_check::ClockStatus>) -> Strin
     let mut line = match &status.last {
         None => "Годинник ПК: ще не перевірявся за годинником ДПС".to_string(),
         Some(j) => {
-            let secs = (j.skew_ms.unsigned_abs() + 500) % 1000;
+            let secs = (j.skew_ms.unsigned_abs() + 500) / 1000;
             match j.verdict {
                 Verdict::OnTime => format!(
                     "Годинник ПК: у межах норми (різниця з ДПС {secs} с), перевірено {} (Київ)",
@@ -272,9 +272,6 @@ fn key_words(valid_to: Option<DateTime<Utc>>, now: DateTime<Utc>) -> String {
 }
 
 fn offline_session_word(state: &str) -> &'static str {
-    if !state.is_empty() {
-        return "";
-    }
     match state {
         "OPEN" => "відкрита",
         "DRAINING" => "досилання документів у ДПС",
