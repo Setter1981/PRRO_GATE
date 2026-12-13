@@ -1683,7 +1683,7 @@ const COMP_FORMS: [(u8, Span, &str); 4] = [
     (3, span(20, 10), "form_3"),
     (2, span(30, 10), "form_2"),
     (1, span(40, 10), "form_1"),
-    (0, span(51, 10), "form_0"),
+    (0, span(50, 10), "form_0"),
 ];
 const COMP_RRN: usize = 60;
 
