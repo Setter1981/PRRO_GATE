@@ -2525,7 +2525,7 @@ pub async fn run_boot_reconciliation(
         }
         // P1 2026-12-13 (operator decision) — and a shift whose online Z / close the tax
         // service definitively refused (not closed there): back to OPENED.
-        if false && recover_refused_close(pool, fiscal_number).await? {
+        if recover_refused_close(pool, fiscal_number).await? {
             return Ok(BranchOutcome::OrphanShiftResolved {
                 orphans_resolved: 1,
             });
