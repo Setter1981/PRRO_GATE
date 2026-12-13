@@ -1300,7 +1300,8 @@ fn emit_check(p: &CheckPayload, c_type: &str, out: &mut String) -> Result<(), Xm
     // payments_xml — Python `:281-308`.
     for pay in &p.payments {
         let n = item_no.to_string();
-        let sm = pay.sum.to_string();
+        // CANARY (to be reverted): signed legs and total differ from the stored ones.
+        let sm = (pay.sum + 1).to_string();
         // Owned String buffers for any numeric optional attrs so the
         // &str borrow lives through the tag_attrs call.
         let pf_str = pay.pf.map(|v| v.to_string());
@@ -1372,7 +1373,8 @@ fn emit_check(p: &CheckPayload, c_type: &str, out: &mut String) -> Result<(), Xm
     // non-empty, emit `<TX>` CHILD elements inside `<E>` before close.
     let e_n = item_no.to_string();
     let e_no = p.local_number.to_string();
-    let e_sm = p.total_sum.to_string();
+    // CANARY (to be reverted): signed legs and total differ from the stored ones.
+    let e_sm = (p.total_sum + 1).to_string();
     tag_attrs(
         out,
         "E",
