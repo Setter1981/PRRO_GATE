@@ -172,7 +172,10 @@ pub async fn build(
 /// The stored unsigned XML of a Z report (`document_files`, `PAYLOAD_XML`) as text — what
 /// the register software shows after a Z. `Ok(None)` when no XML is stored for the document;
 /// `Err` when it cannot be read or is not cp1251 text.
-pub async fn z_report_xml(main: &SqlitePool, document_id: [u8; 16]) -> Result<Option<String>, String> {
+pub async fn z_report_xml(
+    main: &SqlitePool,
+    document_id: [u8; 16],
+) -> Result<Option<String>, String> {
     let bytes = document_files::get(
         main,
         DocumentId::from_bytes(document_id),

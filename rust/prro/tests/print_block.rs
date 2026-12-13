@@ -221,8 +221,8 @@ async fn ledger_row(s: &Stand, answer: &Value) -> (Option<String>, String, i64) 
 /// An example answer for a reader, in cargo's per-test scratch directory (inside the target
 /// directory): `print_block_<name>.json`.
 fn keep_example(name: &str, answer: &Value) {
-    let path = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
-        .join(format!("print_block_{name}.json"));
+    let path =
+        std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("print_block_{name}.json"));
     std::fs::write(path, serde_json::to_string_pretty(answer).unwrap()).expect("example");
 }
 
@@ -364,7 +364,11 @@ async fn an_answer_without_print_is_byte_identical_to_the_answer_of_before() {
     let (st, xb) = post_raw(&r, "?width=29", &x("x")).await;
     assert_eq!(st, StatusCode::OK);
     let xp: prro::runtime::ingress::dto::XReportPayload = serde_json::from_slice(&xb).unwrap();
-    assert_eq!(serde_json::to_vec(&xp).unwrap(), xb, "X: the DTO's own bytes");
+    assert_eq!(
+        serde_json::to_vec(&xp).unwrap(),
+        xb,
+        "X: the DTO's own bytes"
+    );
 
     // A Z without print=1: no report_xml, no print.
     let (st, zb) = post_raw(&r, "", &z("z")).await;
@@ -389,13 +393,22 @@ async fn every_issued_kind_carries_its_block_and_a_replay_the_same_block() {
     let sale_block = check_stamped(&s, &sale, "SALE", Width::PAPER_58.chars()).await;
     keep_example("sale_online_29", &sale);
     assert_eq!(sale_block["issued_offline"], false);
-    let link = sale_block["check_link"].as_str().expect("a sale has a link");
+    let link = sale_block["check_link"]
+        .as_str()
+        .expect("a sale has a link");
     assert!(link.contains(&format!("id={}&", sale["fiscal_id"].as_str().unwrap())));
-    assert!(link.contains(&format!("fn={FN}")) && !link.contains("mac="), "{link}");
+    assert!(
+        link.contains(&format!("fn={FN}")) && !link.contains("mac="),
+        "{link}"
+    );
     // Without `width` the register's default (58 mm = 29) — the same block.
     let replay = post(&r, "?print=1", &cash_sale("sale")).await;
     assert_eq!(replay["print"], sale["print"], "replay: the same block");
-    assert_eq!(fiscal_part(&replay), fiscal_part(&sale), "replay: the same answer");
+    assert_eq!(
+        fiscal_part(&replay),
+        fiscal_part(&sale),
+        "replay: the same answer"
+    );
     // At 40 characters.
     let wide = post(&r, "?print=1&width=40", &cash_sale("sale")).await;
     check_stamped(&s, &wide, "SALE", 40).await;
@@ -436,7 +449,10 @@ async fn every_issued_kind_carries_its_block_and_a_replay_the_same_block() {
     );
     link_returns_and_drain(&s).await;
     let after = post(&r, "?print=1", &cash_sale("sale-off")).await;
-    assert_eq!(after["print"], off["print"], "after the drain: the same block");
+    assert_eq!(
+        after["print"], off["print"],
+        "after the drain: the same block"
+    );
     // (The replay's `document_state` follows the ledger — `ACK` once confirmed; the identity
     // stays the offline one.)
     for key in ["document_id", "fiscal_id", "fiscal_ts", "issued_offline"] {
@@ -487,14 +503,26 @@ async fn a_block_that_cannot_be_built_changes_neither_the_status_nor_the_fiscal_
         (Width::MIN - 1).to_string(),
         (Width::MAX + 1).to_string(),
     ];
-    let (st, body) = post_raw(&r, &format!("?print=1&width={}", bad_widths[0]), &cash_sale("sale")).await;
+    let (st, body) = post_raw(
+        &r,
+        &format!("?print=1&width={}", bad_widths[0]),
+        &cash_sale("sale"),
+    )
+    .await;
     assert_eq!(st, StatusCode::OK);
     let first: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(first["ok"], true);
-    assert!(first["print"].is_null() && first.get("print").is_some(), "{first}");
+    assert!(
+        first["print"].is_null() && first.get("print").is_some(),
+        "{first}"
+    );
     assert_eq!(first["print_error"], "bad_width");
     let plain = post(&r, "", &cash_sale("sale")).await;
-    assert_eq!(fiscal_part(&first), plain, "the fiscal answer is the one without print");
+    assert_eq!(
+        fiscal_part(&first),
+        plain,
+        "the fiscal answer is the one without print"
+    );
     for w in &bad_widths[1..] {
         let v = post(&r, &format!("?print=1&width={w}"), &cash_sale("sale")).await;
         assert_eq!(v["print_error"], "bad_width", "{w}");
@@ -504,15 +532,20 @@ async fn a_block_that_cannot_be_built_changes_neither_the_status_nor_the_fiscal_
     assert_eq!(twice["print_error"], "bad_width");
 
     // The stored payload is unreadable: the replay answers as before, `print` is null.
-    sqlx::query("UPDATE fiscal_documents SET payload_json = '{}' WHERE lower(hex(document_id)) = ?")
-        .bind(plain["document_id"].as_str().unwrap())
-        .execute(s.db())
-        .await
-        .unwrap();
+    sqlx::query(
+        "UPDATE fiscal_documents SET payload_json = '{}' WHERE lower(hex(document_id)) = ?",
+    )
+    .bind(plain["document_id"].as_str().unwrap())
+    .execute(s.db())
+    .await
+    .unwrap();
     let (st, body) = post_raw(&r, "?print=1", &cash_sale("sale")).await;
     assert_eq!(st, StatusCode::OK);
     let broken: Value = serde_json::from_slice(&body).unwrap();
-    assert!(broken["print"].is_null() && broken.get("print").is_some(), "{broken}");
+    assert!(
+        broken["print"].is_null() && broken.get("print").is_some(),
+        "{broken}"
+    );
     assert_eq!(broken["print_error"], "unreadable");
     assert_eq!(fiscal_part(&broken), plain);
     assert_eq!(post(&r, "", &cash_sale("sale")).await, plain);
@@ -575,7 +608,10 @@ async fn the_reprint_route_prints_by_every_selector_reads_only_and_refuses_the_r
     for sel in [
         format!("number={}", sale["fiscal_id"].as_str().unwrap()),
         format!("doc={}", sale["document_id"].as_str().unwrap()),
-        format!("doc={}", sale["document_id"].as_str().unwrap().to_uppercase()),
+        format!(
+            "doc={}",
+            sale["document_id"].as_str().unwrap().to_uppercase()
+        ),
         format!("lnd={sale_lnd}"),
         format!("lnd={sale_lnd}&copy=1&foo=bar"),
     ] {
@@ -589,7 +625,11 @@ async fn the_reprint_route_prints_by_every_selector_reads_only_and_refuses_the_r
     check_block(&wide["print"], "SALE", 40);
 
     // The offline receipt by its number, after the drain: the offline number and hash.
-    let (st, offv) = get(&r, &format!("{p}?number={}", off["fiscal_id"].as_str().unwrap())).await;
+    let (st, offv) = get(
+        &r,
+        &format!("{p}?number={}", off["fiscal_id"].as_str().unwrap()),
+    )
+    .await;
     assert_eq!(st, StatusCode::OK, "{offv}");
     let mut off_answer = off.clone();
     off_answer["print"] = offv["print"].clone();
@@ -607,7 +647,10 @@ async fn the_reprint_route_prints_by_every_selector_reads_only_and_refuses_the_r
     check_stamped(&s, &z_answer, "Z_REPORT", 29).await;
 
     // The period of today (Kyiv).
-    let today = Utc::now().with_timezone(&Kiev).format("%Y-%m-%d").to_string();
+    let today = Utc::now()
+        .with_timezone(&Kiev)
+        .format("%Y-%m-%d")
+        .to_string();
     let (st, period) = get(&r, &format!("{p}?period_from={today}&period_to={today}")).await;
     assert_eq!(st, StatusCode::OK, "{period}");
     check_block(&period["print"], "PERIOD_REPORT", 29);
@@ -630,11 +673,14 @@ async fn the_reprint_route_prints_by_every_selector_reads_only_and_refuses_the_r
     assert_eq!(v["print_error"], "no_open_shift");
 
     // Another register's number on this listener: the status route's answer.
-    let (st, v) = get(&r, &format!("/v1/print/4000000999?last=1")).await;
+    let (st, v) = get(&r, "/v1/print/4000000999?last=1").await;
     assert_eq!(st, StatusCode::FORBIDDEN, "{v}");
     refused(&v, "FN_FORBIDDEN");
     let (st, sv) = get(&r, "/v1/status/4000000999").await;
-    assert_eq!((st, &sv["error_code"]), (StatusCode::FORBIDDEN, &v["error_code"]));
+    assert_eq!(
+        (st, &sv["error_code"]),
+        (StatusCode::FORBIDDEN, &v["error_code"])
+    );
 
     // Malformed selectors and widths.
     for (q, code) in [
@@ -670,17 +716,22 @@ async fn the_reprint_route_prints_by_every_selector_reads_only_and_refuses_the_r
     }
 
     // Reading changed nothing.
-    assert_eq!(side_effects(&s).await, before, "the reprint route wrote nothing");
+    assert_eq!(
+        side_effects(&s).await,
+        before,
+        "the reprint route wrote nothing"
+    );
 
     // A document that is not issued: 409 with the builder's code.
+    let ret_doc = ret["document_id"].as_str().unwrap();
     for state in ["REJECTED", "CANCELLED", "ABORTED", "SIGNED"] {
         sqlx::query("UPDATE fiscal_documents SET state = ? WHERE lower(hex(document_id)) = ?")
             .bind(state)
-            .bind(ret["document_id"].as_str().unwrap())
+            .bind(ret_doc)
             .execute(s.db())
             .await
             .unwrap();
-        let (st, v) = get(&r, &format!("{p}?doc={}", ret["document_id"].as_str().unwrap())).await;
+        let (st, v) = get(&r, &format!("{p}?doc={ret_doc}")).await;
         assert_eq!(st, StatusCode::CONFLICT, "{state}: {v}");
         refused(&v, "DOCUMENT_NOT_ISSUED");
         assert_eq!(v["print_error"], "not_issued", "{state}");

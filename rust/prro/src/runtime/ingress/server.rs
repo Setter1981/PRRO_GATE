@@ -664,9 +664,7 @@ fn reprint_refused(fiscal_number: &str, e: &PrintBlockError) -> Response {
 }
 
 /// The selector and width of a reprint request; `Err((code, message))` → `400`.
-fn reprint_request(
-    uri: &Uri,
-) -> Result<(PrintSource, Option<Width>), (&'static str, String)> {
+fn reprint_request(uri: &Uri) -> Result<(PrintSource, Option<Width>), (&'static str, String)> {
     const BAD: &str = "BAD_SELECTOR";
     let pairs = Query::<Vec<(String, String)>>::try_from_uri(uri)
         .map_err(|_| (BAD, "the query cannot be decoded".to_string()))?
@@ -699,8 +697,12 @@ fn reprint_request(
         found.push(PrintSource::Stored(Selector::Number(n.to_string())));
     }
     if let Some(d) = one("doc")? {
-        let id = printable::document_id_from_hex(&d)
-            .ok_or_else(|| (BAD, "`doc` is not a document id (32 hex digits)".to_string()))?;
+        let id = printable::document_id_from_hex(&d).ok_or_else(|| {
+            (
+                BAD,
+                "`doc` is not a document id (32 hex digits)".to_string(),
+            )
+        })?;
         found.push(PrintSource::Stored(Selector::Id(id)));
     }
     if let Some(l) = one("lnd")? {
