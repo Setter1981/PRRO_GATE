@@ -424,7 +424,11 @@ async fn refused(close: &str, code: i32) -> Refused {
     let sends = dps.sends();
     dps.refuse_next(code);
     let answer = drive(&app, &*wp, close, "z-1").await;
-    assert_eq!(dps.sends(), sends + 1, "the close reached the tax service once");
+    assert_eq!(
+        dps.sends(),
+        sends + 1,
+        "the close reached the tax service once"
+    );
     // Item 4: the refused-SELL answer, carrying the server's code and text.
     assert_eq!(
         (answer.status, answer.code.as_str()),
@@ -439,7 +443,10 @@ async fn refused(close: &str, code: i32) -> Refused {
     let (node_shift, current, next_lnd, seed, z_next) = node(pool).await;
     assert_eq!(node_shift, "OPENED");
     assert_eq!(current, shift_before);
-    assert_eq!(seed, seed_before, "a pre-SENT refusal does not move the seed");
+    assert_eq!(
+        seed, seed_before,
+        "a pre-SENT refusal does not move the seed"
+    );
     let lnd = next_lnd - 1;
     assert_eq!(
         docs(pool).await.last().cloned(),
@@ -448,14 +455,21 @@ async fn refused(close: &str, code: i32) -> Refused {
     let shift_id = current.expect("the shift is still the register's");
     assert_eq!(shift_row_state(pool, &shift_id).await, "OPENED");
     // The refused document keeps its Z number; the counter is not given back (item 3).
-    let z_no = doc_at(pool, lnd).await.0.expect("a Z / close carries a Z number");
+    let z_no = doc_at(pool, lnd)
+        .await
+        .0
+        .expect("a Z / close carries a Z number");
     assert_eq!((z_no, z_next), (2, 3));
     let reopened = audit(pool, "INLINE_Z_REFUSED_SHIFT_REOPENED").await;
     assert_eq!(reopened.len(), 1);
     assert_eq!(reopened[0].0, "WARNING");
     assert!(reopened[0].1.contains(&format!("\"lnd\":{lnd}")));
-    assert!(reopened[0].1.contains(&format!("tax service code {code}: {REFUSAL_TEXT}")));
-    assert!(reopened[0].1.contains("\"observed_shift_state_pre\":\"CLOSING\""));
+    assert!(reopened[0]
+        .1
+        .contains(&format!("tax service code {code}: {REFUSAL_TEXT}")));
+    assert!(reopened[0]
+        .1
+        .contains("\"observed_shift_state_pre\":\"CLOSING\""));
     assert_eq!(audit(pool, "INLINE_Z_CLOSE_REJECT").await.len(), 1);
     assert!(audit(pool, "INLINE_Z_SHIFT_REJECT_ESCALATE_MANUAL")
         .await
@@ -487,12 +501,21 @@ async fn assert_sells_on_and_closes(s: &Refused, close: &str) {
     assert_eq!(shift_row_state(pool, &s.shift_id).await, "CLOSED");
     let (z_no, _, payload) = doc_at(pool, s.lnd + 2).await;
     assert_eq!(
-        docs(pool).await.last().map(|d| (d.0, d.1.clone(), d.2.clone())),
+        docs(pool)
+            .await
+            .last()
+            .map(|d| (d.0, d.1.clone(), d.2.clone())),
         Some((s.lnd + 2, close.to_string(), "ACK".to_string()))
     );
     let refused_payload = doc_at(pool, s.lnd).await.2;
-    assert!(refused_payload.contains("\"sell_count\":1"), "{refused_payload}");
-    assert!(refused_payload.contains("\"sum_in_kop\":1500"), "{refused_payload}");
+    assert!(
+        refused_payload.contains("\"sell_count\":1"),
+        "{refused_payload}"
+    );
+    assert!(
+        refused_payload.contains("\"sum_in_kop\":1500"),
+        "{refused_payload}"
+    );
     assert!(payload.contains("\"sell_count\":2"), "{payload}");
     assert!(payload.contains("\"sum_in_kop\":4000"), "{payload}");
     // Item 3 stopped: the retry carries N+1, not the refused document's N.
@@ -534,7 +557,8 @@ async fn refused_shift_close_reopens_the_shift() {
 async fn replay_of_refused_z_issues_nothing() {
     let s = refused("Z_REPORT", -16).await;
     let pool = s.app.db();
-    let (docs_before, node_before, sends_before) = (docs(pool).await, node(pool).await, s.dps.sends());
+    let (docs_before, node_before, sends_before) =
+        (docs(pool).await, node(pool).await, s.dps.sends());
     let replay = drive(&s.app, &*s.wp, "Z_REPORT", "z-1").await;
     assert_ne!(replay.status, 200);
     assert_eq!(replay.code, "INBOX_REJECTED");
@@ -622,7 +646,9 @@ async fn stuck(close: &str) -> Refused {
     let lnd = next_lnd - 1;
     let escalated = audit(pool, "INLINE_Z_SHIFT_REJECT_ESCALATE_MANUAL").await;
     assert_eq!(escalated.len(), 1);
-    assert!(escalated[0].1.contains("\"current_shift_state\":\"CLOSING\""));
+    assert!(escalated[0]
+        .1
+        .contains("\"current_shift_state\":\"CLOSING\""));
     assert!(audit(pool, "INLINE_Z_REFUSED_SHIFT_REOPENED")
         .await
         .is_empty());
@@ -709,7 +735,10 @@ async fn assert_recovered(s: &Refused, close: &str, pre: &str) {
     let retried = drive(&s.app, &*s.wp, close, "z-2").await;
     assert_eq!((retried.status, retried.code.as_str()), (200, "ACK"));
     assert_eq!(node(pool).await.0, "CLOSED");
-    assert!(doc_at(pool, s.lnd + 2).await.2.contains("\"sum_in_kop\":4000"));
+    assert!(doc_at(pool, s.lnd + 2)
+        .await
+        .2
+        .contains("\"sum_in_kop\":4000"));
 
     assert!(!matches!(
         boot(pool).await,
@@ -741,8 +770,16 @@ async fn boot_recovers_a_register_stuck_on_a_refused_shift_close() {
 async fn crash_between_refusal_and_reopen_is_reopened_at_boot() {
     let s = refused("Z_REPORT", -16).await;
     let pool = s.app.db();
-    exec(pool, "UPDATE shifts SET state = 'CLOSING' WHERE fiscal_number = ? AND state = 'OPENED'").await;
-    exec(pool, "UPDATE node_state SET shift_state = 'CLOSING' WHERE fiscal_number = ?").await;
+    exec(
+        pool,
+        "UPDATE shifts SET state = 'CLOSING' WHERE fiscal_number = ? AND state = 'OPENED'",
+    )
+    .await;
+    exec(
+        pool,
+        "UPDATE node_state SET shift_state = 'CLOSING' WHERE fiscal_number = ?",
+    )
+    .await;
     exec(
         pool,
         "DELETE FROM audit_log WHERE event_type = 'INLINE_Z_REFUSED_SHIFT_REOPENED' \
@@ -758,14 +795,24 @@ async fn crash_between_refusal_and_reopen_is_reopened_at_boot() {
 async fn closing_orphan_without_a_refused_z_is_quarantined_as_before() {
     let s = refused("Z_REPORT", -16).await;
     let pool = s.app.db();
-    exec(pool, "UPDATE shifts SET state = 'CLOSING' WHERE fiscal_number = ? AND state = 'OPENED'").await;
-    exec(pool, "UPDATE node_state SET shift_state = 'CLOSING' WHERE fiscal_number = ?").await;
-    sqlx::query("UPDATE fiscal_documents SET state = 'ABORTED' WHERE fiscal_number = ? AND lnd = ?")
-        .bind(FN)
-        .bind(s.lnd)
-        .execute(pool)
-        .await
-        .unwrap();
+    exec(
+        pool,
+        "UPDATE shifts SET state = 'CLOSING' WHERE fiscal_number = ? AND state = 'OPENED'",
+    )
+    .await;
+    exec(
+        pool,
+        "UPDATE node_state SET shift_state = 'CLOSING' WHERE fiscal_number = ?",
+    )
+    .await;
+    sqlx::query(
+        "UPDATE fiscal_documents SET state = 'ABORTED' WHERE fiscal_number = ? AND lnd = ?",
+    )
+    .bind(FN)
+    .bind(s.lnd)
+    .execute(pool)
+    .await
+    .unwrap();
     assert!(matches!(
         boot(pool).await,
         BranchOutcome::OrphanShiftResolved {
