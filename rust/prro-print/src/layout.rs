@@ -393,13 +393,13 @@ fn item_lines(out: &mut Vec<PrintItem>, line: &Line) {
     }
     // Row 8: the barcode, labelled, only when one was passed — right after row 7, or in its
     // place when the item has no UKTZED code (operator, 2026-12-13).
+    if let Some(b) = line.barcode.as_deref().filter(|b| !b.trim().is_empty()) {
+        out.push(PrintItem::left(format!("{} {}", lbl::BARCODE, b.trim())));
+    }
     // The article code, unlabelled, as the incumbent prints it (not a requisite of the form):
     // after the barcode, before row 9 (operator, 2026-12-13).
     if let Some(c) = line.code.as_deref().filter(|c| !c.trim().is_empty()) {
         out.push(PrintItem::left(c.trim()));
-    }
-    if let Some(b) = line.barcode.as_deref().filter(|b| !b.trim().is_empty()) {
-        out.push(PrintItem::left(format!("{} {}", lbl::BARCODE, b.trim())));
     }
     // Row 9: excise stamps, one labelled line each.
     for stamp in line.excise_stamps.iter().filter(|s| !s.trim().is_empty()) {
