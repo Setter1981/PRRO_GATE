@@ -210,6 +210,10 @@ impl fmt::Display for PrintViewError {
             PrintViewError::NotPrintable(NotPrintable::Kind { doc_type }) => {
                 write!(f, "{}: {doc_type}", self.code())
             }
+            PrintViewError::NotPrintable(NotPrintable::TaxLetterUnknown { tx })
+            | PrintViewError::NotPrintable(NotPrintable::TaxRateNotStored { tx }) => {
+                write!(f, "{}: tax group {tx}", self.code())
+            }
             PrintViewError::Unreadable(detail) => write!(f, "{}: {detail}", self.code()),
             _ => f.write_str(self.code()),
         }
@@ -732,9 +736,14 @@ async fn receipt_taxes(
 }
 
 /// A group's taxable turnover on one receipt — the base the signer computed its tax on.
-fn group_turnover(_items: &[CheckItem], _tx: i64) -> Result<i64, PrintViewError> {
-    let _ = taxable_sum;
-    Ok(1)
+fn group_turnover(items: &[CheckItem], tx: i64) -> Result<i64, PrintViewError> {
+    items
+        .iter()
+        .filter(|i| i.tax_group_1 == Some(tx))
+        .try_fold(0i64, |acc, i| {
+            taxable_sum(i).and_then(|s| acc.checked_add(s))
+        })
+        .ok_or_else(|| unreadable(format!("the turnover of tax group {tx} overflows")))
 }
 
 /// The VAT rate as printed: tax codes 8 / 9 / 10 by their legal wording (as the incumbent keys
@@ -875,7 +884,7 @@ async fn sections(
     )
     .await?;
     let had_returns = return_count > 0
-        && payments.iter().any(|p| p.sum_out_kop != 0)
+        || payments.iter().any(|p| p.sum_out_kop != 0)
         || taxes.iter().any(|t| t.smo != 0 || t.txo != 0);
     let returns = if had_returns {
         Some(
