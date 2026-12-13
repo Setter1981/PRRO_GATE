@@ -209,6 +209,7 @@ pub fn audit_event(event: &str) -> Option<&'static str> {
         "ADMIN_GO_ONLINE" => "оператор повернув касу онлайн",
         "ADMIN_SEED_OFFLINE_CODES" => "оператор завантажив офлайн-коди",
         "OPERATOR_ACTION" => "дія оператора (адмінка або команда prro admin)",
+        "DPS_LIVE_CHECK" => "перевірка зв'язку з ДПС (лише читання)",
         "CONTROL_CHANNEL_REFUSED" => "відхилено запит до службового каналу керування",
         "ADMIN_STOP_MODE_RESET" => "оператор зняв стоп",
         "OPERATOR_COMPLETION" => "оператор ухвалив рішення щодо утриманого документа",

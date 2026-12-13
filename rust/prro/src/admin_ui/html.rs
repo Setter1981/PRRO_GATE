@@ -84,7 +84,29 @@ td.num{text-align:right;white-space:nowrap}
 .row-form{display:flex;flex-wrap:wrap;gap:8px;align-items:end}.row-form .wide{flex-basis:100%}
 input[type=checkbox],input[type=radio]{width:auto}input[type=file]{width:100%}
 fieldset{border:1px solid var(--line);border-radius:8px}
+textarea.report{display:block;width:100%;min-height:26rem;margin-top:10px;padding:10px;
+font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:.85rem;line-height:1.4;
+white-space:pre;overflow:auto;background:var(--card);color:var(--text);
+border:1px solid var(--line);border-radius:8px}
+footer.foot{max-width:1100px;margin:0 auto;padding:8px 16px 20px;color:var(--muted);font-size:.8rem}
 "#;
+
+/// The program's version and build, as the footer and the diagnostics report give it:
+/// `prro 0.1.0 (windows x86_64)` — the version `prro version` prints, the platform it was
+/// built for, and `debug` for a debug build.
+pub fn program_version() -> String {
+    format!(
+        "prro {} ({} {}{})",
+        env!("CARGO_PKG_VERSION"),
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        if cfg!(debug_assertions) {
+            ", debug"
+        } else {
+            ""
+        }
+    )
+}
 
 /// The full page: `title` and `body_html` (already built from escaped parts).
 /// `nav_csrf` = `Some(token)` for a signed-in page (nav + sign-out form), `None` for the
@@ -115,8 +137,9 @@ pub fn page(
          {refresh}<title>{} — ПРРО шлюз</title>\
          <link rel=\"stylesheet\" href=\"/static/app.css\"></head><body>\
          <header class=\"top\"><span class=\"brand\">ПРРО шлюз · адміністрування</span>{nav}</header>\
-         <main>{body_html}</main></body></html>",
-        esc(title)
+         <main>{body_html}</main><footer class=\"foot\">{}</footer></body></html>",
+        esc(title),
+        esc(&program_version())
     )
 }
 
