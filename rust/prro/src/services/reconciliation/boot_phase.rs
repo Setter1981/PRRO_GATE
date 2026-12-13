@@ -2140,7 +2140,9 @@ async fn recover_refused_shift_open(
                 return Ok(false);
             }
             // 2. The shift's only document: a refused SHIFT_OPEN, no server number.
-            let docs: Vec<(Vec<u8>, i64, String, String, Option<String>)> = sqlx::query_as(
+            // (document_id, lnd, doc_type, state, server_fiscal_no)
+            type ShiftDoc = (Vec<u8>, i64, String, String, Option<String>);
+            let docs: Vec<ShiftDoc> = sqlx::query_as(
                 "SELECT document_id, lnd, doc_type, state, server_fiscal_no \
                  FROM fiscal_documents WHERE shift_id = ?",
             )
