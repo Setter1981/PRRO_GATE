@@ -100,7 +100,7 @@ impl Mode {
     pub fn forwards(self, dir: Dir) -> bool {
         match self {
             Mode::Pass | Mode::Delay(_) => true,
-            Mode::MuteAnswers => dir == Dir::S2c,
+            Mode::MuteAnswers => dir == Dir::C2s,
             Mode::MuteRequests => dir == Dir::S2c,
             Mode::Hold | Mode::Cut => false,
         }
