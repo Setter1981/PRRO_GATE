@@ -25,6 +25,14 @@
 //! 3. `offline_z_drain_*` — the same defect on the offline Z: the drain finalize closes the shift
 //!    (`ClosingLocalPendingDrain → Closed`, backlog_drain.rs) without the closing-cash write.
 //!
+//! Canaries run on the build server 2026-12-13 (scratch branches, never merged):
+//! - scan guard replaced by "any CLOSED shift that moved cash without a Z / SHIFT_CLOSE document"
+//!   (`fuzz/canary-cash-oracle`): pin 1 RED (scan clean), the zero-opening operator pin and the
+//!   offline pin RED (scan now reports the drift), the non-zero-opening operator pin stays GREEN;
+//! - closing cash persisted in `shift::transition::apply_shift_transition` on every `→ Closed`
+//!   (`fuzz/canary-cash-prod`): pin 1 stays GREEN (the seam bypasses production), the three
+//!   production pins RED with the correct values (30 000 / 15 000 / 15 000).
+//!
 //! The fuzzer's interpreter is reused verbatim through `#[path]`; only `tip_guard` is replaced by a
 //! shim carrying the one function the interpreter calls (its `Reboot`), because the real module's
 //! directed pins need the full `run_harness` of `invariant_fuzzer.rs`. No op here reboots.
