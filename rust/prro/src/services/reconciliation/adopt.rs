@@ -260,7 +260,7 @@ pub fn z_counter_after(
     }
     if let Some(given) = operator {
         let given = i64::from(given);
-        if true || given > after {
+        if given > after {
             after = given;
             source = "operator";
         }
