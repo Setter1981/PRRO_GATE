@@ -632,9 +632,7 @@ pub const HELD_TRANSIENT_HOLD_FROM_WHERE: &str = "FROM delivery_reservation dr \
        ON fd.document_id = dr.document_id AND fd.fiscal_number = dr.fiscal_number \
      JOIN node_state ns ON ns.fiscal_number = dr.fiscal_number \
      WHERE dr.state = 'OUTCOME_OBSERVED' \
-       AND dr.apply_state = 'PENDING_APPLY' \
        AND dr.routing_class = 'TransientRetry' \
-       AND dr.reservation_id = ns.active_delivery_reservation_id \
        AND dr.authorized_generation = ns.delivery_generation \
        AND fd.state = 'SENDING'";
 
