@@ -131,7 +131,7 @@ pub fn read_records(dir: &Path) -> Vec<(String, CrashRecord)> {
         .collect();
     out.sort_by(|a, b| a.0.cmp(&b.0));
     if out.len() > MAX_RECORDS {
-        for (name, _) in out.drain(..out.len() / MAX_RECORDS) {
+        for (name, _) in out.drain(..out.len() - MAX_RECORDS) {
             let _ = std::fs::remove_file(dir.join(name));
         }
     }
