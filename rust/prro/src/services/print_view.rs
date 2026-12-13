@@ -661,7 +661,7 @@ async fn line_of(item: &CheckItem, letters: &mut Letters<'_>) -> Result<Line, Pr
         code: non_empty(&item.code),
         uktzed: item.uktzed.as_deref().and_then(non_empty),
         // Row 8: the barcode the signer writes as `<P CD>`.
-        barcode: None,
+        barcode: item.barcode.as_deref().and_then(non_empty),
         excise_stamps: item.excise_stamps.clone(),
         qty_milli: item.quantity,
         unit: None,
