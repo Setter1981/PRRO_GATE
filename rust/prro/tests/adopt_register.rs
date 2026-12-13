@@ -257,7 +257,7 @@ async fn unstarted_register() -> Stand {
         ScriptedDps::new(Arc::clone(&sends), Arc::new(AtomicUsize::new(0)))
             .with_peer(Arc::clone(&peer)),
     );
-    let stand = Stand {
+    Stand {
         _dir: dir,
         db_path,
         app,
@@ -265,8 +265,7 @@ async fn unstarted_register() -> Stand {
         peer,
         sends,
         idem: AtomicUsize::new(0),
-    };
-    stand
+    }
 }
 
 /// The address the tests' tax service is recorded under.

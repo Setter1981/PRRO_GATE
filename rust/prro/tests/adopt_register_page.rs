@@ -667,8 +667,8 @@ struct LocalTax {
 #[derive(Clone)]
 struct LocalTaxService(Arc<LocalTax>);
 
-fn unscripted<T>(what: &str) -> Result<tonic::Response<T>, tonic::Status> {
-    Err(tonic::Status::internal(format!("local tax service: no {what}")))
+fn unscripted(what: &str) -> tonic::Status {
+    tonic::Status::internal(format!("local tax service: no {what}"))
 }
 
 #[async_trait::async_trait]
@@ -677,7 +677,7 @@ impl ChkIncomeService for LocalTaxService {
         &self,
         _request: tonic::Request<Check>,
     ) -> Result<tonic::Response<CheckResponse>, tonic::Status> {
-        unscripted("send")
+        Err(unscripted("send"))
     }
     async fn last_chk(
         &self,
@@ -685,14 +685,14 @@ impl ChkIncomeService for LocalTaxService {
     ) -> Result<tonic::Response<CheckResponse>, tonic::Status> {
         match self.0.last.lock().unwrap().pop_front() {
             Some(r) => Ok(tonic::Response::new(r)),
-            None => unscripted("lastChk"),
+            None => Err(unscripted("lastChk")),
         }
     }
     async fn ping(
         &self,
         _request: tonic::Request<Check>,
     ) -> Result<tonic::Response<CheckResponse>, tonic::Status> {
-        unscripted("ping")
+        Err(unscripted("ping"))
     }
     async fn status_rro(
         &self,
@@ -700,14 +700,14 @@ impl ChkIncomeService for LocalTaxService {
     ) -> Result<tonic::Response<StatusResponse>, tonic::Status> {
         match self.0.status.lock().unwrap().pop_front() {
             Some(r) => Ok(tonic::Response::new(r)),
-            None => unscripted("statusRro"),
+            None => Err(unscripted("statusRro")),
         }
     }
     async fn info_rro(
         &self,
         _request: tonic::Request<CheckRequest>,
     ) -> Result<tonic::Response<RroInfoResponse>, tonic::Status> {
-        unscripted("infoRro")
+        Err(unscripted("infoRro"))
     }
 }
 
