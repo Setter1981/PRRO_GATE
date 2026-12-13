@@ -610,6 +610,95 @@ pub async fn active_session_hex(ctx: &FuzzCtx) -> Option<String> {
         .map(|id| hex_lower(id.as_bytes()))
 }
 
+/// The drawer of a shift held in manual reconciliation, carried by the model across a fault
+/// re-sync (fuzzer find 2026-12-13, seed `cc 2f4a28da…0566`, adjudicated MODEL gap).
+///
+/// The frozen fault re-sync (`RefModel::adopt_fault_deferred`) scopes the model's cash legs by
+/// `cash_on_hand_for_fn`'s open-shift predicate and then solves the opening anchor from that
+/// read. The predicate excludes `REQUIRES_MANUAL_RECONCILIATION` — production reads no drawer
+/// on a held shift (the X report is refused, nothing issues) — so on a held shift the re-sync
+/// drops every leg and anchors the drawer at 0: a READ GATE taken for the shift's content. That
+/// was a no-op while a held shift could never open again. #459 made it re-openable: the
+/// senior's Z releases the SAME shift (`RMR → OPENED`, same `shift_id`) and its close derives
+/// the drawer as production always does — the shift's own opening anchor
+/// (`shifts.cash_balance_kop`) plus the counted cash of the documents bound to it
+/// (`apply_orchestration::derive_closing_cash_for_apply` → `cash_ledger::derive_closing_cash`),
+/// persisted as the next shift's carry. A model that lost the legs in a restart carried 0 where
+/// production carries the ruled shift's accepted sales.
+///
+/// Neither half can move inside a fault window on a held shift: `cash_balance_kop` is written
+/// only when a shift row is created and at its CLOSED edge, and nothing is issued into a held
+/// shift (asserted: the shift's document count). So the model keeps its OWN anchor and legs for
+/// it; the states that decide which legs count are still adopted from the ledger, and the drawer
+/// is still derived per read — the model mirrors production's derivation, not its number.
+pub struct HeldShiftDrawer {
+    shift_id: Vec<u8>,
+    shift_docs: i64,
+    opening_cash_kop: i64,
+    cash_by_lnd: BTreeMap<i64, i64>,
+}
+
+impl HeldShiftDrawer {
+    /// Before a step: the model's drawer, when the register's shift is held in manual
+    /// reconciliation.
+    pub async fn before(ctx: &FuzzCtx, model: &RefModel) -> Option<Self> {
+        if model.shift_state != ShiftState::RequiresManualReconciliation {
+            return None;
+        }
+        let shift_id = current_shift_id(ctx).await?;
+        Some(Self {
+            shift_docs: shift_doc_count(ctx, &shift_id).await,
+            shift_id,
+            opening_cash_kop: model.opening_cash_kop,
+            cash_by_lnd: model.cash_by_lnd.clone(),
+        })
+    }
+
+    /// After a fault re-sync: the SAME shift still held → the model's own drawer back.
+    pub async fn keep(held: Option<Self>, ctx: &FuzzCtx, model: &mut RefModel) {
+        let Some(held) = held else {
+            return;
+        };
+        if model.shift_state != ShiftState::RequiresManualReconciliation
+            || current_shift_id(ctx).await.as_deref() != Some(held.shift_id.as_slice())
+        {
+            return;
+        }
+        assert_eq!(
+            shift_doc_count(ctx, &held.shift_id).await,
+            held.shift_docs,
+            "slice 3: a fault window bound a document to a shift held in manual reconciliation — \
+             the model's kept drawer has no leg for it (extend `HeldShiftDrawer`)"
+        );
+        model.opening_cash_kop = held.opening_cash_kop;
+        model.cash_by_lnd = held.cash_by_lnd;
+    }
+}
+
+/// The register's `node_state.current_shift_id` (raw bytes), if any.
+async fn current_shift_id(ctx: &FuzzCtx) -> Option<Vec<u8>> {
+    sqlx::query_scalar::<_, Option<Vec<u8>>>(
+        "SELECT current_shift_id FROM node_state WHERE fiscal_number = ?",
+    )
+    .bind(ctx.fn_id())
+    .fetch_optional(&ctx.pool)
+    .await
+    .expect("read node_state.current_shift_id")
+    .flatten()
+}
+
+/// How many documents of the register are bound to `shift_id`.
+async fn shift_doc_count(ctx: &FuzzCtx, shift_id: &[u8]) -> i64 {
+    sqlx::query_scalar(
+        "SELECT COUNT(*) FROM fiscal_documents WHERE fiscal_number = ? AND shift_id = ?",
+    )
+    .bind(ctx.fn_id())
+    .bind(shift_id)
+    .fetch_one(&ctx.pool)
+    .await
+    .expect("count the held shift's documents")
+}
+
 /// `GoOffline` — production's entry. `Ok(session hex)` when it went offline.
 pub async fn go_offline(ctx: &FuzzCtx) -> Result<String, String> {
     prro::admin::go_offline(

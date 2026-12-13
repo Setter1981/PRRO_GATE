@@ -926,6 +926,31 @@ async fn drain_recording<'a>(
             .await?;
             return Ok(recovery_summary);
         }
+        // An offline session with NO documents at all (OPEN, or DRAINING
+        // with none): nothing of it reached anyone, so it is closed locally
+        // and the register returns ONLINE (operator ruling 2026-12-12) —
+        // before this, it was skipped on every tick and the register stayed
+        // GOING_ONLINE for good, refusing every operation. The crash-recovery
+        // finalize above never takes such a session (its predicate needs at
+        // least one document). The envelope re-checks "no documents" itself.
+        if empty_session_may_close(ns.shift_state)
+            && session_document_count(pool, session_id)
+                .await
+                .map_err(BootError::Database)?
+                == 0
+        {
+            let mut empty_summary = DrainSummary::new(fiscal_number.to_string(), 0);
+            commit_finalize_envelope(
+                pool,
+                fiscal_number,
+                session_id,
+                &ns,
+                &mut empty_summary,
+                FinalizeEntry::EmptySession,
+            )
+            .await?;
+            return Ok(empty_summary);
+        }
         let payload = serde_json::json!({
             "fiscal_number": fiscal_number,
             "current_mode": ns.mode.as_str(),
@@ -3361,6 +3386,18 @@ enum FinalizeEntry {
     /// reaching `finalize_drain`.  This tick closes the session via
     /// the same 5-write envelope with distinct audit shape.
     CrashRecovery,
+    /// An offline session with NO documents at all (operator ruling
+    /// 2026-12-12). Nothing of it was minted — not even its BEGIN, which
+    /// is minted before the first offline document — so nothing of it was
+    /// signed, numbered, given an offline code or sent: for the tax service
+    /// it never existed. It is closed locally (`OPEN → DRAINING → CLOSED`,
+    /// `closed_at` stamped) and the node returns `GOING_ONLINE → ONLINE`,
+    /// in one envelope that re-checks "no documents" itself. The shift is
+    /// NOT touched and its state is not consulted by the envelope (the
+    /// caller decides which shift states allow this —
+    /// [`empty_session_may_close`]). No END, no `lnd`, no code, no seed
+    /// move.
+    EmptySession,
 }
 
 impl FinalizeEntry {
@@ -3368,6 +3405,7 @@ impl FinalizeEntry {
         match self {
             Self::NormalEligible => "OFFLINE_DRAIN_COMPLETED",
             Self::CrashRecovery => "OFFLINE_DRAIN_RECOVERED_FINALIZE",
+            Self::EmptySession => "OFFLINE_DRAIN_EMPTY_SESSION_CLOSED",
         }
     }
 
@@ -3375,8 +3413,55 @@ impl FinalizeEntry {
         match self {
             Self::NormalEligible => "normal_eligible",
             Self::CrashRecovery => "crash_recovery",
+            Self::EmptySession => "empty_session",
         }
     }
+}
+
+/// The shift states under which an offline session with no documents is
+/// closed by [`FinalizeEntry::EmptySession`]. The close does not touch the
+/// shift, so the node simply returns to the mode it had before the session
+/// (`ONLINE`) with the shift exactly as it was:
+///
+/// - `Created`, `Closed` (no open shift — e.g. the operator went offline
+///   before the morning shift), `Opened`: nothing of the shift is pending.
+/// - `Opening` / `Closing`: an ONLINE `SHIFT_OPEN` / `Z_REPORT` that was not
+///   finished before the session opened; it is the online path's to finish,
+///   exactly as it was before going offline (an empty session added nothing).
+///
+/// Kept on today's skip (the register stays `GOING_ONLINE`):
+/// - `OpenedLocalPendingDrain` / `ClosingLocalPendingDrain`: these states
+///   are entered only by an OFFLINE `SHIFT_OPEN` / `Z_REPORT`, i.e. a
+///   document of an offline session, which the drain must confirm; with an
+///   empty active session they are drift, not something to close over.
+/// - `RequiresManualReconciliation`: never reaches here (the AUD-K8-1 guard
+///   returns earlier) and is the operator's.
+/// - `Error`: unknown cause — not closed over automatically (ruling).
+fn empty_session_may_close(shift_state: ShiftState) -> bool {
+    match shift_state {
+        ShiftState::Created
+        | ShiftState::Opening
+        | ShiftState::Opened
+        | ShiftState::Closing
+        | ShiftState::Closed => true,
+        ShiftState::OpenedLocalPendingDrain
+        | ShiftState::ClosingLocalPendingDrain
+        | ShiftState::RequiresManualReconciliation
+        | ShiftState::Error => false,
+    }
+}
+
+/// How many `fiscal_documents` rows belong to offline session `session_id`
+/// (any state, any `fs_mode`) — `0` is the "empty session" fact
+/// [`FinalizeEntry::EmptySession`] stands on.
+async fn session_document_count<'e, E>(exec: E, session_id: OfflineSessionId) -> sqlx::Result<i64>
+where
+    E: sqlx::SqliteExecutor<'e>,
+{
+    sqlx::query_scalar("SELECT COUNT(*) FROM fiscal_documents WHERE offline_session_id = ?")
+        .bind(crate::db::types::DbOfflineSessionId(session_id))
+        .fetch_one(exec)
+        .await
 }
 
 /// Eligible-arm helper: atomic node-mode CAS + session CAS +
@@ -3399,6 +3484,10 @@ impl FinalizeEntry {
 ///   - Other states → BootError::Internal (structural drift; finalize
 ///     should not run on shift states outside `{Opened,
 ///     OpenedLocalPendingDrain, ClosingLocalPendingDrain}`).
+///   - [`FinalizeEntry::EmptySession`]: no shift transition, whatever
+///     the shift state (the caller gates it); the envelope additionally
+///     re-checks that the session has no documents and takes its
+///     `OPEN → DRAINING` edge first, all in the same transaction.
 ///
 /// `summary.mark_finalized()` runs **after** the envelope commits
 /// (defensive double-check); the COMPLETED audit payload encodes
@@ -3425,7 +3514,12 @@ async fn commit_finalize_envelope(
     //   - Opened → no-op (online finalize)
     //   - Other → Internal (structural drift; finalize shouldn't
     //     run on other shift states pre-W12).
+    //
+    // The EMPTY-session close never touches the shift (no document of the
+    // session can have moved it) and does not consult its state here.
+    let empty_session = matches!(entry, FinalizeEntry::EmptySession);
     let shift_finalize_target: Option<ShiftState> = match shift_state_from {
+        _ if empty_session => None,
         ShiftState::OpenedLocalPendingDrain => Some(ShiftState::Opened),
         ShiftState::ClosingLocalPendingDrain => Some(ShiftState::Closed),
         ShiftState::Opened => None,
@@ -3474,6 +3568,50 @@ async fn commit_finalize_envelope(
     let session_id_hex_owned = session_id_hex.clone();
     with_immediate(pool, move |tx| {
         Box::pin(async move {
+            // (0) EMPTY session only: the "no documents" fact is re-read
+            // under this transaction's write lock (the caller's read was
+            // outside it), then the session takes its OPEN → DRAINING edge
+            // here, so the whole close is one commit. `Conflict` = already
+            // DRAINING (a session that was DRAINING with no documents); any
+            // other state fails the DRAINING → CLOSED CAS below and the
+            // envelope rolls back.
+            if empty_session {
+                let docs = session_document_count(&mut **tx, session_id).await?;
+                if docs != 0 {
+                    return Err(anyhow::anyhow!(
+                        "backlog_drain({fn_id}): empty-session close refused — session \
+                         {sid} now has {docs} document(s); nothing was changed",
+                        fn_id = fiscal_number_owned,
+                        sid = session_id_hex_owned,
+                    ));
+                }
+                let to_draining = offline_sessions::transition_state(
+                    tx,
+                    session_id,
+                    OfflineSessionState::Open,
+                    OfflineSessionState::Draining,
+                    None,
+                )
+                .await?;
+                if to_draining == TransitionOutcome::Applied {
+                    let payload = serde_json::json!({
+                        "offline_session_id": session_id_hex_owned,
+                        "from": OfflineSessionState::Open.as_str(),
+                        "to": OfflineSessionState::Draining.as_str(),
+                        "reason_abort": serde_json::Value::Null,
+                    });
+                    audit_log::append_tx(
+                        tx,
+                        "offline_session",
+                        &session_id_hex_owned,
+                        "OFFLINE_SESSION_DRAIN_STARTED",
+                        Severity::Info,
+                        None,
+                        Some(&payload.to_string()),
+                    )
+                    .await?;
+                }
+            }
             // (1) CAS node_state.mode GoingOnline → Online (W8 inverse).
             // Symmetric bind for both to-state and from-state (LOW-C6-2
             // 2026-05-21): str_enum drift would otherwise silently
