@@ -3630,7 +3630,9 @@ async fn newest_send_reads_the_newest_real_send_open_or_closed_and_ignores_probe
 
     // A permit records the next attempt: an OPEN row (no completion yet).
     let stored = stored_envelope_hash(app.db(), res).await;
-    let _permit = authorize(app.db(), res, stored, 100).await.expect("permitted");
+    let _permit = authorize(app.db(), res, stored, 100)
+        .await
+        .expect("permitted");
     let n = newest_send(app.db(), doc).await.expect("two real sends");
     assert_eq!((n.sends, n.open), (2, true), "{n:?}");
 
@@ -3663,7 +3665,11 @@ async fn newest_send_reads_the_newest_real_send_open_or_closed_and_ignores_probe
     let tax = TaxService::new();
     sell(&app, &tax, 1).await.expect("an offline sale");
     let offline_doc = doc_id_by_lnd(app.db(), 1).await;
-    assert_eq!(newest_send(app.db(), offline_doc).await, None, "no send yet");
+    assert_eq!(
+        newest_send(app.db(), offline_doc).await,
+        None,
+        "no send yet"
+    );
     prro::db::tx::with_immediate(app.db(), move |tx| {
         Box::pin(async move {
             prro::db::repositories::transport_trace::allocate_and_insert_tx(
