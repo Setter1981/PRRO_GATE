@@ -16,7 +16,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use admin_ui_common::{get, send, visible_text, Resp, BOUND};
+use admin_ui_common::{get, post, send, visible_text, Resp, BOUND};
 use admin_ui_write_common::*;
 use async_trait::async_trait;
 use axum::http::StatusCode;
@@ -527,5 +527,74 @@ async fn the_page_says_in_words_why_a_staged_key_was_not_switched_to() {
     assert!(
         other.contains("Перейти на новий ключ не вдалося: ключ не відкривається (Other)."),
         "{other}"
+    );
+}
+
+// ── the primary change overtaken by a removal ──────────────────────────────
+
+/// OTHER was staged to become the primary; the primary INN was removed on the page and OTHER
+/// became the primary from that staged change (PRRO_GATE-0b3). The page shows him as the
+/// primary, not as "becomes the primary after the shift closes", offers no cancelling of a
+/// change — and the cancel step says no change is planned and writes no CANCELLED row.
+#[tokio::test]
+async fn a_staged_primary_promoted_by_a_removal_is_shown_as_the_primary_with_nothing_to_cancel() {
+    let ui = wui_at(while_valid()).await;
+    two_cashiers(&ui).await;
+    let staged = prro::cashier_keys::set_primary(
+        &ui.main,
+        &ui.secure,
+        FN_A,
+        OTHER,
+        prro::cashier_keys::Lease::Held,
+        true,
+        None,
+    )
+    .await
+    .expect("staged");
+    assert_eq!(staged, prro::cashier_keys::PrimaryOutcome::Staged);
+    let (cookie, csrf) = sign_in(&ui.router).await;
+    let removed = send(
+        &ui.router,
+        post(
+            &format!("/kasa/{FN_A}/kasyr/{INN}/vyluchennia"),
+            Some(&cookie),
+            &[("csrf", &csrf)],
+        ),
+    )
+    .await;
+    assert_eq!(removed.status, StatusCode::OK, "{}", visible_text(&removed.body));
+
+    let page = send(
+        &ui.router,
+        get(&format!("/kasa/{FN_A}/kasyr"), Some(&cookie)),
+    )
+    .await;
+    assert_eq!(page.status, StatusCode::OK);
+    let card = visible_text(card_of(&page.body, OTHER));
+    assert!(card.contains("· основний"), "{card}");
+    assert!(!card.contains("Стане основним після закриття зміни"), "{card}");
+    let cancel = format!("/kasa/{FN_A}/kasyr-osnovnyi/skasuvannia");
+    assert!(!page.body.contains(&format!("action=\"{cancel}\"")));
+
+    let r = send(&ui.router, post(&cancel, Some(&cookie), &[("csrf", &csrf)])).await;
+    let text = visible_text(&r.body);
+    assert!(
+        text.contains("Зміни основного касира не заплановано."),
+        "{text}"
+    );
+    let events: Vec<String> = audit_rows(&ui.main)
+        .await
+        .into_iter()
+        .map(|row| row.2)
+        .collect();
+    assert!(
+        events.iter().any(|e| e == "ADMIN_PRIMARY_OPERATOR_STAGED"),
+        "the audit rows are read: {events:?}"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|e| e == "ADMIN_PRIMARY_OPERATOR_STAGE_CANCELLED"),
+        "{events:?}"
     );
 }
