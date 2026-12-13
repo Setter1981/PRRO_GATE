@@ -73,10 +73,12 @@ async fn insert_z(pool: &SqlitePool, lnd: i64, state: &str, z: i64) -> Result<()
 }
 
 async fn zrn_index_sql(pool: &SqlitePool) -> String {
-    sqlx::query_scalar("SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'ux_fd_fn_zrn'")
-        .fetch_one(pool)
-        .await
-        .unwrap()
+    sqlx::query_scalar(
+        "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'ux_fd_fn_zrn'",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap()
 }
 
 fn is_unique_violation(r: Result<(), sqlx::Error>) -> bool {
@@ -137,24 +139,24 @@ async fn a_lower_version_applied_after_050_keeps_the_index() {
     let path = dir.path().join("out_of_order.db");
     let old = raw_pool(&path).await;
     migrate_subset(&old, |v| v != 47).await;
-    let applied: Vec<i64> =
-        sqlx::query_scalar("SELECT version FROM _sqlx_migrations WHERE version >= 46 ORDER BY version")
-            .fetch_all(&old)
-            .await
-            .unwrap();
+    let applied: Vec<i64> = sqlx::query_scalar(
+        "SELECT version FROM _sqlx_migrations WHERE version >= 46 ORDER BY version",
+    )
+    .fetch_all(&old)
+    .await
+    .unwrap();
     assert_eq!(applied, vec![46, 50]);
     old.close().await;
 
     let pool = prro::db::open_pool(&path).await.unwrap();
-    let applied: Vec<i64> =
-        sqlx::query_scalar("SELECT version FROM _sqlx_migrations WHERE version >= 46 ORDER BY version")
-            .fetch_all(&pool)
-            .await
-            .unwrap();
+    let applied: Vec<i64> = sqlx::query_scalar(
+        "SELECT version FROM _sqlx_migrations WHERE version >= 46 ORDER BY version",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
     assert_eq!(applied, vec![46, 47, 50]);
-    assert!(zrn_index_sql(&pool)
-        .await
-        .contains("state <> 'REJECTED'"));
+    assert!(zrn_index_sql(&pool).await.contains("state <> 'REJECTED'"));
     seed_register(&pool).await;
     insert_z(&pool, 1, "REJECTED", 1).await.unwrap();
     insert_z(&pool, 2, "ACK", 1).await.unwrap();

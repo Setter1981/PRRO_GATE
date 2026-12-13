@@ -656,7 +656,11 @@ async fn stuck(close: &str) -> Refused {
         .await
         .is_empty());
     let z_no = doc_at(pool, lnd).await.0.unwrap();
-    assert_eq!(node(pool).await.4, z_no + 1, "the rolled-back reopen gave nothing back");
+    assert_eq!(
+        node(pool).await.4,
+        z_no + 1,
+        "the rolled-back reopen gave nothing back"
+    );
     Refused {
         app,
         dps,
@@ -742,7 +746,11 @@ async fn assert_recovered(s: &Refused, close: &str, pre: &str) {
     assert_eq!(node(pool).await.0, "CLOSED");
     let (retried_z_no, _, retried_payload) = doc_at(pool, s.lnd + 2).await;
     assert!(retried_payload.contains("\"sum_in_kop\":4000"));
-    assert_eq!(retried_z_no, Some(s.z_no), "the retry carries the same Z number");
+    assert_eq!(
+        retried_z_no,
+        Some(s.z_no),
+        "the retry carries the same Z number"
+    );
 
     assert!(!matches!(
         boot(pool).await,
@@ -810,7 +818,10 @@ async fn two_refusals_in_a_row_then_success_keep_the_number() {
     let pool = s.app.db();
     s.dps.refuse_next(-10);
     let again = drive(&s.app, &*s.wp, "Z_REPORT", "z-1b").await;
-    assert_eq!((again.status, again.code.as_str()), (422, "FISCAL_REJECTED"));
+    assert_eq!(
+        (again.status, again.code.as_str()),
+        (422, "FISCAL_REJECTED")
+    );
     assert_eq!(doc_at(pool, s.lnd + 1).await.0, Some(s.z_no));
     assert_eq!(node(pool).await.4, s.z_no);
     let retried = drive(&s.app, &*s.wp, "Z_REPORT", "z-2").await;
@@ -859,7 +870,10 @@ async fn reopen_gives_nothing_back_when_the_counter_is_not_n_plus_1() {
         .execute(pool)
         .await
         .unwrap();
-    assert_eq!((answer.status, answer.code.as_str()), (422, "FISCAL_REJECTED"));
+    assert_eq!(
+        (answer.status, answer.code.as_str()),
+        (422, "FISCAL_REJECTED")
+    );
     assert_eq!(node(pool).await.0, "OPENED");
     assert_eq!(doc_at(pool, 2).await.0, Some(1));
     assert_eq!(node(pool).await.4, 7, "the counter is left where it was");
@@ -902,12 +916,14 @@ async fn boot_gives_nothing_back_when_the_counter_is_not_n_plus_1() {
 async fn boot_gives_nothing_back_when_the_refused_document_has_no_number() {
     let s = stuck("Z_REPORT").await;
     let pool = s.app.db();
-    sqlx::query("UPDATE fiscal_documents SET z_report_number = NULL WHERE fiscal_number = ? AND lnd = ?")
-        .bind(FN)
-        .bind(s.lnd)
-        .execute(pool)
-        .await
-        .unwrap();
+    sqlx::query(
+        "UPDATE fiscal_documents SET z_report_number = NULL WHERE fiscal_number = ? AND lnd = ?",
+    )
+    .bind(FN)
+    .bind(s.lnd)
+    .execute(pool)
+    .await
+    .unwrap();
     assert!(matches!(
         boot(pool).await,
         BranchOutcome::OrphanShiftResolved {

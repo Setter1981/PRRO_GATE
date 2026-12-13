@@ -2357,10 +2357,8 @@ async fn recover_refused_close(pool: &SqlitePool, fiscal_number: &str) -> anyhow
             // The refused number was never accepted: give it back (counter exactly N+1).
             let z_number_given_back = match z_report_number {
                 Some(n) => {
-                    crate::db::repositories::node_state::give_back_z_report_number(
-                        tx, &fn_owned, n,
-                    )
-                    .await?
+                    crate::db::repositories::node_state::give_back_z_report_number(tx, &fn_owned, n)
+                        .await?
                 }
                 None => false,
             };
