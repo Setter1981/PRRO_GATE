@@ -2544,15 +2544,27 @@ mod held_probe_backoff_tests {
         let t0 = tokio::time::Instant::now();
         let at = |s: u64| t0 + Duration::from_secs(s);
         let mut b = HeldProbeBackoff::default();
-        assert_eq!(b.at_pass(STOPPED, t0, true), (true, true), "first seen stopped");
+        assert_eq!(
+            b.at_pass(STOPPED, t0, true),
+            (true, true),
+            "first seen stopped"
+        );
         b.record(STOPPED, false, t0, HELD_PROBE_TICK_INTERVAL);
         assert_eq!(b.at_pass(STOPPED, at(10), true), (true, true));
         b.record(STOPPED, false, at(590), HELD_PROBE_TICK_INTERVAL);
-        assert_eq!(b.at_pass(STOPPED, at(599), true), (true, true), "still inside");
+        assert_eq!(
+            b.at_pass(STOPPED, at(599), true),
+            (true, true),
+            "still inside"
+        );
         // Ten minutes after it was first seen stopped: the window is over.
         assert_eq!(b.at_pass(STOPPED, at(600), true), (false, false));
         assert_eq!(b.at_pass(STOPPED, at(649), true), (false, false));
-        assert_eq!(b.at_pass(STOPPED, at(650), true), (false, true), "its minute");
+        assert_eq!(
+            b.at_pass(STOPPED, at(650), true),
+            (false, true),
+            "its minute"
+        );
         b.record(STOPPED, false, at(650), HELD_PROBE_TICK_INTERVAL);
         assert_eq!(b.at_pass(STOPPED, at(660), true), (false, false));
         assert_eq!(b.at_pass(STOPPED, at(710), true), (false, true));
@@ -2585,9 +2597,18 @@ mod held_probe_backoff_tests {
         let at = |s: u64| t0 + Duration::from_secs(s);
         let mut b = HeldProbeBackoff::default();
         assert!(b.at_pass(STOPPED, t0, true).0);
-        assert!(!b.at_pass(STOPPED, at(700), true).0, "stayed stopped: no new window");
-        assert!(!b.at_pass(STOPPED, at(710), false).0, "not stopped: no window");
-        assert!(b.at_pass(STOPPED, at(720), true).0, "stopped again: a new window");
+        assert!(
+            !b.at_pass(STOPPED, at(700), true).0,
+            "stayed stopped: no new window"
+        );
+        assert!(
+            !b.at_pass(STOPPED, at(710), false).0,
+            "not stopped: no window"
+        );
+        assert!(
+            b.at_pass(STOPPED, at(720), true).0,
+            "stopped again: a new window"
+        );
         assert!(b.at_pass(STOPPED, at(1319), true).0);
         assert!(!b.at_pass(STOPPED, at(1320), true).0);
     }
@@ -2665,11 +2686,27 @@ mod held_probe_backoff_tests {
         }
         let (_tx, shutdown) = tokio::sync::watch::channel(false);
         for (modes, stopped_long_ago, expect_fast) in [
-            ([NodeMode::Online, NodeMode::StopMode, NodeMode::Online], false, true),
-            ([NodeMode::StopMode, NodeMode::Online, NodeMode::Online], false, true),
-            ([NodeMode::Online, NodeMode::Online, NodeMode::Online], false, false),
+            (
+                [NodeMode::Online, NodeMode::StopMode, NodeMode::Online],
+                false,
+                true,
+            ),
+            (
+                [NodeMode::StopMode, NodeMode::Online, NodeMode::Online],
+                false,
+                true,
+            ),
+            (
+                [NodeMode::Online, NodeMode::Online, NodeMode::Online],
+                false,
+                false,
+            ),
             // Stopped since before its ten-minute window: the loop ticks once a minute again.
-            ([NodeMode::Online, NodeMode::StopMode, NodeMode::Online], true, false),
+            (
+                [NodeMode::Online, NodeMode::StopMode, NodeMode::Online],
+                true,
+                false,
+            ),
         ] {
             for (f, mode) in fns.iter().zip(modes) {
                 sqlx::query("UPDATE node_state SET mode = ? WHERE fiscal_number = ?")

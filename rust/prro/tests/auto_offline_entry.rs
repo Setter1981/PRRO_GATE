@@ -1754,7 +1754,11 @@ async fn the_replay_of_the_original_answers_the_reissue_while_it_drains() {
                 assert_eq!(r.document_state, "OFFLINE_LOCAL_ACK", "{state}");
                 assert_eq!(r.document_id, hex(first.document_id.as_bytes()), "{state}");
                 assert_eq!(r.fiscal_id.as_deref(), Some(code.as_str()), "{state}");
-                assert_eq!(r.fiscal_ts.as_deref(), Some(business_ts.as_str()), "{state}");
+                assert_eq!(
+                    r.fiscal_ts.as_deref(),
+                    Some(business_ts.as_str()),
+                    "{state}"
+                );
                 assert_eq!(r.sale_total_kopecks, TOTAL_KOP as u64, "{state}");
             }
             other => panic!("{state}: the replay must answer the re-issue, got {other:?}"),
@@ -1868,14 +1872,9 @@ async fn two_never_left_sales_in_a_row_are_two_reissues_under_their_own_ids() {
     // The link is back: the return online drains the session (the first re-issue with it).
     link.cut.store(false, Ordering::SeqCst);
     let fn_sign = CheckSignBlob(vec![0xAB, 0xCD]);
-    prro::services::offline_sync::return_online_probe::run_tick_for_fn(
-        pool,
-        &*link,
-        FN,
-        &fn_sign,
-    )
-    .await
-    .expect("probe tick");
+    prro::services::offline_sync::return_online_probe::run_tick_for_fn(pool, &*link, FN, &fn_sign)
+        .await
+        .expect("probe tick");
     let ctx = FixtureLoader
         .load(CASHIER, Path::new("/tmp/k1.dat"), b"secret1")
         .await
