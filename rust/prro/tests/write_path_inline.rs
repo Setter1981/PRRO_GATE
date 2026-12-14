@@ -1289,11 +1289,11 @@ async fn sign_crypto_failure_is_sign_failure_and_terminalises_inbox() {
     assert_eq!(read_doc_state(&pool, FN).await, "ABORTED");
 }
 
-/// **PR-Z2 step 3 (S5-A minimal-viable) — a live Z_REPORT whose send DPS-rejects
-/// escalates the FN shift to RequiresManualReconciliation (edge 12 Closing→RMR).**
-/// The doc rests `Rejected` (D2 pre-SENT, verbatim); the shift becomes the durable
-/// operator surface; the request returns `SHIFT_MANUAL_RECON` (500).  RED before
-/// the escalate-hook (a plain DpsRejected + the shift stuck in Closing).
+/// **PR-Z2 step 3 — a live Z_REPORT whose send DPS-rejects.**  EDITED IN PLACE for the
+/// operator decision 2026-12-13 (name kept: the inventory pins it): the shift is no longer
+/// escalated to manual reconciliation (edge 12) — a definite refusal did not close it, so
+/// it goes back `Closing → Opened` (edge 11) and the request answers the refusal like a
+/// refused SELL (`DpsRejected`, 422).  The doc rests `Rejected` (D2 pre-SENT, verbatim).
 #[tokio::test]
 async fn z_report_dps_reject_escalates_shift_to_manual_recon() {
     let pool = fresh_pool().await;
@@ -1328,24 +1328,24 @@ async fn z_report_dps_reject_escalates_shift_to_manual_recon() {
         prro::services::time_budget::system_gate(),
     )
     .await
-    .expect_err("a rejected Z escalates the shift to manual recon");
+    .expect_err("a rejected Z answers the refusal");
     assert!(
-        matches!(err, FiscalError::Internal { code, .. } if code == "SHIFT_MANUAL_RECON"),
-        "a rejected Z must surface SHIFT_MANUAL_RECON, got {err:?}"
+        matches!(err, FiscalError::DpsRejected { .. }),
+        "a rejected Z must surface DpsRejected, got {err:?}"
     );
-    // Edge 12: the shift is escalated to RMR (the durable operator surface).
-    assert_eq!(
-        read_shift_state(&pool, FN).await,
-        "REQUIRES_MANUAL_RECONCILIATION"
-    );
+    // Edge 11: the shift is back OPENED (the cashier sells on and retries the Z).
+    assert_eq!(read_shift_state(&pool, FN).await, "OPENED");
     // The doc rests Rejected (D2, pre-SENT — lnd consumed, seed not advanced).
     assert_eq!(read_doc_state(&pool, FN).await, "REJECTED");
     assert_eq!(read_inbox_status(&pool, &row.request_id).await, "REJECTED");
-    // §8.1 forensic escalate audit fired (the durable operator surface record).
+    // The reopen's audit, and no manual-reconciliation escalation.
+    assert_eq!(
+        audit_count(&pool, "INLINE_Z_REFUSED_SHIFT_REOPENED").await,
+        1
+    );
     assert_eq!(
         audit_count(&pool, "INLINE_Z_SHIFT_REJECT_ESCALATE_MANUAL").await,
-        1,
-        "the shift-escalate must emit its forensic audit"
+        0
     );
 }
 
