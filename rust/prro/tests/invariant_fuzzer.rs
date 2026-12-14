@@ -10874,6 +10874,43 @@ fn reality_e40_the_primarys_end_locks_the_openers_sales_until_the_z() {
     });
 }
 
+/// E40's second consequence — KNOWN DEFECT, as the server behaves: after the primary's END locked
+/// the shift, the opener's NEXT offline session is minted locally as always (the gateway signs
+/// its BEGIN with the opener's key, #514) and the server refuses that BEGIN at the drain's head
+/// `-2 "there can be only one signatory within a shift"`: nothing of the session is taken, the
+/// shift goes to manual reconciliation, the register stops.
+#[test]
+fn reality_e40_under_the_lock_the_next_sessions_begin_is_refused_at_the_drain() {
+    use reality::{RKind, Who};
+    s3_rt().block_on(async {
+        let case = (
+            vec![Some(2)],
+            vec![
+                reality::ROp::GoOffline { reg: 0 },
+                rdoc(0, RKind::Sell, Who::Opener),
+                reality::ROp::GoOnline { reg: 0 },
+                reality::ROp::GoOffline { reg: 0 },
+                rdoc(0, RKind::Sell, Who::Opener),
+                reality::ROp::GoOnline { reg: 0 },
+            ],
+        );
+        let run = run_reality(&case, 1).await;
+        assert_eq!(
+            run.refusals,
+            vec!["-2:there can be only one signatory within a shift".to_string()]
+        );
+        assert_eq!(
+            run.plans.last().copied(),
+            Some("drain refused at its head")
+        );
+        assert_eq!(
+            run.regs[0].ctx.read_shift_state().await,
+            ShiftState::RequiresManualReconciliation
+        );
+        assert_eq!(run.regs[0].ctx.read_node_mode().await, NodeMode::StopMode);
+    });
+}
+
 /// One key, one open shift across registers (rehearsal 2026-12-13) — online: the cashier whose
 /// shift is open on register 0 opens on register 1; the server refuses `-2 "this key opens a shift
 /// on another device fn 4000000001"`, the gateway leaves register 1 with no shift (#512), and
