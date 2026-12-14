@@ -1996,6 +1996,31 @@ async fn refused_without_a_wire_call_without_node_state_over_a_ledger() {
     );
 }
 
+/// The dry run on a node state lost over a ledger with documents: the node line refuses (the
+/// start's NC-03 case), and the lines that read the node state — the mode, the shift here — are
+/// "not evaluated", never an "ok" the register's state cannot back.
+#[tokio::test]
+async fn the_dry_run_without_node_state_over_a_ledger_does_not_call_the_shift_closed() {
+    let stand = register_with_history(&other_sale()).await;
+    stand.hand_doc(1, "SELL", "REJECTED", None, None).await;
+    sqlx::query("DELETE FROM node_state WHERE fiscal_number = ?")
+        .bind(FN)
+        .execute(stand.pool())
+        .await
+        .unwrap();
+    stand.answers(false, true);
+
+    let report = stand.dry_run_with(stand.dps.as_ref(), None).await;
+
+    refuses(&report, "node state", "ADOPT_NO_NODE_STATE");
+    not_evaluated(&report, "mode");
+    not_evaluated(&report, "shift (here)");
+    assert_eq!(
+        report.verdict,
+        DryRunVerdict::WouldRefuse(vec!["ADOPT_NO_NODE_STATE"])
+    );
+}
+
 async fn node_state_rows(pool: &SqlitePool) -> i64 {
     sqlx::query_scalar("SELECT COUNT(*) FROM node_state WHERE fiscal_number = ?")
         .bind(FN)
