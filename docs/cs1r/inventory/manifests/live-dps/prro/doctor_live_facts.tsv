@@ -1,0 +1,5 @@
+live-dps	prro	prro::doctor_live_facts	a_failed_tip_read_with_local_documents_and_a_bad_signature	false
+live-dps	prro	prro::doctor_live_facts	an_empty_server_and_an_unknown_register	false
+live-dps	prro	prro::doctor_live_facts	diverged_tips_fail	false
+live-dps	prro	prro::doctor_live_facts	in_sync_with_a_genesis_tip_and_a_short_pool	false
+live-dps	prro	prro::doctor_live_facts	run_live_passes_in_sync_and_fails_on_a_divergence	false

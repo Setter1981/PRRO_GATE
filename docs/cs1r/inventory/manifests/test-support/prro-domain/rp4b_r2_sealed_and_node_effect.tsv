@@ -1,0 +1,7 @@
+test-support	prro-domain	prro-domain::rp4b_r2_sealed_and_node_effect	classify_surfaces_node_effect_offline168_vs_verify	false
+test-support	prro-domain	prro-domain::rp4b_r2_sealed_and_node_effect	classify_surfaces_node_effect_on_all_paths	false
+test-support	prro-domain	prro-domain::rp4b_r2_sealed_and_node_effect	kvt1_raw_enforces_min_length	false
+test-support	prro-domain	prro-domain::rp4b_r2_sealed_and_node_effect	record_copies_node_effect_from_classified	false
+test-support	prro-domain	prro-domain::rp4b_r2_sealed_and_node_effect	record_enforces_generation_certainty_invariant	false
+test-support	prro-domain	prro-domain::rp4b_r2_sealed_and_node_effect	record_rejects_non_positive_generation	false
+test-support	prro-domain	prro-domain::rp4b_r2_sealed_and_node_effect	sent_accepted_getter_reads_fiscal_number	false

@@ -1,0 +1,5 @@
+live-dps	prro	prro::xml_w4_z1_check_level_adjustments	check_level_adjustment_emits_before_payments	false
+live-dps	prro	prro::xml_w4_z1_check_level_adjustments	check_level_percent_discount_emits_pr_attr	false
+live-dps	prro	prro::xml_w4_z1_check_level_adjustments	check_level_surcharge_emits_s_tr_1	false
+live-dps	prro	prro::xml_w4_z1_check_level_adjustments	check_level_value_discount_emits_d_tr_1_with_ni_children	false
+live-dps	prro	prro::xml_w4_z1_check_level_adjustments	check_with_no_adjustments_emits_no_check_level_d_or_s	false

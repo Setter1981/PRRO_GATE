@@ -1,0 +1,2 @@
+live-dps	prro	prro::offline_lifecycle_orphan_recovery	boot_escalates_pre_existing_olpd_orphan_with_terminal_lifecycle_doc	false
+live-dps	prro	prro::offline_lifecycle_orphan_recovery	fix_a_empty_pool_offline_shift_open_refused_premint_no_orphan	false

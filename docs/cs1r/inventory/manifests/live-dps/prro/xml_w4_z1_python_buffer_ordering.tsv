@@ -1,0 +1,4 @@
+live-dps	prro	prro::xml_w4_z1_python_buffer_ordering	adjustments_vec_preserves_input_order_d_or_s_mixed	false
+live-dps	prro	prro::xml_w4_z1_python_buffer_ordering	cross_piece_n_counter_full_pipeline	false
+live-dps	prro	prro::xml_w4_z1_python_buffer_ordering	p_elements_emit_before_d_siblings_python_buffer_order	false
+live-dps	prro	prro::xml_w4_z1_python_buffer_ordering	per_item_d_carries_n_value_from_inline_counter_increment	false

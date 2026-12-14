@@ -1,0 +1,11 @@
+live-dps	prro	prro::epz	pin_derive_cash_on_hand_with_epz_term	false
+live-dps	prro	prro::epz	pin_epz_ledger_subtracts	false
+live-dps	prro	prro::epz	pin_epz_over_drawer_refused_pre_inbox	false
+live-dps	prro	prro::epz	pin_epz_paymentid_lt_2_refused	false
+live-dps	prro	prro::epz	pin_epz_policy_signable	false
+live-dps	prro	prro::epz	pin_epz_teeth	false
+live-dps	prro	prro::epz	pin_epz_tx_aggregate_counts_epz_out	false
+live-dps	prro	prro::epz	pin_epz_wire_c_type_8	false
+live-dps	prro	prro::epz	pin_epz_wire_omits_empty_slip_attrs	false
+live-dps	prro	prro::epz	pin_epz_z_quiescence_blocks	false
+live-dps	prro	prro::epz	pin_z_carries_epz_section	false

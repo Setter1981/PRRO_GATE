@@ -1,0 +1,4 @@
+live-dps	prro	prro::migration_013_mac_recovery	mac_recovery_attempts_check_rejects_value_2	false
+live-dps	prro	prro::migration_013_mac_recovery	mac_recovery_attempts_defaults_to_zero_on_insert	false
+live-dps	prro	prro::migration_013_mac_recovery	migration_010_w7_contracts_survive_the_013_rebuild	false
+live-dps	prro	prro::migration_013_mac_recovery	outcome_kind_check_accepts_retryable_mac_hash_mismatch	false

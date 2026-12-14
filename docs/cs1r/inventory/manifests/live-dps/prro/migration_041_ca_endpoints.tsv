@@ -1,0 +1,4 @@
+live-dps	prro	prro::migration_041_ca_endpoints	every_address_is_a_plain_http_url_and_no_name_address_or_priority_repeats	false
+live-dps	prro	prro::migration_041_ca_endpoints	no_defence_or_security_ca_is_asked	false
+live-dps	prro	prro::migration_041_ca_endpoints	the_certificate_lookup_reads_the_addresses_in_priority_order	false
+live-dps	prro	prro::migration_041_ca_endpoints	the_tax_service_cas_stay_first_and_the_banks_follow	false

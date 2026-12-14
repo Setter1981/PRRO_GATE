@@ -1,0 +1,6 @@
+live-dps	prro	prro::admin_dps_query	a_register_the_gateway_does_not_have_is_refused	false
+live-dps	prro	prro::admin_dps_query	a_registers_access_follows_its_mode_and_the_address_the_service_gives_it	false
+live-dps	prro	prro::admin_dps_query	a_test_register_prints_the_demo_explanation_sends_nothing_and_exits_0	false
+live-dps	prro	prro::admin_dps_query	every_query_is_the_command_it_names_about_the_register	false
+live-dps	prro	prro::admin_dps_query	the_exit_code_says_answered_unreadable_or_retry	false
+live-dps	prro	prro::admin_dps_query	the_typed_answer_comes_back_as_json	false

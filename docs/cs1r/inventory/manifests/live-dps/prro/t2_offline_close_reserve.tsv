@@ -1,0 +1,6 @@
+live-dps	prro	prro::t2_offline_close_reserve	pin1_pool2_no_begin_open_shift_offline_sell_refused_no_consume	false
+live-dps	prro	prro::t2_offline_close_reserve	pin2_pool2_no_begin_offline_z_allowed_draws_reserve_closes_shift	false
+live-dps	prro	prro::t2_offline_close_reserve	pin3_pool1_begin_present_sell_refused_z_allowed	false
+live-dps	prro	prro::t2_offline_close_reserve	pin4_reserve_never_blocks_online_ops	false
+live-dps	prro	prro::t2_offline_close_reserve	pin5_refusal_is_rowless_503_reserve_held_code	false
+live-dps	prro	prro::t2_offline_close_reserve	pin6_no_active_session_bypasses_reserve_gate	false

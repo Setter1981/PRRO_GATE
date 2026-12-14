@@ -1,0 +1,5 @@
+live-dps	prro	prro::dps_decode_fuzz	fuzz_extract_econtent_arbitrary	false
+live-dps	prro	prro::dps_decode_fuzz	fuzz_extract_econtent_mutated_live	false
+live-dps	prro	prro::dps_decode_fuzz	fuzz_extract_econtent_truncated	false
+live-dps	prro	prro::dps_decode_fuzz	fuzz_parse_offline_codes_xml_arbitrary	false
+live-dps	prro	prro::dps_decode_fuzz	fuzz_parse_offline_codes_xml_mutated_valid	false

@@ -1,0 +1,4 @@
+live-dps	prro	prro::repo_operators	find_by_fiscal_number_missing_returns_none	false
+live-dps	prro	prro::repo_operators	insert_and_find_by_fiscal_number_roundtrip	false
+live-dps	prro	prro::repo_operators	list_all_on_empty_returns_empty_vec	false
+live-dps	prro	prro::repo_operators	list_all_returns_all_inserted_rows	false

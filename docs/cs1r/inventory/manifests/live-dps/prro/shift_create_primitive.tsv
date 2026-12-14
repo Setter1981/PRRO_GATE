@@ -1,0 +1,7 @@
+live-dps	prro	prro::shift_create_primitive	apply_shift_transition_closed_to_created_is_forbidden	false
+live-dps	prro	prro::shift_create_primitive	apply_shift_transition_redrive_is_conflict_not_error	false
+live-dps	prro	prro::shift_create_primitive	create_shift_tx_from_closed_dual_writes_shifts_and_projection	false
+live-dps	prro	prro::shift_create_primitive	create_shift_tx_refuses_and_rolls_back_when_not_closed	false
+live-dps	prro	prro::shift_create_primitive	deterministic_shift_id_is_stable_and_distinct	false
+live-dps	prro	prro::shift_create_primitive	insert_created_tx_duplicate_shift_id_is_pk_error	false
+live-dps	prro	prro::shift_create_primitive	partial_unique_index_rejects_second_open_state_row	false

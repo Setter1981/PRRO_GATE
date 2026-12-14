@@ -1,0 +1,8 @@
+test-support	prro	prro::turnover_counted_set	epz_count_and_sum_select_the_same_turnover_set	false
+test-support	prro	prro::turnover_counted_set	inv21_admits_a_return_while_the_backlog_doc_is_mid_drain	false
+test-support	prro	prro::turnover_counted_set	inv21_still_refuses_over_a_genuinely_empty_drawer	false
+test-support	prro	prro::turnover_counted_set	offline_cash_leg_survives_the_drain_transit	false
+test-support	prro	prro::turnover_counted_set	online_cash_leg_counts_from_sent_not_ack	false
+test-support	prro	prro::turnover_counted_set	shift_aggregate_keeps_the_sell_leg_through_transit	false
+test-support	prro	prro::turnover_counted_set	x5o_cancelled_and_rmr_and_rejected_stay_out_of_turnover	false
+test-support	prro	prro::turnover_counted_set	z_quiescence_sees_every_newly_counted_state	false

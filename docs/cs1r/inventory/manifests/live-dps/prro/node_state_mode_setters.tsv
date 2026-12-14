@@ -1,0 +1,5 @@
+live-dps	prro	prro::node_state_mode_setters	set_mode_going_online_tx_accepts_going_offline	false
+live-dps	prro	prro::node_state_mode_setters	set_mode_going_online_tx_flips_offline_to_going_online	false
+live-dps	prro	prro::node_state_mode_setters	set_mode_going_online_tx_guard_refuses_online	false
+live-dps	prro	prro::node_state_mode_setters	set_mode_offline_tx_flips_online_to_offline_leaving_shift_state	false
+live-dps	prro	prro::node_state_mode_setters	set_mode_offline_tx_guard_refuses_non_online	false

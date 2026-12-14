@@ -1,0 +1,6 @@
+test-support	prro	prro::rp_cs1_5_db_enum_roundtrip	db_enum_persists_and_decodes_via_real_column	false
+test-support	prro	prro::rp_cs1_5_db_enum_roundtrip	db_enum_wrapper_unknown_literal_is_decode_error	false
+test-support	prro	prro::rp_cs1_5_db_enum_roundtrip	db_enum_wrappers_roundtrip_byte_identical	false
+test-support	prro	prro::rp_cs1_5_db_enum_roundtrip	rp_r3_1_decode_error_matches_golden_all_8	false
+test-support	prro	prro::rp_cs1_5_db_enum_roundtrip	rp_r3_2_cashier_oversize_warn_has_explicit_target_message_fields	false
+test-support	prro	prro::rp_cs1_5_db_enum_roundtrip	rp_r3_3_option_null_roundtrip_all_8_wrappers	false

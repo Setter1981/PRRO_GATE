@@ -1,0 +1,8 @@
+live-dps	prro	prro::record_outcome	rc01_accepted_records_oo_pending_correlation_and_no_halt	false
+live-dps	prro	prro::record_outcome	rc02_terminal_reject_records_and_does_not_halt	false
+live-dps	prro	prro::record_outcome	rc03_submitted_unknown_halts_stop_mode	false
+live-dps	prro	prro::record_outcome	rc04_offline168_blocks_node	false
+live-dps	prro	prro::record_outcome	rc05_bad_hash_prev_held_stop_mode	false
+live-dps	prro	prro::record_outcome	rc06_accepted_without_correlation_trips_matrix_and_rolls_back	false
+live-dps	prro	prro::record_outcome	rc07_boot_resumed_reservation_refuses_late_record	false
+live-dps	prro	prro::record_outcome	rc08_attempt_observation_carries_full_binding_and_evidence	false
