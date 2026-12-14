@@ -414,11 +414,17 @@ pub async fn opening_carry_for_fn(pool: &SqlitePool, fiscal_number: &str) -> sql
         // production never writes it (no INSERT lists it, no `UPDATE … SET serial`
         // exists), so every prod row has serial = NULL and the former
         // `ORDER BY serial DESC` was a TOTAL TIE that returned an arbitrary — in
-        // practice the OLDEST — closed shift.  `closed_at` IS written, atomically with
-        // `state = 'CLOSED'` (shifts.rs, the sole site binding `ShiftState::Closed`), so
-        // it is non-NULL for every CLOSED row; `rowid` breaks the residual tie because
-        // `CURRENT_TIMESTAMP` is only second-granular and two shifts can close inside
-        // one second.  Together they are a total order.
+        // practice the OLDEST — closed shift.  `closed_at` is NOT written on a normal
+        // close: the shift transition-service CAS (`shifts::transition_state`) sets only
+        // `state`, and the one statement that stamps `closed_at` is the senior-cashier
+        // close seam (`shifts::senior_cashier_close_shift_with_audit`), which has no
+        // production caller.  So in production every CLOSED row has `closed_at = NULL`
+        // and the order is decided by `rowid` — the shift rows' creation order, which is
+        // their close order because a register holds at most one unclosed shift at a time
+        // (`ux_shifts_one_open_per_fn`, and a new shift is created only from a CLOSED
+        // projection).  Should the senior seam ever get a production caller, its stamped
+        // row would sort ahead of every NULL row here (SQLite orders NULL lowest) — this
+        // order must be revisited then.
         "SELECT cash_balance_kop FROM shifts \
              WHERE fiscal_number = ? AND state = 'CLOSED' \
              ORDER BY closed_at DESC, rowid DESC LIMIT 1",
