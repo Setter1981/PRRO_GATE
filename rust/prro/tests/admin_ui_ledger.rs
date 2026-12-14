@@ -529,9 +529,11 @@ async fn shifts_list_shift_and_receipt_pages_reuse_the_z_aggregation() {
     ] {
         assert!(r.body.contains(want), "{want}");
     }
+    // Receipt printing B1: the old "no link yet" note is gone (the link is shown when the
+    // receipt has a printed form — `tests/admin_ui_print.rs`).
     assert!(
-        r.body.contains("кабінеті ДПС шлюз поки не формує"),
-        "says there is no link"
+        !r.body.contains("поки не формує"),
+        "no longer says there is no link"
     );
     for bad in ["<script", "<img", "<svg", "onload="] {
         assert!(!r.body.contains(bad), "unescaped {bad}");

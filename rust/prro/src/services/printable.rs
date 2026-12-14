@@ -154,6 +154,21 @@ pub async fn build(
     width: Option<Width>,
     now: DateTime<Utc>,
 ) -> Result<PrintBlock, PrintBlockError> {
+    let (doc, rp) = view(main, secure, fiscal_number, source, now).await?;
+    let width = width.unwrap_or_else(|| rp.settings.width());
+    block(&doc, &rp, width).map_err(PrintBlockError::Layout)
+}
+
+/// The document view of `source` and the register's printing profile (its stored print
+/// settings included) — what [`build`] lays out. The admin print page (`admin_ui::print`) takes
+/// the same pair and lays it out through [`block`] with its own per-call choices (paper, copy).
+pub async fn view(
+    main: &SqlitePool,
+    secure: &SqlitePool,
+    fiscal_number: &str,
+    source: &PrintSource,
+    now: DateTime<Utc>,
+) -> Result<(Document, RegisterPrint), PrintBlockError> {
     let doc = match source {
         PrintSource::Stored(selector) => {
             print_view::document_view(main, secure, fiscal_number, selector).await
@@ -167,8 +182,7 @@ pub async fn build(
     let rp = print_view::register_print(main, fiscal_number)
         .await
         .map_err(PrintBlockError::View)?;
-    let width = width.unwrap_or_else(|| rp.settings.width());
-    block(&doc, &rp, width).map_err(PrintBlockError::Layout)
+    Ok((doc, rp))
 }
 
 /// The stored unsigned XML of a Z report (`document_files`, `PAYLOAD_XML`) as text — what

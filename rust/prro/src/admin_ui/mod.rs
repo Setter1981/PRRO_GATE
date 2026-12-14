@@ -2,7 +2,8 @@
 //!
 //! Served by the gateway process itself when `[admin_ui] enabled = true`, on
 //! `admin_ui.listen`, which MUST be a loopback address (refused at start otherwise, like
-//! the ingress listeners). Plain server-rendered HTML, no scripts, no external assets —
+//! the ingress listeners). Plain server-rendered HTML, no scripts (the print page's two fixed
+//! files excepted, [`print`]), no external assets —
 //! works offline in any browser (Windows, Linux, Android).
 //!
 //! Protections (each pinned by `tests/admin_ui_*.rs`):
@@ -39,6 +40,11 @@
 //! file pass through once: never logged, never in an audit payload, never put back on a
 //! page. The gateway's own config is shown, never changed ([`gateway`]).
 //!
+//! **Printing (receipt printing slice B1)** — "Друк" ([`print`]): a document, the X report or a
+//! period report as a standalone print-ready page, laid out by the print block's own mapping
+//! (`services::printable`); the only page with scripts — two fixed same-origin files under
+//! [`security::PRINT_CSP`]. The register's print settings are changed on its settings page.
+//!
 //! **Cash console (slice B)** — "Каса-консоль" ([`console`]): a cashier issues documents by
 //! hand when the point-of-sale program hangs. Each form builds the wire command 1C sends and
 //! hands it to the ingress core (`handle_command`) with the service's ONE write path
@@ -66,6 +72,7 @@ mod maintenance;
 mod pages;
 mod paging;
 pub mod pin;
+pub mod print;
 pub mod security;
 mod settings;
 
@@ -425,6 +432,13 @@ pub fn router(state: AdminUiState) -> Router {
         .route("/diahnostyka.txt", get(diagnostics::text))
         .route("/diahnostyka/:fn/dps", post(diagnostics::check_post))
         .route("/kasa/:fn/zvit", get(ledger::period))
+        .route("/kasa/:fn/chek/:doc/druk", get(print::document))
+        .route("/kasa/:fn/druk/x", get(print::x_report))
+        .route("/kasa/:fn/druk/ostannii", get(print::last_receipt))
+        .route("/kasa/:fn/druk/ostannii-z", get(print::last_z))
+        .route("/kasa/:fn/zvit/druk", get(print::period))
+        .route("/kasa/:fn/nalashtuvannia/druk", post(settings::print_post))
+        .route("/static/druk/:file", get(print::asset))
         .route("/login", get(pages::login_form).post(pages::login_post))
         .route("/logout", axum::routing::post(pages::logout))
         .route("/pin", get(pages::pin_form).post(pages::pin_post))
