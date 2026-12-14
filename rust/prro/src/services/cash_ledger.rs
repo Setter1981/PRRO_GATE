@@ -102,6 +102,27 @@ pub fn derive_cash_on_hand(
 struct StoredPayment {
     type_code: String,
     sum_kop: i64,
+    /// The change given from this cash leg (absent when none).
+    #[serde(default)]
+    rm: Option<i64>,
+}
+
+impl StoredPayment {
+    /// What the leg left in (or took from) the drawer: what was handed over less the
+    /// change given from it.
+    ///
+    /// A corrupt change (below zero, or above what was handed over — the converter never
+    /// writes one) settles 0: the leg is NOT counted, exactly as a negative stored sum is not
+    /// (both readers count only `> 0`).  Safe because the Z refuses such a shift as
+    /// `LEDGER_CORRUPTION` (`convert.rs`, `CorruptStoredChange`), so the number never closes a
+    /// shift; until then a lower drawer only makes the cash-out guards stricter.
+    fn settled_kop(&self) -> i64 {
+        match self.rm {
+            None => self.sum_kop,
+            Some(rm) if (0..=self.sum_kop).contains(&rm) => self.sum_kop - rm,
+            Some(_) => 0,
+        }
+    }
 }
 
 #[derive(serde::Deserialize)]
@@ -156,11 +177,13 @@ pub async fn aggregate_shift_cash(
             continue; // malformed payload: skip; invariant_scan will catch it
         };
         for p in parsed.payments {
-            // type_code "0" = a cash-class payment form (form 1, and any further form marked cash)
-            if p.type_code == "0" && p.sum_kop > 0 {
+            // type_code "0" = a cash-class payment form (form 1, and any further form marked
+            // cash), counted net of the change given from it.
+            let settled = p.settled_kop();
+            if p.type_code == "0" && settled > 0 {
                 match doc_type {
-                    DocType::Sell => cash_sell = cash_sell.saturating_add(p.sum_kop),
-                    DocType::Return => cash_return = cash_return.saturating_add(p.sum_kop),
+                    DocType::Sell => cash_sell = cash_sell.saturating_add(settled),
+                    DocType::Return => cash_return = cash_return.saturating_add(settled),
                     _ => {}
                 }
             }
@@ -312,10 +335,12 @@ pub async fn aggregate_shift_cash_tx(
             _ => continue,
         };
         for p in parsed.payments {
-            if p.type_code == "0" && p.sum_kop > 0 {
+            // Net of the change given from the leg — the same as `aggregate_shift_cash`.
+            let settled = p.settled_kop();
+            if p.type_code == "0" && settled > 0 {
                 match doc_type {
-                    DocType::Sell => cash_sell = cash_sell.saturating_add(p.sum_kop),
-                    DocType::Return => cash_return = cash_return.saturating_add(p.sum_kop),
+                    DocType::Sell => cash_sell = cash_sell.saturating_add(settled),
+                    DocType::Return => cash_return = cash_return.saturating_add(settled),
                     _ => {}
                 }
             }

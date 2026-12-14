@@ -183,6 +183,8 @@ fn build_accepted(request_id: &str, fd: &TerminalOutcome) -> ReplayResolution {
         document_state: fd.state.as_str().to_string(),
         sale_total_kopecks,
         return_total_kopecks,
+        // Filled by `resolve_replay` from the inbox row's payload.
+        change_kopecks: None,
         // Q4 report_xml on a COMPLETED ZReport/ShiftClose REPLAY is
         // deferred to piece-5/RS-3: it must read the stored Z XML from
         // `document_files` (the SAME kind RS-3 emits in the first-pass
@@ -273,6 +275,15 @@ pub async fn resolve_replay(
             "IN_PROGRESS",
             "the submission is still being processed; retry".to_string(),
         )),
+    };
+    // The change of a completed sale: read off the inbox row's converted payload — the
+    // SAME bytes the first answer read it from (`handler.rs`), so a replay states it alike.
+    let resolution = match resolution {
+        ReplayResolution::Completed(mut answer) => {
+            answer.change_kopecks = super::convert::change_kopecks_of(&replayed.payload_json);
+            ReplayResolution::Completed(answer)
+        }
+        other => other,
     };
     Ok(resolution)
 }
