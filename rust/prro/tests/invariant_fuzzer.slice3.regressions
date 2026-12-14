@@ -10,3 +10,4 @@ cc 82747d6501b3e26a5cfaabb26b3e03db8ac20c376085dcd522e49778122e71fa # shrinks to
 cc f5019ded612d989523c0d2eaccc1cf7bcf5cc8e58e9c121695190bfbcb8fda00 # shrinks to case = (Ruled, [Core(Replenish(Granted)), Core(Reboot), ZBy { senior: true, script: DpsScript([Ack, Ack]) }])
 cc c3f4dc33fa9dc0ae5f62a2072ee1f81ccc3cf37671fe691974cfbcb39243d147 # shrinks to case = (Ruled, [ZBy { senior: true, script: DpsScript([Ack, Ack]) }, GoOffline, Core(OfflineShiftOpen), Core(GoOnlineWithoutBacklog), Core(OperatorComplete(NotAcceptedOffline))])
 cc 2f4a28dabd127196db9d6dca5b911f65355f01595511486a6c35b401f9be0566 # shrinks to case = (Ruled, [Core(Reboot), ZBy { senior: true, script: DpsScript([Ack, Ack]) }, Core(OnlineShiftOpen(DpsScript([Superseded]))), Core(XReport)])
+cc f8ae47d03e0bd816f9781916e1967cacbfeed5baedf0f01bdb91bf61f6dfa26c # shrinks to case = (Ruled, [ZBy { senior: true, script: DpsScript([Reject]) }, ZBy { senior: true, script: DpsScript([Ack, Ack]) }])
