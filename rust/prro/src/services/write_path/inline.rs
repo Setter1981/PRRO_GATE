@@ -1822,50 +1822,6 @@ async fn session_begin_state_tx(
     Ok(stuck.map(|w| w.0))
 }
 
-/// T2 (RULING 3.5) — the offline code CLOSE-RESERVE gate.
-///
-/// Refuses an ORDINARY offline op (SELL / RETURN) fail-closed PRE-MINT when
-/// granting its pool code would leave fewer free codes than the shift needs to
-/// be CLOSED offline.  The dynamic legal reserve (per contract):
-///
-/// ```text
-///   reserve = (session BEGIN missing ? 1 : 0) + (offline Z still needed ? 1 : 0)
-///   admit an ordinary offline SELL/RETURN  ⟺  free_codes >= 1 + reserve
-/// ```
-///
-/// The `1 +` is the op's OWN code.  The BEGIN term is complementary across the
-/// admit-cost / close-cost sides (admitting the op mints the BEGIN, so it is
-/// present thereafter and does not need reserving twice) — the reduced form
-/// above is exactly the contract's `required_codes_to_close` (arch adjudication
-/// 2026-07-10).  Example pins: pool=2 + BEGIN-missing + Z-needed → need
-/// `1+2=3 > 2` → REFUSE; pool=1 + BEGIN-present + Z-needed → need `1+1=2 > 1` →
-/// REFUSE; pool=3 + BEGIN-missing + Z-needed → `3 >= 3` → ADMIT.
-///
-/// SCOPE (bypass = fall through to the normal flow, admit):
-///   - doc-type: gate ONLY `Sell` / `Return`.  Close-path ops
-///     (`ZReport` / `ShiftClose` / `OfflineSessionBegin` / `OfflineSessionEnd`)
-///     always draw the reserve → excluded.  The lazy-BEGIN sub-drive re-enters
-///     `run_staged` with `doc_type == OfflineSessionBegin`, so it is excluded too.
-///   - node mode: only `Offline` / `GoingOffline`.  Online ops are never gated
-///     (INV-5 is an OFFLINE budget; the reserve protects the offline pool only).
-///   - shift: only `Opened` / `OpenedLocalPendingDrain` (a shift that still owes
-///     an offline Z).  Other shift states → nothing to protect → bypass.
-///   - an active OPEN offline session MUST exist (residual-hole #2): with no
-///     session there is no offline shift to protect and no BEGIN to reserve for;
-///     the op proceeds online-shaped (deferred at offline-ack) — bypass.
-///
-/// BEGIN-present predicate: `state ∈ {OfflineLocalAck, Sent, Kvt1, Kvt2, Ack}`
-/// (the ISSUED set — the code is already consumed).  EVERYTHING else — `None`
-/// AND terminal-FAILED (Aborted/Rejected/Cancelled/RMR, which
-/// `ensure_offline_session_begin` RE-mints) — counts as MISSING, so its code is
-/// reserved (residual-hole #1).  This mirrors that helper's admit set verbatim.
-///
-/// One `with_immediate` READ probe (INV-1: pure SQLite reads, no crypto/network)
-/// computing the decision atomically under the caller's held FN write-lease
-/// (INV-2: single-writer per fiscal_number — no other writer can interleave
-/// between this probe and the mints that follow).  Read failure → fail-CLOSED
-/// `Internal` (never fail-open — a read fault must not admit an op that could
-/// strand the shift).
 /// Item 5b (operator decision 2026-12-13) — the fiscal number of ANOTHER register of this
 /// gateway on which the cashier opening a shift OFFLINE already has an active shift, or
 /// `None`.  Active: the register's `node_state.shift_state` is anything but `CREATED` /
@@ -1924,6 +1880,50 @@ async fn cashier_shift_open_elsewhere(
     .map_err(|e| internal("other registers' shifts", &e))
 }
 
+/// T2 (RULING 3.5) — the offline code CLOSE-RESERVE gate.
+///
+/// Refuses an ORDINARY offline op (SELL / RETURN) fail-closed PRE-MINT when
+/// granting its pool code would leave fewer free codes than the shift needs to
+/// be CLOSED offline.  The dynamic legal reserve (per contract):
+///
+/// ```text
+///   reserve = (session BEGIN missing ? 1 : 0) + (offline Z still needed ? 1 : 0)
+///   admit an ordinary offline SELL/RETURN  ⟺  free_codes >= 1 + reserve
+/// ```
+///
+/// The `1 +` is the op's OWN code.  The BEGIN term is complementary across the
+/// admit-cost / close-cost sides (admitting the op mints the BEGIN, so it is
+/// present thereafter and does not need reserving twice) — the reduced form
+/// above is exactly the contract's `required_codes_to_close` (arch adjudication
+/// 2026-07-10).  Example pins: pool=2 + BEGIN-missing + Z-needed → need
+/// `1+2=3 > 2` → REFUSE; pool=1 + BEGIN-present + Z-needed → need `1+1=2 > 1` →
+/// REFUSE; pool=3 + BEGIN-missing + Z-needed → `3 >= 3` → ADMIT.
+///
+/// SCOPE (bypass = fall through to the normal flow, admit):
+///   - doc-type: gate ONLY `Sell` / `Return`.  Close-path ops
+///     (`ZReport` / `ShiftClose` / `OfflineSessionBegin` / `OfflineSessionEnd`)
+///     always draw the reserve → excluded.  The lazy-BEGIN sub-drive re-enters
+///     `run_staged` with `doc_type == OfflineSessionBegin`, so it is excluded too.
+///   - node mode: only `Offline` / `GoingOffline`.  Online ops are never gated
+///     (INV-5 is an OFFLINE budget; the reserve protects the offline pool only).
+///   - shift: only `Opened` / `OpenedLocalPendingDrain` (a shift that still owes
+///     an offline Z).  Other shift states → nothing to protect → bypass.
+///   - an active OPEN offline session MUST exist (residual-hole #2): with no
+///     session there is no offline shift to protect and no BEGIN to reserve for;
+///     the op proceeds online-shaped (deferred at offline-ack) — bypass.
+///
+/// BEGIN-present predicate: `state ∈ {OfflineLocalAck, Sent, Kvt1, Kvt2, Ack}`
+/// (the ISSUED set — the code is already consumed).  EVERYTHING else — `None`
+/// AND terminal-FAILED (Aborted/Rejected/Cancelled/RMR, which
+/// `ensure_offline_session_begin` RE-mints) — counts as MISSING, so its code is
+/// reserved (residual-hole #1).  This mirrors that helper's admit set verbatim.
+///
+/// One `with_immediate` READ probe (INV-1: pure SQLite reads, no crypto/network)
+/// computing the decision atomically under the caller's held FN write-lease
+/// (INV-2: single-writer per fiscal_number — no other writer can interleave
+/// between this probe and the mints that follow).  Read failure → fail-CLOSED
+/// `Internal` (never fail-open — a read fault must not admit an op that could
+/// strand the shift).
 async fn enforce_offline_close_reserve(
     pool: &SqlitePool,
     row: &InboxRow,
