@@ -7645,17 +7645,18 @@ async fn e43_body(run: &mut Run, held: &mut Held) -> Result<(), String> {
     let del = run
         .del_last("E43 delLastChkId(id of S1, the tip)", Some(s1.id.clone()))
         .await?;
-    held.steps.push(format!("delLastChkId(S1): {}", del.summary));
+    held.steps
+        .push(format!("delLastChkId(S1): {}", del.summary));
     if del.ok {
         held.revoke_id(&s1.id);
     } else if del.summary.contains("Invalid type chk") {
-        run.note(&[(
-            "event",
-            "E43_SAME_AS_E41".into(),
-        ), (
-            "detail",
-            "delLastChkId on the live tip refused like E41's: Invalid type chk".into(),
-        )]);
+        run.note(&[
+            ("event", "E43_SAME_AS_E41".into()),
+            (
+                "detail",
+                "delLastChkId on the live tip refused like E41's: Invalid type chk".into(),
+            ),
+        ]);
     }
     let tip = held_tip(run, held, h_open, "E43 after delLastChkId(S1)").await;
     let prev = match tip.as_str() {
@@ -7663,9 +7664,30 @@ async fn e43_body(run: &mut Run, held: &mut Held) -> Result<(), String> {
         "S1" => s1.hash,
         other => return Err(format!("the tip is {other}; S2 is not sent")),
     };
-    let s2 = held_send(run, held, "S2", HeldKind::Sale, DocKind::Sale, 2, prev, None, None).await?;
-    let s3 =
-        held_send(run, held, "S3", HeldKind::Sale, DocKind::Sale, 3, s2.hash, None, None).await?;
+    let s2 = held_send(
+        run,
+        held,
+        "S2",
+        HeldKind::Sale,
+        DocKind::Sale,
+        2,
+        prev,
+        None,
+        None,
+    )
+    .await?;
+    let s3 = held_send(
+        run,
+        held,
+        "S3",
+        HeldKind::Sale,
+        DocKind::Sale,
+        3,
+        s2.hash,
+        None,
+        None,
+    )
+    .await?;
     for (target, label) in [
         (&s2, "E43 delLastChkId(id of S2, NOT the last)"),
         (&s3, "E43 delLastChkId(id of S3)"),
@@ -7739,7 +7761,15 @@ async fn live_e44_revoke_after_a_delay() {
             return;
         }
         let (closed, state, last_id) = close_with_held(&mut run, &held, "E44 open").await;
-        revoke_finish(&mut run, "E44 open", closed, &state, last_id, &held.steps, &body);
+        revoke_finish(
+            &mut run,
+            "E44 open",
+            closed,
+            &state,
+            last_id,
+            &held.steps,
+            &body,
+        );
         return;
     }
     let tip = hash_checked(env(ENV_E44_TIP).as_deref())
@@ -7787,8 +7817,21 @@ async fn live_e44_revoke_after_a_delay() {
 
 async fn e44_open(run: &mut Run, held: &mut Held) -> Result<(), String> {
     run.open_shift().await?;
-    let h_open = run.expected_tip.ok_or("internal: no tip after the shift open")?;
-    held_send(run, held, "S1", HeldKind::Sale, DocKind::Sale, 1, h_open, None, None).await?;
+    let h_open = run
+        .expected_tip
+        .ok_or("internal: no tip after the shift open")?;
+    held_send(
+        run,
+        held,
+        "S1",
+        HeldKind::Sale,
+        DocKind::Sale,
+        1,
+        h_open,
+        None,
+        None,
+    )
+    .await?;
     Ok(())
 }
 
@@ -7802,7 +7845,10 @@ async fn e44_revoke(
     let elapsed = seconds_since(run.server_last_ts.as_deref(), chrono::Utc::now());
     let del = run
         .del_last(
-            &format!("E44 delLastChk {} s after the sale's time", elapsed.unwrap_or(-1)),
+            &format!(
+                "E44 delLastChk {} s after the sale's time",
+                elapsed.unwrap_or(-1)
+            ),
             None,
         )
         .await?;
@@ -7815,14 +7861,18 @@ async fn e44_revoke(
     let s = last.summary.clone().unwrap_or_default();
     run.note(&[
         ("event", "E44_AFTER_DELETE".into()),
-        ("seconds_since_sale", elapsed.map(|e| e.to_string()).unwrap_or_default()),
+        (
+            "seconds_since_sale",
+            elapsed.map(|e| e.to_string()).unwrap_or_default(),
+        ),
         ("delete_ok", del.ok.to_string()),
         ("tip_moved_back", moved_back.to_string()),
         ("tip_doc", s.kind()),
         ("tip_di", s.di.map(|d| d.to_string()).unwrap_or_default()),
         ("tip", hex_opt(last.tip)),
     ]);
-    held.steps.push(format!("tip moved back: {moved_back} ({})", s.kind()));
+    held.steps
+        .push(format!("tip moved back: {moved_back} ({})", s.kind()));
     if phase != "after_wait" {
         return Ok(());
     }
@@ -7830,7 +7880,18 @@ async fn e44_revoke(
         (Some(t), Some(d)) => (t, d + 1),
         _ => return Err("the tip after the delete cannot be read; S2 is not sent".into()),
     };
-    held_send(run, held, "S2", HeldKind::Sale, DocKind::Sale, di, prev, None, None).await?;
+    held_send(
+        run,
+        held,
+        "S2",
+        HeldKind::Sale,
+        DocKind::Sale,
+        di,
+        prev,
+        None,
+        None,
+    )
+    .await?;
     *remaining += 1;
     Ok(())
 }
@@ -7891,7 +7952,9 @@ async fn e45_body(run: &mut Run, held: &mut Held) -> Result<(), String> {
         first == second
     ));
     run.open_shift().await?;
-    let h_open = run.expected_tip.ok_or("internal: no tip after the shift open")?;
+    let h_open = run
+        .expected_tip
+        .ok_or("internal: no tip after the shift open")?;
     let (c1, c2) = (second[0].clone(), second[1].clone());
     let begin = held_send(
         run,
@@ -7947,14 +8010,19 @@ async fn e45_body(run: &mut Run, held: &mut Held) -> Result<(), String> {
             ));
         }
         Err(e) => {
-            run.note(&[("event", "E45_CODES".into()), ("request", "3".into()), ("refused", e.clone())]);
+            run.note(&[
+                ("event", "E45_CODES".into()),
+                ("request", "3".into()),
+                ("refused", e.clone()),
+            ]);
             held.steps.push(format!("code request 3: {e}"));
         }
     }
     let z = held.z(run.z_number, true);
     let b = run.next_doc(z, None).await?;
     let out = run.send("E45 Z", &b).await?;
-    held.steps.push(format!("Z: {}", answer_summary(&out.answer)));
+    held.steps
+        .push(format!("Z: {}", answer_summary(&out.answer)));
     match out.answer {
         Answer::Ok(ack) => {
             held.z_id = Some(ack.id);
@@ -7993,7 +8061,9 @@ async fn live_e46_del_last_check_after_non_sales() {
 
 async fn e46_body(run: &mut Run, held: &mut Held) -> Result<(), String> {
     run.open_shift().await?;
-    let h_open = run.expected_tip.ok_or("internal: no tip after the shift open")?;
+    let h_open = run
+        .expected_tip
+        .ok_or("internal: no tip after the shift open")?;
     let dep = held_send(
         run,
         held,
