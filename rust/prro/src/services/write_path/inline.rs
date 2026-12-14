@@ -351,7 +351,9 @@ pub(crate) async fn escalate_inline_chain_seed_mismatch(
 /// The shift-class doc types whose DPS reject escalates the FN shift to RMR
 /// (PR-Z2 step 3, edges 4/12), as opposed to a SELL/RETURN per-doc terminal —
 /// except a DEFINITE refusal of an online `SHIFT_OPEN`, which quarantines the
-/// never-opened shift instead ([`quarantine_refused_shift_open`], 2026-12-13).
+/// never-opened shift instead ([`quarantine_refused_shift_open`], 2026-12-13), and a
+/// DEFINITE refusal of an online `Z_REPORT` / `SHIFT_CLOSE`, which takes the
+/// not-closed shift back to `OPENED` ([`reopen_refused_close`], 2026-12-13).
 fn is_shift_class(doc_type: DocType) -> bool {
     matches!(
         doc_type,
@@ -494,6 +496,101 @@ async fn quarantine_refused_shift_open(
                 "shift",
                 &hex_encode_lower(shift_id.as_bytes()),
                 "INLINE_SHIFT_OPEN_REFUSED_SHIFT_QUARANTINED",
+                Severity::Warning,
+                None,
+                Some(&payload.to_string()),
+            )
+            .await?;
+            Ok::<bool, anyhow::Error>(true)
+        })
+    })
+    .await
+}
+
+/// P1 2026-12-13 (operator decision) — a DEFINITE tax-service refusal of an online
+/// `Z_REPORT` / `SHIFT_CLOSE` (the document just went `Sending → Rejected`: pre-SENT,
+/// lnd consumed, seed not advanced — D2) means the shift was NOT closed.  Take it back
+/// `Closing → Opened` (whitelist edge 11) through the transition seam and its projection
+/// mirror, so the cashier sells on and retries the Z; ONE `with_immediate`, with its
+/// audit row (no network, no crypto inside).  Applies only when the document is that
+/// refused Z / close and the projection still points at its shift in `CLOSING`;
+/// otherwise returns `Ok(false)` and the caller keeps the manual-reconciliation
+/// escalation.  The refused document keeps its Z number N, and N is given back to the
+/// counter when it is exactly N+1 ([`node_state::give_back_z_report_number`]).
+async fn reopen_refused_close(
+    pool: &SqlitePool,
+    fiscal_number: &str,
+    doc_id: DocumentId,
+    server_refusal: Option<ServerRefusal>,
+) -> anyhow::Result<bool> {
+    let fn_owned = fiscal_number.to_string();
+    with_immediate(pool, move |tx| {
+        Box::pin(async move {
+            // (shift_id, lnd, doc_type, z_report_number)
+            type RefusedClose = (Vec<u8>, i64, String, Option<i64>);
+            let doc: Option<RefusedClose> = sqlx::query_as(
+                "SELECT shift_id, lnd, doc_type, z_report_number FROM fiscal_documents \
+                 WHERE document_id = ? AND fiscal_number = ? \
+                   AND doc_type IN ('Z_REPORT', 'SHIFT_CLOSE') AND state = 'REJECTED' \
+                   AND COALESCE(server_fiscal_no, '') = '' AND shift_id IS NOT NULL",
+            )
+            .bind(&doc_id.as_bytes()[..])
+            .bind(&fn_owned)
+            .fetch_optional(&mut **tx)
+            .await?;
+            let Some((shift_bytes, lnd, doc_type, z_report_number)) = doc else {
+                return Ok(false);
+            };
+            let closing: Option<i64> = sqlx::query_scalar(
+                "SELECT 1 FROM node_state ns JOIN shifts s ON s.shift_id = ns.current_shift_id \
+                 WHERE ns.fiscal_number = ? AND ns.current_shift_id = ? \
+                   AND ns.shift_state = 'CLOSING' AND s.state = 'CLOSING'",
+            )
+            .bind(&fn_owned)
+            .bind(&shift_bytes)
+            .fetch_optional(&mut **tx)
+            .await?;
+            if closing.is_none() {
+                return Ok(false);
+            }
+            let shift_id = <[u8; 16]>::try_from(shift_bytes.as_slice())
+                .map(ShiftId::from_bytes)
+                .map_err(|_| anyhow::anyhow!("reopen: malformed shift_id"))?;
+            let moved = shift_transition::apply_shift_transition(
+                tx,
+                &fn_owned,
+                shift_id,
+                ShiftState::Closing,
+                ShiftState::Opened,
+            )
+            .await?;
+            anyhow::ensure!(
+                moved == crate::db::repositories::shifts::TransitionOutcome::Applied,
+                "reopen: Closing→Opened did not apply ({moved:?})"
+            );
+            // The refused number was never accepted: give it back so the retried Z carries
+            // it (no gap) — only when the counter is exactly N+1.
+            let z_number_given_back = match z_report_number {
+                Some(n) => node_state::give_back_z_report_number(tx, &fn_owned, n).await?,
+                None => false,
+            };
+            let payload = serde_json::json!({
+                "fiscal_number": fn_owned,
+                "shift_id": hex_encode_lower(shift_id.as_bytes()),
+                "document_id": hex_encode_lower(doc_id.as_bytes()),
+                "doc_type": doc_type,
+                "lnd": lnd,
+                "z_report_number": z_report_number,
+                "z_number_given_back": z_number_given_back,
+                "observed_shift_state_pre": "CLOSING",
+                "shift_state_post": "OPENED",
+                "server_refusal": server_refusal.as_ref().map(|r| r.detail.as_str()),
+            });
+            audit_log::append_tx(
+                tx,
+                "shift",
+                &hex_encode_lower(shift_id.as_bytes()),
+                "INLINE_Z_REFUSED_SHIFT_REOPENED",
                 Severity::Warning,
                 None,
                 Some(&payload.to_string()),
@@ -1413,19 +1510,51 @@ async fn run_staged(
                             .await?;
                         return Err(refused);
                     }
+                    // P1 2026-12-13 (operator decision) — a DEFINITE refusal of an online
+                    // Z_REPORT / SHIFT_CLOSE did not close the shift: take it back to
+                    // OPENED (edge 11) so the cashier sells on and retries the Z, and
+                    // answer the refusal like a refused SELL, carrying the server's code
+                    // and text.  If the reopen precondition does not hold, the
+                    // manual-reconciliation escalation below stays.
+                    let reopened = matches!(doc_type, DocType::ZReport | DocType::ShiftClose)
+                        && matches!(fe, FiscalError::DpsRejected { .. })
+                        && match reopen_refused_close(
+                            pool,
+                            &fiscal_number,
+                            doc_id,
+                            server_refusal.clone(),
+                        )
+                        .await
+                        {
+                            Ok(applied) => applied,
+                            // The envelope rolled back (no audit row): log, then escalate.
+                            Err(e) => {
+                                tracing::error!(fiscal_number = %fiscal_number, document_id = %hex_encode_lower(doc_id.as_bytes()), error = %format!("{e:#}"), "reopen of a shift after a refused Z / close failed; escalating to manual reconciliation");
+                                false
+                            }
+                        };
+                    if reopened {
+                        let refused = FiscalError::DpsRejected {
+                            request_id,
+                            server_refusal,
+                        };
+                        terminalise_inbox(pool, row, "INLINE_Z_CLOSE_REJECT", code_of(&refused))
+                            .await?;
+                        return Err(refused);
+                    }
                     // PR-Z2 step 3 (S5-A minimal-viable): any OTHER SHIFT-CLASS doc
-                    // reject (a Z_REPORT / SHIFT_CLOSE, or a SHIFT_OPEN whose quarantine
-                    // precondition missed) escalates the FN shift to RMR (edge 4
+                    // reject (a SHIFT_OPEN / Z_REPORT / SHIFT_CLOSE whose quarantine /
+                    // reopen precondition missed) escalates the FN shift to RMR (edge 4
                     // Opening→RMR / edge 12 Closing→RMR).  The reject REASON (a pure DocumentReject vs a
                     // Server hard-reject) is INDISTINGUISHABLE at this layer —
                     // `RoutingDecision` collapses both to `(Rejected, TerminalReject)`
                     // and does NOT carry the `AuthorizationKind` — so both
                     // conservatively escalate to RMR (the designed catch-all
                     // operator surface for shift/Z anomalies, CLAUDE.md
-                    // trigger-family 2).  Edge 11 (a pure DocumentReject →
-                    // `Closing→Opened` rollback + operator reissue) and the
-                    // reason-surfacing `ShiftRecoveryClass` are a NAMED RESIDUAL
-                    // (the recovery increment, which owns that layer).  A
+                    // trigger-family 2).  Edge 11 (`Closing→Opened`) is taken above
+                    // for every definite refusal of an online Z / close (operator
+                    // decision 2026-12-13); the reason-surfacing `ShiftRecoveryClass`
+                    // stays a NAMED RESIDUAL (the recovery increment).  A
                     // SELL/RETURN reject stays a per-doc terminal — it MUST NOT kill
                     // the shift.  The doc rests `Rejected` (D2, pre-SENT) either way.
                     if is_shift_class(doc_type) {
