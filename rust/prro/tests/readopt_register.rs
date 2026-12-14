@@ -1169,7 +1169,11 @@ async fn the_dry_run_names_every_unmet_condition_on_its_own_line() {
         "manual reconciliation (here)",
         "ADOPT_MANUAL_RECONCILIATION",
     );
-    refuses(&report, "offline session (here)", "ADOPT_OFFLINE_SESSION_OPEN");
+    refuses(
+        &report,
+        "offline session (here)",
+        "ADOPT_OFFLINE_SESSION_OPEN",
+    );
     refuses(&report, "shift (here)", "ADOPT_SHIFT_OPEN");
     refuses(&report, "shift (tax service)", "ADOPT_SHIFT_OPEN_ON_SERVER");
     ok_with(&report, "mode", "BLOCKED by the start's tip check");

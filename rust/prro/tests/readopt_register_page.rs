@@ -155,7 +155,11 @@ async fn accepted_doc(stand: &Stand, id: u8, lnd: i64, sfn: Option<&str>, offlin
     .bind(&[id ^ 0xFF; 16][..])
     .bind(FN)
     .bind(lnd)
-    .bind(if offline.is_some() { "OFFLINE" } else { "ONLINE" })
+    .bind(if offline.is_some() {
+        "OFFLINE"
+    } else {
+        "ONLINE"
+    })
     .bind(&[0u8; 32][..])
     .bind(sfn)
     .bind(offline)
@@ -258,7 +262,10 @@ async fn a_blocked_register_reads_in_words_and_offers_readoption() {
         ] {
             assert!(body.contains(words), "{path}: {words}: {body}");
         }
-        assert!(!body.contains("Каса заблокована: продаж неможливий."), "{path}: {body}");
+        assert!(
+            !body.contains("Каса заблокована: продаж неможливий."),
+            "{path}: {body}"
+        );
         assert!(!body.contains("Останній чек у ДПС"), "{path}: {body}");
     }
 
