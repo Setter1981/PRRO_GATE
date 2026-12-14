@@ -296,8 +296,7 @@ fn failed_before_request_written(s: &Status) -> bool {
 /// invariant fuzzer's never-left leaf, directed tests) carries the transport-minted
 /// `NoResponse{LocalHandshakeFailure}` evidence, not a fabricated one.
 #[cfg(any(test, feature = "test-support"))]
-pub fn scripted_connect_failure_observation() -> (Result<CheckAck, DpsError>, RawSendObservation)
-{
+pub fn scripted_connect_failure_observation() -> (Result<CheckAck, DpsError>, RawSendObservation) {
     let refused = std::io::Error::new(std::io::ErrorKind::ConnectionRefused, "connection refused");
     let status = Status::from_error(Box::new(tonic::ConnectError(Box::new(refused))));
     let (raw, diag) = observe_tonic_status(&status, PeerAuth::TlsProven);

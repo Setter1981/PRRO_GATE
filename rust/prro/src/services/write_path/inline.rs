@@ -1911,7 +1911,13 @@ async fn reissue_never_left(
             }
         };
     if !offline {
-        terminalise_inbox(pool, row, "INLINE_SEND_NEVER_LEFT_REFUSED", code_of(&refused)).await?;
+        terminalise_inbox(
+            pool,
+            row,
+            "INLINE_SEND_NEVER_LEFT_REFUSED",
+            code_of(&refused),
+        )
+        .await?;
         return Err(refused);
     }
 
@@ -1945,8 +1951,13 @@ async fn reissue_never_left(
                 outcome = ?other.map(|o| matches!(o, ingress_inbox::InboxInsertOutcome::Created(_))),
                 "never-left send: the re-issue inbox row could not be created"
             );
-            terminalise_inbox(pool, row, "INLINE_SEND_NEVER_LEFT_REFUSED", code_of(&internal))
-                .await?;
+            terminalise_inbox(
+                pool,
+                row,
+                "INLINE_SEND_NEVER_LEFT_REFUSED",
+                code_of(&internal),
+            )
+            .await?;
             return Err(internal);
         }
     };
@@ -1954,8 +1965,13 @@ async fn reissue_never_left(
         Ok(c) => c,
         Err(_) => {
             let _ = ingress_inbox::delete_new_by_request_id(pool, &derived_id).await;
-            terminalise_inbox(pool, row, "INLINE_SEND_NEVER_LEFT_REFUSED", code_of(&internal))
-                .await?;
+            terminalise_inbox(
+                pool,
+                row,
+                "INLINE_SEND_NEVER_LEFT_REFUSED",
+                code_of(&internal),
+            )
+            .await?;
             return Err(internal);
         }
     };
@@ -2031,7 +2047,9 @@ async fn reissue_never_left(
 /// The same refusal, answered for `request_id` (a sub-run's error carries its own request id).
 fn retarget(fe: FiscalError, request_id: [u8; 16]) -> FiscalError {
     match fe {
-        FiscalError::OfflineRefused { code, .. } => FiscalError::OfflineRefused { request_id, code },
+        FiscalError::OfflineRefused { code, .. } => {
+            FiscalError::OfflineRefused { request_id, code }
+        }
         FiscalError::Internal { code, .. } => FiscalError::Internal { request_id, code },
         FiscalError::ShiftGuardRefused { code, .. } => {
             FiscalError::ShiftGuardRefused { request_id, code }
