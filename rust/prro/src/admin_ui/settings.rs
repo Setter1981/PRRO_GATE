@@ -19,6 +19,7 @@ use super::{AdminSettings, AdminUiState, AUDIT_ACTOR};
 use crate::admin_w4_z0::{self as cfg, AddFnArgs, AddTaxGroupArgs, CfgAdminError, OfflineSettings};
 use crate::config::ListenerKind;
 use crate::db::models::enums::{FiscalMode, Severity};
+use crate::db::repositories::cash_carry_settings::{self, CashCarryMode};
 use crate::db::repositories::{audit_log, fiscal_number_config, print_settings};
 use crate::runtime::singleton::{self, PidLock, SettingsRefused};
 
@@ -288,6 +289,13 @@ async fn render(
         }
     ));
 
+    // Cash in the drawer across shifts.
+    let carry = match cash_carry_settings::get(&st.inner.main, fiscal_number).await {
+        Ok(m) => m,
+        Err(e) => return internal_error("cash_carry_settings", &e),
+    };
+    body.push_str(&cash_carry_section(&base, &csrf, carry));
+
     // Printing.
     let ps = match print_settings::get(&st.inner.main, fiscal_number).await {
         Ok(p) => p,
@@ -542,6 +550,88 @@ pub(super) async fn scheduled_z_post(
             } else {
                 "Z-звіт за розкладом вимкнено. Z через 24 години діє, як і раніше.".to_string()
             })
+        },
+    )
+    .await
+}
+
+/// The section «Залишок готівки між змінами» of the register's settings page: the two modes as
+/// radio buttons, the one in force checked, and the hint ([`cash_carry_hint`]).
+pub(super) fn cash_carry_section(base: &str, csrf: &str, mode: CashCarryMode) -> String {
+    let checked = |m: CashCarryMode| if m == mode { " checked" } else { "" };
+    format!(
+        "<h2>Залишок готівки між змінами</h2><div class=\"card\"><form method=\"post\" \
+         action=\"{base}/zalyshok-hotivky\" class=\"row-form\">{csrf}\
+         <fieldset><legend>Залишок готівки між змінами</legend>\
+         <label><input type=\"radio\" name=\"mode\" value=\"{carry}\"{carry_checked}> \
+         переносити</label>\
+         <label><input type=\"radio\" name=\"mode\" value=\"{reset}\"{reset_checked}> \
+         обнуляти (як у WebCheck)</label></fieldset>\
+         <div><button type=\"submit\">Зберегти</button></div></form>\
+         <p class=\"small\">{hint} Те саме — команда <span class=\"mono\">prro admin \
+         set-cash-carry</span>.</p></div>",
+        carry = CashCarryMode::Carry.as_cli_str(),
+        reset = CashCarryMode::Reset.as_cli_str(),
+        carry_checked = checked(CashCarryMode::Carry),
+        reset_checked = checked(CashCarryMode::Reset),
+        hint = esc(&cash_carry_hint(mode)),
+    )
+}
+
+/// The hint under the cash-carry setting: what the mode in force does, and that a change applies
+/// from the next shift open.
+pub(super) fn cash_carry_hint(mode: CashCarryMode) -> String {
+    let now = match mode {
+        CashCarryMode::Carry => "нова зміна починається із залишком готівки попередньої зміни",
+        CashCarryMode::Reset => {
+            "нова зміна починається з нуля, ранкову готівку вносять службовим внесенням"
+        }
+    };
+    format!(
+        "Зараз: {now}. Діє з наступного відкриття зміни — уже відкрита зміна лишається із \
+         залишком, з яким відкрилася."
+    )
+}
+
+/// The message after the cash-carry setting was saved.
+pub(super) fn cash_carry_saved(mode: CashCarryMode) -> String {
+    match mode {
+        CashCarryMode::Carry => {
+            "Залишок готівки переноситиметься в наступну зміну. Діє з наступного відкриття зміни."
+        }
+        CashCarryMode::Reset => {
+            "Залишок готівки обнулятиметься на початку кожної зміни (як у WebCheck). Діє з \
+             наступного відкриття зміни."
+        }
+    }
+    .to_string()
+}
+
+/// The refusal of a cash-carry form with no (or an unknown) choice.
+pub(super) const CASH_CARRY_NO_CHOICE: &str =
+    "Оберіть, що робити із залишком готівки між змінами: переносити чи обнуляти.";
+
+/// `POST /kasa/:fn/nalashtuvannia/zalyshok-hotivky` — `prro admin set-cash-carry`.
+pub(super) async fn cash_carry_post(
+    State(st): State<AdminUiState>,
+    Path(fiscal_number): Path<String>,
+    headers: HeaderMap,
+    Form(form): FormMap,
+) -> Response {
+    change(
+        st,
+        fiscal_number,
+        headers,
+        form,
+        |st, _s, f, form| async move {
+            let mode = form
+                .get("mode")
+                .and_then(|v| CashCarryMode::from_cli_str(v))
+                .ok_or_else(|| CASH_CARRY_NO_CHOICE.to_string())?;
+            cfg::set_cash_carry_by(&st.inner.main, &f, mode, actor())
+                .await
+                .map_err(|e| cfg_error_text(&e))?;
+            Ok(cash_carry_saved(mode))
         },
     )
     .await
@@ -1103,5 +1193,74 @@ pub(super) async fn new_register_post(
             )
             .await
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_cash_carry_section_checks_the_mode_in_force_and_posts_both_choices() {
+        for (mode, checked, unchecked) in [
+            (CashCarryMode::Carry, "carry", "reset"),
+            (CashCarryMode::Reset, "reset", "carry"),
+        ] {
+            let html = cash_carry_section("/kasa/4000000055/nalashtuvannia", "<csrf/>", mode);
+            assert!(html.contains("<h2>Залишок готівки між змінами</h2>"), "{html}");
+            assert!(
+                html.contains("action=\"/kasa/4000000055/nalashtuvannia/zalyshok-hotivky\""),
+                "{html}"
+            );
+            assert!(html.contains("<csrf/>"), "the form carries its CSRF field");
+            assert!(
+                html.contains(&format!("value=\"{checked}\" checked>")),
+                "{mode:?} checked: {html}"
+            );
+            assert!(
+                html.contains(&format!("value=\"{unchecked}\">")),
+                "the other choice unchecked: {html}"
+            );
+            assert_eq!(html.matches(" checked").count(), 1, "{html}");
+            assert!(html.contains("> переносити</label>"), "{html}");
+            assert!(html.contains("> обнуляти (як у WebCheck)</label>"), "{html}");
+            assert!(html.contains("prro admin set-cash-carry"), "{html}");
+            assert!(html.contains(&esc(&cash_carry_hint(mode))), "{html}");
+        }
+    }
+
+    #[test]
+    fn the_cash_carry_hint_says_what_the_mode_does_and_that_it_applies_from_the_next_shift() {
+        let carry = cash_carry_hint(CashCarryMode::Carry);
+        let reset = cash_carry_hint(CashCarryMode::Reset);
+        assert_eq!(
+            carry,
+            "Зараз: нова зміна починається із залишком готівки попередньої зміни. Діє з \
+             наступного відкриття зміни — уже відкрита зміна лишається із залишком, з яким \
+             відкрилася."
+        );
+        assert_eq!(
+            reset,
+            "Зараз: нова зміна починається з нуля, ранкову готівку вносять службовим внесенням. \
+             Діє з наступного відкриття зміни — уже відкрита зміна лишається із залишком, з яким \
+             відкрилася."
+        );
+    }
+
+    #[test]
+    fn the_cash_carry_saved_message_names_the_mode_and_the_next_shift() {
+        assert_eq!(
+            cash_carry_saved(CashCarryMode::Carry),
+            "Залишок готівки переноситиметься в наступну зміну. Діє з наступного відкриття зміни."
+        );
+        assert_eq!(
+            cash_carry_saved(CashCarryMode::Reset),
+            "Залишок готівки обнулятиметься на початку кожної зміни (як у WebCheck). Діє з \
+             наступного відкриття зміни."
+        );
+        assert_eq!(
+            CASH_CARRY_NO_CHOICE,
+            "Оберіть, що робити із залишком готівки між змінами: переносити чи обнуляти."
+        );
     }
 }

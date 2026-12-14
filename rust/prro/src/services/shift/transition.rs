@@ -22,6 +22,7 @@
 
 use crate::db::models::enums::ShiftState;
 use crate::db::models::ids::ShiftId;
+use crate::db::repositories::cash_carry_settings::CashCarryMode;
 use crate::db::repositories::shifts::{self, TransitionOutcome};
 use crate::db::tx::WriteTxConn;
 use crate::db::types::DbShiftId;
@@ -89,8 +90,9 @@ pub async fn apply_shift_transition(
 /// The other two moves to `Closed` are NOT closes of a trading shift: edges 16
 /// `Opening → Closed` and 17 `OpenedLocalPendingDrain → Closed` are the operator's
 /// rollback of a SHIFT_OPEN the tax service never accepted. The shift never opened, its
-/// row keeps the opening it was created with (the previous shift's carry), and that is
-/// the carry it hands on. Deriving there would also be WRONG on edge 17: the operator
+/// row keeps the opening it was created with (the previous shift's carry, or 0 when it was
+/// opened in the register's reset mode — `shifts.opening_cash_mode`), and that is the carry
+/// it hands on. Deriving there would also be WRONG on edge 17: the operator
 /// orchestrator applies the shift edge BEFORE the core cancels the shift's
 /// `OFFLINE_LOCAL_ACK` cohort, so the derivation would still count the sales about to be
 /// cancelled.
@@ -305,6 +307,9 @@ async fn mirror_projection_tx(
 /// `opening_cash_kop` — carry-over opening balance for the new shift
 /// (prior shift's `cash_balance_kop`; 0 for the FN's first shift).
 /// Stored atomically with the shift-row INSERT in this envelope (invariant #2).
+///
+/// The pre-052 form: the shift is recorded as opened under the carry. The write path opens
+/// through [`create_shift_in_mode_tx`], which records the register's mode.
 pub async fn create_shift_tx(
     tx: &mut WriteTxConn<'_>,
     fiscal_number: &str,
@@ -313,17 +318,42 @@ pub async fn create_shift_tx(
     opened_by_cashier_id: &str,
     opening_cash_kop: i64,
 ) -> anyhow::Result<()> {
+    create_shift_in_mode_tx(
+        tx,
+        fiscal_number,
+        shift_id,
+        open_mode,
+        opened_by_cashier_id,
+        opening_cash_kop,
+        CashCarryMode::Carry,
+    )
+    .await
+}
+
+/// [`create_shift_tx`] recording the cash mode the opening was decided by
+/// (`shifts.opening_cash_mode`, migration 052 — `cash_ledger::opening_for_new_shift` returns
+/// the pair): the opening and its mode are written with the row, in the caller's envelope.
+pub async fn create_shift_in_mode_tx(
+    tx: &mut WriteTxConn<'_>,
+    fiscal_number: &str,
+    shift_id: ShiftId,
+    open_mode: &str,
+    opened_by_cashier_id: &str,
+    opening_cash_kop: i64,
+    opening_cash_mode: CashCarryMode,
+) -> anyhow::Result<()> {
     // (i) Mint the shifts row as CREATED.  An idempotent re-create of the
     //     SAME SHIFT_OPEN collides on the PK (deterministic shift_id); the
     //     partial-unique index `ux_shifts_one_open_per_fn` backstops a
     //     second open shift for the FN at the schema level.
-    shifts::insert_created_tx(
+    shifts::insert_created_in_mode_tx(
         tx,
         shift_id,
         fiscal_number,
         open_mode,
         opened_by_cashier_id,
         opening_cash_kop,
+        opening_cash_mode,
     )
     .await?;
 
