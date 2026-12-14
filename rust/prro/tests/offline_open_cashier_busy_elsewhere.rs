@@ -222,7 +222,13 @@ struct Answer {
     other: Option<String>,
 }
 
-async fn drive(g: &Gateway, fiscal_number: &str, cashier: &str, command: &str, idem: &str) -> Answer {
+async fn drive(
+    g: &Gateway,
+    fiscal_number: &str,
+    cashier: &str,
+    command: &str,
+    idem: &str,
+) -> Answer {
     let body = format!(
         r#"{{"schema_version":"1.0","fiscal_number":"{fiscal_number}","command_type":"{command}","idempotency_key":"{idem}","cashier_id":"{cashier}","department":null,"return_check_number":null,"payload":{{"direction":"SALE","totals":{{"sale_kopecks":0,"return_kopecks":0}}}}}}"#
     );
@@ -308,7 +314,10 @@ async fn set_b_shift_state(pool: &SqlitePool, state: &str) {
 async fn offline_open_is_refused_while_the_cashiers_shift_is_open_elsewhere() {
     let g = gateway(CASHIER).await;
     let pool = g.app.db();
-    assert_eq!(drive(&g, FN_B, CASHIER, "SHIFT_OPEN", "b-open").await.code, "ACK");
+    assert_eq!(
+        drive(&g, FN_B, CASHIER, "SHIFT_OPEN", "b-open").await.code,
+        "ACK"
+    );
     a_offline(&g).await;
     let a_before = footprint(pool, FN_A).await;
     let b_before = footprint(pool, FN_B).await;
@@ -344,15 +353,24 @@ async fn offline_open_is_refused_while_the_cashiers_shift_is_open_elsewhere() {
 #[tokio::test]
 async fn offline_open_is_allowed_after_the_other_shift_is_closed_with_z() {
     let g = gateway(CASHIER).await;
-    assert_eq!(drive(&g, FN_B, CASHIER, "SHIFT_OPEN", "b-open").await.code, "ACK");
-    assert_eq!(drive(&g, FN_B, CASHIER, "Z_REPORT", "b-z").await.code, "ACK");
+    assert_eq!(
+        drive(&g, FN_B, CASHIER, "SHIFT_OPEN", "b-open").await.code,
+        "ACK"
+    );
+    assert_eq!(
+        drive(&g, FN_B, CASHIER, "Z_REPORT", "b-z").await.code,
+        "ACK"
+    );
     a_offline(&g).await;
     let opened = drive(&g, FN_A, CASHIER, "SHIFT_OPEN", "a-open").await;
     assert_eq!(
         (opened.status, opened.code.as_str()),
         (200, "OFFLINE_LOCAL_ACK")
     );
-    assert_eq!(shift_state(g.app.db(), FN_A).await, "OPENED_LOCAL_PENDING_DRAIN");
+    assert_eq!(
+        shift_state(g.app.db(), FN_A).await,
+        "OPENED_LOCAL_PENDING_DRAIN"
+    );
 }
 
 /// Another cashier's shift open on B does not stop this cashier opening offline on A.
@@ -360,7 +378,9 @@ async fn offline_open_is_allowed_after_the_other_shift_is_closed_with_z() {
 async fn offline_open_is_allowed_when_another_cashiers_shift_is_open_elsewhere() {
     let g = gateway(OTHER_CASHIER).await;
     assert_eq!(
-        drive(&g, FN_B, OTHER_CASHIER, "SHIFT_OPEN", "b-open").await.code,
+        drive(&g, FN_B, OTHER_CASHIER, "SHIFT_OPEN", "b-open")
+            .await
+            .code,
         "ACK"
     );
     a_offline(&g).await;
@@ -385,7 +405,10 @@ async fn each_active_state_of_the_other_shift_refuses_and_the_inactive_ones_do_n
     ];
     for state in active {
         let g = gateway(CASHIER).await;
-        assert_eq!(drive(&g, FN_B, CASHIER, "SHIFT_OPEN", "b-open").await.code, "ACK");
+        assert_eq!(
+        drive(&g, FN_B, CASHIER, "SHIFT_OPEN", "b-open").await.code,
+        "ACK"
+    );
         set_b_shift_state(g.app.db(), state).await;
         a_offline(&g).await;
         let refused = drive(&g, FN_A, CASHIER, "SHIFT_OPEN", "a-open").await;
@@ -396,7 +419,10 @@ async fn each_active_state_of_the_other_shift_refuses_and_the_inactive_ones_do_n
     }
     for state in ["CREATED", "CLOSED", "ERROR"] {
         let g = gateway(CASHIER).await;
-        assert_eq!(drive(&g, FN_B, CASHIER, "SHIFT_OPEN", "b-open").await.code, "ACK");
+        assert_eq!(
+        drive(&g, FN_B, CASHIER, "SHIFT_OPEN", "b-open").await.code,
+        "ACK"
+    );
         set_b_shift_state(g.app.db(), state).await;
         a_offline(&g).await;
         let opened = drive(&g, FN_A, CASHIER, "SHIFT_OPEN", "a-open").await;
@@ -411,7 +437,10 @@ async fn each_active_state_of_the_other_shift_refuses_and_the_inactive_ones_do_n
 #[tokio::test]
 async fn online_open_is_not_checked_locally() {
     let g = gateway(CASHIER).await;
-    assert_eq!(drive(&g, FN_B, CASHIER, "SHIFT_OPEN", "b-open").await.code, "ACK");
+    assert_eq!(
+        drive(&g, FN_B, CASHIER, "SHIFT_OPEN", "b-open").await.code,
+        "ACK"
+    );
     let opened = drive(&g, FN_A, CASHIER, "SHIFT_OPEN", "a-open").await;
     assert_eq!((opened.status, opened.code.as_str()), (200, "ACK"));
 }
@@ -424,7 +453,10 @@ async fn a_registers_own_open_shift_keeps_shift_already_open() {
     a_offline(&g).await;
     let opened = drive(&g, FN_A, CASHIER, "SHIFT_OPEN", "a-open").await;
     assert_eq!(opened.code, "OFFLINE_LOCAL_ACK");
-    assert_eq!(drive(&g, FN_B, CASHIER, "SHIFT_OPEN", "b-open").await.code, "ACK");
+    assert_eq!(
+        drive(&g, FN_B, CASHIER, "SHIFT_OPEN", "b-open").await.code,
+        "ACK"
+    );
     let again = drive(&g, FN_A, CASHIER, "SHIFT_OPEN", "a-open-2").await;
     assert_eq!(again.code, "SHIFT_ALREADY_OPEN");
 }

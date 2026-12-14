@@ -187,7 +187,9 @@ pub enum FiscalError {
     /// Online the tax service decides (its `-2` refusal is `DpsRejected`); offline it would
     /// refuse only at the drain.  → `422 CASHIER_SHIFT_OPEN_ELSEWHERE`, the number in the
     /// answer's own field.
-    #[error("cashier's shift is open on register {other_fiscal_number}; request_id={request_id:02x?}")]
+    #[error(
+        "cashier's shift is open on register {other_fiscal_number}; request_id={request_id:02x?}"
+    )]
     CashierShiftOpenElsewhere {
         request_id: [u8; 16],
         other_fiscal_number: String,
