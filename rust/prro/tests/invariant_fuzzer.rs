@@ -6064,6 +6064,153 @@ async fn s3_hand_over_peer_identity(ctx: &interp::FuzzCtx, model: &mut RefModel)
     }
 }
 
+/// Lost answer — a hold the held resolver acts on (production's own predicate,
+/// `HELD_TRANSIENT_HOLD_FROM_WHERE`), with the simulated tax server's side of it.
+struct HoldFacts {
+    /// `fiscal_documents.document_id`, lower hex — the wire log's key.
+    doc: String,
+    lnd: i64,
+    doc_type: String,
+    /// Online origin (no offline fiscal number): only these are ever sent again.
+    online: bool,
+    /// The document's sends the server has received so far.
+    sends: usize,
+    /// The server holds the document (it issued it a fiscal id).
+    issued: bool,
+    /// The server's latest check is the document's predecessor (its content hashes to the held
+    /// document's `previous_hash`) — the one answer that opens the resend door.
+    predecessor_shown: bool,
+}
+
+/// The register's resolvable hold, if one rests (see [`HoldFacts`]).
+async fn resolvable_hold(ctx: &interp::FuzzCtx) -> Option<HoldFacts> {
+    use sha2::Digest as _;
+    #[allow(clippy::type_complexity)]
+    let row: Option<(String, i64, String, bool, Option<Vec<u8>>)> = sqlx::query_as(&format!(
+        "SELECT lower(hex(fd.document_id)), fd.lnd, fd.doc_type, fd.offline_fiscal_no IS NULL, \
+                fd.previous_hash {} AND dr.fiscal_number = ? LIMIT 1",
+        prro::db::repositories::delivery_reservation::HELD_TRANSIENT_HOLD_FROM_WHERE
+    ))
+    .bind(ctx.fn_id())
+    .fetch_optional(&ctx.pool)
+    .await
+    .expect("read the resolvable hold");
+    let (doc, lnd, doc_type, online, prev) = row?;
+    let (sends, issues) = oracle::wire_log(&ctx.pool, ctx.fn_id()).unwrap_or_default();
+    let shown = common::scripted_dps::PeerLedger::lookup(&ctx.pool, ctx.fn_id())
+        .and_then(|peer| peer.latest_check())
+        .and_then(|check| prro_crypto::cms::signed_data::extract_econtent(&check.data_sign).ok())
+        .map(|content| sha2::Sha256::digest(&content).to_vec());
+    Some(HoldFacts {
+        sends: sends
+            .iter()
+            .filter(|s| s.document_id.as_deref() == Some(doc.as_str()))
+            .count(),
+        issued: issues
+            .iter()
+            .any(|i| i.document_id.as_deref() == Some(doc.as_str())),
+        predecessor_shown: shown.is_some() && shown == prev,
+        doc,
+        lnd,
+        doc_type,
+        online,
+    })
+}
+
+/// Lost answer (audit row 10, F10) — one held-resolver pass held to slice E1a's rules against
+/// the simulated tax server (the per-op oracle already holds "resend only by identical bytes, at
+/// most one fiscal id per document"), for a hold of a kind the resolver acts on:
+///   1. a pass sends at most once, and a document goes out at most three times in all;
+///   2. an offline-origin document is never sent again (it is the drain's);
+///   3. no acceptance the server cannot show: an accepted document is one the server holds;
+///   4. a document the server holds is never sent again, and the pass accepts it (`lastChk`
+///      shows it — `lastChk` does not lag, E5);
+///   5. the server shows the predecessor and attempts remain → exactly one resend;
+///   6. a resend's answer decides: an id → accepted (`ACK`); a lost answer → the hold stays.
+async fn held_resolve_checks(
+    ctx: &interp::FuzzCtx,
+    script: &DpsScript,
+    before: Option<HoldFacts>,
+    real: &interp::RealOutcome,
+) {
+    // The kinds slice E1a resolves (its module documentation); a shift document's hold is the
+    // operator's, and nothing here holds the pass to anything for it.
+    const RESOLVABLE: [&str; 5] = [
+        "SELL",
+        "RETURN",
+        "SERVICE_IN",
+        "SERVICE_OUT",
+        "CASH_ADVANCE_EPZ",
+    ];
+    let Some(h) = before else { return };
+    if !RESOLVABLE.contains(&h.doc_type.as_str()) {
+        return;
+    }
+    let max = prro::services::reconciliation::held_resolution::HELD_RESEND_MAX_WIRE_ATTEMPTS;
+    let (sends, issues) = oracle::wire_log(&ctx.pool, ctx.fn_id()).unwrap_or_default();
+    let sent = sends
+        .iter()
+        .filter(|s| s.document_id.as_deref() == Some(h.doc.as_str()))
+        .count();
+    let issued = issues
+        .iter()
+        .any(|i| i.document_id.as_deref() == Some(h.doc.as_str()));
+    let state = ctx.read_ledger().await.get(&h.lnd).copied();
+    let accepted = matches!(
+        state,
+        Some(DocState::Sent | DocState::Kvt1 | DocState::Kvt2 | DocState::Ack)
+    );
+    let label = format!(
+        "held resolver {script:?} on lnd {} ({}, online origin {}; before: {} sends, server holds \
+         it {}, shows its predecessor {}; after: {sent} sends, server holds it {issued}, state \
+         {state:?}) answered {real:?}",
+        h.lnd, h.doc_type, h.online, h.sends, h.issued, h.predecessor_shown
+    );
+    assert!(sent <= h.sends + 1, "1. more than one send in a pass — {label}");
+    assert!(
+        sent as i64 <= max,
+        "1. more than {max} wire attempts for one document — {label}"
+    );
+    if !h.online {
+        assert_eq!(sent, h.sends, "2. an offline-origin document sent again — {label}");
+    }
+    if accepted {
+        assert!(issued, "3. accepted a document the server does not hold — {label}");
+    }
+    if !h.online {
+        return;
+    }
+    if h.issued {
+        assert_eq!(sent, h.sends, "4. sent again a document the server holds — {label}");
+        assert_eq!(
+            state,
+            Some(DocState::Ack),
+            "4. the server shows the held document and the pass did not accept it — {label}"
+        );
+    }
+    if !h.issued && h.predecessor_shown && (h.sends as i64) < max {
+        assert_eq!(
+            sent,
+            h.sends + 1,
+            "5. the server shows the predecessor, attempts remain, and nothing was sent — {label}"
+        );
+    }
+    if sent == h.sends + 1 {
+        match script.0.first() {
+            Some(WireResponse::Ack) => assert!(
+                state == Some(DocState::Ack) && issued,
+                "6. the resend was answered with an id and the document is not accepted — {label}"
+            ),
+            Some(WireResponse::LostWithPeer(_)) => assert_eq!(
+                state,
+                Some(DocState::Sending),
+                "6. the resend's answer was lost and the hold did not stay — {label}"
+            ),
+            _ => {}
+        }
+    }
+}
+
 /// Paid receipts (audit 2026-12-13 row 20, F12; the oracle's change identities get their
 /// receipts here) — after every core op:
 ///   1. a paid op the model expects the CONVERSION to refuse (`CHANGE_EXCEEDS_CASH`,
@@ -6529,6 +6676,13 @@ async fn harness_step(
     // Paid receipts — the refusal the model predicts for a paid op, read against the drawer the
     // conversion reads BEFORE the op.
     let paid_refusal_before = model::paid_refusal(op, model.drawer_as_read());
+    // Lost answer — the resolvable hold and the simulated server's side of it, before a
+    // resolver pass.
+    let hold_before = if matches!(op, Op::HeldResolve(_)) {
+        resolvable_hold(ctx).await
+    } else {
+        None
+    };
     let real = interp::run_op(ctx, op).await;
     if is_start {
         tip_guard::assert_no_block_on_agreeing_chains(ctx, tip_blocks_before, op).await;
@@ -6538,6 +6692,9 @@ async fn harness_step(
     // FIRST, before the differential: a regression it catches is reported as itself.
     if let Err(d) = oracle::check_ledger_identities(&ctx.pool, ctx.fn_id(), next_lnd_before).await {
         panic!("ledger identities after {op:?}: {}", d.0);
+    }
+    if let Op::HeldResolve(script) = op {
+        held_resolve_checks(ctx, script, hold_before, &real).await;
     }
     // O2: an Offline-node Crash that never reached the wire COMPLETES as a real
     // offline sell (RealOutcome::Doc) — a DETERMINISTIC mutation, not a fault.
@@ -11505,4 +11662,180 @@ fn generator_emits_every_paid_shape() {
     }
     assert_eq!(sells.len(), 7, "every paid SELL shape: {sells:?}");
     assert_eq!(returns.len(), 3, "every paid RETURN shape: {returns:?}");
+}
+
+// ── Lost answer (audit 2026-12-13 row 10, F10): the held resolver's resend (#502) ──
+
+/// The wire log of document `lnd`: its sends' signed-content hashes, and the fiscal ids the
+/// server issued it.
+async fn lost_wire_of(ctx: &interp::FuzzCtx, lnd: i64) -> (Vec<[u8; 32]>, usize) {
+    let doc: String = sqlx::query_scalar(
+        "SELECT lower(hex(document_id)) FROM fiscal_documents WHERE fiscal_number = ? AND lnd = ?",
+    )
+    .bind(ctx.fn_id())
+    .bind(lnd)
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    let (sends, issues) = oracle::wire_log(&ctx.pool, ctx.fn_id()).unwrap();
+    (
+        sends
+            .iter()
+            .filter(|s| s.document_id.as_deref() == Some(doc.as_str()))
+            .map(|s| s.sign_sha256)
+            .collect(),
+        issues
+            .iter()
+            .filter(|i| i.document_id.as_deref() == Some(doc.as_str()))
+            .count(),
+    )
+}
+
+/// A sale's answer is lost and the server never got it: the resolver sees the predecessor as the
+/// latest check, sends the SAME bytes again, the answer carries an id — accepted, `ACK`, one id,
+/// and the register sells again.
+#[test]
+fn lost_answer_not_taken_is_sent_again_byte_identical_and_accepted() {
+    s3_rt().block_on(async {
+        let ctx = run_harness(
+            &[
+                Op::OnlineSell(DpsScript::ack_path()),
+                Op::OnlineSell(DpsScript::lost_with_peer(PeerTruth::NotTook)),
+                Op::HeldResolve(DpsScript(vec![WireResponse::Ack])),
+                Op::OnlineSell(DpsScript::ack_path()),
+            ],
+            interp::FuzzCtx::new_online_open_shift().await,
+            RefModel::new_online_open_shift(),
+        )
+        .await;
+        let (sends, ids) = lost_wire_of(&ctx, 2).await;
+        assert_eq!(sends.len(), 2, "the first send and one resend");
+        assert_eq!(sends[0], sends[1], "the resend carries the same signed bytes");
+        assert_eq!(ids, 1, "one fiscal id");
+        let ledger = ctx.read_ledger().await;
+        assert_eq!(ledger.get(&2), Some(&DocState::Ack));
+        assert_eq!(ledger.get(&3), Some(&DocState::Ack), "the register sells again");
+    });
+}
+
+/// A sale's answer is lost but the server took it: the latest check IS the sale, so the resolver
+/// accepts it from `lastChk` and sends nothing.
+#[test]
+fn lost_answer_taken_is_accepted_from_last_chk_without_a_resend() {
+    s3_rt().block_on(async {
+        let ctx = run_harness(
+            &[
+                Op::OnlineSell(DpsScript::ack_path()),
+                Op::OnlineSell(DpsScript::lost_with_peer(PeerTruth::Took)),
+                Op::HeldResolve(DpsScript(vec![WireResponse::Ack])),
+            ],
+            interp::FuzzCtx::new_online_open_shift().await,
+            RefModel::new_online_open_shift(),
+        )
+        .await;
+        let (sends, ids) = lost_wire_of(&ctx, 2).await;
+        assert_eq!(sends.len(), 1, "no resend of a document the server holds");
+        assert_eq!(ids, 1);
+        assert_eq!(ctx.read_ledger().await.get(&2), Some(&DocState::Ack));
+    });
+}
+
+/// Every resend's answer is lost too: the third wire attempt is the last; the fourth pass sends
+/// nothing and the hold stays for the operator.  A resend lost AFTER the server took it is then
+/// accepted from `lastChk` at the next pass (`lost_answer_resend_taken_then_accepted` below).
+#[test]
+fn lost_answer_resends_stop_at_three_wire_attempts() {
+    s3_rt().block_on(async {
+        let lost = || Op::HeldResolve(DpsScript::lost_with_peer(PeerTruth::NotTook));
+        let ctx = run_harness(
+            &[
+                Op::OnlineSell(DpsScript::ack_path()),
+                Op::OnlineSell(DpsScript::lost_with_peer(PeerTruth::NotTook)),
+                lost(),
+                lost(),
+                Op::HeldResolve(DpsScript(vec![WireResponse::Ack])),
+            ],
+            interp::FuzzCtx::new_online_open_shift().await,
+            RefModel::new_online_open_shift(),
+        )
+        .await;
+        let (sends, ids) = lost_wire_of(&ctx, 2).await;
+        assert_eq!(sends.len(), 3, "three wire attempts in total, then none");
+        assert!(sends.iter().all(|s| *s == sends[0]), "all byte-identical");
+        assert_eq!(ids, 0);
+        assert_eq!(ctx.read_ledger().await.get(&2), Some(&DocState::Sending));
+    });
+}
+
+/// A resend whose answer is lost although the server took it: the next pass finds the sale as
+/// the latest check and accepts it with no further send.
+#[test]
+fn lost_answer_resend_taken_then_accepted() {
+    s3_rt().block_on(async {
+        let ctx = run_harness(
+            &[
+                Op::OnlineSell(DpsScript::ack_path()),
+                Op::OnlineSell(DpsScript::lost_with_peer(PeerTruth::NotTook)),
+                Op::HeldResolve(DpsScript::lost_with_peer(PeerTruth::Took)),
+                Op::HeldResolve(DpsScript(vec![WireResponse::Ack])),
+            ],
+            interp::FuzzCtx::new_online_open_shift().await,
+            RefModel::new_online_open_shift(),
+        )
+        .await;
+        let (sends, ids) = lost_wire_of(&ctx, 2).await;
+        assert_eq!(sends.len(), 2);
+        assert_eq!(ids, 1);
+        assert_eq!(ctx.read_ledger().await.get(&2), Some(&DocState::Ack));
+    });
+}
+
+/// The generative lanes meet what this slice exists for: within 256 deterministic cases of the
+/// online lane (the default `FUZZ_CASES`) and 128 of the offline one, the held resolver resends
+/// several times and accepts from `lastChk`, and paid receipts with change are written online and
+/// offline next to both conversion refusals (a lane that never meets a path gives its checks no
+/// teeth).
+#[test]
+fn lost_answer_and_paid_receipts_meet_their_paths() {
+    let strat = strategy::op_sequence();
+    s3_rt().block_on(async {
+        let mut runner = TestRunner::deterministic();
+        for _ in 0..256 {
+            let ops = strat.new_tree(&mut runner).unwrap().current();
+            let _ = run_harness(
+                &ops,
+                interp::FuzzCtx::new_online_open_shift().await,
+                RefModel::new_online_open_shift(),
+            )
+            .await;
+        }
+        let mut runner = TestRunner::deterministic();
+        for _ in 0..128 {
+            let ops = strat.new_tree(&mut runner).unwrap().current();
+            let _ = run_harness(
+                &ops,
+                interp::FuzzCtx::new_offline_open_shift(3).await,
+                RefModel::new_offline_open_shift(3),
+            )
+            .await;
+        }
+    });
+    let met = interp::coverage();
+    for (what, n) in &met {
+        eprintln!("TRACE lost-answer / paid coverage: {what} x{n}");
+    }
+    let count = |pred: &dyn Fn(&str) -> bool| -> usize {
+        met.iter().filter(|(k, _)| pred(k)).map(|(_, n)| *n).sum()
+    };
+    let resends = count(&|k| k.ends_with("after a resend"));
+    let from_last_chk = count(&|k| k == "held: accepted");
+    assert!(
+        resends >= 3
+            && from_last_chk >= 1
+            && count(&|k| k == "paid: SELL written Online with change") >= 1
+            && count(&|k| k == "paid: SELL written Offline with change") >= 1
+            && count(&|k| k == "paid: refused ChangeExceedsCash") >= 1
+            && count(&|k| k == "paid: refused DeclaredTotalMismatch") >= 1,
+        "the lanes met {met:?} (resends {resends}, accepted from lastChk {from_last_chk})"
+    );
 }

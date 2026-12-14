@@ -1778,6 +1778,8 @@ pub async fn run_op(ctx: &mut FuzzCtx, op: &Op) -> RealOutcome {
         // `inline::run` online or offline by the node's mode.
         Op::PaidSell(shape) => paid_receipt(ctx, Some(*shape), None).await,
         Op::PaidReturn(shape) => paid_receipt(ctx, None, Some(*shape)).await,
+        // Lost answer — one pass of the held resolver (slice E1a).
+        Op::HeldResolve(script) => held_resolve(ctx, script).await,
         Op::GoOnline(script) => go_online(ctx, script).await,
         Op::Drain(script) => drain_op(ctx, script).await,
         Op::Reboot => reboot(ctx).await,
@@ -2800,9 +2802,15 @@ async fn paid_receipt(
     let converted =
         match convert_to_signer_payload(&cmd, ctx.fn_id(), &ctx.pool, &ctx.pool_secure).await {
             Ok(cp) => cp,
-            Err(e) => return RealOutcome::Refused(format!("convert refused: {e:?}")),
+            Err(e) => {
+                let e = format!("{e:?}");
+                cover(format!("paid: refused {}", variant_of(&e)));
+                return RealOutcome::Refused(format!("convert refused: {e}"));
+            }
         };
     let begin_before = begin_doc_count(ctx).await;
+    let mode = ctx.read_node_mode().await;
+    let with_change = converted.payload_json.contains("\"rm\"");
     let row = seed_inbox_keyed_payload(
         &ctx.pool,
         &ctx.fn_id,
@@ -2830,6 +2838,12 @@ async fn paid_receipt(
     drop(guard);
     match result {
         Ok(_) => {
+            cover(format!(
+                "paid: {} written {:?}{}",
+                command_type,
+                mode,
+                if with_change { " with change" } else { "" }
+            ));
             ctx.last_row = Some(row.clone());
             if begin_doc_count(ctx).await > begin_before {
                 return RealOutcome::Recovered {
@@ -2839,6 +2853,101 @@ async fn paid_receipt(
             RealOutcome::Doc(ctx.observe_doc_by_request_id(&row.request_id).await)
         }
         Err(e) => RealOutcome::Refused(format!("{e:?}")),
+    }
+}
+
+/// Paid receipts / lost answer — how often each new path was met in this process, by label (the
+/// coverage pin `lost_answer_and_paid_receipts_meet_their_paths` reads it; nextest runs every
+/// test in its own process, so a test sees its own counts).
+static COVERAGE: std::sync::Mutex<std::collections::BTreeMap<String, usize>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+fn cover(label: String) {
+    *COVERAGE.lock().unwrap().entry(label).or_default() += 1;
+}
+
+/// The counts so far (see [`COVERAGE`]).
+pub fn coverage() -> std::collections::BTreeMap<String, usize> {
+    COVERAGE.lock().unwrap().clone()
+}
+
+/// The first word of a `Debug` rendering — an error's variant name.
+fn variant_of(debug: &str) -> String {
+    debug
+        .split([' ', '{', '(', ':'])
+        .next()
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// Lost answer — time passes beyond the resend window of every wire attempt so far: every trace
+/// row's wire start moves back by `HELD_RESEND_MIN_GAP_SECS + 1` (the window is judged by
+/// SQLite's clock, as `held_send_auto_accept.rs` `let_the_window_pass` does).  The fuzzer has no
+/// clock; the resolver runs once a minute and an operator acts later still, so between two of its
+/// ops the window has passed.  The window rule itself is pinned by the directed tests.
+async fn let_the_resend_window_pass(pool: &SqlitePool) {
+    let back = format!(
+        "-{} seconds",
+        prro::services::reconciliation::held_resolution::HELD_RESEND_MIN_GAP_SECS + 1
+    );
+    sqlx::query(
+        "UPDATE transport_trace SET started_at = datetime(started_at, ?), \
+                wire_call_started_at = datetime(wire_call_started_at, ?)",
+    )
+    .bind(&back)
+    .bind(&back)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+/// Lost answer (audit row 10, F10) — ONE pass of the held resolver, through production's own
+/// entry (`App::resolve_held_for_fn`, under the register's write lease, slice E1a #502):
+/// `lastChk` answered by the simulated tax server from what it really holds; a resend only when
+/// that shows the held document's predecessor, answered by the script's FIRST leaf (the rest of a
+/// script is not laid: the resolver's own `lastChk` reads answer from the server).
+async fn held_resolve(ctx: &mut FuzzCtx, script: &DpsScript) -> RealOutcome {
+    use prro::services::reconciliation::held_resolution::HeldOutcome;
+    let_the_resend_window_pass(&ctx.pool).await;
+    let dps = ctx.new_dps();
+    dps.answer_last_chk_from_peer();
+    if let Some(first) = script.0.first() {
+        load_script(&dps, &DpsScript(vec![*first]));
+    }
+    let sends_before = ctx.send_calls();
+    let view = prro::services::reconciliation::RuntimeView {
+        dps: &dps,
+        signing_ctx: &ctx.sign_ctx,
+        fn_sign: &ctx.fn_sign,
+    };
+    let result = ctx.app.resolve_held_for_fn(ctx.fn_id(), &view).await;
+    let resent = ctx.send_calls() > sends_before;
+    let_the_resend_window_pass(&ctx.pool).await;
+    match result {
+        Ok(None) => {
+            cover("held: nothing held".into());
+            RealOutcome::Refused("held resolver: nothing held".into())
+        }
+        Ok(Some(r)) => {
+            let what = match &r.outcome {
+                HeldOutcome::Accepted { .. } => "accepted".to_string(),
+                HeldOutcome::Kept(reason) => format!("kept ({})", variant_of(&format!("{reason:?}"))),
+                HeldOutcome::NotEligible { .. } => "not eligible".to_string(),
+                HeldOutcome::Refused { .. } => "refused".to_string(),
+            };
+            let after = if resent { " after a resend" } else { "" };
+            cover(format!("held: {what}{after}"));
+            RealOutcome::Recovered {
+                branch: format!(
+                    "held resolver: {:?}; wire attempts {}",
+                    r.outcome, r.wire_attempts
+                ),
+            }
+        }
+        Err(e) => {
+            cover("held: error".into());
+            RealOutcome::Refused(format!("held resolver failed: {e:#}"))
+        }
     }
 }
 
@@ -3536,6 +3645,14 @@ fn load_script(dps: &ScriptedDps, script: &DpsScript) {
                     peer_acceptance(truth),
                 );
             }
+            // Lost answer: the reply is `Timeout`'s transport error; the peer's truth rides in the
+            // same queue entry.
+            (0, WireResponse::LostWithPeer(truth)) => {
+                dps.push_send_with_peer(
+                    wire_to_result(WireResponse::LostWithPeer(truth)),
+                    peer_acceptance(truth),
+                );
+            }
             (0, _) => dps.push_send(wire_to_result(wr)),
             (_, _) => dps.push_last(wire_to_result(wr)),
         }
@@ -3664,6 +3781,11 @@ fn wire_to_result(wr: WireResponse) -> Result<CheckAck, DpsError> {
         // through the same arm (rather than a copy) is what makes "our side is byte-identical" a
         // property of the code instead of a claim in a comment.
         WireResponse::HeldWithPeer(_) => wire_to_result(WireResponse::Superseded),
+        // Lost answer (audit row 10): the request went out, the answer never came — what the
+        // rehearsal relay's dropped answer looks like to the gateway.
+        WireResponse::LostWithPeer(_) => Err(DpsError::Transport(
+            "fuzz: the answer was lost (the service is alive)".to_string(),
+        )),
     }
 }
 

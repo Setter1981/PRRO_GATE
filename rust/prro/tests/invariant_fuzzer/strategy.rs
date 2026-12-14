@@ -13,7 +13,7 @@ use proptest::prelude::*;
 
 use crate::op::{
     DpsScript, L5Kind, Op, OperatorResolutionKind, PaidShape, PeerTruth, ReplenishLeaf,
-    ReturnShape, Stage,
+    ReturnShape, Stage, WireResponse,
 };
 
 /// The result-able wire-response shapes for a wire op.  `timeout_at_call` is
@@ -99,6 +99,33 @@ pub fn op() -> impl Strategy<Value = Op> {
         29 => core_op(),
         3 => paid_shape().prop_map(Op::PaidSell),
         1 => return_shape().prop_map(Op::PaidReturn),
+        // Lost answer (audit row 10, F10) — APPENDED LAST. Weighted so a 256-case run of the
+        // online lane meets a held resend several times (pinned by
+        // `lost_answer_and_paid_receipts_meet_their_paths`): a lost answer needs an accepted
+        // document before it (the resend door opens only on the predecessor) and a resolver
+        // pass after it.
+        4 => lost_answer_op(),
+        4 => held_resolve_script().prop_map(Op::HeldResolve),
+    ]
+}
+
+/// A document whose answer is lost with the service alive, annotated with the server's truth:
+/// mostly sales, some service cash-in (both resolvable by the held resolver).
+fn lost_answer_op() -> impl Strategy<Value = Op> {
+    let truth = || prop_oneof![Just(PeerTruth::Took), Just(PeerTruth::NotTook)];
+    prop_oneof![
+        3 => truth().prop_map(|t| Op::OnlineSell(DpsScript::lost_with_peer(t))),
+        1 => truth().prop_map(|t| Op::OnlineServiceIn(DpsScript::lost_with_peer(t))),
+    ]
+}
+
+/// The answer to the held resolver's resend (consumed only when it resends): accepted, or lost
+/// again with the server's truth.
+fn held_resolve_script() -> impl Strategy<Value = DpsScript> {
+    prop_oneof![
+        3 => Just(DpsScript(vec![WireResponse::Ack])),
+        1 => Just(DpsScript::lost_with_peer(PeerTruth::NotTook)),
+        1 => Just(DpsScript::lost_with_peer(PeerTruth::Took)),
     ]
 }
 

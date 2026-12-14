@@ -892,6 +892,20 @@ impl RefModel {
             // wire).  A conversion refusal mints nothing; so does the RETURN's drawer floor, which
             // the conversion checks in EVERY mode (`convert.rs` INV-21 L1 — before the write path's
             // own in-lease check online).
+            // Lost answer (audit row 10) — one held-resolver pass. With no hold resting it reads
+            // nothing that moves and makes no wire call (`resolve_held_for_fn` → `Ok(None)`).
+            // With one, what it does turns on the peer's truth and the resend's leaf — the model
+            // adopts the outcome (Fault), and the harness holds the resolver to its rules against
+            // the simulated server (`held_resolve_checks`: one pass resends at most once, at most
+            // three wire attempts per document, never a document the server holds, no acceptance
+            // the server cannot show).
+            Op::HeldResolve(_) => {
+                if self.held_reservation.is_none() {
+                    ExpectedOutcome::NoMutation
+                } else {
+                    ExpectedOutcome::Fault
+                }
+            }
             Op::PaidSell(_) | Op::PaidReturn(_) => {
                 if paid_refusal(op, self.drawer_as_read()).is_some() {
                     return ExpectedOutcome::NoMutation;
@@ -3167,6 +3181,9 @@ fn online_peer_effect(script: &DpsScript) -> PeerEffect {
         // hold. This is the arm that narrows the `peer_unknown` gate.
         [WireResponse::HeldWithPeer(PeerTruth::Took), ..] => PeerEffect::Advance,
         [WireResponse::HeldWithPeer(PeerTruth::NotTook), ..] => PeerEffect::Hold,
+        // Lost answer (audit row 10) — the same two worlds, behind a transport error.
+        [WireResponse::LostWithPeer(PeerTruth::Took), ..] => PeerEffect::Advance,
+        [WireResponse::LostWithPeer(PeerTruth::NotTook), ..] => PeerEffect::Hold,
         // Superseded / UnknownStatus / Timeout — and the EMPTY script, which is how
         // `predict_crash_completed_sell` reaches this code. An empty script never makes a wire call
         // at all, so it is not really "unknown" so much as "no event"; it is routed here anyway
@@ -3258,7 +3275,10 @@ pub fn online_held_witness(script: &DpsScript) -> Option<HeldWitness> {
         // trap.  It still HOLDS: SENDING under PENDING_APPLY + STOP_MODE + fence.  `node_effect ==
         // NoNodeEffect` while `node_mode == STOP_MODE` is REAL prod — the halt comes from the HELD
         // record, not the classifier's node-effect axis.
-        [WireResponse::Superseded, ..] => Some(HeldWitness {
+        // Lost answer (audit row 10): a transport error after the call started is the same
+        // no-trusted-envelope cause as the mismatch above — `TransientRetry`, the class the held
+        // resolver (#502) acts on.
+        [WireResponse::Superseded | WireResponse::LostWithPeer(_), ..] => Some(HeldWitness {
             submission_certainty: "SUBMITTED_UNKNOWN",
             response_provenance: "NO_RESPONSE",
             routing_class: "TransientRetry",

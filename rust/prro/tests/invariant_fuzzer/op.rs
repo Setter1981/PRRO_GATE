@@ -91,6 +91,14 @@ pub enum WireResponse {
     /// reply came back UNUSABLE, which is exactly a state where DPS may or may not hold the
     /// document.
     HeldWithPeer(PeerTruth),
+    /// Lost answer (audit 2026-12-13 row 10) — the everyday fault: the request went out with the
+    /// service alive and NO answer came back (a transport error after the call started, what the
+    /// rehearsal relay produces), annotated with what the tax server did with the document.
+    /// **Appended LAST** (corpus-seed indices preserved).  Client-side it is `Timeout`'s reply
+    /// byte for byte (`DpsError::Transport`); the annotation reaches only the simulated server —
+    /// `Took`: the server keeps the document (its tip, its latest check, its fiscal id);
+    /// `NotTook`: the request never arrived.
+    LostWithPeer(PeerTruth),
 }
 
 /// An ORDERED queue of per-call wire responses for a wire-hitting op.  A real
@@ -157,6 +165,12 @@ impl DpsScript {
     /// no auto-resend). A single send response (the leaf HOLDS; no `last_chk` in the send path).
     pub fn unknown_status(code: i32) -> Self {
         Self(vec![WireResponse::UnknownStatus(code)])
+    }
+
+    /// Lost answer — the send's answer never came; the peer's truth rides along (one response:
+    /// a held send makes no `lastChk`).
+    pub fn lost_with_peer(truth: PeerTruth) -> Self {
+        Self(vec![WireResponse::LostWithPeer(truth)])
     }
 }
 
@@ -310,6 +324,14 @@ pub enum Op {
     /// Paid receipts — a RETURN of the paid sale's goods, paid back in the `shape`, through the
     /// same conversion (the drawer floor on its cash leg included) and `inline::run`.
     PaidReturn(ReturnShape),
+    /// Lost answer (audit row 10, F10) — one pass of the held resolver (`App::resolve_held_for_fn`,
+    /// slice E1a, #502): `lastChk` answered by the simulated tax server, and — only when it shows
+    /// the held document's predecessor — a resend of the SAME stored bytes, answered by the
+    /// script's first leaf (`Ack`, or a lost answer annotated with the peer's truth).  The
+    /// interpreter lets the resend window pass before and after the pass (the fuzzer has no
+    /// clock; the window rule itself is the directed tests').  A no-op when no hold rests.
+    /// **Appended LAST** (same corpus rule).
+    HeldResolve(DpsScript),
 }
 
 /// Paid receipts — the goods of every paid receipt: one line of 12 000 kop (tax group 1).
