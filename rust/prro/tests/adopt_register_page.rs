@@ -394,6 +394,7 @@ async fn adopt_through(page: bool, data_sign: &[u8]) -> Done {
                 fiscal_number: FN.into(),
                 next_z_number: None,
                 dry_run: false,
+                resume_after_other_program: false,
             },
             None,
         )
@@ -659,6 +660,7 @@ async fn a_dry_run_in_the_service_leaves_no_row() {
         fiscal_number: FN.into(),
         next_z_number: None,
         dry_run,
+        resume_after_other_program: false,
     };
     let before = audit_rows(&stand).await;
 
@@ -708,6 +710,7 @@ async fn the_adoption_waits_for_the_registers_write_lease() {
                     fiscal_number: FN.into(),
                     next_z_number: None,
                     dry_run: false,
+                    resume_after_other_program: false,
                 },
                 None,
             )
@@ -836,6 +839,7 @@ async fn run_alone(stand: &Stand, dry_run: bool) -> prro::operator_actions::Acti
             fiscal_number: FN.into(),
             next_z_number: None,
             dry_run,
+            resume_after_other_program: false,
         },
         None,
     )

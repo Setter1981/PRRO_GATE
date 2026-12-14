@@ -1782,6 +1782,7 @@ fn the_next_z_number_argument_is_checked() {
             fiscal_number: FN.into(),
             next_z_number: v.map(str::to_string),
             dry_run: false,
+            resume_after_other_program: false,
         }
         .parse()
     };

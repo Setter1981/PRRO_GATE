@@ -30,6 +30,26 @@
 //! Z number) does not create it. A missing `node_state` with documents in the ledger is boot's
 //! NC-03 rebuild, not this: refused (`ADOPT_NO_NODE_STATE`).
 //!
+//! **Re-adoption — a register WITH history here** (rehearsal 2, 2026-12-14: the gateway stood
+//! while the shop worked in another program, or the database was restored from an older copy;
+//! the start's tip guard blocks it, `TIP_GUARD_STALE_LEDGER`). The SAME operation, with the
+//! operator's explicit consent ([`AdoptOptions::resume_after_other_program`], the command line's
+//! [`RESUME_FLAG`], the admin page's confirmation) and only when everything here is settled:
+//! the register `ONLINE` or `BLOCKED` by the tip guard on a MISMATCH
+//! (`tip_block::block_cause`), no delivery in flight or awaiting a ruling, no document in
+//! flight, no undelivered offline document ([`Refused::OfflineBacklog`]), no issued document
+//! held for manual reconciliation ([`Refused::ManualReconciliation`]), no offline session, the
+//! shift closed. Without the consent a ledger that issued documents is refused
+//! (`ADOPT_LEDGER_HAS_ISSUED_DOCUMENTS`) before the tax service is asked. A tax service that
+//! holds no document of a register with history is refused ([`Refused::NoDocumentOnServer`]).
+//! The write is the one above, in the same transaction, plus the move `BLOCKED → ONLINE` of a
+//! register the tip guard blocked (the adoption row records it). Local history stays as it is;
+//! the local number counter continues (the tax service does not check local numbers, E16). The
+//! witness's `lnd_at_write` is `next_lnd`, above every document here, so every reader of the
+//! chain tip — the tip guard (`boot_phase::tip_consistency` through
+//! `fiscal_documents::delivered_chain_tip_unsigned_xml_sha256`), NC-03, MacReseed guard-B and
+//! `invariant_scan` — takes the adopted seed as the tip until our next document.
+//!
 //! [`dry_run`] (`--dry-run`) evaluates EVERY check — the local ones, the server's status, each
 //! step of reading the latest document, the seed and the Z counter — and reports each, with the
 //! verdict; it writes nothing and opens no write transaction. It prints no document content:
@@ -46,6 +66,7 @@ use futures::TryStreamExt;
 use sha2::{Digest, Sha256};
 use sqlx::{SqliteConnection, SqlitePool};
 
+use super::tip_block::BlockCause;
 use crate::db::models::enums::Severity;
 use crate::db::repositories::delivery_reservation::ACTIVE_FENCE_STATE_PREDICATE;
 use crate::db::repositories::{audit_log, chain_seed_transitions, fiscal_documents, node_state};
@@ -86,6 +107,24 @@ const RESTING_NON_ISSUED_STATES: [&str; 4] = [
     "REQUIRES_MANUAL_RECONCILIATION",
 ];
 
+/// The states an issued document rests in once the tax service settled it: accepted, or
+/// refused / voided for good. Anything else issued is on its way or awaits a person.
+const SETTLED_ISSUED_STATES: [&str; 4] = ["ACK", "REJECTED", "CANCELLED", "ABORTED"];
+
+/// The states of a document issued offline that the tax service has not confirmed yet — the
+/// backlog (`services::register_health`'s count).
+const OFFLINE_BACKLOG_STATES: [&str; 6] = [
+    "OFFLINE_LOCAL_ACK",
+    "SENDING",
+    "SENT",
+    "KVT1",
+    "KVT2",
+    "ERROR_RETRYABLE",
+];
+
+/// The command line's consent for a register with history.
+pub const RESUME_FLAG: &str = "--resume-after-other-program";
+
 /// The longest number echoed from another program's document.
 const ECHO_MAX: usize = 20;
 
@@ -123,6 +162,34 @@ pub struct AdoptOptions {
     /// The number the register's NEXT Z report must carry at least (`--next-z-number`): from
     /// the last Z report the other program printed. The Z counter is only ever raised.
     pub next_z_number: Option<u32>,
+    /// [`RESUME_FLAG`] (the admin page: its confirmation): the operator's consent to adopt a
+    /// register that issued documents HERE. Without it such a register is refused.
+    pub resume_after_other_program: bool,
+}
+
+/// A register WITH history here, as the adoption reports it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct History {
+    /// Documents issued here (`fiscal_documents::is_issued`).
+    pub issued: i64,
+    /// The server fiscal number of our newest document the tax service took
+    /// (`fiscal_documents::last_submitted_server_fiscal_no`).
+    pub our_last_delivered: Option<String>,
+    /// The id of the tax service's latest document, when known (its `lastChk`, bounded).
+    pub tax_service_last: Option<String>,
+}
+
+impl History {
+    /// What the operator reads.
+    pub fn sentence(&self) -> String {
+        format!(
+            "a register WITH history: issued {} documents here; our last delivered: {}; the tax \
+             service's last: {}",
+            self.issued,
+            self.our_last_delivered.as_deref().unwrap_or("none"),
+            self.tax_service_last.as_deref().unwrap_or("not asked"),
+        )
+    }
 }
 
 /// Why the adoption was refused — one per precondition, each with a stable [`Refused::code`]
@@ -142,18 +209,32 @@ pub enum Refused {
         doc_type: String,
         state: String,
     },
-    /// L2 — the ledger issued a document: this slice adopts only a ledger that never did.
+    /// L2 — the ledger issued documents and the operator did not consent to adopting a register
+    /// WITH history ([`RESUME_FLAG`]). `issued` — how many; `our_last_delivered` — the server
+    /// fiscal number of our newest document the tax service took.
     LedgerHasIssuedDocuments {
+        issued: i64,
+        our_last_delivered: Option<String>,
+    },
+    /// L2b — a document issued offline has not reached the tax service yet: `count` of them,
+    /// the first at `lnd`.
+    OfflineBacklog { count: i64, lnd: i64 },
+    /// L2c — an issued document is held for manual reconciliation (its fate at the tax service
+    /// was never settled): `count` of them, the first at `lnd`.
+    ManualReconciliation {
+        count: i64,
         lnd: i64,
         doc_type: String,
-        state: String,
     },
     /// L3 — an offline session of the register is `OPENING` / `OPEN` / `DRAINING`.
     OfflineSessionOpen { state: String },
     /// L4 — the register's shift is not closed here.
     ShiftOpen { observed: String },
-    /// L5 — the node is not `ONLINE`.
+    /// L5 — the node is not `ONLINE`, nor `BLOCKED` by the start's tip guard on a mismatch.
     NodeMode { mode: String },
+    /// S2 — the register issued documents here, but the tax service holds none of it: the
+    /// wrong tax service (test / production), or the register is not the one registered there.
+    NoDocumentOnServer { issued: i64 },
     /// The operator's `--next-z-number` is below the register's next Z number.
     NextZNumberTooLow { given: u32, current: i64 },
     /// S5 — the tax service reports a shift open on the register (operator decision D3).
@@ -189,9 +270,12 @@ impl Refused {
             Self::DeliveryPending => "ADOPT_DELIVERY_PENDING",
             Self::DocumentInFlight { .. } => "ADOPT_DOCUMENT_IN_FLIGHT",
             Self::LedgerHasIssuedDocuments { .. } => "ADOPT_LEDGER_HAS_ISSUED_DOCUMENTS",
+            Self::OfflineBacklog { .. } => "ADOPT_OFFLINE_BACKLOG",
+            Self::ManualReconciliation { .. } => "ADOPT_MANUAL_RECONCILIATION",
             Self::OfflineSessionOpen { .. } => "ADOPT_OFFLINE_SESSION_OPEN",
             Self::ShiftOpen { .. } => "ADOPT_SHIFT_OPEN",
             Self::NodeMode { .. } => "ADOPT_NODE_MODE",
+            Self::NoDocumentOnServer { .. } => "ADOPT_NO_DOCUMENT_ON_SERVER",
             Self::NextZNumberTooLow { .. } => "ADOPT_NEXT_Z_NUMBER_TOO_LOW",
             Self::ShiftOpenOnServer => "ADOPT_SHIFT_OPEN_ON_SERVER",
             Self::OfflineSessionOnServer => "ADOPT_OFFLINE_SESSION_ON_SERVER",
@@ -222,12 +306,26 @@ impl Refused {
                  resolve it first"
             ),
             Self::LedgerHasIssuedDocuments {
+                issued,
+                our_last_delivered,
+            } => format!(
+                "this register issued {issued} documents here (our last delivered: {}) — to \
+                 continue it from the tax service's latest document anyway (it worked in another \
+                 program, or this database was restored from an older copy) run again with \
+                 {RESUME_FLAG}; the dry run shows what it would do",
+                our_last_delivered.as_deref().unwrap_or("none")
+            ),
+            Self::OfflineBacklog { count, lnd } => format!(
+                "{count} document(s) issued offline here have not reached the tax service yet \
+                 (the first: lnd {lnd}) — go-online and let them be delivered first"
+            ),
+            Self::ManualReconciliation {
+                count,
                 lnd,
                 doc_type,
-                state,
             } => format!(
-                "this ledger already issued document lnd {lnd} ({doc_type}, {state}) — \
-                 adopt-register is for a register that never issued a document here"
+                "{count} issued document(s) here are held for manual reconciliation (the first: \
+                 lnd {lnd}, {doc_type}) — settle them first"
             ),
             Self::OfflineSessionOpen { state } => format!(
                 "an offline session of the register is {state} — go-online and let its \
@@ -236,9 +334,18 @@ impl Refused {
             Self::ShiftOpen { observed } => {
                 format!("the register's shift is {observed} here — close it first")
             }
+            Self::NodeMode { mode } if mode == "BLOCKED" => "the register is BLOCKED, and not \
+                 by the start's tip check on a mismatch with the tax service's latest document \
+                 (the only block adopt-register lifts) — resolve that block first"
+                .to_string(),
             Self::NodeMode { mode } => format!(
                 "the register is {mode}, not ONLINE — resolve that first (resolve-operator-pending \
                  / reset-stop-mode / recheck-tip / go-online)"
+            ),
+            Self::NoDocumentOnServer { issued } => format!(
+                "this register issued {issued} documents here, but the tax service holds no \
+                 document of it — check the tax-service address (test or production) and the \
+                 register number; nothing to continue from"
             ),
             Self::NextZNumberTooLow { given, current } => format!(
                 "--next-z-number {given} is below the register's next Z number {current} — the Z \
@@ -389,6 +496,10 @@ pub struct Adopted {
     /// a refusal (the question is asked by the register's number with its own key; the other
     /// program writes the 12-digit VAT number there, or `0`), recorded and said in words.
     pub taxpayer_differs: Option<TaxpayerDiffers>,
+    /// The register issued documents here (a re-adoption, with the operator's consent).
+    pub history: Option<History>,
+    /// The register was `BLOCKED` by the start's tip guard and is `ONLINE` now.
+    pub block_lifted: bool,
 }
 
 /// The latest document's taxpayer number (bounded, digits only; `None` — missing) and the
@@ -481,6 +592,8 @@ pub enum DryRunVerdict {
 pub struct DryRun {
     pub checks: Vec<DryRunCheck>,
     pub verdict: DryRunVerdict,
+    /// The register issued documents here (`None` — it never did, or its node state is lost).
+    pub history: Option<History>,
 }
 
 impl DryRun {
@@ -542,6 +655,11 @@ struct Facts {
     max_lnd: Option<i64>,
     /// No `node_state` row yet (a fresh register): the write transaction creates it first.
     fresh: bool,
+    /// `node_state.mode` (`ONLINE` for a fresh register): `ONLINE`, or `BLOCKED` by the tip
+    /// guard on a mismatch — every other mode is refused before facts are taken.
+    mode: String,
+    /// The register issued documents here.
+    history: Option<History>,
 }
 
 /// The register's `node_state`, as found.
@@ -560,11 +678,73 @@ enum NodeObs {
     MissingWithLedger,
 }
 
+/// What the documents here say, read in one walk in chain order.
+#[derive(Debug, Default)]
+struct DocStats {
+    /// Documents issued here (`fiscal_documents::is_issued`).
+    issued: i64,
+    /// The first document in flight or awaiting something, the offline backlog aside.
+    in_flight: Option<Refused>,
+    /// The offline backlog: how many, the first one's lnd.
+    backlog: Option<(i64, i64)>,
+    /// Issued documents held for manual reconciliation: how many, the first one's lnd and type.
+    manual: Option<(i64, i64, String)>,
+}
+
+impl DocStats {
+    /// One more document, in chain order.
+    fn add(
+        &mut self,
+        lnd: i64,
+        doc_type: String,
+        state: String,
+        offline_fiscal_no: Option<i64>,
+        server_fiscal_no: Option<&str>,
+    ) {
+        let issued = fiscal_documents::is_issued(&state, offline_fiscal_no, server_fiscal_no);
+        if issued {
+            self.issued += 1;
+        }
+        if offline_fiscal_no.is_some() && OFFLINE_BACKLOG_STATES.contains(&state.as_str()) {
+            self.backlog = Some(match self.backlog {
+                None => (1, lnd),
+                Some((count, first)) => (count + 1, first),
+            });
+            return;
+        }
+        if issued && state == "REQUIRES_MANUAL_RECONCILIATION" {
+            self.manual = Some(match self.manual.take() {
+                None => (1, lnd, doc_type),
+                Some((count, first, first_type)) => (count + 1, first, first_type),
+            });
+            return;
+        }
+        // Settled: an issued document the tax service took or refused for good; a non-issued
+        // artifact of a refusal (and an online document ruled not accepted).
+        let settled = if issued {
+            SETTLED_ISSUED_STATES.contains(&state.as_str())
+        } else {
+            RESTING_NON_ISSUED_STATES.contains(&state.as_str())
+        };
+        if !settled && self.in_flight.is_none() {
+            self.in_flight = Some(Refused::DocumentInFlight {
+                lnd,
+                doc_type,
+                state,
+            });
+        }
+    }
+}
+
 /// Everything L0–L5 look at, read on one connection.
 struct Local {
     node: NodeObs,
+    /// The cause of the register's block — read only for a `BLOCKED` register.
+    block: Option<BlockCause>,
     fenced: bool,
-    offending_document: Option<Refused>,
+    docs: DocStats,
+    /// `fiscal_documents::last_submitted_server_fiscal_no`.
+    our_last_delivered: Option<String>,
     session: Option<String>,
     unclosed_shift: Option<String>,
     documents: i64,
@@ -625,40 +805,43 @@ async fn observe(conn: &mut SqliteConnection, fiscal_number: &str) -> sqlx::Resu
     .bind(fiscal_number)
     .fetch_one(&mut *conn)
     .await?;
-    // L2 — read in chain order and stopped at the first offending document: a ledger with
-    // history stops at its first row, a never-issued one has only its few refused artifacts.
-    let mut offending_document = None;
+    // L2 — every document, in chain order: how many were issued (a register WITH history), the
+    // first in flight, the offline backlog, the issued ones held for manual reconciliation.
+    let mut docs = DocStats::default();
     {
         // ordering-justified: `ux_fd_fn_lnd(fiscal_number, lnd)` is UNIQUE and the query is
         // scoped to one register, so `lnd` is a total order — the first offending document is
         // always the same.
-        let mut docs = sqlx::query_as::<_, DocRow>(
+        let mut rows = sqlx::query_as::<_, DocRow>(
             "SELECT lnd, doc_type, state, offline_fiscal_no, server_fiscal_no \
              FROM fiscal_documents WHERE fiscal_number = ? ORDER BY lnd ASC",
         )
         .bind(fiscal_number)
         .fetch(&mut *conn);
         while let Some((lnd, doc_type, state, offline_fiscal_no, server_fiscal_no)) =
-            docs.try_next().await?
+            rows.try_next().await?
         {
-            if fiscal_documents::is_issued(&state, offline_fiscal_no, server_fiscal_no.as_deref()) {
-                offending_document = Some(Refused::LedgerHasIssuedDocuments {
-                    lnd,
-                    doc_type,
-                    state,
-                });
-                break;
-            }
-            if !RESTING_NON_ISSUED_STATES.contains(&state.as_str()) {
-                offending_document = Some(Refused::DocumentInFlight {
-                    lnd,
-                    doc_type,
-                    state,
-                });
-                break;
-            }
+            docs.add(
+                lnd,
+                doc_type,
+                state,
+                offline_fiscal_no,
+                server_fiscal_no.as_deref(),
+            );
         }
     }
+    let our_last_delivered = if docs.issued > 0 {
+        fiscal_documents::last_submitted_server_fiscal_no(&mut *conn, fiscal_number).await?
+    } else {
+        None
+    };
+    // Only a BLOCKED register's block is looked up (the audit journal is read for it).
+    let block = match &node {
+        NodeObs::Present { mode, .. } if mode == "BLOCKED" => {
+            Some(super::tip_block::block_cause(&mut *conn, fiscal_number).await?)
+        }
+        _ => None,
+    };
     let session: Option<String> = sqlx::query_scalar(
         "SELECT state FROM offline_sessions \
          WHERE fiscal_number = ? AND state IN ('OPENING','OPEN','DRAINING') LIMIT 1",
@@ -675,8 +858,10 @@ async fn observe(conn: &mut SqliteConnection, fiscal_number: &str) -> sqlx::Resu
     .await?;
     Ok(Local {
         node,
+        block,
         fenced: fenced == 1,
-        offending_document,
+        docs,
+        our_last_delivered,
         session,
         unclosed_shift,
         documents,
@@ -685,8 +870,17 @@ async fn observe(conn: &mut SqliteConnection, fiscal_number: &str) -> sqlx::Resu
 }
 
 impl Local {
+    /// The register WITH history here, or `None` (it never issued a document).
+    fn history(&self) -> Option<History> {
+        (self.docs.issued > 0).then(|| History {
+            issued: self.docs.issued,
+            our_last_delivered: self.our_last_delivered.clone(),
+            tax_service_last: None,
+        })
+    }
+
     /// L0–L5, in the order the real run refuses: every check and how it came out.
-    fn evaluate(&self) -> Vec<DryRunCheck> {
+    fn evaluate(&self, opts: AdoptOptions) -> Vec<DryRunCheck> {
         let line = |check: &'static str, outcome: CheckOutcome| DryRunCheck { check, outcome };
         let no_node = || CheckOutcome::NotEvaluated("no node state".to_string());
         let mut out = Vec::new();
@@ -703,15 +897,29 @@ impl Local {
                 NodeObs::MissingWithLedger => CheckOutcome::WouldRefuse(Refused::NoNodeState),
             },
         ));
-        // L5 — ONLINE only.
+        // L5 — ONLINE, or BLOCKED by the start's tip guard on a mismatch (re-adoption lifts it).
         out.push(line(
             "mode",
-            match &self.node {
-                NodeObs::Present { mode, .. } if mode != "ONLINE" => {
+            match (&self.node, &self.block) {
+                (
+                    NodeObs::Present { mode, .. },
+                    Some(BlockCause::TipMismatch {
+                        dps_last_chk_id,
+                        expected_server_fiscal_no,
+                    }),
+                ) if mode == "BLOCKED" => CheckOutcome::Ok(format!(
+                    "BLOCKED by the start's tip check (the tax service's latest document {}, \
+                     ours {}) — the adoption lifts the block",
+                    dps_last_chk_id.as_deref().unwrap_or("unknown"),
+                    expected_server_fiscal_no.as_deref().unwrap_or("unknown"),
+                )),
+                (NodeObs::Present { mode, .. }, _) if mode != "ONLINE" => {
                     CheckOutcome::WouldRefuse(Refused::NodeMode { mode: mode.clone() })
                 }
-                NodeObs::Present { .. } | NodeObs::Fresh => CheckOutcome::Ok("ONLINE".to_string()),
-                NodeObs::MissingWithLedger => no_node(),
+                (NodeObs::Present { .. } | NodeObs::Fresh, _) => {
+                    CheckOutcome::Ok("ONLINE".to_string())
+                }
+                (NodeObs::MissingWithLedger, _) => no_node(),
             },
         ));
         // L1 — no delivery in flight or awaiting the operator (the shared fence predicate and
@@ -725,15 +933,59 @@ impl Local {
                 CheckOutcome::Ok("none in flight or awaiting a ruling".to_string())
             },
         ));
-        // L2 — no issued document, none in flight.
+        // L2 — none in flight.
         out.push(line(
             "documents",
-            match &self.offending_document {
+            match &self.docs.in_flight {
                 Some(refusal) => CheckOutcome::WouldRefuse(refusal.clone()),
-                None => CheckOutcome::Ok(format!(
+                None if self.docs.issued == 0 => CheckOutcome::Ok(format!(
                     "{} here, none issued, none in flight",
                     self.documents
                 )),
+                None => CheckOutcome::Ok(format!(
+                    "{} here, {} issued, none in flight",
+                    self.documents, self.docs.issued
+                )),
+            },
+        ));
+        // L2a — a register WITH history: only with the operator's consent.
+        out.push(line(
+            "history (here)",
+            match self.history() {
+                None => CheckOutcome::Ok("none — no document was issued here".to_string()),
+                Some(history) if opts.resume_after_other_program => CheckOutcome::Ok(format!(
+                    "issued {} documents here; our last delivered: {} — {RESUME_FLAG} given",
+                    history.issued,
+                    history.our_last_delivered.as_deref().unwrap_or("none"),
+                )),
+                Some(history) => CheckOutcome::WouldRefuse(Refused::LedgerHasIssuedDocuments {
+                    issued: history.issued,
+                    our_last_delivered: history.our_last_delivered,
+                }),
+            },
+        ));
+        // L2b — nothing issued offline is still on its way.
+        out.push(line(
+            "offline backlog (here)",
+            match self.docs.backlog {
+                Some((count, lnd)) => {
+                    CheckOutcome::WouldRefuse(Refused::OfflineBacklog { count, lnd })
+                }
+                None => CheckOutcome::Ok("none".to_string()),
+            },
+        ));
+        // L2c — no issued document awaits manual reconciliation.
+        out.push(line(
+            "manual reconciliation (here)",
+            match &self.docs.manual {
+                Some((count, lnd, doc_type)) => {
+                    CheckOutcome::WouldRefuse(Refused::ManualReconciliation {
+                        count: *count,
+                        lnd: *lnd,
+                        doc_type: doc_type.clone(),
+                    })
+                }
+                None => CheckOutcome::Ok("none".to_string()),
             },
         ));
         // L3 — no offline session.
@@ -769,6 +1021,7 @@ impl Local {
     fn facts(&self) -> Option<Facts> {
         match &self.node {
             NodeObs::Present {
+                mode,
                 next_lnd,
                 seed,
                 next_z,
@@ -780,6 +1033,8 @@ impl Local {
                 documents: self.documents,
                 max_lnd: self.max_lnd,
                 fresh: false,
+                mode: mode.clone(),
+                history: self.history(),
             }),
             // What `boot_phase::initialise_fresh_node_state_tx` writes (`next_z_report_number`
             // takes the column's DEFAULT 1).
@@ -790,6 +1045,8 @@ impl Local {
                 documents: self.documents,
                 max_lnd: self.max_lnd,
                 fresh: true,
+                mode: "ONLINE".to_string(),
+                history: None,
             }),
             NodeObs::MissingWithLedger => None,
         }
@@ -817,9 +1074,10 @@ fn z_number_check(facts: Option<&Facts>, opts: AdoptOptions) -> CheckOutcome {
 async fn check(
     conn: &mut SqliteConnection,
     fiscal_number: &str,
+    opts: AdoptOptions,
 ) -> sqlx::Result<Result<Facts, Refused>> {
     let local = observe(conn, fiscal_number).await?;
-    for line in local.evaluate() {
+    for line in local.evaluate(opts) {
         if let CheckOutcome::WouldRefuse(refusal) = line.outcome {
             return Ok(Err(refusal));
         }
@@ -835,7 +1093,7 @@ async fn check_local(
 ) -> sqlx::Result<Result<Facts, Refused>> {
     let facts = {
         let mut conn = pool.acquire().await?;
-        check(&mut conn, fiscal_number).await?
+        check(&mut conn, fiscal_number, opts).await?
     };
     let facts = match facts {
         Ok(f) => f,
@@ -894,9 +1152,15 @@ fn plan(
     if !status.online {
         return Plan::Refuse(Refused::OfflineSessionOnServer);
     }
-    // S2 — no document there at all: nothing to adopt.
+    // S2 — no document there at all: nothing to adopt — and for a register that issued
+    // documents here, the wrong tax service (or register).
     let Some(ack) = last.filter(|a| !a.data_sign.is_empty()) else {
-        return Plan::Genesis;
+        return match &facts.history {
+            Some(history) => Plan::Refuse(Refused::NoDocumentOnServer {
+                issued: history.issued,
+            }),
+            None => Plan::Genesis,
+        };
     };
     // S3 — the signed envelope, then its content, readable.
     let read = match read_tip(ack) {
@@ -1260,9 +1524,10 @@ async fn recheck_in_tx(
     fiscal_number: &str,
     actor: Option<&str>,
     seed_before: Option<[u8; 32]>,
+    opts: AdoptOptions,
     refusal_context: serde_json::Value,
 ) -> anyhow::Result<Result<Facts, Refused>> {
-    let facts = match check(tx, fiscal_number).await? {
+    let facts = match check(tx, fiscal_number, opts).await? {
         Ok(f) => f,
         Err(refusal) => {
             // The state moved while the tax service was asked: refused, as before it.
@@ -1324,6 +1589,7 @@ async fn raise_z_counter(
                 &fn_owned,
                 actor_owned.as_deref(),
                 seed_before,
+                opts,
                 refusal_context,
             )
             .await?
@@ -1421,6 +1687,7 @@ async fn write_adoption(
                 &fn_owned,
                 actor_owned.as_deref(),
                 seed_before,
+                opts,
                 refusal_context,
             )
             .await?
@@ -1455,6 +1722,29 @@ async fn write_adoption(
             if z.after != z.before {
                 move_z_counter(tx, &fn_owned, z).await?;
             }
+            // The block the start's tip guard put on the mismatch this adoption resolves
+            // (re-checked above: a BLOCKED register passes only with that cause, and with no
+            // offline session — so ONLINE, as `tip_block` lifts a session-less register).
+            let block_lifted = facts.mode == "BLOCKED";
+            if block_lifted {
+                let moved = sqlx::query(
+                    "UPDATE node_state SET mode = 'ONLINE' \
+                     WHERE fiscal_number = ? AND mode = 'BLOCKED'",
+                )
+                .bind(&fn_owned)
+                .execute(&mut **tx)
+                .await?
+                .rows_affected();
+                anyhow::ensure!(
+                    moved == 1,
+                    "adopt-register: {fn_owned} left BLOCKED while it was adopted — nothing was \
+                     changed"
+                );
+            }
+            let history = facts.history.clone().map(|h| History {
+                tax_service_last: Some(tip.dps_last_chk_id.clone()),
+                ..h
+            });
             let adopted = Adopted {
                 dps_last_chk_id: tip.dps_last_chk_id.clone(),
                 adopted_seed: seed,
@@ -1465,6 +1755,8 @@ async fn write_adoption(
                 z_after: z.after,
                 z_source: z.source,
                 taxpayer_differs,
+                history,
+                block_lifted,
             };
             let payload = serde_json::json!({
                 "fiscal_number": fn_owned,
@@ -1495,8 +1787,18 @@ async fn write_adoption(
                     "note": t.message(),
                 })),
                 "z_counter": z_json(z),
-                "mode_before": "ONLINE",
+                "mode_before": facts.mode,
                 "mode_after": "ONLINE",
+                "tip_block_cleared": adopted.block_lifted,
+                // A register WITH history (re-adoption, with the operator's consent); `null`
+                // for one that never issued a document here.
+                "with_history": adopted.history.is_some(),
+                "history": adopted.history.as_ref().map(|h| serde_json::json!({
+                    "issued_here": h.issued,
+                    "our_last_delivered": h.our_last_delivered,
+                    "tax_service_last": h.tax_service_last,
+                    "consent": "resume_after_other_program",
+                })),
             });
             audit_log::append_tx(
                 tx,
@@ -1548,7 +1850,8 @@ pub async fn dry_run(
         observe(&mut conn, fiscal_number).await?
     };
     let facts = local.facts();
-    let mut checks = local.evaluate();
+    let mut history = local.history();
+    let mut checks = local.evaluate(opts);
     checks.push(line(
         "next Z number given",
         z_number_check(facts.as_ref(), opts),
@@ -1625,7 +1928,14 @@ pub async fn dry_run(
             None => {
                 checks.push(line(
                     "lastChk",
-                    CheckOutcome::Ok("no document of this register (genesis)".to_string()),
+                    match &history {
+                        Some(h) => {
+                            CheckOutcome::WouldRefuse(Refused::NoDocumentOnServer { issued: h.issued })
+                        }
+                        None => {
+                            CheckOutcome::Ok("no document of this register (genesis)".to_string())
+                        }
+                    },
                 ));
                 for step in DOCUMENT_STEPS {
                     checks.push(line(step, not_evaluated("no document")));
@@ -1633,6 +1943,9 @@ pub async fn dry_run(
                 DryDoc::Genesis
             }
             Some(ack) => {
+                if let Some(h) = history.as_mut() {
+                    h.tax_service_last = Some(bounded_word(&ack.id));
+                }
                 checks.push(line(
                     "lastChk",
                     CheckOutcome::Ok(format!(
@@ -1795,7 +2108,11 @@ pub async fn dry_run(
             }
         }
     };
-    Ok(DryRun { checks, verdict })
+    Ok(DryRun {
+        checks,
+        verdict,
+        history,
+    })
 }
 
 /// S2 — the tax service holds no document of the register: one INFO row, once per register.
@@ -1865,4 +2182,58 @@ pub async fn offered(pool: &SqlitePool, fiscal_number: &str) -> sqlx::Result<boo
         }
     }
     Ok(true)
+}
+
+/// A register the start's tip guard blocked on a mismatch, as the pages show it: what happened
+/// (the two ids) and whether re-adoption is possible now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Readoption {
+    /// The documents issued here; `tax_service_last` — the tax service's latest document as
+    /// the block's row names it.
+    pub history: History,
+    /// The first local condition that does not hold (`None` — re-adoption is possible; the
+    /// action itself asks the tax service and re-checks everything).
+    pub unmet: Option<Refused>,
+}
+
+/// [`Readoption`] of `fiscal_number`: `None` unless the register is `BLOCKED` and its newest
+/// block event is the tip guard's on a MISMATCH. The local checks are the action's own
+/// (`Local::evaluate`, with the consent the page's confirmation gives). Read-only; the
+/// register's documents are read only for such a register.
+pub async fn readoption(pool: &SqlitePool, fiscal_number: &str) -> sqlx::Result<Option<Readoption>> {
+    let mode: Option<String> =
+        sqlx::query_scalar("SELECT mode FROM node_state WHERE fiscal_number = ?")
+            .bind(fiscal_number)
+            .fetch_optional(pool)
+            .await?;
+    if mode.as_deref() != Some("BLOCKED") {
+        return Ok(None);
+    }
+    let mut conn = pool.acquire().await?;
+    let local = observe(&mut conn, fiscal_number).await?;
+    let Some(BlockCause::TipMismatch {
+        dps_last_chk_id, ..
+    }) = &local.block
+    else {
+        return Ok(None);
+    };
+    let consent = AdoptOptions {
+        next_z_number: None,
+        resume_after_other_program: true,
+    };
+    let unmet = local
+        .evaluate(consent)
+        .into_iter()
+        .find_map(|line| match line.outcome {
+            CheckOutcome::WouldRefuse(refusal) => Some(refusal),
+            _ => None,
+        });
+    Ok(Some(Readoption {
+        history: History {
+            issued: local.docs.issued,
+            our_last_delivered: local.our_last_delivered.clone(),
+            tax_service_last: dps_last_chk_id.as_deref().map(bounded_word),
+        },
+        unmet,
+    }))
 }
