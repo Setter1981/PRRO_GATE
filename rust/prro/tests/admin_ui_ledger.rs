@@ -747,34 +747,6 @@ async fn a_receipt_without_change_renders_as_before_change_was_shown() {
     }
 }
 
-/// PROBE (to be reverted): print the page as rendered, in Rust-literal chunks.
-#[tokio::test]
-async fn probe_main_rendering_of_a_receipt_without_change() {
-    let ui = ui().await;
-    register(&ui.main, "OPENED").await;
-    online_doc(
-        &ui.main,
-        0x51,
-        SHIFT,
-        1,
-        "SELL",
-        Some("SFN-51"),
-        None,
-        Some(15_000),
-        &receipt_without_change(),
-    )
-    .await;
-    let cookie = login(&ui, "2101").await;
-    let page = receipt_page(&ui, &cookie, 0x51).await;
-    let chars: Vec<char> = page.chars().collect();
-    let mut out = format!("TRACE total {} bytes\n", page.len());
-    for (i, c) in chars.chunks(70).enumerate() {
-        let chunk: String = c.iter().collect();
-        out.push_str(&format!("TRACE {i:02} {chunk:?}\n"));
-    }
-    panic!("{out}");
-}
-
 /// A sale of 150,00 paid card 50,00 + cash 200,00: the cash leg stores what was handed over
 /// (200,00) and the change given from it (`rm` 100,00). The page reads «Отримано» 200,00 with
 /// «Решта: 100,00 грн» beside it — not "paid 200,00" — and the card leg gets no change line.
