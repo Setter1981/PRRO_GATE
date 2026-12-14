@@ -1523,3 +1523,188 @@ async fn a_shift_open_whose_send_never_left_keeps_the_hold() {
     );
     assert!(audit(pool, "SEND_NEVER_LEFT_ABORTED").await.is_empty());
 }
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Put a SELL document under `request_id` in `state`, resting as an offline-issued sale rests
+/// (its own offline number and code; an lnd far above the register's). Returns its id (hex).
+async fn plant_sale_doc(pool: &SqlitePool, request_id: &[u8; 16], state: &str) -> String {
+    let document_id: [u8; 16] = *RequestId::new().as_bytes();
+    sqlx::query(
+        "INSERT INTO fiscal_documents (document_id, request_id, fiscal_number, lnd, doc_type, \
+         state, backend_profile_id, transport_profile_id, fs_mode, business_ts, total_sum_kop, \
+         payload_json, payload_sha256_canonical, offline_fiscal_no, offline_dps_code) \
+         VALUES (?, ?, ?, 900, 'SELL', ?, 'b', 't', 'OFFLINE', ?, ?, ?, ?, 1, 'PLANTED-CODE')",
+    )
+    .bind(&document_id[..])
+    .bind(&request_id[..])
+    .bind(FN)
+    .bind(state)
+    .bind(OPEN_TS)
+    .bind(TOTAL_KOP)
+    .bind(SELL_PAYLOAD)
+    .bind(&[0u8; 32][..])
+    .execute(pool)
+    .await
+    .unwrap();
+    hex(&document_id)
+}
+
+/// Documents of `request_id` or its re-issue that were issued (neither aborted, refused nor
+/// cancelled).
+async fn issued_for(pool: &SqlitePool, request_id: &[u8; 16]) -> i64 {
+    let derived = fiscal_documents::reissue_request_id(request_id);
+    sqlx::query_scalar(
+        "SELECT COUNT(*) FROM fiscal_documents WHERE request_id IN (?, ?) \
+         AND state NOT IN ('ABORTED','REJECTED','CANCELLED')",
+    )
+    .bind(&request_id[..])
+    .bind(&derived[..])
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+async fn all_docs(pool: &SqlitePool) -> i64 {
+    sqlx::query_scalar("SELECT COUNT(*) FROM fiscal_documents")
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+/// The re-issue IS issued (`OFFLINE_LOCAL_ACK`) but the sub-run's answer is a failure: the
+/// original request is answered by the issued re-issue — never refused. CONSTRUCTED: the sub-run
+/// writes nothing after its offline commit, so no fault seam reaches past it; the re-issue's
+/// document is put in place first, and the smallest public entry that reaches the branch is
+/// driven — `WritePathEntry::fiscalize` over the real never-left send. The sub-run's acquire meets
+/// the issued document and refuses (`terminal_document_for_request_id`).
+#[tokio::test]
+async fn an_issued_reissue_behind_a_failed_answer_is_the_answer_never_a_refusal() {
+    let (relay, _accepted) = accept_and_close_relay().await;
+    let rig = link_rig(&format!("https://{relay}"), &[], true).await;
+    let pool = rig.app.db();
+    seed_codes(pool, 5).await;
+    rig.link.cut.store(true, Ordering::SeqCst);
+    let sale = inbox_row(pool, sell("idem-nl-6")).await;
+    let derived = fiscal_documents::reissue_request_id(&sale.request_id);
+    let planted = plant_sale_doc(pool, &derived, "OFFLINE_LOCAL_ACK").await;
+
+    let outcome = rig
+        .wp
+        .fiscalize(&sale)
+        .await
+        .expect("the issued re-issue is the answer");
+    assert_eq!(outcome.document_state, DocState::OfflineLocalAck);
+    assert_eq!(hex(outcome.document_id.as_bytes()), planted);
+    assert_eq!(
+        outcome.offline.and_then(|o| o.fiscal_no).as_deref(),
+        Some("PLANTED-CODE")
+    );
+    assert_eq!(
+        doc_state_of(pool, &sale.request_id).await.as_deref(),
+        Some("ABORTED")
+    );
+    assert_eq!(inbox_state(pool, &sale.request_id).await, "DONE");
+    assert_eq!(audit(pool, "SEND_NEVER_LEFT_REISSUED").await.len(), 1);
+    match replay(pool, sell("idem-nl-6")).await {
+        ReplayResolution::Completed(r) => {
+            assert!(r.issued_offline, "{r:?}");
+            assert_eq!(r.document_id, planted);
+        }
+        other => panic!("the replay must answer the issued re-issue, got {other:?}"),
+    }
+    assert_eq!(issued_for(pool, &sale.request_id).await, 1);
+}
+
+/// The twin: the re-issue's document is NOT issued (`ABORTED`) — the request stays refused.
+#[tokio::test]
+async fn a_reissue_that_was_not_issued_leaves_the_request_refused() {
+    let (relay, _accepted) = accept_and_close_relay().await;
+    let rig = link_rig(&format!("https://{relay}"), &[], true).await;
+    let pool = rig.app.db();
+    seed_codes(pool, 5).await;
+    rig.link.cut.store(true, Ordering::SeqCst);
+    let sale = inbox_row(pool, sell("idem-nl-7")).await;
+    let derived = fiscal_documents::reissue_request_id(&sale.request_id);
+    plant_sale_doc(pool, &derived, "ABORTED").await;
+
+    assert!(rig.wp.fiscalize(&sale).await.is_err());
+    assert_eq!(inbox_state(pool, &sale.request_id).await, "REJECTED");
+    assert!(audit(pool, "SEND_NEVER_LEFT_REISSUED").await.is_empty());
+    assert!(matches!(
+        replay(pool, sell("idem-nl-7")).await,
+        ReplayResolution::Failed(_)
+    ));
+    assert_eq!(issued_for(pool, &sale.request_id).await, 0);
+}
+
+/// A crash after the re-issue was issued, before the original request's row was closed (a
+/// trigger fails the close transaction, standing in for the crash): the first answer is still the
+/// offline receipt; the boot inbox sweep converges the original row `DONE` through the redirect —
+/// its replay answers the re-issue, nothing is minted, the ledger is clean.
+#[tokio::test]
+async fn a_crash_after_the_reissue_before_the_original_row_closed_converges_at_boot() {
+    let (relay, _accepted) = accept_and_close_relay().await;
+    let rig = link_rig(&format!("https://{relay}"), &[], true).await;
+    let pool = rig.app.db();
+    seed_codes(pool, 5).await;
+    rig.link.cut.store(true, Ordering::SeqCst);
+    sqlx::query(
+        "CREATE TRIGGER crash_before_close BEFORE UPDATE OF status ON ingress_inbox \
+         WHEN NEW.status = 'DONE' AND NEW.idempotency_key = 'idem-nl-8' \
+         BEGIN SELECT RAISE(ABORT, 'crash before the original row is closed'); END",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+
+    let sale = inbox_row(pool, sell("idem-nl-8")).await;
+    let outcome = rig
+        .wp
+        .fiscalize(&sale)
+        .await
+        .expect("the re-issue is issued");
+    assert_eq!(outcome.document_state, DocState::OfflineLocalAck);
+    // What the crash leaves: the original document aborted, its row PROCESSING, the re-issue
+    // issued (its own row PROCESSING, as every offline document's until the drain or the reaper).
+    let derived = fiscal_documents::reissue_request_id(&sale.request_id);
+    assert_eq!(
+        doc_state_of(pool, &sale.request_id).await.as_deref(),
+        Some("ABORTED")
+    );
+    assert_eq!(inbox_state(pool, &sale.request_id).await, "PROCESSING");
+    assert_eq!(
+        doc_state_of(pool, &derived).await.as_deref(),
+        Some("OFFLINE_LOCAL_ACK")
+    );
+    assert_eq!(inbox_state(pool, &derived).await, "PROCESSING");
+    assert!(audit(pool, "SEND_NEVER_LEFT_REISSUED").await.is_empty());
+    sqlx::query("DROP TRIGGER crash_before_close")
+        .execute(pool)
+        .await
+        .unwrap();
+    let docs_before = all_docs(pool).await;
+
+    let reaped = prro::services::reconciliation::inbox_reaper::sweep(pool, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        (reaped.failed_terminalised, reaped.no_doc_terminalised),
+        (0, 0),
+        "{reaped:?}"
+    );
+    assert_eq!(inbox_state(pool, &sale.request_id).await, "DONE");
+    assert_eq!(inbox_state(pool, &derived).await, "DONE");
+    assert_eq!(all_docs(pool).await, docs_before, "the sweep mints nothing");
+    match replay(pool, sell("idem-nl-8")).await {
+        ReplayResolution::Completed(r) => {
+            assert!(r.issued_offline, "{r:?}");
+            assert_eq!(r.document_id, hex(outcome.document_id.as_bytes()));
+        }
+        other => panic!("the replay must answer the re-issue, got {other:?}"),
+    }
+    assert_eq!(issued_for(pool, &sale.request_id).await, 1);
+    assert_eq!(prro::db::invariant_scan::scan(pool).await.unwrap(), vec![]);
+}

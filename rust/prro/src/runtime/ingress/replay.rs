@@ -64,7 +64,7 @@ pub(crate) fn is_accepted(state: DocState) -> bool {
 /// The states an offline-issued doc passes through in the drain AFTER
 /// `OFFLINE_LOCAL_ACK` (ACK excluded — accepted): the send intent, the wire
 /// reply, the two confirmations, and a transient hold for retry.
-fn is_offline_drain_state(state: DocState) -> bool {
+pub(crate) fn is_offline_drain_state(state: DocState) -> bool {
     matches!(
         state,
         DocState::Sending

@@ -77,6 +77,10 @@ pub(crate) mod codes {
     /// pre-inbox L1 guard but cash was consumed concurrently; fail-closed 422
     /// (same HTTP class as the pre-inbox `CASH_INSUFFICIENT` from convert.rs).
     pub const CASH_INSUFFICIENT_IN_LEASE: &str = "CASH_INSUFFICIENT_IN_LEASE";
+    /// The ingress's own row-less refusal (not carried by a `FiscalError`): a client request
+    /// whose idempotency key starts with the gateway's re-issue prefix
+    /// (`fiscal_documents::REISSUE_IDEMPOTENCY_KEY_PREFIX`) → 422, before the inbox.
+    pub const IDEMPOTENCY_KEY_RESERVED: &str = "IDEMPOTENCY_KEY_RESERVED";
 
     // ── OfflineRefused → 503 (node-mode refusals; GOING_ONLINE is retryable) ──
     pub const NODE_BLOCKED: &str = "NODE_BLOCKED";
@@ -511,6 +515,7 @@ mod tests {
             codes::Z_REPORT_BACKLOG_DRAIN_PENDING,
             codes::SIGNER_CASHIER_MISMATCH,
             codes::SHIFT_OPENER_KEY_UNAVAILABLE,
+            codes::IDEMPOTENCY_KEY_RESERVED,
         ] {
             assert_eq!(http(c), 422, "{c} must route to 422 (ShiftGuardRefused)");
         }

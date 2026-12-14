@@ -1038,7 +1038,7 @@ pub fn reissue_idempotency_key(original: &[u8; 16]) -> String {
 }
 
 /// The request's OWN document, without the re-issue redirect.
-async fn terminal_outcome_of_request(
+pub(crate) async fn terminal_outcome_of_request(
     pool: &SqlitePool,
     request_id: &[u8; 16],
 ) -> sqlx::Result<Option<TerminalOutcome>> {

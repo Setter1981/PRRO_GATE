@@ -100,7 +100,11 @@ by **sqlx** with checksum enforcement (`db/mod.rs`): the live set is `001_baseli
   copy of a document it holds with `-12` naming its own hash, and acceptance still needs the id
   from `lastChk` or the answer. M3b Pattern C adds `OFFLINE_LOCAL_ACK` (durable offline
   commit, precedes drain). Non-happy terminals: `REJECTED`, `CANCELLED`, `ERROR_RETRYABLE`,
-  `REQUIRES_MANUAL_RECONCILIATION`, `ABORTED` (post-sign refusal, never issued).
+  `REQUIRES_MANUAL_RECONCILIATION`, `ABORTED` (post-sign refusal, never issued). An online
+  sale/return/service-cash whose send provably never left (`NoResponse{LocalHandshakeFailure}`)
+  goes `SENDING → ABORTED` (register not stopped; the reservation stays `SUBMITTED_UNKNOWN`, the
+  scan accepts it only with that evidence) and the same request is re-issued offline under a
+  derived request id; replay of the original answers the re-issue.
 - Shift (M3b 9-state expansion per `docs/superpowers/specs/2026-05-17-m3b-shift-state-expansion.md`): `Created → Opening → OpenedLocalPendingDrain → Opened → ClosingLocalPendingDrain → Closing → Closed / RequiresManualReconciliation / Error`. Manual reconciliation is "ЧП из ЧП" (extremely rare per 4-year operator empirics); EscalateManual is reserved for truly unrecoverable cases. **Note (verified 2026-07-30):** the five recovery classes named in the M3b spec (AutoOfflineFallback / TechSupportEscalation / KeyRotationPending / MacReseedRecovery / TechSupportRepair) have **zero occurrences in the Rust source** — they are spec vocabulary, not shipped code. The implemented taxonomy is `RetryClass` in `services/write_path/error_routing.rs`, and an unrecognised DPS code fails **closed** (WrapperBug → `ErrorRetryable` + CRITICAL audit + node `STOP_MODE`); nothing auto-switches to offline.
 - Offline session: `OPENING → OPEN → DRAINING → CLOSED / ABORTED` (`DRAINING` replaces the earlier
   `CLOSING` naming; the CHECK now lives in `001_baseline.sql` after the 003–024 squash)

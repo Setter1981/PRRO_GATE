@@ -1993,42 +1993,35 @@ async fn reissue_never_left(
     // 3. The original request is answered by the re-issued document.
     match reissued {
         Ok(outcome) if outcome.document_state == DocState::OfflineLocalAck => {
-            let payload = serde_json::json!({
-                "request_id": hex_encode_lower(&request_id),
-                "fiscal_number": row.fiscal_number,
-                "aborted_document_id": hex_encode_lower(aborted.as_bytes()),
-                "reissue_request_id": hex_encode_lower(&derived_id),
-                "reissued_document_id": hex_encode_lower(outcome.document_id.as_bytes()),
-            })
-            .to_string();
-            let closed = with_immediate(pool, move |tx| {
-                Box::pin(async move {
-                    let done = ingress_inbox::mark_done_tx(tx, &request_id).await?;
-                    audit_log::append_tx(
-                        tx,
-                        "ingress_inbox",
-                        &hex_encode_lower(&request_id),
-                        "SEND_NEVER_LEFT_REISSUED",
-                        Severity::Warning,
-                        None,
-                        Some(&payload),
-                    )
-                    .await?;
-                    Ok::<bool, anyhow::Error>(done)
-                })
-            })
-            .await;
-            if !matches!(closed, Ok(true)) {
-                // The receipt IS issued; the original row is converged by the inbox reaper
-                // (its ledger answer is the re-issued document). Logged, not an error.
-                tracing::warn!(
-                    request_id = %hex_encode_lower(&request_id),
-                    "never-left send: re-issued, but the original inbox row was not closed DONE"
-                );
-            }
+            close_reissued(pool, row, aborted, derived_id, outcome.document_id).await;
             Ok(outcome)
         }
         other => {
+            // The sub-run's answer is not the ledger: a fault after the re-issue's offline commit
+            // leaves an ISSUED receipt behind a failed answer. The re-issue's own document decides
+            // — an issued one is the request's answer, never a refusal.
+            match fiscal_documents::terminal_outcome_of_request(pool, &derived_id).await {
+                Ok(Some(o)) if is_issued_reissue(o.state) => {
+                    let outcome = terminal_to_outcome(o, request_id)?;
+                    close_reissued(pool, row, aborted, derived_id, outcome.document_id).await;
+                    return Ok(outcome);
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    // Unknown truth: the original row stays PROCESSING and the inbox reaper
+                    // converges it from the ledger (the redirect) — never a refusal of a
+                    // receipt that may be issued.
+                    tracing::error!(
+                        request_id = %hex_encode_lower(&request_id),
+                        error = %e,
+                        "never-left send: the re-issue's document could not be read"
+                    );
+                    return Err(FiscalError::Internal {
+                        request_id,
+                        code: codes::REPLAY_LEDGER_DRIFT,
+                    });
+                }
+            }
             // Not issued offline (a refusal of the offline lane: a time budget, the close
             // reserve, …). The derived row, if still NEW, is released; the original request is
             // refused with the sub-run's own answer.
@@ -2041,6 +2034,58 @@ async fn reissue_never_left(
             terminalise_inbox(pool, row, "INLINE_SEND_NEVER_LEFT_REFUSED", code).await?;
             Err(retarget(fe, request_id))
         }
+    }
+}
+
+/// Is the re-issue's document ISSUED: accepted (`OFFLINE_LOCAL_ACK` / `ACK`) or on its way
+/// through the drain — the same states the replay answers as completed.
+fn is_issued_reissue(state: DocState) -> bool {
+    crate::runtime::ingress::replay::is_accepted(state)
+        || crate::runtime::ingress::replay::is_offline_drain_state(state)
+}
+
+/// Close the original request of a send that never left: its inbox row `DONE`, audited
+/// `SEND_NEVER_LEFT_REISSUED`, in one transaction. Best-effort: the receipt IS issued, so a
+/// failure is logged and the inbox reaper converges the row (its ledger answer is the re-issued
+/// document, `terminal_outcome_by_request_id`'s redirect).
+async fn close_reissued(
+    pool: &SqlitePool,
+    row: &InboxRow,
+    aborted: DocumentId,
+    derived_id: [u8; 16],
+    reissued: DocumentId,
+) {
+    let request_id = row.request_id;
+    let payload = serde_json::json!({
+        "request_id": hex_encode_lower(&request_id),
+        "fiscal_number": row.fiscal_number,
+        "aborted_document_id": hex_encode_lower(aborted.as_bytes()),
+        "reissue_request_id": hex_encode_lower(&derived_id),
+        "reissued_document_id": hex_encode_lower(reissued.as_bytes()),
+    })
+    .to_string();
+    let closed = with_immediate(pool, move |tx| {
+        Box::pin(async move {
+            let done = ingress_inbox::mark_done_tx(tx, &request_id).await?;
+            audit_log::append_tx(
+                tx,
+                "ingress_inbox",
+                &hex_encode_lower(&request_id),
+                "SEND_NEVER_LEFT_REISSUED",
+                Severity::Warning,
+                None,
+                Some(&payload),
+            )
+            .await?;
+            Ok::<bool, anyhow::Error>(done)
+        })
+    })
+    .await;
+    if !matches!(closed, Ok(true)) {
+        tracing::warn!(
+            request_id = %hex_encode_lower(&request_id),
+            "never-left send: re-issued, but the original inbox row was not closed DONE"
+        );
     }
 }
 
