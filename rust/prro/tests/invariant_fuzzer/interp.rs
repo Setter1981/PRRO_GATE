@@ -2901,6 +2901,89 @@ async fn let_the_resend_window_pass(pool: &SqlitePool) {
     .unwrap();
 }
 
+/// Lost answer — the simulated tax server as the held resolver meets it.  The fuzzer signs every
+/// document as the constant `RECOVERED-CMS` (`det_signing_ctx`), which carries no content, while
+/// the real server's `lastChk` returns its latest check WITH the signed XML it received (an
+/// attached CMS) — the resolver's only evidence (`held_resolution::decide`).  So `lastChk` here is
+/// the server's latest check (its id as the server gave it) with the content of the document the
+/// server holds as its tip, wrapped as the gateway signs (`attached_cms` over that document's
+/// stored `PAYLOAD_XML`, whose sha256 is its `unsigned_xml_sha256`).  A latest check that already
+/// carries content (a code request, signed with `attached_signing_ctx`) passes through as it is;
+/// a tip no document carries (a declared foreign tip) leaves the constant — unreadable, and the
+/// resolver keeps the hold.  Every other call goes to the simulated server unchanged.
+struct ServerWithContent<'a> {
+    inner: &'a ScriptedDps,
+    pool: SqlitePool,
+    fiscal_number: String,
+}
+
+#[async_trait::async_trait]
+impl prro::transports::dps::channel::DpsChannel for ServerWithContent<'_> {
+    async fn send_chk(
+        &self,
+        envelope: prro::transports::dps::dto::CheckEnvelope,
+    ) -> Result<CheckAck, DpsError> {
+        self.inner.send_chk(envelope).await
+    }
+    async fn send_chk_observed(
+        &self,
+        envelope: prro::transports::dps::dto::CheckEnvelope,
+    ) -> (
+        Result<CheckAck, DpsError>,
+        prro::transports::dps::raw_reply::RawSendObservation,
+    ) {
+        self.inner.send_chk_observed(envelope).await
+    }
+    async fn last_chk(&self, fn_sign: &CheckSignBlob) -> Result<CheckAck, DpsError> {
+        let mut ack = self.inner.last_chk(fn_sign).await?;
+        if prro_crypto::cms::signed_data::extract_econtent(&ack.data_sign).is_ok() {
+            return Ok(ack);
+        }
+        let tip = PeerLedger::lookup(&self.pool, &self.fiscal_number).and_then(|p| p.tip());
+        if let Some(tip) = tip {
+            let xml: Option<Vec<u8>> = sqlx::query_scalar(
+                "SELECT df.content FROM document_files df \
+                 JOIN fiscal_documents fd ON fd.document_id = df.document_id \
+                 WHERE fd.fiscal_number = ? AND fd.unsigned_xml_sha256 = ? \
+                   AND df.kind = 'PAYLOAD_XML' LIMIT 1",
+            )
+            .bind(&self.fiscal_number)
+            .bind(&tip)
+            .fetch_optional(&self.pool)
+            .await
+            .unwrap();
+            if let Some(xml) = xml {
+                ack.data_sign = crate::attached_crypto::attached_cms(&xml);
+            }
+        }
+        Ok(ack)
+    }
+    async fn ping(
+        &self,
+        envelope: prro::transports::dps::dto::CheckEnvelope,
+    ) -> Result<CheckAck, DpsError> {
+        self.inner.ping(envelope).await
+    }
+    async fn status_rro(
+        &self,
+        fn_sign: &CheckSignBlob,
+    ) -> Result<prro::transports::dps::dto::StatusSnapshot, DpsError> {
+        self.inner.status_rro(fn_sign).await
+    }
+    async fn info_rro(
+        &self,
+        fn_sign: &CheckSignBlob,
+    ) -> Result<prro::transports::dps::dto::RroInfo, DpsError> {
+        self.inner.info_rro(fn_sign).await
+    }
+    async fn ask_offline_codes(
+        &self,
+        envelope: prro::transports::dps::dto::CheckEnvelope,
+    ) -> Result<prro::transports::dps::dto::OfflineCodesResponse, DpsError> {
+        self.inner.ask_offline_codes(envelope).await
+    }
+}
+
 /// Lost answer (audit row 10, F10) — ONE pass of the held resolver, through production's own
 /// entry (`App::resolve_held_for_fn`, under the register's write lease, slice E1a #502):
 /// `lastChk` answered by the simulated tax server from what it really holds; a resend only when
@@ -2915,8 +2998,13 @@ async fn held_resolve(ctx: &mut FuzzCtx, script: &DpsScript) -> RealOutcome {
         load_script(&dps, &DpsScript(vec![*first]));
     }
     let sends_before = ctx.send_calls();
+    let server = ServerWithContent {
+        inner: &dps,
+        pool: ctx.pool.clone(),
+        fiscal_number: ctx.fn_id().to_string(),
+    };
     let view = prro::services::reconciliation::RuntimeView {
-        dps: &dps,
+        dps: &server,
         signing_ctx: &ctx.sign_ctx,
         fn_sign: &ctx.fn_sign,
     };
@@ -2931,7 +3019,9 @@ async fn held_resolve(ctx: &mut FuzzCtx, script: &DpsScript) -> RealOutcome {
         Ok(Some(r)) => {
             let what = match &r.outcome {
                 HeldOutcome::Accepted { .. } => "accepted".to_string(),
-                HeldOutcome::Kept(reason) => format!("kept ({})", variant_of(&format!("{reason:?}"))),
+                HeldOutcome::Kept(reason) => {
+                    format!("kept ({})", variant_of(&format!("{reason:?}")))
+                }
                 HeldOutcome::NotEligible { .. } => "not eligible".to_string(),
                 HeldOutcome::Refused { .. } => "refused".to_string(),
             };

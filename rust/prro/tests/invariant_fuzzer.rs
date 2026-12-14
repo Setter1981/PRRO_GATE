@@ -6084,7 +6084,6 @@ struct HoldFacts {
 
 /// The register's resolvable hold, if one rests (see [`HoldFacts`]).
 async fn resolvable_hold(ctx: &interp::FuzzCtx) -> Option<HoldFacts> {
-    use sha2::Digest as _;
     #[allow(clippy::type_complexity)]
     let row: Option<(String, i64, String, bool, Option<Vec<u8>>)> = sqlx::query_as(&format!(
         "SELECT lower(hex(fd.document_id)), fd.lnd, fd.doc_type, fd.offline_fiscal_no IS NULL, \
@@ -6097,10 +6096,12 @@ async fn resolvable_hold(ctx: &interp::FuzzCtx) -> Option<HoldFacts> {
     .expect("read the resolvable hold");
     let (doc, lnd, doc_type, online, prev) = row?;
     let (sends, issues) = oracle::wire_log(&ctx.pool, ctx.fn_id()).unwrap_or_default();
-    let shown = common::scripted_dps::PeerLedger::lookup(&ctx.pool, ctx.fn_id())
-        .and_then(|peer| peer.latest_check())
-        .and_then(|check| prro_crypto::cms::signed_data::extract_econtent(&check.data_sign).ok())
-        .map(|content| sha2::Sha256::digest(&content).to_vec());
+    // The server's latest check is the document (or code request) it holds as its tip — what
+    // its `lastChk` shows (the resolver's view of it, `interp::ServerWithContent`).
+    let peer = common::scripted_dps::PeerLedger::lookup(&ctx.pool, ctx.fn_id());
+    let shown = peer
+        .filter(|p| p.latest_check().is_some())
+        .and_then(|p| p.tip());
     Some(HoldFacts {
         sends: sends
             .iter()
@@ -6166,22 +6167,34 @@ async fn held_resolve_checks(
          {state:?}) answered {real:?}",
         h.lnd, h.doc_type, h.online, h.sends, h.issued, h.predecessor_shown
     );
-    assert!(sent <= h.sends + 1, "1. more than one send in a pass — {label}");
+    assert!(
+        sent <= h.sends + 1,
+        "1. more than one send in a pass — {label}"
+    );
     assert!(
         sent as i64 <= max,
         "1. more than {max} wire attempts for one document — {label}"
     );
     if !h.online {
-        assert_eq!(sent, h.sends, "2. an offline-origin document sent again — {label}");
+        assert_eq!(
+            sent, h.sends,
+            "2. an offline-origin document sent again — {label}"
+        );
     }
     if accepted {
-        assert!(issued, "3. accepted a document the server does not hold — {label}");
+        assert!(
+            issued,
+            "3. accepted a document the server does not hold — {label}"
+        );
     }
     if !h.online {
         return;
     }
     if h.issued {
-        assert_eq!(sent, h.sends, "4. sent again a document the server holds — {label}");
+        assert_eq!(
+            sent, h.sends,
+            "4. sent again a document the server holds — {label}"
+        );
         assert_eq!(
             state,
             Some(DocState::Ack),
@@ -11710,11 +11723,18 @@ fn lost_answer_not_taken_is_sent_again_byte_identical_and_accepted() {
         .await;
         let (sends, ids) = lost_wire_of(&ctx, 2).await;
         assert_eq!(sends.len(), 2, "the first send and one resend");
-        assert_eq!(sends[0], sends[1], "the resend carries the same signed bytes");
+        assert_eq!(
+            sends[0], sends[1],
+            "the resend carries the same signed bytes"
+        );
         assert_eq!(ids, 1, "one fiscal id");
         let ledger = ctx.read_ledger().await;
         assert_eq!(ledger.get(&2), Some(&DocState::Ack));
-        assert_eq!(ledger.get(&3), Some(&DocState::Ack), "the register sells again");
+        assert_eq!(
+            ledger.get(&3),
+            Some(&DocState::Ack),
+            "the register sells again"
+        );
     });
 }
 
