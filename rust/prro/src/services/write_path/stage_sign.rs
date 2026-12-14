@@ -5,7 +5,7 @@
 //! spec at `docs/superpowers/specs/2026-05-09-m3a-w6-stage3-sign-design.md`.
 //!
 //! Four sub-stages:
-//! 1. **3-PRE-READ** — pool read of `fiscal_number_config` for tax_number.
+//! 1. **3-PRE-READ** — pool read of `fiscal_number_config` for the header's TN.
 //!    Not part of the chain-pinning invariant; kept out of the write tx.
 //! 2. **3-PRE** — short `with_immediate` envelope.  State gate
 //!    (`state == Prepared` else `SignError::StateConflict`) → pin-or-
@@ -246,10 +246,11 @@ pub async fn run(
 
     // ─── Stage 3-PRE-READ ─────────────────────────────────────────────
     //
-    // tax_number is config-table data; not part of chain-pinning.  Pool
-    // read keeps the 3-PRE write tx minimal.
+    // The header's TN is config-table data; not part of chain-pinning.  Pool
+    // read keeps the 3-PRE write tx minimal.  The VAT payer number when set,
+    // else the tax number (`fiscal_number_config::header_tn`).
     let tax_number = match fn_config::get(pool, &fn_id).await? {
-        Some(c) => c.tax_number,
+        Some(c) => c.header_tn().to_string(),
         None => return Err(SignError::FnConfigMissing { fn_id }),
     };
 

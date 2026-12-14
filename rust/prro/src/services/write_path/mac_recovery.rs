@@ -258,7 +258,8 @@ async fn read_recovery_inputs(
         .await
         .map_err(StageSendError::Db)?
     {
-        Some(c) => c.tax_number,
+        // The same header TN as the first signing (`fiscal_number_config::header_tn`).
+        Some(c) => c.header_tn().to_string(),
         None => {
             return Err(StageSendError::FnConfigMissingForRecovery {
                 fn_id,

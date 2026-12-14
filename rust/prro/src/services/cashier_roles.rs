@@ -17,6 +17,9 @@
 //! Fail-safe by construction: an operator the service does not list, a register the service
 //! has not answered for yet, a cashier with no row — all are ordinary cashiers. When the
 //! service cannot be asked the cache is left as it is.
+//!
+//! The same answer's VAT payer number (`pn`) is compared with the register's setting
+//! ([`crate::services::vat_number_check`]) — recorded and shown, never applied.
 
 use sqlx::SqlitePool;
 
@@ -90,5 +93,19 @@ pub async fn refresh_for_register(
         });
     }
     roles_repo::replace_for_register(pool, fiscal_number, &roles).await?;
+
+    // The same answer carries the VAT payer number the service holds for the register: a
+    // difference from the settings is recorded (once per change) and shown, never applied.
+    if let Err(e) =
+        crate::services::vat_number_check::note_tax_service_number(pool, fiscal_number, &info.pn)
+            .await
+    {
+        tracing::warn!(
+            target: "prro::cashier_roles",
+            fiscal_number,
+            error = %e,
+            "VAT payer number check: could not record the comparison"
+        );
+    }
     Ok(refreshed)
 }
