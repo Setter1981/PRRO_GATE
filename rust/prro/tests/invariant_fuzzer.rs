@@ -42,6 +42,10 @@ mod tip_guard;
 // model and the interpreter were CS-1 frozen (see the module docs; released 2026-12-13).
 #[path = "invariant_fuzzer/slice3.rs"]
 mod slice3;
+// The reality lane: several registers on one simulated tax server with every live rule on, four
+// cashiers, closed-shift starts (audit 2026-12-13, slice items 4 and 5(a)).
+#[path = "invariant_fuzzer/reality.rs"]
+mod reality;
 
 use slice3::S3Op;
 
@@ -10343,4 +10347,703 @@ fn seed_97c93c05_sent_sale_then_ambiguous_code_request_then_start_then_z() {
         ],
         false,
     );
+}
+
+// ── The reality lane (audit 2026-12-13): N registers, 4 cashiers, the realistic tax server ──
+
+/// One register of the reality lane: its interpreter ctx, the core and slice-3 models, and the
+/// lane's own facts about it.
+struct RealityReg {
+    ctx: interp::FuzzCtx,
+    model: RefModel,
+    s3: slice3::S3Model,
+    real: reality::RegReality,
+}
+
+/// What a reality case left: the registers (for a directed pin to inspect) and every refusal the
+/// simulated tax server gave, in order.
+struct RealityRun {
+    regs: Vec<RealityReg>,
+    refusals: Vec<String>,
+    /// Every step's plan, by [`reality::Plan::label`].
+    plans: Vec<&'static str>,
+}
+
+/// The register count of the generative lane: 3 (operator decision), `REALITY_REGISTERS` for a
+/// night run (2..=9).
+fn reality_registers() -> usize {
+    std::env::var("REALITY_REGISTERS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .filter(|n: &usize| (2..=9).contains(n))
+        .unwrap_or(3)
+}
+
+/// `n` registers on ONE App / database and ONE simulated tax server (every rule on, one shared
+/// key registry): each with the four cashiers (its primary first), their roles, offline codes,
+/// the registers' keys loaded by production's registry over recording keys, and its start — a
+/// shift open by the start's cashier on both sides, or no shift at all.
+async fn reality_fixture(
+    n: usize,
+    starts: &[Option<u8>],
+) -> (
+    Vec<RealityReg>,
+    reality::ServerWorld,
+    common::scripted_dps::SignatureBook,
+) {
+    assert!(
+        (1..=9).contains(&n),
+        "the reality lane runs 1..=9 registers"
+    );
+    let starts = reality::effective_starts(starts, n);
+    let book = reality::new_book();
+    let keys = common::scripted_dps::KeyShiftRegistry::new();
+    let mut ctxs: Vec<interp::FuzzCtx> = Vec::with_capacity(n);
+    for (r, start) in starts.iter().enumerate() {
+        let fn_id = reality::register_fn(r);
+        let ctx = match (r, start) {
+            (0, Some(_)) => interp::FuzzCtx::new_online_open_shift().await,
+            (0, None) => interp::FuzzCtx::new_online_closed_shift().await,
+            (_, Some(_)) => ctxs[0].sibling_online_open_shift(&fn_id).await,
+            (_, None) => ctxs[0].sibling_online_closed_shift(&fn_id).await,
+        };
+        assert_eq!(ctx.fn_id(), fn_id, "the reality lane's register numbering");
+        reality::seed_register(&ctx, r).await;
+        ctxs.push(ctx);
+    }
+    let registry = reality::load_registry(&ctxs[0], &book).await;
+    let mut world = reality::ServerWorld {
+        fns: (0..n).map(reality::register_fn).collect(),
+        regs: vec![reality::ServerReg::default(); n],
+        holders: Default::default(),
+    };
+    let mut regs = Vec::with_capacity(n);
+    for (r, (mut ctx, start)) in ctxs.into_iter().zip(starts.iter().copied()).enumerate() {
+        let fn_id = reality::register_fn(r);
+        let primary = reality::primary_of(r);
+        ctx.set_register_keys(std::sync::Arc::clone(&registry));
+        if let Some(opener) = start {
+            reality::seed_opener(&ctx, opener).await;
+            world.take(r, reality::DocKind::ShiftOpen, opener);
+        }
+        reality::realistic_server(&ctx, &keys, &book, primary, start);
+        let mut model = match start {
+            Some(_) => RefModel::new_online_open_shift(),
+            None => RefModel::new_online_closed_shift(),
+        }
+        .for_fn(&fn_id);
+        model.codes_issued = reality::REALITY_CODES;
+        let mut s3 = slice3::S3Model::for_session(None);
+        s3.roles = reality::CASHIERS
+            .iter()
+            .map(|c| (c.to_string(), reality::is_senior(c)))
+            .collect();
+        slice3::enable_tax_service_session_rule(&ctx, &mut s3);
+        let real = reality::RegReality {
+            fn_id,
+            primary,
+            opener: start.map(str::to_string),
+            offline_docs: Default::default(),
+        };
+        regs.push(RealityReg {
+            ctx,
+            model,
+            s3,
+            real,
+        });
+    }
+    (regs, world, book)
+}
+
+/// Run a reality case: every step under the full per-op stack, the cross-register mint-bleed
+/// check around it, then the two-phase terminal (settle every register, one whole-DB scan).
+async fn run_reality(case: &reality::RealityCase, n: usize) -> RealityRun {
+    let (mut regs, mut world, book) = reality_fixture(n, &case.0).await;
+    let mut st = CrashState::default();
+    let mut refusals = Vec::new();
+    let mut plans = Vec::new();
+    for op in &case.1 {
+        let r = op.reg(n);
+        let mut bystanders = Vec::with_capacity(n);
+        for (j, reg) in regs.iter().enumerate() {
+            if j != r {
+                bystanders.push((j, reg.ctx.observed_doc_count().await));
+            }
+        }
+        let plan = reality_step(
+            &mut regs[r],
+            &mut world,
+            &book,
+            r,
+            op,
+            &mut st,
+            &mut refusals,
+        )
+        .await;
+        plans.push(plan);
+        for (j, before) in bystanders {
+            assert_eq!(
+                regs[j].ctx.observed_doc_count().await,
+                before,
+                "cross-register mint bleed: {op:?} on register {r} changed register {j}'s \
+                 document count"
+            );
+        }
+    }
+    let mut outcomes = Vec::with_capacity(n);
+    for reg in regs.iter_mut() {
+        reg.ctx
+            .set_sign_ctx(reality::signing_ctx(&book, reg.real.primary));
+        outcomes.push(settle_phase(&mut reg.ctx, st.pending_crash).await);
+    }
+    let mut any_artifact = false;
+    for (reg, outcome) in regs.iter_mut().zip(outcomes) {
+        let verdict = terminal_local_checks(&mut reg.ctx, outcome).await;
+        any_artifact |= matches!(verdict, TerminalVerdict::ArtifactNoResend);
+    }
+    terminal_scan(&regs[0].ctx.pool, any_artifact).await;
+    RealityRun {
+        regs,
+        refusals,
+        plans,
+    }
+}
+
+/// ONE reality step: the acting cashier and key, the model's plan (the gateway's own refusals and
+/// the server's verdict on whatever the step puts on the wire), the run under the full per-op
+/// stack, then the server's real refusals against the predicted ones and the model's server
+/// mirror moved by what the server took.
+async fn reality_step(
+    reg: &mut RealityReg,
+    world: &mut reality::ServerWorld,
+    book: &common::scripted_dps::SignatureBook,
+    r: usize,
+    op: &reality::ROp,
+    st: &mut CrashState,
+    log: &mut Vec<String>,
+) -> &'static str {
+    let who = match op {
+        reality::ROp::Doc { who, .. } => reg.real.resolve(*who),
+        _ => reg.real.primary.to_string(),
+    };
+    reg.ctx.set_cashier(&who);
+    // A request is signed with its cashier's key (the production binding's `signer_for`); the
+    // drain with the primary's (production's drain signing context — the END's key).
+    reg.ctx.set_sign_ctx(reality::signing_ctx(book, &who));
+    let plan = reality::plan(world, r, &reg.real, &reg.model, &reg.s3, op, &who);
+    let label = format!("reality {op:?} on register {r} by {who} (plan {plan:?})");
+    let peer = common::scripted_dps::PeerLedger::lookup(&reg.ctx.pool, reg.ctx.fn_id())
+        .expect("the register's simulated tax server");
+    let stale = peer.take_rule_refusals();
+    assert!(
+        stale.is_empty(),
+        "reality lane: refusals given outside any step: {stale:?}"
+    );
+    let expected: Vec<String> = match &plan {
+        reality::Plan::Skip(_) => return plan.label(),
+        reality::Plan::Refused { op, code } => {
+            reality_refused(reg, op, *code, st, &label).await;
+            Vec::new()
+        }
+        reality::Plan::Core {
+            op: step,
+            kind,
+            wire,
+        } => {
+            let docs_before = reg.model.docs.clone();
+            let had_begin = reg.model.session_has_begin;
+            let open_before = reality::locally_open(&reg.model);
+            let opener_before = reg.real.opener.clone();
+            let _ = s3_step(&mut reg.ctx, &mut reg.model, &mut reg.s3, step, st).await;
+            if let Some((kind, signer, None)) = wire {
+                world.take(r, *kind, signer);
+                if *kind == reality::DocKind::ShiftOpen {
+                    reg.real.opener = Some(signer.clone());
+                }
+            }
+            reg.real.note_offline_docs(
+                &docs_before,
+                &reg.model,
+                had_begin,
+                open_before,
+                opener_before,
+                *kind,
+                &who,
+            );
+            wire.iter().filter_map(|(_, _, v)| v.clone()).collect()
+        }
+        reality::Plan::Drain {
+            cohort,
+            end_signer,
+            halt,
+        } => {
+            reg.ctx
+                .set_sign_ctx(reality::signing_ctx(book, reg.real.primary));
+            match halt {
+                None => {
+                    let step = S3Op::Core(Op::GoOnline(DpsScript::ack_path()));
+                    let _ = s3_step(&mut reg.ctx, &mut reg.model, &mut reg.s3, &step, st).await;
+                    for (_, kind, signer) in cohort {
+                        world.take(r, *kind, signer);
+                    }
+                    if let Some(signer) = end_signer {
+                        world.take(r, reality::DocKind::End, signer);
+                    }
+                    Vec::new()
+                }
+                Some((0, refusal)) => {
+                    let step = S3Op::Core(Op::GoOnline(DpsScript::send_then_reject()));
+                    let _ = s3_step(&mut reg.ctx, &mut reg.model, &mut reg.s3, &step, st).await;
+                    vec![refusal.clone()]
+                }
+                Some((i, refusal)) => {
+                    reality_drain_halts(reg, cohort, *i, st, &label).await;
+                    for (_, kind, signer) in &cohort[..*i] {
+                        world.take(r, *kind, signer);
+                    }
+                    vec![refusal.clone()]
+                }
+            }
+        }
+    };
+    let got = peer.take_rule_refusals();
+    assert_eq!(
+        got, expected,
+        "reality lane on {label}: the simulated tax server refused (left), the model predicted \
+         (right)"
+    );
+    log.extend(got);
+    plan.label()
+}
+
+/// A step the gateway refuses before anything is minted (#514's signer check, the shift-close
+/// role check, a Z on a shift in manual reconciliation): the answer names `code`, and nothing
+/// moves — no document, no local number, no seed, no code, no send.
+async fn reality_refused(
+    reg: &mut RealityReg,
+    op: &Op,
+    code: Option<&str>,
+    st: &mut CrashState,
+    label: &str,
+) {
+    let ctx = &mut reg.ctx;
+    let prior_tip = ctx.read_seed().await;
+    let docs = ctx.observed_doc_count().await;
+    let next_lnd = ctx.read_next_lnd().await;
+    let codes = ctx.consumed_codes_count().await;
+    let sends = ctx.send_calls();
+    let real = interp::run_op(ctx, op).await;
+    let refused = match (&real, code) {
+        (interp::RealOutcome::Refused(answer), Some(code)) => answer.contains(code),
+        (interp::RealOutcome::Refused(_), None) => true,
+        _ => false,
+    };
+    assert!(
+        refused,
+        "reality lane on {label}: the model expects the gateway to refuse ({code:?}) before \
+         minting anything, but it answered {real:?}"
+    );
+    assert_eq!(
+        ctx.observed_doc_count().await,
+        docs,
+        "{label}: minted a document"
+    );
+    assert_eq!(
+        ctx.read_next_lnd().await,
+        next_lnd,
+        "{label}: took a local number"
+    );
+    assert_eq!(
+        ctx.read_seed().await,
+        prior_tip,
+        "{label}: moved the chain seed"
+    );
+    assert_eq!(
+        ctx.consumed_codes_count().await,
+        codes,
+        "{label}: took an offline code"
+    );
+    assert_eq!(ctx.send_calls(), sends, "{label}: reached the tax service");
+    ext_postlude(
+        ctx,
+        &mut reg.model,
+        st,
+        label,
+        oracle::OpClass::ExpectedNoMutation,
+    )
+    .await;
+    reg.s3.observe(&reg.model);
+}
+
+/// A drain the server refuses part-way, at cohort document `i > 0` (the core model's drain arms
+/// know a refusal of the HEAD document only). Predicted from the same facts as the head-refusal
+/// arm (`RefModel::drain_backlog`, `[Reject]`): every document before `i` accepted (`ACK`, the
+/// server's tip on the last of them), document `i` held `SENDING`, the rest untouched
+/// (`OFFLINE_LOCAL_ACK`), the shift in manual reconciliation, the node in `STOP_MODE`. Checked
+/// against the ledger, then the models are re-grounded in it (the fault re-sync) and the per-op
+/// oracle tail runs.
+async fn reality_drain_halts(
+    reg: &mut RealityReg,
+    cohort: &[(i64, reality::DocKind, String)],
+    i: usize,
+    st: &mut CrashState,
+    label: &str,
+) {
+    let ctx = &mut reg.ctx;
+    let _ = interp::run_op(ctx, &Op::GoOnline(DpsScript::ack_path())).await;
+    let ledger = ctx.read_ledger().await;
+    for (j, (lnd, kind, signer)) in cohort.iter().enumerate() {
+        let want = match j.cmp(&i) {
+            std::cmp::Ordering::Less => DocState::Ack,
+            std::cmp::Ordering::Equal => DocState::Sending,
+            std::cmp::Ordering::Greater => DocState::OfflineLocalAck,
+        };
+        assert_eq!(
+            ledger.get(lnd),
+            Some(&want),
+            "reality lane on {label}: cohort document {j} (lnd {lnd}, {kind:?} by {signer}) of a \
+             drain the server refuses at {i}"
+        );
+    }
+    assert_eq!(
+        ctx.read_node_mode().await,
+        NodeMode::StopMode,
+        "reality lane on {label}: a drain refusal halts the node"
+    );
+    assert_eq!(
+        ctx.read_shift_state().await,
+        ShiftState::RequiresManualReconciliation,
+        "reality lane on {label}: a drain refusal sends the shift to manual reconciliation"
+    );
+    assert_eq!(
+        ctx.peer_tip_class().await,
+        interp::RealTipClass::Doc(cohort[i - 1].0),
+        "reality lane on {label}: the server's tip is the last document it took"
+    );
+    reg.model.adopt_fault_deferred(&ctx.pool).await;
+    if let Some(hex) = reg.s3.session_hex.clone() {
+        reg.model.session_has_begin = slice3::boundary_issued(ctx, &hex, false).await;
+        reg.model.session_has_end = slice3::boundary_issued(ctx, &hex, true).await;
+    }
+    let peer_now = as_model_tip(ctx.peer_tip_class().await);
+    let peer_saw = ctx.peer_has_seen(ctx.read_seed().await.as_deref());
+    reg.model.sync_peer_tip(peer_now, peer_saw);
+    s3_hand_over_peer_identity(ctx, &mut reg.model).await;
+    ext_postlude(
+        ctx,
+        &mut reg.model,
+        st,
+        label,
+        oracle::OpClass::FaultOrRecovery,
+    )
+    .await;
+    reg.s3.observe(&reg.model);
+}
+
+fn drive_reality(case: &reality::RealityCase, n: usize) -> Vec<String> {
+    s3_rt().block_on(async { run_reality(case, n).await.refusals })
+}
+
+proptest! {
+    // The reality lane — its OWN regression file (its seeds decode through `reality::case`).
+    #![proptest_config(ProptestConfig {
+        cases: fuzz_cases(),
+        failure_persistence: Some(Box::new(FileFailurePersistence::Direct(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/invariant_fuzzer.reality.regressions"
+        )))),
+        ..ProptestConfig::default()
+    })]
+
+    /// Three registers (`REALITY_REGISTERS` for a night run), four cashiers, the realistic tax
+    /// server: shift opens, sales / returns / service cash and Z by the opener and by others,
+    /// offline sessions and their drains, from closed and open starts.
+    #[test]
+    fn harness_reality(case in reality::case()) {
+        let _ = drive_reality(&case, reality_registers());
+    }
+}
+
+fn rdoc(reg: u8, kind: reality::RKind, who: reality::Who) -> reality::ROp {
+    reality::ROp::Doc { reg, kind, who }
+}
+
+/// The type of every document of the register, in lnd order, with its state.
+async fn reality_ledger(ctx: &interp::FuzzCtx) -> Vec<(String, String)> {
+    sqlx::query_as(
+        "SELECT doc_type, state FROM fiscal_documents WHERE fiscal_number = ? ORDER BY lnd",
+    )
+    .bind(ctx.fn_id())
+    .fetch_all(&ctx.pool)
+    .await
+    .unwrap()
+}
+
+/// The generator reaches every step kind, both who-forms and both starts.
+#[test]
+fn reality_generator_emits_every_step_and_start() {
+    let mut runner = TestRunner::deterministic();
+    let strat = reality::case();
+    let mut seen = std::collections::BTreeSet::new();
+    for _ in 0..256 {
+        let (starts, ops) = strat.new_tree(&mut runner).unwrap().current();
+        for s in starts.iter().take(3) {
+            seen.insert(if s.is_some() {
+                "open start"
+            } else {
+                "closed start"
+            });
+        }
+        for op in ops {
+            let step = match op {
+                reality::ROp::Doc { kind, who, .. } => {
+                    seen.insert(match who {
+                        reality::Who::Opener => "by the opener",
+                        reality::Who::Cashier(_) => "by a named cashier",
+                    });
+                    match kind {
+                        reality::RKind::Open => "open",
+                        reality::RKind::Sell => "sell",
+                        reality::RKind::Return => "return",
+                        reality::RKind::ServiceIn => "service in",
+                        reality::RKind::ServiceOut => "service out",
+                        reality::RKind::Z => "z",
+                    }
+                }
+                reality::ROp::GoOffline { .. } => "go offline",
+                reality::ROp::GoOnline { .. } => "go online",
+            };
+            seen.insert(step);
+        }
+    }
+    assert_eq!(seen.len(), 12, "every step and start drawn: {seen:?}");
+}
+
+/// The generative lane meets what it exists for: within a deterministic batch of cases the
+/// server's cross-register refusal and its one-signer refusal (the E40 lock) both happen, and
+/// the gateway's own refusals and whole drains are planned (a lane that never meets a rule gives
+/// its prediction no teeth).
+#[test]
+fn reality_lane_meets_the_servers_refusals_and_the_gateways() {
+    let mut runner = TestRunner::deterministic();
+    let strat = reality::case();
+    let mut refusals: std::collections::BTreeMap<String, usize> = Default::default();
+    let mut plans: std::collections::BTreeMap<&'static str, usize> = Default::default();
+    s3_rt().block_on(async {
+        for _ in 0..128 {
+            let case = strat.new_tree(&mut runner).unwrap().current();
+            let run = run_reality(&case, 3).await;
+            for r in run.refusals {
+                let key = r.split(" fn ").next().unwrap_or_default().to_string();
+                *refusals.entry(key).or_default() += 1;
+            }
+            for p in run.plans {
+                *plans.entry(p).or_default() += 1;
+            }
+        }
+    });
+    for (what, n) in &refusals {
+        eprintln!("TRACE reality lane coverage: refusal {what} x{n}");
+    }
+    for (what, n) in &plans {
+        eprintln!("TRACE reality lane coverage: plan {what} x{n}");
+    }
+    let met = |k: &str| refusals.keys().any(|r| r.contains(k));
+    assert!(
+        met("this key opens a shift on another device")
+            && met("there can be only one signatory within a shift")
+            && [
+                "refused: not the opener",
+                "refused: the close rule",
+                "drain taken whole",
+                "online document the server refuses",
+            ]
+            .iter()
+            .all(|p| plans.contains_key(p)),
+        "the reality lane's batch met refusals {refusals:?} and plans {plans:?}"
+    );
+}
+
+/// E40 through the gateway — KNOWN DEFECT, pinned as the server behaves (see
+/// `reality::END_SIGNED_BY_PRIMARY`). Register 0's primary is a senior cashier; an ordinary
+/// cashier opened the shift. An offline sale, the drain: the BEGIN and the sale are the opener's
+/// (the BEGIN by production's choice of key, #514), the END the PRIMARY's — accepted, and from then
+/// the server takes the primary as the shift's signer: the opener's next online sale is refused
+/// `-2 "there can be only one signatory within a shift"` (the gateway's own check passes it: the
+/// opener IS the opener). The opener's Z is still accepted and closes the shift.
+#[test]
+fn reality_e40_the_primarys_end_locks_the_openers_sales_until_the_z() {
+    use reality::{RKind, Who};
+    s3_rt().block_on(async {
+        let case = (
+            vec![Some(2)],
+            vec![
+                reality::ROp::GoOffline { reg: 0 },
+                rdoc(0, RKind::Sell, Who::Opener),
+                reality::ROp::GoOnline { reg: 0 },
+                rdoc(0, RKind::Sell, Who::Opener),
+                rdoc(0, RKind::Z, Who::Opener),
+            ],
+        );
+        let run = run_reality(&case, 1).await;
+        assert_eq!(
+            run.refusals,
+            vec!["-2:there can be only one signatory within a shift".to_string()]
+        );
+        let ledger = reality_ledger(&run.regs[0].ctx).await;
+        let pairs: Vec<(&str, &str)> = ledger
+            .iter()
+            .map(|(t, s)| (t.as_str(), s.as_str()))
+            .collect();
+        assert_eq!(
+            pairs,
+            vec![
+                ("OFFLINE_SESSION_BEGIN", "ACK"),
+                ("SELL", "ACK"),
+                ("OFFLINE_SESSION_END", "ACK"),
+                ("SELL", "REJECTED"),
+                ("Z_REPORT", "ACK"),
+            ]
+        );
+        assert_eq!(run.regs[0].ctx.read_shift_state().await, ShiftState::Closed);
+    });
+}
+
+/// E40's second consequence — KNOWN DEFECT, as the server behaves: after the primary's END locked
+/// the shift, the opener's NEXT offline session is minted locally as always (the gateway signs
+/// its BEGIN with the opener's key, #514) and the server refuses that BEGIN at the drain's head
+/// `-2 "there can be only one signatory within a shift"`: nothing of the session is taken, the
+/// shift goes to manual reconciliation, the register stops.
+#[test]
+fn reality_e40_under_the_lock_the_next_sessions_begin_is_refused_at_the_drain() {
+    use reality::{RKind, Who};
+    s3_rt().block_on(async {
+        let case = (
+            vec![Some(2)],
+            vec![
+                reality::ROp::GoOffline { reg: 0 },
+                rdoc(0, RKind::Sell, Who::Opener),
+                reality::ROp::GoOnline { reg: 0 },
+                reality::ROp::GoOffline { reg: 0 },
+                rdoc(0, RKind::Sell, Who::Opener),
+                reality::ROp::GoOnline { reg: 0 },
+            ],
+        );
+        let run = run_reality(&case, 1).await;
+        assert_eq!(
+            run.refusals,
+            vec!["-2:there can be only one signatory within a shift".to_string()]
+        );
+        assert_eq!(run.plans.last().copied(), Some("drain refused at its head"));
+        assert_eq!(
+            run.regs[0].ctx.read_shift_state().await,
+            ShiftState::RequiresManualReconciliation
+        );
+        assert_eq!(run.regs[0].ctx.read_node_mode().await, NodeMode::StopMode);
+    });
+}
+
+/// One key, one open shift across registers (rehearsal 2026-12-13) — online: the cashier whose
+/// shift is open on register 0 opens on register 1; the server refuses `-2 "this key opens a shift
+/// on another device fn 4000000001"`, the gateway leaves register 1 with no shift (#512), and
+/// another cashier opens and sells there at once.
+#[test]
+fn reality_a_key_busy_on_another_register_is_refused_online_and_the_register_reopens() {
+    use reality::{RKind, Who};
+    s3_rt().block_on(async {
+        let case = (
+            vec![None, None],
+            vec![
+                rdoc(0, RKind::Open, Who::Cashier(2)),
+                rdoc(1, RKind::Open, Who::Cashier(2)),
+                rdoc(1, RKind::Open, Who::Cashier(3)),
+                rdoc(1, RKind::Sell, Who::Opener),
+            ],
+        );
+        let run = run_reality(&case, 2).await;
+        assert_eq!(
+            run.refusals,
+            vec!["-2:this key opens a shift on another device fn 4000000001".to_string()]
+        );
+        let ledger = reality_ledger(&run.regs[1].ctx).await;
+        let states: Vec<&str> = ledger.iter().map(|(_, s)| s.as_str()).collect();
+        assert_eq!(states, vec!["REJECTED", "ACK", "ACK"]);
+        assert_eq!(run.regs[1].ctx.read_shift_state().await, ShiftState::Opened);
+    });
+}
+
+/// The same clash offline: the gateway cannot ask, so the offline shift open by a cashier whose
+/// shift is open on register 0 is committed locally and refused at the drain — after the BEGIN
+/// (no shift yet, signed by the request's key) was accepted: the drain halts there, the shift
+/// goes to manual reconciliation, the register stops.
+#[test]
+fn reality_a_key_busy_on_another_register_is_refused_at_the_drain_offline() {
+    use reality::{RKind, Who};
+    s3_rt().block_on(async {
+        let case = (
+            vec![Some(3), None],
+            vec![
+                reality::ROp::GoOffline { reg: 1 },
+                rdoc(1, RKind::Open, Who::Cashier(3)),
+                rdoc(1, RKind::Sell, Who::Opener),
+                reality::ROp::GoOnline { reg: 1 },
+            ],
+        );
+        let run = run_reality(&case, 2).await;
+        assert_eq!(
+            run.refusals,
+            vec!["-2:this key opens a shift on another device fn 4000000001".to_string()]
+        );
+        assert_eq!(
+            run.regs[1].ctx.read_shift_state().await,
+            ShiftState::RequiresManualReconciliation
+        );
+    });
+}
+
+/// #514 — a sale and service cash by anybody but the opener are refused by the gateway before
+/// anything is minted, online and offline (no BEGIN either); the opener's own sale passes.
+#[test]
+fn reality_a_non_openers_documents_are_refused_before_anything_is_minted() {
+    use reality::{RKind, Who};
+    s3_rt().block_on(async {
+        let case = (
+            vec![Some(2)],
+            vec![
+                rdoc(0, RKind::Sell, Who::Cashier(3)),
+                rdoc(0, RKind::ServiceIn, Who::Cashier(0)),
+                reality::ROp::GoOffline { reg: 0 },
+                rdoc(0, RKind::Sell, Who::Cashier(1)),
+                rdoc(0, RKind::Sell, Who::Opener),
+            ],
+        );
+        let run = run_reality(&case, 1).await;
+        assert!(run.refusals.is_empty(), "{:?}", run.refusals);
+        let ledger = reality_ledger(&run.regs[0].ctx).await;
+        let types: Vec<&str> = ledger.iter().map(|(t, _)| t.as_str()).collect();
+        assert_eq!(types, vec!["OFFLINE_SESSION_BEGIN", "SELL"]);
+    });
+}
+
+/// E9b — the Z may be another cashier's: an ordinary non-opener's Z is refused by the gateway
+/// (its rule: the opener or a senior cashier), a senior non-opener's is accepted by the server.
+#[test]
+fn reality_a_seniors_z_closes_another_cashiers_shift_and_a_plain_cashiers_is_refused() {
+    use reality::{RKind, Who};
+    s3_rt().block_on(async {
+        let case = (
+            vec![Some(2)],
+            vec![
+                rdoc(0, RKind::Sell, Who::Opener),
+                rdoc(0, RKind::Z, Who::Cashier(3)),
+                rdoc(0, RKind::Z, Who::Cashier(1)),
+            ],
+        );
+        let run = run_reality(&case, 1).await;
+        assert!(run.refusals.is_empty(), "{:?}", run.refusals);
+        let ledger = reality_ledger(&run.regs[0].ctx).await;
+        let types: Vec<&str> = ledger.iter().map(|(t, _)| t.as_str()).collect();
+        assert_eq!(types, vec!["SELL", "Z_REPORT"]);
+        assert_eq!(run.regs[0].ctx.read_shift_state().await, ShiftState::Closed);
+    });
 }
