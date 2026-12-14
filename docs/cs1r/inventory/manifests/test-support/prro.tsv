@@ -33,6 +33,7 @@ test-support	prro	prro	admin_ui::console::tests::excise_stamps_split_on_spaces_c
 test-support	prro	prro	admin_ui::console::tests::fixed_point_parsing_never_uses_floats	false
 test-support	prro	prro	admin_ui::console::tests::line_sum_is_the_converters_half_up	false
 test-support	prro	prro	admin_ui::console::tests::one_excise_stamp_per_unit	false
+test-support	prro	prro	admin_ui::console::tests::shift_open_elsewhere_names_the_other_register	false
 test-support	prro	prro	admin_ui::console::tests::uktzed_is_four_to_ten_digits	false
 test-support	prro	prro	admin_ui::diagnostics::tests::every_kind_of_tax_service_error_has_its_own_words	false
 test-support	prro	prro	admin_ui::diagnostics::tests::every_offline_session_state_has_its_own_words	false
