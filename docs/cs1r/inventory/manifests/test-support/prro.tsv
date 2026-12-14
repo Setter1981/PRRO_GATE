@@ -80,6 +80,10 @@ test-support	prro	prro	admin_ui::paging::tests::page_number_defaults_and_bounds	
 test-support	prro	prro	admin_ui::paging::tests::window_fetches_one_extra_row	false
 test-support	prro	prro	admin_ui::pin::tests::hash_round_trip_and_salt_is_fresh	false
 test-support	prro	prro	admin_ui::pin::tests::pin_format	false
+test-support	prro	prro	admin_ui::print::tests::hostile_content_cannot_break_out_of_the_svg	false
+test-support	prro	prro	admin_ui::print::tests::the_roll_parameter_is_57_or_80_only	false
+test-support	prro	prro	admin_ui::print::tests::the_svg_is_deterministic	false
+test-support	prro	prro	admin_ui::print::tests::the_svg_is_the_level_m_code_of_the_link_with_a_quiet_zone	false
 test-support	prro	prro	admin_ui::security::tests::host_allow_list	false
 test-support	prro	prro	admin_ui::security::tests::pruning_keeps_a_session_idle_for_exactly_the_timeout	false
 test-support	prro	prro	admin_ui::security::tests::referer_must_be_followed_by_a_path	false
@@ -112,6 +116,11 @@ test-support	prro	prro	db::repositories::node_state::tests::decode_exact_32_is_o
 test-support	prro	prro	db::repositories::node_state::tests::decode_none_is_ok_none	false
 test-support	prro	prro	db::repositories::node_state::tests::decode_too_long_fails_closed	false
 test-support	prro	prro	db::repositories::node_state::tests::decode_too_short_fails_closed	false
+test-support	prro	prro	db::repositories::print_settings::tests::a_footer_is_normalised_and_bounded	false
+test-support	prro	prro	db::repositories::print_settings::tests::footer_lines_split_on_lf_and_none_when_empty	false
+test-support	prro	prro	db::repositories::print_settings::tests::invisible_formatting_characters_are_refused_ordinary_text_is_not	false
+test-support	prro	prro	db::repositories::print_settings::tests::paper_widths_round_trip_and_nothing_else_is_a_paper	false
+test-support	prro	prro	db::repositories::print_settings::tests::the_longest_footer_fits_the_tables_own_bound	false
 test-support	prro	prro	db::repositories::scheduled_z::tests::due_only_once_the_time_has_come_since_the_shift_opened	false
 test-support	prro	prro	db::repositories::scheduled_z::tests::hh_mm	false
 test-support	prro	prro	db::repositories::scheduled_z::tests::kyiv_wall_clock_winter_and_summer	false
