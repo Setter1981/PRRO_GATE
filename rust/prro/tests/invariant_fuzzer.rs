@@ -7874,7 +7874,10 @@ fn slice3_a_refused_z_gives_its_number_back_to_the_retry() {
             1,
             "{lane}: exactly one refused Z — the case drove the refusal: {zs:?}"
         );
-        assert!(refused[0].is_some(), "{lane}: the refused Z kept its number");
+        assert!(
+            refused[0].is_some(),
+            "{lane}: the refused Z kept its number"
+        );
         assert_eq!(
             issued_last,
             Some(refused[0]),
