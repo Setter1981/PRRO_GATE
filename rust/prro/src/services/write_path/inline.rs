@@ -1636,6 +1636,19 @@ async fn run_staged(
                         offline: None,
                     })
                 }
+                SendDisposition::NeverLeft => {
+                    reissue_never_left(
+                        pool,
+                        pool_secure,
+                        dps,
+                        sign_ctx,
+                        fn_sign,
+                        row,
+                        doc_id,
+                        budget_gate,
+                    )
+                    .await
+                }
                 SendDisposition::ResolveReplay { observed } => {
                     // No-wire idempotent re-entry / race (stage_send StateConflict
                     // / DocumentMissing): resolve the durable truth from the
@@ -1833,6 +1846,197 @@ async fn run_staged(
                 }
             }
         }
+    }
+}
+
+/// The online send of `row`'s document could not open the connection to the tax service (the
+/// transport-minted `NoResponse{LocalHandshakeFailure}`: not one byte written), and the apply
+/// aborted the document (`Sending → Aborted`, the register NOT stopped). Serve the SAME request
+/// again, offline — exactly what the automatic entry would have done had its probe caught the
+/// outage first (operator 2026-12-12, "lost answer like WebCheck and the protocol"):
+///
+/// 1. may the register work offline now? — auto-entry's own predicate and machinery
+///    (`auto_entry::enter`, `admin::go_offline_as`); if not, the request is refused
+///    `DPS_UNREACHABLE` (its inbox row terminalised), the register stays usable;
+/// 2. the request is copied under its DERIVED request id (`fiscal_documents::reissue_request_id`,
+///    deterministic) and that row runs through the same pipeline, now offline: a new document,
+///    a new lnd, an offline code;
+/// 3. the original inbox row is closed `DONE` (audited `SEND_NEVER_LEFT_REISSUED`); its answer —
+///    now and on every replay — is the re-issued document (`terminal_outcome_by_request_id`'s
+///    redirect).
+///
+/// One issued document per request: the aborted one was never issued, the re-issue is the only
+/// one. Runs under the caller's per-register lease, outside any write transaction (signing is in
+/// the sub-run's own sign stage). A re-issue is never re-issued (its row is recognised by its
+/// idempotency key; it is offline anyway: no wire).
+#[allow(clippy::too_many_arguments)]
+async fn reissue_never_left(
+    pool: &SqlitePool,
+    pool_secure: &SqlitePool,
+    dps: &dyn DpsChannel,
+    sign_ctx: &SigningContext,
+    fn_sign: &CheckSignBlob,
+    row: &InboxRow,
+    aborted: DocumentId,
+    budget_gate: TimeBudgetGate<'_>,
+) -> Result<FiscalOutcome, FiscalError> {
+    use crate::services::offline_sync::auto_entry::{enter, Trigger};
+    let request_id = row.request_id;
+    let refused = FiscalError::OfflineRefused {
+        request_id,
+        code: codes::DPS_UNREACHABLE,
+    };
+
+    // 1. May the register work offline now?
+    let is_reissue = row
+        .idempotency_key
+        .starts_with(fiscal_documents::REISSUE_IDEMPOTENCY_KEY_PREFIX);
+    let offline = !is_reissue
+        && match enter(
+            pool,
+            budget_gate.clock,
+            budget_gate.toggles,
+            &row.fiscal_number,
+            Trigger::SendNeverLeft,
+        )
+        .await
+        {
+            Ok(_) => matches!(
+                node_state::get(pool, &row.fiscal_number).await,
+                Ok(Some(ns)) if ns.mode == NodeMode::Offline
+            ),
+            Err(e) => {
+                tracing::error!(error = %format!("{e:#}"), "never-left send: offline entry failed");
+                false
+            }
+        };
+    if !offline {
+        terminalise_inbox(pool, row, "INLINE_SEND_NEVER_LEFT_REFUSED", code_of(&refused)).await?;
+        return Err(refused);
+    }
+
+    // 2. The same request under its derived id, through the same pipeline — now offline.
+    let derived_id = fiscal_documents::reissue_request_id(&request_id);
+    let entry = ingress_inbox::NewInboxEntry {
+        request_id: derived_id,
+        fiscal_number: row.fiscal_number.clone(),
+        protocol: row.protocol,
+        operation_type: row.operation_type.clone(),
+        idempotency_key: fiscal_documents::reissue_idempotency_key(&request_id),
+        payload_json: row.payload_json.clone(),
+        payload_sha256_canonical: row.payload_sha256_canonical,
+        correlation_id: row.correlation_id.clone(),
+        signed_by_cashier_id: row.signed_by_cashier_id.clone(),
+        driver_id: row.driver_id.clone(),
+        business_ts: row.business_ts.clone(),
+        total_sum_kop: row.total_sum_kop,
+    };
+    let internal = FiscalError::Internal {
+        request_id,
+        code: codes::ACQUIRE_INTERNAL,
+    };
+    let derived = match ingress_inbox::insert(pool, &entry).await {
+        Ok(ingress_inbox::InboxInsertOutcome::Created(r)) => r,
+        other => {
+            // The derived row can exist only if this request was re-issued already — which the
+            // single document per request id rules out — or a client used the reserved key.
+            tracing::error!(
+                request_id = %hex_encode_lower(&request_id),
+                outcome = ?other.map(|o| matches!(o, ingress_inbox::InboxInsertOutcome::Created(_))),
+                "never-left send: the re-issue inbox row could not be created"
+            );
+            terminalise_inbox(pool, row, "INLINE_SEND_NEVER_LEFT_REFUSED", code_of(&internal))
+                .await?;
+            return Err(internal);
+        }
+    };
+    let command = match build_canonical(&derived) {
+        Ok(c) => c,
+        Err(_) => {
+            let _ = ingress_inbox::delete_new_by_request_id(pool, &derived_id).await;
+            terminalise_inbox(pool, row, "INLINE_SEND_NEVER_LEFT_REFUSED", code_of(&internal))
+                .await?;
+            return Err(internal);
+        }
+    };
+    // `Box::pin` breaks the recursion `run_staged → reissue_never_left → run_staged`; depth 1:
+    // the sub-run is offline (no wire, so no second never-left), and a re-issue row is refused
+    // above in any case.
+    let reissued = Box::pin(run_staged(
+        pool,
+        pool_secure,
+        dps,
+        sign_ctx,
+        fn_sign,
+        &derived,
+        command,
+        budget_gate,
+    ))
+    .await;
+
+    // 3. The original request is answered by the re-issued document.
+    match reissued {
+        Ok(outcome) if outcome.document_state == DocState::OfflineLocalAck => {
+            let payload = serde_json::json!({
+                "request_id": hex_encode_lower(&request_id),
+                "fiscal_number": row.fiscal_number,
+                "aborted_document_id": hex_encode_lower(aborted.as_bytes()),
+                "reissue_request_id": hex_encode_lower(&derived_id),
+                "reissued_document_id": hex_encode_lower(outcome.document_id.as_bytes()),
+            })
+            .to_string();
+            let closed = with_immediate(pool, move |tx| {
+                Box::pin(async move {
+                    let done = ingress_inbox::mark_done_tx(tx, &request_id).await?;
+                    audit_log::append_tx(
+                        tx,
+                        "ingress_inbox",
+                        &hex_encode_lower(&request_id),
+                        "SEND_NEVER_LEFT_REISSUED",
+                        Severity::Warning,
+                        None,
+                        Some(&payload),
+                    )
+                    .await?;
+                    Ok::<bool, anyhow::Error>(done)
+                })
+            })
+            .await;
+            if !matches!(closed, Ok(true)) {
+                // The receipt IS issued; the original row is converged by the inbox reaper
+                // (its ledger answer is the re-issued document). Logged, not an error.
+                tracing::warn!(
+                    request_id = %hex_encode_lower(&request_id),
+                    "never-left send: re-issued, but the original inbox row was not closed DONE"
+                );
+            }
+            Ok(outcome)
+        }
+        other => {
+            // Not issued offline (a refusal of the offline lane: a time budget, the close
+            // reserve, …). The derived row, if still NEW, is released; the original request is
+            // refused with the sub-run's own answer.
+            let _ = ingress_inbox::delete_new_by_request_id(pool, &derived_id).await;
+            let fe = match other {
+                Err(fe) => fe,
+                Ok(_) => internal,
+            };
+            let code = code_of(&fe);
+            terminalise_inbox(pool, row, "INLINE_SEND_NEVER_LEFT_REFUSED", code).await?;
+            Err(retarget(fe, request_id))
+        }
+    }
+}
+
+/// The same refusal, answered for `request_id` (a sub-run's error carries its own request id).
+fn retarget(fe: FiscalError, request_id: [u8; 16]) -> FiscalError {
+    match fe {
+        FiscalError::OfflineRefused { code, .. } => FiscalError::OfflineRefused { request_id, code },
+        FiscalError::Internal { code, .. } => FiscalError::Internal { request_id, code },
+        FiscalError::ShiftGuardRefused { code, .. } => {
+            FiscalError::ShiftGuardRefused { request_id, code }
+        }
+        other => other,
     }
 }
 

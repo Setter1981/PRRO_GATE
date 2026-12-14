@@ -1964,6 +1964,15 @@ async fn run_one_attempt(
     // Build the TARGET record arguments (classify axes + the lossless evidence discriminant + the
     // classifier). `record_outcome` persists these — the DURABLE authority.
     let (disc, outcome, classified) = build_record_args(&obs).map_err(StageSendError::Internal)?;
+    // The send never left (the transport-minted `NoResponse{LocalHandshakeFailure}`): read
+    // before `disc` moves into the record; see the apply below.
+    let never_left_evidence = {
+        let cols = disc.to_columns();
+        crate::db::repositories::delivery_reservation::is_never_left_evidence(
+            Some(cols.kind),
+            cols.text.as_deref(),
+        )
+    };
     // The demoted `route_dps_error` — the diagnostic overlay. Consulted by `wire_decision_from` ONLY to
     // preserve a wrapper-side bug's CRITICAL WrapperBug decision on the collapsed `NoResponse` leaf
     // (evidence + `WireDiagnostics` cannot rebuild `Internal`/`NotFound`/`QueryNotSupported`/
@@ -2013,6 +2022,29 @@ async fn run_one_attempt(
             _ => return Err(StageSendError::Internal(e)),
         },
     }
+
+    // A send that never left: the reservation's certainty says SUBMITTED_UNKNOWN; the
+    // transport-minted evidence proves the request was never written; the apply acted on the
+    // evidence and ABORTED the document (online sale / return / service cash —
+    // `delivery_reservation::never_left_abortable`), without stopping the register. Report the
+    // durable truth: the routed target is `Aborted`, which the write path answers by serving the
+    // same request again offline. Any other document of this evidence stays held, as before.
+    let decision = match decision {
+        WireDecision::Routed(d) if never_left_evidence => {
+            let state = fd::state_by_document_id(pool, doc)
+                .await
+                .map_err(|e| StageSendError::Internal(anyhow::Error::new(e)))?;
+            if state == Some(DocState::Aborted) {
+                WireDecision::Routed(RoutingDecision {
+                    target_state: DocState::Aborted,
+                    ..d
+                })
+            } else {
+                WireDecision::Routed(d)
+            }
+        }
+        other => other,
+    };
 
     // The returned outcome is derived from the TARGET decision (FIX-B2), not the raw legacy.
     Ok(stage_send_outcome_from(

@@ -170,6 +170,17 @@ pub enum Violation {
         stored: i64,
         re_derived: i64,
     },
+    /// An `ABORTED` document over a `SUBMITTED_UNKNOWN` reservation whose evidence is NOT the
+    /// never-left `NoResponse{LocalHandshakeFailure}` (or that is not applied). The deliberate
+    /// inconsistency of a send that never left — the certainty says "unknown", the
+    /// transport-minted evidence proves the request was never written, the gateway acted on
+    /// the evidence (`delivery_reservation::is_never_left_evidence`) — is clean ONLY with that
+    /// evidence: any other "unknown" outcome may have reached the tax service, and aborting its
+    /// document would lose a receipt the server may hold.
+    AbortedOverSubmittedUnknown {
+        document_id_hex: String,
+        evidence: String,
+    },
 }
 
 fn hex32_opt(b: &Option<Vec<u8>>) -> String {
@@ -243,6 +254,29 @@ pub async fn scan(pool: &SqlitePool) -> sqlx::Result<Vec<Violation>> {
     .await?;
     for (document_id_hex,) in sending {
         out.push(Violation::StuckSending { document_id_hex });
+    }
+
+    // 2a. An ABORTED document over a SUBMITTED_UNKNOWN reservation is clean ONLY as a send
+    // that never left: evidence `NoResponse{LocalHandshakeFailure}`, applied (the abort and the
+    // release are one transaction, `delivery_reservation::apply_outcome`).
+    let aborted_unknown: Vec<(String, String)> = sqlx::query_as(
+        "SELECT lower(hex(fd.document_id)), \
+                COALESCE(r.evidence_kind, '<none>') || '/' || COALESCE(r.evidence_text, '<none>') \
+                || '/' || COALESCE(r.apply_state, '<none>') \
+         FROM fiscal_documents fd \
+         JOIN delivery_reservation r ON r.document_id = fd.document_id \
+         WHERE fd.state = 'ABORTED' AND r.submission_certainty = 'SUBMITTED_UNKNOWN' \
+           AND NOT (r.evidence_kind = 'NoResponse' \
+                    AND r.evidence_text = 'LocalHandshakeFailure' \
+                    AND r.apply_state = 'APPLIED')",
+    )
+    .fetch_all(pool)
+    .await?;
+    for (document_id_hex, evidence) in aborted_unknown {
+        out.push(Violation::AbortedOverSubmittedUnknown {
+            document_id_hex,
+            evidence,
+        });
     }
 
     // 2b. No quiescent PRE-SEND non-terminal {PREPARED, SIGNED, ENCRYPTED}.

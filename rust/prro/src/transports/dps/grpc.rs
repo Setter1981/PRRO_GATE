@@ -289,6 +289,22 @@ fn failed_before_request_written(s: &Status) -> bool {
     false
 }
 
+/// Test-support: the `(legacy, observation)` pair the production `send_chk_observed` returns for a
+/// send whose connection could not be opened — built from the status tonic itself builds for a
+/// connect failure (`Status::from_error` over a `tonic::ConnectError`) and run through the SAME
+/// production observer ([`observe_tonic_status`], [`map_tonic_status`]). So a scripted mock (the
+/// invariant fuzzer's never-left leaf, directed tests) carries the transport-minted
+/// `NoResponse{LocalHandshakeFailure}` evidence, not a fabricated one.
+#[cfg(any(test, feature = "test-support"))]
+pub fn scripted_connect_failure_observation() -> (Result<CheckAck, DpsError>, RawSendObservation)
+{
+    let refused = std::io::Error::new(std::io::ErrorKind::ConnectionRefused, "connection refused");
+    let status = Status::from_error(Box::new(tonic::ConnectError(Box::new(refused))));
+    let (raw, diag) = observe_tonic_status(&status, PeerAuth::TlsProven);
+    let legacy = Err(map_tonic_status(status, PeerAuth::TlsProven));
+    (legacy, RawSendObservation::new(raw, diag))
+}
+
 /// Can a connection to `endpoint` be opened exactly as the gRPC channel opens one — the TCP
 /// connect, then (for `https`) the TLS handshake with the channel's own TLS configuration (the
 /// endpoint's name, the native roots: [`GrpcDpsChannel::endpoint_for`]), then the HTTP/2 preface?

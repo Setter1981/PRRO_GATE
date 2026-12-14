@@ -447,6 +447,10 @@ pub(crate) enum SendDisposition {
     /// accepted / in-flight truth, or `Internal`/500 ONLY if no durable
     /// evidence exists), NEVER render a phantom terminal 500 (review HIGH).
     ResolveReplay { observed: Option<DocState> },
+    /// The send's connection never opened (not one byte of the request written) and the apply
+    /// aborted the document (`Sending → Aborted`, the register not stopped): the orchestrator
+    /// serves the SAME request again offline under its derived request id, or refuses it.
+    NeverLeft,
 }
 
 /// `StageSendOutcome` → [`SendDisposition`].  Terminal DPS reject → `DpsRejected`;
@@ -468,7 +472,10 @@ pub(crate) fn classify_send_outcome(
                 server_refusal: None,
             }),
             DocState::ErrorRetryable => SendDisposition::InProgress,
-            // stage_send only ever routes to Rejected | ErrorRetryable
+            // The send never left and the apply aborted the document (no wire byte, no hold):
+            // the orchestrator serves the same request again offline.
+            DocState::Aborted => SendDisposition::NeverLeft,
+            // stage_send only ever routes to Rejected | ErrorRetryable | Aborted (never left)
             // (error_routing.rs); any other target is a structural breach.
             _ => SendDisposition::Reject(internal(request_id, codes::SEND_INTERNAL)),
         },

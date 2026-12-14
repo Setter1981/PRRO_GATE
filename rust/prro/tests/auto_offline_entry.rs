@@ -1081,3 +1081,393 @@ async fn a_register_on_the_main_address_is_probed_there() {
     assert_eq!(refused_code(wp.fiscalize(&open).await), "DPS_UNREACHABLE");
     drop(listener);
 }
+
+// ── a send that never left: aborted, and the same request issued offline ─────────
+
+use prro::db::repositories::fiscal_documents;
+use prro::runtime::ingress::replay::{resolve_replay, ReplayResolution};
+use prro::transports::dps::dto::{
+    CheckEnvelope, CheckSignBlob, OfflineCodesResponse, RroInfo, StatusSnapshot,
+};
+use prro::transports::dps::{DpsError, GrpcDpsChannel, RawSendObservation};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+/// The tax-service side of the rehearsal: the shift opens through the stub; once `cut`, every
+/// send goes through `wire` — a REAL `GrpcDpsChannel`, whose observation the transport mints.
+struct Link {
+    stub: Arc<StubDpsChannel>,
+    wire: GrpcDpsChannel,
+    cut: std::sync::atomic::AtomicBool,
+}
+
+impl Link {
+    fn is_cut(&self) -> bool {
+        self.cut.load(Ordering::SeqCst)
+    }
+}
+
+#[async_trait]
+impl DpsChannel for Link {
+    async fn send_chk(&self, e: CheckEnvelope) -> Result<CheckAck, DpsError> {
+        if self.is_cut() {
+            self.wire.send_chk(e).await
+        } else {
+            self.stub.send_chk(e).await
+        }
+    }
+    async fn send_chk_observed(
+        &self,
+        e: CheckEnvelope,
+    ) -> (Result<CheckAck, DpsError>, RawSendObservation) {
+        if self.is_cut() {
+            self.wire.send_chk_observed(e).await
+        } else {
+            self.stub.send_chk_observed(e).await
+        }
+    }
+    async fn last_chk(&self, s: &CheckSignBlob) -> Result<CheckAck, DpsError> {
+        self.stub.last_chk(s).await
+    }
+    async fn ping(&self, e: CheckEnvelope) -> Result<CheckAck, DpsError> {
+        self.stub.ping(e).await
+    }
+    async fn status_rro(&self, s: &CheckSignBlob) -> Result<StatusSnapshot, DpsError> {
+        self.stub.status_rro(s).await
+    }
+    async fn info_rro(&self, s: &CheckSignBlob) -> Result<RroInfo, DpsError> {
+        self.stub.info_rro(s).await
+    }
+    async fn ask_offline_codes(&self, e: CheckEnvelope) -> Result<OfflineCodesResponse, DpsError> {
+        self.stub.ask_offline_codes(e).await
+    }
+}
+
+struct LinkRig {
+    app: App,
+    wp: Arc<dyn WritePathEntry>,
+    link: Arc<Link>,
+    stub: Arc<StubDpsChannel>,
+}
+
+/// A register with its shift opened online, the probe FORCED to pass (so a failure hits the
+/// send itself), and the wire of the cut link pointed at `wire_endpoint`.
+async fn link_rig(wire_endpoint: &str, acks_after_open: &[&str], open: bool) -> LinkRig {
+    let app = boot_app().await;
+    let mut acks = vec!["DPS-SFN-OPEN"];
+    acks.extend_from_slice(acks_after_open);
+    let stub = dps(&acks);
+    let link = Arc::new(Link {
+        stub: stub.clone(),
+        wire: GrpcDpsChannel::connect_lazy(wire_endpoint, Duration::from_secs(5)).unwrap(),
+        cut: std::sync::atomic::AtomicBool::new(false),
+    });
+    let registry = build_registry(&app, link.clone()).await;
+    seed_boot_baseline(app.db()).await;
+    let wp: Arc<dyn WritePathEntry> = Arc::new(
+        InlineWritePath::new_with_clock(
+            app.clone(),
+            Arc::new(registry),
+            Arc::new(FixedClock::from_rfc3339(CLOCK_FRESH)),
+        )
+        .with_reachability(Probe::always(true)),
+    );
+    if open {
+        let opened = drive(
+            &*wp,
+            app.db(),
+            entry("SHIFT_OPEN", SHIFT_OPEN_PAYLOAD, "idem-nl-OPEN", None),
+        )
+        .await
+        .expect("online SHIFT_OPEN must ACK");
+        assert_eq!(opened.document_state, DocState::Ack);
+    }
+    LinkRig {
+        app,
+        wp,
+        link,
+        stub,
+    }
+}
+
+/// A server that reads until the request's own bytes (the `check_sign`, uncompressed in the
+/// gRPC message) arrived — the request WAS written — then closes without answering.
+async fn close_after_the_request_arrived() -> std::net::SocketAddr {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let _ = stream.write_all(&[0, 0, 0, 4, 0, 0, 0, 0, 0]).await;
+                let mut seen = 0usize;
+                let mut buf = [0u8; 4096];
+                // Preface + settings + headers + a data frame: well past 200 bytes once the
+                // signed receipt is in.
+                loop {
+                    match stream.read(&mut buf).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => seen += n,
+                    }
+                    if seen > 400 {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    addr
+}
+
+async fn doc_state_of(pool: &SqlitePool, request_id: &[u8; 16]) -> Option<String> {
+    sqlx::query_scalar("SELECT state FROM fiscal_documents WHERE request_id = ?")
+        .bind(&request_id[..])
+        .fetch_optional(pool)
+        .await
+        .unwrap()
+}
+
+async fn node_seed(pool: &SqlitePool) -> Option<Vec<u8>> {
+    sqlx::query_scalar("SELECT last_known_unsigned_xml_sha256 FROM node_state WHERE fiscal_number = ?")
+        .bind(FN)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+/// `(certainty, evidence kind, evidence text, apply state)` of the request's reservation.
+async fn reservation_of(pool: &SqlitePool, request_id: &[u8; 16]) -> (String, String, String, String) {
+    sqlx::query_as(
+        "SELECT r.submission_certainty, r.evidence_kind, r.evidence_text, r.apply_state \
+         FROM delivery_reservation r JOIN fiscal_documents fd ON fd.document_id = r.document_id \
+         WHERE fd.request_id = ?",
+    )
+    .bind(&request_id[..])
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+async fn active_pointer(pool: &SqlitePool) -> Option<Vec<u8>> {
+    sqlx::query_scalar("SELECT active_delivery_reservation_id FROM node_state WHERE fiscal_number = ?")
+        .bind(FN)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+/// The replay of the request (the same key and payload, as a 1C retry sends it).
+async fn replay(pool: &SqlitePool, e: NewInboxEntry) -> ReplayResolution {
+    match inbox::insert(pool, &e).await.unwrap() {
+        InboxInsertOutcome::Replay(row) => resolve_replay(&row, pool).await.unwrap(),
+        other => panic!("expected a replay, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_send_that_never_left_is_aborted_and_the_same_request_is_issued_offline() {
+    let (relay, accepted) = accept_and_close_relay().await;
+    let rig = link_rig(&format!("https://{relay}"), &[], true).await;
+    let pool = rig.app.db();
+    seed_codes(pool, 5).await;
+    let seed_before = node_seed(pool).await;
+    let sent_before = rig.stub.call_count();
+    rig.link.cut.store(true, Ordering::SeqCst);
+
+    let sale = inbox_row(pool, sell("idem-nl-1")).await;
+    let outcome = rig
+        .wp
+        .fiscalize(&sale)
+        .await
+        .expect("the same request is issued offline");
+
+    // The answer: the offline receipt.
+    assert_eq!(outcome.document_state, DocState::OfflineLocalAck);
+    assert!(outcome.offline.is_some(), "answered as an offline receipt");
+    assert!(accepted.load(Ordering::SeqCst) >= 1, "the send reached the relay");
+    assert_eq!(rig.stub.call_count(), sent_before, "nothing reached the tax service");
+    // The first document: aborted, never issued; its reservation released, the register NOT stopped.
+    assert_eq!(doc_state_of(pool, &sale.request_id).await.as_deref(), Some("ABORTED"));
+    assert_eq!(
+        reservation_of(pool, &sale.request_id).await,
+        (
+            "SUBMITTED_UNKNOWN".to_string(),
+            "NoResponse".to_string(),
+            "LocalHandshakeFailure".to_string(),
+            "APPLIED".to_string()
+        )
+    );
+    assert_eq!(active_pointer(pool).await, None, "the fence is released");
+    assert_eq!(mode(pool).await, "OFFLINE");
+    // The re-issue: the SAME request under its derived id, offline.
+    let derived = fiscal_documents::reissue_request_id(&sale.request_id);
+    assert_eq!(doc_state_of(pool, &derived).await.as_deref(), Some("OFFLINE_LOCAL_ACK"));
+    assert_eq!(doc_count_by_type(pool, "SELL").await, 2, "the aborted one and the re-issue");
+    // D2: the aborted document never moved the seed — the offline chain starts from the seed
+    // the sale found.
+    let begin_prev: Option<Vec<u8>> = sqlx::query_scalar(
+        "SELECT previous_hash FROM fiscal_documents WHERE doc_type = 'OFFLINE_SESSION_BEGIN'",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(begin_prev, seed_before, "the seed the abort left is the seed it found");
+    // Every move audited.
+    assert_eq!(audit(pool, "SEND_NEVER_LEFT_ABORTED").await.len(), 1);
+    assert_eq!(audit(pool, "AUTO_GO_OFFLINE").await.len(), 1);
+    assert_eq!(audit(pool, "SEND_NEVER_LEFT_REISSUED").await.len(), 1);
+    assert_eq!(inbox_state(pool, &sale.request_id).await, "DONE");
+    // The replay of the original request answers the offline receipt.
+    match replay(pool, sell("idem-nl-1")).await {
+        ReplayResolution::Completed(r) => assert!(r.issued_offline, "{r:?}"),
+        other => panic!("the replay must answer the offline receipt, got {other:?}"),
+    }
+    let answer = fiscal_documents::terminal_outcome_by_request_id(pool, &sale.request_id)
+        .await
+        .unwrap()
+        .expect("the request's answer");
+    assert_eq!(answer.state, DocState::OfflineLocalAck);
+    assert!(answer.issued_offline);
+    assert_eq!(prro::db::invariant_scan::scan(pool).await.unwrap(), vec![]);
+}
+
+#[tokio::test]
+async fn a_send_that_never_left_on_a_register_that_may_not_go_offline_is_refused_and_it_sells_on()
+{
+    let (relay, _accepted) = accept_and_close_relay().await;
+    let rig = link_rig(&format!("https://{relay}"), &["DPS-SFN-2"], true).await;
+    let pool = rig.app.db();
+    rig.link.cut.store(true, Ordering::SeqCst);
+
+    // No offline code: the register may not go offline.
+    let sale = inbox_row(pool, sell("idem-nl-2")).await;
+    assert_eq!(refused_code(rig.wp.fiscalize(&sale).await), "DPS_UNREACHABLE");
+    assert_eq!(doc_state_of(pool, &sale.request_id).await.as_deref(), Some("ABORTED"));
+    assert_eq!(mode(pool).await, "ONLINE", "not stopped");
+    assert_eq!(active_pointer(pool).await, None, "the fence is released");
+    assert_eq!(inbox_state(pool, &sale.request_id).await, "REJECTED");
+    let derived = fiscal_documents::reissue_request_id(&sale.request_id);
+    assert_eq!(doc_state_of(pool, &derived).await, None, "nothing re-issued");
+    let not_entered = audit(pool, "AUTO_GO_OFFLINE_NOT_ENTERED").await;
+    assert!(
+        not_entered.iter().any(|(_, p)| p.contains("SEND_NEVER_LEFT") && p.contains("NO_OFFLINE_CODES")),
+        "{not_entered:?}"
+    );
+    assert!(matches!(
+        replay(pool, sell("idem-nl-2")).await,
+        ReplayResolution::Failed(_)
+    ));
+
+    // The link is back: the next sale goes online and is acknowledged.
+    rig.link.cut.store(false, Ordering::SeqCst);
+    let next = drive(&*rig.wp, pool, sell("idem-nl-3"))
+        .await
+        .expect("the register sells on");
+    assert_eq!(next.document_state, DocState::Ack);
+    assert_eq!(prro::db::invariant_scan::scan(pool).await.unwrap(), vec![]);
+}
+
+/// A crash between the abort (committed) and the re-issue: the boot sweep converges the
+/// request to a refusal from its ledger (the aborted document, no re-issue) — it never issues
+/// anything itself (D-R1: the reaper never re-fiscalizes; the cashier may already have rung the
+/// sale again). Zero documents issued for the request, never two.
+#[tokio::test]
+async fn a_crash_between_the_abort_and_the_reissue_ends_in_a_refusal_never_a_second_receipt() {
+    let (relay, _accepted) = accept_and_close_relay().await;
+    let rig = link_rig(&format!("https://{relay}"), &[], true).await;
+    let pool = rig.app.db();
+    rig.link.cut.store(true, Ordering::SeqCst);
+    let sale = inbox_row(pool, sell("idem-nl-4")).await;
+    assert_eq!(refused_code(rig.wp.fiscalize(&sale).await), "DPS_UNREACHABLE");
+    // The state a crash right after the abort leaves: the document ABORTED (its reservation
+    // applied), the request's inbox row still PROCESSING, nothing re-issued yet.
+    sqlx::query("UPDATE ingress_inbox SET status = 'PROCESSING' WHERE request_id = ?")
+        .bind(&sale.request_id[..])
+        .execute(pool)
+        .await
+        .unwrap();
+    // While it rests so, a replay is told the truth: not issued.
+    assert!(matches!(
+        replay(pool, sell("idem-nl-4")).await,
+        ReplayResolution::Failed(_)
+    ));
+    seed_codes(pool, 5).await;
+
+    let reaped = prro::services::reconciliation::inbox_reaper::sweep(pool, None)
+        .await
+        .unwrap();
+    assert_eq!(reaped.failed_terminalised, 1, "{reaped:?}");
+    assert_eq!(inbox_state(pool, &sale.request_id).await, "REJECTED");
+    let derived = fiscal_documents::reissue_request_id(&sale.request_id);
+    assert_eq!(doc_state_of(pool, &derived).await, None, "boot issues nothing");
+    let issued: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM fiscal_documents WHERE doc_type = 'SELL' \
+         AND state NOT IN ('ABORTED','REJECTED','CANCELLED')",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(issued, 0);
+    assert!(matches!(
+        replay(pool, sell("idem-nl-4")).await,
+        ReplayResolution::Failed(_)
+    ));
+    assert_eq!(prro::db::invariant_scan::scan(pool).await.unwrap(), vec![]);
+}
+
+/// A failure AFTER the request was written stays what it was: ambiguous, the document held,
+/// the register stopped — nothing aborted, nothing re-issued. And the scan's rule holds: an
+/// ABORTED document over such a reservation would be a violation.
+#[tokio::test]
+async fn a_send_that_failed_after_the_request_was_written_stays_held() {
+    let server = close_after_the_request_arrived().await;
+    let rig = link_rig(&format!("http://{server}"), &[], true).await;
+    let pool = rig.app.db();
+    seed_codes(pool, 5).await;
+    rig.link.cut.store(true, Ordering::SeqCst);
+
+    let sale = inbox_row(pool, sell("idem-nl-5")).await;
+    let outcome = rig.wp.fiscalize(&sale).await.expect("a held send answers in progress");
+    assert_eq!(outcome.document_state, DocState::Sending);
+    assert_eq!(mode(pool).await, "STOP_MODE");
+    let (certainty, kind, text, apply) = reservation_of(pool, &sale.request_id).await;
+    assert_eq!(
+        (certainty.as_str(), kind.as_str(), apply.as_str()),
+        ("SUBMITTED_UNKNOWN", "NoResponse", "PENDING_APPLY")
+    );
+    assert_ne!(text, "LocalHandshakeFailure");
+    assert!(audit(pool, "SEND_NEVER_LEFT_ABORTED").await.is_empty());
+    let derived = fiscal_documents::reissue_request_id(&sale.request_id);
+    assert_eq!(doc_state_of(pool, &derived).await, None);
+
+    // The scan's rule: this document ABORTED (a raw bypass) is a violation.
+    sqlx::query("UPDATE fiscal_documents SET state = 'ABORTED' WHERE request_id = ?")
+        .bind(&sale.request_id[..])
+        .execute(pool)
+        .await
+        .unwrap();
+    let violations = prro::db::invariant_scan::scan(pool).await.unwrap();
+    assert!(
+        violations.iter().any(|v| matches!(
+            v,
+            prro::db::invariant_scan::Violation::AbortedOverSubmittedUnknown { .. }
+        )),
+        "{violations:?}"
+    );
+}
+
+/// A shift open whose send never left keeps the hold (operator F4: only sale, return and
+/// service cash are re-issued).
+#[tokio::test]
+async fn a_shift_open_whose_send_never_left_keeps_the_hold() {
+    let (relay, _accepted) = accept_and_close_relay().await;
+    let rig = link_rig(&format!("https://{relay}"), &[], false).await;
+    let pool = rig.app.db();
+    seed_codes(pool, 5).await;
+    rig.link.cut.store(true, Ordering::SeqCst);
+
+    let open = inbox_row(pool, entry("SHIFT_OPEN", SHIFT_OPEN_PAYLOAD, "idem-nl-open-cut", None)).await;
+    let outcome = rig.wp.fiscalize(&open).await.expect("held: in progress");
+    assert_eq!(outcome.document_state, DocState::Sending);
+    assert_eq!(mode(pool).await, "STOP_MODE");
+    assert_eq!(doc_state_of(pool, &open.request_id).await.as_deref(), Some("SENDING"));
+    assert!(audit(pool, "SEND_NEVER_LEFT_ABORTED").await.is_empty());
+}

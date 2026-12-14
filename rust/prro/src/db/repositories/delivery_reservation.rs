@@ -989,6 +989,7 @@ pub async fn record_outcome(
     let certainty = outcome.certainty();
     let node_effect = outcome.node_effect();
     let reservation_id = obs.reservation_id();
+    let never_left_evidence = is_never_left_evidence(Some(cols.kind), cols.text.as_deref());
 
     // Record-then-apply commit under the full authority CAS + the CALL_STARTED predicate.
     let updated = sqlx::query(
@@ -1066,13 +1067,27 @@ pub async fn record_outcome(
             matches!(offline_fiscal_no, Some(Some(_)))
         };
 
+    // A send that never left (see `is_never_left_evidence`) of a document `apply_outcome` aborts:
+    // nothing reached the tax service, so there is nothing to hold the register for — NO halt.
+    let never_left_abort = never_left_evidence && {
+        let doc: Option<(String, Option<i64>)> = sqlx::query_as(
+            "SELECT doc_type, offline_fiscal_no FROM fiscal_documents WHERE document_id = ?",
+        )
+        .bind(DbDocumentId(obs.document_id()))
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(RecordError::Db)?;
+        matches!(doc, Some((doc_type, offline_fiscal_no))
+            if never_left_abortable(&doc_type, offline_fiscal_no.is_none()))
+    };
+
     if node_effect == NodeEffect::NodeBlocked {
         // `-11 ERROR_OFFLINE_168` — the FN is over the offline ceiling; block it (mirrors the
         // apply-time `-11` effect, set EARLY here so the halt survives even if apply is deferred).
         crate::db::repositories::node_state::set_mode_blocked_tx(tx, &fiscal_number)
             .await
             .map_err(RecordError::Db)?;
-    } else if certainty == SubmissionCertainty::SubmittedUnknown
+    } else if (certainty == SubmissionCertainty::SubmittedUnknown && !never_left_abort)
         || offline_reject_hold
         || matches!(
             node_effect,
@@ -1094,6 +1109,33 @@ pub async fn record_outcome(
     }
     Ok(())
 }
+
+/// The recorded evidence of a send whose request was NEVER WRITTEN: `NoResponse` with the cause
+/// `LocalHandshakeFailure`, which the transport mints ONLY when tonic's own connect-failure error
+/// (TCP connect or TLS handshake) is in the failed call's source chain — the request was never
+/// handed to a connection (`transports::dps::grpc::failed_before_request_written`).
+///
+/// **The deliberate inconsistency.** Such a row keeps `submission_certainty = SUBMITTED_UNKNOWN`
+/// (the domain classifies every `NoResponse` that way, and the 033 table CHECK forbids
+/// `NOT_SUBMITTED` on a reservation that crossed `CALL_STARTED`). The certainty says "unknown";
+/// the transport-minted evidence proves the request was never written; the gateway ACTS ON THE
+/// EVIDENCE: [`record_outcome`] does not stop the register and [`apply_outcome`] aborts the
+/// document (for [`never_left_abortable`] documents). `invariant_scan` checks the pairing: an
+/// `ABORTED` document over a `SUBMITTED_UNKNOWN` reservation is clean only with this evidence.
+pub fn is_never_left_evidence(kind: Option<&str>, text: Option<&str>) -> bool {
+    kind == Some("NoResponse") && text == Some("LocalHandshakeFailure")
+}
+
+/// The documents a never-left send ABORTS, for the write path to serve the same request again
+/// offline: online-origin sale, return and service cash in / out (operator 2026-12-12, F4: the
+/// receipts are re-issued; a shift open and a Z keep the hold, as does every offline-origin
+/// document of a drain, already issued offline).
+pub fn never_left_abortable(doc_type: &str, online: bool) -> bool {
+    online && matches!(doc_type, "SELL" | "RETURN" | "SERVICE_IN" | "SERVICE_OUT")
+}
+
+/// The audit event of a never-left document's `Sending → Aborted` move ([`apply_outcome`]).
+pub const SEND_NEVER_LEFT_ABORTED_EVENT: &str = "SEND_NEVER_LEFT_ABORTED";
 
 /// The result of an [`apply_outcome`] call.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1240,20 +1282,53 @@ pub async fn apply_outcome(
         .try_into()
         .map_err(|_| ApplyError::Db(sqlx::Error::Decode("document_id != 16 bytes".into())))?;
     let doc_id = DocumentId::from_bytes(doc_id_arr);
-    let doc: Option<(Option<i64>, Option<Vec<u8>>)> = sqlx::query_as(
-        "SELECT offline_fiscal_no, unsigned_xml_sha256 FROM fiscal_documents WHERE document_id = ?",
+    let doc: Option<(Option<i64>, Option<Vec<u8>>, String)> = sqlx::query_as(
+        "SELECT offline_fiscal_no, unsigned_xml_sha256, doc_type FROM fiscal_documents \
+         WHERE document_id = ?",
     )
     .bind(DbDocumentId(doc_id))
     .fetch_optional(&mut **tx)
     .await
     .map_err(ApplyError::Db)?;
-    let (offline_fiscal_no, unsigned_sha) = doc.ok_or(ApplyError::DocumentMissing)?;
+    let (offline_fiscal_no, unsigned_sha, doc_type) = doc.ok_or(ApplyError::DocumentMissing)?;
     let online = offline_fiscal_no.is_none();
 
     // Classify the recorded outcome into auto-release vs HOLD, and compute effects.
     let mut seed_advanced = false;
     let mut stamped_sfn: Option<String> = None;
     match evidence_kind.as_deref() {
+        // The send never left (`is_never_left_evidence`): the certainty column says
+        // SUBMITTED_UNKNOWN; the transport-minted evidence proves the request was never written;
+        // we act on the evidence. The document leaves `Sending` for the non-issued terminal
+        // `Aborted` — no seed write (D2), no SFN, the lnd stays consumed — and the reservation is
+        // released below like any auto-release (APPLIED, pointer cleared, fence released).
+        Some("NoResponse")
+            if is_never_left_evidence(Some("NoResponse"), evidence_text.as_deref())
+                && never_left_abortable(&doc_type, online) =>
+        {
+            doc_from_sending(tx, doc_id, DocState::Aborted).await?;
+            let payload = serde_json::json!({
+                "fiscal_number": fiscal_number,
+                "document_id": format!("{doc_id:?}"),
+                "doc_type": doc_type,
+                "reservation_id": reservation_id.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+                "submission_certainty": "SUBMITTED_UNKNOWN",
+                "evidence_kind": "NoResponse",
+                "evidence_text": "LocalHandshakeFailure",
+            })
+            .to_string();
+            crate::db::repositories::audit_log::append_tx(
+                tx,
+                "fiscal_document",
+                &format!("{doc_id:?}"),
+                SEND_NEVER_LEFT_ABORTED_EVENT,
+                crate::db::models::enums::Severity::Warning,
+                None,
+                Some(&payload),
+            )
+            .await
+            .map_err(ApplyError::Db)?;
+        }
         Some("Accepted") => {
             let sfn = evidence_text.ok_or(ApplyError::MissingFiscalNumber)?;
             fd_set_server_fiscal_no(tx, doc_id, &sfn).await?;
