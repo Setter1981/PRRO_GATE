@@ -847,8 +847,11 @@ impl RefModel {
     /// model spells the rule out itself rather than calling prod's `opening_kop`).
     fn open_shift_cash_anchor(&mut self) {
         self.cash_by_lnd.clear();
-        let _ = self.carries_cash; // CANARY M2: the model never carries
-        self.opening_cash_kop = 0;
+        self.opening_cash_kop = if self.carries_cash {
+            self.carry_cash_kop
+        } else {
+            0
+        };
     }
 
     fn apply_operator_complete(&mut self, kind: OperatorResolutionKind) -> ExpectedOutcome {
