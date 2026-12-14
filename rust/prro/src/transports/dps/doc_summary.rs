@@ -77,7 +77,7 @@ fn parse_attrs(s: &str) -> Vec<(String, String)> {
     let chars: Vec<char> = s.chars().collect();
     let mut out = Vec::new();
     let mut i = 0;
-    while i <= chars.len() {
+    while i < chars.len() {
         while i < chars.len() && (chars[i].is_whitespace() || chars[i] == '/') {
             i += 1;
         }
