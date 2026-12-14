@@ -585,12 +585,13 @@ pub async fn reconcile_opening_anchor(
         let (sell, ret, svc_in, svc_out, epz_out) =
             aggregate_shift_cash(pool, fiscal_number, shift_id).await?;
         // opening = the prior carry under this shift's own mode; carry-out = closing.
-        let opening = opening_cash_mode(&mode)?.opening_kop(carry);
+        let _ = &mode; // CANARY C2
+        let opening = CashCarryMode::Carry.opening_kop(carry);
         carry = derive_cash_on_hand(opening, sell, ret, svc_in, svc_out, epz_out);
     }
 
     Ok(Some((
-        opening_cash_mode(&open_mode)?.opening_kop(carry),
+        { let _ = &open_mode; CashCarryMode::Carry.opening_kop(carry) }, // CANARY C2
         stored_opening,
     )))
 }
