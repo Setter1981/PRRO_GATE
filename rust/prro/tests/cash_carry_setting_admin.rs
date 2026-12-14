@@ -159,7 +159,11 @@ async fn reset_the_x_the_cash_out_guard_and_the_z_count_only_the_shifts_cash() {
     .await;
     assert_eq!(cash_in_safe_line(&z1), "ГОТІВКА У СЕЙФІ 150.00");
     post_ok(&r, "", &command("SHIFT_OPEN", "open-2", totals_only(0, 0))).await;
-    assert_eq!(x_drawer(&r, "x-1").await, 0, "yesterday's cash is not in the drawer");
+    assert_eq!(
+        x_drawer(&r, "x-1").await,
+        0,
+        "yesterday's cash is not in the drawer"
+    );
 
     let inbox_before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM ingress_inbox")
         .fetch_one(s.db())
@@ -291,13 +295,21 @@ async fn the_settings_page_shows_and_changes_the_mode_and_audits_it() {
     let action = format!("/kasa/{FN}/nalashtuvannia/zalyshok-hotivky");
     let r = send(
         &s.router,
-        post(&action, Some(&cookie), &[("csrf", &csrf), ("mode", "carry")]),
+        post(
+            &action,
+            Some(&cookie),
+            &[("csrf", &csrf), ("mode", "carry")],
+        ),
     )
     .await;
     assert_eq!(r.status.as_u16(), 200, "{}", visible_text(&r.body));
-    assert!(visible_text(&r.body)
-        .contains("Залишок готівки переноситиметься в наступну зміну. Діє з наступного відкриття зміни."));
-    assert!(r.body.contains("value=\"carry\" checked>"), "the page shows the new mode");
+    assert!(visible_text(&r.body).contains(
+        "Залишок готівки переноситиметься в наступну зміну. Діє з наступного відкриття зміни."
+    ));
+    assert!(
+        r.body.contains("value=\"carry\" checked>"),
+        "the page shows the new mode"
+    );
     assert_eq!(
         cash_carry_settings::get(s.db(), FN).await.unwrap(),
         CashCarryMode::Carry
@@ -317,7 +329,11 @@ async fn the_settings_page_shows_and_changes_the_mode_and_audits_it() {
     // Back to reset.
     let r = send(
         &s.router,
-        post(&action, Some(&cookie), &[("csrf", &csrf), ("mode", "reset")]),
+        post(
+            &action,
+            Some(&cookie),
+            &[("csrf", &csrf), ("mode", "reset")],
+        ),
     )
     .await;
     assert_eq!(r.status.as_u16(), 200);
@@ -330,13 +346,20 @@ async fn the_settings_page_shows_and_changes_the_mode_and_audits_it() {
     .fetch_all(s.db())
     .await
     .unwrap();
-    assert_eq!(rows.len(), 2, "one row per change; the refused forms wrote none");
+    assert_eq!(
+        rows.len(),
+        2,
+        "one row per change; the refused forms wrote none"
+    );
     assert_eq!(rows[0].0.as_deref(), Some("admin_ui"));
     let first: Value = serde_json::from_str(&rows[0].1).unwrap();
     assert_eq!(first["fn"], FN);
     assert_eq!(first["mode"], "carry");
     assert_eq!(first["previous"], "reset");
-    assert_eq!(first["previous_set"], false, "the previous mode was the default");
+    assert_eq!(
+        first["previous_set"], false,
+        "the previous mode was the default"
+    );
     let second: Value = serde_json::from_str(&rows[1].1).unwrap();
     assert_eq!(second["mode"], "reset");
     assert_eq!(second["previous"], "carry");

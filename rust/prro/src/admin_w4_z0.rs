@@ -1735,7 +1735,11 @@ pub async fn set_cash_carry_by(
 
 /// `prro admin set-cash-carry --mode carry|reset`: a register's setting, so it runs beside a
 /// serving gateway (`admin::open_for_settings`), whose next shift open reads it.
-pub async fn run_set_cash_carry(cfg: &Path, fn_id: String, mode: &str) -> Result<(), CfgAdminError> {
+pub async fn run_set_cash_carry(
+    cfg: &Path,
+    fn_id: String,
+    mode: &str,
+) -> Result<(), CfgAdminError> {
     let mode = crate::db::repositories::cash_carry_settings::CashCarryMode::from_cli_str(mode)
         .ok_or_else(|| CfgAdminError::InvalidCashCarryMode(mode.to_string()))?;
     let cfg_text = std::fs::read_to_string(cfg)

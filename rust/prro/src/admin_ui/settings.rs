@@ -1207,7 +1207,10 @@ mod tests {
             (CashCarryMode::Reset, "reset", "carry"),
         ] {
             let html = cash_carry_section("/kasa/4000000055/nalashtuvannia", "<csrf/>", mode);
-            assert!(html.contains("<h2>Залишок готівки між змінами</h2>"), "{html}");
+            assert!(
+                html.contains("<h2>Залишок готівки між змінами</h2>"),
+                "{html}"
+            );
             assert!(
                 html.contains("action=\"/kasa/4000000055/nalashtuvannia/zalyshok-hotivky\""),
                 "{html}"
@@ -1223,7 +1226,10 @@ mod tests {
             );
             assert_eq!(html.matches(" checked").count(), 1, "{html}");
             assert!(html.contains("> переносити</label>"), "{html}");
-            assert!(html.contains("> обнуляти (як у WebCheck)</label>"), "{html}");
+            assert!(
+                html.contains("> обнуляти (як у WebCheck)</label>"),
+                "{html}"
+            );
             assert!(html.contains("prro admin set-cash-carry"), "{html}");
             assert!(html.contains(&esc(&cash_carry_hint(mode))), "{html}");
         }

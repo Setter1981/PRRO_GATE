@@ -147,9 +147,13 @@ async fn go_offline(ctx: &interp::FuzzCtx, n: usize) {
     prro::admin::seed_dps_offline_codes(&ctx.pool, ctx.fn_id(), &codes)
         .await
         .expect("seed offline codes");
-    prro::admin::go_offline(&ctx.pool, ctx.fn_id(), "test: the tax service is unreachable")
-        .await
-        .expect("go offline");
+    prro::admin::go_offline(
+        &ctx.pool,
+        ctx.fn_id(),
+        "test: the tax service is unreachable",
+    )
+    .await
+    .expect("go offline");
 }
 
 // ── reset (the default) ─────────────────────────────────────────────────────
@@ -184,7 +188,11 @@ async fn reset_is_the_default_after_a_z_the_next_shift_opens_with_zero() {
             row("OPENED", 0, "RESET"),
         ]
     );
-    assert_eq!(x_report(&mut ctx).await, 0, "yesterday's cash is not in the drawer");
+    assert_eq!(
+        x_report(&mut ctx).await,
+        0,
+        "yesterday's cash is not in the drawer"
+    );
 
     run(&mut ctx, &[Op::OnlineSell(DpsScript::ack_path())]).await;
     assert_eq!(x_report(&mut ctx).await, KOP, "only this shift's sale");
@@ -220,7 +228,10 @@ async fn reset_a_withdrawal_over_the_shifts_cash_is_refused_until_a_morning_depo
     ] {
         let out = interp::run_op(&mut ctx, &op).await;
         eprintln!("TRACE op {op:?} -> {out:?}");
-        assert!(refused_for_cash(&out), "{op:?} over an empty drawer: {out:?}");
+        assert!(
+            refused_for_cash(&out),
+            "{op:?} over an empty drawer: {out:?}"
+        );
     }
     assert_eq!(docs_of(&ctx, "SERVICE_OUT").await, 0);
     assert_eq!(docs_of(&ctx, "RETURN").await, 0);
@@ -401,7 +412,11 @@ async fn reset_an_offline_shift_open_opens_with_zero() {
     assert_eq!(pending, row("OPENED_LOCAL_PENDING_DRAIN", 0, "RESET"));
     assert_eq!(x_open, 0);
     assert_eq!(x_sold, KOP);
-    assert_eq!(drained, row("OPENED", 0, "RESET"), "the drain keeps the opening");
+    assert_eq!(
+        drained,
+        row("OPENED", 0, "RESET"),
+        "the drain keeps the opening"
+    );
 }
 
 #[tokio::test]
