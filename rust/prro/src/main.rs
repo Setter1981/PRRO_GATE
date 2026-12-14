@@ -685,6 +685,20 @@ enum AdminCmd {
         #[arg(long, default_value_t = false)]
         off: bool,
     },
+    /// A register's cash in the drawer across shifts: `carry` — a new shift opens with the
+    /// previous shift's closing drawer; `reset` — with 0, like WebCheck (the default; the
+    /// cashiers record the morning float with a service deposit). Applies from the next shift
+    /// open. Runs beside a serving gateway (also on the register's settings page of the admin
+    /// UI).
+    SetCashCarry {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long = "fn")]
+        fiscal_number: String,
+        /// `carry` or `reset`.
+        #[arg(long)]
+        mode: String,
+    },
     /// W4-Z0 — explicit per-FN defaults bootstrap (recovery from
     /// failed `add-operator` bootstrap, or operator-driven re-seed).
     BootstrapDefaults {
@@ -1722,6 +1736,14 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 )
                 .await,
                 "set-scheduled-z",
+            ),
+            AdminCmd::SetCashCarry {
+                config,
+                fiscal_number,
+                mode,
+            } => w4z0_dispatch(
+                prro::admin_w4_z0::run_set_cash_carry(&config, fiscal_number, &mode).await,
+                "set-cash-carry",
             ),
             AdminCmd::BootstrapDefaults {
                 config,
