@@ -1,2 +1,6 @@
 test-support	prro	prro	runtime::supervisor::held_probe_backoff_tests::a_failed_probe_waits_out_exactly_the_interval_and_a_good_one_clears_it	false
+test-support	prro	prro	runtime::supervisor::held_probe_backoff_tests::a_register_not_stopped_keeps_the_minute_and_the_five_minute_backoff	false
+test-support	prro	prro	runtime::supervisor::held_probe_backoff_tests::a_stopped_register_is_asked_again_at_the_next_pass_after_a_failed_probe	false
+test-support	prro	prro	runtime::supervisor::held_probe_backoff_tests::a_stopped_register_is_due_at_every_ten_second_pass	false
 test-support	prro	prro	runtime::supervisor::held_probe_backoff_tests::only_a_failed_probe_or_an_unanswered_or_refused_resend_backs_off	false
+test-support	prro	prro	runtime::supervisor::held_probe_backoff_tests::the_loop_ticks_every_ten_seconds_while_a_register_is_stopped	false
