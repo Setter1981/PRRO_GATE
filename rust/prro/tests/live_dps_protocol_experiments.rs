@@ -703,7 +703,9 @@ enum DocKind {
         sell_count: u32,
     },
     /// A service cash deposit (`<C T="2">…<I …>`, production `CanonicalDoc::ServiceIn`).
-    ServiceIn { amount_kop: i64 },
+    ServiceIn {
+        amount_kop: i64,
+    },
     /// A cash return of the test sale (`<C T="1">`, production `CanonicalDoc::Return`); the
     /// envelope's `id_cancel` (the sale's fiscal number) is set by the caller.
     Return,
@@ -2322,14 +2324,26 @@ fn e43_plan() -> Vec<(&'static str, &'static str, &'static str)> {
             "H(shift open) if the tip is the shift open, H(S1) if it is S1",
         ),
         ("SALE S3, DI 3", "key 1", "H(S2)"),
-        ("delLastChkId(id of S2 — NOT the last)", "key 1 (request)", "-"),
+        (
+            "delLastChkId(id of S2 — NOT the last)",
+            "key 1 (request)",
+            "-",
+        ),
         ("lastChk", "key 1 (read)", "-"),
         ("delLastChkId(id of S3)", "key 1 (request)", "-"),
         ("lastChk", "key 1 (read)", "-"),
         ("lastChk", "key 1 (read)", "-"),
-        ("Z: the sales the answers say remain", "key 1", "the server's tip"),
+        (
+            "Z: the sales the answers say remain",
+            "key 1",
+            "the server's tip",
+        ),
         ("lastChk — only if that Z was refused", "key 1 (read)", "-"),
-        ("Z: every accepted sale (cleanup) — only then", "key 1", "the server's tip"),
+        (
+            "Z: every accepted sale (cleanup) — only then",
+            "key 1",
+            "the server's tip",
+        ),
     ]
 }
 
@@ -2341,7 +2355,11 @@ fn e44_plan(phase: &str) -> Vec<(&'static str, &'static str, &'static str)> {
         ("lastChk", "key 1 (read)", "-"),
     ];
     let closing = [
-        ("lastChk — only to close after a refusal", "key 1 (read)", "-"),
+        (
+            "lastChk — only to close after a refusal",
+            "key 1 (read)",
+            "-",
+        ),
         ("Z — only then", "key 1", "the server's tip"),
         ("lastChk — only if that Z was refused", "key 1 (read)", "-"),
         ("cleanup Z — only then", "key 1", "the server's tip"),
@@ -2350,7 +2368,11 @@ fn e44_plan(phase: &str) -> Vec<(&'static str, &'static str, &'static str)> {
     match phase {
         "open" => {
             plan.push(("SHIFT_OPEN, DI 0", "key 1", "the server's tip"));
-            plan.push(("SALE S1 1.00 cash, DI 1 — then the shift is LEFT OPEN", "key 1", "H(shift open)"));
+            plan.push((
+                "SALE S1 1.00 cash, DI 1 — then the shift is LEFT OPEN",
+                "key 1",
+                "H(shift open)",
+            ));
             plan.extend(closing);
         }
         "after_wait" => {
@@ -2380,19 +2402,43 @@ fn e45_plan() -> Vec<(&'static str, &'static str, &'static str)> {
     vec![
         ("statusRro", "key 1 (read)", "-"),
         ("lastChk", "key 1 (read)", "-"),
-        ("code request 1, SIZE 3", "key 1 (code request)", "the server's tip"),
+        (
+            "code request 1, SIZE 3",
+            "key 1 (code request)",
+            "the server's tip",
+        ),
         ("lastChk", "key 1 (read)", "-"),
-        ("code request 2, SIZE 3", "key 1 (code request)", "the server's tip"),
+        (
+            "code request 2, SIZE 3",
+            "key 1 (code request)",
+            "the server's tip",
+        ),
         ("lastChk", "key 1 (read)", "-"),
         ("SHIFT_OPEN, DI 0", "key 1", "the server's tip"),
-        ("offline BEGIN, DI 1, the FIRST code of list 2", "key 1", "H(shift open)"),
-        ("offline SALE 1.00 cash, DI 2, the SECOND code", "key 1", "H(BEGIN)"),
+        (
+            "offline BEGIN, DI 1, the FIRST code of list 2",
+            "key 1",
+            "H(shift open)",
+        ),
+        (
+            "offline SALE 1.00 cash, DI 2, the SECOND code",
+            "key 1",
+            "H(BEGIN)",
+        ),
         ("END, DI 3", "key 1", "H(offline sale)"),
         ("code request 3, SIZE 3", "key 1 (code request)", "H(END)"),
         ("lastChk", "key 1 (read)", "-"),
         ("Z: 1 sale", "key 1", "the server's tip"),
-        ("closing, only after an unexpected answer: lastChk", "key 1 (read)", "-"),
-        ("closing: END, only if an offline session is open", "key 1", "the server's tip"),
+        (
+            "closing, only after an unexpected answer: lastChk",
+            "key 1 (read)",
+            "-",
+        ),
+        (
+            "closing: END, only if an offline session is open",
+            "key 1",
+            "the server's tip",
+        ),
         ("closing: Z", "key 1", "the server's tip"),
     ]
 }
@@ -2405,7 +2451,11 @@ fn e46_plan() -> Vec<(&'static str, &'static str, &'static str)> {
         ("SHIFT_OPEN, DI 0", "key 1", "the server's tip"),
         ("SERVICE deposit 1.00, DI 1", "key 1", "H(shift open)"),
         ("delLastChk", "key 1 (request)", "-"),
-        ("lastChk: is the deposit still the tip?", "key 1 (read)", "-"),
+        (
+            "lastChk: is the deposit still the tip?",
+            "key 1 (read)",
+            "-",
+        ),
         ("SALE 1.00 cash, DI 2", "key 1", "the server's tip"),
         (
             "cash RETURN of that sale, DI 3, id_cancel = the sale's id",
@@ -2415,9 +2465,17 @@ fn e46_plan() -> Vec<(&'static str, &'static str, &'static str)> {
         ("delLastChk", "key 1 (request)", "-"),
         ("lastChk: which document is the tip?", "key 1 (read)", "-"),
         ("lastChk", "key 1 (read)", "-"),
-        ("Z: what the answers say remains", "key 1", "the server's tip"),
+        (
+            "Z: what the answers say remains",
+            "key 1",
+            "the server's tip",
+        ),
         ("lastChk — only if that Z was refused", "key 1 (read)", "-"),
-        ("cleanup Z (everything accepted) — only then", "key 1", "the server's tip"),
+        (
+            "cleanup Z (everything accepted) — only then",
+            "key 1",
+            "the server's tip",
+        ),
     ]
 }
 
@@ -7497,9 +7555,17 @@ async fn held_tip(run: &mut Run, held: &mut Held, shift_open: [u8; 32], label: &
 /// The experiment's own Z if it closed the shift; else a Z from what the server holds with
 /// the revoked documents left out, and — only if that Z is refused and something was
 /// revoked — a cleanup Z with everything accepted.
-async fn close_with_held(run: &mut Run, held: &Held, label: &str) -> (bool, String, Option<String>) {
+async fn close_with_held(
+    run: &mut Run,
+    held: &Held,
+    label: &str,
+) -> (bool, String, Option<String>) {
     if let Some(id) = &held.z_id {
-        return (true, "CLOSED by the experiment's Z".into(), Some(id.clone()));
+        return (
+            true,
+            "CLOSED by the experiment's Z".into(),
+            Some(id.clone()),
+        );
     }
     if !run.shift_open_sent && !held.session_maybe_open {
         return (true, "CLOSED (no shift was opened)".into(), None);
@@ -7561,9 +7627,21 @@ async fn live_e43_del_last_check_id_on_the_tip() {
 
 async fn e43_body(run: &mut Run, held: &mut Held) -> Result<(), String> {
     run.open_shift().await?;
-    let h_open = run.expected_tip.ok_or("internal: no tip after the shift open")?;
-    let s1 = held_send(run, held, "S1", HeldKind::Sale, DocKind::Sale, 1, h_open, None, None)
-        .await?;
+    let h_open = run
+        .expected_tip
+        .ok_or("internal: no tip after the shift open")?;
+    let s1 = held_send(
+        run,
+        held,
+        "S1",
+        HeldKind::Sale,
+        DocKind::Sale,
+        1,
+        h_open,
+        None,
+        None,
+    )
+    .await?;
     let del = run
         .del_last("E43 delLastChkId(id of S1, the tip)", Some(s1.id.clone()))
         .await?;
