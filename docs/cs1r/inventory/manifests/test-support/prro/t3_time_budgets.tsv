@@ -1,0 +1,6 @@
+test-support	prro	prro::t3_time_budgets	pin2_offline_session_36h_sell_refused_z_allowed	false
+test-support	prro	prro::t3_time_budgets	pin3_month_168h_accumulator_and_rollover	false
+test-support	prro	prro::t3_time_budgets	pin3b_rollover_does_not_reset_running_36h_session	false
+test-support	prro	prro::t3_time_budgets	pin4_enforcement_off_admits_but_tracking_moves	false
+test-support	prro	prro::t3_time_budgets	pin5_budgets_survive_reboot_recompute_equals	false
+test-support	prro	prro::t3_time_budgets	pin6_backwards_clock_clamps_no_negative_no_failopen	false

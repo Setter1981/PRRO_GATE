@@ -1,0 +1,2 @@
+live-dps	prro	prro::shift_transition_service_is_sole_node_state_writer	allowlisted_writers_still_exist	false
+live-dps	prro	prro::shift_transition_service_is_sole_node_state_writer	node_state_shift_projection_is_written_only_by_the_transition_service	false

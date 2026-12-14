@@ -1,0 +1,5 @@
+test-support	prro	prro::app_boot	boot_applies_migrations_and_returns_pool	false
+test-support	prro	prro::app_boot	boot_creates_parent_dir_for_db_path	false
+test-support	prro	prro::app_boot	boot_is_idempotent_across_two_calls	false
+test-support	prro	prro::app_boot	config_parses_full_toml_with_optional_keys_dir	false
+test-support	prro	prro::app_boot	config_rejects_missing_required_section	false

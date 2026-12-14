@@ -1,0 +1,7 @@
+test-support	prro	prro::repo_fn_outgress_profile	delete_missing_profile_returns_not_found	false
+test-support	prro	prro::repo_fn_outgress_profile	delete_profile_removes_row	false
+test-support	prro	prro::repo_fn_outgress_profile	get_missing_returns_none	false
+test-support	prro	prro::repo_fn_outgress_profile	invalid_profile_string_in_db_surfaces_as_parse_error	false
+test-support	prro	prro::repo_fn_outgress_profile	list_profiles_returns_all	false
+test-support	prro	prro::repo_fn_outgress_profile	set_and_get_roundtrip	false
+test-support	prro	prro::repo_fn_outgress_profile	set_profile_is_upsert	false

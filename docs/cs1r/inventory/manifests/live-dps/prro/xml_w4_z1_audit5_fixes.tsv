@@ -1,0 +1,5 @@
+live-dps	prro	prro::xml_w4_z1_audit5_fixes	aggregation_overflow_returns_typed_error_not_panic	false
+live-dps	prro	prro::xml_w4_z1_audit5_fixes	empty_map_with_no_tax_grouped_items_succeeds_back_compat	false
+live-dps	prro	prro::xml_w4_z1_audit5_fixes	fail_closed_when_items_carry_tax_group_but_map_is_empty	false
+live-dps	prro	prro::xml_w4_z1_audit5_fixes	renamed_helper_has_check_semantics_skip_on_unknown	false
+live-dps	prro	prro::xml_w4_z1_audit5_fixes	z_report_canonical_doc_populates_aggregations_when_payload_provides_them	true

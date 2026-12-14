@@ -1,0 +1,9 @@
+test-support	prro-domain	prro-domain::rp_cs1_5_id_representation	blob_id_serde_transparent_is_bare_uuid	false
+test-support	prro-domain	prro-domain::rp_cs1_5_id_representation	blob_ids_from_bytes_as_bytes_roundtrip_exact	false
+test-support	prro-domain	prro-domain::rp_cs1_5_id_representation	blob_ids_new_is_uuid_v7	false
+test-support	prro-domain	prro-domain::rp_cs1_5_id_representation	cashier_id_from_persisted_unchecked_bypasses_validation_silently	false
+test-support	prro-domain	prro-domain::rp_cs1_5_id_representation	cashier_id_from_str_roundtrip	false
+test-support	prro-domain	prro-domain::rp_cs1_5_id_representation	cashier_id_new_rejects_empty_and_too_long	false
+test-support	prro-domain	prro-domain::rp_cs1_5_id_representation	cashier_id_serde_transparent_is_bare_string	false
+test-support	prro-domain	prro-domain::rp_cs1_5_id_representation	driver_id_new_trims_and_rejects	false
+test-support	prro-domain	prro-domain::rp_cs1_5_id_representation	shift_id_deterministic_for_shift_open_is_stable_v5	false

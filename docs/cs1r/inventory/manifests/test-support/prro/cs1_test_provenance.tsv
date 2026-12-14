@@ -1,0 +1,8 @@
+test-support	prro	prro::cs1_test_provenance	a2c_decode_type_is_pinned_in_sig	false
+test-support	prro	prro::cs1_test_provenance	a4_runtime_sql_alias_removal_is_catalogued_not_hidden	false
+test-support	prro	prro::cs1_test_provenance	cs1_immutable_provenance_base_vs_head	false
+test-support	prro	prro::cs1_test_provenance	cs1_live_drift_base_vs_worktree	false
+test-support	prro	prro::cs1_test_provenance	cs1_provenance_set_is_exactly_79	false
+test-support	prro	prro::cs1_test_provenance	mint_canonical_fingerprints	true
+test-support	prro	prro::cs1_test_provenance	pin_loader_reads_only_canonical_path	false
+test-support	prro	prro::cs1_test_provenance	print_manual_residual_fingerprint	true
