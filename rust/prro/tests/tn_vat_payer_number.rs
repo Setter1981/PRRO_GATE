@@ -378,12 +378,12 @@ async fn with_a_vat_number_the_code_request_carries_it() {
     };
     let dps = ScriptedDps::new(Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
     dps.push_ask_codes(Ok(OfflineCodesResponse {
-        codes: (0..3).map(|i| format!("code-{i}")).collect(),
+        codes: (0..60).map(|i| format!("code-{i}")).collect(),
     }));
     let settings = Settings {
         enabled: true,
         min_free: 50,
-        batch: 3,
+        batch: 500,
         check_every: Duration::from_secs(300),
         backoff: Duration::from_secs(3600),
         reach_timeout: Duration::from_millis(200),
@@ -399,7 +399,7 @@ async fn with_a_vat_number_the_code_request_carries_it() {
         Instant::now(),
     )
     .await;
-    assert_eq!(outcome, Outcome::Granted { inserted: 3 });
+    assert_eq!(outcome, Outcome::Granted { inserted: 60 });
     let signed = signer.signed.lock().unwrap().clone();
     assert_eq!(signed.len(), 1, "one request signed");
     let request = String::from_utf8(signed[0].clone()).expect("the request is ASCII");
