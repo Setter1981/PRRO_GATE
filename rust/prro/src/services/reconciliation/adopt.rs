@@ -758,7 +758,6 @@ impl Local {
                 (_, Some(observed)) => CheckOutcome::WouldRefuse(Refused::ShiftOpen {
                     observed: observed.clone(),
                 }),
-                (NodeObs::MissingWithLedger, None) => no_node(),
                 _ => CheckOutcome::Ok("closed".to_string()),
             },
         ));
