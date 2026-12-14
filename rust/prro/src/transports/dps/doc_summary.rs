@@ -102,7 +102,7 @@ fn parse_attrs(s: &str) -> Vec<(String, String)> {
         let quote = chars[i];
         i += 1;
         let value_start = i;
-        while i < chars.len() && chars[i] != quote {
+        while i <= chars.len() && chars[i] != quote {
             i += 1;
         }
         let value: String = chars[value_start..i.min(chars.len())].iter().collect();
