@@ -462,7 +462,10 @@ pub(crate) fn classify_send_outcome(
             server_fiscal_no, ..
         } => SendDisposition::Proceed { server_fiscal_no },
         StageSendOutcome::Routed { decision, .. } => match decision.target_state {
-            DocState::Rejected => SendDisposition::Reject(FiscalError::DpsRejected { request_id }),
+            DocState::Rejected => SendDisposition::Reject(FiscalError::DpsRejected {
+                request_id,
+                server_refusal: None,
+            }),
             DocState::ErrorRetryable => SendDisposition::InProgress,
             // stage_send only ever routes to Rejected | ErrorRetryable
             // (error_routing.rs); any other target is a structural breach.

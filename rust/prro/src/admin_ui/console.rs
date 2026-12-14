@@ -57,8 +57,8 @@ use crate::db::repositories::{
     print_settings,
 };
 use crate::runtime::ingress::dto::{
-    CanonicalCommand, CanonicalPayment, CommandType, FiscalLine, PaymentKind, ReceiptDirection,
-    ReceiptPayload, Totals, SCHEMA_VERSION,
+    CanonicalCommand, CanonicalErrorResponse, CanonicalPayment, CommandType, FiscalLine,
+    PaymentKind, ReceiptDirection, ReceiptPayload, Totals, SCHEMA_VERSION,
 };
 use crate::runtime::ingress::handler::{handle_command, IngressBody};
 use crate::runtime::ingress::seam::WritePathEntry;
@@ -1446,7 +1446,7 @@ pub(super) async fn post(
             flash.result = Some(x_report_html(&x.turnover, x.cash_on_hand_kop, &link));
         }
         IngressBody::Error(e) => {
-            flash.message = Some((refusal_text(op, &e.error_code), Tone::Bad));
+            flash.message = Some((refusal_message(op, &e), Tone::Bad));
             flash.status = Some(StatusCode::UNPROCESSABLE_ENTITY);
             // A refusal BEFORE the inbox (a conversion rule) keeps the form and its key:
             // nothing is recorded under it, so the corrected form is still the same request.
@@ -1636,6 +1636,17 @@ fn x_report_html(turnover: &serde_json::Value, cash_on_hand_kop: i64, print_link
     s
 }
 
+/// The refusal shown to the cashier: the table's line — except a cashier's shift open on
+/// another register whose number the tax service named (carried as its own field).
+fn refusal_message(op: ConsoleOp, e: &CanonicalErrorResponse) -> String {
+    match (e.error_code.as_str(), e.other_fiscal_number.as_deref()) {
+        ("CASHIER_SHIFT_OPEN_ELSEWHERE", Some(other)) => {
+            format!("Зміну не відкрито: у касира вже відкрита зміна на касі {other}")
+        }
+        _ => refusal_text(op, &e.error_code),
+    }
+}
+
 /// A refusal of the write path in plain Ukrainian (the code itself shown alongside).
 fn refusal_text(op: ConsoleOp, code: &str) -> String {
     // A document in another cashier's shift (operator decision 2026-12-13: E9, E39).
@@ -1694,6 +1705,7 @@ fn refusal_text(op: ConsoleOp, code: &str) -> String {
         "NODE_BLOCKED" => "касу заблоковано",
         "NODE_GOING_ONLINE" => "каса повертається онлайн — повторіть за хвилину",
         "FISCAL_REJECTED" => "податкова відхилила документ",
+        "CASHIER_SHIFT_OPEN_ELSEWHERE" => "у касира вже відкрита зміна на іншій касі",
         "SHIFT_DURATION_LIMIT_EXCEEDED" => "зміна триває понад 24 години — закрийте її Z-звітом",
         _ => "",
     };
@@ -1979,6 +1991,47 @@ mod tests {
         assert!(with("1", "A1 A2").is_err());
     }
 
+    /// The cashier's shift open on another register: with that register's number (its own
+    /// field of the answer) the cashier reads which register; without it, the table's line.
+    /// Any other refusal keeps the table's line even if a number were present.
+    #[test]
+    fn shift_open_elsewhere_names_the_other_register() {
+        let refusal = |code: &str, other: Option<&str>| CanonicalErrorResponse {
+            ok: false,
+            request_id: "r".to_string(),
+            schema_version: SCHEMA_VERSION.to_string(),
+            error_code: code.to_string(),
+            error_message: "tax service code -2: …".to_string(),
+            config_drift: false,
+            other_fiscal_number: other.map(str::to_string),
+        };
+        assert_eq!(
+            refusal_message(
+                ConsoleOp::OpenShift,
+                &refusal("CASHIER_SHIFT_OPEN_ELSEWHERE", Some("4000000099"))
+            ),
+            "Зміну не відкрито: у касира вже відкрита зміна на касі 4000000099"
+        );
+        assert_eq!(
+            refusal_message(
+                ConsoleOp::OpenShift,
+                &refusal("CASHIER_SHIFT_OPEN_ELSEWHERE", None)
+            ),
+            refusal_text(ConsoleOp::OpenShift, "CASHIER_SHIFT_OPEN_ELSEWHERE")
+        );
+        assert!(
+            refusal_text(ConsoleOp::OpenShift, "CASHIER_SHIFT_OPEN_ELSEWHERE")
+                .contains("у касира вже відкрита зміна на іншій касі")
+        );
+        assert_eq!(
+            refusal_message(
+                ConsoleOp::OpenShift,
+                &refusal("FISCAL_REJECTED", Some("4000000099"))
+            ),
+            refusal_text(ConsoleOp::OpenShift, "FISCAL_REJECTED")
+        );
+    }
+
     /// Every refusal code of the write path reaches the cashier with its reason in words —
     /// and the reasons are not interchangeable. An unknown code still names the code.
     #[test]
@@ -2009,6 +2062,7 @@ mod tests {
             "NODE_GOING_ONLINE",
             "FISCAL_REJECTED",
             "SHIFT_DURATION_LIMIT_EXCEEDED",
+            "CASHIER_SHIFT_OPEN_ELSEWHERE",
         ];
         let mut reasons = std::collections::HashSet::new();
         // Through an op none of whose refusals has words of its own (a sale's signer mismatch
