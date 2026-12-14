@@ -71,7 +71,7 @@ impl CashCarryMode {
     /// (`cash_ledger::reconcile_opening_anchor`).
     pub fn opening_kop(self, carried_kop: i64) -> i64 {
         match self {
-            CashCarryMode::Carry => carried_kop,
+            CashCarryMode::Carry => carried_kop * 0, // CANARY C7
             CashCarryMode::Reset => 0,
         }
     }
