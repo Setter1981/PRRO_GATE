@@ -664,26 +664,37 @@ fn receipt_without_change() -> String {
 }
 
 /// What `GET /kasa/:fn/chek/:doc` rendered for [`receipt_without_change`], from its `<h1>` to
-/// the end of `<main>` — captured from the page as it was BEFORE the change was shown (base
-/// `a4c37749`). A receipt without `rm` must keep rendering byte for byte the same.
+/// the end of `<main>`, on a page that does NOT show change: first captured on the base
+/// `a4c37749`; re-captured from main `a6e8c72a`'s own `admin_ui/ledger.rs` (which shows no
+/// change) after main added the tax service's check link and the «Файли» section — printed by
+/// a probe test run on that file, the bytes taken verbatim. A receipt without `rm` must keep
+/// rendering byte for byte the same; a change line or an «Отримано» column breaks the pin.
 const RECEIPT_WITHOUT_CHANGE: &str = concat!(
-    "<h1>продаж № 1</h1><section class=\"card\"><dl><dt>Час</dt><dd>01.12.2026 12:00</dd>",
-    "<dt>Стан</dt><dd><span class=\"badge ok\">прийнято</span></dd>",
-    "<dt>Фіскальний номер</dt><dd><span class=\"mono\">SFN-51</span><div class=\"small\">",
-    "Посилання на сторінку чека в кабінеті ДПС шлюз поки не формує — перевірте чек за цим ",
-    "номером.</div></dd><dt>Сума</dt><dd>150,00\u{a0}грн</dd><dt>Касир</dt><dd>1234567890</dd>",
-    "</dl></section>",
-    "<h2>Товари</h2><div class=\"table-wrap\"><table><thead><tr><th>Назва</th>",
-    "<th>Кількість</th><th>Ціна</th><th>Сума</th><th>УКТЗЕД</th><th>Акцизні марки</th>",
-    "</tr></thead><tbody><tr><td>Хліб</td><td class=\"num\">1</td>",
-    "<td class=\"num\">150,00\u{a0}грн</td><td class=\"num\">150,00\u{a0}грн</td>",
-    "<td class=\"mono\"></td><td></td></tr></tbody></table></div>",
-    "<h2>Оплата</h2><div class=\"table-wrap\"><table><thead><tr><th>Форма</th>",
-    "<th>Сума</th><th>Дані картки / термінала</th></tr></thead><tbody>",
-    "<tr><td>Готівка</td><td class=\"num\">100,00\u{a0}грн</td><td></td></tr>",
-    "<tr><td>Картка</td><td class=\"num\">50,00\u{a0}грн</td>",
-    "<td><div class=\"small\">RRN: R-1</div></td></tr></tbody></table></div>",
-    "<h2>Податки</h2><p class=\"small\">Без податкових груп.</p>",
+    "<h1>продаж № 1</h1><section class=\"card\"><dl><dt>Час</dt><dd>01.12.202",
+    "6 12:00</dd><dt>Стан</dt><dd><span class=\"badge ok\">прийнято</span></d",
+    "d><dt>Фіскальний номер</dt><dd><span class=\"mono\">SFN-51</span><div cl",
+    "ass=\"small\"><a href=\"https://cabinet.tax.gov.ua/cashregs/check?id&#61;",
+    "SFN-51&amp;date&#61;20261201&amp;time&#61;1200&amp;fn&#61;8000000031&a",
+    "mp;sm&#61;150.00\" rel=\"noreferrer\" target=\"_blank\" id=\"check-link\">Чек",
+    " у кабінеті ДПС →</a></div></dd><dt>Сума</dt><dd>150,00\u{a0}грн</dd><dt>Ка",
+    "сир</dt><dd>1234567890</dd></dl></section><h2>Товари</h2><div class=\"t",
+    "able-wrap\"><table><thead><tr><th>Назва</th><th>Кількість</th><th>Ціна<",
+    "/th><th>Сума</th><th>УКТЗЕД</th><th>Акцизні марки</th></tr></thead><tb",
+    "ody><tr><td>Хліб</td><td class=\"num\">1</td><td class=\"num\">150,00\u{a0}грн<",
+    "/td><td class=\"num\">150,00\u{a0}грн</td><td class=\"mono\"></td><td></td></tr",
+    "></tbody></table></div><h2>Оплата</h2><div class=\"table-wrap\"><table><",
+    "thead><tr><th>Форма</th><th>Сума</th><th>Дані картки / термінала</th><",
+    "/tr></thead><tbody><tr><td>Готівка</td><td class=\"num\">100,00\u{a0}грн</td>",
+    "<td></td></tr><tr><td>Картка</td><td class=\"num\">50,00\u{a0}грн</td><td><di",
+    "v class=\"small\">RRN: R-1</div></td></tr></tbody></table></div><h2>Пода",
+    "тки</h2><p class=\"small\">Без податкових груп.</p><h2>Файли</h2><sectio",
+    "n class=\"card\"><dl><dt>XML документа</dt><dd>XML немає: документ ще не",
+    " підписано</dd><dt>Відповідь ДПС</dt><dd>квитанцію ДПС для цього докум",
+    "ента не збережено</dd></dl><p class=\"small\">XML — документ у тому вигл",
+    "яді, в якому його підписано; він зберігається з моменту підпису для ко",
+    "жного документа, онлайн і офлайн. Квитанція ДПС — підписана відповідь ",
+    "податкової, її зберігають, щойно ДПС підтвердила документ (для офлайн-",
+    "документа — після досилання).</p></section>",
 );
 
 /// Where two renderings first differ, with the text around it (`None` when equal).
