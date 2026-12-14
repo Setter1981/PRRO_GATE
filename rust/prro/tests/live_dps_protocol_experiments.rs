@@ -702,6 +702,40 @@ enum DocKind {
         sum_kop: i64,
         sell_count: u32,
     },
+    /// A service cash deposit (`<C T="2">…<I …>`, production `CanonicalDoc::ServiceIn`).
+    ServiceIn { amount_kop: i64 },
+    /// A cash return of the test sale (`<C T="1">`, production `CanonicalDoc::Return`); the
+    /// envelope's `id_cancel` (the sale's fiscal number) is set by the caller.
+    Return,
+    /// A Z with cash in / out, a service deposit row and the return count (production Z
+    /// JSON with `service_sums`).
+    ZFull {
+        z_no: u32,
+        cash_in: i64,
+        cash_out: i64,
+        service_in: i64,
+        sells: u32,
+        returns: u32,
+    },
+}
+
+/// The Z JSON of [`DocKind::ZFull`] (the production signer's `ZReportJson`).
+fn z_full_json(cash_in: i64, cash_out: i64, service_in: i64, sells: u32, returns: u32) -> String {
+    let payments = if cash_in == 0 && cash_out == 0 {
+        String::new()
+    } else {
+        format!(
+            r#"{{"name":"CASH","sum_in_kop":{cash_in},"sum_out_kop":{cash_out},"type_code":"0"}}"#
+        )
+    };
+    let service = if service_in == 0 {
+        String::new()
+    } else {
+        format!(r#"{{"name":"SERVICE_IN","sum_in_kop":{service_in},"sum_out_kop":0}}"#)
+    };
+    format!(
+        r#"{{"payments":[{payments}],"service_sums":[{service}],"sell_count":{sells},"return_count":{returns}}}"#
+    )
 }
 
 /// Unsigned XML of `kind` through the production builders; `code` = `<MAC ID>`.
@@ -715,7 +749,7 @@ fn doc_xml(
     code: Option<&str>,
 ) -> Result<Vec<u8>, String> {
     let z_no = match kind {
-        DocKind::Z { z_no, .. } => *z_no,
+        DocKind::Z { z_no, .. } | DocKind::ZFull { z_no, .. } => *z_no,
         _ => 0,
     };
     let mut h = header(fiscal_number, tn, z_no, ts, prev);
@@ -753,6 +787,31 @@ fn doc_xml(
             sell_count,
             ..
         } => z_report_xml_from_json_for_testing(h, di, &z_payload_json(*sum_kop, *sell_count)),
+        DocKind::ServiceIn { amount_kop } => {
+            build_canonical_xml(&CanonicalDoc::ServiceIn(prro::xml::ServiceCheckPayload {
+                header: h,
+                local_number: di,
+                amount_kop: *amount_kop,
+            }))
+            .map_err(|e| e.to_string())
+        }
+        DocKind::Return => {
+            let p = check_payload_from_json_for_testing(h, di, SALE_BODY_JSON, SALE_SUM_KOP, None)
+                .map_err(|e| e.to_string())?;
+            build_canonical_xml(&CanonicalDoc::Return(p)).map_err(|e| e.to_string())
+        }
+        DocKind::ZFull {
+            cash_in,
+            cash_out,
+            service_in,
+            sells,
+            returns,
+            ..
+        } => z_report_xml_from_json_for_testing(
+            h,
+            di,
+            &z_full_json(*cash_in, *cash_out, *service_in, *sells, *returns),
+        ),
     }
 }
 
@@ -765,7 +824,9 @@ fn wire_shape(kind: &DocKind, di: u32) -> (&'static str, i32, DpsCheckType) {
         DocKind::Sale | DocKind::SaleAlt => ("SALE", di as i32, DpsCheckType::Chk),
         DocKind::Begin => ("OFFLINE_BEGIN", di as i32, DpsCheckType::ServiceChk),
         DocKind::End => ("OFFLINE_END", di as i32, DpsCheckType::ServiceChk),
-        DocKind::Z { .. } => ("Z_REPORT", di as i32, DpsCheckType::ZReport),
+        DocKind::Z { .. } | DocKind::ZFull { .. } => ("Z_REPORT", di as i32, DpsCheckType::ZReport),
+        DocKind::ServiceIn { .. } => ("SERVICE_IN", di as i32, DpsCheckType::ServiceChk),
+        DocKind::Return => ("RETURN", di as i32, DpsCheckType::Chk),
     }
 }
 
@@ -2090,6 +2151,281 @@ const E41_DOC_CAP: u32 = 6;
 /// E42: 9 documents (shift open, S1, two BEGINs, S1', END, Z, closing END and Z).
 const E42_DOC_CAP: u32 = 9;
 
+// ─── E43–E46 pure helpers ───────────────────────────────────────────────────
+
+const ENV_E44_PHASE: &str = "PRRO_LIVE_EXPERIMENT_E44_PHASE";
+const ENV_E44_TIP: &str = "PRRO_LIVE_EXPERIMENT_E44_TIP";
+const E44_PHASES: &[&str] = &["open", "after_wait", "finish"];
+
+/// `count=N first=…(5) last=…(2)` — a code list is never logged whole by E45.
+fn code_sample(codes: &[String]) -> String {
+    let first: Vec<&str> = codes.iter().take(5).map(String::as_str).collect();
+    let last: Vec<&str> = codes
+        .iter()
+        .skip(codes.len().saturating_sub(2))
+        .map(String::as_str)
+        .collect();
+    format!(
+        "count={} first={} last={}",
+        codes.len(),
+        first.join(","),
+        last.join(",")
+    )
+}
+
+/// The codes only in `a`, and only in `b` (as sets).
+fn code_diff<'a>(a: &'a [String], b: &'a [String]) -> (Vec<&'a str>, Vec<&'a str>) {
+    let sa: BTreeSet<&str> = a.iter().map(String::as_str).collect();
+    let sb: BTreeSet<&str> = b.iter().map(String::as_str).collect();
+    (
+        sa.difference(&sb).copied().collect(),
+        sb.difference(&sa).copied().collect(),
+    )
+}
+
+/// Counts and at most three samples of each side of a difference.
+fn diff_summary(gone: &[&str], new: &[&str]) -> String {
+    let sample = |v: &[&str]| v.iter().take(3).copied().collect::<Vec<_>>().join(",");
+    format!(
+        "gone={} gone_sample={} new={} new_sample={}",
+        gone.len(),
+        sample(gone),
+        new.len(),
+        sample(new)
+    )
+}
+
+/// A document hash given as 64 hex digits.
+fn hash_checked(v: Option<&str>) -> Result<[u8; 32], String> {
+    let s = v.ok_or_else(|| format!("{ENV_E44_TIP} is required (64 hex digits)"))?;
+    tagged_hash(&format!("h {}", s.trim()), "h ")
+        .filter(|_| s.trim().len() == 64)
+        .ok_or_else(|| format!("{ENV_E44_TIP}={s:?} is not 64 hex digits"))
+}
+
+/// Seconds from a document's Kyiv `<TS>` to `now`.
+fn seconds_since(ts: Option<&str>, now: chrono::DateTime<chrono::Utc>) -> Option<i64> {
+    ts.and_then(parse_kyiv_ts).map(|t| (now - t).num_seconds())
+}
+
+/// A plain Z of `n` 1.00 cash sales, production-shaped.
+fn sales_z(z_no: u32, n: u32) -> DocKind {
+    DocKind::ZFull {
+        z_no,
+        cash_in: SALE_SUM_KOP * i64::from(n),
+        cash_out: 0,
+        service_in: 0,
+        sells: n,
+        returns: 0,
+    }
+}
+
+/// What a document an experiment sent is, for the Z.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HeldKind {
+    Sale,
+    Return,
+    Deposit,
+    /// BEGIN / END: not in the Z.
+    Boundary,
+}
+
+/// One accepted document: its id, hash and time, and whether an answer revoked it.
+#[derive(Debug, Clone)]
+struct HeldDoc {
+    label: &'static str,
+    kind: HeldKind,
+    id: String,
+    hash: [u8; 32],
+    date_time: i64,
+    revoked: bool,
+}
+
+/// What the server holds per the answers (E43, E45, E46).
+#[derive(Debug, Default)]
+struct Held {
+    docs: Vec<HeldDoc>,
+    steps: Vec<String>,
+    z_id: Option<String>,
+    session_maybe_open: bool,
+}
+
+impl Held {
+    fn revoke_id(&mut self, id: &str) {
+        if let Some(d) = self.docs.iter_mut().find(|d| d.id == id) {
+            d.revoked = true;
+        }
+    }
+
+    /// `delLastChk` removes the last document: the last one not yet revoked.
+    fn revoke_last(&mut self) {
+        if let Some(d) = self.docs.iter_mut().rev().find(|d| !d.revoked) {
+            d.revoked = true;
+        }
+    }
+
+    fn any_revoked(&self) -> bool {
+        self.docs.iter().any(|d| d.revoked)
+    }
+
+    /// The Z of what is held; `leave_out_revoked = false` for the cleanup Z.
+    fn z(&self, z_no: u32, leave_out_revoked: bool) -> DocKind {
+        let count = |k: HeldKind| {
+            self.docs
+                .iter()
+                .filter(|d| d.kind == k && !(leave_out_revoked && d.revoked))
+                .count() as u32
+        };
+        let (sells, returns, deposits) = (
+            count(HeldKind::Sale),
+            count(HeldKind::Return),
+            count(HeldKind::Deposit),
+        );
+        DocKind::ZFull {
+            z_no,
+            cash_in: SALE_SUM_KOP * i64::from(sells),
+            cash_out: SALE_SUM_KOP * i64::from(returns),
+            service_in: SALE_SUM_KOP * i64::from(deposits),
+            sells,
+            returns,
+        }
+    }
+
+    /// Which document the server's tip is: one of ours, the shift open, or neither.
+    fn tip_name(&self, tip: Option<[u8; 32]>, shift_open: [u8; 32]) -> String {
+        match tip {
+            None => "unreadable".into(),
+            Some(t) if t == shift_open => "the shift open".into(),
+            Some(t) => self
+                .docs
+                .iter()
+                .rev()
+                .find(|d| d.hash == t)
+                .map(|d| d.label.to_string())
+                .unwrap_or_else(|| "another document".into()),
+        }
+    }
+}
+
+/// E43's planned messages: what, signed by, chained from.
+fn e43_plan() -> Vec<(&'static str, &'static str, &'static str)> {
+    vec![
+        ("statusRro", "key 1 (read)", "-"),
+        ("lastChk", "key 1 (read)", "-"),
+        ("SHIFT_OPEN, DI 0", "key 1", "the server's tip"),
+        ("SALE S1 1.00 cash, DI 1", "key 1", "H(shift open)"),
+        ("delLastChkId(id of S1, the tip)", "key 1 (request)", "-"),
+        ("lastChk: is the tip the shift open?", "key 1 (read)", "-"),
+        (
+            "SALE S2, DI 2",
+            "key 1",
+            "H(shift open) if the tip is the shift open, H(S1) if it is S1",
+        ),
+        ("SALE S3, DI 3", "key 1", "H(S2)"),
+        ("delLastChkId(id of S2 — NOT the last)", "key 1 (request)", "-"),
+        ("lastChk", "key 1 (read)", "-"),
+        ("delLastChkId(id of S3)", "key 1 (request)", "-"),
+        ("lastChk", "key 1 (read)", "-"),
+        ("lastChk", "key 1 (read)", "-"),
+        ("Z: the sales the answers say remain", "key 1", "the server's tip"),
+        ("lastChk — only if that Z was refused", "key 1 (read)", "-"),
+        ("Z: every accepted sale (cleanup) — only then", "key 1", "the server's tip"),
+    ]
+}
+
+/// E44's planned messages per phase (the closing ones only after a refusal, except in
+/// `finish`).
+fn e44_plan(phase: &str) -> Vec<(&'static str, &'static str, &'static str)> {
+    let reads = [
+        ("statusRro", "key 1 (read)", "-"),
+        ("lastChk", "key 1 (read)", "-"),
+    ];
+    let closing = [
+        ("lastChk — only to close after a refusal", "key 1 (read)", "-"),
+        ("Z — only then", "key 1", "the server's tip"),
+        ("lastChk — only if that Z was refused", "key 1 (read)", "-"),
+        ("cleanup Z — only then", "key 1", "the server's tip"),
+    ];
+    let mut plan: Vec<_> = reads.to_vec();
+    match phase {
+        "open" => {
+            plan.push(("SHIFT_OPEN, DI 0", "key 1", "the server's tip"));
+            plan.push(("SALE S1 1.00 cash, DI 1 — then the shift is LEFT OPEN", "key 1", "H(shift open)"));
+            plan.extend(closing);
+        }
+        "after_wait" => {
+            plan.push(("delLastChk", "key 1 (request)", "-"));
+            plan.push(("lastChk: has the tip moved back?", "key 1 (read)", "-"));
+            plan.push((
+                "SALE S2 1.00 cash, DI = the server's last + 1 — then LEFT OPEN",
+                "key 1",
+                "the server's tip after the delete",
+            ));
+            plan.extend(closing);
+        }
+        _ => {
+            plan.push(("delLastChk", "key 1 (request)", "-"));
+            plan.push(("lastChk: has the tip moved back?", "key 1 (read)", "-"));
+            plan.push(("lastChk", "key 1 (read)", "-"));
+            plan.push(("Z: the sales that remain", "key 1", "the server's tip"));
+            plan.push(("lastChk — only if that Z was refused", "key 1 (read)", "-"));
+            plan.push(("cleanup Z — only then", "key 1", "the server's tip"));
+        }
+    }
+    plan
+}
+
+/// E45's planned messages (the closing three only after an unexpected answer).
+fn e45_plan() -> Vec<(&'static str, &'static str, &'static str)> {
+    vec![
+        ("statusRro", "key 1 (read)", "-"),
+        ("lastChk", "key 1 (read)", "-"),
+        ("code request 1, SIZE 3", "key 1 (code request)", "the server's tip"),
+        ("lastChk", "key 1 (read)", "-"),
+        ("code request 2, SIZE 3", "key 1 (code request)", "the server's tip"),
+        ("lastChk", "key 1 (read)", "-"),
+        ("SHIFT_OPEN, DI 0", "key 1", "the server's tip"),
+        ("offline BEGIN, DI 1, the FIRST code of list 2", "key 1", "H(shift open)"),
+        ("offline SALE 1.00 cash, DI 2, the SECOND code", "key 1", "H(BEGIN)"),
+        ("END, DI 3", "key 1", "H(offline sale)"),
+        ("code request 3, SIZE 3", "key 1 (code request)", "H(END)"),
+        ("lastChk", "key 1 (read)", "-"),
+        ("Z: 1 sale", "key 1", "the server's tip"),
+        ("closing, only after an unexpected answer: lastChk", "key 1 (read)", "-"),
+        ("closing: END, only if an offline session is open", "key 1", "the server's tip"),
+        ("closing: Z", "key 1", "the server's tip"),
+    ]
+}
+
+/// E46's planned messages.
+fn e46_plan() -> Vec<(&'static str, &'static str, &'static str)> {
+    vec![
+        ("statusRro", "key 1 (read)", "-"),
+        ("lastChk", "key 1 (read)", "-"),
+        ("SHIFT_OPEN, DI 0", "key 1", "the server's tip"),
+        ("SERVICE deposit 1.00, DI 1", "key 1", "H(shift open)"),
+        ("delLastChk", "key 1 (request)", "-"),
+        ("lastChk: is the deposit still the tip?", "key 1 (read)", "-"),
+        ("SALE 1.00 cash, DI 2", "key 1", "the server's tip"),
+        (
+            "cash RETURN of that sale, DI 3, id_cancel = the sale's id",
+            "key 1",
+            "H(sale)",
+        ),
+        ("delLastChk", "key 1 (request)", "-"),
+        ("lastChk: which document is the tip?", "key 1 (read)", "-"),
+        ("lastChk", "key 1 (read)", "-"),
+        ("Z: what the answers say remains", "key 1", "the server's tip"),
+        ("lastChk — only if that Z was refused", "key 1 (read)", "-"),
+        ("cleanup Z (everything accepted) — only then", "key 1", "the server's tip"),
+    ]
+}
+
+/// Documents (`sendChkV2`) in a plan: the lines signed plainly by key 1.
+fn plan_docs(plan: &[(&str, &str, &str)]) -> u32 {
+    plan.iter().filter(|m| m.1 == "key 1").count() as u32
+}
+
 // ─── Live runtime ───────────────────────────────────────────────────────────
 
 fn env(name: &str) -> Option<String> {
@@ -2268,6 +2604,8 @@ struct Run {
     /// E41/E42 only: a test-only channel for the RPCs the gateway's client does not have
     /// (`delLastChk`, `delLastChkId`) — same address, same TLS setup.
     raw_channel: Option<tonic::transport::Channel>,
+    /// E45: a code request's log line carries the count and a few samples, never the list.
+    codes_sample_only: bool,
 }
 
 impl Run {
@@ -2348,6 +2686,7 @@ impl Run {
             last_left: String::new(),
             last_answer: String::new(),
             raw_channel: None,
+            codes_sample_only: false,
         })
     }
 
@@ -2771,7 +3110,14 @@ impl Run {
         let codes = match r {
             Ok(resp) => {
                 fields.push(("answer", "OK".into()));
-                fields.push(("codes", resp.codes.join(",")));
+                fields.push((
+                    "codes",
+                    if self.codes_sample_only {
+                        code_sample(&resp.codes)
+                    } else {
+                        resp.codes.join(",")
+                    },
+                ));
                 resp.codes
             }
             Err(e) => {
@@ -6596,6 +6942,7 @@ async fn lean_close(
     run: &mut Run,
     may_send_end: bool,
     label: &str,
+    z_kind: Option<DocKind>,
 ) -> (bool, String, Option<String>) {
     let Ok(l) = run.last(&format!("{label}: what the server holds")).await else {
         return (false, "UNKNOWN (lastChk failed)".into(), None);
@@ -6654,12 +7001,15 @@ async fn lean_close(
             }
         }
     }
-    let (sum_kop, sell_count) = run.z_totals(None);
-    let z = DocKind::Z {
-        z_no: run.z_number,
-        sum_kop,
-        sell_count,
-    };
+    let z = z_kind.unwrap_or_else(|| {
+        let (sum_kop, sell_count) = run.z_totals(None);
+        DocKind::Z {
+            z_no: run.z_number,
+            sum_kop,
+            sell_count,
+        }
+    });
+    let what = format!("{z:?}");
     let built = match run.next_doc(z, None).await {
         Ok(b) => b,
         Err(e) => return (false, format!("OPEN (Z not built: {e})"), last_id),
@@ -6668,11 +7018,7 @@ async fn lean_close(
         Ok(SendOutcome {
             answer: Answer::Ok(ack),
             ..
-        }) => (
-            true,
-            format!("CLOSED by the Z ({sell_count} sales, {sum_kop} kop)"),
-            Some(ack.id),
-        ),
+        }) => (true, format!("CLOSED by the Z {what}"), Some(ack.id)),
         _ => (false, "OPEN (the Z was not accepted)".into(), last_id),
     }
 }
@@ -6792,10 +7138,11 @@ async fn live_e41_del_last_check_after_a_sale() {
         (true, "CLOSED (no shift was opened)".into(), None);
     if run.shift_open_sent {
         run.z_totals_override = Some(rec.totals(true));
-        (closed, state, last_id) = lean_close(&mut run, false, "E41 Z with the deletes").await;
+        (closed, state, last_id) =
+            lean_close(&mut run, false, "E41 Z with the deletes", None).await;
         if !closed && state.starts_with("OPEN (the Z") {
             run.z_totals_override = Some(rec.totals(false));
-            (closed, state, last_id) = lean_close(&mut run, false, "E41 cleanup Z").await;
+            (closed, state, last_id) = lean_close(&mut run, false, "E41 cleanup Z", None).await;
         }
     }
     rec.steps.push(format!("closing: {state}"));
@@ -6948,7 +7295,7 @@ async fn live_e42_lost_answer_then_offline() {
         )
     } else if run.shift_open_sent {
         run.z_totals_override = Some((SALE_SUM_KOP * i64::from(rec.held), rec.held));
-        lean_close(&mut run, rec.session_maybe_open, "E42 closing").await
+        lean_close(&mut run, rec.session_maybe_open, "E42 closing", None).await
     } else {
         (true, "CLOSED (no shift was opened)".to_string(), None)
     };
@@ -7074,6 +7421,545 @@ async fn e42_body(run: &mut Run, source: CodesSource, rec: &mut E42Rec) -> Resul
         .await?;
     let sent = e42_send(run, rec, "E42 Z", &z).await?;
     expect(sent, "the Z")
+}
+
+// ─── E43–E46 — revoking, delays, code lists, non-sale tips ──────────────────
+
+/// Sign and send ONE document (key 1) with an explicit local number and previous hash;
+/// an accepted one is recorded in `held` and moves the tip.  `id_cancel`: a return's
+/// reference to its sale (production RETURN).  Anything but an acceptance is an error.
+#[allow(clippy::too_many_arguments)]
+async fn held_send(
+    run: &mut Run,
+    held: &mut Held,
+    label: &'static str,
+    held_kind: HeldKind,
+    kind: DocKind,
+    di: u32,
+    prev: [u8; 32],
+    code: Option<String>,
+    id_cancel: Option<String>,
+) -> Result<HeldDoc, String> {
+    let mut b = run
+        .build_doc(kind, di, chrono::Utc::now(), Some(prev), code)
+        .await?;
+    if let Some(id) = id_cancel {
+        b.envelope.id_cancel = id;
+    }
+    let out = run.send(&format!("{} {label}", run.name), &b).await?;
+    held.steps
+        .push(format!("{label}: {}", answer_summary(&out.answer)));
+    match out.answer {
+        Answer::Ok(ack) => {
+            let doc = HeldDoc {
+                label,
+                kind: held_kind,
+                id: ack.id,
+                hash: b.unsigned_sha,
+                date_time: b.envelope.date_time,
+                revoked: false,
+            };
+            held.docs.push(doc.clone());
+            run.expected_tip = Some(b.unsigned_sha);
+            run.last_accepted_di = Some(di);
+            if held_kind == HeldKind::Boundary && b.kind == "OFFLINE_BEGIN" {
+                held.session_maybe_open = true;
+            }
+            if b.kind == "OFFLINE_END" {
+                held.session_maybe_open = false;
+            }
+            Ok(doc)
+        }
+        other => {
+            if b.kind == "OFFLINE_BEGIN" && matches!(other, Answer::Other(_)) {
+                held.session_maybe_open = true;
+            }
+            Err(format!("{label} not accepted: {}", answer_summary(&other)))
+        }
+    }
+}
+
+/// `lastChk`, logged with which document the tip is; returns that name.
+async fn held_tip(run: &mut Run, held: &mut Held, shift_open: [u8; 32], label: &str) -> String {
+    let name = match run.last(label).await {
+        Ok(l) => held.tip_name(l.tip, shift_open),
+        Err(_) => "lastChk failed".into(),
+    };
+    run.note(&[
+        ("event", "TIP".into()),
+        ("label", label.into()),
+        ("tip_is", name.clone()),
+    ]);
+    held.steps.push(format!("{label}: the tip is {name}"));
+    name
+}
+
+/// The experiment's own Z if it closed the shift; else a Z from what the server holds with
+/// the revoked documents left out, and — only if that Z is refused and something was
+/// revoked — a cleanup Z with everything accepted.
+async fn close_with_held(run: &mut Run, held: &Held, label: &str) -> (bool, String, Option<String>) {
+    if let Some(id) = &held.z_id {
+        return (true, "CLOSED by the experiment's Z".into(), Some(id.clone()));
+    }
+    if !run.shift_open_sent && !held.session_maybe_open {
+        return (true, "CLOSED (no shift was opened)".into(), None);
+    }
+    let first = held.z(run.z_number, true);
+    let (closed, state, last_id) = lean_close(
+        run,
+        held.session_maybe_open,
+        &format!("{label} Z (revoked left out)"),
+        Some(first),
+    )
+    .await;
+    if closed || !state.starts_with("OPEN (the Z") || !held.any_revoked() {
+        return (closed, state, last_id);
+    }
+    let cleanup = held.z(run.z_number, false);
+    lean_close(run, false, &format!("{label} cleanup Z"), Some(cleanup)).await
+}
+
+/// The plan, one line per message, before anything is sent.
+fn note_plan(run: &mut Run, event: &str, plan: &[(&str, &str, &str)]) {
+    for (i, (what, key, chain)) in plan.iter().enumerate() {
+        run.note(&[
+            ("event", event.into()),
+            ("n", (i + 1).to_string()),
+            ("message", (*what).into()),
+            ("signed_by", (*key).into()),
+            ("chained_from", (*chain).into()),
+        ]);
+    }
+}
+
+/// **E43 — `delLastChkId` on the live tip** (key 1; cap 16 messages, 6 documents).
+///
+/// Shift open; S1 (DI 1) → **`delLastChkId(id1)`** (logged; a refusal such as `-1 Invalid
+/// type chk` is logged and the run goes on); `lastChk` — is the tip the shift open?; S2
+/// (DI 2) chained from the shift open if the server's tip is the shift open, from S1 if it
+/// is S1; S3 (DI 3) from S2; **`delLastChkId(id of S2)`** — S2 is NOT the last document;
+/// `lastChk`; **`delLastChkId(id of S3)`**; `lastChk`; then `lastChk` + a Z with the sales
+/// the answers say remain, and only if that is refused `lastChk` + a cleanup Z.
+#[tokio::test]
+#[ignore = "LIVE tax-service experiment: --features live-dps, --ignored, PRRO_LIVE_DPS=1, PRRO_LIVE_EXPERIMENT=<test name>"]
+async fn live_e43_del_last_check_id_on_the_tip() {
+    let Some(mut run) = Run::arm("live_e43_del_last_check_id_on_the_tip") else {
+        return;
+    };
+    run.doc_cap = Some(plan_docs(&e43_plan()));
+    run.connect(e43_plan().len() as u32).await;
+    run.preflight(false, false).await;
+    note_plan(&mut run, "E43_PLAN", &e43_plan());
+    let mut held = Held::default();
+    let body = AssertUnwindSafe(e43_body(&mut run, &mut held))
+        .catch_unwind()
+        .await;
+    let (closed, state, last_id) = close_with_held(&mut run, &held, "E43").await;
+    held.steps.push(format!("closing: {state}"));
+    revoke_finish(&mut run, "E43", closed, &state, last_id, &held.steps, &body);
+}
+
+async fn e43_body(run: &mut Run, held: &mut Held) -> Result<(), String> {
+    run.open_shift().await?;
+    let h_open = run.expected_tip.ok_or("internal: no tip after the shift open")?;
+    let s1 = held_send(run, held, "S1", HeldKind::Sale, DocKind::Sale, 1, h_open, None, None)
+        .await?;
+    let del = run
+        .del_last("E43 delLastChkId(id of S1, the tip)", Some(s1.id.clone()))
+        .await?;
+    held.steps.push(format!("delLastChkId(S1): {}", del.summary));
+    if del.ok {
+        held.revoke_id(&s1.id);
+    } else if del.summary.contains("Invalid type chk") {
+        run.note(&[(
+            "event",
+            "E43_SAME_AS_E41".into(),
+        ), (
+            "detail",
+            "delLastChkId on the live tip refused like E41's: Invalid type chk".into(),
+        )]);
+    }
+    let tip = held_tip(run, held, h_open, "E43 after delLastChkId(S1)").await;
+    let prev = match tip.as_str() {
+        "the shift open" => h_open,
+        "S1" => s1.hash,
+        other => return Err(format!("the tip is {other}; S2 is not sent")),
+    };
+    let s2 = held_send(run, held, "S2", HeldKind::Sale, DocKind::Sale, 2, prev, None, None).await?;
+    let s3 =
+        held_send(run, held, "S3", HeldKind::Sale, DocKind::Sale, 3, s2.hash, None, None).await?;
+    for (target, label) in [
+        (&s2, "E43 delLastChkId(id of S2, NOT the last)"),
+        (&s3, "E43 delLastChkId(id of S3)"),
+    ] {
+        let del = run.del_last(label, Some(target.id.clone())).await?;
+        held.steps.push(format!("{label}: {}", del.summary));
+        if del.ok {
+            held.revoke_id(&target.id);
+        }
+        held_tip(run, held, h_open, &format!("{label}: then")).await;
+    }
+    Ok(())
+}
+
+/// The LEFT line of a phase that leaves the shift OPEN on purpose (E44 `open` and
+/// `after_wait`), with what the next phase needs.
+fn left_open_on_purpose(run: &mut Run, sale: &HeldDoc, shift_sales: u32, next: &str) {
+    run.note(&[
+        ("event", "LEFT".into()),
+        ("shift", format!("OPEN (on purpose, for {next})")),
+        ("sale", sale.label.into()),
+        ("sale_id", sale.id.clone()),
+        ("sale_hash", hex_lower(&sale.hash)),
+        ("sale_ts", sale.date_time.to_string()),
+        ("z_number", run.z_number.to_string()),
+        ("shift_sales", shift_sales.to_string()),
+        ("messages_used", format!("{}/{}", run.rpcs, run.cap)),
+        (
+            "next",
+            format!(
+                "{ENV_E44_PHASE}={next} {ENV_E44_TIP}={} {ENV_SHIFT_SALES}={shift_sales} {ENV_Z_NO}={}",
+                hex_lower(&sale.hash),
+                run.z_number
+            ),
+        ),
+    ]);
+}
+
+/// **E44 — revoke after a delay**, three phases (`PRRO_LIVE_EXPERIMENT_E44_PHASE`), key 1.
+///
+/// * `open` (cap 8, 4 documents): shift open; S1 1.00 cash; the shift is LEFT OPEN on
+///   purpose — the LEFT line prints S1's id, hash, time and what `after_wait` needs.
+/// * `after_wait` (cap 9, 3 documents): needs `PRRO_LIVE_EXPERIMENT_E44_TIP` (S1's hash),
+///   `PRRO_LIVE_EXPERIMENT_SHIFT_SALES`, `PRRO_LIVE_EXPERIMENT_Z_NO`; refuses unless the
+///   shift is open, the register online and the server's tip that hash.  **`delLastChk`**
+///   (with the seconds since the sale's own `<TS>`), `lastChk` (has the tip moved back?),
+///   S2 1.00 cash chained from the server's tip after the delete — then LEFT OPEN again.
+/// * `finish` (cap 8, 2 documents): the same checks for S2; `delLastChk`, `lastChk`, then
+///   `lastChk` + a Z with the sales that remain (cleanup Z after a refusal).
+/// A phase that fails after its own shift open closes the shift (`open`), and an
+/// `after_wait` whose S2 is refused closes it too.
+#[tokio::test]
+#[ignore = "LIVE tax-service experiment: --features live-dps, --ignored, PRRO_LIVE_DPS=1, PRRO_LIVE_EXPERIMENT=<test name>"]
+async fn live_e44_revoke_after_a_delay() {
+    let Some(mut run) = Run::arm("live_e44_revoke_after_a_delay") else {
+        return;
+    };
+    let phase = variant_env(ENV_E44_PHASE, E44_PHASES);
+    let plan = e44_plan(phase);
+    run.doc_cap = Some(plan_docs(&plan));
+    if phase == "open" {
+        run.connect(plan.len() as u32).await;
+        run.preflight(false, false).await;
+        note_plan(&mut run, "E44_PLAN", &plan);
+        let mut held = Held::default();
+        let body = AssertUnwindSafe(e44_open(&mut run, &mut held))
+            .catch_unwind()
+            .await;
+        if let (Ok(Ok(())), Some(s1)) = (&body, held.docs.first().cloned()) {
+            left_open_on_purpose(&mut run, &s1, 1, "after_wait");
+            return;
+        }
+        let (closed, state, last_id) = close_with_held(&mut run, &held, "E44 open").await;
+        revoke_finish(&mut run, "E44 open", closed, &state, last_id, &held.steps, &body);
+        return;
+    }
+    let tip = hash_checked(env(ENV_E44_TIP).as_deref())
+        .unwrap_or_else(|e| panic!("REFUSED before any message: {e}"));
+    let sales_before = shift_sales_checked(env(ENV_SHIFT_SALES).as_deref())
+        .unwrap_or_else(|e| panic!("REFUSED before any message: {e}"));
+    run.connect(plan.len() as u32).await;
+    run.preflight(true, false).await;
+    let state_ok = run.server_online == Some(true) && run.expected_tip == Some(tip);
+    if !state_ok {
+        let why = format!(
+            "the server is not as the previous phase left it: online={:?} tip={} (expected {})",
+            run.server_online,
+            hex_opt(run.expected_tip),
+            hex_lower(&tip)
+        );
+        run.note(&[("event", "REFUSED".into()), ("detail", why.clone())]);
+        panic!("REFUSED (nothing fiscal sent): {why}");
+    }
+    note_plan(&mut run, "E44_PLAN", &plan);
+    let mut held = Held::default();
+    let mut remaining = sales_before;
+    let body = AssertUnwindSafe(e44_revoke(&mut run, &mut held, tip, phase, &mut remaining))
+        .catch_unwind()
+        .await;
+    if phase == "after_wait" {
+        if let (Ok(Ok(())), Some(s2)) = (&body, held.docs.last().cloned()) {
+            left_open_on_purpose(&mut run, &s2, remaining, "finish");
+            return;
+        }
+    }
+    // finish, or an after_wait whose S2 failed: close with the sales that remain.
+    let (z_remaining, z_all) = (
+        sales_z(run.z_number, remaining),
+        sales_z(run.z_number, sales_before),
+    );
+    let (mut closed, mut state, mut last_id) =
+        lean_close(&mut run, false, "E44 Z", Some(z_remaining)).await;
+    if !closed && state.starts_with("OPEN (the Z") && remaining != sales_before {
+        (closed, state, last_id) = lean_close(&mut run, false, "E44 cleanup Z", Some(z_all)).await;
+    }
+    held.steps.push(format!("closing: {state}"));
+    revoke_finish(&mut run, "E44", closed, &state, last_id, &held.steps, &body);
+}
+
+async fn e44_open(run: &mut Run, held: &mut Held) -> Result<(), String> {
+    run.open_shift().await?;
+    let h_open = run.expected_tip.ok_or("internal: no tip after the shift open")?;
+    held_send(run, held, "S1", HeldKind::Sale, DocKind::Sale, 1, h_open, None, None).await?;
+    Ok(())
+}
+
+async fn e44_revoke(
+    run: &mut Run,
+    held: &mut Held,
+    tip: [u8; 32],
+    phase: &str,
+    remaining: &mut u32,
+) -> Result<(), String> {
+    let elapsed = seconds_since(run.server_last_ts.as_deref(), chrono::Utc::now());
+    let del = run
+        .del_last(
+            &format!("E44 delLastChk {} s after the sale's time", elapsed.unwrap_or(-1)),
+            None,
+        )
+        .await?;
+    held.steps.push(format!("delLastChk: {}", del.summary));
+    if del.ok {
+        *remaining = remaining.saturating_sub(1);
+    }
+    let last = run.last("E44 after the delete").await?;
+    let moved_back = last.tip.is_some() && last.tip != Some(tip);
+    let s = last.summary.clone().unwrap_or_default();
+    run.note(&[
+        ("event", "E44_AFTER_DELETE".into()),
+        ("seconds_since_sale", elapsed.map(|e| e.to_string()).unwrap_or_default()),
+        ("delete_ok", del.ok.to_string()),
+        ("tip_moved_back", moved_back.to_string()),
+        ("tip_doc", s.kind()),
+        ("tip_di", s.di.map(|d| d.to_string()).unwrap_or_default()),
+        ("tip", hex_opt(last.tip)),
+    ]);
+    held.steps.push(format!("tip moved back: {moved_back} ({})", s.kind()));
+    if phase != "after_wait" {
+        return Ok(());
+    }
+    let (prev, di) = match (last.tip, s.di) {
+        (Some(t), Some(d)) => (t, d + 1),
+        _ => return Err("the tip after the delete cannot be read; S2 is not sent".into()),
+    };
+    held_send(run, held, "S2", HeldKind::Sale, DocKind::Sale, di, prev, None, None).await?;
+    *remaining += 1;
+    Ok(())
+}
+
+/// **E45 — what a code request returns** (key 1; needs
+/// `PRRO_LIVE_EXPERIMENT_ALLOW_CODE_REQUEST=1`; cap 16 messages, 7 documents).
+///
+/// Code request 1 (SIZE 3) + `lastChk`; code request 2 (SIZE 3) + `lastChk` — each logged as
+/// a count, the first 5 and the last 2 codes, and request 2 against request 1 (identical?,
+/// counts and samples of the difference), never a whole list; shift open; offline BEGIN
+/// with the FIRST code of list 2; one offline sale with the SECOND; END; code request 3
+/// (SIZE 3) + `lastChk` — the count, whether the two used codes are gone, whether new codes
+/// appeared (a refusal is logged and the run goes on); Z (1 sale).  After an unexpected
+/// answer: `lastChk`, an END if a session is open, a Z.
+#[tokio::test]
+#[ignore = "LIVE tax-service experiment: --features live-dps, --ignored, PRRO_LIVE_DPS=1, PRRO_LIVE_EXPERIMENT=<test name>"]
+async fn live_e45_what_a_code_request_returns() {
+    let Some(mut run) = Run::arm("live_e45_what_a_code_request_returns") else {
+        return;
+    };
+    if env(ENV_ALLOW_CODE_REQUEST).as_deref() != Some("1") {
+        panic!("REFUSED before any message: E45 needs {ENV_ALLOW_CODE_REQUEST}=1");
+    }
+    run.codes_sample_only = true;
+    run.doc_cap = Some(plan_docs(&e45_plan()));
+    run.connect(e45_plan().len() as u32).await;
+    run.preflight(false, false).await;
+    note_plan(&mut run, "E45_PLAN", &e45_plan());
+    let mut held = Held::default();
+    let body = AssertUnwindSafe(e45_body(&mut run, &mut held))
+        .catch_unwind()
+        .await;
+    let (closed, state, last_id) = close_with_held(&mut run, &held, "E45").await;
+    held.steps.push(format!("closing: {state}"));
+    revoke_finish(&mut run, "E45", closed, &state, last_id, &held.steps, &body);
+}
+
+async fn e45_body(run: &mut Run, held: &mut Held) -> Result<(), String> {
+    let first = run.request_codes(3, 2).await?;
+    run.note(&[
+        ("event", "E45_CODES".into()),
+        ("request", "1".into()),
+        ("codes", code_sample(&first)),
+    ]);
+    let second = run.request_codes(3, 2).await?;
+    let (gone, new) = code_diff(&first, &second);
+    run.note(&[
+        ("event", "E45_CODES".into()),
+        ("request", "2".into()),
+        ("codes", code_sample(&second)),
+        ("identical_to_1", (first == second).to_string()),
+        ("vs_1", diff_summary(&gone, &new)),
+    ]);
+    held.steps.push(format!(
+        "codes: {} then {} (identical {})",
+        first.len(),
+        second.len(),
+        first == second
+    ));
+    run.open_shift().await?;
+    let h_open = run.expected_tip.ok_or("internal: no tip after the shift open")?;
+    let (c1, c2) = (second[0].clone(), second[1].clone());
+    let begin = held_send(
+        run,
+        held,
+        "BEGIN",
+        HeldKind::Boundary,
+        DocKind::Begin,
+        1,
+        h_open,
+        Some(c1.clone()),
+        None,
+    )
+    .await?;
+    let sale = held_send(
+        run,
+        held,
+        "offline sale",
+        HeldKind::Sale,
+        DocKind::Sale,
+        2,
+        begin.hash,
+        Some(c2.clone()),
+        None,
+    )
+    .await?;
+    held_send(
+        run,
+        held,
+        "END",
+        HeldKind::Boundary,
+        DocKind::End,
+        3,
+        sale.hash,
+        None,
+        None,
+    )
+    .await?;
+    match run.request_codes(3, 0).await {
+        Ok(third) => {
+            let (gone, new) = code_diff(&second, &third);
+            let used_gone = !third.contains(&c1) && !third.contains(&c2);
+            run.note(&[
+                ("event", "E45_CODES".into()),
+                ("request", "3".into()),
+                ("codes", code_sample(&third)),
+                ("used_codes_gone", used_gone.to_string()),
+                ("vs_2", diff_summary(&gone, &new)),
+            ]);
+            held.steps.push(format!(
+                "codes 3: {} (used gone {used_gone}, new {})",
+                third.len(),
+                new.len()
+            ));
+        }
+        Err(e) => {
+            run.note(&[("event", "E45_CODES".into()), ("request", "3".into()), ("refused", e.clone())]);
+            held.steps.push(format!("code request 3: {e}"));
+        }
+    }
+    let z = held.z(run.z_number, true);
+    let b = run.next_doc(z, None).await?;
+    let out = run.send("E45 Z", &b).await?;
+    held.steps.push(format!("Z: {}", answer_summary(&out.answer)));
+    match out.answer {
+        Answer::Ok(ack) => {
+            held.z_id = Some(ack.id);
+            Ok(())
+        }
+        other => Err(format!("the Z: {}", answer_summary(&other))),
+    }
+}
+
+/// **E46 — `delLastChk` when the tip is not a sale** (key 1; cap 14 messages, 6 documents).
+///
+/// Shift open; service deposit 1.00 (DI 1, production `<C T="2">`); **`delLastChk`**;
+/// `lastChk` — is the deposit still the tip?; sale 1.00 cash (DI 2) chained from the
+/// server's tip; its cash RETURN (DI 3, production `<C T="1">`, envelope `id_cancel` = the
+/// sale's id); **`delLastChk`**; `lastChk` — which document is the tip?; then `lastChk` + a
+/// Z with what the answers say remains (deposit `<IO>`, sales, returns), and only if that
+/// is refused `lastChk` + a cleanup Z with everything accepted.
+#[tokio::test]
+#[ignore = "LIVE tax-service experiment: --features live-dps, --ignored, PRRO_LIVE_DPS=1, PRRO_LIVE_EXPERIMENT=<test name>"]
+async fn live_e46_del_last_check_after_non_sales() {
+    let Some(mut run) = Run::arm("live_e46_del_last_check_after_non_sales") else {
+        return;
+    };
+    run.doc_cap = Some(plan_docs(&e46_plan()));
+    run.connect(e46_plan().len() as u32).await;
+    run.preflight(false, false).await;
+    note_plan(&mut run, "E46_PLAN", &e46_plan());
+    let mut held = Held::default();
+    let body = AssertUnwindSafe(e46_body(&mut run, &mut held))
+        .catch_unwind()
+        .await;
+    let (closed, state, last_id) = close_with_held(&mut run, &held, "E46").await;
+    held.steps.push(format!("closing: {state}"));
+    revoke_finish(&mut run, "E46", closed, &state, last_id, &held.steps, &body);
+}
+
+async fn e46_body(run: &mut Run, held: &mut Held) -> Result<(), String> {
+    run.open_shift().await?;
+    let h_open = run.expected_tip.ok_or("internal: no tip after the shift open")?;
+    let dep = held_send(
+        run,
+        held,
+        "deposit",
+        HeldKind::Deposit,
+        DocKind::ServiceIn { amount_kop: 100 },
+        1,
+        h_open,
+        None,
+        None,
+    )
+    .await?;
+    let del = run.del_last("E46 delLastChk after the deposit", None).await?;
+    held.steps.push(format!("delLastChk after the deposit: {}", del.summary));
+    if del.ok {
+        held.revoke_last();
+    }
+    let tip = held_tip(run, held, h_open, "E46 after the first delLastChk").await;
+    let prev = match tip.as_str() {
+        "deposit" => dep.hash,
+        "the shift open" => h_open,
+        other => return Err(format!("the tip is {other}; the sale is not sent")),
+    };
+    let sale = held_send(run, held, "sale", HeldKind::Sale, DocKind::Sale, 2, prev, None, None)
+        .await?;
+    held_send(
+        run,
+        held,
+        "return",
+        HeldKind::Return,
+        DocKind::Return,
+        3,
+        sale.hash,
+        None,
+        Some(sale.id.clone()),
+    )
+    .await?;
+    let del = run.del_last("E46 delLastChk after the return", None).await?;
+    held.steps.push(format!("delLastChk after the return: {}", del.summary));
+    if del.ok {
+        held.revoke_last();
+    }
+    held_tip(run, held, h_open, "E46 after the second delLastChk").await;
+    Ok(())
 }
 
 // ─── Cleanup — close a shift an experiment left open ────────────────────────
@@ -8067,6 +8953,146 @@ fn e41_e42_plans_and_caps() {
     };
     assert_eq!(rec.totals(true), (SALE_SUM_KOP, 1));
     assert_eq!(rec.totals(false), (2 * SALE_SUM_KOP, 2));
+}
+
+#[test]
+fn e43_to_e46_plans_and_caps() {
+    assert_eq!((e43_plan().len(), plan_docs(&e43_plan())), (16, 6));
+    assert_eq!((e44_plan("open").len(), plan_docs(&e44_plan("open"))), (8, 4));
+    assert_eq!(
+        (e44_plan("after_wait").len(), plan_docs(&e44_plan("after_wait"))),
+        (9, 3)
+    );
+    assert_eq!(
+        (e44_plan("finish").len(), plan_docs(&e44_plan("finish"))),
+        (8, 2)
+    );
+    assert_eq!((e45_plan().len(), plan_docs(&e45_plan())), (16, 7));
+    assert_eq!((e46_plan().len(), plan_docs(&e46_plan())), (14, 6));
+    // The deletes and the code requests are not documents.
+    assert_eq!(
+        e43_plan()
+            .iter()
+            .filter(|m| m.0.starts_with("delLastChkId"))
+            .count(),
+        3
+    );
+    assert_eq!(
+        e45_plan().iter().filter(|m| m.0.starts_with("code request")).count(),
+        3
+    );
+    assert_eq!(variant_checked("V", Some("after_wait"), E44_PHASES), Ok("after_wait"));
+    assert!(variant_checked("V", None, E44_PHASES).is_err());
+}
+
+#[test]
+fn e45_code_lists_are_summarised_never_whole() {
+    let list = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    let a = list(&["a", "b", "c", "d", "e", "f", "g"]);
+    assert_eq!(code_sample(&a), "count=7 first=a,b,c,d,e last=f,g");
+    assert_eq!(code_sample(&list(&["a"])), "count=1 first=a last=a");
+    let b = list(&["c", "d", "e", "f", "g", "h"]);
+    let (gone, new) = code_diff(&a, &b);
+    assert_eq!((gone, new.clone()), (vec!["a", "b"], vec!["h"]));
+    assert_eq!(
+        diff_summary(&["a", "b", "x", "y"], &new),
+        "gone=4 gone_sample=a,b,x new=1 new_sample=h"
+    );
+}
+
+#[test]
+fn e44_hash_and_elapsed() {
+    let h = "ab".repeat(32);
+    assert_eq!(hash_checked(Some(&h)), Ok([0xab; 32]));
+    assert!(hash_checked(Some("ab")).is_err());
+    assert!(hash_checked(Some(&format!("{h}00"))).is_err());
+    assert!(hash_checked(Some(&"zz".repeat(32))).is_err());
+    assert!(hash_checked(None).is_err());
+    use chrono::TimeZone;
+    let now = chrono::Utc.with_ymd_and_hms(2026, 12, 14, 10, 0, 0).unwrap();
+    // 2026-12-14 11:59:00 Kyiv = 09:59:00 UTC.
+    assert_eq!(seconds_since(Some("20261214115900"), now), Some(60));
+    assert_eq!(seconds_since(Some("bad"), now), None);
+    assert_eq!(seconds_since(None, now), None);
+}
+
+#[test]
+fn held_documents_tally_and_tip_names() {
+    let doc = |label, kind, id: &str, b: u8| HeldDoc {
+        label,
+        kind,
+        id: id.into(),
+        hash: [b; 32],
+        date_time: 0,
+        revoked: false,
+    };
+    let mut held = Held::default();
+    held.docs.push(doc("deposit", HeldKind::Deposit, "d", 1));
+    held.docs.push(doc("sale", HeldKind::Sale, "s", 2));
+    held.docs.push(doc("return", HeldKind::Return, "r", 3));
+    assert_eq!(held.tip_name(Some([3; 32]), [9; 32]), "return");
+    assert_eq!(held.tip_name(Some([9; 32]), [9; 32]), "the shift open");
+    assert_eq!(held.tip_name(Some([7; 32]), [9; 32]), "another document");
+    assert_eq!(held.tip_name(None, [9; 32]), "unreadable");
+    held.revoke_last();
+    assert!(held.docs[2].revoked && held.any_revoked());
+    held.revoke_id("d");
+    assert!(held.docs[0].revoked);
+    assert_eq!(
+        held.z(5, true),
+        DocKind::ZFull {
+            z_no: 5,
+            cash_in: 100,
+            cash_out: 0,
+            service_in: 0,
+            sells: 1,
+            returns: 0
+        }
+    );
+    assert_eq!(
+        held.z(5, false),
+        DocKind::ZFull {
+            z_no: 5,
+            cash_in: 100,
+            cash_out: 100,
+            service_in: 100,
+            sells: 1,
+            returns: 1
+        }
+    );
+}
+
+#[test]
+fn deposit_return_and_full_z_use_the_production_builder() {
+    let prev = sha256(b"p");
+    let x = |kind: &DocKind, di| {
+        prro::xml::cp1251::decode(
+            &doc_xml(kind, "4000000055", "3000000017", "20261214120000", Some(&prev), di, None)
+                .unwrap(),
+        )
+        .unwrap()
+    };
+    let dep = x(&DocKind::ServiceIn { amount_kop: 100 }, 1);
+    assert!(dep.contains(r#"<C T="2">"#) && dep.contains(r#"SM="100""#));
+    assert_eq!(wire_shape(&DocKind::ServiceIn { amount_kop: 1 }, 4).2, DpsCheckType::ServiceChk);
+    let ret = x(&DocKind::Return, 3);
+    assert!(ret.contains(r#"<C T="1">"#) && ret.contains(r#"DI="3""#));
+    assert_eq!(wire_shape(&DocKind::Return, 3), ("RETURN", 3, DpsCheckType::Chk));
+    // A sales-only full Z is byte-identical to the plain production Z.
+    assert_eq!(x(&sales_z(7, 2), 4), x(&DocKind::Z { z_no: 7, sum_kop: 200, sell_count: 2 }, 4));
+    let full = x(
+        &DocKind::ZFull {
+            z_no: 7,
+            cash_in: 100,
+            cash_out: 100,
+            service_in: 100,
+            sells: 1,
+            returns: 1,
+        },
+        4,
+    );
+    assert!(full.contains(r#"<M NM="CASH" SMI="100" SMO="100" T="0"></M>"#), "{full}");
+    assert!(full.contains("<IO ") && full.contains(r#"<NC NI="1" NO="1"></NC>"#), "{full}");
 }
 
 #[test]
