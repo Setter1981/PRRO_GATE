@@ -1,0 +1,13 @@
+live-dps	prro_crypto_v2	prro_crypto_v2	core::mladder::tests::cswap_semantics	false
+live-dps	prro_crypto_v2	prro_crypto_v2	core::mladder::tests::extract_bit_out_of_range_is_zero	false
+live-dps	prro_crypto_v2	prro_crypto_v2	core::mladder::tests::ladder_base_rejects_oversized_scalar_release_safe	false
+live-dps	prro_crypto_v2	prro_crypto_v2	core::mladder::tests::ladder_edge_cases	false
+live-dps	prro_crypto_v2	prro_crypto_v2	core::mladder::tests::ladder_matches_wnaf_full_width_scalars	false
+live-dps	prro_crypto_v2	prro_crypto_v2	core::mladder::tests::ladder_matches_wnaf_random_scalars_4k	false
+live-dps	prro_crypto_v2	prro_crypto_v2	core::mladder::tests::ladder_matches_wnaf_small_scalars	false
+live-dps	prro_crypto_v2	prro_crypto_v2	core::mladder::tests::ladder_order_times_g_is_infinity	false
+live-dps	prro_crypto_v2	prro_crypto_v2	core::mladder::tests::ladder_output_length_invariant_within_contract	false
+live-dps	prro_crypto_v2	prro_crypto_v2	core::mladder::tests::ladder_point_matches_wnaf_cofactor_scaled_scalars	false
+live-dps	prro_crypto_v2	prro_crypto_v2	core::mladder::tests::ladder_point_matches_wnaf_random_valid_q	false
+live-dps	prro_crypto_v2	prro_crypto_v2	core::mladder::tests::mul_point_x_ct_accepts_zero_padded_oversized_scalar	false
+live-dps	prro_crypto_v2	prro_crypto_v2	core::mladder::tests::mul_point_x_ct_rejects_nonzero_oversized_scalar	false

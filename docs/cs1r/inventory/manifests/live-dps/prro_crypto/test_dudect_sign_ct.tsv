@@ -1,0 +1,3 @@
+live-dps	prro_crypto	prro_crypto::test_dudect_sign_ct	dudect_d_sensitivity	true
+live-dps	prro_crypto	prro_crypto::test_dudect_sign_ct	dudect_e_sensitivity	true
+live-dps	prro_crypto	prro_crypto::test_dudect_sign_ct	dudect_paired_sensitivity	true

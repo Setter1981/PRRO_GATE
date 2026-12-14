@@ -1,0 +1,4 @@
+live-dps	prro	prro	services::printable::tests::an_error_reads_as_its_code	false
+live-dps	prro	prro	services::printable::tests::document_id_hex_round_trips_and_refuses_anything_else	false
+live-dps	prro	prro	services::printable::tests::local_time_is_written_without_an_offset	false
+live-dps	prro	prro	services::printable::tests::width_parameter_takes_digits_within_the_crate_bounds_only	false

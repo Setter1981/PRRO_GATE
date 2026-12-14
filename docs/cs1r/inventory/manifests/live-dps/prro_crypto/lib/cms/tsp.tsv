@@ -1,0 +1,5 @@
+live-dps	prro_crypto	prro_crypto	cms::tsp::tests::sia_extraction_on_real_cert_gracefully_fails_when_absent	false
+live-dps	prro_crypto	prro_crypto	cms::tsp::tests::tsp_request_deterministic_and_well_formed	false
+live-dps	prro_crypto	prro_crypto	cms::tsp::tests::tsp_request_rejects_distinct_digests	false
+live-dps	prro_crypto	prro_crypto	cms::tsp::tests::tsp_response_extracts_token_on_granted	false
+live-dps	prro_crypto	prro_crypto	cms::tsp::tests::tsp_response_rejects_non_granted_status	false

@@ -903,6 +903,47 @@ pub(crate) async fn refuse_pre_acquire(
     }
 }
 
+/// The cashier who opened the register's open shift — `OPENED` or
+/// `OPENED_LOCAL_PENDING_DRAIN`, the shift a document would be bound to (as `stage_acquire`
+/// resolves it) — or `None` when no shift is open. A pool read outside every write
+/// transaction, under the caller's per-register lease (nothing moves the shift meanwhile).
+async fn open_shift_opener(pool: &SqlitePool, fiscal_number: &str) -> sqlx::Result<Option<String>> {
+    sqlx::query_scalar(
+        "SELECT s.opened_by_cashier_id FROM node_state ns \
+         JOIN shifts s ON s.shift_id = ns.current_shift_id \
+         WHERE ns.fiscal_number = ? AND ns.shift_state IN (?, ?)",
+    )
+    .bind(fiscal_number)
+    .bind(ShiftState::Opened.as_str())
+    .bind(ShiftState::OpenedLocalPendingDrain.as_str())
+    .fetch_optional(pool)
+    .await
+}
+
+/// The key an offline session BEGIN is signed with. Live E11 / E11b (the tax service's test
+/// server): inside a shift everything up to its close, the BEGIN included, must be signed by the
+/// cashier who opened the shift — a BEGIN by anybody else is refused, while a Z or END by another
+/// senior cashier is accepted. So a BEGIN that opens a session inside an open shift is signed
+/// with the OPENER's key, whoever's document opens the session (a senior's offline Z included).
+/// `Ok(None)` — the opener's key is not loaded on this register (cashier removed / key failed):
+/// no BEGIN may be minted. Unchanged — `request_ctx`, the request's own key: no open shift (the
+/// BEGIN before an offline SHIFT_OPEN, whose cashier becomes the opener), or no register keys
+/// at hand (callers of [`run`] other than the production binding).
+async fn begin_signer<'k>(
+    pool: &SqlitePool,
+    register_keys: Option<&'k crate::runtime::bindings::OperatorBindings>,
+    fiscal_number: &str,
+    request_ctx: &'k SigningContext,
+) -> sqlx::Result<Option<&'k SigningContext>> {
+    let Some(keys) = register_keys else {
+        return Ok(Some(request_ctx));
+    };
+    Ok(match open_shift_opener(pool, fiscal_number).await? {
+        Some(opener) => keys.signer_for(Some(&opener)).ok(),
+        None => Some(request_ctx),
+    })
+}
+
 /// Terminalise the inbox for a pre-acquire fail-closed arm (Z / SHIFT_OPEN /
 /// BuildReject), where the row is still `NEW`.  ONE `with_immediate`: on
 /// `acquire_lease` (NEW→PROCESSING) returning `Some`, run
@@ -1085,6 +1126,63 @@ pub async fn run(
             PreAcquireTerminalise::Terminalised => Err(fe),
             PreAcquireTerminalise::NotNew => resolve_against_ledger(pool, request_id).await,
         };
+    }
+
+    // Operator decision 2026-12-13 — a sale, a return and service cash in / out are signed only
+    // by the cashier who opened the shift (the tax service's test server: a sale by another
+    // cashier, E9, and a senior cashier's SERVICE_IN, E39, in a shift another cashier opened →
+    // `-2 "there can be only one signatory within a shift"`; only the close may be another
+    // signer's, E9b). Refused HERE, pre-acquire and the same online and offline: before the
+    // automatic offline entry, the session BEGIN, any mint, signature or send — nothing minted,
+    // no local number or offline code consumed, the inbox row REJECTED with one audit row; 422
+    // with the signer mismatch's own code. Offline this is the only check before the document
+    // is committed locally (otherwise the drain refuses it → manual reconciliation of the
+    // session). No cashier named / no open shift → not judged here. The send stage's
+    // `signer_guard` stays as the backstop.
+    if matches!(
+        row.operation_type.as_str(),
+        "SELL" | "RETURN" | "SERVICE_IN" | "SERVICE_OUT"
+    ) {
+        if let Some(signer) = row.signed_by_cashier_id.as_deref() {
+            match open_shift_opener(pool, &row.fiscal_number).await {
+                Ok(Some(opener)) if opener != signer => {
+                    return refuse_pre_acquire(
+                        pool,
+                        row,
+                        "SIGNER_CASHIER_MISMATCH",
+                        codes::SIGNER_CASHIER_MISMATCH,
+                    )
+                    .await;
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    // Fail-closed: an opener that cannot be read lets nothing through.
+                    tracing::error!(
+                        target: "prro::services::write_path",
+                        fiscal_number = %row.fiscal_number,
+                        error = %e,
+                        "service cash: the open shift's opener could not be read"
+                    );
+                    let fe = FiscalError::Internal {
+                        request_id,
+                        code: codes::ACQUIRE_INTERNAL,
+                    };
+                    return match terminalise_inbox_pre_acquire(
+                        pool,
+                        row,
+                        "INLINE_SIGNER_CHECK_ERROR",
+                        code_of(&fe),
+                    )
+                    .await?
+                    {
+                        PreAcquireTerminalise::Terminalised => Err(fe),
+                        PreAcquireTerminalise::NotNew => {
+                            resolve_against_ledger(pool, request_id).await
+                        }
+                    };
+                }
+            }
+        }
     }
 
     let command = match build_canonical(row) {
@@ -2209,11 +2307,47 @@ async fn ensure_offline_session_begin(
             | DocState::RequiresManualReconciliation,
         )
         | None => {
+            // The BEGIN is the shift opener's, whoever's document opens the session (E11).
+            let begin_ctx = match begin_signer(
+                pool,
+                budget_gate.register_keys,
+                fiscal_number,
+                sign_ctx,
+            )
+            .await
+            {
+                Ok(Some(ctx)) => ctx,
+                Ok(None) => {
+                    // A BEGIN by anybody else would be refused at the drain → refuse the
+                    // document now, pre-acquire: nothing minted, no code taken, the inbox
+                    // row REJECTED with one audit row. (Under the per-register lease the
+                    // row is NEW here; were it not, the refusal still stands.)
+                    let fe = FiscalError::ShiftGuardRefused {
+                        request_id,
+                        code: codes::SHIFT_OPENER_KEY_UNAVAILABLE,
+                    };
+                    terminalise_inbox_pre_acquire(
+                        pool,
+                        row,
+                        "OFFLINE_BEGIN_REFUSED_OPENER_KEY_UNAVAILABLE",
+                        code_of(&fe),
+                    )
+                    .await?;
+                    return Err(fe);
+                }
+                Err(e) => {
+                    tracing::error!(error=%e, "ensure_offline_session_begin: the shift opener could not be read");
+                    return Err(FiscalError::Internal {
+                        request_id,
+                        code: codes::ACQUIRE_INTERNAL,
+                    });
+                }
+            };
             mint_offline_session_begin(
                 pool,
                 pool_secure,
                 dps,
-                sign_ctx,
+                begin_ctx,
                 fn_sign,
                 fiscal_number,
                 session_id,

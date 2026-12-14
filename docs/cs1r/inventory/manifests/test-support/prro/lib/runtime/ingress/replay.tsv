@@ -1,0 +1,7 @@
+test-support	prro	prro	runtime::ingress::replay::tests::accepted_ack_without_server_fiscal_no_is_drift	false
+test-support	prro	prro	runtime::ingress::replay::tests::accepted_offline_issued_answers_its_offline_number_and_business_time	false
+test-support	prro	prro	runtime::ingress::replay::tests::accepted_offline_local_ack_completed_null_fiscal_id_and_ts	false
+test-support	prro	prro	runtime::ingress::replay::tests::accepted_online_ack_carries_fiscal_id_and_first_kvt1_at	false
+test-support	prro	prro	runtime::ingress::replay::tests::accepted_sell_without_total_is_drift	false
+test-support	prro	prro	runtime::ingress::replay::tests::conflict_is_labeled_config_drift_not_tampering	false
+test-support	prro	prro	runtime::ingress::replay::tests::inbox_rejected_is_failed	false

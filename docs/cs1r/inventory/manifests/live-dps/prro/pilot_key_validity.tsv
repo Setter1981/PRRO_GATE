@@ -1,0 +1,9 @@
+live-dps	prro	prro::pilot_key_validity	a_session_without_a_certificate_date_is_not_gated	false
+live-dps	prro	prro::pilot_key_validity	shift_open_is_refused_at_exactly_the_margin	false
+live-dps	prro	prro::pilot_key_validity	shift_open_is_refused_with_an_expired_key	false
+live-dps	prro	prro::pilot_key_validity	shift_opens_when_the_key_outlives_the_margin	false
+live-dps	prro	prro::pilot_key_validity	status_reports_the_key_end_date_and_warns_below_15_days	false
+live-dps	prro	prro::pilot_key_validity	the_end_date_is_read_from_the_certificate	false
+live-dps	prro	prro::pilot_key_validity	the_refusal_is_a_422	false
+live-dps	prro	prro::pilot_key_validity	the_running_service_reports_the_loaded_keys_end_date	false
+live-dps	prro	prro::pilot_key_validity	the_test_constructor_carries_no_date_and_the_explicit_one_carries_its_own	false

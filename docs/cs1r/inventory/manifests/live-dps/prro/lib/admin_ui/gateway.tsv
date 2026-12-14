@@ -1,0 +1,3 @@
+live-dps	prro	prro	admin_ui::gateway::tests::addresses_lose_any_credentials	false
+live-dps	prro	prro	admin_ui::gateway::tests::host_only_drops_credentials_path_and_query	false
+live-dps	prro	prro	admin_ui::gateway::tests::register_address_decides_the_address_or_says_why_not	false

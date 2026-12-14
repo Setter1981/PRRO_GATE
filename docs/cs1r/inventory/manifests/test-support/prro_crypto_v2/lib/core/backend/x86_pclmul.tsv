@@ -1,0 +1,8 @@
+test-support	prro_crypto_v2	prro_crypto_v2	core::backend::x86_pclmul::tests::test_clmul128_vs_portable_random	false
+test-support	prro_crypto_v2	prro_crypto_v2	core::backend::x86_pclmul::tests::test_clmul64_high_bit	false
+test-support	prro_crypto_v2	prro_crypto_v2	core::backend::x86_pclmul::tests::test_clmul64_one	false
+test-support	prro_crypto_v2	prro_crypto_v2	core::backend::x86_pclmul::tests::test_clmul64_vs_portable_random	false
+test-support	prro_crypto_v2	prro_crypto_v2	core::backend::x86_pclmul::tests::test_clmul64_zero	false
+test-support	prro_crypto_v2	prro_crypto_v2	core::backend::x86_pclmul::tests::test_fsqr_edge_cases	false
+test-support	prro_crypto_v2	prro_crypto_v2	core::backend::x86_pclmul::tests::test_fsqr_equals_fmul_self	false
+test-support	prro_crypto_v2	prro_crypto_v2	core::backend::x86_pclmul::tests::test_fsqr_packed_vs_portable	false

@@ -1,0 +1,4 @@
+live-dps	prro	prro::singleton_lock	lock_path_appends_pid_suffix_and_pid_is_readable_after_release	false
+live-dps	prro	prro::singleton_lock	lock_releases_on_drop_and_re_acquires_cleanly	false
+live-dps	prro	prro::singleton_lock	locks_are_isolated_for_different_db_extensions_with_same_stem	false
+live-dps	prro	prro::singleton_lock	second_acquisition_fails_with_already_running_message	false

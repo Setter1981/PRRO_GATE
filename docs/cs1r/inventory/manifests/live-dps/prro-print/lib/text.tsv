@@ -1,0 +1,16 @@
+live-dps	prro-print	prro-print	text::tests::characters_per_line_setting_overrides_the_paper_preset	false
+live-dps	prro-print	prro-print	text::tests::left_center_right_pad_to_exact_width	false
+live-dps	prro-print	prro-print	text::tests::money_formats_kopecks_with_two_decimals_and_a_dot	false
+live-dps	prro-print	prro-print	text::tests::print_item_json_shape	false
+live-dps	prro-print	prro-print	text::tests::qr_after_line_counts_the_text_lines_before_the_qr	false
+live-dps	prro-print	prro-print	text::tests::quantity_always_has_three_decimals	false
+live-dps	prro-print	prro-print	text::tests::separator_and_non_text_items	false
+live-dps	prro-print	prro-print	text::tests::split_needs_at_least_one_space_between_left_and_right	false
+live-dps	prro-print	prro-print	text::tests::split_puts_right_flush_on_the_same_line_when_it_fits	false
+live-dps	prro-print	prro-print	text::tests::split_with_empty_left_is_right_aligned_and_with_empty_right_is_left	false
+live-dps	prro-print	prro-print	text::tests::split_wraps_left_and_lands_right_on_the_last_line	false
+live-dps	prro-print	prro-print	text::tests::ukrainian_letters_and_apostrophe_count_as_one_character	false
+live-dps	prro-print	prro-print	text::tests::width_refuses_below_18_and_above_the_sanity_ceiling	false
+live-dps	prro-print	prro-print	text::tests::wrap_breaks_at_spaces	false
+live-dps	prro-print	prro-print	text::tests::wrap_hard_breaks_a_token_longer_than_the_width	false
+live-dps	prro-print	prro-print	text::tests::wrap_keeps_fitting_text_untouched	false

@@ -1,0 +1,13 @@
+live-dps	prro	prro	services::print_view::tests::a_counted_return_alone_opens_the_returns_section	false
+live-dps	prro	prro	services::print_view::tests::a_kind_or_tax_group_refusal_names_the_kind_or_the_group	false
+live-dps	prro	prro	services::print_view::tests::a_rate_is_nonzero_when_any_digit_is	false
+live-dps	prro	prro	services::print_view::tests::a_short_form_tax_row_is_refused_unless_its_code_needs_no_rate	false
+live-dps	prro	prro	services::print_view::tests::a_stored_hash_of_another_length_is_refused_not_printed	false
+live-dps	prro	prro	services::print_view::tests::an_unreadable_refusal_names_what_could_not_be_read	false
+live-dps	prro	prro	services::print_view::tests::error_codes_are_stable	false
+live-dps	prro	prro	services::print_view::tests::payment_class_is_cash_only_for_code_zero	false
+live-dps	prro	prro	services::print_view::tests::signed_ts_parses_into_its_local_fields	false
+live-dps	prro	prro	services::print_view::tests::tax_codes_8_9_10_print_their_wording_others_the_stored_rate	false
+live-dps	prro	prro	services::print_view::tests::the_levy_at_seven_and_a_half_percent_is_the_pension_fund_every_other_an_excise	false
+live-dps	prro	prro	services::print_view::tests::the_never_a_receipt_states_refuse_even_with_a_number	false
+live-dps	prro	prro	services::print_view::tests::the_signed_time_is_kyiv_local_across_daylight_saving	false

@@ -5,10 +5,11 @@
 //! (`reservation_boot_pass::apply_one`).  It:
 //!
 //! 1. Loads the durable doc/shift context **outside** any write-tx (invariant #1).
-//! 2. Derives closing cash **outside** the write-tx (RELOCATED from
-//!    `stage_send.rs:1623-1700`).
-//! 3. Opens ONE `BEGIN IMMEDIATE`: runs `apply_outcome` (repo), then fires the
+//! 2. Opens ONE `BEGIN IMMEDIATE`: runs `apply_outcome` (repo), then fires the
 //!    online shift edges 3/10 when the apply actually released an Accepted doc.
+//!    The closing cash of edge 10 is persisted by the transition service in that
+//!    same envelope (`shift::transition::apply_shift_transition`, the one writer
+//!    for every close by a closing document — live, operator-ruled or drained).
 //!
 //! **Error contract — FIX-C:** the return type is `anyhow::Result<ApplyResult>`.
 //! `apply_outcome(tx).await.map_err(anyhow::Error::from)?` preserves the
@@ -27,9 +28,8 @@
 
 use sqlx::SqlitePool;
 
-use crate::db::models::enums::{Severity, ShiftState};
+use crate::db::models::enums::ShiftState;
 use crate::db::models::ids::{DocumentId, ShiftId};
-use crate::db::repositories::audit_log;
 use crate::db::repositories::delivery_reservation::{self, ApplyResult, ReservationId};
 use crate::db::tx::with_immediate;
 
@@ -115,74 +115,6 @@ async fn load_apply_context(
     }))
 }
 
-// ─── Closing-cash derivation (RELOCATED from stage_send.rs:1623-1700) ────────
-
-/// Derive closing cash OUTSIDE the write-tx (invariant #1).  Only for online-
-/// origin CLOSE docs (`Z_REPORT` / `SHIFT_CLOSE`) with a `shift_id`.
-///
-/// Mirrors the `closing_cash_kop_for_4b` block at `stage_send.rs:1623-1700`,
-/// but since this is an async fn we can `.await` the audit directly — no
-/// `tokio::task::block_in_place` / `block_on` needed.
-async fn derive_closing_cash_for_apply(pool: &SqlitePool, ctx: &ApplyContext) -> Option<i64> {
-    if !ctx.online {
-        return None;
-    }
-    if ctx.doc_type != "Z_REPORT" && ctx.doc_type != "SHIFT_CLOSE" {
-        return None;
-    }
-    let shift_id = ctx.shift_id?;
-
-    // Re-read the opening anchor from shifts.cash_balance_kop
-    // (written at shift-open acquire; this is the opening value
-    // before the close overwrites it).
-    let opening_kop: i64 =
-        sqlx::query_scalar::<_, i64>("SELECT cash_balance_kop FROM shifts WHERE shift_id = ?")
-            .bind(shift_id.as_bytes().to_vec())
-            .fetch_optional(pool)
-            .await
-            .unwrap_or(None)
-            .unwrap_or(0);
-
-    let doc_hex = format!("{:?}", ctx.document_id);
-    match crate::services::cash_ledger::derive_closing_cash(
-        pool,
-        &ctx.fiscal_number,
-        shift_id,
-        opening_kop,
-    )
-    .await
-    {
-        Ok(v) => Some(v),
-        Err(e) => {
-            // HOLE-3 audit — observable fallback (mirrors stage_send.rs:1649-1688). The fallback is
-            // safe (the close proceeds with the opening anchor) but must be recorded so a wrong
-            // `cash_balance_kop` is traceable. Because this is an async fn (not the original sync
-            // `unwrap_or_else` closure) we AWAIT the audit DIRECTLY — no `block_in_place` and no
-            // detached `tokio::spawn` (which could drop the audit on shutdown, invariant #9). This
-            // pool-based append runs OUTSIDE the write-tx (invariant #1 honoured).
-            let payload = serde_json::json!({
-                "doc": doc_hex,
-                "fiscal_number": ctx.fiscal_number,
-                "doc_type": ctx.doc_type,
-                "error": e.to_string(),
-                "fallback_kop": opening_kop,
-            })
-            .to_string();
-            let _ = audit_log::append(
-                pool,
-                "fiscal_document",
-                &doc_hex,
-                "l0_derive_closing_cash_fallback",
-                Severity::Warning,
-                None,
-                Some(&payload),
-            )
-            .await;
-            Some(opening_kop)
-        }
-    }
-}
-
 // ─── Public entry-point ───────────────────────────────────────────────────────
 
 /// Apply a recorded delivery-reservation outcome, firing the online shift edges
@@ -203,15 +135,8 @@ pub async fn apply_recorded_outcome(
     // (0) Load context OUTSIDE the write-tx (invariant #1).
     let ctx_opt = load_apply_context(pool, reservation_id).await?;
 
-    // (1) Derive closing cash OUTSIDE the write-tx (invariant #1).
-    //     Only computed when context is present (PENDING_APPLY) and it is an online CLOSE.
-    let closing_cash_kop: Option<i64> = if let Some(ref ctx) = ctx_opt {
-        derive_closing_cash_for_apply(pool, ctx).await
-    } else {
-        None
-    };
-
-    // (2) ONE BEGIN IMMEDIATE: apply_outcome (repo) + shift edge.
+    // (1) ONE BEGIN IMMEDIATE: apply_outcome (repo) + shift edge (+ the closing cash of
+    //     edge 10, persisted by the transition service inside this envelope).
     with_immediate(pool, move |tx| {
         Box::pin(async move {
             // Apply the reservation (CAS, SFN stamp, seed advance, node effects).
@@ -235,7 +160,6 @@ pub async fn apply_recorded_outcome(
                                 ShiftState::Opening,
                                 ShiftState::Opened,
                                 "edge3_open",
-                                None,
                             )
                             .await?;
                         }
@@ -248,7 +172,6 @@ pub async fn apply_recorded_outcome(
                                 ShiftState::Closing,
                                 ShiftState::Closed,
                                 "edge10_close",
-                                closing_cash_kop,
                             )
                             .await?;
                         }

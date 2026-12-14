@@ -1,0 +1,6 @@
+test-support	maria304_driver	maria304_driver	listener::cooldown::tests::cooldown_blocks_immediately_after_start	false
+test-support	maria304_driver	maria304_driver	listener::cooldown::tests::cooldown_clears_after_duration_elapses	false
+test-support	maria304_driver	maria304_driver	listener::cooldown::tests::default_matches_drv_4_three_second_rule	false
+test-support	maria304_driver	maria304_driver	listener::cooldown::tests::fresh_cooldown_is_clear	false
+test-support	maria304_driver	maria304_driver	listener::cooldown::tests::is_clear_at_custom_instant_respects_pinning	false
+test-support	maria304_driver	maria304_driver	listener::cooldown::tests::restart_extends_cooldown	false

@@ -1,0 +1,10 @@
+test-support	prro	prro::outgress_trait_quartet	dispatch_surfaces_fsco_build_unimplemented_too	false
+test-support	prro	prro::outgress_trait_quartet	dispatch_surfaces_native_build_unimplemented_for_evpz_dps	false
+test-support	prro	prro::outgress_trait_quartet	evpz_builder_returns_typed_unimplemented	false
+test-support	prro	prro::outgress_trait_quartet	evpz_envelope_returns_typed_unimplemented	false
+test-support	prro	prro::outgress_trait_quartet	evpz_parser_returns_typed_unimplemented	false
+test-support	prro	prro::outgress_trait_quartet	evpz_placeholder_impls_implement_traits	false
+test-support	prro	prro::outgress_trait_quartet	evpz_transport_returns_typed_unimplemented	false
+test-support	prro	prro::outgress_trait_quartet	fsco_pilot_impls_implement_traits	false
+test-support	prro	prro::outgress_trait_quartet	quartet_for_evpz_returns_placeholders	false
+test-support	prro	prro::outgress_trait_quartet	quartet_for_fsco_returns_pilot_impls	false

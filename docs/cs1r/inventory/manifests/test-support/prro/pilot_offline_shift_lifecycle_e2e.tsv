@@ -1,0 +1,2 @@
+test-support	prro	prro::pilot_offline_shift_lifecycle_e2e	drill_a_morning_without_network_offline_open_drain_online_z_close	false
+test-support	prro	prro::pilot_offline_shift_lifecycle_e2e	drill_b_full_offline_day_offline_open_sells_offline_z_close_drain_converges	false

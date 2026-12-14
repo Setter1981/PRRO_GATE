@@ -23,9 +23,10 @@
 --
 -- ORDER
 -- -----
--- 045 / 048 / 049 are taken by unmerged branches. sqlx applies a missing lower version after a
--- higher one (as 046 / 047 landed before 045), so this file does not depend on them — but a later
--- migration that rebuilds `fiscal_documents` must recreate this index in THIS form.
+-- 045 / 049 are taken by unmerged branches (048 is `print_settings`). sqlx applies a missing lower
+-- version after a higher one (as 046 / 047 landed before 045), so this file does not depend on
+-- them — but a later migration that rebuilds `fiscal_documents` must recreate this index in THIS
+-- form.
 
 DROP INDEX IF EXISTS ux_fd_fn_zrn;
 CREATE UNIQUE INDEX ux_fd_fn_zrn

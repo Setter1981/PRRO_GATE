@@ -243,7 +243,8 @@ pub struct RefModel {
     // closing drawer; a force-close (`SellWithClosedShift`) NEVER persists, so
     // the row keeps its OPENING value. This field is the model's mirror of that
     // persisted anchor: it is written to `cash_on_hand` ONLY at a REAL close
-    // (online Z happy path + the offline drain finalize), applied as the opening
+    // (online Z happy path, the operator's Accepted ruling on a held Z, the
+    // offline drain finalize), applied as the opening
     // at the NEXT shift-open, and left UNTOUCHED by a force-close (so the next
     // open carries the force-closed shift's opening, exactly like prod).
     pub carry_cash_kop: i64,
@@ -936,6 +937,16 @@ impl RefModel {
         self.mode = node_mode_from_str(witness.node_mode);
         // k3y: the §3.4 shift edge commits with the rest of the completion (ONE tx).
         if let Some(to) = shift_after {
+            // Cross-shift carry: prod's `apply_shift_transition` persists the closing drawer on a
+            // close by a closing document (edge 10 `Closing → Closed` here: the held Z ruled
+            // Accepted), keyed on the edge — `self.shift_state` is still `from` (CAS-checked above).
+            if matches!(
+                (self.shift_state, to),
+                (ShiftState::Closing, ShiftState::Closed)
+                    | (ShiftState::ClosingLocalPendingDrain, ShiftState::Closed)
+            ) {
+                self.carry_cash_kop = self.cash_on_hand();
+            }
             self.shift_state = to;
         }
         // wcq: prod runs the orphan check after EVERY completed ruling, not only the rollback.

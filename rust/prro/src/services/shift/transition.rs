@@ -25,6 +25,7 @@ use crate::db::models::ids::ShiftId;
 use crate::db::repositories::shifts::{self, TransitionOutcome};
 use crate::db::tx::WriteTxConn;
 use crate::db::types::DbShiftId;
+use crate::services::cash_ledger;
 use crate::services::write_path::types::hex_encode_lower as hex_lower;
 
 /// Apply a whitelisted 9-state shift transition AND mirror the
@@ -53,6 +54,13 @@ use crate::services::write_path::types::hex_encode_lower as hex_lower;
 /// decision (the next `stage_acquire` open will overwrite it regardless).
 /// `terminal_close_pins_current_shift_id_behavior` locks the status quo.
 ///
+/// CLOSING CASH: on an applied close by the shift's own closing document
+/// ([`closes_by_closing_document`]) the closing drawer is persisted in
+/// `shifts.cash_balance_kop` in the same envelope ([`persist_closing_cash_tx`]) — the
+/// carry the next shift opens with. This is the ONE writer of the closing cash, for
+/// every such close: the live apply of an online Z / SHIFT_CLOSE, the operator's
+/// Accepted ruling on a held one, and the drain finalize of an offline one.
+///
 /// Returns the shift CAS outcome. The mirror itself failing
 /// (`rows_affected != 1` on an `Applied` shift) is structural drift →
 /// `Err`, rolling back the caller's envelope.
@@ -66,8 +74,67 @@ pub async fn apply_shift_transition(
     let outcome = shifts::transition_state(tx, shift_id, from, to).await?;
     if let TransitionOutcome::Applied = outcome {
         mirror_projection_tx(tx, fiscal_number, shift_id, from, to).await?;
+        if closes_by_closing_document(from, to) {
+            persist_closing_cash_tx(tx, fiscal_number, shift_id).await?;
+        }
     }
     Ok(outcome)
+}
+
+/// The two edges on which a shift closes by its own closing document (Z_REPORT /
+/// SHIFT_CLOSE): edge 10 `Closing → Closed` (the live apply, or the operator's Accepted
+/// ruling on a held one) and edge 13 `ClosingLocalPendingDrain → Closed` (the drain
+/// finalize of an offline one).
+///
+/// The other two moves to `Closed` are NOT closes of a trading shift: edges 16
+/// `Opening → Closed` and 17 `OpenedLocalPendingDrain → Closed` are the operator's
+/// rollback of a SHIFT_OPEN the tax service never accepted. The shift never opened, its
+/// row keeps the opening it was created with (the previous shift's carry), and that is
+/// the carry it hands on. Deriving there would also be WRONG on edge 17: the operator
+/// orchestrator applies the shift edge BEFORE the core cancels the shift's
+/// `OFFLINE_LOCAL_ACK` cohort, so the derivation would still count the sales about to be
+/// cancelled.
+fn closes_by_closing_document(from: ShiftState, to: ShiftState) -> bool {
+    matches!(
+        (from, to),
+        (ShiftState::Closing, ShiftState::Closed)
+            | (ShiftState::ClosingLocalPendingDrain, ShiftState::Closed)
+    )
+}
+
+/// L0 — persist the closing drawer of `shift_id` in `shifts.cash_balance_kop`: its stored
+/// opening anchor plus the counted cash of the documents bound to it
+/// ([`cash_ledger::aggregate_shift_cash_tx`] → [`cash_ledger::derive_cash_on_hand`]), read
+/// in the caller's envelope so the value and the close commit together.
+///
+/// Invariant #1: pure SQL on the caller's `WriteTxConn` — no network, no crypto.
+async fn persist_closing_cash_tx(
+    tx: &mut WriteTxConn<'_>,
+    fiscal_number: &str,
+    shift_id: ShiftId,
+) -> anyhow::Result<()> {
+    let opening_kop = shifts::get_tx(tx, shift_id)
+        .await?
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "shift transition-service({fiscal_number}): closed shift {shift_hex} vanished \
+                 before its closing cash was stored",
+                shift_hex = hex_lower(shift_id.as_bytes()),
+            )
+        })?
+        .cash_balance_kop;
+    let (cash_sell, cash_return, service_in, service_out, epz_out) =
+        cash_ledger::aggregate_shift_cash_tx(tx, fiscal_number, shift_id).await?;
+    let closing_kop = cash_ledger::derive_cash_on_hand(
+        opening_kop,
+        cash_sell,
+        cash_return,
+        service_in,
+        service_out,
+        epz_out,
+    );
+    shifts::update_cash_balance_tx(tx, shift_id, closing_kop).await?;
+    Ok(())
 }
 
 /// The release of a shift out of `REQUIRES_MANUAL_RECONCILIATION` back to `OPENED`

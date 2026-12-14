@@ -20,5 +20,6 @@
 # 86648df, gap-4a/4b shift-whitelist edges) — is covered by the re-anchored AST-neutral leg (base
 # == worktree) directly; no per-file blob-pin needed. The immutable leg (f2c17b1..f2628ba) never
 # used carve-outs. A future post-cutover approved change re-pins here again with an artifact note.
-rust/prro/tests/invariant_fuzzer/model.rs	55bbd0bd3d11c843f78cd81e14911f8359d6ea28	fix/shift-open-reject-dead-end: apply_online_shift_open Rejected arm predicts Closed - definite DPS refusal of an online SHIFT_OPEN no longer escalates to manual reconciliation; fix/z-reject-reopens-shift: apply_online_z_report Rejected arm predicts Opened - and a definite refusal of an online Z_REPORT/SHIFT_CLOSE reopens the shift; operator decision 2026-12-13
+# A RELEASED file (post_cs1_released.tsv — the fuzzer's model.rs and interp.rs since 2026-12-13)
+# must have NO row here: one mechanism per file, a carve-out row for it is an error.
 rust/prro/tests/write_path_inline.rs	3bd9139be144146ea001a6a0bb2a43145889df4b	fix/z-reject-reopens-shift: z_report_dps_reject_escalates_shift_to_manual_recon edited in place (name kept) - a definite refusal of an online Z_REPORT reopens the shift (DpsRejected, OPENED, INLINE_Z_REFUSED_SHIFT_REOPENED) instead of edge 12; operator decision 2026-12-13

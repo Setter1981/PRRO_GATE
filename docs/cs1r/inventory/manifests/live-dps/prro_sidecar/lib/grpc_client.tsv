@@ -1,0 +1,14 @@
+live-dps	prro_sidecar	prro_sidecar	grpc_client::tests::build_channel_invalid_uri_returns_transport_error	false
+live-dps	prro_sidecar	prro_sidecar	grpc_client::tests::build_pool_succeeds_even_if_endpoints_unreachable	false
+live-dps	prro_sidecar	prro_sidecar	grpc_client::tests::cancelled_status_maps_to_status_variant_not_deadline	false
+live-dps	prro_sidecar	prro_sidecar	grpc_client::tests::classify_all_named_dps_codes_individually	false
+live-dps	prro_sidecar	prro_sidecar	grpc_client::tests::classify_extreme_negative_code_is_permanent	false
+live-dps	prro_sidecar	prro_sidecar	grpc_client::tests::classify_ok_returns_none	false
+live-dps	prro_sidecar	prro_sidecar	grpc_client::tests::classify_permanent_codes	false
+live-dps	prro_sidecar	prro_sidecar	grpc_client::tests::classify_status_2_is_permanent	false
+live-dps	prro_sidecar	prro_sidecar	grpc_client::tests::classify_transient_codes	false
+live-dps	prro_sidecar	prro_sidecar	grpc_client::tests::classify_unknown_status_is_permanent	false
+live-dps	prro_sidecar	prro_sidecar	grpc_client::tests::deadline_status_maps_correctly	false
+live-dps	prro_sidecar	prro_sidecar	grpc_client::tests::internal_status_maps_to_status_variant	false
+live-dps	prro_sidecar	prro_sidecar	grpc_client::tests::non_deadline_status_maps_to_status_variant	false
+live-dps	prro_sidecar	prro_sidecar	grpc_client::tests::status_variant_preserves_code_and_message	false

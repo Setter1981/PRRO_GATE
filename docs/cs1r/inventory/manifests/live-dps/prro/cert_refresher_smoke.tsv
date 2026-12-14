@@ -1,0 +1,4 @@
+live-dps	prro	prro::cert_refresher_smoke	refresh_falls_back_when_first_url_returns_5xx	false
+live-dps	prro	prro::cert_refresher_smoke	refresh_returns_all_urls_failed_on_garbage_response_body	false
+live-dps	prro	prro::cert_refresher_smoke	refresh_returns_all_urls_failed_when_all_5xx	false
+live-dps	prro	prro::cert_refresher_smoke	refresh_succeeds_via_wiremock_iit_envelope	false

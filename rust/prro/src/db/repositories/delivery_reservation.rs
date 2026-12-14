@@ -172,9 +172,10 @@ struct ReservationRowRaw {
 /// states (`RESERVED_NOT_STARTED` / `CALL_STARTED`) OR the record-then-apply
 /// window (`OUTCOME_OBSERVED` with `apply_state = 'PENDING_APPLY'`).  Once
 /// the outcome is applied (`apply_state = 'APPLIED'`) the row is NOT active
-/// and releases the fence.  Unresolved outcomes (SubmittedUnknown / -12 / -6)
-/// are held by `node_state.mode = STOP_MODE` (Slice 5), NOT this SQL fence,
-/// so they do NOT keep a reservation active here.
+/// and releases the fence.  An unresolved outcome (SubmittedUnknown / -3 /
+/// -12 / -6) rests `OUTCOME_OBSERVED` + `PENDING_APPLY` until a completion
+/// marks it `APPLIED`, so it DOES keep its reservation active here (the fence
+/// holds); `node_state.mode = STOP_MODE` additionally refuses new documents.
 ///
 /// This predicate is byte-identical to the `ux_reservation_active` index and
 /// the `delivery_reservation_no_replace` trigger clause (migration 035).  The
@@ -615,6 +616,319 @@ pub async fn authorize_submission(
         capability_profile_version,
         endpoint_config_revision,
     })
+}
+
+/// The resting TRANSIENT hold, as one relation: the reservation is `OUTCOME_OBSERVED` +
+/// `PENDING_APPLY` with `routing_class = 'TransientRetry'`, it is the node's active reservation at
+/// the node's current delivery generation, and its document rests `SENDING`. Aliases: `dr`
+/// (`delivery_reservation`), `fd` (`fiscal_documents`), `ns` (`node_state`).
+///
+/// Shared, verbatim, by the held resolver's re-read of the hold
+/// (`services::reconciliation::held_resolution`) and by [`authorize_resend`], so the hold the
+/// resolver reasons about and the hold a resend is permitted for are the same rows. Callers append
+/// `AND …` for their key. Only ever interpolated as this compile-time constant (no user input).
+pub const HELD_TRANSIENT_HOLD_FROM_WHERE: &str = "FROM delivery_reservation dr \
+     JOIN fiscal_documents fd \
+       ON fd.document_id = dr.document_id AND fd.fiscal_number = dr.fiscal_number \
+     JOIN node_state ns ON ns.fiscal_number = dr.fiscal_number \
+     WHERE dr.state = 'OUTCOME_OBSERVED' \
+       AND dr.apply_state = 'PENDING_APPLY' \
+       AND dr.routing_class = 'TransientRetry' \
+       AND dr.reservation_id = ns.active_delivery_reservation_id \
+       AND dr.authorized_generation = ns.delivery_generation \
+       AND fd.state = 'SENDING'";
+
+/// The permit for ONE resend of a held document's stored bytes (slice E1a) — minted only by
+/// [`authorize_resend`], consumed by value at the resend door
+/// (`services::write_path::submit::resubmit_held`).
+///
+/// **Sealed like [`Authorization`].** All fields are private and there is **no `Clone`**: a caller
+/// cannot fabricate one or copy one into a second wire call. It carries the reservation's immutable
+/// envelope hash and protocol binding, so the door can refuse any other bytes or any other binding
+/// before the wire. It mints nothing in `delivery_reservation`: the reservation row, its evidence and
+/// the delivery generation stay exactly as the first send left them.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ResendPermit {
+    reservation_id: ReservationId,
+    document_id: DocumentId,
+    envelope_hash: [u8; 32],
+    dps_protocol_id: String,
+    protocol_contract_version: i64,
+    capability_profile_version: Option<i64>,
+    endpoint_config_revision: Option<i64>,
+    /// Which wire attempt of the document this permit is for (the first send was attempt 1).
+    wire_attempt: i64,
+    /// The `transport_trace.attempt_no` of the row minted WITH this permit (`is_probe = 0`): the
+    /// attempt is spent the moment the permit exists.
+    attempt_no: i32,
+}
+
+impl ResendPermit {
+    /// The `transport_trace.attempt_no` recorded for this resend (the caller closes that row).
+    pub fn attempt_no(&self) -> i32 {
+        self.attempt_no
+    }
+    /// The held reservation the resend belongs to.
+    pub fn reservation_id(&self) -> ReservationId {
+        self.reservation_id
+    }
+    /// The held document.
+    pub fn document_id(&self) -> DocumentId {
+        self.document_id
+    }
+    /// The reservation's immutable envelope hash — the bytes the resend must carry.
+    pub fn envelope_hash(&self) -> &[u8; 32] {
+        &self.envelope_hash
+    }
+    /// The reservation's immutable bound protocol id.
+    pub fn dps_protocol_id(&self) -> &str {
+        &self.dps_protocol_id
+    }
+    /// The reservation's immutable protocol contract version.
+    pub fn protocol_contract_version(&self) -> i64 {
+        self.protocol_contract_version
+    }
+    /// The reservation's immutable capability profile version (`NULL` unless pinned).
+    pub fn capability_profile_version(&self) -> Option<i64> {
+        self.capability_profile_version
+    }
+    /// The reservation's immutable endpoint config revision (`NULL` unless pinned).
+    pub fn endpoint_config_revision(&self) -> Option<i64> {
+        self.endpoint_config_revision
+    }
+    /// Which wire attempt of the document this permit is for (2 = the first resend).
+    pub fn wire_attempt(&self) -> i64 {
+        self.wire_attempt
+    }
+}
+
+/// Why [`authorize_resend`] refused. Nothing is written by the refusal itself; no wire I/O follows.
+#[derive(Debug, thiserror::Error)]
+pub enum ResendRefused {
+    /// Not a resting transient hold: the reservation is not `OUTCOME_OBSERVED` + `PENDING_APPLY` +
+    /// `TransientRetry`, or not the node's active reservation at the current generation (a ruling
+    /// applied it, a newer send superseded it), or its document no longer rests `SENDING`.
+    #[error(
+        "not a resting transient hold (applied, superseded, other routing class, or not SENDING)"
+    )]
+    NotHeld,
+    /// Scope: the document type is not one the held resolver resolves (shift documents, session
+    /// boundaries, … stay the operator's).
+    #[error("document type {doc_type} is not resent (operator-only)")]
+    NotResendableType { doc_type: String },
+    /// Scope (E1a): an offline-origin document's resend is the drain's (slice E2).
+    #[error("offline-origin document: its resend is not in this slice")]
+    OfflineOrigin,
+    /// Scope: boot rebuilt the register's `node_state` around this hold (NC-03) — operator-only.
+    #[error("node_state was rebuilt at boot around this hold (NC-03): operator-only")]
+    RestoredHold,
+    /// The stored bytes do not hash to the envelope hash the first send recorded — the resend would
+    /// put DIFFERENT bytes on the wire for the same local number.
+    #[error("the stored signed bytes do not hash to the reservation's envelope hash")]
+    BytesDiffer,
+    /// Online-origin: the node's chain seed is no longer the document's `previous_hash`.
+    #[error("online predecessor drift: the node seed is not the document's previous_hash")]
+    SeedMoved,
+    /// The document has used its wire attempts (the first send included).
+    #[error("wire attempts spent: {used} of {max}")]
+    AttemptsSpent { used: i64, max: i64 },
+    /// The newest attempt may still be in flight at the tax service: its wire start is younger
+    /// than the minimum gap. Nothing is recorded; ask again after `wait_secs`.
+    #[error("the previous attempt may still be in flight: wait {wait_secs} s")]
+    TooSoon { wait_secs: i64 },
+    /// A lower-level SQLite error.
+    #[error(transparent)]
+    Db(sqlx::Error),
+}
+
+/// Permit ONE resend of a held document's stored bytes (slice E1a), inside the caller's
+/// `BEGIN IMMEDIATE` — the only constructor of [`ResendPermit`].
+///
+/// Refuses unless ALL hold, in this order:
+///   1. the reservation is a resting transient hold ([`HELD_TRANSIENT_HOLD_FROM_WHERE`]) —
+///      `OUTCOME_OBSERVED` + `PENDING_APPLY` + `TransientRetry`, the node's active reservation at the
+///      current generation, its document `SENDING` ([`ResendRefused::NotHeld`]);
+///   2. scope: a document type the held resolver resolves
+///      (`held_resolution::AUTO_RESOLVABLE_DOC_TYPES`, [`ResendRefused::NotResendableType`]); online
+///      origin ([`ResendRefused::OfflineOrigin`] — E2 lifts this one branch); not a hold that boot
+///      restored around a lost `node_state` row ([`ResendRefused::RestoredHold`]);
+///   3. `envelope_hash` (of the envelope the caller rebuilt from the stored signed file) equals the
+///      reservation's stored envelope hash ([`ResendRefused::BytesDiffer`]);
+///   4. the node seed equals the document's `previous_hash` — the 4-pre check of the first send,
+///      repeated because time has passed ([`ResendRefused::SeedMoved`]);
+///   5. the document's real wire attempts (`transport_trace`, `is_probe = 0`, the first send
+///      included) are fewer than `max_wire_attempts` ([`ResendRefused::AttemptsSpent`]);
+///   6. the newest of them started on the wire (or, with no wire start recorded, was created) at
+///      least `min_gap_secs` ago — the previous attempt may otherwise still be in flight at the tax
+///      service ([`ResendRefused::TooSoon`]).
+///
+/// On success it records the attempt — a `transport_trace` row (`is_probe = 0`, the stored envelope
+/// hash, the document's own profile ids) — and returns the permit carrying its `attempt_no`: minting
+/// a permit spends the attempt. The reservation row is NOT updated (its evidence stays the first
+/// attempt's) and no reservation is minted (`authorize_submission` and migration 035 stay the only
+/// way to a first send).
+pub(crate) async fn authorize_resend(
+    tx: &mut WriteTxConn<'_>,
+    reservation_id: ReservationId,
+    envelope_hash: &[u8; 32],
+    max_wire_attempts: i64,
+    min_gap_secs: i64,
+) -> Result<ResendPermit, ResendRefused> {
+    use crate::services::reconciliation::held_resolution::{
+        AUTO_RESOLVABLE_DOC_TYPES, NC03_RESTORED_EVENT,
+    };
+    #[allow(clippy::type_complexity)]
+    let row: Option<(
+        Vec<u8>,         // dr.document_id
+        Vec<u8>,         // dr.envelope_hash
+        String,          // dr.dps_protocol_id
+        i64,             // dr.protocol_contract_version
+        Option<i64>,     // dr.capability_profile_version
+        Option<i64>,     // dr.endpoint_config_revision
+        Option<i64>,     // fd.offline_fiscal_no
+        Option<Vec<u8>>, // fd.previous_hash
+        Option<Vec<u8>>, // ns.last_known_unsigned_xml_sha256
+        String,          // fd.doc_type
+        String,          // fd.backend_profile_id
+        String,          // fd.transport_profile_id
+        bool,            // restored by the NC-03 boot rebuild
+    )> = sqlx::query_as(&format!(
+        "SELECT dr.document_id, dr.envelope_hash, dr.dps_protocol_id, \
+                dr.protocol_contract_version, dr.capability_profile_version, \
+                dr.endpoint_config_revision, fd.offline_fiscal_no, fd.previous_hash, \
+                ns.last_known_unsigned_xml_sha256, fd.doc_type, fd.backend_profile_id, \
+                fd.transport_profile_id, \
+                EXISTS(SELECT 1 FROM audit_log a WHERE a.event_type = ? \
+                         AND a.entity_id = dr.fiscal_number \
+                         AND json_extract(a.event_payload_json, '$.restored_reservation_id') \
+                             = lower(hex(dr.reservation_id))) \
+         {HELD_TRANSIENT_HOLD_FROM_WHERE} AND dr.reservation_id = ?"
+    ))
+    .bind(NC03_RESTORED_EVENT)
+    .bind(&reservation_id[..])
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(ResendRefused::Db)?;
+    let Some((
+        doc_blob,
+        stored_hash,
+        dps_protocol_id,
+        protocol_contract_version,
+        capability_profile_version,
+        endpoint_config_revision,
+        offline_fiscal_no,
+        previous_hash,
+        node_seed,
+        doc_type,
+        backend_profile_id,
+        transport_profile_id,
+        restored,
+    )) = row
+    else {
+        return Err(ResendRefused::NotHeld);
+    };
+
+    if !AUTO_RESOLVABLE_DOC_TYPES.contains(&doc_type.as_str()) {
+        return Err(ResendRefused::NotResendableType { doc_type });
+    }
+    if offline_fiscal_no.is_some() {
+        // E1a: the drain's (slice E2 replaces this branch with the offline rules).
+        return Err(ResendRefused::OfflineOrigin);
+    }
+    if restored {
+        return Err(ResendRefused::RestoredHold);
+    }
+
+    if stored_hash.as_slice() != envelope_hash.as_slice() {
+        return Err(ResendRefused::BytesDiffer);
+    }
+    // The permit carries the hash the FIRST send recorded (not the caller's), so the wire door
+    // checks the actual envelope against the reservation itself.
+    let stored_hash: [u8; 32] = stored_hash.as_slice().try_into().map_err(|_| {
+        ResendRefused::Db(sqlx::Error::Decode(
+            "delivery_reservation.envelope_hash != 32 bytes".into(),
+        ))
+    })?;
+
+    if node_seed.as_deref() != previous_hash.as_deref() {
+        return Err(ResendRefused::SeedMoved);
+    }
+
+    let doc_arr: [u8; 16] = doc_blob.as_slice().try_into().map_err(|_| {
+        ResendRefused::Db(sqlx::Error::Decode(
+            "delivery_reservation.document_id != 16 bytes".into(),
+        ))
+    })?;
+    let document_id = DocumentId::from_bytes(doc_arr);
+    // A resting hold always has its first send's row; none at all would be a breach — refuse.
+    let Some(newest) = crate::db::repositories::transport_trace::newest_send_tx(tx, document_id)
+        .await
+        .map_err(ResendRefused::Db)?
+    else {
+        return Err(ResendRefused::NotHeld);
+    };
+    let used = newest.sends;
+    let within_budget = used < max_wire_attempts;
+    if !within_budget {
+        return Err(ResendRefused::AttemptsSpent {
+            used,
+            max: max_wire_attempts,
+        });
+    }
+    let settled = newest.age_secs >= min_gap_secs;
+    if !settled {
+        return Err(ResendRefused::TooSoon {
+            wait_secs: min_gap_secs - newest.age_secs,
+        });
+    }
+
+    // The attempt is spent here, with the permit, in the caller's transaction.
+    let attempt_no = crate::db::repositories::transport_trace::allocate_and_insert_tx(
+        tx,
+        document_id,
+        crate::db::repositories::transport_trace::NewAttempt {
+            backend_profile_id,
+            transport_profile_id,
+            request_envelope_sha256: stored_hash,
+            // A real submit of the same bytes, not a probe: it counts against the budget.
+            is_probe: false,
+        },
+    )
+    .await
+    .map_err(ResendRefused::Db)?;
+
+    Ok(ResendPermit {
+        reservation_id,
+        document_id,
+        envelope_hash: stored_hash,
+        dps_protocol_id,
+        protocol_contract_version,
+        capability_profile_version,
+        endpoint_config_revision,
+        wire_attempt: used + 1,
+        attempt_no,
+    })
+}
+
+/// [`authorize_resend`] for integration tests (the crate's `*_for_testing` seam pattern): the same
+/// function, the same transaction contract. Production code calls [`authorize_resend`] only from
+/// `stage_send::resend_held` (pinned by `tests/s7_p2_2_sole_seam.rs`).
+#[cfg(any(test, feature = "test-support"))]
+pub async fn authorize_resend_for_testing(
+    tx: &mut WriteTxConn<'_>,
+    reservation_id: ReservationId,
+    envelope_hash: &[u8; 32],
+    max_wire_attempts: i64,
+    min_gap_secs: i64,
+) -> Result<ResendPermit, ResendRefused> {
+    authorize_resend(
+        tx,
+        reservation_id,
+        envelope_hash,
+        max_wire_attempts,
+        min_gap_secs,
+    )
+    .await
 }
 
 /// Why [`record_outcome`] refused (nothing is mutated on any of these — fail-closed).

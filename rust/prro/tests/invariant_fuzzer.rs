@@ -39,7 +39,7 @@ mod attached_crypto;
 mod tip_guard;
 // Fuzzer slice 3 (bd PRRO_GATE-hlk): going offline again, the tax service's `-5`, a restart while
 // offline / mid-drain, and the senior cashier's Z after the operator's ruling. Its own module: the
-// model and the interpreter are CS-1 frozen (see the module docs).
+// model and the interpreter were CS-1 frozen (see the module docs; released 2026-12-13).
 #[path = "invariant_fuzzer/slice3.rs"]
 mod slice3;
 
@@ -8339,6 +8339,43 @@ fn regression_crash_after_sign_behind_operator_release_rests_no_signed_doc_multi
             (0, Op::Crash(Stage::Sign)),
         ],
         false,
+    );
+}
+
+/// Fuzzer find 2026-12-13 (seed `cc 3457a5d5…`; `fuzz_finding_cash_anchor_drift.rs`) — a shift
+/// closed by the operator's Accepted ruling on its held online Z (edge 10 through
+/// `operator_completion`). Production now persists the closing drawer on that close
+/// (`shift::transition::apply_shift_transition`), so the next shift opens on it, and the model
+/// carries it too (`RefModel::apply_operator_complete`). The X report in the next shift is the
+/// differential: with the production fix and the old model, prod read 15 000 against the model's 0.
+#[test]
+fn regression_operator_accepted_held_z_carries_the_closing_drawer() {
+    drive(
+        &[
+            Op::OnlineSell(DpsScript::ack_path()),
+            Op::OnlineZReport(DpsScript::superseded_tip()),
+            Op::OperatorComplete(OperatorResolutionKind::Accepted),
+            Op::OnlineShiftOpen(DpsScript::ack_path()),
+            Op::XReport,
+        ],
+        false,
+    );
+}
+
+/// The offline twin — the drain finalize of an offline Z (edge 13) now persists the closing
+/// drawer. The model already carried it (its drain arm), so before the production fix the X report
+/// in the next shift read prod 0 against the model's 15 000.
+#[test]
+fn regression_offline_z_drain_carries_the_closing_drawer() {
+    drive(
+        &[
+            Op::OfflineSell,
+            Op::OfflineZReport,
+            Op::GoOnline(DpsScript::ack_path()),
+            Op::OnlineShiftOpen(DpsScript::ack_path()),
+            Op::XReport,
+        ],
+        true,
     );
 }
 

@@ -1,0 +1,3 @@
+test-support	prro	prro::tx_with_immediate_lock	rollback_on_commit_failure_keeps_pool_clean	false
+test-support	prro	prro::tx_with_immediate_lock	rollback_on_error_removes_inserted_row	false
+test-support	prro	prro::tx_with_immediate_lock	two_writers_serialize	false

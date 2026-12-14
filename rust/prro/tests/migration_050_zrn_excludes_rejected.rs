@@ -1,11 +1,12 @@
 //! Migration 050 — `ux_fd_fn_zrn` no longer counts a `REJECTED` document (operator decision
 //! 2026-12-13: a definitely refused Z's number is given back and the retry carries it).
 //!
-//! Pins the index on an UPGRADE of a database migrated up to 047 (048 / 049 absent — taken by
-//! unmerged branches): before 050 a refused Z's number blocks an issued Z with the same number;
-//! after it a second `REJECTED` N is allowed and a second issued (or in-flight) N is still
-//! refused.  And an out-of-order apply: a database that has 050 but lacks a lower version
-//! (here 047, standing in for 048 / 049 landing later) takes the lower one afterwards.
+//! Pins the index on an UPGRADE of a database migrated up to 047 (049 absent — taken by an
+//! unmerged branch; 048 applied with 050 by the gateway's open): before 050 a refused Z's number
+//! blocks an issued Z with the same number; after it a second `REJECTED` N is allowed and a
+//! second issued (or in-flight) N is still refused.  And an out-of-order apply: a database that
+//! has 050 but lacks a lower version (here 047, standing in for 045 / 049 landing later) takes
+//! the lower one afterwards.
 
 use std::str::FromStr;
 
@@ -85,7 +86,7 @@ fn is_unique_violation(r: Result<(), sqlx::Error>) -> bool {
     matches!(r, Err(sqlx::Error::Database(e)) if e.message().contains("UNIQUE"))
 }
 
-/// A database at 047 (048 / 049 absent), upgraded by the gateway's own open.
+/// A database at 047 (048 and 049 absent), upgraded by the gateway's own open.
 #[tokio::test]
 async fn upgrade_from_047_lets_a_refused_z_share_its_number_only() {
     let dir = tempfile::tempdir().unwrap();
@@ -131,7 +132,7 @@ async fn upgrade_from_047_lets_a_refused_z_share_its_number_only() {
 }
 
 /// Out-of-order apply: a database that already has 050 but lacks a lower version takes the
-/// lower one afterwards (as 046 / 047 landed before 045, and 048 / 049 will land after 050);
+/// lower one afterwards (as 046 / 047 landed before 045, and 045 / 049 may land after 050);
 /// the index keeps the 050 form.
 #[tokio::test]
 async fn a_lower_version_applied_after_050_keeps_the_index() {
@@ -145,7 +146,7 @@ async fn a_lower_version_applied_after_050_keeps_the_index() {
     .fetch_all(&old)
     .await
     .unwrap();
-    assert_eq!(applied, vec![46, 50]);
+    assert_eq!(applied, vec![46, 48, 50]);
     old.close().await;
 
     let pool = prro::db::open_pool(&path).await.unwrap();
@@ -155,7 +156,7 @@ async fn a_lower_version_applied_after_050_keeps_the_index() {
     .fetch_all(&pool)
     .await
     .unwrap();
-    assert_eq!(applied, vec![46, 47, 50]);
+    assert_eq!(applied, vec![46, 47, 48, 50]);
     assert!(zrn_index_sql(&pool).await.contains("state <> 'REJECTED'"));
     seed_register(&pool).await;
     insert_z(&pool, 1, "REJECTED", 1).await.unwrap();

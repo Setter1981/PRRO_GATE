@@ -1,0 +1,11 @@
+test-support	prro_crypto	prro_crypto	core::sign::tests::sign_rejects_rand_e_with_bits_above_255	false
+test-support	prro_crypto	prro_crypto	core::sign::tests::sign_verify_roundtrip_with_non_trivial_rand_e	false
+test-support	prro_crypto	prro_crypto	core::sign::tests::test_sign_verify_roundtrip	false
+test-support	prro_crypto	prro_crypto	core::sign::tests::test_sign_with_known_zero_eG_returns_none	false
+test-support	prro_crypto	prro_crypto	core::sign::tests::test_truncate_ct_matches_semantics	false
+test-support	prro_crypto	prro_crypto	core::sign::tests::test_truncate_larger_than_order	false
+test-support	prro_crypto	prro_crypto	core::sign::tests::test_truncate_smaller_than_order	false
+test-support	prro_crypto	prro_crypto	core::sign::tests::test_zero_sig_components_rejected	false
+test-support	prro_crypto	prro_crypto	core::sign::tests::verify_rejects_malformed_width_without_panic	false
+test-support	prro_crypto	prro_crypto	core::sign::tests::verify_rejects_pubkey_off_curve	false
+test-support	prro_crypto	prro_crypto	core::sign::tests::verify_rejects_zero_pubkey	false

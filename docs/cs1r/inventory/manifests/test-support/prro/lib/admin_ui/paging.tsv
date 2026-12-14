@@ -1,0 +1,4 @@
+test-support	prro	prro	admin_ui::paging::tests::cut_reports_an_older_page_only_when_a_row_is_left_over	false
+test-support	prro	prro	admin_ui::paging::tests::links_point_to_the_neighbour_pages	false
+test-support	prro	prro	admin_ui::paging::tests::page_number_defaults_and_bounds	false
+test-support	prro	prro	admin_ui::paging::tests::window_fetches_one_extra_row	false

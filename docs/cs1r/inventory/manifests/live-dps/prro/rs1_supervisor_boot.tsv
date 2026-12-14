@@ -1,0 +1,17 @@
+live-dps	prro	prro::rs1_supervisor_boot	axum_like_err_before_flip_audits_the_serve_error	false
+live-dps	prro	prro::rs1_supervisor_boot	axum_like_ok_after_shutdown_flip_is_not_loop_death	false
+live-dps	prro	prro::rs1_supervisor_boot	axum_like_ok_before_flip_is_loop_death	false
+live-dps	prro	prro::rs1_supervisor_boot	axum_like_panic_before_flip_is_loop_death	false
+live-dps	prro	prro::rs1_supervisor_boot	duplicate_rest_fn_fails_boot	false
+live-dps	prro	prro::rs1_supervisor_boot	non_loopback_rest_listener_fails_boot	false
+live-dps	prro	prro::rs1_supervisor_boot	reconcile_defers_going_online_under_runtime_but_fails_closed_ctx_free	false
+live-dps	prro	prro::rs1_supervisor_boot	rest_http_listener_boots_and_shuts_down	false
+live-dps	prro	prro::rs1_supervisor_boot	rest_listener_missing_cash_slot_fails_boot	false
+live-dps	prro	prro::rs1_supervisor_boot	shutdown_uses_one_shared_grace_not_per_task_sequential	false
+live-dps	prro	prro::rs1_supervisor_boot	supervise_task_set_empty_set_awaits_shutdown	false
+live-dps	prro	prro::rs1_supervisor_boot	supervise_task_set_handles_n_named_tasks_gracefully	false
+live-dps	prro	prro::rs1_supervisor_boot	supervisor_does_not_brick_when_one_fn_is_going_online	false
+live-dps	prro	prro::rs1_supervisor_boot	supervisor_fails_and_audits_when_a_loop_dies_before_shutdown	false
+live-dps	prro	prro::rs1_supervisor_boot	supervisor_run_with_empty_registry_awaits_shutdown_and_returns	false
+live-dps	prro	prro::rs1_supervisor_boot	supervisor_runs_loops_over_one_fn_and_shuts_down_cleanly	false
+live-dps	prro	prro::rs1_supervisor_boot	two_pre_flip_deaths_audit_exactly_once	false

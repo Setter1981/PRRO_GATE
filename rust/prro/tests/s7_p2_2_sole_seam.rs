@@ -281,6 +281,183 @@ fn production_send_chk_has_zero_call_sites_no_wire_bypass() {
     );
 }
 
+// ─── Slice E1a twin pin — the resend path has one door and one caller ──────────────
+//
+// The held resolver may send a held document's SAME stored bytes again. That second wire path is
+// pinned the same way: the resend door `submit::resubmit_held` has EXACTLY ONE production caller,
+// inside `stage_send.rs` (`stage_send::resend_held`), and `resend_held` has EXACTLY ONE production
+// caller, inside `held_resolution.rs` (the resolver's arm, entered only when `lastChk` shows the
+// predecessor). The `send_chk_observed` pin above stays as it is: both doors share the one call site.
+
+const HELD_RESOLUTION_RS: &str = "src/services/reconciliation/held_resolution.rs";
+
+/// Test-only code: `#[cfg(test)]`, or the crate's `*_for_testing` seam gate
+/// `#[cfg(any(test, feature = "test-support"))]` (never compiled into a production build).
+fn is_test_only_cfg(attr: &syn::Attribute) -> bool {
+    if is_cfg_test_attr(attr) {
+        return true;
+    }
+    if !attr.path().is_ident("cfg") {
+        return false;
+    }
+    let Ok(list) = attr.meta.require_list() else {
+        return false;
+    };
+    let tokens: String = list
+        .tokens
+        .to_string()
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    tokens == "any(test,feature=\"test-support\")"
+}
+
+/// Production call sites of free functions named `name` (free or path-qualified calls, and method
+/// calls of that name), test-only items ([`is_test_only_cfg`]) excluded.
+struct NamedCallScan<'a> {
+    file: &'a str,
+    name: &'a str,
+    sites: Vec<CallSite>,
+}
+
+impl<'ast> Visit<'ast> for NamedCallScan<'_> {
+    fn visit_item(&mut self, item: &'ast syn::Item) {
+        if item_attrs(item).iter().any(is_test_only_cfg) {
+            return;
+        }
+        syn::visit::visit_item(self, item);
+    }
+
+    fn visit_impl_item_fn(&mut self, node: &'ast syn::ImplItemFn) {
+        if node.attrs.iter().any(is_test_only_cfg) {
+            return;
+        }
+        syn::visit::visit_impl_item_fn(self, node);
+    }
+
+    fn visit_expr_method_call(&mut self, node: &'ast syn::ExprMethodCall) {
+        if node.method == self.name {
+            self.sites.push(CallSite {
+                file: self.file.to_string(),
+            });
+        }
+        syn::visit::visit_expr_method_call(self, node);
+    }
+
+    fn visit_expr_call(&mut self, node: &'ast syn::ExprCall) {
+        if let syn::Expr::Path(p) = &*node.func {
+            if p.path.segments.last().is_some_and(|s| s.ident == self.name) {
+                self.sites.push(CallSite {
+                    file: self.file.to_string(),
+                });
+            }
+        }
+        syn::visit::visit_expr_call(self, node);
+    }
+}
+
+fn scan_named_calls(text: &str, file: &str, name: &str) -> Vec<CallSite> {
+    let Ok(parsed) = syn::parse_file(text) else {
+        return Vec::new();
+    };
+    let mut scan = NamedCallScan {
+        file,
+        name,
+        sites: Vec::new(),
+    };
+    scan.visit_file(&parsed);
+    scan.sites
+}
+
+fn production_callers_of(name: &str) -> Vec<CallSite> {
+    let src_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    collect_rs_files(&src_root, &mut files);
+    assert!(
+        !files.is_empty(),
+        "no .rs files under {}",
+        src_root.display()
+    );
+    let mut out = Vec::new();
+    for path in &files {
+        let rel = path
+            .strip_prefix(env!("CARGO_MANIFEST_DIR"))
+            .unwrap_or(path)
+            .display()
+            .to_string()
+            .replace('\\', "/");
+        let text = fs::read_to_string(path).expect("read .rs file");
+        out.extend(scan_named_calls(&text, &rel, name));
+    }
+    out
+}
+
+#[test]
+fn production_resend_door_and_resend_held_each_have_exactly_one_caller() {
+    let door = production_callers_of("resubmit_held");
+    assert_eq!(
+        door.len(),
+        1,
+        "E1a: the resend door `resubmit_held` must have EXACTLY ONE production caller \
+         (`stage_send::resend_held`). Found {}: {door:#?}",
+        door.len()
+    );
+    assert_eq!(door[0].file, STAGE_SEND_RS, "{door:#?}");
+
+    let resend = production_callers_of("resend_held");
+    assert_eq!(
+        resend.len(),
+        1,
+        "E1a: `stage_send::resend_held` must have EXACTLY ONE production caller (the held \
+         resolver's arm). Found {}: {resend:#?}",
+        resend.len()
+    );
+    assert_eq!(resend[0].file, HELD_RESOLUTION_RS, "{resend:#?}");
+
+    let permit = production_callers_of("authorize_resend");
+    assert_eq!(
+        permit.len(),
+        1,
+        "E1a: the resend permit `authorize_resend` must have EXACTLY ONE production caller \
+         (`stage_send::resend_held`). Found {}: {permit:#?}",
+        permit.len()
+    );
+    assert_eq!(permit[0].file, STAGE_SEND_RS, "{permit:#?}");
+}
+
+#[test]
+fn named_call_scanner_excludes_the_test_support_seam_gate_but_not_other_cfgs() {
+    let snippet = r#"
+        #[cfg(any(test, feature = "test-support"))]
+        pub async fn authorize_resend_for_testing() { authorize_resend().await }
+        #[cfg(not(test))]
+        async fn prod() { authorize_resend().await }
+        #[cfg(feature = "live-dps")]
+        async fn live() { authorize_resend().await }
+    "#;
+    let sites = scan_named_calls(snippet, "<synthetic_cfg>", "authorize_resend");
+    assert_eq!(
+        sites.len(),
+        2,
+        "only the test-only gate is excluded: {sites:#?}"
+    );
+}
+
+#[test]
+fn named_call_scanner_detects_free_qualified_and_method_calls_but_not_tests_or_definitions() {
+    let snippet = r#"
+        pub(crate) async fn resend_held() {}
+        async fn a() { let _ = resend_held().await; }
+        async fn b() { let _ = stage_send::resend_held().await; }
+        async fn c(x: X) { let _ = x.resend_held().await; }
+        #[cfg(test)]
+        mod tests { async fn t() { let _ = resend_held().await; } }
+    "#;
+    let sites = scan_named_calls(snippet, "<synthetic_named>", "resend_held");
+    assert_eq!(sites.len(), 3, "{sites:#?}");
+    assert!(scan_named_calls(snippet, "<synthetic_named>", "resubmit_held").is_empty());
+}
+
 // ─── Synthetic controls — prove the scanner is load-bearing (independent oracle) ──────────────
 
 #[test]
