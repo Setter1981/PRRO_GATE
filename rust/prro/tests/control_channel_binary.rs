@@ -127,6 +127,19 @@ impl Serving {
         }
     }
 
+    /// Wait until `path` exists. The service binds its ingress BEFORE the control channel
+    /// publishes its key file, so an answering ingress does not yet mean the key file is there.
+    fn wait_for_file(&mut self, path: &Path, what: &str) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !path.exists() {
+            if let Some(exited) = self.child.try_wait().unwrap() {
+                panic!("serve exited by itself ({exited}):\n{}", self.log());
+            }
+            assert!(Instant::now() < deadline, "{what}:\n{}", self.log());
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
     fn stop(&mut self) -> ExitStatus {
         let sent = Command::new("kill")
             .args(["-TERM", &self.child.id().to_string()])
@@ -189,7 +202,7 @@ fn ledger_commands_go_through_the_running_service() {
     let mut s = Serving::start(dir.path());
     s.wait_up(ingress);
     let key_file = dir.path().join("var/prro.sqlite3.control");
-    assert!(key_file.exists(), "the key file is written at start");
+    s.wait_for_file(&key_file, "the key file is written at start");
 
     let off = prro(
         dir.path(),
