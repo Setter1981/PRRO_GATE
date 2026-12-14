@@ -16,6 +16,7 @@ live-dps	prro	prro::adopt_register	a_z_counter_above_the_tax_services_last_z_sta
 live-dps	prro	prro::adopt_register	adopting_twice_writes_nothing_the_second_time	false
 live-dps	prro	prro::adopt_register	adoption_writes_the_seed_one_witness_and_a_critical_row	false
 live-dps	prro	prro::adopt_register	after_adoption_a_whole_shift_chains_from_the_adopted_seed	false
+live-dps	prro	prro::adopt_register	an_element_cut_inside_an_attribute_is_read_without_a_panic	false
 live-dps	prro	prro::adopt_register	an_offline_begin_is_reported_as_such_before_the_register_check	false
 live-dps	prro	prro::adopt_register	both_questions_are_asked_outside_every_write_transaction	false
 live-dps	prro	prro::adopt_register	every_document_kind_reads_in_words	false
