@@ -449,9 +449,11 @@ fn paid_money(declared: i64, legs: &[Leg], is_return: bool) -> Result<ReceiptMon
             Leg::Card(_) => ("1", CARD_FORM_NAME),
         };
         if settled != 0 {
-            // CANARY (to be reverted): the model's Z forms count the leg gross.
-            let gross = amount(l);
-            let (inn, out) = if is_return { (0, gross) } else { (gross, 0) };
+            let (inn, out) = if is_return {
+                (0, settled)
+            } else {
+                (settled, 0)
+            };
             forms.push((code.to_string(), name.to_string(), inn, out));
         }
     }
