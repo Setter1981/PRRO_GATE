@@ -6064,6 +6064,87 @@ async fn s3_hand_over_peer_identity(ctx: &interp::FuzzCtx, model: &mut RefModel)
     }
 }
 
+/// Paid receipts (audit 2026-12-13 row 20, F12; the oracle's change identities get their
+/// receipts here) — after every core op:
+///   1. a paid op the model expects the CONVERSION to refuse (`CHANGE_EXCEEDS_CASH`,
+///      `DECLARED_TOTAL_MISMATCH`, the RETURN's drawer floor) was refused naming that refusal —
+///      the no-mutation arm has already held that nothing moved;
+///   2. after a non-fault paid op or shift open, the drawer production reads
+///      (`cash_on_hand_for_fn`, cash legs net of change, the opening carried from the last close)
+///      is the model's — the closing-cash class: offline paid sales → offline Z → drain → the
+///      next shift's opening;
+///   3. after a non-fault op, every Z it minted carries exactly the payment forms the model
+///      aggregated from its own receipts (`RefModel::z_forms_predicted`) — the model's prediction,
+///      independent of the oracle's reading of the stored payloads.
+async fn paid_receipt_checks(
+    ctx: &interp::FuzzCtx,
+    model: &RefModel,
+    op: &Op,
+    real: &interp::RealOutcome,
+    refusal: Option<&'static str>,
+    class: oracle::OpClass,
+    lnd_from: i64,
+) {
+    if let Some(code) = refusal {
+        assert!(
+            matches!(real, interp::RealOutcome::Refused(answer) if answer.contains(code)),
+            "paid receipts: the model expects {op:?} refused by the conversion ({code}) before \
+             anything is minted, but it answered {real:?}"
+        );
+    }
+    if matches!(class, oracle::OpClass::FaultOrRecovery) {
+        return;
+    }
+    if matches!(
+        op,
+        Op::PaidSell(_) | Op::PaidReturn(_) | Op::OnlineShiftOpen(_) | Op::OfflineShiftOpen
+    ) {
+        if let Err(d) =
+            oracle::check_cash_on_hand(&ctx.pool, ctx.fn_id(), model.drawer_as_read()).await
+        {
+            panic!("paid receipts: the drawer after {op:?}: {}", d.0);
+        }
+    }
+    for (lnd, predicted) in model.z_forms_predicted.range(lnd_from..) {
+        let payload: Option<String> = sqlx::query_scalar(
+            "SELECT payload_json FROM fiscal_documents \
+             WHERE fiscal_number = ? AND lnd = ? AND doc_type IN ('Z_REPORT','SHIFT_CLOSE')",
+        )
+        .bind(ctx.fn_id())
+        .bind(lnd)
+        .fetch_optional(&ctx.pool)
+        .await
+        .expect("read a Z the model predicted");
+        // A Z the model predicted but the op did not mint is the differential's to report.
+        let Some(payload) = payload else { continue };
+        let z: serde_json::Value = serde_json::from_str(&payload).expect("a Z payload is JSON");
+        let mut real_forms: Vec<model::ZForm> = z["payments"]
+            .as_array()
+            .map(|rows| {
+                rows.iter()
+                    .map(|p| {
+                        (
+                            p["type_code"].as_str().unwrap_or_default().to_string(),
+                            p["name"].as_str().unwrap_or_default().to_string(),
+                            p["sum_in_kop"].as_i64().unwrap_or_default(),
+                            p["sum_out_kop"].as_i64().unwrap_or_default(),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        real_forms.sort();
+        let mut want = predicted.clone();
+        want.sort();
+        assert_eq!(
+            real_forms, want,
+            "paid receipts: the Z at lnd {lnd} minted by {op:?} carries payment forms (left) \
+             other than the model aggregated from its receipts (right) — (type_code, name, in, \
+             out), net of change"
+        );
+    }
+}
+
 /// [`ext_step`], then the fuzzer slice-1 ledger identities ([`oracle::check_ledger_identities`]) —
 /// the ones [`harness_step`] holds after every core op, here for a step of the slice-3 alphabet
 /// (e.g. the senior's `ZBy`, whose Z no core Z check reached).
@@ -6445,6 +6526,9 @@ async fn harness_step(
         None
     };
 
+    // Paid receipts — the refusal the model predicts for a paid op, read against the drawer the
+    // conversion reads BEFORE the op.
+    let paid_refusal_before = model::paid_refusal(op, model.drawer_as_read());
     let real = interp::run_op(ctx, op).await;
     if is_start {
         tip_guard::assert_no_block_on_agreeing_chains(ctx, tip_blocks_before, op).await;
@@ -7199,6 +7283,19 @@ async fn harness_step(
             );
         }
     }
+
+    // Paid receipts (audit row 20) — the conversion's refusal, the drawer net of change and the
+    // Z's payment forms, each against the model's own derivation.
+    paid_receipt_checks(
+        ctx,
+        model,
+        op,
+        &real,
+        paid_refusal_before,
+        class,
+        next_lnd_before,
+    )
+    .await;
 
     // Scan-timing (T5, generalised): scan ONLY in a SETTLED state — NOT
     // mid-crash AND NOT mid-transition.  This is the principled reading of
@@ -11220,4 +11317,192 @@ fn reality_a_seniors_z_closes_another_cashiers_shift_and_a_plain_cashiers_is_ref
         assert_eq!(types, vec!["SELL", "Z_REPORT"]);
         assert_eq!(run.regs[0].ctx.read_shift_state().await, ShiftState::Closed);
     });
+}
+
+// ── Paid receipts (audit 2026-12-13 row 20, F12): change, card legs, the refusals ──
+
+/// The payment forms of the register's Z at `lnd`: `(type_code, name, in, out)`, sorted.
+async fn paid_z_forms(ctx: &interp::FuzzCtx, lnd: i64) -> Vec<model::ZForm> {
+    let payload: String = sqlx::query_scalar(
+        "SELECT payload_json FROM fiscal_documents WHERE fiscal_number = ? AND lnd = ? \
+         AND doc_type IN ('Z_REPORT','SHIFT_CLOSE')",
+    )
+    .bind(ctx.fn_id())
+    .bind(lnd)
+    .fetch_one(&ctx.pool)
+    .await
+    .expect("the Z");
+    let z: serde_json::Value = serde_json::from_str(&payload).unwrap();
+    let mut forms: Vec<model::ZForm> = z["payments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| {
+            (
+                p["type_code"].as_str().unwrap().to_string(),
+                p["name"].as_str().unwrap().to_string(),
+                p["sum_in_kop"].as_i64().unwrap(),
+                p["sum_out_kop"].as_i64().unwrap(),
+            )
+        })
+        .collect();
+    forms.sort();
+    forms
+}
+
+/// The closing-cash sequence with change (the class that hid last week's defect): offline paid
+/// sales with change and card legs, a paid return, the offline Z, the drain, the next shift's
+/// opening.  The harness holds the drawer and the Z's forms against the model after every step;
+/// the tail pins the numbers by hand — cash settled 12 000 + 7 000 in, 7 000 out; card 5 000 +
+/// 12 000 in, 5 000 out; the drawer at the close 12 000, carried into the next shift.
+#[test]
+fn paid_offline_sales_with_change_then_offline_z_drain_and_next_opening_count_net() {
+    use op::{PaidShape, ReturnShape};
+    s3_rt().block_on(async {
+        let ctx = run_harness(
+            &[
+                Op::PaidSell(PaidShape::OverpaidCash),
+                Op::PaidSell(PaidShape::CardAndCashWithChange),
+                Op::PaidSell(PaidShape::CardOnly),
+                Op::PaidReturn(ReturnShape::CardAndCash),
+                Op::OfflineZReport,
+                Op::GoOnline(DpsScript::ack_path()),
+                Op::OnlineShiftOpen(DpsScript::ack_path()),
+                Op::XReport,
+            ],
+            interp::FuzzCtx::new_offline_open_shift(8).await,
+            RefModel::new_offline_open_shift(8),
+        )
+        .await;
+        let z_lnd: i64 = sqlx::query_scalar(
+            "SELECT lnd FROM fiscal_documents WHERE fiscal_number = ? \
+             AND doc_type IN ('Z_REPORT','SHIFT_CLOSE')",
+        )
+        .bind(ctx.fn_id())
+        .fetch_one(&ctx.pool)
+        .await
+        .expect("one Z");
+        let s = |a: &str| a.to_string();
+        assert_eq!(
+            paid_z_forms(&ctx, z_lnd).await,
+            vec![
+                (s("0"), s("Готівка"), 19_000, 7_000),
+                (s("1"), s("Картка"), 17_000, 5_000),
+            ],
+            "the offline Z counts every leg net of its change"
+        );
+        assert_eq!(ctx.read_shift_state().await, ShiftState::Opened);
+        assert_eq!(
+            prro::services::cash_ledger::cash_on_hand_for_fn(&ctx.pool, ctx.fn_id())
+                .await
+                .unwrap(),
+            12_000,
+            "the next shift opens with the closing drawer, net of change"
+        );
+    });
+}
+
+/// The refused shapes mint nothing (the harness checks each answer names its refusal): change
+/// above the cash leg, a declared total other than the goods, a cash return the empty drawer
+/// cannot pay.
+#[test]
+fn paid_refused_shapes_mint_nothing() {
+    use op::{PaidShape, ReturnShape};
+    let docs = drive_counting(
+        &[
+            Op::PaidSell(PaidShape::ChangeExceedsCash),
+            Op::PaidSell(PaidShape::DeclaredTotalMismatch),
+            Op::PaidReturn(ReturnShape::Cash),
+        ],
+        false,
+    );
+    assert_eq!(docs, 0, "a refused paid receipt mints no document");
+}
+
+/// Change is given from the LARGER cash leg, never from a card: the stored legs of the two-cash
+/// sale and the card + cash sale, then the online Z's forms net of change.
+#[test]
+fn paid_change_comes_from_the_largest_cash_leg_and_the_z_counts_it_net() {
+    use op::PaidShape;
+    s3_rt().block_on(async {
+        let ctx = run_harness(
+            &[
+                Op::PaidSell(PaidShape::TwoCashLegs),
+                Op::PaidSell(PaidShape::CardAndCashWithChange),
+                Op::OnlineZReport(DpsScript::ack_path()),
+            ],
+            interp::FuzzCtx::new_online_open_shift().await,
+            RefModel::new_online_open_shift(),
+        )
+        .await;
+        let legs = |lnd: i64| {
+            let pool = ctx.pool.clone();
+            let fn_id = ctx.fn_id().to_string();
+            async move {
+                let payload: String = sqlx::query_scalar(
+                    "SELECT payload_json FROM fiscal_documents WHERE fiscal_number = ? AND lnd = ?",
+                )
+                .bind(fn_id)
+                .bind(lnd)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                let v: serde_json::Value = serde_json::from_str(&payload).unwrap();
+                v["payments"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|p| {
+                        (
+                            p["type_code"].as_str().unwrap().to_string(),
+                            p["sum_kop"].as_i64().unwrap(),
+                            p["rm"].as_i64(),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            }
+        };
+        let s = |a: &str| a.to_string();
+        assert_eq!(
+            legs(1).await,
+            vec![(s("0"), 5_000, None), (s("0"), 9_000, Some(2_000))],
+            "two cash legs: the change comes from the larger, the second"
+        );
+        assert_eq!(
+            legs(2).await,
+            vec![(s("1"), 5_000, None), (s("0"), 10_000, Some(3_000))],
+            "card + cash: the change comes from the cash leg"
+        );
+        assert_eq!(
+            paid_z_forms(&ctx, 3).await,
+            vec![
+                (s("0"), s("Готівка"), 19_000, 0),
+                (s("1"), s("Картка"), 5_000, 0)
+            ]
+        );
+    });
+}
+
+/// The generator draws every paid SELL and RETURN shape.
+#[test]
+fn generator_emits_every_paid_shape() {
+    let mut runner = TestRunner::deterministic();
+    let strat = strategy::op_sequence();
+    let mut sells = std::collections::BTreeSet::new();
+    let mut returns = std::collections::BTreeSet::new();
+    for _ in 0..256 {
+        for op in strat.new_tree(&mut runner).unwrap().current() {
+            match op {
+                Op::PaidSell(s) => {
+                    sells.insert(format!("{s:?}"));
+                }
+                Op::PaidReturn(r) => {
+                    returns.insert(format!("{r:?}"));
+                }
+                _ => {}
+            }
+        }
+    }
+    assert_eq!(sells.len(), 7, "every paid SELL shape: {sells:?}");
+    assert_eq!(returns.len(), 3, "every paid RETURN shape: {returns:?}");
 }

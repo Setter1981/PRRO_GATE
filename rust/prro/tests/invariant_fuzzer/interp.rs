@@ -1774,6 +1774,10 @@ pub async fn run_op(ctx: &mut FuzzCtx, op: &Op) -> RealOutcome {
         // layer).  A violation kind is refused pre-inbox (Refused, no row); Valid
         // converts + issues via inline::run.
         Op::L5Probe(kind) => l5_probe(ctx, *kind).await,
+        // Paid receipts — a SELL / RETURN with real payment legs THROUGH the conversion, then
+        // `inline::run` online or offline by the node's mode.
+        Op::PaidSell(shape) => paid_receipt(ctx, Some(*shape), None).await,
+        Op::PaidReturn(shape) => paid_receipt(ctx, None, Some(*shape)).await,
         Op::GoOnline(script) => go_online(ctx, script).await,
         Op::Drain(script) => drain_op(ctx, script).await,
         Op::Reboot => reboot(ctx).await,
@@ -2711,6 +2715,127 @@ async fn l5_probe(ctx: &mut FuzzCtx, kind: L5Kind) -> RealOutcome {
     match result {
         Ok(_) => {
             ctx.last_row = Some(row.clone());
+            RealOutcome::Doc(ctx.observe_doc_by_request_id(&row.request_id).await)
+        }
+        Err(e) => RealOutcome::Refused(format!("{e:?}")),
+    }
+}
+
+/// Paid receipts (audit row 20, F12) — a SELL (`sell`) or a RETURN (`ret`) of one 12 000-kop good
+/// (tax group 1) with the shape's payment legs, driven THROUGH `convert_to_signer_payload` (change
+/// from one cash leg, the change / declared-total / drawer-floor refusals) and then `inline::run`,
+/// which issues online or offline by the node's mode — the same seam the core sells take, so the
+/// lazy BEGIN, the offline code and the clean link (`ack_path`, consumed only online) are theirs.
+/// A conversion refusal mints nothing: `Refused("convert refused: <ConvertError Debug>")`.  The
+/// amounts are this module's own (the model keeps its own copy).
+async fn paid_receipt(
+    ctx: &mut FuzzCtx,
+    sell: Option<crate::op::PaidShape>,
+    ret: Option<crate::op::ReturnShape>,
+) -> RealOutcome {
+    use crate::op::{PaidShape, ReturnShape};
+    ensure_payment_methods(ctx).await;
+    ensure_tax_group_1(ctx).await;
+    const CASH: &str = "CASH";
+    const CARD: &str = "CASHLESS_1";
+    let goods_kop: i64 = 12_000;
+    let (is_return, declared_kop, legs): (bool, i64, Vec<(&str, i64)>) = match (sell, ret) {
+        (Some(shape), None) => {
+            let legs = match shape {
+                PaidShape::ExactCash => vec![(CASH, 12_000)],
+                PaidShape::OverpaidCash => vec![(CASH, 20_000)],
+                PaidShape::CardOnly => vec![(CARD, 12_000)],
+                PaidShape::CardAndCashWithChange => vec![(CARD, 5_000), (CASH, 10_000)],
+                PaidShape::TwoCashLegs => vec![(CASH, 5_000), (CASH, 9_000)],
+                PaidShape::ChangeExceedsCash => vec![(CARD, 15_000), (CASH, 2_000)],
+                PaidShape::DeclaredTotalMismatch => vec![(CASH, 12_000)],
+            };
+            let declared = if shape == PaidShape::DeclaredTotalMismatch {
+                12_500
+            } else {
+                goods_kop
+            };
+            (false, declared, legs)
+        }
+        (None, Some(shape)) => {
+            let legs = match shape {
+                ReturnShape::Cash => vec![(CASH, 12_000)],
+                ReturnShape::Card => vec![(CARD, 12_000)],
+                ReturnShape::CardAndCash => vec![(CARD, 5_000), (CASH, 7_000)],
+            };
+            (true, goods_kop, legs)
+        }
+        other => unreachable!("paid_receipt takes exactly one shape, got {other:?}"),
+    };
+    let payments: Vec<String> = legs
+        .iter()
+        .map(|(kind, amount)| format!(r#"{{"type":"{kind}","amount_kopecks":{amount}}}"#))
+        .collect();
+    let (command_type, direction, sale_kop, return_kop) = if is_return {
+        ("RETURN", "RETURN", 0, declared_kop)
+    } else {
+        ("SELL", "SALE", declared_kop, 0)
+    };
+    let idem = format!("paid-{}", ctx.next_idem());
+    let cmd_json = format!(
+        r#"{{
+            "schema_version": "1.0",
+            "fiscal_number": "{fn}",
+            "command_type": "{command_type}",
+            "idempotency_key": "{idem}",
+            "cashier_id": null,
+            "department": null,
+            "return_check_number": null,
+            "payload": {{
+                "direction": "{direction}",
+                "goods": [{{"name":"Paid item","quantity_milli":1000,"price_kopecks":{goods_kop},"tax_group_1":1,"tax_group_2":0,"article_code":1}}],
+                "payments": [{payments}],
+                "totals": {{"sale_kopecks":{sale_kop},"return_kopecks":{return_kop}}}
+            }}
+        }}"#,
+        fn = ctx.fn_id(),
+        payments = payments.join(","),
+    );
+    let cmd: CanonicalCommand = serde_json::from_str(&cmd_json).expect("parse a paid receipt");
+    let converted =
+        match convert_to_signer_payload(&cmd, ctx.fn_id(), &ctx.pool, &ctx.pool_secure).await {
+            Ok(cp) => cp,
+            Err(e) => return RealOutcome::Refused(format!("convert refused: {e:?}")),
+        };
+    let begin_before = begin_doc_count(ctx).await;
+    let row = seed_inbox_keyed_payload(
+        &ctx.pool,
+        &ctx.fn_id,
+        &ctx.cashier,
+        &idem,
+        command_type,
+        &converted.payload_json,
+        Some(declared_kop),
+    )
+    .await;
+    let dps = ctx.new_dps();
+    load_script(&dps, &DpsScript::ack_path());
+    let guard = ctx.gate.clone().lock_owned().await;
+    let result = inline::run(
+        &ctx.pool,
+        &ctx.pool_secure,
+        &dps,
+        &ctx.sign_ctx,
+        &ctx.fn_sign,
+        &guard,
+        &row,
+        ctx.budget_gate(),
+    )
+    .await;
+    drop(guard);
+    match result {
+        Ok(_) => {
+            ctx.last_row = Some(row.clone());
+            if begin_doc_count(ctx).await > begin_before {
+                return RealOutcome::Recovered {
+                    branch: "b10_lazy_begin_interposed".into(),
+                };
+            }
             RealOutcome::Doc(ctx.observe_doc_by_request_id(&row.request_id).await)
         }
         Err(e) => RealOutcome::Refused(format!("{e:?}")),

@@ -301,6 +301,51 @@ pub enum Op {
     /// forever, so phase A's mismatch assertion is dead for the whole REST of the sequence.  With
     /// the peer's refusal named, the two sides still agree and the assertion keeps its teeth.
     CrashSend(PeerTruth),
+    /// Paid receipts (audit 2026-12-13 row 20, F12) — a SELL whose payment legs have the `shape`,
+    /// driven THROUGH the ingress conversion (`convert_to_signer_payload`: change from one cash
+    /// leg, `CHANGE_EXCEEDS_CASH`, `DECLARED_TOTAL_MISMATCH`) and then `inline::run`, online or
+    /// offline by the node's mode.  The model predicts the drawer net of change and every Z's
+    /// payment forms.  **Appended LAST** (same corpus rule).
+    PaidSell(PaidShape),
+    /// Paid receipts — a RETURN of the paid sale's goods, paid back in the `shape`, through the
+    /// same conversion (the drawer floor on its cash leg included) and `inline::run`.
+    PaidReturn(ReturnShape),
+}
+
+/// Paid receipts — the goods of every paid receipt: one line of 12 000 kop (tax group 1).
+/// Documentation only: the interpreter and the model each keep their own copy of the amounts
+/// (anti-shared-const).
+///
+/// The payment shape of an [`Op::PaidSell`] (goods 12 000 kop each):
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PaidShape {
+    /// One cash leg of exactly 12 000.
+    ExactCash,
+    /// One cash leg of 20 000: change 8 000 from it.
+    OverpaidCash,
+    /// One card leg of 12 000.
+    CardOnly,
+    /// Card 5 000 + cash 10 000: change 3 000 from the cash leg (never the card).
+    CardAndCashWithChange,
+    /// Cash 5 000 + cash 9 000: change 2 000 from the LARGER leg, the second.
+    TwoCashLegs,
+    /// Card 15 000 + cash 2 000: the change 5 000 exceeds the cash leg → `CHANGE_EXCEEDS_CASH`,
+    /// nothing minted.
+    ChangeExceedsCash,
+    /// Cash 12 000 with a declared total of 12 500 → `DECLARED_TOTAL_MISMATCH`, nothing minted.
+    DeclaredTotalMismatch,
+}
+
+/// The payment shape of an [`Op::PaidReturn`] (goods 12 000 kop, paid back exactly — a refund
+/// gives no change).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReturnShape {
+    /// Cash 12 000 out of the drawer (refused when the drawer holds less).
+    Cash,
+    /// Card 12 000 — the drawer is not touched.
+    Card,
+    /// Card 5 000 + cash 7 000 out of the drawer.
+    CardAndCash,
 }
 
 /// The operator's verified resolution of a HELD reservation.  A test-local mirror of the prod

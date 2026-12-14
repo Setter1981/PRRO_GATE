@@ -11,7 +11,10 @@
 
 use proptest::prelude::*;
 
-use crate::op::{DpsScript, L5Kind, Op, OperatorResolutionKind, PeerTruth, ReplenishLeaf, Stage};
+use crate::op::{
+    DpsScript, L5Kind, Op, OperatorResolutionKind, PaidShape, PeerTruth, ReplenishLeaf,
+    ReturnShape, Stage,
+};
 
 /// The result-able wire-response shapes for a wire op.  `timeout_at_call` is
 /// intentionally EXCLUDED — the timeout SCENARIO is realized via `Crash`
@@ -87,7 +90,43 @@ fn shift_dps_script() -> impl Strategy<Value = DpsScript> {
 /// ladder — see the interp dispatch comment); {Acquire, Kvt2, Drain} stay
 /// unimplemented; none of those is generated, so no generated op can hit
 /// `unimplemented!`.
+///
+/// Paid receipts (audit 2026-12-13 row 20, F12) — the core alphabet below, one weight unit per
+/// arm as before (29 arms), plus the paid SELL / RETURN family weighted up so a short sequence
+/// meets change, card legs and the refusals next to the fixture's one-cash-leg receipts.
 pub fn op() -> impl Strategy<Value = Op> {
+    prop_oneof![
+        29 => core_op(),
+        3 => paid_shape().prop_map(Op::PaidSell),
+        1 => return_shape().prop_map(Op::PaidReturn),
+    ]
+}
+
+/// The paid SELL shapes: five that convert (exact cash, change from one cash leg, card only,
+/// card + cash with change from the cash leg, two cash legs) and the two refused ones.
+pub fn paid_shape() -> impl Strategy<Value = PaidShape> {
+    prop_oneof![
+        Just(PaidShape::ExactCash),
+        Just(PaidShape::OverpaidCash),
+        Just(PaidShape::CardOnly),
+        Just(PaidShape::CardAndCashWithChange),
+        Just(PaidShape::TwoCashLegs),
+        Just(PaidShape::ChangeExceedsCash),
+        Just(PaidShape::DeclaredTotalMismatch),
+    ]
+}
+
+/// The paid RETURN shapes.
+pub fn return_shape() -> impl Strategy<Value = ReturnShape> {
+    prop_oneof![
+        Just(ReturnShape::Cash),
+        Just(ReturnShape::Card),
+        Just(ReturnShape::CardAndCash),
+    ]
+}
+
+/// The alphabet before the paid receipts (one arm, one weight unit).
+fn core_op() -> impl Strategy<Value = Op> {
     prop_oneof![
         // ── valid (wire ops carry a DpsScript) ──
         dps_script().prop_map(Op::OnlineSell),
