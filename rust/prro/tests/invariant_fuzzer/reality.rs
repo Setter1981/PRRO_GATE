@@ -622,7 +622,7 @@ fn plan_doc(
 /// #514's early check, as the model predicts it: a shift is open (`OPENED` /
 /// `OPENED_LOCAL_PENDING_DRAIN`) and the request names somebody other than its opener.
 pub fn early_signer_refusal(reg: &RegReality, model: &RefModel, who: &str) -> bool {
-    false && locally_open(model) && reg.opener.as_deref() != Some(who)
+    locally_open(model) && reg.opener.as_deref() != Some(who)
 }
 
 fn plan_drain(world: &ServerWorld, r: usize, reg: &RegReality, model: &RefModel) -> Plan {
