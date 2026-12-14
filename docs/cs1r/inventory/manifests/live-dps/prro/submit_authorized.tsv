@@ -1,0 +1,4 @@
+live-dps	prro	prro::submit_authorized	sa01_valid_submit_fires_exactly_one_wire_and_returns_started_observation	false
+live-dps	prro	prro::submit_authorized	sa02_envelope_rebind_is_refused_with_zero_wire	false
+live-dps	prro	prro::submit_authorized	sa03_binding_mismatch_is_refused_with_zero_wire	false
+live-dps	prro	prro::submit_authorized	sa04_non_check_sign_wire_field_tamper_is_refused_with_zero_wire	false

@@ -1,0 +1,8 @@
+live-dps	prro	prro::z_builder	builds_shift_close_as_z_doc_type	false
+live-dps	prro	prro::z_builder	builds_z_report_with_divergent_dual_hash	false
+live-dps	prro	prro::z_builder	rejects_blank_business_ts	false
+live-dps	prro	prro::z_builder	rejects_mismatched_aggregated_hash	false
+live-dps	prro	prro::z_builder	rejects_missing_driver_id	false
+live-dps	prro	prro::z_builder	rejects_non_z_operation	false
+live-dps	prro	prro::z_builder	rejects_wire_source_hash_mismatch	false
+live-dps	prro	prro::z_builder	z_live_dispatch_is_gated_until_full_z_surface	false

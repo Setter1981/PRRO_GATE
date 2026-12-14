@@ -1,0 +1,2 @@
+test-support	prro	prro::serve_stop_during_start	sigterm_while_starting_with_the_control_channel_is_a_graceful_stop	false
+test-support	prro	prro::serve_stop_during_start	sigterm_while_starting_without_the_control_channel_is_a_graceful_stop	false

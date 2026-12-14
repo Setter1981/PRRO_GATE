@@ -1,0 +1,3 @@
+test-support	prro	prro::registry_handle	a_fixed_handle_keeps_its_registry	false
+test-support	prro	prro::registry_handle	a_registry_taken_before_a_publish_stays_what_it_was	false
+test-support	prro	prro::registry_handle	the_write_path_serves_a_register_from_the_request_after_it_is_published	false

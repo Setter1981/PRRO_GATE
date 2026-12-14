@@ -1,0 +1,12 @@
+test-support	prro	prro::rs2_replay_matrix	done_plus_ack_is_completed_with_fiscal_id	false
+test-support	prro	prro::rs2_replay_matrix	done_with_non_accepted_doc_is_drift_error	false
+test-support	prro	prro::rs2_replay_matrix	done_without_fiscal_doc_is_drift_error	false
+test-support	prro	prro::rs2_replay_matrix	last_server_fiscal_no_excludes_empty_string	false
+test-support	prro	prro::rs2_replay_matrix	last_server_fiscal_no_only_real_acks	false
+test-support	prro	prro::rs2_replay_matrix	last_server_fiscal_no_ranks_by_lnd_not_first_kvt1_at	false
+test-support	prro	prro::rs2_replay_matrix	new_plus_ack_is_completed	false
+test-support	prro	prro::rs2_replay_matrix	processing_plus_offline_local_ack_is_completed	false
+test-support	prro	prro::rs2_replay_matrix	processing_with_cancelled_doc_is_failed	false
+test-support	prro	prro::rs2_replay_matrix	processing_with_in_flight_doc_is_in_progress	false
+test-support	prro	prro::rs2_replay_matrix	processing_with_rejected_doc_is_failed	false
+test-support	prro	prro::rs2_replay_matrix	processing_without_fiscal_doc_is_in_progress	false

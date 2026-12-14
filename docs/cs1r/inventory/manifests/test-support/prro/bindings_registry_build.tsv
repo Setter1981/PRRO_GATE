@@ -1,0 +1,4 @@
+test-support	prro	prro::bindings_registry_build	configured_fn_without_operator_row_emits_not_registered_audit	false
+test-support	prro	prro::bindings_registry_build	happy_single_operator_lands_in_registry	false
+test-support	prro	prro::bindings_registry_build	orphan_operator_fn_skipped_and_audited	false
+test-support	prro	prro::bindings_registry_build	two_operators_share_single_arc_dps_channel	false

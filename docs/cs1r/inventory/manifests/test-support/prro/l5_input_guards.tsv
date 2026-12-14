@@ -1,0 +1,7 @@
+test-support	prro	prro::l5_input_guards	g1_cash_at_cap_boundary_ok	false
+test-support	prro	prro::l5_input_guards	g1_cash_over_cap_refused_pre_inbox	false
+test-support	prro	prro::l5_input_guards	g2_zero_price_line_refused_pre_inbox	false
+test-support	prro	prro::l5_input_guards	g3_zero_payment_amount_refused_pre_inbox	false
+test-support	prro	prro::l5_input_guards	g4_empty_payments_not_gated	false
+test-support	prro	prro::l5_input_guards	g4_exact_payment_ok	false
+test-support	prro	prro::l5_input_guards	g4_underpayment_refused_pre_inbox	false

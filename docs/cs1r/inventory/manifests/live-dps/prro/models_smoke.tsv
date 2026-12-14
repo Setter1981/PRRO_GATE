@@ -1,0 +1,5 @@
+live-dps	prro	prro::models_smoke	document_id_monotonic	false
+live-dps	prro	prro::models_smoke	document_id_roundtrip_bytes	false
+live-dps	prro	prro::models_smoke	enum_as_str_covers_known_variants	false
+live-dps	prro	prro::models_smoke	fiscal_mode_roundtrips_through_fn_config_text_column	false
+live-dps	prro	prro::models_smoke	shift_id_roundtrips_through_shifts_blob_column	false

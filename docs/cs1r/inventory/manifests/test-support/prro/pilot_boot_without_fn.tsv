@@ -1,0 +1,2 @@
+test-support	prro	prro::pilot_boot_without_fn	unprovisioned_router_answers_503_on_every_route	false
+test-support	prro	prro::pilot_boot_without_fn	unregistered_fn_listener_boots_not_provisioned_and_reaches_no_ledger	false

@@ -1,0 +1,2 @@
+live-dps	prro_crypto	prro_crypto::test_point_vectors	test_against_jkurwa_point_vectors	false
+live-dps	prro_crypto	prro_crypto::test_point_vectors	test_order_times_g_is_infinity	false

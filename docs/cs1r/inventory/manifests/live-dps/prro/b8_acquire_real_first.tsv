@@ -1,0 +1,2 @@
+live-dps	prro	prro::b8_acquire_real_first	mixed_pool_acquire_returns_real_row_not_drill	false
+live-dps	prro	prro::b8_acquire_real_first	only_drill_pool_returns_code_pool_exhausted	false

@@ -1,0 +1,4 @@
+live-dps	prro	prro::sent_not_found	sn01_sent_not_found_escalates_atomically	false
+live-dps	prro	prro::sent_not_found	sn02_non_sent_document_refused	false
+live-dps	prro	prro::sent_not_found	sn03_refusal_leaves_node_mode_unchanged	false
+live-dps	prro	prro::sent_not_found	sn04_missing_node_state_rolls_back	false
