@@ -1,0 +1,8 @@
+live-dps	maria304_driver	maria304_driver	admin::server::tests::constant_time_eq_matches_equal_slices	false
+live-dps	maria304_driver	maria304_driver	admin::server::tests::constant_time_eq_rejects_different_bytes	false
+live-dps	maria304_driver	maria304_driver	admin::server::tests::constant_time_eq_rejects_different_length	false
+live-dps	maria304_driver	maria304_driver	admin::server::tests::non_bearer_scheme_rejected	false
+live-dps	maria304_driver	maria304_driver	admin::server::tests::require_auth_with_empty_token_always_succeeds	false
+live-dps	maria304_driver	maria304_driver	admin::server::tests::require_auth_with_matching_token_succeeds	false
+live-dps	maria304_driver	maria304_driver	admin::server::tests::require_auth_with_missing_header_yields_unauthorized	false
+live-dps	maria304_driver	maria304_driver	admin::server::tests::require_auth_with_wrong_token_yields_forbidden	false

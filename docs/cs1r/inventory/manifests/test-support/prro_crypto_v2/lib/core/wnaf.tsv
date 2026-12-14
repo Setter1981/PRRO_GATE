@@ -1,0 +1,7 @@
+test-support	prro_crypto_v2	prro_crypto_v2	core::wnaf::tests::test_mul_wnaf_full_scalar	false
+test-support	prro_crypto_v2	prro_crypto_v2	core::wnaf::tests::test_mul_wnaf_matches_naive_small	false
+test-support	prro_crypto_v2	prro_crypto_v2	core::wnaf::tests::test_wnaf_no_adjacent_nonzero_w4	false
+test-support	prro_crypto_v2	prro_crypto_v2	core::wnaf::tests::test_wnaf_one	false
+test-support	prro_crypto_v2	prro_crypto_v2	core::wnaf::tests::test_wnaf_reconstruction_random	false
+test-support	prro_crypto_v2	prro_crypto_v2	core::wnaf::tests::test_wnaf_small	false
+test-support	prro_crypto_v2	prro_crypto_v2	core::wnaf::tests::test_wnaf_zero	false

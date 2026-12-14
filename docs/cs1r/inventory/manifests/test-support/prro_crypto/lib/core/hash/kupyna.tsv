@@ -1,0 +1,17 @@
+test-support	prro_crypto	prro_crypto	core::hash::kupyna::tests::byte_at_a_time	false
+test-support	prro_crypto	prro_crypto	core::hash::kupyna::tests::incremental_matches_single_shot	false
+test-support	prro_crypto	prro_crypto	core::hash::kupyna::tests::k256_1024bit	false
+test-support	prro_crypto	prro_crypto	core::hash::kupyna::tests::k256_2048bit	false
+test-support	prro_crypto	prro_crypto	core::hash::kupyna::tests::k256_512bit	false
+test-support	prro_crypto	prro_crypto	core::hash::kupyna::tests::k256_760bit	false
+test-support	prro_crypto	prro_crypto	core::hash::kupyna::tests::k256_8bit	false
+test-support	prro_crypto	prro_crypto	core::hash::kupyna::tests::k256_empty	false
+test-support	prro_crypto	prro_crypto	core::hash::kupyna::tests::k512_1024bit	false
+test-support	prro_crypto	prro_crypto	core::hash::kupyna::tests::k512_1536bit	false
+test-support	prro_crypto	prro_crypto	core::hash::kupyna::tests::k512_2048bit	false
+test-support	prro_crypto	prro_crypto	core::hash::kupyna::tests::k512_512bit	false
+test-support	prro_crypto	prro_crypto	core::hash::kupyna::tests::k512_8bit	false
+test-support	prro_crypto	prro_crypto	core::hash::kupyna::tests::k512_empty	false
+test-support	prro_crypto	prro_crypto	core::hash::kupyna::tests::k512_near_block_boundary	false
+test-support	prro_crypto	prro_crypto	core::hash::kupyna::tests::kmac256_bouncy_castle_vector_1a	false
+test-support	prro_crypto	prro_crypto	core::hash::kupyna::tests::kmac256_standard_vector	false

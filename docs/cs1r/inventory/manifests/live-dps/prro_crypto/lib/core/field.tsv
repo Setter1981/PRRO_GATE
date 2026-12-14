@@ -1,0 +1,5 @@
+live-dps	prro_crypto	prro_crypto	core::field::tests::test_field_add_xor	false
+live-dps	prro_crypto	prro_crypto	core::field::tests::test_field_from_hex	false
+live-dps	prro_crypto	prro_crypto	core::field::tests::test_field_mul_then_inv_roundtrip	false
+live-dps	prro_crypto	prro_crypto	core::field::tests::test_field_zero_one	false
+live-dps	prro_crypto	prro_crypto	core::field::tests::test_test_bit_set_clear	false

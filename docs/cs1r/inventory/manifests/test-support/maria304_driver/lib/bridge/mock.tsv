@@ -1,0 +1,7 @@
+test-support	maria304_driver	maria304_driver	bridge::mock::tests::fiscal_id_increments_per_submission	false
+test-support	maria304_driver	maria304_driver	bridge::mock::tests::forced_error_consumes_once_then_resets	false
+test-support	maria304_driver	maria304_driver	bridge::mock::tests::fresh_mock_has_no_submissions_and_assigns_fiscal_id_starting_at_one	false
+test-support	maria304_driver	maria304_driver	bridge::mock::tests::last_returns_none_before_any_submit_then_latest_after	false
+test-support	maria304_driver	maria304_driver	bridge::mock::tests::mock_bridge_is_send_sync	false
+test-support	maria304_driver	maria304_driver	bridge::mock::tests::mock_response_echoes_totals	false
+test-support	maria304_driver	maria304_driver	bridge::mock::tests::submitted_log_preserves_insertion_order	false

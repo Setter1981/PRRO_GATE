@@ -1,0 +1,17 @@
+test-support	maria304_driver	maria304_driver	wire::codec::tests::cmd_longer_than_252_rejected	false
+test-support	maria304_driver	maria304_driver	wire::codec::tests::cmd_max_252_accepted	false
+test-support	maria304_driver	maria304_driver	wire::codec::tests::cmd_shorter_than_4_rejected	false
+test-support	maria304_driver	maria304_driver	wire::codec::tests::cyrillic_command_roundtrip	false
+test-support	maria304_driver	maria304_driver	wire::codec::tests::decode_rejects_empty_buffer	false
+test-support	maria304_driver	maria304_driver	wire::codec::tests::decode_rejects_missing_start	false
+test-support	maria304_driver	maria304_driver	wire::codec::tests::decode_reports_incomplete_when_buffer_too_short	false
+test-support	maria304_driver	maria304_driver	wire::codec::tests::decode_self_verifies_via_crc_stream_over_full_frame	false
+test-support	maria304_driver	maria304_driver	wire::codec::tests::decode_with_crc_rejects_wrong_checksum	false
+test-support	maria304_driver	maria304_driver	wire::codec::tests::min_cmd_len_4_accepted	false
+test-support	maria304_driver	maria304_driver	wire::codec::tests::payload_bytes_fe_ff_are_sanitized_to_space	false
+test-support	maria304_driver	maria304_driver	wire::codec::tests::prep_frame_no_crc	false
+test-support	maria304_driver	maria304_driver	wire::codec::tests::prep_frame_with_crc	false
+test-support	maria304_driver	maria304_driver	wire::codec::tests::sanitized_frame_still_decodes_to_valid_text	false
+test-support	maria304_driver	maria304_driver	wire::codec::tests::streaming_scenario_back_to_back_frames	false
+test-support	maria304_driver	maria304_driver	wire::codec::tests::ukrainian_i_is_cyrillic_not_latin_in_frame	false
+test-support	maria304_driver	maria304_driver	wire::codec::tests::upas_login_frame_encoded_shape	false

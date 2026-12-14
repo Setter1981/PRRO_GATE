@@ -1,0 +1,12 @@
+live-dps	prro_crypto	prro_crypto	core::fe::tests::test_adapter_roundtrip	false
+live-dps	prro_crypto	prro_crypto	core::fe::tests::test_add_xor	false
+live-dps	prro_crypto	prro_crypto	core::fe::tests::test_ct_eq	false
+live-dps	prro_crypto	prro_crypto	core::fe::tests::test_from_hex_matches_legacy	false
+live-dps	prro_crypto	prro_crypto	core::fe::tests::test_invert_ct_matches_binary_euclid_batch	false
+live-dps	prro_crypto	prro_crypto	core::fe::tests::test_invert_ct_roundtrip_batch	false
+live-dps	prro_crypto	prro_crypto	core::fe::tests::test_invert_matches_legacy	false
+live-dps	prro_crypto	prro_crypto	core::fe::tests::test_invert_roundtrip	false
+live-dps	prro_crypto	prro_crypto	core::fe::tests::test_mod_mul_matches_legacy	false
+live-dps	prro_crypto	prro_crypto	core::fe::tests::test_mod_sqr_matches_legacy	false
+live-dps	prro_crypto	prro_crypto	core::fe::tests::test_test_bit_in_range	false
+live-dps	prro_crypto	prro_crypto	core::fe::tests::test_zero_one_constants	false
