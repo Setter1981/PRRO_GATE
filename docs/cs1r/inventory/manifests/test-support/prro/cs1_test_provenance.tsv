@@ -6,3 +6,7 @@ test-support	prro	prro::cs1_test_provenance	cs1_provenance_set_is_exactly_79	fal
 test-support	prro	prro::cs1_test_provenance	mint_canonical_fingerprints	true
 test-support	prro	prro::cs1_test_provenance	pin_loader_reads_only_canonical_path	false
 test-support	prro	prro::cs1_test_provenance	print_manual_residual_fingerprint	true
+test-support	prro	prro::cs1_test_provenance	release_edit_to_released_file_stays_green	false
+test-support	prro	prro::cs1_test_provenance	release_row_must_name_an_existing_frozen_file	false
+test-support	prro	prro::cs1_test_provenance	release_same_edit_to_frozen_file_is_still_red	false
+test-support	prro	prro::cs1_test_provenance	release_with_carveout_or_fingerprint_row_is_red	false
