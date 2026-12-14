@@ -4,7 +4,7 @@
 //! |---|---|
 //! | sell / return in a shift | only the cashier who opened it |
 //! | close the shift | the cashier who opened it, or a senior cashier |
-//! | service cash in / out | the cashier who opened it, or a senior cashier |
+//! | service cash in / out | only the cashier who opened it (decision 2026-12-13: E39) |
 //!
 //! The role is the tax service's, cached in `cashier_roles` (migration 042) from its operator
 //! list (`services::cashier_roles::refresh_for_register`). A cashier with no cached role is an
@@ -549,10 +549,23 @@ async fn offline_the_cached_role_decides_just_the_same() {
 
 // ── service cash ───────────────────────────────────────────────────────────
 
+/// The name is kept (the test inventory forbids renames); since the operator decision of
+/// 2026-12-13 (E39: the tax service refused a senior cashier's service cash in another's
+/// shift) service cash in another's shift is for NOBODY — an ordinary and a senior cashier
+/// alike are refused before anything is minted or sent.
 #[tokio::test]
 async fn service_cash_in_anothers_shift_is_for_a_senior_cashier_only() {
-    let rig = rig(&["DPS-SFN-IN", "DPS-SFN-OUT"]).await;
+    let rig = rig(&["DPS-SFN-IN"]).await;
     cache_role(rig.app.db(), SENIOR, true).await;
+    // Cash in the drawer, put by the opener, so a withdrawal is judged on its signer.
+    drive(
+        &*rig.wp,
+        rig.app.db(),
+        service_in_as(OPENER, "idem-cr-7o", 15_000),
+    )
+    .await
+    .expect("the opener puts cash in");
+    let sent = rig.dps.call_count();
 
     // An ordinary cashier: refused, as before.
     assert_eq!(
@@ -567,23 +580,19 @@ async fn service_cash_in_anothers_shift_is_for_a_senior_cashier_only() {
         "SIGNER_CASHIER_MISMATCH"
     );
 
-    // A senior cashier: both directions.
-    let put = drive(
-        &*rig.wp,
-        rig.app.db(),
+    // A senior cashier: refused too, both directions.
+    for e in [
         service_in_as(SENIOR, "idem-cr-7b", 15_000),
-    )
-    .await
-    .expect("a senior cashier puts cash in");
-    assert_eq!(put.document_state, DocState::Ack);
-    let take = drive(
-        &*rig.wp,
-        rig.app.db(),
         service_out_as(SENIOR, "idem-cr-7c", 10_000),
-    )
-    .await
-    .expect("a senior cashier takes cash out");
-    assert_eq!(take.document_state, DocState::Ack);
+    ] {
+        let request_id = e.request_id;
+        assert_eq!(
+            guard_code(drive(&*rig.wp, rig.app.db(), e).await),
+            "SIGNER_CASHIER_MISMATCH"
+        );
+        assert_eq!(doc_count_by_request_id(rig.app.db(), &request_id).await, 0);
+    }
+    assert_eq!(rig.dps.call_count(), sent, "nothing was sent");
 }
 
 #[tokio::test]

@@ -1,0 +1,11 @@
+test-support	prro	prro	services::write_path::mac_recovery::tests::hex_lower_round_trips	false
+test-support	prro	prro	services::write_path::mac_recovery::tests::outcome_variants_are_distinct	false
+test-support	prro	prro	services::write_path::mac_recovery::tests::regex_extract_decodes_byte_order_correctly	false
+test-support	prro	prro	services::write_path::mac_recovery::tests::regex_extract_empty_message_returns_none	false
+test-support	prro	prro	services::write_path::mac_recovery::tests::regex_extract_finds_hash_after_first_store_occurrence	false
+test-support	prro	prro	services::write_path::mac_recovery::tests::regex_extract_happy_lowercase	false
+test-support	prro	prro	services::write_path::mac_recovery::tests::regex_extract_happy_mixed_case	false
+test-support	prro	prro	services::write_path::mac_recovery::tests::regex_extract_happy_uppercase	false
+test-support	prro	prro	services::write_path::mac_recovery::tests::regex_extract_no_store_substring_returns_none	false
+test-support	prro	prro	services::write_path::mac_recovery::tests::regex_extract_non_hex_in_payload_returns_none	false
+test-support	prro	prro	services::write_path::mac_recovery::tests::regex_extract_short_hex_after_store_returns_none	false

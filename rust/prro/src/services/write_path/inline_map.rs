@@ -57,6 +57,11 @@ pub(crate) mod codes {
     /// holds yet (renewed / just switched, `cashier_keys`). Repeat in a few seconds → 422,
     /// pre-acquire, nothing minted.
     pub const CASHIER_KEY_CHANGING: &str = "CASHIER_KEY_CHANGING";
+    /// An offline document would open an offline session inside an open shift, but the key of
+    /// the cashier who opened the shift is not loaded here (cashier removed / key failed). The
+    /// session BEGIN must be the opener's (E11 / E11b: the tax service refuses a BEGIN by
+    /// anybody else) → the document is refused, 422, pre-acquire, nothing minted.
+    pub const SHIFT_OPENER_KEY_UNAVAILABLE: &str = "SHIFT_OPENER_KEY_UNAVAILABLE";
     /// Pilot P0 — `SHIFT_OPEN` refused: the opener's signing key expires within the
     /// shift-open margin (`key_validity`). Operator-fixable (renew the key) → 422.
     pub const OPERATOR_KEY_EXPIRING: &str = "OPERATOR_KEY_EXPIRING";
@@ -234,6 +239,7 @@ pub(crate) fn code_of(e: &FiscalError) -> &'static str {
         | FiscalError::Internal { code, .. } => code,
         FiscalError::ShiftNotOpen { .. } => "NO_OPEN_SHIFT",
         FiscalError::DpsRejected { .. } => "FISCAL_REJECTED",
+        FiscalError::CashierShiftOpenElsewhere { .. } => "CASHIER_SHIFT_OPEN_ELSEWHERE",
         FiscalError::SignFailure { .. } => "SIGN_FAILED",
         FiscalError::ZSurfaceNotReady { .. } => "Z_SURFACE_NOT_READY",
         FiscalError::NotImplemented { .. } => "NOT_IMPLEMENTED",
@@ -457,7 +463,10 @@ pub(crate) fn classify_send_outcome(
             server_fiscal_no, ..
         } => SendDisposition::Proceed { server_fiscal_no },
         StageSendOutcome::Routed { decision, .. } => match decision.target_state {
-            DocState::Rejected => SendDisposition::Reject(FiscalError::DpsRejected { request_id }),
+            DocState::Rejected => SendDisposition::Reject(FiscalError::DpsRejected {
+                request_id,
+                server_refusal: None,
+            }),
             DocState::ErrorRetryable => SendDisposition::InProgress,
             // stage_send only ever routes to Rejected | ErrorRetryable
             // (error_routing.rs); any other target is a structural breach.
@@ -494,6 +503,7 @@ mod tests {
             codes::SHIFT_CLOSING_IN_FLIGHT,
             codes::Z_REPORT_BACKLOG_DRAIN_PENDING,
             codes::SIGNER_CASHIER_MISMATCH,
+            codes::SHIFT_OPENER_KEY_UNAVAILABLE,
         ] {
             assert_eq!(http(c), 422, "{c} must route to 422 (ShiftGuardRefused)");
         }

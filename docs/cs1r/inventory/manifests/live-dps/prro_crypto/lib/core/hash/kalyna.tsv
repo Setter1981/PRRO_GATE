@@ -1,0 +1,6 @@
+live-dps	prro_crypto	prro_crypto	core::hash::kalyna::tests::cbc_256_256_standard_vector_decrypts	false
+live-dps	prro_crypto	prro_crypto	core::hash::kalyna::tests::cbc_refuses_partial_or_empty_input	false
+live-dps	prro_crypto	prro_crypto	core::hash::kalyna::tests::decrypt_inverts_encrypt	false
+live-dps	prro_crypto	prro_crypto	core::hash::kalyna::tests::ecb_256_256_decrypt_standard_vector	false
+live-dps	prro_crypto	prro_crypto	core::hash::kalyna::tests::ecb_256_256_encrypt_standard_vector	false
+live-dps	prro_crypto	prro_crypto	core::hash::kalyna::tests::sboxes_from_the_combined_tables_are_consistent	false

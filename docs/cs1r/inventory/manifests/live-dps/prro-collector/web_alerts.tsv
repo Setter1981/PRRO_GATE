@@ -1,0 +1,7 @@
+live-dps	prro-collector	prro-collector::web_alerts	a_sub_path_behind_the_web_server	false
+live-dps	prro-collector	prro-collector::web_alerts	every_post_needs_the_sessions_csrf_token	false
+live-dps	prro-collector	prro-collector::web_alerts	pages_need_a_login_and_lock_out_after_repeated_failures	false
+live-dps	prro-collector	prro-collector::web_alerts	script_planted_in_every_text_field_is_escaped_on_every_page	false
+live-dps	prro-collector	prro-collector::web_alerts	sending_never_blocks_ingestion	false
+live-dps	prro-collector	prro-collector::web_alerts	telegram_is_rate_limited_and_retried_with_backoff	false
+live-dps	prro-collector	prro-collector::web_alerts	telegram_receives_each_alert_kind_once	false

@@ -1,0 +1,2 @@
+test-support	prro	prro::migration_050_zrn_excludes_rejected	a_lower_version_applied_after_050_keeps_the_index	false
+test-support	prro	prro::migration_050_zrn_excludes_rejected	upgrade_from_047_lets_a_refused_z_share_its_number_only	false

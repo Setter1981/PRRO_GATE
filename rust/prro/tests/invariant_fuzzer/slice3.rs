@@ -26,6 +26,8 @@
 //! model logic for them lives in [`S3Model`] (which moves the frozen `RefModel`'s public fields,
 //! exactly as a model arm would), and their interpreter arms live here, driving production through
 //! the same tax-service stub the interpreter builds (`ScriptedDps::twin_for`).
+//! (Released 2026-12-13, operator decision: `model.rs` and `interp.rs` are no longer frozen —
+//! `docs/cs1r/pins/post_cs1_released.tsv` — so new ops may now go into them directly.)
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -665,7 +667,7 @@ pub async fn active_session_hex(ctx: &FuzzCtx) -> Option<String> {
 /// senior's Z releases the SAME shift (`RMR → OPENED`, same `shift_id`) and its close derives
 /// the drawer as production always does — the shift's own opening anchor
 /// (`shifts.cash_balance_kop`) plus the counted cash of the documents bound to it
-/// (`apply_orchestration::derive_closing_cash_for_apply` → `cash_ledger::derive_closing_cash`),
+/// (`shift::transition::apply_shift_transition` → `cash_ledger::aggregate_shift_cash_tx`),
 /// persisted as the next shift's carry. A model that lost the legs in a restart carried 0 where
 /// production carries the ruled shift's accepted sales.
 ///

@@ -22,6 +22,7 @@ RED (RP-R1-2). One file — `invariant_fuzzer/model.rs` — carries an approved
 post-CS-1 delta (the `32166cc` fuzzer oracle fix) and is compared against its
 `f2628ba` blob in the live leg (a documented carve-out;
 `POST_CS1_CARVEOUT` in the test).
+**Released 2026-12-13 (operator decision):** `invariant_fuzzer/model.rs` and `invariant_fuzzer/interp.rs` are listed in `docs/cs1r/pins/post_cs1_released.tsv` — the live-drift leg skips them (no fingerprint, no carve-out) and they change in ordinary PRs; the immutable leg still checks them, and every other frozen file is unchanged.
 
 ## Scope
 

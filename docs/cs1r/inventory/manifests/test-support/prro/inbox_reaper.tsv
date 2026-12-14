@@ -1,0 +1,9 @@
+test-support	prro	prro::inbox_reaper	reap_new_no_doc_terminalises_rejected	false
+test-support	prro	prro::inbox_reaper	reap_processing_accepted_doc_converges_done	false
+test-support	prro	prro::inbox_reaper	reap_processing_failed_doc_terminalises_rejected	false
+test-support	prro	prro::inbox_reaper	reap_processing_in_flight_doc_is_untouched	false
+test-support	prro	prro::inbox_reaper	reap_processing_no_doc_terminalises_rejected_critical	false
+test-support	prro	prro::inbox_reaper	replay_after_reap_is_terminal_inbox_rejected	false
+test-support	prro	prro::inbox_reaper	runtime_sweep_leaves_fresh_processing_untouched	false
+test-support	prro	prro::inbox_reaper	runtime_sweep_reaps_aged_processing_no_doc	false
+test-support	prro	prro::inbox_reaper	threshold_is_15_min	false

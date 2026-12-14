@@ -1,0 +1,3 @@
+live-dps	prro	prro::w6_shutdown_leases	gate_waiters_survive_shutdown_and_complete_in_order_on_release	false
+live-dps	prro	prro::w6_shutdown_leases	grace_detach_leaves_a_task_held_lease_held	false
+live-dps	prro	prro::w6_shutdown_leases	shutdown_completes_with_a_held_lease_and_does_not_seize_it	false

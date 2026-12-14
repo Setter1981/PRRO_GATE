@@ -1,0 +1,8 @@
+test-support	prro	prro::pilot_admin_add_fn	add_fn_accepts_the_boundary_values	false
+test-support	prro	prro::pilot_admin_add_fn	add_fn_args_map_every_flag_to_its_own_column	false
+test-support	prro	prro::pilot_admin_add_fn	add_fn_args_refuse_an_unknown_fiscal_mode	false
+test-support	prro	prro::pilot_admin_add_fn	add_fn_inserts_the_row_as_given_and_audits_it	false
+test-support	prro	prro::pilot_admin_add_fn	add_fn_refuses_a_duplicate_and_writes_nothing_more	false
+test-support	prro	prro::pilot_admin_add_fn	add_fn_refuses_malformed_input_with_zero_writes	false
+test-support	prro	prro::pilot_admin_add_fn	add_fn_seeds_the_defaults_and_unblocks_the_next_steps	false
+test-support	prro	prro::pilot_admin_add_fn	run_add_fn_registers_through_the_config_file_and_releases_the_lock	false

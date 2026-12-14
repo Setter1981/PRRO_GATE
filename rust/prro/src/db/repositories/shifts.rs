@@ -52,9 +52,11 @@ pub struct ShiftRow {
 ///   for the strict-sequential drain-reject of an offline-origin predecessor on
 ///   a plain `Opened` shift; same class as 6 / 14.)
 /// - **No whitelist edge LEAVES `RequiresManualReconciliation`.**  The one way
-///   out is the operator-only seam [`release_from_manual_reconciliation_tx`]
-///   (the senior cashier's Z after the operator's `NotAcceptedOffline` ruling,
-///   operator decision 2026-12-09) — deliberately not an edge here.
+///   out is the seam [`release_from_manual_reconciliation_tx`] (the senior
+///   cashier's Z after the operator's `NotAcceptedOffline` ruling, operator
+///   decision 2026-12-09; and the boot recovery of a shift whose online Z / close
+///   the tax service definitively refused, operator decision 2026-12-13) —
+///   deliberately not an edge here.
 ///
 /// The 14 edges (#N matches spec §4.1 numbering):
 ///   1.  Created → Opening                      (online SHIFT_OPEN ingress)
@@ -124,10 +126,13 @@ pub fn allowed_transition(from: ShiftState, to: ShiftState) -> bool {
 /// - transaction-bound (`WriteTxConn`): the caller owns the envelope, the `node_state`
 ///   projection mirror (`services::shift::transition::release_shift_from_manual_reconciliation`,
 ///   the sole projection writer) and the audit;
-/// - its sole caller is `services::reconciliation::shift_release` (pinned by
-///   `tests/release_shift_after_ruling.rs`), which runs it only after every
+/// - its callers (pinned by `tests/release_shift_after_ruling.rs`) are
+///   `services::reconciliation::shift_release`, which runs it only after every
 ///   precondition of the release (the ruling happened, nothing of the shift in flight or
-///   undelivered, the seed is the chain tip, the tax service's latest check is our tip).
+///   undelivered, the seed is the chain tip, the tax service's latest check is our tip),
+///   and `boot_phase::recover_refused_close` (the shift's newest document a definitely
+///   refused online Z / close, the inline escalation's evidence, nothing in flight, no
+///   live offline session — operator decision 2026-12-13).
 ///
 /// Returns `Applied` (one row moved), `Conflict { observed }` (the row is in another
 /// state) or `NotFound`; never `Forbidden`.

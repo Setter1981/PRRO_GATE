@@ -1,0 +1,6 @@
+test-support	prro	prro::shifts_senior_close	senior_close_applied_from_closing_local_pending_drain	false
+test-support	prro	prro::shifts_senior_close	senior_close_applied_from_opened	false
+test-support	prro	prro::shifts_senior_close	senior_close_error_invalid_evidence_json	false
+test-support	prro	prro::shifts_senior_close	senior_close_error_shift_not_found	false
+test-support	prro	prro::shifts_senior_close	senior_close_refused_cashier_not_registered	false
+test-support	prro	prro::shifts_senior_close	senior_close_refused_not_closable_for_all_7_disallowed_sources	false

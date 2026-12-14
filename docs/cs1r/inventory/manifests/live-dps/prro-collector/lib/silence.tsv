@@ -1,0 +1,2 @@
+live-dps	prro-collector	prro-collector	silence::tests::quiet_hours_wrap_midnight	false
+live-dps	prro-collector	prro-collector	silence::tests::the_usual_start_is_the_median_first_hour	false

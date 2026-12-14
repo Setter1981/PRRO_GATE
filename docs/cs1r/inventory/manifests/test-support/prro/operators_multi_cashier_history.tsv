@@ -1,0 +1,3 @@
+test-support	prro	prro::operators_multi_cashier_history	different_fns_each_with_one_active_coexist	false
+test-support	prro	prro::operators_multi_cashier_history	historical_then_active_for_same_fn_both_succeed	false
+test-support	prro	prro::operators_multi_cashier_history	many_historical_rows_for_same_fn_allowed	false

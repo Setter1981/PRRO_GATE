@@ -1,0 +1,3 @@
+live-dps	prro	prro::listener_config_parse	config_parses_three_listeners_with_distinct_fn_per_port	false
+live-dps	prro	prro::listener_config_parse	config_rejects_unknown_listener_kind_at_parse_time	false
+live-dps	prro	prro::listener_config_parse	config_without_listeners_section_defaults_to_empty_vec	false

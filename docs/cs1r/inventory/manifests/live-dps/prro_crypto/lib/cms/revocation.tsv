@@ -1,0 +1,10 @@
+live-dps	prro_crypto	prro_crypto	cms::revocation::tests::ocsp_request_encoding_is_deterministic_and_structural	false
+live-dps	prro_crypto	prro_crypto	cms::revocation::tests::ocsp_request_with_nonce_differs_from_none	false
+live-dps	prro_crypto	prro_crypto	cms::revocation::tests::ocsp_response_extracts_basic_on_success	false
+live-dps	prro_crypto	prro_crypto	cms::revocation::tests::ocsp_response_rejects_non_successful	false
+live-dps	prro_crypto	prro_crypto	cms::revocation::tests::ocsp_response_rejects_wrong_response_type	false
+live-dps	prro_crypto	prro_crypto	cms::revocation::tests::parse_ocsp_status_good	false
+live-dps	prro_crypto	prro_crypto	cms::revocation::tests::parse_ocsp_status_revoked	false
+live-dps	prro_crypto	prro_crypto	cms::revocation::tests::parse_ocsp_status_unknown	false
+live-dps	prro_crypto	prro_crypto	cms::revocation::tests::revocation_values_carries_both_crls_and_ocsp	false
+live-dps	prro_crypto	prro_crypto	cms::revocation::tests::revocation_values_shape_empty_is_empty_sequence	false

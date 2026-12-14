@@ -1,0 +1,15 @@
+test-support	maria304_driver	maria304_driver	protocol::responses::tests::data_constructor_accepts_valid_payload	false
+test-support	maria304_driver	maria304_driver	protocol::responses::tests::data_constructor_exact_boundary_252_bytes_accepted	false
+test-support	maria304_driver	maria304_driver	protocol::responses::tests::data_constructor_rejects_over_252_char_payload	false
+test-support	maria304_driver	maria304_driver	protocol::responses::tests::data_constructor_rejects_short_payload_at_construction	false
+test-support	maria304_driver	maria304_driver	protocol::responses::tests::data_passes_caller_supplied_payload_verbatim	false
+test-support	maria304_driver	maria304_driver	protocol::responses::tests::data_variant_longer_than_max_cmd_len_is_rejected	false
+test-support	maria304_driver	maria304_driver	protocol::responses::tests::data_variant_roundtrips_through_wire	false
+test-support	maria304_driver	maria304_driver	protocol::responses::tests::data_variant_shorter_than_min_cmd_len_is_rejected_on_encode	false
+test-support	maria304_driver	maria304_driver	protocol::responses::tests::display_through_framing_produces_crc_self_verifying_bytes	false
+test-support	maria304_driver	maria304_driver	protocol::responses::tests::done_wire_is_exactly_four_chars	false
+test-support	maria304_driver	maria304_driver	protocol::responses::tests::error_known_code_is_not_padded	false
+test-support	maria304_driver	maria304_driver	protocol::responses::tests::error_wire_padded_for_short_custom_codes	false
+test-support	maria304_driver	maria304_driver	protocol::responses::tests::every_short_variant_survives_framing_roundtrip	false
+test-support	maria304_driver	maria304_driver	protocol::responses::tests::ready_wire_is_exactly_five_chars	false
+test-support	maria304_driver	maria304_driver	protocol::responses::tests::wrk_and_prn_are_padded_to_min_cmd_len	false

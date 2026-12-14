@@ -1,0 +1,4 @@
+live-dps	maria304_driver	maria304_driver::bridge_http	empty_token_skips_authorization_header	false
+live-dps	maria304_driver	maria304_driver::bridge_http	server_500_without_error_body_falls_back_to_http_code_as_rejected	false
+live-dps	maria304_driver	maria304_driver::bridge_http	successful_ack_response_is_parsed_into_canonical_response	false
+live-dps	maria304_driver	maria304_driver::bridge_http	typed_rejection_with_error_code_surfaces_as_rejected	false

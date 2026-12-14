@@ -1,0 +1,6 @@
+live-dps	prro	prro::s7_boot_reservation_pass	boot_pass_module_has_no_wire_access	false
+live-dps	prro	prro::s7_boot_reservation_pass	s7_boot_pass_drops_a_stale_generation_reservation_without_mutation	false
+live-dps	prro	prro::s7_boot_reservation_pass	s7_nc03_authority_restore_enables_operator_completion	false
+live-dps	prro	prro::s7_boot_reservation_pass	s7_nc03_authority_restore_oo_pending_deferred_path	false
+live-dps	prro	prro::s7_boot_reservation_pass	s7_normalize_completes_crashed_transport_trace	false
+live-dps	prro	prro::s7_boot_reservation_pass	s7_p4_boot_pass_resolves_crashed_pending_reservations_wire_free	false

@@ -1,0 +1,5 @@
+test-support	prro_crypto_v2	prro_crypto_v2	core::field::tests::test_field_add_xor	false
+test-support	prro_crypto_v2	prro_crypto_v2	core::field::tests::test_field_from_hex	false
+test-support	prro_crypto_v2	prro_crypto_v2	core::field::tests::test_field_mul_then_inv_roundtrip	false
+test-support	prro_crypto_v2	prro_crypto_v2	core::field::tests::test_field_zero_one	false
+test-support	prro_crypto_v2	prro_crypto_v2	core::field::tests::test_test_bit_set_clear	false

@@ -1,0 +1,7 @@
+test-support	prro	prro::repo_shifts	allowed_transition_table_matrix	false
+test-support	prro	prro::repo_shifts	allowed_transitions_succeed	false
+test-support	prro	prro::repo_shifts	cas_blocks_when_state_diverged	false
+test-support	prro	prro::repo_shifts	forbidden_transitions_blocked_in_code	false
+test-support	prro	prro::repo_shifts	insert_created_then_get	false
+test-support	prro	prro::repo_shifts	new_shift_allowed_after_prior_left_active_set	false
+test-support	prro	prro::repo_shifts	second_active_shift_per_fiscal_is_rejected	false

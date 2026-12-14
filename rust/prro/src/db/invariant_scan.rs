@@ -640,92 +640,33 @@ pub async fn scan(pool: &SqlitePool) -> sqlx::Result<Vec<Violation>> {
         });
     }
 
-    // 16. L0 cash-anchor drift — re-derive the open shift's opening anchor
-    // from the journal (walking all closed shifts) and compare to the stored
-    // `cash_balance_kop`.  Drift means either the carry was written incorrectly
-    // at open-time or a closed-shift row was tampered with.
+    // 16. L0 cash-anchor drift — re-derive the open shift's opening anchor from the journal
+    // (every closed shift's counted cash, walked from 0) and compare it to the stored
+    // `cash_balance_kop`.  Drift means a close did not persist its closing drawer (the carry
+    // the next shift opens with), the carry was written wrong at open-time, or a closed-shift
+    // row was tampered with.
     //
-    // Guard: skip FNs whose current shift state is NOT a "real open" (i.e. the
-    // fuzzer's `SellWithClosedShift` helper uses `force_shift_closed` which
-    // bypasses the closing-cash write → the closed-shift anchor is wrong for
-    // that seam only).  We detect this by checking that the open shift's
-    // `cash_balance_kop` matches the carry from the PRECEDING closed shifts
-    // (not including the open shift itself).  `reconcile_opening_anchor`
-    // already does this correctly: it returns `Some((re_derived, stored))`
-    // where `stored` = open shift's opening anchor = carry from prior closed
-    // shifts.  False-positives from the force-close seam only arise when the
-    // CLOSED shift's anchor is wrong; the open-shift-opening check is
-    // unaffected.
+    // ONE skip, for the fuzzer's TEST-ONLY seam `FuzzCtx::force_shift_closed` (the
+    // `SellWithClosedShift` precondition): it flips a shift to CLOSED with no closing document
+    // and no closing-cash write, so the row keeps its OPENING and the carry after it misses the
+    // shift's cash.  See [`closed_by_seam_with_cash`] for the signature and why production
+    // cannot produce it.
     //
-    // To guard precisely against the known false-positive surface: the
-    // force_shift_closed helper does NOT update `cash_balance_kop` on the
-    // closed shift row.  After force-close that row carries the OPENING value
-    // (not the closing value).  So the re-derived carry (from the closed
-    // shift's docs + that opening) will be wrong.  We skip Check 16 when the
-    // LATEST CLOSED shift has a zero `cash_balance_kop` AND it has non-zero
-    // issued receipts — that is the exact force-close signature.
-    //
-    // In production the force-close seam does NOT exist; Check 16 runs on
-    // all FNs unconditionally.
+    // It replaces the former guard (bd `PRRO_GATE-vuw`) "the LATEST closed shift stores 0 and
+    // holds counted documents", which was wrong both ways: it saw only the LATEST closed shift
+    // (a seam shift followed by an empty rolled-back one slipped past it — fuzzer seed
+    // `3457a5d5…`), and a stored 0 over counted documents is exactly what a PRODUCTION close
+    // that dropped its closing cash leaves behind from a zero opening — so it MASKED that
+    // defect (the offline Z closed by the drain, the held Z ruled Accepted by the operator).
     let fns_for_check16: Vec<(String,)> =
         sqlx::query_as("SELECT DISTINCT fiscal_number FROM node_state")
             .fetch_all(pool)
             .await?;
 
     for (fiscal_number,) in fns_for_check16 {
-        // Skip: last closed shift has cash_balance_kop=0 AND still holds documents the
-        // re-derivation counts (the force-close test-seam signature — only present in tests).
-        //
-        // bd `PRRO_GATE-vuw` — this guard was doubly broken and BOTH halves are repaired here:
-        //
-        //  1. It keyed the "latest closed shift" on `s.serial = (SELECT MAX(serial) …)`. `serial`
-        //     is the DEAD column of bd `PRRO_GATE-seb`: nothing writes it, so every row holds NULL,
-        //     `MAX(serial)` is NULL, and `NULL = NULL` is NULL — never TRUE. The skip therefore
-        //     COULD NOT FIRE. This was the last consumer of `serial` that bd `seb` missed; it now
-        //     uses the same total order `cash_ledger::opening_carry_for_fn` settled on
-        //     (`closed_at DESC, rowid DESC` — `closed_at` is written atomically with `state='CLOSED'`,
-        //     `rowid` breaks the second-granular tie).
-        //
-        //  2. Its receipt probe asked `state IN ('ACK','OFFLINE_LOCAL_ACK')` while the thing it
-        //     guards — `reconcile_opening_anchor` → `aggregate_shift_cash` — now selects
-        //     [`counted_in_turnover`] (bd `PRRO_GATE-a6n`). A guard must ask the SAME question as
-        //     the check it protects, or it stops recognising the very seam it exists for: a
-        //     force-closed shift whose doc rests mid-drain was invisible to the probe yet counted by
-        //     the re-derivation, producing a false `CashAnchorDrift`.
-        //
-        // In production the force-close seam does NOT exist (a shift reaches CLOSED only through the
-        // Z path, which runs quiescence AND persists `derive_closing_cash`), so this skip stays inert
-        // there and Check 16 runs unconditionally — as the comment above already promised.
-        let latest_closed: Option<(Vec<u8>, i64)> = sqlx::query_as(
-            "SELECT shift_id, cash_balance_kop FROM shifts \
-             WHERE fiscal_number = ? AND state = 'CLOSED' \
-             ORDER BY closed_at DESC, rowid DESC LIMIT 1",
-        )
-        .bind(&fiscal_number)
-        .fetch_optional(pool)
-        .await?;
-        if let Some((shift_id_blob, cash_balance_kop)) = latest_closed {
-            if cash_balance_kop == 0 {
-                let rows: Vec<(String, Option<i64>, Option<String>)> = sqlx::query_as(
-                    "SELECT state, offline_fiscal_no, server_fiscal_no FROM fiscal_documents \
-                     WHERE fiscal_number = ? AND shift_id = ?",
-                )
-                .bind(&fiscal_number)
-                .bind(&shift_id_blob)
-                .fetch_all(pool)
-                .await?;
-                let counted_any = rows.iter().any(|(state, ofn, sfn)| {
-                    crate::db::repositories::fiscal_documents::counted_in_turnover(
-                        state,
-                        *ofn,
-                        sfn.as_deref(),
-                    )
-                });
-                if counted_any {
-                    // Force-close seam detected — skip to avoid false-positive.
-                    continue;
-                }
-            }
+        if closed_by_seam_with_cash(pool, &fiscal_number).await? {
+            // The test-only force-close seam moved this register's carry — skip.
+            continue;
         }
 
         if let Some((re_derived, stored)) =
@@ -742,6 +683,84 @@ pub async fn scan(pool: &SqlitePool) -> sqlx::Result<Vec<Violation>> {
     }
 
     Ok(out)
+}
+
+/// Check 16's skip: does `fiscal_number` hold a CLOSED shift that moved cash (net counted cash
+/// ≠ 0 — only then does a missing closing-cash write move the carry) yet holds NO closing
+/// document (`Z_REPORT` / `SHIFT_CLOSE`) the tax service accepted?
+///
+/// That is the signature of the fuzzer's test-only `FuzzCtx::force_shift_closed`, and production
+/// cannot produce it:
+/// - a shift with counted cash closes only by its own closing document, on edge 10
+///   (`Closing → Closed`: the live apply, or the operator's Accepted ruling on a held one —
+///   the document is online-issued, `server_fiscal_no` stamped at its `Sending → Sent` CAS) or
+///   edge 13 (`ClosingLocalPendingDrain → Closed`: the drain finalize, which runs only when every
+///   backlog document reached `ACK`); both persist the closing drawer
+///   (`shift::transition::apply_shift_transition`);
+/// - the other two moves to CLOSED (edges 16 / 17, the operator's rollback of a SHIFT_OPEN the
+///   tax service never accepted) leave no counted cash in the shift.
+///
+/// "Accepted", not merely present: the seam can close a shift whose closing document rests
+/// unaccepted — an online Z held in `SENDING` or parked in `ERROR_RETRYABLE`, an offline Z still
+/// `OFFLINE_LOCAL_ACK` — and such a shift was closed by the seam, not by its Z.
+async fn closed_by_seam_with_cash(pool: &SqlitePool, fiscal_number: &str) -> sqlx::Result<bool> {
+    use crate::db::models::ids::ShiftId;
+    use crate::services::cash_ledger::{aggregate_shift_cash, derive_cash_on_hand};
+
+    let closed: Vec<(Vec<u8>,)> = sqlx::query_as(
+        "SELECT shift_id FROM shifts WHERE fiscal_number = ? AND state = 'CLOSED' ORDER BY rowid",
+    )
+    .bind(fiscal_number)
+    .fetch_all(pool)
+    .await?;
+    for (shift_id_blob,) in closed {
+        let close_docs: Vec<(String, Option<i64>, Option<String>)> = sqlx::query_as(
+            "SELECT state, offline_fiscal_no, server_fiscal_no FROM fiscal_documents \
+             WHERE fiscal_number = ? AND shift_id = ? \
+               AND doc_type IN ('Z_REPORT', 'SHIFT_CLOSE')",
+        )
+        .bind(fiscal_number)
+        .bind(&shift_id_blob)
+        .fetch_all(pool)
+        .await?;
+        let closed_by_its_document = close_docs
+            .iter()
+            .any(|(state, ofn, sfn)| closing_document_accepted(state, *ofn, sfn.as_deref()));
+        if closed_by_its_document {
+            continue;
+        }
+        let arr: [u8; 16] = shift_id_blob
+            .try_into()
+            .map_err(|_| sqlx::Error::Decode("shift_id not 16 bytes".into()))?;
+        let shift_id = ShiftId::from_bytes(arr);
+        let (sell, ret, svc_in, svc_out, epz_out) =
+            aggregate_shift_cash(pool, fiscal_number, shift_id).await?;
+        let net = derive_cash_on_hand(0, sell, ret, svc_in, svc_out, epz_out);
+        if net != 0 {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Did the tax service accept this closing document — the only kind that closes a shift in
+/// production? Online-origin: issued (`server_fiscal_no` stamped) and not escalated
+/// ([`counted_in_turnover`](crate::db::repositories::fiscal_documents::counted_in_turnover));
+/// offline-origin: drained to `ACK` (the drain finalize closes a shift only then — every
+/// earlier offline state, `OFFLINE_LOCAL_ACK` included, leaves the shift pending-drain).
+fn closing_document_accepted(
+    state: &str,
+    offline_fiscal_no: Option<i64>,
+    server_fiscal_no: Option<&str>,
+) -> bool {
+    match offline_fiscal_no {
+        None => crate::db::repositories::fiscal_documents::counted_in_turnover(
+            state,
+            None,
+            server_fiscal_no,
+        ),
+        Some(_) => state == "ACK",
+    }
 }
 
 /// Convenience gate: panic with a readable report unless the scan is clean.

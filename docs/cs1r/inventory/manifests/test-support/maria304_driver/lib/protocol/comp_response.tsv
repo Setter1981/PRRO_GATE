@@ -1,0 +1,10 @@
+test-support	maria304_driver	maria304_driver	protocol::comp_response::tests::body_is_exactly_90_chars	false
+test-support	maria304_driver	maria304_driver	protocol::comp_response::tests::dps_consistency_formula_holds_for_builder_output	false
+test-support	maria304_driver	maria304_driver	protocol::comp_response::tests::first_segment_is_zero_padded_check_number	false
+test-support	maria304_driver	maria304_driver	protocol::comp_response::tests::max_u64_check_number_stays_within_10_chars_when_plausible	false
+test-support	maria304_driver	maria304_driver	protocol::comp_response::tests::oversize_check_number_overflows_into_neighbour_segment	false
+test-support	maria304_driver	maria304_driver	protocol::comp_response::tests::parse_rejects_non_numeric_segments	false
+test-support	maria304_driver	maria304_driver	protocol::comp_response::tests::parse_rejects_wrong_length_body	false
+test-support	maria304_driver	maria304_driver	protocol::comp_response::tests::roundtrip_via_parse_recovers_populated_fields	false
+test-support	maria304_driver	maria304_driver	protocol::comp_response::tests::sale_and_return_totals_land_in_documented_offsets	false
+test-support	maria304_driver	maria304_driver	protocol::comp_response::tests::wire_payload_is_94_chars_opcode_plus_body	false

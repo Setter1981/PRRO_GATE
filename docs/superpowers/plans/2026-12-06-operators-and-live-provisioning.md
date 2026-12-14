@@ -19,7 +19,7 @@
 | R1 | Registers and operators are added **and edited** without stopping the service | "нужно на горячую добавлять"; "изменение данных кассы и оператора тоже должны быть доступны" |
 | R2 | A register has a primary operator and several additional ones | "основной и несколько дополнительных операторов на 1 кассу" |
 | R3 | Every cashier has their own signing key | "у каждого кассира свой ключ подписи" |
-| R4 | Two legal roles: cashier and senior cashier. **Sales:** only whoever opened the shift. **Shift close:** the opener, or a senior cashier. **Cash in / cash out:** the opener, or a senior cashier. An ordinary cashier cannot close another's shift; nobody sells in another's shift | operator, verbatim in memory `project_operator_roles_law` |
+| R4 | Two legal roles: cashier and senior cashier. **Sales:** only whoever opened the shift. **Shift close:** the opener, or a senior cashier. **Cash in / cash out:** the opener, or a senior cashier *(superseded 2026-12-13: the opener only — the test server refused a senior's cash in in another's shift, E39)*. An ordinary cashier cannot close another's shift; nobody sells in another's shift | operator, verbatim in memory `project_operator_roles_law` |
 | R5 | The primary operator is normally the senior cashier | "как правило основной кассир и есть старшим" |
 | R6 | Automatic shift close is signed by whoever opened the shift (today's behaviour); a senior cashier signs it only if the opener's key has expired or been revoked | operator, 2026-12-06 |
 | R8 | The key's validity period is checked when a shift is opened, the way WebCheck does it | "там еще момент по открытию есть. надо проверять срок действия ключа. глянь как у вебчека" |

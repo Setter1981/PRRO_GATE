@@ -1,0 +1,11 @@
+live-dps	prro	prro::z_quiescence	aggregate_for_shift_uses_the_explicit_shift_not_current	false
+live-dps	prro	prro::z_quiescence	clear_when_only_issued_receipts	false
+live-dps	prro	prro::z_quiescence	kvt2_behind_an_earlier_blocker_is_not_finalized	false
+live-dps	prro	prro::z_quiescence	kvt2_finalized_but_other_pending_blocks	false
+live-dps	prro	prro::z_quiescence	kvt2_is_finalized_inline_then_clear_and_counted	false
+live-dps	prro	prro::z_quiescence	offline_local_ack_is_non_blocking_and_counted	false
+live-dps	prro	prro::z_quiescence	offline_origin_rmr_does_not_block_quiescence	false
+live-dps	prro	prro::z_quiescence	offline_z_close_quiesces_clear_over_own_shift_undrained_ola_backlog	false
+live-dps	prro	prro::z_quiescence	pending_for_every_non_kvt2_blocking_state	false
+live-dps	prro	prro::z_quiescence	post_sent_online_rmr_blocks_quiescence	false
+live-dps	prro	prro::z_quiescence	rejected_and_cancelled_do_not_block	false

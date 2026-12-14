@@ -410,8 +410,9 @@ pub async fn allocate_next_lnd(tx: &mut WriteTxConn<'_>, fn_id: &str) -> sqlx::R
 /// `fiscal_documents.z_report_number` in the SAME `with_immediate`
 /// envelope; on retry, stage 3-PRE reads the persisted value back and
 /// does NOT call this allocator again.  Partial UNIQUE index
-/// `ux_fd_fn_zrn` (migration 009) is the fail-closed downstream guard
-/// against any drift.
+/// `ux_fd_fn_zrn` (migration 009; since 050 it does not count a
+/// `REJECTED` document) is the fail-closed downstream guard against any
+/// drift.
 ///
 /// Returns the allocated z_report_number; returns `RowNotFound` if the
 /// FN row is missing (caller responsibility per ADR-M3-A7 / App::boot
@@ -426,6 +427,30 @@ pub async fn allocate_z_report_number(tx: &mut WriteTxConn<'_>, fn_id: &str) -> 
     .fetch_one(&mut **tx)
     .await?;
     Ok(allocated)
+}
+
+/// Operator decision 2026-12-13 — give back the Z number `n` of a Z / close the tax
+/// service DEFINITELY refused: the number was never accepted, so the retried Z carries it
+/// again (no gap in the numbering).  The inverse of [`allocate_z_report_number`], guarded:
+/// only when the counter is exactly `n + 1` (nothing allocated since); otherwise nothing
+/// moves.  The refused document keeps `n`; migration 050 lets the retry carry it beside a
+/// `REJECTED` one.  Caller owns the `with_immediate` envelope.  Returns whether it moved.
+pub async fn give_back_z_report_number(
+    tx: &mut WriteTxConn<'_>,
+    fn_id: &str,
+    n: i64,
+) -> sqlx::Result<bool> {
+    let moved = sqlx::query(
+        "UPDATE node_state SET next_z_report_number = ? \
+         WHERE fiscal_number = ? AND next_z_report_number = ?",
+    )
+    .bind(n)
+    .bind(fn_id)
+    .bind(n + 1)
+    .execute(&mut **tx)
+    .await?
+    .rows_affected();
+    Ok(moved == 1)
 }
 
 #[cfg(test)]

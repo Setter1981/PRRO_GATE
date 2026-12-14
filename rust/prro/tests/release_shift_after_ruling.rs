@@ -1005,27 +1005,34 @@ async fn p10_a_session_the_tax_service_knows_is_not_aborted() {
 
 // ═══════════════════ the seam's single caller ═══════════════════
 
-/// The operator-only seam out of manual reconciliation is reached from ONE place: the
-/// release core (`shift_release.rs`) through the projection pair in `transition.rs`, which
-/// the write path's Z pre-step (`inline.rs`) calls. The whitelist keeps no edge out.
+/// The seam out of manual reconciliation is reached from TWO places only: the release core
+/// (`shift_release.rs`, which the write path's Z pre-step in `inline.rs` calls) and the boot
+/// recovery of a shift whose online Z / close the tax service definitively refused
+/// (`boot_phase.rs`, operator decision 2026-12-13) — both through the projection pair in
+/// `transition.rs`. The whitelist keeps no edge out.
 #[test]
 fn the_release_seam_has_a_single_caller() {
     use std::process::Command;
     let src = format!("{}/src", env!("CARGO_MANIFEST_DIR"));
-    for (needle, allowed) in [
+    let pins: [(&str, &[&str]); 3] = [
         (
             "release_from_manual_reconciliation_tx",
-            ["repositories/shifts.rs", "shift/transition.rs"],
+            &["repositories/shifts.rs", "shift/transition.rs"],
         ),
         (
             "release_shift_from_manual_reconciliation",
-            ["shift/transition.rs", "reconciliation/shift_release.rs"],
+            &[
+                "shift/transition.rs",
+                "reconciliation/shift_release.rs",
+                "reconciliation/boot_phase.rs",
+            ],
         ),
         (
             "release_after_ruling",
-            ["reconciliation/shift_release.rs", "write_path/inline.rs"],
+            &["reconciliation/shift_release.rs", "write_path/inline.rs"],
         ),
-    ] {
+    ];
+    for (needle, allowed) in pins {
         let out = Command::new("grep")
             .args(["-rn", needle, &src])
             .output()
