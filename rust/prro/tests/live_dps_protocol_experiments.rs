@@ -6993,11 +6993,23 @@ async fn e42_body(run: &mut Run, source: CodesSource, rec: &mut E42Rec) -> Resul
     rec.held = 1;
     // BEGIN A from the shift open (the last document we know).
     let begin_a = run
-        .build_doc(DocKind::Begin, 2, now(), Some(h_open), Some(codes[0].clone()))
+        .build_doc(
+            DocKind::Begin,
+            2,
+            now(),
+            Some(h_open),
+            Some(codes[0].clone()),
+        )
         .await?;
     // The hash of the BEGIN the server accepted: S1' chains from it.
     let mut begin_hash = begin_a.unsigned_sha;
-    let sent = e42_send(run, rec, "E42 BEGIN A chained from the shift open", &begin_a).await?;
+    let sent = e42_send(
+        run,
+        rec,
+        "E42 BEGIN A chained from the shift open",
+        &begin_a,
+    )
+    .await?;
     match sent {
         Sent::Accepted => rec.session_maybe_open = true,
         Sent::Unknown => {
@@ -7013,18 +7025,35 @@ async fn e42_body(run: &mut Run, source: CodesSource, rec: &mut E42Rec) -> Resul
             }
             rec.held = 0;
             let begin_b = run
-                .build_doc(DocKind::Begin, 2, now(), Some(h_open), Some(codes[1].clone()))
+                .build_doc(
+                    DocKind::Begin,
+                    2,
+                    now(),
+                    Some(h_open),
+                    Some(codes[1].clone()),
+                )
                 .await?;
             begin_hash = begin_b.unsigned_sha;
-            let sent =
-                e42_send(run, rec, "E42 BEGIN B chained from the shift open", &begin_b).await?;
+            let sent = e42_send(
+                run,
+                rec,
+                "E42 BEGIN B chained from the shift open",
+                &begin_b,
+            )
+            .await?;
             rec.session_maybe_open = sent != Sent::Refused;
             expect(sent, "BEGIN B")?;
         }
     }
     // The re-issued sale S1' (S1's content) offline, then END and Z.
     let s1r = run
-        .build_doc(DocKind::Sale, 3, now(), Some(begin_hash), Some(codes[2].clone()))
+        .build_doc(
+            DocKind::Sale,
+            3,
+            now(),
+            Some(begin_hash),
+            Some(codes[2].clone()),
+        )
         .await?;
     let sent = e42_send(run, rec, "E42 re-issued offline sale S1'", &s1r).await?;
     expect(sent, "S1'")?;
@@ -7040,7 +7069,9 @@ async fn e42_body(run: &mut Run, source: CodesSource, rec: &mut E42Rec) -> Resul
         sum_kop: SALE_SUM_KOP * i64::from(rec.held),
         sell_count: rec.held,
     };
-    let z = run.build_doc(z, 5, now(), Some(end.unsigned_sha), None).await?;
+    let z = run
+        .build_doc(z, 5, now(), Some(end.unsigned_sha), None)
+        .await?;
     let sent = e42_send(run, rec, "E42 Z", &z).await?;
     expect(sent, "the Z")
 }
@@ -8029,7 +8060,10 @@ fn e41_e42_plans_and_caps() {
     // E41's Z totals leave the deleted sales out; the cleanup Z counts them all.
     let rec = E41Rec {
         steps: vec![],
-        held: vec![("S1", Some("a".into()), true), ("S2", Some("b".into()), false)],
+        held: vec![
+            ("S1", Some("a".into()), true),
+            ("S2", Some("b".into()), false),
+        ],
     };
     assert_eq!(rec.totals(true), (SALE_SUM_KOP, 1));
     assert_eq!(rec.totals(false), (2 * SALE_SUM_KOP, 2));
