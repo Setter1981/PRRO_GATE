@@ -1,0 +1,15 @@
+live-dps	prro_crypto_v2	prro_crypto_v2	core::hash::kupyna::tests::byte_at_a_time	false
+live-dps	prro_crypto_v2	prro_crypto_v2	core::hash::kupyna::tests::incremental_matches_single_shot	false
+live-dps	prro_crypto_v2	prro_crypto_v2	core::hash::kupyna::tests::k256_1024bit	false
+live-dps	prro_crypto_v2	prro_crypto_v2	core::hash::kupyna::tests::k256_2048bit	false
+live-dps	prro_crypto_v2	prro_crypto_v2	core::hash::kupyna::tests::k256_512bit	false
+live-dps	prro_crypto_v2	prro_crypto_v2	core::hash::kupyna::tests::k256_760bit	false
+live-dps	prro_crypto_v2	prro_crypto_v2	core::hash::kupyna::tests::k256_8bit	false
+live-dps	prro_crypto_v2	prro_crypto_v2	core::hash::kupyna::tests::k256_empty	false
+live-dps	prro_crypto_v2	prro_crypto_v2	core::hash::kupyna::tests::k512_1024bit	false
+live-dps	prro_crypto_v2	prro_crypto_v2	core::hash::kupyna::tests::k512_1536bit	false
+live-dps	prro_crypto_v2	prro_crypto_v2	core::hash::kupyna::tests::k512_2048bit	false
+live-dps	prro_crypto_v2	prro_crypto_v2	core::hash::kupyna::tests::k512_512bit	false
+live-dps	prro_crypto_v2	prro_crypto_v2	core::hash::kupyna::tests::k512_8bit	false
+live-dps	prro_crypto_v2	prro_crypto_v2	core::hash::kupyna::tests::k512_empty	false
+live-dps	prro_crypto_v2	prro_crypto_v2	core::hash::kupyna::tests::k512_near_block_boundary	false

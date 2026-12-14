@@ -1,0 +1,8 @@
+test-support	prro_crypto	prro_crypto	interop::prro::key6::tests::compute_ski_matches_real_ukrainian_cert	false
+test-support	prro_crypto	prro_crypto	interop::prro::key6::tests::dumb_kdf_deterministic	false
+test-support	prro_crypto	prro_crypto	interop::prro::key6::tests::e2e_phase1_jks_ski_round_trip	false
+test-support	prro_crypto	prro_crypto	interop::prro::key6::tests::e2e_phase1_zs2_to_ski_matches_cert_extension	false
+test-support	prro_crypto	prro_crypto	interop::prro::key6::tests::parse_non_iit_returns_not_key6	false
+test-support	prro_crypto	prro_crypto	interop::prro::key6::tests::parse_real_director_key6	false
+test-support	prro_crypto	prro_crypto	interop::prro::key6::tests::parse_real_legal_entity_key6	false
+test-support	prro_crypto	prro_crypto	interop::prro::key6::tests::parse_wrong_password_returns_typed_error	false

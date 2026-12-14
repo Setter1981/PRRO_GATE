@@ -1,0 +1,6 @@
+test-support	prro_crypto	prro_crypto	interop::prro::pfx::tests::a_dstu7624_bag_decrypts_and_a_wrong_password_is_bad_password	false
+test-support	prro_crypto	prro_crypto	interop::prro::pfx::tests::an_unsupported_cipher_or_prf_is_an_operator_sentence_carrying_the_oid	false
+test-support	prro_crypto	prro_crypto	interop::prro::pfx::tests::opens_the_dstu7624_container_from_the_environment	false
+test-support	prro_crypto	prro_crypto	interop::prro::pfx::tests::parse_real_director_zs2	false
+test-support	prro_crypto	prro_crypto	interop::prro::pfx::tests::parse_real_legal_entity_zs2	false
+test-support	prro_crypto	prro_crypto	interop::prro::pfx::tests::parse_wrong_password_returns_typed_error	false

@@ -1,0 +1,5 @@
+test-support	prro	prro	services::write_path::key_validity::tests::a_session_without_a_date_is_not_gated	false
+test-support	prro	prro	services::write_path::key_validity::tests::only_shift_open_is_gated	false
+test-support	prro	prro	services::write_path::key_validity::tests::shift_open_needs_strictly_more_than_36_hours	false
+test-support	prro	prro	services::write_path::key_validity::tests::the_numbers_are_webchecks	false
+test-support	prro	prro	services::write_path::key_validity::tests::warning_starts_below_15_days	false

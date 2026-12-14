@@ -1,7 +1,0 @@
-test-support	prro-domain	prro-domain	delivery::evidence::tests::accepted_carries_exact_fiscal_number	false
-test-support	prro-domain	prro-domain	delivery::evidence::tests::hydration_fails_loud_on_garbage	false
-test-support	prro-domain	prro-domain	delivery::evidence::tests::roundtrip_all_eleven_leaves	false
-test-support	prro-domain	prro-domain	ids::cashier_id_tests::from_str_roundtrip	false
-test-support	prro-domain	prro-domain	ids::cashier_id_tests::new_accepts_typical_handle	false
-test-support	prro-domain	prro-domain	ids::cashier_id_tests::new_rejects_empty	false
-test-support	prro-domain	prro-domain	ids::cashier_id_tests::new_rejects_too_long	false

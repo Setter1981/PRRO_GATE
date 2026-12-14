@@ -1,0 +1,8 @@
+test-support	maria304_driver	maria304_driver	bridge::retry::tests::backoff_caps_at_max	false
+test-support	maria304_driver	maria304_driver	bridge::retry::tests::backoff_for_zero_returns_initial_delay	false
+test-support	maria304_driver	maria304_driver	bridge::retry::tests::backoff_multiplies_per_retry	false
+test-support	maria304_driver	maria304_driver	bridge::retry::tests::exhausts_attempts_then_returns_last_transport_error	false
+test-support	maria304_driver	maria304_driver	bridge::retry::tests::max_attempts_one_means_no_retries	false
+test-support	maria304_driver	maria304_driver	bridge::retry::tests::rejected_is_not_retried_even_if_attempts_allow_it	false
+test-support	maria304_driver	maria304_driver	bridge::retry::tests::retries_on_transport_then_succeeds	false
+test-support	maria304_driver	maria304_driver	bridge::retry::tests::succeeds_on_first_try_without_sleeping	false

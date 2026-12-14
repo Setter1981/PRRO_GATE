@@ -1,0 +1,4 @@
+test-support	maria304_driver	maria304_driver	listener::exclusion::tests::concurrent_acquires_pick_exactly_one_winner	false
+test-support	maria304_driver	maria304_driver	listener::exclusion::tests::first_acquire_succeeds_second_fails	false
+test-support	maria304_driver	maria304_driver	listener::exclusion::tests::new_gate_is_vacant	false
+test-support	maria304_driver	maria304_driver	listener::exclusion::tests::release_lets_next_acquire_succeed	false

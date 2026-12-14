@@ -1,0 +1,10 @@
+live-dps	prro_crypto	prro_crypto	cms::builder::tests::default_build_options_are_unstamped	false
+live-dps	prro_crypto	prro_crypto	cms::builder::tests::sign_detached_stamps_live_time_despite_empty_default	false
+live-dps	prro_crypto	prro_crypto	cms::builder::tests::sign_with_attached_embeds_econtent	false
+live-dps	prro_crypto	prro_crypto	cms::builder::tests::sign_with_kupyna_profile_embeds_correct_oids	false
+live-dps	prro_crypto	prro_crypto	cms::builder::tests::sign_with_signing_time_emits_utctime_attr	false
+live-dps	prro_crypto	prro_crypto	cms::builder::tests::test_cms_signer_with_real_cert	false
+live-dps	prro_crypto	prro_crypto	cms::builder::tests::test_cms_with_real_dstu_signer	false
+live-dps	prro_crypto	prro_crypto	cms::builder::tests::test_sign_detached_with_content_digest	false
+live-dps	prro_crypto	prro_crypto	cms::builder::tests::test_sign_with_lt_embeds_revocation_values_and_tst	false
+live-dps	prro_crypto	prro_crypto	cms::builder::tests::test_sign_with_tst_embeds_unsigned_attribute	false

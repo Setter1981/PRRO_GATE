@@ -1,0 +1,4 @@
+test-support	prro_crypto	prro_crypto	interop::prro::der::tests::test_extract_from_real_jks_key	false
+test-support	prro_crypto	prro_crypto	interop::prro::der::tests::test_extract_param_d_synthetic	false
+test-support	prro_crypto	prro_crypto	interop::prro::der::tests::test_long_form_length	false
+test-support	prro_crypto	prro_crypto	interop::prro::der::tests::test_read_simple_sequence	false

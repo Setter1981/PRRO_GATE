@@ -1,0 +1,15 @@
+live-dps	prro_sidecar	prro_sidecar	time_utils::tests::kyiv_epoch_dst_fall_back_transition	false
+live-dps	prro_sidecar	prro_sidecar	time_utils::tests::kyiv_epoch_dst_spring_forward_transition	false
+live-dps	prro_sidecar	prro_sidecar	time_utils::tests::kyiv_epoch_is_deterministic	false
+live-dps	prro_sidecar	prro_sidecar	time_utils::tests::kyiv_epoch_matches_python_reference_vectors	false
+live-dps	prro_sidecar	prro_sidecar	time_utils::tests::kyiv_epoch_rejects_invalid_input_not_substitutes_now	false
+live-dps	prro_sidecar	prro_sidecar	time_utils::tests::kyiv_epoch_summer_is_utc_plus_three	false
+live-dps	prro_sidecar	prro_sidecar	time_utils::tests::kyiv_epoch_winter_is_utc_plus_two	false
+live-dps	prro_sidecar	prro_sidecar	time_utils::tests::kyiv_yyyymmddhhmmss_summer	false
+live-dps	prro_sidecar	prro_sidecar	time_utils::tests::kyiv_yyyymmddhhmmss_winter	false
+live-dps	prro_sidecar	prro_sidecar	time_utils::tests::kyiv_yyyymmddhhmmss_year_boundary_summer	false
+live-dps	prro_sidecar	prro_sidecar	time_utils::tests::kyiv_yyyymmddhhmmss_year_boundary_winter	false
+live-dps	prro_sidecar	prro_sidecar	time_utils::tests::parse_accepts_rfc3339_with_explicit_offset	false
+live-dps	prro_sidecar	prro_sidecar	time_utils::tests::parse_accepts_rfc3339_with_z	false
+live-dps	prro_sidecar	prro_sidecar	time_utils::tests::parse_rejects_malformed_input	false
+live-dps	prro_sidecar	prro_sidecar	time_utils::tests::parse_tolerates_bare_iso8601_as_utc	false
