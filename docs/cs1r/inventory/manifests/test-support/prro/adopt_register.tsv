@@ -44,6 +44,7 @@ test-support	prro	prro::adopt_register	the_document_summary_reads_the_shapes_the
 test-support	prro	prro::adopt_register	the_dry_run_lists_every_refusal_and_what_was_not_evaluated	false
 test-support	prro	prro::adopt_register	the_dry_run_reads_everything_and_writes_nothing	false
 test-support	prro	prro::adopt_register	the_dry_run_verdicts_and_exit_codes	false
+test-support	prro	prro::adopt_register	the_dry_run_without_node_state_over_a_ledger_does_not_call_the_shift_closed	false
 test-support	prro	prro::adopt_register	the_first_element_of_a_name_is_read_even_without_attributes	false
 test-support	prro	prro::adopt_register	the_next_z_number_argument_is_checked	false
 test-support	prro	prro::adopt_register	the_operators_next_z_number_raises_the_counter_and_is_never_lowered	false
