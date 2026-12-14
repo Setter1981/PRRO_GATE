@@ -479,6 +479,10 @@ impl Plan {
                 code: Some("SIGNER_CASHIER_MISMATCH"),
                 ..
             } => "refused: not the opener",
+            Plan::Refused {
+                code: Some("CASHIER_SHIFT_OPEN_ELSEWHERE"),
+                ..
+            } => "refused: the cashier's shift is open elsewhere",
             Plan::Refused { code: Some(_), .. } => "refused: the close rule",
             Plan::Refused { code: None, .. } => "refused: Z on a held shift",
             Plan::Drain { halt: None, .. } => "drain taken whole",
@@ -602,7 +606,24 @@ fn plan_doc(
                 };
             }
         }
-        RKind::Open => {}
+        RKind::Open => {
+            // Item 5b — production's offline open guard (`inline::cashier_shift_open_elsewhere`):
+            // an offline register with no active shift of its own refuses, before anything is
+            // minted, a cashier who is the opener of a shift active on another register
+            // (`model.cashier_busy_elsewhere`, set by the lane from the other registers).
+            if offline
+                && model.cashier_busy_elsewhere
+                && matches!(
+                    model.shift_state,
+                    ShiftState::Created | ShiftState::Closed | ShiftState::Error
+                )
+            {
+                return Plan::Refused {
+                    op,
+                    code: Some("CASHIER_SHIFT_OPEN_ELSEWHERE"),
+                };
+            }
+        }
     }
     let wire = (!offline && model.mode == NodeMode::Online && mints(model, &op)).then(|| {
         let dk = DocKind::of(kind);
