@@ -6016,10 +6016,7 @@ async fn s3_step(
         s3.note_boundaries(&boundaries_after);
     }
     if matches!(class, Some(oracle::OpClass::FaultOrRecovery)) {
-        if let Some(hex) = s3.session_hex.clone() {
-            model.session_has_begin = slice3::boundary_issued(ctx, &hex, false).await;
-            model.session_has_end = slice3::boundary_issued(ctx, &hex, true).await;
-        }
+        slice3::resync_session_boundaries(ctx, model, s3).await;
         s3_hand_over_peer_identity(ctx, model).await;
         // The frozen re-sync drops a held shift's drawer; the release can bring it back.
         slice3::HeldShiftDrawer::keep(held_drawer, ctx, model).await;
@@ -7701,6 +7698,15 @@ fn drive_s3_carry(scenario: slice3::Scenario, ops: &[S3Op]) {
 /// Two registers on one App / database: tenant 0 offline (its session, codes), tenant 1 online
 /// (with codes, so it can go offline too), both with the cashier roles.
 fn drive_s3_multi(ops: &[(usize, S3Op)]) {
+    struct TraceOnPanic<'a>(&'a [(usize, S3Op)]);
+    impl Drop for TraceOnPanic<'_> {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                eprintln!("TRACE s3multi n={} ops={:?}", self.0.len(), self.0);
+            }
+        }
+    }
+    let _trace = TraceOnPanic(ops);
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -7793,6 +7799,34 @@ fn slice3_generator_emits_every_new_intent_and_scenario() {
         "go_offline={go_offline} senior={senior} plain={plain}"
     );
     assert_eq!(scenarios.len(), 6, "every scenario drawn: {scenarios:?}");
+}
+
+/// Fuzzer find 2026-12-14 (`harness_slice3_multi_fn`, seed `cc 95a1a950…4565` in
+/// `invariant_fuzzer.slice3.multi.regressions`, the CI of #510; adjudicated: production right, a
+/// model gap). Register 1 (online) goes offline, sells (the session's BEGIN + the sale), drains
+/// clean (+ the session's END) and goes offline AGAIN: a second session with no BEGIN yet.
+/// Register 0 (the offline fixture: its shift open, its session without a BEGIN) then tries an
+/// offline shift open — production mints register 0's BEGIN and refuses `SHIFT_ALREADY_OPEN`, a
+/// fault, so the multi driver re-grounds every bystander. Register 1's re-sync read its boundary
+/// flags through the frozen register-wide read alone (any BEGIN of the register: the FIRST
+/// session's, `ACK`), and the model predicted the next sale without a BEGIN; production's
+/// per-session probe (`inline.rs` `session_begin_state_tx`) finds none for the second session and
+/// mints it — `{1: Ack, 2: Ack, 3: Ack, 4: OfflineLocalAck}` (model) vs `{…, 5: OfflineLocalAck}`
+/// (real). A bystander now re-reads the flags per session (`slice3::resync_session_boundaries`),
+/// as the acting register always did.
+#[test]
+fn regression_s3_multi_bystander_resync_reads_the_begin_of_its_own_session() {
+    drive_s3_multi(&[
+        (1, S3Op::GoOffline),
+        (
+            1,
+            S3Op::Core(Op::OnlineSell(DpsScript(vec![WireResponse::Ack]))),
+        ),
+        (1, S3Op::Core(Op::GoOnline(DpsScript::ack_path()))),
+        (1, S3Op::GoOffline),
+        (0, S3Op::Core(Op::OfflineShiftOpen)),
+        (1, S3Op::Core(Op::OnlineSell(DpsScript::ack_path()))),
+    ]);
 }
 
 /// Item 1 — a second offline session in one shift: its first document mints the session's OWN
@@ -10969,10 +11003,7 @@ async fn reality_drain_halts(
         "reality lane on {label}: the server's tip is the last document it took"
     );
     reg.model.adopt_fault_deferred(&ctx.pool).await;
-    if let Some(hex) = reg.s3.session_hex.clone() {
-        reg.model.session_has_begin = slice3::boundary_issued(ctx, &hex, false).await;
-        reg.model.session_has_end = slice3::boundary_issued(ctx, &hex, true).await;
-    }
+    slice3::resync_session_boundaries(ctx, &mut reg.model, &reg.s3).await;
     let peer_now = as_model_tip(ctx.peer_tip_class().await);
     let peer_saw = ctx.peer_has_seen(ctx.read_seed().await.as_deref());
     reg.model.sync_peer_tip(peer_now, peer_saw);
