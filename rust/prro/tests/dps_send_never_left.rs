@@ -126,7 +126,10 @@ async fn a_relay_that_closes_during_the_tls_handshake_is_a_send_that_never_left(
 
     let (legacy, observation) = channel.send_chk_observed(envelope()).await;
 
-    assert!(accepted.load(Ordering::SeqCst) >= 1, "the relay was reached");
+    assert!(
+        accepted.load(Ordering::SeqCst) >= 1,
+        "the relay was reached"
+    );
     assert!(matches!(legacy, Err(DpsError::Transport(_))), "{legacy:?}");
     assert_eq!(
         cause_of(observation.evidence().kind()),
@@ -163,7 +166,10 @@ async fn the_probe_of_an_https_address_needs_the_tls_handshake() {
     // TCP to the relay succeeds; the TLS handshake does not → not reachable.
     let through_relay = TcpReachability::for_endpoint(&format!("https://{relay}")).unwrap();
     assert!(!through_relay.reachable(timeout).await);
-    assert!(accepted.load(Ordering::SeqCst) >= 1, "the probe went to the relay");
+    assert!(
+        accepted.load(Ordering::SeqCst) >= 1,
+        "the probe went to the relay"
+    );
     assert!(
         !prro::transports::dps::grpc::connection_opens(&format!("https://{relay}"), timeout).await
     );

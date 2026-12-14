@@ -1595,10 +1595,7 @@ pub(crate) const HELD_PROBE_STOPPED_BACKOFF: std::time::Duration =
 /// sell until the hold is resolved), `otherwise` — the five-minute protection of the tax service
 /// from a register that is not stopped. Read from `node_state.mode == STOP_MODE` (the hold's stop
 /// reason itself is not recorded where the backoff is decided).
-fn held_backoff_interval(
-    stopped: bool,
-    otherwise: std::time::Duration,
-) -> std::time::Duration {
+fn held_backoff_interval(stopped: bool, otherwise: std::time::Duration) -> std::time::Duration {
     if stopped {
         HELD_PROBE_STOPPED_BACKOFF
     } else {
@@ -2404,9 +2401,6 @@ mod held_probe_backoff_tests {
             b.is_waiting("4001602958", next_tick),
             "not stopped: the five-minute protection stays"
         );
-        assert!(b.is_waiting(
-            "4001602958",
-            t0 + Duration::from_secs(299)
-        ));
+        assert!(b.is_waiting("4001602958", t0 + Duration::from_secs(299)));
     }
 }

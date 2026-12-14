@@ -1023,7 +1023,10 @@ async fn a_relay_that_accepts_tcp_and_closes_it_is_an_outage_caught_before_anyth
     // With offline codes the SAME request is served offline: the register moved OFFLINE, the
     // receipt issued offline, and not one wire call for it.
     seed_codes(app.db(), 5).await;
-    let outcome = wp.fiscalize(&sale).await.expect("the sale is served offline");
+    let outcome = wp
+        .fiscalize(&sale)
+        .await
+        .expect("the sale is served offline");
     assert_eq!(outcome.document_state, DocState::OfflineLocalAck);
     assert!(outcome.offline.is_some(), "answered as an offline receipt");
     assert_eq!(mode(app.db()).await, "OFFLINE");
