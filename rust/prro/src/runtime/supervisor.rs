@@ -2481,4 +2481,93 @@ mod held_probe_backoff_tests {
         assert!(!b.due(NOT_STOPPED, t0 + Duration::from_secs(299), false));
         assert!(b.due(NOT_STOPPED, t0 + Duration::from_secs(300), false));
     }
+
+    /// A register asked at `t0` whose pass failed locally (`touch`: no outcome to record) counts as
+    /// asked: at the pass ten seconds later — the loop ticks so while another register is stopped —
+    /// it is not due before its minute; the stopped one is.
+    #[test]
+    fn a_register_asked_without_an_outcome_is_not_due_at_the_next_ten_second_pass() {
+        let t0 = tokio::time::Instant::now();
+        let mut b = HeldProbeBackoff::default();
+        b.touch(NOT_STOPPED, t0);
+        b.touch(STOPPED, t0);
+        let pass = t0 + Duration::from_secs(10);
+        assert!(!b.due(NOT_STOPPED, pass, false));
+        assert!(b.due(STOPPED, pass, true));
+    }
+
+    /// A pass over three registers reports "a register was stopped" wherever the stopped one is
+    /// (so the loop waits ten seconds), and "none" when none is (a minute).
+    #[tokio::test]
+    async fn a_pass_reports_a_stopped_register_wherever_it_is_among_three() {
+        use crate::db::models::enums::NodeMode;
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir
+            .path()
+            .join("held.db")
+            .display()
+            .to_string()
+            .replace('\\', "/");
+        let cfg = crate::config::AppConfig::from_toml(&format!(
+            "app_name = \"prro\"\nversion = \"0.1.0\"\n\n[database]\ndb_path = \"{db}\"\n\
+             secure_db_path = \"{db}_secure\"\n\n[admin_ui]\nenabled = false\nlisten = \"127.0.0.1:8443\"\n"
+        ))
+        .unwrap();
+        let app = crate::app::App::boot(cfg).await.unwrap();
+        let dps: std::sync::Arc<dyn crate::transports::dps::channel::DpsChannel> =
+            std::sync::Arc::new(
+                crate::transports::dps::GrpcDpsChannel::connect_lazy(
+                    "http://127.0.0.1:9",
+                    Duration::from_secs(1),
+                )
+                .unwrap(),
+            );
+        // No operator: no register is bound, so a pass reads each one's mode and asks nobody.
+        let registry = crate::runtime::bindings::BindingsRegistry::build_from_db(
+            app.db_secure(),
+            app.db(),
+            dps,
+            &crate::runtime::key_loader::JksOperatorKeyLoader,
+        )
+        .await
+        .unwrap();
+        let fns: Vec<String> = ["4000000101", "4000000102", "4000000103"]
+            .iter()
+            .map(|f| f.to_string())
+            .collect();
+        for f in &fns {
+            sqlx::query(
+                "INSERT INTO node_state (fiscal_number, mode, shift_state, next_lnd) \
+                 VALUES (?, 'ONLINE', 'OPENED', 1)",
+            )
+            .bind(f)
+            .execute(app.db())
+            .await
+            .unwrap();
+        }
+        let (_tx, shutdown) = tokio::sync::watch::channel(false);
+        for (modes, expect_stopped) in [
+            ([NodeMode::Online, NodeMode::StopMode, NodeMode::Online], true),
+            ([NodeMode::StopMode, NodeMode::Online, NodeMode::Online], true),
+            ([NodeMode::Online, NodeMode::Online, NodeMode::Online], false),
+        ] {
+            for (f, mode) in fns.iter().zip(modes) {
+                sqlx::query("UPDATE node_state SET mode = ? WHERE fiscal_number = ?")
+                    .bind(mode.as_str())
+                    .bind(f)
+                    .execute(app.db())
+                    .await
+                    .unwrap();
+            }
+            let mut b = HeldProbeBackoff::default();
+            let stopped = super::held_probe_tick(&app, &registry, &fns, &shutdown, &mut b).await;
+            assert_eq!(stopped, expect_stopped, "{modes:?}");
+            let wait = if expect_stopped { 10 } else { 60 };
+            assert_eq!(
+                super::held_tick_interval(stopped),
+                Duration::from_secs(wait),
+                "{modes:?}"
+            );
+        }
+    }
 }

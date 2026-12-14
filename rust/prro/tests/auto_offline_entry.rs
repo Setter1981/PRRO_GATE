@@ -1708,3 +1708,236 @@ async fn a_crash_after_the_reissue_before_the_original_row_closed_converges_at_b
     assert_eq!(issued_for(pool, &sale.request_id).await, 1);
     assert_eq!(prro::db::invariant_scan::scan(pool).await.unwrap(), vec![]);
 }
+
+/// The replay of the ORIGINAL request while its re-issue is on its way through the drain
+/// (sending, sent, confirming, held for retry): the completed answer the first pass gave — the
+/// re-issue as an offline receipt (its offline number and business time, `issued_offline`), not
+/// the tax service's id the drain may have stamped, never a drift. The original's own document
+/// was online (aborted, no offline number): only the re-issue's own row says how it was issued.
+/// The drain states are put on the re-issue's row directly.
+#[tokio::test]
+async fn the_replay_of_the_original_answers_the_reissue_while_it_drains() {
+    let (relay, _accepted) = accept_and_close_relay().await;
+    let rig = link_rig(&format!("https://{relay}"), &[], true).await;
+    let pool = rig.app.db();
+    seed_codes(pool, 5).await;
+    rig.link.cut.store(true, Ordering::SeqCst);
+    let sale = inbox_row(pool, sell("idem-nl-9")).await;
+    let first = rig.wp.fiscalize(&sale).await.expect("re-issued offline");
+    assert_eq!(inbox_state(pool, &sale.request_id).await, "DONE");
+    let derived = fiscal_documents::reissue_request_id(&sale.request_id);
+    let (code, business_ts): (String, String) = sqlx::query_as(
+        "SELECT offline_dps_code, business_ts FROM fiscal_documents WHERE request_id = ?",
+    )
+    .bind(&derived[..])
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        first.offline.as_ref().and_then(|o| o.fiscal_no.as_deref()),
+        Some(code.as_str())
+    );
+
+    for state in ["SENDING", "SENT", "KVT1", "KVT2", "ERROR_RETRYABLE"] {
+        sqlx::query(
+            "UPDATE fiscal_documents SET state = ?, server_fiscal_no = 'DPS-DRAINED' \
+             WHERE request_id = ?",
+        )
+        .bind(state)
+        .bind(&derived[..])
+        .execute(pool)
+        .await
+        .unwrap();
+        match replay(pool, sell("idem-nl-9")).await {
+            ReplayResolution::Completed(r) => {
+                assert!(r.issued_offline, "{state}: {r:?}");
+                assert_eq!(r.document_state, "OFFLINE_LOCAL_ACK", "{state}");
+                assert_eq!(r.document_id, hex(first.document_id.as_bytes()), "{state}");
+                assert_eq!(r.fiscal_id.as_deref(), Some(code.as_str()), "{state}");
+                assert_eq!(r.fiscal_ts.as_deref(), Some(business_ts.as_str()), "{state}");
+                assert_eq!(r.sale_total_kopecks, TOTAL_KOP as u64, "{state}");
+            }
+            other => panic!("{state}: the replay must answer the re-issue, got {other:?}"),
+        }
+    }
+}
+
+/// A tax service that accepts every document (ids `SFN-0`, `SFN-1`, …; `lastChk` answers the
+/// last one, confirmed) and reports the register online: enough for a shift open, a drain and the
+/// return online. Once `cut`, every send goes through `wire` (the relay).
+struct AcceptingLink {
+    wire: GrpcDpsChannel,
+    cut: std::sync::atomic::AtomicBool,
+    accepted: AtomicUsize,
+    last: Mutex<Option<String>>,
+}
+
+#[async_trait]
+impl DpsChannel for AcceptingLink {
+    async fn send_chk(&self, e: CheckEnvelope) -> Result<CheckAck, DpsError> {
+        if self.cut.load(Ordering::SeqCst) {
+            return self.wire.send_chk(e).await;
+        }
+        let id = format!("SFN-{}", self.accepted.fetch_add(1, Ordering::SeqCst));
+        *self.last.lock().unwrap() = Some(id.clone());
+        Ok(CheckAck {
+            id,
+            id_sign: vec![],
+            data_sign: vec![],
+        })
+    }
+    async fn send_chk_observed(
+        &self,
+        e: CheckEnvelope,
+    ) -> (Result<CheckAck, DpsError>, RawSendObservation) {
+        if self.cut.load(Ordering::SeqCst) {
+            return self.wire.send_chk_observed(e).await;
+        }
+        prro::transports::dps::dto::scripted_observation(self.send_chk(e).await)
+    }
+    async fn last_chk(&self, _: &CheckSignBlob) -> Result<CheckAck, DpsError> {
+        match self.last.lock().unwrap().clone() {
+            Some(id) => Ok(CheckAck {
+                id,
+                id_sign: vec![],
+                data_sign: vec![0xDE; 64],
+            }),
+            None => Err(DpsError::Transport("nothing accepted yet".into())),
+        }
+    }
+    async fn ping(&self, _: CheckEnvelope) -> Result<CheckAck, DpsError> {
+        Err(DpsError::Transport("ping is not exercised here".into()))
+    }
+    async fn status_rro(&self, _: &CheckSignBlob) -> Result<StatusSnapshot, DpsError> {
+        Ok(StatusSnapshot {
+            open_shift: true,
+            online: true,
+            last_signer: "stub".into(),
+        })
+    }
+    async fn info_rro(&self, _: &CheckSignBlob) -> Result<RroInfo, DpsError> {
+        Err(DpsError::Transport("no operator list here".into()))
+    }
+    async fn ask_offline_codes(&self, _: CheckEnvelope) -> Result<OfflineCodesResponse, DpsError> {
+        Err(DpsError::Transport("codes are seeded here".into()))
+    }
+}
+
+/// Two sales in a row on one register whose sends never left, the register back online between
+/// them (its first re-issue drained): both are re-issued offline, each under its own derived
+/// request id — two offline receipts, each the answer of its own original.
+#[tokio::test]
+async fn two_never_left_sales_in_a_row_are_two_reissues_under_their_own_ids() {
+    let (relay, _accepted) = accept_and_close_relay().await;
+    let app = boot_app().await;
+    let link = Arc::new(AcceptingLink {
+        wire: GrpcDpsChannel::connect_lazy(&format!("https://{relay}"), Duration::from_secs(5))
+            .unwrap(),
+        cut: std::sync::atomic::AtomicBool::new(false),
+        accepted: AtomicUsize::new(0),
+        last: Mutex::new(None),
+    });
+    let registry = build_registry(&app, link.clone()).await;
+    seed_boot_baseline(app.db()).await;
+    let wp: Arc<dyn WritePathEntry> = Arc::new(
+        InlineWritePath::new_with_clock(
+            app.clone(),
+            Arc::new(registry),
+            Arc::new(FixedClock::from_rfc3339(CLOCK_FRESH)),
+        )
+        .with_reachability(Probe::always(true)),
+    );
+    let pool = app.db();
+    let opened = drive(
+        &*wp,
+        pool,
+        entry("SHIFT_OPEN", SHIFT_OPEN_PAYLOAD, "idem-nl2-OPEN", None),
+    )
+    .await
+    .expect("online SHIFT_OPEN");
+    assert_eq!(opened.document_state, DocState::Ack);
+    seed_codes(pool, 10).await;
+
+    // The first: never left, re-issued offline.
+    link.cut.store(true, Ordering::SeqCst);
+    let sale1 = inbox_row(pool, sell("idem-nl2-1")).await;
+    let first = wp.fiscalize(&sale1).await.expect("the first is re-issued");
+    assert_eq!(first.document_state, DocState::OfflineLocalAck);
+    assert_eq!(mode(pool).await, "OFFLINE");
+
+    // The link is back: the return online drains the session (the first re-issue with it).
+    link.cut.store(false, Ordering::SeqCst);
+    let fn_sign = CheckSignBlob(vec![0xAB, 0xCD]);
+    prro::services::offline_sync::return_online_probe::run_tick_for_fn(
+        pool,
+        &*link,
+        FN,
+        &fn_sign,
+    )
+    .await
+    .expect("probe tick");
+    let ctx = FixtureLoader
+        .load(CASHIER, Path::new("/tmp/k1.dat"), b"secret1")
+        .await
+        .unwrap();
+    let view = prro::services::reconciliation::runtime::RuntimeView {
+        dps: &*link,
+        signing_ctx: &ctx,
+        fn_sign: &fn_sign,
+    };
+    for tick in 0..3 {
+        app.drain_offline_backlog_scheduled(FN, &view)
+            .await
+            .unwrap_or_else(|e| panic!("drain tick {tick}: {e:?}"));
+        app.converge_online_for_fn(FN, &view)
+            .await
+            .unwrap_or_else(|e| panic!("convergence tick {tick}: {e:?}"));
+        if mode(pool).await == "ONLINE" {
+            break;
+        }
+    }
+    assert_eq!(mode(pool).await, "ONLINE", "the register is back online");
+
+    // The second: never left either, re-issued offline under ITS derived id.
+    link.cut.store(true, Ordering::SeqCst);
+    let sale2 = inbox_row(pool, sell("idem-nl2-2")).await;
+    let second = wp.fiscalize(&sale2).await.expect("the second is re-issued");
+    assert_eq!(second.document_state, DocState::OfflineLocalAck);
+
+    let (d1, d2) = (
+        fiscal_documents::reissue_request_id(&sale1.request_id),
+        fiscal_documents::reissue_request_id(&sale2.request_id),
+    );
+    assert_ne!(d1, d2);
+    for (original, derived) in [(&sale1, d1), (&sale2, d2)] {
+        assert_eq!(
+            doc_state_of(pool, &original.request_id).await.as_deref(),
+            Some("ABORTED")
+        );
+        assert_eq!(inbox_state(pool, &original.request_id).await, "DONE");
+        assert!(doc_state_of(pool, &derived).await.is_some());
+        assert_eq!(issued_for(pool, &original.request_id).await, 1);
+    }
+    let offline_sales: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM fiscal_documents WHERE doc_type = 'SELL' \
+         AND offline_fiscal_no IS NOT NULL AND state NOT IN ('ABORTED','REJECTED','CANCELLED')",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(offline_sales, 2, "two offline receipts");
+    assert_eq!(audit(pool, "SEND_NEVER_LEFT_REISSUED").await.len(), 2);
+    let mut answered = Vec::new();
+    for idem in ["idem-nl2-1", "idem-nl2-2"] {
+        match replay(pool, sell(idem)).await {
+            ReplayResolution::Completed(r) => {
+                assert!(r.issued_offline, "{idem}: {r:?}");
+                answered.push(r.document_id);
+            }
+            other => panic!("{idem}: the replay must answer its re-issue, got {other:?}"),
+        }
+    }
+    assert_eq!(answered[0], hex(first.document_id.as_bytes()));
+    assert_eq!(answered[1], hex(second.document_id.as_bytes()));
+    assert_ne!(answered[0], answered[1]);
+}

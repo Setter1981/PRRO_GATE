@@ -2836,3 +2836,33 @@ pub async fn reset_consecutive_holds_tx(
             .await?;
     Ok(res.rows_affected() == 1)
 }
+
+#[cfg(test)]
+mod reissue_identity_tests {
+    use super::{reissue_idempotency_key, reissue_request_id, REISSUE_IDEMPOTENCY_KEY_PREFIX};
+
+    /// The request id of a re-issue: the same for the same original (a crash meets it again),
+    /// another for another original, never the original's own.
+    #[test]
+    fn the_reissue_request_id_is_deterministic_per_original_and_not_the_original() {
+        let a = [7u8; 16];
+        let b = [8u8; 16];
+        assert_eq!(reissue_request_id(&a), reissue_request_id(&a));
+        assert_ne!(reissue_request_id(&a), reissue_request_id(&b));
+        assert_ne!(reissue_request_id(&a), a);
+        assert_ne!(reissue_request_id(&b), b);
+    }
+
+    /// The idempotency key of a re-issue: the reserved prefix, then the original's hex; one key
+    /// per original.
+    #[test]
+    fn the_reissue_key_is_the_reserved_prefix_then_the_originals_hex() {
+        let a = [0xabu8; 16];
+        let b = [0x01u8; 16];
+        let key = reissue_idempotency_key(&a);
+        assert!(key.starts_with(REISSUE_IDEMPOTENCY_KEY_PREFIX), "{key}");
+        assert!(key.ends_with(&"ab".repeat(16)), "{key}");
+        assert_eq!(key.len(), REISSUE_IDEMPOTENCY_KEY_PREFIX.len() + 32);
+        assert_ne!(key, reissue_idempotency_key(&b));
+    }
+}
