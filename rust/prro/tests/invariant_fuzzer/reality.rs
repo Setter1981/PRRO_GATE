@@ -452,6 +452,26 @@ pub enum Plan {
     Skip(&'static str),
 }
 
+impl Plan {
+    /// A short name of what the step does, for the lane's coverage pin.
+    pub fn label(&self) -> &'static str {
+        match self {
+            Plan::Core { wire: Some((_, _, Some(_))), .. } => "online document the server refuses",
+            Plan::Core { wire: Some(_), .. } => "online document the server takes",
+            Plan::Core { op: S3Op::GoOffline, .. } => "go offline",
+            Plan::Core { kind: Some(_), .. } => "offline or locally decided document",
+            Plan::Core { .. } => "go online, nothing to send",
+            Plan::Refused { code: Some("SIGNER_CASHIER_MISMATCH"), .. } => "refused: not the opener",
+            Plan::Refused { code: Some(_), .. } => "refused: the close rule",
+            Plan::Refused { code: None, .. } => "refused: Z on a held shift",
+            Plan::Drain { halt: None, .. } => "drain taken whole",
+            Plan::Drain { halt: Some((0, _)), .. } => "drain refused at its head",
+            Plan::Drain { .. } => "drain refused part-way",
+            Plan::Skip(_) => "skipped composite",
+        }
+    }
+}
+
 fn core_op(kind: RKind, offline: bool) -> Op {
     let ack = DpsScript::ack_path;
     match (kind, offline) {

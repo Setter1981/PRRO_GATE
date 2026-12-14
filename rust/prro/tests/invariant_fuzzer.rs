@@ -10355,6 +10355,8 @@ struct RealityReg {
 struct RealityRun {
     regs: Vec<RealityReg>,
     refusals: Vec<String>,
+    /// Every step's plan, by [`reality::Plan::label`].
+    plans: Vec<&'static str>,
 }
 
 /// The register count of the generative lane: 3 (operator decision), `REALITY_REGISTERS` for a
@@ -10446,6 +10448,7 @@ async fn run_reality(case: &reality::RealityCase, n: usize) -> RealityRun {
     let (mut regs, mut world, book) = reality_fixture(n, &case.0).await;
     let mut st = CrashState::default();
     let mut refusals = Vec::new();
+    let mut plans = Vec::new();
     for op in &case.1 {
         let r = op.reg(n);
         let mut bystanders = Vec::with_capacity(n);
@@ -10454,7 +10457,8 @@ async fn run_reality(case: &reality::RealityCase, n: usize) -> RealityRun {
                 bystanders.push((j, reg.ctx.observed_doc_count().await));
             }
         }
-        reality_step(&mut regs[r], &mut world, &book, r, op, &mut st, &mut refusals).await;
+        let plan = reality_step(&mut regs[r], &mut world, &book, r, op, &mut st, &mut refusals).await;
+        plans.push(plan);
         for (j, before) in bystanders {
             assert_eq!(
                 regs[j].ctx.observed_doc_count().await,
@@ -10476,7 +10480,11 @@ async fn run_reality(case: &reality::RealityCase, n: usize) -> RealityRun {
         any_artifact |= matches!(verdict, TerminalVerdict::ArtifactNoResend);
     }
     terminal_scan(&regs[0].ctx.pool, any_artifact).await;
-    RealityRun { regs, refusals }
+    RealityRun {
+        regs,
+        refusals,
+        plans,
+    }
 }
 
 /// ONE reality step: the acting cashier and key, the model's plan (the gateway's own refusals and
@@ -10491,7 +10499,7 @@ async fn reality_step(
     op: &reality::ROp,
     st: &mut CrashState,
     log: &mut Vec<String>,
-) {
+) -> &'static str {
     let who = match op {
         reality::ROp::Doc { who, .. } => reg.real.resolve(*who),
         _ => reg.real.primary.to_string(),
@@ -10510,7 +10518,7 @@ async fn reality_step(
         "reality lane: refusals given outside any step: {stale:?}"
     );
     let expected: Vec<String> = match &plan {
-        reality::Plan::Skip(_) => return,
+        reality::Plan::Skip(_) => return plan.label(),
         reality::Plan::Refused { op, code } => {
             reality_refused(reg, op, *code, st, &label).await;
             Vec::new()
@@ -10583,6 +10591,7 @@ async fn reality_step(
          (right)"
     );
     log.extend(got);
+    plan.label()
 }
 
 /// A step the gateway refuses before anything is minted (#514's signer check, the shift-close
@@ -10766,6 +10775,50 @@ fn reality_generator_emits_every_step_and_start() {
         }
     }
     assert_eq!(seen.len(), 12, "every step and start drawn: {seen:?}");
+}
+
+/// The generative lane meets what it exists for: within a deterministic batch of cases the
+/// server's cross-register refusal and its one-signer refusal (the E40 lock) both happen, and
+/// the gateway's own refusals and whole drains are planned (a lane that never meets a rule gives
+/// its prediction no teeth).
+#[test]
+fn reality_lane_meets_the_servers_refusals_and_the_gateways() {
+    let mut runner = TestRunner::deterministic();
+    let strat = reality::case();
+    let mut refusals: std::collections::BTreeMap<String, usize> = Default::default();
+    let mut plans: std::collections::BTreeMap<&'static str, usize> = Default::default();
+    s3_rt().block_on(async {
+        for _ in 0..128 {
+            let case = strat.new_tree(&mut runner).unwrap().current();
+            let run = run_reality(&case, 3).await;
+            for r in run.refusals {
+                let key = r
+                    .split(" fn ")
+                    .next()
+                    .unwrap_or_default()
+                    .to_string();
+                *refusals.entry(key).or_default() += 1;
+            }
+            for p in run.plans {
+                *plans.entry(p).or_default() += 1;
+            }
+        }
+    });
+    eprintln!("TRACE reality lane coverage: refusals {refusals:?} plans {plans:?}");
+    let met = |k: &str| refusals.keys().any(|r| r.contains(k));
+    assert!(
+        met("this key opens a shift on another device")
+            && met("there can be only one signatory within a shift")
+            && [
+                "refused: not the opener",
+                "refused: the close rule",
+                "drain taken whole",
+                "online document the server refuses",
+            ]
+            .iter()
+            .all(|p| plans.contains_key(p)),
+        "the reality lane's batch met refusals {refusals:?} and plans {plans:?}"
+    );
 }
 
 /// E40 through the gateway — KNOWN DEFECT, pinned as the server behaves (see
