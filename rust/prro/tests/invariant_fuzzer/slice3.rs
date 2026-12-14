@@ -26,6 +26,8 @@
 //! model logic for them lives in [`S3Model`] (which moves the frozen `RefModel`'s public fields,
 //! exactly as a model arm would), and their interpreter arms live here, driving production through
 //! the same tax-service stub the interpreter builds (`ScriptedDps::twin_for`).
+//! (Released 2026-12-13, operator decision: `model.rs` and `interp.rs` are no longer frozen —
+//! `docs/cs1r/pins/post_cs1_released.tsv` — so new ops may now go into them directly.)
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;

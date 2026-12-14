@@ -654,6 +654,7 @@ fn reprint_refused(fiscal_number: &str, e: &PrintBlockError) -> Response {
         error_code: error_code.to_string(),
         error_message: format!("nothing printed: {}", e.code()),
         config_drift: false,
+        other_fiscal_number: None,
     };
     let wrapped = WithPrint {
         answer: &body,
@@ -895,6 +896,7 @@ fn adapter_error(status: StatusCode, error_code: &str, error_message: String) ->
         error_code: error_code.to_string(),
         error_message,
         config_drift: false,
+        other_fiscal_number: None,
     };
     (status, Json(body)).into_response()
 }

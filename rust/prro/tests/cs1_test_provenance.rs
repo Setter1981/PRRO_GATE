@@ -12,10 +12,11 @@
 //! ## Two legs
 //! 1. **Immutable provenance leg** — `f2c17b1` blob vs `f2628ba` blob. This is
 //!    the frozen historical proof; it writes the classification artifact record.
-//! 2. **Live-drift / teeth leg** — `f2c17b1` blob vs the WORKING-TREE file (which
-//!    at rest == `f2628ba` for 78 files; `invariant_fuzzer/model.rs` carries a
-//!    post-CS-1 oracle-fix and is compared against its `f2628ba` blob instead).
-//!    A teeth mutation to a live file makes THIS leg RED (RP-R1-2).
+//! 2. **Live-drift / teeth leg** — the WORKING-TREE file vs its pinned canonical
+//!    fingerprint (CS-1R5). A teeth mutation to a live file makes THIS leg RED
+//!    (RP-R1-2). A file RELEASED in `docs/cs1r/pins/post_cs1_released.tsv` (the
+//!    fuzzer's `model.rs` + `interp.rs`, operator decision 2026-12-13) is skipped by
+//!    this leg only — leg 1 still checks it.
 //!
 //! ## Teeth (spec §4 R1.1 — each → RED)
 //! swap two same-type `.bind` · change a SQL literal · change a fixture value ·
@@ -27,13 +28,14 @@
 #[path = "support/cs1_provenance.rs"]
 mod prov;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use prov::{
     canonical_fingerprint, canonical_fingerprints, extract_sqlx_sigs, git_hash_object, git_show,
     manual_residual_fingerprint, manual_residual_fingerprint_pin, manual_ruling_files,
-    normalize_source, post_cs1_carveout, repo_root, BASE_SHA, CANONICAL_FINGERPRINTS_FILE,
-    CANONICAL_PIN_DIR, HEAD_SHA, MANUAL_RESIDUAL_FINGERPRINT_FILE,
+    normalize_source, post_cs1_carveout, post_cs1_released, release_violations, repo_root,
+    BASE_SHA, CANONICAL_FINGERPRINTS_FILE, CANONICAL_PIN_DIR, HEAD_SHA,
+    MANUAL_RESIDUAL_FINGERPRINT_FILE,
 };
 
 // CS-1R3 A2 — the pinned EXACT residual fingerprint of the sole manual-ruling file
@@ -279,6 +281,12 @@ fn cs1_immutable_provenance_base_vs_head() {
 /// One contract change is adjudicated in `canonical_fingerprint`'s doc: the decode
 /// type is now hashed verbatim instead of going through the non-transitive
 /// empty-is-wildcard rule — strictly stricter, never weaker.
+///
+/// Operator decision 2026-12-13: a file RELEASED in the code-owner-gated DATA file
+/// `docs/cs1r/pins/post_cs1_released.tsv` (the fuzzer's `model.rs` + `interp.rs`) is
+/// SKIPPED by this leg — no fingerprint, no carve-out; it changes in ordinary PRs. The
+/// release rules (`release_violations`) are checked here, and exactly the released
+/// files may be skipped. LEG 1 still checks every one of the 79.
 #[test]
 fn cs1_live_drift_base_vs_worktree() {
     let root = repo_root();
@@ -286,25 +294,90 @@ fn cs1_live_drift_base_vs_worktree() {
     // The carve-out pin is a WORKTREE BLOB hash (`git hash-object`), which is
     // already content-addressed and never depended on reachability.
     let carveout = post_cs1_carveout();
-    let approved: std::collections::BTreeMap<&str, &str> = carveout
+    let released = post_cs1_released();
+    let pinned = canonical_fingerprints();
+    let report = live_drift(
+        CS1_MODIFIED_FILES,
+        &carveout,
+        &released,
+        &pinned,
+        &|path| {
+            let abs = root.join(path);
+            std::fs::read_to_string(&abs)
+                .unwrap_or_else(|e| panic!("read worktree file {}: {e}", abs.display()))
+        },
+        &|path| git_hash_object(&root, &root.join(path)),
+        &|path| root.join(path).is_file(),
+    );
+
+    assert!(
+        report.failures.is_empty(),
+        "live-drift (canonical fingerprints + release rules) failures — a CS-1 test file \
+         diverged from its pinned canonical form beyond the whitelisted transforms, or a \
+         release row breaks its rules:\n{}",
+        report.failures.join("\n\n")
+    );
+    // Exactly the released files are skipped: a skip wider than the decided list would
+    // silently stop pinning frozen files.
+    assert_eq!(
+        report.skipped,
+        released.len(),
+        "the live-drift leg must skip exactly the released files"
+    );
+    assert_eq!(
+        report.checked + report.skipped,
+        79,
+        "every frozen file must have been fingerprinted or released"
+    );
+}
+
+/// What LEG 2 concluded over a set of frozen files.
+struct LiveDrift {
+    failures: Vec<String>,
+    /// Files compared with their pinned canonical fingerprint.
+    checked: usize,
+    /// Released files the leg skipped.
+    skipped: usize,
+}
+
+/// LEG 2's body, pure over its inputs: the real leg passes the working tree and the
+/// committed pins, the `release_*` tests pass synthetic ones. `read`, `blob_sha` and
+/// `exists` take a repo-relative path.
+fn live_drift(
+    frozen: &[&str],
+    carveout: &[(String, String)],
+    released: &[(String, String)],
+    pinned: &BTreeMap<String, (String, String)>,
+    read: &dyn Fn(&str) -> String,
+    blob_sha: &dyn Fn(&str) -> String,
+    exists: &dyn Fn(&str) -> bool,
+) -> LiveDrift {
+    let approved: BTreeMap<&str, &str> = carveout
         .iter()
         .map(|(p, sha)| (p.as_str(), sha.as_str()))
         .collect();
-    let pinned = canonical_fingerprints();
-    let mut failures: Vec<String> = Vec::new();
+    let released_paths: BTreeSet<&str> = released.iter().map(|(p, _)| p.as_str()).collect();
+    // The release rules first: a released path names an existing frozen file and has
+    // neither a carve-out row nor a fingerprint row (one mechanism per file).
+    let mut failures: Vec<String> = release_violations(frozen, released, carveout, pinned, exists);
     let mut checked = 0usize;
+    let mut skipped = 0usize;
 
-    for path in CS1_MODIFIED_FILES {
-        let abs = root.join(path);
-        let src = std::fs::read_to_string(&abs)
-            .unwrap_or_else(|e| panic!("read worktree file {}: {e}", abs.display()));
+    for path in frozen {
+        // Operator decision 2026-12-13 — a RELEASED file is not pinned by this leg;
+        // the immutable leg still checks its CS-1 endpoints.
+        if released_paths.contains(path) {
+            skipped += 1;
+            continue;
+        }
+        let src = read(path);
 
         if let Some(&approved_sha) = approved.get(path) {
             // A carved-out file carries an APPROVED post-CS-1 delta. The worktree
             // MUST equal the pinned blob exactly — any FURTHER drift (a mutation
             // smuggled in) is RED. A future legitimate change re-pins the
             // carve-out SHA with an artifact note.
-            let live_sha = git_hash_object(&root, &abs);
+            let live_sha = blob_sha(path);
             if live_sha != approved_sha {
                 failures.push(format!(
                     "{path}: worktree drifted from the APPROVED post-CS-1 blob. Any change to \
@@ -349,7 +422,7 @@ fn cs1_live_drift_base_vs_worktree() {
 
     // Totality: every pinned row must correspond to a frozen file, so a stale row
     // (a file dropped from the set) cannot sit in the manifest unnoticed.
-    let frozen: std::collections::BTreeSet<&str> = CS1_MODIFIED_FILES.iter().copied().collect();
+    let frozen: BTreeSet<&str> = frozen.iter().copied().collect();
     for path in pinned.keys() {
         if !frozen.contains(path.as_str()) {
             failures.push(format!(
@@ -359,15 +432,211 @@ fn cs1_live_drift_base_vs_worktree() {
         }
     }
 
+    LiveDrift {
+        failures,
+        checked,
+        skipped,
+    }
+}
+
+// ─── Operator decision 2026-12-13: the release rules, on synthetic inputs ───
+//
+// The same `live_drift` body the real leg runs, over an in-memory tree, so each rule
+// is proven without touching a real frozen file.
+
+const REL_A: &str = "rust/prro/tests/released_a.rs";
+const FRZ_B: &str = "rust/prro/tests/frozen_b.rs";
+const OUTSIDE_C: &str = "rust/prro/tests/never_frozen_c.rs";
+const SRC_A: &str = "fn a() { let x = 1; assert_eq!(x, 1); }";
+const SRC_B: &str =
+    "fn b(p: P) { sqlx::query(\"SELECT 1 FROM t WHERE id = ?\").bind(7).execute(p); }";
+
+/// The one edit both (a) and (b) make: an added doc-comment line. `syn` keeps a doc
+/// comment as an attribute, so — unlike a plain `//` line — it changes the canonical
+/// AST, and a frozen file carrying it is RED.
+fn with_added_doc_line(src: &str) -> String {
+    format!("/// an added line\n{src}")
+}
+
+fn decided(paths: &[&str]) -> Vec<(String, String)> {
+    paths
+        .iter()
+        .map(|p| (p.to_string(), "decision".to_string()))
+        .collect()
+}
+
+fn pins_of(files: &[(&str, &str)]) -> BTreeMap<String, (String, String)> {
+    files
+        .iter()
+        .map(|(p, src)| {
+            let fp = canonical_fingerprint(src).expect("synthetic source parses");
+            (p.to_string(), fp)
+        })
+        .collect()
+}
+
+fn live_drift_over(
+    tree: &[(&str, String)],
+    frozen: &[&str],
+    carveout: &[(String, String)],
+    released: &[(String, String)],
+    pinned: &BTreeMap<String, (String, String)>,
+) -> LiveDrift {
+    let files: BTreeMap<String, String> = tree
+        .iter()
+        .map(|(p, src)| (p.to_string(), src.clone()))
+        .collect();
+    live_drift(
+        frozen,
+        carveout,
+        released,
+        pinned,
+        &|p| {
+            files
+                .get(p)
+                .cloned()
+                .unwrap_or_else(|| panic!("synthetic tree has no {p}"))
+        },
+        &|p| format!("blob:{}", files.get(p).map(String::len).unwrap_or(0)),
+        &|p| files.contains_key(p),
+    )
+}
+
+/// (a) An edit to a RELEASED file leaves the leg green: the file is skipped, not
+/// compared. Canary: drop the release skip in `live_drift` → RED (the released file
+/// has no fingerprint row).
+#[test]
+fn release_edit_to_released_file_stays_green() {
+    let tree = [
+        (REL_A, with_added_doc_line(SRC_A)),
+        (FRZ_B, SRC_B.to_string()),
+    ];
+    let r = live_drift_over(
+        &tree,
+        &[REL_A, FRZ_B],
+        &[],
+        &decided(&[REL_A]),
+        &pins_of(&[(FRZ_B, SRC_B)]),
+    );
     assert!(
-        failures.is_empty(),
-        "live-drift (canonical fingerprints) failures — a CS-1 test file diverged from its \
-         pinned canonical form beyond the whitelisted transforms:\n{}",
-        failures.join("\n\n")
+        r.failures.is_empty(),
+        "an edit to a released file must not be RED:\n{}",
+        r.failures.join("\n\n")
     );
     assert_eq!(
-        checked, 79,
-        "every frozen file must have been fingerprinted"
+        (r.checked, r.skipped),
+        (1, 1),
+        "the frozen file is compared, the released one skipped"
+    );
+}
+
+/// (b) The SAME edit to a frozen file that is NOT released is still RED. Canary: make
+/// `live_drift` skip every file → no failure → RED.
+#[test]
+fn release_same_edit_to_frozen_file_is_still_red() {
+    let tree = [
+        (REL_A, SRC_A.to_string()),
+        (FRZ_B, with_added_doc_line(SRC_B)),
+    ];
+    let r = live_drift_over(
+        &tree,
+        &[REL_A, FRZ_B],
+        &[],
+        &decided(&[REL_A]),
+        &pins_of(&[(FRZ_B, SRC_B)]),
+    );
+    let ast_red = r
+        .failures
+        .iter()
+        .filter(|f| f.starts_with(FRZ_B) && f.contains("CANONICAL AST fingerprint diverged"))
+        .count();
+    assert_eq!(
+        (r.failures.len(), ast_red),
+        (1, 1),
+        "exactly the edited frozen file must be RED:\n{}",
+        r.failures.join("\n\n")
+    );
+}
+
+/// (c) A released file that still has a carve-out row, or a fingerprint row, is RED —
+/// one mechanism per file. Canary: drop both checks in `release_violations` → RED.
+#[test]
+fn release_with_carveout_or_fingerprint_row_is_red() {
+    let tree = [(REL_A, SRC_A.to_string()), (FRZ_B, SRC_B.to_string())];
+    let frozen = [REL_A, FRZ_B];
+    let released = decided(&[REL_A]);
+    let carved = live_drift_over(
+        &tree,
+        &frozen,
+        &[(REL_A.to_string(), "0".repeat(40))],
+        &released,
+        &pins_of(&[(FRZ_B, SRC_B)]),
+    );
+    let pinned = live_drift_over(
+        &tree,
+        &frozen,
+        &[],
+        &released,
+        &pins_of(&[(REL_A, SRC_A), (FRZ_B, SRC_B)]),
+    );
+    let hits = |r: &LiveDrift, what: &str| {
+        r.failures
+            .iter()
+            .filter(|f| f.starts_with(REL_A) && f.contains(what))
+            .count()
+    };
+    assert_eq!(
+        [
+            (carved.failures.len(), hits(&carved, "carved out")),
+            (pinned.failures.len(), hits(&pinned, "still pinned")),
+        ],
+        [(1, 1), (1, 1)],
+        "a released file with a carve-out row / a fingerprint row must be RED:\n{:?}\n{:?}",
+        carved.failures,
+        pinned.failures
+    );
+}
+
+/// (d) A released row must name an EXISTING FROZEN file: a path outside the frozen set
+/// (a typo, or a file never frozen) and a frozen file that is gone are both RED.
+/// Canary: drop both checks in `release_violations` → RED.
+#[test]
+fn release_row_must_name_an_existing_frozen_file() {
+    let frozen = [REL_A, FRZ_B];
+    let pins = pins_of(&[(FRZ_B, SRC_B)]);
+    // A file that exists but was never frozen.
+    let outside = live_drift_over(
+        &[
+            (REL_A, SRC_A.to_string()),
+            (FRZ_B, SRC_B.to_string()),
+            (OUTSIDE_C, SRC_A.to_string()),
+        ],
+        &frozen,
+        &[],
+        &decided(&[REL_A, OUTSIDE_C]),
+        &pins,
+    );
+    // A frozen, released file that is gone from the tree.
+    let missing = live_drift_over(
+        &[(FRZ_B, SRC_B.to_string())],
+        &frozen,
+        &[],
+        &decided(&[REL_A]),
+        &pins,
+    );
+    let hits = |r: &LiveDrift, what: &str| r.failures.iter().filter(|f| f.contains(what)).count();
+    assert_eq!(
+        [
+            (
+                outside.failures.len(),
+                hits(&outside, "is NOT one of the frozen CS-1 files")
+            ),
+            (missing.failures.len(), hits(&missing, "does not exist")),
+        ],
+        [(1, 1), (1, 1)],
+        "a released row naming a non-frozen / non-existent file must be RED:\n{:?}\n{:?}",
+        outside.failures,
+        missing.failures
     );
 }
 
@@ -642,8 +911,13 @@ fn first_token_divergence(a: &str, b: &str) -> String {
 #[ignore = "human-run mint: regenerates docs/cs1r/pins/cs1_canonical_fingerprints.tsv"]
 fn mint_canonical_fingerprints() {
     let root = repo_root();
+    // A RELEASED file has no row (operator decision 2026-12-13); a row for it is RED.
+    let released: BTreeSet<String> = post_cs1_released().into_iter().map(|(p, _)| p).collect();
     let mut rows: Vec<String> = Vec::new();
     for path in CS1_MODIFIED_FILES {
+        if released.contains(*path) {
+            continue;
+        }
         let src =
             std::fs::read_to_string(root.join(path)).unwrap_or_else(|e| panic!("read {path}: {e}"));
         let (ast, sqlx) =
@@ -676,6 +950,9 @@ fn mint_canonical_fingerprints() {
 # RE-MINT is legitimate ONLY for an adjudicated change to a frozen file, and the PR must say what
 # changed and why — exactly the discipline the old one-line re-anchor carried. A bulk re-mint with
 # no written rationale is the failure mode to watch for: prefer one re-mint per adjudicated change.
+#
+# A RELEASED file (docs/cs1r/pins/post_cs1_released.tsv) has NO row here: the live-drift leg does
+# not pin it, and a row for it is an error. The immutable f2c17b1..f2628ba leg still checks it.
 ";
     let body = rows.join("\n");
     let out = format!("{header}{body}\n");
@@ -683,7 +960,7 @@ fn mint_canonical_fingerprints() {
     std::fs::write(&dest, out).unwrap_or_else(|e| panic!("write {}: {e}", dest.display()));
     eprintln!(
         "minted {} canonical fingerprints -> {}",
-        CS1_MODIFIED_FILES.len(),
+        rows.len(),
         dest.display()
     );
 }

@@ -558,8 +558,8 @@ pub struct SqlxSig {
 /// read those files at test time (the tests already read committed blobs / worktree
 /// files, so file I/O is in-scope).
 ///
-/// **CS-1R4 pin-loader hardening (auditor finding-7).** These are the ONLY two pin
-/// files, and each name is a COMPILE-TIME constant joined to `repo_root()` by
+/// **CS-1R4 pin-loader hardening (auditor finding-7).** These are the ONLY pin
+/// files (the released-file list joined them 2026-12-13), and each name is a COMPILE-TIME constant joined to `repo_root()` by
 /// [`pin_path`] — there is NO directory scan, NO glob, NO env-var override, and NO
 /// per-directory discovery. A second pin file placed ANYWHERE else in the tree is
 /// simply never read (it is not on this fixed list), so it cannot shadow or override
@@ -574,6 +574,10 @@ pub struct SqlxSig {
 /// longer asserts SQL-byte identity, so there is no diff↔set to load.
 pub const MANUAL_RESIDUAL_FINGERPRINT_FILE: &str = "docs/cs1r/pins/manual_residual_fingerprint.txt";
 pub const POST_CS1_CARVEOUT_FILE: &str = "docs/cs1r/pins/post_cs1_carveout.tsv";
+/// Operator decision 2026-12-13 — the RELEASED files: members of the frozen CS-1 set that the
+/// live-drift leg no longer pins (`<path> TAB <decision note>`). The immutable leg still checks
+/// them; the rules a release must keep are [`release_violations`].
+pub const POST_CS1_RELEASED_FILE: &str = "docs/cs1r/pins/post_cs1_released.tsv";
 /// CS-1R5 — the CANONICAL-FINGERPRINT manifest: one row per frozen test file,
 /// `<ast_sha256> TAB <sqlx_sha256> TAB <path>`.
 ///
@@ -601,11 +605,12 @@ fn pin_path(file_rel: &str) -> PathBuf {
     assert!(
         file_rel == MANUAL_RESIDUAL_FINGERPRINT_FILE
             || file_rel == POST_CS1_CARVEOUT_FILE
+            || file_rel == POST_CS1_RELEASED_FILE
             || file_rel == CANONICAL_FINGERPRINTS_FILE,
         "pin loader refused a non-canonical pin path {file_rel:?}: the ONLY pin files are \
-         {MANUAL_RESIDUAL_FINGERPRINT_FILE:?}, {POST_CS1_CARVEOUT_FILE:?} and \
-         {CANONICAL_FINGERPRINTS_FILE:?} under {CANONICAL_PIN_DIR:?}. A pin placed anywhere \
-         else is not read (finding-7)."
+         {MANUAL_RESIDUAL_FINGERPRINT_FILE:?}, {POST_CS1_CARVEOUT_FILE:?}, \
+         {POST_CS1_RELEASED_FILE:?} and {CANONICAL_FINGERPRINTS_FILE:?} under \
+         {CANONICAL_PIN_DIR:?}. A pin placed anywhere else is not read (finding-7)."
     );
     // Belt-and-braces: the canonical file MUST live directly under the canonical dir.
     assert_eq!(
@@ -662,6 +667,77 @@ pub fn post_cs1_carveout() -> Vec<(String, String)> {
             (path, sha)
         })
         .collect()
+}
+
+/// Operator decision 2026-12-13 — the RELEASED files `(repo-relative path, decision note)`,
+/// LOADED from `docs/cs1r/pins/post_cs1_released.tsv` (path<TAB>note). A row without a note, or
+/// a path listed twice, is malformed.
+pub fn post_cs1_released() -> Vec<(String, String)> {
+    let mut seen = BTreeSet::new();
+    read_pin_lines(POST_CS1_RELEASED_FILE)
+        .into_iter()
+        .map(|line| {
+            let (path, note) = line
+                .split_once('\t')
+                .unwrap_or_else(|| panic!("malformed post_cs1_released row (no TAB): {line:?}"));
+            assert!(
+                !note.trim().is_empty(),
+                "post_cs1_released row without a decision note: {line:?}"
+            );
+            assert!(
+                seen.insert(path.to_string()),
+                "duplicate post_cs1_released row for {path:?}"
+            );
+            (path.to_string(), note.to_string())
+        })
+        .collect()
+}
+
+/// Operator decision 2026-12-13 — the rules a RELEASED file must keep, as a pure function over
+/// its inputs, so the `release_*` tests in `cs1_test_provenance.rs` exercise it on synthetic
+/// data. One message per violation; empty = clean:
+///  * the path is one of the frozen CS-1 files (`frozen`) — a typo, or a file the freeze never
+///    covered, is an error;
+///  * the path exists (`exists`) — the live-drift leg skips a released file, so a deleted one
+///    would otherwise pass unseen;
+///  * the path has NO carve-out row — one mechanism per file;
+///  * the path has NO canonical-fingerprint row — a released file is not pinned, a row is stale.
+pub fn release_violations(
+    frozen: &[&str],
+    released: &[(String, String)],
+    carveout: &[(String, String)],
+    fingerprinted: &std::collections::BTreeMap<String, (String, String)>,
+    exists: &dyn Fn(&str) -> bool,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    for (path, _note) in released {
+        if !frozen.contains(&path.as_str()) {
+            out.push(format!(
+                "{POST_CS1_RELEASED_FILE} releases {path:?}, which is NOT one of the frozen CS-1 \
+                 files — a typo, or a file the freeze never covered. Only a CS1_MODIFIED_FILES \
+                 path can be released."
+            ));
+        } else if !exists(path) {
+            out.push(format!(
+                "{POST_CS1_RELEASED_FILE} releases {path:?}, which does not exist in the working \
+                 tree — the live-drift leg skips a released file, so a deleted one would pass \
+                 unseen."
+            ));
+        }
+        if carveout.iter().any(|(p, _)| p == path) {
+            out.push(format!(
+                "{path}: released in {POST_CS1_RELEASED_FILE} AND carved out in \
+                 {POST_CS1_CARVEOUT_FILE} — one mechanism per file; drop the carve-out row."
+            ));
+        }
+        if fingerprinted.contains_key(path) {
+            out.push(format!(
+                "{path}: released in {POST_CS1_RELEASED_FILE} but still pinned in \
+                 {CANONICAL_FINGERPRINTS_FILE} — a released file is not pinned; drop the row."
+            ));
+        }
+    }
+    out
 }
 
 impl SqlxSig {

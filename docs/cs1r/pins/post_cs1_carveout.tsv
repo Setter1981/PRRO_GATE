@@ -20,4 +20,5 @@
 # 86648df, gap-4a/4b shift-whitelist edges) — is covered by the re-anchored AST-neutral leg (base
 # == worktree) directly; no per-file blob-pin needed. The immutable leg (f2c17b1..f2628ba) never
 # used carve-outs. A future post-cutover approved change re-pins here again with an artifact note.
-rust/prro/tests/invariant_fuzzer/model.rs	247ea33acb40d13598c6a13b80684dc44fdc2972	fix/closing-cash-every-close: apply_operator_complete carries the closing drawer (carry_cash_kop = cash_on_hand) on the operator's Accepted close of a held online Z/SHIFT_CLOSE (edge 10 Closing->Closed), keyed on the edge like production's apply_shift_transition, which now persists the closing cash on every close by a closing document (edges 10 and 13); fuzzer finding 2026-12-13 seed 3457a5d5 (CashAnchorDrift)
+# A RELEASED file (post_cs1_released.tsv — the fuzzer's model.rs and interp.rs since 2026-12-13)
+# must have NO row here: one mechanism per file, a carve-out row for it is an error.

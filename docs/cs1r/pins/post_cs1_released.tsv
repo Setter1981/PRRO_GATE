@@ -1,0 +1,21 @@
+# POST-CS1 RELEASED files (DATA, code-owner-gated).
+#
+# Files RELEASED from the live CS-1 freeze. A released file stays one of the 79 CS-1 modified
+# files (`CS1_MODIFIED_FILES`), and the IMMUTABLE provenance leg (f2c17b1 blob <-> f2628ba blob)
+# still checks it exactly as before: the historical proof that the CS-1 refactor was
+# behaviour-neutral does not change. What "released" means: the LIVE-DRIFT leg no longer compares
+# the file's WORKING-TREE content with a pinned canonical fingerprint, so the file may change in an
+# ordinary PR, reviewed there, with no carve-out row and no fingerprint re-pin.
+#
+# One mechanism per file: a released file must have NO row in post_cs1_carveout.tsv and NO row in
+# cs1_canonical_fingerprints.tsv (either is an error). A released path that is not one of the 79
+# CS-1 files, or that does not exist, is an error (typo protection).
+#
+# This lives in a DATA file (not next to the oracle) so adding a row is a visible, CODEOWNER-gated
+# decision, distinct from the gate logic. Release a file only by an explicit decision, and record
+# that decision in the note.
+#
+# Format (tab-separated, one row per released file; `#` comments + blank lines ignored):
+#   <repo-relative-path>	<decision-note>
+rust/prro/tests/invariant_fuzzer/interp.rs	operator decision 2026-12-13: the fuzzer's model and interpreter are realigned with the live tax server; changes are reviewed in their PRs, teeth proven by canaries
+rust/prro/tests/invariant_fuzzer/model.rs	operator decision 2026-12-13: the fuzzer's model and interpreter are realigned with the live tax server; changes are reviewed in their PRs, teeth proven by canaries

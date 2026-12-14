@@ -61,7 +61,8 @@ use crate::db::models::enums::{FiscalMode, ShiftState};
 use crate::db::repositories::fiscal_documents::counted_in_turnover;
 use crate::db::repositories::register_views::{self, DocumentView};
 use crate::db::repositories::{
-    fiscal_number_config as fn_cfg, node_state, signing_config_snapshots, tax_groups,
+    fiscal_number_config as fn_cfg, node_state, print_settings, signing_config_snapshots,
+    tax_groups,
 };
 use crate::runtime::ingress::convert::{aggregate_z_payload, ConvertError};
 use crate::services::cash_ledger;
@@ -229,8 +230,8 @@ fn unreadable(e: impl fmt::Display) -> PrintViewError {
     PrintViewError::Unreadable(e.to_string())
 }
 
-/// A register's print settings. None are stored yet (the next slices add them); every field
-/// carries the operator's decided default.
+/// A register's print settings: the paper from `print_settings` (migration 048) when stored,
+/// else the operator's decided default; the rest carries the decided defaults.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PrintSettings {
     /// Paper preset: 58 mm, the layout crate's default (D1).
@@ -267,7 +268,10 @@ pub struct RegisterPrint {
 
 /// The register's printing profile, from its stored settings. Organisation, point and address
 /// may be unset → empty (the layout skips an empty header line). Product line = [`PRODUCT_LINE`];
-/// no cashier name (D5), card-slip block on (D6), footer empty.
+/// no cashier name (D5). Paper, card-slip block and footer from the register's print settings
+/// (`print_settings::get` — its defaults when none are stored: 58 mm, slip on (D6), no footer).
+/// THE one source of these settings for every printed form (the print block and the admin
+/// print page).
 pub async fn register_print(
     main: &SqlitePool,
     fiscal_number: &str,
@@ -276,6 +280,9 @@ pub async fn register_print(
         .await
         .map_err(unreadable)?
         .ok_or(PrintViewError::NotFound(Missing::Register))?;
+    let stored = print_settings::get(main, fiscal_number)
+        .await
+        .map_err(unreadable)?;
     let mut profile = RegisterProfile::new(cfg.fiscal_number, cfg.tax_number);
     profile.org_name = cfg.org_name.unwrap_or_default();
     profile.point_name = cfg.point_name.unwrap_or_default();
@@ -283,9 +290,14 @@ pub async fn register_print(
     profile.vat_number = cfg.vat_payer_inn;
     profile.test_mode = cfg.fiscal_mode == FiscalMode::Test;
     profile.product_line = PRODUCT_LINE.to_string();
+    profile.show_slip = stored.show_slip;
+    profile.footer_lines = stored.footer_lines();
     Ok(RegisterPrint {
         profile,
-        settings: PrintSettings::default(),
+        settings: PrintSettings {
+            paper: stored.paper,
+            ..PrintSettings::default()
+        },
     })
 }
 

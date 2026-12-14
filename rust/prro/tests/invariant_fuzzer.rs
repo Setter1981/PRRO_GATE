@@ -39,7 +39,7 @@ mod attached_crypto;
 mod tip_guard;
 // Fuzzer slice 3 (bd PRRO_GATE-hlk): going offline again, the tax service's `-5`, a restart while
 // offline / mid-drain, and the senior cashier's Z after the operator's ruling. Its own module: the
-// model and the interpreter are CS-1 frozen (see the module docs).
+// model and the interpreter were CS-1 frozen (see the module docs; released 2026-12-13).
 #[path = "invariant_fuzzer/slice3.rs"]
 mod slice3;
 
