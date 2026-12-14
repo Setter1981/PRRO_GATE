@@ -1901,12 +1901,20 @@ async fn cashier_shift_open_elsewhere(
         Ok(None) => return Ok(None),
         Err(e) => return Err(internal("node_state", &e)),
     };
-    let _ = &ns;
+    if !matches!(ns.mode, NodeMode::Offline | NodeMode::GoingOffline)
+        || !matches!(
+            ns.shift_state,
+            ShiftState::Created | ShiftState::Closed | ShiftState::Error
+        )
+    {
+        return Ok(None);
+    }
     // ordering-justified: `fiscal_number` is node_state's key — a total order.
     sqlx::query_scalar(
         "SELECT ns.fiscal_number FROM node_state ns \
          JOIN shifts s ON s.shift_id = ns.current_shift_id \
-         WHERE ns.fiscal_number != ? AND (s.opened_by_cashier_id = ? OR 1) \
+         WHERE ns.fiscal_number != ? AND s.opened_by_cashier_id = ? \
+           AND ns.shift_state NOT IN ('CREATED', 'CLOSED', 'ERROR') \
          ORDER BY ns.fiscal_number LIMIT 1",
     )
     .bind(&row.fiscal_number)
