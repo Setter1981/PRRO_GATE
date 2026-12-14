@@ -541,13 +541,12 @@ async fn drop_unused_offline_codes_tx(
     .bind(fiscal_number)
     .fetch_one(&mut **tx)
     .await?;
-    let count = sqlx::query(
-        "DELETE FROM offline_codes WHERE fiscal_number = ? AND consumed_at IS NULL",
-    )
-    .bind(fiscal_number)
-    .execute(&mut **tx)
-    .await?
-    .rows_affected();
+    let count =
+        sqlx::query("DELETE FROM offline_codes WHERE fiscal_number = ? AND consumed_at IS NULL")
+            .bind(fiscal_number)
+            .execute(&mut **tx)
+            .await?
+            .rows_affected();
     Ok(DroppedCodes {
         count: i64::try_from(count)?,
         first,

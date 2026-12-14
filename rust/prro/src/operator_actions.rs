@@ -558,7 +558,11 @@ pub fn report(command: &str, result: &Result<ActionOutcome, AdminError>) -> Acti
                     }
                 ));
             }
-            if let Some(dropped) = adopted.offline_codes_dropped.as_ref().filter(|d| d.count > 0) {
+            if let Some(dropped) = adopted
+                .offline_codes_dropped
+                .as_ref()
+                .filter(|d| d.count > 0)
+            {
                 lines.push(format!(
                     "ADMIN_ADOPT_REGISTER NOTE {} unused offline codes dropped (first {}, last {}) \
                      — the other program may hold the same ones; request new ones: prro admin \

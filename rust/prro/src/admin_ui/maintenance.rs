@@ -1055,7 +1055,9 @@ fn outcome_text(outcome: &ActionOutcome) -> (Tone, String) {
 }
 
 /// The offline codes a re-adoption dropped, in words (a leading space; empty when none).
-fn codes_dropped_text(dropped: Option<&crate::services::reconciliation::adopt::DroppedCodes>) -> String {
+fn codes_dropped_text(
+    dropped: Option<&crate::services::reconciliation::adopt::DroppedCodes>,
+) -> String {
     match dropped {
         Some(d) if d.count > 0 => format!(
             " Невикористані офлайн-коди ({}) вилучено — інша програма могла отримати ті самі: \

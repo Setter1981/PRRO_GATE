@@ -35,8 +35,7 @@ use prro::db::repositories::{fiscal_number_config as fn_repo, fiscal_number_conf
 use prro::db::tx::with_immediate;
 use prro::operator_actions::{self, ActionOutcome, ActionReport};
 use prro::services::reconciliation::adopt::{
-    AdoptOptions, Adopted, CheckOutcome, DroppedCodes, DryRun, DryRunVerdict, History,
-    TaxService,
+    AdoptOptions, Adopted, CheckOutcome, DroppedCodes, DryRun, DryRunVerdict, History, TaxService,
 };
 use prro::services::reconciliation::{ReconciliationRuntime, RuntimeView};
 use prro::services::write_path::inline;
@@ -1236,11 +1235,7 @@ impl Stand {
     }
 
     async fn free_codes(&self) -> usize {
-        self.codes()
-            .await
-            .iter()
-            .filter(|c| c.2.is_none())
-            .count()
+        self.codes().await.iter().filter(|c| c.2.is_none()).count()
     }
 
     /// `codes` as the tax service handed them out — through the pool's own insert.
