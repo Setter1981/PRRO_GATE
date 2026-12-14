@@ -407,6 +407,7 @@ fn fiscal_error_code(e: &FiscalError) -> String {
         | FiscalError::Internal { code, .. } => code.to_string(),
         FiscalError::ShiftNotOpen { .. } => "NO_OPEN_SHIFT".to_string(),
         FiscalError::DpsRejected { .. } => "FISCAL_REJECTED".to_string(),
+        FiscalError::CashierShiftOpenElsewhere { .. } => "CASHIER_SHIFT_OPEN_ELSEWHERE".to_string(),
         FiscalError::SignFailure { .. } => "SIGN_FAILED".to_string(),
         FiscalError::ZSurfaceNotReady { .. } => "Z_SURFACE_NOT_READY".to_string(),
         FiscalError::NotImplemented { .. } => "NOT_IMPLEMENTED".to_string(),
@@ -416,6 +417,70 @@ fn fiscal_error_code(e: &FiscalError) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// FW-1 mutation teeth — `fiscal_error_code -> "xyzzy".into()` (it feeds
+    /// `AutoZOutcome::Escalated { code }` / `ScheduledEscalated` and the warn log): every
+    /// `FiscalError` variant maps to its exact stable code, the same one `inline_map::code_of`
+    /// (which this mirrors) gives.
+    #[test]
+    fn fiscal_error_code_maps_every_variant_like_code_of() {
+        let request_id = [0x5A; 16];
+        let cases = [
+            (
+                FiscalError::NotImplemented { request_id },
+                "NOT_IMPLEMENTED",
+            ),
+            (FiscalError::ShiftNotOpen { request_id }, "NO_OPEN_SHIFT"),
+            (FiscalError::SignFailure { request_id }, "SIGN_FAILED"),
+            (
+                FiscalError::DpsRejected {
+                    request_id,
+                    server_refusal: None,
+                },
+                "FISCAL_REJECTED",
+            ),
+            (
+                FiscalError::CashierShiftOpenElsewhere {
+                    request_id,
+                    other_fiscal_number: "4000000099".into(),
+                },
+                "CASHIER_SHIFT_OPEN_ELSEWHERE",
+            ),
+            (
+                FiscalError::ZSurfaceNotReady { request_id },
+                "Z_SURFACE_NOT_READY",
+            ),
+            (
+                FiscalError::OfflineRefused {
+                    request_id,
+                    code: "NODE_STOP_MODE",
+                },
+                "NODE_STOP_MODE",
+            ),
+            (
+                FiscalError::ShiftGuardRefused {
+                    request_id,
+                    code: "SHIFT_CLOSING_IN_FLIGHT",
+                },
+                "SHIFT_CLOSING_IN_FLIGHT",
+            ),
+            (
+                FiscalError::Internal {
+                    request_id,
+                    code: "ACQUIRE_INTERNAL",
+                },
+                "ACQUIRE_INTERNAL",
+            ),
+        ];
+        for (e, code) in &cases {
+            assert_eq!(fiscal_error_code(e), *code, "{e:?}");
+            assert_eq!(
+                fiscal_error_code(e),
+                crate::services::write_path::inline_map::code_of(e),
+                "{e:?}: auto-Z's code and the write path's code must agree"
+            );
+        }
+    }
 
     /// FW-1 mutation teeth — `auto_z_idempotency_key -> "xyzzy"` (constant).
     /// The key is `autoz-<fn>-<shift_hex>`, UNIQUE PER SHIFT (the module invariant

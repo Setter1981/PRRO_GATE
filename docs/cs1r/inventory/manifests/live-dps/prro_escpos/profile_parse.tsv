@@ -1,0 +1,12 @@
+live-dps	prro_escpos	prro_escpos::profile_parse	barcode_procedure_is_parsed	false
+live-dps	prro_escpos	prro_escpos::profile_parse	compiler_cyrillic_text_encodes_cp866	false
+live-dps	prro_escpos	prro_escpos::profile_parse	compiler_rejects_non_encodable_char_in_ascii	false
+live-dps	prro_escpos	prro_escpos::profile_parse	compiler_simple_receipt_bytes	false
+live-dps	prro_escpos	prro_escpos::profile_parse	executor_center_emits_esc_a_1	false
+live-dps	prro_escpos	prro_escpos::profile_parse	executor_codepage_866_epson	false
+live-dps	prro_escpos	prro_escpos::profile_parse	executor_cut_default_epson	false
+live-dps	prro_escpos	prro_escpos::profile_parse	executor_unknown_command_errors_clearly	false
+live-dps	prro_escpos	prro_escpos::profile_parse	parses_citizen_profile	false
+live-dps	prro_escpos	prro_escpos::profile_parse	parses_epson_profile_metadata	false
+live-dps	prro_escpos	prro_escpos::profile_parse	parses_posiflex_profile	false
+live-dps	prro_escpos	prro_escpos::profile_parse	posiflex_and_citizen_have_cut_command	false

@@ -1,0 +1,7 @@
+test-support	prro	prro::admin_ui_pages	documents_the_tax_service_did_not_accept_are_listed_for_reissue	false
+test-support	prro	prro::admin_ui_pages	every_attention_code_has_a_sentence	false
+test-support	prro	prro::admin_ui_pages	hostile_strings_are_escaped_everywhere	false
+test-support	prro	prro::admin_ui_pages	journal_states_the_severity_in_words	false
+test-support	prro	prro::admin_ui_pages	no_page_shows_a_key_password_or_a_key_path	false
+test-support	prro	prro::admin_ui_pages	overview_shows_two_registers_in_ukrainian_words	false
+test-support	prro	prro::admin_ui_pages	register_journal_paginates_newest_first_and_stays_on_its_register	false

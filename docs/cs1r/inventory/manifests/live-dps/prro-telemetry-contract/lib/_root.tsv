@@ -1,0 +1,3 @@
+live-dps	prro-telemetry-contract	prro-telemetry-contract	tests::a_heartbeat_reads_with_unknown_fields_and_defaults	false
+live-dps	prro-telemetry-contract	prro-telemetry-contract	tests::an_envelope_with_an_extra_field_and_no_optional_sections_reads	false
+live-dps	prro-telemetry-contract	prro-telemetry-contract	tests::cases_are_absent_unless_present	false

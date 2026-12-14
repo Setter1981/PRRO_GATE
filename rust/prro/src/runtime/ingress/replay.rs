@@ -109,6 +109,7 @@ fn error(request_id: &str, error_code: &str, error_message: String) -> Canonical
         error_code: error_code.to_string(),
         error_message,
         config_drift: false,
+        other_fiscal_number: None,
     }
 }
 
@@ -302,6 +303,7 @@ pub fn conflict_response(request_id: &[u8; 16]) -> CanonicalErrorResponse {
                         not tampering"
             .to_string(),
         config_drift: true,
+        other_fiscal_number: None,
     }
 }
 

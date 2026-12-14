@@ -1,0 +1,9 @@
+live-dps	maria304_driver	maria304_driver	session::receipt::tests::golden_acld_stamps_from_two_frames_go_to_the_next_line	false
+live-dps	maria304_driver	maria304_driver	session::receipt::tests::golden_bfcd_is_a_return_line_with_a_tail	false
+live-dps	maria304_driver	maria304_driver	session::receipt::tests::golden_comp_extended_fields	false
+live-dps	maria304_driver	maria304_driver	session::receipt::tests::golden_comp_fields	false
+live-dps	maria304_driver	maria304_driver	session::receipt::tests::golden_ficd_fields	false
+live-dps	maria304_driver	maria304_driver	session::receipt::tests::golden_fisc_fields	false
+live-dps	maria304_driver	maria304_driver	session::receipt::tests::golden_psdt_and_cshg_fields	false
+live-dps	maria304_driver	maria304_driver	session::receipt::tests::line_sum_rounds_a_half_away_from_zero	false
+live-dps	maria304_driver	maria304_driver	session::receipt::tests::tax_letters_round_trip_through_their_numbers	false

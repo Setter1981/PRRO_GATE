@@ -1,0 +1,11 @@
+live-dps	prro_crypto	prro_crypto	core::proj::tests::test_double_chain_matches_affine	false
+live-dps	prro_crypto	prro_crypto	core::proj::tests::test_double_matches_affine	false
+live-dps	prro_crypto	prro_crypto	core::proj::tests::test_madd_matches_affine	false
+live-dps	prro_crypto	prro_crypto	core::proj::tests::test_mul_proj_matches_naive_full_scalar	false
+live-dps	prro_crypto	prro_crypto	core::proj::tests::test_mul_proj_matches_naive_small	false
+live-dps	prro_crypto	prro_crypto	core::proj::tests::test_mul_proj_order_g_is_infinity	false
+live-dps	prro_crypto	prro_crypto	core::proj::tests::test_proj_roundtrip_base	false
+live-dps	prro_crypto	prro_crypto	core::proj::tests::test_proj_zero	false
+live-dps	prro_crypto	prro_crypto	core::proj::tests::test_shamir_full_scalars	false
+live-dps	prro_crypto	prro_crypto	core::proj::tests::test_shamir_matches_separate_muls_small	false
+live-dps	prro_crypto	prro_crypto	core::proj::tests::test_shamir_one_zero	false

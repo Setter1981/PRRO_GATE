@@ -1,0 +1,10 @@
+live-dps	prro	prro::repo_payment_methods	duplicate_active_name_per_fn_returns_typed_conflict	false
+live-dps	prro	prro::repo_payment_methods	duplicate_pay_index_per_fn_returns_typed_conflict	false
+live-dps	prro	prro::repo_payment_methods	find_by_name_returns_active_row	false
+live-dps	prro	prro::repo_payment_methods	find_missing_returns_none	false
+live-dps	prro	prro::repo_payment_methods	insert_and_find_roundtrip	false
+live-dps	prro	prro::repo_payment_methods	list_active_for_fn_returns_only_active_rows_sorted	false
+live-dps	prro	prro::repo_payment_methods	soft_delete_missing_row_returns_not_found	false
+live-dps	prro	prro::repo_payment_methods	soft_delete_then_reinsert_same_name_succeeds	false
+live-dps	prro	prro::repo_payment_methods	update_changes_name_and_iscash	false
+live-dps	prro	prro::repo_payment_methods	update_on_missing_returns_not_found	false

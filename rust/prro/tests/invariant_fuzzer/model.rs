@@ -243,7 +243,8 @@ pub struct RefModel {
     // closing drawer; a force-close (`SellWithClosedShift`) NEVER persists, so
     // the row keeps its OPENING value. This field is the model's mirror of that
     // persisted anchor: it is written to `cash_on_hand` ONLY at a REAL close
-    // (online Z happy path + the offline drain finalize), applied as the opening
+    // (online Z happy path, the operator's Accepted ruling on a held Z, the
+    // offline drain finalize), applied as the opening
     // at the NEXT shift-open, and left UNTOUCHED by a force-close (so the next
     // open carries the force-closed shift's opening, exactly like prod).
     pub carry_cash_kop: i64,
@@ -303,6 +304,13 @@ pub struct RefModel {
     /// fence state, the fenced op behaves correctly* — it does NOT independently verify that the fence
     /// rises in the right circumstances.  That is the job of `tests/fn_fence_active.rs`.
     pub fence_active: bool,
+
+    /// Item 5b — the fixture cashier (one for every register of the multi-register lane) has a
+    /// shift active on ANOTHER register.  Set by the multi-register driver before each op from
+    /// the OTHER models' predicted `shift_state` (production's predicate: a register whose
+    /// shift state is not CREATED / CLOSED / ERROR); `false` for a single register.  An offline
+    /// SHIFT_OPEN is then refused before anything is minted.
+    pub cashier_busy_elsewhere: bool,
 
     /// W6 slice 2 — the fiscal number this model predicts for.  Every reality-adopting /
     /// reality-syncing read (`adopt_fault_deferred`, `adopt_precondition`, `sync_held_reservation`,
@@ -365,6 +373,7 @@ impl RefModel {
             peer_tip: None,
             peer_unknown: false,
             fence_active: false,
+            cashier_busy_elsewhere: false,
             fn_id: DEFAULT_FN.to_string(),
         }
     }
@@ -395,6 +404,7 @@ impl RefModel {
             peer_tip: None,
             peer_unknown: false,
             fence_active: false,
+            cashier_busy_elsewhere: false,
             fn_id: DEFAULT_FN.to_string(),
         }
     }
@@ -427,6 +437,7 @@ impl RefModel {
             peer_tip: None,
             peer_unknown: false,
             fence_active: false,
+            cashier_busy_elsewhere: false,
             fn_id: DEFAULT_FN.to_string(),
         }
     }
@@ -457,6 +468,7 @@ impl RefModel {
             peer_tip: None,
             peer_unknown: false,
             fence_active: false,
+            cashier_busy_elsewhere: false,
             fn_id: DEFAULT_FN.to_string(),
         }
     }
@@ -936,6 +948,16 @@ impl RefModel {
         self.mode = node_mode_from_str(witness.node_mode);
         // k3y: the §3.4 shift edge commits with the rest of the completion (ONE tx).
         if let Some(to) = shift_after {
+            // Cross-shift carry: prod's `apply_shift_transition` persists the closing drawer on a
+            // close by a closing document (edge 10 `Closing → Closed` here: the held Z ruled
+            // Accepted), keyed on the edge — `self.shift_state` is still `from` (CAS-checked above).
+            if matches!(
+                (self.shift_state, to),
+                (ShiftState::Closing, ShiftState::Closed)
+                    | (ShiftState::ClosingLocalPendingDrain, ShiftState::Closed)
+            ) {
+                self.carry_cash_kop = self.cash_on_hand();
+            }
             self.shift_state = to;
         }
         // wcq: prod runs the orphan check after EVERY completed ruling, not only the rollback.
@@ -1486,7 +1508,10 @@ impl RefModel {
             // `Sell → Z → ShiftOpen → EPZ` counterexample where prod carries 15000.
             self.open_shift_cash_anchor();
         } else if doc_state == DocState::Rejected {
-            self.shift_state = ShiftState::RequiresManualReconciliation;
+            // Operator decision 2026-12-13: a definite refusal (the routed `Rejected` target —
+            // the same condition prod's reject arm keys on) did not open the shift; prod
+            // quarantines it and the register has no active shift.
+            self.shift_state = ShiftState::Closed;
             return ExpectedOutcome::NoIssuanceRow;
         } else {
             // RAGE W1 — `ErrorRetryable` (Superseded / WrapperBug): the
@@ -1502,8 +1527,8 @@ impl RefModel {
             // the stale prior-shift drawer. Counterexample (offline harness, seed
             // 2026-07-23): `[OfflineServiceIn, GoOnline, SellWithClosedShift,
             // OnlineShiftOpen([Superseded]), XReport]` → real 0 vs stale model
-            // 15000. The Rejected arm above escalates to RMR (excluded from the
-            // cash read), so it deliberately does NOT re-anchor.
+            // 15000. The Rejected arm above leaves no active shift (the quarantined
+            // shift is excluded from the cash read), so it deliberately does NOT re-anchor.
             self.open_shift_cash_anchor();
         }
 
@@ -1552,6 +1577,11 @@ impl RefModel {
                 }
                 return ExpectedOutcome::Fault;
             }
+            return ExpectedOutcome::NoMutation;
+        }
+        // Item 5b — the cashier's shift is active on another register: production refuses
+        // the offline open row-less BEFORE the lazy BEGIN (no row, lnd, code or seed move).
+        if self.cashier_busy_elsewhere {
             return ExpectedOutcome::NoMutation;
         }
         let mut just_minted_begin = false;
@@ -1663,9 +1693,10 @@ impl RefModel {
             // carried balance (the `Sell → Z → ShiftOpen → EPZ` counterexample).
             self.carry_cash_kop = self.cash_on_hand();
         } else if doc_state == DocState::Rejected {
-            // Current production escalates shift-class send rejects to RMR while
-            // the document itself rests as non-issued Rejected.
-            self.shift_state = ShiftState::RequiresManualReconciliation;
+            // Operator decision 2026-12-13: a definite refusal (the routed `Rejected` target —
+            // the same condition prod's reject arm keys on) did not close the shift; prod takes
+            // it back `Closing → Opened` while the document rests as non-issued Rejected.
+            self.shift_state = ShiftState::Opened;
             return ExpectedOutcome::NoIssuanceRow;
         } else {
             // RAGE W1 — `ErrorRetryable` (Superseded / WrapperBug): the

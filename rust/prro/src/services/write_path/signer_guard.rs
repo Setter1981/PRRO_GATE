@@ -191,15 +191,17 @@ pub fn enforce_signer_cashier_match(
 
 /// [`enforce_signer_cashier_match`] with the signer's role known.
 ///
-/// Cashier roles (operator ruling 2026-12-06): service cash in / out in a shift may be
-/// done by the cashier who opened it OR by a senior cashier. `signer_is_senior` is the
-/// role the tax service holds for the signer on this register (the `cashier_roles` cache);
-/// it widens the check for `ServiceIn` / `ServiceOut` only — a sale, a return, a cash
-/// advance stay the opener's alone, senior or not.
+/// The role widens nothing (operator decision 2026-12-13): every document of a shift but its
+/// close is signed by the cashier who opened it — service cash in / out included, senior or
+/// not. The tax service refuses any other signer inside a shift (`-2 "there can be only one
+/// signatory within a shift"`: a sale, E9; a senior cashier's service cash in, E39, test
+/// server). The role matters only for the close, which this guard bypasses (the
+/// stage_acquire / §16.9 senior-close seam owns it). `_signer_is_senior` is kept so callers
+/// that know the role need not change.
 pub fn enforce_signer_cashier_match_with_role(
     inputs: &SendInputs,
     shift: Option<&ShiftRow>,
-    signer_is_senior: bool,
+    _signer_is_senior: bool,
 ) -> Result<(), SignerCashierMismatch> {
     // Bypass set — see module-level docstring for full rationale.
     // ShiftClose / ZReport: §16.9 senior-cashier seam owns validation.
@@ -277,11 +279,9 @@ pub fn enforce_signer_cashier_match_with_role(
                 document_id: inputs.document_id,
             })?;
 
-    // (5) Equality check via `&str` to avoid double-clone'ing CashierId.  A senior
-    //     cashier may do service cash in another cashier's shift — nothing else.
-    let senior_may =
-        signer_is_senior && matches!(inputs.doc_type, DocType::ServiceIn | DocType::ServiceOut);
-    if attempted.as_str() != shift.opened_by_cashier_id.as_str() && !senior_may {
+    // (5) Equality check via `&str` to avoid double-clone'ing CashierId.  No role
+    //     exception (E39): service cash too is the opener's alone.
+    if attempted.as_str() != shift.opened_by_cashier_id.as_str() {
         return Err(SignerCashierMismatch::Mismatch {
             shift_id: shift.shift_id,
             document_id: inputs.document_id,

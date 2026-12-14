@@ -1,0 +1,6 @@
+test-support	prro	prro::admin_ui_cashier	a_key_path_registers_the_same_way_as_the_command_line	false
+test-support	prro	prro::admin_ui_cashier	a_wrong_password_is_refused_in_words_and_nothing_is_kept	false
+test-support	prro	prro::admin_ui_cashier	admin_ui_write_common::sha1_known_answers	false
+test-support	prro	prro::admin_ui_cashier	an_uploaded_key_is_opened_shown_saved_and_the_cashier_registered	false
+test-support	prro	prro::admin_ui_cashier	the_cashier_form_needs_a_session_its_token_and_our_origin	false
+test-support	prro	prro::admin_ui_cashier	uploads_that_are_not_plain_small_key_files_are_refused_and_leave_nothing	false

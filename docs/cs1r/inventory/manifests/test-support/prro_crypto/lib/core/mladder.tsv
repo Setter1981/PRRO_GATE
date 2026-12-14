@@ -1,0 +1,13 @@
+test-support	prro_crypto	prro_crypto	core::mladder::tests::cswap_semantics	false
+test-support	prro_crypto	prro_crypto	core::mladder::tests::extract_bit_out_of_range_is_zero	false
+test-support	prro_crypto	prro_crypto	core::mladder::tests::ladder_base_rejects_oversized_scalar_release_safe	false
+test-support	prro_crypto	prro_crypto	core::mladder::tests::ladder_edge_cases	false
+test-support	prro_crypto	prro_crypto	core::mladder::tests::ladder_matches_wnaf_full_width_scalars	false
+test-support	prro_crypto	prro_crypto	core::mladder::tests::ladder_matches_wnaf_random_scalars_4k	false
+test-support	prro_crypto	prro_crypto	core::mladder::tests::ladder_matches_wnaf_small_scalars	false
+test-support	prro_crypto	prro_crypto	core::mladder::tests::ladder_order_times_g_is_infinity	false
+test-support	prro_crypto	prro_crypto	core::mladder::tests::ladder_output_length_invariant_within_contract	false
+test-support	prro_crypto	prro_crypto	core::mladder::tests::ladder_point_matches_wnaf_cofactor_scaled_scalars	false
+test-support	prro_crypto	prro_crypto	core::mladder::tests::ladder_point_matches_wnaf_random_valid_q	false
+test-support	prro_crypto	prro_crypto	core::mladder::tests::mul_point_x_ct_accepts_zero_padded_oversized_scalar	false
+test-support	prro_crypto	prro_crypto	core::mladder::tests::mul_point_x_ct_rejects_nonzero_oversized_scalar	false

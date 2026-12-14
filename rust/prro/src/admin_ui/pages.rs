@@ -161,7 +161,7 @@ pub(super) fn cert_info(der: &[u8]) -> Option<CertInfo> {
 }
 
 /// The loaded certificates of a register's operators, by `operator_id` (primary first).
-fn loaded_certs(st: &AdminUiState, fiscal_number: &str) -> Vec<(String, Vec<u8>)> {
+pub(super) fn loaded_certs(st: &AdminUiState, fiscal_number: &str) -> Vec<(String, Vec<u8>)> {
     st.inner
         .registry
         .as_ref()
@@ -260,7 +260,7 @@ fn card(
     let fnum = &v.cfg.fiscal_number;
     let mode = match v.cfg.fiscal_mode {
         FiscalMode::Test => badge("тестова", Tone::Info),
-        FiscalMode::Prod => badge("бойова", Tone::Neutral),
+        FiscalMode::Prod => badge("фіскальна", Tone::Neutral),
     };
     let mut out = format!(
         "<section class=\"card\"><h2>Каса {} {}</h2>",
@@ -433,7 +433,10 @@ pub(super) async fn overview(State(st): State<AdminUiState>, headers: HeaderMap)
     };
     let names = active_names(&ops);
     let now = now(&st);
-    let mut body = String::from("<h1>Каси</h1>");
+    let mut body = String::from(
+        "<h1>Каси</h1><p class=\"small\"><a href=\"/diahnostyka\">Діагностика — один текст \
+         для служби підтримки →</a></p>",
+    );
     if let Some(check) = st.inner.clock_check.as_ref() {
         body.push_str(&clock_banner(&check.status()));
     }
@@ -542,7 +545,8 @@ pub(super) async fn register(
          <a href=\"/kasa/{0}/zminy\">Зміни та чеки →</a>\
          <a href=\"/kasa/{0}/zvit\">Звіт за період →</a>\
          <a href=\"/kasa/{0}/nalashtuvannia\">Налаштування →</a>\
-         <a href=\"/kasa/{0}/kasyr\">Касири та ключі →</a></p>",
+         <a href=\"/kasa/{0}/kasyr\">Касири та ключі →</a>\
+         <a href=\"/diahnostyka#kasa-{0}\">Діагностика →</a></p>",
         esc(&fiscal_number)
     ));
     match super::maintenance::summary(&st, &fiscal_number).await {

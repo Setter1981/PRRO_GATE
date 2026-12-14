@@ -1,0 +1,2 @@
+live-dps	prro	prro::transition_state_atomicity	transition_state_post_contention_state_is_signed	false
+live-dps	prro	prro::transition_state_atomicity	transition_state_two_concurrent_cas_one_applied_one_conflict	false

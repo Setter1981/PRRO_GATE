@@ -118,6 +118,7 @@ pub fn http_status_for_error_code(code: &str) -> u16 {
         | "SCHEMA_VERSION_MISMATCH"
         | "INBOX_REJECTED"
         | "FISCAL_REJECTED"
+        | "CASHIER_SHIFT_OPEN_ELSEWHERE"
         | "RAW_FRAMES_UNSUPPORTED"
         | "EMPTY_GOODS"
         | "SECONDARY_TAX_REQUIRES_DUAL_MODE"
@@ -162,6 +163,9 @@ pub fn http_status_for_error_code(code: &str) -> u16 {
         // A SHIFT_OPEN while the opener's renewed key is being taken (`cashier_keys`):
         // pre-acquire, nothing minted; repeat in a few seconds.
         | "CASHIER_KEY_CHANGING"
+        // An offline document that would open a session inside an open shift whose opener's
+        // key is not loaded (the session BEGIN must be the opener's, E11); pre-acquire.
+        | "SHIFT_OPENER_KEY_UNAVAILABLE"
         // A Z on a shift in manual reconciliation after the operator's ruling: not a senior
         // cashier, or a release precondition failed (`shift_release::ReleaseRefused`);
         // pre-acquire, nothing minted, operator-fixable.
@@ -305,6 +309,7 @@ fn err(request_id_hex: &str, error_code: &str, message: String) -> IngressRespon
             error_code: error_code.to_string(),
             error_message: message,
             config_drift: false,
+            other_fiscal_number: None,
         }),
     }
 }
@@ -888,11 +893,57 @@ pub async fn handle_command(
                     "SIGN_FAILED",
                     "signing the receipt failed".to_string(),
                 ),
-                FiscalError::DpsRejected { .. } => err(
-                    &rid_hex,
-                    "FISCAL_REJECTED",
-                    "DPS rejected the receipt".to_string(),
-                ),
+                // The same warning, decided locally for an OFFLINE shift open.
+                FiscalError::CashierShiftOpenElsewhere {
+                    other_fiscal_number,
+                    ..
+                } => {
+                    let mut resp = err(
+                        &rid_hex,
+                        "CASHIER_SHIFT_OPEN_ELSEWHERE",
+                        format!(
+                            "shift open refused locally (offline): the cashier's shift is open \
+                             on register {other_fiscal_number}"
+                        ),
+                    );
+                    if let IngressBody::Error(e) = &mut resp.body {
+                        e.other_fiscal_number = Some(other_fiscal_number);
+                    }
+                    resp
+                }
+                FiscalError::DpsRejected { server_refusal, .. } => match server_refusal {
+                    // The cashier's shift is open on another register — a warning for
+                    // the operator with that register's number as its own field.
+                    Some(r) if r.shift_open_elsewhere => {
+                        let mut resp = err(
+                            &rid_hex,
+                            "CASHIER_SHIFT_OPEN_ELSEWHERE",
+                            format!(
+                                "DPS refused the shift open: the cashier's shift is open on {} ({})",
+                                r.other_fiscal_number
+                                    .as_deref()
+                                    .map_or("another register".to_string(), |n| {
+                                        format!("register {n}")
+                                    }),
+                                r.detail
+                            ),
+                        );
+                        if let IngressBody::Error(e) = &mut resp.body {
+                            e.other_fiscal_number = r.other_fiscal_number.clone();
+                        }
+                        resp
+                    }
+                    Some(r) => err(
+                        &rid_hex,
+                        "FISCAL_REJECTED",
+                        format!("DPS rejected the receipt ({})", r.detail),
+                    ),
+                    None => err(
+                        &rid_hex,
+                        "FISCAL_REJECTED",
+                        "DPS rejected the receipt".to_string(),
+                    ),
+                },
                 // M1 — the precise node-mode `code` IS the error_code (all → 503).
                 FiscalError::OfflineRefused { code, .. } => err(
                     &rid_hex,
@@ -1168,7 +1219,10 @@ mod tests {
             Err(match self.kind {
                 ErrKind::ShiftNotOpen => FiscalError::ShiftNotOpen { request_id },
                 ErrKind::SignFailure => FiscalError::SignFailure { request_id },
-                ErrKind::DpsRejected => FiscalError::DpsRejected { request_id },
+                ErrKind::DpsRejected => FiscalError::DpsRejected {
+                    request_id,
+                    server_refusal: None,
+                },
                 ErrKind::OfflineRefused(code) => FiscalError::OfflineRefused { request_id, code },
                 ErrKind::ZSurfaceNotReady => FiscalError::ZSurfaceNotReady { request_id },
                 ErrKind::ShiftGuardRefused(code) => {

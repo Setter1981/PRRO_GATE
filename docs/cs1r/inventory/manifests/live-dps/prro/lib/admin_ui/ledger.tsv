@@ -1,0 +1,6 @@
+live-dps	prro	prro	admin_ui::ledger::tests::a_receipt_shows_the_columns_of_its_own_kind	false
+live-dps	prro	prro	admin_ui::ledger::tests::backup_lateness_boundary	false
+live-dps	prro	prro	admin_ui::ledger::tests::receipt_kinds_with_taxes	false
+live-dps	prro	prro	admin_ui::ledger::tests::shift_receipts_are_sales_plus_returns	false
+live-dps	prro	prro	admin_ui::ledger::tests::the_missing_reply_is_explained_by_the_documents_state	false
+live-dps	prro	prro	admin_ui::ledger::tests::unhex16_round_trip_and_refusals	false

@@ -1,0 +1,6 @@
+test-support	prro	prro::a3_final_binding_flip	binding_dps_reject_terminalises_inbox	false
+test-support	prro	prro::a3_final_binding_flip	binding_node_blocked_terminalises_inbox	false
+test-support	prro	prro::a3_final_binding_flip	binding_online_sell_reaches_ack_then_replay_is_idempotent	false
+test-support	prro	prro::a3_final_binding_flip	binding_shift_not_open_terminalises_inbox	false
+test-support	prro	prro::a3_final_binding_flip	binding_sign_failure_terminalises_inbox	false
+test-support	prro	prro::a3_final_binding_flip	production_write_path_binds_inline_not_notimplemented	false

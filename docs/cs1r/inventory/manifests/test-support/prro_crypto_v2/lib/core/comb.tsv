@@ -1,0 +1,6 @@
+test-support	prro_crypto_v2	prro_crypto_v2	core::comb::tests::comb_matches_ladder_full_scalars	false
+test-support	prro_crypto_v2	prro_crypto_v2	core::comb::tests::comb_matches_ladder_small	false
+test-support	prro_crypto_v2	prro_crypto_v2	core::comb::tests::comb_one_returns_base	false
+test-support	prro_crypto_v2	prro_crypto_v2	core::comb::tests::comb_order_is_identity	false
+test-support	prro_crypto_v2	prro_crypto_v2	core::comb::tests::comb_zero_returns_none	false
+test-support	prro_crypto_v2	prro_crypto_v2	core::comb::tests::extract_column_smoke	false

@@ -1,0 +1,10 @@
+live-dps	prro	prro::xml_w4_z1_audit4_fixes	arithmetic_overflow_returns_intermediate_overflow_not_rate_invalid	false
+live-dps	prro	prro::xml_w4_z1_audit4_fixes	check_level_adjustment_with_zero_items_is_skipped_no_orphan	false
+live-dps	prro	prro::xml_w4_z1_audit4_fixes	check_level_with_override_subset_emits_even_with_zero_items	false
+live-dps	prro	prro::xml_w4_z1_audit4_fixes	nan_input_returns_invalid_rate	false
+live-dps	prro	prro::xml_w4_z1_audit4_fixes	negative_rate_returns_invalid_rate_not_overflow	false
+live-dps	prro	prro::xml_w4_z1_audit4_fixes	override_subset_with_invalid_n_is_rejected	false
+live-dps	prro	prro::xml_w4_z1_audit4_fixes	override_subset_with_valid_ns_succeeds	false
+live-dps	prro	prro::xml_w4_z1_audit4_fixes	percent_mode_adjustment_with_zero_base_emits_not_skipped	false
+live-dps	prro	prro::xml_w4_z1_audit4_fixes	percent_mode_adjustment_with_zero_rate_is_skipped	false
+live-dps	prro	prro::xml_w4_z1_audit4_fixes	value_mode_zero_sum_still_skipped	false

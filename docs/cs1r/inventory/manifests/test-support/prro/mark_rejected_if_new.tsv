@@ -1,0 +1,5 @@
+test-support	prro	prro::mark_rejected_if_new	mark_done_returns_false_state_untouched	false
+test-support	prro	prro::mark_rejected_if_new	mark_missing_row_returns_false	false
+test-support	prro	prro::mark_rejected_if_new	mark_new_returns_true_and_flips_to_rejected	false
+test-support	prro	prro::mark_rejected_if_new	mark_processing_returns_false_state_untouched	false
+test-support	prro	prro::mark_rejected_if_new	mark_twice_idempotent	false

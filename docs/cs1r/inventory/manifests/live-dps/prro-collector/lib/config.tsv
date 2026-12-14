@@ -1,0 +1,2 @@
+live-dps	prro-collector	prro-collector	config::tests::defaults_and_typos	false
+live-dps	prro-collector	prro-collector	config::tests::the_example_config_parses_with_the_defaults	false

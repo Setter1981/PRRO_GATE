@@ -35,7 +35,7 @@
 //! guard is ever held across an `.await`.  The hang hook awaits a `oneshot`
 //! *after* the guard is released.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -113,6 +113,229 @@ pub struct LatestCheck {
     pub data_sign: Vec<u8>,
 }
 
+// ─── Fuzzer-reality slice 2: the tax server's own rules, ALL OPT-IN ─────────────────────
+//
+// Audit 2026-12-13 (`fuzzer-reality-audit.md`, Table 1 rows 1, 2, 7, 8, 9, 14, 15, 22): the peer
+// below models the tax server's CHAIN TIP only. The live tax server (TEST side, experiments of
+// 2026-12-12/13 recorded in `docs/dps_protocol/LIVE_SERVER_BEHAVIOUR.md`) also keeps the
+// register's shift, its offline session, the shift's signer, the offline codes already used and —
+// across registers — which key holds an open shift where. `ServerRules` teaches the simulated
+// server those rules, each behind its own flag.
+//
+// ALL OFF by default (`ServerRules::OFF` is the `Default`): with the rules off no reply is
+// overridden and no extra query runs — the state kept below is bookkeeping nobody reads — so every
+// lane and test built before this slice is unchanged byte for byte. One switch turns the whole
+// realistic server on (`ServerRules::REALISTIC`); a lane whose model does not predict one rule yet
+// switches exactly that one off with struct-update syntax
+// (`ServerRules { chain_check: false, ..ServerRules::REALISTIC }`).
+//
+// Who decides the reply. The rules decide what the SERVER answers; the script still decides
+// whether that answer REACHES the client. A scripted answer (an accept, or a refusal the server
+// named) is replaced by the rule's refusal. A held leaf (transport loss, decode failure, `-4`, …)
+// stays held — the refusal is lost with the answer — but the server provably did NOT take the
+// document, so a `Took` annotation on it is overridden to `NotTook`.
+//
+// Order of the checks. Each experiment broke one rule, so the server's order when a document breaks
+// several is NOT observed. The chain comes first here because the chain check is what refuses an
+// exact copy (E0, E10, E26 round 7), and its `-12` naming our own document is the gateway's
+// evidence that the server holds it; then the offline session, the codes, the shift, the signer and
+// the key across registers.
+//
+// Signer identity. The server knows a document's signer by its key. The stub reads the cashier the
+// gateway recorded for the document (`fiscal_documents.signed_by_cashier_id`), which stands for
+// that cashier's key: production signs a named cashier's document with that cashier's own key
+// (`OperatorBindings::signer_for`). A document with no cashier — the BEGIN and the END the
+// gateway mints itself — is signed with the register's PRIMARY key, which the harness names with
+// [`PeerLedger::set_primary_signer`]; left unnamed, its signer is unknown and the signer rules do
+// not judge it (the stub never invents a refusal from a fact it does not have).
+
+/// Which of the live tax server's rules this simulated server enforces (fuzzer-reality slice 2).
+/// See the block comment above for the defaults, the reply discipline and the order of checks.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ServerRules {
+    /// Rule 1 — the server keeps the register's shift (E17, 2026-12-12): a SHIFT_OPEN while a shift
+    /// is open is refused `-2 "shift is already open"`; any other document of a shift (a sale, a
+    /// service document, a Z) while no shift is open is refused `-15` with no text. The BEGIN and
+    /// the END need no shift (E6: BEGIN, offline shift open, sale, Z, END on a closed shift — all
+    /// accepted). An accepted SHIFT_OPEN opens the shift, an accepted Z closes it — online or
+    /// drained, the server processes both alike (protocol 262576 §«Робота в офлайні»).
+    pub shift_state: bool,
+    /// Rule 2 — the server keeps the offline session from its accepted BEGIN to its accepted END
+    /// (E12 a–c, E18, 2026-12-12): meanwhile an online-shaped document (no offline id) other than
+    /// the END is refused `-16` with no text (E12a sale, E12c Z), a second BEGIN
+    /// `-5 "go offline in offline mode"` (E12b), and a code request `-16` with no text and no codes
+    /// (E18). The slice-3 rule for an offline document OUTSIDE a session (`-5 "offline id in online
+    /// mode"`) stays its own switch, [`PeerLedger::enable_session_rejects`].
+    pub offline_session: bool,
+    /// Rule 3 — the chain check on EVERY document from the first send, not only after a divergence
+    /// (`derive_rejects`): a previous hash other than the server's tip is refused
+    /// `-12 "ERROR_BAD_HASH_PREV  store <tip> chk <presented>"`, `store` naming the server's real
+    /// tip (E2b sale, E2 BEGIN). A resend of the byte-identical document the server already holds
+    /// is that same case (E0 online, E10 offline, E26 round 7): its previous hash is its
+    /// predecessor while the server's tip is the document itself, so `store` names OUR document —
+    /// never an accept and never a second id. (E26's `-3` for a copy that arrives while the first is
+    /// still being saved is not modelled.) A previous hash presented while the server holds nothing
+    /// was never tried live and is not judged; the EMPTY previous hash is rule 5's.
+    pub chain_check: bool,
+    /// Rule 4 — `statusRro` answers from the server's state instead of the scripted queue: an open
+    /// shift as the server holds it, `online` false while it holds an offline session (E19: "the
+    /// server reported the register as not online all night" with a session left open; the
+    /// production read of 2026-12-13 reported an open shift and an unfinished session), and the
+    /// signer of the last document it accepted (E9b: after a Z by another cashier the server reports
+    /// the Z's signer). A scripted transport error still wins: the link decides whether an answer
+    /// arrives, the server what it says.
+    pub status_from_server: bool,
+    /// Rule 5 — genesis (E28, 2026-12-13): an EMPTY previous hash is accepted only while the server
+    /// holds no document of the register; once it holds one, the empty hash is refused
+    /// `-12 "ERROR_BAD_HASH_PREV  store <tip> chk "` (`chk` empty) and nothing changes. Also narrows
+    /// [`PeerLedger::has_seen`]`(None)` to "the server still holds nothing", which is what the
+    /// fuzzer's code-request leaves ask (audit row 15).
+    pub genesis: bool,
+    /// Rule 6 — offline codes are single-use (E13a, 2026-12-12: a second document with a code
+    /// already used is refused `-16` with no text); their order and their batch do not matter
+    /// (E13b, E13c — nothing else is checked).
+    pub single_use_codes: bool,
+    /// Rule 7a — one signer per shift, except its close (E9: a sale by another registered cashier,
+    /// senior or ordinary, either way round, is refused `-2 "there can be only one signatory within
+    /// a shift"`; E11b: a BEGIN by a non-opener, the same refusal; E9b: a Z by another registered
+    /// cashier is accepted, in every role combination; E11: an offline Z by another cashier is
+    /// accepted). The END is the other exception, and it MOVES the shift's signer (E40,
+    /// 2026-12-13: an END signed by an ordinary non-opener inside the open shift was accepted, and
+    /// from then on the opener's own sale was refused `-2 "there can be only one signatory within
+    /// a shift"` until the Z — the server takes the END's signer as the shift's signer). Which key
+    /// then counts as holding the shift for rule 7b was not observed; the opener's key keeps it
+    /// here until the close.
+    pub one_signer_per_shift: bool,
+    /// Rule 7b — one open shift per key across registers (rehearsal 2026-12-13; protocol 262576
+    /// line 39, text at line 127): a SHIFT_OPEN signed by a key that holds an open shift on another
+    /// register is refused `-2 "this key opens a shift on another device fn <that register>"`.
+    /// Needs the registers' simulated servers to share one [`KeyShiftRegistry`]
+    /// ([`PeerLedger::share_key_registry`]).
+    pub one_shift_per_key: bool,
+}
+
+impl ServerRules {
+    /// Every rule off — the simulated server of every lane built before slice 2 (the `Default`).
+    pub const OFF: Self = Self {
+        shift_state: false,
+        offline_session: false,
+        chain_check: false,
+        status_from_server: false,
+        genesis: false,
+        single_use_codes: false,
+        one_signer_per_shift: false,
+        one_shift_per_key: false,
+    };
+
+    /// Every rule on — the tax server as the live experiments of 2026-12-12/13 found it.
+    pub const REALISTIC: Self = Self {
+        shift_state: true,
+        offline_session: true,
+        chain_check: true,
+        status_from_server: true,
+        genesis: true,
+        single_use_codes: true,
+        one_signer_per_shift: true,
+        one_shift_per_key: true,
+    };
+
+    /// Does any switched-on rule read the document's signer? Only then is it looked up.
+    fn needs_signer(&self) -> bool {
+        self.one_signer_per_shift || self.one_shift_per_key || self.status_from_server
+    }
+}
+
+/// Rule 7b's server-wide fact: which key holds an open shift on which register. One instance is one
+/// tax server — a harness with several registers hands the SAME instance to each register's peer
+/// ([`PeerLedger::share_key_registry`]); a peer given none keeps a private one. Locking: a peer
+/// takes its own lock, then this one; this one never calls back into a peer.
+#[derive(Debug, Default)]
+pub struct KeyShiftRegistry {
+    /// signer → fiscal number of the register where that key's shift is open.
+    open: Mutex<HashMap<String, String>>,
+}
+
+impl KeyShiftRegistry {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    /// Declare that `signer`'s key holds an open shift on `fiscal_number` — what an accepted
+    /// SHIFT_OPEN records, and what a harness seeds for a world that starts with a shift open.
+    pub fn hold(&self, signer: &str, fiscal_number: &str) {
+        self.open
+            .lock()
+            .unwrap()
+            .insert(signer.to_string(), fiscal_number.to_string());
+    }
+
+    /// The register where `signer`'s key holds an open shift, if any.
+    pub fn holder_of(&self, signer: &str) -> Option<String> {
+        self.open.lock().unwrap().get(signer).cloned()
+    }
+
+    /// The shift `signer` opened on `fiscal_number` is closed (by whoever signed the Z).
+    fn release(&self, signer: &str, fiscal_number: &str) {
+        let mut open = self.open.lock().unwrap();
+        if open.get(signer).map(String::as_str) == Some(fiscal_number) {
+            open.remove(signer);
+        }
+    }
+}
+
+/// What the simulated server holds for one register beyond its chain tip (slice 2). Moved only by
+/// documents the server TOOK (an accepted reply, or a held one annotated `Took`); read only by the
+/// switched-on rules.
+#[derive(Debug, Default)]
+struct ServerState {
+    shift_open: bool,
+    /// The key that opened the open shift (`None`: unknown, or no shift) — the key rule 7b holds.
+    shift_opener: Option<String>,
+    /// The key rule 7a compares a document's signer with: the opener's, until an END signed by
+    /// another key moves it (E40).
+    shift_signer: Option<String>,
+    session_open: bool,
+    /// The signer of the last document the server accepted (`statusRro`'s `last_signer`).
+    last_signer: Option<String>,
+    /// Every offline code a document the server took carried.
+    used_codes: HashSet<String>,
+}
+
+/// What the server reads off a document besides its chain link: the offline code its envelope
+/// carries (empty: an online-shaped document) and the key that signed it (`None`: unknown — no
+/// signer rule is on, or the gateway recorded no cashier and the harness named no primary).
+#[derive(Debug, Clone, Default)]
+struct SendFacts {
+    code: String,
+    signer: Option<String>,
+}
+
+fn server_refusal(code: i32, message: &str) -> DpsError {
+    DpsError::Server {
+        code,
+        message: message.to_string(),
+    }
+}
+
+/// The live `-12` shape (E2b, E28): two spaces after the code name, `store` = the server's tip,
+/// `chk` = the previous hash the document presented — EMPTY when it presented none (E28 `chk `).
+fn bad_hash_prev(store: &[u8], presented: Option<&[u8]>) -> DpsError {
+    DpsError::Server {
+        code: -12,
+        message: format!(
+            "ERROR_BAD_HASH_PREV  store {} chk {}",
+            hex_lower(store),
+            presented.map(hex_lower).unwrap_or_default(),
+        ),
+    }
+}
+
+/// A Z report (or an explicit shift close) — the one document of a shift another signer may sign
+/// (E9b, E11), and the one that closes it.
+fn closes_shift(doc_type: &str) -> bool {
+    matches!(doc_type, "Z_REPORT" | "SHIFT_CLOSE")
+}
+
 /// One observed disagreement between the outgoing document's chain link and the
 /// peer's tip, recorded on a run that had NOT yet diverged.
 #[derive(Debug, Clone)]
@@ -149,7 +372,8 @@ struct PeerInner {
     /// `live_probe_knk_t112_foreign_mac.rs`). Both are live observations about DIFFERENT input
     /// classes, and neither may be restated as the general rule.
     ///
-    /// Genesis (`None`) counts as seen: an empty `<MAC>` is what a fresh FN legitimately sends.
+    /// Genesis (`None`) counts as seen: an empty `<MAC>` is what a fresh FN legitimately sends
+    /// (with the slice-2 genesis rule on, only while the peer holds no document — `has_seen`).
     seen: HashSet<Vec<u8>>,
     /// Peer-tip axis PHASE C-2 — the document handed over on the LAST `send_chk`, kept so a
     /// `Crash(Send)` (which drops the future before any reply is popped, so `apply_reply` never
@@ -205,9 +429,73 @@ struct PeerInner {
     /// Whether the document handed over on the LAST `send_chk` carried an offline id — read from
     /// the envelope, the one thing the tax service itself sees.
     in_flight_offline: bool,
+    /// Fuzzer-reality slice 2 — the server's rules this peer enforces (all off by default).
+    rules: ServerRules,
+    /// Fuzzer-reality slice 2 — what the server holds for this register beyond its tip.
+    server: ServerState,
+    /// Fuzzer-reality slice 2, rule 7b — the tax server's key → open-shift registry (private
+    /// unless the harness shares one across registers).
+    keys: Arc<KeyShiftRegistry>,
+    /// Fuzzer-reality slice 2 — the register's primary key: the signer of a document the gateway
+    /// recorded no cashier for (BEGIN, END). `None`: unknown.
+    primary_signer: Option<String>,
+    /// The offline code and signer of the document handed over on the LAST `send_chk` — for a
+    /// `Crash(Send)` resolved out-of-band as `Took` (see `in_flight`).
+    in_flight_facts: SendFacts,
+    /// Fuzzer reality lane — who actually signed each document, by its canonical XML's SHA-256
+    /// (= `unsigned_xml_sha256`), as the harness's recording keys wrote it down. When set, the
+    /// signer rules read the signer from here — the key that really signed, the BEGIN and the END
+    /// included — instead of inferring it from the document's cashier column.
+    signature_book: Option<SignatureBook>,
+    /// Fuzzer reality lane — every refusal a switched-on rule put in place of an answer that
+    /// reached the client, as `"<code>:<text>"`, in order (drained by
+    /// [`PeerLedger::take_rule_refusals`]): what the harness compares with the refusals its model
+    /// predicted.
+    rule_refusals: Vec<String>,
 }
 
+/// Fuzzer reality lane — canonical XML SHA-256 → the operator id whose key signed it.
+pub type SignatureBook = Arc<Mutex<HashMap<Vec<u8>, String>>>;
+
 impl PeerInner {
+    /// Fuzzer-reality slice 2 — the server TOOK a document: move the state the rules read. Pure
+    /// bookkeeping, done whether or not a rule is on (nothing reads it while they are off).
+    fn server_takes(&mut self, fiscal_number: &str, doc_type: &str, facts: &SendFacts) {
+        let s = &mut self.server;
+        match doc_type {
+            "SHIFT_OPEN" => {
+                s.shift_open = true;
+                s.shift_opener = facts.signer.clone();
+                s.shift_signer = facts.signer.clone();
+                if let Some(key) = &facts.signer {
+                    self.keys.hold(key, fiscal_number);
+                }
+            }
+            t if closes_shift(t) => {
+                s.shift_open = false;
+                s.shift_signer = None;
+                if let Some(opener) = s.shift_opener.take() {
+                    self.keys.release(&opener, fiscal_number);
+                }
+            }
+            "OFFLINE_SESSION_BEGIN" => s.session_open = true,
+            "OFFLINE_SESSION_END" => {
+                s.session_open = false;
+                // E40 — an END inside the open shift makes its signer the shift's signer.
+                if s.shift_open && facts.signer.is_some() {
+                    s.shift_signer = facts.signer.clone();
+                }
+            }
+            _ => {}
+        }
+        if !facts.code.is_empty() {
+            s.used_codes.insert(facts.code.clone());
+        }
+        if facts.signer.is_some() {
+            s.last_signer = facts.signer.clone();
+        }
+    }
+
     /// The pending code request becomes the latest check, under an id we never learn.
     fn promote_code_request(&mut self) {
         if let Some(data_sign) = self.pending_code_request.take() {
@@ -335,6 +623,235 @@ impl PeerLedger {
         })
     }
 
+    /// Fuzzer-reality slice 2 — switch the server's rules (see [`ServerRules`]). Call it before the
+    /// first send: the state the rules read is kept from the start, but a signer is looked up only
+    /// while a rule that reads it is on.
+    pub fn set_server_rules(&self, rules: ServerRules) {
+        self.inner.lock().unwrap().rules = rules;
+    }
+
+    pub fn server_rules(&self) -> ServerRules {
+        self.inner.lock().unwrap().rules
+    }
+
+    /// Fuzzer-reality slice 2, rule 7b — make this register's simulated server part of the tax
+    /// server `registry` stands for, so a key's open shift on one register is seen from another.
+    /// Call it before the first send (what the private registry recorded so far is not carried).
+    pub fn share_key_registry(&self, registry: Arc<KeyShiftRegistry>) {
+        self.inner.lock().unwrap().keys = registry;
+    }
+
+    pub fn key_registry(&self) -> Arc<KeyShiftRegistry> {
+        Arc::clone(&self.inner.lock().unwrap().keys)
+    }
+
+    /// Fuzzer-reality slice 2 — name the register's primary key: the signer of the documents the
+    /// gateway records no cashier for (the BEGIN and the END it mints itself), which production
+    /// signs with the primary operator's key (`OperatorBindings::signer_for(None)`).
+    pub fn set_primary_signer(&self, signer: &str) {
+        self.inner.lock().unwrap().primary_signer = Some(signer.to_string());
+    }
+
+    /// Fuzzer-reality slice 2 — start the server with a shift open, opened by `opener` (`None`:
+    /// unknown). The fuzzer's capstones start with a shift open locally and no SHIFT_OPEN document;
+    /// with rule 1 on, the server must hold that shift too or the first sale is `-15`.
+    pub fn seed_open_shift(&self, opener: Option<&str>) {
+        let mut g = self.inner.lock().unwrap();
+        g.server.shift_open = true;
+        g.server.shift_opener = opener.map(str::to_string);
+        g.server.shift_signer = opener.map(str::to_string);
+        if let Some(key) = opener {
+            g.keys.hold(key, &self.fiscal_number);
+        }
+    }
+
+    /// Fuzzer reality lane — read every document's signer from `book` (see `signature_book`).
+    pub fn set_signature_book(&self, book: SignatureBook) {
+        self.inner.lock().unwrap().signature_book = Some(book);
+    }
+
+    /// Fuzzer reality lane — the rule refusals given since the last call (see `rule_refusals`).
+    pub fn take_rule_refusals(&self) -> Vec<String> {
+        std::mem::take(&mut self.inner.lock().unwrap().rule_refusals)
+    }
+
+    /// Fuzzer-reality slice 2 — does the server hold an open shift of this register?
+    pub fn server_shift_open(&self) -> bool {
+        self.inner.lock().unwrap().server.shift_open
+    }
+
+    /// Fuzzer-reality slice 2 — does the server hold an offline session of this register open?
+    /// Moved by every document the server took, a held one annotated `Took` included (the slice-3
+    /// [`Self::dps_offline_session_open`] moves only on an accepted reply).
+    pub fn server_session_open(&self) -> bool {
+        self.inner.lock().unwrap().server.session_open
+    }
+
+    /// Fuzzer-reality slice 2 — the refusal the server's switched-on rules give the outgoing
+    /// document, or `None` (see [`ServerRules`] for each rule and its experiment).
+    fn server_rule_reject(
+        &self,
+        resolved: &Option<OutgoingDoc>,
+        facts: &SendFacts,
+    ) -> Option<DpsError> {
+        let g = self.inner.lock().unwrap();
+        let rules = g.rules;
+        if rules == ServerRules::OFF {
+            return None;
+        }
+        let (_, doc_type, previous_hash, _) = resolved.as_ref()?;
+        let doc_type = doc_type.as_str();
+        let s = &g.server;
+        // Rules 5 and 3 — the chain (E28; E2b, E2, E0, E10, E26 round 7).
+        match (previous_hash.as_deref(), g.tip.as_deref()) {
+            (None, Some(tip)) if rules.genesis => return Some(bad_hash_prev(tip, None)),
+            (Some(prev), Some(tip)) if rules.chain_check && prev != tip => {
+                return Some(bad_hash_prev(tip, Some(prev)))
+            }
+            _ => {}
+        }
+        let offline = !facts.code.is_empty();
+        // Rule 2 — the offline session (E12 a–c).
+        if rules.offline_session && s.session_open {
+            if doc_type == "OFFLINE_SESSION_BEGIN" {
+                return Some(server_refusal(-5, "go offline in offline mode"));
+            }
+            if !offline && doc_type != "OFFLINE_SESSION_END" {
+                return Some(server_refusal(-16, ""));
+            }
+        }
+        // Rule 6 — a code is single-use (E13a).
+        if rules.single_use_codes && offline && s.used_codes.contains(&facts.code) {
+            return Some(server_refusal(-16, ""));
+        }
+        // Rule 1 — the shift (E17; E6 for the BEGIN / END).
+        if rules.shift_state {
+            match doc_type {
+                "SHIFT_OPEN" if s.shift_open => {
+                    return Some(server_refusal(-2, "shift is already open"))
+                }
+                "SHIFT_OPEN" | "OFFLINE_SESSION_BEGIN" | "OFFLINE_SESSION_END" => {}
+                _ if !s.shift_open => return Some(server_refusal(-15, "")),
+                _ => {}
+            }
+        }
+        // Rule 7a — one signer per shift, except its close and the END (E9, E11b; E9b, E11, E40).
+        if rules.one_signer_per_shift
+            && s.shift_open
+            && doc_type != "SHIFT_OPEN"
+            && doc_type != "OFFLINE_SESSION_END"
+            && !closes_shift(doc_type)
+        {
+            if let (Some(shift_signer), Some(signer)) = (&s.shift_signer, &facts.signer) {
+                if shift_signer != signer {
+                    return Some(server_refusal(
+                        -2,
+                        "there can be only one signatory within a shift",
+                    ));
+                }
+            }
+        }
+        // Rule 7b — one open shift per key across registers (rehearsal 2026-12-13; 262576:39).
+        if rules.one_shift_per_key && doc_type == "SHIFT_OPEN" {
+            if let Some(other) = facts.signer.as_deref().and_then(|k| g.keys.holder_of(k)) {
+                if other != self.fiscal_number {
+                    return Some(server_refusal(
+                        -2,
+                        &format!("this key opens a shift on another device fn {other}"),
+                    ));
+                }
+            }
+        }
+        None
+    }
+
+    /// Fuzzer-reality slice 2 — put the server's own refusal in place of the scripted reply when the
+    /// reply is one the server's answer would have reached the client as; a held reply stays held,
+    /// but the server did not take the document (see the block comment above [`ServerRules`]).
+    fn apply_server_rules(
+        &self,
+        resolved: &Option<OutgoingDoc>,
+        facts: &SendFacts,
+        reply: Result<CheckAck, DpsError>,
+        truth: Option<PeerAcceptance>,
+    ) -> ScriptedSend {
+        let Some(refusal) = self.server_rule_reject(resolved, facts) else {
+            return (reply, truth);
+        };
+        let answered = match &reply {
+            Ok(_) => true,
+            Err(e) => is_named_peer_verdict(e),
+        };
+        if answered {
+            if let DpsError::Server { code, message } = &refusal {
+                self.inner
+                    .lock()
+                    .unwrap()
+                    .rule_refusals
+                    .push(format!("{code}:{message}"));
+            }
+            (Err(refusal), truth)
+        } else {
+            (reply, Some(PeerAcceptance::NotTook))
+        }
+    }
+
+    /// Fuzzer-reality slice 2, rule 4 — the `statusRro` answer derived from the server's state, or
+    /// `None` while the rule is off.
+    fn server_status(&self) -> Option<StatusSnapshot> {
+        let g = self.inner.lock().unwrap();
+        if !g.rules.status_from_server {
+            return None;
+        }
+        Some(StatusSnapshot {
+            open_shift: g.server.shift_open,
+            online: !g.server.session_open,
+            last_signer: g.server.last_signer.clone().unwrap_or_default(),
+        })
+    }
+
+    /// Fuzzer-reality slice 2, rule 2 — a code request while the server holds an offline session is
+    /// refused `-16` with no text and no codes (E18).
+    fn code_request_reject(&self) -> Option<DpsError> {
+        let g = self.inner.lock().unwrap();
+        (g.rules.offline_session && g.server.session_open).then(|| server_refusal(-16, ""))
+    }
+
+    /// Fuzzer-reality slice 2 — the key that signed the outgoing document (see the block comment
+    /// above [`ServerRules`]). Looked up only while a rule that reads it is on, so the default stub
+    /// runs exactly the queries it ran before.
+    async fn signer_of_outgoing(&self, resolved: &Option<OutgoingDoc>) -> Option<String> {
+        let (needed, primary, book) = {
+            let g = self.inner.lock().unwrap();
+            (
+                g.rules.needs_signer(),
+                g.primary_signer.clone(),
+                g.signature_book.clone(),
+            )
+        };
+        if !needed {
+            return None;
+        }
+        // Fuzzer reality lane: the key that really signed this document, when it was recorded.
+        if let (Some(book), Some((_, _, _, Some(unsigned)))) = (book, resolved) {
+            if let Some(signer) = book.lock().unwrap().get(unsigned).cloned() {
+                return Some(signer);
+            }
+        }
+        let rows: Vec<(Option<String>,)> = sqlx::query_as(
+            "SELECT signed_by_cashier_id FROM fiscal_documents \
+             WHERE fiscal_number = ? AND state = 'SENDING'",
+        )
+        .bind(self.fiscal_number.as_str())
+        .fetch_all(&self.pool)
+        .await
+        .ok()?;
+        match rows.as_slice() {
+            [(cashier,)] => cashier.clone().or(primary),
+            _ => None,
+        }
+    }
+
     /// Mark the run as legitimately diverged.  Callers: the interpreter, for the
     /// no-wire events that move OUR seed without the peer seeing anything
     /// (operator completions) and for a crash whose delivery is unknowable.
@@ -418,10 +935,15 @@ impl PeerLedger {
     /// `true` for genesis and for anything it has accepted or declared; `false` for a value it has
     /// never seen, which is the input class the live probe pinned as `-12 ERROR_BAD_HASH_PREV`.
     /// The caller decides what to do with the answer — the peer only states what it knows.
+    ///
+    /// Fuzzer-reality slice 2, rule 5 (E28): with the genesis rule on, the empty `<MAC>` is
+    /// recognised only while the peer still holds no document (its tip is `None`); once it holds
+    /// one, an empty `<MAC>` is the `-12` the live server gave a register with history.
     pub fn has_seen(&self, tip: Option<&[u8]>) -> bool {
+        let g = self.inner.lock().unwrap();
         match tip {
-            None => true,
-            Some(t) => self.inner.lock().unwrap().seen.contains(t),
+            None => !g.rules.genesis || g.tip.is_none(),
+            Some(t) => g.seen.contains(t),
         }
     }
 
@@ -506,11 +1028,16 @@ impl PeerLedger {
     /// KNOWN one, so the model can keep mirroring instead of falling silent.  `NotTook` moves
     /// nothing and, crucially, does NOT mark the run diverged: both sides still agree, so phase A's
     /// mismatch assertion and the model's mirror both keep their teeth for the rest of the run.
-    fn apply_peer_truth(&self, doc: Option<&OutgoingDoc>, truth: PeerAcceptance) -> bool {
+    fn apply_peer_truth(
+        &self,
+        doc: Option<&OutgoingDoc>,
+        facts: &SendFacts,
+        truth: PeerAcceptance,
+    ) -> bool {
         let mut g = self.inner.lock().unwrap();
         match truth {
             PeerAcceptance::Took => {
-                let Some((_, _, _, Some(unsigned))) = doc else {
+                let Some((_, doc_type, _, Some(unsigned))) = doc else {
                     return false;
                 };
                 g.seen.insert(unsigned.clone());
@@ -520,6 +1047,7 @@ impl PeerLedger {
                         Some("peer TOOK a held document (phase C-2 leaf) — our side holds".into());
                 }
                 g.record_taken_document();
+                g.server_takes(&self.fiscal_number, doc_type, facts);
                 true
             }
             PeerAcceptance::NotTook => false,
@@ -530,25 +1058,34 @@ impl PeerLedger {
     /// `Crash(Send)`): the envelope was delivered and the future dropped before the pop, so the
     /// scripted leaf is provably never consumed and the choice has to arrive out-of-band.
     pub fn resolve_in_flight(&self, truth: PeerAcceptance) {
-        let doc = self.inner.lock().unwrap().in_flight.clone();
-        self.apply_peer_truth(doc.as_ref(), truth);
+        let (doc, facts) = {
+            let g = self.inner.lock().unwrap();
+            (g.in_flight.clone(), g.in_flight_facts.clone())
+        };
+        self.apply_peer_truth(doc.as_ref(), &facts, truth);
     }
 
     /// Called by the stub BEFORE the reply is produced: compare the outgoing
     /// document's chain link against the peer tip.  Returns the resolved row so
-    /// the caller can advance the tip once the reply is known.
+    /// the caller can advance the tip once the reply is known, with what the server reads off the
+    /// document besides (fuzzer-reality slice 2: its offline code and its signer).
     async fn observe_send(
         &self,
         check_sign: Vec<u8>,
         document_id: Option<String>,
-        offline: bool,
-    ) -> Option<OutgoingDoc> {
+        id_offline: String,
+    ) -> (Option<OutgoingDoc>, SendFacts) {
         let resolved = self.resolve_outgoing().await;
+        let facts = SendFacts {
+            signer: self.signer_of_outgoing(&resolved).await,
+            code: id_offline,
+        };
         let mut g = self.inner.lock().unwrap();
         g.in_flight = resolved.clone();
         g.in_flight_sign = Some(check_sign);
         g.in_flight_id = document_id;
-        g.in_flight_offline = offline;
+        g.in_flight_offline = !facts.code.is_empty();
+        g.in_flight_facts = facts.clone();
         match &resolved {
             None => {
                 g.unresolved_sends += 1;
@@ -565,7 +1102,7 @@ impl PeerLedger {
                 }
             }
         }
-        resolved
+        (resolved, facts)
     }
 
     /// Called by the stub AFTER the reply is known.  Accepting reply ⇒ the peer
@@ -576,6 +1113,7 @@ impl PeerLedger {
     fn apply_reply(
         &self,
         resolved: Option<OutgoingDoc>,
+        facts: &SendFacts,
         reply: &Result<CheckAck, DpsError>,
         truth: Option<PeerAcceptance>,
     ) {
@@ -586,7 +1124,7 @@ impl PeerLedger {
         // (excluded, spec §10).
         if let Some(truth) = truth {
             if matches!(reply, Err(e) if !is_named_peer_verdict(e)) {
-                self.apply_peer_truth(resolved.as_ref(), truth);
+                self.apply_peer_truth(resolved.as_ref(), facts, truth);
                 return;
             }
         }
@@ -602,6 +1140,10 @@ impl PeerLedger {
                     Some("OFFLINE_SESSION_BEGIN") => g.dps_offline_session_open = true,
                     Some("OFFLINE_SESSION_END") => g.dps_offline_session_open = false,
                     _ => {}
+                }
+                // Fuzzer-reality slice 2 — the server's own state (shift, session, codes, signer).
+                if let Some((_, doc_type, _, _)) = &resolved {
+                    g.server_takes(&self.fiscal_number, doc_type, facts);
                 }
                 if let Some((_, _, _, Some(unsigned))) = resolved {
                     g.seen.insert(unsigned.clone());
@@ -864,22 +1406,22 @@ impl DpsChannel for ScriptedDps {
     async fn send_chk(&self, envelope: CheckEnvelope) -> Result<CheckAck, DpsError> {
         self.send_calls.fetch_add(1, Ordering::SeqCst);
         let check_sign = self.peer.as_ref().map(|_| envelope.check_sign.clone());
-        let offline = !envelope.id_offline.is_empty();
+        let id_offline = envelope.id_offline.clone();
         self.calls.lock().unwrap().push(DpsCall::SendChk(envelope));
         // Peer-tip axis phase A: observe BEFORE the hang hook, so a `Crash(Send)`
         // (which drops the future while parked, never reaching the pop) still
         // records what the peer was handed.  Observation only — the reply below
         // is exactly what the script says.
-        let resolved = match &self.peer {
+        let (resolved, facts) = match &self.peer {
             Some(peer) => {
                 peer.observe_send(
                     check_sign.unwrap_or_default(),
                     self.document_id.clone(),
-                    offline,
+                    id_offline,
                 )
                 .await
             }
-            None => None,
+            None => (None, SendFacts::default()),
         };
         let block = self.send_block.lock().unwrap().take();
         if let Some(block) = block {
@@ -907,19 +1449,23 @@ impl DpsChannel for ScriptedDps {
         // have refused regardless of what the generator intended for this send.
         // `apply_reply` then sees the reply that was actually returned, so the
         // tip bookkeeping never diverges from what the client observed.
-        let reply = match &self.peer {
+        let (reply, peer_truth) = match &self.peer {
             // Fuzzer slice 3: and an offline document outside an offline session the peer
             // opened is refused `-5`. Disjoint from the derived `-12` (that one fires only once
             // the run has diverged, this one only before), so their order is immaterial.
-            Some(peer) => peer
+            Some(peer) => match peer
                 .derived_reject(&resolved)
                 .or_else(|| peer.session_reject(&resolved))
-                .map(Err)
-                .unwrap_or(reply),
-            None => reply,
+            {
+                Some(refusal) => (Err(refusal), peer_truth),
+                // Fuzzer-reality slice 2: the server's own rules (all off by default, and then
+                // this is the scripted pair unchanged).
+                None => peer.apply_server_rules(&resolved, &facts, reply, peer_truth),
+            },
+            None => (reply, peer_truth),
         };
         if let Some(peer) = &self.peer {
-            peer.apply_reply(resolved, &reply, peer_truth);
+            peer.apply_reply(resolved, &facts, &reply, peer_truth);
         }
         reply
     }
@@ -984,6 +1530,15 @@ impl DpsChannel for ScriptedDps {
 
     async fn status_rro(&self, _: &CheckSignBlob) -> Result<StatusSnapshot, DpsError> {
         let popped = self.status_q.lock().unwrap().pop_front();
+        // Fuzzer-reality slice 2, rule 4: the answer comes from the server's state — unless the
+        // script says the answer never arrived (a scripted error). The scripted leaf, if any, is
+        // consumed either way, so the queue stays in lockstep with the calls.
+        if let Some(snapshot) = self.peer.as_ref().and_then(|p| p.server_status()) {
+            return match popped {
+                Some(Err(e)) => Err(e),
+                _ => Ok(snapshot),
+            };
+        }
         popped.unwrap_or_else(|| {
             Err(DpsError::Internal(
                 "ScriptedDps.status_rro: response queue empty (over-call / caller forgot to enqueue)"
@@ -1005,6 +1560,18 @@ impl DpsChannel for ScriptedDps {
         }
         self.calls.lock().unwrap().push(DpsCall::AskCodes(envelope));
         let popped = self.ask_codes_q.lock().unwrap().pop_front();
+        // Fuzzer-reality slice 2, rule 2 (E18): inside an offline session the server refuses the
+        // request `-16` — in place of a scripted answer; a scripted loss stays a loss.
+        if let Some(refusal) = self.peer.as_ref().and_then(|p| p.code_request_reject()) {
+            let answered = match &popped {
+                Some(Ok(_)) => true,
+                Some(Err(e)) => is_named_peer_verdict(e),
+                None => false,
+            };
+            if answered {
+                return Err(refusal);
+            }
+        }
         popped.unwrap_or_else(|| {
             Err(DpsError::Internal(
                 "ScriptedDps.ask_offline_codes: response queue empty (over-call / caller forgot to enqueue)"

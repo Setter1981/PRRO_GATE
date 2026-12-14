@@ -1,0 +1,4 @@
+test-support	prro	prro::migration_027_boundary_assert	clean_db_passes_migration_027	false
+test-support	prro	prro::migration_027_boundary_assert	hazard_row_aborts_migration_027	false
+test-support	prro	prro::migration_027_boundary_assert	hazard_row_non_ack_states_abort_migration_027	false
+test-support	prro	prro::migration_027_boundary_assert	legit_post_a3_sent_doc_not_reflagged_on_remigrate	false

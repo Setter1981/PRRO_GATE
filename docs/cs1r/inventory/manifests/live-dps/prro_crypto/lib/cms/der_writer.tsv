@@ -1,0 +1,5 @@
+live-dps	prro_crypto	prro_crypto	cms::der_writer::tests::test_explicit_context_tag	false
+live-dps	prro_crypto	prro_crypto	cms::der_writer::tests::test_integer_u32_high_bit	false
+live-dps	prro_crypto	prro_crypto	cms::der_writer::tests::test_integer_u32_small	false
+live-dps	prro_crypto	prro_crypto	cms::der_writer::tests::test_octet_string	false
+live-dps	prro_crypto	prro_crypto	cms::der_writer::tests::test_sequence_empty	false

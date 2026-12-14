@@ -1,0 +1,3 @@
+test-support	maria304_driver	maria304_driver::pilot_scenario	alcohol_receipt_uses_cyrillic_dual_tax_codes_correctly	false
+test-support	maria304_driver	maria304_driver::pilot_scenario	cigarettes_dual_tax_mode_uses_group_four	false
+test-support	maria304_driver	maria304_driver::pilot_scenario	full_restaurant_receipt_with_alcohol_cigarettes_and_card_slip	false

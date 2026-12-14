@@ -1,0 +1,7 @@
+live-dps	prro	prro::repo_ingress_inbox_idempotency	delete_new_by_request_id_never_drops_advanced_row	false
+live-dps	prro	prro::repo_ingress_inbox_idempotency	delete_new_by_request_id_pins_rows_affected	false
+live-dps	prro	prro::repo_ingress_inbox_idempotency	different_idempotency_keys_create_separate_rows	false
+live-dps	prro	prro::repo_ingress_inbox_idempotency	first_insert_creates	false
+live-dps	prro	prro::repo_ingress_inbox_idempotency	recovery_identity_round_trips_created_replay_and_legacy_null	false
+live-dps	prro	prro::repo_ingress_inbox_idempotency	second_with_different_hash_conflicts	false
+live-dps	prro	prro::repo_ingress_inbox_idempotency	second_with_same_hash_replays	false

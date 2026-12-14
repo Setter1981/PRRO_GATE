@@ -1,0 +1,5 @@
+test-support	prro	prro::admin_ui_ledger	receipt_pages_show_the_taxes_of_their_own_kind	false
+test-support	prro	prro::admin_ui_ledger	shifts_list_shift_and_receipt_pages_reuse_the_z_aggregation	false
+test-support	prro	prro::admin_ui_ledger	the_list_shows_codes_and_the_receipts_cancelled_with_the_rejected_one	false
+test-support	prro	prro::admin_ui_ledger	the_overview_reports_the_last_backup_of_each_database	false
+test-support	prro	prro::admin_ui_ledger	the_period_page_shows_exactly_what_period_report_computes	false
