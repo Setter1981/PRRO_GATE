@@ -201,8 +201,28 @@ async fn blocked() -> Stand {
     )
     .await
     .unwrap();
+    // Three unused offline codes — the re-adoption drops them.
+    for lnd in 1..=3i64 {
+        sqlx::query("INSERT INTO offline_codes (fiscal_number, code_lnd, dps_code) VALUES (?, ?, ?)")
+            .bind(FN)
+            .bind(lnd)
+            .bind(format!("P-CODE-{lnd}"))
+            .execute(&stand.pool)
+            .await
+            .unwrap();
+    }
     add_test_cashier(&stand);
     stand
+}
+
+async fn unused_codes(stand: &Stand) -> i64 {
+    sqlx::query_scalar(
+        "SELECT COUNT(*) FROM offline_codes WHERE fiscal_number = ? AND consumed_at IS NULL",
+    )
+    .bind(FN)
+    .fetch_one(&stand.pool)
+    .await
+    .unwrap()
 }
 
 fn maintenance_path() -> String {
@@ -361,6 +381,7 @@ async fn readoption_from_the_page_shows_the_facts_and_needs_the_consent() {
         "Шлюз продовжить ланцюжок підписів від останнього документа в ДПС і зніме блокування; \
          історія документів у шлюзі не зміниться, локальна нумерація продовжиться.",
         "<input type=\"hidden\" name=\"resume_after_other_program\" value=\"1\">",
+        "Невикористані офлайн-коди каси (3) буде вилучено — після цього запросіть нові.",
         "Так, виконати",
     ] {
         assert!(r.body.contains(words), "{words}: {}", r.body);
@@ -388,6 +409,7 @@ async fn readoption_from_the_page_shows_the_facts_and_needs_the_consent() {
     );
     assert_eq!(dps.status_calls(), 0, "nothing asked");
     assert_eq!(mode(&stand.pool).await, "BLOCKED");
+    assert_eq!(unused_codes(&stand).await, 3, "nothing dropped yet");
 
     // Confirmed, with the consent: adopted.
     answers(&dps);
@@ -400,6 +422,21 @@ async fn readoption_from_the_page_shows_the_facts_and_needs_the_consent() {
              збережена. Тепер можна відкривати зміну."
         ),
         "{}",
+        r.body
+    );
+    assert!(
+        r.body.contains(
+            "Невикористані офлайн-коди (3) вилучено — інша програма могла отримати ті самі: \
+             запросіть нові («Запросити офлайн-коди»)."
+        ),
+        "{}",
+        r.body
+    );
+    assert_eq!(unused_codes(&stand).await, 0);
+    assert!(
+        r.body
+            .contains(&format!("action=\"{}/request-offline-codes\"", maintenance_path())),
+        "the step that refills the pool is offered: {}",
         r.body
     );
     assert_eq!(mode(&stand.pool).await, "ONLINE");

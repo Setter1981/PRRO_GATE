@@ -43,7 +43,9 @@
 //! (`ADOPT_LEDGER_HAS_ISSUED_DOCUMENTS`) before the tax service is asked. A tax service that
 //! holds no document of a register with history is refused ([`Refused::NoDocumentOnServer`]).
 //! The write is the one above, in the same transaction, plus the move `BLOCKED → ONLINE` of a
-//! register the tip guard blocked (the adoption row records it). Local history stays as it is;
+//! register the tip guard blocked and the removal of its unused offline codes (the other
+//! program may hold the same ones — `drop_unused_offline_codes_tx`; no code request is sent
+//! here); the adoption row records both. Local history stays as it is;
 //! the local number counter continues (the tax service does not check local numbers, E16). The
 //! witness's `lnd_at_write` is `next_lnd`, above every document here, so every reader of the
 //! chain tip — the tip guard (`boot_phase::tip_consistency` through
@@ -500,6 +502,57 @@ pub struct Adopted {
     pub history: Option<History>,
     /// The register was `BLOCKED` by the start's tip guard and is `ONLINE` now.
     pub block_lifted: bool,
+    /// Re-adoption only: the offline codes not consumed here, removed — the other program may
+    /// have been given and used the same codes (`drop_unused_offline_codes_tx`). `None` for a
+    /// register that never issued a document here (nothing dropped).
+    pub offline_codes_dropped: Option<DroppedCodes>,
+}
+
+/// The offline codes a re-adoption removed: how many, and the first and last code (by the
+/// pool's order; `None` for a code row without the tax service's code).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DroppedCodes {
+    pub count: i64,
+    pub first: Option<String>,
+    pub last: Option<String>,
+}
+
+/// Re-adoption: remove the register's offline codes not consumed here, in the caller's write
+/// transaction. While the register worked past the gateway, the other program asked the tax
+/// service for codes and was given the very codes this pool holds as unused (seen live
+/// 2026-12-14), then used some; the pool's next offline session would take those, and the
+/// drain would be refused (a code is used once). The rows are DELETED, not marked: a kept row
+/// would make the next request's `INSERT OR IGNORE` (`offline_sessions::insert_dps_codes_tx`,
+/// unique `(fiscal_number, dps_code)`) skip the same code for ever. Consumed codes — and the
+/// documents bound to them — stay. New codes come from `request-offline-codes` (the command, the
+/// maintenance page) or the service's automatic request; none is asked for here.
+async fn drop_unused_offline_codes_tx(
+    tx: &mut crate::db::tx::WriteTxConn<'_>,
+    fiscal_number: &str,
+) -> anyhow::Result<DroppedCodes> {
+    // ordering-justified: `(fiscal_number, code_lnd)` is the table's PRIMARY KEY, so `code_lnd`
+    // is unique within one register — a total order (the order the pool hands codes out).
+    let (first, last): (Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT (SELECT dps_code FROM offline_codes \
+                  WHERE fiscal_number = ?1 AND consumed_at IS NULL ORDER BY code_lnd ASC LIMIT 1), \
+                (SELECT dps_code FROM offline_codes \
+                  WHERE fiscal_number = ?1 AND consumed_at IS NULL ORDER BY code_lnd DESC LIMIT 1)",
+    )
+    .bind(fiscal_number)
+    .fetch_one(&mut **tx)
+    .await?;
+    let count = sqlx::query(
+        "DELETE FROM offline_codes WHERE fiscal_number = ? AND consumed_at IS NULL",
+    )
+    .bind(fiscal_number)
+    .execute(&mut **tx)
+    .await?
+    .rows_affected();
+    Ok(DroppedCodes {
+        count: i64::try_from(count)?,
+        first,
+        last,
+    })
 }
 
 /// The latest document's taxpayer number (bounded, digits only; `None` — missing) and the
@@ -745,6 +798,8 @@ struct Local {
     docs: DocStats,
     /// `fiscal_documents::last_submitted_server_fiscal_no`.
     our_last_delivered: Option<String>,
+    /// The register's offline codes not consumed here.
+    unused_codes: i64,
     session: Option<String>,
     unclosed_shift: Option<String>,
     documents: i64,
@@ -832,6 +887,12 @@ async fn observe(conn: &mut SqliteConnection, fiscal_number: &str) -> sqlx::Resu
     }
     let our_last_delivered =
         fiscal_documents::last_submitted_server_fiscal_no(&mut *conn, fiscal_number).await?;
+    let unused_codes: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM offline_codes WHERE fiscal_number = ? AND consumed_at IS NULL",
+    )
+    .bind(fiscal_number)
+    .fetch_one(&mut *conn)
+    .await?;
     // Only a BLOCKED register's block is looked up (the audit journal is read for it).
     let block = match &node {
         NodeObs::Present { mode, .. } if mode == "BLOCKED" => {
@@ -859,6 +920,7 @@ async fn observe(conn: &mut SqliteConnection, fiscal_number: &str) -> sqlx::Resu
         fenced: fenced == 1,
         docs,
         our_last_delivered,
+        unused_codes,
         session,
         unclosed_shift,
         documents,
@@ -1719,6 +1781,12 @@ async fn write_adoption(
             if z.after != z.before {
                 move_z_counter(tx, &fn_owned, z).await?;
             }
+            // Re-adoption only: the codes this pool holds as unused may be the other program's
+            // by now — removed; nothing is asked for here.
+            let offline_codes_dropped = match facts.history {
+                Some(_) => Some(drop_unused_offline_codes_tx(tx, &fn_owned).await?),
+                None => None,
+            };
             // The block the start's tip guard put on the mismatch this adoption resolves
             // (re-checked above: a BLOCKED register passes only with that cause, and with no
             // offline session — so ONLINE, as `tip_block` lifts a session-less register).
@@ -1754,6 +1822,7 @@ async fn write_adoption(
                 taxpayer_differs,
                 history,
                 block_lifted,
+                offline_codes_dropped,
             };
             let payload = serde_json::json!({
                 "fiscal_number": fn_owned,
@@ -1796,6 +1865,15 @@ async fn write_adoption(
                     "tax_service_last": h.tax_service_last,
                     "consent": "resume_after_other_program",
                 })),
+                // Re-adoption only (`null` otherwise): the unused offline codes removed.
+                "offline_codes_dropped": adopted.offline_codes_dropped.as_ref().map(|d| {
+                    serde_json::json!({
+                        "count": d.count,
+                        "first": d.first,
+                        "last": d.last,
+                        "refill": "request-offline-codes, or the service's automatic request",
+                    })
+                }),
             });
             audit_log::append_tx(
                 tx,
@@ -2079,6 +2157,24 @@ pub async fn dry_run(
             }
         },
     ));
+    // Re-adoption drops the pool's unused offline codes (`drop_unused_offline_codes_tx`).
+    let unused = local.unused_codes;
+    checks.push(line(
+        "offline codes (here)",
+        match (&history, &doc) {
+            (None, _) => CheckOutcome::Ok(format!(
+                "{unused} unused here, kept — no document was issued here"
+            )),
+            (Some(_), DryDoc::Read(_)) if in_step => {
+                CheckOutcome::Ok(format!("{unused} unused here, kept — nothing to adopt"))
+            }
+            (Some(_), DryDoc::Read(_)) => CheckOutcome::Ok(format!(
+                "{unused} unused offline codes here will be dropped; new ones are requested \
+                 after the adoption"
+            )),
+            (Some(_), _) => not_evaluated("no readable document"),
+        },
+    ));
 
     // The verdict.
     let mut codes: Vec<&'static str> = Vec::new();
@@ -2191,6 +2287,8 @@ pub struct Readoption {
     /// The first local condition that does not hold (`None` — re-adoption is possible; the
     /// action itself asks the tax service and re-checks everything).
     pub unmet: Option<Refused>,
+    /// The offline codes not consumed here — the re-adoption drops them.
+    pub unused_codes: i64,
 }
 
 /// [`Readoption`] of `fiscal_number`: `None` unless the register is `BLOCKED` and its newest
@@ -2235,5 +2333,6 @@ pub async fn readoption(
             tax_service_last: dps_last_chk_id.as_deref().map(bounded_word),
         },
         unmet,
+        unused_codes: local.unused_codes,
     }))
 }

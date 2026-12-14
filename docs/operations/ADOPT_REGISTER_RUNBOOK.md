@@ -192,5 +192,17 @@ here, our last delivered id, the tax service's id, the previous seed, `mode_befo
 `tip_block_cleared`. The history here is not touched; the local numbering continues. A restart
 afterwards stays `ONLINE` (the start takes the adopted document as our tip).
 
+**The unused offline codes are dropped** (deleted, in the same transaction; count and first /
+last code in `offline_codes_dropped` of the CRITICAL row, a dry-run line beforehand). The other
+program may have asked the tax service for codes and been given exactly the ones this gateway
+held as unused (seen live 2026-12-14), then used some; an offline session on them would be
+refused at the drain. No code is requested by the adoption. Refill: `prro admin
+request-offline-codes` or «Запросити офлайн-коди» on the maintenance page (offered whenever the
+register is `ONLINE`), or the service's automatic request if `[offline] auto_replenish_codes` is
+on (off by default; it asks once the register is `ONLINE` with an opened shift and its free
+codes are at or below the minimum). Until then the register works online only: an outage does
+not move it offline (`AUTO_GO_OFFLINE_NOT_ENTERED`, `NO_OFFLINE_CODES`), and the card says
+«Закінчилися офлайн-коди».
+
 Not known to the gateway: the other program's cash movements (the next shift opens with the
 cash this gateway counted last) and the offline time it used this month.

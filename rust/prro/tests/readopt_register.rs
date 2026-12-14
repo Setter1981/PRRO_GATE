@@ -35,12 +35,13 @@ use prro::db::repositories::{fiscal_number_config as fn_repo, fiscal_number_conf
 use prro::db::tx::with_immediate;
 use prro::operator_actions::{self, ActionOutcome, ActionReport};
 use prro::services::reconciliation::adopt::{
-    AdoptOptions, Adopted, CheckOutcome, DryRun, DryRunVerdict, History, TaxService,
+    AdoptOptions, Adopted, CheckOutcome, DroppedCodes, DryRun, DryRunVerdict, History,
+    TaxService,
 };
 use prro::services::reconciliation::{ReconciliationRuntime, RuntimeView};
 use prro::services::write_path::inline;
 use prro::services::write_path::stage_sign::SigningContext;
-use prro::transports::dps::dto::{CheckAck, CheckSignBlob, StatusSnapshot};
+use prro::transports::dps::dto::{CheckAck, CheckSignBlob, OfflineCodesResponse, StatusSnapshot};
 use prro::transports::dps::error::DpsError;
 use prro::App;
 use prro_crypto::cms::{CmsBuildOptions, CmsProfile, CmsSigner, RawSigner, SignerError};
@@ -1214,4 +1215,207 @@ async fn the_dry_run_names_every_unmet_condition_on_its_own_line() {
         ])
     );
     assert!(stand.rows("REGISTER_ADOPT_REFUSED").await.is_empty());
+}
+
+// ═══════════════════════════ the offline-code pool ═══════════════════════════
+
+/// The register's offline codes: `(code_lnd, dps_code, consumed_at, consumed_by_document_id)`,
+/// by the pool's order.
+type CodeRow = (i64, Option<String>, Option<String>, Option<Vec<u8>>);
+
+impl Stand {
+    async fn codes(&self) -> Vec<CodeRow> {
+        sqlx::query_as(
+            "SELECT code_lnd, dps_code, consumed_at, consumed_by_document_id FROM offline_codes \
+             WHERE fiscal_number = ? ORDER BY code_lnd",
+        )
+        .bind(FN)
+        .fetch_all(self.pool())
+        .await
+        .unwrap()
+    }
+
+    async fn free_codes(&self) -> usize {
+        self.codes()
+            .await
+            .iter()
+            .filter(|c| c.2.is_none())
+            .count()
+    }
+
+    /// `codes` as the tax service handed them out — through the pool's own insert.
+    async fn store_codes(&self, codes: Vec<String>) {
+        with_immediate(self.pool(), move |tx| {
+            Box::pin(async move {
+                prro::db::repositories::offline_sessions::insert_dps_codes_tx(tx, FN, &codes)
+                    .await
+                    .map(|_| ())
+                    .map_err(Into::into)
+            })
+        })
+        .await
+        .unwrap();
+    }
+}
+
+fn batch(from: u32, to: u32) -> Vec<String> {
+    (from..=to).map(|i| format!("B-CODE-{i:03}")).collect()
+}
+
+/// The rehearsal's register with a code it used (bound to our sale, by hand — the documents
+/// here are online) and 98 unused codes — the very ones the tax service later handed the other
+/// program — blocked at the start after the other program's Z No. 3. `(stand, our sale's id,
+/// the consumed code's row, the documents before)`.
+async fn blocked_with_98_unused_codes() -> (
+    Stand,
+    Vec<u8>,
+    CodeRow,
+    Vec<(String, String, Option<Vec<u8>>, Option<Vec<u8>>)>,
+) {
+    let stand = register_with_history_here().await;
+    let sale: Vec<u8> = sqlx::query_scalar(
+        "SELECT document_id FROM fiscal_documents WHERE fiscal_number = ? AND doc_type = 'SELL'",
+    )
+    .bind(FN)
+    .fetch_one(stand.pool())
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO offline_codes (fiscal_number, code_lnd, dps_code, consumed_at, \
+            consumed_by_document_id) VALUES (?, 1, 'USED-1', '2026-12-13T10:00:00Z', ?)",
+    )
+    .bind(FN)
+    .bind(&sale)
+    .execute(stand.pool())
+    .await
+    .unwrap();
+    stand.store_codes(batch(1, 98)).await;
+    assert_eq!(stand.free_codes().await, 98, "fixture");
+    let consumed = stand.codes().await.remove(0);
+    stand.history(FOREIGN_ID, &other_z(3));
+    stand.last_chk_answers_latest();
+    stand.start().await;
+    assert_eq!(stand.node().await.0, "BLOCKED", "fixture");
+    let docs = stand.docs().await;
+    (stand, sale, consumed, docs)
+}
+
+/// Re-adoption drops the unused offline codes — the other program may have been given the very
+/// same ones — and says so in the dry run, the CRITICAL row and the command line; the consumed
+/// code and its document stay; no code is asked for.
+#[tokio::test]
+async fn a_readoption_drops_the_unused_offline_codes() {
+    let (stand, sale, consumed, docs) = blocked_with_98_unused_codes().await;
+    stand.answers(false, true);
+    let report = stand.dry_run(true).await;
+    ok_with(
+        &report,
+        "offline codes (here)",
+        "98 unused offline codes here will be dropped; new ones are requested after the adoption",
+    );
+    assert_eq!(stand.free_codes().await, 98, "the dry run dropped nothing");
+
+    stand.answers(false, true);
+    let (adopted, outcome) = stand.adopted(None).await;
+
+    assert_eq!(
+        adopted.offline_codes_dropped,
+        Some(DroppedCodes {
+            count: 98,
+            first: Some("B-CODE-001".into()),
+            last: Some("B-CODE-098".into()),
+        })
+    );
+    assert_eq!(stand.free_codes().await, 0, "no unused code left");
+    assert_eq!(consumed.3.as_deref(), Some(&sale[..]));
+    assert_eq!(
+        stand.codes().await,
+        vec![consumed],
+        "the consumed code stays as it was"
+    );
+    assert_eq!(stand.docs().await, docs, "the documents untouched");
+    let p = &stand.rows("REGISTER_ADOPTED_FROM_TAX_SERVICE").await[0].2;
+    assert_eq!(p["offline_codes_dropped"]["count"], 98);
+    assert_eq!(p["offline_codes_dropped"]["first"], "B-CODE-001");
+    assert_eq!(p["offline_codes_dropped"]["last"], "B-CODE-098");
+    assert_eq!(
+        printed(outcome).stdout[2],
+        "ADMIN_ADOPT_REGISTER NOTE 98 unused offline codes dropped (first B-CODE-001, last \
+         B-CODE-098) — the other program may hold the same ones; request new ones: prro admin \
+         request-offline-codes"
+    );
+    assert!(
+        !stand
+            .dps
+            .calls()
+            .iter()
+            .any(|c| matches!(c, DpsCall::AskCodes(_))),
+        "no code request"
+    );
+    stand.scan_clean("after the re-adoption").await;
+}
+
+/// After it the pool refills from the tax service's list — the dropped codes among it — and not
+/// one of them is skipped as already known: the rows are gone, not marked.
+#[tokio::test]
+async fn after_a_readoption_the_code_request_stores_the_whole_list() {
+    use prro::services::offline_sync::offline_code_replenish::{
+        OfflineCodeReplenishService, RequestedBy,
+    };
+    let (stand, _, consumed, _) = blocked_with_98_unused_codes().await;
+    stand.answers(false, true);
+    stand.adopted(None).await;
+    // The tax service hands out the 95 the other program left, and four new ones.
+    let list = [batch(4, 98), batch(99, 102)].concat();
+    stand.dps.push_ask_codes(Ok(OfflineCodesResponse {
+        codes: list.clone(),
+    }));
+
+    let summary = OfflineCodeReplenishService::replenish_signed_by(
+        &stand.app,
+        stand.dps.as_ref(),
+        &signing_ctx(),
+        FN,
+        TN,
+        1,
+        99,
+        RequestedBy::Operator,
+    )
+    .await
+    .expect("the code request is accepted");
+
+    assert_eq!((summary.inserted, summary.deduped), (99, 0), "none deduped");
+    let codes = stand.codes().await;
+    assert_eq!(codes[0], consumed);
+    let stored: Vec<String> = codes[1..].iter().map(|c| c.1.clone().unwrap()).collect();
+    assert_eq!(stored, list, "the whole list, in its order");
+    assert_eq!(stand.free_codes().await, 99);
+    stand.scan_clean("after the code request").await;
+}
+
+/// A first adoption (the register never issued a document here) drops nothing.
+#[tokio::test]
+async fn a_first_adoption_drops_no_offline_code() {
+    let stand = fresh_register().await;
+    stand.store_codes(batch(1, 5)).await;
+    stand.history(FOREIGN_ID, &other_z(3));
+    stand.answers(false, true);
+    let report = stand.dry_run(false).await;
+    ok_with(
+        &report,
+        "offline codes (here)",
+        "5 unused here, kept — no document was issued here",
+    );
+
+    stand.answers(false, true);
+    let adopted = match stand.adopt(false, None).await {
+        Ok(AdoptRegisterOutcome::Adopted { adopted, .. }) => adopted,
+        other => panic!("expected Adopted, got {other:?}"),
+    };
+
+    assert_eq!(adopted.offline_codes_dropped, None);
+    assert_eq!(stand.free_codes().await, 5, "kept");
+    let p = &stand.rows("REGISTER_ADOPTED_FROM_TAX_SERVICE").await[0].2;
+    assert!(p["offline_codes_dropped"].is_null(), "{p}");
+    assert_eq!(p["with_history"], false);
 }
