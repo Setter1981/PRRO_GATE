@@ -1,0 +1,2 @@
+test-support	prro	prro	db::repositories::fiscal_number_config::tests::a_registers_header_tn_follows_its_vat_number	false
+test-support	prro	prro	db::repositories::fiscal_number_config::tests::the_header_tn_is_the_vat_number_when_set_else_the_tax_number	false
