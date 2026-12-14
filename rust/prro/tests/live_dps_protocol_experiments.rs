@@ -1990,7 +1990,11 @@ fn e41_plan() -> Vec<(&'static str, &'static str, &'static str)> {
         ("lastChk", "key 1 (read)", "-"),
         ("SHIFT_OPEN, DI 0", "key 1", "the server's tip"),
         ("SALE S1 1.00 cash, DI 1", "key 1", "H(shift open)"),
-        ("delLastChk", "key 1 (signed register number, as lastChk)", "-"),
+        (
+            "delLastChk",
+            "key 1 (signed register number, as lastChk)",
+            "-",
+        ),
         ("lastChk: the tip after the delete", "key 1 (read)", "-"),
         (
             "SALE S2 1.00 cash, DI 2",
@@ -6559,10 +6563,7 @@ impl Run {
                     ("id_sign_len", r.id_sign.len().to_string()),
                     ("data_sign_len", r.data_sign.len().to_string()),
                     ("data_doc", doc),
-                    (
-                        "data_sha256",
-                        hex_opt(content.as_deref().map(sha256)),
-                    ),
+                    ("data_sha256", hex_opt(content.as_deref().map(sha256))),
                 ]);
                 DelOutcome {
                     ok: r.status == 1,
@@ -6591,7 +6592,11 @@ impl Run {
 /// Close from what the SERVER holds: `lastChk`; an END by key 1 if an offline session is
 /// open and `may_send_end`; a Z with `run.z_totals(None)` (set `z_totals_override` first).
 /// Returns (closed, state for the LEFT line, last fiscal id).
-async fn lean_close(run: &mut Run, may_send_end: bool, label: &str) -> (bool, String, Option<String>) {
+async fn lean_close(
+    run: &mut Run,
+    may_send_end: bool,
+    label: &str,
+) -> (bool, String, Option<String>) {
     let Ok(l) = run.last(&format!("{label}: what the server holds")).await else {
         return (false, "UNKNOWN (lastChk failed)".into(), None);
     };
@@ -6623,7 +6628,13 @@ async fn lean_close(run: &mut Run, may_send_end: bool, label: &str) -> (bool, St
         }
         let end = match run.next_doc(DocKind::End, None).await {
             Ok(b) => b,
-            Err(e) => return (false, format!("OPEN, offline session OPEN (END: {e})"), last_id),
+            Err(e) => {
+                return (
+                    false,
+                    format!("OPEN, offline session OPEN (END: {e})"),
+                    last_id,
+                )
+            }
         };
         match run.send(&format!("{label}: END (key 1)"), &end).await {
             Ok(SendOutcome {
@@ -6695,7 +6706,10 @@ fn revoke_finish(
     run.note(&[
         ("event", "VERDICT".into()),
         ("body", body_outcome.clone()),
-        ("register", if closed { "CLOSED" } else { "NOT CLOSED" }.into()),
+        (
+            "register",
+            if closed { "CLOSED" } else { "NOT CLOSED" }.into(),
+        ),
         ("steps", steps.join(" | ")),
     ]);
     if !closed {
@@ -6713,7 +6727,10 @@ fn revoke_finish(
             ),
         ]);
     }
-    assert!(closed, "{name}: the register is NOT confirmed closed ({state})");
+    assert!(
+        closed,
+        "{name}: the register is NOT confirmed closed ({state})"
+    );
     assert!(matches!(body, Ok(Ok(()))), "{name}: body {body_outcome}");
 }
 
@@ -6782,27 +6799,22 @@ async fn live_e41_del_last_check_after_a_sale() {
         }
     }
     rec.steps.push(format!("closing: {state}"));
-    revoke_finish(
-        &mut run,
-        "E41",
-        closed,
-        &state,
-        last_id,
-        &rec.steps,
-        &body,
-    );
+    revoke_finish(&mut run, "E41", closed, &state, last_id, &rec.steps, &body);
 }
 
 async fn e41_body(run: &mut Run, rec: &mut E41Rec) -> Result<(), String> {
     run.open_shift().await?;
-    let h_open = run.expected_tip.ok_or("internal: no tip after the shift open")?;
+    let h_open = run
+        .expected_tip
+        .ok_or("internal: no tip after the shift open")?;
     rec.steps.push("SHIFT_OPEN: accepted".into());
     // S1.
     let s1 = run
         .build_doc(DocKind::Sale, 1, chrono::Utc::now(), Some(h_open), None)
         .await?;
     let out = run.send("E41 sale S1", &s1).await?;
-    rec.steps.push(format!("S1: {}", answer_summary(&out.answer)));
+    rec.steps
+        .push(format!("S1: {}", answer_summary(&out.answer)));
     let Answer::Ok(ack) = out.answer else {
         return Err("S1 was not accepted; nothing to delete".into());
     };
@@ -6824,7 +6836,10 @@ async fn e41_body(run: &mut Run, rec: &mut E41Rec) -> Result<(), String> {
         Err(_) => "lastChk failed",
     };
     rec.steps.push(format!("tip after the delete: {tip}"));
-    run.note(&[("event", "E41_TIP_AFTER_DELETE".into()), ("tip_is", tip.into())]);
+    run.note(&[
+        ("event", "E41_TIP_AFTER_DELETE".into()),
+        ("tip_is", tip.into()),
+    ]);
     // S2 from the shift open; S2' from S1 if refused.
     let mut s2_id = None;
     for (label, prev) in [
@@ -6849,7 +6864,8 @@ async fn e41_body(run: &mut Run, rec: &mut E41Rec) -> Result<(), String> {
     }
     // delLastChk again: the protocol allows it once.
     let del2 = run.del_last("E41 delLastChk a second time", None).await?;
-    rec.steps.push(format!("second delLastChk: {}", del2.summary));
+    rec.steps
+        .push(format!("second delLastChk: {}", del2.summary));
     if del2.ok {
         if let Some(last) = rec.held.last_mut() {
             last.2 = true;
@@ -6858,7 +6874,9 @@ async fn e41_body(run: &mut Run, rec: &mut E41Rec) -> Result<(), String> {
     // delLastChkId with S2's id.
     match s2_id {
         Some(id) => {
-            let del3 = run.del_last("E41 delLastChkId with S2's id", Some(id)).await?;
+            let del3 = run
+                .del_last("E41 delLastChkId with S2's id", Some(id))
+                .await?;
             rec.steps.push(format!("delLastChkId: {}", del3.summary));
             if del3.ok {
                 if let Some(last) = rec.held.last_mut() {
@@ -6923,7 +6941,11 @@ async fn live_e42_lost_answer_then_offline() {
         .await;
     let done = matches!(body, Ok(Ok(())));
     let (closed, state, last_id) = if done {
-        (true, "CLOSED by the experiment's Z".to_string(), run.server_last_id.clone())
+        (
+            true,
+            "CLOSED by the experiment's Z".to_string(),
+            run.server_last_id.clone(),
+        )
     } else if run.shift_open_sent {
         run.z_totals_override = Some((SALE_SUM_KOP * i64::from(rec.held), rec.held));
         lean_close(&mut run, rec.session_maybe_open, "E42 closing").await
@@ -6931,20 +6953,13 @@ async fn live_e42_lost_answer_then_offline() {
         (true, "CLOSED (no shift was opened)".to_string(), None)
     };
     rec.steps.push(format!("closing: {state}"));
-    revoke_finish(
-        &mut run,
-        "E42",
-        closed,
-        &state,
-        last_id,
-        &rec.steps,
-        &body,
-    );
+    revoke_finish(&mut run, "E42", closed, &state, last_id, &rec.steps, &body);
 }
 
 async fn e42_send(run: &mut Run, rec: &mut E42Rec, label: &str, b: &Built) -> Result<Sent, String> {
     let out = run.send(label, b).await?;
-    rec.steps.push(format!("{label}: {}", answer_summary(&out.answer)));
+    rec.steps
+        .push(format!("{label}: {}", answer_summary(&out.answer)));
     Ok(match out.answer {
         Answer::Ok(ack) => {
             run.server_last_id = Some(ack.id);
@@ -6962,7 +6977,9 @@ async fn e42_body(run: &mut Run, source: CodesSource, rec: &mut E42Rec) -> Resul
     };
     rec.steps.push(format!("codes: {}", codes.join(",")));
     run.open_shift().await?;
-    let h_open = run.expected_tip.ok_or("internal: no tip after the shift open")?;
+    let h_open = run
+        .expected_tip
+        .ok_or("internal: no tip after the shift open")?;
     rec.steps.push("SHIFT_OPEN: accepted".into());
     let now = chrono::Utc::now;
     // S1 — accepted, and then its answer is IGNORED: the lost answer.
