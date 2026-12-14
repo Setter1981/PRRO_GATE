@@ -1504,7 +1504,7 @@ pub async fn convert_to_signer_payload(
                     })?;
                     let mut from: Option<usize> = None;
                     for (i, p) in payments.iter().enumerate() {
-                        if p.type_code == "CANARY-ANY-LEG" {
+                        if p.type_code != "0" {
                             continue;
                         }
                         let larger = match from {
