@@ -446,8 +446,7 @@ pub async fn give_back_z_report_number(
     )
     .bind(n)
     .bind(fn_id)
-    // CANARY (to be reverted): the give-back never matches — the retry skips the refused number.
-    .bind(n + 2)
+    .bind(n + 1)
     .execute(&mut **tx)
     .await?
     .rows_affected();
