@@ -196,15 +196,19 @@ pub async fn run(
             None => None,
         };
 
-    // L0 carry anchor — derive BEFORE the write-tx (invariant #1: pure pool read,
-    // no network/crypto).  Only needed for SHIFT_OPEN; 0 for all other doc-types.
-    // `opening_carry_for_fn` reads the most-recently-closed shift's
-    // `cash_balance_kop` (persisted as closing balance at that shift-close)
-    // as the new shift's opening anchor.  First shift (no closed row) → 0.
-    let opening_cash_kop: i64 = if command.doc_type == DocType::ShiftOpen {
-        crate::services::cash_ledger::opening_carry_for_fn(pool, &peeked_fn_id).await?
+    // L0 opening anchor — derive BEFORE the write-tx (invariant #1: pure pool read,
+    // no network/crypto).  Only needed for SHIFT_OPEN; unused for all other doc-types.
+    // `opening_for_new_shift` applies the register's cash mode (migration 052): RESET
+    // (the default) → 0; CARRY → the most-recently-closed shift's `cash_balance_kop`
+    // (persisted as closing balance at that shift-close; 0 for the first shift).  The
+    // mode is recorded on the new shift with the opening (online and offline arms below).
+    let (opening_cash_kop, opening_cash_mode) = if command.doc_type == DocType::ShiftOpen {
+        crate::services::cash_ledger::opening_for_new_shift(pool, &peeked_fn_id).await?
     } else {
-        0
+        (
+            0,
+            crate::db::repositories::cash_carry_settings::CashCarryMode::DEFAULT,
+        )
     };
 
     let driver_id_owned = driver_id.to_string();
@@ -936,8 +940,16 @@ pub async fn run(
                             .expect("Step 6b′ refuses ShiftOpen with no cashier")
                             .as_str();
                         let shift_id = ShiftId::deterministic_for_shift_open(document_id);
-                        transition::create_shift_tx(tx, &fn_id, shift_id, "ONLINE", opener, opening_cash_kop)
-                            .await?;
+                        transition::create_shift_in_mode_tx(
+                            tx,
+                            &fn_id,
+                            shift_id,
+                            "ONLINE",
+                            opener,
+                            opening_cash_kop,
+                            opening_cash_mode,
+                        )
+                        .await?;
                         expect_applied(
                             transition::apply_shift_transition(
                                 tx,
@@ -1003,8 +1015,16 @@ pub async fn run(
                             .expect("Step 6b′ refuses ShiftOpen with no cashier")
                             .as_str();
                         let shift_id = ShiftId::deterministic_for_shift_open(document_id);
-                        transition::create_shift_tx(tx, &fn_id, shift_id, "OFFLINE", opener, opening_cash_kop)
-                            .await?;
+                        transition::create_shift_in_mode_tx(
+                            tx,
+                            &fn_id,
+                            shift_id,
+                            "OFFLINE",
+                            opener,
+                            opening_cash_kop,
+                            opening_cash_mode,
+                        )
+                        .await?;
                         expect_applied(
                             transition::apply_shift_transition(
                                 tx,

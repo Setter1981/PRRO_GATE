@@ -156,9 +156,11 @@ pub enum Violation {
         state: String,
     },
     /// **L0 INV-21 — cash-anchor drift**.  The opening `cash_balance_kop` stored
-    /// in the current open shift's row diverges from the re-derived carry
-    /// (re-derived by re-walking all prior closed shifts' receipts).  This can
-    /// only happen if the carry was written incorrectly at open-time or if a
+    /// in the current open shift's row diverges from the re-derived opening
+    /// (re-derived by re-walking all prior closed shifts' receipts, each shift's
+    /// opening under the cash mode it was opened in — `shifts.opening_cash_mode`,
+    /// migration 052: CARRY takes the carry, RESET starts from 0).  This can
+    /// only happen if the opening was written incorrectly at open-time or if a
     /// closed shift's `cash_balance_kop` was tampered with.
     ///
     /// `stored` = the shift row's `cash_balance_kop`; `re_derived` = the value
@@ -641,7 +643,8 @@ pub async fn scan(pool: &SqlitePool) -> sqlx::Result<Vec<Violation>> {
     }
 
     // 16. L0 cash-anchor drift — re-derive the open shift's opening anchor from the journal
-    // (every closed shift's counted cash, walked from 0) and compare it to the stored
+    // (every closed shift's counted cash, walked from 0, each shift opening under the cash mode
+    // it recorded — `cash_ledger::reconcile_opening_anchor`) and compare it to the stored
     // `cash_balance_kop`.  Drift means a close did not persist its closing drawer (the carry
     // the next shift opens with), the carry was written wrong at open-time, or a closed-shift
     // row was tampered with.

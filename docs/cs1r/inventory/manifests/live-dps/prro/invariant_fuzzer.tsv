@@ -50,6 +50,7 @@ live-dps	prro	prro::invariant_fuzzer	generator_emits_both_replenish_leaves	false
 live-dps	prro	prro::invariant_fuzzer	generator_emits_online_and_offline_returns	false
 live-dps	prro	prro::invariant_fuzzer	generator_emits_unknown_status_on_sell_and_shift_lanes	false
 live-dps	prro	prro::invariant_fuzzer	h7b_a_granted_replenish_is_refused_on_a_tip_dps_never_accepted	false
+live-dps	prro	prro::invariant_fuzzer	harness_carry_seeded	false
 live-dps	prro	prro::invariant_fuzzer	harness_crash_reboot_enforces_no_resend_postcond	false
 live-dps	prro	prro::invariant_fuzzer	harness_exotic_drain_is_bounded_postcond_verified	false
 live-dps	prro	prro::invariant_fuzzer	harness_generative_not_accepted_offline_cohort_cancel_and_rewind	false
@@ -212,6 +213,7 @@ live-dps	prro	prro::invariant_fuzzer	teeth_6hl_turnover_matches_prod_counted_in_
 live-dps	prro	prro::invariant_fuzzer	teeth_aud_k8_1_rmr_redrive_makes_no_new_wire_call	false
 live-dps	prro	prro::invariant_fuzzer	teeth_b10_reverted_begin_chain_reddens_ledger_delta	false
 live-dps	prro	prro::invariant_fuzzer	teeth_boot_aborts_signed_doc_stranded_by_mid_pass_stop	false
+live-dps	prro	prro::invariant_fuzzer	teeth_cash_reset_reopen_after_z_opens_on_zero_and_refuses_the_epz	false
 live-dps	prro	prro::invariant_fuzzer	teeth_cross_shift_cash_carry_epz_after_z_reopen	false
 live-dps	prro	prro::invariant_fuzzer	teeth_d1_gapless_reissue_not_flagged	false
 live-dps	prro	prro::invariant_fuzzer	teeth_d1_next_lnd_predicts_db	false
