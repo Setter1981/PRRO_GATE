@@ -10804,7 +10804,12 @@ fn reality_lane_meets_the_servers_refusals_and_the_gateways() {
             }
         }
     });
-    eprintln!("TRACE reality lane coverage: refusals {refusals:?} plans {plans:?}");
+    for (what, n) in &refusals {
+        eprintln!("TRACE reality lane coverage: refusal {what} x{n}");
+    }
+    for (what, n) in &plans {
+        eprintln!("TRACE reality lane coverage: plan {what} x{n}");
+    }
     let met = |k: &str| refusals.keys().any(|r| r.contains(k));
     assert!(
         met("this key opens a shift on another device")

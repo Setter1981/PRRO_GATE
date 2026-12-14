@@ -156,7 +156,7 @@ pub type RealityCase = (Vec<Option<u8>>, Vec<ROp>);
 
 fn who() -> impl Strategy<Value = Who> {
     prop_oneof![
-        3 => Just(Who::Opener),
+        4 => Just(Who::Opener),
         2 => (0..4u8).prop_map(Who::Cashier),
     ]
 }
@@ -172,22 +172,30 @@ fn kind() -> impl Strategy<Value = RKind> {
     ]
 }
 
-/// One step. Register indices are drawn from `0..60` (a multiple of 3, 4 and 5) so every register
-/// count of a night run gets an even share.
-pub fn rop() -> impl Strategy<Value = ROp> {
+/// One step on register `reg`.
+fn step(reg: u8) -> impl Strategy<Value = ROp> {
     prop_oneof![
-        10 => (0..60u8, kind(), who()).prop_map(|(reg, kind, who)| ROp::Doc { reg, kind, who }),
-        2 => (0..60u8).prop_map(|reg| ROp::GoOffline { reg }),
-        2 => (0..60u8).prop_map(|reg| ROp::GoOnline { reg }),
+        10 => (kind(), who()).prop_map(move |(kind, who)| ROp::Doc { reg, kind, who }),
+        2 => Just(ROp::GoOffline { reg }),
+        2 => Just(ROp::GoOnline { reg }),
     ]
+}
+
+/// A burst: a few steps on ONE register. A register's story (open, go offline, sell, come back,
+/// sell again) needs several of its own steps in a row; steps scattered one by one over the
+/// registers almost never tell one. Register indices are drawn from `0..60` (a multiple of 3, 4
+/// and 5) so every register count of a night run gets an even share.
+fn burst() -> impl Strategy<Value = Vec<ROp>> {
+    (0..60u8).prop_flat_map(|reg| prop::collection::vec(step(reg), 1..=6))
 }
 
 /// A reality case for up to 9 registers (the starts beyond the case's count are ignored).
 pub fn case() -> impl Strategy<Value = RealityCase> {
     (
         prop::collection::vec(prop::option::of(0..4u8), 9),
-        prop::collection::vec(rop(), 1..=24),
+        prop::collection::vec(burst(), 1..=8),
     )
+        .prop_map(|(starts, bursts)| (starts, bursts.into_iter().flatten().collect()))
 }
 
 /// The starts actually used for `n` registers: a cashier holds at most one open shift on the
