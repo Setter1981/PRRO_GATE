@@ -1,0 +1,7 @@
+test-support	prro	prro::authorize_submission	az01_authorize_writes_marker_generation_and_pointer	false
+test-support	prro	prro::authorize_submission	az02_second_authorize_same_document_refused_by_query_guard	false
+test-support	prro	prro::authorize_submission	az03_second_document_on_active_fn_refused	false
+test-support	prro	prro::authorize_submission	az04_no_orphan_rn_after_started_history_but_next_doc_ok	false
+test-support	prro	prro::authorize_submission	az05_generation_advances_monotonically	false
+test-support	prro	prro::authorize_submission	az06_missing_node_state_refused_and_rolls_back	false
+test-support	prro	prro::authorize_submission	az07_authorization_carries_full_five_component_binding	false

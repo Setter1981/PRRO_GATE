@@ -1,0 +1,2 @@
+live-dps	prro	prro::s7_2_stage_acquire_exclusion	s7_2_offline_origin_passes_online_write_gate_covered_by_stage_sign_fence	false
+live-dps	prro	prro::s7_2_stage_acquire_exclusion	s7_2_online_write_gate_covers_reservation_sending_sibling	false

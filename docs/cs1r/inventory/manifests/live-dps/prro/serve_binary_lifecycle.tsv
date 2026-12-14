@@ -1,0 +1,3 @@
+live-dps	prro	prro::serve_binary_lifecycle	a_second_copy_does_not_start_beside_a_serving_one	false
+live-dps	prro	prro::serve_binary_lifecycle	after_its_process_was_killed_the_gateway_comes_up_again	false
+live-dps	prro	prro::serve_binary_lifecycle	the_binary_serves_and_stops_gracefully_when_asked	false

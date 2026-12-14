@@ -1,0 +1,12 @@
+test-support	prro-collector	prro-collector::ingest	a_report_posted_the_way_the_gateway_posts_it_shows_up_on_the_pages	false
+test-support	prro-collector	prro-collector::ingest	auth_unknown_key_no_key_wrong_secret_revoked_key	false
+test-support	prro-collector	prro-collector::ingest	level_two_cases_keep_their_own_quota_oldest_first	false
+test-support	prro-collector	prro-collector::ingest	measure_typical_report_size	false
+test-support	prro-collector	prro-collector::ingest	over_the_cap_with_only_aggregates_left_ingestion_answers_503	false
+test-support	prro-collector	prro-collector::ingest	over_the_database_cap_raw_reports_go_oldest_first_and_aggregates_stay	false
+test-support	prro-collector	prro-collector::ingest	reports_are_idempotent_by_install_and_seq_and_count_journal_growth	false
+test-support	prro-collector	prro-collector::ingest	retention_ages_raw_data_out_and_keeps_aggregates	false
+test-support	prro-collector	prro-collector::ingest	size_caps_answer_413	false
+test-support	prro-collector	prro-collector::ingest	the_daily_quota_per_installation_answers_429_until_the_next_day	false
+test-support	prro-collector	prro-collector::ingest	the_free_disk_guard_answers_503_and_writes_nothing	false
+test-support	prro-collector	prro-collector::ingest	the_per_address_rate_limit_answers_429	false

@@ -1,0 +1,9 @@
+test-support	prro	prro::webcheck_replay	c8_is_issued_online_sent_arm_keys_on_server_fiscal_no	false
+test-support	prro	prro::webcheck_replay	cancel_edge_replays_partial_clean	false
+test-support	prro	prro::webcheck_replay	o3_normalized_structural_on_sells	false
+test-support	prro	prro::webcheck_replay	offline_session_drain_replays_clean	false
+test-support	prro	prro::webcheck_replay	online_sell_run_replays_clean	false
+test-support	prro	prro::webcheck_replay	teeth_injected_chain_break_is_caught	false
+test-support	prro	prro::webcheck_replay	teeth_injected_lnd_gap_is_caught	false
+test-support	prro	prro::webcheck_replay	teeth_injected_state_class_is_caught	false
+test-support	prro	prro::webcheck_replay	z_report_is_exported_not_replayed	false

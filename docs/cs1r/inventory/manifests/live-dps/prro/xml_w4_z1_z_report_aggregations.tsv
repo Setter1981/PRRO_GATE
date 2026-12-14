@@ -1,0 +1,7 @@
+live-dps	prro	prro::xml_w4_z1_z_report_aggregations	empty_optional_sections_emit_no_txs_io_epz	false
+live-dps	prro	prro::xml_w4_z1_z_report_aggregations	epz_emits_single_element_with_three_attrs	false
+live-dps	prro	prro::xml_w4_z1_z_report_aggregations	io_emits_one_element_per_service_sum_sorted_by_name	false
+live-dps	prro	prro::xml_w4_z1_z_report_aggregations	txs_full_form_emits_all_attrs_alphabetical	false
+live-dps	prro	prro::xml_w4_z1_z_report_aggregations	txs_short_form_emits_only_smi_smo_tx	false
+live-dps	prro	prro::xml_w4_z1_z_report_aggregations	txs_stringified_sort_handles_dual_digit_tx	false
+live-dps	prro	prro::xml_w4_z1_z_report_aggregations	z_report_section_ordering_matches_python	false

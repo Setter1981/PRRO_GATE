@@ -1,0 +1,2 @@
+test-support	prro	prro::migration_017_signed_by_cashier_id	migration_017_fresh_apply_adds_nullable_signed_by_cashier_id_column	false
+test-support	prro	prro::migration_017_signed_by_cashier_id	migration_017_runner_rerun_is_noop_via_recorded_checksum	false
