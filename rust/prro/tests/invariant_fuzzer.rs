@@ -10640,7 +10640,8 @@ async fn run_reality(case: &reality::RealityCase, n: usize) -> RealityRun {
     terminal_scan(&regs[0].ctx.pool, any_artifact).await;
     // Fuzzer slice 1 — every register's ledger identities over what its settle sent and signed.
     for reg in &regs {
-        if let Err(d) = oracle::check_ledger_identities(&reg.ctx.pool, reg.ctx.fn_id(), i64::MAX).await
+        if let Err(d) =
+            oracle::check_ledger_identities(&reg.ctx.pool, reg.ctx.fn_id(), i64::MAX).await
         {
             panic!("terminal ledger identities: {}", d.0);
         }
