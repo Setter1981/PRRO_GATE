@@ -1,0 +1,3 @@
+test-support	prro	prro::offline_begin_signed_by_opener	a_seniors_offline_z_opens_the_session_with_the_openers_key	false
+test-support	prro	prro::offline_begin_signed_by_opener	the_openers_own_first_offline_sale_is_unchanged	false
+test-support	prro	prro::offline_begin_signed_by_opener	without_the_openers_key_the_document_that_would_open_the_session_is_refused	false
