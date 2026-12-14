@@ -7840,28 +7840,17 @@ fn slice3_senior_cashiers_z_after_the_ruling_closes_the_shift() {
     });
 }
 
-/// Fuzzer slice 1, Z-number continuity (seed `cc f8ae47d0…`, found before #520): the ruled
-/// register's senior Z is refused, then retried and accepted. Before #520 the refused Z kept its
-/// number and the retry skipped it (issued Z #1, then #3); since #520 the refusal gives the number
-/// back and the retry carries it (operator decision 2026-12-13, option B: no gap). The harness's
-/// per-op ledger identities hold the strict rule on every step; the tail reads the numbers out.
+/// Fuzzer slice 1, Z-number continuity (seed `cc f8ae47d0…`, found before #520): a Z is refused,
+/// then retried and accepted. Before #520 the refused Z kept its number and the retry skipped it
+/// (the seed's ruled register issued Z #1, then #3 — there the retry was a second senior `ZBy`,
+/// the refusal leaving the shift in manual reconciliation); since #520 the refusal reopens the
+/// shift, gives the number back, and the retry — the opener's ordinary Z now — carries it
+/// (operator decision 2026-12-13, option B: no gap). Driven on the seed's ruled register and on a
+/// plain online one; the harness's per-op ledger identities hold the strict rule on every step,
+/// and the tail reads the numbers out.
 #[test]
 fn slice3_a_refused_z_gives_its_number_back_to_the_retry() {
-    s3_rt().block_on(async {
-        let ctx = run_s3_case(
-            slice3::Scenario::Ruled,
-            &[
-                S3Op::ZBy {
-                    senior: true,
-                    script: DpsScript(vec![WireResponse::Reject]),
-                },
-                S3Op::ZBy {
-                    senior: true,
-                    script: DpsScript::ack_path(),
-                },
-            ],
-        )
-        .await;
+    async fn assert_retry_carries_the_number(ctx: &interp::FuzzCtx, lane: &str) {
         let zs: Vec<(i64, String, Option<i64>)> = sqlx::query_as(
             "SELECT lnd, state, z_report_number FROM fiscal_documents \
              WHERE fiscal_number = ? AND doc_type IN ('Z_REPORT','SHIFT_CLOSE') ORDER BY lnd",
@@ -7883,17 +7872,42 @@ fn slice3_a_refused_z_gives_its_number_back_to_the_retry() {
         assert_eq!(
             refused.len(),
             1,
-            "exactly one refused Z — the scenario drove the refusal: {zs:?}"
+            "{lane}: exactly one refused Z — the case drove the refusal: {zs:?}"
         );
+        assert!(refused[0].is_some(), "{lane}: the refused Z kept its number");
         assert_eq!(
             issued_last,
             Some(refused[0]),
-            "the accepted retry carries the refused Z's number: {zs:?}"
+            "{lane}: the accepted retry carries the refused Z's number: {zs:?}"
         );
         oracle::check_z_number_continuity(&ctx.pool, ctx.fn_id())
             .await
-            .unwrap_or_else(|d| panic!("{}", d.0));
-        assert_eq!(ctx.read_shift_state().await, ShiftState::Closed);
+            .unwrap_or_else(|d| panic!("{lane}: {}", d.0));
+        assert_eq!(ctx.read_shift_state().await, ShiftState::Closed, "{lane}");
+    }
+    s3_rt().block_on(async {
+        let ruled = run_s3_case(
+            slice3::Scenario::Ruled,
+            &[
+                S3Op::ZBy {
+                    senior: true,
+                    script: DpsScript(vec![WireResponse::Reject]),
+                },
+                S3Op::Core(Op::OnlineZReport(DpsScript::ack_path())),
+            ],
+        )
+        .await;
+        assert_retry_carries_the_number(&ruled, "ruled register").await;
+        let online = run_harness(
+            &[
+                Op::OnlineZReport(DpsScript(vec![WireResponse::Reject])),
+                Op::OnlineZReport(DpsScript::ack_path()),
+            ],
+            interp::FuzzCtx::new_online_open_shift().await,
+            RefModel::new_online_open_shift(),
+        )
+        .await;
+        assert_retry_carries_the_number(&online, "online register").await;
     });
 }
 
