@@ -95,8 +95,17 @@ use crate::services::write_path::stage_send::{self, ResendVerdict};
 /// How often the supervisor asks about a resting hold. Hardcoded (the D6 no-knob precedent). With
 /// nothing held a tick is one SELECT per register and no wire call; with a hold resting it is one
 /// `lastChk` a minute. After a failed probe the supervisor backs off to
-/// [`held_evidence_probe::HELD_PROBE_TICK_INTERVAL`].
+/// [`held_evidence_probe::HELD_PROBE_TICK_INTERVAL`]. A register STOPPED over its hold is asked
+/// every [`HELD_RESOLVE_STOPPED_TICK_INTERVAL`] instead.
 pub const HELD_RESOLVE_TICK_INTERVAL: Duration = Duration::from_secs(60);
+
+/// How often the supervisor asks about the hold of a register in `STOP_MODE` (it cannot sell until
+/// the hold is resolved): every ten seconds, failed probe or not — one `lastChk` per stopped
+/// register. Operator 2026-12-14 ("30–60 s — can be more often"), after the rehearsal where the
+/// link came back and the register stayed stopped for six minutes. The resend rules are NOT
+/// faster: a resend still waits [`HELD_RESEND_MIN_GAP_SECS`] and the document's
+/// [`HELD_RESEND_MAX_WIRE_ATTEMPTS`]; only the asking is.
+pub const HELD_RESOLVE_STOPPED_TICK_INTERVAL: Duration = Duration::from_secs(10);
 
 /// The audit `event_type` of an automatic resolution.
 pub const HELD_AUTO_RESOLVED_EVENT: &str = "HELD_AUTO_RESOLVED";
