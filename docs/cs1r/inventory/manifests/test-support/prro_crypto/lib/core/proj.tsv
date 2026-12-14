@@ -1,0 +1,11 @@
+test-support	prro_crypto	prro_crypto	core::proj::tests::test_double_chain_matches_affine	false
+test-support	prro_crypto	prro_crypto	core::proj::tests::test_double_matches_affine	false
+test-support	prro_crypto	prro_crypto	core::proj::tests::test_madd_matches_affine	false
+test-support	prro_crypto	prro_crypto	core::proj::tests::test_mul_proj_matches_naive_full_scalar	false
+test-support	prro_crypto	prro_crypto	core::proj::tests::test_mul_proj_matches_naive_small	false
+test-support	prro_crypto	prro_crypto	core::proj::tests::test_mul_proj_order_g_is_infinity	false
+test-support	prro_crypto	prro_crypto	core::proj::tests::test_proj_roundtrip_base	false
+test-support	prro_crypto	prro_crypto	core::proj::tests::test_proj_zero	false
+test-support	prro_crypto	prro_crypto	core::proj::tests::test_shamir_full_scalars	false
+test-support	prro_crypto	prro_crypto	core::proj::tests::test_shamir_matches_separate_muls_small	false
+test-support	prro_crypto	prro_crypto	core::proj::tests::test_shamir_one_zero	false

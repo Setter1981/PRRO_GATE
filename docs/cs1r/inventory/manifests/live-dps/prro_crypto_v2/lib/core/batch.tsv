@@ -1,0 +1,7 @@
+live-dps	prro_crypto_v2	prro_crypto_v2	core::batch::tests::batch_detects_bad_signature	false
+live-dps	prro_crypto_v2	prro_crypto_v2	core::batch::tests::batch_empty_is_ok	false
+live-dps	prro_crypto_v2	prro_crypto_v2	core::batch::tests::batch_fast_detects_bad	false
+live-dps	prro_crypto_v2	prro_crypto_v2	core::batch::tests::batch_fast_valid	false
+live-dps	prro_crypto_v2	prro_crypto_v2	core::batch::tests::batch_multiple_valid_same_key	false
+live-dps	prro_crypto_v2	prro_crypto_v2	core::batch::tests::batch_reports_correct_failure_indices	false
+live-dps	prro_crypto_v2	prro_crypto_v2	core::batch::tests::batch_single_valid	false

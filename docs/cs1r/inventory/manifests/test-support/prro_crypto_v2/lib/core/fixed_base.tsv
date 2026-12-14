@@ -1,0 +1,3 @@
+test-support	prro_crypto_v2	prro_crypto_v2	core::fixed_base::tests::test_mul_base_matches_generic_full_scalar	false
+test-support	prro_crypto_v2	prro_crypto_v2	core::fixed_base::tests::test_mul_base_matches_generic_mul_small	false
+test-support	prro_crypto_v2	prro_crypto_v2	core::fixed_base::tests::test_mul_base_order_is_infinity	false

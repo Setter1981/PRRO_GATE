@@ -1,0 +1,8 @@
+live-dps	prro_crypto	prro_crypto	core::backend::x86_pclmul::tests::test_clmul128_vs_portable_random	false
+live-dps	prro_crypto	prro_crypto	core::backend::x86_pclmul::tests::test_clmul64_high_bit	false
+live-dps	prro_crypto	prro_crypto	core::backend::x86_pclmul::tests::test_clmul64_one	false
+live-dps	prro_crypto	prro_crypto	core::backend::x86_pclmul::tests::test_clmul64_vs_portable_random	false
+live-dps	prro_crypto	prro_crypto	core::backend::x86_pclmul::tests::test_clmul64_zero	false
+live-dps	prro_crypto	prro_crypto	core::backend::x86_pclmul::tests::test_fsqr_edge_cases	false
+live-dps	prro_crypto	prro_crypto	core::backend::x86_pclmul::tests::test_fsqr_equals_fmul_self	false
+live-dps	prro_crypto	prro_crypto	core::backend::x86_pclmul::tests::test_fsqr_packed_vs_portable	false

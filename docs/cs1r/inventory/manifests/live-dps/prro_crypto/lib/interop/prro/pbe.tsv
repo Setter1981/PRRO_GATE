@@ -1,0 +1,12 @@
+live-dps	prro_crypto	prro_crypto	interop::prro::pbe::tests::cfb_decrypt_roundtrip_zero_input	false
+live-dps	prro_crypto	prro_crypto	interop::prro::pbe::tests::default_dku_packed_matches_canonical_dku	false
+live-dps	prro_crypto	prro_crypto	interop::prro::pbe::tests::gost28147_mac_rejects_non_byte_aligned_mac_bits	false
+live-dps	prro_crypto	prro_crypto	interop::prro::pbe::tests::gost28147_mac_rejects_oversized_mac_bits	false
+live-dps	prro_crypto	prro_crypto	interop::prro::pbe::tests::hmac_smoke	false
+live-dps	prro_crypto	prro_crypto	interop::prro::pbe::tests::keywrap_unwrap_rejects_tampered_blob	false
+live-dps	prro_crypto	prro_crypto	interop::prro::pbe::tests::keywrap_unwrap_vector_1	false
+live-dps	prro_crypto	prro_crypto	interop::prro::pbe::tests::keywrap_unwrap_vector_2	false
+live-dps	prro_crypto	prro_crypto	interop::prro::pbe::tests::pbkdf2_is_deterministic	false
+live-dps	prro_crypto	prro_crypto	interop::prro::pbe::tests::pbkdf2_kmac_is_the_rfc8018_chain_over_kmac	false
+live-dps	prro_crypto	prro_crypto	interop::prro::pbe::tests::pbkdf2_kmac_password_is_zero_padded_or_cut_to_32_bytes	false
+live-dps	prro_crypto	prro_crypto	interop::prro::pbe::tests::pbkdf2_responds_to_input_changes	false

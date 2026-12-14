@@ -1,0 +1,8 @@
+test-support	maria304_driver	maria304_driver	session::state::tests::cashier_registered_tracks_cashier_id_presence	false
+test-support	maria304_driver	maria304_driver	session::state::tests::expected_cmd_changes_with_receipt_open_flag	false
+test-support	maria304_driver	maria304_driver	session::state::tests::mark_command_ok_pads_short_opcodes_to_four_chars	false
+test-support	maria304_driver	maria304_driver	session::state::tests::mark_command_ok_truncates_long_opcodes_to_four_chars	false
+test-support	maria304_driver	maria304_driver	session::state::tests::new_session_starts_disconnected_and_cashierless	false
+test-support	maria304_driver	maria304_driver	session::state::tests::open_receipt_default_has_empty_department_and_no_return	false
+test-support	maria304_driver	maria304_driver	session::state::tests::receipt_open_true_only_while_in_receipt_state	false
+test-support	maria304_driver	maria304_driver	session::state::tests::session_default_matches_new	false

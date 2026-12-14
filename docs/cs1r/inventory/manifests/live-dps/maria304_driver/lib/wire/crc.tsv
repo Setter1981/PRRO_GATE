@@ -1,0 +1,7 @@
+live-dps	maria304_driver	maria304_driver	wire::crc::tests::byte_order_affects_crc	false
+live-dps	maria304_driver	maria304_driver	wire::crc::tests::empty_buffer_is_zero	false
+live-dps	maria304_driver	maria304_driver	wire::crc::tests::self_verification_property	false
+live-dps	maria304_driver	maria304_driver	wire::crc::tests::single_bit_flip_changes_crc	false
+live-dps	maria304_driver	maria304_driver	wire::crc::tests::single_ff_byte_matches_c_trace	false
+live-dps	maria304_driver	maria304_driver	wire::crc::tests::single_zero_byte_is_zero	false
+live-dps	maria304_driver	maria304_driver	wire::crc::tests::three_byte_abc_matches_hand_trace	false

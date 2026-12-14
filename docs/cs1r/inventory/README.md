@@ -12,18 +12,31 @@ big files, and every merge sent every other open PR back for a re-mint and a fre
 
 | path | one file per | content |
 |---|---|---|
-| `manifests/test-support/<binary-id>.tsv` | test binary (`nextest list`, profile `test-support`) | that binary's identity rows, sorted |
-| `manifests/live-dps/<binary-id>.tsv` | test binary (profile `test-support,live-dps`) | that binary's identity rows, sorted |
-| `sources/<repo path>.sha256` | in-scope source test file (R1.4) | its `sha256<TAB>path` line |
+| `manifests/<profile>/<binary-id>.tsv` | integration-test / bin binary (`nextest list`) | that binary's identity rows, sorted |
+| `manifests/<profile>/<package>/lib/<module file>.tsv` | module file of a crate's lib unit tests | those tests' identity rows, sorted |
+| `sources/<repo path>.sha256` | in-scope source test file (R1.4) | its `<mark><TAB>path` line |
 | `superseded_removals.tsv` | — (hand-kept, not generated) | the supersession registry |
 
-`<binary-id>` is the nextest binary-id with `::` written as `/`: `prro` (the lib unit tests) →
-`prro.tsv`, `prro::held_send_auto_accept` → `prro/held_send_auto_accept.tsv`,
-`prro_sidecar::bin/prro_sidecar` → `prro_sidecar/bin/prro_sidecar.tsv`.
+`<profile>` is `test-support` or `live-dps` (`test-support,live-dps`). `<binary-id>` is the
+nextest binary-id with `::` written as `/`: `prro::held_send_auto_accept` →
+`prro/held_send_auto_accept.tsv`, `prro_sidecar::bin/prro_sidecar` →
+`prro_sidecar/bin/prro_sidecar.tsv`. A lib unit test's module path is cut at its first test-only
+module (`tests`, `test`, `*_tests`, `*_test`), which names the file it sits in:
+`services::write_path::inline::tests::x` → `prro/lib/services/write_path/inline.tsv`; tests at
+the crate root → `prro/lib/_root.tsv`. Two PRs adding unit tests in different modules touch
+different shards.
 
-A profile's shards concatenated and sorted (Python string order of the whole row) are
-**byte-for-byte** the former `manifest.<profile>.tsv`; the source shards concatenated and sorted
-by path are byte-for-byte the former `source_files.sha256`. To see the flat view:
+`<mark>` is the file's **sha256 for a test file** under `rust/<crate>/tests/`, and
+**`presence-only` for a production file** under `rust/<crate>/src/` (2026-12-14). Hot production
+files are edited by many PRs at once, and a content hash made every pair of them conflict on that
+file's shard even when git merged the code cleanly. The hash enforced nothing: the tests a src
+file defines are pinned row by row by control 1, a changed hash was simply re-minted, and control
+2 checks recorded paths, not hashes. Presence keeps what bites — a new src file with tests must
+be recorded, a recorded one may not vanish.
+
+A profile's shards concatenated and sorted (Python string order of the whole row) are the flat
+manifest — byte-for-byte the former `manifest.<profile>.tsv`; the source shards concatenated
+and sorted by path are the flat source inventory. To see the flat view:
 
 ```
 python3 scripts/cs1r/inventory.py cat-manifest test-support [<rev>]
@@ -32,8 +45,9 @@ python3 scripts/cs1r/inventory.py cat-sources [<rev>]
 
 There is **no aggregate file** (index, count, total hash): it would be rewritten by every PR and
 bring the conflicts back. What still conflicts, by construction: two PRs that edit the **same**
-tracked test source file (its hash shard — the merged file has a third hash, so that shard is
-re-minted anyway), or that insert tests at the same spot of one binary's shard.
+test file under `rust/<crate>/tests/` (its hash shard — the merged file has a third hash, so that
+shard is re-minted anyway), or that add tests at the same spot of one binary's / module file's
+shard.
 
 Identity row = `{profile}\t{package}\t{target}\t{test_name}\t{ignored}` — **profile is part of
 identity** (moving a test between profiles is a delete+add, not a no-op). `target` is the nextest
@@ -60,8 +74,8 @@ cargo nextest list --workspace --features prro/test-support,prro/live-dps \
    `#[ignore]` or un-`#[ignore]` of an existing test) is forbidden unless registered (below); a
    recorded source test file path may not vanish. A base that predates the sharding is read
    from its legacy flat files.
-3. **every new source test file present in `sources/` in the same PR**, and every recorded hash
-   matching — a new test cannot be added-then-silently-deleted.
+3. **every new source test file present in `sources/` in the same PR**, and every recorded test
+   file hash matching — a new test cannot be added-then-silently-deleted.
 
 ## The supersession registry (`superseded_removals.tsv`) — no pruning after a merge
 
@@ -92,9 +106,11 @@ deletes any legacy flat file. A drift is meant to turn the gate RED so a human r
 re-mints. Re-minting is legitimate only when ADDING tests — the gate's additions-only control
 still bites on any removal at PR time.
 
-**Adopting the sharded layout on a branch cut before it:** merge `main`, resolve the
-modify/delete conflicts on `manifest.*.tsv` / `source_files.sha256` by deleting them
-(`git rm`), re-mint once, commit `docs/cs1r/inventory/`.
+**Adopting a layout change on a branch cut before it:** merge `main`; resolve any conflict
+under `docs/cs1r/inventory/` by taking `main`'s side (`git checkout --theirs` / `git rm` for a
+file `main` deleted — `manifest.*.tsv`, `source_files.sha256`, `manifests/*/prro.tsv`);
+re-mint once; commit `docs/cs1r/inventory/`. The mint rewrites every generated shard, so
+whatever the conflict resolution left there is replaced.
 
 ## RP-R1-1 (teeth — empirically verified, 2026-07-16)
 

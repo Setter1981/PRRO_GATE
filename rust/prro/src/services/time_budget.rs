@@ -415,6 +415,11 @@ pub struct TimeBudgetGate<'a> {
     /// (`services::offline_sync::auto_entry`). `None` — off: nothing probes, nothing
     /// changes. Only the production binding turns it on, from config.
     pub auto_entry: Option<crate::services::offline_sync::auto_entry::AutoEntry<'a>>,
+    /// The register's loaded operator keys, so an offline session BEGIN that opens a session
+    /// inside an open shift is signed with the SHIFT OPENER's key, whoever's document opens
+    /// the session (E11 / E11b — `inline::begin_signer`). `None`: the BEGIN is signed with
+    /// the request's own key, as before. Only the production binding sets it.
+    pub register_keys: Option<&'a crate::runtime::bindings::OperatorBindings>,
 }
 
 impl<'a> TimeBudgetGate<'a> {
@@ -423,7 +428,17 @@ impl<'a> TimeBudgetGate<'a> {
             clock,
             toggles,
             auto_entry: None,
+            register_keys: None,
         }
+    }
+
+    /// The same gate with the register's loaded keys at hand (see `register_keys`).
+    pub fn with_register_keys(
+        mut self,
+        keys: &'a crate::runtime::bindings::OperatorBindings,
+    ) -> Self {
+        self.register_keys = Some(keys);
+        self
     }
 
     /// The same gate with the automatic offline entry turned on.

@@ -1,0 +1,4 @@
+test-support	prro	prro	crypto::session::from_extracted_tests::from_extracted_no_cert_fails_closed	false
+test-support	prro	prro	crypto::session::from_extracted_tests::from_extracted_non_signing_cert_fails_closed	false
+test-support	prro	prro	crypto::session::from_extracted_tests::from_extracted_refuses_a_signing_cert_without_a_readable_end_date	false
+test-support	prro	prro	crypto::session::from_extracted_tests::from_extracted_threads_operator_id_and_cert	false

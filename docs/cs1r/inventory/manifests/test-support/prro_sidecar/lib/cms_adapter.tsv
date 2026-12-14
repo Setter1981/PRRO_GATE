@@ -1,0 +1,16 @@
+test-support	prro_sidecar	prro_sidecar	cms_adapter::tests::extract_cert_valid_to_empty_returns_error	false
+test-support	prro_sidecar	prro_sidecar	cms_adapter::tests::extract_cert_valid_to_generalizedtime	false
+test-support	prro_sidecar	prro_sidecar	cms_adapter::tests::extract_cert_valid_to_utctime	false
+test-support	prro_sidecar	prro_sidecar	cms_adapter::tests::extract_cert_valid_to_utctime_century_50_to_99	false
+test-support	prro_sidecar	prro_sidecar	cms_adapter::tests::extract_issuer_dn_empty_input_returns_error	false
+test-support	prro_sidecar	prro_sidecar	cms_adapter::tests::extract_issuer_dn_truncated_to_few_bytes_returns_error	false
+test-support	prro_sidecar	prro_sidecar	cms_adapter::tests::resolve_tsp_acskidd	false
+test-support	prro_sidecar	prro_sidecar	cms_adapter::tests::resolve_tsp_disabled_endpoint_not_matched	false
+test-support	prro_sidecar	prro_sidecar	cms_adapter::tests::resolve_tsp_empty_pattern_matches_any_issuer	false
+test-support	prro_sidecar	prro_sidecar	cms_adapter::tests::resolve_tsp_issuer_dn_with_percent_char_matches_percent_pattern	false
+test-support	prro_sidecar	prro_sidecar	cms_adapter::tests::resolve_tsp_issuer_pattern_with_like_metacharacters_does_not_inject	false
+test-support	prro_sidecar	prro_sidecar	cms_adapter::tests::resolve_tsp_multiple_matching_patterns_lowest_priority_wins	false
+test-support	prro_sidecar	prro_sidecar	cms_adapter::tests::resolve_tsp_null_tsp_url_not_matched	false
+test-support	prro_sidecar	prro_sidecar	cms_adapter::tests::resolve_tsp_priority_order	false
+test-support	prro_sidecar	prro_sidecar	cms_adapter::tests::resolve_tsp_privatbank	false
+test-support	prro_sidecar	prro_sidecar	cms_adapter::tests::resolve_tsp_unknown_issuer_returns_error	false
