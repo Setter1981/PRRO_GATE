@@ -58,6 +58,7 @@ NOT byte-identical SQL; SQL identity NOT asserted."
 4. **RP-R2-a canary uses `sqlx` (not the spec's `rusqlite`)** — `rusqlite` cannot resolve (collides with the workspace's `libsqlite3-sys` `links="sqlite3"`, present 4×). Assertion identical (allowlist is name-set membership).
 5. **RP-R3-3 (Option↔NULL) NULL-arm** delegates to sqlx's blanket `Option` impl → it is a regression sentinel, not a revert-prod-→RED pin; the `Some(v)` encode-content arm bites hard.
 6. **1 provenance manual-ruling** (`live_dps_extended_smoke.rs`, tuple-decode `.0`) — carries an equivalence argument + full sqlx-signature pin, not a silent waiver. The `invariant_fuzzer/model.rs` post-CS-1 oracle-fix is a documented POST_CS1_CARVEOUT.
+   *Update 2026-12-13 (operator decision):* `invariant_fuzzer/model.rs` and `interp.rs` are now RELEASED from the live freeze (`docs/cs1r/pins/post_cs1_released.tsv`); the immutable provenance leg still checks them, every other frozen file is unchanged.
 7. **CI cost:** the main test leg went ~7m → ~15m (fetch-depth:0 for the provenance git-blob access + 5 new crate legs + provenance/inventory tests).
 
 ---
