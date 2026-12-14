@@ -1,0 +1,4 @@
+live-dps	prro	prro	admin_ui::print::tests::hostile_content_cannot_break_out_of_the_svg	false
+live-dps	prro	prro	admin_ui::print::tests::the_roll_parameter_is_57_or_80_only	false
+live-dps	prro	prro	admin_ui::print::tests::the_svg_is_deterministic	false
+live-dps	prro	prro	admin_ui::print::tests::the_svg_is_the_level_m_code_of_the_link_with_a_quiet_zone	false

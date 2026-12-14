@@ -258,6 +258,10 @@ pub struct CanonicalErrorResponse {
     /// audit treats it as config drift, NOT tampering.  Default `false`.
     #[serde(default)]
     pub config_drift: bool,
+    /// `CASHIER_SHIFT_OPEN_ELSEWHERE` only: the register on which the cashier's shift is
+    /// still open, as the tax service named it.  Absent from the JSON otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub other_fiscal_number: Option<String>,
 }
 
 /// RS-2 piece-6 — read-only status envelope for `GET /v1/status/:fn` (the
@@ -860,8 +864,13 @@ mod response_tests {
             error_code: "NOT_IMPLEMENTED".to_string(),
             error_message: "write-path not yet implemented".to_string(),
             config_drift: false,
+            other_fiscal_number: None,
         };
         let json = serde_json::to_string(&e).unwrap();
+        assert!(
+            !json.contains("other_fiscal_number"),
+            "absent when None: {json}"
+        );
         assert!(json.contains(r#""ok":false"#));
         assert!(json.contains(r#""error_code":"NOT_IMPLEMENTED""#));
         assert!(json.contains(r#""error_message":"#));
@@ -879,6 +888,7 @@ mod response_tests {
             error_code: "IDEMPOTENCY_CONFLICT".to_string(),
             error_message: "payload hash differs".to_string(),
             config_drift: true,
+            other_fiscal_number: None,
         };
         let json = serde_json::to_string(&e).unwrap();
         assert!(

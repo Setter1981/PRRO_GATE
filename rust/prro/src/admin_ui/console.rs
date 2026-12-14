@@ -26,7 +26,10 @@
 //! **The numbers shown are the ledger's.** The result is read back from `fiscal_documents` —
 //! local number, fiscal number or offline code, total — never the form's own arithmetic.
 //!
-//! Printing is not done here (operator ruling 2026-12-09): the console fiscalizes only.
+//! **Printing** (receipt printing slice B1): the console itself prints nothing — its result
+//! links to the print page (`admin_ui::print`) of the document it issued (or of the X report);
+//! with the register's `console_auto_print` setting on, that link carries `auto=1` (the page
+//! prints on load). The page is read-only: following the link changes nothing.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -51,10 +54,11 @@ use crate::db::repositories::register_views::{self, DocumentView};
 use crate::db::repositories::ui_credentials::UiRole;
 use crate::db::repositories::{
     audit_log, cashier_roles, driver_tax_mapping, fiscal_number_config, node_state, operators,
+    print_settings,
 };
 use crate::runtime::ingress::dto::{
-    CanonicalCommand, CanonicalPayment, CommandType, FiscalLine, PaymentKind, ReceiptDirection,
-    ReceiptPayload, Totals, SCHEMA_VERSION,
+    CanonicalCommand, CanonicalErrorResponse, CanonicalPayment, CommandType, FiscalLine,
+    PaymentKind, ReceiptDirection, ReceiptPayload, Totals, SCHEMA_VERSION,
 };
 use crate::runtime::ingress::handler::{handle_command, IngressBody};
 use crate::runtime::ingress::seam::WritePathEntry;
@@ -1033,10 +1037,14 @@ async fn render(
         Ok(None) => body.push_str("<p class=\"small\">Каса ще не має робочого стану.</p>"),
         Err(e) => return internal_error("node_state", &e),
     }
-    body.push_str(
+    body.push_str(&format!(
         "<p class=\"small\">Для роботи, коли касова програма не відповідає. Документи йдуть тим \
-         самим шляхом і за тими самими правилами, що й запити касової програми; друку тут немає.</p>",
-    );
+         самим шляхом і за тими самими правилами, що й запити касової програми.</p>\
+         <p class=\"small\" id=\"print-menu\">Друк: \
+         <a href=\"/kasa/{f}/druk/ostannii\" target=\"_blank\">останній чек</a> · \
+         <a href=\"/kasa/{f}/druk/ostannii-z\" target=\"_blank\">останній Z-звіт</a> · \
+         <a href=\"/kasa/{f}/druk/x\" target=\"_blank\">X-звіт зміни</a></p>"
+    ));
     let on_default: Vec<&Cashier> = ctx.cashiers.iter().filter(|c| c.default_pin).collect();
     if !on_default.is_empty() {
         body.push_str(&format!(
@@ -1429,10 +1437,16 @@ pub(super) async fn post(
                 Some(result_html(&st, &fiscal_number, op, &r.document_id, seen_before).await);
         }
         IngressBody::XReport(x) => {
-            flash.result = Some(x_report_html(&x.turnover, x.cash_on_hand_kop));
+            let link = print_link(
+                &st,
+                &fiscal_number,
+                &format!("/kasa/{fiscal_number}/druk/x"),
+            )
+            .await;
+            flash.result = Some(x_report_html(&x.turnover, x.cash_on_hand_kop, &link));
         }
         IngressBody::Error(e) => {
-            flash.message = Some((refusal_text(op, &e.error_code), Tone::Bad));
+            flash.message = Some((refusal_message(op, &e), Tone::Bad));
             flash.status = Some(StatusCode::UNPROCESSABLE_ENTITY);
             // A refusal BEFORE the inbox (a conversion rule) keeps the form and its key:
             // nothing is recorded under it, so the corrected form is still the same request.
@@ -1541,10 +1555,33 @@ async fn result_html(
         ));
     }
     s.push_str(&format!(
-        "</dl><p><a href=\"/kasa/{f}/chek/{}\">Документ у журналі каси →</a></p></section>",
-        esc(document_hex)
+        "</dl><p><a href=\"/kasa/{f}/chek/{}\">Документ у журналі каси →</a></p>{}</section>",
+        esc(document_hex),
+        print_link(
+            st,
+            fiscal_number,
+            &format!("/kasa/{fiscal_number}/chek/{document_hex}/druk")
+        )
+        .await
     ));
     s
+}
+
+/// The result's link to the print page at `path` (opened beside the console); with the
+/// register's `console_auto_print` on it carries `auto=1` — the page prints on load.
+async fn print_link(st: &AdminUiState, fiscal_number: &str, path: &str) -> String {
+    let auto = match print_settings::get(&st.inner.main, fiscal_number).await {
+        Ok(s) => s.console_auto_print,
+        Err(e) => {
+            tracing::error!(target: "prro::admin_ui", error = %e, "print settings read");
+            false
+        }
+    };
+    format!(
+        "<p><a href=\"{}{}\" target=\"_blank\" id=\"print-link\">Друк →</a></p>",
+        esc(path),
+        if auto { "?auto=1" } else { "" }
+    )
 }
 
 fn unhex16(s: &str) -> Option<[u8; 16]> {
@@ -1559,7 +1596,7 @@ fn unhex16(s: &str) -> Option<[u8; 16]> {
 }
 
 /// The X report: the shift's turnover so far (the Z aggregation, not a document) and the cash.
-fn x_report_html(turnover: &serde_json::Value, cash_on_hand_kop: i64) -> String {
+fn x_report_html(turnover: &serde_json::Value, cash_on_hand_kop: i64, print_link: &str) -> String {
     let t: ZTotals = serde_json::from_value(turnover.clone()).unwrap_or_default();
     let mut s = format!(
         "<section class=\"card\" id=\"result\"><h2>X-звіт</h2><dl>\
@@ -1593,8 +1630,21 @@ fn x_report_html(turnover: &serde_json::Value, cash_on_hand_kop: i64) -> String 
             esc(&money(sv.sum_out_kop))
         ));
     }
-    s.push_str("<p class=\"small\">X-звіт не є фіскальним документом: нічого не записано і не надіслано.</p></section>");
+    s.push_str("<p class=\"small\">X-звіт не є фіскальним документом: нічого не записано і не надіслано.</p>");
+    s.push_str(print_link);
+    s.push_str("</section>");
     s
+}
+
+/// The refusal shown to the cashier: the table's line — except a cashier's shift open on
+/// another register whose number the tax service named (carried as its own field).
+fn refusal_message(op: ConsoleOp, e: &CanonicalErrorResponse) -> String {
+    match (e.error_code.as_str(), e.other_fiscal_number.as_deref()) {
+        ("CASHIER_SHIFT_OPEN_ELSEWHERE", Some(other)) => {
+            format!("Зміну не відкрито: у касира вже відкрита зміна на касі {other}")
+        }
+        _ => refusal_text(op, &e.error_code),
+    }
 }
 
 /// A refusal of the write path in plain Ukrainian (the code itself shown alongside).
@@ -1655,6 +1705,7 @@ fn refusal_text(op: ConsoleOp, code: &str) -> String {
         "NODE_BLOCKED" => "касу заблоковано",
         "NODE_GOING_ONLINE" => "каса повертається онлайн — повторіть за хвилину",
         "FISCAL_REJECTED" => "податкова відхилила документ",
+        "CASHIER_SHIFT_OPEN_ELSEWHERE" => "у касира вже відкрита зміна на іншій касі",
         "SHIFT_DURATION_LIMIT_EXCEEDED" => "зміна триває понад 24 години — закрийте її Z-звітом",
         _ => "",
     };
@@ -1940,6 +1991,47 @@ mod tests {
         assert!(with("1", "A1 A2").is_err());
     }
 
+    /// The cashier's shift open on another register: with that register's number (its own
+    /// field of the answer) the cashier reads which register; without it, the table's line.
+    /// Any other refusal keeps the table's line even if a number were present.
+    #[test]
+    fn shift_open_elsewhere_names_the_other_register() {
+        let refusal = |code: &str, other: Option<&str>| CanonicalErrorResponse {
+            ok: false,
+            request_id: "r".to_string(),
+            schema_version: SCHEMA_VERSION.to_string(),
+            error_code: code.to_string(),
+            error_message: "tax service code -2: …".to_string(),
+            config_drift: false,
+            other_fiscal_number: other.map(str::to_string),
+        };
+        assert_eq!(
+            refusal_message(
+                ConsoleOp::OpenShift,
+                &refusal("CASHIER_SHIFT_OPEN_ELSEWHERE", Some("4000000099"))
+            ),
+            "Зміну не відкрито: у касира вже відкрита зміна на касі 4000000099"
+        );
+        assert_eq!(
+            refusal_message(
+                ConsoleOp::OpenShift,
+                &refusal("CASHIER_SHIFT_OPEN_ELSEWHERE", None)
+            ),
+            refusal_text(ConsoleOp::OpenShift, "CASHIER_SHIFT_OPEN_ELSEWHERE")
+        );
+        assert!(
+            refusal_text(ConsoleOp::OpenShift, "CASHIER_SHIFT_OPEN_ELSEWHERE")
+                .contains("у касира вже відкрита зміна на іншій касі")
+        );
+        assert_eq!(
+            refusal_message(
+                ConsoleOp::OpenShift,
+                &refusal("FISCAL_REJECTED", Some("4000000099"))
+            ),
+            refusal_text(ConsoleOp::OpenShift, "FISCAL_REJECTED")
+        );
+    }
+
     /// Every refusal code of the write path reaches the cashier with its reason in words —
     /// and the reasons are not interchangeable. An unknown code still names the code.
     #[test]
@@ -1970,6 +2062,7 @@ mod tests {
             "NODE_GOING_ONLINE",
             "FISCAL_REJECTED",
             "SHIFT_DURATION_LIMIT_EXCEEDED",
+            "CASHIER_SHIFT_OPEN_ELSEWHERE",
         ];
         let mut reasons = std::collections::HashSet::new();
         // Through an op none of whose refusals has words of its own (a sale's signer mismatch

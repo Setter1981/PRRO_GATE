@@ -26,6 +26,20 @@ pub const IDLE_TIMEOUT_MINUTES: i64 = 15;
 pub const CSP: &str = "default-src 'none'; style-src 'self'; img-src 'self'; form-action 'self'; \
                        frame-ancestors 'none'; base-uri 'none'";
 
+/// The print page's policy (`admin_ui::print`, receipt printing slice B1): [`CSP`] plus
+/// same-origin script FILES — the page's two fixed scripts under `/static/druk/` (the «Друк»
+/// button, and print-on-load when asked). Inline scripts and event attributes stay refused (no
+/// `'unsafe-inline'`), and `nosniff` keeps any other same-origin answer from running as one.
+pub const PRINT_CSP: &str = "default-src 'none'; style-src 'self'; img-src 'self'; \
+                             script-src 'self'; form-action 'self'; frame-ancestors 'none'; \
+                             base-uri 'none'";
+
+/// Marks a response as the print page: [`apply_headers`] gives it [`PRINT_CSP`] instead of
+/// [`CSP`]. Only the admin UI's own modules can attach it; a handler never writes the policy
+/// header itself.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct PrintPagePolicy;
+
 /// 32 random bytes as 64 lowercase hex characters.
 pub fn random_token() -> String {
     let mut b = [0u8; 32];
@@ -96,11 +110,16 @@ impl Origins {
 
 /// Put the security headers on every response.
 pub fn apply_headers(resp: &mut Response) {
+    let csp = if resp.extensions().get::<PrintPagePolicy>().is_some() {
+        PRINT_CSP
+    } else {
+        CSP
+    };
     let h = resp.headers_mut();
     h.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
     h.insert(
         header::CONTENT_SECURITY_POLICY,
-        HeaderValue::from_static(CSP),
+        HeaderValue::from_static(csp),
     );
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     h.insert(
