@@ -202,10 +202,7 @@ fn ledger_commands_go_through_the_running_service() {
     let mut s = Serving::start(dir.path());
     s.wait_up(ingress);
     let key_file = dir.path().join("var/prro.sqlite3.control");
-    s.wait_for_file(
-        &dir.path().join("var/prro.sqlite3.control.WRONG"),
-        "the key file is written at start",
-    );
+    s.wait_for_file(&key_file, "the key file is written at start");
 
     let off = prro(
         dir.path(),
