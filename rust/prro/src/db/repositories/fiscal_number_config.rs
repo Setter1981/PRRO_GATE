@@ -214,7 +214,10 @@ mod tests {
         // Blank counts as none; a set number is taken without surrounding spaces.
         assert_eq!(header_tn("12345678", Some("")), "12345678");
         assert_eq!(header_tn("12345678", Some("   ")), "12345678");
-        assert_eq!(header_tn("12345678", Some(" 123456789012 ")), "123456789012");
+        assert_eq!(
+            header_tn("12345678", Some(" 123456789012 ")),
+            "123456789012"
+        );
     }
 
     #[test]

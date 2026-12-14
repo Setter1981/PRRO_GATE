@@ -77,14 +77,26 @@ pub async fn note_tax_service_number(
     };
     let now = VatNumberDifference {
         tax_service: tax_service_pn.trim().to_string(),
-        configured: cfg.vat_payer_inn.as_deref().unwrap_or("").trim().to_string(),
+        configured: cfg
+            .vat_payer_inn
+            .as_deref()
+            .unwrap_or("")
+            .trim()
+            .to_string(),
     };
     let open = current_difference(pool, fiscal_number).await?;
     if now.tax_service == now.configured {
         if open.is_none() {
             return Ok(Noted::Agree);
         }
-        append(pool, fiscal_number, VAT_NUMBER_AGREES_EVENT, Severity::Info, &now).await?;
+        append(
+            pool,
+            fiscal_number,
+            VAT_NUMBER_AGREES_EVENT,
+            Severity::Info,
+            &now,
+        )
+        .await?;
         return Ok(Noted::AgreeAgain);
     }
     if open.as_ref() == Some(&now) {
@@ -130,7 +142,13 @@ pub async fn current_difference(
     let value: serde_json::Value = payload
         .and_then(|text| serde_json::from_str(&text).ok())
         .unwrap_or_default();
-    let text = |key: &str| value.get(key).and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let text = |key: &str| {
+        value
+            .get(key)
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string()
+    };
     Ok(Some(VatNumberDifference {
         tax_service: text("tax_service_pn"),
         configured: text("vat_payer_inn"),

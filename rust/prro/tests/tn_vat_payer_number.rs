@@ -140,8 +140,11 @@ async fn link_returns_and_drain(s: &Stand) {
             .drain_offline_backlog_scheduled(FN, &view)
             .await
             .unwrap_or_else(|e| panic!("drain tick {tick}: {e:?}"));
-        if count(s.db(), "SELECT COUNT(*) FROM node_state WHERE fiscal_number = ? AND mode = 'ONLINE'")
-            .await
+        if count(
+            s.db(),
+            "SELECT COUNT(*) FROM node_state WHERE fiscal_number = ? AND mode = 'ONLINE'",
+        )
+        .await
             == 1
         {
             return;
@@ -213,7 +216,11 @@ async fn printed_sale(s: &Stand) -> Vec<String> {
 #[tokio::test]
 async fn without_a_vat_number_the_header_carries_the_tax_number_as_before() {
     let s = stand_with(false).await;
-    answer(&s, &command("SHIFT_OPEN", "open", Value::Null, totals_only(0, 0))).await;
+    answer(
+        &s,
+        &command("SHIFT_OPEN", "open", Value::Null, totals_only(0, 0)),
+    )
+    .await;
     answer(&s, &command("SELL", "sale", Value::Null, apples_cash())).await;
 
     let docs = signed_documents(&s).await;
@@ -250,7 +257,11 @@ async fn with_a_vat_number_every_document_kind_carries_it_and_the_print_shows_it
     let s = stand_with(false).await;
     set_vat_number(&s, VAT).await;
 
-    answer(&s, &command("SHIFT_OPEN", "open", Value::Null, totals_only(0, 0))).await;
+    answer(
+        &s,
+        &command("SHIFT_OPEN", "open", Value::Null, totals_only(0, 0)),
+    )
+    .await;
     answer(
         &s,
         &command("SERVICE_IN", "svc-in", Value::Null, totals_only(50000, 0)),
@@ -271,7 +282,11 @@ async fn with_a_vat_number_every_document_kind_carries_it_and_the_print_shows_it
     go_offline_with_codes(&s).await;
     answer(&s, &command("SELL", "sale-off", Value::Null, apples_cash())).await;
     link_returns_and_drain(&s).await;
-    answer(&s, &command("Z_REPORT", "z", Value::Null, totals_only(0, 0))).await;
+    answer(
+        &s,
+        &command("Z_REPORT", "z", Value::Null, totals_only(0, 0)),
+    )
+    .await;
 
     let docs = signed_documents(&s).await;
     let kinds: std::collections::BTreeSet<&str> = docs.iter().map(|(t, _, _)| t.as_str()).collect();
@@ -349,7 +364,11 @@ impl CryptoProvider for KeepingSigner {
 async fn with_a_vat_number_the_code_request_carries_it() {
     let s = stand_with(false).await;
     set_vat_number(&s, VAT).await;
-    answer(&s, &command("SHIFT_OPEN", "open", Value::Null, totals_only(0, 0))).await;
+    answer(
+        &s,
+        &command("SHIFT_OPEN", "open", Value::Null, totals_only(0, 0)),
+    )
+    .await;
 
     let signer = Arc::new(KeepingSigner::default());
     let ctx = SigningContext {

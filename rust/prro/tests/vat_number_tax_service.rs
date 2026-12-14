@@ -120,7 +120,12 @@ async fn rows(s: &Stand) -> Vec<(String, String, String, String)> {
         .map(|(event, severity, payload)| {
             let v: serde_json::Value = serde_json::from_str(&payload.expect("a payload")).unwrap();
             let text = |k: &str| v[k].as_str().expect(k).to_string();
-            (event, severity, text("tax_service_pn"), text("vat_payer_inn"))
+            (
+                event,
+                severity,
+                text("tax_service_pn"),
+                text("vat_payer_inn"),
+            )
         })
         .collect()
 }
