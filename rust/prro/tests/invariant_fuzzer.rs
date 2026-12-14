@@ -5175,8 +5175,9 @@ async fn differential_go_online_ledger_matches_model() {
 /// Acceptance: Crash(Send) + Reboot → production's start holds the crashed wire
 /// call (the boot reservation pass: `CALL_STARTED` → `PENDING_APPLY`, register
 /// `STOP_MODE`) and the committed-SENDING doc rests SENDING for the operator, with
-/// NO second send_chk (no blind resend, kill-matrix K3), and the post-recovery
-/// quiescent boundary scans clean.
+/// anything sent across the crash byte-identical and at most one fiscal id per
+/// document (kill-matrix K3; fuzzer slice 1's resend-by-bytes rule), and the
+/// post-recovery quiescent boundary scans clean.
 #[tokio::test]
 async fn fault_crash_send_reboot_bounded_postcond_and_clean() {
     let mut ctx = interp::FuzzCtx::new_online_open_shift().await;
@@ -5186,7 +5187,6 @@ async fn fault_crash_send_reboot_bounded_postcond_and_clean() {
         matches!(crashed, interp::RealOutcome::Crashed { .. }),
         "Crash(Send) committed SENDING and dropped the wire future"
     );
-    let sends_before = ctx.send_calls();
     let crashed_call = tip_guard::crash_left_reservation(&ctx.pool, ctx.fn_id()).await;
     assert!(
         crashed_call.is_some(),
@@ -5195,7 +5195,13 @@ async fn fault_crash_send_reboot_bounded_postcond_and_clean() {
 
     let _ = interp::run_op(&mut ctx, &Op::Reboot).await;
 
-    oracle::assert_crash_send_recovery(ctx.only_doc_state().await, sends_before, ctx.send_calls())
+    let (sends, issues) =
+        oracle::wire_log(&ctx.pool, ctx.fn_id()).expect("the register's tax service (its peer)");
+    assert!(
+        !sends.is_empty(),
+        "the crashed send reached the tax service — the wire log must hold it"
+    );
+    oracle::assert_crash_send_recovery(ctx.only_doc_state().await, &sends, &issues)
         .expect("Crash(Send)+Reboot bounded postcondition");
     assert_eq!(
         ctx.active_held_reservation().await,
@@ -5340,7 +5346,8 @@ async fn scan_gate_suppresses_going_online_transient_then_clean_on_settle() {
 }
 
 /// Bounded postcond for Crash(Kvt1) + Reboot (kill-matrix K4): SENT-before-confirm
-/// → recovery takes the PROBE path (a lastChk), NOT a resend.
+/// → recovery takes the PROBE path (a lastChk); anything sent obeys the resend-by-bytes
+/// rule (fuzzer slice 1).
 #[tokio::test]
 async fn fault_crash_kvt1_reboot_probe_no_resend() {
     let mut ctx = interp::FuzzCtx::new_online_open_shift().await;
@@ -5352,17 +5359,14 @@ async fn fault_crash_kvt1_reboot_probe_no_resend() {
         DocState::Sent,
         "Crash(Kvt1) committed SENT"
     );
-    let (sends_before, lasts_before) = (ctx.send_calls(), ctx.last_calls());
+    let lasts_before = ctx.last_calls();
 
     let _ = interp::run_op(&mut ctx, &Op::Reboot).await;
 
-    oracle::assert_probe_recovery_no_resend(
-        sends_before,
-        ctx.send_calls(),
-        lasts_before,
-        ctx.last_calls(),
-    )
-    .expect("Crash(Kvt1)+Reboot: probe path, no resend");
+    let (sends, issues) =
+        oracle::wire_log(&ctx.pool, ctx.fn_id()).expect("the register's tax service (its peer)");
+    oracle::assert_probe_recovery_no_resend(&sends, &issues, lasts_before, ctx.last_calls())
+        .expect("Crash(Kvt1)+Reboot: probe path, resend only by identical bytes");
 }
 
 // ── Task 6 — Mirror-2 drift (offline_session ↔ drain_cohort), the 5th class ──
@@ -5761,6 +5765,11 @@ async fn run_harness_s3(
     // REAL recovery until the node settles, then scans (or fails liveness on a
     // genuine non-settling settle-path; a forced-mode artifact asserts no-resend).
     settle_and_scan(&mut ctx, st.pending_crash).await;
+    // Fuzzer slice 1 — the settle drives real recovery (drains, starts): hold the ledger
+    // identities over what it sent and signed too.
+    if let Err(d) = oracle::check_ledger_identities(&ctx.pool, ctx.fn_id(), i64::MAX).await {
+        panic!("terminal ledger identities: {}", d.0);
+    }
     // U3: hand the ctx back so directed pins can inspect the settled ledger
     // (e.g. the dead-until-reboot doc-count pin) — the capstones ignore it.
     ctx
@@ -5912,6 +5921,12 @@ async fn run_harness_multi_s3(
         any_artifact |= matches!(verdict, TerminalVerdict::ArtifactNoResend);
     }
     terminal_scan(&pairs[0].0.pool, any_artifact).await;
+    // Fuzzer slice 1 — every tenant's ledger identities over what its settle sent and signed.
+    for (ctx, _) in &pairs {
+        if let Err(d) = oracle::check_ledger_identities(&ctx.pool, ctx.fn_id(), i64::MAX).await {
+            panic!("terminal ledger identities: {}", d.0);
+        }
+    }
     pairs.into_iter().map(|(ctx, _)| ctx).collect()
 }
 
@@ -5944,7 +5959,7 @@ async fn s3_step(
         return None;
     }
     let S3Op::Core(op) = step else {
-        return ext_step(ctx, model, s3, step, st).await;
+        return ext_step_checked(ctx, model, s3, step, st).await;
     };
     if slice3::skips_unreachable_crash(s3, model, op) {
         return None;
@@ -5972,14 +5987,14 @@ async fn s3_step(
                 model.docs.insert(lnd, DocState::Ack);
             }
             if blocked {
-                return ext_step(ctx, model, s3, step, st).await;
+                return ext_step_checked(ctx, model, s3, step, st).await;
             }
         }
     }
     // S3-F2 fix 2 (#471) — the BEGIN step refuses up front under the S7-2 fence: the offline
     // register's first document mints nothing (`slice3::offline_begin_refused_under_fence`).
     if slice3::offline_begin_refused_under_fence(model, op) && !st.dead_until_reboot {
-        return ext_step(ctx, model, s3, step, st).await;
+        return ext_step_checked(ctx, model, s3, step, st).await;
     }
     let boundaries_before = slice3::boundary_rows(ctx).await;
     let held_before = model.held_reservation;
@@ -6047,6 +6062,24 @@ async fn s3_hand_over_peer_identity(ctx: &interp::FuzzCtx, model: &mut RefModel)
             model.peer_tip = model.seed;
         }
     }
+}
+
+/// [`ext_step`], then the fuzzer slice-1 ledger identities ([`oracle::check_ledger_identities`]) —
+/// the ones [`harness_step`] holds after every core op, here for a step of the slice-3 alphabet
+/// (e.g. the senior's `ZBy`, whose Z no core Z check reached).
+async fn ext_step_checked(
+    ctx: &mut interp::FuzzCtx,
+    model: &mut RefModel,
+    s3: &mut slice3::S3Model,
+    step: &S3Op,
+    st: &mut CrashState,
+) -> Option<oracle::OpClass> {
+    let next_lnd_before = ctx.read_next_lnd().await;
+    let class = ext_step(ctx, model, s3, step, st).await;
+    if let Err(d) = oracle::check_ledger_identities(&ctx.pool, ctx.fn_id(), next_lnd_before).await {
+        panic!("ledger identities after {step:?}: {}", d.0);
+    }
+    class
 }
 
 /// Fuzzer slice 3 — a NEW op's step: predict, run, compare, then the per-op oracle stack every
@@ -6415,6 +6448,12 @@ async fn harness_step(
     let real = interp::run_op(ctx, op).await;
     if is_start {
         tip_guard::assert_no_block_on_agreeing_chains(ctx, tip_blocks_before, op).await;
+    }
+    // Fuzzer slice 1 — the oracle by bytes and arithmetic identities (resend by bytes, receipt
+    // arithmetic, Z-number continuity, the Z reports this op minted). Model-free, so it runs
+    // FIRST, before the differential: a regression it catches is reported as itself.
+    if let Err(d) = oracle::check_ledger_identities(&ctx.pool, ctx.fn_id(), next_lnd_before).await {
+        panic!("ledger identities after {op:?}: {}", d.0);
     }
     // O2: an Offline-node Crash that never reached the wire COMPLETES as a real
     // offline sell (RealOutcome::Doc) — a DETERMINISTIC mutation, not a fault.
@@ -7201,20 +7240,19 @@ async fn harness_step(
             st.pending_wire_crash = true;
         }
     }
-    // A3: a reboot that RESOLVES a pending WIRE crash must NOT re-send (DPS
-    // does not dedup → a blind resend double-fiscalises) — assert the
-    // no-resend bounded postcond IN the property harness (was: faults only
-    // resync, silently adopting a resend).  Only no-resend is asserted here:
-    // the exact terminal AND the Kvt1 PROBE vary under composition (a SENT
-    // doc at GoingOnline is DEFERRED to the W9 drain → no probe THIS reboot),
-    // so those stay pinned in the directed K3/K4 tests.
-    // U3 scope: WIRE crashes only, and only when NO composition crash is
-    // also pending — a composition-crash doc (SIGNED/OFFLINE_LOCAL_ACK)
-    // was never sent, so its resume legitimately performs a FIRST send
-    // (not a re-send); asserting no-resend there would be a false alarm.
+    // A3: a reboot that RESOLVES a pending WIRE crash may send the crashed
+    // document again only BYTE-IDENTICAL, and the tax service may issue it at
+    // most one fiscal id (fuzzer slice 1: the resend-by-bytes rule replaced the
+    // "send_chk unchanged" count, which forbade the identical-bytes resend the
+    // live server proved safe and could not tell it from a rebuilt document).
+    // The per-op ledger identities above already hold this after every op; it
+    // is restated here because this is the step that resolves the crash.  The
+    // exact terminal AND the Kvt1 PROBE vary under composition (a SENT doc at
+    // GoingOnline is DEFERRED to the W9 drain → no probe THIS reboot), so those
+    // stay pinned in the directed K3/K4 tests.
     if matches!(op, Op::Reboot | Op::RepeatReboot) && st.pending_crash {
         if st.pending_wire_crash && !st.dead_until_reboot {
-            if let Err(d) = oracle::assert_no_resend(sends_before, ctx.send_calls()) {
+            if let Err(d) = oracle::check_wire_resends(&ctx.pool, ctx.fn_id()) {
                 panic!("crash-recovery resend on {op:?}: {d:?}");
             }
         }
@@ -7799,6 +7837,80 @@ fn slice3_senior_cashiers_z_after_the_ruling_closes_the_shift() {
         .await;
         assert_eq!(ctx.read_shift_state().await, ShiftState::Closed);
         assert_eq!(ctx.read_node_mode().await, NodeMode::Online);
+    });
+}
+
+/// Fuzzer slice 1, Z-number continuity (seed `cc f8ae47d0…`, found before #520): a Z is refused,
+/// then retried and accepted. Before #520 the refused Z kept its number and the retry skipped it
+/// (the seed's ruled register issued Z #1, then #3 — there the retry was a second senior `ZBy`,
+/// the refusal leaving the shift in manual reconciliation); since #520 the refusal reopens the
+/// shift, gives the number back, and the retry — the opener's ordinary Z now — carries it
+/// (operator decision 2026-12-13, option B: no gap). Driven on the seed's ruled register and on a
+/// plain online one; the harness's per-op ledger identities hold the strict rule on every step,
+/// and the tail reads the numbers out.
+#[test]
+fn slice3_a_refused_z_gives_its_number_back_to_the_retry() {
+    async fn assert_retry_carries_the_number(ctx: &interp::FuzzCtx, lane: &str) {
+        let zs: Vec<(i64, String, Option<i64>)> = sqlx::query_as(
+            "SELECT lnd, state, z_report_number FROM fiscal_documents \
+             WHERE fiscal_number = ? AND doc_type IN ('Z_REPORT','SHIFT_CLOSE') ORDER BY lnd",
+        )
+        .bind(ctx.fn_id())
+        .fetch_all(&ctx.pool)
+        .await
+        .expect("the register's Z rows");
+        let refused: Vec<Option<i64>> = zs
+            .iter()
+            .filter(|(_, s, _)| s == "REJECTED")
+            .map(|(_, _, n)| *n)
+            .collect();
+        let issued_last = zs
+            .iter()
+            .rev()
+            .find(|(_, s, _)| s == "ACK")
+            .map(|(_, _, n)| *n);
+        assert_eq!(
+            refused.len(),
+            1,
+            "{lane}: exactly one refused Z — the case drove the refusal: {zs:?}"
+        );
+        assert!(
+            refused[0].is_some(),
+            "{lane}: the refused Z kept its number"
+        );
+        assert_eq!(
+            issued_last,
+            Some(refused[0]),
+            "{lane}: the accepted retry carries the refused Z's number: {zs:?}"
+        );
+        oracle::check_z_number_continuity(&ctx.pool, ctx.fn_id())
+            .await
+            .unwrap_or_else(|d| panic!("{lane}: {}", d.0));
+        assert_eq!(ctx.read_shift_state().await, ShiftState::Closed, "{lane}");
+    }
+    s3_rt().block_on(async {
+        let ruled = run_s3_case(
+            slice3::Scenario::Ruled,
+            &[
+                S3Op::ZBy {
+                    senior: true,
+                    script: DpsScript(vec![WireResponse::Reject]),
+                },
+                S3Op::Core(Op::OnlineZReport(DpsScript::ack_path())),
+            ],
+        )
+        .await;
+        assert_retry_carries_the_number(&ruled, "ruled register").await;
+        let online = run_harness(
+            &[
+                Op::OnlineZReport(DpsScript(vec![WireResponse::Reject])),
+                Op::OnlineZReport(DpsScript::ack_path()),
+            ],
+            interp::FuzzCtx::new_online_open_shift().await,
+            RefModel::new_online_open_shift(),
+        )
+        .await;
+        assert_retry_carries_the_number(&online, "online register").await;
     });
 }
 
@@ -9515,17 +9627,40 @@ fn a4_terminal_verdict_decision_table() {
     );
 }
 
-/// A3 — the no-resend predicate (the bounded crash-recovery postcond wired into
-/// run_harness on a resolving reboot) catches a resend.
+/// A3 — the resend predicate (the bounded crash-recovery postcond wired into
+/// run_harness on a resolving reboot, and after every op since fuzzer slice 1) catches
+/// the real hazard: a document sent again with DIFFERENT signed bytes, or issued a second
+/// fiscal id.  A byte-identical resend with one id is clean — the live server takes the
+/// same bytes any number of times (E0, E10, E26).
 #[test]
 fn a3_assert_no_resend_catches_a_resend() {
+    use common::scripted_dps::{WireIssue, WireSend};
+    let send = |doc: &str, byte: u8| WireSend {
+        document_id: Some(doc.to_string()),
+        lnd: Some(1),
+        sign_sha256: [byte; 32],
+    };
+    let issue = |doc: &str| WireIssue {
+        document_id: Some(doc.to_string()),
+        id: "DPS-1".to_string(),
+    };
     assert!(
-        oracle::assert_no_resend(1, 2).is_err(),
-        "a resend (send_chk 1 -> 2) across a crash-recovery reboot must be flagged"
+        oracle::check_resends_by_bytes(&[send("a", 1), send("a", 2)], &[]).is_err(),
+        "a document re-sent with different signed bytes must be flagged"
     );
     assert!(
-        oracle::assert_no_resend(1, 1).is_ok(),
-        "no resend (send_chk unchanged) is clean"
+        oracle::check_resends_by_bytes(&[send("a", 1), send("a", 1)], &[issue("a"), issue("a")])
+            .is_err(),
+        "a document issued a second fiscal id must be flagged"
+    );
+    assert!(
+        oracle::check_resends_by_bytes(&[send("a", 1), send("a", 1)], &[issue("a")]).is_ok(),
+        "an identical-bytes resend with one fiscal id is clean"
+    );
+    assert!(
+        oracle::check_resends_by_bytes(&[send("a", 1), send("b", 2)], &[issue("a"), issue("b")])
+            .is_ok(),
+        "two documents with their own bytes and one id each are clean"
     );
 }
 
@@ -10520,6 +10655,14 @@ async fn run_reality(case: &reality::RealityCase, n: usize) -> RealityRun {
         any_artifact |= matches!(verdict, TerminalVerdict::ArtifactNoResend);
     }
     terminal_scan(&regs[0].ctx.pool, any_artifact).await;
+    // Fuzzer slice 1 — every register's ledger identities over what its settle sent and signed.
+    for reg in &regs {
+        if let Err(d) =
+            oracle::check_ledger_identities(&reg.ctx.pool, reg.ctx.fn_id(), i64::MAX).await
+        {
+            panic!("terminal ledger identities: {}", d.0);
+        }
+    }
     RealityRun {
         regs,
         refusals,

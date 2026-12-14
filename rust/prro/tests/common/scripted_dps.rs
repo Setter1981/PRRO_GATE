@@ -40,6 +40,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
+use sha2::{Digest, Sha256};
 use sqlx::SqlitePool;
 use tokio::sync::oneshot;
 
@@ -111,6 +112,35 @@ type ScriptedSend = (Result<CheckAck, DpsError>, Option<PeerAcceptance>);
 pub struct LatestCheck {
     pub id: String,
     pub data_sign: Vec<u8>,
+}
+
+/// Fuzzer oracle by bytes (slice 1) — one `send_chk` as the tax service received it: which
+/// document went out and what signed content it carried.
+///
+/// The real tax service lets the SAME signed bytes arrive any number of times and issues them one
+/// fiscal id (E0, E10, E26); a REBUILT document — new bytes — is another document to it.  So what
+/// a resend may change is exactly nothing, and that is what the oracle checks over this log.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WireSend {
+    /// `fiscal_documents.document_id` (lower hex) of the document on the wire — the register's
+    /// single `SENDING` row at wire time; `None` when the stub could not attribute the send (the
+    /// `unresolved_sends` diagnostic).
+    pub document_id: Option<String>,
+    /// That document's `lnd`, for the failure message.
+    pub lnd: Option<i64>,
+    /// SHA-256 of the signed content handed over (`Check.check_sign`).
+    pub sign_sha256: [u8; 32],
+}
+
+/// Fuzzer oracle by bytes (slice 1) — the tax service issuing its fiscal id for a document: an
+/// accepting reply, or a held reply / a crashed call whose document the peer TOOK (it issued the
+/// id although the client never saw it).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WireIssue {
+    /// The document it was issued for (see [`WireSend::document_id`]).
+    pub document_id: Option<String>,
+    /// The fiscal id the tax service gave it.
+    pub id: String,
 }
 
 // ─── Fuzzer-reality slice 2: the tax server's own rules, ALL OPT-IN ─────────────────────
@@ -429,6 +459,13 @@ struct PeerInner {
     /// Whether the document handed over on the LAST `send_chk` carried an offline id — read from
     /// the envelope, the one thing the tax service itself sees.
     in_flight_offline: bool,
+    /// Fuzzer oracle by bytes (slice 1) — the `document_id` of the document handed over on the
+    /// LAST `send_chk`: the key under which an issue of a fiscal id is recorded.
+    in_flight_doc_id: Option<String>,
+    /// Fuzzer oracle by bytes — every `send_chk` this tax service received, in order.
+    wire_sends: Vec<WireSend>,
+    /// Fuzzer oracle by bytes — every fiscal id this tax service issued, in order.
+    wire_issues: Vec<WireIssue>,
     /// Fuzzer-reality slice 2 — the server's rules this peer enforces (all off by default).
     rules: ServerRules,
     /// Fuzzer-reality slice 2 — what the server holds for this register beyond its tip.
@@ -1020,6 +1057,35 @@ impl PeerLedger {
         }
     }
 
+    /// Fuzzer oracle by bytes (slice 1) — the `document_id` (lower hex) of the document on the
+    /// wire, resolved exactly as [`Self::resolve_outgoing`] resolves its row: the register's
+    /// single `SENDING` row.
+    async fn resolve_outgoing_id(&self) -> Option<String> {
+        let rows: Vec<String> = sqlx::query_scalar(
+            "SELECT lower(hex(document_id)) \
+             FROM fiscal_documents WHERE fiscal_number = ? AND state = 'SENDING'",
+        )
+        .bind(self.fiscal_number.as_str())
+        .fetch_all(&self.pool)
+        .await
+        .ok()?;
+        if rows.len() == 1 {
+            rows.into_iter().next()
+        } else {
+            None
+        }
+    }
+
+    /// Fuzzer oracle by bytes (slice 1) — every `send_chk` this tax service received, in order.
+    pub fn wire_sends(&self) -> Vec<WireSend> {
+        self.inner.lock().unwrap().wire_sends.clone()
+    }
+
+    /// Fuzzer oracle by bytes (slice 1) — every fiscal id this tax service issued, in order.
+    pub fn wire_issues(&self) -> Vec<WireIssue> {
+        self.inner.lock().unwrap().wire_issues.clone()
+    }
+
     /// Peer-tip axis PHASE C-2 — apply the generator's named peer truth to the document that is (or
     /// was) on the wire, and report whether the peer's tip moved.
     ///
@@ -1047,6 +1113,16 @@ impl PeerLedger {
                         Some("peer TOOK a held document (phase C-2 leaf) — our side holds".into());
                 }
                 g.record_taken_document();
+                // Taking it, the tax service issued its fiscal id for it (the one the stub gives
+                // every document) — the client never saw it.
+                let issue = WireIssue {
+                    document_id: g.in_flight_doc_id.clone(),
+                    id: g
+                        .in_flight_id
+                        .clone()
+                        .unwrap_or_else(|| "PEER-UNNAMED-DOCUMENT".to_string()),
+                };
+                g.wire_issues.push(issue);
                 g.server_takes(&self.fiscal_number, doc_type, facts);
                 true
             }
@@ -1076,11 +1152,18 @@ impl PeerLedger {
         id_offline: String,
     ) -> (Option<OutgoingDoc>, SendFacts) {
         let resolved = self.resolve_outgoing().await;
+        let doc_id = self.resolve_outgoing_id().await;
         let facts = SendFacts {
             signer: self.signer_of_outgoing(&resolved).await,
             code: id_offline,
         };
         let mut g = self.inner.lock().unwrap();
+        g.wire_sends.push(WireSend {
+            document_id: doc_id.clone(),
+            lnd: resolved.as_ref().map(|(lnd, _, _, _)| *lnd),
+            sign_sha256: Sha256::digest(&check_sign).into(),
+        });
+        g.in_flight_doc_id = doc_id;
         g.in_flight = resolved.clone();
         g.in_flight_sign = Some(check_sign);
         g.in_flight_id = document_id;
@@ -1157,6 +1240,12 @@ impl PeerLedger {
                         data_sign,
                     });
                 }
+                // Accepting it, the tax service issued that id for the document.
+                let issue = WireIssue {
+                    document_id: g.in_flight_doc_id.clone(),
+                    id: ack.id.clone(),
+                };
+                g.wire_issues.push(issue);
             }
             // A `-12` is the peer NAMING its own tip in the `store` field.  Adopt
             // it and mark the run diverged: from here the two sides legitimately

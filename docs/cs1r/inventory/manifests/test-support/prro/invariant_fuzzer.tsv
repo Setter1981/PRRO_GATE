@@ -133,9 +133,13 @@ test-support	prro	prro::invariant_fuzzer	operator_complete_fn_mismatch_refused_h
 test-support	prro	prro::invariant_fuzzer	operator_complete_offline_kind_on_online_hold_refused_intact	false
 test-support	prro	prro::invariant_fuzzer	operator_complete_releases_then_next_sell_issues	false
 test-support	prro	prro::invariant_fuzzer	operator_complete_without_hold_is_inert	false
+test-support	prro	prro::invariant_fuzzer	oracle::tests::receipt_arithmetic_accepts_exact_and_change_shapes	false
+test-support	prro	prro::invariant_fuzzer	oracle::tests::receipt_arithmetic_catches_each_broken_identity	false
 test-support	prro	prro::invariant_fuzzer	oracle::tests::z_aggregation_oracle_accepts_independently_computed_taxable_payload	false
 test-support	prro	prro::invariant_fuzzer	oracle::tests::z_aggregation_oracle_catches_payment_drift	false
 test-support	prro	prro::invariant_fuzzer	oracle::tests::z_aggregation_oracle_catches_tax_drift	false
+test-support	prro	prro::invariant_fuzzer	oracle::tests::z_numbers_rise_by_exactly_one_over_issued_reports	false
+test-support	prro	prro::invariant_fuzzer	oracle::tests::z_turnover_is_the_receipts_totals_net_of_change	false
 test-support	prro	prro::invariant_fuzzer	oracle::z_oracle_rounding_reproduces_webchecks_reference	false
 test-support	prro	prro::invariant_fuzzer	p01g_operator_accepted_after_restart_seed_advance_must_match_the_model	false
 test-support	prro	prro::invariant_fuzzer	peer_axis_records_a_mismatch_when_the_peer_is_off_chain	false
@@ -185,6 +189,7 @@ test-support	prro	prro::invariant_fuzzer	scan_skips_mid_crash_sending_transient	
 test-support	prro	prro::invariant_fuzzer	seed_97c93c05_sent_sale_then_ambiguous_code_request_then_start_then_z	false
 test-support	prro	prro::invariant_fuzzer	seed_efcfbe82_sent_sale_then_code_request_then_start_then_z	false
 test-support	prro	prro::invariant_fuzzer	shrinking_reduces_a_forced_failure_to_minimal	false
+test-support	prro	prro::invariant_fuzzer	slice3_a_refused_z_gives_its_number_back_to_the_retry	false
 test-support	prro	prro::invariant_fuzzer	slice3_f2_going_offline_waits_for_the_delivery_in_flight	false
 test-support	prro	prro::invariant_fuzzer	slice3_f2_no_begin_is_minted_under_the_fence	false
 test-support	prro	prro::invariant_fuzzer	slice3_generator_emits_every_new_intent_and_scenario	false
