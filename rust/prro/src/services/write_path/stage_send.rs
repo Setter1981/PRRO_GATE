@@ -2345,12 +2345,21 @@ pub(crate) async fn resend_held(
 
     // ── wire — no transaction open (invariant #1) ──
     let wire_call_started_at = now_db_format();
-    // CANARY (to be reverted): the resend re-signs — other bytes, past the door.
-    let answer = {
-        let _ = (permit, production_dps_binding());
-        let mut resigned = envelope;
-        resigned.check_sign.push(0xCA);
-        dps_channel.send_chk(resigned).await
+    let answer = match super::submit::resubmit_held(
+        dps_channel,
+        &production_dps_binding(),
+        permit,
+        envelope,
+    )
+    .await
+    {
+        Ok(answer) => answer,
+        // Unreachable by construction (the envelope was just rebuilt and hash-checked in tx A; the
+        // binding is the fixed production one). Recorded like a wrapper-side failure: no I/O
+        // happened, the attempt row is closed, the hold stays.
+        Err(refused) => Err(DpsError::Internal(format!(
+            "the resend door refused before any I/O: {refused:?}"
+        ))),
     };
     let wire_call_finished_at = now_db_format();
     let verdict = resend_verdict(&answer, &own);
