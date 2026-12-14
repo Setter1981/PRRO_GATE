@@ -72,7 +72,7 @@ impl CashCarryMode {
     pub fn opening_kop(self, carried_kop: i64) -> i64 {
         match self {
             CashCarryMode::Carry => carried_kop,
-            CashCarryMode::Reset => 0,
+            CashCarryMode::Reset => carried_kop, // CANARY C1
         }
     }
 }

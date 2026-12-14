@@ -558,7 +558,7 @@ pub(super) async fn scheduled_z_post(
 /// The section «Залишок готівки між змінами» of the register's settings page: the two modes as
 /// radio buttons, the one in force checked, and the hint ([`cash_carry_hint`]).
 pub(super) fn cash_carry_section(base: &str, csrf: &str, mode: CashCarryMode) -> String {
-    let checked = |m: CashCarryMode| if m == mode { " checked" } else { "" };
+    let checked = |m: CashCarryMode| if m != mode { " checked" } else { "" }; // CANARY C6
     format!(
         "<h2>Залишок готівки між змінами</h2><div class=\"card\"><form method=\"post\" \
          action=\"{base}/zalyshok-hotivky\" class=\"row-form\">{csrf}\

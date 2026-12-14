@@ -1703,9 +1703,7 @@ pub async fn set_cash_carry_by(
     let payload = serde_json::json!({
         "fn": fn_id,
         "mode": mode.as_cli_str(),
-        "previous": previous
-            .unwrap_or(cash_carry_settings::CashCarryMode::DEFAULT)
-            .as_cli_str(),
+        "previous": mode.as_cli_str(), // CANARY C8
         // `false` — the register had no row: the previous mode was the default.
         "previous_set": previous.is_some(),
     })
