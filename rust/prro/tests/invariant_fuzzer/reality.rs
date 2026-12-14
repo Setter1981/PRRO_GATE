@@ -480,7 +480,7 @@ impl Plan {
                 ..
             } => "refused: not the opener",
             Plan::Refused {
-                code: Some("CASHIER_SHIFT_OPEN_ELSEWHERE"),
+                code: Some("CashierShiftOpenElsewhere"),
                 ..
             } => "refused: the cashier's shift is open elsewhere",
             Plan::Refused { code: Some(_), .. } => "refused: the close rule",
@@ -618,9 +618,12 @@ fn plan_doc(
                     ShiftState::Created | ShiftState::Closed | ShiftState::Error
                 )
             {
+                // The interpreter reports the refusal as the `FiscalError`'s Debug, which names
+                // this variant (its HTTP code, CASHIER_SHIFT_OPEN_ELSEWHERE, is pinned by
+                // `tests/offline_open_cashier_busy_elsewhere.rs`).
                 return Plan::Refused {
                     op,
-                    code: Some("CASHIER_SHIFT_OPEN_ELSEWHERE"),
+                    code: Some("CashierShiftOpenElsewhere"),
                 };
             }
         }
