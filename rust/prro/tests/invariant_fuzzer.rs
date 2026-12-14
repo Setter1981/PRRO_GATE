@@ -10381,7 +10381,10 @@ async fn reality_fixture(
     reality::ServerWorld,
     common::scripted_dps::SignatureBook,
 ) {
-    assert!((1..=9).contains(&n), "the reality lane runs 1..=9 registers");
+    assert!(
+        (1..=9).contains(&n),
+        "the reality lane runs 1..=9 registers"
+    );
     let starts = reality::effective_starts(starts, n);
     let book = reality::new_book();
     let keys = common::scripted_dps::KeyShiftRegistry::new();
@@ -10457,7 +10460,16 @@ async fn run_reality(case: &reality::RealityCase, n: usize) -> RealityRun {
                 bystanders.push((j, reg.ctx.observed_doc_count().await));
             }
         }
-        let plan = reality_step(&mut regs[r], &mut world, &book, r, op, &mut st, &mut refusals).await;
+        let plan = reality_step(
+            &mut regs[r],
+            &mut world,
+            &book,
+            r,
+            op,
+            &mut st,
+            &mut refusals,
+        )
+        .await;
         plans.push(plan);
         for (j, before) in bystanders {
             assert_eq!(
@@ -10621,10 +10633,26 @@ async fn reality_refused(
         "reality lane on {label}: the model expects the gateway to refuse ({code:?}) before \
          minting anything, but it answered {real:?}"
     );
-    assert_eq!(ctx.observed_doc_count().await, docs, "{label}: minted a document");
-    assert_eq!(ctx.read_next_lnd().await, next_lnd, "{label}: took a local number");
-    assert_eq!(ctx.read_seed().await, prior_tip, "{label}: moved the chain seed");
-    assert_eq!(ctx.consumed_codes_count().await, codes, "{label}: took an offline code");
+    assert_eq!(
+        ctx.observed_doc_count().await,
+        docs,
+        "{label}: minted a document"
+    );
+    assert_eq!(
+        ctx.read_next_lnd().await,
+        next_lnd,
+        "{label}: took a local number"
+    );
+    assert_eq!(
+        ctx.read_seed().await,
+        prior_tip,
+        "{label}: moved the chain seed"
+    );
+    assert_eq!(
+        ctx.consumed_codes_count().await,
+        codes,
+        "{label}: took an offline code"
+    );
     assert_eq!(ctx.send_calls(), sends, "{label}: reached the tax service");
     ext_postlude(
         ctx,
@@ -10750,7 +10778,11 @@ fn reality_generator_emits_every_step_and_start() {
     for _ in 0..256 {
         let (starts, ops) = strat.new_tree(&mut runner).unwrap().current();
         for s in starts.iter().take(3) {
-            seen.insert(if s.is_some() { "open start" } else { "closed start" });
+            seen.insert(if s.is_some() {
+                "open start"
+            } else {
+                "closed start"
+            });
         }
         for op in ops {
             let step = match op {
@@ -10792,11 +10824,7 @@ fn reality_lane_meets_the_servers_refusals_and_the_gateways() {
             let case = strat.new_tree(&mut runner).unwrap().current();
             let run = run_reality(&case, 3).await;
             for r in run.refusals {
-                let key = r
-                    .split(" fn ")
-                    .next()
-                    .unwrap_or_default()
-                    .to_string();
+                let key = r.split(" fn ").next().unwrap_or_default().to_string();
                 *refusals.entry(key).or_default() += 1;
             }
             for p in run.plans {
@@ -10867,10 +10895,7 @@ fn reality_e40_the_primarys_end_locks_the_openers_sales_until_the_z() {
                 ("Z_REPORT", "ACK"),
             ]
         );
-        assert_eq!(
-            run.regs[0].ctx.read_shift_state().await,
-            ShiftState::Closed
-        );
+        assert_eq!(run.regs[0].ctx.read_shift_state().await, ShiftState::Closed);
     });
 }
 
@@ -10899,10 +10924,7 @@ fn reality_e40_under_the_lock_the_next_sessions_begin_is_refused_at_the_drain() 
             run.refusals,
             vec!["-2:there can be only one signatory within a shift".to_string()]
         );
-        assert_eq!(
-            run.plans.last().copied(),
-            Some("drain refused at its head")
-        );
+        assert_eq!(run.plans.last().copied(), Some("drain refused at its head"));
         assert_eq!(
             run.regs[0].ctx.read_shift_state().await,
             ShiftState::RequiresManualReconciliation
@@ -10936,10 +10958,7 @@ fn reality_a_key_busy_on_another_register_is_refused_online_and_the_register_reo
         let ledger = reality_ledger(&run.regs[1].ctx).await;
         let states: Vec<&str> = ledger.iter().map(|(_, s)| s.as_str()).collect();
         assert_eq!(states, vec!["REJECTED", "ACK", "ACK"]);
-        assert_eq!(
-            run.regs[1].ctx.read_shift_state().await,
-            ShiftState::Opened
-        );
+        assert_eq!(run.regs[1].ctx.read_shift_state().await, ShiftState::Opened);
     });
 }
 
@@ -11015,9 +11034,6 @@ fn reality_a_seniors_z_closes_another_cashiers_shift_and_a_plain_cashiers_is_ref
         let ledger = reality_ledger(&run.regs[0].ctx).await;
         let types: Vec<&str> = ledger.iter().map(|(t, _)| t.as_str()).collect();
         assert_eq!(types, vec!["SELL", "Z_REPORT"]);
-        assert_eq!(
-            run.regs[0].ctx.read_shift_state().await,
-            ShiftState::Closed
-        );
+        assert_eq!(run.regs[0].ctx.read_shift_state().await, ShiftState::Closed);
     });
 }

@@ -726,7 +726,7 @@ impl FuzzCtx {
     /// key, so a multi-FN pin can hand the SAME key to two FNs and assert the namespacing.
     /// Identical to the generated `OnlineSell` arm in every other respect.
     pub async fn run_sell_with_idem(&mut self, idem: &str, script: &DpsScript) -> RealOutcome {
-        let row = seed_inbox_keyed(&self.pool, &self.fn_id, &self.cashier,idem, "SELL").await;
+        let row = seed_inbox_keyed(&self.pool, &self.fn_id, &self.cashier, idem, "SELL").await;
         let dps = self.new_dps();
         load_script(&dps, script);
         let guard = self.gate.clone().lock_owned().await;
@@ -763,7 +763,7 @@ impl FuzzCtx {
         block: tokio::sync::oneshot::Receiver<()>,
     ) -> RealOutcome {
         let idem = self.next_idem();
-        let row = seed_inbox_keyed(&self.pool, &self.fn_id, &self.cashier,&idem, "SELL").await;
+        let row = seed_inbox_keyed(&self.pool, &self.fn_id, &self.cashier, &idem, "SELL").await;
         let dps = self.new_dps();
         load_script(&dps, &DpsScript::ack_path());
         dps.hang_send(reached, block);
@@ -900,7 +900,7 @@ impl FuzzCtx {
 
     async fn seed_inbox_sell(&mut self) -> InboxRow {
         let idem = self.next_idem();
-        seed_inbox_keyed(&self.pool, &self.fn_id, &self.cashier,&idem, "SELL").await
+        seed_inbox_keyed(&self.pool, &self.fn_id, &self.cashier, &idem, "SELL").await
     }
 
     /// PR-R-fuzz — seed a `RETURN` inbox row (the shared converted CheckJson
@@ -908,7 +908,7 @@ impl FuzzCtx {
     /// not the payload — same shape as a SELL row).
     async fn seed_inbox_return(&mut self) -> InboxRow {
         let idem = self.next_idem();
-        seed_inbox_keyed(&self.pool, &self.fn_id, &self.cashier,&idem, "RETURN").await
+        seed_inbox_keyed(&self.pool, &self.fn_id, &self.cashier, &idem, "RETURN").await
     }
 
     async fn seed_inbox_taxable(&mut self, operation_type: &str) -> InboxRow {
