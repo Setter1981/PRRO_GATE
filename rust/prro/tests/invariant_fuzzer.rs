@@ -5896,7 +5896,7 @@ async fn run_harness_multi_s3(
                 model_j.adopt_fault_deferred(&ctx_j.pool).await;
                 // The boundary flags per SESSION, as the acting register's re-sync reads them
                 // (seed `cc 95a1a950…4565`: the frozen read took a previous session's BEGIN).
-                slice3::resync_session_boundaries(ctx_j, model_j, &s3s[j]).await;
+                // CANARY: slice3::resync_session_boundaries(ctx_j, model_j, &s3s[j]).await;
                 slice3::HeldShiftDrawer::keep(held_drawer, ctx_j, model_j).await;
                 let peer_now = as_model_tip(ctx_j.peer_tip_class().await);
                 let peer_saw = ctx_j.peer_has_seen(ctx_j.read_seed().await.as_deref());
