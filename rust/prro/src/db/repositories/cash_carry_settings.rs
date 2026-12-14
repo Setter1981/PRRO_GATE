@@ -28,7 +28,7 @@ pub enum CashCarryMode {
 
 impl CashCarryMode {
     /// No row: reset, like WebCheck (operator decision 2026-12-14) — existing registers included.
-    pub const DEFAULT: CashCarryMode = CashCarryMode::Reset;
+    pub const DEFAULT: CashCarryMode = CashCarryMode::Carry; // CANARY C4
 
     /// The stored value (`cash_carry_settings.mode`, `shifts.opening_cash_mode`).
     pub fn as_db_str(self) -> &'static str {
