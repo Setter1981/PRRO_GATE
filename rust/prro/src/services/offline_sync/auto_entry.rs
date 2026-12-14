@@ -19,7 +19,9 @@
 //!   process documents never triggers the entry (operator ruling: an answering-but-broken
 //!   server is not answered by going offline automatically);
 //! * not a guarantee for the instant after the check: a connection that dies between the
-//!   check and the send takes the existing path (the document is held);
+//!   check and the send takes the existing path (the document is held). The check of an
+//!   `https` address completes the TLS handshake, so a relay or a login page that accepts TCP
+//!   and closes it is an outage here, not a connection;
 //! * not the way back — the return to `ONLINE` is `return_online_probe`, unchanged.
 //!
 //! The register must be allowed offline at the moment of entry: its shift is open, offline
@@ -42,11 +44,20 @@ pub trait DpsReachability: Send + Sync {
     async fn reachable(&self, timeout: Duration) -> bool;
 }
 
-/// The production answer: a TCP connection to the endpoint's host and port.
+/// The production answer: a connection to the endpoint's host and port. For an `https` endpoint
+/// (every real tax-service address) the connection counts only once the TLS handshake has
+/// completed, made exactly as the gRPC channel makes it (`grpc::connection_opens`: the same
+/// name, the same roots; no request is sent): something that accepts TCP and then closes it or
+/// does not answer TLS — a link relay, a Wi-Fi login page, a proxy — is NOT the tax service, and
+/// a send through it would fail before a byte of the document left (rehearsal 2026-12-14). A
+/// plain `http` endpoint (in-process test servers only) is probed with a TCP connect.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TcpReachability {
     host: String,
     port: u16,
+    /// The endpoint as configured (trimmed), for the TLS handshake of an `https` one.
+    endpoint: String,
+    tls: bool,
 }
 
 impl TcpReachability {
@@ -62,7 +73,13 @@ impl TcpReachability {
             Some("http") => 80,
             _ => 443,
         });
-        Some(Self { host, port })
+        let tls = uri.scheme_str() == Some("https");
+        Some(Self {
+            host,
+            port,
+            endpoint: endpoint.trim().to_string(),
+            tls,
+        })
     }
 
     pub fn host(&self) -> &str {
@@ -78,6 +95,9 @@ impl TcpReachability {
 impl DpsReachability for TcpReachability {
     async fn reachable(&self, timeout: Duration) -> bool {
         crate::db::tx::assert_not_in_with_immediate("dps reachability probe");
+        if self.tls {
+            return crate::transports::dps::grpc::connection_opens(&self.endpoint, timeout).await;
+        }
         matches!(
             tokio::time::timeout(
                 timeout,

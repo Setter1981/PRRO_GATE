@@ -942,6 +942,104 @@ async fn the_probe_goes_to_the_registers_own_address_not_to_the_gateways_main_on
     drop(listener);
 }
 
+// ── the rehearsal of 2026-12-14: a relay that accepts TCP and closes it ───────
+
+/// A link relay in the mode seen at the rehearsal: it accepts every TCP connection and closes it
+/// at once. Returns its address and how many connections it has accepted.
+async fn accept_and_close_relay() -> (std::net::SocketAddr, Arc<AtomicUsize>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let counter = accepted.clone();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            counter.fetch_add(1, Ordering::SeqCst);
+            drop(stream);
+        }
+    });
+    (addr, accepted)
+}
+
+/// The production probe for the register's `https` address, behind a switch that lets the
+/// shift be opened first (the rehearsal's shift was opened while the link was up).
+struct LinkThenRelay {
+    link_up: std::sync::atomic::AtomicBool,
+    real: TcpReachability,
+}
+
+#[async_trait]
+impl DpsReachability for LinkThenRelay {
+    async fn reachable(&self, timeout: Duration) -> bool {
+        if self.link_up.load(Ordering::SeqCst) {
+            return true;
+        }
+        self.real.reachable(timeout).await
+    }
+}
+
+#[tokio::test]
+async fn a_relay_that_accepts_tcp_and_closes_it_is_an_outage_caught_before_anything_is_minted() {
+    let (relay, accepted) = accept_and_close_relay().await;
+    let app = boot_app().await;
+    let dps = dps(&["DPS-SFN-OPEN"]);
+    let registry = build_registry(&app, dps.clone()).await;
+    seed_boot_baseline(app.db()).await;
+    let probe = Arc::new(LinkThenRelay {
+        link_up: std::sync::atomic::AtomicBool::new(true),
+        real: TcpReachability::for_endpoint(&format!("https://{relay}")).unwrap(),
+    });
+    let wp: Arc<dyn WritePathEntry> = Arc::new(
+        InlineWritePath::new_with_clock(
+            app.clone(),
+            Arc::new(registry),
+            Arc::new(FixedClock::from_rfc3339(CLOCK_FRESH)),
+        )
+        .with_reachability(probe.clone()),
+    );
+    let open = drive(
+        &*wp,
+        app.db(),
+        entry("SHIFT_OPEN", SHIFT_OPEN_PAYLOAD, "idem-relay-OPEN", None),
+    )
+    .await
+    .expect("online SHIFT_OPEN must ACK");
+    assert_eq!(open.document_state, DocState::Ack);
+    let sent_before = dps.call_count();
+
+    // The relay goes into accept-and-close. A register that may not work offline (no offline
+    // code): the sale is refused before anything is minted and the register stays usable.
+    probe.link_up.store(false, Ordering::SeqCst);
+    let sale = inbox_row(app.db(), sell("idem-relay-1")).await;
+    assert_eq!(refused_code(wp.fiscalize(&sale).await), "DPS_UNREACHABLE");
+    assert!(
+        accepted.load(Ordering::SeqCst) >= 1,
+        "the probe reached the relay"
+    );
+    assert_eq!(mode(app.db()).await, "ONLINE");
+    assert_eq!(doc_count_by_type(app.db(), "SELL").await, 0);
+    assert_eq!(inbox_state(app.db(), &sale.request_id).await, "NEW");
+    assert_eq!(dps.call_count(), sent_before, "nothing was sent");
+
+    // With offline codes the SAME request is served offline: the register moved OFFLINE, the
+    // receipt issued offline, and not one wire call for it.
+    seed_codes(app.db(), 5).await;
+    let outcome = wp.fiscalize(&sale).await.expect("the sale is served offline");
+    assert_eq!(outcome.document_state, DocState::OfflineLocalAck);
+    assert!(outcome.offline.is_some(), "answered as an offline receipt");
+    assert_eq!(mode(app.db()).await, "OFFLINE");
+    assert_eq!(audit(app.db(), "AUTO_GO_OFFLINE").await.len(), 1);
+    assert_eq!(doc_count_by_request_id(app.db(), &sale.request_id).await, 1);
+    assert_eq!(dps.call_count(), sent_before, "nothing was sent");
+    let sending: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM fiscal_documents WHERE fiscal_number = ? AND state = 'SENDING'",
+    )
+    .bind(FN)
+    .fetch_one(app.db())
+    .await
+    .unwrap();
+    assert_eq!(sending, 0, "no document is held");
+}
+
 #[tokio::test]
 async fn a_register_on_the_main_address_is_probed_there() {
     // The mirror image: the main address is dead, another register's route is alive —

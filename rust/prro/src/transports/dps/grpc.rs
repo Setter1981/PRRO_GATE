@@ -238,18 +238,23 @@ fn status_digest(s: &Status) -> GrpcStatusDigest {
 fn observe_tonic_status(s: &Status, peer_auth: PeerAuth) -> (RawSendReply, WireDiagnostics) {
     // §4.3 (consolidated-audit B3): `observe_tonic_status` ALWAYS receives a RETURNED tonic `Status`
     // (the `Err` arm of `send_chk_v2().await`), i.e. §4.3 ROW 9. A returned status does NOT prove a
-    // genuine absence of reply, so it can NEVER mint the ROW-10 causes
-    // (`Timeout`/`Cancelled`/`LocalHandshakeFailure`) — those are for a future that timed out / was
-    // cancelled / a pre-`Status` local handshake failure (NO `Status` object at all), which do not
-    // arise at this layer (tonic surfaces even deadline/unavailable AS a returned `Status`). Only a
-    // TLS-proven `Unauthenticated`/`PermissionDenied` is special (an authenticated non-DPS peer, row
-    // 8); EVERY other returned status → `CallFailedWithoutTrustedDpsEnvelope` (the honest "no trusted
-    // DPS envelope" cause), matching `map_tonic_status`'s live routing (all → `Transport`).
+    // genuine absence of reply, so it never mints `Timeout`/`Cancelled` (tonic surfaces even
+    // deadline/unavailable AS a returned `Status`). Only a TLS-proven
+    // `Unauthenticated`/`PermissionDenied` is special (an authenticated non-DPS peer, row 8).
+    //
+    // ONE exception, and it is not a reply: a status tonic built ITSELF from a failure to open the
+    // connection ([`failed_before_request_written`]) — the request never reached any connection, so
+    // its cause is `LocalHandshakeFailure` ("TCP/TLS/DNS never established a session"). EVERY other
+    // returned status → `CallFailedWithoutTrustedDpsEnvelope` (the honest "no trusted DPS envelope"
+    // cause, bytes may have left). Both route as `map_tonic_status` does (→ `Transport`).
     let evidence = match s.code() {
         tonic::Code::Unauthenticated | tonic::Code::PermissionDenied
             if peer_auth == PeerAuth::TlsProven =>
         {
             RawSendReply::remote_auth_status(status_digest(s))
+        }
+        _ if failed_before_request_written(s) => {
+            RawSendReply::no_response(TransportAbsence::LocalHandshakeFailure)
         }
         _ => RawSendReply::no_response(TransportAbsence::CallFailedWithoutTrustedDpsEnvelope),
     };
@@ -259,6 +264,42 @@ fn observe_tonic_status(s: &Status, peer_auth: PeerAuth) -> (RawSendReply, WireD
         message: Some(BoundedText::from_truncating(s.message())),
     };
     (evidence, diag)
+}
+
+/// Did the call fail while the connection to the server was being OPENED, so that the request was
+/// never handed to any connection (not one byte of it written)?
+///
+/// True exactly when tonic's own [`tonic::ConnectError`] is in the status's source chain. tonic
+/// (0.12) wraps in it ONLY the failures of its connector — the TCP connect (refused, unreachable,
+/// name not resolved, connect timeout) and, for `https`, the TLS handshake (an end of stream from a
+/// relay that accepts TCP and closes, a TLS alert, an untrusted certificate, a non-TLS answer)
+/// (`transport/channel/service/connector.rs`). Such a failure happens in the channel's
+/// `Reconnect::poll_ready`; the request's `call` then returns the stored error WITHOUT calling the
+/// connection (`reconnect.rs`, `call`), so the request is dropped unsent. A failure on an
+/// ESTABLISHED connection (the HTTP/2 stream reset, the connection closing after the request was
+/// queued, a deadline) never carries a `ConnectError` — it stays ambiguous (bytes may have left).
+fn failed_before_request_written(s: &Status) -> bool {
+    let mut source = std::error::Error::source(s);
+    while let Some(e) = source {
+        if e.is::<tonic::ConnectError>() {
+            return true;
+        }
+        source = e.source();
+    }
+    false
+}
+
+/// Can a connection to `endpoint` be opened exactly as the gRPC channel opens one — the TCP
+/// connect, then (for `https`) the TLS handshake with the channel's own TLS configuration (the
+/// endpoint's name, the native roots: [`GrpcDpsChannel::endpoint_for`]), then the HTTP/2 preface?
+/// No request is sent. A server that accepts TCP and closes it, or answers without TLS, is NOT
+/// reachable. Bounded by `timeout` as a whole. The connection is dropped at once.
+pub async fn connection_opens(endpoint: &str, timeout: Duration) -> bool {
+    crate::db::tx::assert_not_in_with_immediate("dps connection probe");
+    let Ok((ep, _peer_auth)) = GrpcDpsChannel::endpoint_for(endpoint, timeout) else {
+        return false;
+    };
+    matches!(tokio::time::timeout(timeout, ep.connect()).await, Ok(Ok(_)))
 }
 
 #[async_trait]
@@ -519,14 +560,14 @@ mod tests {
 
     /// CS-3 3.2 PR4 (consolidated-audit B3) — §4.3 ROW-9 vs ROW-10 partition tooth.
     /// `observe_tonic_status` ALWAYS receives a **returned** tonic `Status` (the `Err` arm of an
-    /// awaited RPC), which is §4.3 ROW 9. A returned status can NEVER mint a ROW-10 genuine-absence
-    /// cause (`Timeout`/`Cancelled`/`LocalHandshakeFailure`) — those require NO `Status` object at
+    /// awaited RPC), which is §4.3 ROW 9. A returned status can NEVER mint the ROW-10 genuine-absence
+    /// causes `Timeout`/`Cancelled` — those require NO `Status` object at
     /// all. So every non-TLS-auth returned status (deadline/cancelled/unavailable/internal/…) MUST
     /// collapse to `CallFailedWithoutTrustedDpsEnvelope`, matching `map_tonic_status`'s live routing
     /// (all → `Transport`). This was a PR2 bug (deadline→Timeout etc.); the fix removed those arms.
-    /// Re-introduce any row-10 arm → a code below flips → RED. It also asserts none of the row-10
-    /// causes are EVER produced here (the honest-absence causes belong to a future that never yielded
-    /// a `Status`, minted elsewhere — not this observer).
+    /// Re-introduce any row-10 arm keyed on the CODE → a code below flips → RED. (The one
+    /// `LocalHandshakeFailure` this observer mints is keyed on tonic's own connect-failure SOURCE,
+    /// never on a code — `a_connect_failure_is_local_handshake_failure_and_nothing_else_is`.)
     #[test]
     fn pin_b3_observe_tonic_status_returned_status_is_never_genuine_absence() {
         use crate::transports::dps::raw_reply::RawSendReplyKind;
@@ -566,6 +607,62 @@ mod tests {
                      CallFailedWithoutTrustedDpsEnvelope, got {other:?}"
                 ),
             }
+        }
+    }
+
+    /// A status tonic built from a failure to OPEN the connection (its `ConnectError` in the source
+    /// chain — the request never reached a connection) is the one returned status whose cause is
+    /// `LocalHandshakeFailure`. The same code (`Unavailable`) without that source, or with any other
+    /// source (an error on an established connection), stays `CallFailedWithoutTrustedDpsEnvelope`.
+    #[test]
+    fn a_connect_failure_is_local_handshake_failure_and_nothing_else_is() {
+        use crate::transports::dps::raw_reply::RawSendReplyKind;
+        use prro_domain::delivery::NoResponseCause;
+
+        let cause = |s: &Status| match observe_tonic_status(s, PeerAuth::TlsProven).0.kind() {
+            RawSendReplyKind::NoResponse { cause } => cause,
+            other => panic!("expected NoResponse, got {other:?}"),
+        };
+        let refused = std::io::Error::new(std::io::ErrorKind::ConnectionRefused, "refused");
+        let connect = Status::from_error(Box::new(tonic::ConnectError(Box::new(refused))));
+        assert_eq!(connect.code(), tonic::Code::Unavailable);
+        assert_eq!(cause(&connect), NoResponseCause::LocalHandshakeFailure);
+
+        // Deeper in the chain (as the channel delivers it: transport error → ConnectError).
+        let eof = std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "tls handshake eof");
+        let nested: Box<dyn std::error::Error + Send + Sync> =
+            Box::new(Wrapper(Box::new(tonic::ConnectError(Box::new(eof)))));
+        assert_eq!(
+            cause(&Status::from_error(nested)),
+            NoResponseCause::LocalHandshakeFailure
+        );
+
+        // An error on an established connection carries a source, but no ConnectError → ambiguous.
+        let reset = std::io::Error::new(std::io::ErrorKind::ConnectionReset, "reset");
+        let on_stream = Status::from_error(Box::new(Wrapper(Box::new(reset))));
+        assert!(std::error::Error::source(&on_stream).is_some());
+        assert_eq!(
+            cause(&on_stream),
+            NoResponseCause::CallFailedWithoutTrustedDpsEnvelope
+        );
+        // The same code as a connect failure, without its source → ambiguous.
+        assert_eq!(
+            cause(&Status::unavailable("u")),
+            NoResponseCause::CallFailedWithoutTrustedDpsEnvelope
+        );
+    }
+
+    /// An error wrapping another (as tonic's transport error wraps the connector's).
+    #[derive(Debug)]
+    struct Wrapper(Box<dyn std::error::Error + Send + Sync>);
+    impl std::fmt::Display for Wrapper {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "wrapped: {}", self.0)
+        }
+    }
+    impl std::error::Error for Wrapper {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+            Some(self.0.as_ref())
         }
     }
 
