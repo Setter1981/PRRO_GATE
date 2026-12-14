@@ -2519,6 +2519,29 @@ fn the_first_element_of_a_name_is_read_even_without_attributes() {
     assert_eq!(s.c_type, None, "the first <C/> has no type");
 }
 
+/// The bytes are another program's: an element that ends right after `=`, after blanks that
+/// follow `=`, or inside a quoted value that is never closed, is read without a read past its
+/// end — no value for the first two, the rest of the element for the third.
+#[test]
+fn an_element_cut_inside_an_attribute_is_read_without_a_panic() {
+    for cut in [&b"<DAT FN=>"[..], b"<DAT FN= >", b"<DAT DI='1' FN=  >"] {
+        assert_eq!(
+            parse_doc_summary(cut).fiscal_number,
+            None,
+            "{}",
+            String::from_utf8_lossy(cut)
+        );
+    }
+    for cut in [&b"<DAT FN='4000000001>"[..], b"<DAT FN=\"4000000001>"] {
+        assert_eq!(
+            parse_doc_summary(cut).fiscal_number.as_deref(),
+            Some("4000000001"),
+            "{}",
+            String::from_utf8_lossy(cut)
+        );
+    }
+}
+
 /// Garbage and every truncation read as "nothing readable" — never a panic.
 #[test]
 fn the_document_summary_never_panics() {
