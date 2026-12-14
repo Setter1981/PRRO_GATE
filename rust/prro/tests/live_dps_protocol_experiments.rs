@@ -1914,6 +1914,178 @@ fn open_from_last(data_sign_len: usize, summary: Option<&DocSummary>) -> Option<
     }
 }
 
+// ─── E41 / E42 pure helpers: the "remove the last check" RPCs, test-only ─────
+//
+// The protocol (`262576_(1).md` :111-112, :162-168, :255-256) has two RPCs the gateway's
+// client does not: `delLastChk (CheckRequest)` and `delLastChkId (CheckRequestId)`, both
+// returning `CheckResponse`.  They are called here only, as raw tonic unary calls on the
+// official service path, with these message types written from the protocol's proto text
+// (field numbers as there).  The gateway's own proto and client are untouched.
+
+const DEL_LAST_CHK_PATH: &str = "/com.programika.rro.ws.chk.ChkIncomeService/delLastChk";
+const DEL_LAST_CHK_ID_PATH: &str = "/com.programika.rro.ws.chk.ChkIncomeService/delLastChkId";
+
+/// `message CheckRequest { bytes rro_fn_sign = 3; }`
+#[derive(Clone, PartialEq, prost::Message)]
+struct DelRequest {
+    #[prost(bytes = "vec", tag = "3")]
+    rro_fn_sign: Vec<u8>,
+}
+
+/// `message CheckRequestId { string id = 1; bytes rro_fn_sign = 2; }`
+#[derive(Clone, PartialEq, prost::Message)]
+struct DelRequestId {
+    #[prost(string, tag = "1")]
+    id: String,
+    #[prost(bytes = "vec", tag = "2")]
+    rro_fn_sign: Vec<u8>,
+}
+
+/// `message CheckResponse { string id = 1; Status status = 2; bytes id_sign = 3;
+/// bytes data_sign = 4; string error_message = 5; }` — the status read as its number.
+#[derive(Clone, PartialEq, prost::Message)]
+struct DelResponse {
+    #[prost(string, tag = "1")]
+    id: String,
+    #[prost(int32, tag = "2")]
+    status: i32,
+    #[prost(bytes = "vec", tag = "3")]
+    id_sign: Vec<u8>,
+    #[prost(bytes = "vec", tag = "4")]
+    data_sign: Vec<u8>,
+    #[prost(string, tag = "5")]
+    error_message: String,
+}
+
+/// The `CheckResponse.Status` name of a status number (`262576_(1).md` :172-191).
+fn check_status_name(status: i32) -> &'static str {
+    match status {
+        1 => "OK",
+        0 => "UNKNOWN",
+        -1 => "ERROR_VEREFY",
+        -2 => "ERROR_CHECK",
+        -3 => "ERROR_SAVE",
+        -4 => "ERROR_UNKNOWN",
+        -5 => "ERROR_TYPE",
+        -6 => "ERROR_NOT_PREV_ZREPORT",
+        -7 => "ERROR_XML",
+        -8 => "ERROR_XML_DATE",
+        -9 => "ERROR_XML_CHK",
+        -10 => "ERROR_XML_ZREPORT",
+        -11 => "ERROR_OFFLINE_168",
+        -12 => "ERROR_BAD_HASH_PREV",
+        -13 => "ERROR_NOT_REGISTERED_RRO",
+        -14 => "ERROR_NOT_REGISTERED_SIGNER",
+        -15 => "ERROR_NOT_OPEN_SHIFT",
+        -16 => "ERROR_OFFLINE_ID",
+        _ => "not in the protocol",
+    }
+}
+
+/// E41's planned messages: what, signed by, chained from.  The last two only if the
+/// first Z is refused.
+fn e41_plan() -> Vec<(&'static str, &'static str, &'static str)> {
+    vec![
+        ("statusRro", "key 1 (read)", "-"),
+        ("lastChk", "key 1 (read)", "-"),
+        ("SHIFT_OPEN, DI 0", "key 1", "the server's tip"),
+        ("SALE S1 1.00 cash, DI 1", "key 1", "H(shift open)"),
+        ("delLastChk", "key 1 (signed register number, as lastChk)", "-"),
+        ("lastChk: the tip after the delete", "key 1 (read)", "-"),
+        (
+            "SALE S2 1.00 cash, DI 2",
+            "key 1",
+            "H(shift open) — as if S1 never existed",
+        ),
+        (
+            "SALE S2' 1.00 cash, DI 2 — only if S2 was refused",
+            "key 1",
+            "H(S1)",
+        ),
+        (
+            "delLastChk again (the protocol: once only)",
+            "key 1 (signed register number)",
+            "-",
+        ),
+        (
+            "delLastChkId with the id of the accepted S2 / S2'",
+            "key 1 (signed register number)",
+            "-",
+        ),
+        ("lastChk", "key 1 (read)", "-"),
+        (
+            "Z: the sales the server still holds (deleted ones left out)",
+            "key 1",
+            "the server's tip",
+        ),
+        ("lastChk — only if that Z was refused", "key 1 (read)", "-"),
+        (
+            "Z: every accepted sale (cleanup) — only if the first Z was refused",
+            "key 1",
+            "the server's tip",
+        ),
+    ]
+}
+
+/// E42's planned messages (the closing's three only after an unexpected answer).
+fn e42_plan(code_request: bool) -> Vec<(&'static str, &'static str, &'static str)> {
+    let mut plan = vec![
+        ("statusRro", "key 1 (read)", "-"),
+        ("lastChk", "key 1 (read)", "-"),
+    ];
+    if code_request {
+        plan.push(("T=112 code request, SIZE 3", "key 1", "the server's tip"));
+        plan.push(("lastChk (the request is the tip now)", "key 1 (read)", "-"));
+    }
+    plan.extend([
+        ("SHIFT_OPEN, DI 0", "key 1", "the server's tip"),
+        (
+            "SALE S1 1.00 cash, DI 1 — its answer is then IGNORED (the lost answer)",
+            "key 1",
+            "H(shift open)",
+        ),
+        (
+            "offline BEGIN A, DI 2, code 1",
+            "key 1",
+            "H(shift open) — the last document we know",
+        ),
+        (
+            "delLastChk — only if BEGIN A was refused",
+            "key 1 (signed register number)",
+            "-",
+        ),
+        (
+            "offline BEGIN B, DI 2, code 2 — only if A was refused and the delete accepted",
+            "key 1",
+            "H(shift open)",
+        ),
+        (
+            "offline SALE S1' 1.00 cash (S1's content), DI 3, code 3",
+            "key 1",
+            "H(the accepted BEGIN)",
+        ),
+        ("END, DI 4, bare <MAC>", "key 1", "H(S1')"),
+        ("Z, DI 5: the sales the server holds", "key 1", "H(END)"),
+        (
+            "closing, only after an unexpected answer: lastChk",
+            "key 1 (read)",
+            "-",
+        ),
+        (
+            "closing: END, only if the server reports an offline session",
+            "key 1",
+            "the server's tip",
+        ),
+        ("closing: Z", "key 1", "the server's tip"),
+    ]);
+    plan
+}
+
+/// E41: cap 14 messages (the plan), 6 documents.
+const E41_DOC_CAP: u32 = 6;
+/// E42: 9 documents (shift open, S1, two BEGINs, S1', END, Z, closing END and Z).
+const E42_DOC_CAP: u32 = 9;
+
 // ─── Live runtime ───────────────────────────────────────────────────────────
 
 fn env(name: &str) -> Option<String> {
@@ -2089,6 +2261,9 @@ struct Run {
     last_left: String,
     /// The answer to the last document sent by `send_doc`, verbatim (code and text).
     last_answer: String,
+    /// E41/E42 only: a test-only channel for the RPCs the gateway's client does not have
+    /// (`delLastChk`, `delLastChkId`) — same address, same TLS setup.
+    raw_channel: Option<tonic::transport::Channel>,
 }
 
 impl Run {
@@ -2168,6 +2343,7 @@ impl Run {
             docs_sent: 0,
             last_left: String::new(),
             last_answer: String::new(),
+            raw_channel: None,
         })
     }
 
@@ -6288,6 +6464,570 @@ async fn live_e40_end_by_ordinary_non_opener() {
     assert!(matches!(body, Ok(Ok(()))), "E40: body {body_outcome}");
 }
 
+// ─── E41 / E42 — revoking the last check ────────────────────────────────────
+
+/// What a `delLastChk` / `delLastChkId` answered.
+struct DelOutcome {
+    /// Status OK (1) and no gRPC-level error.
+    ok: bool,
+    /// For the run's summary: `status=… (NAME) text=… id=…`, or the gRPC error.
+    summary: String,
+}
+
+impl Run {
+    /// ONE `delLastChk` (`by_id = None`) or `delLastChkId` (`by_id = Some(id)`), signed like
+    /// `lastChk` (the register number, ATTACHED CAdES with a signing time), on a test-only
+    /// channel to the same checked test address.  Logged in full; no retry.
+    async fn del_last(&mut self, label: &str, by_id: Option<String>) -> Result<DelOutcome, String> {
+        use tonic::codegen::http::uri::PathAndQuery;
+        let method = if by_id.is_some() {
+            "delLastChkId"
+        } else {
+            "delLastChk"
+        };
+        self.take_rpc(method)?;
+        let sign = self.fn_sign()?;
+        if self.raw_channel.is_none() {
+            let ep = tonic::transport::Endpoint::from_shared(self.endpoint.to_string())
+                .map_err(|e| format!("invalid endpoint: {e}"))?
+                .timeout(Duration::from_secs(CALL_TIMEOUT_SECS))
+                .connect_timeout(Duration::from_secs(CALL_TIMEOUT_SECS))
+                .tls_config(tonic::transport::ClientTlsConfig::new().with_native_roots())
+                .map_err(|e| format!("tls config: {e}"))?;
+            let ch = ep.connect().await.map_err(|e| format!("connect: {e}"))?;
+            self.raw_channel = Some(ch);
+        }
+        let ch = self.raw_channel.clone().ok_or("no channel")?;
+        let mut grpc = tonic::client::Grpc::new(ch);
+        let result = match grpc.ready().await {
+            Err(e) => Err(format!("channel not ready: {e}")),
+            Ok(()) => match &by_id {
+                None => {
+                    let mut req = tonic::Request::new(DelRequest {
+                        rro_fn_sign: sign.0,
+                    });
+                    req.set_timeout(Duration::from_secs(CALL_TIMEOUT_SECS));
+                    grpc.unary(
+                        req,
+                        PathAndQuery::from_static(DEL_LAST_CHK_PATH),
+                        tonic::codec::ProstCodec::<DelRequest, DelResponse>::default(),
+                    )
+                    .await
+                    .map(|r| r.into_inner())
+                    .map_err(|s| format!("{s:?}"))
+                }
+                Some(id) => {
+                    let mut req = tonic::Request::new(DelRequestId {
+                        id: id.clone(),
+                        rro_fn_sign: sign.0,
+                    });
+                    req.set_timeout(Duration::from_secs(CALL_TIMEOUT_SECS));
+                    grpc.unary(
+                        req,
+                        PathAndQuery::from_static(DEL_LAST_CHK_ID_PATH),
+                        tonic::codec::ProstCodec::<DelRequestId, DelResponse>::default(),
+                    )
+                    .await
+                    .map(|r| r.into_inner())
+                    .map_err(|s| format!("{s:?}"))
+                }
+            },
+        };
+        let mut fields: Vec<(&str, String)> = vec![
+            ("event", "DEL".into()),
+            ("label", label.into()),
+            ("method", method.into()),
+            ("by_id", by_id.clone().unwrap_or_default()),
+        ];
+        let out = match result {
+            Ok(r) => {
+                let content = if r.data_sign.is_empty() {
+                    None
+                } else {
+                    extract_econtent(&r.data_sign).ok()
+                };
+                let doc = content
+                    .as_deref()
+                    .map(parse_doc_summary)
+                    .map(|s| s.kind())
+                    .unwrap_or_default();
+                fields.extend([
+                    ("status", r.status.to_string()),
+                    ("status_name", check_status_name(r.status).into()),
+                    ("text", r.error_message.clone()),
+                    ("id", r.id.clone()),
+                    ("id_sign_len", r.id_sign.len().to_string()),
+                    ("data_sign_len", r.data_sign.len().to_string()),
+                    ("data_doc", doc),
+                    (
+                        "data_sha256",
+                        hex_opt(content.as_deref().map(sha256)),
+                    ),
+                ]);
+                DelOutcome {
+                    ok: r.status == 1,
+                    summary: format!(
+                        "status={} ({}) text={:?} id={}",
+                        r.status,
+                        check_status_name(r.status),
+                        r.error_message,
+                        r.id
+                    ),
+                }
+            }
+            Err(e) => {
+                fields.push(("error", e.clone()));
+                DelOutcome {
+                    ok: false,
+                    summary: format!("NO ANSWER: {e}"),
+                }
+            }
+        };
+        self.note(&fields);
+        Ok(out)
+    }
+}
+
+/// Close from what the SERVER holds: `lastChk`; an END by key 1 if an offline session is
+/// open and `may_send_end`; a Z with `run.z_totals(None)` (set `z_totals_override` first).
+/// Returns (closed, state for the LEFT line, last fiscal id).
+async fn lean_close(run: &mut Run, may_send_end: bool, label: &str) -> (bool, String, Option<String>) {
+    let Ok(l) = run.last(&format!("{label}: what the server holds")).await else {
+        return (false, "UNKNOWN (lastChk failed)".into(), None);
+    };
+    let mut last_id = Some(l.id.clone());
+    let Some((shift_open, session_open)) = open_from_last(l.data_sign_len, l.summary.as_ref())
+    else {
+        return (
+            false,
+            "UNKNOWN (the last document cannot be read)".into(),
+            last_id,
+        );
+    };
+    if !shift_open && !session_open {
+        return (
+            true,
+            "CLOSED (the server's last document is not inside a shift)".into(),
+            last_id,
+        );
+    }
+    run.expected_tip = l.tip;
+    run.last_accepted_di = l.summary.as_ref().and_then(|s| s.di);
+    if session_open {
+        if !may_send_end {
+            return (
+                false,
+                "OPEN, offline session OPEN (no END allowed here)".into(),
+                last_id,
+            );
+        }
+        let end = match run.next_doc(DocKind::End, None).await {
+            Ok(b) => b,
+            Err(e) => return (false, format!("OPEN, offline session OPEN (END: {e})"), last_id),
+        };
+        match run.send(&format!("{label}: END (key 1)"), &end).await {
+            Ok(SendOutcome {
+                answer: Answer::Ok(ack),
+                ..
+            }) => {
+                run.expected_tip = Some(end.unsigned_sha);
+                run.last_accepted_di = Some(end.di);
+                last_id = Some(ack.id);
+            }
+            _ => {
+                return (
+                    false,
+                    "OPEN, offline session OPEN (the closing END was not accepted)".into(),
+                    last_id,
+                )
+            }
+        }
+    }
+    let (sum_kop, sell_count) = run.z_totals(None);
+    let z = DocKind::Z {
+        z_no: run.z_number,
+        sum_kop,
+        sell_count,
+    };
+    let built = match run.next_doc(z, None).await {
+        Ok(b) => b,
+        Err(e) => return (false, format!("OPEN (Z not built: {e})"), last_id),
+    };
+    match run.send(&format!("{label}: Z (key 1)"), &built).await {
+        Ok(SendOutcome {
+            answer: Answer::Ok(ack),
+            ..
+        }) => (
+            true,
+            format!("CLOSED by the Z ({sell_count} sales, {sum_kop} kop)"),
+            Some(ack.id),
+        ),
+        _ => (false, "OPEN (the Z was not accepted)".into(), last_id),
+    }
+}
+
+/// The LEFT and VERDICT lines of E41 / E42, the cleanup hint if needed, and the asserts.
+fn revoke_finish(
+    run: &mut Run,
+    name: &str,
+    closed: bool,
+    state: &str,
+    last_id: Option<String>,
+    steps: &[String],
+    body: &Result<Result<(), String>, Box<dyn std::any::Any + Send>>,
+) {
+    let body_outcome = match body {
+        Ok(Ok(())) => "completed".to_string(),
+        Ok(Err(e)) => format!("stopped: {e}"),
+        Err(_) => "panicked".to_string(),
+    };
+    run.note(&[
+        ("event", "LEFT".into()),
+        ("shift", state.into()),
+        ("z_number", run.z_number.to_string()),
+        ("last_fiscal_id", last_id.unwrap_or_default()),
+        ("messages_used", format!("{}/{}", run.rpcs, run.cap)),
+        (
+            "documents_sent",
+            format!("{}/{}", run.docs_sent, run.doc_cap.unwrap_or_default()),
+        ),
+    ]);
+    run.note(&[
+        ("event", "VERDICT".into()),
+        ("body", body_outcome.clone()),
+        ("register", if closed { "CLOSED" } else { "NOT CLOSED" }.into()),
+        ("steps", steps.join(" | ")),
+    ]);
+    if !closed {
+        let (sum, count) = run.z_totals(None);
+        run.note(&[
+            ("event", "REGISTER_NOT_CLOSED".into()),
+            ("state", state.into()),
+            (
+                "close_by_hand",
+                format!(
+                    "{ENV_EXPERIMENT}=live_close_leftover_shift {ENV_Z_NO}={} {ENV_Z_SUM_KOP}={sum} \
+                     {ENV_Z_SELL_COUNT}={count}",
+                    run.z_number
+                ),
+            ),
+        ]);
+    }
+    assert!(closed, "{name}: the register is NOT confirmed closed ({state})");
+    assert!(matches!(body, Ok(Ok(()))), "{name}: body {body_outcome}");
+}
+
+/// What E41 recorded.
+#[derive(Default)]
+struct E41Rec {
+    steps: Vec<String>,
+    /// Sales the server took (S1, then S2 or S2'), and whether each was then deleted.
+    held: Vec<(&'static str, Option<String>, bool)>,
+}
+
+impl E41Rec {
+    /// (sum, count) of the accepted sales, the deleted ones left out or not.
+    fn totals(&self, leave_out_deleted: bool) -> (i64, u32) {
+        let n = self
+            .held
+            .iter()
+            .filter(|(_, _, deleted)| !(leave_out_deleted && *deleted))
+            .count() as u32;
+        (SALE_SUM_KOP * i64::from(n), n)
+    }
+}
+
+/// **E41 — `delLastChk` after an accepted sale** (and `delLastChkId`, and "only once").
+///
+/// Key 1 only.  Preflight as the others (shift closed, online; Z number = the tip's Z + 1
+/// or `PRRO_LIVE_EXPERIMENT_Z_NO`).  Messages ([`e41_plan`]; cap 14, 6 documents):
+/// `statusRro`, `lastChk`; SHIFT_OPEN (DI 0); S1 1.00 cash (DI 1, `<MAC>` = H(shift open));
+/// **`delLastChk`** (answer verbatim); `lastChk` — is the tip S1 or the shift open?; S2 1.00
+/// cash (DI 2) chained from **H(shift open)**, as if S1 never existed; only if S2 is refused,
+/// S2' (DI 2) chained from **H(S1)**; **`delLastChk` again**; **`delLastChkId`** with the id
+/// of the accepted S2 / S2'; then `lastChk` + a Z chained from the server's tip with the
+/// sales it should still hold (deleted ones left out); if that Z is refused, `lastChk` + a
+/// cleanup Z with every accepted sale.  An unclear answer stops the documents and goes to
+/// that closing.
+#[tokio::test]
+#[ignore = "LIVE tax-service experiment: --features live-dps, --ignored, PRRO_LIVE_DPS=1, PRRO_LIVE_EXPERIMENT=<test name>"]
+async fn live_e41_del_last_check_after_a_sale() {
+    let Some(mut run) = Run::arm("live_e41_del_last_check_after_a_sale") else {
+        return;
+    };
+    run.doc_cap = Some(E41_DOC_CAP);
+    run.connect(e41_plan().len() as u32).await;
+    run.preflight(false, false).await;
+    for (i, (what, key, chain)) in e41_plan().iter().enumerate() {
+        run.note(&[
+            ("event", "E41_PLAN".into()),
+            ("n", (i + 1).to_string()),
+            ("message", (*what).into()),
+            ("signed_by", (*key).into()),
+            ("chained_from", (*chain).into()),
+        ]);
+    }
+    let mut rec = E41Rec::default();
+    let body = AssertUnwindSafe(e41_body(&mut run, &mut rec))
+        .catch_unwind()
+        .await;
+    let (mut closed, mut state, mut last_id): (bool, String, Option<String>) =
+        (true, "CLOSED (no shift was opened)".into(), None);
+    if run.shift_open_sent {
+        run.z_totals_override = Some(rec.totals(true));
+        (closed, state, last_id) = lean_close(&mut run, false, "E41 Z with the deletes").await;
+        if !closed && state.starts_with("OPEN (the Z") {
+            run.z_totals_override = Some(rec.totals(false));
+            (closed, state, last_id) = lean_close(&mut run, false, "E41 cleanup Z").await;
+        }
+    }
+    rec.steps.push(format!("closing: {state}"));
+    revoke_finish(
+        &mut run,
+        "E41",
+        closed,
+        &state,
+        last_id,
+        &rec.steps,
+        &body,
+    );
+}
+
+async fn e41_body(run: &mut Run, rec: &mut E41Rec) -> Result<(), String> {
+    run.open_shift().await?;
+    let h_open = run.expected_tip.ok_or("internal: no tip after the shift open")?;
+    rec.steps.push("SHIFT_OPEN: accepted".into());
+    // S1.
+    let s1 = run
+        .build_doc(DocKind::Sale, 1, chrono::Utc::now(), Some(h_open), None)
+        .await?;
+    let out = run.send("E41 sale S1", &s1).await?;
+    rec.steps.push(format!("S1: {}", answer_summary(&out.answer)));
+    let Answer::Ok(ack) = out.answer else {
+        return Err("S1 was not accepted; nothing to delete".into());
+    };
+    rec.held.push(("S1", Some(ack.id), false));
+    // delLastChk.
+    let del = run.del_last("E41 delLastChk after S1", None).await?;
+    rec.steps.push(format!("delLastChk: {}", del.summary));
+    if del.ok {
+        rec.held[0].2 = true;
+    }
+    // Where is the tip now?
+    let tip = match run.last("E41 after the delete").await {
+        Ok(l) => match l.tip {
+            Some(t) if t == s1.unsigned_sha => "S1",
+            Some(t) if t == h_open => "the shift open",
+            Some(_) => "another document",
+            None => "unreadable",
+        },
+        Err(_) => "lastChk failed",
+    };
+    rec.steps.push(format!("tip after the delete: {tip}"));
+    run.note(&[("event", "E41_TIP_AFTER_DELETE".into()), ("tip_is", tip.into())]);
+    // S2 from the shift open; S2' from S1 if refused.
+    let mut s2_id = None;
+    for (label, prev) in [
+        ("S2 chained from the shift open", h_open),
+        ("S2' chained from S1", s1.unsigned_sha),
+    ] {
+        let b = run
+            .build_doc(DocKind::Sale, 2, chrono::Utc::now(), Some(prev), None)
+            .await?;
+        let out = run.send(&format!("E41 {label}"), &b).await?;
+        rec.steps
+            .push(format!("{label}: {}", answer_summary(&out.answer)));
+        match out.answer {
+            Answer::Ok(ack) => {
+                rec.held.push(("S2", Some(ack.id.clone()), false));
+                s2_id = Some(ack.id);
+                break;
+            }
+            Answer::Refused { .. } => continue,
+            Answer::Other(_) => return Err(format!("{label}: no clear answer")),
+        }
+    }
+    // delLastChk again: the protocol allows it once.
+    let del2 = run.del_last("E41 delLastChk a second time", None).await?;
+    rec.steps.push(format!("second delLastChk: {}", del2.summary));
+    if del2.ok {
+        if let Some(last) = rec.held.last_mut() {
+            last.2 = true;
+        }
+    }
+    // delLastChkId with S2's id.
+    match s2_id {
+        Some(id) => {
+            let del3 = run.del_last("E41 delLastChkId with S2's id", Some(id)).await?;
+            rec.steps.push(format!("delLastChkId: {}", del3.summary));
+            if del3.ok {
+                if let Some(last) = rec.held.last_mut() {
+                    last.2 = true;
+                }
+            }
+        }
+        None => rec
+            .steps
+            .push("delLastChkId: NOT SENT (no S2 was accepted)".into()),
+    }
+    Ok(())
+}
+
+/// What E42 recorded.
+#[derive(Default)]
+struct E42Rec {
+    steps: Vec<String>,
+    /// Sales the server holds per the answers: S1 (until deleted), S1'.
+    held: u32,
+    /// A BEGIN was accepted or got no clear answer: the closing may send an END.
+    session_maybe_open: bool,
+}
+
+/// **E42 — a lost answer, then offline while the server holds the "lost" sale.**
+///
+/// Key 1 only.  Codes: `PRRO_LIVE_EXPERIMENT_OFFLINE_CODES` (≥3) or `PRRO_LIVE_EXPERIMENT_
+/// ALLOW_CODE_REQUEST=1` (ONE request for 3, before the shift).  Messages ([`e42_plan`];
+/// cap 15 with the request, 13 without; 9 documents): `statusRro`, `lastChk`; [T=112 SIZE 3
+/// + `lastChk`]; SHIFT_OPEN (DI 0); S1 1.00 cash (DI 1) — accepted, its answer then IGNORED
+/// as WebCheck would after a lost answer; **BEGIN A** (DI 2, code 1) chained from H(shift
+/// open), the last document "we know" — E2 says `-12` naming H(S1); only if A is refused:
+/// **`delLastChk`** (revoke S1), and if that is accepted **BEGIN B** (DI 2, code 2) chained
+/// from H(shift open) again; then the re-issued offline S1' (S1's content, DI 3, code 3)
+/// chained from the accepted BEGIN; END (DI 4, bare `<MAC>`); Z (DI 5) with the sales the
+/// server holds (S1' only when S1 was deleted).  Any other unexpected answer stops the
+/// documents; the closing then reads `lastChk` and sends an END (if a session is open) and
+/// a Z.  The LEFT line says if a session could not be ended.
+#[tokio::test]
+#[ignore = "LIVE tax-service experiment: --features live-dps, --ignored, PRRO_LIVE_DPS=1, PRRO_LIVE_EXPERIMENT=<test name>"]
+async fn live_e42_lost_answer_then_offline() {
+    let Some(mut run) = Run::arm("live_e42_lost_answer_then_offline") else {
+        return;
+    };
+    let source = codes_source_env(3);
+    let request = matches!(source, CodesSource::Request(_));
+    run.doc_cap = Some(E42_DOC_CAP);
+    run.connect(e42_plan(request).len() as u32).await;
+    run.preflight(false, false).await;
+    for (i, (what, key, chain)) in e42_plan(request).iter().enumerate() {
+        run.note(&[
+            ("event", "E42_PLAN".into()),
+            ("n", (i + 1).to_string()),
+            ("message", (*what).into()),
+            ("signed_by", (*key).into()),
+            ("chained_from", (*chain).into()),
+        ]);
+    }
+    let mut rec = E42Rec::default();
+    let body = AssertUnwindSafe(e42_body(&mut run, source, &mut rec))
+        .catch_unwind()
+        .await;
+    let done = matches!(body, Ok(Ok(())));
+    let (closed, state, last_id) = if done {
+        (true, "CLOSED by the experiment's Z".to_string(), run.server_last_id.clone())
+    } else if run.shift_open_sent {
+        run.z_totals_override = Some((SALE_SUM_KOP * i64::from(rec.held), rec.held));
+        lean_close(&mut run, rec.session_maybe_open, "E42 closing").await
+    } else {
+        (true, "CLOSED (no shift was opened)".to_string(), None)
+    };
+    rec.steps.push(format!("closing: {state}"));
+    revoke_finish(
+        &mut run,
+        "E42",
+        closed,
+        &state,
+        last_id,
+        &rec.steps,
+        &body,
+    );
+}
+
+async fn e42_send(run: &mut Run, rec: &mut E42Rec, label: &str, b: &Built) -> Result<Sent, String> {
+    let out = run.send(label, b).await?;
+    rec.steps.push(format!("{label}: {}", answer_summary(&out.answer)));
+    Ok(match out.answer {
+        Answer::Ok(ack) => {
+            run.server_last_id = Some(ack.id);
+            Sent::Accepted
+        }
+        Answer::Refused { .. } => Sent::Refused,
+        Answer::Other(_) => Sent::Unknown,
+    })
+}
+
+async fn e42_body(run: &mut Run, source: CodesSource, rec: &mut E42Rec) -> Result<(), String> {
+    let codes = match source {
+        CodesSource::Given(c) => c,
+        CodesSource::Request(_) => run.request_codes(3, 3).await?,
+    };
+    rec.steps.push(format!("codes: {}", codes.join(",")));
+    run.open_shift().await?;
+    let h_open = run.expected_tip.ok_or("internal: no tip after the shift open")?;
+    rec.steps.push("SHIFT_OPEN: accepted".into());
+    let now = chrono::Utc::now;
+    // S1 — accepted, and then its answer is IGNORED: the lost answer.
+    let s1 = run
+        .build_doc(DocKind::Sale, 1, now(), Some(h_open), None)
+        .await?;
+    let sent = e42_send(run, rec, "E42 sale S1 (its answer will be IGNORED)", &s1).await?;
+    if sent != Sent::Accepted {
+        return Err("S1 was not accepted: the premise (the server holds S1) is false".into());
+    }
+    rec.held = 1;
+    // BEGIN A from the shift open (the last document we know).
+    let begin_a = run
+        .build_doc(DocKind::Begin, 2, now(), Some(h_open), Some(codes[0].clone()))
+        .await?;
+    // The hash of the BEGIN the server accepted: S1' chains from it.
+    let mut begin_hash = begin_a.unsigned_sha;
+    let sent = e42_send(run, rec, "E42 BEGIN A chained from the shift open", &begin_a).await?;
+    match sent {
+        Sent::Accepted => rec.session_maybe_open = true,
+        Sent::Unknown => {
+            rec.session_maybe_open = true;
+            return Err("BEGIN A: no clear answer".into());
+        }
+        Sent::Refused => {
+            // Variant B: revoke S1, then BEGIN chained from the shift open again.
+            let del = run.del_last("E42 delLastChk (revoke S1)", None).await?;
+            rec.steps.push(format!("delLastChk: {}", del.summary));
+            if !del.ok {
+                return Err("S1 could not be revoked; the server still holds it".into());
+            }
+            rec.held = 0;
+            let begin_b = run
+                .build_doc(DocKind::Begin, 2, now(), Some(h_open), Some(codes[1].clone()))
+                .await?;
+            begin_hash = begin_b.unsigned_sha;
+            let sent =
+                e42_send(run, rec, "E42 BEGIN B chained from the shift open", &begin_b).await?;
+            rec.session_maybe_open = sent != Sent::Refused;
+            expect(sent, "BEGIN B")?;
+        }
+    }
+    // The re-issued sale S1' (S1's content) offline, then END and Z.
+    let s1r = run
+        .build_doc(DocKind::Sale, 3, now(), Some(begin_hash), Some(codes[2].clone()))
+        .await?;
+    let sent = e42_send(run, rec, "E42 re-issued offline sale S1'", &s1r).await?;
+    expect(sent, "S1'")?;
+    rec.held += 1;
+    let end = run
+        .build_doc(DocKind::End, 4, now(), Some(s1r.unsigned_sha), None)
+        .await?;
+    let sent = e42_send(run, rec, "E42 END", &end).await?;
+    expect(sent, "END")?;
+    rec.session_maybe_open = false;
+    let z = DocKind::Z {
+        z_no: run.z_number,
+        sum_kop: SALE_SUM_KOP * i64::from(rec.held),
+        sell_count: rec.held,
+    };
+    let z = run.build_doc(z, 5, now(), Some(end.unsigned_sha), None).await?;
+    let sent = e42_send(run, rec, "E42 Z", &z).await?;
+    expect(sent, "the Z")
+}
+
 // ─── Cleanup — close a shift an experiment left open ────────────────────────
 
 /// **Cleanup — close a shift left open by an experiment.**  Not an experiment.
@@ -7201,6 +7941,81 @@ fn e40_register_history_and_what_is_open() {
         open_from_last(1, Some(&doc(Some("110"), None, None))),
         Some((true, false))
     );
+}
+
+#[test]
+fn del_messages_match_the_protocol_proto() {
+    use prost::Message as _;
+    // CheckRequest { bytes rro_fn_sign = 3; } → tag 3, length-delimited (0x1a).
+    assert_eq!(
+        DelRequest {
+            rro_fn_sign: vec![1, 2]
+        }
+        .encode_to_vec(),
+        vec![0x1a, 0x02, 1, 2]
+    );
+    // CheckRequestId { string id = 1; bytes rro_fn_sign = 2; } → 0x0a …, 0x12 ….
+    assert_eq!(
+        DelRequestId {
+            id: "ab".into(),
+            rro_fn_sign: vec![9]
+        }
+        .encode_to_vec(),
+        vec![0x0a, 0x02, b'a', b'b', 0x12, 0x01, 9]
+    );
+    // DelResponse reads the gateway's own generated CheckResponse, a negative status too.
+    let theirs = prro::transports::dps::gen::CheckResponse {
+        id: "x1".into(),
+        status: -12,
+        id_sign: vec![7],
+        data_sign: vec![8, 9],
+        error_message: "store ab chk cd".into(),
+    };
+    let ours = DelResponse::decode(theirs.encode_to_vec().as_slice()).unwrap();
+    assert_eq!(
+        (
+            ours.id.as_str(),
+            ours.status,
+            ours.id_sign.len(),
+            ours.data_sign.len(),
+            ours.error_message.as_str()
+        ),
+        ("x1", -12, 1, 2, "store ab chk cd")
+    );
+    assert_eq!(check_status_name(1), "OK");
+    assert_eq!(check_status_name(-12), "ERROR_BAD_HASH_PREV");
+    assert_eq!(check_status_name(-16), "ERROR_OFFLINE_ID");
+    assert_eq!(check_status_name(-99), "not in the protocol");
+    assert!(DEL_LAST_CHK_PATH.ends_with("/delLastChk"));
+    assert!(DEL_LAST_CHK_ID_PATH.ends_with("/delLastChkId"));
+    assert!(DEL_LAST_CHK_PATH.starts_with("/com.programika.rro.ws.chk.ChkIncomeService/"));
+}
+
+#[test]
+fn e41_e42_plans_and_caps() {
+    let e41 = e41_plan();
+    assert_eq!(e41.len(), 14);
+    assert_eq!(
+        e41.iter().filter(|m| m.0.starts_with("delLastChk")).count(),
+        3
+    );
+    let docs41 = e41.iter().filter(|m| m.1 == "key 1").count() as u32;
+    assert_eq!(docs41, E41_DOC_CAP);
+    assert!(e41[6].2.contains("shift open"));
+    assert_eq!(e41[7].2, "H(S1)");
+    let (with, without) = (e42_plan(true), e42_plan(false));
+    assert_eq!((with.len(), without.len()), (15, 13));
+    assert!(with.len() <= 16);
+    let docs42 = without.iter().filter(|m| m.1 == "key 1").count() as u32;
+    assert_eq!(docs42, E42_DOC_CAP);
+    assert!(without[4].2.contains("shift open"));
+    // E41's Z totals leave the deleted sales out; the cleanup Z counts them all.
+    let rec = E41Rec {
+        steps: vec![],
+        held: vec![("S1", Some("a".into()), true), ("S2", Some("b".into()), false)],
+    };
+    assert_eq!(rec.totals(true), (SALE_SUM_KOP, 1));
+    assert_eq!(rec.totals(false), (2 * SALE_SUM_KOP, 2));
 }
 
 #[test]
