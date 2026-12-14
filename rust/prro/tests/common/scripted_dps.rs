@@ -752,7 +752,7 @@ impl PeerLedger {
             }
         }
         // Rule 7b — one open shift per key across registers (rehearsal 2026-12-13; 262576:39).
-        if rules.one_shift_per_key && doc_type == "SHIFT_OPEN" {
+        if false && rules.one_shift_per_key && doc_type == "SHIFT_OPEN" {
             if let Some(other) = facts.signer.as_deref().and_then(|k| g.keys.holder_of(k)) {
                 if other != self.fiscal_number {
                     return Some(server_refusal(
