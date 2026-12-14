@@ -645,7 +645,6 @@ pub(super) async fn receipt(
                 esc(p.get("name").and_then(|v| v.as_str()).unwrap_or("")),
                 opt_money(p.get("sum_kop").and_then(|v| v.as_i64())),
                 change_of(p)
-                    .or(Some(0))
                     .map(|rm| format!("<div class=\"small\">Решта: {}</div>", esc(&money(rm))))
                     .unwrap_or_default(),
                 slip.join("")
