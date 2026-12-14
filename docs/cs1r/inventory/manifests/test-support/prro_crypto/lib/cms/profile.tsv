@@ -1,0 +1,7 @@
+test-support	prro_crypto	prro_crypto	cms::profile::tests::auto_detect_gost_from_cert	false
+test-support	prro_crypto	prro_crypto	cms::profile::tests::auto_detect_kupyna_from_cert	false
+test-support	prro_crypto	prro_crypto	cms::profile::tests::auto_detect_unknown_oid_falls_back_to_gost	false
+test-support	prro_crypto	prro_crypto	cms::profile::tests::test_default_profile	false
+test-support	prro_crypto	prro_crypto	cms::profile::tests::test_digest_lengths	false
+test-support	prro_crypto	prro_crypto	cms::profile::tests::test_kupyna_profile_oids	false
+test-support	prro_crypto	prro_crypto	cms::profile::tests::test_signature_oid_is_composite_not_generic	false

@@ -1,0 +1,12 @@
+live-dps	prro	prro	services::cert_refresher::helper_tests::compute_fingerprint_is_deterministic_64_hex	false
+live-dps	prro	prro	services::cert_refresher::helper_tests::hex_to_ski_accepts_uppercase	false
+live-dps	prro	prro	services::cert_refresher::helper_tests::hex_to_ski_accepts_valid_64char_hex	false
+live-dps	prro	prro	services::cert_refresher::helper_tests::hex_to_ski_rejects_long_input	false
+live-dps	prro	prro	services::cert_refresher::helper_tests::hex_to_ski_rejects_non_hex_chars	false
+live-dps	prro	prro	services::cert_refresher::helper_tests::hex_to_ski_rejects_short_input	false
+live-dps	prro	prro	services::cert_refresher::helper_tests::map_crypto_to_refresh_routes_known_outcomes	false
+live-dps	prro	prro	services::cert_refresher::helper_tests::parse_iso8601_rejects_malformed	false
+live-dps	prro	prro	services::cert_refresher::helper_tests::parse_iso8601_round_trip	false
+live-dps	prro	prro	services::cert_refresher::refresh_clamp_tests::refresh_within_days_clamped_to_sane_range	false
+live-dps	prro	prro	services::cert_refresher::stale_read_tests::key_roll_atomic_detects_stale_active_ski_and_rolls_back	false
+live-dps	prro	prro	services::cert_refresher::stale_read_tests::the_stored_ski_is_the_certificates_own_identifier	false

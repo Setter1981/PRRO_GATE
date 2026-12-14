@@ -1,0 +1,13 @@
+test-support	prro_crypto	prro_crypto	cms::asn1_util::tests::peek_tag_bounded	false
+test-support	prro_crypto	prro_crypto	cms::asn1_util::tests::read_integer_be_small_basic	false
+test-support	prro_crypto	prro_crypto	cms::asn1_util::tests::read_tlv_basic_short_form	false
+test-support	prro_crypto	prro_crypto	cms::asn1_util::tests::read_tlv_long_form_2_bytes	false
+test-support	prro_crypto	prro_crypto	cms::asn1_util::tests::read_tlv_rejects_indefinite_length	false
+test-support	prro_crypto	prro_crypto	cms::asn1_util::tests::read_tlv_rejects_length_overflow	false
+test-support	prro_crypto	prro_crypto	cms::asn1_util::tests::read_tlv_rejects_length_past_buffer	false
+test-support	prro_crypto	prro_crypto	cms::asn1_util::tests::read_tlv_rejects_offset_past_end	false
+test-support	prro_crypto	prro_crypto	cms::asn1_util::tests::read_tlv_rejects_overlong_length_form	false
+test-support	prro_crypto	prro_crypto	cms::asn1_util::tests::read_tlv_rejects_truncated_length_byte	false
+test-support	prro_crypto	prro_crypto	cms::asn1_util::tests::read_tlv_rejects_truncated_long_length	false
+test-support	prro_crypto	prro_crypto	cms::asn1_util::tests::read_u32_le_basic	false
+test-support	prro_crypto	prro_crypto	cms::asn1_util::tests::read_u32_le_rejects_out_of_bounds	false

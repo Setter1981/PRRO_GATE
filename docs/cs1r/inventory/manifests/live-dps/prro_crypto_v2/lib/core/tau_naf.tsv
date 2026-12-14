@@ -1,0 +1,5 @@
+live-dps	prro_crypto_v2	prro_crypto_v2	core::tau_naf::tests::test_is_koblitz_dstu_pb_257	false
+live-dps	prro_crypto_v2	prro_crypto_v2	core::tau_naf::tests::test_mul_tau_naf_zero_scalar_returns_none	false
+live-dps	prro_crypto_v2	prro_crypto_v2	core::tau_naf::tests::test_tau_affine_matches_frobenius	false
+live-dps	prro_crypto_v2	prro_crypto_v2	core::tau_naf::tests::test_wtnaf_small_scalar	false
+live-dps	prro_crypto_v2	prro_crypto_v2	core::tau_naf::tests::test_wtnaf_two	false

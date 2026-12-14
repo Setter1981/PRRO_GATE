@@ -1,0 +1,8 @@
+test-support	maria304_driver	maria304_driver	listener::session_loop::tests::back_to_back_frames_each_consume_one_frame_per_call	false
+test-support	maria304_driver	maria304_driver	listener::session_loop::tests::bad_crc_frame_increments_frame_error_counter	false
+test-support	maria304_driver	maria304_driver	listener::session_loop::tests::bridge_error_increments_bridge_error_counter	false
+test-support	maria304_driver	maria304_driver	listener::session_loop::tests::complete_csin1_frame_is_consumed_and_acknowledged	false
+test-support	maria304_driver	maria304_driver	listener::session_loop::tests::fresh_buffer_returns_none	false
+test-support	maria304_driver	maria304_driver	listener::session_loop::tests::missing_start_byte_advances_one_byte_and_keeps_session_alive	false
+test-support	maria304_driver	maria304_driver	listener::session_loop::tests::partial_frame_in_buffer_returns_none	false
+test-support	maria304_driver	maria304_driver	listener::session_loop::tests::successful_comp_increments_receipt_acked_counter	false

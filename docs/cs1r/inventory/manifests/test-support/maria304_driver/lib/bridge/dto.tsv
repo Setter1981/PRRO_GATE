@@ -1,0 +1,16 @@
+test-support	maria304_driver	maria304_driver	bridge::dto::classify_tests::accepted_carries_sale_totals	false
+test-support	maria304_driver	maria304_driver	bridge::dto::classify_tests::accepted_when_ok_and_valid_fiscal_id	false
+test-support	maria304_driver	maria304_driver	bridge::dto::classify_tests::retryable_on_empty_document_state	false
+test-support	maria304_driver	maria304_driver	bridge::dto::classify_tests::retryable_on_error_send	false
+test-support	maria304_driver	maria304_driver	bridge::dto::classify_tests::terminal_on_error_fiscal	false
+test-support	maria304_driver	maria304_driver	bridge::dto::classify_tests::terminal_on_error_sign	false
+test-support	maria304_driver	maria304_driver	bridge::dto::classify_tests::terminal_on_rejected	false
+test-support	maria304_driver	maria304_driver	bridge::dto::classify_tests::terminal_when_ok_but_fiscal_id_empty	false
+test-support	maria304_driver	maria304_driver	bridge::dto::classify_tests::terminal_when_ok_but_fiscal_id_zero	false
+test-support	maria304_driver	maria304_driver	bridge::dto::tests::canonical_command_serde_roundtrips	false
+test-support	maria304_driver	maria304_driver	bridge::dto::tests::canonical_response_deserializes_minimal_shape	false
+test-support	maria304_driver	maria304_driver	bridge::dto::tests::command_type_serializes_as_screaming_snake_case	false
+test-support	maria304_driver	maria304_driver	bridge::dto::tests::fiscal_line_omits_empty_optionals_from_json	false
+test-support	maria304_driver	maria304_driver	bridge::dto::tests::fiscal_line_with_all_optionals_serializes_every_field	false
+test-support	maria304_driver	maria304_driver	bridge::dto::tests::payment_kind_serializes_as_screaming_snake_case	false
+test-support	maria304_driver	maria304_driver	bridge::dto::tests::receipt_direction_default_is_sale	false

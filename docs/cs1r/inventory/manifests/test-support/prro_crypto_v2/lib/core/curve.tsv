@@ -1,0 +1,2 @@
+test-support	prro_crypto_v2	prro_crypto_v2	core::curve::tests::test_dstu_pb_257_base_on_curve	false
+test-support	prro_crypto_v2	prro_crypto_v2	core::curve::tests::test_dstu_pb_257_construction	false

@@ -1,0 +1,9 @@
+test-support	prro	prro	runtime::ingress::dto::response_tests::conflict_error_carries_config_drift_flag	false
+test-support	prro	prro	runtime::ingress::dto::response_tests::error_response_is_driver_decodable	false
+test-support	prro	prro	runtime::ingress::dto::response_tests::issued_offline_is_serialised_and_defaults_to_false	false
+test-support	prro	prro	runtime::ingress::dto::response_tests::offline_local_ack_response_has_null_fiscal_id_not_empty	false
+test-support	prro	prro	runtime::ingress::dto::response_tests::receipt_identity_online_is_the_tax_service_s_offline_is_the_offline_number	false
+test-support	prro	prro	runtime::ingress::dto::response_tests::request_id_to_string_is_lowercase_32_char_hex	false
+test-support	prro	prro	runtime::ingress::dto::response_tests::status_wire_enum_contract	false
+test-support	prro	prro	runtime::ingress::dto::response_tests::success_response_includes_report_xml_when_present	false
+test-support	prro	prro	runtime::ingress::dto::response_tests::success_response_shape_and_omits_report_xml_when_none	false

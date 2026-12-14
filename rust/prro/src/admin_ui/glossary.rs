@@ -187,6 +187,9 @@ pub fn audit_event(event: &str) -> Option<&'static str> {
         "OFFLINE_DRAIN_KVT2_ADVANCED" => "ДПС підтвердила офлайн-документ",
         "SIGN_DETERMINISTIC_DEFECT_ABORTED" => "документ не підписано через помилку в даних",
         "SIGNER_CASHIER_MISMATCH" => "документ від іншого касира, ніж відкрив зміну",
+        "OFFLINE_BEGIN_REFUSED_OPENER_KEY_UNAVAILABLE" => {
+            "офлайн-сесію не відкрито: ключ касира, що відкрив зміну, не завантажено"
+        }
         "WRITE_PATH_DISPATCH_REFUSED" => "запит відхилено",
         "SENT_NOT_FOUND_ESCALATED_MANUAL" => "ДПС не знайшла надісланий документ — потрібна людина",
         "MAC_RECOVERY_RESIGNED" => "документ перепідписано після відновлення ланцюжка",

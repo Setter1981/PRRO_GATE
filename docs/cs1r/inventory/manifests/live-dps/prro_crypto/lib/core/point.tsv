@@ -1,0 +1,10 @@
+live-dps	prro_crypto	prro_crypto	core::point::tests::expand_compressed_accepts_canonical_base_point	false
+live-dps	prro_crypto	prro_crypto	core::point::tests::expand_compressed_rejects_wrong_length	false
+live-dps	prro_crypto	prro_crypto	core::point::tests::test_add_p_neg_p_eq_zero	false
+live-dps	prro_crypto	prro_crypto	core::point::tests::test_add_zero_returns_self	false
+live-dps	prro_crypto	prro_crypto	core::point::tests::test_base_point_doubling	false
+live-dps	prro_crypto	prro_crypto	core::point::tests::test_mul_one_returns_self	false
+live-dps	prro_crypto	prro_crypto	core::point::tests::test_mul_three_eq_g_plus_2g	false
+live-dps	prro_crypto	prro_crypto	core::point::tests::test_mul_two_eq_twice	false
+live-dps	prro_crypto	prro_crypto	core::point::tests::validate_public_point_rejects_infinity	false
+live-dps	prro_crypto	prro_crypto	core::point::tests::validate_public_point_rejects_off_curve	false

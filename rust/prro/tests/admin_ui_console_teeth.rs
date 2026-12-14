@@ -198,7 +198,9 @@ async fn service_cash_in_and_out_from_the_console() {
     let page = console_page(&s, &cookie, "").await;
     let r = open_shift(&s, &cookie, &csrf, &page).await;
 
-    // ── service cash in, 500 грн, by the senior cashier ──
+    // ── service cash in by the senior cashier in the opener's shift: refused, nothing written
+    //    (operator decision 2026-12-13, E39 — service cash is the opener's alone) ──
+    let before = ledger(&s).await;
     let key = form_field(&r.body, &konsol("vnesennia"), "idem");
     let r = submit(
         &s,
@@ -207,6 +209,28 @@ async fn service_cash_in_and_out_from_the_console() {
         "vnesennia",
         &key,
         SENIOR,
+        "2101",
+        &[("amount", "500")],
+    )
+    .await;
+    assert_eq!(r.status.as_u16(), 422, "{}", visible_text(&r.body));
+    assert!(visible_text(&r.body)
+        .contains("Внесення не проведено: у зміні підписує лише касир, що її відкрив"));
+    assert_eq!(
+        ledger(&s).await,
+        before,
+        "the refused deposit writes nothing"
+    );
+
+    // ── service cash in, 500 грн, by the opener ──
+    let key = form_field(&r.body, &konsol("vnesennia"), "idem");
+    let r = submit(
+        &s,
+        &cookie,
+        &csrf,
+        "vnesennia",
+        &key,
+        OPENER,
         "2101",
         &[("amount", "500")],
     )
@@ -220,7 +244,8 @@ async fn service_cash_in_and_out_from_the_console() {
     );
     let first_audit: String = sqlx::query_scalar(
         "SELECT event_payload_json FROM audit_log WHERE entity_id = ? \
-         AND event_type = 'ADMIN_UI_CONSOLE_COMMAND' AND event_payload_json LIKE '%vnesennia%'",
+         AND event_type = 'ADMIN_UI_CONSOLE_COMMAND' AND event_payload_json LIKE '%vnesennia%' \
+         AND event_payload_json LIKE '%\"outcome\":\"OK\"%'",
     )
     .bind(FN)
     .fetch_one(s.db())
@@ -230,9 +255,10 @@ async fn service_cash_in_and_out_from_the_console() {
         first_audit.contains("\"repeated_form\":false"),
         "{first_audit}"
     );
+    // The senior's refused form preselected the senior; the opener's issued one, the opener.
     assert_eq!(
         selected(&r.body, &konsol("vydacha"), "cashier").as_deref(),
-        Some(SENIOR),
+        Some(OPENER),
         "the next form is preselected for the cashier who just issued"
     );
 
@@ -298,7 +324,7 @@ async fn service_cash_in_and_out_from_the_console() {
     assert_eq!(
         kinds[1..],
         [
-            ("SERVICE_IN", Some(50_000), Some(SENIOR)),
+            ("SERVICE_IN", Some(50_000), Some(OPENER)),
             ("SERVICE_OUT", Some(12_050), Some(OPENER)),
             ("SELL", Some(2_550), Some(OPENER)),
         ],
