@@ -648,6 +648,227 @@ async fn receipt_pages_show_the_taxes_of_their_own_kind() {
     }
 }
 
+// ── a receipt paid above its total: the change ─────────────────────────────
+
+/// A sale paid without change — cash 100,00 + card 50,00, no `rm` on any leg.
+fn receipt_without_change() -> String {
+    serde_json::json!({
+        "items": [{"code": "1", "name": "Хліб", "price_kop": 15_000, "quantity_thousandths": 1000,
+                   "sum_kop": 15_000}],
+        "payments": [
+            {"name": "Готівка", "sum_kop": 10_000, "type_code": "0"},
+            {"name": "Картка", "sum_kop": 5_000, "type_code": "1", "rrn": "R-1"}
+        ]
+    })
+    .to_string()
+}
+
+/// What `GET /kasa/:fn/chek/:doc` rendered for [`receipt_without_change`], from its `<h1>` to
+/// the end of `<main>`, on a page that does NOT show change: first captured on the base
+/// `a4c37749`; re-captured from main `a6e8c72a`'s own `admin_ui/ledger.rs` (which shows no
+/// change) after main added the tax service's check link and the «Файли» section — printed by
+/// a probe test run on that file, the bytes taken verbatim. A receipt without `rm` must keep
+/// rendering byte for byte the same; a change line or an «Отримано» column breaks the pin.
+const RECEIPT_WITHOUT_CHANGE: &str = concat!(
+    "<h1>продаж № 1</h1><section class=\"card\"><dl><dt>Час</dt><dd>01.12.202",
+    "6 12:00</dd><dt>Стан</dt><dd><span class=\"badge ok\">прийнято</span></d",
+    "d><dt>Фіскальний номер</dt><dd><span class=\"mono\">SFN-51</span><div cl",
+    "ass=\"small\"><a href=\"https://cabinet.tax.gov.ua/cashregs/check?id&#61;",
+    "SFN-51&amp;date&#61;20261201&amp;time&#61;1200&amp;fn&#61;8000000031&a",
+    "mp;sm&#61;150.00\" rel=\"noreferrer\" target=\"_blank\" id=\"check-link\">Чек",
+    " у кабінеті ДПС →</a></div></dd><dt>Сума</dt><dd>150,00\u{a0}грн</dd><dt>Ка",
+    "сир</dt><dd>1234567890</dd></dl></section><h2>Товари</h2><div class=\"t",
+    "able-wrap\"><table><thead><tr><th>Назва</th><th>Кількість</th><th>Ціна<",
+    "/th><th>Сума</th><th>УКТЗЕД</th><th>Акцизні марки</th></tr></thead><tb",
+    "ody><tr><td>Хліб</td><td class=\"num\">1</td><td class=\"num\">150,00\u{a0}грн<",
+    "/td><td class=\"num\">150,00\u{a0}грн</td><td class=\"mono\"></td><td></td></tr",
+    "></tbody></table></div><h2>Оплата</h2><div class=\"table-wrap\"><table><",
+    "thead><tr><th>Форма</th><th>Сума</th><th>Дані картки / термінала</th><",
+    "/tr></thead><tbody><tr><td>Готівка</td><td class=\"num\">100,00\u{a0}грн</td>",
+    "<td></td></tr><tr><td>Картка</td><td class=\"num\">50,00\u{a0}грн</td><td><di",
+    "v class=\"small\">RRN: R-1</div></td></tr></tbody></table></div><h2>Пода",
+    "тки</h2><p class=\"small\">Без податкових груп.</p><h2>Файли</h2><sectio",
+    "n class=\"card\"><dl><dt>XML документа</dt><dd>XML немає: документ ще не",
+    " підписано</dd><dt>Відповідь ДПС</dt><dd>квитанцію ДПС для цього докум",
+    "ента не збережено</dd></dl><p class=\"small\">XML — документ у тому вигл",
+    "яді, в якому його підписано; він зберігається з моменту підпису для ко",
+    "жного документа, онлайн і офлайн. Квитанція ДПС — підписана відповідь ",
+    "податкової, її зберігають, щойно ДПС підтвердила документ (для офлайн-",
+    "документа — після досилання).</p></section>",
+);
+
+/// Where two renderings first differ, with the text around it (`None` when equal).
+fn first_difference(got: &str, want: &str) -> Option<String> {
+    if got == want {
+        return None;
+    }
+    let at = got
+        .char_indices()
+        .zip(want.chars())
+        .find(|((_, g), w)| g != w)
+        .map_or(got.len().min(want.len()), |((i, _), _)| i);
+    let around = |s: &str| -> String {
+        let start = s[..at].char_indices().rev().nth(40).map_or(0, |(i, _)| i);
+        s[start..].chars().take(100).collect()
+    };
+    Some(format!(
+        "TRACE differs at byte {at} (got {} bytes, want {})\nTRACE got:  {}\nTRACE want: {}",
+        got.len(),
+        want.len(),
+        around(got),
+        around(want)
+    ))
+}
+
+/// The receipt page of document `b`, from its `<h1>` to the end of `<main>`.
+async fn receipt_page(ui: &Ui, cookie: &str, b: u8) -> String {
+    let r = send(
+        &ui.router,
+        get(&format!("/kasa/{FN}/chek/{}", hex(&[b; 16])), Some(cookie)),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let start = r.body.find("<h1>").expect("<h1>");
+    let end = r.body.find("</main>").expect("</main>");
+    r.body[start..end].to_string()
+}
+
+/// A receipt without change renders exactly as it did before change was shown: the whole
+/// document part of the page is pinned byte for byte.
+#[tokio::test]
+async fn a_receipt_without_change_renders_as_before_change_was_shown() {
+    let ui = ui().await;
+    register(&ui.main, "OPENED").await;
+    online_doc(
+        &ui.main,
+        0x51,
+        SHIFT,
+        1,
+        "SELL",
+        Some("SFN-51"),
+        None,
+        Some(15_000),
+        &receipt_without_change(),
+    )
+    .await;
+    let cookie = login(&ui, "2101").await;
+    let page = receipt_page(&ui, &cookie, 0x51).await;
+    if let Some(d) = first_difference(&page, RECEIPT_WITHOUT_CHANGE) {
+        panic!("{d}");
+    }
+}
+
+/// A sale of 150,00 paid card 50,00 + cash 200,00: the cash leg stores what was handed over
+/// (200,00) and the change given from it (`rm` 100,00). The page reads «Отримано» 200,00 with
+/// «Решта: 100,00 грн» beside it — not "paid 200,00" — and the card leg gets no change line.
+#[tokio::test]
+async fn a_receipt_paid_with_change_shows_the_change_beside_what_was_handed_over() {
+    let ui = ui().await;
+    register(&ui.main, "OPENED").await;
+    let payload = serde_json::json!({
+        "items": [{"code": "1", "name": "Хліб", "price_kop": 15_000, "quantity_thousandths": 1000,
+                   "sum_kop": 15_000}],
+        "payments": [
+            {"name": "Картка", "sum_kop": 5_000, "type_code": "1", "rrn": "R-1"},
+            {"name": "Готівка", "sum_kop": 20_000, "type_code": "0", "rm": 10_000}
+        ]
+    })
+    .to_string();
+    online_doc(
+        &ui.main,
+        0x52,
+        SHIFT,
+        1,
+        "SELL",
+        Some("SFN-52"),
+        None,
+        Some(15_000),
+        &payload,
+    )
+    .await;
+    let cookie = login(&ui, "2101").await;
+    let page = receipt_page(&ui, &cookie, 0x52).await;
+    let pays = section(&page, "<h2>Оплата</h2>", "</table>");
+    assert!(
+        pays.contains("<th>Форма</th><th>Отримано</th><th>Дані картки / термінала</th>"),
+        "the column is what was handed over: {pays}"
+    );
+    assert!(
+        pays.contains(
+            "<tr><td>Готівка</td><td class=\"num\">200,00\u{a0}грн\
+             <div class=\"small\">Решта: 100,00\u{a0}грн</div></td><td></td></tr>"
+        ),
+        "the cash leg: handed over, and the change beside it: {pays}"
+    );
+    assert!(
+        pays.contains(
+            "<tr><td>Картка</td><td class=\"num\">50,00\u{a0}грн</td>\
+             <td><div class=\"small\">RRN: R-1</div></td></tr>"
+        ),
+        "no change line on the card leg: {pays}"
+    );
+    assert_eq!(pays.matches("Решта").count(), 1, "{pays}");
+    assert!(
+        visible_text(&page).contains("Сума  150,00\u{a0}грн"),
+        "the receipt's total is still the total: {}",
+        visible_text(&page)
+    );
+}
+
+/// An item's stored barcode is shown beside its UKTZED code, labelled «ШК» as the receipt
+/// prints it; an item without one — or with a blank one — shows nothing more; escaped.
+#[tokio::test]
+async fn a_receipt_page_shows_an_items_barcode_beside_its_uktzed() {
+    let ui = ui().await;
+    register(&ui.main, "OPENED").await;
+    let payload = serde_json::json!({
+        "items": [
+            {"code": "1", "name": "Пиво", "price_kop": 5_000, "quantity_thousandths": 1000,
+             "sum_kop": 5_000, "uktzed": "2203", "barcode": "4820000000017"},
+            {"code": "2", "name": "Хліб", "price_kop": 3_000, "quantity_thousandths": 1000,
+             "sum_kop": 3_000, "barcode": "<b>48</b>"},
+            {"code": "3", "name": "Сіль", "price_kop": 1_000, "quantity_thousandths": 1000,
+             "sum_kop": 1_000, "uktzed": "2501", "barcode": "  "},
+            {"code": "4", "name": "Цукор", "price_kop": 1_000, "quantity_thousandths": 1000,
+             "sum_kop": 1_000}
+        ],
+        "payments": [{"name": "Готівка", "sum_kop": 10_000, "type_code": "0"}]
+    })
+    .to_string();
+    online_doc(
+        &ui.main,
+        0x53,
+        SHIFT,
+        1,
+        "SELL",
+        Some("SFN-53"),
+        None,
+        Some(10_000),
+        &payload,
+    )
+    .await;
+    let cookie = login(&ui, "2101").await;
+    let page = receipt_page(&ui, &cookie, 0x53).await;
+    let items = section(&page, "<h2>Товари</h2>", "</table>");
+    for (name, cell) in [
+        (
+            "Пиво",
+            "<td class=\"mono\">2203<div>ШК 4820000000017</div></td>",
+        ),
+        (
+            "Хліб",
+            "<td class=\"mono\"><div>ШК &lt;b&gt;48&lt;/b&gt;</div></td>",
+        ),
+        ("Сіль", "<td class=\"mono\">2501</td>"),
+        ("Цукор", "<td class=\"mono\"></td>"),
+    ] {
+        let at = items.find(&format!("<tr><td>{name}</td>")).expect(name);
+        let row = &items[at..at + items[at..].find("</tr>").unwrap()];
+        assert!(row.contains(cell), "{name}: {row}");
+    }
+    assert_eq!(items.matches("ШК").count(), 2, "{items}");
+}
+
 // ── period report ───────────────────────────────────────────────────────────
 
 fn stored_z(cash_in: i64, card_in: i64, out: i64, smi: i64, txi: i64) -> String {

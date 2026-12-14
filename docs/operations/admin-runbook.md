@@ -389,6 +389,14 @@ shows the issued document's own numbers (local number, fiscal number or offline 
   offline work and offline codes are the write path's own rules.
 - **One document per form.** A form carries its own key; sending it twice (double click, browser
   resubmit) shows the document already issued and issues nothing.
+- **Cash received.** «Отримано готівкою» on the sale form: what the customer handed over when
+  paying in cash. Empty — the cash leg is the total, no change; filled — the leg is that amount
+  and the write path gives the change, shown as «Решта» on the result (and on the document page
+  beside the cash leg). Less than the total is refused by the page. Ignored for a non-cash form.
+- **Barcode.** «Штрихкод» on each sale line (optional): sent as typed (trimmed) as the item's
+  barcode — the receipt prints it as «ШК …», the document page shows it beside the UKTZED code,
+  «Нещодавні товари» lists it. The page checks nothing in it (the write path has no rule for it
+  either). A return carries the sale line's barcode.
 - **Cashier PIN.** Every command names a cashier and needs THAT cashier's PIN (factory **2101**,
   one PIN per cashier on every register; changed on the console page; 5 wrong → 5 minutes lock;
   stored like the admin PIN: `ui_credentials`, role `cashier`, subject = the cashier's id).
