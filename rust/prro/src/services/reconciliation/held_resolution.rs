@@ -96,16 +96,26 @@ use crate::services::write_path::stage_send::{self, ResendVerdict};
 /// nothing held a tick is one SELECT per register and no wire call; with a hold resting it is one
 /// `lastChk` a minute. After a failed probe the supervisor backs off to
 /// [`held_evidence_probe::HELD_PROBE_TICK_INTERVAL`]. A register STOPPED over its hold is asked
-/// every [`HELD_RESOLVE_STOPPED_TICK_INTERVAL`] instead.
+/// every [`HELD_RESOLVE_STOPPED_TICK_INTERVAL`] instead for its first
+/// [`HELD_RESOLVE_STOPPED_FAST_WINDOW`], then at this interval again (a failed probe then waits
+/// this interval too, not the five minutes).
 pub const HELD_RESOLVE_TICK_INTERVAL: Duration = Duration::from_secs(60);
 
 /// How often the supervisor asks about the hold of a register in `STOP_MODE` (it cannot sell until
-/// the hold is resolved): every ten seconds, failed probe or not — one `lastChk` per stopped
-/// register. Operator 2026-12-14 ("30–60 s — can be more often"), after the rehearsal where the
-/// link came back and the register stayed stopped for six minutes. The resend rules are NOT
-/// faster: a resend still waits [`HELD_RESEND_MIN_GAP_SECS`] and the document's
-/// [`HELD_RESEND_MAX_WIRE_ATTEMPTS`]; only the asking is.
+/// the hold is resolved) during its first [`HELD_RESOLVE_STOPPED_FAST_WINDOW`] stopped: every ten
+/// seconds, failed probe or not — one `lastChk` per such register. Operator 2026-12-14 ("30–60 s —
+/// can be more often"), after the rehearsal where the link came back and the register stayed
+/// stopped for six minutes. The resend rules are NOT faster: a resend still waits
+/// [`HELD_RESEND_MIN_GAP_SECS`] and the document's [`HELD_RESEND_MAX_WIRE_ATTEMPTS`]; only the
+/// asking is.
 pub const HELD_RESOLVE_STOPPED_TICK_INTERVAL: Duration = Duration::from_secs(10);
+
+/// How long a register is asked every [`HELD_RESOLVE_STOPPED_TICK_INTERVAL`] after the supervisor
+/// first sees it in `STOP_MODE`: ten minutes. After that it is asked every
+/// [`HELD_RESOLVE_TICK_INTERVAL`] (a failed probe waits as long) — a hold nobody can settle does
+/// not cost the tax service a signed `lastChk` every ten seconds for a night. The window starts
+/// again when the register has left `STOP_MODE` and is stopped again.
+pub const HELD_RESOLVE_STOPPED_FAST_WINDOW: Duration = Duration::from_secs(10 * 60);
 
 /// The audit `event_type` of an automatic resolution.
 pub const HELD_AUTO_RESOLVED_EVENT: &str = "HELD_AUTO_RESOLVED";
