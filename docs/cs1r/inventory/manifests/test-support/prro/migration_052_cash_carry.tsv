@@ -1,0 +1,1 @@
+test-support	prro	prro::migration_052_cash_carry	upgrade_from_050_reads_existing_shifts_as_carry_and_the_register_as_reset	false
