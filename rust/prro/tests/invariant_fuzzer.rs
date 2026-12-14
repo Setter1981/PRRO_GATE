@@ -11028,10 +11028,7 @@ fn reality_a_key_busy_on_another_register_is_refused_at_the_drain_offline() {
             ledger.iter().all(|(t, _)| t != "SHIFT_OPEN"),
             "the refused open minted nothing: {ledger:?}"
         );
-        assert_eq!(
-            run.regs[1].ctx.read_shift_state().await,
-            ShiftState::Closed
-        );
+        assert_eq!(run.regs[1].ctx.read_shift_state().await, ShiftState::Closed);
     });
 }
 
