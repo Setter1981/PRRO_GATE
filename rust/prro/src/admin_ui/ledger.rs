@@ -176,11 +176,6 @@ fn opt_money(v: Option<i64>) -> String {
     v.map(|k| esc(&money(k))).unwrap_or_else(|| "—".to_string())
 }
 
-/// The change a stored payment leg gave (`rm`; absent when none).
-fn change_of(p: &serde_json::Value) -> Option<i64> {
-    p.get("rm").and_then(|v| v.as_i64())
-}
-
 // ───────────────────────────── shifts list ─────────────────────────────
 
 /// `GET /kasa/:fn/zminy` — the register's shifts, newest first.
@@ -593,15 +588,9 @@ pub(super) async fn receipt(
                         .collect()
                 })
                 .unwrap_or_default();
-            // The item's barcode, when one is stored, beside its UKTZED code — labelled as the
-            // receipt prints it («ШК»); a blank one is none (as in print).
-            let barcode = Some(s("barcode"))
-                .filter(|b| !b.trim().is_empty())
-                .map(|b| format!("<div>ШК {}</div>", esc(b)))
-                .unwrap_or_default();
             body.push_str(&format!(
                 "<tr><td>{}</td><td class=\"num\">{}</td><td class=\"num\">{}</td>\
-                 <td class=\"num\">{}</td><td class=\"mono\">{}{}</td><td>{}</td></tr>",
+                 <td class=\"num\">{}</td><td class=\"mono\">{}</td><td>{}</td></tr>",
                 esc(s("name")),
                 esc(&n("quantity_thousandths")
                     .map(format_qty)
@@ -609,25 +598,16 @@ pub(super) async fn receipt(
                 opt_money(n("price_kop")),
                 opt_money(n("sum_kop")),
                 esc(s("uktzed")),
-                barcode,
                 stamps.join("")
             ));
         }
         body.push_str("</tbody></table></div>");
     }
     if let Some(pays) = payload.get("payments").and_then(|v| v.as_array()) {
-        // A receipt paid with change: the legs' sums are what was handed over, so the column
-        // says so, and the leg the change was given from carries it (`rm`).
-        let with_change = pays.iter().any(|p| change_of(p).is_some());
-        body.push_str(&format!(
+        body.push_str(
             "<h2>Оплата</h2><div class=\"table-wrap\"><table><thead><tr><th>Форма</th>\
-             <th>{}</th><th>Дані картки / термінала</th></tr></thead><tbody>",
-            if with_change {
-                "Отримано"
-            } else {
-                "Сума"
-            }
-        ));
+             <th>Сума</th><th>Дані картки / термінала</th></tr></thead><tbody>",
+        );
         for p in pays {
             let slip: Vec<String> = ["pa", "pb", "pc", "pd", "pe", "psnm", "rrn"]
                 .into_iter()
@@ -641,12 +621,9 @@ pub(super) async fn receipt(
                 })
                 .collect();
             body.push_str(&format!(
-                "<tr><td>{}</td><td class=\"num\">{}{}</td><td>{}</td></tr>",
+                "<tr><td>{}</td><td class=\"num\">{}</td><td>{}</td></tr>",
                 esc(p.get("name").and_then(|v| v.as_str()).unwrap_or("")),
                 opt_money(p.get("sum_kop").and_then(|v| v.as_i64())),
-                change_of(p)
-                    .map(|rm| format!("<div class=\"small\">Решта: {}</div>", esc(&money(rm))))
-                    .unwrap_or_default(),
                 slip.join("")
             ));
         }
