@@ -9856,6 +9856,47 @@ async fn teeth_cross_shift_cash_carry_epz_after_z_reopen() {
     assert_eq!(CASH_AMOUNT_KOP, 15_000);
 }
 
+/// ★TEETH — migration 052, the RESET twin of [`teeth_cross_shift_cash_carry_epz_after_z_reopen`]
+/// (prod's default, like WebCheck): the same ops on a register with no `cash_carry_settings` row.
+/// The Z still stores its 15 000 closing drawer, but the next shift opens with 0, so the X report
+/// right after the reopen reports 0 and the EPZ is REFUSED by guard-3c (no row minted).
+///
+/// REVERT TARGET: make `RefModel::open_shift_cash_anchor` take `carry_cash_kop` whatever
+/// `carries_cash` says → the model predicts X 15 000 and an EPZ mint while prod reads 0 and
+/// refuses → the differential diverges → RED.
+#[tokio::test]
+async fn teeth_cash_reset_reopen_after_z_opens_on_zero_and_refuses_the_epz() {
+    use oracle::check_cash_on_hand;
+
+    let ctx = interp::FuzzCtx::new_online_open_shift().await;
+    let model = RefModel::new_online_open_shift();
+    let ctx = run_harness(
+        &[
+            Op::OnlineSell(DpsScript::ack_path()),
+            Op::OnlineZReport(DpsScript::ack_path()),
+            Op::OnlineShiftOpen(DpsScript::ack_path()),
+            Op::XReport,
+            Op::OnlineEpz(DpsScript::ack_path()),
+        ],
+        ctx,
+        model,
+    )
+    .await;
+
+    check_cash_on_hand(&ctx.pool, ctx.fn_id(), 0)
+        .await
+        .expect("a RESET register's new shift opens with 0");
+    let epz: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM fiscal_documents WHERE fiscal_number = ? \
+         AND doc_type = 'CASH_ADVANCE_EPZ'",
+    )
+    .bind(ctx.fn_id())
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    assert_eq!(epz, 0, "the EPZ over the shift's empty drawer is refused");
+}
+
 /// ★TEETH — z-quiescence (#192/P1 class).  A non-terminal EPZ (an online EPZ
 /// held at SENT via `Ack, NotFound` — issued at SEND but not yet KVT1/ACK) MUST
 /// block an online Z-close: prod's `list_shift_pending_receipts_for_z_quiescence`
