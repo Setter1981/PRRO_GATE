@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
-"""CS-1R R1.2 / R1.4 — source-test-file SHA inventory.
+"""CS-1R R1.2 / R1.4 — source-test-file inventory.
 
-Emits a SORTED `sha256<TAB>repo-relative-path` manifest of every SOURCE test file
-in scope (R1.4):
+Emits a SORTED `<mark><TAB>repo-relative-path` manifest of every SOURCE test file
+in scope (R1.4). `<mark>` is the file's sha256 for a test file under
+`rust/<crate>/tests/`, and `presence-only` for a production file under
+`rust/<crate>/src/` (why: `content_mark` below). Files in scope:
   * all `rust/**/tests/**/*.rs`
   * trybuild fixtures (`rust/**/tests/**/*.rs` under a `*compile_fail*` dir are
     already covered by the glob above; standalone `.rs` fixtures too)
@@ -71,11 +73,30 @@ def collect(root: str) -> list[tuple[str, str]]:
             elif in_src and is_src_test_file(abs_path):
                 take = True
             if take:
-                with open(abs_path, "rb") as f:
-                    sha = hashlib.sha256(f.read()).hexdigest()
-                rows.append((sha, rel))
+                rows.append((content_mark(abs_path, rel), rel))
     rows.sort(key=lambda r: r[1])
     return rows
+
+
+# A production source file (`rust/<crate>/src/**`) is recorded by PRESENCE only. Hot
+# production files are edited by many PRs at once; a content hash made every pair of
+# them conflict on that file's inventory line even when git merged the code cleanly,
+# and forced a re-mint after every merge. The hash enforced nothing the other
+# controls miss: the tests a src file defines are pinned row by row by control (1)
+# (live `nextest list` == committed manifests), and a changed hash was simply
+# re-minted — control (2) checks recorded PATHS, never hashes. Presence keeps what
+# does bite: a new src file with tests must be recorded, a recorded one may not
+# vanish. Test files (`rust/<crate>/tests/**`) keep their content hash: two PRs
+# editing the same test file is rare, and a real conflict.
+PRESENCE_ONLY = "presence-only"
+
+
+def content_mark(abs_path: str, rel: str) -> str:
+    parts = rel.split("/")
+    if len(parts) > 2 and parts[0] == "rust" and parts[2] == "tests":
+        with open(abs_path, "rb") as f:
+            return hashlib.sha256(f.read()).hexdigest()
+    return PRESENCE_ONLY
 
 
 def compare(committed: list[str], live: list[str]) -> list[str]:
