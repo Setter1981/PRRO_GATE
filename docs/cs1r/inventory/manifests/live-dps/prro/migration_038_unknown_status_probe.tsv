@@ -1,0 +1,2 @@
+live-dps	prro	prro::migration_038_unknown_status_probe	fresh_unknown_status_transition_requires_probe_required	false
+live-dps	prro	prro::migration_038_unknown_status_probe	pre_038_legacy_oo_row_survives_revalidation_update	false

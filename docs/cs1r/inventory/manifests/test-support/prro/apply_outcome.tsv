@@ -1,0 +1,14 @@
+test-support	prro	prro::apply_outcome	ap01_online_accepted_stamps_sfn_advances_seed_and_releases	false
+test-support	prro	prro::apply_outcome	ap02_offline_accepted_stamps_sfn_but_no_seed	false
+test-support	prro	prro::apply_outcome	ap03_online_reject_offline168_blocks_node_and_releases	false
+test-support	prro	prro::apply_outcome	ap04_offline_reject_holds_and_mutates_nothing	false
+test-support	prro	prro::apply_outcome	ap05_submitted_unknown_holds	false
+test-support	prro	prro::apply_outcome	ap06_replay_is_idempotent	false
+test-support	prro	prro::apply_outcome	ap07_stale_generation_drops_without_mutation	false
+test-support	prro	prro::apply_outcome	ap08_online_mac_reseed_pending_holds	false
+test-support	prro	prro::apply_outcome	ap09_online_operator_escalation_holds	false
+test-support	prro	prro::apply_outcome	ap10_online_fn_config_error_targets_error_retryable_not_rejected	false
+test-support	prro	prro::apply_outcome	br01_crashed_call_started_resumes_to_pending_stop	false
+test-support	prro	prro::apply_outcome	br02_resume_is_idempotent	false
+test-support	prro	prro::apply_outcome	br03_resumed_reservation_holds_the_fn_fence	false
+test-support	prro	prro::apply_outcome	lr01_list_outcome_observed_pending_apply_returns_only_pending	false

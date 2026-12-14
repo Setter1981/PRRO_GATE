@@ -1,0 +1,6 @@
+live-dps	prro	prro::pilot_boot_without_dps	committed_example_config_parses_and_describes_a_serving_gateway	false
+live-dps	prro	prro::pilot_boot_without_dps	lazy_channel_fails_typed_while_down_and_dials_once_a_peer_listens	false
+live-dps	prro	prro::pilot_boot_without_dps	lazy_channel_rejects_a_malformed_endpoint	false
+live-dps	prro	prro::pilot_boot_without_dps	supervisor_boots_and_runs_when_dps_is_unreachable	false
+live-dps	prro	prro::pilot_boot_without_dps	supervisor_still_fails_boot_on_a_malformed_endpoint	false
+live-dps	prro	prro::pilot_boot_without_dps	supervisor_writes_no_outage_row_when_dps_accepts_the_connection	false

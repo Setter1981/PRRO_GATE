@@ -1,0 +1,6 @@
+test-support	prro	prro::control_channel	a_running_service_without_a_reachable_channel_is_an_error_not_a_local_write	false
+test-support	prro	prro::control_channel	only_a_loopback_address_is_bound	false
+test-support	prro	prro::control_channel	refusals_are_audited_and_change_nothing	false
+test-support	prro	prro::control_channel	the_command_line_goes_through_the_running_service	false
+test-support	prro	prro::control_channel	the_command_line_runs_by_itself_when_nothing_holds_the_database	false
+test-support	prro	prro::control_channel	the_key_file_is_private_new_at_every_start_and_removed_on_stop	false

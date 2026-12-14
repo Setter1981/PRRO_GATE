@@ -1,0 +1,4 @@
+live-dps	prro	prro::l6_xreport	pin_x_report_bimodal_offline	false
+live-dps	prro	prro::l6_xreport	pin_x_report_no_open_shift	false
+live-dps	prro	prro::l6_xreport	pin_x_report_positive	false
+live-dps	prro	prro::l6_xreport	pin_x_report_side_effect_free	false

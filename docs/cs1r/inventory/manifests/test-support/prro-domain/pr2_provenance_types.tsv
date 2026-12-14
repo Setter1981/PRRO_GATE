@@ -1,0 +1,3 @@
+test-support	prro-domain	prro-domain::pr2_provenance_types	call_failed_without_trusted_dps_envelope_classifies_submitted_unknown	false
+test-support	prro-domain	prro-domain::pr2_provenance_types	non_empty_fiscal_number_rejects_empty	false
+test-support	prro-domain	prro-domain::pr2_provenance_types	non_ok_status_code_rejects_ok_and_unknown	false

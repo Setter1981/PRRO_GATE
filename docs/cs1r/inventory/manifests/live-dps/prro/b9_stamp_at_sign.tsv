@@ -1,0 +1,6 @@
+live-dps	prro	prro::b9_stamp_at_sign	exhausted_at_sign_signed_doc_aborts_at_offline_ack	false
+live-dps	prro	prro::b9_stamp_at_sign	offline_re_sign_reuses_stamped_code_no_double_consume	false
+live-dps	prro	prro::b9_stamp_at_sign	offline_sign_pool_exhausted_signs_online_shaped_and_defers_to_offline_ack	false
+live-dps	prro	prro::b9_stamp_at_sign	offline_sign_stamps_code_and_emits_mac_id_in_signed_bytes	false
+live-dps	prro	prro::b9_stamp_at_sign	online_sign_stays_bare_mac_and_never_touches_offline_columns	false
+live-dps	prro	prro::b9_stamp_at_sign	unstamped_signed_offline_doc_aborts_at_offline_ack_even_with_session_and_codes	false

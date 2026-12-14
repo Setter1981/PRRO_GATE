@@ -1,0 +1,2 @@
+live-dps	prro	prro::rs3_fn_write_gate	app_clones_share_one_per_fn_gate	false
+live-dps	prro	prro::rs3_fn_write_gate	app_gate_does_not_block_across_distinct_fns	false

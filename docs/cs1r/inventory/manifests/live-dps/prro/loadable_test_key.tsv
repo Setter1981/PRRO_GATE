@@ -1,0 +1,3 @@
+live-dps	prro	prro::loadable_test_key	a_wrong_password_does_not_open_the_test_key	false
+live-dps	prro	prro::loadable_test_key	the_test_key_loads_through_the_gateways_key_path_and_signs	false
+live-dps	prro	prro::loadable_test_key	without_its_certificate_the_test_key_has_no_signing_certificate	false

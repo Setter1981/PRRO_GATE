@@ -1,0 +1,5 @@
+test-support	prro	prro::backlog_drain_prerequisites	c3_drain_skips_when_only_closed_session_exists	false
+test-support	prro	prro::backlog_drain_prerequisites	c3_idempotent_when_session_already_draining	false
+test-support	prro	prro::backlog_drain_prerequisites	c3_skips_when_backlog_empty	false
+test-support	prro	prro::backlog_drain_prerequisites	c3_skips_when_mode_not_going_online	false
+test-support	prro	prro::backlog_drain_prerequisites	c3_transitions_session_open_to_draining_and_emits_started	false

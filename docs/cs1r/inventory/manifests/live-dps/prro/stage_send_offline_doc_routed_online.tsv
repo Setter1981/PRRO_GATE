@@ -1,0 +1,2 @@
+live-dps	prro	prro::stage_send_offline_doc_routed_online	offline_acquired_signed_doc_is_refused_before_wire	false
+live-dps	prro	prro::stage_send_offline_doc_routed_online	online_signed_doc_is_not_refused_by_v7	false

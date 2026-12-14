@@ -1,0 +1,5 @@
+live-dps	prro	prro::document_files_replace	replace_fk_violation_on_missing_fiscal_document	false
+live-dps	prro	prro::document_files_replace	replace_inserts_when_no_existing_row	false
+live-dps	prro	prro::document_files_replace	replace_overwrites_existing_row_in_place	false
+live-dps	prro	prro::document_files_replace	replace_resets_created_at_to_recovery_time	false
+live-dps	prro	prro::document_files_replace	replace_round_trips_arbitrary_byte_content	false

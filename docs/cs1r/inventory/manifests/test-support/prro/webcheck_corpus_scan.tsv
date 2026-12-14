@@ -1,0 +1,4 @@
+test-support	prro	prro::webcheck_corpus_scan	committed_corpus_is_clean_and_hash_consistent	false
+test-support	prro	prro::webcheck_corpus_scan	scanner_catches_each_leak_class	false
+test-support	prro	prro::webcheck_corpus_scan	scanner_catches_hash_mismatch	false
+test-support	prro	prro::webcheck_corpus_scan	scanner_does_not_flag_synthetic_fn_or_epoch	false

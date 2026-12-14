@@ -1,0 +1,2 @@
+test-support	prro	prro::rp_r4_1c_models_facade_no_glob	models_facade_has_no_glob_reexport	false
+test-support	prro	prro::rp_r4_1c_models_facade_no_glob	models_facade_reexports_exactly_the_pinned_legacy_set	false

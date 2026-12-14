@@ -1,0 +1,12 @@
+live-dps	prro	prro::xml_w4_z1_tax_summaries	calc_tax_nan_and_inf_rates_are_guarded_no_panic	false
+live-dps	prro	prro::xml_w4_z1_tax_summaries	calc_tax_txal_0_non_boundary_unchanged	false
+live-dps	prro	prro::xml_w4_z1_tax_summaries	calc_tax_txal_0_vat_included_20_percent	false
+live-dps	prro	prro::xml_w4_z1_tax_summaries	calc_tax_txal_0_with_zero_rate	false
+live-dps	prro	prro::xml_w4_z1_tax_summaries	calc_tax_txal_1_excise_pre_vat	false
+live-dps	prro	prro::xml_w4_z1_tax_summaries	calc_tax_txal_2_excise_post_vat	false
+live-dps	prro	prro::xml_w4_z1_tax_summaries	calc_tax_txal_3_returns_unsupported_algorithm_error	false
+live-dps	prro	prro::xml_w4_z1_tax_summaries	calc_tax_unknown_txal_also_errors	false
+live-dps	prro	prro::xml_w4_z1_tax_summaries	empty_tax_summaries_emits_no_tx_inside_e	false
+live-dps	prro	prro::xml_w4_z1_tax_summaries	multiple_tax_summaries_emit_sorted_by_stringified_tx	false
+live-dps	prro	prro::xml_w4_z1_tax_summaries	tax_summaries_stringified_sort_handles_dual_digit_tx	false
+live-dps	prro	prro::xml_w4_z1_tax_summaries	tax_summary_emits_tx_child_inside_e_with_alphabetical_attrs	false

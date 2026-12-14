@@ -1,0 +1,2 @@
+live-dps	prro	prro::b8_stamp_offline_dps_code	offline_dps_code_stamped_at_offline_local_ack	false
+live-dps	prro	prro::b8_stamp_offline_dps_code	unstamped_signed_offline_doc_aborts_at_offline_ack	false
