@@ -30,6 +30,25 @@ pub struct FnConfig {
     pub max_offline_codes: i64,
 }
 
+/// The `TN` a register writes into the `<DAT>` header of every document and request it
+/// signs: its VAT payer number when one is set, otherwise its tax number (operator decision
+/// 2026-12-14 — as WebCheck does, `StringXML.cs`; the protocol's "Податковий номер або
+/// Індивідуальний номер платника ПДВ"). A blank VAT number counts as none — the print's rule
+/// for its «ПН» line too, so the header and the print show the same number.
+pub fn header_tn<'a>(tax_number: &'a str, vat_payer_inn: Option<&'a str>) -> &'a str {
+    match vat_payer_inn.map(str::trim) {
+        Some(vat) if !vat.is_empty() => vat,
+        _ => tax_number,
+    }
+}
+
+impl FnConfig {
+    /// [`header_tn`] of this register.
+    pub fn header_tn(&self) -> &str {
+        header_tn(&self.tax_number, self.vat_payer_inn.as_deref())
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct NewFnConfig {
     pub fiscal_number: String,
@@ -182,4 +201,40 @@ pub async fn update_org_metadata(
     .execute(pool)
     .await?;
     Ok(res.rows_affected())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_header_tn_is_the_vat_number_when_set_else_the_tax_number() {
+        assert_eq!(header_tn("12345678", None), "12345678");
+        assert_eq!(header_tn("12345678", Some("123456789012")), "123456789012");
+        // Blank counts as none; a set number is taken without surrounding spaces.
+        assert_eq!(header_tn("12345678", Some("")), "12345678");
+        assert_eq!(header_tn("12345678", Some("   ")), "12345678");
+        assert_eq!(header_tn("12345678", Some(" 123456789012 ")), "123456789012");
+    }
+
+    #[test]
+    fn a_registers_header_tn_follows_its_vat_number() {
+        let mut cfg = FnConfig {
+            fiscal_number: "4000000001".into(),
+            tax_number: "87654321".into(),
+            vat_payer_inn: None,
+            fiscal_mode: FiscalMode::Test,
+            org_name: None,
+            point_name: None,
+            org_address: None,
+            tsp_enabled: false,
+            offline_enabled: true,
+            national_check_enabled: false,
+            min_offline_codes: 0,
+            max_offline_codes: 0,
+        };
+        assert_eq!(cfg.header_tn(), "87654321");
+        cfg.vat_payer_inn = Some("210987654321".into());
+        assert_eq!(cfg.header_tn(), "210987654321");
+    }
 }
