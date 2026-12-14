@@ -5894,6 +5894,9 @@ async fn run_harness_multi_s3(
                 // grounded in reality before its next op).
                 let held_drawer = slice3::HeldShiftDrawer::before(ctx_j, model_j).await;
                 model_j.adopt_fault_deferred(&ctx_j.pool).await;
+                // The boundary flags per SESSION, as the acting register's re-sync reads them
+                // (seed `cc 95a1a950…4565`: the frozen read took a previous session's BEGIN).
+                slice3::resync_session_boundaries(ctx_j, model_j, &s3s[j]).await;
                 slice3::HeldShiftDrawer::keep(held_drawer, ctx_j, model_j).await;
                 let peer_now = as_model_tip(ctx_j.peer_tip_class().await);
                 let peer_saw = ctx_j.peer_has_seen(ctx_j.read_seed().await.as_deref());
@@ -7698,15 +7701,6 @@ fn drive_s3_carry(scenario: slice3::Scenario, ops: &[S3Op]) {
 /// Two registers on one App / database: tenant 0 offline (its session, codes), tenant 1 online
 /// (with codes, so it can go offline too), both with the cashier roles.
 fn drive_s3_multi(ops: &[(usize, S3Op)]) {
-    struct TraceOnPanic<'a>(&'a [(usize, S3Op)]);
-    impl Drop for TraceOnPanic<'_> {
-        fn drop(&mut self) {
-            if std::thread::panicking() {
-                eprintln!("TRACE s3multi n={} ops={:?}", self.0.len(), self.0);
-            }
-        }
-    }
-    let _trace = TraceOnPanic(ops);
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -7818,10 +7812,7 @@ fn slice3_generator_emits_every_new_intent_and_scenario() {
 fn regression_s3_multi_bystander_resync_reads_the_begin_of_its_own_session() {
     drive_s3_multi(&[
         (1, S3Op::GoOffline),
-        (
-            1,
-            S3Op::Core(Op::OnlineSell(DpsScript(vec![WireResponse::Ack]))),
-        ),
+        (1, S3Op::Core(Op::OnlineSell(DpsScript::ack_path()))),
         (1, S3Op::Core(Op::GoOnline(DpsScript::ack_path()))),
         (1, S3Op::GoOffline),
         (0, S3Op::Core(Op::OfflineShiftOpen)),
