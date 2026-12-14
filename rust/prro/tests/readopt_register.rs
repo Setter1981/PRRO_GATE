@@ -1159,13 +1159,7 @@ async fn the_dry_run_names_every_unmet_condition_on_its_own_line() {
         .await;
     stand.hand_doc(6, "SELL", "KVT1", None, Some(2)).await;
     stand
-        .hand_doc(
-            7,
-            "SELL",
-            "REQUIRES_MANUAL_RECONCILIATION",
-            None,
-            Some(3),
-        )
+        .hand_doc(7, "SELL", "REQUIRES_MANUAL_RECONCILIATION", None, Some(3))
         .await;
     stand.open_offline_session_by_hand().await;
     stand
