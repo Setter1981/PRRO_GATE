@@ -482,7 +482,9 @@ impl Plan {
             Plan::Refused { code: Some(_), .. } => "refused: the close rule",
             Plan::Refused { code: None, .. } => "refused: Z on a held shift",
             Plan::Drain { halt: None, .. } => "drain taken whole",
-            Plan::Drain { halt: Some((0, _)), .. } => "drain refused at its head",
+            Plan::Drain {
+                halt: Some((0, _)), ..
+            } => "drain refused at its head",
             Plan::Drain { .. } => "drain refused part-way",
             Plan::Skip(_) => "skipped composite",
         }
@@ -648,9 +650,13 @@ fn plan_drain(world: &ServerWorld, r: usize, reg: &RegReality, model: &RefModel)
     }
     if !matches!(
         model.shift_state,
-        ShiftState::Opened | ShiftState::OpenedLocalPendingDrain | ShiftState::ClosingLocalPendingDrain
+        ShiftState::Opened
+            | ShiftState::OpenedLocalPendingDrain
+            | ShiftState::ClosingLocalPendingDrain
     ) {
-        return Plan::Skip("a backlog over a shift the drain cannot finalize (the core model defers)");
+        return Plan::Skip(
+            "a backlog over a shift the drain cannot finalize (the core model defers)",
+        );
     }
     let cohort: Vec<(i64, DocKind, String)> = cohort
         .into_iter()
