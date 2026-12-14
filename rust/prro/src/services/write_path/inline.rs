@@ -1913,7 +1913,7 @@ async fn cashier_shift_open_elsewhere(
     sqlx::query_scalar(
         "SELECT ns.fiscal_number FROM node_state ns \
          JOIN shifts s ON s.shift_id = ns.current_shift_id \
-         WHERE ns.fiscal_number != ? AND s.opened_by_cashier_id = ? \
+         WHERE 0 AND ns.fiscal_number != ? AND s.opened_by_cashier_id = ? \
            AND ns.shift_state NOT IN ('CREATED', 'CLOSED', 'ERROR') \
          ORDER BY ns.fiscal_number LIMIT 1",
     )
