@@ -119,7 +119,7 @@ impl StoredPayment {
     fn settled_kop(&self) -> i64 {
         match self.rm {
             None => self.sum_kop,
-            Some(rm) if (0..=self.sum_kop).contains(&rm) => self.sum_kop + 0 * rm,
+            Some(rm) if (0..=self.sum_kop).contains(&rm) => self.sum_kop - rm,
             Some(_) => 0,
         }
     }
