@@ -199,9 +199,12 @@ pub struct ServerRules {
     /// senior or ordinary, either way round, is refused `-2 "there can be only one signatory within
     /// a shift"`; E11b: a BEGIN by a non-opener, the same refusal; E9b: a Z by another registered
     /// cashier is accepted, in every role combination; E11: an offline Z by another cashier is
-    /// accepted). An END inside a still-open shift is judged like any other non-closing document —
-    /// inferred from the protocol ("after the shift opens, all checks are signed with one
-    /// signature", 262576 line 73), not observed: E11's END by another cashier came after its Z.
+    /// accepted). The END is the other exception, and it MOVES the shift's signer (E40,
+    /// 2026-12-13: an END signed by an ordinary non-opener inside the open shift was accepted, and
+    /// from then on the opener's own sale was refused `-2 "there can be only one signatory within
+    /// a shift"` until the Z — the server takes the END's signer as the shift's signer). Which key
+    /// then counts as holding the shift for rule 7b was not observed; the opener's key keeps it
+    /// here until the close.
     pub one_signer_per_shift: bool,
     /// Rule 7b — one open shift per key across registers (rehearsal 2026-12-13; protocol 262576
     /// line 39, text at line 127): a SHIFT_OPEN signed by a key that holds an open shift on another
@@ -286,8 +289,11 @@ impl KeyShiftRegistry {
 #[derive(Debug, Default)]
 struct ServerState {
     shift_open: bool,
-    /// The key that opened the open shift (`None`: unknown, or no shift).
+    /// The key that opened the open shift (`None`: unknown, or no shift) — the key rule 7b holds.
     shift_opener: Option<String>,
+    /// The key rule 7a compares a document's signer with: the opener's, until an END signed by
+    /// another key moves it (E40).
+    shift_signer: Option<String>,
     session_open: bool,
     /// The signer of the last document the server accepted (`statusRro`'s `last_signer`).
     last_signer: Option<String>,
@@ -436,7 +442,20 @@ struct PeerInner {
     /// The offline code and signer of the document handed over on the LAST `send_chk` — for a
     /// `Crash(Send)` resolved out-of-band as `Took` (see `in_flight`).
     in_flight_facts: SendFacts,
+    /// Fuzzer reality lane — who actually signed each document, by its canonical XML's SHA-256
+    /// (= `unsigned_xml_sha256`), as the harness's recording keys wrote it down. When set, the
+    /// signer rules read the signer from here — the key that really signed, the BEGIN and the END
+    /// included — instead of inferring it from the document's cashier column.
+    signature_book: Option<SignatureBook>,
+    /// Fuzzer reality lane — every refusal a switched-on rule put in place of an answer that
+    /// reached the client, as `"<code>:<text>"`, in order (drained by
+    /// [`PeerLedger::take_rule_refusals`]): what the harness compares with the refusals its model
+    /// predicted.
+    rule_refusals: Vec<String>,
 }
+
+/// Fuzzer reality lane — canonical XML SHA-256 → the operator id whose key signed it.
+pub type SignatureBook = Arc<Mutex<HashMap<Vec<u8>, String>>>;
 
 impl PeerInner {
     /// Fuzzer-reality slice 2 — the server TOOK a document: move the state the rules read. Pure
@@ -447,18 +466,26 @@ impl PeerInner {
             "SHIFT_OPEN" => {
                 s.shift_open = true;
                 s.shift_opener = facts.signer.clone();
+                s.shift_signer = facts.signer.clone();
                 if let Some(key) = &facts.signer {
                     self.keys.hold(key, fiscal_number);
                 }
             }
             t if closes_shift(t) => {
                 s.shift_open = false;
+                s.shift_signer = None;
                 if let Some(opener) = s.shift_opener.take() {
                     self.keys.release(&opener, fiscal_number);
                 }
             }
             "OFFLINE_SESSION_BEGIN" => s.session_open = true,
-            "OFFLINE_SESSION_END" => s.session_open = false,
+            "OFFLINE_SESSION_END" => {
+                s.session_open = false;
+                // E40 — an END inside the open shift makes its signer the shift's signer.
+                if s.shift_open && facts.signer.is_some() {
+                    s.shift_signer = facts.signer.clone();
+                }
+            }
             _ => {}
         }
         if !facts.code.is_empty() {
@@ -632,9 +659,20 @@ impl PeerLedger {
         let mut g = self.inner.lock().unwrap();
         g.server.shift_open = true;
         g.server.shift_opener = opener.map(str::to_string);
+        g.server.shift_signer = opener.map(str::to_string);
         if let Some(key) = opener {
             g.keys.hold(key, &self.fiscal_number);
         }
+    }
+
+    /// Fuzzer reality lane — read every document's signer from `book` (see `signature_book`).
+    pub fn set_signature_book(&self, book: SignatureBook) {
+        self.inner.lock().unwrap().signature_book = Some(book);
+    }
+
+    /// Fuzzer reality lane — the rule refusals given since the last call (see `rule_refusals`).
+    pub fn take_rule_refusals(&self) -> Vec<String> {
+        std::mem::take(&mut self.inner.lock().unwrap().rule_refusals)
     }
 
     /// Fuzzer-reality slice 2 — does the server hold an open shift of this register?
@@ -697,14 +735,15 @@ impl PeerLedger {
                 _ => {}
             }
         }
-        // Rule 7a — one signer per shift, except its close (E9, E11b; E9b, E11).
+        // Rule 7a — one signer per shift, except its close and the END (E9, E11b; E9b, E11, E40).
         if rules.one_signer_per_shift
             && s.shift_open
             && doc_type != "SHIFT_OPEN"
+            && doc_type != "OFFLINE_SESSION_END"
             && !closes_shift(doc_type)
         {
-            if let (Some(opener), Some(signer)) = (&s.shift_opener, &facts.signer) {
-                if opener != signer {
+            if let (Some(shift_signer), Some(signer)) = (&s.shift_signer, &facts.signer) {
+                if shift_signer != signer {
                     return Some(server_refusal(
                         -2,
                         "there can be only one signatory within a shift",
@@ -744,6 +783,13 @@ impl PeerLedger {
             Err(e) => is_named_peer_verdict(e),
         };
         if answered {
+            if let DpsError::Server { code, message } = &refusal {
+                self.inner
+                    .lock()
+                    .unwrap()
+                    .rule_refusals
+                    .push(format!("{code}:{message}"));
+            }
             (Err(refusal), truth)
         } else {
             (reply, Some(PeerAcceptance::NotTook))
@@ -774,13 +820,23 @@ impl PeerLedger {
     /// Fuzzer-reality slice 2 — the key that signed the outgoing document (see the block comment
     /// above [`ServerRules`]). Looked up only while a rule that reads it is on, so the default stub
     /// runs exactly the queries it ran before.
-    async fn signer_of_outgoing(&self) -> Option<String> {
-        let (needed, primary) = {
+    async fn signer_of_outgoing(&self, resolved: &Option<OutgoingDoc>) -> Option<String> {
+        let (needed, primary, book) = {
             let g = self.inner.lock().unwrap();
-            (g.rules.needs_signer(), g.primary_signer.clone())
+            (
+                g.rules.needs_signer(),
+                g.primary_signer.clone(),
+                g.signature_book.clone(),
+            )
         };
         if !needed {
             return None;
+        }
+        // Fuzzer reality lane: the key that really signed this document, when it was recorded.
+        if let (Some(book), Some((_, _, _, Some(unsigned)))) = (book, resolved) {
+            if let Some(signer) = book.lock().unwrap().get(unsigned).cloned() {
+                return Some(signer);
+            }
         }
         let rows: Vec<(Option<String>,)> = sqlx::query_as(
             "SELECT signed_by_cashier_id FROM fiscal_documents \
@@ -1021,7 +1077,7 @@ impl PeerLedger {
     ) -> (Option<OutgoingDoc>, SendFacts) {
         let resolved = self.resolve_outgoing().await;
         let facts = SendFacts {
-            signer: self.signer_of_outgoing().await,
+            signer: self.signer_of_outgoing(&resolved).await,
             code: id_offline,
         };
         let mut g = self.inner.lock().unwrap();
