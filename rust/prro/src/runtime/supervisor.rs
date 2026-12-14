@@ -2536,14 +2536,36 @@ mod held_probe_backoff_tests {
             .map(|f| f.to_string())
             .collect();
         for f in &fns {
-            sqlx::query(
-                "INSERT INTO node_state (fiscal_number, mode, shift_state, next_lnd) \
-                 VALUES (?, 'ONLINE', 'OPENED', 1)",
+            crate::db::repositories::fiscal_number_config::insert(
+                app.db(),
+                &crate::db::repositories::fiscal_number_config::NewFnConfig {
+                    fiscal_number: f.clone(),
+                    tax_number: "12345678".into(),
+                    vat_payer_inn: None,
+                    fiscal_mode: crate::db::models::enums::FiscalMode::Test,
+                    org_name: None,
+                    point_name: None,
+                    org_address: None,
+                    tsp_enabled: false,
+                    offline_enabled: true,
+                    national_check_enabled: false,
+                    min_offline_codes: 0,
+                    max_offline_codes: 0,
+                },
+            )
+            .await
+            .unwrap();
+            let inserted = sqlx::query(
+                "INSERT INTO node_state (fiscal_number, mode, shift_state, current_shift_id, \
+                 next_lnd, backend_profile_id, transport_profile_id) \
+                 VALUES (?, 'ONLINE', 'CLOSED', NULL, 1, 'b', 't')",
             )
             .bind(f)
             .execute(app.db())
             .await
-            .unwrap();
+            .map(|_| ())
+            .map_err(|e| e.to_string());
+            assert_eq!(inserted, Ok(()));
         }
         let (_tx, shutdown) = tokio::sync::watch::channel(false);
         for (modes, expect_stopped) in [
