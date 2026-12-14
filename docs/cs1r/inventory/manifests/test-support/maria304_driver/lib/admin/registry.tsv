@@ -1,0 +1,4 @@
+test-support	maria304_driver	maria304_driver	admin::registry::tests::aggregate_metrics_sums_every_fn_counter	false
+test-support	maria304_driver	maria304_driver	admin::registry::tests::empty_registry_returns_empty_snapshots	false
+test-support	maria304_driver	maria304_driver	admin::registry::tests::register_and_drop_session_roundtrip	false
+test-support	maria304_driver	maria304_driver	admin::registry::tests::registered_fn_surfaces_in_snapshot_with_live_gate_state	false

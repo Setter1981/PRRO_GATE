@@ -1,0 +1,6 @@
+test-support	maria304_driver	maria304_driver	observability::frame_trace::tests::default_capacity_is_100	false
+test-support	maria304_driver	maria304_driver	observability::frame_trace::tests::empty_buffer_is_len_zero_and_is_empty_is_true	false
+test-support	maria304_driver	maria304_driver	observability::frame_trace::tests::insertion_order_is_preserved	false
+test-support	maria304_driver	maria304_driver	observability::frame_trace::tests::offsets_are_monotonically_non_decreasing	false
+test-support	maria304_driver	maria304_driver	observability::frame_trace::tests::ring_buffer_drops_oldest_when_full	false
+test-support	maria304_driver	maria304_driver	observability::frame_trace::tests::zero_capacity_is_clamped_to_one	false

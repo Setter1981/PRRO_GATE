@@ -1,0 +1,6 @@
+live-dps	prro_crypto_v2	prro_crypto_v2	core::hash::gost28147::tests::test_boxinit_known_values	false
+live-dps	prro_crypto_v2	prro_crypto_v2	core::hash::gost28147::tests::test_encrypt_decrypt_roundtrip	false
+live-dps	prro_crypto_v2	prro_crypto_v2	core::hash::gost28147::tests::test_encrypt_with_zero_key_round_trip	false
+live-dps	prro_crypto_v2	prro_crypto_v2	core::hash::gost28147::tests::test_gost_construction_doesnt_panic	false
+live-dps	prro_crypto_v2	prro_crypto_v2	core::hash::gost28147::tests::test_pack_sbox_shape	false
+live-dps	prro_crypto_v2	prro_crypto_v2	core::hash::gost28147::tests::test_packed_sbox_matches_default	false

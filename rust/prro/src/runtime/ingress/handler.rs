@@ -161,6 +161,9 @@ pub fn http_status_for_error_code(code: &str) -> u16 {
         // A SHIFT_OPEN while the opener's renewed key is being taken (`cashier_keys`):
         // pre-acquire, nothing minted; repeat in a few seconds.
         | "CASHIER_KEY_CHANGING"
+        // An offline document that would open a session inside an open shift whose opener's
+        // key is not loaded (the session BEGIN must be the opener's, E11); pre-acquire.
+        | "SHIFT_OPENER_KEY_UNAVAILABLE"
         // A Z on a shift in manual reconciliation after the operator's ruling: not a senior
         // cashier, or a release precondition failed (`shift_release::ReleaseRefused`);
         // pre-acquire, nothing minted, operator-fixable.

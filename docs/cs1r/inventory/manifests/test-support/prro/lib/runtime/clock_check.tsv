@@ -1,0 +1,2 @@
+test-support	prro	prro	runtime::clock_check::tests::over_the_threshold_is_skewed_at_it_is_on_time	false
+test-support	prro	prro	runtime::clock_check::tests::the_skew_is_taken_at_the_middle_of_the_round_trip	false

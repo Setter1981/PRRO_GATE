@@ -1,0 +1,6 @@
+test-support	prro	prro	transports::dps::raw_reply::tests::every_variant_round_trips_through_kind	false
+test-support	prro	prro	transports::dps::raw_reply::tests::m2_transport_absence_never_widens_to_crash_before_observation	false
+test-support	prro	prro	transports::dps::raw_reply::tests::observation_carries_evidence_and_diagnostics	false
+test-support	prro	prro	transports::dps::raw_reply::tests::observe_from_legacy_is_honestly_degraded	false
+test-support	prro	prro	transports::dps::raw_reply::tests::pr4_b2_map_send_reply_forwards_exact_digest_per_arm	false
+test-support	prro	prro	transports::dps::raw_reply::tests::pr4_map_send_reply_covers_section_4_3	false

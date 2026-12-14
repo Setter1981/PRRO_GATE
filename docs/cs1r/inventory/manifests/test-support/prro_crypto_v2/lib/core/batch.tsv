@@ -1,0 +1,7 @@
+test-support	prro_crypto_v2	prro_crypto_v2	core::batch::tests::batch_detects_bad_signature	false
+test-support	prro_crypto_v2	prro_crypto_v2	core::batch::tests::batch_empty_is_ok	false
+test-support	prro_crypto_v2	prro_crypto_v2	core::batch::tests::batch_fast_detects_bad	false
+test-support	prro_crypto_v2	prro_crypto_v2	core::batch::tests::batch_fast_valid	false
+test-support	prro_crypto_v2	prro_crypto_v2	core::batch::tests::batch_multiple_valid_same_key	false
+test-support	prro_crypto_v2	prro_crypto_v2	core::batch::tests::batch_reports_correct_failure_indices	false
+test-support	prro_crypto_v2	prro_crypto_v2	core::batch::tests::batch_single_valid	false

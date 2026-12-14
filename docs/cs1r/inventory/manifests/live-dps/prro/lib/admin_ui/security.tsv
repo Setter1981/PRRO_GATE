@@ -1,0 +1,5 @@
+live-dps	prro	prro	admin_ui::security::tests::host_allow_list	false
+live-dps	prro	prro	admin_ui::security::tests::pruning_keeps_a_session_idle_for_exactly_the_timeout	false
+live-dps	prro	prro	admin_ui::security::tests::referer_must_be_followed_by_a_path	false
+live-dps	prro	prro	admin_ui::security::tests::remove_subject_ends_only_that_subjects_sessions	false
+live-dps	prro	prro	admin_ui::security::tests::tokens_are_256_bit_and_distinct	false

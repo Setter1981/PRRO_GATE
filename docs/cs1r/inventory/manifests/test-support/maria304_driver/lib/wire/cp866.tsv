@@ -1,0 +1,9 @@
+test-support	maria304_driver	maria304_driver	wire::cp866::tests::ascii_roundtrip	false
+test-support	maria304_driver	maria304_driver	wire::cp866::tests::bytes_never_collide_with_frame_markers_in_cyrillic	false
+test-support	maria304_driver	maria304_driver	wire::cp866::tests::mixed_ukrainian_sentence_matches_byte_reference	false
+test-support	maria304_driver	maria304_driver	wire::cp866::tests::nfc_precomposed_yi_encodes_as_single_byte	false
+test-support	maria304_driver	maria304_driver	wire::cp866::tests::nfd_decomposed_form_loses_combining_mark	false
+test-support	maria304_driver	maria304_driver	wire::cp866::tests::russian_lowercase_slot_positions	false
+test-support	maria304_driver	maria304_driver	wire::cp866::tests::russian_roundtrip	false
+test-support	maria304_driver	maria304_driver	wire::cp866::tests::ukrainian_glyphs_have_stable_byte_values	false
+test-support	maria304_driver	maria304_driver	wire::cp866::tests::unknown_glyph_falls_back_to_question_mark	false

@@ -1,9 +1,11 @@
 //! The signer guard with the signer's role known (`enforce_signer_cashier_match_with_role`).
 //!
-//! Cashier roles (operator ruling 2026-12-06): a senior cashier may do SERVICE cash in / out
-//! in a shift another cashier opened — and nothing else there: a sale, a return, a cash
-//! advance stay the opener's alone, senior or not. The guard is asked directly here, so the
-//! rule is pinned on the guard itself and not only through the caller that feeds it.
+//! Cashier roles: inside a shift every document but its close is the opener's alone — a sale,
+//! a return, a cash advance AND service cash in / out, senior or not (operator decision
+//! 2026-12-13, E39: the tax service refused a senior cashier's service cash in another's
+//! shift; the 2026-12-06 senior exception for service cash is withdrawn). The guard is asked
+//! directly here, so the rule is pinned on the guard itself and not only through the caller
+//! that feeds it.
 
 #![allow(dead_code)]
 
@@ -89,15 +91,25 @@ fn in_others_shift(doc_type: DocType, opener: &str, signer: &str) -> (SendInputs
 const SELLING: [DocType; 3] = [DocType::Sell, DocType::Return, DocType::CashAdvanceEpz];
 const SERVICE_CASH: [DocType; 2] = [DocType::ServiceIn, DocType::ServiceOut];
 
+/// The name is kept (the test inventory forbids renames); the answer is now NO — a senior
+/// cashier's service cash in another's shift is refused like a sale (E39).
 #[test]
 fn a_senior_cashier_may_do_service_cash_in_anothers_shift() {
     for doc_type in SERVICE_CASH {
         let (inputs, shift) = in_others_shift(doc_type, "opener", "senior");
-        assert_eq!(
-            enforce_signer_cashier_match_with_role(&inputs, Some(&shift), true),
-            Ok(()),
-            "{doc_type:?}"
-        );
+        match enforce_signer_cashier_match_with_role(&inputs, Some(&shift), true) {
+            Err(SignerCashierMismatch::Mismatch {
+                doc_type: refused,
+                attempted_signer_id,
+                expected_cashier_id,
+                ..
+            }) => {
+                assert_eq!(refused, doc_type);
+                assert_eq!(attempted_signer_id.as_str(), "senior");
+                assert_eq!(expected_cashier_id.as_str(), "opener");
+            }
+            other => panic!("{doc_type:?}: got {other:?}"),
+        }
     }
 }
 
