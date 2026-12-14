@@ -1159,8 +1159,7 @@ async fn link_rig(wire_endpoint: &str, acks_after_open: &[&str], open: bool) -> 
     let stub = dps(&acks);
     let link = Arc::new(Link {
         stub: stub.clone(),
-        wire: GrpcDpsChannel::connect_lazy(wire_endpoint, Duration::from_secs(5))
-            .unwrap(),
+        wire: GrpcDpsChannel::connect_lazy(wire_endpoint, Duration::from_secs(5)).unwrap(),
         cut: std::sync::atomic::AtomicBool::new(false),
     });
     let registry = build_registry(&app, link.clone()).await;
@@ -1379,7 +1378,11 @@ async fn a_send_that_never_left_on_a_register_that_may_not_go_offline_is_refused
     assert_eq!(active_pointer(pool).await, None, "the fence is released");
     assert_eq!(inbox_state(pool, &sale.request_id).await, "REJECTED");
     let derived = fiscal_documents::reissue_request_id(&sale.request_id);
-    assert_eq!(doc_state_of(pool, &derived).await, None, "nothing re-issued");
+    assert_eq!(
+        doc_state_of(pool, &derived).await,
+        None,
+        "nothing re-issued"
+    );
     let not_entered = audit(pool, "AUTO_GO_OFFLINE_NOT_ENTERED").await;
     let hit = not_entered
         .iter()
@@ -1434,7 +1437,11 @@ async fn a_crash_between_the_abort_and_the_reissue_ends_in_a_refusal_never_a_sec
     assert_eq!(reaped.failed_terminalised, 1, "{reaped:?}");
     assert_eq!(inbox_state(pool, &sale.request_id).await, "REJECTED");
     let derived = fiscal_documents::reissue_request_id(&sale.request_id);
-    assert_eq!(doc_state_of(pool, &derived).await, None, "boot issues nothing");
+    assert_eq!(
+        doc_state_of(pool, &derived).await,
+        None,
+        "boot issues nothing"
+    );
     let issued: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM fiscal_documents WHERE doc_type = 'SELL' \
          AND state NOT IN ('ABORTED','REJECTED','CANCELLED')",
@@ -1507,11 +1514,7 @@ async fn a_shift_open_whose_send_never_left_keeps_the_hold() {
         entry("SHIFT_OPEN", SHIFT_OPEN_PAYLOAD, "idem-nl-open-cut", None),
     )
     .await;
-    let outcome = rig
-        .wp
-        .fiscalize(&open)
-        .await
-        .expect("held: in progress");
+    let outcome = rig.wp.fiscalize(&open).await.expect("held: in progress");
     assert_eq!(outcome.document_state, DocState::Sending);
     assert_eq!(mode(pool).await, "STOP_MODE");
     assert_eq!(
