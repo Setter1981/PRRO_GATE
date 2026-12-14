@@ -1,7 +1,7 @@
 //! "Обслуговування" — a register's state for the operator, and the operator actions that
 //! change the ledger: зняти стоп, перевірити блокування, перевірити утриманий документ,
 //! рішення щодо утриманого документа, офлайн / онлайн, запросити офлайн-коди, прийняти касу
-//! з ДПС.
+//! з ДПС, прийняти касу заново (`adopt-register --resume-after-other-program`).
 //!
 //! Every action is run by the SERVICE, through the same [`ActionRunner`] the command line's
 //! control channel uses ([`crate::operator_actions`]) — the same checks, refusals and audit
@@ -1339,6 +1339,50 @@ mod tests {
         assert!(
             three.contains("Скасовано наступних офлайн-документів: 3"),
             "{three}"
+        );
+    }
+
+    fn readopted(block_lifted: bool) -> ActionOutcome {
+        use crate::services::reconciliation::adopt::{Adopted, History};
+        ActionOutcome::RegisterAdopted(AdoptRegisterOutcome::Adopted {
+            fiscal_number: "4000000001".into(),
+            adopted: Adopted {
+                dps_last_chk_id: "WC-9".into(),
+                adopted_seed: [1; 32],
+                previous_seed: Some([2; 32]),
+                tip_kind: "Z(NO=41)".into(),
+                witness_written: true,
+                z_before: 3,
+                z_after: 42,
+                z_source: "tip_document",
+                taxpayer_differs: None,
+                history: Some(History {
+                    issued: 5,
+                    our_last_delivered: Some("GW-1".into()),
+                    tax_service_last: Some("WC-9".into()),
+                }),
+                block_lifted,
+            },
+        })
+    }
+
+    /// A re-adoption reads as such, and says the block is lifted only when it was.
+    #[test]
+    fn a_readoption_says_the_block_is_lifted_only_when_it_was() {
+        let (tone, lifted) = outcome_text(&readopted(true));
+        assert_eq!(tone, Tone::Ok);
+        assert_eq!(
+            lifted,
+            "Касу прийнято заново: ланцюжок підписів продовжено від останнього документа в ДПС \
+             (WC-9). Номер наступного Z-звіту: 42. Блокування знято. Історія документів у шлюзі \
+             збережена. Тепер можна відкривати зміну."
+        );
+        let (_, online) = outcome_text(&readopted(false));
+        assert_eq!(
+            online,
+            "Касу прийнято заново: ланцюжок підписів продовжено від останнього документа в ДПС \
+             (WC-9). Номер наступного Z-звіту: 42. Історія документів у шлюзі збережена. Тепер \
+             можна відкривати зміну."
         );
     }
 

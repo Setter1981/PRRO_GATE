@@ -91,10 +91,13 @@ The real run stops at the first refusal; use the dry run to see all of them.
 | Code | What to do |
 |---|---|
 | `ADOPT_NO_NODE_STATE` | The register state is lost but the ledger has documents: start the service — it rebuilds the state from the ledger and blocks the register for the operator. Adoption does not rebuild it. |
-| `ADOPT_NODE_MODE` | The register is not `ONLINE`: resolve that first (`resolve-operator-pending`, `reset-stop-mode`, `recheck-tip`, `go-online`). |
+| `ADOPT_NODE_MODE` | The register is not `ONLINE` (nor `BLOCKED` by the start's tip check, section 9): resolve that first (`resolve-operator-pending`, `reset-stop-mode`, `recheck-tip`, `go-online`). |
 | `ADOPT_DELIVERY_PENDING` | A document is on its way or awaits a ruling: `check-held` / `resolve-operator-pending`. |
 | `ADOPT_DOCUMENT_IN_FLIGHT` | A document is still in progress: let it finish or resolve it. |
-| `ADOPT_LEDGER_HAS_ISSUED_DOCUMENTS` | This ledger already issued a document: adoption is not for this register. |
+| `ADOPT_LEDGER_HAS_ISSUED_DOCUMENTS` | This ledger already issued documents: only re-adoption, with `--resume-after-other-program` (section 9). |
+| `ADOPT_OFFLINE_BACKLOG` | Documents issued offline here have not reached the tax service: `go-online`, let them be delivered. |
+| `ADOPT_MANUAL_RECONCILIATION` | An issued document here is held for manual reconciliation: settle it first. |
+| `ADOPT_NO_DOCUMENT_ON_SERVER` | The register issued documents here, but the tax service has none of it: check the address (test or production) and the register number. |
 | `ADOPT_OFFLINE_SESSION_OPEN` | An offline session here is open: `go-online`, let its documents be delivered. |
 | `ADOPT_SHIFT_OPEN` | The shift here is not closed: close it. |
 | `ADOPT_NEXT_Z_NUMBER_TOO_LOW` | `--next-z-number` is below the register's next Z number: the counter is only raised — give a higher number or none. |
@@ -141,7 +144,7 @@ numbers echoed from the other program's document are cut to digits only, at most
 
 ## 8. Known limits
 
-- Only a register whose ledger here never issued a document.
+- A register whose ledger here issued documents only with the consent flag (section 9).
 - The local document numbering is not changed.
 - The other program must have closed its shift and its offline session.
 - The seed is taken from the tax service's latest document as it is: if that document was not
@@ -149,11 +152,45 @@ numbers echoed from the other program's document are cut to digits only, at most
   not accepted and report it.
 - If the other program writes to the register again after the adoption, the gateway's next
   document is refused with `-12`. The way out is to adopt again, after the other program's Z
-  report (rule the refused document not accepted first, as in section 1). Today this works
-  only while the gateway has issued no document of the register: once it has, adoption
-  refuses (`ADOPT_LEDGER_HAS_ISSUED_DOCUMENTS`) — do not let two programs write to one
-  register.
+  report (rule the refused document not accepted first, as in section 1); once the gateway has
+  issued documents of the register, that is re-adoption (section 9). Do not let two programs
+  write to one register.
 - The command-line run with the service stopped opens the tax-service channel the way the
   service does; when the address cannot be reached that writes the channel's own
   `SUPERVISOR_DPS_UNREACHABLE_AT_BOOT` row (also in a dry run).
 - Free offline codes the other program left are not carried over.
+
+## 9. Re-adoption — a register WITH history here
+
+When the gateway stood and the shop worked a day in another program, or the database was
+restored from an older copy, the start finds the tax service's latest document is not ours and
+blocks the register (`TIP_GUARD_STALE_LEDGER`; the page says «Касою працювали поза шлюзом або
+базу відновлено з копії: у ДПС останній документ — …, у шлюзі — ….»). `recheck-tip` keeps such
+a block. The way back is the same command with the consent:
+
+```
+prro admin adopt-register --config <cfg> --fn <FN> --resume-after-other-program --dry-run
+prro admin adopt-register --config <cfg> --fn <FN> --resume-after-other-program
+```
+
+On the page: «Обслуговування каси» → «Прийняти касу заново…»; the confirmation shows how many
+documents the register issued here, our last delivered and the tax service's last, and is the
+consent. Without the flag (or the plain «Прийняти з ДПС…») the register is refused
+(`ADOPT_LEDGER_HAS_ISSUED_DOCUMENTS`) before anything is asked.
+
+Allowed only when everything here is settled: `ONLINE`, or `BLOCKED` by the start's tip check on
+a mismatch (any other block or mode: `ADOPT_NODE_MODE`); no delivery in flight or awaiting a
+ruling; no document in flight; no undelivered offline document; no issued document held for
+manual reconciliation; no offline session; the shift closed — each its own dry-run line and
+code (section 5). The tax service's side as in section 4. When the tax service's last document
+already is ours, nothing is adopted ("already in step").
+
+What it writes, in one transaction: the seed (the tax service's latest document), its `ADOPTED`
+witness, the Z counter raised to the tax service's last Z + 1 at least, `BLOCKED → ONLINE`, and
+the CRITICAL `REGISTER_ADOPTED_FROM_TAX_SERVICE` row with `with_history`, the documents issued
+here, our last delivered id, the tax service's id, the previous seed, `mode_before` and
+`tip_block_cleared`. The history here is not touched; the local numbering continues. A restart
+afterwards stays `ONLINE` (the start takes the adopted document as our tip).
+
+Not known to the gateway: the other program's cash movements (the next shift opens with the
+cash this gateway counted last) and the offline time it used this month.

@@ -830,11 +830,8 @@ async fn observe(conn: &mut SqliteConnection, fiscal_number: &str) -> sqlx::Resu
             );
         }
     }
-    let our_last_delivered = if docs.issued > 0 {
-        fiscal_documents::last_submitted_server_fiscal_no(&mut *conn, fiscal_number).await?
-    } else {
-        None
-    };
+    let our_last_delivered =
+        fiscal_documents::last_submitted_server_fiscal_no(&mut *conn, fiscal_number).await?;
     // Only a BLOCKED register's block is looked up (the audit journal is read for it).
     let block = match &node {
         NodeObs::Present { mode, .. } if mode == "BLOCKED" => {

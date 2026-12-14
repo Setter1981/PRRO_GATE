@@ -250,7 +250,7 @@ async fn a_blocked_register_reads_in_words_and_offers_readoption() {
     let stand = blocked().await;
     let service = Service::start(&stand, false).await;
     let router = service.admin_router();
-    let (cookie, _) = sign_in(&router).await;
+    let (cookie, csrf) = sign_in(&router).await;
 
     for path in ["/".to_string(), format!("/kasa/{FN}")] {
         let body = page(&router, &cookie, &path).await;
@@ -317,6 +317,23 @@ async fn a_blocked_register_reads_in_words_and_offers_readoption() {
     assert!(
         body.contains("Прийняти касу заново поки не можна. Зміна в шлюзі не закрита"),
         "{body}"
+    );
+    // The confirmation says it too (the action itself would refuse).
+    let r = press(
+        &router,
+        &cookie,
+        &csrf,
+        &[("resume_after_other_program", "1")],
+        false,
+    )
+    .await;
+    assert_eq!(r.status.as_u16(), 200, "{}", r.body);
+    assert!(
+        r.body.contains(
+            "Прийняти касу заново поки не можна. Зміна в шлюзі не закрита — спершу закрийте її."
+        ),
+        "{}",
+        r.body
     );
     service.stop().await;
 }

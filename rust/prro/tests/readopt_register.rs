@@ -828,11 +828,17 @@ async fn an_online_register_with_history_is_taken_back_too() {
     stand.history(FOREIGN_ID, &foreign);
     stand.answers(false, true);
 
-    let (adopted, _) = stand.adopted(None).await;
+    let (adopted, outcome) = stand.adopted(None).await;
 
     assert!(!adopted.block_lifted);
     assert_eq!(adopted.adopted_seed, sha(&foreign));
     assert_eq!(stand.node().await.0, "ONLINE");
+    assert_eq!(
+        printed(outcome).stdout[1],
+        "ADMIN_ADOPT_REGISTER NOTE a register WITH history: issued 3 documents here; our last \
+         delivered: SFN-H3; the tax service's last: OTHER-Z-3; the history here is kept as it is",
+        "no block to lift, none said"
+    );
     let p = &stand.rows("REGISTER_ADOPTED_FROM_TAX_SERVICE").await[0].2;
     assert_eq!(p["mode_before"], "ONLINE");
     assert_eq!(p["tip_block_cleared"], false);
@@ -1145,16 +1151,26 @@ async fn the_dry_run_names_every_unmet_condition_on_its_own_line() {
     stand
         .hand_doc(
             5,
+            "RETURN",
+            "REQUIRES_MANUAL_RECONCILIATION",
+            Some("SFN-HELD-1"),
+            None,
+        )
+        .await;
+    stand.hand_doc(6, "SELL", "KVT1", None, Some(2)).await;
+    stand
+        .hand_doc(
+            7,
             "SELL",
             "REQUIRES_MANUAL_RECONCILIATION",
-            Some("SFN-HELD"),
             None,
+            Some(3),
         )
         .await;
     stand.open_offline_session_by_hand().await;
     stand
         .set_node(
-            "next_lnd = 6, shift_state = 'OPENED', \
+            "next_lnd = 8, shift_state = 'OPENED', \
              active_delivery_reservation_id = X'01010101010101010101010101010101'",
         )
         .await;
@@ -1162,6 +1178,21 @@ async fn the_dry_run_names_every_unmet_condition_on_its_own_line() {
 
     let report = stand.dry_run(true).await;
 
+    let said = |check: &str| match outcome_of(&report, check) {
+        CheckOutcome::WouldRefuse(refusal) => refusal.message(),
+        other => panic!("{check}: {other:?}"),
+    };
+    assert_eq!(
+        said("offline backlog (here)"),
+        "2 document(s) issued offline here have not reached the tax service yet (the first: \
+         lnd 4) — go-online and let them be delivered first"
+    );
+    assert_eq!(
+        said("manual reconciliation (here)"),
+        "2 issued document(s) here are held for manual reconciliation (the first: lnd 5, \
+         RETURN) — settle them first"
+    );
+    ok_with(&report, "documents", "7 here, 7 issued, none in flight");
     refuses(&report, "delivery", "ADOPT_DELIVERY_PENDING");
     refuses(&report, "offline backlog (here)", "ADOPT_OFFLINE_BACKLOG");
     refuses(
