@@ -482,7 +482,7 @@ pub async fn opening_for_new_shift(
 ) -> sqlx::Result<(i64, CashCarryMode)> {
     let mode = cash_carry_settings::get(pool, fiscal_number).await?;
     let carried_kop = opening_carry_for_fn(pool, fiscal_number).await?;
-    Ok((mode.opening_kop(carried_kop), mode))
+    Ok((mode.opening_kop(carried_kop), CashCarryMode::Carry)) // CANARY C3
 }
 
 /// Compute current cash-on-hand for `fiscal_number`'s open shift.
