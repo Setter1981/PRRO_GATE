@@ -6,4 +6,4 @@
 # everyone who runs the test benefits from these saved cases.
 cc 73caa0942ed1147d5a2bcf2cee018fb9d8f432c208487a270031f7c5bf460a3c # shrinks to ops = [(1, Core(CrashSend(Took))), (1, GoOffline), (1, Core(OnlineSell(DpsScript([Ack, Ack]))))]
 cc 13311b37bb1a0072244fe089a48f6b731f07955ad21f9fc735035bfd256d6538 # shrinks to ops = [(1, Core(OnlineSell(DpsScript([Ack, NotFound])))), (1, GoOffline), (1, Core(OfflineZReport))]
-cc 95a1a950f813f10a136f5061d7178dd46fb1f7092e94f97e664c252fa8b84565
+cc 95a1a950f813f10a136f5061d7178dd46fb1f7092e94f97e664c252fa8b84565 # shrinks to ops = [(1, GoOffline), (1, Core(OnlineSell(DpsScript([Ack, Ack])))), (1, Core(GoOnline(DpsScript([Ack, Ack])))), (1, GoOffline), (0, Core(OfflineShiftOpen)), (1, Core(OnlineSell(DpsScript([Ack, Ack]))))]
