@@ -5847,6 +5847,16 @@ async fn run_harness_multi_s3(
                 bystander_docs.push((j, ctx_j.observed_doc_count().await));
             }
         }
+        // Item 5b — every register here is driven by the ONE fixture cashier, so an offline
+        // shift open is refused while another register's predicted shift is active.
+        let busy_elsewhere = pairs.iter().enumerate().any(|(j, (_, m))| {
+            j != idx
+                && !matches!(
+                    m.shift_state,
+                    ShiftState::Created | ShiftState::Closed | ShiftState::Error
+                )
+        });
+        pairs[idx].1.cashier_busy_elsewhere = busy_elsewhere;
         let class = {
             let (ctx, model) = &mut pairs[idx];
             s3_step(ctx, model, &mut s3s[idx], op, &mut st).await

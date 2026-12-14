@@ -407,6 +407,7 @@ fn fiscal_error_code(e: &FiscalError) -> String {
         | FiscalError::Internal { code, .. } => code.to_string(),
         FiscalError::ShiftNotOpen { .. } => "NO_OPEN_SHIFT".to_string(),
         FiscalError::DpsRejected { .. } => "FISCAL_REJECTED".to_string(),
+        FiscalError::CashierShiftOpenElsewhere { .. } => "CASHIER_SHIFT_OPEN_ELSEWHERE".to_string(),
         FiscalError::SignFailure { .. } => "SIGN_FAILED".to_string(),
         FiscalError::ZSurfaceNotReady { .. } => "Z_SURFACE_NOT_READY".to_string(),
         FiscalError::NotImplemented { .. } => "NOT_IMPLEMENTED".to_string(),

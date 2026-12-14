@@ -861,14 +861,28 @@ async fn terminalise_inbox_pre_acquire(
     event_type: &'static str,
     code: &'static str,
 ) -> Result<PreAcquireTerminalise, FiscalError> {
+    terminalise_inbox_pre_acquire_with(pool, row, event_type, code, None).await
+}
+
+/// [`terminalise_inbox_pre_acquire`] whose audit payload also carries `extra`'s fields.
+async fn terminalise_inbox_pre_acquire_with(
+    pool: &SqlitePool,
+    row: &InboxRow,
+    event_type: &'static str,
+    code: &'static str,
+    extra: Option<serde_json::Map<String, serde_json::Value>>,
+) -> Result<PreAcquireTerminalise, FiscalError> {
     let request_id = row.request_id;
-    let payload = serde_json::json!({
+    let mut payload = serde_json::json!({
         "request_id": hex_encode_lower(&request_id),
         "fiscal_number": row.fiscal_number,
         "operation_type": row.operation_type,
         "code": code,
-    })
-    .to_string();
+    });
+    if let (Some(extra), Some(fields)) = (extra, payload.as_object_mut()) {
+        fields.extend(extra);
+    }
+    let payload = payload.to_string();
     with_immediate(pool, move |tx| {
         Box::pin(async move {
             let id_hex = hex_encode_lower(&request_id);
@@ -1210,6 +1224,31 @@ async fn run_staged(
     // gate (the legal close is never blocked). Tracking is always on; the auto-Z
     // ticker owns the UNCONDITIONAL 24h close (RULING 3.4), separate from here.
     enforce_time_budgets(pool, budget_gate, row, doc_type).await?;
+
+    // Item 5b — an OFFLINE SHIFT_OPEN by a cashier whose shift is open on another
+    // register of this gateway: refused here, row-less, BEFORE the lazy BEGIN / any
+    // code / lnd (the tax service would refuse it only at the drain, taking the
+    // session's receipts with it).
+    if let Some(other) = cashier_shift_open_elsewhere(pool, row, &command).await? {
+        let fe = FiscalError::CashierShiftOpenElsewhere {
+            request_id,
+            other_fiscal_number: other.clone(),
+        };
+        let mut extra = serde_json::Map::new();
+        extra.insert("other_fiscal_number".into(), other.into());
+        return match terminalise_inbox_pre_acquire_with(
+            pool,
+            row,
+            "INLINE_CASHIER_SHIFT_OPEN_ELSEWHERE",
+            code_of(&fe),
+            Some(extra),
+        )
+        .await?
+        {
+            PreAcquireTerminalise::Terminalised => Err(fe),
+            PreAcquireTerminalise::NotNew => resolve_against_ledger(pool, request_id).await,
+        };
+    }
 
     // B10 (W10a) — the COMMON first-offline-doc seam.  BEFORE this doc mints,
     // ensure the session's DocType=9 BEGIN is issued (or fail-closed if a crashed
@@ -1827,6 +1866,64 @@ async fn session_begin_state_tx(
 /// between this probe and the mints that follow).  Read failure → fail-CLOSED
 /// `Internal` (never fail-open — a read fault must not admit an op that could
 /// strand the shift).
+/// Item 5b (operator decision 2026-12-13) — the fiscal number of ANOTHER register of this
+/// gateway on which the cashier opening a shift OFFLINE already has an active shift, or
+/// `None`.  Active: the register's `node_state.shift_state` is anything but `CREATED` /
+/// `CLOSED` / `ERROR` (opening, opened, the pending-drain states, closing, manual
+/// reconciliation — the tax service most likely still has it open), and its current shift
+/// was opened by this cashier.  Only for a `SHIFT_OPEN` on an `OFFLINE` / `GOING_OFFLINE`
+/// register with no active shift of its own (its own re-open keeps `SHIFT_ALREADY_OPEN`).
+/// Online the tax service decides (its `-2` "this key opens a shift on another device fn
+/// <N>" is the refused-open path).  A plain read of the other registers' rows: no write
+/// transaction, no cross-register lock — two simultaneous offline opens by one cashier on
+/// two registers can both pass; the tax service stays the arbiter at the drain.
+async fn cashier_shift_open_elsewhere(
+    pool: &SqlitePool,
+    row: &InboxRow,
+    command: &CanonicalFiscalCommand,
+) -> Result<Option<String>, FiscalError> {
+    if command.doc_type != DocType::ShiftOpen {
+        return Ok(None);
+    }
+    let Some(cashier) = command.signed_by_cashier_id.as_ref() else {
+        return Ok(None);
+    };
+    let internal = |what: &str, e: &dyn std::fmt::Display| {
+        tracing::error!(error = %e, "cashier_shift_open_elsewhere: {what} read failed");
+        FiscalError::Internal {
+            request_id: row.request_id,
+            code: codes::ACQUIRE_INTERNAL,
+        }
+    };
+    let ns = match node_state::get(pool, &row.fiscal_number).await {
+        Ok(Some(ns)) => ns,
+        // No node_state row: the op's own stages surface that breach precisely.
+        Ok(None) => return Ok(None),
+        Err(e) => return Err(internal("node_state", &e)),
+    };
+    if !matches!(ns.mode, NodeMode::Offline | NodeMode::GoingOffline)
+        || !matches!(
+            ns.shift_state,
+            ShiftState::Created | ShiftState::Closed | ShiftState::Error
+        )
+    {
+        return Ok(None);
+    }
+    // ordering-justified: `fiscal_number` is node_state's key — a total order.
+    sqlx::query_scalar(
+        "SELECT ns.fiscal_number FROM node_state ns \
+         JOIN shifts s ON s.shift_id = ns.current_shift_id \
+         WHERE ns.fiscal_number != ? AND s.opened_by_cashier_id = ? \
+           AND ns.shift_state NOT IN ('CREATED', 'CLOSED', 'ERROR') \
+         ORDER BY ns.fiscal_number LIMIT 1",
+    )
+    .bind(&row.fiscal_number)
+    .bind(cashier.as_str())
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| internal("other registers' shifts", &e))
+}
+
 async fn enforce_offline_close_reserve(
     pool: &SqlitePool,
     row: &InboxRow,

@@ -305,6 +305,13 @@ pub struct RefModel {
     /// rises in the right circumstances.  That is the job of `tests/fn_fence_active.rs`.
     pub fence_active: bool,
 
+    /// Item 5b — the fixture cashier (one for every register of the multi-register lane) has a
+    /// shift active on ANOTHER register.  Set by the multi-register driver before each op from
+    /// the OTHER models' predicted `shift_state` (production's predicate: a register whose
+    /// shift state is not CREATED / CLOSED / ERROR); `false` for a single register.  An offline
+    /// SHIFT_OPEN is then refused before anything is minted.
+    pub cashier_busy_elsewhere: bool,
+
     /// W6 slice 2 — the fiscal number this model predicts for.  Every reality-adopting /
     /// reality-syncing read (`adopt_fault_deferred`, `adopt_precondition`, `sync_held_reservation`,
     /// `sync_fence_active`) scopes its SQL to THIS fn: with two FNs on one database an unscoped
@@ -366,6 +373,7 @@ impl RefModel {
             peer_tip: None,
             peer_unknown: false,
             fence_active: false,
+            cashier_busy_elsewhere: false,
             fn_id: DEFAULT_FN.to_string(),
         }
     }
@@ -396,6 +404,7 @@ impl RefModel {
             peer_tip: None,
             peer_unknown: false,
             fence_active: false,
+            cashier_busy_elsewhere: false,
             fn_id: DEFAULT_FN.to_string(),
         }
     }
@@ -428,6 +437,7 @@ impl RefModel {
             peer_tip: None,
             peer_unknown: false,
             fence_active: false,
+            cashier_busy_elsewhere: false,
             fn_id: DEFAULT_FN.to_string(),
         }
     }
@@ -458,6 +468,7 @@ impl RefModel {
             peer_tip: None,
             peer_unknown: false,
             fence_active: false,
+            cashier_busy_elsewhere: false,
             fn_id: DEFAULT_FN.to_string(),
         }
     }
@@ -1566,6 +1577,11 @@ impl RefModel {
                 }
                 return ExpectedOutcome::Fault;
             }
+            return ExpectedOutcome::NoMutation;
+        }
+        // Item 5b — the cashier's shift is active on another register: production refuses
+        // the offline open row-less BEFORE the lazy BEGIN (no row, lnd, code or seed move).
+        if self.cashier_busy_elsewhere {
             return ExpectedOutcome::NoMutation;
         }
         let mut just_minted_begin = false;
