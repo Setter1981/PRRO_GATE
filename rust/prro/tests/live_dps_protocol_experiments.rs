@@ -8076,8 +8076,11 @@ async fn e46_body(run: &mut Run, held: &mut Held) -> Result<(), String> {
         None,
     )
     .await?;
-    let del = run.del_last("E46 delLastChk after the deposit", None).await?;
-    held.steps.push(format!("delLastChk after the deposit: {}", del.summary));
+    let del = run
+        .del_last("E46 delLastChk after the deposit", None)
+        .await?;
+    held.steps
+        .push(format!("delLastChk after the deposit: {}", del.summary));
     if del.ok {
         held.revoke_last();
     }
@@ -8087,8 +8090,18 @@ async fn e46_body(run: &mut Run, held: &mut Held) -> Result<(), String> {
         "the shift open" => h_open,
         other => return Err(format!("the tip is {other}; the sale is not sent")),
     };
-    let sale = held_send(run, held, "sale", HeldKind::Sale, DocKind::Sale, 2, prev, None, None)
-        .await?;
+    let sale = held_send(
+        run,
+        held,
+        "sale",
+        HeldKind::Sale,
+        DocKind::Sale,
+        2,
+        prev,
+        None,
+        None,
+    )
+    .await?;
     held_send(
         run,
         held,
@@ -8101,8 +8114,11 @@ async fn e46_body(run: &mut Run, held: &mut Held) -> Result<(), String> {
         Some(sale.id.clone()),
     )
     .await?;
-    let del = run.del_last("E46 delLastChk after the return", None).await?;
-    held.steps.push(format!("delLastChk after the return: {}", del.summary));
+    let del = run
+        .del_last("E46 delLastChk after the return", None)
+        .await?;
+    held.steps
+        .push(format!("delLastChk after the return: {}", del.summary));
     if del.ok {
         held.revoke_last();
     }
@@ -9106,9 +9122,15 @@ fn e41_e42_plans_and_caps() {
 #[test]
 fn e43_to_e46_plans_and_caps() {
     assert_eq!((e43_plan().len(), plan_docs(&e43_plan())), (16, 6));
-    assert_eq!((e44_plan("open").len(), plan_docs(&e44_plan("open"))), (8, 4));
     assert_eq!(
-        (e44_plan("after_wait").len(), plan_docs(&e44_plan("after_wait"))),
+        (e44_plan("open").len(), plan_docs(&e44_plan("open"))),
+        (8, 4)
+    );
+    assert_eq!(
+        (
+            e44_plan("after_wait").len(),
+            plan_docs(&e44_plan("after_wait"))
+        ),
         (9, 3)
     );
     assert_eq!(
@@ -9126,10 +9148,16 @@ fn e43_to_e46_plans_and_caps() {
         3
     );
     assert_eq!(
-        e45_plan().iter().filter(|m| m.0.starts_with("code request")).count(),
+        e45_plan()
+            .iter()
+            .filter(|m| m.0.starts_with("code request"))
+            .count(),
         3
     );
-    assert_eq!(variant_checked("V", Some("after_wait"), E44_PHASES), Ok("after_wait"));
+    assert_eq!(
+        variant_checked("V", Some("after_wait"), E44_PHASES),
+        Ok("after_wait")
+    );
     assert!(variant_checked("V", None, E44_PHASES).is_err());
 }
 
@@ -9157,7 +9185,9 @@ fn e44_hash_and_elapsed() {
     assert!(hash_checked(Some(&"zz".repeat(32))).is_err());
     assert!(hash_checked(None).is_err());
     use chrono::TimeZone;
-    let now = chrono::Utc.with_ymd_and_hms(2026, 12, 14, 10, 0, 0).unwrap();
+    let now = chrono::Utc
+        .with_ymd_and_hms(2026, 12, 14, 10, 0, 0)
+        .unwrap();
     // 2026-12-14 11:59:00 Kyiv = 09:59:00 UTC.
     assert_eq!(seconds_since(Some("20261214115900"), now), Some(60));
     assert_eq!(seconds_since(Some("bad"), now), None);
@@ -9215,19 +9245,43 @@ fn deposit_return_and_full_z_use_the_production_builder() {
     let prev = sha256(b"p");
     let x = |kind: &DocKind, di| {
         prro::xml::cp1251::decode(
-            &doc_xml(kind, "4000000055", "3000000017", "20261214120000", Some(&prev), di, None)
-                .unwrap(),
+            &doc_xml(
+                kind,
+                "4000000055",
+                "3000000017",
+                "20261214120000",
+                Some(&prev),
+                di,
+                None,
+            )
+            .unwrap(),
         )
         .unwrap()
     };
     let dep = x(&DocKind::ServiceIn { amount_kop: 100 }, 1);
     assert!(dep.contains(r#"<C T="2">"#) && dep.contains(r#"SM="100""#));
-    assert_eq!(wire_shape(&DocKind::ServiceIn { amount_kop: 1 }, 4).2, DpsCheckType::ServiceChk);
+    assert_eq!(
+        wire_shape(&DocKind::ServiceIn { amount_kop: 1 }, 4).2,
+        DpsCheckType::ServiceChk
+    );
     let ret = x(&DocKind::Return, 3);
     assert!(ret.contains(r#"<C T="1">"#) && ret.contains(r#"DI="3""#));
-    assert_eq!(wire_shape(&DocKind::Return, 3), ("RETURN", 3, DpsCheckType::Chk));
+    assert_eq!(
+        wire_shape(&DocKind::Return, 3),
+        ("RETURN", 3, DpsCheckType::Chk)
+    );
     // A sales-only full Z is byte-identical to the plain production Z.
-    assert_eq!(x(&sales_z(7, 2), 4), x(&DocKind::Z { z_no: 7, sum_kop: 200, sell_count: 2 }, 4));
+    assert_eq!(
+        x(&sales_z(7, 2), 4),
+        x(
+            &DocKind::Z {
+                z_no: 7,
+                sum_kop: 200,
+                sell_count: 2
+            },
+            4
+        )
+    );
     let full = x(
         &DocKind::ZFull {
             z_no: 7,
@@ -9239,8 +9293,14 @@ fn deposit_return_and_full_z_use_the_production_builder() {
         },
         4,
     );
-    assert!(full.contains(r#"<M NM="CASH" SMI="100" SMO="100" T="0"></M>"#), "{full}");
-    assert!(full.contains("<IO ") && full.contains(r#"<NC NI="1" NO="1"></NC>"#), "{full}");
+    assert!(
+        full.contains(r#"<M NM="CASH" SMI="100" SMO="100" T="0"></M>"#),
+        "{full}"
+    );
+    assert!(
+        full.contains("<IO ") && full.contains(r#"<NC NI="1" NO="1"></NC>"#),
+        "{full}"
+    );
 }
 
 #[test]
