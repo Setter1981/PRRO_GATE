@@ -182,6 +182,19 @@ pub enum FiscalError {
         server_refusal: Option<ServerRefusal>,
     },
 
+    /// An OFFLINE `SHIFT_OPEN` refused locally, row-less, before anything is minted: the
+    /// cashier's shift is open on another register of this gateway (`other_fiscal_number`).
+    /// Online the tax service decides (its `-2` refusal is `DpsRejected`); offline it would
+    /// refuse only at the drain.  → `422 CASHIER_SHIFT_OPEN_ELSEWHERE`, the number in the
+    /// answer's own field.
+    #[error(
+        "cashier's shift is open on register {other_fiscal_number}; request_id={request_id:02x?}"
+    )]
+    CashierShiftOpenElsewhere {
+        request_id: [u8; 16],
+        other_fiscal_number: String,
+    },
+
     /// The node mode refuses fiscalization (a hard, deterministic refusal,
     /// distinct from a normal auto-offline which is success).  → `503` carrying
     /// the PRECISE node-mode `code` (RS-3 A2 M1): `NODE_BLOCKED` / `NODE_STOP_MODE`

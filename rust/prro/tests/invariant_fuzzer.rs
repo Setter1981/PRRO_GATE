@@ -5851,6 +5851,16 @@ async fn run_harness_multi_s3(
                 bystander_docs.push((j, ctx_j.observed_doc_count().await));
             }
         }
+        // Item 5b — every register here is driven by the ONE fixture cashier, so an offline
+        // shift open is refused while another register's predicted shift is active.
+        let busy_elsewhere = pairs.iter().enumerate().any(|(j, (_, m))| {
+            j != idx
+                && !matches!(
+                    m.shift_state,
+                    ShiftState::Created | ShiftState::Closed | ShiftState::Error
+                )
+        });
+        pairs[idx].1.cashier_busy_elsewhere = busy_elsewhere;
         let class = {
             let (ctx, model) = &mut pairs[idx];
             s3_step(ctx, model, &mut s3s[idx], op, &mut st).await
@@ -10348,6 +10358,9 @@ struct RealityReg {
     model: RefModel,
     s3: slice3::S3Model,
     real: reality::RegReality,
+    /// Item 5b — before each step: the openers of the shifts active on the OTHER registers (what
+    /// production's offline open guard reads, `inline::cashier_shift_open_elsewhere`).
+    busy_elsewhere: Vec<String>,
 }
 
 /// What a reality case left: the registers (for a directed pin to inspect) and every refusal the
@@ -10440,6 +10453,7 @@ async fn reality_fixture(
             model,
             s3,
             real,
+            busy_elsewhere: Vec::new(),
         });
     }
     (regs, world, book)
@@ -10460,6 +10474,20 @@ async fn run_reality(case: &reality::RealityCase, n: usize) -> RealityRun {
                 bystanders.push((j, reg.ctx.observed_doc_count().await));
             }
         }
+        // Item 5b — the openers of the shifts active on the other registers: a register whose
+        // shift state is not CREATED / CLOSED / ERROR, opened by `opener`.
+        regs[r].busy_elsewhere = regs
+            .iter()
+            .enumerate()
+            .filter(|(j, g)| {
+                *j != r
+                    && !matches!(
+                        g.model.shift_state,
+                        ShiftState::Created | ShiftState::Closed | ShiftState::Error
+                    )
+            })
+            .filter_map(|(_, g)| g.real.opener.clone())
+            .collect();
         let plan = reality_step(
             &mut regs[r],
             &mut world,
@@ -10520,6 +10548,7 @@ async fn reality_step(
     // A request is signed with its cashier's key (the production binding's `signer_for`); the
     // drain with the primary's (production's drain signing context — the END's key).
     reg.ctx.set_sign_ctx(reality::signing_ctx(book, &who));
+    reg.model.cashier_busy_elsewhere = reg.busy_elsewhere.contains(&who);
     let plan = reality::plan(world, r, &reg.real, &reg.model, &reg.s3, op, &who);
     let label = format!("reality {op:?} on register {r} by {who} (plan {plan:?})");
     let peer = common::scripted_dps::PeerLedger::lookup(&reg.ctx.pool, reg.ctx.fn_id())
@@ -10962,10 +10991,14 @@ fn reality_a_key_busy_on_another_register_is_refused_online_and_the_register_reo
     });
 }
 
-/// The same clash offline: the gateway cannot ask, so the offline shift open by a cashier whose
-/// shift is open on register 0 is committed locally and refused at the drain — after the BEGIN
-/// (no shift yet, signed by the request's key) was accepted: the drain halts there, the shift
-/// goes to manual reconciliation, the register stops.
+/// The same clash offline. FLIPPED by #522 (item 5b) — the name now describes what the fix
+/// PREVENTS: before it, the gateway committed this offline open locally and the server refused it
+/// at the drain (`-2 "this key opens a shift on another device fn 4000000001"`, the shift in
+/// manual reconciliation, the register stopped). Now the gateway itself refuses the offline shift
+/// open of a cashier whose shift is open on register 0 (the fixture's start, opened by cashier 3
+/// through `shifts.opened_by_cashier_id` + `node_state.current_shift_id`, what the guard reads):
+/// answered `CASHIER_SHIFT_OPEN_ELSEWHERE`, nothing minted for it; the drain meets no refusal and
+/// register 1 has no shift.
 #[test]
 fn reality_a_key_busy_on_another_register_is_refused_at_the_drain_offline() {
     use reality::{RKind, Who};
@@ -10981,13 +11014,21 @@ fn reality_a_key_busy_on_another_register_is_refused_at_the_drain_offline() {
         );
         let run = run_reality(&case, 2).await;
         assert_eq!(
-            run.refusals,
-            vec!["-2:this key opens a shift on another device fn 4000000001".to_string()]
+            run.plans[1], "refused: the cashier's shift is open elsewhere",
+            "the offline open is the gateway's own refusal (plans {:?})",
+            run.plans
         );
-        assert_eq!(
-            run.regs[1].ctx.read_shift_state().await,
-            ShiftState::RequiresManualReconciliation
+        assert!(
+            run.refusals.is_empty(),
+            "no server refusal at the drain: {:?}",
+            run.refusals
         );
+        let ledger = reality_ledger(&run.regs[1].ctx).await;
+        assert!(
+            ledger.iter().all(|(t, _)| t != "SHIFT_OPEN"),
+            "the refused open minted nothing: {ledger:?}"
+        );
+        assert_eq!(run.regs[1].ctx.read_shift_state().await, ShiftState::Closed);
     });
 }
 

@@ -873,6 +873,24 @@ pub async fn handle_command(
                     "SIGN_FAILED",
                     "signing the receipt failed".to_string(),
                 ),
+                // The same warning, decided locally for an OFFLINE shift open.
+                FiscalError::CashierShiftOpenElsewhere {
+                    other_fiscal_number,
+                    ..
+                } => {
+                    let mut resp = err(
+                        &rid_hex,
+                        "CASHIER_SHIFT_OPEN_ELSEWHERE",
+                        format!(
+                            "shift open refused locally (offline): the cashier's shift is open \
+                             on register {other_fiscal_number}"
+                        ),
+                    );
+                    if let IngressBody::Error(e) = &mut resp.body {
+                        e.other_fiscal_number = Some(other_fiscal_number);
+                    }
+                    resp
+                }
                 FiscalError::DpsRejected { server_refusal, .. } => match server_refusal {
                     // The cashier's shift is open on another register — a warning for
                     // the operator with that register's number as its own field.

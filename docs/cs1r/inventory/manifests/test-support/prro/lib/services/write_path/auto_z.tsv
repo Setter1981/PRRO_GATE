@@ -1,1 +1,2 @@
 test-support	prro	prro	services::write_path::auto_z::tests::auto_z_key_and_request_id_are_distinct_per_shift	false
+test-support	prro	prro	services::write_path::auto_z::tests::fiscal_error_code_maps_every_variant_like_code_of	false

@@ -239,6 +239,7 @@ pub(crate) fn code_of(e: &FiscalError) -> &'static str {
         | FiscalError::Internal { code, .. } => code,
         FiscalError::ShiftNotOpen { .. } => "NO_OPEN_SHIFT",
         FiscalError::DpsRejected { .. } => "FISCAL_REJECTED",
+        FiscalError::CashierShiftOpenElsewhere { .. } => "CASHIER_SHIFT_OPEN_ELSEWHERE",
         FiscalError::SignFailure { .. } => "SIGN_FAILED",
         FiscalError::ZSurfaceNotReady { .. } => "Z_SURFACE_NOT_READY",
         FiscalError::NotImplemented { .. } => "NOT_IMPLEMENTED",
