@@ -364,6 +364,11 @@ async fn the_settings_page_shows_and_changes_the_mode_and_audits_it() {
     assert_eq!(second["mode"], "reset");
     assert_eq!(second["previous"], "carry");
     assert_eq!(second["previous_set"], true);
+    // The register's journal names the event in words.
+    assert_eq!(
+        prro::admin_ui::glossary::audit_event(EVENT),
+        Some("змінено залишок готівки між змінами")
+    );
 }
 
 /// The service function's refusals: an empty or unknown register writes nothing.
