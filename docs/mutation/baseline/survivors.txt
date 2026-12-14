@@ -168,3 +168,5 @@ prro/src/services/print_view.rs:888:44: replace || with && in sections
 prro/src/cashier_keys.rs:581:46: replace < with <= in switch_all_due
 prro/src/db/repositories/delivery_reservation.rs:677:9: replace ResendPermit::document_id -> DocumentId with Default::default()
 prro/src/transports/dps/doc_summary.rs:80:13: replace < with <= in parse_attrs
+prro/src/services/cash_ledger.rs:183:46: replace > with >= in aggregate_shift_cash
+prro/src/services/cash_ledger.rs:340:46: replace > with >= in aggregate_shift_cash_tx

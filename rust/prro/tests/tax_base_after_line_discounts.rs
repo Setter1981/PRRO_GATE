@@ -498,11 +498,13 @@ async fn a_sale_is_underpaid_only_against_what_is_owed_after_the_discount() {
     .await
     .expect("a discounted sale paid at its price is not underpaid");
 
-    // One kopeck short of the discounted price: refused, and the refusal names the price owed.
-    let err =
-        convert_to_signer_payload(&receipt("SELL", "DISCOUNT", 2000, 9999), FN, &main, &secure)
-            .await
-            .expect_err("underpaid");
+    // One kopeck short of the discounted price (declared at that price — a declared total
+    // must be what is owed): refused, and the refusal names the price owed.
+    let mut short = receipt("SELL", "DISCOUNT", 2000, 9999);
+    short.payload.totals.sale_kopecks = 10_000;
+    let err = convert_to_signer_payload(&short, FN, &main, &secure)
+        .await
+        .expect_err("underpaid");
     assert!(
         matches!(
             err,
@@ -515,10 +517,11 @@ async fn a_sale_is_underpaid_only_against_what_is_owed_after_the_discount() {
     );
 
     // 120.00 plus 24.00, paid 120.00: the surcharge is owed too.
-    let err =
-        convert_to_signer_payload(&receipt("SELL", "MARKUP", 2400, 12000), FN, &main, &secure)
-            .await
-            .expect_err("the markup is not paid");
+    let mut short = receipt("SELL", "MARKUP", 2400, 12000);
+    short.payload.totals.sale_kopecks = 14_400;
+    let err = convert_to_signer_payload(&short, FN, &main, &secure)
+        .await
+        .expect_err("the markup is not paid");
     assert!(
         matches!(
             err,
