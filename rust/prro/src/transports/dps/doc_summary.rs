@@ -93,7 +93,7 @@ fn parse_attrs(s: &str) -> Vec<(String, String)> {
             break;
         }
         i += 1;
-        while i <= chars.len() && chars[i].is_whitespace() {
+        while i < chars.len() && chars[i].is_whitespace() {
             i += 1;
         }
         if i >= chars.len() || (chars[i] != '\'' && chars[i] != '"') {
