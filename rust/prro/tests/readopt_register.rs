@@ -145,10 +145,9 @@ fn hex(bytes: &[u8]) -> String {
 
 /// The other program's Z report No. `z_no`, as it writes it.
 fn other_z(z_no: u32) -> Vec<u8> {
-    let mut xml = format!(
-        "<?xml version='1.0' encoding='windows-1251'?><RQ V ='1'><DAT FN='{FN}' TN='"
-    )
-    .into_bytes();
+    let mut xml =
+        format!("<?xml version='1.0' encoding='windows-1251'?><RQ V ='1'><DAT FN='{FN}' TN='")
+            .into_bytes();
     xml.extend_from_slice(&[0xCF, 0xCD, b' ']);
     xml.extend_from_slice(
         format!(
@@ -712,7 +711,10 @@ async fn the_rehearsal_a_register_worked_elsewhere_is_taken_back() {
     let (adopted, outcome) = stand.adopted(None).await;
     assert_eq!(adopted.dps_last_chk_id, FOREIGN_ID);
     assert_eq!(adopted.adopted_seed, sha(&foreign));
-    assert_eq!(adopted.previous_seed.map(|s| s.to_vec()), Some(our_z_hash.clone()));
+    assert_eq!(
+        adopted.previous_seed.map(|s| s.to_vec()),
+        Some(our_z_hash.clone())
+    );
     assert!(adopted.witness_written);
     assert!(adopted.block_lifted);
     assert_eq!(
@@ -733,7 +735,11 @@ async fn the_rehearsal_a_register_worked_elsewhere_is_taken_back() {
         vec![(4, sha(&foreign).to_vec(), "ADOPTED".to_string())],
         "the witness above every document here"
     );
-    assert_eq!(stand.docs().await, ours_before, "the history here untouched");
+    assert_eq!(
+        stand.docs().await,
+        ours_before,
+        "the history here untouched"
+    );
     let rows = stand.rows("REGISTER_ADOPTED_FROM_TAX_SERVICE").await;
     assert_eq!(rows.len(), 1, "{rows:?}");
     let (severity, actor, p) = &rows[0];
@@ -794,7 +800,11 @@ async fn the_rehearsal_a_register_worked_elsewhere_is_taken_back() {
     .fetch_all(stand.pool())
     .await
     .unwrap();
-    assert_eq!(z_numbers, vec![1, 4], "our Z No. 1, then No. 4 after the other's No. 3");
+    assert_eq!(
+        z_numbers,
+        vec![1, 4],
+        "our Z No. 1, then No. 4 after the other's No. 3"
+    );
     assert_eq!(stand.sends.load(Ordering::SeqCst), 6, "nothing refused");
     stand.scan_clean("after the Z").await;
 
@@ -904,7 +914,11 @@ async fn without_the_consent_a_register_with_history_is_refused() {
 
     stand.answers(false, true);
     let report = stand.dry_run(false).await;
-    refuses(&report, "history (here)", "ADOPT_LEDGER_HAS_ISSUED_DOCUMENTS");
+    refuses(
+        &report,
+        "history (here)",
+        "ADOPT_LEDGER_HAS_ISSUED_DOCUMENTS",
+    );
     assert_eq!(
         report.verdict,
         DryRunVerdict::WouldRefuse(vec!["ADOPT_LEDGER_HAS_ISSUED_DOCUMENTS"])
@@ -939,7 +953,14 @@ async fn refused_while_an_offline_session_is_open_here() {
     let result = stand.adopt(true, None).await;
 
     assert_eq!(stand.asked(), asked, "nothing asked");
-    assert_refused(&stand, result, "ADOPT_OFFLINE_SESSION_OPEN", &seed, "BLOCKED").await;
+    assert_refused(
+        &stand,
+        result,
+        "ADOPT_OFFLINE_SESSION_OPEN",
+        &seed,
+        "BLOCKED",
+    )
+    .await;
 }
 
 /// A document issued offline here and not delivered: refused, nothing asked.

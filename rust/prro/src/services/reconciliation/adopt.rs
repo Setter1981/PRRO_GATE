@@ -1929,9 +1929,9 @@ pub async fn dry_run(
                 checks.push(line(
                     "lastChk",
                     match &history {
-                        Some(h) => {
-                            CheckOutcome::WouldRefuse(Refused::NoDocumentOnServer { issued: h.issued })
-                        }
+                        Some(h) => CheckOutcome::WouldRefuse(Refused::NoDocumentOnServer {
+                            issued: h.issued,
+                        }),
                         None => {
                             CheckOutcome::Ok("no document of this register (genesis)".to_string())
                         }
@@ -2200,7 +2200,10 @@ pub struct Readoption {
 /// block event is the tip guard's on a MISMATCH. The local checks are the action's own
 /// (`Local::evaluate`, with the consent the page's confirmation gives). Read-only; the
 /// register's documents are read only for such a register.
-pub async fn readoption(pool: &SqlitePool, fiscal_number: &str) -> sqlx::Result<Option<Readoption>> {
+pub async fn readoption(
+    pool: &SqlitePool,
+    fiscal_number: &str,
+) -> sqlx::Result<Option<Readoption>> {
     let mode: Option<String> =
         sqlx::query_scalar("SELECT mode FROM node_state WHERE fiscal_number = ?")
             .bind(fiscal_number)

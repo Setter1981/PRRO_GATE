@@ -257,11 +257,11 @@ async fn render(
         Err(e) => return internal_error("audit_log", &e),
     };
     // A register the start's tip guard blocked on a mismatch (`None` otherwise).
-    let readopt = match crate::services::reconciliation::adopt::readoption(pool, fiscal_number).await
-    {
-        Ok(r) => r,
-        Err(e) => return internal_error("adopt-register", &e),
-    };
+    let readopt =
+        match crate::services::reconciliation::adopt::readoption(pool, fiscal_number).await {
+            Ok(r) => r,
+            Err(e) => return internal_error("adopt-register", &e),
+        };
     let f = esc(fiscal_number);
     let csrf = csrf_field(sess);
     let base = format!("/kasa/{f}/obsluhovuvannia");
@@ -574,9 +574,7 @@ fn request_from_form(
             next_z_number: opt("next_z_number"),
             dry_run: false,
             // «Прийняти касу заново» (and its confirmation) carries the consent.
-            resume_after_other_program: form
-                .get("resume_after_other_program")
-                .map(String::as_str)
+            resume_after_other_program: form.get("resume_after_other_program").map(String::as_str)
                 == Some("1"),
         },
         _ => return None,
@@ -1109,16 +1107,18 @@ fn refusal_text(e: &AdminError) -> String {
 }
 
 /// Why the register was not adopted, in plain words.
-pub(super) fn adopt_refusal_text(refusal: &crate::services::reconciliation::adopt::Refused) -> String {
+pub(super) fn adopt_refusal_text(
+    refusal: &crate::services::reconciliation::adopt::Refused,
+) -> String {
     use crate::services::reconciliation::adopt::Refused as R;
     match refusal {
         R::OfflineBacklog { count, .. } => format!(
             "Офлайн-документи ще не дійшли до ДПС ({count}) — спершу поверніть касу онлайн і \
              дочекайтеся їх передачі."
         ),
-        R::ManualReconciliation { count, .. } => format!(
-            "Документи чекають ручної звірки ({count}) — спершу ухваліть рішення щодо них."
-        ),
+        R::ManualReconciliation { count, .. } => {
+            format!("Документи чекають ручної звірки ({count}) — спершу ухваліть рішення щодо них.")
+        }
         R::NoDocumentOnServer { issued } => format!(
             "У ДПС немає жодного документа цієї каси, хоча шлюз їх видавав ({issued}) — \
              перевірте адресу ДПС (тестова чи робоча) і номер каси. Нічого не змінено."

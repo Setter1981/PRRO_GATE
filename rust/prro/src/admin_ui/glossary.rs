@@ -292,8 +292,9 @@ pub fn event_details(event: &str, payload: Option<&str>) -> Option<String> {
             "у ДПС немає жодного документа каси, у шлюзі останній — {}",
             id("expected_server_fiscal_no")
         ),
-        "MALFORMED_TAIL" => "останній надісланий документ шлюза не має фіскального номера ДПС"
-            .to_string(),
+        "MALFORMED_TAIL" => {
+            "останній надісланий документ шлюза не має фіскального номера ДПС".to_string()
+        }
         _ => return None,
     })
 }
@@ -378,7 +379,10 @@ mod tests {
             document_event(event, Some(false)),
             Some("ДПС підтвердила документ")
         );
-        assert_eq!(document_event(event, None), Some("ДПС підтвердила документ"));
+        assert_eq!(
+            document_event(event, None),
+            Some("ДПС підтвердила документ")
+        );
         assert_eq!(audit_event(event), Some("ДПС підтвердила документ"));
         // Any other event reads as the glossary says, whatever the origin.
         assert_eq!(
@@ -414,7 +418,10 @@ mod tests {
             event_details("TIP_GUARD_STALE_LEDGER", Some(r#"{"divergence":"NEW"}"#)),
             None
         );
-        assert_eq!(event_details("TIP_GUARD_STALE_LEDGER", Some("not json")), None);
+        assert_eq!(
+            event_details("TIP_GUARD_STALE_LEDGER", Some("not json")),
+            None
+        );
         assert_eq!(event_details("TIP_GUARD_STALE_LEDGER", None), None);
         assert_eq!(event_details("TIP_GUARD_OK", Some(mismatch)), None);
     }
