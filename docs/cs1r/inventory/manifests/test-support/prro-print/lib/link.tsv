@@ -1,0 +1,9 @@
+test-support	prro-print	prro-print	link::tests::a_garbled_value_cannot_break_the_query	false
+test-support	prro-print	prro-print	link::tests::midnight_is_0000_and_the_date_is_the_documents_own	false
+test-support	prro-print	prro-print	link::tests::offline_link_carries_the_offline_number_and_the_mac	false
+test-support	prro-print	prro-print	link::tests::offline_link_without_a_hash_has_no_mac	false
+test-support	prro-print	prro-print	link::tests::online_link_has_no_mac_even_when_the_hash_is_known	false
+test-support	prro-print	prro-print	link::tests::sum_keeps_kopecks_and_has_no_thousands_separator	false
+test-support	prro-print	prro-print	link::tests::the_mac_flag_adds_mac_to_an_online_link	false
+test-support	prro-print	prro-print	link::tests::the_r1_defaults_are_the_laws_template	false
+test-support	prro-print	prro-print	link::tests::the_time_constant_switches_to_seconds	false

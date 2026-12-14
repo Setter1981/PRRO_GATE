@@ -9,20 +9,26 @@ Sharded, a PR touches only the shards of the test binaries and test source files
 
   docs/cs1r/inventory/manifests/<profile>/<binary-id, '::' written as '/'>.tsv
       one shard per (profile, nextest test binary) holding every identity row of that
-      binary, sorted. `prro` (the lib unit tests) -> manifests/test-support/prro.tsv;
-      `prro::held_send_auto_accept` -> manifests/test-support/prro/held_send_auto_accept.tsv;
-      `prro_sidecar::bin/prro_sidecar` -> manifests/test-support/prro_sidecar/bin/prro_sidecar.tsv
+      binary, sorted: `prro::held_send_auto_accept` ->
+      manifests/test-support/prro/held_send_auto_accept.tsv; `prro_sidecar::bin/prro_sidecar`
+      -> manifests/test-support/prro_sidecar/bin/prro_sidecar.tsv.
+  docs/cs1r/inventory/manifests/<profile>/<package>/lib/<module file path>.tsv
+      a crate's LIB unit tests, one shard per module FILE (see `row_shard_key`):
+      `prro`'s `services::write_path::inline::tests::*` -> prro/lib/services/write_path/inline.tsv;
+      tests at the crate root -> prro/lib/_root.tsv.
   docs/cs1r/inventory/sources/<repo-relative path>.sha256
-      one shard per source test file: its single `sha256<TAB>path` line.
+      one shard per source test file: its single `<mark><TAB>path` line — the sha256 for a
+      test file under rust/<crate>/tests/, `presence-only` for a production file under
+      rust/<crate>/src/ (why: source_inventory.content_mark).
   docs/cs1r/inventory/superseded_removals.tsv
       the hand-kept supersession registry (not generated, not sharded).
 
-The controls run on the WHOLE set. A profile's shards concatenated and sorted by the whole row
-(Python string order) are byte-for-byte the old flat manifest; the source shards concatenated
-and sorted by path are byte-for-byte the old `source_files.sha256` (`cat-manifest` /
-`cat-sources` print exactly that). On top, the shard LAYOUT must be exactly what the mint
-writes — no stray, misplaced or hand-edited shard. NO aggregate file (index, count, total
-hash) is committed: an aggregate is rewritten by every PR and would bring the conflicts back.
+The controls run on the WHOLE set: a profile's shards concatenated and sorted by the whole row
+(Python string order) form the flat manifest, the source shards concatenated and sorted by path
+the flat source inventory (`cat-manifest` / `cat-sources` print exactly that). On top, the shard
+LAYOUT must be exactly what the mint writes — no stray, misplaced or hand-edited shard. NO
+aggregate file (index, count, total hash) is committed: an aggregate is rewritten by every PR
+and would bring the conflicts back.
 
 Subcommands (run from the repo root; the gate and the mint call them):
   mint-manifest <profile>  < nextest-list.json   rewrite manifests/<profile>/ from a listing
@@ -82,17 +88,39 @@ def _rel(name: str, segments: list[str]) -> str:
     return "/".join(segments)
 
 
-def manifest_shard(binary_id: str) -> str:
-    return _rel(binary_id, binary_id.replace("::", "/").split("/")) + ".tsv"
+# A test-only module: where a test's module path stops naming its SOURCE FILE.
+TEST_MODULE = re.compile(r"tests?|.+_tests?")
+
+
+def row_shard_key(row: str) -> tuple[str, tuple[str, ...] | None]:
+    """(binary-id, module) — the shard a row lives in. `module` is None for an integration
+    test / bin binary (one shard per binary); for a crate's LIB unit tests (binary-id = the
+    package name, no '::') it is the test's module path cut at its first test-only module,
+    i.e. the module FILE the test sits in — so two PRs adding unit tests in different
+    modules touch different shards: `services::write_path::inline::tests::x` -> module
+    ('services', 'write_path', 'inline'); a test at the crate root -> ()."""
+    fields = row.split("\t")
+    binary = fields[2] if len(fields) > 2 else ""
+    if "::" in binary or len(fields) < 4:
+        return binary, None
+    segs = fields[3].split("::")[:-1]
+    for i, seg in enumerate(segs):
+        if TEST_MODULE.fullmatch(seg):
+            segs = segs[:i]
+            break
+    return binary, tuple(segs)
+
+
+def manifest_shard(key: tuple[str, tuple[str, ...] | None]) -> str:
+    binary, module = key
+    segs = binary.replace("::", "/").split("/")
+    if module is not None:
+        segs += ["lib", *(module or ("_root",))]
+    return _rel(binary, segs) + ".tsv"
 
 
 def source_shard(path: str) -> str:
     return _rel(path, path.split("/")) + ".sha256"
-
-
-def row_binary(row: str) -> str:
-    fields = row.split("\t")
-    return fields[2] if len(fields) > 2 else ""
 
 
 def source_path(line: str) -> str:
@@ -120,7 +148,7 @@ def _shard(lines, key_of, name_of, sort_key) -> dict[str, str]:
 
 
 def manifest_files(rows: list[str]) -> dict[str, str]:
-    return _shard(rows, row_binary, manifest_shard, lambda r: r)
+    return _shard(rows, row_shard_key, manifest_shard, lambda r: r)
 
 
 def source_files(lines: list[str]) -> dict[str, str]:

@@ -1,0 +1,2 @@
+test-support	prro	prro	operator_actions::tests::hex_with_a_multibyte_character_is_refused_not_a_panic	false
+test-support	prro	prro	operator_actions::tests::the_request_round_trips_with_the_command_name	false

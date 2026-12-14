@@ -1,0 +1,6 @@
+test-support	prro	prro	admin_ui::diagnostics::tests::every_kind_of_tax_service_error_has_its_own_words	false
+test-support	prro	prro	admin_ui::diagnostics::tests::every_offline_session_state_has_its_own_words	false
+test-support	prro	prro	admin_ui::diagnostics::tests::the_backup_lines_say_what_is_set	false
+test-support	prro	prro	admin_ui::diagnostics::tests::the_clock_line_counts_the_checks_without_an_answer	false
+test-support	prro	prro	admin_ui::diagnostics::tests::the_clock_line_names_the_direction_of_a_wrong_clock	false
+test-support	prro	prro	admin_ui::diagnostics::tests::the_clock_line_rounds_the_skew_to_whole_seconds	false

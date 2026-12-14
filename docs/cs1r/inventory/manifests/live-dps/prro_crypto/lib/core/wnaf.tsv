@@ -1,0 +1,7 @@
+live-dps	prro_crypto	prro_crypto	core::wnaf::tests::test_mul_wnaf_full_scalar	false
+live-dps	prro_crypto	prro_crypto	core::wnaf::tests::test_mul_wnaf_matches_naive_small	false
+live-dps	prro_crypto	prro_crypto	core::wnaf::tests::test_wnaf_no_adjacent_nonzero_w4	false
+live-dps	prro_crypto	prro_crypto	core::wnaf::tests::test_wnaf_one	false
+live-dps	prro_crypto	prro_crypto	core::wnaf::tests::test_wnaf_reconstruction_random	false
+live-dps	prro_crypto	prro_crypto	core::wnaf::tests::test_wnaf_small	false
+live-dps	prro_crypto	prro_crypto	core::wnaf::tests::test_wnaf_zero	false

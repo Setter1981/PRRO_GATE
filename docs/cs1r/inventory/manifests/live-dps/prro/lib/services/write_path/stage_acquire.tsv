@@ -1,0 +1,2 @@
+live-dps	prro	prro	services::write_path::stage_acquire::channel_aware_matrix_tests::check_shift_guard_matches_oracle_for_all_162_cells	false
+live-dps	prro	prro	services::write_path::stage_acquire::channel_aware_matrix_tests::matrix_constants_have_exactly_expected_arity	false

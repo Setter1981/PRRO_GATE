@@ -1,0 +1,1 @@
+test-support	prro	prro	runtime::registry_reload::tests::a_known_register_without_a_binding_in_force_stays_parked	false

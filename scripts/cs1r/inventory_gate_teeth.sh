@@ -15,7 +15,9 @@
 # on an unregistered removal: its registry rows named module `prro` while the
 # fixture's binary is `prro::alpha`.)
 #
-# Test names in a set: `name` is active, `name!` is `#[ignore]`d.
+# Test names in a set: `name` is active, `name!` is `#[ignore]`d; `lib:mod::path::name` is a
+# unit test of the `prro` LIB binary (sharded per module file), anything else is in the
+# integration binary `prro::alpha`.
 #
 # Run: scripts/cs1r/inventory_gate_teeth.sh   (from anywhere in the repo; no cargo)
 set -euo pipefail
@@ -27,14 +29,19 @@ INV=docs/cs1r/inventory
 
 # JSON for `cargo nextest list --message-format json` from a space-separated test list.
 json_of() {
-  local names="$1" tc="" n ig
+  local names="$1" tc="" lc="" n ig
   for n in $names; do
     ig=false
     case "$n" in *!) ig=true; n="${n%!}" ;; esac
-    tc="$tc\"$n\":{\"ignored\":$ig},"
+    case "$n" in
+      lib:*) lc="$lc\"${n#lib:}\":{\"ignored\":$ig}," ;;
+      *)     tc="$tc\"$n\":{\"ignored\":$ig}," ;;
+    esac
   done
   tc="${tc%,}"
-  printf '{"rust-suites":{"prro::alpha":{"package-name":"prro","binary-id":"prro::alpha","testcases":{%s}}}}' "$tc"
+  lc="${lc%,}"
+  printf '{"rust-suites":{"prro::alpha":{"package-name":"prro","binary-id":"prro::alpha","testcases":{%s}},' "$tc"
+  printf '"prro":{"package-name":"prro","binary-id":"prro","testcases":{%s}}}}' "$lc"
 }
 
 mint() { # mint <json>: the real mint, into the fixture's working tree
@@ -62,6 +69,27 @@ post_head_source_hash_drift() {
 }
 post_head_misplaced_shard() {
   mv "$INV/manifests/test-support/prro/alpha.tsv" "$INV/manifests/test-support/prro/beta.tsv"
+}
+post_head_unrecorded_src_file() { # a NEW production file with inline tests, not minted
+  mkdir -p rust/prro/src
+  printf '#[cfg(test)]\nmod tests {\n    #[test]\n    fn t() {}\n}\n' > rust/prro/src/unrecorded.rs
+}
+post_base_edited_src_file() { # a recorded production file, edited after the head mint
+  mkdir -p rust/prro/src
+  printf 'pub fn hot() {}\n#[cfg(test)]\nmod tests {}\n' > rust/prro/src/hot.rs
+  python3 scripts/cs1r/inventory.py mint-sources > /dev/null
+}
+post_head_edited_src_file() {
+  printf 'pub fn another_pr_edited_this() {}\n' >> rust/prro/src/hot.rs
+}
+post_head_stale_lib_mint() { # unit tests changed, the manifests NOT re-minted
+  python3 scripts/cs1r/inventory.py mint-manifest test-support < base.json > /dev/null
+  python3 scripts/cs1r/inventory.py mint-manifest live-dps < base.json > /dev/null
+}
+post_head_lib_single_shard() { # the pre-module layout: all lib rows in one prro.tsv
+  cat "$INV"/manifests/test-support/prro/lib/svc/inline.tsv "$INV"/manifests/test-support/prro/lib/net.tsv \
+    > "$INV/manifests/test-support/prro.tsv"
+  rm -rf "$INV/manifests/test-support/prro/lib"
 }
 post_base_legacy_base() { # the base predates the sharding: legacy flat files only
   python3 scripts/cs1r/inventory.py cat-manifest test-support > "$INV/manifest.test-support.tsv"
@@ -169,6 +197,33 @@ run_case "T14 base in the legacy flat layout, unregistered removal -> RED" 1 "NO
 
 run_case "T15 NEW self-replacing row for an unchanged test -> RED" 1 "naming a test that still EXISTS in the PR" \
   "keep_a keep_b" "keep_a keep_b" "$(reg_row keep_b keep_b)" "$EMPTY"
+
+# ── production source files: presence only; lib unit tests: one shard per module file ──
+run_case "T16 new src file with inline tests, not recorded -> RED" 1 \
+  "NEW source test file not in committed manifest — add it in this PR: rust/prro/src/unrecorded.rs" \
+  "keep_a" "keep_a" "$EMPTY" "$EMPTY" unrecorded_src_file
+
+# What lets two PRs edit one hot production file: its shard records presence, not content.
+run_case "T17 recorded src file edited after the mint -> PASS" 0 "$PASSED" \
+  "keep_a" "keep_a" "$EMPTY" "$EMPTY" edited_src_file
+
+# ...and why that loses nothing: a src file's TESTS are pinned row by row by control (1).
+run_case "T18 unit test added in a src file, manifests not re-minted -> RED (control 1)" 1 \
+  $'+test-support\tprro\tprro\tsvc::inline::tests::new_unit\tfalse' \
+  "keep_a lib:svc::inline::tests::a lib:svc::inline::tests::new_unit" "keep_a lib:svc::inline::tests::a" \
+  "$EMPTY" "$EMPTY" stale_lib_mint
+
+run_case "T19 lib unit test removed without registration -> RED" 1 $'prro\tsvc::inline::tests::old_unit' \
+  "keep_a lib:svc::inline::tests::a" "keep_a lib:svc::inline::tests::a lib:svc::inline::tests::old_unit" \
+  "$EMPTY" "$EMPTY"
+
+run_case "T20 lib tests of two module files -> two shards + the integration one" 0 "live == committed (3 tests in 3 shards)" \
+  "keep_a lib:svc::inline::tests::a lib:net::tests::b" "keep_a lib:svc::inline::tests::a lib:net::tests::b" \
+  "$EMPTY" "$EMPTY"
+
+run_case "T21 lib rows in one prro.tsv (the pre-module layout) -> RED" 1 "manifest shard layout != mint (test-support)" \
+  "keep_a lib:svc::inline::tests::a lib:net::tests::b" "keep_a lib:svc::inline::tests::a lib:net::tests::b" \
+  "$EMPTY" "$EMPTY" lib_single_shard
 
 echo "── teeth: $PASS passed, $FAILED failed ──"
 [ "$FAILED" -eq 0 ]

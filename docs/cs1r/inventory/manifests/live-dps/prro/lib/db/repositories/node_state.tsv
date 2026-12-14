@@ -1,0 +1,4 @@
+live-dps	prro	prro	db::repositories::node_state::tests::decode_exact_32_is_ok_some	false
+live-dps	prro	prro	db::repositories::node_state::tests::decode_none_is_ok_none	false
+live-dps	prro	prro	db::repositories::node_state::tests::decode_too_long_fails_closed	false
+live-dps	prro	prro	db::repositories::node_state::tests::decode_too_short_fails_closed	false

@@ -1,0 +1,13 @@
+test-support	maria304_driver	maria304_driver	wire::llv::tests::display_trait_matches_to_wire	false
+test-support	maria304_driver	maria304_driver	wire::llv::tests::empty_string_encodes_as_zero_length	false
+test-support	maria304_driver	maria304_driver	wire::llv::tests::equality_follows_content	false
+test-support	maria304_driver	maria304_driver	wire::llv::tests::from_opt_none_is_null	false
+test-support	maria304_driver	maria304_driver	wire::llv::tests::from_opt_some_validates_length	false
+test-support	maria304_driver	maria304_driver	wire::llv::tests::len_2_digit_is_padded_for_all_lengths_1_to_9	false
+test-support	maria304_driver	maria304_driver	wire::llv::tests::length_100_is_rejected	false
+test-support	maria304_driver	maria304_driver	wire::llv::tests::length_is_zero_padded	false
+test-support	maria304_driver	maria304_driver	wire::llv::tests::max_length_99_is_accepted	false
+test-support	maria304_driver	maria304_driver	wire::llv::tests::null_encodes_as_double_zero	false
+test-support	maria304_driver	maria304_driver	wire::llv::tests::only_fallible_constructors_exist	false
+test-support	maria304_driver	maria304_driver	wire::llv::tests::psd_slip_composite_matches_reference	false
+test-support	maria304_driver	maria304_driver	wire::llv::tests::short_string_is_prefixed_with_two_digit_length	false
