@@ -406,9 +406,9 @@ async fn each_active_state_of_the_other_shift_refuses_and_the_inactive_ones_do_n
     for state in active {
         let g = gateway(CASHIER).await;
         assert_eq!(
-        drive(&g, FN_B, CASHIER, "SHIFT_OPEN", "b-open").await.code,
-        "ACK"
-    );
+            drive(&g, FN_B, CASHIER, "SHIFT_OPEN", "b-open").await.code,
+            "ACK"
+        );
         set_b_shift_state(g.app.db(), state).await;
         a_offline(&g).await;
         let refused = drive(&g, FN_A, CASHIER, "SHIFT_OPEN", "a-open").await;
@@ -420,9 +420,9 @@ async fn each_active_state_of_the_other_shift_refuses_and_the_inactive_ones_do_n
     for state in ["CREATED", "CLOSED", "ERROR"] {
         let g = gateway(CASHIER).await;
         assert_eq!(
-        drive(&g, FN_B, CASHIER, "SHIFT_OPEN", "b-open").await.code,
-        "ACK"
-    );
+            drive(&g, FN_B, CASHIER, "SHIFT_OPEN", "b-open").await.code,
+            "ACK"
+        );
         set_b_shift_state(g.app.db(), state).await;
         a_offline(&g).await;
         let opened = drive(&g, FN_A, CASHIER, "SHIFT_OPEN", "a-open").await;
