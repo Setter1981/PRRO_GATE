@@ -101,7 +101,12 @@ async fn upgrade_from_050_reads_existing_shifts_as_carry_and_the_register_as_res
     );
 
     // The CHECKs: only CARRY / RESET, in both places.
-    for (mode, ok) in [("CARRY", true), ("RESET", true), ("carry", false), ("KEEP", false)] {
+    for (mode, ok) in [
+        ("CARRY", true),
+        ("RESET", true),
+        ("carry", false),
+        ("KEEP", false),
+    ] {
         let r = sqlx::query(
             "INSERT OR REPLACE INTO cash_carry_settings (fiscal_number, mode, updated_at) \
              VALUES (?, ?, '2026-12-14T00:00:00Z')",
