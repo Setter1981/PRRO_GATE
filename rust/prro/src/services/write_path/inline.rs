@@ -1901,12 +1901,7 @@ async fn cashier_shift_open_elsewhere(
         Ok(None) => return Ok(None),
         Err(e) => return Err(internal("node_state", &e)),
     };
-    if !matches!(ns.mode, NodeMode::Offline | NodeMode::GoingOffline)
-        || !matches!(
-            ns.shift_state,
-            ShiftState::Created | ShiftState::Closed | ShiftState::Error
-        )
-    {
+    if !matches!(ns.mode, NodeMode::Offline | NodeMode::GoingOffline) {
         return Ok(None);
     }
     // ordering-justified: `fiscal_number` is node_state's key — a total order.
