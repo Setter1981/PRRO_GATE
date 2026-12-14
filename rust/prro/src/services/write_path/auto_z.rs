@@ -401,8 +401,6 @@ pub async fn run_auto_z_if_over_limit(
 /// `inline_map::code_of`, re-derived here to avoid widening that crate-private
 /// helper's visibility for this observability-only use).
 fn fiscal_error_code(e: &FiscalError) -> String {
-    #[allow(unreachable_code)]
-    return "xyzzy".into();
     match e {
         FiscalError::ShiftGuardRefused { code, .. }
         | FiscalError::OfflineRefused { code, .. }
