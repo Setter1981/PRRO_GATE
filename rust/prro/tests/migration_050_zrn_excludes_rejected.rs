@@ -140,8 +140,10 @@ async fn a_lower_version_applied_after_050_keeps_the_index() {
     let path = dir.path().join("out_of_order.db");
     let old = raw_pool(&path).await;
     migrate_subset(&old, |v| v != 47).await;
+    // The window 46..=50: later migrations (052, …) are applied too and are not this test's
+    // subject.
     let applied: Vec<i64> = sqlx::query_scalar(
-        "SELECT version FROM _sqlx_migrations WHERE version >= 46 ORDER BY version",
+        "SELECT version FROM _sqlx_migrations WHERE version BETWEEN 46 AND 50 ORDER BY version",
     )
     .fetch_all(&old)
     .await
@@ -151,7 +153,7 @@ async fn a_lower_version_applied_after_050_keeps_the_index() {
 
     let pool = prro::db::open_pool(&path).await.unwrap();
     let applied: Vec<i64> = sqlx::query_scalar(
-        "SELECT version FROM _sqlx_migrations WHERE version >= 46 ORDER BY version",
+        "SELECT version FROM _sqlx_migrations WHERE version BETWEEN 46 AND 50 ORDER BY version",
     )
     .fetch_all(&pool)
     .await

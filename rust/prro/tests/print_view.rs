@@ -831,6 +831,16 @@ fn card_advance() -> Value {
 #[tokio::test]
 async fn a_report_prints_a_section_and_a_tax_row_only_where_there_was_turnover() {
     let s = stand_with(false).await;
+    // Migration 052: shift 2's cash return is paid from the drawer CARRIED from shift 1 — a
+    // register setting whose default (RESET) would open shift 2 with 0.
+    prro::admin_w4_z0::set_cash_carry_by(
+        s.db(),
+        FN,
+        prro::db::repositories::cash_carry_settings::CashCarryMode::Carry,
+        None,
+    )
+    .await
+    .expect("the register carries its drawer");
     answer(
         &s,
         &command("SHIFT_OPEN", "open-1", Value::Null, totals_only(0, 0)),

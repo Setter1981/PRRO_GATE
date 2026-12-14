@@ -397,6 +397,10 @@ pub fn router(state: AdminUiState) -> Router {
             "/kasa/:fn/nalashtuvannia/z-za-rozkladom",
             post(settings::scheduled_z_post),
         )
+        .route(
+            "/kasa/:fn/nalashtuvannia/zalyshok-hotivky",
+            post(settings::cash_carry_post),
+        )
         .route("/kasa/:fn/nalashtuvannia/podatky", post(settings::tax_add))
         .route(
             "/kasa/:fn/nalashtuvannia/podatky/:tx",

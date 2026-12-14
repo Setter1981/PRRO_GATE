@@ -428,6 +428,28 @@ the same automatic Z as the 24 h rule (same document, signed as the shift's owne
 | `AUTO_Z_SCHEDULED_CLOSED` | Info | The scheduled Z closed the shift. |
 | `AUTO_Z_SCHEDULED_ESCALATED` | Critical | The scheduled Z did not go through — handled by the Z failure routes (retry / manual reconciliation), as for the 24 h Z. |
 
+### 6d.3 Cash in the drawer across shifts per register
+
+What a new shift opens with (operator decision 2026-12-14): `reset` — 0, like WebCheck (the
+default, also for every existing register: the X / Z «готівка у сейфі» and the cash-out limits of a
+return, a service withdrawal and a card cash-out count only the shift's own cash; the morning float
+is a service deposit), or `carry` — the previous shift's closing drawer (the behaviour before).
+Set it on the register's «Налаштування» page («Залишок готівки між змінами») or:
+
+```bash
+prro admin set-cash-carry --config <cfg> --fn <FN> --mode reset   # a new shift opens with 0
+prro admin set-cash-carry --config <cfg> --fn <FN> --mode carry   # it opens with the previous closing drawer
+```
+
+Stored in the main DB (`cash_carry_settings`, migration 052; no row = reset); runs beside a serving
+gateway and applies from the **next shift open** — a shift already open keeps the opening it got
+(each shift records its mode, `shifts.opening_cash_mode`). The closing drawer is stored on every
+close in both modes.
+
+| Event | Severity | Meaning |
+|-------|----------|---------|
+| `ADMIN_FN_CASH_CARRY_SET` | Info | The mode changed (`mode`, `previous`, `previous_set` — `false` when the previous mode was the default); actor `admin_ui` from the page. |
+
 ---
 
 ## 7. Related documents
