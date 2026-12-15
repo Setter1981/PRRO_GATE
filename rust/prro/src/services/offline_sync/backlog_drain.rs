@@ -3027,26 +3027,36 @@ async fn mint_session_end_prepared(
                     "END-mint refused: FN {fiscal_number_owned} has an active delivery reservation (S7-2 fence)"
                 ));
             }
-            // The register's own backend / transport, read in this envelope as `stage_acquire`
-            // reads them for every other document, the session's BEGIN included (step 3b
-            // refuses an unbound register, step 8 copies the binding). Until the rehearsal of
-            // 2026-12-15 the END carried the test labels `b` / `t` here. Refused before the lnd
-            // is allocated: nothing minted, the next drain tick retries (boot binds every
-            // configured register, `profile_bindings::ensure`).
-            let (backend_profile_id, transport_profile_id) =
-                match node_state::get_tx(tx, &fiscal_number_owned).await? {
-                    Some(node_state::NodeStateRow {
-                        backend_profile_id: Some(backend),
-                        transport_profile_id: Some(transport),
-                        ..
-                    }) => (backend, transport),
-                    _ => {
-                        return Err(anyhow::anyhow!(
-                            "END-mint refused: FN {fiscal_number_owned} has no backend / transport \
-                             profile binding in node_state"
-                        ))
-                    }
-                };
+            // The register's own backend / transport, read in this envelope from `node_state`
+            // as `stage_acquire` reads them for every other document, the session's BEGIN
+            // included (step 8). Until the rehearsal of 2026-12-15 the END carried the test
+            // labels `b` / `t` here. A register with no binding in `node_state` is not reachable
+            // in production (`stage_acquire` refused the session's BEGIN without one, and boot
+            // binds every configured register, `profile_bindings::ensure`); should one get here,
+            // the END takes the binding its newest document carries, and with no document at
+            // all it is refused before the lnd is allocated (nothing minted).
+            let bound = match node_state::get_tx(tx, &fiscal_number_owned).await? {
+                Some(node_state::NodeStateRow {
+                    backend_profile_id: Some(backend),
+                    transport_profile_id: Some(transport),
+                    ..
+                }) => Some((backend, transport)),
+                _ => {
+                    sqlx::query_as::<_, (String, String)>(
+                        "SELECT backend_profile_id, transport_profile_id FROM fiscal_documents \
+                         WHERE fiscal_number = ? ORDER BY lnd DESC LIMIT 1",
+                    )
+                    .bind(&fiscal_number_owned)
+                    .fetch_optional(&mut **tx)
+                    .await?
+                }
+            };
+            let Some((backend_profile_id, transport_profile_id)) = bound else {
+                return Err(anyhow::anyhow!(
+                    "END-mint refused: FN {fiscal_number_owned} has no backend / transport \
+                     profile binding (node_state) and no document to take one from"
+                ));
+            };
             let lnd = node_state::allocate_next_lnd(tx, &fiscal_number_owned).await?;
             let new_doc = NewDocument {
                 document_id: DocumentId::new(),
@@ -4287,8 +4297,64 @@ mod eligible_arm_tests {
         );
     }
 
-    /// A register with no binding in `node_state` gets no END, as it would get no BEGIN
-    /// (`stage_acquire` step 3b): refused before the lnd is allocated — no doc, LND unchanged.
+    /// A register with no binding in `node_state` (not reachable in production: its BEGIN would
+    /// have been refused) takes the binding its newest document carries — never a label.
+    #[tokio::test]
+    async fn end_mint_of_an_unbound_register_takes_its_newest_document_s_profile_ids() {
+        let (_dir, pool) = fresh_pool().await;
+        sqlx::query(
+            "INSERT INTO node_state(fiscal_number, mode, shift_state, next_lnd) \
+             VALUES (?, 'GOING_ONLINE', 'OPENED', 100)",
+        )
+        .bind(FN)
+        .execute(&pool)
+        .await
+        .unwrap();
+        for (lnd, backend, transport) in [
+            (5, "old-backend", "old-transport"),
+            (6, "dps-prro", "grpc-cabinet-test"),
+        ] {
+            sqlx::query(
+                "INSERT INTO fiscal_documents(document_id, request_id, fiscal_number, lnd, \
+                    doc_type, state, backend_profile_id, transport_profile_id, fs_mode, \
+                    business_ts, payload_json, payload_sha256_canonical) \
+                 VALUES (?, ?, ?, ?, 'SELL', 'CANCELLED', ?, ?, 'ONLINE', \
+                    '2026-12-15T12:00:00Z', '{}', ?)",
+            )
+            .bind(&[lnd as u8; 16][..])
+            .bind(&[lnd as u8 + 0x40; 16][..])
+            .bind(FN)
+            .bind(lnd)
+            .bind(backend)
+            .bind(transport)
+            .bind(&[0u8; 32][..])
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        let shift_id = seed_shift_in_state(&pool, "CLOSING_LOCAL_PENDING_DRAIN").await;
+
+        mint_session_end_prepared(&pool, FN, OfflineSessionId::new(), shift_id)
+            .await
+            .expect("the END is minted");
+
+        let ids: (String, String) = sqlx::query_as(
+            "SELECT backend_profile_id, transport_profile_id FROM fiscal_documents \
+             WHERE fiscal_number = ? AND doc_type = ?",
+        )
+        .bind(FN)
+        .bind(crate::db::models::enums::DocType::OfflineSessionEnd.as_str())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            ids,
+            ("dps-prro".to_string(), "grpc-cabinet-test".to_string())
+        );
+    }
+
+    /// A register with no binding in `node_state` and no document at all gets no END: refused
+    /// before the lnd is allocated — no doc, LND unchanged.
     #[tokio::test]
     async fn end_mint_refused_for_an_unbound_register_no_doc_no_lnd() {
         let (_dir, pool) = fresh_pool().await;
