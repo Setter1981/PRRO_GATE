@@ -29,7 +29,11 @@ set -euo pipefail
 ROOT="$(git -C "$(dirname "${BASH_SOURCE[0]}")" rev-parse --show-toplevel)"
 cd "$ROOT"
 
-CARGO="${CARGO:-cargo}"
+# Exported: control (2) lists a DECLARED out-of-workspace package's tests with the same cargo
+# (`cargo nextest list` in that folder, its own pinned toolchain) when a pending registry row
+# names a replacement there (docs/cs1r/inventory/out_of_workspace_packages.txt). Only then — a
+# PR without such a row builds nothing more than before.
+export CARGO="${CARGO:-cargo}"
 TARGET="x86_64-unknown-linux-gnu"
 SCRIPTS="scripts/cs1r"
 TMP="$(mktemp -d)"
@@ -89,9 +93,13 @@ python3 "$SCRIPTS/inventory.py" check-sources \
 #       naming a test that still EXISTS in the PR with no removal vs base is RED.
 #       Applied rows are history: NOTHING has to be pruned after a merge;
 #   (c) every PENDING row's REPLACEMENT test MUST exist in the current manifest
-#       (retired coverage moved, it did not vanish).
+#       (retired coverage moved, it did not vanish) — or, written
+#       `<package folder>@<binary-id>`, in the listing of a DECLARED out-of-workspace
+#       package (docs/cs1r/inventory/out_of_workspace_packages.txt), listed here.
 # Plus additions-only for the SOURCE inventory: a recorded source test file path may
-# not vanish vs base. The base is read from its shards, or — for a base that predates
+# not vanish vs base — except a file under rust/<crate>/tests/ whose every test has a
+# valid NEW row, or a helper that held no test, named by a NEW path row and included by
+# no remaining test file. The base is read from its shards, or — for a base that predates
 # the sharding — from its legacy flat files.
 if [ "${1:-}" = "--pr" ]; then
   BASE_REF="${2:?--pr requires a base ref}"

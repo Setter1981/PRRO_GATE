@@ -72,7 +72,8 @@ cargo nextest list --workspace --features prro/test-support,prro/live-dps \
    mint writes (no stray, misplaced or hand-edited shard, no leftover legacy flat file).
 2. **additions-only vs base** (`--pr <base-ref>`) — a removed identity row (delete / rename /
    `#[ignore]` or un-`#[ignore]` of an existing test) is forbidden unless registered (below); a
-   recorded source test file path may not vanish. A base that predates the sharding is read
+   recorded source test file path may not vanish, except a test file or helper moved out of the
+   workspace with every test registered (below). A base that predates the sharding is read
    from its legacy flat files.
 3. **every new source test file present in `sources/` in the same PR**, and every recorded test
    file hash matching — a new test cannot be added-then-silently-deleted.
@@ -92,6 +93,31 @@ this PR**, and each row is classified against the base and the PR:
 A row inherited from the base cannot cover a **new** removal of the same test (it recorded an
 earlier one) — that is what stops an old un-`#[ignore]` row from pre-approving a later re-`#[ignore]`.
 The mint never touches the registry; rows accumulate as the supersession record.
+
+### Tests moved out of the workspace (2026-12-15)
+
+Another program's migration code does not belong in the gateway core (owner's ruling
+2026-12-15): it is a separate package outside `rust/`, e.g. `windows/webcheck-import`. When tests
+move there:
+
+- **The replacement** is written `<package folder>@<binary-id>` in `repl_module`, e.g.
+  `windows/webcheck-import@prro-webcheck-import::import` + `repl_test`. The folder must be a line of
+  `out_of_workspace_packages.txt` (one explicit list, no pattern; an undeclared folder is RED).
+  The gate does not trust the row: it runs `cargo nextest list --message-format json --locked` in
+  that folder (the package's own pinned toolchain; only when a pending row names it, so other PRs
+  build nothing more) and requires `(binary-id, test)` in the listing.
+- **A removed test file** under `rust/<crate>/tests/` (`<name>.rs` or `<name>/main.rs`) may vanish
+  from the source inventory when **every** test it held — the base rows of its test binary
+  `<package>::<name>`, both profiles — has a NEW row with a valid replacement (in or out of the
+  workspace). It needs no row of its own.
+- **A removed helper** (a file under `tests/` that held no listed test, e.g.
+  `tests/webcheck_fake/mod.rs`) needs a NEW path row `<repo path> - - - <reason>`, and no remaining
+  test file may still include it (`mod <name>;` or a `#[path]` naming it). A path row whose file
+  still exists is RED; one whose file is absent from base and PR is applied history.
+- Everything else is unchanged: a removed production file under `rust/<crate>/src/` is still RED,
+  a removal without a NEW row is RED, a row naming a test that still exists is RED.
+
+Teeth: `inventory_gate_teeth.sh` T22–T32.
 
 ## Re-minting
 

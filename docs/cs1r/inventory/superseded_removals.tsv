@@ -13,6 +13,21 @@
 #   removed_module <TAB> removed_test <TAB> repl_module <TAB> repl_test <TAB> reason
 # (module in manifest form, e.g. `prro::write_path_dps_error_routing`).
 #
+# SINCE 2026-12-15 — tests MOVED OUT of the rust/ workspace (another program's migration code is
+# a separate tool, owner's ruling of 2026-12-15). Two more row forms:
+#   * a replacement in a DECLARED package outside the workspace: repl_module is
+#     `<package folder>@<binary-id>`, e.g. `windows/webcheck-import@prro-webcheck-import::import`.
+#     The folder must be a line of docs/cs1r/inventory/out_of_workspace_packages.txt (an
+#     undeclared folder is RED), and the gate lists that package's tests itself (`cargo nextest
+#     list` in the folder) — a replacement the listing lacks is RED, as one missing from the
+#     workspace manifests is;
+#   * a removed source file that held NO test of its own (a helper module the test files
+#     include): `<repo path>  -  -  -  <reason>`. It may vanish only with such a NEW row and only
+#     when no remaining test file still includes it; a row whose file still exists is RED.
+# A removed test file under rust/<crate>/tests/ needs no row of its own: it may vanish when EVERY
+# test it held (its test binary's rows in the base, both profiles) has a NEW row with a valid
+# replacement. Any other recorded source file still may not vanish.
+#
 # SINCE 2026-12-13 NOTHING IS PRUNED AFTER A MERGE. A row whose removal is already in the base
 # (its test is absent from base and PR — or, for an inherited `#[ignore]`-flip row whose
 # replacement is the test itself, the flip is already in the base) is APPLIED: GREEN history.
