@@ -94,7 +94,14 @@ pub fn volume(path: &Path) -> (Option<u64>, Option<u64>) {
 #[cfg(target_os = "linux")]
 fn meminfo(name: &str) -> Option<u64> {
     let text = std::fs::read_to_string("/proc/meminfo").ok()?;
-    status_field(&text, name).map(|kb| kb * 1024)
+    meminfo_bytes(&text, name)
+}
+
+/// The value of the `/proc/meminfo` line `name` (`MemTotal:`) in bytes — the file gives
+/// kilobytes (the deciding part of `meminfo`, kept apart from the reading).
+#[cfg(target_os = "linux")]
+pub fn meminfo_bytes(text: &str, name: &str) -> Option<u64> {
+    status_field(text, name).map(|kb| kb * 1024)
 }
 
 /// Whether this process runs as a Windows service (set by the service entry).
@@ -109,8 +116,15 @@ fn exe_location() -> &'static str {
     let Ok(exe) = std::env::current_exe() else {
         return "unknown";
     };
-    let text = exe.to_string_lossy().to_lowercase();
-    let installed = if cfg!(windows) {
+    exe_class(&exe.to_string_lossy(), cfg!(windows))
+}
+
+/// `installed` for an executable under Program Files (Windows) or `/opt/`, `/usr/` (elsewhere),
+/// otherwise `elsewhere` — never the path (the deciding part of `exe_location`, kept apart from
+/// the reading).
+pub fn exe_class(exe: &str, windows: bool) -> &'static str {
+    let text = exe.to_lowercase();
+    let installed = if windows {
         text.contains("\\program files")
     } else {
         text.starts_with("/opt/") || text.starts_with("/usr/")

@@ -1354,3 +1354,88 @@ fn a_zone_or_locale_name_of_64_bytes_or_more_is_not_sent() {
     assert_eq!(sysinfo::short_name(Some("a".repeat(64))), None);
     assert_eq!(sysinfo::short_name(Some("a".repeat(65))), None);
 }
+
+// ── fifth pass: the WAL size, the RAM figures, the data disk, the service mark, the exe class ─
+
+#[test]
+fn the_wal_size_is_the_two_wal_files_added_and_not_the_databases() {
+    // Sizes 5 and 3: added 8 — multiplied 15, subtracted 2. The databases themselves (100, 200)
+    // are not counted.
+    let dir = tempfile::tempdir().unwrap();
+    let main = dir.path().join("main.db");
+    let secure = dir.path().join("secure.db");
+    assert_eq!(sysinfo::wal_bytes(&main, &secure), None, "no WAL file at all");
+    std::fs::write(&main, [0u8; 100]).unwrap();
+    std::fs::write(&secure, [0u8; 200]).unwrap();
+    std::fs::write(dir.path().join("secure.db-wal"), [0u8; 3]).unwrap();
+    assert_eq!(
+        sysinfo::wal_bytes(&main, &secure),
+        Some(3),
+        "only the secure database's WAL"
+    );
+    std::fs::write(dir.path().join("main.db-wal"), [0u8; 5]).unwrap();
+    assert_eq!(sysinfo::wal_bytes(&main, &secure), Some(8), "5 + 3");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_ram_figures_are_the_meminfo_kilobytes_in_bytes() {
+    let text = "MemTotal:       16318412 kB\n\
+                MemFree:         1234567 kB\n\
+                MemAvailable:   12345678 kB\n";
+    assert_eq!(
+        sysinfo::meminfo_bytes(text, "MemTotal:"),
+        Some(16_318_412 * 1024)
+    );
+    assert_eq!(
+        sysinfo::meminfo_bytes(text, "MemAvailable:"),
+        Some(12_345_678 * 1024)
+    );
+    assert_eq!(sysinfo::meminfo_bytes(text, "SwapTotal:"), None);
+    // And the host line reads them from this machine's `/proc/meminfo`.
+    let h = sysinfo::host(std::path::Path::new("main.db"), false);
+    let total = h.ram_total_bytes.expect("MemTotal");
+    let available = h.ram_available_bytes.expect("MemAvailable");
+    assert!(total >= 1 << 26, "{total}: more than 64 MiB of RAM");
+    assert!(available <= total, "{available} of {total}");
+}
+
+#[test]
+fn the_host_line_carries_the_total_and_free_of_the_data_disk() {
+    let dir = tempfile::tempdir().unwrap();
+    let total = sysinfo::volume(dir.path()).0.expect("total");
+    let h = sysinfo::host(&dir.path().join("main.db"), false);
+    assert_eq!(
+        h.data_volume_total_bytes,
+        Some(total),
+        "the database's folder's disk"
+    );
+    let free = h.data_volume_free_bytes.expect("free");
+    assert!((1..=total).contains(&free), "free {free} of {total}");
+}
+
+#[test]
+fn the_host_line_says_windows_service_once_the_service_entry_has_marked_it() {
+    // The mark is process-wide; nextest runs this test in its own process.
+    let at = std::path::Path::new("main.db");
+    assert_ne!(sysinfo::host(at, false).run_as, "windows_service");
+    sysinfo::mark_running_as_service();
+    assert_eq!(sysinfo::host(at, false).run_as, "windows_service");
+}
+
+#[test]
+fn an_executable_under_opt_usr_or_program_files_is_installed_and_never_named() {
+    for (exe, windows, want) in [
+        ("/opt/prro/bin/prro", false, "installed"),
+        ("/usr/local/bin/prro", false, "installed"),
+        ("/home/user/prro/target/debug/prro", false, "elsewhere"),
+        ("/optional/prro", false, "elsewhere"),
+        ("C:\\Program Files\\PRRO\\prro.exe", false, "elsewhere"),
+        ("C:\\PROGRAM FILES\\PRRO\\prro.exe", true, "installed"),
+        ("C:\\Program Files (x86)\\PRRO\\prro.exe", true, "installed"),
+        ("D:\\prro\\prro.exe", true, "elsewhere"),
+        ("/usr/bin/prro", true, "elsewhere"),
+    ] {
+        assert_eq!(sysinfo::exe_class(exe, windows), want, "{exe} windows={windows}");
+    }
+}

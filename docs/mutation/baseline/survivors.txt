@@ -174,7 +174,6 @@ prro/src/telemetry/build.rs:608:23: replace * with / in build_case
 prro/src/telemetry/build.rs:616:25: replace > with >= in build_case
 prro/src/telemetry/crash.rs:133:18: replace > with >= in read_records
 prro/src/telemetry/runner.rs:189:24: replace > with >= in Runner::tick_at
-prro/src/telemetry/sysinfo.rs:116:35: replace || with && in exe_location
 prro/src/db/repositories/delivery_reservation.rs:677:9: replace ResendPermit::document_id -> DocumentId with Default::default()
 prro/src/transports/dps/doc_summary.rs:80:13: replace < with <= in parse_attrs
 prro/src/services/cash_ledger.rs:183:46: replace > with >= in aggregate_shift_cash
