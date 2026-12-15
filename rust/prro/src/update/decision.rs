@@ -336,10 +336,7 @@ mod tests {
     #[test]
     fn a_pending_reservation_or_reissue_alone_holds_an_urgent_release() {
         for (work, busy) in [
-            (
-                [false, false, true, false, false],
-                Busy::Reservations(1),
-            ),
+            ([false, false, true, false, false], Busy::Reservations(1)),
             ([false, false, false, true, false], Busy::Reissues(1)),
         ] {
             assert_eq!(
@@ -499,7 +496,11 @@ mod tests {
         .await;
         let l = read_ledger(&pool).await.unwrap();
         assert_eq!(
-            (l.documents_in_flight, l.reservations_pending, l.reissues_pending),
+            (
+                l.documents_in_flight,
+                l.reservations_pending,
+                l.reissues_pending
+            ),
             (0, 1, 0)
         );
 
@@ -515,7 +516,11 @@ mod tests {
         seed_inbox(&pool, B, 0x25, "PROCESSING").await; // no document yet
         let l = read_ledger(&pool).await.unwrap();
         assert_eq!(
-            (l.documents_in_flight, l.reservations_pending, l.reissues_pending),
+            (
+                l.documents_in_flight,
+                l.reservations_pending,
+                l.reissues_pending
+            ),
             (0, 1, 1)
         );
         // The re-issue is answered: nothing pending of it any more.
