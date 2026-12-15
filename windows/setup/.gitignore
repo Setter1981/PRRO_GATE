@@ -1,1 +1,4 @@
 dist/
+# The developer's real answers for the rehearsal gateway (its own test registers): never committed.
+# The committed sample with invented numbers is gateway-answers.example.json.
+gateway-answers.json

@@ -87,6 +87,9 @@ use prro::services::write_path::stage_sign::{
     check_payload_from_json_for_testing, z_report_xml_from_json_for_testing,
 };
 use prro::transports::dps::channel::DpsChannel;
+// What the experiments read out of a document the server returns (`lastChk`): the
+// production parser (moved here from this harness for `admin adopt-register`).
+use prro::transports::dps::doc_summary::{parse_doc_summary, DocSummary};
 use prro::transports::dps::dto::{
     CheckAck, CheckEnvelope, CheckSignBlob, DpsCheckType, RroInfo, StatusSnapshot,
 };
@@ -344,126 +347,6 @@ fn kyiv_ts(now: chrono::DateTime<chrono::Utc>) -> (String, i64) {
         .to_string();
     let n = s.parse::<i64>().unwrap_or(0);
     (s, n)
-}
-
-/// What the experiments read out of a document the server returns (`lastChk`).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-struct DocSummary {
-    fiscal_number: Option<String>,
-    tn_digits: Option<String>,
-    di: Option<u32>,
-    zn: Option<String>,
-    c_type: Option<String>,
-    z_no: Option<u32>,
-    mac_id: Option<String>,
-    ts: Option<String>,
-}
-
-impl DocSummary {
-    fn kind(&self) -> String {
-        if let Some(no) = self.z_no {
-            return format!("Z(NO={no})");
-        }
-        match self.c_type.as_deref() {
-            Some("108") => "SHIFT_OPEN".into(),
-            Some("109") => "OFFLINE_BEGIN".into(),
-            Some("110") => "OFFLINE_END".into(),
-            Some("0") => "SALE".into(),
-            Some("1") => "RETURN".into(),
-            Some(t) => format!("C(T={t})"),
-            None => "UNKNOWN".into(),
-        }
-    }
-}
-
-/// Attributes of `<name ...>` as (name, value) pairs; both quote styles, blanks
-/// around `=` allowed (WebCheck writes `<RQ V ='1'>`, `<DAT  FN='..'>`).
-fn element_attrs(text: &str, name: &str) -> Option<Vec<(String, String)>> {
-    let open = format!("<{name}");
-    let mut from = 0;
-    while let Some(pos) = text[from..].find(&open) {
-        let start = from + pos + open.len();
-        let next = text[start..].chars().next()?;
-        if next == '>' || next == '/' || next.is_whitespace() {
-            let end = start + text[start..].find('>')?;
-            return Some(parse_attrs(&text[start..end]));
-        }
-        from = start;
-    }
-    None
-}
-
-fn parse_attrs(s: &str) -> Vec<(String, String)> {
-    let chars: Vec<char> = s.chars().collect();
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < chars.len() {
-        while i < chars.len() && (chars[i].is_whitespace() || chars[i] == '/') {
-            i += 1;
-        }
-        let name_start = i;
-        while i < chars.len() && !chars[i].is_whitespace() && chars[i] != '=' {
-            i += 1;
-        }
-        let name: String = chars[name_start..i].iter().collect();
-        while i < chars.len() && chars[i].is_whitespace() {
-            i += 1;
-        }
-        if i >= chars.len() || chars[i] != '=' {
-            break;
-        }
-        i += 1;
-        while i < chars.len() && chars[i].is_whitespace() {
-            i += 1;
-        }
-        if i >= chars.len() || (chars[i] != '\'' && chars[i] != '"') {
-            break;
-        }
-        let quote = chars[i];
-        i += 1;
-        let value_start = i;
-        while i < chars.len() && chars[i] != quote {
-            i += 1;
-        }
-        let value: String = chars[value_start..i.min(chars.len())].iter().collect();
-        i += 1;
-        if !name.is_empty() {
-            out.push((name, value));
-        }
-    }
-    out
-}
-
-fn attr(attrs: &[(String, String)], name: &str) -> Option<String> {
-    attrs
-        .iter()
-        .find(|(k, _)| k == name)
-        .map(|(_, v)| v.clone())
-}
-
-/// Read the fields the experiments need out of a document's XML (cp1251 bytes; the
-/// fields read are ASCII, a Cyrillic `ПН ` TN prefix is dropped by keeping digits).
-fn parse_doc_summary(xml: &[u8]) -> DocSummary {
-    let text = String::from_utf8_lossy(xml);
-    let mut s = DocSummary::default();
-    if let Some(a) = element_attrs(&text, "DAT") {
-        s.fiscal_number = attr(&a, "FN");
-        s.tn_digits = attr(&a, "TN")
-            .map(|v| v.chars().filter(char::is_ascii_digit).collect::<String>())
-            .filter(|d| !d.is_empty());
-        s.di = attr(&a, "DI").and_then(|v| v.trim().parse().ok());
-        s.zn = attr(&a, "ZN");
-    }
-    s.c_type = element_attrs(&text, "C").and_then(|a| attr(&a, "T"));
-    s.z_no = element_attrs(&text, "Z")
-        .and_then(|a| attr(&a, "NO"))
-        .and_then(|v| v.trim().parse().ok());
-    s.mac_id = element_attrs(&text, "MAC").and_then(|a| attr(&a, "ID"));
-    s.ts = text.find("<TS>").and_then(|i| {
-        let rest = &text[i + 4..];
-        rest.find("</TS>").map(|j| rest[..j].to_string())
-    });
-    s
 }
 
 /// Where the server's tip stands relative to a document we just sent.

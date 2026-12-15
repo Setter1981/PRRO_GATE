@@ -1749,7 +1749,8 @@ where
 ///
 /// The tail starts above the newest chain element the tax service has ACCEPTED — a submitted
 /// document, or a seed transition it gave us (a granted T=112 code request, which the tax service
-/// chain-checks; a MacReseed to the tip it reported).  So only documents ABOVE BOTH bounds form
+/// chain-checks; a MacReseed to the tip it reported; an adoption of its latest document,
+/// `services::reconciliation::adopt`).  So only documents ABOVE BOTH bounds form
 /// the tail:
 ///   - no submitted document at or after it;
 ///   - `lnd >=` the `lnd_at_write` of the NEWEST `chain_seed_transitions` witness, read through the
