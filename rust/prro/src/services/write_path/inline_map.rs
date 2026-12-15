@@ -77,6 +77,10 @@ pub(crate) mod codes {
     /// pre-inbox L1 guard but cash was consumed concurrently; fail-closed 422
     /// (same HTTP class as the pre-inbox `CASH_INSUFFICIENT` from convert.rs).
     pub const CASH_INSUFFICIENT_IN_LEASE: &str = "CASH_INSUFFICIENT_IN_LEASE";
+    /// The ingress's own row-less refusal (not carried by a `FiscalError`): a client request
+    /// whose idempotency key starts with the gateway's re-issue prefix
+    /// (`fiscal_documents::REISSUE_IDEMPOTENCY_KEY_PREFIX`) → 422, before the inbox.
+    pub const IDEMPOTENCY_KEY_RESERVED: &str = "IDEMPOTENCY_KEY_RESERVED";
 
     // ── OfflineRefused → 503 (node-mode refusals; GOING_ONLINE is retryable) ──
     pub const NODE_BLOCKED: &str = "NODE_BLOCKED";
@@ -447,6 +451,10 @@ pub(crate) enum SendDisposition {
     /// accepted / in-flight truth, or `Internal`/500 ONLY if no durable
     /// evidence exists), NEVER render a phantom terminal 500 (review HIGH).
     ResolveReplay { observed: Option<DocState> },
+    /// The send's connection never opened (not one byte of the request written) and the apply
+    /// aborted the document (`Sending → Aborted`, the register not stopped): the orchestrator
+    /// serves the SAME request again offline under its derived request id, or refuses it.
+    NeverLeft,
 }
 
 /// `StageSendOutcome` → [`SendDisposition`].  Terminal DPS reject → `DpsRejected`;
@@ -468,7 +476,10 @@ pub(crate) fn classify_send_outcome(
                 server_refusal: None,
             }),
             DocState::ErrorRetryable => SendDisposition::InProgress,
-            // stage_send only ever routes to Rejected | ErrorRetryable
+            // The send never left and the apply aborted the document (no wire byte, no hold):
+            // the orchestrator serves the same request again offline.
+            DocState::Aborted => SendDisposition::NeverLeft,
+            // stage_send only ever routes to Rejected | ErrorRetryable | Aborted (never left)
             // (error_routing.rs); any other target is a structural breach.
             _ => SendDisposition::Reject(internal(request_id, codes::SEND_INTERNAL)),
         },
@@ -504,6 +515,7 @@ mod tests {
             codes::Z_REPORT_BACKLOG_DRAIN_PENDING,
             codes::SIGNER_CASHIER_MISMATCH,
             codes::SHIFT_OPENER_KEY_UNAVAILABLE,
+            codes::IDEMPOTENCY_KEY_RESERVED,
         ] {
             assert_eq!(http(c), 422, "{c} must route to 422 (ShiftGuardRefused)");
         }
