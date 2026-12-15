@@ -21,7 +21,7 @@ use crate::db::repositories::register_views::{self, HeldOfflineDocument, ShiftOp
 use crate::db::repositories::ui_credentials::UiRole;
 use crate::db::repositories::{audit_log::AuditEntry, cashier_roles, operators};
 use crate::runtime::ingress::dto::StatusResponse;
-use crate::runtime::ingress::server::{build_status, key_valid_to_in, StatusBuildError};
+use crate::runtime::ingress::server::{build_status_at, key_valid_to_in, StatusBuildError};
 use crate::services::time_budget::{self, OFFLINE_MONTH_MAX_SECONDS, OFFLINE_SESSION_MAX_SECONDS};
 
 /// Journal rows per page.
@@ -181,7 +181,8 @@ async fn register_view(st: &AdminUiState, cfg: FnConfig) -> Result<RegisterView,
         .registry
         .as_ref()
         .and_then(|live| key_valid_to_in(live, &fiscal_number));
-    let status = match build_status(main, &fiscal_number, key_valid_to).await {
+    let status =
+        match build_status_at(main, &fiscal_number, key_valid_to, st.inner.clock.as_ref()).await {
         Ok(s) => Some(s),
         Err(StatusBuildError::NoNodeState) => None,
         Err(StatusBuildError::Read { what, err }) => return Err(internal_error(what, &err)),

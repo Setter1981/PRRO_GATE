@@ -797,6 +797,29 @@ pub async fn build_status(
     fiscal_number: &str,
     key_valid_to: Option<chrono::DateTime<chrono::Utc>>,
 ) -> Result<StatusResponse, StatusBuildError> {
+    build_status_at(
+        main_pool,
+        fiscal_number,
+        key_valid_to,
+        &crate::services::time_budget::SystemClock,
+    )
+    .await
+}
+
+/// [`build_status`] against an injected clock. The admin UI (`crate::admin_ui`) passes its own
+/// clock, so the diagnostics report and the register page are a pure function of that clock —
+/// two renders of the same request can never disagree on a time-derived line. The live
+/// `GET /v1/status/:fn` wire path keeps the real [`SystemClock`]. The only clock-dependent
+/// status fields are the monthly offline budget (`offline_month_seconds_used`) and the
+/// key-expiry warning; everything else is pool-bound reads.
+///
+/// [`SystemClock`]: crate::services::time_budget::SystemClock
+pub async fn build_status_at(
+    main_pool: &SqlitePool,
+    fiscal_number: &str,
+    key_valid_to: Option<chrono::DateTime<chrono::Utc>>,
+    clock: &dyn crate::services::time_budget::Clock,
+) -> Result<StatusResponse, StatusBuildError> {
     let read = |what: &'static str| move |err: sqlx::Error| StatusBuildError::Read { what, err };
     let ns = node_state::get(main_pool, fiscal_number)
         .await
@@ -816,15 +839,13 @@ pub async fn build_status(
                 state: st.as_str().to_string(),
             });
 
-    let counters = crate::services::register_health::counters(
-        main_pool,
-        &crate::services::time_budget::SystemClock,
-        fiscal_number,
-    )
-    .await
-    .map_err(read("register_health"))?;
-    let key_expiry_warning =
-        crate::services::write_path::key_validity::expiry_warning(key_valid_to, chrono::Utc::now());
+    let counters = crate::services::register_health::counters(main_pool, clock, fiscal_number)
+        .await
+        .map_err(read("register_health"))?;
+    let key_expiry_warning = crate::services::write_path::key_validity::expiry_warning(
+        key_valid_to,
+        crate::services::time_budget::Clock::now_utc(clock),
+    );
     let attention = crate::services::register_health::attention(
         ns.mode,
         ns.shift_state,
