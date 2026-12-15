@@ -1364,7 +1364,11 @@ fn the_wal_size_is_the_two_wal_files_added_and_not_the_databases() {
     let dir = tempfile::tempdir().unwrap();
     let main = dir.path().join("main.db");
     let secure = dir.path().join("secure.db");
-    assert_eq!(sysinfo::wal_bytes(&main, &secure), None, "no WAL file at all");
+    assert_eq!(
+        sysinfo::wal_bytes(&main, &secure),
+        None,
+        "no WAL file at all"
+    );
     std::fs::write(&main, [0u8; 100]).unwrap();
     std::fs::write(&secure, [0u8; 200]).unwrap();
     std::fs::write(dir.path().join("secure.db-wal"), [0u8; 3]).unwrap();
@@ -1436,6 +1440,10 @@ fn an_executable_under_opt_usr_or_program_files_is_installed_and_never_named() {
         ("D:\\prro\\prro.exe", true, "elsewhere"),
         ("/usr/bin/prro", true, "elsewhere"),
     ] {
-        assert_eq!(sysinfo::exe_class(exe, windows), want, "{exe} windows={windows}");
+        assert_eq!(
+            sysinfo::exe_class(exe, windows),
+            want,
+            "{exe} windows={windows}"
+        );
     }
 }
