@@ -326,6 +326,17 @@ fn check_receipt(
             format!("printed as a {}, signed <C T=\"{c_t}\">", if is_return { "return" } else { "sale" }),
         ));
     }
+    let e_sm = first(els, "E")
+        .map(|e| e.int0("SM"))
+        .transpose()?
+        .ok_or_else(|| fail(label, "total", "no signed <E>".into()))?;
+    if r.total_kop != e_sm {
+        return Err(fail(
+            label,
+            "total",
+            format!("printed {}, signed <E SM> {e_sm}", r.total_kop),
+        ));
+    }
     // Lines and their own adjustments (`NI` = the line's `N`; a check-level one has `TR="1"`).
     let mut adjust: BTreeMap<i64, i64> = BTreeMap::new();
     for e in els.iter().filter(|e| e.name == "D" || e.name == "S") {
@@ -382,17 +393,6 @@ fn check_receipt(
                 "the printed lines and adjustments add up to {lines_total}, the printed total is {}",
                 r.total_kop
             ),
-        ));
-    }
-    let e_sm = first(els, "E")
-        .map(|e| e.int0("SM"))
-        .transpose()?
-        .ok_or_else(|| fail(label, "total", "no signed <E>".into()))?;
-    if r.total_kop != e_sm {
-        return Err(fail(
-            label,
-            "total",
-            format!("printed {}, signed <E SM> {e_sm}", r.total_kop),
         ));
     }
     // Payment legs, in order.
