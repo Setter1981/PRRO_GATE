@@ -6343,7 +6343,12 @@ async fn ext_step_checked(
 /// shift and its period report, printed through the reprint route's builder, against the signed
 /// XML (`print_oracle::check_all`) — after the settle, so what the recovery issued is held too.
 async fn terminal_print_check(ctx: &interp::FuzzCtx) {
-    if let Err(d) = Box::pin(print_oracle::check_all(&ctx.pool, &ctx.pool_secure, ctx.fn_id())).await
+    if let Err(d) = Box::pin(print_oracle::check_all(
+        &ctx.pool,
+        &ctx.pool_secure,
+        ctx.fn_id(),
+    ))
+    .await
     {
         panic!("terminal print = signed: {}", d.0);
     }

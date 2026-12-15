@@ -286,7 +286,8 @@ fn basket_at(case: &str, i: usize) -> Option<Basket> {
         h ^= u64::from(b);
         h = h.wrapping_mul(0x0000_0100_0000_01b3);
     }
-    let kind = [Basket::Excise, Basket::NoVat, Basket::Mixed, Basket::Plain][((h >> 32) % 4) as usize];
+    let kind =
+        [Basket::Excise, Basket::NoVat, Basket::Mixed, Basket::Plain][((h >> 32) % 4) as usize];
     (h % 100 < BASKET_PERCENT).then_some(kind)
 }
 
