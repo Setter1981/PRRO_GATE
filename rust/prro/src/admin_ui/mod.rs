@@ -72,7 +72,7 @@ mod maintenance;
 mod pages;
 mod paging;
 pub mod pin;
-pub use gateway::shown_address;
+pub use crate::config::shown_address;
 pub mod print;
 mod problems;
 pub mod security;
