@@ -221,10 +221,11 @@ async fn written(dir: &Path) -> (Vec<String>, Vec<String>) {
     let secure = prro::db::open_secure_pool(&dir.join("secure.db"))
         .await
         .unwrap();
-    let operators: Vec<String> = sqlx::query_scalar("SELECT operator_id FROM operators ORDER BY id")
-        .fetch_all(&secure)
-        .await
-        .unwrap();
+    let operators: Vec<String> =
+        sqlx::query_scalar("SELECT operator_id FROM operators ORDER BY id")
+            .fetch_all(&secure)
+            .await
+            .unwrap();
     secure.close().await;
     let main = prro::db::open_pool(&dir.join("main.db")).await.unwrap();
     let events: Vec<String> = sqlx::query_scalar(
@@ -407,7 +408,11 @@ async fn the_page_registers_the_key_under_its_holders_tax_number() {
     let r = page_adds(&ui, HOLDER, &key_issued_to(HOLDER)).await;
 
     ok_page(&r);
-    assert!(visible_text(&r.body).contains("Касира додано"), "{}", r.body);
+    assert!(
+        visible_text(&r.body).contains("Касира додано"),
+        "{}",
+        r.body
+    );
     assert_eq!(page_operators(&ui.secure).await, [HOLDER]);
     assert_eq!(page_events(&ui.main, before).await, REGISTERED);
 }
@@ -419,7 +424,11 @@ async fn the_page_registers_a_key_whose_certificate_names_no_tax_number_as_befor
     let r = page_adds(&ui, SOMEONE_ELSE, &cashier_jks(PASSWORD)).await;
 
     ok_page(&r);
-    assert!(visible_text(&r.body).contains("Касира додано"), "{}", r.body);
+    assert!(
+        visible_text(&r.body).contains("Касира додано"),
+        "{}",
+        r.body
+    );
     assert_eq!(page_operators(&ui.secure).await, [SOMEONE_ELSE]);
     assert_eq!(page_events(&ui.main, before).await, REGISTERED);
 }
