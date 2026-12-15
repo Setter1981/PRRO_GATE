@@ -353,6 +353,35 @@ enum AdminCmd {
         fiscal_number: String,
     },
 
+    /// Import the cashiers of ONE WebCheck register onto a gateway register, with the key
+    /// files and key passwords WebCheck holds — nobody types them. Reads only the OPERATORS
+    /// table of `<webcheck-dir>\DB\<webcheck-fn>.db`, opened read-only. Each key is opened and
+    /// checked (valid now, issued to that cashier), then registered exactly as by add-operator;
+    /// a cashier already registered with the same key is left as is; one that cannot be
+    /// imported is skipped with the reason. Prints no password and no key path, tax numbers as
+    /// their last 4 digits. Exit 0 when at least one cashier is on the register. May run beside
+    /// the service.
+    ImportWebcheckOperators {
+        #[arg(long)]
+        config: PathBuf,
+        /// The gateway register (`add-fn` first).
+        #[arg(long = "fn")]
+        fiscal_number: String,
+        /// WebCheck's folder — the one that holds `DB`.
+        #[arg(long)]
+        webcheck_dir: PathBuf,
+        /// The register's number in WebCheck. A production register takes the cashiers of
+        /// the same register only.
+        #[arg(long)]
+        webcheck_fn: String,
+        /// Only this cashier (tax number) of that register; repeatable. Without it: all.
+        #[arg(long)]
+        only_inn: Vec<String>,
+        /// Read and check everything, write nothing, print what would be done.
+        #[arg(long)]
+        dry_run: bool,
+    },
+
     /// Give a cashier his RENEWED key (a new certificate of the same person): it is opened
     /// with the service's loader, must be valid now and issued to the same person (the tax
     /// number in the certificate), and is stored as his next key. It becomes his key at the
@@ -694,6 +723,20 @@ enum AdminCmd {
         /// Turn the scheduled Z off.
         #[arg(long, default_value_t = false)]
         off: bool,
+    },
+    /// A register's cash in the drawer across shifts: `carry` — a new shift opens with the
+    /// previous shift's closing drawer; `reset` — with 0, like WebCheck (the default; the
+    /// cashiers record the morning float with a service deposit). Applies from the next shift
+    /// open. Runs beside a serving gateway (also on the register's settings page of the admin
+    /// UI).
+    SetCashCarry {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long = "fn")]
+        fiscal_number: String,
+        /// `carry` or `reset`.
+        #[arg(long)]
+        mode: String,
     },
     /// W4-Z0 — explicit per-FN defaults bootstrap (recovery from
     /// failed `add-operator` bootstrap, or operator-driven re-seed).
@@ -1416,6 +1459,28 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                     std::process::exit(err.exit_code());
                 }
             },
+            AdminCmd::ImportWebcheckOperators {
+                config,
+                fiscal_number,
+                webcheck_dir,
+                webcheck_fn,
+                only_inn,
+                dry_run,
+            } => {
+                let request = prro::webcheck_import::ImportRequest {
+                    fiscal_number,
+                    webcheck_dir,
+                    webcheck_fn,
+                    only_inn,
+                    dry_run,
+                };
+                let code =
+                    prro::webcheck_import::run_import_webcheck_operators(&config, &request).await;
+                if code != 0 {
+                    std::process::exit(code);
+                }
+                Ok(())
+            }
 
             // ─── W4-Z0 piece 8c — config management ───────────────
             AdminCmd::AddTaxGroup {
@@ -1734,6 +1799,14 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 )
                 .await,
                 "set-scheduled-z",
+            ),
+            AdminCmd::SetCashCarry {
+                config,
+                fiscal_number,
+                mode,
+            } => w4z0_dispatch(
+                prro::admin_w4_z0::run_set_cash_carry(&config, fiscal_number, &mode).await,
+                "set-cash-carry",
             ),
             AdminCmd::BootstrapDefaults {
                 config,

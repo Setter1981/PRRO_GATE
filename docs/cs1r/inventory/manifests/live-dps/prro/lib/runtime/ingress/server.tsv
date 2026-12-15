@@ -1,3 +1,4 @@
+live-dps	prro	prro	runtime::ingress::server::tests::a_reserved_idempotency_key_is_refused_before_the_inbox	false
 live-dps	prro	prro	runtime::ingress::server::tests::allowed_source_valid_command_reaches_handler	false
 live-dps	prro	prro	runtime::ingress::server::tests::malformed_json_is_400	false
 live-dps	prro	prro	runtime::ingress::server::tests::maria304_source_is_gated_off	false

@@ -168,6 +168,7 @@ pub fn audit_event(event: &str) -> Option<&'static str> {
         "ADMIN_UI_PIN_CHANGED" => "змінено PIN адмінки",
         "ADMIN_UI_CONSOLE_COMMAND" => "команда з каси-консолі",
         "ADMIN_FN_SCHEDULED_Z_SET" => "змінено Z-звіт за розкладом",
+        "ADMIN_FN_CASH_CARRY_SET" => "змінено залишок готівки між змінами",
         // Documents.
         "sign_inputs_pinned" => "дані документа зафіксовано",
         "doc_signed" => "документ підписано",

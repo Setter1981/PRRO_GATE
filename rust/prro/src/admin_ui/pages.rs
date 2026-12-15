@@ -589,6 +589,18 @@ pub(super) async fn register(
         esc(&fiscal_number)
     );
     body.push_str(&card(&view, &names, now, false));
+    // The tax service holds another VAT payer number for the register than its settings
+    // (`services::vat_number_check`): said here; nothing is changed by it.
+    match crate::services::vat_number_check::current_difference(&st.inner.main, &fiscal_number)
+        .await
+    {
+        Ok(Some(d)) => body.push_str(&format!(
+            "<p class=\"banner warn\">{}</p>",
+            esc(&d.page_line())
+        )),
+        Ok(None) => {}
+        Err(e) => return internal_error("vat_number_check", &e),
+    }
     body.push_str(&format!(
         "<p class=\"pager\"><a href=\"/kasa/{0}/konsol\">Каса-консоль →</a>\
          <a href=\"/kasa/{0}/zminy\">Зміни та чеки →</a>\

@@ -466,7 +466,7 @@ pub async fn tick_for_register(
         dps,
         sign_ctx,
         fiscal_number,
-        &register.tax_number,
+        register.header_tn(),
         DOCUMENT_INDEX,
         size,
         RequestedBy::Service,

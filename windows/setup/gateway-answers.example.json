@@ -1,0 +1,11 @@
+{
+  "schema_version": 1,
+  "registers": [
+    {
+      "webcheck_fn": "4000000001",
+      "gateway_fn": "4000000101",
+      "tax_number": "",
+      "port": 18080
+    }
+  ]
+}

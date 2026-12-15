@@ -18,4 +18,5 @@ pub mod reconciliation;
 pub mod register_health;
 pub mod shift;
 pub mod time_budget;
+pub mod vat_number_check;
 pub mod write_path;

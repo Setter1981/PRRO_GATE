@@ -491,6 +491,7 @@ pub struct SeedCodesOutcome {
 #[derive(Debug)]
 pub struct ReplenishOutcome {
     pub fiscal_number: String,
+    /// The request header's `TN` ([`lookup_fn_config_for_replenish`]).
     pub tax_number: String,
     pub codes_received: usize,
     pub inserted: u64,
@@ -517,7 +518,8 @@ pub fn resolve_replenish_size(max_offline_codes: i64, explicit_size: Option<u32>
     }
 }
 
-/// T=112 C5 — look up the `tax_number` and `max_offline_codes` for a given
+/// T=112 C5 — look up the request header's `TN` (the VAT payer number when set, else the
+/// tax number — `fiscal_number_config::header_tn`) and `max_offline_codes` for a given
 /// `fiscal_number` from `fiscal_number_config`.
 ///
 /// Returns `AdminError::FiscalNumberNotInConfig` when no row exists — gives
@@ -531,7 +533,7 @@ pub async fn lookup_fn_config_for_replenish(
         .await
         .map_err(|e| AdminError::Infrastructure(format!("fiscal_number_config lookup: {e}")))?;
     match cfg {
-        Some(c) => Ok((c.tax_number, c.max_offline_codes)),
+        Some(c) => Ok((c.header_tn().to_string(), c.max_offline_codes)),
         None => Err(AdminError::FiscalNumberNotInConfig(
             fiscal_number.to_string(),
         )),

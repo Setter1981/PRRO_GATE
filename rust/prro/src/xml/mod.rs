@@ -89,7 +89,8 @@ pub mod cp1251;
 pub struct DocumentHeader {
     /// `<DAT FN=...>`.  Operator's fiscal number.
     pub fiscal_number: String,
-    /// `<DAT TN=...>`.  Tax number (TIN/EDRPOU).
+    /// `<DAT TN=...>`.  The register's VAT payer number when set, else its tax number
+    /// (TIN/EDRPOU) — `fiscal_number_config::header_tn`.
     pub tax_number: String,
     /// `<DAT ZN=...>`.  Z-report counter for the FN.
     pub z_number: u32,

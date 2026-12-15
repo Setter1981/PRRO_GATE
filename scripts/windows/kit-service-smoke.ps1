@@ -41,7 +41,7 @@ New-Item -ItemType Directory -Force -Path $kit, $data | Out-Null
 # As build.sh ships them: a byte-order mark and CRLF, or PowerShell 5.1 reads the Russian
 # text as ANSI.
 $bom = New-Object System.Text.UTF8Encoding($true)
-foreach ($name in @('rehearsal.ps1', 'rig-mapping.ps1')) {
+foreach ($name in @('rehearsal.ps1', 'rig-mapping.ps1', 'rig-webcheck.ps1', 'rig-trust.ps1')) {
     $text = [IO.File]::ReadAllText((Join-Path $source $name), [Text.Encoding]::UTF8)
     $text = ($text -replace "`r`n", "`n") -replace "`n", "`r`n"
     [IO.File]::WriteAllText((Join-Path $kit $name), $text, $bom)
@@ -52,6 +52,8 @@ $env:PRRO_RIG_DATA = $data
 $env:PRRO_RIG_GATEWAY_EXE = $Exe
 $env:PRRO_RIG_DPS_ENDPOINT = 'http://127.0.0.1:9'
 $env:PRRO_RIG_SERVICE_NAME = $serviceName
+# The setup reads WebCheck's settings.ini; never the runner's real %ProgramData%\WebCheck.
+$env:PRRO_WEBCHECK_DIR = Join-Path $work 'no-webcheck'
 
 $failures = 0
 function Check([string]$what, [bool]$ok, [string]$detail = '') {
@@ -78,7 +80,7 @@ $isAdmin = ([Security.Principal.WindowsPrincipal]$identity).IsInRole([Security.P
 
 try {
     $code = Invoke-Kit @('-Action', 'GatewaySetup', '-GatewayFn', $FiscalNumber, '-TaxNumber', '12345678',
-        '-WebCheckFn', '4000000002', '-Port', "$Port", '-SkipOperator')
+        '-WebCheckFn', '4000000002', '-Port', "$Port", '-SkipOperator', '-Yes')
     Check 'the kit sets the gateway up' ($code -eq 0) "exit=$code"
     Check 'the config and the databases are there' ((Test-Path (Join-Path $data 'gateway\prro.toml')) -and (Test-Path (Join-Path $data 'gateway\var\prro.sqlite3')))
 
@@ -96,6 +98,14 @@ try {
         $answer = Get-Answer
         Check 'the gateway answers GET /v1/status' (($null -ne $answer) -and ($answer.fiscal_number -eq $FiscalNumber))
         Check 'the service logs into the kit''s data folder' (@(Get-ChildItem -Path (Join-Path $data 'gateway\logs') -Filter 'prro-service-*.log' -ErrorAction SilentlyContinue).Count -ge 1)
+        # The gateway folder (ledger, protected store, logs): SYSTEM and Administrators only.
+        . (Join-Path $kit 'rig-trust.ps1')
+        $access = Get-DirAccess (Join-Path $data 'gateway')
+        Check 'the gateway folder is closed to all but SYSTEM and Administrators' (Test-DirAccessMatchesSpec $access (Get-GatewayDirAclSpec)) (($access.entries | ForEach-Object { "$($_.sid):$($_.rights):$($_.inherited)" }) -join ' ')
+        Check 'its owner is Administrators' ($access.owner_sid -eq 'S-1-5-32-544') $access.owner_sid
+        $db = Get-Acl -LiteralPath (Join-Path $data 'gateway\var\prro.sqlite3')
+        Check 'the database inside inherits only that' (@($db.Access | Where-Object { -not $_.IsInherited }).Count -eq 0 -and @($db.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]) | Where-Object { $_.IdentityReference.Value -notin @('S-1-5-18', 'S-1-5-32-544') }).Count -eq 0)
+        Check 'the mirror''s folder and the settings are not touched' (-not (Get-Acl -LiteralPath $data).AreAccessRulesProtected)
 
         $code = Invoke-Kit @('-Action', 'GatewayServiceOn')
         Check 'a second install is refused' ($code -ne 0) "exit=$code"

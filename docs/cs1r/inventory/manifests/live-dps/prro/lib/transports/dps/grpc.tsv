@@ -1,3 +1,4 @@
+live-dps	prro	prro	transports::dps::grpc::tests::a_connect_failure_is_local_handshake_failure_and_nothing_else_is	false
 live-dps	prro	prro	transports::dps::grpc::tests::pin3_observe_tonic_status_mirrors_r1_tls_gate	false
 live-dps	prro	prro	transports::dps::grpc::tests::pin_b3_observe_tonic_status_returned_status_is_never_genuine_absence	false
 live-dps	prro	prro	transports::dps::grpc::tests::pin_d_section_4_6_drift_pin	false

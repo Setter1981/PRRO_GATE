@@ -1,0 +1,3 @@
+test-support	prro	prro	db::repositories::cash_carry_settings::tests::stored_and_command_line_spellings_round_trip_and_nothing_else_parses	false
+test-support	prro	prro	db::repositories::cash_carry_settings::tests::the_default_is_reset_like_webcheck	false
+test-support	prro	prro	db::repositories::cash_carry_settings::tests::the_opening_is_the_carry_or_zero	false
