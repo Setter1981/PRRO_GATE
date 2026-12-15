@@ -48,6 +48,7 @@ every new connection**; the counters start again at every mode command.
 |---|---|---|---|
 | `pass` | relayed untouched both ways | connected upstream | normal work |
 | `cut` | every open connection closed at once (both sides get the end of the stream) | accepted and closed at once | an immediate connection failure ("the cable is pulled"); every reconnect fails at once until `pass` |
+| `cut-after <n>` (1..1000) | every open connection closed at once, as `cut`; the connections it then lets through are relayed untouched | the next `<n>` are connected upstream, as `pass` (each accepted one takes one: `remaining` counts down); every later one is accepted and closed at once, as `cut` | the gateway's connection check (a connection of its own) reaches the server, then the send's new connection fails: **a send that never left** (below) |
 | `mute-answers` | requests relayed; answers read and thrown away; connections stay open | connected upstream, same rule | **lost answer**: the server receives and processes the request, the gateway waits and times out |
 | `mute-requests` | requests read and thrown away; answers relayed; connections stay open | connected upstream, same rule | **lost request**: the server never sees it; the gateway times out |
 | `hold` | both ways read and thrown away; nothing closed | accepted, **not** connected upstream, never answered | a silent black hole: every call hangs until the gateway's own timeouts |
@@ -64,6 +65,24 @@ the call.
 gateway's TLS handshake gets an end of stream immediately). It deliberately does not stop
 listening: on Windows a connection to a closed loopback port is retried for about two seconds
 before it fails, and the port stays the relay's.
+
+### `cut-after`: a send that never left
+
+`cut` alone cannot produce it any more. Before a document is made, the gateway (with
+`offline.auto_enter_on_unreachable`) checks the server with a connection of its OWN, TLS
+handshake included; under `cut` that check fails, and the gateway goes offline before anything
+is signed. The send itself goes over the gateway's long-lived gRPC connection, a different one.
+`cut-after 1` separates the two: it closes the long-lived connection at the switch, lets the
+next connection through (the check passes) and closes every later one at once (the send has
+to open a new connection, and that fails during its TLS handshake: not one byte of the
+document is written). Set it a few seconds before the sale, not at the same instant, so the
+gateway has seen its connection close before it sends; check that `remaining` is still 1
+right before the sale — any other connection the gateway opens in between takes the pass.
+Back to normal with `pass` (which ends the count; a new `cut-after` counts from its own number).
+
+The connections `cut-after` let through are not closed when the count runs out (the check's
+own connection is still in its handshake at that moment); they end on their own, or at the
+next mode change that closes connections.
 
 ### The rule: a connection that lost bytes is closed when the mode changes
 
@@ -96,16 +115,17 @@ the other may stay open for 30 s, then both are closed.
 
 ```
 link-relay ctl --control 127.0.0.1:9444 status
-{"ok":true,"mode":"mute-answers","delay_ms":null,"since":"2026-12-13T10:15:02.345Z","open_connections":1,"open_with_dropped_bytes":1,"accepted":0,"bytes_c2s":517,"bytes_s2c":0,"dropped_c2s":0,"dropped_s2c":4211,"upstream":"cabinet.tax.gov.ua:9443"}
+{"ok":true,"mode":"mute-answers","delay_ms":null,"remaining":null,"since":"2026-12-13T10:15:02.345Z","open_connections":1,"open_with_dropped_bytes":1,"accepted":0,"bytes_c2s":517,"bytes_s2c":0,"dropped_c2s":0,"dropped_s2c":4211,"upstream":"cabinet.tax.gov.ua:9443"}
 ```
 
 | Field | |
 |---|---|
 | `mode`, `delay_ms` | the mode in force (`delay_ms` only for `delay`, else `null`) |
+| `remaining` | under `cut-after`: how many more new connections it lets through (`0`: it now closes every new one); else `null`. Also in the answer to a mode command |
 | `since` | when it was set, UTC with milliseconds |
 | `open_connections` | connections open now (not counting those being closed) |
 | `open_with_dropped_bytes` | of those, the ones that lost bytes: they will be closed when the mode leaves mute / hold |
-| `accepted` | client connections accepted since `since` (under `cut`: accepted and closed at once) |
+| `accepted` | client connections accepted since `since` (under `cut`, and `cut-after` once nothing remains: accepted and closed at once) |
 | `bytes_c2s`, `bytes_s2c` | bytes passed on since `since`: client (gateway) → server, server → client |
 | `dropped_c2s`, `dropped_s2c` | bytes read and thrown away since `since`, per direction |
 
@@ -131,8 +151,19 @@ open and close, and stop — never a payload byte:
 ```
 
 Close reasons: `client-closed`, `server-closed`, `client-error (…)`, `server-error (…)`,
-`half-close-timeout`, `upstream-unreachable`, `cut`, `dropped-bytes`, `hold-ended`, `stop`.
-The per-connection counters at close cover the connection's whole life.
+`half-close-timeout`, `upstream-unreachable`, `cut`, `cut-after`, `dropped-bytes`,
+`hold-ended`, `stop`. The per-connection counters at close cover the connection's whole life.
+
+Under `cut-after` the mode in the line is shown with its count, and the connections say what
+the count did to them:
+
+```
+2026-12-15T09:40:00.101Z [cut-after (1 left)] mode pass -> cut-after (1 left): closed 1 open connection(s); the next 1 new one(s) are let through, every later one is accepted and closed at once
+2026-12-15T09:40:00.140Z [cut-after (1 left)] conn 1 close reason=cut-after c2s=… s2c=… dropped_c2s=0 dropped_s2c=0 open_for=…
+2026-12-15T09:40:05.512Z [cut-after (0 left)] conn 2 open peer=127.0.0.1:50211 upstream=203.0.113.7:9443 (cut-after: let through, 0 left)
+2026-12-15T09:40:05.890Z [cut-after (0 left)] conn 2 close reason=client-closed …
+2026-12-15T09:40:06.031Z [cut-after (0 left)] conn 3 refused peer=127.0.0.1:50212: mode cut-after, none left (closed at once)
+```
 
 ## Undo everything
 
