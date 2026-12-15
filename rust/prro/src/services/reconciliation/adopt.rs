@@ -169,6 +169,48 @@ pub struct AdoptOptions {
     pub resume_after_other_program: bool,
 }
 
+/// The register's taxpayer numbers, from its configuration (`fiscal_number_config`): its tax
+/// number and, when it has one, its VAT payer number. A document of the register carries EITHER
+/// in its `<DAT TN>`: the gateway's own carry the VAT number when the register has one
+/// (`fiscal_number_config::header_tn`), and the other program's (WebCheck's) always did — so a
+/// tip naming either is this register's taxpayer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TaxNumbers<'a> {
+    pub tax_number: &'a str,
+    /// `None`, or blank — the register has none (read as `header_tn` reads it).
+    pub vat_payer_inn: Option<&'a str>,
+}
+
+impl<'a> TaxNumbers<'a> {
+    /// The VAT payer number, when the register has one (a blank one counts as none).
+    fn vat(&self) -> Option<&'a str> {
+        self.vat_payer_inn.map(str::trim).filter(|v| !v.is_empty())
+    }
+
+    /// The configured number a document's `TN` digits name — the tax number, or the VAT payer
+    /// number — compared on digits; `None` when they name neither (or the field is missing).
+    fn named_by(&self, tn_digits: Option<&str>) -> Option<&'a str> {
+        let found = tn_digits?;
+        let digits = |s: &str| -> String { s.chars().filter(char::is_ascii_digit).collect() };
+        if found == digits(self.tax_number) {
+            return Some(self.tax_number);
+        }
+        self.vat().filter(|vat| found == digits(vat))
+    }
+
+    /// The numbers as echoed, bounded: the tax number, or `<tax number> or <VAT number>`.
+    fn shown(&self) -> String {
+        match self.vat() {
+            Some(vat) => format!(
+                "{} or {}",
+                bounded_number(self.tax_number),
+                bounded_number(vat)
+            ),
+            None => bounded_number(self.tax_number),
+        }
+    }
+}
+
 /// A register WITH history here, as the adoption reports it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct History {
@@ -494,9 +536,10 @@ pub struct Adopted {
     pub z_before: i64,
     pub z_after: i64,
     pub z_source: &'static str,
-    /// The latest document's taxpayer number differs from the register's configured one — not
-    /// a refusal (the question is asked by the register's number with its own key; the other
-    /// program writes the 12-digit VAT number there, or `0`), recorded and said in words.
+    /// The latest document's taxpayer number is neither of the register's configured ones (its
+    /// tax number, its VAT payer number — [`TaxNumbers`]) — not a refusal (the question is
+    /// asked by the register's number with its own key; older programs wrote `0` there),
+    /// recorded and said in words.
     pub taxpayer_differs: Option<TaxpayerDiffers>,
     /// The register issued documents here (a re-adoption, with the operator's consent).
     pub history: Option<History>,
@@ -555,7 +598,8 @@ async fn drop_unused_offline_codes_tx(
 }
 
 /// The latest document's taxpayer number (bounded, digits only; `None` — missing) and the
-/// register's configured one, when they differ.
+/// register's configured ones ([`TaxNumbers`], `<tax number> or <VAT number>` when it has both),
+/// when the document names neither.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TaxpayerDiffers {
     pub document: Option<String>,
@@ -1197,7 +1241,7 @@ enum Plan {
 
 fn plan(
     fiscal_number: &str,
-    tax_number: &str,
+    numbers: TaxNumbers<'_>,
     facts: &Facts,
     status: &StatusSnapshot,
     last: Option<&CheckAck>,
@@ -1232,9 +1276,9 @@ fn plan(
     }
     // S4 — this register's document (its number, compared on the raw field). The taxpayer
     // number is not a refusal: the other program writes the VAT number or `0` there.
-    let (fn_ok, _) = read.ours(fiscal_number, tax_number);
+    let (fn_ok, _) = read.ours(fiscal_number, numbers);
     if !fn_ok {
-        return Plan::Refuse(read.foreign(fiscal_number, tax_number));
+        return Plan::Refuse(read.foreign(fiscal_number, numbers));
     }
     // S7 — already our seed.
     if facts.seed == Some(read.seed) {
@@ -1244,7 +1288,7 @@ fn plan(
         };
     }
     Plan::Adopt {
-        taxpayer_differs: read.taxpayer_differs(fiscal_number, tax_number),
+        taxpayer_differs: read.taxpayer_differs(fiscal_number, numbers),
         tip: read.tip,
         summary: Box::new(read.summary),
         seed: read.seed,
@@ -1308,32 +1352,38 @@ fn read_tip(ack: &CheckAck) -> TipRead {
 }
 
 impl Read {
-    /// S4 — (the register matches, the taxpayer matches), on the raw fields.
-    fn ours(&self, fiscal_number: &str, tax_number: &str) -> (bool, bool) {
-        let our_tn: String = tax_number.chars().filter(char::is_ascii_digit).collect();
+    /// S4 — (the register matches, the taxpayer matches — EITHER of its numbers,
+    /// [`TaxNumbers`]), on the raw fields.
+    fn ours(&self, fiscal_number: &str, numbers: TaxNumbers<'_>) -> (bool, bool) {
         (
             self.summary.fiscal_number.as_deref() == Some(fiscal_number),
-            self.summary.tn_digits.as_deref() == Some(our_tn.as_str()),
+            numbers
+                .named_by(self.summary.tn_digits.as_deref())
+                .is_some(),
         )
     }
 
-    /// The taxpayer numbers, when they differ (bounded).
-    fn taxpayer_differs(&self, fiscal_number: &str, tax_number: &str) -> Option<TaxpayerDiffers> {
-        let (_, tn_ok) = self.ours(fiscal_number, tax_number);
+    /// The taxpayer numbers, when the document names neither of the register's (bounded).
+    fn taxpayer_differs(
+        &self,
+        fiscal_number: &str,
+        numbers: TaxNumbers<'_>,
+    ) -> Option<TaxpayerDiffers> {
+        let (_, tn_ok) = self.ours(fiscal_number, numbers);
         (!tn_ok).then(|| TaxpayerDiffers {
             document: self.tip.tn_digits.clone(),
-            configured: bounded_number(tax_number),
+            configured: numbers.shown(),
         })
     }
 
     /// S4's refusal: both pairs, bounded.
-    fn foreign(&self, fiscal_number: &str, tax_number: &str) -> Refused {
+    fn foreign(&self, fiscal_number: &str, numbers: TaxNumbers<'_>) -> Refused {
         Refused::TipForeignRegister {
             dps_last_chk_id: self.tip.dps_last_chk_id.clone(),
             found_fiscal_number: self.tip.fiscal_number.clone(),
             found_tn_digits: self.tip.tn_digits.clone(),
             expected_fiscal_number: bounded_number(fiscal_number),
-            expected_tn_digits: bounded_number(tax_number),
+            expected_tn_digits: numbers.shown(),
         }
     }
 }
@@ -1418,14 +1468,14 @@ async fn record_abort(
 /// Continue the chain of `fiscal_number` from the tax service's latest document (module docs).
 ///
 /// The caller holds the register's write lease (`operator_actions::ActionRunner`).
-/// `tax_number` — the register's taxpayer number (`fiscal_number_config`); `actor` — `None` for
-/// the command line, the admin page's name for the page. `Err` only for a database failure, or
-/// for a chain seed that moved while the tax service was asked (a breach of the lease, nothing
-/// written but the CRITICAL `REGISTER_ADOPT_ABORTED` row).
+/// `numbers` — the register's taxpayer numbers (`fiscal_number_config`: the tax number and the
+/// VAT payer number); `actor` — `None` for the command line, the admin page's name for the page.
+/// `Err` only for a database failure, or for a chain seed that moved while the tax service was
+/// asked (a breach of the lease, nothing written but the CRITICAL `REGISTER_ADOPT_ABORTED` row).
 pub async fn adopt(
     pool: &SqlitePool,
     fiscal_number: &str,
-    tax_number: &str,
+    numbers: TaxNumbers<'_>,
     tax: TaxService<'_>,
     actor: Option<&str>,
     opts: AdoptOptions,
@@ -1467,7 +1517,7 @@ pub async fn adopt(
     let dps_last_chk_id = last.as_ref().map(|a| bounded_word(&a.id));
 
     // (3) The tax service's answers.
-    match plan(fiscal_number, tax_number, &facts, &status, last.as_ref()) {
+    match plan(fiscal_number, numbers, &facts, &status, last.as_ref()) {
         Plan::Refuse(refusal) => {
             let payload = refusal_payload(
                 fiscal_number,
@@ -1913,7 +1963,7 @@ enum DryDoc {
 pub async fn dry_run(
     pool: &SqlitePool,
     fiscal_number: &str,
-    tax_number: &str,
+    numbers: TaxNumbers<'_>,
     tax: TaxService<'_>,
     opts: AdoptOptions,
 ) -> anyhow::Result<DryRun> {
@@ -2078,7 +2128,7 @@ pub async fn dry_run(
                                 CheckOutcome::Ok("not an offline session's BEGIN".to_string())
                             },
                         ));
-                        let (fn_ok, _) = read.ours(fiscal_number, tax_number);
+                        let (fn_ok, _) = read.ours(fiscal_number, numbers);
                         let pair = |found: &Option<String>, ours: String| {
                             format!("{} = this register's {ours}", shown(found.clone()))
                         };
@@ -2090,15 +2140,20 @@ pub async fn dry_run(
                                     bounded_number(fiscal_number),
                                 ))
                             } else {
-                                CheckOutcome::WouldRefuse(read.foreign(fiscal_number, tax_number))
+                                CheckOutcome::WouldRefuse(read.foreign(fiscal_number, numbers))
                             },
                         ));
                         checks.push(line(
                             "taxpayer (TN)",
-                            match read.taxpayer_differs(fiscal_number, tax_number) {
+                            match read.taxpayer_differs(fiscal_number, numbers) {
+                                // The number it names: the tax number or the VAT payer number.
                                 None => CheckOutcome::Ok(pair(
                                     &read.tip.tn_digits,
-                                    bounded_number(tax_number),
+                                    bounded_number(
+                                        numbers
+                                            .named_by(read.summary.tn_digits.as_deref())
+                                            .unwrap_or(numbers.tax_number),
+                                    ),
                                 )),
                                 Some(differs) => CheckOutcome::Note(differs.message()),
                             },
