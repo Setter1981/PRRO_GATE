@@ -105,6 +105,10 @@ pub enum ActionRequest {
         /// `--dry-run`: every check and the verdict, nothing written.
         #[serde(default)]
         dry_run: bool,
+        /// `--resume-after-other-program`: the operator's consent to adopt a register that
+        /// issued documents here (the admin page: «Прийняти касу заново» and its confirmation).
+        #[serde(default)]
+        resume_after_other_program: bool,
     },
 }
 
@@ -191,10 +195,12 @@ impl ActionRequest {
                 fiscal_number,
                 next_z_number,
                 dry_run,
+                resume_after_other_program,
             } => OperatorAction::AdoptRegister {
                 fiscal_number,
                 next_z_number: parse_next_z_number(next_z_number.as_deref())?,
                 dry_run,
+                resume_after_other_program,
             },
         })
     }
@@ -300,6 +306,8 @@ pub enum OperatorAction {
         fiscal_number: String,
         next_z_number: Option<u32>,
         dry_run: bool,
+        /// The consent to adopt a register WITH history here (`--resume-after-other-program`).
+        resume_after_other_program: bool,
     },
 }
 
@@ -539,6 +547,31 @@ pub fn report(command: &str, result: &Result<ActionOutcome, AdminError>) -> Acti
             if let Some(differs) = &adopted.taxpayer_differs {
                 lines.push(format!("ADMIN_ADOPT_REGISTER NOTE {}", differs.message()));
             }
+            if let Some(history) = &adopted.history {
+                lines.push(format!(
+                    "ADMIN_ADOPT_REGISTER NOTE {}; the history here is kept as it is{}",
+                    history.sentence(),
+                    if adopted.block_lifted {
+                        "; the start's tip-check block is lifted: BLOCKED → ONLINE"
+                    } else {
+                        ""
+                    }
+                ));
+            }
+            if let Some(dropped) = adopted
+                .offline_codes_dropped
+                .as_ref()
+                .filter(|d| d.count > 0)
+            {
+                lines.push(format!(
+                    "ADMIN_ADOPT_REGISTER NOTE {} unused offline codes dropped (first {}, last {}) \
+                     — the other program may hold the same ones; request new ones: prro admin \
+                     request-offline-codes",
+                    dropped.count,
+                    dropped.first.as_deref().unwrap_or("-"),
+                    dropped.last.as_deref().unwrap_or("-"),
+                ));
+            }
             ok(lines)
         }
         ActionOutcome::RegisterAdopted(AdoptRegisterOutcome::AlreadyInStep {
@@ -616,12 +649,22 @@ fn dry_run_report(
     }
     lines.push(format!(
         "ADMIN_ADOPT_REGISTER DRY_RUN VERDICT {}",
-        match &report.verdict {
-            DryRunVerdict::WouldAdopt => "would adopt".to_string(),
-            DryRunVerdict::AlreadyInStep => "already in step".to_string(),
-            DryRunVerdict::Genesis => "genesis".to_string(),
-            DryRunVerdict::WouldRefuse(codes) => format!("would refuse: {}", codes.join(", ")),
-            DryRunVerdict::NotAnswered(not_asked) => {
+        match (&report.verdict, &report.history) {
+            (DryRunVerdict::WouldAdopt, None) => "would adopt".to_string(),
+            (DryRunVerdict::WouldAdopt, Some(history)) => {
+                format!("would adopt ({})", history.sentence())
+            }
+            (DryRunVerdict::AlreadyInStep, None) => "already in step".to_string(),
+            (DryRunVerdict::AlreadyInStep, Some(history)) => format!(
+                "already in step — the tax service's latest document ({}) is ours; nothing to \
+                 adopt",
+                history.tax_service_last.as_deref().unwrap_or("unknown")
+            ),
+            (DryRunVerdict::Genesis, _) => "genesis".to_string(),
+            (DryRunVerdict::WouldRefuse(codes), _) => {
+                format!("would refuse: {}", codes.join(", "))
+            }
+            (DryRunVerdict::NotAnswered(not_asked), _) => {
                 format!("not answered ({})", not_asked.class.code())
             }
         }
@@ -822,7 +865,12 @@ impl ActionRunner {
                 fiscal_number,
                 next_z_number,
                 dry_run,
+                resume_after_other_program,
             } => {
+                let opts = crate::services::reconciliation::adopt::AdoptOptions {
+                    next_z_number: *next_z_number,
+                    resume_after_other_program: *resume_after_other_program,
+                };
                 let (registry, fn_sign) = self.register(fiscal_number).await?;
                 let binding = registry
                     .get(fiscal_number)
@@ -836,9 +884,9 @@ impl ActionRunner {
                 // (the dry run too: what it reports is not moved by a sale meanwhile).
                 let _lease = self.lease(fiscal_number).await?;
                 if *dry_run {
-                    admin::dry_run_adopt_register(pool, fiscal_number, tax, *next_z_number).await
+                    admin::dry_run_adopt_register_with(pool, fiscal_number, tax, opts).await
                 } else {
-                    admin::adopt_register_by(pool, fiscal_number, tax, actor, *next_z_number).await
+                    admin::adopt_register_with(pool, fiscal_number, tax, actor, opts).await
                 }
                 .map(ActionOutcome::RegisterAdopted)
             }

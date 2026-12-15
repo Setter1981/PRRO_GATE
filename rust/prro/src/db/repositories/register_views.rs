@@ -141,6 +141,31 @@ pub async fn audit_page_for_register(
         .collect())
 }
 
+/// Whether the document a journal row names (`entity_id` — the lower-hex `document_id`, as
+/// `kvt2_confirm` writes it) was issued offline. `None` — not a document id, or no such
+/// document.
+pub async fn document_issued_offline(
+    pool: &SqlitePool,
+    entity_id: &str,
+) -> sqlx::Result<Option<bool>> {
+    let bytes: Option<Vec<u8>> = (entity_id.len() == 32)
+        .then(|| {
+            (0..16)
+                .map(|i| u8::from_str_radix(entity_id.get(i * 2..i * 2 + 2)?, 16).ok())
+                .collect()
+        })
+        .flatten();
+    let Some(document_id) = bytes else {
+        return Ok(None);
+    };
+    sqlx::query_scalar::<_, bool>(
+        "SELECT offline_fiscal_no IS NOT NULL FROM fiscal_documents WHERE document_id = ?",
+    )
+    .bind(document_id)
+    .fetch_optional(pool)
+    .await
+}
+
 /// The CHECK constraint admits exactly the four values; anything else reads as `Critical`
 /// (the loud side).
 fn parse_severity(s: &str) -> Severity {

@@ -185,7 +185,9 @@ pub fn audit_event(event: &str) -> Option<&'static str> {
         "OFFLINE_ACK_REFUSED" => "офлайн-документ відхилено",
         "OFFLINE_DRAIN_DOC_ADVANCED" => "офлайн-документ передано в ДПС",
         "OFFLINE_DRAIN_COMPLETED" => "усі офлайн-документи передано в ДПС",
-        "OFFLINE_DRAIN_KVT2_ADVANCED" => "ДПС підтвердила офлайн-документ",
+        // Written by `kvt2_confirm` for online and offline documents alike: the journal says
+        // which ([`document_event`]); without the document, the word true for both.
+        "OFFLINE_DRAIN_KVT2_ADVANCED" => "ДПС підтвердила документ",
         "SIGN_DETERMINISTIC_DEFECT_ABORTED" => "документ не підписано через помилку в даних",
         "SIGNER_CASHIER_MISMATCH" => "документ від іншого касира, ніж відкрив зміну",
         "OFFLINE_BEGIN_REFUSED_OPENER_KEY_UNAVAILABLE" => {
@@ -227,6 +229,9 @@ pub fn audit_event(event: &str) -> Option<&'static str> {
         "RETURN_ONLINE_PROBE_SUCCESS" => "зв'язок з ДПС відновлено",
         "RETURN_ONLINE_PROBE_FAILED" => "зв'язку з ДПС немає",
         "TIP_GUARD_OK" => "ланцюжок документів звірено з ДПС",
+        "TIP_GUARD_STALE_LEDGER" => {
+            "касу заблоковано під час запуску: документи в ДПС не збігаються з документами шлюза"
+        }
         "TIP_GUARD_BLOCK_LIFTED_AT_BOOT" => "блокування знято після звірки з ДПС",
         "TIP_GUARD_BLOCK_KEPT_AT_BOOT" => "блокування залишено: ланцюжок не збігається з ДПС",
         "REGISTER_ADOPTED_FROM_TAX_SERVICE" => {
@@ -258,6 +263,60 @@ pub fn audit_event(event: &str) -> Option<&'static str> {
         "SUPERVISOR_LOOP_DIED" => "збій фонового процесу шлюзу",
         _ => return None,
     })
+}
+
+/// [`audit_event`] of a row about a document whose origin is known: `offline` — the document
+/// was issued offline. The confirmation `kvt2_confirm` writes (`OFFLINE_DRAIN_KVT2_ADVANCED`)
+/// is the same event for an online and an offline document.
+pub fn document_event(event: &str, offline: Option<bool>) -> Option<&'static str> {
+    match (event, offline) {
+        ("OFFLINE_DRAIN_KVT2_ADVANCED", Some(true)) => Some("ДПС підтвердила офлайн-документ"),
+        _ => audit_event(event),
+    }
+}
+
+/// The details of a journal row in words, for a row whose payload is written for the code, not
+/// for a person (an English rationale); `None` — the payload is shown as it is.
+pub fn event_details(event: &str, payload: Option<&str>) -> Option<String> {
+    if event != "TIP_GUARD_STALE_LEDGER" {
+        return None;
+    }
+    let v: serde_json::Value = serde_json::from_str(payload?).ok()?;
+    let id = |key: &str| v[key].as_str().unwrap_or("невідомо").to_string();
+    Some(match v["divergence"].as_str()? {
+        "MISMATCH" => format!(
+            "у ДПС останній документ — {}, у шлюзі — {}",
+            id("dps_last_chk_id"),
+            id("expected_server_fiscal_no")
+        ),
+        "NOT_FOUND" => format!(
+            "у ДПС немає жодного документа каси, у шлюзі останній — {}",
+            id("expected_server_fiscal_no")
+        ),
+        "MALFORMED_TAIL" => {
+            "останній надісланий документ шлюза не має фіскального номера ДПС".to_string()
+        }
+        _ => return None,
+    })
+}
+
+/// The action that takes a register back after the tip guard's block (rehearsal 2, F7).
+pub const READOPT_ACTION: &str = "Прийняти касу заново";
+
+/// A register the start's tip guard blocked on a mismatch: what happened, with both ids
+/// (`None` — not known).
+pub fn tip_block_sentence(tax_service_last: Option<&str>, gateway_last: Option<&str>) -> String {
+    format!(
+        "Касою працювали поза шлюзом або базу відновлено з копії: у ДПС останній документ — {}, \
+         у шлюзі — {}.",
+        tax_service_last.unwrap_or("невідомо"),
+        gateway_last.unwrap_or("немає")
+    )
+}
+
+/// Why [`READOPT_ACTION`] is not possible yet: `why` — the refusal in words.
+pub fn readopt_unmet(why: &str) -> String {
+    format!("{READOPT_ACTION} поки не можна. {why}")
 }
 
 #[cfg(test)]
@@ -306,5 +365,86 @@ mod tests {
         ] {
             assert!(attention(a).is_some(), "{a}");
         }
+    }
+
+    /// F7 — the confirmation `kvt2_confirm` writes reads «…офлайн-документ» only for a document
+    /// issued offline; an online one, or one not found, reads «ДПС підтвердила документ».
+    #[test]
+    fn a_confirmation_says_offline_only_for_an_offline_document() {
+        let event = "OFFLINE_DRAIN_KVT2_ADVANCED";
+        assert_eq!(
+            document_event(event, Some(true)),
+            Some("ДПС підтвердила офлайн-документ")
+        );
+        assert_eq!(
+            document_event(event, Some(false)),
+            Some("ДПС підтвердила документ")
+        );
+        assert_eq!(
+            document_event(event, None),
+            Some("ДПС підтвердила документ")
+        );
+        assert_eq!(audit_event(event), Some("ДПС підтвердила документ"));
+        // Any other event reads as the glossary says, whatever the origin.
+        assert_eq!(
+            document_event("STAGE_FINALIZE_ACK", Some(true)),
+            audit_event("STAGE_FINALIZE_ACK")
+        );
+    }
+
+    /// F7 — the tip guard's block reads in words, and its details name both ids instead of the
+    /// English rationale; a payload without a known divergence is shown as it is.
+    #[test]
+    fn the_tip_guard_block_reads_in_words() {
+        assert_eq!(
+            audit_event("TIP_GUARD_STALE_LEDGER"),
+            Some("касу заблоковано під час запуску: документи в ДПС не збігаються з документами шлюза")
+        );
+        let mismatch = r#"{"divergence":"MISMATCH","expected_server_fiscal_no":"OUR-7","dps_last_chk_id":"THEIRS-9","rationale":"boot tip-guard: …"}"#;
+        assert_eq!(
+            event_details("TIP_GUARD_STALE_LEDGER", Some(mismatch)).as_deref(),
+            Some("у ДПС останній документ — THEIRS-9, у шлюзі — OUR-7")
+        );
+        let not_found = r#"{"divergence":"NOT_FOUND","expected_server_fiscal_no":"OUR-7","dps_last_chk_id":"NotFound"}"#;
+        assert_eq!(
+            event_details("TIP_GUARD_STALE_LEDGER", Some(not_found)).as_deref(),
+            Some("у ДПС немає жодного документа каси, у шлюзі останній — OUR-7")
+        );
+        let malformed = r#"{"divergence":"MALFORMED_TAIL"}"#;
+        assert_eq!(
+            event_details("TIP_GUARD_STALE_LEDGER", Some(malformed)).as_deref(),
+            Some("останній надісланий документ шлюза не має фіскального номера ДПС")
+        );
+        assert_eq!(
+            event_details("TIP_GUARD_STALE_LEDGER", Some(r#"{"divergence":"NEW"}"#)),
+            None
+        );
+        assert_eq!(
+            event_details("TIP_GUARD_STALE_LEDGER", Some("not json")),
+            None
+        );
+        assert_eq!(event_details("TIP_GUARD_STALE_LEDGER", None), None);
+        assert_eq!(event_details("TIP_GUARD_OK", Some(mismatch)), None);
+    }
+
+    /// F7 — the blocked register's card: what happened with both ids (a missing one in words),
+    /// and why re-adoption is not possible yet.
+    #[test]
+    fn the_blocked_register_reads_with_both_ids() {
+        assert_eq!(
+            tip_block_sentence(Some("THEIRS-9"), Some("OUR-7")),
+            "Касою працювали поза шлюзом або базу відновлено з копії: у ДПС останній документ — \
+             THEIRS-9, у шлюзі — OUR-7."
+        );
+        assert_eq!(
+            tip_block_sentence(None, None),
+            "Касою працювали поза шлюзом або базу відновлено з копії: у ДПС останній документ — \
+             невідомо, у шлюзі — немає."
+        );
+        assert_eq!(READOPT_ACTION, "Прийняти касу заново");
+        assert_eq!(
+            readopt_unmet("Зміна в шлюзі не закрита — спершу закрийте її."),
+            "Прийняти касу заново поки не можна. Зміна в шлюзі не закрита — спершу закрийте її."
+        );
     }
 }
