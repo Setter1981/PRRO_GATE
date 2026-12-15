@@ -429,11 +429,6 @@ enum AdminCmd {
         fiscal_number: String,
     },
 
-    /// Point an operator at the place its key file now lives — for a key that MOVED (another
-    /// folder or drive, a database carried to another computer). The file must open with the
-    /// password already stored for the operator and, if the old file is still readable, be
-    /// the same key. Does not replace the key, the cashier or the password. Stop the service
-    /// first.
     /// Put the databases back from snapshots made by the gateway's backups. Stop the
     /// service first. Each snapshot is checked before anything is touched (intact, the
     /// right kind of database, not from a newer version); the current files are renamed
@@ -451,6 +446,11 @@ enum AdminCmd {
         #[arg(long)]
         secure: Option<PathBuf>,
     },
+    /// Point an operator at the place its key file now lives — for a key that MOVED (another
+    /// folder or drive, a database carried to another computer). The file must open with the
+    /// password already stored for the operator and, if the old file is still readable, be
+    /// the same key. Does not replace the key, the cashier or the password. Stop the service
+    /// first.
     SetOperatorKeyPath {
         #[arg(long)]
         config: PathBuf,
