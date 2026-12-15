@@ -327,6 +327,11 @@ async fn a_dry_run_checks_the_key_and_writes_nothing() {
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
     assert!(stdout(&out).contains("ADMIN_OPERATOR_WOULD_REGISTER OK fiscal_number=4000000001"));
     assert!(!stdout(&out).contains("ADMIN_OPERATOR_REGISTERED"));
+    assert!(
+        stderr(&out).contains("key opened; certificate valid until 2049-12-31T23:59:59Z"),
+        "{}",
+        stderr(&out)
+    );
     assert_eq!(s.written().await, (vec![], 0), "nothing is written");
 }
 
@@ -342,6 +347,11 @@ async fn registered_and_a_re_run_with_if_absent_is_the_same_key_and_changes_noth
     );
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
     assert!(stdout(&out).contains("ADMIN_OPERATOR_REGISTERED OK fiscal_number=4000000001"));
+    assert!(
+        stderr(&out).contains("key opened; certificate valid until 2049-12-31T23:59:59Z"),
+        "{}",
+        stderr(&out)
+    );
     let first = s.written().await;
     assert_eq!(
         first.0,
@@ -356,6 +366,10 @@ async fn registered_and_a_re_run_with_if_absent_is_the_same_key_and_changes_noth
         "ADD_OPERATOR_OUTCOME ALREADY_SAME_KEY valid_to=2049-12-31"
     );
     assert_eq!(again.status.code(), Some(0), "{}", stderr(&again));
+    assert!(stdout(&again).contains(
+        "ADMIN_OPERATOR_ALREADY_REGISTERED OK fiscal_number=4000000001 (with this key; nothing \
+         was changed)"
+    ));
     assert_eq!(s.written().await, first, "a re-run changes nothing");
 }
 
@@ -436,12 +450,13 @@ async fn a_key_that_does_not_open_with_the_password_is_83() {
     let out = s.add(CASHIER, &key, "Not-The-Password-11", &CODES);
 
     let line = token_line(&out, &key);
-    assert!(
-        line.starts_with("ADD_OPERATOR_OUTCOME KEY_DOES_NOT_OPEN reason="),
-        "{line}"
+    assert_eq!(
+        line,
+        "ADD_OPERATOR_OUTCOME KEY_DOES_NOT_OPEN reason=WrongPassword"
     );
     assert!(!line.contains("Not-The-Password-11"), "{line}");
     assert_eq!(out.status.code(), Some(83), "{}", stderr(&out));
+    assert!(stderr(&out).contains("the key cannot be opened (WrongPassword)"));
     assert_eq!(s.written().await, (vec![], 0));
 }
 
@@ -457,6 +472,7 @@ async fn an_expired_key_is_84_with_its_end_date() {
         "ADD_OPERATOR_OUTCOME CERTIFICATE_EXPIRED valid_to=2023-11-14"
     );
     assert_eq!(out.status.code(), Some(84), "{}", stderr(&out));
+    assert!(stderr(&out).contains("the key's certificate expired on 2023-11-14T22:13:20Z"));
 }
 
 #[tokio::test]
@@ -501,6 +517,7 @@ async fn a_key_without_its_certificate_a_dry_run_asks_no_ca_and_the_real_run_is_
         "ADD_OPERATOR_OUTCOME WOULD_REGISTER certificate=from-ca"
     );
     assert_eq!(dry.status.code(), Some(0), "{}", stderr(&dry));
+    assert!(stderr(&dry).contains("the real run fetches it from the CA"));
 
     let real = s.add(CASHIER, &key, KEY_ONLY_PFX_PASSWORD, &CODES);
 
@@ -562,6 +579,7 @@ async fn a_register_not_on_this_gateway_is_87() {
         "ADD_OPERATOR_OUTCOME REGISTER_UNKNOWN"
     );
     assert_eq!(out.status.code(), Some(87), "{}", stderr(&out));
+    assert!(stderr(&out).contains("\"4000000009\" not registered in fiscal_number_config"));
 }
 
 #[tokio::test]
