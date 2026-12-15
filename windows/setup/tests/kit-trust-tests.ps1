@@ -252,7 +252,7 @@ try {
         'setup.cmd', 'uninstall.cmd', 'status.cmd', 'summary.cmd', 'prro.exe', 'rehearsal.ps1', 'rig-mapping.ps1',
         'rig-webcheck.ps1', 'mapping.ps1', 'mapping.cmd', 'gateway-setup.cmd', 'gateway-add-register.cmd', 'gateway-start.cmd',
         'mirror-start.cmd', 'gateway-service-on.cmd', 'gateway-service-off.cmd', 'autostart-on.cmd', 'autostart-off.cmd',
-        'journal.cmd', 'rehearsal-status.cmd', 'README.txt')
+        'journal.cmd', 'reconcile.cmd', 'rehearsal-status.cmd', 'README.txt')
     foreach ($name in $files) { [IO.File]::WriteAllText((Join-Path $kit $name), "exit 0`r`n") }
     foreach ($name in @('prro.exe', 'PrroWebCheckTee.dll')) { Set-Content -LiteralPath (Join-Path $kit $name) -Stream 'Zone.Identifier' -Value "[ZoneTransfer]`r`nZoneId=3" }
     $env:PRRO_RIG_DATA = $rigData

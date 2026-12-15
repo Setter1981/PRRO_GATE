@@ -845,6 +845,27 @@ async fn closing_cash(
     fiscal_number: &str,
     d: &DocumentView,
 ) -> Result<Option<i64>, PrintViewError> {
+    Ok(shift_drawer(main, fiscal_number, d)
+        .await?
+        .and_then(|drawer| drawer.closing_cash_kop))
+}
+
+/// The drawer of a document's shift, as a Z states it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShiftDrawer {
+    /// The closing cash — `None` until the shift is `CLOSED` ([`closing_cash`]'s rule).
+    pub closing_cash_kop: Option<i64>,
+    /// `CARRY` / `RESET`: the mode the shift was opened in (migration 052).
+    pub opening_cash_mode: String,
+}
+
+/// The [`ShiftDrawer`] of `d`'s shift; `None` when `d` names no shift of `fiscal_number`.
+/// One pool read.
+pub async fn shift_drawer(
+    main: &SqlitePool,
+    fiscal_number: &str,
+    d: &DocumentView,
+) -> Result<Option<ShiftDrawer>, PrintViewError> {
     let Some(shift_id) = d
         .shift_id
         .as_deref()
@@ -855,9 +876,10 @@ async fn closing_cash(
     let shift = register_views::shift(main, fiscal_number, &shift_id)
         .await
         .map_err(unreadable)?;
-    Ok(shift
-        .filter(|s| s.state == "CLOSED")
-        .map(|s| s.cash_balance_kop))
+    Ok(shift.map(|s| ShiftDrawer {
+        closing_cash_kop: (s.state == "CLOSED").then_some(s.cash_balance_kop),
+        opening_cash_mode: s.opening_cash_mode,
+    }))
 }
 
 /// A Z / X report body from one Z body's totals.

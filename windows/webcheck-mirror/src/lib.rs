@@ -5,6 +5,7 @@
 
 pub mod decimal;
 pub mod heartbeat;
+pub mod reconcile;
 pub mod run;
 pub mod spool;
 pub mod translate;
