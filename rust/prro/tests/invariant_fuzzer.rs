@@ -12100,6 +12100,47 @@ fn print_oracle_holds_an_offline_excise_shift_through_its_drain() {
     });
 }
 
+/// Paid receipts on paper (the paid-receipt ops, #538): change from a cash leg, card + cash with
+/// the change from the cash leg, two cash legs with the change from the larger, a return paid back
+/// card + cash — then a taxed basket receipt, the X and the Z, all under the full harness with the
+/// print oracle. Every printed leg must be its signed `<M SM>` and the change Σ `<M RM>`; the Z's
+/// forms (cash and card) its signed `<M>` rows. Not vacuous: three signed sales carry an `RM`,
+/// and the Z signs a non-cash form beside the cash one.
+#[test]
+fn print_oracle_holds_paid_receipts_with_change_and_mixed_legs() {
+    use op::{Basket, PaidShape, ReturnShape};
+    let ops = vec![
+        Op::PaidSell(PaidShape::OverpaidCash),
+        Op::PaidSell(PaidShape::CardAndCashWithChange),
+        Op::PaidSell(PaidShape::TwoCashLegs),
+        Op::PaidReturn(ReturnShape::CardAndCash),
+        Op::Basket(Basket::Excise),
+        Op::OnlineSell(DpsScript::ack_path()),
+        Op::XReport,
+        Op::OnlineZReport(DpsScript::ack_path()),
+    ];
+    s3_rt().block_on(async {
+        let ctx = run_harness(
+            &ops,
+            interp::FuzzCtx::new_online_open_shift().await,
+            RefModel::new_online_open_shift(),
+        )
+        .await;
+        let sells = signed_xml_of(&ctx, "SELL").await;
+        let with_change = sells.iter().filter(|x| x.contains(" RM=\"")).count();
+        assert_eq!(with_change, 3, "three signed sales give change: {sells:#?}");
+        let z = signed_xml_of(&ctx, "Z_REPORT").await;
+        assert_eq!(z.len(), 1, "one Z: {z:?}");
+        assert!(
+            z[0].contains("T=\"0\"")
+                && z[0].matches("<M ").count() >= 2
+                && z[0].contains(" DTI=\""),
+            "the Z signs a cash and a non-cash form and the basket's excise: {}",
+            z[0]
+        );
+    });
+}
+
 /// The reality lane's registers carry their baskets (`reality::basket_of`): register 1 sells «ГБ»,
 /// register 2 the mixed basket and takes one back; both Z sign excise, and every register's paper
 /// is held against it (the lane's terminal print check).
