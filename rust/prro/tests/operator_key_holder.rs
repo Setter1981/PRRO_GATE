@@ -73,31 +73,39 @@ fn elements(der: &[u8]) -> Vec<Vec<u8>> {
     out
 }
 
-/// The harness's signing certificate ([`certificate_for`]) issued, as it were, to a cashier
-/// whose subject `serialNumber` is `serial` — `TINUA-<tax number>` names him. Nothing is signed
-/// again: the loader reads a certificate, it does not verify it.
-fn certificate_with_serial(serial: &str) -> Vec<u8> {
+/// The harness's signing certificate ([`certificate_for`], whose template ended in 2023)
+/// re-issued, as it were, until the end of 2049 — the command line opens a key against today's
+/// clock — and, given `serial`, to a cashier whose subject `serialNumber` is `serial`
+/// (`TINUA-<tax number>` names him); `None` keeps the template's subject, which names no tax
+/// number. Nothing is signed again: the loader reads a certificate, it does not verify it.
+fn certificate(serial: Option<&str>) -> Vec<u8> {
     let cert = certificate_for(&param_d());
     let parts = elements(&cert);
+    // version, serial number, signature algorithm, issuer, VALIDITY, SUBJECT, key, extensions
     let mut tbs = elements(&parts[0]);
-    let rdn = |oid: &[u8], value: &str| {
-        tlv(
-            0x31,
-            &tlv(
-                0x30,
-                &[tlv(0x06, oid), tlv(0x0c, value.as_bytes())].concat(),
-            ),
-        )
-    };
-    // version, serial number, signature algorithm, issuer, validity, SUBJECT, key, extensions
-    tbs[5] = tlv(
+    tbs[4] = tlv(
         0x30,
-        &[
-            rdn(&[0x55, 0x04, 0x03], "Касир"),
-            rdn(&[0x55, 0x04, 0x05], serial),
-        ]
-        .concat(),
+        &[tlv(0x17, b"170714024000Z"), tlv(0x17, b"491231235959Z")].concat(),
     );
+    if let Some(serial) = serial {
+        let rdn = |oid: &[u8], value: &str| {
+            tlv(
+                0x31,
+                &tlv(
+                    0x30,
+                    &[tlv(0x06, oid), tlv(0x0c, value.as_bytes())].concat(),
+                ),
+            )
+        };
+        tbs[5] = tlv(
+            0x30,
+            &[
+                rdn(&[0x55, 0x04, 0x03], "Касир"),
+                rdn(&[0x55, 0x04, 0x05], serial),
+            ]
+            .concat(),
+        );
+    }
     tlv(
         0x30,
         &[tlv(0x30, &tbs.concat()), parts[1].clone(), parts[2].clone()].concat(),
@@ -109,23 +117,29 @@ fn key_issued_to(tin: &str) -> Vec<u8> {
     jks(
         &param_d(),
         PASSWORD,
-        &[certificate_with_serial(&format!("TINUA-{tin}"))],
+        &[certificate(Some(&format!("TINUA-{tin}")))],
     )
+}
+
+/// A key container whose certificate names no tax number.
+fn key_naming_nobody() -> Vec<u8> {
+    jks(&param_d(), PASSWORD, &[certificate(None)])
 }
 
 /// The certificates the tests rely on say what the tests take them to say — else a
 /// "registered" below would pass for a certificate that names nobody.
 #[test]
 fn the_test_certificates_name_whom_they_should() {
-    let named = certificate_with_serial(&format!("TINUA-{HOLDER}"));
     assert_eq!(
-        prro::cashier_keys::cert_person_tax_number(&named).as_deref(),
+        prro::cashier_keys::cert_person_tax_number(&certificate(Some(&format!(
+            "TINUA-{HOLDER}"
+        ))))
+        .as_deref(),
         Some(HOLDER)
     );
     assert_eq!(
-        prro::cashier_keys::cert_person_tax_number(&certificate_for(&param_d())),
-        None,
-        "the harness's own certificate names no tax number"
+        prro::cashier_keys::cert_person_tax_number(&certificate(None)),
+        None
     );
 }
 
@@ -295,7 +309,7 @@ async fn add_operator_registers_a_key_whose_certificate_names_no_tax_number_as_b
     let dir = tempfile::tempdir().unwrap();
     let cfg = gateway(dir.path());
 
-    let out = add_operator(dir.path(), &cfg, SOMEONE_ELSE, &cashier_jks(PASSWORD));
+    let out = add_operator(dir.path(), &cfg, SOMEONE_ELSE, &key_naming_nobody());
 
     assert!(out.status.success(), "{}", stderr(&out));
     let (operators, events) = written(dir.path()).await;
@@ -421,7 +435,7 @@ async fn the_page_registers_the_key_under_its_holders_tax_number() {
 async fn the_page_registers_a_key_whose_certificate_names_no_tax_number_as_before() {
     let (ui, before) = page().await;
 
-    let r = page_adds(&ui, SOMEONE_ELSE, &cashier_jks(PASSWORD)).await;
+    let r = page_adds(&ui, SOMEONE_ELSE, &key_naming_nobody()).await;
 
     ok_page(&r);
     assert!(
