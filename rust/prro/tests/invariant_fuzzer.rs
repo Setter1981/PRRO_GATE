@@ -6334,9 +6334,13 @@ async fn ext_step_checked(
     if let Err(d) = oracle::check_ledger_identities(&ctx.pool, ctx.fn_id(), next_lnd_before).await {
         panic!("ledger identities after {step:?}: {}", d.0);
     }
-    if let Err(d) =
-        print_oracle::check_after_step(&ctx.pool, &ctx.pool_secure, ctx.fn_id(), next_lnd_before)
-            .await
+    if let Err(d) = Box::pin(print_oracle::check_after_step(
+        &ctx.pool,
+        &ctx.pool_secure,
+        ctx.fn_id(),
+        next_lnd_before,
+    ))
+    .await
     {
         panic!("print = signed after {step:?}: {}", d.0);
     }
@@ -6347,7 +6351,8 @@ async fn ext_step_checked(
 /// shift and its period report, printed through the reprint route's builder, against the signed
 /// XML (`print_oracle::check_all`) — after the settle, so what the recovery issued is held too.
 async fn terminal_print_check(ctx: &interp::FuzzCtx) {
-    if let Err(d) = print_oracle::check_all(&ctx.pool, &ctx.pool_secure, ctx.fn_id()).await {
+    if let Err(d) = Box::pin(print_oracle::check_all(&ctx.pool, &ctx.pool_secure, ctx.fn_id())).await
+    {
         panic!("terminal print = signed: {}", d.0);
     }
 }
@@ -6740,10 +6745,16 @@ async fn harness_step(
     }
     // The print oracle (model-free, like the identities above): every document this op minted,
     // printed through the reprint route's builder, against its signed XML; the X of the open
-    // shift against the Z the signer would build from the same body.
-    if let Err(d) =
-        print_oracle::check_after_step(&ctx.pool, &ctx.pool_secure, ctx.fn_id(), next_lnd_before)
-            .await
+    // shift against the Z the signer would build from the same body. Boxed: its state (the print
+    // view builders and the signer's Z builder) stays off this step's own future, which every lane
+    // nests several levels deep on the test thread's stack.
+    if let Err(d) = Box::pin(print_oracle::check_after_step(
+        &ctx.pool,
+        &ctx.pool_secure,
+        ctx.fn_id(),
+        next_lnd_before,
+    ))
+    .await
     {
         panic!("print = signed after {op:?}: {}", d.0);
     }
