@@ -1074,7 +1074,14 @@ pub async fn check_x_report(
 ) -> Result<(), Divergence> {
     let label = format!("fn {fiscal_number} X report");
     let open = shift_open(main, fiscal_number).await?;
-    let viewed = printable::view(main, secure, fiscal_number, &PrintSource::XReport, Utc::now()).await;
+    let viewed = printable::view(
+        main,
+        secure,
+        fiscal_number,
+        &PrintSource::XReport,
+        Utc::now(),
+    )
+    .await;
     let (doc, rp) = match viewed {
         Ok(v) => v,
         Err(_) if !open => return Ok(()),
@@ -1089,19 +1096,46 @@ pub async fn check_x_report(
     printable::block(&doc, &rp, rp.settings.width())
         .map_err(|e| fail(&label, "layout refused", format!("{e}")))?;
     let Document::XReport { report, .. } = &doc else {
-        return Err(fail(&label, "document kind", format!("an X printed as {doc:?}")));
+        return Err(fail(
+            &label,
+            "document kind",
+            format!("an X printed as {doc:?}"),
+        ));
     };
     let body = prro::runtime::ingress::convert::aggregate_z_payload(main, fiscal_number)
         .await
-        .map_err(|e| fail(&label, "the Z body", format!("cannot aggregate the shift: {e}")))?;
+        .map_err(|e| {
+            fail(
+                &label,
+                "the Z body",
+                format!("cannot aggregate the shift: {e}"),
+            )
+        })?;
     let xml = prro::services::write_path::stage_sign::z_report_xml_from_json_for_testing(
-        prro::xml::DocumentHeader::with_defaults(fiscal_number, "12345678", 1, "20260101000000", ""),
+        prro::xml::DocumentHeader::with_defaults(
+            fiscal_number,
+            "12345678",
+            1,
+            "20260101000000",
+            "",
+        ),
         1,
         &body.payload_json,
     )
-    .map_err(|e| fail(&label, "the Z body", format!("the signer cannot build the Z: {e}")))?;
+    .map_err(|e| {
+        fail(
+            &label,
+            "the Z body",
+            format!("the signer cannot build the Z: {e}"),
+        )
+    })?;
     let signed = signed_report(&decode(&label, &xml)?)?;
-    check_shift_report(&label, report, &signed, &letters(secure, fiscal_number).await?)
+    check_shift_report(
+        &label,
+        report,
+        &signed,
+        &letters(secure, fiscal_number).await?,
+    )
 }
 
 /// The period report over every day against the Z reports that printed (`zs`, `lnd` order).
@@ -1133,13 +1167,20 @@ pub async fn check_period_report(
         Err(e) => Err(fail(
             &label,
             "issued but refused",
-            format!("{} Z printed, yet the period report is refused: {e}", zs.len()),
+            format!(
+                "{} Z printed, yet the period report is refused: {e}",
+                zs.len()
+            ),
         )),
         Ok((doc, rp)) => {
             printable::block(&doc, &rp, rp.settings.width())
                 .map_err(|e| fail(&label, "layout refused", format!("{e}")))?;
             let Document::PeriodReport { report, .. } = &doc else {
-                return Err(fail(&label, "document kind", format!("a period printed as {doc:?}")));
+                return Err(fail(
+                    &label,
+                    "document kind",
+                    format!("a period printed as {doc:?}"),
+                ));
             };
             check_period(&label, report, zs, &letters(secure, fiscal_number).await?)
         }
