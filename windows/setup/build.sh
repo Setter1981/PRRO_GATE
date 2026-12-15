@@ -76,7 +76,7 @@ with_bom_crlf "$here/mapping.ps1" "$kit/mapping.ps1"
 with_bom_crlf "$here/maria-tap.ps1" "$kit/maria-tap.ps1"
 with_bom_crlf "$here/README.txt" "$kit/README.txt"
 for f in setup.cmd uninstall.cmd status.cmd summary.cmd gateway-setup.cmd gateway-start.cmd \
-         mirror-start.cmd autostart-on.cmd autostart-off.cmd journal.cmd rehearsal-status.cmd \
+         mirror-start.cmd autostart-on.cmd autostart-off.cmd journal.cmd reconcile.cmd rehearsal-status.cmd \
          mapping.cmd gateway-add-register.cmd gateway-service-on.cmd gateway-service-off.cmd \
          maria-tap-on.cmd maria-tap-off.cmd maria-tap-status.cmd; do
   crlf "$here/$f" "$kit/$f"

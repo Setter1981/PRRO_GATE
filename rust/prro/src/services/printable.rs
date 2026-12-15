@@ -21,6 +21,7 @@ use sqlx::SqlitePool;
 
 use crate::db::models::ids::DocumentId;
 use crate::db::repositories::document_files::{self, DocumentFileKind};
+use crate::db::repositories::register_views;
 use crate::services::print_view::{self, PrintViewError, RegisterPrint, Selector};
 
 /// The block's own schema number (the `schema` field).
@@ -58,6 +59,47 @@ pub struct PrintBlock {
     /// document holds the local time only, and one hour a year (the autumn clock change) the
     /// offset would be a guess.
     pub issued_at: String,
+}
+
+/// A Z report's figures in machine-readable form, beside its block in the reprint route's
+/// answer — for a reader that compares Z reports instead of printing them (the parallel run's
+/// shift reconciliation, `windows/webcheck-mirror` `reconcile`). Read-only, like the block.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ZReportFigures {
+    /// The Z's stored unsigned XML ([`z_report_xml`]; the ingress answer's `report_xml`): its
+    /// `<TXS>`, `<M>`, `<IO>`, `<NC>`, `<EPZ>` rows in kopecks, as signed. `null` when none is
+    /// stored.
+    pub report_xml: Option<String>,
+    /// The closing drawer of the Z's shift; `null` until the shift is `CLOSED`.
+    pub cash_in_safe_kop: Option<i64>,
+    /// `CARRY` / `RESET` — the mode the Z's shift was opened in (migration 052); `null` when
+    /// the Z names no shift.
+    pub opening_cash_mode: Option<String>,
+}
+
+/// The [`ZReportFigures`] of the Z report of `fiscal_number` printed under `number` (its
+/// [`PrintBlock::fiscal_id`]); `Ok(None)` when that number is not a Z report's. Pool reads only.
+pub async fn z_report_figures(
+    main: &SqlitePool,
+    fiscal_number: &str,
+    number: &str,
+) -> Result<Option<ZReportFigures>, PrintViewError> {
+    let unreadable = |e: String| PrintViewError::Unreadable(e);
+    let found = register_views::document_by_printed_number(main, fiscal_number, number.trim())
+        .await
+        .map_err(|e| unreadable(e.to_string()))?;
+    let Some(d) = found.filter(|d| d.doc_type == "Z_REPORT") else {
+        return Ok(None);
+    };
+    let report_xml = z_report_xml(main, d.document_id)
+        .await
+        .map_err(unreadable)?;
+    let drawer = print_view::shift_drawer(main, fiscal_number, &d).await?;
+    Ok(Some(ZReportFigures {
+        report_xml,
+        cash_in_safe_kop: drawer.as_ref().and_then(|s| s.closing_cash_kop),
+        opening_cash_mode: drawer.map(|s| s.opening_cash_mode),
+    }))
 }
 
 /// What to print.

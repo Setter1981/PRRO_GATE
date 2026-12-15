@@ -30,6 +30,9 @@
     AutostartOn    шлюз и зеркало будут запускаться при входе в Windows.
     AutostartOff   отменяет автозапуск.
     Journal        счётчики журнала сравнения (только числа).
+    Reconcile      сверка смен: Z-отчёт WebCheck (из записи) рядом с Z шлюза, строка за
+                   строкой, итог EQUAL / DIFFERS (только числа). -ReconcileArgs: «--date ГГГГ-ММ-ДД»
+                   или «--last» и пары «касса 1С=касса шлюза»; без пар — все кассы соответствий.
     Status         что настроено и что сейчас работает.
 
   Данные лежат в %ProgramData%\PrroWebCheckRig (переменная PRRO_RIG_DATA задаёт другую папку):
@@ -49,7 +52,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)]
-    [ValidateSet('GatewaySetup', 'GatewayAddRegister', 'GatewayStart', 'GatewayServiceOn', 'GatewayServiceOff', 'MirrorStart', 'AutostartOn', 'AutostartOff', 'Journal', 'Status')]
+    [ValidateSet('GatewaySetup', 'GatewayAddRegister', 'GatewayStart', 'GatewayServiceOn', 'GatewayServiceOff', 'MirrorStart', 'AutostartOn', 'AutostartOff', 'Journal', 'Reconcile', 'Status')]
     [string]$Action,
 
     # GatewaySetup без вопросов (для проверки комплекта): все номера параметрами.
@@ -66,7 +69,13 @@ param(
     # GatewaySetup: только показать сводку, ничего не записывать.
     [switch]$DryRun,
     # GatewaySetup: не ждать подтверждения (для проверки комплекта).
-    [switch]$Yes
+    [switch]$Yes,
+
+    # Reconcile: what reconcile.cmd was given, as one string (cmd.exe splits %1 at «=», and
+    # PowerShell would take «--last» for a parameter of its own). Not named «Arguments»:
+    # PowerShell names ignore case, and the actions' own $arguments arrays would become this
+    # typed string.
+    [string]$ReconcileArgs = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -247,10 +256,15 @@ function Select-WebCheckRegisters($webCheck) {
             if (@($list | Where-Object { $_.fn -eq $token }).Count -gt 0) { $fn = $token }
             elseif ([int]::TryParse($token, [ref]$position) -and $position -ge 1 -and $position -le $list.Count) { $fn = $list[$position - 1].fn }
             else { $unknown += $token; continue }
-            if ($chosen -notcontains $fn) { $chosen += $fn }
+            $chosen += $fn
         }
-        if ($unknown.Count -eq 0) { return @($chosen) }
-        Write-Host "  Таких касс в списке нет: $($unknown -join ', ')." -ForegroundColor Yellow
+        # Одна касса WebCheck — один раз (то же правило, что для файла ответов).
+        # Касса шлюза и порт ещё не выбраны: у каждой строки свои, чтобы сработало только это правило.
+        $i = 0
+        $twice = @(Test-RegisterUniqueness @($chosen | ForEach-Object { $i++; [pscustomobject]@{ webcheck = $_; gateway = "?$i"; port = $i } }))
+        if ($unknown.Count -eq 0 -and $twice.Count -eq 0) { return @($chosen) }
+        if ($unknown.Count -gt 0) { Write-Host "  Таких касс в списке нет: $($unknown -join ', ')." -ForegroundColor Yellow }
+        foreach ($message in $twice) { Write-Host "  Не підходить: $message" -ForegroundColor Yellow }
     }
 }
 
@@ -359,11 +373,20 @@ switch ($Action) {
 
     'GatewaySetup' {
         if (-not (Test-Path -LiteralPath $GatewayExe)) { Fail "Нет $GatewayExe — комплект неполный." }
+        # Уже настроенный шлюз поверх не перенастраивается. С файлом ответов (или параметрами)
+        # его кассы сравниваются с записанными: то же самое — ничего не меняется; касса шлюза под
+        # другой кассой WebCheck — отказ с номерами.
+        $setUpMessage = ''
         if (-not (Test-GatewayDirOpen)) {
-            Fail "Шлюз уже настроен и установлен службой: папка $GatewayDir закрыта для всех, кроме SYSTEM и Администраторов. Повторная настройка поверх не делается."
+            $setUpMessage = "Шлюз уже настроен и установлен службой: папка $GatewayDir закрыта для всех, кроме SYSTEM и Администраторов. Повторная настройка поверх не делается."
         }
-        if (Test-Path -LiteralPath $ConfigFile) {
-            Fail "Шлюз уже настроен ($ConfigFile). Повторная настройка поверх не делается: в базе шлюза — выпущенные документы кассы."
+        elseif (Test-Path -LiteralPath $ConfigFile) {
+            $setUpMessage = "Шлюз уже настроен ($ConfigFile). Повторная настройка поверх не делается: в базе шлюза — выпущенные документы кассы. Ещё одна касса — gateway-add-register.cmd."
+        }
+        $recorded = @()
+        if (Test-Path -LiteralPath $SettingsFile) { $recorded = @((Get-RigMapping (Read-Settings)).registers) }
+        if ($setUpMessage -and ($recorded.Count -eq 0 -or (-not $GatewayFn -and -not (Test-Path -LiteralPath $AnswersFile)))) {
+            Fail $setUpMessage
         }
 
         Write-Host 'Касса шлюза должна быть ТЕСТОВОЙ (демо-сервер ДПС) — не боевой.'
@@ -432,8 +455,20 @@ switch ($Action) {
             cashiers  = @()
             pay_forms = @()
         }
+        # Каждая касса — один раз (rig-mapping.ps1, Test-RegisterUniqueness) и не под другой кассой
+        # WebCheck, чем уже записано на этом шлюзе. До любой записи и до вызова шлюза.
         $problems += @(Test-RigMapping $mapping)
+        $problems += @(Test-RegistersAgainstRecorded $mapping.registers $recorded)
         if ($problems.Count -gt 0) { Fail ("Так настроить нельзя:`n  " + ($problems -join "`n  ")) }
+        if ($setUpMessage) {
+            if (Test-SameRegisters $mapping.registers $recorded) {
+                Write-Host ''
+                Write-Host 'Ці каси вже налаштовані на цьому шлюзі саме так - нічого не змінюється.' -ForegroundColor Green
+                exit 0
+            }
+            Fail $setUpMessage
+        }
+        $uniqueness = "Номери кас: кожна каса WebCheck і кожна каса шлюзу - по одному разу, порти різні$(if ($recorded.Count -gt 0) { ', з уже налаштованим на цьому шлюзі не конфліктують' }) - ok."
 
         # Кассиры: из WebCheck через сам шлюз — только для выбранных касс; не выходит — как раньше.
         $cashierMode = 'none'
@@ -475,6 +510,7 @@ switch ($Action) {
                 registers      = $registers
                 cashier_mode   = $cashierMode
                 cashier_reason = $cashierReason
+                checks         = @($uniqueness)
                 writes         = @($ConfigFile, $SettingsFile, "$(Join-Path $GatewayDir 'var') - базы шлюза ($commands)")
             })
         Step 'Что будет сделано - проверьте'
@@ -566,16 +602,25 @@ switch ($Action) {
         # Касса из списка WebCheck (тем более боевая) кассой шлюза быть не может.
         $refusals = @(Test-GatewayRegisterNotWebCheck (Get-WebCheckRegisters (Get-WebCheckDir)).registers $GatewayFn)
         if ($refusals.Count -gt 0) { Fail ($refusals -join ' ') }
+        # Та же пара уже настроена — ничего не меняется (повторный запуск — не дубль).
+        $same = @($mapping.registers | Where-Object { [string]$_.webcheck -eq $WebCheckFn -and [string]$_.gateway -eq $GatewayFn })
+        if ($same.Count -gt 0 -and (-not $PSBoundParameters.ContainsKey('Port') -or [int]$same[0].port -eq $Port)) {
+            Write-Host "Каса WebCheck $WebCheckFn вже повторюється на касі шлюзу $GatewayFn (порт $($same[0].port)) - нічого не змінюється." -ForegroundColor Green
+            exit 0
+        }
         # Порт: если не задан явно — следующий за самым большим из занятых.
         if (-not $PSBoundParameters.ContainsKey('Port')) {
             $Port = (@($mapping.registers | ForEach-Object { [int]$_.port }) | Measure-Object -Maximum).Maximum + 1
         }
+        $new = [pscustomobject]@{ webcheck = $WebCheckFn; gateway = $GatewayFn; port = $Port }
         $candidate = [pscustomobject]@{
-            registers = @($mapping.registers) + [pscustomobject]@{ webcheck = $WebCheckFn; gateway = $GatewayFn; port = $Port }
+            registers = @($mapping.registers) + $new
             cashiers  = @($mapping.cashiers)
             pay_forms = @($mapping.pay_forms)
         }
-        $problems = @(Test-RigMapping $candidate)
+        # Те же правила, что у gateway-setup, — против уже настроенного (rig-mapping.ps1).
+        $problems = @(Test-RegistersAgainstRecorded @($new) $mapping.registers)
+        if ($problems.Count -eq 0) { $problems = @(Test-RigMapping $candidate) }
         if ($problems.Count -gt 0) { Fail ("Так добавить нельзя:`n  " + ($problems -join "`n  ")) }
 
         if (-not $SkipOperator) {
@@ -778,6 +823,26 @@ switch ($Action) {
         Write-Host '  diverged      - ответили по-разному: это и есть то, что надо разбирать'
         Write-Host '  rehearsal     - WebCheck отказал, шлюзу вызов отправлен всё равно (режим репетиции)'
         Write-Host '  not_mirrored  - вызов не переводится в команду шлюза (причина - в журнале)'
+    }
+
+    'Reconcile' {
+        $settings = Read-Settings
+        if (-not (Test-Path -LiteralPath $Spool)) { Fail "Нет папки записи прослойки: $Spool. Прослойка установлена (setup.cmd)?" }
+        $registers = @((Get-RigMapping $settings).registers)
+        $given = @($ReconcileArgs -split '\s+' | Where-Object { $_ })
+        $pairs = @($given | Where-Object { $_ -like '*=*' })
+        $options = @($given | Where-Object { $_ -notlike '*=*' })
+        if ($pairs.Count -eq 0) { $pairs = @($registers | ForEach-Object { "$($_.webcheck)=$($_.gateway)" }) }
+        # Every register of the gateway answers on its own port (the mirror's --gateway-map).
+        $gateway = @('--gateway', "http://127.0.0.1:$($registers[0].port)")
+        foreach ($r in $registers) {
+            if ($r.port -ne $registers[0].port) { $gateway += @('--gateway-map', "$($r.gateway)=http://127.0.0.1:$($r.port)") }
+        }
+        foreach ($pair in $pairs) {
+            $arguments = @('reconcile') + $gateway + @('--journal', $JournalFile) + $options + @($pair, $Spool)
+            & $MirrorExe @arguments
+            Write-Host ''
+        }
     }
 
     'Status' {
