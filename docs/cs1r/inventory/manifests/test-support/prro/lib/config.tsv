@@ -1,8 +1,10 @@
+test-support	prro	prro	config::tests::an_update_source_with_credentials_is_refused_at_load	false
 test-support	prro	prro	config::tests::backup_interval_clamps_and_defaults_in_range	false
 test-support	prro	prro	config::tests::clamped_max_skew_seconds_keeps_the_bounds_and_says_when_it_clamped	false
 test-support	prro	prro	config::tests::clock_check_clamped_interval_seconds_keeps_the_bounds_and_says_when_it_clamped	false
 test-support	prro	prro	config::tests::dps_request_timeout_clamps_out_of_range	false
 test-support	prro	prro	config::tests::drain_interval_clamps_and_defaults_in_range	false
+test-support	prro	prro	config::tests::every_address_in_a_message_loses_its_credentials_and_nothing_else	false
 test-support	prro	prro	config::tests::listen_addr_defaults_to_loopback	false
 test-support	prro	prro	config::tests::missing_secure_db_path_is_parse_error	false
 test-support	prro	prro	config::tests::online_convergence_interval_clamps_and_defaults_in_range	false

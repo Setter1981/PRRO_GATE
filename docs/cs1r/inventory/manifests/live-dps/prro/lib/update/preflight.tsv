@@ -1,0 +1,3 @@
+live-dps	prro	prro	update::preflight::tests::a_config_it_cannot_read_and_a_damaged_copy_fail	false
+live-dps	prro	prro	update::preflight::tests::damage_only_the_full_check_sees_fails_the_preflight	false
+live-dps	prro	prro	update::preflight::tests::passes_on_copies_and_never_touches_the_configured_databases	false
