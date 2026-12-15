@@ -120,7 +120,8 @@ fn deobfuscate(s: &str) -> Option<Zeroizing<Vec<u8>>> {
         let by = u8::try_from((len + i + 3) % 10).ok()?;
         *d = (*d + 10 - by) % 10;
     }
-    let mut bytes = Zeroizing::new(Vec::with_capacity(len / 3));
+    // Reserved up front (more than needed), so the buffer never moves and leaves no copy.
+    let mut bytes = Zeroizing::new(Vec::with_capacity(len));
     for t in shifted.chunks(3) {
         let value = u16::from(t[0]) * 100 + u16::from(t[1]) * 10 + u16::from(t[2]);
         bytes.push(u8::try_from(value).ok()?);
