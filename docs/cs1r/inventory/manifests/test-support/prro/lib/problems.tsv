@@ -1,0 +1,5 @@
+test-support	prro	prro	problems::tests::a_build_commit_passes_only_as_a_short_alphanumeric_token	false
+test-support	prro	prro	problems::tests::a_source_location_passes_only_as_a_path_token	false
+test-support	prro	prro	problems::tests::codes_pass_only_as_tokens	false
+test-support	prro	prro	problems::tests::the_fingerprint_names_no_register	false
+test-support	prro	prro	problems::tests::unknown_is_our_defect	false
