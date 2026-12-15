@@ -816,13 +816,19 @@ fn generator_emits_both_replenish_leaves() {
 /// the coverage evaporated. Four counters rather than two, because the two surfaces fail
 /// independently: the leaf rides `dps_script()` (so it reaches sells, drains and go-onlines) and
 /// `CrashSend` is its own `op()` arm.
+///
+/// 3000 sequences (it was 2000): each arm the alphabet grew by — the paid-receipt and lost-answer
+/// arms, then the print oracle's basket — thinned `CrashSend` (one of the 29 core arms) from ≈ 150
+/// per truth over 2000 sequences to ≈ 107, a hair above the floor, and the deterministic draw fell
+/// under it. The floor stays 100: at 3000 sequences the expected count is ≈ 160 and a halved
+/// weight (≈ 80) still trips it.
 #[test]
 fn generator_emits_both_peer_truths_on_leaf_and_crash() {
     let mut runner = TestRunner::deterministic();
     let strat = strategy::op_sequence();
     let (mut leaf_took, mut leaf_not) = (0usize, 0usize);
     let (mut crash_took, mut crash_not) = (0usize, 0usize);
-    for _ in 0..2000 {
+    for _ in 0..3000 {
         let seq = strat.new_tree(&mut runner).unwrap().current();
         for op in &seq {
             match op {
@@ -838,14 +844,16 @@ fn generator_emits_both_peer_truths_on_leaf_and_crash() {
     }
     // Same density-floor reasoning as the other anti-silent-zero pins: a dropped arm gives 0 and a
     // halved weight roughly halves the count, so a floor well under the expected value still trips.
+    // The leaf's floor scales with the draw (100 over 2000 → 150 over 3000, expected ≈ 280) so a
+    // halved weight still trips it.
     assert!(
-        leaf_took >= 100 && leaf_not >= 100,
-        "the annotated held leaf is under-emitted (took={leaf_took}, not_took={leaf_not} over 2000 \
+        leaf_took >= 150 && leaf_not >= 150,
+        "the annotated held leaf is under-emitted (took={leaf_took}, not_took={leaf_not} over 3000 \
          seqs) — the model's peer mirror silently falls back behind the `peer_unknown` gate"
     );
     assert!(
         crash_took >= 100 && crash_not >= 100,
-        "CrashSend is under-emitted (took={crash_took}, not_took={crash_not} over 2000 seqs) — the \
+        "CrashSend is under-emitted (took={crash_took}, not_took={crash_not} over 3000 seqs) — the \
          out-of-script crash dimension is dropped, and every Crash(Send) goes back to blinding the \
          axis for the rest of its sequence"
     );
