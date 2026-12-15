@@ -20,8 +20,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use sqlx::SqlitePool;
 
 use crate::op::{
-    DpsScript, L5Kind, Op, OperatorResolutionKind, PeerTruth, ReplenishLeaf, WireResponse,
-    DPS_RECOVERY_TIP,
+    DpsScript, L5Kind, Op, OperatorResolutionKind, PaidShape, PeerTruth, ReplenishLeaf,
+    ReturnShape, WireResponse, DPS_RECOVERY_TIP,
 };
 use prro::db::models::enums::{DocState, DocType, NodeMode, OfflineSessionState, ShiftState};
 
@@ -234,6 +234,17 @@ pub struct RefModel {
     /// real ledger on a fault re-sync, the one window in which reality can cross that boundary
     /// without the model predicting it.
     pub cash_by_lnd: BTreeMap<i64, i64>,
+    /// Paid receipts (audit row 20) — the Z payment-form rows each CURRENT-shift SELL / RETURN
+    /// contributes, keyed by lnd: `(type_code, name, in, out)`, what each leg SETTLED (handed over
+    /// less the change given from it).  Kept exactly like `cash_by_lnd` (recorded at mint whatever
+    /// the landing state, counted by `counted_in_turnover` on every read, cleared at a shift open,
+    /// re-scoped on a fault re-sync), so a Z's forms are derived from the same facts as the
+    /// drawer.
+    pub forms_by_lnd: BTreeMap<i64, Vec<ZForm>>,
+    /// Paid receipts — the model's own prediction of every Z it minted, by the Z's lnd: the
+    /// payment forms (`type_code`, `name`, in, out) aggregated over the shift's receipts counted
+    /// at that moment.  The harness compares each with the Z the op really minted.
+    pub z_forms_predicted: BTreeMap<i64, Vec<ZForm>>,
 
     // ── Cross-shift cash carry (mirrors prod `shifts.cash_balance_kop`) ────
     // Prod carry semantics (operator decision 2026-07-10, `cash_ledger.rs:13-18`):
@@ -333,6 +344,173 @@ pub struct RefModel {
 /// mirrors U1 D3 discipline for the cash oracle).
 pub const CASH_AMOUNT_KOP: i64 = 15_000;
 
+/// Paid receipts — one Z payment-form row: `(type_code, name, sum_in_kop, sum_out_kop)`.
+pub type ZForm = (String, String, i64, i64);
+
+/// Paid receipts — what one SELL / RETURN does to the money, as the model derives it: the drawer
+/// delta (cash legs net of change; `+` in, `−` out) and the Z payment-form rows it contributes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReceiptMoney {
+    pub cash: i64,
+    pub forms: Vec<ZForm>,
+}
+
+impl ReceiptMoney {
+    /// The fixture receipt (`interp.rs` `SELL_PAYLOAD`: one leg `"Cash"`, `type_code "0"`,
+    /// `CASH_AMOUNT_KOP`) — every core SELL / RETURN op and every crash-completed sell.
+    pub fn fixture(is_return: bool) -> Self {
+        let form = if is_return {
+            ("0".to_string(), "Cash".to_string(), 0, CASH_AMOUNT_KOP)
+        } else {
+            ("0".to_string(), "Cash".to_string(), CASH_AMOUNT_KOP, 0)
+        };
+        Self {
+            cash: if is_return {
+                -CASH_AMOUNT_KOP
+            } else {
+                CASH_AMOUNT_KOP
+            },
+            forms: vec![form],
+        }
+    }
+
+    /// The cash a RETURN pays out of the drawer (what the drawer floor is checked against);
+    /// `0` for a SELL.
+    fn cash_out(&self) -> i64 {
+        (-self.cash).max(0)
+    }
+}
+
+/// Paid receipts — the goods of every paid receipt: one line of 12 000 kop.  The model's OWN
+/// copy (anti-shared-const: the interpreter builds the request from its own table).
+const PAID_GOODS_KOP: i64 = 12_000;
+/// The names the fixture's payment slots carry (`interp.rs` `ensure_payment_methods`: slot 1
+/// cash "Готівка", slot 2 card "Картка") — what the Z groups a form by besides its class.
+const CASH_FORM_NAME: &str = "Готівка";
+const CARD_FORM_NAME: &str = "Картка";
+
+/// One payment leg of a paid receipt, as the model sees it.
+#[derive(Debug, Clone, Copy)]
+enum Leg {
+    Cash(i64),
+    Card(i64),
+}
+
+/// The L5 `Valid` probe's receipt (one cash leg of 15 000 in the "Готівка" slot).
+fn l5_valid_money() -> ReceiptMoney {
+    ReceiptMoney {
+        cash: CASH_AMOUNT_KOP,
+        forms: vec![(
+            "0".to_string(),
+            CASH_FORM_NAME.to_string(),
+            CASH_AMOUNT_KOP,
+            0,
+        )],
+    }
+}
+
+/// Paid receipts — the model's derivation of a paid receipt, from first principles (the rules of
+/// the reference program and the operator's decisions, not production's code): the declared total
+/// must be the goods; a SELL paid above the goods gives the excess as change from ONE cash leg,
+/// the largest (the earliest on a tie), and only up to that leg; a RETURN pays back exactly the
+/// goods.  `Err(code)`: refused before anything is minted, `code` naming the refusal.
+fn paid_money(declared: i64, legs: &[Leg], is_return: bool) -> Result<ReceiptMoney, &'static str> {
+    if declared != PAID_GOODS_KOP {
+        return Err("DeclaredTotalMismatch");
+    }
+    let amount = |l: &Leg| match l {
+        Leg::Cash(a) | Leg::Card(a) => *a,
+    };
+    let paid: i64 = legs.iter().map(amount).sum();
+    let mut change = vec![0_i64; legs.len()];
+    if is_return {
+        if paid != PAID_GOODS_KOP {
+            return Err("ReturnPaymentsMismatch");
+        }
+    } else if paid < PAID_GOODS_KOP {
+        return Err("UnderpaymentRefused");
+    } else if paid > PAID_GOODS_KOP {
+        let excess = paid - PAID_GOODS_KOP;
+        let mut from: Option<usize> = None;
+        for (i, l) in legs.iter().enumerate() {
+            if let Leg::Cash(a) = l {
+                if from.is_none_or(|j| *a > amount(&legs[j])) {
+                    from = Some(i);
+                }
+            }
+        }
+        match from {
+            Some(i) if excess <= amount(&legs[i]) => change[i] = excess,
+            _ => return Err("ChangeExceedsCash"),
+        }
+    }
+    let mut cash = 0;
+    let mut forms = Vec::new();
+    for (l, rm) in legs.iter().zip(change) {
+        let settled = amount(l) - rm;
+        let (code, name) = match l {
+            Leg::Cash(_) => {
+                cash += settled;
+                ("0", CASH_FORM_NAME)
+            }
+            Leg::Card(_) => ("1", CARD_FORM_NAME),
+        };
+        if settled != 0 {
+            let (inn, out) = if is_return {
+                (0, settled)
+            } else {
+                (settled, 0)
+            };
+            forms.push((code.to_string(), name.to_string(), inn, out));
+        }
+    }
+    Ok(ReceiptMoney {
+        cash: if is_return { -cash } else { cash },
+        forms,
+    })
+}
+
+/// Paid receipts — the model's prediction for an [`Op::PaidSell`]: the money, or the refusal.
+pub fn paid_sell_money(shape: PaidShape) -> Result<ReceiptMoney, &'static str> {
+    let g = PAID_GOODS_KOP;
+    let (declared, legs): (i64, Vec<Leg>) = match shape {
+        PaidShape::ExactCash => (g, vec![Leg::Cash(12_000)]),
+        PaidShape::OverpaidCash => (g, vec![Leg::Cash(20_000)]),
+        PaidShape::CardOnly => (g, vec![Leg::Card(12_000)]),
+        PaidShape::CardAndCashWithChange => (g, vec![Leg::Card(5_000), Leg::Cash(10_000)]),
+        PaidShape::TwoCashLegs => (g, vec![Leg::Cash(5_000), Leg::Cash(9_000)]),
+        PaidShape::ChangeExceedsCash => (g, vec![Leg::Card(15_000), Leg::Cash(2_000)]),
+        PaidShape::DeclaredTotalMismatch => (12_500, vec![Leg::Cash(12_000)]),
+    };
+    paid_money(declared, &legs, false)
+}
+
+/// Paid receipts — the model's prediction for an [`Op::PaidReturn`] (every shape converts; the
+/// drawer floor is the caller's).
+pub fn paid_return_money(shape: ReturnShape) -> Result<ReceiptMoney, &'static str> {
+    let legs = match shape {
+        ReturnShape::Cash => vec![Leg::Cash(12_000)],
+        ReturnShape::Card => vec![Leg::Card(12_000)],
+        ReturnShape::CardAndCash => vec![Leg::Card(5_000), Leg::Cash(7_000)],
+    };
+    paid_money(PAID_GOODS_KOP, &legs, true)
+}
+
+/// Paid receipts — the refusal the model predicts for a paid op BEFORE anything is minted (the
+/// conversion's), given the drawer `cash_on_hand` it would read: `Some(code)` names it.  `None`
+/// for any other op, and for a paid op the conversion admits (what follows is the write path's).
+pub fn paid_refusal(op: &Op, cash_on_hand: i64) -> Option<&'static str> {
+    match op {
+        Op::PaidSell(shape) => paid_sell_money(*shape).err(),
+        Op::PaidReturn(shape) => match paid_return_money(*shape) {
+            Err(code) => Some(code),
+            Ok(m) if m.cash_out() > 0 && cash_on_hand < m.cash_out() => Some("CashInsufficient"),
+            Ok(_) => None,
+        },
+        _ => None,
+    }
+}
+
 /// The primary fixture fiscal number — mirrors `interp.rs` `FN` ("4000000001").  Deliberately a
 /// SEPARATE constant (anti-shared-const, same discipline as [`CASH_AMOUNT_KOP`]): the harness
 /// asserts the pair agrees (`run_harness` entry), so drift fails loudly instead of silently
@@ -389,6 +567,8 @@ impl RefModel {
             peer_unknown: false,
             fence_active: false,
             cashier_busy_elsewhere: false,
+            forms_by_lnd: BTreeMap::new(),
+            z_forms_predicted: BTreeMap::new(),
             fn_id: DEFAULT_FN.to_string(),
         }
     }
@@ -421,6 +601,8 @@ impl RefModel {
             peer_unknown: false,
             fence_active: false,
             cashier_busy_elsewhere: false,
+            forms_by_lnd: BTreeMap::new(),
+            z_forms_predicted: BTreeMap::new(),
             fn_id: DEFAULT_FN.to_string(),
         }
     }
@@ -455,6 +637,8 @@ impl RefModel {
             peer_unknown: false,
             fence_active: false,
             cashier_busy_elsewhere: false,
+            forms_by_lnd: BTreeMap::new(),
+            z_forms_predicted: BTreeMap::new(),
             fn_id: DEFAULT_FN.to_string(),
         }
     }
@@ -487,6 +671,8 @@ impl RefModel {
             peer_unknown: false,
             fence_active: false,
             cashier_busy_elsewhere: false,
+            forms_by_lnd: BTreeMap::new(),
+            z_forms_predicted: BTreeMap::new(),
             fn_id: DEFAULT_FN.to_string(),
         }
     }
@@ -563,6 +749,53 @@ impl RefModel {
     /// read, which is precisely how production behaves.
     pub fn cash_on_hand(&self) -> i64 {
         self.opening_cash_kop + self.counted_cash_legs()
+    }
+
+    /// Paid receipts — the drawer as production READS it (`cash_on_hand_for_fn`): the shift
+    /// `node_state` points at, unless that shift is CLOSED / in manual reconciliation / ERROR /
+    /// CREATED, when there is no open drawer and the read is 0.  [`Self::cash_on_hand`] keeps
+    /// the closed shift's legs (the X report never reads them: it refuses with no open shift);
+    /// the RETURN's drawer floor and the harness's drawer checks read this one.
+    pub fn drawer_as_read(&self) -> i64 {
+        if self.drawer_is_open() {
+            self.cash_on_hand()
+        } else {
+            0
+        }
+    }
+
+    /// Is there an open drawer to read — `cash_on_hand_for_fn`'s shift predicate?
+    pub fn drawer_is_open(&self) -> bool {
+        !matches!(
+            self.shift_state,
+            ShiftState::Closed
+                | ShiftState::RequiresManualReconciliation
+                | ShiftState::Error
+                | ShiftState::Created
+        )
+    }
+
+    /// Paid receipts — the payment forms a Z built NOW would carry: every current-shift receipt
+    /// counted in turnover, its forms summed per `(type_code, name)` (sorted; a form whose in and
+    /// out are both zero makes no row).  The model's twin of the Z aggregation, from the forms it
+    /// recorded at each receipt's mint.
+    pub fn predicted_z_forms(&self) -> Vec<ZForm> {
+        let mut by_form: BTreeMap<(String, String), (i64, i64)> = BTreeMap::new();
+        for (lnd, forms) in &self.forms_by_lnd {
+            if !self.doc_counted_in_turnover(*lnd) {
+                continue;
+            }
+            for (code, name, inn, out) in forms {
+                let e = by_form.entry((code.clone(), name.clone())).or_default();
+                e.0 += inn;
+                e.1 += out;
+            }
+        }
+        by_form
+            .into_iter()
+            .filter(|(_, (inn, out))| *inn != 0 || *out != 0)
+            .map(|((code, name), (inn, out))| (code, name, inn, out))
+            .collect()
     }
 
     /// bd `PRRO_GATE-6hl` — the shift-aggregate half of `cash_on_hand()`: the legs of the
@@ -665,10 +898,43 @@ impl RefModel {
                 if self.mode != NodeMode::Online {
                     ExpectedOutcome::NoMutation
                 } else if *kind == L5Kind::Valid {
-                    self.apply_sell(&DpsScript::ack_path(), false)
+                    // Paid receipts: the probe's leg sits in the "Готівка" slot (it converts), not
+                    // the fixture's "Cash" — the drawer is the same, the Z form row is not.
+                    self.apply_receipt(&DpsScript::ack_path(), false, l5_valid_money())
                 } else {
                     ExpectedOutcome::NoMutation
                 }
+            }
+            // Paid receipts (audit row 20) — through the conversion, then the write path by the
+            // node's mode (the wire script is the clean link: the paid shape is orthogonal to the
+            // wire).  A conversion refusal mints nothing; so does the RETURN's drawer floor, which
+            // the conversion checks in EVERY mode (`convert.rs` INV-21 L1 — before the write path's
+            // own in-lease check online).
+            // Lost answer (audit row 10) — one held-resolver pass. With no hold resting it reads
+            // nothing that moves and makes no wire call (`resolve_held_for_fn` → `Ok(None)`).
+            // With one, what it does turns on the peer's truth and the resend's leaf — the model
+            // adopts the outcome (Fault), and the harness holds the resolver to its rules against
+            // the simulated server (`held_resolve_checks`: one pass resends at most once, at most
+            // three wire attempts per document, never a document the server holds, no acceptance
+            // the server cannot show).
+            Op::HeldResolve(_) => {
+                if self.held_reservation.is_none() {
+                    ExpectedOutcome::NoMutation
+                } else {
+                    ExpectedOutcome::Fault
+                }
+            }
+            Op::PaidSell(_) | Op::PaidReturn(_) => {
+                if paid_refusal(op, self.drawer_as_read()).is_some() {
+                    return ExpectedOutcome::NoMutation;
+                }
+                let (is_return, money) = match op {
+                    Op::PaidSell(shape) => (false, paid_sell_money(*shape)),
+                    Op::PaidReturn(shape) => (true, paid_return_money(*shape)),
+                    _ => unreachable!(),
+                };
+                let money = money.expect("paid_refusal admitted the conversion");
+                self.apply_receipt(&DpsScript::ack_path(), is_return, money)
             }
             // The advancing transition / drain ops predict a real ledger
             // mutation (PredictableMutating, NOT Fault).
@@ -735,6 +1001,13 @@ impl RefModel {
     /// a new transition INTO the set appears and nobody adds the mirroring hook).
     fn record_cash(&mut self, lnd: i64, delta: i64) {
         self.cash_by_lnd.insert(lnd, delta);
+    }
+
+    /// Paid receipts — record a SELL / RETURN's money at mint: its drawer leg (net of change) and
+    /// its Z form rows, both counted on every read by the document's state.
+    fn record_receipt_money(&mut self, lnd: i64, money: &ReceiptMoney) {
+        self.record_cash(lnd, money.cash);
+        self.forms_by_lnd.insert(lnd, money.forms.clone());
     }
 
     /// The cash leg a document of `doc_type` carries — the model's mint rule keyed by KIND (the
@@ -850,6 +1123,7 @@ impl RefModel {
     /// model spells the rule out itself rather than calling prod's `opening_kop`).
     fn open_shift_cash_anchor(&mut self) {
         self.cash_by_lnd.clear();
+        self.forms_by_lnd.clear();
         self.opening_cash_kop = if self.carries_cash {
             self.carry_cash_kop
         } else {
@@ -1710,6 +1984,9 @@ impl RefModel {
         self.mint_doc(lnd, doc_state, previous_hash);
         self.shift_lifecycle_lnds.insert(lnd);
         self.next_lnd += 1;
+        // Paid receipts — the Z is built from the receipts counted right now (whatever its own
+        // landing state: a refused Z keeps the payload it was signed with).
+        self.z_forms_predicted.insert(lnd, self.predicted_z_forms());
 
         if Self::online_origin_advances_seed(doc_state) {
             self.seed = Some(unsigned_hash);
@@ -1806,6 +2083,9 @@ impl RefModel {
         self.next_lnd += 1;
         self.codes_consumed += 1;
         self.seed = Some(unsigned_hash);
+        // Paid receipts — the offline Z is built now, from the receipts counted now (the
+        // drain later sends these very bytes).
+        self.z_forms_predicted.insert(lnd, self.predicted_z_forms());
         self.shift_state = ShiftState::ClosingLocalPendingDrain;
         // NOTE (fuzzer-refuted 2026-07-16): do NOT reset `cash_on_hand` here.
         // An offline Z_REPORT moves the shift to `ClosingLocalPendingDrain`,
@@ -1852,9 +2132,24 @@ impl RefModel {
     /// apply the same ordering: check cash BEFORE any lazy-BEGIN or code
     /// accounting.
     fn apply_sell(&mut self, script: &DpsScript, is_return: bool) -> ExpectedOutcome {
+        self.apply_receipt(script, is_return, ReceiptMoney::fixture(is_return))
+    }
+
+    /// Paid receipts — [`Self::apply_sell`] for a receipt whose money is `money` (the fixture's
+    /// one cash leg, the L5 probe's, or a paid shape's): its drawer leg and Z form rows are
+    /// recorded at mint, and the online RETURN's in-lease drawer floor is checked against ITS cash
+    /// leg (production sums the RETURN's cash legs, `stage_acquire` 6b‴‴; a card-only RETURN
+    /// takes nothing out and is not checked).
+    fn apply_receipt(
+        &mut self,
+        script: &DpsScript,
+        is_return: bool,
+        money: ReceiptMoney,
+    ) -> ExpectedOutcome {
         if !self.shift_is_open() {
             return ExpectedOutcome::NoMutation;
         }
+        let cash_out = money.cash_out();
 
         // ── INV-21 in-lease cash-floor check (HOLE 2 fix) ─────────────────────────
         // The in-lease guard in `stage_acquire` (Step 6b‴‴) is IN the fuzzer's
@@ -1872,7 +2167,8 @@ impl RefModel {
         if is_return
             && self.shift_is_open()
             && self.mode == NodeMode::Online
-            && self.cash_on_hand() < CASH_AMOUNT_KOP
+            && cash_out > 0
+            && self.cash_on_hand() < cash_out
         {
             // In-lease guard fires (online mode): RETURN refused, no row, no cash delta.
             return ExpectedOutcome::NoMutation;
@@ -1919,11 +2215,8 @@ impl RefModel {
                 // the same, so a doc that enters the counted set LATER (an operator completion
                 // CAS'ing `Sending → Sent`) brings its leg with it, with no hook here.  The
                 // leg of a doc that never counts (`Rejected`) is inert by the predicate.
-                if is_return {
-                    self.record_cash(lnd, -CASH_AMOUNT_KOP);
-                } else {
-                    self.record_cash(lnd, CASH_AMOUNT_KOP);
-                }
+                // Paid receipts: the receipt's own drawer leg (net of change) and Z form rows.
+                self.record_receipt_money(lnd, &money);
                 // A.3 / C6 — online-origin advances the seed at the SEND crossing
                 // (`Sent`+, matching prod advance-at-SEND), NOT only at `ACK`.
                 // A pre-SENT outcome (`Rejected` / `ErrorRetryable`, no sfn) does
@@ -2060,12 +2353,9 @@ impl RefModel {
                 self.next_lnd += 1;
                 self.codes_consumed += 1;
                 self.seed = Some(unsigned_hash);
-                // L0 cash-on-hand update: offline-origin doc is issued at OLA.
-                if is_return {
-                    self.record_cash(lnd, -CASH_AMOUNT_KOP);
-                } else {
-                    self.record_cash(lnd, CASH_AMOUNT_KOP);
-                }
+                // L0 cash-on-hand update: offline-origin doc is issued at OLA (paid receipts:
+                // the receipt's own leg, net of change, and its Z form rows).
+                self.record_receipt_money(lnd, &money);
                 ExpectedOutcome::Mutated(Mutation {
                     lnd,
                     doc_state: DocState::OfflineLocalAck,
@@ -2664,6 +2954,21 @@ impl RefModel {
                 self.cash_by_lnd.entry(*lnd).or_insert(leg);
             }
         }
+        // Paid receipts — the Z form rows follow the drawer legs: same scope, and a receipt
+        // minted inside the fault window (always a fixture receipt — no fault op mints a paid
+        // one) gets the fixture's row.
+        self.forms_by_lnd
+            .retain(|lnd, _| in_scope.contains_key(lnd));
+        for (lnd, doc_type) in &in_scope {
+            let is_return = match doc_type {
+                DocType::Sell => false,
+                DocType::Return => true,
+                _ => continue,
+            };
+            self.forms_by_lnd
+                .entry(*lnd)
+                .or_insert_with(|| ReceiptMoney::fixture(is_return).forms);
+        }
         let real_cash = prro::services::cash_ledger::cash_on_hand_for_fn(pool, &fiscal_number)
             .await
             .unwrap();
@@ -2903,6 +3208,9 @@ fn online_peer_effect(script: &DpsScript) -> PeerEffect {
         // hold. This is the arm that narrows the `peer_unknown` gate.
         [WireResponse::HeldWithPeer(PeerTruth::Took), ..] => PeerEffect::Advance,
         [WireResponse::HeldWithPeer(PeerTruth::NotTook), ..] => PeerEffect::Hold,
+        // Lost answer (audit row 10) — the same two worlds, behind a transport error.
+        [WireResponse::LostWithPeer(PeerTruth::Took), ..] => PeerEffect::Advance,
+        [WireResponse::LostWithPeer(PeerTruth::NotTook), ..] => PeerEffect::Hold,
         // Superseded / UnknownStatus / Timeout — and the EMPTY script, which is how
         // `predict_crash_completed_sell` reaches this code. An empty script never makes a wire call
         // at all, so it is not really "unknown" so much as "no event"; it is routed here anyway
@@ -2994,7 +3302,10 @@ pub fn online_held_witness(script: &DpsScript) -> Option<HeldWitness> {
         // trap.  It still HOLDS: SENDING under PENDING_APPLY + STOP_MODE + fence.  `node_effect ==
         // NoNodeEffect` while `node_mode == STOP_MODE` is REAL prod — the halt comes from the HELD
         // record, not the classifier's node-effect axis.
-        [WireResponse::Superseded, ..] => Some(HeldWitness {
+        // Lost answer (audit row 10): a transport error after the call started is the same
+        // no-trusted-envelope cause as the mismatch above — `TransientRetry`, the class the held
+        // resolver (#502) acts on.
+        [WireResponse::Superseded | WireResponse::LostWithPeer(_), ..] => Some(HeldWitness {
             submission_certainty: "SUBMITTED_UNKNOWN",
             response_provenance: "NO_RESPONSE",
             routing_class: "TransientRetry",

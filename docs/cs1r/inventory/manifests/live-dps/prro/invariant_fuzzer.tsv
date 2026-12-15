@@ -47,7 +47,7 @@ live-dps	prro	prro::invariant_fuzzer	finding_s3_f1_replay_on_a_fresh_offline_ses
 live-dps	prro	prro::invariant_fuzzer	fuzz_cases_reads_env_with_256_default	false
 live-dps	prro	prro::invariant_fuzzer	generator_emits_both_peer_truths_on_leaf_and_crash	false
 live-dps	prro	prro::invariant_fuzzer	generator_emits_both_replenish_leaves	false
-live-dps	prro	prro::invariant_fuzzer	generator_emits_every_basket_and_taxed_receipts_after_one	false
+live-dps	prro	prro::invariant_fuzzer	generator_emits_every_paid_shape	false
 live-dps	prro	prro::invariant_fuzzer	generator_emits_online_and_offline_returns	false
 live-dps	prro	prro::invariant_fuzzer	generator_emits_unknown_status_on_sell_and_shift_lanes	false
 live-dps	prro	prro::invariant_fuzzer	h7b_a_granted_replenish_is_refused_on_a_tip_dps_never_accepted	false
@@ -96,6 +96,11 @@ live-dps	prro	prro::invariant_fuzzer	invalid_and_reentry_ops_do_not_mutate	false
 live-dps	prro	prro::invariant_fuzzer	knk_t112_during_backlog_must_not_strand_the_drain	true
 live-dps	prro	prro::invariant_fuzzer	l5_probe_valid_sell_converts_and_issues	false
 live-dps	prro	prro::invariant_fuzzer	l5_probe_valid_then_ordinary_sell_composes	false
+live-dps	prro	prro::invariant_fuzzer	lost_answer_and_paid_receipts_meet_their_paths	false
+live-dps	prro	prro::invariant_fuzzer	lost_answer_not_taken_is_sent_again_byte_identical_and_accepted	false
+live-dps	prro	prro::invariant_fuzzer	lost_answer_resend_taken_then_accepted	false
+live-dps	prro	prro::invariant_fuzzer	lost_answer_resends_stop_at_three_wire_attempts	false
+live-dps	prro	prro::invariant_fuzzer	lost_answer_taken_is_accepted_from_last_chk_without_a_resend	false
 live-dps	prro	prro::invariant_fuzzer	macreseed_completion_releases_iff_online_macreseed_hold_and_seed_matches_tip	false
 live-dps	prro	prro::invariant_fuzzer	macreseed_on_non_macreseed_hold_refused_hold_intact	false
 live-dps	prro	prro::invariant_fuzzer	macreseed_valid_seed_equals_tip_releases_to_rmr	false
@@ -144,6 +149,9 @@ live-dps	prro	prro::invariant_fuzzer	oracle::tests::z_numbers_rise_by_exactly_on
 live-dps	prro	prro::invariant_fuzzer	oracle::tests::z_turnover_is_the_receipts_totals_net_of_change	false
 live-dps	prro	prro::invariant_fuzzer	oracle::z_oracle_rounding_reproduces_webchecks_reference	false
 live-dps	prro	prro::invariant_fuzzer	p01g_operator_accepted_after_restart_seed_advance_must_match_the_model	false
+live-dps	prro	prro::invariant_fuzzer	paid_change_comes_from_the_largest_cash_leg_and_the_z_counts_it_net	false
+live-dps	prro	prro::invariant_fuzzer	paid_offline_sales_with_change_then_offline_z_drain_and_next_opening_count_net	false
+live-dps	prro	prro::invariant_fuzzer	paid_refused_shapes_mint_nothing	false
 live-dps	prro	prro::invariant_fuzzer	peer_axis_records_a_mismatch_when_the_peer_is_off_chain	false
 live-dps	prro	prro::invariant_fuzzer	peer_axis_tracks_the_chain_on_an_agreeing_run	false
 live-dps	prro	prro::invariant_fuzzer	phase_b_derived_minus12_punishes_a_wrong_reseed_then_the_corroborated_one_converges	false
@@ -162,12 +170,6 @@ live-dps	prro	prro::invariant_fuzzer	phase_d_ambiguous_t112_strands_us_behind_an
 live-dps	prro	prro::invariant_fuzzer	phase_d_model_and_harness_agree_across_an_ambiguous_replenish	false
 live-dps	prro	prro::invariant_fuzzer	phase_d_model_names_a_fresh_peer_tip_per_ambiguous_replenish	false
 live-dps	prro	prro::invariant_fuzzer	phase_d_the_fenced_replenish_never_reaches_dps_so_the_chains_stay_together	false
-live-dps	prro	prro::invariant_fuzzer	print_oracle::tests::print_oracle_accepts_a_z_printed_as_signed	false
-live-dps	prro	prro::invariant_fuzzer	print_oracle::tests::print_oracle_reads_both_quote_styles_and_text	false
-live-dps	prro	prro::invariant_fuzzer	print_oracle::tests::print_oracle_refuses_each_wrong_number	false
-live-dps	prro	prro::invariant_fuzzer	print_oracle::tests::print_oracle_refuses_the_rehearsal_defect	false
-live-dps	prro	prro::invariant_fuzzer	print_oracle_holds_an_offline_excise_shift_through_its_drain	false
-live-dps	prro	prro::invariant_fuzzer	print_oracle_holds_an_online_excise_shift	false
 live-dps	prro	prro::invariant_fuzzer	reality_a_key_busy_on_another_register_is_refused_at_the_drain_offline	false
 live-dps	prro	prro::invariant_fuzzer	reality_a_key_busy_on_another_register_is_refused_online_and_the_register_reopens	false
 live-dps	prro	prro::invariant_fuzzer	reality_a_non_openers_documents_are_refused_before_anything_is_minted	false
@@ -176,7 +178,6 @@ live-dps	prro	prro::invariant_fuzzer	reality_e40_the_primarys_end_locks_the_open
 live-dps	prro	prro::invariant_fuzzer	reality_e40_under_the_lock_the_next_sessions_begin_is_refused_at_the_drain	false
 live-dps	prro	prro::invariant_fuzzer	reality_generator_emits_every_step_and_start	false
 live-dps	prro	prro::invariant_fuzzer	reality_lane_meets_the_servers_refusals_and_the_gateways	false
-live-dps	prro	prro::invariant_fuzzer	reality_taxed_registers_print_what_they_signed	false
 live-dps	prro	prro::invariant_fuzzer	regression_6hl_operator_release_brings_the_cash_leg_into_the_drawer	false
 live-dps	prro	prro::invariant_fuzzer	regression_crash_after_sign_behind_operator_release_rests_no_signed_doc	false
 live-dps	prro	prro::invariant_fuzzer	regression_crash_after_sign_behind_operator_release_rests_no_signed_doc_multi_fn	false
