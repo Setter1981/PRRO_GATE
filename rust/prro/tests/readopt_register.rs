@@ -34,10 +34,10 @@ use prro::db::repositories::ingress_inbox::{self as inbox, InboxRow, NewInboxEnt
 use prro::db::repositories::{fiscal_number_config as fn_repo, fiscal_number_config::NewFnConfig};
 use prro::db::tx::with_immediate;
 use prro::operator_actions::{self, ActionOutcome, ActionReport};
+use prro::runtime::ingress::seam::{FiscalError, FiscalOutcome};
 use prro::services::reconciliation::adopt::{
     AdoptOptions, Adopted, CheckOutcome, DroppedCodes, DryRun, DryRunVerdict, History, TaxService,
 };
-use prro::runtime::ingress::seam::{FiscalError, FiscalOutcome};
 use prro::services::reconciliation::{ReconciliationRuntime, RuntimeView};
 use prro::services::write_path::inline;
 use prro::services::write_path::stage_sign::SigningContext;
@@ -1716,7 +1716,11 @@ async fn after_a_readoption_it_sells_online_and_goes_offline_only_once_codes_are
         stand.doc_state(&sale.request_id).await.as_deref(),
         Some("ABORTED")
     );
-    assert_eq!(stand.node().await.0, "ONLINE", "neither stopped nor offline");
+    assert_eq!(
+        stand.node().await.0,
+        "ONLINE",
+        "neither stopped nor offline"
+    );
     stand.accepted("SELL", "SFN-N3").await;
     stand.scan_clean("refused offline, selling on").await;
 

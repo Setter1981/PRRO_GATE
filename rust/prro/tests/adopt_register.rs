@@ -2222,7 +2222,10 @@ async fn a_tip_carrying_either_of_the_registers_numbers_is_its_taxpayers() {
     let stand = register_with_history(&other_sale()).await;
     stand.set_vat(Some(vat)).await;
     let (line, noted) = stand.taxpayer_seen().await;
-    assert_eq!(line, CheckOutcome::Ok(format!("{TN} = this register's {TN}")));
+    assert_eq!(
+        line,
+        CheckOutcome::Ok(format!("{TN} = this register's {TN}"))
+    );
     assert_eq!(noted, None, "the tax number is the register's");
 
     // A third number: noted, naming both of the register's.
