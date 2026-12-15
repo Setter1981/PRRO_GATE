@@ -24,7 +24,11 @@ usage: link-relay run --upstream HOST:PORT [--listen IP:PORT] [--control IP:PORT
         stdout and, with --log, is appended to FILE. Ctrl+C stops it: every connection is
         closed, exit 0.
   ctl   Sends COMMAND to the running relay and prints its one-line JSON answer:
-          pass | cut | mute-answers | mute-requests | hold | delay MILLISECONDS | status
+          pass | cut | cut-after N | mute-answers | mute-requests | hold | delay MILLISECONDS
+          | status
+        cut-after N (1..1000): closes every open connection, as cut does; lets the next N new
+        connections through, as pass does; accepts and closes every later one, as cut does.
+        `status` shows how many are left (\"remaining\").
         Exit 0 = done, 1 = refused by the relay, 2 = no relay there or bad arguments.
 ";
 
