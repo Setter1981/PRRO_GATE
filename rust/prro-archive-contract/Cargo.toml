@@ -1,0 +1,16 @@
+[package]
+name = "prro-archive-contract"
+version = "0.1.0"
+edition = "2021"
+description = "The archive exchange format (prro-archive/1): the serde types, the structural rules and the line writer / reader a migration tool and the gateway share."
+publish = false
+
+# A program OUTSIDE the gateway workspace (a migration tool for another cash-register program)
+# writes this format by depending on this crate by path — never on `prro`. So it must stay
+# free of any runtime / IO / database crate. Every dependency below is already in the
+# workspace lockfile (no new crate is downloaded for it).
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+base64 = "0.22"

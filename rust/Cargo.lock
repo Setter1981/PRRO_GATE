@@ -2204,6 +2204,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "prro-archive-contract"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "serde",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
 name = "prro-collector"
 version = "0.1.0"
 dependencies = [
