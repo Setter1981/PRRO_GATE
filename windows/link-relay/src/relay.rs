@@ -115,12 +115,13 @@ pub struct Status {
 impl Status {
     pub fn to_json(&self, upstream: &str) -> String {
         format!(
-            "{{\"ok\":true,\"mode\":\"{}\",\"delay_ms\":{},\"since\":\"{}\",\
+            "{{\"ok\":true,\"mode\":\"{}\",\"delay_ms\":{},\"remaining\":{},\"since\":\"{}\",\
              \"open_connections\":{},\"open_with_dropped_bytes\":{},\"accepted\":{},\
              \"bytes_c2s\":{},\"bytes_s2c\":{},\"dropped_c2s\":{},\"dropped_s2c\":{},\
              \"upstream\":{}}}",
             self.mode.name(),
             delay_json(self.mode),
+            remaining_json(self.mode),
             clock::utc(self.since),
             self.open_connections,
             self.open_with_dropped_bytes,
@@ -141,22 +142,32 @@ fn delay_json(mode: Mode) -> String {
     }
 }
 
+/// Under `cut-after`: how many more new connections it lets through; `null` otherwise.
+fn remaining_json(mode: Mode) -> String {
+    match mode {
+        Mode::CutAfter(left) => left.to_string(),
+        _ => "null".to_owned(),
+    }
+}
+
 /// What a mode command did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ModeChange {
     pub was: Mode,
     pub mode: Mode,
-    /// Connections this change closed (all under `cut`; those that dropped bytes when leaving
-    /// a mute or hold mode).
+    /// Connections this change closed (all under `cut` and `cut-after`; those that dropped
+    /// bytes when leaving a mute or hold mode).
     pub closed: usize,
 }
 
 impl ModeChange {
     pub fn to_json(&self) -> String {
         format!(
-            "{{\"ok\":true,\"mode\":\"{}\",\"delay_ms\":{},\"was\":\"{}\",\"closed_connections\":{}}}",
+            "{{\"ok\":true,\"mode\":\"{}\",\"delay_ms\":{},\"remaining\":{},\"was\":\"{}\",\
+             \"closed_connections\":{}}}",
             self.mode.name(),
             delay_json(self.mode),
+            remaining_json(self.mode),
             self.was,
             self.closed,
         )
@@ -281,6 +292,8 @@ struct Conn {
     opened: Instant,
     /// Accepted under `hold`: never connected upstream; closed when the hold ends.
     no_upstream: bool,
+    /// Let through by `cut-after`: how many it had left to let through after this one.
+    cut_after_left: Option<u64>,
     /// The connection's two sockets. ONE handle each (no `try_clone`), shared through `Arc` by
     /// the workers, the coordinator and this field: a close shuts that very handle down, and
     /// the socket itself is closed when the last holder lets go ([`Conn::release`] is this
@@ -321,6 +334,13 @@ impl Conn {
 
     fn dropped_any(&self) -> bool {
         self.dropped.iter().any(|d| d.load(Ordering::SeqCst) > 0)
+    }
+
+    /// For its open line: ` (cut-after: let through, N left)`, or nothing.
+    fn admitted_note(&self) -> String {
+        self.cut_after_left.map_or_else(String::new, |left| {
+            format!(" (cut-after: let through, {left} left)")
+        })
     }
 
     fn counts(&self) -> String {
@@ -455,11 +475,12 @@ impl Shared {
         }
     }
 
-    /// Set the mode; the counters start again. Under `cut` every connection is closed. Leaving
-    /// a mode that drops bytes (`mute-answers`, `mute-requests`, `hold`) for another mode
-    /// closes every connection that dropped at least one byte — its TLS stream is broken for
-    /// good — and every connection accepted during `hold` (it has no upstream). Connections
-    /// that dropped nothing carry on.
+    /// Set the mode; the counters start again (and so does a `cut-after` count: the mode
+    /// carries it). Under `cut` and `cut-after` every connection is closed. Leaving a mode
+    /// that drops bytes (`mute-answers`, `mute-requests`, `hold`) for another mode closes every
+    /// connection that dropped at least one byte — its TLS stream is broken for good — and
+    /// every connection accepted during `hold` (it has no upstream). Connections that dropped
+    /// nothing carry on.
     fn set_mode(&self, mode: Mode) -> ModeChange {
         let mut state = self.state();
         let was = state.mode;
@@ -469,14 +490,12 @@ impl Shared {
         let leaving_drops = was != mode && was.drops_bytes();
         let mut closed = 0;
         for conn in state.conns.values() {
-            let reason = if mode == Mode::Cut {
-                Some("cut")
-            } else if leaving_drops && conn.dropped_any() {
-                Some("dropped-bytes")
-            } else if leaving_drops && conn.no_upstream {
-                Some("hold-ended")
-            } else {
-                None
+            let reason = match mode {
+                Mode::Cut => Some("cut"),
+                Mode::CutAfter(_) => Some("cut-after"),
+                _ if leaving_drops && conn.dropped_any() => Some("dropped-bytes"),
+                _ if leaving_drops && conn.no_upstream => Some("hold-ended"),
+                _ => None,
             };
             if let Some(reason) = reason {
                 if close_locked(&state, conn, reason) {
@@ -485,18 +504,20 @@ impl Shared {
             }
         }
         drop(state);
-        let text = if mode == Mode::Cut {
-            format!(
+        let text = match mode {
+            Mode::Cut => format!(
                 "mode {was} -> {mode}: closed {closed} open connection(s); new ones are \
                  accepted and closed at once"
-            )
-        } else if leaving_drops {
-            format!(
+            ),
+            Mode::CutAfter(left) => format!(
+                "mode {was} -> {mode}: closed {closed} open connection(s); the next {left} new \
+                 one(s) are let through, every later one is accepted and closed at once"
+            ),
+            _ if leaving_drops => format!(
                 "mode {was} -> {mode}: closed {closed} connection(s) that dropped bytes or had \
                  no upstream"
-            )
-        } else {
-            format!("mode {was} -> {mode}")
+            ),
+            _ => format!("mode {was} -> {mode}"),
         };
         self.log.line(mode, &text);
         ModeChange { was, mode, closed }
@@ -770,8 +791,10 @@ fn control_loop(shared: &Arc<Shared>, listener: &TcpListener) {
     }
 }
 
-/// A client was accepted. Under `cut` it is closed at once; otherwise it is registered (under
-/// `hold`: without an upstream) and served on a thread of its own.
+/// A client was accepted. Under `cut` — and under `cut-after` once its count is used up — it
+/// is closed at once; under `cut-after` with connections left to let through it takes one
+/// (the count goes down, under the state lock); otherwise it is registered (under `hold`:
+/// without an upstream) and served on a thread of its own.
 fn admit(shared: &Arc<Shared>, client: TcpStream, peer: SocketAddr) {
     let id = shared.next_id.fetch_add(1, Ordering::SeqCst);
     let (events, woken) = mpsc::channel();
@@ -780,12 +803,24 @@ fn admit(shared: &Arc<Shared>, client: TcpStream, peer: SocketAddr) {
         return;
     }
     state.counters.accepted += 1;
+    let cut_after_left = match &mut state.mode {
+        Mode::CutAfter(left) if *left > 0 => {
+            *left -= 1;
+            Some(*left)
+        }
+        _ => None,
+    };
     let mode = state.mode;
-    if mode == Mode::Cut {
+    let refused = match mode {
+        Mode::Cut => Some("mode cut"),
+        Mode::CutAfter(_) if cut_after_left.is_none() => Some("mode cut-after, none left"),
+        _ => None,
+    };
+    if let Some(why) = refused {
         drop(state);
         let _ = client.shutdown(Shutdown::Both);
         drop(client);
-        let text = format!("conn {id} refused peer={peer}: mode cut (closed at once)");
+        let text = format!("conn {id} refused peer={peer}: {why} (closed at once)");
         shared.log.line(mode, &text);
         return;
     }
@@ -795,6 +830,7 @@ fn admit(shared: &Arc<Shared>, client: TcpStream, peer: SocketAddr) {
         peer,
         opened: Instant::now(),
         no_upstream: mode == Mode::Hold,
+        cut_after_left,
         sockets: Mutex::new(Sockets {
             client: Some(Arc::clone(&client)),
             upstream: None,
@@ -866,8 +902,10 @@ fn serve(
             }
             Err(e) => {
                 let text = format!(
-                    "conn {} open peer={} upstream UNREACHABLE: {e}",
-                    conn.id, conn.peer
+                    "conn {} open peer={} upstream UNREACHABLE: {e}{}",
+                    conn.id,
+                    conn.peer,
+                    conn.admitted_note()
                 );
                 shared.log.line(shared.mode(), &text);
                 shared.close(conn, "upstream-unreachable");
@@ -891,7 +929,12 @@ fn serve(
             .map_or_else(|_| "?".to_owned(), |a| a.to_string()),
         None => "none (accepted under hold: never connected)".to_owned(),
     };
-    let text = format!("conn {} open peer={} upstream={target}", conn.id, conn.peer);
+    let text = format!(
+        "conn {} open peer={} upstream={target}{}",
+        conn.id,
+        conn.peer,
+        conn.admitted_note()
+    );
     shared.log.line(shared.mode(), &text);
     if closed_meanwhile {
         drop(client);

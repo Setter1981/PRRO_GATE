@@ -37,6 +37,15 @@ struct Running {
     control: SocketAddr,
 }
 
+/// A test that fails half-way must not leave its relay running: the child would hold the
+/// test's inherited stderr open and the harness reading it would wait forever.
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
 impl Running {
     fn start(upstream: SocketAddr, extra: &[&str]) -> Self {
         let upstream_text = upstream.to_string();
@@ -105,6 +114,31 @@ impl Running {
                 return line;
             }
         }
+    }
+
+    /// Log lines read until each of `needles` has been seen, in whatever order the lines come;
+    /// for each needle, the first line containing it.
+    fn lines_with(&self, needles: &[&str]) -> Vec<String> {
+        let until = Instant::now() + DEADLINE;
+        let mut found: Vec<Option<String>> = vec![None; needles.len()];
+        while found.iter().any(Option::is_none) {
+            let left = until.saturating_duration_since(Instant::now());
+            let line = self.lines.recv_timeout(left).unwrap_or_else(|_| {
+                let missing: Vec<&str> = needles
+                    .iter()
+                    .zip(&found)
+                    .filter(|(_, f)| f.is_none())
+                    .map(|(n, _)| *n)
+                    .collect();
+                panic!("no log line with {missing:?}")
+            });
+            for (needle, slot) in needles.iter().zip(found.iter_mut()) {
+                if slot.is_none() && line.contains(needle) {
+                    *slot = Some(line.clone());
+                }
+            }
+        }
+        found.into_iter().flatten().collect()
     }
 }
 
@@ -276,6 +310,61 @@ fn ctl_talks_to_a_running_relay() {
     let output = run.ctl(&["status"]);
     assert_eq!(output.status.code(), Some(2), "{}", stdout(&output));
     assert!(stderr(&output).contains("no answer"), "{output:?}");
+}
+
+#[test]
+fn cut_after_through_ctl_logs_the_switch_the_one_let_through_and_the_refusal() {
+    let server = FakeServer::start();
+    let mut run = Running::start(server.addr, &[]);
+    let mut open = std::net::TcpStream::connect(run.listen).unwrap();
+    open.set_read_timeout(Some(DEADLINE)).unwrap();
+    let mut open_up = server.accept();
+    ping(&mut open, &mut open_up);
+
+    let output = run.ctl(&["cut-after", "1"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let json = stdout(&output);
+    assert_eq!(text(&json, "mode").as_deref(), Some("cut-after"), "{json}");
+    assert_eq!(num(&json, "remaining"), Some(1), "{json}");
+    assert_eq!(num(&json, "closed_connections"), Some(1), "{json}");
+    assert_closed(&mut open, "the client open at the switch");
+
+    // The next one is let through ...
+    let mut c = std::net::TcpStream::connect(run.listen).unwrap();
+    c.set_read_timeout(Some(DEADLINE)).unwrap();
+    let mut up = server.accept();
+    ping(&mut c, &mut up);
+    // ... the one after it is not.
+    let mut late = std::net::TcpStream::connect(run.listen).unwrap();
+    late.set_read_timeout(Some(DEADLINE)).unwrap();
+    assert_closed(&mut late, "the client after the count was used up");
+
+    // One line for the switch, one per connection, whatever order the threads wrote them in.
+    let lines = run.lines_with(&[
+        "mode pass -> cut-after (1 left): closed 1 open connection(s)",
+        "conn 1 close reason=cut-after ",
+        "conn 2 open peer=127.0.0.1:",
+        "conn 3 refused peer=127.0.0.1:",
+    ]);
+    assert!(lines[0].contains(" [cut-after (1 left)] "), "{}", lines[0]);
+    assert!(
+        lines[2].contains("(cut-after: let through, 0 left)"),
+        "{}",
+        lines[2]
+    );
+    assert!(
+        lines[3].contains(": mode cut-after, none left (closed at once)"),
+        "{}",
+        lines[3]
+    );
+    let json = stdout(&run.ctl(&["status"]));
+    assert_eq!(num(&json, "remaining"), Some(0), "{json}");
+    assert_eq!(num(&json, "accepted"), Some(2), "{json}");
+
+    let output = run.ctl(&["cut-after", "0"]);
+    assert_eq!(output.status.code(), Some(1), "{}", stdout(&output));
+    run.child.kill().unwrap();
+    run.child.wait().unwrap();
 }
 
 #[cfg(unix)]
