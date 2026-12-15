@@ -950,8 +950,10 @@ fn cert_of(tin: &str) -> Vec<u8> {
 }
 
 /// Key files by path: the certificate and the password that opens it.
+type StandInKeys = HashMap<String, (Vec<u8>, Vec<u8>)>;
+
 #[derive(Default)]
-struct StandIn(Mutex<HashMap<String, (Vec<u8>, Vec<u8>)>>);
+struct StandIn(Mutex<StandInKeys>);
 
 impl StandIn {
     fn put(&self, path: &Path, cert: Vec<u8>, password: &str) {
