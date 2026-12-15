@@ -1,4 +1,6 @@
 test-support	prro	prro	admin_ui::maintenance::tests::a_held_check_reports_acceptance_only_when_accepted	false
+test-support	prro	prro	admin_ui::maintenance::tests::a_readoption_names_the_dropped_offline_codes	false
+test-support	prro	prro	admin_ui::maintenance::tests::a_readoption_says_the_block_is_lifted_only_when_it_was	false
 test-support	prro	prro	admin_ui::maintenance::tests::a_refused_form_says_what_is_wrong	false
 test-support	prro	prro	admin_ui::maintenance::tests::a_reset_reports_the_mode_in_plain_words	false
 test-support	prro	prro	admin_ui::maintenance::tests::a_ruling_names_cancelled_documents_only_when_there_are_some	false
