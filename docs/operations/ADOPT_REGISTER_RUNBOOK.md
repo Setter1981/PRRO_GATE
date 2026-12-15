@@ -112,10 +112,13 @@ The checks on the latest document run in this order: readable, an offline sessio
 **The taxpayer number is not a refusal.** The latest document's taxpayer number may be the
 EDRPOU code, a personal tax number, or the 12-digit VAT number (the other program writes the
 VAT number when the taxpayer has one; older versions wrote `0` on shift opens and offline
-BEGINs). When it differs from the register's configured number the adoption proceeds; both
-numbers are recorded in the CRITICAL row, the command line prints an
-`ADMIN_ADOPT_REGISTER NOTE …` line, the page says it in words, and the dry run shows it as a
-`note`. Check that it is the same taxpayer.
+BEGINs). Either of the register's configured numbers — its tax number, or its VAT payer number
+when it has one (the gateway's own documents carry the VAT number then, as WebCheck's do) —
+counts as the register's taxpayer, and nothing is noted. When it is neither, the adoption
+proceeds; the numbers are recorded in the CRITICAL row (the configured one(s) as
+`<tax number> or <VAT number>`), the command line prints an `ADMIN_ADOPT_REGISTER NOTE …` line,
+the page says it in words, and the dry run shows it as a `note`. Check that it is the same
+taxpayer.
 
 ## 6. The Z number
 
