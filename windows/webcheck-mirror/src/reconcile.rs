@@ -646,6 +646,9 @@ impl Comparison {
     }
 }
 
+/// A tax-group line: its label and the sum of a row it shows.
+type TaxLine = (&'static str, fn(&TaxRow) -> i64);
+
 const Z_NUMBER_NOT_COMPARED: &str = "не порівнюється: у кожної каси своя нумерація";
 const DRAWER_CARRIED: &str = "не порівнюється (шлюз переносить залишок)";
 const DRAWER_UNKNOWN: &str = "невідомо: зміна шлюзу ще не закрита";
@@ -676,7 +679,7 @@ pub fn compare(
     c.count("Чеків повернення", webcheck.returns, gateway.returns);
 
     // The tax-group sums, in the order they are printed.
-    let tax_lines: [(&str, fn(&TaxRow) -> i64); 6] = [
+    let tax_lines: [TaxLine; 6] = [
         ("Оборот продажу", |r| r.turnover_in),
         ("Оборот повернень", |r| r.turnover_out),
         ("ПДВ продажу", |r| r.vat_in),
