@@ -177,16 +177,17 @@ async fn imports_finds_and_exports_the_history() {
     // Every document stored exactly as given, with the facts re-read from it.
     let pool = archive_pool(&env).await;
     assert_eq!(archived(&env).await, 19);
+    type Stored = (
+        Option<Vec<u8>>,
+        Option<Vec<u8>>,
+        Option<Vec<u8>>,
+        String,
+        Option<String>,
+        String,
+        String,
+    );
     for r in &fixture.records {
-        let (signed, xml, answer, status, fiscal_id, kind, source): (
-            Option<Vec<u8>>,
-            Option<Vec<u8>>,
-            Option<Vec<u8>>,
-            String,
-            Option<String>,
-            String,
-            String,
-        ) = sqlx::query_as(
+        let (signed, xml, answer, status, fiscal_id, kind, source): Stored = sqlx::query_as(
             "SELECT signed_bytes, xml_bytes, answer_bytes, status, fiscal_id, kind, \
              source_program FROM archive_documents WHERE content_sha256 = ?",
         )
@@ -938,6 +939,38 @@ fn the_commands_through_the_binary() {
         REGISTER,
     ]);
     assert!(!neither.status.success());
+
+    // restore-backup takes an archive snapshot alone (no --main needed) …
+    let snapshot = snapshots(&env).pop().expect("the import's snapshot");
+    let restore = prro(&[
+        "admin",
+        "restore-backup",
+        "--config",
+        config,
+        "--archive",
+        snapshot.to_str().unwrap(),
+    ]);
+    assert!(
+        restore.status.success(),
+        "{}",
+        String::from_utf8_lossy(&restore.stderr)
+    );
+    assert!(String::from_utf8_lossy(&restore.stdout).contains("ADMIN_ARCHIVE_RESTORED OK"));
+    // … refuses a snapshot that is not an archive before touching anything …
+    let not_archive = env.root.join("not-an-archive.db");
+    std::fs::write(&not_archive, b"junk").unwrap();
+    let bad = prro(&[
+        "admin",
+        "restore-backup",
+        "--config",
+        config,
+        "--archive",
+        not_archive.to_str().unwrap(),
+    ]);
+    assert_eq!(bad.status.code(), Some(65));
+    // … and still needs one of --main / --archive.
+    let nothing = prro(&["admin", "restore-backup", "--config", config]);
+    assert!(!nothing.status.success());
 }
 
 // ─── Structural: nothing the service runs references the archive ─────────────────────────
