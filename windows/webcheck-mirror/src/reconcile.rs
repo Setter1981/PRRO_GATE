@@ -7,8 +7,18 @@
 //! (`ClassFiscal.cs:680`, `All.A.Report`) and hands it out ONCE: as the answer of the next
 //! `StatusBarXML()` (`ClassFiscal.cs:1407-1416`). The tee records that answer, so WebCheck's Z is
 //! the `ret` of the first `StatusBarXML` the same 1C process makes after the accepted `ReportZ`.
+//!
+//! **When the recording has no Z, WebCheck's side is the sum of the shift's recorded receipts.**
 //! Through the add-in (`AddIn.vk_WebCheck`) 1C is given only the number of receipts and the Z's
-//! number (`vk_WebCheck.cs:738`): such a shift is reported as not compared, never guessed.
+//! number (`vk_WebCheck.cs:738`); an X report between the Z and the status read replaces the Z
+//! inside WebCheck; 1C may ask no status at all. Then the shift's accepted calls of the register,
+//! from the process that opened or closed it, between its open and its Z, are summed as WebCheck
+//! writes them into the call (the add-in hands `ClassFiscal` — and writes back — the XML of
+//! `Vk.XMLvkToCom`, `Vk.cs:339-394`): receipts by `operationtype` 0 / 1 (the two kinds WebCheck's
+//! Z counts, `Reports.cs` `Reprt1..3`), line `sum` per tax letter, `payment` `sum` per form id
+//! (named by WebCheck's own default forms, `CreateDB.cs:459-474`), service `SumIn` / `SumOut`,
+//! cash handed out against a card. VAT and excise are in no recorded call: those lines say
+//! "немає в записі" and are not compared — the mirror never computes a tax WebCheck computed.
 //!
 //! **The gateway's side comes over its read-only HTTP.** The mirror's journal names the
 //! gateway's Z of each recorded `ReportZ` (the `fiscal_id` of its `Z_REPORT` step); the reprint
@@ -27,7 +37,7 @@ use serde_json::Value;
 
 use crate::decimal;
 use crate::spool::{self, SpoolCall, SpoolError};
-use crate::translate::{add_in_equivalent, attr, clean_xml, ADD_IN_CALL};
+use crate::translate::{add_in_equivalent, attr, clean_xml, elements, tax_group, ADD_IN_CALL};
 
 // ── a Z report, either side ─────────────────────────────────────────────────
 
@@ -77,11 +87,25 @@ pub struct PayRow {
     pub code: String,
     pub sum_in: i64,
     pub sum_out: i64,
+    /// `false` for a form summed from receipts whose name the recording does not hold (a form
+    /// id beyond WebCheck's four default forms): it cannot be matched to a form by name.
+    pub named: bool,
+}
+
+/// Where WebCheck's figures come from.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Source {
+    /// A Z report's own XML.
+    #[default]
+    ZReport,
+    /// The sum of the shift's recorded receipts: no VAT, no excise, no form codes.
+    Receipts,
 }
 
 /// What a Z report states, sums in kopecks.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ZFigures {
+    pub source: Source,
     /// `<DAT FN>` — used to check whose report it is, never printed.
     pub register: Option<String>,
     /// `<Z NO>`.
@@ -176,6 +200,7 @@ pub fn parse_z(xml: &str, unit: Unit) -> Result<ZFigures, String> {
                         code: attr(row, "t").map_or("", str::trim).to_owned(),
                         sum_in,
                         sum_out,
+                        named: true,
                     }),
                 }
             }
@@ -251,6 +276,8 @@ const NO_STATUS_READ: &str =
 const VIA_ADD_IN: &str =
     "1С працює з WebCheck через драйвер обладнання, а драйвер Z-звіт до 1С не передає";
 const NOT_A_REPORT: &str = "відповідь StatusBarXML після ReportZ — не Z-звіт цієї каси";
+const REPORT_BETWEEN: &str =
+    "між ReportZ і StatusBarXML був ще один звіт, і WebCheck віддав 1С його замість Z";
 
 /// WebCheck's Z of a closed shift, as the recording holds it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -269,6 +296,29 @@ pub struct ZCall {
     pub pid: u32,
     pub n: u64,
     pub z: WebcheckZ,
+    /// `shiftCashInOut="1"`: WebCheck took all cash out before the Z (`ClassFiscal.cs:601-606`,
+    /// `CashInOut(SumOut = Nal())`) — a withdrawal no recorded call shows.
+    pub cash_out_all: bool,
+    /// The Z's number as the add-in hands it back (`CloseShift` parameter 3, the shift's number,
+    /// `vk_WebCheck.cs:729`); `None` through the COM object.
+    pub z_number: Option<u64>,
+}
+
+/// A recorded call that moves the shift's money, as WebCheck accepted it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Movement {
+    /// A sale or a return: (tax group, line `sum`) and (payment form id, payment `sum`), kopecks.
+    Receipt {
+        returned: bool,
+        lines: Vec<(u32, i64)>,
+        payments: Vec<(u32, i64)>,
+    },
+    /// A service deposit or withdrawal (`SumIn` / `SumOut`).
+    Service { sum_in: i64, sum_out: i64 },
+    /// Cash handed out against a card.
+    Advance { sum: i64 },
+    /// A call WebCheck accepted that cannot be read: the shift cannot be summed (the code).
+    Unreadable(&'static str),
 }
 
 /// One shift of WebCheck's register, as the recording shows it.
@@ -276,8 +326,12 @@ pub struct ZCall {
 pub struct WebcheckShift {
     /// When the accepted `OpenShift` was called; `None` when the recording starts mid-shift.
     pub opened_at: Option<String>,
+    /// The process that opened it.
+    pub opened_by: Option<u32>,
     /// The accepted `ReportZ`; `None` while the shift is open.
     pub closed: Option<ZCall>,
+    /// The register's accepted money calls between the open and the Z, with their process.
+    pub movements: Vec<(u32, Movement)>,
 }
 
 /// What a 1C process's next `StatusBarXML` answer will be.
@@ -325,19 +379,20 @@ pub fn webcheck_shifts(files: &[PathBuf], webcheck_fn: &str) -> Result<Vec<Webch
             } else {
                 call
             };
-            if !matches!(call.verb.as_str(), "OpenShift" | "ReportZ" | "ReportX")
-                || !call.accepted()
-            {
+            let verb = call.verb.as_str();
+            let money = matches!(verb, "FiscalReceipt" | "CashInOut" | "EPZtoCash");
+            // Only what WebCheck accepted made a document: a refusal or a throw moved nothing.
+            if !(money || matches!(verb, "OpenShift" | "ReportZ" | "ReportX")) || !call.accepted() {
                 continue;
             }
-            if parameters_fn(&call).as_deref() != Some(webcheck_fn) {
-                if call.verb != "OpenShift" {
+            if call_register(&call).as_deref() != Some(webcheck_fn) {
+                if matches!(verb, "ReportZ" | "ReportX") {
                     // Another register's report in the same WebCheck replaces a pending one.
-                    pending.insert(call.pid, Pending::Other);
+                    report_made(&mut pending, &mut shifts, call.pid);
                 }
                 continue;
             }
-            match call.verb.as_str() {
+            match verb {
                 "OpenShift" => {
                     if open.is_some() {
                         // WebCheck opens no shift over an open one: that one was closed by a Z
@@ -346,15 +401,20 @@ pub fn webcheck_shifts(files: &[PathBuf], webcheck_fn: &str) -> Result<Vec<Webch
                     }
                     shifts.push(WebcheckShift {
                         opened_at: Some(call.ts.clone()),
+                        opened_by: Some(call.pid),
                         closed: None,
+                        movements: Vec::new(),
                     });
                     open = Some(shifts.len() - 1);
                 }
                 "ReportZ" => {
+                    report_made(&mut pending, &mut shifts, call.pid);
                     let at = open.take().unwrap_or_else(|| {
                         shifts.push(WebcheckShift {
                             opened_at: None,
+                            opened_by: None,
                             closed: None,
+                            movements: Vec::new(),
                         });
                         shifts.len() - 1
                     });
@@ -367,13 +427,25 @@ pub fn webcheck_shifts(files: &[PathBuf], webcheck_fn: &str) -> Result<Vec<Webch
                         } else {
                             NO_STATUS_READ
                         }),
+                        cash_out_all: parameters_of(&call, "shiftcashinout").as_deref()
+                            == Some("1"),
+                        z_number: if via_add_in {
+                            call.out
+                                .as_ref()
+                                .and_then(|out| out.get(3)?.as_deref()?.trim().parse().ok())
+                        } else {
+                            None
+                        },
                     });
                     if !via_add_in {
                         pending.insert(call.pid, Pending::Z(at));
                     }
                 }
+                "ReportX" => report_made(&mut pending, &mut shifts, call.pid),
                 _ => {
-                    pending.insert(call.pid, Pending::Other);
+                    if let (Some(at), Some(movement)) = (open, movement_of(&call)) {
+                        shifts[at].movements.push((call.pid, movement));
+                    }
                 }
             }
         }
@@ -381,8 +453,33 @@ pub fn webcheck_shifts(files: &[PathBuf], webcheck_fn: &str) -> Result<Vec<Webch
     Ok(shifts)
 }
 
-/// The register a recorded `OpenShift` / `ReportZ` / `ReportX` names (`Parameters/@fn`).
-fn parameters_fn(call: &SpoolCall) -> Option<String> {
+/// A report other than the awaited Z was made in process `pid`: WebCheck now holds that one, so
+/// a Z this process still owed its status read is not coming.
+fn report_made(pending: &mut BTreeMap<u32, Pending>, shifts: &mut [WebcheckShift], pid: u32) {
+    if let Some(Pending::Z(at)) = pending.insert(pid, Pending::Other) {
+        if let Some(closed) = shifts[at].closed.as_mut() {
+            closed.z = WebcheckZ::NotRecorded(REPORT_BETWEEN);
+        }
+    }
+}
+
+/// The register a recorded call names: a receipt's `<check fn>`, every other call's
+/// `Parameters/@fn`.
+fn call_register(call: &SpoolCall) -> Option<String> {
+    if call.verb == "FiscalReceipt" {
+        let xml = call.args.first()?.as_deref()?;
+        let cleaned = clean_xml(xml);
+        let doc = roxmltree::Document::parse(&cleaned).ok()?;
+        return attr(doc.root_element(), "fn")
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_owned);
+    }
+    parameters_of(call, "fn")
+}
+
+/// An attribute of a recorded `<InputParameters><Parameters …/>` call, trimmed, non-empty.
+fn parameters_of(call: &SpoolCall, name: &str) -> Option<String> {
     let xml = call.args.first()?.as_deref()?;
     let cleaned = clean_xml(xml);
     let doc = roxmltree::Document::parse(&cleaned).ok()?;
@@ -396,10 +493,215 @@ fn parameters_fn(call: &SpoolCall) -> Option<String> {
     }
     root.children()
         .find(|n| n.is_element() && n.tag_name().name().eq_ignore_ascii_case("parameters"))
-        .and_then(|n| attr(n, "fn"))
+        .and_then(|n| attr(n, name))
         .map(str::trim)
         .filter(|v| !v.is_empty())
         .map(str::to_owned)
+}
+
+/// What an accepted money call of the register moved, as its recorded XML says — the XML
+/// WebCheck itself read (through the add-in: the `<Check>` of `Vk.XMLvkToCom`, `Vk.cs:339-394`).
+/// `None` for a document WebCheck's Z does not count (`operationtype` 8).
+fn movement_of(call: &SpoolCall) -> Option<Movement> {
+    use Movement::Unreadable;
+    let Some(xml) = call.args.first().and_then(|a| a.as_deref()) else {
+        return Some(Unreadable("NO_ARGUMENT"));
+    };
+    let cleaned = clean_xml(xml);
+    let Ok(doc) = roxmltree::Document::parse(&cleaned) else {
+        return Some(Unreadable("XML_NOT_WELL_FORMED"));
+    };
+    let root = doc.root_element();
+    if call.verb == "FiscalReceipt" {
+        return receipt_movement(root);
+    }
+    let Some(parameters) = root
+        .children()
+        .find(|n| n.is_element() && n.tag_name().name().eq_ignore_ascii_case("parameters"))
+    else {
+        return Some(Unreadable("UNEXPECTED_ROOT"));
+    };
+    let sum = |name: &str| match attr(parameters, name).map(str::trim) {
+        None | Some("") => Ok(0),
+        Some(text) => recorded_sum(text),
+    };
+    Some(if call.verb == "CashInOut" {
+        // `SumIn` is read first, as WebCheck does (`StringXML.cs`, `DealCheck`).
+        match (sum("sumin"), sum("sumout")) {
+            (Ok(sum_in), _) if sum_in > 0 => Movement::Service { sum_in, sum_out: 0 },
+            (Ok(_), Ok(sum_out)) if sum_out > 0 => Movement::Service { sum_in: 0, sum_out },
+            (Err(code), _) | (_, Err(code)) => Unreadable(code),
+            _ => Unreadable("NO_AMOUNT"),
+        }
+    } else {
+        match sum("sum") {
+            Ok(sum) if sum > 0 => Movement::Advance { sum },
+            Ok(_) => Unreadable("NO_AMOUNT"),
+            Err(code) => Unreadable(code),
+        }
+    })
+}
+
+/// A recorded receipt: lines and payments as written in it.
+fn receipt_movement(check: roxmltree::Node<'_, '_>) -> Option<Movement> {
+    use Movement::Unreadable;
+    let paid = |payment: roxmltree::Node<'_, '_>| -> Result<(u32, i64), &'static str> {
+        let id = attr(payment, "id")
+            .map_or("", str::trim)
+            .parse::<u32>()
+            .map_err(|_| "BAD_PAYMENT")?;
+        Ok((id, recorded_sum(attr(payment, "sum").unwrap_or(""))?))
+    };
+    let returned = match attr(check, "operationtype").map_or("", str::trim) {
+        "0" => false,
+        "1" => true,
+        // The receipt form of a cash advance: its one payment is the cash handed out.
+        "-8" => {
+            let mut paid_sums = Vec::new();
+            for payment in elements(check, "payment") {
+                match paid(payment) {
+                    Ok((_, 0)) => {}
+                    Ok((_, sum)) => paid_sums.push(sum),
+                    Err(code) => return Some(Unreadable(code)),
+                }
+            }
+            return Some(match paid_sums.as_slice() {
+                [sum] => Movement::Advance { sum: *sum },
+                _ => Unreadable("EPZ_MALFORMED"),
+            });
+        }
+        // WebCheck's Z counts documents of kind 0 and 1 only (`Reports.cs`, `Reprt1..3`).
+        "8" | "+8" => return None,
+        _ => return Some(Unreadable("OPERATION_TYPE_UNKNOWN")),
+    };
+    let mut lines = Vec::new();
+    for good in elements(check, "good") {
+        let tax = match tax_group(attr(good, "taxrate").unwrap_or("")) {
+            Ok(tax) => u32::from(tax),
+            Err(code) => return Some(Unreadable(code)),
+        };
+        match recorded_sum(attr(good, "sum").unwrap_or("")) {
+            Ok(sum) => lines.push((tax, sum)),
+            Err(code) => return Some(Unreadable(code)),
+        }
+    }
+    let mut payments = Vec::new();
+    for payment in elements(check, "payment") {
+        match paid(payment) {
+            // 1C lists every form and leaves the unused ones at zero.
+            Ok((_, 0)) => {}
+            Ok(leg) => payments.push(leg),
+            Err(code) => return Some(Unreadable(code)),
+        }
+    }
+    Some(Movement::Receipt {
+        returned,
+        lines,
+        payments,
+    })
+}
+
+/// A recorded amount (hryvnias) in kopecks; the error is a code, never the value.
+fn recorded_sum(text: &str) -> Result<i64, &'static str> {
+    match decimal::kopecks(text) {
+        Ok(kopecks) => i64::try_from(kopecks).map_err(|_| "BAD_NUMBER"),
+        Err(decimal::DecimalError::TooPrecise) => Err("TOO_PRECISE"),
+        Err(_) => Err("BAD_NUMBER"),
+    }
+}
+
+/// WebCheck's own default payment forms (`CreateDB.cs:459-474`) — the gateway ships the same
+/// four (`runtime/bootstrap.rs`, `DEFAULT_PAYMENT_METHODS`). A receipt names a form by id only.
+fn default_form_name(id: u32) -> Option<&'static str> {
+    match id {
+        1 => Some("Готівка"),
+        2 => Some("Картка"),
+        3 => Some("Кредит"),
+        4 => Some("Сертифікат"),
+        _ => None,
+    }
+}
+
+/// WebCheck's side summed from the shift's recorded calls (see the module doc): the calls of
+/// the process that opened or closed the shift. Returns the figures and how many of the
+/// register's calls in the shift came from another process and were left out; `Err(code)` when
+/// a call that moved money cannot be read.
+pub fn receipts_sum(
+    shift: &WebcheckShift,
+    z: &ZCall,
+) -> Result<(ZFigures, usize), &'static str> {
+    let mut figures = ZFigures {
+        source: Source::Receipts,
+        z_number: z.z_number,
+        ..ZFigures::default()
+    };
+    let mut left_out = 0;
+    for (pid, movement) in &shift.movements {
+        if shift.opened_by != Some(*pid) && z.pid != *pid {
+            left_out += 1;
+            continue;
+        }
+        match movement {
+            Movement::Receipt {
+                returned,
+                lines,
+                payments,
+            } => {
+                if *returned {
+                    figures.returns += 1;
+                } else {
+                    figures.sales += 1;
+                }
+                for (tax, sum) in lines {
+                    let row = figures.taxes.entry(*tax).or_default();
+                    if *returned {
+                        row.turnover_out += sum;
+                    } else {
+                        row.turnover_in += sum;
+                    }
+                }
+                for (id, sum) in payments {
+                    let name = default_form_name(*id)
+                        .map_or_else(|| format!("форма {id}"), str::to_owned);
+                    let at = match figures.payments.iter().position(|p| p.name == name) {
+                        Some(at) => at,
+                        None => {
+                            figures.payments.push(PayRow {
+                                name,
+                                // WebCheck's form 1 is its cash (`Directorys.cs`, `PayISCASH`).
+                                code: if *id == 1 { "0" } else { "" }.to_owned(),
+                                named: default_form_name(*id).is_some(),
+                                ..PayRow::default()
+                            });
+                            figures.payments.len() - 1
+                        }
+                    };
+                    if *returned {
+                        figures.payments[at].sum_out += sum;
+                    } else {
+                        figures.payments[at].sum_in += sum;
+                    }
+                }
+            }
+            Movement::Service { sum_in, sum_out } => {
+                figures.service_in += sum_in;
+                figures.service_out += sum_out;
+            }
+            Movement::Advance { sum } => {
+                figures.advances_count += 1;
+                figures.advances_sum += sum;
+            }
+            Movement::Unreadable(code) => return Err(*code),
+        }
+    }
+    if z.cash_out_all {
+        // WebCheck's own withdrawal before the Z: whatever its drawer held (`All.Nal()`).
+        let cash = figures.own_cash();
+        if cash > 0 {
+            figures.service_out += cash;
+        }
+    }
+    Ok((figures, left_out))
 }
 
 /// The `StatusBarXML` answer after an accepted `ReportZ`: the Z, when it is one of this register.
@@ -662,12 +964,17 @@ impl Comparison {
     }
 }
 
-/// A tax-group line: its label and the sum of a row it shows.
-type TaxLine = (&'static str, fn(&TaxRow) -> i64);
+/// A tax-group line: its label, the sum of a row it shows, and whether receipts record it.
+type TaxLine = (&'static str, fn(&TaxRow) -> i64, bool);
 
 const Z_NUMBER_NOT_COMPARED: &str = "не порівнюється: у кожної каси своя нумерація";
 const DRAWER_CARRIED: &str = "не порівнюється (шлюз переносить залишок)";
 const DRAWER_UNKNOWN: &str = "невідомо: зміна шлюзу ще не закрита";
+/// A figure no recorded call holds (WebCheck's side summed from receipts): neither equal nor
+/// different.
+const NOT_RECORDED: &str = "немає в записі";
+const FORM_NAME_NOT_RECORDED: &str = "назви форми немає в записі";
+const FORM_NOT_MATCHED: &str = "не зіставити: у WebCheck форма без назви в записі";
 
 /// Compare WebCheck's Z with the gateway's. `drawer` / `mode` — the gateway's closing drawer of
 /// the shift and the mode the shift was opened in (`z_report` of the reprint answer).
@@ -696,13 +1003,14 @@ pub fn compare(
 
     // The tax-group sums, in the order they are printed.
     let tax_lines: [TaxLine; 6] = [
-        ("Оборот продажу", |r| r.turnover_in),
-        ("Оборот повернень", |r| r.turnover_out),
-        ("ПДВ продажу", |r| r.vat_in),
-        ("ПДВ повернень", |r| r.vat_out),
-        ("Акциз/збір продажу", |r| r.excise_in),
-        ("Акциз/збір повернень", |r| r.excise_out),
+        ("Оборот продажу", |r| r.turnover_in, true),
+        ("Оборот повернень", |r| r.turnover_out, true),
+        ("ПДВ продажу", |r| r.vat_in, false),
+        ("ПДВ повернень", |r| r.vat_out, false),
+        ("Акциз/збір продажу", |r| r.excise_in, false),
+        ("Акциз/збір повернень", |r| r.excise_out, false),
     ];
+    let from_receipts = webcheck.source == Source::Receipts;
     let groups: BTreeSet<u32> = webcheck
         .taxes
         .keys()
@@ -738,17 +1046,35 @@ pub fn compare(
             }
             _ => {}
         }
-        for (what, of) in tax_lines {
-            c.sum(
-                format!("{what}, група {letter}"),
-                w.map(of),
-                g.map(of),
-                false,
-            );
+        for (what, of, in_receipts) in tax_lines {
+            let label = format!("{what}, група {letter}");
+            if from_receipts && !in_receipts {
+                // WebCheck computes VAT and excise itself; no recorded call holds them, and the
+                // mirror does not compute them in its place.
+                match g.map(of) {
+                    Some(value) if value != 0 => c.push(
+                        label,
+                        Cell::Absent,
+                        Cell::Sum(value),
+                        Mark::NotCompared(NOT_RECORDED),
+                    ),
+                    _ => {}
+                }
+                continue;
+            }
+            c.sum(label, w.map(of), g.map(of), false);
         }
     }
 
-    let key = |p: &PayRow| p.name.trim().to_lowercase();
+    // A form summed from receipts without a recorded name never matches a name.
+    let key = |p: &PayRow| {
+        if p.named {
+            p.name.trim().to_lowercase()
+        } else {
+            format!("\u{1}{}", p.name)
+        }
+    };
+    let unnamed = webcheck.payments.iter().any(|p| !p.named);
     let mut forms: Vec<String> = webcheck.payments.iter().map(key).collect();
     for p in &gateway.payments {
         if !forms.contains(&key(p)) {
@@ -759,6 +1085,31 @@ pub fn compare(
         let w = webcheck.payments.iter().find(|p| key(p) == form);
         let g = gateway.payments.iter().find(|p| key(p) == form);
         let name = form_name(w.or(g).map_or("", |p| p.name.as_str()));
+        let unmatched = match (w, g) {
+            (Some(w), None) if !w.named => Some(FORM_NAME_NOT_RECORDED),
+            (None, Some(_)) if unnamed => Some(FORM_NOT_MATCHED),
+            _ => None,
+        };
+        if let Some(why) = unmatched {
+            let side = w.or(g).map_or((0, 0), |p| (p.sum_in, p.sum_out));
+            for (direction, value) in [("продаж", side.0), ("повернення", side.1)] {
+                if value == 0 {
+                    continue;
+                }
+                let (webcheck_cell, gateway_cell) = if w.is_some() {
+                    (Cell::Sum(value), Cell::Absent)
+                } else {
+                    (Cell::Absent, Cell::Sum(value))
+                };
+                c.push(
+                    format!("Оплата «{name}», {direction}"),
+                    webcheck_cell,
+                    gateway_cell,
+                    Mark::NotCompared(why),
+                );
+            }
+            continue;
+        }
         c.sum(
             format!("Оплата «{name}», продаж"),
             w.map(|p| p.sum_in),
@@ -771,7 +1122,8 @@ pub fn compare(
             g.map(|p| p.sum_out),
             false,
         );
-        if let (Some(w), Some(g)) = (w, g) {
+        // A receipt names its form by id only: there is no WebCheck code to compare.
+        if let (Some(w), Some(g), false) = (w, g, from_receipts) {
             let (wc, gc) = (w.code.trim(), g.code.trim());
             if wc == "2" && gc == "1" {
                 c.allowed.push(format!(
@@ -1010,7 +1362,7 @@ pub fn reconcile(
             &mut out,
             &format!("Зміна {number}: {opened}, Z WebCheck {}", when(&z.ts)),
         );
-        match shift_comparison(z, &journal, pair, gateway) {
+        match shift_comparison(shift, z, &journal, pair, gateway, &mut out) {
             Ok(comparison) => render(&mut out, &comparison),
             Err(reason) => {
                 push_line(&mut out, &format!("  Не звірено: {reason}"));
@@ -1021,17 +1373,33 @@ pub fn reconcile(
     Ok(out)
 }
 
+/// One closed shift's comparison. Says first, into `out`, where WebCheck's side comes from.
 fn shift_comparison(
+    shift: &WebcheckShift,
     z: &ZCall,
     journal: &BTreeMap<(String, u32, u64), GatewayZRef>,
     pair: &Pair,
     gateway: &mut dyn GatewayReader,
+    out: &mut String,
 ) -> Result<Comparison, String> {
     let webcheck = match &z.z {
-        WebcheckZ::Recorded(xml) => parse_z(xml, Unit::Hryvnias)
-            .map_err(|e| format!("Z-звіт WebCheck у записі не читається ({e})"))?,
+        WebcheckZ::Recorded(xml) => {
+            push_line(out, "  WebCheck: за Z-звітом із запису");
+            parse_z(xml, Unit::Hryvnias)
+                .map_err(|e| format!("Z-звіт WebCheck у записі не читається ({e})"))?
+        }
         WebcheckZ::NotRecorded(why) => {
-            return Err(format!("Z-звіту WebCheck у записі немає: {why}"))
+            push_line(out, "  WebCheck: за сумою чеків запису (Z у записі немає)");
+            push_line(out, &format!("  Чому: {why}"));
+            let (figures, left_out) = receipts_sum(shift, z)
+                .map_err(|code| format!("виклик WebCheck у записі не читається ({code})"))?;
+            if left_out > 0 {
+                push_line(
+                    out,
+                    &format!("  Не враховано викликів цієї каси з іншого процесу 1С: {left_out}"),
+                );
+            }
+            figures
         }
     };
     let number = match journal.get(&(z.ts.clone(), z.pid, z.n)) {

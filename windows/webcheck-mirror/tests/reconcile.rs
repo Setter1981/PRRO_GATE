@@ -651,72 +651,21 @@ fn a_shift_still_open_is_said_to_be_open_and_nothing_is_compared() {
 
 #[test]
 fn what_cannot_be_compared_is_said_and_never_guessed() {
-    // Through the add-in: WebCheck keeps its Z to itself.
-    let ts = z_ts(DAY);
-    let add_in = vec![
-        json!({"v":1,"ts":ts,"pid":PID,"n":1,"verb":"AddIn.Call",
-               "args":["5","OpenShift","dev","<InputParameters><Parameters CashierVATIN=\"3123456789\"/></InputParameters>","","0","0"],
-               "out":[WC_FN, format!("<inputparameters><parameters fn='{WC_FN}' operatorid='3123456789'/></inputparameters>"), "", "0", "0"],
-               "ret":"true","error":null,"elapsed_ms":5}).to_string(),
-        json!({"v":1,"ts":ts,"pid":PID,"n":2,"verb":"AddIn.Call",
-               "args":["6","CloseShift","dev","<InputParameters><Parameters CashierVATIN=\"3123456789\"/></InputParameters>","","0","0"],
-               "out":[WC_FN, format!("<inputparameters><parameters fn='{WC_FN}' operatorid='3123456789'/></inputparameters>"), "<OutputParameters><Parameters NumberOfChecks='2'/></OutputParameters>", "7", "99"],
-               "ret":"true","error":null,"elapsed_ms":5}).to_string(),
-    ];
-    let (_dir, files) = spool_dir(&[("calls-20261207.jsonl", add_in)]);
     let mut gateway = Gateway::default().with("Z-1", gateway_standard(3), Some(30_000), "RESET");
-    let journal = journal_z(DAY, 2, "Z-1");
-    let report = reconcile(&files, &journal, &pair(), &Day::Last, &mut gateway).unwrap();
-    assert!(report.contains("  Не звірено: Z-звіту WebCheck у записі немає: 1С працює з WebCheck через драйвер обладнання"), "{report}");
-    assert!(report.ends_with("  Підсумок: NOT COMPARED\n"), "{report}");
-    assert!(gateway.asked.is_empty());
 
-    // Through the COM object, but no status read after the Z; then one that is a plain status.
-    for answer in [None, Some(status("1"))] {
-        let (mut lines, z_n) = shift(DAY, 1, &[], &webcheck_standard(15));
-        lines.pop();
-        if let Some(answer) = &answer {
-            lines.push(call(&ts, z_n + 1, "StatusBarXML", &[], answer));
-        }
-        let (_dir, files) = spool_dir(&[("calls-20261207.jsonl", lines)]);
-        let report = reconcile(
-            &files,
-            &journal_z(DAY, z_n, "Z-1"),
-            &pair(),
-            &Day::Last,
-            &mut gateway,
-        )
-        .unwrap();
-        let why = match answer {
-            None => "після ReportZ 1С не запитала StatusBarXML",
-            Some(_) => "відповідь StatusBarXML після ReportZ — не Z-звіт цієї каси",
-        };
-        assert!(
-            report.contains(&format!(
-                "  Не звірено: Z-звіту WebCheck у записі немає: {why}"
-            )),
-            "{report}"
-        );
-    }
-
-    // An X report between the Z and the status read takes the Z's place in WebCheck.
-    let (mut lines, z_n) = shift(DAY, 1, &[], &webcheck_standard(15));
-    let z_answer = lines.pop().unwrap();
-    lines.push(call(&ts, z_n + 1, "ReportX", &[params("")], "true"));
-    lines.push(z_answer);
+    // WebCheck's Z is in the recording but cannot be read: said, not replaced by a sum.
+    let unreadable = webcheck_z(15, "<IO NM='ГОТІВКА' SMI='1.234.56' SMO='0.00'/>");
+    let (lines, z_n) = shift(DAY, 1, &standard_receipts(), &unreadable);
     let (_dir, files) = spool_dir(&[("calls-20261207.jsonl", lines)]);
-    let report = reconcile(
-        &files,
-        &journal_z(DAY, z_n, "Z-1"),
-        &pair(),
-        &Day::Last,
-        &mut gateway,
-    )
-    .unwrap();
+    let journal = journal_z(DAY, z_n, "Z-1");
+    let report = reconcile(&files, &journal, &pair(), &Day::Last, &mut gateway).unwrap();
+    assert!(report.contains("  WebCheck: за Z-звітом із запису\n"), "{report}");
     assert!(
-        report.contains("  Не звірено: Z-звіту WebCheck у записі немає: після ReportZ"),
+        report.contains("  Не звірено: Z-звіт WebCheck у записі не читається (<IO> SMI: not a sum)\n"),
         "{report}"
     );
+    assert!(report.ends_with("  Підсумок: NOT COMPARED\n"), "{report}");
+    assert!(gateway.asked.is_empty());
 
     // The mirror has not sent the Z yet; the gateway refused it; the gateway does not answer.
     let (_dir, files, _) = standard_day();
@@ -739,6 +688,240 @@ fn what_cannot_be_compared_is_said_and_never_guessed() {
         );
         assert!(report.ends_with("  Підсумок: NOT COMPARED\n"), "{report}");
     }
+}
+
+// ── no Z in the recording: WebCheck's side summed from the shift's receipts ──
+
+/// A call through the equipment-driver add-in (`AddIn.Call`, method `method`): what 1C passed
+/// (with the cashier) and `out`, the parameters as the add-in left them — its XML for WebCheck.
+fn add_in_call(ts: &str, n: u64, method: &str, out: &[String], ret: Option<&str>) -> String {
+    let given = format!(
+        "<InputParameters><Parameters CashierVATIN=\"{CASHIER_ID}\" CashierName=\"{CASHIER_NAME}\"/></InputParameters>"
+    );
+    // No answer: WebCheck threw.
+    let error = ret.map_or_else(|| json!("COMException: WebCheck"), |_| json!(null));
+    json!({
+        "v": 1, "ts": ts, "pid": PID, "n": n, "verb": "AddIn.Call",
+        "args": [method, "", "dev", given, "", "0", "0"], "out": out,
+        "ret": ret, "error": error, "elapsed_ms": 5,
+    })
+    .to_string()
+}
+
+/// The `<Check>` the add-in builds from 1C's driver XML (`Vk.XMLvkToCom`): one line, one payment.
+fn add_in_check(operation: u32, good: &str, sum: &str, tax: &str, payment_id: u32) -> String {
+    format!(
+        "<Check FN='{WC_FN}' OperationType='{operation}'><Goods><Good Code ='000' Name='{good}' Quantity='1' Price='{sum}' Sum='{sum}' TaxRate='{tax}' Uktzed='' Excisestamp=''/></Goods>\
+         <Payments><Payment ID ='{payment_id}' Sum='{sum}'/></Payments></Check>"
+    )
+}
+
+/// `ProcessCheck` (method 14) of `check`, answered `ret`.
+fn add_in_receipt(ts: &str, n: u64, check: String, ret: Option<&str>) -> String {
+    let out = [WC_FN.to_owned(), "False".to_owned(), check, "1".to_owned(), "15".to_owned(), format!("9{n}"), String::new()];
+    add_in_call(ts, n, "14", &out, ret)
+}
+
+fn add_in_params(attrs: &str) -> String {
+    format!("<inputparameters><parameters {attrs} fn='{WC_FN}' operatorid='{CASHIER_ID}'/></inputparameters>")
+}
+
+/// An add-in day: open, a 200.00 deposit, sales of 100.00 cash and 50.00 card (group А), a
+/// 10.00 cash return, `extra` calls, the Z (WebCheck's shift 15). Returns the lines and the n
+/// of the `CloseShift`.
+fn add_in_day(extra: Vec<String>) -> (Vec<String>, u64) {
+    let open = format!("{DAY}T08:00:00.0000000+02:00");
+    let mut lines = vec![
+        add_in_call(&open, 1, "5", &[WC_FN.to_owned(), add_in_params(""), String::new(), "0".to_owned(), "0".to_owned()], Some("true")),
+        add_in_call(&open, 2, "7", &[WC_FN.to_owned(), add_in_params("sumin='200'"), "200".to_owned()], Some("true")),
+        add_in_receipt(&open, 3, add_in_check(0, GOODS[0], "100.00", "А", 1), Some("true")),
+        add_in_receipt(&open, 4, add_in_check(0, GOODS[1], "50.00", "А", 2), Some("true")),
+        add_in_receipt(&open, 5, add_in_check(1, GOODS[0], "10.00", "А", 1), Some("true")),
+    ];
+    lines.extend(extra);
+    let z_out = [
+        WC_FN.to_owned(),
+        add_in_params(""),
+        "<OutputParameters><Parameters NumberOfChecks='3' NumberOfDocuments='0'/></OutputParameters>".to_owned(),
+        "15".to_owned(),
+        "9100".to_owned(),
+    ];
+    lines.push(add_in_call(&z_ts(DAY), 100, "6", &z_out, Some("true")));
+    (lines, 100)
+}
+
+/// The gateway's Z of the add-in day.
+fn gateway_add_in_day(z_no: u32) -> String {
+    gateway_z(
+        z_no,
+        "<TXS DTPR=\"0\" SMI=\"15000\" SMO=\"1000\" TX=\"1\" TXAL=\"0\" TXI=\"2500\" TXO=\"167\" TXPR=\"20.00\" TXTY=\"0\"></TXS>\
+         <M NM=\"Готівка\" SMI=\"10000\" SMO=\"1000\" T=\"0\"></M>\
+         <M NM=\"Картка\" SMI=\"5000\" SMO=\"0\" T=\"1\"></M>\
+         <IO NM=\"Готівка\" SMI=\"20000\" SMO=\"0\" T=\"0\"></IO>\
+         <NC NI=\"2\" NO=\"1\"></NC>",
+    )
+}
+
+const SUMMED: &str = "  WebCheck: за сумою чеків запису (Z у записі немає)\n";
+
+#[test]
+fn an_add_in_shift_is_summed_from_its_receipts_and_agrees() {
+    let (lines, z_n) = add_in_day(Vec::new());
+    let (_dir, files) = spool_dir(&[("calls-20261207.jsonl", lines)]);
+    let mut gateway = Gateway::default().with("Z-1", gateway_add_in_day(3), Some(29_000), "RESET");
+    let report = reconcile(&files, &journal_z(DAY, z_n, "Z-1"), &pair(), &Day::Last, &mut gateway).unwrap();
+
+    assert!(report.contains(SUMMED), "{report}");
+    assert!(report.contains("  Чому: 1С працює з WebCheck через драйвер обладнання"), "{report}");
+    assert!(!report.contains("за Z-звітом із запису"), "{report}");
+    assert_eq!(gateway.asked, ["Z-1"]);
+    // The add-in hands the Z's number back (`CloseShift` parameter 3).
+    assert_eq!(cells(&report, "Номер Z")[..2], ["15", "3"]);
+    assert_eq!(cells(&report, "Чеків продажу"), ["2", "2"]);
+    assert_eq!(cells(&report, "Чеків повернення"), ["1", "1"]);
+    assert_eq!(cells(&report, "Оборот продажу, група А"), ["150.00", "150.00"]);
+    assert_eq!(cells(&report, "Оборот повернень, група А"), ["10.00", "10.00"]);
+    // WebCheck's VAT is in no recorded call: shown, neither equal nor different.
+    assert_eq!(cells(&report, "ПДВ продажу, група А"), ["—", "25.00", "немає", "в", "записі"]);
+    assert_eq!(cells(&report, "ПДВ повернень, група А"), ["—", "1.67", "немає", "в", "записі"]);
+    assert_eq!(cells(&report, "Оплата «ГОТІВКА», продаж"), ["100.00", "100.00"]);
+    assert_eq!(cells(&report, "Оплата «ГОТІВКА», повернення"), ["10.00", "10.00"]);
+    assert_eq!(cells(&report, "Оплата «КАРТКА», продаж"), ["50.00", "50.00"]);
+    assert_eq!(cells(&report, "Службове внесення"), ["200.00", "200.00"]);
+    // The shift's own cash: 100.00 − 10.00 + 200.00.
+    assert_eq!(cells(&report, "Готівка в касі"), ["290.00", "290.00"]);
+    assert!(!has_line(&report, "Оплата «КАРТКА», код форми"), "{report}");
+    assert!(report.ends_with("  Підсумок: EQUAL\n"), "{report}");
+}
+
+#[test]
+fn a_receipt_the_gateway_did_not_issue_shows_in_the_summed_shift_too() {
+    let (lines, z_n) = add_in_day(Vec::new());
+    let (_dir, files) = spool_dir(&[("calls-20261207.jsonl", lines)]);
+    // The gateway never got the 50.00 card sale.
+    let short = gateway_z(
+        3,
+        "<TXS DTPR=\"0\" SMI=\"10000\" SMO=\"1000\" TX=\"1\" TXAL=\"0\" TXI=\"1667\" TXO=\"167\" TXPR=\"20.00\" TXTY=\"0\"></TXS>\
+         <M NM=\"Готівка\" SMI=\"10000\" SMO=\"1000\" T=\"0\"></M>\
+         <IO NM=\"Готівка\" SMI=\"20000\" SMO=\"0\" T=\"0\"></IO>\
+         <NC NI=\"1\" NO=\"1\"></NC>",
+    );
+    let mut gateway = Gateway::default().with("Z-1", short, Some(29_000), "RESET");
+    let report = reconcile(&files, &journal_z(DAY, z_n, "Z-1"), &pair(), &Day::Last, &mut gateway).unwrap();
+
+    assert!(report.contains(SUMMED), "{report}");
+    assert_eq!(cells(&report, "Чеків продажу"), ["2", "1", "-1"]);
+    assert_eq!(cells(&report, "Оборот продажу, група А"), ["150.00", "100.00", "-50.00"]);
+    assert_eq!(cells(&report, "Оплата «КАРТКА», продаж"), ["50.00", "—", "-50.00"]);
+    assert_eq!(cells(&report, "ПДВ продажу, група А"), ["—", "16.67", "немає", "в", "записі"]);
+    assert_eq!(cells(&report, "Готівка в касі"), ["290.00", "290.00"]);
+    assert!(report.ends_with("  Підсумок: DIFFERS (3 lines)\n"), "{report}");
+}
+
+#[test]
+fn a_z_the_status_read_does_not_carry_falls_back_to_the_receipts() {
+    // Through the COM object: a 200.00 deposit, 100.00 cash and 50.00 card, a Z that takes all
+    // cash out first — and then the Z is not what the next status read carries.
+    let open = format!("{DAY}T08:00:00.0000000+02:00");
+    let z = z_ts(DAY);
+    let head = vec![
+        call(&open, 1, "OpenShift", &[params(&format!("OperatorID='{CASHIER_ID}'"))], "true"),
+        call(&open, 2, "CashInOut", &[params("SumIn='200.00'")], "true"),
+        call(&open, 3, "FiscalReceipt", &[receipt(GOODS[0], "100.00", 1)], "true"),
+        call(&open, 4, "FiscalReceipt", &[receipt(GOODS[1], "50.00", 2)], "true"),
+        call(&z, 5, "ReportZ", &[params(&format!("OperatorID='{CASHIER_ID}' shiftCashInOut='1'"))], "true"),
+    ];
+    let ours = gateway_z(
+        3,
+        "<TXS DTPR=\"0\" SMI=\"15000\" SMO=\"0\" TX=\"1\" TXAL=\"0\" TXI=\"2500\" TXO=\"0\" TXPR=\"20.00\" TXTY=\"0\"></TXS>\
+         <M NM=\"ГОТІВКА\" SMI=\"10000\" SMO=\"0\" T=\"0\"></M><M NM=\"КАРТКА\" SMI=\"5000\" SMO=\"0\" T=\"1\"></M>\
+         <IO NM=\"ГОТІВКА\" SMI=\"20000\" SMO=\"30000\" T=\"0\"></IO><NC NI=\"2\" NO=\"0\"></NC>",
+    );
+    let tails = [
+        (
+            vec![
+                call(&z, 6, "ReportX", &[params("")], "true"),
+                call(&z, 7, "StatusBarXML", &[], &webcheck_standard(15)),
+            ],
+            "між ReportZ і StatusBarXML був ще один звіт",
+        ),
+        (Vec::new(), "після ReportZ 1С не запитала StatusBarXML"),
+        (
+            vec![call(&z, 6, "StatusBarXML", &[], &status("1"))],
+            "відповідь StatusBarXML після ReportZ — не Z-звіт цієї каси",
+        ),
+    ];
+    for (tail, why) in tails {
+        let mut lines = head.clone();
+        lines.extend(tail);
+        let (_dir, files) = spool_dir(&[("calls-20261207.jsonl", lines)]);
+        let mut gateway = Gateway::default().with("Z-1", ours.clone(), Some(0), "RESET");
+        let report = reconcile(&files, &journal_z(DAY, 5, "Z-1"), &pair(), &Day::Last, &mut gateway).unwrap();
+        assert!(report.contains(SUMMED), "{why}: {report}");
+        assert!(report.contains(&format!("  Чому: {why}")), "{report}");
+        // Not in the recording through the COM object: the Z's number.
+        assert_eq!(cells(&report, "Номер Z")[..2], ["—", "3"], "{report}");
+        assert_eq!(cells(&report, "Оборот продажу, група А"), ["150.00", "150.00"]);
+        // WebCheck's own "take all cash out" before the Z: what its drawer held.
+        assert_eq!(cells(&report, "Службова видача"), ["300.00", "300.00"], "{report}");
+        assert_eq!(cells(&report, "Готівка в касі"), ["0.00", "0.00"]);
+        assert!(report.ends_with("  Підсумок: EQUAL\n"), "{why}: {report}");
+    }
+}
+
+#[test]
+fn only_what_webcheck_accepted_in_the_shift_s_own_process_is_summed() {
+    let open = format!("{DAY}T08:00:00.0000000+02:00");
+    let (lines, z_n) = add_in_day(vec![
+        // WebCheck refused a sale, threw on another, refused a deposit.
+        add_in_receipt(&open, 10, add_in_check(0, GOODS[0], "77.00", "А", 1), Some("false")),
+        add_in_receipt(&open, 11, add_in_check(0, GOODS[0], "66.00", "А", 1), None),
+        add_in_call(&open, 12, "7", &[WC_FN.to_owned(), add_in_params("sumin='55'"), "55".to_owned()], Some("false")),
+        // Another 1C process sold on the same register in between.
+        json!({"v": 1, "ts": open, "pid": 9999, "n": 1, "verb": "FiscalReceipt",
+               "args": [receipt(GOODS[1], "33.00", 1)], "ret": "true", "error": null, "elapsed_ms": 5})
+        .to_string(),
+    ]);
+    let (_dir, files) = spool_dir(&[("calls-20261207.jsonl", lines)]);
+    let mut gateway = Gateway::default().with("Z-1", gateway_add_in_day(3), Some(29_000), "RESET");
+    let report = reconcile(&files, &journal_z(DAY, z_n, "Z-1"), &pair(), &Day::Last, &mut gateway).unwrap();
+
+    assert!(report.contains("  Не враховано викликів цієї каси з іншого процесу 1С: 1\n"), "{report}");
+    assert_eq!(cells(&report, "Чеків продажу"), ["2", "2"]);
+    assert_eq!(cells(&report, "Службове внесення"), ["200.00", "200.00"]);
+    assert!(report.ends_with("  Підсумок: EQUAL\n"), "{report}");
+}
+
+#[test]
+fn a_form_the_recording_does_not_name_is_shown_and_not_compared() {
+    let open = format!("{DAY}T08:00:00.0000000+02:00");
+    // A fifth form of WebCheck's: a receipt names it by id 5 only.
+    let (lines, z_n) = add_in_day(vec![add_in_receipt(
+        &open,
+        10,
+        add_in_check(0, GOODS[1], "20.00", "А", 5),
+        Some("true"),
+    )]);
+    let (_dir, files) = spool_dir(&[("calls-20261207.jsonl", lines)]);
+    let ours = gateway_z(
+        3,
+        "<TXS DTPR=\"0\" SMI=\"17000\" SMO=\"1000\" TX=\"1\" TXAL=\"0\" TXI=\"2833\" TXO=\"167\" TXPR=\"20.00\" TXTY=\"0\"></TXS>\
+         <M NM=\"Готівка\" SMI=\"10000\" SMO=\"1000\" T=\"0\"></M><M NM=\"Картка\" SMI=\"5000\" SMO=\"0\" T=\"1\"></M>\
+         <M NM=\"Подарунок\" SMI=\"2000\" SMO=\"0\" T=\"1\"></M>\
+         <IO NM=\"Готівка\" SMI=\"20000\" SMO=\"0\" T=\"0\"></IO><NC NI=\"3\" NO=\"1\"></NC>",
+    );
+    let mut gateway = Gateway::default().with("Z-1", ours, Some(29_000), "RESET");
+    let report = reconcile(&files, &journal_z(DAY, z_n, "Z-1"), &pair(), &Day::Last, &mut gateway).unwrap();
+
+    assert_eq!(
+        cells(&report, "Оплата «ФОРМА 5», продаж"),
+        ["20.00", "—", "назви", "форми", "немає", "в", "записі"]
+    );
+    assert_eq!(
+        cells(&report, "Оплата «ПОДАРУНОК», продаж"),
+        ["—", "20.00", "не", "зіставити:", "у", "WebCheck", "форма", "без", "назви", "в", "записі"]
+    );
+    assert!(report.ends_with("  Підсумок: EQUAL\n"), "{report}");
 }
 
 #[test]
@@ -773,6 +956,30 @@ fn the_report_carries_numbers_only_and_none_of_the_recording_s_people_goods_or_t
     let mut nothing = Gateway::default();
     let refusal = reconcile(&files, &refused, &pair(), &Day::Last, &mut nothing).unwrap();
     reports.push(refusal.clone());
+    // No Z in the recording: an add-in day summed from its receipts, and one with a line whose
+    // tax rate cannot be read.
+    let open = format!("{DAY}T08:00:00.0000000+02:00");
+    let unreadable_line = add_in_receipt(
+        &open,
+        10,
+        add_in_check(0, GOODS[1], "5.00", "Х", 1),
+        Some("true"),
+    );
+    let mut summed = Vec::new();
+    for extra in [Vec::new(), vec![unreadable_line]] {
+        let (lines, z_n) = add_in_day(extra);
+        let recorded = lines.join("\n");
+        for private in GOODS.iter().copied().chain([CASHIER_NAME, CASHIER_ID]) {
+            assert!(recorded.contains(private), "{private}");
+        }
+        let (_dir, files) = spool_dir(&[("calls-20261207.jsonl", lines)]);
+        let mut gateway =
+            Gateway::default().with("Z-1", gateway_add_in_day(3), Some(29_000), "RESET");
+        let journal = journal_z(DAY, z_n, "Z-1");
+        let report = reconcile(&files, &journal, &pair(), &Day::Last, &mut gateway).unwrap();
+        summed.push(report.clone());
+        reports.push(report);
+    }
     for report in &reports {
         for private in GOODS.iter().copied().chain([
             CASHIER_NAME,
@@ -792,6 +999,13 @@ fn the_report_carries_numbers_only_and_none_of_the_recording_s_people_goods_or_t
     assert!(
         refusal.contains("  Не звірено: шлюз цього Z не видав (Z_REFUSED)\n"),
         "{refusal}"
+    );
+    assert!(summed[0].contains(SUMMED), "{}", summed[0]);
+    assert!(summed[0].ends_with("  Підсумок: EQUAL\n"), "{}", summed[0]);
+    assert!(
+        summed[1].contains("  Не звірено: виклик WebCheck у записі не читається (TAX_GROUP_UNKNOWN)\n"),
+        "{}",
+        summed[1]
     );
 }
 

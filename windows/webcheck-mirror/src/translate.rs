@@ -947,7 +947,7 @@ fn slip_of(element: roxmltree::Node<'_, '_>) -> Result<Option<Value>, Outcome> {
 ///
 /// The number is what the gateway receives as `tax_group_1`; the register's tax table on the
 /// gateway side (`admin` tax mapping) decides what rate it means there.
-fn tax_group(text: &str) -> Result<u8, &'static str> {
+pub(crate) fn tax_group(text: &str) -> Result<u8, &'static str> {
     let text = text.trim().to_lowercase();
     let number = if let Ok(number) = text.parse::<u8>() {
         number
