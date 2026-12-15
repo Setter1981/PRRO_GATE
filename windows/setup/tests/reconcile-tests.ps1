@@ -152,6 +152,7 @@ if ($runs.Count -ge 1) {
     $want = Expected @('--date', '2026-12-07') '4000000001=4000000002'
     Check 'the arguments arrive unchanged, "=" included' (Same $runs[0] $want) ("got: " + ($runs[0] -join ' '))
 }
+Check 'the Ukrainian report arrives as UTF-8 through cmd.exe too' ($out.Contains("$word Z: EQUAL")) "got: $out"
 
 Write-Host 'rehearsal.ps1 -Action MirrorStart'
 & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $rehearsal -Action MirrorStart | Out-Null
