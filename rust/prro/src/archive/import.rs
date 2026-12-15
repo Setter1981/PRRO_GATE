@@ -248,8 +248,10 @@ pub async fn anchor(
             adopted_at: at.clone(),
         });
     }
-    // The register's issued documents in this gateway's ledger, by content hash.
-    let ledger: Vec<(String, Option<i64>, Option<String>, Vec<u8>)> = sqlx::query_as(
+    // The register's issued documents in this gateway's ledger, by content hash: (state,
+    // offline ordinal, server number, hash).
+    type LedgerRow = (String, Option<i64>, Option<String>, Vec<u8>);
+    let ledger: Vec<LedgerRow> = sqlx::query_as(
         "SELECT state, offline_fiscal_no, server_fiscal_no, unsigned_xml_sha256 \
          FROM fiscal_documents WHERE fiscal_number = ? AND unsigned_xml_sha256 IS NOT NULL",
     )
