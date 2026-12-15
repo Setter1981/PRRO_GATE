@@ -140,6 +140,9 @@ pub enum CfgAdminError {
     #[error("admin: scheduled Z time {0:?} is not a time of day HH:MM (00:00 to 23:59, Kyiv)")]
     InvalidScheduledZTime(String),
 
+    #[error("admin: --mode must be `carry` or `reset`, got {0:?}")]
+    InvalidCashCarryMode(String),
+
     #[error("admin(w4-z0): infrastructure: {0}")]
     Infrastructure(String),
 }
@@ -1666,6 +1669,87 @@ pub async fn run_set_scheduled_z(
         .await
         .map_err(|e| CfgAdminError::Infrastructure(e.to_string()))?;
     let result = set_scheduled_z_by(&pools.main, &fn_id, change, None).await;
+    pools.secure.close().await;
+    pools.main.close().await;
+    drop(pools);
+    result
+}
+
+/// The audit event of a change of a register's cash-in-the-drawer-across-shifts setting.
+pub const CASH_CARRY_AUDIT_EVENT: &str = "ADMIN_FN_CASH_CARRY_SET";
+
+/// A register's cash in the drawer across shifts (operator decision 2026-12-14): `Carry` — a new
+/// shift opens with the previous shift's closing drawer; `Reset` — with 0, like WebCheck (the
+/// default; no row = reset). ONE implementation for both entries: `prro admin set-cash-carry` and
+/// the register's settings page of the admin UI. Applies from the NEXT shift open — a shift
+/// already open keeps the opening it got (the shift records the mode it opened in). The row and
+/// its audit row (`ADMIN_FN_CASH_CARRY_SET`, with the previous mode in force) are written in ONE
+/// short `BEGIN IMMEDIATE` transaction.
+pub async fn set_cash_carry_by(
+    pool_main: &SqlitePool,
+    fn_id: &str,
+    mode: crate::db::repositories::cash_carry_settings::CashCarryMode,
+    actor: Option<&str>,
+) -> Result<(), CfgAdminError> {
+    use crate::db::repositories::{audit_log, cash_carry_settings};
+
+    if fn_id.trim().is_empty() {
+        return Err(CfgAdminError::EmptyArgument("fn"));
+    }
+    ensure_fn_in_config(pool_main, fn_id).await?;
+    let previous = cash_carry_settings::get_stored(pool_main, fn_id)
+        .await
+        .map_err(|e| CfgAdminError::Infrastructure(format!("cash carry read: {e}")))?;
+    let payload = serde_json::json!({
+        "fn": fn_id,
+        "mode": mode.as_cli_str(),
+        "previous": previous
+            .unwrap_or(cash_carry_settings::CashCarryMode::DEFAULT)
+            .as_cli_str(),
+        // `false` — the register had no row: the previous mode was the default.
+        "previous_set": previous.is_some(),
+    })
+    .to_string();
+    let fiscal_number = fn_id.to_string();
+    let actor = actor.map(str::to_string);
+    let updated_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    crate::db::tx::with_immediate(pool_main, move |tx| {
+        Box::pin(async move {
+            cash_carry_settings::upsert(tx, &fiscal_number, mode, &updated_at).await?;
+            audit_log::append_tx(
+                tx,
+                "operator",
+                &fiscal_number,
+                CASH_CARRY_AUDIT_EVENT,
+                crate::db::models::enums::Severity::Info,
+                actor.as_deref(),
+                Some(&payload),
+            )
+            .await?;
+            Ok::<(), anyhow::Error>(())
+        })
+    })
+    .await
+    .map_err(|e| CfgAdminError::Infrastructure(format!("cash carry write: {e}")))
+}
+
+/// `prro admin set-cash-carry --mode carry|reset`: a register's setting, so it runs beside a
+/// serving gateway (`admin::open_for_settings`), whose next shift open reads it.
+pub async fn run_set_cash_carry(
+    cfg: &Path,
+    fn_id: String,
+    mode: &str,
+) -> Result<(), CfgAdminError> {
+    let mode = crate::db::repositories::cash_carry_settings::CashCarryMode::from_cli_str(mode)
+        .ok_or_else(|| CfgAdminError::InvalidCashCarryMode(mode.to_string()))?;
+    let cfg_text = std::fs::read_to_string(cfg)
+        .map_err(|e| CfgAdminError::Infrastructure(format!("read config: {e}")))?;
+    let cfg = crate::config::AppConfig::from_toml(&cfg_text)
+        .map_err(|e| CfgAdminError::Infrastructure(format!("parse config: {e}")))?;
+    let pools = crate::admin::open_for_settings(&cfg)
+        .await
+        .map_err(|e| CfgAdminError::Infrastructure(e.to_string()))?;
+    let result = set_cash_carry_by(&pools.main, &fn_id, mode, None).await;
     pools.secure.close().await;
     pools.main.close().await;
     drop(pools);

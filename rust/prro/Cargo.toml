@@ -68,6 +68,10 @@ prro-domain = { path = "../prro-domain" }
 # Receipt printing (slice L): the pure layout crate the print view builder (`services::print_view`)
 # fills from the ledger. No I/O of its own; depends on serde only.
 prro-print = { path = "../prro-print" }
+# Receipt printing (slice B1): the QR of the admin print page, drawn by the page itself as an
+# inline SVG from the module matrix (`admin_ui::print::qr_svg`). No default features: no
+# `image` crate, no built-in renderers — pure Rust, the encoder only.
+qrcode = { version = "0.14", default-features = false }
 
 # Async runtime
 tokio = { version = "1", features = ["full"] }

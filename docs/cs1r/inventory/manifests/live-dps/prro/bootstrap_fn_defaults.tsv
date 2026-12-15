@@ -1,0 +1,12 @@
+live-dps	prro	prro::bootstrap_fn_defaults	add_operator_invokes_bootstrap_on_first_fn_registration	false
+live-dps	prro	prro::bootstrap_fn_defaults	bootstrap_different_fns_independent	false
+live-dps	prro	prro::bootstrap_fn_defaults	bootstrap_does_not_overwrite_existing_profile	false
+live-dps	prro	prro::bootstrap_fn_defaults	bootstrap_does_not_overwrite_operator_customised_tax_rate	false
+live-dps	prro	prro::bootstrap_fn_defaults	bootstrap_empty_fn_seeds_11_tax_groups	false
+live-dps	prro	prro::bootstrap_fn_defaults	bootstrap_empty_fn_seeds_4_payment_methods	false
+live-dps	prro	prro::bootstrap_fn_defaults	bootstrap_empty_fn_sets_profile_to_fsco_zzd	false
+live-dps	prro	prro::bootstrap_fn_defaults	bootstrap_empty_fn_sets_useecheckmegovua_flag_off	false
+live-dps	prro	prro::bootstrap_fn_defaults	bootstrap_is_idempotent	false
+live-dps	prro	prro::bootstrap_fn_defaults	bootstrap_partial_failure_surfaces_row_details	false
+live-dps	prro	prro::bootstrap_fn_defaults	bootstrap_reactivates_soft_deleted_default	false
+live-dps	prro	prro::bootstrap_fn_defaults	bootstrap_reactivation_does_not_overwrite_active_customised_rate	false

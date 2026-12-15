@@ -1,0 +1,9 @@
+test-support	maria304_driver	maria304_driver	protocol::uktzed::tests::cyrillic_item_with_uktzed_preserves_name_intact	false
+test-support	maria304_driver	maria304_driver	protocol::uktzed::tests::eleven_digits_without_hash_is_not_a_match	false
+test-support	maria304_driver	maria304_driver	protocol::uktzed::tests::empty_name_after_prefix_is_still_valid	false
+test-support	maria304_driver	maria304_driver	protocol::uktzed::tests::multiple_hashes_only_first_delimits	false
+test-support	maria304_driver	maria304_driver	protocol::uktzed::tests::nine_digits_plus_hash_is_not_a_match	false
+test-support	maria304_driver	maria304_driver	protocol::uktzed::tests::plain_name_has_no_uktzed	false
+test-support	maria304_driver	maria304_driver	protocol::uktzed::tests::short_input_is_safe_without_panic	false
+test-support	maria304_driver	maria304_driver	protocol::uktzed::tests::ten_non_digit_chars_plus_hash_is_not_a_match	false
+test-support	maria304_driver	maria304_driver	protocol::uktzed::tests::well_formed_prefix_is_extracted	false

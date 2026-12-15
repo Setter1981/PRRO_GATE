@@ -1,0 +1,5 @@
+live-dps	prro	prro	runtime::fn_gate::tests::different_fns_do_not_contend	false
+live-dps	prro	prro	runtime::fn_gate::tests::dropping_the_guard_releases_the_gate	false
+live-dps	prro	prro	runtime::fn_gate::tests::many_waiters_one_at_a_time	false
+live-dps	prro	prro	runtime::fn_gate::tests::reacquiring_same_fn_reuses_one_entry	false
+live-dps	prro	prro	runtime::fn_gate::tests::same_fn_second_acquire_blocks_until_release	false

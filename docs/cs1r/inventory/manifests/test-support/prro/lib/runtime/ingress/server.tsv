@@ -1,0 +1,11 @@
+test-support	prro	prro	runtime::ingress::server::tests::a_reserved_idempotency_key_is_refused_before_the_inbox	false
+test-support	prro	prro	runtime::ingress::server::tests::allowed_source_valid_command_reaches_handler	false
+test-support	prro	prro	runtime::ingress::server::tests::malformed_json_is_400	false
+test-support	prro	prro	runtime::ingress::server::tests::maria304_source_is_gated_off	false
+test-support	prro	prro	runtime::ingress::server::tests::oversized_body_is_413	false
+test-support	prro	prro	runtime::ingress::server::tests::status_cross_fn_is_403	false
+test-support	prro	prro	runtime::ingress::server::tests::status_no_node_state_is_404	false
+test-support	prro	prro	runtime::ingress::server::tests::status_reflects_node_state	false
+test-support	prro	prro	runtime::ingress::server::tests::status_surfaces_active_offline_session	false
+test-support	prro	prro	runtime::ingress::server::tests::status_surfaces_last_server_fiscal_no	false
+test-support	prro	prro	runtime::ingress::server::tests::unknown_source_is_404	false

@@ -5,8 +5,12 @@
 //! The dispatcher is a pure function that takes an incoming
 //! [`Command`] + current [`Session`] and returns the vector of
 //! [`Response`] frames to hit the wire.
+//!
+//! [`receipt`] is the pure parser of one receipt's frames; nothing calls
+//! it yet.
 
 pub mod dispatcher;
+pub mod receipt;
 pub mod state;
 
 pub use dispatcher::{dispatch, Clock, Identity};

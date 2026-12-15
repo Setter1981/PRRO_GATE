@@ -378,22 +378,22 @@ async fn a_production_key_lists_its_registers_with_one_signed_objects() {
 }
 
 /// The canary of the pre-selection: the mode follows the tax service's `Testing` flag (true
-/// → "тестова", false → "бойова", absent → none); inverted, this turns RED.
+/// → "тестова", false → "фіскальна", absent → none); inverted, this turns RED.
 #[tokio::test]
 async fn a_pick_fills_the_form_and_preselects_the_mode_from_the_flag() {
     let s = stand(CommandUrl::Stub).await;
     let key = s.key_of("Олена Бойова").await;
 
-    // Testing = false → "бойова".
+    // Testing = false → "фіскальна".
     let r = s.pick(&key, "4000000011").await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
     let text = visible_text(&r.body);
     assert!(
-        text.contains("Поля заповнено з бойового довідника ДПС (каса 4000000011)"),
+        text.contains("Поля заповнено з довідника фіскального сервера ДПС (каса 4000000011)"),
         "{text}"
     );
     assert!(
-        text.contains("Режим «бойова» обрано за позначкою ДПС"),
+        text.contains("Режим «фіскальна» обрано за позначкою ДПС"),
         "{text}"
     );
     assert!(!text.contains(TESTING_NOTE), "not flagged: nothing shown");
@@ -480,14 +480,14 @@ async fn a_mode_against_the_flag_is_added_with_a_warning() {
         }
     };
 
-    // Flagged testing, added as "бойова": added, warned.
+    // Flagged testing, added as "фіскальна": added, warned.
     let picked = s.pick(&key, "4000000012").await;
     let r = s.add("4000000012", "prod", Some(&picked)).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
     let text = visible_text(&r.body);
     assert!(text.contains("Касу 4000000012 додано"), "{text}");
     assert!(
-        text.contains("ДПС позначає касу 4000000012 як тестову, а ви обрали режим «бойова»"),
+        text.contains("ДПС позначає касу 4000000012 як тестову, а ви обрали режим «фіскальна»"),
         "{text}"
     );
     assert!(!text.contains(DEMO_INSTANCE), "{text}");
@@ -500,7 +500,7 @@ async fn a_mode_against_the_flag_is_added_with_a_warning() {
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
     let text = visible_text(&r.body);
     assert!(
-        text.contains("ДПС позначає касу 4000000011 як бойову, а ви обрали режим «тестова»"),
+        text.contains("ДПС позначає касу 4000000011 як фіскальну, а ви обрали режим «тестова»"),
         "{text}"
     );
     assert!(text.contains(DEMO_INSTANCE), "{text}");

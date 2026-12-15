@@ -1,0 +1,8 @@
+test-support	prro-domain	prro-domain::rp_cs1_5_enum_representation	doc_state_representation_locked	false
+test-support	prro-domain	prro-domain::rp_cs1_5_enum_representation	doc_type_representation_locked	false
+test-support	prro-domain	prro-domain::rp_cs1_5_enum_representation	fiscal_mode_representation_locked_lowercase	false
+test-support	prro-domain	prro-domain::rp_cs1_5_enum_representation	node_mode_representation_locked	false
+test-support	prro-domain	prro-domain::rp_cs1_5_enum_representation	offline_session_state_representation_locked	false
+test-support	prro-domain	prro-domain::rp_cs1_5_enum_representation	protocol_representation_locked	false
+test-support	prro-domain	prro-domain::rp_cs1_5_enum_representation	severity_representation_locked	false
+test-support	prro-domain	prro-domain::rp_cs1_5_enum_representation	shift_state_representation_locked	false

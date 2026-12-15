@@ -1,0 +1,4 @@
+live-dps	prro	prro	db::repositories::scheduled_z::tests::due_only_once_the_time_has_come_since_the_shift_opened	false
+live-dps	prro	prro	db::repositories::scheduled_z::tests::hh_mm	false
+live-dps	prro	prro	db::repositories::scheduled_z::tests::kyiv_wall_clock_winter_and_summer	false
+live-dps	prro	prro	db::repositories::scheduled_z::tests::the_spring_gap_and_the_autumn_repeat	false

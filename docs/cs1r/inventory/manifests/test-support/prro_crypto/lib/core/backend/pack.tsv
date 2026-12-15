@@ -1,0 +1,6 @@
+test-support	prro_crypto	prro_crypto	core::backend::pack::tests::test_pack_top_bit_masking	false
+test-support	prro_crypto	prro_crypto	core::backend::pack::tests::test_pack_unpack_roundtrip_one	false
+test-support	prro_crypto	prro_crypto	core::backend::pack::tests::test_pack_unpack_roundtrip_random	false
+test-support	prro_crypto	prro_crypto	core::backend::pack::tests::test_pack_unpack_roundtrip_zero	false
+test-support	prro_crypto	prro_crypto	core::backend::pack::tests::test_unpack_wide_known_values	false
+test-support	prro_crypto	prro_crypto	core::backend::pack::tests::test_unpack_wide_zero	false

@@ -1,0 +1,10 @@
+live-dps	maria304_driver	maria304_driver	protocol::error_codes::tests::custom_variant_owns_its_string	false
+live-dps	maria304_driver	maria304_driver	protocol::error_codes::tests::display_uses_wire_identifier	false
+live-dps	maria304_driver	maria304_driver	protocol::error_codes::tests::every_enumerated_variant_roundtrips_via_wire_string	false
+live-dps	maria304_driver	maria304_driver	protocol::error_codes::tests::parse_accepts_unknown_variants_as_custom	false
+live-dps	maria304_driver	maria304_driver	protocol::error_codes::tests::parse_ascii_digits_in_custom_preserves_exact_bytes	false
+live-dps	maria304_driver	maria304_driver	protocol::error_codes::tests::parse_rejects_inputs_shorter_than_four_chars	false
+live-dps	maria304_driver	maria304_driver	protocol::error_codes::tests::repeated_parsing_of_same_unknown_produces_equal_values	false
+live-dps	maria304_driver	maria304_driver	protocol::error_codes::tests::retryable_classification_matches_intent	false
+live-dps	maria304_driver	maria304_driver	protocol::error_codes::tests::wire_identifiers_are_all_distinct	false
+live-dps	maria304_driver	maria304_driver	protocol::error_codes::tests::wire_identifiers_start_with_soft_prefix	false

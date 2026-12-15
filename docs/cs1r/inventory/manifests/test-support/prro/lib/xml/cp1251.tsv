@@ -1,0 +1,15 @@
+test-support	prro	prro	xml::cp1251::tests::ascii_passthrough	false
+test-support	prro	prro	xml::cp1251::tests::cjk_unmappable	false
+test-support	prro	prro	xml::cp1251::tests::cyrillic_lowercase_maps_to_known_bytes	false
+test-support	prro	prro	xml::cp1251::tests::cyrillic_uppercase_maps_to_known_bytes	false
+test-support	prro	prro	xml::cp1251::tests::decode_inverts_encode_and_refuses_an_undefined_byte	false
+test-support	prro	prro	xml::cp1251::tests::deleted_table_arms_round_trip_to_exact_bytes	false
+test-support	prro	prro	xml::cp1251::tests::emoji_unmappable	false
+test-support	prro	prro	xml::cp1251::tests::empty_string_encodes_empty	false
+test-support	prro	prro	xml::cp1251::tests::euro_sign_maps_to_88	false
+test-support	prro	prro	xml::cp1251::tests::nbsp_maps_to_a0	false
+test-support	prro	prro	xml::cp1251::tests::numero_sign_maps_to_b9	false
+test-support	prro	prro	xml::cp1251::tests::pro_kasa_round_trip	false
+test-support	prro	prro	xml::cp1251::tests::smart_quotes_and_em_dash_map_to_cp1251	false
+test-support	prro	prro	xml::cp1251::tests::ukrainian_letters_map_to_cp1251_table	false
+test-support	prro	prro	xml::cp1251::tests::yo_letters_map	false

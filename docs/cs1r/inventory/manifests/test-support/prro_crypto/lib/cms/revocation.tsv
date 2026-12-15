@@ -1,0 +1,10 @@
+test-support	prro_crypto	prro_crypto	cms::revocation::tests::ocsp_request_encoding_is_deterministic_and_structural	false
+test-support	prro_crypto	prro_crypto	cms::revocation::tests::ocsp_request_with_nonce_differs_from_none	false
+test-support	prro_crypto	prro_crypto	cms::revocation::tests::ocsp_response_extracts_basic_on_success	false
+test-support	prro_crypto	prro_crypto	cms::revocation::tests::ocsp_response_rejects_non_successful	false
+test-support	prro_crypto	prro_crypto	cms::revocation::tests::ocsp_response_rejects_wrong_response_type	false
+test-support	prro_crypto	prro_crypto	cms::revocation::tests::parse_ocsp_status_good	false
+test-support	prro_crypto	prro_crypto	cms::revocation::tests::parse_ocsp_status_revoked	false
+test-support	prro_crypto	prro_crypto	cms::revocation::tests::parse_ocsp_status_unknown	false
+test-support	prro_crypto	prro_crypto	cms::revocation::tests::revocation_values_carries_both_crls_and_ocsp	false
+test-support	prro_crypto	prro_crypto	cms::revocation::tests::revocation_values_shape_empty_is_empty_sequence	false

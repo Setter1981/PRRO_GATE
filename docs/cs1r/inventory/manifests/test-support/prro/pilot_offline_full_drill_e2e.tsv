@@ -1,0 +1,2 @@
+test-support	prro	prro::pilot_offline_full_drill_e2e	combined_pilot_gate_online_and_offline_cohorts_in_one_shift	false
+test-support	prro	prro::pilot_offline_full_drill_e2e	pilot_offline_full_drill_go_offline_sell_return_go_online_drain_converges	false

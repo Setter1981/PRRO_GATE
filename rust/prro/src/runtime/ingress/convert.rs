@@ -312,6 +312,38 @@ pub enum ConvertError {
     )]
     UnderpaymentRefused { goods_kop: i64, paid_kop: i64 },
 
+    /// A SELL whose declared payments exceed what is owed by more than the change can come
+    /// out of: change is given in cash only, from ONE cash-class leg (the largest). No cash
+    /// leg, or an excess above that leg, is refused (the reference program's err 64, «Сума
+    /// здачі більша, ніж сума готівкової оплати в чеку»). Fail-closed pre-inbox (row-less,
+    /// HTTP 422).
+    #[error(
+        "SELL paid {paid_kop} kop for goods {goods_kop} kop: change {excess_kop} kop exceeds \
+         the cash leg it would be given from ({cash_kop} kop) — fail-closed"
+    )]
+    ChangeExceedsCash {
+        goods_kop: i64,
+        paid_kop: i64,
+        excess_kop: i64,
+        cash_kop: i64,
+    },
+
+    /// A RETURN whose declared payments (when present) differ from its goods after line
+    /// discounts / surcharges: a refund gives no change and pays back exactly what is
+    /// returned. Fail-closed pre-inbox (row-less, HTTP 422).
+    #[error(
+        "RETURN pays back {paid_kop} kop for goods {goods_kop} kop — must be equal, fail-closed"
+    )]
+    ReturnPaymentsMismatch { goods_kop: i64, paid_kop: i64 },
+
+    /// The receipt total the caller declares (`totals.sale_kopecks` on a SELL,
+    /// `totals.return_kopecks` on a RETURN) is not exactly what its goods are charged after
+    /// their discounts: the signed `<E SM>`, the answer and the paper would state another
+    /// total than the lines and the Z's turnover.  Zero tolerance.  Fail-closed pre-inbox
+    /// (row-less, HTTP 422).
+    #[error("declared total {declared_kop} kop ≠ goods charged {goods_kop} kop — fail-closed")]
+    DeclaredTotalMismatch { declared_kop: u64, goods_kop: i64 },
+
     /// `ZReport` / `ShiftClose` with no open shift — a Z closes the open
     /// shift; closing when none is open is a state-machine breach.
     #[error(
@@ -332,6 +364,21 @@ pub enum ConvertError {
         type_code: String,
         name: String,
         sum_kop: i64,
+    },
+
+    /// A stored issued-receipt payment carries a change (`rm`) below zero or above what was
+    /// handed over (`sum_kop`).  Impossible on the normal pipeline (the converter gives at
+    /// most the leg's sum), so this signals ledger corruption — halt the Z like
+    /// [`Self::NegativeStoredPaymentSum`].
+    #[error(
+        "stored change {rm} on a payment of {sum_kop} (type_code {type_code}, name {name:?}) \
+         — ledger corruption"
+    )]
+    CorruptStoredChange {
+        type_code: String,
+        name: String,
+        sum_kop: i64,
+        rm: i64,
     },
 
     /// A Z-report per-payment-form turnover sum overflows i64.
@@ -429,13 +476,24 @@ struct CheckItemOut {
 
 impl CheckItemOut {
     /// What is owed for the line: its sum after its own discounts and
-    /// surcharges.  Saturating — it only feeds the underpayment comparison.
+    /// surcharges.  Saturating — it only feeds the spread of a receipt-level adjustment.
     fn charged_kop(&self) -> i64 {
         self.adjustments
             .iter()
             .fold(self.sum_kop, |sum, adjustment| match adjustment.kind {
                 "discount" => sum.saturating_sub(adjustment.sum),
                 _ => sum.saturating_add(adjustment.sum),
+            })
+    }
+
+    /// [`Self::charged_kop`], checked: `None` on an overflow, so what is owed (the
+    /// declared-total check, G4, the change) is never a saturated number.
+    fn charged_kop_checked(&self) -> Option<i64> {
+        self.adjustments
+            .iter()
+            .try_fold(self.sum_kop, |sum, adjustment| match adjustment.kind {
+                "discount" => sum.checked_sub(adjustment.sum),
+                _ => sum.checked_add(adjustment.sum),
             })
     }
 }
@@ -471,6 +529,12 @@ struct CheckPaymentOut {
     psnm: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     rrn: Option<String>,
+    // The change given from this cash leg (`<M RM>`): `sum_kop` stays what was handed
+    // over (`<M SM>`), the leg counts `sum_kop − rm` in the drawer, the Z and the X.
+    // Absent when there is no change, so an exact receipt serializes to the same bytes —
+    // and the same payload hash — as before this existed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rm: Option<i64>,
 }
 
 // ─── ZReport (piece-2b) — ledger-derived shift summary ───────────────
@@ -613,6 +677,36 @@ struct StoredPayment {
     name: String,
     sum_kop: i64,
     type_code: String,
+    /// The change given from this cash leg (absent when none): the leg counts
+    /// `sum_kop − rm` — what was handed over less the change.
+    #[serde(default)]
+    rm: Option<i64>,
+}
+
+#[derive(Deserialize)]
+struct StoredChange {
+    #[serde(default)]
+    payments: Vec<StoredChangeLeg>,
+}
+
+#[derive(Deserialize)]
+struct StoredChangeLeg {
+    #[serde(default)]
+    rm: Option<i64>,
+}
+
+/// The change a converted receipt payload gives (Σ `rm` of its payments) — what the answer
+/// to the caller states as `change_kopecks`.  `None` when there is none (every exact
+/// receipt, every other document, an unreadable payload), so such an answer is
+/// byte-identical to what it was before change existed.  Pure.
+pub fn change_kopecks_of(payload_json: &str) -> Option<u64> {
+    let stored: StoredChange = serde_json::from_str(payload_json).ok()?;
+    let change: i64 = stored
+        .payments
+        .iter()
+        .filter_map(|p| p.rm)
+        .fold(0i64, |a, b| a.saturating_add(b));
+    u64::try_from(change).ok().filter(|c| *c > 0)
 }
 
 /// Aggregate a shift's issued `SELL`/`RETURN` receipts into the signer's
@@ -650,16 +744,31 @@ fn aggregate_zreport(receipts: &[(DocType, String)]) -> Result<ZReportOut, Conve
                     sum_kop: p.sum_kop,
                 });
             }
+            // What the form settled: what was handed over less the change given from it.
+            // A change below zero or above what was handed over is ledger corruption.
+            let rm = p.rm.unwrap_or(0);
+            if rm < 0 || rm > p.sum_kop {
+                return Err(ConvertError::CorruptStoredChange {
+                    type_code: p.type_code,
+                    name: p.name,
+                    sum_kop: p.sum_kop,
+                    rm,
+                });
+            }
+            // A cash leg whose whole sum was change settles nothing — no row for it.
+            let settled_kop = p.sum_kop - rm;
+            if settled_kop == 0 {
+                continue;
+            }
             let key = (p.type_code, p.name);
             let entry = groups.entry(key.clone()).or_insert((0, 0));
             let target = if is_sell { &mut entry.0 } else { &mut entry.1 };
-            *target =
-                target
-                    .checked_add(p.sum_kop)
-                    .ok_or_else(|| ConvertError::ZReportSumOverflow {
-                        type_code: key.0.clone(),
-                        name: key.1.clone(),
-                    })?;
+            *target = target.checked_add(settled_kop).ok_or_else(|| {
+                ConvertError::ZReportSumOverflow {
+                    type_code: key.0.clone(),
+                    name: key.1.clone(),
+                }
+            })?;
         }
     }
 
@@ -1121,11 +1230,22 @@ fn payment_form(p: &CanonicalPayment) -> Result<(i64, Option<bool>), ConvertErro
     }
 }
 
+/// The largest single payment leg accepted, kopecks (99 999 999.99 грн): what is handed over
+/// is bounded, so no payment can stand in for a "whatever it takes" amount and every sum over
+/// the legs stays far inside `i64`.  Above it → `ValueOverflow` (`VALUE_OVERFLOW`, 422).
+const MAX_PAYMENT_LEG_KOP: u64 = 9_999_999_999;
+
 async fn convert_payment(
     p: &CanonicalPayment,
     fiscal_number: &str,
     secure_pool: &SqlitePool,
 ) -> Result<CheckPaymentOut, ConvertError> {
+    if p.amount_kopecks > MAX_PAYMENT_LEG_KOP {
+        return Err(ConvertError::ValueOverflow {
+            value: p.amount_kopecks,
+            context: "payment.amount_kopecks above 9_999_999_999",
+        });
+    }
     let (pay_index, must_be_cash) = payment_form(p)?;
     let row = payment_methods::find(secure_pool, fiscal_number, pay_index)
         .await?
@@ -1168,6 +1288,7 @@ async fn convert_payment(
         pf: None,
         psnm: None,
         rrn: None,
+        rm: None,
     };
     // What the bank terminal answered for this payment rides on its row to
     // DPS (`<M PA PB PC PD PE PF PSNM RRN>`).  The field correspondence is
@@ -1310,17 +1431,125 @@ pub async fn convert_to_signer_payload(
                 return Err(ConvertError::ZeroPaymentAmount { pay_index: idx });
             }
 
-            // ── L5 G1 — CashCapExceeded (SELL cash legs Σ > 4_999_999 kop) ─────
-            // Caps the CASH portion (WebCheck DopNal/AllowableCash, All.cs:875-886),
-            // NOT the receipt total.  SELL-only (a RETURN pays cash OUT).  Pure
-            // in-memory sum over the type_code=="0" legs.
+            // What is owed: Σ of each line's sum after its own discount / surcharge (and its
+            // share of a receipt-level one, spread above) — bd PRRO_GATE-5xd: comparing
+            // against `price × quantity` refused every discounted sale paid at its price.
+            // Checked: an overflow is refused, never saturated into a wrong total.
+            let mut goods_kop: i64 = 0;
+            for item in &items {
+                goods_kop = item
+                    .charged_kop_checked()
+                    .and_then(|charged| goods_kop.checked_add(charged))
+                    .ok_or_else(|| ConvertError::ValueOverflow {
+                        value: item.sum_kop.unsigned_abs(),
+                        context: "the goods' total",
+                    })?;
+            }
+
+            // ── Declared total — must be what is owed ──────────────────────────
+            // The receipt's total as signed (`<E SM>`), answered and printed is the
+            // caller's `totals.sale_kopecks` on a SELL / `totals.return_kopecks` on a
+            // RETURN: it must EQUAL what the goods are charged, zero tolerance, whether or
+            // not payment legs are declared.  After G2 / the empty-goods check (their codes
+            // keep precedence), before G1 / G4 / change.  The other side of `totals` is not
+            // checked (unused for this document).
+            let declared_kop = if cmd.command_type == CommandType::Sell {
+                cmd.payload.totals.sale_kopecks
+            } else {
+                cmd.payload.totals.return_kopecks
+            };
+            if i64::try_from(declared_kop) != Ok(goods_kop) {
+                return Err(ConvertError::DeclaredTotalMismatch {
+                    declared_kop,
+                    goods_kop,
+                });
+            }
+
+            // What is paid — only when ≥1 payment leg is declared: a receipt with NO
+            // payment legs is the pre-existing "cash implied" shape convert tolerates.
+            // Checked, like what is owed.
+            let owed_and_paid: Option<(i64, i64)> = if payments.is_empty() {
+                None
+            } else {
+                let mut paid_kop: i64 = 0;
+                for p in &payments {
+                    paid_kop = paid_kop.checked_add(p.sum_kop).ok_or_else(|| {
+                        ConvertError::ValueOverflow {
+                            value: p.sum_kop.unsigned_abs(),
+                            context: "the payments' total",
+                        }
+                    })?;
+                }
+                Some((goods_kop, paid_kop))
+            };
+
+            // ── Change — a SELL paid above what is owed ────────────────────────
+            // The excess is change, given in cash from ONE cash-class leg: the one with
+            // the largest sum (the earliest on a tie).  That leg keeps `sum_kop` = what was
+            // handed over (`<M SM>`) and carries the change as `rm` (`<M RM>`) — WebCheck
+            // `StringXML.cs:869-879, :1011`; the drawer, the Z and the X count it net
+            // (`sum_kop − rm`).  No cash leg, or an excess above that leg's sum, is refused
+            // as `ChangeExceedsCash` — AFTER G1 / G4 below, so their precedence is as before.
+            // An exact receipt gets no `rm`: its payload bytes and hash are unchanged.
+            let mut change_refusal: Option<ConvertError> = None;
+            if let (CommandType::Sell, Some((goods_kop, paid_kop))) =
+                (cmd.command_type, owed_and_paid)
+            {
+                if paid_kop > goods_kop {
+                    let excess_kop = paid_kop.checked_sub(goods_kop).ok_or_else(|| {
+                        ConvertError::ValueOverflow {
+                            value: paid_kop.unsigned_abs(),
+                            context: "the change",
+                        }
+                    })?;
+                    let mut from: Option<usize> = None;
+                    for (i, p) in payments.iter().enumerate() {
+                        if p.type_code != "0" {
+                            continue;
+                        }
+                        let larger = match from {
+                            None => true,
+                            Some(j) => p.sum_kop > payments[j].sum_kop,
+                        };
+                        if larger {
+                            from = Some(i);
+                        }
+                    }
+                    match from {
+                        Some(i) if excess_kop <= payments[i].sum_kop => {
+                            payments[i].rm = Some(excess_kop);
+                        }
+                        _ => {
+                            change_refusal = Some(ConvertError::ChangeExceedsCash {
+                                goods_kop,
+                                paid_kop,
+                                excess_kop,
+                                cash_kop: from.map_or(0, |i| payments[i].sum_kop),
+                            });
+                        }
+                    }
+                }
+            }
+
+            // ── L5 G1 — CashCapExceeded (SELL net cash Σ > 4_999_999 kop) ──────
+            // Caps the CASH portion, NOT the receipt total.  SELL-only (a RETURN pays
+            // cash OUT).  The cap is on the cash SETTLED — each cash leg net of the change
+            // given from it (`sum_kop − rm`): the legal limit is on the settlement, not on
+            // the banknote.  A DELIBERATE difference from the reference program, which
+            // caps the amount handed over (WebCheck DopNal, `StringXML.cs:812`).
             const CASH_CAP_KOP: i64 = 4_999_999;
             if cmd.command_type == CommandType::Sell {
-                let cash_kop: i64 = payments
-                    .iter()
-                    .filter(|p| p.type_code == "0")
-                    .map(|p| p.sum_kop)
-                    .fold(0i64, |a, b| a.saturating_add(b));
+                let mut cash_kop: i64 = 0;
+                for p in payments.iter().filter(|p| p.type_code == "0") {
+                    cash_kop = p
+                        .sum_kop
+                        .checked_sub(p.rm.unwrap_or(0))
+                        .and_then(|settled| cash_kop.checked_add(settled))
+                        .ok_or_else(|| ConvertError::ValueOverflow {
+                            value: p.sum_kop.unsigned_abs(),
+                            context: "the cash settled",
+                        })?;
+                }
                 if cash_kop > CASH_CAP_KOP {
                     return Err(ConvertError::CashCapExceeded {
                         cash_kop,
@@ -1330,25 +1559,31 @@ pub async fn convert_to_signer_payload(
             }
 
             // ── L5 G4 — UnderpaymentRefused (SELL Σpayments < Σgoods) ──────────
-            // SELL-only (a RETURN is a refund; underpayment semantics don't apply).
-            // Fires only when ≥1 payment leg is declared — a SELL with NO payment
-            // legs is the pre-existing "cash implied" shape convert tolerates.
-            // Pure in-memory sums.  `stage_sign`'s later total cross-check stays
-            // as defense-in-depth (L5 adds the earlier fail-closed gate).
-            if cmd.command_type == CommandType::Sell && !payments.is_empty() {
-                // What is owed for a line is its sum after its own discount /
-                // surcharge (bd PRRO_GATE-5xd): comparing against `price ×
-                // quantity` refused every discounted sale paid at its price.
-                let goods_kop: i64 = items
-                    .iter()
-                    .map(CheckItemOut::charged_kop)
-                    .fold(0i64, |a, b| a.saturating_add(b));
-                let paid_kop: i64 = payments
-                    .iter()
-                    .map(|p| p.sum_kop)
-                    .fold(0i64, |a, b| a.saturating_add(b));
+            // SELL-only.  `stage_sign`'s later total cross-check stays as
+            // defense-in-depth (L5 adds the earlier fail-closed gate).
+            if let (CommandType::Sell, Some((goods_kop, paid_kop))) =
+                (cmd.command_type, owed_and_paid)
+            {
                 if paid_kop < goods_kop {
                     return Err(ConvertError::UnderpaymentRefused {
+                        goods_kop,
+                        paid_kop,
+                    });
+                }
+            }
+            if let Some(refusal) = change_refusal {
+                return Err(refusal);
+            }
+
+            // ── RETURN — pays back exactly what is returned ───────────────────
+            // A refund gives no change: Σpayments ≠ owed is refused either way (below:
+            // the reference program's err 13; above: it would sign Σ SM above the total
+            // with no `RM`).  Only when ≥1 payment leg is declared, like G4.
+            if let (CommandType::Return, Some((goods_kop, paid_kop))) =
+                (cmd.command_type, owed_and_paid)
+            {
+                if paid_kop != goods_kop {
+                    return Err(ConvertError::ReturnPaymentsMismatch {
                         goods_kop,
                         paid_kop,
                     });

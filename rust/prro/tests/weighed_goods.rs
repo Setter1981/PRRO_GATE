@@ -123,7 +123,10 @@ async fn a_weighed_line_is_paid_at_its_rounded_price_and_not_a_kopeck_less() {
         .await
         .expect("paid in full");
 
-    let err = line_of(&sale(4_590, 357, Value::Null, 1_638), &main, &secure)
+    // Declared at the rounded price (a declared total must be what is owed), paid a kopeck less.
+    let mut short = sale(4_590, 357, Value::Null, 1_638);
+    short.payload.totals.sale_kopecks = 1_639;
+    let err = line_of(&short, &main, &secure)
         .await
         .expect_err("one kopeck short");
     assert!(

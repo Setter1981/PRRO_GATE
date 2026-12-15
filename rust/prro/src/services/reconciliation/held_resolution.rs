@@ -28,6 +28,24 @@
 //! is (the [`super::held_evidence_probe`] audit row stays the record). There is NO `NotAccepted` in
 //! this slice: "the latest check is our predecessor" might be a lagging tax service.
 //!
+//! ## The resend arm (slice E1a)
+//!
+//! When the latest check is the held document's PREDECESSOR — and only then — the tax service shows
+//! that it does not hold the document, so the resolver sends the SAME stored bytes again
+//! ([`crate::services::write_path::stage_send::resend_held`]): at most
+//! [`HELD_RESEND_MAX_WIRE_ATTEMPTS`] wire attempts per document in total, the first send included,
+//! one per resolver pass; an ONLINE-origin document of the kinds above only (an offline-origin one
+//! is the drain's — E2). The answer decides:
+//!
+//!   * an id → `Accepted` through the same completion as a `lastChk` proof;
+//!   * `-12` whose `store` is the document's own content hash (the tax service refuses an exact copy
+//!     of a document it holds, naming it as its tip) → `lastChk` once more, and [`decide`] again:
+//!     only a `lastChk` showing our document, with its id, resolves. Never on `-12` alone;
+//!   * anything else → the hold stays.
+//!
+//! Live facts behind it (test server, 2026-12-12): an exact copy of an accepted document is refused
+//! `-12` with its own hash and no second fiscal number is issued; `lastChk` does not lag.
+//!
 //! ## What an `Accept` does
 //!
 //! It runs the SAME orchestrator the CLI uses —
@@ -42,8 +60,11 @@
 //!
 //! ## Fences
 //!
-//! * **No `send_chk`, ever.** The probe is `lastChk`; the convergence arms read `lastChk` too and
-//!   [`super::online_convergence::converge_document`] never re-drives an `ERROR_RETRYABLE` sibling.
+//! * **The only send is the resend arm's**, and it sends nothing new: the document's stored signed
+//!   bytes, checked against the envelope hash of the first send when the permit is minted and again
+//!   at the wire door, at most [`HELD_RESEND_MAX_WIRE_ATTEMPTS`] wire attempts in total. The
+//!   convergence arms read `lastChk` and [`super::online_convergence::converge_document`] never
+//!   re-drives an `ERROR_RETRYABLE` sibling. Boot never sends.
 //! * Wire calls run under the register's lease but outside every write transaction (invariant #1).
 //! * Scope: `TransientRetry` holds only (the probe's own SELECT), and of those only sales, returns,
 //!   service in/out and cash advance. Shift documents (their Z closing-cash and shift edges), a
@@ -58,7 +79,7 @@ use sha2::{Digest, Sha256};
 use sqlx::SqlitePool;
 
 use super::held_evidence_probe::{self, HeldEvidence};
-use super::last_chk_probe::ProbeOutcome;
+use super::last_chk_probe::{self, ProbeOutcome};
 use super::online_convergence;
 use super::operator_completion::{complete_operator_resolution_as, OperatorCompletionError};
 use super::runtime::RuntimeView;
@@ -66,15 +87,35 @@ use crate::db::models::enums::Severity;
 use crate::db::models::ids::DocumentId;
 use crate::db::repositories::audit_log;
 use crate::db::repositories::delivery_reservation::{
-    CompletionResult, OperatorResolution, ReservationId,
+    CompletionResult, OperatorResolution, ReservationId, HELD_TRANSIENT_HOLD_FROM_WHERE,
 };
 use crate::db::tx::with_immediate;
+use crate::services::write_path::stage_send::{self, ResendVerdict};
 
 /// How often the supervisor asks about a resting hold. Hardcoded (the D6 no-knob precedent). With
 /// nothing held a tick is one SELECT per register and no wire call; with a hold resting it is one
 /// `lastChk` a minute. After a failed probe the supervisor backs off to
-/// [`held_evidence_probe::HELD_PROBE_TICK_INTERVAL`].
+/// [`held_evidence_probe::HELD_PROBE_TICK_INTERVAL`]. A register STOPPED over its hold is asked
+/// every [`HELD_RESOLVE_STOPPED_TICK_INTERVAL`] instead for its first
+/// [`HELD_RESOLVE_STOPPED_FAST_WINDOW`], then at this interval again (a failed probe then waits
+/// this interval too, not the five minutes).
 pub const HELD_RESOLVE_TICK_INTERVAL: Duration = Duration::from_secs(60);
+
+/// How often the supervisor asks about the hold of a register in `STOP_MODE` (it cannot sell until
+/// the hold is resolved) during its first [`HELD_RESOLVE_STOPPED_FAST_WINDOW`] stopped: every ten
+/// seconds, failed probe or not — one `lastChk` per such register. Operator 2026-12-14 ("30–60 s —
+/// can be more often"), after the rehearsal where the link came back and the register stayed
+/// stopped for six minutes. The resend rules are NOT faster: a resend still waits
+/// [`HELD_RESEND_MIN_GAP_SECS`] and the document's [`HELD_RESEND_MAX_WIRE_ATTEMPTS`]; only the
+/// asking is.
+pub const HELD_RESOLVE_STOPPED_TICK_INTERVAL: Duration = Duration::from_secs(10);
+
+/// How long a register is asked every [`HELD_RESOLVE_STOPPED_TICK_INTERVAL`] after the supervisor
+/// first sees it in `STOP_MODE`: ten minutes. After that it is asked every
+/// [`HELD_RESOLVE_TICK_INTERVAL`] (a failed probe waits as long) — a hold nobody can settle does
+/// not cost the tax service a signed `lastChk` every ten seconds for a night. The window starts
+/// again when the register has left `STOP_MODE` and is stopped again.
+pub const HELD_RESOLVE_STOPPED_FAST_WINDOW: Duration = Duration::from_secs(10 * 60);
 
 /// The audit `event_type` of an automatic resolution.
 pub const HELD_AUTO_RESOLVED_EVENT: &str = "HELD_AUTO_RESOLVED";
@@ -83,8 +124,31 @@ pub const HELD_AUTO_RESOLVED_EVENT: &str = "HELD_AUTO_RESOLVED";
 /// orchestrator's `OPERATOR_COMPLETION` row, so a reader can tell the gateway decided, not a person.
 pub const HELD_RESOLVER_ACTOR: &str = "system:held-resolver";
 
+/// Slice E1a — wire attempts per held document, IN TOTAL: the first send plus two resends. After
+/// that the resolver goes on with `lastChk` only.
+pub const HELD_RESEND_MAX_WIRE_ATTEMPTS: i64 = 3;
+
+/// Slice E1a — the least time between a document's newest wire attempt (its wire start) and the
+/// next one, or an operator's "not accepted" after a resend: the longest per-call `send_chk`
+/// deadline production can run with (`config::DPS_REQUEST_TIMEOUT_MAX_SECONDS`, the clamp ceiling
+/// of `[supervisor.dps] request_timeout_seconds`) plus one minute. Before that the previous attempt
+/// may still be in flight at the tax service, and two concurrent copies were never observed live.
+pub const HELD_RESEND_MIN_GAP_SECS: i64 =
+    crate::config::DPS_REQUEST_TIMEOUT_MAX_SECONDS as i64 + 60;
+
+/// Audit `event_type`, written BEFORE a resend's wire call (with its trace row).
+pub const HELD_RESEND_INTENT_EVENT: &str = "HELD_RESEND_INTENT";
+
+/// Audit `event_type`, written after a resend's wire call: what the tax service answered.
+pub const HELD_RESEND_RESULT_EVENT: &str = "HELD_RESEND_RESULT";
+
+/// Audit `event_type` (CRITICAL, once per hold): the stored bytes no longer hash to the first send's
+/// envelope hash — nothing was sent.
+pub const HELD_RESEND_BYTES_DIFFER_EVENT: &str = "HELD_RESEND_BYTES_DIFFER";
+
 /// The document types this slice resolves. Explicit, so a new type is out until someone puts it in.
-const AUTO_RESOLVABLE_DOC_TYPES: &[&str] = &[
+/// One definition: the resend permit (`delivery_reservation::authorize_resend`) refuses the rest.
+pub(crate) const AUTO_RESOLVABLE_DOC_TYPES: &[&str] = &[
     "SELL",
     "RETURN",
     "SERVICE_IN",
@@ -93,7 +157,7 @@ const AUTO_RESOLVABLE_DOC_TYPES: &[&str] = &[
 ];
 
 /// The NC-03 marker: boot rebuilt the register's `node_state` around this reservation. Operator-only.
-const NC03_RESTORED_EVENT: &str = "BOOT_LEDGER_WITHOUT_NODE_STATE_RESERVATION_RESTORED";
+pub(crate) const NC03_RESTORED_EVENT: &str = "BOOT_LEDGER_WITHOUT_NODE_STATE_RESERVATION_RESTORED";
 
 /// What the tax service's latest check says about the held document.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -119,6 +183,21 @@ pub enum KeepReason {
     NoChecks,
     /// The probe failed (transport, decode, an unexpected error such as `-4`): nothing learnt.
     Indeterminate { reason: String },
+    /// E1a: the latest check was the predecessor; the resend got no answer.
+    ResendUnanswered { detail: String },
+    /// E1a: the latest check was the predecessor; the resend was answered with a refusal that is not
+    /// our own `-12` (another code, a `-12` naming another hash or none, an OK without an id).
+    ResendRefused { code: Option<i32>, detail: String },
+    /// E1a: the resend was refused as a duplicate of our document, but the `lastChk` asked right
+    /// after does not show our document (why: `after`). No acceptance without the id.
+    DuplicateNotShown { after: Box<KeepReason> },
+    /// E1a: the latest check was the predecessor, but the document has used its wire attempts.
+    ResendAttemptsSpent { used: i64 },
+    /// E1a: the latest check was the predecessor, but no resend was permitted (why: `why`).
+    ResendNotPermitted { why: String },
+    /// E1a: the latest check was the predecessor, but the newest attempt may still be in flight;
+    /// a pass after `wait_secs` may resend.
+    ResendTooSoon { wait_secs: i64 },
 }
 
 /// The pure verdict. `held_unsigned_xml_sha256` is the held document's content hash (H),
@@ -193,6 +272,11 @@ pub enum HeldOutcome {
 pub struct HeldResolution {
     pub evidence: HeldEvidence,
     pub outcome: HeldOutcome,
+    /// E1a: the held document's real wire attempts after this pass (the first send included), of
+    /// [`HELD_RESEND_MAX_WIRE_ATTEMPTS`].
+    pub wire_attempts: i64,
+    /// E1a: the verdict of the hold's latest `HELD_RESEND_RESULT`, if it was ever resent.
+    pub last_resend_verdict: Option<String>,
 }
 
 /// One resolution attempt for a register. The caller holds the register's write lease
@@ -211,7 +295,26 @@ pub async fn resolve_held_for_fn(
         return Ok(None);
     };
     let outcome = resolve_observed(pool, view, fiscal_number, &evidence, &probe).await?;
-    Ok(Some(HeldResolution { evidence, outcome }))
+    // What the operator needs next to the verdict: attempts used, and what the last resend got.
+    // ordering-justified: `audit_id` is the rowid alias — unique, so "latest" has one winner.
+    let (wire_attempts, last_resend_verdict): (i64, Option<String>) = sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM transport_trace tt \
+                   JOIN delivery_reservation dr ON dr.document_id = tt.document_id \
+                  WHERE lower(hex(dr.reservation_id)) = ? AND tt.is_probe = 0), \
+                (SELECT json_extract(event_payload_json, '$.verdict') FROM audit_log \
+                  WHERE event_type = ? AND entity_id = ? ORDER BY audit_id DESC LIMIT 1)",
+    )
+    .bind(&evidence.reservation_id_hex)
+    .bind(HELD_RESEND_RESULT_EVENT)
+    .bind(&evidence.reservation_id_hex)
+    .fetch_one(pool)
+    .await?;
+    Ok(Some(HeldResolution {
+        evidence,
+        outcome,
+        wire_attempts,
+        last_resend_verdict,
+    }))
 }
 
 async fn resolve_observed(
@@ -221,26 +324,18 @@ async fn resolve_observed(
     evidence: &HeldEvidence,
     probe: &ProbeOutcome,
 ) -> anyhow::Result<HeldOutcome> {
-    // Re-read the hold with what the verdict needs: the same predicate the probe used.
+    // Re-read the hold with what the verdict needs: the same predicate the probe used, shared with
+    // the resend permit (`authorize_resend`).
     #[allow(clippy::type_complexity)]
-    let row: Option<(Vec<u8>, Vec<u8>, String, Option<Vec<u8>>, Option<Vec<u8>>)> = sqlx::query_as(
-        "SELECT dr.reservation_id, fd.document_id, fd.doc_type, fd.unsigned_xml_sha256, \
-                fd.previous_hash \
-         FROM delivery_reservation dr \
-         JOIN fiscal_documents fd \
-           ON fd.document_id = dr.document_id AND fd.fiscal_number = dr.fiscal_number \
-         JOIN node_state ns ON ns.fiscal_number = dr.fiscal_number \
-         WHERE dr.fiscal_number = ? \
-           AND dr.state = 'OUTCOME_OBSERVED' \
-           AND dr.apply_state = 'PENDING_APPLY' \
-           AND dr.routing_class = 'TransientRetry' \
-           AND dr.reservation_id = ns.active_delivery_reservation_id \
-           AND dr.authorized_generation = ns.delivery_generation \
-           AND fd.state = 'SENDING' LIMIT 1",
-    )
-    .bind(fiscal_number)
-    .fetch_optional(pool)
-    .await?;
+    let row: Option<(Vec<u8>, Vec<u8>, String, Option<Vec<u8>>, Option<Vec<u8>>)> =
+        sqlx::query_as(&format!(
+            "SELECT dr.reservation_id, fd.document_id, fd.doc_type, fd.unsigned_xml_sha256, \
+                    fd.previous_hash \
+             {HELD_TRANSIENT_HOLD_FROM_WHERE} AND dr.fiscal_number = ? LIMIT 1"
+        ))
+        .bind(fiscal_number)
+        .fetch_optional(pool)
+        .await?;
     let Some((reservation_blob, doc_blob, doc_type, unsigned_sha, previous_hash)) = row else {
         return Ok(HeldOutcome::NotEligible {
             why: "the hold no longer rests",
@@ -276,11 +371,6 @@ async fn resolve_observed(
         });
     };
 
-    let server_fiscal_no = match decide(&h, previous_hash.as_deref(), probe) {
-        Decision::Keep(reason) => return Ok(HeldOutcome::Kept(reason)),
-        Decision::Accept { server_fiscal_no } => server_fiscal_no,
-    };
-
     let reservation_id: ReservationId = reservation_blob
         .as_slice()
         .try_into()
@@ -291,13 +381,27 @@ async fn resolve_observed(
         .map_err(|_| anyhow::anyhow!("document_id != 16 bytes"))?;
     let document_id = DocumentId::from_bytes(doc_arr);
 
-    if let Err(e) = accept_held(
+    let (server_fiscal_no, proof) = match decide(&h, previous_hash.as_deref(), probe) {
+        Decision::Accept { server_fiscal_no } => (server_fiscal_no, PROOF_LAST_CHK),
+        // E1a: the tax service shows its latest check is our predecessor — it does not hold the
+        // held document. Only this reason earns a resend.
+        Decision::Keep(KeepReason::Predecessor { .. }) => {
+            match resend_arm(pool, view, reservation_id, &h, previous_hash.as_deref()).await? {
+                Ok(accepted) => accepted,
+                Err(reason) => return Ok(HeldOutcome::Kept(reason)),
+            }
+        }
+        Decision::Keep(reason) => return Ok(HeldOutcome::Kept(reason)),
+    };
+
+    if let Err(e) = accept_held_with_proof(
         pool,
         fiscal_number,
         reservation_id,
         &server_fiscal_no,
         &h,
         evidence.lnd,
+        proof,
     )
     .await
     {
@@ -319,6 +423,56 @@ async fn resolve_observed(
     })
 }
 
+/// `HELD_AUTO_RESOLVED.proof`: `lastChk` showed our document.
+const PROOF_LAST_CHK: &str = "last_chk";
+/// `HELD_AUTO_RESOLVED.proof`: the resend was answered with an id.
+const PROOF_RESEND_ANSWER: &str = "resend_answer";
+/// `HELD_AUTO_RESOLVED.proof`: the resend was refused as a duplicate of our document and the
+/// `lastChk` asked right after showed our document, with its id.
+const PROOF_RESEND_DUPLICATE_REFUSAL: &str = "resend_duplicate_refusal";
+
+/// E1a — the resend arm, entered only on `Keep(Predecessor)`. `Ok(Ok((id, proof)))`: accept with
+/// that id; `Ok(Err(reason))`: the hold stays.
+async fn resend_arm(
+    pool: &SqlitePool,
+    view: &RuntimeView<'_>,
+    reservation_id: ReservationId,
+    held_unsigned_xml_sha256: &[u8; 32],
+    held_previous_hash: Option<&[u8]>,
+) -> anyhow::Result<Result<(String, &'static str), KeepReason>> {
+    // The scope gates (document type, online origin, NC-03) live in the permit itself
+    // (`delivery_reservation::authorize_resend`), so every caller of `resend_held` meets them.
+    let verdict = stage_send::resend_held(
+        pool,
+        view.dps,
+        reservation_id,
+        HELD_RESEND_MAX_WIRE_ATTEMPTS,
+        HELD_RESEND_MIN_GAP_SECS,
+    )
+    .await?;
+    Ok(match verdict {
+        ResendVerdict::Accepted { server_fiscal_no } => Ok((server_fiscal_no, PROOF_RESEND_ANSWER)),
+        ResendVerdict::AlreadyHeld => {
+            // The refusal names our document as the tax service's tip, but carries no id. Ask
+            // `lastChk` once more; only our document, with its id, resolves.
+            let again = last_chk_probe::probe(view.dps, view.fn_sign, "").await;
+            match decide(held_unsigned_xml_sha256, held_previous_hash, &again) {
+                Decision::Accept { server_fiscal_no } => {
+                    Ok((server_fiscal_no, PROOF_RESEND_DUPLICATE_REFUSAL))
+                }
+                Decision::Keep(after) => Err(KeepReason::DuplicateNotShown {
+                    after: Box::new(after),
+                }),
+            }
+        }
+        ResendVerdict::Unanswered { detail } => Err(KeepReason::ResendUnanswered { detail }),
+        ResendVerdict::Refused { code, detail } => Err(KeepReason::ResendRefused { code, detail }),
+        ResendVerdict::AttemptsSpent { used } => Err(KeepReason::ResendAttemptsSpent { used }),
+        ResendVerdict::TooSoon { wait_secs } => Err(KeepReason::ResendTooSoon { wait_secs }),
+        ResendVerdict::NotPermitted { why } => Err(KeepReason::ResendNotPermitted { why }),
+    })
+}
+
 /// The write: the operator-completion orchestrator with `Accepted { server_fiscal_no }` plus the
 /// `HELD_AUTO_RESOLVED` audit row, in ONE `BEGIN IMMEDIATE`. Any refusal rolls the whole thing back.
 ///
@@ -332,12 +486,35 @@ pub async fn accept_held(
     content_sha256: &[u8; 32],
     lnd: i64,
 ) -> Result<CompletionResult, OperatorCompletionError> {
+    accept_held_with_proof(
+        pool,
+        fiscal_number,
+        reservation_id,
+        server_fiscal_no,
+        content_sha256,
+        lnd,
+        PROOF_LAST_CHK,
+    )
+    .await
+}
+
+/// [`accept_held`], recording which evidence carried the fiscal number (`proof`).
+async fn accept_held_with_proof(
+    pool: &SqlitePool,
+    fiscal_number: &str,
+    reservation_id: ReservationId,
+    server_fiscal_no: &str,
+    content_sha256: &[u8; 32],
+    lnd: i64,
+    proof: &'static str,
+) -> Result<CompletionResult, OperatorCompletionError> {
     let sfn = server_fiscal_no.to_string();
     let payload = serde_json::json!({
         "fiscal_number": fiscal_number,
         "reservation_id": hex_lower(&reservation_id),
         "lnd": lnd,
         "verdict": "OurDocument",
+        "proof": proof,
         "unsigned_xml_sha256": hex_lower(content_sha256),
         "tax_service_id": server_fiscal_no,
     })

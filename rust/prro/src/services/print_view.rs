@@ -33,8 +33,11 @@
 //! (only rates can be updated), so a reprint shows the original letter. Organisation, point
 //! and address are not snapshotted: a reprint shows today's.
 //!
-//! **Not stored, therefore not printed** (`None` / empty, never invented): change (`РЕШТА`) and
-//! cash rounding (the signer knows `RM` / `SMP`, the converter never fills them); comments
+//! **Change** (`РЕШТА`) is the stored `rm` of the cash leg it was given from (the signed
+//! `<M RM>`); that leg's line shows what was handed over (`<M SM>`).
+//!
+//! **Not stored, therefore not printed** (`None` / empty, never invented): cash rounding (the
+//! signer knows `SMP`, the converter never fills it); comments
 //! above / below (the converter writes no `header_lines` / `footer_lines`); the unit of
 //! measure; the X report's number and the shift's number (the gateway numbers neither); the
 //! closing cash of a Z whose shift is not `CLOSED` yet (written at the `Closing → Closed` edge
@@ -58,7 +61,8 @@ use crate::db::models::enums::{FiscalMode, ShiftState};
 use crate::db::repositories::fiscal_documents::counted_in_turnover;
 use crate::db::repositories::register_views::{self, DocumentView};
 use crate::db::repositories::{
-    fiscal_number_config as fn_cfg, node_state, signing_config_snapshots, tax_groups,
+    fiscal_number_config as fn_cfg, node_state, print_settings, signing_config_snapshots,
+    tax_groups,
 };
 use crate::runtime::ingress::convert::{aggregate_z_payload, ConvertError};
 use crate::services::cash_ledger;
@@ -226,8 +230,8 @@ fn unreadable(e: impl fmt::Display) -> PrintViewError {
     PrintViewError::Unreadable(e.to_string())
 }
 
-/// A register's print settings. None are stored yet (the next slices add them); every field
-/// carries the operator's decided default.
+/// A register's print settings: the paper from `print_settings` (migration 048) when stored,
+/// else the operator's decided default; the rest carries the decided defaults.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PrintSettings {
     /// Paper preset: 58 mm, the layout crate's default (D1).
@@ -264,7 +268,10 @@ pub struct RegisterPrint {
 
 /// The register's printing profile, from its stored settings. Organisation, point and address
 /// may be unset → empty (the layout skips an empty header line). Product line = [`PRODUCT_LINE`];
-/// no cashier name (D5), card-slip block on (D6), footer empty.
+/// no cashier name (D5). Paper, card-slip block and footer from the register's print settings
+/// (`print_settings::get` — its defaults when none are stored: 58 mm, slip on (D6), no footer).
+/// THE one source of these settings for every printed form (the print block and the admin
+/// print page).
 pub async fn register_print(
     main: &SqlitePool,
     fiscal_number: &str,
@@ -273,6 +280,9 @@ pub async fn register_print(
         .await
         .map_err(unreadable)?
         .ok_or(PrintViewError::NotFound(Missing::Register))?;
+    let stored = print_settings::get(main, fiscal_number)
+        .await
+        .map_err(unreadable)?;
     let mut profile = RegisterProfile::new(cfg.fiscal_number, cfg.tax_number);
     profile.org_name = cfg.org_name.unwrap_or_default();
     profile.point_name = cfg.point_name.unwrap_or_default();
@@ -280,9 +290,14 @@ pub async fn register_print(
     profile.vat_number = cfg.vat_payer_inn;
     profile.test_mode = cfg.fiscal_mode == FiscalMode::Test;
     profile.product_line = PRODUCT_LINE.to_string();
+    profile.show_slip = stored.show_slip;
+    profile.footer_lines = stored.footer_lines();
     Ok(RegisterPrint {
         profile,
-        settings: PrintSettings::default(),
+        settings: PrintSettings {
+            paper: stored.paper,
+            ..PrintSettings::default()
+        },
     })
 }
 
@@ -635,9 +650,11 @@ async fn receipt_of(
         payments: check.payments.iter().map(payment_of).collect(),
         total_kop: check.total_sum,
         taxes,
-        // Not stored (module doc): the converter never fills `RM` / `SMP`.
+        // Not stored (module doc): the converter never fills `SMP`.
         rounding_kop: None,
-        change_kop: None,
+        // The change the converter derived for a sale paid above its total — the signed
+        // `<M RM>` of its cash leg; that leg's line shows what was handed over (`<M SM>`).
+        change_kop: change_of(&check.payments),
     })
 }
 
@@ -660,6 +677,8 @@ async fn line_of(item: &CheckItem, letters: &mut Letters<'_>) -> Result<Line, Pr
         name: item.name.clone(),
         code: non_empty(&item.code),
         uktzed: item.uktzed.as_deref().and_then(non_empty),
+        // Row 8: the barcode the signer writes as `<P CD>`.
+        barcode: item.barcode.as_deref().and_then(non_empty),
         excise_stamps: item.excise_stamps.clone(),
         qty_milli: item.quantity,
         unit: None,
@@ -668,6 +687,12 @@ async fn line_of(item: &CheckItem, letters: &mut Letters<'_>) -> Result<Line, Pr
         adjust_kop,
         tax_letters,
     })
+}
+
+/// «РЕШТА»: Σ `RM` of the receipt's payments; `None` when there is no change.
+fn change_of(payments: &[CheckPayment]) -> Option<i64> {
+    let change: i64 = payments.iter().filter_map(|p| p.rm).sum();
+    (change > 0).then_some(change)
 }
 
 fn payment_of(p: &CheckPayment) -> Payment {

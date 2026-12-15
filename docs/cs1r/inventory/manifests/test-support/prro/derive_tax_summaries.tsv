@@ -1,0 +1,8 @@
+test-support	prro	prro::derive_tax_summaries	calc_tax_error_propagates_as_typed_result	false
+test-support	prro	prro::derive_tax_summaries	calc_tax_unsupported_txal_propagates	false
+test-support	prro	prro::derive_tax_summaries	empty_items_yields_empty_summaries	false
+test-support	prro	prro::derive_tax_summaries	items_in_different_groups_yield_one_summary_each	false
+test-support	prro	prro::derive_tax_summaries	items_in_same_group_sum_aggregated_into_single_summary	false
+test-support	prro	prro::derive_tax_summaries	items_without_tax_group_1_are_ignored	false
+test-support	prro	prro::derive_tax_summaries	summaries_emit_in_input_order_emitter_handles_sort	false
+test-support	prro	prro::derive_tax_summaries	unknown_tax_group_is_skipped_no_summary_emitted	false

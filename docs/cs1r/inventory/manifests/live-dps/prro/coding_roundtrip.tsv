@@ -1,0 +1,5 @@
+live-dps	prro	prro::coding_roundtrip	decode_empty_input_returns_typed_error	false
+live-dps	prro	prro::coding_roundtrip	encode_empty_input_returns_typed_error	false
+live-dps	prro	prro::coding_roundtrip	encode_produces_non_empty_output_for_non_empty_input	false
+live-dps	prro	prro::coding_roundtrip	roundtrip_all_byte_values_is_bijective	false
+live-dps	prro	prro::coding_roundtrip	roundtrip_typical_ascii_password	false

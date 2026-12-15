@@ -1,4 +1,5 @@
 pub mod audit_log;
+pub mod cash_carry_settings;
 pub mod cashier_roles;
 pub mod chain_seed_transitions;
 pub mod delivery_reservation;
@@ -14,6 +15,7 @@ pub mod offline_sessions;
 pub mod operators;
 pub mod outbox;
 pub mod payment_methods;
+pub mod print_settings;
 pub mod profile_bindings;
 pub mod register_views;
 pub mod scheduled_z;

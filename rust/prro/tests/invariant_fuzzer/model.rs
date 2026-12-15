@@ -243,10 +243,18 @@ pub struct RefModel {
     // closing drawer; a force-close (`SellWithClosedShift`) NEVER persists, so
     // the row keeps its OPENING value. This field is the model's mirror of that
     // persisted anchor: it is written to `cash_on_hand` ONLY at a REAL close
-    // (online Z happy path + the offline drain finalize), applied as the opening
+    // (online Z happy path, the operator's Accepted ruling on a held Z, the
+    // offline drain finalize), applied as the opening
     // at the NEXT shift-open, and left UNTOUCHED by a force-close (so the next
     // open carries the force-closed shift's opening, exactly like prod).
     pub carry_cash_kop: i64,
+    /// The register's cash mode (migration 052, operator decision 2026-12-14): `true` — CARRY, a
+    /// new shift opens on `carry_cash_kop`; `false` — RESET, it opens on 0 (prod's default, like
+    /// WebCheck: no `cash_carry_settings` row).  Fixed for a whole case: the harness sets the
+    /// register's row before the first op ([`Self::with_cash_carry`] + `FuzzCtx::set_cash_carry`),
+    /// and no op changes it.  `carry_cash_kop` keeps mirroring the persisted closing drawer in
+    /// both modes — prod stores it on every close; only its use as the opening differs.
+    pub carries_cash: bool,
 
     /// CS-3 operator-completion (1b) — the FN's CS-3 `PENDING_APPLY` RESERVATION-hold as
     /// `(held_lnd, online_origin, held_doc_type)`, if any (the fence enforces ≤1).  The document
@@ -304,6 +312,13 @@ pub struct RefModel {
     /// rises in the right circumstances.  That is the job of `tests/fn_fence_active.rs`.
     pub fence_active: bool,
 
+    /// Item 5b — the fixture cashier (one for every register of the multi-register lane) has a
+    /// shift active on ANOTHER register.  Set by the multi-register driver before each op from
+    /// the OTHER models' predicted `shift_state` (production's predicate: a register whose
+    /// shift state is not CREATED / CLOSED / ERROR); `false` for a single register.  An offline
+    /// SHIFT_OPEN is then refused before anything is minted.
+    pub cashier_busy_elsewhere: bool,
+
     /// W6 slice 2 — the fiscal number this model predicts for.  Every reality-adopting /
     /// reality-syncing read (`adopt_fault_deferred`, `adopt_precondition`, `sync_held_reservation`,
     /// `sync_fence_active`) scopes its SQL to THIS fn: with two FNs on one database an unscoped
@@ -338,6 +353,13 @@ impl RefModel {
         &self.fn_id
     }
 
+    /// Migration 052 — a register whose cash mode is CARRY (builder-style; the twin of
+    /// `FuzzCtx::set_cash_carry`).  Without it the model predicts prod's default, RESET.
+    pub fn with_cash_carry(mut self) -> Self {
+        self.carries_cash = true;
+        self
+    }
+
     /// Fixture: an ONLINE node with an open shift, no offline session, genesis
     /// seed, lnd counting from 1.
     pub fn new_online_open_shift() -> Self {
@@ -361,10 +383,12 @@ impl RefModel {
             opening_cash_kop: 0,
             cash_by_lnd: BTreeMap::new(), // L0: opening = 0 (first shift; carry is L3/L4)
             carry_cash_kop: 0,            // L0: no prior CLOSED shift → carry 0
+            carries_cash: false,          // 052: prod's default (RESET)
             held_reservation: None,
             peer_tip: None,
             peer_unknown: false,
             fence_active: false,
+            cashier_busy_elsewhere: false,
             fn_id: DEFAULT_FN.to_string(),
         }
     }
@@ -391,10 +415,12 @@ impl RefModel {
             opening_cash_kop: 0,
             cash_by_lnd: BTreeMap::new(), // L0: no open shift → no cash-on-hand
             carry_cash_kop: 0,            // L0: no prior CLOSED shift → carry 0
+            carries_cash: false,          // 052: prod's default (RESET)
             held_reservation: None,
             peer_tip: None,
             peer_unknown: false,
             fence_active: false,
+            cashier_busy_elsewhere: false,
             fn_id: DEFAULT_FN.to_string(),
         }
     }
@@ -423,10 +449,12 @@ impl RefModel {
             opening_cash_kop: 0,
             cash_by_lnd: BTreeMap::new(), // L0: opening = 0 (first shift)
             carry_cash_kop: 0,            // L0: no prior CLOSED shift → carry 0
+            carries_cash: false,          // 052: prod's default (RESET)
             held_reservation: None,
             peer_tip: None,
             peer_unknown: false,
             fence_active: false,
+            cashier_busy_elsewhere: false,
             fn_id: DEFAULT_FN.to_string(),
         }
     }
@@ -453,10 +481,12 @@ impl RefModel {
             opening_cash_kop: 0,
             cash_by_lnd: BTreeMap::new(), // L0: no open shift
             carry_cash_kop: 0,            // L0: no prior CLOSED shift → carry 0
+            carries_cash: false,          // 052: prod's default (RESET)
             held_reservation: None,
             peer_tip: None,
             peer_unknown: false,
             fence_active: false,
+            cashier_busy_elsewhere: false,
             fn_id: DEFAULT_FN.to_string(),
         }
     }
@@ -812,10 +842,16 @@ impl RefModel {
 
     /// bd `PRRO_GATE-6hl` — a NEW shift's drawer: prod's aggregates are scoped to the open
     /// `shift_id`, so the prior shift's legs stop counting the moment a new shift opens, and the
-    /// opening anchor becomes the carry (`shifts.cash_balance_kop` of the last REAL close).
+    /// opening anchor becomes the carry (`shifts.cash_balance_kop` of the last REAL close) on a
+    /// CARRY register, 0 on a RESET one (migration 052 — prod's `opening_for_new_shift`; the
+    /// model spells the rule out itself rather than calling prod's `opening_kop`).
     fn open_shift_cash_anchor(&mut self) {
         self.cash_by_lnd.clear();
-        self.opening_cash_kop = self.carry_cash_kop;
+        self.opening_cash_kop = if self.carries_cash {
+            self.carry_cash_kop
+        } else {
+            0
+        };
     }
 
     fn apply_operator_complete(&mut self, kind: OperatorResolutionKind) -> ExpectedOutcome {
@@ -936,6 +972,16 @@ impl RefModel {
         self.mode = node_mode_from_str(witness.node_mode);
         // k3y: the §3.4 shift edge commits with the rest of the completion (ONE tx).
         if let Some(to) = shift_after {
+            // Cross-shift carry: prod's `apply_shift_transition` persists the closing drawer on a
+            // close by a closing document (edge 10 `Closing → Closed` here: the held Z ruled
+            // Accepted), keyed on the edge — `self.shift_state` is still `from` (CAS-checked above).
+            if matches!(
+                (self.shift_state, to),
+                (ShiftState::Closing, ShiftState::Closed)
+                    | (ShiftState::ClosingLocalPendingDrain, ShiftState::Closed)
+            ) {
+                self.carry_cash_kop = self.cash_on_hand();
+            }
             self.shift_state = to;
         }
         // wcq: prod runs the orphan check after EVERY completed ruling, not only the rollback.
@@ -1486,7 +1532,10 @@ impl RefModel {
             // `Sell → Z → ShiftOpen → EPZ` counterexample where prod carries 15000.
             self.open_shift_cash_anchor();
         } else if doc_state == DocState::Rejected {
-            self.shift_state = ShiftState::RequiresManualReconciliation;
+            // Operator decision 2026-12-13: a definite refusal (the routed `Rejected` target —
+            // the same condition prod's reject arm keys on) did not open the shift; prod
+            // quarantines it and the register has no active shift.
+            self.shift_state = ShiftState::Closed;
             return ExpectedOutcome::NoIssuanceRow;
         } else {
             // RAGE W1 — `ErrorRetryable` (Superseded / WrapperBug): the
@@ -1502,8 +1551,8 @@ impl RefModel {
             // the stale prior-shift drawer. Counterexample (offline harness, seed
             // 2026-07-23): `[OfflineServiceIn, GoOnline, SellWithClosedShift,
             // OnlineShiftOpen([Superseded]), XReport]` → real 0 vs stale model
-            // 15000. The Rejected arm above escalates to RMR (excluded from the
-            // cash read), so it deliberately does NOT re-anchor.
+            // 15000. The Rejected arm above leaves no active shift (the quarantined
+            // shift is excluded from the cash read), so it deliberately does NOT re-anchor.
             self.open_shift_cash_anchor();
         }
 
@@ -1552,6 +1601,11 @@ impl RefModel {
                 }
                 return ExpectedOutcome::Fault;
             }
+            return ExpectedOutcome::NoMutation;
+        }
+        // Item 5b — the cashier's shift is active on another register: production refuses
+        // the offline open row-less BEFORE the lazy BEGIN (no row, lnd, code or seed move).
+        if self.cashier_busy_elsewhere {
             return ExpectedOutcome::NoMutation;
         }
         let mut just_minted_begin = false;
@@ -1663,9 +1717,10 @@ impl RefModel {
             // carried balance (the `Sell → Z → ShiftOpen → EPZ` counterexample).
             self.carry_cash_kop = self.cash_on_hand();
         } else if doc_state == DocState::Rejected {
-            // Current production escalates shift-class send rejects to RMR while
-            // the document itself rests as non-issued Rejected.
-            self.shift_state = ShiftState::RequiresManualReconciliation;
+            // Operator decision 2026-12-13: a definite refusal (the routed `Rejected` target —
+            // the same condition prod's reject arm keys on) did not close the shift; prod takes
+            // it back `Closing → Opened` while the document rests as non-issued Rejected.
+            self.shift_state = ShiftState::Opened;
             return ExpectedOutcome::NoIssuanceRow;
         } else {
             // RAGE W1 — `ErrorRetryable` (Superseded / WrapperBug): the

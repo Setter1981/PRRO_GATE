@@ -1,0 +1,9 @@
+live-dps	prro	prro::l3_service_io	pin_derive_cash_on_hand_with_service_terms	false
+live-dps	prro	prro::l3_service_io	pin_epz_still_closed	false
+live-dps	prro	prro::l3_service_io	pin_service_in_issues_and_counts	false
+live-dps	prro	prro::l3_service_io	pin_service_out_in_lease_toctou	false
+live-dps	prro	prro::l3_service_io	pin_service_out_issues_and_counts	false
+live-dps	prro	prro::l3_service_io	pin_service_out_over_drawer_refused_pre_inbox	false
+live-dps	prro	prro::l3_service_io	pin_service_out_teeth	false
+live-dps	prro	prro::l3_service_io	pin_stop_s2_coupling	false
+live-dps	prro	prro::l3_service_io	pin_z_carries_io_section	false

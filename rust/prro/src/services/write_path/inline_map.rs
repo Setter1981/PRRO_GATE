@@ -57,6 +57,11 @@ pub(crate) mod codes {
     /// holds yet (renewed / just switched, `cashier_keys`). Repeat in a few seconds → 422,
     /// pre-acquire, nothing minted.
     pub const CASHIER_KEY_CHANGING: &str = "CASHIER_KEY_CHANGING";
+    /// An offline document would open an offline session inside an open shift, but the key of
+    /// the cashier who opened the shift is not loaded here (cashier removed / key failed). The
+    /// session BEGIN must be the opener's (E11 / E11b: the tax service refuses a BEGIN by
+    /// anybody else) → the document is refused, 422, pre-acquire, nothing minted.
+    pub const SHIFT_OPENER_KEY_UNAVAILABLE: &str = "SHIFT_OPENER_KEY_UNAVAILABLE";
     /// Pilot P0 — `SHIFT_OPEN` refused: the opener's signing key expires within the
     /// shift-open margin (`key_validity`). Operator-fixable (renew the key) → 422.
     pub const OPERATOR_KEY_EXPIRING: &str = "OPERATOR_KEY_EXPIRING";
@@ -72,6 +77,10 @@ pub(crate) mod codes {
     /// pre-inbox L1 guard but cash was consumed concurrently; fail-closed 422
     /// (same HTTP class as the pre-inbox `CASH_INSUFFICIENT` from convert.rs).
     pub const CASH_INSUFFICIENT_IN_LEASE: &str = "CASH_INSUFFICIENT_IN_LEASE";
+    /// The ingress's own row-less refusal (not carried by a `FiscalError`): a client request
+    /// whose idempotency key starts with the gateway's re-issue prefix
+    /// (`fiscal_documents::REISSUE_IDEMPOTENCY_KEY_PREFIX`) → 422, before the inbox.
+    pub const IDEMPOTENCY_KEY_RESERVED: &str = "IDEMPOTENCY_KEY_RESERVED";
 
     // ── OfflineRefused → 503 (node-mode refusals; GOING_ONLINE is retryable) ──
     pub const NODE_BLOCKED: &str = "NODE_BLOCKED";
@@ -234,6 +243,7 @@ pub(crate) fn code_of(e: &FiscalError) -> &'static str {
         | FiscalError::Internal { code, .. } => code,
         FiscalError::ShiftNotOpen { .. } => "NO_OPEN_SHIFT",
         FiscalError::DpsRejected { .. } => "FISCAL_REJECTED",
+        FiscalError::CashierShiftOpenElsewhere { .. } => "CASHIER_SHIFT_OPEN_ELSEWHERE",
         FiscalError::SignFailure { .. } => "SIGN_FAILED",
         FiscalError::ZSurfaceNotReady { .. } => "Z_SURFACE_NOT_READY",
         FiscalError::NotImplemented { .. } => "NOT_IMPLEMENTED",
@@ -441,6 +451,10 @@ pub(crate) enum SendDisposition {
     /// accepted / in-flight truth, or `Internal`/500 ONLY if no durable
     /// evidence exists), NEVER render a phantom terminal 500 (review HIGH).
     ResolveReplay { observed: Option<DocState> },
+    /// The send's connection never opened (not one byte of the request written) and the apply
+    /// aborted the document (`Sending → Aborted`, the register not stopped): the orchestrator
+    /// serves the SAME request again offline under its derived request id, or refuses it.
+    NeverLeft,
 }
 
 /// `StageSendOutcome` → [`SendDisposition`].  Terminal DPS reject → `DpsRejected`;
@@ -457,9 +471,15 @@ pub(crate) fn classify_send_outcome(
             server_fiscal_no, ..
         } => SendDisposition::Proceed { server_fiscal_no },
         StageSendOutcome::Routed { decision, .. } => match decision.target_state {
-            DocState::Rejected => SendDisposition::Reject(FiscalError::DpsRejected { request_id }),
+            DocState::Rejected => SendDisposition::Reject(FiscalError::DpsRejected {
+                request_id,
+                server_refusal: None,
+            }),
             DocState::ErrorRetryable => SendDisposition::InProgress,
-            // stage_send only ever routes to Rejected | ErrorRetryable
+            // The send never left and the apply aborted the document (no wire byte, no hold):
+            // the orchestrator serves the same request again offline.
+            DocState::Aborted => SendDisposition::NeverLeft,
+            // stage_send only ever routes to Rejected | ErrorRetryable | Aborted (never left)
             // (error_routing.rs); any other target is a structural breach.
             _ => SendDisposition::Reject(internal(request_id, codes::SEND_INTERNAL)),
         },
@@ -494,6 +514,8 @@ mod tests {
             codes::SHIFT_CLOSING_IN_FLIGHT,
             codes::Z_REPORT_BACKLOG_DRAIN_PENDING,
             codes::SIGNER_CASHIER_MISMATCH,
+            codes::SHIFT_OPENER_KEY_UNAVAILABLE,
+            codes::IDEMPOTENCY_KEY_RESERVED,
         ] {
             assert_eq!(http(c), 422, "{c} must route to 422 (ShiftGuardRefused)");
         }

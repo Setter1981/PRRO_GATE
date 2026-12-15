@@ -1,0 +1,3 @@
+test-support	maria304_driver	maria304_driver::bin/maria304_driver	startup_validation_tests::detect_duplicate_bind	false
+test-support	maria304_driver	maria304_driver::bin/maria304_driver	startup_validation_tests::detect_duplicate_fiscal_number	false
+test-support	maria304_driver	maria304_driver::bin/maria304_driver	startup_validation_tests::unique_configs_pass	false

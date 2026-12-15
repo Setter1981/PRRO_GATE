@@ -33,6 +33,7 @@ use prro::db::invariant_scan::Violation;
 use prro::db::models::enums::{DocState, ShiftState};
 use prro::services::reconciliation::online_convergence::TickSummary;
 
+use crate::common::scripted_dps::{PeerLedger, WireIssue, WireSend};
 use crate::interp::{ObservedDoc, ObservedHeld, ObservedRelease, RealOutcome};
 use crate::model::{ExpectedOutcome, HeldWitness, Mutation, ReleasedWitness};
 
@@ -540,6 +541,9 @@ struct StoredPaymentForZ {
     name: String,
     sum_kop: i64,
     type_code: String,
+    /// The change given from a cash leg (absent when none) — the Z counts the leg net.
+    #[serde(default)]
+    rm: Option<i64>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -623,10 +627,16 @@ fn expected_z_payload(receipts: &[ReceiptForZ]) -> Result<ZPayload, Divergence> 
                     payment.sum_kop, payment.type_code, payment.name
                 )));
             }
+            // Independently: a leg settles what was handed over less the change given from
+            // it; a leg that settles nothing makes no row.
+            let settled = payment.sum_kop - payment.rm.unwrap_or(0);
+            if settled == 0 {
+                continue;
+            }
             let key = (payment.type_code, payment.name);
             let entry = payments.entry(key.clone()).or_insert((0, 0));
             let target = if is_sell { &mut entry.0 } else { &mut entry.1 };
-            *target = target.checked_add(payment.sum_kop).ok_or_else(|| {
+            *target = target.checked_add(settled).ok_or_else(|| {
                 Divergence(format!(
                     "Z oracle: payment sum overflow for type_code={} name={:?}",
                     key.0, key.1
@@ -985,40 +995,36 @@ pub fn assert_online_convergence(
 /// `PENDING_APPLY` hold and STOPs the register BEFORE the per-register boot, so
 /// the committed `SENDING` doc RESTS `SENDING` for the operator (the S7-P4-BOOT
 /// order pin — the `SENDING → ERROR_RETRYABLE` arm is what a boot WITHOUT that
-/// pass did) — with NO second `send_chk`: DPS does not deduplicate, so a blind
-/// resend would double-fiscalise.
+/// pass did).
+///
+/// Fuzzer slice 1 — the resend half is the real safety property now, not a count: whatever went
+/// to the tax service across the crash and the start went byte-identical, and the tax service
+/// issued at most one fiscal id per document ([`check_resends_by_bytes`]).  Counting sends
+/// forbade the identical-bytes resend the live server proved safe (E0, E10, E26) and could not
+/// tell it from the real hazard, a rebuilt document sent again.
 pub fn assert_crash_send_recovery(
     recovered_state: DocState,
-    send_calls_before_reboot: usize,
-    send_calls_after_reboot: usize,
+    sends: &[WireSend],
+    issues: &[WireIssue],
 ) -> Result<(), Divergence> {
     if recovered_state != DocState::Sending {
         return Err(Divergence(format!(
             "Crash(Send) recovery: expected the held SENDING doc, got {recovered_state:?}"
         )));
     }
-    if send_calls_after_reboot != send_calls_before_reboot {
-        return Err(Divergence(format!(
-            "Crash(Send) recovery RESENT: send_chk {send_calls_before_reboot} -> {send_calls_after_reboot}"
-        )));
-    }
-    Ok(())
+    check_resends_by_bytes(sends, issues)
 }
 
 /// `Crash(Kvt1)` + `Reboot` (kill-matrix K4): SENT-before-confirm recovery takes
-/// the PROBE path (a `last_chk`) and does NOT resend — `send_chk` unchanged AND
-/// `last_chk` advanced.
+/// the PROBE path — `last_chk` advanced — and anything it sent obeys the resend-by-bytes rule
+/// ([`check_resends_by_bytes`], fuzzer slice 1; it was a "`send_chk` unchanged" count).
 pub fn assert_probe_recovery_no_resend(
-    send_calls_before: usize,
-    send_calls_after: usize,
+    sends: &[WireSend],
+    issues: &[WireIssue],
     last_calls_before: usize,
     last_calls_after: usize,
 ) -> Result<(), Divergence> {
-    if send_calls_after != send_calls_before {
-        return Err(Divergence(format!(
-            "probe recovery RESENT: send_chk {send_calls_before} -> {send_calls_after}"
-        )));
-    }
+    check_resends_by_bytes(sends, issues)?;
     if last_calls_after <= last_calls_before {
         return Err(Divergence(format!(
             "probe recovery did not probe: last_chk {last_calls_before} -> {last_calls_after}"
@@ -1027,24 +1033,464 @@ pub fn assert_probe_recovery_no_resend(
     Ok(())
 }
 
-/// A3 — the UNIVERSAL crash-recovery postcondition (no exact terminal): a reboot
-/// that resolves a committed crash transient must NOT re-send — `send_chk`
-/// unchanged across the reboot (DPS does not dedup; a blind resend would
-/// double-fiscalise).  This is the property-harness bounded postcond: under
-/// composition the exact terminal (ERROR_RETRYABLE / probe → KVT1 / ACK /
-/// manual) varies, but no-resend is invariant.  The exact terminals stay pinned
-/// in the directed K3/K4 tests (`assert_crash_send_recovery` /
-/// `assert_probe_recovery_no_resend`).
-pub fn assert_no_resend(
-    send_calls_before: usize,
-    send_calls_after: usize,
+/// Fuzzer slice 1 — RESEND BY BYTES, the real safety property behind "no resend" (audit row 12).
+///
+/// Per document (keyed by `document_id`): every `send_chk` of it carried the SAME signed bytes,
+/// and the tax service issued it at most ONE fiscal id.  The live server takes identical bytes any
+/// number of times and gives them one id (E0, E10, E26 — the E1a held resend is built on it); what
+/// double-fiscalises is a document REBUILT or re-signed and sent again, which the server sees as a
+/// different document.  Each issue in the stub's world is one acceptance (an accepting reply, or a
+/// held reply / crash the peer TOOK): the real server never accepts one document twice (a copy
+/// after acceptance is answered `-12` naming that very document), so two issues for one document
+/// is a second fiscal id.
+///
+/// Sends the stub could not attribute to a document (`document_id == None`) are skipped — the
+/// `unresolved_sends` diagnostic owns them.  Pure.
+pub fn check_resends_by_bytes(sends: &[WireSend], issues: &[WireIssue]) -> Result<(), Divergence> {
+    let mut contents: SentContents<'_> = BTreeMap::new();
+    for s in sends {
+        let Some(doc) = s.document_id.as_deref() else {
+            continue;
+        };
+        let entry = contents.entry(doc).or_insert((s.lnd, Vec::new()));
+        if !entry.1.contains(&s.sign_sha256) {
+            entry.1.push(s.sign_sha256);
+        }
+    }
+    for (doc, (lnd, distinct)) in &contents {
+        if distinct.len() > 1 {
+            let hashes: Vec<String> = distinct.iter().map(|h| hex_lower(&h[..8])).collect();
+            return Err(Divergence(format!(
+                "resend by bytes: document {doc} (lnd {lnd:?}) went to the tax service with {} \
+                 DIFFERENT signed contents (sha256 prefixes {hashes:?}) — a document may be sent \
+                 again only byte-identical; a rebuilt / re-signed resend is a second document to \
+                 the server",
+                distinct.len()
+            )));
+        }
+    }
+    let mut ids: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for i in issues {
+        if let Some(doc) = i.document_id.as_deref() {
+            ids.entry(doc).or_default().push(i.id.as_str());
+        }
+    }
+    for (doc, issued) in &ids {
+        if issued.len() > 1 {
+            return Err(Divergence(format!(
+                "resend by bytes: the tax service issued {} fiscal ids {issued:?} for ONE \
+                 document {doc} — at most one fiscal id per document",
+                issued.len()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// The wire log of `fiscal_number`'s tax service (its live `PeerLedger`), or `None` when the
+/// register has no peer attached (a stub without one records nothing).
+pub fn wire_log(pool: &SqlitePool, fiscal_number: &str) -> Option<(Vec<WireSend>, Vec<WireIssue>)> {
+    PeerLedger::lookup(pool, fiscal_number).map(|peer| (peer.wire_sends(), peer.wire_issues()))
+}
+
+/// [`check_resends_by_bytes`] over `fiscal_number`'s whole wire log so far.
+pub fn check_wire_resends(pool: &SqlitePool, fiscal_number: &str) -> Result<(), Divergence> {
+    match wire_log(pool, fiscal_number) {
+        Some((sends, issues)) => check_resends_by_bytes(&sends, &issues),
+        None => Ok(()),
+    }
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+// ── Fuzzer slice 1 — receipt and Z arithmetic identities ────────────────────
+//
+// The tax service checks none of these (live E15, E30–E38: it accepted an overpayment with no
+// change, wrong rounding fields, a receipt total that differs from its lines, a Z whose payment
+// forms exceed its turnover, any Z number).  The gateway is the only guard, so the oracle holds
+// them — over what was SIGNED (the persisted `PAYLOAD_XML`, whose sha256 O3 ties to the chain
+// hash), not over what the harness meant to send.
+
+/// The issued states (the document is the tax service's, or will be on the drain).
+const ISSUED_STATES: [&str; 5] = ["SENT", "KVT1", "KVT2", "ACK", "OFFLINE_LOCAL_ACK"];
+
+/// One start tag of the signed XML: its name and attributes.
+type XmlTag = (String, BTreeMap<String, String>);
+
+/// `(document_id hex, lnd, doc_type, state, total_sum_kop, payload_json, PAYLOAD_XML)`.
+type SignedReceiptRow = (String, i64, String, String, Option<i64>, String, Vec<u8>);
+
+/// A Z's shift receipt: `(doc_type, payload_json, snapshot payload_json, total_sum_kop)`.
+type ZReceiptRow = (String, String, Option<String>, Option<i64>);
+
+/// Per document: its `lnd` and the distinct signed-content hashes it went out with.
+type SentContents<'a> = BTreeMap<&'a str, (Option<i64>, Vec<[u8; 32]>)>;
+
+/// The start tags of the canonical XML, in order — enough of a reader for the flat
+/// `<TAG A="v" …>` shape `xml::tag_attrs` writes (attributes double-quoted, `"` escaped inside
+/// values).  Lossy on non-UTF-8 bytes, which only ever sit inside name values.
+fn xml_start_tags(xml: &[u8]) -> Vec<XmlTag> {
+    let text = String::from_utf8_lossy(xml);
+    let mut tags = Vec::new();
+    let mut rest: &str = &text;
+    while let Some(open) = rest.find('<') {
+        rest = &rest[open + 1..];
+        let Some(close) = rest.find('>') else {
+            break;
+        };
+        let body = &rest[..close];
+        rest = &rest[close + 1..];
+        if body.starts_with('/') || body.starts_with('?') || body.starts_with('!') {
+            continue;
+        }
+        let body = body.trim_end_matches('/');
+        let name_end = body.find(char::is_whitespace).unwrap_or(body.len());
+        let name = body[..name_end].to_string();
+        let mut attrs = BTreeMap::new();
+        let mut a = &body[name_end..];
+        while let Some(eq) = a.find("=\"") {
+            let key = a[..eq].trim().to_string();
+            let after = &a[eq + 2..];
+            let Some(end) = after.find('"') else {
+                break;
+            };
+            attrs.insert(key, after[..end].to_string());
+            a = &after[end + 1..];
+        }
+        tags.push((name, attrs));
+    }
+    tags
+}
+
+fn attr_i64(tag: &XmlTag, key: &str) -> Result<Option<i64>, Divergence> {
+    match tag.1.get(key) {
+        None => Ok(None),
+        Some(v) => v.parse::<i64>().map(Some).map_err(|e| {
+            Divergence(format!(
+                "receipt identity: <{} {key}=\"{v}\"> is not an integer: {e}",
+                tag.0
+            ))
+        }),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct StoredReceiptPayments {
+    #[serde(default)]
+    payments: Vec<StoredPaymentForZ>,
+}
+
+/// Fuzzer slice 1 — the arithmetic of ONE signed SELL / RETURN (audit row 20), checked over its
+/// signed XML and its stored row.  In order (each its own message):
+///   1. change legality — a `<M RM>` is given only from a cash-class leg (`T="0"`) of a SELL,
+///      `0 ≤ RM ≤ SM` (change only when that leg covers it);
+///   2. payments = total — when the receipt declares payment legs, `Σ(SM − RM) = <E SM>`
+///      (a receipt with no legs, "cash implied", is exempt);
+///   3. signed = stored — `<E SM>` is the stored declared total (`total_sum_kop`) and the signed
+///      legs are the stored legs (`T`, `SM`, `RM`, in order): the Z and the drawer read the
+///      stored ones;
+///   4. total = lines — `<E SM> = Σ<P SM> − Σ<D SM> + Σ<S SM>`.
+///
+/// Pure (the caller reads the rows).
+pub fn check_receipt_arithmetic(
+    label: &str,
+    doc_type: &str,
+    total_sum_kop: Option<i64>,
+    payload_json: &str,
+    signed_xml: &[u8],
 ) -> Result<(), Divergence> {
-    if send_calls_after != send_calls_before {
+    let tags = xml_start_tags(signed_xml);
+    let mut legs: Vec<(String, i64, Option<i64>)> = Vec::new();
+    let mut e_sm: Option<i64> = None;
+    let mut lines: i64 = 0;
+    for tag in &tags {
+        match tag.0.as_str() {
+            "M" => {
+                let t = tag.1.get("T").cloned().unwrap_or_default();
+                let sm = attr_i64(tag, "SM")?.unwrap_or(0);
+                legs.push((t, sm, attr_i64(tag, "RM")?));
+            }
+            "E" => e_sm = attr_i64(tag, "SM")?,
+            "P" => lines += attr_i64(tag, "SM")?.unwrap_or(0),
+            "D" => lines -= attr_i64(tag, "SM")?.unwrap_or(0),
+            "S" => lines += attr_i64(tag, "SM")?.unwrap_or(0),
+            _ => {}
+        }
+    }
+    let e_sm = e_sm.ok_or_else(|| {
+        Divergence(format!(
+            "receipt identity: {label} ({doc_type}) — the signed XML has no <E SM> total"
+        ))
+    })?;
+
+    // 1. change legality
+    for (i, (t, sm, rm)) in legs.iter().enumerate() {
+        let Some(rm) = *rm else {
+            continue;
+        };
+        if t != "0" || doc_type != "SELL" || rm < 0 || rm > *sm {
+            return Err(Divergence(format!(
+                "receipt identity (change legality): {label} ({doc_type}) leg #{i} T={t:?} \
+                 SM={sm} RM={rm} — change is given only on a SELL, only from a cash-class leg \
+                 (T=\"0\"), and only up to what that leg handed over (0 ≤ RM ≤ SM)"
+            )));
+        }
+    }
+
+    // 2. payments = total
+    if !legs.is_empty() {
+        let settled: i64 = legs.iter().map(|(_, sm, rm)| sm - rm.unwrap_or(0)).sum();
+        if settled != e_sm {
+            return Err(Divergence(format!(
+                "receipt identity (payments = total): {label} ({doc_type}) Σ(SM − RM) over its \
+                 {} leg(s) = {settled} ≠ the signed total <E SM> = {e_sm} — the legs {legs:?} \
+                 settle another sum than the receipt states",
+                legs.len()
+            )));
+        }
+    }
+
+    // 3. signed = stored
+    if total_sum_kop != Some(e_sm) {
         return Err(Divergence(format!(
-            "crash recovery RESENT: send_chk {send_calls_before} -> {send_calls_after}"
+            "receipt identity (signed = stored): {label} ({doc_type}) the signed <E SM> = \
+             {e_sm} ≠ the stored declared total {total_sum_kop:?}"
+        )));
+    }
+    let stored: StoredReceiptPayments = serde_json::from_str(payload_json).map_err(|e| {
+        Divergence(format!(
+            "receipt identity (signed = stored): {label} ({doc_type}) stored payload parse \
+             failed: {e}"
+        ))
+    })?;
+    let stored_legs: Vec<(String, i64, Option<i64>)> = stored
+        .payments
+        .iter()
+        .map(|p| (p.type_code.clone(), p.sum_kop, p.rm))
+        .collect();
+    if stored_legs != legs {
+        return Err(Divergence(format!(
+            "receipt identity (signed = stored): {label} ({doc_type}) the signed legs {legs:?} \
+             ≠ the stored legs {stored_legs:?} (T, SM, RM) — the Z and the drawer count the \
+             stored ones"
+        )));
+    }
+
+    // 4. total = lines
+    if lines != e_sm {
+        return Err(Divergence(format!(
+            "receipt identity (total = lines): {label} ({doc_type}) the signed total <E SM> = \
+             {e_sm} ≠ Σ<P SM> − Σ<D SM> + Σ<S SM> = {lines} — the receipt states another total \
+             than its lines"
         )));
     }
     Ok(())
+}
+
+/// [`check_receipt_arithmetic`] over every SIGNED SELL / RETURN of `fiscal_number` (issued or
+/// not: the arithmetic is fixed before signing, and a signed document may reach the server).
+pub async fn check_receipt_identities(
+    pool: &SqlitePool,
+    fiscal_number: &str,
+) -> Result<(), Divergence> {
+    let rows: Vec<SignedReceiptRow> = sqlx::query_as(
+        "SELECT lower(hex(fd.document_id)), fd.lnd, fd.doc_type, fd.state, fd.total_sum_kop, \
+                fd.payload_json, df.content \
+         FROM fiscal_documents fd \
+         JOIN document_files df ON df.document_id = fd.document_id AND df.kind = 'PAYLOAD_XML' \
+         WHERE fd.fiscal_number = ? AND fd.doc_type IN ('SELL','RETURN') \
+         ORDER BY fd.lnd",
+    )
+    .bind(fiscal_number)
+    .fetch_all(pool)
+    .await
+    .map_err(|e| Divergence(format!("receipt identity: query failed: {e}")))?;
+    for (doc, lnd, doc_type, state, total, payload, xml) in rows {
+        let label = format!("fn {fiscal_number} lnd {lnd} doc {doc} [{state}]");
+        check_receipt_arithmetic(&label, &doc_type, total, &payload, &xml)?;
+    }
+    Ok(())
+}
+
+/// Fuzzer slice 1 — Z-NUMBER CONTINUITY (audit row 21): over a register's ISSUED Z reports in
+/// ledger order, every one carries a number and each is the previous one's + 1.  The first may
+/// start anywhere (a register adopted from the server continues the server's count); a Z that was
+/// not issued (refused, aborted, cancelled, held) is not in the sequence.  The tax service checks
+/// no Z number (E15, E16): a skip or a repeat is the gateway's alone to catch.
+///
+/// Strict since #520 (operator decision 2026-12-13, option B — no gap in the Z numbering): a
+/// definitely refused Z gives its number back (`node_state::give_back_z_report_number`) and the
+/// retry carries the same N, the refused document keeping N as REJECTED (migration 050: a REJECTED
+/// row no longer counts in `ux_fd_fn_zrn`).  Before #520 a refused Z kept its number and the next
+/// issued Z skipped it — seed `cc f8ae47d0…`, `(Ruled, [ZBy{senior, [Reject]}, ZBy{senior, [Ack,
+/// Ack]}])` issued Z #1 then Z #3; the directed pin
+/// `slice3_a_refused_z_gives_its_number_back_to_the_retry` drives that sequence.  Pure over
+/// `(lnd, state, z_report_number)` rows in `lnd` order.
+pub fn check_z_numbers(
+    fiscal_number: &str,
+    rows: &[(i64, String, Option<i64>)],
+) -> Result<(), Divergence> {
+    let mut previous: Option<(i64, i64)> = None;
+    for (lnd, state, number) in rows {
+        if !ISSUED_STATES.contains(&state.as_str()) {
+            continue;
+        }
+        let Some(number) = *number else {
+            return Err(Divergence(format!(
+                "Z continuity: fn {fiscal_number} issued Z at lnd {lnd} [{state}] carries no Z \
+                 number"
+            )));
+        };
+        if let Some((prev_lnd, prev)) = previous {
+            if number != prev + 1 {
+                return Err(Divergence(format!(
+                    "Z continuity: fn {fiscal_number} issued Z #{number} (lnd {lnd} [{state}]) \
+                     follows issued Z #{prev} (lnd {prev_lnd}) — issued Z numbers rise by \
+                     exactly 1 (all Z rows: {rows:?})"
+                )));
+            }
+        }
+        previous = Some((*lnd, number));
+    }
+    Ok(())
+}
+
+/// [`check_z_numbers`] over `fiscal_number`'s ledger.
+pub async fn check_z_number_continuity(
+    pool: &SqlitePool,
+    fiscal_number: &str,
+) -> Result<(), Divergence> {
+    let rows: Vec<(i64, String, Option<i64>)> = sqlx::query_as(
+        "SELECT lnd, state, z_report_number FROM fiscal_documents \
+         WHERE fiscal_number = ? AND doc_type IN ('Z_REPORT','SHIFT_CLOSE') ORDER BY lnd",
+    )
+    .bind(fiscal_number)
+    .fetch_all(pool)
+    .await
+    .map_err(|e| Divergence(format!("Z continuity: query failed: {e}")))?;
+    check_z_numbers(fiscal_number, &rows)
+}
+
+/// Fuzzer slice 1 — Z = TURNOVER (audit row 21): the Z's payment-form rows, summed, are the
+/// shift's turnover as its receipts state it — Σ `sum_in_kop` = Σ the declared totals of the
+/// shift's issued SELLs that declare payment legs, Σ `sum_out_kop` = the same over its RETURNs
+/// (a receipt with no legs, "cash implied", makes no form row and is left out of both sides).
+/// Independent of how the oracle itself aggregates the forms: it compares the Z with the receipts'
+/// own totals, so payment forms that exceed the turnover (E30: change not netted) fail here even
+/// if the per-form aggregation agreed with them.  Pure.
+pub fn check_z_turnover(
+    label: &str,
+    z_payload: &str,
+    receipts: &[(String, String, Option<i64>)],
+) -> Result<(), Divergence> {
+    let real: ZPayload = serde_json::from_str(z_payload)
+        .map_err(|e| Divergence(format!("Z identity: {label} Z payload parse failed: {e}")))?;
+    let forms_in: i64 = real.payments.iter().map(|p| p.sum_in_kop).sum();
+    let forms_out: i64 = real.payments.iter().map(|p| p.sum_out_kop).sum();
+    let (mut turnover_in, mut turnover_out) = (0_i64, 0_i64);
+    for (doc_type, payload, total) in receipts {
+        let stored: StoredReceiptPayments = serde_json::from_str(payload).map_err(|e| {
+            Divergence(format!(
+                "Z identity: {label} receipt payload parse failed: {e}"
+            ))
+        })?;
+        if stored.payments.is_empty() {
+            continue;
+        }
+        let total = total.ok_or_else(|| {
+            Divergence(format!(
+                "Z identity: {label} an issued {doc_type} with payment legs has no declared total"
+            ))
+        })?;
+        match doc_type.as_str() {
+            "SELL" => turnover_in += total,
+            "RETURN" => turnover_out += total,
+            other => {
+                return Err(Divergence(format!(
+                    "Z identity: {label} unexpected receipt doc_type {other:?}"
+                )))
+            }
+        }
+    }
+    if (forms_in, forms_out) != (turnover_in, turnover_out) {
+        return Err(Divergence(format!(
+            "Z identity (forms = turnover): {label} Σ payment forms in/out = \
+             {forms_in}/{forms_out} ≠ the shift's receipt turnover in/out = \
+             {turnover_in}/{turnover_out} (forms {:?})",
+            real.payments
+        )));
+    }
+    Ok(())
+}
+
+/// Fuzzer slice 1 — every Z report minted at `lnd >= lnd_from` (i.e. by the op just run), issued
+/// or not: its forms equal the turnover ([`check_z_turnover`]) and its whole payload equals the
+/// oracle's own aggregation of its shift's issued receipts, net of change
+/// (`check_z_payload_against_receipts`).  Checked as the op that minted it ends, against the
+/// receipts as that op left them — the moment the Z was built from them.  (The latest-Z check
+/// after a Z op, `check_latest_z_aggregation`, covered only the core Z ops; this covers a Z minted
+/// by ANY op, e.g. the slice-3 `ZBy`.)
+pub async fn check_new_z_identities(
+    pool: &SqlitePool,
+    fiscal_number: &str,
+    lnd_from: i64,
+) -> Result<(), Divergence> {
+    let zs: Vec<(i64, String, String)> = sqlx::query_as(
+        "SELECT lnd, state, payload_json FROM fiscal_documents \
+         WHERE fiscal_number = ? AND doc_type IN ('Z_REPORT','SHIFT_CLOSE') AND lnd >= ? \
+         ORDER BY lnd",
+    )
+    .bind(fiscal_number)
+    .bind(lnd_from)
+    .fetch_all(pool)
+    .await
+    .map_err(|e| Divergence(format!("Z identity: Z query failed: {e}")))?;
+    for (lnd, state, z_payload) in zs {
+        let label = format!("fn {fiscal_number} Z lnd {lnd} [{state}]");
+        // The Z's own shift (`shift_id` is globally unique; `(fiscal_number, lnd)` names the Z).
+        let rows: Vec<ZReceiptRow> = sqlx::query_as(
+            "SELECT d.doc_type, d.payload_json, s.payload_json, d.total_sum_kop \
+             FROM fiscal_documents d \
+             LEFT JOIN signing_config_snapshots s ON s.id = d.signing_config_snapshot_id \
+             WHERE d.shift_id = (SELECT z.shift_id FROM fiscal_documents z \
+                                 WHERE z.fiscal_number = ? AND z.lnd = ?) \
+               AND d.doc_type IN ('SELL','RETURN') \
+               AND d.state IN ('ACK','OFFLINE_LOCAL_ACK') \
+             ORDER BY d.lnd",
+        )
+        .bind(fiscal_number)
+        .bind(lnd)
+        .fetch_all(pool)
+        .await
+        .map_err(|e| Divergence(format!("Z identity: {label} receipt query failed: {e}")))?;
+        let turnover: Vec<(String, String, Option<i64>)> = rows
+            .iter()
+            .map(|(t, p, _, total)| (t.clone(), p.clone(), *total))
+            .collect();
+        check_z_turnover(&label, &z_payload, &turnover)?;
+        let for_z: Vec<(String, String, Option<String>)> =
+            rows.into_iter().map(|(t, p, s, _)| (t, p, s)).collect();
+        check_z_payload_against_receipts(&z_payload, &for_z)
+            .map_err(|d| Divergence(format!("Z identity: {label}: {}", d.0)))?;
+    }
+    Ok(())
+}
+
+/// Fuzzer slice 1 — the whole stack, in the order that keeps each canary's message its own:
+/// resend by bytes, receipt arithmetic, Z-number continuity, then the Z reports minted at
+/// `lnd >= lnd_from` (pass `i64::MAX` to skip that last one).  Run after every op and at the
+/// terminal; none of it depends on the model.
+pub async fn check_ledger_identities(
+    pool: &SqlitePool,
+    fiscal_number: &str,
+    lnd_from: i64,
+) -> Result<(), Divergence> {
+    check_wire_resends(pool, fiscal_number)?;
+    check_receipt_identities(pool, fiscal_number).await?;
+    check_z_number_continuity(pool, fiscal_number).await?;
+    check_new_z_identities(pool, fiscal_number, lnd_from).await
 }
 
 // ── The 5th class — mirror-drift checks (Task 6) ────────────────────────────
@@ -1179,6 +1625,186 @@ mod tests {
             check_z_payload_against_receipts(z, &taxable_receipt_rows()).is_err(),
             "wrong Z payment turnover must fail the oracle"
         );
+    }
+
+    /// A signed SELL as `xml::tag_attrs` writes it: one line, its legs, the total.
+    fn signed_sell(lines: &str, legs: &str, total: i64) -> String {
+        format!(
+            r#"<?xml version="1.0" encoding="windows-1251"?><RQ V="1"><DAT DI="1" V="1"><C T="0">{lines}{legs}<E FN="1" N="9" NO="1" SM="{total}" TS="20260101120000"><TX TX="1"></TX></E></C><TS>20260101120000</TS></DAT><MAC></MAC></RQ>"#
+        )
+    }
+
+    const LINE_150: &str = r#"<P C="1" N="1" NM="Item" PRC="15000" Q="1000" SM="15000"></P>"#;
+
+    #[test]
+    fn receipt_arithmetic_accepts_exact_and_change_shapes() {
+        let exact = signed_sell(
+            LINE_150,
+            r#"<M N="2" NM="Cash" SM="15000" T="0"></M>"#,
+            15000,
+        );
+        let stored = r#"{"items":[],"payments":[{"name":"Cash","sum_kop":15000,"type_code":"0"}]}"#;
+        check_receipt_arithmetic("t", "SELL", Some(15000), stored, exact.as_bytes())
+            .expect("an exact one-leg cash receipt");
+        // Card 10000 + cash 10000 for 15000: change 5000 from the cash leg.
+        let change = signed_sell(
+            LINE_150,
+            r#"<M N="2" NM="Card" SM="10000" T="1"></M><M N="3" NM="Cash" RM="5000" SM="10000" T="0"></M>"#,
+            15000,
+        );
+        let stored = r#"{"items":[],"payments":[{"name":"Card","sum_kop":10000,"type_code":"1"},{"name":"Cash","sum_kop":10000,"type_code":"0","rm":5000}]}"#;
+        check_receipt_arithmetic("t", "SELL", Some(15000), stored, change.as_bytes())
+            .expect("change from the cash leg it is covered by");
+        // No legs ("cash implied") is exempt from the payments identity.
+        let implied = signed_sell(LINE_150, "", 15000);
+        check_receipt_arithmetic(
+            "t",
+            "SELL",
+            Some(15000),
+            r#"{"items":[],"payments":[]}"#,
+            implied.as_bytes(),
+        )
+        .expect("a receipt with no payment legs");
+    }
+
+    #[test]
+    fn receipt_arithmetic_catches_each_broken_identity() {
+        let case = |legs: &str, total: i64, stored_total: i64, stored: &str, lines: &str| {
+            let xml = signed_sell(lines, legs, total);
+            check_receipt_arithmetic("t", "SELL", Some(stored_total), stored, xml.as_bytes())
+                .expect_err("must be caught")
+                .0
+        };
+        let cash = r#"{"items":[],"payments":[{"name":"Cash","sum_kop":15000,"type_code":"0"}]}"#;
+        // 1. change from a card leg; change above its leg.
+        let card_change = r#"{"items":[],"payments":[{"name":"Card","sum_kop":20000,"type_code":"1","rm":5000}]}"#;
+        let msg = case(
+            r#"<M N="2" NM="Card" RM="5000" SM="20000" T="1"></M>"#,
+            15000,
+            15000,
+            card_change,
+            LINE_150,
+        );
+        assert!(msg.contains("change legality"), "{msg}");
+        let msg = case(
+            r#"<M N="2" NM="Cash" RM="15001" SM="15000" T="0"></M>"#,
+            15000,
+            15000,
+            cash,
+            LINE_150,
+        );
+        assert!(msg.contains("change legality"), "{msg}");
+        // 2. overpayment with no change (E30).
+        let msg = case(
+            r#"<M N="2" NM="Cash" SM="20000" T="0"></M>"#,
+            15000,
+            15000,
+            cash,
+            LINE_150,
+        );
+        assert!(msg.contains("payments = total"), "{msg}");
+        // 3. the signed total is not the stored one; the signed legs are not the stored ones.
+        let msg = case(
+            r#"<M N="2" NM="Cash" SM="15001" T="0"></M>"#,
+            15001,
+            15000,
+            cash,
+            LINE_150,
+        );
+        assert!(msg.contains("signed = stored"), "{msg}");
+        let msg = case(
+            r#"<M N="2" NM="Cash" SM="15000" T="1"></M>"#,
+            15000,
+            15000,
+            cash,
+            LINE_150,
+        );
+        assert!(msg.contains("signed = stored"), "{msg}");
+        // 4. a total other than the lines (E31–E38).
+        let msg = case(
+            r#"<M N="2" NM="Cash" SM="15000" T="0"></M>"#,
+            15000,
+            15000,
+            cash,
+            r#"<P C="1" N="1" NM="Item" PRC="15000" Q="1000" SM="15000"></P><D N="2" NI="1" SM="100" TY="0"></D>"#,
+        );
+        assert!(msg.contains("total = lines"), "{msg}");
+    }
+
+    #[test]
+    fn z_numbers_rise_by_exactly_one_over_issued_reports() {
+        let row = |lnd: i64, state: &str, n: Option<i64>| (lnd, state.to_string(), n);
+        check_z_numbers("f", &[row(3, "ACK", Some(7)), row(9, "ACK", Some(8))])
+            .expect("a run may start anywhere and rise by one");
+        check_z_numbers(
+            "f",
+            &[
+                row(3, "ACK", Some(1)),
+                row(5, "REJECTED", None),
+                row(9, "OFFLINE_LOCAL_ACK", Some(2)),
+            ],
+        )
+        .expect("a refused Z with no number is not in the sequence");
+        // #520: the refused Z keeps #2 as REJECTED and the retry carries #2 again.
+        check_z_numbers(
+            "f",
+            &[
+                row(1, "ACK", Some(1)),
+                row(6, "REJECTED", Some(2)),
+                row(7, "ACK", Some(2)),
+            ],
+        )
+        .expect("the retry of a refused Z carries its number");
+        let skip = check_z_numbers("f", &[row(3, "ACK", Some(1)), row(9, "ACK", Some(3))]);
+        assert!(skip.expect_err("a skip").0.contains("Z continuity"));
+        // Before #520: the refused Z held #2 and the retry skipped to #3 — a gap, even though a
+        // refused row holds the missing number.
+        let skip_past_refused = check_z_numbers(
+            "f",
+            &[
+                row(1, "ACK", Some(1)),
+                row(6, "REJECTED", Some(2)),
+                row(7, "ACK", Some(3)),
+            ],
+        );
+        assert!(
+            skip_past_refused.is_err(),
+            "a refused Z's number skipped by the retry"
+        );
+        let repeat = check_z_numbers("f", &[row(3, "ACK", Some(2)), row(9, "SENT", Some(2))]);
+        assert!(repeat.is_err(), "a repeated number");
+        let unnumbered = check_z_numbers("f", &[row(3, "ACK", None)]);
+        assert!(unnumbered.is_err(), "an issued Z without a number");
+    }
+
+    #[test]
+    fn z_turnover_is_the_receipts_totals_net_of_change() {
+        let receipts = vec![
+            (
+                "SELL".to_string(),
+                r#"{"items":[],"payments":[{"name":"Cash","sum_kop":20000,"type_code":"0","rm":5000}]}"#.to_string(),
+                Some(15000),
+            ),
+            (
+                "RETURN".to_string(),
+                r#"{"items":[],"payments":[{"name":"Cash","sum_kop":4000,"type_code":"0"}]}"#
+                    .to_string(),
+                Some(4000),
+            ),
+            (
+                "SELL".to_string(),
+                r#"{"items":[],"payments":[]}"#.to_string(),
+                Some(999),
+            ),
+        ];
+        let net = r#"{"payments":[{"name":"Cash","sum_in_kop":15000,"sum_out_kop":4000,"type_code":"0"}],"sell_count":2,"return_count":1}"#;
+        check_z_turnover("z", net, &receipts).expect("forms net of change = turnover");
+        // E30: the cash form summed gross (20000) exceeds the turnover (15000).
+        let gross = r#"{"payments":[{"name":"Cash","sum_in_kop":20000,"sum_out_kop":4000,"type_code":"0"}],"sell_count":2,"return_count":1}"#;
+        let msg = check_z_turnover("z", gross, &receipts)
+            .expect_err("gross Z")
+            .0;
+        assert!(msg.contains("forms = turnover"), "{msg}");
     }
 
     #[test]

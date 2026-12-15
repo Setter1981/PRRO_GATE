@@ -10,12 +10,20 @@
 //!              − Σ(EPZ-out)       ← 0 until L4/EPZ wired (stays fail-closed)
 //! ```
 //!
-//! ## Carry semantics (default, operator decision 2026-07-10)
-//! At SHIFT_OPEN: `opening_cash = prior shift's cash_balance_kop` (carry-over),
-//! or 0 for the FN's first shift.
-//! At SHIFT_CLOSE: `closing_cash = cash_on_hand` is persisted in
+//! ## Opening of a shift — a per-register setting (operator decision 2026-12-14)
+//! At SHIFT_OPEN the register's mode (`cash_carry_settings`, migration 052; no row = RESET)
+//! decides the opening ([`opening_for_new_shift`]), and the mode is recorded on the shift
+//! (`shifts.opening_cash_mode`):
+//! - **RESET** (the default, like WebCheck `Nal()`): `opening_cash = 0` — the drawer is the
+//!   shift's own cash; the morning float is a service deposit.
+//! - **CARRY** (operator decision 2026-07-10, the only behaviour before 052):
+//!   `opening_cash = prior shift's cash_balance_kop` (carry-over), or 0 for the FN's first shift.
+//!
+//! At SHIFT_CLOSE (in both modes): `closing_cash = cash_on_hand` is persisted in
 //! `shifts.cash_balance_kop` (overwrites the row so it holds the CLOSING value,
-//! which becomes the NEXT shift's opening carry).
+//! which a CARRY-mode open takes as its opening).  Every reader of the drawer (X / Z, the
+//! cash-out guards, the admin pages) derives it from the stored opening, so it follows the
+//! mode with no reader of its own.
 //!
 //! ## Cash identification — D1 frozen-invariant (type_code == "0")
 //! Cash = stored `type_code == "0"` in `fiscal_documents.payload_json` payments.
@@ -46,6 +54,7 @@
 //! write-tx.
 
 use crate::db::models::ids::ShiftId;
+use crate::db::repositories::cash_carry_settings::{self, CashCarryMode};
 use crate::db::repositories::fiscal_documents::counted_in_turnover;
 use crate::db::tx::WriteTxConn;
 use crate::db::types::DbShiftId;
@@ -102,6 +111,27 @@ pub fn derive_cash_on_hand(
 struct StoredPayment {
     type_code: String,
     sum_kop: i64,
+    /// The change given from this cash leg (absent when none).
+    #[serde(default)]
+    rm: Option<i64>,
+}
+
+impl StoredPayment {
+    /// What the leg left in (or took from) the drawer: what was handed over less the
+    /// change given from it.
+    ///
+    /// A corrupt change (below zero, or above what was handed over — the converter never
+    /// writes one) settles 0: the leg is NOT counted, exactly as a negative stored sum is not
+    /// (both readers count only `> 0`).  Safe because the Z refuses such a shift as
+    /// `LEDGER_CORRUPTION` (`convert.rs`, `CorruptStoredChange`), so the number never closes a
+    /// shift; until then a lower drawer only makes the cash-out guards stricter.
+    fn settled_kop(&self) -> i64 {
+        match self.rm {
+            None => self.sum_kop,
+            Some(rm) if (0..=self.sum_kop).contains(&rm) => self.sum_kop - rm,
+            Some(_) => 0,
+        }
+    }
 }
 
 #[derive(serde::Deserialize)]
@@ -156,11 +186,13 @@ pub async fn aggregate_shift_cash(
             continue; // malformed payload: skip; invariant_scan will catch it
         };
         for p in parsed.payments {
-            // type_code "0" = a cash-class payment form (form 1, and any further form marked cash)
-            if p.type_code == "0" && p.sum_kop > 0 {
+            // type_code "0" = a cash-class payment form (form 1, and any further form marked
+            // cash), counted net of the change given from it.
+            let settled = p.settled_kop();
+            if p.type_code == "0" && settled > 0 {
                 match doc_type {
-                    DocType::Sell => cash_sell = cash_sell.saturating_add(p.sum_kop),
-                    DocType::Return => cash_return = cash_return.saturating_add(p.sum_kop),
+                    DocType::Sell => cash_sell = cash_sell.saturating_add(settled),
+                    DocType::Return => cash_return = cash_return.saturating_add(settled),
                     _ => {}
                 }
             }
@@ -312,10 +344,12 @@ pub async fn aggregate_shift_cash_tx(
             _ => continue,
         };
         for p in parsed.payments {
-            if p.type_code == "0" && p.sum_kop > 0 {
+            // Net of the change given from the leg — the same as `aggregate_shift_cash`.
+            let settled = p.settled_kop();
+            if p.type_code == "0" && settled > 0 {
                 match doc_type {
-                    DocType::Sell => cash_sell = cash_sell.saturating_add(p.sum_kop),
-                    DocType::Return => cash_return = cash_return.saturating_add(p.sum_kop),
+                    DocType::Sell => cash_sell = cash_sell.saturating_add(settled),
+                    DocType::Return => cash_return = cash_return.saturating_add(settled),
                     _ => {}
                 }
             }
@@ -414,11 +448,17 @@ pub async fn opening_carry_for_fn(pool: &SqlitePool, fiscal_number: &str) -> sql
         // production never writes it (no INSERT lists it, no `UPDATE … SET serial`
         // exists), so every prod row has serial = NULL and the former
         // `ORDER BY serial DESC` was a TOTAL TIE that returned an arbitrary — in
-        // practice the OLDEST — closed shift.  `closed_at` IS written, atomically with
-        // `state = 'CLOSED'` (shifts.rs, the sole site binding `ShiftState::Closed`), so
-        // it is non-NULL for every CLOSED row; `rowid` breaks the residual tie because
-        // `CURRENT_TIMESTAMP` is only second-granular and two shifts can close inside
-        // one second.  Together they are a total order.
+        // practice the OLDEST — closed shift.  `closed_at` is NOT written on a normal
+        // close: the shift transition-service CAS (`shifts::transition_state`) sets only
+        // `state`, and the one statement that stamps `closed_at` is the senior-cashier
+        // close seam (`shifts::senior_cashier_close_shift_with_audit`), which has no
+        // production caller.  So in production every CLOSED row has `closed_at = NULL`
+        // and the order is decided by `rowid` — the shift rows' creation order, which is
+        // their close order because a register holds at most one unclosed shift at a time
+        // (`ux_shifts_one_open_per_fn`, and a new shift is created only from a CLOSED
+        // projection).  Should the senior seam ever get a production caller, its stamped
+        // row would sort ahead of every NULL row here (SQLite orders NULL lowest) — this
+        // order must be revisited then.
         "SELECT cash_balance_kop FROM shifts \
              WHERE fiscal_number = ? AND state = 'CLOSED' \
              ORDER BY closed_at DESC, rowid DESC LIMIT 1",
@@ -427,6 +467,22 @@ pub async fn opening_carry_for_fn(pool: &SqlitePool, fiscal_number: &str) -> sql
     .fetch_optional(pool)
     .await?
     .unwrap_or(0))
+}
+
+/// The opening drawer of a NEW shift being opened on `fiscal_number`, and the register's mode
+/// it was decided by (operator decision 2026-12-14): RESET → 0; CARRY → [`opening_carry_for_fn`].
+/// The caller records both on the shift row (`transition::create_shift_in_mode_tx`), so the
+/// invariant scan re-derives the opening under the mode in force WHEN the shift opened — a later
+/// change of the setting applies from the next shift open only.
+///
+/// Pure main-pool reads, called BEFORE the write-tx (invariant #1).
+pub async fn opening_for_new_shift(
+    pool: &SqlitePool,
+    fiscal_number: &str,
+) -> sqlx::Result<(i64, CashCarryMode)> {
+    let mode = cash_carry_settings::get(pool, fiscal_number).await?;
+    let carried_kop = opening_carry_for_fn(pool, fiscal_number).await?;
+    Ok((mode.opening_kop(carried_kop), mode))
 }
 
 /// Compute current cash-on-hand for `fiscal_number`'s open shift.
@@ -466,12 +522,19 @@ pub async fn cash_on_hand_for_fn(pool: &SqlitePool, fiscal_number: &str) -> sqlx
 /// Re-derive the opening anchor of the CURRENT open shift from the journal.
 ///
 /// Algorithm:
-///  1. Walk closed shifts for `fiscal_number` in serial order.
-///  2. Re-derive each shift's closing cash from its docs (using the stored
-///     `cash_balance_kop` as that shift's opening anchor).
-///  3. The carry after all closed shifts = what the open shift's opening
-///     SHOULD be.
+///  1. Walk closed shifts for `fiscal_number` in close order.
+///  2. Re-derive each shift's opening under the mode it was opened in
+///     (`shifts.opening_cash_mode`, migration 052 — [`CashCarryMode::opening_kop`]: CARRY → the
+///     carry so far, RESET → 0), and its closing cash from that opening and its docs.
+///  3. The open shift's opening SHOULD be its own mode's opening after the last closed
+///     shift's closing (the carry).
 ///  4. Return `Some((re_derived, stored))` so the caller can detect drift.
+///
+/// The mode is read from each shift, not from the register's setting: a change of the setting
+/// applies from the next shift open, so every shift is judged by the mode in force WHEN IT
+/// OPENED.  The stored opening cannot stand in for it — once the shift closes its row holds the
+/// closing drawer, and an inferred "it is 0, so it was reset" would excuse exactly the drift this
+/// check exists to report (a carry-mode open written as 0).
 ///
 /// Returns `None` if there is no current open shift.
 ///
@@ -481,15 +544,15 @@ pub async fn reconcile_opening_anchor(
     pool: &SqlitePool,
     fiscal_number: &str,
 ) -> sqlx::Result<Option<(i64, i64)>> {
-    // Find the current open shift and its stored opening.
-    let open_shift: Option<(Vec<u8>, i64)> = sqlx::query_as(
+    // Find the current open shift, its stored opening and the mode it was opened in.
+    let open_shift: Option<(Vec<u8>, i64, String)> = sqlx::query_as(
         // bd PRRO_GATE-seb: no ordering needed — these states are a subset of the
         // partial UNIQUE index `ux_shifts_one_open_per_fn(fiscal_number) WHERE state IN
         // (CREATED, OPENING, OPENED_LOCAL_PENDING_DRAIN, OPENED,
         // CLOSING_LOCAL_PENDING_DRAIN, CLOSING)`, so AT MOST ONE row can match and
         // `LIMIT 1` is deterministic.  The former `ORDER BY serial DESC` was phantom
         // (serial is NULL in production).
-        "SELECT shift_id, cash_balance_kop \
+        "SELECT shift_id, cash_balance_kop, opening_cash_mode \
          FROM shifts \
          WHERE fiscal_number = ? \
            AND state NOT IN ('CLOSED','REQUIRES_MANUAL_RECONCILIATION','ERROR','CREATED') \
@@ -499,13 +562,13 @@ pub async fn reconcile_opening_anchor(
     .fetch_optional(pool)
     .await?;
 
-    let Some((_, stored_opening)) = open_shift else {
+    let Some((_, stored_opening, open_mode)) = open_shift else {
         return Ok(None);
     };
 
-    // Walk closed shifts in serial order to accumulate carry.
-    let closed: Vec<(Vec<u8>,)> = sqlx::query_as(
-        "SELECT shift_id FROM shifts \
+    // Walk closed shifts in close order to accumulate carry.
+    let closed: Vec<(Vec<u8>, String)> = sqlx::query_as(
+        "SELECT shift_id, opening_cash_mode FROM shifts \
          WHERE fiscal_number = ? AND state = 'CLOSED' \
          ORDER BY closed_at ASC, rowid ASC",
     )
@@ -514,16 +577,26 @@ pub async fn reconcile_opening_anchor(
     .await?;
 
     let mut carry: i64 = 0;
-    for (shift_id_bytes,) in closed {
+    for (shift_id_bytes, mode) in closed {
         let arr: [u8; 16] = shift_id_bytes
             .try_into()
             .map_err(|_| sqlx::Error::Decode("shift_id not 16 bytes".into()))?;
         let shift_id = ShiftId::from_bytes(arr);
         let (sell, ret, svc_in, svc_out, epz_out) =
             aggregate_shift_cash(pool, fiscal_number, shift_id).await?;
-        // carry-in = the prior carry (opening of this shift); carry-out = closing.
-        carry = derive_cash_on_hand(carry, sell, ret, svc_in, svc_out, epz_out);
+        // opening = the prior carry under this shift's own mode; carry-out = closing.
+        let opening = opening_cash_mode(&mode)?.opening_kop(carry);
+        carry = derive_cash_on_hand(opening, sell, ret, svc_in, svc_out, epz_out);
     }
 
-    Ok(Some((carry, stored_opening)))
+    Ok(Some((
+        opening_cash_mode(&open_mode)?.opening_kop(carry),
+        stored_opening,
+    )))
+}
+
+/// A shift's stored `opening_cash_mode` (the column's CHECK admits only the two values).
+fn opening_cash_mode(stored: &str) -> sqlx::Result<CashCarryMode> {
+    CashCarryMode::from_db_str(stored)
+        .ok_or_else(|| sqlx::Error::Decode(format!("shifts.opening_cash_mode {stored:?}").into()))
 }

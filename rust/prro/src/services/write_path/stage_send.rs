@@ -91,8 +91,10 @@ use crate::db::types::DbDocumentId;
 use crate::services::shift::transition;
 use crate::services::write_path::signer_guard::{self, SignerCashierMismatch};
 use crate::transports::dps::channel::DpsChannel;
-use crate::transports::dps::dto::{CheckEnvelope, DpsCheckType};
+use crate::transports::dps::dto::{CheckAck, CheckEnvelope, DpsCheckType};
 use crate::transports::dps::error::DpsError;
+
+use crate::db::repositories::delivery_reservation::{ResendPermit, ResendRefused, ReservationId};
 
 use super::error_routing::{
     route_dps_error, AuditEvent, ProbeHint, ProbeReason, RetryClass, RoutingDecision, WireDecision,
@@ -1488,10 +1490,9 @@ pub async fn run(
 /// lease and is the ONLY path that propagates an error (fail-closed) — every
 /// reachable non-Applied outcome returns `Ok` (no rollback).
 ///
-/// `closing_cash_kop` — when `to == Closed`, the computed closing cash-on-hand
-/// to persist in `shifts.cash_balance_kop` (L0 carry anchor for the next shift).
-/// For all other transitions this value is ignored (`None` is fine; `Some(0)` also safe).
-#[allow(clippy::too_many_arguments)]
+/// The closing cash of edge 10 (L0 carry anchor for the next shift) is persisted
+/// by the transition service itself, in this envelope, on every close by a
+/// closing document (`transition::apply_shift_transition`) — not here.
 pub(crate) async fn confirm_shift_edge(
     tx: &mut crate::db::tx::WriteTxConn<'_>,
     fiscal_number: &str,
@@ -1500,7 +1501,6 @@ pub(crate) async fn confirm_shift_edge(
     from: ShiftState,
     to: ShiftState,
     edge: &str,
-    closing_cash_kop: Option<i64>,
 ) -> anyhow::Result<()> {
     // `shift_id == None` on an online SHIFT_OPEN / Z / SHIFT_CLOSE is
     // impossible after piece 3 (edge 1/8 bind it at acquire).  Fail closed —
@@ -1518,17 +1518,9 @@ pub(crate) async fn confirm_shift_edge(
         return Ok(());
     };
     match transition::apply_shift_transition(tx, fiscal_number, shift_id, from, to).await? {
-        shifts::TransitionOutcome::Applied => {
-            // L0 — persist closing cash at the CLOSE edge (Closing → Closed or
-            // ClosingLocalPendingDrain → Closed), atomically in this envelope
-            // (invariant #2).  The value becomes the next shift's opening carry.
-            if to == ShiftState::Closed {
-                if let Some(kop) = closing_cash_kop {
-                    shifts::update_cash_balance_tx(tx, shift_id, kop).await?;
-                }
-            }
-            Ok(())
-        }
+        // L0 — the closing cash of the CLOSE edge was persisted by the transition
+        // service in this envelope (the next shift's opening carry).
+        shifts::TransitionOutcome::Applied => Ok(()),
         shifts::TransitionOutcome::Conflict { observed } if observed == to => {
             // Benign idempotent no-op — the shift is already at the target.
             // Unreachable by trace: this block runs on a FRESH `Sending → Sent`
@@ -1972,6 +1964,15 @@ async fn run_one_attempt(
     // Build the TARGET record arguments (classify axes + the lossless evidence discriminant + the
     // classifier). `record_outcome` persists these — the DURABLE authority.
     let (disc, outcome, classified) = build_record_args(&obs).map_err(StageSendError::Internal)?;
+    // The send never left (the transport-minted `NoResponse{LocalHandshakeFailure}`): read
+    // before `disc` moves into the record; see the apply below.
+    let never_left_evidence = {
+        let cols = disc.to_columns();
+        crate::db::repositories::delivery_reservation::is_never_left_evidence(
+            Some(cols.kind),
+            cols.text.as_deref(),
+        )
+    };
     // The demoted `route_dps_error` — the diagnostic overlay. Consulted by `wire_decision_from` ONLY to
     // preserve a wrapper-side bug's CRITICAL WrapperBug decision on the collapsed `NoResponse` leaf
     // (evidence + `WireDiagnostics` cannot rebuild `Internal`/`NotFound`/`QueryNotSupported`/
@@ -2022,12 +2023,462 @@ async fn run_one_attempt(
         },
     }
 
+    // A send that never left: the reservation's certainty says SUBMITTED_UNKNOWN; the
+    // transport-minted evidence proves the request was never written; the apply acted on the
+    // evidence and ABORTED the document (online sale / return / service cash —
+    // `delivery_reservation::never_left_abortable`), without stopping the register. Report the
+    // durable truth: the routed target is `Aborted`, which the write path answers by serving the
+    // same request again offline. Any other document of this evidence stays held, as before.
+    let decision = match decision {
+        WireDecision::Routed(d) if never_left_evidence => {
+            let state = fd::state_by_document_id(pool, doc)
+                .await
+                .map_err(|e| StageSendError::Internal(anyhow::Error::new(e)))?;
+            if state == Some(DocState::Aborted) {
+                WireDecision::Routed(RoutingDecision {
+                    target_state: DocState::Aborted,
+                    ..d
+                })
+            } else {
+                WireDecision::Routed(d)
+            }
+        }
+        other => other,
+    };
+
     // The returned outcome is derived from the TARGET decision (FIX-B2), not the raw legacy.
     Ok(stage_send_outcome_from(
         decision,
         attempt_no,
         wire_forensics.as_ref(),
     ))
+}
+
+// ─── Slice E1a — send a held document's stored bytes again ──────────
+
+/// What one resend of a held document came to (slice E1a, [`resend_held`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResendVerdict {
+    /// No wire call: the document has used its wire attempts (the first send included).
+    AttemptsSpent { used: i64 },
+    /// No wire call, nothing recorded: the previous attempt may still be in flight at the tax
+    /// service; the next pass after `wait_secs` may resend.
+    TooSoon { wait_secs: i64 },
+    /// No wire call: the permit (or what it is built from) was refused — `why` says which.
+    NotPermitted { why: String },
+    /// The tax service took the resend and answered with its id.
+    Accepted { server_fiscal_no: String },
+    /// `-12` whose `store` names the held document's OWN content hash: the tax service already holds
+    /// the document. NOT an acceptance — the fiscal number must still come from `lastChk`.
+    AlreadyHeld,
+    /// No answer came back (transport failure, timeout, `-4`, undecodable, …): nothing learnt.
+    Unanswered { detail: String },
+    /// An answer that is neither an id nor our own `-12`: another refusal code, a `-12` naming
+    /// another hash or none readable, or an OK without an id. The hold stays.
+    Refused { code: Option<i32>, detail: String },
+}
+
+impl ResendVerdict {
+    fn as_str(&self) -> &'static str {
+        match self {
+            Self::AttemptsSpent { .. } => "AttemptsSpent",
+            Self::TooSoon { .. } => "TooSoon",
+            Self::NotPermitted { .. } => "NotPermitted",
+            Self::Accepted { .. } => "Accepted",
+            Self::AlreadyHeld => "AlreadyHeld",
+            Self::Unanswered { .. } => "Unanswered",
+            Self::Refused { .. } => "Refused",
+        }
+    }
+}
+
+/// The pure verdict over a resend's answer. `own` is the held document's `unsigned_xml_sha256`.
+///
+/// `AlreadyHeld` exactly when the answer is `Server { code: -12 }` and the existing parser
+/// ([`super::mac_recovery::regex_extract_store_hash`]) reads a `store` hash EQUAL to `own` — 32
+/// bytes, nothing looser. A `-12` without a readable `store`, or naming another hash, is `Refused`.
+pub fn resend_verdict(answer: &Result<CheckAck, DpsError>, own: &[u8; 32]) -> ResendVerdict {
+    match answer {
+        Ok(ack) if !ack.id.trim().is_empty() => ResendVerdict::Accepted {
+            server_fiscal_no: ack.id.clone(),
+        },
+        Ok(_) => ResendVerdict::Refused {
+            code: None,
+            detail: "answered OK without a fiscal number".to_string(),
+        },
+        Err(DpsError::Server { code: -12, message })
+            if super::mac_recovery::regex_extract_store_hash(message) == Some(*own) =>
+        {
+            ResendVerdict::AlreadyHeld
+        }
+        Err(e) => {
+            let (code, _kind, message) = extract_wire_forensics(e);
+            let detail = truncate_msg(&message);
+            match code {
+                Some(code) => ResendVerdict::Refused {
+                    code: Some(code),
+                    detail,
+                },
+                None => ResendVerdict::Unanswered { detail },
+            }
+        }
+    }
+}
+
+/// The `transport_trace` completion of a resend — the first send's classification
+/// ([`build_attempt_completion`] over the same decision the first send would take), existing
+/// `OutcomeKind` values only. An OK without an id is the first send's `OkButNoFiscalNumber` shape
+/// (`RETRYABLE_SERVER`, clean error fields, `ProbeRequired`): `OK` requires a fiscal number.
+fn resend_attempt_completion(
+    answer: &Result<CheckAck, DpsError>,
+    doc_type: DocType,
+    started: String,
+    finished: String,
+) -> AttemptCompletion {
+    match answer {
+        Ok(ack) if !ack.id.trim().is_empty() => build_attempt_completion(
+            &WireDecision::Sent {
+                server_fiscal_no: ack.id.clone(),
+            },
+            None,
+            started,
+            finished,
+        ),
+        Ok(_) => AttemptCompletion {
+            wire_call_started_at: started,
+            wire_call_finished_at: finished,
+            outcome_kind: OutcomeKind::RetryableServer,
+            server_fiscal_no: None,
+            server_status_code: None,
+            error_kind: None,
+            error_message: None,
+            retry_class: Some(RetryClass::ProbeRequired.as_str().to_string()),
+        },
+        Err(e) => {
+            let forensics = extract_wire_forensics(e);
+            let decision = WireDecision::Routed(route_dps_error(e, doc_type, true));
+            build_attempt_completion(&decision, Some(&forensics), started, finished)
+        }
+    }
+}
+
+/// What the resend's first transaction came to. Built once per resend and moved once out of the
+/// transaction, so the size of `Marked` costs nothing worth a box.
+#[allow(clippy::large_enum_variant)]
+enum ResendPre {
+    Marked {
+        permit: ResendPermit,
+        envelope: CheckEnvelope,
+        doc: DocumentId,
+        doc_type: DocType,
+        own: [u8; 32],
+        attempt_no: i32,
+        wire_attempt: i64,
+    },
+    Refused(ResendVerdict),
+}
+
+fn hex32(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Slice E1a — send a held document's SAME stored bytes again and return what came of it.
+///
+/// Caller: the held resolver ONLY (`held_resolution`, under the register's write lease; a
+/// structural pin holds it to one caller), and only when the tax service's latest check is the held
+/// document's predecessor. It never signs and never touches the document or the reservation:
+///   * **tx A** (`BEGIN IMMEDIATE`): the document's send inputs and its stored `SignedXml`, the
+///     envelope built from them exactly as the first send built it, the sealed permit
+///     (`delivery_reservation::authorize_resend`: resting transient hold, envelope hash equal to
+///     the first send's, online seed == `previous_hash`, attempts left), a `transport_trace` row
+///     (`is_probe = 0`, the same envelope hash) and `HELD_RESEND_INTENT`. A `BytesDiffer` refusal
+///     commits one CRITICAL `HELD_RESEND_BYTES_DIFFER` per hold instead, and nothing is sent;
+///   * **wire** — no transaction open: `submit::resubmit_held` (hash + binding guards again);
+///   * **tx B**: the trace row closed with the answer, and `HELD_RESEND_RESULT`.
+///
+/// A crash anywhere leaves the hold exactly as it was (the open trace row is closed by the boot
+/// orphan scanner and still counts as an attempt).
+pub(crate) async fn resend_held(
+    pool: &SqlitePool,
+    dps_channel: &dyn DpsChannel,
+    reservation_id: ReservationId,
+    max_wire_attempts: i64,
+    min_gap_secs: i64,
+) -> anyhow::Result<ResendVerdict> {
+    use crate::services::reconciliation::held_resolution::{
+        HELD_RESEND_BYTES_DIFFER_EVENT, HELD_RESEND_INTENT_EVENT, HELD_RESEND_RESULT_EVENT,
+        HELD_RESOLVER_ACTOR,
+    };
+    let reservation_hex = hex32(&reservation_id);
+
+    // ── tx A — permit + trace row + intent audit ──
+    let entity = reservation_hex.clone();
+    let pre = with_immediate(pool, move |tx| {
+        Box::pin(async move {
+            let doc_blob: Option<Vec<u8>> = sqlx::query_scalar(
+                "SELECT document_id FROM delivery_reservation WHERE reservation_id = ?",
+            )
+            .bind(&reservation_id[..])
+            .fetch_optional(&mut **tx)
+            .await?;
+            let Some(doc_blob) = doc_blob else {
+                return Ok::<_, anyhow::Error>(ResendPre::Refused(ResendVerdict::NotPermitted {
+                    why: "reservation not found".into(),
+                }));
+            };
+            let doc_arr: [u8; 16] = doc_blob
+                .as_slice()
+                .try_into()
+                .map_err(|_| anyhow::anyhow!("delivery_reservation.document_id != 16 bytes"))?;
+            let doc = DocumentId::from_bytes(doc_arr);
+            let Some(inputs) = fd::fetch_send_inputs_tx(tx, doc).await? else {
+                return Ok(ResendPre::Refused(ResendVerdict::NotPermitted {
+                    why: "document row missing".into(),
+                }));
+            };
+            let Some(own) = inputs
+                .unsigned_xml_sha256
+                .as_deref()
+                .and_then(|v| <[u8; 32]>::try_from(v).ok())
+            else {
+                return Ok(ResendPre::Refused(ResendVerdict::NotPermitted {
+                    why: "the document has no content hash".into(),
+                }));
+            };
+            // The bytes come ONLY from the stored signed file; nothing is signed here.
+            let Some(signed) = document_files::get_tx(tx, doc, DocumentFileKind::SignedXml).await?
+            else {
+                return Ok(ResendPre::Refused(ResendVerdict::NotPermitted {
+                    why: "the signed file is missing".into(),
+                }));
+            };
+            let envelope = match build_send_envelope(&inputs, signed) {
+                Ok(e) => e,
+                Err(e) => {
+                    return Ok(ResendPre::Refused(ResendVerdict::NotPermitted {
+                        why: format!("envelope not buildable: {e}"),
+                    }))
+                }
+            };
+            let envelope_hash = compute_envelope_hash(&envelope);
+            let permit = match crate::db::repositories::delivery_reservation::authorize_resend(
+                tx,
+                reservation_id,
+                &envelope_hash,
+                max_wire_attempts,
+                min_gap_secs,
+            )
+            .await
+            {
+                Ok(p) => p,
+                Err(ResendRefused::AttemptsSpent { used, .. }) => {
+                    return Ok(ResendPre::Refused(ResendVerdict::AttemptsSpent { used }))
+                }
+                Err(ResendRefused::TooSoon { wait_secs }) => {
+                    return Ok(ResendPre::Refused(ResendVerdict::TooSoon { wait_secs }))
+                }
+                Err(ResendRefused::BytesDiffer) => {
+                    // Different bytes for the same local number must never reach the wire; the
+                    // operator must know. Once per hold: the resolver asks every minute.
+                    let recorded: bool = sqlx::query_scalar(
+                        "SELECT EXISTS(SELECT 1 FROM audit_log \
+                         WHERE event_type = ? AND entity_id = ?)",
+                    )
+                    .bind(HELD_RESEND_BYTES_DIFFER_EVENT)
+                    .bind(&entity)
+                    .fetch_one(&mut **tx)
+                    .await?;
+                    if !recorded {
+                        let payload = serde_json::json!({
+                            "reservation_id": entity,
+                            "document_id": hex32(doc.as_bytes()),
+                            "lnd": inputs.lnd,
+                            "rebuilt_envelope_hash": hex32(&envelope_hash),
+                        })
+                        .to_string();
+                        audit_log::append_tx(
+                            tx,
+                            "delivery_reservation",
+                            &entity,
+                            HELD_RESEND_BYTES_DIFFER_EVENT,
+                            Severity::Critical,
+                            Some(HELD_RESOLVER_ACTOR),
+                            Some(&payload),
+                        )
+                        .await?;
+                    }
+                    return Ok(ResendPre::Refused(ResendVerdict::NotPermitted {
+                        why: ResendRefused::BytesDiffer.to_string(),
+                    }));
+                }
+                Err(ResendRefused::Db(e)) => return Err(anyhow::Error::new(e)),
+                Err(other) => {
+                    return Ok(ResendPre::Refused(ResendVerdict::NotPermitted {
+                        why: other.to_string(),
+                    }))
+                }
+            };
+            // The permit already recorded the attempt (its trace row) in this transaction.
+            let wire_attempt = permit.wire_attempt();
+            let attempt_no = permit.attempt_no();
+            let payload = serde_json::json!({
+                "reservation_id": entity,
+                "document_id": hex32(doc.as_bytes()),
+                "lnd": inputs.lnd,
+                "attempt_no": attempt_no,
+                "wire_attempt": wire_attempt,
+                "max_wire_attempts": max_wire_attempts,
+                "envelope_hash": hex32(&envelope_hash),
+            })
+            .to_string();
+            audit_log::append_tx(
+                tx,
+                "delivery_reservation",
+                &entity,
+                HELD_RESEND_INTENT_EVENT,
+                Severity::Warning,
+                Some(HELD_RESOLVER_ACTOR),
+                Some(&payload),
+            )
+            .await?;
+            Ok(ResendPre::Marked {
+                permit,
+                envelope,
+                doc,
+                doc_type: inputs.doc_type,
+                own,
+                attempt_no,
+                wire_attempt,
+            })
+        })
+    })
+    .await?;
+
+    let (permit, envelope, doc, doc_type, own, attempt_no, wire_attempt) = match pre {
+        ResendPre::Marked {
+            permit,
+            envelope,
+            doc,
+            doc_type,
+            own,
+            attempt_no,
+            wire_attempt,
+        } => (
+            permit,
+            envelope,
+            doc,
+            doc_type,
+            own,
+            attempt_no,
+            wire_attempt,
+        ),
+        ResendPre::Refused(verdict) => return Ok(verdict),
+    };
+
+    // ── wire — no transaction open (invariant #1) ──
+    let wire_call_started_at = now_db_format();
+    let answer = match super::submit::resubmit_held(
+        dps_channel,
+        &production_dps_binding(),
+        permit,
+        envelope,
+    )
+    .await
+    {
+        Ok(answer) => answer,
+        // Unreachable by construction (the envelope was just rebuilt and hash-checked in tx A; the
+        // binding is the fixed production one). Recorded like a wrapper-side failure: no I/O
+        // happened, the attempt row is closed, the hold stays.
+        Err(refused) => Err(DpsError::Internal(format!(
+            "the resend door refused before any I/O: {refused:?}"
+        ))),
+    };
+    let wire_call_finished_at = now_db_format();
+    let verdict = resend_verdict(&answer, &own);
+
+    // ── tx B — close the trace row + result audit ──
+    let completion = resend_attempt_completion(
+        &answer,
+        doc_type,
+        wire_call_started_at,
+        wire_call_finished_at,
+    );
+    let store = match &answer {
+        Err(DpsError::Server { code: -12, message }) => {
+            super::mac_recovery::regex_extract_store_hash(message).map(|h| hex32(&h))
+        }
+        _ => None,
+    };
+    let (code, server_fiscal_no, text) = match &verdict {
+        ResendVerdict::Accepted { server_fiscal_no } => {
+            (None, Some(server_fiscal_no.clone()), None)
+        }
+        ResendVerdict::Refused { code, detail } => (*code, None, Some(detail.clone())),
+        ResendVerdict::Unanswered { detail } => (None, None, Some(detail.clone())),
+        _ => (completion.server_status_code, None, None),
+    };
+    // A `-12` naming a tip that is NOT ours: the tax service's chain ends somewhere we do not know.
+    let foreign_tip = store.is_some() && !matches!(verdict, ResendVerdict::AlreadyHeld);
+    let severity = match &verdict {
+        ResendVerdict::Accepted { .. } | ResendVerdict::AlreadyHeld => Severity::Info,
+        _ if foreign_tip => Severity::Critical,
+        _ => Severity::Warning,
+    };
+    let accepted_id = match &verdict {
+        ResendVerdict::Accepted { server_fiscal_no } => Some(server_fiscal_no.clone()),
+        _ => None,
+    };
+    let payload = serde_json::json!({
+        "reservation_id": reservation_hex,
+        "document_id": hex32(doc.as_bytes()),
+        "attempt_no": attempt_no,
+        "wire_attempt": wire_attempt,
+        "verdict": verdict.as_str(),
+        "server_fiscal_no": server_fiscal_no,
+        "code": code,
+        "store": store,
+        "text": text,
+    })
+    .to_string();
+    let reservation_hex_for_log = reservation_hex.clone();
+    with_immediate(pool, move |tx| {
+        Box::pin(async move {
+            let rows = transport_trace::complete_tx(tx, doc, attempt_no, completion).await?;
+            if rows == 0 {
+                return Err(anyhow::Error::new(StageSendError::TraceMissingAtComplete {
+                    document_id: doc,
+                    attempt_no,
+                }));
+            }
+            audit_log::append_tx(
+                tx,
+                "delivery_reservation",
+                &reservation_hex,
+                HELD_RESEND_RESULT_EVENT,
+                severity,
+                Some(HELD_RESOLVER_ACTOR),
+                Some(&payload),
+            )
+            .await?;
+            Ok::<_, anyhow::Error>(())
+        })
+    })
+    .await
+    .inspect_err(|e| {
+        // The tax service's id must not be lost with the failed write: the hold stays and the next
+        // pass reads it from `lastChk`, but the log keeps it for the operator meanwhile.
+        if let Some(id) = &accepted_id {
+            tracing::error!(
+                target: "prro::services::write_path::stage_send",
+                reservation_id = %reservation_hex_for_log,
+                server_fiscal_no = %id,
+                error = %e,
+                "held resend ACCEPTED by the tax service, but recording the answer failed"
+            );
+        }
+    })?;
+
+    Ok(verdict)
 }
 
 // ─── Unit tests for the pure surface ─────────────────────────────────

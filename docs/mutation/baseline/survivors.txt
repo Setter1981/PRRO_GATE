@@ -175,3 +175,12 @@ prro/src/update/state.rs:229:5: replace sync_dir_of with ()
 prro/src/services/print_view.rs:888:9: replace || with && in sections
 prro/src/services/print_view.rs:888:44: replace || with && in sections
 prro/src/cashier_keys.rs:581:46: replace < with <= in switch_all_due
+prro/src/db/repositories/delivery_reservation.rs:677:9: replace ResendPermit::document_id -> DocumentId with Default::default()
+prro/src/services/cash_ledger.rs:183:46: replace > with >= in aggregate_shift_cash
+prro/src/services/cash_ledger.rs:340:46: replace > with >= in aggregate_shift_cash_tx
+prro/src/db/repositories/fiscal_documents.rs:1005:20: replace match guard o.state == DocState::Aborted with true in terminal_outcome_by_request_id
+prro/src/services/write_path/inline.rs:1995:24: replace match guard outcome.document_state == DocState::OfflineLocalAck with false in reissue_never_left
+prro/src/services/write_path/inline.rs:1995:24: replace match guard outcome.document_state == DocState::OfflineLocalAck with true in reissue_never_left
+prro/src/services/write_path/inline.rs:1995:47: replace == with != in reissue_never_left
+prro/src/services/write_path/inline.rs:2084:8: delete ! in close_reissued
+prro/src/services/write_path/stage_send.rs:2033:36: replace match guard never_left_evidence with true in run_one_attempt

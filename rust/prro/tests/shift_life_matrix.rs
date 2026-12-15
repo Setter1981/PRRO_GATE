@@ -1325,6 +1325,16 @@ async fn matrix_s7_multi_shift_reopen_sequence() {
 #[tokio::test]
 async fn matrix_s8_cross_shift_cash_carryover() {
     let (app, _dps, wp) = fresh_harness(&[FN]).await;
+    // Migration 052 (operator decision 2026-12-14): the carry-over is a register's setting whose
+    // default is RESET (a new shift opens with 0, like WebCheck). S8 pins the CARRY.
+    prro::admin_w4_z0::set_cash_carry_by(
+        app.db(),
+        FN,
+        prro::db::repositories::cash_carry_settings::CashCarryMode::Carry,
+        None,
+    )
+    .await
+    .expect("S8: the register carries its drawer");
 
     // ── shift 1: open + two CASH sells (even seeds) → drawer accumulates ──
     let (st, _) = drive_ingress(&app, &*wp, FN, &simple_body(FN, "SHIFT_OPEN", "s8-OPEN-1")).await;

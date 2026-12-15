@@ -26,7 +26,10 @@
 //! **The numbers shown are the ledger's.** The result is read back from `fiscal_documents` —
 //! local number, fiscal number or offline code, total — never the form's own arithmetic.
 //!
-//! Printing is not done here (operator ruling 2026-12-09): the console fiscalizes only.
+//! **Printing** (receipt printing slice B1): the console itself prints nothing — its result
+//! links to the print page (`admin_ui::print`) of the document it issued (or of the X report);
+//! with the register's `console_auto_print` setting on, that link carries `auto=1` (the page
+//! prints on load). The page is read-only: following the link changes nothing.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -51,10 +54,11 @@ use crate::db::repositories::register_views::{self, DocumentView};
 use crate::db::repositories::ui_credentials::UiRole;
 use crate::db::repositories::{
     audit_log, cashier_roles, driver_tax_mapping, fiscal_number_config, node_state, operators,
+    print_settings,
 };
 use crate::runtime::ingress::dto::{
-    CanonicalCommand, CanonicalPayment, CommandType, FiscalLine, PaymentKind, ReceiptDirection,
-    ReceiptPayload, Totals, SCHEMA_VERSION,
+    CanonicalCommand, CanonicalErrorResponse, CanonicalPayment, CommandType, FiscalLine,
+    PaymentKind, ReceiptDirection, ReceiptPayload, Totals, SCHEMA_VERSION,
 };
 use crate::runtime::ingress::handler::{handle_command, IngressBody};
 use crate::runtime::ingress::seam::WritePathEntry;
@@ -252,7 +256,10 @@ fn parse_sale_line(
     let qty = field(form, &format!("qty_{i}"));
     let uktzed = field(form, &format!("uktzed_{i}"));
     let stamps = field(form, &format!("stamps_{i}"));
-    if [name, code, price, uktzed, stamps]
+    // The item's barcode goes as typed (trimmed): the ingress takes any text for it (no rule
+    // of its own), so neither does the form.
+    let barcode = field(form, &format!("barcode_{i}"));
+    if [name, code, price, uktzed, stamps, barcode]
         .iter()
         .all(|s| s.is_empty())
     {
@@ -306,7 +313,7 @@ fn parse_sale_line(
         article_code: Some(code_for(name, typed_code, recent)),
         discount: None,
         excise_stamps: stamps,
-        barcode: None,
+        barcode: (!barcode.is_empty()).then(|| barcode.to_string()),
     }))
 }
 
@@ -339,6 +346,36 @@ fn chosen_payment(
         .filter(|p| ctx.pay_forms.iter().any(|f| f.0 == *p))
         .and_then(|p| payment(p, amount_kop))
         .ok_or_else(|| "Оберіть форму оплати.".to_string())
+}
+
+/// What a sale's payment leg carries: the total, or — for a cash form with «Отримано
+/// готівкою» filled — what the customer handed over (the write path derives the change from
+/// it). The field is ignored for a non-cash form. Less than the total is refused here: an
+/// ordinary typo, not worth a trip to the write path.
+fn sale_leg_amount(
+    form: &HashMap<String, String>,
+    ctx: &ConsoleCtx,
+    total: u64,
+) -> Result<u64, String> {
+    let received = field(form, "received");
+    let cash = field(form, "pay")
+        .parse::<i64>()
+        .ok()
+        .and_then(|p| ctx.pay_forms.iter().find(|f| f.0 == p))
+        .is_some_and(|f| f.2);
+    if !cash || received.is_empty() {
+        return Ok(total);
+    }
+    let received = parse_fixed(received, 2).ok_or_else(|| {
+        "Отримано готівкою — сума в гривнях, наприклад 500 або 120,50.".to_string()
+    })?;
+    if received < total {
+        return Err(format!(
+            "Отримано готівкою менше, ніж сума чека ({}).",
+            money(i64::try_from(total).unwrap_or(i64::MAX))
+        ));
+    }
+    Ok(received)
 }
 
 /// An item of a stored sale (the converted payload `fiscal_documents.payload_json` holds).
@@ -511,7 +548,8 @@ async fn build_payload(
                 return Err("Додайте хоча б один товар.".into());
             }
             let total = total_of(&p.goods)?;
-            p.payments.push(chosen_payment(form, ctx, total)?);
+            let paid = sale_leg_amount(form, ctx, total)?;
+            p.payments.push(chosen_payment(form, ctx, paid)?);
             p.totals.sale_kopecks = total;
         }
         ConsoleOp::Return => {
@@ -579,6 +617,7 @@ struct RecentGood {
     price_kop: i64,
     group: Option<i64>,
     uktzed: Option<String>,
+    barcode: Option<String>,
 }
 
 /// What the console needs for one register.
@@ -745,6 +784,7 @@ async fn recent_goods(st: &AdminUiState, fiscal_number: &str) -> Vec<RecentGood>
                 price_kop: it.price_kop,
                 group: it.tax_group_1,
                 uktzed: it.uktzed,
+                barcode: it.barcode,
             });
         }
     }
@@ -866,7 +906,7 @@ fn sale_form(
     s.push_str(
         "<div class=\"table-wrap wide\"><table><thead><tr><th>Назва</th>\
          <th>Код</th><th>Ціна, грн</th><th>Кількість</th><th>Податкова група</th><th>УКТЗЕД</th>\
-         <th>Акцизні марки (одна на одиницю)</th></tr></thead><tbody>",
+         <th>Штрихкод</th><th>Акцизні марки (одна на одиницю)</th></tr></thead><tbody>",
     );
     for i in 0..SALE_LINES {
         let group = field(posted, &format!("group_{i}")).parse().ok();
@@ -877,6 +917,7 @@ fn sale_form(
              <td><input name=\"qty_{i}\" inputmode=\"decimal\" size=\"5\" value=\"{}\"></td>\
              <td>{}</td>\
              <td><input name=\"uktzed_{i}\" inputmode=\"numeric\" size=\"10\" value=\"{}\"></td>\
+             <td><input name=\"barcode_{i}\" size=\"14\" value=\"{}\"></td>\
              <td><input name=\"stamps_{i}\" value=\"{}\"></td></tr>",
             v(format!("name_{i}")),
             v(format!("code_{i}")),
@@ -884,18 +925,34 @@ fn sale_form(
             v(format!("qty_{i}")),
             tax_select(ctx, &format!("group_{i}"), group),
             v(format!("uktzed_{i}")),
+            v(format!("barcode_{i}")),
             v(format!("stamps_{i}")),
         ));
     }
     s.push_str("</tbody></table></div>");
     s.push_str(&pay_select(ctx, field(posted, "pay").parse().ok(), "sale"));
+    let has_cash = ctx.pay_forms.iter().any(|f| f.2);
+    if has_cash {
+        s.push_str(&format!(
+            "<div><label for=\"rcv-sale\">Отримано готівкою, грн</label><input id=\"rcv-sale\" \
+             name=\"received\" inputmode=\"decimal\" size=\"8\" value=\"{}\"></div>",
+            v("received".to_string())
+        ));
+    }
     s.push_str(&who_fields(ctx, cashier, "sale"));
     s.push_str("<div><button type=\"submit\">Видати чек</button></div></form>");
     s.push_str(
         "<p class=\"small\">Кількість порожня — 1. Код порожній — береться код цього товару з \
          нещодавнього чека, інакше складається з назви. Суму чека рахує шлюз так само, як для \
-         касової програми.</p>",
+         касової програми.",
     );
+    if has_cash {
+        s.push_str(
+            " «Отримано готівкою» — скільки дав покупець, якщо платить готівкою: решту рахує \
+             шлюз. Порожнє — без решти; для безготівкової оплати не враховується.",
+        );
+    }
+    s.push_str("</p>");
     if !ctx.recent.is_empty() {
         s.push_str("<datalist id=\"recent-goods\">");
         for g in &ctx.recent {
@@ -1033,10 +1090,14 @@ async fn render(
         Ok(None) => body.push_str("<p class=\"small\">Каса ще не має робочого стану.</p>"),
         Err(e) => return internal_error("node_state", &e),
     }
-    body.push_str(
+    body.push_str(&format!(
         "<p class=\"small\">Для роботи, коли касова програма не відповідає. Документи йдуть тим \
-         самим шляхом і за тими самими правилами, що й запити касової програми; друку тут немає.</p>",
-    );
+         самим шляхом і за тими самими правилами, що й запити касової програми.</p>\
+         <p class=\"small\" id=\"print-menu\">Друк: \
+         <a href=\"/kasa/{f}/druk/ostannii\" target=\"_blank\">останній чек</a> · \
+         <a href=\"/kasa/{f}/druk/ostannii-z\" target=\"_blank\">останній Z-звіт</a> · \
+         <a href=\"/kasa/{f}/druk/x\" target=\"_blank\">X-звіт зміни</a></p>"
+    ));
     let on_default: Vec<&Cashier> = ctx.cashiers.iter().filter(|c| c.default_pin).collect();
     if !on_default.is_empty() {
         body.push_str(&format!(
@@ -1094,8 +1155,8 @@ async fn render(
         "Z-звіт — закрити зміну",
     ));
     body.push_str(
-        "<p class=\"small\">Продає і повертає касир, який відкрив зміну. Закрити зміну (Z) і \
-         провести службове внесення чи видачу може він або старший касир.</p></div>",
+        "<p class=\"small\">Продає, повертає, проводить службове внесення чи видачу касир, який \
+         відкрив зміну. Закрити зміну (Z) може він або старший касир.</p></div>",
     );
 
     body.push_str("<h2>Продаж</h2><div class=\"card\">");
@@ -1157,16 +1218,17 @@ async fn render(
     if !ctx.recent.is_empty() {
         body.push_str(
             "<h2>Нещодавні товари</h2><div class=\"table-wrap\"><table><thead><tr><th>Назва</th>\
-             <th>Код</th><th>Ціна</th><th>Група</th><th>УКТЗЕД</th></tr></thead><tbody>",
+             <th>Код</th><th>Ціна</th><th>Група</th><th>УКТЗЕД</th><th>Штрихкод</th></tr></thead><tbody>",
         );
         for g in &ctx.recent {
             body.push_str(&format!(
-                "<tr><td>{}</td><td class=\"mono\">{}</td><td class=\"num\">{}</td><td>{}</td><td class=\"mono\">{}</td></tr>",
+                "<tr><td>{}</td><td class=\"mono\">{}</td><td class=\"num\">{}</td><td>{}</td><td class=\"mono\">{}</td><td class=\"mono\">{}</td></tr>",
                 esc(&g.name),
                 esc(&g.code),
                 esc(&money(g.price_kop)),
                 g.group.map(|x| x.to_string()).unwrap_or_default(),
                 esc(g.uktzed.as_deref().unwrap_or("")),
+                esc(g.barcode.as_deref().unwrap_or("")),
             ));
         }
         body.push_str("</tbody></table></div>");
@@ -1425,14 +1487,29 @@ pub(super) async fn post(
     };
     match resp.body {
         IngressBody::Success(r) => {
-            flash.result =
-                Some(result_html(&st, &fiscal_number, op, &r.document_id, seen_before).await);
+            flash.result = Some(
+                result_html(
+                    &st,
+                    &fiscal_number,
+                    op,
+                    &r.document_id,
+                    seen_before,
+                    r.change_kopecks,
+                )
+                .await,
+            );
         }
         IngressBody::XReport(x) => {
-            flash.result = Some(x_report_html(&x.turnover, x.cash_on_hand_kop));
+            let link = print_link(
+                &st,
+                &fiscal_number,
+                &format!("/kasa/{fiscal_number}/druk/x"),
+            )
+            .await;
+            flash.result = Some(x_report_html(&x.turnover, x.cash_on_hand_kop, &link));
         }
         IngressBody::Error(e) => {
-            flash.message = Some((refusal_text(op, &e.error_code), Tone::Bad));
+            flash.message = Some((refusal_message(op, &e), Tone::Bad));
             flash.status = Some(StatusCode::UNPROCESSABLE_ENTITY);
             // A refusal BEFORE the inbox (a conversion rule) keeps the form and its key:
             // nothing is recorded under it, so the corrected form is still the same request.
@@ -1481,13 +1558,27 @@ async fn audit(st: &AdminUiState, fiscal_number: &str, payload: serde_json::Valu
     }
 }
 
-/// The issued document, as the ledger holds it.
+/// The change to give, as the write path's answer states it (`change_kopecks`): a `Решта`
+/// entry of the result's list, beside `Сума` — nothing when there is none.
+fn change_html(change_kop: Option<u64>) -> String {
+    change_kop
+        .map(|c| {
+            format!(
+                "<dt>Решта</dt><dd class=\"num\" id=\"change\">{}</dd>",
+                esc(&money(i64::try_from(c).unwrap_or(i64::MAX)))
+            )
+        })
+        .unwrap_or_default()
+}
+
+/// The issued document, as the ledger holds it, and the change the answer states.
 async fn result_html(
     st: &AdminUiState,
     fiscal_number: &str,
     op: ConsoleOp,
     document_hex: &str,
     repeated: bool,
+    change_kop: Option<u64>,
 ) -> String {
     let f = esc(fiscal_number);
     let doc = unhex16(document_hex);
@@ -1506,10 +1597,16 @@ async fn result_html(
             Tone::Warn,
         ));
     }
+    let change = change_html(change_kop);
     let Some(d) = view else {
         s.push_str(&format!(
-            "<h2>{} — прийнято</h2><p class=\"small\">Документ {} ще не видно в журналі каси.</p></section>",
+            "<h2>{} — прийнято</h2>{}<p class=\"small\">Документ {} ще не видно в журналі каси.</p></section>",
             esc(op.title()),
+            if change.is_empty() {
+                String::new()
+            } else {
+                format!("<dl>{change}</dl>")
+            },
             esc(document_hex)
         ));
         return s;
@@ -1540,11 +1637,35 @@ async fn result_html(
             esc(&money(t))
         ));
     }
+    s.push_str(&change);
     s.push_str(&format!(
-        "</dl><p><a href=\"/kasa/{f}/chek/{}\">Документ у журналі каси →</a></p></section>",
-        esc(document_hex)
+        "</dl><p><a href=\"/kasa/{f}/chek/{}\">Документ у журналі каси →</a></p>{}</section>",
+        esc(document_hex),
+        print_link(
+            st,
+            fiscal_number,
+            &format!("/kasa/{fiscal_number}/chek/{document_hex}/druk")
+        )
+        .await
     ));
     s
+}
+
+/// The result's link to the print page at `path` (opened beside the console); with the
+/// register's `console_auto_print` on it carries `auto=1` — the page prints on load.
+async fn print_link(st: &AdminUiState, fiscal_number: &str, path: &str) -> String {
+    let auto = match print_settings::get(&st.inner.main, fiscal_number).await {
+        Ok(s) => s.console_auto_print,
+        Err(e) => {
+            tracing::error!(target: "prro::admin_ui", error = %e, "print settings read");
+            false
+        }
+    };
+    format!(
+        "<p><a href=\"{}{}\" target=\"_blank\" id=\"print-link\">Друк →</a></p>",
+        esc(path),
+        if auto { "?auto=1" } else { "" }
+    )
 }
 
 fn unhex16(s: &str) -> Option<[u8; 16]> {
@@ -1559,7 +1680,7 @@ fn unhex16(s: &str) -> Option<[u8; 16]> {
 }
 
 /// The X report: the shift's turnover so far (the Z aggregation, not a document) and the cash.
-fn x_report_html(turnover: &serde_json::Value, cash_on_hand_kop: i64) -> String {
+fn x_report_html(turnover: &serde_json::Value, cash_on_hand_kop: i64, print_link: &str) -> String {
     let t: ZTotals = serde_json::from_value(turnover.clone()).unwrap_or_default();
     let mut s = format!(
         "<section class=\"card\" id=\"result\"><h2>X-звіт</h2><dl>\
@@ -1593,21 +1714,56 @@ fn x_report_html(turnover: &serde_json::Value, cash_on_hand_kop: i64) -> String 
             esc(&money(sv.sum_out_kop))
         ));
     }
-    s.push_str("<p class=\"small\">X-звіт не є фіскальним документом: нічого не записано і не надіслано.</p></section>");
+    s.push_str("<p class=\"small\">X-звіт не є фіскальним документом: нічого не записано і не надіслано.</p>");
+    s.push_str(print_link);
+    s.push_str("</section>");
     s
+}
+
+/// The refusal shown to the cashier: the table's line — except a cashier's shift open on
+/// another register whose number the tax service named (carried as its own field).
+fn refusal_message(op: ConsoleOp, e: &CanonicalErrorResponse) -> String {
+    match (e.error_code.as_str(), e.other_fiscal_number.as_deref()) {
+        ("CASHIER_SHIFT_OPEN_ELSEWHERE", Some(other)) => {
+            format!("Зміну не відкрито: у касира вже відкрита зміна на касі {other}")
+        }
+        _ => refusal_text(op, &e.error_code),
+    }
 }
 
 /// A refusal of the write path in plain Ukrainian (the code itself shown alongside).
 fn refusal_text(op: ConsoleOp, code: &str) -> String {
+    // A document in another cashier's shift (operator decision 2026-12-13: E9, E39).
+    match (op, code) {
+        (ConsoleOp::Sale, "SIGNER_CASHIER_MISMATCH") => {
+            return format!(
+                "Продаж не проведено: у зміні підписує лише касир, що її відкрив (код {code})."
+            );
+        }
+        (ConsoleOp::Return, "SIGNER_CASHIER_MISMATCH") => {
+            return format!(
+                "Повернення не проведено: у зміні підписує лише касир, що її відкрив (код {code})."
+            );
+        }
+        (ConsoleOp::ServiceIn, "SIGNER_CASHIER_MISMATCH") => {
+            return format!(
+                "Внесення не проведено: у зміні підписує лише касир, що її відкрив (код {code})."
+            );
+        }
+        (ConsoleOp::ServiceOut, "SIGNER_CASHIER_MISMATCH") => {
+            return format!(
+                "Видачу не проведено: у зміні підписує лише касир, що її відкрив (код {code})."
+            );
+        }
+        _ => {}
+    }
     let why = match code {
         "NO_OPEN_SHIFT" => "зміну не відкрито",
         "SHIFT_ALREADY_OPEN" => "зміну вже відкрито",
         "SHIFT_CLOSE_BY_OTHER_CASHIER" => {
             "закрити зміну може касир, який її відкрив, або старший касир"
         }
-        "SIGNER_CASHIER_MISMATCH" => {
-            "документ у зміні видає касир, який її відкрив (службові операції — ще й старший касир)"
-        }
+        "SIGNER_CASHIER_MISMATCH" => "документ у зміні видає касир, який її відкрив",
         "SHIFT_RELEASE_NEEDS_SENIOR_CASHIER" => "цю зміну може закрити лише старший касир",
         "CASHIER_NOT_REGISTERED" => "касир не зареєстрований на цій касі",
         "CASHIER_KEY_UNAVAILABLE" => {
@@ -1617,9 +1773,15 @@ fn refusal_text(op: ConsoleOp, code: &str) -> String {
             "шлюз саме переходить на новий ключ касира — повторіть відкриття зміни за кілька секунд"
         }
         "OPERATOR_KEY_EXPIRING" => "ключ касира скоро закінчується — зміну не відкрито",
+        "SHIFT_OPENER_KEY_UNAVAILABLE" => {
+            "ключ касира, що відкрив зміну, не завантажено — офлайн-сесію не відкрито"
+        }
         "CASH_INSUFFICIENT" | "CASH_INSUFFICIENT_IN_LEASE" => "у касі недостатньо готівки",
         "CASH_CAP_EXCEEDED" => "готівкою можна прийняти не більше 49 999,99 грн за чек",
         "UNDERPAYMENT_REFUSED" => "оплачено менше, ніж коштує чек",
+        "CHANGE_EXCEEDS_CASH" => "решта більша, ніж оплачено готівкою (решту дають лише з готівки)",
+        "RETURN_PAYMENTS_MISMATCH" => "при поверненні виплачують рівно суму повернення",
+        "DECLARED_TOTAL_MISMATCH" => "сума чека не дорівнює сумі товарів",
         "TAX_GROUP_NOT_ALLOWED" => "ця податкова група на касі заборонена",
         "ZERO_PRICE_LINE" => "рядок із нульовою сумою",
         "IDEMPOTENCY_CONFLICT" => "цю форму вже надіслано з іншими даними — оновіть сторінку",
@@ -1630,6 +1792,7 @@ fn refusal_text(op: ConsoleOp, code: &str) -> String {
         "NODE_BLOCKED" => "касу заблоковано",
         "NODE_GOING_ONLINE" => "каса повертається онлайн — повторіть за хвилину",
         "FISCAL_REJECTED" => "податкова відхилила документ",
+        "CASHIER_SHIFT_OPEN_ELSEWHERE" => "у касира вже відкрита зміна на іншій касі",
         "SHIFT_DURATION_LIMIT_EXCEEDED" => "зміна триває понад 24 години — закрийте її Z-звітом",
         _ => "",
     };
@@ -1778,6 +1941,7 @@ mod tests {
             price_kop: 0,
             group: None,
             uktzed: None,
+            barcode: None,
         }];
         assert_eq!(code_for("Хліб", None, &recent), 42);
         assert_eq!(code_for("Хліб", Some(7), &recent), 7);
@@ -1915,6 +2079,47 @@ mod tests {
         assert!(with("1", "A1 A2").is_err());
     }
 
+    /// The cashier's shift open on another register: with that register's number (its own
+    /// field of the answer) the cashier reads which register; without it, the table's line.
+    /// Any other refusal keeps the table's line even if a number were present.
+    #[test]
+    fn shift_open_elsewhere_names_the_other_register() {
+        let refusal = |code: &str, other: Option<&str>| CanonicalErrorResponse {
+            ok: false,
+            request_id: "r".to_string(),
+            schema_version: SCHEMA_VERSION.to_string(),
+            error_code: code.to_string(),
+            error_message: "tax service code -2: …".to_string(),
+            config_drift: false,
+            other_fiscal_number: other.map(str::to_string),
+        };
+        assert_eq!(
+            refusal_message(
+                ConsoleOp::OpenShift,
+                &refusal("CASHIER_SHIFT_OPEN_ELSEWHERE", Some("4000000099"))
+            ),
+            "Зміну не відкрито: у касира вже відкрита зміна на касі 4000000099"
+        );
+        assert_eq!(
+            refusal_message(
+                ConsoleOp::OpenShift,
+                &refusal("CASHIER_SHIFT_OPEN_ELSEWHERE", None)
+            ),
+            refusal_text(ConsoleOp::OpenShift, "CASHIER_SHIFT_OPEN_ELSEWHERE")
+        );
+        assert!(
+            refusal_text(ConsoleOp::OpenShift, "CASHIER_SHIFT_OPEN_ELSEWHERE")
+                .contains("у касира вже відкрита зміна на іншій касі")
+        );
+        assert_eq!(
+            refusal_message(
+                ConsoleOp::OpenShift,
+                &refusal("FISCAL_REJECTED", Some("4000000099"))
+            ),
+            refusal_text(ConsoleOp::OpenShift, "FISCAL_REJECTED")
+        );
+    }
+
     /// Every refusal code of the write path reaches the cashier with its reason in words —
     /// and the reasons are not interchangeable. An unknown code still names the code.
     #[test]
@@ -1929,10 +2134,14 @@ mod tests {
             "CASHIER_KEY_UNAVAILABLE",
             "CASHIER_KEY_CHANGING",
             "OPERATOR_KEY_EXPIRING",
+            "SHIFT_OPENER_KEY_UNAVAILABLE",
             "CASH_INSUFFICIENT",
             "CASH_INSUFFICIENT_IN_LEASE",
             "CASH_CAP_EXCEEDED",
             "UNDERPAYMENT_REFUSED",
+            "CHANGE_EXCEEDS_CASH",
+            "RETURN_PAYMENTS_MISMATCH",
+            "DECLARED_TOTAL_MISMATCH",
             "TAX_GROUP_NOT_ALLOWED",
             "ZERO_PRICE_LINE",
             "IDEMPOTENCY_CONFLICT",
@@ -1944,12 +2153,15 @@ mod tests {
             "NODE_GOING_ONLINE",
             "FISCAL_REJECTED",
             "SHIFT_DURATION_LIMIT_EXCEEDED",
+            "CASHIER_SHIFT_OPEN_ELSEWHERE",
         ];
         let mut reasons = std::collections::HashSet::new();
+        // Through an op none of whose refusals has words of its own (a sale's signer mismatch
+        // has, since 2026-12-13 — `service_cash_by_another_cashier_is_told_in_its_own_words`).
         for code in CODES {
-            let text = refusal_text(ConsoleOp::Sale, code);
+            let text = refusal_text(ConsoleOp::OpenShift, code);
             let reason = text
-                .strip_prefix("Продаж: документ не видано — ")
+                .strip_prefix("Відкрити зміну: документ не видано — ")
                 .and_then(|r| r.strip_suffix(&format!(" (код {code}).")))
                 .unwrap_or_else(|| panic!("{code}: no reason in {text:?}"));
             assert!(!reason.is_empty(), "{code}");
@@ -1960,6 +2172,44 @@ mod tests {
         assert_eq!(
             refusal_text(ConsoleOp::ZReport, "SOMETHING_NEW"),
             "Z-звіт (закрити зміну): документ не видано (код SOMETHING_NEW)."
+        );
+    }
+
+    /// A sale, a return and service cash refused because another cashier opened the shift
+    /// (operator decision 2026-12-13: E9, E39) say so in their own words; any other op keeps
+    /// the general reason, which no longer names a senior cashier.
+    #[test]
+    fn service_cash_by_another_cashier_is_told_in_its_own_words() {
+        assert_eq!(
+            refusal_text(ConsoleOp::Sale, "SIGNER_CASHIER_MISMATCH"),
+            "Продаж не проведено: у зміні підписує лише касир, що її відкрив \
+             (код SIGNER_CASHIER_MISMATCH)."
+        );
+        assert_eq!(
+            refusal_text(ConsoleOp::Return, "SIGNER_CASHIER_MISMATCH"),
+            "Повернення не проведено: у зміні підписує лише касир, що її відкрив \
+             (код SIGNER_CASHIER_MISMATCH)."
+        );
+        assert_eq!(
+            refusal_text(ConsoleOp::ServiceIn, "SIGNER_CASHIER_MISMATCH"),
+            "Внесення не проведено: у зміні підписує лише касир, що її відкрив \
+             (код SIGNER_CASHIER_MISMATCH)."
+        );
+        assert_eq!(
+            refusal_text(ConsoleOp::ServiceOut, "SIGNER_CASHIER_MISMATCH"),
+            "Видачу не проведено: у зміні підписує лише касир, що її відкрив \
+             (код SIGNER_CASHIER_MISMATCH)."
+        );
+        assert_eq!(
+            refusal_text(ConsoleOp::XReport, "SIGNER_CASHIER_MISMATCH"),
+            "X-звіт: документ не видано — документ у зміні видає касир, який її відкрив \
+             (код SIGNER_CASHIER_MISMATCH)."
+        );
+        // Other refusals of these ops keep the table's words.
+        assert_eq!(
+            refusal_text(ConsoleOp::ServiceOut, "CASH_INSUFFICIENT"),
+            "Службова видача: документ не видано — у касі недостатньо готівки \
+             (код CASH_INSUFFICIENT)."
         );
     }
 }

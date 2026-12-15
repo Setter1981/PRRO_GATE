@@ -58,7 +58,9 @@
 //! [`convert`]: super::convert
 //! [`convert::convert_to_signer_payload`]: super::convert::convert_to_signer_payload
 
-use super::convert::{aggregate_z_payload, convert_to_signer_payload, ConvertError};
+use super::convert::{
+    aggregate_z_payload, change_kopecks_of, convert_to_signer_payload, ConvertError,
+};
 use super::dto::{
     receipt_identity, request_id_to_string, to_canonical_fiscal_command_with_context,
     CanonicalCommand, CanonicalErrorResponse, CanonicalResponse, CommandType, MappingError, Totals,
@@ -71,6 +73,7 @@ use crate::db::models::enums::{DocState, Protocol, Severity};
 use crate::db::models::ids::{DriverId, RequestId};
 use crate::db::repositories::audit_log;
 use crate::db::repositories::ingress_inbox::{self, InboxInsertOutcome, NewInboxEntry};
+use crate::services::write_path::inline_map::codes;
 use sqlx::SqlitePool;
 
 /// The handler's axum-free result: an HTTP status code + a typed body.
@@ -114,8 +117,11 @@ pub fn http_status_for_error_code(code: &str) -> u16 {
         | "UNSUPPORTED_COMMAND_TYPE"
         | "FN_MISMATCH"
         | "SCHEMA_VERSION_MISMATCH"
+        // A client's idempotency key in the gateway's own re-issue namespace; row-less.
+        | "IDEMPOTENCY_KEY_RESERVED"
         | "INBOX_REJECTED"
         | "FISCAL_REJECTED"
+        | "CASHIER_SHIFT_OPEN_ELSEWHERE"
         | "RAW_FRAMES_UNSUPPORTED"
         | "EMPTY_GOODS"
         | "SECONDARY_TAX_REQUIRES_DUAL_MODE"
@@ -160,6 +166,9 @@ pub fn http_status_for_error_code(code: &str) -> u16 {
         // A SHIFT_OPEN while the opener's renewed key is being taken (`cashier_keys`):
         // pre-acquire, nothing minted; repeat in a few seconds.
         | "CASHIER_KEY_CHANGING"
+        // An offline document that would open a session inside an open shift whose opener's
+        // key is not loaded (the session BEGIN must be the opener's, E11); pre-acquire.
+        | "SHIFT_OPENER_KEY_UNAVAILABLE"
         // A Z on a shift in manual reconciliation after the operator's ruling: not a senior
         // cashier, or a release precondition failed (`shift_release::ReleaseRefused`);
         // pre-acquire, nothing minted, operator-fixable.
@@ -189,6 +198,11 @@ pub fn http_status_for_error_code(code: &str) -> u16 {
         | "ZERO_PRICE_LINE"
         | "ZERO_PAYMENT_AMOUNT"
         | "UNDERPAYMENT_REFUSED"
+        // Change only from a cash leg; a return pays back exactly (pre-inbox, row-less).
+        | "CHANGE_EXCEEDS_CASH"
+        | "RETURN_PAYMENTS_MISMATCH"
+        // The declared receipt total must be what the goods are charged (pre-inbox).
+        | "DECLARED_TOTAL_MISMATCH"
         | "RECEIPT_DISCOUNT_REFUSED"
         | "RECEIPT_DISCOUNT_NOT_SUPPORTED" => 422,
         "INVALID_CASHIER_ID" | "MALFORMED_JSON" => 400,
@@ -298,6 +312,7 @@ fn err(request_id_hex: &str, error_code: &str, message: String) -> IngressRespon
             error_code: error_code.to_string(),
             error_message: message,
             config_drift: false,
+            other_fiscal_number: None,
         }),
     }
 }
@@ -364,8 +379,12 @@ fn convert_error_code(e: &ConvertError) -> &'static str {
         ConvertError::ZeroPriceLine { .. } => "ZERO_PRICE_LINE",
         ConvertError::ZeroPaymentAmount { .. } => "ZERO_PAYMENT_AMOUNT",
         ConvertError::UnderpaymentRefused { .. } => "UNDERPAYMENT_REFUSED",
+        ConvertError::ChangeExceedsCash { .. } => "CHANGE_EXCEEDS_CASH",
+        ConvertError::ReturnPaymentsMismatch { .. } => "RETURN_PAYMENTS_MISMATCH",
+        ConvertError::DeclaredTotalMismatch { .. } => "DECLARED_TOTAL_MISMATCH",
         ConvertError::NoOpenShiftForZReport { .. } => "NO_OPEN_SHIFT",
         ConvertError::NegativeStoredPaymentSum { .. } => "LEDGER_CORRUPTION",
+        ConvertError::CorruptStoredChange { .. } => "LEDGER_CORRUPTION",
         ConvertError::ZReportSumOverflow { .. } => "LEDGER_CORRUPTION",
         ConvertError::UnexpectedShiftReceiptDocType(_) => "LEDGER_CORRUPTION",
         ConvertError::LedgerRead(_) => "LEDGER_READ_FAILED",
@@ -437,6 +456,7 @@ fn build_success(
     request_id_hex: &str,
     command_type: CommandType,
     totals: &Totals,
+    change_kopecks: Option<u64>,
     fo: &FiscalOutcome,
 ) -> IngressResponse {
     let (sale_total_kopecks, return_total_kopecks) = match command_type {
@@ -466,6 +486,7 @@ fn build_success(
             document_state: fo.document_state.as_str().to_string(),
             sale_total_kopecks,
             return_total_kopecks,
+            change_kopecks,
             report_xml: fo.report_xml.clone(),
         }),
     }
@@ -608,6 +629,21 @@ pub async fn handle_command(
     let request_id: [u8; 16] = *RequestId::new().as_bytes();
     let rid_hex = request_id_to_string(&request_id);
 
+    // The idempotency keys the gateway gives its own re-issues (a send that never left,
+    // `fiscal_documents::REISSUE_IDEMPOTENCY_KEY_PREFIX`) are not a client's to use: refused
+    // before anything is read or written.
+    if cmd
+        .idempotency_key
+        .starts_with(crate::db::repositories::fiscal_documents::REISSUE_IDEMPOTENCY_KEY_PREFIX)
+    {
+        return err(
+            &rid_hex,
+            codes::IDEMPOTENCY_KEY_RESERVED,
+            "idempotency keys starting with \"offline-reissue-\" are reserved for the gateway"
+                .to_string(),
+        );
+    }
+
     // Step 0 — command-class policy (piece-1b), BEFORE any inbox write.
     match classify_command(cmd.command_type) {
         CommandClass::Signable => {}
@@ -660,6 +696,9 @@ pub async fn handle_command(
             Err(e) => return err(&rid_hex, convert_error_code(&e), e.to_string()),
         }
     };
+    // The change the converted receipt gives (`None` for anything but a sale paid above
+    // its total) — read off the SAME payload the replay answer reads it from.
+    let change_kopecks = change_kopecks_of(&payload_json);
 
     // Step 3 — idempotent inbox insert.  A-H1: persist the recovery
     // identity so the row is self-contained for the seam + a crash-recovery
@@ -701,9 +740,13 @@ pub async fn handle_command(
         InboxInsertOutcome::Created(row) => match write_path.fiscalize(&row).await {
             Ok(fo) => match classify_outcome(fo.document_state) {
                 // Terminal success (Ack / OfflineLocalAck) → 200 success body.
-                OutcomeDisposition::Done => {
-                    build_success(&rid_hex, cmd.command_type, &cmd.payload.totals, &fo)
-                }
+                OutcomeDisposition::Done => build_success(
+                    &rid_hex,
+                    cmd.command_type,
+                    &cmd.payload.totals,
+                    change_kopecks,
+                    &fo,
+                ),
                 // In-flight → the SAME `202 IN_PROGRESS` error envelope the
                 // replay path emits (dto.rs IN_PROGRESS contract + first-pass↔
                 // replay parity: ONE 202 shape across the first POST and every
@@ -868,11 +911,57 @@ pub async fn handle_command(
                     "SIGN_FAILED",
                     "signing the receipt failed".to_string(),
                 ),
-                FiscalError::DpsRejected { .. } => err(
-                    &rid_hex,
-                    "FISCAL_REJECTED",
-                    "DPS rejected the receipt".to_string(),
-                ),
+                // The same warning, decided locally for an OFFLINE shift open.
+                FiscalError::CashierShiftOpenElsewhere {
+                    other_fiscal_number,
+                    ..
+                } => {
+                    let mut resp = err(
+                        &rid_hex,
+                        "CASHIER_SHIFT_OPEN_ELSEWHERE",
+                        format!(
+                            "shift open refused locally (offline): the cashier's shift is open \
+                             on register {other_fiscal_number}"
+                        ),
+                    );
+                    if let IngressBody::Error(e) = &mut resp.body {
+                        e.other_fiscal_number = Some(other_fiscal_number);
+                    }
+                    resp
+                }
+                FiscalError::DpsRejected { server_refusal, .. } => match server_refusal {
+                    // The cashier's shift is open on another register — a warning for
+                    // the operator with that register's number as its own field.
+                    Some(r) if r.shift_open_elsewhere => {
+                        let mut resp = err(
+                            &rid_hex,
+                            "CASHIER_SHIFT_OPEN_ELSEWHERE",
+                            format!(
+                                "DPS refused the shift open: the cashier's shift is open on {} ({})",
+                                r.other_fiscal_number
+                                    .as_deref()
+                                    .map_or("another register".to_string(), |n| {
+                                        format!("register {n}")
+                                    }),
+                                r.detail
+                            ),
+                        );
+                        if let IngressBody::Error(e) = &mut resp.body {
+                            e.other_fiscal_number = r.other_fiscal_number.clone();
+                        }
+                        resp
+                    }
+                    Some(r) => err(
+                        &rid_hex,
+                        "FISCAL_REJECTED",
+                        format!("DPS rejected the receipt ({})", r.detail),
+                    ),
+                    None => err(
+                        &rid_hex,
+                        "FISCAL_REJECTED",
+                        "DPS rejected the receipt".to_string(),
+                    ),
+                },
                 // M1 — the precise node-mode `code` IS the error_code (all → 503).
                 FiscalError::OfflineRefused { code, .. } => err(
                     &rid_hex,
@@ -1148,7 +1237,10 @@ mod tests {
             Err(match self.kind {
                 ErrKind::ShiftNotOpen => FiscalError::ShiftNotOpen { request_id },
                 ErrKind::SignFailure => FiscalError::SignFailure { request_id },
-                ErrKind::DpsRejected => FiscalError::DpsRejected { request_id },
+                ErrKind::DpsRejected => FiscalError::DpsRejected {
+                    request_id,
+                    server_refusal: None,
+                },
                 ErrKind::OfflineRefused(code) => FiscalError::OfflineRefused { request_id, code },
                 ErrKind::ZSurfaceNotReady => FiscalError::ZSurfaceNotReady { request_id },
                 ErrKind::ShiftGuardRefused(code) => {
@@ -2048,6 +2140,7 @@ mod tests {
         assert_eq!(http_status_for_error_code("MALFORMED_JSON"), 400);
         assert_eq!(http_status_for_error_code("IN_PROGRESS"), 202);
         assert_eq!(http_status_for_error_code("IDEMPOTENCY_CONFLICT"), 409);
+        assert_eq!(http_status_for_error_code("IDEMPOTENCY_KEY_RESERVED"), 422);
         assert_eq!(http_status_for_error_code("NOT_IMPLEMENTED"), 501);
         assert_eq!(http_status_for_error_code("INBOX_LEDGER_DRIFT"), 500);
         assert_eq!(http_status_for_error_code("SOME_UNKNOWN_CODE"), 500);

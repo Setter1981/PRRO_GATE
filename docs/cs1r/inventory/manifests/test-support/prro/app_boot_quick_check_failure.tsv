@@ -1,0 +1,4 @@
+test-support	prro	prro::app_boot_quick_check_failure	fresh_db_boots_through_migrations_with_post_quick_check	false
+test-support	prro	prro::app_boot_quick_check_failure	quick_check_fail_main_file_bytes_unchanged_no_domain_writes	false
+test-support	prro	prro::app_boot_quick_check_failure	quick_check_fail_returns_typed_error	false
+test-support	prro	prro::app_boot_quick_check_failure	quick_check_ok_proceeds_to_reconcile	false
