@@ -1783,7 +1783,12 @@ async fn a_readoption_without_unused_codes_prints_no_codes_line() {
         "{:#?}",
         lines.stdout
     );
-    assert_eq!(lines.stdout.len(), 2, "OK and the history NOTE: {:#?}", lines.stdout);
+    assert_eq!(
+        lines.stdout.len(),
+        2,
+        "OK and the history NOTE: {:#?}",
+        lines.stdout
+    );
 }
 
 /// A register with no document issued here, the consent given anyway: the dry run's documents
