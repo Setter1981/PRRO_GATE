@@ -271,3 +271,48 @@ async fn the_patient_lock_gives_up_when_its_wait_has_run_out() {
     );
     drop(held);
 }
+
+/// The serving process makes the database's parent directory before it binds or migrates
+/// (`serve_gateway`: `db.parent().filter(|p| !p.as_os_str().is_empty())` → `create_dir_all`).
+/// When a REAL (non-empty) parent cannot be made — here a regular file sits where the
+/// directory would be — that is reported as its own failure, "creating db parent dir …"
+/// (exit 70), before the process lock is even reached. Without that step the same
+/// un-makeable directory surfaces later and differently, as the lock's own "creating lock
+/// dir …" boot failure; this pins the earlier, clearer diagnostic. (Teeth for the `!` at
+/// `update::serve` line 128: dropping it skips the create for a real parent, so this error
+/// is never produced.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_db_parent_that_cannot_be_made_is_reported_before_the_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    // A regular file occupies the path the db's parent directory would need.
+    let occupied = dir.path().join("occupied");
+    std::fs::write(&occupied, b"not a directory").unwrap();
+    let config_path = dir.path().join("prro.toml");
+    // db_path = <occupied>/main.db, so its parent is the file above and cannot be made.
+    std::fs::write(
+        &config_path,
+        operator_actions_common::config_toml(&occupied, false),
+    )
+    .unwrap();
+    let options = ServeOptions {
+        exe: dir.path().join("bin").join("prro"),
+        trust: Trust::production(),
+        start_lock_wait: Duration::from_secs(2),
+    };
+    let served = tokio::time::timeout(
+        Duration::from_secs(30),
+        serve_gateway(&config_path, std::future::pending::<()>(), options),
+    )
+    .await
+    .expect("the start ends");
+    match served {
+        Err((code, message)) => {
+            assert_eq!(code, 70, "{message}");
+            assert!(
+                message.contains("creating db parent dir"),
+                "a db parent that could not be made was not reported as such: {message}"
+            );
+        }
+        Ok(after) => panic!("a db whose parent cannot be made was answered with {after:?}"),
+    }
+}
