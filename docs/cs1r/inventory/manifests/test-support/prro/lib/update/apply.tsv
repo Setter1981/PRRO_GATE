@@ -1,0 +1,2 @@
+test-support	prro	prro	update::apply::tests::an_install_asks_room_for_each_database_twice_and_the_margin	false
+test-support	prro	prro	update::apply::tests::the_incoming_program_keeps_the_extension	false
