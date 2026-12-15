@@ -11167,7 +11167,12 @@ async fn run_reality(case: &reality::RealityCase, n: usize) -> RealityRun {
             })
             .filter_map(|(_, g)| g.real.opener.clone())
             .collect();
-        let plan = reality_step(
+        // Boxed, like the settle below: a reality step nests the whole per-op stack (s3_step →
+        // harness_step → the write path, the held resolver, the oracles), and with the paid-receipt
+        // / lost-answer slice and the print oracle both in it, that state machine held inline in
+        // this future overflowed the 2 MiB test thread (the 128-case pin died without a panic and
+        // passes on a 256 MiB stack). On the heap it costs nothing the lane checks.
+        let plan = Box::pin(reality_step(
             &mut regs[r],
             &mut world,
             &book,
@@ -11175,7 +11180,7 @@ async fn run_reality(case: &reality::RealityCase, n: usize) -> RealityRun {
             op,
             &mut st,
             &mut refusals,
-        )
+        ))
         .await;
         plans.push(plan);
         for (j, before) in bystanders {
@@ -11191,7 +11196,7 @@ async fn run_reality(case: &reality::RealityCase, n: usize) -> RealityRun {
     for reg in regs.iter_mut() {
         reg.ctx
             .set_sign_ctx(reality::signing_ctx(&book, reg.real.primary));
-        outcomes.push(settle_phase(&mut reg.ctx, st.pending_crash).await);
+        outcomes.push(Box::pin(settle_phase(&mut reg.ctx, st.pending_crash)).await);
     }
     let mut any_artifact = false;
     for (reg, outcome) in regs.iter_mut().zip(outcomes) {
