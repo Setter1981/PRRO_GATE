@@ -37,6 +37,15 @@ struct Running {
     control: SocketAddr,
 }
 
+/// A test that fails half-way must not leave its relay running: the child would hold the
+/// test's inherited stderr open and the harness reading it would wait forever.
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
 impl Running {
     fn start(upstream: SocketAddr, extra: &[&str]) -> Self {
         let upstream_text = upstream.to_string();

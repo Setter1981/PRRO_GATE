@@ -213,6 +213,16 @@ reverted: `mute-answers` muting the wrong direction; leaving a mute no longer cl
 connections that dropped bytes; a queue taking new chunks at the front (delay order); `cut`
 leaving open connections open; `delay` ignored for chunks.
 
+`cut-after` (2026-12-15, Linux; Windows only type-checked and linted for
+`x86_64-pc-windows-msvc`, its tests for CI to run): counting down per accepted connection
+(bytes and control commands take nothing), cutting at zero with nothing connected upstream,
+closing the open connections at the switch, the ones let through carrying on, `pass` ending it,
+a new `cut-after` counting from its own number, `remaining` in `status` and in the answer, the
+log lines through the real binary. Teeth: no count-down; no cut at zero; open connections
+left open at the switch; `pass` not ending it; a new `cut-after` keeping the old count; `status`
+without the count — each turned the new tests red, then reverted. **Not verified:** against
+the gateway (the sequence it is for is reasoned from the gateway's code, not yet seen live).
+
 Windows CI (2026-12-13, the first version): 7 of 10 mode tests passed; the three that close
 a connection and then read its SERVER side (`cut`, leaving a mute, leaving the hold) timed
 out there (os error 10060) while the client side saw the close. The close now ends in the
