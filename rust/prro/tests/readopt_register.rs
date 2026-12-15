@@ -1756,3 +1756,111 @@ async fn after_a_readoption_it_sells_online_and_goes_offline_only_once_codes_are
     );
     stand.scan_clean("offline after the code request").await;
 }
+
+// ═══════════════════════════ the words, at their boundaries ═══════════════════════════
+
+/// A re-adoption of a register with no unused offline code drops none (`count` 0) — and the
+/// command line says nothing about codes: no NOTE line for 0 codes.
+#[tokio::test]
+async fn a_readoption_without_unused_codes_prints_no_codes_line() {
+    let (stand, _) = blocked_after_another_program(3).await;
+    assert_eq!(stand.free_codes().await, 0, "fixture: no unused code");
+    stand.answers(false, true);
+
+    let (adopted, outcome) = stand.adopted(None).await;
+
+    assert_eq!(
+        adopted.offline_codes_dropped,
+        Some(DroppedCodes {
+            count: 0,
+            first: None,
+            last: None,
+        })
+    );
+    let lines = printed(outcome);
+    assert!(
+        lines.stdout.iter().all(|l| !l.contains("offline codes")),
+        "{:#?}",
+        lines.stdout
+    );
+    assert_eq!(lines.stdout.len(), 2, "OK and the history NOTE: {:#?}", lines.stdout);
+}
+
+/// A register with no document issued here, the consent given anyway: the dry run's documents
+/// line says "none issued" (not "0 issued"), its history line "none".
+#[tokio::test]
+async fn the_dry_run_of_a_register_without_issued_documents_says_none_issued() {
+    let stand = fresh_register().await;
+    stand.history(FOREIGN_ID, &other_z(3));
+    stand.answers(false, true);
+
+    let report = stand.dry_run(true).await;
+
+    assert_eq!(
+        outcome_of(&report, "documents"),
+        &CheckOutcome::Ok("0 here, none issued, none in flight".to_string())
+    );
+    assert_eq!(
+        outcome_of(&report, "history (here)"),
+        &CheckOutcome::Ok("none — no document was issued here".to_string())
+    );
+    assert_eq!(report.verdict, DryRunVerdict::WouldAdopt, "{report:#?}");
+}
+
+/// A register with history whose latest document on the tax service IS ours: nothing to adopt,
+/// so its unused offline codes are kept — the dry run says so, and the run keeps them.
+#[tokio::test]
+async fn in_step_the_unused_codes_are_kept_and_the_dry_run_says_so() {
+    let stand = register_with_history_here().await;
+    stand.store_codes(batch(1, 3)).await;
+    stand.answers(false, true);
+
+    let report = stand.dry_run(true).await;
+
+    assert_eq!(report.verdict, DryRunVerdict::AlreadyInStep, "{report:#?}");
+    assert_eq!(
+        outcome_of(&report, "offline codes (here)"),
+        &CheckOutcome::Ok("3 unused here, kept — nothing to adopt".to_string())
+    );
+    stand.answers(false, true);
+    assert!(matches!(
+        stand.adopt(true, None).await,
+        Ok(AdoptRegisterOutcome::AlreadyInStep { .. })
+    ));
+    assert_eq!(stand.free_codes().await, 3, "kept");
+}
+
+/// A register neither ONLINE nor BLOCKED (STOP_MODE, OFFLINE) is refused with the sentence that
+/// names its mode — never the sentence of a register BLOCKED for another reason; the dry run's
+/// mode line says the same.
+#[tokio::test]
+async fn a_register_in_another_mode_is_refused_naming_that_mode() {
+    for mode in ["STOP_MODE", "OFFLINE"] {
+        let (stand, _) = blocked_after_another_program(3).await;
+        stand.set_node(&format!("mode = '{mode}'")).await;
+        let expected = format!(
+            "the register is {mode}, not ONLINE — resolve that first (resolve-operator-pending \
+             / reset-stop-mode / recheck-tip / go-online)"
+        );
+
+        stand.answers(false, true);
+        let report = stand.dry_run(true).await;
+        match outcome_of(&report, "mode") {
+            CheckOutcome::WouldRefuse(refusal) => {
+                assert_eq!(refusal.code(), "ADOPT_NODE_MODE", "{mode}");
+                assert_eq!(refusal.message(), expected, "{mode}");
+            }
+            other => panic!("{mode}: {other:?}"),
+        }
+
+        let result = stand.adopt(true, None).await;
+        match &result {
+            Err(AdminError::AdoptRefused { refusal, .. }) => {
+                assert_eq!(refusal.message(), expected, "{mode}")
+            }
+            other => panic!("{mode}: expected the refusal, got {other:?}"),
+        }
+        let row = &stand.rows("REGISTER_ADOPT_REFUSED").await[0].2;
+        assert_eq!(row["message"], expected.as_str(), "{mode}");
+    }
+}

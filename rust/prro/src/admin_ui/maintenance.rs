@@ -1442,4 +1442,54 @@ mod tests {
              документах: 2."
         );
     }
+
+    /// An adoption refused for the register's mode: BLOCKED (for a reason other than the tip
+    /// check) reads as that block; any other mode is named in plain words.
+    #[test]
+    fn an_adoption_refused_for_the_mode_names_the_block_or_the_mode() {
+        use crate::services::reconciliation::adopt::Refused;
+        let text = |mode: &str| {
+            adopt_refusal_text(&Refused::NodeMode {
+                mode: mode.to_string(),
+            })
+        };
+        assert_eq!(
+            text("BLOCKED"),
+            "Касу заблоковано з іншої причини, ніж розбіжність з останнім документом у ДПС, — \
+             спершу усуньте її."
+        );
+        for mode in ["STOP_MODE", "OFFLINE"] {
+            assert_eq!(
+                text(mode),
+                format!(
+                    "Зараз каса: {} — ця дія лише для каси онлайн.",
+                    mode_word(mode)
+                ),
+                "{mode}"
+            );
+        }
+    }
+
+    /// The re-adoption's confirmation names the unused offline codes it drops — and says
+    /// nothing of codes when there are none (the boundary, 0).
+    #[test]
+    fn the_readopt_confirmation_names_the_codes_only_when_there_are_some() {
+        use crate::services::reconciliation::adopt::{History, Readoption};
+        let readoption = |unused_codes: i64| Readoption {
+            history: History {
+                issued: 3,
+                our_last_delivered: Some("GW-3".into()),
+                tax_service_last: Some("WC-9".into()),
+            },
+            unmet: None,
+            unused_codes,
+        };
+        let none = readopt_confirm_text(Some(&readoption(0)), "Z.");
+        assert!(!none.contains("офлайн-коди"), "{none}");
+        let one = readopt_confirm_text(Some(&readoption(1)), "Z.");
+        assert!(
+            one.contains("Невикористані офлайн-коди каси (1) буде вилучено"),
+            "{one}"
+        );
+    }
 }
