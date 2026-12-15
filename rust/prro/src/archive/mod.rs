@@ -15,10 +15,9 @@
 //! never the other way round. A missing or unreadable archive file therefore never stops the
 //! gateway from serving: only the archive commands fail, and `prro doctor` reports it.
 //!
-//! * [`gzip`] — a streaming, fail-closed gzip decoder (the workspace has none);
 //! * [`content`] — what is read out of a document in the state's format;
 //! * [`verify`] — each record against its document, and the chain across the file;
-//! * [`file`] — one streamed pass over a file on disk;
+//! * [`file`] — one streamed pass over a file on disk (the contract's gzip reader);
 //! * [`store`] — the archive database (`migrations_archive/`) and its statements;
 //! * [`import`] — the one entrance: checks, anchor, idempotent batched write, audit row;
 //! * [`backup`] — the snapshot after an import; the archive half of `restore-backup`;
@@ -30,7 +29,6 @@ pub mod backup;
 pub mod cli;
 pub mod content;
 pub mod file;
-pub mod gzip;
 pub mod import;
 pub mod own_history;
 pub mod store;

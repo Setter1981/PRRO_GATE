@@ -183,3 +183,111 @@ fn format_refusals_have_stable_codes() {
         "UNDELIVERED_RECORD"
     );
 }
+
+/// The file as several gzip members is one file; bytes after the stream are refused.
+#[test]
+fn gzip_members_and_bytes_after_the_stream() {
+    let dir = tempfile::tempdir().unwrap();
+    let jsonl = history().jsonl();
+    let third = jsonl.len() / 3;
+    let mut members = gzip(&jsonl[..third]);
+    members.extend(gzip(&jsonl[third..2 * third]));
+    members.extend(gzip(&jsonl[2 * third..]));
+    let (records, _) = read_all(&write(dir.path(), "members.gz", &members)).unwrap();
+    assert_eq!(records.len(), 19);
+
+    let file = history().gz();
+    for (name, tail, expected) in [
+        ("one-byte.gz", vec![0u8], "TRUNCATED"),
+        (
+            "garbage.gz",
+            b"these bytes are no gzip member".to_vec(),
+            "GZIP_CORRUPT",
+        ),
+        (
+            "member.gz",
+            gzip(b"{\"record\":{}}\n"),
+            "DATA_AFTER_TRAILER",
+        ),
+    ] {
+        let mut bytes = file.clone();
+        bytes.extend_from_slice(&tail);
+        assert_eq!(code(&write(dir.path(), name, &bytes)), expected, "{name}");
+    }
+}
+
+/// A file cut anywhere is refused — never read as a shorter valid file.
+#[test]
+fn a_file_cut_anywhere_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = Fixture::of(history().records[..4].to_vec()).gz();
+    let path = dir.path().join("cut.gz");
+    for cut in (2..file.len()).step_by(3) {
+        std::fs::write(&path, &file[..cut]).unwrap();
+        let refused = code(&path);
+        assert!(
+            matches!(refused, "TRUNCATED" | "GZIP_CORRUPT"),
+            "cut at {cut}: {refused}"
+        );
+    }
+}
+
+/// Flipped bits anywhere in the compressed file: never a panic, and never a file read
+/// differently — each is refused, or (a flip in a field gzip does not check, such as the
+/// header's time, or in unused padding bits) read exactly as the original.
+#[test]
+fn flipped_bits_never_panic_and_never_change_what_is_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = Fixture::of(history().records[..2].to_vec());
+    let file = fixture.gz();
+    let path = dir.path().join("flipped.gz");
+    let original: Vec<[u8; 32]> = {
+        std::fs::write(&path, &file).unwrap();
+        read_all(&path)
+            .unwrap()
+            .0
+            .iter()
+            .map(|v| v.content_sha256)
+            .collect()
+    };
+    let (mut refused, mut same) = (0usize, 0usize);
+    for pos in 0..file.len() {
+        for bit in [0x01u8, 0x10, 0x80] {
+            let mut bytes = file.clone();
+            bytes[pos] ^= bit;
+            std::fs::write(&path, &bytes).unwrap();
+            match read_all(&path) {
+                Err(_) => refused += 1,
+                Ok((records, _)) => {
+                    let read: Vec<[u8; 32]> = records.iter().map(|v| v.content_sha256).collect();
+                    assert_eq!(read, original, "byte {pos} bit {bit:#04x} changed the file");
+                    same += 1;
+                }
+            }
+        }
+    }
+    assert!(refused > same, "refused {refused}, read unchanged {same}");
+}
+
+/// A tiny file that inflates to gigabytes of one line: refused at the line cap
+/// (`LINE_TOO_LONG`) after decompressing no more than the cap.
+#[test]
+fn a_decompression_bomb_is_refused_at_the_line_cap() {
+    let dir = tempfile::tempdir().unwrap();
+    let header = prro_archive_contract::encode_line(&prro_archive_contract::Line::Header(
+        Box::new(history().header),
+    ));
+    let mut bomb = gzip(&header);
+    let member = gzip(&vec![b'a'; 1 << 20]);
+    for _ in 0..4096 {
+        bomb.extend_from_slice(&member);
+    }
+    assert!(bomb.len() < 8 << 20, "{} bytes for 4 GiB", bomb.len());
+    let started = std::time::Instant::now();
+    assert_eq!(code(&write(dir.path(), "bomb.gz", &bomb)), "LINE_TOO_LONG");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(60),
+        "it stopped at the cap, not after 4 GiB: {:?}",
+        started.elapsed()
+    );
+}

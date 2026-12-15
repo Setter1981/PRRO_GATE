@@ -148,6 +148,7 @@ fn snapshots(env: &Env) -> Vec<PathBuf> {
 #[tokio::test]
 async fn imports_finds_and_exports_the_history() {
     let env = env();
+    let _main = main_pool(&env).await;
     let fixture = history();
     let file = fixture.write(&env.root, "history.prro-archive.gz");
 
@@ -323,6 +324,17 @@ async fn a_dry_run_reports_everything_and_writes_nothing() {
     assert!(!env.archive.exists());
     assert!(!env.db.exists());
     assert!(!env.backups.exists());
+
+    // A real run needs the gateway's main database (it never creates or migrates it).
+    let out = import_command(&env.config, &file, false).await;
+    assert_eq!(out.code, 74, "{:#?}", out.lines);
+    assert!(
+        out.lines[0].starts_with("REFUSED MAIN_DATABASE"),
+        "{:#?}",
+        out.lines
+    );
+    assert!(!env.archive.exists());
+    assert!(!env.db.exists());
 
     // With a main database: still nothing written, not even an audit row.
     let main = main_pool(&env).await;
@@ -710,6 +722,7 @@ async fn the_tip_must_be_where_the_adoption_began() {
 #[tokio::test]
 async fn restore_backup_puts_an_archive_snapshot_back() {
     let env = env();
+    main_pool(&env).await.close().await;
     let all = history().records;
     let part = Fixture::of(all[..10].to_vec()).write(&env.root, "part.gz");
     let first = import_command(&env.config, &part, false).await;
@@ -781,6 +794,7 @@ async fn restore_backup_puts_an_archive_snapshot_back() {
 #[tokio::test]
 async fn keep_snapshots_bounds_the_archive_snapshots() {
     let env = env_with("[archive]\nkeep_snapshots = 1\n");
+    main_pool(&env).await.close().await;
     let all = history().records;
     let part = Fixture::of(all[..10].to_vec()).write(&env.root, "part.gz");
     assert_eq!(import_command(&env.config, &part, false).await.code, 0);
@@ -852,6 +866,158 @@ async fn a_missing_archive_is_reported_not_an_error() {
     assert!(!env.archive.exists(), "reading never creates the archive");
 }
 
+// ─── An import never stands in an emergency's way ────────────────────────────────────────
+
+/// A long import holds only the archive's own lock. Half-way through one — held after its
+/// first batch — the database's process lock is free, so with the service stopped an
+/// emergency operator action (it boots the gateway, which takes that lock) runs, and the
+/// service itself could start; a second import of the same archive is refused until the first
+/// ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_operator_action_runs_while_an_import_is_mid_way() {
+    let env = env();
+    let main = main_pool(&env).await;
+    sqlx::query(
+        "INSERT INTO fiscal_number_config(fiscal_number, tax_number, fiscal_mode) \
+         VALUES (?, '12345678', 'test')",
+    )
+    .bind(REGISTER)
+    .execute(&main)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO node_state (fiscal_number, mode, shift_state, next_lnd) \
+         VALUES (?, 'STOP_MODE', 'CLOSED', 1)",
+    )
+    .bind(REGISTER)
+    .execute(&main)
+    .await
+    .unwrap();
+    let file = history().write(&env.root, "history.gz");
+
+    let (mid_tx, mid_rx) = std::sync::mpsc::channel::<()>();
+    let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+    let go_rx = std::sync::Mutex::new(go_rx);
+    let mut opts = ImportOptions::new(false);
+    opts.batch_size = 5;
+    opts.after_batch = Some(std::sync::Arc::new(move |batches: usize| {
+        if batches == 1 {
+            mid_tx.send(()).unwrap();
+            go_rx.lock().unwrap().recv().unwrap();
+        }
+    }));
+    let config = env.config.clone();
+    let importing =
+        tokio::spawn(
+            async move { prro::archive::cli::import_command_with(&config, &file, opts).await },
+        );
+    tokio::task::spawn_blocking(move || mid_rx.recv())
+        .await
+        .unwrap()
+        .expect("the import wrote its first batch");
+    assert_eq!(archived(&env).await, 5, "the import is half-way");
+
+    // The database's process lock is free: the service could start.
+    drop(prro::runtime::singleton::acquire(&env.db).expect("the process lock is free"));
+    // The emergency operator action runs (service stopped: it boots the gateway itself).
+    let report = prro::operator_actions::run_command(
+        &env.config,
+        prro::operator_actions::ActionRequest::ResetStopMode {
+            fiscal_number: REGISTER.into(),
+            reason: "the cause is fixed".into(),
+        },
+        None,
+    )
+    .await;
+    assert_eq!(report.exit_code, 0, "{report:?}");
+    let mode: String = sqlx::query_scalar("SELECT mode FROM node_state WHERE fiscal_number = ?")
+        .bind(REGISTER)
+        .fetch_one(&main)
+        .await
+        .unwrap();
+    assert_eq!(mode, "ONLINE");
+    // A second import of the same archive waits for the first.
+    let second = import_command(&env.config, &history().write(&env.root, "again.gz"), false).await;
+    assert_eq!(second.code, 75, "{:#?}", second.lines);
+
+    go_tx.send(()).unwrap();
+    let out = importing.await.unwrap();
+    assert_eq!(out.code, 0, "{:#?}", out.lines);
+    assert_eq!(archived(&env).await, 19);
+    assert_eq!(archive_events(&main).await, vec!["ARCHIVE_IMPORTED"]);
+}
+
+// ─── A large file, for a timing by hand ──────────────────────────────────────────────────
+
+/// Writes a large invented exchange file and a gateway beside it, for timing the import with
+/// the release binary: `PRRO_ARCHIVE_BENCH_DIR=<dir> PRRO_ARCHIVE_BENCH_DOCS=<n>` (default
+/// 300 000), then `prro admin archive-import --config <dir>/gw.toml --file
+/// <dir>/bench.prro-archive.gz [--dry-run]`. Not part of the suite.
+#[tokio::test]
+#[ignore = "generates a large file for a timing by hand"]
+async fn generate_a_large_exchange_file() {
+    let Ok(dir) = std::env::var("PRRO_ARCHIVE_BENCH_DIR") else {
+        println!("TRACE set PRRO_ARCHIVE_BENCH_DIR");
+        return;
+    };
+    let docs: usize = std::env::var("PRRO_ARCHIVE_BENCH_DOCS")
+        .ok()
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(300_000);
+    let dir = PathBuf::from(dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let started = std::time::Instant::now();
+
+    // Pass 1, unsigned: the header's counts, period and tip.
+    let mut counts = std::collections::BTreeMap::<String, u64>::new();
+    let (mut first, mut last, mut tip) = (String::new(), String::new(), String::new());
+    let n = long_history(docs, false, |r| {
+        *counts.entry(r.kind.as_str().to_string()).or_default() += 1;
+        if first.is_empty() {
+            first = r.issued_at[..10].to_string();
+        }
+        last = r.issued_at[..10].to_string();
+        tip = r.content_sha256.clone();
+    });
+    let mut header = header_for(REGISTER, &[]);
+    header.counts = counts;
+    header.period.from = first;
+    header.period.to = last;
+    header.anchor_content_sha256 = Some(tip);
+    println!("TRACE pass 1: {n} documents in {:?}", started.elapsed());
+
+    // Pass 2, signed, through the format's writer.
+    let path = dir.join("bench.prro-archive.gz");
+    let out = std::io::BufWriter::new(std::fs::File::create(&path).unwrap());
+    let mut writer = prro_archive_contract::Writer::new(out, header).unwrap();
+    long_history(docs, true, |r| writer.record(&r).unwrap());
+    writer.finish().unwrap();
+    let bytes = std::fs::metadata(&path).unwrap().len();
+    println!(
+        "TRACE wrote {n} signed documents, {bytes} bytes, in {:?}",
+        started.elapsed()
+    );
+
+    // A gateway beside it.
+    let p = |p: &Path| p.display().to_string().replace('\\', "/");
+    std::fs::write(
+        dir.join("gw.toml"),
+        format!(
+            "app_name = \"prro\"\nversion = \"0.1.0\"\n\n[database]\ndb_path = \"{db}\"\n\
+             secure_db_path = \"{db}_secure\"\n\n[admin_ui]\nenabled = false\n\
+             listen = \"127.0.0.1:8445\"\n\n[backup]\ndir = \"{backups}\"\n",
+            db = p(&dir.join("gw.db")),
+            backups = p(&dir.join("backups")),
+        ),
+    )
+    .unwrap();
+    prro::db::open_pool(&dir.join("gw.db"))
+        .await
+        .unwrap()
+        .close()
+        .await;
+}
+
 // ─── The command line ────────────────────────────────────────────────────────────────────
 
 fn prro(args: &[&str]) -> std::process::Output {
@@ -886,6 +1052,14 @@ fn the_commands_through_the_binary() {
         String::from_utf8_lossy(&dry.stderr)
     );
     assert!(String::from_utf8_lossy(&dry.stdout).contains("WOULD IMPORT"));
+
+    // A real import needs the gateway's database; `migrate` makes it.
+    let migrate = prro(&["migrate", "--config", config]);
+    assert!(
+        migrate.status.success(),
+        "{}",
+        String::from_utf8_lossy(&migrate.stderr)
+    );
 
     let refused = prro(&[
         "admin",

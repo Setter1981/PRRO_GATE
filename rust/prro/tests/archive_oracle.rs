@@ -285,6 +285,61 @@ async fn issue_a_day(app: &App) {
     assert_eq!(z.document_state, DocState::Ack);
 }
 
+/// The exchange file of `records`, through the format's own writer.
+fn export_file(dir: &Path, records: &[Record]) -> std::path::PathBuf {
+    let header = own_history_header(FN, records, "2026-12-15T10:00:00Z");
+    let mut writer = Writer::new(Vec::new(), header).unwrap();
+    for record in records {
+        writer.record(record).unwrap();
+    }
+    let file = dir.join("own.prro-archive.gz");
+    std::fs::write(&file, writer.finish().unwrap()).unwrap();
+    file
+}
+
+/// The register's ledger, booted and issued, and its documents as exchange records.
+async fn own_history(dir: &Path) -> (App, Vec<Record>) {
+    let db_path = dir.join("oracle.db");
+    let cfg =
+        AppConfig::from_toml(&cfg_toml(&db_path.display().to_string().replace('\\', "/"))).unwrap();
+    let app = App::boot(cfg).await.unwrap();
+    issue_a_day(&app).await;
+    let records = ledger_documents(app.db(), FN)
+        .await
+        .unwrap()
+        .iter()
+        .map(|doc| match record_from_ledger(doc) {
+            Mapped::Record(record) => *record,
+            other => panic!("lnd {}: {other:?}", doc.lnd),
+        })
+        .collect();
+    (app, records)
+}
+
+/// The "ledger" anchor cannot carry a foreign file: when the file's newest document is one this
+/// gateway issued, EVERY issued document of the file must be one of its ledger, with the same
+/// content hash — here the first one is another program's shift open, and the file is refused.
+#[tokio::test]
+async fn a_file_ending_in_our_document_but_carrying_a_foreign_one_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, mut records) = own_history(dir.path()).await;
+    let mut foreign = archive_common::ChainBuilder::new(FN, None);
+    foreign.shift_open("2026-07-07T09:00:00");
+    records[0] = foreign.records.remove(0);
+    let file = export_file(dir.path(), &records);
+
+    let archive = dir.path().join("mixed-archive.db");
+    let report = import(Some(app.db()), &archive, &file, &ImportOptions::new(false)).await;
+    match &report.outcome {
+        Outcome::Refused(r) => {
+            assert_eq!(r.code, "ANCHOR_MISMATCH", "{r}");
+            assert_eq!(r.line, Some(2), "the foreign document's line: {r}");
+        }
+        other => panic!("a mixed file must be refused, got {other:?}"),
+    }
+    assert!(!archive.exists(), "nothing archived");
+}
+
 #[tokio::test]
 async fn the_archive_holds_exactly_what_the_ledger_issued() {
     let dir = tempfile::tempdir().unwrap();
@@ -306,13 +361,7 @@ async fn the_archive_holds_exactly_what_the_ledger_issued() {
             other => panic!("lnd {}: {other:?}", doc.lnd),
         })
         .collect();
-    let header = own_history_header(FN, &records, "2026-12-15T10:00:00Z");
-    let mut writer = Writer::new(Vec::new(), header).unwrap();
-    for record in &records {
-        writer.record(record).unwrap();
-    }
-    let file = dir.path().join("own.prro-archive.gz");
-    std::fs::write(&file, archive_common::gzip(&writer.finish().unwrap())).unwrap();
+    let file = export_file(dir.path(), &records);
 
     let archive = dir.path().join("oracle-archive.db");
     let report = import(Some(app.db()), &archive, &file, &ImportOptions::new(false)).await;

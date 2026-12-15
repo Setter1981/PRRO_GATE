@@ -1,19 +1,19 @@
-//! One pass over an exchange file on disk: the file's own hash, the gzip stream, the format
-//! (`prro_archive_contract::Reader`) and each record's checks ([`super::verify`]) — streamed,
-//! a record at a time, so a file of any size is read in bounded memory.
+//! One pass over an exchange file on disk: the file's own hash, then the format's reader
+//! (`prro_archive_contract::Reader::open` — the gzip stream decompressed as it is read, the
+//! line cap enforced on the decompressed bytes) and each record's checks ([`super::verify`]) —
+//! streamed, a record at a time, so a file of any size is read in bounded memory.
 //!
-//! Every failure is a [`Refusal`] with a stable code: `NOT_GZIP`, `GZIP_CORRUPT`, `TRUNCATED`,
-//! `FILE_UNREADABLE`, the format's codes (`prro_archive_contract::Code`) and the record checks'.
-//! Nothing here writes anything.
+//! Every failure is a [`Refusal`] with a stable code: `NOT_GZIP`, `FILE_UNREADABLE`, the
+//! format's codes (`prro_archive_contract::Code`: `TRUNCATED`, `GZIP_CORRUPT`, …) and the record
+//! checks'. Nothing here writes anything.
 
 use std::fs::File;
-use std::io::{BufReader, Read};
+use std::io::Read;
 use std::path::Path;
 
-use prro_archive_contract::{Code, FormatError, Header, Reader, Summary};
+use prro_archive_contract::{Code, FileReader, FormatError, Header, Reader, Summary};
 use sha2::{Digest, Sha256};
 
-use super::gzip::GzipReader;
 use super::verify::{verify_record, Verified};
 use super::Refusal;
 
@@ -33,8 +33,6 @@ impl<R: Read> Read for Hashing<R> {
     }
 }
 
-type Stream = BufReader<GzipReader<Hashing<File>>>;
-
 /// The file as a whole, once read to its end.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileFacts {
@@ -44,13 +42,9 @@ pub struct FileFacts {
 }
 
 fn refusal(e: FormatError) -> Refusal {
-    let code = match (e.code, e.io_kind) {
-        (Code::Truncated | Code::ReadFailed, Some(std::io::ErrorKind::InvalidData)) => {
-            "GZIP_CORRUPT"
-        }
-        (Code::Truncated, _) => "TRUNCATED",
-        (Code::ReadFailed, _) => "FILE_UNREADABLE",
-        (code, _) => code.as_str(),
+    let code = match e.code {
+        Code::ReadFailed => "FILE_UNREADABLE",
+        code => code.as_str(),
     };
     Refusal {
         code,
@@ -61,7 +55,7 @@ fn refusal(e: FormatError) -> Refusal {
 
 /// One pass over a file.
 pub struct FilePass {
-    reader: Reader<Stream>,
+    reader: FileReader<Hashing<File>>,
 }
 
 impl FilePass {
@@ -85,8 +79,7 @@ impl FilePass {
             hasher: Sha256::new(),
             bytes: 0,
         };
-        let stream = BufReader::with_capacity(256 * 1024, GzipReader::new(hashing));
-        let reader = Reader::open(stream).map_err(refusal)?;
+        let reader = Reader::open(hashing).map_err(refusal)?;
         Ok(FilePass { reader })
     }
 
@@ -110,9 +103,9 @@ impl FilePass {
             .summary()
             .cloned()
             .ok_or_else(|| Refusal::new("TRUNCATED", "the file was not read to its trailer"))?;
-        let mut hashing = self.reader.into_inner().into_inner().into_inner();
-        // The gzip reader has seen the end of the file; read whatever it did not, so the
-        // hash is the whole file's.
+        let mut hashing = self.reader.into_file();
+        // The decoder has seen the end of the file; read whatever it did not, so the hash is
+        // the whole file's.
         std::io::copy(&mut hashing, &mut std::io::sink())
             .map_err(|e| Refusal::new("FILE_UNREADABLE", format!("reading to the end: {e}")))?;
         Ok(FileFacts {

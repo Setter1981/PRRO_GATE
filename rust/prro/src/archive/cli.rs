@@ -5,12 +5,14 @@
 //! tax numbers of people (as `adopt-register --dry-run`). Strings that come from an exchange
 //! file (the producer, the source program) are shown bounded and without control characters.
 //!
-//! Locks: a real import takes what a settings command takes
-//! (`runtime::singleton::acquire_for_settings`) — the database to itself, or a place beside a
-//! running service, which it does not disturb (it writes only the archive and one audit row);
-//! two archive imports never run at once, nor an import beside a restore or a migration. A dry
-//! run, `archive-find` and `archive-export` only read: no lock, nothing migrated, nothing
-//! created.
+//! Locks: a real import takes the ARCHIVE's own lock (`<archive>.pid`) for its run — two
+//! imports, or an import and `restore-backup --archive`, never overlap — and NOT the main
+//! database's process lock nor the settings lock: an import of minutes must not stop the
+//! service from starting (a restart, an update) or an operator action from running (with the
+//! service stopped every operator action boots the gateway, which takes the process lock). It
+//! reads the main database and appends one audit row there; SQLite's own locking orders that
+//! append with the service's writes. A dry run, `archive-find` and `archive-export` only read:
+//! no lock, nothing migrated, nothing created.
 //!
 //! Exit codes: 0 done (or would be); 64 refused (the file, the archive's content or the
 //! command line); 66 the exchange file cannot be read; 73 an export target exists; 74 a
@@ -24,7 +26,6 @@ use super::store::{self, ArchivedDocument, Query, ReadOpen};
 use super::Refusal;
 use crate::config::AppConfig;
 use crate::db::restore::DatabaseKind;
-use crate::runtime::singleton::{acquire_for_settings, SettingsLock};
 use prro_archive_contract::{hex_lower, Kind};
 
 /// What a command printed and how it exits.
@@ -193,46 +194,65 @@ pub fn report_lines(report: &Report, dry_run: bool) -> Vec<String> {
     lines
 }
 
-/// The main database for an import: per the lock the command got.
-async fn open_main(
-    cfg: &AppConfig,
-    lock: &SettingsLock,
-) -> Result<sqlx::SqlitePool, CommandOutput> {
+/// The main database for a real import: it must exist and be at the schema this program
+/// knows (the import reads it and appends one audit row; it never migrates it). Opened
+/// without the process lock — whoever holds it (the service, an operator action, a migration)
+/// is not waited for and not blocked.
+async fn open_main(cfg: &AppConfig) -> Result<sqlx::SqlitePool, CommandOutput> {
     let path = &cfg.database.db_path;
-    match lock {
-        SettingsLock::Alone(_) => crate::db::open_pool(path)
-            .await
-            .map_err(|e| CommandOutput::fail(74, format!("opening the main database: {e}"))),
-        SettingsLock::BesideService(_) => {
-            let pool = crate::db::open_pool_no_migrate(path)
-                .await
-                .map_err(|e| CommandOutput::fail(74, format!("opening the main database: {e}")))?;
-            let applied = crate::db::applied_schema_version(&pool).await;
-            let known = DatabaseKind::Main.known_schema_version();
-            if applied != Some(known) {
-                pool.close().await;
-                return Err(CommandOutput::fail(
-                    75,
-                    format!(
-                        "a gateway is serving on this database and its schema is {applied:?}, \
-                         while this program knows {known}: use the gateway's own prro, or stop \
-                         the gateway first"
-                    ),
-                ));
-            }
-            Ok(pool)
-        }
+    if !path.exists() {
+        return Err(CommandOutput::fail(
+            74,
+            format!(
+                "REFUSED MAIN_DATABASE: there is no main database at {} — the archive is \
+                 imported into a gateway that exists (run `prro migrate` first)",
+                path.display()
+            ),
+        ));
     }
+    let pool = crate::db::open_pool_no_migrate(path)
+        .await
+        .map_err(|e| CommandOutput::fail(74, format!("opening the main database: {e}")))?;
+    let applied = crate::db::applied_schema_version(&pool).await;
+    let known = DatabaseKind::Main.known_schema_version();
+    if applied != Some(known) {
+        pool.close().await;
+        return Err(CommandOutput::fail(
+            75,
+            format!(
+                "the main database's schema is {applied:?}, while this program knows {known}: \
+                 use the gateway's own prro, or run `prro migrate` with this one first"
+            ),
+        ));
+    }
+    Ok(pool)
+}
+
+/// The archive's own lock (`<archive>.pid`): one import or archive restore at a time. Taken by
+/// a real import for its whole run; it is not the database's process lock, so the service can
+/// start and every operator action runs while an import goes on.
+fn archive_lock(archive_path: &Path) -> Result<crate::runtime::singleton::PidLock, CommandOutput> {
+    crate::runtime::singleton::acquire(archive_path).map_err(|e| {
+        CommandOutput::fail(
+            75,
+            format!("another archive import or restore is running on this archive: {e:#}"),
+        )
+    })
 }
 
 /// `prro admin archive-import --config … --file … [--dry-run]`.
 pub async fn import_command(config: &Path, file: &Path, dry_run: bool) -> CommandOutput {
+    import_command_with(config, file, ImportOptions::new(dry_run)).await
+}
+
+/// [`import_command`] with the import's options (tests hold an import half-way with them).
+pub async fn import_command_with(config: &Path, file: &Path, opts: ImportOptions) -> CommandOutput {
     let cfg = match load(config) {
         Ok(cfg) => cfg,
         Err(out) => return out,
     };
     let archive_path = store::archive_path(&cfg);
-    let opts = ImportOptions::new(dry_run);
+    let dry_run = opts.dry_run;
     if dry_run {
         let main = if cfg.database.db_path.exists() {
             match crate::db::open_pool_no_migrate(&cfg.database.db_path).await {
@@ -251,11 +271,11 @@ pub async fn import_command(config: &Path, file: &Path, dry_run: bool) -> Comman
         return CommandOutput::new(exit_code(&report), report_lines(&report, true));
     }
 
-    let lock = match acquire_for_settings(&cfg.database.db_path) {
+    let lock = match archive_lock(&archive_path) {
         Ok(lock) => lock,
-        Err(e) => return CommandOutput::fail(75, format!("archive-import: {e}")),
+        Err(out) => return out,
     };
-    let main = match open_main(&cfg, &lock).await {
+    let main = match open_main(&cfg).await {
         Ok(pool) => pool,
         Err(out) => return out,
     };
@@ -637,7 +657,8 @@ pub async fn check_restore_snapshot(snapshot: &Path) -> Result<i64, String> {
 }
 
 /// The archive half of `prro admin restore-backup --archive <snapshot>`: under the process
-/// lock (the service must be stopped), the snapshot put in place of the configured archive.
+/// lock (the service must be stopped, as for every restore) and the archive's own (no import
+/// is running), the snapshot put in place of the configured archive.
 pub async fn restore_command(config: &Path, snapshot: &Path) -> CommandOutput {
     let cfg = match load(config) {
         Ok(cfg) => cfg,
@@ -646,6 +667,10 @@ pub async fn restore_command(config: &Path, snapshot: &Path) -> CommandOutput {
     let _lock = match crate::runtime::singleton::acquire(&cfg.database.db_path) {
         Ok(lock) => lock,
         Err(e) => return CommandOutput::fail(75, format!("restore-backup --archive: {e}")),
+    };
+    let _archive_lock = match archive_lock(&store::archive_path(&cfg)) {
+        Ok(lock) => lock,
+        Err(out) => return out,
     };
     let main = match crate::db::open_pool(&cfg.database.db_path).await {
         Ok(pool) => pool,

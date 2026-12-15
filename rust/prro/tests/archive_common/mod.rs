@@ -57,13 +57,16 @@ pub struct ChainBuilder {
     returns: u32,
     cash_in: i64,
     cash_out: i64,
+    seq: u64,
+    /// `false`: the documents' XML alone, unsigned (a cheap first pass of a large file).
+    pub sign: bool,
     pub records: Vec<Record>,
 }
 
 /// One document to add.
 struct Doc {
     kind: Kind,
-    at: &'static str,
+    at: String,
     offline_code: Option<String>,
     status: Status,
     total_kop: Option<i64>,
@@ -83,6 +86,8 @@ impl ChainBuilder {
             returns: 0,
             cash_in: 0,
             cash_out: 0,
+            seq: 0,
+            sign: true,
             records: Vec::new(),
         }
     }
@@ -134,7 +139,7 @@ impl ChainBuilder {
             }
         };
         let zn = doc.z_number.unwrap_or(0) as u32;
-        let header = self.header(doc.at, zn, doc.offline_code.as_deref());
+        let header = self.header(&doc.at, zn, doc.offline_code.as_deref());
         let sum = doc.total_kop.unwrap_or(0);
         let canonical = match doc.kind {
             Kind::ShiftOpen => CanonicalDoc::ShiftOpen(ShiftOpenPayload {
@@ -188,40 +193,52 @@ impl ChainBuilder {
         } else {
             None
         };
+        let answer = format!("invented answer for {}", hex_lower(&hash));
         let server_answer = match (doc.kind, &doc.offline_code, issued) {
             (_, _, false) => None,
             (Kind::ZReport, _, _) | (_, Some(_), _) => Some(ServerAnswer {
                 kind: AnswerKind::SignedAnswer,
-                data_b64: Some(b64_encode(&attached_cms(
-                    format!("invented answer for {}", hex_lower(&hash)).as_bytes(),
-                ))),
+                data_b64: Some(b64_encode(&if self.sign {
+                    attached_cms(answer.as_bytes())
+                } else {
+                    answer.into_bytes()
+                })),
             }),
             _ => Some(ServerAnswer {
                 kind: AnswerKind::FiscalNumberOnly,
                 data_b64: None,
             }),
         };
+        self.seq += 1;
+        let content = if self.sign {
+            Content {
+                signed_b64: Some(b64_encode(&attached_cms(&xml))),
+                xml_b64: None,
+            }
+        } else {
+            Content {
+                signed_b64: None,
+                xml_b64: Some(b64_encode(&xml)),
+            }
+        };
         let record = Record {
             register_fn: self.register.clone(),
             kind: doc.kind,
             status: doc.status,
-            issued_at: doc.at.into(),
+            issued_at: doc.at.clone(),
             fiscal_id,
             issued_offline: doc.offline_code.is_some(),
             offline_code: doc.offline_code.clone(),
             local_number: Some(u64::from(local)),
             z_number: doc.z_number,
             total_kop: doc.total_kop,
-            content: Content {
-                signed_b64: Some(b64_encode(&attached_cms(&xml))),
-                xml_b64: None,
-            },
+            content,
             content_sha256: hex_lower(&hash),
             previous_hash: self.tip.map(|t| hex_lower(&t)),
             server_answer,
             shift_ref: Some(format!("shift-{}", self.shift)),
             offline_session_ref: doc.offline_code.as_ref().map(|_| "session-1".to_string()),
-            source_record_id: Some(format!("{}", self.records.len() + 1)),
+            source_record_id: Some(self.seq.to_string()),
             extras: (doc.kind == Kind::Sale)
                 .then(|| serde_json::json!({"lines": ["Invented item x1"]})),
         };
@@ -243,7 +260,7 @@ impl ChainBuilder {
         self.records.last_mut().unwrap()
     }
 
-    pub fn shift_open(&mut self, at: &'static str) -> &mut Self {
+    pub fn shift_open(&mut self, at: &str) -> &mut Self {
         self.shift += 1;
         self.sells = 0;
         self.returns = 0;
@@ -251,7 +268,7 @@ impl ChainBuilder {
         self.cash_out = 0;
         self.add(Doc {
             kind: Kind::ShiftOpen,
-            at,
+            at: at.to_string(),
             offline_code: None,
             status: Status::Issued,
             total_kop: None,
@@ -260,10 +277,10 @@ impl ChainBuilder {
         self
     }
 
-    pub fn doc(&mut self, kind: Kind, at: &'static str, sum: i64) -> &mut Self {
+    pub fn doc(&mut self, kind: Kind, at: &str, sum: i64) -> &mut Self {
         self.add(Doc {
             kind,
-            at,
+            at: at.to_string(),
             offline_code: None,
             status: Status::Issued,
             total_kop: Some(sum),
@@ -272,16 +289,10 @@ impl ChainBuilder {
         self
     }
 
-    pub fn offline(
-        &mut self,
-        kind: Kind,
-        at: &'static str,
-        code: &str,
-        sum: Option<i64>,
-    ) -> &mut Self {
+    pub fn offline(&mut self, kind: Kind, at: &str, code: &str, sum: Option<i64>) -> &mut Self {
         self.add(Doc {
             kind,
-            at,
+            at: at.to_string(),
             offline_code: Some(code.into()),
             status: Status::Issued,
             total_kop: sum,
@@ -290,10 +301,10 @@ impl ChainBuilder {
         self
     }
 
-    pub fn voided_sale(&mut self, at: &'static str, sum: i64) -> &mut Self {
+    pub fn voided_sale(&mut self, at: &str, sum: i64) -> &mut Self {
         self.add(Doc {
             kind: Kind::Sale,
-            at,
+            at: at.to_string(),
             offline_code: None,
             status: Status::Voided,
             total_kop: Some(sum),
@@ -302,12 +313,12 @@ impl ChainBuilder {
         self
     }
 
-    pub fn z(&mut self, at: &'static str) -> &mut Self {
+    pub fn z(&mut self, at: &str) -> &mut Self {
         let n = self.z_next;
         self.z_next += 1;
         self.add(Doc {
             kind: Kind::ZReport,
-            at,
+            at: at.to_string(),
             offline_code: None,
             status: Status::Issued,
             total_kop: None,
@@ -368,18 +379,19 @@ impl Fixture {
         }
     }
 
-    /// The JSON Lines, through the format's own writer.
+    /// The decompressed JSON Lines (the same bytes the writer compresses).
     pub fn jsonl(&self) -> Vec<u8> {
+        raw_jsonl(&self.header, &self.records, None)
+    }
+
+    /// The exchange file, through the format's own writer (which checks every line and
+    /// compresses).
+    pub fn gz(&self) -> Vec<u8> {
         let mut w = Writer::new(Vec::new(), self.header.clone()).expect("header");
         for r in &self.records {
             w.record(r).expect("record");
         }
         w.finish().expect("trailer")
-    }
-
-    /// The exchange file: gzip of [`Fixture::jsonl`].
-    pub fn gz(&self) -> Vec<u8> {
-        gzip(&self.jsonl())
     }
 
     /// Write the exchange file into `dir`.
@@ -405,9 +417,12 @@ pub fn raw_jsonl(header: &Header, records: &[Record], trailer: Option<Trailer>) 
     out
 }
 
-/// gzip, as stored blocks.
+/// One gzip member of `bytes` — for files written WITHOUT the format's writer.
 pub fn gzip(bytes: &[u8]) -> Vec<u8> {
-    prro::transports::dps_cmd::http::gzip_stored(bytes)
+    use std::io::Write as _;
+    let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    e.write_all(bytes).expect("compress");
+    e.finish().expect("compress")
 }
 
 /// The standard invented history (module docs).
@@ -485,4 +500,42 @@ pub fn answer_of(record: &Record) -> Option<Vec<u8>> {
         .as_ref()
         .and_then(|a| a.data_b64.as_deref())
         .map(|d| prro_archive_contract::b64_decode(d).unwrap())
+}
+
+/// A long invented history of [`REGISTER`] — at least `docs` documents, a day at a time: a
+/// shift open, 200 sales, every seventh day an offline session (BEGIN, three sales, END), a Z
+/// — handed to `sink` one by one (nothing of it is kept). `sign: false` gives the XML alone
+/// (a cheap first pass for the header's counts and tip). The same `docs` gives the same
+/// documents either way. Returns how many.
+pub fn long_history(docs: usize, sign: bool, mut sink: impl FnMut(Record)) -> usize {
+    let mut b = ChainBuilder::new(REGISTER, Some(BEFORE_THE_FILE));
+    b.sign = sign;
+    let mut day = chrono::NaiveDate::from_ymd_opt(2015, 1, 1).unwrap();
+    let mut n = 0;
+    let mut index = 0u32;
+    while n < docs {
+        let d = day.format("%Y-%m-%d").to_string();
+        b.shift_open(&format!("{d}T08:00:00"));
+        for i in 0..200u32 {
+            let at = format!("{d}T{:02}:{:02}:{:02}", 9 + i / 60, i % 60, 0);
+            b.doc(Kind::Sale, &at, 1000 + i64::from(i));
+        }
+        if index % 7 == 0 {
+            let code = |k: u32| format!("OFF-{index}-{k}");
+            b.offline(Kind::OfflineBegin, &format!("{d}T13:00:00"), &code(1), None);
+            for k in 0..3u32 {
+                let at = format!("{d}T13:0{}:00", k + 1);
+                b.offline(Kind::Sale, &at, &code(k + 2), Some(500));
+            }
+            b.offline(Kind::OfflineEnd, &format!("{d}T13:30:00"), &code(5), None);
+        }
+        b.z(&format!("{d}T20:00:00"));
+        for record in b.records.drain(..) {
+            sink(record);
+            n += 1;
+        }
+        day = day.succ_opt().unwrap();
+        index += 1;
+    }
+    n
 }

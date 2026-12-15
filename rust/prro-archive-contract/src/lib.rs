@@ -7,13 +7,16 @@
 //! never interpreted.
 //!
 //! This crate is what both sides share: the serde types, the structural rules
-//! ([`Record::check`]), a [`Writer`] that cannot produce a file the [`Reader`] would refuse,
-//! and the [`Reader`]. A tool depends on it by path; it never depends on the gateway (`prro`).
+//! ([`Record::check`]), a [`Writer`] that writes the whole file — gzip included — and cannot
+//! produce one the [`Reader`] would refuse, and the [`Reader`] ([`Reader::open`] reads the
+//! file, decompressing as it goes). A tool depends on it by path; it never depends on the
+//! gateway (`prro`). Compression is `flate2` (pure Rust, `miniz_oxide`).
 //!
 //! # The file
 //!
 //! gzip (RFC 1952; one or more members) of JSON Lines — UTF-8, one JSON object per line, each
-//! line ended by `\n` (no `\r`), at most [`MAX_LINE_BYTES`] bytes:
+//! line ended by `\n` (no `\r`), at most [`MAX_LINE_BYTES`] bytes (enforced on the
+//! decompressed stream while it is read: a file is never inflated whole into memory):
 //!
 //! ```text
 //! line 1        {"header":  Header}
@@ -81,9 +84,12 @@
 //! import.
 
 use std::collections::BTreeMap;
-use std::io::{BufRead, Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 
 use base64::Engine as _;
+use flate2::read::MultiGzDecoder;
+use flate2::write::GzEncoder;
+use flate2::Compression;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -323,8 +329,11 @@ pub struct Trailer {
 /// ([`Code::as_str`]) — scripts and the gateway's audit rows use it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Code {
-    /// The file ends before its trailer.
+    /// The file ends before its trailer (the gzip stream, or the lines in it, cut short).
     Truncated,
+    /// The gzip stream is damaged (not gzip, a corrupt deflate stream, a checksum or size
+    /// that does not match).
+    GzipCorrupt,
     /// The bytes could not be read.
     ReadFailed,
     /// A line is longer than [`MAX_LINE_BYTES`].
@@ -360,6 +369,7 @@ impl Code {
     pub fn as_str(self) -> &'static str {
         match self {
             Code::Truncated => "TRUNCATED",
+            Code::GzipCorrupt => "GZIP_CORRUPT",
             Code::ReadFailed => "READ_FAILED",
             Code::LineTooLong => "LINE_TOO_LONG",
             Code::HeaderMissing => "HEADER_MISSING",
@@ -385,8 +395,7 @@ pub struct FormatError {
     pub code: Code,
     pub line: Option<u64>,
     pub detail: String,
-    /// For [`Code::Truncated`] / [`Code::ReadFailed`]: the kind of the read error, so a caller
-    /// that decompresses can tell a damaged stream (`InvalidData`) from a short one.
+    /// For a refusal that came from reading: the kind of the read error.
     pub io_kind: Option<std::io::ErrorKind>,
 }
 
@@ -400,11 +409,15 @@ impl FormatError {
         }
     }
 
+    /// A read error: a stream cut short (`flate2` says `UnexpectedEof` — also for a deflate
+    /// stream that ends early), a damaged one (`InvalidInput` / `InvalidData`: a bad header, a
+    /// corrupt deflate stream, a CRC or size mismatch), or the bytes themselves unreadable.
     fn read(line: u64, e: &std::io::Error) -> Self {
-        let code = if e.kind() == std::io::ErrorKind::UnexpectedEof {
-            Code::Truncated
-        } else {
-            Code::ReadFailed
+        use std::io::ErrorKind;
+        let code = match e.kind() {
+            ErrorKind::UnexpectedEof => Code::Truncated,
+            ErrorKind::InvalidInput | ErrorKind::InvalidData => Code::GzipCorrupt,
+            _ => Code::ReadFailed,
         };
         FormatError {
             code,
@@ -787,21 +800,24 @@ impl Tally {
 
 // ─── Writer ──────────────────────────────────────────────────────────────────────────────
 
-/// Writes a file's lines (not compressed: wrap `out` in a gzip encoder). Every line is checked
+/// Writes an exchange file — the gzip-compressed lines — into `out`. Every line is checked
 /// first, and the trailer is written only when the records agree with the header — so a
-/// finished file is one the [`Reader`] accepts.
+/// finished file is one the [`Reader`] accepts. [`Writer::finish`] ends the gzip stream and
+/// gives `out` back; a writer dropped without it leaves a file the reader refuses
+/// (`TRUNCATED`).
 pub struct Writer<W: Write> {
-    out: W,
+    out: GzEncoder<W>,
     header: Header,
     hasher: Sha256,
     tally: Tally,
 }
 
 impl<W: Write> Writer<W> {
-    pub fn new(mut out: W, header: Header) -> Result<Self, FormatError> {
+    pub fn new(out: W, header: Header) -> Result<Self, FormatError> {
         header
             .check()
             .map_err(|(code, detail)| FormatError::new(code, Some(1), detail))?;
+        let mut out = GzEncoder::new(out, Compression::default());
         let bytes = encode_line(&Line::Header(Box::new(header.clone())));
         let mut hasher = Sha256::new();
         hasher.update(&bytes);
@@ -836,7 +852,8 @@ impl<W: Write> Writer<W> {
         Ok(())
     }
 
-    /// Check the records against the header, write the trailer, give back `out`.
+    /// Check the records against the header, write the trailer, end the gzip stream, give back
+    /// `out`.
     pub fn finish(mut self) -> Result<W, FormatError> {
         let line = self.tally.records + 2;
         self.tally
@@ -848,9 +865,14 @@ impl<W: Write> Writer<W> {
         };
         self.out
             .write_all(&encode_line(&Line::Trailer(trailer)))
-            .and_then(|()| self.out.flush())
             .map_err(|e| FormatError::new(Code::WriteFailed, Some(line), e.to_string()))?;
-        Ok(self.out)
+        let mut out = self
+            .out
+            .finish()
+            .map_err(|e| FormatError::new(Code::WriteFailed, Some(line), e.to_string()))?;
+        out.flush()
+            .map_err(|e| FormatError::new(Code::WriteFailed, Some(line), e.to_string()))?;
+        Ok(out)
     }
 }
 
@@ -871,10 +893,13 @@ pub struct Summary {
     pub lines_sha256: String,
 }
 
-/// Reads a file's lines (already decompressed) and refuses at the first thing wrong: the
-/// header on [`Reader::open`], each record as [`Reader::next_record`] reaches it, and at the
-/// end the trailer, the counts and the anchor claim. A caller that must not act on a file it
-/// has not read to the end reads it all first.
+/// Reads an exchange file and refuses at the first thing wrong: the header on
+/// [`Reader::open`], each record as [`Reader::next_record`] reaches it, and at the end the
+/// trailer, the counts and the anchor claim. A caller that must not act on a file it has not
+/// read to the end reads it all first.
+///
+/// [`Reader::open`] reads the file itself (gzip, decompressed as it is read, never whole);
+/// [`Reader::open_lines`] reads lines something else already decompressed.
 pub struct Reader<R: BufRead> {
     input: R,
     header: Header,
@@ -916,9 +941,29 @@ fn json_of(buf: &[u8], line: u64) -> Result<&[u8], FormatError> {
     Ok(json)
 }
 
+/// The reader of an exchange file: the lines of the gzip stream of `R`.
+pub type FileReader<R> = Reader<BufReader<MultiGzDecoder<R>>>;
+
+impl<R: Read> Reader<BufReader<MultiGzDecoder<R>>> {
+    /// Open an exchange file — gzip, one or more members — and read its header. The file is
+    /// decompressed as it is read; a line longer than [`MAX_LINE_BYTES`] is refused once that
+    /// many bytes are out, so a small file that inflates to gigabytes costs no more than that.
+    pub fn open(file: R) -> Result<Self, FormatError> {
+        Reader::open_lines(BufReader::with_capacity(
+            256 * 1024,
+            MultiGzDecoder::new(file),
+        ))
+    }
+
+    /// The file's reader back (a caller hashing the raw file reads its rest).
+    pub fn into_file(self) -> R {
+        self.input.into_inner().into_inner()
+    }
+}
+
 impl<R: BufRead> Reader<R> {
-    /// Read and check the header.
-    pub fn open(mut input: R) -> Result<Self, FormatError> {
+    /// Read and check the header of lines already decompressed.
+    pub fn open_lines(mut input: R) -> Result<Self, FormatError> {
         let mut buf = Vec::new();
         if !read_line(&mut input, &mut buf, 1)? {
             return Err(FormatError::new(
@@ -1085,7 +1130,11 @@ impl<R: BufRead> Reader<R> {
                 ),
             ));
         }
-        // Nothing may follow.
+        // Nothing may follow, and the stream must end cleanly: reading on reaches the end of
+        // the gzip stream, where its checksum and size are checked (a footer cut short is
+        // `TRUNCATED`, a wrong one or bytes that are no gzip member `GZIP_CORRUPT` — or
+        // `TRUNCATED` when fewer than a member header's ten), and more decompressed bytes are
+        // `DATA_AFTER_TRAILER`.
         let mut rest = [0u8; 1];
         match self.input.read(&mut rest) {
             Ok(0) => {}
@@ -1168,6 +1217,7 @@ mod tests {
         }
     }
 
+    /// The exchange file, as the writer writes it (gzip).
     fn file() -> Vec<u8> {
         let mut w = Writer::new(Vec::new(), header()).unwrap();
         w.record(&record(b"one", None, "1")).unwrap();
@@ -1175,8 +1225,22 @@ mod tests {
         w.finish().unwrap()
     }
 
-    fn read_all(bytes: &[u8]) -> Result<(Vec<ReadRecord>, Summary), FormatError> {
-        let mut r = Reader::open(bytes)?;
+    /// The file's lines, decompressed.
+    fn lines() -> Vec<u8> {
+        let mut out = Vec::new();
+        MultiGzDecoder::new(&file()[..])
+            .read_to_end(&mut out)
+            .unwrap();
+        out
+    }
+
+    fn gz(bytes: &[u8]) -> Vec<u8> {
+        let mut e = GzEncoder::new(Vec::new(), Compression::default());
+        e.write_all(bytes).unwrap();
+        e.finish().unwrap()
+    }
+
+    fn drain<R: BufRead>(mut r: Reader<R>) -> Result<(Vec<ReadRecord>, Summary), FormatError> {
         let mut out = Vec::new();
         while let Some(rec) = r.next_record()? {
             out.push(rec);
@@ -1185,22 +1249,120 @@ mod tests {
         Ok((out, summary))
     }
 
+    /// Read an exchange file (gzip).
+    fn read_file(bytes: &[u8]) -> Result<(Vec<ReadRecord>, Summary), FormatError> {
+        drain(Reader::open(bytes)?)
+    }
+
+    /// Read decompressed lines.
+    fn read_lines(bytes: &[u8]) -> Result<(Vec<ReadRecord>, Summary), FormatError> {
+        drain(Reader::open_lines(bytes)?)
+    }
+
     fn code_of(bytes: &[u8]) -> Code {
-        read_all(bytes).expect_err("refused").code
+        read_lines(bytes).expect_err("refused").code
+    }
+
+    fn file_code_of(bytes: &[u8]) -> Code {
+        read_file(bytes).expect_err("refused").code
     }
 
     #[test]
     fn written_file_reads_back() {
-        let (records, summary) = read_all(&file()).unwrap();
+        let bytes = file();
+        assert_eq!(&bytes[..2], &[0x1f, 0x8b], "the writer writes gzip");
+        let (records, summary) = read_file(&bytes).unwrap();
         assert_eq!(records.len(), 2);
         assert_eq!(records[1].line, 3);
         assert_eq!(records[0].decoded.xml.as_deref(), Some(&b"one"[..]));
         assert_eq!(summary.record_count, 2);
+        assert_eq!(read_lines(&lines()).unwrap().1, summary);
+    }
+
+    #[test]
+    fn several_gzip_members_are_one_file() {
+        let plain = lines();
+        let cut = plain.len() / 3;
+        let mut members = gz(&plain[..cut]);
+        members.extend(gz(&plain[cut..2 * cut]));
+        members.extend(gz(&plain[2 * cut..]));
+        assert_eq!(read_file(&members).unwrap().0.len(), 2);
+    }
+
+    #[test]
+    fn a_cut_or_damaged_gzip_stream_is_refused() {
+        let bytes = file();
+        for cut in 0..bytes.len() {
+            let code = file_code_of(&bytes[..cut]);
+            assert!(
+                matches!(code, Code::Truncated | Code::GzipCorrupt),
+                "cut at {cut}: {code:?}"
+            );
+        }
+        // The cut before the gzip trailer (CRC, size): too short, not damaged.
+        assert_eq!(file_code_of(&bytes[..bytes.len() - 8]), Code::Truncated);
+        let mut crc = bytes.clone();
+        let n = crc.len();
+        crc[n - 8] ^= 0x01;
+        assert_eq!(file_code_of(&crc), Code::GzipCorrupt);
+        assert_eq!(file_code_of(&lines()), Code::GzipCorrupt, "not gzip at all");
+    }
+
+    #[test]
+    fn bytes_after_the_gzip_stream_are_refused() {
+        for (tail, code) in [
+            // Fewer bytes than a member header: a member cut short.
+            (vec![0u8], Code::Truncated),
+            (b"not a gzip member at all".to_vec(), Code::GzipCorrupt),
+            // A whole member with a line in it.
+            (gz(b"{\"record\":{}}\n"), Code::DataAfterTrailer),
+        ] {
+            let mut bytes = file();
+            bytes.extend_from_slice(&tail);
+            assert_eq!(file_code_of(&bytes), code, "{tail:?}");
+        }
+    }
+
+    /// Counts the compressed bytes the reader took.
+    struct Counting<'a> {
+        inner: &'a [u8],
+        taken: usize,
+    }
+
+    impl Read for Counting<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = self.inner.read(buf)?;
+            self.taken += n;
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn a_decompression_bomb_stops_at_the_line_cap() {
+        // A header, then 2 GiB of one line with no end, as 2048 members of 1 MiB each.
+        let mut bomb = gz(&encode_line(&Line::Header(Box::new(header()))));
+        let member = gz(&vec![b'a'; 1 << 20]);
+        for _ in 0..2048 {
+            bomb.extend_from_slice(&member);
+        }
+        let mut reader = Reader::open(Counting {
+            inner: &bomb,
+            taken: 0,
+        })
+        .unwrap();
+        let err = reader.next_record().expect_err("refused at the cap");
+        assert_eq!(err.code, Code::LineTooLong);
+        let taken = reader.into_file().taken;
+        assert!(
+            taken < bomb.len() / 20,
+            "the reader stopped at the cap: it took {taken} of {} compressed bytes",
+            bomb.len()
+        );
     }
 
     #[test]
     fn unknown_schema_version_is_refused_first() {
-        let text = String::from_utf8(file()).unwrap();
+        let text = String::from_utf8(lines()).unwrap();
         let changed = text.replacen(SCHEMA_VERSION, "prro-archive/2", 1);
         // A field this version does not know beside it: the version still decides.
         let changed = changed.replacen("\"producer\"", "\"later_field\":1,\"producer\"", 1);
@@ -1209,7 +1371,7 @@ mod tests {
 
     #[test]
     fn trailer_hash_and_count_are_checked() {
-        let text = String::from_utf8(file()).unwrap();
+        let text = String::from_utf8(lines()).unwrap();
         let mut lines: Vec<&str> = text.lines().collect();
         let tampered = lines[1].replacen("\"17\"", "\"18\"", 1);
         lines[1] = &tampered;
@@ -1219,7 +1381,7 @@ mod tests {
 
     #[test]
     fn truncation_anywhere_is_truncated() {
-        let bytes = file();
+        let bytes = lines();
         let trailer_start = bytes[..bytes.len() - 1]
             .iter()
             .rposition(|b| *b == b'\n')
@@ -1229,19 +1391,21 @@ mod tests {
         assert_eq!(code_of(&bytes[..trailer_start]), Code::Truncated);
         assert_eq!(code_of(&bytes[..trailer_start - 10]), Code::Truncated);
         // The trailer without its final newline is complete.
-        assert!(read_all(&bytes[..bytes.len() - 1]).is_ok());
+        assert!(read_lines(&bytes[..bytes.len() - 1]).is_ok());
+        // The same lines, gzip-complete but without the trailer: still cut short.
+        assert_eq!(file_code_of(&gz(&bytes[..trailer_start])), Code::Truncated);
     }
 
     #[test]
     fn data_after_trailer_is_refused() {
-        let mut bytes = file();
+        let mut bytes = lines();
         bytes.extend_from_slice(b"\n");
         assert_eq!(code_of(&bytes), Code::DataAfterTrailer);
     }
 
     #[test]
     fn unknown_field_in_a_record_is_unparseable() {
-        let text = String::from_utf8(file()).unwrap();
+        let text = String::from_utf8(lines()).unwrap();
         let changed = text.replacen("\"kind\":\"SALE\"", "\"kind\":\"SALE\",\"colour\":1", 1);
         assert_eq!(code_of(changed.as_bytes()), Code::LineUnparseable);
     }

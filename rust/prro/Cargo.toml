@@ -176,6 +176,10 @@ windows-service = "0.8"
 pretty_assertions = "1"
 tempfile = "3"
 
+# Archive tests build malformed exchange files (gzip of hand-made lines, extra members). The
+# same pure-Rust crate the archive contract reads and writes with (prro-archive-contract).
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+
 # CS-1R R4 (RP-R4-1a) — `assert_not_impl_any!` compile-time NEGATIVE trait pins
 # (autoref-specialization trick; works on stable, zero runtime, zero transitive
 # deps). Pins the register's ABSENT surface: `DriverId: !Copy/!Hash/!Serialize/

@@ -11,8 +11,11 @@
 //! 3. the anchor, from the MAIN database (read only): the file's tip must be the seed an
 //!    adoption of the register on this gateway took (`chain_seed_transitions`, source
 //!    `ADOPTED` — any of them, a register may be adopted again), or a document this gateway
-//!    issued; when this gateway holds an adoption record and the tip is neither, REFUSED
-//!    (`ANCHOR_MISMATCH`); with no adoption record here it is reported "not anchored";
+//!    issued — and then EVERY issued record of the file must be one, with the identical
+//!    content hash (else REFUSED, `ANCHOR_MISMATCH`: a file ending in our document cannot
+//!    carry a foreign one past the adoption anchor); when this gateway holds an adoption
+//!    record and the tip is neither, REFUSED (`ANCHOR_MISMATCH`); with no adoption record here
+//!    it is reported "not anchored";
 //! 4. a dry run stops here: it reported everything and wrote nothing;
 //! 5. pass 2 — the file streamed again, each record checked again and compared with pass 1
 //!    (`FILE_CHANGED` otherwise), written in short batch transactions on the ARCHIVE database
@@ -23,7 +26,9 @@
 //! 6. one audit row in the MAIN database for a real run — imported, already imported or
 //!    refused — counts and hashes only. Never for a dry run.
 //!
-//! The exchange file is left where it is; its name and sha256 are recorded.
+//! The exchange file is left where it is; its name and sha256 are recorded. Which lock the
+//! caller holds is the command's business (`super::cli`): the archive's own, never one the
+//! service or an operator action needs.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Read;
@@ -51,7 +56,11 @@ pub const REFUSED_EVENT: &str = "ARCHIVE_IMPORT_REFUSED";
 /// Documents per write transaction.
 pub const DEFAULT_BATCH_SIZE: usize = 500;
 
-#[derive(Debug, Clone)]
+/// Called after each committed batch with the number of batches so far (tests only).
+#[cfg(feature = "test-support")]
+pub type AfterBatch = std::sync::Arc<dyn Fn(usize) + Send + Sync>;
+
+#[derive(Clone)]
 pub struct ImportOptions {
     /// Report everything a real run would do; write nothing.
     pub dry_run: bool,
@@ -59,6 +68,10 @@ pub struct ImportOptions {
     /// Stop after this many document batches, as a power cut would — to test the resume.
     #[cfg(feature = "test-support")]
     pub stop_after_batches: Option<usize>,
+    /// Run after each committed batch, outside any transaction — to hold an import half-way
+    /// in a test.
+    #[cfg(feature = "test-support")]
+    pub after_batch: Option<AfterBatch>,
 }
 
 impl ImportOptions {
@@ -68,6 +81,15 @@ impl ImportOptions {
             batch_size: DEFAULT_BATCH_SIZE,
             #[cfg(feature = "test-support")]
             stop_after_batches: None,
+            #[cfg(feature = "test-support")]
+            after_batch: None,
+        }
+    }
+
+    fn batch_done(&self, _batches: usize) {
+        #[cfg(feature = "test-support")]
+        if let Some(hook) = &self.after_batch {
+            hook(_batches);
         }
     }
 
@@ -192,12 +214,19 @@ fn archive_db(e: impl std::fmt::Display) -> Refusal {
     Refusal::new("ARCHIVE_UNREADABLE", format!("the archive database: {e}"))
 }
 
-/// The anchor of the file's `tip` (module docs, step 3). `main` is `None` when there is no
-/// main database to read (a dry run on a gateway that never started).
+/// The anchor of the file's `tip` (module docs, step 3). `issued` — every record of the file
+/// that is not voided (its content hash and line). `main` is `None` when there is no main
+/// database to read (a dry run on a gateway that never started).
+///
+/// The "ledger" anchor takes no header field on trust: it holds only when EVERY issued record
+/// of the file is a document this gateway issued, with the identical content hash — a file
+/// whose newest document is one of ours but that carries anything else is refused, so it can
+/// never carry a foreign document past the adoption anchor.
 pub async fn anchor(
     main: Option<&SqlitePool>,
     register_fn: &str,
     tip: Option<[u8; 32]>,
+    issued: &[([u8; 32], u64)],
 ) -> Result<Anchor, Refusal> {
     let Some(tip) = tip else {
         return Ok(Anchor::NoTip);
@@ -219,18 +248,35 @@ pub async fn anchor(
             adopted_at: at.clone(),
         });
     }
-    let ours: Vec<(String, Option<i64>, Option<String>)> = sqlx::query_as(
-        "SELECT state, offline_fiscal_no, server_fiscal_no FROM fiscal_documents \
-         WHERE fiscal_number = ? AND unsigned_xml_sha256 = ?",
+    // The register's issued documents in this gateway's ledger, by content hash.
+    let ledger: Vec<(String, Option<i64>, Option<String>, Vec<u8>)> = sqlx::query_as(
+        "SELECT state, offline_fiscal_no, server_fiscal_no, unsigned_xml_sha256 \
+         FROM fiscal_documents WHERE fiscal_number = ? AND unsigned_xml_sha256 IS NOT NULL",
     )
     .bind(register_fn)
-    .bind(&tip[..])
     .fetch_all(main)
     .await
     .map_err(main_db)?;
-    if ours.iter().any(|(state, offline, server)| {
-        crate::db::repositories::fiscal_documents::is_issued(state, *offline, server.as_deref())
-    }) {
+    let ours: HashSet<Vec<u8>> = ledger
+        .into_iter()
+        .filter(|(state, offline, server, _)| {
+            crate::db::repositories::fiscal_documents::is_issued(state, *offline, server.as_deref())
+        })
+        .map(|(_, _, _, hash)| hash)
+        .collect();
+    if ours.contains(&tip[..]) {
+        if let Some((hash, line)) = issued.iter().find(|(hash, _)| !ours.contains(&hash[..])) {
+            return Err(Refusal::at(
+                "ANCHOR_MISMATCH",
+                *line,
+                format!(
+                    "the file's newest document is one this gateway issued, but this one ({}) \
+                     is not a document of its ledger: a file that ends in this gateway's own \
+                     document must carry only its own documents",
+                    hex_lower(hash)
+                ),
+            ));
+        }
         return Ok(Anchor::Ledger);
     }
     if adopted.is_empty() {
@@ -437,7 +483,12 @@ async fn run(
     }
 
     // 3. The anchor.
-    let anchor = anchor(main, &header.register_fn, chain.tip).await?;
+    let issued_records: Vec<([u8; 32], u64)> = links
+        .iter()
+        .filter(|l| !l.voided)
+        .map(|l| (l.hash, l.line))
+        .collect();
+    let anchor = anchor(main, &header.register_fn, chain.tip, &issued_records).await?;
     let to_add = keys.len() as u64 - already.len() as u64;
     report.plan = Some(Plan {
         file_name: file_name.clone(),
@@ -566,6 +617,7 @@ async fn write(
             if opts.stop_after() == Some(batches) {
                 return Ok(Outcome::Interrupted { run_id, added });
             }
+            opts.batch_done(batches);
         }
         if end {
             break;
