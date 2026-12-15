@@ -1,5 +1,6 @@
 //! `prro-webcheck-mirror translate …` — show what a recorded day would send to the gateway.
 //! `prro-webcheck-mirror run …`       — send it, and journal what the gateway answered.
+//! `prro-webcheck-mirror reconcile …` — a day's Z reports, WebCheck's beside the gateway's.
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, Write};
@@ -7,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use prro_webcheck_mirror::heartbeat::{self, Heartbeat};
+use prro_webcheck_mirror::reconcile::{self, Day, HttpReader, Pair};
 use prro_webcheck_mirror::run::{spool_files, Counts, HttpGateway, Retry, Runner};
 use prro_webcheck_mirror::spool;
 use prro_webcheck_mirror::translate::{
@@ -17,6 +19,8 @@ use serde_json::{json, Value};
 const USAGE: &str = "\
 usage: prro-webcheck-mirror translate [options] <spool file>...
        prro-webcheck-mirror run --gateway URL --state FILE --journal FILE [--follow] [options] <spool folder>
+       prro-webcheck-mirror reconcile --gateway URL --journal FILE [--date YYYY-MM-DD | --last]
+                            <webcheck register>=<gateway register> <spool folder>
 
   translate  Reads the tee's spool files (calls-YYYYMMDD.jsonl), in the order given, and prints
              what each recorded call would send to the gateway. Sends nothing.
@@ -24,6 +28,10 @@ usage: prro-webcheck-mirror translate [options] <spool file>...
              in order, and appends what the gateway answered to the journal. Safe to stop and
              start again: progress is kept in the state file, and a call sent twice is replayed
              by the gateway, not issued twice. With --follow it keeps watching the folder.
+  reconcile  For each shift the register closed that day (--last, the default: its last day in
+             the recording): WebCheck's Z (from the recording) beside the gateway's (read-only,
+             GET URL/v1/print/<register>?number=<the Z the journal names>), line by line, and
+             EQUAL / DIFFERS (n lines). Numbers only - safe to share. Sends nothing.
 
 options:
   --fn-map PROD=TEST    fiscal number in the spool -> TEST fiscal number of the gateway
@@ -31,9 +39,11 @@ options:
   --pay-map ID=TYPE     WebCheck payment form id -> CASH | CASHLESS_1 | CASHLESS_2 | CASHLESS_3
                         | FORM:n (the gateway's payment form number n, for a fifth form)
                         (repeatable; form 1 is CASH unless overridden)
-  --gateway-map TEST=URL  run only: the gateway address of ONE of its registers, when it is
-                        not the --gateway one (a gateway serves each register on its own port;
-                        repeatable)
+  --gateway-map TEST=URL  run, reconcile: the gateway address of ONE of its registers, when it
+                        is not the --gateway one (a gateway serves each register on its own
+                        port; repeatable)
+  --date YYYY-MM-DD     reconcile only: the shifts whose Z was made that day
+  --last                reconcile only: the register's last day in the recording (the default)
   --cashier-map A=B     cashier named in the spool -> cashier registered on the gateway
                         (repeatable; an unlisted cashier is sent as it is)
   --include-refused     REHEARSAL: also mirror the calls WebCheck answered false to (for a stand
@@ -69,6 +79,10 @@ struct Options {
     journal: Option<PathBuf>,
     /// `--heartbeat-dir`: the companions folder the heartbeat file is kept in.
     heartbeat_dir: Option<PathBuf>,
+    /// `reconcile --date`.
+    date: Option<String>,
+    /// `reconcile --last`.
+    last: bool,
     paths: Vec<String>,
 }
 
@@ -84,7 +98,8 @@ fn parse(args: &[String]) -> Result<Options, String> {
             "--follow" => options.follow = true,
             "--include-refused" => options.config.include_refused = true,
             "--drop-acquirer-slip" => options.config.drop_acquirer_slip = true,
-            "--gateway" | "--state" | "--journal" | "--heartbeat-dir" => {
+            "--last" => options.last = true,
+            "--gateway" | "--state" | "--journal" | "--heartbeat-dir" | "--date" => {
                 let value = rest
                     .next()
                     .ok_or_else(|| format!("{arg} needs a value\n\n{USAGE}"))?;
@@ -92,6 +107,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
                     "--gateway" => options.gateway = Some(value.clone()),
                     "--state" => options.state = Some(PathBuf::from(value)),
                     "--heartbeat-dir" => options.heartbeat_dir = Some(PathBuf::from(value)),
+                    "--date" => options.date = Some(value.clone()),
                     _ => options.journal = Some(PathBuf::from(value)),
                 }
             }
@@ -153,8 +169,58 @@ fn dispatch(args: &[String], out: &mut dyn Write) -> Result<(), String> {
     match args.first().map(String::as_str) {
         Some("translate") => translate_command(&parse(&args[1..])?, out),
         Some("run") => run_command(&parse(&args[1..])?, out),
+        Some("reconcile") => reconcile_command(&parse(&args[1..])?, out),
         _ => Err(USAGE.to_owned()),
     }
+}
+
+fn reconcile_command(options: &Options, out: &mut dyn Write) -> Result<(), String> {
+    let missing = |what: &str| format!("reconcile needs {what}\n\n{USAGE}");
+    let gateway = options
+        .gateway
+        .as_deref()
+        .ok_or_else(|| missing("--gateway URL"))?;
+    let journal = options
+        .journal
+        .as_deref()
+        .ok_or_else(|| missing("--journal FILE"))?;
+    let [pair, folder] = options.paths.as_slice() else {
+        return Err(missing(
+            "<webcheck register>=<gateway register> and the spool folder",
+        ));
+    };
+    let pair = match pair.split_once('=') {
+        Some((webcheck, ours)) if !webcheck.trim().is_empty() && !ours.trim().is_empty() => Pair {
+            webcheck: webcheck.trim().to_owned(),
+            gateway: ours.trim().to_owned(),
+        },
+        _ => {
+            return Err(format!(
+                "{pair}: expected <webcheck register>=<gateway register>"
+            ))
+        }
+    };
+    let day = match (&options.date, options.last) {
+        (Some(_), true) => return Err("reconcile: --date or --last, not both".to_owned()),
+        (Some(date), false) if reconcile::is_date(date) => Day::Date(date.clone()),
+        (Some(date), false) => return Err(format!("--date {date}: expected YYYY-MM-DD")),
+        (None, _) => Day::Last,
+    };
+    let files = spool_files(Path::new(folder)).map_err(|e| e.to_string())?;
+    // No journal yet: the mirror has sent nothing, which the report says shift by shift.
+    let journal_text = match std::fs::read_to_string(journal) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(format!("{}: {e}", journal.display())),
+    };
+    let mut reader = options.gateway_by_register.iter().fold(
+        HttpReader::new(gateway, std::time::Duration::from_secs(30)),
+        |reader, (fiscal_number, base)| reader.with_register(fiscal_number, base),
+    );
+    let report = reconcile::reconcile(&files, &journal_text, &pair, &day, &mut reader)?;
+    out.write_all(report.as_bytes())
+        .map_err(|e| e.to_string())?;
+    out.flush().map_err(|e| e.to_string())
 }
 
 fn translate_command(options: &Options, out: &mut dyn Write) -> Result<(), String> {

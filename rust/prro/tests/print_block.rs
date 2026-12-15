@@ -1007,3 +1007,75 @@ async fn the_print_block_carries_an_items_barcode_on_a_sale_a_return_and_an_offl
     let block = check_stamped(&s, &off, "SALE", 40).await;
     assert_eq!(block_barcodes(&block), want, "offline");
 }
+
+// ── the Z's figures on the reprint route (the parallel run's reconciliation) ─
+
+#[tokio::test]
+async fn a_reprinted_z_carries_its_figures_and_no_other_block_does() {
+    let s = stand_with(false).await;
+    let r = ingress(&s);
+    let p = format!("/v1/print/{FN}");
+
+    post(&r, "", &open("open")).await;
+    let sale = post(&r, "", &cash_sale("sale")).await;
+    post(&r, "", &service_in("in", 10_000)).await;
+    let (_, xr) = get(&r, &format!("{p}?x=1")).await;
+    assert_eq!(xr["print"]["kind"], "X_REPORT", "{xr}");
+    assert!(
+        xr.get("z_report").is_none(),
+        "an X report has no Z figures: {xr}"
+    );
+    let zed = post(&r, "?print=1", &z("z")).await;
+    let xml = zed["report_xml"]
+        .as_str()
+        .expect("the Z answer's report_xml");
+    assert!(xml.contains(r#"<NC NI="1" NO="0""#), "{xml}");
+    let z_number = zed["fiscal_id"].as_str().unwrap();
+
+    // By the latest Z and by its number: the stored XML, the closed shift's drawer (60.00 cash
+    // sale + 100.00 service deposit, the shift opened at 0) and the mode it was opened in.
+    let figures =
+        json!({"report_xml": xml, "cash_in_safe_kop": 16_000, "opening_cash_mode": "RESET"});
+    for sel in ["last_z=1".to_string(), format!("number={z_number}")] {
+        let (st, v) = get(&r, &format!("{p}?{sel}")).await;
+        assert_eq!(st, StatusCode::OK, "{sel}: {v}");
+        assert_eq!(v["print"]["kind"], "Z_REPORT", "{sel}");
+        assert_eq!(v["z_report"], figures, "{sel}");
+    }
+
+    // A sale, its own number looked up directly, the period report: no Z figures.
+    let sale_number = sale["fiscal_id"].as_str().unwrap();
+    for sel in [format!("number={sale_number}"), "last=1".to_string()] {
+        let (st, v) = get(&r, &format!("{p}?{sel}")).await;
+        assert_eq!(st, StatusCode::OK, "{sel}: {v}");
+        assert!(v.get("z_report").is_none(), "{sel}: {v}");
+    }
+    assert_eq!(
+        prro::services::printable::z_report_figures(s.db(), FN, sale_number)
+            .await
+            .unwrap(),
+        None,
+        "a sale's number is not a Z's"
+    );
+    let today = Utc::now()
+        .with_timezone(&Kiev)
+        .format("%Y-%m-%d")
+        .to_string();
+    let (_, period) = get(&r, &format!("{p}?period_from={today}&period_to={today}")).await;
+    assert!(period.get("z_report").is_none(), "{period}");
+
+    // The shift's own mode, and no drawer while its shift is not closed.
+    sqlx::query(
+        "UPDATE shifts SET opening_cash_mode = 'CARRY', state = 'CLOSING' WHERE fiscal_number = ?",
+    )
+    .bind(FN)
+    .execute(s.db())
+    .await
+    .unwrap();
+    let (_, v) = get(&r, &format!("{p}?number={z_number}")).await;
+    assert_eq!(
+        v["z_report"],
+        json!({"report_xml": xml, "cash_in_safe_kop": null, "opening_cash_mode": "CARRY"}),
+        "{v}"
+    );
+}

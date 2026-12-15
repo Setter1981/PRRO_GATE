@@ -64,7 +64,7 @@ use crate::db::models::ids::{DriverId, RequestId};
 use crate::db::repositories::{fiscal_documents, node_state, offline_sessions};
 use crate::runtime::bindings::RegistryHandle;
 use crate::services::print_view::{NotPrintable, PrintViewError, Selector};
-use crate::services::printable::{self, PrintBlock, PrintBlockError, PrintSource};
+use crate::services::printable::{self, PrintBlock, PrintBlockError, PrintSource, ZReportFigures};
 
 use super::dto::{
     request_id_to_string, CanonicalCommand, CanonicalErrorResponse, OfflineSessionInfo,
@@ -584,7 +584,8 @@ fn fn_forbidden(listener_fn: &str, requested_fn: &str) -> Response {
 /// Selectors, exactly one group: `number=` (the printed fiscal or offline number), `doc=`
 /// (document id, 32 hex), `lnd=` (local number), `last=1` (latest printable sale / return),
 /// `last_z=1`, `x=1`, `period_from=YYYY-MM-DD&period_to=YYYY-MM-DD`. Other parameters are
-/// ignored. `200 {ok, schema_version, print}`; `400 BAD_SELECTOR` / `BAD_WIDTH`;
+/// ignored. `200 {ok, schema_version, print}` — plus `z_report` when the block is a Z report
+/// (its figures in machine-readable form, [`z_figures`]); `400 BAD_SELECTOR` / `BAD_WIDTH`;
 /// `404 DOCUMENT_NOT_FOUND`; `409 DOCUMENT_NOT_ISSUED` (the builder's code in `print_error`).
 ///
 /// The access posture of [`status_get`]: only the listener's own register (CF1: another
@@ -612,16 +613,42 @@ async fn print_get(
     )
     .await
     {
-        Ok(print) => (
-            StatusCode::OK,
-            Json(PrintResponse {
-                ok: true,
-                schema_version: SCHEMA_VERSION.to_string(),
-                print,
-            }),
-        )
-            .into_response(),
+        Ok(print) => {
+            let z_report = z_figures(&state, &print).await;
+            (
+                StatusCode::OK,
+                Json(PrintResponse {
+                    ok: true,
+                    schema_version: SCHEMA_VERSION.to_string(),
+                    print,
+                    z_report,
+                }),
+            )
+                .into_response()
+        }
         Err(e) => reprint_refused(&state.listener_fn, &e),
+    }
+}
+
+/// The reprint answer's `z_report`: the figures of the Z report the block prints, found by the
+/// block's own number; `None` for any other block, and (with a warning) when they cannot be
+/// read — the block is answered all the same.
+async fn z_figures(state: &IngressState, print: &PrintBlock) -> Option<ZReportFigures> {
+    let number = print
+        .fiscal_id
+        .as_deref()
+        .filter(|_| print.kind == "Z_REPORT")?;
+    match printable::z_report_figures(&state.main_pool, &state.listener_fn, number).await {
+        Ok(figures) => figures,
+        Err(e) => {
+            tracing::warn!(
+                target: "prro::runtime::ingress",
+                fiscal_number = %state.listener_fn,
+                error = %e,
+                "reprint: the Z's figures could not be read; z_report omitted"
+            );
+            None
+        }
     }
 }
 
