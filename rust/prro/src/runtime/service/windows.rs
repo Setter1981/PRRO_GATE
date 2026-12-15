@@ -135,6 +135,36 @@ pub fn uninstall(name: &str, wait: Duration) -> Result<(), ServiceError> {
     service.delete().map_err(|e| translate(name, e))
 }
 
+/// Self-update's helper (`prro service start-again`): wait until the service `name` has
+/// stopped (up to `wait`), then start it. The service manager does not start again a service
+/// that stopped by itself, so the service starts this helper before it stops for an update.
+pub fn start_again(name: &str, wait: Duration) -> Result<(), ServiceError> {
+    check_name(name)?;
+    let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
+        .map_err(|e| translate(name, e))?;
+    let service = manager
+        .open_service(name, ServiceAccess::QUERY_STATUS | ServiceAccess::START)
+        .map_err(|e| translate(name, e))?;
+    let deadline = Instant::now() + wait;
+    loop {
+        let state = service
+            .query_status()
+            .map(|status| status.current_state)
+            .map_err(|e| translate(name, e))?;
+        if state == ServiceState::Stopped {
+            break;
+        }
+        if Instant::now() >= deadline {
+            return Err(ServiceError::DidNotStop {
+                name: name.to_string(),
+                seconds: wait.as_secs(),
+            });
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    service.start::<&str>(&[]).map_err(|e| translate(name, e))
+}
+
 /// What the service does while it runs: serve until `StopSignal` resolves, then return the
 /// exit code the service manager records (`0` — stopped as asked).
 pub type Body = Box<dyn FnOnce(StopSignal) -> u32 + Send>;

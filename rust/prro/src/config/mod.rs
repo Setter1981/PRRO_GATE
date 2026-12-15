@@ -64,6 +64,11 @@ pub struct AppConfig {
     /// set here — there is no default address.
     #[serde(default)]
     pub telemetry: TelemetryCfg,
+
+    /// Self-update (`update`). Optional; OFF by default, and inert until a release key is
+    /// compiled into the binary (`update::manifest::RELEASE_PUBLIC_KEYS`).
+    #[serde(default)]
+    pub updates: UpdatesCfg,
 }
 
 /// `[problems]` — the problem journal (`problems`).
@@ -120,6 +125,59 @@ impl Default for ProblemsCfg {
             memory_growth_percent: 50,
             disk_free_min_gb: 2,
             db_max_gb: 4,
+        }
+    }
+}
+
+/// `[updates]` — self-update (`update`, `docs/operations/self-update.md`).
+///
+/// Nothing here can switch the signature check off: a manifest is installed only when it is
+/// signed by a release key compiled into the binary.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct UpdatesCfg {
+    /// Master switch. `false` (the default): the update loop is not started and nothing is
+    /// fetched; the operator's `status` still answers.
+    pub enabled: bool,
+    /// Where the release manifest is (`http://` or `https://`); its signature is at the same
+    /// address plus `.sig`. NO default: an update source is only what the config names.
+    pub manifest_url: Option<String>,
+    /// How often the source is asked (seconds; clamped to 60 s … 1 day).
+    pub check_interval_secs: u64,
+    /// Where packages are downloaded and the pre-update backups kept. Default: `updates`
+    /// beside the main database.
+    pub staging_dir: Option<PathBuf>,
+    /// How the service hands over to the new program after the swap: `respawn` (start it
+    /// with the same arguments, then exit — a console or a scheduled-task start) or `exit`
+    /// (exit with code 75 for a service manager that starts the program again, e.g. systemd
+    /// `Restart=on-failure`). The Windows service always starts itself again through the
+    /// service manager.
+    pub restart: RestartMode,
+    /// How long the new program's pre-flight may take (seconds).
+    pub preflight_timeout_secs: u64,
+    /// How long the loop waits for work in flight to finish before it postpones to the next
+    /// check (seconds).
+    pub quiet_wait_secs: u64,
+}
+
+/// [`UpdatesCfg::restart`].
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum RestartMode {
+    Respawn,
+    Exit,
+}
+
+impl Default for UpdatesCfg {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            manifest_url: None,
+            check_interval_secs: 900,
+            staging_dir: None,
+            restart: RestartMode::Respawn,
+            preflight_timeout_secs: 180,
+            quiet_wait_secs: 60,
         }
     }
 }
@@ -218,6 +276,42 @@ impl TelemetryCfg {
         let mut name = db_path.as_os_str().to_os_string();
         name.push(".telemetry");
         PathBuf::from(name)
+    }
+}
+
+impl UpdatesCfg {
+    /// `check_interval_secs` clamped to 60 s … 1 day.
+    pub fn clamped_check_interval_secs(&self) -> u64 {
+        self.check_interval_secs.clamp(60, 86_400)
+    }
+
+    /// Refuse an update source whose address carries a user name or a password: the address
+    /// is logged and shown. The error names the setting and does not repeat the address.
+    pub fn refuse_credentials(&self) -> anyhow::Result<()> {
+        if self
+            .manifest_url
+            .as_deref()
+            .is_some_and(carries_credentials)
+        {
+            anyhow::bail!(
+                "[updates] manifest_url carries a user name or password (`user@` or \
+                 `user:password@` before the host); the update source's address is logged and \
+                 shown, so it may hold no secret — remove that part"
+            );
+        }
+        Ok(())
+    }
+
+    /// The staging directory: the configured one, or `updates` beside the main database.
+    pub fn staging_dir_for(&self, db_path: &std::path::Path) -> PathBuf {
+        match &self.staging_dir {
+            Some(dir) => dir.clone(),
+            None => db_path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(|p| p.join("updates"))
+                .unwrap_or_else(|| PathBuf::from("updates")),
+        }
     }
 }
 
@@ -1052,8 +1146,55 @@ impl ClockCheckCfg {
 
 impl AppConfig {
     pub fn from_toml(s: &str) -> anyhow::Result<Self> {
-        Ok(toml::from_str(s)?)
+        let cfg: Self = toml::from_str(s)?;
+        cfg.updates.refuse_credentials()?;
+        Ok(cfg)
     }
+}
+
+/// An address's authority (`user:password@host:port`) without its user-info part — THE one
+/// place an address loses a user name or password before it is shown, logged or recorded
+/// ([`shown_address`], [`without_credentials`]).
+fn host_part(authority: &str) -> &str {
+    authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host)
+}
+
+/// An address as it is shown, logged or recorded: without a `user@` / `user:password@` part
+/// (with or without a scheme).
+pub fn shown_address(url: &str) -> String {
+    let url = url.trim();
+    let (scheme, rest) = match url.split_once("://") {
+        Some((s, r)) => (format!("{s}://"), r),
+        None => (String::new(), url),
+    };
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, tail) = rest.split_at(authority_end);
+    format!("{scheme}{}{tail}", host_part(authority))
+}
+
+/// `text` with the user-info part of every `scheme://` address in it removed — for a message
+/// that names an address (a failed request's error may quote it more than once).
+pub fn without_credentials(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find("://") {
+        let (head, tail) = rest.split_at(at + 3);
+        out.push_str(head);
+        let authority_end = tail
+            .find(|c: char| matches!(c, '/' | '?' | '#') || c.is_whitespace())
+            .unwrap_or(tail.len());
+        out.push_str(host_part(&tail[..authority_end]));
+        rest = &tail[authority_end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Does `url` carry a user name or a password?
+pub fn carries_credentials(url: &str) -> bool {
+    shown_address(url) != url.trim()
 }
 
 #[cfg(test)]
@@ -1070,6 +1211,60 @@ mod tests {
             fiscal_number: fn_id.to_string(),
             listen_addr: addr.to_string(),
         }
+    }
+
+    /// An update source's address is logged and shown: one that carries a user name or a
+    /// password is refused when the config is read, with an error that names the setting and
+    /// does not repeat the address. An `@` after the host is not a credential.
+    #[test]
+    fn an_update_source_with_credentials_is_refused_at_load() {
+        const SECRET: &str = "CFGPROBE5150";
+        let with = |url: &str| {
+            format!(
+                "app_name = \"prro\"\nversion = \"0.1.0\"\n\n[database]\ndb_path = \"var/m.db\"\n\
+                 secure_db_path = \"var/s.db\"\n\n[admin_ui]\nenabled = false\n\
+                 listen = \"127.0.0.1:0\"\n\n[updates]\nmanifest_url = \"{url}\"\n"
+            )
+        };
+        for url in [
+            format!("https://upd:{SECRET}@u.example/rel/manifest.json"),
+            format!("https://{SECRET}@u.example/rel/manifest.json"),
+            format!("https://upd:{SECRET}@u.example"),
+        ] {
+            let e = format!("{:#}", AppConfig::from_toml(&with(&url)).expect_err(&url));
+            assert!(e.contains("[updates] manifest_url"), "{e}");
+            assert!(!e.contains(SECRET), "{e}");
+        }
+        for url in [
+            "https://u.example/rel/manifest.json",
+            "https://u.example/rel/a@b/manifest.json",
+            "https://u.example/manifest.json?from=a@b",
+        ] {
+            let cfg = AppConfig::from_toml(&with(url)).expect(url);
+            assert_eq!(cfg.updates.manifest_url.as_deref(), Some(url));
+        }
+    }
+
+    /// Every address named in a message loses its user-info part — and only that: an `@` past
+    /// the end of the host (in a path, a query, a fragment, the next word) stays.
+    #[test]
+    fn every_address_in_a_message_loses_its_credentials_and_nothing_else() {
+        assert_eq!(
+            without_credentials(
+                "GET http://u:p@h:9/x@y: refused; https://a@b?q=c@d, x://g@h#i@j and \
+                 ftp://k@l said m@n"
+            ),
+            "GET http://h:9/x@y: refused; https://b?q=c@d, x://h#i@j and ftp://l said m@n"
+        );
+        assert_eq!(without_credentials("http://u:p@h"), "http://h");
+        assert_eq!(
+            without_credentials("no address here, user@host"),
+            "no address here, user@host"
+        );
+        assert!(carries_credentials("https://u@h/x"));
+        assert!(carries_credentials(" user:pw@h/x "));
+        assert!(!carries_credentials(" https://h/x@y "));
+        assert!(!carries_credentials("prro-0.2.0.exe"));
     }
 
     /// `listen_addr` is optional in TOML and defaults to loopback.

@@ -163,6 +163,15 @@ prro/src/services/reconciliation/boot_phase.rs:413:13: replace + with * in Dispa
 prro/src/services/reconciliation/boot_phase.rs:512:45: replace += with *= in DispatchHistogram::merge
 prro/src/runtime/ingress/inline_binding.rs:156:23: replace match guard e.is_panic() with true in <impl WritePathEntry for InlineWritePath>::fiscalize
 prro/src/runtime/clock_check.rs:340:9: delete match arm EVENT_BACK_ON_TIME in seed_from_audit
+prro/src/update/fetch.rs:284:67: replace < with <= in download
+prro/src/app.rs:242:16: delete ! in App::boot_locked
+prro/src/update/apply.rs:591:19: replace match guard e.kind() == std::io::ErrorKind::NotFound with true in keep_current_as_previous
+prro/src/update/fetch.rs:237:17: replace > with >= in download
+prro/src/update/fetch.rs:91:27: replace * with + in read_capped
+prro/src/update/fetch.rs:247:52: replace > with >= in download
+prro/src/update/fetch.rs:284:60: replace match guard actual < expected with true in download
+prro/src/update/manifest.rs:244:45: replace | with ^ in from_hex
+prro/src/update/state.rs:229:5: replace sync_dir_of with ()
 prro/src/services/print_view.rs:888:9: replace || with && in sections
 prro/src/services/print_view.rs:888:44: replace || with && in sections
 prro/src/cashier_keys.rs:581:46: replace < with <= in switch_all_due

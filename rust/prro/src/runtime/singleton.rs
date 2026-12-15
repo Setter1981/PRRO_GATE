@@ -89,8 +89,21 @@ fn settings_command_running(db_path: &Path) -> bool {
     }
 }
 
-/// Take the main lock: this process is the only one working on the database.
+/// Take the main lock: this process is the only one working on the database — for a
+/// COMMAND that may change it (`migrate`, every admin command, `App::boot`).
+///
+/// Refused while an update of this program is pending or being rolled back
+/// ([`crate::update::state::writing_commands_gate`]): a rollback would silently undo what
+/// the command changed (review R2-1). This is the ONE place every such command passes.
 pub fn acquire(db_path: &Path) -> anyhow::Result<PidLock> {
+    crate::update::state::writing_commands_gate().map_err(|why| anyhow!(why))?;
+    acquire_without_update_gate(db_path)
+}
+
+/// [`acquire`] without the update gate — only for the serving process and the update's own
+/// steps (`update::serve`, `update::apply`), for `doctor` (read-only diagnostics) and for
+/// `admin update resolve`.
+pub fn acquire_without_update_gate(db_path: &Path) -> anyhow::Result<PidLock> {
     let lock = try_acquire(db_path, MAIN_SUFFIX)?.ok_or_else(|| {
         anyhow!(
             "another prro process is already running (lock at {})",
@@ -174,6 +187,8 @@ pub enum SettingsRefused {
 /// the database to itself — it is refused: only a SERVICE is known to cope with settings
 /// changing under it.
 pub fn acquire_for_settings(db_path: &Path) -> Result<SettingsLock, SettingsRefused> {
+    // The same update gate as [`acquire`] (review R2-1).
+    crate::update::state::writing_commands_gate().map_err(SettingsRefused::Io)?;
     let io = |e: anyhow::Error| SettingsRefused::Io(format!("{e:#}"));
     if let Some(main) = try_acquire(db_path, MAIN_SUFFIX).map_err(io)? {
         if settings_command_running(db_path) {

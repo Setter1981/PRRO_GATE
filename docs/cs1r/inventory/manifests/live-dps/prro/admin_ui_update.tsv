@@ -1,0 +1,7 @@
+live-dps	prro	prro::admin_ui_update	a_failed_check_is_on_the_page_without_the_sources_credentials	false
+live-dps	prro	prro::admin_ui_update	admin_ui_write_common::sha1_known_answers	false
+live-dps	prro	prro::admin_ui_update	the_install_button_goes_through_the_same_decision_as_the_command_line	false
+live-dps	prro	prro::admin_ui_update	the_install_button_needs_a_session_and_the_forms_token	false
+live-dps	prro	prro::admin_ui_update	the_update_block_is_escaped_and_carries_no_secret	false
+live-dps	prro	prro::admin_ui_update	the_update_block_shows_what_the_controller_knows	false
+live-dps	prro	prro::admin_ui_update	without_the_controller_there_is_no_update_block_and_no_install	false
