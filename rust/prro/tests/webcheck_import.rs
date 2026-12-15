@@ -1158,6 +1158,44 @@ async fn the_webcheck_database_is_left_byte_for_byte_as_it_was_with_nothing_besi
     assert_eq!(file_names(&s.webcheck()), vec!["DB"]);
 }
 
+/// WebCheck may be running, even in the middle of a write: the import reads past its lock
+/// (immutable — no locking at all) and does not wait for it.
+#[tokio::test]
+async fn webcheck_holding_its_database_locked_does_not_stop_the_import() {
+    use sqlx::{ConnectOptions, Connection};
+    let s = Stand::new("test").await;
+    s.two_cashiers().await;
+    // WebCheck, as it were, writing: an EXCLUSIVE lock on its database.
+    let mut webcheck = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(database(&s, WC))
+        .connect()
+        .await
+        .unwrap();
+    sqlx::query("BEGIN EXCLUSIVE")
+        .execute(&mut webcheck)
+        .await
+        .unwrap();
+    let started = std::time::Instant::now();
+
+    let r = run(&s, &request(&s.webcheck(), WC)).await;
+
+    let took = started.elapsed();
+    sqlx::query("ROLLBACK")
+        .execute(&mut webcheck)
+        .await
+        .unwrap();
+    webcheck.close().await.unwrap();
+    assert_eq!(r.code, 0, "{}{}", r.out, r.err);
+    line(
+        &r,
+        "imported 2, already on the gateway 0, skipped 0, left out 0",
+    );
+    assert!(
+        took < Duration::from_secs(4),
+        "the import waited for WebCheck's lock: {took:?}"
+    );
+}
+
 fn database(s: &Stand, register: &str) -> PathBuf {
     prro::webcheck_import::database_path(&s.webcheck(), register)
 }
