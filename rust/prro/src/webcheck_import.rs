@@ -612,15 +612,14 @@ async fn import_one(t: &Target<'_>, row: WebCheckRow) -> Outcome {
                 ))
             }
         };
-    // The certificate's holder, where it names one, is this cashier.
-    if let Some(holder) = crate::cashier_keys::cert_person_tax_number(&cert) {
-        if holder != inn {
-            return Outcome::Skipped(format!(
-                "the key's certificate is issued to another person (tax number …{}), not to \
-                 this cashier",
-                last4(&holder)
-            ));
-        }
+    // The certificate's holder, where it names one, is this cashier — `register_operator`'s own
+    // check, made here too so that a dry run says it and the skip is worded for the import.
+    if let Err(another) = crate::cashier_keys::key_holder_is_cashier(&cert, &inn) {
+        return Outcome::Skipped(format!(
+            "the key's certificate is issued to another person (tax number …{}), not to this \
+             cashier",
+            another.holder_last4()
+        ));
     }
     // On the register already?
     match operators::find_active_operator(t.pool_secure, t.fiscal_number, &inn).await {

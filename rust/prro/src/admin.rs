@@ -132,6 +132,22 @@ pub enum AdminError {
     )]
     OperatorKeyExpired { valid_to: String },
 
+    /// add-operator (and the admin page, and the WebCheck import): the key's certificate names
+    /// its holder's tax number and it is not the cashier's — the key is another person's
+    /// (`crate::cashier_keys::key_holder_is_cashier`). Only the last four digits of each
+    /// number are shown. The message starts with the stable code
+    /// [`OPERATOR_KEY_OF_ANOTHER_PERSON`].
+    #[error(
+        "admin: OPERATOR_KEY_OF_ANOTHER_PERSON: the key's certificate is issued to another \
+         person (tax number …{holder_last4}), not to this cashier (tax number …{cashier_last4}) \
+         — register the cashier under the certificate holder's tax number, or use this \
+         cashier's own key; the operator was NOT registered"
+    )]
+    OperatorKeyOfAnotherPerson {
+        holder_last4: String,
+        cashier_last4: String,
+    },
+
     /// set-operator-key-path: this cashier is not an active operator of this register.
     #[error(
         "admin: no active operator with this INN on fiscal_number {0:?} — nothing to change \
@@ -381,6 +397,7 @@ impl AdminError {
             | AdminError::DuplicateActiveCashier(_)
             | AdminError::OperatorKeyNotUsable { .. }
             | AdminError::OperatorKeyExpired { .. }
+            | AdminError::OperatorKeyOfAnotherPerson { .. }
             | AdminError::OperatorNotRegistered(_)
             | AdminError::MovedKeyNotUsable { .. }
             | AdminError::MovedKeyExpired { .. }
@@ -1842,6 +1859,18 @@ pub async fn open_operator_key(
     Ok(ctx)
 }
 
+/// The stable code of [`AdminError::OperatorKeyOfAnotherPerson`] — its message starts with it.
+pub const OPERATOR_KEY_OF_ANOTHER_PERSON: &str = "OPERATOR_KEY_OF_ANOTHER_PERSON";
+
+impl From<crate::cashier_keys::AnotherPersonsKey> for AdminError {
+    fn from(k: crate::cashier_keys::AnotherPersonsKey) -> Self {
+        AdminError::OperatorKeyOfAnotherPerson {
+            holder_last4: k.holder_last4(),
+            cashier_last4: k.cashier_last4(),
+        }
+    }
+}
+
 /// Why [`register_operator`] did not register.
 #[derive(Debug)]
 pub enum RegisterOperatorError {
@@ -1880,7 +1909,10 @@ pub struct RegisteredKey {
 ///    in no transaction);
 /// 2. the key is opened with the loader the service itself uses and must not have expired
 ///    ([`open_operator_key`]) — "no operator without a key";
-/// 3. [`add_operator`]'s checks, insert and audit rows (`actor` in the rows' actor column).
+/// 3. the certificate's holder, where it names one, is this cashier
+///    ([`crate::cashier_keys::key_holder_is_cashier`]) — refused otherwise,
+///    [`AdminError::OperatorKeyOfAnotherPerson`], before anything is written;
+/// 4. [`add_operator`]'s checks, insert and audit rows (`actor` in the rows' actor column).
 ///
 /// The password is used to open the key and is stored the way `add_operator` stores it;
 /// it is never logged, never in an audit payload and never returned.
@@ -1918,6 +1950,9 @@ pub async fn register_operator(
         fetched_certificate,
     };
     drop(ctx);
+    // Whose key: where the certificate names its holder, he is this cashier.
+    crate::cashier_keys::key_holder_is_cashier(&key.cert_der, &input.operator_id)
+        .map_err(|k| RegisterOperatorError::Admin(k.into()))?;
     add_operator_by(pool_main, pool_secure, input, actor)
         .await
         .map_err(RegisterOperatorError::Admin)?;
