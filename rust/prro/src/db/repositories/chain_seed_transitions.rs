@@ -41,6 +41,15 @@ pub const SOURCE_T112: &str = "T112";
 /// constraint, so this needs no migration.
 pub const SOURCE_MAC_RESEED: &str = "MAC_RESEED";
 
+/// The operator adopted the register from the tax service (`prro admin adopt-register`,
+/// `services::reconciliation::adopt`): the seed became the hash of the tax service's latest
+/// document — another program's, or a lost database's — a NON-DOCUMENT seed for this ledger,
+/// exactly like a T=112 or a corroborated MacReseed, so it needs this witness for every reader
+/// of `active_chain_tip_unsigned_xml_sha256`. Its own discriminator so a forensic query can
+/// tell a register taken over from another program from a code request or a reseed; no
+/// migration (the column carries no CHECK).
+pub const SOURCE_ADOPTED: &str = "ADOPTED";
+
 /// Append one durable seed-transition witness inside the caller's `with_immediate`
 /// envelope (tx-bound — the only way to obtain a `WriteTxConn`).
 ///

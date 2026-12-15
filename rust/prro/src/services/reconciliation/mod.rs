@@ -21,6 +21,9 @@
 //! wire ctx-needy dispatch arms (PREPARED / SIGNED / SENT /
 //! ERROR_RETRYABLE) without re-touching the dispatch tree shape.
 
+/// Adopt a register from the tax service: continue the chain of a register that never issued
+/// a document here from the tax service's latest document (`prro admin adopt-register`).
+pub mod adopt;
 pub mod boot_phase;
 pub mod er_redrive_policy;
 pub mod guard;

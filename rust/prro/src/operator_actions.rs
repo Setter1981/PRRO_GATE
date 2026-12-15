@@ -1,8 +1,8 @@
 //! Operator actions that change the LEDGER — one implementation, three entries.
 //!
 //! The actions: `reset-stop-mode`, `recheck-tip`, `check-held`, `resolve-operator-pending`,
-//! `go-offline`, `go-online`, `request-offline-codes`. Each is run by [`ActionRunner::execute`]
-//! and by nothing else:
+//! `go-offline`, `go-online`, `request-offline-codes`, `adopt-register`. Each is run by
+//! [`ActionRunner::execute`] and by nothing else:
 //!
 //! - **the admin page** (its "Обслуговування" page) — inside the running service, through
 //!   [`ActionRunner::run_in_service`], actor [`crate::admin_ui::AUDIT_ACTOR`];
@@ -39,8 +39,8 @@ use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
 
 use crate::admin::{
-    self, AdminError, CheckHeldOutcome, GoOfflineOutcome, GoOnlineOutcome, RecheckTipOutcome,
-    ReplenishOutcome, ResetOutcome, ResolveOutcome,
+    self, AdminError, AdoptRegisterOutcome, CheckHeldOutcome, GoOfflineOutcome, GoOnlineOutcome,
+    RecheckTipOutcome, ReplenishOutcome, ResetOutcome, ResolveOutcome,
 };
 use crate::db::repositories::delivery_reservation::{OperatorResolution, ReservationId};
 use crate::runtime::bindings::{BindingsRegistry, RegistryHandle};
@@ -97,6 +97,15 @@ pub enum ActionRequest {
         size: Option<u32>,
         di: u32,
     },
+    AdoptRegister {
+        fiscal_number: String,
+        /// `--next-z-number`, as typed (checked by [`ActionRequest::parse`]).
+        #[serde(default)]
+        next_z_number: Option<String>,
+        /// `--dry-run`: every check and the verdict, nothing written.
+        #[serde(default)]
+        dry_run: bool,
+    },
 }
 
 impl ActionRequest {
@@ -110,6 +119,7 @@ impl ActionRequest {
             Self::GoOffline { .. } => "go-offline",
             Self::GoOnline { .. } => "go-online",
             Self::RequestOfflineCodes { .. } => "request-offline-codes",
+            Self::AdoptRegister { .. } => "adopt-register",
         }
     }
 
@@ -121,7 +131,8 @@ impl ActionRequest {
             | Self::ResolveOperatorPending { fiscal_number, .. }
             | Self::GoOffline { fiscal_number, .. }
             | Self::GoOnline { fiscal_number, .. }
-            | Self::RequestOfflineCodes { fiscal_number, .. } => fiscal_number,
+            | Self::RequestOfflineCodes { fiscal_number, .. }
+            | Self::AdoptRegister { fiscal_number, .. } => fiscal_number,
         }
     }
 
@@ -176,7 +187,29 @@ impl ActionRequest {
                 size,
                 di,
             },
+            Self::AdoptRegister {
+                fiscal_number,
+                next_z_number,
+                dry_run,
+            } => OperatorAction::AdoptRegister {
+                fiscal_number,
+                next_z_number: parse_next_z_number(next_z_number.as_deref())?,
+                dry_run,
+            },
         })
+    }
+}
+
+/// `--next-z-number`: a whole number, 1 or more; absent or blank → `None`.
+fn parse_next_z_number(value: Option<&str>) -> Result<Option<u32>, String> {
+    match value.map(str::trim).filter(|v| !v.is_empty()) {
+        None => Ok(None),
+        Some(v) => match v.parse::<u32>() {
+            Ok(n) if n >= 1 => Ok(Some(n)),
+            _ => Err(format!(
+                "--next-z-number must be a whole number, 1 or more (got {v:?})"
+            )),
+        },
     }
 }
 
@@ -263,9 +296,20 @@ pub enum OperatorAction {
         size: Option<u32>,
         di: u32,
     },
+    AdoptRegister {
+        fiscal_number: String,
+        next_z_number: Option<u32>,
+        dry_run: bool,
+    },
 }
 
 impl OperatorAction {
+    /// An action that writes nothing at all (`adopt-register --dry-run`): run without the
+    /// `OPERATOR_ACTION` row an action run inside the service otherwise leaves.
+    pub fn writes_nothing(&self) -> bool {
+        matches!(self, Self::AdoptRegister { dry_run: true, .. })
+    }
+
     pub fn command(&self) -> &'static str {
         match self {
             Self::ResetStopMode { .. } => "reset-stop-mode",
@@ -275,6 +319,7 @@ impl OperatorAction {
             Self::GoOffline { .. } => "go-offline",
             Self::GoOnline { .. } => "go-online",
             Self::RequestOfflineCodes { .. } => "request-offline-codes",
+            Self::AdoptRegister { .. } => "adopt-register",
         }
     }
 
@@ -286,7 +331,8 @@ impl OperatorAction {
             | Self::ResolveOperatorPending { fiscal_number, .. }
             | Self::GoOffline { fiscal_number, .. }
             | Self::GoOnline { fiscal_number, .. }
-            | Self::RequestOfflineCodes { fiscal_number, .. } => fiscal_number,
+            | Self::RequestOfflineCodes { fiscal_number, .. }
+            | Self::AdoptRegister { fiscal_number, .. } => fiscal_number,
         }
     }
 }
@@ -303,6 +349,7 @@ pub enum ActionOutcome {
     WentOffline(GoOfflineOutcome),
     WentOnline(GoOnlineOutcome),
     CodesRequested(ReplenishOutcome),
+    RegisterAdopted(AdoptRegisterOutcome),
 }
 
 /// What the command line prints for an action, and its exit code — the control channel's
@@ -469,6 +516,120 @@ pub fn report(command: &str, result: &Result<ActionOutcome, AdminError>) -> Acti
                 o.new_seed_hex,
             ),
         ]),
+        ActionOutcome::RegisterAdopted(AdoptRegisterOutcome::Adopted {
+            fiscal_number,
+            adopted,
+        }) => {
+            use crate::services::write_path::types::hex_encode_lower as hex;
+            let mut lines = vec![format!(
+                "ADMIN_ADOPT_REGISTER OK fiscal_number={fiscal_number} dps_last_chk_id={} \
+                 tip={} adopted_seed={} previous_seed={} witness_written={} \
+                 next_z_report_number={} z_source={}",
+                adopted.dps_last_chk_id,
+                adopted.tip_kind,
+                hex(&adopted.adopted_seed),
+                adopted
+                    .previous_seed
+                    .map(|s| hex(&s))
+                    .unwrap_or_else(|| "-".to_string()),
+                adopted.witness_written,
+                adopted.z_after,
+                adopted.z_source,
+            )];
+            if let Some(differs) = &adopted.taxpayer_differs {
+                lines.push(format!("ADMIN_ADOPT_REGISTER NOTE {}", differs.message()));
+            }
+            ok(lines)
+        }
+        ActionOutcome::RegisterAdopted(AdoptRegisterOutcome::AlreadyInStep {
+            fiscal_number,
+            dps_last_chk_id,
+            z_raised,
+        }) => ok(vec![match z_raised {
+            None => format!(
+                "ADMIN_ADOPT_REGISTER ALREADY_IN_STEP fiscal_number={fiscal_number} \
+                 dps_last_chk_id={dps_last_chk_id} — the chain already continues from the tax \
+                 service's latest document; nothing was changed"
+            ),
+            Some(z) => format!(
+                "ADMIN_ADOPT_REGISTER ALREADY_IN_STEP fiscal_number={fiscal_number} \
+                 dps_last_chk_id={dps_last_chk_id} next_z_report_number={} (raised from {}, \
+                 z_source={}) — the chain already continues from the tax service's latest \
+                 document; only the Z number was raised",
+                z.after, z.before, z.source
+            ),
+        }]),
+        ActionOutcome::RegisterAdopted(AdoptRegisterOutcome::Genesis {
+            fiscal_number,
+            z_raised,
+        }) => ok(vec![match z_raised {
+            None => format!(
+                "ADMIN_ADOPT_REGISTER GENESIS fiscal_number={fiscal_number} — the tax service \
+                 holds no document of this register; nothing to adopt"
+            ),
+            Some(z) => format!(
+                "ADMIN_ADOPT_REGISTER GENESIS fiscal_number={fiscal_number} \
+                 next_z_report_number={} (raised from {}, z_source={}) — the tax service holds \
+                 no document of this register; only the Z number was raised",
+                z.after, z.before, z.source
+            ),
+        }]),
+        ActionOutcome::RegisterAdopted(AdoptRegisterOutcome::DryRun {
+            fiscal_number,
+            endpoint,
+            report,
+        }) => dry_run_report(fiscal_number, endpoint.as_deref(), report),
+    }
+}
+
+/// What `prro admin adopt-register --dry-run` prints: one line per check, then the verdict;
+/// the exit code is the real run's for that verdict.
+fn dry_run_report(
+    fiscal_number: &str,
+    endpoint: Option<&str>,
+    report: &crate::services::reconciliation::adopt::DryRun,
+) -> ActionReport {
+    use crate::services::reconciliation::adopt::{CheckOutcome, DryRunVerdict};
+    let mut lines = vec![format!(
+        "ADMIN_ADOPT_REGISTER DRY_RUN fiscal_number={fiscal_number} endpoint={} — nothing is \
+         written",
+        endpoint.unwrap_or("unknown")
+    )];
+    for check in &report.checks {
+        lines.push(match &check.outcome {
+            CheckOutcome::Ok(found) => format!("  {}: ok — {found}", check.check),
+            CheckOutcome::Note(note) => format!("  {}: note — {note}", check.check),
+            CheckOutcome::WouldRefuse(refusal) => format!(
+                "  {}: would refuse ({}): {}",
+                check.check,
+                refusal.code(),
+                refusal.message()
+            ),
+            CheckOutcome::NotAnswered(not_asked) => format!(
+                "  {}: not answered ({}): {}",
+                check.check,
+                not_asked.class.code(),
+                not_asked.message()
+            ),
+            CheckOutcome::NotEvaluated(why) => format!("  {}: not evaluated — {why}", check.check),
+        });
+    }
+    lines.push(format!(
+        "ADMIN_ADOPT_REGISTER DRY_RUN VERDICT {}",
+        match &report.verdict {
+            DryRunVerdict::WouldAdopt => "would adopt".to_string(),
+            DryRunVerdict::AlreadyInStep => "already in step".to_string(),
+            DryRunVerdict::Genesis => "genesis".to_string(),
+            DryRunVerdict::WouldRefuse(codes) => format!("would refuse: {}", codes.join(", ")),
+            DryRunVerdict::NotAnswered(not_asked) => {
+                format!("not answered ({})", not_asked.class.code())
+            }
+        }
+    ));
+    ActionReport {
+        exit_code: report.exit_code(),
+        stdout: lines,
+        stderr: Vec::new(),
     }
 }
 
@@ -629,6 +790,30 @@ impl ActionRunner {
                     .await
                     .map(ActionOutcome::TipRechecked)
             }
+            OperatorAction::AdoptRegister {
+                fiscal_number,
+                next_z_number,
+                dry_run,
+            } => {
+                let (registry, fn_sign) = self.register(fiscal_number).await?;
+                let binding = registry
+                    .get(fiscal_number)
+                    .ok_or_else(|| AdminError::NoOperatorKey(fiscal_number.to_string()))?;
+                let tax = crate::services::reconciliation::adopt::TaxService {
+                    dps: binding.dps.as_ref(),
+                    fn_sign: &fn_sign,
+                    endpoint: registry.endpoint_of(fiscal_number),
+                };
+                // Both tax-service calls run under the lease, outside every write transaction
+                // (the dry run too: what it reports is not moved by a sale meanwhile).
+                let _lease = self.lease(fiscal_number).await?;
+                if *dry_run {
+                    admin::dry_run_adopt_register(pool, fiscal_number, tax, *next_z_number).await
+                } else {
+                    admin::adopt_register_by(pool, fiscal_number, tax, actor, *next_z_number).await
+                }
+                .map(ActionOutcome::RegisterAdopted)
+            }
             OperatorAction::CheckHeld { fiscal_number } => {
                 let (registry, fn_sign) = self.register(fiscal_number).await?;
                 let binding = registry
@@ -770,6 +955,7 @@ impl ActionRunner {
     ) -> Result<ActionOutcome, AdminError> {
         let command = action.command();
         let fiscal_number = action.fiscal_number().to_string();
+        let writes_nothing = action.writes_nothing();
         let me = Arc::clone(self);
         let result =
             match tokio::spawn(async move { me.execute(&action, entry.actor()).await }).await {
@@ -778,8 +964,11 @@ impl ActionRunner {
                     "the action stopped unexpectedly: {e}"
                 ))),
             };
-        let exit_code = report(command, &result).exit_code;
-        record_call(self.app.db(), entry, command, &fiscal_number, exit_code).await;
+        // An action that writes nothing (a dry run) leaves no row either.
+        if !writes_nothing {
+            let exit_code = report(command, &result).exit_code;
+            record_call(self.app.db(), entry, command, &fiscal_number, exit_code).await;
+        }
         result
     }
 
