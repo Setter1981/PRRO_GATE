@@ -50,7 +50,7 @@ $Files = @(
     'setup.ps1', 'setup.cmd', 'uninstall.cmd', 'status.cmd', 'summary.cmd',
     'prro.exe', 'rehearsal.ps1',
     'gateway-setup.cmd', 'gateway-start.cmd', 'mirror-start.cmd',
-    'autostart-on.cmd', 'autostart-off.cmd', 'journal.cmd', 'rehearsal-status.cmd',
+    'autostart-on.cmd', 'autostart-off.cmd', 'journal.cmd', 'reconcile.cmd', 'rehearsal-status.cmd',
     'README.txt'
 )
 

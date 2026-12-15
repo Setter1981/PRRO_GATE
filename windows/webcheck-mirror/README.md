@@ -10,8 +10,9 @@ command our gateway would receive for the same operation — on a **test** fisca
        └─► spool\calls-YYYYMMDD.jsonl ─► mirror ─► local gateway (TEST fiscal number) ─► DPS
 ```
 
-Two commands: `translate` shows what would be sent and why some calls would not be;
-`run` sends it to the gateway and journals what the gateway answered.
+Three commands: `translate` shows what would be sent and why some calls would not be;
+`run` sends it to the gateway and journals what the gateway answered; `reconcile` puts each
+shift's Z report of the gateway beside WebCheck's, line by line.
 
 ## Use
 
@@ -78,6 +79,54 @@ verdicts — **no receipt content**.
 A replay of a shift that is already closed (after a lost state file) issues nothing new, but
 shows that shift's X reports as `diverged`: an X report is a read, not a document — the gateway
 answers it for the state it is in now (`NO_OPEN_SHIFT`), it does not replay the old answer.
+
+## The shifts' totals: `reconcile`
+
+```
+prro-webcheck-mirror reconcile --gateway http://127.0.0.1:18080 --journal mirror.journal.jsonl ^
+    [--date 2026-12-17 | --last] 4001252340=4001601370 "%ProgramData%\PrroWebCheckTee\spool"
+```
+
+`run` answers "did the gateway accept each call"; `reconcile` answers what the decision rests
+on — **do the totals agree**. For each shift the WebCheck register closed that day (`--last`,
+the default: its last day in the recording) one table, WebCheck / gateway / difference
+(gateway − WebCheck): the Z number of each side (shown, not compared — two registers, two
+counts); receipts (sales, returns); turnover, VAT and excise per tax group, sales and returns;
+sums per payment form, in and out; service deposit and withdrawal; cash handed out against a
+card (when there was any); cash in the drawer. Then `Підсумок: EQUAL` or
+`Підсумок: DIFFERS (n lines)`; a shift that cannot be compared says why
+(`Не звірено: …`, `Підсумок: NOT COMPARED`); a shift still open is one line, "ще не закрита".
+A line that is zero on both sides is left out; `—` = that side has no such row. The text is
+Ukrainian, the language of the Z report itself. `--gateway-map TEST=URL` gives a register its
+own address, as for `run`. `windows/setup/reconcile.cmd` runs it with the rig's ports, journal
+and spool.
+
+| Side | Where it comes from |
+|---|---|
+| WebCheck | **Its own Z, from the recording.** WebCheck builds the Z (`StringXML.cs`, `ReportXZ`: `<DAT><Z NO><TXS/>…<M/>…<NC/><IO/><EPZ/></Z></DAT>`, sums in hryvnias), keeps it after an accepted `ReportZ` (`ClassFiscal.cs:680`, `All.A.Report`) and hands it out once — as the answer of the next `StatusBarXML()` (`ClassFiscal.cs:1407-1416`), which the tee records. So the Z is the `ret` of the first `StatusBarXML` the same 1C process makes after the accepted `ReportZ`; an X report in between replaces it inside WebCheck, and then the shift is not compared. Nothing is summed from receipts. |
+| gateway | The journal names the gateway's Z of that recorded `ReportZ` (the `fiscal_id` of its `Z_REPORT` step); `GET /v1/print/<register>?number=<it>` — read-only — answers with `z_report`: the Z's stored XML (what was signed: the same rows, sums in kopecks), the closing drawer of its shift (`null` until the shift is closed) and the mode the shift was opened in (`CARRY` / `RESET`). A gateway built before 2026-12-15 has no `z_report`: the shift is not compared. |
+
+WebCheck's drawer is counted as WebCheck counts it (`All.Nal()`, `All.cs:431`): the cash form's
+sales − returns + service deposits − withdrawals − cash handed out against a card. The
+gateway's is its own closing drawer.
+
+**Allowed differences** (decided 2026-12-14 from the protocol and WebCheck's own code) are
+listed under `Допустимі відмінності` and not counted:
+
+| | |
+|---|---|
+| (а) | A row of zeros WebCheck writes for the VAT letter of a composite excise group of the same Z (a row «Б» when only «ГБ» goods were sold); the gateway writes no such row. A zero row on one side only that no composite group explains IS a difference. |
+| (б) | Payment forms are matched by **name**, in any case. A form's code 2 in WebCheck (the card, in versions before ~April 2025) against 1 in the gateway is listed here; any other code mismatch is a difference. A form with zero sums on one side only prints nothing: zero is zero. |
+| (в) | The gateway's register carries the drawer between shifts (`CARRY`, migration 052): its drawer line is "не порівнюється (шлюз переносить залишок)". In `RESET` (the default, like WebCheck) it is compared. A drawer the gateway does not know yet (its shift not closed) is shown as "невідомо" and not compared either. |
+
+**Not compared** (said, never guessed): 1C reaches WebCheck through the add-in — the add-in
+gives 1C only the receipt count and the Z's number (`vk_WebCheck.cs:738`), so the recording
+has no Z; 1C asked no `StatusBarXML` after the Z; the mirror has not sent the Z yet, or the
+gateway did not issue it (its code from the journal); the gateway does not answer.
+
+**Privacy.** The report holds numbers, times, tax-group letters and payment-form names only:
+no goods, no cashiers, no tax numbers; the registers as given on the command line. It can be
+forwarded.
 
 ## Heartbeat
 

@@ -22,6 +22,9 @@
     AutostartOn    шлюз и зеркало будут запускаться при входе в Windows.
     AutostartOff   отменяет автозапуск.
     Journal        счётчики журнала сравнения (только числа).
+    Reconcile      сверка смен: Z-отчёт WebCheck (из записи) рядом с Z шлюза, строка за
+                   строкой, итог EQUAL / DIFFERS (только числа). -Arguments: «--date ГГГГ-ММ-ДД»
+                   или «--last» и пары «касса 1С=касса шлюза»; без пар — все кассы соответствий.
     Status         что настроено и что сейчас работает.
 
   Данные лежат в %ProgramData%\PrroWebCheckRig (переменная PRRO_RIG_DATA задаёт другую папку):
@@ -34,8 +37,12 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)]
-    [ValidateSet('GatewaySetup', 'GatewayAddRegister', 'GatewayStart', 'GatewayServiceOn', 'GatewayServiceOff', 'MirrorStart', 'AutostartOn', 'AutostartOff', 'Journal', 'Status')]
+    [ValidateSet('GatewaySetup', 'GatewayAddRegister', 'GatewayStart', 'GatewayServiceOn', 'GatewayServiceOff', 'MirrorStart', 'AutostartOn', 'AutostartOff', 'Journal', 'Reconcile', 'Status')]
     [string]$Action,
+
+    # Reconcile: what reconcile.cmd was given, as one string (cmd.exe splits %1 at «=», and
+    # PowerShell would take «--last» for a parameter of its own).
+    [string]$Arguments = '',
 
     # GatewaySetup без вопросов (для проверки комплекта): все номера параметрами.
     [string]$GatewayFn = '',
@@ -461,6 +468,28 @@ auto_enter_on_unreachable = true
         Write-Host '  diverged      - ответили по-разному: это и есть то, что надо разбирать'
         Write-Host '  rehearsal     - WebCheck отказал, шлюзу вызов отправлен всё равно (режим репетиции)'
         Write-Host '  not_mirrored  - вызов не переводится в команду шлюза (причина - в журнале)'
+    }
+
+    'Reconcile' {
+        $settings = Read-Settings
+        if (-not (Test-Path -LiteralPath $Spool)) { Fail "Нет папки записи прослойки: $Spool. Прослойка установлена (setup.cmd)?" }
+        $registers = @((Get-RigMapping $settings).registers)
+        $given = @($Arguments -split '\s+' | Where-Object { $_ })
+        $pairs = @($given | Where-Object { $_ -like '*=*' })
+        $options = @($given | Where-Object { $_ -notlike '*=*' })
+        if ($pairs.Count -eq 0) { $pairs = @($registers | ForEach-Object { "$($_.webcheck)=$($_.gateway)" }) }
+        # Every register of the gateway answers on its own port (the mirror's --gateway-map).
+        $gateway = @('--gateway', "http://127.0.0.1:$($registers[0].port)")
+        foreach ($r in $registers) {
+            if ($r.port -ne $registers[0].port) { $gateway += @('--gateway-map', "$($r.gateway)=http://127.0.0.1:$($r.port)") }
+        }
+        # The report is Ukrainian text in UTF-8.
+        [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
+        foreach ($pair in $pairs) {
+            $arguments = @('reconcile') + $gateway + @('--journal', $JournalFile) + $options + @($pair, $Spool)
+            & $MirrorExe @arguments
+            Write-Host ''
+        }
     }
 
     'Status' {

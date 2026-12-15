@@ -757,9 +757,27 @@ fn the_report_carries_numbers_only_and_none_of_the_recording_s_people_goods_or_t
     {
         assert!(recording.contains(private), "{private}");
     }
+    // A Z the gateway refused, its message naming the goods and the cashier (as a gateway's
+    // refusal may): only the refusal's code is printed.
+    let (_, z_n) = shift(DAY, 1, &standard_receipts(), "");
+    let refused = json!({"ts": z_ts(DAY), "pid": PID, "n": z_n, "verb": "ReportZ", "result": "diverged",
+        "steps": [{"command_type": "Z_REPORT", "ok": false, "http": 422, "error_code": "Z_REFUSED",
+                   "error_message": format!("{} sold by {CASHIER_NAME} ({CASHIER_ID})", GOODS[0])}]})
+    .to_string();
+    let mut reports = Vec::new();
     for (mode, drawer) in [("RESET", Some(30_000)), ("CARRY", Some(1)), ("RESET", None)] {
         let mut gateway = Gateway::default().with("Z-1", gateway_standard(3), drawer, mode);
         let report = reconcile(&files, &journal, &pair(), &Day::Last, &mut gateway).unwrap();
+        reports.push(report);
+    }
+    let mut nothing = Gateway::default();
+    let report = reconcile(&files, &refused, &pair(), &Day::Last, &mut nothing).unwrap();
+    assert!(
+        report.contains("  Не звірено: шлюз цього Z не видав (Z_REFUSED)\n"),
+        "{report}"
+    );
+    reports.push(report);
+    for report in reports {
         for private in GOODS.iter().copied().chain([
             CASHIER_NAME,
             "Петренко",
