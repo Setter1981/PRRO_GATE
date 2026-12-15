@@ -513,12 +513,16 @@ enum AdminCmd {
         #[arg(long)]
         config: PathBuf,
         /// The snapshot of the main database (`main-YYYYMMDD-HHMMSS-….db`).
-        #[arg(long)]
-        main: PathBuf,
+        #[arg(long, required_unless_present = "archive")]
+        main: Option<PathBuf>,
         /// The snapshot of the secure database closest in time to it
         /// (`secure-YYYYMMDD-HHMMSS-….db`); without it the secure database is left as it is.
-        #[arg(long)]
+        #[arg(long, requires = "main")]
         secure: Option<PathBuf>,
+        /// A snapshot of the archive (`archive-YYYYMMDD-HHMMSS-….db`, taken after each
+        /// import); with or without --main. Without it the archive is left as it is.
+        #[arg(long)]
+        archive: Option<PathBuf>,
     },
     SetOperatorKeyPath {
         #[arg(long)]
@@ -804,6 +808,66 @@ enum AdminCmd {
         config: PathBuf,
         #[arg(long = "fn")]
         fiscal_number: String,
+    },
+
+    /// Bring one register's signed documents into the gateway's long-term archive from an
+    /// exchange file (`prro-archive/1`: gzip of JSON Lines, written by a migration tool). Every
+    /// record is checked against its own document, the chain of back-links is walked (gaps are
+    /// counted and kept, never hidden), and the newest document must be where this gateway's
+    /// adoption of the register began; nothing is archived unless everything passes. The same
+    /// file again changes nothing; an import cut off half-way resumes. The archive is then
+    /// snapshotted into [backup] dir. Prints counts and hashes only. May run beside the
+    /// service.
+    ArchiveImport {
+        #[arg(long)]
+        config: PathBuf,
+        /// The exchange file; it is left where it is.
+        #[arg(long)]
+        file: PathBuf,
+        /// Check and report everything a real run would do; write nothing at all.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// List a register's archived documents, by fiscal number or by days: one line each —
+    /// time, kind, status, numbers, hashes; no content. Read-only.
+    ArchiveFind {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long = "fn")]
+        fiscal_number: String,
+        /// The document's fiscal number (an offline document's: its offline number).
+        #[arg(long, conflicts_with_all = ["from", "to"], required_unless_present = "from")]
+        fiscal_id: Option<String>,
+        /// The first day, YYYY-MM-DD (Kyiv local time, as signed).
+        #[arg(long)]
+        from: Option<String>,
+        /// The last day, YYYY-MM-DD (default: --from).
+        #[arg(long, requires = "from")]
+        to: Option<String>,
+        /// Only this kind: SALE, RETURN, SERVICE, CASH_ADVANCE, SHIFT_OPEN, Z_REPORT,
+        /// OFFLINE_BEGIN, OFFLINE_END, CODE_REQUEST, OTHER.
+        #[arg(long)]
+        kind: Option<String>,
+    },
+    /// Write a register's archived documents to files in a directory: the signed original
+    /// (.p7s), its XML (.xml) and the tax service's answer (.answer.p7s). Refuses before
+    /// writing anything when a file of that name exists. Read-only on the archive.
+    ArchiveExport {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long = "fn")]
+        fiscal_number: String,
+        #[arg(long, conflicts_with_all = ["from", "to"], required_unless_present = "from")]
+        fiscal_id: Option<String>,
+        #[arg(long)]
+        from: Option<String>,
+        #[arg(long, requires = "from")]
+        to: Option<String>,
+        #[arg(long)]
+        kind: Option<String>,
+        /// Where the files go (created when missing).
+        #[arg(long)]
+        dir: PathBuf,
     },
 }
 
@@ -1413,31 +1477,49 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 config,
                 main,
                 secure,
-            } => match prro::admin::run_restore_backup(&config, &main, secure.as_deref()).await {
-                Ok(restored) => {
-                    for r in &restored {
-                        println!(
-                            "ADMIN_BACKUP_RESTORED OK database={:?} from={} to={} schema={}",
-                            r.kind,
-                            r.snapshot.display(),
-                            r.live.display(),
-                            r.schema_version
-                        );
-                        for kept in &r.set_aside {
-                            println!("  the previous file is kept as {}", kept.display());
+                archive,
+            } => {
+                // The archive snapshot is checked before anything is touched.
+                if let Some(archive) = &archive {
+                    if let Err(err) = prro::archive::cli::check_restore_snapshot(archive).await {
+                        eprintln!("prro admin restore-backup: {err}");
+                        std::process::exit(65);
+                    }
+                }
+                if let Some(main) = main {
+                    match prro::admin::run_restore_backup(&config, &main, secure.as_deref()).await {
+                        Ok(restored) => {
+                            for r in &restored {
+                                println!(
+                                    "ADMIN_BACKUP_RESTORED OK database={:?} from={} to={} schema={}",
+                                    r.kind,
+                                    r.snapshot.display(),
+                                    r.live.display(),
+                                    r.schema_version
+                                );
+                                for kept in &r.set_aside {
+                                    println!("  the previous file is kept as {}", kept.display());
+                                }
+                            }
+                            println!(
+                                "Start the service: it checks each register against the tax \
+                                 service before trading (a register behind the service comes \
+                                 up BLOCKED)."
+                            );
+                        }
+                        Err(err) => {
+                            eprintln!("prro admin restore-backup: {err}");
+                            std::process::exit(err.exit_code());
                         }
                     }
-                    println!(
-                        "Start the service: it checks each register against the tax service \
-                         before trading (a register behind the service comes up BLOCKED)."
-                    );
-                    Ok(())
                 }
-                Err(err) => {
-                    eprintln!("prro admin restore-backup: {err}");
-                    std::process::exit(err.exit_code());
+                match archive {
+                    Some(archive) => {
+                        archive_output(prro::archive::cli::restore_command(&config, &archive).await)
+                    }
+                    None => Ok(()),
                 }
-            },
+            }
             AdminCmd::SetOperatorKeyPath {
                 config,
                 inn,
@@ -1917,7 +1999,69 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 prro::admin_w4_z0::run_bootstrap_defaults(&config, fiscal_number).await,
                 "bootstrap-defaults",
             ),
+            AdminCmd::ArchiveImport {
+                config,
+                file,
+                dry_run,
+            } => archive_output(prro::archive::cli::import_command(&config, &file, dry_run).await),
+            AdminCmd::ArchiveFind {
+                config,
+                fiscal_number,
+                fiscal_id,
+                from,
+                to,
+                kind,
+            } => match prro::archive::cli::select(fiscal_id, from, to) {
+                Ok(query) => archive_output(
+                    prro::archive::cli::find_command(
+                        &config,
+                        &fiscal_number,
+                        query,
+                        kind.as_deref(),
+                    )
+                    .await,
+                ),
+                Err(e) => {
+                    eprintln!("prro admin archive-find: {e}");
+                    std::process::exit(64);
+                }
+            },
+            AdminCmd::ArchiveExport {
+                config,
+                fiscal_number,
+                fiscal_id,
+                from,
+                to,
+                kind,
+                dir,
+            } => match prro::archive::cli::select(fiscal_id, from, to) {
+                Ok(query) => archive_output(
+                    prro::archive::cli::export_command(
+                        &config,
+                        &fiscal_number,
+                        query,
+                        kind.as_deref(),
+                        &dir,
+                    )
+                    .await,
+                ),
+                Err(e) => {
+                    eprintln!("prro admin archive-export: {e}");
+                    std::process::exit(64);
+                }
+            },
         },
+    }
+}
+
+/// Print an archive command's lines; exit with its code.
+fn archive_output(out: prro::archive::cli::CommandOutput) -> anyhow::Result<()> {
+    for line in &out.lines {
+        println!("{line}");
+    }
+    match out.code {
+        0 => Ok(()),
+        code => std::process::exit(code),
     }
 }
 

@@ -67,12 +67,8 @@ pub struct FilePass {
 impl FilePass {
     /// Open `path` and read its header.
     pub fn open(path: &Path) -> Result<FilePass, Refusal> {
-        let unreadable = |e: std::io::Error| {
-            Refusal::new(
-                "FILE_UNREADABLE",
-                format!("{}: {e}", path.display()),
-            )
-        };
+        let unreadable =
+            |e: std::io::Error| Refusal::new("FILE_UNREADABLE", format!("{}: {e}", path.display()));
         let mut magic = [0u8; 2];
         let mut peek = File::open(path).map_err(unreadable)?;
         let got = peek.read(&mut magic).map_err(unreadable)?;
@@ -117,9 +113,8 @@ impl FilePass {
         let mut hashing = self.reader.into_inner().into_inner().into_inner();
         // The gzip reader has seen the end of the file; read whatever it did not, so the
         // hash is the whole file's.
-        std::io::copy(&mut hashing, &mut std::io::sink()).map_err(|e| {
-            Refusal::new("FILE_UNREADABLE", format!("reading to the end: {e}"))
-        })?;
+        std::io::copy(&mut hashing, &mut std::io::sink())
+            .map_err(|e| Refusal::new("FILE_UNREADABLE", format!("reading to the end: {e}")))?;
         Ok(FileFacts {
             sha256: hashing.hasher.finalize().into(),
             bytes: hashing.bytes,

@@ -200,9 +200,9 @@ mod tests {
     fn refuses_what_is_not_a_document() {
         assert!(read_document(b"garbage").is_err());
         assert!(read_document(b"<DAT FN='1'><C T='0'></C><TS>bad</TS></DAT>").is_err());
-        assert!(
-            read_document(b"<DAT FN='1'><C T='0'></C><TS>20261102100000</TS></DAT><MAC>xyz</MAC>")
-                .is_err()
-        );
+        assert!(read_document(
+            b"<DAT FN='1'><C T='0'></C><TS>20261102100000</TS></DAT><MAC>xyz</MAC>"
+        )
+        .is_err());
     }
 }

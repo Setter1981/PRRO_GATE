@@ -121,14 +121,21 @@ fn format_refusals_have_stable_codes() {
 
     // Cut short: inside the gzip stream, and a complete gzip of JSON Lines without a trailer.
     let gz = gzip(&jsonl);
-    assert_eq!(code(&write(dir.path(), "cut.gz", &gz[..gz.len() / 2])), "TRUNCATED");
+    assert_eq!(
+        code(&write(dir.path(), "cut.gz", &gz[..gz.len() / 2])),
+        "TRUNCATED"
+    );
     let trailer_at = jsonl[..jsonl.len() - 1]
         .iter()
         .rposition(|b| *b == b'\n')
         .unwrap()
         + 1;
     assert_eq!(
-        code(&write(dir.path(), "no-trailer.gz", &gzip(&jsonl[..trailer_at]))),
+        code(&write(
+            dir.path(),
+            "no-trailer.gz",
+            &gzip(&jsonl[..trailer_at])
+        )),
         "TRUNCATED"
     );
 
@@ -141,7 +148,10 @@ fn format_refusals_have_stable_codes() {
             lines_sha256: "00".repeat(32),
         }),
     );
-    assert_eq!(code(&write(dir.path(), "trailer.gz", &gzip(&bad))), "TRAILER_MISMATCH");
+    assert_eq!(
+        code(&write(dir.path(), "trailer.gz", &gzip(&bad))),
+        "TRAILER_MISMATCH"
+    );
 
     // A schema version this gateway does not know.
     let mut header = fixture.header.clone();
@@ -154,7 +164,11 @@ fn format_refusals_have_stable_codes() {
 
     // A record line with a field the format does not have.
     let text = String::from_utf8(jsonl.clone()).unwrap();
-    let unknown = text.replacen("\"kind\":\"SALE\"", "\"kind\":\"SALE\",\"colour\":\"red\"", 1);
+    let unknown = text.replacen(
+        "\"kind\":\"SALE\"",
+        "\"kind\":\"SALE\",\"colour\":\"red\"",
+        1,
+    );
     assert_eq!(
         code(&write(dir.path(), "unknown.gz", &gzip(unknown.as_bytes()))),
         "LINE_UNPARSEABLE"

@@ -25,11 +25,13 @@ use std::str::FromStr;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use thiserror::Error;
 
-/// Which of the gateway's two databases a file is.
+/// Which of the gateway's databases a file is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DatabaseKind {
     Main,
     Secure,
+    /// The long-term archive (`crate::archive`): snapshotted after each import, not hourly.
+    Archive,
 }
 
 impl DatabaseKind {
@@ -38,6 +40,7 @@ impl DatabaseKind {
         match self {
             DatabaseKind::Main => "fiscal_documents",
             DatabaseKind::Secure => "operators",
+            DatabaseKind::Archive => crate::archive::store::MARKER_TABLE,
         }
     }
 
@@ -46,6 +49,7 @@ impl DatabaseKind {
         let migrator = match self {
             DatabaseKind::Main => sqlx::migrate!("./migrations"),
             DatabaseKind::Secure => sqlx::migrate!("./migrations_secure"),
+            DatabaseKind::Archive => sqlx::migrate!("./migrations_archive"),
         };
         migrator.iter().map(|m| m.version).max().unwrap_or(0)
     }
@@ -54,6 +58,7 @@ impl DatabaseKind {
         match self {
             DatabaseKind::Main => "main",
             DatabaseKind::Secure => "secure",
+            DatabaseKind::Archive => "archive",
         }
     }
 }

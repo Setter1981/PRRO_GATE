@@ -484,10 +484,11 @@ impl<R: Read> GzipReader<R> {
         }
         match self.bits.try_byte()? {
             None => Ok(State::Done),
-            Some(first) => {
-                self.member_header(Some(first))?;
+            Some(0x1f) => {
+                self.member_header(Some(0x1f))?;
                 Ok(State::BlockHeader)
             }
+            Some(_) => Err(invalid("bytes after the gzip stream")),
         }
     }
 
@@ -563,8 +564,7 @@ mod tests {
     use super::*;
 
     /// zlib's output for "hello hello hello archive\n" (level 9: one fixed-code block).
-    const FIXED: &str =
-        "1f8b08000000000002ffcb48cdc9c957c84022138b923332cb52b900de07859b1a000000";
+    const FIXED: &str = "1f8b08000000000002ffcb48cdc9c957c84022138b923332cb52b900de07859b1a000000";
 
     fn hex(s: &str) -> Vec<u8> {
         (0..s.len())
@@ -600,7 +600,10 @@ mod tests {
 
     #[test]
     fn fixed_code_block() {
-        assert_eq!(inflate(&hex(FIXED)).unwrap(), b"hello hello hello archive\n");
+        assert_eq!(
+            inflate(&hex(FIXED)).unwrap(),
+            b"hello hello hello archive\n"
+        );
     }
 
     #[test]
@@ -613,7 +616,10 @@ mod tests {
         let data: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
         let gz = crate::transports::dps_cmd::http::gzip_stored(&data);
         assert_eq!(inflate(&gz).unwrap(), data);
-        assert_eq!(inflate(&crate::transports::dps_cmd::http::gzip_stored(b"")).unwrap(), b"");
+        assert_eq!(
+            inflate(&crate::transports::dps_cmd::http::gzip_stored(b"")).unwrap(),
+            b""
+        );
     }
 
     #[test]
@@ -651,20 +657,35 @@ mod tests {
         let n = fixed.len();
         let mut bad_crc = fixed.clone();
         bad_crc[n - 8] ^= 1;
-        assert_eq!(inflate(&bad_crc).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert_eq!(
+            inflate(&bad_crc).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
         let mut bad_size = fixed.clone();
         bad_size[n - 1] ^= 1;
-        assert_eq!(inflate(&bad_size).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert_eq!(
+            inflate(&bad_size).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
         let mut bad_magic = fixed.clone();
         bad_magic[1] = 0x8c;
-        assert_eq!(inflate(&bad_magic).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert_eq!(
+            inflate(&bad_magic).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
         let mut trailing = fixed.clone();
         trailing.push(0);
-        assert_eq!(inflate(&trailing).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert_eq!(
+            inflate(&trailing).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
         // Block type 3: the first block header's type bits set to 11.
         let mut reserved = fixed;
         reserved[10] |= 0b110;
-        assert_eq!(inflate(&reserved).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert_eq!(
+            inflate(&reserved).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
     }
 
     #[test]

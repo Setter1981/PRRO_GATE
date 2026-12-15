@@ -18,11 +18,22 @@
 //! * [`gzip`] — a streaming, fail-closed gzip decoder (the workspace has none);
 //! * [`content`] — what is read out of a document in the state's format;
 //! * [`verify`] — each record against its document, and the chain across the file;
-//! * [`file`] — one streamed pass over a file on disk.
+//! * [`file`] — one streamed pass over a file on disk;
+//! * [`store`] — the archive database (`migrations_archive/`) and its statements;
+//! * [`import`] — the one entrance: checks, anchor, idempotent batched write, audit row;
+//! * [`backup`] — the snapshot after an import; the archive half of `restore-backup`;
+//! * [`cli`] — the commands `archive-import`, `archive-find`, `archive-export`;
+//! * [`own_history`] — the gateway's own ledger documents as exchange records (no command
+//!   yet; the seed of the slice "the gateway's own history into the archive").
 
+pub mod backup;
+pub mod cli;
 pub mod content;
 pub mod file;
 pub mod gzip;
+pub mod import;
+pub mod own_history;
+pub mod store;
 pub mod verify;
 
 /// Why something is refused: a stable code (scripts and audit rows use it), the line of the

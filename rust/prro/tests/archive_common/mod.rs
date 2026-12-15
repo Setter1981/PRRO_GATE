@@ -14,7 +14,7 @@
 #![allow(dead_code)]
 
 #[path = "../invariant_fuzzer/attached_crypto.rs"]
-mod attached_crypto;
+pub mod attached_crypto;
 
 use std::path::{Path, PathBuf};
 
@@ -29,7 +29,7 @@ use prro_archive_contract::{
 };
 use sha2::{Digest, Sha256};
 
-pub use attached_crypto::{attached_cms, attached_signing_ctx};
+use attached_crypto::attached_cms;
 
 /// The demo register the history is of.
 pub const REGISTER: &str = "8000000001";
@@ -148,10 +148,12 @@ impl ChainBuilder {
                 local_number: local,
                 amount_kop: sum,
             }),
-            Kind::OfflineBegin => CanonicalDoc::OfflineSessionBegin(OfflineSessionBoundaryPayload {
-                header,
-                local_number: local,
-            }),
+            Kind::OfflineBegin => {
+                CanonicalDoc::OfflineSessionBegin(OfflineSessionBoundaryPayload {
+                    header,
+                    local_number: local,
+                })
+            }
             Kind::OfflineEnd => CanonicalDoc::OfflineSessionEnd(OfflineSessionBoundaryPayload {
                 header,
                 local_number: local,
@@ -270,7 +272,13 @@ impl ChainBuilder {
         self
     }
 
-    pub fn offline(&mut self, kind: Kind, at: &'static str, code: &str, sum: Option<i64>) -> &mut Self {
+    pub fn offline(
+        &mut self,
+        kind: Kind,
+        at: &'static str,
+        code: &str,
+        sum: Option<i64>,
+    ) -> &mut Self {
         self.add(Doc {
             kind,
             at,
@@ -447,4 +455,34 @@ pub fn signed_of(record: &Record) -> Vec<u8> {
 /// The XML inside a record's signed bytes.
 pub fn xml_of(record: &Record) -> Vec<u8> {
     prro_crypto::cms::signed_data::extract_econtent(&signed_of(record)).unwrap()
+}
+
+/// The record with one byte of its document changed inside the signed bytes (in the first
+/// occurrence of `needle`, which the document must contain); every claim left as it was.
+pub fn with_flipped_byte(record: &Record, needle: &[u8]) -> Record {
+    let mut signed = signed_of(record);
+    let at = signed
+        .windows(needle.len())
+        .position(|w| w == needle)
+        .expect("the document contains the needle");
+    signed[at + needle.len() - 1] ^= 0x01;
+    let mut r = record.clone();
+    r.content.signed_b64 = Some(b64_encode(&signed));
+    r
+}
+
+/// A sale of `register` that names `previous` — for a record of the wrong register.
+pub fn sale_of(register: &str, previous: Option<[u8; 32]>, at: &'static str) -> Record {
+    let mut b = ChainBuilder::new(register, previous);
+    b.doc(Kind::Sale, at, 4200);
+    b.records.remove(0)
+}
+
+/// The answer bytes a record carries, decoded.
+pub fn answer_of(record: &Record) -> Option<Vec<u8>> {
+    record
+        .server_answer
+        .as_ref()
+        .and_then(|a| a.data_b64.as_deref())
+        .map(|d| prro_archive_contract::b64_decode(d).unwrap())
 }
