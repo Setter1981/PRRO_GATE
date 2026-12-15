@@ -6230,9 +6230,9 @@ async fn held_resolve_checks(
 ///      `DECLARED_TOTAL_MISMATCH`, the RETURN's drawer floor) was refused naming that refusal —
 ///      the no-mutation arm has already held that nothing moved;
 ///   2. after a non-fault paid op or shift open, the drawer production reads
-///      (`cash_on_hand_for_fn`, cash legs net of change, the opening carried from the last close)
-///      is the model's — the closing-cash class: offline paid sales → offline Z → drain → the
-///      next shift's opening;
+///      (`cash_on_hand_for_fn`, cash legs net of change, the opening by the register's cash mode
+///      — migration 052: the last close's drawer on CARRY, 0 on RESET) is the model's — the
+///      closing-cash class: offline paid sales → offline Z → drain → the next shift's opening;
 ///   3. after a non-fault op, every Z it minted carries exactly the payment forms the model
 ///      aggregated from its own receipts (`RefModel::z_forms_predicted`) — the model's prediction,
 ///      independent of the oracle's reading of the stored payloads.
@@ -11633,10 +11633,16 @@ async fn paid_z_forms(ctx: &interp::FuzzCtx, lnd: i64) -> Vec<model::ZForm> {
 /// opening.  The harness holds the drawer and the Z's forms against the model after every step;
 /// the tail pins the numbers by hand — cash settled 12 000 + 7 000 in, 7 000 out; card 5 000 +
 /// 12 000 in, 5 000 out; the drawer at the close 12 000, carried into the next shift.
+///
+/// Migration 052 (#526): a CARRY register — the carried closing drawer is the pinned behaviour
+/// (prod's default, RESET, opens the next shift on 0; the model predicts either, and the
+/// generative lanes run both).
 #[test]
 fn paid_offline_sales_with_change_then_offline_z_drain_and_next_opening_count_net() {
     use op::{PaidShape, ReturnShape};
     s3_rt().block_on(async {
+        let ctx = interp::FuzzCtx::new_offline_open_shift(8).await;
+        ctx.set_cash_carry().await;
         let ctx = run_harness(
             &[
                 Op::PaidSell(PaidShape::OverpaidCash),
@@ -11648,8 +11654,8 @@ fn paid_offline_sales_with_change_then_offline_z_drain_and_next_opening_count_ne
                 Op::OnlineShiftOpen(DpsScript::ack_path()),
                 Op::XReport,
             ],
-            interp::FuzzCtx::new_offline_open_shift(8).await,
-            RefModel::new_offline_open_shift(8),
+            ctx,
+            RefModel::new_offline_open_shift(8).with_cash_carry(),
         )
         .await;
         let z_lnd: i64 = sqlx::query_scalar(
