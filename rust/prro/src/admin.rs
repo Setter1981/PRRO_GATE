@@ -883,14 +883,15 @@ pub enum AdoptRegisterOutcome {
     },
 }
 
-/// The register's taxpayer number from its configuration, or the usual refusals.
-fn adopt_tax_number(
+/// The register's taxpayer numbers from its configuration — `(tax number, VAT payer number)`,
+/// either may be in a document's `TN` (`adopt::TaxNumbers`) — or the usual refusals.
+fn adopt_tax_numbers(
     config: sqlx::Result<Option<crate::db::repositories::fiscal_number_config::FnConfig>>,
     fiscal_number: &str,
-) -> Result<String, AdminError> {
+) -> Result<(String, Option<String>), AdminError> {
     config
         .map_err(|e| AdminError::Infrastructure(format!("adopt-register: {e}")))?
-        .map(|c| c.tax_number)
+        .map(|c| (c.tax_number, c.vat_payer_inn))
         .ok_or_else(|| AdminError::FiscalNumberNotInConfig(fiscal_number.to_string()))
 }
 
@@ -905,23 +906,37 @@ pub async fn adopt_register_by(
     actor: Option<&str>,
     next_z_number: Option<u32>,
 ) -> Result<AdoptRegisterOutcome, AdminError> {
-    use crate::services::reconciliation::adopt::{self, AdoptOptions, Adoption};
+    let opts = crate::services::reconciliation::adopt::AdoptOptions {
+        next_z_number,
+        resume_after_other_program: false,
+    };
+    adopt_register_with(pool, fiscal_number, tax, actor, opts).await
+}
+
+/// [`adopt_register_by`] with every option — `opts.resume_after_other_program`: the operator's
+/// consent to adopt a register WITH history here (`--resume-after-other-program`, the admin
+/// page's confirmation of «Прийняти касу заново»).
+pub async fn adopt_register_with(
+    pool: &SqlitePool,
+    fiscal_number: &str,
+    tax: crate::services::reconciliation::adopt::TaxService<'_>,
+    actor: Option<&str>,
+    opts: crate::services::reconciliation::adopt::AdoptOptions,
+) -> Result<AdoptRegisterOutcome, AdminError> {
+    use crate::services::reconciliation::adopt::{self, Adoption, TaxNumbers};
 
     let fn_owned = || fiscal_number.to_string();
-    let tax_number = adopt_tax_number(
+    let (tax_number, vat_payer_inn) = adopt_tax_numbers(
         crate::db::repositories::fiscal_number_config::get(pool, fiscal_number).await,
         fiscal_number,
     )?;
-    let outcome = adopt::adopt(
-        pool,
-        fiscal_number,
-        &tax_number,
-        tax,
-        actor,
-        AdoptOptions { next_z_number },
-    )
-    .await
-    .map_err(|e| AdminError::Infrastructure(format!("adopt-register: {e:#}")))?;
+    let numbers = TaxNumbers {
+        tax_number: &tax_number,
+        vat_payer_inn: vat_payer_inn.as_deref(),
+    };
+    let outcome = adopt::adopt(pool, fiscal_number, numbers, tax, actor, opts)
+        .await
+        .map_err(|e| AdminError::Infrastructure(format!("adopt-register: {e:#}")))?;
     match outcome {
         Adoption::Adopted(adopted) => Ok(AdoptRegisterOutcome::Adopted {
             fiscal_number: fn_owned(),
@@ -960,21 +975,34 @@ pub async fn dry_run_adopt_register(
     tax: crate::services::reconciliation::adopt::TaxService<'_>,
     next_z_number: Option<u32>,
 ) -> Result<AdoptRegisterOutcome, AdminError> {
-    use crate::services::reconciliation::adopt::{self, AdoptOptions};
+    let opts = crate::services::reconciliation::adopt::AdoptOptions {
+        next_z_number,
+        resume_after_other_program: false,
+    };
+    dry_run_adopt_register_with(pool, fiscal_number, tax, opts).await
+}
 
-    let tax_number = adopt_tax_number(
+/// [`dry_run_adopt_register`] with every option: the report of the real run with the same
+/// options (a register with history refuses without `opts.resume_after_other_program`).
+pub async fn dry_run_adopt_register_with(
+    pool: &SqlitePool,
+    fiscal_number: &str,
+    tax: crate::services::reconciliation::adopt::TaxService<'_>,
+    opts: crate::services::reconciliation::adopt::AdoptOptions,
+) -> Result<AdoptRegisterOutcome, AdminError> {
+    use crate::services::reconciliation::adopt::{self, TaxNumbers};
+
+    let (tax_number, vat_payer_inn) = adopt_tax_numbers(
         crate::db::repositories::fiscal_number_config::get(pool, fiscal_number).await,
         fiscal_number,
     )?;
-    let report = adopt::dry_run(
-        pool,
-        fiscal_number,
-        &tax_number,
-        tax,
-        AdoptOptions { next_z_number },
-    )
-    .await
-    .map_err(|e| AdminError::Infrastructure(format!("adopt-register --dry-run: {e:#}")))?;
+    let numbers = TaxNumbers {
+        tax_number: &tax_number,
+        vat_payer_inn: vat_payer_inn.as_deref(),
+    };
+    let report = adopt::dry_run(pool, fiscal_number, numbers, tax, opts)
+        .await
+        .map_err(|e| AdminError::Infrastructure(format!("adopt-register --dry-run: {e:#}")))?;
     Ok(AdoptRegisterOutcome::DryRun {
         fiscal_number: fiscal_number.to_string(),
         endpoint: tax.endpoint.map(str::to_string),

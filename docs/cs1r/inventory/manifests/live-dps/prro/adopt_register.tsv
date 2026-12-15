@@ -12,6 +12,7 @@ live-dps	prro	prro::adopt_register	a_register_without_documents_on_the_tax_servi
 live-dps	prro	prro::adopt_register	a_restart_after_adoption_keeps_the_register_online_with_the_same_seed	false
 live-dps	prro	prro::adopt_register	a_seed_moved_during_the_questions_rolls_the_transaction_back	false
 live-dps	prro	prro::adopt_register	a_signed_content_without_a_fiscal_document_is_unreadable_at_the_content_step	false
+live-dps	prro	prro::adopt_register	a_tip_carrying_either_of_the_registers_numbers_is_its_taxpayers	false
 live-dps	prro	prro::adopt_register	a_z_counter_above_the_tax_services_last_z_stays	false
 live-dps	prro	prro::adopt_register	adopting_twice_writes_nothing_the_second_time	false
 live-dps	prro	prro::adopt_register	adoption_writes_the_seed_one_witness_and_a_critical_row	false

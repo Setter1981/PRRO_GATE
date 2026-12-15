@@ -1449,7 +1449,9 @@ fn adjustment_is_zero(mode: AdjustmentMode, sum: i64, percent: Option<&str>) -> 
 /// Derived here, not carried: [`ZReportTaxSummary`] is built by struct
 /// literal outside this crate, and a Z whose payload was stored before this
 /// existed still reports its excise.  A zero turnover needs no arithmetic.
-fn z_excise(ts: &ZReportTaxSummary) -> Result<(i64, i64), XmlBuildError> {
+/// The printed X / Z / period report takes its excise rows from this too
+/// (`services::period_report`), so paper and signed Z cannot differ.
+pub(crate) fn z_excise(ts: &ZReportTaxSummary) -> Result<(i64, i64), XmlBuildError> {
     let bad = |detail: String| XmlBuildError::ZReportExcise { tx: ts.tx, detail };
     let rate = |name: &str, value: &str| {
         value

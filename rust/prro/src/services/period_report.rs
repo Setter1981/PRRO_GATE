@@ -11,8 +11,9 @@
 //! manual reconciliation).
 //!
 //! **What is summed.** Exactly what each Z report itself reports (its stored payload):
-//! the payment forms by `(type, name)`, the tax groups by group and rates, service cash
-//! in / out, cash advances, and the counts of sales and returns.
+//! the payment forms by `(type, name)`, the tax groups by group and rates (with each Z's
+//! excise, as its signed `DTI` / `DTO` — [`PeriodTax::dti`]), service cash in / out, cash
+//! advances, and the counts of sales and returns.
 
 use std::collections::BTreeMap;
 
@@ -24,6 +25,7 @@ use thiserror::Error;
 
 use crate::db::models::enums::DocType;
 use crate::db::repositories::fiscal_documents;
+use crate::xml::ZReportTaxSummary;
 
 #[derive(Debug, Error)]
 pub enum PeriodReportError {
@@ -72,6 +74,13 @@ pub struct PeriodTax {
     /// Tax of sales / of returns.
     pub txi: i64,
     pub txo: i64,
+    /// Excise of sales / of returns: what the signed Z carries for the row as `DTI` / `DTO`,
+    /// by the signer's own rule (`xml::z_excise`) — the stored body holds no excise sum. `0` in
+    /// the short form (that Z writes none). On the period report, the sum of each Z's. `None`
+    /// when the row's rates cannot be read (only a hand-made body: the signer could not have
+    /// built that Z) — never a number in its place.
+    pub dti: Option<i64>,
+    pub dto: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -185,17 +194,22 @@ pub fn z_totals(payload_json: &str) -> Result<ZTotals, serde_json::Error> {
         tax_summaries: z
             .tax_summaries
             .into_iter()
-            .map(|t| PeriodTax {
-                tx: t.tx,
-                tx_short_form: t.tx_short_form,
-                txpr: t.txpr,
-                dtpr: t.dtpr,
-                txal: t.txal,
-                txty: t.txty,
-                smi: t.smi,
-                smo: t.smo,
-                txi: t.txi,
-                txo: t.txo,
+            .map(|t| {
+                let excise = z_row_excise(&t);
+                PeriodTax {
+                    tx: t.tx,
+                    tx_short_form: t.tx_short_form,
+                    txpr: t.txpr,
+                    dtpr: t.dtpr,
+                    txal: t.txal,
+                    txty: t.txty,
+                    smi: t.smi,
+                    smo: t.smo,
+                    txi: t.txi,
+                    txo: t.txo,
+                    dti: excise.map(|e| e.0),
+                    dto: excise.map(|e| e.1),
+                }
             })
             .collect(),
         service_cash: z
@@ -212,6 +226,30 @@ pub fn z_totals(payload_json: &str) -> Result<ZTotals, serde_json::Error> {
             sum_kop: e.epsm,
         }),
     })
+}
+
+/// `(DTI, DTO)` of one stored tax row ([`PeriodTax::dti`]): the full form through the signer's
+/// own `xml::z_excise` — the `<TXS>` row is rebuilt from the stored fields as the signer builds
+/// it (`stage_sign`) — and `(0, 0)` in the short form, where the signed Z writes no excise.
+fn z_row_excise(t: &StoredTax) -> Option<(i64, i64)> {
+    if t.tx_short_form {
+        return Some((0, 0));
+    }
+    crate::xml::z_excise(&ZReportTaxSummary {
+        tx: t.tx,
+        tx_short_form: t.tx_short_form,
+        txpr: t.txpr.clone(),
+        txal: t.txal,
+        txty: t.txty,
+        dtpr: t.dtpr.clone(),
+        smi: t.smi,
+        smo: t.smo,
+        txi: t.txi,
+        txo: t.txo,
+        // The Z's date: not an input of the excise.
+        ts_prefix: String::new(),
+    })
+    .ok()
 }
 
 fn add(total: &mut i64, value: i64) -> Result<(), PeriodReportError> {
@@ -261,7 +299,8 @@ pub async fn period_report(
     let mut sell_count = 0u64;
     let mut return_count = 0u64;
     let mut payments: BTreeMap<(String, String), (i64, i64)> = BTreeMap::new();
-    let mut taxes: BTreeMap<TaxKey, [i64; 4]> = BTreeMap::new();
+    // `[smi, smo, txi, txo]` and the excise `[dti, dto]` (`None` once a Z's cannot be computed).
+    let mut taxes: BTreeMap<TaxKey, ([i64; 4], Option<[i64; 2]>)> = BTreeMap::new();
     let mut service: BTreeMap<String, (i64, i64)> = BTreeMap::new();
     let mut advances: Option<PeriodCashAdvances> = None;
 
@@ -303,13 +342,22 @@ pub async fn period_report(
             add(&mut sums.1, p.sum_out_kop)?;
         }
         for t in z.tax_summaries {
-            let sums = taxes
+            // This Z's own excise, summed: the period carries what each Z carried.
+            let excise = z_row_excise(&t);
+            let (sums, excise_sums) = taxes
                 .entry((t.tx, t.tx_short_form, t.txpr, t.dtpr, t.txal, t.txty))
-                .or_default();
+                .or_insert(([0; 4], Some([0; 2])));
             add(&mut sums[0], t.smi)?;
             add(&mut sums[1], t.smo)?;
             add(&mut sums[2], t.txi)?;
             add(&mut sums[3], t.txo)?;
+            match (excise_sums.as_mut(), excise) {
+                (Some(e), Some((dti, dto))) => {
+                    add(&mut e[0], dti)?;
+                    add(&mut e[1], dto)?;
+                }
+                _ => *excise_sums = None,
+            }
         }
         for s in z.service_sums {
             let sums = service.entry(s.name).or_default();
@@ -356,17 +404,21 @@ pub async fn period_report(
         tax_summaries: taxes
             .into_iter()
             .map(
-                |((tx, tx_short_form, txpr, dtpr, txal, txty), [smi, smo, txi, txo])| PeriodTax {
-                    tx,
-                    tx_short_form,
-                    txpr,
-                    dtpr,
-                    txal,
-                    txty,
-                    smi,
-                    smo,
-                    txi,
-                    txo,
+                |((tx, tx_short_form, txpr, dtpr, txal, txty), ([smi, smo, txi, txo], excise))| {
+                    PeriodTax {
+                        tx,
+                        tx_short_form,
+                        txpr,
+                        dtpr,
+                        txal,
+                        txty,
+                        smi,
+                        smo,
+                        txi,
+                        txo,
+                        dti: excise.map(|e| e[0]),
+                        dto: excise.map(|e| e[1]),
+                    }
                 },
             )
             .collect(),
