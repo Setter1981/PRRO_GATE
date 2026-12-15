@@ -717,6 +717,19 @@ async fn the_copy_block_is_the_text_report() {
     assert_eq!(copy_block(&page.body), text.body);
 }
 
+// GROUNDING CANARY (to be removed): the report must be a pure function of the injected clock.
+// Renders twice across a forced 61s wall-clock advance (so a minute flips): with the fix they
+// are byte-identical; reverting diagnostics to the wall-clock `build_status` makes the
+// "Офлайн за місяць" line move and the two disagree.
+#[tokio::test]
+async fn _zz_grounding_report_is_clock_deterministic() {
+    let s = stand().await;
+    let a = report(&s).await.body;
+    tokio::time::sleep(Duration::from_secs(61)).await;
+    let b = report(&s).await.body;
+    assert_eq!(a, b, "the report must not move with the wall clock");
+}
+
 // ───────────────────────────── the live check ─────────────────────────────
 
 #[tokio::test]
