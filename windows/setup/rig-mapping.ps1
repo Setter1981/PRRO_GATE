@@ -47,22 +47,72 @@ function Get-RigMapping($settings) {
     return [pscustomobject]@{ registers = @($registers); cashiers = @($cashiers); pay_forms = @($payForms) }
 }
 
+# Каждая касса — один раз на одном шлюзе. rows: [ { webcheck, gateway, port } ]. Возвращает
+# отказы (по-украински, с номерами); пустой список — всё в порядке. Те же правила — в
+# gateway-setup (файл ответов и выбор), gateway-add-register и окне mapping.cmd при сохранении.
+function Test-RegisterUniqueness($rows) {
+    $rows = @($rows)
+    $errors = @()
+    # 1. Одна касса WebCheck — один раз.
+    foreach ($group in @($rows | Group-Object { [string]$_.webcheck } | Where-Object { $_.Count -gt 1 })) {
+        $errors += "каса WebCheck $($group.Name) вказана двічі."
+    }
+    foreach ($group in @($rows | Group-Object { [string]$_.gateway } | Where-Object { $_.Count -gt 1 })) {
+        $webChecks = @($group.Group | ForEach-Object { [string]$_.webcheck } | Select-Object -Unique)
+        if ($webChecks.Count -ge 2) {
+            # 2. Две кассы WebCheck на одну кассу шлюза: их документы смешались бы в одной цепочке и смене.
+            $how = if ($webChecks.Count -eq 2) { 'дві каси' } else { 'кілька кас' }
+            $errors += "$how WebCheck ($($webChecks -join ', ')) на одну касу шлюзу $($group.Name): їхні документи змішалися б в одному ланцюжку й одній зміні."
+        }
+        else {
+            # 3. Касса шлюза указана дважды иначе (та же строка ещё раз).
+            $errors += "каса шлюзу $($group.Name) вказана двічі."
+        }
+    }
+    # 4. Порт — у одной кассы шлюза.
+    foreach ($group in @($rows | Group-Object { [string]$_.port } | Where-Object { $_.Count -gt 1 })) {
+        $gateways = @($group.Group | ForEach-Object { [string]$_.gateway } | Select-Object -Unique)
+        if ($gateways.Count -ge 2) {
+            $errors += "порт $($group.Name) вказано для кількох кас шлюзу ($($gateways -join ', ')): у кожної каси шлюзу свій порт."
+        }
+    }
+    return @($errors)
+}
+
+# Против того, что уже настроено на этом шлюзе (rehearsal.settings.json): касса шлюза, которая уже
+# повторяет одну кассу WebCheck, не может повторять другую. Возвращает отказы (по-украински).
+function Test-RegistersAgainstRecorded($rows, $recorded) {
+    $errors = @()
+    foreach ($r in @($rows)) {
+        foreach ($old in @($recorded)) {
+            if ([string]$old.gateway -eq [string]$r.gateway -and [string]$old.webcheck -ne [string]$r.webcheck) {
+                $errors += "каса шлюзу $($r.gateway) вже налаштована на цьому шлюзі для каси WebCheck $($old.webcheck), а тут — для каси WebCheck $($r.webcheck)."
+            }
+        }
+    }
+    return @($errors)
+}
+
+# Те же ли это кассы, что уже записаны (касса WebCheck, касса шлюза, порт), без учёта порядка.
+function Test-SameRegisters($rows, $recorded) {
+    $key = { param($r) "$([string]$r.webcheck)|$([string]$r.gateway)|$([int]$r.port)" }
+    $a = @(@($rows) | ForEach-Object { & $key $_ } | Sort-Object)
+    $b = @(@($recorded) | ForEach-Object { & $key $_ } | Sort-Object)
+    return ($a.Count -gt 0 -and ($a -join ';') -eq ($b -join ';'))
+}
+
 # Что не так с соответствиями: список строк для человека; пустой — всё в порядке.
 function Test-RigMapping($mapping) {
     $errors = @()
     if (@($mapping.registers).Count -eq 0) { $errors += 'Не задано ни одной кассы.' }
-    $seenWebCheck = @{}; $seenGateway = @{}; $seenPort = @{}
     $row = 0
     foreach ($r in @($mapping.registers)) {
         $row++
         if ($r.webcheck -notmatch '^\d{10}$') { $errors += "Кассы, строка $($row): номер кассы WebCheck — ровно 10 цифр." }
         if ($r.gateway -notmatch '^\d{10}$') { $errors += "Кассы, строка $($row): номер тестовой кассы шлюза — ровно 10 цифр." }
         if ($r.port -lt 1 -or $r.port -gt 65535) { $errors += "Кассы, строка $($row): порт — число от 1 до 65535." }
-        if ($seenWebCheck.ContainsKey($r.webcheck)) { $errors += "Кассы: касса WebCheck $($r.webcheck) указана дважды." }
-        if ($seenGateway.ContainsKey($r.gateway)) { $errors += "Кассы: тестовая касса $($r.gateway) указана дважды — две кассы WebCheck нельзя повторять на одной кассе шлюза." }
-        if ($seenPort.ContainsKey($r.port)) { $errors += "Кассы: порт $($r.port) указан дважды — у каждой кассы шлюза свой порт." }
-        $seenWebCheck[$r.webcheck] = $true; $seenGateway[$r.gateway] = $true; $seenPort[$r.port] = $true
     }
+    $errors += @(Test-RegisterUniqueness $mapping.registers | ForEach-Object { "Каси: $_" })
     $seen = @{}; $row = 0
     foreach ($c in @($mapping.cashiers)) {
         $row++
