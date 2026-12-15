@@ -163,6 +163,10 @@ hyper-util = "0.1"
 prro_crypto = { path = "../prro_crypto" }
 prro_escpos = { path = "../prro_escpos" }
 
+# The archive exchange format (`prro-archive/1`) the import reads: the types, the structural
+# rules and the line reader a migration tool outside this workspace also uses.
+prro-archive-contract = { path = "../prro-archive-contract" }
+
 # The gateway as a Windows service (`prro service …`, `runtime/service/windows.rs`): the
 # service manager's API. Compiled on Windows only.
 [target.'cfg(windows)'.dependencies]

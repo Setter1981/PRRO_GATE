@@ -40,4 +40,8 @@ compile_error!(
 );
 pub mod xml;
 
+// The long-term archive: its own database, filled only by `prro admin archive-import`.
+// Nothing the service runs opens it.
+pub mod archive;
+
 pub use app::{App, BootError, ScheduledDrainOutcome};

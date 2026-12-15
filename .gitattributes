@@ -30,3 +30,4 @@
 *.jks   binary
 *.dat   binary
 *.png   binary
+*.gz    binary

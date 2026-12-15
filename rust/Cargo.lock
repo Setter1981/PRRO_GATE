@@ -2168,6 +2168,7 @@ dependencies = [
  "prost",
  "prost-types",
  "protoc-bin-vendored",
+ "prro-archive-contract",
  "prro-domain",
  "prro-print",
  "prro_crypto",
