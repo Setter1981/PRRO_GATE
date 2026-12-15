@@ -1311,3 +1311,46 @@ fn the_host_line_classes_where_the_executable_lives() {
         "{exe}"
     );
 }
+
+// ── fourth pass: the zone and locale names ───────────────────────────────────────────────────
+
+#[test]
+fn the_host_line_carries_the_time_zone_named_by_tz() {
+    // Its own process (nextest): nothing else sees the change. No `/etc/timezone` names this.
+    std::env::set_var("TZ", "XXX-2");
+    let h = sysinfo::host(std::path::Path::new("main.db"), false);
+    assert_eq!(h.time_zone.as_deref(), Some("XXX-2"));
+}
+
+#[test]
+fn the_host_line_carries_the_locale_of_lc_all_before_lang() {
+    std::env::set_var("LC_ALL", "uk_UA.UTF-8");
+    std::env::set_var("LANG", "en_US.UTF-8");
+    let h = sysinfo::host(std::path::Path::new("main.db"), false);
+    assert_eq!(h.locale.as_deref(), Some("uk_UA.UTF-8"));
+    std::env::remove_var("LC_ALL");
+    let h = sysinfo::host(std::path::Path::new("main.db"), false);
+    assert_eq!(h.locale.as_deref(), Some("en_US.UTF-8"));
+}
+
+#[test]
+fn a_zone_or_locale_name_is_kept_as_given() {
+    assert_eq!(
+        sysinfo::short_name(Some("Europe/Kyiv".into())).as_deref(),
+        Some("Europe/Kyiv")
+    );
+}
+
+#[test]
+fn an_empty_zone_or_locale_name_is_not_sent() {
+    assert_eq!(sysinfo::short_name(Some(String::new())), None);
+    assert_eq!(sysinfo::short_name(None), None);
+}
+
+#[test]
+fn a_zone_or_locale_name_of_64_bytes_or_more_is_not_sent() {
+    let longest = "a".repeat(63);
+    assert_eq!(sysinfo::short_name(Some(longest.clone())), Some(longest));
+    assert_eq!(sysinfo::short_name(Some("a".repeat(64))), None);
+    assert_eq!(sysinfo::short_name(Some("a".repeat(65))), None);
+}

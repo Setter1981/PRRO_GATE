@@ -135,13 +135,12 @@ pub fn host(data_path: &Path, with_hostname: bool) -> Host {
         data_volume_total_bytes: total,
         data_volume_free_bytes: free,
         utc_offset_minutes: Some(offset),
-        time_zone: std::env::var("TZ")
-            .ok()
-            .filter(|t| !t.is_empty() && t.len() < 64),
-        locale: ["LC_ALL", "LANG"]
-            .iter()
-            .find_map(|k| std::env::var(k).ok())
-            .filter(|l| !l.is_empty() && l.len() < 64),
+        time_zone: short_name(std::env::var("TZ").ok()),
+        locale: short_name(
+            ["LC_ALL", "LANG"]
+                .iter()
+                .find_map(|k| std::env::var(k).ok()),
+        ),
         run_as: if RUN_AS_SERVICE.load(std::sync::atomic::Ordering::Relaxed) {
             "windows_service".to_string()
         } else if cfg!(windows) {
@@ -183,10 +182,11 @@ pub fn host(data_path: &Path, with_hostname: bool) -> Host {
                 .map(|s| s as u64)
         });
         if h.time_zone.is_none() {
-            h.time_zone = std::fs::read_to_string("/etc/timezone")
-                .ok()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty() && s.len() < 64);
+            h.time_zone = short_name(
+                std::fs::read_to_string("/etc/timezone")
+                    .ok()
+                    .map(|s| s.trim().to_string()),
+            );
         }
         if with_hostname {
             h.hostname = std::fs::read_to_string("/proc/sys/kernel/hostname")
@@ -214,4 +214,11 @@ pub fn host(data_path: &Path, with_hostname: bool) -> Host {
         }
     }
     h
+}
+
+/// A zone or locale name as the environment or `/etc/timezone` gives it (the deciding part of
+/// [`host`], kept apart from the reading): kept when it is not empty and shorter than 64
+/// bytes — anything longer is not a name and is not sent.
+pub fn short_name(raw: Option<String>) -> Option<String> {
+    raw.filter(|s| !s.is_empty() && s.len() < 64)
 }
