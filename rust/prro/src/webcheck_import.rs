@@ -109,7 +109,10 @@ pub fn webcheck_password(stored: &str) -> Option<Zeroizing<Vec<u8>>> {
 /// The bytes behind WebCheck's obfuscated form, or `None` when `s` is not in that form.
 fn deobfuscate(s: &str) -> Option<Zeroizing<Vec<u8>>> {
     let digits = s.as_bytes();
-    if digits.len() < 7 || (digits.len() - 4) % 3 != 0 || !digits.iter().all(u8::is_ascii_digit) {
+    if digits.len() < 7
+        || !(digits.len() - 4).is_multiple_of(3)
+        || !digits.iter().all(u8::is_ascii_digit)
+    {
         return None;
     }
     // The four random digits are in front once the whole is reversed: drop them, reverse back.
@@ -500,7 +503,7 @@ pub async fn import_operators(
         deferred_keys: deferred
             .iter()
             .filter_map(|r| r.inn.strip_prefix('R'))
-            .filter(|inn| named(*inn))
+            .filter(|inn| named(inn))
             .map(last4)
             .collect(),
         only_inn_not_found: only
