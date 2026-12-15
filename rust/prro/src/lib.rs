@@ -28,6 +28,7 @@ pub mod runtime;
 pub mod services;
 pub mod telemetry;
 pub mod transports;
+pub mod webcheck_import;
 pub mod xml;
 
 pub use app::{App, BootError, ScheduledDrainOutcome};
