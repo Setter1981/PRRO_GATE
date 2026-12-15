@@ -222,6 +222,18 @@ pub enum AdminError {
         reason: String,
     },
 
+    /// The operator's GO_OFFLINE refused: the register has no offline code its offline
+    /// session's first document (the BEGIN) could take, so offline it could issue nothing.
+    /// Nothing was written. The automatic entry refuses the same way, by the same count
+    /// (`AUTO_GO_OFFLINE_NOT_ENTERED why=NO_OFFLINE_CODES`).
+    #[error(
+        "admin: fiscal_number {fiscal_number:?}: go-offline refused (NO_OFFLINE_CODES): the \
+         register has no offline codes, and an offline session cannot begin without one — \
+         request codes first (prro admin request-offline-codes, or the maintenance page's \
+         \"Запросити коди…\"), then go offline (nothing was changed)"
+    )]
+    NoOfflineCodes { fiscal_number: String },
+
     /// A′.3 PR-O1 — `seed-codes` range is empty or non-positive.
     #[error("admin: invalid offline-code range [{first}..={last}] — require 1 <= first <= last")]
     InvalidCodeRange { first: i64, last: i64 },
@@ -390,6 +402,7 @@ impl AdminError {
             | AdminError::PasswordMismatch
             | AdminError::NotInExpectedMode { .. }
             | AdminError::DeliveryInFlight { .. }
+            | AdminError::NoOfflineCodes { .. }
             | AdminError::InvalidCodeRange { .. }
             | AdminError::CodeRangeOverlapsExistingPool { .. }
             | AdminError::ReservationFnMismatch { .. }
@@ -1236,6 +1249,34 @@ pub async fn go_offline_by(
     crate::services::offline_sync::offline_surface::ensure_full_offline_surface_ready()
         .map_err(|_| AdminError::OfflineSurfaceNotReady)?;
     go_offline_inner(pool, fiscal_number, reason, "ADMIN_GO_OFFLINE", actor).await
+}
+
+/// The operator's go-offline (`operator_actions`, both entrances — the command line and the
+/// admin page) needs an offline code: the new session's first document, its BEGIN, takes one,
+/// and with none the register would be OFFLINE and unable to issue anything. Refused with
+/// [`AdminError::NoOfflineCodes`] by the count the automatic entry asks
+/// (`auto_entry::unused_offline_codes`). Reads only, before anything is written, under the
+/// caller's register lease. [`go_offline_by`]'s own refusals keep their place: a missing reason
+/// and a register that is unknown or not `ONLINE` pass here and are refused there. The library
+/// door [`go_offline`] does not ask.
+pub(crate) async fn refuse_go_offline_without_codes(
+    pool: &SqlitePool,
+    fiscal_number: &str,
+    reason: &str,
+) -> Result<(), AdminError> {
+    if reason.trim().is_empty() || read_mode(pool, fiscal_number).await.ok().as_deref() != Some("ONLINE")
+    {
+        return Ok(());
+    }
+    let free = crate::services::offline_sync::auto_entry::unused_offline_codes(pool, fiscal_number)
+        .await
+        .map_err(|e| AdminError::Infrastructure(format!("read offline codes: {e}")))?;
+    if free == 0 {
+        return Err(AdminError::NoOfflineCodes {
+            fiscal_number: fiscal_number.to_string(),
+        });
+    }
+    Ok(())
 }
 
 /// The in-envelope refusal of [`go_offline_inner`] when a delivery is in flight — a typed

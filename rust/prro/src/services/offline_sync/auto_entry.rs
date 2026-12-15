@@ -309,7 +309,13 @@ pub async fn enter(
     }
 }
 
-async fn unused_offline_codes(pool: &SqlitePool, fiscal_number: &str) -> sqlx::Result<i64> {
+/// How many unused offline codes the register has — the ONE count of "may it go offline for want
+/// of codes", asked by this automatic entry and by the operator's go-offline
+/// (`admin::refuse_go_offline_without_codes`).
+pub(crate) async fn unused_offline_codes(
+    pool: &SqlitePool,
+    fiscal_number: &str,
+) -> sqlx::Result<i64> {
     sqlx::query_scalar(
         "SELECT COUNT(*) FROM offline_codes WHERE fiscal_number = ? AND consumed_at IS NULL",
     )
