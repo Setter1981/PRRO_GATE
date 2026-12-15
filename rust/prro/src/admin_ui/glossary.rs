@@ -168,6 +168,7 @@ pub fn audit_event(event: &str) -> Option<&'static str> {
         "ADMIN_UI_PIN_CHANGED" => "змінено PIN адмінки",
         "ADMIN_UI_CONSOLE_COMMAND" => "команда з каси-консолі",
         "ADMIN_FN_SCHEDULED_Z_SET" => "змінено Z-звіт за розкладом",
+        "ADMIN_FN_CASH_CARRY_SET" => "змінено залишок готівки між змінами",
         // Documents.
         "sign_inputs_pinned" => "дані документа зафіксовано",
         "doc_signed" => "документ підписано",
@@ -187,6 +188,9 @@ pub fn audit_event(event: &str) -> Option<&'static str> {
         "OFFLINE_DRAIN_KVT2_ADVANCED" => "ДПС підтвердила офлайн-документ",
         "SIGN_DETERMINISTIC_DEFECT_ABORTED" => "документ не підписано через помилку в даних",
         "SIGNER_CASHIER_MISMATCH" => "документ від іншого касира, ніж відкрив зміну",
+        "OFFLINE_BEGIN_REFUSED_OPENER_KEY_UNAVAILABLE" => {
+            "офлайн-сесію не відкрито: ключ касира, що відкрив зміну, не завантажено"
+        }
         "WRITE_PATH_DISPATCH_REFUSED" => "запит відхилено",
         "SENT_NOT_FOUND_ESCALATED_MANUAL" => "ДПС не знайшла надісланий документ — потрібна людина",
         "MAC_RECOVERY_RESIGNED" => "документ перепідписано після відновлення ланцюжка",
@@ -209,6 +213,7 @@ pub fn audit_event(event: &str) -> Option<&'static str> {
         "ADMIN_GO_ONLINE" => "оператор повернув касу онлайн",
         "ADMIN_SEED_OFFLINE_CODES" => "оператор завантажив офлайн-коди",
         "OPERATOR_ACTION" => "дія оператора (адмінка або команда prro admin)",
+        "DPS_LIVE_CHECK" => "перевірка зв'язку з ДПС (лише читання)",
         "CONTROL_CHANNEL_REFUSED" => "відхилено запит до службового каналу керування",
         "ADMIN_STOP_MODE_RESET" => "оператор зняв стоп",
         "OPERATOR_COMPLETION" => "оператор ухвалив рішення щодо утриманого документа",

@@ -1,0 +1,4 @@
+test-support	prro-domain	prro-domain	ids::cashier_id_tests::from_str_roundtrip	false
+test-support	prro-domain	prro-domain	ids::cashier_id_tests::new_accepts_typical_handle	false
+test-support	prro-domain	prro-domain	ids::cashier_id_tests::new_rejects_empty	false
+test-support	prro-domain	prro-domain	ids::cashier_id_tests::new_rejects_too_long	false

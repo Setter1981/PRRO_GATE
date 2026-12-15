@@ -135,6 +135,11 @@ pub struct CanonicalResponse {
     pub sale_total_kopecks: u64,
     #[serde(default)]
     pub return_total_kopecks: u64,
+    /// The change given on a SALE paid above its total (from its cash leg — the
+    /// gateway derives it, `convert.rs`).  Omitted when there is none, so every other
+    /// answer is byte-identical to what it was before the field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change_kopecks: Option<u64>,
     /// Q4 — raw Z-report XML for the WebCheck shim's `ReportZ`
     /// (passthrough from RS-3); omitted for every non-Z response.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -258,6 +263,10 @@ pub struct CanonicalErrorResponse {
     /// audit treats it as config drift, NOT tampering.  Default `false`.
     #[serde(default)]
     pub config_drift: bool,
+    /// `CASHIER_SHIFT_OPEN_ELSEWHERE` only: the register on which the cashier's shift is
+    /// still open, as the tax service named it.  Absent from the JSON otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub other_fiscal_number: Option<String>,
 }
 
 /// RS-2 piece-6 — read-only status envelope for `GET /v1/status/:fn` (the
@@ -700,6 +709,7 @@ mod response_tests {
             document_state: "ACK".to_string(),
             sale_total_kopecks: 15000,
             return_total_kopecks: 0,
+            change_kopecks: None,
             report_xml: None,
         };
         let json = serde_json::to_string(&r).unwrap();
@@ -732,6 +742,7 @@ mod response_tests {
             document_state: "OFFLINE_LOCAL_ACK".to_string(),
             sale_total_kopecks: 15000,
             return_total_kopecks: 0,
+            change_kopecks: None,
             report_xml: None,
         };
         let json = serde_json::to_string(&r).unwrap();
@@ -796,6 +807,7 @@ mod response_tests {
             document_state: "OFFLINE_LOCAL_ACK".to_string(),
             sale_total_kopecks: 100,
             return_total_kopecks: 0,
+            change_kopecks: None,
             report_xml: None,
         };
         let json = serde_json::to_string(&r).unwrap();
@@ -843,6 +855,7 @@ mod response_tests {
             document_state: "ACK".to_string(),
             sale_total_kopecks: 0,
             return_total_kopecks: 0,
+            change_kopecks: None,
             report_xml: Some("<ZREP/>".to_string()),
         };
         let json = serde_json::to_string(&r).unwrap();
@@ -860,8 +873,13 @@ mod response_tests {
             error_code: "NOT_IMPLEMENTED".to_string(),
             error_message: "write-path not yet implemented".to_string(),
             config_drift: false,
+            other_fiscal_number: None,
         };
         let json = serde_json::to_string(&e).unwrap();
+        assert!(
+            !json.contains("other_fiscal_number"),
+            "absent when None: {json}"
+        );
         assert!(json.contains(r#""ok":false"#));
         assert!(json.contains(r#""error_code":"NOT_IMPLEMENTED""#));
         assert!(json.contains(r#""error_message":"#));
@@ -879,6 +897,7 @@ mod response_tests {
             error_code: "IDEMPOTENCY_CONFLICT".to_string(),
             error_message: "payload hash differs".to_string(),
             config_drift: true,
+            other_fiscal_number: None,
         };
         let json = serde_json::to_string(&e).unwrap();
         assert!(

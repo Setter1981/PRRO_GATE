@@ -439,6 +439,43 @@ pub async fn document(
     Ok(row.and_then(doc_from_row))
 }
 
+/// The kinds of the files stored for a document of `fiscal_number` (`document_files.kind`:
+/// `PAYLOAD_XML`, `SIGNED_XML`, `KVT1_RAW`, …), sorted.
+pub async fn document_file_kinds(
+    pool: &SqlitePool,
+    fiscal_number: &str,
+    document_id: &[u8; 16],
+) -> sqlx::Result<Vec<String>> {
+    sqlx::query_scalar(
+        "SELECT df.kind FROM document_files df \
+         JOIN fiscal_documents fd ON fd.document_id = df.document_id \
+         WHERE fd.fiscal_number = ? AND df.document_id = ? ORDER BY df.kind",
+    )
+    .bind(fiscal_number)
+    .bind(&document_id[..])
+    .fetch_all(pool)
+    .await
+}
+
+/// One stored file (`kind`) of a document of `fiscal_number`, if held.
+pub async fn document_file(
+    pool: &SqlitePool,
+    fiscal_number: &str,
+    document_id: &[u8; 16],
+    kind: &str,
+) -> sqlx::Result<Option<Vec<u8>>> {
+    sqlx::query_scalar(
+        "SELECT df.content FROM document_files df \
+         JOIN fiscal_documents fd ON fd.document_id = df.document_id \
+         WHERE fd.fiscal_number = ? AND df.document_id = ? AND df.kind = ?",
+    )
+    .bind(fiscal_number)
+    .bind(&document_id[..])
+    .bind(kind)
+    .fetch_optional(pool)
+    .await
+}
+
 /// One document of `fiscal_number`, by local number.
 pub async fn document_by_lnd(
     pool: &SqlitePool,

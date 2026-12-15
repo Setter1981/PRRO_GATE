@@ -252,6 +252,15 @@ pub struct FuzzCtx {
     /// table, which is the part of the design that has to be right before an
     /// override or a model mirror is built on it.
     peer: Arc<PeerLedger>,
+    /// Fuzzer reality lane — the cashier every inbox row this ctx seeds names
+    /// (`signed_by_cashier_id`). [`CASHIER`] for every other lane; the reality lane sets the
+    /// acting cashier per op ([`FuzzCtx::set_cashier`]).
+    cashier: String,
+    /// Fuzzer reality lane — the registers' loaded operator keys, handed to `inline::run` as the
+    /// production binding hands them (`TimeBudgetGate::register_keys`), so an offline session
+    /// BEGIN is signed with the shift opener's key (`inline::begin_signer`). `None` for every
+    /// other lane: the no-policy gate, unchanged.
+    register_keys: Option<Arc<prro::runtime::bindings::BindingsRegistry>>,
 }
 
 impl FuzzCtx {
@@ -284,6 +293,8 @@ impl FuzzCtx {
             last_calls: Arc::new(AtomicUsize::new(0)),
             seq: 0,
             last_row: None,
+            cashier: CASHIER.to_string(),
+            register_keys: None,
             peer: PeerLedger::new(peer_pool, FN.to_string()),
         }
     }
@@ -323,6 +334,8 @@ impl FuzzCtx {
             last_calls: Arc::new(AtomicUsize::new(0)),
             seq: 0,
             last_row: None,
+            cashier: CASHIER.to_string(),
+            register_keys: None,
             peer: PeerLedger::new(peer_pool, fn_id.to_string()),
         }
     }
@@ -361,7 +374,96 @@ impl FuzzCtx {
             last_calls: Arc::new(AtomicUsize::new(0)),
             seq: 0,
             last_row: None,
+            cashier: CASHIER.to_string(),
+            register_keys: None,
             peer: PeerLedger::new(peer_pool, fn_id.to_string()),
+        }
+    }
+
+    /// Fuzzer reality lane — a sibling register (same App and database) that starts ONLINE with
+    /// NO shift: the closed-shift start of a real register (audit row 16). Same sharing / drop
+    /// contract as [`Self::sibling_online_open_shift`].
+    pub async fn sibling_online_closed_shift(&self, fn_id: &str) -> Self {
+        let mut ctx = self.sibling_online_open_shift_unseeded(fn_id).await;
+        seed_node_state_with_shift(&ctx.pool, fn_id, NodeMode::Online, ShiftState::Closed, None)
+            .await;
+        ctx.seq = 0;
+        ctx
+    }
+
+    /// A sibling ctx with its fiscal-number config and nothing else (the caller seeds the node).
+    async fn sibling_online_open_shift_unseeded(&self, fn_id: &str) -> Self {
+        assert_ne!(fn_id, self.fn_id, "a sibling is a DIFFERENT fiscal number");
+        let pool = self.pool.clone();
+        let pool_secure = self.pool_secure.clone();
+        let peer_pool = pool.clone();
+        seed_fn_config(&pool, fn_id).await;
+        Self {
+            pool,
+            pool_secure,
+            _tempdir: None,
+            app: self.app.clone(),
+            sign_ctx: det_signing_ctx(),
+            fn_sign: fn_sign_blob(),
+            gate: Arc::new(tokio::sync::Mutex::new(())),
+            fn_id: fn_id.to_string(),
+            send_calls: Arc::new(AtomicUsize::new(0)),
+            last_calls: Arc::new(AtomicUsize::new(0)),
+            seq: 0,
+            last_row: None,
+            cashier: CASHIER.to_string(),
+            register_keys: None,
+            peer: PeerLedger::new(peer_pool, fn_id.to_string()),
+        }
+    }
+
+    /// Migration 052 — make this register's cash mode CARRY (a new shift opens with the previous
+    /// shift's closing drawer) through prod's own repository write, as the operator's setting
+    /// does; the twin of `RefModel::with_cash_carry`.  Without it the register has no
+    /// `cash_carry_settings` row: prod's default, RESET.
+    pub async fn set_cash_carry(&self) {
+        let fiscal_number = self.fn_id.clone();
+        prro::db::tx::with_immediate(&self.pool, move |tx| {
+            Box::pin(async move {
+                prro::db::repositories::cash_carry_settings::upsert(
+                    tx,
+                    &fiscal_number,
+                    prro::db::repositories::cash_carry_settings::CashCarryMode::Carry,
+                    "2026-12-14T00:00:00Z",
+                )
+                .await?;
+                Ok::<(), anyhow::Error>(())
+            })
+        })
+        .await
+        .expect("set the register's cash mode to CARRY");
+    }
+
+    /// Fuzzer reality lane — the cashier the next inbox rows name.
+    pub fn set_cashier(&mut self, cashier: &str) {
+        self.cashier = cashier.to_string();
+    }
+
+    /// Fuzzer reality lane — the key the next documents are signed with (the acting cashier's,
+    /// as the production binding picks it; the PRIMARY's for a drain, whose END production signs
+    /// with the primary operator's key).
+    pub fn set_sign_ctx(&mut self, sign_ctx: SigningContext) {
+        self.sign_ctx = sign_ctx;
+    }
+
+    /// Fuzzer reality lane — hand the registers' loaded keys to every `inline::run` (see
+    /// `register_keys`).
+    pub fn set_register_keys(&mut self, keys: Arc<prro::runtime::bindings::BindingsRegistry>) {
+        self.register_keys = Some(keys);
+    }
+
+    /// The write-path gate every `inline::run` of this ctx gets: the no-policy gate, with the
+    /// register's loaded keys when the reality lane handed them over.
+    fn budget_gate(&self) -> prro::services::time_budget::TimeBudgetGate<'_> {
+        let gate = prro::services::time_budget::system_gate();
+        match self.register_keys.as_ref().and_then(|r| r.get(&self.fn_id)) {
+            Some(keys) => gate.with_register_keys(keys),
+            None => gate,
         }
     }
 
@@ -389,6 +491,8 @@ impl FuzzCtx {
             last_calls: Arc::new(AtomicUsize::new(0)),
             seq: 0,
             last_row: None,
+            cashier: CASHIER.to_string(),
+            register_keys: None,
             peer: PeerLedger::new(peer_pool, FN.to_string()),
         }
     }
@@ -416,6 +520,8 @@ impl FuzzCtx {
             last_calls: Arc::new(AtomicUsize::new(0)),
             seq: 0,
             last_row: None,
+            cashier: CASHIER.to_string(),
+            register_keys: None,
             peer: PeerLedger::new(peer_pool, FN.to_string()),
         }
     }
@@ -449,6 +555,8 @@ impl FuzzCtx {
             last_calls: Arc::new(AtomicUsize::new(0)),
             seq: 0,
             last_row: None,
+            cashier: CASHIER.to_string(),
+            register_keys: None,
             peer: PeerLedger::new(peer_pool, FN.to_string()),
         }
     }
@@ -480,6 +588,8 @@ impl FuzzCtx {
             last_calls: Arc::new(AtomicUsize::new(0)),
             seq: 0,
             last_row: None,
+            cashier: CASHIER.to_string(),
+            register_keys: None,
             peer: PeerLedger::new(peer_pool, FN.to_string()),
         }
     }
@@ -638,7 +748,7 @@ impl FuzzCtx {
     /// key, so a multi-FN pin can hand the SAME key to two FNs and assert the namespacing.
     /// Identical to the generated `OnlineSell` arm in every other respect.
     pub async fn run_sell_with_idem(&mut self, idem: &str, script: &DpsScript) -> RealOutcome {
-        let row = seed_inbox_keyed(&self.pool, &self.fn_id, idem, "SELL").await;
+        let row = seed_inbox_keyed(&self.pool, &self.fn_id, &self.cashier, idem, "SELL").await;
         let dps = self.new_dps();
         load_script(&dps, script);
         let guard = self.gate.clone().lock_owned().await;
@@ -650,7 +760,7 @@ impl FuzzCtx {
             &self.fn_sign,
             &guard,
             &row,
-            prro::services::time_budget::system_gate(),
+            self.budget_gate(),
         )
         .await;
         drop(guard);
@@ -675,7 +785,7 @@ impl FuzzCtx {
         block: tokio::sync::oneshot::Receiver<()>,
     ) -> RealOutcome {
         let idem = self.next_idem();
-        let row = seed_inbox_keyed(&self.pool, &self.fn_id, &idem, "SELL").await;
+        let row = seed_inbox_keyed(&self.pool, &self.fn_id, &self.cashier, &idem, "SELL").await;
         let dps = self.new_dps();
         load_script(&dps, &DpsScript::ack_path());
         dps.hang_send(reached, block);
@@ -688,7 +798,7 @@ impl FuzzCtx {
             &self.fn_sign,
             &guard,
             &row,
-            prro::services::time_budget::system_gate(),
+            self.budget_gate(),
         )
         .await;
         drop(guard);
@@ -812,7 +922,7 @@ impl FuzzCtx {
 
     async fn seed_inbox_sell(&mut self) -> InboxRow {
         let idem = self.next_idem();
-        seed_inbox_keyed(&self.pool, &self.fn_id, &idem, "SELL").await
+        seed_inbox_keyed(&self.pool, &self.fn_id, &self.cashier, &idem, "SELL").await
     }
 
     /// PR-R-fuzz — seed a `RETURN` inbox row (the shared converted CheckJson
@@ -820,7 +930,7 @@ impl FuzzCtx {
     /// not the payload — same shape as a SELL row).
     async fn seed_inbox_return(&mut self) -> InboxRow {
         let idem = self.next_idem();
-        seed_inbox_keyed(&self.pool, &self.fn_id, &idem, "RETURN").await
+        seed_inbox_keyed(&self.pool, &self.fn_id, &self.cashier, &idem, "RETURN").await
     }
 
     async fn seed_inbox_taxable(&mut self, operation_type: &str) -> InboxRow {
@@ -828,6 +938,7 @@ impl FuzzCtx {
         seed_inbox_keyed_payload(
             &self.pool,
             &self.fn_id,
+            &self.cashier,
             &idem,
             operation_type,
             TAXABLE_PAYLOAD,
@@ -881,6 +992,7 @@ impl FuzzCtx {
         seed_inbox_keyed_payload(
             &self.pool,
             &self.fn_id,
+            &self.cashier,
             &idem,
             "SHIFT_OPEN",
             SHIFT_OPEN_PAYLOAD,
@@ -896,6 +1008,7 @@ impl FuzzCtx {
         seed_inbox_keyed_payload(
             &self.pool,
             &self.fn_id,
+            &self.cashier,
             &idem,
             "Z_REPORT",
             Z_WIRE_INTENT,
@@ -912,6 +1025,7 @@ impl FuzzCtx {
         seed_inbox_keyed_payload(
             &self.pool,
             &self.fn_id,
+            &self.cashier,
             &idem,
             "SERVICE_IN",
             SERVICE_IN_PAYLOAD,
@@ -927,6 +1041,7 @@ impl FuzzCtx {
         seed_inbox_keyed_payload(
             &self.pool,
             &self.fn_id,
+            &self.cashier,
             &idem,
             "SERVICE_OUT",
             SERVICE_OUT_PAYLOAD,
@@ -942,6 +1057,7 @@ impl FuzzCtx {
         seed_inbox_keyed_payload(
             &self.pool,
             &self.fn_id,
+            &self.cashier,
             &idem,
             "CASH_ADVANCE_EPZ",
             EPZ_PAYLOAD,
@@ -1825,7 +1941,7 @@ async fn online_sell(ctx: &mut FuzzCtx, script: &DpsScript) -> RealOutcome {
         &ctx.fn_sign,
         &guard,
         &row,
-        prro::services::time_budget::system_gate(),
+        ctx.budget_gate(),
     )
     .await;
     drop(guard);
@@ -1861,7 +1977,7 @@ async fn run_inline_row(
         &ctx.fn_sign,
         &guard,
         &row,
-        prro::services::time_budget::system_gate(),
+        ctx.budget_gate(),
     )
     .await;
     drop(guard);
@@ -1935,7 +2051,7 @@ async fn crash_via_drop_with_peer(
             &ctx.fn_sign,
             &guard,
             &row,
-            prro::services::time_budget::system_gate(),
+            ctx.budget_gate(),
         ));
         tokio::select! {
             res = &mut fut => Some(res),          // wire never reached → not a crash
@@ -2219,7 +2335,7 @@ async fn offline_sell(ctx: &mut FuzzCtx) -> RealOutcome {
         &ctx.fn_sign,
         &guard,
         &row,
-        prro::services::time_budget::system_gate(),
+        ctx.budget_gate(),
     )
     .await;
     drop(guard);
@@ -2259,7 +2375,7 @@ async fn online_return(ctx: &mut FuzzCtx, script: &DpsScript) -> RealOutcome {
         &ctx.fn_sign,
         &guard,
         &row,
-        prro::services::time_budget::system_gate(),
+        ctx.budget_gate(),
     )
     .await;
     drop(guard);
@@ -2296,7 +2412,7 @@ async fn offline_return(ctx: &mut FuzzCtx) -> RealOutcome {
         &ctx.fn_sign,
         &guard,
         &row,
-        prro::services::time_budget::system_gate(),
+        ctx.budget_gate(),
     )
     .await;
     drop(guard);
@@ -2338,7 +2454,7 @@ async fn offline_service_in(ctx: &mut FuzzCtx) -> RealOutcome {
         &ctx.fn_sign,
         &guard,
         &row,
-        prro::services::time_budget::system_gate(),
+        ctx.budget_gate(),
     )
     .await;
     drop(guard);
@@ -2378,7 +2494,7 @@ async fn offline_service_out(ctx: &mut FuzzCtx) -> RealOutcome {
         &ctx.fn_sign,
         &guard,
         &row,
-        prro::services::time_budget::system_gate(),
+        ctx.budget_gate(),
     )
     .await;
     drop(guard);
@@ -2418,7 +2534,7 @@ async fn online_epz(ctx: &mut FuzzCtx, script: &DpsScript) -> RealOutcome {
         &ctx.fn_sign,
         &guard,
         &row,
-        prro::services::time_budget::system_gate(),
+        ctx.budget_gate(),
     )
     .await;
     drop(guard);
@@ -2453,7 +2569,7 @@ async fn offline_epz(ctx: &mut FuzzCtx) -> RealOutcome {
         &ctx.fn_sign,
         &guard,
         &row,
-        prro::services::time_budget::system_gate(),
+        ctx.budget_gate(),
     )
     .await;
     drop(guard);
@@ -2592,6 +2708,7 @@ async fn l5_probe(ctx: &mut FuzzCtx, kind: L5Kind) -> RealOutcome {
     let row = seed_inbox_keyed_payload(
         &ctx.pool,
         &ctx.fn_id,
+        &ctx.cashier,
         &idem,
         "SELL",
         &converted.payload_json,
@@ -2609,7 +2726,7 @@ async fn l5_probe(ctx: &mut FuzzCtx, kind: L5Kind) -> RealOutcome {
         &ctx.fn_sign,
         &guard,
         &row,
-        prro::services::time_budget::system_gate(),
+        ctx.budget_gate(),
     )
     .await;
     drop(guard);
@@ -2875,7 +2992,7 @@ async fn online_service_in(ctx: &mut FuzzCtx, script: &DpsScript) -> RealOutcome
         &ctx.fn_sign,
         &guard,
         &row,
-        prro::services::time_budget::system_gate(),
+        ctx.budget_gate(),
     )
     .await;
     drop(guard);
@@ -2910,7 +3027,7 @@ async fn online_service_out(ctx: &mut FuzzCtx, script: &DpsScript) -> RealOutcom
         &ctx.fn_sign,
         &guard,
         &row,
-        prro::services::time_budget::system_gate(),
+        ctx.budget_gate(),
     )
     .await;
     drop(guard);
@@ -2940,7 +3057,7 @@ async fn online_shift_open(ctx: &mut FuzzCtx, script: &DpsScript) -> RealOutcome
         &ctx.fn_sign,
         &guard,
         &row,
-        prro::services::time_budget::system_gate(),
+        ctx.budget_gate(),
     )
     .await;
     drop(guard);
@@ -2973,7 +3090,7 @@ async fn offline_shift_open(ctx: &mut FuzzCtx) -> RealOutcome {
         &ctx.fn_sign,
         &guard,
         &row,
-        prro::services::time_budget::system_gate(),
+        ctx.budget_gate(),
     )
     .await;
     drop(guard);
@@ -3009,7 +3126,7 @@ async fn online_z_report(ctx: &mut FuzzCtx, script: &DpsScript) -> RealOutcome {
         &ctx.fn_sign,
         &guard,
         &row,
-        prro::services::time_budget::system_gate(),
+        ctx.budget_gate(),
     )
     .await;
     drop(guard);
@@ -3044,7 +3161,7 @@ async fn offline_z_report(ctx: &mut FuzzCtx) -> RealOutcome {
         &ctx.fn_sign,
         &guard,
         &row,
-        prro::services::time_budget::system_gate(),
+        ctx.budget_gate(),
     )
     .await;
     drop(guard);
@@ -3201,7 +3318,7 @@ async fn sell_with_closed_shift(ctx: &mut FuzzCtx) -> RealOutcome {
         &ctx.fn_sign,
         &guard,
         &row,
-        prro::services::time_budget::system_gate(),
+        ctx.budget_gate(),
     )
     .await;
     drop(guard);
@@ -3239,7 +3356,7 @@ async fn offline_sell_during_going_online(ctx: &mut FuzzCtx) -> RealOutcome {
         &ctx.fn_sign,
         &guard,
         &row,
-        prro::services::time_budget::system_gate(),
+        ctx.budget_gate(),
     )
     .await;
     drop(guard);
@@ -3272,7 +3389,7 @@ async fn duplicate_idem_key(ctx: &mut FuzzCtx) -> RealOutcome {
         &ctx.fn_sign,
         &guard,
         &row,
-        prro::services::time_budget::system_gate(),
+        ctx.budget_gate(),
     )
     .await;
     drop(guard);
@@ -3678,12 +3795,14 @@ async fn seed_offline_code(pool: &SqlitePool, fn_id: &str, code_lnd: i64) {
 async fn seed_inbox_keyed(
     pool: &SqlitePool,
     fn_id: &str,
+    cashier: &str,
     idem: &str,
     operation_type: &str,
 ) -> InboxRow {
     seed_inbox_keyed_payload(
         pool,
         fn_id,
+        cashier,
         idem,
         operation_type,
         SELL_PAYLOAD,
@@ -3695,6 +3814,7 @@ async fn seed_inbox_keyed(
 async fn seed_inbox_keyed_payload(
     pool: &SqlitePool,
     fn_id: &str,
+    cashier: &str,
     idem: &str,
     operation_type: &str,
     payload_json: &str,
@@ -3714,7 +3834,7 @@ async fn seed_inbox_keyed_payload(
             payload_json: payload_json.into(),
             payload_sha256_canonical,
             correlation_id: None,
-            signed_by_cashier_id: Some(CASHIER.into()),
+            signed_by_cashier_id: Some(cashier.into()),
             driver_id: Some(DRIVER.into()),
             business_ts: Some("2026-06-09T12:00:00Z".into()),
             total_sum_kop,
@@ -3733,7 +3853,7 @@ async fn seed_inbox_keyed_payload(
         payload_sha256_canonical,
         correlation_id: None,
         received_at: "2026-06-09T12:00:00Z".into(),
-        signed_by_cashier_id: Some(CASHIER.into()),
+        signed_by_cashier_id: Some(cashier.into()),
         driver_id: Some(DRIVER.into()),
         business_ts: Some("2026-06-09T12:00:00Z".into()),
         total_sum_kop,

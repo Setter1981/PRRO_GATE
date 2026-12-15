@@ -1,0 +1,6 @@
+test-support	prro	prro::signer_guard_roles	a_senior_cashier_may_do_service_cash_in_anothers_shift	false
+test-support	prro	prro::signer_guard_roles	a_senior_cashier_may_not_sell_return_or_advance_cash_in_anothers_shift	false
+test-support	prro	prro::signer_guard_roles	an_ordinary_cashier_may_do_neither_in_anothers_shift	false
+test-support	prro	prro::signer_guard_roles	the_opener_needs_no_role_for_anything	false
+test-support	prro	prro::signer_guard_roles	the_role_does_not_excuse_a_missing_signer_or_a_foreign_shift	false
+test-support	prro	prro::signer_guard_roles	without_a_role_the_guard_is_what_it_was	false

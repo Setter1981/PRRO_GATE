@@ -1,0 +1,5 @@
+live-dps	prro_crypto	prro_crypto::test_backend_differential	test_fmul_known_inputs	false
+live-dps	prro_crypto	prro_crypto::test_backend_differential	test_fmul_portable_vs_pclmul_50k_random	false
+live-dps	prro_crypto	prro_crypto::test_backend_differential	test_fmul_self_square_portable_vs_pclmul	false
+live-dps	prro_crypto	prro_crypto::test_backend_differential	test_fmul_top_bit_grid_portable_vs_pclmul	false
+live-dps	prro_crypto	prro_crypto::test_backend_differential	test_mod_mul_via_dispatch_matches_direct_portable	false

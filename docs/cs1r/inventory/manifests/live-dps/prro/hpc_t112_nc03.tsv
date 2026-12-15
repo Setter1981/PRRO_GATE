@@ -1,0 +1,9 @@
+live-dps	prro	prro::hpc_t112_nc03	after_sell_recovers_hsell_not_stale_hs	false
+live-dps	prro	prro::hpc_t112_nc03	ambiguous_t112_hold_is_resolvable_only_by_a_peer_corroborated_seed	false
+live-dps	prro	prro::hpc_t112_nc03	crash_atomicity_all_three_coexist_on_success	false
+live-dps	prro	prro::hpc_t112_nc03	guard_b_accepts_reseed_to_hs_rejects_hp	false
+live-dps	prro	prro::hpc_t112_nc03	invariant_scan_clean_after_standalone_replenish	false
+live-dps	prro	prro::hpc_t112_nc03	nc03_pre_sell_recovers_hs	false
+live-dps	prro	prro::hpc_t112_nc03	scan_clean_when_a_doc_chains_onto_the_t112_witness	false
+live-dps	prro	prro::hpc_t112_nc03	tied_witnesses_same_second_recover_the_latest_seed	false
+live-dps	prro	prro::hpc_t112_nc03	witness_and_seed_roll_back_together_on_tx_error	false

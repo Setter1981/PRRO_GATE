@@ -319,8 +319,16 @@ if [ "$SELECTED" = 1 ]; then
     run_named "$SEL/g$idx.names" "$SEL/g$idx" "${cargs[@]}"
   done < "$SEL/groups.tsv"
   # Phase 1 verdicts, checked group by group: every assigned mutant reached a verdict (a
-  # regex that matched nothing must not read as "nothing survived"), and the survivors /
-  # timeouts of the SELECTED groups are collected for the full-suite re-run.
+  # regex that matched nothing must not read as "nothing survived"), and the SURVIVORS of the
+  # SELECTED groups are collected for the full-suite re-run.
+  #
+  # A TIMEOUT is NOT re-run. The full suite contains the selected tests, so a mutant that hangs
+  # them hangs the full suite too (or is killed there by another test): the re-run can only
+  # answer "timeout" or "caught", never "missed" — and the gate's verdict is derived from
+  # `missed` alone. The re-run therefore cannot change pass/fail; it only costs the full-suite
+  # timeout (about an hour per hanging mutant), which twice pushed a leg of #510 past its
+  # 150-minute limit and failed the gate as "cancelled" (2026-12-14, `i += 1` → `i *= 1` and
+  # `from + pos + len` → `- len` in a parser loop: both loop forever, i.e. are detected).
   python3 - "$SEL" "$RECHECK" <<'PY' || exit $?
 import json, os, sys
 sel, recheck = sys.argv[1], sys.argv[2]
@@ -351,11 +359,13 @@ for line in open(os.path.join(sel, "groups.tsv")):
         sys.exit(6)
     got = {m: v for m, v in got.items() if m in want}
     if kind == "select":
-        again += sorted(m for m, v in got.items() if v in ("missed", "timeout"))
+        again += sorted(m for m, v in got.items() if v == "missed")
+        for m in sorted(m for m, v in got.items() if v == "timeout"):
+            print(f"timeout (not re-run, see above): {m}")
 open(recheck, "w").write("".join(m + "\n" for m in again))
 PY
   if [ -s "$RECHECK" ]; then
-    echo ">>> $(grep -c . "$RECHECK") mutant(s) not killed by their selected tests — re-running them on the FULL suite"
+    echo ">>> $(grep -c . "$RECHECK") mutant(s) survived their selected tests — re-running them on the FULL suite"
     run_named "$RECHECK" "$SEL/full"
   fi
   # The verdict: a re-run mutant gets its FULL-suite verdict, everything else its selected

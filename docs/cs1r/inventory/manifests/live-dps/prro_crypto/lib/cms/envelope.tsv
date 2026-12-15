@@ -1,0 +1,14 @@
+live-dps	prro_crypto	prro_crypto	cms::envelope::basic_fields_tests::format_oid_dotted_well_known	false
+live-dps	prro_crypto	prro_crypto	cms::envelope::basic_fields_tests::parse_asn1_time_generalizedtime	false
+live-dps	prro_crypto	prro_crypto	cms::envelope::basic_fields_tests::parse_asn1_time_rejects_non_utc	false
+live-dps	prro_crypto	prro_crypto	cms::envelope::basic_fields_tests::parse_asn1_time_utctime_y2k_pivot	false
+live-dps	prro_crypto	prro_crypto	cms::envelope::basic_fields_tests::parse_cert_basic_fields_rejects_truncated_input	false
+live-dps	prro_crypto	prro_crypto	cms::envelope::basic_fields_tests::parse_cert_basic_fields_self_signed_6929	false
+live-dps	prro_crypto	prro_crypto	cms::envelope::basic_fields_tests::serial_magnitude_hex_drops_only_the_der_sign_padding	false
+live-dps	prro_crypto	prro_crypto	cms::envelope::basic_fields_tests::the_key_identifier_follows_a_kupyna_extension_and_falls_back_to_gost	false
+live-dps	prro_crypto	prro_crypto	cms::envelope::basic_fields_tests::the_ski_extension_is_read_and_is_the_gost_identifier_here	false
+live-dps	prro_crypto	prro_crypto	cms::envelope::tests::e2e_decrypt_jkurwa_enc_message	false
+live-dps	prro_crypto	prro_crypto	cms::envelope::tests::ecdh_zz_rejects_off_curve_originator	false
+live-dps	prro_crypto	prro_crypto	cms::envelope::tests::shared_info_contains_oid	false
+live-dps	prro_crypto	prro_crypto	cms::envelope::tests::shared_info_contains_ukm_and_suppub	false
+live-dps	prro_crypto	prro_crypto	cms::envelope::tests::shared_info_deterministic	false

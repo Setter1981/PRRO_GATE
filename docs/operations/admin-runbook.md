@@ -389,6 +389,14 @@ shows the issued document's own numbers (local number, fiscal number or offline 
   offline work and offline codes are the write path's own rules.
 - **One document per form.** A form carries its own key; sending it twice (double click, browser
   resubmit) shows the document already issued and issues nothing.
+- **Cash received.** «Отримано готівкою» on the sale form: what the customer handed over when
+  paying in cash. Empty — the cash leg is the total, no change; filled — the leg is that amount
+  and the write path gives the change, shown as «Решта» on the result (and on the document page
+  beside the cash leg). Less than the total is refused by the page. Ignored for a non-cash form.
+- **Barcode.** «Штрихкод» on each sale line (optional): sent as typed (trimmed) as the item's
+  barcode — the receipt prints it as «ШК …», the document page shows it beside the UKTZED code,
+  «Нещодавні товари» lists it. The page checks nothing in it (the write path has no rule for it
+  either). A return carries the sale line's barcode.
 - **Cashier PIN.** Every command names a cashier and needs THAT cashier's PIN (factory **2101**,
   one PIN per cashier on every register; changed on the console page; 5 wrong → 5 minutes lock;
   stored like the admin PIN: `ui_credentials`, role `cashier`, subject = the cashier's id).
@@ -419,6 +427,28 @@ the same automatic Z as the 24 h rule (same document, signed as the shift's owne
 | `AUTO_Z_SCHEDULED_DUE` | Info | The schedule's time came for an open shift; the Z is being issued (once per shift). |
 | `AUTO_Z_SCHEDULED_CLOSED` | Info | The scheduled Z closed the shift. |
 | `AUTO_Z_SCHEDULED_ESCALATED` | Critical | The scheduled Z did not go through — handled by the Z failure routes (retry / manual reconciliation), as for the 24 h Z. |
+
+### 6d.3 Cash in the drawer across shifts per register
+
+What a new shift opens with (operator decision 2026-12-14): `reset` — 0, like WebCheck (the
+default, also for every existing register: the X / Z «готівка у сейфі» and the cash-out limits of a
+return, a service withdrawal and a card cash-out count only the shift's own cash; the morning float
+is a service deposit), or `carry` — the previous shift's closing drawer (the behaviour before).
+Set it on the register's «Налаштування» page («Залишок готівки між змінами») or:
+
+```bash
+prro admin set-cash-carry --config <cfg> --fn <FN> --mode reset   # a new shift opens with 0
+prro admin set-cash-carry --config <cfg> --fn <FN> --mode carry   # it opens with the previous closing drawer
+```
+
+Stored in the main DB (`cash_carry_settings`, migration 052; no row = reset); runs beside a serving
+gateway and applies from the **next shift open** — a shift already open keeps the opening it got
+(each shift records its mode, `shifts.opening_cash_mode`). The closing drawer is stored on every
+close in both modes.
+
+| Event | Severity | Meaning |
+|-------|----------|---------|
+| `ADMIN_FN_CASH_CARRY_SET` | Info | The mode changed (`mode`, `previous`, `previous_set` — `false` when the previous mode was the default); actor `admin_ui` from the page. |
 
 ---
 

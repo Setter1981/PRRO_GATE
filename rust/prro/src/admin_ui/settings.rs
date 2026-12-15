@@ -18,8 +18,9 @@ use super::security::Session;
 use super::{AdminSettings, AdminUiState, AUDIT_ACTOR};
 use crate::admin_w4_z0::{self as cfg, AddFnArgs, AddTaxGroupArgs, CfgAdminError, OfflineSettings};
 use crate::config::ListenerKind;
-use crate::db::models::enums::FiscalMode;
-use crate::db::repositories::fiscal_number_config;
+use crate::db::models::enums::{FiscalMode, Severity};
+use crate::db::repositories::cash_carry_settings::{self, CashCarryMode};
+use crate::db::repositories::{audit_log, fiscal_number_config, print_settings};
 use crate::runtime::singleton::{self, PidLock, SettingsRefused};
 
 type FormMap = Form<HashMap<String, String>>;
@@ -92,7 +93,7 @@ pub(super) fn cfg_error_text(e: &CfgAdminError) -> String {
         E::InvalidOfflineCodeRange(min, max) => {
             format!("Офлайн-коди: потрібно 0 ≤ мінімум ≤ максимум (зараз {min} і {max}).")
         }
-        E::InvalidFiscalMode(_) => "Оберіть режим каси: тестова або бойова.".to_string(),
+        E::InvalidFiscalMode(_) => "Оберіть режим каси: тестова або фіскальна.".to_string(),
         E::Infrastructure(detail) => {
             tracing::error!(target: "prro::admin_ui", error = %detail, "settings change failed");
             "Не вдалося зберегти — подробиці в журналі служби.".to_string()
@@ -286,6 +287,45 @@ async fn render(
             ),
             _ => "Зараз вимкнено.".to_string(),
         }
+    ));
+
+    // Cash in the drawer across shifts.
+    let carry = match cash_carry_settings::get(&st.inner.main, fiscal_number).await {
+        Ok(m) => m,
+        Err(e) => return internal_error("cash_carry_settings", &e),
+    };
+    body.push_str(&cash_carry_section(&base, &csrf, carry));
+
+    // Printing.
+    let ps = match print_settings::get(&st.inner.main, fiscal_number).await {
+        Ok(p) => p,
+        Err(e) => return internal_error("print_settings", &e),
+    };
+    let mm = print_settings::paper_mm(ps.paper);
+    let checked = |on: bool| if on { " checked" } else { "" };
+    body.push_str(&format!(
+        "<h2>Друк</h2><div class=\"card\"><form method=\"post\" action=\"{base}/druk\" \
+         class=\"row-form\">{csrf}\
+         <fieldset><legend>Ширина паперу</legend>\
+         <label><input type=\"radio\" name=\"paper\" value=\"57\"{p57}> 57 мм</label>\
+         <label><input type=\"radio\" name=\"paper\" value=\"80\"{p80}> 80 мм</label></fieldset>\
+         <div><label><input type=\"checkbox\" name=\"console_auto_print\" value=\"1\"{auto}> \
+         Друкувати одразу після документа з каси-консолі</label></div>\
+         <div><label><input type=\"checkbox\" name=\"show_slip\" value=\"1\"{slip}> \
+         Друкувати дані картки й термінала на чеку</label></div>\
+         <div class=\"wide\"><label for=\"pfooter\">Текст унизу чека продажу — до {lines} \
+         рядків, до {chars} символів у рядку</label>\
+         <textarea id=\"pfooter\" name=\"footer\" rows=\"{lines}\" cols=\"48\">{footer}</textarea></div>\
+         <div><button type=\"submit\">Зберегти</button></div></form>\
+         <p class=\"small\">Діє одразу: для сторінки «Друк» і для друкованої форми, яку \
+         отримує касова програма.</p></div>",
+        p57 = checked(mm == 57),
+        p80 = checked(mm == 80),
+        auto = checked(ps.console_auto_print),
+        slip = checked(ps.show_slip),
+        lines = print_settings::FOOTER_MAX_LINES,
+        chars = print_settings::FOOTER_MAX_LINE_CHARS,
+        footer = esc(&ps.footer_text),
     ));
 
     // Tax groups.
@@ -510,6 +550,189 @@ pub(super) async fn scheduled_z_post(
             } else {
                 "Z-звіт за розкладом вимкнено. Z через 24 години діє, як і раніше.".to_string()
             })
+        },
+    )
+    .await
+}
+
+/// The section «Залишок готівки між змінами» of the register's settings page: the two modes as
+/// radio buttons, the one in force checked, and the hint ([`cash_carry_hint`]).
+pub(super) fn cash_carry_section(base: &str, csrf: &str, mode: CashCarryMode) -> String {
+    let checked = |m: CashCarryMode| if m == mode { " checked" } else { "" };
+    format!(
+        "<h2>Залишок готівки між змінами</h2><div class=\"card\"><form method=\"post\" \
+         action=\"{base}/zalyshok-hotivky\" class=\"row-form\">{csrf}\
+         <fieldset><legend>Залишок готівки між змінами</legend>\
+         <label><input type=\"radio\" name=\"mode\" value=\"{carry}\"{carry_checked}> \
+         переносити</label>\
+         <label><input type=\"radio\" name=\"mode\" value=\"{reset}\"{reset_checked}> \
+         обнуляти (як у WebCheck)</label></fieldset>\
+         <div><button type=\"submit\">Зберегти</button></div></form>\
+         <p class=\"small\">{hint} Те саме — команда <span class=\"mono\">prro admin \
+         set-cash-carry</span>.</p></div>",
+        carry = CashCarryMode::Carry.as_cli_str(),
+        reset = CashCarryMode::Reset.as_cli_str(),
+        carry_checked = checked(CashCarryMode::Carry),
+        reset_checked = checked(CashCarryMode::Reset),
+        hint = esc(&cash_carry_hint(mode)),
+    )
+}
+
+/// The hint under the cash-carry setting: what the mode in force does, and that a change applies
+/// from the next shift open.
+pub(super) fn cash_carry_hint(mode: CashCarryMode) -> String {
+    let now = match mode {
+        CashCarryMode::Carry => "нова зміна починається із залишком готівки попередньої зміни",
+        CashCarryMode::Reset => {
+            "нова зміна починається з нуля, ранкову готівку вносять службовим внесенням"
+        }
+    };
+    format!(
+        "Зараз: {now}. Діє з наступного відкриття зміни — уже відкрита зміна лишається із \
+         залишком, з яким відкрилася."
+    )
+}
+
+/// The message after the cash-carry setting was saved.
+pub(super) fn cash_carry_saved(mode: CashCarryMode) -> String {
+    match mode {
+        CashCarryMode::Carry => {
+            "Залишок готівки переноситиметься в наступну зміну. Діє з наступного відкриття зміни."
+        }
+        CashCarryMode::Reset => {
+            "Залишок готівки обнулятиметься на початку кожної зміни (як у WebCheck). Діє з \
+             наступного відкриття зміни."
+        }
+    }
+    .to_string()
+}
+
+/// The refusal of a cash-carry form with no (or an unknown) choice.
+pub(super) const CASH_CARRY_NO_CHOICE: &str =
+    "Оберіть, що робити із залишком готівки між змінами: переносити чи обнуляти.";
+
+/// `POST /kasa/:fn/nalashtuvannia/zalyshok-hotivky` — `prro admin set-cash-carry`.
+pub(super) async fn cash_carry_post(
+    State(st): State<AdminUiState>,
+    Path(fiscal_number): Path<String>,
+    headers: HeaderMap,
+    Form(form): FormMap,
+) -> Response {
+    change(
+        st,
+        fiscal_number,
+        headers,
+        form,
+        |st, _s, f, form| async move {
+            let mode = form
+                .get("mode")
+                .and_then(|v| CashCarryMode::from_cli_str(v))
+                .ok_or_else(|| CASH_CARRY_NO_CHOICE.to_string())?;
+            cfg::set_cash_carry_by(&st.inner.main, &f, mode, actor())
+                .await
+                .map_err(|e| cfg_error_text(&e))?;
+            Ok(cash_carry_saved(mode))
+        },
+    )
+    .await
+}
+
+/// The audit event of a change of a register's print settings.
+pub const PRINT_SETTINGS_AUDIT_EVENT: &str = "ADMIN_FN_PRINT_SETTINGS_SET";
+
+fn footer_error_text(e: print_settings::FooterError) -> String {
+    use print_settings::FooterError as E;
+    match e {
+        E::TooManyLines => format!(
+            "Текст унизу чека — не більше {} рядків.",
+            print_settings::FOOTER_MAX_LINES
+        ),
+        E::LineTooLong { line } => format!(
+            "Рядок {line} тексту внизу чека довший за {} символів.",
+            print_settings::FOOTER_MAX_LINE_CHARS
+        ),
+        E::ControlCharacter { line } => {
+            format!("Рядок {line} тексту внизу чека містить службовий символ (табуляцію тощо).")
+        }
+    }
+}
+
+/// `POST /kasa/:fn/nalashtuvannia/druk` — the register's print settings (receipt printing B1):
+/// paper, auto-print from the console, the card-slip block, the footer. Checked first, then
+/// written with its audit row in ONE short `BEGIN IMMEDIATE` transaction; a refused form writes
+/// nothing.
+pub(super) async fn print_post(
+    State(st): State<AdminUiState>,
+    Path(fiscal_number): Path<String>,
+    headers: HeaderMap,
+    Form(form): FormMap,
+) -> Response {
+    change(
+        st,
+        fiscal_number,
+        headers,
+        form,
+        |st, _s, f, form| async move {
+            let paper = form
+                .get("paper")
+                .and_then(|v| super::print::parse_paper(v))
+                .ok_or_else(|| "Оберіть ширину паперу: 57 або 80 мм.".to_string())?;
+            let footer_text =
+                print_settings::normalise_footer(form.get("footer").map_or("", String::as_str))
+                    .map_err(footer_error_text)?;
+            let infrastructure = |e: &dyn std::fmt::Display| {
+                tracing::error!(target: "prro::admin_ui", error = %e, "print settings change failed");
+                "Не вдалося зберегти — подробиці в журналі служби.".to_string()
+            };
+            match fiscal_number_config::get(&st.inner.main, &f).await {
+                Ok(Some(_)) => {}
+                Ok(None) => return Err(format!("Каси {f} у шлюзі немає.")),
+                Err(e) => return Err(infrastructure(&e)),
+            }
+            let previous = print_settings::get(&st.inner.main, &f)
+                .await
+                .map_err(|e| infrastructure(&e))?;
+            let new = print_settings::StoredPrintSettings {
+                paper,
+                console_auto_print: form.contains_key("console_auto_print"),
+                show_slip: form.contains_key("show_slip"),
+                footer_text,
+                updated_at: None,
+            };
+            let view = |s: &print_settings::StoredPrintSettings| {
+                serde_json::json!({
+                    "paper_width_mm": print_settings::paper_mm(s.paper),
+                    "console_auto_print": s.console_auto_print,
+                    "show_slip": s.show_slip,
+                    "footer_text": s.footer_text,
+                })
+            };
+            let payload = serde_json::json!({
+                "fiscal_number": f,
+                "previous": previous.updated_at.as_ref().map(|_| view(&previous)),
+                "new": view(&new),
+            })
+            .to_string();
+            let updated_at = super::pages::now(&st).to_rfc3339();
+            crate::db::tx::with_immediate(&st.inner.main, move |tx| {
+                Box::pin(async move {
+                    print_settings::upsert(tx, &f, &new, &updated_at).await?;
+                    audit_log::append_tx(
+                        tx,
+                        "operator",
+                        &f,
+                        PRINT_SETTINGS_AUDIT_EVENT,
+                        Severity::Info,
+                        Some(AUDIT_ACTOR),
+                        Some(&payload),
+                    )
+                    .await?;
+                    Ok::<(), anyhow::Error>(())
+                })
+            })
+            .await
+            .map_err(|e| infrastructure(&e))?;
+            Ok("Налаштування друку збережено. Діють одразу.".to_string())
         },
     )
     .await
@@ -776,7 +999,7 @@ fn register_form(sess: &Session, p: &Prefill) -> String {
          <fieldset><legend>Режим каси</legend>\
          <label><input type=\"radio\" name=\"fiscal_mode\" value=\"test\" required{test_checked}> \
          тестова (демо-сервер ДПС)</label>\
-         <label><input type=\"radio\" name=\"fiscal_mode\" value=\"prod\"{prod_checked}> бойова</label>\
+         <label><input type=\"radio\" name=\"fiscal_mode\" value=\"prod\"{prod_checked}> фіскальна</label>\
          </fieldset>\
          <div><label for=\"vat\">ІПН платника ПДВ (12 цифр; порожньо — не платник ПДВ)</label>\
          <input id=\"vat\" name=\"vat_payer_inn\" inputmode=\"numeric\" value=\"{}\"></div>\
@@ -949,7 +1172,7 @@ pub(super) async fn new_register_post(
                 badge(
                     match mode {
                         FiscalMode::Test => "тестова",
-                        FiscalMode::Prod => "бойова",
+                        FiscalMode::Prod => "фіскальна",
                     },
                     match mode {
                         FiscalMode::Test => Tone::Info,
@@ -970,5 +1193,80 @@ pub(super) async fn new_register_post(
             )
             .await
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_cash_carry_section_checks_the_mode_in_force_and_posts_both_choices() {
+        for (mode, checked, unchecked) in [
+            (CashCarryMode::Carry, "carry", "reset"),
+            (CashCarryMode::Reset, "reset", "carry"),
+        ] {
+            let html = cash_carry_section("/kasa/4000000055/nalashtuvannia", "<csrf/>", mode);
+            assert!(
+                html.contains("<h2>Залишок готівки між змінами</h2>"),
+                "{html}"
+            );
+            assert!(
+                html.contains("action=\"/kasa/4000000055/nalashtuvannia/zalyshok-hotivky\""),
+                "{html}"
+            );
+            assert!(html.contains("<csrf/>"), "the form carries its CSRF field");
+            assert!(
+                html.contains(&format!("value=\"{checked}\" checked>")),
+                "{mode:?} checked: {html}"
+            );
+            assert!(
+                html.contains(&format!("value=\"{unchecked}\">")),
+                "the other choice unchecked: {html}"
+            );
+            assert_eq!(html.matches(" checked").count(), 1, "{html}");
+            assert!(html.contains("> переносити</label>"), "{html}");
+            assert!(
+                html.contains("> обнуляти (як у WebCheck)</label>"),
+                "{html}"
+            );
+            assert!(html.contains("prro admin set-cash-carry"), "{html}");
+            assert!(html.contains(&esc(&cash_carry_hint(mode))), "{html}");
+        }
+    }
+
+    #[test]
+    fn the_cash_carry_hint_says_what_the_mode_does_and_that_it_applies_from_the_next_shift() {
+        let carry = cash_carry_hint(CashCarryMode::Carry);
+        let reset = cash_carry_hint(CashCarryMode::Reset);
+        assert_eq!(
+            carry,
+            "Зараз: нова зміна починається із залишком готівки попередньої зміни. Діє з \
+             наступного відкриття зміни — уже відкрита зміна лишається із залишком, з яким \
+             відкрилася."
+        );
+        assert_eq!(
+            reset,
+            "Зараз: нова зміна починається з нуля, ранкову готівку вносять службовим внесенням. \
+             Діє з наступного відкриття зміни — уже відкрита зміна лишається із залишком, з яким \
+             відкрилася."
+        );
+    }
+
+    #[test]
+    fn the_cash_carry_saved_message_names_the_mode_and_the_next_shift() {
+        assert_eq!(
+            cash_carry_saved(CashCarryMode::Carry),
+            "Залишок готівки переноситиметься в наступну зміну. Діє з наступного відкриття зміни."
+        );
+        assert_eq!(
+            cash_carry_saved(CashCarryMode::Reset),
+            "Залишок готівки обнулятиметься на початку кожної зміни (як у WebCheck). Діє з \
+             наступного відкриття зміни."
+        );
+        assert_eq!(
+            CASH_CARRY_NO_CHOICE,
+            "Оберіть, що робити із залишком готівки між змінами: переносити чи обнуляти."
+        );
     }
 }

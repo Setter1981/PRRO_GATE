@@ -1,0 +1,4 @@
+live-dps	prro	prro	transports::dps::digest_framing::tests::check_response_shape_matches_independent_preimage	false
+live-dps	prro	prro	transports::dps::digest_framing::tests::distinct_content_yields_distinct_digest	false
+live-dps	prro	prro	transports::dps::digest_framing::tests::grpc_status_uses_numeric_code_not_debug	false
+live-dps	prro	prro	transports::dps::digest_framing::tests::repeated_nested_operators_are_recursive_and_counted	false

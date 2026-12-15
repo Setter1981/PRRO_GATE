@@ -1,0 +1,6 @@
+test-support	prro	prro	runtime::ingress::preflight::tests::cash_only_baseline_ok	false
+test-support	prro	prro	runtime::ingress::preflight::tests::cash_slot_not_cash_fails	false
+test-support	prro	prro	runtime::ingress::preflight::tests::cashless_slot_marked_cash_fails	false
+test-support	prro	prro	runtime::ingress::preflight::tests::full_correct_layout_ok	false
+test-support	prro	prro	runtime::ingress::preflight::tests::inactive_drifted_slot_is_ignored	false
+test-support	prro	prro	runtime::ingress::preflight::tests::missing_cash_slot_fails	false

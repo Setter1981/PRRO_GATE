@@ -1,0 +1,6 @@
+live-dps	prro	prro::repo_fn_integration_flags	delete_flag_removes_row	false
+live-dps	prro	prro::repo_fn_integration_flags	delete_missing_flag_returns_not_found	false
+live-dps	prro	prro::repo_fn_integration_flags	get_missing_returns_none	false
+live-dps	prro	prro::repo_fn_integration_flags	list_flags_for_fn_returns_all_set_flags	false
+live-dps	prro	prro::repo_fn_integration_flags	set_and_get_roundtrip	false
+live-dps	prro	prro::repo_fn_integration_flags	set_flag_is_upsert	false

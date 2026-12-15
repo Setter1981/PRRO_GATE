@@ -1,0 +1,38 @@
+[package]
+name = "maria304-tap"
+version = "0.1.0"
+edition = "2021"
+description = "Recorder in front of a Maria-304 fiscal register: passes 1C's TCP connection to the device byte for byte and appends a copy of every byte to a JSONL spool"
+publish = false
+
+# A standalone package, deliberately NOT a member of the gateway workspace under rust/: it
+# sits between 1C and a production fiscal register and shares no code with the gateway or
+# with maria304_driver (the frame layout the offline reader needs is re-implemented in
+# src/frames.rs, a few lines). It must not join the gateway's crate graph, merge gate or
+# inventories.
+[workspace]
+
+[dependencies]
+# Local wall clock with its UTC offset (spool timestamps, one spool file per LOCAL day). std
+# has no time zones; `clock` is the only feature that brings the OS's zone in.
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+# Ctrl+C and SIGTERM in a console run -> the same graceful stop as the service's.
+ctrlc = { version = "3.4", features = ["termination"] }
+# Spool lines and the heartbeat are JSON; the offline reader parses them.
+serde_json = "1"
+
+# The tap as a Windows service (`maria304-tap service …`, src/service_windows.rs): the
+# service manager's API — the same crate and version the gateway's own service uses
+# (rust/prro/Cargo.toml). Compiled on Windows only.
+[target.'cfg(windows)'.dependencies]
+windows-service = "0.8"
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints.rust]
+# `deny`, not `forbid`: the service module allows it for the one unsafe block that
+# `define_windows_service!` expands to. Nothing else in the crate may use it.
+unsafe_code = "deny"
+
+# Default clippy lints only, with `-D warnings` in CI (as windows/webcheck-mirror).

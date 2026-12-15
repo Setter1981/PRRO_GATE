@@ -1,0 +1,2 @@
+test-support	prro	prro	db::repositories::fiscal_documents::reissue_identity_tests::the_reissue_key_is_the_reserved_prefix_then_the_originals_hex	false
+test-support	prro	prro	db::repositories::fiscal_documents::reissue_identity_tests::the_reissue_request_id_is_deterministic_per_original_and_not_the_original	false

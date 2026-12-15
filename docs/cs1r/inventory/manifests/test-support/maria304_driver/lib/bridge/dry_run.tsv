@@ -1,0 +1,8 @@
+test-support	maria304_driver	maria304_driver	bridge::dry_run::tests::deployment_mode_default_is_live	false
+test-support	maria304_driver	maria304_driver	bridge::dry_run::tests::deployment_mode_parse_accepts_case_and_separator_variants	false
+test-support	maria304_driver	maria304_driver	bridge::dry_run::tests::deployment_mode_parse_rejects_nonsense	false
+test-support	maria304_driver	maria304_driver	bridge::dry_run::tests::dry_run_bridge_is_send_sync_for_listener_sharing	false
+test-support	maria304_driver	maria304_driver	bridge::dry_run::tests::dry_run_call_count_tracks_submissions	false
+test-support	maria304_driver	maria304_driver	bridge::dry_run::tests::dry_run_echoes_totals_from_envelope	false
+test-support	maria304_driver	maria304_driver	bridge::dry_run::tests::dry_run_first_submit_returns_fiscal_id_0000000001	false
+test-support	maria304_driver	maria304_driver	bridge::dry_run::tests::dry_run_fiscal_id_increments_per_call	false

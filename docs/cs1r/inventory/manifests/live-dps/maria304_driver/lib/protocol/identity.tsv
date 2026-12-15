@@ -1,0 +1,16 @@
+live-dps	maria304_driver	maria304_driver	protocol::identity::tests::ascii_mode_uses_digit_for_sys_key	false
+live-dps	maria304_driver	maria304_driver	protocol::identity::tests::binary_mode_uses_raw_byte_for_sys_key	false
+live-dps	maria304_driver	maria304_driver	protocol::identity::tests::body_width_is_exactly_148_chars	false
+live-dps	maria304_driver	maria304_driver	protocol::identity::tests::cashier_id_is_truncated_to_four_chars	false
+live-dps	maria304_driver	maria304_driver	protocol::identity::tests::cashier_registered_flag_is_single_ascii_char	false
+live-dps	maria304_driver	maria304_driver	protocol::identity::tests::currency_abbreviation_lands_at_final_three_chars	false
+live-dps	maria304_driver	maria304_driver	protocol::identity::tests::date_and_time_are_exact_widths	false
+live-dps	maria304_driver	maria304_driver	protocol::identity::tests::decimals_coded_field_follows_mode	false
+live-dps	maria304_driver	maria304_driver	protocol::identity::tests::fiscal_number_lands_at_offset_10	false
+live-dps	maria304_driver	maria304_driver	protocol::identity::tests::last_receipt_number_is_zero_padded_12_chars	false
+live-dps	maria304_driver	maria304_driver	protocol::identity::tests::merchant_right_padded_with_spaces_to_36_chars	false
+live-dps	maria304_driver	maria304_driver	protocol::identity::tests::serial_is_last_10_chars	false
+live-dps	maria304_driver	maria304_driver	protocol::identity::tests::short_factory_serial_is_space_padded_to_10	false
+live-dps	maria304_driver	maria304_driver	protocol::identity::tests::sys_key_display_is_human_readable	false
+live-dps	maria304_driver	maria304_driver	protocol::identity::tests::wire_payload_opcode_matches_mode	false
+live-dps	maria304_driver	maria304_driver	protocol::identity::tests::z_report_number_is_zero_padded_12_chars	false

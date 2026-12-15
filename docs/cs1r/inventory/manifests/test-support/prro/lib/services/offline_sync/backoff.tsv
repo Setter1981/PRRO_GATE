@@ -1,0 +1,7 @@
+test-support	prro	prro	services::offline_sync::backoff::tests::check_eligibility_returns_none_for_elapsed_window	false
+test-support	prro	prro	services::offline_sync::backoff::tests::check_eligibility_returns_none_for_unknown_fn	false
+test-support	prro	prro	services::offline_sync::backoff::tests::check_eligibility_returns_until_for_within_window	false
+test-support	prro	prro	services::offline_sync::backoff::tests::compute_backoff_window_does_not_panic_on_extreme_input	false
+test-support	prro	prro	services::offline_sync::backoff::tests::compute_backoff_window_schedule_matches_doc	false
+test-support	prro	prro	services::offline_sync::backoff::tests::on_advance_resets_state	false
+test-support	prro	prro	services::offline_sync::backoff::tests::on_hold_increments_counter_and_pushes_next_eligible	false

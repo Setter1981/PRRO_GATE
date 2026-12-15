@@ -118,6 +118,18 @@ impl OfflineIssue {
     }
 }
 
+/// The tax service's own refusal of a document, for the caller (a refused online
+/// `SHIFT_OPEN`).  `detail` is `tax service code <code>: <text>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerRefusal {
+    pub detail: String,
+    /// The refusal is "this key opens a shift on another device fn <N>" — the cashier's
+    /// shift is open on another register (`docs/dps_protocol/262576_(1).md:39`, `:127`).
+    pub shift_open_elsewhere: bool,
+    /// That other register's fiscal number, when the text names it.
+    pub other_fiscal_number: Option<String>,
+}
+
 /// Why fiscalization could not complete.  Every variant carries enough
 /// context (at minimum the `request_id`) for the handler to build a
 /// typed, non-2xx error envelope WITHOUT losing the request identity.
@@ -160,9 +172,28 @@ pub enum FiscalError {
     /// in-flight as `Ok(202)`).  → `422 FISCAL_REJECTED`.  Whatever durable
     /// record the reject leaves (audit per the persistence pin, and/or a
     /// terminal ledger row) is written by `fiscalize`; the handler must NOT
-    /// release the inbox row.
+    /// release the inbox row.  `server_refusal` carries the tax service's own
+    /// code and text when the refusal is answered first-pass for a document whose
+    /// caller must see them (a refused online `SHIFT_OPEN`); `None` keeps the
+    /// plain answer (a refused SELL / RETURN, a replay).
     #[error("DPS rejected the receipt; request_id={request_id:02x?}")]
-    DpsRejected { request_id: [u8; 16] },
+    DpsRejected {
+        request_id: [u8; 16],
+        server_refusal: Option<ServerRefusal>,
+    },
+
+    /// An OFFLINE `SHIFT_OPEN` refused locally, row-less, before anything is minted: the
+    /// cashier's shift is open on another register of this gateway (`other_fiscal_number`).
+    /// Online the tax service decides (its `-2` refusal is `DpsRejected`); offline it would
+    /// refuse only at the drain.  → `422 CASHIER_SHIFT_OPEN_ELSEWHERE`, the number in the
+    /// answer's own field.
+    #[error(
+        "cashier's shift is open on register {other_fiscal_number}; request_id={request_id:02x?}"
+    )]
+    CashierShiftOpenElsewhere {
+        request_id: [u8; 16],
+        other_fiscal_number: String,
+    },
 
     /// The node mode refuses fiscalization (a hard, deterministic refusal,
     /// distinct from a normal auto-offline which is success).  → `503` carrying

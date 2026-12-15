@@ -1,0 +1,16 @@
+live-dps	prro_sidecar	prro_sidecar	config::tests::bind_address_port_out_of_range_rejected	false
+live-dps	prro_sidecar	prro_sidecar	config::tests::bind_address_without_port_rejected	false
+live-dps	prro_sidecar	prro_sidecar	config::tests::bind_ipv6_loopback_accepted	false
+live-dps	prro_sidecar	prro_sidecar	config::tests::certs_section_overridable	false
+live-dps	prro_sidecar	prro_sidecar	config::tests::defaults_apply	false
+live-dps	prro_sidecar	prro_sidecar	config::tests::dev_skip_sign_with_dev_mode_env_accepted	false
+live-dps	prro_sidecar	prro_sidecar	config::tests::dev_skip_sign_without_dev_mode_env_rejected	false
+live-dps	prro_sidecar	prro_sidecar	config::tests::empty_db_path_rejected	false
+live-dps	prro_sidecar	prro_sidecar	config::tests::empty_dps_prod_endpoint_rejected	false
+live-dps	prro_sidecar	prro_sidecar	config::tests::empty_dps_test_endpoint_rejected	false
+live-dps	prro_sidecar	prro_sidecar	config::tests::invalid_bind_address_rejected	false
+live-dps	prro_sidecar	prro_sidecar	config::tests::missing_dps_prod_rejected	false
+live-dps	prro_sidecar	prro_sidecar	config::tests::parse_example_config	false
+live-dps	prro_sidecar	prro_sidecar	config::tests::plain_credentials_mode_parses	false
+live-dps	prro_sidecar	prro_sidecar	config::tests::roundtrip_toml	false
+live-dps	prro_sidecar	prro_sidecar	config::tests::whitespace_only_db_path_rejected	false

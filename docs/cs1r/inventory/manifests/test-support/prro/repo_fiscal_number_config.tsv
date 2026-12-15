@@ -1,0 +1,4 @@
+test-support	prro	prro::repo_fiscal_number_config	get_missing_returns_none	false
+test-support	prro	prro::repo_fiscal_number_config	insert_and_get_roundtrip	false
+test-support	prro	prro::repo_fiscal_number_config	list_returns_sorted	false
+test-support	prro	prro::repo_fiscal_number_config	update_org_metadata_works	false

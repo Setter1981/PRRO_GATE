@@ -40,6 +40,31 @@ Also: `OnlineToOffline(XML)` (force offline), `GetSettingRRO()`, server-side `St
 - `<Goods>`: Code, Name, Quantity, Price, Sum, **TaxRate**.
 - `<Payments>`: by ID + Sum; custom forms `Pay1..PayN` + `SMB` (N = form id from `GetSettingRRO()`).
 - `<L>`: text lines `UP1..UP3` (before goods) / `DN1..DN3` (after).
+
+### Payments larger than the receipt, and change (the gateway's rule, 2026-12-13)
+
+The caller sends each payment form with the amount it was paid with — for cash this may be
+what the customer handed over, or exactly what is owed; both shapes give a correct receipt.
+No extra field is needed: the gateway derives the change itself, as WebCheck does
+(`StringXML.cs:862-879`).
+
+- **Sale.** Change = Σ payments − the receipt total (after discounts). It is given in cash only,
+  from the cash payment with the largest amount. The signed receipt carries that cash row with
+  the amount handed over (`<M SM>`) and the change (`<M RM>`); the drawer, the X and the Z count
+  the cash net of the change; the printed receipt and every reprint show «РЕШТА»; the answer
+  carries `change_kopecks` (omitted when there is no change).
+- **Refused** (HTTP 422, nothing is recorded):
+  - `CHANGE_EXCEEDS_CASH` — the change cannot come out of cash: there is no cash payment (a
+    card alone above the total), or the change is larger than the cash payment (WebCheck err 64);
+  - `UNDERPAYMENT_REFUSED` — the payments are less than the total (WebCheck err 13);
+  - `RETURN_PAYMENTS_MISMATCH` — a return pays back exactly its total: no change, no shortfall;
+  - `DECLARED_TOTAL_MISMATCH` — the declared receipt total (`totals.sale_kopecks` on a sale,
+    `totals.return_kopecks` on a return) is not exactly the sum of the goods after their
+    discounts (the mirror declares Σ of 1C's line `sum`, which is that);
+  - `VALUE_OVERFLOW` — a single payment above 99 999 999.99 грн, or sums that overflow.
+- The cash limit (`CASH_CAP_EXCEEDED`, 49 999.99 грн) is on the cash settled (net of the change),
+  not on the banknote handed over — a deliberate difference from WebCheck.
+- Cash rounding (`smb`) is not implemented yet.
 - Forbidden chars (escape/strip): `& < > ' " `` .`
 - Response = **StatusBarXML**: `Err` (0=ok/1=fail), `CheckID` (DPS receipt id), `FN`, `ErrHelp`.
 

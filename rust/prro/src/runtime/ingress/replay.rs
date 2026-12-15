@@ -64,7 +64,7 @@ pub(crate) fn is_accepted(state: DocState) -> bool {
 /// The states an offline-issued doc passes through in the drain AFTER
 /// `OFFLINE_LOCAL_ACK` (ACK excluded — accepted): the send intent, the wire
 /// reply, the two confirmations, and a transient hold for retry.
-fn is_offline_drain_state(state: DocState) -> bool {
+pub(crate) fn is_offline_drain_state(state: DocState) -> bool {
     matches!(
         state,
         DocState::Sending
@@ -109,6 +109,7 @@ fn error(request_id: &str, error_code: &str, error_message: String) -> Canonical
         error_code: error_code.to_string(),
         error_message,
         config_drift: false,
+        other_fiscal_number: None,
     }
 }
 
@@ -182,6 +183,8 @@ fn build_accepted(request_id: &str, fd: &TerminalOutcome) -> ReplayResolution {
         document_state: fd.state.as_str().to_string(),
         sale_total_kopecks,
         return_total_kopecks,
+        // Filled by `resolve_replay` from the inbox row's payload.
+        change_kopecks: None,
         // Q4 report_xml on a COMPLETED ZReport/ShiftClose REPLAY is
         // deferred to piece-5/RS-3: it must read the stored Z XML from
         // `document_files` (the SAME kind RS-3 emits in the first-pass
@@ -220,8 +223,11 @@ pub async fn resolve_replay(
     // completed, there) and that the drain is now sending / confirming / holding
     // for retry.  Read only for that shape (one extra `fiscal_documents` read).
     let issued_offline_in_drain = match &fd {
+        // `o` is the request's answer — for a request whose send never left, its offline
+        // re-issue (the redirect in `terminal_outcome_by_request_id`), whose own row says how
+        // it was issued.
         Some(o) if replayed.status == "DONE" && is_offline_drain_state(o.state) => {
-            is_offline_origin(main_pool, &replayed.request_id).await?
+            o.issued_offline || is_offline_origin(main_pool, &replayed.request_id).await?
         }
         _ => false,
     };
@@ -273,6 +279,15 @@ pub async fn resolve_replay(
             "the submission is still being processed; retry".to_string(),
         )),
     };
+    // The change of a completed sale: read off the inbox row's converted payload — the
+    // SAME bytes the first answer read it from (`handler.rs`), so a replay states it alike.
+    let resolution = match resolution {
+        ReplayResolution::Completed(mut answer) => {
+            answer.change_kopecks = super::convert::change_kopecks_of(&replayed.payload_json);
+            ReplayResolution::Completed(answer)
+        }
+        other => other,
+    };
     Ok(resolution)
 }
 
@@ -291,6 +306,7 @@ pub fn conflict_response(request_id: &[u8; 16]) -> CanonicalErrorResponse {
                         not tampering"
             .to_string(),
         config_drift: true,
+        other_fiscal_number: None,
     }
 }
 

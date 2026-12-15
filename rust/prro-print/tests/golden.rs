@@ -161,6 +161,7 @@ macro_rules! golden {
 golden! {
     golden_sale => "sale",
     golden_sale_full => "sale_full",
+    golden_sale_barcode => "sale_barcode",
     golden_sale_offline => "sale_offline",
     golden_sale_test => "sale_test",
     golden_return => "return",

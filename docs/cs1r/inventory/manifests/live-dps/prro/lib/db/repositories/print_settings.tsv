@@ -1,0 +1,5 @@
+live-dps	prro	prro	db::repositories::print_settings::tests::a_footer_is_normalised_and_bounded	false
+live-dps	prro	prro	db::repositories::print_settings::tests::footer_lines_split_on_lf_and_none_when_empty	false
+live-dps	prro	prro	db::repositories::print_settings::tests::invisible_formatting_characters_are_refused_ordinary_text_is_not	false
+live-dps	prro	prro	db::repositories::print_settings::tests::paper_widths_round_trip_and_nothing_else_is_a_paper	false
+live-dps	prro	prro	db::repositories::print_settings::tests::the_longest_footer_fits_the_tables_own_bound	false

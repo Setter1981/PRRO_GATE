@@ -26,6 +26,8 @@ use crate::db::models::enums::DocType;
 use crate::db::models::ids::ShiftId;
 use crate::db::repositories::fiscal_number_config;
 use crate::db::repositories::register_views::{self, DocumentView, ShiftSummary};
+use crate::services::print_view::Selector;
+use crate::services::printable::PrintSource;
 
 /// Shifts per page.
 pub const SHIFTS_PAGE_SIZE: u32 = 20;
@@ -45,7 +47,7 @@ fn unhex16(s: &str) -> Option<[u8; 16]> {
     Some(out)
 }
 
-fn not_found(csrf: &str, what: &str) -> Response {
+pub(super) fn not_found(csrf: &str, what: &str) -> Response {
     (
         StatusCode::NOT_FOUND,
         Html(html::page(
@@ -61,7 +63,7 @@ fn not_found(csrf: &str, what: &str) -> Response {
         .into_response()
 }
 
-fn bad_request(csrf: &str, what: &str) -> Response {
+pub(super) fn bad_request(csrf: &str, what: &str) -> Response {
     (
         StatusCode::BAD_REQUEST,
         Html(html::page(
@@ -78,7 +80,7 @@ fn bad_request(csrf: &str, what: &str) -> Response {
 }
 
 /// The register must exist; `Err` is the response to return.
-async fn known_register(
+pub(super) async fn known_register(
     st: &AdminUiState,
     csrf: &str,
     fiscal_number: &str,
@@ -172,6 +174,11 @@ fn who(names: &HashMap<String, String>, id: &str) -> String {
 
 fn opt_money(v: Option<i64>) -> String {
     v.map(|k| esc(&money(k))).unwrap_or_else(|| "—".to_string())
+}
+
+/// The change a stored payment leg gave (`rm`; absent when none).
+fn change_of(p: &serde_json::Value) -> Option<i64> {
+    p.get("rm").and_then(|v| v.as_i64())
 }
 
 // ───────────────────────────── shifts list ─────────────────────────────
@@ -395,19 +402,20 @@ pub(super) async fn shift(
     } else {
         body.push_str(
             "<div class=\"table-wrap\"><table><thead><tr><th>№</th><th>Час</th><th>Документ</th>\
-             <th>Сума</th><th>Фіскальний номер</th><th>Стан</th></tr></thead><tbody>",
+             <th>Сума</th><th>Фіскальний номер</th><th>Стан</th><th></th></tr></thead><tbody>",
         );
         for d in &docs {
             body.push_str(&format!(
-                "<tr><td class=\"num\"><a href=\"/kasa/{f}/chek/{}\">{}</a></td><td>{}</td><td>{}</td>\
-                 <td class=\"num\">{}</td><td>{}</td><td>{}</td></tr>",
-                esc(&hex(&d.document_id)),
+                "<tr><td class=\"num\"><a href=\"/kasa/{f}/chek/{id}\">{}</a></td><td>{}</td><td>{}</td>\
+                 <td class=\"num\">{}</td><td>{}</td><td>{}</td>\
+                 <td><a href=\"/kasa/{f}/chek/{id}/druk\">Друк</a></td></tr>",
                 d.lnd,
                 esc(&kyiv_str(&d.business_ts)),
                 esc(glossary::doc_type(&d.doc_type).unwrap_or(&d.doc_type)),
                 opt_money(d.total_sum_kop),
                 number_html(d),
                 doc_state_badge(d),
+                id = esc(&hex(&d.document_id)),
             ));
         }
         body.push_str("</tbody></table></div>");
@@ -433,17 +441,24 @@ struct TaxRow {
     txo: i64,
 }
 
-/// The explanation under a receipt's number (presentation only).
-fn number_note(d: &DocumentView) -> &'static str {
+/// The explanation under a receipt's number (presentation only), with the receipt's check link
+/// in the tax service's cabinet when it has one (the QR content, `prro_print::link_for`).
+fn number_note(d: &DocumentView, check_link: Option<&str>) -> String {
+    let link = check_link
+        .map(|l| {
+            format!(
+                "<div class=\"small\"><a href=\"{}\" rel=\"noreferrer\" target=\"_blank\" \
+                 id=\"check-link\">Чек у кабінеті ДПС →</a></div>",
+                esc(l)
+            )
+        })
+        .unwrap_or_default();
     match (&d.server_fiscal_no, d.offline_origin) {
-        (Some(_), _) => {
-            "<div class=\"small\">Посилання на сторінку чека в кабінеті ДПС шлюз поки не формує \
-             — перевірте чек за цим номером.</div>"
-        }
-        (None, true) => {
-            "<div class=\"small\">офлайн-номер (код ДПС); фіскального номера ДПС ще немає</div>"
-        }
-        (None, false) => "",
+        (Some(_), _) => link,
+        (None, true) => format!(
+            "<div class=\"small\">офлайн-номер (код ДПС); фіскального номера ДПС ще немає</div>{link}"
+        ),
+        (None, false) => String::new(),
     }
 }
 
@@ -476,7 +491,7 @@ fn period_totals(r: &crate::services::period_report::PeriodReport) -> ([i64; 2],
 
 /// A snapshot taken `age_secs` ago is late when older than two backup intervals plus five
 /// minutes (one missed tick is tolerated, two are not).
-fn backup_is_late(age_secs: i64, interval_secs: i64) -> bool {
+pub(super) fn backup_is_late(age_secs: i64, interval_secs: i64) -> bool {
     age_secs > interval_secs.saturating_mul(2).saturating_add(300)
 }
 
@@ -523,7 +538,26 @@ pub(super) async fn receipt(
     } else {
         body.push_str(&format!("<p><a href=\"/kasa/{f}\">← Каса {f}</a></p>"));
     }
-    let number_line = format!("{}{}", number_html(&d), number_note(&d));
+    // The check link of the printed form (read-only; none when the document has no printed form).
+    let check_link = crate::services::printable::view(
+        &st.inner.main,
+        &st.inner.secure,
+        &fiscal_number,
+        &PrintSource::Stored(Selector::Id(doc_id)),
+        now(&st),
+    )
+    .await
+    .ok()
+    .and_then(|(doc, _)| prro_print::link_for(&doc, &fiscal_number));
+    let number_line = format!(
+        "{}{}",
+        number_html(&d),
+        number_note(&d, check_link.as_deref())
+    );
+    body.push_str(&format!(
+        "<p><a class=\"more\" id=\"print\" href=\"/kasa/{f}/chek/{}/druk\">Друк →</a></p>",
+        esc(&hex(&d.document_id))
+    ));
     body.push_str(&format!(
         "<h1>{} № {}</h1><section class=\"card\"><dl><dt>Час</dt><dd>{}</dd><dt>Стан</dt><dd>{}</dd>\
          <dt>Фіскальний номер</dt><dd>{number_line}</dd><dt>Сума</dt><dd>{}</dd>{}</dl></section>",
@@ -559,9 +593,15 @@ pub(super) async fn receipt(
                         .collect()
                 })
                 .unwrap_or_default();
+            // The item's barcode, when one is stored, beside its UKTZED code — labelled as the
+            // receipt prints it («ШК»); a blank one is none (as in print).
+            let barcode = Some(s("barcode"))
+                .filter(|b| !b.trim().is_empty())
+                .map(|b| format!("<div>ШК {}</div>", esc(b)))
+                .unwrap_or_default();
             body.push_str(&format!(
                 "<tr><td>{}</td><td class=\"num\">{}</td><td class=\"num\">{}</td>\
-                 <td class=\"num\">{}</td><td class=\"mono\">{}</td><td>{}</td></tr>",
+                 <td class=\"num\">{}</td><td class=\"mono\">{}{}</td><td>{}</td></tr>",
                 esc(s("name")),
                 esc(&n("quantity_thousandths")
                     .map(format_qty)
@@ -569,16 +609,25 @@ pub(super) async fn receipt(
                 opt_money(n("price_kop")),
                 opt_money(n("sum_kop")),
                 esc(s("uktzed")),
+                barcode,
                 stamps.join("")
             ));
         }
         body.push_str("</tbody></table></div>");
     }
     if let Some(pays) = payload.get("payments").and_then(|v| v.as_array()) {
-        body.push_str(
+        // A receipt paid with change: the legs' sums are what was handed over, so the column
+        // says so, and the leg the change was given from carries it (`rm`).
+        let with_change = pays.iter().any(|p| change_of(p).is_some());
+        body.push_str(&format!(
             "<h2>Оплата</h2><div class=\"table-wrap\"><table><thead><tr><th>Форма</th>\
-             <th>Сума</th><th>Дані картки / термінала</th></tr></thead><tbody>",
-        );
+             <th>{}</th><th>Дані картки / термінала</th></tr></thead><tbody>",
+            if with_change {
+                "Отримано"
+            } else {
+                "Сума"
+            }
+        ));
         for p in pays {
             let slip: Vec<String> = ["pa", "pb", "pc", "pd", "pe", "psnm", "rrn"]
                 .into_iter()
@@ -592,9 +641,12 @@ pub(super) async fn receipt(
                 })
                 .collect();
             body.push_str(&format!(
-                "<tr><td>{}</td><td class=\"num\">{}</td><td>{}</td></tr>",
+                "<tr><td>{}</td><td class=\"num\">{}{}</td><td>{}</td></tr>",
                 esc(p.get("name").and_then(|v| v.as_str()).unwrap_or("")),
                 opt_money(p.get("sum_kop").and_then(|v| v.as_i64())),
+                change_of(p)
+                    .map(|rm| format!("<div class=\"small\">Решта: {}</div>", esc(&money(rm))))
+                    .unwrap_or_default(),
                 slip.join("")
             ));
         }
@@ -643,10 +695,159 @@ pub(super) async fn receipt(
             ));
         }
     }
+    let kinds =
+        match register_views::document_file_kinds(&st.inner.main, &fiscal_number, &doc_id).await {
+            Ok(k) => k,
+            Err(e) => return internal_error("document_files", &e),
+        };
+    body.push_str(&files_section(&fiscal_number, &doc_hex, &d, &kinds));
     signed_in_page(&st, &sess, &format!("{kind} № {}", d.lnd), false, &body).await
 }
 
+/// A stored file of a document the receipt page offers: (path segment, `document_files.kind`,
+/// content type, file name prefix, extension).
+const RECEIPT_FILES: [(&str, &str, &str, &str, &str); 2] = [
+    ("xml", "PAYLOAD_XML", "application/xml", "dokument", "xml"),
+    (
+        "kvytantsiia",
+        "KVT1_RAW",
+        "application/pkcs7-signature",
+        "kvytantsiia",
+        "p7s",
+    ),
+];
+
+/// Why a document holds no tax-service reply, by its state.
+fn no_reply_reason(state: &str) -> &'static str {
+    match state {
+        "OFFLINE_LOCAL_ACK" => {
+            "офлайн-документ ще не передано в ДПС — квитанції поки немає; вона з'явиться, коли \
+             служба дошле документ і ДПС його підтвердить"
+        }
+        "PREPARED" | "SIGNED" | "ENCRYPTED" | "SENDING" | "SENT" | "ERROR_RETRYABLE" => {
+            "ДПС ще не підтвердила документ — квитанції поки немає"
+        }
+        "REJECTED" => "ДПС документ не прийняла — квитанції немає (причина — у журналі каси)",
+        "CANCELLED" | "ABORTED" => "документ не видано — квитанції немає",
+        "REQUIRES_MANUAL_RECONCILIATION" => "документ чекає ручної звірки — квитанції немає",
+        _ => "квитанцію ДПС для цього документа не збережено",
+    }
+}
+
+/// The receipt page's "Файли" block: the document's XML and the tax service's reply, as
+/// downloads when held, else why not.
+fn files_section(fiscal_number: &str, doc_hex: &str, d: &DocumentView, kinds: &[String]) -> String {
+    let has = |kind: &str| kinds.iter().any(|k| k == kind);
+    let link = |seg: &str, label: &str| {
+        format!(
+            "<a href=\"/kasa/{}/chek/{}/{}\">{}</a>",
+            esc(fiscal_number),
+            esc(doc_hex),
+            esc(seg),
+            esc(label)
+        )
+    };
+    let xml = if has("PAYLOAD_XML") {
+        link("xml", "Завантажити XML документа")
+    } else {
+        esc("XML немає: документ ще не підписано")
+    };
+    let reply = if has("KVT1_RAW") {
+        link("kvytantsiia", "Завантажити квитанцію ДПС (.p7s)")
+    } else {
+        esc(no_reply_reason(&d.state))
+    };
+    format!(
+        "<h2>Файли</h2><section class=\"card\"><dl><dt>XML документа</dt><dd>{xml}</dd>\
+         <dt>Відповідь ДПС</dt><dd>{reply}</dd></dl><p class=\"small\">XML — документ у тому \
+         вигляді, в якому його підписано; він зберігається з моменту підпису для кожного \
+         документа, онлайн і офлайн. Квитанція ДПС — підписана відповідь податкової, її \
+         зберігають, щойно ДПС підтвердила документ (для офлайн-документа — після досилання).</p>\
+         </section>"
+    )
+}
+
+/// `GET /kasa/:fn/chek/:doc/:file` — a stored file of the document as a download
+/// ([`RECEIPT_FILES`]): `xml` — the document's XML, `kvytantsiia` — the tax service's reply.
+pub(super) async fn receipt_file(
+    State(st): State<AdminUiState>,
+    Path((fiscal_number, doc_hex, file)): Path<(String, String, String)>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(sess) = session(&st, &headers) else {
+        return to_login();
+    };
+    if let Err(r) = known_register(&st, &sess.csrf, &fiscal_number).await {
+        return r;
+    }
+    let Some((_, kind, content_type, prefix, ext)) =
+        RECEIPT_FILES.iter().find(|(seg, ..)| *seg == file)
+    else {
+        return not_found(&sess.csrf, "Такого файлу немає.");
+    };
+    let Some(doc_id) = unhex16(&doc_hex) else {
+        return not_found(&sess.csrf, "Такого документа немає.");
+    };
+    let d = match register_views::document(&st.inner.main, &fiscal_number, &doc_id).await {
+        Ok(Some(d)) => d,
+        Ok(None) => return not_found(&sess.csrf, "Такого документа немає."),
+        Err(e) => return internal_error("document", &e),
+    };
+    let content =
+        match register_views::document_file(&st.inner.main, &fiscal_number, &doc_id, kind).await {
+            Ok(Some(c)) => c,
+            Ok(None) => {
+                let why = if *kind == "PAYLOAD_XML" {
+                    "XML цього документа немає: документ ще не підписано."
+                } else {
+                    no_reply_reason(&d.state)
+                };
+                return not_found(&sess.csrf, why);
+            }
+            Err(e) => return internal_error("document_files", &e),
+        };
+    // A safe file name: the register's digits and letters only, and the local number.
+    let safe_fn: String = fiscal_number
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .collect();
+    let disposition = format!(
+        "attachment; filename=\"{prefix}-{safe_fn}-{}.{ext}\"",
+        d.lnd
+    );
+    (
+        [
+            (
+                axum::http::header::CONTENT_TYPE,
+                (*content_type).to_string(),
+            ),
+            (axum::http::header::CONTENT_DISPOSITION, disposition),
+        ],
+        content,
+    )
+        .into_response()
+}
+
 // ───────────────────────────── period report ─────────────────────────────
+
+/// The refusal of a period's dates.
+pub(super) const PERIOD_DATES_FORMAT: &str = "Дати мають бути у форматі РРРР-ММ-ДД.";
+
+/// The period of `?from=YYYY-MM-DD&to=YYYY-MM-DD` — a missing or empty date is today (Kyiv);
+/// `None` when a date is malformed. Shared by the period-report page and its print page.
+pub(super) fn period_days(
+    st: &AdminUiState,
+    q: &HashMap<String, String>,
+) -> Option<(NaiveDate, NaiveDate)> {
+    let today = now(st).with_timezone(&chrono_tz::Europe::Kiev).date_naive();
+    let day = |k: &str| -> Option<NaiveDate> {
+        match q.get(k).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+            None => Some(today),
+            Some(s) => NaiveDate::parse_from_str(s, "%Y-%m-%d").ok(),
+        }
+    };
+    Some((day("from")?, day("to")?))
+}
 
 /// `GET /kasa/:fn/zvit?from=YYYY-MM-DD&to=YYYY-MM-DD` — `prro period-report` on screen.
 pub(super) async fn period(
@@ -661,27 +862,19 @@ pub(super) async fn period(
     if let Err(r) = known_register(&st, &sess.csrf, &fiscal_number).await {
         return r;
     }
-    let today = now(&st)
-        .with_timezone(&chrono_tz::Europe::Kiev)
-        .date_naive();
-    let day = |k: &str| -> Result<NaiveDate, ()> {
-        match q.get(k).map(|s| s.trim()).filter(|s| !s.is_empty()) {
-            None => Ok(today),
-            Some(s) => NaiveDate::parse_from_str(s, "%Y-%m-%d").map_err(|_| ()),
-        }
-    };
-    let (Ok(from), Ok(to)) = (day("from"), day("to")) else {
-        return bad_request(&sess.csrf, "Дати мають бути у форматі РРРР-ММ-ДД.");
+    let Some((from, to)) = period_days(&st, &q) else {
+        return bad_request(&sess.csrf, PERIOD_DATES_FORMAT);
     };
     let f = esc(&fiscal_number);
     let mut body = format!(
         "<p><a href=\"/kasa/{f}\">← Каса {f}</a></p><h1>Звіт за період — каса {f}</h1>\
          <form method=\"get\" action=\"/kasa/{f}/zvit\" class=\"pager\">\
-         <div><label for=\"from\">з (дата за Києвом)</label><input id=\"from\" name=\"from\" type=\"date\" value=\"{}\"></div>\
-         <div><label for=\"to\">по</label><input id=\"to\" name=\"to\" type=\"date\" value=\"{}\"></div>\
-         <div><button type=\"submit\">Показати</button></div></form>",
-        esc(&from.to_string()),
-        esc(&to.to_string()),
+         <div><label for=\"from\">з (дата за Києвом)</label><input id=\"from\" name=\"from\" type=\"date\" value=\"{from}\"></div>\
+         <div><label for=\"to\">по</label><input id=\"to\" name=\"to\" type=\"date\" value=\"{to}\"></div>\
+         <div><button type=\"submit\">Показати</button></div></form>\
+         <p><a class=\"more\" id=\"print\" href=\"/kasa/{f}/zvit/druk?from={from}&amp;to={to}\">Друк звіту →</a></p>",
+        from = esc(&from.to_string()),
+        to = esc(&to.to_string()),
     );
     let report = match crate::services::period_report::period_report(
         &st.inner.main,
@@ -928,5 +1121,42 @@ mod tests {
         assert!(backup_is_late(86_400, 3600));
         assert!(!backup_is_late(0, 0));
         assert!(backup_is_late(301, 0));
+    }
+
+    /// Why a document has no tax-service reply, state by state: a document still on its way says
+    /// "not confirmed yet" — not the fallback "not stored", which would read as a lost reply.
+    #[test]
+    fn the_missing_reply_is_explained_by_the_documents_state() {
+        for state in [
+            "PREPARED",
+            "SIGNED",
+            "ENCRYPTED",
+            "SENDING",
+            "SENT",
+            "ERROR_RETRYABLE",
+        ] {
+            assert_eq!(
+                no_reply_reason(state),
+                "ДПС ще не підтвердила документ — квитанції поки немає",
+                "{state}"
+            );
+        }
+        assert!(no_reply_reason("OFFLINE_LOCAL_ACK").starts_with("офлайн-документ ще не передано"));
+        assert!(no_reply_reason("REJECTED").starts_with("ДПС документ не прийняла"));
+        for state in ["CANCELLED", "ABORTED"] {
+            assert_eq!(
+                no_reply_reason(state),
+                "документ не видано — квитанції немає",
+                "{state}"
+            );
+        }
+        assert!(no_reply_reason("REQUIRES_MANUAL_RECONCILIATION").contains("ручної звірки"));
+        for state in ["ACK", "KVT1", "KVT2", "чужий стан"] {
+            assert_eq!(
+                no_reply_reason(state),
+                "квитанцію ДПС для цього документа не збережено",
+                "{state}"
+            );
+        }
     }
 }

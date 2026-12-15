@@ -1,0 +1,3 @@
+live-dps	prro	prro	runtime::ingress::policy::tests::cash_movement_and_periodic_are_unsupported	false
+live-dps	prro	prro	runtime::ingress::policy::tests::signable_set_matches_signer	false
+live-dps	prro	prro	runtime::ingress::policy::tests::xreport_is_read_only	false

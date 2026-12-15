@@ -1,0 +1,15 @@
+test-support	prro_sidecar	prro_sidecar	time_utils::tests::kyiv_epoch_dst_fall_back_transition	false
+test-support	prro_sidecar	prro_sidecar	time_utils::tests::kyiv_epoch_dst_spring_forward_transition	false
+test-support	prro_sidecar	prro_sidecar	time_utils::tests::kyiv_epoch_is_deterministic	false
+test-support	prro_sidecar	prro_sidecar	time_utils::tests::kyiv_epoch_matches_python_reference_vectors	false
+test-support	prro_sidecar	prro_sidecar	time_utils::tests::kyiv_epoch_rejects_invalid_input_not_substitutes_now	false
+test-support	prro_sidecar	prro_sidecar	time_utils::tests::kyiv_epoch_summer_is_utc_plus_three	false
+test-support	prro_sidecar	prro_sidecar	time_utils::tests::kyiv_epoch_winter_is_utc_plus_two	false
+test-support	prro_sidecar	prro_sidecar	time_utils::tests::kyiv_yyyymmddhhmmss_summer	false
+test-support	prro_sidecar	prro_sidecar	time_utils::tests::kyiv_yyyymmddhhmmss_winter	false
+test-support	prro_sidecar	prro_sidecar	time_utils::tests::kyiv_yyyymmddhhmmss_year_boundary_summer	false
+test-support	prro_sidecar	prro_sidecar	time_utils::tests::kyiv_yyyymmddhhmmss_year_boundary_winter	false
+test-support	prro_sidecar	prro_sidecar	time_utils::tests::parse_accepts_rfc3339_with_explicit_offset	false
+test-support	prro_sidecar	prro_sidecar	time_utils::tests::parse_accepts_rfc3339_with_z	false
+test-support	prro_sidecar	prro_sidecar	time_utils::tests::parse_rejects_malformed_input	false
+test-support	prro_sidecar	prro_sidecar	time_utils::tests::parse_tolerates_bare_iso8601_as_utc	false

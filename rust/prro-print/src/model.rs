@@ -219,6 +219,9 @@ pub struct Line {
     pub code: Option<String>,
     /// Row 7: UKTZED code.
     pub uktzed: Option<String>,
+    /// Row 8: the item's barcode (the signed `<P CD>`), printed after `ШК` when one was passed
+    /// (operator, 2026-12-13). `None` → no line.
+    pub barcode: Option<String>,
     /// Row 9: excise stamps, one printed line each.
     pub excise_stamps: Vec<String>,
     /// Row 6: quantity in thousandths (`1000` = 1).

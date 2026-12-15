@@ -1,0 +1,3 @@
+test-support	prro	prro	admin_ui::cashier::tests::a_key_file_that_cannot_be_created_is_not_called_already_there	false
+test-support	prro	prro	admin_ui::cashier::tests::save_upload_writes_only_a_new_file_directly_in_the_folder	false
+test-support	prro	prro	admin_ui::cashier::tests::upload_names	false

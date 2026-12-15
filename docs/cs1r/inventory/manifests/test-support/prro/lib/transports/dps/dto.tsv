@@ -1,0 +1,10 @@
+test-support	prro	prro	transports::dps::dto::tests::pin3_digest_gap_shadow_carries_real_digest_where_legacy_server_has_none	false
+test-support	prro	prro	transports::dps::dto::tests::pin3_legacy_leg_is_byte_identical_to_try_decode	false
+test-support	prro	prro	transports::dps::dto::tests::pin3_neg4_legacy_and_shadow_share_one_digest_mint	false
+test-support	prro	prro	transports::dps::dto::tests::pin3_ok_empty_id_splits_to_ok_no_fiscal_id	false
+test-support	prro	prro	transports::dps::dto::tests::pin3_raw_reply_mapping_is_exhaustive	false
+test-support	prro	prro	transports::dps::dto::tests::r3_indeterminate_carries_reply_digest_not_fabricated	false
+test-support	prro	prro	transports::dps::dto::tests::rp4b_3_neg4_check_response_is_not_transport	false
+test-support	prro	prro	transports::dps::dto::tests::rp4b_3_neg4_check_response_yields_indeterminate_not_transport	false
+test-support	prro	prro	transports::dps::dto::tests::rp4b_3_neg4_rro_info_response_yields_indeterminate	false
+test-support	prro	prro	transports::dps::dto::tests::rp4b_3_neg4_status_response_yields_indeterminate	false

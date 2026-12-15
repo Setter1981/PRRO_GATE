@@ -466,6 +466,48 @@ pub async fn attempts_used(pool: &sqlx::SqlitePool, doc_id: DocumentId) -> sqlx:
     Ok(n)
 }
 
+/// The document's real sends (`is_probe = 0`) as the held-resend window sees them, read inside the
+/// caller's `BEGIN IMMEDIATE` (slice E1a).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NewestSend {
+    /// How many real sends the document has had — [`attempts_used`]'s COUNT, the first included.
+    pub sends: i64,
+    /// The newest real send has no completion yet (in flight, or the process died inside it).
+    pub open: bool,
+    /// Whole seconds since the newest real send's wire start (`wire_call_started_at`), or since
+    /// its row was created when the wire start is not recorded yet — by SQLite's clock, the clock
+    /// both columns are written in UTC against.
+    pub age_secs: i64,
+}
+
+/// [`NewestSend`] of `doc_id`; `None` when the document has no real send at all. One read shared by
+/// the resend permit (`delivery_reservation::authorize_resend`: budget + minimum gap) and the
+/// operator's not-accepted guard (`operator_completion`), so both judge the same row the same way.
+pub async fn newest_send_tx(
+    tx: &mut WriteTxConn<'_>,
+    doc_id: DocumentId,
+) -> sqlx::Result<Option<NewestSend>> {
+    // ordering-justified: `attempt_no` is unique per document by the allocator (see
+    // `last_attempt_error_message_tx`), so "newest" has exactly one row.
+    let row: Option<(i64, i64, i64)> = sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM transport_trace WHERE document_id = ? AND is_probe = 0), \
+                completed_at IS NULL, \
+                CAST((julianday('now') - julianday(COALESCE(wire_call_started_at, started_at))) \
+                     * 86400 AS INTEGER) \
+         FROM transport_trace WHERE document_id = ? AND is_probe = 0 \
+         ORDER BY attempt_no DESC LIMIT 1",
+    )
+    .bind(DbDocumentId(doc_id))
+    .bind(DbDocumentId(doc_id))
+    .fetch_optional(&mut **tx)
+    .await?;
+    Ok(row.map(|(sends, open, age_secs)| NewestSend {
+        sends,
+        open: open != 0,
+        age_secs,
+    }))
+}
+
 /// W9.2 (per freeze §4.5, HIGH 8 + HIGH 9 fix — amended for schema
 /// reality) — complete an in-flight `transport_trace` row via boot
 /// recovery.

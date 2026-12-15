@@ -26,6 +26,8 @@
 //! model logic for them lives in [`S3Model`] (which moves the frozen `RefModel`'s public fields,
 //! exactly as a model arm would), and their interpreter arms live here, driving production through
 //! the same tax-service stub the interpreter builds (`ScriptedDps::twin_for`).
+//! (Released 2026-12-13, operator decision: `model.rs` and `interp.rs` are no longer frozen —
+//! `docs/cs1r/pins/post_cs1_released.tsv` — so new ops may now go into them directly.)
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -665,7 +667,7 @@ pub async fn active_session_hex(ctx: &FuzzCtx) -> Option<String> {
 /// senior's Z releases the SAME shift (`RMR → OPENED`, same `shift_id`) and its close derives
 /// the drawer as production always does — the shift's own opening anchor
 /// (`shifts.cash_balance_kop`) plus the counted cash of the documents bound to it
-/// (`apply_orchestration::derive_closing_cash_for_apply` → `cash_ledger::derive_closing_cash`),
+/// (`shift::transition::apply_shift_transition` → `cash_ledger::aggregate_shift_cash_tx`),
 /// persisted as the next shift's carry. A model that lost the legs in a restart carried 0 where
 /// production carries the ruled shift's accepted sales.
 ///
@@ -933,6 +935,25 @@ pub async fn boundary_issued(ctx: &FuzzCtx, session_hex: &str, end: bool) -> boo
     .await
     .unwrap();
     n > 0
+}
+
+/// After a fault re-sync: the model's boundary flags re-read PER SESSION ([`boundary_issued`] for
+/// the session production opened last), over the frozen `RefModel::adopt_fault_deferred`'s
+/// register-wide read ("any BEGIN / END of the register" — the pre-#457 per-register identity).
+///
+/// Production's BEGIN probe is the active session's own (`inline.rs` `session_begin_state_tx`,
+/// keyed on the per-session `begin_request_id`): a previous session's issued BEGIN is never this
+/// session's, so the next offline document of a register that went offline again mints a BEGIN.
+/// Every fault re-sync of a slice-3 model goes through here — the acting register's (`s3_step`),
+/// every bystander's in the multi-register driver (fuzzer find 2026-12-14, seed
+/// `cc 95a1a950…4565`: a bystander re-grounded by the frozen read alone took the first session's
+/// BEGIN for its second session's and predicted no BEGIN at the next sale), and the reality
+/// lane's drain halt.
+pub async fn resync_session_boundaries(ctx: &FuzzCtx, model: &mut RefModel, s3: &S3Model) {
+    if let Some(hex) = s3.session_hex.as_deref() {
+        model.session_has_begin = boundary_issued(ctx, hex, false).await;
+        model.session_has_end = boundary_issued(ctx, hex, true).await;
+    }
 }
 
 /// The identity oracle: every BEGIN / END row a step minted carries THE identity the model

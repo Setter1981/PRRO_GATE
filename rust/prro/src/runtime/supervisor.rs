@@ -1558,12 +1558,23 @@ async fn drain_tick(
 /// resolve the hold decides on a fact instead of a guess.
 ///
 /// bd 6bj step 2: the loop now runs the held-send RESOLVER (`held_resolution`) on top of that probe.
-/// It still never calls `send_chk`, and for an FN with nothing held it makes ZERO wire calls — which
-/// is every FN, almost always. It writes only when the tax service's latest check is provably the
-/// held document (content hash): then it resolves `Accepted` through the operator-completion
-/// orchestrator and converges that document to `ACK` under the FN's write lease. Every other
-/// answer leaves the hold exactly as it was. Interval: `HELD_RESOLVE_TICK_INTERVAL` (one minute),
-/// with a five-minute backoff after a failed probe — no-knob constants, the D6 precedent.
+/// For an FN with nothing held it makes ZERO wire calls — which is every FN, almost always. It
+/// resolves `Accepted` only with the tax service's own id for the held document (from `lastChk`, or
+/// — slice E1a — from the answer to a resend of the SAME stored bytes, made only when `lastChk`
+/// shows the held document's predecessor, at most three wire attempts per document in total),
+/// through the operator-completion orchestrator, and converges that document to `ACK` under the
+/// FN's write lease. Every other answer leaves the hold exactly as it was. Interval:
+/// `HELD_RESOLVE_TICK_INTERVAL` (one minute), with a five-minute backoff after a failed probe or an
+/// unanswered resend — no-knob constants, the D6 precedent. A register in `STOP_MODE` (it cannot
+/// sell until its hold is resolved) is asked every `HELD_RESOLVE_STOPPED_TICK_INTERVAL` (ten
+/// seconds) instead, failed probe or not (operator 2026-12-14), for the first
+/// `HELD_RESOLVE_STOPPED_FAST_WINDOW` (ten minutes) after the loop first sees it stopped; after
+/// that once a minute, a failed probe waiting a minute too (a hold nobody settles must not cost the
+/// tax service a signed `lastChk` every ten seconds all night). The window starts again once the
+/// register has left `STOP_MODE` and is stopped again. The loop ticks every ten seconds while some
+/// register is inside its window; the other registers keep their minute and their five-minute
+/// backoff. The resend rules (window, three wire attempts) are the resolver's own and are not made
+/// faster.
 fn spawn_held_probe_loop(
     app: App,
     live: RegistryHandle,
@@ -1573,10 +1584,9 @@ fn spawn_held_probe_loop(
         let tick_shutdown = shutdown_rx.clone();
         // bd 6bj step 2: one minute while a hold rests (a hold-free tick is a SELECT per FN and no
         // wire call); a register whose probe failed backs off to the step-1 five-minute cadence.
-        let mut iv = tokio::time::interval(
-            crate::services::reconciliation::held_resolution::HELD_RESOLVE_TICK_INTERVAL,
-        );
-        iv.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        // Ten seconds while a register is inside its stopped window (`held_tick_interval`). The
+        // first pass at once.
+        let mut next = std::time::Duration::ZERO;
         let mut backoff = HeldProbeBackoff::default();
         // F1 INVARIANT: `Ok(())` only (on watch-exit); per-FN errors are logged-and-skipped
         // inside the tick, never propagated — same contract as every sibling loop.
@@ -1589,11 +1599,14 @@ fn spawn_held_probe_loop(
                         return Ok(());
                     }
                 }
-                _ = iv.tick() => {
+                _ = tokio::time::sleep(next) => {
                     // The registry in force at this tick, and its registers.
                     let registry = live.current();
                     let fn_ids = registered(&registry);
-                    held_probe_tick(&app, &registry, &fn_ids, &tick_shutdown, &mut backoff).await;
+                    let any_fast =
+                        held_probe_tick(&app, &registry, &fn_ids, &tick_shutdown, &mut backoff)
+                            .await;
+                    next = held_tick_interval(any_fast);
                 }
             }
         }
@@ -1609,15 +1622,51 @@ fn spawn_held_probe_loop(
 /// (`Indeterminate`: transport, decode, `-4`, …) puts the FN on the five-minute backoff.
 /// The held-probe tick's per-register backoff: a failed probe (`Indeterminate` — transport,
 /// decode, `-4`, …) leaves the register alone until `now + interval`; any other outcome clears it.
+/// It also remembers when each register was last asked, so that while the loop ticks every ten
+/// seconds (some register is inside its stopped window) any other register is still asked once a
+/// minute, and when each register was first seen stopped (forgotten once it is seen not stopped).
 #[derive(Debug, Default)]
 struct HeldProbeBackoff {
     until: std::collections::HashMap<String, tokio::time::Instant>,
+    last: std::collections::HashMap<String, tokio::time::Instant>,
+    stopped_since: std::collections::HashMap<String, tokio::time::Instant>,
 }
 
 impl HeldProbeBackoff {
     /// Whether the register is still waiting out a failed probe at `now`.
     fn is_waiting(&self, fn_id: &str, now: tokio::time::Instant) -> bool {
         self.until.get(fn_id).is_some_and(|until| now < *until)
+    }
+
+    /// Whether the register is asked at this pass: not while it waits out a failed probe; then a
+    /// register inside its stopped window (`fast`) at every pass (every ten seconds), any other
+    /// once its minute is over.
+    fn due(&self, fn_id: &str, now: tokio::time::Instant, fast: bool) -> bool {
+        use crate::services::reconciliation::held_resolution::HELD_RESOLVE_TICK_INTERVAL;
+        if self.is_waiting(fn_id, now) {
+            return false;
+        }
+        fast || self
+            .last
+            .get(fn_id)
+            .is_none_or(|at| now >= *at + HELD_RESOLVE_TICK_INTERVAL)
+    }
+
+    /// The register at this pass, read `stopped` (`STOP_MODE`) or not: whether it is inside its
+    /// stopped window — stopped, and first seen stopped less than
+    /// `HELD_RESOLVE_STOPPED_FAST_WINDOW` ago (that moment is recorded here, and forgotten when it
+    /// is seen not stopped, so a register stopped again gets a new window) — and whether it is
+    /// asked at this pass. Returns `(fast, due)`.
+    fn at_pass(&mut self, fn_id: &str, now: tokio::time::Instant, stopped: bool) -> (bool, bool) {
+        use crate::services::reconciliation::held_resolution::HELD_RESOLVE_STOPPED_FAST_WINDOW;
+        let fast = if stopped {
+            let since = *self.stopped_since.entry(fn_id.to_string()).or_insert(now);
+            now < since + HELD_RESOLVE_STOPPED_FAST_WINDOW
+        } else {
+            self.stopped_since.remove(fn_id);
+            false
+        };
+        (fast, self.due(fn_id, now, fast))
     }
 
     /// Record one probe's outcome for the register.
@@ -1628,29 +1677,104 @@ impl HeldProbeBackoff {
         now: tokio::time::Instant,
         interval: std::time::Duration,
     ) {
+        self.last.insert(fn_id.to_string(), now);
         if failed {
             self.until.insert(fn_id.to_string(), now + interval);
         } else {
             self.until.remove(fn_id);
         }
     }
+
+    /// The register was asked, with no outcome to record (the pass failed locally).
+    fn touch(&mut self, fn_id: &str, now: tokio::time::Instant) {
+        self.last.insert(fn_id.to_string(), now);
+    }
 }
 
+/// Whether one resolver pass puts the register on the five-minute backoff: a failed probe, or a
+/// resend (E1a) that got no answer or a refusal — the link or the tax service is not taking it now,
+/// and asking every minute would only add load. Every other outcome (including "too soon", which
+/// already says when to come back) keeps the one-minute cadence.
+fn held_outcome_backs_off(
+    outcome: &crate::services::reconciliation::held_resolution::HeldOutcome,
+) -> bool {
+    use crate::services::reconciliation::held_resolution::{HeldOutcome, KeepReason};
+    matches!(
+        outcome,
+        HeldOutcome::Kept(
+            KeepReason::Indeterminate { .. }
+                | KeepReason::ResendUnanswered { .. }
+                | KeepReason::ResendRefused { .. }
+        )
+    )
+}
+
+/// The wait after a pass that backs off, while the register is STOPPED (`STOP_MODE`) over its
+/// hold and inside its ten-minute window (`HELD_RESOLVE_STOPPED_FAST_WINDOW`; after it, a minute):
+/// half the ten-second stopped tick (the next pass starts ten seconds after this one ENDS),
+/// so the very next pass asks again. Rehearsal 2026-12-14: the link came back, the probe at that
+/// moment still failed, and the five-minute wait kept the register unable to sell for six minutes
+/// although the next probe resolved it in one call.
+pub(crate) const HELD_PROBE_STOPPED_BACKOFF: std::time::Duration =
+    std::time::Duration::from_secs(5);
+
+/// How long a register waits after a pass that backs off: short while it is inside its stopped
+/// window (`fast`: it cannot sell until the hold is resolved); a minute once it has been stopped
+/// longer — still stopped, so not the five minutes, but no faster than it is asked; `otherwise`
+/// — the five-minute protection of the tax service from a register that is not stopped. Read from
+/// `node_state.mode == STOP_MODE` (the hold's stop reason itself is not recorded where the backoff
+/// is decided).
+fn held_backoff_interval(
+    stopped: bool,
+    fast: bool,
+    otherwise: std::time::Duration,
+) -> std::time::Duration {
+    use crate::services::reconciliation::held_resolution::HELD_RESOLVE_TICK_INTERVAL;
+    if fast {
+        HELD_PROBE_STOPPED_BACKOFF
+    } else if stopped {
+        HELD_RESOLVE_TICK_INTERVAL
+    } else {
+        otherwise
+    }
+}
+
+/// The pause before the next pass: ten seconds while some register is inside its stopped window,
+/// else a minute.
+fn held_tick_interval(any_fast: bool) -> std::time::Duration {
+    use crate::services::reconciliation::held_resolution::{
+        HELD_RESOLVE_STOPPED_TICK_INTERVAL, HELD_RESOLVE_TICK_INTERVAL,
+    };
+    if any_fast {
+        HELD_RESOLVE_STOPPED_TICK_INTERVAL
+    } else {
+        HELD_RESOLVE_TICK_INTERVAL
+    }
+}
+
+/// One pass; returns whether any register was inside its stopped window at it (one SELECT per
+/// register).
 async fn held_probe_tick(
     app: &App,
     registry: &BindingsRegistry,
     fn_ids: &[String],
     shutdown: &watch::Receiver<bool>,
     backoff: &mut HeldProbeBackoff,
-) {
+) -> bool {
     use crate::services::reconciliation::held_evidence_probe::HELD_PROBE_TICK_INTERVAL;
-    use crate::services::reconciliation::held_resolution::{HeldOutcome, KeepReason};
+    let mut any_fast = false;
     for fn_id in fn_ids {
         // F2: bail BETWEEN FNs so shutdown is honored promptly.
         if *shutdown.borrow() {
-            return;
+            return any_fast;
         }
-        if backoff.is_waiting(fn_id, tokio::time::Instant::now()) {
+        let stopped = matches!(
+            crate::db::repositories::node_state::get(app.db(), fn_id).await,
+            Ok(Some(ns)) if ns.mode == crate::db::models::enums::NodeMode::StopMode
+        );
+        let (fast, due) = backoff.at_pass(fn_id, tokio::time::Instant::now(), stopped);
+        any_fast |= fast;
+        if !due {
             continue;
         }
         let Some(b) = registry.get(fn_id) else {
@@ -1659,6 +1783,7 @@ async fn held_probe_tick(
         let fn_sign = match build_fn_sign(&b.sign_ctx.session, fn_id) {
             Ok(s) => s,
             Err(e) => {
+                backoff.touch(fn_id, tokio::time::Instant::now());
                 tracing::warn!(
                     target: "prro::runtime::supervisor",
                     fiscal_number = fn_id,
@@ -1675,14 +1800,13 @@ async fn held_probe_tick(
         };
         match app.resolve_held_for_fn(fn_id, &view).await {
             Ok(Some(resolution)) => {
+                // `stopped` / `fast` as read before the pass: a pass that resolved the hold does
+                // not back off at all, so only a still-stopped register gets the shorter wait.
                 backoff.record(
                     fn_id,
-                    matches!(
-                        resolution.outcome,
-                        HeldOutcome::Kept(KeepReason::Indeterminate { .. })
-                    ),
+                    held_outcome_backs_off(&resolution.outcome),
                     tokio::time::Instant::now(),
-                    HELD_PROBE_TICK_INTERVAL,
+                    held_backoff_interval(stopped, fast, HELD_PROBE_TICK_INTERVAL),
                 );
                 tracing::info!(
                     target: "prro::runtime::supervisor",
@@ -1701,6 +1825,7 @@ async fn held_probe_tick(
                 );
             }
             Err(e) => {
+                backoff.touch(fn_id, tokio::time::Instant::now());
                 tracing::error!(
                     target: "prro::runtime::supervisor",
                     fiscal_number = fn_id,
@@ -1710,6 +1835,7 @@ async fn held_probe_tick(
             }
         }
     }
+    any_fast
 }
 
 fn spawn_convergence_loop(
@@ -2343,6 +2469,40 @@ mod held_probe_backoff_tests {
     use super::HeldProbeBackoff;
     use std::time::Duration;
 
+    /// Which resolver outcomes back off: the failed probe and the resend that got no answer or a
+    /// refusal — nothing else (a too-soon pass, a kept predecessor, an acceptance keep the minute).
+    #[test]
+    fn only_a_failed_probe_or_an_unanswered_or_refused_resend_backs_off() {
+        use crate::services::reconciliation::held_resolution::{HeldOutcome, KeepReason};
+        let backs_off = |r: KeepReason| super::held_outcome_backs_off(&HeldOutcome::Kept(r));
+        assert!(backs_off(KeepReason::Indeterminate { reason: "t".into() }));
+        assert!(backs_off(KeepReason::ResendUnanswered {
+            detail: "t".into()
+        }));
+        assert!(backs_off(KeepReason::ResendRefused {
+            code: Some(-3),
+            detail: "ERROR_SAVE".into()
+        }));
+        for r in [
+            KeepReason::ResendTooSoon { wait_secs: 10 },
+            KeepReason::ResendAttemptsSpent { used: 3 },
+            KeepReason::ResendNotPermitted { why: "x".into() },
+            KeepReason::Predecessor {
+                actual_id: "1".into(),
+            },
+            KeepReason::NoChecks,
+            KeepReason::DuplicateNotShown {
+                after: Box::new(KeepReason::NoChecks),
+            },
+        ] {
+            assert!(!backs_off(r.clone()), "{r:?}");
+        }
+        assert!(!super::held_outcome_backs_off(&HeldOutcome::Accepted {
+            server_fiscal_no: "1".into(),
+            document_state: "ACK".into(),
+        }));
+    }
+
     #[test]
     fn a_failed_probe_waits_out_exactly_the_interval_and_a_good_one_clears_it() {
         let t0 = tokio::time::Instant::now();
@@ -2367,5 +2527,284 @@ mod held_probe_backoff_tests {
             !b.is_waiting("4001601370", t0 + Duration::from_secs(2)),
             "an answered probe clears the backoff"
         );
+    }
+
+    // Rehearsal 2026-12-14 (F2) + operator "30–60 s — can be more often": a register STOPPED over
+    // its hold is asked every ten seconds, failed probe or not, for ten minutes after it was first
+    // seen stopped, then once a minute (a failed probe waiting a minute); any other register keeps
+    // the one-minute cadence and the five-minute backoff. The pass after this one starts ten
+    // seconds after this one ENDS, i.e. no earlier than `t0 + 10 s` for a probe recorded at `t0`.
+    const STOPPED: &str = "4001601370";
+    const NOT_STOPPED: &str = "4001602958";
+
+    /// The loop ticks every ten seconds while some register is inside its stopped window, else
+    /// every minute.
+    #[test]
+    fn the_loop_ticks_every_ten_seconds_while_a_register_is_stopped() {
+        assert_eq!(super::held_tick_interval(true), Duration::from_secs(10));
+        assert_eq!(super::held_tick_interval(false), Duration::from_secs(60));
+    }
+
+    /// A stopped register whose probe failed waits at most until the next ten-second pass.
+    #[test]
+    fn a_stopped_register_is_asked_again_at_the_next_pass_after_a_failed_probe() {
+        use crate::services::reconciliation::held_evidence_probe::HELD_PROBE_TICK_INTERVAL;
+        let t0 = tokio::time::Instant::now();
+        let wait = super::held_backoff_interval(true, true, HELD_PROBE_TICK_INTERVAL);
+        assert!(wait <= Duration::from_secs(10), "{wait:?}");
+        let mut b = HeldProbeBackoff::default();
+        b.record(STOPPED, true, t0, wait);
+        assert!(b.is_waiting(STOPPED, t0), "not hammered within the pass");
+        assert!(
+            !b.is_waiting(STOPPED, t0 + Duration::from_secs(10)),
+            "asked again at the next ten-second pass"
+        );
+    }
+
+    /// A stopped register is due at every pass — not once a minute.
+    #[test]
+    fn a_stopped_register_is_due_at_every_ten_second_pass() {
+        use crate::services::reconciliation::held_evidence_probe::HELD_PROBE_TICK_INTERVAL;
+        let t0 = tokio::time::Instant::now();
+        let mut b = HeldProbeBackoff::default();
+        assert!(b.due(STOPPED, t0, true), "never asked → due");
+        b.record(STOPPED, false, t0, HELD_PROBE_TICK_INTERVAL);
+        assert!(b.due(STOPPED, t0 + Duration::from_secs(10), true));
+    }
+
+    /// A register that is not stopped: asked once a minute even while the loop ticks every ten
+    /// seconds, and a failed probe keeps it away for five minutes.
+    #[test]
+    fn a_register_not_stopped_keeps_the_minute_and_the_five_minute_backoff() {
+        use crate::services::reconciliation::held_evidence_probe::HELD_PROBE_TICK_INTERVAL;
+        let t0 = tokio::time::Instant::now();
+        let mut b = HeldProbeBackoff::default();
+        assert!(b.due(NOT_STOPPED, t0, false), "never asked → due");
+
+        b.record(NOT_STOPPED, false, t0, HELD_PROBE_TICK_INTERVAL);
+        assert!(!b.due(NOT_STOPPED, t0 + Duration::from_secs(10), false));
+        assert!(!b.due(NOT_STOPPED, t0 + Duration::from_secs(59), false));
+        assert!(b.due(NOT_STOPPED, t0 + Duration::from_secs(60), false));
+
+        let wait = super::held_backoff_interval(false, false, HELD_PROBE_TICK_INTERVAL);
+        assert_eq!(wait, Duration::from_secs(300));
+        b.record(NOT_STOPPED, true, t0, wait);
+        assert!(!b.due(NOT_STOPPED, t0 + Duration::from_secs(60), false));
+        assert!(!b.due(NOT_STOPPED, t0 + Duration::from_secs(299), false));
+        assert!(b.due(NOT_STOPPED, t0 + Duration::from_secs(300), false));
+    }
+
+    /// A register asked at `t0` whose pass failed locally (`touch`: no outcome to record) counts as
+    /// asked: at the pass ten seconds later — the loop ticks so while another register is stopped —
+    /// it is not due before its minute; the stopped one is.
+    #[test]
+    fn a_register_asked_without_an_outcome_is_not_due_at_the_next_ten_second_pass() {
+        let t0 = tokio::time::Instant::now();
+        let mut b = HeldProbeBackoff::default();
+        b.touch(NOT_STOPPED, t0);
+        b.touch(STOPPED, t0);
+        let pass = t0 + Duration::from_secs(10);
+        assert!(!b.due(NOT_STOPPED, pass, false));
+        assert!(b.due(STOPPED, pass, true));
+    }
+
+    /// A stopped register is asked at every ten-second pass for the first ten minutes after it was
+    /// first seen stopped, and once a minute after that.
+    #[test]
+    fn a_stopped_register_is_asked_every_ten_seconds_for_ten_minutes_then_once_a_minute() {
+        use crate::services::reconciliation::held_evidence_probe::HELD_PROBE_TICK_INTERVAL;
+        let t0 = tokio::time::Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let mut b = HeldProbeBackoff::default();
+        assert_eq!(
+            b.at_pass(STOPPED, t0, true),
+            (true, true),
+            "first seen stopped"
+        );
+        b.record(STOPPED, false, t0, HELD_PROBE_TICK_INTERVAL);
+        assert_eq!(b.at_pass(STOPPED, at(10), true), (true, true));
+        b.record(STOPPED, false, at(590), HELD_PROBE_TICK_INTERVAL);
+        assert_eq!(
+            b.at_pass(STOPPED, at(599), true),
+            (true, true),
+            "still inside"
+        );
+        // Ten minutes after it was first seen stopped: the window is over.
+        assert_eq!(b.at_pass(STOPPED, at(600), true), (false, false));
+        assert_eq!(b.at_pass(STOPPED, at(649), true), (false, false));
+        assert_eq!(
+            b.at_pass(STOPPED, at(650), true),
+            (false, true),
+            "its minute"
+        );
+        b.record(STOPPED, false, at(650), HELD_PROBE_TICK_INTERVAL);
+        assert_eq!(b.at_pass(STOPPED, at(660), true), (false, false));
+        assert_eq!(b.at_pass(STOPPED, at(710), true), (false, true));
+    }
+
+    /// After its window a stopped register's failed probe waits one minute: not the five minutes of
+    /// a register that is not stopped, not the five seconds of the window.
+    #[test]
+    fn after_the_window_a_failed_probe_of_a_stopped_register_waits_one_minute() {
+        use crate::services::reconciliation::held_evidence_probe::HELD_PROBE_TICK_INTERVAL;
+        assert_eq!(
+            super::held_backoff_interval(true, false, HELD_PROBE_TICK_INTERVAL),
+            Duration::from_secs(60)
+        );
+        assert_eq!(
+            super::held_backoff_interval(true, true, HELD_PROBE_TICK_INTERVAL),
+            Duration::from_secs(5)
+        );
+        assert_eq!(
+            super::held_backoff_interval(false, false, HELD_PROBE_TICK_INTERVAL),
+            Duration::from_secs(300)
+        );
+    }
+
+    /// The window starts again when the register has been seen out of `STOP_MODE` and is stopped
+    /// again; a register that stays stopped keeps its first moment.
+    #[test]
+    fn the_window_restarts_once_the_register_has_left_stop_mode() {
+        let t0 = tokio::time::Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let mut b = HeldProbeBackoff::default();
+        assert!(b.at_pass(STOPPED, t0, true).0);
+        assert!(
+            !b.at_pass(STOPPED, at(700), true).0,
+            "stayed stopped: no new window"
+        );
+        assert!(
+            !b.at_pass(STOPPED, at(710), false).0,
+            "not stopped: no window"
+        );
+        assert!(
+            b.at_pass(STOPPED, at(720), true).0,
+            "stopped again: a new window"
+        );
+        assert!(b.at_pass(STOPPED, at(1319), true).0);
+        assert!(!b.at_pass(STOPPED, at(1320), true).0);
+    }
+
+    /// A pass over three registers reports "a register was stopped" wherever the stopped one is
+    /// (so the loop waits ten seconds), and "none" when none is (a minute).
+    #[tokio::test]
+    async fn a_pass_reports_a_stopped_register_wherever_it_is_among_three() {
+        use crate::db::models::enums::NodeMode;
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir
+            .path()
+            .join("held.db")
+            .display()
+            .to_string()
+            .replace('\\', "/");
+        let cfg = crate::config::AppConfig::from_toml(&format!(
+            "app_name = \"prro\"\nversion = \"0.1.0\"\n\n[database]\ndb_path = \"{db}\"\n\
+             secure_db_path = \"{db}_secure\"\n\n[admin_ui]\nenabled = false\nlisten = \"127.0.0.1:8443\"\n"
+        ))
+        .unwrap();
+        let app = crate::app::App::boot(cfg).await.unwrap();
+        let dps: std::sync::Arc<dyn crate::transports::dps::channel::DpsChannel> =
+            std::sync::Arc::new(
+                crate::transports::dps::GrpcDpsChannel::connect_lazy(
+                    "http://127.0.0.1:9",
+                    Duration::from_secs(1),
+                )
+                .unwrap(),
+            );
+        // No operator: no register is bound, so a pass reads each one's mode and asks nobody.
+        let registry = crate::runtime::bindings::BindingsRegistry::build_from_db(
+            app.db_secure(),
+            app.db(),
+            dps,
+            &crate::runtime::key_loader::JksOperatorKeyLoader,
+        )
+        .await
+        .unwrap();
+        let fns: Vec<String> = ["4000000101", "4000000102", "4000000103"]
+            .iter()
+            .map(|f| f.to_string())
+            .collect();
+        for f in &fns {
+            crate::db::repositories::fiscal_number_config::insert(
+                app.db(),
+                &crate::db::repositories::fiscal_number_config::NewFnConfig {
+                    fiscal_number: f.clone(),
+                    tax_number: "12345678".into(),
+                    vat_payer_inn: None,
+                    fiscal_mode: crate::db::models::enums::FiscalMode::Test,
+                    org_name: None,
+                    point_name: None,
+                    org_address: None,
+                    tsp_enabled: false,
+                    offline_enabled: true,
+                    national_check_enabled: false,
+                    min_offline_codes: 0,
+                    max_offline_codes: 0,
+                },
+            )
+            .await
+            .unwrap();
+            let inserted = sqlx::query(
+                "INSERT INTO node_state (fiscal_number, mode, shift_state, current_shift_id, \
+                 next_lnd, backend_profile_id, transport_profile_id) \
+                 VALUES (?, 'ONLINE', 'CLOSED', NULL, 1, 'b', 't')",
+            )
+            .bind(f)
+            .execute(app.db())
+            .await
+            .map(|_| ())
+            .map_err(|e| e.to_string());
+            assert_eq!(inserted, Ok(()));
+        }
+        let (_tx, shutdown) = tokio::sync::watch::channel(false);
+        for (modes, stopped_long_ago, expect_fast) in [
+            (
+                [NodeMode::Online, NodeMode::StopMode, NodeMode::Online],
+                false,
+                true,
+            ),
+            (
+                [NodeMode::StopMode, NodeMode::Online, NodeMode::Online],
+                false,
+                true,
+            ),
+            (
+                [NodeMode::Online, NodeMode::Online, NodeMode::Online],
+                false,
+                false,
+            ),
+            // Stopped since before its ten-minute window: the loop ticks once a minute again.
+            (
+                [NodeMode::Online, NodeMode::StopMode, NodeMode::Online],
+                true,
+                false,
+            ),
+        ] {
+            for (f, mode) in fns.iter().zip(modes) {
+                sqlx::query("UPDATE node_state SET mode = ? WHERE fiscal_number = ?")
+                    .bind(mode.as_str())
+                    .bind(f)
+                    .execute(app.db())
+                    .await
+                    .unwrap();
+            }
+            let mut b = HeldProbeBackoff::default();
+            if stopped_long_ago {
+                let then = tokio::time::Instant::now()
+                    .checked_sub(Duration::from_secs(11 * 60))
+                    .expect("a monotonic clock older than eleven minutes");
+                for f in &fns {
+                    b.at_pass(f, then, true);
+                }
+            }
+            let fast = super::held_probe_tick(&app, &registry, &fns, &shutdown, &mut b).await;
+            assert_eq!(fast, expect_fast, "{modes:?} long ago: {stopped_long_ago}");
+            let wait = if expect_fast { 10 } else { 60 };
+            assert_eq!(
+                super::held_tick_interval(fast),
+                Duration::from_secs(wait),
+                "{modes:?} long ago: {stopped_long_ago}"
+            );
+        }
     }
 }

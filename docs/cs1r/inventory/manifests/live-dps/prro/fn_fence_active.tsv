@@ -1,0 +1,3 @@
+live-dps	prro	prro::fn_fence_active	fence_active_tx_detects_active_reservation	false
+live-dps	prro	prro::fn_fence_active	fence_predicate_byte_identity	false
+live-dps	prro	prro::fn_fence_active	fence_wired_into_writers_static_pin	false

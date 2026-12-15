@@ -654,6 +654,7 @@ fn reprint_refused(fiscal_number: &str, e: &PrintBlockError) -> Response {
         error_code: error_code.to_string(),
         error_message: format!("nothing printed: {}", e.code()),
         config_drift: false,
+        other_fiscal_number: None,
     };
     let wrapped = WithPrint {
         answer: &body,
@@ -895,6 +896,7 @@ fn adapter_error(status: StatusCode, error_code: &str, error_message: String) ->
         error_code: error_code.to_string(),
         error_message,
         config_drift: false,
+        other_fiscal_number: None,
     };
     (status, Json(body)).into_response()
 }
@@ -1032,6 +1034,38 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
         let body = body_json(resp).await;
         assert_eq!(body["error_code"], "MALFORMED_JSON");
+    }
+
+    /// An idempotency key in the gateway's own re-issue namespace (`offline-reissue-…`, a send
+    /// that never left) is refused 422 `IDEMPOTENCY_KEY_RESERVED` before the inbox: no row. The
+    /// prefix only counts at the start of the key.
+    #[tokio::test]
+    async fn a_reserved_idempotency_key_is_refused_before_the_inbox() {
+        let (_d, state) = fresh_state().await;
+        let pool = state.main_pool.clone();
+        let app = router(state);
+        let reserved = shift_open_json().replace("\"k-1\"", "\"offline-reissue-0123abcd\"");
+        let resp = app
+            .clone()
+            .oneshot(post("/v1/ingress/webcheck", reserved))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let body = body_json(resp).await;
+        assert_eq!(body["ok"], false);
+        assert_eq!(body["error_code"], "IDEMPOTENCY_KEY_RESERVED");
+        let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM ingress_inbox")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(rows, 0, "refused before the inbox");
+        // Not at the start: an ordinary key, it reaches the write path (here: not implemented).
+        let ordinary = shift_open_json().replace("\"k-1\"", "\"k-offline-reissue-1\"");
+        let resp = app
+            .oneshot(post("/v1/ingress/webcheck", ordinary))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_IMPLEMENTED);
     }
 
     /// A body over the limit is rejected (413) by the body-limit layer before

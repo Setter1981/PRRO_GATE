@@ -1,0 +1,5 @@
+live-dps	prro_crypto	prro_crypto	cms::attrs::tests::test_build_signed_attrs_success_smoke	false
+live-dps	prro_crypto	prro_crypto	cms::attrs::tests::test_build_signed_attrs_wrong_digest_len	false
+live-dps	prro_crypto	prro_crypto	cms::attrs::tests::test_encode_length_long_form	false
+live-dps	prro_crypto	prro_crypto	cms::attrs::tests::test_encode_length_short_form	false
+live-dps	prro_crypto	prro_crypto	cms::attrs::tests::test_signing_cert_v2_includes_issuer_serial	false

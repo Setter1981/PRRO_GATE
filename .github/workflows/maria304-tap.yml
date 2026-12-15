@@ -1,0 +1,49 @@
+name: maria304-tap
+
+# Tests of the Maria-304 tap (windows/maria304-tap) — the recorder between 1C and a real
+# Maria-304. A standalone package outside the rust/ workspace, so none of the gateway's jobs
+# see it. NOT a required check: path-filtered, runs only when the tap changes.
+on:
+  push:
+    branches: [main]
+    paths:
+      - "windows/maria304-tap/**"
+      - ".github/workflows/maria304-tap.yml"
+  pull_request:
+    paths:
+      - "windows/maria304-tap/**"
+      - ".github/workflows/maria304-tap.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: maria304-tap-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  RUST_BACKTRACE: 1
+  CARGO_TERM_COLOR: always
+
+jobs:
+  tap:
+    name: maria304 tap (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        # Windows is where it runs; Linux is where it is developed.
+        os: [ubuntu-latest, windows-latest]
+    defaults:
+      run:
+        working-directory: windows/maria304-tap
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable
+        with:
+          components: rustfmt, clippy
+      # The crate pins its toolchain (rust-toolchain.toml); rustup installs it on first use.
+      - run: cargo fmt -- --check
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: cargo test --locked

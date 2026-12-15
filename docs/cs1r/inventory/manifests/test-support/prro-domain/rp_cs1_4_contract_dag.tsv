@@ -1,0 +1,5 @@
+test-support	prro-domain	prro-domain::rp_cs1_4_contract_dag	contract_crates_are_io_free	false
+test-support	prro-domain	prro-domain::rp_cs1_4_contract_dag	contract_crates_are_workspace_members	false
+test-support	prro-domain	prro-domain::rp_cs1_4_contract_dag	contract_crates_do_not_depend_on_each_other	false
+test-support	prro-domain	prro-domain::rp_cs1_4_contract_dag	contract_crates_have_empty_direct_deps_phased	false
+test-support	prro-domain	prro-domain::rp_cs1_4_contract_dag	prro_testkit_absent_from_production_closures	false

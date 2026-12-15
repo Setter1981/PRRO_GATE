@@ -408,8 +408,13 @@ pub fn report(command: &str, result: &Result<ActionOutcome, AdminError>) -> Acti
                 exit_code: 65,
                 stdout: vec![format!(
                     "ADMIN_CHECK_HELD KEPT fiscal_number={fiscal_number} lnd={} \
-                     probe={:?} outcome={other:?} — the hold stays for the operator",
-                    resolution.evidence.lnd, resolution.evidence.verdict
+                     probe={:?} outcome={other:?} wire_attempts={}/{} last_resend={} — the \
+                     hold stays for the operator",
+                    resolution.evidence.lnd,
+                    resolution.evidence.verdict,
+                    resolution.wire_attempts,
+                    crate::services::reconciliation::held_resolution::HELD_RESEND_MAX_WIRE_ATTEMPTS,
+                    resolution.last_resend_verdict.as_deref().unwrap_or("none")
                 )],
                 stderr: Vec::new(),
             },
@@ -776,6 +781,80 @@ impl ActionRunner {
         let exit_code = report(command, &result).exit_code;
         record_call(self.app.db(), entry, command, &fiscal_number, exit_code).await;
         result
+    }
+
+    /// "Перевірити зв'язок з ДПС" ([`crate::services::dps_probe`]) — READ-ONLY, under the
+    /// register's write lease (taken as every action here takes it), refused in the states
+    /// [`dps_probe::refusal`] names, given up after `timeout` (the wait for the lease
+    /// included), and recorded ([`dps_probe::DPS_LIVE_CHECK_EVENT`]). Runs in its own task: a
+    /// caller that goes away neither cuts it short nor loses its audit row.
+    ///
+    /// [`dps_probe::refusal`]: crate::services::dps_probe::refusal
+    /// [`dps_probe::DPS_LIVE_CHECK_EVENT`]: crate::services::dps_probe::DPS_LIVE_CHECK_EVENT
+    pub async fn probe_dps(
+        self: &Arc<Self>,
+        fiscal_number: &str,
+        now: chrono::DateTime<chrono::Utc>,
+        timeout: std::time::Duration,
+        entry: Entry,
+    ) -> crate::services::dps_probe::ProbeOutcome {
+        use crate::services::dps_probe::{self, ProbeOutcome};
+        let me = Arc::clone(self);
+        let fiscal_number = fiscal_number.to_string();
+        let task = tokio::spawn(async move {
+            let outcome =
+                match tokio::time::timeout(timeout, me.probe_dps_now(&fiscal_number, now)).await {
+                    Ok(outcome) => outcome,
+                    Err(_) => ProbeOutcome::TimedOut(timeout),
+                };
+            dps_probe::record(
+                me.app.db(),
+                entry.actor(),
+                entry.via(),
+                &fiscal_number,
+                &outcome,
+            )
+            .await;
+            outcome
+        });
+        task.await.unwrap_or_else(|e| {
+            ProbeOutcome::Unavailable(AdminError::Infrastructure(format!(
+                "the check stopped unexpectedly: {e}"
+            )))
+        })
+    }
+
+    async fn probe_dps_now(
+        &self,
+        fiscal_number: &str,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> crate::services::dps_probe::ProbeOutcome {
+        use crate::services::dps_probe::{self, ProbeOutcome};
+        // The register's key and channel as the service has them (an unknown register or one
+        // without a loaded key is refused here, before anything is sent).
+        let (registry, fn_sign) = match self.register(fiscal_number).await {
+            Ok(r) => r,
+            Err(e) => return ProbeOutcome::Unavailable(e),
+        };
+        let Some(binding) = registry.get(fiscal_number) else {
+            return ProbeOutcome::Unavailable(AdminError::NoOperatorKey(fiscal_number.to_string()));
+        };
+        let _lease = match self.lease(fiscal_number).await {
+            Ok(lease) => lease,
+            Err(e) => return ProbeOutcome::Unavailable(e),
+        };
+        match dps_probe::refusal(self.app.db(), fiscal_number).await {
+            Ok(Some(why)) => return ProbeOutcome::Refused(why),
+            Ok(None) => {}
+            Err(e) => {
+                return ProbeOutcome::Unavailable(AdminError::Infrastructure(format!(
+                    "read the register's state: {e}"
+                )))
+            }
+        }
+        ProbeOutcome::Done(Box::new(
+            dps_probe::run(self.app.db(), binding, &fn_sign, fiscal_number, now).await,
+        ))
     }
 }
 

@@ -1,0 +1,5 @@
+test-support	prro	prro::vat_number_tax_service	a_different_number_is_warned_about_once_per_change	false
+test-support	prro	prro::vat_number_tax_service	a_number_on_one_side_only_differs	false
+test-support	prro	prro::vat_number_tax_service	agreement_after_a_difference_closes_it_and_a_new_difference_warns_again	false
+test-support	prro	prro::vat_number_tax_service	the_page_line_names_a_missing_number_as_none	false
+test-support	prro	prro::vat_number_tax_service	the_register_page_shows_the_difference_while_it_lasts	false

@@ -89,7 +89,8 @@ pub mod cp1251;
 pub struct DocumentHeader {
     /// `<DAT FN=...>`.  Operator's fiscal number.
     pub fiscal_number: String,
-    /// `<DAT TN=...>`.  Tax number (TIN/EDRPOU).
+    /// `<DAT TN=...>`.  The register's VAT payer number when set, else its tax number
+    /// (TIN/EDRPOU) — `fiscal_number_config::header_tn`.
     pub tax_number: String,
     /// `<DAT ZN=...>`.  Z-report counter for the FN.
     pub z_number: u32,
@@ -675,10 +676,11 @@ pub struct CheckPayment {
     pub rrn: Option<String>,
 
     // ─── W4-Z1: Cash-only attrs ───────────────────────────────────
-    /// `<M RM=...>`.  Change returned to customer (kopecks).  Per
-    /// Python `:301-303` emitted ONLY on the FIRST cash payment
-    /// (T="0") and ONLY when total paid > total due.  Caller
-    /// (W4-Z1 piece 7) resolves the "first cash" semantics.
+    /// `<M RM=...>`.  Change returned to customer (kopecks).  Emitted
+    /// ONLY on the cash leg the change is given from — the cash-class
+    /// leg (T="0") with the LARGEST sum, the earliest on a tie — and
+    /// ONLY when total paid > total due (the converter, `convert.rs`,
+    /// decides the leg and stores `rm`; `SM` stays what was handed over).
     pub rm: Option<i64>,
     /// `<M SMP=...>`.  Rounding adjustment (kopecks).  Per Python
     /// `:304-306` emitted ONLY on the FIRST cash payment when

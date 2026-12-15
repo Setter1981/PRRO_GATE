@@ -1,0 +1,8 @@
+test-support	prro	prro	services::write_path::inline_map::tests::build_reject_codes_round_trip_to_500	false
+test-support	prro	prro	services::write_path::inline_map::tests::code_consts_round_trip_to_expected_http_class	false
+test-support	prro	prro	services::write_path::inline_map::tests::fixed_variant_literals_round_trip_to_expected_http_class	false
+test-support	prro	prro	services::write_path::inline_map::tests::offline_refusal_splits_node_503_vs_structural_500	false
+test-support	prro	prro	services::write_path::inline_map::tests::rejection_maps_to_signed_codes	false
+test-support	prro	prro	services::write_path::inline_map::tests::send_outcome_routes_every_disposition	false
+test-support	prro	prro	services::write_path::inline_map::tests::sign_error_crypto_is_signfailure_rest_internal	false
+test-support	prro	prro	services::write_path::inline_map::tests::signer_refused_splits_cashier_mismatch_422_vs_structural_500	false

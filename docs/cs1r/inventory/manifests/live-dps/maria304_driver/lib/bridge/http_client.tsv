@@ -1,0 +1,3 @@
+live-dps	maria304_driver	maria304_driver	bridge::http_client::tests::builder_rejects_empty_url_lazily_not_at_construction	false
+live-dps	maria304_driver	maria304_driver	bridge::http_client::tests::http_bridge_is_send_sync	false
+live-dps	maria304_driver	maria304_driver	bridge::http_client::tests::submit_to_unreachable_host_yields_transport_error	false

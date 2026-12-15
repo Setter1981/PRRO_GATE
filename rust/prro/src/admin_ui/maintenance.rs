@@ -91,7 +91,7 @@ async fn mode(pool: &SqlitePool, fiscal_number: &str) -> sqlx::Result<Option<Str
 }
 
 /// The newest critical journal entry of the register: (event, time).
-async fn last_critical(
+pub(super) async fn last_critical(
     pool: &SqlitePool,
     fiscal_number: &str,
 ) -> sqlx::Result<Option<(String, String)>> {
@@ -747,8 +747,12 @@ fn outcome_text(outcome: &ActionOutcome) -> (Tone, String) {
                     Tone::Warn,
                     format!(
                         "Підтвердження, що ДПС прийняла документ № {}, немає — документ лишається \
-                         утриманим, рішення за вами.",
-                        resolution.evidence.lnd
+                         утриманим, рішення за вами. Спроб відправки: {} з {}; остання повторна \
+                         відправка: {}.",
+                        resolution.evidence.lnd,
+                        resolution.wire_attempts,
+                        crate::services::reconciliation::held_resolution::HELD_RESEND_MAX_WIRE_ATTEMPTS,
+                        resolution.last_resend_verdict.as_deref().unwrap_or("не було")
                     ),
                 ),
             }
@@ -961,6 +965,8 @@ mod tests {
                     verdict: HeldVerdict::PeerHasNoChecks,
                 },
                 outcome,
+                wire_attempts: 2,
+                last_resend_verdict: Some("Unanswered".into()),
             },
         })
     }
@@ -983,6 +989,10 @@ mod tests {
         assert!(
             text.starts_with("Підтвердження, що ДПС прийняла документ № 17, немає"),
             "{text}"
+        );
+        assert!(
+            text.ends_with("Спроб відправки: 2 з 3; остання повторна відправка: Unanswered."),
+            "the hold shows its attempts and the last resend's verdict: {text}"
         );
     }
 
