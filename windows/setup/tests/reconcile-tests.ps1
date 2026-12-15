@@ -103,7 +103,7 @@ $env:PRRO_STUB_LOG = $log
 
 # The runs the stub recorded since the last call, each as its list of arguments.
 function Get-Runs {
-    if (-not (Test-Path -LiteralPath $log)) { return @() }
+    if (-not (Test-Path -LiteralPath $log)) { return , @() }
     $text = [IO.File]::ReadAllText($log, $utf8)
     Remove-Item -LiteralPath $log
     $runs = @()
