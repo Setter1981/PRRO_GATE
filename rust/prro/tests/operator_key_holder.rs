@@ -130,11 +130,9 @@ fn key_naming_nobody() -> Vec<u8> {
 /// "registered" below would pass for a certificate that names nobody.
 #[test]
 fn the_test_certificates_name_whom_they_should() {
+    let named = certificate(Some(&format!("TINUA-{HOLDER}")));
     assert_eq!(
-        prro::cashier_keys::cert_person_tax_number(&certificate(Some(&format!(
-            "TINUA-{HOLDER}"
-        ))))
-        .as_deref(),
+        prro::cashier_keys::cert_person_tax_number(&named).as_deref(),
         Some(HOLDER)
     );
     assert_eq!(
