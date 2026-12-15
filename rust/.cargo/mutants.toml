@@ -110,13 +110,4 @@ exclude_re = [
     # that stay in scope (ZTotals, shift_totals, shift_cash, number_html, tax_amounts,
     # receipt_doc_type, period_totals, backup_is_late, known_register, unhex16).
     "admin_ui/ledger\\.rs:.* (in|replace) (shifts|shift|receipt|period|shift_row|opened_closed|who|opt_money|doc_state_badge|number_note|not_found|bad_request|backup_section)( |$)",
-
-    # ── A mutant that HANGS rather than survives ──
-    # `parse_attrs` walks its input with `i += 1`; `+= → *=` makes it `i *= 1`, which never
-    # advances from the start, so every test that reaches the parser loops until killed: the
-    # mutant is DETECTED (cargo-mutants reports TIMEOUT, not MISSED). It is excluded only
-    # because the diff-gate re-runs every timeout on the FULL suite with a ~1 h timeout, which
-    # pushed a shard past its 150-minute limit (#510, shard 38, 2026-12-14). The other mutants
-    # of the function (`-=` panics at once, comparison swaps) stay in scope and are caught.
-    "transports/dps/doc_summary\\.rs:.*: replace \\+= with \\*= in parse_attrs",
 ]
