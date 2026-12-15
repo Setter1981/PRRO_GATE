@@ -626,10 +626,7 @@ fn default_form_name(id: u32) -> Option<&'static str> {
 /// the process that opened or closed the shift. Returns the figures and how many of the
 /// register's calls in the shift came from another process and were left out; `Err(code)` when
 /// a call that moved money cannot be read.
-pub fn receipts_sum(
-    shift: &WebcheckShift,
-    z: &ZCall,
-) -> Result<(ZFigures, usize), &'static str> {
+pub fn receipts_sum(shift: &WebcheckShift, z: &ZCall) -> Result<(ZFigures, usize), &'static str> {
     let mut figures = ZFigures {
         source: Source::Receipts,
         z_number: z.z_number,
@@ -661,8 +658,8 @@ pub fn receipts_sum(
                     }
                 }
                 for (id, sum) in payments {
-                    let name = default_form_name(*id)
-                        .map_or_else(|| format!("форма {id}"), str::to_owned);
+                    let name =
+                        default_form_name(*id).map_or_else(|| format!("форма {id}"), str::to_owned);
                     let at = match figures.payments.iter().position(|p| p.name == name) {
                         Some(at) => at,
                         None => {
