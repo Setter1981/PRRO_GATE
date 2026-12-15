@@ -298,6 +298,26 @@ prro admin remove-operator --config <cfg> --fn <FN> --inn <cashier INN>
 
 Historical rows (`is_active = 0`) accumulate intentionally for forensic continuity — they are NOT pruned automatically. Periodic ops cleanup (annual) may `DELETE` rows older than the legal retention window.
 
+### Importing the cashiers of a WebCheck register (parallel run, migration)
+
+On the parallel run and at migration the gateway works with the **same** cashier keys and passwords as the shop's WebCheck (operator decision 2026-12-15). Run on the shop's PC, for each register that is moved (only the registers named — never "all of them"):
+
+```
+prro admin import-webcheck-operators --config <cfg> --fn <gateway register> \
+    --webcheck-dir "<My Documents>\WebCheck" --webcheck-fn <register number in WebCheck> \
+    [--only-inn <tax number> ...] [--dry-run]
+```
+
+**What it reads — nothing else.** ONE file: `<webcheck-dir>\DB\<webcheck-fn>.db` (the name WebCheck gives a register's database), opened read-only and immutable — no lock, no journal, nothing created beside it, so WebCheck may stay open. ONE statement: `SELECT OPERATORNAME, KEYPATH, KEYPASS, INN FROM OPERATORS`. It never reads another table (`backuplog` repeats the passwords inside SQL text), another register's database, the test-server copy `<register>_TS.db`, WebCheck's settings, and it never lists the folder. `KEYPASS` is WebCheck's reversible obfuscation of the password (not plain text); the command undoes it in memory (a value not in that form is taken as written).
+
+**What it does, per cashier.** The key file must exist and open with WebCheck's password (the service's own loader; a key file without its certificate gets it from the CA once and saved beside the key, as with `add-operator`), must be valid now, and — when its certificate names a tax number — must be issued to that cashier. Then he is registered exactly as by `add-operator` (same audit rows, defaults bootstrap, the first one on a register becomes its primary, the password stored the same way). A cashier already on the register with the same key is left as is: re-running the import changes nothing. One that cannot be imported is **skipped** with the reason (key file missing, does not open, expired, another person's certificate, on the gateway with another key, no password in WebCheck) — the others go on. Rows whose `INN` is `R<tax number>` are WebCheck's deferred ("Відкладений ключ") renewed keys: never imported; a line names them (when WebCheck has switched to the new key, give it to the gateway with `renew-operator-key`). `--only-inn` (repeatable) limits the import to those cashiers; the others are listed as "left out".
+
+**What it prints.** One line per cashier: `imported` / `would import` / `already` / `skipped` / `left out`, the name, the **last 4 digits** of the tax number, the reason; then the counts. Never a password, never a key path (only "key file exists / missing"). Audit: add-operator's own rows per registered cashier, then one `ADMIN_OPERATORS_IMPORTED_FROM_WEBCHECK` (WebCheck register, counts, each cashier's outcome by the last 4 digits; no names, paths or passwords). `--dry-run` does the same reads and checks, writes nothing (no audit row, no certificate saved, no CA asked) and says what would be done.
+
+**Exit codes.** 0 — at least one cashier of the request is on the register (imported or already there); 65 — nobody could be imported. Refused before anything is read from WebCheck or written: `--webcheck-fn` not digits (64); `--fn` not on the gateway — `add-fn` first (64); `--fn` is a **production** register and `--webcheck-fn` is another number (64 — a production register's cashiers are the ones registered for it at the tax service, so they come only from the same register); no `<webcheck-fn>.db` in `<webcheck-dir>\DB` (66 — the message names the register and the folder, nothing else found there); no `OPERATORS` table or an unreadable file (65).
+
+**Where it runs.** With the service stopped (it takes the process lock and migrates the gateway database, as `add-operator`) or beside the running service (no migration, same schema version required; the service picks the new cashiers up within seconds).
+
 ### Secure DB directory permissions (HIGH-AUDIT-01 supplemental)
 
 `chmod 0o600` on `secure.db` + `secure.db-wal` + `secure.db-shm` prevents reading the cashier-key obfuscated BLOB by other local users.  **However**, write permissions on the *containing directory* allow any user with directory write access to **delete, rename, or truncate** the file regardless of its mode.  This is a Unix filesystem semantic, not a chmod bug.
