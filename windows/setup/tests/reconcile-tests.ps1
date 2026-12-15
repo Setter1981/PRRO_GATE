@@ -99,7 +99,33 @@ $log = Join-Path $work 'stub.log'
 $env:PRRO_RIG_DATA = $data
 $env:PRRO_WEBCHECK_TEE_SPOOL = $spool
 $env:PRRO_STUB_LOG = $log
-[Console]::OutputEncoding = $utf8
+
+# Run a program as the window would: the console left in its own code page (as on a register
+# PC — never switched to UTF-8 here, or a re-encoding would go unseen), standard output taken
+# as bytes, never decoded by PowerShell; `input` on standard input (for `pause`). Returns the
+# output read as UTF-8.
+function Invoke-Raw([string]$file, [string]$arguments, [string]$in = '') {
+    $info = New-Object System.Diagnostics.ProcessStartInfo
+    $info.FileName = $file
+    $info.Arguments = $arguments
+    $info.UseShellExecute = $false
+    $info.WorkingDirectory = $work
+    $info.RedirectStandardOutput = $true
+    $info.RedirectStandardInput = $true
+    $p = [System.Diagnostics.Process]::Start($info)
+    $p.StandardInput.Write($in)
+    $p.StandardInput.Close()
+    $buffer = New-Object System.IO.MemoryStream
+    $p.StandardOutput.BaseStream.CopyTo($buffer)
+    $p.WaitForExit()
+    return $utf8.GetString($buffer.ToArray())
+}
+
+function Invoke-Kit([string]$action, [string]$reconcileArgs = '') {
+    $arguments = '-NoProfile -ExecutionPolicy Bypass -File "' + $rehearsal + '" -Action ' + $action
+    if ($reconcileArgs) { $arguments += ' -ReconcileArgs "' + $reconcileArgs + '"' }
+    return Invoke-Raw 'powershell.exe' $arguments
+}
 
 # The runs the stub recorded since the last call, each as its list of arguments.
 function Get-Runs {
@@ -126,7 +152,7 @@ $rehearsal = Join-Path $kit 'rehearsal.ps1'
 $word = -join [char[]](0x417, 0x432, 0x456, 0x440, 0x43a, 0x430)
 
 Write-Host 'rehearsal.ps1 -Action Reconcile, one pair'
-$out = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $rehearsal -Action Reconcile -ReconcileArgs '--date 2026-12-07 4000000003=4000000004') -join "`n"
+$out = Invoke-Kit 'Reconcile' '--date 2026-12-07 4000000003=4000000004'
 $runs = Get-Runs
 Check 'the mirror ran once' ($runs.Count -eq 1) "($($runs.Count) runs)"
 if ($runs.Count -ge 1) {
@@ -136,7 +162,7 @@ if ($runs.Count -ge 1) {
 Check 'the Ukrainian report arrives as UTF-8' ($out.Contains("$word Z: EQUAL")) "got: $out"
 
 Write-Host 'rehearsal.ps1 -Action Reconcile, no pair'
-& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $rehearsal -Action Reconcile -ReconcileArgs '--last' | Out-Null
+Invoke-Kit 'Reconcile' '--last' | Out-Null
 $runs = Get-Runs
 Check 'one run per register of the mapping' ($runs.Count -eq 2) "($($runs.Count) runs)"
 if ($runs.Count -eq 2) {
@@ -145,7 +171,7 @@ if ($runs.Count -eq 2) {
 }
 
 Write-Host 'reconcile.cmd'
-$out = ('x' | & cmd.exe /c (Join-Path $kit 'reconcile.cmd') --date 2026-12-07 4000000001=4000000002) -join "`n"
+$out = Invoke-Raw 'cmd.exe' ('/c ""' + (Join-Path $kit 'reconcile.cmd') + '" --date 2026-12-07 4000000001=4000000002"') "x`r`n"
 $runs = Get-Runs
 Check 'the mirror ran once' ($runs.Count -eq 1) "($($runs.Count) runs) $out"
 if ($runs.Count -ge 1) {
@@ -155,7 +181,7 @@ if ($runs.Count -ge 1) {
 Check 'the Ukrainian report arrives as UTF-8 through cmd.exe too' ($out.Contains("$word Z: EQUAL")) "got: $out"
 
 Write-Host 'rehearsal.ps1 -Action MirrorStart'
-& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $rehearsal -Action MirrorStart | Out-Null
+Invoke-Kit 'MirrorStart' | Out-Null
 $runs = Get-Runs
 Check 'the mirror ran once' ($runs.Count -eq 1) "($($runs.Count) runs)"
 if ($runs.Count -ge 1) {
