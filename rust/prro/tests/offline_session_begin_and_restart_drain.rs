@@ -1019,16 +1019,23 @@ async fn set_doc(app: &App, idem: &str, state: &str, sfn: Option<&str>, kvt1_at:
     .unwrap();
 }
 
-/// The offline fiscal number (`offline_dps_code`) and business time of the document of `idem`.
+/// The offline fiscal number (`offline_dps_code`) and business time of the document of `idem`,
+/// the time as an answer shows it: `YYYY-MM-DD HH:MM:SS`, UTC (stored RFC 3339).
 async fn offline_identity(app: &App, idem: &str) -> (String, String) {
-    sqlx::query_as(
+    let (number, business_ts): (String, String) = sqlx::query_as(
         "SELECT d.offline_dps_code, d.business_ts FROM fiscal_documents d \
          JOIN ingress_inbox i ON i.request_id = d.request_id WHERE i.idempotency_key = ?",
     )
     .bind(idem)
     .fetch_one(app.db())
     .await
-    .unwrap()
+    .unwrap();
+    let answered = chrono::DateTime::parse_from_rfc3339(&business_ts)
+        .expect("business_ts is RFC 3339")
+        .with_timezone(&chrono::Utc)
+        .format("%Y-%m-%d %H:%M:%S")
+        .to_string();
+    (number, answered)
 }
 
 async fn inbox_status(app: &App, idem: &str) -> String {
