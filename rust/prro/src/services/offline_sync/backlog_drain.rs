@@ -3043,6 +3043,9 @@ async fn mint_session_end_prepared(
                 }) => Some((backend, transport)),
                 _ => {
                     sqlx::query_as::<_, (String, String)>(
+                        // ordering-justified: `ux_fd_fn_lnd(fiscal_number, lnd)` is UNIQUE and
+                        // this query is scoped to one `fiscal_number`, so `lnd` breaks every tie
+                        // — a total order (the newest document is the one with the highest lnd).
                         "SELECT backend_profile_id, transport_profile_id FROM fiscal_documents \
                          WHERE fiscal_number = ? ORDER BY lnd DESC LIMIT 1",
                     )
