@@ -170,3 +170,9 @@ prro/src/db/repositories/delivery_reservation.rs:677:9: replace ResendPermit::do
 prro/src/transports/dps/doc_summary.rs:80:13: replace < with <= in parse_attrs
 prro/src/services/cash_ledger.rs:183:46: replace > with >= in aggregate_shift_cash
 prro/src/services/cash_ledger.rs:340:46: replace > with >= in aggregate_shift_cash_tx
+prro/src/db/repositories/fiscal_documents.rs:1005:20: replace match guard o.state == DocState::Aborted with true in terminal_outcome_by_request_id
+prro/src/services/write_path/inline.rs:1995:24: replace match guard outcome.document_state == DocState::OfflineLocalAck with false in reissue_never_left
+prro/src/services/write_path/inline.rs:1995:24: replace match guard outcome.document_state == DocState::OfflineLocalAck with true in reissue_never_left
+prro/src/services/write_path/inline.rs:1995:47: replace == with != in reissue_never_left
+prro/src/services/write_path/inline.rs:2084:8: delete ! in close_reissued
+prro/src/services/write_path/stage_send.rs:2033:36: replace match guard never_left_evidence with true in run_one_attempt

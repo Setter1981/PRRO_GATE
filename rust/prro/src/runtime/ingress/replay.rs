@@ -64,7 +64,7 @@ pub(crate) fn is_accepted(state: DocState) -> bool {
 /// The states an offline-issued doc passes through in the drain AFTER
 /// `OFFLINE_LOCAL_ACK` (ACK excluded — accepted): the send intent, the wire
 /// reply, the two confirmations, and a transient hold for retry.
-fn is_offline_drain_state(state: DocState) -> bool {
+pub(crate) fn is_offline_drain_state(state: DocState) -> bool {
     matches!(
         state,
         DocState::Sending
@@ -223,8 +223,11 @@ pub async fn resolve_replay(
     // completed, there) and that the drain is now sending / confirming / holding
     // for retry.  Read only for that shape (one extra `fiscal_documents` read).
     let issued_offline_in_drain = match &fd {
+        // `o` is the request's answer — for a request whose send never left, its offline
+        // re-issue (the redirect in `terminal_outcome_by_request_id`), whose own row says how
+        // it was issued.
         Some(o) if replayed.status == "DONE" && is_offline_drain_state(o.state) => {
-            is_offline_origin(main_pool, &replayed.request_id).await?
+            o.issued_offline || is_offline_origin(main_pool, &replayed.request_id).await?
         }
         _ => false,
     };

@@ -1,0 +1,4 @@
+test-support	prro	prro::tn_vat_payer_number	with_a_vat_number_every_document_kind_carries_it_and_the_print_shows_it	false
+test-support	prro	prro::tn_vat_payer_number	with_a_vat_number_the_code_request_carries_it	false
+test-support	prro	prro::tn_vat_payer_number	with_a_vat_number_the_operators_code_request_takes_it	false
+test-support	prro	prro::tn_vat_payer_number	without_a_vat_number_the_header_carries_the_tax_number_as_before	false

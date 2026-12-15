@@ -937,6 +937,25 @@ pub async fn boundary_issued(ctx: &FuzzCtx, session_hex: &str, end: bool) -> boo
     n > 0
 }
 
+/// After a fault re-sync: the model's boundary flags re-read PER SESSION ([`boundary_issued`] for
+/// the session production opened last), over the frozen `RefModel::adopt_fault_deferred`'s
+/// register-wide read ("any BEGIN / END of the register" — the pre-#457 per-register identity).
+///
+/// Production's BEGIN probe is the active session's own (`inline.rs` `session_begin_state_tx`,
+/// keyed on the per-session `begin_request_id`): a previous session's issued BEGIN is never this
+/// session's, so the next offline document of a register that went offline again mints a BEGIN.
+/// Every fault re-sync of a slice-3 model goes through here — the acting register's (`s3_step`),
+/// every bystander's in the multi-register driver (fuzzer find 2026-12-14, seed
+/// `cc 95a1a950…4565`: a bystander re-grounded by the frozen read alone took the first session's
+/// BEGIN for its second session's and predicted no BEGIN at the next sale), and the reality
+/// lane's drain halt.
+pub async fn resync_session_boundaries(ctx: &FuzzCtx, model: &mut RefModel, s3: &S3Model) {
+    if let Some(hex) = s3.session_hex.as_deref() {
+        model.session_has_begin = boundary_issued(ctx, hex, false).await;
+        model.session_has_end = boundary_issued(ctx, hex, true).await;
+    }
+}
+
 /// The identity oracle: every BEGIN / END row a step minted carries THE identity the model
 /// derives for the session that was active when it was minted.
 pub fn check_new_boundaries(
