@@ -183,10 +183,10 @@ async fn register_view(st: &AdminUiState, cfg: FnConfig) -> Result<RegisterView,
         .and_then(|live| key_valid_to_in(live, &fiscal_number));
     let status =
         match build_status_at(main, &fiscal_number, key_valid_to, st.inner.clock.as_ref()).await {
-        Ok(s) => Some(s),
-        Err(StatusBuildError::NoNodeState) => None,
-        Err(StatusBuildError::Read { what, err }) => return Err(internal_error(what, &err)),
-    };
+            Ok(s) => Some(s),
+            Err(StatusBuildError::NoNodeState) => None,
+            Err(StatusBuildError::Read { what, err }) => return Err(internal_error(what, &err)),
+        };
     let shift = register_views::current_shift_opening(main, &fiscal_number)
         .await
         .map_err(|e| internal_error("shift_opening", &e))?;
