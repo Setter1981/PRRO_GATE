@@ -37,11 +37,17 @@ use prro::operator_actions::{self, ActionOutcome, ActionReport};
 use prro::services::reconciliation::adopt::{
     AdoptOptions, Adopted, CheckOutcome, DroppedCodes, DryRun, DryRunVerdict, History, TaxService,
 };
+use prro::runtime::ingress::seam::{FiscalError, FiscalOutcome};
 use prro::services::reconciliation::{ReconciliationRuntime, RuntimeView};
 use prro::services::write_path::inline;
 use prro::services::write_path::stage_sign::SigningContext;
-use prro::transports::dps::dto::{CheckAck, CheckSignBlob, OfflineCodesResponse, StatusSnapshot};
+use prro::transports::dps::channel::DpsChannel;
+use prro::transports::dps::dto::{
+    CheckAck, CheckEnvelope, CheckSignBlob, OfflineCodesResponse, RroInfo, StatusSnapshot,
+};
 use prro::transports::dps::error::DpsError;
+use prro::transports::dps::raw_reply::RawSendObservation;
+use prro::transports::dps::GrpcDpsChannel;
 use prro::App;
 use prro_crypto::cms::{CmsBuildOptions, CmsProfile, CmsSigner, RawSigner, SignerError};
 
@@ -367,6 +373,38 @@ impl Stand {
     /// One document through the real write path, the tax service answering `sfn` (the peer
     /// may override with a derived `-12`), its `lastChk` confirming it.
     async fn accepted(&self, operation: &str, sfn: &str) {
+        let row = self.request(operation).await;
+        self.dps.push_send(Ok(ack(sfn, vec![])));
+        self.dps.push_last(Ok(ack(sfn, vec![0xDE; 64])));
+        let outcome = self
+            .run_on(self.dps.as_ref(), &row)
+            .await
+            .unwrap_or_else(|e| panic!("{operation} must be accepted: {e:?}"));
+        assert_eq!(outcome.document_state, DocState::Ack, "{operation} → ACK");
+    }
+
+    /// `row` through the real write path on `dps`, under the register's write lease.
+    async fn run_on(
+        &self,
+        dps: &dyn DpsChannel,
+        row: &InboxRow,
+    ) -> Result<FiscalOutcome, FiscalError> {
+        let guard = self.app.acquire_fn_gate(FN).await;
+        inline::run(
+            self.pool(),
+            self.app.db_secure(),
+            dps,
+            &signing_ctx(),
+            &fn_sign(),
+            &guard,
+            row,
+            prro::services::time_budget::system_gate(),
+        )
+        .await
+    }
+
+    /// A request of `operation` in the inbox, as the ingress puts it there: its row.
+    async fn request(&self, operation: &str) -> InboxRow {
         let (payload, total) = match operation {
             "SHIFT_OPEN" => (r#"{"opening_sum_kop":0}"#, None),
             "SELL" => (SELL_PAYLOAD, Some(15000)),
@@ -397,7 +435,7 @@ impl Stand {
         )
         .await
         .unwrap();
-        let row = InboxRow {
+        InboxRow {
             request_id,
             fiscal_number: FN.into(),
             protocol: Protocol::Rest,
@@ -412,23 +450,7 @@ impl Stand {
             driver_id: Some("drv-test".into()),
             business_ts: Some(ts.into()),
             total_sum_kop: total,
-        };
-        self.dps.push_send(Ok(ack(sfn, vec![])));
-        self.dps.push_last(Ok(ack(sfn, vec![0xDE; 64])));
-        let guard = self.app.acquire_fn_gate(FN).await;
-        let outcome = inline::run(
-            self.pool(),
-            self.app.db_secure(),
-            self.dps.as_ref(),
-            &signing_ctx(),
-            &fn_sign(),
-            &guard,
-            &row,
-            prro::services::time_budget::system_gate(),
-        )
-        .await
-        .unwrap_or_else(|e| panic!("{operation} must be accepted: {e:?}"));
-        assert_eq!(outcome.document_state, DocState::Ack, "{operation} → ACK");
+        }
     }
 
     // ── reads ──
@@ -1413,4 +1435,320 @@ async fn a_first_adoption_drops_no_offline_code() {
     let p = &stand.rows("REGISTER_ADOPTED_FROM_TAX_SERVICE").await[0].2;
     assert!(p["offline_codes_dropped"].is_null(), "{p}");
     assert_eq!(p["with_history"], false);
+}
+
+// ═══════════════════════════ a send that never left (#525) ═══════════════════════════
+
+/// A port nothing listens on (bound, never listening, held until the process exits).
+async fn closed_port() -> std::net::SocketAddr {
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.set_reuseaddr(true).unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let addr = socket.local_addr().unwrap();
+    std::mem::forget(socket);
+    addr
+}
+
+/// The register's link cut: a send goes to a port nothing listens on, through the REAL gRPC
+/// channel — the never-left evidence (`NoResponse{LocalHandshakeFailure}`) is the transport's
+/// own; every other question is the stand's scripted tax service.
+struct CutLink {
+    dps: Arc<ScriptedDps>,
+    wire: GrpcDpsChannel,
+}
+
+#[async_trait]
+impl DpsChannel for CutLink {
+    async fn send_chk(&self, e: CheckEnvelope) -> Result<CheckAck, DpsError> {
+        self.wire.send_chk(e).await
+    }
+    async fn send_chk_observed(
+        &self,
+        e: CheckEnvelope,
+    ) -> (Result<CheckAck, DpsError>, RawSendObservation) {
+        self.wire.send_chk_observed(e).await
+    }
+    async fn last_chk(&self, s: &CheckSignBlob) -> Result<CheckAck, DpsError> {
+        self.dps.last_chk(s).await
+    }
+    async fn ping(&self, e: CheckEnvelope) -> Result<CheckAck, DpsError> {
+        self.dps.ping(e).await
+    }
+    async fn status_rro(&self, s: &CheckSignBlob) -> Result<StatusSnapshot, DpsError> {
+        self.dps.status_rro(s).await
+    }
+    async fn info_rro(&self, s: &CheckSignBlob) -> Result<RroInfo, DpsError> {
+        self.dps.info_rro(s).await
+    }
+    async fn ask_offline_codes(&self, e: CheckEnvelope) -> Result<OfflineCodesResponse, DpsError> {
+        self.dps.ask_offline_codes(e).await
+    }
+}
+
+/// The tax service answering again, for the return online and the drain: every document taken
+/// (`SFN-D0`, `SFN-D1`, …) through the stand's scripted tax service — so its peer sees each one
+/// — `lastChk` the last one taken, the register online there.
+struct Answering {
+    dps: Arc<ScriptedDps>,
+    taken: AtomicUsize,
+    last: std::sync::Mutex<Option<String>>,
+}
+
+#[async_trait]
+impl DpsChannel for Answering {
+    async fn send_chk(&self, e: CheckEnvelope) -> Result<CheckAck, DpsError> {
+        let id = format!("SFN-D{}", self.taken.fetch_add(1, Ordering::SeqCst));
+        self.dps.push_send(Ok(ack(&id, vec![])));
+        let reply = self.dps.send_chk(e).await;
+        if let Ok(a) = &reply {
+            *self.last.lock().unwrap() = Some(a.id.clone());
+        }
+        reply
+    }
+    async fn send_chk_observed(
+        &self,
+        e: CheckEnvelope,
+    ) -> (Result<CheckAck, DpsError>, RawSendObservation) {
+        prro::transports::dps::dto::scripted_observation(self.send_chk(e).await)
+    }
+    async fn last_chk(&self, _: &CheckSignBlob) -> Result<CheckAck, DpsError> {
+        match self.last.lock().unwrap().clone() {
+            Some(id) => Ok(ack(&id, vec![0xDE; 64])),
+            None => Err(DpsError::NotFound),
+        }
+    }
+    async fn ping(&self, _: CheckEnvelope) -> Result<CheckAck, DpsError> {
+        Err(DpsError::Transport("ping is not exercised here".into()))
+    }
+    async fn status_rro(&self, _: &CheckSignBlob) -> Result<StatusSnapshot, DpsError> {
+        Ok(status(true, true))
+    }
+    async fn info_rro(&self, _: &CheckSignBlob) -> Result<RroInfo, DpsError> {
+        Err(DpsError::Transport("no operator list here".into()))
+    }
+    async fn ask_offline_codes(&self, _: CheckEnvelope) -> Result<OfflineCodesResponse, DpsError> {
+        Err(DpsError::Transport("no code request here".into()))
+    }
+}
+
+impl Stand {
+    async fn cut_link(&self) -> CutLink {
+        let closed = closed_port().await;
+        CutLink {
+            dps: Arc::clone(&self.dps),
+            wire: GrpcDpsChannel::connect_lazy(&format!("http://{closed}"), Duration::from_secs(5))
+                .unwrap(),
+        }
+    }
+
+    /// The state of the document of `request_id`.
+    async fn doc_state(&self, request_id: &[u8; 16]) -> Option<String> {
+        sqlx::query_scalar("SELECT state FROM fiscal_documents WHERE request_id = ?")
+            .bind(&request_id[..])
+            .fetch_optional(self.pool())
+            .await
+            .unwrap()
+    }
+
+    /// The tax service answers again: the return-online probe, then the drain and the online
+    /// convergence as the supervisor runs them, until the register is `ONLINE`.
+    async fn back_online(&self) {
+        let answering = Answering {
+            dps: Arc::clone(&self.dps),
+            taken: AtomicUsize::new(0),
+            last: std::sync::Mutex::new(None),
+        };
+        let (ctx, fs) = (signing_ctx(), fn_sign());
+        prro::services::offline_sync::return_online_probe::run_tick_for_fn(
+            self.pool(),
+            &answering,
+            FN,
+            &fs,
+        )
+        .await
+        .expect("probe tick");
+        let view = RuntimeView {
+            dps: &answering,
+            signing_ctx: &ctx,
+            fn_sign: &fs,
+        };
+        for tick in 0..3 {
+            self.app
+                .drain_offline_backlog_scheduled(FN, &view)
+                .await
+                .unwrap_or_else(|e| panic!("drain tick {tick}: {e:?}"));
+            self.app
+                .converge_online_for_fn(FN, &view)
+                .await
+                .unwrap_or_else(|e| panic!("convergence tick {tick}: {e:?}"));
+            if self.node().await.0 == "ONLINE" {
+                break;
+            }
+        }
+        assert_eq!(self.node().await.0, "ONLINE", "back online");
+    }
+}
+
+/// #525 and the settled check: a sale whose send never left (`SENDING → ABORTED`, the register
+/// not stopped) and its offline re-issue under the derived request id, then delivered and
+/// acknowledged, the shift closed — the register is settled: an `ABORTED` document is a terminal
+/// non-issued artifact, not "in flight" and not "manual reconciliation". After the other
+/// program's Z it is re-adopted like any other; the history here is kept.
+#[tokio::test]
+async fn an_aborted_never_left_sale_and_its_drained_reissue_are_settled() {
+    let stand = fresh_register().await;
+    stand.store_codes(batch(1, 5)).await;
+    stand.accepted("SHIFT_OPEN", "SFN-H1").await;
+
+    // The link cut: the sale never leaves; aborted, and the same request issued offline.
+    let sale = stand.request("SELL").await;
+    let outcome = stand
+        .run_on(&stand.cut_link().await, &sale)
+        .await
+        .expect("the same request is issued offline");
+    assert_eq!(outcome.document_state, DocState::OfflineLocalAck);
+    assert_eq!(
+        stand.doc_state(&sale.request_id).await.as_deref(),
+        Some("ABORTED")
+    );
+    assert_eq!(stand.rows("SEND_NEVER_LEFT_REISSUED").await.len(), 1);
+    assert_eq!(stand.node().await.0, "OFFLINE");
+
+    // The link back: delivered, acknowledged; the shift closed online.
+    stand.back_online().await;
+    stand.accepted("Z_REPORT", "SFN-H3").await;
+    let docs = stand.docs().await;
+    let states: Vec<&str> = docs.iter().map(|d| d.1.as_str()).collect();
+    assert_eq!(
+        states.iter().filter(|s| **s == "ABORTED").count(),
+        1,
+        "{states:?}"
+    );
+    assert!(
+        states.iter().all(|s| *s == "ABORTED" || *s == "ACK"),
+        "all delivered and acknowledged: {states:?}"
+    );
+    let reissued: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM fiscal_documents WHERE fiscal_number = ? AND doc_type = 'SELL' \
+         AND offline_fiscal_no IS NOT NULL AND state = 'ACK'",
+    )
+    .bind(FN)
+    .fetch_one(stand.pool())
+    .await
+    .unwrap();
+    assert_eq!(reissued, 1, "the re-issue delivered");
+    let (mode, shift_state, _, _) = stand.node().await;
+    assert_eq!((mode.as_str(), shift_state.as_str()), ("ONLINE", "CLOSED"));
+    stand.scan_clean("settled").await;
+
+    // The other program works; the start blocks.
+    let foreign = other_z(3);
+    stand.history(FOREIGN_ID, &foreign);
+    stand.last_chk_answers_latest();
+    stand.start().await;
+    assert_eq!(stand.node().await.0, "BLOCKED");
+
+    // Settled: the dry run would adopt, every local condition holds.
+    stand.answers(false, true);
+    let report = stand.dry_run(true).await;
+    assert_eq!(report.verdict, DryRunVerdict::WouldAdopt, "{report:#?}");
+    let issued = (docs.len() - 1) as i64;
+    ok_with(
+        &report,
+        "documents",
+        &format!("{} here, {issued} issued, none in flight", docs.len()),
+    );
+    ok_with(&report, "offline backlog (here)", "none");
+    ok_with(&report, "manual reconciliation (here)", "none");
+    ok_with(&report, "delivery", "none");
+
+    stand.answers(false, true);
+    let (adopted, _) = stand.adopted(None).await;
+    assert_eq!(adopted.adopted_seed, sha(&foreign));
+    assert!(adopted.block_lifted);
+    assert_eq!(adopted.history.map(|h| h.issued), Some(issued));
+    assert_eq!(stand.node().await.0, "ONLINE");
+    assert_eq!(stand.docs().await, docs, "the history here untouched");
+    stand.scan_clean("after the re-adoption").await;
+
+    // The next shift chains from the tax service's tip.
+    stand.accepted("SHIFT_OPEN", "SFN-N1").await;
+    assert_eq!(
+        stand.docs().await.last().unwrap().2.as_deref(),
+        Some(&sha(&foreign)[..])
+    );
+    stand.scan_clean("after the shift open").await;
+}
+
+/// After a re-adoption the register has no unused offline code (they were dropped): it opens a
+/// shift online and sells; a send that never leaves cannot take it offline — refused with the
+/// existing "no offline codes" reason (`AUTO_GO_OFFLINE_NOT_ENTERED`, `NO_OFFLINE_CODES`), the
+/// register stays ONLINE and sells on — until codes are requested: then the same failure takes
+/// it offline and the sale is issued offline.
+#[tokio::test]
+async fn after_a_readoption_it_sells_online_and_goes_offline_only_once_codes_are_requested() {
+    use prro::services::offline_sync::offline_code_replenish::{
+        OfflineCodeReplenishService, RequestedBy,
+    };
+    let (stand, _, _, _) = blocked_with_98_unused_codes().await;
+    stand.answers(false, true);
+    let (adopted, _) = stand.adopted(None).await;
+    assert_eq!(adopted.offline_codes_dropped.map(|d| d.count), Some(98));
+    assert_eq!(stand.free_codes().await, 0);
+
+    // Online: a shift opens, a sale is accepted.
+    stand.accepted("SHIFT_OPEN", "SFN-N1").await;
+    stand.accepted("SELL", "SFN-N2").await;
+
+    // The link cut, no offline code: not taken offline.
+    let cut = stand.cut_link().await;
+    let sale = stand.request("SELL").await;
+    let refused = stand.run_on(&cut, &sale).await;
+    assert!(
+        matches!(&refused, Err(FiscalError::OfflineRefused { code, .. }) if *code == "DPS_UNREACHABLE"),
+        "{refused:?}"
+    );
+    let not_entered = stand.rows("AUTO_GO_OFFLINE_NOT_ENTERED").await;
+    assert_eq!(not_entered.len(), 1, "{not_entered:?}");
+    assert_eq!(not_entered[0].2["why"], "NO_OFFLINE_CODES");
+    assert_eq!(not_entered[0].2["trigger"], "SEND_NEVER_LEFT");
+    assert_eq!(
+        stand.doc_state(&sale.request_id).await.as_deref(),
+        Some("ABORTED")
+    );
+    assert_eq!(stand.node().await.0, "ONLINE", "neither stopped nor offline");
+    stand.accepted("SELL", "SFN-N3").await;
+    stand.scan_clean("refused offline, selling on").await;
+
+    // Codes requested: the same failure now takes the register offline.
+    stand.dps.push_ask_codes(Ok(OfflineCodesResponse {
+        codes: batch(201, 205),
+    }));
+    OfflineCodeReplenishService::replenish_signed_by(
+        &stand.app,
+        stand.dps.as_ref(),
+        &signing_ctx(),
+        FN,
+        TN,
+        1,
+        5,
+        RequestedBy::Operator,
+    )
+    .await
+    .expect("the code request is accepted");
+    assert_eq!(stand.free_codes().await, 5);
+    let sale = stand.request("SELL").await;
+    let outcome = stand
+        .run_on(&cut, &sale)
+        .await
+        .expect("the same request is issued offline");
+    assert_eq!(outcome.document_state, DocState::OfflineLocalAck);
+    assert_eq!(stand.node().await.0, "OFFLINE");
+    assert_eq!(stand.rows("SEND_NEVER_LEFT_REISSUED").await.len(), 1);
+    assert_eq!(
+        stand.rows("AUTO_GO_OFFLINE_NOT_ENTERED").await.len(),
+        1,
+        "not refused again"
+    );
+    stand.scan_clean("offline after the code request").await;
 }
