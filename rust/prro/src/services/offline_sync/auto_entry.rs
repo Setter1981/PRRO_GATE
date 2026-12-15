@@ -309,16 +309,20 @@ pub async fn enter(
     }
 }
 
-/// How many unused offline codes the register has — the ONE count of "may it go offline for want
-/// of codes", asked by this automatic entry and by the operator's go-offline
-/// (`admin::refuse_go_offline_without_codes`).
+/// How many offline codes the register has that its offline documents can take — the ONE count
+/// of "may it go offline for want of codes", asked by this automatic entry and by the operator's
+/// go-offline (`admin::refuse_go_offline_without_codes`). The very codes the session's BEGIN
+/// takes: built from the selection's own condition (`offline_sessions::USABLE_CODE`), so an
+/// ordinal-only code `seed-codes` wrote (no `dps_code`, which the BEGIN cannot take) does not
+/// count.
 pub(crate) async fn unused_offline_codes(
     pool: &SqlitePool,
     fiscal_number: &str,
 ) -> sqlx::Result<i64> {
-    sqlx::query_scalar(
-        "SELECT COUNT(*) FROM offline_codes WHERE fiscal_number = ? AND consumed_at IS NULL",
-    )
+    sqlx::query_scalar(&format!(
+        "SELECT COUNT(*) FROM offline_codes WHERE fiscal_number = ? AND {}",
+        crate::db::repositories::offline_sessions::USABLE_CODE
+    ))
     .bind(fiscal_number)
     .fetch_one(pool)
     .await

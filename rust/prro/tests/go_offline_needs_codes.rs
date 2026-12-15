@@ -75,6 +75,15 @@ async fn the_command_line_refuses_go_offline_with_no_offline_code() {
         "nothing was written"
     );
 
+    // Ordinal-only codes (`prro admin seed-codes`, no `dps_code`) are not codes the session's
+    // BEGIN can take: still refused.
+    prro::admin::seed_offline_codes(&stand.pool, FN, 1, 3, "drill")
+        .await
+        .expect("seed-codes");
+    let report = run_command(&stand.config_path, go_offline(), None).await;
+    assert_eq!(report.exit_code, 64, "{report:?}");
+    assert_eq!(state(&stand.pool).await, ("ONLINE".to_string(), 0, 0, 0));
+
     seed_one_code(&stand.pool).await;
     let report = run_command(&stand.config_path, go_offline(), None).await;
     assert_eq!(report.exit_code, 0, "{report:?}");

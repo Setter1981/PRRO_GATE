@@ -1264,7 +1264,8 @@ pub(crate) async fn refuse_go_offline_without_codes(
     fiscal_number: &str,
     reason: &str,
 ) -> Result<(), AdminError> {
-    if reason.trim().is_empty() || read_mode(pool, fiscal_number).await.ok().as_deref() != Some("ONLINE")
+    if reason.trim().is_empty()
+        || read_mode(pool, fiscal_number).await.ok().as_deref() != Some("ONLINE")
     {
         return Ok(());
     }
