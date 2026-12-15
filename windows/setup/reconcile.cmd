@@ -6,5 +6,5 @@ rem
 rem Usage:   reconcile.cmd [--date YYYY-MM-DD or --last] [register in 1C=test register]
 rem Example: reconcile.cmd --date 2026-12-17 4001252340=4001601370
 rem Without a date: the last day of the recording. Without a pair: every pair of mapping.cmd.
-powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0rehearsal.ps1" -Action Reconcile -Arguments "%*"
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0rehearsal.ps1" -Action Reconcile -ReconcileArgs "%*"
 pause

@@ -23,7 +23,7 @@
     AutostartOff   отменяет автозапуск.
     Journal        счётчики журнала сравнения (только числа).
     Reconcile      сверка смен: Z-отчёт WebCheck (из записи) рядом с Z шлюза, строка за
-                   строкой, итог EQUAL / DIFFERS (только числа). -Arguments: «--date ГГГГ-ММ-ДД»
+                   строкой, итог EQUAL / DIFFERS (только числа). -ReconcileArgs: «--date ГГГГ-ММ-ДД»
                    или «--last» и пары «касса 1С=касса шлюза»; без пар — все кассы соответствий.
     Status         что настроено и что сейчас работает.
 
@@ -40,10 +40,6 @@ param(
     [ValidateSet('GatewaySetup', 'GatewayAddRegister', 'GatewayStart', 'GatewayServiceOn', 'GatewayServiceOff', 'MirrorStart', 'AutostartOn', 'AutostartOff', 'Journal', 'Reconcile', 'Status')]
     [string]$Action,
 
-    # Reconcile: what reconcile.cmd was given, as one string (cmd.exe splits %1 at «=», and
-    # PowerShell would take «--last» for a parameter of its own).
-    [string]$Arguments = '',
-
     # GatewaySetup без вопросов (для проверки комплекта): все номера параметрами.
     [string]$GatewayFn = '',
     [string]$TaxNumber = '',
@@ -54,7 +50,13 @@ param(
     [string]$KeyPath = '',
     [int]$Port = 18080,
     # Не заводить кассира (ключ) — только касса и база.
-    [switch]$SkipOperator
+    [switch]$SkipOperator,
+
+    # Reconcile: what reconcile.cmd was given, as one string (cmd.exe splits %1 at «=», and
+    # PowerShell would take «--last» for a parameter of its own). Not named «Arguments»:
+    # PowerShell names ignore case, and the actions' own $arguments arrays would become this
+    # typed string.
+    [string]$ReconcileArgs = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -474,7 +476,7 @@ auto_enter_on_unreachable = true
         $settings = Read-Settings
         if (-not (Test-Path -LiteralPath $Spool)) { Fail "Нет папки записи прослойки: $Spool. Прослойка установлена (setup.cmd)?" }
         $registers = @((Get-RigMapping $settings).registers)
-        $given = @($Arguments -split '\s+' | Where-Object { $_ })
+        $given = @($ReconcileArgs -split '\s+' | Where-Object { $_ })
         $pairs = @($given | Where-Object { $_ -like '*=*' })
         $options = @($given | Where-Object { $_ -notlike '*=*' })
         if ($pairs.Count -eq 0) { $pairs = @($registers | ForEach-Object { "$($_.webcheck)=$($_.gateway)" }) }
