@@ -36,13 +36,18 @@
 //! **Change** (`РЕШТА`) is the stored `rm` of the cash leg it was given from (the signed
 //! `<M RM>`); that leg's line shows what was handed over (`<M SM>`).
 //!
+//! **Report excise.** A Z / X / period report prints an excise row per tax group whose excise
+//! is not zero, with the sum the signed Z carries for the group as `DTI` / `DTO`: the stored
+//! Z body holds the turnover and the rates, not the excise sum, and the signer derives it at
+//! build time (`xml::z_excise`); [`PeriodTax::dti`] is that same derivation (on the period
+//! report, each Z's summed).
+//!
 //! **Not stored, therefore not printed** (`None` / empty, never invented): cash rounding (the
 //! signer knows `SMP`, the converter never fills it); comments
 //! above / below (the converter writes no `header_lines` / `footer_lines`); the unit of
 //! measure; the X report's number and the shift's number (the gateway numbers neither); the
 //! closing cash of a Z whose shift is not `CLOSED` yet (written at the `Closing → Closed` edge
-//! only); the excise SUM on a Z / X / period report (the Z body carries the excise rate, not
-//! its sum); the acquirer's fee on a cash advance (its payload has none).
+//! only); the acquirer's fee on a cash advance (its payload has none).
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -951,8 +956,11 @@ async fn sections(
 }
 
 /// One direction of a report. `ОБІГ` / `ЗАГ. СУМА` = the sum over the payment forms (what the
-/// Z reports per form); `ПОДАТОК` = the sum of the VAT rows. No excise rows: the Z body holds
-/// no excise sum (module doc).
+/// Z reports per form). Tax rows as on a receipt ([`receipt_taxes`]): the VAT row of every
+/// group with turnover, then the excise row of every such group whose excise ([`PeriodTax::dti`]
+/// / `dto` — the signed Z's `DTI` / `DTO`) is not zero, under the receipt's levy name.
+/// `ПОДАТОК` = the sum of all the tax rows printed, the excise included (the layout crate's
+/// "total of the taxes").
 async fn section(
     payments: &[PeriodPayment],
     taxes: &[PeriodTax],
@@ -979,11 +987,12 @@ async fn section(
         .try_fold(0i64, |acc, p| acc.checked_add(p.sum_kop))
         .ok_or_else(overflow)?;
     let mut lines = Vec::new();
+    let mut levies = Vec::new();
     let mut tax_total_kop = 0i64;
     for t in taxes {
-        let (turnover_kop, tax_kop) = match dir {
-            Direction::Sales => (t.smi, t.txi),
-            Direction::Returns => (t.smo, t.txo),
+        let (turnover_kop, tax_kop, excise_kop) = match dir {
+            Direction::Sales => (t.smi, t.txi, t.dti),
+            Direction::Returns => (t.smo, t.txo, t.dto),
         };
         if turnover_kop == 0 && tax_kop == 0 {
             continue;
@@ -993,15 +1002,35 @@ async fn section(
                 NotPrintable::TaxRateNotStored { tx: t.tx },
             ));
         }
+        let letter = letters.of(t.tx).await?;
+        let excise_kop = excise_kop.ok_or_else(|| {
+            unreadable(format!(
+                "the excise of tax group {} cannot be computed from its rates",
+                t.tx
+            ))
+        })?;
+        if excise_kop != 0 {
+            levies.push(TaxLine {
+                kind: TaxKind::Levy {
+                    name: levy_name(&t.dtpr).to_string(),
+                },
+                letter: letter.clone(),
+                rate: TaxRate::Percent(t.dtpr.clone()),
+                turnover_kop,
+                tax_kop: excise_kop,
+            });
+            tax_total_kop = tax_total_kop.checked_add(excise_kop).ok_or_else(overflow)?;
+        }
         lines.push(TaxLine {
             kind: TaxKind::Vat,
-            letter: letters.of(t.tx).await?,
+            letter,
             rate: vat_rate(t.tx, &t.txpr),
             turnover_kop,
             tax_kop,
         });
         tax_total_kop = tax_total_kop.checked_add(tax_kop).ok_or_else(overflow)?;
     }
+    lines.extend(levies);
     Ok(ReportSection {
         receipt_count,
         payments: report_payments,
@@ -1288,6 +1317,7 @@ mod tests {
             "INSERT INTO tax_groups VALUES \
              ('4000000055', 1, 'А', 0.0, 20.0, 0, 0, 1, '2026-12-01'), \
              ('4000000055', 5, 'ГБ', 5.0, 0.0, 2, 0, 1, '2026-12-01'), \
+             ('4000000055', 7, 'ДБ', 7.5, 0.0, 2, 0, 1, '2026-12-01'), \
              ('4000000055', 9, 'Ж', 0.0, 0.0, 0, 0, 1, '2026-12-01')",
         )
         .execute(&pool)
@@ -1308,6 +1338,9 @@ mod tests {
             smo,
             txi,
             txo,
+            // No excise: the short form writes none, and the full form here has no excise rate.
+            dti: Some(0),
+            dto: Some(0),
         }
     }
 
@@ -1379,6 +1412,301 @@ mod tests {
                 .map(|t| (t.letter.as_str(), &t.rate, t.turnover_kop))
                 .collect::<Vec<_>>(),
             vec![("Ж", &TaxRate::WithoutVat, 1000)]
+        );
+    }
+
+    // ── report excise ───────────────────────────────────────────────────────
+
+    /// A Z body as the converter stores it, cash only, VAT zero in every group: the tax rows
+    /// `(tx, txpr, dtpr, txal, smi, smo)`.
+    fn z_body(rows: &[(i64, &str, &str, i64, i64, i64)]) -> String {
+        let sum_in: i64 = rows.iter().map(|r| r.4).sum();
+        let sum_out: i64 = rows.iter().map(|r| r.5).sum();
+        let taxes: Vec<serde_json::Value> = rows
+            .iter()
+            .map(|&(tx, txpr, dtpr, txal, smi, smo)| {
+                serde_json::json!({"tx": tx, "tx_short_form": false, "txpr": txpr, "txal": txal,
+                                   "txty": 0, "dtpr": dtpr, "smi": smi, "smo": smo,
+                                   "txi": 0, "txo": 0})
+            })
+            .collect();
+        serde_json::json!({
+            "payments": [{"name": "Готівка", "sum_in_kop": sum_in, "sum_out_kop": sum_out,
+                          "type_code": "0"}],
+            "tax_summaries": taxes,
+            "sell_count": 2,
+            "return_count": u32::from(sum_out != 0),
+        })
+        .to_string()
+    }
+
+    /// «ГБ» (group 5: VAT 0 %, excise 5 % inside the price) sold for 2.00 and returned for 1.00;
+    /// «Ж» (group 9: no excise) sold for 3.00 — the shift of the 2026-12-15 rehearsal.
+    fn excise_z_body() -> String {
+        z_body(&[
+            (5, "0.00", "5.00", 2, 200, 100),
+            (9, "0.00", "0.00", 0, 300, 0),
+        ])
+    }
+
+    /// `attr` of the `<TXS TX="tx">` row of the Z the SIGNER builds from `body` (its own parse
+    /// and builder, `z_report_xml_from_json_for_testing`); `None` when the row does not carry it.
+    fn signed_txs(body: &str, tx: i64, attr: &str) -> Option<i64> {
+        let xml = crate::services::write_path::stage_sign::z_report_xml_from_json_for_testing(
+            crate::xml::DocumentHeader::with_defaults(
+                "4000000055",
+                "12345678",
+                1,
+                "20261215100000",
+                "",
+            ),
+            1,
+            body,
+        )
+        .expect("the signer builds the Z");
+        let xml: String = xml.iter().map(|&b| b as char).collect();
+        let row = xml
+            .split("<TXS ")
+            .skip(1)
+            .map(|s| s.split('>').next().unwrap_or_default())
+            .find(|attrs| attrs.contains(&format!(" TX=\"{tx}\"")))
+            .expect("the group's <TXS> row");
+        let prefix = format!("{attr}=\"");
+        row.split(' ')
+            .find_map(|a| a.strip_prefix(prefix.as_str()))
+            .map(|v| v.trim_end_matches('"').parse().expect("a number"))
+    }
+
+    type Row<'a> = (TaxKind, &'a str, TaxRate, i64, i64);
+
+    /// `(kind, letter, rate, turnover, tax)` of every tax row of a report section, in order.
+    fn rows(section: &ReportSection) -> Vec<Row<'_>> {
+        section
+            .taxes
+            .iter()
+            .map(|t| {
+                (
+                    t.kind.clone(),
+                    t.letter.as_str(),
+                    t.rate.clone(),
+                    t.turnover_kop,
+                    t.tax_kop,
+                )
+            })
+            .collect()
+    }
+
+    fn levy(name: &str) -> TaxKind {
+        TaxKind::Levy { name: name.into() }
+    }
+
+    fn pct(rate: &str) -> TaxRate {
+        TaxRate::Percent(rate.into())
+    }
+
+    /// The X / Z report prints, per group with an excise, the excise row the signed Z carries —
+    /// on sales its `DTI`, on returns its `DTO`, of the Z the signer builds from the SAME body.
+    /// VAT rows first, then the excise rows (a receipt's order), under the receipt's levy name
+    /// and rate; «Ж», with no excise rate, has none; `ПОДАТОК` counts the excise.
+    #[tokio::test]
+    async fn a_report_prints_the_excise_rows_the_signed_z_carries() {
+        let pool = tax_table().await;
+        let mut letters = Letters::new(&pool, "4000000055");
+        let body = excise_z_body();
+        let dti = signed_txs(&body, 5, "DTI").expect("the signed Z carries the sales excise");
+        let dto = signed_txs(&body, 5, "DTO").expect("the signed Z carries the returns excise");
+        assert_eq!(
+            (dti, dto),
+            (10, 5),
+            "the fixture: 5 % inside 2.00 and inside 1.00"
+        );
+        assert_eq!(
+            (signed_txs(&body, 9, "DTI"), signed_txs(&body, 9, "DTO")),
+            (None, None),
+            "no excise for «Ж» in the signed Z"
+        );
+
+        let totals = period_report::z_totals(&body).expect("the body reads");
+        let report = shift_report(&totals, None, &mut letters)
+            .await
+            .expect("the report");
+        assert_eq!(
+            rows(&report.sales),
+            vec![
+                (TaxKind::Vat, "ГБ", pct("0.00"), 200, 0),
+                (TaxKind::Vat, "Ж", TaxRate::WithoutVat, 300, 0),
+                (levy("АКЦ.ПОД."), "ГБ", pct("5.00"), 200, dti),
+            ]
+        );
+        let returns = report.returns.as_ref().expect("the shift had a return");
+        assert_eq!(
+            rows(returns),
+            vec![
+                (TaxKind::Vat, "ГБ", pct("0.00"), 100, 0),
+                (levy("АКЦ.ПОД."), "ГБ", pct("5.00"), 100, dto),
+            ]
+        );
+        assert_eq!(
+            (report.sales.tax_total_kop, returns.tax_total_kop),
+            (dti, dto),
+            "ПОДАТОК = VAT 0 + the excise"
+        );
+    }
+
+    /// The same report on paper (80 mm, 48 characters): the excise turnover row, the excise row
+    /// with the signed Z's sum, and `ПОДАТОК` with the excise in it — sales and returns.
+    #[tokio::test]
+    async fn the_printed_report_shows_the_excise_and_counts_it_in_the_tax_total() {
+        let pool = tax_table().await;
+        let mut letters = Letters::new(&pool, "4000000055");
+        let totals = period_report::z_totals(&excise_z_body()).expect("the body reads");
+        let report = shift_report(&totals, None, &mut letters)
+            .await
+            .expect("the report");
+        let doc = Document::XReport {
+            at: parse_ts14("20261215120000").expect("a time"),
+            x_number: None,
+            shift_number: None,
+            report,
+        };
+        let items = prro_print::layout(
+            &doc,
+            &RegisterProfile::new("4000000055", "12345678"),
+            &LayoutOptions::default(),
+        )
+        .expect("the layout takes the view");
+        let lines = prro_print::render_text(&items, Width::new(48).expect("a width"));
+        let split = |label: &str, value: &str| {
+            let pad = 48 - label.chars().count() - value.chars().count();
+            format!("{label}{}{value}", " ".repeat(pad))
+        };
+        let block = |from: usize| {
+            let at = from
+                + lines[from..]
+                    .iter()
+                    .position(|l| l.starts_with("ОБІГ ГБ"))
+                    .expect("a tax block");
+            (
+                at,
+                lines[at..]
+                    .iter()
+                    .take_while(|l| !l.starts_with("ЗАГ. СУМА")),
+            )
+        };
+        let (sales_at, sales) = block(0);
+        assert_eq!(
+            sales.cloned().collect::<Vec<_>>(),
+            [
+                split("ОБІГ ГБ", "2.00"),
+                split("ОБІГ Ж", "3.00"),
+                split("ОБІГ АКЦ.ПОД. ГБ=5.00%", "2.00"),
+                split("ОБІГ", "5.00"),
+                split("ПДВ ГБ=0.00%", "0.00"),
+                split("ПДВ Ж=БЕЗ ПДВ", "0.00"),
+                split("АКЦ.ПОД. ГБ=5.00%", "0.10"),
+                split("ПОДАТОК", "0.10"),
+            ]
+        );
+        let (_, returns) = block(sales_at + 1);
+        assert_eq!(
+            returns.cloned().collect::<Vec<_>>(),
+            [
+                split("ОБІГ ГБ", "1.00"),
+                split("ОБІГ АКЦ.ПОД. ГБ=5.00%", "1.00"),
+                split("ОБІГ", "1.00"),
+                split("ПДВ ГБ=0.00%", "0.00"),
+                split("АКЦ.ПОД. ГБ=5.00%", "0.05"),
+                split("ПОДАТОК", "0.05"),
+            ]
+        );
+    }
+
+    /// An excise that comes to nothing (5 % inside 0.01) prints no row: the signed Z writes no
+    /// `DTI` for it either. The group's VAT row stays.
+    #[tokio::test]
+    async fn an_excise_of_nothing_prints_no_row_as_the_signed_z_writes_none() {
+        let pool = tax_table().await;
+        let mut letters = Letters::new(&pool, "4000000055");
+        let body = z_body(&[(5, "0.00", "5.00", 2, 1, 0)]);
+        assert_eq!(
+            signed_txs(&body, 5, "DTI"),
+            None,
+            "the signed Z writes none"
+        );
+        let totals = period_report::z_totals(&body).expect("the body reads");
+        let report = shift_report(&totals, None, &mut letters)
+            .await
+            .expect("the report");
+        assert_eq!(
+            rows(&report.sales),
+            vec![(TaxKind::Vat, "ГБ", pct("0.00"), 1, 0)]
+        );
+        assert_eq!(report.sales.tax_total_kop, 0);
+    }
+
+    /// The 7.5 % levy is the pension-fund charge on a report as on a receipt (`ПФ`, not
+    /// `АКЦ.ПОД.`), with the sum the signed Z carries.
+    #[tokio::test]
+    async fn the_seven_and_a_half_percent_levy_prints_as_the_pension_fund_on_a_report() {
+        let pool = tax_table().await;
+        let mut letters = Letters::new(&pool, "4000000055");
+        let body = z_body(&[(7, "0.00", "7.50", 2, 1075, 0)]);
+        let dti = signed_txs(&body, 7, "DTI").expect("the signed Z carries the levy");
+        assert_eq!(dti, 75, "the fixture: 7.5 % inside 10.75");
+        let totals = period_report::z_totals(&body).expect("the body reads");
+        let report = shift_report(&totals, None, &mut letters)
+            .await
+            .expect("the report");
+        assert_eq!(
+            rows(&report.sales),
+            vec![
+                (TaxKind::Vat, "ДБ", pct("0.00"), 1075, 0),
+                (levy("ПФ"), "ДБ", pct("7.50"), 1075, dti),
+            ]
+        );
+    }
+
+    /// A row whose excise cannot be computed from its rates (only a hand-made body: the signer
+    /// could not have built that Z) refuses the report — never an excise of 0 in its place.
+    #[tokio::test]
+    async fn a_row_whose_excise_cannot_be_computed_refuses_the_report() {
+        let pool = tax_table().await;
+        let mut letters = Letters::new(&pool, "4000000055");
+        let totals = period_report::z_totals(&z_body(&[(5, "0.00", "", 2, 200, 0)]))
+            .expect("the body reads");
+        assert_eq!(totals.tax_summaries[0].dti, None);
+        assert_eq!(
+            shift_report(&totals, None, &mut letters).await,
+            Err(PrintViewError::Unreadable(
+                "the excise of tax group 5 cannot be computed from its rates".into()
+            ))
+        );
+    }
+
+    /// A short-form row (signed without a tax snapshot) has no excise — the signed Z writes
+    /// none — so a code-9 row still prints its VAT wording, and no excise row.
+    #[tokio::test]
+    async fn a_short_form_row_has_no_excise_and_still_prints() {
+        let pool = tax_table().await;
+        let mut letters = Letters::new(&pool, "4000000055");
+        let body = serde_json::json!({
+            "payments": [{"name": "Готівка", "sum_in_kop": 300, "sum_out_kop": 0, "type_code": "0"}],
+            "tax_summaries": [{"tx": 9, "tx_short_form": true, "txpr": "", "txal": 0, "txty": 0,
+                               "dtpr": "", "smi": 300, "smo": 0, "txi": 0, "txo": 0}],
+            "sell_count": 1,
+            "return_count": 0,
+        })
+        .to_string();
+        assert_eq!(signed_txs(&body, 9, "DTI"), None);
+        let totals = period_report::z_totals(&body).expect("the body reads");
+        let t = &totals.tax_summaries[0];
+        assert_eq!((t.dti, t.dto), (Some(0), Some(0)));
+        let report = shift_report(&totals, None, &mut letters)
+            .await
+            .expect("the report");
+        assert_eq!(
+            rows(&report.sales),
+            vec![(TaxKind::Vat, "Ж", TaxRate::WithoutVat, 300, 0)]
         );
     }
 }
