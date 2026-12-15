@@ -1,0 +1,3 @@
+live-dps	prro	prro::self_update_preflight	a_verdict_after_long_output_is_still_read	false
+live-dps	prro	prro::self_update_preflight	the_real_preflight_brings_an_older_copy_to_the_last_migration	false
+live-dps	prro	prro::self_update_preflight	the_real_preflight_refuses_a_copy_only_the_full_check_finds_damaged	false

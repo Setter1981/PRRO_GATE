@@ -1,0 +1,8 @@
+live-dps	prro	prro	update::decision::tests::a_pending_reservation_or_reissue_alone_holds_an_urgent_release	false
+live-dps	prro	prro	update::decision::tests::reasons_name_what_blocks	false
+live-dps	prro	prro	update::decision::tests::the_in_flight_states_are_the_pre_sign_states_and_the_send_marker	false
+live-dps	prro	prro	update::decision::tests::the_ledger_read_counts_every_register	false
+live-dps	prro	prro	update::decision::tests::the_ledger_read_sees_pending_reservations_and_reissues	false
+live-dps	prro	prro	update::decision::tests::the_snapshot_takes_every_part_of_the_ledger	false
+live-dps	prro	prro	update::decision::tests::the_whole_decision_table	false
+live-dps	prro	prro	update::decision::tests::urgent_goes_in_over_an_open_shift_only_when_quiet	false

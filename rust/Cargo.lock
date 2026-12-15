@@ -2175,6 +2175,7 @@ dependencies = [
  "qrcode",
  "quote",
  "rand_core 0.6.4",
+ "ring",
  "rpassword",
  "serde",
  "serde_json",
