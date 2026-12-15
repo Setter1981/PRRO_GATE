@@ -1,0 +1,7 @@
+test-support	prro	prro::archive_format	a_decompression_bomb_is_refused_at_the_line_cap	false
+test-support	prro	prro::archive_format	a_dropped_record_is_a_flagged_gap	false
+test-support	prro	prro::archive_format	a_file_cut_anywhere_is_refused	false
+test-support	prro	prro::archive_format	flipped_bits_never_panic_and_never_change_what_is_read	false
+test-support	prro	prro::archive_format	format_refusals_have_stable_codes	false
+test-support	prro	prro::archive_format	gzip_members_and_bytes_after_the_stream	false
+test-support	prro	prro::archive_format	the_invented_history_passes_every_check	false

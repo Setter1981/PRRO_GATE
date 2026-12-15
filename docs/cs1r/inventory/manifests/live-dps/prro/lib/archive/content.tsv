@@ -1,0 +1,3 @@
+live-dps	prro	prro	archive::content::tests::reads_a_sale	false
+live-dps	prro	prro	archive::content::tests::reads_an_offline_z_and_a_code_request	false
+live-dps	prro	prro	archive::content::tests::refuses_what_is_not_a_document	false

@@ -1,0 +1,3 @@
+test-support	prro	prro	archive::content::tests::reads_a_sale	false
+test-support	prro	prro	archive::content::tests::reads_an_offline_z_and_a_code_request	false
+test-support	prro	prro	archive::content::tests::refuses_what_is_not_a_document	false

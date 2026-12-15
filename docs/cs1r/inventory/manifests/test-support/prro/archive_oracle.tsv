@@ -1,0 +1,2 @@
+test-support	prro	prro::archive_oracle	a_file_ending_in_our_document_but_carrying_a_foreign_one_is_refused	false
+test-support	prro	prro::archive_oracle	the_archive_holds_exactly_what_the_ledger_issued	false
