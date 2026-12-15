@@ -88,7 +88,7 @@ write lease (`App::acquire_fn_gate`) enforces single-writer per `fiscal_number`;
 go through `db::tx::with_immediate` (`BEGIN IMMEDIATE`), and `WriteTxConn` is the compiler-enforced
 proof that a repository call is tx-bound. Migrations live in `rust/prro/migrations/` and are applied
 by **sqlx** with checksum enforcement (`db/mod.rs`): the live set is `001_baseline.sql`,
-`002_transport_trace_is_probe.sql`, then `025`–`044` (003–024 were squashed into the baseline; `041` is data only — CA addresses; `042` is `cashier_roles`, the cache of the cashier / senior-cashier role the tax service holds; `043` drops the one-BEGIN/END-per-shift index — every outage is its own offline session, and the boundary documents' identity is per session; `044` is `scheduled_z` — a register's optional daily Z time, run by the existing auto-Z), `046` (two per-document indexes) and `047` (`offline_sessions.aborted_at` — an ABORTED session's own end mark for the 168 h monthly offline budget, backfilled from the session's `OFFLINE_SESSION_ABORTED` audit row; `closed_at` stays NULL on ABORTED), `048` (`print_settings` — a register's paper width, console auto-print, card-slip block and receipt footer; no row = defaults; additive) and `050` (`ux_fd_fn_zrn` no longer counts a `REJECTED` document: a definitely refused Z's number is given back and the retry carries it). `045` and `049` are taken by unmerged branches.
+`002_transport_trace_is_probe.sql`, then `025`–`044` (003–024 were squashed into the baseline; `041` is data only — CA addresses; `042` is `cashier_roles`, the cache of the cashier / senior-cashier role the tax service holds; `043` drops the one-BEGIN/END-per-shift index — every outage is its own offline session, and the boundary documents' identity is per session; `044` is `scheduled_z` — a register's optional daily Z time, run by the existing auto-Z), `046` (two per-document indexes) and `047` (`offline_sessions.aborted_at` — an ABORTED session's own end mark for the 168 h monthly offline budget, backfilled from the session's `OFFLINE_SESSION_ABORTED` audit row; `closed_at` stays NULL on ABORTED), `048` (`print_settings` — a register's paper width, console auto-print, card-slip block and receipt footer; no row = defaults; additive), `050` (`ux_fd_fn_zrn` no longer counts a `REJECTED` document: a definitely refused Z's number is given back and the retry carries it) and `052` (`cash_carry_settings` + `shifts.opening_cash_mode` — a register's cash between shifts: carry, or reset like WebCheck; no row = reset; additive). `045` and `049` are taken by unmerged branches; `051` is unused.
 
 **State machines to know:**
 - Document — **14 states** (`prro-domain/src/enums.rs`, CHECK in migration `025`): happy path
@@ -100,7 +100,11 @@ by **sqlx** with checksum enforcement (`db/mod.rs`): the live set is `001_baseli
   copy of a document it holds with `-12` naming its own hash, and acceptance still needs the id
   from `lastChk` or the answer. M3b Pattern C adds `OFFLINE_LOCAL_ACK` (durable offline
   commit, precedes drain). Non-happy terminals: `REJECTED`, `CANCELLED`, `ERROR_RETRYABLE`,
-  `REQUIRES_MANUAL_RECONCILIATION`, `ABORTED` (post-sign refusal, never issued).
+  `REQUIRES_MANUAL_RECONCILIATION`, `ABORTED` (post-sign refusal, never issued). An online
+  sale/return/service-cash whose send provably never left (`NoResponse{LocalHandshakeFailure}`)
+  goes `SENDING → ABORTED` (register not stopped; the reservation stays `SUBMITTED_UNKNOWN`, the
+  scan accepts it only with that evidence) and the same request is re-issued offline under a
+  derived request id; replay of the original answers the re-issue.
 - Shift (M3b 9-state expansion per `docs/superpowers/specs/2026-05-17-m3b-shift-state-expansion.md`): `Created → Opening → OpenedLocalPendingDrain → Opened → ClosingLocalPendingDrain → Closing → Closed / RequiresManualReconciliation / Error`. Manual reconciliation is "ЧП из ЧП" (extremely rare per 4-year operator empirics); EscalateManual is reserved for truly unrecoverable cases. **Note (verified 2026-07-30):** the five recovery classes named in the M3b spec (AutoOfflineFallback / TechSupportEscalation / KeyRotationPending / MacReseedRecovery / TechSupportRepair) have **zero occurrences in the Rust source** — they are spec vocabulary, not shipped code. The implemented taxonomy is `RetryClass` in `services/write_path/error_routing.rs`, and an unrecognised DPS code fails **closed** (WrapperBug → `ErrorRetryable` + CRITICAL audit + node `STOP_MODE`); nothing auto-switches to offline.
 - Offline session: `OPENING → OPEN → DRAINING → CLOSED / ABORTED` (`DRAINING` replaces the earlier
   `CLOSING` naming; the CHECK now lives in `001_baseline.sql` after the 003–024 squash)
@@ -108,7 +112,7 @@ by **sqlx** with checksum enforcement (`db/mod.rs`): the live set is `001_baseli
 
 **Persistence model** (M3b architectural pin): `fiscal_documents` holds issued receipts **plus their non-issued terminal artifacts** — the real pin is **"no doc rests in a non-terminal state (`PREPARED`/`SIGNED`/`ENCRYPTED`) at a quiescent boundary"** (this is what bug #192 and the boot-resume twin P1 violated), NOT a literal "issued-only" table. Two refusal classes differ: **pre-acquire / invalid-ingress** refusals are rejected before any row is minted → `audit_log` only, never `fiscal_documents`; **DPS terminal rejects** act on an already-minted doc, and A.3 splits them by the SEND boundary — **advance-at-SEND**: the online chain seed advances atomically with the `server_fiscal_no` stamp at the `Sending→Sent` CAS (that CAS IS the online-issuance moment, not ACK). A **pre-SENT reject** (before the seed advance / sfn stamp) → `Sending → Rejected` CAS, so a **non-issued `Rejected` row legitimately rests** (lnd consumed, seed NOT advanced — **D2 pin survives verbatim**). A **post-SENT reject** is issued-but-unconfirmed (lnd consumed, sfn stamped, seed advanced) → it escalates to `RequiresManualReconciliation`, **never** `Rejected` (seed NOT rolled back — **D2 pin expanded**; the `(Sent, Rejected)` transition edge was removed in A.3 PR-B). Transport-class failures persist as `Sending` / `ErrorRetryable` for crash-recovery. Manual recon **confirmed trigger families** (per spec §16.7): (1) **any W9b drain reject of an `OFFLINE_LOCAL_ACK` backlog doc on `OpenedLocalPendingDrain` / `ClosingLocalPendingDrain`** — this is the primary surface per §6.3 universal EscalateManual + edges 6/14 (FN deregistered-while-offline is the observed real-world subtype). **Corrected 2026-07-30 (bd `PRRO_GATE-2nk`, merged `a049e8b5`):** the earlier wording "drain has crossed the local-commit threshold so rollback semantics don't apply" is now WRONG for this case. `NotAcceptedOffline` performs a real rollback in ONE tx before escalating: it cancels every later `OFFLINE_LOCAL_ACK` successor in the session, **rewinds the node MAC seed to the held doc's own immutable `previous_hash`**, and stamps `chain_superseded_at` (migration `039`) so NC-03 boot / MacReseed guard-B / `invariant_scan` all recover the rewound tip through the shared `fiscal_documents::active_chain_tip_unsigned_xml_sha256` projection. Only then does the held doc go to `RequiresManualReconciliation`; (2) ambiguous wire timeout for online SHIFT_OPEN / Z_REPORT (edges 4 + 12, cannot determine if DPS accepted); (3) operator-driven force seam.
 
-**Chain seed** (`node_state.last_known_unsigned_xml_sha256`) moves at exactly **three** recorded
+**Chain seed** (`node_state.last_known_unsigned_xml_sha256`) moves at exactly **four** recorded
 points, and every consumer reads it through ONE projection,
 `fiscal_documents::active_chain_tip_unsigned_xml_sha256` (NC-03 boot reconstruction, MacReseed
 guard-B, and the `invariant_scan` seed check):
@@ -117,7 +121,12 @@ guard-B, and the `invariant_scan` seed check):
    `fiscal_documents` row; migration `040` (`chain_seed_transitions`) is the durable witness written
    in the same tx (bd `PRRO_GATE-hpc`);
 3. **`NotAcceptedOffline` rewind** — back to the held doc's `previous_hash`, marked by
-   `chain_superseded_at`, migration `039` (bd `PRRO_GATE-2nk`).
+   `chain_superseded_at`, migration `039` (bd `PRRO_GATE-2nk`);
+4. **adoption from the tax service** (`prro admin adopt-register` / the maintenance page's
+   button, `services::reconciliation::adopt`) — for a register whose ledger never issued a
+   document: advances to `sha256(eContent(lastChk.data_sign))`, a **non-document** seed, with a
+   `chain_seed_transitions` witness of source `ADOPTED` in the same tx (written only when the
+   projected tip moves); `next_lnd` is not touched, the Z counter is only raised.
 
 **Crypto:** the Rust gateway signs **in-process** — `crypto::InProcessProvider` behind the
 `CryptoProvider` seam (`rust/prro/src/crypto/`), driven by `stage_sign`'s `SigningSession`. There is

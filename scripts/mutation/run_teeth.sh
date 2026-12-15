@@ -166,6 +166,15 @@ J
  "outcomes":[{"scenario":"Baseline","summary":"Success"}]}
 J
     ;;
+  hang)
+    # The mutant makes its tests loop forever (`i += 1` -> `i *= 1` in a parser loop):
+    # cargo-mutants kills the run at its timeout and reports TIMEOUT, on any set of tests.
+    printf '%s\n' "$NAME" > "$out/timeout.txt"
+    cat > "$out/outcomes.json" <<'J'
+{"total_mutants":1,"caught":0,"missed":0,"timeout":1,"unviable":0,
+ "outcomes":[{"scenario":"Baseline","summary":"Success"}]}
+J
+    ;;
   stray_field)
     # cargo-mutants 27.1.0 ignores --re for struct-field deletions, so a pinned run can also
     # report one it was not asked for. Its verdict belongs to its own leg: ignored here.
@@ -431,6 +440,14 @@ check    "S2 ...and the re-run was the FULL suite (no --cargo-arg)" bash -c '! c
 run_case "S3 survivor confirmed on the full suite -> RED" 1 survivor ""
 check    "S3 ...it first ran on its selected tests" argv_has "--cargo-arg=--test=t_a"
 check    "S3 ...and the confirming run was the FULL suite" bash -c '! case "$1" in *--cargo-arg*) true ;; *) false ;; esac' _ "$(argv_last)"
+# S11 — a mutant that HANGS its selected tests (TIMEOUT) is NOT re-run on the full suite: the
+# full suite contains those tests, so the re-run can only say "timeout" or "caught", never
+# "missed" — it cannot change the verdict, and it costs the full-suite timeout (about an hour
+# in CI; it pushed two legs of #510 past their limit). The gate passes on the selected verdict.
+run_case "S11 timeout on the selected tests -> gate PASSES" 0 hang ""
+check    "S11 ...counted as a timeout" out_has "1 timeout"
+check    "S11 ...named as not re-run" out_has "timeout (not re-run"
+check    "S11 ...and there was NO full-suite run (the last run is the selected one)" bash -c 'case "$1" in *--cargo-arg=--test=t_a*) true ;; *) false ;; esac' _ "$(argv_last)"
 # S4 — a run that reports a verdict for a mutant it was NOT asked about leaves the assigned
 # one untested. Never "nothing survived".
 run_case "S4 verdicts for a different mutant than assigned -> refuses" 6 dropped ""

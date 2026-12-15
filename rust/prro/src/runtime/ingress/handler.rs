@@ -73,6 +73,7 @@ use crate::db::models::enums::{DocState, Protocol, Severity};
 use crate::db::models::ids::{DriverId, RequestId};
 use crate::db::repositories::audit_log;
 use crate::db::repositories::ingress_inbox::{self, InboxInsertOutcome, NewInboxEntry};
+use crate::services::write_path::inline_map::codes;
 use sqlx::SqlitePool;
 
 /// The handler's axum-free result: an HTTP status code + a typed body.
@@ -116,6 +117,8 @@ pub fn http_status_for_error_code(code: &str) -> u16 {
         | "UNSUPPORTED_COMMAND_TYPE"
         | "FN_MISMATCH"
         | "SCHEMA_VERSION_MISMATCH"
+        // A client's idempotency key in the gateway's own re-issue namespace; row-less.
+        | "IDEMPOTENCY_KEY_RESERVED"
         | "INBOX_REJECTED"
         | "FISCAL_REJECTED"
         | "CASHIER_SHIFT_OPEN_ELSEWHERE"
@@ -625,6 +628,21 @@ pub async fn handle_command(
     // response built before the inbox insert.
     let request_id: [u8; 16] = *RequestId::new().as_bytes();
     let rid_hex = request_id_to_string(&request_id);
+
+    // The idempotency keys the gateway gives its own re-issues (a send that never left,
+    // `fiscal_documents::REISSUE_IDEMPOTENCY_KEY_PREFIX`) are not a client's to use: refused
+    // before anything is read or written.
+    if cmd
+        .idempotency_key
+        .starts_with(crate::db::repositories::fiscal_documents::REISSUE_IDEMPOTENCY_KEY_PREFIX)
+    {
+        return err(
+            &rid_hex,
+            codes::IDEMPOTENCY_KEY_RESERVED,
+            "idempotency keys starting with \"offline-reissue-\" are reserved for the gateway"
+                .to_string(),
+        );
+    }
 
     // Step 0 — command-class policy (piece-1b), BEFORE any inbox write.
     match classify_command(cmd.command_type) {
@@ -2122,6 +2140,7 @@ mod tests {
         assert_eq!(http_status_for_error_code("MALFORMED_JSON"), 400);
         assert_eq!(http_status_for_error_code("IN_PROGRESS"), 202);
         assert_eq!(http_status_for_error_code("IDEMPOTENCY_CONFLICT"), 409);
+        assert_eq!(http_status_for_error_code("IDEMPOTENCY_KEY_RESERVED"), 422);
         assert_eq!(http_status_for_error_code("NOT_IMPLEMENTED"), 501);
         assert_eq!(http_status_for_error_code("INBOX_LEDGER_DRIFT"), 500);
         assert_eq!(http_status_for_error_code("SOME_UNKNOWN_CODE"), 500);

@@ -1,0 +1,7 @@
+live-dps	prro	prro::admin_ui_console_barcode	a_barcode_goes_as_typed	false
+live-dps	prro	prro::admin_ui_console_barcode	a_line_with_only_a_barcode_is_refused_for_its_name	false
+live-dps	prro	prro::admin_ui_console_barcode	a_return_of_a_sale_with_a_barcode_carries_it	false
+live-dps	prro	prro::admin_ui_console_barcode	empty_barcodes_leave_the_request_as_it_was	false
+live-dps	prro	prro::admin_ui_console_barcode	recent_goods_show_the_barcode_they_were_sold_with	false
+live-dps	prro	prro::admin_ui_console_barcode	the_sale_form_offers_a_barcode_on_every_line	false
+live-dps	prro	prro::admin_ui_console_barcode	typed_barcodes_go_with_their_lines_and_are_printed	false

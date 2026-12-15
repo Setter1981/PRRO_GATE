@@ -255,6 +255,9 @@ pub struct ShiftSummary {
     /// Closing cash for a CLOSED shift (written at the close edge); the opening anchor
     /// otherwise (`cash_ledger`).
     pub cash_balance_kop: i64,
+    /// `CARRY` / `RESET` — the mode the shift was opened in (`shifts.opening_cash_mode`,
+    /// migration 052; written once, at the shift open).
+    pub opening_cash_mode: String,
 }
 
 type ShiftRow = (
@@ -266,6 +269,7 @@ type ShiftRow = (
     Option<String>,
     Option<i64>,
     i64,
+    String,
 );
 
 // ordering-justified: each `ORDER BY fd.lnd … LIMIT 1` subquery is scoped to ONE shift
@@ -279,7 +283,7 @@ const SHIFT_SELECT: &str =
            AND fd.doc_type = 'Z_REPORT' ORDER BY fd.lnd DESC LIMIT 1), s.closed_at), \
         (SELECT fd.z_report_number FROM fiscal_documents fd WHERE fd.shift_id = s.shift_id \
            AND fd.doc_type = 'Z_REPORT' ORDER BY fd.lnd DESC LIMIT 1), \
-        s.cash_balance_kop \
+        s.cash_balance_kop, s.opening_cash_mode \
      FROM shifts s";
 
 fn shift_from_row(r: ShiftRow) -> Option<ShiftSummary> {
@@ -292,6 +296,7 @@ fn shift_from_row(r: ShiftRow) -> Option<ShiftSummary> {
         closed_at: r.5,
         z_report_number: r.6,
         cash_balance_kop: r.7,
+        opening_cash_mode: r.8,
     })
 }
 

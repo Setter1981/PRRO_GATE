@@ -36,6 +36,11 @@
 //! The fuzzer's interpreter is reused verbatim through `#[path]`; only `tip_guard` is replaced by a
 //! shim carrying the one function the interpreter calls (its `Reboot`), because the real module's
 //! directed pins need the full `run_harness` of `invariant_fuzzer.rs`. No op here reboots.
+//!
+//! Migration 052 (operator decision 2026-12-14): the carry became a register's setting whose
+//! default is RESET (a new shift opens with 0, like WebCheck). Every pin here is about the CARRY —
+//! the closing drawer handed to the next shift — so each register is set to CARRY first
+//! (`FuzzCtx::set_cash_carry`); the reset mode has its own pins in `cash_carry_setting.rs`.
 
 #![allow(dead_code)]
 
@@ -211,6 +216,7 @@ async fn restore_pre_fix_rows(pool: &SqlitePool, closed: &ShiftView, open: &Shif
 async fn seed_3457a5d5_cash_anchor_drift_comes_from_the_force_close_seam() {
     let mut ctx = interp::FuzzCtx::new_online_open_shift().await;
     let fn_id = ctx.fn_id().to_string();
+    ctx.set_cash_carry().await;
     run(
         &mut ctx,
         &[
@@ -267,6 +273,7 @@ async fn seed_3457a5d5_cash_anchor_drift_comes_from_the_force_close_seam() {
 async fn operator_accepted_held_z_loses_the_shift_cash_from_the_next_opening() {
     let mut ctx = interp::FuzzCtx::new_online_open_shift().await;
     let fn_id = ctx.fn_id().to_string();
+    ctx.set_cash_carry().await;
     run(
         &mut ctx,
         &[
@@ -313,6 +320,7 @@ async fn operator_accepted_held_z_loses_the_shift_cash_from_the_next_opening() {
 async fn operator_accepted_held_z_from_a_zero_opening_is_masked_by_the_scan_guard() {
     let mut ctx = interp::FuzzCtx::new_online_open_shift().await;
     let fn_id = ctx.fn_id().to_string();
+    ctx.set_cash_carry().await;
     run(
         &mut ctx,
         &[
@@ -356,6 +364,7 @@ async fn operator_accepted_held_z_from_a_zero_opening_is_masked_by_the_scan_guar
 async fn offline_z_drain_close_loses_the_shift_cash_from_the_next_opening() {
     let mut ctx = interp::FuzzCtx::new_offline_open_shift(3).await;
     let fn_id = ctx.fn_id().to_string();
+    ctx.set_cash_carry().await;
     run(
         &mut ctx,
         &[
@@ -399,6 +408,7 @@ async fn offline_z_drain_close_loses_the_shift_cash_from_the_next_opening() {
 async fn offline_z_drain_next_shift_x_report_shows_the_carried_drawer() {
     let mut ctx = interp::FuzzCtx::new_offline_open_shift(3).await;
     let fn_id = ctx.fn_id().to_string();
+    ctx.set_cash_carry().await;
     run(
         &mut ctx,
         &[
@@ -431,6 +441,7 @@ async fn offline_z_drain_next_shift_x_report_shows_the_carried_drawer() {
 async fn operator_accepted_held_z_next_shift_x_report_shows_the_carried_drawer() {
     let mut ctx = interp::FuzzCtx::new_online_open_shift().await;
     let fn_id = ctx.fn_id().to_string();
+    ctx.set_cash_carry().await;
     run(
         &mut ctx,
         &[
@@ -463,6 +474,7 @@ async fn operator_accepted_held_z_next_shift_x_report_shows_the_carried_drawer()
 async fn online_z_closes_store_the_same_values_with_one_writer() {
     let mut ctx = interp::FuzzCtx::new_online_open_shift().await;
     let fn_id = ctx.fn_id().to_string();
+    ctx.set_cash_carry().await;
     run(
         &mut ctx,
         &[
@@ -495,6 +507,7 @@ async fn online_z_closes_store_the_same_values_with_one_writer() {
 async fn a_close_with_no_cash_movement_hands_on_its_opening() {
     let mut ctx = interp::FuzzCtx::new_online_open_shift().await;
     let fn_id = ctx.fn_id().to_string();
+    ctx.set_cash_carry().await;
     run(
         &mut ctx,
         &[
@@ -532,6 +545,7 @@ async fn a_close_with_no_cash_movement_hands_on_its_opening() {
 async fn offline_z_drain_counts_returns_and_service_cash_of_the_closed_shift() {
     let mut ctx = interp::FuzzCtx::new_offline_open_shift(12).await;
     let fn_id = ctx.fn_id().to_string();
+    ctx.set_cash_carry().await;
     run(
         &mut ctx,
         &[
@@ -567,6 +581,7 @@ async fn offline_z_drain_counts_returns_and_service_cash_of_the_closed_shift() {
 async fn operator_accepted_held_z_counts_returns_and_service_cash_of_the_closed_shift() {
     let mut ctx = interp::FuzzCtx::new_online_open_shift().await;
     let fn_id = ctx.fn_id().to_string();
+    ctx.set_cash_carry().await;
     run(
         &mut ctx,
         &[
@@ -601,6 +616,7 @@ async fn operator_accepted_held_z_counts_returns_and_service_cash_of_the_closed_
 async fn seam_close_over_an_unaccepted_offline_z_is_skipped_by_the_scan() {
     let mut ctx = interp::FuzzCtx::new_offline_open_shift(6).await;
     let fn_id = ctx.fn_id().to_string();
+    ctx.set_cash_carry().await;
     run(
         &mut ctx,
         &[

@@ -1,0 +1,523 @@
+<#
+.SYNOPSIS
+  Tests of the rehearsal kit's gateway setup: windows/setup/rig-webcheck.ps1 and
+  windows/setup/rehearsal.ps1 -Action GatewaySetup, against a FAKE WebCheck folder and a FAKE prro.exe.
+
+.DESCRIPTION
+  Self-contained; runs in Windows PowerShell 5.1 and in pwsh:
+
+      powershell -NoProfile -ExecutionPolicy Bypass -File windows\setup\tests\gateway-setup-tests.ps1
+      pwsh -NoProfile -File windows\setup\tests\gateway-setup-tests.ps1
+
+  Everything happens in a fresh temporary folder:
+    - a fake WebCheck folder: settings.ini in cp1251 with three registers (two production, one
+      test), ospus.ini with password values, Logo\ChekFooterSection.ini, and DB\, Keys\, Lic\,
+      Backup\ files that the guard must refuse;
+    - a copy of the kit's scripts re-encoded the way build.sh ships them (UTF-8 BOM, CRLF);
+    - prro.exe replaced (PRRO_RIG_GATEWAY_EXE) by a .cmd stub that logs its arguments and fakes
+      `admin import-webcheck-operators` (present / absent / failing).
+  PRRO_WEBCHECK_DIR always names the fake folder: the real %ProgramData%\WebCheck is never read.
+  No network, no key, no password.
+
+  This file is ASCII on purpose (Windows PowerShell 5.1 reads a script without a byte-order mark
+  as ANSI); the Russian / Ukrainian texts it expects are spelled by code points (Cyr).
+#>
+[CmdletBinding()]
+param()
+
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version Latest
+
+function Cyr([string]$codes) { -join @($codes -split ' ' | ForEach-Object { [char][Convert]::ToInt32($_, 16) }) }
+
+$source = Split-Path -Parent $PSScriptRoot
+$engine = [System.Diagnostics.Process]::GetCurrentProcess().MainModule.FileName
+$work = Join-Path ([IO.Path]::GetTempPath()) ('prro-gw-setup-tests-' + [Guid]::NewGuid().ToString('N'))
+$kit = Join-Path $work 'kit'
+$fakeWebCheck = Join-Path $work 'ProgramData\WebCheck'
+$noWebCheck = Join-Path $work 'ProgramData\NoWebCheckHere'
+$stub = Join-Path $kit 'prro.cmd'
+$stubLog = Join-Path $kit 'prro-calls.log'
+$answersFile = Join-Path $kit 'gateway-answers.json'
+$keyFile = Join-Path $work 'test-cashier.key'
+
+$realWebCheck = Join-Path $env:ProgramData 'WebCheck'
+if ($fakeWebCheck -ieq $realWebCheck -or $noWebCheck -ieq $realWebCheck) { throw 'refusing to run: the fake WebCheck folder is the real one' }
+
+# Texts the scripts print (Ukrainian, verbatim from the operator).
+$notChosenText = Cyr '043d 0435 0020 043e 0431 0440 0430 043d 0456 0020 2014 0020 043d 0435 0020 0447 0456 043f 0430 0454 043c 043e'   # ne obrani - ne chipaiemo
+$cashiersText = Cyr '041a 0430 0441 0438 0440 0438 0020 0442 0430 0020 043a 043b 044e 0447 0456 0020 2014 0020 0437 0020 0057 0065 0062 0043 0068 0065 0063 006b'   # Kasyry ta kliuchi - z WebCheck
+$noPasswordsText = Cyr '043f 0430 0440 043e 043b 0456 0020 043d 0430 0020 0435 043a 0440 0430 043d 0020 043d 0435 0020 0432 0438 0432 043e 0434 044f 0442 044c 0441 044f'   # paroli na ekran ne vyvodiatsia
+$productionText = Cyr '0411 041e 0415 0412 0410 042f'   # BOEVAYA (production)
+$nothingChangesText = Cyr '043d 0438 0447 0435 0433 043e 0020 043d 0435 0020 043c 0435 043d 044f 0435 0442 0441 044f'   # nichego ne menyaetsya
+$shopName = Cyr '0422 0435 0441 0442 043e 0432 0438 0439 0020 043c 0430 0433 0430 0437 0438 043d'   # Testovyi mahazyn
+$twiceText = Cyr '0432 043a 0430 0437 0430 043d 0430 0020 0434 0432 0456 0447 0456'   # vkazana dvichi
+$twoWebCheckText = Cyr '0434 0432 0456 0020 043a 0430 0441 0438 0020 0057 0065 0062 0043 0068 0065 0063 006b'   # dvi kasy WebCheck
+$portText = Cyr '043f 043e 0440 0442'   # port
+$alreadyText = Cyr '0432 0436 0435 0020 043d 0430 043b 0430 0448 0442 043e 0432 0430 043d 0430'   # vzhe nalashtovana
+$unchangedText = Cyr '043d 0456 0447 043e 0433 043e 0020 043d 0435 0020 0437 043c 0456 043d 044e 0454 0442 044c 0441 044f'   # nichoho ne zminiuietsia
+
+$failures = 0
+$checks = 0
+function Check([string]$what, [bool]$ok, [string]$detail = '') {
+    $script:checks++
+    if ($ok) { Write-Host "  ok    $what" }
+    else { Write-Host "  FAIL  $what $detail"; $script:failures++ }
+}
+
+# ---- the fake world -------------------------------------------------------------------------
+
+New-Item -ItemType Directory -Force -Path $kit, $fakeWebCheck | Out-Null
+foreach ($folder in @('DB', 'Keys', 'Lic', 'Backup', 'Logo')) { New-Item -ItemType Directory -Force -Path (Join-Path $fakeWebCheck $folder) | Out-Null }
+foreach ($canary in @('DB\4000000001.db', 'DB\x', 'Keys\x', 'Lic\x', 'Backup\x')) {
+    [IO.File]::WriteAllText((Join-Path $fakeWebCheck $canary), 'canary: must never be opened by the kit')
+}
+$cp1251 = [Text.Encoding]::GetEncoding(1251)
+$settingsIni = @(
+    '[Main]'
+    "Name=$shopName"
+    '[Fns]'
+    '1=4000000001'
+    '2=4000000002'
+    '3=4000000003'
+    '[F1]'
+    'TIN=1234567890'
+    'FiscalMode=1'
+    'Path=C:\ProgramData\WebCheck\DB\4000000001.db'
+    'Offline=1'
+    'AutomatOfflineOn=1'
+    'OfflineMin=50'
+    'OfflineMax=500'
+    'PrinterWidth=80'
+    'AllowableCash=1'
+    'useecheckmegovua=0'
+    'KeyPassword=must-not-be-read'
+    '[F2]'
+    'TIN=87654321'
+    'FiscalMode=0'
+    'OfflineMin=10'
+    'OfflineMax=100'
+    'PrinterWidth=57'
+    '[F3]'
+    'TIN=1122334455'
+    'FiscalMode=1'
+) -join "`r`n"
+[IO.File]::WriteAllBytes((Join-Path $fakeWebCheck 'settings.ini'), $cp1251.GetBytes($settingsIni))
+$ospusIni = @('[OSPUS]', 'Server=acsk.example.invalid', 'KeyPass=secret-one', 'password=secret-two', 'UserPASSWORD=secret-three', 'Other=ok') -join "`r`n"
+[IO.File]::WriteAllBytes((Join-Path $fakeWebCheck 'ospus.ini'), $cp1251.GetBytes($ospusIni))
+[IO.File]::WriteAllBytes((Join-Path $fakeWebCheck 'Logo\ChekFooterSection.ini'), $cp1251.GetBytes("[Footer]`r`nLine1=Thanks"))
+[IO.File]::WriteAllText($keyFile, 'not a real key')
+
+# The kit's scripts as build.sh ships them: a byte-order mark and CRLF.
+$bom = New-Object System.Text.UTF8Encoding($true)
+foreach ($name in @('rehearsal.ps1', 'rig-mapping.ps1', 'rig-webcheck.ps1', 'rig-trust.ps1', 'setup.ps1', 'mapping.ps1')) {
+    $text = [IO.File]::ReadAllText((Join-Path $source $name), [Text.Encoding]::UTF8)
+    $text = ($text -replace "`r`n", "`n") -replace "`n", "`r`n"
+    [IO.File]::WriteAllText((Join-Path $kit $name), $text, $bom)
+}
+
+# prro.exe stand-in: logs every call; `admin import-webcheck-operators` answers --help (present),
+# --dry-run (a preview line) and the real run; FAKE_PRRO_NO_IMPORT - an older build without the
+# command; FAKE_PRRO_IMPORT_FAIL - the real run fails.
+$stubText = @(
+    '@echo off'
+    '>>"%~dp0prro-calls.log" echo %*'
+    'if not "%~2"=="import-webcheck-operators" exit /b 0'
+    'if defined FAKE_PRRO_NO_IMPORT goto noimport'
+    'if "%~3"=="--help" exit /b 0'
+    'echo %* | findstr /c:"--dry-run" >nul'
+    'if not errorlevel 1 goto dryrun'
+    'if defined FAKE_PRRO_IMPORT_FAIL goto fail'
+    'echo imported: Test Cashier One, tax ****0001'
+    'exit /b 0'
+    ':dryrun'
+    'echo Test Cashier One, tax ****0001, key file: found'
+    'exit /b 0'
+    ':fail'
+    'echo error: the WebCheck database could not be read 1>&2'
+    'exit /b 1'
+    ':noimport'
+    "echo error: unrecognized subcommand 'import-webcheck-operators' 1>&2"
+    'exit /b 2'
+) -join "`r`n"
+[IO.File]::WriteAllText($stub, $stubText + "`r`n", [Text.Encoding]::ASCII)
+
+$savedEnv = @{}
+foreach ($name in @('PRRO_WEBCHECK_DIR', 'PRRO_RIG_GATEWAY_EXE', 'PRRO_RIG_DATA', 'PRRO_WEBCHECK_TEE_SPOOL', 'PRRO_RIG_DPS_ENDPOINT', 'FAKE_PRRO_NO_IMPORT', 'FAKE_PRRO_IMPORT_FAIL')) {
+    $savedEnv[$name] = [Environment]::GetEnvironmentVariable($name)
+}
+$env:PRRO_WEBCHECK_DIR = $fakeWebCheck
+$env:PRRO_RIG_GATEWAY_EXE = $stub
+$env:PRRO_WEBCHECK_TEE_SPOOL = Join-Path $work 'spool'
+$env:PRRO_RIG_DPS_ENDPOINT = $null
+$env:FAKE_PRRO_NO_IMPORT = $null
+$env:FAKE_PRRO_IMPORT_FAIL = $null
+
+function Write-Answers([string]$json) { [IO.File]::WriteAllText($answersFile, $json, (New-Object System.Text.UTF8Encoding $false)) }
+function Remove-Answers { if (Test-Path -LiteralPath $answersFile) { Remove-Item -LiteralPath $answersFile } }
+$oneChosen = '{ "schema_version": 1, "registers": [ { "webcheck_fn": "4000000001", "gateway_fn": "4000000101" } ] }'
+
+function Get-PreviewDirs { return @(Get-ChildItem -LiteralPath ([IO.Path]::GetTempPath()) -Directory -Filter 'prro-rig-preview-*' -ErrorAction SilentlyContinue | ForEach-Object { $_.Name }) }
+
+# One GatewaySetup in a child process of the same PowerShell, with its own empty data folder and
+# the given lines on its standard input. Returns { code, out, data, calls }.
+function Invoke-Setup([string]$arguments = '', [string[]]$stdin = @(), [hashtable]$extraEnv = @{}, [string]$action = 'GatewaySetup', [string]$data = '') {
+    if (-not $data) { $data = Join-Path $work ('data-' + [Guid]::NewGuid().ToString('N').Substring(0, 8)) }
+    $env:PRRO_RIG_DATA = $data
+    if (Test-Path -LiteralPath $stubLog) { Remove-Item -LiteralPath $stubLog }
+    foreach ($k in $extraEnv.Keys) { [Environment]::SetEnvironmentVariable($k, $extraEnv[$k]) }
+    try {
+        $script = (Join-Path $kit 'rehearsal.ps1') -replace "'", "''"
+        $command = "[Console]::OutputEncoding = [Text.Encoding]::UTF8; & '$script' -Action $action $arguments; exit `$LASTEXITCODE"
+        $psi = New-Object System.Diagnostics.ProcessStartInfo
+        $psi.FileName = $engine
+        $psi.Arguments = '-NoProfile -ExecutionPolicy Bypass -Command "' + $command + '"'
+        $psi.WorkingDirectory = $work
+        $psi.UseShellExecute = $false
+        $psi.RedirectStandardInput = $true
+        $psi.RedirectStandardOutput = $true
+        $psi.RedirectStandardError = $true
+        $psi.StandardOutputEncoding = [Text.Encoding]::UTF8
+        $p = [System.Diagnostics.Process]::Start($psi)
+        foreach ($line in $stdin) { $p.StandardInput.WriteLine($line) }
+        $p.StandardInput.Close()
+        $out = $p.StandardOutput.ReadToEndAsync()
+        $err = $p.StandardError.ReadToEndAsync()
+        if (-not $p.WaitForExit(180000)) { $p.Kill(); throw 'GatewaySetup did not finish in 3 minutes' }
+        $p.WaitForExit()
+        $calls = @()
+        if (Test-Path -LiteralPath $stubLog) { $calls = @([IO.File]::ReadAllLines($stubLog) | Where-Object { $_.Trim() }) }
+        return [pscustomobject]@{ code = $p.ExitCode; out = ($out.Result + $err.Result); data = $data; calls = $calls }
+    }
+    finally {
+        foreach ($k in $extraEnv.Keys) { [Environment]::SetEnvironmentVariable($k, $null) }
+    }
+}
+
+function Get-Calls($run, [string]$pattern) { return @($run.calls | Where-Object { $_ -match $pattern }) }
+function Get-ImportCalls($run) { return @(Get-Calls $run '\bimport-webcheck-operators\b' | Where-Object { $_ -notmatch '--help' }) }
+function Show-Output($run) { Write-Host ('    | ' + (($run.out -split "`r?`n") -join "`n    | ")) }
+
+try {
+    # ---- the guard, the INI reader, the parsers (in this process) ---------------------------
+    . (Join-Path $kit 'rig-mapping.ps1')
+    . (Join-Path $kit 'rig-webcheck.ps1')
+
+    Write-Host 'The kit scripts parse'
+    foreach ($name in @('rehearsal.ps1', 'rig-mapping.ps1', 'rig-webcheck.ps1', 'rig-trust.ps1', 'setup.ps1', 'mapping.ps1')) {
+        $tokens = $null
+        $errors = $null
+        [void][System.Management.Automation.Language.Parser]::ParseFile((Join-Path $kit $name), [ref]$tokens, [ref]$errors)
+        Check "$name has no parse errors" (@($errors).Count -eq 0) (@($errors) -join '; ')
+    }
+
+    Write-Host 'Guard: only settings.ini, ospus.ini, Logo\ChekFooterSection.ini under the WebCheck folder'
+    $allowed = @('settings.ini', 'SETTINGS.INI', 'ospus.ini', 'Logo\ChekFooterSection.ini', 'Logo/ChekFooterSection.ini',
+        'DB\..\settings.ini', (Join-Path $fakeWebCheck 'settings.ini'))
+    foreach ($name in $allowed) {
+        $ok = $true
+        try { [void](Resolve-WebCheckFile $fakeWebCheck $name) } catch { $ok = $false }
+        Check "allows $name" $ok
+    }
+    $refused = @('DB\x', 'Keys\x', 'Lic\x', 'Backup\x', 'DB\4000000001.db', 'db\X', 'DB', 'Keys', '.\Backup\x', '..\x',
+        '..\WebCheck\DB\x', 'Logo\..\Keys\x', 'settings.ini\..\Lic\x', 'Logo\..\..\WebCheck\Backup\x', 'Logo',
+        'Logo\other.ini', 'settings.ini:secret', 'settings.ini::$DATA', 'settings.bak', '', ' ',
+        (Join-Path $fakeWebCheck 'DB\x'), (Join-Path $fakeWebCheck 'Keys\x'), ('\\?\' + (Join-Path $fakeWebCheck 'DB\x')),
+        (Join-Path $env:windir 'win.ini'))
+    foreach ($name in $refused) {
+        $threw = $false
+        try { [void](Resolve-WebCheckFile $fakeWebCheck $name) } catch { $threw = $true }
+        Check "refuses '$name'" $threw
+    }
+    $threw = $false
+    try { [void](Read-WebCheckIni $fakeWebCheck 'DB\4000000001.db') } catch { $threw = $true }
+    Check 'reading goes through the guard (DB\4000000001.db refused by the reader)' $threw
+
+    Write-Host 'settings.ini (cp1251)'
+    $ini = Read-WebCheckIni $fakeWebCheck 'settings.ini'
+    Check 'a Cyrillic value is decoded as cp1251' ($ini['Main']['Name'] -ceq $shopName) "got [$($ini['Main']['Name'])]"
+    Check 'sections and keys are case-insensitive' ($ini['fns']['1'] -eq '4000000001' -and $ini['f1']['tin'] -eq '1234567890')
+    Check 'a value named *pass* is not read' (-not $ini['F1'].ContainsKey('KeyPassword'))
+    $wc = Get-WebCheckRegisters $fakeWebCheck
+    Check 'no problem reading the fake WebCheck' (-not $wc.problem) $wc.problem
+    Check 'three registers, in [Fns] order' ((@($wc.registers | ForEach-Object { $_.fn }) -join ',') -eq '4000000001,4000000002,4000000003')
+    Check 'FiscalMode 1 = production, 0 = test' ((@($wc.registers | ForEach-Object { $_.production }) -join ',') -eq 'True,False,True')
+    Check 'TIN per register' ((@($wc.registers | ForEach-Object { $_.tin }) -join ',') -eq '1234567890,87654321,1122334455')
+    Check 'PrinterWidth per register' ((@($wc.registers | ForEach-Object { $_.printer_width }) -join ',') -eq '80,57,')
+    $codes = Get-WebCheckOfflineCodes $wc.registers[0]
+    Check 'OfflineMin / OfflineMax of the first register' ($null -ne $codes -and $codes.min -eq 50 -and $codes.max -eq 500)
+    Check 'no offline codes when WebCheck has none' ($null -eq (Get-WebCheckOfflineCodes $wc.registers[2]))
+    Check 'no offline codes when min > max' ($null -eq (Get-WebCheckOfflineCodes ([pscustomobject]@{ offline_min = '9'; offline_max = '3' })))
+    $missing = Get-WebCheckRegisters $noWebCheck
+    Check 'no WebCheck folder: a plain problem, no registers' ($missing.problem -and @($missing.registers).Count -eq 0)
+
+    Write-Host 'ospus.ini: nothing named *pass*'
+    $ospus = Read-WebCheckIni $fakeWebCheck 'ospus.ini'
+    Check 'no key containing pass survives' (@($ospus['OSPUS'].Keys | Where-Object { $_ -match 'pass' }).Count -eq 0) (@($ospus['OSPUS'].Keys) -join ',')
+    Check 'the other values are there' ($ospus['OSPUS']['Other'] -eq 'ok' -and $ospus['OSPUS']['Server'] -eq 'acsk.example.invalid')
+    Check 'the footer file is readable through the guard' ((Read-WebCheckIni $fakeWebCheck 'Logo\ChekFooterSection.ini')['Footer']['Line1'] -eq 'Thanks')
+
+    Write-Host 'Tax numbers on screen: last 4 digits'
+    Check '1234567890 -> ****7890' ((Format-TaxNumber '1234567890') -eq '****7890')
+    Check 'a short number is fully hidden' ((Format-TaxNumber '123') -eq '****')
+    Check 'an empty number shows no digits' ((Format-TaxNumber '') -notmatch '\d')
+
+    Write-Host 'The gateway register is never a WebCheck register'
+    $p = @(Test-GatewayRegisterNotWebCheck $wc.registers '4000000001')
+    Check 'a production WebCheck register is refused, saying production' ($p.Count -eq 1 -and $p[0].Contains($productionText)) ($p -join ' ')
+    Check 'a test WebCheck register is refused too' (@(Test-GatewayRegisterNotWebCheck $wc.registers '4000000002').Count -eq 1)
+    Check 'our own test register is fine' (@(Test-GatewayRegisterNotWebCheck $wc.registers '4000000101').Count -eq 0)
+
+    Write-Host 'The answers file'
+    Write-Answers '{ "schema_version": 1, "registers": [ { "webcheck_fn": "4000000001", "gateway_fn": "4000000101" }, { "webcheck_fn": "4000000002", "gateway_fn": "4000000102", "tax_number": "12345678", "port": 18090 } ] }'
+    $a = Read-GatewayAnswers $answersFile 18080
+    Check 'two registers, no problems' (@($a.registers).Count -eq 2 -and @($a.problems).Count -eq 0) (@($a.problems) -join '; ')
+    Check 'default port 18080, given port kept' ($a.registers[0].port -eq 18080 -and $a.registers[1].port -eq 18090)
+    $plan = New-PlanRegister $wc $a.registers[0].webcheck_fn $a.registers[0].gateway_fn $a.registers[0].tax_number $a.registers[0].port
+    Check 'no tax_number -> the TIN of the mirrored register in WebCheck' ($plan.tax_number -eq '1234567890' -and $plan.tax_from_webcheck)
+    Check 'offline codes come with the mirrored register' ($null -ne $plan.offline -and $plan.offline.max -eq 500)
+    $plan2 = New-PlanRegister $wc $a.registers[1].webcheck_fn $a.registers[1].gateway_fn $a.registers[1].tax_number $a.registers[1].port
+    Check 'a given tax_number is kept' ($plan2.tax_number -eq '12345678' -and -not $plan2.tax_from_webcheck)
+    Write-Answers '{ "schema_version": 1, "registers": [ { "gateway_fn": "4000000101" } ] }'
+    Check 'webcheck_fn is required (nothing is chosen by default)' (@((Read-GatewayAnswers $answersFile).problems).Count -eq 1)
+    Write-Answers '{ "schema_version": 2, "registers": [] }'
+    Check 'schema_version must be 1' (@((Read-GatewayAnswers $answersFile).problems).Count -eq 1)
+    Write-Answers '{ "schema_version": 1, "registers": [ { "webcheck_fn": "4000000001", "gateway_fn": "123" } ] }'
+    Check 'a malformed gateway_fn is a problem' (@((Read-GatewayAnswers $answersFile).problems).Count -eq 1)
+    Write-Answers 'this is not json'
+    Check 'not JSON is a problem, not a crash' (@((Read-GatewayAnswers $answersFile).problems).Count -eq 1)
+    Write-Answers '{ "schema_version": 1, "registers": [] }'
+    $empty = Read-GatewayAnswers $answersFile
+    Check 'an empty list = nothing chosen, no problem' (@($empty.registers).Count -eq 0 -and @($empty.problems).Count -eq 0)
+    Remove-Answers
+
+    Write-Host 'Each register once on one gateway (rig-mapping.ps1)'
+    $row = { param($w, $g, $p) [pscustomobject]@{ webcheck = $w; gateway = $g; port = $p } }
+    Check 'two different registers on two ports: fine' (@(Test-RegisterUniqueness @((& $row '4000000001' '4000000101' 18080), (& $row '4000000002' '4000000102' 18081))).Count -eq 0)
+    $u = @(Test-RegisterUniqueness @((& $row '4000000001' '4000000101' 18080), (& $row '4000000001' '4000000102' 18081)))
+    Check 'rule 1: the same WebCheck register twice' ($u.Count -eq 1 -and $u[0].Contains("WebCheck 4000000001 $twiceText")) ($u -join ' / ')
+    $u = @(Test-RegisterUniqueness @((& $row '4000000001' '4000000101' 18080), (& $row '4000000002' '4000000101' 18081)))
+    Check 'rule 2: two WebCheck registers on one gateway register, both named' ($u.Count -eq 1 -and $u[0].Contains($twoWebCheckText) -and $u[0].Contains('(4000000001, 4000000002)') -and $u[0].Contains('4000000101')) ($u -join ' / ')
+    $u = @(Test-RegisterUniqueness @((& $row '4000000001' '4000000101' 18080), (& $row '4000000001' '4000000101' 18080)))
+    Check 'rule 3: the same gateway register twice in another way (the row repeated)' (@($u | Where-Object { $_.Contains("4000000101 $twiceText") }).Count -eq 1) ($u -join ' / ')
+    $u = @(Test-RegisterUniqueness @((& $row '4000000001' '4000000101' 18080), (& $row '4000000002' '4000000102' 18080)))
+    Check 'rule 4: two gateway registers on one port, both named' ($u.Count -eq 1 -and $u[0].StartsWith("$portText 18080") -and $u[0].Contains('4000000101, 4000000102')) ($u -join ' / ')
+    $u = @(Test-RegistersAgainstRecorded @((& $row '4000000002' '4000000101' 18080)) @((& $row '4000000001' '4000000101' 18080)))
+    Check 'rule 5: a gateway register already set up under another WebCheck register' ($u.Count -eq 1 -and $u[0].Contains($alreadyText) -and $u[0].Contains('4000000001') -and $u[0].Contains('4000000002')) ($u -join ' / ')
+    $mine = @((& $row '4000000001' '4000000101' 18080), (& $row '4000000002' '4000000102' 18081))
+    $again = @((& $row '4000000002' '4000000102' 18081), (& $row '4000000001' '4000000101' 18080))
+    Check 'an identical re-run is not a duplicate (in any order)' ((Test-SameRegisters $again $mine) -and @(Test-RegistersAgainstRecorded $again $mine).Count -eq 0)
+    Check 'a different port is not identical' (-not (Test-SameRegisters @((& $row '4000000001' '4000000101' 18090)) @((& $row '4000000001' '4000000101' 18080))))
+    $saved = @(Test-RigMapping ([pscustomobject]@{ registers = @((& $row '4000000001' '4000000101' 18080), (& $row '4000000002' '4000000101' 18081)); cashiers = @(); pay_forms = @() }))
+    Check 'the mapping window refuses on save with the same rule' (@($saved | Where-Object { $_.Contains($twoWebCheckText) }).Count -eq 1) ($saved -join ' / ')
+
+    Write-Host 'The summary'
+    $setup = [pscustomobject]@{ source = 'test'; registers = @($plan); cashier_mode = 'import'; cashier_reason = ''; writes = @('X:\prro.toml') }
+    $plan.preview = @('Test Cashier One, tax ****0001')
+    $text = (@(Get-GatewaySetupSummary $wc $setup) -join "`n")
+    Check 'shows the masked tax number' ($text.Contains('****7890'))
+    Check 'never a full tax number' (-not ($text.Contains('1234567890') -or $text.Contains('87654321') -or $text.Contains('1122334455')))
+    $split = $text.IndexOf($notChosenText)
+    Check 'the not-chosen registers are listed apart ("ne obrani - ne chipaiemo")' ($split -gt 0 -and $text.IndexOf('4000000002') -gt $split -and $text.IndexOf('4000000003') -gt $split -and $text.IndexOf('4000000001') -lt $split)
+    Check 'says cashiers and keys come from WebCheck, passwords not shown' ($text.Contains($cashiersText) -and $text.Contains($noPasswordsText))
+
+    # ---- GatewaySetup end to end (child processes) -------------------------------------------
+    $previewDirsBefore = Get-PreviewDirs
+
+    Write-Host 'Answers file, one of three registers chosen, -DryRun'
+    Write-Answers $oneChosen
+    $run = Invoke-Setup '-DryRun'
+    Check 'exits 0' ($run.code -eq 0) "exit=$($run.code)"
+    Check '-DryRun writes nothing' (-not (Test-Path -LiteralPath $run.data))
+    $imports = @(Get-ImportCalls $run)
+    Check 'the import is called exactly once (the dry run), for the chosen register' ($imports.Count -eq 1 -and $imports[0] -match '--dry-run' -and $imports[0] -match '--webcheck-fn 4000000001\b' -and $imports[0] -match '--fn 4000000101\b') ($imports -join ' | ')
+    Check 'no call ever names a register that was not chosen' (@($run.calls | Where-Object { $_ -match '4000000002|4000000003' }).Count -eq 0)
+    Check 'nothing asks for a cashier or a password' (@(Get-Calls $run 'add-operator').Count -eq 0)
+    Check 'the summary masks the tax number' ($run.out.Contains('****7890') -and -not $run.out.Contains('1234567890') -and -not $run.out.Contains('1122334455'))
+    Check 'the summary separates the not-chosen registers' ($run.out.Contains($notChosenText))
+    Check 'the summary says where the cashiers come from' ($run.out.Contains($cashiersText) -and $run.out.Contains($noPasswordsText))
+    Check 'the summary shows the gateway''s preview of the cashiers' ($run.out.Contains('Test Cashier One'))
+    Check 'the summary shows the register-numbers check passed' ($run.out.Contains((Cyr '041d 043e 043c 0435 0440 0438 0020 043a 0430 0441')) -and $run.out.Contains('- ok.'))
+    if ($run.code -ne 0) { Show-Output $run }
+
+    Write-Host 'Answers file, -Yes: the real setup'
+    $run = Invoke-Setup '-Yes'
+    Check 'exits 0' ($run.code -eq 0) "exit=$($run.code)"
+    $toml = Join-Path $run.data 'gateway\prro.toml'
+    Check 'prro.toml written' (Test-Path -LiteralPath $toml)
+    if (Test-Path -LiteralPath $toml) {
+        $tomlText = [IO.File]::ReadAllText($toml)
+        Check 'prro.toml: the test register on its port, the demo DPS, [supervisor] where add-register finds it' ($tomlText.Contains('fn = "4000000101"') -and $tomlText.Contains('port = 18080') -and $tomlText.Contains('endpoint = "https://cabinet.tax.gov.ua:9443"') -and $tomlText.Contains("`n[supervisor]`n"))
+        Check 'prro.toml: no WebCheck register in it' (-not ($tomlText -match '400000000[123]'))
+    }
+    $settingsFile = Join-Path $run.data 'rehearsal.settings.json'
+    Check 'rehearsal.settings.json written' (Test-Path -LiteralPath $settingsFile)
+    if (Test-Path -LiteralPath $settingsFile) {
+        $mapping = Get-RigMapping ([IO.File]::ReadAllText($settingsFile) | ConvertFrom-Json)
+        Check 'the mapping is pre-filled: WebCheck 4000000001 -> gateway 4000000101 on 18080' ((@($mapping.registers | ForEach-Object { "$($_.webcheck)=$($_.gateway)@$($_.port)" }) -join ',') -eq '4000000001=4000000101@18080')
+        Check 'no cashier rows needed (the imported cashiers keep their numbers)' (@($mapping.cashiers).Count -eq 0)
+        Check 'the mirror arguments follow' ((@(Get-MirrorMapArguments $mapping) -join ' ') -eq '--gateway http://127.0.0.1:18080 --fn-map 4000000001=4000000101')
+    }
+    $addFn = @(Get-Calls $run '\badd-fn\b')
+    Check 'add-fn: test mode, tax number from WebCheck, offline codes from WebCheck' ($addFn.Count -ge 1 -and $addFn[-1] -match '--fn 4000000101 --tax-number 1234567890 --fiscal-mode test --min-offline-codes 50 --max-offline-codes 500')
+    $imports = @(Get-ImportCalls $run)
+    $real = @($imports | Where-Object { $_ -notmatch '--dry-run' })
+    Check 'the real import: exactly once, the chosen register only' ($real.Count -eq 1 -and $real[0] -match '--config prro.toml --fn 4000000101 ' -and $real[0] -match '--webcheck-fn 4000000001\b') ($imports -join ' | ')
+    Check 'the dry run before it: exactly once' (@($imports | Where-Object { $_ -match '--dry-run' }).Count -eq 1)
+    Check 'no call names a register that was not chosen' (@($run.calls | Where-Object { $_ -match '4000000002|4000000003' }).Count -eq 0)
+    Check 'no add-operator (no password asked)' (@(Get-Calls $run 'add-operator').Count -eq 0)
+    $order = @($run.calls | ForEach-Object { if ($_ -match '^migrate') { 'migrate' } elseif ($_ -match 'add-fn') { 'add-fn' } elseif ($_ -match 'import-webcheck-operators.*--dry-run') { 'dry' } elseif ($_ -match 'import-webcheck-operators --config') { 'import' } })
+    Check 'order: probe, preview (migrate, add-fn, dry run), then migrate, add-fn, import' (($order -join ',') -eq 'migrate,add-fn,dry,migrate,add-fn,import') ($order -join ',')
+    if ($run.code -ne 0) { Show-Output $run }
+
+    Write-Host 'Confirmation'
+    $run = Invoke-Setup '' @('n')
+    Check 'answer n: cancelled, exit 1' ($run.code -eq 1) "exit=$($run.code)"
+    Check 'answer n: nothing written' (-not (Test-Path -LiteralPath $run.data))
+    Check 'answer n: no real import' (@(Get-ImportCalls $run | Where-Object { $_ -notmatch '--dry-run' }).Count -eq 0)
+    $run = Invoke-Setup '' @('Y')
+    Check 'answer Y: set up' ($run.code -eq 0 -and (Test-Path -LiteralPath (Join-Path $run.data 'gateway\prro.toml'))) "exit=$($run.code)"
+
+    Write-Host 'Refusals: the gateway register named in the answers file is a WebCheck register'
+    Write-Answers '{ "schema_version": 1, "registers": [ { "webcheck_fn": "4000000001", "gateway_fn": "4000000003" } ] }'
+    $run = Invoke-Setup '-Yes'
+    Check 'a PRODUCTION WebCheck register as the gateway''s own: refused' ($run.code -ne 0 -and $run.out.Contains('4000000003') -and $run.out.Contains($productionText)) "exit=$($run.code)"
+    Check 'refused: nothing written, the gateway never called' (-not (Test-Path -LiteralPath $run.data) -and $run.calls.Count -eq 0)
+    Write-Answers '{ "schema_version": 1, "registers": [ { "webcheck_fn": "4000000001", "gateway_fn": "4000000002" } ] }'
+    $run = Invoke-Setup '-Yes'
+    Check 'a TEST WebCheck register as the gateway''s own: refused too' ($run.code -ne 0 -and -not (Test-Path -LiteralPath $run.data)) "exit=$($run.code)"
+
+    Write-Host 'Nothing chosen'
+    Write-Answers '{ "schema_version": 1, "registers": [] }'
+    $run = Invoke-Setup '-Yes'
+    Check 'answers file with no registers: exit 0, no writes, no calls' ($run.code -eq 0 -and -not (Test-Path -LiteralPath $run.data) -and $run.calls.Count -eq 0 -and $run.out.Contains($nothingChangesText)) "exit=$($run.code)"
+    Remove-Answers
+    $run = Invoke-Setup '-Yes' @('')
+    Check 'no answers file, Enter at the choice: exit 0, no writes, no calls' ($run.code -eq 0 -and -not (Test-Path -LiteralPath $run.data) -and $run.calls.Count -eq 0 -and $run.out.Contains($nothingChangesText)) "exit=$($run.code)"
+
+    Write-Host 'Each register once: the answers file, refused before any write or gateway call'
+    $cases = @(
+        @('rule 1: WebCheck register twice', '[ { "webcheck_fn": "4000000001", "gateway_fn": "4000000101" }, { "webcheck_fn": "4000000001", "gateway_fn": "4000000102" } ]', "WebCheck 4000000001 $twiceText"),
+        @('rule 2: two WebCheck registers on one gateway register', '[ { "webcheck_fn": "4000000001", "gateway_fn": "4000000101" }, { "webcheck_fn": "4000000002", "gateway_fn": "4000000101" } ]', "$twoWebCheckText (4000000001, 4000000002)"),
+        @('rule 3: the same gateway register twice', '[ { "webcheck_fn": "4000000001", "gateway_fn": "4000000101" }, { "webcheck_fn": "4000000001", "gateway_fn": "4000000101" } ]', "4000000101 $twiceText"),
+        @('rule 4: one port for two gateway registers', '[ { "webcheck_fn": "4000000001", "gateway_fn": "4000000101", "port": 18740 }, { "webcheck_fn": "4000000002", "gateway_fn": "4000000102", "port": 18740 } ]', "$portText 18740")
+    )
+    foreach ($case in $cases) {
+        Write-Answers ('{ "schema_version": 1, "registers": ' + $case[1] + ' }')
+        $run = Invoke-Setup '-Yes'
+        Check "$($case[0]): refused, naming the numbers; nothing written, no call" ($run.code -ne 0 -and $run.out.Contains($case[2]) -and -not (Test-Path -LiteralPath $run.data) -and $run.calls.Count -eq 0) "exit=$($run.code)"
+    }
+    Remove-Answers
+
+    Write-Host 'Each register once: the interactive choice'
+    $run = Invoke-Setup '-Yes' @('1 1', '')
+    Check 'rule 1: the same register picked twice is refused and asked again' ($run.code -eq 0 -and $run.out.Contains("WebCheck 4000000001 $twiceText") -and -not (Test-Path -LiteralPath $run.data) -and $run.calls.Count -eq 0) "exit=$($run.code)"
+    $run = Invoke-Setup '-Yes' @('1 2', '4000000101', '', '4000000101', '')
+    Check 'rule 2: two chosen registers given one gateway register: refused, nothing written, no call' ($run.code -ne 0 -and $run.out.Contains("$twoWebCheckText (4000000001, 4000000002)") -and -not (Test-Path -LiteralPath $run.data) -and $run.calls.Count -eq 0) "exit=$($run.code)"
+
+    Write-Host 'Each register once: against what this gateway already has'
+    Write-Answers '{ "schema_version": 1, "registers": [ { "webcheck_fn": "4000000001", "gateway_fn": "4000000101", "port": 18741 } ] }'
+    $run = Invoke-Setup '-Yes'
+    $setUp = $run.data
+    Check 'a gateway set up (4000000001 -> 4000000101 on 18741)' ($run.code -eq 0) "exit=$($run.code)"
+    $settingsBefore = [IO.File]::ReadAllText((Join-Path $setUp 'rehearsal.settings.json'))
+    $tomlBefore = [IO.File]::ReadAllText((Join-Path $setUp 'gateway\prro.toml'))
+    $run = Invoke-Setup '-Yes' @() @{} 'GatewaySetup' $setUp
+    Check 'an identical re-run is not a duplicate: exit 0, "nothing changes", no gateway call' ($run.code -eq 0 -and $run.out.Contains($unchangedText) -and $run.calls.Count -eq 0) "exit=$($run.code)"
+    Check 'an identical re-run changes no file' ([IO.File]::ReadAllText((Join-Path $setUp 'rehearsal.settings.json')) -eq $settingsBefore -and [IO.File]::ReadAllText((Join-Path $setUp 'gateway\prro.toml')) -eq $tomlBefore)
+    Write-Answers '{ "schema_version": 1, "registers": [ { "webcheck_fn": "4000000002", "gateway_fn": "4000000101", "port": 18741 } ] }'
+    $run = Invoke-Setup '-Yes' @() @{} 'GatewaySetup' $setUp
+    Check 'rule 5: the gateway register already set up under another WebCheck register: refused, naming both' ($run.code -ne 0 -and $run.out.Contains($alreadyText) -and $run.out.Contains('4000000001') -and $run.out.Contains('4000000002') -and $run.calls.Count -eq 0) "exit=$($run.code)"
+    Check 'rule 5: nothing changed' ([IO.File]::ReadAllText((Join-Path $setUp 'rehearsal.settings.json')) -eq $settingsBefore)
+    Remove-Answers
+
+    Write-Host 'Each register once: gateway-add-register against what is set up'
+    $addCases = @(
+        @('rule 5: the gateway register under another WebCheck register', '-GatewayFn 4000000101 -WebCheckFn 4000000002 -TaxNumber 12345678 -SkipOperator', $alreadyText),
+        @('rule 1: a WebCheck register already mirrored', '-GatewayFn 4000000102 -WebCheckFn 4000000001 -TaxNumber 12345678 -SkipOperator', "WebCheck 4000000001 $twiceText"),
+        @('rule 4: the port already taken', '-GatewayFn 4000000102 -WebCheckFn 4000000002 -TaxNumber 12345678 -Port 18741 -SkipOperator', "$portText 18741")
+    )
+    foreach ($case in $addCases) {
+        $run = Invoke-Setup $case[1] @() @{} 'GatewayAddRegister' $setUp
+        Check "add-register $($case[0]): refused, no call, nothing changed" ($run.code -ne 0 -and $run.out.Contains($case[2]) -and $run.calls.Count -eq 0 -and [IO.File]::ReadAllText((Join-Path $setUp 'rehearsal.settings.json')) -eq $settingsBefore) "exit=$($run.code)"
+    }
+    $run = Invoke-Setup '-GatewayFn 4000000101 -WebCheckFn 4000000001 -TaxNumber 12345678 -SkipOperator' @() @{} 'GatewayAddRegister' $setUp
+    Check 'add-register the same pair again: exit 0, nothing changes, no call' ($run.code -eq 0 -and $run.out.Contains($unchangedText) -and $run.calls.Count -eq 0 -and [IO.File]::ReadAllText((Join-Path $setUp 'gateway\prro.toml')) -eq $tomlBefore) "exit=$($run.code)"
+    $run = Invoke-Setup '-GatewayFn 4000000102 -WebCheckFn 4000000002 -TaxNumber 12345678 -SkipOperator' @() @{} 'GatewayAddRegister' $setUp
+    Check 'add-register a really new pair: added (next port 18742)' ($run.code -eq 0 -and [IO.File]::ReadAllText((Join-Path $setUp 'gateway\prro.toml')).Contains('port = 18742')) "exit=$($run.code)"
+    if ($run.code -ne 0) { Show-Output $run }
+
+    Write-Host 'No answers file, WebCheck readable: choose, then the gateway register'
+    $run = Invoke-Setup '-DryRun' @('1', '4000000101', '')
+    Check 'exits 0, writes nothing' ($run.code -eq 0 -and -not (Test-Path -LiteralPath $run.data)) "exit=$($run.code)"
+    $imports = @(Get-ImportCalls $run)
+    Check 'the dry run only for the chosen register' ($imports.Count -eq 1 -and $imports[0] -match '--webcheck-fn 4000000001\b')
+    Check 'the summary shows the choice and the WebCheck tax number masked' ($run.out.Contains('4000000101') -and $run.out.Contains('****7890') -and -not $run.out.Contains('1234567890'))
+    if ($run.code -ne 0) { Show-Output $run }
+
+    Write-Host 'No answers file, no WebCheck: the old questions'
+    $run = Invoke-Setup '-DryRun' @('4000000101', '12345678', '4000000001', '3000000001', 'Test Cashier', 'test-cashier.key', '') @{ PRRO_WEBCHECK_DIR = $noWebCheck }
+    Check 'exits 0, writes nothing' ($run.code -eq 0 -and -not (Test-Path -LiteralPath $run.data)) "exit=$($run.code)"
+    Check 'says plainly that WebCheck was not found' ($run.out.Contains($noWebCheck) -or $run.out.Contains('WebCheck:'))
+    Check 'every old answer is in the summary (register, tax, WebCheck register, cashier)' ($run.out.Contains('4000000101') -and $run.out.Contains('****5678') -and $run.out.Contains('4000000001') -and $run.out.Contains('****0001') -and $run.out.Contains('Test Cashier'))
+    Check 'the gateway is not asked to import anything' (@(Get-Calls $run 'import-webcheck-operators').Count -eq 0)
+    if ($run.code -ne 0) { Show-Output $run }
+    $env:PRRO_WEBCHECK_DIR = $fakeWebCheck
+
+    Write-Host 'Fallback: an older gateway without import-webcheck-operators'
+    Write-Answers $oneChosen
+    $run = Invoke-Setup '-Yes' @('3000000001', 'Test Cashier', 'test-cashier.key', '') @{ FAKE_PRRO_NO_IMPORT = '1' }
+    Check 'exits 0' ($run.code -eq 0) "exit=$($run.code)"
+    Check 'says so plainly (names the missing command)' ($run.out.Contains('import-webcheck-operators'))
+    Check 'only the probe asked about the command' (@(Get-Calls $run 'import-webcheck-operators').Count -eq 1 -and @(Get-Calls $run 'import-webcheck-operators --help').Count -eq 1)
+    $op = @(Get-Calls $run 'add-operator')
+    Check 'the cashier is added the old way (the gateway asks the key password)' ($op.Count -eq 1 -and $op[0] -match '--fn 4000000101 --inn 3000000001 ' -and $op[0] -match 'test-cashier\.key') ($op -join ' | ')
+    if (Test-Path -LiteralPath (Join-Path $run.data 'rehearsal.settings.json')) {
+        $mapping = Get-RigMapping ([IO.File]::ReadAllText((Join-Path $run.data 'rehearsal.settings.json')) | ConvertFrom-Json)
+        Check 'the typed cashier is in the mapping' ((@($mapping.cashiers | ForEach-Object { "$($_.webcheck)=$($_.gateway)" }) -join ',') -eq '3000000001=3000000001')
+    }
+    if ($run.code -ne 0) { Show-Output $run }
+
+    Write-Host 'Fallback: the import fails after the confirmation'
+    $run = Invoke-Setup '-Yes' @('3000000001', 'Test Cashier', 'test-cashier.key', '') @{ FAKE_PRRO_IMPORT_FAIL = '1' }
+    Check 'exits 0' ($run.code -eq 0) "exit=$($run.code)"
+    $real = @(Get-ImportCalls $run | Where-Object { $_ -notmatch '--dry-run' })
+    $op = @(Get-Calls $run 'add-operator')
+    Check 'the import was tried once, then the cashier added the old way' ($real.Count -eq 1 -and $op.Count -eq 1)
+    $lastTwo = @($run.calls | Select-Object -Last 2)
+    Check 'add-operator comes after the failed import' ($lastTwo.Count -eq 2 -and $lastTwo[0] -match 'import-webcheck-operators' -and $lastTwo[1] -match 'add-operator')
+    Check 'the gateway''s error is shown' ($run.out.Contains('could not be read'))
+    if ($run.code -ne 0) { Show-Output $run }
+    Remove-Answers
+
+    Write-Host 'The service install closes the gateway folder: -DryRun shows the rights, changes nothing'
+    Write-Answers '{ "schema_version": 1, "registers": [ { "webcheck_fn": "4000000001", "gateway_fn": "4000000101", "port": 18731 } ] }'
+    $run = Invoke-Setup '-Yes'
+    Check 'a gateway set up for it' ($run.code -eq 0) "exit=$($run.code)"
+    $gatewayDir = Join-Path $run.data 'gateway'
+    . (Join-Path $kit 'rig-trust.ps1')
+    $before = Get-DirAccess $gatewayDir
+    $run = Invoke-Setup '-DryRun' @() @{ PRRO_RIG_SERVICE_NAME = ('PrroKitTestNoSuchService' + (Get-Random -Maximum 1000000)) } 'GatewayServiceOn' $run.data
+    Check 'GatewayServiceOn -DryRun exits 0 without an administrator' ($run.code -eq 0) "exit=$($run.code)"
+    Check 'shows the owner command' ($run.out.Contains("/setowner *S-1-5-32-544 /T /C /Q"))
+    Check 'shows the reset of everything inside' ($run.out.Contains('/reset /T /C /Q'))
+    Check 'shows the folder rights: SYSTEM and Administrators by SID, inheritance removed' ($run.out.Contains('/inheritance:r /grant:r *S-1-5-18:(OI)(CI)F *S-1-5-32-544:(OI)(CI)F /C /Q'))
+    Check 'names the gateway folder' ($run.out.Contains($gatewayDir))
+    Check 'nothing applied: the folder still inherits as before' ((Get-DirAccess $gatewayDir).protected -eq $before.protected -and -not (Get-DirAccess $gatewayDir).protected)
+    Check 'no service installed (the gateway was not called)' ($run.calls.Count -eq 0)
+    if ($run.code -ne 0) { Show-Output $run }
+    Remove-Answers
+
+    Check 'the preview''s temporary folders are all removed' ((@(Get-PreviewDirs) -join ',') -eq ($previewDirsBefore -join ','))
+}
+finally {
+    foreach ($name in $savedEnv.Keys) { [Environment]::SetEnvironmentVariable($name, $savedEnv[$name]) }
+    Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
+}
+
+Write-Host ''
+if ($failures -gt 0) {
+    Write-Host "GATEWAY SETUP TESTS FAILED: $failures of $checks check(s)."
+    exit 1
+}
+Write-Host "Gateway setup tests passed: $checks checks ($($PSVersionTable.PSEdition) $($PSVersionTable.PSVersion))."

@@ -259,6 +259,13 @@ pub struct RefModel {
     // at the NEXT shift-open, and left UNTOUCHED by a force-close (so the next
     // open carries the force-closed shift's opening, exactly like prod).
     pub carry_cash_kop: i64,
+    /// The register's cash mode (migration 052, operator decision 2026-12-14): `true` — CARRY, a
+    /// new shift opens on `carry_cash_kop`; `false` — RESET, it opens on 0 (prod's default, like
+    /// WebCheck: no `cash_carry_settings` row).  Fixed for a whole case: the harness sets the
+    /// register's row before the first op ([`Self::with_cash_carry`] + `FuzzCtx::set_cash_carry`),
+    /// and no op changes it.  `carry_cash_kop` keeps mirroring the persisted closing drawer in
+    /// both modes — prod stores it on every close; only its use as the opening differs.
+    pub carries_cash: bool,
 
     /// CS-3 operator-completion (1b) — the FN's CS-3 `PENDING_APPLY` RESERVATION-hold as
     /// `(held_lnd, online_origin, held_doc_type)`, if any (the fence enforces ≤1).  The document
@@ -524,6 +531,13 @@ impl RefModel {
         &self.fn_id
     }
 
+    /// Migration 052 — a register whose cash mode is CARRY (builder-style; the twin of
+    /// `FuzzCtx::set_cash_carry`).  Without it the model predicts prod's default, RESET.
+    pub fn with_cash_carry(mut self) -> Self {
+        self.carries_cash = true;
+        self
+    }
+
     /// Fixture: an ONLINE node with an open shift, no offline session, genesis
     /// seed, lnd counting from 1.
     pub fn new_online_open_shift() -> Self {
@@ -547,6 +561,7 @@ impl RefModel {
             opening_cash_kop: 0,
             cash_by_lnd: BTreeMap::new(), // L0: opening = 0 (first shift; carry is L3/L4)
             carry_cash_kop: 0,            // L0: no prior CLOSED shift → carry 0
+            carries_cash: false,          // 052: prod's default (RESET)
             held_reservation: None,
             peer_tip: None,
             peer_unknown: false,
@@ -580,6 +595,7 @@ impl RefModel {
             opening_cash_kop: 0,
             cash_by_lnd: BTreeMap::new(), // L0: no open shift → no cash-on-hand
             carry_cash_kop: 0,            // L0: no prior CLOSED shift → carry 0
+            carries_cash: false,          // 052: prod's default (RESET)
             held_reservation: None,
             peer_tip: None,
             peer_unknown: false,
@@ -615,6 +631,7 @@ impl RefModel {
             opening_cash_kop: 0,
             cash_by_lnd: BTreeMap::new(), // L0: opening = 0 (first shift)
             carry_cash_kop: 0,            // L0: no prior CLOSED shift → carry 0
+            carries_cash: false,          // 052: prod's default (RESET)
             held_reservation: None,
             peer_tip: None,
             peer_unknown: false,
@@ -648,6 +665,7 @@ impl RefModel {
             opening_cash_kop: 0,
             cash_by_lnd: BTreeMap::new(), // L0: no open shift
             carry_cash_kop: 0,            // L0: no prior CLOSED shift → carry 0
+            carries_cash: false,          // 052: prod's default (RESET)
             held_reservation: None,
             peer_tip: None,
             peer_unknown: false,
@@ -1097,11 +1115,17 @@ impl RefModel {
 
     /// bd `PRRO_GATE-6hl` — a NEW shift's drawer: prod's aggregates are scoped to the open
     /// `shift_id`, so the prior shift's legs stop counting the moment a new shift opens, and the
-    /// opening anchor becomes the carry (`shifts.cash_balance_kop` of the last REAL close).
+    /// opening anchor becomes the carry (`shifts.cash_balance_kop` of the last REAL close) on a
+    /// CARRY register, 0 on a RESET one (migration 052 — prod's `opening_for_new_shift`; the
+    /// model spells the rule out itself rather than calling prod's `opening_kop`).
     fn open_shift_cash_anchor(&mut self) {
         self.cash_by_lnd.clear();
         self.forms_by_lnd.clear();
-        self.opening_cash_kop = self.carry_cash_kop;
+        self.opening_cash_kop = if self.carries_cash {
+            self.carry_cash_kop
+        } else {
+            0
+        };
     }
 
     fn apply_operator_complete(&mut self, kind: OperatorResolutionKind) -> ExpectedOutcome {

@@ -13,6 +13,7 @@ use crate::db::models::{
     ids::{CashierId, DocumentId, ShiftId},
 };
 use crate::db::repositories::audit_log;
+use crate::db::repositories::cash_carry_settings::CashCarryMode;
 use crate::db::tx::WriteTxConn;
 use crate::db::types::{DbCashierId, DbDocumentId, DbShiftId, DbShiftState};
 use crate::services::write_path::types::hex_encode_lower as hex_lower;
@@ -221,6 +222,10 @@ pub async fn insert_created(
 /// (prior shift's closing cash in `shifts.cash_balance_kop`; 0 for the
 /// FN's first shift).  L0 carry semantics: persisted in `cash_balance_kop`
 /// at create-time, re-derivable from the journal via `invariant_scan`.
+///
+/// The pre-052 form: the shift is recorded as opened under the carry
+/// ([`CashCarryMode::Carry`]). The write path's shift open records the register's mode
+/// through [`insert_created_in_mode_tx`].
 pub async fn insert_created_tx(
     tx: &mut WriteTxConn<'_>,
     id: ShiftId,
@@ -229,16 +234,42 @@ pub async fn insert_created_tx(
     opened_by_cashier_id: &str,
     opening_cash_kop: i64,
 ) -> sqlx::Result<()> {
+    insert_created_in_mode_tx(
+        tx,
+        id,
+        fiscal_number,
+        open_mode,
+        opened_by_cashier_id,
+        opening_cash_kop,
+        CashCarryMode::Carry,
+    )
+    .await
+}
+
+/// [`insert_created_tx`] recording the mode the opening was decided by
+/// (`shifts.opening_cash_mode`, migration 052): `opening_cash_kop` is
+/// `opening_cash_mode.opening_kop(<the previous closed shift's closing drawer>)`. Written once,
+/// with the row; the invariant scan re-derives the shift's opening under it.
+pub async fn insert_created_in_mode_tx(
+    tx: &mut WriteTxConn<'_>,
+    id: ShiftId,
+    fiscal_number: &str,
+    open_mode: &str,
+    opened_by_cashier_id: &str,
+    opening_cash_kop: i64,
+    opening_cash_mode: CashCarryMode,
+) -> sqlx::Result<()> {
     sqlx::query(
         "INSERT INTO shifts (shift_id, fiscal_number, state, open_mode, cash_balance_kop, \
-            opened_by_cashier_id) \
-         VALUES (?, ?, 'CREATED', ?, ?, ?)",
+            opened_by_cashier_id, opening_cash_mode) \
+         VALUES (?, ?, 'CREATED', ?, ?, ?, ?)",
     )
     .bind(DbShiftId(id))
     .bind(fiscal_number)
     .bind(open_mode)
     .bind(opening_cash_kop)
     .bind(opened_by_cashier_id)
+    .bind(opening_cash_mode.as_db_str())
     .execute(&mut **tx)
     .await?;
     Ok(())

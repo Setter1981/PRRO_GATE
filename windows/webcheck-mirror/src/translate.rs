@@ -947,7 +947,7 @@ fn slip_of(element: roxmltree::Node<'_, '_>) -> Result<Option<Value>, Outcome> {
 ///
 /// The number is what the gateway receives as `tax_group_1`; the register's tax table on the
 /// gateway side (`admin` tax mapping) decides what rate it means there.
-fn tax_group(text: &str) -> Result<u8, &'static str> {
+pub(crate) fn tax_group(text: &str) -> Result<u8, &'static str> {
     let text = text.trim().to_lowercase();
     let number = if let Ok(number) = text.parse::<u8>() {
         number
@@ -978,7 +978,7 @@ fn tax_group(text: &str) -> Result<u8, &'static str> {
 }
 
 /// An attribute by name, ignoring case (WebCheck lower-cases names before reading them).
-fn attr<'a>(node: roxmltree::Node<'a, '_>, name: &str) -> Option<&'a str> {
+pub(crate) fn attr<'a>(node: roxmltree::Node<'a, '_>, name: &str) -> Option<&'a str> {
     node.attributes()
         .find(|a| a.name().eq_ignore_ascii_case(name))
         .map(|a| a.value())
@@ -986,7 +986,7 @@ fn attr<'a>(node: roxmltree::Node<'a, '_>, name: &str) -> Option<&'a str> {
 
 /// Every element with this name under `node`, at any depth, ignoring case
 /// (WebCheck uses `GetElementsByTagName` after lower-casing the tags).
-fn elements<'a, 'input>(
+pub(crate) fn elements<'a, 'input>(
     node: roxmltree::Node<'a, 'input>,
     name: &'static str,
 ) -> impl Iterator<Item = roxmltree::Node<'a, 'input>> {
@@ -997,7 +997,7 @@ fn elements<'a, 'input>(
 /// The two pre-parse repairs WebCheck itself makes that a strict XML parser needs:
 /// its two non-standard entities (`All.cs`, `ReplacingAMP`), and tag names that differ only in
 /// case between the opening and the closing tag (`StringXML.cs`, `TegXml` lower-cases tags).
-fn clean_xml(xml: &str) -> String {
+pub(crate) fn clean_xml(xml: &str) -> String {
     let xml = xml.trim().replace("&period;", ".").replace("&frasl;", "⁄");
     let mut out = String::with_capacity(xml.len());
     let mut rest = xml.as_str();

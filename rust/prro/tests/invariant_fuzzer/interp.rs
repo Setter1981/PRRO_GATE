@@ -417,6 +417,28 @@ impl FuzzCtx {
         }
     }
 
+    /// Migration 052 — make this register's cash mode CARRY (a new shift opens with the previous
+    /// shift's closing drawer) through prod's own repository write, as the operator's setting
+    /// does; the twin of `RefModel::with_cash_carry`.  Without it the register has no
+    /// `cash_carry_settings` row: prod's default, RESET.
+    pub async fn set_cash_carry(&self) {
+        let fiscal_number = self.fn_id.clone();
+        prro::db::tx::with_immediate(&self.pool, move |tx| {
+            Box::pin(async move {
+                prro::db::repositories::cash_carry_settings::upsert(
+                    tx,
+                    &fiscal_number,
+                    prro::db::repositories::cash_carry_settings::CashCarryMode::Carry,
+                    "2026-12-14T00:00:00Z",
+                )
+                .await?;
+                Ok::<(), anyhow::Error>(())
+            })
+        })
+        .await
+        .expect("set the register's cash mode to CARRY");
+    }
+
     /// Fuzzer reality lane — the cashier the next inbox rows name.
     pub fn set_cashier(&mut self, cashier: &str) {
         self.cashier = cashier.to_string();

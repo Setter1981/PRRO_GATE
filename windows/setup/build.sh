@@ -70,15 +70,22 @@ done
 with_bom_crlf "$here/setup.ps1" "$kit/setup.ps1"
 with_bom_crlf "$here/rehearsal.ps1" "$kit/rehearsal.ps1"
 with_bom_crlf "$here/rig-mapping.ps1" "$kit/rig-mapping.ps1"
+with_bom_crlf "$here/rig-webcheck.ps1" "$kit/rig-webcheck.ps1"
+with_bom_crlf "$here/rig-trust.ps1" "$kit/rig-trust.ps1"
 with_bom_crlf "$here/mapping.ps1" "$kit/mapping.ps1"
 with_bom_crlf "$here/maria-tap.ps1" "$kit/maria-tap.ps1"
 with_bom_crlf "$here/README.txt" "$kit/README.txt"
 for f in setup.cmd uninstall.cmd status.cmd summary.cmd gateway-setup.cmd gateway-start.cmd \
-         mirror-start.cmd autostart-on.cmd autostart-off.cmd journal.cmd rehearsal-status.cmd \
+         mirror-start.cmd autostart-on.cmd autostart-off.cmd journal.cmd reconcile.cmd rehearsal-status.cmd \
          mapping.cmd gateway-add-register.cmd gateway-service-on.cmd gateway-service-off.cmd \
          maria-tap-on.cmd maria-tap-off.cmd maria-tap-status.cmd; do
   crlf "$here/$f" "$kit/$f"
 done
+# The developer's answers for the rehearsal gateway (README.md, "Answers file"): optional, never
+# committed.
+if [ -n "${GATEWAY_ANSWERS:-}" ]; then
+  cp "$GATEWAY_ANSWERS" "$kit/gateway-answers.json"
+fi
 
 (cd "$kit" && sha256sum * > "$out/PrroWebCheckRig.sha256")
 (cd "$out" && rm -f PrroWebCheckRig.zip && python3 - <<'PY'

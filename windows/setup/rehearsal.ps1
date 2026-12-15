@@ -6,8 +6,16 @@
 .DESCRIPTION
   Действия (каждое запускается своим .cmd из папки комплекта):
 
-    GatewaySetup   один раз: спрашивает номера, создаёт настройки и базу шлюза, заводит
-                   тестовую кассу и кассира (пароль ключа спрашивает сам шлюз).
+    GatewaySetup   один раз: создаёт настройки и базу шлюза, заводит тестовые кассы и
+                   кассиров. Ничего не спрашивает, кроме одного подтверждения: кассы WebCheck —
+                   из его settings.ini (повторяются только выбранные), касса шлюза — из файла
+                   ответов gateway-answers.json рядом со скриптом, кассиры, ключи и пароли
+                   ключей — из WebCheck через сам шлюз (prro.exe admin
+                   import-webcheck-operators, только для выбранных касс). Без файла ответов —
+                   выбор касс и вопросы, как раньше; без WebCheck или со старой сборкой шлюза —
+                   кассир и ключ спрашиваются, пароль ключа спрашивает шлюз. Перед записью —
+                   сводка и одно подтверждение (Y); -DryRun — только сводка; -Yes — без
+                   подтверждения (для проверки комплекта).
     GatewayAddRegister  добавляет шлюзу ещё одну ТЕСТОВУЮ кассу (свой порт, свой кассир) и
                    записывает её в соответствия. Шлюз при этом должен быть остановлен.
     GatewayStart   запускает шлюз в этом окне; остановить — Ctrl+C.
@@ -22,6 +30,9 @@
     AutostartOn    шлюз и зеркало будут запускаться при входе в Windows.
     AutostartOff   отменяет автозапуск.
     Journal        счётчики журнала сравнения (только числа).
+    Reconcile      сверка смен: Z-отчёт WebCheck (из записи) рядом с Z шлюза, строка за
+                   строкой, итог EQUAL / DIFFERS (только числа). -ReconcileArgs: «--date ГГГГ-ММ-ДД»
+                   или «--last» и пары «касса 1С=касса шлюза»; без пар — все кассы соответствий.
     Status         что настроено и что сейчас работает.
 
   Данные лежат в %ProgramData%\PrroWebCheckRig (переменная PRRO_RIG_DATA задаёт другую папку):
@@ -30,11 +41,18 @@
     rehearsal.settings.json           номера касс и кассиров
 
   Ничего не меняет в 1С, WebCheck и реестре Windows.
+
+  Из папки WebCheck (%ProgramData%\WebCheck; PRRO_WEBCHECK_DIR — другая, только для проверки
+  комплекта) скрипты комплекта открывают ТОЛЬКО settings.ini, ospus.ini и
+  Logo\ChekFooterSection.ini. Никогда не открывают и не просматривают DB\, Keys\, Lic\, Backup\,
+  никогда не читают пароли ключей; в ospus.ini не читается ни одно значение с «pass» в имени.
+  Правило и его сторож (Resolve-WebCheckFile) — в rig-webcheck.ps1. Базу WebCheck читает только
+  сам шлюз, только для выбранных касс.
 #>
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)]
-    [ValidateSet('GatewaySetup', 'GatewayAddRegister', 'GatewayStart', 'GatewayServiceOn', 'GatewayServiceOff', 'MirrorStart', 'AutostartOn', 'AutostartOff', 'Journal', 'Status')]
+    [ValidateSet('GatewaySetup', 'GatewayAddRegister', 'GatewayStart', 'GatewayServiceOn', 'GatewayServiceOff', 'MirrorStart', 'AutostartOn', 'AutostartOff', 'Journal', 'Reconcile', 'Status')]
     [string]$Action,
 
     # GatewaySetup без вопросов (для проверки комплекта): все номера параметрами.
@@ -47,7 +65,17 @@ param(
     [string]$KeyPath = '',
     [int]$Port = 18080,
     # Не заводить кассира (ключ) — только касса и база.
-    [switch]$SkipOperator
+    [switch]$SkipOperator,
+    # GatewaySetup: только показать сводку, ничего не записывать.
+    [switch]$DryRun,
+    # GatewaySetup: не ждать подтверждения (для проверки комплекта).
+    [switch]$Yes,
+
+    # Reconcile: what reconcile.cmd was given, as one string (cmd.exe splits %1 at «=», and
+    # PowerShell would take «--last» for a parameter of its own). Not named «Arguments»:
+    # PowerShell names ignore case, and the actions' own $arguments arrays would become this
+    # typed string.
+    [string]$ReconcileArgs = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -69,7 +97,11 @@ $StartupEntry = Join-Path ([Environment]::GetFolderPath('Startup')) 'PrroRehears
 $ServiceName = if ($env:PRRO_RIG_SERVICE_NAME) { $env:PRRO_RIG_SERVICE_NAME } else { 'PrroRehearsalGateway' }
 
 . (Join-Path $Kit 'rig-mapping.ps1')
+. (Join-Path $Kit 'rig-webcheck.ps1')
+. (Join-Path $Kit 'rig-trust.ps1')
 $Utf8 = New-Object System.Text.UTF8Encoding($false)
+# Файл ответов разработчика: тестовые кассы шлюза и какие кассы WebCheck на них повторять.
+$AnswersFile = Join-Path $Kit 'gateway-answers.json'
 
 # Демо-сервер ДПС. Комплект репетиции работает только с ним и только с тестовой кассой.
 # PRRO_RIG_DPS_ENDPOINT — только для проверки самого комплекта (закрытый локальный порт
@@ -81,7 +113,9 @@ function Fail([string]$text) { Write-Host ''; Write-Host "ОШИБКА: $text" -
 
 function Ask([string]$question, [string]$pattern, [string]$hint) {
     while ($true) {
-        $answer = (Read-Host $question).Trim()
+        $raw = Read-Host $question
+        if ($null -eq $raw) { Fail "Ответа нет (ввод закончился): $question" }
+        $answer = $raw.Trim()
         if ($answer -match $pattern) { return $answer }
         Write-Host "  Не подходит: $hint" -ForegroundColor Yellow
     }
@@ -102,6 +136,192 @@ function Invoke-Gateway([string[]]$arguments) {
         return $LASTEXITCODE
     }
     finally { Pop-Location }
+}
+
+# Запуск программы шлюза в папке $dir с перехватом вывода (UTF-8): { code, lines }. Только для
+# команд без вопросов — вывод показывается после окончания.
+function Invoke-GatewayCaptured([string]$dir, [string[]]$arguments) {
+    $ErrorActionPreference = 'Continue'
+    $encoding = $null
+    try {
+        $encoding = [Console]::OutputEncoding
+        [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+    }
+    catch { $encoding = $null }
+    Push-Location -LiteralPath $dir
+    try {
+        $lines = @(& $GatewayExe @arguments 2>&1 | ForEach-Object { "$_" })
+        return [pscustomobject]@{ code = $LASTEXITCODE; lines = $lines }
+    }
+    finally {
+        Pop-Location
+        if ($null -ne $encoding) { try { [Console]::OutputEncoding = $encoding } catch { } }
+    }
+}
+
+# Настройки шлюза репетиции: ТЕСТОВЫЕ кассы, каждая на своём порту, демо-сервер ДПС.
+function New-GatewayToml($registers) {
+    $lines = @(
+        '# Шлюз репетиции. ТЕСТОВАЯ касса, демо-сервер ДПС. Создано gateway-setup.cmd.'
+        'app_name = "prro"'
+        'version = "0.1.0"'
+        ''
+        '[database]'
+        'db_path = "var/prro.sqlite3"'
+        'secure_db_path = "var/prro_secure.sqlite3"'
+        ''
+        '[admin_ui]'
+        'enabled = false'
+        'listen = "127.0.0.1:8443"'
+        ''
+    )
+    $number = 0
+    foreach ($r in @($registers)) {
+        $number++
+        $lines += @('[[listeners]]', 'type = "rest_http"', "port = $($r.port)", "driver_id = `"pos-$number`"",
+            "fn = `"$($r.gateway_fn)`"", 'listen_addr = "127.0.0.1"', '')
+    }
+    # Строка «[supervisor]» после пустой: по ней gateway-add-register.cmd находит, куда добавить кассу.
+    $lines += @(
+        '[supervisor]'
+        'enabled = true'
+        ''
+        '[supervisor.dps]'
+        "endpoint = `"$DemoDps`""
+        'request_timeout_seconds = 30'
+        ''
+        '[offline]'
+        '# При обрыве связи с ДПС касса сама уходит в офлайн (если смена открыта и есть офлайн-коды)'
+        '# и сама возвращается, когда связь появится.'
+        'auto_enter_on_unreachable = true'
+    )
+    return (($lines -join "`n") + "`n")
+}
+
+function Get-AddFnArguments($r) {
+    $arguments = @('admin', 'add-fn', '--config', 'prro.toml', '--fn', $r.gateway_fn, '--tax-number', $r.tax_number, '--fiscal-mode', 'test')
+    if ($r.offline) { $arguments += @('--min-offline-codes', [string]$r.offline.min, '--max-offline-codes', [string]$r.offline.max) }
+    return $arguments
+}
+
+# Есть ли в этой сборке шлюза команда import-webcheck-operators (в старых — нет).
+function Test-GatewayCanImport {
+    $run = Invoke-GatewayCaptured ([System.IO.Path]::GetTempPath()) @('admin', 'import-webcheck-operators', '--help')
+    return ($run.code -eq 0)
+}
+
+# Кого шлюз возьмёт из WebCheck для выбранных касс (--dry-run: имена, последние 4 цифры
+# налоговых номеров, есть ли файл ключа; паролей и полных путей нет). Для этого шлюз во
+# ВРЕМЕННОЙ папке — не в папке данных — заводит пробную базу и кассы; папка сразу удаляется.
+# Возвращает '' (строки — в $r.preview) или причину, почему не вышло.
+function Get-ImportPreview($registers, [string]$webCheckDir) {
+    $scratch = Join-Path ([System.IO.Path]::GetTempPath()) ('prro-rig-preview-' + [Guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Force -Path (Join-Path $scratch 'var') | Out-Null
+    try {
+        [System.IO.File]::WriteAllText((Join-Path $scratch 'prro.toml'), (New-GatewayToml $registers), $Utf8)
+        $run = Invoke-GatewayCaptured $scratch @('migrate', '--config', 'prro.toml')
+        if ($run.code -ne 0) { return "шлюз не создал пробную базу (код $($run.code))" }
+        foreach ($r in @($registers)) {
+            $run = Invoke-GatewayCaptured $scratch (Get-AddFnArguments $r)
+            if ($run.code -ne 0) { return "шлюз не завёл кассу $($r.gateway_fn) в пробной базе (код $($run.code))" }
+            $run = Invoke-GatewayCaptured $scratch @('admin', 'import-webcheck-operators', '--config', 'prro.toml', '--fn', $r.gateway_fn,
+                '--webcheck-dir', $webCheckDir, '--webcheck-fn', $r.webcheck_fn, '--dry-run')
+            if ($run.code -ne 0) {
+                $why = (@($run.lines) | Select-Object -Last 3) -join ' / '
+                if ($why) { $why = ": $why" }
+                return "шлюз не прочитал кассиров кассы $($r.webcheck_fn) в WebCheck (код $($run.code))$why"
+            }
+            $r.preview = @($run.lines)
+            if ($r.preview.Count -eq 0) { $r.preview = @('(шлюз не назвал ни одного кассира)') }
+        }
+        return ''
+    }
+    finally { Remove-Item -LiteralPath $scratch -Recurse -Force -ErrorAction SilentlyContinue }
+}
+
+# Какие кассы WebCheck повторять — выбирает человек; по умолчанию не выбрана ни одна.
+function Select-WebCheckRegisters($webCheck) {
+    $list = @($webCheck.registers)
+    Write-Host ''
+    Write-Host 'Кассы в настройках WebCheck:'
+    for ($i = 0; $i -lt $list.Count; $i++) { Write-Host "  [$($i + 1)] $(Format-WebCheckRegister $list[$i])" }
+    while ($true) {
+        $raw = Read-Host 'Какие из них повторять на шлюзе? Номера касс или [номера] строк через пробел (Enter - ни одной, ничего не менять)'
+        if ($null -eq $raw) { return @() }
+        $chosen = @()
+        $unknown = @()
+        foreach ($token in @($raw.Trim() -split '[\s,;]+' | Where-Object { $_ })) {
+            $token = $token.Trim('[]'.ToCharArray())
+            $position = 0
+            if (@($list | Where-Object { $_.fn -eq $token }).Count -gt 0) { $fn = $token }
+            elseif ([int]::TryParse($token, [ref]$position) -and $position -ge 1 -and $position -le $list.Count) { $fn = $list[$position - 1].fn }
+            else { $unknown += $token; continue }
+            $chosen += $fn
+        }
+        # Одна касса WebCheck — один раз (то же правило, что для файла ответов).
+        # Касса шлюза и порт ещё не выбраны: у каждой строки свои, чтобы сработало только это правило.
+        $i = 0
+        $twice = @(Test-RegisterUniqueness @($chosen | ForEach-Object { $i++; [pscustomobject]@{ webcheck = $_; gateway = "?$i"; port = $i } }))
+        if ($unknown.Count -eq 0 -and $twice.Count -eq 0) { return @($chosen) }
+        if ($unknown.Count -gt 0) { Write-Host "  Таких касс в списке нет: $($unknown -join ', ')." -ForegroundColor Yellow }
+        foreach ($message in $twice) { Write-Host "  Не підходить: $message" -ForegroundColor Yellow }
+    }
+}
+
+# Налоговый номер владельца для кассы шлюза; Enter — как у этой кассы в WebCheck (если он там есть).
+function Read-TaxNumber($webCheck, [string]$webCheckFn) {
+    $tin = ''
+    foreach ($w in @($webCheck.registers)) { if ($w.fn -eq $webCheckFn -and $w.tin -match '^\d{8,12}$') { $tin = $w.tin } }
+    if (-not $tin) { return (Ask 'Налоговый номер владельца кассы (8-12 цифр)' '^\d{8,12}$' 'от 8 до 12 цифр') }
+    return (Ask "Налоговый номер владельца кассы (8-12 цифр; Enter - как у кассы $webCheckFn в WebCheck, $(Format-TaxNumber $tin))" '^(\d{8,12})?$' 'от 8 до 12 цифр или Enter')
+}
+
+# Кассир кассы шлюза — как раньше: вопросы (или параметры); пароль ключа потом спросит шлюз.
+function Read-Cashier($r, [string]$inn, [string]$name, [string]$keyPath, [string]$webCheckCashier) {
+    Write-Host "Кассир кассы шлюза $($r.gateway_fn):"
+    if (-not $inn) { $inn = Ask 'РНОКПП кассира, чей ключ будет подписывать (10 цифр)' '^\d{10}$' 'ровно 10 цифр' }
+    if (-not $name) { $name = Ask 'Имя кассира (для журнала)' '\S' 'не пусто' }
+    if (-not $keyPath) { $keyPath = Ask 'Путь к файлу ключа кассира' '\S' 'не пусто' }
+    if (-not (Test-Path -LiteralPath $keyPath)) { Fail "Файл ключа не найден: $keyPath" }
+    if (-not $webCheckCashier) {
+        $webCheckCashier = Ask 'Номер кассира в вызовах 1С (OperatorID; Enter - такой же, как РНОКПП)' '^\d*$' 'только цифры'
+    }
+    if (-not $webCheckCashier) { $webCheckCashier = $inn }
+    return [pscustomobject]@{ inn = $inn; name = $name; key_path = $keyPath; webcheck_id = $webCheckCashier }
+}
+
+# Завести кассира с ключом — как раньше: пароль ключа спрашивает шлюз.
+function Add-Cashier($r) {
+    Step "Кассир и ключ (касса $($r.gateway_fn))"
+    Write-Host 'Сейчас шлюз спросит пароль ключа. Пароль вводится здесь, в этом окне, и никуда не записывается.'
+    $code = Invoke-Gateway @('admin', 'add-operator', '--config', 'prro.toml', '--fn', $r.gateway_fn, '--inn', $r.cashier.inn, '--name', $r.cashier.name, '--key-path', $r.cashier.key_path)
+    if ($code -ne 0) { Fail "Не удалось завести кассира (код $code). Касса и база созданы; повторите: prro.exe admin add-operator --config prro.toml --fn $($r.gateway_fn) --inn ... --name ... --key-path ..." }
+}
+
+# Соответствие кассиров для зеркала: номер кассира в вызовах 1С -> РНОКПП кассира шлюза. Кассиры,
+# которых шлюз взял из WebCheck, заведены под своими номерами — для них строк не нужно.
+function Get-PlanCashiers($registers) {
+    $cashiers = @()
+    $seen = @{}
+    foreach ($r in @($registers)) {
+        if ($null -eq $r.cashier -or $seen.ContainsKey($r.cashier.webcheck_id)) { continue }
+        $seen[$r.cashier.webcheck_id] = $true
+        $cashiers += [pscustomobject]@{ webcheck = $r.cashier.webcheck_id; gateway = $r.cashier.inn }
+    }
+    return @($cashiers)
+}
+
+# Можно ли этому пользователю открыть настройки шлюза. Установка службой закрывает папку шлюза
+# для всех, кроме SYSTEM и Администраторов (rig-trust.ps1, Get-GatewayDirAclSpec).
+function Test-GatewayDirOpen {
+    if (-not (Test-Path -LiteralPath $GatewayDir)) { return $true }
+    try { [void][System.IO.Directory]::GetFileSystemEntries($GatewayDir); return $true }
+    catch [System.UnauthorizedAccessException] { return $false }
+    catch { return $true }
+}
+
+function Fail-GatewayDirClosed {
+    Fail "шлюз встановлено службою; консольний запуск — лише від адміністратора. Папка $GatewayDir закрыта для всех, кроме SYSTEM и Администраторов: запустите это из окна администратора."
 }
 
 # Служба Windows шлюза репетиции, если она установлена.
@@ -153,8 +373,20 @@ switch ($Action) {
 
     'GatewaySetup' {
         if (-not (Test-Path -LiteralPath $GatewayExe)) { Fail "Нет $GatewayExe — комплект неполный." }
-        if (Test-Path -LiteralPath $ConfigFile) {
-            Fail "Шлюз уже настроен ($ConfigFile). Повторная настройка поверх не делается: в базе шлюза — выпущенные документы кассы."
+        # Уже настроенный шлюз поверх не перенастраивается. С файлом ответов (или параметрами)
+        # его кассы сравниваются с записанными: то же самое — ничего не меняется; касса шлюза под
+        # другой кассой WebCheck — отказ с номерами.
+        $setUpMessage = ''
+        if (-not (Test-GatewayDirOpen)) {
+            $setUpMessage = "Шлюз уже настроен и установлен службой: папка $GatewayDir закрыта для всех, кроме SYSTEM и Администраторов. Повторная настройка поверх не делается."
+        }
+        elseif (Test-Path -LiteralPath $ConfigFile) {
+            $setUpMessage = "Шлюз уже настроен ($ConfigFile). Повторная настройка поверх не делается: в базе шлюза — выпущенные документы кассы. Ещё одна касса — gateway-add-register.cmd."
+        }
+        $recorded = @()
+        if (Test-Path -LiteralPath $SettingsFile) { $recorded = @((Get-RigMapping (Read-Settings)).registers) }
+        if ($setUpMessage -and ($recorded.Count -eq 0 -or (-not $GatewayFn -and -not (Test-Path -LiteralPath $AnswersFile)))) {
+            Fail $setUpMessage
         }
 
         Write-Host 'Касса шлюза должна быть ТЕСТОВОЙ (демо-сервер ДПС) — не боевой.'
@@ -162,95 +394,190 @@ switch ($Action) {
         Write-Host 'её здесь: два шлюза на одной кассе ломают цепочку документов. Возьмите другую'
         Write-Host 'тестовую кассу или перенесите базу того экземпляра.'
 
-        if (-not $GatewayFn) { $GatewayFn = Ask 'Номер ТЕСТОВОЙ кассы для шлюза (10 цифр)' '^\d{10}$' 'ровно 10 цифр' }
-        if (-not $TaxNumber) { $TaxNumber = Ask 'Налоговый номер владельца кассы (8-12 цифр)' '^\d{8,12}$' 'от 8 до 12 цифр' }
-        if (-not $WebCheckFn) { $WebCheckFn = Ask 'Номер кассы в WebCheck, вызовы которой повторять (10 цифр)' '^\d{10}$' 'ровно 10 цифр' }
-        if ($GatewayFn -notmatch '^\d{10}$' -or $WebCheckFn -notmatch '^\d{10}$' -or $TaxNumber -notmatch '^\d{8,12}$') {
-            Fail 'Номера касс — по 10 цифр, налоговый номер — от 8 до 12 цифр.'
+        # Кассы WebCheck — из его settings.ini (сторож: rig-webcheck.ps1, Resolve-WebCheckFile).
+        $webCheckDir = Get-WebCheckDir
+        $webCheck = Get-WebCheckRegisters $webCheckDir
+        Write-Host ''
+        if ($webCheck.problem) {
+            Write-Host "WebCheck: $($webCheck.problem)." -ForegroundColor Yellow
+            Write-Host 'Номер кассы WebCheck, вызовы которой повторять, будет спрошен; кассиров из WebCheck взять не получится.' -ForegroundColor Yellow
         }
-        if (-not $SkipOperator) {
-            if (-not $OperatorInn) { $OperatorInn = Ask 'РНОКПП кассира, чей ключ будет подписывать (10 цифр)' '^\d{10}$' 'ровно 10 цифр' }
-            if (-not $OperatorName) { $OperatorName = Ask 'Имя кассира (для журнала)' '\S' 'не пусто' }
-            if (-not $KeyPath) { $KeyPath = Ask 'Путь к файлу ключа кассира' '\S' 'не пусто' }
-            if (-not (Test-Path -LiteralPath $KeyPath)) { Fail "Файл ключа не найден: $KeyPath" }
-            if (-not $WebCheckCashier) {
-                $WebCheckCashier = Ask 'Номер кассира в вызовах 1С (OperatorID; Enter - такой же, как РНОКПП)' '^\d*$' 'только цифры'
+        else { Write-Host "Настройки WebCheck прочитаны: $($webCheck.file) (касс: $(@($webCheck.registers).Count))." }
+
+        # Какие кассы WebCheck повторять и на каких ТЕСТОВЫХ кассах шлюза.
+        $registers = @()
+        if ($GatewayFn) {
+            $source = 'параметры запуска'
+            if (-not $WebCheckFn) { $WebCheckFn = Ask 'Номер кассы в WebCheck, вызовы которой повторять (10 цифр)' '^\d{10}$' 'ровно 10 цифр' }
+            if (-not $TaxNumber) { $TaxNumber = Read-TaxNumber $webCheck $WebCheckFn }
+            $registers += New-PlanRegister $webCheck $WebCheckFn $GatewayFn $TaxNumber $Port
+        }
+        elseif (Test-Path -LiteralPath $AnswersFile) {
+            $source = "из файла ответов $AnswersFile"
+            $answers = Read-GatewayAnswers $AnswersFile $Port
+            if (@($answers.problems).Count -gt 0) { Fail ("В файле ответов $AnswersFile ошибки:`n  " + (@($answers.problems) -join "`n  ")) }
+            foreach ($a in @($answers.registers)) { $registers += New-PlanRegister $webCheck $a.webcheck_fn $a.gateway_fn $a.tax_number $a.port }
+        }
+        elseif (-not $webCheck.problem) {
+            $source = 'ответы на вопросы'
+            Write-Host "Файла ответов нет ($AnswersFile): кассы выбираются здесь."
+            $next = $Port
+            foreach ($fn in @(Select-WebCheckRegisters $webCheck)) {
+                $gateway = Ask "Номер ТЕСТОВОЙ кассы шлюза, на которой повторять кассу WebCheck $fn (10 цифр)" '^\d{10}$' 'ровно 10 цифр'
+                $tax = Read-TaxNumber $webCheck $fn
+                $registers += New-PlanRegister $webCheck $fn $gateway $tax $next
+                $next++
             }
         }
-        if (-not $WebCheckCashier) { $WebCheckCashier = $OperatorInn }
+        else {
+            $source = 'ответы на вопросы'
+            Write-Host "Файла ответов нет ($AnswersFile): вопросы, как раньше."
+            $GatewayFn = Ask 'Номер ТЕСТОВОЙ кассы для шлюза (10 цифр)' '^\d{10}$' 'ровно 10 цифр'
+            $TaxNumber = Ask 'Налоговый номер владельца кассы (8-12 цифр)' '^\d{8,12}$' 'от 8 до 12 цифр'
+            $WebCheckFn = Ask 'Номер кассы в WebCheck, вызовы которой повторять (10 цифр)' '^\d{10}$' 'ровно 10 цифр'
+            $registers += New-PlanRegister $webCheck $WebCheckFn $GatewayFn $TaxNumber $Port
+        }
+        if ($registers.Count -eq 0) {
+            Write-Host ''
+            Write-Host 'Ни одна касса WebCheck не выбрана - ничего не меняется.' -ForegroundColor Yellow
+            exit 0
+        }
+
+        $problems = @()
+        foreach ($r in $registers) {
+            if ($r.tax_number -notmatch '^\d{8,12}$') {
+                $problems += "Касса шлюза $($r.gateway_fn): налоговый номер — от 8 до 12 цифр (не указан, и у кассы $($r.webcheck_fn) в WebCheck его нет)."
+            }
+            $problems += @(Test-GatewayRegisterNotWebCheck $webCheck.registers $r.gateway_fn)
+        }
+        $mapping = [pscustomobject]@{
+            registers = @($registers | ForEach-Object { [pscustomobject]@{ webcheck = $_.webcheck_fn; gateway = $_.gateway_fn; port = $_.port } })
+            cashiers  = @()
+            pay_forms = @()
+        }
+        # Каждая касса — один раз (rig-mapping.ps1, Test-RegisterUniqueness) и не под другой кассой
+        # WebCheck, чем уже записано на этом шлюзе. До любой записи и до вызова шлюза.
+        $problems += @(Test-RigMapping $mapping)
+        $problems += @(Test-RegistersAgainstRecorded $mapping.registers $recorded)
+        if ($problems.Count -gt 0) { Fail ("Так настроить нельзя:`n  " + ($problems -join "`n  ")) }
+        if ($setUpMessage) {
+            if (Test-SameRegisters $mapping.registers $recorded) {
+                Write-Host ''
+                Write-Host 'Ці каси вже налаштовані на цьому шлюзі саме так - нічого не змінюється.' -ForegroundColor Green
+                exit 0
+            }
+            Fail $setUpMessage
+        }
+        $uniqueness = "Номери кас: кожна каса WebCheck і кожна каса шлюзу - по одному разу, порти різні$(if ($recorded.Count -gt 0) { ', з уже налаштованим на цьому шлюзі не конфліктують' }) - ok."
+
+        # Кассиры: из WebCheck через сам шлюз — только для выбранных касс; не выходит — как раньше.
+        $cashierMode = 'none'
+        $cashierReason = ''
+        if (-not $SkipOperator) {
+            $cashierMode = 'import'
+            $missing = @($registers | Where-Object { $null -eq $_.webcheck } | ForEach-Object { $_.webcheck_fn })
+            if ($OperatorInn -or $KeyPath) { $cashierMode = 'ask'; $cashierReason = 'кассир задан параметрами запуска' }
+            elseif ($webCheck.problem) { $cashierMode = 'ask'; $cashierReason = 'настройки WebCheck не прочитаны' }
+            elseif ($missing.Count -gt 0) { $cashierMode = 'ask'; $cashierReason = "касс $($missing -join ', ') нет в настройках WebCheck" }
+            elseif (-not (Test-GatewayCanImport)) {
+                $cashierMode = 'ask'
+                $cashierReason = 'в этой сборке шлюза нет команды import-webcheck-operators (старая сборка)'
+            }
+            else {
+                Write-Host 'Проверка: кого шлюз возьмёт из WebCheck (во временной папке; ничего не записывается)...'
+                $why = Get-ImportPreview $registers $webCheckDir
+                if ($why) { $cashierMode = 'ask'; $cashierReason = $why }
+            }
+            if ($cashierMode -eq 'ask') {
+                Write-Host ''
+                Write-Host "Кассиров из WebCheck взять нельзя: $cashierReason." -ForegroundColor Yellow
+                Write-Host 'Кассир и ключ - как раньше; пароль ключа спросит шлюз.' -ForegroundColor Yellow
+                $first = $true
+                foreach ($r in $registers) {
+                    if ($first) { $r.cashier = Read-Cashier $r $OperatorInn $OperatorName $KeyPath $WebCheckCashier }
+                    else { $r.cashier = Read-Cashier $r '' '' '' '' }
+                    $first = $false
+                }
+            }
+        }
+
+        # Одна сводка и одно подтверждение — до того, как что-либо записано.
+        $commands = 'prro.exe migrate, admin add-fn --fiscal-mode test'
+        if ($cashierMode -eq 'import') { $commands += ', admin import-webcheck-operators' }
+        if ($cashierMode -eq 'ask') { $commands += ', admin add-operator' }
+        $summary = Get-GatewaySetupSummary $webCheck ([pscustomobject]@{
+                source         = $source
+                registers      = $registers
+                cashier_mode   = $cashierMode
+                cashier_reason = $cashierReason
+                checks         = @($uniqueness)
+                writes         = @($ConfigFile, $SettingsFile, "$(Join-Path $GatewayDir 'var') - базы шлюза ($commands)")
+            })
+        Step 'Что будет сделано - проверьте'
+        foreach ($line in @($summary)) { Write-Host $line }
+        if ($DryRun) {
+            Write-Host ''
+            Write-Host 'Только просмотр (-DryRun): ничего не записано.' -ForegroundColor Green
+            exit 0
+        }
+        if (-not $Yes) {
+            Write-Host ''
+            $answer = Read-Host 'Всё верно? Y - записать и продолжить, любой другой ответ - отмена'
+            if ($null -eq $answer -or $answer.Trim() -notmatch '^[YyДд]$') {
+                Write-Host 'Отменено. Ничего не записано.' -ForegroundColor Yellow
+                exit 1
+            }
+        }
 
         Step 'Папки и настройки'
         New-Item -ItemType Directory -Force -Path (Join-Path $GatewayDir 'var'), $MirrorDir | Out-Null
-        $toml = @"
-# Шлюз репетиции. ТЕСТОВАЯ касса, демо-сервер ДПС. Создано gateway-setup.cmd.
-app_name = "prro"
-version = "0.1.0"
-
-[database]
-db_path = "var/prro.sqlite3"
-secure_db_path = "var/prro_secure.sqlite3"
-
-[admin_ui]
-enabled = false
-listen = "127.0.0.1:8443"
-
-[[listeners]]
-type = "rest_http"
-port = $Port
-driver_id = "pos-1"
-fn = "$GatewayFn"
-listen_addr = "127.0.0.1"
-
-[supervisor]
-enabled = true
-
-[supervisor.dps]
-endpoint = "$DemoDps"
-request_timeout_seconds = 30
-
-[offline]
-# При обрыве связи с ДПС касса сама уходит в офлайн (если смена открыта и есть офлайн-коды)
-# и сама возвращается, когда связь появится.
-auto_enter_on_unreachable = true
-"@
-        [System.IO.File]::WriteAllText($ConfigFile, ($toml -replace "`r`n", "`n"), $Utf8)
-        $settings = [ordered]@{
-            fn_webcheck      = $WebCheckFn
-            fn_gateway       = $GatewayFn
-            cashier_webcheck = $WebCheckCashier
-            cashier_gateway  = $OperatorInn
-            port             = $Port
-        }
-        [System.IO.File]::WriteAllText($SettingsFile, ($settings | ConvertTo-Json), $Utf8)
+        [System.IO.File]::WriteAllText($ConfigFile, (New-GatewayToml $registers), $Utf8)
+        $mapping.cashiers = @(Get-PlanCashiers $registers)
+        Save-RigMapping $SettingsFile $mapping
         Write-Host "  $ConfigFile"
         Write-Host "  $SettingsFile"
 
         Step 'База шлюза'
         if ((Invoke-Gateway @('migrate', '--config', 'prro.toml')) -ne 0) { Fail 'Не удалось создать базу шлюза.' }
 
-        Step 'Касса (тестовая)'
-        $code = Invoke-Gateway @('admin', 'add-fn', '--config', 'prro.toml', '--fn', $GatewayFn, '--tax-number', $TaxNumber, '--fiscal-mode', 'test')
-        if ($code -ne 0) { Fail "Не удалось завести кассу (код $code)." }
+        foreach ($r in $registers) {
+            Step "Касса $($r.gateway_fn) (тестовая)"
+            $code = Invoke-Gateway (Get-AddFnArguments $r)
+            if ($code -ne 0) { Fail "Не удалось завести кассу $($r.gateway_fn) (код $code)." }
+        }
 
-        if ($SkipOperator) {
+        if ($cashierMode -eq 'none') {
             Write-Host ''
             Write-Host 'Кассир не заведён (-SkipOperator): шлюз запустится, но подписывать ему нечем.'
         }
-        else {
-            Step 'Кассир и ключ'
-            Write-Host 'Сейчас шлюз спросит пароль ключа. Пароль вводится здесь, в этом окне, и никуда не записывается.'
-            $code = Invoke-Gateway @('admin', 'add-operator', '--config', 'prro.toml', '--fn', $GatewayFn, '--inn', $OperatorInn, '--name', $OperatorName, '--key-path', $KeyPath)
-            if ($code -ne 0) { Fail "Не удалось завести кассира (код $code). Касса и база созданы; повторите: prro.exe admin add-operator ..." }
+        foreach ($r in $registers) {
+            if ($cashierMode -eq 'none') { break }
+            if ($cashierMode -eq 'import') {
+                Step "Кассиры кассы $($r.gateway_fn) - из WebCheck (касса $($r.webcheck_fn))"
+                Write-Host 'Касири та ключі — з WebCheck (ті самі, що на бойовій касі); паролі на екран не виводяться.'
+                $run = Invoke-GatewayCaptured $GatewayDir @('admin', 'import-webcheck-operators', '--config', 'prro.toml', '--fn', $r.gateway_fn,
+                    '--webcheck-dir', $webCheckDir, '--webcheck-fn', $r.webcheck_fn)
+                foreach ($line in @($run.lines)) { Write-Host "  $line" }
+                if ($run.code -eq 0) { continue }
+                Write-Host ''
+                Write-Host "Шлюз не взял кассиров из WebCheck (код $($run.code)). Кассир кассы $($r.gateway_fn) заводится как раньше: кассир и ключ - здесь, пароль ключа спросит шлюз." -ForegroundColor Yellow
+                $r.cashier = Read-Cashier $r '' '' '' ''
+                $mapping.cashiers = @(Get-PlanCashiers $registers)
+                Save-RigMapping $SettingsFile $mapping
+            }
+            Add-Cashier $r
         }
 
         Step 'Готово'
         Write-Host 'Дальше: gateway-start.cmd (шлюз), затем mirror-start.cmd (зеркало).'
         Write-Host 'Чтобы они запускались сами после перезагрузки: autostart-on.cmd.'
+        exit 0
     }
 
     'GatewayAddRegister' {
         if (-not (Test-Path -LiteralPath $GatewayExe)) { Fail "Нет $GatewayExe — комплект неполный." }
         if (-not (Test-Path -LiteralPath $ConfigFile)) { Fail 'Шлюз ещё не настроен: сначала gateway-setup.cmd.' }
+        if (-not (Test-GatewayDirOpen)) { Fail-GatewayDirClosed }
         $settings = Read-Settings
         $mapping = Get-RigMapping $settings
         # Кассу добавляют при остановленном шлюзе: команды заведения берут базу целиком.
@@ -272,16 +599,28 @@ auto_enter_on_unreachable = true
         if ($GatewayFn -notmatch '^\d{10}$' -or $WebCheckFn -notmatch '^\d{10}$' -or $TaxNumber -notmatch '^\d{8,12}$') {
             Fail 'Номера касс — по 10 цифр, налоговый номер — от 8 до 12 цифр.'
         }
+        # Касса из списка WebCheck (тем более боевая) кассой шлюза быть не может.
+        $refusals = @(Test-GatewayRegisterNotWebCheck (Get-WebCheckRegisters (Get-WebCheckDir)).registers $GatewayFn)
+        if ($refusals.Count -gt 0) { Fail ($refusals -join ' ') }
+        # Та же пара уже настроена — ничего не меняется (повторный запуск — не дубль).
+        $same = @($mapping.registers | Where-Object { [string]$_.webcheck -eq $WebCheckFn -and [string]$_.gateway -eq $GatewayFn })
+        if ($same.Count -gt 0 -and (-not $PSBoundParameters.ContainsKey('Port') -or [int]$same[0].port -eq $Port)) {
+            Write-Host "Каса WebCheck $WebCheckFn вже повторюється на касі шлюзу $GatewayFn (порт $($same[0].port)) - нічого не змінюється." -ForegroundColor Green
+            exit 0
+        }
         # Порт: если не задан явно — следующий за самым большим из занятых.
         if (-not $PSBoundParameters.ContainsKey('Port')) {
             $Port = (@($mapping.registers | ForEach-Object { [int]$_.port }) | Measure-Object -Maximum).Maximum + 1
         }
+        $new = [pscustomobject]@{ webcheck = $WebCheckFn; gateway = $GatewayFn; port = $Port }
         $candidate = [pscustomobject]@{
-            registers = @($mapping.registers) + [pscustomobject]@{ webcheck = $WebCheckFn; gateway = $GatewayFn; port = $Port }
+            registers = @($mapping.registers) + $new
             cashiers  = @($mapping.cashiers)
             pay_forms = @($mapping.pay_forms)
         }
-        $problems = @(Test-RigMapping $candidate)
+        # Те же правила, что у gateway-setup, — против уже настроенного (rig-mapping.ps1).
+        $problems = @(Test-RegistersAgainstRecorded @($new) $mapping.registers)
+        if ($problems.Count -eq 0) { $problems = @(Test-RigMapping $candidate) }
         if ($problems.Count -gt 0) { Fail ("Так добавить нельзя:`n  " + ($problems -join "`n  ")) }
 
         if (-not $SkipOperator) {
@@ -346,6 +685,7 @@ auto_enter_on_unreachable = true
             Fail "Шлюз установлен службой Windows ($ServiceName) и запускается сам. Состояние - rehearsal-status.cmd; снять службу - gateway-service-off.cmd."
         }
         if (Get-GatewayStatus $settings) { Fail "Шлюз уже работает на порту $($settings.port)." }
+        if (-not (Test-GatewayDirOpen)) { Fail-GatewayDirClosed }
         $log = Join-Path $GatewayDir 'serve.log'
         Write-Host "Шлюз работает (касса $($settings.fn_gateway), порт $($settings.port)). Журнал: $log"
         Write-Host 'Остановить - Ctrl+C. Не закрывайте окно крестиком: это жёсткая остановка.'
@@ -362,10 +702,31 @@ auto_enter_on_unreachable = true
     'GatewayServiceOn' {
         $settings = Read-Settings
         if (-not (Test-Path -LiteralPath $GatewayExe)) { Fail "Нет $GatewayExe — комплект неполный." }
-        if (-not (Test-Administrator)) { Fail 'Нужны права администратора: запустите gateway-service-on.cmd (он попросит их сам).' }
+        if (-not $DryRun -and -not (Test-Administrator)) { Fail 'Нужны права администратора: запустите gateway-service-on.cmd (он попросит их сам).' }
         if (Get-GatewayService) { Fail "Служба $ServiceName уже установлена. Состояние - rehearsal-status.cmd." }
         if (Get-GatewayStatus $settings) { Fail 'Шлюз сейчас работает в окне. Остановите его (Ctrl+C в окне шлюза) и запустите это ещё раз.' }
         $logs = Join-Path $GatewayDir 'logs'
+
+        # Папка шлюза (база, пароли ключей кассиров, журналы): только SYSTEM и Администраторы.
+        $aclSpec = Get-GatewayDirAclSpec
+        $aclCommands = @(Get-GatewayDirAclCommands $GatewayDir $aclSpec)
+        if ($DryRun) {
+            Step 'Что было бы сделано (-DryRun, ничего не меняется)'
+            Write-Host "Права на папку шлюза $GatewayDir и всё в ней: наследование выключено, владелец - Администраторы ($($aclSpec.owner_sid)), полный доступ только:"
+            foreach ($rule in $aclSpec.rules) { Write-Host "  $($rule.name) ($($rule.sid)): $($rule.rights)" }
+            foreach ($arguments in $aclCommands) { Write-Host "  $(Format-IcaclsCommand $arguments)" }
+            Write-Host "Служба: prro.exe service install --config $ConfigFile --name $ServiceName, затем запуск."
+            Write-Host 'Не трогаются: %ProgramData%\PrroWebCheckTee (запись 1С), rehearsal.settings.json и mirror\ (зеркало от пользователя).'
+            exit 0
+        }
+
+        Step 'Права на папку шлюза'
+        $aclFailures = @(Set-GatewayDirAcl $GatewayDir $aclSpec)
+        if ($aclFailures.Count -gt 0) {
+            Fail ("Не удалось закрыть папку шлюза $GatewayDir; служба не установлена:`n  " + ($aclFailures -join "`n  "))
+        }
+        Write-Host "  $GatewayDir и всё в ней: полный доступ только у SYSTEM и Администраторов."
+        Write-Host '  Запись прослойки и папка зеркала не тронуты.'
 
         Step 'Служба Windows'
         $code = Invoke-Gateway @('service', 'install', '--config', $ConfigFile, '--name', $ServiceName)
@@ -385,7 +746,7 @@ auto_enter_on_unreachable = true
         Step 'Готово'
         Write-Host "Шлюз работает службой Windows ($ServiceName): без окна, запускается вместе с Windows,"
         Write-Host 'останавливается корректно - и по команде, и при выключении компьютера.'
-        Write-Host "Журнал шлюза (по файлу на день): $logs"
+        Write-Host "Журнал шлюза (по файлу на день, читается от администратора): $logs"
         Write-Host 'gateway-start.cmd больше не нужен. Зеркало по-прежнему - mirror-start.cmd.'
         Write-Host 'Снять службу: gateway-service-off.cmd.'
     }
@@ -397,8 +758,9 @@ auto_enter_on_unreachable = true
         $code = Invoke-Gateway @('service', 'uninstall', '--name', $ServiceName)
         if ($code -ne 0) { Fail "Не удалось снять службу (код $code). Она оставлена как есть; ничего не удалено." }
         if (Test-Path -LiteralPath $StartupEntry) { Write-StartupEntry }
-        Write-Host 'Служба снята. Базы, настройки и журналы на месте.'
-        Write-Host 'Запускать шлюз теперь снова gateway-start.cmd.'
+        Write-Host 'Служба снята. Базы, настройки и журналы на месте; права на папку шлюза оставлены как есть'
+        Write-Host '(полный доступ только у SYSTEM и Администраторов).'
+        Write-Host 'Запускать шлюз теперь снова gateway-start.cmd - от администратора: шлюз встановлено службою; консольний запуск — лише від адміністратора.'
     }
 
     'MirrorStart' {
@@ -463,6 +825,26 @@ auto_enter_on_unreachable = true
         Write-Host '  not_mirrored  - вызов не переводится в команду шлюза (причина - в журнале)'
     }
 
+    'Reconcile' {
+        $settings = Read-Settings
+        if (-not (Test-Path -LiteralPath $Spool)) { Fail "Нет папки записи прослойки: $Spool. Прослойка установлена (setup.cmd)?" }
+        $registers = @((Get-RigMapping $settings).registers)
+        $given = @($ReconcileArgs -split '\s+' | Where-Object { $_ })
+        $pairs = @($given | Where-Object { $_ -like '*=*' })
+        $options = @($given | Where-Object { $_ -notlike '*=*' })
+        if ($pairs.Count -eq 0) { $pairs = @($registers | ForEach-Object { "$($_.webcheck)=$($_.gateway)" }) }
+        # Every register of the gateway answers on its own port (the mirror's --gateway-map).
+        $gateway = @('--gateway', "http://127.0.0.1:$($registers[0].port)")
+        foreach ($r in $registers) {
+            if ($r.port -ne $registers[0].port) { $gateway += @('--gateway-map', "$($r.gateway)=http://127.0.0.1:$($r.port)") }
+        }
+        foreach ($pair in $pairs) {
+            $arguments = @('reconcile') + $gateway + @('--journal', $JournalFile) + $options + @($pair, $Spool)
+            & $MirrorExe @arguments
+            Write-Host ''
+        }
+    }
+
     'Status' {
         Write-Host "Папка данных: $Data"
         if (-not (Test-Path -LiteralPath $SettingsFile)) { Write-Host 'Репетиция не настроена (gateway-setup.cmd).'; break }
@@ -472,6 +854,7 @@ auto_enter_on_unreachable = true
             Write-Host "Шлюз установлен службой Windows ($ServiceName): $(if ($service.Status -eq 'Running') { 'работает' } else { "НЕ работает ($($service.Status))" }). Журнал: $(Join-Path $GatewayDir 'logs')"
         }
         else { Write-Host 'Шлюз службой Windows не установлен (запуск - gateway-start.cmd; установить службой - gateway-service-on.cmd).' }
+        foreach ($line in @(Get-GatewayDirAccessLines $GatewayDir (Get-DirAccess $GatewayDir) (Get-GatewayDirAclSpec))) { Write-Host $line }
         foreach ($r in @((Get-RigMapping $settings).registers)) {
             Write-Host "Касса WebCheck $($r.webcheck) -> касса шлюза $($r.gateway) (тестовая), порт $($r.port)"
             $status = Get-GatewayStatus ([pscustomobject]@{ port = $r.port; fn_gateway = $r.gateway })

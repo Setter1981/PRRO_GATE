@@ -210,6 +210,12 @@ pub fn allowed_transition(from: DocState, to: DocState) -> bool {
             // not-accepted (or MAC) is moved to the existing manual/terminal state.  Callable
             // only from the operator-completion branch (`complete_operator_pending`); NOT a resend.
             | (Sending, RequiresManualReconciliation)
+            // A send whose connection to the tax service never opened (the transport-minted
+            // `NoResponse{LocalHandshakeFailure}` evidence: not one byte of the request was
+            // written) leaves `Sending` for the non-issued terminal `Aborted` — applied with that
+            // outcome (`delivery_reservation::apply_outcome`), online sale / return / service
+            // cash only. lnd consumed, seed NOT advanced (D2), never issued.
+            | (Sending, Aborted)
             | (Kvt1, Kvt2)
             | (Kvt1, ErrorRetryable)
             | (Kvt2, Ack)
@@ -991,6 +997,51 @@ pub async fn terminal_outcome_by_request_id(
     pool: &SqlitePool,
     request_id: &[u8; 16],
 ) -> sqlx::Result<Option<TerminalOutcome>> {
+    let own = terminal_outcome_of_request(pool, request_id).await?;
+    // The replay redirect of a request whose send never left: its own document rests
+    // `ABORTED` and the request was served again, offline, under the derived request id —
+    // that document is the request's answer (to the first pass, to every replay, to the reaper).
+    match &own {
+        Some(o) if o.state == DocState::Aborted => {
+            match terminal_outcome_of_request(pool, &reissue_request_id(request_id)).await? {
+                Some(reissued) => Ok(Some(reissued)),
+                None => Ok(own),
+            }
+        }
+        _ => Ok(own),
+    }
+}
+
+/// The request id under which a request whose online send never left (its document `ABORTED`
+/// with the `NoResponse{LocalHandshakeFailure}` evidence) is served again offline:
+/// `sha256(original ‖ "offline-reissue")[..16]`. Deterministic, so a crash between the abort and
+/// the re-issue meets the same id again, and the replay of the original finds it
+/// ([`terminal_outcome_by_request_id`]).
+pub fn reissue_request_id(original: &[u8; 16]) -> [u8; 16] {
+    use sha2::Digest;
+    let mut h = sha2::Sha256::new();
+    h.update(original);
+    h.update(b"offline-reissue");
+    let digest = h.finalize();
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&digest[..16]);
+    out
+}
+
+/// The inbox `idempotency_key` of a re-issue (see [`reissue_request_id`]).
+pub const REISSUE_IDEMPOTENCY_KEY_PREFIX: &str = "offline-reissue-";
+
+/// The inbox `idempotency_key` of the re-issue of `original`.
+pub fn reissue_idempotency_key(original: &[u8; 16]) -> String {
+    let hex: String = original.iter().map(|b| format!("{b:02x}")).collect();
+    format!("{REISSUE_IDEMPOTENCY_KEY_PREFIX}{hex}")
+}
+
+/// The request's OWN document, without the re-issue redirect.
+pub(crate) async fn terminal_outcome_of_request(
+    pool: &SqlitePool,
+    request_id: &[u8; 16],
+) -> sqlx::Result<Option<TerminalOutcome>> {
     sqlx::query_as::<_, TerminalOutcome>(
         "SELECT lower(hex(document_id)) AS document_id, \
                 state, doc_type, server_fiscal_no, first_kvt1_at, total_sum_kop, \
@@ -1698,7 +1749,8 @@ where
 ///
 /// The tail starts above the newest chain element the tax service has ACCEPTED — a submitted
 /// document, or a seed transition it gave us (a granted T=112 code request, which the tax service
-/// chain-checks; a MacReseed to the tip it reported).  So only documents ABOVE BOTH bounds form
+/// chain-checks; a MacReseed to the tip it reported; an adoption of its latest document,
+/// `services::reconciliation::adopt`).  So only documents ABOVE BOTH bounds form
 /// the tail:
 ///   - no submitted document at or after it;
 ///   - `lnd >=` the `lnd_at_write` of the NEWEST `chain_seed_transitions` witness, read through the
@@ -2784,4 +2836,34 @@ pub async fn reset_consecutive_holds_tx(
             .execute(&mut **tx)
             .await?;
     Ok(res.rows_affected() == 1)
+}
+
+#[cfg(test)]
+mod reissue_identity_tests {
+    use super::{reissue_idempotency_key, reissue_request_id, REISSUE_IDEMPOTENCY_KEY_PREFIX};
+
+    /// The request id of a re-issue: the same for the same original (a crash meets it again),
+    /// another for another original, never the original's own.
+    #[test]
+    fn the_reissue_request_id_is_deterministic_per_original_and_not_the_original() {
+        let a = [7u8; 16];
+        let b = [8u8; 16];
+        assert_eq!(reissue_request_id(&a), reissue_request_id(&a));
+        assert_ne!(reissue_request_id(&a), reissue_request_id(&b));
+        assert_ne!(reissue_request_id(&a), a);
+        assert_ne!(reissue_request_id(&b), b);
+    }
+
+    /// The idempotency key of a re-issue: the reserved prefix, then the original's hex; one key
+    /// per original.
+    #[test]
+    fn the_reissue_key_is_the_reserved_prefix_then_the_originals_hex() {
+        let a = [0xabu8; 16];
+        let b = [0x01u8; 16];
+        let key = reissue_idempotency_key(&a);
+        assert!(key.starts_with(REISSUE_IDEMPOTENCY_KEY_PREFIX), "{key}");
+        assert!(key.ends_with(&"ab".repeat(16)), "{key}");
+        assert_eq!(key.len(), REISSUE_IDEMPOTENCY_KEY_PREFIX.len() + 32);
+        assert_ne!(key, reissue_idempotency_key(&b));
+    }
 }

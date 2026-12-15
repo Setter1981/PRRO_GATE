@@ -14,14 +14,15 @@ GATEWAY_EXE=… TAP_EXE=/path/to/maria304-tap.exe windows/setup/build.sh   # pre
 
 | In the kit | |
 |---|---|
-| `setup.cmd` → `setup.ps1` | 1C closed? → `smoke.ps1` → copy to `%ProgramFiles%\PrroWebCheckRig` → `install.ps1` → `status.ps1`. `setup.ps1 -DryRun` looks only. |
-| `uninstall.cmd`, `status.cmd` | the tee's own scripts, with elevation where needed |
+| `setup.cmd` → `setup.ps1` | Windows pre-flight (below) → 1C closed? → `smoke.ps1` → Defender exclusions → copy to `%ProgramFiles%\PrroWebCheckRig` → `Unblock-File` there → `install.ps1` → `status.ps1`. `setup.ps1 -DryRun` looks only. |
+| `uninstall.cmd`, `status.cmd` | `setup.ps1 -Uninstall` (elevated: the tee's `uninstall.ps1`, then exactly the recorded Defender exclusions — kept if the tee could not be removed) and `setup.ps1 -Status` (the tee's `status.ps1`, the pre-flight lines, the recorded exclusions, who has access to the gateway folder) |
 | `summary.cmd PROD=TEST` | `prro-webcheck-mirror translate --summary` over every recorded day — counts only |
-| `gateway-setup.cmd` | `rehearsal.ps1 -Action GatewaySetup`: asks the numbers, writes `prro.toml` (demo DPS, the listener) and `rehearsal.settings.json`, then `prro.exe migrate`, `admin add-fn --fiscal-mode test`, `admin add-operator` (the gateway prompts for the key password). Refuses to run over an existing setup. |
+| `gateway-setup.cmd` | `rehearsal.ps1 -Action GatewaySetup [-DryRun]`: reads WebCheck's `settings.ini` and the answers file (below), prints one summary, asks one `Y`, writes `prro.toml` (demo DPS, a listener per register) and `rehearsal.settings.json` (the mapping, pre-filled), then `prro.exe migrate`, `admin add-fn --fiscal-mode test` (offline codes from WebCheck), `admin import-webcheck-operators` per chosen register (fallback: `admin add-operator`, the gateway prompts for the key password). Refuses to run over an existing setup. |
 | `gateway-start.cmd`, `mirror-start.cmd` | the gateway (`serve`, output to `gateway\serve.log`) and the mirror (`run --follow --include-refused`) — one console window each, Ctrl+C to stop |
 | `autostart-on.cmd`, `autostart-off.cmd` | a `.cmd` in the user's Startup folder that starts both at sign-in; no service, no scheduled task, no Administrator rights |
 | `gateway-service-on.cmd`, `gateway-service-off.cmd` | the gateway as a Windows service (`prro.exe service install … --name PrroRehearsalGateway`, then `Start-Service`; `service uninstall`). Ask for Administrator rights themselves. With the service installed `gateway-start.cmd` refuses, the autostart entry starts the mirror only, and the status names the service. See `docs/operations/WINDOWS_SERVICE.md`. |
 | `journal.cmd`, `rehearsal-status.cmd` | counts of the comparison journal; what is set up and running |
+| `reconcile.cmd [--date YYYY-MM-DD \| --last] [WEBCHECK=TEST]` | `rehearsal.ps1 -Action Reconcile`: `prro-webcheck-mirror reconcile` for the pair (or every pair of the mapping) with the mapping's ports, the comparison journal and the spool — each shift's Z, WebCheck's beside the gateway's, `EQUAL` / `DIFFERS (n lines)`; numbers only. Checked by `tests/reconcile-tests.ps1` (Windows PowerShell 5.1, a stub mirror) |
 | `maria-tap-on.cmd` | `maria-tap.ps1 -Action On`: asks the Maria-304's address, copies the tap (`windows/maria304-tap`) to `%ProgramFiles%\PrroMaria304Tap`, closes its spool folder to all but SYSTEM and Administrators, installs and starts it as the Windows service `PrroMaria304Tap` on `127.0.0.1:9104`; over an installed one: stop, replace the program, start |
 | `maria-tap-off.cmd` | `maria-tap.ps1 -Action Off`: stops and removes the tap's service and its program folder (refused while 1C is connected through it — put 1C's old connection string back first); the spool stays |
 | `maria-tap-status.cmd` | `maria-tap.ps1 -Action Status`: the tap's service and what its heartbeat says (the three ask for Administrator rights themselves, from the script) |
@@ -30,6 +31,88 @@ GATEWAY_EXE=… TAP_EXE=/path/to/maria304-tap.exe windows/setup/build.sh   # pre
 The kit's `.ps1` files and `README.txt` are written with a UTF-8 byte-order mark and CRLF by
 `build.sh`: Windows PowerShell 5.1 reads a script without the mark as ANSI and would garble the
 Russian messages. The sources here have neither.
+
+## Gateway setup: what it reads, from where
+
+`gateway-setup.cmd` asks nothing but one confirmation when WebCheck is installed and the
+answers file is in the kit.
+
+- **WebCheck** (`rig-webcheck.ps1`): `%ProgramData%\WebCheck\settings.ini` (cp1251) — `[Fns]`
+  `1=`, `2=`, … and per register `[F1]`, `[F2]`, …: `TIN`, `FiscalMode` (1 production, 0 test,
+  anything else counted as production), `PrinterWidth` (shown only: the gateway sets paper width
+  in its admin UI), `OfflineMin` / `OfflineMax` (written: `add-fn --min-offline-codes /
+  --max-offline-codes`, when 0 ≤ min ≤ max ≤ 2000). Tax numbers are shown by their last 4 digits.
+  **Hard rule:** under the WebCheck folder the kit opens only `settings.ini`, `ospus.ini` and
+  `Logo\ChekFooterSection.ini` — never `DB\`, `Keys\`, `Lic\`, `Backup\`, never a key password;
+  a value whose name contains `pass` is dropped while parsing. One guard,
+  `Resolve-WebCheckFile`, sits on every read and refuses any other path (`..` tricks, absolute
+  paths, streams). `PRRO_WEBCHECK_DIR` points the kit at another folder (tests only).
+- **Cashiers, keys, passwords**: taken by the gateway binary itself, `prro.exe admin
+  import-webcheck-operators --config prro.toml --fn <test register> --webcheck-dir <WebCheck
+  folder> --webcheck-fn <chosen register> [--dry-run]`, only for the chosen registers. The
+  summary shows its `--dry-run` (names, last 4 digits, key file found) — run against a scratch
+  config and database in `%TEMP%` (migrate + add-fn there), deleted at once; the data folder is
+  not touched. No import command in the build (`--help` fails), WebCheck unreadable, the chosen
+  register missing from `settings.ini`, or the dry run fails → the old questions (RNOKPP, name,
+  key path, OperatorID) and `add-operator`, said plainly. The real import failing after the
+  confirmation → the same questions for that register, then `add-operator`.
+- **Answers file** `gateway-answers.json` beside `rehearsal.ps1` — the gateway's own side; never
+  committed (`.gitignore`), sample with invented numbers: `gateway-answers.example.json`;
+  `build.sh` copies `$GATEWAY_ANSWERS` into the kit, `setup.ps1` copies it to the install folder:
+
+  ```json
+  { "schema_version": 1,
+    "registers": [ { "webcheck_fn": "4000000001",   // the chosen WebCheck register (required)
+                     "gateway_fn":  "4000000101",   // our TEST register (required)
+                     "tax_number":  "",             // optional; default: that register's TIN in WebCheck
+                     "port":        18080 } ] }     // optional; default 18080, 18081, …
+  ```
+
+  An empty `registers` list = nothing chosen: no writes, no gateway call. Without the file the
+  script lists WebCheck's registers and asks which (numbers or list positions; Enter = none),
+  then a test register per chosen one; without WebCheck — the questions of before.
+- **Refusals**: a gateway register that WebCheck lists (production or test) is refused before
+  anything is written or called.
+- **Summary**: chosen and not-chosen registers apart ("не обрані — не чіпаємо"), the gateway
+  side, the cashiers ("Касири та ключі — з WebCheck …; паролі на екран не виводяться"), what is
+  written where. `-DryRun` stops there; `-Yes` skips the `Y` (tests, `kit-service-smoke.ps1`).
+
+## Windows protections (`rig-trust.ps1`)
+
+The kit's programs are not code-signed. `setup.ps1` first prints three lines, in `-DryRun` too
+and without Administrator rights: Smart App Control (`HKLM\SYSTEM\CurrentControlSet\Control\CI\Policy`
+`VerifiedAndReputablePolicyState`: 1 → stop before any change, 2 → warning, 0 / absent → ok),
+Defender (`Get-MpComputerStatus`, guarded; passive mode or disabled = another antivirus → no
+exclusions), and how many kit files carry a `Zone.Identifier` stream. On install, if Defender is
+the active antivirus: `Add-MpPreference -ExclusionPath` for the install folder,
+`%ProgramData%\PrroWebCheckRig` and `%ProgramData%\PrroWebCheckTee` only (never WebCheck, never
+a drive root or a broad folder, no process or extension exclusions; exclusions already present
+and not ours are left alone), recorded in `%ProgramData%\PrroWebCheckRig\defender-exclusions.json`;
+a refused add (policy) is a warning. Then `Unblock-File` on the copied files. `uninstall` removes
+exactly the recorded exclusions. `PRRO_KIT_FAKE_READINGS` (JSON) fakes the two readings — tests
+only.
+
+**The gateway folder.** `gateway-service-on` (the service runs as LocalSystem) closes
+`%ProgramData%\PrroWebCheckRig\gateway` — ledger, protected store with the cashiers' key
+passwords, logs — before installing the service: owner Administrators, inheritance off, full
+control for `S-1-5-18` and `S-1-5-32-544` only, everything inside reset to inherit just that
+(`icacls … /setowner`, `/reset /T`, `/inheritance:r /grant:r`; the description is the pure
+`Get-GatewayDirAclSpec`, `-DryRun` prints the commands). Not touched: `PrroWebCheckTee` (1C
+writes there as the user), `rehearsal.settings.json` and `mirror\` (the mirror runs as the
+logged-in user, at logon with autostart: it reads the settings and the spool, writes `mirror\`,
+talks to the gateway over HTTP — nothing in `gateway\`). `gateway-service-off` and `uninstall`
+leave the data and its rights as they are. Afterwards `gateway-start` and `gateway-add-register`
+from an ordinary user refuse with "шлюз встановлено службою; консольний запуск — лише від
+адміністратора" (`gateway-setup` refuses as already set up). `rehearsal-status` and `status`
+print who has access.
+
+## Tests
+
+`windows/setup/tests/gateway-setup-tests.ps1` and `windows/setup/tests/kit-trust-tests.ps1`:
+self-contained, ASCII, Windows PowerShell 5.1 and pwsh, a fake WebCheck folder (cp1251
+`settings.ini` with three registers), a `.cmd` stub for `prro.exe`, injected SAC / Defender
+readings and fake Defender operations; never the real `%ProgramData%\WebCheck`, registry or
+Defender. CI runs both in `windows-smoke` before the gateway build.
 
 The gateway in the kit is for the rehearsal only: `gateway-setup.cmd` hard-codes
 `--fiscal-mode test` and the demo DPS endpoint. Rehearsal data lives in
@@ -55,6 +138,13 @@ Verified on Windows 11 (2026-12-06): `setup.ps1 -DryRun` in a 64-bit and a 32-bi
 (install folder resolves to the real `Program Files` in both), the refusal of a real run
 without Administrator rights. **Not verified:** a real run — `setup.cmd` with the UAC prompt,
 the copy, `install.ps1`, and `uninstall.cmd`.
+
+**Not verified on a real register PC (2026-12-15):** `settings.ini` of a real WebCheck install
+(the `[Fns]` / `[Fn]` layout and `FiscalMode` values are as briefed, not observed),
+`import-webcheck-operators` itself (stubbed; the real command is being added separately), the
+summary's scratch preview with the real `prro.exe`, Smart App Control ON, a third-party
+antivirus, a policy-managed Defender, the `icacls` sequence outside CI's runner, the console
+refusal for an ordinary user after the folder is closed.
 
 Rehearsal scripts driven on Windows 11 (2026-12-07) in a scratch data folder with an invented
 two-call recording and a register with no operator: setup → refusal of a second setup → status

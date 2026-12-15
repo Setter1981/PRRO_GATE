@@ -19,7 +19,9 @@
 //!   process documents never triggers the entry (operator ruling: an answering-but-broken
 //!   server is not answered by going offline automatically);
 //! * not a guarantee for the instant after the check: a connection that dies between the
-//!   check and the send takes the existing path (the document is held);
+//!   check and the send takes the existing path (the document is held). The check of an
+//!   `https` address completes the TLS handshake, so a relay or a login page that accepts TCP
+//!   and closes it is an outage here, not a connection;
 //! * not the way back — the return to `ONLINE` is `return_online_probe`, unchanged.
 //!
 //! The register must be allowed offline at the moment of entry: its shift is open, offline
@@ -42,11 +44,20 @@ pub trait DpsReachability: Send + Sync {
     async fn reachable(&self, timeout: Duration) -> bool;
 }
 
-/// The production answer: a TCP connection to the endpoint's host and port.
+/// The production answer: a connection to the endpoint's host and port. For an `https` endpoint
+/// (every real tax-service address) the connection counts only once the TLS handshake has
+/// completed, made exactly as the gRPC channel makes it (`grpc::connection_opens`: the same
+/// name, the same roots; no request is sent): something that accepts TCP and then closes it or
+/// does not answer TLS — a link relay, a Wi-Fi login page, a proxy — is NOT the tax service, and
+/// a send through it would fail before a byte of the document left (rehearsal 2026-12-14). A
+/// plain `http` endpoint (in-process test servers only) is probed with a TCP connect.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TcpReachability {
     host: String,
     port: u16,
+    /// The endpoint as configured (trimmed), for the TLS handshake of an `https` one.
+    endpoint: String,
+    tls: bool,
 }
 
 impl TcpReachability {
@@ -62,7 +73,13 @@ impl TcpReachability {
             Some("http") => 80,
             _ => 443,
         });
-        Some(Self { host, port })
+        let tls = uri.scheme_str() == Some("https");
+        Some(Self {
+            host,
+            port,
+            endpoint: endpoint.trim().to_string(),
+            tls,
+        })
     }
 
     pub fn host(&self) -> &str {
@@ -78,6 +95,9 @@ impl TcpReachability {
 impl DpsReachability for TcpReachability {
     async fn reachable(&self, timeout: Duration) -> bool {
         crate::db::tx::assert_not_in_with_immediate("dps reachability probe");
+        if self.tls {
+            return crate::transports::dps::grpc::connection_opens(&self.endpoint, timeout).await;
+        }
         matches!(
             tokio::time::timeout(
                 timeout,
@@ -171,6 +191,52 @@ pub async fn ensure(
         pause = auto.pause;
     }
 
+    enter(
+        pool,
+        clock,
+        toggles,
+        fiscal_number,
+        Trigger::Probe {
+            attempts: auto.attempts.max(1),
+        },
+    )
+    .await
+}
+
+/// What established the outage an entry acts on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Trigger {
+    /// The connection probe failed every one of its attempts.
+    Probe { attempts: u32 },
+    /// A document's send could not open the connection to the tax service — the transport-minted
+    /// `NoResponse{LocalHandshakeFailure}` evidence: not one byte of it was written, and its
+    /// document was aborted. The write path serves the same request again offline.
+    SendNeverLeft,
+}
+
+/// The reason recorded with an entry after a send that never left.
+pub const NEVER_LEFT_ENTRY_REASON: &str =
+    "a send to the tax service could not open the connection (nothing was sent)";
+
+/// The register is known to be cut off (`trigger`): move it OFFLINE if it may work offline now —
+/// shift open, offline enabled, an unused offline code, the monthly limit not used up, no
+/// delivery in flight — by the operator command's own machinery (`admin::go_offline_as`), or say
+/// why not (`AUTO_GO_OFFLINE_NOT_ENTERED`). A register that is not `ONLINE` is left alone
+/// (`NotNeeded`). Outside any write transaction, under the caller's per-register lease.
+pub async fn enter(
+    pool: &SqlitePool,
+    clock: &dyn Clock,
+    toggles: EnforcementToggles,
+    fiscal_number: &str,
+    trigger: Trigger,
+) -> anyhow::Result<Outcome> {
+    let Some(node) = node_state::get(pool, fiscal_number).await? else {
+        return Ok(Outcome::NotNeeded);
+    };
+    if node.mode != NodeMode::Online {
+        return Ok(Outcome::NotNeeded);
+    }
+
     // An outage. May this register work offline now?
     let refusal = if node.shift_state != ShiftState::Opened {
         Some(NotEntered::ShiftNotOpened)
@@ -201,12 +267,15 @@ pub async fn ensure(
         None
     };
     if let Some(why) = refusal {
-        let payload = serde_json::json!({
+        let mut payload = serde_json::json!({
             "fiscal_number": fiscal_number,
             "why": why.as_str(),
-            "probe_attempts": auto.attempts.max(1),
-        })
-        .to_string();
+        });
+        match trigger {
+            Trigger::Probe { attempts } => payload["probe_attempts"] = attempts.into(),
+            Trigger::SendNeverLeft => payload["trigger"] = "SEND_NEVER_LEFT".into(),
+        }
+        let payload = payload.to_string();
         audit_log::append(
             pool,
             "fn",
@@ -220,9 +289,11 @@ pub async fn ensure(
         return Ok(Outcome::NotEntered(why));
     }
 
-    match crate::admin::go_offline_as(pool, fiscal_number, AUTO_ENTRY_REASON, "AUTO_GO_OFFLINE")
-        .await
-    {
+    let reason = match trigger {
+        Trigger::Probe { .. } => AUTO_ENTRY_REASON,
+        Trigger::SendNeverLeft => NEVER_LEFT_ENTRY_REASON,
+    };
+    match crate::admin::go_offline_as(pool, fiscal_number, reason, "AUTO_GO_OFFLINE").await {
         Ok(entered) => Ok(Outcome::Entered {
             offline_session_id: entered.offline_session_id,
         }),

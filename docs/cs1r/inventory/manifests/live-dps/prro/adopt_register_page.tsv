@@ -1,0 +1,8 @@
+live-dps	prro	prro::adopt_register_page	a_dry_run_in_the_service_leaves_no_row	false
+live-dps	prro	prro::adopt_register_page	every_answer_reads_in_plain_words	false
+live-dps	prro	prro::adopt_register_page	the_adoption_waits_for_the_registers_write_lease	false
+live-dps	prro	prro::adopt_register_page	the_command_line_with_the_service_stopped_adopts_a_fresh_database	false
+live-dps	prro	prro::adopt_register_page	the_confirmation_says_what_will_happen_and_changes_nothing	false
+live-dps	prro	prro::adopt_register_page	the_page_and_the_control_channel_adopt_the_same_way	false
+live-dps	prro	prro::adopt_register_page	the_page_notes_a_differing_taxpayer_number	false
+live-dps	prro	prro::adopt_register_page	the_page_offers_adoption_only_where_it_applies	false
