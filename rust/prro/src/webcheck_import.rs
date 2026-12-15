@@ -58,7 +58,7 @@ use crate::admin::{open_operator_key, register_operator, AddOperatorInput, KeyRe
 use crate::crypto::CryptoProvider;
 use crate::db::models::enums::{FiscalMode, Severity};
 use crate::db::repositories::{audit_log, fiscal_number_config, operators};
-use crate::runtime::bindings::{KeyLoadFailure, OperatorKeyLoader};
+use crate::runtime::bindings::OperatorKeyLoader;
 use crate::runtime::coding::Coding;
 
 /// The audit row of an import (not of a dry run).
@@ -328,12 +328,18 @@ impl ImportReport {
             let who = format!("{} (…{})", c.name, c.inn_last4);
             out.push(match &c.outcome {
                 Outcome::Imported { valid_to } => {
-                    format!("  imported      {who}: key file exists, opens{}", until(valid_to))
+                    format!(
+                        "  imported      {who}: key file exists, opens{}",
+                        until(valid_to)
+                    )
                 }
                 Outcome::WouldImport {
                     valid_to,
                     certificate_from_ca: false,
-                } => format!("  would import  {who}: key file exists, opens{}", until(valid_to)),
+                } => format!(
+                    "  would import  {who}: key file exists, opens{}",
+                    until(valid_to)
+                ),
                 Outcome::WouldImport {
                     certificate_from_ca: true,
                     ..
@@ -394,7 +400,12 @@ async fn read_operators(db: &Path, register: &str) -> Result<Vec<WebCheckRow>, I
         .connect()
         .await
         .map_err(unreadable)?;
-    type Raw = (Option<String>, Option<String>, Option<String>, Option<String>);
+    type Raw = (
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    );
     let rows = sqlx::query_as::<_, Raw>(OPERATORS_QUERY)
         .fetch_all(&mut conn)
         .await;
@@ -584,22 +595,19 @@ async fn import_one(t: &Target<'_>, row: WebCheckRow) -> Outcome {
         drop(opened);
     }
 
-    // The key: opens with the service's loader, valid now.
-    let (cert, valid_to) = match open_operator_key(t.loader, &inn, &key_path, &password, t.now)
-        .await
-    {
-        Ok(ctx) => (ctx.session.cert_der().to_vec(), ctx.session.cert_valid_to()),
-        Err(KeyRefusal::NotUsable(KeyLoadFailure::FileNotFound(_))) => {
-            return skipped(KEY_FILE_MISSING)
-        }
-        Err(KeyRefusal::NotUsable(_)) => return skipped(KEY_DOES_NOT_OPEN),
-        Err(KeyRefusal::Expired { valid_to }) => {
-            return Outcome::Skipped(format!(
-                "key file exists and opens, but its certificate expired on {}",
-                day(valid_to)
-            ))
-        }
-    };
+    // The key: opens with the service's loader, valid now. (The file is there — checked above;
+    // a loader that cannot read it after all says so as "does not open".)
+    let (cert, valid_to) =
+        match open_operator_key(t.loader, &inn, &key_path, &password, t.now).await {
+            Ok(ctx) => (ctx.session.cert_der().to_vec(), ctx.session.cert_valid_to()),
+            Err(KeyRefusal::NotUsable(_)) => return skipped(KEY_DOES_NOT_OPEN),
+            Err(KeyRefusal::Expired { valid_to }) => {
+                return Outcome::Skipped(format!(
+                    "key file exists and opens, but its certificate expired on {}",
+                    day(valid_to)
+                ))
+            }
+        };
     // The certificate's holder, where it names one, is this cashier.
     if let Some(holder) = crate::cashier_keys::cert_person_tax_number(&cert) {
         if holder != inn {

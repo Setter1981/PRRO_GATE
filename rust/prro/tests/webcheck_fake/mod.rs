@@ -87,14 +87,16 @@ pub async fn write_register(webcheck_dir: &Path, register: &str, rows: &[Row]) -
         sqlx::query(ddl).execute(&mut conn).await.unwrap();
     }
     for r in rows {
-        sqlx::query("INSERT INTO OPERATORS (OPERATORNAME, KEYPATH, KEYPASS, INN) VALUES (?, ?, ?, ?)")
-            .bind(&r.name)
-            .bind(&r.key_path)
-            .bind(&r.keypass)
-            .bind(&r.inn)
-            .execute(&mut conn)
-            .await
-            .unwrap();
+        sqlx::query(
+            "INSERT INTO OPERATORS (OPERATORNAME, KEYPATH, KEYPASS, INN) VALUES (?, ?, ?, ?)",
+        )
+        .bind(&r.name)
+        .bind(&r.key_path)
+        .bind(&r.keypass)
+        .bind(&r.inn)
+        .execute(&mut conn)
+        .await
+        .unwrap();
         sqlx::query("INSERT INTO backuplog (tobackup) VALUES (?)")
             .bind(format!(
                 "insert or replace INTO OPERATORS (OPERATORNAME,KEYPATH,KEYPASS,INN) VALUES \
@@ -200,7 +202,9 @@ pub async fn add_register(dir: &Path, fiscal_number: &str, fiscal_mode: &str) {
     }
     .into_new_fn_config()
     .unwrap();
-    prro::admin_w4_z0::add_fn(&main, &secure, &new).await.unwrap();
+    prro::admin_w4_z0::add_fn(&main, &secure, &new)
+        .await
+        .unwrap();
     secure.close().await;
     main.close().await;
 }
@@ -216,7 +220,10 @@ pub async fn gateway(dir: &Path) -> (sqlx::SqlitePool, sqlx::SqlitePool) {
 }
 
 /// The active operators of `fiscal_number`: (operator_id, name, key_path, is_primary).
-pub async fn operators(secure: &sqlx::SqlitePool, fiscal_number: &str) -> Vec<(String, String, String, bool)> {
+pub async fn operators(
+    secure: &sqlx::SqlitePool,
+    fiscal_number: &str,
+) -> Vec<(String, String, String, bool)> {
     sqlx::query_as(
         "SELECT operator_id, name, key_path, is_primary FROM operators \
          WHERE fiscal_number = ? AND is_active = 1 ORDER BY id",
@@ -262,16 +269,25 @@ pub fn assert_no_secrets(
         .collect();
     for (what, text) in texts {
         for s in &secrets {
-            assert!(!text.contains(s.as_str()), "{what} carries a password: {text}");
+            assert!(
+                !text.contains(s.as_str()),
+                "{what} carries a password: {text}"
+            );
         }
         for t in tax_numbers {
-            assert!(!text.contains(t), "{what} carries the full tax number {t}: {text}");
+            assert!(
+                !text.contains(t),
+                "{what} carries the full tax number {t}: {text}"
+            );
         }
     }
     for (event, entity, actor, payload) in audit_rows {
         let row = format!("{event} {entity} {actor:?} {payload:?}");
         for s in &secrets {
-            assert!(!row.contains(s.as_str()), "an audit row carries a password: {row}");
+            assert!(
+                !row.contains(s.as_str()),
+                "an audit row carries a password: {row}"
+            );
         }
         let mut rest: serde_json::Value = payload
             .as_deref()

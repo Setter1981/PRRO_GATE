@@ -124,7 +124,16 @@ async fn run_by(
     loader: &dyn OperatorKeyLoader,
 ) -> Run {
     let (mut out, mut err) = (Vec::new(), Vec::new());
-    let code = run_with(&s.config(), req, provider, loader, now(), &mut out, &mut err).await;
+    let code = run_with(
+        &s.config(),
+        req,
+        provider,
+        loader,
+        now(),
+        &mut out,
+        &mut err,
+    )
+    .await;
     Run {
         code,
         out: String::from_utf8(out).unwrap(),
@@ -223,7 +232,10 @@ async fn two_cashiers_are_imported_with_the_keys_and_passwords_webcheck_holds() 
     let r = run(&s, &request(&s.webcheck(), WC)).await;
 
     assert_eq!(r.code, 0, "{}{}", r.out, r.err);
-    line(&r, &format!("WebCheck register {WC} -> gateway register {FN}"));
+    line(
+        &r,
+        &format!("WebCheck register {WC} -> gateway register {FN}"),
+    );
     line(
         &r,
         &format!(
@@ -236,7 +248,10 @@ async fn two_cashiers_are_imported_with_the_keys_and_passwords_webcheck_holds() 
             "  imported      {PETRO_NAME} (…7654): key file exists, opens, valid until 2049-12-31"
         ),
     );
-    line(&r, "imported 2, already on the gateway 0, skipped 0, left out 0");
+    line(
+        &r,
+        "imported 2, already on the gateway 0, skipped 0, left out 0",
+    );
 
     let (ops, rows) = written(&s).await;
     // The first one imported is the register's primary, as with add-operator.
@@ -299,7 +314,10 @@ async fn a_re_run_leaves_the_imported_cashiers_as_they_are() {
         &r,
         &format!("  already       {PETRO_NAME} (…7654): on the gateway with this key — left as is"),
     );
-    line(&r, "imported 0, already on the gateway 2, skipped 0, left out 0");
+    line(
+        &r,
+        "imported 0, already on the gateway 2, skipped 0, left out 0",
+    );
     let (ops, rows) = written(&s).await;
     assert_eq!(ops, ops_before);
     assert_eq!(
@@ -350,10 +368,17 @@ async fn a_cashier_on_the_gateway_with_another_key_is_left_as_is() {
              as is (renew-operator-key gives him a new one)"
         ),
     );
-    line(&r, "imported 1, already on the gateway 0, skipped 1, left out 0");
+    line(
+        &r,
+        "imported 1, already on the gateway 0, skipped 1, left out 0",
+    );
     let (ops, _) = written(&s).await;
     assert_eq!(ops[0].0, IVAN);
-    assert_eq!(ops[0].2, old.display().to_string(), "his key is not changed");
+    assert_eq!(
+        ops[0].2,
+        old.display().to_string(),
+        "his key is not changed"
+    );
     assert_eq!(ops[1].0, PETRO);
 }
 
@@ -377,9 +402,18 @@ async fn a_missing_key_file_is_skipped_by_name_and_the_import_goes_on() {
     let r = run(&s, &request(&s.webcheck(), WC)).await;
 
     assert_eq!(r.code, 0, "{}{}", r.out, r.err);
-    line(&r, &format!("  skipped       {IVAN_NAME} (…7321): key file missing"));
-    line(&r, "imported 1, already on the gateway 0, skipped 1, left out 0");
-    assert!(!r.out.contains("ivan-is-not-here"), "no key path is printed");
+    line(
+        &r,
+        &format!("  skipped       {IVAN_NAME} (…7321): key file missing"),
+    );
+    line(
+        &r,
+        "imported 1, already on the gateway 0, skipped 1, left out 0",
+    );
+    assert!(
+        !r.out.contains("ivan-is-not-here"),
+        "no key path is printed"
+    );
     let (ops, rows) = written(&s).await;
     assert_eq!(ops.len(), 1);
     assert_eq!(ops[0].0, PETRO);
@@ -508,7 +542,10 @@ async fn nobody_imported_is_a_failure_with_exit_code_65_and_still_recorded() {
 
     assert_eq!(r.code, 65, "{}{}", r.out, r.err);
     assert!(r.err.contains("nobody could be imported"), "{}", r.err);
-    line(&r, "imported 0, already on the gateway 0, skipped 2, left out 0");
+    line(
+        &r,
+        "imported 0, already on the gateway 0, skipped 2, left out 0",
+    );
     let (ops, rows) = written(&s).await;
     assert!(ops.is_empty());
     assert_eq!(summary(&rows)["skipped"], 2);
@@ -563,7 +600,10 @@ async fn a_deferred_key_row_is_never_imported_neither_as_a_cashier_nor_as_his_ke
         );
     }
     assert!(!r.out.contains("Відкладений"), "{}", r.out);
-    line(&r, "imported 1, already on the gateway 0, skipped 0, left out 0");
+    line(
+        &r,
+        "imported 1, already on the gateway 0, skipped 0, left out 0",
+    );
     let (ops, rows) = written(&s).await;
     assert_eq!(ops.len(), 1);
     assert_eq!(ops[0].0, IVAN);
@@ -602,7 +642,10 @@ async fn only_inn_picks_one_cashier_of_two() {
         "  not found     (…0111): --only-inn names no cashier of this WebCheck register",
     );
     assert!(!r.out.contains("(…7654): --only-inn names"), "{}", r.out);
-    line(&r, "imported 1, already on the gateway 0, skipped 0, left out 1");
+    line(
+        &r,
+        "imported 1, already on the gateway 0, skipped 0, left out 1",
+    );
     let (ops, rows) = written(&s).await;
     assert_eq!(ops.len(), 1);
     assert_eq!(ops[0].0, PETRO);
@@ -708,15 +751,31 @@ async fn a_dry_run_checks_everything_and_writes_nothing() {
              certificate — the import fetches it from the CA and checks it then"
         ),
     );
-    line(&r, "would import 2, already on the gateway 0, skipped 1, left out 0");
+    line(
+        &r,
+        "would import 2, already on the gateway 0, skipped 1, left out 0",
+    );
     assert_eq!(footprint(&s).await, before, "nothing is written");
-    assert_eq!(file_names(&s.keys()), key_files, "nothing is saved beside a key");
+    assert_eq!(
+        file_names(&s.keys()),
+        key_files,
+        "nothing is saved beside a key"
+    );
 
     // And then the real run does it.
     req.dry_run = false;
-    let r = run_by(&s, &req, &Ca(Some(VALID_CERT.to_vec())), &JksOperatorKeyLoader).await;
+    let r = run_by(
+        &s,
+        &req,
+        &Ca(Some(VALID_CERT.to_vec())),
+        &JksOperatorKeyLoader,
+    )
+    .await;
     assert_eq!(r.code, 0, "{}{}", r.out, r.err);
-    line(&r, "imported 2, already on the gateway 0, skipped 1, left out 0");
+    line(
+        &r,
+        "imported 2, already on the gateway 0, skipped 1, left out 0",
+    );
 }
 
 #[tokio::test]
@@ -731,7 +790,10 @@ async fn a_dry_run_names_who_is_already_on_the_gateway() {
     let r = run(&s, &req).await;
 
     assert_eq!(r.code, 0, "{}{}", r.out, r.err);
-    line(&r, "would import 0, already on the gateway 2, skipped 0, left out 0");
+    line(
+        &r,
+        "would import 0, already on the gateway 2, skipped 0, left out 0",
+    );
     assert_eq!(footprint(&s).await, before);
 }
 
@@ -983,7 +1045,10 @@ async fn beside_a_running_gateway_the_import_runs_and_says_so() {
 
     assert_eq!(r.code, 0, "{}{}", r.out, r.err);
     assert!(r.err.contains("the gateway is running"), "{}", r.err);
-    line(&r, "imported 2, already on the gateway 0, skipped 0, left out 0");
+    line(
+        &r,
+        "imported 2, already on the gateway 0, skipped 0, left out 0",
+    );
 }
 
 #[tokio::test]
@@ -1124,7 +1189,11 @@ async fn importing_one_register_leaves_the_other_registers_database_unopened() {
         atime(&database(&s, WC)) > control,
         "control: reading a database moves its access time on this filesystem"
     );
-    assert_eq!(atime(&other), aged, "the other register's database was opened");
+    assert_eq!(
+        atime(&other),
+        aged,
+        "the other register's database was opened"
+    );
     assert_eq!(mtime(&other), other_modified);
     assert_eq!(std::fs::read(&other).unwrap(), other_bytes);
     let (ops, _) = written(&s).await;
@@ -1149,7 +1218,8 @@ async fn a_register_number_that_is_not_digits_is_refused() {
         let r = run(&s, &request(&s.webcheck(), &bad)).await;
         assert_eq!(r.code, 64, "{bad:?}: {}{}", r.out, r.err);
         assert!(
-            r.err.contains("--webcheck-fn must be the register's number in WebCheck, digits only"),
+            r.err
+                .contains("--webcheck-fn must be the register's number in WebCheck, digits only"),
             "{}",
             r.err
         );
@@ -1169,7 +1239,9 @@ async fn a_register_not_on_the_gateway_is_refused() {
 
     assert_eq!(r.code, 64, "{}{}", r.out, r.err);
     assert!(
-        r.err.contains("register 4000000009 is not on this gateway — add it with `prro admin add-fn` first"),
+        r.err.contains(
+            "register 4000000009 is not on this gateway — add it with `prro admin add-fn` first"
+        ),
         "{}",
         r.err
     );
@@ -1199,12 +1271,20 @@ async fn a_production_register_takes_the_cashiers_of_the_same_register_only() {
 async fn a_production_register_imports_from_its_own_register_in_webcheck() {
     let s = Stand::new("prod").await;
     let ivan = s.key("ivan.jks", &valid_key(IVAN_PW));
-    write_register(&s.webcheck(), FN, &[Row::new(IVAN_NAME, &ivan, IVAN_PW, IVAN)]).await;
+    write_register(
+        &s.webcheck(),
+        FN,
+        &[Row::new(IVAN_NAME, &ivan, IVAN_PW, IVAN)],
+    )
+    .await;
 
     let r = run(&s, &request(&s.webcheck(), FN)).await;
 
     assert_eq!(r.code, 0, "{}{}", r.out, r.err);
-    line(&r, "imported 1, already on the gateway 0, skipped 0, left out 0");
+    line(
+        &r,
+        "imported 1, already on the gateway 0, skipped 0, left out 0",
+    );
 }
 
 #[tokio::test]
@@ -1230,7 +1310,11 @@ async fn a_missing_database_is_refused_by_its_register_without_listing_the_folde
         "{}",
         r.err
     );
-    assert!(!r.err.contains(WC_OTHER), "no other register is named: {}", r.err);
+    assert!(
+        !r.err.contains(WC_OTHER),
+        "no other register is named: {}",
+        r.err
+    );
     assert!(r.out.is_empty());
     assert_nothing_written(&s).await;
 }
@@ -1263,7 +1347,9 @@ async fn a_file_that_is_no_database_is_refused_as_unreadable() {
 
     assert_eq!(r.code, 65, "{}{}", r.out, r.err);
     assert!(
-        r.err.contains(&format!("the WebCheck database of register {WC} could not be read (")),
+        r.err.contains(&format!(
+            "the WebCheck database of register {WC} could not be read ("
+        )),
         "{}",
         r.err
     );
@@ -1296,8 +1382,14 @@ fn webchecks_password_form_is_undone() {
         }
     }
     // WebCheck trims the password when it uses it.
-    assert_eq!(password(&obfuscate(b"  ab ", "1111")).as_deref(), Some("ab"));
-    assert_eq!(password(&format!(" {} ", stored("ab"))).as_deref(), Some("ab"));
+    assert_eq!(
+        password(&obfuscate(b"  ab ", "1111")).as_deref(),
+        Some("ab")
+    );
+    assert_eq!(
+        password(&format!(" {} ", stored("ab"))).as_deref(),
+        Some("ab")
+    );
 }
 
 #[test]
