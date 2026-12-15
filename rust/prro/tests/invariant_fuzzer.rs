@@ -11520,7 +11520,10 @@ fn generator_emits_every_basket_and_taxed_receipts_after_one() {
     }
     for b in ["Plain", "Excise", "NoVat", "Mixed"] {
         let n = seen.get(b).copied().unwrap_or(0);
-        assert!(n >= 30, "basket {b} under-emitted: {n} over 2000 seqs ({seen:?})");
+        assert!(
+            n >= 30,
+            "basket {b} under-emitted: {n} over 2000 seqs ({seen:?})"
+        );
     }
     assert!(
         taxed_receipt_seqs >= 20,

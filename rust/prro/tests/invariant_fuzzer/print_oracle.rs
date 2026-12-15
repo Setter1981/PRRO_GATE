@@ -253,7 +253,13 @@ fn printed_rows(taxes: &[prro_print::TaxLine], with_turnover: bool) -> (Vec<TaxR
         let turnover = with_turnover.then_some(t.turnover_kop);
         let rate = format!("{:?}", t.rate);
         match &t.kind {
-            TaxKind::Vat => vat.push(("ПДВ".to_string(), t.letter.clone(), rate, turnover, t.tax_kop)),
+            TaxKind::Vat => vat.push((
+                "ПДВ".to_string(),
+                t.letter.clone(),
+                rate,
+                turnover,
+                t.tax_kop,
+            )),
             TaxKind::Levy { name } => {
                 levy.push((name.clone(), t.letter.clone(), rate, turnover, t.tax_kop))
             }
@@ -297,7 +303,9 @@ fn check_stamp(label: &str, stamp: &Stamp, els: &[El], xml: &[u8]) -> Result<(),
             ));
         }
     }
-    let mac_id = first(els, "MAC").and_then(|m| m.get("ID")).map(str::to_string);
+    let mac_id = first(els, "MAC")
+        .and_then(|m| m.get("ID"))
+        .map(str::to_string);
     match (&stamp.number, mac_id) {
         (DocNumber::Offline(n), Some(id)) if *n == id => Ok(()),
         (DocNumber::Online(n), None) if !n.trim().is_empty() => Ok(()),
@@ -323,7 +331,10 @@ fn check_receipt(
         return Err(fail(
             label,
             "receipt kind",
-            format!("printed as a {}, signed <C T=\"{c_t}\">", if is_return { "return" } else { "sale" }),
+            format!(
+                "printed as a {}, signed <C T=\"{c_t}\">",
+                if is_return { "return" } else { "sale" }
+            ),
         ));
     }
     let e_sm = first(els, "E")
@@ -356,7 +367,11 @@ fn check_receipt(
         return Err(fail(
             label,
             "lines",
-            format!("{} printed, {} signed <P>", r.lines.len(), signed_lines.len()),
+            format!(
+                "{} printed, {} signed <P>",
+                r.lines.len(),
+                signed_lines.len()
+            ),
         ));
     }
     for (i, (line, p)) in r.lines.iter().zip(&signed_lines).enumerate() {
@@ -365,7 +380,12 @@ fn check_receipt(
             .flatten()
             .map(|tx| letter(letters, tx))
             .collect();
-        let printed = (line.sum_kop, line.price_kop, line.qty_milli, line.adjust_kop);
+        let printed = (
+            line.sum_kop,
+            line.price_kop,
+            line.qty_milli,
+            line.adjust_kop,
+        );
         let signed = (
             p.int0("SM")?,
             p.int0("PRC")?,
@@ -424,7 +444,10 @@ fn check_receipt(
         return Err(fail(
             label,
             "change",
-            format!("printed {:?}, signed Σ <M RM> {signed_change:?}", r.change_kop),
+            format!(
+                "printed {:?}, signed Σ <M RM> {signed_change:?}",
+                r.change_kop
+            ),
         ));
     }
     // Tax rows: per <TX>, a VAT row and — DTPR not zero — a levy row.
@@ -548,8 +571,7 @@ fn signed_report(els: &[El]) -> Result<SignedReport, Divergence> {
 fn direction_is_zero(s: &SignedReport, d: usize) -> bool {
     s.counts.is_none_or(|c| c[d] == 0)
         && s.forms.iter().all(|(_, sums)| sums[d] == 0)
-        && s
-            .taxes
+        && s.taxes
             .iter()
             .all(|t| t.sm[d] == 0 && t.tax[d] == 0 && t.excise[d] == 0)
 }
@@ -619,7 +641,10 @@ fn check_section(
         vat.push((
             "ПДВ".to_string(),
             l.clone(),
-            format!("{:?}", vat_rate(t.tx, t.txpr.as_deref().unwrap_or_default())),
+            format!(
+                "{:?}",
+                vat_rate(t.tx, t.txpr.as_deref().unwrap_or_default())
+            ),
             Some(t.sm[d]),
             t.tax[d],
         ));
@@ -734,9 +759,16 @@ fn check_period(
             format!("printed {}, {} Z printed on their own", p.z_count, zs.len()),
         ));
     }
-    for (end, zref, z) in [("first", &p.first, zs.first()), ("last", &p.last, zs.last())] {
+    for (end, zref, z) in [
+        ("first", &p.first, zs.first()),
+        ("last", &p.last, zs.last()),
+    ] {
         let Some(z) = z else {
-            return Err(fail(label, "period: Z range", "a period with no Z printed".into()));
+            return Err(fail(
+                label,
+                "period: Z range",
+                "a period with no Z printed".into(),
+            ));
         };
         let date = format!(
             "{:04}{:02}{:02}",
@@ -755,7 +787,13 @@ fn check_period(
     }
     // Every Z, summed: forms by (T, NM), tax rows by group and rates.
     let mut forms: BTreeMap<(String, String), [i64; 2]> = BTreeMap::new();
-    type Key = (i64, Option<String>, Option<String>, Option<String>, Option<String>);
+    type Key = (
+        i64,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    );
     let mut taxes: BTreeMap<Key, SignedTxs> = BTreeMap::new();
     let mut counts = [0u64; 2];
     let mut advances: Option<(u64, i64)> = None;
@@ -837,7 +875,8 @@ fn check_document(
         )
     };
     match (doc_type, doc) {
-        ("SELL", Document::Sale { stamp, receipt }) | ("RETURN", Document::Return { stamp, receipt }) => {
+        ("SELL", Document::Sale { stamp, receipt })
+        | ("RETURN", Document::Return { stamp, receipt }) => {
             check_stamp(label, stamp, &els, xml)?;
             check_receipt(label, doc_type == "RETURN", receipt, &els, letters)?;
             Ok(None)
@@ -877,10 +916,7 @@ fn check_document(
             },
         ) => {
             check_stamp(label, stamp, &els, xml)?;
-            let signed_no = first(&els, "Z")
-                .map(|z| z.int("NO"))
-                .transpose()?
-                .flatten();
+            let signed_no = first(&els, "Z").map(|z| z.int("NO")).transpose()?.flatten();
             if signed_no != Some(*z_number as i64) {
                 return Err(fail(
                     label,
@@ -912,7 +948,10 @@ fn check_document(
 // ── the ledger side ─────────────────────────────────────────────────────────
 
 /// The register's tax letters by group number, as its tax table holds them.
-async fn letters(secure: &SqlitePool, fiscal_number: &str) -> Result<BTreeMap<i64, String>, Divergence> {
+async fn letters(
+    secure: &SqlitePool,
+    fiscal_number: &str,
+) -> Result<BTreeMap<i64, String>, Divergence> {
     let rows: Vec<(i64, String)> =
         sqlx::query_as("SELECT tx_num, letter FROM tax_groups WHERE fn = ?")
             .bind(fiscal_number)
@@ -968,9 +1007,9 @@ pub async fn check_documents(
             // Never a receipt: any refusal is right.
             Err(_) if NEVER_PRINT.contains(&state.as_str()) => continue,
             // Mid-drain (`SENDING` / `ERROR_RETRYABLE`): an online document is not issued yet.
-            Err(PrintBlockError::View(PrintViewError::NotPrintable(
-                NotPrintable::NotIssued { .. },
-            ))) if !MUST_PRINT.contains(&state.as_str()) => continue,
+            Err(PrintBlockError::View(PrintViewError::NotPrintable(NotPrintable::NotIssued {
+                ..
+            }))) if !MUST_PRINT.contains(&state.as_str()) => continue,
             Err(e) => {
                 return Err(fail(
                     &label,
