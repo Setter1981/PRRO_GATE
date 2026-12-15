@@ -327,6 +327,10 @@ function Get-GatewaySetupSummary($webCheck, $setup) {
         }
         default { $lines += 'Кассир не заводится (-SkipOperator): подписывать шлюзу будет нечем.' }
     }
+    if ($null -ne $setup.PSObject.Properties['checks']) {
+        $lines += ''
+        foreach ($check in @($setup.checks)) { $lines += $check }
+    }
     $lines += ''
     $lines += 'Будет записано:'
     foreach ($w in @($setup.writes)) { $lines += "  $w" }

@@ -51,6 +51,11 @@ $noPasswordsText = Cyr '043f 0430 0440 043e 043b 0456 0020 043d 0430 0020 0435 0
 $productionText = Cyr '0411 041e 0415 0412 0410 042f'   # BOEVAYA (production)
 $nothingChangesText = Cyr '043d 0438 0447 0435 0433 043e 0020 043d 0435 0020 043c 0435 043d 044f 0435 0442 0441 044f'   # nichego ne menyaetsya
 $shopName = Cyr '0422 0435 0441 0442 043e 0432 0438 0439 0020 043c 0430 0433 0430 0437 0438 043d'   # Testovyi mahazyn
+$twiceText = Cyr '0432 043a 0430 0437 0430 043d 0430 0020 0434 0432 0456 0447 0456'   # vkazana dvichi
+$twoWebCheckText = Cyr '0434 0432 0456 0020 043a 0430 0441 0438 0020 0057 0065 0062 0043 0068 0065 0063 006b'   # dvi kasy WebCheck
+$portText = Cyr '043f 043e 0440 0442'   # port
+$alreadyText = Cyr '0432 0436 0435 0020 043d 0430 043b 0430 0448 0442 043e 0432 0430 043d 0430'   # vzhe nalashtovana
+$unchangedText = Cyr '043d 0456 0447 043e 0433 043e 0020 043d 0435 0020 0437 043c 0456 043d 044e 0454 0442 044c 0441 044f'   # nichoho ne zminiuietsia
 
 $failures = 0
 $checks = 0
@@ -286,6 +291,26 @@ try {
     Check 'an empty list = nothing chosen, no problem' (@($empty.registers).Count -eq 0 -and @($empty.problems).Count -eq 0)
     Remove-Answers
 
+    Write-Host 'Each register once on one gateway (rig-mapping.ps1)'
+    $row = { param($w, $g, $p) [pscustomobject]@{ webcheck = $w; gateway = $g; port = $p } }
+    Check 'two different registers on two ports: fine' (@(Test-RegisterUniqueness @((& $row '4000000001' '4000000101' 18080), (& $row '4000000002' '4000000102' 18081))).Count -eq 0)
+    $u = @(Test-RegisterUniqueness @((& $row '4000000001' '4000000101' 18080), (& $row '4000000001' '4000000102' 18081)))
+    Check 'rule 1: the same WebCheck register twice' ($u.Count -eq 1 -and $u[0].Contains("WebCheck 4000000001 $twiceText")) ($u -join ' / ')
+    $u = @(Test-RegisterUniqueness @((& $row '4000000001' '4000000101' 18080), (& $row '4000000002' '4000000101' 18081)))
+    Check 'rule 2: two WebCheck registers on one gateway register, both named' ($u.Count -eq 1 -and $u[0].Contains($twoWebCheckText) -and $u[0].Contains('(4000000001, 4000000002)') -and $u[0].Contains('4000000101')) ($u -join ' / ')
+    $u = @(Test-RegisterUniqueness @((& $row '4000000001' '4000000101' 18080), (& $row '4000000001' '4000000101' 18080)))
+    Check 'rule 3: the same gateway register twice in another way (the row repeated)' (@($u | Where-Object { $_.Contains("4000000101 $twiceText") }).Count -eq 1) ($u -join ' / ')
+    $u = @(Test-RegisterUniqueness @((& $row '4000000001' '4000000101' 18080), (& $row '4000000002' '4000000102' 18080)))
+    Check 'rule 4: two gateway registers on one port, both named' ($u.Count -eq 1 -and $u[0].StartsWith("$portText 18080") -and $u[0].Contains('4000000101, 4000000102')) ($u -join ' / ')
+    $u = @(Test-RegistersAgainstRecorded @((& $row '4000000002' '4000000101' 18080)) @((& $row '4000000001' '4000000101' 18080)))
+    Check 'rule 5: a gateway register already set up under another WebCheck register' ($u.Count -eq 1 -and $u[0].Contains($alreadyText) -and $u[0].Contains('4000000001') -and $u[0].Contains('4000000002')) ($u -join ' / ')
+    $mine = @((& $row '4000000001' '4000000101' 18080), (& $row '4000000002' '4000000102' 18081))
+    $again = @((& $row '4000000002' '4000000102' 18081), (& $row '4000000001' '4000000101' 18080))
+    Check 'an identical re-run is not a duplicate (in any order)' ((Test-SameRegisters $again $mine) -and @(Test-RegistersAgainstRecorded $again $mine).Count -eq 0)
+    Check 'a different port is not identical' (-not (Test-SameRegisters @((& $row '4000000001' '4000000101' 18090)) @((& $row '4000000001' '4000000101' 18080))))
+    $saved = @(Test-RigMapping ([pscustomobject]@{ registers = @((& $row '4000000001' '4000000101' 18080), (& $row '4000000002' '4000000101' 18081)); cashiers = @(); pay_forms = @() }))
+    Check 'the mapping window refuses on save with the same rule' (@($saved | Where-Object { $_.Contains($twoWebCheckText) }).Count -eq 1) ($saved -join ' / ')
+
     Write-Host 'The summary'
     $setup = [pscustomobject]@{ source = 'test'; registers = @($plan); cashier_mode = 'import'; cashier_reason = ''; writes = @('X:\prro.toml') }
     $plan.preview = @('Test Cashier One, tax ****0001')
@@ -312,6 +337,7 @@ try {
     Check 'the summary separates the not-chosen registers' ($run.out.Contains($notChosenText))
     Check 'the summary says where the cashiers come from' ($run.out.Contains($cashiersText) -and $run.out.Contains($noPasswordsText))
     Check 'the summary shows the gateway''s preview of the cashiers' ($run.out.Contains('Test Cashier One'))
+    Check 'the summary shows the register-numbers check passed' ($run.out.Contains((Cyr '041d 043e 043c 0435 0440 0438 0020 043a 0430 0441')) -and $run.out.Contains('- ok.'))
     if ($run.code -ne 0) { Show-Output $run }
 
     Write-Host 'Answers file, -Yes: the real setup'
@@ -368,6 +394,58 @@ try {
     Remove-Answers
     $run = Invoke-Setup '-Yes' @('')
     Check 'no answers file, Enter at the choice: exit 0, no writes, no calls' ($run.code -eq 0 -and -not (Test-Path -LiteralPath $run.data) -and $run.calls.Count -eq 0 -and $run.out.Contains($nothingChangesText)) "exit=$($run.code)"
+
+    Write-Host 'Each register once: the answers file, refused before any write or gateway call'
+    $cases = @(
+        @('rule 1: WebCheck register twice', '[ { "webcheck_fn": "4000000001", "gateway_fn": "4000000101" }, { "webcheck_fn": "4000000001", "gateway_fn": "4000000102" } ]', "WebCheck 4000000001 $twiceText"),
+        @('rule 2: two WebCheck registers on one gateway register', '[ { "webcheck_fn": "4000000001", "gateway_fn": "4000000101" }, { "webcheck_fn": "4000000002", "gateway_fn": "4000000101" } ]', "$twoWebCheckText (4000000001, 4000000002)"),
+        @('rule 3: the same gateway register twice', '[ { "webcheck_fn": "4000000001", "gateway_fn": "4000000101" }, { "webcheck_fn": "4000000001", "gateway_fn": "4000000101" } ]', "4000000101 $twiceText"),
+        @('rule 4: one port for two gateway registers', '[ { "webcheck_fn": "4000000001", "gateway_fn": "4000000101", "port": 18740 }, { "webcheck_fn": "4000000002", "gateway_fn": "4000000102", "port": 18740 } ]', "$portText 18740")
+    )
+    foreach ($case in $cases) {
+        Write-Answers ('{ "schema_version": 1, "registers": ' + $case[1] + ' }')
+        $run = Invoke-Setup '-Yes'
+        Check "$($case[0]): refused, naming the numbers; nothing written, no call" ($run.code -ne 0 -and $run.out.Contains($case[2]) -and -not (Test-Path -LiteralPath $run.data) -and $run.calls.Count -eq 0) "exit=$($run.code)"
+    }
+    Remove-Answers
+
+    Write-Host 'Each register once: the interactive choice'
+    $run = Invoke-Setup '-Yes' @('1 1', '')
+    Check 'rule 1: the same register picked twice is refused and asked again' ($run.code -eq 0 -and $run.out.Contains("WebCheck 4000000001 $twiceText") -and -not (Test-Path -LiteralPath $run.data) -and $run.calls.Count -eq 0) "exit=$($run.code)"
+    $run = Invoke-Setup '-Yes' @('1 2', '4000000101', '', '4000000101', '')
+    Check 'rule 2: two chosen registers given one gateway register: refused, nothing written, no call' ($run.code -ne 0 -and $run.out.Contains("$twoWebCheckText (4000000001, 4000000002)") -and -not (Test-Path -LiteralPath $run.data) -and $run.calls.Count -eq 0) "exit=$($run.code)"
+
+    Write-Host 'Each register once: against what this gateway already has'
+    Write-Answers '{ "schema_version": 1, "registers": [ { "webcheck_fn": "4000000001", "gateway_fn": "4000000101", "port": 18741 } ] }'
+    $run = Invoke-Setup '-Yes'
+    $setUp = $run.data
+    Check 'a gateway set up (4000000001 -> 4000000101 on 18741)' ($run.code -eq 0) "exit=$($run.code)"
+    $settingsBefore = [IO.File]::ReadAllText((Join-Path $setUp 'rehearsal.settings.json'))
+    $tomlBefore = [IO.File]::ReadAllText((Join-Path $setUp 'gateway\prro.toml'))
+    $run = Invoke-Setup '-Yes' @() @{} 'GatewaySetup' $setUp
+    Check 'an identical re-run is not a duplicate: exit 0, "nothing changes", no gateway call' ($run.code -eq 0 -and $run.out.Contains($unchangedText) -and $run.calls.Count -eq 0) "exit=$($run.code)"
+    Check 'an identical re-run changes no file' ([IO.File]::ReadAllText((Join-Path $setUp 'rehearsal.settings.json')) -eq $settingsBefore -and [IO.File]::ReadAllText((Join-Path $setUp 'gateway\prro.toml')) -eq $tomlBefore)
+    Write-Answers '{ "schema_version": 1, "registers": [ { "webcheck_fn": "4000000002", "gateway_fn": "4000000101", "port": 18741 } ] }'
+    $run = Invoke-Setup '-Yes' @() @{} 'GatewaySetup' $setUp
+    Check 'rule 5: the gateway register already set up under another WebCheck register: refused, naming both' ($run.code -ne 0 -and $run.out.Contains($alreadyText) -and $run.out.Contains('4000000001') -and $run.out.Contains('4000000002') -and $run.calls.Count -eq 0) "exit=$($run.code)"
+    Check 'rule 5: nothing changed' ([IO.File]::ReadAllText((Join-Path $setUp 'rehearsal.settings.json')) -eq $settingsBefore)
+    Remove-Answers
+
+    Write-Host 'Each register once: gateway-add-register against what is set up'
+    $addCases = @(
+        @('rule 5: the gateway register under another WebCheck register', '-GatewayFn 4000000101 -WebCheckFn 4000000002 -TaxNumber 12345678 -SkipOperator', $alreadyText),
+        @('rule 1: a WebCheck register already mirrored', '-GatewayFn 4000000102 -WebCheckFn 4000000001 -TaxNumber 12345678 -SkipOperator', "WebCheck 4000000001 $twiceText"),
+        @('rule 4: the port already taken', '-GatewayFn 4000000102 -WebCheckFn 4000000002 -TaxNumber 12345678 -Port 18741 -SkipOperator', "$portText 18741")
+    )
+    foreach ($case in $addCases) {
+        $run = Invoke-Setup $case[1] @() @{} 'GatewayAddRegister' $setUp
+        Check "add-register $($case[0]): refused, no call, nothing changed" ($run.code -ne 0 -and $run.out.Contains($case[2]) -and $run.calls.Count -eq 0 -and [IO.File]::ReadAllText((Join-Path $setUp 'rehearsal.settings.json')) -eq $settingsBefore) "exit=$($run.code)"
+    }
+    $run = Invoke-Setup '-GatewayFn 4000000101 -WebCheckFn 4000000001 -TaxNumber 12345678 -SkipOperator' @() @{} 'GatewayAddRegister' $setUp
+    Check 'add-register the same pair again: exit 0, nothing changes, no call' ($run.code -eq 0 -and $run.out.Contains($unchangedText) -and $run.calls.Count -eq 0 -and [IO.File]::ReadAllText((Join-Path $setUp 'gateway\prro.toml')) -eq $tomlBefore) "exit=$($run.code)"
+    $run = Invoke-Setup '-GatewayFn 4000000102 -WebCheckFn 4000000002 -TaxNumber 12345678 -SkipOperator' @() @{} 'GatewayAddRegister' $setUp
+    Check 'add-register a really new pair: added (next port 18742)' ($run.code -eq 0 -and [IO.File]::ReadAllText((Join-Path $setUp 'gateway\prro.toml')).Contains('port = 18742')) "exit=$($run.code)"
+    if ($run.code -ne 0) { Show-Output $run }
 
     Write-Host 'No answers file, WebCheck readable: choose, then the gateway register'
     $run = Invoke-Setup '-DryRun' @('1', '4000000101', '')
