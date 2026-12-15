@@ -485,8 +485,6 @@ auto_enter_on_unreachable = true
         foreach ($r in $registers) {
             if ($r.port -ne $registers[0].port) { $gateway += @('--gateway-map', "$($r.gateway)=http://127.0.0.1:$($r.port)") }
         }
-        # The report is Ukrainian text in UTF-8.
-        [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
         foreach ($pair in $pairs) {
             $arguments = @('reconcile') + $gateway + @('--journal', $JournalFile) + $options + @($pair, $Spool)
             & $MirrorExe @arguments
