@@ -337,6 +337,33 @@ pub enum AdminError {
     /// nothing was changed. The text says why.
     #[error("admin: {0} (nothing was changed)")]
     CashierChangeRefused(String),
+
+    /// `adopt-register`: a precondition failed (`services::reconciliation::adopt::Refused`,
+    /// its stable code and sentence). Nothing was changed but the `REGISTER_ADOPT_REFUSED`
+    /// journal row.
+    #[error(
+        "admin: fiscal_number {:?}: adopt-register refused ({}): {} (nothing was changed)",
+        .fiscal_number,
+        .refusal.code(),
+        .refusal.message()
+    )]
+    AdoptRefused {
+        fiscal_number: String,
+        refusal: Box<crate::services::reconciliation::adopt::Refused>,
+    },
+
+    /// `adopt-register`: a question to the tax service got no usable answer — unreachable (try
+    /// later), or refused by the tax service (the key, the register's registration: trying
+    /// again does not help). Nothing was changed but the `REGISTER_ADOPT_NOT_ASKED` row.
+    #[error(
+        "admin: fiscal_number {:?}: {} (nothing was changed)",
+        .fiscal_number,
+        .not_asked.message()
+    )]
+    AdoptNotAsked {
+        fiscal_number: String,
+        not_asked: crate::services::reconciliation::adopt::NotAsked,
+    },
 }
 
 impl AdminError {
@@ -371,9 +398,12 @@ impl AdminError {
             | AdminError::BlockNotFromTipMismatch { .. }
             | AdminError::NoSubmittedTip(_)
             | AdminError::NoOperatorKey(_)
-            | AdminError::CashierChangeRefused(_) => 64,
+            | AdminError::CashierChangeRefused(_)
+            | AdminError::AdoptRefused { .. } => 64,
             // EX_TEMPFAIL (75): the tax service could not be asked; retry later.
             AdminError::TipRecheckUnavailable { .. } => 75,
+            // 75 (unreachable / unusable answer) or 77 EX_NOPERM (refused by the tax service).
+            AdminError::AdoptNotAsked { not_asked, .. } => not_asked.exit_code(),
             // EX_DATAERR (65): the operator's resolution is stale / invalid — nothing mutated.
             AdminError::ResolutionRefused { .. } => 65,
             // EX_UNAVAILABLE (69): the gated offline surface is not enabled yet.
@@ -786,6 +816,136 @@ pub async fn recheck_tip_by(
             reason,
         }),
     }
+}
+
+/// The result of `adopt-register` that is not an error.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AdoptRegisterOutcome {
+    /// The chain now continues from the tax service's latest document
+    /// (`REGISTER_ADOPTED_FROM_TAX_SERVICE` written).
+    Adopted {
+        fiscal_number: String,
+        adopted: crate::services::reconciliation::adopt::Adopted,
+    },
+    /// The tax service's latest document already is our chain seed; `z_raised` — only the Z
+    /// counter was raised (the operator's number, or the tax service's last Z + 1).
+    AlreadyInStep {
+        fiscal_number: String,
+        dps_last_chk_id: String,
+        z_raised: Option<crate::services::reconciliation::adopt::ZMove>,
+    },
+    /// The tax service holds no document of the register — nothing to adopt; `z_raised` — the
+    /// operator's number raised the Z counter.
+    Genesis {
+        fiscal_number: String,
+        z_raised: Option<crate::services::reconciliation::adopt::ZMove>,
+    },
+    /// `--dry-run`: every check and the verdict; nothing was written. `endpoint` — the
+    /// tax-service address that was asked, when known.
+    DryRun {
+        fiscal_number: String,
+        endpoint: Option<String>,
+        report: crate::services::reconciliation::adopt::DryRun,
+    },
+}
+
+/// The register's taxpayer number from its configuration, or the usual refusals.
+fn adopt_tax_number(
+    config: sqlx::Result<Option<crate::db::repositories::fiscal_number_config::FnConfig>>,
+    fiscal_number: &str,
+) -> Result<String, AdminError> {
+    config
+        .map_err(|e| AdminError::Infrastructure(format!("adopt-register: {e}")))?
+        .map(|c| c.tax_number)
+        .ok_or_else(|| AdminError::FiscalNumberNotInConfig(fiscal_number.to_string()))
+}
+
+/// `prro admin adopt-register` — continue the chain of a register that never issued a document
+/// here from the tax service's latest document (`services::reconciliation::adopt::adopt`),
+/// `actor` in the actor column of its rows (`None` — the command line). The caller holds the
+/// register's write lease. Refusals become typed errors.
+pub async fn adopt_register_by(
+    pool: &SqlitePool,
+    fiscal_number: &str,
+    tax: crate::services::reconciliation::adopt::TaxService<'_>,
+    actor: Option<&str>,
+    next_z_number: Option<u32>,
+) -> Result<AdoptRegisterOutcome, AdminError> {
+    use crate::services::reconciliation::adopt::{self, AdoptOptions, Adoption};
+
+    let fn_owned = || fiscal_number.to_string();
+    let tax_number = adopt_tax_number(
+        crate::db::repositories::fiscal_number_config::get(pool, fiscal_number).await,
+        fiscal_number,
+    )?;
+    let outcome = adopt::adopt(
+        pool,
+        fiscal_number,
+        &tax_number,
+        tax,
+        actor,
+        AdoptOptions { next_z_number },
+    )
+    .await
+    .map_err(|e| AdminError::Infrastructure(format!("adopt-register: {e:#}")))?;
+    match outcome {
+        Adoption::Adopted(adopted) => Ok(AdoptRegisterOutcome::Adopted {
+            fiscal_number: fn_owned(),
+            adopted,
+        }),
+        Adoption::AlreadyInStep {
+            dps_last_chk_id,
+            z_raised,
+        } => Ok(AdoptRegisterOutcome::AlreadyInStep {
+            fiscal_number: fn_owned(),
+            dps_last_chk_id,
+            z_raised,
+        }),
+        Adoption::Genesis { z_raised } => Ok(AdoptRegisterOutcome::Genesis {
+            fiscal_number: fn_owned(),
+            z_raised,
+        }),
+        Adoption::Refused(refusal) => Err(AdminError::AdoptRefused {
+            fiscal_number: fn_owned(),
+            refusal: Box::new(refusal),
+        }),
+        Adoption::NotAsked(not_asked) => Err(AdminError::AdoptNotAsked {
+            fiscal_number: fn_owned(),
+            not_asked,
+        }),
+    }
+}
+
+/// `prro admin adopt-register --dry-run` — every check [`adopt_register_by`] makes and its
+/// verdict, writing nothing (`services::reconciliation::adopt::dry_run`). Every finding,
+/// refusals included, is an `Ok` [`AdoptRegisterOutcome::DryRun`]; the command line's exit
+/// code follows its verdict.
+pub async fn dry_run_adopt_register(
+    pool: &SqlitePool,
+    fiscal_number: &str,
+    tax: crate::services::reconciliation::adopt::TaxService<'_>,
+    next_z_number: Option<u32>,
+) -> Result<AdoptRegisterOutcome, AdminError> {
+    use crate::services::reconciliation::adopt::{self, AdoptOptions};
+
+    let tax_number = adopt_tax_number(
+        crate::db::repositories::fiscal_number_config::get(pool, fiscal_number).await,
+        fiscal_number,
+    )?;
+    let report = adopt::dry_run(
+        pool,
+        fiscal_number,
+        &tax_number,
+        tax,
+        AdoptOptions { next_z_number },
+    )
+    .await
+    .map_err(|e| AdminError::Infrastructure(format!("adopt-register --dry-run: {e:#}")))?;
+    Ok(AdoptRegisterOutcome::DryRun {
+        fiscal_number: fiscal_number.to_string(),
+        endpoint: tax.endpoint.map(str::to_string),
+        report,
+    })
 }
 
 /// B1 (part 2, §4.1) — the operator RESOLUTION surface for a `PENDING_APPLY` reservation.
@@ -2817,7 +2977,10 @@ pub(crate) async fn load_register(
     let registry =
         BindingsRegistry::build_from_db(app.db_secure(), app.db(), channel, &JksOperatorKeyLoader)
             .await
-            .map_err(|e| infra("load operator keys", &e))?;
+            .map_err(|e| infra("load operator keys", &e))?
+            // The address is recorded with the registry, as the service records it, so an
+            // action can name the address it asked (`adopt-register`).
+            .with_main_endpoint(&register_endpoint);
     let binding = registry
         .get(fiscal_number)
         .ok_or_else(|| AdminError::NoOperatorKey(fiscal_number.to_string()))?;

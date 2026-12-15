@@ -112,7 +112,7 @@ by **sqlx** with checksum enforcement (`db/mod.rs`): the live set is `001_baseli
 
 **Persistence model** (M3b architectural pin): `fiscal_documents` holds issued receipts **plus their non-issued terminal artifacts** — the real pin is **"no doc rests in a non-terminal state (`PREPARED`/`SIGNED`/`ENCRYPTED`) at a quiescent boundary"** (this is what bug #192 and the boot-resume twin P1 violated), NOT a literal "issued-only" table. Two refusal classes differ: **pre-acquire / invalid-ingress** refusals are rejected before any row is minted → `audit_log` only, never `fiscal_documents`; **DPS terminal rejects** act on an already-minted doc, and A.3 splits them by the SEND boundary — **advance-at-SEND**: the online chain seed advances atomically with the `server_fiscal_no` stamp at the `Sending→Sent` CAS (that CAS IS the online-issuance moment, not ACK). A **pre-SENT reject** (before the seed advance / sfn stamp) → `Sending → Rejected` CAS, so a **non-issued `Rejected` row legitimately rests** (lnd consumed, seed NOT advanced — **D2 pin survives verbatim**). A **post-SENT reject** is issued-but-unconfirmed (lnd consumed, sfn stamped, seed advanced) → it escalates to `RequiresManualReconciliation`, **never** `Rejected` (seed NOT rolled back — **D2 pin expanded**; the `(Sent, Rejected)` transition edge was removed in A.3 PR-B). Transport-class failures persist as `Sending` / `ErrorRetryable` for crash-recovery. Manual recon **confirmed trigger families** (per spec §16.7): (1) **any W9b drain reject of an `OFFLINE_LOCAL_ACK` backlog doc on `OpenedLocalPendingDrain` / `ClosingLocalPendingDrain`** — this is the primary surface per §6.3 universal EscalateManual + edges 6/14 (FN deregistered-while-offline is the observed real-world subtype). **Corrected 2026-07-30 (bd `PRRO_GATE-2nk`, merged `a049e8b5`):** the earlier wording "drain has crossed the local-commit threshold so rollback semantics don't apply" is now WRONG for this case. `NotAcceptedOffline` performs a real rollback in ONE tx before escalating: it cancels every later `OFFLINE_LOCAL_ACK` successor in the session, **rewinds the node MAC seed to the held doc's own immutable `previous_hash`**, and stamps `chain_superseded_at` (migration `039`) so NC-03 boot / MacReseed guard-B / `invariant_scan` all recover the rewound tip through the shared `fiscal_documents::active_chain_tip_unsigned_xml_sha256` projection. Only then does the held doc go to `RequiresManualReconciliation`; (2) ambiguous wire timeout for online SHIFT_OPEN / Z_REPORT (edges 4 + 12, cannot determine if DPS accepted); (3) operator-driven force seam.
 
-**Chain seed** (`node_state.last_known_unsigned_xml_sha256`) moves at exactly **three** recorded
+**Chain seed** (`node_state.last_known_unsigned_xml_sha256`) moves at exactly **four** recorded
 points, and every consumer reads it through ONE projection,
 `fiscal_documents::active_chain_tip_unsigned_xml_sha256` (NC-03 boot reconstruction, MacReseed
 guard-B, and the `invariant_scan` seed check):
@@ -121,7 +121,12 @@ guard-B, and the `invariant_scan` seed check):
    `fiscal_documents` row; migration `040` (`chain_seed_transitions`) is the durable witness written
    in the same tx (bd `PRRO_GATE-hpc`);
 3. **`NotAcceptedOffline` rewind** — back to the held doc's `previous_hash`, marked by
-   `chain_superseded_at`, migration `039` (bd `PRRO_GATE-2nk`).
+   `chain_superseded_at`, migration `039` (bd `PRRO_GATE-2nk`);
+4. **adoption from the tax service** (`prro admin adopt-register` / the maintenance page's
+   button, `services::reconciliation::adopt`) — for a register whose ledger never issued a
+   document: advances to `sha256(eContent(lastChk.data_sign))`, a **non-document** seed, with a
+   `chain_seed_transitions` witness of source `ADOPTED` in the same tx (written only when the
+   projected tip moves); `next_lnd` is not touched, the Z counter is only raised.
 
 **Crypto:** the Rust gateway signs **in-process** — `crypto::InProcessProvider` behind the
 `CryptoProvider` seam (`rust/prro/src/crypto/`), driven by `stage_sign`'s `SigningSession`. There is

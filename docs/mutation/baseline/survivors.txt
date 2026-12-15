@@ -167,6 +167,7 @@ prro/src/services/print_view.rs:888:9: replace || with && in sections
 prro/src/services/print_view.rs:888:44: replace || with && in sections
 prro/src/cashier_keys.rs:581:46: replace < with <= in switch_all_due
 prro/src/db/repositories/delivery_reservation.rs:677:9: replace ResendPermit::document_id -> DocumentId with Default::default()
+prro/src/transports/dps/doc_summary.rs:80:13: replace < with <= in parse_attrs
 prro/src/services/cash_ledger.rs:183:46: replace > with >= in aggregate_shift_cash
 prro/src/services/cash_ledger.rs:340:46: replace > with >= in aggregate_shift_cash_tx
 prro/src/db/repositories/fiscal_documents.rs:1005:20: replace match guard o.state == DocState::Aborted with true in terminal_outcome_by_request_id
