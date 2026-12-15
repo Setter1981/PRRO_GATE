@@ -1093,6 +1093,9 @@ async fn replay_cell_done_row_with_an_offline_document_ack_answers_ack_with_the_
     let tax = TaxService::new();
     go_offline(&app).await;
     sell_offline(&app, &tax, "offline-1").await;
+    // The business time and the tax service's confirmation time are both answered to the
+    // second (`YYYY-MM-DD HH:MM:SS`): a second apart, so the answer shows which of them it is.
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
     link_returns_and_drain(&app, &tax).await;
     let (sfn, kvt1_at): (String, String) = sqlx::query_as(
         "SELECT d.server_fiscal_no, d.first_kvt1_at FROM fiscal_documents d \
