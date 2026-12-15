@@ -46,7 +46,8 @@ function Check([string]$what, [bool]$ok, [string]$detail = '') {
 # without the mark as ANSI), .cmd with CRLF and no mark (cmd.exe would run the mark).
 $utf8 = New-Object System.Text.UTF8Encoding($false)
 $bom = New-Object System.Text.UTF8Encoding($true)
-foreach ($name in @('rehearsal.ps1', 'rig-mapping.ps1', 'reconcile.cmd')) {
+# rehearsal.ps1 dot-sources rig-mapping.ps1, rig-webcheck.ps1 and rig-trust.ps1; copy them too.
+foreach ($name in @('rehearsal.ps1', 'rig-mapping.ps1', 'rig-webcheck.ps1', 'rig-trust.ps1', 'reconcile.cmd')) {
     $text = [IO.File]::ReadAllText((Join-Path $source $name), [Text.Encoding]::UTF8)
     $text = ($text -replace "`r`n", "`n") -replace "`n", "`r`n"
     $encoding = if ($name -like '*.ps1') { $bom } else { $utf8 }
