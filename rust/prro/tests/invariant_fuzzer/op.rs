@@ -334,8 +334,10 @@ pub enum Op {
     HeldResolve(DpsScript),
     /// Print oracle (2026-12-15) — the cashier changes what is in the basket: every LATER sale /
     /// return of this register (online, offline, crashed or replayed alike) carries the basket's
-    /// goods.  **Appended LAST** (corpus-index preservation), after the paid-receipt and
-    /// held-resolver ops, which landed first.
+    /// goods.  **Appended LAST**, after the paid-receipt and held-resolver ops, which landed
+    /// first. Not an arm of `strategy::op()`: the generators put it between the drawn steps by a
+    /// pure function of them (`strategy::with_baskets`), so it takes no draw and every seed and
+    /// deterministic pin decodes to the steps it decoded to before.
     ///
     /// Why it exists: every receipt the alphabet minted was one untaxed line, so no Z ever carried
     /// a `<TXS>` row, and a printed report that dropped the excise (`ПОДАТОК 0.00` for a shift with

@@ -12191,7 +12191,8 @@ fn reality_taxed_registers_print_what_they_signed() {
 
 /// The generator emits every basket, and taxed receipts really follow one (a basket with no
 /// receipt after it changes nothing the print oracle sees). Density floors well under the
-/// expected values (≈ 75 per basket, ≈ 50 sequences with a taxed receipt over 2000 sequences).
+/// expected values (15 % of steps get a basket: ≈ 330 per basket over 2000 sequences, and well
+/// over a hundred sequences with a taxed receipt; the floors are 30 and 20).
 #[test]
 fn generator_emits_every_basket_and_taxed_receipts_after_one() {
     use op::Basket;

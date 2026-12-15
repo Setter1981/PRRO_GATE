@@ -106,12 +106,6 @@ pub fn op() -> impl Strategy<Value = Op> {
         // pass after it.
         4 => lost_answer_op(),
         4 => held_resolve_script().prop_map(Op::HeldResolve),
-        // Print oracle — APPENDED LAST, after the paid-receipt and lost-answer arms (corpus-index
-        // preservation). The alphabet's receipts after it carry tax groups (an excise group, a
-        // no-VAT group, both with a VAT + excise group), so the Z and X reports have `<TXS>` rows
-        // with `DTI` / `DTO` for the print oracle to hold the printed reports against. `Plain`
-        // switches back to the untaxed line. One weight unit, like each core arm.
-        1 => basket().prop_map(Op::Basket),
     ]
 }
 
@@ -280,26 +274,58 @@ fn core_op() -> impl Strategy<Value = Op> {
     ]
 }
 
-/// Print oracle — what the alphabet's seeded-payload receipts carry from now on ([`Op::Basket`]).
-pub fn basket() -> impl Strategy<Value = Basket> {
-    prop_oneof![
-        Just(Basket::Excise),
-        Just(Basket::NoVat),
-        Just(Basket::Mixed),
-        Just(Basket::Plain),
-    ]
+/// Print oracle — the share of steps a basket is put before ([`with_baskets`]), in percent.
+const BASKET_PERCENT: u64 = 15;
+
+/// Print oracle — the basket put before step `i` of a case whose drawn steps read `case`
+/// (their `Debug` form), if any: an FNV-1a hash of the two decides, so the basket is a pure
+/// function of what was drawn and takes NO draw of its own.
+fn basket_at(case: &str, i: usize) -> Option<Basket> {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in case.bytes().chain(i.to_le_bytes()) {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    let kind = [Basket::Excise, Basket::NoVat, Basket::Mixed, Basket::Plain][((h >> 32) % 4) as usize];
+    (h % 100 < BASKET_PERCENT).then_some(kind)
 }
 
-/// A flat intent-stream of 1..=8 ops — shrink-first, no precondition gating.
+/// Print oracle — put an [`Op::Basket`] step (made by `basket_step` from the step it precedes,
+/// so a routed lane routes it to the same register) before some steps of a drawn case.
+///
+/// Why not an `op()` arm: an arm re-rolls every draw after it — the regression corpus decodes to
+/// other sequences, and the deterministic coverage pins (the lost-answer / paid-receipt pin, the
+/// density pins) meet other counts (measured: an arm of weight 1 took the lost-answer slice's
+/// held resends from 5 to 1 in its 384 deterministic cases, under its floor of 3). A pure
+/// function of the drawn case leaves every draw where it was: every seed and every pin decodes
+/// to the same steps as without the baskets, plus the no-mutation basket steps.
+pub fn with_baskets<T: std::fmt::Debug>(
+    steps: Vec<T>,
+    basket_step: impl Fn(&T, Basket) -> T,
+) -> Vec<T> {
+    let case = format!("{steps:?}");
+    let mut out = Vec::with_capacity(steps.len() * 2);
+    for (i, step) in steps.into_iter().enumerate() {
+        if let Some(b) = basket_at(&case, i) {
+            out.push(basket_step(&step, b));
+        }
+        out.push(step);
+    }
+    out
+}
+
+/// A flat intent-stream of 1..=8 ops — shrink-first, no precondition gating. The print oracle's
+/// baskets are put between them by a pure function of the drawn ops ([`with_baskets`]).
 pub fn op_sequence() -> impl Strategy<Value = Vec<Op>> {
-    prop::collection::vec(op(), 1..=8)
+    prop::collection::vec(op(), 1..=8).prop_map(|ops| with_baskets(ops, |_, b| Op::Basket(b)))
 }
 
 /// W6 slice 2b — the multi-FN intent-stream: each op is routed to one of two tenants by index.
 /// A NEW strategy fn (appended, its own capstone + regression namespace) rather than a changed
 /// `op_sequence`: the single-FN corpus indices must keep decoding to the same ops.  Sequences
 /// run a little longer (1..=10) than the single-FN lane so a two-tenant interleave still gives
-/// each tenant a usable share.
+/// each tenant a usable share. A basket goes to the register of the step it precedes.
 pub fn multi_fn_op_sequence() -> impl Strategy<Value = Vec<(usize, Op)>> {
     prop::collection::vec((0..2usize, op()), 1..=10)
+        .prop_map(|steps| with_baskets(steps, |(r, _), b| (*r, Op::Basket(b))))
 }
