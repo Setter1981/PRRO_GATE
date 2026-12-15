@@ -218,7 +218,8 @@ fn reconcile_command(options: &Options, out: &mut dyn Write) -> Result<(), Strin
         |reader, (fiscal_number, base)| reader.with_register(fiscal_number, base),
     );
     let report = reconcile::reconcile(&files, &journal_text, &pair, &day, &mut reader)?;
-    out.write_all(report.as_bytes()).map_err(|e| e.to_string())?;
+    out.write_all(report.as_bytes())
+        .map_err(|e| e.to_string())?;
     out.flush().map_err(|e| e.to_string())
 }
 

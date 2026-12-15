@@ -118,8 +118,7 @@ impl ZFigures {
 /// Read a Z report. The error names what could not be read — never a value from it.
 pub fn parse_z(xml: &str, unit: Unit) -> Result<ZFigures, String> {
     let cleaned = clean_xml(xml);
-    let doc =
-        roxmltree::Document::parse(&cleaned).map_err(|_| "not well-formed XML".to_owned())?;
+    let doc = roxmltree::Document::parse(&cleaned).map_err(|_| "not well-formed XML".to_owned())?;
     let named = |name: &'static str| {
         doc.descendants()
             .find(move |n| n.is_element() && n.tag_name().name() == name)
@@ -200,7 +199,13 @@ pub fn parse_z(xml: &str, unit: Unit) -> Result<ZFigures, String> {
 
 /// A sum attribute in kopecks; absent or empty = 0. Spaces (a thousands separator) are dropped.
 fn amount(node: roxmltree::Node<'_, '_>, tag: &str, name: &str, unit: Unit) -> Result<i64, String> {
-    let bad = || format!("<{}> {}: not a sum", tag.to_uppercase(), name.to_uppercase());
+    let bad = || {
+        format!(
+            "<{}> {}: not a sum",
+            tag.to_uppercase(),
+            name.to_uppercase()
+        )
+    };
     let text: String = attr(node, name)
         .unwrap_or("")
         .chars()
@@ -228,9 +233,13 @@ fn amount(node: roxmltree::Node<'_, '_>, tag: &str, name: &str, unit: Unit) -> R
 fn count(node: roxmltree::Node<'_, '_>, tag: &str, name: &str) -> Result<u64, String> {
     match attr(node, name).map(str::trim) {
         None | Some("") => Ok(0),
-        Some(text) => text
-            .parse()
-            .map_err(|_| format!("<{}> {}: not a count", tag.to_uppercase(), name.to_uppercase())),
+        Some(text) => text.parse().map_err(|_| {
+            format!(
+                "<{}> {}: not a count",
+                tag.to_uppercase(),
+                name.to_uppercase()
+            )
+        }),
     }
 }
 
@@ -285,8 +294,7 @@ pub fn webcheck_shifts(files: &[PathBuf], webcheck_fn: &str) -> Result<Vec<Webch
     let mut open: Option<usize> = None;
     let mut pending: BTreeMap<u32, Pending> = BTreeMap::new();
     for file in files {
-        let text =
-            std::fs::read_to_string(file).map_err(|e| format!("{}: {e}", file.display()))?;
+        let text = std::fs::read_to_string(file).map_err(|e| format!("{}: {e}", file.display()))?;
         for (index, raw) in text.lines().enumerate() {
             let raw = raw.trim();
             if raw.is_empty() {
@@ -317,7 +325,8 @@ pub fn webcheck_shifts(files: &[PathBuf], webcheck_fn: &str) -> Result<Vec<Webch
             } else {
                 call
             };
-            if !matches!(call.verb.as_str(), "OpenShift" | "ReportZ" | "ReportX") || !call.accepted()
+            if !matches!(call.verb.as_str(), "OpenShift" | "ReportZ" | "ReportX")
+                || !call.accepted()
             {
                 continue;
             }
@@ -378,7 +387,11 @@ fn parameters_fn(call: &SpoolCall) -> Option<String> {
     let cleaned = clean_xml(xml);
     let doc = roxmltree::Document::parse(&cleaned).ok()?;
     let root = doc.root_element();
-    if !root.tag_name().name().eq_ignore_ascii_case("inputparameters") {
+    if !root
+        .tag_name()
+        .name()
+        .eq_ignore_ascii_case("inputparameters")
+    {
         return None;
     }
     root.children()
@@ -603,7 +616,10 @@ pub struct Comparison {
 impl Comparison {
     /// The lines that differ — what the verdict counts.
     pub fn differing(&self) -> usize {
-        self.lines.iter().filter(|l| l.mark == Mark::Differs).count()
+        self.lines
+            .iter()
+            .filter(|l| l.mark == Mark::Differs)
+            .count()
     }
 
     fn push(&mut self, label: String, webcheck: Cell, gateway: Cell, mark: Mark) {
@@ -723,7 +739,12 @@ pub fn compare(
             _ => {}
         }
         for (what, of) in tax_lines {
-            c.sum(format!("{what}, група {letter}"), w.map(of), g.map(of), false);
+            c.sum(
+                format!("{what}, група {letter}"),
+                w.map(of),
+                g.map(of),
+                false,
+            );
         }
     }
 
@@ -1009,11 +1030,15 @@ fn shift_comparison(
     let webcheck = match &z.z {
         WebcheckZ::Recorded(xml) => parse_z(xml, Unit::Hryvnias)
             .map_err(|e| format!("Z-звіт WebCheck у записі не читається ({e})"))?,
-        WebcheckZ::NotRecorded(why) => return Err(format!("Z-звіту WebCheck у записі немає: {why}")),
+        WebcheckZ::NotRecorded(why) => {
+            return Err(format!("Z-звіту WebCheck у записі немає: {why}"))
+        }
     };
     let number = match journal.get(&(z.ts.clone(), z.pid, z.n)) {
         None => {
-            return Err("зеркало ще не надсилало цей Z шлюзу (у журналі зеркала його немає)".to_owned())
+            return Err(
+                "зеркало ще не надсилало цей Z шлюзу (у журналі зеркала його немає)".to_owned(),
+            )
         }
         Some(GatewayZRef::NotIssued(why)) => return Err(format!("шлюз цього Z не видав ({why})")),
         Some(GatewayZRef::Issued(number)) => number,
@@ -1118,14 +1143,20 @@ mod tests {
 
     fn z(xml_rows: &str, unit: Unit) -> Result<ZFigures, String> {
         parse_z(
-            &format!("<RQ V='1'><DAT FN='4000000001' TN='1' V='1'><Z NO='7'>{xml_rows}</Z></DAT></RQ>"),
+            &format!(
+                "<RQ V='1'><DAT FN='4000000001' TN='1' V='1'><Z NO='7'>{xml_rows}</Z></DAT></RQ>"
+            ),
             unit,
         )
     }
 
     #[test]
     fn webcheck_sums_are_hryvnias_and_the_gateways_kopecks() {
-        let webcheck = z("<IO NM='ГОТІВКА' SMI='1\u{a0}234.56' SMO='0'/>", Unit::Hryvnias).unwrap();
+        let webcheck = z(
+            "<IO NM='ГОТІВКА' SMI='1\u{a0}234.56' SMO='0'/>",
+            Unit::Hryvnias,
+        )
+        .unwrap();
         assert_eq!((webcheck.service_in, webcheck.service_out), (123_456, 0));
         assert_eq!(webcheck.z_number, Some(7));
         assert_eq!(webcheck.register.as_deref(), Some("4000000001"));
@@ -1143,7 +1174,11 @@ mod tests {
             ("<IO SMI='12.50'/>", Unit::Kopecks),
             ("<IO SMI='-'/>", Unit::Kopecks),
         ] {
-            assert_eq!(z(rows, unit), Err("<IO> SMI: not a sum".to_owned()), "{rows}");
+            assert_eq!(
+                z(rows, unit),
+                Err("<IO> SMI: not a sum".to_owned()),
+                "{rows}"
+            );
         }
         assert_eq!(
             z("<NC NI='x'/>", Unit::Kopecks),
@@ -1202,7 +1237,13 @@ mod tests {
     #[test]
     fn dates_are_checked_for_their_shape() {
         assert!(is_date("2026-12-07"));
-        for bad in ["2026-12-7", "2026/12/07", "20261207", "2026-12-07T", "abcd-ef-gh"] {
+        for bad in [
+            "2026-12-7",
+            "2026/12/07",
+            "20261207",
+            "2026-12-07T",
+            "abcd-ef-gh",
+        ] {
             assert!(!is_date(bad), "{bad}");
         }
     }

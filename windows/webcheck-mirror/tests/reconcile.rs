@@ -73,7 +73,9 @@ fn shift(day: &str, first_n: u64, receipts: &[String], z: &str) -> (Vec<String>,
         &open_ts,
         n,
         "OpenShift",
-        &[params(&format!("OperatorID='{CASHIER_ID}' OperatorName='{CASHIER_NAME}'"))],
+        &[params(&format!(
+            "OperatorID='{CASHIER_ID}' OperatorName='{CASHIER_NAME}'"
+        ))],
         "true",
     )];
     n += 1;
@@ -82,11 +84,23 @@ fn shift(day: &str, first_n: u64, receipts: &[String], z: &str) -> (Vec<String>,
         n += 1;
         lines.push(call(&open_ts, n, "FiscalReceipt", &[r.clone()], "true"));
         n += 1;
-        lines.push(call(&open_ts, n, "StatusBarXML", &[], &status(&format!("90{i}"))));
+        lines.push(call(
+            &open_ts,
+            n,
+            "StatusBarXML",
+            &[],
+            &status(&format!("90{i}")),
+        ));
     }
     n += 1;
     let z_n = n;
-    lines.push(call(&z_ts, z_n, "ReportZ", &[params(&format!("OperatorID='{CASHIER_ID}'"))], "true"));
+    lines.push(call(
+        &z_ts,
+        z_n,
+        "ReportZ",
+        &[params(&format!("OperatorID='{CASHIER_ID}'"))],
+        "true",
+    ));
     n += 1;
     lines.push(call(&z_ts, n, "StatusBarXML", &[], z));
     (lines, z_n)
@@ -208,7 +222,10 @@ fn gateway_standard(z_no: u32) -> String {
 }
 
 fn standard_receipts() -> Vec<String> {
-    vec![receipt(GOODS[0], "100.00", 1), receipt(GOODS[1], "50.00", 2)]
+    vec![
+        receipt(GOODS[0], "100.00", 1),
+        receipt(GOODS[1], "50.00", 2),
+    ]
 }
 
 const DAY: &str = "2026-12-07";
@@ -223,25 +240,65 @@ fn standard_day() -> (tempfile::TempDir, Vec<PathBuf>, String) {
 fn a_shift_both_sides_agree_on_is_equal_line_by_line() {
     let (_dir, files, journal) = standard_day();
     let mut gateway = Gateway::default().with("Z-1", gateway_standard(3), Some(30_000), "RESET");
-    let report = reconcile(&files, &journal, &pair(), &Day::Date(DAY.into()), &mut gateway).unwrap();
+    let report = reconcile(
+        &files,
+        &journal,
+        &pair(),
+        &Day::Date(DAY.into()),
+        &mut gateway,
+    )
+    .unwrap();
 
-    assert!(report.starts_with(&format!(
-        "Звірка Z-звітів за {DAY}: каса WebCheck {WC_FN} — каса шлюзу {GW_FN}\n"
-    )), "{report}");
-    assert!(report.contains("Зміна 1: відкрита 2026-12-07 08:00:00, Z WebCheck 2026-12-07 21:05:13"), "{report}");
+    assert!(
+        report.starts_with(&format!(
+            "Звірка Z-звітів за {DAY}: каса WebCheck {WC_FN} — каса шлюзу {GW_FN}\n"
+        )),
+        "{report}"
+    );
+    assert!(
+        report.contains("Зміна 1: відкрита 2026-12-07 08:00:00, Z WebCheck 2026-12-07 21:05:13"),
+        "{report}"
+    );
     assert_eq!(gateway.asked, ["Z-1"], "the gateway's Z the journal names");
-    assert_eq!(cells(&report, "Номер Z"), ["15", "3", "не", "порівнюється:", "у", "кожної", "каси", "своя", "нумерація"]);
+    assert_eq!(
+        cells(&report, "Номер Z"),
+        [
+            "15",
+            "3",
+            "не",
+            "порівнюється:",
+            "у",
+            "кожної",
+            "каси",
+            "своя",
+            "нумерація"
+        ]
+    );
     assert_eq!(cells(&report, "Чеків продажу"), ["2", "2"]);
     assert_eq!(cells(&report, "Чеків повернення"), ["0", "0"]);
-    assert_eq!(cells(&report, "Оборот продажу, група А"), ["150.00", "150.00"]);
+    assert_eq!(
+        cells(&report, "Оборот продажу, група А"),
+        ["150.00", "150.00"]
+    );
     assert_eq!(cells(&report, "ПДВ продажу, група А"), ["25.00", "25.00"]);
-    assert_eq!(cells(&report, "Оплата «ГОТІВКА», продаж"), ["100.00", "100.00"]);
-    assert_eq!(cells(&report, "Оплата «КАРТКА», продаж"), ["50.00", "50.00"]);
+    assert_eq!(
+        cells(&report, "Оплата «ГОТІВКА», продаж"),
+        ["100.00", "100.00"]
+    );
+    assert_eq!(
+        cells(&report, "Оплата «КАРТКА», продаж"),
+        ["50.00", "50.00"]
+    );
     assert_eq!(cells(&report, "Службове внесення"), ["200.00", "200.00"]);
     assert_eq!(cells(&report, "Службова видача"), ["0.00", "0.00"]);
     assert_eq!(cells(&report, "Готівка в касі"), ["300.00", "300.00"]);
     // Lines that are zero on both sides are left out; nothing is allowed, nothing differs.
-    for absent in ["Оборот повернень", "Акциз/збір", "Видано готівки", "Допустимі відмінності"] {
+    for absent in [
+        "Оборот повернень",
+        "Акциз/збір",
+        "Видано готівки",
+        "Допустимі відмінності",
+    ] {
         assert!(!has_line(&report, absent), "{absent}: {report}");
     }
     assert!(report.ends_with("  Підсумок: EQUAL\n"), "{report}");
@@ -262,14 +319,32 @@ fn a_receipt_the_gateway_does_not_have_shows_in_every_line_it_moves() {
     let report = reconcile(&files, &journal, &pair(), &Day::Last, &mut gateway).unwrap();
 
     assert_eq!(cells(&report, "Чеків продажу"), ["2", "1", "-1"]);
-    assert_eq!(cells(&report, "Оборот продажу, група А"), ["150.00", "50.00", "-100.00"]);
-    assert_eq!(cells(&report, "ПДВ продажу, група А"), ["25.00", "8.33", "-16.67"]);
-    assert_eq!(cells(&report, "Оплата «ГОТІВКА», продаж"), ["100.00", "—", "-100.00"]);
-    assert_eq!(cells(&report, "Готівка в касі"), ["300.00", "200.00", "-100.00"]);
+    assert_eq!(
+        cells(&report, "Оборот продажу, група А"),
+        ["150.00", "50.00", "-100.00"]
+    );
+    assert_eq!(
+        cells(&report, "ПДВ продажу, група А"),
+        ["25.00", "8.33", "-16.67"]
+    );
+    assert_eq!(
+        cells(&report, "Оплата «ГОТІВКА», продаж"),
+        ["100.00", "—", "-100.00"]
+    );
+    assert_eq!(
+        cells(&report, "Готівка в касі"),
+        ["300.00", "200.00", "-100.00"]
+    );
     // What agrees stays without a difference.
-    assert_eq!(cells(&report, "Оплата «КАРТКА», продаж"), ["50.00", "50.00"]);
+    assert_eq!(
+        cells(&report, "Оплата «КАРТКА», продаж"),
+        ["50.00", "50.00"]
+    );
     assert_eq!(cells(&report, "Службове внесення"), ["200.00", "200.00"]);
-    assert!(report.ends_with("  Підсумок: DIFFERS (5 lines)\n"), "{report}");
+    assert!(
+        report.ends_with("  Підсумок: DIFFERS (5 lines)\n"),
+        "{report}"
+    );
 }
 
 #[test]
@@ -294,16 +369,46 @@ fn the_zero_vat_row_of_an_excise_group_and_the_old_card_code_are_allowed() {
     let (lines, z_n) = shift(DAY, 1, &[receipt(GOODS[0], "105.00", 2)], &wc);
     let (_dir, files) = spool_dir(&[("calls-20261207.jsonl", lines)]);
     let mut gateway = Gateway::default().with("Z-1", ours, Some(0), "RESET");
-    let report = reconcile(&files, &journal_z(DAY, z_n, "Z-1"), &pair(), &Day::Last, &mut gateway).unwrap();
+    let report = reconcile(
+        &files,
+        &journal_z(DAY, z_n, "Z-1"),
+        &pair(),
+        &Day::Last,
+        &mut gateway,
+    )
+    .unwrap();
 
-    assert_eq!(cells(&report, "Оборот продажу, група ГБ"), ["105.00", "105.00"]);
-    assert_eq!(cells(&report, "Акциз/збір продажу, група ГБ"), ["5.00", "5.00"]);
-    assert_eq!(cells(&report, "Оплата «КАРТКА», продаж"), ["105.00", "105.00"]);
-    assert!(!has_line(&report, "Група Б"), "the zero row is not a difference: {report}");
+    assert_eq!(
+        cells(&report, "Оборот продажу, група ГБ"),
+        ["105.00", "105.00"]
+    );
+    assert_eq!(
+        cells(&report, "Акциз/збір продажу, група ГБ"),
+        ["5.00", "5.00"]
+    );
+    assert_eq!(
+        cells(&report, "Оплата «КАРТКА», продаж"),
+        ["105.00", "105.00"]
+    );
+    assert!(
+        !has_line(&report, "Група Б"),
+        "the zero row is not a difference: {report}"
+    );
     assert!(!has_line(&report, "Оплата «КАРТКА», код форми"), "{report}");
-    assert!(report.contains("  Допустимі відмінності (не рахуються):\n"), "{report}");
-    assert!(report.contains("    (а) група Б: рядок з нулями є лише у WebCheck — це літера ПДВ складеної групи ГБ"), "{report}");
-    assert!(report.contains("    (б) оплата «КАРТКА»: код форми 2 у WebCheck, 1 у шлюзу"), "{report}");
+    assert!(
+        report.contains("  Допустимі відмінності (не рахуються):\n"),
+        "{report}"
+    );
+    assert!(
+        report.contains(
+            "    (а) група Б: рядок з нулями є лише у WebCheck — це літера ПДВ складеної групи ГБ"
+        ),
+        "{report}"
+    );
+    assert!(
+        report.contains("    (б) оплата «КАРТКА»: код форми 2 у WebCheck, 1 у шлюзу"),
+        "{report}"
+    );
     assert!(report.ends_with("  Підсумок: EQUAL\n"), "{report}");
 }
 
@@ -315,18 +420,37 @@ fn a_zero_row_no_composite_explains_and_another_code_are_differences() {
         "<TXS TX=\"3\" N=\"В\" TXPR=\"7.00\" TXI=\"0.00\" TXO=\"0.00\" SMI=\"0.00\" SMO=\"0.00\" DTPR=\"0.00\" DTI=\"0.00\" DTO=\"0\"/>\
          <M T=\"1\" NM=\"Картка\" SMI=\"10.00\" SMO=\"0.00\"/><NC NI=\"1\" NO=\"0\"/>",
     );
-    let ours = gateway_z(3, "<M NM=\"Картка\" SMI=\"1000\" SMO=\"0\" T=\"0\"></M><NC NI=\"1\" NO=\"0\"></NC>");
+    let ours = gateway_z(
+        3,
+        "<M NM=\"Картка\" SMI=\"1000\" SMO=\"0\" T=\"0\"></M><NC NI=\"1\" NO=\"0\"></NC>",
+    );
     let (lines, z_n) = shift(DAY, 1, &[], &wc);
     let (_dir, files) = spool_dir(&[("calls-20261207.jsonl", lines)]);
     let mut gateway = Gateway::default().with("Z-1", ours, Some(1_000), "RESET");
-    let report = reconcile(&files, &journal_z(DAY, z_n, "Z-1"), &pair(), &Day::Last, &mut gateway).unwrap();
+    let report = reconcile(
+        &files,
+        &journal_z(DAY, z_n, "Z-1"),
+        &pair(),
+        &Day::Last,
+        &mut gateway,
+    )
+    .unwrap();
 
     assert_eq!(cells(&report, "Група В: рядок з нулями"), ["є", "—", "≠"]);
-    assert_eq!(cells(&report, "Оплата «КАРТКА», код форми"), ["1", "0", "≠"]);
+    assert_eq!(
+        cells(&report, "Оплата «КАРТКА», код форми"),
+        ["1", "0", "≠"]
+    );
     // The gateway took the card as cash: 10.00 in its drawer that WebCheck's has not.
-    assert_eq!(cells(&report, "Готівка в касі"), ["0.00", "10.00", "+10.00"]);
+    assert_eq!(
+        cells(&report, "Готівка в касі"),
+        ["0.00", "10.00", "+10.00"]
+    );
     assert!(!report.contains("Допустимі відмінності"), "{report}");
-    assert!(report.ends_with("  Підсумок: DIFFERS (3 lines)\n"), "{report}");
+    assert!(
+        report.ends_with("  Підсумок: DIFFERS (3 lines)\n"),
+        "{report}"
+    );
 }
 
 #[test]
@@ -338,9 +462,21 @@ fn a_drawer_the_gateway_carries_between_shifts_is_not_compared() {
 
     assert_eq!(
         cells(&report, "Готівка в касі"),
-        ["300.00", "1300.00", "не", "порівнюється", "(шлюз", "переносить", "залишок)"]
+        [
+            "300.00",
+            "1300.00",
+            "не",
+            "порівнюється",
+            "(шлюз",
+            "переносить",
+            "залишок)"
+        ]
     );
-    assert!(report.contains("    (в) готівка в касі: шлюз переносить залишок між змінами (режим carry)"), "{report}");
+    assert!(
+        report
+            .contains("    (в) готівка в касі: шлюз переносить залишок між змінами (режим carry)"),
+        "{report}"
+    );
     assert!(report.ends_with("  Підсумок: EQUAL\n"), "{report}");
 
     // A drawer the gateway does not know yet (its shift is not closed) is not compared either —
@@ -350,7 +486,16 @@ fn a_drawer_the_gateway_carries_between_shifts_is_not_compared() {
     let report = reconcile(&files, &journal, &pair(), &Day::Last, &mut gateway).unwrap();
     assert_eq!(
         cells(&report, "Готівка в касі"),
-        ["300.00", "—", "невідомо:", "зміна", "шлюзу", "ще", "не", "закрита"]
+        [
+            "300.00",
+            "—",
+            "невідомо:",
+            "зміна",
+            "шлюзу",
+            "ще",
+            "не",
+            "закрита"
+        ]
     );
     assert!(!report.contains("Допустимі відмінності"), "{report}");
     assert!(report.ends_with("  Підсумок: EQUAL\n"), "{report}");
@@ -374,12 +519,23 @@ fn two_shifts_of_a_day_are_two_tables_each_with_its_own_gateway_z() {
     let (evening, z2) = shift(DAY, 100, &[receipt(GOODS[1], "20.00", 1)], &evening_wc);
     let evening: Vec<String> = evening
         .into_iter()
-        .map(|l| l.replace("T08:00:00", "T22:00:00").replace("T21:05:13", "T22:30:00"))
+        .map(|l| {
+            l.replace("T08:00:00", "T22:00:00")
+                .replace("T21:05:13", "T22:30:00")
+        })
         .collect();
     lines.extend(evening);
     // And a shift of the day before, in its own file.
-    let (before, z0) = shift("2026-12-06", 500, &[receipt(GOODS[0], "100.00", 1)], &webcheck_standard(14));
-    let (_dir, files) = spool_dir(&[("calls-20261206.jsonl", before), ("calls-20261207.jsonl", lines)]);
+    let (before, z0) = shift(
+        "2026-12-06",
+        500,
+        &[receipt(GOODS[0], "100.00", 1)],
+        &webcheck_standard(14),
+    );
+    let (_dir, files) = spool_dir(&[
+        ("calls-20261206.jsonl", before),
+        ("calls-20261207.jsonl", lines),
+    ]);
     let journal = [
         journal_z("2026-12-06", z0, "Z-0"),
         journal_z(DAY, z1, "Z-1"),
@@ -396,26 +552,55 @@ fn two_shifts_of_a_day_are_two_tables_each_with_its_own_gateway_z() {
     let mut last = gateway();
     let report = reconcile(&files, &journal, &pair(), &Day::Last, &mut last).unwrap();
     assert_eq!(last.asked, ["Z-1", "Z-2"], "{report}");
-    assert!(report.starts_with(&format!("Звірка Z-звітів за {DAY}:")), "{report}");
-    assert!(report.contains("Зміна 1: відкрита 2026-12-07 08:00:00, Z WebCheck 2026-12-07 21:05:13\n"), "{report}");
-    assert!(report.contains("Зміна 2: відкрита 2026-12-07 22:00:00, Z WebCheck 2026-12-07 22:30:00\n"), "{report}");
+    assert!(
+        report.starts_with(&format!("Звірка Z-звітів за {DAY}:")),
+        "{report}"
+    );
+    assert!(
+        report.contains("Зміна 1: відкрита 2026-12-07 08:00:00, Z WebCheck 2026-12-07 21:05:13\n"),
+        "{report}"
+    );
+    assert!(
+        report.contains("Зміна 2: відкрита 2026-12-07 22:00:00, Z WebCheck 2026-12-07 22:30:00\n"),
+        "{report}"
+    );
     assert!(!report.contains("Зміна 3"), "{report}");
     assert_eq!(report.matches("  Підсумок: EQUAL\n").count(), 2, "{report}");
     let second = &report[report.find("Зміна 2").unwrap()..];
     assert_eq!(cells(second, "Номер Z")[..2], ["16", "4"]);
-    assert_eq!(cells(second, "Оплата «ГОТІВКА», продаж"), ["20.00", "20.00"]);
+    assert_eq!(
+        cells(second, "Оплата «ГОТІВКА», продаж"),
+        ["20.00", "20.00"]
+    );
 
     // The day before, by its date: its one shift only.
     let mut before = gateway();
-    let report = reconcile(&files, &journal, &pair(), &Day::Date("2026-12-06".into()), &mut before).unwrap();
+    let report = reconcile(
+        &files,
+        &journal,
+        &pair(),
+        &Day::Date("2026-12-06".into()),
+        &mut before,
+    )
+    .unwrap();
     assert_eq!(before.asked, ["Z-0"], "{report}");
     assert_eq!(report.matches("Підсумок").count(), 1, "{report}");
     assert_eq!(cells(&report, "Номер Z")[..2], ["14", "2"]);
 
     // A day without shifts.
     let mut none = gateway();
-    let report = reconcile(&files, &journal, &pair(), &Day::Date("2026-12-01".into()), &mut none).unwrap();
-    assert!(report.contains("Змін цієї каси за цей день у записі немає."), "{report}");
+    let report = reconcile(
+        &files,
+        &journal,
+        &pair(),
+        &Day::Date("2026-12-01".into()),
+        &mut none,
+    )
+    .unwrap();
+    assert!(
+        report.contains("Змін цієї каси за цей день у записі немає."),
+        "{report}"
+    );
     assert!(none.asked.is_empty());
 }
 
@@ -423,11 +608,30 @@ fn two_shifts_of_a_day_are_two_tables_each_with_its_own_gateway_z() {
 fn a_shift_still_open_is_said_to_be_open_and_nothing_is_compared() {
     let (mut lines, z_n) = shift(DAY, 1, &standard_receipts(), &webcheck_standard(15));
     let next = "2026-12-08T08:00:00.0000000+02:00";
-    lines.push(call(next, 50, "OpenShift", &[params(&format!("OperatorID='{CASHIER_ID}'"))], "true"));
-    lines.push(call(next, 51, "FiscalReceipt", &[receipt(GOODS[0], "10.00", 1)], "true"));
+    lines.push(call(
+        next,
+        50,
+        "OpenShift",
+        &[params(&format!("OperatorID='{CASHIER_ID}'"))],
+        "true",
+    ));
+    lines.push(call(
+        next,
+        51,
+        "FiscalReceipt",
+        &[receipt(GOODS[0], "10.00", 1)],
+        "true",
+    ));
     let (_dir, files) = spool_dir(&[("calls-20261207.jsonl", lines)]);
     let mut gateway = Gateway::default().with("Z-1", gateway_standard(3), Some(30_000), "RESET");
-    let report = reconcile(&files, &journal_z(DAY, z_n, "Z-1"), &pair(), &Day::Last, &mut gateway).unwrap();
+    let report = reconcile(
+        &files,
+        &journal_z(DAY, z_n, "Z-1"),
+        &pair(),
+        &Day::Last,
+        &mut gateway,
+    )
+    .unwrap();
 
     assert_eq!(
         report,
@@ -469,12 +673,24 @@ fn what_cannot_be_compared_is_said_and_never_guessed() {
             lines.push(call(&ts, z_n + 1, "StatusBarXML", &[], answer));
         }
         let (_dir, files) = spool_dir(&[("calls-20261207.jsonl", lines)]);
-        let report = reconcile(&files, &journal_z(DAY, z_n, "Z-1"), &pair(), &Day::Last, &mut gateway).unwrap();
+        let report = reconcile(
+            &files,
+            &journal_z(DAY, z_n, "Z-1"),
+            &pair(),
+            &Day::Last,
+            &mut gateway,
+        )
+        .unwrap();
         let why = match answer {
             None => "після ReportZ 1С не запитала StatusBarXML",
             Some(_) => "відповідь StatusBarXML після ReportZ — не Z-звіт цієї каси",
         };
-        assert!(report.contains(&format!("  Не звірено: Z-звіту WebCheck у записі немає: {why}")), "{report}");
+        assert!(
+            report.contains(&format!(
+                "  Не звірено: Z-звіту WebCheck у записі немає: {why}"
+            )),
+            "{report}"
+        );
     }
 
     // An X report between the Z and the status read takes the Z's place in WebCheck.
@@ -483,8 +699,18 @@ fn what_cannot_be_compared_is_said_and_never_guessed() {
     lines.push(call(&ts, z_n + 1, "ReportX", &[params("")], "true"));
     lines.push(z_answer);
     let (_dir, files) = spool_dir(&[("calls-20261207.jsonl", lines)]);
-    let report = reconcile(&files, &journal_z(DAY, z_n, "Z-1"), &pair(), &Day::Last, &mut gateway).unwrap();
-    assert!(report.contains("  Не звірено: Z-звіту WebCheck у записі немає: після ReportZ"), "{report}");
+    let report = reconcile(
+        &files,
+        &journal_z(DAY, z_n, "Z-1"),
+        &pair(),
+        &Day::Last,
+        &mut gateway,
+    )
+    .unwrap();
+    assert!(
+        report.contains("  Не звірено: Z-звіту WebCheck у записі немає: після ReportZ"),
+        "{report}"
+    );
 
     // The mirror has not sent the Z yet; the gateway refused it; the gateway does not answer.
     let (_dir, files, _) = standard_day();
@@ -495,10 +721,16 @@ fn what_cannot_be_compared_is_said_and_never_guessed() {
     for (journal, why) in [
         (String::new(), "зеркало ще не надсилало цей Z шлюзу"),
         (refused, "шлюз цього Z не видав (Z_QUIESCENCE_PENDING)"),
-        (journal_z(DAY, z_n, "Z-404"), "шлюз не віддав свій Z: HTTP 404 DOCUMENT_NOT_FOUND"),
+        (
+            journal_z(DAY, z_n, "Z-404"),
+            "шлюз не віддав свій Z: HTTP 404 DOCUMENT_NOT_FOUND",
+        ),
     ] {
         let report = reconcile(&files, &journal, &pair(), &Day::Last, &mut gateway).unwrap();
-        assert!(report.contains(&format!("  Не звірено: {why}")), "{why}: {report}");
+        assert!(
+            report.contains(&format!("  Не звірено: {why}")),
+            "{why}: {report}"
+        );
         assert!(report.ends_with("  Підсумок: NOT COMPARED\n"), "{report}");
     }
 }
@@ -506,16 +738,35 @@ fn what_cannot_be_compared_is_said_and_never_guessed() {
 #[test]
 fn the_report_carries_numbers_only_and_none_of_the_recording_s_people_goods_or_tax_numbers() {
     let (_dir, files, journal) = standard_day();
-    let recording: String = files.iter().map(|f| std::fs::read_to_string(f).unwrap()).collect();
+    let recording: String = files
+        .iter()
+        .map(|f| std::fs::read_to_string(f).unwrap())
+        .collect();
     // The recording does hold them — the test would prove nothing otherwise.
-    for private in GOODS.iter().copied().chain([CASHIER_NAME, CASHIER_ID, TAX_NUMBER, "4111****1111"]) {
+    for private in
+        GOODS
+            .iter()
+            .copied()
+            .chain([CASHIER_NAME, CASHIER_ID, TAX_NUMBER, "4111****1111"])
+    {
         assert!(recording.contains(private), "{private}");
     }
     for (mode, drawer) in [("RESET", Some(30_000)), ("CARRY", Some(1)), ("RESET", None)] {
         let mut gateway = Gateway::default().with("Z-1", gateway_standard(3), drawer, mode);
         let report = reconcile(&files, &journal, &pair(), &Day::Last, &mut gateway).unwrap();
-        for private in GOODS.iter().copied().chain([CASHIER_NAME, "Петренко", "Марія", CASHIER_ID, TAX_NUMBER, "4111", "rrn"]) {
-            assert!(!report.contains(private), "{private:?} in the report:\n{report}");
+        for private in GOODS.iter().copied().chain([
+            CASHIER_NAME,
+            "Петренко",
+            "Марія",
+            CASHIER_ID,
+            TAX_NUMBER,
+            "4111",
+            "rrn",
+        ]) {
+            assert!(
+                !report.contains(private),
+                "{private:?} in the report:\n{report}"
+            );
         }
     }
 }
@@ -524,7 +775,9 @@ fn the_report_carries_numbers_only_and_none_of_the_recording_s_people_goods_or_t
 
 /// A gateway's reprint route: answers `GET /v1/print/<fn>?number=<n>` from `answers` (by the
 /// request's path and query), 404 otherwise. Returns its base URL and the paths it was asked.
-fn print_route(answers: BTreeMap<String, String>) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+fn print_route(
+    answers: BTreeMap<String, String>,
+) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
     use std::io::{Read, Write};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
@@ -546,7 +799,10 @@ fn print_route(answers: BTreeMap<String, String>) -> (String, std::sync::Arc<std
             sink.lock().unwrap().push(path.clone());
             let (status, body) = match answers.get(&path) {
                 Some(body) => ("200 OK", body.clone()),
-                None => ("404 Not Found", r#"{"ok":false,"error_code":"DOCUMENT_NOT_FOUND"}"#.to_owned()),
+                None => (
+                    "404 Not Found",
+                    r#"{"ok":false,"error_code":"DOCUMENT_NOT_FOUND"}"#.to_owned(),
+                ),
             };
             let _ = stream.write_all(
                 format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes(),
@@ -587,41 +843,127 @@ fn the_program_reads_the_gateway_s_z_over_its_reprint_route() {
     let own_address = format!("{GW_FN}={base}");
 
     let output = Command::new(BIN)
-        .args(["reconcile", "--gateway", base, "--journal", journal, "--date", DAY, pair, spool])
+        .args([
+            "reconcile",
+            "--gateway",
+            base,
+            "--journal",
+            journal,
+            "--date",
+            DAY,
+            pair,
+            spool,
+        ])
         .output()
         .unwrap();
     let stdout = String::from_utf8(output.stdout).unwrap();
-    assert_eq!(output.status.code(), Some(0), "{stdout}{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{stdout}{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     assert!(stdout.ends_with("  Підсумок: EQUAL\n"), "{stdout}");
-    assert_eq!(*asked.lock().unwrap(), [format!("/v1/print/{GW_FN}?number=Z%201")]);
+    assert_eq!(
+        *asked.lock().unwrap(),
+        [format!("/v1/print/{GW_FN}?number=Z%201")]
+    );
 
     // The register's own address (`--gateway-map`) wins over --gateway; --last is the default.
     let output = Command::new(BIN)
-        .args(["reconcile", "--gateway", "http://127.0.0.1:9", "--gateway-map", own_address.as_str(),
-               "--journal", journal, "--last", pair, spool])
+        .args([
+            "reconcile",
+            "--gateway",
+            "http://127.0.0.1:9",
+            "--gateway-map",
+            own_address.as_str(),
+            "--journal",
+            journal,
+            "--last",
+            pair,
+            spool,
+        ])
         .output()
         .unwrap();
-    assert!(String::from_utf8(output.stdout).unwrap().ends_with("  Підсумок: EQUAL\n"));
+    assert!(String::from_utf8(output.stdout)
+        .unwrap()
+        .ends_with("  Підсумок: EQUAL\n"));
 
     // A gateway that is not there: said for the shift, the program still answers.
     let output = Command::new(BIN)
-        .args(["reconcile", "--gateway", "http://127.0.0.1:9", "--journal", journal, pair, spool])
+        .args([
+            "reconcile",
+            "--gateway",
+            "http://127.0.0.1:9",
+            "--journal",
+            journal,
+            pair,
+            spool,
+        ])
         .output()
         .unwrap();
     let stdout = String::from_utf8(output.stdout).unwrap();
     assert_eq!(output.status.code(), Some(0));
-    assert!(stdout.contains("  Не звірено: шлюз не віддав свій Z: "), "{stdout}");
+    assert!(
+        stdout.contains("  Не звірено: шлюз не віддав свій Z: "),
+        "{stdout}"
+    );
 
     // Wrong use is refused with a reason.
     for args in [
         vec!["reconcile", "--journal", journal, pair, spool],
         vec!["reconcile", "--gateway", base, pair, spool],
         vec!["reconcile", "--gateway", base, "--journal", journal, spool],
-        vec!["reconcile", "--gateway", base, "--journal", journal, "4000000001", spool],
-        vec!["reconcile", "--gateway", base, "--journal", journal, "=4000000002", spool],
-        vec!["reconcile", "--gateway", base, "--journal", journal, "--date", "2026-12-7", pair, spool],
-        vec!["reconcile", "--gateway", base, "--journal", journal, "--date", DAY, "--last", pair, spool],
-        vec!["reconcile", "--gateway", base, "--journal", journal, pair, "/nonexistent/prro-mirror-spool"],
+        vec![
+            "reconcile",
+            "--gateway",
+            base,
+            "--journal",
+            journal,
+            "4000000001",
+            spool,
+        ],
+        vec![
+            "reconcile",
+            "--gateway",
+            base,
+            "--journal",
+            journal,
+            "=4000000002",
+            spool,
+        ],
+        vec![
+            "reconcile",
+            "--gateway",
+            base,
+            "--journal",
+            journal,
+            "--date",
+            "2026-12-7",
+            pair,
+            spool,
+        ],
+        vec![
+            "reconcile",
+            "--gateway",
+            base,
+            "--journal",
+            journal,
+            "--date",
+            DAY,
+            "--last",
+            pair,
+            spool,
+        ],
+        vec![
+            "reconcile",
+            "--gateway",
+            base,
+            "--journal",
+            journal,
+            pair,
+            "/nonexistent/prro-mirror-spool",
+        ],
     ] {
         let output = Command::new(BIN).args(&args).output().unwrap();
         assert_eq!(output.status.code(), Some(2), "{args:?}");
