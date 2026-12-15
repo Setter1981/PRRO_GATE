@@ -1,7 +1,7 @@
 //! "Обслуговування" — a register's state for the operator, and the operator actions that
 //! change the ledger: зняти стоп, перевірити блокування, перевірити утриманий документ,
 //! рішення щодо утриманого документа, офлайн / онлайн, запросити офлайн-коди, прийняти касу
-//! з ДПС.
+//! з ДПС, прийняти касу заново (`adopt-register --resume-after-other-program`).
 //!
 //! Every action is run by the SERVICE, through the same [`ActionRunner`] the command line's
 //! control channel uses ([`crate::operator_actions`]) — the same checks, refusals and audit
@@ -256,6 +256,12 @@ async fn render(
         Ok(c) => c,
         Err(e) => return internal_error("audit_log", &e),
     };
+    // A register the start's tip guard blocked on a mismatch (`None` otherwise).
+    let readopt =
+        match crate::services::reconciliation::adopt::readoption(pool, fiscal_number).await {
+            Ok(r) => r,
+            Err(e) => return internal_error("adopt-register", &e),
+        };
     let f = esc(fiscal_number);
     let csrf = csrf_field(sess);
     let base = format!("/kasa/{f}/obsluhovuvannia");
@@ -298,6 +304,15 @@ async fn render(
     );
     body.push_str("</p>");
     if matches!(mode_s.as_str(), "STOP_MODE" | "BLOCKED") {
+        if let Some(r) = &readopt {
+            body.push_str(&format!(
+                "<p>{}</p>",
+                esc(&glossary::tip_block_sentence(
+                    r.history.tax_service_last.as_deref(),
+                    r.history.our_last_delivered.as_deref()
+                ))
+            ));
+        }
         match &critical {
             Some((event, at)) => body.push_str(&format!(
                 "<p>Остання важлива подія: {} <span class=\"small mono\">{}</span>, {}</p>",
@@ -391,6 +406,9 @@ async fn render(
                  <p class=\"small\">Для каси, заблокованої через розбіжність з останнім \
                  чеком у ДПС.</p></div>"
             ));
+            if let Some(r) = &readopt {
+                body.push_str(&readopt_card(&base, &csrf, r));
+            }
         }
         if mode_s == "ONLINE" {
             any = true;
@@ -447,6 +465,80 @@ async fn render(
     resp
 }
 
+/// «Прийняти касу заново» — for a register the start's tip guard blocked on a mismatch: what
+/// happened, and the button (its form carries the consent; the confirmation shows the facts)
+/// or the condition that does not hold yet.
+fn readopt_card(
+    base: &str,
+    csrf: &str,
+    r: &crate::services::reconciliation::adopt::Readoption,
+) -> String {
+    let mut out = format!(
+        "<div class=\"card\" id=\"readopt\"><h3>{}</h3><p>{}</p>",
+        esc(glossary::READOPT_ACTION),
+        esc(&glossary::tip_block_sentence(
+            r.history.tax_service_last.as_deref(),
+            r.history.our_last_delivered.as_deref()
+        ))
+    );
+    match &r.unmet {
+        None => out.push_str(&format!(
+            "<form method=\"post\" action=\"{base}/adopt-register\" class=\"row-form\">{csrf}{consent}\
+             <div><label>Номер наступного Z-звіту (необов'язково)</label>\
+             <input name=\"next_z_number\" inputmode=\"numeric\"></div>\
+             <div><button type=\"submit\">{action}…</button></div></form>\
+             <p class=\"small\">Служба запитає в ДПС останній документ каси і продовжить від нього \
+             ланцюжок підписів; блокування буде знято. Історія документів у шлюзі не зміниться. \
+             Спершу буде підтвердження з усіма даними.</p>",
+            consent = hidden("resume_after_other_program", "1"),
+            action = esc(glossary::READOPT_ACTION),
+        )),
+        Some(refusal) => out.push_str(&format!(
+            "<p>{}</p>",
+            esc(&glossary::readopt_unmet(&adopt_refusal_text(refusal)))
+        )),
+    }
+    out.push_str("</div>");
+    out
+}
+
+/// The confirmation of «Прийняти касу заново»: the facts (from the block and the ledger) and
+/// what will happen; `z` — the sentence about the Z number.
+fn readopt_confirm_text(
+    r: Option<&crate::services::reconciliation::adopt::Readoption>,
+    z: &str,
+) -> String {
+    let mut out = String::new();
+    if let Some(r) = r {
+        out.push_str(&format!(
+            "Каса вже видала через шлюз документів: {}; останній документ шлюза в ДПС — {}; \
+             останній документ у ДПС — {}. ",
+            r.history.issued,
+            r.history.our_last_delivered.as_deref().unwrap_or("немає"),
+            r.history.tax_service_last.as_deref().unwrap_or("невідомо"),
+        ));
+    }
+    out.push_str(
+        "Служба запитає в ДПС стан каси та її останній документ — у ДПС нічого не \
+         відправляється. Шлюз продовжить ланцюжок підписів від останнього документа в ДПС і \
+         зніме блокування; історія документів у шлюзі не зміниться, локальна нумерація \
+         продовжиться. Робіть це лише тоді, коли касою справді працювали в іншій програмі або \
+         базу шлюза відновлено з копії. ",
+    );
+    if let Some(r) = r.filter(|r| r.unused_codes > 0) {
+        out.push_str(&format!(
+            "Невикористані офлайн-коди каси ({}) буде вилучено — після цього запросіть нові. ",
+            r.unused_codes
+        ));
+    }
+    out.push_str(z);
+    if let Some(refusal) = r.and_then(|r| r.unmet.as_ref()) {
+        out.push(' ');
+        out.push_str(&glossary::readopt_unmet(&adopt_refusal_text(refusal)));
+    }
+    out
+}
+
 /// The request a button's form makes, with the page's register.
 fn request_from_form(
     command: &str,
@@ -487,6 +579,9 @@ fn request_from_form(
             fiscal_number,
             next_z_number: opt("next_z_number"),
             dry_run: false,
+            // «Прийняти касу заново» (and its confirmation) carries the consent.
+            resume_after_other_program: form.get("resume_after_other_program").map(String::as_str)
+                == Some("1"),
         },
         _ => return None,
     })
@@ -695,6 +790,35 @@ async fn confirm_page(
                 .to_string(),
             Vec::new(),
         ),
+        ActionRequest::AdoptRegister {
+            next_z_number,
+            resume_after_other_program: true,
+            ..
+        } => {
+            let given = next_z_number.as_deref().map(str::trim);
+            let z = match given {
+                Some(n) => format!("Номер наступного Z-звіту буде щонайменше {n}."),
+                None => "Номер наступного Z-звіту стане не меншим за номер останнього Z-звіту в \
+                         ДПС + 1, якщо останній документ — Z-звіт; інакше не зміниться."
+                    .to_string(),
+            };
+            let facts =
+                match crate::services::reconciliation::adopt::readoption(pool, fiscal_number).await
+                {
+                    Ok(r) => r,
+                    Err(e) => return internal_error("adopt-register", &e),
+                };
+            let mut fields = given
+                .map(|n| vec![("next_z_number", n.to_string())])
+                .unwrap_or_default();
+            // The consent travels with the confirmation.
+            fields.push(("resume_after_other_program", "1".to_string()));
+            (
+                glossary::READOPT_ACTION,
+                readopt_confirm_text(facts.as_ref(), &z),
+                fields,
+            )
+        }
         ActionRequest::AdoptRegister { next_z_number, .. } => {
             let given = next_z_number.as_deref().map(str::trim);
             let z = match given {
@@ -849,6 +973,26 @@ fn outcome_text(outcome: &ActionOutcome) -> (Tone, String) {
                 o.codes_received, o.inserted
             ),
         ),
+        ActionOutcome::RegisterAdopted(AdoptRegisterOutcome::Adopted { adopted, .. })
+            if adopted.history.is_some() =>
+        {
+            (
+                Tone::Ok,
+                format!(
+                    "Касу прийнято заново: ланцюжок підписів продовжено від останнього документа \
+                     в ДПС ({}). Номер наступного Z-звіту: {}.{} Історія документів у шлюзі \
+                     збережена. Тепер можна відкривати зміну.{}",
+                    adopted.dps_last_chk_id,
+                    adopted.z_after,
+                    if adopted.block_lifted {
+                        " Блокування знято."
+                    } else {
+                        ""
+                    },
+                    codes_dropped_text(adopted.offline_codes_dropped.as_ref()),
+                ),
+            )
+        }
         ActionOutcome::RegisterAdopted(AdoptRegisterOutcome::Adopted { adopted, .. }) => (
             Tone::Ok,
             format!(
@@ -907,6 +1051,20 @@ fn outcome_text(outcome: &ActionOutcome) -> (Tone, String) {
         ActionOutcome::RegisterAdopted(AdoptRegisterOutcome::DryRun { .. }) => {
             (Tone::Info, "Перевірку виконано без запису.".to_string())
         }
+    }
+}
+
+/// The offline codes a re-adoption dropped, in words (a leading space; empty when none).
+fn codes_dropped_text(
+    dropped: Option<&crate::services::reconciliation::adopt::DroppedCodes>,
+) -> String {
+    match dropped {
+        Some(d) if d.count > 0 => format!(
+            " Невикористані офлайн-коди ({}) вилучено — інша програма могла отримати ті самі: \
+             запросіть нові («Запросити офлайн-коди»).",
+            d.count
+        ),
+        _ => String::new(),
     }
 }
 
@@ -974,9 +1132,25 @@ fn refusal_text(e: &AdminError) -> String {
 }
 
 /// Why the register was not adopted, in plain words.
-fn adopt_refusal_text(refusal: &crate::services::reconciliation::adopt::Refused) -> String {
+pub(super) fn adopt_refusal_text(
+    refusal: &crate::services::reconciliation::adopt::Refused,
+) -> String {
     use crate::services::reconciliation::adopt::Refused as R;
     match refusal {
+        R::OfflineBacklog { count, .. } => format!(
+            "Офлайн-документи ще не дійшли до ДПС ({count}) — спершу поверніть касу онлайн і \
+             дочекайтеся їх передачі."
+        ),
+        R::ManualReconciliation { count, .. } => {
+            format!("Документи чекають ручної звірки ({count}) — спершу ухваліть рішення щодо них.")
+        }
+        R::NoDocumentOnServer { issued } => format!(
+            "У ДПС немає жодного документа цієї каси, хоча шлюз їх видавав ({issued}) — \
+             перевірте адресу ДПС (тестова чи робоча) і номер каси. Нічого не змінено."
+        ),
+        R::NodeMode { mode } if mode == "BLOCKED" => "Касу заблоковано з іншої причини, ніж \
+             розбіжність з останнім документом у ДПС, — спершу усуньте її."
+            .to_string(),
         R::ShiftOpenOnServer => "У ДПС відкрита зміна цієї каси. Закрийте зміну (Z-звіт) у \
              програмі, яка її відкрила, і натисніть ще раз. Нічого не змінено."
             .to_string(),
@@ -990,9 +1164,11 @@ fn adopt_refusal_text(refusal: &crate::services::reconciliation::adopt::Refused)
         R::TipUnreadable { .. } => {
             "Останній документ каси в ДПС не вдалося прочитати. Нічого не змінено.".to_string()
         }
-        R::LedgerHasIssuedDocuments { .. } => "Каса вже видавала документи через цей шлюз — \
-             приймати її з ДПС цією дією не можна."
-            .to_string(),
+        R::LedgerHasIssuedDocuments { issued, .. } => format!(
+            "Каса вже видала документи через цей шлюз ({issued}) — прийняти її можна лише дією \
+             «{}» з підтвердженням.",
+            glossary::READOPT_ACTION
+        ),
         R::DocumentInFlight { .. } | R::DeliveryPending => "Є документ, який ще відправляється \
              або чекає рішення, — спершу завершіть його."
             .to_string(),
@@ -1191,6 +1367,70 @@ mod tests {
         );
     }
 
+    fn readopted(block_lifted: bool, dropped: i64) -> ActionOutcome {
+        use crate::services::reconciliation::adopt::{Adopted, DroppedCodes, History};
+        ActionOutcome::RegisterAdopted(AdoptRegisterOutcome::Adopted {
+            fiscal_number: "4000000001".into(),
+            adopted: Adopted {
+                dps_last_chk_id: "WC-9".into(),
+                adopted_seed: [1; 32],
+                previous_seed: Some([2; 32]),
+                tip_kind: "Z(NO=41)".into(),
+                witness_written: true,
+                z_before: 3,
+                z_after: 42,
+                z_source: "tip_document",
+                taxpayer_differs: None,
+                history: Some(History {
+                    issued: 5,
+                    our_last_delivered: Some("GW-1".into()),
+                    tax_service_last: Some("WC-9".into()),
+                }),
+                block_lifted,
+                offline_codes_dropped: Some(DroppedCodes {
+                    count: dropped,
+                    first: Some("C-1".into()),
+                    last: Some("C-98".into()),
+                }),
+            },
+        })
+    }
+
+    /// A re-adoption reads as such, and says the block is lifted only when it was.
+    #[test]
+    fn a_readoption_says_the_block_is_lifted_only_when_it_was() {
+        let (tone, lifted) = outcome_text(&readopted(true, 0));
+        assert_eq!(tone, Tone::Ok);
+        assert_eq!(
+            lifted,
+            "Касу прийнято заново: ланцюжок підписів продовжено від останнього документа в ДПС \
+             (WC-9). Номер наступного Z-звіту: 42. Блокування знято. Історія документів у шлюзі \
+             збережена. Тепер можна відкривати зміну."
+        );
+        let (_, online) = outcome_text(&readopted(false, 0));
+        assert_eq!(
+            online,
+            "Касу прийнято заново: ланцюжок підписів продовжено від останнього документа в ДПС \
+             (WC-9). Номер наступного Z-звіту: 42. Історія документів у шлюзі збережена. Тепер \
+             можна відкривати зміну."
+        );
+    }
+
+    /// The dropped offline codes are named, with the step that refills the pool, only when
+    /// there were some.
+    #[test]
+    fn a_readoption_names_the_dropped_offline_codes() {
+        let (_, text) = outcome_text(&readopted(true, 98));
+        assert!(
+            text.ends_with(
+                "Тепер можна відкривати зміну. Невикористані офлайн-коди (98) вилучено — інша \
+                 програма могла отримати ті самі: запросіть нові («Запросити офлайн-коди»)."
+            ),
+            "{text}"
+        );
+        assert_eq!(codes_dropped_text(None), "");
+    }
+
     /// The mode a register is left in reads in plain words in the report.
     #[test]
     fn a_reset_reports_the_mode_in_plain_words() {
@@ -1204,6 +1444,56 @@ mod tests {
             text,
             "Стоп знято. Каса тепер: повертається онлайн. Лічильник утримань скинуто в \
              документах: 2."
+        );
+    }
+
+    /// An adoption refused for the register's mode: BLOCKED (for a reason other than the tip
+    /// check) reads as that block; any other mode is named in plain words.
+    #[test]
+    fn an_adoption_refused_for_the_mode_names_the_block_or_the_mode() {
+        use crate::services::reconciliation::adopt::Refused;
+        let text = |mode: &str| {
+            adopt_refusal_text(&Refused::NodeMode {
+                mode: mode.to_string(),
+            })
+        };
+        assert_eq!(
+            text("BLOCKED"),
+            "Касу заблоковано з іншої причини, ніж розбіжність з останнім документом у ДПС, — \
+             спершу усуньте її."
+        );
+        for mode in ["STOP_MODE", "OFFLINE"] {
+            assert_eq!(
+                text(mode),
+                format!(
+                    "Зараз каса: {} — ця дія лише для каси онлайн.",
+                    mode_word(mode)
+                ),
+                "{mode}"
+            );
+        }
+    }
+
+    /// The re-adoption's confirmation names the unused offline codes it drops — and says
+    /// nothing of codes when there are none (the boundary, 0).
+    #[test]
+    fn the_readopt_confirmation_names_the_codes_only_when_there_are_some() {
+        use crate::services::reconciliation::adopt::{History, Readoption};
+        let readoption = |unused_codes: i64| Readoption {
+            history: History {
+                issued: 3,
+                our_last_delivered: Some("GW-3".into()),
+                tax_service_last: Some("WC-9".into()),
+            },
+            unmet: None,
+            unused_codes,
+        };
+        let none = readopt_confirm_text(Some(&readoption(0)), "Z.");
+        assert!(!none.contains("офлайн-коди"), "{none}");
+        let one = readopt_confirm_text(Some(&readoption(1)), "Z.");
+        assert!(
+            one.contains("Невикористані офлайн-коди каси (1) буде вилучено"),
+            "{one}"
         );
     }
 }

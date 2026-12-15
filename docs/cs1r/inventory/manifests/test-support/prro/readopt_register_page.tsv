@@ -1,0 +1,4 @@
+test-support	prro	prro::readopt_register_page	a_blocked_register_reads_in_words_and_offers_readoption	false
+test-support	prro	prro::readopt_register_page	readoption_from_the_page_shows_the_facts_and_needs_the_consent	false
+test-support	prro	prro::readopt_register_page	the_command_line_needs_the_flag_the_same_way	false
+test-support	prro	prro::readopt_register_page	the_journal_says_offline_only_for_an_offline_document	false

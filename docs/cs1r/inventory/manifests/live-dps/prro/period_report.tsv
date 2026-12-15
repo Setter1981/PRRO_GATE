@@ -5,7 +5,9 @@ live-dps	prro	prro::period_report	a_tax_group_whose_rate_changed_is_two_rows	fal
 live-dps	prro	prro::period_report	a_z_report_belongs_to_its_calendar_day_in_kyiv	false
 live-dps	prro	prro::period_report	a_z_report_that_cannot_be_read_fails_the_report_and_is_named	false
 live-dps	prro	prro::period_report	a_z_report_with_an_unreadable_date_fails_the_report	false
+live-dps	prro	prro::period_report	an_excise_that_cannot_be_computed_is_none_not_a_number_and_not_a_failure	false
 live-dps	prro	prro::period_report	both_ends_of_the_period_are_included_and_nothing_outside_it	false
 live-dps	prro	prro::period_report	only_z_reports_of_this_register_that_count_in_turnover_are_summed	false
 live-dps	prro	prro::period_report	the_command_prints_the_report_as_json_and_changes_nothing	false
+live-dps	prro	prro::period_report	the_excise_of_the_period_is_the_sum_of_each_z_s	false
 live-dps	prro	prro::period_report	the_z_reports_of_the_period_are_summed_by_what_each_of_them_reports	false

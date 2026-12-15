@@ -14,7 +14,7 @@
 //! the guard, the start and the operator cannot drift apart. A real divergence (a stale
 //! restore, someone else fiscalising on our register) stays blocked whoever asks.
 
-use sqlx::SqlitePool;
+use sqlx::{SqliteConnection, SqlitePool};
 
 use super::boot_phase::{tip_consistency, TipConsistency};
 use super::last_chk_probe::{self, ProbeOutcome};
@@ -101,19 +101,66 @@ pub enum Recheck {
     Unavailable { reason: String },
 }
 
+/// What the newest block event of a register says ([`block_cause`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BlockCause {
+    /// No block event of the register is recorded.
+    Unrecorded,
+    /// The boot tip guard's, on a MISMATCH — the one block a matching tip can explain (the
+    /// recheck) or the operator's re-adoption can lift (`adopt`). The ids its row names: the
+    /// tax service's latest document and our newest submitted one.
+    TipMismatch {
+        dps_last_chk_id: Option<String>,
+        expected_server_fiscal_no: Option<String>,
+    },
+    /// Any other: the event, with the tip guard's divergence when it is one
+    /// (`TIP_GUARD_STALE_LEDGER (NOT_FOUND)`).
+    Other(String),
+}
+
+/// The cause of the register's block: its newest event among [`BLOCK_CAUSE_EVENTS`]. Read-only,
+/// on `conn` (a pool connection, or a write transaction's).
+pub async fn block_cause(
+    conn: &mut SqliteConnection,
+    fiscal_number: &str,
+) -> sqlx::Result<BlockCause> {
+    let Some((event, payload)) = newest_block_cause(conn, fiscal_number).await? else {
+        return Ok(BlockCause::Unrecorded);
+    };
+    if event != "TIP_GUARD_STALE_LEDGER" {
+        return Ok(BlockCause::Other(event));
+    }
+    let parsed = payload
+        .as_deref()
+        .and_then(|p| serde_json::from_str::<serde_json::Value>(p).ok());
+    let field = |key: &str| {
+        parsed
+            .as_ref()
+            .and_then(|v| v[key].as_str().map(str::to_string))
+    };
+    Ok(match field("divergence").as_deref() {
+        Some("MISMATCH") => BlockCause::TipMismatch {
+            dps_last_chk_id: field("dps_last_chk_id"),
+            expected_server_fiscal_no: field("expected_server_fiscal_no"),
+        },
+        Some(divergence) => BlockCause::Other(format!("{event} ({divergence})")),
+        None => BlockCause::Other(event),
+    })
+}
+
 /// The newest block event of this register among [`BLOCK_CAUSE_EVENTS`], by `audit_id`:
 /// `(event_type, event_payload_json)`. A `STAGE_SEND_NODE_BLOCKED` row belongs to the
 /// register when its `entity_id` is one of the register's documents, formatted exactly as
 /// the writer formats it (`format!("{doc:?}")` of a `DocumentId`).
 async fn newest_block_cause(
-    pool: &SqlitePool,
+    conn: &mut SqliteConnection,
     fiscal_number: &str,
 ) -> sqlx::Result<Option<(String, Option<String>)>> {
     use crate::db::types::DbDocumentId;
     let docs: Vec<DbDocumentId> =
         sqlx::query_scalar("SELECT document_id FROM fiscal_documents WHERE fiscal_number = ?")
             .bind(fiscal_number)
-            .fetch_all(pool)
+            .fetch_all(&mut *conn)
             .await?;
     let doc_entities: std::collections::HashSet<String> =
         docs.into_iter().map(|d| format!("{:?}", d.0)).collect();
@@ -127,7 +174,7 @@ async fn newest_block_cause(
     .bind(BLOCK_CAUSE_EVENTS[0])
     .bind(BLOCK_CAUSE_EVENTS[1])
     .bind(BLOCK_CAUSE_EVENTS[2])
-    .fetch_all(pool)
+    .fetch_all(&mut *conn)
     .await?;
     Ok(rows
         .into_iter()
@@ -196,21 +243,18 @@ pub async fn recheck_as(
     }
 
     // (2) The block must be the tip guard's, on a tip MISMATCH.
-    let cause = newest_block_cause(pool, fiscal_number).await?;
-    let divergence = match &cause {
-        Some((event, payload)) if event == "TIP_GUARD_STALE_LEDGER" => payload
-            .as_deref()
-            .and_then(|p| serde_json::from_str::<serde_json::Value>(p).ok())
-            .and_then(|v| v["divergence"].as_str().map(str::to_string)),
-        _ => None,
+    let cause = {
+        let mut conn = pool.acquire().await?;
+        block_cause(&mut conn, fiscal_number).await?
     };
-    if divergence.as_deref() != Some("MISMATCH") {
-        let cause = match (&cause, &divergence) {
-            (None, _) => "no recorded block event".to_string(),
-            (Some((event, _)), Some(d)) => format!("{event} ({d})"),
-            (Some((event, _)), None) => event.clone(),
-        };
-        return Ok(Recheck::NotTipMismatch { cause });
+    match cause {
+        BlockCause::TipMismatch { .. } => {}
+        BlockCause::Unrecorded => {
+            return Ok(Recheck::NotTipMismatch {
+                cause: "no recorded block event".to_string(),
+            })
+        }
+        BlockCause::Other(cause) => return Ok(Recheck::NotTipMismatch { cause }),
     }
 
     // (3) An unresolved pending-apply reservation is the operator-completion surface.

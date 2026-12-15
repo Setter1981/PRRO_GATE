@@ -1116,11 +1116,15 @@ pub async fn last_server_fiscal_no(
 /// diverged into manual triage need not be DPS's tip, and that node is already
 /// under operator attention.  Ranked `lnd DESC` (strictly-monotonic issuance
 /// order; no NULL hazard — see [`last_server_fiscal_no`] for why not
-/// `first_kvt1_at`).  Pool-bound read, NO write-tx.
-pub async fn last_submitted_server_fiscal_no(
-    pool: &SqlitePool,
+/// `first_kvt1_at`).  A read on any executor (a pool, or the connection `adopt-register`
+/// reads its preconditions on), NO write-tx of its own.
+pub async fn last_submitted_server_fiscal_no<'e, E>(
+    pool: E,
     fiscal_number: &str,
-) -> sqlx::Result<Option<String>> {
+) -> sqlx::Result<Option<String>>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
+{
     sqlx::query_scalar::<_, String>(
         // ordering-justified: `ux_fd_fn_lnd(fiscal_number, lnd)` is UNIQUE and this query is
         // scoped to one `fiscal_number`, so `lnd` breaks every tie — a total order.
