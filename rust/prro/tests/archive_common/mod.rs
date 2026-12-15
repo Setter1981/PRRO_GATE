@@ -520,7 +520,7 @@ pub fn long_history(docs: usize, sign: bool, mut sink: impl FnMut(Record)) -> us
             let at = format!("{d}T{:02}:{:02}:{:02}", 9 + i / 60, i % 60, 0);
             b.doc(Kind::Sale, &at, 1000 + i64::from(i));
         }
-        if index % 7 == 0 {
+        if index.is_multiple_of(7) {
             let code = |k: u32| format!("OFF-{index}-{k}");
             b.offline(Kind::OfflineBegin, &format!("{d}T13:00:00"), &code(1), None);
             for k in 0..3u32 {
