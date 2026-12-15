@@ -71,6 +71,8 @@ public static class StubMirror {
     public static int Main(string[] args) {
         string log = Environment.GetEnvironmentVariable("PRRO_STUB_LOG");
         File.AppendAllText(log, string.Join("\n", args) + "\n--\n", new UTF8Encoding(false));
+        // Whether its output is the window itself or a pipe someone reads (and may re-encode).
+        File.AppendAllText(log + ".console", Console.IsOutputRedirected ? "pipe\n" : "console\n");
         // "Zvirka" in Cyrillic, from char codes: this file stays ASCII.
         string word = new string(new char[] { (char)0x417, (char)0x432, (char)0x456, (char)0x440, (char)0x43a, (char)0x430 });
         byte[] text = Encoding.UTF8.GetBytes(word + " Z: EQUAL\n");
@@ -179,6 +181,23 @@ if ($runs.Count -ge 1) {
     Check 'the arguments arrive unchanged, "=" included' (Same $runs[0] $want) ("got: " + ($runs[0] -join ' '))
 }
 Check 'the Ukrainian report arrives as UTF-8 through cmd.exe too' ($out.Contains("$word Z: EQUAL")) "got: $out"
+
+Write-Host 'In a console window of its own (as the operator runs it)'
+# The mirror must write to the window itself: Rust then writes Unicode to the console, whatever
+# its code page. Were its output read by PowerShell instead, PowerShell would decode it in the
+# console's code page (cp866 / cp1251) and print the report garbled.
+$consoleLog = $log + '.console'
+foreach ($run in @(
+        @{ name = 'rehearsal.ps1 -Action Reconcile'; file = 'powershell.exe'
+            arguments = '-NoProfile -ExecutionPolicy Bypass -File "' + $rehearsal + '" -Action Reconcile -ReconcileArgs "--last 4000000001=4000000002"' },
+        @{ name = 'reconcile.cmd'; file = 'cmd.exe'
+            arguments = '/c ""' + (Join-Path $kit 'reconcile.cmd') + '" --last 4000000001=4000000002 < nul"' })) {
+    if (Test-Path -LiteralPath $consoleLog) { Remove-Item -LiteralPath $consoleLog }
+    Start-Process -FilePath $run.file -ArgumentList $run.arguments -WorkingDirectory $work -WindowStyle Hidden -Wait
+    $runs = Get-Runs
+    $where = if (Test-Path -LiteralPath $consoleLog) { ([IO.File]::ReadAllText($consoleLog)).Trim() } else { 'no run' }
+    Check "$($run.name): the mirror writes to the window itself" ($runs.Count -eq 1 -and $where -eq 'console') "(runs: $($runs.Count), output: $where)"
+}
 
 Write-Host 'rehearsal.ps1 -Action MirrorStart'
 Invoke-Kit 'MirrorStart' | Out-Null
