@@ -45,6 +45,14 @@ jobs:
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      # The kit's gateway setup and Windows checks, with fakes only (a fake WebCheck folder, a
+      # stub prro.exe, injected Smart App Control / Defender readings) - before the slow build.
+      - name: Kit setup tests (Windows PowerShell 5.1)
+        shell: powershell
+        run: ./windows/setup/tests/gateway-setup-tests.ps1; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; ./windows/setup/tests/kit-trust-tests.ps1
+      - name: Kit setup tests (pwsh)
+        shell: pwsh
+        run: ./windows/setup/tests/gateway-setup-tests.ps1; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; ./windows/setup/tests/kit-trust-tests.ps1
       - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable
       - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
         with:

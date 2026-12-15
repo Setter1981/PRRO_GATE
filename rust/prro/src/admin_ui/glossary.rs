@@ -229,6 +229,15 @@ pub fn audit_event(event: &str) -> Option<&'static str> {
         "TIP_GUARD_OK" => "ланцюжок документів звірено з ДПС",
         "TIP_GUARD_BLOCK_LIFTED_AT_BOOT" => "блокування знято після звірки з ДПС",
         "TIP_GUARD_BLOCK_KEPT_AT_BOOT" => "блокування залишено: ланцюжок не збігається з ДПС",
+        "REGISTER_ADOPTED_FROM_TAX_SERVICE" => {
+            "касу прийнято з ДПС: ланцюжок продовжено від останнього документа в ДПС"
+        }
+        "REGISTER_ADOPT_REFUSED" => "касу не прийнято з ДПС",
+        "REGISTER_ADOPT_Z_COUNTER_RAISED" => "звірка з ДПС: піднято номер наступного Z-звіту",
+        "REGISTER_ADOPT_NOT_ASKED" => "касу не прийнято з ДПС: ДПС не відповіла",
+        "REGISTER_ADOPT_ABORTED" => "прийняття каси з ДПС перервано — нічого не записано",
+        "REGISTER_ADOPT_NOTHING_TO_DO" => "звірка з ДПС: ланцюжок уже продовжує останній документ",
+        "REGISTER_CHAIN_START_CONFIRMED" => "ДПС підтвердила: документів цієї каси ще немає",
         // Operators / registry.
         "OPERATOR_KEY_LOAD_FAILED" => "не вдалося завантажити ключ касира",
         "OPERATOR_KEY_EXPIRING" => "ключ касира скоро закінчується",

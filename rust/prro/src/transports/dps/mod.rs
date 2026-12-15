@@ -24,6 +24,7 @@
 mod apply_plan_pin;
 pub mod channel;
 pub(crate) mod digest_framing;
+pub mod doc_summary;
 pub mod dto;
 pub mod error;
 #[doc(hidden)]
