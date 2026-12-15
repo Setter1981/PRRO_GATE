@@ -400,6 +400,26 @@ enum AdminCmd {
         /// `OPERATOR_ORPHAN_FN` audit catch the typo hours later.
         #[arg(long = "fn")]
         fiscal_number: String,
+        /// Make every check the registration makes (register, key file, password, validity,
+        /// whose key, on the register already) and write nothing; the CA is not asked.
+        #[arg(long)]
+        dry_run: bool,
+        /// A cashier already on the register WITH THIS KEY is left as is and that is a
+        /// success (a re-run changes nothing); with another key he is left as is, refused.
+        #[arg(long)]
+        if_absent: bool,
+        /// Refuse unless --fn is a TEST register.
+        #[arg(long)]
+        test_register_only: bool,
+        /// For a calling program: the first line printed on stdout is
+        /// `ADD_OPERATOR_OUTCOME <TOKEN> [field=value ...]` and the exit code is the outcome's
+        /// own: 0 REGISTERED / WOULD_REGISTER / ALREADY_SAME_KEY; 64 INVALID_INPUT; 70 FAILED;
+        /// 80 ALREADY_REGISTERED; 81 ALREADY_OTHER_KEY; 82 KEY_FILE_MISSING; 83
+        /// KEY_DOES_NOT_OPEN; 84 CERTIFICATE_EXPIRED; 85 KEY_OF_ANOTHER_PERSON; 86
+        /// NO_CERTIFICATE; 87 REGISTER_UNKNOWN; 88 REGISTER_NOT_TEST. Never a password, a
+        /// path, a name or a full tax number in that line.
+        #[arg(long)]
+        outcome_codes: bool,
     },
 
     /// Import the cashiers of ONE WebCheck register onto a gateway register, with the key
@@ -1531,6 +1551,38 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 name,
                 key_path,
                 fiscal_number,
+                dry_run,
+                if_absent,
+                test_register_only,
+                outcome_codes,
+            } if dry_run || if_absent || test_register_only || outcome_codes => {
+                let options = prro::admin::AddOperatorOptions {
+                    dry_run,
+                    if_absent,
+                    test_register_only,
+                };
+                let code = prro::admin::run_add_operator_outcome(
+                    &config,
+                    inn,
+                    name,
+                    key_path,
+                    fiscal_number,
+                    options,
+                    outcome_codes,
+                )
+                .await;
+                if code != 0 {
+                    std::process::exit(code);
+                }
+                Ok(())
+            }
+            AdminCmd::AddOperator {
+                config,
+                inn,
+                name,
+                key_path,
+                fiscal_number,
+                ..
             } => match prro::admin::run_add_operator(
                 &config,
                 inn,
