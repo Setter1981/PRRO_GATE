@@ -690,6 +690,34 @@ async fn after_the_stop_the_install_looks_again() {
         "{outcome:?}"
     );
     assert_eq!(stand.exe_bytes(), OLD_PROGRAM);
+    // A request between the abort of a send that never left and its offline re-issue: its own
+    // document ABORTED (no longer in flight), its inbox row still PROCESSING — even an urgent
+    // release is refused.
+    let pool = prro::db::open_pool_no_migrate(&stand.layout.db_path)
+        .await
+        .unwrap();
+    for sql in [
+        "UPDATE fiscal_documents SET state = 'ABORTED' WHERE lnd = (SELECT MAX(lnd) FROM fiscal_documents)",
+        "UPDATE ingress_inbox SET status = 'PROCESSING' WHERE request_id = \
+         (SELECT request_id FROM fiscal_documents WHERE lnd = (SELECT MAX(lnd) FROM fiscal_documents))",
+    ] {
+        let done = sqlx::query(sql).execute(&pool).await.unwrap();
+        assert_eq!(done.rows_affected(), 1, "{sql}");
+    }
+    pool.close().await;
+    let outcome = apply::install(
+        &stand.layout,
+        &staged,
+        &stand.options(Duration::from_secs(120), None),
+    )
+    .await;
+    assert!(
+        matches!(&outcome, InstallOutcome::NotInstalled(r)
+            if r.contains("abort") && r.contains("offline re-issue")),
+        "{outcome:?}"
+    );
+    assert_eq!(stand.exe_bytes(), OLD_PROGRAM);
+    assert!(!stand.layout.backups_dir().exists());
 }
 
 // ─── the happy path over an open shift ─────────────────────────────────────

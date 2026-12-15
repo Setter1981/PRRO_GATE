@@ -6,7 +6,8 @@
 //! state file BEFORE it is taken and audited:
 //!
 //! * (a) take the process lock (nobody else on the databases) and look again: the same
-//!   [`decide`] over the ledger — a document resting in a pre-sign state or SENDING, or (for
+//!   [`decide`] over the ledger — a document resting in a pre-sign state or SENDING, an
+//!   active delivery reservation, a re-issue between its abort and its offline receipt, or (for
 //!   a normal release) a shift not closed, and nothing is installed;
 //! * (b) back up both databases (`db::backup::snapshot`: `VACUUM INTO`, verified);
 //! * (c) **pre-flight**: the NEW program runs `update-preflight` as a child against COPIES of
@@ -273,8 +274,10 @@ async fn install_locked(
     let release = &staged.release;
     let mut st = base_state(layout, staged, opts.from_version);
 
-    // (a) Look again, under the lock: the same decision, over what the ledger holds.
-    let (documents_in_flight, unclosed_shifts) = match read_ledger(main).await {
+    // (a) Look again, under the lock: the same decision, over what the ledger holds — no write
+    // path or operator action of this process is running any more (the lock is held only once
+    // the stopped service let go of the database).
+    let ledger = match read_ledger(main).await {
         Ok(r) => r,
         Err(e) => {
             return not_installed(
@@ -288,12 +291,7 @@ async fn install_locked(
             .await
         }
     };
-    let snapshot = Snapshot {
-        write_paths_running: 0,
-        documents_in_flight,
-        operator_actions_running: 0,
-        unclosed_shifts,
-    };
+    let snapshot = Snapshot::of(0, 0, ledger);
     if let Some(reason) = decide(release.urgency, &snapshot).reason() {
         return not_installed(layout, main, st, events::ABORTED, Severity::Info, reason).await;
     }

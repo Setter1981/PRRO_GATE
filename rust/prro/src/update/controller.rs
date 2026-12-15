@@ -63,13 +63,12 @@ impl ServiceProbe {
 #[async_trait::async_trait]
 impl QuietProbe for ServiceProbe {
     async fn snapshot(&self) -> anyhow::Result<Snapshot> {
-        let (documents_in_flight, unclosed_shifts) = read_ledger(&self.pool).await?;
-        Ok(Snapshot {
-            write_paths_running: self.write_paths.len(),
-            documents_in_flight,
-            operator_actions_running: self.actions_running.load(Ordering::SeqCst),
-            unclosed_shifts,
-        })
+        let ledger = read_ledger(&self.pool).await?;
+        Ok(Snapshot::of(
+            self.write_paths.len(),
+            self.actions_running.load(Ordering::SeqCst),
+            ledger,
+        ))
     }
 }
 
@@ -919,12 +918,20 @@ mod tests {
     async fn the_operators_install_uses_the_same_decision() {
         for urgency in [Urgency::Normal, Urgency::Urgent] {
             for shift in [false, true] {
-                for (writes, docs, actions) in
-                    [(0, 0, 0), (1, 0, 0), (0, 1, 0), (0, 0, 1), (1, 1, 1)]
-                {
+                for (writes, docs, reservations, reissues, actions) in [
+                    (0, 0, 0, 0, 0),
+                    (1, 0, 0, 0, 0),
+                    (0, 1, 0, 0, 0),
+                    (0, 0, 1, 0, 0),
+                    (0, 0, 0, 1, 0),
+                    (0, 0, 0, 0, 1),
+                    (1, 1, 1, 1, 1),
+                ] {
                     let snapshot = Snapshot {
                         write_paths_running: writes,
                         documents_in_flight: docs,
+                        reservations_pending: reservations,
+                        reissues_pending: reissues,
                         operator_actions_running: actions,
                         unclosed_shifts: if shift {
                             open_shift().unclosed_shifts

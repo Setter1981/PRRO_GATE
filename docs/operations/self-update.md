@@ -78,7 +78,12 @@ stopped taking requests:
 
 "In flight" = a write path running; a document of any register resting in `PREPARED`,
 `SIGNED`, `ENCRYPTED` or `SENDING` (a document never crosses a version boundary before it is
-signed — the XML builder may differ between versions); an operator action running. If it
+signed — the XML builder may differ between versions); a delivery reservation of any register
+still active (`RESERVED_NOT_STARTED`, `CALL_STARTED`, or an outcome recorded and not applied —
+the send fence, which also holds while a register waits in `STOP_MODE` for its held document to
+be resolved); a request whose send never left and whose own document was aborted, not yet
+answered by its offline re-issue (inbox row `PROCESSING`, document `ABORTED`); an operator
+action running. If it
 does not become quiet within `quiet_wait_secs`, the install is postponed to the next check —
 never forced. The operator cannot override it.
 
