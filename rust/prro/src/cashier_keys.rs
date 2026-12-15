@@ -127,6 +127,44 @@ fn same_person(cert_der: &[u8], operator_id: &str) -> Result<(), Refusal> {
     }
 }
 
+/// A key whose certificate names its holder's tax number, and it is not the tax number of the
+/// cashier the key is being registered for. Both numbers are kept; only their last four
+/// digits are ever shown.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AnotherPersonsKey {
+    holder: String,
+    cashier: String,
+}
+
+impl AnotherPersonsKey {
+    /// The certificate holder's tax number, its last four digits.
+    pub fn holder_last4(&self) -> String {
+        crate::webcheck_import::last4(&self.holder)
+    }
+
+    /// The cashier's tax number, its last four digits.
+    pub fn cashier_last4(&self) -> String {
+        crate::webcheck_import::last4(&self.cashier)
+    }
+}
+
+/// THE holder check of a cashier's registration with a key — of every entrance, through
+/// [`crate::admin::register_operator`] (`prro admin add-operator`, the admin page's "Додати
+/// касира", `prro admin import-webcheck-operators`): where the certificate names its holder's
+/// tax number ([`cert_person_tax_number`]), it is the cashier's `operator_id`. A certificate
+/// that names none passes — there is nothing to compare. (A renewal is stricter: [`same_person`]
+/// refuses a certificate that names none.)
+pub fn key_holder_is_cashier(cert_der: &[u8], operator_id: &str) -> Result<(), AnotherPersonsKey> {
+    let cashier = operator_id.trim();
+    match cert_person_tax_number(cert_der) {
+        Some(holder) if holder != cashier => Err(AnotherPersonsKey {
+            holder,
+            cashier: cashier.to_string(),
+        }),
+        _ => Ok(()),
+    }
+}
+
 // ───────────────────────────── refusals ─────────────────────────────
 
 /// Why a renewal or a removal was refused. Nothing was changed.
