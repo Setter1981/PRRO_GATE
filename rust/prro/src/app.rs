@@ -209,6 +209,9 @@ struct Inner {
     /// The write paths running detached from the request that started them
     /// ([`App::write_path_tasks`]).
     write_path_tasks: tokio_util::task::TaskTracker,
+    /// The self-update controller of the serving process (`update::controller`), attached by
+    /// `main` before the supervisor starts; unset for every other command and in tests.
+    updates: std::sync::OnceLock<Arc<crate::update::controller::UpdateController>>,
 }
 
 impl App {
@@ -227,6 +230,21 @@ impl App {
         // `anyhow::Result<PidLock>`; wrap into BootError::Internal.
         let singleton = crate::runtime::singleton::acquire(&config.database.db_path)
             .map_err(|e| BootError::Internal(format!("singleton lock: {e}")))?;
+        Self::boot_locked(config, singleton).await
+    }
+
+    /// [`App::boot`] with the process lock already held by the caller (the serving process
+    /// takes it BEFORE it reads the self-update state, and keeps it through the start — so a
+    /// second instance never touches that state; `update::serve`). The lock becomes the
+    /// app's own.
+    pub async fn boot_locked(config: AppConfig, singleton: PidLock) -> Result<Self, BootError> {
+        if let Some(parent) = config.database.db_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent).map_err(|e| {
+                    BootError::Internal(format!("creating db parent dir {}: {e}", parent.display()))
+                })?;
+            }
+        }
 
         // (3a) M3a hardening pass 3 — pre-migration integrity probe
         //      for existing DBs.  Per Finding 2 of the second deep
@@ -392,8 +410,21 @@ impl App {
                 backoff_state: tokio::sync::Mutex::new(std::collections::HashMap::new()),
                 fn_write_gate: crate::runtime::fn_gate::FnWriteGate::new(),
                 write_path_tasks: tokio_util::task::TaskTracker::new(),
+                updates: std::sync::OnceLock::new(),
             }),
         })
+    }
+
+    /// Attach the self-update controller (once; a second attach is ignored). The supervisor
+    /// confirms a pending update through it before the boot reconciliation, runs its loop,
+    /// and hands it to the control channel and the admin page.
+    pub fn attach_updates(&self, controller: Arc<crate::update::controller::UpdateController>) {
+        let _ = self.inner.updates.set(controller);
+    }
+
+    /// The attached self-update controller, if any.
+    pub fn updates(&self) -> Option<&Arc<crate::update::controller::UpdateController>> {
+        self.inner.updates.get()
     }
 
     /// The write paths an ingress request started and that run DETACHED from it

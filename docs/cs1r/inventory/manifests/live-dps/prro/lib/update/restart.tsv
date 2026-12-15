@@ -1,0 +1,2 @@
+live-dps	prro	prro	update::restart::tests::respawn_reports_a_program_it_cannot_start	false
+live-dps	prro	prro	update::restart::tests::respawn_starts_the_program_with_the_same_arguments	false

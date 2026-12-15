@@ -90,6 +90,17 @@ exclude_re = [
     "runtime/service/windows\\.rs",
     "replace run_as_service ->",
     "replace boot_from_path ->",
+    # Self-update's Windows-service hand-over (`update::restart::start_service_again_later`,
+    # the whole function `#[cfg(windows)]`: a detached helper with Windows creation flags) -
+    # same reason, not compiled on the Linux runners. NOTE: no automated job runs it today
+    # (the Windows smokes install no update) - a coverage gap, not a covered path.
+    # Anchored to this file AND this name: `respawn` / `hand_over_and_exit` stay mutated.
+    "update/restart\\.rs:.* (in|replace) start_service_again_later( |$)",
+    # The NON-Unix half of `update::apply::undo_keep_previous`: the `if !layout.exe.exists()`
+    # statement is `#[cfg(not(unix))]`, so on the Linux runners this one mutant is not compiled
+    # in and cannot be caught. Anchored to this exact mutant: the body replacement
+    # (`replace undo_keep_previous with ()`) stays mutated and is killed by a test.
+    "update/apply\\.rs:.* delete ! in undo_keep_previous( |$)",
 
     # ── Admin page PRESENTATION (operator decision 2026-12-10: the admin UI's rendering is
     # not fiscal logic, and CI time goes to what decides). Excluded: how a value LOOKS.
