@@ -147,7 +147,7 @@ pub enum AdminError {
     )]
     OperatorKeyExpired { valid_to: String },
 
-    /// add-operator (and the admin page, and the WebCheck import): the key's certificate names
+    /// add-operator (and the admin page, and a migration tool through add-operator): the key's certificate names
     /// its holder's tax number and it is not the cashier's — the key is another person's
     /// (`crate::cashier_keys::key_holder_is_cashier`). Only the last four digits of each
     /// number are shown. The message starts with the stable code

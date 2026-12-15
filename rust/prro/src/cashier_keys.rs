@@ -139,18 +139,24 @@ pub struct AnotherPersonsKey {
 impl AnotherPersonsKey {
     /// The certificate holder's tax number, its last four digits.
     pub fn holder_last4(&self) -> String {
-        crate::webcheck_import::last4(&self.holder)
+        last4(&self.holder)
     }
 
     /// The cashier's tax number, its last four digits.
     pub fn cashier_last4(&self) -> String {
-        crate::webcheck_import::last4(&self.cashier)
+        last4(&self.cashier)
     }
 }
 
+/// The last four characters of a tax number — all a refusal shows of it.
+pub fn last4(tax_number: &str) -> String {
+    let n = tax_number.chars().count();
+    tax_number.chars().skip(n.saturating_sub(4)).collect()
+}
+
 /// THE holder check of a cashier's registration with a key — of every entrance, through
-/// [`crate::admin::register_operator`] (`prro admin add-operator`, the admin page's "Додати
-/// касира", `prro admin import-webcheck-operators`): where the certificate names its holder's
+/// [`crate::admin::register_operator`] (`prro admin add-operator`, also as a migration tool
+/// calls it, and the admin page's "Додати касира"): where the certificate names its holder's
 /// tax number ([`cert_person_tax_number`]), it is the cashier's `operator_id`. A certificate
 /// that names none passes — there is nothing to compare. (A renewal is stricter: [`same_person`]
 /// refuses a certificate that names none.)
@@ -1292,5 +1298,12 @@ mod tests {
         assert_eq!(person_tax_number("CN=X,serialNumber=TINUA-"), None);
         assert_eq!(person_tax_number("CN=X,O=TINUA-1234567890"), None);
         assert_eq!(person_tax_number(""), None);
+    }
+
+    #[test]
+    fn a_tax_number_shows_its_last_four_digits() {
+        assert_eq!(last4("2905117321"), "7321");
+        assert_eq!(last4("АБ123456"), "3456");
+        assert_eq!(last4("12"), "12");
     }
 }

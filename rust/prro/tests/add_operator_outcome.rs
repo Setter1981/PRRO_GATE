@@ -14,8 +14,14 @@ mod admin_ui_write_common;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::time::Duration;
 
 use admin_ui_write_common::{cashier_jks, certificate_for, jks, param_d};
+use async_trait::async_trait;
+use prro::crypto::session::SigningSession;
+use prro::crypto::{
+    CertDer, CryptoError, CryptoProvider, DstuVerifyResult, SignCmsRequest, SignedCmsBytes,
+};
 
 const FN: &str = "4000000001";
 const PASSWORD: &str = "Kv1t-Pass-90417";
@@ -27,6 +33,8 @@ const SOMEONE_ELSE: &str = "3112407654";
 /// A key-only container (no certificate inside); its password.
 const KEY_ONLY_PFX: &[u8] = include_bytes!("../../prro_crypto/tests/fixtures/test_key40a0.pfx");
 const KEY_ONLY_PFX_PASSWORD: &str = "password";
+/// The key-only container's own certificate (valid until 2049-12-31; names no tax number).
+const KEY_ONLY_CERT: &[u8] = include_bytes!("../../prro_crypto/tests/fixtures/test_key40a0.cer");
 
 // ── keys ───────────────────────────────────────────────────────────────────────────────────
 
@@ -533,6 +541,93 @@ async fn a_key_without_its_certificate_a_dry_run_asks_no_ca_and_the_real_run_is_
         "nothing saved beside it"
     );
     assert_eq!(s.written().await, (vec![], 0));
+}
+
+/// A CA that answers every certificate request with `0` (the key's own certificate) — the same
+/// kind of stand-in `key_without_certificate.rs` uses; everything else it is asked fails the
+/// test.
+struct Ca(Vec<u8>);
+
+#[async_trait]
+impl CryptoProvider for Ca {
+    async fn sign_cms_detached(
+        &self,
+        _: SignCmsRequest<'_>,
+    ) -> Result<SignedCmsBytes, CryptoError> {
+        panic!("a registration must not sign")
+    }
+    async fn verify_dstu(
+        &self,
+        _: &[u8],
+        _: &[u8],
+        _: &[u8],
+    ) -> Result<DstuVerifyResult, CryptoError> {
+        panic!("a registration must not verify")
+    }
+    async fn unwrap_envelope(
+        &self,
+        _: &[u8],
+        _: &[u8],
+        _: &SigningSession,
+    ) -> Result<Vec<u8>, CryptoError> {
+        panic!("a registration must not decrypt")
+    }
+    async fn fetch_cert_by_ski(
+        &self,
+        _: &[String],
+        _: &[u8; 32],
+        _: Duration,
+    ) -> Result<CertDer, CryptoError> {
+        Ok(CertDer(self.0.clone()))
+    }
+}
+
+/// The real run of `add-operator --if-absent --outcome-codes` (the path `add_operator_outcome`)
+/// with a key file that carries no certificate: it is fetched from the CA, saved beside the key,
+/// and the cashier is registered with it. (The CA can be stood in only below the binary, which
+/// talks to the real CAs.)
+#[tokio::test]
+async fn a_key_without_its_certificate_gets_it_from_the_ca_and_the_cashier_is_registered() {
+    let s = Stand::new("test").await;
+    let key = s.key_file("cashier.pfx", KEY_ONLY_PFX);
+    let (main, secure) = Stand::pools(s.dir.path()).await;
+
+    let outcome = prro::admin::add_operator_outcome(
+        &main,
+        &secure,
+        &Ca(KEY_ONLY_CERT.to_vec()),
+        &prro::runtime::key_loader::JksOperatorKeyLoader,
+        prro::admin::AddOperatorInput {
+            operator_id: CASHIER.into(),
+            name: NAME.into(),
+            key_path: key.display().to_string(),
+            fiscal_number: FN.into(),
+            password: zeroize::Zeroizing::new(KEY_ONLY_PFX_PASSWORD.as_bytes().to_vec()),
+        },
+        chrono::Utc::now(),
+        None,
+        prro::admin::AddOperatorOptions {
+            if_absent: true,
+            ..Default::default()
+        },
+    )
+    .await;
+    secure.close().await;
+    main.close().await;
+
+    assert_eq!(
+        outcome.token_line(false),
+        "ADD_OPERATOR_OUTCOME REGISTERED valid_to=2049-12-31 certificate=fetched"
+    );
+    assert_eq!(
+        s.key_files(),
+        vec!["cashier.cer", "cashier.pfx"],
+        "the certificate is kept beside the key"
+    );
+    assert_eq!(
+        s.written().await,
+        (vec![(CASHIER.to_string(), key.display().to_string())], 2)
+    );
 }
 
 // ── the register ───────────────────────────────────────────────────────────────────────────

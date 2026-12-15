@@ -144,6 +144,59 @@ fn the_password_reaches_the_gateway_on_its_stdin_only() {
     }
 }
 
+/// The error path: the gateway says the key does not open with WebCheck's password. Neither the
+/// tool's output nor what the gateway was given outside its stdin carries a password (as
+/// typed or as stored) or a full tax number.
+#[test]
+fn a_key_that_does_not_open_shows_no_password_and_no_full_tax_number_anywhere() {
+    let pc = Pc::new();
+    pc.two_cashiers();
+    let answers = format!("{PETRO} 83 KEY_DOES_NOT_OPEN reason=WrongPassword\n");
+
+    let (out, calls) = tool(&pc, &answers, &[]);
+
+    let (stdout, stderr) = (text(&out.stdout), text(&out.stderr));
+    assert_eq!(out.status.code(), Some(0), "{stdout}{stderr}");
+    assert!(stdout.contains(&format!(
+        "  skipped       {PETRO_NAME} (…7654): key file exists, but the key does not open with \
+         the password WebCheck holds"
+    )));
+    assert_no_secrets(
+        &[("stdout", &stdout), ("stderr", &stderr)],
+        &[IVAN_PW, PETRO_PW],
+        &[IVAN, PETRO],
+    );
+    for call in &calls {
+        let outside_stdin = format!("{:?} {:?}", call.args, call.env);
+        assert_no_secrets(&[("argv/env", &outside_stdin)], &[IVAN_PW, PETRO_PW], &[]);
+    }
+}
+
+/// The real binary, a register whose database is not in WebCheck's DB folder: refused by its
+/// number, nothing else found there named, the gateway never asked.
+#[test]
+fn the_binary_refuses_a_missing_database_by_its_register_without_listing_the_folder() {
+    let pc = Pc::new();
+    write_register(
+        &pc.webcheck(),
+        WC_OTHER,
+        &[Row::new(OLENA_NAME, &pc.key("olena.jks"), OLENA_PW, OLENA)],
+    );
+
+    let (out, calls) = tool(&pc, "", &[]);
+
+    let (stdout, stderr) = (text(&out.stdout), text(&out.stderr));
+    assert_eq!(out.status.code(), Some(66), "{stdout}{stderr}");
+    assert!(
+        stderr.contains(&format!(
+            "prro-webcheck-import: WebCheck has no database of register {WC} in"
+        )),
+        "{stderr}"
+    );
+    assert!(!stderr.contains(WC_OTHER) && !stdout.contains(WC_OTHER));
+    assert!(calls.is_empty(), "the gateway is never asked");
+}
+
 #[test]
 fn a_dry_run_asks_the_gateway_for_a_dry_run() {
     let pc = Pc::new();

@@ -3,9 +3,9 @@
 //! nothing refused it). Where the key's certificate names its holder's tax number, the cashier
 //! is registered only under THAT number. ONE check (`cashier_keys::key_holder_is_cashier`,
 //! inside `admin::register_operator`), every entrance: the command line's
-//! `prro admin add-operator` (the real binary) and the admin page's "Додати касира" here; the
-//! WebCheck import in `webcheck_import.rs`
-//! (`a_key_whose_certificate_names_another_person_is_skipped`). A certificate that names no tax
+//! `prro admin add-operator` (the real binary) and the admin page's "Додати касира" here; a
+//! migration tool through add-operator's outcome (`add_operator_outcome.rs`,
+//! `a_key_issued_to_another_person_is_85_by_the_last_four_digits`). A certificate that names no tax
 //! number registers as before.
 //!
 //! Real JKS key containers built by the harness, opened by the service's own loader; real
