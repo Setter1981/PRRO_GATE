@@ -1021,15 +1021,21 @@ async fn a_reprinted_z_carries_its_figures_and_no_other_block_does() {
     post(&r, "", &service_in("in", 10_000)).await;
     let (_, xr) = get(&r, &format!("{p}?x=1")).await;
     assert_eq!(xr["print"]["kind"], "X_REPORT", "{xr}");
-    assert!(xr.get("z_report").is_none(), "an X report has no Z figures: {xr}");
+    assert!(
+        xr.get("z_report").is_none(),
+        "an X report has no Z figures: {xr}"
+    );
     let zed = post(&r, "?print=1", &z("z")).await;
-    let xml = zed["report_xml"].as_str().expect("the Z answer's report_xml");
+    let xml = zed["report_xml"]
+        .as_str()
+        .expect("the Z answer's report_xml");
     assert!(xml.contains(r#"<NC NI="1" NO="0""#), "{xml}");
     let z_number = zed["fiscal_id"].as_str().unwrap();
 
     // By the latest Z and by its number: the stored XML, the closed shift's drawer (60.00 cash
     // sale + 100.00 service deposit, the shift opened at 0) and the mode it was opened in.
-    let figures = json!({"report_xml": xml, "cash_in_safe_kop": 16_000, "opening_cash_mode": "RESET"});
+    let figures =
+        json!({"report_xml": xml, "cash_in_safe_kop": 16_000, "opening_cash_mode": "RESET"});
     for sel in ["last_z=1".to_string(), format!("number={z_number}")] {
         let (st, v) = get(&r, &format!("{p}?{sel}")).await;
         assert_eq!(st, StatusCode::OK, "{sel}: {v}");
@@ -1059,11 +1065,13 @@ async fn a_reprinted_z_carries_its_figures_and_no_other_block_does() {
     assert!(period.get("z_report").is_none(), "{period}");
 
     // The shift's own mode, and no drawer while its shift is not closed.
-    sqlx::query("UPDATE shifts SET opening_cash_mode = 'CARRY', state = 'CLOSING' WHERE fiscal_number = ?")
-        .bind(FN)
-        .execute(s.db())
-        .await
-        .unwrap();
+    sqlx::query(
+        "UPDATE shifts SET opening_cash_mode = 'CARRY', state = 'CLOSING' WHERE fiscal_number = ?",
+    )
+    .bind(FN)
+    .execute(s.db())
+    .await
+    .unwrap();
     let (_, v) = get(&r, &format!("{p}?number={z_number}")).await;
     assert_eq!(
         v["z_report"],

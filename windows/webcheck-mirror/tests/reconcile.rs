@@ -82,7 +82,13 @@ fn shift(day: &str, first_n: u64, receipts: &[String], z: &str) -> (Vec<String>,
     lines.push(call(&open_ts, n, "StatusBarXML", &[], &status("")));
     for (i, r) in receipts.iter().enumerate() {
         n += 1;
-        lines.push(call(&open_ts, n, "FiscalReceipt", &[r.clone()], "true"));
+        lines.push(call(
+            &open_ts,
+            n,
+            "FiscalReceipt",
+            std::slice::from_ref(r),
+            "true",
+        ));
         n += 1;
         lines.push(call(
             &open_ts,

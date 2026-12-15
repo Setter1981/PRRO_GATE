@@ -64,9 +64,7 @@ use crate::db::models::ids::{DriverId, RequestId};
 use crate::db::repositories::{fiscal_documents, node_state, offline_sessions};
 use crate::runtime::bindings::RegistryHandle;
 use crate::services::print_view::{NotPrintable, PrintViewError, Selector};
-use crate::services::printable::{
-    self, PrintBlock, PrintBlockError, PrintSource, ZReportFigures,
-};
+use crate::services::printable::{self, PrintBlock, PrintBlockError, PrintSource, ZReportFigures};
 
 use super::dto::{
     request_id_to_string, CanonicalCommand, CanonicalErrorResponse, OfflineSessionInfo,
@@ -636,7 +634,10 @@ async fn print_get(
 /// block's own number; `None` for any other block, and (with a warning) when they cannot be
 /// read — the block is answered all the same.
 async fn z_figures(state: &IngressState, print: &PrintBlock) -> Option<ZReportFigures> {
-    let number = print.fiscal_id.as_deref().filter(|_| print.kind == "Z_REPORT")?;
+    let number = print
+        .fiscal_id
+        .as_deref()
+        .filter(|_| print.kind == "Z_REPORT")?;
     match printable::z_report_figures(&state.main_pool, &state.listener_fn, number).await {
         Ok(figures) => figures,
         Err(e) => {
