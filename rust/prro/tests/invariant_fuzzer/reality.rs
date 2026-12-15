@@ -65,7 +65,7 @@ use crate::common::scripted_dps::{
 use crate::common::DetCrypto;
 use crate::interp::FuzzCtx;
 use crate::model::{ExpectedOutcome, RefModel};
-use crate::op::{DpsScript, Op};
+use crate::op::{Basket, DpsScript, Op};
 use crate::slice3::{self, S3Model, S3Op};
 
 /// The lane's cashiers: two senior, two ordinary. Every register knows all four (an `operators`
@@ -96,6 +96,15 @@ pub fn register_fn(r: usize) -> String {
 
 /// Offline codes each register starts with: two sessions' worth for a short case.
 pub const REALITY_CODES: i64 = 12;
+
+/// Print oracle (2026-12-15) — what register `r`'s sales / returns carry: register 0 the untaxed
+/// line, register 1 the excise group «ГБ» (the rehearsal's), register 2 the mixed basket («ГА»
+/// VAT + excise, «ДБ» 7.5 %, «Ж» no VAT), register 3 «Ж» alone. A property of the register, not a
+/// step: the lane's alphabet and its corpus stay as they are, and every case with a sale on
+/// registers 1 / 2 puts taxed `<TXS>` rows (`DTI` / `DTO`) into its Z and X.
+pub fn basket_of(r: usize) -> Basket {
+    [Basket::Plain, Basket::Excise, Basket::Mixed, Basket::NoVat][r % 4]
+}
 
 /// KNOWN DEFECT (E40, 2026-12-13; operator decision: fixed after the pilot). The drain signs an
 /// offline session's END with the register's PRIMARY key (`backlog_drain.rs` — the drain's signing

@@ -712,6 +712,9 @@ impl RefModel {
             // the un-halted node — the second half of the BRICK property) or a Refused completion
             // (origin cross-check / no hold), and returns `Release(Some|None)` for the release oracle.
             Op::OperatorComplete(kind) => self.apply_operator_complete(*kind),
+            // Print oracle — a basket change touches no ledger state: what the later receipts
+            // carry is their tax groups, and every basket totals `CASH_AMOUNT_KOP` in cash.
+            Op::Basket(_) => ExpectedOutcome::NoMutation,
         }
     }
 

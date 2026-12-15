@@ -11,7 +11,9 @@
 
 use proptest::prelude::*;
 
-use crate::op::{DpsScript, L5Kind, Op, OperatorResolutionKind, PeerTruth, ReplenishLeaf, Stage};
+use crate::op::{
+    Basket, DpsScript, L5Kind, Op, OperatorResolutionKind, PeerTruth, ReplenishLeaf, Stage,
+};
 
 /// The result-able wire-response shapes for a wire op.  `timeout_at_call` is
 /// intentionally EXCLUDED — the timeout SCENARIO is realized via `Crash`
@@ -205,6 +207,17 @@ pub fn op() -> impl Strategy<Value = Op> {
         // precedes the pop), so the choice cannot ride on the script and gets its own dimension.
         // The plain `Crash(Send)` above stays — it is the "nobody can say" case, and both are real.
         prop_oneof![Just(PeerTruth::Took), Just(PeerTruth::NotTook)].prop_map(Op::CrashSend),
+        // Print oracle — APPENDED LAST (corpus-index preservation). The receipts after it carry
+        // tax groups (an excise group, a no-VAT group, both with a VAT + excise group), so the Z
+        // and X reports have `<TXS>` rows with `DTI` / `DTO` for the print oracle to hold the
+        // printed reports against. `Plain` switches back to the untaxed line.
+        prop_oneof![
+            Just(Basket::Excise),
+            Just(Basket::NoVat),
+            Just(Basket::Mixed),
+            Just(Basket::Plain),
+        ]
+        .prop_map(Op::Basket),
     ]
 }
 

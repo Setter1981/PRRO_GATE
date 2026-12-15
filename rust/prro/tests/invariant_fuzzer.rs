@@ -46,6 +46,10 @@ mod slice3;
 // cashiers, closed-shift starts (audit 2026-12-13, slice items 4 and 5(a)).
 #[path = "invariant_fuzzer/reality.rs"]
 mod reality;
+// The print oracle (2026-12-15): every issued document, the X of the open shift and the period
+// report, printed through the reprint route's builder, against the signed XML.
+#[path = "invariant_fuzzer/print_oracle.rs"]
+mod print_oracle;
 
 use slice3::S3Op;
 
@@ -5770,6 +5774,7 @@ async fn run_harness_s3(
     if let Err(d) = oracle::check_ledger_identities(&ctx.pool, ctx.fn_id(), i64::MAX).await {
         panic!("terminal ledger identities: {}", d.0);
     }
+    terminal_print_check(&ctx).await;
     // U3: hand the ctx back so directed pins can inspect the settled ledger
     // (e.g. the dead-until-reboot doc-count pin) — the capstones ignore it.
     ctx
@@ -5929,6 +5934,7 @@ async fn run_harness_multi_s3(
         if let Err(d) = oracle::check_ledger_identities(&ctx.pool, ctx.fn_id(), i64::MAX).await {
             panic!("terminal ledger identities: {}", d.0);
         }
+        terminal_print_check(ctx).await;
     }
     pairs.into_iter().map(|(ctx, _)| ctx).collect()
 }
@@ -6079,7 +6085,22 @@ async fn ext_step_checked(
     if let Err(d) = oracle::check_ledger_identities(&ctx.pool, ctx.fn_id(), next_lnd_before).await {
         panic!("ledger identities after {step:?}: {}", d.0);
     }
+    if let Err(d) =
+        print_oracle::check_after_step(&ctx.pool, &ctx.pool_secure, ctx.fn_id(), next_lnd_before)
+            .await
+    {
+        panic!("print = signed after {step:?}: {}", d.0);
+    }
     class
+}
+
+/// The print oracle at a lane's terminal: every document of the register, the X of its open
+/// shift and its period report, printed through the reprint route's builder, against the signed
+/// XML (`print_oracle::check_all`) — after the settle, so what the recovery issued is held too.
+async fn terminal_print_check(ctx: &interp::FuzzCtx) {
+    if let Err(d) = print_oracle::check_all(&ctx.pool, &ctx.pool_secure, ctx.fn_id()).await {
+        panic!("terminal print = signed: {}", d.0);
+    }
 }
 
 /// Fuzzer slice 3 — a NEW op's step: predict, run, compare, then the per-op oracle stack every
@@ -6454,6 +6475,15 @@ async fn harness_step(
     // FIRST, before the differential: a regression it catches is reported as itself.
     if let Err(d) = oracle::check_ledger_identities(&ctx.pool, ctx.fn_id(), next_lnd_before).await {
         panic!("ledger identities after {op:?}: {}", d.0);
+    }
+    // The print oracle (model-free, like the identities above): every document this op minted,
+    // printed through the reprint route's builder, against its signed XML; the X of the open
+    // shift against the Z the signer would build from the same body.
+    if let Err(d) =
+        print_oracle::check_after_step(&ctx.pool, &ctx.pool_secure, ctx.fn_id(), next_lnd_before)
+            .await
+    {
+        panic!("print = signed after {op:?}: {}", d.0);
     }
     // O2: an Offline-node Crash that never reached the wire COMPLETES as a real
     // offline sell (RealOutcome::Doc) — a DETERMINISTIC mutation, not a fault.
@@ -10671,6 +10701,8 @@ async fn reality_fixture(
         let fn_id = reality::register_fn(r);
         let primary = reality::primary_of(r);
         ctx.set_register_keys(std::sync::Arc::clone(&registry));
+        // Print oracle — what the register's sales / returns carry (`reality::basket_of`).
+        ctx.set_basket(reality::basket_of(r)).await;
         if let Some(opener) = start {
             reality::seed_opener(&ctx, opener).await;
             world.take(r, reality::DocKind::ShiftOpen, opener);
@@ -10773,6 +10805,7 @@ async fn run_reality(case: &reality::RealityCase, n: usize) -> RealityRun {
         {
             panic!("terminal ledger identities: {}", d.0);
         }
+        terminal_print_check(&reg.ctx).await;
     }
     RealityRun {
         regs,
@@ -11328,4 +11361,170 @@ fn reality_a_seniors_z_closes_another_cashiers_shift_and_a_plain_cashiers_is_ref
         assert_eq!(types, vec!["SELL", "Z_REPORT"]);
         assert_eq!(run.regs[0].ctx.read_shift_state().await, ShiftState::Closed);
     });
+}
+
+// ── Print oracle (2026-12-15) — what is printed equals what was signed ──────────────────────────
+
+/// The signed bytes (`PAYLOAD_XML`, as text) of every `doc_type` document of the register, in
+/// `lnd` order.
+async fn signed_xml_of(ctx: &interp::FuzzCtx, doc_type: &str) -> Vec<String> {
+    let rows: Vec<Vec<u8>> = sqlx::query_scalar(
+        "SELECT df.content FROM fiscal_documents fd \
+         JOIN document_files df ON df.document_id = fd.document_id AND df.kind = 'PAYLOAD_XML' \
+         WHERE fd.fiscal_number = ? AND fd.doc_type = ? ORDER BY fd.lnd",
+    )
+    .bind(ctx.fn_id())
+    .bind(doc_type)
+    .fetch_all(&ctx.pool)
+    .await
+    .unwrap();
+    rows.iter()
+        .map(|b| prro::xml::cp1251::decode(b).expect("cp1251"))
+        .collect()
+}
+
+/// The rehearsal's shift (2026-12-15), online: an excise sale («ГБ»), a mixed sale («ГА» VAT +
+/// excise, «ДБ» 7.5 %, «Ж» no VAT), an excise return, an X, the Z — every step under the full
+/// harness, the print oracle with it (after each step: the documents it minted and the open
+/// shift's X; at the end: every document, the X, the period report). Not vacuous: the Z signed a
+/// `DTI` and a `DTO`, so printed excise rows were held against signed ones in both directions.
+/// RED on the printing before the fix (`ПОДАТОК` without the excise, no excise row).
+#[test]
+fn print_oracle_holds_an_online_excise_shift() {
+    use op::Basket;
+    let ops = vec![
+        Op::Basket(Basket::Excise),
+        Op::OnlineSell(DpsScript::ack_path()),
+        Op::Basket(Basket::Mixed),
+        Op::OnlineSell(DpsScript::ack_path()),
+        Op::Basket(Basket::Excise),
+        Op::OnlineReturn(DpsScript::ack_path()),
+        Op::XReport,
+        Op::OnlineZReport(DpsScript::ack_path()),
+    ];
+    s3_rt().block_on(async {
+        let ctx = run_harness(
+            &ops,
+            interp::FuzzCtx::new_online_open_shift().await,
+            RefModel::new_online_open_shift(),
+        )
+        .await;
+        let z = signed_xml_of(&ctx, "Z_REPORT").await;
+        assert_eq!(z.len(), 1, "one Z: {z:?}");
+        assert!(
+            z[0].contains(" DTI=\"") && z[0].contains(" DTO=\""),
+            "the Z must sign the excise of both directions, or the oracle compared nothing: {}",
+            z[0]
+        );
+        assert_eq!(ctx.read_shift_state().await, ShiftState::Closed);
+    });
+}
+
+/// The same shift issued OFFLINE (BEGIN, the receipts and the Z at `OFFLINE_LOCAL_ACK`, printed
+/// with their offline numbers — the signed `<MAC ID>`), then the drain (the END, every document
+/// to `ACK`): printed against signed before and after the drain.
+#[test]
+fn print_oracle_holds_an_offline_excise_shift_through_its_drain() {
+    use op::Basket;
+    let ops = vec![
+        Op::Basket(Basket::Excise),
+        Op::OfflineSell,
+        Op::Basket(Basket::Mixed),
+        Op::OfflineSell,
+        Op::Basket(Basket::Excise),
+        Op::OfflineReturn,
+        Op::XReport,
+        Op::OfflineZReport,
+        Op::GoOnline(DpsScript::ack_path()),
+    ];
+    s3_rt().block_on(async {
+        let ctx = run_harness(
+            &ops,
+            interp::FuzzCtx::new_offline_open_shift(8).await,
+            RefModel::new_offline_open_shift(8),
+        )
+        .await;
+        let z = signed_xml_of(&ctx, "Z_REPORT").await;
+        assert_eq!(z.len(), 1, "one Z: {z:?}");
+        assert!(
+            z[0].contains(" DTI=\"") && z[0].contains(" DTO=\"") && z[0].contains("<MAC ID='"),
+            "an offline Z signing the excise of both directions: {}",
+            z[0]
+        );
+        assert_eq!(ctx.read_shift_state().await, ShiftState::Closed);
+        assert_eq!(ctx.read_node_mode().await, NodeMode::Online);
+    });
+}
+
+/// The reality lane's registers carry their baskets (`reality::basket_of`): register 1 sells «ГБ»,
+/// register 2 the mixed basket and takes one back; both Z sign excise, and every register's paper
+/// is held against it (the lane's terminal print check).
+#[test]
+fn reality_taxed_registers_print_what_they_signed() {
+    use reality::{RKind, Who};
+    s3_rt().block_on(async {
+        let case = (
+            vec![Some(0), Some(1), Some(2)],
+            vec![
+                rdoc(1, RKind::Sell, Who::Opener),
+                rdoc(2, RKind::Sell, Who::Opener),
+                rdoc(2, RKind::Return, Who::Opener),
+                rdoc(1, RKind::Z, Who::Opener),
+                rdoc(2, RKind::Z, Who::Opener),
+            ],
+        );
+        let run = run_reality(&case, 3).await;
+        assert!(run.refusals.is_empty(), "{:?}", run.refusals);
+        let z1 = signed_xml_of(&run.regs[1].ctx, "Z_REPORT").await;
+        let z2 = signed_xml_of(&run.regs[2].ctx, "Z_REPORT").await;
+        assert!(
+            z1.len() == 1 && z1[0].contains(" DTI=\""),
+            "register 1's Z signs its excise: {z1:?}"
+        );
+        assert!(
+            z2.len() == 1 && z2[0].contains(" DTI=\"") && z2[0].contains(" DTO=\""),
+            "register 2's Z signs the excise of both directions: {z2:?}"
+        );
+    });
+}
+
+/// The generator emits every basket, and taxed receipts really follow one (a basket with no
+/// receipt after it changes nothing the print oracle sees). Density floors well under the
+/// expected values (≈ 75 per basket, ≈ 50 sequences with a taxed receipt over 2000 sequences).
+#[test]
+fn generator_emits_every_basket_and_taxed_receipts_after_one() {
+    use op::Basket;
+    let mut runner = TestRunner::deterministic();
+    let strat = strategy::op_sequence();
+    let mut seen: std::collections::BTreeMap<String, usize> = Default::default();
+    let mut taxed_receipt_seqs = 0usize;
+    for _ in 0..2000 {
+        let seq = strat.new_tree(&mut runner).unwrap().current();
+        let mut taxed = false;
+        let mut counted = false;
+        for op in &seq {
+            match op {
+                Op::Basket(b) => {
+                    *seen.entry(format!("{b:?}")).or_default() += 1;
+                    taxed = *b != Basket::Plain;
+                }
+                Op::OnlineSell(_) | Op::OfflineSell | Op::OnlineReturn(_) | Op::OfflineReturn
+                    if taxed && !counted =>
+                {
+                    taxed_receipt_seqs += 1;
+                    counted = true;
+                }
+                _ => {}
+            }
+        }
+    }
+    for b in ["Plain", "Excise", "NoVat", "Mixed"] {
+        let n = seen.get(b).copied().unwrap_or(0);
+        assert!(n >= 30, "basket {b} under-emitted: {n} over 2000 seqs ({seen:?})");
+    }
+    assert!(
+        taxed_receipt_seqs >= 20,
+        "taxed receipts are too rare for the print oracle to see an excise row: \
+         {taxed_receipt_seqs} sequences of 2000"
+    );
 }
