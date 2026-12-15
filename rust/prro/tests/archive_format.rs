@@ -266,6 +266,11 @@ fn flipped_bits_never_panic_and_never_change_what_is_read() {
             }
         }
     }
+    println!(
+        "TRACE {} flips over {} bytes: refused {refused}, read unchanged {same}",
+        refused + same,
+        file.len()
+    );
     assert!(refused > same, "refused {refused}, read unchanged {same}");
 }
 
