@@ -41,7 +41,7 @@
 use crate::db::models::enums::DocType;
 use crate::db::models::ids::{CashierId, CashierIdError};
 use crate::runtime::ingress::seam::OfflineIssue;
-use crate::services::printable::PrintBlock;
+use crate::services::printable::{PrintBlock, ZReportFigures};
 use crate::services::write_path::types::CanonicalFiscalCommand;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -201,6 +201,10 @@ pub struct PrintResponse {
     pub ok: bool,
     pub schema_version: String,
     pub print: PrintBlock,
+    /// Only when the document printed is a Z report: its figures in machine-readable form
+    /// (`printable::z_report_figures`). No field otherwise — additive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub z_report: Option<ZReportFigures>,
 }
 
 /// The receipt's identity as every answer states it — `(fiscal_id, fiscal_ts,
