@@ -252,6 +252,9 @@ async fn the_z_reports_of_the_period_are_summed_by_what_each_of_them_reports() {
         smo,
         txi,
         txo,
+        // No excise rate in these groups: each Z's excise (`DTI` / `DTO`) is 0.
+        dti: Some(0),
+        dto: Some(0),
     };
     assert_eq!(
         report.tax_summaries,
@@ -349,6 +352,112 @@ async fn a_tax_group_whose_rate_changed_is_two_rows() {
             ("14.00", "5.00", 200),
             ("20.00", "0.00", 100)
         ]
+    );
+}
+
+/// A Z of «ГБ» (group 5: VAT 0 %, excise 5 % inside the price), as the converter stores it.
+fn excise_z(smi: i64, smo: i64, dtpr: &str) -> Value {
+    json!({
+        "payments": [{"name": "Готівка", "sum_in_kop": smi, "sum_out_kop": smo, "type_code": "0"}],
+        "tax_summaries": [{"tx": 5, "tx_short_form": false, "txpr": "0.00", "txal": 2, "txty": 0,
+                           "dtpr": dtpr, "smi": smi, "smo": smo, "txi": 0, "txo": 0}],
+        "sell_count": 1,
+        "return_count": u32::from(smo != 0),
+    })
+}
+
+/// `DTI` / `DTO` of the `<TXS TX="5">` row of the Z the SIGNER builds from `body` (its own
+/// parse and builder); 0 when not written (the protocol leaves a zero out).
+fn signed_excise(body: &Value) -> (i64, i64) {
+    let xml = prro::services::write_path::stage_sign::z_report_xml_from_json_for_testing(
+        prro::xml::DocumentHeader::with_defaults(FN, "12345678", 1, "20261201100000", ""),
+        1,
+        &body.to_string(),
+    )
+    .expect("the signer builds the Z");
+    let xml: String = xml.iter().map(|&b| b as char).collect();
+    let row = xml
+        .split("<TXS ")
+        .nth(1)
+        .and_then(|s| s.split('>').next())
+        .expect("the <TXS> row")
+        .to_string();
+    let attr = |name: &str| {
+        row.split(' ')
+            .find_map(|a| a.strip_prefix(&format!("{name}=\"")))
+            .map_or(0, |v| v.trim_end_matches('"').parse().expect("a number"))
+    };
+    (attr("DTI"), attr("DTO"))
+}
+
+/// The period's excise of a group is the sum of what each Z carried (`DTI` / `DTO` of each
+/// signed Z), as its VAT is the sum of each Z's — not the excise of the summed turnover, which
+/// rounds otherwise (5 % inside 2.00 is 0.10 per Z; inside 4.00 it is 0.19).
+#[tokio::test]
+async fn the_excise_of_the_period_is_the_sum_of_each_z_s() {
+    let (_dir, pool, shift) = pool().await;
+    let (first, second) = (excise_z(200, 100, "5.00"), excise_z(200, 0, "5.00"));
+    store(
+        &pool,
+        shift,
+        FN,
+        Doc::z(1, "2026-12-01T10:00:00Z", first.clone()),
+    )
+    .await;
+    store(
+        &pool,
+        shift,
+        FN,
+        Doc::z(2, "2026-12-02T10:00:00Z", second.clone()),
+    )
+    .await;
+
+    let report = period_report(&pool, FN, day("2026-12-01"), day("2026-12-02"))
+        .await
+        .expect("report");
+
+    let (a, b) = (signed_excise(&first), signed_excise(&second));
+    assert_eq!((a, b), ((10, 5), (10, 0)), "the fixture");
+    assert_eq!(
+        signed_excise(&excise_z(400, 100, "5.00")),
+        (19, 5),
+        "the fixture tells the two rules apart"
+    );
+    let t = &report.tax_summaries[..];
+    assert_eq!(t.len(), 1, "one group, one rate: one row");
+    assert_eq!((t[0].smi, t[0].smo), (400, 100));
+    assert_eq!((t[0].dti, t[0].dto), (Some(a.0 + b.0), Some(a.1 + b.1)));
+}
+
+/// A Z whose excise cannot be computed from its rates (a hand-made body — the signer could not
+/// have built it) does not fail the period report: its row says so (`None`), and only printing
+/// that row refuses. Another row of the period keeps its excise.
+#[tokio::test]
+async fn an_excise_that_cannot_be_computed_is_none_not_a_number_and_not_a_failure() {
+    let (_dir, pool, shift) = pool().await;
+    let (good, bad) = (excise_z(200, 0, "5.00"), excise_z(300, 0, ""));
+    store(
+        &pool,
+        shift,
+        FN,
+        Doc::z(1, "2026-12-01T10:00:00Z", good.clone()),
+    )
+    .await;
+    store(&pool, shift, FN, Doc::z(2, "2026-12-01T11:00:00Z", bad)).await;
+
+    let report = period_report(&pool, FN, day("2026-12-01"), day("2026-12-01"))
+        .await
+        .expect("the period report itself does not need the excise");
+
+    let rows: Vec<(&str, i64, Option<i64>, Option<i64>)> = report
+        .tax_summaries
+        .iter()
+        .map(|t| (t.dtpr.as_str(), t.smi, t.dti, t.dto))
+        .collect();
+    let (dti, dto) = signed_excise(&good);
+    assert_eq!(
+        rows,
+        vec![("", 300, None, None), ("5.00", 200, Some(dti), Some(dto))]
     );
 }
 

@@ -576,22 +576,56 @@ async fn every_issued_kind_is_printable_from_the_ledger_through_every_selector()
     let returns = report.returns.as_ref().expect("the shift had a return");
     assert_eq!(returns.total_kop, sum_out);
     assert_eq!(returns.receipt_count, Some(agg.return_count));
-    let sales_tax: Vec<(i64, i64)> = report
+    // The VAT rows, then the excise rows (group ГА: excise 5 %) with the excise the signed Z
+    // carries (`DTI`, the aggregate's `dti`); `ПОДАТОК` counts both.
+    let sales_tax: Vec<(bool, i64, i64)> = report
         .sales
         .taxes
         .iter()
-        .map(|t| (t.turnover_kop, t.tax_kop))
+        .map(|t| (t.kind == TaxKind::Vat, t.turnover_kop, t.tax_kop))
         .collect();
-    let agg_sales_tax: Vec<(i64, i64)> = agg
+    let sold: Vec<_> = agg
         .tax_summaries
         .iter()
         .filter(|t| t.smi != 0 || t.txi != 0)
-        .map(|t| (t.smi, t.txi))
+        .collect();
+    let agg_sales_tax: Vec<(bool, i64, i64)> = sold
+        .iter()
+        .map(|t| (true, t.smi, t.txi))
+        .chain(
+            sold.iter()
+                .filter(|t| t.dti != Some(0))
+                .map(|t| (false, t.smi, t.dti.expect("the excise of the aggregate"))),
+        )
         .collect();
     assert_eq!(sales_tax, agg_sales_tax);
     assert_eq!(
+        sales_tax.iter().filter(|t| !t.0).count(),
+        1,
+        "one excise row: ГА"
+    );
+    assert_eq!(
         report.sales.tax_total_kop,
-        agg.tax_summaries.iter().map(|t| t.txi).sum::<i64>()
+        agg.tax_summaries
+            .iter()
+            .map(|t| t.txi + t.dti.expect("the excise of the aggregate"))
+            .sum::<i64>()
+    );
+    // The printed excise is the one the Z signed through the write path carries.
+    let z_xml: String = signed_payload_xml(&s, &z_row)
+        .await
+        .iter()
+        .map(|&b| b as char)
+        .collect();
+    let printed_excise = report
+        .sales
+        .taxes
+        .iter()
+        .find(|t| t.kind != TaxKind::Vat)
+        .expect("the excise row");
+    assert!(
+        z_xml.contains(&format!("<TXS DTI=\"{}\" ", printed_excise.tax_kop)),
+        "the signed Z's DTI (its first attribute when written): {z_xml}"
     );
     let agg_service: (i64, i64) = agg
         .service_cash
