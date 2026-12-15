@@ -307,3 +307,34 @@ Heartbeat (2026-12-11, Linux):
   recorded with its location.
 - **Not verified:** on Windows (CI runs the tests there too, but a reader holding the file
   without delete sharing has not been tried); `--follow` writing it for hours.
+
+Shift reconciliation, `reconcile` (2026-12-15, Linux, on the build server):
+
+- 10 tests on invented recordings, journals and Z reports (`tests/reconcile.rs`): both sides
+  agree → `EQUAL`, line by line; a receipt missing on the gateway → the five lines it moves,
+  `DIFFERS (5 lines)`; WebCheck's zero «Б» row of «ГБ» and the card's code 2 against 1 →
+  allowed, `EQUAL`; a zero row no composite explains and another code → differences; a carried
+  drawer → not compared, `EQUAL`; two shifts of a day and one of the day before → a table each,
+  each with its own gateway Z, `--date` and `--last`; a shift still open → one line, the
+  gateway not asked; what cannot be compared (the add-in, no status read, an X in between, not
+  sent, refused, the gateway's 404) is said; privacy — a recording with goods, a cashier's name
+  and tax numbers, a terminal's card number, and a refusal message naming the goods and the
+  cashier → none of them in any report; the binary against a stand-in reprint route (the
+  number URL-escaped, `--gateway-map`, an absent gateway, wrong use). And 6 unit tests (sums
+  in hryvnias and in kopecks, refusals by name never by value, merged rows, WebCheck's drawer,
+  the URL, dates).
+- Teeth seen: eight deliberate breakages — rule (а) off, rule (б) off, payment forms matched
+  in case, rule (в) off, a refusal's message printed, the gateway's Z taken as the journal's
+  last, an open shift dropped, counts never differing — each turned its test red; restored,
+  green.
+- The gateway's `z_report` (`rust/prro/tests/print_block.rs`, the real router over a stand):
+  a Z by `last_z=1` and by its number carries its stored XML, its shift's closing drawer and
+  `RESET`; an X report, a sale, the latest receipt, the period report carry none; a shift not
+  closed → `null`; `CARRY` read off the shift. Four breakages each turned it red.
+- **Not verified:** a real recording — that 1C's `StatusBarXML` after a real accepted
+  `ReportZ` carries the Z as `ReportXZ` builds it (no Z WebCheck accepted has been recorded:
+  WebCheck on the stand cannot reach the DPS demo server); a real Z's number formats
+  (`All.Bablo` under that PC's regional settings: a group separator other than a space makes
+  the Z unreadable, which the report says, it does not guess); `reconcile.cmd` /
+  `rehearsal.ps1 -Action Reconcile` on Windows (not run: no Windows here); the Ukrainian text
+  in a Windows console.

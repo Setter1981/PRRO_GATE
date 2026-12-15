@@ -771,13 +771,9 @@ fn the_report_carries_numbers_only_and_none_of_the_recording_s_people_goods_or_t
         reports.push(report);
     }
     let mut nothing = Gateway::default();
-    let report = reconcile(&files, &refused, &pair(), &Day::Last, &mut nothing).unwrap();
-    assert!(
-        report.contains("  Не звірено: шлюз цього Z не видав (Z_REFUSED)\n"),
-        "{report}"
-    );
-    reports.push(report);
-    for report in reports {
+    let refusal = reconcile(&files, &refused, &pair(), &Day::Last, &mut nothing).unwrap();
+    reports.push(refusal.clone());
+    for report in &reports {
         for private in GOODS.iter().copied().chain([
             CASHIER_NAME,
             "Петренко",
@@ -793,6 +789,10 @@ fn the_report_carries_numbers_only_and_none_of_the_recording_s_people_goods_or_t
             );
         }
     }
+    assert!(
+        refusal.contains("  Не звірено: шлюз цього Z не видав (Z_REFUSED)\n"),
+        "{refusal}"
+    );
 }
 
 // ── the program, against a stand-in reprint route ───────────────────────────
