@@ -2201,8 +2201,9 @@ impl Stand {
 /// A register with a VAT payer number: its documents carry EITHER number in `<DAT TN>` (the
 /// gateway's own carry the VAT number since the header follows `header_tn`; WebCheck's always
 /// did) — a latest document naming either is its taxpayer's, nothing noted, the dry run's line
-/// names the number it matched. A third number is still noted, with both configured numbers; a
-/// blank VAT number counts as none; the register's number check (S4) names both numbers too.
+/// names the number it matched. A third number is still noted, with both configured numbers;
+/// without a VAT number the tax number alone counts (as before); the register's number check
+/// (S4) names both numbers too.
 #[tokio::test]
 async fn a_tip_carrying_either_of_the_registers_numbers_is_its_taxpayers() {
     let vat = "123456789012";
@@ -2239,9 +2240,9 @@ async fn a_tip_carrying_either_of_the_registers_numbers_is_its_taxpayers() {
     );
     assert_eq!(noted, Some((Some(third.to_string()), both.clone())));
 
-    // A blank VAT number is none: the VAT-carrying document is noted against the tax number.
+    // The VAT number taken away: the VAT-carrying document is noted against the tax number.
     let stand = register_with_history(&other_doc(FN, vat, 17, "<C T='0'></C>")).await;
-    stand.set_vat(Some("  ")).await;
+    stand.set_vat(None).await;
     let (_, noted) = stand.taxpayer_seen().await;
     assert_eq!(noted, Some((Some(vat.to_string()), TN.to_string())));
 

@@ -177,16 +177,12 @@ pub struct AdoptOptions {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TaxNumbers<'a> {
     pub tax_number: &'a str,
-    /// `None`, or blank — the register has none (read as `header_tn` reads it).
+    /// `None` — the register has none (the column holds NULL or 12 digits: its CHECK in
+    /// `001_baseline.sql`).
     pub vat_payer_inn: Option<&'a str>,
 }
 
 impl<'a> TaxNumbers<'a> {
-    /// The VAT payer number, when the register has one (a blank one counts as none).
-    fn vat(&self) -> Option<&'a str> {
-        self.vat_payer_inn.map(str::trim).filter(|v| !v.is_empty())
-    }
-
     /// The configured number a document's `TN` digits name — the tax number, or the VAT payer
     /// number — compared on digits; `None` when they name neither (or the field is missing).
     fn named_by(&self, tn_digits: Option<&str>) -> Option<&'a str> {
@@ -195,12 +191,12 @@ impl<'a> TaxNumbers<'a> {
         if found == digits(self.tax_number) {
             return Some(self.tax_number);
         }
-        self.vat().filter(|vat| found == digits(vat))
+        self.vat_payer_inn.filter(|vat| found == digits(vat))
     }
 
     /// The numbers as echoed, bounded: the tax number, or `<tax number> or <VAT number>`.
     fn shown(&self) -> String {
-        match self.vat() {
+        match self.vat_payer_inn {
             Some(vat) => format!(
                 "{} or {}",
                 bounded_number(self.tax_number),
