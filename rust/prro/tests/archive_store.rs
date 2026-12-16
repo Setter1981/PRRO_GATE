@@ -597,9 +597,18 @@ async fn one_fiscal_number_on_two_documents_in_a_file_is_refused() {
     let main = main_pool(&env).await;
     let mut records = history().records;
     records[2].fiscal_id = records[1].fiscal_id.clone();
+    let id = records[1].fiscal_id.clone().unwrap();
     let file = Fixture::of(records).write(&env.root, "dup.gz");
     let report = run(&env, &main, &file).await;
     assert_eq!(refused(&report), "DUPLICATE_FISCAL_ID_IN_FILE");
+    // The fiscal number is shown, as given (printable, bounded).
+    match &report.outcome {
+        Outcome::Refused(r) => assert_eq!(
+            r.detail,
+            format!("fiscal number {id} names two different documents (lines 3 and 4)")
+        ),
+        other => panic!("{other:?}"),
+    }
     assert_refused_and_nothing_archived(&env, &main, &report).await;
 }
 
