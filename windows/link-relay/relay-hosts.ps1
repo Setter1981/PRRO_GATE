@@ -54,6 +54,14 @@ $lines = @($text -split "`r?`n")
 # Exactly that line: same letters, same case, nothing before or after it.
 $present = @($lines | Where-Object { $_ -ceq $Line }).Count -gt 0
 
+# A hosts file marked read-only refuses the write even to an administrator: take the mark off
+# for the write and put it back after (also when the write fails).
+$wasReadOnly = (Test-Path -LiteralPath $HostsFile) -and (Get-Item -LiteralPath $HostsFile -Force).IsReadOnly
+if ($wasReadOnly) {
+    Set-ItemProperty -LiteralPath $HostsFile -Name IsReadOnly -Value $false
+    Write-Host 'The hosts file was marked read-only: the mark is taken off for this change and put back after.'
+}
+try {
 if ($Action -eq 'On') {
     if ($present) {
         Write-Host "Already there: $Line"
@@ -71,6 +79,9 @@ if ($Action -eq 'On') {
         [IO.File]::WriteAllText($HostsFile, $kept, $Latin1)
         Write-Host "Removed from ${HostsFile}: $Line"
     }
+}
+} finally {
+    if ($wasReadOnly) { Set-ItemProperty -LiteralPath $HostsFile -Name IsReadOnly -Value $true }
 }
 
 ipconfig /flushdns | Out-Null
