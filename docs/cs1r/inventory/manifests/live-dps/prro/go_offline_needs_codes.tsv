@@ -1,3 +1,5 @@
 live-dps	prro	prro::go_offline_needs_codes	the_admin_page_refuses_go_offline_with_no_offline_code	false
 live-dps	prro	prro::go_offline_needs_codes	the_command_line_refuses_go_offline_with_no_offline_code	false
 live-dps	prro	prro::go_offline_needs_codes	the_library_door_is_unchanged	false
+live-dps	prro	prro::go_offline_needs_codes	with_no_code_a_register_not_online_is_still_refused_for_its_mode	false
+live-dps	prro	prro::go_offline_needs_codes	with_no_code_an_empty_reason_is_still_refused_for_the_reason	false
