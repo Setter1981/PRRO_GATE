@@ -1,0 +1,239 @@
+//! One connection's reads → its frames, with the emulator's own codec
+//! (`maria304_driver::wire::decode_frame`).
+//!
+//! The two directions are put back together from the reads in `n` order and cut into frames
+//! `0xFD <payload> <len> 0xFE [crc16 LE]`. Whether a frame carries a CRC is not in the frame:
+//! CRC is on after `CSIN1`. As the tap's own reader (`maria304-tap frames`) does, a frame is
+//! judged by its two next bytes: when they make the CRC check out they are its CRC and that
+//! direction is known to use CRC from then on (1C's also from the frame after its `CSIN1`); in a
+//! direction known to use CRC two bytes that do not check out are a BAD CRC — or, after a `UPAS`
+//! or `SVSL` whose password the tap hid, a HIDDEN one (the tap also hides the two bytes after
+//! such a frame). Bytes outside any frame are skipped and counted.
+//!
+//! A connection still open in the spool is cut only as far as its reads are complete: up to the
+//! first missing `n` (a line still on its way to the file), and not into a frame whose CRC may
+//! still come. A closed connection is cut whole; a hole in its reads (records the tap dropped)
+//! restarts both streams after it.
+
+use maria304_driver::wire::codec::START;
+use maria304_driver::wire::{decode_frame, FrameError};
+
+use crate::spool::{Connection, Dir, Read};
+
+/// What the CRC of a frame says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Crc {
+    Ok,
+    Bad,
+    /// The frame carries none.
+    None,
+    /// A login frame whose password the tap hid: its CRC cannot check out.
+    Hidden,
+}
+
+/// One frame, in the order the connection's reads give.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WireFrame {
+    pub dir: Dir,
+    /// The payload, CP866-decoded: the 4-character command, then its parameters.
+    pub text: String,
+    /// The read that completed the frame.
+    pub n: u64,
+    /// Its spool time.
+    pub ts: String,
+    pub crc: Crc,
+}
+
+/// A connection, cut.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Assembled {
+    pub frames: Vec<WireFrame>,
+    /// Bytes outside any frame.
+    pub junk_bytes: u64,
+    /// Frames cut short by the end of the connection or by a hole.
+    pub truncated: u64,
+    /// Holes in a closed connection's reads.
+    pub gaps: u64,
+}
+
+pub fn assemble(connection: &Connection) -> Assembled {
+    let mut reads: Vec<&Read> = connection.reads.iter().collect();
+    reads.sort_by_key(|read| read.n);
+    if !connection.closed {
+        // Only the reads every earlier one of which is there.
+        let complete = reads
+            .iter()
+            .enumerate()
+            .take_while(|(index, read)| read.n == *index as u64)
+            .count();
+        reads.truncate(complete);
+    }
+    let mut cutter = Cutter::default();
+    let mut c2d = Stream::default();
+    let mut d2c = Stream::default();
+    let mut expected: u64 = 0;
+    for read in reads {
+        if read.n > expected {
+            cutter.cut(Dir::C2d, &mut c2d, true);
+            cutter.cut(Dir::D2c, &mut d2c, true);
+            cutter.out.gaps += 1;
+        }
+        expected = expected.max(read.n + 1);
+        match read.dir {
+            Dir::C2d => {
+                c2d.push(read);
+                cutter.cut(Dir::C2d, &mut c2d, false);
+            }
+            Dir::D2c => {
+                d2c.push(read);
+                cutter.cut(Dir::D2c, &mut d2c, false);
+            }
+        }
+    }
+    if connection.closed {
+        cutter.cut(Dir::C2d, &mut c2d, true);
+        cutter.cut(Dir::D2c, &mut d2c, true);
+    }
+    cutter.frames.sort_by_key(|(n, seq, _)| (*n, *seq));
+    cutter.out.frames = cutter.frames.into_iter().map(|(_, _, f)| f).collect();
+    cutter.out
+}
+
+/// A part of a stream and the read it came from.
+struct Segment {
+    len: usize,
+    n: u64,
+    ts: String,
+}
+
+#[derive(Default)]
+struct Stream {
+    bytes: Vec<u8>,
+    segments: std::collections::VecDeque<Segment>,
+}
+
+impl Stream {
+    fn push(&mut self, read: &Read) {
+        if read.bytes.is_empty() {
+            return;
+        }
+        self.bytes.extend_from_slice(&read.bytes);
+        self.segments.push_back(Segment {
+            len: read.bytes.len(),
+            n: read.n,
+            ts: read.ts.clone(),
+        });
+    }
+
+    /// Drop the first `count` bytes; the read their last byte came in.
+    fn take(&mut self, count: usize) -> (u64, String) {
+        self.bytes.drain(..count);
+        let mut left = count;
+        let mut last = (0, String::new());
+        while left > 0 {
+            let Some(segment) = self.segments.front_mut() else {
+                break;
+            };
+            last = (segment.n, segment.ts.clone());
+            if segment.len <= left {
+                left -= segment.len;
+                self.segments.pop_front();
+            } else {
+                segment.len -= left;
+                left = 0;
+            }
+        }
+        last
+    }
+}
+
+#[derive(Default)]
+struct Cutter {
+    /// Per direction (`[c2d, d2c]`): its frames are known to carry CRCs.
+    crc_on: [bool; 2],
+    /// (read, emission order, frame).
+    frames: Vec<(u64, u64, WireFrame)>,
+    out: Assembled,
+}
+
+fn index(dir: Dir) -> usize {
+    match dir {
+        Dir::C2d => 0,
+        Dir::D2c => 1,
+    }
+}
+
+impl Cutter {
+    /// Cut what can be cut from `stream`; `at_end`: nothing more will come.
+    fn cut(&mut self, dir: Dir, stream: &mut Stream, at_end: bool) {
+        while let Some(&first) = stream.bytes.first() {
+            if first != START {
+                let count = stream
+                    .bytes
+                    .iter()
+                    .position(|&b| b == START)
+                    .unwrap_or(stream.bytes.len());
+                stream.take(count);
+                self.out.junk_bytes += count as u64;
+                continue;
+            }
+            let (frame, len) = match decode_frame(&stream.bytes, false) {
+                Ok(found) => found,
+                Err(FrameError::Incomplete) => {
+                    if at_end {
+                        stream.take(stream.bytes.len());
+                        self.out.truncated += 1;
+                    }
+                    return;
+                }
+                Err(_) => {
+                    // No frame starts here: skip the start byte.
+                    stream.take(1);
+                    self.out.junk_bytes += 1;
+                    continue;
+                }
+            };
+            let have_crc_bytes = stream.bytes.len() >= len + 2;
+            if !have_crc_bytes && !at_end {
+                // Two more bytes decide whether this frame has a CRC.
+                return;
+            }
+            let crc_on = self.crc_on[index(dir)];
+            let checks = have_crc_bytes && decode_frame(&stream.bytes[..len + 2], true).is_ok();
+            let (consume, crc) = if checks {
+                self.crc_on[index(dir)] = true;
+                (len + 2, Crc::Ok)
+            } else if crc_on && have_crc_bytes {
+                let hidden = frame.text.starts_with("UPAS*") || frame.text.starts_with("SVSL*");
+                (len + 2, if hidden { Crc::Hidden } else { Crc::Bad })
+            } else if crc_on {
+                // The end came before the CRC did.
+                stream.take(stream.bytes.len());
+                self.out.truncated += 1;
+                return;
+            } else {
+                (len, Crc::None)
+            };
+            let (n, ts) = stream.take(consume);
+            if dir == Dir::C2d && frame.text.starts_with("CSIN") {
+                match frame.text.chars().nth(4) {
+                    Some('1') => self.crc_on[0] = true,
+                    Some('0') => self.crc_on[0] = false,
+                    _ => {}
+                }
+            }
+            let seq = self.frames.len() as u64;
+            self.frames.push((
+                n,
+                seq,
+                WireFrame {
+                    dir,
+                    text: frame.text,
+                    n,
+                    ts,
+                    crc,
+                },
+            ));
+        }
+    }
+}
