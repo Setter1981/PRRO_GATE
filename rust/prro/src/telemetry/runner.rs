@@ -1,0 +1,352 @@
+//! The telemetry loop: what is due at a moment ([`Runner::tick_at`]) — a pulse, a report, a
+//! delivery of the queue — and the supervisor task that asks every few seconds.
+//!
+//! Nothing runs below consent level 1 or without `[telemetry] url`: at level 0 the tick only
+//! makes sure the queue is empty. A report is due every `interval_seconds`, and soon (after
+//! [`SOON_AFTER`]) once the journal signals a new "our defect" problem. The queue is sent
+//! oldest first until a delivery fails; then the next attempt waits (backoff doubling from
+//! [`BACKOFF_START`] up to [`BACKOFF_MAX`]). A pulse is due every `pulse_seconds`, sent once,
+//! never queued, never retried before the next one.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use chrono::{DateTime, Utc};
+use prro_telemetry_contract as c;
+use sqlx::SqlitePool;
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
+
+use super::send::{self, Sent, Target};
+use super::{build, consent, logs, queue, rfc3339, TelemetryHandle};
+use crate::problems::store;
+use crate::runtime::clock_check::ClockCheck;
+use crate::services::time_budget::Clock;
+
+pub const SOON_AFTER: Duration = Duration::from_secs(30);
+pub const BACKOFF_START: Duration = Duration::from_secs(60);
+pub const BACKOFF_MAX: Duration = Duration::from_secs(3600);
+/// The loop asks what is due this often.
+pub const POLL: Duration = Duration::from_secs(5);
+/// The stopping pulse's whole attempt (inside the shutdown grace).
+pub const STOPPING_TIMEOUT: Duration = Duration::from_secs(2);
+/// A pulse's whole exchange.
+pub const PULSE_TIMEOUT: Duration = Duration::from_secs(5);
+/// `gateway_meta`: the collector's last advice (shown on the admin overview only).
+pub const META_ADVICE: &str = "telemetry.advice";
+
+/// What one tick did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Did {
+    pub pulse: Option<Sent>,
+    pub queued: bool,
+    pub delivered: usize,
+    pub send_failed: bool,
+}
+
+pub struct Runner {
+    pool: SqlitePool,
+    handle: TelemetryHandle,
+    clock_check: Option<ClockCheck>,
+    refusals_before: BTreeMap<(String, String), u64>,
+    last_report: Option<DateTime<Utc>>,
+    soon_from: Option<DateTime<Utc>>,
+    last_pulse: Option<DateTime<Utc>>,
+    pulse_seq: u64,
+    next_send: Option<DateTime<Utc>>,
+    backoff: Duration,
+}
+
+impl Runner {
+    pub fn new(pool: SqlitePool, handle: TelemetryHandle) -> Self {
+        Self {
+            pool,
+            handle,
+            clock_check: None,
+            refusals_before: BTreeMap::new(),
+            last_report: None,
+            soon_from: None,
+            last_pulse: None,
+            pulse_seq: 0,
+            next_send: None,
+            backoff: BACKOFF_START,
+        }
+    }
+
+    pub fn with_clock_check(mut self, check: ClockCheck) -> Self {
+        self.clock_check = Some(check);
+        self
+    }
+
+    /// The journal saw a new "our defect" problem: report soon.
+    pub fn report_soon(&mut self, now: DateTime<Utc>) {
+        self.soon_from.get_or_insert(now);
+    }
+
+    fn target(&self, path: &str, secret: &str, timeout: Duration) -> Option<Target> {
+        let url = self.handle.cfg.url()?;
+        Some(Target {
+            url: send::join(url, path),
+            secret: secret.to_string(),
+            enrollment_key: self.handle.cfg.enrollment_key.clone(),
+            timeout,
+            max_response_bytes: self.handle.cfg.max_response_bytes.min(1024 * 1024),
+        })
+    }
+
+    /// Do what is due at `now`.
+    pub async fn tick_at(&mut self, now: DateTime<Utc>) -> anyhow::Result<Did> {
+        let mut did = Did::default();
+        let level = consent::level(&self.pool).await?;
+        logs::set_keep_messages(level >= 2);
+        if level == 0 || self.handle.cfg.url().is_none() {
+            // Consent off: nothing leaves, nothing waits to leave.
+            queue::purge(&self.handle.queue_dir, None);
+            self.soon_from = None;
+            return Ok(did);
+        }
+        let (install_id, secret) = super::install_identity(&self.pool).await?;
+        let cfg = &self.handle.cfg;
+
+        // The pulse.
+        let pulse_every = chrono::Duration::seconds(cfg.clamped_pulse_seconds() as i64);
+        if self.last_pulse.is_none_or(|t| now - t >= pulse_every) {
+            self.last_pulse = Some(now);
+            self.pulse_seq += 1;
+            let regs: Vec<(String,)> = sqlx::query_as("SELECT mode FROM node_state")
+                .fetch_all(&self.pool)
+                .await?;
+            let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM fiscal_number_config")
+                .fetch_one(&self.pool)
+                .await?;
+            let pulse = c::Pulse {
+                schema_version: c::SCHEMA_VERSION,
+                install_id: install_id.clone(),
+                seq: self.pulse_seq,
+                sent_at: rfc3339(now),
+                version: crate::problems::gateway_version(),
+                uptime_s: u64::try_from((now - self.handle.started_at).num_seconds()).unwrap_or(0),
+                registers_total: u32::try_from(total).unwrap_or(0),
+                registers_stopped: u32::try_from(
+                    regs.iter()
+                        .filter(|(m,)| m == "STOP_MODE" || m == "BLOCKED")
+                        .count(),
+                )
+                .unwrap_or(0),
+                consent_level: level,
+                // The first pulse of this run says the service has come up.
+                event: (self.pulse_seq == 1).then_some(c::PulseEvent::Start),
+            };
+            if let Some(t) = self.target(c::PULSE_PATH, &secret, PULSE_TIMEOUT) {
+                let sent = send::post(&t, serde_json::to_vec(&pulse)?, false).await;
+                if let Sent::Delivered(Some(advice)) = &sent {
+                    self.keep_advice(advice).await;
+                }
+                did.pulse = Some(sent);
+            }
+        }
+
+        // The report.
+        let every = chrono::Duration::seconds(cfg.clamped_interval_seconds() as i64);
+        let soon = self
+            .soon_from
+            .is_some_and(|t| now - t >= chrono::Duration::from_std(SOON_AFTER).unwrap_or_default());
+        if self.last_report.is_none_or(|t| now - t >= every) || soon {
+            let built = build::build(
+                &self.pool,
+                build::Inputs {
+                    handle: &self.handle,
+                    level,
+                    now,
+                    refusals_before: &self.refusals_before,
+                    clock: self.clock_check.as_ref().map(ClockCheck::status),
+                },
+            )
+            .await?;
+            let dropped = queue::push(
+                &self.handle.queue_dir,
+                built.report.seq,
+                level,
+                &built.json,
+                cfg.queue_max_reports,
+                cfg.queue_max_bytes,
+            )?;
+            // Queued: move the read positions.
+            let p = &self.pool;
+            store::meta_set(p, super::META_SEQ, &built.report.seq.to_string()).await?;
+            store::meta_set(p, super::META_PERIOD_FROM, &built.report.period.to).await?;
+            store::meta_set(p, super::META_PROBLEMS_REV, &built.problems_rev.to_string()).await?;
+            store::meta_set(
+                p,
+                "telemetry.user_report_seen",
+                &built.user_report_seen.to_string(),
+            )
+            .await?;
+            if let Some(name) = &built.crash_seen {
+                store::meta_set(p, "telemetry.crash_seen", name).await?;
+            }
+            if dropped > 0 {
+                let before: i64 = store::meta_get(p, super::META_DROPPED)
+                    .await?
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(0);
+                store::meta_set(
+                    p,
+                    super::META_DROPPED,
+                    &(before + dropped as i64).to_string(),
+                )
+                .await?;
+            }
+            self.refusals_before = built.refusals_now;
+            self.last_report = Some(now);
+            self.soon_from = None;
+            did.queued = true;
+        }
+
+        // Deliver the queue.
+        if self.next_send.is_none_or(|t| now >= t) {
+            let timeout = Duration::from_secs(cfg.clamped_timeout_seconds());
+            let Some(target) = self.target(c::REPORTS_PATH, &secret, timeout) else {
+                return Ok(did);
+            };
+            for item in queue::list(&self.handle.queue_dir) {
+                // A level-2 report never leaves once consent is below 2.
+                if item.level > level {
+                    let _ = std::fs::remove_file(&item.path);
+                    continue;
+                }
+                let Ok(body) = std::fs::read(&item.path) else {
+                    continue;
+                };
+                match send::post(&target, body, true).await {
+                    Sent::Delivered(advice) => {
+                        queue::delivered(&self.handle.queue_dir, &item)?;
+                        if let Some(a) = advice {
+                            self.keep_advice(&a).await;
+                        }
+                        did.delivered += 1;
+                        self.backoff = BACKOFF_START;
+                        self.next_send = None;
+                    }
+                    Sent::Refused(_) | Sent::Failed(_) => {
+                        did.send_failed = true;
+                        self.next_send = Some(
+                            now + chrono::Duration::from_std(self.backoff).unwrap_or_default(),
+                        );
+                        self.backoff = (self.backoff * 2).min(BACKOFF_MAX);
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(did)
+    }
+
+    /// The best-effort last pulse of a graceful stop (`event: "stopping"`): one try, at most
+    /// [`STOPPING_TIMEOUT`] in all, only with consent and an address; never retried, never
+    /// queued. Whatever happens, the stop goes on.
+    pub async fn stopping_pulse(&mut self, now: DateTime<Utc>) -> Option<Sent> {
+        let attempt = async {
+            let level = consent::level(&self.pool).await.ok()?;
+            if level == 0 {
+                return None;
+            }
+            let (install_id, secret) = super::install_identity(&self.pool).await.ok()?;
+            let target = self.target(c::PULSE_PATH, &secret, STOPPING_TIMEOUT)?;
+            let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM fiscal_number_config")
+                .fetch_one(&self.pool)
+                .await
+                .ok()?;
+            let stopped: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM node_state WHERE mode IN ('STOP_MODE','BLOCKED')",
+            )
+            .fetch_one(&self.pool)
+            .await
+            .ok()?;
+            self.pulse_seq += 1;
+            let pulse = c::Pulse {
+                schema_version: c::SCHEMA_VERSION,
+                install_id,
+                seq: self.pulse_seq,
+                sent_at: rfc3339(now),
+                version: crate::problems::gateway_version(),
+                uptime_s: u64::try_from((now - self.handle.started_at).num_seconds()).unwrap_or(0),
+                registers_total: u32::try_from(total).unwrap_or(0),
+                registers_stopped: u32::try_from(stopped).unwrap_or(0),
+                consent_level: level,
+                event: Some(c::PulseEvent::Stopping),
+            };
+            let body = serde_json::to_vec(&pulse).ok()?;
+            Some(send::post(&target, body, false).await)
+        };
+        tokio::time::timeout(STOPPING_TIMEOUT, attempt)
+            .await
+            .unwrap_or(Some(Sent::Failed("timed out".to_string())))
+    }
+
+    async fn keep_advice(&self, advice: &c::Advice) {
+        let shown = c::Advice {
+            latest_version: advice
+                .latest_version
+                .as_ref()
+                .map(|v| v.chars().take(40).collect()),
+            notice: advice
+                .notice
+                .as_ref()
+                .map(|n| n.chars().take(500).collect()),
+        };
+        if let Ok(text) = serde_json::to_string(&shown) {
+            let _ = store::meta_set(&self.pool, META_ADVICE, &text).await;
+        }
+    }
+}
+
+/// Run the loop until the shutdown watch flips, then send the stopping pulse (at most
+/// [`STOPPING_TIMEOUT`]). A failed tick is logged; the loop never ends on its own. A delivery
+/// in flight is abandoned at shutdown (its blocking call ends by its own timeout,
+/// `[telemetry] timeout_seconds` ≤ 30 s).
+pub fn spawn_loop(
+    mut runner: Runner,
+    clock: Arc<dyn Clock>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> JoinHandle<anyhow::Result<()>> {
+    let wake = runner.handle.wake.clone();
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(POLL);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                biased;
+                changed = shutdown_rx.changed() => {
+                    if changed.is_err() || *shutdown_rx.borrow() {
+                        runner.stopping_pulse(clock.now_utc()).await;
+                        return Ok(());
+                    }
+                }
+                _ = wake.notified() => runner.report_soon(clock.now_utc()),
+                _ = ticker.tick() => {
+                    let now = clock.now_utc();
+                    tokio::select! {
+                        biased;
+                        changed = shutdown_rx.changed() => {
+                            if changed.is_err() || *shutdown_rx.borrow() {
+                                runner.stopping_pulse(clock.now_utc()).await;
+                                return Ok(());
+                            }
+                        }
+                        r = runner.tick_at(now) => {
+                            if let Err(e) = r {
+                                tracing::warn!(
+                                    target: "prro::telemetry",
+                                    error = %e,
+                                    "telemetry tick failed; the next one runs as usual"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    })
+}

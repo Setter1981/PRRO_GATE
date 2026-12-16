@@ -1,0 +1,4 @@
+test-support	prro	prro::telemetry_pulse_events	a_collector_that_never_answers_does_not_lengthen_the_stop	false
+test-support	prro	prro::telemetry_pulse_events	no_start_or_stopping_pulse_with_consent_off	false
+test-support	prro	prro::telemetry_pulse_events	the_collectors_advice_is_shown_on_the_overview_as_text_only	false
+test-support	prro	prro::telemetry_pulse_events	the_start_pulse_then_the_stopping_pulse_on_a_graceful_stop	false

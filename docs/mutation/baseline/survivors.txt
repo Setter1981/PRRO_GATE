@@ -175,6 +175,14 @@ prro/src/update/state.rs:229:5: replace sync_dir_of with ()
 prro/src/services/print_view.rs:888:9: replace || with && in sections
 prro/src/services/print_view.rs:888:44: replace || with && in sections
 prro/src/cashier_keys.rs:581:46: replace < with <= in switch_all_due
+prro/src/problems/mod.rs:50:5: replace git_sha -> Option<&'static str> with None
+prro/src/problems/journal.rs:593:24: replace > with >= in Journal::watch
+prro/src/problems/journal.rs:816:38: replace < with <= in merge
+prro/src/telemetry/build.rs:608:23: replace * with + in build_case
+prro/src/telemetry/build.rs:608:23: replace * with / in build_case
+prro/src/telemetry/build.rs:616:25: replace > with >= in build_case
+prro/src/telemetry/crash.rs:133:18: replace > with >= in read_records
+prro/src/telemetry/runner.rs:189:24: replace > with >= in Runner::tick_at
 prro/src/db/repositories/delivery_reservation.rs:677:9: replace ResendPermit::document_id -> DocumentId with Default::default()
 prro/src/transports/dps/doc_summary.rs:80:13: replace < with <= in parse_attrs
 prro/src/services/cash_ledger.rs:183:46: replace > with >= in aggregate_shift_cash
