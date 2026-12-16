@@ -39,7 +39,7 @@ use prro::db::repositories::{fiscal_number_config as fn_cfg, operators as ops_re
 use prro::runtime::bindings::{BindingsRegistry, KeyLoadFailure, OperatorKeyLoader};
 use prro::runtime::coding::Coding;
 use prro::runtime::ingress::inline_binding::production_write_path_with_clock;
-use prro::runtime::ingress::seam::{FiscalError, FiscalOutcome, WritePathEntry};
+use prro::runtime::ingress::seam::{FiscalError, FiscalOutcome};
 use prro::services::offline_sync::return_online_probe;
 use prro::services::reconciliation::RuntimeView;
 use prro::services::time_budget::FixedClock;
