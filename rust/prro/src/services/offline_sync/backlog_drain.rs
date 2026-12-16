@@ -3027,6 +3027,39 @@ async fn mint_session_end_prepared(
                     "END-mint refused: FN {fiscal_number_owned} has an active delivery reservation (S7-2 fence)"
                 ));
             }
+            // The register's own backend / transport, read in this envelope from `node_state`
+            // as `stage_acquire` reads them for every other document, the session's BEGIN
+            // included (step 8). Until the rehearsal of 2026-12-15 the END carried the test
+            // labels `b` / `t` here. A register with no binding in `node_state` is not reachable
+            // in production (`stage_acquire` refused the session's BEGIN without one, and boot
+            // binds every configured register, `profile_bindings::ensure`); should one get here,
+            // the END takes the binding its newest document carries, and with no document at
+            // all it is refused before the lnd is allocated (nothing minted).
+            let bound = match node_state::get_tx(tx, &fiscal_number_owned).await? {
+                Some(node_state::NodeStateRow {
+                    backend_profile_id: Some(backend),
+                    transport_profile_id: Some(transport),
+                    ..
+                }) => Some((backend, transport)),
+                _ => {
+                    sqlx::query_as::<_, (String, String)>(
+                        // ordering-justified: `ux_fd_fn_lnd(fiscal_number, lnd)` is UNIQUE and
+                        // this query is scoped to one `fiscal_number`, so `lnd` breaks every tie
+                        // — a total order (the newest document is the one with the highest lnd).
+                        "SELECT backend_profile_id, transport_profile_id FROM fiscal_documents \
+                         WHERE fiscal_number = ? ORDER BY lnd DESC LIMIT 1",
+                    )
+                    .bind(&fiscal_number_owned)
+                    .fetch_optional(&mut **tx)
+                    .await?
+                }
+            };
+            let Some((backend_profile_id, transport_profile_id)) = bound else {
+                return Err(anyhow::anyhow!(
+                    "END-mint refused: FN {fiscal_number_owned} has no backend / transport \
+                     profile binding (node_state) and no document to take one from"
+                ));
+            };
             let lnd = node_state::allocate_next_lnd(tx, &fiscal_number_owned).await?;
             let new_doc = NewDocument {
                 document_id: DocumentId::new(),
@@ -3036,8 +3069,8 @@ async fn mint_session_end_prepared(
                 offline_session_id: None,
                 lnd,
                 doc_type: DocType::OfflineSessionEnd,
-                backend_profile_id: "b".to_string(),
-                transport_profile_id: "t".to_string(),
+                backend_profile_id,
+                transport_profile_id,
                 // B10 END-online fix — the END is minted at DRAIN finalize (node
                 // GoingOnline), where "going online" makes it a real ONLINE
                 // issuance, NOT an offline doc.  `fs_mode='ONLINE'` cascades the
@@ -3957,10 +3990,12 @@ mod eligible_arm_tests {
         (dir, pool)
     }
 
+    /// A register on its way back online, bound like a real one (`profile_bindings::ensure`).
     async fn seed_node_state_going_online(pool: &sqlx::SqlitePool) -> NodeStateRow {
         sqlx::query(
-            "INSERT INTO node_state(fiscal_number, mode, shift_state, next_lnd) \
-             VALUES (?, 'GOING_ONLINE', 'OPENED', 100)",
+            "INSERT INTO node_state(fiscal_number, mode, shift_state, next_lnd, \
+                backend_profile_id, transport_profile_id) \
+             VALUES (?, 'GOING_ONLINE', 'OPENED', 100, 'dps-prro', 'grpc-cabinet-test')",
         )
         .bind(FN)
         .execute(pool)
@@ -4235,6 +4270,126 @@ mod eligible_arm_tests {
                 .await
                 .unwrap();
         assert_eq!(lnd, 100, "LND must not advance when the fence refuses");
+    }
+
+    /// Rehearsal 2026-12-15 — the END is stamped with the register's own backend / transport
+    /// (from `node_state`, as the BEGIN and every other document are), never the test labels
+    /// `b` / `t` it used to carry.
+    #[tokio::test]
+    async fn end_mint_carries_the_register_s_own_profile_ids() {
+        let (_dir, pool) = fresh_pool().await;
+        seed_node_state_going_online(&pool).await;
+        let shift_id = seed_shift_in_state(&pool, "CLOSING_LOCAL_PENDING_DRAIN").await;
+
+        mint_session_end_prepared(&pool, FN, OfflineSessionId::new(), shift_id)
+            .await
+            .expect("the END is minted");
+
+        let ids: (String, String) = sqlx::query_as(
+            "SELECT backend_profile_id, transport_profile_id FROM fiscal_documents \
+             WHERE fiscal_number = ? AND doc_type = ?",
+        )
+        .bind(FN)
+        .bind(crate::db::models::enums::DocType::OfflineSessionEnd.as_str())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            ids,
+            ("dps-prro".to_string(), "grpc-cabinet-test".to_string())
+        );
+    }
+
+    /// A register with no binding in `node_state` (not reachable in production: its BEGIN would
+    /// have been refused) takes the binding its newest document carries — never a label.
+    #[tokio::test]
+    async fn end_mint_of_an_unbound_register_takes_its_newest_document_s_profile_ids() {
+        let (_dir, pool) = fresh_pool().await;
+        sqlx::query(
+            "INSERT INTO node_state(fiscal_number, mode, shift_state, next_lnd) \
+             VALUES (?, 'GOING_ONLINE', 'OPENED', 100)",
+        )
+        .bind(FN)
+        .execute(&pool)
+        .await
+        .unwrap();
+        for (lnd, backend, transport) in [
+            (5, "old-backend", "old-transport"),
+            (6, "dps-prro", "grpc-cabinet-test"),
+        ] {
+            sqlx::query(
+                "INSERT INTO fiscal_documents(document_id, request_id, fiscal_number, lnd, \
+                    doc_type, state, backend_profile_id, transport_profile_id, fs_mode, \
+                    business_ts, payload_json, payload_sha256_canonical) \
+                 VALUES (?, ?, ?, ?, 'SELL', 'CANCELLED', ?, ?, 'ONLINE', \
+                    '2026-12-15T12:00:00Z', '{}', ?)",
+            )
+            .bind(&[lnd as u8; 16][..])
+            .bind(&[lnd as u8 + 0x40; 16][..])
+            .bind(FN)
+            .bind(lnd)
+            .bind(backend)
+            .bind(transport)
+            .bind(&[0u8; 32][..])
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        let shift_id = seed_shift_in_state(&pool, "CLOSING_LOCAL_PENDING_DRAIN").await;
+
+        mint_session_end_prepared(&pool, FN, OfflineSessionId::new(), shift_id)
+            .await
+            .expect("the END is minted");
+
+        let ids: (String, String) = sqlx::query_as(
+            "SELECT backend_profile_id, transport_profile_id FROM fiscal_documents \
+             WHERE fiscal_number = ? AND doc_type = ?",
+        )
+        .bind(FN)
+        .bind(crate::db::models::enums::DocType::OfflineSessionEnd.as_str())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            ids,
+            ("dps-prro".to_string(), "grpc-cabinet-test".to_string())
+        );
+    }
+
+    /// A register with no binding in `node_state` and no document at all gets no END: refused
+    /// before the lnd is allocated — no doc, LND unchanged.
+    #[tokio::test]
+    async fn end_mint_refused_for_an_unbound_register_no_doc_no_lnd() {
+        let (_dir, pool) = fresh_pool().await;
+        sqlx::query(
+            "INSERT INTO node_state(fiscal_number, mode, shift_state, next_lnd) \
+             VALUES (?, 'GOING_ONLINE', 'OPENED', 100)",
+        )
+        .bind(FN)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let shift_id = seed_shift_in_state(&pool, "CLOSING_LOCAL_PENDING_DRAIN").await;
+
+        let res = mint_session_end_prepared(&pool, FN, OfflineSessionId::new(), shift_id).await;
+        assert!(res.is_err(), "an unbound register gets no END");
+
+        let end_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM fiscal_documents WHERE fiscal_number = ? AND doc_type = ?",
+        )
+        .bind(FN)
+        .bind(crate::db::models::enums::DocType::OfflineSessionEnd.as_str())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(end_count, 0, "no END doc minted");
+        let lnd: i64 =
+            sqlx::query_scalar("SELECT next_lnd FROM node_state WHERE fiscal_number = ?")
+                .bind(FN)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(lnd, 100, "LND must not advance");
     }
 
     async fn read_shift_state(pool: &sqlx::SqlitePool, shift_id: ShiftId) -> String {

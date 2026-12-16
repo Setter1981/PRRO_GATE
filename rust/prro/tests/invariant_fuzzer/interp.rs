@@ -1796,6 +1796,12 @@ pub async fn run_op(ctx: &mut FuzzCtx, op: &Op) -> RealOutcome {
         // layer).  A violation kind is refused pre-inbox (Refused, no row); Valid
         // converts + issues via inline::run.
         Op::L5Probe(kind) => l5_probe(ctx, *kind).await,
+        // Paid receipts — a SELL / RETURN with real payment legs THROUGH the conversion, then
+        // `inline::run` online or offline by the node's mode.
+        Op::PaidSell(shape) => paid_receipt(ctx, Some(*shape), None).await,
+        Op::PaidReturn(shape) => paid_receipt(ctx, None, Some(*shape)).await,
+        // Lost answer — one pass of the held resolver (slice E1a).
+        Op::HeldResolve(script) => held_resolve(ctx, script).await,
         Op::GoOnline(script) => go_online(ctx, script).await,
         Op::Drain(script) => drain_op(ctx, script).await,
         Op::Reboot => reboot(ctx).await,
@@ -2739,6 +2745,324 @@ async fn l5_probe(ctx: &mut FuzzCtx, kind: L5Kind) -> RealOutcome {
     }
 }
 
+/// Paid receipts (audit row 20, F12) — a SELL (`sell`) or a RETURN (`ret`) of one 12 000-kop good
+/// (tax group 1) with the shape's payment legs, driven THROUGH `convert_to_signer_payload` (change
+/// from one cash leg, the change / declared-total / drawer-floor refusals) and then `inline::run`,
+/// which issues online or offline by the node's mode — the same seam the core sells take, so the
+/// lazy BEGIN, the offline code and the clean link (`ack_path`, consumed only online) are theirs.
+/// A conversion refusal mints nothing: `Refused("convert refused: <ConvertError Debug>")`.  The
+/// amounts are this module's own (the model keeps its own copy).
+async fn paid_receipt(
+    ctx: &mut FuzzCtx,
+    sell: Option<crate::op::PaidShape>,
+    ret: Option<crate::op::ReturnShape>,
+) -> RealOutcome {
+    use crate::op::{PaidShape, ReturnShape};
+    ensure_payment_methods(ctx).await;
+    ensure_tax_group_1(ctx).await;
+    const CASH: &str = "CASH";
+    const CARD: &str = "CASHLESS_1";
+    let goods_kop: i64 = 12_000;
+    let (is_return, declared_kop, legs): (bool, i64, Vec<(&str, i64)>) = match (sell, ret) {
+        (Some(shape), None) => {
+            let legs = match shape {
+                PaidShape::ExactCash => vec![(CASH, 12_000)],
+                PaidShape::OverpaidCash => vec![(CASH, 20_000)],
+                PaidShape::CardOnly => vec![(CARD, 12_000)],
+                PaidShape::CardAndCashWithChange => vec![(CARD, 5_000), (CASH, 10_000)],
+                PaidShape::TwoCashLegs => vec![(CASH, 5_000), (CASH, 9_000)],
+                PaidShape::ChangeExceedsCash => vec![(CARD, 15_000), (CASH, 2_000)],
+                PaidShape::DeclaredTotalMismatch => vec![(CASH, 12_000)],
+            };
+            let declared = if shape == PaidShape::DeclaredTotalMismatch {
+                12_500
+            } else {
+                goods_kop
+            };
+            (false, declared, legs)
+        }
+        (None, Some(shape)) => {
+            let legs = match shape {
+                ReturnShape::Cash => vec![(CASH, 12_000)],
+                ReturnShape::Card => vec![(CARD, 12_000)],
+                ReturnShape::CardAndCash => vec![(CARD, 5_000), (CASH, 7_000)],
+            };
+            (true, goods_kop, legs)
+        }
+        other => unreachable!("paid_receipt takes exactly one shape, got {other:?}"),
+    };
+    let payments: Vec<String> = legs
+        .iter()
+        .map(|(kind, amount)| format!(r#"{{"type":"{kind}","amount_kopecks":{amount}}}"#))
+        .collect();
+    let (command_type, direction, sale_kop, return_kop) = if is_return {
+        ("RETURN", "RETURN", 0, declared_kop)
+    } else {
+        ("SELL", "SALE", declared_kop, 0)
+    };
+    let idem = format!("paid-{}", ctx.next_idem());
+    let cmd_json = format!(
+        r#"{{
+            "schema_version": "1.0",
+            "fiscal_number": "{fn}",
+            "command_type": "{command_type}",
+            "idempotency_key": "{idem}",
+            "cashier_id": null,
+            "department": null,
+            "return_check_number": null,
+            "payload": {{
+                "direction": "{direction}",
+                "goods": [{{"name":"Paid item","quantity_milli":1000,"price_kopecks":{goods_kop},"tax_group_1":1,"tax_group_2":0,"article_code":1}}],
+                "payments": [{payments}],
+                "totals": {{"sale_kopecks":{sale_kop},"return_kopecks":{return_kop}}}
+            }}
+        }}"#,
+        fn = ctx.fn_id(),
+        payments = payments.join(","),
+    );
+    let cmd: CanonicalCommand = serde_json::from_str(&cmd_json).expect("parse a paid receipt");
+    let converted =
+        match convert_to_signer_payload(&cmd, ctx.fn_id(), &ctx.pool, &ctx.pool_secure).await {
+            Ok(cp) => cp,
+            Err(e) => {
+                let e = format!("{e:?}");
+                cover(format!("paid: refused {}", variant_of(&e)));
+                return RealOutcome::Refused(format!("convert refused: {e}"));
+            }
+        };
+    let begin_before = begin_doc_count(ctx).await;
+    let mode = ctx.read_node_mode().await;
+    let with_change = converted.payload_json.contains("\"rm\"");
+    let row = seed_inbox_keyed_payload(
+        &ctx.pool,
+        &ctx.fn_id,
+        &ctx.cashier,
+        &idem,
+        command_type,
+        &converted.payload_json,
+        Some(declared_kop),
+    )
+    .await;
+    let dps = ctx.new_dps();
+    load_script(&dps, &DpsScript::ack_path());
+    let guard = ctx.gate.clone().lock_owned().await;
+    let result = inline::run(
+        &ctx.pool,
+        &ctx.pool_secure,
+        &dps,
+        &ctx.sign_ctx,
+        &ctx.fn_sign,
+        &guard,
+        &row,
+        ctx.budget_gate(),
+    )
+    .await;
+    drop(guard);
+    match result {
+        Ok(_) => {
+            cover(format!(
+                "paid: {} written {:?}{}",
+                command_type,
+                mode,
+                if with_change { " with change" } else { "" }
+            ));
+            ctx.last_row = Some(row.clone());
+            if begin_doc_count(ctx).await > begin_before {
+                return RealOutcome::Recovered {
+                    branch: "b10_lazy_begin_interposed".into(),
+                };
+            }
+            RealOutcome::Doc(ctx.observe_doc_by_request_id(&row.request_id).await)
+        }
+        Err(e) => RealOutcome::Refused(format!("{e:?}")),
+    }
+}
+
+/// Paid receipts / lost answer — how often each new path was met in this process, by label (the
+/// coverage pin `lost_answer_and_paid_receipts_meet_their_paths` reads it; nextest runs every
+/// test in its own process, so a test sees its own counts).
+static COVERAGE: std::sync::Mutex<std::collections::BTreeMap<String, usize>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+fn cover(label: String) {
+    *COVERAGE.lock().unwrap().entry(label).or_default() += 1;
+}
+
+/// The counts so far (see [`COVERAGE`]).
+pub fn coverage() -> std::collections::BTreeMap<String, usize> {
+    COVERAGE.lock().unwrap().clone()
+}
+
+/// The first word of a `Debug` rendering — an error's variant name.
+fn variant_of(debug: &str) -> String {
+    debug
+        .split([' ', '{', '(', ':'])
+        .next()
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// Lost answer — time passes beyond the resend window of every wire attempt so far: every trace
+/// row's wire start moves back by `HELD_RESEND_MIN_GAP_SECS + 1` (the window is judged by
+/// SQLite's clock, as `held_send_auto_accept.rs` `let_the_window_pass` does).  The fuzzer has no
+/// clock; the resolver runs once a minute and an operator acts later still, so between two of its
+/// ops the window has passed.  The window rule itself is pinned by the directed tests.
+async fn let_the_resend_window_pass(pool: &SqlitePool) {
+    let back = format!(
+        "-{} seconds",
+        prro::services::reconciliation::held_resolution::HELD_RESEND_MIN_GAP_SECS + 1
+    );
+    sqlx::query(
+        "UPDATE transport_trace SET started_at = datetime(started_at, ?), \
+                wire_call_started_at = datetime(wire_call_started_at, ?)",
+    )
+    .bind(&back)
+    .bind(&back)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+/// Lost answer — the simulated tax server as the held resolver meets it.  The fuzzer signs every
+/// document as the constant `RECOVERED-CMS` (`det_signing_ctx`), which carries no content, while
+/// the real server's `lastChk` returns its latest check WITH the signed XML it received (an
+/// attached CMS) — the resolver's only evidence (`held_resolution::decide`).  So `lastChk` here is
+/// the server's latest check (its id as the server gave it) with the content of the document the
+/// server holds as its tip, wrapped as the gateway signs (`attached_cms` over that document's
+/// stored `PAYLOAD_XML`, whose sha256 is its `unsigned_xml_sha256`).  A latest check that already
+/// carries content (a code request, signed with `attached_signing_ctx`) passes through as it is;
+/// a tip no document carries (a declared foreign tip) leaves the constant — unreadable, and the
+/// resolver keeps the hold.  Every other call goes to the simulated server unchanged.
+struct ServerWithContent<'a> {
+    inner: &'a ScriptedDps,
+    pool: SqlitePool,
+    fiscal_number: String,
+}
+
+#[async_trait::async_trait]
+impl prro::transports::dps::channel::DpsChannel for ServerWithContent<'_> {
+    async fn send_chk(
+        &self,
+        envelope: prro::transports::dps::dto::CheckEnvelope,
+    ) -> Result<CheckAck, DpsError> {
+        self.inner.send_chk(envelope).await
+    }
+    async fn send_chk_observed(
+        &self,
+        envelope: prro::transports::dps::dto::CheckEnvelope,
+    ) -> (
+        Result<CheckAck, DpsError>,
+        prro::transports::dps::raw_reply::RawSendObservation,
+    ) {
+        self.inner.send_chk_observed(envelope).await
+    }
+    async fn last_chk(&self, fn_sign: &CheckSignBlob) -> Result<CheckAck, DpsError> {
+        let mut ack = self.inner.last_chk(fn_sign).await?;
+        if prro_crypto::cms::signed_data::extract_econtent(&ack.data_sign).is_ok() {
+            return Ok(ack);
+        }
+        let tip = PeerLedger::lookup(&self.pool, &self.fiscal_number).and_then(|p| p.tip());
+        if let Some(tip) = tip {
+            let xml: Option<Vec<u8>> = sqlx::query_scalar(
+                "SELECT df.content FROM document_files df \
+                 JOIN fiscal_documents fd ON fd.document_id = df.document_id \
+                 WHERE fd.fiscal_number = ? AND fd.unsigned_xml_sha256 = ? \
+                   AND df.kind = 'PAYLOAD_XML' LIMIT 1",
+            )
+            .bind(&self.fiscal_number)
+            .bind(&tip)
+            .fetch_optional(&self.pool)
+            .await
+            .unwrap();
+            if let Some(xml) = xml {
+                ack.data_sign = crate::attached_crypto::attached_cms(&xml);
+            }
+        }
+        Ok(ack)
+    }
+    async fn ping(
+        &self,
+        envelope: prro::transports::dps::dto::CheckEnvelope,
+    ) -> Result<CheckAck, DpsError> {
+        self.inner.ping(envelope).await
+    }
+    async fn status_rro(
+        &self,
+        fn_sign: &CheckSignBlob,
+    ) -> Result<prro::transports::dps::dto::StatusSnapshot, DpsError> {
+        self.inner.status_rro(fn_sign).await
+    }
+    async fn info_rro(
+        &self,
+        fn_sign: &CheckSignBlob,
+    ) -> Result<prro::transports::dps::dto::RroInfo, DpsError> {
+        self.inner.info_rro(fn_sign).await
+    }
+    async fn ask_offline_codes(
+        &self,
+        envelope: prro::transports::dps::dto::CheckEnvelope,
+    ) -> Result<prro::transports::dps::dto::OfflineCodesResponse, DpsError> {
+        self.inner.ask_offline_codes(envelope).await
+    }
+}
+
+/// Lost answer (audit row 10, F10) — ONE pass of the held resolver, through production's own
+/// entry (`App::resolve_held_for_fn`, under the register's write lease, slice E1a #502):
+/// `lastChk` answered by the simulated tax server from what it really holds; a resend only when
+/// that shows the held document's predecessor, answered by the script's FIRST leaf (the rest of a
+/// script is not laid: the resolver's own `lastChk` reads answer from the server).
+async fn held_resolve(ctx: &mut FuzzCtx, script: &DpsScript) -> RealOutcome {
+    use prro::services::reconciliation::held_resolution::HeldOutcome;
+    let_the_resend_window_pass(&ctx.pool).await;
+    let dps = ctx.new_dps();
+    dps.answer_last_chk_from_peer();
+    if let Some(first) = script.0.first() {
+        load_script(&dps, &DpsScript(vec![*first]));
+    }
+    let sends_before = ctx.send_calls();
+    let server = ServerWithContent {
+        inner: &dps,
+        pool: ctx.pool.clone(),
+        fiscal_number: ctx.fn_id().to_string(),
+    };
+    let view = prro::services::reconciliation::RuntimeView {
+        dps: &server,
+        signing_ctx: &ctx.sign_ctx,
+        fn_sign: &ctx.fn_sign,
+    };
+    let result = ctx.app.resolve_held_for_fn(ctx.fn_id(), &view).await;
+    let resent = ctx.send_calls() > sends_before;
+    let_the_resend_window_pass(&ctx.pool).await;
+    match result {
+        Ok(None) => {
+            cover("held: nothing held".into());
+            RealOutcome::Refused("held resolver: nothing held".into())
+        }
+        Ok(Some(r)) => {
+            let what = match &r.outcome {
+                HeldOutcome::Accepted { .. } => "accepted".to_string(),
+                HeldOutcome::Kept(reason) => {
+                    format!("kept ({})", variant_of(&format!("{reason:?}")))
+                }
+                HeldOutcome::NotEligible { .. } => "not eligible".to_string(),
+                HeldOutcome::Refused { .. } => "refused".to_string(),
+            };
+            let after = if resent { " after a resend" } else { "" };
+            cover(format!("held: {what}{after}"));
+            RealOutcome::Recovered {
+                branch: format!(
+                    "held resolver: {:?}; wire attempts {}",
+                    r.outcome, r.wire_attempts
+                ),
+            }
+        }
+        Err(e) => {
+            cover("held: error".into());
+            RealOutcome::Refused(format!("held resolver failed: {e:#}"))
+        }
+    }
+}
+
 /// T=112 offline-code replenish — drives the REAL `OfflineCodeReplenishService`.
 ///
 /// This op exists because bd `PRRO_GATE-hpc` gave the standalone replenish real production seed
@@ -3433,6 +3757,14 @@ fn load_script(dps: &ScriptedDps, script: &DpsScript) {
                     peer_acceptance(truth),
                 );
             }
+            // Lost answer: the reply is `Timeout`'s transport error; the peer's truth rides in the
+            // same queue entry.
+            (0, WireResponse::LostWithPeer(truth)) => {
+                dps.push_send_with_peer(
+                    wire_to_result(WireResponse::LostWithPeer(truth)),
+                    peer_acceptance(truth),
+                );
+            }
             (0, _) => dps.push_send(wire_to_result(wr)),
             (_, _) => dps.push_last(wire_to_result(wr)),
         }
@@ -3561,6 +3893,11 @@ fn wire_to_result(wr: WireResponse) -> Result<CheckAck, DpsError> {
         // through the same arm (rather than a copy) is what makes "our side is byte-identical" a
         // property of the code instead of a claim in a comment.
         WireResponse::HeldWithPeer(_) => wire_to_result(WireResponse::Superseded),
+        // Lost answer (audit row 10): the request went out, the answer never came — what the
+        // rehearsal relay's dropped answer looks like to the gateway.
+        WireResponse::LostWithPeer(_) => Err(DpsError::Transport(
+            "fuzz: the answer was lost (the service is alive)".to_string(),
+        )),
     }
 }
 
