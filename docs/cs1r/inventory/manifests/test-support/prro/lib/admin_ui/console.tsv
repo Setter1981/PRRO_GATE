@@ -11,4 +11,5 @@ test-support	prro	prro	admin_ui::console::tests::line_sum_is_the_converters_half
 test-support	prro	prro	admin_ui::console::tests::one_excise_stamp_per_unit	false
 test-support	prro	prro	admin_ui::console::tests::service_cash_by_another_cashier_is_told_in_its_own_words	false
 test-support	prro	prro	admin_ui::console::tests::shift_open_elsewhere_names_the_other_register	false
+test-support	prro	prro	admin_ui::console::tests::side_operations_have_outline_buttons	false
 test-support	prro	prro	admin_ui::console::tests::uktzed_is_four_to_ten_digits	false

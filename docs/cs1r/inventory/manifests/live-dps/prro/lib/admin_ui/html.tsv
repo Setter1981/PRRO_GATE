@@ -1,5 +1,8 @@
+live-dps	prro	prro	admin_ui::html::tests::a_page_without_a_session_has_no_sidebar	false
 live-dps	prro	prro	admin_ui::html::tests::esc_neutralises_markup_and_attribute_breakouts	false
 live-dps	prro	prro	admin_ui::html::tests::esc_replaces_control_characters_but_keeps_tab_and_newline	false
 live-dps	prro	prro	admin_ui::html::tests::money_edges	false
 live-dps	prro	prro	admin_ui::html::tests::money_groups_thousands	false
 live-dps	prro	prro	admin_ui::html::tests::plural_forms	false
+live-dps	prro	prro	admin_ui::html::tests::the_register_head_marks_the_current_tab_only	false
+live-dps	prro	prro	admin_ui::html::tests::the_sidebar_marks_the_pages_section_only	false
