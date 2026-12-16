@@ -2467,7 +2467,7 @@ pub(super) async fn add_post(
     };
     // Out of the store while the register is added: dropped on completion, put back when
     // nothing was added.
-    let mut taken = match st.inner.drafts.take(&id, owner, now) {
+    let taken = match st.inner.drafts.take(&id, owner, now) {
         Ok(t) => t,
         Err(Lost) => return lost(&st, &sess).await,
     };
