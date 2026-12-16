@@ -35,8 +35,7 @@ fn class_anchor(class: ProblemClass) -> String {
 /// The classes the journal has lines of, in the display order, at the side of the list: each a
 /// link to its table, with how many lines it has and, when there are any, how many are new.
 fn class_list(lines: &[report::Line]) -> String {
-    let mut out =
-        String::from("<nav class=\"card side-list\" aria-label=\"Види проблем\"><ul>");
+    let mut out = String::from("<nav class=\"card side-list\" aria-label=\"Види проблем\"><ul>");
     for class in ProblemClass::ALL {
         let total = lines.iter().filter(|l| l.class == class).count();
         if total == 0 {
