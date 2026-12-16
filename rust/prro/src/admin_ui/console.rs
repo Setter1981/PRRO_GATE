@@ -11,7 +11,9 @@
 //! path's, exactly as for 1C. This module writes nothing to the ledger itself.
 //!
 //! **One document per form.** Every drawn form carries its own idempotency key
-//! (`console-<32 hex>`, minted when the form is drawn). A double click or a resubmitted form
+//! (`console-<32 hex>`, minted when the form is drawn); the shift's form — one cashier and PIN
+//! for opening, the X and the Z report — carries one key per button, as the value the pressed
+//! button sends (`shift_form`). A double click or a resubmitted form
 //! posts the same key, and the inbox answers with the document already issued (a replay)
 //! instead of issuing a second one. A refusal before the inbox (a wrong PIN, a form error)
 //! keeps the key; anything that reached the inbox gets a fresh form.
@@ -901,7 +903,7 @@ fn sale_form(
     let v = |k: String| esc(field(posted, &k));
     let mut s = form_open(fiscal_number, ConsoleOp::Sale, csrf, key);
     s.push_str(
-        "<div class=\"table-wrap wide\"><table><thead><tr><th>Назва</th>\
+        "<div class=\"table-wrap wide\"><table class=\"lines\"><thead><tr><th>Назва</th>\
          <th>Код</th><th>Ціна, грн</th><th>Кількість</th><th>Податкова група</th><th>УКТЗЕД</th>\
          <th>Штрихкод</th><th>Акцизні марки (одна на одиницю)</th></tr></thead><tbody>",
     );
@@ -987,7 +989,7 @@ fn return_form(
     s.push_str(&hidden("chek", &o.number));
     s.push_str(
         "<div class=\"table-wrap wide\"><table><thead><tr><th>Товар</th>\
-         <th>Ціна</th><th>Продано</th><th>Повернути</th></tr></thead><tbody>",
+         <th class=\"num\">Ціна</th><th class=\"num\">Продано</th><th>Повернути</th></tr></thead><tbody>",
     );
     for (i, it) in o.sale.items.iter().enumerate() {
         let key = format!("rqty_{i}");
@@ -1054,6 +1056,62 @@ fn simple_form(
     s
 }
 
+/// The shift's ONE form: the cashier and the PIN once, and a button per operation (open the
+/// shift, X report, Z report). Each button posts to its operation's own path (`formaction`)
+/// and carries its OWN key — `idem` is the button's value, and only the pressed button is
+/// sent — so every operation keeps the key and the replay protection it had with a form of its
+/// own; the cashier's PIN still goes with every POST. The form's first button is a disabled,
+/// hidden one: Enter in a field sends nothing, an operation is chosen by its button only.
+fn shift_form(
+    fiscal_number: &str,
+    csrf: &str,
+    who: &str,
+    buttons: [(ConsoleOp, String, &str); 3],
+) -> String {
+    let mut s = format!(
+        "<form method=\"post\" action=\"{}/{}\" class=\"row-form\">{}\
+         <button type=\"submit\" disabled hidden tabindex=\"-1\" aria-hidden=\"true\"></button>",
+        base(fiscal_number),
+        ConsoleOp::OpenShift.path(),
+        hidden("csrf", csrf)
+    );
+    s.push_str(who);
+    s.push_str("<div class=\"break\"></div>");
+    for (op, key, caption) in buttons {
+        s.push_str(&format!(
+            "<div><button{} type=\"submit\" formaction=\"{}/{}\" name=\"idem\" value=\"{}\">{}</button></div>",
+            button_class(op),
+            base(fiscal_number),
+            op.path(),
+            esc(&key),
+            esc(caption)
+        ));
+    }
+    s.push_str("</form>");
+    s
+}
+
+/// Which folded parts of the console are drawn open — the return, the service cash, the
+/// cashier PIN: the return when a sale was found (or a refused return comes back), the service
+/// cash when a refused service form comes back with its typing, the PIN when a cashier still
+/// has the factory PIN (the warning sends them there). Everything else stays folded.
+fn open_parts(found_sale: bool, redrawn: Option<ConsoleOp>, default_pin: bool) -> [bool; 3] {
+    [
+        found_sale,
+        matches!(redrawn, Some(ConsoleOp::ServiceIn | ConsoleOp::ServiceOut)),
+        default_pin,
+    ]
+}
+
+/// The `open` attribute of a folded part.
+fn open_attr(open: bool) -> &'static str {
+    if open {
+        " open"
+    } else {
+        ""
+    }
+}
+
 /// The class attribute of an operation's button: the X report and the service cash operations
 /// are side actions (outline); opening and closing the shift, a sale and a return are the main
 /// action of their group (filled, no class).
@@ -1083,7 +1141,7 @@ async fn render(
         _ => HashMap::new(),
     };
     let mut body = format!(
-        "{}<h1>Каса-консоль {f}</h1>",
+        "{}<h1>Каса-консоль</h1>",
         html::register_head(fiscal_number, RegisterTab::Console)
     );
     match node_state::get(&st.inner.main, fiscal_number).await {
@@ -1104,12 +1162,17 @@ async fn render(
     body.push_str(&format!(
         "<p class=\"small\">Для роботи, коли касова програма не відповідає. Документи йдуть тим \
          самим шляхом і за тими самими правилами, що й запити касової програми.</p>\
-         <p class=\"small\" id=\"print-menu\">Друк: \
+         <details class=\"fold\"><summary>Друк</summary><p class=\"small\" id=\"print-menu\">\
          <a href=\"/kasa/{f}/druk/ostannii\" target=\"_blank\">останній чек</a> · \
          <a href=\"/kasa/{f}/druk/ostannii-z\" target=\"_blank\">останній Z-звіт</a> · \
-         <a href=\"/kasa/{f}/druk/x\" target=\"_blank\">X-звіт зміни</a></p>"
+         <a href=\"/kasa/{f}/druk/x\" target=\"_blank\">X-звіт зміни</a></p></details>"
     ));
     let on_default: Vec<&Cashier> = ctx.cashiers.iter().filter(|c| c.default_pin).collect();
+    let [return_open, service_open, pin_open] = open_parts(
+        flash.original.is_some(),
+        flash.redraw.as_ref().map(|(op, _)| *op),
+        !on_default.is_empty(),
+    );
     if !on_default.is_empty() {
         body.push_str(&format!(
             "<div class=\"banner warn\" role=\"alert\"><strong>Увага: заводський PIN касира ({DEFAULT_PIN}) \
@@ -1135,35 +1198,23 @@ async fn render(
     }
 
     body.push_str("<h2>Зміна</h2><div class=\"card\">");
-    body.push_str(&simple_form(
+    body.push_str(&shift_form(
         fiscal_number,
-        ConsoleOp::OpenShift,
         csrf,
-        &key_for(ConsoleOp::OpenShift),
-        ctx,
-        &cashier,
-        None,
-        "Відкрити зміну",
-    ));
-    body.push_str(&simple_form(
-        fiscal_number,
-        ConsoleOp::XReport,
-        csrf,
-        &key_for(ConsoleOp::XReport),
-        ctx,
-        &cashier,
-        None,
-        "X-звіт",
-    ));
-    body.push_str(&simple_form(
-        fiscal_number,
-        ConsoleOp::ZReport,
-        csrf,
-        &key_for(ConsoleOp::ZReport),
-        ctx,
-        &cashier,
-        None,
-        "Z-звіт — закрити зміну",
+        &who_fields(ctx, &cashier, "shift"),
+        [
+            (
+                ConsoleOp::OpenShift,
+                key_for(ConsoleOp::OpenShift),
+                "Відкрити зміну",
+            ),
+            (ConsoleOp::XReport, key_for(ConsoleOp::XReport), "X-звіт"),
+            (
+                ConsoleOp::ZReport,
+                key_for(ConsoleOp::ZReport),
+                "Z-звіт — закрити зміну",
+            ),
+        ],
     ));
     body.push_str(
         "<p class=\"small\">Продає, повертає, проводить службове внесення чи видачу касир, який \
@@ -1182,12 +1233,18 @@ async fn render(
     body.push_str("</div>");
 
     body.push_str(&format!(
-        "<h2>Повернення</h2><div class=\"card\"><form method=\"get\" action=\"{}\" class=\"row-form\">\
+        "<details class=\"card\"{}><summary><h2>Повернення</h2></summary>\
+         <form method=\"get\" action=\"{}\" class=\"row-form\">\
          <div><label for=\"chek\">Фіскальний номер чека продажу (або офлайн-код)</label>\
          <input id=\"chek\" name=\"chek\" value=\"{}\" required></div>\
          <div><button class=\"secondary\" type=\"submit\">Знайти чек</button></div></form>",
+        open_attr(return_open),
         base(fiscal_number),
-        esc(flash.original.as_ref().map(|o| o.number.as_str()).unwrap_or(""))
+        esc(flash
+            .original
+            .as_ref()
+            .map(|o| o.number.as_str())
+            .unwrap_or(""))
     ));
     if let Some(o) = &flash.original {
         body.push_str(&return_form(
@@ -1200,9 +1257,12 @@ async fn render(
             &cashier,
         ));
     }
-    body.push_str("</div>");
+    body.push_str("</details>");
 
-    body.push_str("<h2>Службові операції</h2><div class=\"card\">");
+    body.push_str(&format!(
+        "<details class=\"card\"{}><summary><h2>Службові операції</h2></summary>",
+        open_attr(service_open)
+    ));
     let amount = |op: ConsoleOp| field(&posted_for(op), "amount").to_string();
     body.push_str(&simple_form(
         fiscal_number,
@@ -1224,12 +1284,13 @@ async fn render(
         Some(&amount(ConsoleOp::ServiceOut)),
         "Службова видача",
     ));
-    body.push_str("</div>");
+    body.push_str("</details>");
 
     if !ctx.recent.is_empty() {
         body.push_str(
-            "<h2>Нещодавні товари</h2><div class=\"table-wrap\"><table><thead><tr><th>Назва</th>\
-             <th>Код</th><th>Ціна</th><th>Група</th><th>УКТЗЕД</th><th>Штрихкод</th></tr></thead><tbody>",
+            "<details class=\"card\"><summary><h2>Нещодавні товари</h2></summary>\
+             <div class=\"table-wrap\"><table><thead><tr><th>Назва</th>\
+             <th>Код</th><th class=\"num\">Ціна</th><th>Група</th><th>УКТЗЕД</th><th>Штрихкод</th></tr></thead><tbody>",
         );
         for g in &ctx.recent {
             body.push_str(&format!(
@@ -1242,17 +1303,19 @@ async fn render(
                 esc(g.barcode.as_deref().unwrap_or("")),
             ));
         }
-        body.push_str("</tbody></table></div>");
+        body.push_str("</tbody></table></div></details>");
     }
 
     body.push_str(&format!(
-        "<h2>PIN касира</h2><div class=\"card\"><form method=\"post\" action=\"{}/pin-kasyra\" class=\"row-form\">{}\
+        "<details class=\"card\"{}><summary><h2>PIN касира</h2></summary>\
+         <form method=\"post\" action=\"{}/pin-kasyra\" class=\"row-form\">{}\
          <div><label for=\"pc\">Касир</label><select id=\"pc\" name=\"cashier\">{}</select></div>\
          <div><label for=\"pcur\">Поточний PIN</label><input id=\"pcur\" name=\"current\" type=\"password\" inputmode=\"numeric\" autocomplete=\"off\" required></div>\
          <div><label for=\"pnew\">Новий PIN (4–12 цифр)</label><input id=\"pnew\" name=\"new\" type=\"password\" inputmode=\"numeric\" autocomplete=\"off\" required></div>\
          <div><label for=\"prep\">Повторіть новий PIN</label><input id=\"prep\" name=\"confirm\" type=\"password\" inputmode=\"numeric\" autocomplete=\"off\" required></div>\
          <div><button class=\"secondary\" type=\"submit\">Змінити PIN</button></div></form>\
-         <p class=\"small\">PIN належить касирові, а не касі: той самий PIN діє на всіх касах, де він працює.</p></div>",
+         <p class=\"small\">PIN належить касирові, а не касі: той самий PIN діє на всіх касах, де він працює.</p></details>",
+        open_attr(pin_open),
         base(fiscal_number),
         hidden("csrf", csrf),
         ctx.cashiers
@@ -1926,6 +1989,74 @@ mod tests {
             };
             assert_eq!(button_class(op), want, "{op:?}");
         }
+    }
+
+    /// The folded parts open only for a reason: the return for a found sale, the service cash
+    /// for a refused service form (not for another refused form), the PIN for a cashier on the
+    /// factory PIN.
+    #[test]
+    fn folded_parts_open_only_for_their_reason() {
+        assert_eq!(open_parts(false, None, false), [false, false, false]);
+        assert_eq!(open_parts(true, None, false), [true, false, false]);
+        for op in [ConsoleOp::ServiceIn, ConsoleOp::ServiceOut] {
+            assert_eq!(open_parts(false, Some(op), false), [false, true, false]);
+        }
+        for op in [
+            ConsoleOp::OpenShift,
+            ConsoleOp::Sale,
+            ConsoleOp::Return,
+            ConsoleOp::XReport,
+            ConsoleOp::ZReport,
+        ] {
+            assert_eq!(open_parts(false, Some(op), false), [false, false, false]);
+        }
+        assert_eq!(open_parts(false, None, true), [false, false, true]);
+        assert_eq!(open_attr(true), " open");
+        assert_eq!(open_attr(false), "");
+    }
+
+    /// The shift's form: one cashier + PIN, a disabled hidden first button (Enter sends
+    /// nothing), then a button per operation posting to that operation with ITS key — no key
+    /// field of the form's own, so only the pressed button's key is sent.
+    #[test]
+    fn the_shift_form_has_one_cashier_and_a_key_per_button() {
+        let s = shift_form(
+            "4000000001",
+            "tok",
+            "<WHO>",
+            [
+                (ConsoleOp::OpenShift, "console-a".into(), "Відкрити"),
+                (ConsoleOp::XReport, "console-b".into(), "X"),
+                (ConsoleOp::ZReport, "console-c".into(), "Z"),
+            ],
+        );
+        assert!(
+            s.starts_with(
+                "<form method=\"post\" action=\"/kasa/4000000001/konsol/vidkryty-zminu\" \
+                 class=\"row-form\"><input type=\"hidden\" name=\"csrf\" value=\"tok\">\
+                 <button type=\"submit\" disabled hidden tabindex=\"-1\" aria-hidden=\"true\">\
+                 </button><WHO><div class=\"break\"></div><div><button type=\"submit\" \
+                 formaction=\"/kasa/4000000001/konsol/vidkryty-zminu\""
+            ),
+            "{s}"
+        );
+        assert_eq!(s.matches("<WHO>").count(), 1, "one cashier + PIN: {s}");
+        assert_eq!(s.matches("name=\"idem\"").count(), 3, "{s}");
+        assert!(!s.contains("type=\"hidden\" name=\"idem\""), "{s}");
+        for (op, key, class) in [
+            ("vidkryty-zminu", "console-a", ""),
+            ("x-zvit", "console-b", " class=\"secondary\""),
+            ("z-zvit", "console-c", ""),
+        ] {
+            assert!(
+                s.contains(&format!(
+                    "<button{class} type=\"submit\" formaction=\"/kasa/4000000001/konsol/{op}\" \
+                     name=\"idem\" value=\"{key}\">"
+                )),
+                "{op}: {s}"
+            );
+        }
+        assert!(s.ends_with("Z</button></div></form>"), "{s}");
     }
 
     #[test]
