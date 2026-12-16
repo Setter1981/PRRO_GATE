@@ -14,25 +14,38 @@
 -- group is refused before anything is minted; a line in an excise group must also carry a УКТ ЗЕД
 -- code, on a sale and on a return.
 --
+-- The same row carries a second setting, "sale by whole bottles only" (the strict check of excise
+-- stamps; operator ruling 2026-12-16). Alcohol is also sold by the portion — a bar pours one bottle
+-- into many receipts (the same stamp lawfully repeats across receipts), a cocktail is one unit
+-- with two stamps, a quantity may be fractional — so the count of stamps is checked only where
+-- the operator turns it on (a shop): then every line that carries stamps, of a sale or a return,
+-- has a whole quantity and one stamp per unit, and no stamp repeats in the receipt. On every
+-- register, whatever the setting, a stamp must be a stamp (non-blank, no whitespace or control
+-- characters inside, at most 64 characters — `check01.xsd` `EXCISELABEL`) and must not repeat in
+-- one line.
+--
 -- WHO READS IT
 -- ------------
 -- `db::repositories::excise_sale_settings::get` — called by the ingress conversion
 -- (`runtime::ingress::convert::convert_to_signer_payload`, the excise guard beside the forbidden
 -- group guard; a pool read BEFORE the inbox insert and outside any write transaction) when a SALE
--- has a line in an excise group, and by the register's settings page of the admin UI.
+-- has a line in an excise group or a receipt carries excise stamps, and by the register's
+-- settings page of the admin UI.
 --
 -- WHO WRITES IT
 -- -------------
 -- `admin_w4_z0::set_excise_sale_by` only — called by `prro admin set-excise-sale` and by the
 -- register's settings page of the admin UI (one implementation, two entries), in one short
--- `BEGIN IMMEDIATE` transaction with its audit row `ADMIN_FN_EXCISE_SALE_SET`.
+-- `BEGIN IMMEDIATE` transaction with its audit row `ADMIN_FN_EXCISE_SALE_SET`; it writes both
+-- settings (the one not changed keeps its stored value).
 --
 -- ROWS
 -- ----
--- No row = NOT allowed (the default) — existing registers included: a register that sold
--- excisable goods before this migration must have the setting turned on by the operator. The
--- setting is read at the moment a request is converted: a request already accepted (in the inbox)
--- is not judged again — its retry, its re-issue offline and its recovery carry on.
+-- No row = NOT allowed and NOT by whole bottles only (the defaults) — existing registers included:
+-- a register that sold excisable goods before this migration must have the setting turned on by
+-- the operator. The settings are read at the moment a request is converted: a request already
+-- accepted (in the inbox) is not judged again — its retry, its re-issue offline and its recovery
+-- carry on.
 --
 -- NUMBER
 -- ------
@@ -44,7 +57,10 @@
 CREATE TABLE excise_sale_settings (
     fiscal_number TEXT PRIMARY KEY REFERENCES fiscal_number_config(fiscal_number),
     -- 1 — the register may sell excisable goods; 0 — it may not.
-    allowed       INTEGER NOT NULL CHECK (allowed IN (0, 1)),
+    allowed          INTEGER NOT NULL CHECK (allowed IN (0, 1)),
+    -- 1 — sale by whole bottles only: the strict check of excise stamps; 0 — stamps are not
+    -- counted (alcohol poured by the portion).
+    whole_units_only INTEGER NOT NULL CHECK (whole_units_only IN (0, 1)),
     -- When it was last changed (RFC 3339, UTC).
     updated_at    TEXT NOT NULL
 ) STRICT;

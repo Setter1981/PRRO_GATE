@@ -143,6 +143,10 @@ pub fn http_status_for_error_code(code: &str) -> u16 {
         // goods (a sale), or no УКТ ЗЕД code (a sale or a return); pre-inbox, row-less.
         | "EXCISE_SALE_NOT_ALLOWED"
         | "EXCISE_UKTZED_REQUIRED"
+        // Excise stamps: not a stamp, given twice, or (by whole bottles only) not one per unit.
+        | "EXCISE_STAMP_INVALID"
+        | "EXCISE_STAMP_REPEATED"
+        | "EXCISE_STAMP_COUNT_MISMATCH"
         | "RETURN_CHECK_NUMBER_INVALID"
         | "NO_OPEN_SHIFT"
         // RS-3 A2 (T1) — ShiftGuardRefused carries one of these specific
@@ -373,6 +377,9 @@ fn convert_error_code(e: &ConvertError) -> &'static str {
         ConvertError::TaxTableRead(_) => "INTERNAL_ERROR",
         ConvertError::ExciseSaleNotAllowed { .. } => "EXCISE_SALE_NOT_ALLOWED",
         ConvertError::ExciseUktzedRequired { .. } => "EXCISE_UKTZED_REQUIRED",
+        ConvertError::ExciseStampInvalid { .. } => "EXCISE_STAMP_INVALID",
+        ConvertError::ExciseStampRepeated { .. } => "EXCISE_STAMP_REPEATED",
+        ConvertError::ExciseStampCountMismatch { .. } => "EXCISE_STAMP_COUNT_MISMATCH",
         ConvertError::ExciseCheckRead(_) => "INTERNAL_ERROR",
         ConvertError::ReturnCheckNumberNotSupported => "RETURN_CHECK_NUMBER_NOT_SUPPORTED",
         ConvertError::ReturnCheckNumberInvalid { .. } => "RETURN_CHECK_NUMBER_INVALID",
@@ -615,18 +622,21 @@ async fn handle_x_report(
 /// The audit event of a receipt refused for an excisable line (operator decision 2026-12-16).
 pub const EXCISE_REFUSED_AUDIT_EVENT: &str = "INGRESS_EXCISE_REFUSED";
 
-/// Operator decision 2026-12-16 — a sale or a return refused for an excisable line (the register
-/// may not sell excisable goods, or a line without its УКТ ЗЕД code) leaves a row in the
-/// register's journal: nothing is minted, but the attempt is on record. Every other conversion
-/// refusal writes nothing, as before. One autocommit row, outside any transaction; a failed write
-/// is logged and the refusal stands.
+/// The audit event of a receipt refused for its excise stamps (operator ruling 2026-12-16).
+pub const EXCISE_STAMP_REFUSED_AUDIT_EVENT: &str = "INGRESS_EXCISE_STAMP_REFUSED";
+
+/// Operator decisions 2026-12-16 — a sale or a return refused for an excisable line (the register
+/// may not sell excisable goods, or a line without its УКТ ЗЕД code) or for its excise stamps
+/// leaves a row in the register's journal: nothing is minted, but the attempt is on record. Every
+/// other conversion refusal writes nothing, as before. One autocommit row, outside any
+/// transaction; a failed write is logged and the refusal stands.
 async fn audit_excise_refusal(
     main_pool: &SqlitePool,
     fiscal_number: &str,
     cmd: &CanonicalCommand,
     e: &ConvertError,
 ) {
-    let (item_name, tax_group, letter) = match e {
+    let (event, details) = match e {
         ConvertError::ExciseSaleNotAllowed {
             item_name,
             tax_group,
@@ -636,24 +646,46 @@ async fn audit_excise_refusal(
             item_name,
             tax_group,
             letter,
-        } => (item_name, tax_group, letter),
+        } => (
+            EXCISE_REFUSED_AUDIT_EVENT,
+            serde_json::json!({"item_name": item_name, "tax_group": tax_group, "letter": letter}),
+        ),
+        ConvertError::ExciseStampInvalid {
+            item_name, stamp, ..
+        }
+        | ConvertError::ExciseStampRepeated { item_name, stamp } => (
+            EXCISE_STAMP_REFUSED_AUDIT_EVENT,
+            serde_json::json!({"item_name": item_name, "stamp": stamp}),
+        ),
+        ConvertError::ExciseStampCountMismatch {
+            item_name,
+            quantity_milli,
+            stamps,
+        } => (
+            EXCISE_STAMP_REFUSED_AUDIT_EVENT,
+            serde_json::json!({
+                "item_name": item_name,
+                "quantity_milli": quantity_milli,
+                "stamps": stamps,
+            }),
+        ),
         _ => return,
     };
-    let payload = serde_json::json!({
+    let mut payload = serde_json::json!({
         "fn": fiscal_number,
         "code": convert_error_code(e),
         "command_type": command_type_wire(cmd.command_type),
         "idempotency_key": cmd.idempotency_key,
-        "item_name": item_name,
-        "tax_group": tax_group,
-        "letter": letter,
-    })
-    .to_string();
+    });
+    if let (Some(all), serde_json::Value::Object(more)) = (payload.as_object_mut(), details) {
+        all.extend(more);
+    }
+    let payload = payload.to_string();
     if let Err(ae) = audit_log::append(
         main_pool,
         "fiscal_number",
         fiscal_number,
-        EXCISE_REFUSED_AUDIT_EVENT,
+        event,
         Severity::Warning,
         None,
         Some(&payload),

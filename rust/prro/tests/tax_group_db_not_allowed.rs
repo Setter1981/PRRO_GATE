@@ -40,7 +40,7 @@ async fn register() -> (tempfile::TempDir, SqlitePool, SqlitePool) {
     .execute(&main)
     .await
     .expect("register");
-    prro::admin_w4_z0::set_excise_sale_by(&main, FN, true, None)
+    prro::admin_w4_z0::set_excise_sale_by(&main, FN, Some(true), None, None)
         .await
         .expect("excise sale allowed");
     (dir, main, secure)

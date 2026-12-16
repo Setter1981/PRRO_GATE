@@ -485,7 +485,12 @@ goods that need none**. Set it on the register's «Налаштування» pa
 ```bash
 prro admin set-excise-sale --config <cfg> --fn <FN> --allowed yes   # in the licence, or goods that need none
 prro admin set-excise-sale --config <cfg> --fn <FN> --allowed no    # not allowed (the default)
+prro admin set-excise-sale --config <cfg> --fn <FN> --whole-bottles yes   # a shop: strict check of stamps
+prro admin set-excise-sale --config <cfg> --fn <FN> --whole-bottles no    # poured by the portion (the default)
 ```
+
+At least one of `--allowed` / `--whole-bottles` is needed; the one not given keeps its stored
+value. The page («Продаж лише цілими пляшками (сувора перевірка акцизних марок)») writes the same.
 
 Stored in the main DB (`excise_sale_settings`, migration 054; no row = not allowed); runs beside a
 serving gateway and applies to the next request. A tax group is an excise group when its levy rate
@@ -496,7 +501,21 @@ before anything is minted:
 - a **sale** with a line in an excise group on a register not allowed to sell excisable goods is
   refused `EXCISE_SALE_NOT_ALLOWED` (422); a return is not (the fine is for selling);
 - a line in an excise group without its УКТ ЗЕД code (`uktzed`) is refused `EXCISE_UKTZED_REQUIRED`
-  (422), on a sale and on a return.
+  (422), on a sale and on a return;
+- excise stamps (`excise_stamps`), every line that carries any, a sale or a return, whatever its
+  group: on every register a stamp must be a stamp — non-blank, no whitespace or control character
+  inside, at most 64 characters (`check01.xsd` `EXCISELABEL`) — `EXCISE_STAMP_INVALID`, and must
+  not repeat in one line (a double scan, compared trimmed) — `EXCISE_STAMP_REPEATED`. Alcohol is
+  also sold by the portion (one bottle poured into many receipts, a cocktail of two stamps, a
+  fractional quantity), so nothing more is asked unless the register sells **by whole bottles
+  only**: then a line with stamps has a whole quantity and one stamp per unit
+  (`EXCISE_STAMP_COUNT_MISMATCH`) and no stamp repeats in the receipt (`EXCISE_STAMP_REPEATED`).
+  Whether a line needs a stamp at all is not checked (beer has none). The cash console obeys the
+  same rule.
+
+The order on one receipt: `TAX_GROUP_NOT_ALLOWED` → `EXCISE_SALE_NOT_ALLOWED` →
+`EXCISE_UKTZED_REQUIRED` → `EXCISE_STAMP_INVALID` → `EXCISE_STAMP_REPEATED` →
+`EXCISE_STAMP_COUNT_MISMATCH`.
 
 A request already accepted is not judged again: its retry (same idempotency key) is answered from
 the inbox, and its re-issue offline after a send that never left carries on, whatever the setting
@@ -504,8 +523,9 @@ says now.
 
 | Event | Severity | Meaning |
 |-------|----------|---------|
-| `ADMIN_FN_EXCISE_SALE_SET` | Info | The setting changed (`allowed`, `previous`, `previous_set` — `false` when the previous setting was the default); actor `admin_ui` from the page. |
+| `ADMIN_FN_EXCISE_SALE_SET` | Info | The settings changed (`allowed`, `whole_units_only`, `previous` — both as they were, `previous_set` — `false` when they were the defaults); actor `admin_ui` from the page. |
 | `INGRESS_EXCISE_REFUSED` | Warning | A sale / return was refused for an excise line (`code`, `command_type`, `idempotency_key`, `item_name`, `tax_group`, `letter`); nothing was minted. |
+| `INGRESS_EXCISE_STAMP_REFUSED` | Warning | A sale / return was refused for its excise stamps (`code`, `command_type`, `idempotency_key`, `item_name`, and `stamp` or `quantity_milli` + `stamps`); nothing was minted. |
 
 ---
 

@@ -383,7 +383,7 @@ fn check_golden(name: &str, doc: &Document, profile: &RegisterProfile) {
 async fn every_issued_kind_is_printable_from_the_ledger_through_every_selector() {
     let s = stand_with(false).await;
     // The wine is in an excise group: the register may sell it (migration 054).
-    prro::admin_w4_z0::set_excise_sale_by(s.db(), FN, true, None)
+    prro::admin_w4_z0::set_excise_sale_by(s.db(), FN, Some(true), None, None)
         .await
         .expect("excise sale allowed");
 
@@ -1080,7 +1080,7 @@ fn barcode_lines(doc: &Document, profile: &RegisterProfile, width: u16) -> Vec<S
 async fn an_items_barcode_is_printed_from_the_stored_document_on_every_receipt_kind() {
     let s = stand_with(false).await;
     // The wine is in an excise group: the register may sell it (migration 054).
-    prro::admin_w4_z0::set_excise_sale_by(s.db(), FN, true, None)
+    prro::admin_w4_z0::set_excise_sale_by(s.db(), FN, Some(true), None, None)
         .await
         .expect("excise sale allowed");
     answer(

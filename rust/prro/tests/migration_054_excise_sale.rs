@@ -1,11 +1,11 @@
-//! Migration 054 — `excise_sale_settings` (operator decision 2026-12-16). Pinned on an UPGRADE of a
-//! database migrated up to 052 that already holds a register: the register has no row, so the
-//! default — sale of excisable goods NOT allowed — applies; the CHECK admits only 0 / 1, and the
-//! foreign key refuses an unknown register.
+//! Migration 054 — `excise_sale_settings` (operator decisions 2026-12-16). Pinned on an UPGRADE of
+//! a database migrated up to 052 that already holds a register: the register has no row, so the
+//! defaults — sale of excisable goods NOT allowed, stamps NOT counted (no "whole bottles only") —
+//! apply; the CHECKs admit only 0 / 1, and the foreign key refuses an unknown register.
 
 use std::str::FromStr;
 
-use prro::db::repositories::excise_sale_settings;
+use prro::db::repositories::excise_sale_settings::{self, ExciseSaleSettings};
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePool, SqlitePoolOptions};
 
 const FN: &str = "4000000054";
@@ -64,36 +64,48 @@ async fn upgrade_from_052_leaves_an_existing_register_not_allowed_to_sell_excisa
         None,
         "an existing register has no row"
     );
-    assert!(
-        !excise_sale_settings::get(&pool, FN).await.unwrap(),
-        "no row: not allowed"
-    );
+    let defaults = excise_sale_settings::get(&pool, FN).await.unwrap();
+    assert!(!defaults.allowed, "no row: not allowed");
+    assert!(!defaults.whole_units_only, "no row: stamps not counted");
+    assert_eq!(defaults, ExciseSaleSettings::DEFAULT);
 
-    // The CHECK: only 0 / 1.
-    for (allowed, ok) in [(1_i64, true), (0, true), (2, false), (-1, false)] {
+    // The CHECKs: only 0 / 1, in both columns.
+    for (allowed, whole, ok) in [
+        (1_i64, 0_i64, true),
+        (0, 1, true),
+        (2, 0, false),
+        (-1, 0, false),
+        (0, 2, false),
+        (0, -1, false),
+    ] {
         let r = sqlx::query(
-            "INSERT OR REPLACE INTO excise_sale_settings (fiscal_number, allowed, updated_at) \
-             VALUES (?, ?, '2026-12-16T00:00:00Z')",
+            "INSERT OR REPLACE INTO excise_sale_settings \
+             (fiscal_number, allowed, whole_units_only, updated_at) \
+             VALUES (?, ?, ?, '2026-12-16T00:00:00Z')",
         )
         .bind(FN)
         .bind(allowed)
+        .bind(whole)
         .execute(&pool)
         .await;
         assert_eq!(
             r.is_ok(),
             ok,
-            "excise_sale_settings.allowed {allowed}: {r:?}"
+            "excise_sale_settings ({allowed}, {whole}): {r:?}"
         );
     }
     assert_eq!(
         excise_sale_settings::get_stored(&pool, FN).await.unwrap(),
-        Some(false),
-        "the last accepted value"
+        Some(ExciseSaleSettings {
+            allowed: false,
+            whole_units_only: true
+        }),
+        "the last accepted values"
     );
     // An unknown register has no setting row.
     let r = sqlx::query(
-        "INSERT INTO excise_sale_settings (fiscal_number, allowed, updated_at) \
-         VALUES ('4999999999', 1, '2026-12-16T00:00:00Z')",
+        "INSERT INTO excise_sale_settings (fiscal_number, allowed, whole_units_only, updated_at) \
+         VALUES ('4999999999', 1, 0, '2026-12-16T00:00:00Z')",
     )
     .execute(&pool)
     .await;

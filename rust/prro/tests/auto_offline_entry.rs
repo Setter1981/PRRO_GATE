@@ -1410,7 +1410,7 @@ async fn an_accepted_excise_sale_is_reissued_offline_after_the_permission_was_sw
     prro::runtime::bootstrap::bootstrap_fn_defaults(secure, FN)
         .await
         .expect("default tax groups and payment forms");
-    prro::admin_w4_z0::set_excise_sale_by(pool, FN, true, None)
+    prro::admin_w4_z0::set_excise_sale_by(pool, FN, Some(true), None, None)
         .await
         .expect("allowed");
     let opened = drive(
@@ -1459,7 +1459,7 @@ async fn an_accepted_excise_sale_is_reissued_offline_after_the_permission_was_sw
     .await;
 
     // Switched off before the write path serves it: a NEW request is refused now.
-    prro::admin_w4_z0::set_excise_sale_by(pool, FN, false, None)
+    prro::admin_w4_z0::set_excise_sale_by(pool, FN, Some(false), None, None)
         .await
         .expect("not allowed");
     assert!(matches!(

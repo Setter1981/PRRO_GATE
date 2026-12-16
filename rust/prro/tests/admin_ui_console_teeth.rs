@@ -649,11 +649,16 @@ async fn the_forms_offer_what_the_register_has() {
 }
 
 /// A return by the sale's number: the sale's payment form preselected; never more than was
-/// sold; excise goods whole; a refusal before the inbox (no cash for a cash refund) keeps the
-/// return form and its key; corrected, the whole sale is returned.
+/// sold; excise goods whole (on a register that sells by whole bottles only — the ingress's rule,
+/// migration 054; `excise_stamps.rs` has the register selling by the portion); a refusal before
+/// the inbox (no cash for a cash refund) keeps the return form and its key; corrected, the whole
+/// sale is returned.
 #[tokio::test]
 async fn a_return_follows_its_sale() {
     let s = stand().await;
+    prro::admin_w4_z0::set_excise_sale_by(s.db(), FN, None, Some(true), None)
+        .await
+        .expect("sale by whole bottles only");
     let (cookie, csrf) = sign_in(&s.router).await;
     let page = console_page(&s, &cookie, "").await;
     let r = open_shift(&s, &cookie, &csrf, &page).await;
@@ -715,15 +720,19 @@ async fn a_return_follows_its_sale() {
         "the return form is drawn again, its key kept"
     );
 
-    // Part of an excise good.
+    // Part of an excise good: it carries the line's two stamps for one unit — refused before the
+    // inbox, the form and its key kept.
     let r = post_return(returning("", "1", "2")).await;
-    assert_eq!(r.status.as_u16(), 400, "{}", visible_text(&r.body));
+    assert_eq!(r.status.as_u16(), 422, "{}", visible_text(&r.body));
     assert!(
-        visible_text(&r.body)
-            .contains("Рядок 2: товар з акцизними марками повертається повністю або ніяк."),
+        visible_text(&r.body).contains(
+            "кількість товару не дорівнює кількості акцизних марок (код \
+             EXCISE_STAMP_COUNT_MISMATCH)"
+        ),
         "{}",
         visible_text(&r.body)
     );
+    assert_eq!(form_field(&r.body, &ret, "idem"), key);
 
     // A cash refund with no cash in the drawer: the write path refuses before the inbox.
     let r = post_return(returning("2", "2", "1")).await;
@@ -780,7 +789,7 @@ async fn a_sale_with_a_discount_or_two_tax_groups_is_not_returned_here() {
     .await;
     // The beer's second group (4, `ГА`) is an excise group: the register may sell excisable
     // goods and the line carries its УКТ ЗЕД code (migration 054).
-    prro::admin_w4_z0::set_excise_sale_by(s.db(), FN, true, None)
+    prro::admin_w4_z0::set_excise_sale_by(s.db(), FN, Some(true), None, None)
         .await
         .expect("excise sale allowed");
     let dual = sale_from_1c(

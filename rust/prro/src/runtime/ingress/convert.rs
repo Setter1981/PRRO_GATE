@@ -55,7 +55,7 @@ use crate::xml::{calc_tax, CalcTaxError};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sqlx::SqlitePool;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use thiserror::Error;
 
 /// The signer-ready payload + its canonical hash (over the CONVERTED
@@ -171,7 +171,37 @@ pub enum ConvertError {
         letter: String,
     },
 
-    /// The register's excise-sale setting or its inbox could not be read for the excise check.
+    /// An excise stamp of a line (`excise_stamps`) is not a stamp: blank, with whitespace or
+    /// control characters inside, or longer than the tax service's schema takes (64 characters).
+    /// Every register, a SALE or a RETURN, whatever the line's group (operator ruling
+    /// 2026-12-16). Fail-closed pre-inbox: nothing is minted.
+    #[error("item {item_name:?}: excise stamp {stamp:?} is not a stamp ({reason})")]
+    ExciseStampInvalid {
+        item_name: String,
+        stamp: String,
+        reason: &'static str,
+    },
+
+    /// The same excise stamp twice in one line (a double scan) — on every register; or twice in
+    /// one receipt on a register that sells by whole bottles only (operator ruling 2026-12-16).
+    /// Stamps are compared trimmed. Fail-closed pre-inbox: nothing is minted.
+    #[error("item {item_name:?}: excise stamp {stamp:?} is given twice")]
+    ExciseStampRepeated { item_name: String, stamp: String },
+
+    /// On a register that sells by whole bottles only: a line with excise stamps whose quantity
+    /// is not a whole number of units, or whose number of stamps is not that number (operator
+    /// ruling 2026-12-16). Fail-closed pre-inbox: nothing is minted.
+    #[error(
+        "item {item_name:?}: {stamps} excise stamp(s) for a quantity of {quantity_milli} \
+         thousandths — this register sells by whole bottles only: one stamp per whole unit"
+    )]
+    ExciseStampCountMismatch {
+        item_name: String,
+        quantity_milli: u64,
+        stamps: usize,
+    },
+
+    /// The register's excise-sale settings or its inbox could not be read for the excise check.
     #[error("excise check read failed: {0}")]
     ExciseCheckRead(String),
 
@@ -1231,16 +1261,39 @@ fn has_uktzed(line: &FiscalLine) -> bool {
 /// 2. every excisable line, of a sale or of a return, needs its УКТ ЗЕД code
 ///    ([`has_uktzed`]) → [`ConvertError::ExciseUktzedRequired`] naming the first without one.
 ///
+/// 3. the excise stamps of every line that carries any, whatever its group
+///    ([`excise_stamp_refusal`], under the register's "sale by whole bottles only" setting).
+///
 /// A request already recorded in the inbox under its key is not judged again: it was judged when
 /// it was first converted, and the inbox answers its retry — the retry of an issued receipt must
-/// not become a refusal because the setting was switched off since. Pool reads only, before
-/// anything is minted, outside any write transaction.
-async fn refuse_excise_not_allowed_or_without_code(
+/// not become a refusal because a setting was switched since. Pool reads only, before anything is
+/// minted, outside any write transaction.
+async fn refuse_excise(
     cmd: &CanonicalCommand,
     fiscal_number: &str,
     main_pool: &SqlitePool,
     secure_pool: &SqlitePool,
 ) -> Result<(), ConvertError> {
+    let Some(refused) = excise_refusal(cmd, fiscal_number, main_pool, secure_pool).await? else {
+        return Ok(());
+    };
+    // Already recorded: the inbox answers it (replay / conflict) — not judged again.
+    if ingress_inbox::is_recorded(main_pool, fiscal_number, &cmd.idempotency_key)
+        .await
+        .map_err(|e| ConvertError::ExciseCheckRead(e.to_string()))?
+    {
+        return Ok(());
+    }
+    Err(refused)
+}
+
+/// The refusal [`refuse_excise`] gives a receipt, before the inbox is asked about it.
+async fn excise_refusal(
+    cmd: &CanonicalCommand,
+    fiscal_number: &str,
+    main_pool: &SqlitePool,
+    secure_pool: &SqlitePool,
+) -> Result<Option<ConvertError>, ConvertError> {
     // Per group number: `(letter, is an excise group)`; `None` — not in the table.
     let mut groups: BTreeMap<u8, Option<(String, bool)>> = BTreeMap::new();
     // Each excisable line, with the first excise group it carries.
@@ -1267,41 +1320,123 @@ async fn refuse_excise_not_allowed_or_without_code(
             }
         }
     }
-    let Some((first_line, first_group, first_letter)) = excisable.first() else {
-        return Ok(());
-    };
-    let read = |e: sqlx::Error| ConvertError::ExciseCheckRead(e.to_string());
+    let has_stamps = cmd
+        .payload
+        .goods
+        .iter()
+        .any(|line| !line.excise_stamps.is_empty());
+    if excisable.is_empty() && !has_stamps {
+        return Ok(None);
+    }
+    let settings = excise_sale_settings::get(main_pool, fiscal_number)
+        .await
+        .map_err(|e| ConvertError::ExciseCheckRead(e.to_string()))?;
     // 1. A sale needs the register's permission; a return does not.
-    let not_allowed = cmd.command_type == CommandType::Sell
-        && !excise_sale_settings::get(main_pool, fiscal_number)
-            .await
-            .map_err(read)?;
-    let refusal = if not_allowed {
-        Some(ConvertError::ExciseSaleNotAllowed {
-            item_name: first_line.name.clone(),
-            tax_group: *first_group,
-            letter: first_letter.clone(),
-        })
-    } else {
-        // 2. Every excisable line, of a sale or of a return, needs its УКТ ЗЕД code.
-        let missing = excisable.iter().find(|(line, ..)| !has_uktzed(line));
-        missing.map(|(line, tax_group, letter)| ConvertError::ExciseUktzedRequired {
+    if let Some((first_line, first_group, first_letter)) = excisable.first() {
+        if cmd.command_type == CommandType::Sell && !settings.allowed {
+            return Ok(Some(ConvertError::ExciseSaleNotAllowed {
+                item_name: first_line.name.clone(),
+                tax_group: *first_group,
+                letter: first_letter.clone(),
+            }));
+        }
+    }
+    // 2. Every excisable line, of a sale or of a return, needs its УКТ ЗЕД code.
+    let missing = excisable.iter().find(|(line, ..)| !has_uktzed(line));
+    if let Some((line, tax_group, letter)) = missing {
+        return Ok(Some(ConvertError::ExciseUktzedRequired {
             item_name: line.name.clone(),
             tax_group: *tax_group,
             letter: letter.clone(),
-        })
-    };
-    let Some(refused) = refusal else {
-        return Ok(());
-    };
-    // Already recorded: the inbox answers it (replay / conflict) — not judged again.
-    if ingress_inbox::is_recorded(main_pool, fiscal_number, &cmd.idempotency_key)
-        .await
-        .map_err(read)?
-    {
-        return Ok(());
+        }));
     }
-    Err(refused)
+    // 3. The excise stamps.
+    Ok(excise_stamp_refusal(
+        &cmd.payload.goods,
+        settings.whole_units_only,
+    ))
+}
+
+/// The longest excise stamp the tax service's schema takes: `check01.xsd` types `EXCISELABEL` as
+/// `Str64Column` (`DGStr64`: `maxLength 64`), and the signer writes a stamp as given into
+/// `<CA CA="…">` (`xml::emit`).
+pub const EXCISE_STAMP_MAX_CHARS: usize = 64;
+
+/// Why a stamp is not one, or `None`. Nothing narrower than the schema is asked — a paper stamp
+/// is a series and a number, an electronic one looks different — only that it is something:
+/// non-blank, no whitespace or control character inside, within the schema's length.
+fn stamp_flaw(stamp: &str) -> Option<&'static str> {
+    let trimmed = stamp.trim();
+    if trimmed.is_empty() {
+        return Some("blank");
+    }
+    if trimmed
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Some("whitespace or a control character inside");
+    }
+    // The schema's limit is on what is signed: the stamp as given.
+    if stamp.chars().count() > EXCISE_STAMP_MAX_CHARS {
+        return Some("longer than 64 characters");
+    }
+    None
+}
+
+/// Operator rulings 2026-12-16 — the excise stamps (`FiscalLine::excise_stamps`) of a SALE or a
+/// RETURN, every line that carries any, whatever its tax group. Alcohol is also sold by the
+/// portion (a bar pours one bottle into many receipts; a cocktail is one unit with two stamps; a
+/// quantity may be fractional), so nothing is assumed about their count unless the register sells
+/// by whole bottles only (`whole_units_only`). Whether a line needs a stamp at all is not judged
+/// (beer has none); a line without stamps is not this rule's business. Over the whole receipt,
+/// in this order:
+/// 1. every stamp is a stamp ([`stamp_flaw`]) → [`ConvertError::ExciseStampInvalid`];
+/// 2. no stamp twice in one line (a double scan) — and, by whole bottles only, none twice in the
+///    receipt — compared trimmed → [`ConvertError::ExciseStampRepeated`];
+/// 3. by whole bottles only: a whole quantity and one stamp per unit →
+///    [`ConvertError::ExciseStampCountMismatch`].
+///
+/// ONE rule for the ingress and the cash console (which builds its documents through the
+/// ingress); pure.
+pub fn excise_stamp_refusal(goods: &[FiscalLine], whole_units_only: bool) -> Option<ConvertError> {
+    for line in goods {
+        for stamp in &line.excise_stamps {
+            if let Some(reason) = stamp_flaw(stamp) {
+                return Some(ConvertError::ExciseStampInvalid {
+                    item_name: line.name.clone(),
+                    stamp: stamp.clone(),
+                    reason,
+                });
+            }
+        }
+    }
+    let mut in_receipt: HashSet<&str> = HashSet::new();
+    for line in goods {
+        let mut in_line: HashSet<&str> = HashSet::new();
+        for stamp in &line.excise_stamps {
+            let stamp = stamp.trim();
+            if !in_line.insert(stamp) || (whole_units_only && in_receipt.contains(stamp)) {
+                return Some(ConvertError::ExciseStampRepeated {
+                    item_name: line.name.clone(),
+                    stamp: stamp.to_string(),
+                });
+            }
+        }
+        in_receipt.extend(in_line);
+    }
+    if whole_units_only {
+        for line in goods.iter().filter(|line| !line.excise_stamps.is_empty()) {
+            let whole = line.quantity_milli % 1000 == 0;
+            if !whole || line.excise_stamps.len() as u64 != line.quantity_milli / 1000 {
+                return Some(ConvertError::ExciseStampCountMismatch {
+                    item_name: line.name.clone(),
+                    quantity_milli: line.quantity_milli,
+                    stamps: line.excise_stamps.len(),
+                });
+            }
+        }
+    }
+    None
 }
 
 /// The fiscal number of the receipt a RETURN refers to, as it goes to DPS in
@@ -1526,8 +1661,7 @@ pub async fn convert_to_signer_payload(
             // so the inner CheckJson is direction-agnostic (no data lost).
             let dual_tax_active = cmd.payload.dual_tax_mode.is_some();
             refuse_forbidden_tax_groups(cmd, fiscal_number, secure_pool).await?;
-            refuse_excise_not_allowed_or_without_code(cmd, fiscal_number, main_pool, secure_pool)
-                .await?;
+            refuse_excise(cmd, fiscal_number, main_pool, secure_pool).await?;
             let items = cmd
                 .payload
                 .goods
@@ -2130,6 +2264,68 @@ mod tests {
         }
         for present in ["2203001000", " 2203 ", "x"] {
             assert!(has_uktzed(&with(Some(present))), "{present:?}");
+        }
+    }
+
+    /// Operator rulings 2026-12-16 — the excise stamp rule, both modes, in its order.
+    #[test]
+    fn excise_stamps_are_judged_by_one_rule_in_both_modes() {
+        let stamped = |name: &str, quantity_milli: u64, stamps: &[&str]| FiscalLine {
+            excise_stamps: stamps.iter().map(|s| s.to_string()).collect(),
+            ..line(Some(7), name, 100, quantity_milli)
+        };
+        let code = |e: Option<ConvertError>| match e {
+            None => "ok",
+            Some(ConvertError::ExciseStampInvalid { .. }) => "invalid",
+            Some(ConvertError::ExciseStampRepeated { .. }) => "repeated",
+            Some(ConvertError::ExciseStampCountMismatch { .. }) => "count",
+            Some(other) => panic!("{other:?}"),
+        };
+        let both = |goods: &[FiscalLine]| {
+            (
+                code(excise_stamp_refusal(goods, false)),
+                code(excise_stamp_refusal(goods, true)),
+            )
+        };
+        let long = "S".repeat(EXCISE_STAMP_MAX_CHARS + 1);
+        let at_limit = "S".repeat(EXCISE_STAMP_MAX_CHARS);
+        // (by the portion, by whole bottles only)
+        for (goods, expected) in [
+            (vec![stamped("a portion", 50, &["S1"])], ("ok", "count")),
+            (vec![stamped("a cocktail", 1000, &["S1", "S2"])], ("ok", "count")),
+            (vec![stamped("two bottles", 2000, &["S1", "S2"])], ("ok", "ok")),
+            (vec![stamped("one bottle", 1000, &["S1"])], ("ok", "ok")),
+            (vec![stamped("two bottles", 2000, &["S1"])], ("ok", "count")),
+            (vec![stamped("beer", 1500, &[])], ("ok", "ok")),
+            (
+                vec![stamped("1", 1000, &["S1"]), stamped("2", 1000, &["S1"])],
+                ("ok", "repeated"),
+            ),
+            (vec![stamped("scan", 2000, &["S1", " S1 "])], ("repeated", "repeated")),
+            (vec![stamped("x", 1000, &[""])], ("invalid", "invalid")),
+            (vec![stamped("x", 1000, &[" \t "])], ("invalid", "invalid")),
+            (vec![stamped("x", 1000, &["AB 12"])], ("invalid", "invalid")),
+            (vec![stamped("x", 1000, &["AB\u{7}12"])], ("invalid", "invalid")),
+            (vec![stamped("x", 1000, &[long.as_str()])], ("invalid", "invalid")),
+            (vec![stamped("x", 1000, &[at_limit.as_str()])], ("ok", "ok")),
+            // The order over the receipt: invalid (last line) before repeated before count.
+            (
+                vec![
+                    stamped("count", 1500, &["D1"]),
+                    stamped("twice", 2000, &["C1", "C1"]),
+                    stamped("bad", 1000, &["B 1"]),
+                ],
+                ("invalid", "invalid"),
+            ),
+            (
+                vec![
+                    stamped("count", 1500, &["D1"]),
+                    stamped("twice", 2000, &["C1", "C1"]),
+                ],
+                ("repeated", "repeated"),
+            ),
+        ] {
+            assert_eq!(both(&goods), expected, "{goods:?}");
         }
     }
 

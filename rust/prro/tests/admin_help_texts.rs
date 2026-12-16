@@ -71,6 +71,27 @@ fn set_excise_sale_carries_its_own_description() {
     assert!(own.contains(EXCISE_SALE), "{own}");
     assert!(own.contains("wine without added spirit"), "{own}");
     assert!(own.contains("--allowed <ALLOWED>"), "{own}");
+    assert!(own.contains("--whole-bottles <WHOLE_BOTTLES>"), "{own}");
+    assert!(own.contains("poured by the portion"), "{own}");
+
+    // Neither setting given: a usage error before anything is opened.
+    let out = Command::new(env!("CARGO_BIN_EXE_prro"))
+        .args([
+            "admin",
+            "set-excise-sale",
+            "--config",
+            "/nonexistent/prro.toml",
+            "--fn",
+            "4000000001",
+        ])
+        .output()
+        .expect("the prro binary must start");
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("--allowed") && stderr.contains("--whole-bottles"),
+        "{stderr}"
+    );
     assert!(own.contains("`yes` or `no`"), "{own}");
     assert!(!own.contains("cash in the drawer"), "{own}");
 }

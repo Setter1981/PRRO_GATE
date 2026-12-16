@@ -164,7 +164,7 @@ async fn open_shift(r: &Router) {
 }
 
 async fn allow(s: &Stand, allowed: bool) {
-    set_excise_sale_by(s.db(), FN, allowed, None)
+    set_excise_sale_by(s.db(), FN, Some(allowed), None, None)
         .await
         .expect("the setting");
 }
@@ -574,15 +574,15 @@ async fn the_settings_page_shows_and_changes_the_setting_and_audits_it() {
     let first: Value = serde_json::from_str(&rows[0].3).unwrap();
     assert_eq!(first["fn"], FN);
     assert_eq!(first["allowed"], true);
-    assert_eq!(first["previous"], false);
+    assert_eq!(first["previous"]["allowed"], false);
     assert_eq!(first["previous_set"], false, "the previous was the default");
     let second: Value = serde_json::from_str(&rows[1].3).unwrap();
     assert_eq!(second["allowed"], false);
-    assert_eq!(second["previous"], true);
+    assert_eq!(second["previous"]["allowed"], true);
     assert_eq!(second["previous_set"], true);
     assert_eq!(
         prro::admin_ui::glossary::audit_event(SETTING_EVENT),
-        Some("змінено дозвіл на продаж підакцизних товарів")
+        Some("змінено налаштування продажу підакцизних товарів")
     );
 }
 
@@ -591,11 +591,11 @@ async fn the_settings_page_shows_and_changes_the_setting_and_audits_it() {
 async fn the_setting_refuses_an_unknown_register() {
     let s = stand_with(false).await;
     assert!(matches!(
-        set_excise_sale_by(s.db(), "  ", true, None).await,
+        set_excise_sale_by(s.db(), "  ", Some(true), None, None).await,
         Err(CfgAdminError::EmptyArgument("fn"))
     ));
     assert!(matches!(
-        set_excise_sale_by(s.db(), "4999999999", true, None).await,
+        set_excise_sale_by(s.db(), "4999999999", Some(true), None, None).await,
         Err(CfgAdminError::FiscalNumberNotInConfig(_))
     ));
     let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM excise_sale_settings")
@@ -627,7 +627,7 @@ async fn the_command_line_writes_the_same_row_and_audit_row() {
     .expect("register");
     drop(app);
 
-    let bad = run_set_excise_sale(&cfg_path, FN.to_string(), "maybe")
+    let bad = run_set_excise_sale(&cfg_path, FN.to_string(), Some("maybe"), None)
         .await
         .expect_err("a bad value");
     assert!(
@@ -636,11 +636,11 @@ async fn the_command_line_writes_the_same_row_and_audit_row() {
     );
     assert_eq!(bad.exit_code(), 64);
 
-    run_set_excise_sale(&cfg_path, FN.to_string(), "yes")
+    run_set_excise_sale(&cfg_path, FN.to_string(), Some("yes"), None)
         .await
         .expect("set yes");
     // A second run reaches the database again (the lock was released).
-    run_set_excise_sale(&cfg_path, FN.to_string(), "no")
+    run_set_excise_sale(&cfg_path, FN.to_string(), Some("no"), None)
         .await
         .expect("set no");
 
@@ -648,7 +648,10 @@ async fn the_command_line_writes_the_same_row_and_audit_row() {
         .await
         .expect("reopen");
     assert_eq!(
-        excise_sale_settings::get_stored(&pool, FN).await.unwrap(),
+        excise_sale_settings::get_stored(&pool, FN)
+            .await
+            .unwrap()
+            .map(|s| s.allowed),
         Some(false)
     );
     let rows: Vec<(String, Option<String>, String)> = sqlx::query_as(
@@ -667,6 +670,6 @@ async fn the_command_line_writes_the_same_row_and_audit_row() {
     assert_eq!(first["previous_set"], false);
     let last: Value = serde_json::from_str(&rows[1].2).unwrap();
     assert_eq!(last["allowed"], false);
-    assert_eq!(last["previous"], true);
+    assert_eq!(last["previous"]["allowed"], true);
     pool.close().await;
 }

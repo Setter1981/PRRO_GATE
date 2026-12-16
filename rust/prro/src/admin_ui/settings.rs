@@ -299,11 +299,11 @@ async fn render(
     body.push_str(&cash_carry_section(&base, &csrf, carry));
 
     // The sale of excisable goods.
-    let allowed = match excise_sale_settings::get(&st.inner.main, fiscal_number).await {
+    let excise = match excise_sale_settings::get(&st.inner.main, fiscal_number).await {
         Ok(a) => a,
         Err(e) => return internal_error("excise_sale_settings", &e),
     };
-    body.push_str(&excise_sale_section(&base, &csrf, allowed));
+    body.push_str(&excise_sale_section(&base, &csrf, excise));
 
     // Printing.
     let ps = match print_settings::get(&st.inner.main, fiscal_number).await {
@@ -655,60 +655,98 @@ pub(super) const EXCISE_SALE_EXPLANATION: &str =
      (вино без додавання спирту): з 01.01.2027 за продаж через касу, якої немає в цьому реєстрі, — \
      штраф 200 % вартості товару, щонайменше 85 мінімальних заробітних плат.";
 
-/// The section «Продаж підакцизних товарів» of the register's settings page: the two values as
-/// radio buttons, the one in force checked, when it may be turned on
-/// ([`EXCISE_SALE_EXPLANATION`]), and the hint ([`excise_sale_hint`]).
-pub(super) fn excise_sale_section(base: &str, csrf: &str, allowed: bool) -> String {
-    let checked = |v: bool| if v == allowed { " checked" } else { "" };
+/// When «Продаж лише цілими пляшками» is for (operator ruling 2026-12-16).
+pub(super) const WHOLE_BOTTLES_EXPLANATION: &str =
+    "Вмикайте для магазину; залиште вимкненим там, де алкоголь наливають порціями (бар, кафе): \
+     тоді кожен рядок з акцизними марками — ціла кількість і одна марка на одиницю, марка не \
+     повторюється в чеку.";
+
+/// One yes / no radio pair of the section.
+fn yes_no(name: &str, legend: &str, on: bool) -> String {
+    let checked = |v: bool| if v == on { " checked" } else { "" };
     format!(
-        "<h2>Продаж підакцизних товарів</h2><div class=\"card\"><form method=\"post\" \
-         action=\"{base}/aktsyz\" class=\"row-form\">{csrf}\
-         <fieldset><legend>Продаж підакцизних товарів дозволено</legend>\
-         <label><input type=\"radio\" name=\"allowed\" value=\"{yes}\"{yes_checked}> \
-         так</label>\
-         <label><input type=\"radio\" name=\"allowed\" value=\"{no}\"{no_checked}> \
-         ні</label></fieldset>\
-         <div><button type=\"submit\">Зберегти</button></div></form>\
-         <p class=\"small\">{explanation}</p>\
-         <p class=\"small\">{hint} Те саме — команда <span class=\"mono\">prro admin \
-         set-excise-sale</span>.</p></div>",
+        "<fieldset><legend>{legend}</legend>\
+         <label><input type=\"radio\" name=\"{name}\" value=\"{yes}\"{yes_checked}> так</label>\
+         <label><input type=\"radio\" name=\"{name}\" value=\"{no}\"{no_checked}> ні</label>\
+         </fieldset>",
+        legend = esc(legend),
         yes = excise_sale_settings::as_cli_str(true),
         no = excise_sale_settings::as_cli_str(false),
         yes_checked = checked(true),
         no_checked = checked(false),
-        explanation = esc(EXCISE_SALE_EXPLANATION),
-        hint = esc(&excise_sale_hint(allowed)),
     )
 }
 
-/// The hint under the excise-sale setting: what the value in force does.
-pub(super) fn excise_sale_hint(allowed: bool) -> String {
-    if allowed {
-        "Зараз: продаж товарів підакцизних податкових груп дозволено; кожен такий рядок — з кодом \
-         УКТ ЗЕД."
-            .to_string()
-    } else {
-        "Зараз: продаж товарів підакцизних податкових груп не проводиться; повернення — з кодом \
-         УКТ ЗЕД."
-            .to_string()
-    }
+/// The section «Продаж підакцизних товарів» of the register's settings page: its two settings as
+/// yes / no radio pairs, the values in force checked, when each may be turned on
+/// ([`EXCISE_SALE_EXPLANATION`], [`WHOLE_BOTTLES_EXPLANATION`]), and the hint
+/// ([`excise_sale_hint`]).
+pub(super) fn excise_sale_section(
+    base: &str,
+    csrf: &str,
+    settings: excise_sale_settings::ExciseSaleSettings,
+) -> String {
+    format!(
+        "<h2>Продаж підакцизних товарів</h2><div class=\"card\"><form method=\"post\" \
+         action=\"{base}/aktsyz\" class=\"row-form\">{csrf}{allowed}\
+         <p class=\"small\">{explanation}</p>{whole}\
+         <p class=\"small\">{whole_explanation}</p>\
+         <div><button type=\"submit\">Зберегти</button></div></form>\
+         <p class=\"small\">{hint} Те саме — команда <span class=\"mono\">prro admin \
+         set-excise-sale</span>.</p></div>",
+        allowed = yes_no(
+            "allowed",
+            "Продаж підакцизних товарів дозволено",
+            settings.allowed
+        ),
+        explanation = esc(EXCISE_SALE_EXPLANATION),
+        whole = yes_no(
+            "whole_bottles",
+            "Продаж лише цілими пляшками (сувора перевірка акцизних марок)",
+            settings.whole_units_only
+        ),
+        whole_explanation = esc(WHOLE_BOTTLES_EXPLANATION),
+        hint = esc(&excise_sale_hint(settings)),
+    )
 }
 
-/// The message after the excise-sale setting was saved.
-pub(super) fn excise_sale_saved(allowed: bool) -> String {
-    if allowed {
-        "Продаж підакцизних товарів дозволено (кожен такий рядок — з кодом УКТ ЗЕД).".to_string()
+/// The hint under the excise-sale settings: what the values in force do.
+pub(super) fn excise_sale_hint(settings: excise_sale_settings::ExciseSaleSettings) -> String {
+    let sale = if settings.allowed {
+        "продаж товарів підакцизних податкових груп дозволено; кожен такий рядок — з кодом \
+         УКТ ЗЕД"
+    } else {
+        "продаж товарів підакцизних податкових груп не проводиться; повернення — з кодом УКТ ЗЕД"
+    };
+    let stamps = if settings.whole_units_only {
+        "акцизні марки перевіряються суворо (цілими пляшками)"
+    } else {
+        "кількість акцизних марок не перевіряється (продаж порціями можливий)"
+    };
+    format!("Зараз: {sale}; {stamps}.")
+}
+
+/// The message after the excise-sale settings were saved.
+pub(super) fn excise_sale_saved(settings: excise_sale_settings::ExciseSaleSettings) -> String {
+    let sale = if settings.allowed {
+        "Продаж підакцизних товарів дозволено (кожен такий рядок — з кодом УКТ ЗЕД)."
     } else {
         "Продаж підакцизних товарів заборонено: продаж товарів підакцизних груп відхилятиметься."
-            .to_string()
-    }
+    };
+    let stamps = if settings.whole_units_only {
+        "Продаж лише цілими пляшками: увімкнено."
+    } else {
+        "Продаж лише цілими пляшками: вимкнено."
+    };
+    format!("{sale} {stamps}")
 }
 
 /// The refusal of an excise-sale form with no (or an unknown) choice.
 pub(super) const EXCISE_SALE_NO_CHOICE: &str =
     "Оберіть, чи дозволено касі продаж підакцизних товарів: так чи ні.";
 
-/// `POST /kasa/:fn/nalashtuvannia/aktsyz` — `prro admin set-excise-sale`.
+/// `POST /kasa/:fn/nalashtuvannia/aktsyz` — `prro admin set-excise-sale`: each of the two
+/// settings the form carries (a value not sent keeps the stored one).
 pub(super) async fn excise_sale_post(
     State(st): State<AdminUiState>,
     Path(fiscal_number): Path<String>,
@@ -721,14 +759,28 @@ pub(super) async fn excise_sale_post(
         headers,
         form,
         |st, _s, f, form| async move {
-            let allowed = form
-                .get("allowed")
-                .and_then(|v| excise_sale_settings::from_cli_str(v))
-                .ok_or_else(|| EXCISE_SALE_NO_CHOICE.to_string())?;
-            cfg::set_excise_sale_by(&st.inner.main, &f, allowed, actor())
+            let value = |name: &str| {
+                form.get(name)
+                    .map(|v| {
+                        excise_sale_settings::from_cli_str(v)
+                            .ok_or_else(|| EXCISE_SALE_NO_CHOICE.to_string())
+                    })
+                    .transpose()
+            };
+            let (allowed, whole_units_only) = (value("allowed")?, value("whole_bottles")?);
+            if allowed.is_none() && whole_units_only.is_none() {
+                return Err(EXCISE_SALE_NO_CHOICE.to_string());
+            }
+            cfg::set_excise_sale_by(&st.inner.main, &f, allowed, whole_units_only, actor())
                 .await
                 .map_err(|e| cfg_error_text(&e))?;
-            Ok(excise_sale_saved(allowed))
+            let now = excise_sale_settings::get(&st.inner.main, &f)
+                .await
+                .map_err(|e| {
+                    tracing::error!(target: "prro::admin_ui", error = %e, "excise sale read back");
+                    "Збережено; не вдалося прочитати налаштування — оновіть сторінку.".to_string()
+                })?;
+            Ok(excise_sale_saved(now))
         },
     )
     .await

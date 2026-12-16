@@ -294,14 +294,9 @@ fn parse_sale_line(
     {
         return Err(format!("Рядок {n}: код УКТЗЕД — від 4 до 10 цифр."));
     }
+    // How many stamps a line carries is the ingress's rule, under the register's setting (sale
+    // by whole bottles only) — `convert::excise_stamp_refusal`, not a rule of this form.
     let stamps = parse_stamps(stamps).map_err(|m| format!("Рядок {n}: {m}"))?;
-    if !stamps.is_empty() && (qty_milli % 1000 != 0 || stamps.len() as u64 != qty_milli / 1000) {
-        return Err(format!(
-            "Рядок {n}: акцизна марка — одна на кожну одиницю товару (кількість {}, марок {}).",
-            format_qty(qty_milli as i64),
-            stamps.len()
-        ));
-    }
     line_sum_kop(price_kop, qty_milli).ok_or_else(|| format!("Рядок {n}: завелика сума."))?;
     Ok(Some(FiscalLine {
         name: name.to_string(),
@@ -495,11 +490,8 @@ fn return_lines(form: &HashMap<String, String>, o: &Original) -> Result<Vec<Fisc
                 format_qty(it.quantity_thousandths)
             ));
         }
-        if !it.excise_stamps.is_empty() && qty != sold {
-            return Err(format!(
-                "Рядок {n}: товар з акцизними марками повертається повністю або ніяк."
-            ));
-        }
+        // A part of a line with excise stamps carries the line's stamps; whether that is accepted
+        // is the ingress's rule under the register's setting (by whole bottles only: refused).
         lines.push(FiscalLine {
             name: it.name.clone(),
             uktzed: it.uktzed.clone(),
@@ -1785,6 +1777,9 @@ fn refusal_text(op: ConsoleOp, code: &str) -> String {
         "TAX_GROUP_NOT_ALLOWED" => "ця податкова група на касі заборонена",
         "EXCISE_SALE_NOT_ALLOWED" => "на касі не дозволено продаж підакцизних товарів",
         "EXCISE_UKTZED_REQUIRED" => "для підакцизної групи потрібен код УКТ ЗЕД",
+        "EXCISE_STAMP_INVALID" => "акцизна марка некоректна",
+        "EXCISE_STAMP_REPEATED" => "акцизна марка повторюється",
+        "EXCISE_STAMP_COUNT_MISMATCH" => "кількість товару не дорівнює кількості акцизних марок",
         "ZERO_PRICE_LINE" => "рядок із нульовою сумою",
         "IDEMPOTENCY_CONFLICT" => "цю форму вже надіслано з іншими даними — оновіть сторінку",
         "IN_PROGRESS" => "документ ще обробляється — перевірте журнал каси за хвилину",
@@ -2060,25 +2055,40 @@ mod tests {
         }
     }
 
+    /// One excise stamp per unit is the rule of a register that sells by whole bottles only
+    /// (operator ruling 2026-12-16) — the ingress's ONE rule
+    /// (`convert::excise_stamp_refusal`), applied to the line this form builds; the form itself no
+    /// longer counts stamps, so a sale by the portion is possible from the console too.
     #[test]
     fn one_excise_stamp_per_unit() {
+        use crate::runtime::ingress::convert::{excise_stamp_refusal, ConvertError};
         let base = [("name", "Горілка"), ("price", "199,99"), ("group", "1")];
         let with = |qty: &str, stamps: &str| {
             let mut f = base.to_vec();
             f.push(("qty", qty));
             f.push(("stamps", stamps));
-            row2(&f)
+            row2(&f).unwrap().expect("the form builds the line")
         };
-        assert_eq!(
-            with("2", "A1;A2").unwrap().unwrap().excise_stamps,
-            vec!["A1", "A2"]
-        );
-        assert_eq!(
-            with("2", "A1").unwrap_err(),
-            "Рядок 2: акцизна марка — одна на кожну одиницю товару (кількість 2, марок 1)."
-        );
-        assert!(with("1,5", "A1 A2").is_err(), "a fraction of a unit");
-        assert!(with("1", "A1 A2").is_err());
+        let strict = |line: FiscalLine| excise_stamp_refusal(&[line], true);
+        let by_portion = |line: FiscalLine| excise_stamp_refusal(&[line], false);
+
+        let two = with("2", "A1;A2");
+        assert_eq!(two.excise_stamps, vec!["A1", "A2"]);
+        assert!(strict(two.clone()).is_none());
+        assert!(by_portion(two).is_none());
+        for (qty, stamps) in [("2", "A1"), ("1,5", "A1 A2"), ("1", "A1 A2"), ("0,05", "A1")] {
+            assert!(
+                matches!(
+                    strict(with(qty, stamps)),
+                    Some(ConvertError::ExciseStampCountMismatch { .. })
+                ),
+                "by whole bottles only: {qty} with {stamps}"
+            );
+            assert!(
+                by_portion(with(qty, stamps)).is_none(),
+                "by the portion: {qty} with {stamps}"
+            );
+        }
     }
 
     /// The cashier's shift open on another register: with that register's number (its own
@@ -2147,6 +2157,9 @@ mod tests {
             "TAX_GROUP_NOT_ALLOWED",
             "EXCISE_SALE_NOT_ALLOWED",
             "EXCISE_UKTZED_REQUIRED",
+            "EXCISE_STAMP_INVALID",
+            "EXCISE_STAMP_REPEATED",
+            "EXCISE_STAMP_COUNT_MISMATCH",
             "ZERO_PRICE_LINE",
             "IDEMPOTENCY_CONFLICT",
             "IN_PROGRESS",
