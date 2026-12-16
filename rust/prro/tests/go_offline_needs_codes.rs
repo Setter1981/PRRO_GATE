@@ -161,3 +161,63 @@ async fn the_library_door_is_unchanged() {
         .expect("the library door does not ask for codes");
     assert_eq!(state(&stand.pool).await, ("OFFLINE".to_string(), 1, 1, 1));
 }
+
+/// The go-offline the command line asks for, with `reason`; its report.
+async fn command_line(stand: &Stand, reason: &str) -> prro::operator_actions::ActionReport {
+    run_command(
+        &stand.config_path,
+        ActionRequest::GoOffline {
+            fiscal_number: FN.into(),
+            reason: reason.into(),
+        },
+        None,
+    )
+    .await
+}
+
+/// The refusals that came before the code check keep their place with an empty pool: an empty
+/// reason is refused for the reason, not for the codes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn with_no_code_an_empty_reason_is_still_refused_for_the_reason() {
+    let stand = stand(true).await;
+    let service = Service::start(&stand, true).await;
+
+    let report = command_line(&stand, "  ").await;
+    assert_eq!(report.exit_code, 64, "{report:?}");
+    let said = report.stderr.join("\n");
+    assert!(
+        said.contains("--reason MUST be a non-empty, non-whitespace description"),
+        "the reason refusal: {said}"
+    );
+    assert!(!said.contains("NO_OFFLINE_CODES"), "{said}");
+    assert_eq!(state(&stand.pool).await, ("ONLINE".to_string(), 0, 0, 0));
+    service.stop().await;
+}
+
+/// The same for a register that is not ONLINE (already OFFLINE, or in STOP): refused for its
+/// mode, not for the codes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn with_no_code_a_register_not_online_is_still_refused_for_its_mode() {
+    let stand = stand(true).await;
+    let service = Service::start(&stand, true).await;
+
+    for mode_now in ["OFFLINE", "STOP_MODE"] {
+        set_mode(&stand.pool, mode_now).await;
+        let report = command_line(&stand, "drill").await;
+        assert_eq!(report.exit_code, 64, "{mode_now}: {report:?}");
+        let said = report.stderr.join("\n");
+        assert!(
+            said.contains(&format!(
+                "current mode is \"{mode_now}\", expected ONLINE"
+            )),
+            "{mode_now}: the mode refusal: {said}"
+        );
+        assert!(!said.contains("NO_OFFLINE_CODES"), "{mode_now}: {said}");
+        assert_eq!(
+            (mode(&stand.pool).await, sessions(&stand.pool).await),
+            (mode_now.to_string(), 0),
+            "{mode_now}: nothing changed"
+        );
+    }
+    service.stop().await;
+}
