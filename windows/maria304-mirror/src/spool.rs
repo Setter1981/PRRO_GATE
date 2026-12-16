@@ -1,0 +1,286 @@
+//! The tap's spool (`windows/maria304-tap`, `frames-YYYYMMDD.jsonl`), read back into its
+//! connections.
+//!
+//! One JSON object per line (`v` = 1): a read of one direction of one connection
+//! (`{"v":1,"ts":…,"conn":5,"n":17,"dir":"c2d","hex":"fd55…"}`) or an event
+//! (`{"v":1,"ts":…,"conn":5,"ev":"open","detail":{"peer":…,"device":"HOST:PORT"}}`). `n` orders
+//! the reads of a connection, both directions together; lines of one connection may stand a few
+//! places out of `n` order in the file. A connection may run past midnight into the next day's
+//! file, so files are read in the order given and a connection is kept under the file its first
+//! line is in.
+//!
+//! Only complete lines are read: a last line without its line end is the tap in the middle of a
+//! write and waits for the next pass. A complete line that is not a spool line is counted as
+//! unreadable and skipped; a line of a NEWER format stops the reader (nothing after it is
+//! understood).
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use serde_json::Value;
+
+/// The spool format this reader understands.
+pub const LINE_VERSION: u64 = 1;
+/// Spool files are `<FILE_PREFIX>YYYYMMDD<FILE_SUFFIX>`.
+pub const FILE_PREFIX: &str = "frames-";
+pub const FILE_SUFFIX: &str = ".jsonl";
+
+/// Which way the bytes went.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Dir {
+    /// From 1C to the device.
+    C2d,
+    /// From the device to 1C.
+    D2c,
+}
+
+/// One read of one direction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Read {
+    pub n: u64,
+    pub dir: Dir,
+    pub ts: String,
+    pub bytes: Vec<u8>,
+}
+
+/// What the spool holds of one connection.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Connection {
+    /// The tap's number of the connection (never reused in a spool folder).
+    pub conn: u64,
+    /// The spool file the connection's first line is in.
+    pub file: String,
+    /// The device, as the connection's `open` event names it.
+    pub device: Option<String>,
+    /// The reads, in file order.
+    pub reads: Vec<Read>,
+    /// The `close` event was read: nothing more will come for this connection.
+    pub closed: bool,
+}
+
+/// The spool's connections in the order they were made.
+#[derive(Debug, Default)]
+pub struct Spool {
+    pub connections: Vec<Connection>,
+    /// Complete lines that are not spool lines.
+    pub unreadable: u64,
+}
+
+/// Why the spool could not be read.
+#[derive(Debug, PartialEq, Eq)]
+pub enum SpoolError {
+    /// A line of a newer format: written by a newer tap.
+    NewerFormat {
+        file: String,
+        line: u64,
+        version: u64,
+    },
+    /// A file or folder could not be read.
+    Io { path: PathBuf, reason: String },
+}
+
+impl std::fmt::Display for SpoolError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NewerFormat {
+                file,
+                line,
+                version,
+            } => write!(
+                f,
+                "{file}:{line}: a spool line of format {version}; this mirror reads format {LINE_VERSION}"
+            ),
+            Self::Io { path, reason } => write!(f, "{}: {reason}", path.display()),
+        }
+    }
+}
+
+/// The spool files of a folder, oldest day first (`frames-YYYYMMDD.jsonl` sorts by date).
+pub fn spool_files(dir: &Path) -> Result<Vec<PathBuf>, SpoolError> {
+    let entries = std::fs::read_dir(dir).map_err(|e| SpoolError::Io {
+        path: dir.to_path_buf(),
+        reason: e.to_string(),
+    })?;
+    let mut files: Vec<PathBuf> = entries
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with(FILE_PREFIX) && name.ends_with(FILE_SUFFIX))
+        })
+        .collect();
+    files.sort();
+    Ok(files)
+}
+
+/// The name a file is known by in keys and in the state file: its file name.
+pub fn file_name(path: &Path) -> String {
+    path.file_name().map_or_else(
+        || path.display().to_string(),
+        |name| name.to_string_lossy().into_owned(),
+    )
+}
+
+enum Item {
+    Read(Read),
+    Event { ev: String, detail: Value },
+}
+
+/// Read `files`, in the order given.
+pub fn read(files: &[PathBuf]) -> Result<Spool, SpoolError> {
+    let mut connections: BTreeMap<u64, Connection> = BTreeMap::new();
+    let mut unreadable = 0;
+    for path in files {
+        let name = file_name(path);
+        let bytes = std::fs::read(path).map_err(|e| SpoolError::Io {
+            path: path.clone(),
+            reason: e.to_string(),
+        })?;
+        for (line_number, raw) in (1u64..).zip(bytes.split_inclusive(|&b| b == b'\n')) {
+            if raw.last() != Some(&b'\n') {
+                // The tap is writing this line right now.
+                break;
+            }
+            let Ok(text) = std::str::from_utf8(raw) else {
+                unreadable += 1;
+                continue;
+            };
+            if text.trim().is_empty() {
+                continue;
+            }
+            match parse_line(text) {
+                Parsed::Line(conn, item) => {
+                    let connection = connections.entry(conn).or_insert_with(|| Connection {
+                        conn,
+                        file: name.clone(),
+                        ..Connection::default()
+                    });
+                    match item {
+                        Item::Read(read) => connection.reads.push(read),
+                        Item::Event { ev, detail } => match ev.as_str() {
+                            "open" => {
+                                connection.device = detail
+                                    .get("device")
+                                    .and_then(Value::as_str)
+                                    .map(str::to_owned);
+                            }
+                            "close" => connection.closed = true,
+                            _ => {}
+                        },
+                    }
+                }
+                Parsed::Newer(version) => {
+                    return Err(SpoolError::NewerFormat {
+                        file: name,
+                        line: line_number,
+                        version,
+                    })
+                }
+                Parsed::Unreadable => unreadable += 1,
+            }
+        }
+    }
+    Ok(Spool {
+        // Connection 0 is the tap's own (`start` / `stop`); a connection with no reads (refused,
+        // device unreachable) holds nothing to mirror.
+        connections: connections
+            .into_values()
+            .filter(|connection| connection.conn != 0 && !connection.reads.is_empty())
+            .collect(),
+        unreadable,
+    })
+}
+
+enum Parsed {
+    Line(u64, Item),
+    Newer(u64),
+    Unreadable,
+}
+
+fn parse_line(text: &str) -> Parsed {
+    let Ok(value) = serde_json::from_str::<Value>(text) else {
+        return Parsed::Unreadable;
+    };
+    match value.get("v").and_then(Value::as_u64) {
+        Some(LINE_VERSION) => {}
+        Some(version) if version > LINE_VERSION => return Parsed::Newer(version),
+        _ => return Parsed::Unreadable,
+    }
+    let (Some(ts), Some(conn)) = (
+        value.get("ts").and_then(Value::as_str),
+        value.get("conn").and_then(Value::as_u64),
+    ) else {
+        return Parsed::Unreadable;
+    };
+    if let Some(ev) = value.get("ev").and_then(Value::as_str) {
+        let detail = value.get("detail").cloned().unwrap_or(Value::Null);
+        return Parsed::Line(
+            conn,
+            Item::Event {
+                ev: ev.to_owned(),
+                detail,
+            },
+        );
+    }
+    let dir = match value.get("dir").and_then(Value::as_str) {
+        Some("c2d") => Dir::C2d,
+        Some("d2c") => Dir::D2c,
+        _ => return Parsed::Unreadable,
+    };
+    let (Some(n), Some(bytes)) = (
+        value.get("n").and_then(Value::as_u64),
+        value.get("hex").and_then(Value::as_str).and_then(unhex),
+    ) else {
+        return Parsed::Unreadable;
+    };
+    Parsed::Line(
+        conn,
+        Item::Read(Read {
+            n,
+            dir,
+            ts: ts.to_owned(),
+            bytes,
+        }),
+    )
+}
+
+/// Lower- or upper-case hex, two digits a byte.
+fn unhex(text: &str) -> Option<Vec<u8>> {
+    if !text.len().is_multiple_of(2) {
+        return None;
+    }
+    text.as_bytes()
+        .chunks(2)
+        .map(|pair| {
+            let digit = |b: u8| char::from(b).to_digit(16);
+            u8::try_from(digit(pair[0])? * 16 + digit(pair[1])?).ok()
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hex_reads_both_cases_and_refuses_odd_lengths_and_non_digits() {
+        assert_eq!(unhex("fd0aFE"), Some(vec![0xFD, 0x0A, 0xFE]));
+        assert_eq!(unhex(""), Some(Vec::new()));
+        assert_eq!(unhex("f"), None);
+        assert_eq!(unhex("zz"), None);
+    }
+
+    #[test]
+    fn a_newer_line_is_named_an_unknown_one_is_unreadable() {
+        assert!(matches!(
+            parse_line(r#"{"v":2,"ts":"t","conn":1,"n":0,"dir":"c2d","hex":""}"#),
+            Parsed::Newer(2)
+        ));
+        assert!(matches!(
+            parse_line(r#"{"v":1,"ts":"t","conn":1,"n":0,"dir":"up","hex":""}"#),
+            Parsed::Unreadable
+        ));
+        assert!(matches!(parse_line("{not json"), Parsed::Unreadable));
+    }
+}
