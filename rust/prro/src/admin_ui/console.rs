@@ -245,7 +245,8 @@ fn parse_stamps(s: &str) -> Result<Vec<String>, String> {
 }
 
 /// The cashier's words for a stamp that is not well formed.
-const STAMP_SHAPE_TEXT: &str = "Акцизна марка — 4 латинські літери та 6 цифр, наприклад ABCD123456.";
+const STAMP_SHAPE_TEXT: &str =
+    "Акцизна марка — 4 латинські літери та 6 цифр, наприклад ABCD123456.";
 
 /// One sale line as typed: `None` when the row is left empty.
 fn parse_sale_line(
@@ -1981,7 +1982,13 @@ mod tests {
                 "ABCD000005"
             ]
         );
-        for bad in ["abcd000001", "ABCD00000", "ABCD0000011", "АBCD000001", "AB\u{1}D000001"] {
+        for bad in [
+            "abcd000001",
+            "ABCD00000",
+            "ABCD0000011",
+            "АBCD000001",
+            "AB\u{1}D000001",
+        ] {
             assert_eq!(
                 parse_stamps(&format!("ABCD000001 {bad}")).unwrap_err(),
                 "Акцизна марка — 4 латинські літери та 6 цифр, наприклад ABCD123456.",

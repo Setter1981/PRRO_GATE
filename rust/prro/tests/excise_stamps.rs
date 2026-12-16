@@ -387,11 +387,7 @@ async fn a_return_is_judged_like_a_sale_in_both_modes() {
         &take_back("ret-4", vec![line("Віскі 0,5 л", 500, &[S1])]),
     )
     .await;
-    post_ok(
-        &r,
-        &take_back("ret-5", vec![line("Горілка", 1000, &[S3])]),
-    )
-    .await;
+    post_ok(&r, &take_back("ret-5", vec![line("Горілка", 1000, &[S3])])).await;
     assert_eq!(stamp_refusals(&s).await[1]["command_type"], "RETURN");
     assert_clean(&s).await;
 }

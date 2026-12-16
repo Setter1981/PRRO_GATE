@@ -2312,7 +2312,10 @@ mod tests {
             (vec![stamped("a portion", 50, &[s1])], ("ok", "ok")),
             (vec![stamped("1.5 l", 1500, &[s1])], ("ok", "ok")),
             (vec![stamped("0.5 l", 500, &[s1, s2])], ("ok", "count")),
-            (vec![stamped("a cocktail", 1000, &[s1, s2])], ("ok", "count")),
+            (
+                vec![stamped("a cocktail", 1000, &[s1, s2])],
+                ("ok", "count"),
+            ),
             // A whole quantity: as many stamps as units.
             (vec![stamped("two bottles", 2000, &[s1, s2])], ("ok", "ok")),
             (vec![stamped("one bottle", 1000, &[s1])], ("ok", "ok")),
@@ -2330,7 +2333,10 @@ mod tests {
                 vec![stamped("scan", 2000, &[s1, s1])],
                 ("repeated", "repeated"),
             ),
-            (vec![stamped("x", 1000, &["abcd123456"])], ("invalid", "invalid")),
+            (
+                vec![stamped("x", 1000, &["abcd123456"])],
+                ("invalid", "invalid"),
+            ),
             // The order over the receipt: invalid (last line) before repeated before count.
             (
                 vec![
