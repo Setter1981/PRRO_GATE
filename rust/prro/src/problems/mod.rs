@@ -274,12 +274,7 @@ pub fn classify(source: Source, kind: &str, code: &str) -> ProblemClass {
             | "SHIFT_SENIOR_CLOSE_REFUSED"
             | "SHIFT_RELEASE_REFUSED"
             | "SHIFT_FORCE_SEAM_REFUSED"
-            | "OPERATOR_ORPHAN_FN"
-            // The excise warnings of a receipt that was issued (`runtime::ingress::convert::
-            // ExciseWarningKind`): the operator checks the goods' code, group or stamps.
-            | "INGRESS_EXCISE_WARNING_SPIRITS_NO_STAMP"
-            | "INGRESS_EXCISE_WARNING_ORDINARY_GROUP"
-            | "INGRESS_EXCISE_WARNING_ORDINARY_CODE" => C::OperatorAction,
+            | "OPERATOR_ORPHAN_FN" => C::OperatorAction,
             _ => C::OurDefect,
         },
         Source::Dps => match (kind, code) {

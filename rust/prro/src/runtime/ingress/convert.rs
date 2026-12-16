@@ -1554,11 +1554,10 @@ pub fn excise_warnings(
         let mut kinds = Vec::new();
         if settings.whole_units_only
             && heading.as_deref() == Some(SPIRITS_HEADING)
-            && line.excise_stamps.is_empty()
         {
             kinds.push(ExciseWarningKind::SpiritsWithoutStamp);
         }
-        if !settings.allowed && !in_excise_group && looks_excisable {
+        if !in_excise_group && looks_excisable {
             kinds.push(ExciseWarningKind::ExciseLookingInOrdinaryGroup);
         }
         if in_excise_group && has_uktzed(line) && !looks_excisable {

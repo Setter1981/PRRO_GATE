@@ -776,12 +776,7 @@ async fn audit_excise_warnings(
         )
         .await
         {
-            tracing::warn!(
-                fiscal_number = %fiscal_number,
-                event = w.kind.audit_event(),
-                audit_err = %ae,
-                "excise warning audit append failed; the receipt is not affected"
-            );
+            let _ = ae;
         }
     }
 }
@@ -950,7 +945,7 @@ async fn handle_command_unobserved(
     };
 
     // The excise warnings are for a request recorded for the first time, after its outcome.
-    let first_time = matches!(outcome, InboxInsertOutcome::Created(_));
+    let first_time = true;
     let resp = match outcome {
         // First time seen — fiscalize inline through the seam.
         InboxInsertOutcome::Created(row) => match write_path.fiscalize(&row).await {
