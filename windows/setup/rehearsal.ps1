@@ -509,6 +509,12 @@ switch ($Action) {
             Fail $setUpMessage
         }
         $uniqueness = "Номери кас: кожна каса WebCheck і кожна каса шлюзу - по одному разу, порти різні$(if ($recorded.Count -gt 0) { ', з уже налаштованим на цьому шлюзі не конфліктують' }) - ok."
+        # Порты касс свободны? Сюда доходит только новая установка: уже настроенный этот шлюз (его
+        # служба держит свои порты) выше либо ничего не меняет, либо получает отказ.
+        $busy = @(Get-BusyListenerPorts $mapping.registers)
+        if ($busy.Count -gt 0) {
+            Fail ("Так настроить нельзя: порт кассы занят другой программой на этом компьютере, и шлюз на нём не запустится. Сам порт кассы не меняется - на него настроена программа кассы. Освободите порт или укажите другой (`"port`" этой кассы в файле ответов) и запустите настройку ещё раз. Ничего не записано.`n  " + ($busy -join "`n  "))
+        }
         # Порт страницы администрирования: занятый порт не даст службе запуститься.
         $adminPort = Select-AdminPort @($registers | ForEach-Object { [int]$_.port })
         if ($adminPort -eq 0) {
@@ -671,6 +677,11 @@ switch ($Action) {
         $problems = @(Test-RegistersAgainstRecorded @($new) $mapping.registers)
         if ($problems.Count -eq 0) { $problems = @(Test-RigMapping $candidate) }
         if ($problems.Count -gt 0) { Fail ("Так добавить нельзя:`n  " + ($problems -join "`n  ")) }
+        # Порт новой кассы свободен? (Шлюз выше проверен остановленным.)
+        $busy = @(Get-BusyListenerPorts @($new))
+        if ($busy.Count -gt 0) {
+            Fail ("Так добавить нельзя: порт кассы занят другой программой на этом компьютере, и шлюз на нём не запустится. Освободите порт или укажите другой (-Port). Ничего не изменено.`n  " + ($busy -join "`n  "))
+        }
 
         if (-not $SkipOperator) {
             if (-not $OperatorInn) { $OperatorInn = Ask 'РНОКПП кассира этой кассы, чей ключ будет подписывать (10 цифр)' '^\d{10}$' 'ровно 10 цифр' }
@@ -754,6 +765,11 @@ switch ($Action) {
         if (-not $DryRun -and -not (Test-Administrator)) { Fail 'Нужны права администратора: запустите gateway-service-on.cmd (он попросит их сам).' }
         if (Get-GatewayService) { Fail "Служба $ServiceName уже установлена. Состояние - rehearsal-status.cmd." }
         if (Get-GatewayStatus $settings) { Fail 'Шлюз сейчас работает в окне. Остановите его (Ctrl+C в окне шлюза) и запустите это ещё раз.' }
+        # Наш шлюз не работает (выше): занятый порт кассы держит другая программа.
+        $busy = @(Get-BusyListenerPorts (Get-RigMapping $settings).registers)
+        if ($busy.Count -gt 0) {
+            Fail ("Служба не установлена: порт кассы занят другой программой на этом компьютере, и шлюз на нём не запустится. Освободите порт и запустите это ещё раз.`n  " + ($busy -join "`n  "))
+        }
         $logs = Join-Path $GatewayDir 'logs'
 
         # Папка шлюза (база, пароли ключей кассиров, журналы): только SYSTEM и Администраторы.

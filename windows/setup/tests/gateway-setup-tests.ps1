@@ -151,7 +151,7 @@ $importStubText = @(
 [IO.File]::WriteAllText($importStub, $importStubText + "`r`n", [Text.Encoding]::ASCII)
 
 $savedEnv = @{}
-foreach ($name in @('PRRO_WEBCHECK_DIR', 'PRRO_RIG_GATEWAY_EXE', 'PRRO_RIG_IMPORT_EXE', 'PRRO_RIG_DATA', 'PRRO_WEBCHECK_TEE_SPOOL', 'PRRO_RIG_DPS_ENDPOINT', 'FAKE_PRRO_NO_IMPORT', 'FAKE_PRRO_IMPORT_FAIL')) {
+foreach ($name in @('PRRO_WEBCHECK_DIR', 'PRRO_RIG_GATEWAY_EXE', 'PRRO_RIG_IMPORT_EXE', 'PRRO_RIG_DATA', 'PRRO_WEBCHECK_TEE_SPOOL', 'PRRO_RIG_DPS_ENDPOINT', 'FAKE_PRRO_NO_IMPORT', 'FAKE_PRRO_IMPORT_FAIL', 'PRRO_RIG_FREE_PORTS')) {
     $savedEnv[$name] = [Environment]::GetEnvironmentVariable($name)
 }
 $env:PRRO_WEBCHECK_DIR = $fakeWebCheck
@@ -161,6 +161,9 @@ $env:PRRO_WEBCHECK_TEE_SPOOL = Join-Path $work 'spool'
 $env:PRRO_RIG_DPS_ENDPOINT = $null
 $env:FAKE_PRRO_NO_IMPORT = $null
 $env:FAKE_PRRO_IMPORT_FAIL = $null
+# The kit's default listener ports: a rehearsal gateway already running on this PC may hold them.
+# Every other port the tests use is probed for real (the busy-port tests hold their own).
+$env:PRRO_RIG_FREE_PORTS = '18080,18081'
 
 function Write-Answers([string]$json) { [IO.File]::WriteAllText($answersFile, $json, (New-Object System.Text.UTF8Encoding $false)) }
 function Remove-Answers { if (Test-Path -LiteralPath $answersFile) { Remove-Item -LiteralPath $answersFile } }
@@ -378,6 +381,12 @@ try {
     Check 'a port held on 127.0.0.1 is not free' (-not (Test-LoopbackPortFree $busy))
     $probe.Stop()
     Check 'released, the same port is free again' (Test-LoopbackPortFree $busy)
+
+    Write-Host 'Listener ports must be free (never moved: the cash-register software calls them)'
+    $listenerRow = [pscustomobject]@{ webcheck = '4000000001'; gateway = '4000000101'; port = 18760 }
+    $b = @(Get-BusyListenerPorts @($listenerRow) { param($p) $p -ne 18760 })
+    Check 'a busy listener port is named with its register' ($b.Count -eq 1 -and $b[0].Contains('18760') -and $b[0].Contains('4000000101')) ($b -join ' / ')
+    Check 'a free listener port passes' (@(Get-BusyListenerPorts @($listenerRow) { param($p) $true }).Count -eq 0)
 
     # ---- GatewaySetup end to end (child processes) -------------------------------------------
     $previewDirsBefore = Get-PreviewDirs
@@ -638,6 +647,33 @@ try {
     $held = Start-Holding @(8443..8452)
     try { $run = Invoke-Setup '-Yes' } finally { Stop-Holding $held }
     Check '8443-8452 all held: refused naming the ports; nothing written, the gateway never called' ($run.code -ne 0 -and $run.out.Contains('8443-8452') -and -not (Test-Path -LiteralPath $run.data) -and $run.calls.Count -eq 0) "exit=$($run.code)"
+    Remove-Answers
+
+    # ---- listener ports: held by another program = refused (never moved); our own re-run is not ------
+    Write-Host 'Listener port held by another program: refused, nothing written; a re-run of our own installation is not'
+    Write-Answers '{ "schema_version": 1, "registers": [ { "webcheck_fn": "4000000001", "gateway_fn": "4000000101", "port": 18751 } ] }'
+    $held = Start-Holding @(18751)
+    try { $run = Invoke-Setup '-Yes' } finally { Stop-Holding $held }
+    Check 'listener port 18751 held: refused naming the port and the register; nothing written, the gateway never called' ($run.code -ne 0 -and $run.out.Contains('18751') -and $run.out.Contains('4000000101') -and -not (Test-Path -LiteralPath $run.data) -and $run.calls.Count -eq 0) "exit=$($run.code)"
+    Write-Answers '{ "schema_version": 1, "registers": [ { "webcheck_fn": "4000000001", "gateway_fn": "4000000101", "port": 18752 } ] }'
+    $run = Invoke-Setup '-Yes'
+    $own = $run.data
+    $ownToml = Join-Path $own 'gateway\prro.toml'
+    $readOwnToml = { if (Test-Path -LiteralPath $ownToml) { [IO.File]::ReadAllText($ownToml) } else { '' } }
+    $ownBefore = & $readOwnToml
+    Check 'listener port 18752 free: set up on it' ($run.code -eq 0 -and $ownBefore.Contains('port = 18752')) "exit=$($run.code)"
+    $held = Start-Holding @(18752)   # as this installation's own gateway holds it while it runs
+    try {
+        $run = Invoke-Setup '-Yes' @() @{} 'GatewaySetup' $own
+        Check 're-run over our own installation, its port held by its own gateway: not refused, nothing changes' ($run.code -eq 0 -and $run.out.Contains($unchangedText) -and $run.calls.Count -eq 0 -and (& $readOwnToml) -eq $ownBefore) "exit=$($run.code)"
+        $run = Invoke-Setup '-DryRun' @() @{ PRRO_RIG_SERVICE_NAME = ('PrroKitTestNoSuchService' + (Get-Random -Maximum 1000000)) } 'GatewayServiceOn' $own
+        Check 'service install, the register port held by a program that is not our gateway: refused naming the port and the register' ($run.code -ne 0 -and $run.out.Contains('18752') -and $run.out.Contains('4000000101') -and $run.calls.Count -eq 0) "exit=$($run.code)"
+    }
+    finally { Stop-Holding $held }
+    $held = Start-Holding @(18753)
+    try { $run = Invoke-Setup '-GatewayFn 4000000102 -WebCheckFn 4000000002 -TaxNumber 12345678 -Port 18753 -SkipOperator' @() @{} 'GatewayAddRegister' $own }
+    finally { Stop-Holding $held }
+    Check 'add-register, the new port 18753 held: refused naming the port and the register; nothing changed, no call' ($run.code -ne 0 -and $run.out.Contains('18753') -and $run.out.Contains('4000000102') -and $run.calls.Count -eq 0 -and (& $readOwnToml) -eq $ownBefore) "exit=$($run.code)"
     Remove-Answers
 
     Check 'the preview''s temporary folders are all removed' ((@(Get-PreviewDirs) -join ',') -eq ($previewDirsBefore -join ','))

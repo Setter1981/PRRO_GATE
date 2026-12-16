@@ -84,7 +84,10 @@ answers file is in the kit.
   script lists WebCheck's registers and asks which (numbers or list positions; Enter = none),
   then a test register per chosen one; without WebCheck — the questions of before.
 - **Refusals**: a gateway register that WebCheck lists (production or test) is refused before
-  anything is written or called.
+  anything is written or called. So is a register's listener port that another program holds on
+  127.0.0.1 (set-up, `gateway-add-register`, `gateway-service-on`): the cash-register software
+  calls that port, so it is never moved; a re-run over this gateway's own installation is decided
+  before the probe. `PRRO_RIG_FREE_PORTS` (comma-separated) skips the probe for those ports — tests only.
 - **Summary**: chosen and not-chosen registers apart ("не обрані — не чіпаємо"), the gateway
   side, the cashiers ("Касири та ключі — з WebCheck …; паролі на екран не виводяться"), what is
   written where. `-DryRun` stops there; `-Yes` skips the `Y` (tests, `kit-service-smoke.ps1`).

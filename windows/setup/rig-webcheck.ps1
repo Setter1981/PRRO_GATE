@@ -308,6 +308,21 @@ function Select-AdminPort([int[]]$taken = @(), [scriptblock]$isFree = { param($p
     return 0
 }
 
+# Порты касс, которые сейчас заняты другой программой: по строке на порт (порт, касса шлюза,
+# касса WebCheck); пустой список — все свободны. rows: [ { webcheck, gateway, port } ]. Порт кассы —
+# тот, куда обращается программа кассы, поэтому сам он не переносится (в отличие от порта страницы
+# администрирования): занят — отказ. PRRO_RIG_FREE_PORTS (через запятую) — порты, которые считаются
+# свободными без проверки; только для проверки комплекта. $isFree подменяется там же.
+function Get-BusyListenerPorts($rows, [scriptblock]$isFree = { param($p) Test-LoopbackPortFree $p }) {
+    $assumedFree = @("$env:PRRO_RIG_FREE_PORTS" -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+    $busy = @()
+    foreach ($r in @($rows)) {
+        if ($assumedFree -contains [string]$r.port) { continue }
+        if (-not (& $isFree ([int]$r.port))) { $busy += "порт 127.0.0.1:$($r.port) — касса шлюза $($r.gateway) (касса WebCheck $($r.webcheck))" }
+    }
+    return @($busy)
+}
+
 # Сводка перед записью: что прочитано из WebCheck (выбранные и невыбранные кассы), что из файла
 # ответов, кто кассиры, что и куда будет записано. Налоговые номера — последними 4 цифрами.
 #   $setup: { source, registers (New-PlanRegister), cashier_mode = import | ask | none,
