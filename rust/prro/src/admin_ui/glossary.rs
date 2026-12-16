@@ -169,6 +169,22 @@ pub fn audit_event(event: &str) -> Option<&'static str> {
         "ADMIN_UI_CONSOLE_COMMAND" => "команда з каси-консолі",
         "ADMIN_FN_SCHEDULED_Z_SET" => "змінено Z-звіт за розкладом",
         "ADMIN_FN_CASH_CARRY_SET" => "змінено залишок готівки між змінами",
+        // The register's permission to sell excisable goods (operator decision 2026-12-16; Law
+        // № 3817-IX art. 34 — the licensees' register lists the registers' fiscal numbers,
+        // art. 73 part 2 point 23 — the fine for a sale through a register not in it).
+        "ADMIN_FN_EXCISE_SALE_SET" => "змінено налаштування продажу підакцизних товарів",
+        "INGRESS_EXCISE_REFUSED" => {
+            "документ не видано: продаж підакцизних товарів на касі не дозволено або немає коду \
+             УКТ ЗЕД"
+        }
+        // Every register: a stamp is 4 Latin letters and 6 digits and given once per receipt. By
+        // whole bottles only (a shop selling by the piece: the quantity is bottles), a whole
+        // quantity and one stamp per bottle; a venue selling by volume (a restaurant: the
+        // quantity is litres) leaves that setting off.
+        "INGRESS_EXCISE_STAMP_REFUSED" => {
+            "документ не видано: акцизна марка не з 4 латинських літер і 6 цифр, повторюється \
+             або марок не стільки, скільки пляшок"
+        }
         // Documents.
         "sign_inputs_pinned" => "дані документа зафіксовано",
         "doc_signed" => "документ підписано",

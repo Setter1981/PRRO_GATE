@@ -46,15 +46,16 @@ use super::dto::{
 use crate::db::models::enums::DocType;
 use crate::db::models::ids::ShiftId;
 use crate::db::repositories::{
-    fiscal_documents, node_state, payment_methods, signing_config_snapshots, tax_groups,
+    excise_sale_settings, fiscal_documents, ingress_inbox, node_state, payment_methods,
+    signing_config_snapshots, tax_groups,
 };
 use crate::db::types::DbShiftId;
-use crate::services::write_path::tax_summary::{ResolvedTaxGroup, TaxResolutionSnapshot};
+use crate::services::write_path::tax_summary::{Levy, ResolvedTaxGroup, TaxResolutionSnapshot};
 use crate::xml::{calc_tax, CalcTaxError};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sqlx::SqlitePool;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use thiserror::Error;
 
 /// The signer-ready payload + its canonical hash (over the CONVERTED
@@ -144,6 +145,66 @@ pub enum ConvertError {
     /// The register's tax table could not be read for the forbidden-group check.
     #[error("tax table read failed: {0}")]
     TaxTableRead(String),
+
+    /// A SALE with a line in an excise tax group on a register without the "sale of excisable
+    /// goods is allowed" setting (operator decision 2026-12-16; `excise_sale_settings`, no row =
+    /// not allowed). Fail-closed pre-inbox: nothing is minted.
+    #[error(
+        "item {item_name:?}: tax group {tax_group} ({letter:?}) is an excise group and this \
+         register is not allowed to sell excisable goods — the sale is not accepted"
+    )]
+    ExciseSaleNotAllowed {
+        item_name: String,
+        tax_group: u8,
+        letter: String,
+    },
+
+    /// A line in an excise tax group without a УКТ ЗЕД code (`uktzed`), on a SALE or a RETURN
+    /// (operator decision 2026-12-16). Fail-closed pre-inbox: nothing is minted.
+    #[error(
+        "item {item_name:?}: tax group {tax_group} ({letter:?}) is an excise group — the line \
+         needs its УКТ ЗЕД code (uktzed)"
+    )]
+    ExciseUktzedRequired {
+        item_name: String,
+        tax_group: u8,
+        letter: String,
+    },
+
+    /// An excise stamp of a line (`excise_stamps`) is not well formed — not exactly 4 Latin capital
+    /// letters and 6 digits as given ([`excise_stamp_is_well_formed`]). Every register, a SALE or
+    /// a RETURN, whatever the line's group (operator ruling 2026-12-16). Fail-closed pre-inbox:
+    /// nothing is minted.
+    #[error("item {item_name:?}: excise stamp {stamp:?} is not a stamp ({reason})")]
+    ExciseStampInvalid {
+        item_name: String,
+        stamp: String,
+        reason: &'static str,
+    },
+
+    /// The same excise stamp twice in one receipt — in one line (a double scan) or in two lines;
+    /// every register: a stamp is scanned once (operator rulings 2026-12-16). Fail-closed
+    /// pre-inbox: nothing is minted.
+    #[error("item {item_name:?}: excise stamp {stamp:?} is given twice")]
+    ExciseStampRepeated { item_name: String, stamp: String },
+
+    /// On a register that sells by whole bottles only (a shop selling by the piece: the quantity
+    /// is bottles): a line with excise stamps whose quantity is not a whole number of units, or
+    /// whose number of stamps is not that number (operator rulings 2026-12-16). Fail-closed
+    /// pre-inbox: nothing is minted.
+    #[error(
+        "item {item_name:?}: {stamps} excise stamp(s) for a quantity of {quantity_milli} \
+         thousandths — this register sells by whole bottles only: one stamp per whole unit"
+    )]
+    ExciseStampCountMismatch {
+        item_name: String,
+        quantity_milli: u64,
+        stamps: usize,
+    },
+
+    /// The register's excise-sale settings or its inbox could not be read for the excise check.
+    #[error("excise check read failed: {0}")]
+    ExciseCheckRead(String),
 
     /// No `payment_methods` row for the candidate `(fn, pay_index)`.
     #[error("fn {fiscal_number}: no payment method at pay_index {pay_index} (D1 frozen slots)")]
@@ -1175,6 +1236,218 @@ async fn refuse_forbidden_tax_groups(
     Ok(())
 }
 
+/// A line's УКТ ЗЕД code is there: given, and not blank. The ingress puts no shape on the code
+/// (only the console's form asks for 4 to 10 digits of what is typed into it); the excise guard
+/// asks only that an excisable line carries one.
+fn has_uktzed(line: &FiscalLine) -> bool {
+    line.uktzed
+        .as_deref()
+        .is_some_and(|code| !code.trim().is_empty())
+}
+
+/// Operator decision 2026-12-16 — Law № 3817-IX: from 1 January 2027 a sale of excisable goods
+/// through a register that is not in the Unified register of licensees is fined 200 % of the
+/// goods, at least 85 minimum wages (art. 73 part 2 point 23; art. 34 — the licensees' register
+/// lists the registers' fiscal numbers).
+///
+/// A line is EXCISABLE when a group it carries (`tax_group_1`, or `tax_group_2` — checked like
+/// the forbidden-group guard does; without dual-tax mode a second group is refused later anyway)
+/// is, in the register's own tax table, a group whose levy is an excise ([`Levy::of_table_rate`]:
+/// a non-zero rate other than the 7.5 % pension-fund charge — the rule that names the printed
+/// row `АКЦ.ПОД.`). A group the table does not know is not this guard's business. Then, in this
+/// order:
+/// 1. a SALE needs the register's "sale of excisable goods is allowed" setting
+///    ([`excise_sale_settings`]; no row = not allowed) → [`ConvertError::ExciseSaleNotAllowed`]
+///    naming the first excisable line. A RETURN does not: the fine is for selling;
+/// 2. every excisable line, of a sale or of a return, needs its УКТ ЗЕД code
+///    ([`has_uktzed`]) → [`ConvertError::ExciseUktzedRequired`] naming the first without one.
+///
+/// 3. the excise stamps of every line that carries any, whatever its group
+///    ([`excise_stamp_refusal`], under the register's "sale by whole bottles only" setting).
+///
+/// A request already recorded in the inbox under its key is not judged again: it was judged when
+/// it was first converted, and the inbox answers its retry — the retry of an issued receipt must
+/// not become a refusal because a setting was switched since. Pool reads only, before anything is
+/// minted, outside any write transaction.
+async fn refuse_excise(
+    cmd: &CanonicalCommand,
+    fiscal_number: &str,
+    main_pool: &SqlitePool,
+    secure_pool: &SqlitePool,
+) -> Result<(), ConvertError> {
+    let Some(refused) = excise_refusal(cmd, fiscal_number, main_pool, secure_pool).await? else {
+        return Ok(());
+    };
+    // Already recorded: the inbox answers it (replay / conflict) — not judged again.
+    if ingress_inbox::is_recorded(main_pool, fiscal_number, &cmd.idempotency_key)
+        .await
+        .map_err(|e| ConvertError::ExciseCheckRead(e.to_string()))?
+    {
+        return Ok(());
+    }
+    Err(refused)
+}
+
+/// The refusal [`refuse_excise`] gives a receipt, before the inbox is asked about it.
+async fn excise_refusal(
+    cmd: &CanonicalCommand,
+    fiscal_number: &str,
+    main_pool: &SqlitePool,
+    secure_pool: &SqlitePool,
+) -> Result<Option<ConvertError>, ConvertError> {
+    // Per group number: `(letter, is an excise group)`; `None` — not in the table.
+    let mut groups: BTreeMap<u8, Option<(String, bool)>> = BTreeMap::new();
+    // Each excisable line, with the first excise group it carries.
+    let mut excisable: Vec<(&FiscalLine, u8, String)> = Vec::new();
+    for line in &cmd.payload.goods {
+        for tax_group in [line.tax_group_1, line.tax_group_2] {
+            if tax_group == 0 {
+                continue;
+            }
+            if let std::collections::btree_map::Entry::Vacant(slot) = groups.entry(tax_group) {
+                let row = tax_groups::find(secure_pool, fiscal_number, i64::from(tax_group))
+                    .await
+                    .map_err(|e| ConvertError::TaxTableRead(e.to_string()))?;
+                slot.insert(row.map(|group| {
+                    (
+                        group.letter.trim().to_string(),
+                        Levy::of_table_rate(group.dtpr) == Some(Levy::Excise),
+                    )
+                }));
+            }
+            if let Some(Some((letter, true))) = groups.get(&tax_group) {
+                excisable.push((line, tax_group, letter.clone()));
+                break;
+            }
+        }
+    }
+    let has_stamps = cmd
+        .payload
+        .goods
+        .iter()
+        .any(|line| !line.excise_stamps.is_empty());
+    if excisable.is_empty() && !has_stamps {
+        return Ok(None);
+    }
+    let settings = excise_sale_settings::get(main_pool, fiscal_number)
+        .await
+        .map_err(|e| ConvertError::ExciseCheckRead(e.to_string()))?;
+    // 1. A sale needs the register's permission; a return does not.
+    if let Some((first_line, first_group, first_letter)) = excisable.first() {
+        if cmd.command_type == CommandType::Sell && !settings.allowed {
+            return Ok(Some(ConvertError::ExciseSaleNotAllowed {
+                item_name: first_line.name.clone(),
+                tax_group: *first_group,
+                letter: first_letter.clone(),
+            }));
+        }
+    }
+    // 2. Every excisable line, of a sale or of a return, needs its УКТ ЗЕД code.
+    let missing = excisable.iter().find(|(line, ..)| !has_uktzed(line));
+    if let Some((line, tax_group, letter)) = missing {
+        return Ok(Some(ConvertError::ExciseUktzedRequired {
+            item_name: line.name.clone(),
+            tax_group: *tax_group,
+            letter: letter.clone(),
+        }));
+    }
+    // 3. The excise stamps.
+    Ok(excise_stamp_refusal(
+        &cmd.payload.goods,
+        settings.whole_units_only,
+    ))
+}
+
+/// Why an excise stamp that is not well formed ([`excise_stamp_is_well_formed`]) is refused —
+/// the reason `EXCISE_STAMP_INVALID` names.
+pub const EXCISE_STAMP_SHAPE: &str =
+    "an excise stamp is 4 Latin letters and 6 digits, like ABCD123456";
+
+/// THE shape of an excise stamp (operator ruling 2026-12-16, "a format-and-logic control of
+/// stamps, for all registers"): exactly 4 Latin capital letters `A`–`Z` followed by 6 digits
+/// `0`–`9` — ten characters, judged on the value AS GIVEN. Nothing is trimmed, upper-cased or
+/// transliterated: what the point of sale sent is what would be signed, so a lower-case letter,
+/// a Cyrillic look-alike (А В Е К М Н О Р С Т Х І), a space inside or around the stamp, or any
+/// other length is refused.
+///
+/// Where the shape comes from: the paper excise stamp's series (4 letters) and number (6 digits)
+/// — 6 672 of the 6 680 stamps of the reference program's recorded production receipts; the other
+/// 8 were typing errors, and the tax service accepted all 8 receipts: it does not check the shape,
+/// so this rule is the only guard.
+///
+/// The ELECTRONIC excise stamp announced for 2027 will have another shape: add it HERE when its
+/// format is published. ONE rule for the ingress ([`excise_stamp_refusal`]) and the cash
+/// console's form (`admin_ui::console`). Stored documents, the signer and the printing take any
+/// stored stamp — they are not judged again.
+pub fn excise_stamp_is_well_formed(stamp: &str) -> bool {
+    let b = stamp.as_bytes();
+    b.len() == 10
+        && b[..4].iter().all(u8::is_ascii_uppercase)
+        && b[4..].iter().all(u8::is_ascii_digit)
+}
+
+/// Operator rulings 2026-12-16 — the excise stamps (`FiscalLine::excise_stamps`) of a SALE or a
+/// RETURN, every line that carries any, whatever its tax group. Whether a line needs a stamp at
+/// all is not judged (beer has none); a line without stamps is not this rule's business. Over the
+/// whole receipt, in this order:
+/// 1. every stamp is well formed ([`excise_stamp_is_well_formed`]) →
+///    [`ConvertError::ExciseStampInvalid`];
+/// 2. a stamp is given once per receipt — not twice in one line (a double scan), not in two lines:
+///    it is scanned once, in a restaurant when the first portion is poured from the bottle, and
+///    later portions of that bottle go without a stamp → [`ConvertError::ExciseStampRepeated`];
+/// 3. by whole bottles only (`whole_units_only` — a SHOP that sells by the PIECE: the quantity
+///    is bottles): a line with stamps has a whole quantity and as many stamps as units; a
+///    fractional quantity with stamps is refused → [`ConvertError::ExciseStampCountMismatch`].
+///
+/// Without "whole bottles only" the count is not judged. A venue that sells by VOLUME (a
+/// restaurant: the quantity is litres) leaves it off: there the number of bottles cannot be told
+/// from the quantity (two 0.5 l bottles are one line of 1.0 with two stamps, three are 1.5 with
+/// three); a cocktail is one unit with two stamps. Such a venue still gets the shape check and "a
+/// stamp is given once per receipt". A line without a stamp is not judged in any mode (a portion
+/// poured from a bottle opened earlier).
+///
+/// ONE rule for the ingress and the cash console (which builds its documents through the
+/// ingress); pure.
+pub fn excise_stamp_refusal(goods: &[FiscalLine], whole_units_only: bool) -> Option<ConvertError> {
+    for line in goods {
+        for stamp in &line.excise_stamps {
+            if !excise_stamp_is_well_formed(stamp) {
+                return Some(ConvertError::ExciseStampInvalid {
+                    item_name: line.name.clone(),
+                    stamp: stamp.clone(),
+                    reason: EXCISE_STAMP_SHAPE,
+                });
+            }
+        }
+    }
+    // A stamp is scanned once: twice in a line or anywhere in the receipt is an error.
+    let mut in_receipt: HashSet<&str> = HashSet::new();
+    for line in goods {
+        for stamp in &line.excise_stamps {
+            if !in_receipt.insert(stamp.as_str()) {
+                return Some(ConvertError::ExciseStampRepeated {
+                    item_name: line.name.clone(),
+                    stamp: stamp.clone(),
+                });
+            }
+        }
+    }
+    if whole_units_only {
+        for line in goods.iter().filter(|line| !line.excise_stamps.is_empty()) {
+            // Sold by the piece: the quantity is bottles — whole, one stamp each.
+            let whole = line.quantity_milli % 1000 == 0;
+            if !whole || line.excise_stamps.len() as u64 != line.quantity_milli / 1000 {
+                return Some(ConvertError::ExciseStampCountMismatch {
+                    item_name: line.name.clone(),
+                    quantity_milli: line.quantity_milli,
+                    stamps: line.excise_stamps.len(),
+                });
+            }
+        }
+    }
+    None
+}
+
 /// The fiscal number of the receipt a RETURN refers to, as it goes to DPS in
 /// `Check.id_cancel`: taken as given (DPS decides whether such a receipt exists), but it
 /// must look like an identifier — non-blank, at most 64 characters, no whitespace or
@@ -1397,6 +1670,7 @@ pub async fn convert_to_signer_payload(
             // so the inner CheckJson is direction-agnostic (no data lost).
             let dual_tax_active = cmd.payload.dual_tax_mode.is_some();
             refuse_forbidden_tax_groups(cmd, fiscal_number, secure_pool).await?;
+            refuse_excise(cmd, fiscal_number, main_pool, secure_pool).await?;
             let items = cmd
                 .payload
                 .goods
@@ -1984,6 +2258,134 @@ mod tests {
             item_sum_kop(&line(Some(7), "X", u64::MAX, 2)),
             Err(ConvertError::ValueOverflow { .. })
         ));
+    }
+
+    /// Operator decision 2026-12-16: an excisable line's УКТ ЗЕД code is there when it is given and
+    /// not blank — no shape is asked of it here.
+    #[test]
+    fn a_uktzed_code_is_present_when_given_and_not_blank() {
+        let with = |code: Option<&str>| FiscalLine {
+            uktzed: code.map(str::to_string),
+            ..line(Some(7), "X", 100, 1000)
+        };
+        for absent in [None, Some(""), Some("   "), Some("\t")] {
+            assert!(!has_uktzed(&with(absent)), "{absent:?}");
+        }
+        for present in ["2203001000", " 2203 ", "x"] {
+            assert!(has_uktzed(&with(Some(present))), "{present:?}");
+        }
+    }
+
+    /// Operator rulings 2026-12-16 — the excise stamp rule, both modes, in its order.
+    #[test]
+    fn excise_stamps_are_judged_by_one_rule_in_both_modes() {
+        let stamped = |name: &str, quantity_milli: u64, stamps: &[&str]| FiscalLine {
+            excise_stamps: stamps.iter().map(|s| s.to_string()).collect(),
+            ..line(Some(7), name, 100, quantity_milli)
+        };
+        let code = |e: Option<ConvertError>| match e {
+            None => "ok",
+            Some(ConvertError::ExciseStampInvalid { .. }) => "invalid",
+            Some(ConvertError::ExciseStampRepeated { .. }) => "repeated",
+            Some(ConvertError::ExciseStampCountMismatch { .. }) => "count",
+            Some(other) => panic!("{other:?}"),
+        };
+        let both = |goods: &[FiscalLine]| {
+            (
+                code(excise_stamp_refusal(goods, false)),
+                code(excise_stamp_refusal(goods, true)),
+            )
+        };
+        let (s1, s2, s3) = ("ABCD000001", "ABCD000002", "ABCD000003");
+        // (by the portion, by whole bottles only)
+        for (goods, expected) in [
+            // Whole bottles only (a shop selling by the piece): a fractional quantity with stamps
+            // is refused, whatever their number; by the portion it is not judged.
+            (vec![stamped("a portion", 50, &[s1])], ("ok", "count")),
+            (vec![stamped("1.5 l", 1500, &[s1])], ("ok", "count")),
+            (vec![stamped("two 0.5 l", 1000, &[s1, s2])], ("ok", "count")),
+            (vec![stamped("0.5 l", 500, &[s1, s2])], ("ok", "count")),
+            (
+                vec![stamped("a cocktail", 1000, &[s1, s2])],
+                ("ok", "count"),
+            ),
+            // A whole quantity: as many stamps as units.
+            (vec![stamped("two bottles", 2000, &[s1, s2])], ("ok", "ok")),
+            (vec![stamped("one bottle", 1000, &[s1])], ("ok", "ok")),
+            (vec![stamped("two bottles", 2000, &[s1])], ("ok", "count")),
+            (
+                vec![stamped("two bottles", 2000, &[s1, s2, s3])],
+                ("ok", "count"),
+            ),
+            (vec![stamped("beer", 1500, &[])], ("ok", "ok")),
+            // A stamp is given once per receipt, every register.
+            (
+                vec![stamped("1", 1000, &[s1]), stamped("2", 1000, &[s1])],
+                ("repeated", "repeated"),
+            ),
+            (
+                vec![
+                    stamped("first portion", 50, &[s1]),
+                    stamped("next", 50, &[]),
+                ],
+                ("ok", "count"),
+            ),
+            (
+                vec![stamped("scan", 2000, &[s1, s1])],
+                ("repeated", "repeated"),
+            ),
+            (
+                vec![stamped("x", 1000, &["abcd123456"])],
+                ("invalid", "invalid"),
+            ),
+            // The order over the receipt: invalid (last line) before repeated before count.
+            (
+                vec![
+                    stamped("count", 2000, &[s3]),
+                    stamped("twice", 2000, &[s1, s1]),
+                    stamped("bad", 1000, &["ABCD 12345"]),
+                ],
+                ("invalid", "invalid"),
+            ),
+            (
+                vec![
+                    stamped("count", 2000, &[s3]),
+                    stamped("twice", 2000, &[s1, s1]),
+                ],
+                ("repeated", "repeated"),
+            ),
+        ] {
+            assert_eq!(both(&goods), expected, "{goods:?}");
+        }
+    }
+
+    /// Operator ruling 2026-12-16 — the shape of an excise stamp: exactly 4 Latin capital letters
+    /// and 6 digits, as given; each character class and the length both ways.
+    #[test]
+    fn an_excise_stamp_is_four_latin_capitals_and_six_digits_as_given() {
+        for good in ["ABCD123456", "ZZZZ000000", "AAAA999999"] {
+            assert!(excise_stamp_is_well_formed(good), "{good:?}");
+        }
+        for bad in [
+            "",
+            "abcd123456",  // lower case
+            "ABCd123456",  // one lower-case letter
+            "АBCD123456",  // a Cyrillic А
+            "ABCD12345І",  // a Cyrillic І where a digit goes
+            "ABC1123456",  // a digit where a letter goes
+            "ABCDE23456",  // a letter where a digit goes
+            "AB.D123456",  // punctuation
+            "ABCD12345",   // 9 characters
+            "ABCD1234567", // 11 characters
+            "AB12345678",  // 2 letters and 8 digits
+            "ABCD 12345",  // a space inside
+            " ABCD123456", // a space around
+            "ABCD123456 ",
+            "ABCD123456\n",
+        ] {
+            assert!(!excise_stamp_is_well_formed(bad), "{bad:?}");
+        }
+        assert!(EXCISE_STAMP_SHAPE.contains("4 Latin letters and 6 digits"));
     }
 
     #[test]

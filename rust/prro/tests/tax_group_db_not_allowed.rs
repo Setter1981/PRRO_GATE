@@ -21,6 +21,8 @@ use sqlx::SqlitePool;
 const FN: &str = "4000000001";
 
 /// Both pools, the register's default tax table and payment forms seeded as `add-fn` does.
+/// The register may sell excisable goods (migration 054) and every line carries a УКТ ЗЕД code,
+/// so the excise groups of the table (`ГА`, `ГБ`) are judged by this guard alone.
 async fn register() -> (tempfile::TempDir, SqlitePool, SqlitePool) {
     let dir = tempfile::tempdir().expect("tempdir");
     let main = open_pool(&dir.path().join("main.db"))
@@ -30,6 +32,17 @@ async fn register() -> (tempfile::TempDir, SqlitePool, SqlitePool) {
         .await
         .expect("open secure");
     bootstrap_fn_defaults(&secure, FN).await.expect("defaults");
+    sqlx::query(
+        "INSERT INTO fiscal_number_config(fiscal_number, tax_number, fiscal_mode) \
+         VALUES (?, '12345678', 'test')",
+    )
+    .bind(FN)
+    .execute(&main)
+    .await
+    .expect("register");
+    prro::admin_w4_z0::set_excise_sale_by(&main, FN, Some(true), None, None)
+        .await
+        .expect("excise sale allowed");
     (dir, main, secure)
 }
 
@@ -40,7 +53,8 @@ fn receipt(command_type: &str, lines: &[(&str, u8, u8)], dual: bool) -> Canonica
         .iter()
         .map(|(name, first, second)| {
             json!({"name": name, "quantity_milli": 1000, "price_kopecks": 1000,
-                   "tax_group_1": first, "tax_group_2": second, "article_code": 42})
+                   "tax_group_1": first, "tax_group_2": second, "article_code": 42,
+                   "uktzed": "2203001000"})
         })
         .collect();
     let is_return = command_type == "RETURN";
