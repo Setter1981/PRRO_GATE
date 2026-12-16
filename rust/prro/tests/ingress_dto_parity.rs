@@ -781,8 +781,7 @@ fn unknown_fields_are_rejected_at_every_request_dto_level() {
 /// SAME files the driver's own test (`rust/maria304_driver/tests/canonical_translate.rs`)
 /// pins the translator's output to. Neither crate depends on the other; the files are the
 /// contract between them.
-const MARIA304_SELL: &str =
-    include_str!("../../maria304_driver/tests/golden/canonical/sell.json");
+const MARIA304_SELL: &str = include_str!("../../maria304_driver/tests/golden/canonical/sell.json");
 const MARIA304_RETURN: &str =
     include_str!("../../maria304_driver/tests/golden/canonical/return.json");
 const MARIA304_SHIFT_OPEN: &str =

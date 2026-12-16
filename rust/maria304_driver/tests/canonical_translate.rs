@@ -665,7 +665,11 @@ fn a_cash_withdrawal_of_another_shape_is_refused() {
     );
     let other_sum = withdrawal_frames(1, 49_999);
     expect(&other_sum, (2, "COMP", "payments", "CASH_WITHDRAWAL_SHAPE"));
-    let with_goods = inserted(withdrawal_frames(1, 50_000), 1, raw("FICD", mode2(&RYE, "А0")));
+    let with_goods = inserted(
+        withdrawal_frames(1, 50_000),
+        1,
+        raw("FICD", mode2(&RYE, "А0")),
+    );
     expect(&with_goods, (1, "FICD", "opcode", "CASH_WITHDRAWAL_SHAPE"));
 }
 
@@ -759,7 +763,9 @@ fn payment_targets_read_as_the_command_line_writes_them() {
         assert_eq!(PaymentTarget::parse(text), Some(target), "{text}");
         assert_eq!(target.form_index(), index, "{text}");
     }
-    for text in ["", "cash", "FORM:", "FORM:0", "FORM:100", "FORM:x", "FORM:-1"] {
+    for text in [
+        "", "cash", "FORM:", "FORM:0", "FORM:100", "FORM:x", "FORM:-1",
+    ] {
         assert_eq!(PaymentTarget::parse(text), None, "{text}");
     }
 }
