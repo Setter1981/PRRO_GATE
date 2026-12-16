@@ -204,7 +204,7 @@ async fn a_stopped_register_shows_its_last_critical_entry_and_the_reset() {
     assert!(!page.body.contains("Дії недоступні"), "{}", page.body);
     assert_eq!(
         offered(&page.body),
-        vec!["reset-stop-mode"],
+        vec!["reset-stop-mode", "check-before-deregistration"],
         "{}",
         page.body
     );
@@ -220,10 +220,18 @@ async fn each_mode_offers_its_buttons_and_every_form_carries_the_token() {
     let service = Service::start(&stand, false).await;
     let router = service.admin_router();
     let (cookie, csrf) = sign_in(&router).await;
+    // The read-only check before deregistration is offered in every mode, last.
     for (mode_now, want) in [
-        ("ONLINE", vec!["go-offline", "request-offline-codes"]),
-        ("OFFLINE", vec!["go-online"]),
-        ("BLOCKED", vec!["recheck-tip"]),
+        (
+            "ONLINE",
+            vec![
+                "go-offline",
+                "request-offline-codes",
+                "check-before-deregistration",
+            ],
+        ),
+        ("OFFLINE", vec!["go-online", "check-before-deregistration"]),
+        ("BLOCKED", vec!["recheck-tip", "check-before-deregistration"]),
     ] {
         set_mode(&stand.pool, mode_now).await;
         let page = maintenance(&router, &cookie).await;
@@ -234,10 +242,16 @@ async fn each_mode_offers_its_buttons_and_every_form_carries_the_token() {
             "{mode_now} has actions, so the page must not say there are none"
         );
     }
-    // A mode with no button and no held document: the page says so in words.
+    // A mode with no button of its own and no held document: the page says so in words (only
+    // the read-only check before deregistration is offered).
     set_mode(&stand.pool, "GOING_ONLINE").await;
     let page = maintenance(&router, &cookie).await;
-    assert!(offered(&page.body).is_empty(), "{}", page.body);
+    assert_eq!(
+        offered(&page.body),
+        vec!["check-before-deregistration"],
+        "{}",
+        page.body
+    );
     assert!(page.body.contains(NOTHING_TO_DO), "{}", page.body);
     seed_pending(&stand.pool).await;
     let page = maintenance(&router, &cookie).await;
@@ -246,7 +260,8 @@ async fn each_mode_offers_its_buttons_and_every_form_carries_the_token() {
         vec![
             "check-held",
             "resolve-operator-pending",
-            "resolve-operator-pending"
+            "resolve-operator-pending",
+            "check-before-deregistration"
         ],
         "{}",
         page.body
