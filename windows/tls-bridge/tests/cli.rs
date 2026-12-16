@@ -35,10 +35,8 @@ struct TempDir(PathBuf);
 
 impl TempDir {
     fn new(tag: &str) -> Self {
-        let path = std::env::temp_dir().join(format!(
-            "tls-bridge-cli-{tag}-{}",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("tls-bridge-cli-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&path);
         Self(path)
     }
@@ -72,7 +70,10 @@ fn init_twice_refuses_the_second_time_and_leaves_the_keys_alone() {
     assert_eq!(first.status.code(), Some(0), "{}", stderr(&first));
     let said = stdout(&first);
     assert!(said.contains("bridge-ca.pem"), "{said}");
-    assert!(said.contains("the ONLY file the client program needs"), "{said}");
+    assert!(
+        said.contains("the ONLY file the client program needs"),
+        "{said}"
+    );
     assert!(
         said.contains("NOTHING was installed into the Windows certificate store"),
         "{said}"
@@ -89,7 +90,11 @@ fn init_twice_refuses_the_second_time_and_leaves_the_keys_alone() {
 
     let second = bridge(&["init", "--dir", dir.text()], &[]);
     assert_eq!(second.status.code(), Some(2), "{}", stdout(&second));
-    assert!(stderr(&second).contains("already exists"), "{}", stderr(&second));
+    assert!(
+        stderr(&second).contains("already exists"),
+        "{}",
+        stderr(&second)
+    );
     assert!(stdout(&second).is_empty(), "{}", stdout(&second));
     assert_eq!(dir.read_all(), before, "the refused init changed a file");
 }

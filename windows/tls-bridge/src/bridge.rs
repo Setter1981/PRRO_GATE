@@ -261,8 +261,12 @@ impl Mode {
 enum End {
     /// The client ended its stream first, then the server (`clean`: with TLS close_notify, or
     /// a plain TCP end in `pass`).
-    ClientClosed { clean: bool },
-    ServerClosed { clean: bool },
+    ClientClosed {
+        clean: bool,
+    },
+    ServerClosed {
+        clean: bool,
+    },
     ClientError(String),
     ServerError(String),
     HalfCloseTimeout,
@@ -530,7 +534,9 @@ fn no_handshake_in_time(within: Duration) -> String {
 enum Carried {
     /// The reading side ended its stream (`clean`: not a TLS stream cut without close_notify);
     /// the end was passed on to the writing side.
-    Eof { clean: bool },
+    Eof {
+        clean: bool,
+    },
     ReadFailed(String),
     WriteFailed(String),
 }
@@ -626,15 +632,24 @@ mod tests {
     fn tls13_offered_passes_anything_else_is_bridged() {
         assert_eq!(route(&hello_with(Some(vec![0x0304]))), Route::Pass);
         assert_eq!(route(&hello_with(Some(vec![0x0304, 0x0303]))), Route::Pass);
-        assert_eq!(route(&hello_with(Some(vec![0x2a2a, 0x0303, 0x0304]))), Route::Pass);
+        assert_eq!(
+            route(&hello_with(Some(vec![0x2a2a, 0x0303, 0x0304]))),
+            Route::Pass
+        );
         assert_eq!(route(&hello_with(None)), Route::Bridge);
         assert_eq!(route(&hello_with(Some(vec![0x0303]))), Route::Bridge);
-        assert_eq!(route(&hello_with(Some(vec![0x7f1c, 0x0303]))), Route::Bridge);
+        assert_eq!(
+            route(&hello_with(Some(vec![0x7f1c, 0x0303]))),
+            Route::Bridge
+        );
     }
 
     #[test]
     fn the_end_reasons_read_plainly() {
-        assert_eq!(End::ClientClosed { clean: true }.to_string(), "client-closed");
+        assert_eq!(
+            End::ClientClosed { clean: true }.to_string(),
+            "client-closed"
+        );
         assert_eq!(
             End::ServerClosed { clean: false }.to_string(),
             "server-closed (without close_notify)"

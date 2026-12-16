@@ -426,7 +426,10 @@ mod tests {
     #[test]
     fn a_tls12_hello_without_supported_versions() {
         let name = b"cabinet.tax.gov.ua";
-        let mut sni = u16::try_from(name.len() + 3).unwrap().to_be_bytes().to_vec();
+        let mut sni = u16::try_from(name.len() + 3)
+            .unwrap()
+            .to_be_bytes()
+            .to_vec();
         sni.push(SNI_HOST_NAME);
         sni.extend_from_slice(&u16::try_from(name.len()).unwrap().to_be_bytes());
         sni.extend_from_slice(name);
@@ -475,14 +478,22 @@ mod tests {
     /// The same ClientHello in several TLS records (allowed, rare) parses to the same hello.
     #[test]
     fn a_client_hello_spread_over_records() {
-        let wire = rustls_hello(&[&rustls::version::TLS13], &[b"h2"], Some("cabinet.tax.gov.ua"));
+        let wire = rustls_hello(
+            &[&rustls::version::TLS13],
+            &[b"h2"],
+            Some("cabinet.tax.gov.ua"),
+        );
         let whole = hello_of(&wire);
         let message = &wire[5..];
         for size in [1, 7, 50, 100] {
             let reframed = frame(message, size);
             assert_eq!(hello_of(&reframed), whole, "records of {size}");
             for cut in 0..reframed.len() {
-                assert_eq!(parse(&reframed[..cut]), Parsed::NeedMore, "{size}: cut {cut}");
+                assert_eq!(
+                    parse(&reframed[..cut]),
+                    Parsed::NeedMore,
+                    "{size}: cut {cut}"
+                );
             }
         }
     }
@@ -515,7 +526,7 @@ mod tests {
             b"GET / HTTP/1.1\r\nHost: cabinet.tax.gov.ua\r\n\r\n",
             b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n",
             &[0x80, 0x2e, 0x01, 0x00, 0x02][..], // an SSLv2-style hello
-            &[21, 3, 3, 0, 2, 2, 40][..],         // an alert record
+            &[21, 3, 3, 0, 2, 2, 40][..],        // an alert record
         ] {
             assert!(
                 matches!(parse(garbage), Parsed::NotHello(_)),
@@ -531,7 +542,9 @@ mod tests {
     #[test]
     fn broken_hellos_are_refused() {
         let server_hello = frame(&[2, 0, 0, 1, 0], usize::MAX);
-        assert!(matches!(parse(&server_hello), Parsed::NotHello(why) if why.contains("not a ClientHello")));
+        assert!(
+            matches!(parse(&server_hello), Parsed::NotHello(why) if why.contains("not a ClientHello"))
+        );
 
         let empty_record = [22, 3, 1, 0, 0];
         assert!(matches!(parse(&empty_record), Parsed::NotHello(_)));
@@ -543,7 +556,9 @@ mod tests {
         assert!(matches!(parse(&huge_message), Parsed::NotHello(why) if why.contains("larger")));
 
         let truncated_body = frame(&handshake_message(&[3, 3, 1, 2]), usize::MAX);
-        assert!(matches!(parse(&truncated_body), Parsed::NotHello(why) if why.contains("truncated")));
+        assert!(
+            matches!(parse(&truncated_body), Parsed::NotHello(why) if why.contains("truncated"))
+        );
 
         let twice = handmade(0x0303, &[versions_ext(&[TLS13]), versions_ext(&[TLS13])]);
         assert!(matches!(parse(&twice), Parsed::NotHello(why) if why.contains("twice")));
@@ -554,7 +569,10 @@ mod tests {
             two_names.extend_from_slice(&u16::try_from(name.len()).unwrap().to_be_bytes());
             two_names.extend_from_slice(name);
         }
-        let mut sni = u16::try_from(two_names.len()).unwrap().to_be_bytes().to_vec();
+        let mut sni = u16::try_from(two_names.len())
+            .unwrap()
+            .to_be_bytes()
+            .to_vec();
         sni.extend_from_slice(&two_names);
         let two_sni = handmade(0x0303, &[(EXT_SERVER_NAME, sni)]);
         assert!(matches!(parse(&two_sni), Parsed::NotHello(why) if why.contains("more than one")));

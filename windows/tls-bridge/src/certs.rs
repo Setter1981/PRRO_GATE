@@ -165,7 +165,10 @@ impl Identity {
             .and_then(|certs| certs.collect::<Result<Vec<_>, _>>())
             .map_err(|e| format!("{}: {e}; {hint}", cert_path.display()))?;
         if chain.is_empty() {
-            return Err(format!("{}: no certificate in it; {hint}", cert_path.display()));
+            return Err(format!(
+                "{}: no certificate in it; {hint}",
+                cert_path.display()
+            ));
         }
         let key = PrivateKeyDer::from_pem_file(&key_path)
             .map_err(|e| format!("{}: {e}; {hint}", key_path.display()))?;
@@ -226,7 +229,10 @@ mod tests {
         let partial = TempDir::new("init-partial");
         fs::write(partial.path().join(SERVER_KEY), b"precious").unwrap();
         assert!(init(partial.path()).is_err());
-        assert_eq!(fs::read(partial.path().join(SERVER_KEY)).unwrap(), b"precious");
+        assert_eq!(
+            fs::read(partial.path().join(SERVER_KEY)).unwrap(),
+            b"precious"
+        );
         for name in [CA_CERT, CA_KEY, SERVER_CERT] {
             assert!(!partial.path().join(name).exists(), "{name} written");
         }
@@ -239,7 +245,10 @@ mod tests {
         let dir = TempDir::new("init-modes");
         init(dir.path()).unwrap();
         for name in [CA_KEY, SERVER_KEY] {
-            let mode = fs::metadata(dir.path().join(name)).unwrap().permissions().mode();
+            let mode = fs::metadata(dir.path().join(name))
+                .unwrap()
+                .permissions()
+                .mode();
             assert_eq!(mode & 0o077, 0, "{name}: {mode:o}");
         }
     }

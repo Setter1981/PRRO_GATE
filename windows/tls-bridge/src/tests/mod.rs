@@ -16,12 +16,14 @@ use std::task::{ready, Context, Poll};
 use std::time::Duration;
 
 use rcgen::{
-    BasicConstraints, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose,
-    IsCa, KeyPair, KeyUsagePurpose, PKCS_ECDSA_P256_SHA256,
+    BasicConstraints, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa,
+    KeyPair, KeyUsagePurpose, PKCS_ECDSA_P256_SHA256,
 };
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
-use rustls::{ClientConfig, ProtocolVersion, RootCertStore, ServerConfig, SupportedProtocolVersion};
+use rustls::{
+    ClientConfig, ProtocolVersion, RootCertStore, ServerConfig, SupportedProtocolVersion,
+};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, watch};
@@ -44,10 +46,8 @@ impl TempDir {
     pub(crate) fn new(tag: &str) -> Self {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let n = NEXT.fetch_add(1, Ordering::SeqCst);
-        let path = std::env::temp_dir().join(format!(
-            "tls-bridge-test-{tag}-{}-{n}",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("tls-bridge-test-{tag}-{}-{n}", std::process::id()));
         let _ = std::fs::remove_dir_all(&path);
         std::fs::create_dir_all(&path).unwrap();
         Self(path)
@@ -195,8 +195,7 @@ async fn echo<S: AsyncRead + AsyncWrite + Unpin>(mut stream: S) {
         match stream.read(&mut buffer).await {
             Ok(0) | Err(_) => break,
             Ok(n) => {
-                if stream.write_all(&buffer[..n]).await.is_err() || stream.flush().await.is_err()
-                {
+                if stream.write_all(&buffer[..n]).await.is_err() || stream.flush().await.is_err() {
                     return;
                 }
             }
@@ -330,9 +329,12 @@ where
     IO: AsyncRead + AsyncWrite + Unpin,
 {
     let name = ServerName::try_from(sni.to_owned()).unwrap();
-    tokio::time::timeout(DEADLINE, TlsConnector::from(Arc::new(config)).connect(name, io))
-        .await
-        .expect("the handshake neither finished nor failed in time")
+    tokio::time::timeout(
+        DEADLINE,
+        TlsConnector::from(Arc::new(config)).connect(name, io),
+    )
+    .await
+    .expect("the handshake neither finished nor failed in time")
 }
 
 pub(crate) async fn tcp(addr: SocketAddr) -> TcpStream {

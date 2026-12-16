@@ -29,7 +29,9 @@ async fn premise_a_tls12_client_straight_at_the_tls13_only_server_fails() {
         .expect_err("a TLS 1.2 client got through to the TLS 1.3-only stub");
     assert_eq!(
         tls_error(&error),
-        Some(&rustls::Error::AlertReceived(AlertDescription::ProtocolVersion)),
+        Some(&rustls::Error::AlertReceived(
+            AlertDescription::ProtocolVersion
+        )),
         "{error}"
     );
     assert!(stub.sessions.try_recv().is_err());
@@ -48,10 +50,17 @@ async fn a_tls12_h2_client_is_bridged_to_the_tls13_only_server() {
         .await
         .expect("TLS 1.2 handshake through the bridge");
     let connection = tls.get_ref().1;
-    assert_eq!(connection.protocol_version(), Some(ProtocolVersion::TLSv1_2));
+    assert_eq!(
+        connection.protocol_version(),
+        Some(ProtocolVersion::TLSv1_2)
+    );
     assert_eq!(connection.alpn_protocol(), Some(&b"h2"[..]));
     let seen = connection.peer_certificates().unwrap();
-    assert_eq!(seen, [bridge.bridge_cert()], "the client saw another certificate");
+    assert_eq!(
+        seen,
+        [bridge.bridge_cert()],
+        "the client saw another certificate"
+    );
     assert_ne!(seen[0], stub.cert);
 
     let upstream = stub.next_session().await;
@@ -106,14 +115,20 @@ async fn a_tls13_client_passes_through_end_to_end() {
         .await
         .expect("TLS 1.3 handshake through the bridge, end to end");
     let connection = tls.get_ref().1;
-    assert_eq!(connection.protocol_version(), Some(ProtocolVersion::TLSv1_3));
+    assert_eq!(
+        connection.protocol_version(),
+        Some(ProtocolVersion::TLSv1_3)
+    );
     assert_eq!(connection.alpn_protocol(), Some(&b"h2"[..]));
     assert_eq!(
         connection.peer_certificates().unwrap(),
         [stub.cert.clone()],
         "the client did not see the stub's own certificate"
     );
-    assert_eq!(stub.next_session().await.version, Some(ProtocolVersion::TLSv1_3));
+    assert_eq!(
+        stub.next_session().await.version,
+        Some(ProtocolVersion::TLSv1_3)
+    );
 
     let data = payload(64 * 1024, 2);
     close(echo_through(tls, &data).await).await;
@@ -154,7 +169,11 @@ async fn another_name_or_no_name_is_refused_with_no_upstream_connection() {
             None => format!(" end=refused (no SNI; only {UPSTREAM_NAME} is served)"),
         };
         assert!(line.ends_with(&expected), "{sni:?}: {line}");
-        assert_eq!(stub.accepted(), 0, "{sni:?}: an upstream connection was made");
+        assert_eq!(
+            stub.accepted(),
+            0,
+            "{sni:?}: an upstream connection was made"
+        );
     }
 }
 
@@ -177,23 +196,35 @@ async fn garbage_or_silence_is_closed_with_no_upstream_connection() {
     assert_closed(garbage, "garbage").await;
     let line = bridge.line_with("conn 1 ").await;
     assert!(line.contains(" conn 1 refused "), "{line}");
-    assert!(line.contains(" end=refused (not a TLS ClientHello: "), "{line}");
+    assert!(
+        line.contains(" end=refused (not a TLS ClientHello: "),
+        "{line}"
+    );
 
     // Half a ClientHello, then nothing: closed when the time for the hello is up.
     let mut half = tcp(bridge.addr).await;
     half.write_all(&[22, 3, 1, 0, 200, 1, 0]).await.unwrap();
     assert_closed(half, "half a hello").await;
     let line = bridge.line_with("conn 2 ").await;
-    assert!(line.contains(" end=refused (no complete ClientHello within 0.3s)"), "{line}");
+    assert!(
+        line.contains(" end=refused (no complete ClientHello within 0.3s)"),
+        "{line}"
+    );
 
     let silent = tcp(bridge.addr).await;
     assert_closed(silent, "silence").await;
     let line = bridge.line_with("conn 3 ").await;
-    assert!(line.contains(" end=refused (no complete ClientHello within 0.3s)"), "{line}");
+    assert!(
+        line.contains(" end=refused (no complete ClientHello within 0.3s)"),
+        "{line}"
+    );
 
     drop(tcp(bridge.addr).await);
     let line = bridge.line_with("conn 4 ").await;
-    assert!(line.contains(" end=refused (closed before a ClientHello)"), "{line}");
+    assert!(
+        line.contains(" end=refused (closed before a ClientHello)"),
+        "{line}"
+    );
 
     assert_eq!(stub.accepted(), 0, "an upstream connection was made");
 }
@@ -225,7 +256,10 @@ async fn an_untrusted_upstream_certificate_is_refused_and_the_client_closed() {
     );
     assert_eq!(field(&line, "c2s"), "0", "{line}");
     assert_eq!(stub.accepted(), 1);
-    assert!(stub.sessions.try_recv().is_err(), "the stub finished a handshake");
+    assert!(
+        stub.sessions.try_recv().is_err(),
+        "the stub finished a handshake"
+    );
 }
 
 /// The upstream's certificate is trusted but for another name: refused the same way.
@@ -251,7 +285,10 @@ async fn an_upstream_certificate_for_another_name_is_refused_and_the_client_clos
         reason.contains("notvalidforname") || reason.contains("not valid for name"),
         "{line}"
     );
-    assert!(stub.sessions.try_recv().is_err(), "the stub finished a handshake");
+    assert!(
+        stub.sessions.try_recv().is_err(),
+        "the stub finished a handshake"
+    );
 }
 
 /// A ClientHello arriving in many small TCP segments is still read whole and routed right, in
@@ -268,7 +305,10 @@ async fn a_client_hello_in_many_tcp_segments_is_routed_right() {
     let tls = handshake(trickle, config, UPSTREAM_NAME)
         .await
         .expect("TLS 1.2 handshake in small segments");
-    assert_eq!(tls.get_ref().1.peer_certificates().unwrap(), [bridge.bridge_cert()]);
+    assert_eq!(
+        tls.get_ref().1.peer_certificates().unwrap(),
+        [bridge.bridge_cert()]
+    );
     stub.next_session().await;
     drop(tls); // the line is written when the connection ends
     let line = bridge.line_with("conn 1 ").await;
@@ -279,7 +319,10 @@ async fn a_client_hello_in_many_tcp_segments_is_routed_right() {
     let tls = handshake(trickle, config, UPSTREAM_NAME)
         .await
         .expect("TLS 1.3 handshake in small segments");
-    assert_eq!(tls.get_ref().1.peer_certificates().unwrap(), [stub.cert.clone()]);
+    assert_eq!(
+        tls.get_ref().1.peer_certificates().unwrap(),
+        [stub.cert.clone()]
+    );
     drop(tls);
     let line = bridge.line_with("conn 2 ").await;
     assert!(line.contains(" conn 2 pass "), "{line}");

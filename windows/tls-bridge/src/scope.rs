@@ -175,10 +175,15 @@ mod tests {
 
     #[test]
     fn an_upstream_on_this_computer_is_refused() {
-        for local in ["127.0.0.1:9443", "[::1]:9443", "0.0.0.0:9443", "[::ffff:127.0.0.1]:9443"] {
+        for local in [
+            "127.0.0.1:9443",
+            "[::1]:9443",
+            "0.0.0.0:9443",
+            "[::ffff:127.0.0.1]:9443",
+        ] {
             let address: SocketAddr = local.parse().unwrap();
-            let refusal = not_this_computer(vec!["192.0.2.7:9443".parse().unwrap(), address])
-                .unwrap_err();
+            let refusal =
+                not_this_computer(vec!["192.0.2.7:9443".parse().unwrap(), address]).unwrap_err();
             assert!(refusal.contains("THIS computer"), "{local}: {refusal}");
         }
         assert!(not_this_computer(Vec::new()).is_err());
