@@ -1,0 +1,16 @@
+{
+  "schema_version": "1.0",
+  "fiscal_number": "3001234567",
+  "command_type": "SHIFT_OPEN",
+  "idempotency_key": "m304mirror:frames-20261216.jsonl:7:2",
+  "cashier_id": "csh-007",
+  "department": null,
+  "return_check_number": null,
+  "payload": {
+    "direction": "SALE",
+    "totals": {
+      "sale_kopecks": 0,
+      "return_kopecks": 0
+    }
+  }
+}

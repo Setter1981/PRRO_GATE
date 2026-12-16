@@ -774,3 +774,185 @@ fn unknown_fields_are_rejected_at_every_request_dto_level() {
         );
     }
 }
+
+// ═══════════ Maria-304: the requests `maria304_driver::session::canonical` builds ═══════════
+
+/// The golden requests of the Maria translator (`maria304_driver::session::canonical`) — the
+/// SAME files the driver's own test (`rust/maria304_driver/tests/canonical_translate.rs`)
+/// pins the translator's output to. Neither crate depends on the other; the files are the
+/// contract between them.
+const MARIA304_SELL: &str =
+    include_str!("../../maria304_driver/tests/golden/canonical/sell.json");
+const MARIA304_RETURN: &str =
+    include_str!("../../maria304_driver/tests/golden/canonical/return.json");
+const MARIA304_SHIFT_OPEN: &str =
+    include_str!("../../maria304_driver/tests/golden/canonical/shift_open.json");
+const MARIA304_SERVICE_IN: &str =
+    include_str!("../../maria304_driver/tests/golden/canonical/service_in.json");
+const MARIA304_SERVICE_OUT: &str =
+    include_str!("../../maria304_driver/tests/golden/canonical/service_out.json");
+const MARIA304_CASH_ADVANCE: &str =
+    include_str!("../../maria304_driver/tests/golden/canonical/cash_advance.json");
+const MARIA304_Z_REPORT: &str =
+    include_str!("../../maria304_driver/tests/golden/canonical/z_report.json");
+const MARIA304_X_REPORT: &str =
+    include_str!("../../maria304_driver/tests/golden/canonical/x_report.json");
+
+/// Maria-304 mirror, slice A: every request the Maria translator builds is read by the
+/// gateway's REAL request types (`deny_unknown_fields` at every level — a field the driver
+/// sends that the gateway does not know is a parse failure here) and run through the
+/// gateway's own converter: a sale (two lines, excise stamps, a line discount, a receipt
+/// discount, cash with change and a card with its slip) and a return convert into payloads
+/// `stage_sign` accepts; a shift open and a service deposit convert; a service withdrawal
+/// and a cash advance reach the drawer check WITH THEIR OWN AMOUNTS (the stand's drawer is
+/// empty), which proves the amount was read from the field the gateway reads it from; the Z
+/// reaches the shift aggregation; the X is the read-only command. None carries `raw_frames`.
+#[cfg(feature = "test-support")]
+#[tokio::test]
+async fn maria304_canonical_goldens_parse_and_convert_through_the_gateways_own_types() {
+    use prro::db::models::enums::FiscalMode;
+    use prro::db::repositories::fiscal_number_config::{self as fn_repo, NewFnConfig};
+    use prro::db::repositories::payment_methods::{self, NewPaymentMethod};
+    use prro::db::{open_pool, open_secure_pool};
+    use prro::runtime::ingress::convert::{convert_to_signer_payload, ConvertError};
+    use prro::runtime::ingress::policy::{classify_command, CommandClass};
+    use prro::services::write_path::stage_sign::{
+        derive_wire_artifact_kind, validate_signer_payload_shape_for_testing,
+    };
+
+    const FN: &str = "3001234567"; // the goldens' register
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let main = open_pool(&dir.path().join("m.db"))
+        .await
+        .expect("open_pool");
+    let secure = open_secure_pool(&dir.path().join("s.db"))
+        .await
+        .expect("open_secure_pool");
+    fn_repo::insert(
+        &main,
+        &NewFnConfig {
+            fiscal_number: FN.to_string(),
+            tax_number: "12345678".to_string(),
+            vat_payer_inn: None,
+            fiscal_mode: FiscalMode::Test,
+            org_name: None,
+            point_name: None,
+            org_address: None,
+            tsp_enabled: false,
+            offline_enabled: true,
+            national_check_enabled: false,
+            min_offline_codes: 0,
+            max_offline_codes: 0,
+        },
+    )
+    .await
+    .expect("seed fn_config");
+    for (pay_index, name, iscash) in [(1, "Готівка", true), (2, "Картка", false)] {
+        payment_methods::insert(
+            &secure,
+            &NewPaymentMethod {
+                fn_id: FN.to_string(),
+                pay_index,
+                name: name.to_string(),
+                iscash,
+            },
+        )
+        .await
+        .expect("seed a payment form");
+    }
+    let parse = |label: &str, golden: &str| -> CanonicalCommand {
+        assert!(!golden.contains("raw_frames"), "{label}: raw_frames");
+        serde_json::from_str(golden)
+            .unwrap_or_else(|e| panic!("{label}: the gateway's types refuse it: {e}"))
+    };
+
+    for (label, golden, doc_type, total) in [
+        ("SELL", MARIA304_SELL, DocType::Sell, 11_000),
+        ("RETURN", MARIA304_RETURN, DocType::Return, 2500),
+    ] {
+        let cmd = parse(label, golden);
+        assert_eq!(
+            classify_command(cmd.command_type),
+            CommandClass::Signable,
+            "{label}"
+        );
+        let mapped = dto::to_canonical_fiscal_command(&cmd).expect("maps");
+        assert_eq!(mapped.doc_type, doc_type, "{label}");
+        assert_eq!(mapped.total_sum_kop, Some(total), "{label}");
+        let converted = convert_to_signer_payload(&cmd, FN, &main, &secure)
+            .await
+            .unwrap_or_else(|e| panic!("{label}: the converter refuses it: {e:?}"));
+        let kind = derive_wire_artifact_kind(doc_type).expect("wire artifact kind");
+        validate_signer_payload_shape_for_testing(kind, &converted.payload_json, Some(total))
+            .unwrap_or_else(|e| panic!("{label}: stage_sign refuses the converted payload: {e}"));
+    }
+    // The return names the receipt it returns; the sale's change is derived from its cash leg.
+    let ret = parse("RETURN", MARIA304_RETURN);
+    assert_eq!(ret.return_check_number.as_deref(), Some("TEST-REF-0042"));
+    let sell = convert_to_signer_payload(&parse("SELL", MARIA304_SELL), FN, &main, &secure)
+        .await
+        .expect("SELL converts");
+    assert_eq!(
+        prro::runtime::ingress::convert::change_kopecks_of(&sell.payload_json),
+        Some(1000),
+        "70.00 cash + 50.00 card for 110.00"
+    );
+
+    let shift_open = parse("SHIFT_OPEN", MARIA304_SHIFT_OPEN);
+    convert_to_signer_payload(&shift_open, FN, &main, &secure)
+        .await
+        .expect("SHIFT_OPEN converts");
+
+    let service_in = parse("SERVICE_IN", MARIA304_SERVICE_IN);
+    let converted = convert_to_signer_payload(&service_in, FN, &main, &secure)
+        .await
+        .expect("SERVICE_IN converts");
+    assert!(
+        converted.payload_json.contains("\"amount_kop\":150000"),
+        "{}",
+        converted.payload_json
+    );
+
+    for (label, golden, amount) in [
+        ("SERVICE_OUT", MARIA304_SERVICE_OUT, 50_000),
+        ("CASH_ADVANCE_EPZ", MARIA304_CASH_ADVANCE, 50_000),
+    ] {
+        let cmd = parse(label, golden);
+        assert_eq!(
+            classify_command(cmd.command_type),
+            CommandClass::Signable,
+            "{label}"
+        );
+        let err = convert_to_signer_payload(&cmd, FN, &main, &secure)
+            .await
+            .expect_err("the stand's drawer is empty");
+        assert!(
+            matches!(
+                err,
+                ConvertError::CashInsufficient {
+                    cash_on_hand_kop: 0,
+                    return_cash_kop,
+                } if return_cash_kop == amount
+            ),
+            "{label}: expected the drawer check with its own amount, got {err:?}"
+        );
+    }
+
+    let z = parse("Z_REPORT", MARIA304_Z_REPORT);
+    assert_eq!(classify_command(z.command_type), CommandClass::Signable);
+    assert_eq!(
+        dto::to_canonical_fiscal_command(&z).expect("maps").doc_type,
+        DocType::ZReport
+    );
+    let err = convert_to_signer_payload(&z, FN, &main, &secure)
+        .await
+        .expect_err("no shift on the stand");
+    assert!(
+        matches!(err, ConvertError::NoOpenShiftForZReport { .. }),
+        "{err:?}"
+    );
+
+    let x = parse("X_REPORT", MARIA304_X_REPORT);
+    assert_eq!(classify_command(x.command_type), CommandClass::ReadOnly);
+}
