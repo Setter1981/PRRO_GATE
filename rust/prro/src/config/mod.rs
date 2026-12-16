@@ -65,8 +65,8 @@ pub struct AppConfig {
     #[serde(default)]
     pub telemetry: TelemetryCfg,
 
-    /// Self-update (`update`). Optional; OFF by default, and inert until a release key is
-    /// compiled into the binary (`update::manifest::RELEASE_PUBLIC_KEYS`).
+    /// Self-update (`update`). Optional; OFF by default. Only a release signed by a key
+    /// compiled into the binary (`update::manifest::RELEASE_PUBLIC_KEYS`) is installed.
     #[serde(default)]
     pub updates: UpdatesCfg,
 }

@@ -122,6 +122,11 @@ pub enum CfgAdminError {
     #[error("admin: fiscal_number {0:?} is already registered in fiscal_number_config")]
     DuplicateFiscalNumber(String),
 
+    /// The register's mode and the DPS address the configuration gives that mode are not of
+    /// one kind: the service would refuse to START with it ([`add_fn_by`]). Nothing written.
+    #[error("admin: register {0} is not added — the gateway would not start with it: {1}")]
+    AddressOfOtherKind(String, crate::runtime::environment_guard::EnvironmentError),
+
     #[error("admin: fiscal_number {0:?} must be exactly 10 digits")]
     InvalidFiscalNumber(String),
 
@@ -1370,7 +1375,7 @@ pub async fn run_add_fn(cfg: &Path, args: AddFnArgs) -> Result<(), CfgAdminError
              register up by itself within a few seconds once it has a cashier"
         );
     }
-    let result = add_fn(&pools.main, &pools.secure, &new).await;
+    let result = add_fn_by(&pools.main, &pools.secure, &new, None, &cfg.supervisor).await;
     pools.secure.close().await;
     pools.main.close().await;
     // The lock is given back last.
@@ -1395,16 +1400,45 @@ pub async fn run_add_fn(cfg: &Path, args: AddFnArgs) -> Result<(), CfgAdminError
 ///
 /// The checks mirror the table's CHECK constraints so a typo is a typed usage error, not a
 /// raw SQLite constraint failure.
+///
+/// This one does NOT check the register against the configured DPS address — test fixtures
+/// only (they seed registers on a database no configuration describes); every real entry
+/// point (the CLI's [`run_add_fn`], the admin pages) goes through [`add_fn_by`].
+#[cfg(any(test, feature = "test-support"))]
 pub async fn add_fn(
     pool_main: &SqlitePool,
     pool_secure: &SqlitePool,
     new: &crate::db::repositories::fiscal_number_config::NewFnConfig,
 ) -> Result<(), CfgAdminError> {
-    add_fn_by(pool_main, pool_secure, new, None).await
+    insert_register(pool_main, pool_secure, new, None).await
 }
 
-/// [`add_fn`], audited as made by `actor`.
+/// [`add_fn`], audited as made by `actor` — and refused, before anything is written, when the
+/// register's mode and the DPS address `supervisor` gives that mode are not of one kind: the
+/// check `supervisor::run` makes at start ([`crate::runtime::environment_guard::route`]),
+/// over this register. Added anyway, such a register would stop the gateway's next start
+/// (and with it the admin page, which the service serves).
 pub async fn add_fn_by(
+    pool_main: &SqlitePool,
+    pool_secure: &SqlitePool,
+    new: &crate::db::repositories::fiscal_number_config::NewFnConfig,
+    actor: Option<&str>,
+    supervisor: &crate::config::SupervisorCfg,
+) -> Result<(), CfgAdminError> {
+    // The start's own inputs. No main address (or the supervisor off): the service does not
+    // judge its registers by an address, and nothing is refused here either.
+    if let Ok(Some(endpoint)) = supervisor.require_dps_endpoint() {
+        crate::runtime::environment_guard::route(
+            std::iter::once((new.fiscal_number.clone(), new.fiscal_mode)),
+            &endpoint,
+            supervisor.dps_test_endpoint().as_deref(),
+        )
+        .map_err(|e| CfgAdminError::AddressOfOtherKind(new.fiscal_number.clone(), e))?;
+    }
+    insert_register(pool_main, pool_secure, new, actor).await
+}
+
+async fn insert_register(
     pool_main: &SqlitePool,
     pool_secure: &SqlitePool,
     new: &crate::db::repositories::fiscal_number_config::NewFnConfig,
