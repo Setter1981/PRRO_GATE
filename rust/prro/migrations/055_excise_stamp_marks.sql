@@ -20,24 +20,26 @@
 -- `services::write_path::stage_acquire` only (`excise_stamp_marks::insert_marks_tx`), in the one
 -- transaction that mints a SALE / RETURN document, right after its PREPARED row. Nothing else
 -- writes here: boot recovery, the backlog drain, operator completion and the `NotAcceptedOffline`
--- rollback leave this table alone — whether a SOLD mark still holds its stamp follows its
--- document's state by itself (`fiscal_documents::holds`), so there is no stored "released" flag
--- to keep in step.
+-- rollback leave this table alone — whether a mark counts follows its document's state by itself
+-- (`excise_stamp_marks::document_mark_counts`), so there is no stored "released" flag to keep in
+-- step.
 --
 -- WHO READS IT
 -- ------------
 -- `stage_acquire` (`excise_stamp_marks::holding_mark_tx`, before the local number is allocated —
--- the place of the next step's refusal): the rows of one `(scope, stamp)`, newest first; the first
--- row that COUNTS decides — SOLD / SEEDED: held, RETURNED / RELEASED: free; a SOLD / RETURNED row
--- counts only while its document holds; no row: free. An index probe plus primary-key lookups,
--- never a walk of `fiscal_documents`. The invariant scan (ES-1 / ES-2) checks the table against
--- the documents.
+-- the place of the next step's refusal): the rows of one `(scope, stamp)`, oldest first; a row
+-- that COUNTS moves the number of holders — SOLD / SEEDED add one, RETURNED / RELEASED take one
+-- away, never below none; held iff a holder is left. A SOLD row counts while its sale holds (in
+-- flight included), a RETURNED row only once its return is issued, RELEASED / SEEDED always. An
+-- index search plus primary-key lookups, never a walk of `fiscal_documents`. The invariant scan
+-- (ES-1 / ES-2) checks the table against the documents.
 --
 -- ROWS
 -- ----
 -- `mark_id` — the order marks were minted in (one SQLite writer). `scope` — the register's
 -- `fiscal_number_config.fiscal_mode` when the mark was minted, the same literals ('test' /
--- 'prod'; a register's mode is never changed). `stamp` — as given, 1 to 64 characters: no shape
+-- 'prod'; a register's mode is never changed). `stamp` — as given, 1 to 64 characters, no control
+-- character (no NUL: SQLite's `length` stops at a NUL, so the bytes are searched for one); no shape
 -- CHECK, history and imports carry older shapes. `kind` — SOLD (a sale), RETURNED (a return),
 -- RELEASED (a future operator action), SEEDED (a future history import); nothing writes the last
 -- two yet, they are in the CHECK now because changing a CHECK means rebuilding the table.
@@ -50,9 +52,10 @@
 -- ledger, in the documents' creation order (`rowid`), read from the stored converted payload
 -- (`payload_json`, `$.items[*].excise_stamps`). It must not be able to fail — a failed migration
 -- is a gateway that does not start: a payload that is not JSON, an `items` or `excise_stamps` that
--- is not a list, a line that is not an object, a stamp that is not text, empty or longer than 64
--- characters is skipped (the same rule the write path applies), and `INSERT OR IGNORE` absorbs a
--- stamp given twice in one document.
+-- is not a list, a line that is not an object, a stamp that is not text, empty, longer than 64
+-- characters or holding a control character is skipped (the same rule as the CHECK, the write
+-- path's `excise_stamp_marks::markable` and the invariant scan's), and `INSERT OR IGNORE` absorbs
+-- a stamp given twice in one document.
 --
 -- NUMBER
 -- ------
@@ -63,7 +66,9 @@
 CREATE TABLE excise_stamp_marks (
     mark_id               INTEGER PRIMARY KEY,
     scope                 TEXT    NOT NULL CHECK (scope IN ('test', 'prod')),
-    stamp                 TEXT    NOT NULL CHECK (length(stamp) BETWEEN 1 AND 64),
+    stamp                 TEXT    NOT NULL CHECK (length(stamp) BETWEEN 1 AND 64
+        AND instr(CAST(stamp AS BLOB), x'00') = 0
+        AND stamp NOT GLOB ('*[' || char(1) || '-' || char(31) || char(127) || '-' || char(159) || ']*')),
     kind                  TEXT    NOT NULL CHECK (kind IN ('SOLD', 'RETURNED', 'RELEASED', 'SEEDED')),
     document_id           BLOB    CHECK (document_id IS NULL OR length(document_id) = 16)
         REFERENCES fiscal_documents(document_id) ON DELETE RESTRICT,
@@ -100,4 +105,6 @@ JOIN json_each(
 WHERE fd.doc_type IN ('SELL', 'RETURN')
   AND s.type = 'text'
   AND length(s.value) BETWEEN 1 AND 64
+  AND instr(CAST(s.value AS BLOB), x'00') = 0
+  AND s.value NOT GLOB ('*[' || char(1) || '-' || char(31) || char(127) || '-' || char(159) || ']*')
 ORDER BY fd.rowid, it.key, s.key;

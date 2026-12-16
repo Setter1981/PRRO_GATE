@@ -349,13 +349,18 @@ fn resale_details(payload: &str) -> Option<String> {
                 .as_i64()
                 .map(|n| n.to_string())
                 .unwrap_or_else(|| "—".to_string());
+            let others = match s["earlier_holders"].as_i64() {
+                Some(n) if n > 1 => format!("; усього чеків з нею: {n}"),
+                _ => String::new(),
+            };
             format!(
-                "марка {} уже в чеку № {} каси {} від {} ({})",
+                "марка {} уже в чеку № {} каси {} від {} ({}{})",
                 text(s, "stamp"),
                 lnd,
                 text(s, "earlier_fiscal_number"),
                 text(s, "earlier_business_ts"),
-                state
+                state,
+                others
             )
         })
         .collect();
@@ -499,14 +504,14 @@ mod tests {
         let payload = r#"{"fn":"4000000002","lnd":9,"stamps":[
             {"stamp":"ABCD000001","earlier_fiscal_number":"4000000001","earlier_lnd":5,
              "earlier_state":"ACK","earlier_offline":false,"earlier_business_ts":"2026-12-16T10:00:00Z"},
-            {"stamp":"ABCD000002","earlier_fiscal_number":"4000000001","earlier_lnd":6,
+            {"stamp":"ABCD000002","earlier_fiscal_number":"4000000001","earlier_lnd":6,"earlier_holders":2,
              "earlier_state":"SENDING","earlier_offline":true,"earlier_business_ts":"2026-12-16T11:00:00Z"}]}"#;
         assert_eq!(
             event_details("EXCISE_STAMP_RESALE_OBSERVED", Some(payload)).as_deref(),
             Some(
                 "марка ABCD000001 уже в чеку № 5 каси 4000000001 від 2026-12-16T10:00:00Z \
                  (прийнято); марка ABCD000002 уже в чеку № 6 каси 4000000001 від \
-                 2026-12-16T11:00:00Z (досилається)"
+                 2026-12-16T11:00:00Z (досилається; усього чеків з нею: 2)"
             )
         );
         assert_eq!(

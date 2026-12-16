@@ -184,7 +184,8 @@ pub enum Violation {
         evidence: String,
     },
     /// ES-1 (the excise stamp ledger, migration 055) — a SALE / RETURN document's payload carries
-    /// a markable excise stamp (`items[*].excise_stamps`, text of 1–64 characters) for which the
+    /// a markable excise stamp (`items[*].excise_stamps`, text of 1–64 characters without a control
+    /// character — `excise_stamp_marks::MARKABLE_STAMP_SQL`) for which the
     /// document has no mark: the write path (or the 055 backfill, for older documents) did not
     /// record it.
     ExciseStampNotMarked {
@@ -746,13 +747,13 @@ pub async fn scan(pool: &SqlitePool) -> sqlx::Result<Vec<Violation>> {
 /// ([`PAYLOAD_STAMPS_JOIN`](crate::db::repositories::excise_stamp_marks::PAYLOAD_STAMPS_JOIN) —
 /// garbage yields no stamp, never an error).
 async fn excise_stamp_ledger(pool: &SqlitePool, out: &mut Vec<Violation>) -> sqlx::Result<()> {
-    use crate::db::repositories::excise_stamp_marks::PAYLOAD_STAMPS_JOIN;
+    use crate::db::repositories::excise_stamp_marks::{MARKABLE_STAMP_SQL, PAYLOAD_STAMPS_JOIN};
 
     // ES-1a. Every markable stamp of a SALE / RETURN payload has its document's mark.
     let unmarked: Vec<(String, String)> = sqlx::query_as(&format!(
         "SELECT lower(hex(fd.document_id)), s.value FROM fiscal_documents fd {PAYLOAD_STAMPS_JOIN} \
          WHERE fd.doc_type IN ('SELL', 'RETURN') \
-           AND s.type = 'text' AND length(s.value) BETWEEN 1 AND 64 \
+           AND s.type = 'text' AND {MARKABLE_STAMP_SQL} \
            AND NOT EXISTS (SELECT 1 FROM excise_stamp_marks m \
                            WHERE m.document_id = fd.document_id AND m.stamp = s.value) \
          ORDER BY fd.rowid, it.key, s.key"

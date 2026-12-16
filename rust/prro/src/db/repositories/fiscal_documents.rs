@@ -1399,8 +1399,9 @@ pub fn is_issued(
 }
 
 /// Operator decisions 2026-12-16 (the excise stamp ledger, migration 055) — does a SALE in this
-/// state still HOLD the excise stamps it carries (a later sale of one of them is a resale), and
-/// does a RETURN in this state still RELEASE the stamps it carries?
+/// state still HOLD the excise stamps it carries (a later sale of one of them is a resale)? A
+/// RETURN gives its stamps back only once it is ISSUED ([`is_issued`], see
+/// `excise_stamp_marks::document_mark_counts`) — this cautious rule is for sales only.
 ///
 /// `offline_origin` is the discriminator [`is_issued`] uses: `offline_fiscal_no IS NOT NULL`.
 ///
