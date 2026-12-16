@@ -647,3 +647,33 @@ async fn the_new_register_and_gateway_pages_mark_their_section() {
         );
     }
 }
+
+/// A register's settings: a list of the groups at the top, each a link to its own card, and
+/// every group of the page is in the list — in the page's order.
+#[tokio::test]
+async fn the_settings_page_lists_its_groups_and_each_link_finds_its_card() {
+    let ui = wui().await;
+    cli_add_register(&ui, FN_A).await;
+    let (cookie, _) = sign_in(&ui.router).await;
+    let r = send(
+        &ui.router,
+        get(&format!("/kasa/{FN_A}/nalashtuvannia"), Some(&cookie)),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let b = &r.body;
+    let toc = &b[b.find("<nav class=\"toc\"").expect("the list")..];
+    let toc = &toc[..toc.find("</nav>").unwrap()];
+    let listed: Vec<&str> = toc
+        .split("href=\"#")
+        .skip(1)
+        .map(|s| &s[..s.find('"').unwrap()])
+        .collect();
+    let cards: Vec<&str> = b
+        .split("<section class=\"card\" id=\"")
+        .skip(1)
+        .map(|s| &s[..s.find('"').unwrap()])
+        .collect();
+    assert_eq!(listed, cards, "{toc}");
+    assert_eq!(cards.len(), 7, "{cards:?}");
+}

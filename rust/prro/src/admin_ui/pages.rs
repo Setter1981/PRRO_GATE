@@ -425,15 +425,20 @@ fn attention_html(v: &RegisterView, s: &StatusResponse) -> String {
     format!(
         "<p>{}</p>{}",
         badge("Потребує уваги", Tone::Bad),
-        attention_list(v, s)
+        attention_list(v, s, usize::MAX)
     )
 }
 
+/// How many attention lines a row of the overview shows; the others are «+N», a link to the
+/// register's page.
+const OVERVIEW_ATTENTION_SHOWN: usize = 2;
+
 /// A sentence per attention code (a register the start's tip guard blocked: what happened and
-/// «Прийняти касу заново»).
-fn attention_list(v: &RegisterView, s: &StatusResponse) -> String {
+/// «Прийняти касу заново») — the first `shown` of them, then «+N» to the register's page when
+/// there are more.
+fn attention_list(v: &RegisterView, s: &StatusResponse, shown: usize) -> String {
     let mut out = String::from("<ul class=\"attn\">");
-    for code in &s.attention {
+    for code in s.attention.iter().take(shown) {
         if let (Some(r), "NODE_BLOCKED") = (&v.readopt, code.as_str()) {
             out.push_str(&format!(
                 "<li>{}</li>",
@@ -445,6 +450,13 @@ fn attention_list(v: &RegisterView, s: &StatusResponse) -> String {
             .map(str::to_string)
             .unwrap_or_else(|| code.clone());
         out.push_str(&format!("<li>{}</li>", esc(&sentence)));
+    }
+    let rest = s.attention.len().saturating_sub(shown);
+    if rest > 0 {
+        out.push_str(&format!(
+            "<li class=\"more\"><a href=\"/kasa/{}\">+{rest}</a></li>",
+            esc(&v.cfg.fiscal_number)
+        ));
     }
     out.push_str("</ul>");
     out
@@ -484,7 +496,7 @@ fn overview_row(v: &RegisterView, names: &HashMap<String, String>, now: DateTime
             let attention = if s.attention.is_empty() {
                 badge("Усе гаразд", Tone::Ok)
             } else {
-                attention_list(v, s)
+                attention_list(v, s, OVERVIEW_ATTENTION_SHOWN)
             };
             out.push_str(&format!(
                 "<td>{}</td><td>{}</td><td>{}<div class=\"small\">{}</div>{backlog}</td>\
@@ -834,9 +846,9 @@ pub(super) async fn register(
              не прийняла, інші скасовано разом із відхиленим (наступні чеки тієї ж офлайн-сесії). \
              Покупці мають ці чеки на руках — їх треба пробити ще раз онлайн; нижче все, що для \
              цього потрібно.</p>\
-             <div class=\"table-wrap\"><table><thead><tr><th>Локальний №</th>\
+             <div class=\"table-wrap\"><table><thead><tr><th class=\"num\">Локальний №</th>\
              <th>Офлайн-номер (код ДПС)</th><th>Чому</th>\
-             <th>Документ</th><th>Час</th><th>Сума</th><th>Товари</th></tr></thead><tbody>",
+             <th>Документ</th><th>Час</th><th class=\"num\">Сума</th><th>Товари</th></tr></thead><tbody>",
         );
         for d in &held {
             body.push_str(&held_row(&fiscal_number, d));
@@ -881,7 +893,7 @@ pub(super) async fn register(
         body.push_str("<p class=\"empty\">Подій немає.</p>");
     } else {
         body.push_str(
-            "<div class=\"table-wrap\"><table><thead><tr><th>Час</th><th>Подія</th>\
+            "<div class=\"table-wrap\"><table><thead><tr><th class=\"num\">Час</th><th>Подія</th>\
              <th>Важливість</th><th>Подробиці</th></tr></thead><tbody>",
         );
         for r in &rows {
@@ -1532,6 +1544,38 @@ mod tests {
             ),
             "{row}"
         );
+    }
+
+    /// A row of the overview shows the first two things that need attention and «+N» — a link
+    /// to the register's page — for the rest; the register's own card shows them all.
+    #[test]
+    fn an_overview_row_shows_two_attention_lines_and_counts_the_rest() {
+        let now = Utc::now();
+        let names = HashMap::new();
+        let codes = [
+            "NODE_STOP_MODE",
+            "NO_SIGNING_KEY",
+            "NO_OFFLINE_CODES",
+            "AUTO_REPLENISH_STOPPED",
+        ];
+        let sentence = |c: &str| esc(glossary::attention(c).unwrap());
+        let row = overview_row(&view(Some(status(0, &codes))), &names, now);
+        assert!(row.contains(&sentence(codes[0])), "{row}");
+        assert!(row.contains(&sentence(codes[1])), "{row}");
+        assert!(!row.contains(&sentence(codes[2])), "{row}");
+        assert!(!row.contains(&sentence(codes[3])), "{row}");
+        assert!(
+            row.contains("<li class=\"more\"><a href=\"/kasa/4000000001\">+2</a></li></ul>"),
+            "{row}"
+        );
+        let row = overview_row(&view(Some(status(0, &codes[..2]))), &names, now);
+        assert!(row.contains(&sentence(codes[1])), "{row}");
+        assert!(!row.contains("class=\"more\""), "two fit: {row}");
+        let c = card(&view(Some(status(0, &codes))), &names, now);
+        for code in codes {
+            assert!(c.contains(&sentence(code)), "{code}: {c}");
+        }
+        assert!(!c.contains("class=\"more\""), "{c}");
     }
 
     /// The register's card on its page: test or production with payer · point, then the facts;
