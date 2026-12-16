@@ -76,7 +76,7 @@ use crate::services::period_report::{
     PeriodZ, ZTotals,
 };
 use crate::services::write_path::stage_sign::{kyiv_local_ts_for_print, stored_check_for_print};
-use crate::services::write_path::tax_summary::taxable_sum;
+use crate::services::write_path::tax_summary::{taxable_sum, Levy};
 use crate::services::write_path::types::hex_encode_lower;
 use crate::xml::{CheckItem, CheckPayload, CheckPayment, LineAdjustmentKind};
 
@@ -95,16 +95,12 @@ pub const LEVY_NAME: &str = "АКЦ.ПОД.";
 pub const PENSION_LEVY_NAME: &str = "ПФ";
 
 /// The printed name of a levy row, from its stored rate (`DTPR`, a decimal string such as
-/// `5.00` or `7.5`): `ПФ` for exactly 7.5 %, [`LEVY_NAME`] for every other rate.
+/// `5.00` or `7.5`): `ПФ` for exactly 7.5 %, [`LEVY_NAME`] for every other rate. The rule is
+/// [`Levy::of_rate`] — the one the ingress's excise guard applies to the register's tax table.
 pub fn levy_name(rate: &str) -> &'static str {
-    let rate = rate.trim();
-    let (whole, frac) = rate.split_once('.').unwrap_or((rate, ""));
-    let whole = whole.trim_start_matches('0');
-    let frac = frac.trim_end_matches('0');
-    if whole == "7" && frac == "5" {
-        PENSION_LEVY_NAME
-    } else {
-        LEVY_NAME
+    match Levy::of_rate(rate) {
+        Some(Levy::PensionFund) => PENSION_LEVY_NAME,
+        Some(Levy::Excise) | None => LEVY_NAME,
     }
 }
 
@@ -787,9 +783,9 @@ fn vat_rate(tx: i64, txpr: &str) -> TaxRate {
     }
 }
 
-/// A rate string (`"5.00"`) that is not zero.
+/// A rate string (`"5.00"`) that is not zero — one that is a levy ([`Levy::of_rate`]).
 fn is_nonzero_rate(rate: &str) -> bool {
-    rate.bytes().any(|b| (b'1'..=b'9').contains(&b))
+    Levy::of_rate(rate).is_some()
 }
 
 fn non_empty(s: &str) -> Option<String> {
@@ -1198,6 +1194,54 @@ mod tests {
         assert!(!is_nonzero_rate(""));
         assert!(is_nonzero_rate("5.00"));
         assert!(is_nonzero_rate("0.75"));
+    }
+
+    /// Operator decision 2026-12-16: the ingress refuses a sale in an EXCISE group on a register
+    /// not allowed to sell excisable goods. The guard judges the tax table's REAL rate; the paper
+    /// prints the rate the signer wrote into `<TX DTPR>`. For 5 %, 7.5 %, 0 and an odd rate the
+    /// two agree: the guard calls a group an excise exactly when its receipt prints an `АКЦ.ПОД.`
+    /// row (the 7.5 % levy prints `ПФ` and needs no permission; a zero rate prints no levy row).
+    #[test]
+    fn the_excise_guard_and_the_printed_levy_row_agree_on_every_rate() {
+        use crate::services::write_path::tax_summary::{
+            derive_check_tax_summaries, ResolvedTaxGroup,
+        };
+        for (dtpr, is_excise) in [(5.0, true), (7.5, false), (0.0, false), (12.34, true)] {
+            let groups = std::collections::HashMap::from([(
+                4,
+                ResolvedTaxGroup {
+                    tx: 4,
+                    txpr: 20.0,
+                    dtpr,
+                    txal: 2,
+                    txty: 0,
+                },
+            )]);
+            let item = CheckItem {
+                code: "1".into(),
+                name: "Товар".into(),
+                price: 10_000,
+                quantity: 1_000,
+                sum: 10_000,
+                tax_group_1: Some(4),
+                ..CheckItem::default()
+            };
+            let signed = derive_check_tax_summaries(&[item], &groups).expect("the signer's rows");
+            let printed_rate = &signed[0].dtpr;
+            let prints_an_excise_row =
+                is_nonzero_rate(printed_rate) && levy_name(printed_rate) == LEVY_NAME;
+            assert_eq!(
+                Levy::of_table_rate(dtpr) == Some(Levy::Excise),
+                is_excise,
+                "the guard on {dtpr}"
+            );
+            assert_eq!(
+                prints_an_excise_row, is_excise,
+                "the paper of {dtpr} (signed {printed_rate:?})"
+            );
+        }
+        assert_eq!(Levy::of_table_rate(7.5), Some(Levy::PensionFund));
+        assert_eq!(Levy::of_table_rate(0.0), None);
     }
 
     #[test]

@@ -470,6 +470,43 @@ close in both modes.
 |-------|----------|---------|
 | `ADMIN_FN_CASH_CARRY_SET` | Info | The mode changed (`mode`, `previous`, `previous_set` — `false` when the previous mode was the default); actor `admin_ui` from the page. |
 
+### 6d.4 Sale of excisable goods per register
+
+Law of Ukraine № 3817-IX: the Unified register of licensees lists the fiscal numbers of the
+registers a licence covers (art. 34), and from 1 January 2027 a sale of excisable goods through a
+register that is not in that register is fined 200 % of the goods, at least 85 minimum wages
+(art. 73 part 2 point 23). Some excisable goods need no licence at retail (wine without added
+spirit) but still sit on an excise tax group. A register therefore carries the operator's
+permission "sale of excisable goods is allowed" (operator decision 2026-12-16) — **turn it on only
+when the register's fiscal number is entered in the licence, or when the shop sells only excisable
+goods that need none**. Set it on the register's «Налаштування» page («Продаж підакцизних товарів
+дозволено») or:
+
+```bash
+prro admin set-excise-sale --config <cfg> --fn <FN> --allowed yes   # in the licence, or goods that need none
+prro admin set-excise-sale --config <cfg> --fn <FN> --allowed no    # not allowed (the default)
+```
+
+Stored in the main DB (`excise_sale_settings`, migration 054; no row = not allowed); runs beside a
+serving gateway and applies to the next request. A tax group is an excise group when its levy rate
+(`DTPR`) is above zero and is not the 7.5 % pension-fund charge — the groups whose receipts print an
+`АКЦ.ПОД.` row (default table: `ГА`, `ГБ`; `ДА` is the pension-fund charge, `ДБ` is refused). Then,
+before anything is minted:
+
+- a **sale** with a line in an excise group on a register not allowed to sell excisable goods is
+  refused `EXCISE_SALE_NOT_ALLOWED` (422); a return is not (the fine is for selling);
+- a line in an excise group without its УКТ ЗЕД code (`uktzed`) is refused `EXCISE_UKTZED_REQUIRED`
+  (422), on a sale and on a return.
+
+A request already accepted is not judged again: its retry (same idempotency key) is answered from
+the inbox, and its re-issue offline after a send that never left carries on, whatever the setting
+says now.
+
+| Event | Severity | Meaning |
+|-------|----------|---------|
+| `ADMIN_FN_EXCISE_SALE_SET` | Info | The setting changed (`allowed`, `previous`, `previous_set` — `false` when the previous setting was the default); actor `admin_ui` from the page. |
+| `INGRESS_EXCISE_REFUSED` | Warning | A sale / return was refused for an excise line (`code`, `command_type`, `idempotency_key`, `item_name`, `tax_group`, `letter`); nothing was minted. |
+
 ---
 
 ## 7. Related documents

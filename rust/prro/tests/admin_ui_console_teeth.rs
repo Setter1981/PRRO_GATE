@@ -778,13 +778,19 @@ async fn a_sale_with_a_discount_or_two_tax_groups_is_not_returned_here() {
         }),
     )
     .await;
+    // The beer's second group (4, `ГА`) is an excise group: the register may sell excisable
+    // goods and the line carries its УКТ ЗЕД code (migration 054).
+    prro::admin_w4_z0::set_excise_sale_by(s.db(), FN, true, None)
+        .await
+        .expect("excise sale allowed");
     let dual = sale_from_1c(
         &s,
         "1c-dual",
         serde_json::json!({
             "direction": "SALE",
             "goods": [{"name": "Пиво", "quantity_milli": 1000, "price_kopecks": 5000,
-                       "tax_group_1": 1, "tax_group_2": 4, "article_code": 103}],
+                       "tax_group_1": 1, "tax_group_2": 4, "article_code": 103,
+                       "uktzed": "2203001000"}],
             "dual_tax_mode": {"tax_group_1": 1, "tax_group_2": 4},
             "payments": [{"type": "CASH", "amount_kopecks": 5000}],
             "totals": {"sale_kopecks": 5000, "return_kopecks": 0}

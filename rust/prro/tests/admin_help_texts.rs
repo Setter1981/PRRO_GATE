@@ -50,3 +50,27 @@ fn restore_backup_and_set_operator_key_path_each_carry_their_own_description() {
     assert!(key_path.contains(KEY_PATH), "{key_path}");
     assert!(!key_path.contains("Put the databases back"), "{key_path}");
 }
+
+const EXCISE_SALE: &str = "A register's \"sale of excisable goods is allowed\" setting";
+
+/// Operator decision 2026-12-16: `set-excise-sale` is listed with its own description, and its
+/// own help says when to turn it on and what `--allowed` takes (read with the help's line
+/// wrapping undone).
+#[test]
+fn set_excise_sale_carries_its_own_description() {
+    let list = help(&["admin", "--help"]);
+    let listed_text = listed(&list, "set-excise-sale");
+    assert!(
+        listed_text.starts_with("A register's \"sale of excisable goods"),
+        "set-excise-sale: {listed_text:?}"
+    );
+    let own = help(&["admin", "set-excise-sale", "--help"])
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(own.contains(EXCISE_SALE), "{own}");
+    assert!(own.contains("wine without added spirit"), "{own}");
+    assert!(own.contains("--allowed <ALLOWED>"), "{own}");
+    assert!(own.contains("`yes` or `no`"), "{own}");
+    assert!(!own.contains("cash in the drawer"), "{own}");
+}

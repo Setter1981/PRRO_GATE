@@ -20,7 +20,9 @@ use crate::admin_w4_z0::{self as cfg, AddFnArgs, AddTaxGroupArgs, CfgAdminError,
 use crate::config::ListenerKind;
 use crate::db::models::enums::{FiscalMode, Severity};
 use crate::db::repositories::cash_carry_settings::{self, CashCarryMode};
-use crate::db::repositories::{audit_log, fiscal_number_config, print_settings};
+use crate::db::repositories::{
+    audit_log, excise_sale_settings, fiscal_number_config, print_settings,
+};
 use crate::runtime::singleton::{self, PidLock, SettingsRefused};
 
 type FormMap = Form<HashMap<String, String>>;
@@ -295,6 +297,13 @@ async fn render(
         Err(e) => return internal_error("cash_carry_settings", &e),
     };
     body.push_str(&cash_carry_section(&base, &csrf, carry));
+
+    // The sale of excisable goods.
+    let allowed = match excise_sale_settings::get(&st.inner.main, fiscal_number).await {
+        Ok(a) => a,
+        Err(e) => return internal_error("excise_sale_settings", &e),
+    };
+    body.push_str(&excise_sale_section(&base, &csrf, allowed));
 
     // Printing.
     let ps = match print_settings::get(&st.inner.main, fiscal_number).await {
@@ -632,6 +641,94 @@ pub(super) async fn cash_carry_post(
                 .await
                 .map_err(|e| cfg_error_text(&e))?;
             Ok(cash_carry_saved(mode))
+        },
+    )
+    .await
+}
+
+/// When the setting «Продаж підакцизних товарів дозволено» may be turned on, and why it matters
+/// (operator decision 2026-12-16; Law № 3817-IX art. 34 — the licensees' register lists the
+/// registers' fiscal numbers; art. 73 part 2 point 23 — the fine).
+pub(super) const EXCISE_SALE_EXPLANATION: &str =
+    "Вмикайте лише тоді, коли фіскальний номер цієї каси внесено до ліцензії (Єдиний реєстр \
+     ліцензіатів), або коли магазин продає лише підакцизні товари, для яких ліцензія не потрібна \
+     (вино без додавання спирту): з 01.01.2027 за продаж через касу, якої немає в цьому реєстрі, — \
+     штраф 200 % вартості товару, щонайменше 85 мінімальних заробітних плат.";
+
+/// The section «Продаж підакцизних товарів» of the register's settings page: the two values as
+/// radio buttons, the one in force checked, when it may be turned on
+/// ([`EXCISE_SALE_EXPLANATION`]), and the hint ([`excise_sale_hint`]).
+pub(super) fn excise_sale_section(base: &str, csrf: &str, allowed: bool) -> String {
+    let checked = |v: bool| if v == allowed { " checked" } else { "" };
+    format!(
+        "<h2>Продаж підакцизних товарів</h2><div class=\"card\"><form method=\"post\" \
+         action=\"{base}/aktsyz\" class=\"row-form\">{csrf}\
+         <fieldset><legend>Продаж підакцизних товарів дозволено</legend>\
+         <label><input type=\"radio\" name=\"allowed\" value=\"{yes}\"{yes_checked}> \
+         так</label>\
+         <label><input type=\"radio\" name=\"allowed\" value=\"{no}\"{no_checked}> \
+         ні</label></fieldset>\
+         <div><button type=\"submit\">Зберегти</button></div></form>\
+         <p class=\"small\">{explanation}</p>\
+         <p class=\"small\">{hint} Те саме — команда <span class=\"mono\">prro admin \
+         set-excise-sale</span>.</p></div>",
+        yes = excise_sale_settings::as_cli_str(true),
+        no = excise_sale_settings::as_cli_str(false),
+        yes_checked = checked(true),
+        no_checked = checked(false),
+        explanation = esc(EXCISE_SALE_EXPLANATION),
+        hint = esc(&excise_sale_hint(allowed)),
+    )
+}
+
+/// The hint under the excise-sale setting: what the value in force does.
+pub(super) fn excise_sale_hint(allowed: bool) -> String {
+    if allowed {
+        "Зараз: продаж товарів підакцизних податкових груп дозволено; кожен такий рядок — з кодом \
+         УКТ ЗЕД."
+            .to_string()
+    } else {
+        "Зараз: продаж товарів підакцизних податкових груп не проводиться; повернення — з кодом \
+         УКТ ЗЕД."
+            .to_string()
+    }
+}
+
+/// The message after the excise-sale setting was saved.
+pub(super) fn excise_sale_saved(allowed: bool) -> String {
+    if allowed {
+        "Продаж підакцизних товарів дозволено (кожен такий рядок — з кодом УКТ ЗЕД).".to_string()
+    } else {
+        "Продаж підакцизних товарів заборонено: продаж товарів підакцизних груп відхилятиметься."
+            .to_string()
+    }
+}
+
+/// The refusal of an excise-sale form with no (or an unknown) choice.
+pub(super) const EXCISE_SALE_NO_CHOICE: &str =
+    "Оберіть, чи дозволено касі продаж підакцизних товарів: так чи ні.";
+
+/// `POST /kasa/:fn/nalashtuvannia/aktsyz` — `prro admin set-excise-sale`.
+pub(super) async fn excise_sale_post(
+    State(st): State<AdminUiState>,
+    Path(fiscal_number): Path<String>,
+    headers: HeaderMap,
+    Form(form): FormMap,
+) -> Response {
+    change(
+        st,
+        fiscal_number,
+        headers,
+        form,
+        |st, _s, f, form| async move {
+            let allowed = form
+                .get("allowed")
+                .and_then(|v| excise_sale_settings::from_cli_str(v))
+                .ok_or_else(|| EXCISE_SALE_NO_CHOICE.to_string())?;
+            cfg::set_excise_sale_by(&st.inner.main, &f, allowed, actor())
+                .await
+                .map_err(|e| cfg_error_text(&e))?;
+            Ok(excise_sale_saved(allowed))
         },
     )
     .await

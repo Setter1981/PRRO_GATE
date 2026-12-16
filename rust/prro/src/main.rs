@@ -815,6 +815,21 @@ enum AdminCmd {
         #[arg(long)]
         mode: String,
     },
+    /// A register's "sale of excisable goods is allowed" setting: `yes` when the register's
+    /// fiscal number is entered in a licence to sell excisable goods, or when the shop sells only
+    /// excisable goods that need no licence (wine without added spirit). Without it (the default)
+    /// a sale with a line in an excise tax group is refused; a line in an excise group needs its
+    /// УКТ ЗЕД code either way. Runs beside a serving gateway (also on the register's settings
+    /// page of the admin UI).
+    SetExciseSale {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long = "fn")]
+        fiscal_number: String,
+        /// `yes` or `no`.
+        #[arg(long)]
+        allowed: String,
+    },
     /// W4-Z0 — explicit per-FN defaults bootstrap (recovery from
     /// failed `add-operator` bootstrap, or operator-driven re-seed).
     BootstrapDefaults {
@@ -1938,6 +1953,14 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             } => w4z0_dispatch(
                 prro::admin_w4_z0::run_set_cash_carry(&config, fiscal_number, &mode).await,
                 "set-cash-carry",
+            ),
+            AdminCmd::SetExciseSale {
+                config,
+                fiscal_number,
+                allowed,
+            } => w4z0_dispatch(
+                prro::admin_w4_z0::run_set_excise_sale(&config, fiscal_number, &allowed).await,
+                "set-excise-sale",
             ),
             AdminCmd::BootstrapDefaults {
                 config,

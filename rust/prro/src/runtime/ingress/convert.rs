@@ -46,10 +46,11 @@ use super::dto::{
 use crate::db::models::enums::DocType;
 use crate::db::models::ids::ShiftId;
 use crate::db::repositories::{
-    fiscal_documents, node_state, payment_methods, signing_config_snapshots, tax_groups,
+    excise_sale_settings, fiscal_documents, ingress_inbox, node_state, payment_methods,
+    signing_config_snapshots, tax_groups,
 };
 use crate::db::types::DbShiftId;
-use crate::services::write_path::tax_summary::{ResolvedTaxGroup, TaxResolutionSnapshot};
+use crate::services::write_path::tax_summary::{Levy, ResolvedTaxGroup, TaxResolutionSnapshot};
 use crate::xml::{calc_tax, CalcTaxError};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -144,6 +145,35 @@ pub enum ConvertError {
     /// The register's tax table could not be read for the forbidden-group check.
     #[error("tax table read failed: {0}")]
     TaxTableRead(String),
+
+    /// A SALE with a line in an excise tax group on a register without the "sale of excisable
+    /// goods is allowed" setting (operator decision 2026-12-16; `excise_sale_settings`, no row =
+    /// not allowed). Fail-closed pre-inbox: nothing is minted.
+    #[error(
+        "item {item_name:?}: tax group {tax_group} ({letter:?}) is an excise group and this \
+         register is not allowed to sell excisable goods — the sale is not accepted"
+    )]
+    ExciseSaleNotAllowed {
+        item_name: String,
+        tax_group: u8,
+        letter: String,
+    },
+
+    /// A line in an excise tax group without a УКТ ЗЕД code (`uktzed`), on a SALE or a RETURN
+    /// (operator decision 2026-12-16). Fail-closed pre-inbox: nothing is minted.
+    #[error(
+        "item {item_name:?}: tax group {tax_group} ({letter:?}) is an excise group — the line \
+         needs its УКТ ЗЕД code (uktzed)"
+    )]
+    ExciseUktzedRequired {
+        item_name: String,
+        tax_group: u8,
+        letter: String,
+    },
+
+    /// The register's excise-sale setting or its inbox could not be read for the excise check.
+    #[error("excise check read failed: {0}")]
+    ExciseCheckRead(String),
 
     /// No `payment_methods` row for the candidate `(fn, pay_index)`.
     #[error("fn {fiscal_number}: no payment method at pay_index {pay_index} (D1 frozen slots)")]
@@ -1175,6 +1205,105 @@ async fn refuse_forbidden_tax_groups(
     Ok(())
 }
 
+/// A line's УКТ ЗЕД code is there: given, and not blank. The ingress puts no shape on the code
+/// (only the console's form asks for 4 to 10 digits of what is typed into it); the excise guard
+/// asks only that an excisable line carries one.
+fn has_uktzed(line: &FiscalLine) -> bool {
+    line.uktzed
+        .as_deref()
+        .is_some_and(|code| !code.trim().is_empty())
+}
+
+/// Operator decision 2026-12-16 — Law № 3817-IX: from 1 January 2027 a sale of excisable goods
+/// through a register that is not in the Unified register of licensees is fined 200 % of the
+/// goods, at least 85 minimum wages (art. 73 part 2 point 23; art. 34 — the licensees' register
+/// lists the registers' fiscal numbers).
+///
+/// A line is EXCISABLE when a group it carries (`tax_group_1`, or `tax_group_2` — checked like
+/// the forbidden-group guard does; without dual-tax mode a second group is refused later anyway)
+/// is, in the register's own tax table, a group whose levy is an excise ([`Levy::of_table_rate`]:
+/// a non-zero rate other than the 7.5 % pension-fund charge — the rule that names the printed
+/// row `АКЦ.ПОД.`). A group the table does not know is not this guard's business. Then, in this
+/// order:
+/// 1. a SALE needs the register's "sale of excisable goods is allowed" setting
+///    ([`excise_sale_settings`]; no row = not allowed) → [`ConvertError::ExciseSaleNotAllowed`]
+///    naming the first excisable line. A RETURN does not: the fine is for selling;
+/// 2. every excisable line, of a sale or of a return, needs its УКТ ЗЕД code
+///    ([`has_uktzed`]) → [`ConvertError::ExciseUktzedRequired`] naming the first without one.
+///
+/// A request already recorded in the inbox under its key is not judged again: it was judged when
+/// it was first converted, and the inbox answers its retry — the retry of an issued receipt must
+/// not become a refusal because the setting was switched off since. Pool reads only, before
+/// anything is minted, outside any write transaction.
+async fn refuse_excise_not_allowed_or_without_code(
+    cmd: &CanonicalCommand,
+    fiscal_number: &str,
+    main_pool: &SqlitePool,
+    secure_pool: &SqlitePool,
+) -> Result<(), ConvertError> {
+    // Per group number: `(letter, is an excise group)`; `None` — not in the table.
+    let mut groups: BTreeMap<u8, Option<(String, bool)>> = BTreeMap::new();
+    // Each excisable line, with the first excise group it carries.
+    let mut excisable: Vec<(&FiscalLine, u8, String)> = Vec::new();
+    for line in &cmd.payload.goods {
+        for tax_group in [line.tax_group_1, line.tax_group_2] {
+            if tax_group == 0 {
+                continue;
+            }
+            if let std::collections::btree_map::Entry::Vacant(slot) = groups.entry(tax_group) {
+                let row = tax_groups::find(secure_pool, fiscal_number, i64::from(tax_group))
+                    .await
+                    .map_err(|e| ConvertError::TaxTableRead(e.to_string()))?;
+                slot.insert(row.map(|group| {
+                    (
+                        group.letter.trim().to_string(),
+                        Levy::of_table_rate(group.dtpr) == Some(Levy::Excise),
+                    )
+                }));
+            }
+            if let Some(Some((letter, true))) = groups.get(&tax_group) {
+                excisable.push((line, tax_group, letter.clone()));
+                break;
+            }
+        }
+    }
+    let Some((first_line, first_group, first_letter)) = excisable.first() else {
+        return Ok(());
+    };
+    let read = |e: sqlx::Error| ConvertError::ExciseCheckRead(e.to_string());
+    let refusal = if cmd.command_type == CommandType::Sell
+        && !excise_sale_settings::get(main_pool, fiscal_number)
+            .await
+            .map_err(read)?
+    {
+        Some(ConvertError::ExciseSaleNotAllowed {
+            item_name: first_line.name.clone(),
+            tax_group: *first_group,
+            letter: first_letter.clone(),
+        })
+    } else {
+        excisable
+            .iter()
+            .find(|(line, ..)| !has_uktzed(line))
+            .map(|(line, tax_group, letter)| ConvertError::ExciseUktzedRequired {
+                item_name: line.name.clone(),
+                tax_group: *tax_group,
+                letter: letter.clone(),
+            })
+    };
+    let Some(refused) = refusal else {
+        return Ok(());
+    };
+    // Already recorded: the inbox answers it (replay / conflict) — not judged again.
+    if ingress_inbox::is_recorded(main_pool, fiscal_number, &cmd.idempotency_key)
+        .await
+        .map_err(read)?
+    {
+        return Ok(());
+    }
+    Err(refused)
+}
+
 /// The fiscal number of the receipt a RETURN refers to, as it goes to DPS in
 /// `Check.id_cancel`: taken as given (DPS decides whether such a receipt exists), but it
 /// must look like an identifier — non-blank, at most 64 characters, no whitespace or
@@ -1397,6 +1526,8 @@ pub async fn convert_to_signer_payload(
             // so the inner CheckJson is direction-agnostic (no data lost).
             let dual_tax_active = cmd.payload.dual_tax_mode.is_some();
             refuse_forbidden_tax_groups(cmd, fiscal_number, secure_pool).await?;
+            refuse_excise_not_allowed_or_without_code(cmd, fiscal_number, main_pool, secure_pool)
+                .await?;
             let items = cmd
                 .payload
                 .goods
@@ -1984,6 +2115,22 @@ mod tests {
             item_sum_kop(&line(Some(7), "X", u64::MAX, 2)),
             Err(ConvertError::ValueOverflow { .. })
         ));
+    }
+
+    /// Operator decision 2026-12-16: an excisable line's УКТ ЗЕД code is there when it is given and
+    /// not blank — no shape is asked of it here.
+    #[test]
+    fn a_uktzed_code_is_present_when_given_and_not_blank() {
+        let with = |code: Option<&str>| FiscalLine {
+            uktzed: code.map(str::to_string),
+            ..line(Some(7), "X", 100, 1000)
+        };
+        for absent in [None, Some(""), Some("   "), Some("\t")] {
+            assert!(!has_uktzed(&with(absent)), "{absent:?}");
+        }
+        for present in ["2203001000", " 2203 ", "x"] {
+            assert!(has_uktzed(&with(Some(present))), "{present:?}");
+        }
     }
 
     #[test]

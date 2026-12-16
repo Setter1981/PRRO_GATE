@@ -139,6 +139,10 @@ pub fn http_status_for_error_code(code: &str) -> u16 {
         // raw_frames family), not a 5xx.
         | "RETURN_CHECK_NUMBER_NOT_SUPPORTED"
         | "TAX_GROUP_NOT_ALLOWED"
+        // Operator decision 2026-12-16 — an excise line: the register may not sell excisable
+        // goods (a sale), or no УКТ ЗЕД code (a sale or a return); pre-inbox, row-less.
+        | "EXCISE_SALE_NOT_ALLOWED"
+        | "EXCISE_UKTZED_REQUIRED"
         | "RETURN_CHECK_NUMBER_INVALID"
         | "NO_OPEN_SHIFT"
         // RS-3 A2 (T1) — ShiftGuardRefused carries one of these specific
@@ -367,6 +371,9 @@ fn convert_error_code(e: &ConvertError) -> &'static str {
         ConvertError::AcquirerSlipFormMismatch { .. } => "ACQUIRER_SLIP_FORM_MISMATCH",
         ConvertError::TaxGroupNotAllowed { .. } => "TAX_GROUP_NOT_ALLOWED",
         ConvertError::TaxTableRead(_) => "INTERNAL_ERROR",
+        ConvertError::ExciseSaleNotAllowed { .. } => "EXCISE_SALE_NOT_ALLOWED",
+        ConvertError::ExciseUktzedRequired { .. } => "EXCISE_UKTZED_REQUIRED",
+        ConvertError::ExciseCheckRead(_) => "INTERNAL_ERROR",
         ConvertError::ReturnCheckNumberNotSupported => "RETURN_CHECK_NUMBER_NOT_SUPPORTED",
         ConvertError::ReturnCheckNumberInvalid { .. } => "RETURN_CHECK_NUMBER_INVALID",
         // L1 INV-21 — pre-inbox refuse, row-less.
@@ -605,6 +612,63 @@ async fn handle_x_report(
     }
 }
 
+/// The audit event of a receipt refused for an excisable line (operator decision 2026-12-16).
+pub const EXCISE_REFUSED_AUDIT_EVENT: &str = "INGRESS_EXCISE_REFUSED";
+
+/// Operator decision 2026-12-16 — a sale or a return refused for an excisable line (the register
+/// may not sell excisable goods, or a line without its УКТ ЗЕД code) leaves a row in the
+/// register's journal: nothing is minted, but the attempt is on record. Every other conversion
+/// refusal writes nothing, as before. One autocommit row, outside any transaction; a failed write
+/// is logged and the refusal stands.
+async fn audit_excise_refusal(
+    main_pool: &SqlitePool,
+    fiscal_number: &str,
+    cmd: &CanonicalCommand,
+    e: &ConvertError,
+) {
+    let (item_name, tax_group, letter) = match e {
+        ConvertError::ExciseSaleNotAllowed {
+            item_name,
+            tax_group,
+            letter,
+        }
+        | ConvertError::ExciseUktzedRequired {
+            item_name,
+            tax_group,
+            letter,
+        } => (item_name, tax_group, letter),
+        _ => return,
+    };
+    let payload = serde_json::json!({
+        "fn": fiscal_number,
+        "code": convert_error_code(e),
+        "command_type": command_type_wire(cmd.command_type),
+        "idempotency_key": cmd.idempotency_key,
+        "item_name": item_name,
+        "tax_group": tax_group,
+        "letter": letter,
+    })
+    .to_string();
+    if let Err(ae) = audit_log::append(
+        main_pool,
+        "fiscal_number",
+        fiscal_number,
+        EXCISE_REFUSED_AUDIT_EVENT,
+        Severity::Warning,
+        None,
+        Some(&payload),
+    )
+    .await
+    {
+        tracing::warn!(
+            fiscal_number = %fiscal_number,
+            payload = %payload,
+            audit_err = %ae,
+            "excise refusal audit append failed; the refusal stands"
+        );
+    }
+}
+
 /// Handle one ingress command end-to-end (accept → seam → response).
 ///
 /// `listener_fn` / `listener_driver_id` / `protocol` are the per-listener
@@ -693,7 +757,10 @@ pub async fn handle_command(
     } else {
         match convert_to_signer_payload(cmd, listener_fn, main_pool, secure_pool).await {
             Ok(cp) => (cp.payload_json, cp.payload_sha256_canonical),
-            Err(e) => return err(&rid_hex, convert_error_code(&e), e.to_string()),
+            Err(e) => {
+                audit_excise_refusal(main_pool, listener_fn, cmd, &e).await;
+                return err(&rid_hex, convert_error_code(&e), e.to_string());
+            }
         }
     };
     // The change the converted receipt gives (`None` for anything but a sale paid above

@@ -1393,6 +1393,111 @@ async fn a_send_that_never_left_is_aborted_and_the_same_request_is_issued_offlin
     assert_eq!(prro::db::invariant_scan::scan(pool).await.unwrap(), vec![]);
 }
 
+/// Operator decision 2026-12-16 — the permission to sell excisable goods is judged when a request
+/// is CONVERTED at the ingress. An excise sale accepted while the register was allowed to sell
+/// excisable goods, whose send then never leaves, is re-issued offline from the payload it was
+/// accepted with — even though the setting was switched off in between (a new request is refused).
+#[tokio::test]
+async fn an_accepted_excise_sale_is_reissued_offline_after_the_permission_was_switched_off() {
+    use prro::runtime::ingress::convert::{convert_to_signer_payload, ConvertError};
+    use prro::runtime::ingress::dto::CanonicalCommand;
+
+    let (relay, _accepted) = accept_and_close_relay().await;
+    let rig = link_rig(&format!("https://{relay}"), &[], false).await;
+    let pool = rig.app.db();
+    let secure = rig.app.db_secure();
+    // The default tax table (`ГБ` = group 5, excise 5 %), before the shift opens.
+    prro::runtime::bootstrap::bootstrap_fn_defaults(secure, FN)
+        .await
+        .expect("default tax groups and payment forms");
+    prro::admin_w4_z0::set_excise_sale_by(pool, FN, true, None)
+        .await
+        .expect("allowed");
+    let opened = drive(
+        &*rig.wp,
+        pool,
+        entry("SHIFT_OPEN", SHIFT_OPEN_PAYLOAD, "idem-xs-OPEN", None),
+    )
+    .await
+    .expect("online SHIFT_OPEN must ACK");
+    assert_eq!(opened.document_state, DocState::Ack);
+    seed_codes(pool, 5).await;
+
+    // The sale as the ingress converts it while the register may sell excisable goods.
+    let sale_cmd = |idem: &str| -> CanonicalCommand {
+        serde_json::from_value(serde_json::json!({
+            "schema_version": "1.0",
+            "fiscal_number": FN,
+            "command_type": "SELL",
+            "idempotency_key": idem,
+            "cashier_id": CASHIER,
+            "department": null,
+            "return_check_number": null,
+            "payload": {
+                "direction": "SALE",
+                "goods": [{"name": "Пиво", "quantity_milli": 1000, "price_kopecks": TOTAL_KOP,
+                           "tax_group_1": 5, "tax_group_2": 0, "article_code": 7,
+                           "uktzed": "2203001000"}],
+                "payments": [{"type": "CASH", "amount_kopecks": TOTAL_KOP}],
+                "totals": {"sale_kopecks": TOTAL_KOP, "return_kopecks": 0},
+            }
+        }))
+        .expect("the command parses")
+    };
+    let converted = convert_to_signer_payload(&sale_cmd("idem-xs-1"), FN, pool, secure)
+        .await
+        .expect("accepted while allowed");
+    let sale = inbox_row(
+        pool,
+        entry(
+            "SELL",
+            &converted.payload_json,
+            "idem-xs-1",
+            Some(TOTAL_KOP),
+        ),
+    )
+    .await;
+
+    // Switched off before the write path serves it: a NEW request is refused now.
+    prro::admin_w4_z0::set_excise_sale_by(pool, FN, false, None)
+        .await
+        .expect("not allowed");
+    assert!(matches!(
+        convert_to_signer_payload(&sale_cmd("idem-xs-2"), FN, pool, secure).await,
+        Err(ConvertError::ExciseSaleNotAllowed { tax_group: 5, .. })
+    ));
+
+    // The send never leaves: aborted, and the same request issued offline.
+    rig.link.cut.store(true, Ordering::SeqCst);
+    let outcome = rig
+        .wp
+        .fiscalize(&sale)
+        .await
+        .expect("the accepted request is issued offline");
+    assert_eq!(outcome.document_state, DocState::OfflineLocalAck);
+    assert_eq!(
+        doc_state_of(pool, &sale.request_id).await.as_deref(),
+        Some("ABORTED")
+    );
+    let derived = fiscal_documents::reissue_request_id(&sale.request_id);
+    assert_eq!(
+        doc_state_of(pool, &derived).await.as_deref(),
+        Some("OFFLINE_LOCAL_ACK")
+    );
+    let reissued: String =
+        sqlx::query_scalar("SELECT payload_json FROM fiscal_documents WHERE request_id = ?")
+            .bind(&derived[..])
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        reissued, converted.payload_json,
+        "the payload it was accepted with"
+    );
+    assert_eq!(audit(pool, "SEND_NEVER_LEFT_REISSUED").await.len(), 1);
+    assert_eq!(prro::db::invariant_scan::scan(pool).await.unwrap(), vec![]);
+}
+
 #[tokio::test]
 async fn a_send_that_never_left_on_a_register_that_may_not_go_offline_is_refused_and_it_sells_on() {
     let (relay, _accepted) = accept_and_close_relay().await;
