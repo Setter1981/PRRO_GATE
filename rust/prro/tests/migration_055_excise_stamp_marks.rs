@@ -509,4 +509,39 @@ async fn the_invariant_scan_sees_every_corrupted_mark() {
     )
     .await;
     assert_eq!(excise_violations(&pool).await, vec![]);
+    // A sale admitted over an EARLIER mark of its stamp and scope that is a RETURN — it held
+    // nothing; only the holder's kind is wrong.
+    plant(
+        &pool,
+        11,
+        FN_TEST,
+        10,
+        "SELL",
+        &items(r#"["ABCD000001"]"#),
+        "2026-12-16 10:00:11",
+    )
+    .await;
+    sqlx::query(
+        "INSERT INTO excise_stamp_marks \
+         (scope, stamp, kind, document_id, fiscal_number, admitted_over_mark_id) \
+         VALUES ('test', 'ABCD000001', 'SOLD', ?, ?, 4)",
+    )
+    .bind(doc_id(11))
+    .bind(FN_TEST)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        excise_violations(&pool).await,
+        vec![Violation::ExciseMarkMismatch {
+            mark_id: 8,
+            what: "admitted over mark 4".into()
+        }]
+    );
+    exec(
+        &pool,
+        "UPDATE excise_stamp_marks SET admitted_over_mark_id = NULL WHERE mark_id = 8",
+    )
+    .await;
+    assert_eq!(excise_violations(&pool).await, vec![]);
 }
