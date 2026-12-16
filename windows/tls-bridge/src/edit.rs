@@ -694,12 +694,30 @@ mod tests {
     fn a_change_is_written_verified_and_leaves_no_record() {
         let s = scene("edit-ok");
         let path = file_with(&s, "f.pem", b"one\n");
-        let edited = edit(
+        // While the file is being written, its intent record is on the disk.
+        let during = std::cell::RefCell::new(None);
+        let edited = edit_with(
             &path,
             &s.slot,
             |b| append(b, b"two", b"\n"),
             accept_all,
             no_copy,
+            |_| {
+                *during.borrow_mut() = Some(s.slot.read());
+                Ok(())
+            },
+        );
+        let record = during.into_inner().expect("the write did not happen");
+        assert_eq!(
+            record,
+            Ok(Some(Record {
+                path: path.clone(),
+                read_only: false,
+                before: b"one\n".to_vec(),
+                keep: 4,
+                tail: b"two\n".to_vec(),
+            })),
+            "no intent record during the write"
         );
         assert_eq!(
             edited.result,

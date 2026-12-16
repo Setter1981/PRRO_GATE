@@ -42,9 +42,16 @@ PC (an accountant uses it). The bridge therefore also listens on **127.0.0.1:443
 those connections through **untouched — always, whatever the browser offers**: it never
 terminates TLS there and never bridges; the browser checks the real certificate itself. The
 same name rule applies (only `cabinet.tax.gov.ua`); the upstream is the same address, port
-443. If port 443 is taken on that PC (another program holds it), the journal says so once and
-the bridge serves 9443 on; the web cabinet then does not open in a browser on that PC while
-the hosts line is on. (`http://` on port 80 is not served.)
+443. If port 443 is taken on that PC (another program holds it):
+
+- **with `--manage-hosts` (the service as installed)** the bridge does **not start**: the hosts
+  line sends the whole name here, so it may stand only while BOTH listeners are up. The failed
+  start takes the line (and the CA) out, the journal says which port and why, and the service
+  manager tries again (5 s, 5 s, then every 30 s) — it serves as soon as the port is free;
+- without it (by hand, the hosts line kept by `relay-hosts`), the journal says so once and 9443
+  serves on; the web cabinet then does not open in a browser on that PC while the line is on.
+
+(`http://` on port 80 is not served.)
 
 ## Hard scope: the TEST server only
 
@@ -172,10 +179,13 @@ copies the program to `%ProgramFiles%\PrroTlsBridge\tls-bridge.exe` and runs
                                    NT SERVICE\PrroTlsBridge:(I)(OI)(CI)(RX)
   ```
 
-  (group names in the PC's language);
+  (group names in the PC's language); its `state` subfolder (the intent records, the record of
+  the untouched copy, the run lock — below) writable by the service and closed like the keys;
 - makes the keys (`init`) if the folder has none;
 - grants the service read and write on **exactly** the trust file and the hosts file — no
-  delete, nothing on their folders — and keeps an untouched copy of the trust file;
+  delete, nothing on their folders — and keeps an untouched copy of the trust file, recording
+  its SHA-256 in `state`. The script warns (it does not refuse) when ordinary users can create
+  or change files in the trust file's folder: only the copy the bridge recorded is ever named;
 - starts it and says whether the CA and the hosts line are in place.
 
 **What survives a restart of the PC**: everything. The service starts with Windows (before
@@ -212,32 +222,63 @@ puts them back when it stops (the operator's ruling of 2026-12-16):
    **without** that marker (somebody else's) is left alone, the journal says so, and ours is not
    added.
 2. **The client program's PEM file of trusted roots** (with `--trust-file`): the bridge's CA
-   is appended at start as one more `CERTIFICATE` block and taken out at stop. Before the first
-   change ever, an untouched copy is kept beside it: `<file>.orig-<yyyy-mm-dd>` (made once, never
-   overwritten). After the stop the journal says whether the file is byte-identical to that copy
-   again (if the other program changed it meanwhile it is not — and only our block was taken
-   out).
+   is appended at start as one more `CERTIFICATE` block and taken out at stop (text the owner
+   typed after our END marker stays). Before the first change ever, an untouched copy is kept
+   beside it: `<file>.orig-<yyyy-mm-dd>` (a free name — an existing file is never overwritten
+   and never adopted), and its SHA-256 recorded in `%ProgramData%\PrroTlsBridge\state`. Only
+   that copy is ever named or compared with, and only while its bytes still match the record
+   (the journal says "do NOT put it back" when they do not). It is as old as the install. After
+   the stop the journal says whether the file is byte-identical to it again (if the other
+   program changed the file meanwhile it is not — and only our block was taken out).
 
 How, for both: every 10 minutes while running each is checked again (the other program's
-updater may replace its file; the journal says when it had to put it back). The change is made
-**in place** — the bytes before it are never rewritten: adding is an append, taking out is a
-cut of exactly our lines — in the file's own line breaks, keeping whether the file ends with a
-line break, its encoding (bytes), a read-only mark (taken off for the change and put back).
-The file is opened without sharing for those milliseconds. The intended content is checked
+updater may replace its file; the journal says when it had to put it back). That check only
+READS the file, with normal sharing: the file is opened for writing, and its read-only mark
+touched, only when a change is needed. A change is made **in place** — the bytes before it are
+never rewritten: adding is an append, taking out is a cut of exactly our lines (of everything
+after them too, rewritten as it was, when the owner added something after ours) — in the file's
+own line breaks (LF, CRLF or CR), keeping whether the file ends with a line break, its encoding
+(bytes), its read-only mark (taken off for the change and put back). The file is opened without
+sharing for those milliseconds and read again under that lock. The intended content is checked
 before anything is written (every certificate block that parsed before still parses, byte-equal,
 count +1 / −1; for hosts: every other line as it was); after writing it is read back and must
 be byte-identical to what was intended and pass the same check — on ANY mismatch or I/O error
 the previous bytes are written back and checked, and the journal says so. A file that does not
-exist, is empty, has no certificate block or is UTF-16 is never created or "fixed": it is left
-alone and the journal says why. **None of this ever stops the bridge from serving**: without
-the CA in the file, TLS 1.2 clients do not trust the bridge (`client-tls-failed`); without the
-hosts line, clients reach the test server directly. (Why in place and not a temporary file plus
-an atomic replace: that would need the right to create files in the other program's folder and
-in `drivers\etc` — enough to drop a DLL beside the program that sells. In place needs read and
-write on the one file only.)
+exist, is empty, has no certificate block, is UTF-16 or is a link (a reparse point) is never
+created, followed or "fixed": it is left alone and the journal says why. **None of this ever
+stops the bridge from serving**: without the CA in the file, TLS 1.2 clients do not trust the
+bridge (`client-tls-failed`); without the hosts line, clients reach the test server directly.
+When the service may not write the trust file (the vendor's updater replaced it, and the right
+the install granted went with it), the journal says, again every hour: run the install again as
+Administrator — it grants the right on the new file. (Why in place and not a temporary file
+plus an atomic replace: that would need the right to create files in the other program's folder
+and in `drivers\etc` — enough to drop a DLL beside the program that sells. In place needs read
+and write on the one file only.)
 
-**After a crash** (or a power cut) both stay in their files; the next start finds them and adds
-nothing twice. The clean ways to take them out are a stop of the service and `uninstall`.
+**The intent record — so that a crash can never leave either file broken.** Before the first
+byte of a change is written (and before the read-only mark is taken off), the bridge writes and
+flushes to its own closed folder (`%ProgramData%\PrroTlsBridge\state\trust.intent`,
+`…\hosts.intent`) the file's path, whether it was read-only, its full content before, and the
+planned write; the record is emptied only after the change was read back, verified and the mark
+put back. Every start, every 10-minute check, every stop and `uninstall` first looks at it:
+
+- the file holds the planned content, or still the content before → nothing to do, record
+  emptied (the read-only mark put back if the record says the file had it);
+- the file is in one of the states the bridge's own write passes through when it is cut short
+  (an append half-written; a cut half-rewritten or not yet shortened) → the same write is made
+  again, read back and verified — the change is FINISHED, and the journal says so;
+- anything else → somebody else changed the file meanwhile: **nothing is touched**, the record
+  is kept for a person as `state\<kind>.intent.kept-<time>` (it holds the content from before)
+  and the journal says ATTENTION.
+
+**After a crash** (or a power cut) both stay in their files; the next start settles any change
+that was cut short and adds nothing twice. **A start that fails** (a port taken, the keys
+unreadable, …) takes both out before it gives up — from the command line alone, even when the
+keys folder cannot be read (then any CA of a tls-bridge is recognised by its name) — so a service
+that cannot start never leaves the name sent to a port nobody listens on. A second bridge with
+the same folder (for instance `tls-bridge run` while the service runs) does not start and
+touches nothing (`state\bridge.lock`). The clean ways to take both out are a stop of the service
+and `uninstall`.
 
 **By hand** (as an Administrator):
 
@@ -247,7 +288,20 @@ tls-bridge trust-file add    --dir "%ProgramData%\PrroTlsBridge" --file "C:\path
 relay-hosts-off.cmd     (windows/link-relay: takes exactly the hosts line out)
 ```
 
-or put back the untouched copy `<file>.orig-<date>` over the file.
+(`trust-file` refuses while a bridge runs with the same folder: stop the service first.) Or put
+back over the file the untouched copy the journal names — only that one, and only when the
+journal does not say "do NOT put it back".
+
+**Honest limits.** The intent record covers every state the bridge's own write passes through
+when it is cut short (the data reaching the disk in order). A change cut short by a power loss
+is finished at the next start — until then the file is in that in-between state, i.e. for TLS
+1.2 clients the CA may not be complete and the hosts line may be half there. Recovery refuses
+to guess: a file somebody else changed after the bridge's change was cut short is left as it is
+for a person. A change cut short by a build of the bridge from before the intent records (a
+torn line or block written by it) is not recognised as the bridge's and is left alone (the
+journal names it); a reinstall does not repair it — it is removed by hand. Only the trust file's
+folder ACL is warned about; a reparse point is refused on the file itself, not on the folders
+above it.
 
 ## The log
 
