@@ -701,10 +701,14 @@ async fn the_page_shows_both_settings_and_a_change_of_one_keeps_the_other() {
         .body
         .contains("name=\"whole_bottles\" value=\"no\" checked>"));
     assert!(page.body.contains("name=\"allowed\" value=\"no\" checked>"));
-    assert!(visible_text(&page.body).contains(
-        "Вмикайте для магазину, що продає поштучно (кількість = пляшки). Заклад, що продає за \
-         об’ємом (ресторан: кількість = літри), залишає вимкненим."
-    ));
+    // The page escapes `=` (`&#61;`); the words around it.
+    let text = visible_text(&page.body);
+    assert!(
+        text.contains("Вмикайте для магазину, що продає поштучно (кількість ")
+            && text.contains("Заклад, що продає за об’ємом (ресторан: кількість ")
+            && text.contains("літри), залишає вимкненим."),
+        "{text}"
+    );
 
     let action = format!("/kasa/{FN}/nalashtuvannia/aktsyz");
     let r = send(
