@@ -797,7 +797,10 @@ async fn an_unreachable_tax_service_is_not_known() {
 // ───────────────────────────── the command line with the service stopped ─────────────────────────────
 
 /// With the service stopped the command runs by itself, at the address the routing gives the
-/// register (here a closed local port): not known, exit 75, the address named; nothing written.
+/// register (here a closed local port): not known, exit 75, the address named. The ledger is
+/// untouched; the journal gains one row that is not the check's — the channel opener every
+/// command run with the service stopped shares (`supervisor::open_dps_channel`) records the
+/// address it could not reach (`SUPERVISOR_DPS_UNREACHABLE_AT_BOOT`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_command_line_alone_names_the_address_it_asked() {
     let stand = clean().await;
@@ -812,7 +815,22 @@ async fn the_command_line_alone_names_the_address_it_asked() {
         )
     );
     assert_eq!(report.stdout.last().unwrap(), NOTE);
-    assert_unchanged(&before, &snapshot(&stand.pool).await);
+    let after = snapshot(&stand.pool).await;
+    let ledger = |s: &[(String, Vec<String>)]| s[..s.len() - 1].to_vec();
+    assert_unchanged(&ledger(&before), &ledger(&after));
+    let (journal_before, journal_after) = (&before.last().unwrap(), &after.last().unwrap());
+    assert_eq!(journal_before.0, "audit_log");
+    assert_eq!(
+        journal_after.1[..journal_before.1.len()],
+        journal_before.1[..],
+        "no journal row changed"
+    );
+    let added = &journal_after.1[journal_before.1.len()..];
+    assert_eq!(added.len(), 1, "{added:?}");
+    assert!(
+        added[0].contains("|'supervisor'|'dps_channel'|'SUPERVISOR_DPS_UNREACHABLE_AT_BOOT'|"),
+        "{added:?}"
+    );
 }
 
 /// The address every command uses: a TEST register is asked at the test address only — never the
