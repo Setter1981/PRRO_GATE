@@ -1,1 +1,2 @@
+live-dps	prro	prro	cashier_keys::tests::a_tax_number_shows_its_last_four_digits	false
 live-dps	prro	prro	cashier_keys::tests::the_tax_number_is_read_from_the_subject_serial_number	false

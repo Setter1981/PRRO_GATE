@@ -17,7 +17,8 @@ GATEWAY_EXE=… TAP_EXE=/path/to/maria304-tap.exe windows/setup/build.sh   # pre
 | `setup.cmd` → `setup.ps1` | Windows pre-flight (below) → 1C closed? → `smoke.ps1` → Defender exclusions → copy to `%ProgramFiles%\PrroWebCheckRig` → `Unblock-File` there → `install.ps1` → `status.ps1`. `setup.ps1 -DryRun` looks only. |
 | `uninstall.cmd`, `status.cmd` | `setup.ps1 -Uninstall` (elevated: the tee's `uninstall.ps1`, then exactly the recorded Defender exclusions — kept if the tee could not be removed) and `setup.ps1 -Status` (the tee's `status.ps1`, the pre-flight lines, the recorded exclusions, who has access to the gateway folder) |
 | `summary.cmd PROD=TEST` | `prro-webcheck-mirror translate --summary` over every recorded day — counts only |
-| `gateway-setup.cmd` | `rehearsal.ps1 -Action GatewaySetup [-DryRun]`: reads WebCheck's `settings.ini` and the answers file (below), prints one summary, asks one `Y`, writes `prro.toml` (demo DPS, a listener per register) and `rehearsal.settings.json` (the mapping, pre-filled), then `prro.exe migrate`, `admin add-fn --fiscal-mode test` (offline codes from WebCheck), `admin import-webcheck-operators` per chosen register (fallback: `admin add-operator`, the gateway prompts for the key password). Refuses to run over an existing setup. |
+| `gateway-setup.cmd` | `rehearsal.ps1 -Action GatewaySetup [-DryRun]`: reads WebCheck's `settings.ini` and the answers file (below), prints one summary, asks one `Y`, writes `prro.toml` (demo DPS, a listener per register) and `rehearsal.settings.json` (the mapping, pre-filled), then `prro.exe migrate`, `admin add-fn --fiscal-mode test` (offline codes from WebCheck), `prro-webcheck-import.exe` per chosen register (it calls `prro.exe admin add-operator` per cashier; fallback: `admin add-operator`, the gateway prompts for the key password). Refuses to run over an existing setup. |
+| `prro-webcheck-import.exe` | `windows/webcheck-import`: the cashiers of one WebCheck register, with the keys and passwords WebCheck holds, registered through the gateway's `admin add-operator --if-absent --outcome-codes` (password on its stdin). The gateway core reads no other program's data. |
 | `gateway-start.cmd`, `mirror-start.cmd` | the gateway (`serve`, output to `gateway\serve.log`) and the mirror (`run --follow --include-refused`) — one console window each, Ctrl+C to stop |
 | `autostart-on.cmd`, `autostart-off.cmd` | a `.cmd` in the user's Startup folder that starts both at sign-in; no service, no scheduled task, no Administrator rights |
 | `gateway-service-on.cmd`, `gateway-service-off.cmd` | the gateway as a Windows service (`prro.exe service install … --name PrroRehearsalGateway`, then `Start-Service`; `service uninstall`). Ask for Administrator rights themselves. With the service installed `gateway-start.cmd` refuses, the autostart entry starts the mirror only, and the status names the service. See `docs/operations/WINDOWS_SERVICE.md`. |
@@ -47,15 +48,20 @@ answers file is in the kit.
   a value whose name contains `pass` is dropped while parsing. One guard,
   `Resolve-WebCheckFile`, sits on every read and refuses any other path (`..` tricks, absolute
   paths, streams). `PRRO_WEBCHECK_DIR` points the kit at another folder (tests only).
-- **Cashiers, keys, passwords**: taken by the gateway binary itself, `prro.exe admin
-  import-webcheck-operators --config prro.toml --fn <test register> --webcheck-dir <WebCheck
-  folder> --webcheck-fn <chosen register> [--dry-run]`, only for the chosen registers. The
-  summary shows its `--dry-run` (names, last 4 digits, key file found) — run against a scratch
+- **Cashiers, keys, passwords**: taken by the kit's separate import program (the gateway core
+  reads no other program's data), `prro-webcheck-import.exe --gateway <kit>\prro.exe --config
+  prro.toml --fn <test register> --webcheck-dir <WebCheck folder> --webcheck-fn <chosen
+  register> [--dry-run]`, only for the chosen registers; it reads only
+  `DB\<chosen register>.db` and calls `prro.exe admin add-operator --if-absent --outcome-codes`
+  per cashier, the password on its stdin (`windows/webcheck-import/README.md`). The summary
+  shows its `--dry-run` (names, last 4 digits, what the gateway checked) — run against a scratch
   config and database in `%TEMP%` (migrate + add-fn there), deleted at once; the data folder is
-  not touched. No import command in the build (`--help` fails), WebCheck unreadable, the chosen
-  register missing from `settings.ini`, or the dry run fails → the old questions (RNOKPP, name,
-  key path, OperatorID) and `add-operator`, said plainly. The real import failing after the
-  confirmation → the same questions for that register, then `add-operator`.
+  not touched. No `prro-webcheck-import.exe` in the kit, a gateway build without `add-operator
+  --outcome-codes` (its `--help` does not name it), WebCheck unreadable, the chosen register
+  missing from `settings.ini`, or the dry run fails → the old questions (RNOKPP, name, key path,
+  OperatorID) and `add-operator`, said plainly. The real import failing after the confirmation →
+  the same questions for that register, then `add-operator`. `PRRO_RIG_IMPORT_EXE` points the
+  kit at another import program (tests only).
 - **Answers file** `gateway-answers.json` beside `rehearsal.ps1` — the gateway's own side; never
   committed (`.gitignore`), sample with invented numbers: `gateway-answers.example.json`;
   `build.sh` copies `$GATEWAY_ANSWERS` into the kit, `setup.ps1` copies it to the install folder:
@@ -147,8 +153,8 @@ the copy, `install.ps1`, and `uninstall.cmd`.
 
 **Not verified on a real register PC (2026-12-15):** `settings.ini` of a real WebCheck install
 (the `[Fns]` / `[Fn]` layout and `FiscalMode` values are as briefed, not observed),
-`import-webcheck-operators` itself (stubbed; the real command is being added separately), the
-summary's scratch preview with the real `prro.exe`, Smart App Control ON, a third-party
+`prro-webcheck-import.exe` with the real `prro.exe` (the kit's tests stub both; the tool's own
+tests use a stand-in gateway program), the summary's scratch preview with the real `prro.exe`, Smart App Control ON, a third-party
 antivirus, a policy-managed Defender, the `icacls` sequence outside CI's runner, the console
 refusal for an ordinary user after the folder is closed.
 

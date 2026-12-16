@@ -1,0 +1,28 @@
+[package]
+name = "prro-webcheck-import"
+version = "0.1.0"
+edition = "2021"
+description = "Migration from WebCheck: the cashiers of ONE WebCheck register, with the key files and key passwords WebCheck holds, registered on a gateway register through the gateway's own `prro admin add-operator`"
+publish = false
+
+# A standalone package, deliberately NOT a member of the gateway workspace under rust/ and with
+# no dependency on the gateway's crates: the gateway core knows nothing of any other cash-register
+# program (owner's ruling 2026-12-15). This tool reads WebCheck's data and talks to the gateway
+# only through its generic operator entrance (`prro.exe admin add-operator --outcome-codes`, the
+# password on its stdin). It must not join the gateway's crate graph, merge gate or inventories.
+[workspace]
+
+[dependencies]
+# WebCheck's register database: opened read-only and immutable, one statement. The bundled
+# SQLite is the one the gateway itself uses (libsqlite3-sys 0.30).
+rusqlite = { version = "0.32", features = ["bundled"] }
+# The key password lives in buffers wiped on drop.
+zeroize = "1.8"
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+# Default clippy lints only, with `-D warnings` in CI (as windows/webcheck-mirror).
