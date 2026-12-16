@@ -21,7 +21,7 @@ use axum::response::{Html, IntoResponse, Response};
 use sqlx::SqlitePool;
 
 use super::glossary::{self, Tone};
-use super::html::{self, esc, kyiv_str, money};
+use super::html::{self, esc, kyiv_str, money, RegisterTab};
 use super::pages::{badge, internal_error, session, signed_in_page, to_login};
 use super::security::Session;
 use super::AdminUiState;
@@ -266,8 +266,10 @@ async fn render(
     let f = esc(fiscal_number);
     let csrf = csrf_field(sess);
     let base = format!("/kasa/{f}/obsluhovuvannia");
-    let mut body =
-        format!("<p><a href=\"/kasa/{f}\">← Каса {f}</a></p><h1>Обслуговування каси {f}</h1>");
+    let mut body = format!(
+        "{}<h1>Обслуговування каси {f}</h1>",
+        html::register_head(fiscal_number, RegisterTab::Maintenance)
+    );
 
     let mut status = StatusCode::OK;
     if let Some((code, s)) = &shown {
@@ -343,7 +345,7 @@ async fn render(
     // Held documents.
     body.push_str("<h2>Утримані документи</h2>");
     if held.is_empty() {
-        body.push_str("<div class=\"card\"><p>Документів, що чекають рішення, немає.</p></div>");
+        body.push_str("<p class=\"empty\">Документів, що чекають рішення, немає.</p>");
     } else {
         body.push_str(
             "<p class=\"small\">Доля цих документів у ДПС невідома або потребує рішення людини; \
@@ -363,7 +365,7 @@ async fn render(
                 if p.routing_class.as_deref() == Some("TransientRetry") {
                     body.push_str(&format!(
                         "<form method=\"post\" action=\"{base}/check-held\" class=\"row-form\">{csrf}\
-                         <div><button type=\"submit\">Перевірити в ДПС</button></div>\
+                         <div><button class=\"secondary\" type=\"submit\">Перевірити в ДПС</button></div>\
                          <p class=\"small\">Служба запитає в ДПС її останній чек; якщо це цей \
                          документ — він буде записаний як прийнятий.</p></form>"
                     ));
@@ -381,7 +383,7 @@ async fn render(
                      <div><button type=\"submit\">Прийнято ДПС…</button></div></form>\
                      <form method=\"post\" action=\"{base}/resolve-operator-pending\" \
                      class=\"row-form\">{csrf}{rid}{nres}\
-                     <div><button type=\"submit\">Не прийнято ДПС…</button></div></form>",
+                     <div><button class=\"danger\" type=\"submit\">Не прийнято ДПС…</button></div></form>",
                     rid = hidden("reservation_id", &p.reservation_hex),
                     res = hidden("resolution", "accepted"),
                     nres = hidden("resolution", not_accepted),
@@ -414,7 +416,7 @@ async fn render(
             body.push_str(&format!(
                 "<div class=\"card\"><h3>Перевірити блокування</h3><form method=\"post\" \
                  action=\"{base}/recheck-tip\" class=\"row-form\">{csrf}\
-                 <div><button type=\"submit\">Перевірити в ДПС…</button></div></form>\
+                 <div><button class=\"secondary\" type=\"submit\">Перевірити в ДПС…</button></div></form>\
                  <p class=\"small\">Для каси, заблокованої через розбіжність з останнім \
                  чеком у ДПС.</p></div>"
             ));
@@ -427,10 +429,10 @@ async fn render(
             body.push_str(&format!(
                 "<div class=\"card\"><h3>Перейти в офлайн</h3><form method=\"post\" \
                  action=\"{base}/go-offline\" class=\"row-form\">{csrf}{reason_field}\
-                 <div><button type=\"submit\">Перейти в офлайн…</button></div></form></div>\
+                 <div><button class=\"secondary\" type=\"submit\">Перейти в офлайн…</button></div></form></div>\
                  <div class=\"card\"><h3>Запросити офлайн-коди</h3><form method=\"post\" \
                  action=\"{base}/request-offline-codes\" class=\"row-form\">{csrf}\
-                 <div><button type=\"submit\">Запросити коди…</button></div></form></div>"
+                 <div><button class=\"secondary\" type=\"submit\">Запросити коди…</button></div></form></div>"
             ));
             // Only for a register that never issued a document here, with its shift closed.
             let adoptable =
@@ -444,7 +446,7 @@ async fn render(
                      action=\"{base}/adopt-register\" class=\"row-form\">{csrf}\
                      <div><label>Номер наступного Z-звіту (необов'язково)</label>\
                      <input name=\"next_z_number\" inputmode=\"numeric\"></div>\
-                     <div><button type=\"submit\">Прийняти з ДПС…</button></div></form>\
+                     <div><button class=\"secondary\" type=\"submit\">Прийняти з ДПС…</button></div></form>\
                      <p class=\"small\">Для каси, яка вже працювала в іншій програмі або чию \
                      базу в шлюзі втрачено: служба запитає в ДПС останній документ каси і \
                      продовжить від нього ланцюжок підписів — тоді перше відкриття зміни \
@@ -461,7 +463,7 @@ async fn render(
             ));
         }
         if !any && held.is_empty() {
-            body.push_str("<div class=\"card\"><p>Зараз для цієї каси дій немає.</p></div>");
+            body.push_str("<p class=\"empty\">Зараз для цієї каси дій немає.</p>");
         }
     }
 
@@ -470,7 +472,7 @@ async fn render(
         body.push_str(&format!(
             "<h2>Зняття з обліку</h2><div class=\"card\"><form method=\"post\" \
              action=\"{base}/check-before-deregistration\" class=\"row-form\">{csrf}\
-             <div><button type=\"submit\">{DEREG_ACTION}…</button></div></form>\
+             <div><button class=\"secondary\" type=\"submit\">{DEREG_ACTION}…</button></div></form>\
              <p class=\"small\">Перед заявою про скасування реєстрації каси: служба перевірить, \
              чи все, що видав шлюз, доставлено до ДПС (офлайн-документи, Z-звіти, повідомлення \
              про офлайн), і запитає в ДПС стан каси. Нічого не записується і не \
@@ -881,11 +883,11 @@ async fn confirm_page(
     fields.push(("confirm", "1".to_string()));
     let hidden_fields: String = fields.iter().map(|(n, v)| hidden(n, v)).collect();
     let body = format!(
-        "<p><a href=\"/kasa/{f}/obsluhovuvannia\">← Обслуговування каси {f}</a></p>\
-         <h1>{t}: підтвердження</h1><div class=\"card\"><p>{w}</p>\
+        "{head}<h1>{t}: підтвердження</h1><div class=\"card\"><p>{w}</p>\
          <form method=\"post\" action=\"/kasa/{f}/obsluhovuvannia/{c}\">{csrf}{hidden_fields}\
          <button type=\"submit\">Так, виконати</button></form>\
-         <p><a href=\"/kasa/{f}/obsluhovuvannia\">Скасувати</a></p></div>",
+         <p><a class=\"btn secondary\" href=\"/kasa/{f}/obsluhovuvannia\">Скасувати</a></p></div>",
+        head = html::register_head(fiscal_number, RegisterTab::Maintenance),
         t = esc(title),
         w = esc(&what),
         c = esc(request.command()),
