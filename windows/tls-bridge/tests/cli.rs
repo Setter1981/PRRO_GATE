@@ -94,6 +94,9 @@ fn init_twice_refuses_the_second_time_and_leaves_the_keys_alone() {
     assert_eq!(dir.read_all(), before, "the refused init changed a file");
 }
 
+/// Arguments, extra environment, what stderr must say.
+type Case<'a> = (Vec<&'a str>, Vec<(&'a str, &'a str)>, &'a str);
+
 #[test]
 fn run_refuses_bad_settings_before_anything_starts() {
     let ready = TempDir::new("run-ready");
@@ -102,7 +105,7 @@ fn run_refuses_bad_settings_before_anything_starts() {
     let empty = TempDir::new("run-empty");
     std::fs::create_dir_all(empty.path()).unwrap();
     let ready = ready.text();
-    let cases: Vec<(Vec<&str>, Vec<(&str, &str)>, &str)> = vec![
+    let cases: Vec<Case> = vec![
         (vec!["run"], vec![], "--dir FOLDER is required"),
         (
             vec!["run", "--dir", ready, "--listen", "0.0.0.0:9443"],
