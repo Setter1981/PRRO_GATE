@@ -204,7 +204,9 @@ async fn overview_shows_two_registers_in_ukrainian_words() {
         "{bb}"
     );
     assert!(
-        bb.contains("<td title=\"стоп — потрібна людина\"><span class=\"badge bad\">стоп</span></td>"),
+        bb.contains(
+            "<td title=\"стоп — потрібна людина\"><span class=\"badge bad\">стоп</span></td>"
+        ),
         "{bb}"
     );
     assert!(
