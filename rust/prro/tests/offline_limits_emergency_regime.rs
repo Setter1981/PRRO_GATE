@@ -819,7 +819,11 @@ async fn a_lifted_168h_passed_with_the_session_under_36h_writes_only_the_month_r
     assert_eq!(outcome.document_state, DocState::OfflineLocalAck);
 
     let month = audit(app.db(), offline_regime::EVENT_MONTH_168H_PASSED).await;
-    assert_eq!(month.len(), 1, "one row for the register's month: {month:?}");
+    assert_eq!(
+        month.len(),
+        1,
+        "one row for the register's month: {month:?}"
+    );
     let p = &month[0].1;
     assert_eq!(p["limit"], "168h");
     assert_eq!(p["month"], "2026-07");
