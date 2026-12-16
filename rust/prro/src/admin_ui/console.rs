@@ -227,21 +227,25 @@ fn field<'a>(form: &'a HashMap<String, String>, name: &str) -> &'a str {
     form.get(name).map(|s| s.trim()).unwrap_or("")
 }
 
-/// Excise stamps as typed: separated by spaces, commas, semicolons or new lines.
+/// Excise stamps as typed: separated by spaces, commas, semicolons or new lines. Each must be well
+/// formed — the ingress's ONE rule (`convert::excise_stamp_is_well_formed`); nothing is corrected.
 fn parse_stamps(s: &str) -> Result<Vec<String>, String> {
     let stamps: Vec<String> = s
         .split(|c: char| c.is_whitespace() || c == ',' || c == ';')
         .filter(|x| !x.is_empty())
         .map(str::to_string)
         .collect();
-    if stamps
+    if !stamps
         .iter()
-        .any(|x| x.chars().count() > 64 || x.chars().any(char::is_control))
+        .all(|x| crate::runtime::ingress::convert::excise_stamp_is_well_formed(x))
     {
-        return Err("Акцизна марка — до 64 знаків.".into());
+        return Err(STAMP_SHAPE_TEXT.into());
     }
     Ok(stamps)
 }
+
+/// The cashier's words for a stamp that is not well formed.
+const STAMP_SHAPE_TEXT: &str = "Акцизна марка — 4 латинські літери та 6 цифр, наприклад ABCD123456.";
 
 /// One sale line as typed: `None` when the row is left empty.
 fn parse_sale_line(
@@ -1777,9 +1781,11 @@ fn refusal_text(op: ConsoleOp, code: &str) -> String {
         "TAX_GROUP_NOT_ALLOWED" => "ця податкова група на касі заборонена",
         "EXCISE_SALE_NOT_ALLOWED" => "на касі не дозволено продаж підакцизних товарів",
         "EXCISE_UKTZED_REQUIRED" => "для підакцизної групи потрібен код УКТ ЗЕД",
-        "EXCISE_STAMP_INVALID" => "акцизна марка некоректна",
+        "EXCISE_STAMP_INVALID" => "акцизна марка — 4 латинські літери та 6 цифр",
         "EXCISE_STAMP_REPEATED" => "акцизна марка повторюється",
-        "EXCISE_STAMP_COUNT_MISMATCH" => "кількість товару не дорівнює кількості акцизних марок",
+        "EXCISE_STAMP_COUNT_MISMATCH" => {
+            "акцизних марок не стільки, скільки пляшок (на дробову кількість — одна марка)"
+        }
         "ZERO_PRICE_LINE" => "рядок із нульовою сумою",
         "IDEMPOTENCY_CONFLICT" => "цю форму вже надіслано з іншими даними — оновіть сторінку",
         "IN_PROGRESS" => "документ ще обробляється — перевірте журнал каси за хвилину",
@@ -1961,19 +1967,27 @@ mod tests {
         assert_eq!(parse_fixed("1,+5", 3), None);
     }
 
+    /// Split as typed; each stamp judged by the ingress's ONE shape rule (4 Latin capitals and 6
+    /// digits — operator ruling 2026-12-16), nothing corrected.
     #[test]
     fn excise_stamps_split_on_spaces_commas_semicolons_and_lines() {
         assert_eq!(
-            parse_stamps("A1;A2, A3\nA4\tA5").unwrap(),
-            vec!["A1", "A2", "A3", "A4", "A5"]
+            parse_stamps("ABCD000001;ABCD000002, ABCD000003\nABCD000004\tABCD000005").unwrap(),
+            vec![
+                "ABCD000001",
+                "ABCD000002",
+                "ABCD000003",
+                "ABCD000004",
+                "ABCD000005"
+            ]
         );
-        let at_limit = "S".repeat(64);
-        assert_eq!(parse_stamps(&at_limit).unwrap(), vec![at_limit.clone()]);
-        assert_eq!(
-            parse_stamps(&format!("{at_limit}X")).unwrap_err(),
-            "Акцизна марка — до 64 знаків."
-        );
-        assert!(parse_stamps("AB\u{1}CD").is_err(), "a control character");
+        for bad in ["abcd000001", "ABCD00000", "ABCD0000011", "АBCD000001", "AB\u{1}D000001"] {
+            assert_eq!(
+                parse_stamps(&format!("ABCD000001 {bad}")).unwrap_err(),
+                "Акцизна марка — 4 латинські літери та 6 цифр, наприклад ABCD123456.",
+                "{bad:?}"
+            );
+        }
     }
 
     const TAX: &[i64] = &[1, 2, 3];
@@ -2055,10 +2069,11 @@ mod tests {
         }
     }
 
-    /// One excise stamp per unit is the rule of a register that sells by whole bottles only
-    /// (operator ruling 2026-12-16) — the ingress's ONE rule
-    /// (`convert::excise_stamp_refusal`), applied to the line this form builds; the form itself no
-    /// longer counts stamps, so a sale by the portion is possible from the console too.
+    /// One excise stamp per unit (sold by the piece) — or one per line sold by volume — is the
+    /// rule of a register that sells by whole bottles only (operator rulings 2026-12-16): the
+    /// ingress's ONE rule (`convert::excise_stamp_refusal`), applied to the line this form builds;
+    /// the form itself no longer counts stamps, so a sale by the portion is possible from the
+    /// console too.
     #[test]
     fn one_excise_stamp_per_unit() {
         use crate::runtime::ingress::convert::{excise_stamp_refusal, ConvertError};
@@ -2072,15 +2087,20 @@ mod tests {
         let strict = |line: FiscalLine| excise_stamp_refusal(&[line], true);
         let by_portion = |line: FiscalLine| excise_stamp_refusal(&[line], false);
 
-        let two = with("2", "A1;A2");
-        assert_eq!(two.excise_stamps, vec!["A1", "A2"]);
+        let two = with("2", "ABCD000001;ABCD000002");
+        assert_eq!(two.excise_stamps, vec!["ABCD000001", "ABCD000002"]);
         assert!(strict(two.clone()).is_none());
         assert!(by_portion(two).is_none());
+        // A fractional quantity is sold by volume (a restaurant: litres, one stamp per line): one
+        // stamp is right either way.
+        let bottle = with("0,5", "ABCD000001");
+        assert!(strict(bottle.clone()).is_none());
+        assert!(by_portion(bottle).is_none());
         for (qty, stamps) in [
-            ("2", "A1"),
-            ("1,5", "A1 A2"),
-            ("1", "A1 A2"),
-            ("0,05", "A1"),
+            ("2", "ABCD000001"),
+            ("1,5", "ABCD000001 ABCD000002"),
+            ("1", "ABCD000001 ABCD000002"),
+            ("0,05", "ABCD000001 ABCD000002"),
         ] {
             assert!(
                 matches!(

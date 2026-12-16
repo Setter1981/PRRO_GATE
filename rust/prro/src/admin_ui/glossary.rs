@@ -177,9 +177,12 @@ pub fn audit_event(event: &str) -> Option<&'static str> {
             "документ не видано: продаж підакцизних товарів на касі не дозволено або немає коду \
              УКТ ЗЕД"
         }
+        // A stamp is 4 Latin letters and 6 digits; by whole bottles only, one stamp per bottle —
+        // sold by the piece (a shop: as many stamps as units) or sold by volume (a restaurant:
+        // the quantity is litres, one stamp per line).
         "INGRESS_EXCISE_STAMP_REFUSED" => {
-            "документ не видано: акцизна марка некоректна, повторюється або марок не стільки, \
-             скільки одиниць товару"
+            "документ не видано: акцизна марка не з 4 латинських літер і 6 цифр, повторюється \
+             або марок не стільки, скільки пляшок"
         }
         // Documents.
         "sign_inputs_pinned" => "дані документа зафіксовано",

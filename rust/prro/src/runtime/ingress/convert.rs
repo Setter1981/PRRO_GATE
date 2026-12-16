@@ -171,10 +171,10 @@ pub enum ConvertError {
         letter: String,
     },
 
-    /// An excise stamp of a line (`excise_stamps`) is not a stamp: blank, with whitespace or
-    /// control characters inside, or longer than the tax service's schema takes (64 characters).
-    /// Every register, a SALE or a RETURN, whatever the line's group (operator ruling
-    /// 2026-12-16). Fail-closed pre-inbox: nothing is minted.
+    /// An excise stamp of a line (`excise_stamps`) is not well formed — not exactly 4 Latin capital
+    /// letters and 6 digits as given ([`excise_stamp_is_well_formed`]). Every register, a SALE or
+    /// a RETURN, whatever the line's group (operator ruling 2026-12-16). Fail-closed pre-inbox:
+    /// nothing is minted.
     #[error("item {item_name:?}: excise stamp {stamp:?} is not a stamp ({reason})")]
     ExciseStampInvalid {
         item_name: String,
@@ -184,16 +184,18 @@ pub enum ConvertError {
 
     /// The same excise stamp twice in one line (a double scan) — on every register; or twice in
     /// one receipt on a register that sells by whole bottles only (operator ruling 2026-12-16).
-    /// Stamps are compared trimmed. Fail-closed pre-inbox: nothing is minted.
+    /// Fail-closed pre-inbox: nothing is minted.
     #[error("item {item_name:?}: excise stamp {stamp:?} is given twice")]
     ExciseStampRepeated { item_name: String, stamp: String },
 
-    /// On a register that sells by whole bottles only: a line with excise stamps whose quantity
-    /// is not a whole number of units, or whose number of stamps is not that number (operator
-    /// ruling 2026-12-16). Fail-closed pre-inbox: nothing is minted.
+    /// On a register that sells by whole bottles only: a line with excise stamps that does not
+    /// carry one stamp per bottle — sold by the piece (a shop: as many stamps as units on a whole
+    /// quantity), or sold by volume (a restaurant: the quantity is litres, one stamp per line)
+    /// (operator rulings 2026-12-16). Fail-closed pre-inbox: nothing is minted.
     #[error(
         "item {item_name:?}: {stamps} excise stamp(s) for a quantity of {quantity_milli} \
-         thousandths — this register sells by whole bottles only: one stamp per whole unit"
+         thousandths — this register sells by whole bottles only: one stamp per bottle (as many \
+         as units on a whole quantity, exactly one on a fractional one)"
     )]
     ExciseStampCountMismatch {
         item_name: String,
@@ -1357,52 +1359,64 @@ async fn excise_refusal(
     ))
 }
 
-/// The longest excise stamp the tax service's schema takes: `check01.xsd` types `EXCISELABEL` as
-/// `Str64Column` (`DGStr64`: `maxLength 64`), and the signer writes a stamp as given into
-/// `<CA CA="…">` (`xml::emit`).
-pub const EXCISE_STAMP_MAX_CHARS: usize = 64;
+/// Why an excise stamp that is not well formed ([`excise_stamp_is_well_formed`]) is refused —
+/// the reason `EXCISE_STAMP_INVALID` names.
+pub const EXCISE_STAMP_SHAPE: &str =
+    "an excise stamp is 4 Latin letters and 6 digits, like ABCD123456";
 
-/// Why a stamp is not one, or `None`. Nothing narrower than the schema is asked — a paper stamp
-/// is a series and a number, an electronic one looks different — only that it is something:
-/// non-blank, no whitespace or control character inside, within the schema's length.
-fn stamp_flaw(stamp: &str) -> Option<&'static str> {
-    let trimmed = stamp.trim();
-    if trimmed.is_empty() {
-        return Some("blank");
-    }
-    if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
-        return Some("whitespace or a control character inside");
-    }
-    // The schema's limit is on what is signed: the stamp as given.
-    if stamp.chars().count() > EXCISE_STAMP_MAX_CHARS {
-        return Some("longer than 64 characters");
-    }
-    None
+/// THE shape of an excise stamp (operator ruling 2026-12-16, "a format-and-logic control of
+/// stamps, for all registers"): exactly 4 Latin capital letters `A`–`Z` followed by 6 digits
+/// `0`–`9` — ten characters, judged on the value AS GIVEN. Nothing is trimmed, upper-cased or
+/// transliterated: what the point of sale sent is what would be signed, so a lower-case letter,
+/// a Cyrillic look-alike (А В Е К М Н О Р С Т Х І), a space inside or around the stamp, or any
+/// other length is refused.
+///
+/// Where the shape comes from: the paper excise stamp's series (4 letters) and number (6 digits)
+/// — 6 672 of the 6 680 stamps of the reference program's recorded production receipts; the other
+/// 8 were typing errors, and the tax service accepted all 8 receipts: it does not check the shape,
+/// so this rule is the only guard.
+///
+/// The ELECTRONIC excise stamp announced for 2027 will have another shape: add it HERE when its
+/// format is published. ONE rule for the ingress ([`excise_stamp_refusal`]) and the cash
+/// console's form (`admin_ui::console`). Stored documents, the signer and the printing take any
+/// stored stamp — they are not judged again.
+pub fn excise_stamp_is_well_formed(stamp: &str) -> bool {
+    let b = stamp.as_bytes();
+    b.len() == 10
+        && b[..4].iter().all(u8::is_ascii_uppercase)
+        && b[4..].iter().all(u8::is_ascii_digit)
 }
 
 /// Operator rulings 2026-12-16 — the excise stamps (`FiscalLine::excise_stamps`) of a SALE or a
-/// RETURN, every line that carries any, whatever its tax group. Alcohol is also sold by the
-/// portion (a bar pours one bottle into many receipts; a cocktail is one unit with two stamps; a
-/// quantity may be fractional), so nothing is assumed about their count unless the register sells
-/// by whole bottles only (`whole_units_only`). Whether a line needs a stamp at all is not judged
-/// (beer has none); a line without stamps is not this rule's business. Over the whole receipt,
-/// in this order:
-/// 1. every stamp is a stamp ([`stamp_flaw`]) → [`ConvertError::ExciseStampInvalid`];
+/// RETURN, every line that carries any, whatever its tax group. Whether a line needs a stamp at
+/// all is not judged (beer has none); a line without stamps is not this rule's business. Over the
+/// whole receipt, in this order:
+/// 1. every stamp is well formed ([`excise_stamp_is_well_formed`]) →
+///    [`ConvertError::ExciseStampInvalid`];
 /// 2. no stamp twice in one line (a double scan) — and, by whole bottles only, none twice in the
-///    receipt — compared trimmed → [`ConvertError::ExciseStampRepeated`];
-/// 3. by whole bottles only: a whole quantity and one stamp per unit →
+///    receipt → [`ConvertError::ExciseStampRepeated`];
+/// 3. by whole bottles only (`whole_units_only`), one stamp per bottle: a line whose quantity is
+///    a whole number is sold by the piece (a shop: as many stamps as units); a line whose
+///    quantity is fractional is sold by volume (a restaurant: the quantity is litres — 0.5,
+///    0.25, … — one stamp per line) and carries exactly one stamp →
 ///    [`ConvertError::ExciseStampCountMismatch`].
+///
+/// Without "whole bottles only" the count is not judged: alcohol is also poured by the portion (a
+/// bar pours one bottle into many receipts — the same stamp lawfully repeats across receipts — and
+/// a cocktail is one unit with two stamps). In the reference program's recorded production
+/// receipts (mostly restaurants) every stamped line carries exactly one stamp, almost all of them
+/// on a fractional quantity — sold by volume, each bottle its own line.
 ///
 /// ONE rule for the ingress and the cash console (which builds its documents through the
 /// ingress); pure.
 pub fn excise_stamp_refusal(goods: &[FiscalLine], whole_units_only: bool) -> Option<ConvertError> {
     for line in goods {
         for stamp in &line.excise_stamps {
-            if let Some(reason) = stamp_flaw(stamp) {
+            if !excise_stamp_is_well_formed(stamp) {
                 return Some(ConvertError::ExciseStampInvalid {
                     item_name: line.name.clone(),
                     stamp: stamp.clone(),
-                    reason,
+                    reason: EXCISE_STAMP_SHAPE,
                 });
             }
         }
@@ -1411,7 +1425,7 @@ pub fn excise_stamp_refusal(goods: &[FiscalLine], whole_units_only: bool) -> Opt
     for line in goods {
         let mut in_line: HashSet<&str> = HashSet::new();
         for stamp in &line.excise_stamps {
-            let stamp = stamp.trim();
+            let stamp = stamp.as_str();
             if !in_line.insert(stamp) || (whole_units_only && in_receipt.contains(stamp)) {
                 return Some(ConvertError::ExciseStampRepeated {
                     item_name: line.name.clone(),
@@ -1423,8 +1437,14 @@ pub fn excise_stamp_refusal(goods: &[FiscalLine], whole_units_only: bool) -> Opt
     }
     if whole_units_only {
         for line in goods.iter().filter(|line| !line.excise_stamps.is_empty()) {
-            let whole = line.quantity_milli % 1000 == 0;
-            if !whole || line.excise_stamps.len() as u64 != line.quantity_milli / 1000 {
+            // A whole quantity: sold by the piece (a shop: as many stamps as units). A fractional
+            // one: sold by volume (a restaurant: the quantity is litres, one stamp per line).
+            let bottles = if line.quantity_milli % 1000 == 0 {
+                line.quantity_milli / 1000
+            } else {
+                1
+            };
+            if line.excise_stamps.len() as u64 != bottles {
                 return Some(ConvertError::ExciseStampCountMismatch {
                     item_name: line.name.clone(),
                     quantity_milli: line.quantity_milli,
@@ -2284,61 +2304,81 @@ mod tests {
                 code(excise_stamp_refusal(goods, true)),
             )
         };
-        let long = "S".repeat(EXCISE_STAMP_MAX_CHARS + 1);
-        let at_limit = "S".repeat(EXCISE_STAMP_MAX_CHARS);
+        let (s1, s2, s3) = ("ABCD000001", "ABCD000002", "ABCD000003");
         // (by the portion, by whole bottles only)
         for (goods, expected) in [
-            (vec![stamped("a portion", 50, &["S1"])], ("ok", "count")),
+            // Whole bottles only: a fractional quantity is sold by volume — one stamp per line.
+            (vec![stamped("a bottle 0.5 l", 500, &[s1])], ("ok", "ok")),
+            (vec![stamped("a portion", 50, &[s1])], ("ok", "ok")),
+            (vec![stamped("1.5 l", 1500, &[s1])], ("ok", "ok")),
+            (vec![stamped("0.5 l", 500, &[s1, s2])], ("ok", "count")),
+            (vec![stamped("a cocktail", 1000, &[s1, s2])], ("ok", "count")),
+            // A whole quantity: as many stamps as units.
+            (vec![stamped("two bottles", 2000, &[s1, s2])], ("ok", "ok")),
+            (vec![stamped("one bottle", 1000, &[s1])], ("ok", "ok")),
+            (vec![stamped("two bottles", 2000, &[s1])], ("ok", "count")),
             (
-                vec![stamped("a cocktail", 1000, &["S1", "S2"])],
+                vec![stamped("two bottles", 2000, &[s1, s2, s3])],
                 ("ok", "count"),
             ),
-            (
-                vec![stamped("two bottles", 2000, &["S1", "S2"])],
-                ("ok", "ok"),
-            ),
-            (vec![stamped("one bottle", 1000, &["S1"])], ("ok", "ok")),
-            (vec![stamped("two bottles", 2000, &["S1"])], ("ok", "count")),
             (vec![stamped("beer", 1500, &[])], ("ok", "ok")),
             (
-                vec![stamped("1", 1000, &["S1"]), stamped("2", 1000, &["S1"])],
+                vec![stamped("1", 1000, &[s1]), stamped("2", 1000, &[s1])],
                 ("ok", "repeated"),
             ),
             (
-                vec![stamped("scan", 2000, &["S1", " S1 "])],
+                vec![stamped("scan", 2000, &[s1, s1])],
                 ("repeated", "repeated"),
             ),
-            (vec![stamped("x", 1000, &[""])], ("invalid", "invalid")),
-            (vec![stamped("x", 1000, &[" \t "])], ("invalid", "invalid")),
-            (vec![stamped("x", 1000, &["AB 12"])], ("invalid", "invalid")),
-            (
-                vec![stamped("x", 1000, &["AB\u{7}12"])],
-                ("invalid", "invalid"),
-            ),
-            (
-                vec![stamped("x", 1000, &[long.as_str()])],
-                ("invalid", "invalid"),
-            ),
-            (vec![stamped("x", 1000, &[at_limit.as_str()])], ("ok", "ok")),
+            (vec![stamped("x", 1000, &["abcd123456"])], ("invalid", "invalid")),
             // The order over the receipt: invalid (last line) before repeated before count.
             (
                 vec![
-                    stamped("count", 1500, &["D1"]),
-                    stamped("twice", 2000, &["C1", "C1"]),
-                    stamped("bad", 1000, &["B 1"]),
+                    stamped("count", 2000, &[s3]),
+                    stamped("twice", 2000, &[s1, s1]),
+                    stamped("bad", 1000, &["ABCD 12345"]),
                 ],
                 ("invalid", "invalid"),
             ),
             (
                 vec![
-                    stamped("count", 1500, &["D1"]),
-                    stamped("twice", 2000, &["C1", "C1"]),
+                    stamped("count", 2000, &[s3]),
+                    stamped("twice", 2000, &[s1, s1]),
                 ],
                 ("repeated", "repeated"),
             ),
         ] {
             assert_eq!(both(&goods), expected, "{goods:?}");
         }
+    }
+
+    /// Operator ruling 2026-12-16 — the shape of an excise stamp: exactly 4 Latin capital letters
+    /// and 6 digits, as given; each character class and the length both ways.
+    #[test]
+    fn an_excise_stamp_is_four_latin_capitals_and_six_digits_as_given() {
+        for good in ["ABCD123456", "ZZZZ000000", "AAAA999999"] {
+            assert!(excise_stamp_is_well_formed(good), "{good:?}");
+        }
+        for bad in [
+            "",
+            "abcd123456",  // lower case
+            "ABCd123456",  // one lower-case letter
+            "АBCD123456",  // a Cyrillic А
+            "ABCD12345І",  // a Cyrillic І where a digit goes
+            "ABC1123456",  // a digit where a letter goes
+            "ABCDE23456",  // a letter where a digit goes
+            "AB.D123456",  // punctuation
+            "ABCD12345",   // 9 characters
+            "ABCD1234567", // 11 characters
+            "AB12345678",  // 2 letters and 8 digits
+            "ABCD 12345",  // a space inside
+            " ABCD123456", // a space around
+            "ABCD123456 ",
+            "ABCD123456\n",
+        ] {
+            assert!(!excise_stamp_is_well_formed(bad), "{bad:?}");
+        }
+        assert!(EXCISE_STAMP_SHAPE.contains("4 Latin letters and 6 digits"));
     }
 
     #[test]

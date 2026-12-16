@@ -2,14 +2,14 @@
 //! the ingress (operator rulings 2026-12-16).
 //!
 //! Alcohol is also sold by the portion: a bar pours one bottle into many receipts (the same stamp
-//! lawfully repeats across receipts), a cocktail is one unit with two stamps, a quantity may be
-//! fractional. So:
+//! lawfully repeats across receipts), a cocktail is one unit with two stamps. So:
 //! - on EVERY register, every line that carries stamps (a sale or a return, whatever its tax
-//!   group): a stamp is a stamp (`EXCISE_STAMP_INVALID`), and no stamp twice in one line
-//!   (`EXCISE_STAMP_REPEATED`, compared trimmed);
-//! - on a register that sells by whole bottles only (the strict setting, default off): a whole
-//!   quantity and one stamp per unit (`EXCISE_STAMP_COUNT_MISMATCH`), and no stamp twice in the
-//!   receipt (`EXCISE_STAMP_REPEATED`);
+//!   group): a stamp is exactly 4 Latin capitals and 6 digits as given (`EXCISE_STAMP_INVALID`),
+//!   and no stamp twice in one line (`EXCISE_STAMP_REPEATED`);
+//! - on a register that sells by whole bottles only (the strict setting, default off): one stamp
+//!   per bottle — sold by the piece (a shop: a whole quantity, as many stamps as units) or sold by
+//!   volume (a restaurant: the quantity is litres, one stamp per line) —
+//!   (`EXCISE_STAMP_COUNT_MISMATCH`), and no stamp twice in the receipt (`EXCISE_STAMP_REPEATED`);
 //! - whether a line needs a stamp at all is not judged;
 //! - the order on one receipt: forbidden group → sale not allowed → УКТ ЗЕД → stamp invalid →
 //!   stamp repeated → count mismatch; every refusal before anything is minted, audited;
@@ -39,6 +39,11 @@ use tower::ServiceExt;
 const STAMP_EVENT: &str = "INGRESS_EXCISE_STAMP_REFUSED";
 const SETTING_EVENT: &str = "ADMIN_FN_EXCISE_SALE_SET";
 const CODE: &str = "2208208400";
+/// Well-formed excise stamps: 4 Latin capitals and 6 digits (the paper stamp's series and number).
+const S1: &str = "ABCD000001";
+const S2: &str = "ABCD000002";
+const S3: &str = "ABCD000003";
+const S4: &str = "ABCD000004";
 
 // ── the register's REST listener ────────────────────────────────────────────
 
@@ -220,19 +225,28 @@ async fn assert_clean(s: &Stand) {
 
 // ── the rule in both modes ──────────────────────────────────────────────────
 
-/// 0.050 of a bottle with its one stamp: a portion — accepted by default; on a register that
-/// sells by whole bottles only, refused before anything is minted, and audited.
+/// A fractional quantity with one stamp — accepted in both modes since step 3 (the name predates
+/// it: by whole bottles only it is now a line sold by volume); with two stamps, refused by whole
+/// bottles only before anything is minted, and audited.
 #[tokio::test]
 async fn a_fractional_quantity_with_one_stamp_is_a_portion_unless_by_whole_bottles() {
+    // Step 3 (operator rulings 2026-12-16): by whole bottles only, a fractional quantity is sold
+    // by volume (a restaurant: the quantity is litres, one stamp per line) — one stamp is right in
+    // both modes; two stamps on it are refused by whole bottles only, before anything is minted.
     let s = stand_with(false).await;
     let r = ingress(&s);
     open_shift(&r).await;
-    post_ok(&r, &sale("pour-1", vec![line("Віскі 50 мл", 50, &["S1"])])).await;
+    post_ok(&r, &sale("pour-1", vec![line("Віскі 50 мл", 50, &[S1])])).await;
 
     set(&s, None, Some(true)).await;
+    post_ok(&r, &sale("pour-2", vec![line("Віскі 0,5 л", 500, &[S2])])).await;
     let before = ledger(&s).await;
     assert_eq!(
-        refused(&r, &sale("pour-2", vec![line("Віскі 50 мл", 50, &["S1"])])).await,
+        refused(
+            &r,
+            &sale("pour-3", vec![line("Віскі 50 мл", 50, &[S3, S4])])
+        )
+        .await,
         "EXCISE_STAMP_COUNT_MISMATCH"
     );
     assert_eq!(ledger(&s).await, before, "nothing minted, no lnd consumed");
@@ -242,12 +256,12 @@ async fn a_fractional_quantity_with_one_stamp_is_a_portion_unless_by_whole_bottl
     assert_eq!(rows[0]["command_type"], "SELL");
     assert_eq!(rows[0]["item_name"], "Віскі 50 мл");
     assert_eq!(rows[0]["quantity_milli"], 50);
-    assert_eq!(rows[0]["stamps"], 1);
+    assert_eq!(rows[0]["stamps"], 2);
     assert_eq!(
         prro::admin_ui::glossary::audit_event(STAMP_EVENT),
         Some(
-            "документ не видано: акцизна марка некоректна, повторюється або марок не стільки, \
-             скільки одиниць товару"
+            "документ не видано: акцизна марка не з 4 латинських літер і 6 цифр, повторюється \
+             або марок не стільки, скільки пляшок"
         )
     );
     assert_clean(&s).await;
@@ -261,24 +275,30 @@ async fn a_cocktail_of_one_unit_with_two_stamps_unless_by_whole_bottles() {
     open_shift(&r).await;
     post_ok(
         &r,
-        &sale("cocktail-1", vec![line("Коктейль", 1000, &["S1", "S2"])]),
+        &sale("cocktail-1", vec![line("Коктейль", 1000, &[S1, S2])]),
     )
     .await;
     set(&s, None, Some(true)).await;
     assert_eq!(
         refused(
             &r,
-            &sale("cocktail-2", vec![line("Коктейль", 1000, &["S1", "S2"])])
+            &sale("cocktail-2", vec![line("Коктейль", 1000, &[S1, S2])])
         )
         .await,
         "EXCISE_STAMP_COUNT_MISMATCH"
     );
-    // Two whole bottles with their two stamps are fine either way.
+    // Sold by the piece (a shop): two bottles with their two stamps are fine, with one not.
     post_ok(
         &r,
-        &sale("bottles-1", vec![line("Горілка", 2000, &["S3", "S4"])]),
+        &sale("bottles-1", vec![line("Горілка", 2000, &[S3, S4])]),
     )
     .await;
+    assert_eq!(
+        refused(&r, &sale("bottles-2", vec![line("Горілка", 2000, &[S3])])).await,
+        "EXCISE_STAMP_COUNT_MISMATCH"
+    );
+    // Sold by volume (a restaurant): 1.5 l with its one stamp is fine.
+    post_ok(&r, &sale("volume-1", vec![line("Вино 1,5 л", 1500, &[S1])])).await;
 }
 
 /// The same stamp in two lines of a receipt (two portions of one bottle): accepted by default,
@@ -292,8 +312,8 @@ async fn the_same_stamp_in_two_lines_repeats_only_by_whole_bottles() {
         sale(
             idem,
             vec![
-                line("Віскі 50 мл", 50, &["S1"]),
-                line("Віскі 100 мл", 100, &["S1"]),
+                line("Віскі 50 мл", 50, &[S1]),
+                line("Віскі 100 мл", 100, &[S1]),
             ],
         )
     };
@@ -303,10 +323,7 @@ async fn the_same_stamp_in_two_lines_repeats_only_by_whole_bottles() {
     let whole = |idem: &str| {
         sale(
             idem,
-            vec![
-                line("Горілка", 1000, &["S1"]),
-                line("Горілка", 1000, &["S1"]),
-            ],
+            vec![line("Горілка", 1000, &[S1]), line("Горілка", 1000, &[S1])],
         )
     };
     assert_eq!(
@@ -315,8 +332,7 @@ async fn the_same_stamp_in_two_lines_repeats_only_by_whole_bottles() {
     );
 }
 
-/// The same stamp twice in ONE line (a double scan) — compared trimmed — is refused in both
-/// modes.
+/// The same stamp twice in ONE line (a double scan) is refused in both modes.
 #[tokio::test]
 async fn the_same_stamp_twice_in_one_line_is_refused_in_both_modes() {
     let s = stand_with(false).await;
@@ -325,22 +341,19 @@ async fn the_same_stamp_twice_in_one_line_is_refused_in_both_modes() {
     for (whole, idem) in [(false, "scan-1"), (true, "scan-2")] {
         set(&s, None, Some(whole)).await;
         assert_eq!(
-            refused(
-                &r,
-                &sale(idem, vec![line("Горілка", 2000, &["S1", " S1 "])])
-            )
-            .await,
+            refused(&r, &sale(idem, vec![line("Горілка", 2000, &[S1, S1])])).await,
             "EXCISE_STAMP_REPEATED",
             "whole bottles only: {whole}"
         );
     }
     let rows = stamp_refusals(&s).await;
     assert_eq!(rows.len(), 2);
-    assert_eq!(rows[0]["stamp"], "S1");
+    assert_eq!(rows[0]["stamp"], S1);
 }
 
-/// A return is judged like a sale: by default part of a stamped line goes back with its stamp;
-/// by whole bottles only that is refused, the whole bottle is not.
+/// A return is judged like a sale: by default a line goes back with its stamps whatever their
+/// count; by whole bottles only a line that does not carry one stamp per bottle is refused, one
+/// that does (a bottle by volume, a bottle by the piece) is not.
 #[tokio::test]
 async fn a_return_is_judged_like_a_sale_in_both_modes() {
     let s = stand_with(false).await;
@@ -348,13 +361,13 @@ async fn a_return_is_judged_like_a_sale_in_both_modes() {
     open_shift(&r).await;
     post_ok(
         &r,
-        &take_back("ret-1", vec![line("Віскі 50 мл", 500, &["S1"])]),
+        &take_back("ret-1", vec![line("Віскі 0,5 л", 500, &[S1, S2])]),
     )
     .await;
     assert_eq!(
         refused(
             &r,
-            &take_back("ret-2", vec![line("Горілка", 1000, &["S2", "S2"])])
+            &take_back("ret-2", vec![line("Горілка", 1000, &[S2, S2])])
         )
         .await,
         "EXCISE_STAMP_REPEATED",
@@ -364,30 +377,49 @@ async fn a_return_is_judged_like_a_sale_in_both_modes() {
     assert_eq!(
         refused(
             &r,
-            &take_back("ret-3", vec![line("Віскі 50 мл", 500, &["S1"])])
+            &take_back("ret-3", vec![line("Віскі 0,5 л", 500, &[S1, S2])])
         )
         .await,
         "EXCISE_STAMP_COUNT_MISMATCH"
     );
     post_ok(
         &r,
-        &take_back("ret-4", vec![line("Горілка", 1000, &["S3"])]),
+        &take_back("ret-4", vec![line("Віскі 0,5 л", 500, &[S1])]),
+    )
+    .await;
+    post_ok(
+        &r,
+        &take_back("ret-5", vec![line("Горілка", 1000, &[S3])]),
     )
     .await;
     assert_eq!(stamp_refusals(&s).await[1]["command_type"], "RETURN");
     assert_clean(&s).await;
 }
 
-/// A stamp that is not a stamp — blank, whitespace or a control character inside, longer than
-/// the schema's 64 characters — is refused in both modes, on a sale and on a return; 64
-/// characters are taken.
+/// A stamp that is not well formed — not exactly 4 Latin capitals and 6 digits as given: blank,
+/// lower case, a Cyrillic look-alike, a digit or a letter out of place, punctuation, a space inside
+/// or around, 9 or 11 characters — is refused in both modes, on a sale and on a return; a
+/// well-formed one is taken. Nothing is corrected.
 #[tokio::test]
 async fn a_stamp_that_is_not_a_stamp_is_refused_in_both_modes() {
     let s = stand_with(false).await;
     let r = ingress(&s);
     open_shift(&r).await;
-    let long = "S".repeat(65);
-    let bad: [&str; 6] = ["", "   ", "AB 12", "AB\t12", "AB\u{1}12", &long];
+    let bad = [
+        "",
+        "   ",
+        "abcd123456",
+        "АBCD123456",
+        "ABC1123456",
+        "ABCDE23456",
+        "AB.D123456",
+        "AB12345678",
+        "ABCD 12345",
+        " ABCD123456",
+        "ABCD123456 ",
+        "ABCD12345",
+        "ABCD1234567",
+    ];
     for whole in [false, true] {
         set(&s, None, Some(whole)).await;
         for (i, stamp) in bad.iter().enumerate() {
@@ -409,17 +441,16 @@ async fn a_stamp_that_is_not_a_stamp_is_refused_in_both_modes() {
                 &r,
                 &take_back(
                     &format!("bad-ret-{whole}"),
-                    vec![line("Горілка", 1000, &["AB 12"])]
+                    vec![line("Горілка", 1000, &["abcd123456"])]
                 )
             )
             .await,
             "EXCISE_STAMP_INVALID"
         );
     }
-    let at_limit = "S".repeat(64);
     post_ok(
         &r,
-        &sale("ok-64", vec![line("Горілка", 1000, &[at_limit.as_str()])]),
+        &sale("ok-shape", vec![line("Горілка", 1000, &["ZYXW987654"])]),
     )
     .await;
     assert_clean(&s).await;
@@ -456,18 +487,31 @@ async fn the_refusals_come_in_their_order() {
                    invalid: bool,
                    repeated: bool,
                    miscounted: bool| {
+        // Miscounted: two bottles by the piece with one stamp.
         let mut lines = vec![
-            line("Віскі", if miscounted { 1500 } else { 1000 }, &["D1"]),
+            line(
+                "Віскі",
+                if miscounted { 2000 } else { 1000 },
+                &["DDDD000001"],
+            ),
             line(
                 "Горілка",
                 2000,
                 if repeated {
-                    &["C1", "C1"]
+                    &["CCCC000001", "CCCC000001"]
                 } else {
-                    &["C1", "C2"]
+                    &["CCCC000001", "CCCC000002"]
                 },
             ),
-            line("Ром", 1000, if invalid { &["B 1"] } else { &["B1"] }),
+            line(
+                "Ром",
+                1000,
+                if invalid {
+                    &["BBBB 00001"]
+                } else {
+                    &["BBBB000001"]
+                },
+            ),
         ];
         let mut beer = coded("Пиво", 5, 1000, &[]);
         if !coded_beer {
@@ -521,20 +565,21 @@ async fn the_refusals_come_in_their_order() {
     assert_clean(&s).await;
 }
 
-/// The retry of a portion accepted by default is answered with its document after the register
-/// was switched to whole bottles only; a new one is refused.
+/// The retry of a portion accepted by default (a mixed drink: 0.1 with two stamps) is answered
+/// with its document after the register was switched to whole bottles only; a new one is refused.
 #[tokio::test]
 async fn the_retry_of_an_accepted_portion_is_answered_after_whole_bottles_is_switched_on() {
     let s = stand_with(false).await;
     let r = ingress(&s);
     open_shift(&r).await;
-    let portion = sale("pour-1", vec![line("Віскі 50 мл", 50, &["S1"])]);
+    let mixed = |idem: &str| sale(idem, vec![line("Коктейль 100 мл", 100, &[S1, S2])]);
+    let portion = mixed("pour-1");
     let accepted = post_ok(&r, &portion).await;
     set(&s, None, Some(true)).await;
     let again = post_ok(&r, &portion).await;
     assert_eq!(again["document_id"], accepted["document_id"], "{again}");
     assert_eq!(
-        refused(&r, &sale("pour-2", vec![line("Віскі 50 мл", 50, &["S1"])])).await,
+        refused(&r, &mixed("pour-2")).await,
         "EXCISE_STAMP_COUNT_MISMATCH"
     );
 }
@@ -542,8 +587,9 @@ async fn the_retry_of_an_accepted_portion_is_answered_after_whole_bottles_is_swi
 // ── the cash console ────────────────────────────────────────────────────────
 
 /// The console no longer counts stamps itself: by default it sells a portion with its stamp and
-/// takes part of a stamped line back; by whole bottles only the same portion is refused, in
-/// words, by the ingress's rule.
+/// takes part of a stamped line back; by whole bottles only a portion with one stamp (sold by
+/// volume) is still sold, and a portion with two stamps is refused, in words, by the ingress's
+/// rule.
 #[tokio::test]
 async fn the_console_sells_and_takes_back_a_portion_by_default_but_not_by_whole_bottles() {
     let s = stand().await;
@@ -551,7 +597,7 @@ async fn the_console_sells_and_takes_back_a_portion_by_default_but_not_by_whole_
     let (cookie, csrf) = sign_in(&s.router).await;
     let page = send(&s.router, get(&format!("/kasa/{FN}/konsol"), Some(&cookie))).await;
     let key = form_field(&page.body, &konsol("prodazh"), "idem");
-    let portion = |key: &str| -> Vec<(String, String)> {
+    let portion_with = |key: &str, stamps: &str| -> Vec<(String, String)> {
         [
             ("csrf", csrf.as_str()),
             ("idem", key),
@@ -562,13 +608,14 @@ async fn the_console_sells_and_takes_back_a_portion_by_default_but_not_by_whole_
             ("price_0", "100,00"),
             ("qty_0", "0,05"),
             ("group_0", "1"),
-            ("stamps_0", "S1"),
+            ("stamps_0", stamps),
             ("pay", "1"),
         ]
         .iter()
         .map(|(k, v)| (k.to_string(), v.to_string()))
         .collect()
     };
+    let portion = |key: &str| portion_with(key, S1);
     let as_pairs = |f: &[(String, String)]| -> Vec<(String, String)> { f.to_vec() };
     let send_form = |path: String, form: Vec<(String, String)>| {
         let router = s.router.clone();
@@ -615,21 +662,28 @@ async fn the_console_sells_and_takes_back_a_portion_by_default_but_not_by_whole_
     assert_eq!(r.status.as_u16(), 200, "{}", visible_text(&r.body));
     assert_eq!(docs_of(s.db(), "RETURN").await, 1);
 
-    // By whole bottles only: the same portion is refused by the ingress's rule.
+    // By whole bottles only: the portion with its one stamp is sold by volume; with two stamps
+    // it is refused by the ingress's rule.
     set(&s, None, Some(true)).await;
     let page = send(&s.router, get(&format!("/kasa/{FN}/konsol"), Some(&cookie))).await;
     let key = form_field(&page.body, &konsol("prodazh"), "idem");
     let r = send_form(konsol("prodazh"), as_pairs(&portion(&key))).await;
+    assert_eq!(r.status.as_u16(), 200, "{}", visible_text(&r.body));
+    assert_eq!(docs_of(s.db(), "SELL").await, 2);
+    let page = send(&s.router, get(&format!("/kasa/{FN}/konsol"), Some(&cookie))).await;
+    let key = form_field(&page.body, &konsol("prodazh"), "idem");
+    let two = format!("{S1} {S2}");
+    let r = send_form(konsol("prodazh"), portion_with(&key, &two)).await;
     assert_eq!(r.status.as_u16(), 422, "{}", visible_text(&r.body));
     let text = visible_text(&r.body);
     assert!(
         text.contains(
-            "кількість товару не дорівнює кількості акцизних марок (код \
+            "акцизних марок не стільки, скільки пляшок (на дробову кількість — одна марка) (код \
              EXCISE_STAMP_COUNT_MISMATCH)"
         ),
         "{text}"
     );
-    assert_eq!(docs_of(s.db(), "SELL").await, 1);
+    assert_eq!(docs_of(s.db(), "SELL").await, 2);
 }
 
 // ── the setting's two entries ───────────────────────────────────────────────
@@ -654,8 +708,11 @@ async fn the_page_shows_both_settings_and_a_change_of_one_keeps_the_other() {
         .contains("name=\"whole_bottles\" value=\"no\" checked>"));
     assert!(page.body.contains("name=\"allowed\" value=\"no\" checked>"));
     assert!(
-        visible_text(&page.body).contains("залиште вимкненим там, де алкоголь наливають порціями")
+        visible_text(&page.body).contains("Залиште вимкненим там, де алкоголь наливають порціями")
     );
+    assert!(visible_text(&page.body).contains(
+        "на дробову (продаж на об’єм — ресторан: кількість у літрах, одна марка на рядок)"
+    ));
 
     let action = format!("/kasa/{FN}/nalashtuvannia/aktsyz");
     let r = send(

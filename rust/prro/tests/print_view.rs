@@ -1011,7 +1011,7 @@ fn barcode_sale() -> Value {
         "goods": [
             {"name": "Вино столове біле сухе 0,75 л", "quantity_milli": 1000,
              "price_kopecks": 21000, "tax_group_1": 4, "tax_group_2": 0, "article_code": 202,
-             "uktzed": "2204219300", "excise_stamps": ["АБВГ123456"],
+             "uktzed": "2204219300", "excise_stamps": ["ABVG123456"],
              "barcode": "4820000000017"},
             {"name": "Хліб житній", "quantity_milli": 1000, "price_kopecks": 3500,
              "tax_group_1": 1, "tax_group_2": 0, "article_code": 101,
@@ -1149,7 +1149,7 @@ async fn an_items_barcode_is_printed_from_the_stored_document_on_every_receipt_k
         };
         assert_eq!(
             after_qty("1.000 x 210.00", 4),
-            ["2204219300", "ШК 4820000000017", "202", "А.М. АБВГ123456"],
+            ["2204219300", "ШК 4820000000017", "202", "А.М. ABVG123456"],
             "{width}: UKTZED + barcode + article code"
         );
         assert_eq!(

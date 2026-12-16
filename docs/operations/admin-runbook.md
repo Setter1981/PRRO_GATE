@@ -424,7 +424,7 @@ A read-only web page served by `prro serve` itself (the supervisor must be enabl
 ### 6d.1 Cash console («Каса-консоль», `/kasa/<FN>/konsol`)
 
 For when the point-of-sale program (1C) hangs: open a shift, a sale by hand (name, code, price,
-quantity, tax group, optional УКТЗЕД and excise stamps — one stamp per unit), a return by the
+quantity, tax group, optional УКТЗЕД and excise stamps — judged by the ingress's rules, §6d.4), a return by the
 sale's fiscal number (or offline code), service cash in / out, X and Z. No printing — the page
 shows the issued document's own numbers (local number, fiscal number or offline code, total).
 
@@ -510,7 +510,7 @@ goods that need none**. Set it on the register's «Налаштування» pa
 ```bash
 prro admin set-excise-sale --config <cfg> --fn <FN> --allowed yes   # in the licence, or goods that need none
 prro admin set-excise-sale --config <cfg> --fn <FN> --allowed no    # not allowed (the default)
-prro admin set-excise-sale --config <cfg> --fn <FN> --whole-bottles yes   # a shop: strict check of stamps
+prro admin set-excise-sale --config <cfg> --fn <FN> --whole-bottles yes   # strict: one stamp per bottle
 prro admin set-excise-sale --config <cfg> --fn <FN> --whole-bottles no    # poured by the portion (the default)
 ```
 
@@ -528,15 +528,19 @@ before anything is minted:
 - a line in an excise group without its УКТ ЗЕД code (`uktzed`) is refused `EXCISE_UKTZED_REQUIRED`
   (422), on a sale and on a return;
 - excise stamps (`excise_stamps`), every line that carries any, a sale or a return, whatever its
-  group: on every register a stamp must be a stamp — non-blank, no whitespace or control character
-  inside, at most 64 characters (`check01.xsd` `EXCISELABEL`) — `EXCISE_STAMP_INVALID`, and must
-  not repeat in one line (a double scan, compared trimmed) — `EXCISE_STAMP_REPEATED`. Alcohol is
-  also sold by the portion (one bottle poured into many receipts, a cocktail of two stamps, a
-  fractional quantity), so nothing more is asked unless the register sells **by whole bottles
-  only**: then a line with stamps has a whole quantity and one stamp per unit
-  (`EXCISE_STAMP_COUNT_MISMATCH`) and no stamp repeats in the receipt (`EXCISE_STAMP_REPEATED`).
-  Whether a line needs a stamp at all is not checked (beer has none). The cash console obeys the
-  same rule.
+  group: on every register a stamp is exactly **4 Latin capital letters and 6 digits** as given
+  (`ABCD123456` — the paper stamp's series and number; lower case, Cyrillic look-alikes, spaces
+  inside or around and any other length are refused, nothing is corrected; the tax service does
+  not check the shape, so the gateway is the only guard) — `EXCISE_STAMP_INVALID`, and must not
+  repeat in one line (a double scan) — `EXCISE_STAMP_REPEATED`. The electronic stamp announced for
+  2027 will need its shape added when published. Alcohol is also sold by the portion (one bottle
+  poured into many receipts, a cocktail of two stamps), so the count is not asked unless the
+  register sells **by whole bottles only**: then one stamp per bottle — a line sold by the piece (a
+  shop: a whole quantity) carries as many stamps as units, a line sold by volume (a restaurant:
+  the quantity is litres, one stamp per line) exactly one (`EXCISE_STAMP_COUNT_MISMATCH`) — and no
+  stamp repeats in the receipt (`EXCISE_STAMP_REPEATED`). Whether a line needs a stamp at all is
+  not checked (beer has none). The cash console obeys the same rules. Stamps of documents already
+  issued are not judged again (printing and stored documents take any stamp).
 
 The order on one receipt: `TAX_GROUP_NOT_ALLOWED` → `EXCISE_SALE_NOT_ALLOWED` →
 `EXCISE_UKTZED_REQUIRED` → `EXCISE_STAMP_INVALID` → `EXCISE_STAMP_REPEATED` →

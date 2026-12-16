@@ -726,7 +726,7 @@ async fn a_return_follows_its_sale() {
     assert_eq!(r.status.as_u16(), 422, "{}", visible_text(&r.body));
     assert!(
         visible_text(&r.body).contains(
-            "кількість товару не дорівнює кількості акцизних марок (код \
+            "акцизних марок не стільки, скільки пляшок (на дробову кількість — одна марка) (код \
              EXCISE_STAMP_COUNT_MISMATCH)"
         ),
         "{}",

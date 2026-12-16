@@ -15,14 +15,15 @@
 -- code, on a sale and on a return.
 --
 -- The same row carries a second setting, "sale by whole bottles only" (the strict check of excise
--- stamps; operator ruling 2026-12-16). Alcohol is also sold by the portion — a bar pours one bottle
--- into many receipts (the same stamp lawfully repeats across receipts), a cocktail is one unit
--- with two stamps, a quantity may be fractional — so the count of stamps is checked only where
--- the operator turns it on (a shop): then every line that carries stamps, of a sale or a return,
--- has a whole quantity and one stamp per unit, and no stamp repeats in the receipt. On every
--- register, whatever the setting, a stamp must be a stamp (non-blank, no whitespace or control
--- characters inside, at most 64 characters — `check01.xsd` `EXCISELABEL`) and must not repeat in
--- one line.
+-- stamps; operator rulings 2026-12-16). Alcohol is also sold by the portion — a bar pours one
+-- bottle into many receipts (the same stamp lawfully repeats across receipts), a cocktail is one
+-- unit with two stamps — so the count of stamps is checked only where the operator turns it on:
+-- then every line that carries stamps, of a sale or a return, carries one stamp per bottle — sold
+-- by the piece (a shop: a whole quantity, as many stamps as units) or sold by volume (a
+-- restaurant: the quantity is litres, one stamp per line) — and no stamp repeats in the receipt.
+-- On every register, whatever the setting, a stamp is exactly 4 Latin capital letters and 6
+-- digits as given (the paper stamp's series and number; the tax service does not check the shape)
+-- and must not repeat in one line.
 --
 -- WHO READS IT
 -- ------------
@@ -58,8 +59,8 @@ CREATE TABLE excise_sale_settings (
     fiscal_number TEXT PRIMARY KEY REFERENCES fiscal_number_config(fiscal_number),
     -- 1 — the register may sell excisable goods; 0 — it may not.
     allowed          INTEGER NOT NULL CHECK (allowed IN (0, 1)),
-    -- 1 — sale by whole bottles only: the strict check of excise stamps; 0 — stamps are not
-    -- counted (alcohol poured by the portion).
+    -- 1 — sale by whole bottles only: the strict check of excise stamps (one per bottle); 0 —
+    -- stamps are not counted (alcohol poured by the portion).
     whole_units_only INTEGER NOT NULL CHECK (whole_units_only IN (0, 1)),
     -- When it was last changed (RFC 3339, UTC).
     updated_at    TEXT NOT NULL
