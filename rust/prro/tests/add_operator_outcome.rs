@@ -217,6 +217,18 @@ impl Stand {
 
     /// `add-operator` of `inn` with the key file `key_path`, `password` on stdin, `flags` added.
     fn add(&self, inn: &str, key_path: &Path, password: &str, flags: &[&str]) -> Output {
+        self.add_to(FN, inn, key_path, password, flags)
+    }
+
+    /// [`Stand::add`] on the register `fiscal_number`.
+    fn add_to(
+        &self,
+        fiscal_number: &str,
+        inn: &str,
+        key_path: &Path,
+        password: &str,
+        flags: &[&str],
+    ) -> Output {
         let config = self.config();
         let mut args = vec![
             "admin",
@@ -230,7 +242,7 @@ impl Stand {
             "--key-path",
             key_path.to_str().unwrap(),
             "--fn",
-            FN,
+            fiscal_number,
         ];
         args.extend_from_slice(flags);
         let mut child = Command::new(env!("CARGO_BIN_EXE_prro"))
@@ -774,5 +786,84 @@ async fn without_outcome_codes_the_new_flags_keep_the_plain_output_and_codes() {
     assert_eq!(missing.status.code(), Some(64), "{}", stderr(&missing));
     assert!(!stdout(&missing).contains("ADD_OPERATOR_OUTCOME"));
     assert!(stderr(&missing).contains("the key cannot be opened (FileNotFound)"));
+    assert_eq!(s.written().await, (vec![], 0));
+}
+
+// ── each new flag alone selects the new path; none of them keeps the command as it was ─────
+
+/// Without any of the four new flags `add-operator` is the command it was before they came: it
+/// opens the key FIRST (certificate, loader, holder) and only then looks at the register and at
+/// the cashiers already on it. The new path looks at the register and the cashiers first, so the
+/// same refusal would read differently — this pins the old order.
+#[tokio::test]
+async fn plain_add_operator_still_opens_the_key_before_it_looks_at_the_register() {
+    let s = Stand::new("test").await;
+    let good = s.key_file("cashier.jks", &key(Some(CASHIER)));
+    let absent = s.dir.path().join("keys").join("absent.jks");
+
+    // A register not on this gateway, and a key file that is not there: the key is refused.
+    let out = s.add_to("4000000009", CASHIER, &absent, PASSWORD, &[]);
+    assert_eq!(out.status.code(), Some(64), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("the key cannot be opened (FileNotFound)"),
+        "the key is checked before the register: {}",
+        stderr(&out)
+    );
+    assert!(!stderr(&out).contains("not registered in fiscal_number_config"));
+
+    // A cashier already on the register, his key given again with a mistyped password: the key
+    // is refused, not the duplicate.
+    assert_eq!(s.add(CASHIER, &good, PASSWORD, &[]).status.code(), Some(0));
+    let before = s.written().await;
+    let out = s.add(CASHIER, &good, "Mistyped-Pass-00", &[]);
+    assert_eq!(out.status.code(), Some(64), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("the key cannot be opened (WrongPassword)"),
+        "the key is checked before the cashiers on the register: {}",
+        stderr(&out)
+    );
+    assert!(!stderr(&out).contains("already an active operator"));
+    assert!(!stdout(&out).contains("ADD_OPERATOR_OUTCOME"));
+    assert_eq!(s.written().await, before);
+}
+
+/// `--if-absent` alone (no `--outcome-codes`): a cashier already on the register with this key
+/// is a success with nothing changed — where plain `add-operator` refuses him (exit 64).
+#[tokio::test]
+async fn if_absent_alone_leaves_a_cashier_with_this_key_as_he_is_and_succeeds() {
+    let s = Stand::new("test").await;
+    let key = s.key_file("cashier.jks", &key(Some(CASHIER)));
+    assert_eq!(s.add(CASHIER, &key, PASSWORD, &[]).status.code(), Some(0));
+    let before = s.written().await;
+
+    let out = s.add(CASHIER, &key, PASSWORD, &["--if-absent"]);
+
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(
+        stdout(&out).lines().next(),
+        Some(
+            "ADMIN_OPERATOR_ALREADY_REGISTERED OK fiscal_number=4000000001 (with this key; \
+             nothing was changed)"
+        )
+    );
+    assert_eq!(s.written().await, before);
+}
+
+/// `--test-register-only` alone (no `--outcome-codes`): a production register is refused before
+/// anything is written — where plain `add-operator` registers the cashier there.
+#[tokio::test]
+async fn test_register_only_alone_refuses_a_production_register_and_writes_nothing() {
+    let s = Stand::new("prod").await;
+    let key = s.key_file("cashier.jks", &key(Some(CASHIER)));
+
+    let out = s.add(CASHIER, &key, PASSWORD, &["--test-register-only"]);
+
+    assert_eq!(out.status.code(), Some(64), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("is a production register, and --test-register-only was given"),
+        "{}",
+        stderr(&out)
+    );
+    assert!(!stdout(&out).contains("ADMIN_OPERATOR_REGISTERED"));
     assert_eq!(s.written().await, (vec![], 0));
 }
