@@ -771,7 +771,9 @@ fn a_live_spool_is_followed_one_finished_operation_at_a_time() {
     // The tap is in the middle of a line.
     std::fs::write(&path, format!("{}{{\"v\":1,\"ts\":", tap.text())).expect("write");
     let mut gateway = Fake::new();
-    let counts = stand.pass(&mut gateway, &[path.clone()]).expect("a pass");
+    let counts = stand
+        .pass(&mut gateway, std::slice::from_ref(&path))
+        .expect("a pass");
     assert!(gateway.posted.is_empty(), "the receipt is not closed yet");
     assert_eq!(counts.ignored, 2, "CSIN1 and UPAS are settled");
 
@@ -780,7 +782,9 @@ fn a_live_spool_is_followed_one_finished_operation_at_a_time() {
     let answer = close_answer(17, 2500, 0);
     tap.call(&comp_text, &answer[..2]);
     std::fs::write(&path, tap.text()).expect("write");
-    stand.pass(&mut gateway, &[path.clone()]).expect("a pass");
+    stand
+        .pass(&mut gateway, std::slice::from_ref(&path))
+        .expect("a pass");
     assert!(gateway.posted.is_empty(), "the device's answer has not ended");
 
     // DONE, READY: the receipt goes.
