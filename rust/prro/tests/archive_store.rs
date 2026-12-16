@@ -1164,12 +1164,11 @@ async fn a_snapshot_is_taken_again_only_when_the_archive_changed() {
     assert_eq!(snapshots(&env).len(), 1);
     // The run's times are written as UTC seconds — the form the snapshot pass compares.
     let pool = archive_pool(&env).await;
-    let (started, completed): (String, String) = sqlx::query_as(
-        "SELECT started_at, completed_at FROM archive_import_runs WHERE run_id = 1",
-    )
-    .fetch_one(&pool)
-    .await
-    .unwrap();
+    let (started, completed): (String, String) =
+        sqlx::query_as("SELECT started_at, completed_at FROM archive_import_runs WHERE run_id = 1")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
     pool.close().await;
     for t in [&started, &completed] {
         assert!(
@@ -1203,9 +1202,11 @@ async fn a_snapshot_that_failed_is_taken_by_the_same_import_again() {
     let first = import_command(&env.config, &file, false).await;
     assert_eq!(first.code, 74, "{:#?}", first.lines);
     assert!(
-        first.lines.last().unwrap().starts_with(
-            "WARNING: the import stands, but the archive's snapshot failed: "
-        ),
+        first
+            .lines
+            .last()
+            .unwrap()
+            .starts_with("WARNING: the import stands, but the archive's snapshot failed: "),
         "{:#?}",
         first.lines
     );

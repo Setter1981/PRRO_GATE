@@ -521,7 +521,10 @@ fn every_settled_ledger_state_has_its_status() {
     assert_eq!(online.status, Status::Issued);
     assert_eq!(online.fiscal_id.as_deref(), Some("TEST-501"));
     assert_eq!(
-        online.server_answer.as_ref().map(|a| (a.kind, a.data_b64.clone())),
+        online
+            .server_answer
+            .as_ref()
+            .map(|a| (a.kind, a.data_b64.clone())),
         Some((AnswerKind::FiscalNumberOnly, None))
     );
     let mut empty_answer = ledger_doc("SELL", "ACK", Some("TEST-502"), None);
