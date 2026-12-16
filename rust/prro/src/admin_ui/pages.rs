@@ -460,10 +460,7 @@ fn card(
 /// The attention codes a card lists. With the 168 h limit lifted (`month_lifted_by`), a month
 /// past it is not a fault: the month line says so, and it is not listed as needing attention
 /// (the status route still lists it — its contract is unchanged).
-fn shown_attention<'a>(
-    attention: &'a [String],
-    month_lifted_by: Option<&str>,
-) -> Vec<&'a String> {
+fn shown_attention<'a>(attention: &'a [String], month_lifted_by: Option<&str>) -> Vec<&'a String> {
     attention
         .iter()
         .filter(|code| {

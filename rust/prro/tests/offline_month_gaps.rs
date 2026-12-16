@@ -81,7 +81,9 @@ async fn boot_app() -> App {
          secure_db_path = \"{db}_secure\"\n\n[admin_ui]\nenabled = false\n\
          listen = \"127.0.0.1:8445\"\n"
     );
-    App::boot(AppConfig::from_toml(&toml).unwrap()).await.unwrap()
+    App::boot(AppConfig::from_toml(&toml).unwrap())
+        .await
+        .unwrap()
 }
 
 struct FixtureLoader;
@@ -213,7 +215,14 @@ async fn register_with_online_docs(then: &[&str]) -> App {
     for (i, op) in then.iter().enumerate() {
         let idem = format!("idem-gap-{op}-{i}");
         match *op {
-            "SELL" => drive_ok(&*wp, app.db(), entry("SELL", SELL_PAYLOAD, &idem, Some(15000))).await,
+            "SELL" => {
+                drive_ok(
+                    &*wp,
+                    app.db(),
+                    entry("SELL", SELL_PAYLOAD, &idem, Some(15000)),
+                )
+                .await
+            }
             "Z_REPORT" => drive_ok(&*wp, app.db(), entry("Z_REPORT", "{}", &idem, None)).await,
             other => panic!("unknown op {other}"),
         }
@@ -299,7 +308,11 @@ async fn one_online_sale_in_the_gap_stops_the_gap_counting_an_offline_or_unissue
     set("UPDATE fiscal_documents SET state = 'ACK', server_fiscal_no = NULL WHERE fiscal_number = ? AND doc_type = 'SELL'")
         .await
         .unwrap();
-    assert_eq!(month(app.db(), FN, NOW).await, 22 * H, "no number from the tax service");
+    assert_eq!(
+        month(app.db(), FN, NOW).await,
+        22 * H,
+        "no number from the tax service"
+    );
 }
 
 #[tokio::test]
@@ -309,7 +322,11 @@ async fn a_shift_open_or_a_z_registered_online_in_the_gap_does_not_stop_it() {
     seed_closed(app.db(), FN, S2).await;
 
     place(app.db(), "SHIFT_OPEN", IN_THE_GAP).await;
-    assert_eq!(month(app.db(), FN, NOW).await, 22 * H, "a shift open is no receipt");
+    assert_eq!(
+        month(app.db(), FN, NOW).await,
+        22 * H,
+        "a shift open is no receipt"
+    );
     place(app.db(), "Z_REPORT", IN_THE_GAP).await;
     assert_eq!(month(app.db(), FN, NOW).await, 22 * H, "nor is a Z");
 }
@@ -336,8 +353,18 @@ async fn an_aborted_sessions_end_starts_the_gap() {
 async fn a_gap_across_the_month_boundary_counts_only_its_part_in_the_month() {
     let app = register_with_online_docs(&[]).await;
     // The last session of June ends 22:00; the first of July starts 02:00.
-    seed_closed(app.db(), FN, ("2026-06-30T20:00:00Z", "2026-06-30T22:00:00Z")).await;
-    seed_closed(app.db(), FN, ("2026-07-01T02:00:00Z", "2026-07-01T04:00:00Z")).await;
+    seed_closed(
+        app.db(),
+        FN,
+        ("2026-06-30T20:00:00Z", "2026-06-30T22:00:00Z"),
+    )
+    .await;
+    seed_closed(
+        app.db(),
+        FN,
+        ("2026-07-01T02:00:00Z", "2026-07-01T04:00:00Z"),
+    )
+    .await;
 
     // July: its session (2 h) and the gap's July part (00:00–02:00, 2 h).
     assert_eq!(month(app.db(), FN, NOW).await, 4 * H);
@@ -354,7 +381,12 @@ async fn a_gap_still_open_is_not_counted_until_the_next_session_starts() {
         "no next session yet: only the session"
     );
 
-    seed_closed(app.db(), FN, ("2026-07-15T00:00:00Z", "2026-07-15T01:00:00Z")).await;
+    seed_closed(
+        app.db(),
+        FN,
+        ("2026-07-15T00:00:00Z", "2026-07-15T01:00:00Z"),
+    )
+    .await;
     assert_eq!(
         month(app.db(), FN, NOW).await,
         (10 + 110 + 1) * H,
