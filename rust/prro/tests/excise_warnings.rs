@@ -16,7 +16,9 @@
 //!   failing warning write leaves the receipt alone;
 //! - the problem journal collapses the repeats into one row per (warning, heading) with a count
 //!   and the last time; its page and `prro admin problems` say it in Ukrainian; the register's
-//!   page names each; telemetry carries the heading and the count, never a goods name.
+//!   page names each; telemetry carries the heading and the count, never a goods name;
+//! - the excise REFUSALS (each code) are the operator's in the problem journal, explained in
+//!   Ukrainian — not "possible gateway defect".
 //!
 //! The warning rows are written after the answer, detached from it: a positive case waits for its
 //! rows; a negative case is settled by a later receipt that IS warned (its row is awaited), so a
@@ -756,4 +758,160 @@ async fn the_journal_counts_the_repeats_in_one_row_and_says_it_in_ukrainian() {
             }
         }
     }
+}
+
+// ── the excise refusals in the problem journal ──────────────────────────────
+
+/// `cmd` is refused with `code`; after one tick of the journal the refusal is there twice — as
+/// the refusal answered to the till program (`REFUSAL`) and as its audit row (`AUDIT`,
+/// `audit_kind`) — each of class "the operator has to act" (the shop's catalogue or the
+/// register's settings need attention), never "possible gateway defect", and each explained in
+/// Ukrainian with `phrase`.
+async fn refusal_is_the_operators(
+    s: &Stand,
+    r: &Router,
+    cmd: &Value,
+    code: &str,
+    audit_kind: &str,
+    phrase: &str,
+) {
+    let (status, v) = post_raw(r, cmd).await;
+    assert_eq!(
+        (status, v["error_code"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some(code)),
+        "{v}"
+    );
+    let mut journal = Journal::new(
+        s.db().clone(),
+        Thresholds::from_cfg(&prro::config::ProblemsCfg::default()),
+        Arc::new(prro::services::time_budget::SystemClock),
+    );
+    journal.tick().await.unwrap();
+    let rows: Vec<store::ProblemRow> = store::list(s.db(), Some(FN))
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|row| row.code == code)
+        .collect();
+    let mut got: Vec<(String, String, ProblemClass)> = rows
+        .iter()
+        .map(|row| (row.source.clone(), row.kind.clone(), row.class()))
+        .collect();
+    got.sort();
+    assert_eq!(
+        got,
+        vec![
+            (
+                "AUDIT".to_string(),
+                audit_kind.to_string(),
+                ProblemClass::OperatorAction
+            ),
+            (
+                "REFUSAL".to_string(),
+                "INGRESS_REFUSED".to_string(),
+                ProblemClass::OperatorAction
+            ),
+        ],
+        "{code}"
+    );
+    for line in report::lines(&rows) {
+        assert!(
+            line.explanation.starts_with("Відмова, чек не видано: ")
+                && line.explanation.contains(phrase),
+            "{code} / {}: {}",
+            line.kind,
+            line.explanation
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_refusal_of_an_excise_sale_not_allowed_is_the_operators() {
+    let s = stand_with(false).await;
+    let r = ingress(&s);
+    open_shift(&r).await;
+    refusal_is_the_operators(
+        &s,
+        &r,
+        &sale("refused", vec![unit("Пиво тестове", 5, BEER)]),
+        "EXCISE_SALE_NOT_ALLOWED",
+        "INGRESS_EXCISE_REFUSED",
+        "продаж підакцизних товарів на цій касі не дозволено",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn the_refusal_of_an_excise_line_without_its_code_is_the_operators() {
+    let s = stand_with(false).await;
+    let r = ingress(&s);
+    open_shift(&r).await;
+    set(&s, Some(true), None).await;
+    refusal_is_the_operators(
+        &s,
+        &r,
+        &sale("refused", vec![line("Пиво тестове", 5, None, 1000, &[])]),
+        "EXCISE_UKTZED_REQUIRED",
+        "INGRESS_EXCISE_REFUSED",
+        "без коду УКТ ЗЕД",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn the_refusal_of_a_stamp_that_is_not_a_stamp_is_the_operators() {
+    let s = stand_with(false).await;
+    let r = ingress(&s);
+    open_shift(&r).await;
+    refusal_is_the_operators(
+        &s,
+        &r,
+        &sale(
+            "refused",
+            vec![line(SPIRITS_NAME, 1, Some(SPIRITS), 1000, &["abcd000001"])],
+        ),
+        "EXCISE_STAMP_INVALID",
+        "INGRESS_EXCISE_STAMP_REFUSED",
+        "4 латинських великих літер і 6 цифр",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn the_refusal_of_a_stamp_given_twice_is_the_operators() {
+    let s = stand_with(false).await;
+    let r = ingress(&s);
+    open_shift(&r).await;
+    refusal_is_the_operators(
+        &s,
+        &r,
+        &sale(
+            "refused",
+            vec![line(SPIRITS_NAME, 1, Some(SPIRITS), 2000, &[STAMP, STAMP])],
+        ),
+        "EXCISE_STAMP_REPEATED",
+        "INGRESS_EXCISE_STAMP_REFUSED",
+        "двічі",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn the_refusal_of_stamps_not_one_per_bottle_is_the_operators() {
+    let s = stand_with(false).await;
+    let r = ingress(&s);
+    open_shift(&r).await;
+    set(&s, None, Some(true)).await;
+    refusal_is_the_operators(
+        &s,
+        &r,
+        &sale(
+            "refused",
+            vec![line(SPIRITS_NAME, 1, Some(SPIRITS), 2000, &[STAMP])],
+        ),
+        "EXCISE_STAMP_COUNT_MISMATCH",
+        "INGRESS_EXCISE_STAMP_REFUSED",
+        "лише цілими пляшками",
+    )
+    .await;
 }
