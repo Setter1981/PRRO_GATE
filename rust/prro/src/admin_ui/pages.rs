@@ -427,13 +427,7 @@ fn card(
         ));
     }
     out.push_str("</dl>");
-    // With the 168 h limit lifted, a month past it is not a fault: the month line above says
-    // so, and it is not listed as needing attention here (the status route still lists it).
-    let attention: Vec<&String> = s
-        .attention
-        .iter()
-        .filter(|code| !(v.lifted.1.is_some() && code.as_str() == "OFFLINE_MONTH_LIMIT_REACHED"))
-        .collect();
+    let attention = shown_attention(&s.attention, v.lifted.1);
     if attention.is_empty() {
         out.push_str(&format!("<p>{}</p>", badge("Усе гаразд", Tone::Ok)));
     } else {
@@ -461,6 +455,21 @@ fn card(
     }
     out.push_str("</section>");
     out
+}
+
+/// The attention codes a card lists. With the 168 h limit lifted (`month_lifted_by`), a month
+/// past it is not a fault: the month line says so, and it is not listed as needing attention
+/// (the status route still lists it — its contract is unchanged).
+fn shown_attention<'a>(
+    attention: &'a [String],
+    month_lifted_by: Option<&str>,
+) -> Vec<&'a String> {
+    attention
+        .iter()
+        .filter(|code| {
+            !(month_lifted_by.is_some() && code.as_str() == "OFFLINE_MONTH_LIMIT_REACHED")
+        })
+        .collect()
 }
 
 /// What a card says beside an offline time limit config lifts (`key` lifts it).
@@ -1386,5 +1395,26 @@ mod tests {
             "{own_key}"
         );
         assert!(own_key.contains("badge warn"), "{own_key}");
+    }
+
+    /// With the 168 h limit lifted the card does not list the month as needing attention;
+    /// enforced, it does; any other reason is listed either way.
+    #[test]
+    fn a_lifted_month_is_not_listed_as_needing_attention() {
+        let codes = vec![
+            "NO_OFFLINE_CODES".to_string(),
+            "OFFLINE_MONTH_LIMIT_REACHED".to_string(),
+        ];
+        let listed = |lifted| -> Vec<String> {
+            shown_attention(&codes, lifted)
+                .into_iter()
+                .cloned()
+                .collect()
+        };
+        assert_eq!(listed(None), codes);
+        assert_eq!(
+            listed(Some("offline.emergency_regime")),
+            vec!["NO_OFFLINE_CODES".to_string()]
+        );
     }
 }

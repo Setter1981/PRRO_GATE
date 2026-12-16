@@ -733,6 +733,23 @@ async fn with_the_limits_enforced_the_refusal_stands_and_no_regime_row_is_writte
     let code = refused(drive(&*wp, app.db(), sell("idem-er-enf-1")).await);
 
     assert_eq!(code, "OFFLINE_SESSION_LIMIT_EXCEEDED");
+    // A gate with no policy (nothing lifted — `time_budget::system_gate`, the fuzzer's) records
+    // nothing either, past both limits.
+    let at = FixedClock::from_rfc3339("2026-07-08T00:30:00Z");
+    let budgets = time_budget::compute_budgets_for_fn(app.db(), &at, FN)
+        .await
+        .unwrap();
+    assert!(budgets.session_seconds.unwrap() >= time_budget::OFFLINE_SESSION_MAX_SECONDS);
+    assert!(budgets.month_seconds.unwrap() >= time_budget::OFFLINE_MONTH_MAX_SECONDS);
+    offline_regime::record_crossings(
+        app.db(),
+        at.now_utc(),
+        FN,
+        LiftedLimits::default(),
+        &budgets,
+    )
+    .await
+    .unwrap();
     assert!(audit(app.db(), offline_regime::EVENT_SESSION_36H_PASSED)
         .await
         .is_empty());
