@@ -278,7 +278,7 @@ async fn page_on(endpoint: &str) -> Page {
     let (cookie, csrf) = sign_in(&router).await;
     Page {
         _dir: dir,
-        db: db.into(),
+        db,
         router,
         cookie,
         csrf,
