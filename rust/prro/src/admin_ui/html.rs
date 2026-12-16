@@ -49,6 +49,7 @@ pub const CSS: &str = r#"
 --accent-soft:#1f2b45;--on-accent:#0d1526;--side-bg:#0e1116;--side-text:#c7cedb;
 --side-muted:#7d879a;--side-hover:#1a1f29;--side-on:#222b3b}}
 *{box-sizing:border-box}
+[hidden]{display:none!important}
 body{margin:0;background:var(--bg);color:var(--text);
 font:15px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,"Noto Sans","Helvetica Neue",Arial,sans-serif}
 a{color:var(--accent)}
@@ -107,6 +108,7 @@ padding:var(--s2) 0;border-bottom:1px solid var(--line)}
 .side-list a .small{display:block}
 .split-main>h2:first-child{margin-top:0}
 td.mark .row-form{margin-top:var(--s1)}
+td.when{white-space:nowrap}
 .back{margin:0 0 var(--s3);font-size:.9rem}
 .back a{text-decoration:none}
 .content>form{margin-bottom:var(--s4)}
@@ -175,13 +177,13 @@ td.mono{word-break:normal;overflow-wrap:break-word}
 td input:not([type=checkbox]):not([type=radio]){width:100%;min-width:6rem}
 td .row-form input:not([type=checkbox]):not([type=radio]){width:8rem;min-width:0}
 table.lines th,table.lines td{padding:6px}
-table.lines td input[name]{min-width:0;width:6rem}
-table.lines td input[name^=name_]{width:100%;min-width:10rem}
-table.lines td input[name^=code_]{width:5.5rem}
-table.lines td input[name^=qty_]{width:4.5rem}
-table.lines td input[name^=uktzed_]{width:7.5rem}
-table.lines td input[name^=barcode_],table.lines td input[name^=stamps_]{width:8.5rem}
-table.lines select{width:8.5rem}
+table.lines td input[name]{min-width:0;width:5rem}
+table.lines td input[name^=name_]{width:100%;min-width:8rem}
+table.lines td input[name^=code_]{width:4.5rem}
+table.lines td input[name^=qty_]{width:4rem}
+table.lines td input[name^=uktzed_]{width:6.5rem}
+table.lines td input[name^=barcode_],table.lines td input[name^=stamps_]{width:7.5rem}
+table.lines select{width:7.5rem}
 .pager{display:flex;flex-wrap:wrap;gap:var(--s2) var(--s4);margin:var(--s3) 0}
 .login{max-width:380px;margin:var(--s3) auto 0}
 .login form{display:grid;gap:var(--s3)}

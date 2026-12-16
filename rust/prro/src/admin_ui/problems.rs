@@ -178,7 +178,7 @@ pub(super) async fn page(
         body.push_str(&format!(
             "<tr id=\"p{id}\"><td>{expl}<div class=\"small mono\">{kind}{code}</div></td>\
              <td class=\"mono\">{reg}</td><td class=\"num\">{count}</td>\
-             <td>{last}<div class=\"small\">вперше {first}</div></td>\
+             <td class=\"when\">{last}<div class=\"small\">вперше {first}</div></td>\
              <td class=\"mono\">{ver}</td><td class=\"mark\">{mark}</td></tr>",
             id = l.problem_id,
             expl = esc(&l.explanation),
