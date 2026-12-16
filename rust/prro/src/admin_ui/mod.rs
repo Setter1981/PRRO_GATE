@@ -72,9 +72,12 @@ mod maintenance;
 mod pages;
 mod paging;
 pub mod pin;
+pub use crate::config::shown_address;
 pub mod print;
+mod problems;
 pub mod security;
 mod settings;
+mod telemetry;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -238,6 +241,8 @@ struct Inner {
     /// The PC-clock check's verdict (`runtime::clock_check`), for the overview's banner;
     /// `None` — the check does not run with this page.
     clock_check: Option<crate::runtime::clock_check::ClockCheck>,
+    /// Telemetry: the consent switch and "Що надсилається"; `None` — not offered.
+    telemetry: Option<crate::telemetry::TelemetryHandle>,
     /// When this state was built — at the service's start (the diagnostics report's uptime).
     started_at: chrono::DateTime<chrono::Utc>,
     /// The longest "Перевірити зв'язок з ДПС" may take ([`crate::services::dps_probe`]).
@@ -280,6 +285,15 @@ impl AdminUiState {
 
     pub(crate) fn updates(&self) -> Option<&Arc<crate::update::controller::UpdateController>> {
         self.inner.updates.as_ref()
+    }
+
+    /// Offer the telemetry switch and "Що надсилається" (`telemetry`). Call on a freshly
+    /// built state.
+    pub fn with_telemetry(mut self, handle: crate::telemetry::TelemetryHandle) -> Self {
+        if let Some(inner) = Arc::get_mut(&mut self.inner) {
+            inner.telemetry = Some(handle);
+        }
+        self
     }
 
     /// Let the cash console ("Каса-консоль") issue documents through the service's ONE write
@@ -370,6 +384,7 @@ impl AdminUiState {
                 updates: None,
                 console: None,
                 clock_check: None,
+                telemetry: None,
             }),
         }
     }
@@ -382,6 +397,11 @@ pub fn router(state: AdminUiState) -> Router {
         .route("/", get(pages::overview))
         .route("/shliuz", get(gateway::page))
         .route("/shliuz/onovlennia", post(gateway::install_update))
+        .route("/problemy", get(problems::page))
+        .route("/problemy/povidomyty", post(telemetry::user_report))
+        .route("/shliuz/telemetriia", post(telemetry::post))
+        .route("/shliuz/shcho-nadsylaietsia", get(telemetry::what_is_sent))
+        .route("/problemy/:id/perehlianuto", post(problems::acknowledge))
         .route(
             "/nova-kasa",
             get(settings::new_register_form).post(settings::new_register_post),
