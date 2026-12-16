@@ -231,7 +231,11 @@ const REGISTER_TABS: [(RegisterTab, &str, &str); 7] = [
     (RegisterTab::Period, "/zvit", "Звіт за період"),
     (RegisterTab::Cashiers, "/kasyr", "Касири та ключі"),
     (RegisterTab::Settings, "/nalashtuvannia", "Налаштування"),
-    (RegisterTab::Maintenance, "/obsluhovuvannia", "Обслуговування"),
+    (
+        RegisterTab::Maintenance,
+        "/obsluhovuvannia",
+        "Обслуговування",
+    ),
 ];
 
 /// The head of a register's page: the register's name and the ONE tab row of its pages, the

@@ -1022,7 +1022,10 @@ pub(super) async fn remove_post(
                  секунд, без перезапуску (якщо на касі відкрита зміна — після її закриття; \
                  відкрити нову зміну касир уже не зможе).</p></div>",
                 html::register_head(&fiscal_number, RegisterTab::Cashiers),
-                notice(&format!("Касира вилучено з каси {fiscal_number}."), Tone::Ok),
+                notice(
+                    &format!("Касира вилучено з каси {fiscal_number}."),
+                    Tone::Ok
+                ),
             );
             signed_in_page(&st, &sess, "Касира вилучено", false, &body).await
         }
