@@ -28,7 +28,21 @@ tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "time"
 # and features as windows/link-relay).
 ctrlc = { version = "3.4", features = ["termination"] }
 
+# Windows only: DNS without the hosts file (`DnsQuery_W`, src/windows/dns.rs) and the service
+# manager (src/windows/service.rs). The version already in this lock (tokio, mio, socket2,
+# schannel and ctrlc use it): no new package, features only. The gateway and maria304-tap use
+# the `windows-service` wrapper over this same crate; it is not taken here because it would bring
+# two packages this lock does not have (windows-service, widestring).
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_NetworkManagement_Dns",
+    "Win32_System_Services",
+] }
+
 [lints.rust]
-unsafe_code = "forbid"
+# `deny`, not `forbid`: the two Windows modules (src/windows/dns.rs, src/windows/service.rs)
+# allow it for their FFI calls, each with its SAFETY note. Nothing else in the crate may use it.
+unsafe_code = "deny"
 
 # Default clippy lints only, with `-D warnings` in CI (as windows/link-relay).
