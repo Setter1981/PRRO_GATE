@@ -525,7 +525,10 @@ async fn the_settings_page_shows_and_changes_the_setting_and_audits_it() {
     assert!(visible_text(&r.body).contains("Продаж підакцизних товарів дозволено (кожен"));
     assert!(r.body.contains("name=\"allowed\" value=\"yes\" checked>"));
     assert_eq!(
-        excise_sale_settings::get_stored(s.db(), FN).await.unwrap(),
+        excise_sale_settings::get_stored(s.db(), FN)
+            .await
+            .unwrap()
+            .map(|s| s.allowed),
         Some(true)
     );
 
