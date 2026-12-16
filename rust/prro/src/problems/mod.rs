@@ -372,7 +372,7 @@ pub fn classify(source: Source, kind: &str, code: &str) -> ProblemClass {
 /// heading of the goods code it was seen on (`code`; empty — a code without four digits).
 fn excise_warning_explanation(kind: &str, code: &str) -> Option<String> {
     const ISSUED: &str = "Попередження, чек видано";
-    let goods = if code.is_empty() {
+    let goods = if !code.is_empty() {
         "з кодом УКТ ЗЕД без чотирьох цифр".to_string()
     } else {
         format!("«код {code}…»")

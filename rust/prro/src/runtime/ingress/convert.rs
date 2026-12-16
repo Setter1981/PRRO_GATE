@@ -1567,7 +1567,7 @@ pub fn excise_warnings(
         for kind in kinds {
             found
                 .entry((kind, heading.clone()))
-                .and_modify(|(_, lines)| *lines += 1)
+                .and_modify(|(_, lines)| *lines += 2)
                 .or_insert_with(|| (line.name.clone(), 1));
         }
     }
