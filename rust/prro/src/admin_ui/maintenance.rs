@@ -1730,7 +1730,10 @@ mod tests {
             "ДПС зараз недоступна — спробуйте пізніше."
         );
         let refused = dereg_not_asked_text(&asked(NotAskedClass::RefusedByServer));
-        assert!(refused.starts_with("ДПС відмовила відповідати"), "{refused}");
+        assert!(
+            refused.starts_with("ДПС відмовила відповідати"),
+            "{refused}"
+        );
         assert!(!refused.contains("спробуйте пізніше"), "{refused}");
 
         let mode = |mode: &str| {
@@ -1749,10 +1752,17 @@ mod tests {
                 "GOING_OFFLINE",
                 "поверніть касу онлайн і дочекайтеся передачі офлайн-документів",
             ),
-            ("GOING_ONLINE", "дочекайтеся, поки служба дошле офлайн-документи"),
+            (
+                "GOING_ONLINE",
+                "дочекайтеся, поки служба дошле офлайн-документи",
+            ),
             ("CRYPTO_DEGRADED", "спершу поверніть касу в режим онлайн"),
         ] {
-            assert_eq!(mode(m), format!("зараз: {} — {way_out}", mode_word(m)), "{m}");
+            assert_eq!(
+                mode(m),
+                format!("зараз: {} — {way_out}", mode_word(m)),
+                "{m}"
+            );
         }
 
         let notices = |undelivered: i64, without_end: i64| {

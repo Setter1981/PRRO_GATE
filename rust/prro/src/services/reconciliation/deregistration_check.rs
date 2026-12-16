@@ -891,7 +891,11 @@ mod tests {
         assert_eq!(c.notices_open, Some((2, 6)));
         c.add(row(11, "OFFLINE_SESSION_BEGIN", "ACK", Some(3), None));
         c.add(row(12, "OFFLINE_SESSION_BEGIN", "ACK", Some(4), None));
-        assert_eq!(c.without_end(), 2, "two BEGINs the tax service took without an END");
+        assert_eq!(
+            c.without_end(),
+            2,
+            "two BEGINs the tax service took without an END"
+        );
         c.add(row(13, "OFFLINE_SESSION_END", "ACK", None, Some("E-13")));
         assert_eq!(c.without_end(), 1);
     }
