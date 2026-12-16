@@ -281,6 +281,7 @@ impl Running {
         let config = Config {
             listen: "127.0.0.1:0".parse().unwrap(),
             listen_web: web,
+            web_required: false,
             upstream,
             identity: Identity::load(dir.path()).unwrap(),
             timeouts,

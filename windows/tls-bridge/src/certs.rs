@@ -29,6 +29,10 @@ pub const CA_CERT: &str = "bridge-ca.pem";
 pub const CA_KEY: &str = "bridge-ca.key";
 pub const SERVER_CERT: &str = "bridge-server.pem";
 pub const SERVER_KEY: &str = "bridge-server.key";
+/// The name every CA the bridge makes carries (its subject's common name). Also how a CA of the
+/// bridge is recognised in another program's trusted roots when its own `bridge-ca.pem` cannot
+/// be read.
+pub const CA_COMMON_NAME: &str = "PRRO stand TLS bridge CA (local, cabinet.tax.gov.ua only)";
 /// Both certificates: from a day back (a client clock a little behind) for three years.
 const VALID_DAYS: i64 = 3 * 365;
 
@@ -60,8 +64,7 @@ fn common_name(text: &str) -> DistinguishedName {
 /// it (`pathLen 0`).
 pub fn new_ca(now: OffsetDateTime) -> Result<Ca, rcgen::Error> {
     let mut params = CertificateParams::new(Vec::<String>::new())?;
-    params.distinguished_name =
-        common_name("PRRO stand TLS bridge CA (local, cabinet.tax.gov.ua only)");
+    params.distinguished_name = common_name(CA_COMMON_NAME);
     params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
     params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
     params.name_constraints = Some(NameConstraints {

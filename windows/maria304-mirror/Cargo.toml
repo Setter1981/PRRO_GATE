@@ -1,0 +1,27 @@
+[package]
+name = "maria304-mirror"
+version = "0.1.0"
+edition = "2021"
+description = "Parallel-run rig for a Maria-304: replays what 1C sent the real device (recorded by windows/maria304-tap) against the local PRRO gateway on a TEST fiscal number, and compares"
+publish = false
+
+# A standalone package, deliberately NOT a member of the gateway workspace under rust/ (as
+# windows/webcheck-mirror): a test rig that speaks only the gateway's public HTTP ingress. It
+# links the emulator crate for its frame codec and its translator (`session::canonical`), without
+# that crate's `runtime` feature — no async runtime, no TLS stack.
+[workspace]
+
+[dependencies]
+maria304_driver = { path = "../../rust/maria304_driver", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# Plain HTTP to the gateway on the same PC; no TLS (as windows/webcheck-mirror).
+ureq = { version = "2.10", default-features = false }
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+# Default clippy lints only, with `-D warnings` in CI (as windows/webcheck-mirror).
