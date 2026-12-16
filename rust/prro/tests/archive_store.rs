@@ -1262,11 +1262,22 @@ async fn an_archive_in_a_directory_not_yet_made_is_created_there() {
         "[archive]\npath = \"{}\"\n",
         nested.display().to_string().replace('\\', "/")
     ));
-    main_pool(&env).await.close().await;
+    let main = main_pool(&env).await;
     let file = history().write(&env.root, "history.gz");
     let out = import_command(&env.config, &file, false).await;
     assert_eq!(out.code, 0, "{:#?}", out.lines);
     assert!(nested.exists(), "the archive is where it is configured");
+
+    // The import itself makes the directory (the command's lock beside the archive made it
+    // above, before the import ran).
+    let elsewhere = dir.path().join("other").join("place").join("b.db");
+    let report = import(Some(&main), &elsewhere, &file, &ImportOptions::new(false)).await;
+    assert!(
+        matches!(report.outcome, Outcome::Imported { added: 19, .. }),
+        "{:?}",
+        report.outcome
+    );
+    assert!(elsewhere.exists());
 }
 
 #[tokio::test]
