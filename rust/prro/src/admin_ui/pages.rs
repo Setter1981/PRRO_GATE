@@ -636,7 +636,7 @@ fn overview_row(v: &RegisterView, names: &HashMap<String, String>, now: DateTime
     let org = names_line(&v.cfg);
     let vat = v.cfg.vat_payer_inn.as_deref().unwrap_or("").trim();
     let mut out = format!(
-        "<tr><td class=\"reg\"><a class=\"reg-link\" href=\"/kasa/{f}\">Каса {f}</a>{test}</td>\
+        "<tr><td class=\"reg\"><a class=\"reg-link\" href=\"/kasa/{f}\">{f}</a>{test}</td>\
          <td class=\"org\" title=\"{org}\">{org}</td><td class=\"mono\">{}</td>\
          <td class=\"mono\">{}</td>",
         esc(v.cfg.tax_number.trim()),
@@ -1730,8 +1730,8 @@ mod tests {
         let names = HashMap::new();
         let row = overview_row(&view(Some(status(0, &[]))), &names, now);
         for part in [
-            "<tr><td class=\"reg\"><a class=\"reg-link\" href=\"/kasa/4000000001\">Каса \
-             4000000001</a> <span class=\"badge info\">тест</span></td><td class=\"org\" \
+            "<tr><td class=\"reg\"><a class=\"reg-link\" href=\"/kasa/4000000001\">4000000001</a> \
+             <span class=\"badge info\">тест</span></td><td class=\"org\" \
              title=\"ФОП Тест · Кіоск\">ФОП Тест · Кіоск</td><td class=\"mono\">12345678</td>\
              <td class=\"mono\"></td>",
             "<td><span class=\"badge ok\">онлайн</span></td>",
@@ -1861,7 +1861,7 @@ mod tests {
         let names = HashMap::new();
         let row = overview_row(&view(Some(status(0, &[]))), &names, now);
         assert!(
-            row.contains("Каса 4000000001</a> <span class=\"badge info\">тест</span></td>"),
+            row.contains(">4000000001</a> <span class=\"badge info\">тест</span></td>"),
             "{row}"
         );
         let mut prod = view(Some(status(0, &[])));
@@ -1869,7 +1869,7 @@ mod tests {
         let row = overview_row(&prod, &names, now);
         assert!(
             row.starts_with(
-                "<tr><td class=\"reg\"><a class=\"reg-link\" href=\"/kasa/4000000001\">Каса \
+                "<tr><td class=\"reg\"><a class=\"reg-link\" href=\"/kasa/4000000001\">\
                  4000000001</a></td><td class=\"org\""
             ),
             "{row}"

@@ -170,8 +170,8 @@ async fn overview_shows_two_registers_in_ukrainian_words() {
     assert_eq!(r.status, StatusCode::OK);
     let b = &r.body;
     // Register A — test, online, shift open by the named cashier (in the cell's title).
-    let a =
-        &b[b.find("Каса 4000000001").expect("card A")..b.find("Каса 4000000002").expect("card B")];
+    let (row_a, row_b) = ("href=\"/kasa/4000000001\"", "href=\"/kasa/4000000002\"");
+    let a = &b[b.find(row_a).expect("row A")..b.find(row_b).expect("row B")];
     assert!(
         a.contains("</a> <span class=\"badge info\">тест</span></td>"),
         "{a}"
@@ -198,9 +198,15 @@ async fn overview_shows_two_registers_in_ukrainian_words() {
     assert!(a.contains("0:00 з 168 год"), "{a}");
     assert!(a.contains("ключ не завантажено"), "{a}");
     // Register B — production (no «тест» mark), stopped, the reason as a sentence.
-    let bb = &b[b.find("Каса 4000000002").unwrap()..];
-    assert!(bb.starts_with("Каса 4000000002</a></td>"), "{bb}");
-    assert!(bb.contains("стоп — потрібна людина"), "{bb}");
+    let bb = &b[b.find(row_b).unwrap()..];
+    assert!(
+        bb.starts_with("href=\"/kasa/4000000002\">4000000002</a></td>"),
+        "{bb}"
+    );
+    assert!(
+        bb.contains("<td title=\"стоп — потрібна людина\"><span class=\"badge bad\">стоп</span></td>"),
+        "{bb}"
+    );
     assert!(
         bb.contains("<td><span class=\"badge neutral\">закрита</span>"),
         "{bb}"
