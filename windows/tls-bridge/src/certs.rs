@@ -97,6 +97,14 @@ pub fn files(dir: &Path) -> [PathBuf; 4] {
     [CA_CERT, CA_KEY, SERVER_CERT, SERVER_KEY].map(|name| dir.join(name))
 }
 
+/// How many of the four files are in `dir` (0 or 4 are whole states; anything else is not).
+pub fn keys_present(dir: &Path) -> usize {
+    files(dir)
+        .iter()
+        .filter(|path| path.symlink_metadata().is_ok())
+        .count()
+}
+
 /// `init --dir`: refuses if any of the four files exists (keys are never overwritten);
 /// otherwise generates the CA and the server certificate and writes the four files, keys
 /// first, each created new.
@@ -220,6 +228,7 @@ mod tests {
         assert!(before[2].starts_with(b"-----BEGIN CERTIFICATE-----"));
         assert!(before[3].starts_with(b"-----BEGIN PRIVATE KEY-----"));
 
+        assert_eq!(keys_present(dir.path()), 4);
         let refusal = init(dir.path()).expect_err("a second init must refuse");
         assert!(refusal.contains("already exists"), "{refusal}");
         let after: Vec<Vec<u8>> = written.files.iter().map(|p| fs::read(p).unwrap()).collect();
@@ -227,7 +236,9 @@ mod tests {
 
         // One file is enough to refuse: the other three are not written either.
         let partial = TempDir::new("init-partial");
+        assert_eq!(keys_present(partial.path()), 0);
         fs::write(partial.path().join(SERVER_KEY), b"precious").unwrap();
+        assert_eq!(keys_present(partial.path()), 1);
         assert!(init(partial.path()).is_err());
         assert_eq!(
             fs::read(partial.path().join(SERVER_KEY)).unwrap(),

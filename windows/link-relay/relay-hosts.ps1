@@ -12,7 +12,8 @@
   Both clear the DNS cache, so the change applies to NEW connections at once. A connection
   the gateway already holds keeps going where it went: restart the gateway after On or Off.
   Start link-relay BEFORE On: it resolves the real address once, at start, and refuses to
-  start while this line is in place.
+  start while this line is in place. (windows/tls-bridge needs no such order: it asks DNS past
+  the hosts file; as a service with --manage-hosts it writes and removes this same line itself.)
 
   Asks for Administrator rights itself and goes on in a window of its own that stays open.
   ASCII only, so Windows PowerShell 5.1 reads it right without a byte order mark.
