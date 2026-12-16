@@ -269,6 +269,10 @@ async fn imports_finds_and_exports_the_history() {
     };
     let exported = export_command(&env.config, REGISTER, day1.clone(), None, &out_dir).await;
     assert_eq!(exported.code, 0, "{:#?}", exported.lines);
+    assert_eq!(
+        exported.lines.last().map(String::as_str),
+        Some("exported 6 documents: 13 files")
+    );
     let files: Vec<PathBuf> = std::fs::read_dir(&out_dir)
         .unwrap()
         .map(|e| e.unwrap().path())
@@ -303,6 +307,125 @@ async fn imports_finds_and_exports_the_history() {
     assert_eq!(again.code, 73, "{:#?}", again.lines);
     assert!(again.lines[0].starts_with("REFUSED EXPORT_TARGET_EXISTS"));
     assert_eq!(std::fs::read_dir(&out_dir).unwrap().count(), 13);
+}
+
+#[tokio::test]
+async fn an_exported_file_is_named_by_register_time_kind_and_fiscal_number() {
+    let env = env();
+    main_pool(&env).await.close().await;
+    let mut records = history().records;
+    // A fiscal number with characters a file name keeps (letters, digits, `.`, `-`) and
+    // characters it does not (`:`, `+`).
+    records[1].fiscal_id = Some("TEST-1.2:3+x".into());
+    let file = Fixture::of(records).write(&env.root, "history.gz");
+    assert_eq!(import_command(&env.config, &file, false).await.code, 0);
+    let out_dir = env.root.join("export");
+    let one = Query::FiscalId("TEST-1.2:3+x".into());
+    let exported = export_command(&env.config, REGISTER, one, None, &out_dir).await;
+    assert_eq!(exported.code, 0, "{:#?}", exported.lines);
+    let mut names: Vec<String> = std::fs::read_dir(&out_dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    assert_eq!(
+        names,
+        vec![
+            "8000000001_20261102091000_SALE_TEST-1.2_3_x_d2.p7s".to_string(),
+            "8000000001_20261102091000_SALE_TEST-1.2_3_x_d2.xml".to_string(),
+        ]
+    );
+}
+
+/// The words of a dry run: the file, its format and its source program as shown — no control
+/// characters — and at most fifty gaps listed.
+#[tokio::test]
+async fn a_report_shows_the_file_its_format_and_the_first_fifty_gaps() {
+    let env = env();
+    let mut fixture = history();
+    fixture.header.source_program = "invented\u{1b}[31m program 3.1".into();
+    let file = fixture.write(&env.root, "shown.gz");
+    let out = import_command(&env.config, &file, true).await;
+    assert_eq!(out.code, 0, "{:#?}", out.lines);
+    let bytes = std::fs::read(&file).unwrap();
+    assert_eq!(
+        out.lines[..2],
+        [
+            format!(
+                "file: shown.gz ({} bytes, sha256 {})",
+                bytes.len(),
+                prro_archive_contract::sha256_hex(&bytes)
+            ),
+            "format: prro-archive/1 written by prro-archive-fixtures 1; source program: \
+             invented[31m program 3.1"
+                .to_string()
+        ]
+    );
+
+    // A sale every second dropped: each kept one names a document the file lacks.
+    let gaps_listed = |gaps: usize| {
+        let mut b = ChainBuilder::new(REGISTER, Some(BEFORE_THE_FILE));
+        b.shift_open("2026-11-02T08:00:00");
+        for i in 0..(2 * gaps) as u32 {
+            let at = format!("2026-11-02T{:02}:{:02}:00", 9 + i / 60, i % 60);
+            b.doc(Kind::Sale, &at, 100);
+        }
+        let kept: Vec<Record> = b.records.into_iter().step_by(2).collect();
+        let file = Fixture::of(kept).write(&env.root, &format!("gaps-{gaps}.gz"));
+        let config = env.config.clone();
+        async move {
+            let out = import_command(&config, &file, true).await;
+            assert_eq!(out.code, 0, "{:#?}", out.lines);
+            let gap_lines = out
+                .lines
+                .iter()
+                .filter(|l| l.starts_with("  gap at line "))
+                .count();
+            let more: Vec<String> = out
+                .lines
+                .iter()
+                .filter(|l| l.starts_with("  … "))
+                .cloned()
+                .collect();
+            (gap_lines, more)
+        }
+    };
+    assert_eq!(gaps_listed(50).await, (50, vec![]));
+    assert_eq!(
+        gaps_listed(51).await,
+        (50, vec!["  … 1 more gaps".to_string()])
+    );
+}
+
+#[tokio::test]
+async fn every_outcome_has_its_exit_code() {
+    let env = env();
+    // A file that cannot be read.
+    let out = import_command(&env.config, &env.root.join("absent.gz"), true).await;
+    assert_eq!(out.code, 66, "{:#?}", out.lines);
+    assert!(
+        out.lines
+            .last()
+            .unwrap()
+            .starts_with("result: REFUSED FILE_UNREADABLE"),
+        "{:#?}",
+        out.lines
+    );
+    // An import cut off: run it again to resume.
+    main_pool(&env).await.close().await;
+    let file = history().write(&env.root, "history.gz");
+    let mut cut = ImportOptions::new(false);
+    cut.batch_size = 5;
+    cut.stop_after_batches = Some(1);
+    let out = prro::archive::cli::import_command_with(&env.config, &file, cut).await;
+    assert_eq!(out.code, 75, "{:#?}", out.lines);
+    assert_eq!(
+        out.lines.last().map(String::as_str),
+        Some(
+            "result: INTERRUPTED — run 1 stopped after 5 documents; run the import again to \
+             resume"
+        )
+    );
 }
 
 #[tokio::test]
@@ -1491,6 +1614,22 @@ fn the_commands_through_the_binary() {
     assert!(stdout.contains("found 3 documents"), "{stdout}");
     assert_eq!(stdout.matches(" VOIDED ").count(), 1, "{stdout}");
 
+    // By fiscal number.
+    let id = history().records[1].fiscal_id.clone().unwrap();
+    let by_id = prro(&[
+        "admin",
+        "archive-find",
+        "--config",
+        config,
+        "--fn",
+        REGISTER,
+        "--fiscal-id",
+        &id,
+    ]);
+    assert!(by_id.status.success());
+    let stdout = String::from_utf8_lossy(&by_id.stdout);
+    assert!(stdout.contains("found 1 documents"), "{stdout}");
+
     // Neither a fiscal number nor a day: refused by the command line.
     let neither = prro(&[
         "admin",
@@ -1501,6 +1640,21 @@ fn the_commands_through_the_binary() {
         REGISTER,
     ]);
     assert!(!neither.status.success());
+    // Days the wrong way round: refused.
+    let backwards = prro(&[
+        "admin",
+        "archive-find",
+        "--config",
+        config,
+        "--fn",
+        REGISTER,
+        "--from",
+        "2026-11-04",
+        "--to",
+        "2026-11-02",
+    ]);
+    assert_eq!(backwards.status.code(), Some(64));
+    assert!(String::from_utf8_lossy(&backwards.stderr).contains("--from is after --to"));
 
     // restore-backup takes an archive snapshot alone (no --main needed) …
     let snapshot = snapshots(&env).pop().expect("the import's snapshot");
