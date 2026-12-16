@@ -185,15 +185,14 @@ mod tests {
 
     use crate::tests::TempDir;
 
+    /// `leaf` checked for `name` by rustls' WebPKI verifier, with `root` as the only root.
     fn verify(
-        roots: &[CertificateDer<'static>],
+        root: &CertificateDer<'static>,
         leaf: &CertificateDer<'static>,
         name: &str,
     ) -> Result<(), rustls::Error> {
         let mut store = RootCertStore::empty();
-        for root in roots {
-            store.add(root.clone()).unwrap();
-        }
+        store.add(root.clone()).unwrap();
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let verifier = WebPkiServerVerifier::builder_with_provider(Arc::new(store), provider)
             .build()
@@ -251,9 +250,9 @@ mod tests {
         init(dir.path()).unwrap();
         let ca = read_cert(&dir.path().join(CA_CERT));
         let leaf = read_cert(&dir.path().join(SERVER_CERT));
-        verify(&[ca.clone()], &leaf, UPSTREAM_NAME).expect("valid for cabinet.tax.gov.ua");
+        verify(&ca, &leaf, UPSTREAM_NAME).expect("valid for cabinet.tax.gov.ua");
         for other in ["prro.tax.gov.ua", "x.cabinet.tax.gov.ua", "localhost"] {
-            let error = verify(&[ca.clone()], &leaf, other).unwrap_err();
+            let error = verify(&ca, &leaf, other).unwrap_err();
             assert!(
                 format!("{error:?}").contains("NotValidForName"),
                 "{other}: {error:?}"
@@ -270,12 +269,12 @@ mod tests {
     fn the_ca_is_constrained_to_the_test_server_name() {
         let now = OffsetDateTime::now_utc();
         let ca = new_ca(now).unwrap();
-        let ca_der = ca.cert.der().clone();
+        let ca_der = ca.cert.der();
         let (inside, _) = new_server(&ca, UPSTREAM_NAME, now).unwrap();
-        verify(&[ca_der.clone()], inside.der(), UPSTREAM_NAME).expect("inside the constraint");
+        verify(ca_der, inside.der(), UPSTREAM_NAME).expect("inside the constraint");
         for outside in ["prro.tax.gov.ua", "evil.example"] {
             let (leaf, _) = new_server(&ca, outside, now).unwrap();
-            let error = verify(&[ca_der.clone()], leaf.der(), outside)
+            let error = verify(ca_der, leaf.der(), outside)
                 .expect_err("a certificate outside the name constraint was accepted");
             assert!(
                 format!("{error:?}").contains("NameConstraint"),

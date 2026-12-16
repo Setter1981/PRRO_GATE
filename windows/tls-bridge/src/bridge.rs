@@ -535,6 +535,9 @@ enum Carried {
     WriteFailed(String),
 }
 
+/// Which side an error is put down to: [`End::ClientError`] or [`End::ServerError`].
+type Blame = fn(String) -> End;
+
 /// Both directions until both have ended (or one failed, or the other did not follow an end
 /// within `grace`). Bytes are moved unchanged; only their count is kept.
 async fn pipe<C, S>(client: C, server: S, record: &mut Record, grace: Duration) -> End
@@ -551,7 +554,7 @@ where
         carried = &mut down => (false, carried),
     };
     // A failure reading a side is that side's; a failure writing it is the other side's.
-    let (first_side, other_side): (fn(String) -> End, fn(String) -> End) = if client_first {
+    let (first_side, other_side): (Blame, Blame) = if client_first {
         (End::ClientError, End::ServerError)
     } else {
         (End::ServerError, End::ClientError)

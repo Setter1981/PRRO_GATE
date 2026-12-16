@@ -87,7 +87,7 @@ pub fn refuse_trust_overrides(
 ) -> Result<(), String> {
     match TRUST_OVERRIDES
         .into_iter()
-        .find(|name| lookup(*name).is_some())
+        .find(|name| lookup(name).is_some())
     {
         Some(name) => Err(format!(
             "{name} is set: the bridge checks the test server's certificate against this \
