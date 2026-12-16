@@ -675,6 +675,10 @@ async fn a_known_key_lists_its_registers_and_the_register_is_added_with_its_cash
         !review.body.contains("name=\"cashier_inn\""),
         "the key says whose it is: nothing to retype"
     );
+    assert!(
+        !review.body.contains("prro admin"),
+        "no command names for a shop owner"
+    );
     assert_eq!(primary_buttons(&review.body), 1, "{}", review.body);
 
     let before = audit_rows(&s.main).await.len();
@@ -1633,4 +1637,96 @@ async fn the_old_flat_form_is_folded_on_the_entry_page_and_still_adds() {
         0,
         "the old form keeps no draft"
     );
+}
+
+/// A key file named by its path is held to the upload's limit: one byte over is refused with
+/// the size sentence and no draft is made; exactly at the limit it is read and judged by its
+/// content (here: not a key).
+#[tokio::test]
+async fn a_key_file_by_path_over_the_upload_limit_is_refused() {
+    let s = stand(CommandUrl::Stub).await;
+    let over = s.dir.path().join("over.jks");
+    std::fs::write(&over, vec![0u8; prro::admin_ui::MAX_KEY_BYTES + 1]).unwrap();
+    let at = s.dir.path().join("at.jks");
+    std::fs::write(&at, vec![0u8; prro::admin_ui::MAX_KEY_BYTES]).unwrap();
+    let first = |path: PathBuf| {
+        let stand = &s;
+        async move {
+            stand
+                .first(
+                    &[
+                        ("key", "new"),
+                        ("password", PASSWORD),
+                        ("fiscal_mode", "prod"),
+                        ("key_path", &path.display().to_string()),
+                    ],
+                    None,
+                )
+                .await
+        }
+    };
+    let r = first(over).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+    let text = visible_text(&r.body);
+    assert!(text.contains("Файл ключа завеликий"), "{text}");
+    assert_eq!(s.state.new_register_drafts(), 0, "nothing kept of it");
+
+    let r = first(at).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+    let text = visible_text(&r.body);
+    assert!(text.contains("Файл не схожий на ключ"), "{text}");
+    assert!(!text.contains("завеликий"), "at the limit: not too big");
+    assert!(s.requests().await.is_empty());
+}
+
+/// A PIN change and the PIN lockout end the session — and its drafts go with it, as on
+/// sign-out.
+#[tokio::test]
+async fn a_pin_change_and_the_pin_lockout_drop_the_sessions_drafts() {
+    let s = stand(CommandUrl::Stub).await;
+    let key = s.key_of("Олена Бойова").await;
+    s.first(&[("key", &key), ("fiscal_mode", "prod")], None)
+        .await;
+    assert_eq!(s.state.new_register_drafts(), 1);
+    let r = send(
+        &s.router,
+        post(
+            "/pin",
+            Some(&s.cookie),
+            &[
+                ("csrf", &s.csrf),
+                ("current", "2101"),
+                ("new", "583914"),
+                ("confirm", "583914"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(s.state.new_register_drafts(), 0, "a PIN change");
+
+    let s = stand(CommandUrl::Stub).await;
+    s.first(&[("key", &key), ("fiscal_mode", "prod")], None)
+        .await;
+    assert_eq!(s.state.new_register_drafts(), 1);
+    let mut last = StatusCode::OK;
+    for _ in 0..5 {
+        let r = send(
+            &s.router,
+            post(
+                "/pin",
+                Some(&s.cookie),
+                &[
+                    ("csrf", &s.csrf),
+                    ("current", "0000"),
+                    ("new", "583914"),
+                    ("confirm", "583914"),
+                ],
+            ),
+        )
+        .await;
+        last = r.status;
+    }
+    assert_eq!(last, StatusCode::TOO_MANY_REQUESTS, "locked");
+    assert_eq!(s.state.new_register_drafts(), 0, "the PIN lockout");
 }

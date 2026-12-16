@@ -372,7 +372,7 @@ impl AdminUiState {
                 started_at,
                 probe_timeout: crate::services::dps_probe::PROBE_TIMEOUT,
                 probes: std::sync::Mutex::new(diagnostics::Probes::default()),
-                drafts: Arc::new(new_register::Drafts::default()),
+                drafts: Arc::new(new_register::Drafts::new(clock.clone())),
                 main,
                 secure,
                 registry,

@@ -32,12 +32,15 @@
 //! **The draft and the secret.** What the screens chose lives in memory only, in a draft
 //! ([`Drafts`]) bound to the admin session that started it (by the hash of its CSRF token): at
 //! most [`MAX_DRAFTS`] at once (a new one drops the oldest), [`DRAFT_LIFETIME_MINUTES`] from its
-//! start, dropped on completion, on sign-out and on expiry (a timer wipes it even when no request
-//! comes), lost on a restart ("почніть спочатку"). Pages carry only its id. A NEW key's password
-//! and an uploaded key file stay in it in [`Zeroizing`] buffers until «Додати касу» — never on a
-//! page, in a log, an audit row or on disk; the file is written into the keys folder only then
-//! (and removed again if the cashier is refused). A known key's password stays where it is (the
-//! cashier's row).
+//! start, dropped on completion, when its session ends here (sign-out, a PIN change, the PIN
+//! lockout) and on expiry (a timer wipes it even when no request comes — re-armed when a draft is
+//! put back), lost on a restart ("почніть спочатку"). Pages carry only its id. A NEW key's
+//! password and an uploaded key file stay in it in [`Zeroizing`] buffers until «Додати касу» —
+//! never on a page, in a log, an audit row or on disk; the file is written into the keys folder
+//! only then (and removed again unless the cashier is registered — also when the request is
+//! dropped half-way, [`SavedUpload`]). A key file named by its path is held to an upload's size
+//! limit and read and opened outside the drafts lock. A known key's password stays where it is
+//! (the cashier's row).
 //!
 //! Nothing here touches the write path. Network I/O — the tax service through `dps_fill`'s
 //! client, the CA inside `register_operator` — is never inside a database transaction.
@@ -82,6 +85,7 @@ use crate::db::repositories::fiscal_number_config;
 use crate::runtime::bindings::KeyLoadFailure;
 use crate::runtime::clock_check::Verdict;
 use crate::runtime::coding::Coding;
+use crate::services::time_budget::Clock;
 use crate::transports::dps_cmd::{
     CmdOutcome, CommandApiAccess, CommandClientSettings, DpsCommandClient, HttpDpsCommandClient,
     NOT_SUPPORTED_IN_DEMO,
@@ -142,22 +146,25 @@ fn alive(started: DateTime<Utc>, now: DateTime<Utc>) -> bool {
 /// The pending "new register" drafts, in memory only.
 pub(super) struct Drafts {
     list: Mutex<Vec<Draft>>,
-    /// When a draft is wiped at the latest, in real time, whether or not a request comes.
+    /// The page's clock: what a draft put back is judged by ([`Self::put_back`]).
+    clock: Arc<dyn Clock>,
+    /// When a new draft is wiped at the latest, in real time, whether or not a request comes.
     sweep_after: std::time::Duration,
 }
 
-impl Default for Drafts {
-    fn default() -> Self {
-        Self::sweeping_after(std::time::Duration::from_secs(
-            60 * DRAFT_LIFETIME_MINUTES.unsigned_abs(),
-        ))
-    }
-}
-
 impl Drafts {
-    fn sweeping_after(sweep_after: std::time::Duration) -> Self {
+    /// The store of a page whose time is `clock`'s.
+    pub(super) fn new(clock: Arc<dyn Clock>) -> Self {
+        Self::sweeping_after(
+            clock,
+            std::time::Duration::from_secs(60 * DRAFT_LIFETIME_MINUTES.unsigned_abs()),
+        )
+    }
+
+    fn sweeping_after(clock: Arc<dyn Clock>, sweep_after: std::time::Duration) -> Self {
         Self {
             list: Mutex::new(Vec::new()),
+            clock,
             sweep_after,
         }
     }
@@ -201,17 +208,16 @@ impl Drafts {
                 chosen,
             });
         }
-        self.sweep_later(id.clone());
+        self.sweep_later(id.clone(), self.sweep_after);
         id
     }
 
-    /// Wipe draft `id` after [`Self::sweep_after`] even if no request comes.
-    fn sweep_later(self: &Arc<Self>, id: String) {
+    /// Wipe draft `id` `after` this long even if no request comes.
+    fn sweep_later(self: &Arc<Self>, id: String, after: std::time::Duration) {
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             return;
         };
         let store: Weak<Self> = Arc::downgrade(self);
-        let after = self.sweep_after;
         runtime.spawn(async move {
             tokio::time::sleep(after).await;
             if let Some(store) = store.upgrade() {
@@ -248,29 +254,39 @@ impl Drafts {
         })
     }
 
-    /// Put a taken draft back (nothing came of it) — unless it expired meanwhile.
-    pub(super) fn put_back(&self, taken: Taken, now: DateTime<Utc>) {
-        let mut list = self.lock();
-        list.retain(|d| alive(d.started, now));
-        if !alive(taken.started, now) {
-            return;
+    /// Put a taken draft back (nothing came of it). The request held it for a while (the
+    /// databases, the settings lock, the keys folder), so its age is judged by the clock NOW,
+    /// not by when the request began: an expired draft is dropped here — and wiped with it. One
+    /// still alive gets a sweep of its own for the time it has left: the sweep started with it
+    /// may have fired while it was out of the store, and found nothing.
+    pub(super) fn put_back(self: &Arc<Self>, taken: Taken) {
+        let now = self.clock.now_utc();
+        let left = taken.started + Duration::minutes(DRAFT_LIFETIME_MINUTES) - now;
+        let id = taken.id.clone();
+        {
+            let mut list = self.lock();
+            list.retain(|d| alive(d.started, now));
+            if !alive(taken.started, now) {
+                return;
+            }
+            while list.len() >= MAX_DRAFTS {
+                list.remove(0);
+            }
+            let at = list
+                .iter()
+                .position(|d| d.started > taken.started)
+                .unwrap_or(list.len());
+            list.insert(
+                at,
+                Draft {
+                    id: taken.id,
+                    owner: taken.owner,
+                    started: taken.started,
+                    chosen: taken.chosen,
+                },
+            );
         }
-        while list.len() >= MAX_DRAFTS {
-            list.remove(0);
-        }
-        let at = list
-            .iter()
-            .position(|d| d.started > taken.started)
-            .unwrap_or(list.len());
-        list.insert(
-            at,
-            Draft {
-                id: taken.id,
-                owner: taken.owner,
-                started: taken.started,
-                chosen: taken.chosen,
-            },
-        );
+        self.sweep_later(id, left.to_std().unwrap_or_default());
     }
 
     /// Drop every draft of `owner` (sign-out).
@@ -288,7 +304,7 @@ impl Drafts {
     }
 }
 
-/// Sign-out: the session's drafts go with it.
+/// A session ends (sign-out, a PIN change, the PIN lockout): its drafts go with it.
 pub(super) fn forget_session(st: &AdminUiState, sess: &Session) {
     st.inner.drafts.forget_owner(Owner::of(sess));
 }
@@ -550,21 +566,59 @@ impl Chosen {
         }
     }
 
-    /// The new key's signing session, opened again from what the draft holds — to sign a
-    /// question to the tax service. `Ok(None)`: the key has no certificate yet.
-    fn new_key_session(&self, keys_dir: &FsPath) -> Result<Option<SigningSession>, String> {
-        let Some(KeySource::New { file, password }) = self.key.as_ref().map(|k| &k.source) else {
-            return Ok(None);
-        };
-        match file {
-            NewKeyFile::Path(p) => {
-                let data = Zeroizing::new(std::fs::read(p).map_err(|_| file_not_found(p))?);
-                open_in_memory(FsPath::new(p), &data, password)
-            }
-            NewKeyFile::Upload { name, data } => {
-                open_in_memory(&keys_dir.join(name), data, password)
-            }
+    /// What the key is opened from to sign a question to the tax service — copied out of the
+    /// draft, so the key is read and opened outside the drafts lock ([`open_key_source`]).
+    fn key_source(&self, keys_dir: &FsPath) -> Result<KeyToAsk, String> {
+        match self.key.as_ref().map(|k| &k.source) {
+            Some(KeySource::Known(r)) => Ok(KeyToAsk::Known(r.row_id)),
+            Some(KeySource::New {
+                file: NewKeyFile::Path(path),
+                password,
+            }) => Ok(KeyToAsk::Path {
+                path: path.clone(),
+                password: password.clone(),
+            }),
+            Some(KeySource::New {
+                file: NewKeyFile::Upload { name, data },
+                password,
+            }) => Ok(KeyToAsk::Upload {
+                cer_base: keys_dir.join(name),
+                data: data.clone(),
+                password: password.clone(),
+            }),
+            None => Err("Оберіть ключ касира.".to_string()),
         }
+    }
+}
+
+/// A draft's key as copied out of it to ask the tax service with (the secrets in [`Zeroizing`]
+/// copies, wiped when dropped).
+enum KeyToAsk {
+    Known(i64),
+    Path {
+        path: String,
+        password: Zeroizing<Vec<u8>>,
+    },
+    Upload {
+        cer_base: PathBuf,
+        data: Zeroizing<Vec<u8>>,
+        password: Zeroizing<Vec<u8>>,
+    },
+}
+
+/// Open what [`Chosen::key_source`] copied out — no lock held.
+fn open_key_source(source: KeyToAsk) -> Result<AskWith, String> {
+    match source {
+        KeyToAsk::Known(row_id) => Ok(AskWith::Known(row_id)),
+        KeyToAsk::Path { path, password } => {
+            let data = read_key_file(&path)?;
+            open_in_memory(FsPath::new(&path), &data, &password).map(AskWith::New)
+        }
+        KeyToAsk::Upload {
+            cer_base,
+            data,
+            password,
+        } => open_in_memory(&cer_base, &data, &password).map(AskWith::New),
     }
 }
 
@@ -663,6 +717,39 @@ fn open_in_memory(
         })
 }
 
+/// The sentence of a key file larger than any key (an upload's or one named by its path).
+fn too_big_text() -> String {
+    format!(
+        "Файл ключа завеликий: ключ займає кілька кілобайтів, а прийнято не більше {} КіБ. \
+         Перевірте, що обрано саме файл ключа.",
+        MAX_KEY_BYTES / 1024
+    )
+}
+
+const NOT_A_KEY: &str = "Файл не схожий на ключ, який шлюз уміє відкрити (JKS, PFX, ZS2, Key-6).";
+
+/// A key file named by its path on this computer, checked the way an upload is: its size first,
+/// from the file system — a file larger than [`MAX_KEY_BYTES`] is refused and not read — then
+/// at most that much read, then the container format.
+fn read_key_file(path: &str) -> Result<Zeroizing<Vec<u8>>, String> {
+    use std::io::Read;
+    let limit = u64::try_from(MAX_KEY_BYTES).unwrap_or(u64::MAX);
+    let size = std::fs::metadata(path)
+        .map_err(|_| file_not_found(path))?
+        .len();
+    if size > limit {
+        return Err(too_big_text());
+    }
+    let mut data = Zeroizing::new(Vec::with_capacity(MAX_KEY_BYTES));
+    std::fs::File::open(path)
+        .and_then(|f| f.take(limit).read_to_end(&mut data))
+        .map_err(|_| file_not_found(path))?;
+    if prro_crypto::interop::prro::containers::detect_format(&data).is_none() {
+        return Err(NOT_A_KEY.to_string());
+    }
+    Ok(data)
+}
+
 /// A new key from the first screen: an uploaded file (the checks of "Додати касира") or a path,
 /// opened and its certificate checked. Nothing is written.
 fn open_new(
@@ -677,17 +764,10 @@ fn open_new(
             let name =
                 upload_name(p.filename.as_deref().unwrap_or_default()).map_err(str::to_string)?;
             if p.data.len() > MAX_KEY_BYTES {
-                return Err(format!(
-                    "Файл ключа завеликий: ключ займає кілька кілобайтів, а прийнято не більше {} \
-                     КіБ. Перевірте, що обрано саме файл ключа.",
-                    MAX_KEY_BYTES / 1024
-                ));
+                return Err(too_big_text());
             }
             if prro_crypto::interop::prro::containers::detect_format(&p.data).is_none() {
-                return Err(
-                    "Файл не схожий на ключ, який шлюз уміє відкрити (JKS, PFX, ZS2, Key-6)."
-                        .to_string(),
-                );
+                return Err(NOT_A_KEY.to_string());
             }
             let base = keys_dir.join(&name);
             if base.exists() {
@@ -706,8 +786,7 @@ fn open_new(
             )
         }
         None => {
-            let data =
-                Zeroizing::new(std::fs::read(key_path).map_err(|_| file_not_found(key_path))?);
+            let data = read_key_file(key_path)?;
             let session = open_in_memory(FsPath::new(key_path), &data, &password)?;
             (NewKeyFile::Path(key_path.to_string()), session)
         }
@@ -879,13 +958,12 @@ fn ask_with_draft(
     now: DateTime<Utc>,
     keys_dir: &FsPath,
 ) -> Result<Result<AskWith, String>, Lost> {
-    st.inner.drafts.with(id, owner, now, |c| {
-        match c.key.as_ref().map(|k| &k.source) {
-            Some(KeySource::Known(r)) => Ok(AskWith::Known(r.row_id)),
-            Some(KeySource::New { .. }) => c.new_key_session(keys_dir).map(AskWith::New),
-            None => Err("Оберіть ключ касира.".to_string()),
-        }
-    })
+    // Copied out under the lock; read and opened after it is released.
+    let source = st
+        .inner
+        .drafts
+        .with(id, owner, now, |c| c.key_source(keys_dir))?;
+    Ok(source.and_then(open_key_source))
 }
 
 async fn in_gateway(st: &AdminUiState, fiscal_number: &str) -> Result<bool, String> {
@@ -2228,9 +2306,7 @@ fn review_screen(
          <div class=\"field\"><label for=\"nk-max\">Скільки кодів просити (0 — як у шлюзі)</label>\
          <input id=\"nk-max\" name=\"max_offline_codes\" inputmode=\"numeric\" value=\"{max}\">\
          </div></div></details>\
-         <div class=\"flow-actions\"><button type=\"submit\">Додати касу</button></div>\
-         <p class=\"small\">Касу буде додано так само, як командою prro admin add-fn, а касира — \
-         як prro admin add-operator.</p></form>",
+         <div class=\"flow-actions\"><button type=\"submit\">Додати касу</button></div></form>",
         hidden = hidden_fields(sess, id),
         t = checked(mode == Some(FiscalMode::Test)),
         p = checked(mode == Some(FiscalMode::Prod)),
@@ -2293,14 +2369,14 @@ pub(super) async fn add_post(
     let view = taken.chosen.view();
     let reach = reachable(&view);
     let (Some(key), Some(reg), 3) = (view.key.clone(), view.register.clone(), reach) else {
-        st.inner.drafts.put_back(taken, now);
+        st.inner.drafts.put_back(taken);
         return to_step(reach, &id);
     };
     let typed = ReviewForm::typed(&form);
     macro_rules! refuse {
         ($m:expr, $missing:expr) => {{
             let m: &str = $m;
-            st.inner.drafts.put_back(taken, now);
+            st.inner.drafts.put_back(taken);
             let body = review_screen(
                 &sess,
                 &id,
@@ -2372,7 +2448,7 @@ pub(super) async fn add_post(
             let keys = match dps_fill::known_keys(&st.inner.secure).await {
                 Ok(keys) => keys,
                 Err(e) => {
-                    st.inner.drafts.put_back(taken, now);
+                    st.inner.drafts.put_back(taken);
                     return internal_error("operators", &e);
                 }
             };
@@ -2393,14 +2469,16 @@ pub(super) async fn add_post(
         Ok(c) => c,
         Err(m) => refuse!(&m, &[]),
     };
-    // An uploaded key goes into the keys folder first: refused there, nothing is added.
+    // An uploaded key goes into the keys folder first: refused there, nothing is added. From
+    // here until the cashier is registered the file is removed again on every way out — a
+    // refusal, an error, or the request dropped half-way ([`SavedUpload`]).
     let saving = taken
         .chosen
         .upload()
         .map(|(name, data)| save_upload(&s.keys_dir, name, data));
-    let saved: Option<PathBuf> = match saving {
+    let saved: Option<SavedUpload> = match saving {
         None => None,
-        Some(Ok(path)) => Some(path),
+        Some(Ok(path)) => Some(SavedUpload::new(path)),
         Some(Err(m)) => {
             drop(changing);
             refuse!(&m, &[])
@@ -2408,7 +2486,7 @@ pub(super) async fn add_post(
     };
     let typed_path = taken.chosen.typed_path();
     let key_path = match (&saved, &known, typed_path) {
-        (Some(p), _, _) => p.display().to_string(),
+        (Some(upload), _, _) => upload.path.display().to_string(),
         (None, Some((p, _)), _) => p.clone(),
         (None, None, Some(p)) => p,
         (None, None, None) => {
@@ -2418,9 +2496,7 @@ pub(super) async fn add_post(
     };
     if let Err(e) = cfg::add_fn_by(&st.inner.main, &st.inner.secure, &new, Some(AUDIT_ACTOR)).await
     {
-        if let Some(p) = &saved {
-            let _ = std::fs::remove_file(p);
-        }
+        drop(saved);
         drop(changing);
         refuse!(&cfg_error_text(&e), &[]);
     }
@@ -2431,12 +2507,7 @@ pub(super) async fn add_post(
         (None, None) => Zeroizing::new(Vec::new()),
     };
     drop(taken);
-    // The certificate the CA would be asked for is kept beside the key: if it is not there
-    // yet and the cashier is not registered, a fetched one goes with the upload.
-    let cer_before = saved
-        .as_ref()
-        .and_then(|k| key_file::certificate_path(k))
-        .filter(|c| !c.exists());
+    let stored = saved.is_some();
     let result = register_operator(
         &st.inner.main,
         &st.inner.secure,
@@ -2453,13 +2524,9 @@ pub(super) async fn add_post(
         Some(AUDIT_ACTOR),
     )
     .await;
-    if result.is_err() {
-        if let Some(path) = &saved {
-            let _ = std::fs::remove_file(path);
-            if let Some(cer) = &cer_before {
-                let _ = std::fs::remove_file(cer);
-            }
-        }
+    // Registered: the key file stays. Refused: dropped here, the guard takes it out again.
+    if let (Ok(_), Some(upload)) = (&result, saved) {
+        upload.keep();
     }
     drop(changing);
     let added = Added {
@@ -2467,9 +2534,46 @@ pub(super) async fn add_post(
         mode: new.fiscal_mode,
         cashier_name: &typed.cashier_name,
         cashier_inn: &cashier_inn,
-        stored: saved.is_some(),
+        stored,
     };
     added_page(&st, &sess, s, &added, &result, now).await
+}
+
+/// A key file «Додати касу» has just written into the keys folder. Until [`Self::keep`] it is
+/// removed again when dropped — on a refusal, an error, or the request itself dropped half-way
+/// (the browser gone while the CA is asked) — together with a certificate `register_operator`
+/// may have fetched and saved beside it (one that was not there when the key was written).
+struct SavedUpload {
+    path: PathBuf,
+    cer: Option<PathBuf>,
+    keep: bool,
+}
+
+impl SavedUpload {
+    fn new(path: PathBuf) -> Self {
+        let cer = key_file::certificate_path(&path).filter(|c| !c.exists());
+        Self {
+            path,
+            cer,
+            keep: false,
+        }
+    }
+
+    /// The cashier is registered: the file (and a certificate fetched beside it) stays.
+    fn keep(mut self) {
+        self.keep = true;
+    }
+}
+
+impl Drop for SavedUpload {
+    fn drop(&mut self) {
+        if !self.keep {
+            let _ = std::fs::remove_file(&self.path);
+            if let Some(cer) = &self.cer {
+                let _ = std::fs::remove_file(cer);
+            }
+        }
+    }
 }
 
 struct Added<'a> {
@@ -2575,8 +2679,29 @@ mod tests {
         Utc.with_ymd_and_hms(2026, 12, 1, 10, 0, 0).unwrap()
     }
 
+    /// A clock the test sets (to the millisecond).
+    struct At(std::sync::Mutex<DateTime<Utc>>);
+
+    impl At {
+        fn set(&self, t: DateTime<Utc>) {
+            *self.0.lock().unwrap() = t;
+        }
+    }
+
+    impl Clock for At {
+        fn now_utc(&self) -> DateTime<Utc> {
+            *self.0.lock().unwrap()
+        }
+    }
+
+    /// A store whose clock reads `t` until set otherwise.
+    fn store_at(t: DateTime<Utc>) -> (Arc<Drafts>, Arc<At>) {
+        let clock = Arc::new(At(std::sync::Mutex::new(t)));
+        (Arc::new(Drafts::new(clock.clone())), clock)
+    }
+
     fn store() -> Arc<Drafts> {
-        Arc::new(Drafts::default())
+        store_at(t0()).0
     }
 
     const A: Owner = Owner([1; 32]);
@@ -2651,33 +2776,114 @@ mod tests {
     }
 
     /// A draft taken out is gone from the store; put back, it is there again in its place — but
-    /// not one that expired meanwhile.
+    /// not one that expired meanwhile (by the store's clock when it is put back).
     #[test]
     fn a_taken_draft_comes_back_unless_it_expired() {
-        let s = store();
+        let (s, clock) = store_at(t0());
         let first = s.create(A, t0(), Chosen::default());
         let second = s.create(A, t0() + Duration::seconds(1), Chosen::default());
         let taken = s.take(&first, A, t0()).unwrap();
         assert_eq!(s.ids(), vec![second.clone()]);
-        s.put_back(taken, t0());
+        s.put_back(taken);
         assert_eq!(s.ids(), vec![first.clone(), second.clone()]);
         let taken = s.take(&first, A, t0()).unwrap();
+        clock.set(t0() + Duration::minutes(DRAFT_LIFETIME_MINUTES) + Duration::seconds(1));
+        s.put_back(taken);
+        assert_eq!(s.ids(), vec![second], "the expired one is not put back");
+    }
+
+    /// A draft whose deadline passed while it was out of the store (the request held it) is
+    /// judged by the clock at the moment it is put back — not by when the request began — and
+    /// does not come back.
+    #[test]
+    fn a_draft_that_expired_while_taken_out_does_not_come_back() {
+        let (s, clock) = store_at(t0());
+        let first = s.create(A, t0(), Chosen::default());
+        let second = s.create(A, t0() + Duration::seconds(1), Chosen::default());
+        let taken = s.take(&first, A, t0()).unwrap();
         // One second past the first draft's end — the second, a second younger, still lives.
-        s.put_back(
-            taken,
-            t0() + Duration::minutes(DRAFT_LIFETIME_MINUTES) + Duration::seconds(1),
-        );
+        clock.set(t0() + Duration::minutes(DRAFT_LIFETIME_MINUTES) + Duration::seconds(1));
+        s.put_back(taken);
         assert_eq!(s.ids(), vec![second], "the expired one is not put back");
     }
 
     /// The timer wipes a draft even when no request comes.
     #[tokio::test]
     async fn the_timer_wipes_a_draft_without_a_request() {
-        let s = Arc::new(Drafts::sweeping_after(std::time::Duration::from_millis(30)));
+        let clock: Arc<dyn Clock> = Arc::new(At(std::sync::Mutex::new(t0())));
+        let s = Arc::new(Drafts::sweeping_after(
+            clock,
+            std::time::Duration::from_millis(30),
+        ));
         s.create(A, t0(), Chosen::default());
         assert_eq!(s.count(), 1);
         tokio::time::sleep(std::time::Duration::from_millis(400)).await;
         assert_eq!(s.count(), 0);
+    }
+
+    /// A draft put back gets a sweep of its own, at its deadline: the sweep started with it may
+    /// have fired while it was taken out (here it is still 15 minutes away, so only the new one
+    /// can wipe it).
+    #[tokio::test]
+    async fn a_draft_put_back_is_swept_at_its_own_deadline() {
+        let deadline = t0() + Duration::minutes(DRAFT_LIFETIME_MINUTES);
+        let (s, _clock) = store_at(deadline - Duration::milliseconds(50));
+        let id = s.create(A, t0(), Chosen::default());
+        let taken = s.take(&id, A, t0()).unwrap();
+        s.put_back(taken);
+        assert_eq!(s.ids(), vec![id], "still alive: put back");
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        assert_eq!(s.count(), 0, "wiped at its deadline");
+    }
+
+    /// A key file written by «Додати касу» is removed again when its guard is dropped without
+    /// being kept — with a certificate saved beside it afterwards; kept, both stay.
+    #[test]
+    fn an_uploaded_key_file_goes_unless_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = dir.path().join("kasyr.jks");
+        let cer = dir.path().join("kasyr.cer");
+        std::fs::write(&key, b"KEY").unwrap();
+        let guard = SavedUpload::new(key.clone());
+        std::fs::write(&cer, b"CERT").unwrap();
+        drop(guard);
+        assert!(!key.exists() && !cer.exists(), "dropped: both removed");
+
+        std::fs::write(&key, b"KEY").unwrap();
+        let guard = SavedUpload::new(key.clone());
+        std::fs::write(&cer, b"CERT").unwrap();
+        guard.keep();
+        assert!(key.exists() && cer.exists(), "kept: both stay");
+
+        // A certificate that was there before the key was written is not the guard's.
+        std::fs::remove_file(&key).unwrap();
+        std::fs::write(&key, b"KEY").unwrap();
+        drop(SavedUpload::new(key.clone()));
+        assert!(!key.exists() && cer.exists(), "an older certificate stays");
+    }
+
+    /// A key file named by its path is held to the upload's limit: one byte over is refused
+    /// with the size sentence (the file is not read); exactly at it, it is read and judged by
+    /// its content.
+    #[test]
+    fn a_key_file_by_path_is_held_to_the_upload_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let over = dir.path().join("over.jks");
+        std::fs::write(&over, vec![0u8; MAX_KEY_BYTES + 1]).unwrap();
+        let over = over.display().to_string();
+        assert_eq!(read_key_file(&over).err(), Some(too_big_text()));
+        let at = dir.path().join("at.jks");
+        std::fs::write(&at, vec![0u8; MAX_KEY_BYTES]).unwrap();
+        assert_eq!(
+            read_key_file(&at.display().to_string()).err().as_deref(),
+            Some(NOT_A_KEY),
+            "at the limit: read, then refused for what it is"
+        );
+        let missing = dir.path().join("none.jks").display().to_string();
+        assert_eq!(
+            read_key_file(&missing).err(),
+            Some(file_not_found(&missing))
+        );
     }
 
     impl Drafts {

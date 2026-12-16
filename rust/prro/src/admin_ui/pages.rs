@@ -1281,6 +1281,7 @@ pub(super) async fn pin_post(
         Err(e) => internal_error("pin_check", &e),
         Ok(CheckOutcome::Locked { until }) => {
             // Guessing the current PIN from a signed-in session ends every session.
+            super::new_register::forget_session(&st, &sess);
             st.inner
                 .sessions
                 .remove_subject(UiRole::Admin, ADMIN_SUBJECT);
@@ -1313,6 +1314,7 @@ pub(super) async fn pin_post(
                 return internal_error("pin_change", &e);
             }
             // A new PIN ends every other session; this browser gets a fresh one.
+            super::new_register::forget_session(&st, &sess);
             st.inner
                 .sessions
                 .remove_subject(UiRole::Admin, ADMIN_SUBJECT);
