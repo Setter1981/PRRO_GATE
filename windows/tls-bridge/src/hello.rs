@@ -415,9 +415,31 @@ mod tests {
         );
         let hello = hello_of(&wire);
         assert!(!hello.offers_tls13(), "{hello:?}");
-        assert_eq!(hello.supported_versions, None);
+        // rustls lists 1.2 alone; an older library sends no list at all (`handmade` below).
+        assert_eq!(hello.supported_versions, Some(vec![0x0303]));
         assert_eq!(hello.max_offered(), 0x0303);
         assert_eq!(version_name(hello.max_offered()), "TLS1.2");
+        assert_eq!(hello.alpn, vec![b"grpc-exp".to_vec(), b"h2".to_vec()]);
+    }
+
+    /// What a library whose maximum is TLS 1.2 sends: SNI and ALPN, no `supported_versions`.
+    #[test]
+    fn a_tls12_hello_without_supported_versions() {
+        let name = b"cabinet.tax.gov.ua";
+        let mut sni = u16::try_from(name.len() + 3).unwrap().to_be_bytes().to_vec();
+        sni.push(SNI_HOST_NAME);
+        sni.extend_from_slice(&u16::try_from(name.len()).unwrap().to_be_bytes());
+        sni.extend_from_slice(name);
+        let mut alpn = vec![0, 12, 8];
+        alpn.extend_from_slice(b"grpc-exp");
+        alpn.push(2);
+        alpn.extend_from_slice(b"h2");
+        let wire = handmade(0x0303, &[(EXT_SERVER_NAME, sni), (EXT_ALPN, alpn)]);
+        let hello = hello_of(&wire);
+        assert_eq!(hello.supported_versions, None);
+        assert!(!hello.offers_tls13());
+        assert_eq!(version_name(hello.max_offered()), "TLS1.2");
+        assert_eq!(hello.server_name.as_deref(), Some("cabinet.tax.gov.ua"));
         assert_eq!(hello.alpn, vec![b"grpc-exp".to_vec(), b"h2".to_vec()]);
     }
 

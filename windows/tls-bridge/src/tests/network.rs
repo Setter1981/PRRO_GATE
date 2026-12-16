@@ -270,9 +270,9 @@ async fn a_client_hello_in_many_tcp_segments_is_routed_right() {
         .expect("TLS 1.2 handshake in small segments");
     assert_eq!(tls.get_ref().1.peer_certificates().unwrap(), [bridge.bridge_cert()]);
     stub.next_session().await;
+    drop(tls); // the line is written when the connection ends
     let line = bridge.line_with("conn 1 ").await;
     assert!(line.contains(" conn 1 bridge "), "{line}");
-    drop(tls);
 
     let trickle = Trickle::new(tcp(bridge.addr).await, 4096, 16, gap);
     let config = client(TLS13_ONLY, ca.roots(), &[b"h2"]);
