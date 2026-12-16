@@ -447,10 +447,7 @@ mod tests {
             None
         );
         // Two sales, two returns: free.
-        assert_eq!(
-            held(vec![sold(1), sold(2), returned(3), returned(4)]),
-            None
-        );
+        assert_eq!(held(vec![sold(1), sold(2), returned(3), returned(4)]), None);
         // Two sales, no return: two holders, the newest named.
         assert_eq!(held(vec![sold(1), sold(2)]), Some((2, 2)));
         // A return not yet issued (online, still SENDING) gives nothing back.
@@ -461,11 +458,17 @@ mod tests {
         // RELEASED / SEEDED always count.
         assert_eq!(held(vec![sold(1), bare(2, "RELEASED")]), None);
         assert_eq!(held(vec![bare(1, "SEEDED")]), Some((1, 1)));
-        assert_eq!(held(vec![bare(1, "RELEASED"), bare(2, "SEEDED")]), Some((2, 1)));
+        assert_eq!(
+            held(vec![bare(1, "RELEASED"), bare(2, "SEEDED")]),
+            Some((2, 1))
+        );
         // An unknown kind or state is an error, never a guess.
         assert!(walk(vec![bare(1, "LOST")]).is_err());
         assert!(walk(vec![doc(1, "SOLD", "NOPE", false, false)]).is_err());
-        assert!(walk(vec![bare(1, "SOLD")]).is_err(), "a SOLD mark without its document");
+        assert!(
+            walk(vec![bare(1, "SOLD")]).is_err(),
+            "a SOLD mark without its document"
+        );
     }
 
     #[test]
@@ -502,13 +505,21 @@ mod tests {
     /// A NUL or any other control character makes a stamp unkeepable (the CHECK refuses it).
     #[test]
     fn a_stamp_with_a_control_character_is_not_kept() {
-        for bad in ["AB\u{0}CD", "AB\tCD", "AB\u{1f}CD", "AB\u{7f}CD", "AB\u{85}CD"] {
+        for bad in [
+            "AB\u{0}CD",
+            "AB\tCD",
+            "AB\u{1f}CD",
+            "AB\u{7f}CD",
+            "AB\u{85}CD",
+        ] {
             assert!(!markable(bad), "{bad:?}");
         }
         for good in ["ABCD000001", "Ж", "A B", "АБВГ123456"] {
             assert!(markable(good), "{good:?}");
         }
-        let p = stamps_of_payload(r#"{"items":[{"excise_stamps":["AB\u0000CD","AB\tCD","ABCD000001"]}]}"#);
+        let p = stamps_of_payload(
+            r#"{"items":[{"excise_stamps":["AB\u0000CD","AB\tCD","ABCD000001"]}]}"#,
+        );
         assert_eq!(p.stamps, ["ABCD000001"]);
         assert_eq!(p.unreadable.len(), 2, "{:?}", p.unreadable);
     }

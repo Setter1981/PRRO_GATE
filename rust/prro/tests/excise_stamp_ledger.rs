@@ -889,10 +889,14 @@ async fn a_sale_never_issued_does_not_hold_and_one_that_may_still_be_does() {
     let parked = g.sell(A, &[S3]).await;
     g.leave_in(&parked, "ERROR_RETRYABLE").await;
     // Rejected before SENT (online), for real: never a receipt.
-    g.tax.script.lock().unwrap().push_back(Err(DpsError::Server {
-        code: -2,
-        message: "ERROR_CHECK".into(),
-    }));
+    g.tax
+        .script
+        .lock()
+        .unwrap()
+        .push_back(Err(DpsError::Server {
+            code: -2,
+            message: "ERROR_CHECK".into(),
+        }));
     let (rejected, answer) = g.sell_refused(A, &[S1]).await;
     assert!(
         matches!(answer, Err(FiscalError::DpsRejected { .. })),
@@ -926,7 +930,11 @@ async fn a_return_not_issued_gives_nothing_back() {
     let sale = g.sell(A, &[S1]).await;
     let sale_mark = marks_of(g.db(), &sale).await[0].0;
     let back = g.take_back(A, &[S1]).await;
-    assert_eq!(holder_mark(g.db(), FiscalMode::Test, S1).await, None, "issued: free");
+    assert_eq!(
+        holder_mark(g.db(), FiscalMode::Test, S1).await,
+        None,
+        "issued: free"
+    );
     for state in ["SENDING", "ERROR_RETRYABLE", "REJECTED"] {
         g.leave_unissued(&back, state).await;
         let by = holder(g.db(), FiscalMode::Test, S1)
@@ -952,7 +960,11 @@ async fn two_sales_and_one_return_leave_the_stamp_held() {
     assert_eq!((by.mark_id, by.holders), (resale_mark, 1));
     g.sell(A, &[S1]).await;
     let obs = observations(g.db()).await;
-    assert_eq!(obs.len(), 2, "B's resale and A's sale after the return: {obs:#?}");
+    assert_eq!(
+        obs.len(),
+        2,
+        "B's resale and A's sale after the return: {obs:#?}"
+    );
     assert_eq!(obs[1]["stamps"][0]["earlier_mark_id"], resale_mark);
     assert_eq!(obs[1]["stamps"][0]["earlier_holders"], 1);
     prro::db::invariant_scan::assert_clean(g.db()).await;
@@ -966,7 +978,10 @@ async fn a_return_before_any_sale_releases_nothing() {
     g.sell(A, &[]).await; // cash in the drawer for the return
     g.take_back(A, &[S2]).await;
     let first = g.sell(B, &[S2]).await;
-    assert!(observations(g.db()).await.is_empty(), "the first sale is not a resale");
+    assert!(
+        observations(g.db()).await.is_empty(),
+        "the first sale is not a resale"
+    );
     g.sell(A, &[S2]).await;
     let obs = observations(g.db()).await;
     assert_eq!(obs.len(), 1, "the second sale is: {obs:#?}");
@@ -1360,22 +1375,21 @@ async fn a_transaction_the_ledger_cannot_survive_commits_nothing_of_the_receipt(
         other => panic!("{other:?}"),
     };
     let command = build_canonical(&row).expect("the command");
-    let acquired = stage_acquire::run(
-        g.db(),
-        g.app.db_secure(),
-        DRIVER,
-        row.request_id,
-        command,
-    )
-    .await;
+    let acquired =
+        stage_acquire::run(g.db(), g.app.db_secure(), DRIVER, row.request_id, command).await;
     assert!(acquired.is_err(), "the acquire step fails: {acquired:?}");
-    let docs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM fiscal_documents WHERE request_id = ?")
-        .bind(&row.request_id[..])
-        .fetch_one(g.db())
-        .await
-        .unwrap();
+    let docs: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM fiscal_documents WHERE request_id = ?")
+            .bind(&row.request_id[..])
+            .fetch_one(g.db())
+            .await
+            .unwrap();
     assert_eq!(docs, 0, "no document");
-    assert_eq!(next_lnd(g.db().clone()).await, lnd_before, "no local number");
+    assert_eq!(
+        next_lnd(g.db().clone()).await,
+        lnd_before,
+        "no local number"
+    );
     let status: String =
         sqlx::query_scalar("SELECT status FROM ingress_inbox WHERE request_id = ?")
             .bind(&row.request_id[..])
@@ -1434,7 +1448,10 @@ async fn a_resumed_lease_neither_marks_nor_observes_again() {
     )
     .await
     .unwrap();
-    assert!(matches!(first, WorkerProcessResult::Proceed(_)), "{first:?}");
+    assert!(
+        matches!(first, WorkerProcessResult::Proceed(_)),
+        "{first:?}"
+    );
     let marks = marks_of(g.db(), &row.request_id).await;
     assert_eq!(marks.len(), 2);
     assert_eq!(observations(g.db()).await.len(), 1);
@@ -1454,8 +1471,15 @@ async fn a_resumed_lease_neither_marks_nor_observes_again() {
     )
     .await
     .unwrap();
-    assert!(matches!(again, WorkerProcessResult::Resumed(_)), "{again:?}");
-    assert_eq!(marks_of(g.db(), &row.request_id).await, marks, "marks unchanged");
+    assert!(
+        matches!(again, WorkerProcessResult::Resumed(_)),
+        "{again:?}"
+    );
+    assert_eq!(
+        marks_of(g.db(), &row.request_id).await,
+        marks,
+        "marks unchanged"
+    );
     assert_eq!(observations(g.db()).await.len(), 1, "no second observation");
 
     // And through the write path to the end.
@@ -1464,7 +1488,10 @@ async fn a_resumed_lease_neither_marks_nor_observes_again() {
         .execute(g.db())
         .await
         .unwrap();
-    let done = g.wp.fiscalize(&row).await.expect("the resumed receipt is issued");
+    let done =
+        g.wp.fiscalize(&row)
+            .await
+            .expect("the resumed receipt is issued");
     assert_eq!(done.document_state, DocState::Ack);
     assert_eq!(marks_of(g.db(), &row.request_id).await, marks);
     assert_eq!(observations(g.db()).await.len(), 1);
