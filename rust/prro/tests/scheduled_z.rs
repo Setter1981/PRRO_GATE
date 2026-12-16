@@ -171,6 +171,69 @@ async fn the_scheduled_z_closes_the_shift_at_its_time_and_not_before() {
     assert_eq!(docs_of(s.db(), "Z_REPORT").await, 1);
 }
 
+/// The settings page's folded Z line and its note say whether the schedule is on: "щодня о …"
+/// while it is, "Зараз вимкнено." once it is turned off — although the turned-off row keeps
+/// its time (for turning it back on), the page never shows that time as in force.
+#[tokio::test]
+async fn the_settings_page_says_the_scheduled_z_is_off_once_turned_off() {
+    let s = stand().await;
+    let (cookie, csrf) = sign_in(&s.router).await;
+    let path = format!("/kasa/{FN}/nalashtuvannia/z-za-rozkladom");
+    let page = |s: &Stand, cookie: &str| {
+        let router = s.router.clone();
+        let cookie = cookie.to_string();
+        async move {
+            send(
+                &router,
+                get(&format!("/kasa/{FN}/nalashtuvannia"), Some(&cookie)),
+            )
+            .await
+        }
+    };
+    let on = |line: &str| {
+        format!(
+            "<summary><h2>Z-звіт за розкладом</h2><span class=\"now\">{line}</span></summary>"
+        )
+    };
+
+    let r = send(
+        &s.router,
+        post(
+            &path,
+            Some(&cookie),
+            &[("csrf", &csrf), ("enabled", "1"), ("at", "22:00")],
+        ),
+    )
+    .await;
+    assert_eq!(r.status.as_u16(), 200, "{}", visible_text(&r.body));
+    let shown = page(&s, &cookie).await.body;
+    assert!(
+        shown.contains(&on(
+            "Зараз: щодня о 22:00 — служба сама зробить Z-звіт, якщо зміна відкрита."
+        )),
+        "{shown}"
+    );
+    assert!(!visible_text(&shown).contains("Зараз вимкнено."), "{shown}");
+
+    // Turned off on the same page: the checkbox left empty, the time still in its field.
+    let r = send(
+        &s.router,
+        post(&path, Some(&cookie), &[("csrf", &csrf), ("at", "22:00")]),
+    )
+    .await;
+    assert_eq!(r.status.as_u16(), 200, "{}", visible_text(&r.body));
+    let kept: (i64, i64) =
+        sqlx::query_as("SELECT at_minute, enabled FROM scheduled_z WHERE fiscal_number = ?")
+            .bind(FN)
+            .fetch_one(s.db())
+            .await
+            .unwrap();
+    assert_eq!(kept, (22 * 60, 0), "off, the time kept");
+    let shown = page(&s, &cookie).await.body;
+    assert!(shown.contains(&on("Зараз вимкнено.")), "{shown}");
+    assert!(!visible_text(&shown).contains("щодня о 22:00"), "{shown}");
+}
+
 #[tokio::test]
 async fn a_scheduled_z_turned_off_does_not_fire() {
     let s = stand().await;
