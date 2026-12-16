@@ -48,7 +48,7 @@ jobs:
         # in CS-1R R1.3 (contract §12 member×dimension matrix) — every workspace
         # member now carries a fmt leg, no silent blanks. prro-print (receipt layout,
         # slice L) joined with its first commit.
-        run: cargo fmt -p prro -p prro_crypto -p prro_crypto_v2 -p prro_sidecar -p maria304_driver -p prro_escpos -p prro_escpos_daemon -p prro-domain -p prro-testkit -p prro-ingress-contract -p prro-dps-contract -p prro-fleet-contract -p prro-print -- --check
+        run: cargo fmt -p prro -p prro_crypto -p prro_crypto_v2 -p prro_sidecar -p maria304_driver -p prro_escpos -p prro_escpos_daemon -p prro-domain -p prro-testkit -p prro-ingress-contract -p prro-dps-contract -p prro-fleet-contract -p prro-print -p prro-archive-contract -- --check
       - name: cargo clippy (-D warnings, crate-scoped)
         working-directory: rust
         # --features test-support: builds the integration test targets
@@ -107,3 +107,9 @@ jobs:
         # Receipt printing, slice L: the pure layout crate (serde only, no I/O). Clean under
         # `-D warnings --all-targets` from its first commit.
         run: cargo clippy -p prro-print --all-targets --no-deps --locked -- -D warnings
+
+      - name: cargo clippy prro-archive-contract (-D warnings)
+        working-directory: rust
+        # The archive exchange format (serde + sha2 + base64, no I/O crate). Clean under
+        # `-D warnings --all-targets` from its first commit.
+        run: cargo clippy -p prro-archive-contract --all-targets --no-deps --locked -- -D warnings

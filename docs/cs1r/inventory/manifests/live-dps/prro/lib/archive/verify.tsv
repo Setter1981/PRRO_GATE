@@ -1,0 +1,2 @@
+live-dps	prro	prro	archive::verify::tests::gaps_are_counted_and_order_breaks_refused	false
+live-dps	prro	prro	archive::verify::tests::linked_chain_with_a_voided_record_beside_it	false

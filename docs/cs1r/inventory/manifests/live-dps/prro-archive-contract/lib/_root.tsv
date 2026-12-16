@@ -1,0 +1,14 @@
+live-dps	prro-archive-contract	prro-archive-contract	tests::a_cut_or_damaged_gzip_stream_is_refused	false
+live-dps	prro-archive-contract	prro-archive-contract	tests::a_decompression_bomb_stops_at_the_line_cap	false
+live-dps	prro-archive-contract	prro-archive-contract	tests::bytes_after_the_gzip_stream_are_refused	false
+live-dps	prro-archive-contract	prro-archive-contract	tests::data_after_trailer_is_refused	false
+live-dps	prro-archive-contract	prro-archive-contract	tests::hex_round_trip	false
+live-dps	prro-archive-contract	prro-archive-contract	tests::kinds_from_state_codes	false
+live-dps	prro-archive-contract	prro-archive-contract	tests::record_rules	false
+live-dps	prro-archive-contract	prro-archive-contract	tests::several_gzip_members_are_one_file	false
+live-dps	prro-archive-contract	prro-archive-contract	tests::trailer_hash_and_count_are_checked	false
+live-dps	prro-archive-contract	prro-archive-contract	tests::truncation_anywhere_is_truncated	false
+live-dps	prro-archive-contract	prro-archive-contract	tests::unknown_field_in_a_record_is_unparseable	false
+live-dps	prro-archive-contract	prro-archive-contract	tests::unknown_schema_version_is_refused_first	false
+live-dps	prro-archive-contract	prro-archive-contract	tests::writer_refuses_counts_that_disagree	false
+live-dps	prro-archive-contract	prro-archive-contract	tests::written_file_reads_back	false

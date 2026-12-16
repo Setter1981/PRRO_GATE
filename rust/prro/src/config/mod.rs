@@ -58,6 +58,25 @@ pub struct AppConfig {
     /// compiled into the binary (`update::manifest::RELEASE_PUBLIC_KEYS`).
     #[serde(default)]
     pub updates: UpdatesCfg,
+
+    /// The long-term archive (`archive`). Optional; nothing reads it until an archive command
+    /// runs — a gateway that never imports is unchanged.
+    #[serde(default)]
+    pub archive: ArchiveCfg,
+}
+
+/// `[archive]` — the long-term archive's own database (`crate::archive`). Opened only by the
+/// archive commands (`prro admin archive-import` / `archive-find` / `archive-export`); the
+/// service never opens it.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct ArchiveCfg {
+    /// Where the archive database is. Default: beside the main database,
+    /// `<main file stem>-archive.db`.
+    pub path: Option<PathBuf>,
+    /// How many snapshots of the archive `[backup] dir` keeps; one is taken after each import
+    /// that changed the archive. Default 2, at least 1; never deleted by age.
+    pub keep_snapshots: Option<usize>,
 }
 
 /// `[updates]` — self-update (`update`, `docs/operations/self-update.md`).

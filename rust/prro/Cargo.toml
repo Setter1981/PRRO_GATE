@@ -163,6 +163,10 @@ hyper-util = "0.1"
 prro_crypto = { path = "../prro_crypto" }
 prro_escpos = { path = "../prro_escpos" }
 
+# The archive exchange format (`prro-archive/1`) the import reads: the types, the structural
+# rules and the line reader a migration tool outside this workspace also uses.
+prro-archive-contract = { path = "../prro-archive-contract" }
+
 # The gateway as a Windows service (`prro service …`, `runtime/service/windows.rs`): the
 # service manager's API. Compiled on Windows only.
 [target.'cfg(windows)'.dependencies]
@@ -171,6 +175,10 @@ windows-service = "0.8"
 [dev-dependencies]
 pretty_assertions = "1"
 tempfile = "3"
+
+# Archive tests build malformed exchange files (gzip of hand-made lines, extra members). The
+# same pure-Rust crate the archive contract reads and writes with (prro-archive-contract).
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 
 # CS-1R R4 (RP-R4-1a) — `assert_not_impl_any!` compile-time NEGATIVE trait pins
 # (autoref-specialization trick; works on stable, zero runtime, zero transitive

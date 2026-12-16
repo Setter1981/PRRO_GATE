@@ -73,6 +73,11 @@ pub async fn run(config_path: &Path, live_args: Option<LiveArgs>) -> anyhow::Res
     println!("[OK]  admin_ui.listen: {}", cfg.admin_ui.listen);
 
     drop(secure_pool);
+
+    // 5b. The long-term archive: reported, never fatal — a missing or unreadable archive
+    //     affects only the archive commands.
+    println!("{}", crate::archive::cli::doctor_line(&cfg).await);
+
     println!("== ALL LOCAL CHECKS PASSED ==");
 
     // 6. Live DPS section — only when --live is supplied.
