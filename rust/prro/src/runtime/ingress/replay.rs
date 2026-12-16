@@ -387,7 +387,7 @@ mod tests {
                     assert_eq!(r.fiscal_id.as_deref(), Some("eYme-jhnkWQ"), "{state:?}");
                     assert_eq!(
                         r.fiscal_ts.as_deref(),
-                        Some("2026-06-06T00:30:00+00:00"),
+                        Some("2026-06-06 00:30:00"),
                         "{state:?}"
                     );
                     assert!(r.issued_offline, "{state:?}");

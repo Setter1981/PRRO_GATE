@@ -1,0 +1,52 @@
+//! `prro admin --help`: each command with its own description.
+//!
+//! Rehearsal 2026-12-15: the list showed `restore-backup` as "Point an operator at the place its
+//! key file now lives … Put the databases back from snapshots …" — the two descriptions glued
+//! together — and `set-operator-key-path` with none: the doc comment of `set-operator-key-path`
+//! sat on `restore-backup` in the command enum. The help is read from the compiled binary, as an
+//! operator reads it.
+
+use std::process::Command;
+
+/// The help printed for `args`.
+fn help(args: &[&str]) -> String {
+    let out = Command::new(env!("CARGO_BIN_EXE_prro"))
+        .args(args)
+        .output()
+        .expect("the prro binary must start");
+    assert!(out.status.success(), "{args:?}: {out:?}");
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+/// The description beside `name` in a list of commands (its first line; empty when it has none).
+fn listed(list: &str, name: &str) -> String {
+    list.lines()
+        .find_map(|line| {
+            let rest = line.trim_start().strip_prefix(name)?;
+            (rest.is_empty() || rest.starts_with(' ')).then(|| rest.trim().to_string())
+        })
+        .unwrap_or_else(|| panic!("no {name} in the list:\n{list}"))
+}
+
+const RESTORE: &str = "Put the databases back from snapshots";
+const KEY_PATH: &str = "Point an operator at the place its key file now lives";
+
+#[test]
+fn restore_backup_and_set_operator_key_path_each_carry_their_own_description() {
+    let list = help(&["admin", "--help"]);
+    let restore = listed(&list, "restore-backup");
+    assert!(restore.starts_with(RESTORE), "restore-backup: {restore:?}");
+    let key_path = listed(&list, "set-operator-key-path");
+    assert!(
+        key_path.starts_with(KEY_PATH),
+        "set-operator-key-path: {key_path:?}"
+    );
+
+    // Each command's own help: its text, and not the other's.
+    let restore = help(&["admin", "restore-backup", "--help"]);
+    assert!(restore.contains(RESTORE), "{restore}");
+    assert!(!restore.contains("Point an operator"), "{restore}");
+    let key_path = help(&["admin", "set-operator-key-path", "--help"]);
+    assert!(key_path.contains(KEY_PATH), "{key_path}");
+    assert!(!key_path.contains("Put the databases back"), "{key_path}");
+}

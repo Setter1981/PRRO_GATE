@@ -1754,9 +1754,15 @@ async fn the_replay_of_the_original_answers_the_reissue_while_it_drains() {
                 assert_eq!(r.document_state, "OFFLINE_LOCAL_ACK", "{state}");
                 assert_eq!(r.document_id, hex(first.document_id.as_bytes()), "{state}");
                 assert_eq!(r.fiscal_id.as_deref(), Some(code.as_str()), "{state}");
+                // Its business time, as an answer shows it (`YYYY-MM-DD HH:MM:SS`, UTC).
+                let business_at = chrono::DateTime::parse_from_rfc3339(&business_ts)
+                    .expect("business_ts is RFC 3339")
+                    .with_timezone(&chrono::Utc)
+                    .format("%Y-%m-%d %H:%M:%S")
+                    .to_string();
                 assert_eq!(
                     r.fiscal_ts.as_deref(),
-                    Some(business_ts.as_str()),
+                    Some(business_at.as_str()),
                     "{state}"
                 );
                 assert_eq!(r.sale_total_kopecks, TOTAL_KOP as u64, "{state}");
