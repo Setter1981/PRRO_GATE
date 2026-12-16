@@ -1142,6 +1142,17 @@ impl Servers {
         }
     }
 
+    /// The mode the first screen starts on: «фіскальна» — unless only the test mode can work
+    /// with the gateway's settings (a gateway set up for the test server only), so that a visit
+    /// does not start on a radio that would be refused. Both or neither: «фіскальна».
+    fn preselected(&self) -> FiscalMode {
+        match (&self.prod, &self.test) {
+            (ModeServer::At(_), _) => FiscalMode::Prod,
+            (_, ModeServer::At(_)) => FiscalMode::Test,
+            _ => FiscalMode::Prod,
+        }
+    }
+
     /// The mode in the owner's words, with the server it works with (plain text: `esc` it).
     fn words(&self, mode: FiscalMode) -> String {
         let lead = match mode {
@@ -1377,10 +1388,16 @@ async fn key_response(
 
 /// `GET /nova-kasa` (through `settings::new_register_form`) — the entry page.
 pub(super) async fn start(st: &AdminUiState, sess: &Session) -> Response {
-    // «фіскальна» by default: a working register is the common case (the owner, 2026-12-16).
+    // «фіскальна» by default: a working register is the common case (the owner, 2026-12-16) —
+    // unless only the test mode can work with the gateway's settings.
+    let mode = st
+        .inner
+        .settings
+        .as_ref()
+        .map_or(FiscalMode::Prod, |s| Servers::of(s).preselected());
     let typed = KeyForm {
         choice: NEW_KEY.to_string(),
-        mode: Some(FiscalMode::Prod),
+        mode: Some(mode),
     };
     key_response(st, sess, None, &typed, None, &[], StatusCode::OK).await
 }

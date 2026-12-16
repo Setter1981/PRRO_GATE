@@ -371,7 +371,13 @@ enum Fiscal {
     Missing,
     /// The demo address ([`DEMO_SERVER`]) — a gateway set up for the test server only.
     Demo,
+    /// A production address — and, as the test mode's address, one that is no test server
+    /// ([`WRONG_TEST_SERVER`]): only the fiscal mode can work.
+    WrongTestAddress,
 }
+
+/// A "test" address of the stand's config that is no test server — never dialled.
+const WRONG_TEST_SERVER: &str = "dps-test.example.invalid:9443";
 
 /// The fiscal (production) tax-service address of the stand's config — never dialled.
 const FISCAL_SERVER: &str = "dps.example.invalid:9443";
@@ -397,6 +403,9 @@ async fn stand_full(url: CommandUrl, answer: Answer, fiscal: Fiscal) -> Stand {
         Fiscal::Production => {}
         Fiscal::Missing => cfg.supervisor.dps.endpoint = None,
         Fiscal::Demo => cfg.supervisor.dps.endpoint = Some(format!("https://{DEMO_SERVER}")),
+        Fiscal::WrongTestAddress => {
+            cfg.supervisor.dps.test_endpoint = Some(format!("https://{WRONG_TEST_SERVER}"))
+        }
     }
     cfg.supervisor.dps.command_url = match url {
         CommandUrl::Stub => Some(format!("{}/fs/cmd", stub.uri())),
@@ -1925,6 +1934,51 @@ async fn the_review_asks_the_mode_again_only_when_the_tax_service_marks_the_regi
     assert!(review
         .body
         .contains("name=\"fiscal_mode\" value=\"prod\" checked"));
+}
+
+/// The first screen starts on a mode that can work: «тестова — демо» on a gateway set up for the
+/// test server only (its fiscal address is the demo one); «фіскальна» when only the fiscal mode
+/// can work (the test mode's address is no test server — its note stays under its radio), when
+/// both can, and when neither can (no address at all).
+#[tokio::test]
+async fn the_mode_that_can_work_is_preselected() {
+    for (case, fiscal, checked, unchecked) in [
+        ("test server only", Fiscal::Demo, "test", "prod"),
+        ("fiscal only", Fiscal::WrongTestAddress, "prod", "test"),
+        ("both", Fiscal::Production, "prod", "test"),
+        ("neither", Fiscal::Missing, "prod", "test"),
+    ] {
+        let s = stand_full(
+            CommandUrl::Stub,
+            Answer::Objects(OBJECTS.to_string()),
+            fiscal,
+        )
+        .await;
+        let entry = s.page("/nova-kasa").await;
+        let flow = flow_part(&entry.body);
+        assert!(
+            flow.contains(&format!("name=\"fiscal_mode\" value=\"{checked}\" checked")),
+            "{case}: {flow}"
+        );
+        assert!(
+            !flow.contains(&format!(
+                "name=\"fiscal_mode\" value=\"{unchecked}\" checked"
+            )),
+            "{case}: {flow}"
+        );
+        if case == "fiscal only" {
+            let note = flow
+                .find(&format!(
+                    "Для тестових кас у налаштуваннях шлюзу вказано робочий (не тестовий) \
+                     сервер ДПС ({WRONG_TEST_SERVER})"
+                ))
+                .expect("the test mode's problem");
+            assert!(
+                flow.find("value=\"test\"").unwrap() < note,
+                "under its radio"
+            );
+        }
+    }
 }
 
 /// A gateway set up for the test server only, without the command API's address: its settings
