@@ -282,6 +282,7 @@ pub fn classify(source: Source, kind: &str, code: &str) -> ProblemClass {
             | "INGRESS_EXCISE_WARNING_ORDINARY_CODE" => C::OperatorAction,
             // The audit rows of the excise refusals (`runtime::ingress::handler`, code = the
             // refusal's code): the shop's catalogue or the register's settings need attention.
+            "INGRESS_EXCISE_REFUSED" | "INGRESS_EXCISE_STAMP_REFUSED" => C::OperatorAction,
             _ => C::OurDefect,
         },
         Source::Dps => match (kind, code) {
@@ -317,11 +318,6 @@ pub fn classify(source: Source, kind: &str, code: &str) -> ProblemClass {
             | "STOP_MODE" => C::OperatorAction,
             // The excise refusals (`runtime::ingress::convert`): the shop's catalogue or the
             // register's settings need attention.
-            "EXCISE_SALE_NOT_ALLOWED"
-            | "EXCISE_UKTZED_REQUIRED"
-            | "EXCISE_STAMP_INVALID"
-            | "EXCISE_STAMP_REPEATED"
-            | "EXCISE_STAMP_COUNT_MISMATCH" => C::OperatorAction,
             "FISCAL_REJECTED" => C::TaxService,
             "READ_ONLY_COMMAND"
             | "UNSUPPORTED_COMMAND"
