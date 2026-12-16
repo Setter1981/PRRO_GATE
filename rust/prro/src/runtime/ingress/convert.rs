@@ -1545,8 +1545,7 @@ pub fn excise_warnings(
     on_excise_group: &[bool],
     settings: excise_sale_settings::ExciseSaleSettings,
 ) -> Vec<ExciseWarning> {
-    let mut found: BTreeMap<(ExciseWarningKind, Option<String>), (String, usize)> =
-        BTreeMap::new();
+    let mut found: BTreeMap<(ExciseWarningKind, Option<String>), (String, usize)> = BTreeMap::new();
     for (line, &in_excise_group) in goods.iter().zip(on_excise_group) {
         let heading = uktzed_heading(line.uktzed.as_deref());
         let looks_excisable = heading
@@ -1613,8 +1612,7 @@ pub async fn excise_warnings_of(
             if tax_group == 0 {
                 continue;
             }
-            if let std::collections::btree_map::Entry::Vacant(slot) =
-                excise_groups.entry(tax_group)
+            if let std::collections::btree_map::Entry::Vacant(slot) = excise_groups.entry(tax_group)
             {
                 let row = tax_groups::find(secure_pool, fiscal_number, i64::from(tax_group))
                     .await
@@ -1633,7 +1631,11 @@ pub async fn excise_warnings_of(
     let settings = excise_sale_settings::get(main_pool, fiscal_number)
         .await
         .map_err(|e| ConvertError::ExciseCheckRead(e.to_string()))?;
-    Ok(excise_warnings(&cmd.payload.goods, &on_excise_group, settings))
+    Ok(excise_warnings(
+        &cmd.payload.goods,
+        &on_excise_group,
+        settings,
+    ))
 }
 
 /// The fiscal number of the receipt a RETURN refers to, as it goes to DPS in
@@ -2657,7 +2659,11 @@ mod tests {
             );
         }
         assert_eq!(
-            one(coded("b", Some("2203\u{a0}00 10"), &[]), false, (false, false)),
+            one(
+                coded("b", Some("2203\u{a0}00 10"), &[]),
+                false,
+                (false, false)
+            ),
             vec![warning(W2, Some("2203"), "b", 1)]
         );
         assert!(one(coded("b", Some("2203"), &[]), false, (true, false)).is_empty());

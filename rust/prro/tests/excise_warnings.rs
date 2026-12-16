@@ -214,7 +214,10 @@ async fn of(s: &Stand, idem: &str) -> Vec<(String, String)> {
                 ("fiscal_number", FN, "WARNING")
             );
             let p: Value = serde_json::from_str(&payload).unwrap();
-            assert_eq!((p["fn"].as_str(), p["command_type"].as_str()), (Some(FN), Some("SELL")));
+            assert_eq!(
+                (p["fn"].as_str(), p["command_type"].as_str()),
+                (Some(FN), Some("SELL"))
+            );
             (event, p["code"].as_str().unwrap().to_string())
         })
         .collect();
@@ -232,7 +235,10 @@ async fn warnings_for(s: &Stand, idem: &str, n: usize) -> Vec<(String, String)> 
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    panic!("{n} warning(s) of {idem:?} never came: {:?}", of(s, idem).await);
+    panic!(
+        "{n} warning(s) of {idem:?} never came: {:?}",
+        of(s, idem).await
+    );
 }
 
 fn pair(event: &str, code: &str) -> (String, String) {
@@ -244,12 +250,22 @@ fn pair(event: &str, code: &str) -> (String, String) {
 /// its row: every warning of an earlier request has landed by then.
 async fn settle(s: &Stand, r: &Router, allowed: bool, idem: &str) {
     let (cmd, expected) = if allowed {
-        (sale(idem, vec![unit(BREAD_NAME, 5, BREAD)]), pair(W3, "1905"))
+        (
+            sale(idem, vec![unit(BREAD_NAME, 5, BREAD)]),
+            pair(W3, "1905"),
+        )
     } else {
-        (sale(idem, vec![unit("Сигарети", 1, TOBACCO)]), pair(W2, "2402"))
+        (
+            sale(idem, vec![unit("Сигарети", 1, TOBACCO)]),
+            pair(W2, "2402"),
+        )
     };
     post_ok(r, &cmd).await;
-    assert_eq!(warnings_for(s, idem, 1).await, vec![expected], "the settling sale");
+    assert_eq!(
+        warnings_for(s, idem, 1).await,
+        vec![expected],
+        "the settling sale"
+    );
 }
 
 // ── W1 ──────────────────────────────────────────────────────────────────────
@@ -275,17 +291,28 @@ async fn w1_spirits_without_a_stamp_are_warned_only_by_whole_bottles() {
     )
     .await;
     post_ok(&r, &sale("wine", vec![unit("Вино тестове", 4, WINE)])).await;
-    post_ok(&r, &take_back("return", vec![unit(SPIRITS_NAME, 4, SPIRITS)])).await;
+    post_ok(
+        &r,
+        &take_back("return", vec![unit(SPIRITS_NAME, 4, SPIRITS)]),
+    )
+    .await;
     settle(&s, &r, true, "settle-1").await;
     for idem in ["stamped", "wine", "return"] {
-        assert!(of(&s, idem).await.is_empty(), "{idem}: {:?}", of(&s, idem).await);
+        assert!(
+            of(&s, idem).await.is_empty(),
+            "{idem}: {:?}",
+            of(&s, idem).await
+        );
     }
 
     // Not by whole bottles only (a venue pouring by the portion): nothing.
     set(&s, None, Some(false)).await;
     post_ok(
         &r,
-        &sale("portion", vec![line(SPIRITS_NAME, 4, Some(SPIRITS), 50, &[])]),
+        &sale(
+            "portion",
+            vec![line(SPIRITS_NAME, 4, Some(SPIRITS), 50, &[])],
+        ),
     )
     .await;
     post_ok(&r, &sale("bottle", vec![unit(SPIRITS_NAME, 4, SPIRITS)])).await;
@@ -313,7 +340,11 @@ async fn w2_excise_looking_goods_in_an_ordinary_group_are_warned_when_not_allowe
         &r,
         &sale(
             "spaced",
-            vec![unit("Пиво тестове", 1, "2\u{a0}2\u{202f}03\u{2007}00 10 00")],
+            vec![unit(
+                "Пиво тестове",
+                1,
+                "2\u{a0}2\u{202f}03\u{2007}00 10 00",
+            )],
         ),
     )
     .await;
@@ -330,7 +361,11 @@ async fn w2_excise_looking_goods_in_an_ordinary_group_are_warned_when_not_allowe
             Some("EXCISE_SALE_NOT_ALLOWED")
         )
     );
-    post_ok(&r, &take_back("return", vec![unit("Пиво тестове", 1, BEER)])).await;
+    post_ok(
+        &r,
+        &take_back("return", vec![unit("Пиво тестове", 1, BEER)]),
+    )
+    .await;
     settle(&s, &r, false, "settle-1").await;
     for idem in ["three", "three-spaced", "excise", "return"] {
         assert!(of(&s, idem).await.is_empty(), "{idem}");
@@ -393,16 +428,15 @@ type Doc = (
 
 /// The register's one sale, and the inbox status, payload and hash of `idem`.
 async fn issued(s: &Stand, idem: &str) -> Vec<String> {
-    let doc: Doc =
-        sqlx::query_as(
-            "SELECT doc_type, state, lnd, total_sum_kop, fs_mode, server_fiscal_no, payload_json, \
-                    hex(payload_sha256_canonical) \
-             FROM fiscal_documents WHERE fiscal_number = ? AND doc_type = 'SELL'",
-        )
-        .bind(FN)
-        .fetch_one(s.db())
-        .await
-        .unwrap();
+    let doc: Doc = sqlx::query_as(
+        "SELECT doc_type, state, lnd, total_sum_kop, fs_mode, server_fiscal_no, payload_json, \
+                hex(payload_sha256_canonical) \
+         FROM fiscal_documents WHERE fiscal_number = ? AND doc_type = 'SELL'",
+    )
+    .bind(FN)
+    .fetch_one(s.db())
+    .await
+    .unwrap();
     let inbox: (String, String, String) = sqlx::query_as(
         "SELECT status, payload_json, hex(payload_sha256_canonical) FROM ingress_inbox \
          WHERE fiscal_number = ? AND idempotency_key = ?",
@@ -457,7 +491,10 @@ async fn the_receipt_and_its_answer_are_the_same_with_and_without_a_warning() {
         "the same document"
     );
 
-    assert_eq!(warnings_for(&warned, "same", 1).await, vec![pair(W1, "2208")]);
+    assert_eq!(
+        warnings_for(&warned, "same", 1).await,
+        vec![pair(W1, "2208")]
+    );
     settle(&quiet, &ingress(&quiet), true, "settle").await;
     assert!(of(&quiet, "same").await.is_empty());
     assert_clean(&warned).await;
@@ -479,10 +516,7 @@ async fn a_retry_adds_no_warning() {
     assert_eq!(again["document_id"], first["document_id"], "{again}");
     let (status, _) = post_raw(
         &r,
-        &sale(
-            "once",
-            vec![line("Пиво тестове", 1, Some(BEER), 2000, &[])],
-        ),
+        &sale("once", vec![line("Пиво тестове", 1, Some(BEER), 2000, &[])]),
     )
     .await;
     assert_eq!(status, StatusCode::CONFLICT);
