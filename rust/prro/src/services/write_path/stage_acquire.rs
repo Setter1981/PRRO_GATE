@@ -7,12 +7,15 @@
 //! the lock are pure DB — no `CryptoProvider`, no `DpsChannel`, no
 //! `spawn_blocking` (W3 static scan + runtime guard enforce this).
 
+use std::collections::BTreeMap;
+
 use anyhow::Context;
 
-use crate::db::models::enums::{DocType, NodeMode, Severity, ShiftState};
+use crate::db::models::enums::{DocType, FiscalMode, NodeMode, Severity, ShiftState};
 use crate::db::models::ids::{DocumentId, RequestId, ShiftId};
 use crate::db::repositories::{
     audit_log,
+    excise_stamp_marks::{self, DocumentMarkKind, HeldBy, PayloadStamps},
     fiscal_documents::{self as fd, NewDocument},
     ingress_inbox, node_state, offline_sessions, shifts,
 };
@@ -211,6 +214,16 @@ pub async fn run(
         )
     };
 
+    // S1 — the excise stamp ledger (operator decisions 2026-12-16, migration 055): the stamps a
+    // SALE / RETURN carries, read from its converted payload HERE, before the write transaction
+    // (pure parsing, invariant #1). What cannot be read is recorded below with a CRITICAL audit
+    // row; it never refuses or fails the receipt — S1 only records and observes.
+    let excise_kind = DocumentMarkKind::for_doc_type(command.doc_type);
+    let excise_stamps = match excise_kind {
+        Some(_) => excise_stamp_marks::stamps_of_payload(&command.payload_json),
+        None => PayloadStamps::default(),
+    };
+
     let driver_id_owned = driver_id.to_string();
     let peeked_fn_id_owned = peeked_fn_id.clone();
     let tax_snapshot_for_tx = tax_snapshot.clone();
@@ -221,6 +234,7 @@ pub async fn run(
         let peeked_fn_id = peeked_fn_id_owned.clone();
         let tax_snapshot = tax_snapshot_for_tx.clone();
         let preloaded_resume = preloaded_resume_for_tx.clone();
+        let excise_stamps = excise_stamps.clone();
         Box::pin(async move {
             // [Step 1] Acquire lease — CAS NEW → PROCESSING.
             let inbox = match ingress_inbox::acquire_lease(tx, &request_id).await? {
@@ -875,6 +889,25 @@ pub async fn run(
                 }
             }
 
+            // [Step 6b⁵] S1 — the excise stamp ledger, the LOOK-UP (operator decisions
+            //            2026-12-16, migration 055).  Fresh-Proceed path only (a resumed
+            //            document returned above: it is not judged or marked again), after
+            //            every other pre-mint refusal and BEFORE the tax snapshot + lnd
+            //            allocation — the place of the next step's (S2) refusal of a resale.
+            //            A SALE's stamps are looked up across every register of the same mode
+            //            (`holding_mark_tx`: an index probe + primary-key lookups, pure SQL —
+            //            invariant #1); `BEGIN IMMEDIATE` serialises this read with every other
+            //            register's mint, so two registers cannot both find a stamp free.  A
+            //            RETURN is never judged.  S1 refuses nothing: what is found is recorded
+            //            after the INSERT below; a failed look-up is recorded too, never a
+            //            failed receipt (`excise_look_up`).
+            let excise_looked = match excise_kind {
+                Some(kind) if !excise_stamps.stamps.is_empty() => {
+                    Some(excise_look_up(tx, &fn_id, kind, &excise_stamps.stamps).await?)
+                }
+                _ => None,
+            };
+
             // [Step 6c] W4-Z2a piece 6b-self-review Important #1 —
             //           insert tax_snapshot ONLY now that we're
             //           definitively on the Proceed path (Resume and
@@ -1116,6 +1149,25 @@ pub async fn run(
                 signed_by_cashier_id: command.signed_by_cashier_id.clone(),
             };
             fd::insert_prepared_tx(tx, &new_doc).await?;
+
+            // [Step 8″] S1 — the excise stamp ledger, the RECORD, right after the PREPARED row
+            //           (same transaction): the document's marks (SALE → SOLD, admitted over
+            //           the holding marks found at Step 6b⁵; RETURN → RETURNED), one
+            //           observation row for a resale, one CRITICAL row for anything that could
+            //           not be read or recorded.  Never a refused or failed receipt.
+            if let Some(kind) = excise_kind {
+                excise_record(
+                    tx,
+                    &fn_id,
+                    document_id,
+                    lnd,
+                    &command.business_ts,
+                    kind,
+                    &excise_stamps,
+                    excise_looked,
+                )
+                .await?;
+            }
 
             // [Step 9] Audit success.
             // Piece 17 (round-4 F close): serde_json::json! for pattern
@@ -1454,6 +1506,209 @@ fn check_shift_guard(
             _,
         ) => Some(RejectionReason::PostLocalCloseSaleRefused),
     }
+}
+
+/// S1 (operator decisions 2026-12-16) — the audit event of a SALE carrying a stamp an EARLIER
+/// receipt holds: the sale is issued as before; the row names, for each such stamp, the earlier
+/// receipt's register, local number, state and business time. The next step (S2) refuses it.
+pub const EXCISE_STAMP_RESALE_OBSERVED: &str = "EXCISE_STAMP_RESALE_OBSERVED";
+
+/// S1 — the audit event (CRITICAL) of a SALE / RETURN whose stamps could not all be read or
+/// recorded in the ledger; the receipt is issued as before.
+pub const EXCISE_STAMP_LEDGER_FAILED: &str = "EXCISE_STAMP_LEDGER_FAILED";
+
+/// The savepoint the S1 ledger steps run under, inside `stage_acquire`'s transaction.
+const EXCISE_SAVEPOINT_OPEN: &str = "SAVEPOINT excise_stamp_ledger";
+const EXCISE_SAVEPOINT_RELEASE: &str = "RELEASE excise_stamp_ledger";
+const EXCISE_SAVEPOINT_UNDO: &str = "ROLLBACK TO excise_stamp_ledger";
+
+/// S1 — what the look-up found: the register's mode (the ledger's scope) and, for a SALE, every
+/// stamp an earlier receipt holds, with who holds it.
+#[derive(Debug)]
+struct ExciseLookUp {
+    scope: FiscalMode,
+    held: Vec<(String, HeldBy)>,
+}
+
+/// Close the S1 savepoint over a step's result. `Ok` — released, the step's rows stay. `Err` —
+/// rolled back to the savepoint (the step's rows, if any, undone; everything else of the
+/// transaction kept) and released: the failure is returned as text for the CRITICAL row, and the
+/// receipt goes on.
+///
+/// Why a savepoint, and why this is safe: a failed statement inside a SQLite transaction undoes
+/// only itself and the transaction stays open, so the rest of `stage_acquire` can go on; the
+/// savepoint makes the step all-or-nothing (no half of a receipt's marks). The only failures that
+/// end the transaction itself (a full disk, an I/O error, out of memory) take the savepoint with
+/// it — then `ROLLBACK TO` fails and that error ends the receipt exactly as the next statement of
+/// the transaction would have: nothing is committed half-way.
+async fn excise_savepoint_settle<T>(
+    tx: &mut crate::db::tx::WriteTxConn<'_>,
+    step: sqlx::Result<T>,
+) -> anyhow::Result<Result<T, String>> {
+    match step {
+        Ok(v) => {
+            sqlx::query(EXCISE_SAVEPOINT_RELEASE)
+                .execute(&mut **tx)
+                .await?;
+            Ok(Ok(v))
+        }
+        Err(e) => {
+            sqlx::query(EXCISE_SAVEPOINT_UNDO)
+                .execute(&mut **tx)
+                .await?;
+            sqlx::query(EXCISE_SAVEPOINT_RELEASE)
+                .execute(&mut **tx)
+                .await?;
+            Ok(Err(e.to_string()))
+        }
+    }
+}
+
+/// S1, Step 6b⁵ — look the stamps up under the savepoint: `Ok(Err(..))` — the look-up failed and
+/// was undone; the receipt goes on without marks.
+async fn excise_look_up(
+    tx: &mut crate::db::tx::WriteTxConn<'_>,
+    fn_id: &str,
+    kind: DocumentMarkKind,
+    stamps: &[String],
+) -> anyhow::Result<Result<ExciseLookUp, String>> {
+    sqlx::query(EXCISE_SAVEPOINT_OPEN)
+        .execute(&mut **tx)
+        .await?;
+    let looked = excise_look_up_step(tx, fn_id, kind, stamps).await;
+    excise_savepoint_settle(tx, looked).await
+}
+
+async fn excise_look_up_step(
+    tx: &mut crate::db::tx::WriteTxConn<'_>,
+    fn_id: &str,
+    kind: DocumentMarkKind,
+    stamps: &[String],
+) -> sqlx::Result<ExciseLookUp> {
+    let scope = excise_stamp_marks::register_mode_tx(tx, fn_id).await?;
+    let mut held = Vec::new();
+    // A RETURN is never judged.
+    if kind == DocumentMarkKind::Sold {
+        for stamp in stamps {
+            if let Some(by) = excise_stamp_marks::holding_mark_tx(tx, scope, stamp).await? {
+                held.push((stamp.clone(), by));
+            }
+        }
+    }
+    Ok(ExciseLookUp { scope, held })
+}
+
+/// S1, Step 8″ — record what the look-up found for the document just inserted: the observation
+/// row (a resale), the marks (under the savepoint), and one CRITICAL row naming everything that
+/// could not be read, looked up or recorded. Nothing here refuses or fails the receipt; an error
+/// returned is one the transaction itself could not survive.
+#[allow(clippy::too_many_arguments)]
+async fn excise_record(
+    tx: &mut crate::db::tx::WriteTxConn<'_>,
+    fn_id: &str,
+    document_id: DocumentId,
+    lnd: i64,
+    business_ts: &str,
+    kind: DocumentMarkKind,
+    stamps: &PayloadStamps,
+    looked: Option<Result<ExciseLookUp, String>>,
+) -> anyhow::Result<()> {
+    let document_hex = hex_encode(document_id.as_bytes());
+    let mut failures: Vec<Value> = stamps
+        .unreadable
+        .iter()
+        .map(|detail| json!({"step": "read", "detail": detail}))
+        .collect();
+    match looked {
+        None => {}
+        Some(Err(detail)) => failures.push(json!({"step": "look_up", "detail": detail})),
+        Some(Ok(found)) => {
+            if !found.held.is_empty() {
+                let observed: Vec<Value> = found
+                    .held
+                    .iter()
+                    .map(|(stamp, by)| {
+                        json!({
+                            "stamp": stamp,
+                            "earlier_mark_id": by.mark_id,
+                            "earlier_fiscal_number": by.fiscal_number,
+                            "earlier_lnd": by.lnd,
+                            "earlier_state": by.state.map(|s| s.as_str()),
+                            "earlier_offline": by.offline_origin,
+                            "earlier_business_ts": by.business_ts,
+                        })
+                    })
+                    .collect();
+                let payload = json!({
+                    "fn": fn_id,
+                    "document_id": document_hex,
+                    "lnd": lnd,
+                    "business_ts": business_ts,
+                    "stamps": observed,
+                })
+                .to_string();
+                audit_log::append_tx(
+                    tx,
+                    "fiscal_number",
+                    fn_id,
+                    EXCISE_STAMP_RESALE_OBSERVED,
+                    Severity::Warning,
+                    None,
+                    Some(&payload),
+                )
+                .await?;
+            }
+            let admitted_over: BTreeMap<String, i64> = found
+                .held
+                .iter()
+                .map(|(stamp, by)| (stamp.clone(), by.mark_id))
+                .collect();
+            sqlx::query(EXCISE_SAVEPOINT_OPEN)
+                .execute(&mut **tx)
+                .await?;
+            let written = excise_stamp_marks::insert_marks_tx(
+                tx,
+                found.scope,
+                fn_id,
+                document_id,
+                kind,
+                &stamps.stamps,
+                &admitted_over,
+            )
+            .await;
+            if let Err(detail) = excise_savepoint_settle(tx, written).await? {
+                failures.push(json!({"step": "record", "detail": detail}));
+            }
+        }
+    }
+    if !failures.is_empty() {
+        tracing::error!(
+            fiscal_number = %fn_id,
+            document_id = %document_hex,
+            failures = %Value::Array(failures.clone()),
+            "excise stamps of a receipt not recorded in the ledger; the receipt goes on"
+        );
+        let payload = json!({
+            "fn": fn_id,
+            "document_id": document_hex,
+            "lnd": lnd,
+            "kind": kind.as_str(),
+            "stamps": stamps.stamps,
+            "failures": failures,
+        })
+        .to_string();
+        audit_log::append_tx(
+            tx,
+            "fiscal_number",
+            fn_id,
+            EXCISE_STAMP_LEDGER_FAILED,
+            Severity::Critical,
+            None,
+            Some(&payload),
+        )
+        .await?;
+    }
+    Ok(())
 }
 
 fn hex_encode(bytes: &[u8]) -> String {
