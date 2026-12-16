@@ -308,6 +308,8 @@ struct Stand {
     write_path: Arc<dyn WritePathEntry>,
     dps: Arc<AcceptAll>,
     idem: AtomicUsize,
+    /// The next receipt's excise stamp number.
+    stamp: AtomicUsize,
     _dir: tempfile::TempDir,
 }
 
@@ -386,6 +388,7 @@ impl Stand {
             write_path,
             dps,
             idem: AtomicUsize::new(0),
+            stamp: AtomicUsize::new(1),
             _dir: dir,
         }
     }
@@ -499,14 +502,21 @@ impl Stand {
         .await
     }
 
+    /// A receipt whose line carries a fresh excise stamp, so every receipt also looks its stamp up
+    /// in the stamp ledger and writes its mark (migration 055) — the plan pin sees those
+    /// statements too.
     async fn sell(&self) -> Timing {
+        let stamp = format!("PERF{:06}", self.stamp.fetch_add(1, Ordering::SeqCst));
         self.run(
             "SELL",
-            r#"{"direction":"SALE",
-                "goods":[{"name":"Bread","quantity_milli":1000,"price_kopecks":10000,
-                          "tax_group_1":1,"tax_group_2":0,"article_code":42}],
-                "payments":[{"type":"CASH","amount_kopecks":10000}],
-                "totals":{"sale_kopecks":10000,"return_kopecks":0}}"#,
+            &format!(
+                r#"{{"direction":"SALE",
+                    "goods":[{{"name":"Bread","quantity_milli":1000,"price_kopecks":10000,
+                              "tax_group_1":1,"tax_group_2":0,"article_code":42,
+                              "excise_stamps":["{stamp}"]}}],
+                    "payments":[{{"type":"CASH","amount_kopecks":10000}}],
+                    "totals":{{"sale_kopecks":10000,"return_kopecks":0}}}}"#
+            ),
         )
         .await
     }
@@ -769,9 +779,13 @@ async fn per_document_cost_curve() {
 
 // ─── the plan pin ────────────────────────────────────────────────────────────
 
-/// The names a statement gives the ledger table: `fiscal_documents` itself and every alias it
-/// is introduced under (`fiscal_documents fd`, `fiscal_documents AS d`). The plan names a table
-/// by its alias.
+/// The tables whose whole history the per-document path must never read: the ledger and the
+/// excise stamp ledger (migration 055 — one row per stamp ever sold or returned, every register).
+const LEDGER_TABLES: &[&str] = &["fiscal_documents", "excise_stamp_marks"];
+
+/// The names a statement gives the ledger tables ([`LEDGER_TABLES`]): each table itself and every
+/// alias it is introduced under (`fiscal_documents fd`, `excise_stamp_marks AS m`). The plan names
+/// a table by its alias.
 fn ledger_names(sql: &str) -> Vec<String> {
     const NOT_AN_ALIAS: &[&str] = &[
         "WHERE", "JOIN", "INNER", "LEFT", "CROSS", "ON", "SET", "ORDER", "GROUP", "LIMIT", "UNION",
@@ -781,9 +795,9 @@ fn ledger_names(sql: &str) -> Vec<String> {
         .split(|c: char| c.is_whitespace() || c == ',' || c == ';')
         .filter(|w| !w.is_empty())
         .collect();
-    let mut names = vec!["fiscal_documents".to_string()];
+    let mut names: Vec<String> = LEDGER_TABLES.iter().map(|t| t.to_string()).collect();
     for (i, w) in words.iter().enumerate() {
-        if *w != "fiscal_documents" {
+        if !LEDGER_TABLES.contains(w) {
             continue;
         }
         let mut j = i + 1;
@@ -804,10 +818,11 @@ fn ledger_names(sql: &str) -> Vec<String> {
     names
 }
 
-/// The plan lines of `plan` that read the WHOLE ledger (`fiscal_documents`): a `SCAN` of it
-/// (bare, or `USING [COVERING] INDEX` — a walk of the whole index), an `AUTOMATIC` index on it
-/// (built by a scan, every execution), or a search keyed on the register alone through
-/// `ux_fd_fn_lnd` / `ix_fd_fn_lnd` — every document the register ever issued.
+/// The plan lines of `plan` that read a WHOLE ledger ([`LEDGER_TABLES`]): a `SCAN` of it (bare,
+/// or `USING [COVERING] INDEX` — a walk of the whole index), an `AUTOMATIC` index on it (built by
+/// a scan, every execution), a search keyed on the register alone through `ux_fd_fn_lnd` /
+/// `ix_fd_fn_lnd` — every document the register ever issued — or a search of the stamp ledger
+/// keyed on the scope alone (`ix_esm_scope_stamp` without the stamp — every stamp ever sold).
 fn ledger_walks(sql: &str, plan: &[String]) -> Vec<String> {
     let names = ledger_names(sql);
     plan.iter()
@@ -822,7 +837,8 @@ fn ledger_walks(sql: &str, plan: &[String]) -> Vec<String> {
             let register_walk = (l.contains("INDEX ux_fd_fn_lnd ")
                 || l.contains("INDEX ix_fd_fn_lnd "))
                 && l.ends_with("(fiscal_number=?)");
-            on_ledger || register_walk
+            let scope_walk = l.contains("INDEX ix_esm_scope_stamp ") && l.ends_with("(scope=?)");
+            on_ledger || register_walk || scope_walk
         })
         .cloned()
         .collect()
@@ -873,6 +889,16 @@ async fn no_statement_on_the_per_document_path_reads_the_whole_ledger() {
             .any(|s| one_line(s).contains("'ERROR_RETRYABLE') AND (? IS NULL OR document_id != ?)")),
         "the capture saw the D5 gate"
     );
+    // The receipts carry stamps: the stamp ledger's look-up and its marks were planned too.
+    for (what, needle) in [
+        ("look-up", "FROM excise_stamp_marks m"),
+        ("marks", "INSERT OR IGNORE INTO excise_stamp_marks"),
+    ] {
+        assert!(
+            distinct.iter().any(|s| one_line(s).contains(needle)),
+            "the capture saw the stamp ledger's {what}"
+        );
+    }
     let mut offenders = Vec::new();
     for sql in &distinct {
         let plan = explain(stand.app.db(), stand.app.db_secure(), sql).await;
