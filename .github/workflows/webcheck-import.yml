@@ -1,0 +1,48 @@
+name: webcheck-import
+
+# Tests of the WebCheck migration tool (windows/webcheck-import) — a standalone package outside
+# the rust/ workspace that calls the gateway's `admin add-operator`, so none of the gateway's jobs
+# see it. NOT a required check: path-filtered, runs only when the tool changes.
+on:
+  push:
+    branches: [main]
+    paths:
+      - "windows/webcheck-import/**"
+      - ".github/workflows/webcheck-import.yml"
+  pull_request:
+    paths:
+      - "windows/webcheck-import/**"
+      - ".github/workflows/webcheck-import.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: webcheck-import-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  RUST_BACKTRACE: 1
+  CARGO_TERM_COLOR: always
+
+jobs:
+  import:
+    name: webcheck import (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        # Windows is where it runs; Linux is where it is developed.
+        os: [ubuntu-latest, windows-latest]
+    defaults:
+      run:
+        working-directory: windows/webcheck-import
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable
+        with:
+          components: rustfmt, clippy
+      - run: cargo fmt -- --check
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: cargo test --locked

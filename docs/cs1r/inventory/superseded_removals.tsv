@@ -13,6 +13,21 @@
 #   removed_module <TAB> removed_test <TAB> repl_module <TAB> repl_test <TAB> reason
 # (module in manifest form, e.g. `prro::write_path_dps_error_routing`).
 #
+# SINCE 2026-12-15 — tests MOVED OUT of the rust/ workspace (another program's migration code is
+# a separate tool, owner's ruling of 2026-12-15). Two more row forms:
+#   * a replacement in a DECLARED package outside the workspace: repl_module is
+#     `<package folder>@<binary-id>`, e.g. `windows/webcheck-import@prro-webcheck-import::import`.
+#     The folder must be a line of docs/cs1r/inventory/out_of_workspace_packages.txt (an
+#     undeclared folder is RED), and the gate lists that package's tests itself (`cargo nextest
+#     list` in the folder) — a replacement the listing lacks is RED, as one missing from the
+#     workspace manifests is;
+#   * a removed source file that held NO test of its own (a helper module the test files
+#     include): `<repo path>  -  -  -  <reason>`. It may vanish only with such a NEW row and only
+#     when no remaining test file still includes it; a row whose file still exists is RED.
+# A removed test file under rust/<crate>/tests/ needs no row of its own: it may vanish when EVERY
+# test it held (its test binary's rows in the base, both profiles) has a NEW row with a valid
+# replacement. Any other recorded source file still may not vanish.
+#
 # SINCE 2026-12-13 NOTHING IS PRUNED AFTER A MERGE. A row whose removal is already in the base
 # (its test is absent from base and PR — or, for an inherited `#[ignore]`-flip row whose
 # replacement is the test itself, the flip is already in the base) is APPLIED: GREEN history.
@@ -70,3 +85,49 @@
 # Pruned since: 1 row (#502) — `held_send_auto_accept::t2_save_error_with_the_predecessor_as_latest_check_keeps_the_hold`,
 # superseded by `held_send_auto_accept::t2_save_error_with_the_predecessor_as_latest_check_is_sent_again_and_accepted`
 # (slice E1a, held resend). Pruned once #502 merged (origin/main 48bd06ac).
+#
+# Pending (branch refactor/webcheck-import-core-removal, owner's ruling 2026-12-15): the WebCheck
+# cashier import left the gateway core for the standalone tool windows/webcheck-import, which calls
+# `prro admin add-operator --if-absent --outcome-codes`. The tests of the removed
+# rust/prro/tests/webcheck_import.rs and webcheck_import_binary.rs moved to the tool's suite
+# (out-of-workspace replacements) or to the gateway's generic add-operator tests; the helper
+# rust/prro/tests/webcheck_fake/mod.rs goes with them.
+prro::webcheck_import	a_cashier_on_the_gateway_with_another_key_is_left_as_is	prro::add_operator_outcome	with_if_absent_a_cashier_with_another_key_is_left_as_is_81	the gateway leaves him and his key as they are; the tool's wording: import::a_cashier_on_the_gateway_with_another_key_is_left_as_is
+prro::webcheck_import	a_database_without_webchecks_operators_table_is_refused	windows/webcheck-import@prro-webcheck-import::database	a_database_without_webchecks_operators_table_is_refused	moved to the tool
+prro::webcheck_import	a_deferred_key_row_is_never_imported_neither_as_a_cashier_nor_as_his_key	windows/webcheck-import@prro-webcheck-import::import	a_deferred_key_row_is_never_imported_neither_as_a_cashier_nor_as_his_key	moved to the tool
+prro::webcheck_import	a_dry_run_checks_everything_and_writes_nothing	prro::add_operator_outcome	a_dry_run_checks_the_key_and_writes_nothing	the dry run's checks and 'nothing written' are the gateway's; no CA asked: add_operator_outcome::a_key_without_its_certificate_a_dry_run_asks_no_ca_and_the_real_run_is_86_without_one; the tool's report: import::a_dry_run_asks_the_gateway_to_check_only_and_says_what_would_be_done
+prro::webcheck_import	a_dry_run_names_who_is_already_on_the_gateway	windows/webcheck-import@prro-webcheck-import::import	a_dry_run_names_who_is_already_on_the_gateway	moved to the tool
+prro::webcheck_import	a_file_that_is_no_database_is_refused_as_unreadable	windows/webcheck-import@prro-webcheck-import::database	a_file_that_is_no_database_is_refused_as_unreadable	moved to the tool
+prro::webcheck_import	a_key_that_does_not_open_shows_no_password_and_no_full_tax_number_anywhere	windows/webcheck-import@prro-webcheck-import::process	a_key_that_does_not_open_shows_no_password_and_no_full_tax_number_anywhere	moved to the tool (its output, and the gateway's argv and environment); the gateway's token line: add_operator_outcome::a_key_that_does_not_open_with_the_password_is_83
+prro::webcheck_import	a_key_that_does_not_open_with_webchecks_password_is_skipped	windows/webcheck-import@prro-webcheck-import::import	a_key_that_does_not_open_with_webchecks_password_is_skipped	moved to the tool; the check is the gateway's: add_operator_outcome::a_key_that_does_not_open_with_the_password_is_83
+prro::webcheck_import	a_key_whose_certificate_names_another_person_is_skipped	windows/webcheck-import@prro-webcheck-import::import	a_key_whose_certificate_names_another_person_is_skipped	moved to the tool (relays KEY_OF_ANOTHER_PERSON); the check is the gateway's: operator_key_holder, add_operator_outcome::a_key_issued_to_another_person_is_85_by_the_last_four_digits
+prro::webcheck_import	a_key_whose_certificate_the_ca_does_not_give_is_skipped	windows/webcheck-import@prro-webcheck-import::import	a_key_whose_certificate_the_ca_does_not_give_is_skipped	moved to the tool; the gateway's NO_CERTIFICATE: add_operator_outcome::a_key_without_its_certificate_a_dry_run_asks_no_ca_and_the_real_run_is_86_without_one
+prro::webcheck_import	a_key_without_its_certificate_gets_it_from_the_ca_as_add_operator_does	prro::add_operator_outcome	a_key_without_its_certificate_gets_it_from_the_ca_and_the_cashier_is_registered	the fetch, the certificate saved beside the key and the registration are the gateway's (add_operator_outcome, a CA stand-in)
+prro::webcheck_import	a_missing_database_is_refused_by_its_register_without_listing_the_folder	windows/webcheck-import@prro-webcheck-import::database	a_missing_database_is_refused_by_its_register_without_listing_the_folder	moved to the tool
+prro::webcheck_import	a_missing_key_file_is_skipped_by_name_and_the_import_goes_on	windows/webcheck-import@prro-webcheck-import::import	a_missing_key_file_is_skipped_by_name_and_the_import_goes_on	moved to the tool; the gateway's KEY_FILE_MISSING: add_operator_outcome::a_missing_key_file_is_82
+prro::webcheck_import	a_production_register_imports_from_its_own_register_in_webcheck	windows/webcheck-import@prro-webcheck-import::import	a_production_register_imports_from_its_own_register_in_webcheck	moved to the tool
+prro::webcheck_import	a_production_register_takes_the_cashiers_of_the_same_register_only	windows/webcheck-import@prro-webcheck-import::import	a_production_register_takes_the_cashiers_of_the_same_register_only	moved to the tool (--test-register-only); the gateway's REGISTER_NOT_TEST: add_operator_outcome::test_register_only_refuses_a_production_register_88
+prro::webcheck_import	a_re_run_leaves_the_imported_cashiers_as_they_are	prro::add_operator_outcome	registered_and_a_re_run_with_if_absent_is_the_same_key_and_changes_nothing	the idempotent re-run is the gateway's --if-absent; the tool's wording: import::a_re_run_leaves_the_imported_cashiers_as_they_are
+prro::webcheck_import	a_register_not_on_the_gateway_is_refused	windows/webcheck-import@prro-webcheck-import::import	a_register_not_on_the_gateway_is_refused	moved to the tool; the gateway's REGISTER_UNKNOWN: add_operator_outcome::a_register_not_on_this_gateway_is_87
+prro::webcheck_import	a_register_number_that_is_not_digits_is_refused	windows/webcheck-import@prro-webcheck-import::database	a_register_number_that_is_not_digits_is_refused	moved to the tool
+prro::webcheck_import	a_tax_number_shows_its_last_four_digits	prro	cashier_keys::tests::a_tax_number_shows_its_last_four_digits	last4 moved to cashier_keys with its test (the tool has its own: password::a_tax_number_shows_its_last_four_digits)
+prro::webcheck_import	a_value_not_in_webchecks_form_is_the_password_as_written	windows/webcheck-import@prro-webcheck-import::password	a_value_not_in_webchecks_form_is_the_password_as_written	moved to the tool
+prro::webcheck_import	admin_ui_write_common::sha1_known_answers	prro::add_operator_outcome	admin_ui_write_common::sha1_known_answers	the shared harness module's own test, compiled into another binary that includes it
+prro::webcheck_import	an_expired_key_is_skipped_with_its_end_date	windows/webcheck-import@prro-webcheck-import::import	an_expired_key_is_skipped_with_its_end_date	moved to the tool; the gateway's CERTIFICATE_EXPIRED: add_operator_outcome::an_expired_key_is_84_with_its_end_date
+prro::webcheck_import	an_import_shows_no_password_and_no_full_tax_number_anywhere	windows/webcheck-import@prro-webcheck-import::process	the_password_reaches_the_gateway_on_its_stdin_only	moved to the tool: the real tool binary, a stand-in gateway program recording argv, stdin and environment
+prro::webcheck_import	beside_a_running_gateway_the_import_runs_and_says_so	windows/webcheck-import@prro-webcheck-import::import	beside_a_running_gateway_the_import_runs_and_says_so	moved to the tool; the gateway's service=running: add_operator_outcome::beside_the_running_gateway_the_token_line_says_so
+prro::webcheck_import	importing_one_register_leaves_the_other_registers_database_unopened	windows/webcheck-import@prro-webcheck-import::database	importing_one_register_leaves_the_other_databases_unopened	moved to the tool, and extended to the register's own <fn>_TS.db
+prro::webcheck_import	no_password_is_none	windows/webcheck-import@prro-webcheck-import::password	an_empty_password_is_empty_and_an_unreadable_one_is_unreadable	moved to the tool; an empty password is now told apart from an unreadable one
+prro::webcheck_import	nobody_imported_is_a_failure_with_exit_code_65_and_still_recorded	windows/webcheck-import@prro-webcheck-import::import	nobody_imported_is_a_failure_with_exit_code_65	moved to the tool; 'still recorded' (the summary audit row) is gone with the gateway's import
+prro::webcheck_import	only_inn_leaves_out_the_deferred_keys_of_cashiers_it_does_not_name	windows/webcheck-import@prro-webcheck-import::import	only_inn_leaves_out_the_deferred_keys_of_cashiers_it_does_not_name	moved to the tool
+prro::webcheck_import	only_inn_picks_one_cashier_of_two	windows/webcheck-import@prro-webcheck-import::import	only_inn_picks_one_cashier_of_two	moved to the tool
+prro::webcheck_import	rows_without_a_tax_number_a_name_or_a_password_are_skipped	windows/webcheck-import@prro-webcheck-import::import	rows_without_a_tax_number_a_name_or_a_password_are_skipped	moved to the tool
+prro::webcheck_import	the_webcheck_database_is_left_byte_for_byte_as_it_was_with_nothing_beside_it	windows/webcheck-import@prro-webcheck-import::database	the_webcheck_database_is_left_byte_for_byte_as_it_was_with_nothing_beside_it	moved to the tool
+prro::webcheck_import	two_cashiers_are_imported_with_the_keys_and_passwords_webcheck_holds	windows/webcheck-import@prro-webcheck-import::import	two_cashiers_are_imported_with_the_keys_and_passwords_webcheck_holds	moved to the tool (the password WebCheck holds is what the gateway gets); the registration: add_operator_outcome::registered_and_a_re_run_with_if_absent_is_the_same_key_and_changes_nothing
+prro::webcheck_import	webcheck_holding_its_database_locked_does_not_stop_the_import	windows/webcheck-import@prro-webcheck-import::database	webcheck_holding_its_database_locked_does_not_stop_the_import	moved to the tool
+prro::webcheck_import	webchecks_password_form_is_undone	windows/webcheck-import@prro-webcheck-import::password	webchecks_password_form_is_undone	moved to the tool
+prro::webcheck_import	with_the_gateway_stopped_the_import_says_nothing_about_a_running_one	windows/webcheck-import@prro-webcheck-import::import	with_the_gateway_stopped_the_import_says_nothing_about_a_running_one	moved to the tool
+prro::webcheck_import_binary	admin_ui_write_common::sha1_known_answers	prro::add_operator_outcome	admin_ui_write_common::sha1_known_answers	the shared harness module's own test, compiled into another binary that includes it
+prro::webcheck_import_binary	the_binary_imports_and_its_output_and_log_carry_no_password_and_no_full_tax_number	windows/webcheck-import@prro-webcheck-import::process	the_password_reaches_the_gateway_on_its_stdin_only	moved to the tool: the real tool binary and what it prints
+prro::webcheck_import_binary	the_binary_refuses_a_missing_database_by_its_register_without_listing_the_folder	windows/webcheck-import@prro-webcheck-import::process	the_binary_refuses_a_missing_database_by_its_register_without_listing_the_folder	moved to the tool: the real tool binary
+rust/prro/tests/webcheck_fake/mod.rs	-	-	-	the fake WebCheck folder of the two removed test files; no test of its own (the tool has its own: windows/webcheck-import/tests/common/mod.rs)

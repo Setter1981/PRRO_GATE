@@ -27,7 +27,6 @@ pub mod runtime;
 pub mod services;
 pub mod transports;
 pub mod update;
-pub mod webcheck_import;
 
 // `test-support` exposes seams no shipped program may have — among them a way to inject a
 // self-update release key (`update::manifest::Trust::for_test`). It is never a default

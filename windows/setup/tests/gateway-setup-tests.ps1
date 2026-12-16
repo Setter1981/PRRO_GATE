@@ -14,8 +14,10 @@
       test), ospus.ini with password values, Logo\ChekFooterSection.ini, and DB\, Keys\, Lic\,
       Backup\ files that the guard must refuse;
     - a copy of the kit's scripts re-encoded the way build.sh ships them (UTF-8 BOM, CRLF);
-    - prro.exe replaced (PRRO_RIG_GATEWAY_EXE) by a .cmd stub that logs its arguments and fakes
-      `admin import-webcheck-operators` (present / absent / failing).
+    - prro.exe replaced (PRRO_RIG_GATEWAY_EXE) by a .cmd stub that logs its arguments and answers
+      `admin add-operator --help` (with / without --outcome-codes), and prro-webcheck-import.exe
+      replaced (PRRO_RIG_IMPORT_EXE) by a .cmd stub that logs its arguments and fakes the
+      import (dry run / real / failing).
   PRRO_WEBCHECK_DIR always names the fake folder: the real %ProgramData%\WebCheck is never read.
   No network, no key, no password.
 
@@ -37,6 +39,7 @@ $kit = Join-Path $work 'kit'
 $fakeWebCheck = Join-Path $work 'ProgramData\WebCheck'
 $noWebCheck = Join-Path $work 'ProgramData\NoWebCheckHere'
 $stub = Join-Path $kit 'prro.cmd'
+$importStub = Join-Path $kit 'prro-webcheck-import.cmd'
 $stubLog = Join-Path $kit 'prro-calls.log'
 $answersFile = Join-Path $kit 'gateway-answers.json'
 $keyFile = Join-Path $work 'test-cashier.key'
@@ -116,15 +119,23 @@ foreach ($name in @('rehearsal.ps1', 'rig-mapping.ps1', 'rig-webcheck.ps1', 'rig
     [IO.File]::WriteAllText((Join-Path $kit $name), $text, $bom)
 }
 
-# prro.exe stand-in: logs every call; `admin import-webcheck-operators` answers --help (present),
-# --dry-run (a preview line) and the real run; FAKE_PRRO_NO_IMPORT - an older build without the
-# command; FAKE_PRRO_IMPORT_FAIL - the real run fails.
+# prro.exe stand-in: logs every call; `admin add-operator --help` names --outcome-codes (what the
+# import program needs of the gateway); FAKE_PRRO_NO_IMPORT - an older build without it.
 $stubText = @(
     '@echo off'
     '>>"%~dp0prro-calls.log" echo %*'
-    'if not "%~2"=="import-webcheck-operators" exit /b 0'
-    'if defined FAKE_PRRO_NO_IMPORT goto noimport'
-    'if "%~3"=="--help" exit /b 0'
+    'if not "%~2"=="add-operator" exit /b 0'
+    'if not "%~3"=="--help" exit /b 0'
+    'if defined FAKE_PRRO_NO_IMPORT exit /b 0'
+    'echo       --outcome-codes  For a calling program'
+    'exit /b 0'
+) -join "`r`n"
+[IO.File]::WriteAllText($stub, $stubText + "`r`n", [Text.Encoding]::ASCII)
+# prro-webcheck-import.exe stand-in: logs every call (prefixed with its name, into the same log),
+# answers --dry-run (a preview line) and the real run; FAKE_PRRO_IMPORT_FAIL - the real run fails.
+$importStubText = @(
+    '@echo off'
+    '>>"%~dp0prro-calls.log" echo prro-webcheck-import %*'
     'echo %* | findstr /c:"--dry-run" >nul'
     'if not errorlevel 1 goto dryrun'
     'if defined FAKE_PRRO_IMPORT_FAIL goto fail'
@@ -135,19 +146,17 @@ $stubText = @(
     'exit /b 0'
     ':fail'
     'echo error: the WebCheck database could not be read 1>&2'
-    'exit /b 1'
-    ':noimport'
-    "echo error: unrecognized subcommand 'import-webcheck-operators' 1>&2"
-    'exit /b 2'
+    'exit /b 65'
 ) -join "`r`n"
-[IO.File]::WriteAllText($stub, $stubText + "`r`n", [Text.Encoding]::ASCII)
+[IO.File]::WriteAllText($importStub, $importStubText + "`r`n", [Text.Encoding]::ASCII)
 
 $savedEnv = @{}
-foreach ($name in @('PRRO_WEBCHECK_DIR', 'PRRO_RIG_GATEWAY_EXE', 'PRRO_RIG_DATA', 'PRRO_WEBCHECK_TEE_SPOOL', 'PRRO_RIG_DPS_ENDPOINT', 'FAKE_PRRO_NO_IMPORT', 'FAKE_PRRO_IMPORT_FAIL')) {
+foreach ($name in @('PRRO_WEBCHECK_DIR', 'PRRO_RIG_GATEWAY_EXE', 'PRRO_RIG_IMPORT_EXE', 'PRRO_RIG_DATA', 'PRRO_WEBCHECK_TEE_SPOOL', 'PRRO_RIG_DPS_ENDPOINT', 'FAKE_PRRO_NO_IMPORT', 'FAKE_PRRO_IMPORT_FAIL')) {
     $savedEnv[$name] = [Environment]::GetEnvironmentVariable($name)
 }
 $env:PRRO_WEBCHECK_DIR = $fakeWebCheck
 $env:PRRO_RIG_GATEWAY_EXE = $stub
+$env:PRRO_RIG_IMPORT_EXE = $importStub
 $env:PRRO_WEBCHECK_TEE_SPOOL = Join-Path $work 'spool'
 $env:PRRO_RIG_DPS_ENDPOINT = $null
 $env:FAKE_PRRO_NO_IMPORT = $null
@@ -195,7 +204,9 @@ function Invoke-Setup([string]$arguments = '', [string[]]$stdin = @(), [hashtabl
 }
 
 function Get-Calls($run, [string]$pattern) { return @($run.calls | Where-Object { $_ -match $pattern }) }
-function Get-ImportCalls($run) { return @(Get-Calls $run '\bimport-webcheck-operators\b' | Where-Object { $_ -notmatch '--help' }) }
+function Get-ImportCalls($run) { return @(Get-Calls $run '^prro-webcheck-import ') }
+# The gateway's add-operator, not its --help probe.
+function Get-AddOperatorCalls($run) { return @(Get-Calls $run '\badd-operator\b' | Where-Object { $_ -notmatch '--help' }) }
 function Show-Output($run) { Write-Host ('    | ' + (($run.out -split "`r?`n") -join "`n    | ")) }
 
 try {
@@ -332,7 +343,9 @@ try {
     $imports = @(Get-ImportCalls $run)
     Check 'the import is called exactly once (the dry run), for the chosen register' ($imports.Count -eq 1 -and $imports[0] -match '--dry-run' -and $imports[0] -match '--webcheck-fn 4000000001\b' -and $imports[0] -match '--fn 4000000101\b') ($imports -join ' | ')
     Check 'no call ever names a register that was not chosen' (@($run.calls | Where-Object { $_ -match '4000000002|4000000003' }).Count -eq 0)
-    Check 'nothing asks for a cashier or a password' (@(Get-Calls $run 'add-operator').Count -eq 0)
+    Check 'nothing asks for a cashier or a password' (@(Get-AddOperatorCalls $run).Count -eq 0)
+    Check 'the probe asked the gateway for add-operator --outcome-codes, once' (@(Get-Calls $run 'add-operator --help').Count -eq 1)
+    Check 'the import program is told where the gateway program is' ($imports.Count -eq 1 -and $imports[0].Contains('--gateway ') -and $imports[0].Contains($stub))
     Check 'the summary masks the tax number' ($run.out.Contains('****7890') -and -not $run.out.Contains('1234567890') -and -not $run.out.Contains('1122334455'))
     Check 'the summary separates the not-chosen registers' ($run.out.Contains($notChosenText))
     Check 'the summary says where the cashiers come from' ($run.out.Contains($cashiersText) -and $run.out.Contains($noPasswordsText))
@@ -365,8 +378,8 @@ try {
     Check 'the real import: exactly once, the chosen register only' ($real.Count -eq 1 -and $real[0] -match '--config prro.toml --fn 4000000101 ' -and $real[0] -match '--webcheck-fn 4000000001\b') ($imports -join ' | ')
     Check 'the dry run before it: exactly once' (@($imports | Where-Object { $_ -match '--dry-run' }).Count -eq 1)
     Check 'no call names a register that was not chosen' (@($run.calls | Where-Object { $_ -match '4000000002|4000000003' }).Count -eq 0)
-    Check 'no add-operator (no password asked)' (@(Get-Calls $run 'add-operator').Count -eq 0)
-    $order = @($run.calls | ForEach-Object { if ($_ -match '^migrate') { 'migrate' } elseif ($_ -match 'add-fn') { 'add-fn' } elseif ($_ -match 'import-webcheck-operators.*--dry-run') { 'dry' } elseif ($_ -match 'import-webcheck-operators --config') { 'import' } })
+    Check 'no add-operator (no password asked)' (@(Get-AddOperatorCalls $run).Count -eq 0)
+    $order = @($run.calls | ForEach-Object { if ($_ -match '^migrate') { 'migrate' } elseif ($_ -match 'add-fn') { 'add-fn' } elseif ($_ -match '^prro-webcheck-import .*--dry-run') { 'dry' } elseif ($_ -match '^prro-webcheck-import ') { 'import' } })
     Check 'order: probe, preview (migrate, add-fn, dry run), then migrate, add-fn, import' (($order -join ',') -eq 'migrate,add-fn,dry,migrate,add-fn,import') ($order -join ',')
     if ($run.code -ne 0) { Show-Output $run }
 
@@ -460,17 +473,17 @@ try {
     Check 'exits 0, writes nothing' ($run.code -eq 0 -and -not (Test-Path -LiteralPath $run.data)) "exit=$($run.code)"
     Check 'says plainly that WebCheck was not found' ($run.out.Contains($noWebCheck) -or $run.out.Contains('WebCheck:'))
     Check 'every old answer is in the summary (register, tax, WebCheck register, cashier)' ($run.out.Contains('4000000101') -and $run.out.Contains('****5678') -and $run.out.Contains('4000000001') -and $run.out.Contains('****0001') -and $run.out.Contains('Test Cashier'))
-    Check 'the gateway is not asked to import anything' (@(Get-Calls $run 'import-webcheck-operators').Count -eq 0)
+    Check 'the gateway is not asked to import anything' (@(Get-ImportCalls $run).Count -eq 0)
     if ($run.code -ne 0) { Show-Output $run }
     $env:PRRO_WEBCHECK_DIR = $fakeWebCheck
 
-    Write-Host 'Fallback: an older gateway without import-webcheck-operators'
+    Write-Host 'Fallback: an older gateway without add-operator --outcome-codes'
     Write-Answers $oneChosen
     $run = Invoke-Setup '-Yes' @('3000000001', 'Test Cashier', 'test-cashier.key', '') @{ FAKE_PRRO_NO_IMPORT = '1' }
     Check 'exits 0' ($run.code -eq 0) "exit=$($run.code)"
-    Check 'says so plainly (names the missing command)' ($run.out.Contains('import-webcheck-operators'))
-    Check 'only the probe asked about the command' (@(Get-Calls $run 'import-webcheck-operators').Count -eq 1 -and @(Get-Calls $run 'import-webcheck-operators --help').Count -eq 1)
-    $op = @(Get-Calls $run 'add-operator')
+    Check 'says so plainly (names the missing option)' ($run.out.Contains('add-operator --outcome-codes'))
+    Check 'only the probe asked about the command, the import program never ran' (@(Get-ImportCalls $run).Count -eq 0 -and @(Get-Calls $run 'add-operator --help').Count -eq 1)
+    $op = @(Get-AddOperatorCalls $run)
     Check 'the cashier is added the old way (the gateway asks the key password)' ($op.Count -eq 1 -and $op[0] -match '--fn 4000000101 --inn 3000000001 ' -and $op[0] -match 'test-cashier\.key') ($op -join ' | ')
     if (Test-Path -LiteralPath (Join-Path $run.data 'rehearsal.settings.json')) {
         $mapping = Get-RigMapping ([IO.File]::ReadAllText((Join-Path $run.data 'rehearsal.settings.json')) | ConvertFrom-Json)
@@ -478,14 +491,22 @@ try {
     }
     if ($run.code -ne 0) { Show-Output $run }
 
+    Write-Host 'Fallback: the import program is not in the kit'
+    $run = Invoke-Setup '-Yes' @('3000000001', 'Test Cashier', 'test-cashier.key', '') @{ PRRO_RIG_IMPORT_EXE = (Join-Path $kit 'no-such-import.exe') }
+    $env:PRRO_RIG_IMPORT_EXE = $importStub
+    Check 'exits 0' ($run.code -eq 0) "exit=$($run.code)"
+    Check 'says so plainly (names the missing program)' ($run.out.Contains('no-such-import.exe'))
+    Check 'the gateway is not even probed; the cashier is added the old way' (@(Get-Calls $run 'add-operator --help').Count -eq 0 -and @(Get-AddOperatorCalls $run).Count -eq 1)
+    if ($run.code -ne 0) { Show-Output $run }
+
     Write-Host 'Fallback: the import fails after the confirmation'
     $run = Invoke-Setup '-Yes' @('3000000001', 'Test Cashier', 'test-cashier.key', '') @{ FAKE_PRRO_IMPORT_FAIL = '1' }
     Check 'exits 0' ($run.code -eq 0) "exit=$($run.code)"
     $real = @(Get-ImportCalls $run | Where-Object { $_ -notmatch '--dry-run' })
-    $op = @(Get-Calls $run 'add-operator')
+    $op = @(Get-AddOperatorCalls $run)
     Check 'the import was tried once, then the cashier added the old way' ($real.Count -eq 1 -and $op.Count -eq 1)
     $lastTwo = @($run.calls | Select-Object -Last 2)
-    Check 'add-operator comes after the failed import' ($lastTwo.Count -eq 2 -and $lastTwo[0] -match 'import-webcheck-operators' -and $lastTwo[1] -match 'add-operator')
+    Check 'add-operator comes after the failed import' ($lastTwo.Count -eq 2 -and $lastTwo[0] -match '^prro-webcheck-import ' -and $lastTwo[1] -match 'add-operator')
     Check 'the gateway''s error is shown' ($run.out.Contains('could not be read'))
     if ($run.code -ne 0) { Show-Output $run }
     Remove-Answers
