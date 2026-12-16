@@ -1,9 +1,12 @@
 test-support	prro	prro	admin_ui::new_register::tests::a_draft_is_its_sessions_only	false
 test-support	prro	prro	admin_ui::new_register::tests::a_draft_lives_fifteen_minutes_to_the_second	false
+test-support	prro	prro	admin_ui::new_register::tests::a_draft_put_back_is_swept_at_its_own_deadline	false
+test-support	prro	prro	admin_ui::new_register::tests::a_draft_that_expired_while_taken_out_does_not_come_back	false
 test-support	prro	prro	admin_ui::new_register::tests::a_drafts_debug_hides_the_secret	false
 test-support	prro	prro	admin_ui::new_register::tests::a_missing_field_is_named_and_marked	false
 test-support	prro	prro	admin_ui::new_register::tests::a_picked_register_preselects_the_mode_and_carries_the_warning_fields	false
 test-support	prro	prro	admin_ui::new_register::tests::a_taken_draft_comes_back_unless_it_expired	false
+test-support	prro	prro	admin_ui::new_register::tests::an_uploaded_key_file_goes_unless_kept	false
 test-support	prro	prro	admin_ui::new_register::tests::forgetting_an_owner_drops_only_its_drafts	false
 test-support	prro	prro	admin_ui::new_register::tests::how_far_a_draft_reaches	false
 test-support	prro	prro	admin_ui::new_register::tests::the_certificate_window_is_exact	false
