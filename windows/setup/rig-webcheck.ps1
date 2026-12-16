@@ -324,8 +324,9 @@ function Get-GatewaySetupSummary($webCheck, $setup) {
             $lines += "    ширина бумаги $($r.webcheck.printer_width) — для сведения: в шлюзе она задаётся в его окне настроек и здесь не записывается"
         }
     }
+    $lines += ''
+    $lines += 'Офлайн-коды касса шлюза запрашивает у ДПС сама, пока она онлайн и смена открыта, когда свободных остаётся не больше минимума (auto_replenish_codes = true).'
     if ($null -ne $setup.PSObject.Properties['emergency_regime']) {
-        $lines += ''
         $lines += Get-EmergencyRegimeText ([bool]$setup.emergency_regime)
     }
     $lines += ''

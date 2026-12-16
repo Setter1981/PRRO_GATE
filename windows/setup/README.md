@@ -127,7 +127,12 @@ readings and fake Defender operations; never the real `%ProgramData%\WebCheck`, 
 Defender. CI runs both in `windows-smoke` before the gateway build.
 
 The gateway in the kit is for the rehearsal only: `gateway-setup.cmd` hard-codes
-`--fiscal-mode test` and the demo DPS endpoint. Rehearsal data lives in
+`--fiscal-mode test` and the demo DPS endpoint. It also always writes, with no question,
+`[offline] auto_replenish_codes = true` (`auto_replenish_min_free = 50`, `auto_replenish_batch = 500`;
+a register with its own min / max from WebCheck uses those) — the register asks DPS for offline
+codes by itself while online with an opened shift — and `[supervisor.dps] command_url`, DPS's
+read-only command API (the registers a key may work with, for "Заповнити з ДПС" on the admin
+page's "Нова каса"). Rehearsal data lives in
 `%ProgramData%\PrroWebCheckRig` (`PRRO_RIG_DATA` overrides it; `PRRO_WEBCHECK_TEE_SPOOL`
 overrides where the mirror reads the recording — both used by the check below).
 

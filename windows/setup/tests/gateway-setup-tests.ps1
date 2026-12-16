@@ -208,6 +208,22 @@ function Get-ImportCalls($run) { return @(Get-Calls $run '^prro-webcheck-import 
 # The gateway's add-operator, not its --help probe.
 function Get-AddOperatorCalls($run) { return @(Get-Calls $run '\badd-operator\b' | Where-Object { $_ -notmatch '--help' }) }
 function Show-Output($run) { Write-Host ('    | ' + (($run.out -split "`r?`n") -join "`n    | ")) }
+# The body of one prro.toml table: from its "[name]" line to the next table header (or the end).
+function Get-TomlSection([string]$text, [string]$name) {
+    $m = [regex]::Match($text, '(?ms)^\[' + [regex]::Escape($name) + '\]$(.*?)(?=^\[|\z)')
+    if ($m.Success) { return $m.Groups[1].Value }
+    return ''
+}
+$autoCodesLines = @('auto_replenish_codes = true', 'auto_replenish_min_free = 50', 'auto_replenish_batch = 500')
+$commandUrlLine = 'command_url = "http://fs.tax.gov.ua:8609/fs/cmd"'
+function Test-AutoCodes([string]$toml) {
+    $section = Get-TomlSection $toml 'offline'
+    foreach ($line in $autoCodesLines) { if ($section -notmatch ('(?m)^' + [regex]::Escape($line) + '$')) { return $false } }
+    return ([regex]::Matches($toml, '(?m)^auto_replenish_').Count -eq 3)
+}
+function Test-CommandUrl([string]$toml) {
+    return ((Get-TomlSection $toml 'supervisor.dps') -match ('(?m)^' + [regex]::Escape($commandUrlLine) + '$') -and [regex]::Matches($toml, '(?m)^command_url\b').Count -eq 1)
+}
 
 try {
     # ---- the guard, the INI reader, the parsers (in this process) ---------------------------
@@ -331,6 +347,7 @@ try {
     $split = $text.IndexOf($notChosenText)
     Check 'the not-chosen registers are listed apart ("ne obrani - ne chipaiemo")' ($split -gt 0 -and $text.IndexOf('4000000002') -gt $split -and $text.IndexOf('4000000003') -gt $split -and $text.IndexOf('4000000001') -lt $split)
     Check 'says cashiers and keys come from WebCheck, passwords not shown' ($text.Contains($cashiersText) -and $text.Contains($noPasswordsText))
+    Check 'says the offline codes are asked for automatically (auto_replenish_codes = true)' ($text.Contains('auto_replenish_codes = true'))
 
     # ---- GatewaySetup end to end (child processes) -------------------------------------------
     $previewDirsBefore = Get-PreviewDirs
@@ -362,6 +379,8 @@ try {
         $tomlText = [IO.File]::ReadAllText($toml)
         Check 'prro.toml: the test register on its port, the demo DPS, [supervisor] where add-register finds it' ($tomlText.Contains('fn = "4000000101"') -and $tomlText.Contains('port = 18080') -and $tomlText.Contains('endpoint = "https://cabinet.tax.gov.ua:9443"') -and $tomlText.Contains("`n[supervisor]`n"))
         Check 'prro.toml: no WebCheck register in it' (-not ($tomlText -match '400000000[123]'))
+        Check 'prro.toml: [offline] asks for offline codes by itself (auto_replenish_codes = true, min_free 50, batch 500), nowhere else' (Test-AutoCodes $tomlText)
+        Check 'prro.toml: command_url (the command API) under [supervisor.dps] and nowhere else; [supervisor] still where add-register finds it' ((Test-CommandUrl $tomlText) -and $tomlText.Contains("`n[supervisor]`n"))
     }
     $settingsFile = Join-Path $run.data 'rehearsal.settings.json'
     Check 'rehearsal.settings.json written' (Test-Path -LiteralPath $settingsFile)
@@ -557,6 +576,7 @@ try {
         $written = if (Test-Path -LiteralPath $tomlFile) { [IO.File]::ReadAllText($tomlFile) } else { '' }
         Check "answers $($case[0]): set up, prro.toml has '$($case[2])' under [offline]" ($run.code -eq 0 -and $written -match ('(?s)\[offline\].*' + [regex]::Escape($case[2]))) "exit=$($run.code)"
         Check "answers $($case[0]): the summary before the writes says '$($case[2])'" ($run.out.Contains($case[2]) -and $run.out.IndexOf($case[2]) -lt $run.out.IndexOf($tomlFile))
+        Check "answers $($case[0]): prro.toml asks for offline codes by itself and names the command API (always, whatever the answer)" ((Test-AutoCodes $written) -and (Test-CommandUrl $written))
         if ($run.code -ne 0) { Show-Output $run }
     }
     Remove-Answers

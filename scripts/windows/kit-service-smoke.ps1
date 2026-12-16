@@ -83,6 +83,9 @@ try {
         '-WebCheckFn', '4000000002', '-Port', "$Port", '-SkipOperator', '-Yes')
     Check 'the kit sets the gateway up' ($code -eq 0) "exit=$code"
     Check 'the config and the databases are there' ((Test-Path (Join-Path $data 'gateway\prro.toml')) -and (Test-Path (Join-Path $data 'gateway\var\prro.sqlite3')))
+    # The setup ran this prro.exe's migrate and add-fn on that file: its config parser took it.
+    $tomlText = if (Test-Path (Join-Path $data 'gateway\prro.toml')) { [IO.File]::ReadAllText((Join-Path $data 'gateway\prro.toml')) } else { '' }
+    Check 'the config prro.exe accepted asks for offline codes by itself and names the command API' ($tomlText.Contains('auto_replenish_codes = true') -and $tomlText.Contains('command_url = "http://fs.tax.gov.ua:8609/fs/cmd"'))
 
     if (-not $isAdmin) {
         $code = Invoke-Kit @('-Action', 'GatewayServiceOn')
