@@ -1163,6 +1163,55 @@ pub async fn newest_submitted_state(
     .await
 }
 
+/// The register's newest SUBMITTED document as `(lnd, doc_type, server_fiscal_no)` — the SAME
+/// cohort and order as [`last_submitted_server_fiscal_no`] (so the same document): what the check
+/// before deregistration (`services::reconciliation::deregistration_check`) compares the tax
+/// service's latest document with BY NUMBER, and whose kind tells whether it is a Z report.
+/// `None` ⟺ nothing submitted. Read-only, pool-bound, no write-tx.
+pub async fn newest_submitted_doc(
+    pool: &SqlitePool,
+    fiscal_number: &str,
+) -> sqlx::Result<Option<(i64, String, String)>> {
+    sqlx::query_as::<_, (i64, String, String)>(
+        // ordering-justified: `ux_fd_fn_lnd(fiscal_number, lnd)` is UNIQUE and this query is
+        // scoped to one `fiscal_number`, so `lnd` breaks every tie — a total order (the same
+        // winner as `last_submitted_server_fiscal_no`).
+        "SELECT lnd, doc_type, server_fiscal_no FROM fiscal_documents \
+         WHERE fiscal_number = ? AND state IN ('SENT', 'KVT1', 'KVT2', 'ACK') \
+               AND server_fiscal_no IS NOT NULL AND length(server_fiscal_no) > 0 \
+         ORDER BY lnd DESC \
+         LIMIT 1",
+    )
+    .bind(fiscal_number)
+    .fetch_optional(pool)
+    .await
+}
+
+/// One Z report or offline-session BEGIN / END of a register:
+/// `(lnd, doc_type, state, offline_fiscal_no, server_fiscal_no)`.
+pub type ClosingDocRow = (i64, String, String, Option<i64>, Option<String>);
+
+/// The register's Z reports and offline-session BEGIN / END documents (the offline notices), in
+/// chain order — the documents Order 317 (section III point 2) wants delivered before a
+/// register's registration is cancelled; walked by the check before deregistration
+/// (`services::reconciliation::deregistration_check`). Read-only, pool-bound, no write-tx.
+pub async fn z_and_offline_notice_docs(
+    pool: &SqlitePool,
+    fiscal_number: &str,
+) -> sqlx::Result<Vec<ClosingDocRow>> {
+    sqlx::query_as::<_, ClosingDocRow>(
+        // ordering-justified: `ux_fd_fn_lnd(fiscal_number, lnd)` is UNIQUE and the query is scoped
+        // to one register, so `lnd` is a total order — the first one reported is always the same.
+        "SELECT lnd, doc_type, state, offline_fiscal_no, server_fiscal_no FROM fiscal_documents \
+         WHERE fiscal_number = ? \
+           AND doc_type IN ('Z_REPORT', 'OFFLINE_SESSION_BEGIN', 'OFFLINE_SESSION_END') \
+         ORDER BY lnd ASC",
+    )
+    .bind(fiscal_number)
+    .fetch_all(pool)
+    .await
+}
+
 /// M1 review item 2(b), 2026-06-11 — the FN's highest **submitted** `lnd`: the
 /// max `lnd` over docs in `{SENT, KVT1, KVT2, ACK}` carrying a non-empty
 /// `server_fiscal_no` (the same "submitted tip" cohort as

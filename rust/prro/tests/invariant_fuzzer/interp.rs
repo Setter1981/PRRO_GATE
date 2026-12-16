@@ -55,7 +55,7 @@ use prro::transports::dps::error::{AuthorizationKind, DpsError};
 use crate::common::scripted_dps::{PeerAcceptance, PeerLedger, PeerMismatch, ScriptedDps};
 use crate::common::{det_signing_ctx, drain_test_guard};
 use crate::op::{
-    DpsScript, L5Kind, Op, OperatorResolutionKind, ReplenishLeaf, Stage, WireResponse,
+    Basket, DpsScript, L5Kind, Op, OperatorResolutionKind, ReplenishLeaf, Stage, WireResponse,
 };
 
 /// A `(previous_hash, unsigned_xml_sha256)` chain-hash pair as read from a
@@ -72,6 +72,32 @@ const SERVER_FISCAL_NO: &str = "DPS-FN-ONLINE-1";
 const SELL_PAYLOAD: &str = r#"{"items":[{"code":"item-1","name":"Test item","price_kop":15000,"quantity_thousandths":1000,"sum_kop":15000}],"payments":[{"name":"Cash","sum_kop":15000,"type_code":"0"}]}"#;
 const TAXABLE_PAYLOAD: &str = r#"{"items":[{"code":"tax-1","name":"Taxed item","price_kop":15000,"quantity_thousandths":1000,"sum_kop":15000,"tax_group_1":1}],"payments":[{"name":"Cash","sum_kop":15000,"type_code":"0"}]}"#;
 const TOTAL_KOP: i64 = 15000;
+/// Print oracle — [`Basket::Excise`]: one line in «ГБ» (group 5, excise 5 % inside the price,
+/// VAT 0 %), 150.00 in cash — the rehearsal's group (2026-12-15).
+const EXCISE_PAYLOAD: &str = r#"{"items":[{"code":"gb-1","name":"Excise item","price_kop":15000,"quantity_thousandths":1000,"sum_kop":15000,"tax_group_1":5}],"payments":[{"name":"Cash","sum_kop":15000,"type_code":"0"}]}"#;
+/// Print oracle — [`Basket::NoVat`]: one line in «Ж» (group 9, no VAT), 150.00 in cash.
+const NO_VAT_PAYLOAD: &str = r#"{"items":[{"code":"zh-1","name":"No VAT item","price_kop":15000,"quantity_thousandths":1000,"sum_kop":15000,"tax_group_1":9}],"payments":[{"name":"Cash","sum_kop":15000,"type_code":"0"}]}"#;
+/// Print oracle — [`Basket::Mixed`]: «ГА» 2 × 30.00 (VAT 20 % + excise 5 %), «ДБ» 40.00 (excise
+/// 7.5 %, VAT 0 %), «Ж» 50.00 (no VAT) — 150.00 in cash.
+const MIXED_PAYLOAD: &str = r#"{"items":[{"code":"ga-1","name":"Wine","price_kop":3000,"quantity_thousandths":2000,"sum_kop":6000,"tax_group_1":4},{"code":"db-1","name":"Levy item","price_kop":4000,"quantity_thousandths":1000,"sum_kop":4000,"tax_group_1":7},{"code":"zh-2","name":"No VAT item","price_kop":5000,"quantity_thousandths":1000,"sum_kop":5000,"tax_group_1":9}],"payments":[{"name":"Cash","sum_kop":15000,"type_code":"0"}]}"#;
+/// The tax groups the baskets use, as the gateway's default table has them
+/// (`runtime/bootstrap.rs` `DEFAULT_TAX_GROUPS`): `(group, letter, excise %, VAT %, TXAL)`.
+const BASKET_TAX_GROUPS: [(i64, &str, f64, f64, i64); 4] = [
+    (4, "ГА", 5.0, 20.0, 2),
+    (5, "ГБ", 5.0, 0.0, 2),
+    (7, "ДБ", 7.5, 0.0, 2),
+    (9, "Ж", 0.0, 0.0, 0),
+];
+
+/// The converted payload a sale / return carries under `basket`.
+fn basket_payload(basket: Basket) -> &'static str {
+    match basket {
+        Basket::Plain => SELL_PAYLOAD,
+        Basket::Excise => EXCISE_PAYLOAD,
+        Basket::NoVat => NO_VAT_PAYLOAD,
+        Basket::Mixed => MIXED_PAYLOAD,
+    }
+}
 /// Live SHIFT_OPEN payload consumed by stage_sign's `ShiftOpenJson`.
 const SHIFT_OPEN_PAYLOAD: &str = r#"{"opening_sum_kop":0}"#;
 /// A live Z_REPORT's inbox payload is the wire intent; inline Z dispatch
@@ -244,6 +270,9 @@ pub struct FuzzCtx {
     /// The last successfully-issued inbox row — replayed (idempotent no-op) by
     /// `DuplicateIdemKey` so a replay mints no NEW doc.
     last_row: Option<InboxRow>,
+    /// Print oracle — what every sale / return this ctx seeds from now on carries
+    /// ([`Op::Basket`]); [`Basket::Plain`] (the untaxed line) until a basket op says otherwise.
+    basket: Basket,
     /// Peer-tip axis PHASE A (spec `2026-07-31-spec-fuzzer-peer-tip-axis.md`):
     /// the harness's model of the DPS peer's chain tip.  Observes every wire
     /// send and records a mismatch whenever an outgoing document's
@@ -293,6 +322,7 @@ impl FuzzCtx {
             last_calls: Arc::new(AtomicUsize::new(0)),
             seq: 0,
             last_row: None,
+            basket: Basket::Plain,
             cashier: CASHIER.to_string(),
             register_keys: None,
             peer: PeerLedger::new(peer_pool, FN.to_string()),
@@ -334,6 +364,7 @@ impl FuzzCtx {
             last_calls: Arc::new(AtomicUsize::new(0)),
             seq: 0,
             last_row: None,
+            basket: Basket::Plain,
             cashier: CASHIER.to_string(),
             register_keys: None,
             peer: PeerLedger::new(peer_pool, fn_id.to_string()),
@@ -374,6 +405,7 @@ impl FuzzCtx {
             last_calls: Arc::new(AtomicUsize::new(0)),
             seq: 0,
             last_row: None,
+            basket: Basket::Plain,
             cashier: CASHIER.to_string(),
             register_keys: None,
             peer: PeerLedger::new(peer_pool, fn_id.to_string()),
@@ -411,6 +443,7 @@ impl FuzzCtx {
             last_calls: Arc::new(AtomicUsize::new(0)),
             seq: 0,
             last_row: None,
+            basket: Basket::Plain,
             cashier: CASHIER.to_string(),
             register_keys: None,
             peer: PeerLedger::new(peer_pool, fn_id.to_string()),
@@ -491,6 +524,7 @@ impl FuzzCtx {
             last_calls: Arc::new(AtomicUsize::new(0)),
             seq: 0,
             last_row: None,
+            basket: Basket::Plain,
             cashier: CASHIER.to_string(),
             register_keys: None,
             peer: PeerLedger::new(peer_pool, FN.to_string()),
@@ -520,6 +554,7 @@ impl FuzzCtx {
             last_calls: Arc::new(AtomicUsize::new(0)),
             seq: 0,
             last_row: None,
+            basket: Basket::Plain,
             cashier: CASHIER.to_string(),
             register_keys: None,
             peer: PeerLedger::new(peer_pool, FN.to_string()),
@@ -555,6 +590,7 @@ impl FuzzCtx {
             last_calls: Arc::new(AtomicUsize::new(0)),
             seq: 0,
             last_row: None,
+            basket: Basket::Plain,
             cashier: CASHIER.to_string(),
             register_keys: None,
             peer: PeerLedger::new(peer_pool, FN.to_string()),
@@ -588,6 +624,7 @@ impl FuzzCtx {
             last_calls: Arc::new(AtomicUsize::new(0)),
             seq: 0,
             last_row: None,
+            basket: Basket::Plain,
             cashier: CASHIER.to_string(),
             register_keys: None,
             peer: PeerLedger::new(peer_pool, FN.to_string()),
@@ -922,7 +959,7 @@ impl FuzzCtx {
 
     async fn seed_inbox_sell(&mut self) -> InboxRow {
         let idem = self.next_idem();
-        seed_inbox_keyed(&self.pool, &self.fn_id, &self.cashier, &idem, "SELL").await
+        self.seed_inbox_check(&idem, "SELL").await
     }
 
     /// PR-R-fuzz — seed a `RETURN` inbox row (the shared converted CheckJson
@@ -930,7 +967,70 @@ impl FuzzCtx {
     /// not the payload — same shape as a SELL row).
     async fn seed_inbox_return(&mut self) -> InboxRow {
         let idem = self.next_idem();
-        seed_inbox_keyed(&self.pool, &self.fn_id, &self.cashier, &idem, "RETURN").await
+        self.seed_inbox_check(&idem, "RETURN").await
+    }
+
+    /// A check-class inbox row carrying the ctx's current basket ([`Op::Basket`]); the untaxed
+    /// `SELL_PAYLOAD` (through `seed_inbox_keyed`, as before the basket existed) for
+    /// [`Basket::Plain`].
+    async fn seed_inbox_check(&self, idem: &str, operation_type: &str) -> InboxRow {
+        match self.basket {
+            Basket::Plain => {
+                seed_inbox_keyed(&self.pool, &self.fn_id, &self.cashier, idem, operation_type).await
+            }
+            basket => {
+                seed_inbox_keyed_payload(
+                    &self.pool,
+                    &self.fn_id,
+                    &self.cashier,
+                    idem,
+                    operation_type,
+                    basket_payload(basket),
+                    Some(TOTAL_KOP),
+                )
+                .await
+            }
+        }
+    }
+
+    /// Print oracle — switch the basket ([`Op::Basket`]). The groups a taxed basket names are
+    /// seeded into the register's tax table the first time (an operator's configuration, not a
+    /// ledger row: nothing the no-mutation set reads moves).
+    pub async fn set_basket(&mut self, basket: Basket) {
+        if basket != Basket::Plain {
+            for (tx_num, letter, dtpr, txpr, txal) in BASKET_TAX_GROUPS {
+                let exists: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM tax_groups WHERE fn = ? AND tx_num = ?",
+                )
+                .bind(self.fn_id())
+                .bind(tx_num)
+                .fetch_one(&self.pool_secure)
+                .await
+                .expect("tax group lookup");
+                if exists == 0 {
+                    tax_groups::insert(
+                        &self.pool_secure,
+                        &NewTaxGroup {
+                            fn_id: self.fn_id.clone(),
+                            tx_num,
+                            letter: letter.to_string(),
+                            dtpr,
+                            txpr,
+                            txal,
+                            txty: 0,
+                        },
+                    )
+                    .await
+                    .expect("seed a basket's tax group");
+                }
+            }
+        }
+        self.basket = basket;
+    }
+
+    /// The basket the ctx's sales / returns carry now.
+    pub fn basket(&self) -> Basket {
+        self.basket
     }
 
     async fn seed_inbox_taxable(&mut self, operation_type: &str) -> InboxRow {
@@ -1841,6 +1941,12 @@ pub async fn run_op(ctx: &mut FuzzCtx, op: &Op) -> RealOutcome {
         Op::OfflineSellDuringGoingOnline => offline_sell_during_going_online(ctx).await,
         Op::SellWithClosedShift => sell_with_closed_shift(ctx).await,
         Op::OperatorComplete(kind) => operator_complete(ctx, *kind).await,
+        // Print oracle — no request reaches the gateway: the basket only decides what the later
+        // sales / returns carry. Row-less, like a refusal (the model predicts `NoMutation`).
+        Op::Basket(basket) => {
+            ctx.set_basket(*basket).await;
+            RealOutcome::Refused(format!("basket {basket:?}: no request, nothing minted"))
+        }
     }
 }
 

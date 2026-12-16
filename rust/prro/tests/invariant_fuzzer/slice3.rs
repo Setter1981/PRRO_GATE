@@ -1086,12 +1086,20 @@ fn scenario() -> impl Strategy<Value = Scenario> {
     ]
 }
 
-/// A slice-3 case: a scenario and a flat intent stream after its prefix.
+/// A slice-3 case: a scenario and a flat intent stream after its prefix. The print oracle's
+/// baskets are put between the steps by a pure function of the drawn steps
+/// (`strategy::with_baskets`: no draw of their own, so every seed decodes as before).
 pub fn s3_case() -> impl Strategy<Value = (Scenario, Vec<S3Op>)> {
-    (scenario(), prop::collection::vec(s3_op(), 1..=8))
+    (scenario(), prop::collection::vec(s3_op(), 1..=8)).prop_map(|(scenario, steps)| {
+        let steps = crate::strategy::with_baskets(steps, |_, b| S3Op::Core(Op::Basket(b)));
+        (scenario, steps)
+    })
 }
 
-/// The multi-register slice-3 stream: each intent routed to one of two registers.
+/// The multi-register slice-3 stream: each intent routed to one of two registers (a basket to the
+/// register of the step it precedes).
 pub fn s3_multi_sequence() -> impl Strategy<Value = Vec<(usize, S3Op)>> {
-    prop::collection::vec((0..2usize, s3_op()), 1..=10)
+    prop::collection::vec((0..2usize, s3_op()), 1..=10).prop_map(|steps| {
+        crate::strategy::with_baskets(steps, |(r, _), b| (*r, S3Op::Core(Op::Basket(b))))
+    })
 }

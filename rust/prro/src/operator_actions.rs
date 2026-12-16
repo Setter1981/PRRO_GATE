@@ -1,7 +1,8 @@
 //! Operator actions that change the LEDGER — one implementation, three entries.
 //!
 //! The actions: `reset-stop-mode`, `recheck-tip`, `check-held`, `resolve-operator-pending`,
-//! `go-offline`, `go-online`, `request-offline-codes`, `adopt-register`. Each is run by
+//! `go-offline`, `go-online`, `request-offline-codes`, `adopt-register`, and the READ-ONLY
+//! `check-before-deregistration` (writes nothing, sends no document). Each is run by
 //! [`ActionRunner::execute`] and by nothing else:
 //!
 //! - **the admin page** (its "Обслуговування" page) — inside the running service, through
@@ -110,6 +111,11 @@ pub enum ActionRequest {
         #[serde(default)]
         resume_after_other_program: bool,
     },
+    /// READ-ONLY: may the register be taken off the tax service's books
+    /// (`services::reconciliation::deregistration_check`)? Nothing is written, no document sent.
+    CheckBeforeDeregistration {
+        fiscal_number: String,
+    },
 }
 
 impl ActionRequest {
@@ -124,6 +130,7 @@ impl ActionRequest {
             Self::GoOnline { .. } => "go-online",
             Self::RequestOfflineCodes { .. } => "request-offline-codes",
             Self::AdoptRegister { .. } => "adopt-register",
+            Self::CheckBeforeDeregistration { .. } => "check-before-deregistration",
         }
     }
 
@@ -136,7 +143,8 @@ impl ActionRequest {
             | Self::GoOffline { fiscal_number, .. }
             | Self::GoOnline { fiscal_number, .. }
             | Self::RequestOfflineCodes { fiscal_number, .. }
-            | Self::AdoptRegister { fiscal_number, .. } => fiscal_number,
+            | Self::AdoptRegister { fiscal_number, .. }
+            | Self::CheckBeforeDeregistration { fiscal_number } => fiscal_number,
         }
     }
 
@@ -202,6 +210,9 @@ impl ActionRequest {
                 dry_run,
                 resume_after_other_program,
             },
+            Self::CheckBeforeDeregistration { fiscal_number } => {
+                OperatorAction::CheckBeforeDeregistration { fiscal_number }
+            }
         })
     }
 }
@@ -309,13 +320,21 @@ pub enum OperatorAction {
         /// The consent to adopt a register WITH history here (`--resume-after-other-program`).
         resume_after_other_program: bool,
     },
+    /// READ-ONLY: may the register be taken off the tax service's books?
+    CheckBeforeDeregistration {
+        fiscal_number: String,
+    },
 }
 
 impl OperatorAction {
-    /// An action that writes nothing at all (`adopt-register --dry-run`): run without the
-    /// `OPERATOR_ACTION` row an action run inside the service otherwise leaves.
+    /// An action that writes nothing at all (`adopt-register --dry-run`,
+    /// `check-before-deregistration`): run without the `OPERATOR_ACTION` row an action run inside
+    /// the service otherwise leaves.
     pub fn writes_nothing(&self) -> bool {
-        matches!(self, Self::AdoptRegister { dry_run: true, .. })
+        matches!(
+            self,
+            Self::AdoptRegister { dry_run: true, .. } | Self::CheckBeforeDeregistration { .. }
+        )
     }
 
     pub fn command(&self) -> &'static str {
@@ -328,6 +347,7 @@ impl OperatorAction {
             Self::GoOnline { .. } => "go-online",
             Self::RequestOfflineCodes { .. } => "request-offline-codes",
             Self::AdoptRegister { .. } => "adopt-register",
+            Self::CheckBeforeDeregistration { .. } => "check-before-deregistration",
         }
     }
 
@@ -340,7 +360,8 @@ impl OperatorAction {
             | Self::GoOffline { fiscal_number, .. }
             | Self::GoOnline { fiscal_number, .. }
             | Self::RequestOfflineCodes { fiscal_number, .. }
-            | Self::AdoptRegister { fiscal_number, .. } => fiscal_number,
+            | Self::AdoptRegister { fiscal_number, .. }
+            | Self::CheckBeforeDeregistration { fiscal_number } => fiscal_number,
         }
     }
 }
@@ -358,6 +379,8 @@ pub enum ActionOutcome {
     WentOnline(GoOnlineOutcome),
     CodesRequested(ReplenishOutcome),
     RegisterAdopted(AdoptRegisterOutcome),
+    /// `check-before-deregistration`: every line and the verdict; nothing was written.
+    DeregistrationChecked(crate::services::reconciliation::deregistration_check::Checked),
 }
 
 /// What the command line prints for an action, and its exit code — the control channel's
@@ -612,6 +635,64 @@ pub fn report(command: &str, result: &Result<ActionOutcome, AdminError>) -> Acti
             endpoint,
             report,
         }) => dry_run_report(fiscal_number, endpoint.as_deref(), report),
+        ActionOutcome::DeregistrationChecked(checked) => deregistration_report(checked),
+    }
+}
+
+/// What `prro admin check-before-deregistration` prints: the address asked, one line per check,
+/// the verdict, then — last — what the gateway does not know. Exit 0 — can be deregistered; 65 —
+/// not yet; 75 / 77 — the tax service could not be asked.
+fn deregistration_report(
+    checked: &crate::services::reconciliation::deregistration_check::Checked,
+) -> ActionReport {
+    use crate::services::reconciliation::deregistration_check::{Outcome, Verdict, NOT_KNOWN};
+    const TAG: &str = "ADMIN_CHECK_BEFORE_DEREGISTRATION";
+    let mut lines = vec![format!(
+        "{TAG} fiscal_number={} endpoint={} — read-only: nothing is written, no document is sent",
+        checked.fiscal_number,
+        checked.endpoint.as_deref().unwrap_or("unknown")
+    )];
+    for line in &checked.report.lines {
+        let name = line.check.name();
+        lines.push(match &line.outcome {
+            Outcome::Ok(found) => format!("  {name}: ok — {found}"),
+            Outcome::Blocks(blocker) => format!(
+                "  {name}: blocks ({}): {}",
+                blocker.code(),
+                blocker.message()
+            ),
+            Outcome::NotAnswered(not_asked) => format!(
+                "  {name}: not answered ({}): {}",
+                not_asked.class.code(),
+                not_asked.message()
+            ),
+            Outcome::NotEvaluated(why) => format!("  {name}: not evaluated — {why}"),
+        });
+    }
+    lines.push(match &checked.report.verdict {
+        Verdict::Can => {
+            format!(
+                "{TAG} VERDICT can be deregistered — everything this gateway issued is delivered"
+            )
+        }
+        Verdict::NotYet(blocking) => format!(
+            "{TAG} VERDICT NOT yet — blocking: {}",
+            blocking
+                .iter()
+                .map(|c| c.name())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        Verdict::NotKnown(not_asked) => format!(
+            "{TAG} VERDICT not known — the tax service could not be asked ({})",
+            not_asked.class.code()
+        ),
+    });
+    lines.push(format!("{TAG} NOTE {NOT_KNOWN}"));
+    ActionReport {
+        exit_code: checked.report.exit_code(),
+        stdout: lines,
+        stderr: Vec::new(),
     }
 }
 
@@ -1001,6 +1082,37 @@ impl ActionRunner {
                     tax_number,
                     summary,
                 )))
+            }
+            OperatorAction::CheckBeforeDeregistration { fiscal_number } => {
+                use crate::services::reconciliation::adopt::TaxService;
+                use crate::services::reconciliation::deregistration_check::{check, Checked};
+                // The register and its key, found as every action finds them: an unknown register
+                // is refused here; the address is the routing's (a test register is asked at its
+                // test address only). No loaded key is not a refusal — it is the check's first
+                // line, and the tax service is not asked.
+                let register = match self.register(fiscal_number).await {
+                    Ok(register) => Some(register),
+                    Err(AdminError::NoOperatorKey(_)) => None,
+                    Err(e) => return Err(e),
+                };
+                let tax = register.as_ref().and_then(|(registry, fn_sign)| {
+                    registry.get(fiscal_number).map(|binding| TaxService {
+                        dps: binding.dps.as_ref(),
+                        fn_sign,
+                        endpoint: registry.endpoint_of(fiscal_number),
+                    })
+                });
+                // Read and asked under the lease (a sale does not move what it reports), the
+                // two questions outside every transaction; nothing is written.
+                let _lease = self.lease(fiscal_number).await?;
+                let report = check(pool, fiscal_number, tax).await.map_err(|e| {
+                    AdminError::Infrastructure(format!("check-before-deregistration: {e:#}"))
+                })?;
+                Ok(ActionOutcome::DeregistrationChecked(Checked {
+                    fiscal_number: fiscal_number.clone(),
+                    endpoint: tax.and_then(|t| t.endpoint).map(str::to_string),
+                    report,
+                }))
             }
         }
     }
