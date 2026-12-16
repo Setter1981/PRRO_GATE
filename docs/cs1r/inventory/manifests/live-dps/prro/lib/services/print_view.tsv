@@ -6,12 +6,14 @@ live-dps	prro	prro	services::print_view::tests::a_row_whose_excise_cannot_be_com
 live-dps	prro	prro	services::print_view::tests::a_short_form_row_has_no_excise_and_still_prints	false
 live-dps	prro	prro	services::print_view::tests::a_short_form_tax_row_is_refused_unless_its_code_needs_no_rate	false
 live-dps	prro	prro	services::print_view::tests::a_stored_hash_of_another_length_is_refused_not_printed	false
+live-dps	prro	prro	services::print_view::tests::a_stored_stamp_of_any_shape_is_printed_as_stored	false
 live-dps	prro	prro	services::print_view::tests::an_excise_of_nothing_prints_no_row_as_the_signed_z_writes_none	false
 live-dps	prro	prro	services::print_view::tests::an_unreadable_refusal_names_what_could_not_be_read	false
 live-dps	prro	prro	services::print_view::tests::error_codes_are_stable	false
 live-dps	prro	prro	services::print_view::tests::payment_class_is_cash_only_for_code_zero	false
 live-dps	prro	prro	services::print_view::tests::signed_ts_parses_into_its_local_fields	false
 live-dps	prro	prro	services::print_view::tests::tax_codes_8_9_10_print_their_wording_others_the_stored_rate	false
+live-dps	prro	prro	services::print_view::tests::the_excise_guard_and_the_printed_levy_row_agree_on_every_rate	false
 live-dps	prro	prro	services::print_view::tests::the_levy_at_seven_and_a_half_percent_is_the_pension_fund_every_other_an_excise	false
 live-dps	prro	prro	services::print_view::tests::the_never_a_receipt_states_refuse_even_with_a_number	false
 live-dps	prro	prro	services::print_view::tests::the_printed_report_shows_the_excise_and_counts_it_in_the_tax_total	false

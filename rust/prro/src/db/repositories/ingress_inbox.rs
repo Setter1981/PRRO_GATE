@@ -270,6 +270,26 @@ pub async fn peek_fiscal_number_by_request_id(
     Ok(row.map(|r| r.fiscal_number))
 }
 
+/// Is a request already recorded under `(fiscal_number, idempotency_key)`, in any state?
+/// Read-only, no lease. The ingress's excise guard (`runtime::ingress::convert`, operator
+/// decision 2026-12-16) stands aside for such a request: it was judged when it was first
+/// converted, and [`insert`] answers its retry (replay / conflict) — a setting changed since must
+/// not turn the retry of an issued receipt into a refusal.
+pub async fn is_recorded(
+    pool: &SqlitePool,
+    fiscal_number: &str,
+    idempotency_key: &str,
+) -> sqlx::Result<bool> {
+    let n: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM ingress_inbox WHERE fiscal_number = ? AND idempotency_key = ?",
+    )
+    .bind(fiscal_number)
+    .bind(idempotency_key)
+    .fetch_one(pool)
+    .await?;
+    Ok(n > 0)
+}
+
 /// W5 / W0-1 §3.1 stage 1 — atomically claim an inbox row for
 /// processing.  CAS `status = 'NEW' → 'PROCESSING'` keyed on
 /// `request_id`.  Returns:
