@@ -469,6 +469,26 @@ pub async fn compute_budgets_for_fn(
     })
 }
 
+/// Does the monthly limit bar `fiscal_number` from working OFFLINE now — the limit enforced
+/// (`toggles.month_168h`) and the month's offline time at 168 h or more? THE predicate of entering
+/// offline: the automatic entry (`auto_entry::enter`) and the operator's go-offline
+/// (`admin::refuse_go_offline_past_month_limit`) both ask it. The limit is on offline work: an
+/// ONLINE register keeps selling online whatever the month says (`inline::enforce_time_budgets`).
+pub async fn offline_month_used_up(
+    pool: &SqlitePool,
+    clock: &dyn Clock,
+    toggles: EnforcementToggles,
+    fiscal_number: &str,
+) -> Result<bool, sqlx::Error> {
+    if !toggles.month_168h {
+        return Ok(false);
+    }
+    Ok(compute_budgets_for_fn(pool, clock, fiscal_number)
+        .await?
+        .month_seconds
+        .is_some_and(|used| used >= OFFLINE_MONTH_MAX_SECONDS))
+}
+
 impl Budgets {
     /// The over-budget admission verdict for a NEW ordinary op given the
     /// per-budget enforcement toggles (RULING 3.3). `None` ⇒ admit.

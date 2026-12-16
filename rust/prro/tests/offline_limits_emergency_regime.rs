@@ -757,3 +757,145 @@ async fn with_the_limits_enforced_the_refusal_stands_and_no_regime_row_is_writte
         .await
         .is_empty());
 }
+
+// ════════════════════════════════════════════════════════════════════════════
+// The limits are on OFFLINE work: an ONLINE register sells online whatever the month says;
+// entering offline past an enforced 168 h is refused — automatically and by the operator alike.
+// ════════════════════════════════════════════════════════════════════════════
+
+/// A binding whose tax service acknowledges `acks` documents, in order.
+async fn rebind_acking(app: &App, clock_ts: &str, acks: &[&str]) -> Arc<dyn WritePathEntry> {
+    let dps: Arc<dyn DpsChannel> = Arc::new(
+        StubDpsChannel::with_queue(acks.iter().map(|s| Ok(ack(s))).collect())
+            .with_last_chk_queue(acks.iter().map(|s| Ok(kvt1(s))).collect()),
+    );
+    let registry = BindingsRegistry::build_from_db(app.db_secure(), app.db(), dps, &FixtureLoader)
+        .await
+        .expect("registry");
+    production_write_path_with_clock(
+        app.clone(),
+        Arc::new(registry),
+        Arc::new(FixedClock::from_rfc3339(clock_ts)),
+    )
+}
+
+/// The register ONLINE, its shift opened online 30 minutes before the clock, and 168 h of
+/// offline work behind it this month (one closed session, 1–8 July).
+const CLOCK_PAST_MONTH: &str = "2026-07-20T12:30:00Z";
+async fn online_past_168h(extra: &str) -> App {
+    let (app, _wp0) = boot_opened_shift(extra, CLOCK_PAST_MONTH).await;
+    set_shift_open_business_ts(app.db(), "2026-07-20T12:00:00Z").await;
+    seed_closed_session(app.db(), "2026-07-01T00:00:00Z", "2026-07-08T00:00:00Z").await;
+    assert_eq!(mode(app.db()).await, "ONLINE");
+    app
+}
+
+async fn open_sessions(pool: &SqlitePool) -> i64 {
+    sqlx::query_scalar(
+        "SELECT COUNT(*) FROM offline_sessions WHERE fiscal_number = ? AND state = 'OPEN'",
+    )
+    .bind(FN)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn with_the_limits_enforced_an_online_register_past_168h_still_sells_online() {
+    let app = online_past_168h("").await;
+    assert!(
+        time_budget::offline_month_used_up(
+            app.db(),
+            &FixedClock::from_rfc3339(CLOCK_PAST_MONTH),
+            time_budget::EnforcementToggles::default(),
+            FN,
+        )
+        .await
+        .unwrap(),
+        "premise: the month is used up and the limit enforced"
+    );
+
+    let wp = rebind_acking(&app, CLOCK_PAST_MONTH, &["DPS-SFN-SELL"]).await;
+    let outcome = drive(&*wp, app.db(), sell("idem-er-online-1"))
+        .await
+        .expect("an online sale of an ONLINE register is not refused for the month");
+    assert_eq!(outcome.document_state, DocState::Ack);
+
+    // Offline it is refused: the same register taken offline (the library door asks nothing).
+    prro::admin::go_offline(app.db(), FN, "net drop")
+        .await
+        .expect("GO_OFFLINE");
+    seed_codes(app.db(), 5).await;
+    let code = refused(drive(&*wp, app.db(), sell("idem-er-online-2")).await);
+    assert_eq!(code, "OFFLINE_MONTH_LIMIT_EXCEEDED");
+}
+
+/// The 36 h check reads the register's OPEN session; whatever such a row says while the register
+/// is ONLINE, an online sale is not judged by it.
+#[tokio::test]
+async fn with_the_limits_enforced_an_online_register_is_not_judged_by_an_open_session_row() {
+    let (app, _wp0) = boot_opened_shift("", CLOCK_FRESH).await;
+    sqlx::query(
+        "INSERT INTO offline_sessions (offline_session_id, fiscal_number, state, opened_at) \
+         VALUES (randomblob(16), ?, 'OPEN', '2026-07-05T23:30:00Z')",
+    )
+    .bind(FN)
+    .execute(app.db())
+    .await
+    .unwrap();
+    let budgets =
+        time_budget::compute_budgets_for_fn(app.db(), &FixedClock::from_rfc3339(CLOCK_FRESH), FN)
+            .await
+            .unwrap();
+    assert!(budgets.session_seconds.unwrap() >= time_budget::OFFLINE_SESSION_MAX_SECONDS);
+    assert_eq!(mode(app.db()).await, "ONLINE");
+
+    let wp = rebind_acking(&app, CLOCK_FRESH, &["DPS-SFN-SELL"]).await;
+    let outcome = drive(&*wp, app.db(), sell("idem-er-online-36"))
+        .await
+        .expect("an online sale of an ONLINE register is not refused for an offline session");
+    assert_eq!(outcome.document_state, DocState::Ack);
+}
+
+#[tokio::test]
+async fn the_operators_go_offline_past_an_enforced_168h_is_refused_like_the_automatic_entry() {
+    use prro::admin::AdminError;
+    use prro::operator_actions::{ActionRunner, OperatorAction};
+    let app = online_past_168h("").await;
+    seed_codes(app.db(), 5).await;
+    let runner = ActionRunner::command_line(app.clone())
+        .with_clock(Arc::new(FixedClock::from_rfc3339(CLOCK_PAST_MONTH)));
+    let action = OperatorAction::GoOffline {
+        fiscal_number: FN.into(),
+        reason: "net drop".into(),
+    };
+
+    match runner.execute(&action, None).await {
+        Err(e @ AdminError::MonthLimitReached { .. }) => {
+            assert!(e.to_string().contains("MONTH_LIMIT_REACHED"), "{e}")
+        }
+        other => panic!("expected the month refusal, got {other:?}"),
+    }
+    assert_eq!(mode(app.db()).await, "ONLINE", "nothing changed");
+    assert_eq!(open_sessions(app.db()).await, 0, "no session opened");
+}
+
+#[tokio::test]
+async fn with_the_limits_lifted_the_operators_go_offline_past_168h_is_allowed() {
+    use prro::operator_actions::{ActionOutcome, ActionRunner, OperatorAction};
+    let app = online_past_168h(REGIME).await;
+    seed_codes(app.db(), 5).await;
+    let runner = ActionRunner::command_line(app.clone())
+        .with_clock(Arc::new(FixedClock::from_rfc3339(CLOCK_PAST_MONTH)));
+    let action = OperatorAction::GoOffline {
+        fiscal_number: FN.into(),
+        reason: "net drop".into(),
+    };
+
+    match runner.execute(&action, None).await {
+        Ok(ActionOutcome::WentOffline(_)) => {}
+        other => panic!("expected the register offline, got {other:?}"),
+    }
+    assert_eq!(mode(app.db()).await, "OFFLINE");
+    assert_eq!(open_sessions(app.db()).await, 1);
+}
