@@ -36,6 +36,8 @@ struct Done {
     page_body: String,
     mode: String,
     doc_state: Option<String>,
+    /// The register's offline sessions, in any state.
+    offline_sessions: i64,
     /// The action's own audit rows: (severity, actor, payload without per-run ids).
     action_rows: Vec<(String, Option<String>, Value)>,
     /// The `OPERATOR_ACTION` rows: (actor, payload).
@@ -67,6 +69,7 @@ async fn run(
         page_body: String::new(),
         mode: String::new(),
         doc_state: None,
+        offline_sessions: 0,
         action_rows: Vec::new(),
         calls: Vec::new(),
     };
@@ -101,6 +104,12 @@ async fn run(
         }
     }
     done.mode = mode(&stand.pool).await;
+    done.offline_sessions =
+        sqlx::query_scalar("SELECT COUNT(*) FROM offline_sessions WHERE fiscal_number = ?")
+            .bind(FN)
+            .fetch_one(&stand.pool)
+            .await
+            .unwrap();
     if with_doc {
         done.doc_state = Some(doc_state(&stand.pool).await);
     }
@@ -174,6 +183,15 @@ fn stop_mode(pool: &sqlx::SqlitePool) -> futures::future::BoxFuture<'_, ()> {
 fn online(_pool: &sqlx::SqlitePool) -> futures::future::BoxFuture<'_, ()> {
     Box::pin(async {})
 }
+/// ONLINE, with an offline code the session's BEGIN can take (one the tax service issued):
+/// the operator's go-offline needs one.
+fn online_with_a_code(pool: &sqlx::SqlitePool) -> futures::future::BoxFuture<'_, ()> {
+    Box::pin(async move {
+        prro::admin::seed_dps_offline_codes(pool, FN, &["PATHS-CODE-1".to_string()])
+            .await
+            .expect("seed a code");
+    })
+}
 fn offline(pool: &sqlx::SqlitePool) -> futures::future::BoxFuture<'_, ()> {
     Box::pin(set_mode(pool, "OFFLINE"))
 }
@@ -211,7 +229,7 @@ async fn reset_stop_mode_three_ways() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn go_offline_three_ways() {
     let all = three_ways(
-        online,
+        online_with_a_code,
         ActionRequest::GoOffline {
             fiscal_number: FN.into(),
             reason: "provider outage".into(),
@@ -297,6 +315,60 @@ async fn a_refusal_is_the_same_on_every_path() {
     }
     assert_eq!(reports[0].exit_code, 64);
     assert_eq!(reports[0], reports[1]);
+}
+
+/// The operator's go-offline with no offline code the session's BEGIN could take: refused alike
+/// on every path — the same code and sentence, nothing changed (no mode change, no session, no
+/// `ADMIN_GO_OFFLINE` row) — the mirror of `go_offline_three_ways`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn go_offline_without_a_code_is_refused_alike_on_every_path() {
+    let request = ActionRequest::GoOffline {
+        fiscal_number: FN.into(),
+        reason: "provider outage".into(),
+    };
+    let mut reports = Vec::new();
+    for path in PATHS {
+        let d = run(
+            path,
+            online,
+            request.clone(),
+            &[("reason", "provider outage")],
+            "ADMIN_GO_OFFLINE",
+            false,
+        )
+        .await;
+        assert_eq!(
+            (d.mode.as_str(), d.offline_sessions, d.action_rows.len()),
+            ("ONLINE", 0, 0),
+            "{path:?}: nothing changed"
+        );
+        if path == Path3::Page {
+            assert_eq!(d.page_status, Some(409), "{}", d.page_body);
+            assert!(
+                d.page_body.contains("У каси немає офлайн-кодів"),
+                "{}",
+                d.page_body
+            );
+            assert!(
+                d.page_body
+                    .contains("go-offline refused (NO_OFFLINE_CODES)"),
+                "the command's own sentence is shown: {}",
+                d.page_body
+            );
+        } else {
+            reports.push(d.report.unwrap());
+        }
+    }
+    assert_eq!(reports[0].exit_code, 64, "{:?}", reports[0]);
+    assert!(
+        reports[0].stderr[0].contains("go-offline refused (NO_OFFLINE_CODES)"),
+        "{:?}",
+        reports[0]
+    );
+    assert_eq!(
+        reports[0], reports[1],
+        "the channel answers what the command says by itself"
+    );
 }
 
 /// While the service holds the register's write lease (a sale in flight), an action waits for

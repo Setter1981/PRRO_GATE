@@ -370,6 +370,13 @@ pub async fn seed_code_range_tx(
     Ok(res.rows_affected())
 }
 
+/// The offline codes a document can take: unused, and issued by the tax service (`dps_code`) —
+/// not the ordinal-only rows `seed-codes` writes (B8-1). ONE definition: the selection that
+/// takes a code ([`acquire_code_tx`]) and the count of what is left to take
+/// (`auto_entry::unused_offline_codes`, asked before the register goes offline) are both
+/// built from it.
+pub(crate) const USABLE_CODE: &str = "consumed_at IS NULL AND dps_code IS NOT NULL";
+
 /// Atomically pick the lowest available `code_lnd` for the FN and
 /// mark it consumed by `document_id`.
 ///
@@ -409,27 +416,26 @@ pub async fn acquire_code_tx(
     fiscal_number: &str,
     document_id: DocumentId,
 ) -> Result<AcquiredCode, OfflineSessionError> {
-    // B8-1: `AND dps_code IS NOT NULL` in both the outer WHERE and the inner
-    // subquery ensures only DPS-issued real codes are acquired.  Drill rows
+    // B8-1: [`USABLE_CODE`] (`dps_code IS NOT NULL`) in both the outer WHERE and the
+    // inner subquery ensures only DPS-issued real codes are acquired.  Drill rows
     // seeded via `seed_code_range_tx` (dps_code NULL) are deliberately skipped
     // — a pool containing only drill rows surfaces as `CodePoolExhausted`,
     // which the caller maps to `Refused(CodePoolExhausted)`.
-    let row: Result<Option<(i64, String, String)>, sqlx::Error> = sqlx::query_as(
+    let row: Result<Option<(i64, String, String)>, sqlx::Error> = sqlx::query_as(&format!(
         // ordering-justified: the sub-select PROJECTS the very column it orders by
         // (`code_lnd`), so even if two rows tied the returned VALUE would be identical —
         // the result is deterministic regardless of which tied row the plan picks.
         "UPDATE offline_codes \
          SET consumed_at = CURRENT_TIMESTAMP, consumed_by_document_id = ? \
          WHERE fiscal_number = ? \
-           AND consumed_at IS NULL \
-           AND dps_code IS NOT NULL \
+           AND {USABLE_CODE} \
            AND code_lnd = ( \
                SELECT code_lnd FROM offline_codes \
-               WHERE fiscal_number = ? AND consumed_at IS NULL AND dps_code IS NOT NULL \
+               WHERE fiscal_number = ? AND {USABLE_CODE} \
                ORDER BY code_lnd ASC LIMIT 1 \
            ) \
          RETURNING code_lnd, consumed_at, dps_code",
-    )
+    ))
     .bind(DbDocumentId(document_id))
     .bind(fiscal_number)
     .bind(fiscal_number)
