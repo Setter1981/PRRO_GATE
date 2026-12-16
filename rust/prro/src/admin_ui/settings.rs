@@ -1423,4 +1423,49 @@ mod tests {
             "Оберіть, що робити із залишком готівки між змінами: переносити чи обнуляти."
         );
     }
+
+    /// The hint under the excise-sale section, for each of the four combinations of the two
+    /// settings in force: the sale of excise groups carried out or not (a return needs the УКТ ЗЕД
+    /// code either way), stamps counted strictly (by the piece) or not (portions possible), and
+    /// on every register the stamp's shape and once per receipt.
+    #[test]
+    fn the_excise_sale_hint_says_what_each_setting_in_force_does() {
+        let hint = |allowed: bool, whole_units_only: bool| {
+            excise_sale_hint(excise_sale_settings::ExciseSaleSettings {
+                allowed,
+                whole_units_only,
+            })
+        };
+        assert_eq!(
+            hint(false, false),
+            "Зараз: продаж товарів підакцизних податкових груп не проводиться; повернення — з \
+             кодом УКТ ЗЕД; кількість акцизних марок не перевіряється (продаж порціями можливий). \
+             На кожній касі акцизна марка — 4 латинські літери та 6 цифр і лише один раз у чеку."
+        );
+        assert_eq!(
+            hint(true, false),
+            "Зараз: продаж товарів підакцизних податкових груп дозволено; кожен такий рядок — з \
+             кодом УКТ ЗЕД; кількість акцизних марок не перевіряється (продаж порціями можливий). \
+             На кожній касі акцизна марка — 4 латинські літери та 6 цифр і лише один раз у чеку."
+        );
+        assert_eq!(
+            hint(false, true),
+            "Зараз: продаж товарів підакцизних податкових груп не проводиться; повернення — з \
+             кодом УКТ ЗЕД; акцизні марки перевіряються суворо (продаж поштучно: марка на кожну \
+             пляшку). На кожній касі акцизна марка — 4 латинські літери та 6 цифр і лише один раз \
+             у чеку."
+        );
+        assert_eq!(
+            hint(true, true),
+            "Зараз: продаж товарів підакцизних податкових груп дозволено; кожен такий рядок — з \
+             кодом УКТ ЗЕД; акцизні марки перевіряються суворо (продаж поштучно: марка на кожну \
+             пляшку). На кожній касі акцизна марка — 4 латинські літери та 6 цифр і лише один раз \
+             у чеку."
+        );
+        assert_eq!(
+            hint(false, false),
+            excise_sale_hint(excise_sale_settings::ExciseSaleSettings::DEFAULT),
+            "no row: the defaults' hint"
+        );
+    }
 }
