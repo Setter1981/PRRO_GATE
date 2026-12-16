@@ -1182,7 +1182,15 @@ pub(super) async fn new_register_post(
                 ),
                 listener_note(s, &fiscal_number),
             );
-            signed_in_page_in(&st, &sess, Section::NewRegister, "Касу додано", false, &body).await
+            signed_in_page_in(
+                &st,
+                &sess,
+                Section::NewRegister,
+                "Касу додано",
+                false,
+                &body,
+            )
+            .await
         }
         Err(m) => {
             new_register_page(

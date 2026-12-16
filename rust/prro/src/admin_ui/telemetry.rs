@@ -173,7 +173,15 @@ pub(super) async fn what_is_sent(State(st): State<AdminUiState>, headers: Header
         l2 = esc(LEVEL2_SENDS),
         never = esc(NEVER_SENT),
     );
-    signed_in_page_in(&st, &sess, Section::Gateway, "Що надсилається", false, &body).await
+    signed_in_page_in(
+        &st,
+        &sess,
+        Section::Gateway,
+        "Що надсилається",
+        false,
+        &body,
+    )
+    .await
 }
 
 /// `POST /problemy/povidomyty` — "Повідомити про проблему": the operator's words, kept here,

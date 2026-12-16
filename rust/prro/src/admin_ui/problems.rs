@@ -157,7 +157,15 @@ pub(super) async fn page(
     if current.is_some() {
         body.push_str("</tbody></table></div>");
     }
-    signed_in_page_in(&st, &sess, Section::Problems, "Журнал проблем", false, &body).await
+    signed_in_page_in(
+        &st,
+        &sess,
+        Section::Problems,
+        "Журнал проблем",
+        false,
+        &body,
+    )
+    .await
 }
 
 /// `POST /problemy/:id/perehlianuto` — mark a row "переглянуто".

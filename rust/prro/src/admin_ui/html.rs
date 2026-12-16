@@ -429,8 +429,14 @@ mod tests {
             }
         }
         let p = page("T", Some("t<k"), None, "<p>x</p>");
-        assert!(p.contains(&format!("<a href=\"/\"{CURRENT}>Каси</a>")), "{p}");
-        assert!(p.contains("<form method=\"post\" action=\"/logout\">"), "{p}");
+        assert!(
+            p.contains(&format!("<a href=\"/\"{CURRENT}>Каси</a>")),
+            "{p}"
+        );
+        assert!(
+            p.contains("<form method=\"post\" action=\"/logout\">"),
+            "{p}"
+        );
         assert!(p.contains("name=\"csrf\" value=\"t&lt;k\""), "escaped: {p}");
         let side = &p[p.find("<aside").unwrap()..p.find("</aside>").unwrap()];
         assert!(side.contains("<footer class=\"foot\">prro "), "{side}");
@@ -447,7 +453,13 @@ mod tests {
             page("Вхід", None, None, "<p>x</p>"),
             page_in(Section::Gateway, "Вхід", None, Some(5), "<p>x</p>"),
         ] {
-            for absent in ["<aside", "aria-current", "/logout", "side-nav", "/nova-kasa"] {
+            for absent in [
+                "<aside",
+                "aria-current",
+                "/logout",
+                "side-nav",
+                "/nova-kasa",
+            ] {
                 assert!(!p.contains(absent), "{absent}: {p}");
             }
             assert!(
