@@ -5,6 +5,7 @@ pub mod chain_seed_transitions;
 pub mod delivery_reservation;
 pub mod document_files;
 pub mod driver_tax_mapping;
+pub mod excise_sale_settings;
 pub mod fiscal_documents;
 pub mod fiscal_number_config;
 pub mod fn_integration_flags;

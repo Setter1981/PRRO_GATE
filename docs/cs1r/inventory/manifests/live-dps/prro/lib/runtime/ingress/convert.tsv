@@ -1,3 +1,4 @@
+live-dps	prro	prro	runtime::ingress::convert::tests::a_uktzed_code_is_present_when_given_and_not_blank	false
 live-dps	prro	prro	runtime::ingress::convert::tests::aggregate_accumulates_same_group_across_receipts	false
 live-dps	prro	prro	runtime::ingress::convert::tests::aggregate_distinct_names_same_type_code_split_into_two_rows	false
 live-dps	prro	prro	runtime::ingress::convert::tests::aggregate_empty_shift_is_zero_no_synthesized_rows	false
@@ -7,8 +8,10 @@ live-dps	prro	prro	runtime::ingress::convert::tests::aggregate_missing_payments_
 live-dps	prro	prro	runtime::ingress::convert::tests::aggregate_negative_stored_payment_sum_is_typed_error	false
 live-dps	prro	prro	runtime::ingress::convert::tests::aggregate_unexpected_doc_type_is_typed_error	false
 live-dps	prro	prro	runtime::ingress::convert::tests::aggregated_zreport_parses_through_signer	false
+live-dps	prro	prro	runtime::ingress::convert::tests::an_excise_stamp_is_four_latin_capitals_and_six_digits_as_given	false
 live-dps	prro	prro	runtime::ingress::convert::tests::converted_check_items_parse_through_signer	false
 live-dps	prro	prro	runtime::ingress::convert::tests::converted_shift_open_parses_through_signer	false
+live-dps	prro	prro	runtime::ingress::convert::tests::excise_stamps_are_judged_by_one_rule_in_both_modes	false
 live-dps	prro	prro	runtime::ingress::convert::tests::item_maps_code_quantity_tax_and_omits_zero_discount	false
 live-dps	prro	prro	runtime::ingress::convert::tests::item_missing_article_code_is_typed_error	false
 live-dps	prro	prro	runtime::ingress::convert::tests::item_nonzero_discount_maps_to_single_value_adjustment	false

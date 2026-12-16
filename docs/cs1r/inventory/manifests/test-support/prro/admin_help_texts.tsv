@@ -1,1 +1,2 @@
 test-support	prro	prro::admin_help_texts	restore_backup_and_set_operator_key_path_each_carry_their_own_description	false
+test-support	prro	prro::admin_help_texts	set_excise_sale_carries_its_own_description	false

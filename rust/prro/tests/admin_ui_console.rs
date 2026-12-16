@@ -576,3 +576,49 @@ async fn without_the_service_write_path_the_console_is_unavailable() {
     assert_eq!(r.status.as_u16(), 503);
     assert!(visible_text(&r.body).contains("Каса-консоль недоступна"));
 }
+
+/// The cashier PIN change is folded away — except while a cashier of the register still has
+/// the factory PIN: then the warning says "change it at the bottom" and the part is drawn open.
+/// Once every cashier has a PIN of their own, it is folded again.
+#[tokio::test]
+async fn the_pin_change_is_open_while_a_cashier_has_the_factory_pin() {
+    const OPEN: &str = "<details class=\"card\" open><summary><h2>PIN касира</h2></summary>";
+    const FOLDED: &str = "<details class=\"card\"><summary><h2>PIN касира</h2></summary>";
+    let s = stand().await;
+    let (cookie, csrf) = sign_in(&s.router).await;
+    let page = send(&s.router, get(&format!("/kasa/{FN}/konsol"), Some(&cookie))).await;
+    assert!(
+        visible_text(&page.body).contains("заводський PIN касира (2101) ще діє"),
+        "{}",
+        visible_text(&page.body)
+    );
+    assert!(page.body.contains(OPEN), "{}", page.body);
+    assert!(!page.body.contains(FOLDED), "{}", page.body);
+
+    let mut last = page;
+    for (cashier, pin) in [(OPENER, "4321"), (PLAIN, "5432"), (SENIOR, "6543")] {
+        last = send(
+            &s.router,
+            post(
+                &konsol("pin-kasyra"),
+                Some(&cookie),
+                &[
+                    ("csrf", &csrf),
+                    ("cashier", cashier),
+                    ("current", "2101"),
+                    ("new", pin),
+                    ("confirm", pin),
+                ],
+            ),
+        )
+        .await;
+        assert_eq!(last.status.as_u16(), 200, "{}", visible_text(&last.body));
+    }
+    assert!(
+        !visible_text(&last.body).contains("ще діє"),
+        "{}",
+        visible_text(&last.body)
+    );
+    assert!(last.body.contains(FOLDED), "{}", last.body);
+    assert!(!last.body.contains(OPEN), "{}", last.body);
+}
