@@ -227,21 +227,26 @@ fn field<'a>(form: &'a HashMap<String, String>, name: &str) -> &'a str {
     form.get(name).map(|s| s.trim()).unwrap_or("")
 }
 
-/// Excise stamps as typed: separated by spaces, commas, semicolons or new lines.
+/// Excise stamps as typed: separated by spaces, commas, semicolons or new lines. Each must be well
+/// formed — the ingress's ONE rule (`convert::excise_stamp_is_well_formed`); nothing is corrected.
 fn parse_stamps(s: &str) -> Result<Vec<String>, String> {
     let stamps: Vec<String> = s
         .split(|c: char| c.is_whitespace() || c == ',' || c == ';')
         .filter(|x| !x.is_empty())
         .map(str::to_string)
         .collect();
-    if stamps
+    if !stamps
         .iter()
-        .any(|x| x.chars().count() > 64 || x.chars().any(char::is_control))
+        .all(|x| crate::runtime::ingress::convert::excise_stamp_is_well_formed(x))
     {
-        return Err("Акцизна марка — до 64 знаків.".into());
+        return Err(STAMP_SHAPE_TEXT.into());
     }
     Ok(stamps)
 }
+
+/// The cashier's words for a stamp that is not well formed.
+const STAMP_SHAPE_TEXT: &str =
+    "Акцизна марка — 4 латинські літери та 6 цифр, наприклад ABCD123456.";
 
 /// One sale line as typed: `None` when the row is left empty.
 fn parse_sale_line(
@@ -294,14 +299,9 @@ fn parse_sale_line(
     {
         return Err(format!("Рядок {n}: код УКТЗЕД — від 4 до 10 цифр."));
     }
+    // How many stamps a line carries is the ingress's rule, under the register's setting (sale
+    // by whole bottles only) — `convert::excise_stamp_refusal`, not a rule of this form.
     let stamps = parse_stamps(stamps).map_err(|m| format!("Рядок {n}: {m}"))?;
-    if !stamps.is_empty() && (qty_milli % 1000 != 0 || stamps.len() as u64 != qty_milli / 1000) {
-        return Err(format!(
-            "Рядок {n}: акцизна марка — одна на кожну одиницю товару (кількість {}, марок {}).",
-            format_qty(qty_milli as i64),
-            stamps.len()
-        ));
-    }
     line_sum_kop(price_kop, qty_milli).ok_or_else(|| format!("Рядок {n}: завелика сума."))?;
     Ok(Some(FiscalLine {
         name: name.to_string(),
@@ -495,11 +495,8 @@ fn return_lines(form: &HashMap<String, String>, o: &Original) -> Result<Vec<Fisc
                 format_qty(it.quantity_thousandths)
             ));
         }
-        if !it.excise_stamps.is_empty() && qty != sold {
-            return Err(format!(
-                "Рядок {n}: товар з акцизними марками повертається повністю або ніяк."
-            ));
-        }
+        // A part of a line with excise stamps carries the line's stamps; whether that is accepted
+        // is the ingress's rule under the register's setting (by whole bottles only: refused).
         lines.push(FiscalLine {
             name: it.name.clone(),
             uktzed: it.uktzed.clone(),
@@ -1796,6 +1793,13 @@ fn refusal_text(op: ConsoleOp, code: &str) -> String {
         "RETURN_PAYMENTS_MISMATCH" => "при поверненні виплачують рівно суму повернення",
         "DECLARED_TOTAL_MISMATCH" => "сума чека не дорівнює сумі товарів",
         "TAX_GROUP_NOT_ALLOWED" => "ця податкова група на касі заборонена",
+        "EXCISE_SALE_NOT_ALLOWED" => "на касі не дозволено продаж підакцизних товарів",
+        "EXCISE_UKTZED_REQUIRED" => "для підакцизної групи потрібен код УКТ ЗЕД",
+        "EXCISE_STAMP_INVALID" => "акцизна марка — 4 латинські літери та 6 цифр",
+        "EXCISE_STAMP_REPEATED" => "акцизна марка повторюється",
+        "EXCISE_STAMP_COUNT_MISMATCH" => {
+            "каса продає поштучно: ціла кількість і одна акцизна марка на кожну пляшку"
+        }
         "ZERO_PRICE_LINE" => "рядок із нульовою сумою",
         "IDEMPOTENCY_CONFLICT" => "цю форму вже надіслано з іншими даними — оновіть сторінку",
         "IN_PROGRESS" => "документ ще обробляється — перевірте журнал каси за хвилину",
@@ -1992,19 +1996,33 @@ mod tests {
         assert_eq!(parse_fixed("1,+5", 3), None);
     }
 
+    /// Split as typed; each stamp judged by the ingress's ONE shape rule (4 Latin capitals and 6
+    /// digits — operator ruling 2026-12-16), nothing corrected.
     #[test]
     fn excise_stamps_split_on_spaces_commas_semicolons_and_lines() {
         assert_eq!(
-            parse_stamps("A1;A2, A3\nA4\tA5").unwrap(),
-            vec!["A1", "A2", "A3", "A4", "A5"]
+            parse_stamps("ABCD000001;ABCD000002, ABCD000003\nABCD000004\tABCD000005").unwrap(),
+            vec![
+                "ABCD000001",
+                "ABCD000002",
+                "ABCD000003",
+                "ABCD000004",
+                "ABCD000005"
+            ]
         );
-        let at_limit = "S".repeat(64);
-        assert_eq!(parse_stamps(&at_limit).unwrap(), vec![at_limit.clone()]);
-        assert_eq!(
-            parse_stamps(&format!("{at_limit}X")).unwrap_err(),
-            "Акцизна марка — до 64 знаків."
-        );
-        assert!(parse_stamps("AB\u{1}CD").is_err(), "a control character");
+        for bad in [
+            "abcd000001",
+            "ABCD00000",
+            "ABCD0000011",
+            "АBCD000001",
+            "AB\u{1}D000001",
+        ] {
+            assert_eq!(
+                parse_stamps(&format!("ABCD000001 {bad}")).unwrap_err(),
+                "Акцизна марка — 4 латинські літери та 6 цифр, наприклад ABCD123456.",
+                "{bad:?}"
+            );
+        }
     }
 
     const TAX: &[i64] = &[1, 2, 3];
@@ -2086,25 +2104,45 @@ mod tests {
         }
     }
 
+    /// One excise stamp per unit is the rule of a register that sells by whole bottles only (a
+    /// shop selling by the piece; operator rulings 2026-12-16) — the ingress's ONE rule
+    /// (`convert::excise_stamp_refusal`), applied to the line this form builds; the form itself no
+    /// longer counts stamps, so a sale by the portion is possible from the console too.
     #[test]
     fn one_excise_stamp_per_unit() {
+        use crate::runtime::ingress::convert::{excise_stamp_refusal, ConvertError};
         let base = [("name", "Горілка"), ("price", "199,99"), ("group", "1")];
         let with = |qty: &str, stamps: &str| {
             let mut f = base.to_vec();
             f.push(("qty", qty));
             f.push(("stamps", stamps));
-            row2(&f)
+            row2(&f).unwrap().expect("the form builds the line")
         };
-        assert_eq!(
-            with("2", "A1;A2").unwrap().unwrap().excise_stamps,
-            vec!["A1", "A2"]
-        );
-        assert_eq!(
-            with("2", "A1").unwrap_err(),
-            "Рядок 2: акцизна марка — одна на кожну одиницю товару (кількість 2, марок 1)."
-        );
-        assert!(with("1,5", "A1 A2").is_err(), "a fraction of a unit");
-        assert!(with("1", "A1 A2").is_err());
+        let strict = |line: FiscalLine| excise_stamp_refusal(&[line], true);
+        let by_portion = |line: FiscalLine| excise_stamp_refusal(&[line], false);
+
+        let two = with("2", "ABCD000001;ABCD000002");
+        assert_eq!(two.excise_stamps, vec!["ABCD000001", "ABCD000002"]);
+        assert!(strict(two.clone()).is_none());
+        assert!(by_portion(two).is_none());
+        for (qty, stamps) in [
+            ("2", "ABCD000001"),
+            ("1,5", "ABCD000001 ABCD000002"),
+            ("1", "ABCD000001 ABCD000002"),
+            ("0,05", "ABCD000001"),
+        ] {
+            assert!(
+                matches!(
+                    strict(with(qty, stamps)),
+                    Some(ConvertError::ExciseStampCountMismatch { .. })
+                ),
+                "by whole bottles only: {qty} with {stamps}"
+            );
+            assert!(
+                by_portion(with(qty, stamps)).is_none(),
+                "by the portion: {qty} with {stamps}"
+            );
+        }
     }
 
     /// The cashier's shift open on another register: with that register's number (its own
@@ -2171,6 +2209,11 @@ mod tests {
             "RETURN_PAYMENTS_MISMATCH",
             "DECLARED_TOTAL_MISMATCH",
             "TAX_GROUP_NOT_ALLOWED",
+            "EXCISE_SALE_NOT_ALLOWED",
+            "EXCISE_UKTZED_REQUIRED",
+            "EXCISE_STAMP_INVALID",
+            "EXCISE_STAMP_REPEATED",
+            "EXCISE_STAMP_COUNT_MISMATCH",
             "ZERO_PRICE_LINE",
             "IDEMPOTENCY_CONFLICT",
             "IN_PROGRESS",

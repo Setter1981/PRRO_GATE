@@ -424,7 +424,7 @@ A read-only web page served by `prro serve` itself (the supervisor must be enabl
 ### 6d.1 Cash console («Каса-консоль», `/kasa/<FN>/konsol`)
 
 For when the point-of-sale program (1C) hangs: open a shift, a sale by hand (name, code, price,
-quantity, tax group, optional УКТЗЕД and excise stamps — one stamp per unit), a return by the
+quantity, tax group, optional УКТЗЕД and excise stamps — judged by the ingress's rules, §6d.4), a return by the
 sale's fiscal number (or offline code), service cash in / out, X and Z. No printing — the page
 shows the issued document's own numbers (local number, fiscal number or offline code, total).
 
@@ -494,6 +494,70 @@ close in both modes.
 | Event | Severity | Meaning |
 |-------|----------|---------|
 | `ADMIN_FN_CASH_CARRY_SET` | Info | The mode changed (`mode`, `previous`, `previous_set` — `false` when the previous mode was the default); actor `admin_ui` from the page. |
+
+### 6d.4 Sale of excisable goods per register
+
+Law of Ukraine № 3817-IX: the Unified register of licensees lists the fiscal numbers of the
+registers a licence covers (art. 34), and from 1 January 2027 a sale of excisable goods through a
+register that is not in that register is fined 200 % of the goods, at least 85 minimum wages
+(art. 73 part 2 point 23). Some excisable goods need no licence at retail (wine without added
+spirit) but still sit on an excise tax group. A register therefore carries the operator's
+permission "sale of excisable goods is allowed" (operator decision 2026-12-16) — **turn it on only
+when the register's fiscal number is entered in the licence, or when the shop sells only excisable
+goods that need none**. Set it on the register's «Налаштування» page («Продаж підакцизних товарів
+дозволено») or:
+
+```bash
+prro admin set-excise-sale --config <cfg> --fn <FN> --allowed yes   # in the licence, or goods that need none
+prro admin set-excise-sale --config <cfg> --fn <FN> --allowed no    # not allowed (the default)
+prro admin set-excise-sale --config <cfg> --fn <FN> --whole-bottles yes   # a shop selling by the piece
+prro admin set-excise-sale --config <cfg> --fn <FN> --whole-bottles no    # by volume / by the portion (the default)
+```
+
+At least one of `--allowed` / `--whole-bottles` is needed; the one not given keeps its stored
+value. The page («Продаж лише цілими пляшками (сувора перевірка акцизних марок)») writes the same.
+
+Stored in the main DB (`excise_sale_settings`, migration 054; no row = not allowed); runs beside a
+serving gateway and applies to the next request. A tax group is an excise group when its levy rate
+(`DTPR`) is above zero and is not the 7.5 % pension-fund charge — the groups whose receipts print an
+`АКЦ.ПОД.` row (default table: `ГА`, `ГБ`; `ДА` is the pension-fund charge, `ДБ` is refused). Then,
+before anything is minted:
+
+- a **sale** with a line in an excise group on a register not allowed to sell excisable goods is
+  refused `EXCISE_SALE_NOT_ALLOWED` (422); a return is not (the fine is for selling);
+- a line in an excise group without its УКТ ЗЕД code (`uktzed`) is refused `EXCISE_UKTZED_REQUIRED`
+  (422), on a sale and on a return;
+- excise stamps (`excise_stamps`), every line that carries any, a sale or a return, whatever its
+  group: on every register a stamp is exactly **4 Latin capital letters and 6 digits** as given
+  (`ABCD123456` — the paper stamp's series and number; lower case, Cyrillic look-alikes, spaces
+  inside or around and any other length are refused, nothing is corrected; the tax service does
+  not check the shape, so the gateway is the only guard) — `EXCISE_STAMP_INVALID`, and is given
+  **once per receipt** — not twice in a line, not in two lines (a stamp is scanned once: in a
+  restaurant with the first portion poured from the bottle, later portions go without one) —
+  `EXCISE_STAMP_REPEATED`. The electronic stamp announced for 2027 will need its shape added when
+  published. The count of stamps is asked only on a register that sells **by whole bottles only**
+  — a SHOP that sells by the PIECE (the quantity is bottles): then a line with stamps has a whole
+  quantity and as many stamps as units, a fractional quantity with stamps is refused
+  (`EXCISE_STAMP_COUNT_MISMATCH`). A venue that sells by VOLUME (a restaurant: the quantity is
+  litres) leaves it off: the number of bottles cannot be told from the quantity there (two 0.5 l
+  bottles are one line of 1.0 with two stamps). A line without a stamp is not judged in any mode
+  (a portion from an opened bottle; beer has none). The cash console obeys the same rules. Stamps
+  of documents already issued are not judged again (printing and stored documents take any
+  stamp).
+
+The order on one receipt: `TAX_GROUP_NOT_ALLOWED` → `EXCISE_SALE_NOT_ALLOWED` →
+`EXCISE_UKTZED_REQUIRED` → `EXCISE_STAMP_INVALID` → `EXCISE_STAMP_REPEATED` →
+`EXCISE_STAMP_COUNT_MISMATCH`.
+
+A request already accepted is not judged again: its retry (same idempotency key) is answered from
+the inbox, and its re-issue offline after a send that never left carries on, whatever the setting
+says now.
+
+| Event | Severity | Meaning |
+|-------|----------|---------|
+| `ADMIN_FN_EXCISE_SALE_SET` | Info | The settings changed (`allowed`, `whole_units_only`, `previous` — both as they were, `previous_set` — `false` when they were the defaults); actor `admin_ui` from the page. |
+| `INGRESS_EXCISE_REFUSED` | Warning | A sale / return was refused for an excise line (`code`, `command_type`, `idempotency_key`, `item_name`, `tax_group`, `letter`); nothing was minted. |
+| `INGRESS_EXCISE_STAMP_REFUSED` | Warning | A sale / return was refused for its excise stamps (`code`, `command_type`, `idempotency_key`, `item_name`, and `stamp` or `quantity_milli` + `stamps`); nothing was minted. |
 
 ---
 

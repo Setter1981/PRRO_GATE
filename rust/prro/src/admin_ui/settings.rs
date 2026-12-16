@@ -20,7 +20,9 @@ use crate::admin_w4_z0::{self as cfg, AddFnArgs, AddTaxGroupArgs, CfgAdminError,
 use crate::config::ListenerKind;
 use crate::db::models::enums::{FiscalMode, Severity};
 use crate::db::repositories::cash_carry_settings::{self, CashCarryMode};
-use crate::db::repositories::{audit_log, fiscal_number_config, print_settings};
+use crate::db::repositories::{
+    audit_log, excise_sale_settings, fiscal_number_config, print_settings,
+};
 use crate::runtime::singleton::{self, PidLock, SettingsRefused};
 
 type FormMap = Form<HashMap<String, String>>;
@@ -293,6 +295,13 @@ async fn render(
         Err(e) => return internal_error("cash_carry_settings", &e),
     };
     body.push_str(&cash_carry_section(&base, &csrf, carry));
+
+    // The sale of excisable goods.
+    let excise = match excise_sale_settings::get(&st.inner.main, fiscal_number).await {
+        Ok(a) => a,
+        Err(e) => return internal_error("excise_sale_settings", &e),
+    };
+    body.push_str(&excise_sale_section(&base, &csrf, excise));
 
     // Printing.
     let ps = match print_settings::get(&st.inner.main, fiscal_number).await {
@@ -630,6 +639,151 @@ pub(super) async fn cash_carry_post(
                 .await
                 .map_err(|e| cfg_error_text(&e))?;
             Ok(cash_carry_saved(mode))
+        },
+    )
+    .await
+}
+
+/// When the setting «Продаж підакцизних товарів дозволено» may be turned on, and why it matters
+/// (operator decision 2026-12-16; Law № 3817-IX art. 34 — the licensees' register lists the
+/// registers' fiscal numbers; art. 73 part 2 point 23 — the fine).
+pub(super) const EXCISE_SALE_EXPLANATION: &str =
+    "Вмикайте лише тоді, коли фіскальний номер цієї каси внесено до ліцензії (Єдиний реєстр \
+     ліцензіатів), або коли магазин продає лише підакцизні товари, для яких ліцензія не потрібна \
+     (вино без додавання спирту): з 01.01.2027 за продаж через касу, якої немає в цьому реєстрі, — \
+     штраф 200 % вартості товару, щонайменше 85 мінімальних заробітних плат.";
+
+/// When «Продаж лише цілими пляшками» is for (operator rulings 2026-12-16): a SHOP that sells by
+/// the PIECE (the quantity is bottles). A venue that sells by VOLUME (a restaurant: the quantity is
+/// litres) leaves it off — there the number of bottles cannot be told from the quantity.
+pub(super) const WHOLE_BOTTLES_EXPLANATION: &str =
+    "Вмикайте для магазину, що продає поштучно (кількість = пляшки). Заклад, що продає за \
+     об’ємом (ресторан: кількість = літри), залишає вимкненим. Увімкнено: кожен рядок з \
+     акцизними марками — ціла кількість і стільки марок, скільки пляшок.";
+
+/// One yes / no radio pair of the section.
+fn yes_no(name: &str, legend: &str, on: bool) -> String {
+    let checked = |v: bool| if v == on { " checked" } else { "" };
+    format!(
+        "<fieldset><legend>{legend}</legend>\
+         <label><input type=\"radio\" name=\"{name}\" value=\"{yes}\"{yes_checked}> так</label>\
+         <label><input type=\"radio\" name=\"{name}\" value=\"{no}\"{no_checked}> ні</label>\
+         </fieldset>",
+        legend = esc(legend),
+        yes = excise_sale_settings::as_cli_str(true),
+        no = excise_sale_settings::as_cli_str(false),
+        yes_checked = checked(true),
+        no_checked = checked(false),
+    )
+}
+
+/// The section «Продаж підакцизних товарів» of the register's settings page: its two settings as
+/// yes / no radio pairs, the values in force checked, when each may be turned on
+/// ([`EXCISE_SALE_EXPLANATION`], [`WHOLE_BOTTLES_EXPLANATION`]), and the hint
+/// ([`excise_sale_hint`]).
+pub(super) fn excise_sale_section(
+    base: &str,
+    csrf: &str,
+    settings: excise_sale_settings::ExciseSaleSettings,
+) -> String {
+    format!(
+        "<h2>Продаж підакцизних товарів</h2><div class=\"card\"><form method=\"post\" \
+         action=\"{base}/aktsyz\" class=\"row-form\">{csrf}{allowed}\
+         <p class=\"small\">{explanation}</p>{whole}\
+         <p class=\"small\">{whole_explanation}</p>\
+         <div><button type=\"submit\">Зберегти</button></div></form>\
+         <p class=\"small\">{hint} Те саме — команда <span class=\"mono\">prro admin \
+         set-excise-sale</span>.</p></div>",
+        allowed = yes_no(
+            "allowed",
+            "Продаж підакцизних товарів дозволено",
+            settings.allowed
+        ),
+        explanation = esc(EXCISE_SALE_EXPLANATION),
+        whole = yes_no(
+            "whole_bottles",
+            "Продаж лише цілими пляшками (сувора перевірка акцизних марок)",
+            settings.whole_units_only
+        ),
+        whole_explanation = esc(WHOLE_BOTTLES_EXPLANATION),
+        hint = esc(&excise_sale_hint(settings)),
+    )
+}
+
+/// The hint under the excise-sale settings: what the values in force do.
+pub(super) fn excise_sale_hint(settings: excise_sale_settings::ExciseSaleSettings) -> String {
+    let sale = if settings.allowed {
+        "продаж товарів підакцизних податкових груп дозволено; кожен такий рядок — з кодом \
+         УКТ ЗЕД"
+    } else {
+        "продаж товарів підакцизних податкових груп не проводиться; повернення — з кодом УКТ ЗЕД"
+    };
+    let stamps = if settings.whole_units_only {
+        "акцизні марки перевіряються суворо (продаж поштучно: марка на кожну пляшку)"
+    } else {
+        "кількість акцизних марок не перевіряється (продаж порціями можливий)"
+    };
+    format!(
+        "Зараз: {sale}; {stamps}. На кожній касі акцизна марка — 4 латинські літери та 6 цифр і \
+         лише один раз у чеку."
+    )
+}
+
+/// The message after the excise-sale settings were saved.
+pub(super) fn excise_sale_saved(settings: excise_sale_settings::ExciseSaleSettings) -> String {
+    let sale = if settings.allowed {
+        "Продаж підакцизних товарів дозволено (кожен такий рядок — з кодом УКТ ЗЕД)."
+    } else {
+        "Продаж підакцизних товарів заборонено: продаж товарів підакцизних груп відхилятиметься."
+    };
+    let stamps = if settings.whole_units_only {
+        "Продаж лише цілими пляшками: увімкнено."
+    } else {
+        "Продаж лише цілими пляшками: вимкнено."
+    };
+    format!("{sale} {stamps}")
+}
+
+/// The refusal of an excise-sale form with no (or an unknown) choice.
+pub(super) const EXCISE_SALE_NO_CHOICE: &str =
+    "Оберіть, чи дозволено касі продаж підакцизних товарів: так чи ні.";
+
+/// `POST /kasa/:fn/nalashtuvannia/aktsyz` — `prro admin set-excise-sale`: each of the two
+/// settings the form carries (a value not sent keeps the stored one).
+pub(super) async fn excise_sale_post(
+    State(st): State<AdminUiState>,
+    Path(fiscal_number): Path<String>,
+    headers: HeaderMap,
+    Form(form): FormMap,
+) -> Response {
+    change(
+        st,
+        fiscal_number,
+        headers,
+        form,
+        |st, _s, f, form| async move {
+            let value = |name: &str| {
+                form.get(name)
+                    .map(|v| {
+                        excise_sale_settings::from_cli_str(v)
+                            .ok_or_else(|| EXCISE_SALE_NO_CHOICE.to_string())
+                    })
+                    .transpose()
+            };
+            let (allowed, whole_units_only) = (value("allowed")?, value("whole_bottles")?);
+            if allowed.is_none() && whole_units_only.is_none() {
+                return Err(EXCISE_SALE_NO_CHOICE.to_string());
+            }
+            cfg::set_excise_sale_by(&st.inner.main, &f, allowed, whole_units_only, actor())
+                .await
+                .map_err(|e| cfg_error_text(&e))?;
+            let now = excise_sale_settings::get(&st.inner.main, &f)
+                .await
+                .map_err(|e| {
+                    tracing::error!(target: "prro::admin_ui", error = %e, "excise sale read back");
+                    "Збережено; не вдалося прочитати налаштування — оновіть сторінку.".to_string()
+                })?;
+            Ok(excise_sale_saved(now))
         },
     )
     .await
@@ -1274,6 +1428,51 @@ mod tests {
         assert_eq!(
             CASH_CARRY_NO_CHOICE,
             "Оберіть, що робити із залишком готівки між змінами: переносити чи обнуляти."
+        );
+    }
+
+    /// The hint under the excise-sale section, for each of the four combinations of the two
+    /// settings in force: the sale of excise groups carried out or not (a return needs the УКТ ЗЕД
+    /// code either way), stamps counted strictly (by the piece) or not (portions possible), and
+    /// on every register the stamp's shape and once per receipt.
+    #[test]
+    fn the_excise_sale_hint_says_what_each_setting_in_force_does() {
+        let hint = |allowed: bool, whole_units_only: bool| {
+            excise_sale_hint(excise_sale_settings::ExciseSaleSettings {
+                allowed,
+                whole_units_only,
+            })
+        };
+        assert_eq!(
+            hint(false, false),
+            "Зараз: продаж товарів підакцизних податкових груп не проводиться; повернення — з \
+             кодом УКТ ЗЕД; кількість акцизних марок не перевіряється (продаж порціями можливий). \
+             На кожній касі акцизна марка — 4 латинські літери та 6 цифр і лише один раз у чеку."
+        );
+        assert_eq!(
+            hint(true, false),
+            "Зараз: продаж товарів підакцизних податкових груп дозволено; кожен такий рядок — з \
+             кодом УКТ ЗЕД; кількість акцизних марок не перевіряється (продаж порціями можливий). \
+             На кожній касі акцизна марка — 4 латинські літери та 6 цифр і лише один раз у чеку."
+        );
+        assert_eq!(
+            hint(false, true),
+            "Зараз: продаж товарів підакцизних податкових груп не проводиться; повернення — з \
+             кодом УКТ ЗЕД; акцизні марки перевіряються суворо (продаж поштучно: марка на кожну \
+             пляшку). На кожній касі акцизна марка — 4 латинські літери та 6 цифр і лише один раз \
+             у чеку."
+        );
+        assert_eq!(
+            hint(true, true),
+            "Зараз: продаж товарів підакцизних податкових груп дозволено; кожен такий рядок — з \
+             кодом УКТ ЗЕД; акцизні марки перевіряються суворо (продаж поштучно: марка на кожну \
+             пляшку). На кожній касі акцизна марка — 4 латинські літери та 6 цифр і лише один раз \
+             у чеку."
+        );
+        assert_eq!(
+            hint(false, false),
+            excise_sale_hint(excise_sale_settings::ExciseSaleSettings::DEFAULT),
+            "no row: the defaults' hint"
         );
     }
 }
