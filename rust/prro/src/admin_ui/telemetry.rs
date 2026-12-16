@@ -12,8 +12,8 @@ use axum::extract::{Form, State};
 use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Redirect, Response};
 
-use super::html::esc;
-use super::pages::{internal_error, session, signed_in_page, to_login};
+use super::html::{esc, Section};
+use super::pages::{internal_error, session, signed_in_page_in, to_login};
 use super::AdminUiState;
 use crate::telemetry::consent;
 
@@ -100,7 +100,8 @@ pub(super) async fn post(
             let body = "<div class=\"card\"><h1>Не збережено</h1><p>Розширену діагностику можна \
                         увімкнути лише разом зі статистикою та помилками.</p>\
                         <p><a href=\"/shliuz\">Назад</a></p></div>";
-            return signed_in_page(&st, &sess, "Не збережено", false, body).await;
+            return signed_in_page_in(&st, &sess, Section::Gateway, "Не збережено", false, body)
+                .await;
         }
     };
     match consent::set_level(
@@ -123,7 +124,7 @@ pub(super) async fn post(
                 "<div class=\"card\"><h1>Не збережено</h1><p>{}</p><p><a href=\"/shliuz\">Назад</a></p></div>",
                 esc(&e.to_string())
             );
-            signed_in_page(&st, &sess, "Не збережено", false, &body).await
+            signed_in_page_in(&st, &sess, Section::Gateway, "Не збережено", false, &body).await
         }
     }
 }
@@ -172,7 +173,7 @@ pub(super) async fn what_is_sent(State(st): State<AdminUiState>, headers: Header
         l2 = esc(LEVEL2_SENDS),
         never = esc(NEVER_SENT),
     );
-    signed_in_page(&st, &sess, "Що надсилається", false, &body).await
+    signed_in_page_in(&st, &sess, Section::Gateway, "Що надсилається", false, &body).await
 }
 
 /// `POST /problemy/povidomyty` — "Повідомити про проблему": the operator's words, kept here,

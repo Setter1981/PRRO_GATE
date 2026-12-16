@@ -29,67 +29,201 @@ pub fn esc(s: &str) -> String {
 }
 
 /// The stylesheet (served at `/static/app.css`; the CSP admits only same-origin styles).
+///
+/// Layout: a dark sidebar on the left (sections, sign-out, version) and the content on the
+/// right; under 900px the sidebar becomes a bar on top. The sign-in and refusal pages have no
+/// sidebar (`body.bare`). Buttons: filled = the primary action of a group (no class),
+/// `secondary` (outline), `danger` (red outline: deleting, irreversible), `link`.
 pub const CSS: &str = r#"
-:root{--bg:#f4f5f7;--card:#fff;--text:#1d2330;--muted:#5d6678;--line:#dde1e8;
+:root{--bg:#f3f5f8;--card:#fff;--text:#1b2230;--muted:#5d6678;--line:#e0e4eb;--line-strong:#c8ced8;
+--thead:#f7f8fa;--row-hover:#f8fafd;
 --ok:#16794a;--ok-bg:#e3f5ea;--warn:#8a5a00;--warn-bg:#fff3d6;--bad:#a61b1b;--bad-bg:#fde5e5;
---info:#1f4fa3;--info-bg:#e5eeff;--accent:#2457c5}
+--info:#1f4fa3;--info-bg:#e5eeff;--accent:#2457c5;--accent-hover:#1c4aab;--accent-soft:#e8eefb;
+--on-accent:#fff;--side-bg:#1e2533;--side-text:#c7cedb;--side-muted:#8a95a8;--side-hover:#283144;
+--side-on:#2c3850;--side-mark:#7ea2ff;
+--s1:4px;--s2:8px;--s3:12px;--s4:16px;--s5:24px;--s6:32px;--radius:10px}
 @media (prefers-color-scheme:dark){:root{--bg:#14171d;--card:#1d222b;--text:#e8ebf1;--muted:#9aa3b5;
---line:#2f3642;--ok:#6fdc9f;--ok-bg:#163526;--warn:#f3c460;--warn-bg:#3a2e12;--bad:#ff8f8f;
---bad-bg:#3d1b1b;--info:#9cbcff;--info-bg:#1b2843;--accent:#7ea2ff}}
+--line:#2f3642;--line-strong:#3d4553;--thead:#222833;--row-hover:#222833;
+--ok:#6fdc9f;--ok-bg:#163526;--warn:#f3c460;--warn-bg:#3a2e12;--bad:#ff8f8f;
+--bad-bg:#3d1b1b;--info:#9cbcff;--info-bg:#1b2843;--accent:#7ea2ff;--accent-hover:#9ab7ff;
+--accent-soft:#1f2b45;--on-accent:#0d1526;--side-bg:#0e1116;--side-text:#c7cedb;
+--side-muted:#7d879a;--side-hover:#1a1f29;--side-on:#222b3b}}
 *{box-sizing:border-box}
 body{margin:0;background:var(--bg);color:var(--text);
-font:16px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,"Noto Sans","Helvetica Neue",Arial,sans-serif}
-header.top{background:var(--card);border-bottom:1px solid var(--line);padding:10px 16px;
-display:flex;flex-wrap:wrap;gap:8px 16px;align-items:center;justify-content:space-between}
-header.top .brand{font-weight:700}
-nav{display:flex;flex-wrap:wrap;gap:8px 14px;align-items:center}
-nav a{color:var(--accent);text-decoration:none}
-main{max-width:1100px;margin:0 auto;padding:16px}
-h1{font-size:1.4rem;margin:.2rem 0 1rem}h2{font-size:1.15rem;margin:1.6rem 0 .6rem}
-.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(310px,1fr));gap:14px}
-.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px 16px}
-.card h2{margin:0 0 .4rem;font-size:1.1rem}
-.sub{color:var(--muted);font-size:.9rem;margin:0 0 .6rem}
-dl{display:grid;grid-template-columns:max-content 1fr;gap:4px 12px;margin:0}
-dt{color:var(--muted)}dd{margin:0}
-.badge{display:inline-block;padding:1px 9px;border-radius:999px;font-size:.88rem;font-weight:600;
-border:1px solid currentColor}
+font:15px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,"Noto Sans","Helvetica Neue",Arial,sans-serif}
+a{color:var(--accent)}
+body.app{display:grid;grid-template-columns:236px minmax(0,1fr);min-height:100vh}
+.side{position:sticky;top:0;height:100vh;overflow-y:auto;background:var(--side-bg);
+color:var(--side-text);display:flex;flex-direction:column;padding:var(--s5) var(--s3) var(--s4)}
+.side .brand{color:#fff;font-weight:700;font-size:1.05rem;line-height:1.25;padding:0 10px var(--s5)}
+.side .brand span{display:block;font-weight:400;font-size:.8rem;color:var(--side-muted);margin-top:2px}
+.side-nav{display:flex;flex-direction:column;gap:2px}
+.side-nav a{display:block;padding:9px 10px 9px 12px;border-radius:6px;color:var(--side-text);
+text-decoration:none;border-left:3px solid transparent}
+.side-nav a:hover{background:var(--side-hover);color:#fff}
+.side-nav a.on{background:var(--side-on);color:#fff;font-weight:600;border-left-color:var(--side-mark)}
+.side-foot{margin-top:auto;padding:var(--s4) 10px 0;border-top:1px solid rgba(255,255,255,.08)}
+.side-foot form{margin:0}
+.side-foot button.link{color:var(--side-text)}
+.side-foot button.link:hover{color:#fff}
+.side-foot .foot{margin-top:var(--s2);color:var(--side-muted);font-size:.75rem;overflow-wrap:anywhere}
+main.content{min-width:0;width:100%;max-width:1440px;padding:var(--s5) var(--s6) 48px}
+.content>p,.content>.small{max-width:90ch}
+body.bare{display:flex;flex-direction:column;min-height:100vh}
+main.bare{flex:1;width:100%;max-width:960px;margin:0 auto;padding:var(--s5) var(--s4)}
+body.bare>.foot{text-align:center;padding:var(--s3) var(--s4) var(--s5);color:var(--muted);font-size:.8rem}
+h1{font-size:1.5rem;line-height:1.25;margin:0 0 var(--s4)}
+h2{font-size:1.1rem;line-height:1.3;margin:var(--s6) 0 var(--s3)}
+h3{font-size:1rem;margin:var(--s4) 0 var(--s2)}
+.reg-head{margin:0 0 var(--s5);border-bottom:1px solid var(--line)}
+.reg-name{font-size:1.5rem;font-weight:700;line-height:1.25;margin:0 0 var(--s3)}
+p.reg-name{font-size:1.15rem;margin-bottom:var(--s2)}
+.reg-name a{color:inherit;text-decoration:none}
+.reg-name a:hover{color:var(--accent)}
+.tabs{display:flex;flex-wrap:wrap;gap:0 2px;margin-bottom:-1px}
+.tabs a{padding:8px 12px;color:var(--muted);text-decoration:none;border-bottom:2px solid transparent;
+white-space:nowrap}
+.tabs a:hover{color:var(--text)}
+.tabs a.on{color:var(--accent);border-bottom-color:var(--accent);font-weight:600}
+.back{margin:0 0 var(--s3);font-size:.9rem}
+.back a{text-decoration:none}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(340px,1fr));gap:var(--s4)}
+.card{background:var(--card);border:1px solid var(--line);border-radius:var(--radius);
+padding:var(--s4) 20px;box-shadow:0 1px 2px rgba(16,24,40,.04);min-width:0}
+.card+.card,.card+form,.table-wrap+.card{margin-top:var(--s3)}
+.grid>.card+.card{margin-top:0}
+.card>:first-child{margin-top:0}.card>:last-child{margin-bottom:0}
+.card h2{margin:0 0 var(--s2);font-size:1.05rem}
+.card h2+form,.card h3:first-child{margin-top:0}
+.sub{color:var(--muted);font-size:.9rem;margin:0 0 var(--s3)}
+dl{display:grid;grid-template-columns:minmax(8rem,max-content) minmax(0,1fr);gap:6px var(--s4);margin:0}
+dt{color:var(--muted)}dd{margin:0;min-width:0;overflow-wrap:anywhere}
+.badge{display:inline-block;padding:1px 9px;border-radius:999px;font-size:.85rem;font-weight:600;
+border:1px solid currentColor;line-height:1.5}
 .ok{color:var(--ok);background:var(--ok-bg)}.warn{color:var(--warn);background:var(--warn-bg)}
 .bad{color:var(--bad);background:var(--bad-bg)}.info{color:var(--info);background:var(--info-bg)}
 .neutral{color:var(--muted)}
-ul.attn{margin:.5rem 0 0;padding-left:1.1rem}ul.attn li{margin:.15rem 0}
-.banner{border-radius:12px;padding:12px 16px;margin:0 0 16px;border:1px solid currentColor}
-.banner form{display:flex;flex-wrap:wrap;gap:8px;align-items:end;margin-top:8px;color:var(--text)}
-label{display:block;font-size:.9rem;color:var(--muted)}
-input{font:inherit;padding:7px 10px;border:1px solid var(--line);border-radius:8px;
-background:var(--card);color:var(--text);width:9rem}
-button{font:inherit;padding:7px 14px;border-radius:8px;border:1px solid var(--accent);
-background:var(--accent);color:#fff;cursor:pointer}
-button.link{background:none;border:none;color:var(--accent);padding:0}
-.table-wrap{overflow-x:auto;background:var(--card);border:1px solid var(--line);border-radius:12px}
-table{border-collapse:collapse;width:100%;font-size:.93rem}
-th,td{text-align:left;padding:7px 10px;border-bottom:1px solid var(--line);vertical-align:top}
-th{color:var(--muted);font-weight:600}
-td.num{text-align:right;white-space:nowrap}
-.pager{display:flex;gap:16px;margin:10px 0}
-.pager a{color:var(--accent)}
-.login{max-width:360px;margin:10vh auto}
-.login form{display:grid;gap:10px}
+ul.attn{margin:var(--s2) 0 0;padding-left:1.1rem}ul.attn li{margin:3px 0}
+.banner{border-radius:var(--radius);padding:var(--s3) var(--s4);margin:0 0 var(--s4);
+border:1px solid currentColor}
+p.banner{max-width:none}
+.banner form{display:flex;flex-wrap:wrap;gap:var(--s2);align-items:end;margin-top:var(--s2);
+color:var(--text)}
+.empty{background:var(--card);border:1px dashed var(--line-strong);border-radius:var(--radius);
+padding:var(--s3) var(--s4);color:var(--muted);margin:0}
+label{display:block;font-size:.85rem;color:var(--muted);margin-bottom:3px}
+label:has(>input[type=checkbox]),label:has(>input[type=radio]){display:flex;align-items:center;
+gap:6px;color:var(--text);font-size:.95rem;margin:0}
+input,select,textarea{font:inherit;font-size:.95rem;padding:6px 10px;min-height:36px;
+border:1px solid var(--line-strong);border-radius:6px;background:var(--card);color:var(--text)}
+input{width:10rem}
+select{max-width:100%}
+textarea{width:100%;max-width:40rem}
+input:focus,select:focus,textarea:focus{outline:2px solid var(--accent-soft);border-color:var(--accent)}
+input[type=checkbox],input[type=radio]{width:auto;min-height:0;margin:0;accent-color:var(--accent)}
+input[type=file]{width:100%;padding:5px}
+button,.btn{display:inline-block;font:inherit;font-size:.95rem;font-weight:600;line-height:1.25;
+padding:8px 16px;min-height:36px;border-radius:6px;border:1px solid var(--accent);
+background:var(--accent);color:var(--on-accent);cursor:pointer;text-decoration:none;text-align:center}
+button:hover,.btn:hover{background:var(--accent-hover);border-color:var(--accent-hover)}
+button.secondary,.btn.secondary{background:var(--card);color:var(--accent);border-color:var(--line-strong)}
+button.secondary:hover,.btn.secondary:hover{background:var(--accent-soft);border-color:var(--accent)}
+button.danger{background:var(--card);color:var(--bad);border-color:var(--bad)}
+button.danger:hover{background:var(--bad-bg)}
+button.link{background:none;border:none;color:var(--accent);padding:0;min-height:0;font-weight:400}
+button:disabled{opacity:.5;cursor:not-allowed}
+:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.table-wrap{overflow-x:auto;background:var(--card);border:1px solid var(--line);border-radius:var(--radius)}
+table{border-collapse:collapse;width:100%;font-size:.92rem}
+th,td{text-align:left;padding:9px 12px;border-bottom:1px solid var(--line);vertical-align:top;
+overflow-wrap:break-word}
+thead th{background:var(--thead);color:var(--muted);font-weight:600;font-size:.82rem}
+tbody tr:last-child>td,tbody tr:last-child>th{border-bottom:none}
+tbody tr:hover>td{background:var(--row-hover)}
+td.num,th.num{text-align:right;white-space:nowrap}
+td input{width:100%;min-width:6rem}
+td .row-form input{width:8rem;min-width:0}
+.pager{display:flex;flex-wrap:wrap;gap:var(--s2) var(--s4);margin:var(--s3) 0}
+.login{max-width:380px;margin:12vh auto 0}
+.login form{display:grid;gap:var(--s3)}
 .login input{width:100%}
-.stack{display:grid;gap:10px;max-width:360px}.stack input{width:100%}
+.stack{display:grid;gap:var(--s3);max-width:420px}.stack input,.stack select{width:100%}
 .err{color:var(--bad)}
-.more{display:inline-block;margin-top:.6rem;color:var(--accent)}
-.mono{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:.88rem;word-break:break-all}
+.more{display:inline-block;margin-top:var(--s2)}
+.mono{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:.87rem;word-break:break-all}
 .small{font-size:.85rem;color:var(--muted)}
-.row-form{display:flex;flex-wrap:wrap;gap:8px;align-items:end}.row-form .wide{flex-basis:100%}
-input[type=checkbox],input[type=radio]{width:auto}input[type=file]{width:100%}
-fieldset{border:1px solid var(--line);border-radius:8px}
-textarea.report{display:block;width:100%;min-height:26rem;margin-top:10px;padding:10px;
+.row-form{display:flex;flex-wrap:wrap;gap:var(--s3);align-items:end}.row-form .wide{flex-basis:100%}
+.row-form+.row-form{margin-top:var(--s3)}
+fieldset{border:1px solid var(--line);border-radius:8px;padding:var(--s2) var(--s3);margin:0}
+legend{font-size:.85rem;color:var(--muted);padding:0 4px}
+details>summary{cursor:pointer;color:var(--accent);font-weight:600}
+details[open]>summary{margin-bottom:var(--s3)}
+pre{overflow-x:auto;white-space:pre-wrap}
+textarea.report{display:block;width:100%;max-width:none;min-height:26rem;margin-top:10px;padding:10px;
 font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:.85rem;line-height:1.4;
 white-space:pre;overflow:auto;background:var(--card);color:var(--text);
 border:1px solid var(--line);border-radius:8px}
-footer.foot{max-width:1100px;margin:0 auto;padding:8px 16px 20px;color:var(--muted);font-size:.8rem}
+@media (max-width:900px){
+body.app{display:block}
+.side{position:static;height:auto;flex-direction:row;flex-wrap:wrap;align-items:center;
+gap:var(--s2) var(--s3);padding:var(--s2) var(--s3)}
+.side .brand{padding:0 var(--s2) 0 4px;font-size:.95rem}
+.side .brand span{display:none}
+.side-nav{flex-direction:row;flex-wrap:wrap;gap:2px}
+.side-nav a{padding:6px 10px;border-left:none;border-bottom:2px solid transparent}
+.side-nav a.on{border-bottom-color:var(--side-mark)}
+.side-foot{margin:0 0 0 auto;padding:0;border:none;display:flex;align-items:center;gap:var(--s3)}
+.side-foot .foot{margin:0}
+main.content{padding:var(--s4)}
+h2{margin-top:var(--s5)}
+}
 "#;
+
+/// The sidebar's sections: a signed-in page names the one it belongs to, and that one is
+/// marked. A register's own pages, and the overview, are [`Section::Registers`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Section {
+    Registers,
+    NewRegister,
+    Gateway,
+    Problems,
+    Diagnostics,
+    Pin,
+}
+
+/// The sidebar, top to bottom: section, link, caption.
+const SECTIONS: [(Section, &str, &str); 6] = [
+    (Section::Registers, "/", "Каси"),
+    (Section::NewRegister, "/nova-kasa", "Нова каса"),
+    (Section::Gateway, "/shliuz", "Шлюз"),
+    (Section::Problems, "/problemy", "Журнал проблем"),
+    (Section::Diagnostics, "/diahnostyka", "Діагностика"),
+    (Section::Pin, "/pin", "Змінити PIN"),
+];
+
+/// The marking of the current link (of the sidebar or of a register's tab row).
+const CURRENT: &str = " class=\"on\" aria-current=\"page\"";
+
+/// The sidebar of a signed-in page: the brand, the sections with `section` marked, the
+/// sign-out form and the program version (`version` already escaped).
+fn sidebar(section: Section, csrf: &str, version: &str) -> String {
+    let mut out = String::from(
+        "<aside class=\"side\"><div class=\"brand\">ПРРО шлюз<span>адміністрування</span></div>\
+         <nav class=\"side-nav\" aria-label=\"Розділи\">",
+    );
+    for (s, href, caption) in SECTIONS {
+        let on = if s == section { CURRENT } else { "" };
+        out.push_str(&format!("<a href=\"{href}\"{on}>{caption}</a>"));
+    }
+    out.push_str(&format!(
+        "</nav><div class=\"side-foot\"><form method=\"post\" action=\"/logout\">\
+         <input type=\"hidden\" name=\"csrf\" value=\"{}\">\
+         <button class=\"link\" type=\"submit\">Вийти</button></form>\
+         <footer class=\"foot\">{version}</footer></div></aside>",
+        esc(csrf)
+    ));
+    out
+}
 
 /// The program's version and build, as the footer and the diagnostics report give it:
 /// `prro 0.1.0 (windows x86_64)` — the version `prro version` prints, the platform it was
@@ -109,9 +243,21 @@ pub fn program_version() -> String {
 }
 
 /// The full page: `title` and `body_html` (already built from escaped parts).
-/// `nav_csrf` = `Some(token)` for a signed-in page (nav + sign-out form), `None` for the
-/// sign-in page. `refresh_secs` adds a meta refresh.
+/// `nav_csrf` = `Some(token)` for a signed-in page (the sidebar with the sections and the
+/// sign-out form, the "Каси" section marked), `None` for the sign-in page (no sidebar).
+/// `refresh_secs` adds a meta refresh.
 pub fn page(
+    title: &str,
+    nav_csrf: Option<&str>,
+    refresh_secs: Option<u32>,
+    body_html: &str,
+) -> String {
+    page_in(Section::Registers, title, nav_csrf, refresh_secs, body_html)
+}
+
+/// [`page`] with `section` marked in the sidebar (a signed-in page only).
+pub fn page_in(
+    section: Section,
     title: &str,
     nav_csrf: Option<&str>,
     refresh_secs: Option<u32>,
@@ -120,26 +266,23 @@ pub fn page(
     let refresh = refresh_secs
         .map(|s| format!("<meta http-equiv=\"refresh\" content=\"{s}\">"))
         .unwrap_or_default();
-    let nav = match nav_csrf {
+    let version = esc(&program_version());
+    let frame = match nav_csrf {
         Some(csrf) => format!(
-            "<nav><a href=\"/\">Каси</a><a href=\"/nova-kasa\">Нова каса</a>\
-             <a href=\"/shliuz\">Шлюз</a><a href=\"/problemy\">Журнал проблем</a><a href=\"/pin\">Змінити PIN</a>\
-             <form method=\"post\" action=\"/logout\">\
-             <input type=\"hidden\" name=\"csrf\" value=\"{}\">\
-             <button class=\"link\" type=\"submit\">Вийти</button></form></nav>",
-            esc(csrf)
+            "<body class=\"app\">{}<main class=\"content\">{body_html}</main></body>",
+            sidebar(section, csrf, &version)
         ),
-        None => String::new(),
+        None => format!(
+            "<body class=\"bare\"><main class=\"bare\">{body_html}</main>\
+             <footer class=\"foot\">{version}</footer></body>"
+        ),
     };
     format!(
         "<!doctype html><html lang=\"uk\"><head><meta charset=\"utf-8\">\
          <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
          {refresh}<title>{} — ПРРО шлюз</title>\
-         <link rel=\"stylesheet\" href=\"/static/app.css\"></head><body>\
-         <header class=\"top\"><span class=\"brand\">ПРРО шлюз · адміністрування</span>{nav}</header>\
-         <main>{body_html}</main><footer class=\"foot\">{}</footer></body></html>",
+         <link rel=\"stylesheet\" href=\"/static/app.css\"></head>{frame}</html>",
         esc(title),
-        esc(&program_version())
     )
 }
 
@@ -266,6 +409,54 @@ mod tests {
         ] {
             assert_eq!(money(kop), want, "{kop}");
         }
+    }
+
+    /// Each section marks its own sidebar link — that one only — and the sign-out form and
+    /// the version are in the sidebar; [`page`] marks "Каси".
+    #[test]
+    fn the_sidebar_marks_the_pages_section_only() {
+        for (section, href, _) in SECTIONS {
+            let p = page_in(section, "T", Some("tok"), None, "<p>x</p>");
+            assert_eq!(p.matches("aria-current=").count(), 1, "{section:?}: {p}");
+            assert_eq!(p.matches(" class=\"on\"").count(), 1, "{section:?}: {p}");
+            assert!(
+                p.contains(&format!("<a href=\"{href}\"{CURRENT}>")),
+                "{section:?}: {p}"
+            );
+            for (_, other, caption) in SECTIONS {
+                assert!(p.contains(&format!("href=\"{other}\"")), "{other}: {p}");
+                assert!(p.contains(&format!(">{caption}</a>")), "{caption}: {p}");
+            }
+        }
+        let p = page("T", Some("t<k"), None, "<p>x</p>");
+        assert!(p.contains(&format!("<a href=\"/\"{CURRENT}>Каси</a>")), "{p}");
+        assert!(p.contains("<form method=\"post\" action=\"/logout\">"), "{p}");
+        assert!(p.contains("name=\"csrf\" value=\"t&lt;k\""), "escaped: {p}");
+        let side = &p[p.find("<aside").unwrap()..p.find("</aside>").unwrap()];
+        assert!(side.contains("<footer class=\"foot\">prro "), "{side}");
+        assert!(
+            p.contains("<main class=\"content\"><p>x</p></main>"),
+            "the content beside the sidebar: {p}"
+        );
+    }
+
+    /// The sign-in page: no sidebar, no section, no sign-out — the version under the content.
+    #[test]
+    fn a_page_without_a_session_has_no_sidebar() {
+        for p in [
+            page("Вхід", None, None, "<p>x</p>"),
+            page_in(Section::Gateway, "Вхід", None, Some(5), "<p>x</p>"),
+        ] {
+            for absent in ["<aside", "aria-current", "/logout", "side-nav", "/nova-kasa"] {
+                assert!(!p.contains(absent), "{absent}: {p}");
+            }
+            assert!(
+                p.contains("<main class=\"bare\"><p>x</p></main><footer class=\"foot\">prro "),
+                "{p}"
+            );
+        }
+        assert!(page_in(Section::Gateway, "T", None, Some(5), "")
+            .contains("<meta http-equiv=\"refresh\" content=\"5\">"));
     }
 
     #[test]

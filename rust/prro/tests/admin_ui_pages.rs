@@ -471,6 +471,34 @@ async fn no_page_shows_a_key_password_or_a_key_path() {
     );
 }
 
+/// The sidebar of every signed-in page marks the section the page belongs to — that entry
+/// only; a register's own page belongs to "Каси".
+#[tokio::test]
+async fn each_page_marks_its_own_section_in_the_sidebar() {
+    let ui = ui().await;
+    seed_register(&ui.main, FN_A, FiscalMode::Test, "А").await;
+    let cookie = login(&ui, "2101").await;
+    for (path, marked) in [
+        ("/", "/"),
+        ("/kasa/4000000001", "/"),
+        ("/shliuz", "/shliuz"),
+        ("/problemy", "/problemy"),
+        ("/diahnostyka", "/diahnostyka"),
+        ("/pin", "/pin"),
+    ] {
+        let r = send(&ui.router, get(path, Some(&cookie))).await;
+        let b = &r.body;
+        let side = &b[b.find("<aside").expect(path)..b.find("</aside>").expect(path)];
+        assert_eq!(side.matches("aria-current").count(), 1, "{path}: {side}");
+        assert!(
+            side.contains(&format!(
+                "<a href=\"{marked}\" class=\"on\" aria-current=\"page\">"
+            )),
+            "{path}: {side}"
+        );
+    }
+}
+
 /// Every attention code production can raise has a Ukrainian sentence.
 #[test]
 fn every_attention_code_has_a_sentence() {

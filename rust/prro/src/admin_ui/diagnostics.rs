@@ -28,10 +28,10 @@ use axum::response::{IntoResponse, Response};
 use chrono::{DateTime, Utc};
 
 use super::glossary::{self, Tone};
-use super::html::{self, esc, hours_minutes, kyiv, kyiv_secs, kyiv_str, plural};
+use super::html::{self, esc, hours_minutes, kyiv, kyiv_secs, kyiv_str, plural, Section};
 use super::pages::{
     active_names, cashier_names, cert_info, internal_error, loaded_certs, now, session,
-    signed_in_page, to_login,
+    signed_in_page_in, to_login,
 };
 use super::security::Session;
 use super::AdminUiState;
@@ -850,7 +850,8 @@ async fn render(
             ));
         }
     }
-    let mut resp = signed_in_page(st, sess, "Діагностика", false, &body).await;
+    let mut resp =
+        signed_in_page_in(st, sess, Section::Diagnostics, "Діагностика", false, &body).await;
     *resp.status_mut() = status;
     resp
 }

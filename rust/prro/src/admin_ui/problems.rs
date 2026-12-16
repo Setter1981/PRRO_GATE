@@ -13,8 +13,8 @@ use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Redirect, Response};
 
 use super::glossary::Tone;
-use super::html::esc;
-use super::pages::{badge, internal_error, session, signed_in_page, to_login};
+use super::html::{esc, Section};
+use super::pages::{badge, internal_error, session, signed_in_page_in, to_login};
 use super::AdminUiState;
 use crate::problems::report;
 use crate::problems::{store, ProblemClass};
@@ -157,7 +157,7 @@ pub(super) async fn page(
     if current.is_some() {
         body.push_str("</tbody></table></div>");
     }
-    signed_in_page(&st, &sess, "Журнал проблем", false, &body).await
+    signed_in_page_in(&st, &sess, Section::Problems, "Журнал проблем", false, &body).await
 }
 
 /// `POST /problemy/:id/perehlianuto` — mark a row "переглянуто".

@@ -12,8 +12,8 @@ use axum::response::{Html, IntoResponse, Response};
 
 use super::forms;
 use super::glossary::Tone;
-use super::html::{self, esc};
-use super::pages::{badge, internal_error, session, signed_in_page, to_login};
+use super::html::{self, esc, Section};
+use super::pages::{badge, internal_error, session, signed_in_page, signed_in_page_in, to_login};
 use super::security::Session;
 use super::{AdminSettings, AdminUiState, AUDIT_ACTOR};
 use crate::admin_w4_z0::{self as cfg, AddFnArgs, AddTaxGroupArgs, CfgAdminError, OfflineSettings};
@@ -1045,7 +1045,8 @@ pub(super) async fn new_register_page(
         register_form(sess, prefill),
         super::dps_fill::card(sess, &keys)
     );
-    let mut resp = signed_in_page(st, sess, "Нова каса", false, &body).await;
+    let mut resp =
+        signed_in_page_in(st, sess, Section::NewRegister, "Нова каса", false, &body).await;
     if !ok && resp.status() == StatusCode::OK {
         *resp.status_mut() = StatusCode::BAD_REQUEST;
     }
@@ -1181,7 +1182,7 @@ pub(super) async fn new_register_post(
                 ),
                 listener_note(s, &fiscal_number),
             );
-            signed_in_page(&st, &sess, "Касу додано", false, &body).await
+            signed_in_page_in(&st, &sess, Section::NewRegister, "Касу додано", false, &body).await
         }
         Err(m) => {
             new_register_page(

@@ -11,7 +11,7 @@ use axum::response::{Html, IntoResponse, Redirect, Response};
 use chrono::{DateTime, Utc};
 
 use super::glossary::{self, Tone};
-use super::html::{self, esc, hours_minutes, kyiv, kyiv_secs, kyiv_str, money, plural};
+use super::html::{self, esc, hours_minutes, kyiv, kyiv_secs, kyiv_str, money, plural, Section};
 use super::pin::{self, CheckOutcome, ADMIN_SUBJECT, DEFAULT_PIN};
 use super::security::{self, Session, LOGIN_CSRF_COOKIE, SESSION_COOKIE};
 use super::AdminUiState;
@@ -67,11 +67,25 @@ pub(super) fn session(st: &AdminUiState, headers: &HeaderMap) -> Option<Session>
     st.inner.sessions.current(headers, now(st))
 }
 
-/// A signed-in page, with the default-PIN banner when the factory PIN is in force (the
-/// overview then does not auto-refresh, so the banner's form is not wiped while typing).
+/// A signed-in page of the "Каси" section (the overview and a register's own pages): see
+/// [`signed_in_page_in`].
 pub(super) async fn signed_in_page(
     st: &AdminUiState,
     sess: &Session,
+    title: &str,
+    want_refresh: bool,
+    body: &str,
+) -> Response {
+    signed_in_page_in(st, sess, Section::Registers, title, want_refresh, body).await
+}
+
+/// A signed-in page with `section` marked in the sidebar, with the default-PIN banner when the
+/// factory PIN is in force (the overview then does not auto-refresh, so the banner's form is
+/// not wiped while typing).
+pub(super) async fn signed_in_page_in(
+    st: &AdminUiState,
+    sess: &Session,
+    section: Section,
     title: &str,
     want_refresh: bool,
     body: &str,
@@ -97,7 +111,14 @@ pub(super) async fn signed_in_page(
     }
     out.push_str(body);
     let refresh = (want_refresh && !default_pin).then_some(REFRESH_SECS);
-    Html(html::page(title, Some(&sess.csrf), refresh, &out)).into_response()
+    Html(html::page_in(
+        section,
+        title,
+        Some(&sess.csrf),
+        refresh,
+        &out,
+    ))
+    .into_response()
 }
 
 fn pin_fields(csrf: &str) -> String {
@@ -1100,7 +1121,7 @@ async fn pin_page(
         pin_fields(&sess.csrf),
         esc(DEFAULT_PIN)
     );
-    let mut resp = signed_in_page(st, sess, "Змінити PIN", false, &body).await;
+    let mut resp = signed_in_page_in(st, sess, Section::Pin, "Змінити PIN", false, &body).await;
     *resp.status_mut() = status;
     resp
 }
