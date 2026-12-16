@@ -93,12 +93,12 @@ table.regs .reg-link{font-weight:700;text-decoration:none;white-space:nowrap}
 table.regs .reg-link:hover{text-decoration:underline}
 table.regs td.reg{min-width:12rem}
 table.regs td.reg .small{margin-top:2px}
-table.regs td.attn-col{min-width:15rem}
+table.regs td.attn-col{min-width:14rem}
 table.regs ul.attn{margin:0}
 .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(340px,1fr));gap:var(--s4)}
 .card{background:var(--card);border:1px solid var(--line);border-radius:var(--radius);
 padding:var(--s4) 20px;box-shadow:0 1px 2px rgba(16,24,40,.04);min-width:0}
-.card+.card,.card+form,.table-wrap+.card{margin-top:var(--s3)}
+.card+.card,.card+form,.table-wrap+.card,.card+.table-wrap{margin-top:var(--s3)}
 .grid>.card+.card{margin-top:0}
 .card>:first-child{margin-top:0}.card>:last-child{margin-bottom:0}
 .card h2{margin:0 0 var(--s2);font-size:1.05rem}
