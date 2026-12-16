@@ -87,6 +87,13 @@ white-space:nowrap}
 .tabs a.on{color:var(--accent);border-bottom-color:var(--accent);font-weight:600}
 .back{margin:0 0 var(--s3);font-size:.9rem}
 .back a{text-decoration:none}
+.content>form{margin-bottom:var(--s4)}
+table.regs .reg-link{font-weight:700;color:var(--text);text-decoration:none;white-space:nowrap}
+table.regs .reg-link:hover{color:var(--accent)}
+table.regs td.reg{min-width:14rem}
+table.regs td.attn-col{min-width:16rem}
+table.regs td.attn-col>p{margin:0}
+table.regs td.go{text-align:right;white-space:nowrap}
 .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(340px,1fr));gap:var(--s4)}
 .card{background:var(--card);border:1px solid var(--line);border-radius:var(--radius);
 padding:var(--s4) 20px;box-shadow:0 1px 2px rgba(16,24,40,.04);min-width:0}
@@ -203,6 +210,53 @@ const SECTIONS: [(Section, &str, &str); 6] = [
 
 /// The marking of the current link (of the sidebar or of a register's tab row).
 const CURRENT: &str = " class=\"on\" aria-current=\"page\"";
+
+/// A register's own pages, as its tab row lists them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RegisterTab {
+    Overview,
+    Console,
+    Ledger,
+    Period,
+    Cashiers,
+    Settings,
+    Maintenance,
+}
+
+/// The tab row of a register, left to right: tab, path under `/kasa/<fn>`, caption.
+const REGISTER_TABS: [(RegisterTab, &str, &str); 7] = [
+    (RegisterTab::Overview, "", "Огляд"),
+    (RegisterTab::Console, "/konsol", "Каса-консоль"),
+    (RegisterTab::Ledger, "/zminy", "Зміни та чеки"),
+    (RegisterTab::Period, "/zvit", "Звіт за період"),
+    (RegisterTab::Cashiers, "/kasyr", "Касири та ключі"),
+    (RegisterTab::Settings, "/nalashtuvannia", "Налаштування"),
+    (RegisterTab::Maintenance, "/obsluhovuvannia", "Обслуговування"),
+];
+
+/// The head of a register's page: the register's name and the ONE tab row of its pages, the
+/// page's own tab marked, then "Діагностика" (the gateway-wide report, at this register).
+/// On the register's overview the name is the page's heading; elsewhere it links back to it.
+pub fn register_head(fiscal_number: &str, current: RegisterTab) -> String {
+    let f = esc(fiscal_number);
+    let mut out = String::from("<div class=\"reg-head\">");
+    if current == RegisterTab::Overview {
+        out.push_str(&format!("<h1 class=\"reg-name\">Каса {f}</h1>"));
+    } else {
+        out.push_str(&format!(
+            "<p class=\"reg-name\"><a href=\"/kasa/{f}\">Каса {f}</a></p>"
+        ));
+    }
+    out.push_str("<nav class=\"tabs\" aria-label=\"Сторінки каси\">");
+    for (tab, path, caption) in REGISTER_TABS {
+        let on = if tab == current { CURRENT } else { "" };
+        out.push_str(&format!("<a href=\"/kasa/{f}{path}\"{on}>{caption}</a>"));
+    }
+    out.push_str(&format!(
+        "<a href=\"/diahnostyka#kasa-{f}\">Діагностика</a></nav></div>"
+    ));
+    out
+}
 
 /// The sidebar of a signed-in page: the brand, the sections with `section` marked, the
 /// sign-out form and the program version (`version` already escaped).
@@ -444,6 +498,49 @@ mod tests {
             p.contains("<main class=\"content\"><p>x</p></main>"),
             "the content beside the sidebar: {p}"
         );
+    }
+
+    /// A register's tab row: every page of the register (and its diagnostics) is a tab; the
+    /// current one is marked — that one only; on the overview the name is the heading, on
+    /// the other pages a link back to it. The number is escaped.
+    #[test]
+    fn the_register_head_marks_the_current_tab_only() {
+        for (tab, path, caption) in REGISTER_TABS {
+            let h = register_head("4000000001", tab);
+            assert_eq!(h.matches("aria-current=").count(), 1, "{tab:?}: {h}");
+            assert!(
+                h.contains(&format!(
+                    "<a href=\"/kasa/4000000001{path}\"{CURRENT}>{caption}</a>"
+                )),
+                "{tab:?}: {h}"
+            );
+            for (_, other, caption) in REGISTER_TABS {
+                assert!(
+                    h.contains(&format!("href=\"/kasa/4000000001{other}\"")),
+                    "{other}: {h}"
+                );
+                assert!(h.contains(&format!(">{caption}</a>")), "{caption}: {h}");
+            }
+            assert!(
+                h.contains("<a href=\"/diahnostyka#kasa-4000000001\">Діагностика</a></nav>"),
+                "{h}"
+            );
+            let heading = tab == RegisterTab::Overview;
+            assert_eq!(
+                h.contains("<h1 class=\"reg-name\">Каса 4000000001</h1>"),
+                heading,
+                "{tab:?}: {h}"
+            );
+            assert_eq!(
+                h.contains(
+                    "<p class=\"reg-name\"><a href=\"/kasa/4000000001\">Каса 4000000001</a></p>"
+                ),
+                !heading,
+                "{tab:?}: {h}"
+            );
+        }
+        let h = register_head("<x\"", RegisterTab::Console);
+        assert!(!h.contains("<x") && h.contains("&lt;x&quot;"), "{h}");
     }
 
     /// The sign-in page: no sidebar, no section, no sign-out — the version under the content.

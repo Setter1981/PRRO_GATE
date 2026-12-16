@@ -175,7 +175,7 @@ async fn overview_shows_two_registers_in_ukrainian_words() {
     assert!(a.contains("тестова"), "{a}");
     assert!(a.contains("онлайн"), "{a}");
     assert!(
-        a.contains("<dt>Зміна</dt><dd><span class=\"badge ok\">відкрита</span>"),
+        a.contains("<td><span class=\"badge ok\">відкрита</span>"),
         "{a}"
     );
     assert!(a.contains("касир Іван Петренко"), "{a}");
@@ -191,7 +191,7 @@ async fn overview_shows_two_registers_in_ukrainian_words() {
     assert!(bb.contains("фіскальна"), "{bb}");
     assert!(bb.contains("стоп — потрібна людина"), "{bb}");
     assert!(
-        bb.contains("<dt>Зміна</dt><dd><span class=\"badge neutral\">закрита</span>"),
+        bb.contains("<td><span class=\"badge neutral\">закрита</span>"),
         "{bb}"
     );
     assert!(bb.contains("Каса зупинена (стоп)"), "{bb}");

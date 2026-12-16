@@ -16,7 +16,7 @@ use chrono::{DateTime, NaiveDate, Utc};
 use serde::Deserialize;
 
 use super::glossary::{self, Tone};
-use super::html::{self, esc, kyiv, kyiv_str, money};
+use super::html::{self, esc, kyiv, kyiv_str, money, RegisterTab};
 use super::pages::{
     active_names, badge, cashier_names, format_qty, internal_error, now, offline_code_html,
     payload_summary, session, signed_in_page, to_login,
@@ -209,9 +209,12 @@ pub(super) async fn shifts(
         };
     let has_older = paging::cut(&mut rows, SHIFTS_PAGE_SIZE);
     let f = esc(&fiscal_number);
-    let mut body = format!("<p><a href=\"/kasa/{f}\">← Каса {f}</a></p><h1>Зміни каси {f}</h1>");
+    let mut body = format!(
+        "{}<h1>Зміни каси {f}</h1>",
+        html::register_head(&fiscal_number, RegisterTab::Ledger)
+    );
     if rows.is_empty() {
-        body.push_str("<div class=\"card\"><p>Змін ще не було.</p></div>");
+        body.push_str("<p class=\"empty\">Змін ще не було.</p>");
     } else {
         body.push_str(
             "<div class=\"table-wrap\"><table><thead><tr><th>Z №</th><th>Стан</th>\
@@ -352,10 +355,11 @@ pub(super) async fn shift(
         None => "Зміна".to_string(),
     };
     let mut body = format!(
-        "<p><a href=\"/kasa/{f}/zminy\">← Зміни каси {f}</a></p><h1>{}</h1>\
+        "{}<h1>{}</h1>\
          <section class=\"card\"><dl><dt>Стан</dt><dd>{}</dd><dt>Відкрито</dt><dd>{opened}</dd>\
          <dt>Закрито</dt><dd>{closed}</dd><dt>Чеків</dt><dd>{}</dd><dt>Продажі</dt><dd>{}</dd>\
          <dt>Повернення</dt><dd>{}</dd><dt>Готівка в касі</dt><dd>{}</dd></dl>",
+        html::register_head(&fiscal_number, RegisterTab::Ledger),
         esc(&title),
         badge(word, tone),
         totals
@@ -398,7 +402,7 @@ pub(super) async fn shift(
     }
     body.push_str("</section><h2>Документи зміни</h2>");
     if docs.is_empty() {
-        body.push_str("<div class=\"card\"><p>Документів немає.</p></div>");
+        body.push_str("<p class=\"empty\">Документів немає.</p>");
     } else {
         body.push_str(
             "<div class=\"table-wrap\"><table><thead><tr><th>№</th><th>Час</th><th>Документ</th>\
@@ -529,14 +533,12 @@ pub(super) async fn receipt(
     };
     let f = esc(&fiscal_number);
     let kind = glossary::doc_type(&d.doc_type).unwrap_or(&d.doc_type);
-    let mut body = String::new();
+    let mut body = html::register_head(&fiscal_number, RegisterTab::Ledger);
     if let Some(sid) = &d.shift_id {
         body.push_str(&format!(
-            "<p><a href=\"/kasa/{f}/zmina/{}\">← Зміна</a></p>",
+            "<p class=\"back\"><a href=\"/kasa/{f}/zmina/{}\">← Зміна</a></p>",
             esc(&hex(sid))
         ));
-    } else {
-        body.push_str(&format!("<p><a href=\"/kasa/{f}\">← Каса {f}</a></p>"));
     }
     // The check link of the printed form (read-only; none when the document has no printed form).
     let check_link = crate::services::printable::view(
@@ -555,7 +557,7 @@ pub(super) async fn receipt(
         number_note(&d, check_link.as_deref())
     );
     body.push_str(&format!(
-        "<p><a class=\"more\" id=\"print\" href=\"/kasa/{f}/chek/{}/druk\">Друк →</a></p>",
+        "<p><a class=\"btn secondary\" id=\"print\" href=\"/kasa/{f}/chek/{}/druk\">Друк</a></p>",
         esc(&hex(&d.document_id))
     ));
     body.push_str(&format!(
@@ -867,12 +869,13 @@ pub(super) async fn period(
     };
     let f = esc(&fiscal_number);
     let mut body = format!(
-        "<p><a href=\"/kasa/{f}\">← Каса {f}</a></p><h1>Звіт за період — каса {f}</h1>\
-         <form method=\"get\" action=\"/kasa/{f}/zvit\" class=\"pager\">\
+        "{head}<h1>Звіт за період — каса {f}</h1>\
+         <form method=\"get\" action=\"/kasa/{f}/zvit\" class=\"row-form\">\
          <div><label for=\"from\">з (дата за Києвом)</label><input id=\"from\" name=\"from\" type=\"date\" value=\"{from}\"></div>\
          <div><label for=\"to\">по</label><input id=\"to\" name=\"to\" type=\"date\" value=\"{to}\"></div>\
-         <div><button type=\"submit\">Показати</button></div></form>\
-         <p><a class=\"more\" id=\"print\" href=\"/kasa/{f}/zvit/druk?from={from}&amp;to={to}\">Друк звіту →</a></p>",
+         <div><button type=\"submit\">Показати</button></div>\
+         <div><a class=\"btn secondary\" id=\"print\" href=\"/kasa/{f}/zvit/druk?from={from}&amp;to={to}\">Друк звіту</a></div></form>",
+        head = html::register_head(&fiscal_number, RegisterTab::Period),
         from = esc(&from.to_string()),
         to = esc(&to.to_string()),
     );

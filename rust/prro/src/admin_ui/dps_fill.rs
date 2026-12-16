@@ -374,7 +374,7 @@ fn register_table(
                  <input type=\"hidden\" name=\"csrf\" value=\"{}\">\
                  <input type=\"hidden\" name=\"key\" value=\"{}\">\
                  <input type=\"hidden\" name=\"fn\" value=\"{}\">\
-                 <button type=\"submit\">Обрати</button></form>",
+                 <button class=\"secondary\" type=\"submit\">Обрати</button></form>",
                 esc(&sess.csrf),
                 key.id,
                 esc(&r.fiscal_number)
