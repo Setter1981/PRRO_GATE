@@ -191,9 +191,7 @@ async fn the_settings_page_says_the_scheduled_z_is_off_once_turned_off() {
         }
     };
     let on = |line: &str| {
-        format!(
-            "<summary><h2>Z-звіт за розкладом</h2><span class=\"now\">{line}</span></summary>"
-        )
+        format!("<summary><h2>Z-звіт за розкладом</h2><span class=\"now\">{line}</span></summary>")
     };
 
     let r = send(
