@@ -364,14 +364,11 @@ mod tests {
         assert!(usable(Vec::new(), refusal).is_err());
     }
 
+    type Answer = Result<Vec<IpAddr>, String>;
+    type Script = Arc<Mutex<VecDeque<Answer>>>;
+
     /// A lookup that answers from a script (the last answer repeats) and counts the questions.
-    fn scripted(
-        answers: Vec<Result<Vec<IpAddr>, String>>,
-    ) -> (
-        Lookup,
-        Arc<AtomicUsize>,
-        Arc<Mutex<VecDeque<Result<Vec<IpAddr>, String>>>>,
-    ) {
+    fn scripted(answers: Vec<Answer>) -> (Lookup, Arc<AtomicUsize>, Script) {
         let asked = Arc::new(AtomicUsize::new(0));
         let script = Arc::new(Mutex::new(VecDeque::from(answers)));
         let (count, queue) = (Arc::clone(&asked), Arc::clone(&script));
