@@ -153,6 +153,14 @@ td.num,th.num{text-align:right;white-space:nowrap}
 td.mono{word-break:normal;overflow-wrap:break-word}
 td input:not([type=checkbox]):not([type=radio]){width:100%;min-width:6rem}
 td .row-form input:not([type=checkbox]):not([type=radio]){width:8rem;min-width:0}
+table.lines th,table.lines td{padding:6px}
+table.lines td input[name]{min-width:0;width:6rem}
+table.lines td input[name^=name_]{width:100%;min-width:10rem}
+table.lines td input[name^=code_]{width:5.5rem}
+table.lines td input[name^=qty_]{width:4.5rem}
+table.lines td input[name^=uktzed_]{width:7.5rem}
+table.lines td input[name^=barcode_],table.lines td input[name^=stamps_]{width:8.5rem}
+table.lines select{width:8.5rem}
 .pager{display:flex;flex-wrap:wrap;gap:var(--s2) var(--s4);margin:var(--s3) 0}
 .login{max-width:380px;margin:var(--s3) auto 0}
 .login form{display:grid;gap:var(--s3)}
