@@ -29,7 +29,7 @@ use common::{ack, StubDpsChannel};
 use prro::app::App;
 use prro::archive::import::{import, Anchor, ImportOptions, Outcome};
 use prro::archive::own_history::{
-    kind_of, ledger_documents, own_history_header, record_from_ledger, Mapped,
+    kind_of, ledger_documents, own_history_header, record_from_ledger, LedgerDocument, Mapped,
 };
 use prro::archive::store::{self, ReadOpen};
 use prro::config::AppConfig;
@@ -49,7 +49,7 @@ use prro::services::write_path::stage_sign::SigningContext;
 use prro::transports::dps::channel::DpsChannel;
 use prro::transports::dps::dto::{CheckAck, CheckSignBlob};
 use prro::ScheduledDrainOutcome;
-use prro_archive_contract::{Record, Writer};
+use prro_archive_contract::{AnswerKind, Kind, Record, Status, Writer};
 
 const FN: &str = "8000000003";
 const CASHIER: &str = "test-cashier";
@@ -452,4 +452,117 @@ async fn the_archive_holds_exactly_what_the_ledger_issued() {
             .await
             .unwrap();
     assert_eq!(audit, vec!["ARCHIVE_IMPORTED"]);
+}
+
+// ─── One ledger document as a record (every state the run above does not reach) ──────────
+
+/// A signed ledger document; `server` is the tax service's number (online), `offline` the
+/// offline code (issued offline).
+fn ledger_doc(
+    doc_type: &str,
+    state: &str,
+    server: Option<&str>,
+    offline: Option<&str>,
+) -> LedgerDocument {
+    LedgerDocument {
+        document_id: vec![7; 16],
+        fiscal_number: FN.into(),
+        lnd: 3,
+        doc_type: doc_type.into(),
+        state: state.into(),
+        business_ts: "2026-11-02T08:10:00Z".into(),
+        server_fiscal_no: server.map(str::to_string),
+        offline_fiscal_no: offline.map(|_| 12),
+        offline_dps_code: offline.map(str::to_string),
+        z_report_number: None,
+        total_sum_kop: Some(100),
+        unsigned_xml_sha256: Some(vec![0xab; 32]),
+        previous_hash: None,
+        shift_id: None,
+        offline_session_id: None,
+        payload_xml: Some(b"<RQ>invented</RQ>".to_vec()),
+        signed_xml: Some(b"invented signed bytes".to_vec()),
+        kvt1_raw: None,
+    }
+}
+
+fn record_of(doc: &LedgerDocument) -> Record {
+    match record_from_ledger(doc) {
+        Mapped::Record(record) => *record,
+        other => panic!(
+            "{} {}: expected a record, got {other:?}",
+            doc.doc_type, doc.state
+        ),
+    }
+}
+
+#[test]
+fn every_ledger_type_has_its_kind() {
+    for (doc_type, kind) in [
+        ("SHIFT_OPEN", Kind::ShiftOpen),
+        ("SELL", Kind::Sale),
+        ("RETURN", Kind::Return),
+        ("SERVICE_IN", Kind::Service),
+        ("SERVICE_OUT", Kind::Service),
+        ("CASH_ADVANCE_EPZ", Kind::CashAdvance),
+        ("Z_REPORT", Kind::ZReport),
+        ("OFFLINE_SESSION_BEGIN", Kind::OfflineBegin),
+        ("OFFLINE_SESSION_END", Kind::OfflineEnd),
+    ] {
+        assert_eq!(kind_of(doc_type), kind, "{doc_type}");
+    }
+}
+
+#[test]
+fn every_settled_ledger_state_has_its_status() {
+    // Issued online: ISSUED, its answer the tax service's number alone when no signed answer
+    // was kept (an empty one is none).
+    let online = record_of(&ledger_doc("SELL", "SENT", Some("TEST-501"), None));
+    assert_eq!(online.status, Status::Issued);
+    assert_eq!(online.fiscal_id.as_deref(), Some("TEST-501"));
+    assert_eq!(
+        online.server_answer.as_ref().map(|a| (a.kind, a.data_b64.clone())),
+        Some((AnswerKind::FiscalNumberOnly, None))
+    );
+    let mut empty_answer = ledger_doc("SELL", "ACK", Some("TEST-502"), None);
+    empty_answer.kvt1_raw = Some(Vec::new());
+    assert_eq!(
+        record_of(&empty_answer)
+            .server_answer
+            .map(|a| (a.kind, a.data_b64)),
+        Some((AnswerKind::FiscalNumberOnly, None))
+    );
+
+    // Issued offline, not yet delivered: UNDELIVERED, no answer yet.
+    let waiting = record_of(&ledger_doc(
+        "SELL",
+        "OFFLINE_LOCAL_ACK",
+        None,
+        Some("OFF-501"),
+    ));
+    assert_eq!(waiting.status, Status::Undelivered);
+    assert_eq!(waiting.server_answer, None);
+    // Issued offline, refused by the tax service: VOIDED.
+    let refused = record_of(&ledger_doc("SELL", "REJECTED", None, Some("OFF-502")));
+    assert_eq!((refused.status, refused.fiscal_id), (Status::Voided, None));
+
+    // Never issued, at rest: VOIDED.
+    for state in [
+        "REJECTED",
+        "ABORTED",
+        "CANCELLED",
+        "REQUIRES_MANUAL_RECONCILIATION",
+    ] {
+        let never = record_of(&ledger_doc("SELL", state, None, None));
+        assert_eq!(never.status, Status::Voided, "{state}");
+        assert_eq!(never.server_answer, None, "{state}");
+    }
+
+    // The XML alone is enough to archive; neither is nothing to archive.
+    let mut xml_only = ledger_doc("SELL", "SENT", Some("TEST-503"), None);
+    xml_only.signed_xml = None;
+    assert_eq!(record_of(&xml_only).content.signed_b64, None);
+    let mut nothing = xml_only.clone();
+    nothing.payload_xml = None;
+    assert_eq!(record_from_ledger(&nothing), Mapped::NothingSigned);
 }
