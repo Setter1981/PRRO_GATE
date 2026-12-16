@@ -50,6 +50,7 @@ use crate::cli;
 use crate::keep::Keep;
 use crate::log::Log;
 use crate::service::{self, Layout, ACCOUNT, DISPLAY_NAME, SERVICE_NAME, STOP_WAIT_HINT_SECS};
+use crate::state::State;
 use crate::{hosts, trust};
 
 /// The standard `DELETE` access right (winnt.h).
@@ -132,7 +133,7 @@ fn state(service: &Handle) -> io::Result<u32> {
 }
 
 fn icacls(arguments: &[String]) -> Result<(), String> {
-    let output = Command::new("icacls.exe")
+    let output = Command::new(hosts::system32("icacls.exe"))
         .args(arguments)
         .output()
         .map_err(|e| format!("icacls cannot run: {e}"))?;
@@ -200,8 +201,11 @@ pub fn install(exe: &Path, layout: &Layout) -> Result<Vec<String>, String> {
     )?;
 
     let mut done = Vec::new();
-    std::fs::create_dir_all(layout.log_folder())
-        .map_err(|e| format!("{}: cannot create: {e}", layout.log_folder().display()))?;
+    let state_dir = State::of_bridge(&layout.dir).dir;
+    for folder in [layout.log_folder(), state_dir.clone()] {
+        std::fs::create_dir_all(&folder)
+            .map_err(|e| format!("{}: cannot create: {e}", folder.display()))?;
+    }
     let service = create(&manager, &command_line, &layout.log)?;
     done.push(format!(
         "service {SERVICE_NAME} registered: account {ACCOUNT}, starts with Windows, restarted \
@@ -222,9 +226,12 @@ pub fn install(exe: &Path, layout: &Layout) -> Result<Vec<String>, String> {
         done.push(format!(
             "{}: owner Administrators; SYSTEM and Administrators full control, the service \
              read; nobody else (ordinary users can neither list it nor read the keys). {}: the \
-             service may write; the journal is readable by any user of this PC (read only)",
+             service may write; the journal is readable by any user of this PC (read only). {}: \
+             the service may write (its intent records: a change of the two files cut short by a \
+             crash is finished at the next start), closed like the keys",
             layout.dir.display(),
-            layout.log_folder().display()
+            layout.log_folder().display(),
+            state_dir.display()
         ));
         if keys == 0 {
             certs::init(&layout.dir).map_err(|e| format!("tls-bridge init: {e}"))?;
@@ -246,14 +253,16 @@ pub fn install(exe: &Path, layout: &Layout) -> Result<Vec<String>, String> {
             ));
         }
         if let Some(file) = &layout.trust_file {
-            // The untouched copy is made now, as an administrator: the service has no right
-            // to create files in that folder.
-            let copy = trust::keep_first_copy(file)?;
+            // The untouched copy is made now, as an administrator (the service has no right to
+            // create files in that folder), and its SHA-256 recorded in the closed state folder.
+            let copy = trust::keep_first_copy(file, &State::of_bridge(&layout.dir))?;
             done.push(format!(
-                "{}: untouched copy {} (the service puts the CA in at start, takes it out at \
+                "{}: untouched copy {} - its SHA-256 recorded in {}; only that copy is ever \
+                 named or compared with (the service puts the CA in at start, takes it out at \
                  stop)",
                 file.display(),
-                copy.display()
+                copy.display(),
+                state_dir.display()
             ));
         }
         Ok(())
@@ -493,26 +502,13 @@ pub fn uninstall(log: &Log) -> Result<Vec<String>, String> {
     let sid = service::service_sid(SERVICE_NAME);
     if let Some(options) = options {
         let dir = options.dir.clone().unwrap_or_default();
-        let trust = match &options.trust_file {
-            Some(file) => match trust::Ca::load(&dir) {
-                Ok(ca) => Some((file.clone(), ca)),
-                Err(e) => {
-                    done.push(format!(
-                        "trust-file {}: cannot check it ({e}); look for the bridge's CA by hand",
-                        file.display()
-                    ));
-                    None
-                }
-            },
-            None => None,
-        };
-        let hosts_file = options.manage_hosts.then(hosts::system_file);
-        let keep = Keep {
-            dir: dir.clone(),
-            trust,
-            hosts: hosts_file.clone(),
-            every: crate::keep::EVERY,
-        };
+        // The same as after a failed start: also when the bridge's CA cannot be read.
+        let (keep, note) =
+            Keep::after_failed_start(&dir, options.trust_file.as_deref(), options.manage_hosts);
+        if let Some(note) = note {
+            done.push(note);
+        }
+        let hosts_file = keep.hosts.clone();
         keep.undo(log);
         for file in options.trust_file.iter().chain(hosts_file.as_ref()) {
             match icacls(&service::file_revoke(file, &sid)) {

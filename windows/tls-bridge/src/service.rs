@@ -23,6 +23,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::certs;
+use crate::state::STATE_FOLDER;
 
 /// The service's name.
 pub const SERVICE_NAME: &str = "PrroTlsBridge";
@@ -336,6 +337,7 @@ pub fn foreign_entries(dir: &Path, log_folder: &Path) -> Result<Vec<String>, Str
         let name = entry.file_name().to_string_lossy().into_owned();
         let is_own = own.contains(&path)
             || path == log_folder
+            || path == dir.join(STATE_FOLDER)
             || (path.is_file() && name.to_ascii_lowercase().ends_with(".log"));
         if !is_own {
             foreign.push(name);
@@ -348,7 +350,9 @@ pub fn foreign_entries(dir: &Path, log_folder: &Path) -> Result<Vec<String>, Str
 /// `icacls` argument lists, in order, that close the data folder: owner Administrators; no
 /// inheritance; full control for SYSTEM and Administrators, read for the service; what is
 /// already inside back to inherited-only (`has_children`); the log folder writable by the
-/// service and readable by every user (the journal) — the only grant to `BUILTIN\Users`.
+/// service and readable by every user (the journal) — the only grant to `BUILTIN\Users`; the
+/// state folder (intent records, the record of the untouched copy) writable by the service and
+/// closed like the keys.
 pub fn folder_rights(
     dir: &Path,
     log_folder: &Path,
@@ -357,6 +361,7 @@ pub fn folder_rights(
 ) -> Vec<Vec<String>> {
     let dir = dir.display().to_string();
     let inside = format!("{dir}\\*");
+    let state = format!("{dir}\\{STATE_FOLDER}");
     let mut commands = vec![
         vec![
             dir.clone(),
@@ -398,6 +403,13 @@ pub fn folder_rights(
         "/grant".into(),
         format!("*{sid}:(OI)(CI)M"),
         format!("*{SID_USERS}:{JOURNAL_READ}"),
+        "/C".into(),
+        "/Q".into(),
+    ]);
+    commands.push(vec![
+        state,
+        "/grant".into(),
+        format!("*{sid}:(OI)(CI)M"),
         "/C".into(),
         "/Q".into(),
     ]);
@@ -578,6 +590,11 @@ mod tests {
             text[4],
             format!("C:\\Data\\B\\log /grant *{sid}:(OI)(CI)M *S-1-5-32-545:(OI)(CI)R /C /Q")
         );
+        // The state folder: the service writes, ordinary users nothing (closed like the keys).
+        assert_eq!(
+            text[5],
+            format!("C:\\Data\\B\\state /grant *{sid}:(OI)(CI)M /C /Q")
+        );
         // Everyone (S-1-1-0) and Authenticated Users (S-1-5-11) nowhere.
         for line in &text {
             assert!(
@@ -587,7 +604,7 @@ mod tests {
         }
         assert_eq!(
             folder_rights(Path::new("C:\\D"), Path::new("C:\\D\\log"), &sid, false).len(),
-            3
+            4
         );
         assert_eq!(
             file_grant(Path::new("C:\\V\\roots.pem"), &sid).join(" "),
@@ -652,6 +669,7 @@ mod tests {
         );
         certs::init(dir.path()).unwrap();
         std::fs::create_dir_all(&log_folder).unwrap();
+        std::fs::create_dir_all(dir.path().join("state")).unwrap();
         std::fs::write(dir.path().join("bridge.log"), b"old log").unwrap();
         assert_eq!(
             foreign_entries(dir.path(), &log_folder).unwrap(),
