@@ -332,6 +332,23 @@ pub enum Op {
     /// clock; the window rule itself is the directed tests').  A no-op when no hold rests.
     /// **Appended LAST** (same corpus rule).
     HeldResolve(DpsScript),
+    /// Print oracle (2026-12-15) — the cashier changes what is in the basket: every LATER sale /
+    /// return of this register (online, offline, crashed or replayed alike) carries the basket's
+    /// goods.  **Appended LAST**, after the paid-receipt and held-resolver ops, which landed
+    /// first. Not an arm of `strategy::op()`: the generators put it between the drawn steps by a
+    /// pure function of them (`strategy::with_baskets`), so it takes no draw and every seed and
+    /// deterministic pin decodes to the steps it decoded to before.
+    ///
+    /// Why it exists: every receipt the alphabet minted was one untaxed line, so no Z ever carried
+    /// a `<TXS>` row, and a printed report that dropped the excise (`ПОДАТОК 0.00` for a shift with
+    /// excise, the 2026-12-15 rehearsal) passed every oracle. A basket changes NOTHING in the ledger
+    /// (no row, no lnd, no seed, no code; the model predicts `NoMutation`): every basket totals
+    /// `CASH_AMOUNT_KOP` paid by the one cash form, so the model's drawer and the Z's payment
+    /// forms are what they were — only the tax groups of the lines differ. It governs the
+    /// alphabet's seeded-payload receipts (`OnlineSell` / `OfflineSell` / `OnlineReturn` /
+    /// `OfflineReturn` and the crashes that mint one), not [`Op::PaidSell`] / [`Op::PaidReturn`],
+    /// which bring their own goods (group 1) and legs through the ingress conversion.
+    Basket(Basket),
 }
 
 /// Paid receipts — the goods of every paid receipt: one line of 12 000 kop (tax group 1).
@@ -368,6 +385,22 @@ pub enum ReturnShape {
     Card,
     /// Card 5 000 + cash 7 000 out of the drawer.
     CardAndCash,
+}
+
+/// What the receipts after an [`Op::Basket`] carry. Every basket's lines total 150.00, paid by
+/// one cash leg of 150.00 (`CASH_AMOUNT_KOP`); the groups are the gateway's default tax table
+/// (`runtime/bootstrap.rs` `DEFAULT_TAX_GROUPS`), seeded on the register when first used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Basket {
+    /// One line in no tax group — the alphabet's receipt before the basket existed.
+    Plain,
+    /// One line in «ГБ» (group 5: VAT 0 %, excise 5 % inside the price) — the rehearsal's group.
+    Excise,
+    /// One line in «Ж» (group 9: no VAT; printed `БЕЗ ПДВ`).
+    NoVat,
+    /// Three lines: «ГА» (group 4: VAT 20 % + excise 5 %), «ДБ» (group 7: excise 7.5 %, printed
+    /// `ПФ`) and «Ж» — a receipt with three `<TX>` rows, one of them carrying both taxes.
+    Mixed,
 }
 
 /// The operator's verified resolution of a HELD reservation.  A test-local mirror of the prod
