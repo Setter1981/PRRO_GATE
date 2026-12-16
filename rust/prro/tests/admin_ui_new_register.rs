@@ -572,10 +572,10 @@ async fn a_known_key_lists_its_registers_and_the_register_is_added_with_its_cash
     let entry = s.page("/nova-kasa").await;
     assert_eq!(entry.status, StatusCode::OK, "{}", entry.body);
     let text = visible_text(&entry.body);
+    for step in ["<b>1</b> Ключ", "<b>2</b> Каса", "<b>3</b> Перевірка"] {
+        assert!(entry.body.contains(step), "{step}: {}", entry.body);
+    }
     for shown in [
-        "1 Ключ",
-        "2 Каса",
-        "3 Перевірка",
         "Що має бути зроблено заздалегідь",
         "1-ПРРО",
         "5-ПРРО",
