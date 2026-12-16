@@ -594,8 +594,8 @@ async fn ui_with_offline(
 /// and not listed as needing attention, the register's other reasons still listed —; the
 /// register's own page says it in full beside the session and the month.
 #[tokio::test]
-async fn with_the_offline_limits_lifted_the_overview_says_so_briefly_and_the_register_page_in_full(
-) {
+async fn with_the_offline_limits_lifted_the_overview_says_so_briefly_and_the_register_page_in_full()
+{
     let (_dir, main, router) =
         ui_with_offline("emergency_regime = true", "2026-07-20T12:00:00Z").await;
     seed_register(&main, FN_A, FiscalMode::Test, "ФОП Петренко").await;
@@ -627,7 +627,10 @@ async fn with_the_offline_limits_lifted_the_overview_says_so_briefly_and_the_reg
         ),
         "{b}"
     );
-    assert!(!b.contains(note), "the full words are the register page's: {b}");
+    assert!(
+        !b.contains(note),
+        "the full words are the register page's: {b}"
+    );
     assert!(!b.contains(month), "{b}");
     // No key, no offline codes: those reasons are still listed.
     assert!(
@@ -645,8 +648,7 @@ async fn with_the_offline_limits_lifted_the_overview_says_so_briefly_and_the_reg
             "<dt>Офлайн за місяць</dt><dd><span class=\"badge warn\">193 год 00 хв з 168 год — \
              {note}</span></dd>"
         ),
-        "<p><span class=\"badge bad\">Потребує уваги</span></p><ul class=\"attn\"><li>"
-            .to_string(),
+        "<p><span class=\"badge bad\">Потребує уваги</span></p><ul class=\"attn\"><li>".to_string(),
     ] {
         assert!(b.contains(&part), "{part}: {b}");
     }

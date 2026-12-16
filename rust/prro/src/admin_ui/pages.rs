@@ -1863,7 +1863,10 @@ mod tests {
         // The 36 h limit alone, by its own key: said beside the session; the month is red, with
         // no note, and listed.
         let c = card(
-            &past_month((Some(OWN_SESSION_KEY), None), &["OFFLINE_MONTH_LIMIT_REACHED"]),
+            &past_month(
+                (Some(OWN_SESSION_KEY), None),
+                &["OFFLINE_MONTH_LIMIT_REACHED"],
+            ),
             &names,
             now,
         );
