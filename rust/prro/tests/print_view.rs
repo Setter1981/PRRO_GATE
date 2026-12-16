@@ -78,7 +78,7 @@ fn online_sale() -> Value {
              "discount": {"direction": "DISCOUNT", "name": "Знижка", "amount_kopecks": 500}},
             {"name": "Вино столове біле сухе 0,75 л", "quantity_milli": 1000,
              "price_kopecks": 21000, "tax_group_1": 4, "tax_group_2": 0, "article_code": 202,
-             "uktzed": "2204219300", "excise_stamps": ["АБВГ123456"]}
+             "uktzed": "2204219300", "excise_stamps": ["ABVG123456"]}
         ],
         "payments": [{"type": "CASHLESS_1", "amount_kopecks": 27500, "acquirer_slip": {
             "payment_form_index": 2, "merchant_id": "M0000001", "terminal_id": "T0000001",
@@ -382,6 +382,10 @@ fn check_golden(name: &str, doc: &Document, profile: &RegisterProfile) {
 #[tokio::test]
 async fn every_issued_kind_is_printable_from_the_ledger_through_every_selector() {
     let s = stand_with(false).await;
+    // The wine is in an excise group: the register may sell it (migration 054).
+    prro::admin_w4_z0::set_excise_sale_by(s.db(), FN, Some(true), None, None)
+        .await
+        .expect("excise sale allowed");
 
     // ── issue through the real write path ──
     let open = answer(
@@ -496,7 +500,7 @@ async fn every_issued_kind_is_printable_from_the_ledger_through_every_selector()
     let wine = &receipt.lines[1];
     assert_eq!(wine.tax_letters, "ГА");
     assert_eq!(wine.uktzed.as_deref(), Some("2204219300"));
-    assert_eq!(wine.excise_stamps, vec!["АБВГ123456".to_string()]);
+    assert_eq!(wine.excise_stamps, vec!["ABVG123456".to_string()]);
     assert_eq!(wine.code.as_deref(), Some("202"));
     let card = &receipt.payments[0];
     assert_eq!((card.class, card.sum_kop), (PayClass::Cashless, 27500));
@@ -1007,7 +1011,7 @@ fn barcode_sale() -> Value {
         "goods": [
             {"name": "Вино столове біле сухе 0,75 л", "quantity_milli": 1000,
              "price_kopecks": 21000, "tax_group_1": 4, "tax_group_2": 0, "article_code": 202,
-             "uktzed": "2204219300", "excise_stamps": ["АБВГ123456"],
+             "uktzed": "2204219300", "excise_stamps": ["ABVG123456"],
              "barcode": "4820000000017"},
             {"name": "Хліб житній", "quantity_milli": 1000, "price_kopecks": 3500,
              "tax_group_1": 1, "tax_group_2": 0, "article_code": 101,
@@ -1075,6 +1079,10 @@ fn barcode_lines(doc: &Document, profile: &RegisterProfile, width: u16) -> Vec<S
 #[tokio::test]
 async fn an_items_barcode_is_printed_from_the_stored_document_on_every_receipt_kind() {
     let s = stand_with(false).await;
+    // The wine is in an excise group: the register may sell it (migration 054).
+    prro::admin_w4_z0::set_excise_sale_by(s.db(), FN, Some(true), None, None)
+        .await
+        .expect("excise sale allowed");
     answer(
         &s,
         &command("SHIFT_OPEN", "open", Value::Null, totals_only(0, 0)),
@@ -1141,7 +1149,7 @@ async fn an_items_barcode_is_printed_from_the_stored_document_on_every_receipt_k
         };
         assert_eq!(
             after_qty("1.000 x 210.00", 4),
-            ["2204219300", "ШК 4820000000017", "202", "А.М. АБВГ123456"],
+            ["2204219300", "ШК 4820000000017", "202", "А.М. ABVG123456"],
             "{width}: UKTZED + barcode + article code"
         );
         assert_eq!(

@@ -369,6 +369,46 @@ pub enum SnapshotBuildError {
 
 // ─── End W4-Z2a foundation ─────────────────────────────────────────
 
+/// What a tax group's levy (`DTPR`) is. A tax group stores only the levy's RATE, not its name,
+/// so the levy is told apart by its rate, as the incumbent product does (operator decision
+/// 2026-12-13): exactly 7.5 % is the pension-fund charge, every other non-zero rate an excise.
+///
+/// ONE rule for its two readers, so they cannot disagree: the printed name of a levy row
+/// (`services::print_view::levy_name` — `ПФ` / `АКЦ.ПОД.`) and the ingress's excise guard
+/// (`runtime::ingress::convert` — a sale in an excise group needs the register's permission to
+/// sell excisable goods, a line in one its УКТ ЗЕД code; operator decision 2026-12-16).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Levy {
+    /// 7.5 % — the pension-fund charge (`ПФ`), not an excise.
+    PensionFund,
+    /// Every other non-zero rate — an excise (`АКЦ.ПОД.`).
+    Excise,
+}
+
+impl Levy {
+    /// The levy of a rate written as a decimal — `DTPR` as signed and stored (`5.00`, `7.50`);
+    /// `None` when no digit of it is above zero (no levy).
+    pub fn of_rate(rate: &str) -> Option<Levy> {
+        if !rate.bytes().any(|b| (b'1'..=b'9').contains(&b)) {
+            return None;
+        }
+        let rate = rate.trim();
+        let (whole, frac) = rate.split_once('.').unwrap_or((rate, ""));
+        if whole.trim_start_matches('0') == "7" && frac.trim_end_matches('0') == "5" {
+            Some(Levy::PensionFund)
+        } else {
+            Some(Levy::Excise)
+        }
+    }
+
+    /// The levy of a tax table's rate (`tax_groups.dtpr`), put the way the signer puts it into
+    /// `<TX DTPR>` ([`derive_check_tax_summaries`]: two decimals) — so a guard on the table
+    /// judges the very rate the receipt will carry and its paper will print.
+    pub fn of_table_rate(dtpr: f64) -> Option<Levy> {
+        Levy::of_rate(&format!("{dtpr:.2}"))
+    }
+}
+
 /// Caller-resolved tax group snapshot (already translated through
 /// `driver_tax_mapping`).  Fields mirror the ФСКО TX attributes.
 #[derive(Debug, Clone, PartialEq)]

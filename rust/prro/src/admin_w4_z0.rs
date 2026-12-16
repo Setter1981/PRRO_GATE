@@ -143,6 +143,12 @@ pub enum CfgAdminError {
     #[error("admin: --mode must be `carry` or `reset`, got {0:?}")]
     InvalidCashCarryMode(String),
 
+    #[error("admin: --allowed / --whole-bottles must be `yes` or `no`, got {0:?}")]
+    InvalidExciseSale(String),
+
+    #[error("admin: set-excise-sale needs --allowed and/or --whole-bottles")]
+    ExciseSaleNothingToChange,
+
     #[error("admin(w4-z0): infrastructure: {0}")]
     Infrastructure(String),
 }
@@ -1750,6 +1756,118 @@ pub async fn run_set_cash_carry(
         .await
         .map_err(|e| CfgAdminError::Infrastructure(e.to_string()))?;
     let result = set_cash_carry_by(&pools.main, &fn_id, mode, None).await;
+    pools.secure.close().await;
+    pools.main.close().await;
+    drop(pools);
+    result
+}
+
+/// The audit event of a change of a register's settings for excisable goods.
+pub const EXCISE_SALE_AUDIT_EVENT: &str = "ADMIN_FN_EXCISE_SALE_SET";
+
+/// A register's two settings for excisable goods (operator decisions 2026-12-16), in one row:
+/// - `allowed` — "sale of excisable goods is allowed": the operator's permission, turned on when
+///   the register's fiscal number is entered in a licence to sell excisable goods (the Unified
+///   register of licensees, Law № 3817-IX art. 34) or when the shop sells only excisable goods
+///   that need no licence (wine without added spirit); without it a SALE with a line in an excise
+///   tax group is refused at the ingress;
+/// - `whole_units_only` — "sale by whole bottles only": the strict check of excise stamps.
+///
+/// `None` keeps the setting's stored value (the default when the register has no row); at least
+/// one must be given. ONE implementation for both entries: `prro admin set-excise-sale` and the
+/// register's settings page of the admin UI. Read by the ingress at every conversion, so it
+/// applies to the next request. The row and its audit row (`ADMIN_FN_EXCISE_SALE_SET`, both
+/// settings with the previous ones in force) are written in ONE short `BEGIN IMMEDIATE`
+/// transaction.
+pub async fn set_excise_sale_by(
+    pool_main: &SqlitePool,
+    fn_id: &str,
+    allowed: Option<bool>,
+    whole_units_only: Option<bool>,
+    actor: Option<&str>,
+) -> Result<(), CfgAdminError> {
+    use crate::db::repositories::audit_log;
+    use crate::db::repositories::excise_sale_settings::{self, ExciseSaleSettings};
+
+    if fn_id.trim().is_empty() {
+        return Err(CfgAdminError::EmptyArgument("fn"));
+    }
+    if allowed.is_none() && whole_units_only.is_none() {
+        return Err(CfgAdminError::ExciseSaleNothingToChange);
+    }
+    ensure_fn_in_config(pool_main, fn_id).await?;
+    let stored = excise_sale_settings::get_stored(pool_main, fn_id)
+        .await
+        .map_err(|e| CfgAdminError::Infrastructure(format!("excise sale read: {e}")))?;
+    let previous = stored.unwrap_or(ExciseSaleSettings::DEFAULT);
+    let settings = ExciseSaleSettings {
+        allowed: allowed.unwrap_or(previous.allowed),
+        whole_units_only: whole_units_only.unwrap_or(previous.whole_units_only),
+    };
+    let payload = serde_json::json!({
+        "fn": fn_id,
+        "allowed": settings.allowed,
+        "whole_units_only": settings.whole_units_only,
+        "previous": {
+            "allowed": previous.allowed,
+            "whole_units_only": previous.whole_units_only,
+        },
+        // `false` — the register had no row: the previous settings were the defaults.
+        "previous_set": stored.is_some(),
+    })
+    .to_string();
+    let fiscal_number = fn_id.to_string();
+    let actor = actor.map(str::to_string);
+    let updated_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    crate::db::tx::with_immediate(pool_main, move |tx| {
+        Box::pin(async move {
+            excise_sale_settings::upsert(tx, &fiscal_number, settings, &updated_at).await?;
+            audit_log::append_tx(
+                tx,
+                "operator",
+                &fiscal_number,
+                EXCISE_SALE_AUDIT_EVENT,
+                crate::db::models::enums::Severity::Info,
+                actor.as_deref(),
+                Some(&payload),
+            )
+            .await?;
+            Ok::<(), anyhow::Error>(())
+        })
+    })
+    .await
+    .map_err(|e| CfgAdminError::Infrastructure(format!("excise sale write: {e}")))
+}
+
+/// `prro admin set-excise-sale [--allowed yes|no] [--whole-bottles yes|no]`: a register's
+/// settings, so it runs beside a serving gateway (`admin::open_for_settings`), whose ingress reads
+/// them at the next request. A value not given keeps the stored one; at least one is needed, and
+/// a bad value is refused before anything is opened.
+pub async fn run_set_excise_sale(
+    cfg: &Path,
+    fn_id: String,
+    allowed: Option<&str>,
+    whole_bottles: Option<&str>,
+) -> Result<(), CfgAdminError> {
+    let parse = |v: Option<&str>| {
+        v.map(|s| {
+            crate::db::repositories::excise_sale_settings::from_cli_str(s)
+                .ok_or_else(|| CfgAdminError::InvalidExciseSale(s.to_string()))
+        })
+        .transpose()
+    };
+    let (allowed, whole_units_only) = (parse(allowed)?, parse(whole_bottles)?);
+    if allowed.is_none() && whole_units_only.is_none() {
+        return Err(CfgAdminError::ExciseSaleNothingToChange);
+    }
+    let cfg_text = std::fs::read_to_string(cfg)
+        .map_err(|e| CfgAdminError::Infrastructure(format!("read config: {e}")))?;
+    let cfg = crate::config::AppConfig::from_toml(&cfg_text)
+        .map_err(|e| CfgAdminError::Infrastructure(format!("parse config: {e}")))?;
+    let pools = crate::admin::open_for_settings(&cfg)
+        .await
+        .map_err(|e| CfgAdminError::Infrastructure(e.to_string()))?;
+    let result = set_excise_sale_by(&pools.main, &fn_id, allowed, whole_units_only, None).await;
     pools.secure.close().await;
     pools.main.close().await;
     drop(pools);

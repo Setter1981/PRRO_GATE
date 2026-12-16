@@ -1,3 +1,4 @@
 test-support	prro	prro::scheduled_z	a_scheduled_z_turned_off_does_not_fire	false
 test-support	prro	prro::scheduled_z	the_scheduled_z_closes_the_shift_at_its_time_and_not_before	false
 test-support	prro	prro::scheduled_z	the_setting_refuses_a_bad_time_and_audits_a_change	false
+test-support	prro	prro::scheduled_z	the_settings_page_says_the_scheduled_z_is_off_once_turned_off	false

@@ -463,6 +463,10 @@ pub fn router(state: AdminUiState) -> Router {
             "/kasa/:fn/nalashtuvannia/zalyshok-hotivky",
             post(settings::cash_carry_post),
         )
+        .route(
+            "/kasa/:fn/nalashtuvannia/aktsyz",
+            post(settings::excise_sale_post),
+        )
         .route("/kasa/:fn/nalashtuvannia/podatky", post(settings::tax_add))
         .route(
             "/kasa/:fn/nalashtuvannia/podatky/:tx",
