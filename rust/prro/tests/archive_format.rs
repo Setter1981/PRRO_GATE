@@ -296,3 +296,58 @@ fn a_decompression_bomb_is_refused_at_the_line_cap() {
         started.elapsed()
     );
 }
+
+// ─── What is read out of one document ────────────────────────────────────────────────────
+
+/// `read_document` on a thread of its own: a panic or a hang (it promises neither) fails the
+/// test with the document named, instead of stopping the run.
+fn read_safely(xml: &str) -> Result<prro::archive::content::DocFacts, &'static str> {
+    let bytes = xml.as_bytes().to_vec();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(prro::archive::content::read_document(&bytes));
+    });
+    match rx.recv_timeout(std::time::Duration::from_secs(20)) {
+        Ok(read) => read,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            panic!("read_document hangs on {xml}")
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            panic!("read_document panics on {xml}")
+        }
+    }
+}
+
+/// The total of a sale whose `<C>` ends in `tail`.
+fn total_of(tail: &str) -> Option<i64> {
+    let xml = format!(
+        r#"<RQ V="1"><DAT DI="7" FN="8000000001" TN="1" V="1" ZN="0"><C T="0"><P N="1" SM="100"></P>{tail}</C><TS>20261102100000</TS></DAT><MAC></MAC></RQ>"#
+    );
+    read_safely(&xml).expect("a sale").total_kop
+}
+
+#[test]
+fn a_total_is_read_however_its_attributes_are_written() {
+    assert_eq!(total_of(r#"<E N="3" SM="100"></E>"#), Some(100));
+    // Either quote.
+    assert_eq!(total_of("<E N='3' SM='100'></E>"), Some(100));
+    // Blanks around `=`.
+    assert_eq!(total_of(r#"<E N = "3" SM = "100"/>"#), Some(100));
+    // A longer element whose name starts the same is not the total.
+    assert_eq!(
+        total_of(r#"<EPZ SM="5"></EPZ><E N="3" SM="100"></E>"#),
+        Some(100)
+    );
+    // A value left open ends with the element.
+    assert_eq!(total_of(r#"<E N="3" SM="100>"#), Some(100));
+}
+
+#[test]
+fn a_total_written_wrong_is_none_never_a_panic_or_a_hang() {
+    // No SM, the element closed by a blank and `/`.
+    assert_eq!(total_of(r#"<E N="3" />"#), None);
+    // A name with no value at the end.
+    assert_eq!(total_of(r#"<E N="3" flag>"#), None);
+    // `=` with nothing after it.
+    assert_eq!(total_of(r#"<E N="3" SM=>"#), None);
+}

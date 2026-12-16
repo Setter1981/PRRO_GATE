@@ -188,3 +188,4 @@ prro/src/services/write_path/stage_send.rs:2033:36: replace match guard never_le
 prro/src/services/reconciliation/adopt.rs:937:42: replace match guard mode == "BLOCKED" with true in observe
 prro/src/services/reconciliation/adopt.rs:1008:22: replace match guard mode == "BLOCKED" with true in Local::evaluate
 prro/src/archive/store.rs:44:5: replace known_schema_version -> i64 with 1
+prro/src/archive/content.rs:65:13: replace < with <= in attribute
