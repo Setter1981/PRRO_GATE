@@ -207,9 +207,7 @@ async fn with_no_code_a_register_not_online_is_still_refused_for_its_mode() {
         assert_eq!(report.exit_code, 64, "{mode_now}: {report:?}");
         let said = report.stderr.join("\n");
         assert!(
-            said.contains(&format!(
-                "current mode is \"{mode_now}\", expected ONLINE"
-            )),
+            said.contains(&format!("current mode is \"{mode_now}\", expected ONLINE")),
             "{mode_now}: the mode refusal: {said}"
         );
         assert!(!said.contains("NO_OFFLINE_CODES"), "{mode_now}: {said}");
