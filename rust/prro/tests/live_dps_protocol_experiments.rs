@@ -2581,8 +2581,16 @@ fn e48_plan(code_request: bool) -> Vec<(&'static str, &'static str, &'static str
             "-",
         ),
         ("lastChk (preflight: the server's tip)", "key 1 (read)", "-"),
-        ("SHIFT_OPEN of shift 1, online, DI 0", "key 1", "the server's tip"),
-        ("SALE S0 1.00 cash, online, DI 1", "key 1", "H(shift open 1)"),
+        (
+            "SHIFT_OPEN of shift 1, online, DI 0",
+            "key 1",
+            "the server's tip",
+        ),
+        (
+            "SALE S0 1.00 cash, online, DI 1",
+            "key 1",
+            "H(shift open 1)",
+        ),
     ];
     if code_request {
         plan.push((
@@ -2824,7 +2832,10 @@ fn e48_branches(code_request: bool) -> Vec<(&'static str, Option<E48Step>)> {
         ("BEGIN refused", d(E48Doc::Begin)),
         ("S1 refused", d(E48Doc::S1)),
         ("the offline Z refused", d(E48Doc::Z1)),
-        ("the offline SHIFT_OPEN after the Z refused", d(E48Doc::Open2)),
+        (
+            "the offline SHIFT_OPEN after the Z refused",
+            d(E48Doc::Open2),
+        ),
         ("S2 refused", d(E48Doc::S2)),
         ("END refused", d(E48Doc::End)),
     ]);
@@ -2939,9 +2950,7 @@ fn e48_held_from_tip(
 /// How many of [`E48_DOCS`] the answers say the server holds (the body stops at the first
 /// document not accepted, so the accepted ones are a prefix).
 fn e48_held_by_answers(sent: &[E48Sent]) -> usize {
-    sent.iter()
-        .take_while(|s| s.sent == Sent::Accepted)
-        .count()
+    sent.iter().take_while(|s| s.sent == Sent::Accepted).count()
 }
 
 // ─── Live runtime ───────────────────────────────────────────────────────────
@@ -8778,14 +8787,19 @@ async fn e48_send_z(
     di: u32,
 ) -> Result<Answer, String> {
     let b = run
-        .build_doc(sales_z(z_no, sales), di, chrono::Utc::now(), Some(tip), None)
+        .build_doc(
+            sales_z(z_no, sales),
+            di,
+            chrono::Utc::now(),
+            Some(tip),
+            None,
+        )
         .await?;
     let out = run.send(label, &b).await?;
     let summary = answer_summary(&out.answer);
     rec.steps
         .push(format!("{label} NO={z_no} ({sales} sale(s)): {summary}"));
-    rec.z_answers
-        .push(format!("{label} NO={z_no}: {summary}"));
+    rec.z_answers.push(format!("{label} NO={z_no}: {summary}"));
     Ok(out.answer)
 }
 
@@ -8795,9 +8809,17 @@ async fn e48_send_z(
 /// final `statusRro` + `lastChk`.  Returns whether the register is left closed and online,
 /// and the words for the LEFT line.
 async fn e48_cleanup(run: &mut Run, rec: &mut E48Rec) -> (bool, String) {
-    let status = match run.status("E48 after the package: what the server holds").await {
+    let status = match run
+        .status("E48 after the package: what the server holds")
+        .await
+    {
         Ok(s) => s,
-        Err(e) => return (false, format!("UNKNOWN (statusRro failed: {e}); nothing sent")),
+        Err(e) => {
+            return (
+                false,
+                format!("UNKNOWN (statusRro failed: {e}); nothing sent"),
+            )
+        }
     };
     rec.status_after = Some((status.open_shift, status.online));
     let last = run.last("E48 after the package: the tip").await.ok();
@@ -8899,7 +8921,9 @@ async fn e48_cleanup(run: &mut Run, rec: &mut E48Rec) -> (bool, String) {
     let _ = run.last("E48 final").await;
     let trouble = trouble.unwrap_or_default();
     match after {
-        Some(s) if !s.open_shift && s.online => (true, "CLOSED and online (final statusRro)".into()),
+        Some(s) if !s.open_shift && s.online => {
+            (true, "CLOSED and online (final statusRro)".into())
+        }
         Some(s) => (
             false,
             format!(
@@ -8907,7 +8931,10 @@ async fn e48_cleanup(run: &mut Run, rec: &mut E48Rec) -> (bool, String) {
                 s.open_shift, s.online
             ),
         ),
-        None => (false, format!("UNKNOWN (the final statusRro failed) {trouble}")),
+        None => (
+            false,
+            format!("UNKNOWN (the final statusRro failed) {trouble}"),
+        ),
     }
 }
 
@@ -9081,7 +9108,10 @@ async fn live_e48_offline_z_then_offline_shift_open() {
     run.doc_cap = Some(doc_cap);
     let (closed, state) = e48_cleanup(&mut run, &mut rec).await;
     e48_finish(&mut run, &rec, closed, &state, &body_outcome);
-    assert!(closed, "E48: the register is NOT confirmed closed ({state})");
+    assert!(
+        closed,
+        "E48: the register is NOT confirmed closed ({state})"
+    );
     assert!(matches!(body, Ok(Ok(()))), "E48: body {body_outcome}");
 }
 
@@ -10553,8 +10583,14 @@ fn e48_plan_budget_and_line_numbers() {
     }
     assert_eq!(E48_CLEANUP_RPCS, 8);
     // Body: preflight + shift open + sale + [request + lastChk] + 5 package documents + END.
-    assert_eq!(with.len() as u32 - E48_CLEANUP_RPCS, PREFLIGHT_RPCS + 2 + 2 + 6);
-    assert_eq!(without.len() as u32 - E48_CLEANUP_RPCS, PREFLIGHT_RPCS + 2 + 6);
+    assert_eq!(
+        with.len() as u32 - E48_CLEANUP_RPCS,
+        PREFLIGHT_RPCS + 2 + 2 + 6
+    );
+    assert_eq!(
+        without.len() as u32 - E48_CLEANUP_RPCS,
+        PREFLIGHT_RPCS + 2 + 6
+    );
     assert_eq!(plan_docs(&with) - E48_CLEANUP_DOCS, 8);
     // The code request is not a document (it does not go through `send`).
     assert_eq!(with[4].1, "key 1 (code request)");
@@ -10623,7 +10659,10 @@ fn e48_package_order_and_chaining() {
         .collect();
     let pkg = e48_package(R_FN, R_TN, R_TS, tip, 3, 9, &codes).unwrap();
     assert_eq!(pkg.iter().map(|d| d.doc).collect::<Vec<_>>(), E48_PACKAGE);
-    assert_eq!(pkg.iter().map(|d| d.di).collect::<Vec<_>>(), [3, 4, 5, 0, 1]);
+    assert_eq!(
+        pkg.iter().map(|d| d.di).collect::<Vec<_>>(),
+        [3, 4, 5, 0, 1]
+    );
     assert_eq!(
         pkg.iter()
             .map(|d| parse_doc_summary(&d.xml).kind())
@@ -10698,7 +10737,10 @@ fn e48_the_two_zs() {
         }
     );
     let text = prro::xml::cp1251::decode(&z1.xml).unwrap();
-    assert!(text.contains(r#"SMI="200""#) && text.contains(r#"<NC NI="2""#), "{text}");
+    assert!(
+        text.contains(r#"SMI="200""#) && text.contains(r#"<NC NI="2""#),
+        "{text}"
+    );
     assert_eq!(e48_sales(E48Doc::Z1 as usize), (E48_SHIFT1_SALES, 0));
     // Shift 2's Z after everything was taken: NO 10, S2 = 1 sale, 1.00 cash.
     let z2 = e48_cleanup_choice(8, true, true, 9).z.unwrap();
@@ -10751,9 +10793,15 @@ fn e48_cleanup_per_branch() {
     // Everything taken: shift 2 open, online.
     assert_eq!(expected(8), c(false, z(2, 10, 1, 9)));
     // statusRro decides what is sent; the documents held decide the number and totals.
-    assert_eq!(e48_cleanup_choice(5, true, true, z1), c(false, z(2, 10, 0, 9)));
+    assert_eq!(
+        e48_cleanup_choice(5, true, true, z1),
+        c(false, z(2, 10, 0, 9))
+    );
     assert_eq!(e48_cleanup_choice(8, false, true, z1), c(false, None));
-    assert_eq!(e48_cleanup_choice(2, true, false, z1), c(true, z(1, 9, 1, 10)));
+    assert_eq!(
+        e48_cleanup_choice(2, true, false, z1),
+        c(true, z(1, 9, 1, 10))
+    );
     assert_eq!(
         expected(8).describe(),
         "Z of shift 2 NO=10 (1 sale(s), 1.00 cash)"
@@ -10828,12 +10876,18 @@ fn e48_branch_plan_lines() {
         with(range(1, 8), &[11, 12, 13, 17, 18])
     );
     // The cleanup each branch logs.
-    assert_eq!(b(None, true).1.describe(), "Z of shift 2 NO=10 (1 sale(s), 1.00 cash)");
+    assert_eq!(
+        b(None, true).1.describe(),
+        "Z of shift 2 NO=10 (1 sale(s), 1.00 cash)"
+    );
     assert_eq!(
         b(d(E48Doc::Z1), true).1.describe(),
         "END, then Z of shift 1 NO=9 (2 sale(s), 2.00 cash)"
     );
-    assert_eq!(b(d(E48Doc::Open2), true).1.describe(), "END only (no shift open)");
+    assert_eq!(
+        b(d(E48Doc::Open2), true).1.describe(),
+        "END only (no shift open)"
+    );
     // Every branch fits the cap with the fallback's two lines too; lines never repeat.
     for request in [true, false] {
         let cap = e48_plan(request).len();
