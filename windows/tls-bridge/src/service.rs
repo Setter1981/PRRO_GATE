@@ -391,13 +391,19 @@ pub fn folder_rights(
     commands
 }
 
+/// The rights on each of the two foreign files, in icacls' specific-rights form: exactly
+/// FILE_GENERIC_READ | FILE_GENERIC_WRITE — read and write the data, append, read and write
+/// the attributes (the read-only mark) and extended attributes, read the security descriptor,
+/// synchronize. No delete, no change of rights or owner, nothing on the folder.
+pub const FILE_RIGHTS: &str = "(RD,WD,AD,REA,WEA,RA,WA,RC,S)";
+
 /// `icacls` arguments that let the service read and write exactly `file` (no delete, no
 /// rights on its folder).
 pub fn file_grant(file: &Path, sid: &str) -> Vec<String> {
     vec![
         file.display().to_string(),
         "/grant".into(),
-        format!("*{sid}:(R,W)"),
+        format!("*{sid}:{FILE_RIGHTS}"),
         "/C".into(),
         "/Q".into(),
     ]
@@ -553,7 +559,7 @@ mod tests {
         );
         assert_eq!(
             file_grant(Path::new("C:\\V\\roots.pem"), &sid).join(" "),
-            format!("C:\\V\\roots.pem /grant *{sid}:(R,W) /C /Q")
+            format!("C:\\V\\roots.pem /grant *{sid}:(RD,WD,AD,REA,WEA,RA,WA,RC,S) /C /Q")
         );
         assert_eq!(
             file_revoke(Path::new("C:\\V\\roots.pem"), &sid).join(" "),
