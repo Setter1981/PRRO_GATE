@@ -1,0 +1,1112 @@
+//! Sending: each operation 1C made on the device and the device accepted is translated
+//! (`maria304_driver::session::canonical`), POSTed to the gateway of the TEST register the
+//! device is mapped to, and journalled next to what the device answered.
+//!
+//! The rules (those of `windows/webcheck-mirror`):
+//!
+//! * **Order is kept.** Operations are sent in the order they were recorded; an operation the
+//!   gateway could not be reached for stops the run — nothing after it is sent ahead of it.
+//! * **A key from the recording, never from the content**: `m304mirror:<spool file>:<connection>:
+//!   <frame>` — the spool file the connection began in, the tap's connection number, the number
+//!   of the client frame that ended the operation. Two identical receipts are two receipts; the
+//!   same operation sent again is replayed by the gateway, not issued twice.
+//! * **Progress is remembered** in a state file, written after every operation: how many client
+//!   frames of each connection are dealt with, the device's check numbers of the receipts the
+//!   gateway issued (a later return names its receipt by the device's number), and the
+//!   operations whose first attempt found no shift open.
+//! * **Only complete lines are read** (`spool`), and on a connection still open only operations
+//!   whose answer has ended (`ops`).
+//! * **A test register only.** Before its first POST to a register the mirror asks the gateway
+//!   (`GET /v1/status/<register>`) and goes on only when it says `"fiscal_mode": "test"`; any
+//!   other answer, or none, stops the run before anything is sent.
+//!
+//! The gateway's refusal of an operation the device accepted is not an error of the run — it is
+//! what the run exists to find, and goes to the journal as a divergence.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use maria304_driver::bridge::dto::CommandType;
+use maria304_driver::protocol::{Command, CompBuilder};
+use maria304_driver::session::canonical::{self, Envelope, Maps, Mirrored, Refusal, Translation};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+use crate::frames;
+use crate::ops::{self, Op, OpKind};
+use crate::spool::{self, Connection, SpoolError};
+
+/// The ingress source the mirror posts under (`POST /v1/ingress/<source>`). The gateway uses it
+/// as a label only (audit and trace lines; it is never stored or routed on) and accepts only
+/// `webcheck` today — `maria304` is gated off until the emulator's own client is fixed, which is
+/// not this rig. So the mirror's requests are labelled `webcheck`; their keys (`m304mirror:…`)
+/// say where they come from.
+pub const INGRESS_SOURCE: &str = "webcheck";
+/// The first part of every key.
+pub const KEY_PREFIX: &str = "m304mirror";
+/// How many device check numbers of issued receipts are remembered per register.
+const CHECKS_KEPT: usize = 5000;
+
+/// What the gateway answered.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Reply {
+    pub status: u16,
+    pub body: Value,
+}
+
+/// The gateway, as the runner sees it. A register is the gateway's TEST fiscal number; each has
+/// an address of its own.
+pub trait Gateway {
+    /// POST one command. `Err` = the gateway could not be reached or did not answer with JSON —
+    /// NOT a refusal (a refusal is a `Reply` with `ok: false`).
+    fn post(&mut self, register: &str, command: &Value) -> Result<Reply, String>;
+    /// `GET /v1/status/<register>`.
+    fn status(&mut self, register: &str) -> Result<Reply, String>;
+}
+
+/// How often an unanswered or still-in-progress command is asked again (always the same command,
+/// the same key).
+#[derive(Debug, Clone, Copy)]
+pub struct Retry {
+    pub attempts: u32,
+    pub pause: Duration,
+}
+
+impl Default for Retry {
+    fn default() -> Self {
+        Self {
+            attempts: 5,
+            pause: Duration::from_secs(2),
+        }
+    }
+}
+
+/// The explicit mappings: nothing has a default but payment form 0 (see `main`).
+#[derive(Debug, Clone, Default)]
+pub struct Config {
+    /// The device, as the tap's `open` event names it (`HOST:PORT`) → the TEST register.
+    pub devices: BTreeMap<String, String>,
+    /// The cashier as 1C logs in on the device (`UPAS`, the text after the password, trimmed)
+    /// → the cashier as the gateway knows them.
+    pub cashiers: BTreeMap<String, String>,
+    /// Tax letters and payment forms.
+    pub maps: Maps,
+}
+
+/// What is remembered between runs.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct State {
+    /// `<spool file>:<connection>` → client frames of it dealt with.
+    #[serde(default)]
+    pub done: BTreeMap<String, u64>,
+    /// TEST register → (the device's check number, the gateway's reference) of receipts both
+    /// issued, newest last.
+    #[serde(default)]
+    pub checks: BTreeMap<String, Vec<(u64, String)>>,
+    /// Keys whose first attempt the gateway refused for want of an open shift: the mirror opened
+    /// one (`<key>:open`) and the operation goes under `<key>:2`.
+    #[serde(default)]
+    pub second_attempt: BTreeSet<String>,
+    /// Unreadable spool lines already counted.
+    #[serde(default)]
+    pub unreadable_seen: u64,
+}
+
+/// Why a run stopped.
+#[derive(Debug)]
+pub enum Stop {
+    /// The gateway did not answer after every retry. Nothing after it was sent.
+    GatewayUnreachable {
+        what: String,
+        reason: String,
+    },
+    /// The register is not a test one, or the gateway does not say. Nothing was sent to it.
+    NotTest {
+        register: String,
+        reason: String,
+    },
+    Spool(SpoolError),
+    Io {
+        path: PathBuf,
+        reason: String,
+    },
+}
+
+impl std::fmt::Display for Stop {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::GatewayUnreachable { what, reason } => write!(
+                f,
+                "the gateway did not answer for {what}: {reason} — stopped; nothing after it was sent"
+            ),
+            Self::NotTest { register, reason } => write!(
+                f,
+                "register {register} is not a test register as far as its gateway says: {reason} — nothing is sent to it"
+            ),
+            Self::Spool(error) => write!(f, "{error}"),
+            Self::Io { path, reason } => write!(f, "{}: {reason}", path.display()),
+        }
+    }
+}
+
+/// Counts of one pass.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Counts {
+    /// The gateway accepted, and the sums agree with the device's.
+    pub matched: u64,
+    /// The gateway refused what the device accepted, or the sums differ.
+    pub diverged: u64,
+    /// The gateway accepted; the device's sums could not be read to compare.
+    pub unverified: u64,
+    /// Not sent, by code.
+    pub not_mirrored: BTreeMap<String, u64>,
+    /// Client frames of no fiscal meaning.
+    pub ignored: u64,
+    /// Spool lines that are not spool lines.
+    pub unreadable: u64,
+    /// Shifts the mirror opened itself.
+    pub shift_opened: u64,
+}
+
+impl Counts {
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    pub fn to_json(&self) -> Value {
+        json!({
+            "match": self.matched,
+            "diverged": self.diverged,
+            "unverified": self.unverified,
+            "not_mirrored": self.not_mirrored,
+            "ignored": self.ignored,
+            "unreadable_lines": self.unreadable,
+            "shift_opened": self.shift_opened,
+        })
+    }
+}
+
+// ── What is sent, decided without the gateway ───────────────────────────
+
+/// An operation: not to be sent (why), or the request to send.
+pub enum Plan {
+    Skip { code: String, detail: String },
+    Send(Box<Mirrored>),
+}
+
+fn skip(code: &str, detail: impl Into<String>) -> Plan {
+    Plan::Skip {
+        code: code.to_owned(),
+        detail: detail.into(),
+    }
+}
+
+/// Where a refusal points — no content of the receipt.
+fn refusal_detail(refusal: &Refusal) -> String {
+    format!(
+        "frame {} ({}), field {}",
+        refusal.frame_index, refusal.opcode, refusal.field
+    )
+}
+
+/// The key of an operation.
+pub fn key_of(connection: &Connection, op: &Op) -> String {
+    format!(
+        "{KEY_PREFIX}:{}:{}:{}",
+        connection.file, connection.conn, op.frame
+    )
+}
+
+/// What `op` becomes. `reference`: the gateway's reference of the receipt a return names.
+pub fn plan(
+    config: &Config,
+    register: Option<&str>,
+    op: &Op,
+    key: &str,
+    reference: Option<&str>,
+) -> Plan {
+    let Some(register) = register else {
+        return skip("DEVICE_NOT_MAPPED", "the device is not in --device-map");
+    };
+    let mut notes = Vec::new();
+    let (frames, text) = match &op.kind {
+        OpKind::Cancelled => return skip("CANCELLED", "the receipt was cancelled"),
+        OpKind::Unclosed => {
+            return skip(
+                "RECEIPT_NOT_CLOSED",
+                "the connection ended with the receipt open",
+            )
+        }
+        OpKind::Refused { opcode, code } => {
+            return skip("DEVICE_REFUSED", format!("{opcode}: {code}"))
+        }
+        OpKind::Unanswered { opcode } => return skip("DEVICE_NO_ANSWER", opcode.clone()),
+        OpKind::Receipt { partial: true, .. } => {
+            return skip(
+                "PARTIAL_RECEIPT",
+                "the receipt began before the recording or the connection",
+            )
+        }
+        OpKind::Receipt {
+            frames, dropped, ..
+        } => {
+            if !dropped.is_empty() {
+                let refused: Vec<String> = dropped
+                    .iter()
+                    .map(|(opcode, code)| format!("{opcode} ({code})"))
+                    .collect();
+                notes.push(format!(
+                    "frames the device refused are not part of the receipt: {}",
+                    refused.join(", ")
+                ));
+            }
+            (Some(frames), None)
+        }
+        OpKind::Command { text, .. } => (None, Some(text.as_str())),
+    };
+    let Some(name) = &op.cashier else {
+        return skip(
+            "NO_CASHIER",
+            "no cashier logged in on the device (UPAS) before it",
+        );
+    };
+    let Some(cashier) = config.cashiers.get(name) else {
+        return skip(
+            "CASHIER_NOT_MAPPED",
+            "the device's cashier is not in --cashier-map",
+        );
+    };
+    let envelope = Envelope {
+        fiscal_number: register,
+        cashier_id: cashier,
+        idempotency_key: key,
+    };
+    let translated = match (frames, text) {
+        (Some(frames), _) => {
+            canonical::receipt(frames, reference, &config.maps, envelope).map(Box::new)
+        }
+        (None, Some(text)) => match canonical::command(text, envelope) {
+            Ok(Translation::Mirror(mirrored)) => Ok(mirrored),
+            Ok(Translation::NotMirrored { opcode, code }) => return skip(code, opcode),
+            Ok(Translation::Ignored { opcode }) => return skip("IGNORED", opcode),
+            Err(refusal) => Err(refusal),
+        },
+        (None, None) => return skip("NOTHING", "nothing to send"),
+    };
+    match translated {
+        Ok(mut mirrored) => {
+            notes.append(&mut mirrored.notes);
+            mirrored.notes = notes;
+            Plan::Send(mirrored)
+        }
+        Err(refusal) => skip(refusal.reason.code(), refusal_detail(&refusal)),
+    }
+}
+
+/// A short name of the operation for the journal.
+fn op_name(op: &Op) -> String {
+    match &op.kind {
+        OpKind::Receipt { .. } => "receipt".to_owned(),
+        OpKind::Cancelled => "cancelled receipt".to_owned(),
+        OpKind::Unclosed => "unclosed receipt".to_owned(),
+        OpKind::Command { text, .. } => text.chars().take(4).collect(),
+        OpKind::Refused { opcode, .. } | OpKind::Unanswered { opcode } => opcode.clone(),
+    }
+}
+
+// ── The device's side ───────────────────────────────────────────────────
+
+/// What the device answered a close with: `COMP` + 90 digits, read as the emulator writes it
+/// (`protocol::comp_response`): segment 0 the check number, 1 the sale sum, 3 the return sum.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DeviceClose {
+    check: u64,
+    sale: u64,
+    returns: u64,
+    segments: Vec<u64>,
+}
+
+fn device_close(answer: &[String]) -> Option<DeviceClose> {
+    let body = answer.iter().find_map(|data| data.strip_prefix("COMP"))?;
+    let parsed = CompBuilder::parse_body(body)?;
+    let segments = (0..9)
+        .filter_map(|i| body.get(i * 10..i * 10 + 10)?.parse().ok())
+        .collect();
+    Some(DeviceClose {
+        check: parsed.check_number,
+        sale: parsed.sale_total_kopecks,
+        returns: parsed.return_total_kopecks,
+        segments,
+    })
+}
+
+/// The device's shift so far, from the recording: what it accepted since its last Z (or since
+/// the recording began).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct ShiftSums {
+    since_z: bool,
+    sales: u64,
+    returns: u64,
+    sale_receipts: u64,
+    return_receipts: u64,
+    service_in: u64,
+    service_out: u64,
+    unreadable_closes: u64,
+}
+
+impl ShiftSums {
+    fn apply(&mut self, op: &Op) {
+        match &op.kind {
+            OpKind::Receipt { answer, .. } => match device_close(answer) {
+                Some(close) => {
+                    self.sales += close.sale;
+                    self.returns += close.returns;
+                    self.sale_receipts += u64::from(close.sale > 0);
+                    self.return_receipts += u64::from(close.returns > 0);
+                }
+                None => self.unreadable_closes += 1,
+            },
+            OpKind::Command { text, .. } => match Command::parse_text(text) {
+                Command::Caioi { sum_kopecks, .. } => self.service_in += sum_kopecks,
+                Command::Caioo { sum_kopecks, .. } => self.service_out += sum_kopecks,
+                Command::Nrep => {
+                    *self = Self {
+                        since_z: true,
+                        ..Self::default()
+                    }
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+
+    fn figures(&self) -> [(&'static str, i64); 6] {
+        let at = |value: u64| i64::try_from(value).unwrap_or(i64::MAX);
+        [
+            ("sales", at(self.sales)),
+            ("returns", at(self.returns)),
+            ("sale_receipts", at(self.sale_receipts)),
+            ("return_receipts", at(self.return_receipts)),
+            ("service_in", at(self.service_in)),
+            ("service_out", at(self.service_out)),
+        ]
+    }
+}
+
+/// The same figures from the gateway's X report (`turnover` of `XReportPayload`).
+fn gateway_figures(x: &Value) -> [(&'static str, i64); 6] {
+    let turnover = &x["turnover"];
+    let sum = |list: &str, field: &str| -> i64 {
+        turnover[list].as_array().map_or(0, |rows| {
+            rows.iter().filter_map(|row| row[field].as_i64()).sum()
+        })
+    };
+    [
+        ("sales", sum("payments", "sum_in_kop")),
+        ("returns", sum("payments", "sum_out_kop")),
+        (
+            "sale_receipts",
+            turnover["sell_count"].as_i64().unwrap_or(0),
+        ),
+        (
+            "return_receipts",
+            turnover["return_count"].as_i64().unwrap_or(0),
+        ),
+        ("service_in", sum("service_sums", "sum_in_kop")),
+        ("service_out", sum("service_sums", "sum_out_kop")),
+    ]
+}
+
+/// The shift's comparison for the journal, and whether the two agree (`None`: not compared).
+fn shift_compare(device: &ShiftSums, x: &Reply) -> (Value, Option<bool>) {
+    if x.body["ok"] != json!(true) {
+        return (
+            json!({"compared": false, "why": "the gateway refused the X report"}),
+            None,
+        );
+    }
+    if device.unreadable_closes > 0 {
+        return (
+            json!({"compared": false,
+                   "why": format!("{} close(s) of the device could not be read", device.unreadable_closes)}),
+            None,
+        );
+    }
+    let ours = device.figures();
+    let theirs = gateway_figures(&x.body);
+    let differs: Vec<&str> = ours
+        .iter()
+        .zip(theirs.iter())
+        .filter(|(a, b)| a.1 != b.1)
+        .map(|(a, _)| a.0)
+        .collect();
+    let as_map = |figures: &[(&str, i64)]| -> Value {
+        figures
+            .iter()
+            .map(|(name, value)| ((*name).to_owned(), json!(value)))
+            .collect::<serde_json::Map<String, Value>>()
+            .into()
+    };
+    let equal = differs.is_empty();
+    (
+        json!({
+            "compared": true,
+            "device_since": if device.since_z { "the device's previous Z" } else { "the start of the recording" },
+            "device": as_map(&ours),
+            "gateway": as_map(&theirs),
+            "gateway_cash_on_hand_kop": x.body["cash_on_hand_kop"],
+            "differs": differs,
+        }),
+        Some(equal),
+    )
+}
+
+// ── The runner ──────────────────────────────────────────────────────────
+
+/// How an operation ended.
+enum Verdict {
+    Match,
+    Diverged,
+    Unverified,
+    NotMirrored(String),
+}
+
+/// One pass over the spool: everything not yet done is translated, sent and journalled.
+pub struct Runner<'a, G: Gateway> {
+    pub gateway: &'a mut G,
+    pub config: &'a Config,
+    pub retry: Retry,
+    pub state_path: &'a Path,
+    pub journal_path: &'a Path,
+    /// Registers whose gateway said `"fiscal_mode": "test"` in this process.
+    pub verified: &'a mut BTreeSet<String>,
+}
+
+impl<G: Gateway> Runner<'_, G> {
+    /// Deal with every operation of `files` not yet done (files in the order given).
+    pub fn pass(&mut self, files: &[PathBuf]) -> Result<Counts, Stop> {
+        let spool = spool::read(files).map_err(Stop::Spool)?;
+        let mut state = load_state(self.state_path)?;
+        let mut counts = Counts {
+            unreadable: spool.unreadable.saturating_sub(state.unreadable_seen),
+            ..Counts::default()
+        };
+        state.unreadable_seen = spool.unreadable;
+        // The device's shift per register, rebuilt from the whole recording at every pass.
+        let mut shifts: BTreeMap<String, ShiftSums> = BTreeMap::new();
+        for connection in &spool.connections {
+            self.connection(connection, &mut state, &mut shifts, &mut counts)?;
+        }
+        save_state(self.state_path, &state)?;
+        Ok(counts)
+    }
+
+    fn connection(
+        &mut self,
+        connection: &Connection,
+        state: &mut State,
+        shifts: &mut BTreeMap<String, ShiftSums>,
+        counts: &mut Counts,
+    ) -> Result<(), Stop> {
+        let done_key = format!("{}:{}", connection.file, connection.conn);
+        let start = state.done.get(&done_key).copied().unwrap_or(0);
+        let grouped = ops::group(&frames::assemble(connection).frames, connection.closed);
+        let register = connection
+            .device
+            .as_deref()
+            .and_then(|device| self.config.devices.get(device))
+            .cloned();
+        for op in &grouped.ops {
+            let before = register
+                .as_ref()
+                .map(|register| shifts.entry(register.clone()).or_default().clone());
+            if let Some(register) = &register {
+                shifts.entry(register.clone()).or_default().apply(op);
+            }
+            if op.frame < start {
+                continue;
+            }
+            let record = self.one(
+                connection,
+                op,
+                register.as_deref(),
+                before.unwrap_or_default(),
+                state,
+                counts,
+            )?;
+            append_line(self.journal_path, &record)?;
+            state.done.insert(done_key.clone(), op.frame + 1);
+            save_state(self.state_path, state)?;
+        }
+        let settled = grouped
+            .settled
+            .max(state.done.get(&done_key).copied().unwrap_or(0));
+        counts.ignored += grouped
+            .ignored
+            .iter()
+            .filter(|(frame, _)| *frame >= start && *frame < settled)
+            .count() as u64;
+        if settled > start {
+            state.done.insert(done_key, settled);
+        }
+        Ok(())
+    }
+
+    fn one(
+        &mut self,
+        connection: &Connection,
+        op: &Op,
+        register: Option<&str>,
+        shift_before: ShiftSums,
+        state: &mut State,
+        counts: &mut Counts,
+    ) -> Result<Value, Stop> {
+        let key = key_of(connection, op);
+        let mut record = json!({
+            "ts": op.ts,
+            "file": connection.file,
+            "conn": connection.conn,
+            "frame": op.frame,
+            "op": op_name(op),
+            "idempotency_key": key,
+        });
+        let reference = match (&op.kind, register) {
+            (
+                OpKind::Receipt {
+                    return_ref: Some(text),
+                    ..
+                },
+                Some(register),
+            ) => text
+                .trim()
+                .parse::<u64>()
+                .ok()
+                .and_then(|check| lookup(state, register, check)),
+            _ => None,
+        };
+        let verdict = match plan(self.config, register, op, &key, reference.as_deref()) {
+            Plan::Skip { code, detail } => {
+                record["code"] = json!(code);
+                record["detail"] = json!(detail);
+                Verdict::NotMirrored(code)
+            }
+            Plan::Send(mirrored) => {
+                let register = register.expect("a plan to send has a register");
+                record["notes"] = json!(mirrored.notes);
+                self.send_planned(
+                    &key,
+                    register,
+                    op,
+                    &mirrored,
+                    shift_before,
+                    state,
+                    &mut record,
+                )?
+            }
+        };
+        if record.get("actions").is_some() {
+            counts.shift_opened += 1;
+        }
+        let result = match verdict {
+            Verdict::Match => {
+                counts.matched += 1;
+                "match"
+            }
+            Verdict::Diverged => {
+                counts.diverged += 1;
+                "diverged"
+            }
+            Verdict::Unverified => {
+                counts.unverified += 1;
+                "unverified"
+            }
+            Verdict::NotMirrored(code) => {
+                *counts.not_mirrored.entry(code).or_default() += 1;
+                "not_mirrored"
+            }
+        };
+        record["result"] = json!(result);
+        Ok(record)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn send_planned(
+        &mut self,
+        key: &str,
+        register: &str,
+        op: &Op,
+        mirrored: &Mirrored,
+        shift_before: ShiftSums,
+        state: &mut State,
+        record: &mut Value,
+    ) -> Result<Verdict, Stop> {
+        let command = serde_json::to_value(&mirrored.command).expect("a request serialises");
+        let cashier = mirrored.command.cashier_id.clone().unwrap_or_default();
+        match mirrored.command.command_type {
+            CommandType::Sell | CommandType::Return | CommandType::CashAdvanceEpz => {
+                let steps =
+                    self.send_opening_shift(register, key, &command, &cashier, state, record)?;
+                let accepted = steps.last().is_some_and(|step| step["ok"] == json!(true));
+                let answer: &[String] = match &op.kind {
+                    OpKind::Receipt { answer, .. } => answer,
+                    _ => &[],
+                };
+                let device = device_close(answer);
+                let gateway = steps.last().cloned().unwrap_or(Value::Null);
+                record["steps"] = json!(steps);
+                if let Some(device) = &device {
+                    record["device"] = json!({
+                        "check": device.check,
+                        "sale_kopecks": device.sale,
+                        "return_kopecks": device.returns,
+                        "segments": device.segments,
+                    });
+                }
+                if !accepted {
+                    return Ok(Verdict::Diverged);
+                }
+                if let (Some(device), CommandType::Sell, Some(reference)) = (
+                    &device,
+                    mirrored.command.command_type,
+                    gateway["fiscal_id"].as_str(),
+                ) {
+                    remember(state, register, device.check, reference);
+                }
+                let Some(device) = device else {
+                    return Ok(Verdict::Unverified);
+                };
+                if mirrored.command.command_type == CommandType::CashAdvanceEpz {
+                    // What the device's close of a cash withdrawal says is not known yet.
+                    return Ok(Verdict::Unverified);
+                }
+                let theirs = (
+                    gateway["sale_total_kopecks"].as_u64(),
+                    gateway["return_total_kopecks"].as_u64(),
+                );
+                let equal = theirs == (Some(device.sale), Some(device.returns));
+                record["compare"] = json!({
+                    "device": {"sale_kopecks": device.sale, "return_kopecks": device.returns},
+                    "gateway": {"sale_kopecks": theirs.0, "return_kopecks": theirs.1},
+                });
+                Ok(if equal {
+                    Verdict::Match
+                } else {
+                    Verdict::Diverged
+                })
+            }
+            CommandType::ZReport => {
+                self.z_report(register, key, &command, &cashier, &shift_before, record)
+            }
+            CommandType::XReport => {
+                let reply = self.send(register, &command)?;
+                let step = step_record(&command, &reply);
+                let accepted = step["ok"] == json!(true);
+                record["steps"] = json!([step]);
+                Ok(if accepted {
+                    Verdict::Match
+                } else {
+                    Verdict::Diverged
+                })
+            }
+            CommandType::ShiftOpen => {
+                let reply = self.send(register, &command)?;
+                let step = step_record(&command, &reply);
+                let accepted = step["ok"] == json!(true);
+                let already_open = step["error_code"] == json!("SHIFT_ALREADY_OPEN");
+                record["steps"] = json!([step]);
+                if accepted {
+                    Ok(Verdict::Match)
+                } else if already_open && mirrored.zero_receipt {
+                    if let Some(notes) = record["notes"].as_array_mut() {
+                        notes.push(json!(
+                            "a zero receipt with the shift already open on both sides"
+                        ));
+                    }
+                    Ok(Verdict::Match)
+                } else {
+                    Ok(Verdict::Diverged)
+                }
+            }
+            _ => {
+                let steps =
+                    self.send_opening_shift(register, key, &command, &cashier, state, record)?;
+                let accepted = steps.last().is_some_and(|step| step["ok"] == json!(true));
+                record["steps"] = json!(steps);
+                Ok(if accepted {
+                    Verdict::Match
+                } else {
+                    Verdict::Diverged
+                })
+            }
+        }
+    }
+
+    /// A Z report: the gateway's X report first (the shift compared with the device's from the
+    /// recording), then the Z. A Z never opens a shift.
+    fn z_report(
+        &mut self,
+        register: &str,
+        key: &str,
+        command: &Value,
+        cashier: &str,
+        shift_before: &ShiftSums,
+        record: &mut Value,
+    ) -> Result<Verdict, Stop> {
+        let x = companion(register, cashier, &format!("{key}:x"), "ZREP");
+        let x_reply = self.send(register, &x)?;
+        let (shift, equal) = shift_compare(shift_before, &x_reply);
+        let mut steps = vec![step_record(&x, &x_reply)];
+        record["shift"] = shift;
+        let reply = self.send(register, command)?;
+        steps.push(step_record(command, &reply));
+        let accepted = steps.last().is_some_and(|step| step["ok"] == json!(true));
+        record["steps"] = json!(steps);
+        Ok(match (accepted, equal) {
+            (false, _) | (true, Some(false)) => Verdict::Diverged,
+            (true, Some(true)) => Verdict::Match,
+            (true, None) => Verdict::Unverified,
+        })
+    }
+
+    /// Send `command`; when the gateway answers that no shift is open, open one (under
+    /// `<key>:open`, journalled as the mirror's own action) and send the command again under
+    /// `<key>:2`. The second attempt is remembered BEFORE the shift is opened, so a restart in
+    /// between replays the opening and sends `<key>:2` — never `<key>` again, which the gateway
+    /// now answers with its stored refusal.
+    fn send_opening_shift(
+        &mut self,
+        register: &str,
+        key: &str,
+        command: &Value,
+        cashier: &str,
+        state: &mut State,
+        record: &mut Value,
+    ) -> Result<Vec<Value>, Stop> {
+        let mut steps = Vec::new();
+        if !state.second_attempt.contains(key) {
+            let reply = self.send(register, command)?;
+            steps.push(step_record(command, &reply));
+            if reply.body["error_code"] != json!("NO_OPEN_SHIFT") {
+                return Ok(steps);
+            }
+            state.second_attempt.insert(key.to_owned());
+            save_state(self.state_path, state)?;
+        }
+        let open = companion(register, cashier, &format!("{key}:open"), "nrep");
+        let opened = self.send(register, &open)?;
+        record["actions"] = json!([{
+            "action": "shift_open",
+            "why": "the gateway had no shift open for an operation the device accepted",
+            "step": step_record(&open, &opened),
+        }]);
+        let mut again = command.clone();
+        again["idempotency_key"] = json!(format!("{key}:2"));
+        let reply = self.send(register, &again)?;
+        steps.push(step_record(&again, &reply));
+        Ok(steps)
+    }
+
+    /// POST one command, asking again while the gateway is unreachable or still working.
+    fn send(&mut self, register: &str, command: &Value) -> Result<Reply, Stop> {
+        self.verify(register)?;
+        let mut last = String::new();
+        for attempt in 0..self.retry.attempts.max(1) {
+            if attempt > 0 {
+                std::thread::sleep(self.retry.pause);
+            }
+            match self.gateway.post(register, command) {
+                // 202 = accepted, not finished: the same request again returns the outcome.
+                Ok(reply) if reply.status == 202 => "still in progress (202)".clone_into(&mut last),
+                Ok(reply) => return Ok(reply),
+                Err(reason) => last = reason,
+            }
+        }
+        Err(Stop::GatewayUnreachable {
+            what: command["idempotency_key"]
+                .as_str()
+                .unwrap_or("a command")
+                .to_owned(),
+            reason: last,
+        })
+    }
+
+    /// The register is a TEST one, as its gateway says — asked once per process, before the
+    /// first POST to it. Fails closed: any answer but `"fiscal_mode": "test"` stops the run.
+    fn verify(&mut self, register: &str) -> Result<(), Stop> {
+        if self.verified.contains(register) {
+            return Ok(());
+        }
+        let reply = self
+            .gateway
+            .status(register)
+            .map_err(|reason| Stop::GatewayUnreachable {
+                what: format!("GET /v1/status/{register}"),
+                reason,
+            })?;
+        let not_test = |reason: String| Stop::NotTest {
+            register: register.to_owned(),
+            reason,
+        };
+        match (reply.status, reply.body.get("fiscal_mode").and_then(Value::as_str)) {
+            (200, Some("test")) => {
+                self.verified.insert(register.to_owned());
+                Ok(())
+            }
+            (status, Some(mode)) => Err(not_test(format!(
+                "its status answer (HTTP {status}) says fiscal_mode {mode:?}"
+            ))),
+            (status, None) => Err(not_test(format!(
+                "its status answer (HTTP {status}) does not say the fiscal mode (a gateway too old to say it, or not that register's gateway)"
+            ))),
+        }
+    }
+}
+
+/// A command the mirror sends of its own accord (`ZREP` → the X report before a Z, `nrep` →
+/// a shift open), built by the same translator.
+fn companion(register: &str, cashier: &str, key: &str, text: &str) -> Value {
+    let envelope = Envelope {
+        fiscal_number: register,
+        cashier_id: cashier,
+        idempotency_key: key,
+    };
+    match canonical::command(text, envelope) {
+        Ok(Translation::Mirror(mirrored)) => {
+            serde_json::to_value(&mirrored.command).expect("a request serialises")
+        }
+        other => unreachable!("{text} always translates: {other:?}"),
+    }
+}
+
+/// What goes to the journal about one POST: which command, and what the gateway said. The
+/// command's payload (the receipt) is NOT copied.
+fn step_record(command: &Value, reply: &Reply) -> Value {
+    let body = &reply.body;
+    let mut record = json!({
+        "command_type": command["command_type"],
+        "idempotency_key": command["idempotency_key"],
+        "http": reply.status,
+        "ok": body["ok"] == json!(true),
+    });
+    for field in [
+        "document_state",
+        "fiscal_id",
+        "issued_offline",
+        "sale_total_kopecks",
+        "return_total_kopecks",
+        "error_code",
+        "error_message",
+        "cash_on_hand_kop",
+    ] {
+        if !body[field].is_null() {
+            record[field] = body[field].clone();
+        }
+    }
+    record
+}
+
+fn remember(state: &mut State, register: &str, check: u64, reference: &str) {
+    let list = state.checks.entry(register.to_owned()).or_default();
+    list.retain(|(number, _)| *number != check);
+    list.push((check, reference.to_owned()));
+    if list.len() > CHECKS_KEPT {
+        let extra = list.len() - CHECKS_KEPT;
+        list.drain(..extra);
+    }
+}
+
+fn lookup(state: &State, register: &str, check: u64) -> Option<String> {
+    state
+        .checks
+        .get(register)?
+        .iter()
+        .rev()
+        .find(|(number, _)| *number == check)
+        .map(|(_, reference)| reference.clone())
+}
+
+pub fn load_state(path: &Path) -> Result<State, Stop> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => serde_json::from_str(&text).map_err(|e| Stop::Io {
+            path: path.to_path_buf(),
+            reason: format!("the state file is damaged ({e}); delete it to start the spool over — sent operations are replayed by the gateway, not issued twice"),
+        }),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(State::default()),
+        Err(e) => Err(Stop::Io {
+            path: path.to_path_buf(),
+            reason: e.to_string(),
+        }),
+    }
+}
+
+fn save_state(path: &Path, state: &State) -> Result<(), Stop> {
+    let failed = |e: std::io::Error| Stop::Io {
+        path: path.to_path_buf(),
+        reason: e.to_string(),
+    };
+    let mut temporary = path.as_os_str().to_owned();
+    temporary.push(".tmp");
+    let temporary = PathBuf::from(temporary);
+    let text = serde_json::to_string(state).expect("the state is plain maps");
+    std::fs::write(&temporary, text).map_err(failed)?;
+    std::fs::rename(&temporary, path).map_err(failed)
+}
+
+fn append_line(path: &Path, record: &Value) -> Result<(), Stop> {
+    let failed = |e: std::io::Error| Stop::Io {
+        path: path.to_path_buf(),
+        reason: e.to_string(),
+    };
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .map_err(failed)?;
+    writeln!(file, "{record}").map_err(failed)
+}
+
+// ── Dry run ──────────────────────────────────────────────────────────────
+
+/// What `translate` found: one line per operation (with the request, so with receipt content),
+/// and the counts.
+#[derive(Debug, Default)]
+pub struct Translated {
+    pub lines: Vec<Value>,
+    pub summary: BTreeMap<String, u64>,
+    pub unreadable: u64,
+}
+
+/// What every operation of `files` would send, without a gateway. A return goes without a
+/// reference here: the gateway's number of the receipt it names is known only when running.
+pub fn translate(files: &[PathBuf], config: &Config) -> Result<Translated, SpoolError> {
+    let spool = spool::read(files)?;
+    let mut out = Translated {
+        unreadable: spool.unreadable,
+        ..Translated::default()
+    };
+    for connection in &spool.connections {
+        let grouped = ops::group(&frames::assemble(connection).frames, connection.closed);
+        let register = connection
+            .device
+            .as_deref()
+            .and_then(|device| config.devices.get(device))
+            .map(String::as_str);
+        *out.summary.entry("ignored".to_owned()).or_default() += grouped.ignored.len() as u64;
+        for op in &grouped.ops {
+            let key = key_of(connection, op);
+            let mut line = json!({
+                "ts": op.ts,
+                "file": connection.file,
+                "conn": connection.conn,
+                "frame": op.frame,
+                "op": op_name(op),
+            });
+            let bucket = match plan(config, register, op, &key, None) {
+                Plan::Skip { code, detail } => {
+                    line["outcome"] = json!("not_mirrored");
+                    line["code"] = json!(code);
+                    line["detail"] = json!(detail);
+                    format!("not_mirrored:{code}")
+                }
+                Plan::Send(mirrored) => {
+                    line["outcome"] = json!("mirror");
+                    line["notes"] = json!(mirrored.notes);
+                    line["command"] =
+                        serde_json::to_value(&mirrored.command).expect("a request serialises");
+                    format!(
+                        "mirror:{}",
+                        line["command"]["command_type"].as_str().unwrap_or("?")
+                    )
+                }
+            };
+            *out.summary.entry(bucket).or_default() += 1;
+            out.lines.push(line);
+        }
+    }
+    Ok(out)
+}
+
+// ── The real gateway ─────────────────────────────────────────────────────
+
+/// The gateway over HTTP: each register at its own address (`--gateway-map`).
+pub struct HttpGateway {
+    by_register: BTreeMap<String, String>,
+    agent: ureq::Agent,
+}
+
+impl HttpGateway {
+    pub fn new(by_register: BTreeMap<String, String>, timeout: Duration) -> Self {
+        Self {
+            by_register,
+            agent: ureq::AgentBuilder::new().timeout(timeout).build(),
+        }
+    }
+
+    fn base(&self, register: &str) -> Result<&str, String> {
+        self.by_register
+            .get(register)
+            .map(|base| base.trim_end_matches('/'))
+            .ok_or_else(|| format!("no --gateway-map address for register {register}"))
+    }
+}
+
+impl Gateway for HttpGateway {
+    fn post(&mut self, register: &str, command: &Value) -> Result<Reply, String> {
+        let url = format!("{}/v1/ingress/{INGRESS_SOURCE}", self.base(register)?);
+        reply_of(
+            self.agent
+                .post(&url)
+                .set("Content-Type", "application/json")
+                .send_string(&command.to_string()),
+        )
+    }
+
+    fn status(&mut self, register: &str) -> Result<Reply, String> {
+        let url = format!("{}/v1/status/{register}", self.base(register)?);
+        reply_of(self.agent.get(&url).call())
+    }
+}
+
+fn reply_of(result: Result<ureq::Response, ureq::Error>) -> Result<Reply, String> {
+    let (status, text) = match result {
+        Ok(response) => (response.status(), response.into_string()),
+        // A refusal (4xx / 5xx) is an answer too — its body says why.
+        Err(ureq::Error::Status(status, response)) => (status, response.into_string()),
+        Err(e) => return Err(e.to_string()),
+    };
+    let text = text.map_err(|e| format!("reading the gateway's answer failed: {e}"))?;
+    let body = serde_json::from_str(&text)
+        .map_err(|_| format!("the gateway answered HTTP {status} without JSON"))?;
+    Ok(Reply { status, body })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_device_close_is_read_as_the_emulator_writes_it() {
+        let body = CompBuilder::new(42, 11_000, 250).to_body();
+        let close = device_close(&[format!("COMP{body}")]).expect("reads");
+        assert_eq!((close.check, close.sale, close.returns), (42, 11_000, 250));
+        assert_eq!(close.segments, vec![42, 11_000, 0, 250, 0, 0, 0, 0, 0]);
+        assert_eq!(device_close(&["COMP123".to_owned()]), None);
+        assert_eq!(device_close(&["DONE".to_owned()]), None);
+    }
+
+    #[test]
+    fn check_numbers_are_kept_newest_last_and_capped() {
+        let mut state = State::default();
+        for check in 0..(CHECKS_KEPT as u64 + 3) {
+            remember(&mut state, "T", check, &format!("R{check}"));
+        }
+        remember(&mut state, "T", 7, "again");
+        assert_eq!(state.checks["T"].len(), CHECKS_KEPT);
+        assert_eq!(lookup(&state, "T", 7).as_deref(), Some("again"));
+        assert_eq!(lookup(&state, "T", 1), None, "the oldest went");
+        assert_eq!(lookup(&state, "OTHER", 7), None);
+    }
+}
