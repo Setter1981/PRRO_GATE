@@ -327,8 +327,7 @@ fn a_return_becomes_the_golden_return_with_the_reference_given() {
 #[test]
 fn a_return_whose_receipt_has_no_reference_goes_without_one_and_says_so() {
     let key = key(20);
-    let mirrored =
-        receipt(&return_frames(), None, &maps(), envelope(&key)).expect("translates");
+    let mirrored = receipt(&return_frames(), None, &maps(), envelope(&key)).expect("translates");
     assert_eq!(mirrored.command.return_check_number, None);
     assert_eq!(mirrored.notes.len(), 1, "{:?}", mirrored.notes);
     assert!(mirrored.notes[0].contains("BCHN"), "{:?}", mirrored.notes);
@@ -337,8 +336,8 @@ fn a_return_whose_receipt_has_no_reference_goes_without_one_and_says_so() {
 #[test]
 fn a_cash_withdrawal_receipt_becomes_the_golden_cash_advance() {
     let key = key(30);
-    let mirrored = receipt(&withdrawal_frames(1, 50_000), None, &maps(), envelope(&key))
-        .expect("translates");
+    let mirrored =
+        receipt(&withdrawal_frames(1, 50_000), None, &maps(), envelope(&key)).expect("translates");
     assert_golden(
         "cash_advance.json",
         include_str!("golden/canonical/cash_advance.json"),
@@ -446,7 +445,10 @@ fn a_calc_order_that_says_what_the_line_says_is_accepted() {
 
 // ── Refusals: the frame, its opcode, the field ──────────────────────────
 
-fn refusal(frames: &[RawFrame], reference: Option<&str>) -> (usize, String, &'static str, &'static str) {
+fn refusal(
+    frames: &[RawFrame],
+    reference: Option<&str>,
+) -> (usize, String, &'static str, &'static str) {
     let key = key(99);
     let refusal = receipt(frames, reference, &maps(), envelope(&key)).expect_err("refused");
     (
@@ -516,7 +518,10 @@ fn a_payment_form_the_map_does_not_hold_is_refused() {
         7,
         raw("COMP", comp(11_000, 0, [7000, 0, 5000, 0], "")),
     );
-    expect(&frames, (7, "COMP", "payment_form", "PAYMENT_FORM_NOT_MAPPED"));
+    expect(
+        &frames,
+        (7, "COMP", "payment_form", "PAYMENT_FORM_NOT_MAPPED"),
+    );
 }
 
 #[test]
@@ -545,7 +550,10 @@ fn sale_and_return_lines_in_one_receipt_are_refused() {
 #[test]
 fn a_return_reference_on_a_sale_is_refused() {
     let frames = inserted(sale_frames(), 0, raw("BCHN", "0000000042"));
-    expect(&frames, (0, "BCHN", "return_reference", "REFERENCE_ON_SALE"));
+    expect(
+        &frames,
+        (0, "BCHN", "return_reference", "REFERENCE_ON_SALE"),
+    );
     // And a reference the caller gives for a sale.
     let (index, opcode, field, code) = refusal(&sale_frames(), Some("TEST-REF"));
     assert_eq!(
@@ -557,7 +565,11 @@ fn a_return_reference_on_a_sale_is_refused() {
 #[test]
 fn receipt_adjustments_other_than_one_plain_discount_are_refused() {
     let two = inserted(
-        with(sale_frames(), 5, raw("mDIS", receipt_adjustment(100, "00", "А"))),
+        with(
+            sale_frames(),
+            5,
+            raw("mDIS", receipt_adjustment(100, "00", "А")),
+        ),
         6,
         raw("mDIS", receipt_adjustment(107, "00", "Б")),
     );
@@ -632,9 +644,16 @@ fn an_excise_stamp_running_past_its_frame_is_refused() {
 fn a_frame_that_does_not_parse_is_refused_with_the_parsers_field() {
     let mut body: Vec<char> = mode2(&BEER, "АГ").chars().collect();
     body[24] = 'X'; // the first digit of the line sum
-    let frames = with(sale_frames(), 3, raw("FICD", body.into_iter().collect::<String>()));
+    let frames = with(
+        sale_frames(),
+        3,
+        raw("FICD", body.into_iter().collect::<String>()),
+    );
     let (index, opcode, field, code) = refusal(&frames, None);
-    assert_eq!((index, opcode.as_str(), field, code), (3, "FICD", "sum", "PARSE"));
+    assert_eq!(
+        (index, opcode.as_str(), field, code),
+        (3, "FICD", "sum", "PARSE")
+    );
 }
 
 #[test]

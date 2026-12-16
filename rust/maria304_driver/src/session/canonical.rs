@@ -81,17 +81,15 @@ use crate::session::receipt::{
 /// `schema_version` of every request (the gateway accepts exactly this).
 pub const SCHEMA_VERSION: &str = "1.0";
 
-/// Opcodes the device answers that are never mirrored: session, queries,
-/// text documents, article and discount reports, drawer, cutter, display,
-/// settlement polling, device setup.
+/// Opcodes the device answers that are never mirrored, in this order: the
+/// session (`CSIN` … `SVSL`), queries (`CONF` … `ARTD`), text documents
+/// (`DBEG` … `CTXT`), article and discount reports (`ARTZ`, `DIZV`), drawer,
+/// cutter, display and settlement polling (`KASS` … `TSES`), device setup
+/// (`ARMO` … `DSTR`).
 pub const IGNORED: [&str; 37] = [
-    // session
-    "CSIN", "SYNC", "UPAS", "SVSL", // queries
-    "CONF", "CONf", "GETD", "GLCN", "CCAS", "CFIS", "CNAL", "ARTD", // text documents
-    "DBEG", "PRTX", "TEXT", "CTXT", // article and discount reports
-    "ARTZ", "DIZV", // drawer, cutter, display, settlement polling
-    "KASS", "CUTR", "DISP", "DISp", "DIsp", "MDMD", "TSES", // device setup
-    "ARMO", "DEPT", "HEAD", "BOTM", "BOTm", "NPDI", "ZDNM", "CTIM", "STFL", "BLFI", "NCDC",
+    "CSIN", "SYNC", "UPAS", "SVSL", "CONF", "CONf", "GETD", "GLCN", "CCAS", "CFIS", "CNAL", "ARTD",
+    "DBEG", "PRTX", "TEXT", "CTXT", "ARTZ", "DIZV", "KASS", "CUTR", "DISP", "DISp", "DIsp", "MDMD",
+    "TSES", "ARMO", "DEPT", "HEAD", "BOTM", "BOTm", "NPDI", "ZDNM", "CTIM", "STFL", "BLFI", "NCDC",
     "DSTR",
 ];
 
@@ -123,7 +121,9 @@ impl PaymentTarget {
             "CASHLESS_3" => Some(Self::Cashless3),
             _ => {
                 let digits = text.strip_prefix("FORM:")?;
-                if digits.is_empty() || digits.len() > 2 || !digits.bytes().all(|b| b.is_ascii_digit())
+                if digits.is_empty()
+                    || digits.len() > 2
+                    || !digits.bytes().all(|b| b.is_ascii_digit())
                 {
                     return None;
                 }
@@ -698,7 +698,11 @@ fn issue_refusal(
                 non_cash,
             },
         ),
-        Issue::NoPayment { due } => (close.frame_index, "payments", RefusalReason::NoPayment { due }),
+        Issue::NoPayment { due } => (
+            close.frame_index,
+            "payments",
+            RefusalReason::NoPayment { due },
+        ),
         Issue::PaymentFormOutOfRange { frame_index, form } => (
             frame_index,
             "payment_form",
@@ -738,7 +742,11 @@ fn sale_or_return(
     };
     let direction = first.direction;
     if let Some(line) = parsed.lines.iter().find(|line| line.direction != direction) {
-        return Err(at.refuse(line.frame_index, "direction", RefusalReason::MixedDirections));
+        return Err(at.refuse(
+            line.frame_index,
+            "direction",
+            RefusalReason::MixedDirections,
+        ));
     }
     if let Some(adjustment) = parsed
         .adjustments
@@ -826,11 +834,7 @@ fn reference(
         }
         ReceiptDirection::Return => {
             if let Some(second) = at.nth("BCHN", 1) {
-                return Err(at.refuse(
-                    second,
-                    "return_reference",
-                    RefusalReason::SecondReference,
-                ));
+                return Err(at.refuse(second, "return_reference", RefusalReason::SecondReference));
             }
             if return_reference.is_none() && !parsed.return_refs.is_empty() {
                 notes.push(
@@ -1028,7 +1032,11 @@ fn cash_advance(
         [] => return Err(shape(close.frame_index, "opcode", "no CSHG")),
     };
     if let Some(line) = parsed.lines.first() {
-        return Err(shape(line.frame_index, "opcode", "goods lines beside a CSHG"));
+        return Err(shape(
+            line.frame_index,
+            "opcode",
+            "goods lines beside a CSHG",
+        ));
     }
     if let Some(adjustment) = parsed.adjustments.first() {
         return Err(shape(
@@ -1038,13 +1046,25 @@ fn cash_advance(
         ));
     }
     if let Some(slip) = parsed.slips.first() {
-        return Err(shape(slip.frame_index, "opcode", "a card slip beside a CSHG"));
+        return Err(shape(
+            slip.frame_index,
+            "opcode",
+            "a card slip beside a CSHG",
+        ));
     }
     if let Some(index) = at.first("BCHN") {
-        return Err(shape(index, "return_reference", "a return reference on a CSHG"));
+        return Err(shape(
+            index,
+            "return_reference",
+            "a return reference on a CSHG",
+        ));
     }
     let [payment] = close.payments.as_slice() else {
-        return Err(shape(close.frame_index, "payments", "not exactly one payment"));
+        return Err(shape(
+            close.frame_index,
+            "payments",
+            "not exactly one payment",
+        ));
     };
     let target = target(maps, payment.form, close, at)?;
     if target.form_index() < 2 {
