@@ -849,8 +849,13 @@ impl ActionRunner {
                 reason,
             } => {
                 let _lease = self.lease(fiscal_number).await?;
+                // No offline entry the register could issue nothing in: an empty pool is refused
+                // here, for both entrances, before anything is written.
+                admin::refuse_go_offline_without_codes(pool, fiscal_number, reason).await?;
                 // Past an enforced monthly limit offline work is refused, for both entrances,
-                // by the automatic entry's own predicate, before anything is written.
+                // by the automatic entry's own predicate, before anything is written. After the
+                // codes check — the automatic entry's order: no usable code is refused for the
+                // codes whatever the month says.
                 admin::refuse_go_offline_past_month_limit(
                     pool,
                     self.clock.as_ref(),

@@ -1113,6 +1113,10 @@ fn refusal_text(e: &AdminError) -> String {
             "ДПС зараз недоступна. Нічого не змінено — спробуйте пізніше.".to_string()
         }
         AdminError::OfflineSurfaceNotReady => "Офлайн у цій збірці вимкнено.".to_string(),
+        AdminError::NoOfflineCodes { .. } => "У каси немає офлайн-кодів, а без коду офлайн-сесія \
+             не почнеться. Спершу запросіть коди («Запросити коди…»), тоді переходьте в офлайн. \
+             Нічого не змінено."
+            .to_string(),
         AdminError::ReplenishRefusedDrainFirst(_) => "Спершу мають дійти до ДПС усі \
              офлайн-документи — тоді можна просити нові коди."
             .to_string(),
