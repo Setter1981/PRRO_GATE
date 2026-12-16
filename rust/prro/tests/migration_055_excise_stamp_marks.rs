@@ -5,7 +5,8 @@
 //! - the backfill writes one mark per distinct stamp of every SALE (SOLD) / RETURN (RETURNED), in
 //!   the documents' order, scoped by the register's mode, dated like its document;
 //! - it cannot fail: a payload that is not JSON, an `items` / `excise_stamps` that is not a list, a
-//!   line that is not an object, a stamp that is not text, empty or 100 characters long — skipped;
+//!   line that is not an object, a stamp that is not text, empty, 100 characters long or holding a
+//!   control character (a NUL included) — skipped;
 //!   a stamp twice in one document — one mark; a Z carrying stamps — none;
 //! - the table's CHECKs refuse what the ledger never holds;
 //! - the read rule over the backfilled marks;
@@ -164,6 +165,9 @@ async fn upgraded() -> (tempfile::TempDir, SqlitePool) {
     let p7 = r#"{"items":{"excise_stamps":["ABCD000007"]}}"#;
     plant(&old, 7, FN_TEST, 6, "SELL", p7, "2026-12-16 10:00:07").await;
     plant(&old, 8, FN_TEST, 7, "SELL", "[1,2]", "2026-12-16 10:00:08").await;
+    // 20: stamps holding a NUL (escaped), a tab, a DEL and a C1 control (raw) — none is kept.
+    let p20 = "{\"items\":[{\"excise_stamps\":[\"AB\\u0000CD\",\"AB\\tCD\",\"AB\u{7f}CD\",\"AB\u{85}CD\"]}]}";
+    plant(&old, 20, FN_TEST, 20, "SELL", p20, "2026-12-16 10:00:20").await;
     old.close().await;
 
     // The gateway opens it: 055 is applied.
@@ -296,6 +300,12 @@ async fn the_table_refuses_what_the_ledger_never_holds() {
         ("test", "ABCD000002", "LOST", Some(7), false),
         ("test", "", "SOLD", Some(7), false),
         ("test", long.as_str(), "SOLD", Some(7), false),
+        // No control character — a NUL included (SQLite's `length` stops at it).
+        ("test", "AB\u{0}CD", "SOLD", Some(7), false),
+        ("test", "AB\tCD", "SOLD", Some(7), false),
+        ("test", "AB\u{7f}CD", "SOLD", Some(7), false),
+        ("test", "AB\u{85}CD", "SOLD", Some(7), false),
+        ("test", "ЖЖЖЖ000001", "SOLD", Some(7), true),
         // One mark per stamp of a document.
         ("test", "ABCD000001", "SOLD", Some(1), false),
     ] {

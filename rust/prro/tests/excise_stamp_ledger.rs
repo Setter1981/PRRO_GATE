@@ -14,10 +14,11 @@
 //! converted (signer) shape, so a stamp list the ingress would refuse (a stamp twice, one of 100
 //! characters) reaches the ledger as stored history would.
 //!
-//! Where a document's later fate is not this slice's code path (a reject before `SENT`, a rest in
-//! `ERROR_RETRYABLE`, the `NotAcceptedOffline` rollback), the test issues the receipt for real
-//! and then puts its row in the state that fate leaves — the ledger itself is never touched: that
-//! is the point (the hold follows the state).
+//! A reject before `SENT` is driven for real (the stub refuses the send with `-2`). Where a
+//! document's later fate is costlier to drive (a rest in `ERROR_RETRYABLE`, an abort, the
+//! `NotAcceptedOffline` rollback, a return that never got issued), the test issues the receipt for
+//! real and then puts its row in the state that fate leaves — the ledger itself is never touched:
+//! that is the point (whether a mark counts follows its document's state).
 
 #![allow(dead_code)]
 
@@ -93,10 +94,15 @@ struct Tax {
     last: Mutex<String>,
     cut: AtomicBool,
     wire: Option<GrpcDpsChannel>,
+    /// Answers given before accepting again (a refusal of the next send, …).
+    script: Mutex<std::collections::VecDeque<Result<CheckAck, DpsError>>>,
 }
 
 impl Tax {
     fn accept(&self) -> Result<CheckAck, DpsError> {
+        if let Some(answer) = self.script.lock().unwrap().pop_front() {
+            return answer;
+        }
         let n = self.sent.fetch_add(1, Ordering::SeqCst);
         let id = format!("SFN-{n:05}");
         *self.last.lock().unwrap() = id.clone();
@@ -284,6 +290,7 @@ async fn gate_with(wire: Option<String>) -> Gate {
         last: Mutex::new(String::new()),
         cut: AtomicBool::new(false),
         wire: wire.map(|w| GrpcDpsChannel::connect_lazy(&w, Duration::from_secs(5)).unwrap()),
+        script: Mutex::new(std::collections::VecDeque::new()),
     });
     let registry = BindingsRegistry::build_from_db(
         app.db_secure(),
@@ -427,8 +434,10 @@ impl Gate {
             .expect("offline");
     }
 
-    /// Put the document of `request_id` in `state` — the row a later fate (a reject, a parked
-    /// retry, the rollback) leaves; the ledger is not touched.
+    /// Put the document of `request_id` in `state` — the row a later fate (a parked retry, an
+    /// abort, the rollback) leaves; the ledger is not touched. The server's fiscal number stays:
+    /// whether a SALE holds depends on its state alone (and the register's chain projection stays
+    /// as it was, so the register goes on issuing).
     async fn leave_in(&self, request_id: &[u8; 16], state: &str) {
         let n = sqlx::query("UPDATE fiscal_documents SET state = ? WHERE request_id = ?")
             .bind(state)
@@ -438,6 +447,43 @@ impl Gate {
             .unwrap()
             .rows_affected();
         assert_eq!(n, 1);
+    }
+
+    /// Put an ONLINE document of `request_id` in a state it rests in before it was ever issued
+    /// (`SENDING`, `ERROR_RETRYABLE`, `REJECTED`, …): the state AND no server fiscal number, as
+    /// such a document has. The register is not used for documents afterwards (its chain
+    /// projection no longer counts this one).
+    async fn leave_unissued(&self, request_id: &[u8; 16], state: &str) {
+        let n = sqlx::query(
+            "UPDATE fiscal_documents SET state = ?, server_fiscal_no = NULL \
+             WHERE request_id = ? AND offline_fiscal_no IS NULL",
+        )
+        .bind(state)
+        .bind(&request_id[..])
+        .execute(self.db())
+        .await
+        .unwrap()
+        .rows_affected();
+        assert_eq!(n, 1);
+    }
+
+    /// Serve a sale of `stamps` on `fiscal_number` that is NOT expected to be issued.
+    async fn sell_refused(
+        &self,
+        fiscal_number: &str,
+        stamps: &[&str],
+    ) -> ([u8; 16], Result<FiscalOutcome, FiscalError>) {
+        let n = self.idem.fetch_add(1, Ordering::SeqCst);
+        let (row, r) = self
+            .serve(entry(
+                fiscal_number,
+                "SELL",
+                &receipt(stamps),
+                &format!("SELL-{n}"),
+                Some(TOTAL),
+            ))
+            .await;
+        (row.request_id, r)
     }
 }
 
@@ -656,6 +702,7 @@ async fn a_second_sale_of_a_stamp_is_issued_and_names_the_earlier_receipt() {
         serde_json::json!([{
             "stamp": S1,
             "earlier_mark_id": first_mark,
+            "earlier_holders": 1,
             "earlier_fiscal_number": A,
             "earlier_lnd": lnd_of(g.db(), &first).await,
             "earlier_state": "ACK",
@@ -683,11 +730,13 @@ async fn a_second_sale_of_a_stamp_is_issued_and_names_the_earlier_receipt() {
         Some(second_marks[0].0)
     );
 
-    // Another register of the same mode sells it: observed, naming register A's latest receipt.
+    // Another register of the same mode sells it: observed, naming register A's latest receipt —
+    // and both of A's receipts hold it (S1 let the resale through).
     let third = g.sell(B, &[S1]).await;
     let obs = observations(g.db()).await;
     assert_eq!(obs.len(), 2);
     assert_eq!(obs[1]["fn"], B);
+    assert_eq!(obs[1]["stamps"][0]["earlier_holders"], 2);
     assert_eq!(obs[1]["stamps"][0]["earlier_fiscal_number"], A);
     assert_eq!(
         obs[1]["stamps"][0]["earlier_lnd"],
@@ -776,26 +825,155 @@ fn which_states_hold_a_stamp() {
     }
 }
 
+/// Which marks COUNT in the read rule, over every state and lane: a sale's while it holds (in
+/// flight included), a return's only once the return is issued — online, once the server's
+/// number is stamped; offline, once it was issued locally (`OFFLINE_LOCAL_ACK` and on).
+#[test]
+fn which_marks_count() {
+    use excise_stamp_marks::{document_mark_counts, DocumentMarkKind::*};
+    use DocState::*;
+    // (state, sale counts online, sale counts offline, return counts offline)
+    for (state, sold_online, sold_offline, returned_offline) in [
+        (Prepared, true, true, false),
+        (Signed, true, true, false),
+        (Encrypted, true, true, false),
+        (Sending, true, true, true),
+        (Sent, true, true, true),
+        (Kvt1, true, true, true),
+        (Kvt2, true, true, true),
+        (Ack, true, true, true),
+        (OfflineLocalAck, true, true, true),
+        (ErrorRetryable, true, true, true),
+        (RequiresManualReconciliation, true, true, true),
+        (Rejected, false, true, true),
+        (Aborted, false, false, false),
+        (Cancelled, false, false, false),
+    ] {
+        for sfn in [None, Some("SFN-1")] {
+            assert_eq!(
+                document_mark_counts(Sold, state, None, sfn),
+                sold_online,
+                "SOLD, {state:?}, online, server number {sfn:?}"
+            );
+            // An online return counts once — and only once — the server's number is stamped.
+            assert_eq!(
+                document_mark_counts(Returned, state, None, sfn),
+                sfn.is_some(),
+                "RETURNED, {state:?}, online, server number {sfn:?}"
+            );
+        }
+        assert_eq!(
+            document_mark_counts(Sold, state, Some(7), None),
+            sold_offline,
+            "SOLD, {state:?}, offline"
+        );
+        assert_eq!(
+            document_mark_counts(Returned, state, Some(7), None),
+            returned_offline,
+            "RETURNED, {state:?}, offline"
+        );
+    }
+}
+
+/// A sale that was never a receipt does not hold its stamps; one that may still become one does.
+/// The pre-SENT reject is driven for real: the tax service refuses the send (`-2`) and the
+/// document goes `SENDING → REJECTED` without a server number.
 #[tokio::test]
 async fn a_sale_never_issued_does_not_hold_and_one_that_may_still_be_does() {
     let g = gate().await;
-    // Rejected before SENT (online): never a receipt.
-    let rejected = g.sell(A, &[S1]).await;
-    g.leave_in(&rejected, "REJECTED").await;
     // Aborted: never a receipt.
     let aborted = g.sell(A, &[S2]).await;
     g.leave_in(&aborted, "ABORTED").await;
-    g.sell(B, &[S1, S2]).await;
-    assert!(observations(g.db()).await.is_empty(), "nothing holds them");
     // Parked for a retry: it may still be issued — it holds.
     let parked = g.sell(A, &[S3]).await;
     g.leave_in(&parked, "ERROR_RETRYABLE").await;
+    // Rejected before SENT (online), for real: never a receipt.
+    g.tax.script.lock().unwrap().push_back(Err(DpsError::Server {
+        code: -2,
+        message: "ERROR_CHECK".into(),
+    }));
+    let (rejected, answer) = g.sell_refused(A, &[S1]).await;
+    assert!(
+        matches!(answer, Err(FiscalError::DpsRejected { .. })),
+        "{answer:?}"
+    );
+    assert_eq!(doc_state(g.db(), &rejected).await, "REJECTED");
+    let sfn: Option<String> =
+        sqlx::query_scalar("SELECT server_fiscal_no FROM fiscal_documents WHERE request_id = ?")
+            .bind(&rejected[..])
+            .fetch_one(g.db())
+            .await
+            .unwrap();
+    assert_eq!(sfn, None, "rejected before SENT");
+    assert_eq!(marks_of(g.db(), &rejected).await.len(), 1, "its mark stays");
+
+    g.sell(B, &[S1, S2]).await;
+    assert!(observations(g.db()).await.is_empty(), "nothing holds them");
     g.sell(B, &[S3]).await;
     let obs = observations(g.db()).await;
     assert_eq!(obs.len(), 1);
     assert_eq!(obs[0]["stamps"][0]["earlier_state"], "ERROR_RETRYABLE");
     assert_eq!(obs[0]["stamps"][0]["earlier_fiscal_number"], A);
     assert_eq!(excise_violations(g.db()).await, vec![]);
+}
+
+/// A return gives its stamp back only once it is ISSUED: a return still on its way, or one that
+/// ends rejected before it was ever issued, gives nothing back.
+#[tokio::test]
+async fn a_return_not_issued_gives_nothing_back() {
+    let g = gate().await;
+    let sale = g.sell(A, &[S1]).await;
+    let sale_mark = marks_of(g.db(), &sale).await[0].0;
+    let back = g.take_back(A, &[S1]).await;
+    assert_eq!(holder_mark(g.db(), FiscalMode::Test, S1).await, None, "issued: free");
+    for state in ["SENDING", "ERROR_RETRYABLE", "REJECTED"] {
+        g.leave_unissued(&back, state).await;
+        let by = holder(g.db(), FiscalMode::Test, S1)
+            .await
+            .unwrap_or_else(|| panic!("a return resting in {state} frees nothing"));
+        assert_eq!((by.mark_id, by.holders), (sale_mark, 1), "{state}");
+    }
+    g.sell(B, &[S1]).await;
+    let obs = observations(g.db()).await;
+    assert_eq!(obs.len(), 1);
+    assert_eq!(obs[0]["stamps"][0]["earlier_mark_id"], sale_mark);
+}
+
+/// Several holders (S1 lets a resale through): sale A, sale B, one return — one holder is left.
+#[tokio::test]
+async fn two_sales_and_one_return_leave_the_stamp_held() {
+    let g = gate().await;
+    g.sell(A, &[S1]).await;
+    let resale = g.sell(B, &[S1]).await;
+    let resale_mark = marks_of(g.db(), &resale).await[0].0;
+    g.take_back(A, &[S1]).await;
+    let by = holder(g.db(), FiscalMode::Test, S1).await.expect("held");
+    assert_eq!((by.mark_id, by.holders), (resale_mark, 1));
+    g.sell(A, &[S1]).await;
+    let obs = observations(g.db()).await;
+    assert_eq!(obs.len(), 2, "B's resale and A's sale after the return: {obs:#?}");
+    assert_eq!(obs[1]["stamps"][0]["earlier_mark_id"], resale_mark);
+    assert_eq!(obs[1]["stamps"][0]["earlier_holders"], 1);
+    prro::db::invariant_scan::assert_clean(g.db()).await;
+}
+
+/// A return of a bottle no receipt of the ledger sold (sold before the ledger existed) releases
+/// nothing — it cannot pay in advance for a later sale.
+#[tokio::test]
+async fn a_return_before_any_sale_releases_nothing() {
+    let g = gate().await;
+    g.sell(A, &[]).await; // cash in the drawer for the return
+    g.take_back(A, &[S2]).await;
+    let first = g.sell(B, &[S2]).await;
+    assert!(observations(g.db()).await.is_empty(), "the first sale is not a resale");
+    g.sell(A, &[S2]).await;
+    let obs = observations(g.db()).await;
+    assert_eq!(obs.len(), 1, "the second sale is: {obs:#?}");
+    assert_eq!(
+        obs[0]["stamps"][0]["earlier_mark_id"],
+        marks_of(g.db(), &first).await[0].0
+    );
+    prro::db::invariant_scan::assert_clean(g.db()).await;
 }
 
 /// The read rule's "first row that COUNTS": a newer sale that was never issued neither hides an
@@ -952,8 +1130,15 @@ async fn an_unreadable_stamp_is_recorded_as_critical_and_the_receipt_is_issued()
     assert_eq!(excise_violations(g.db()).await, vec![]);
 }
 
-/// The ledger table is gone (a damaged database): the look-up fails — the receipt is issued, and
-/// one CRITICAL row says its stamps were not recorded.
+/// The ledger table is gone (a damaged database): the look-up fails and so does the record step —
+/// the receipt is issued, and one CRITICAL row names both failures.
+///
+/// What this proves: a failed read and a failed write of the ledger are caught, recorded and not
+/// turned into a failed receipt. What it does NOT prove: the savepoint — a statement that fails to
+/// prepare ("no such table") changes nothing and does not end the transaction, so this would pass
+/// without any savepoint. The savepoint's teeth are
+/// `a_failing_mark_never_fails_the_receipt_and_leaves_no_half` (a write undone half-way) and
+/// `a_transaction_the_ledger_cannot_survive_commits_nothing_of_the_receipt`.
 #[tokio::test]
 async fn a_failing_look_up_never_fails_the_receipt() {
     let g = gate().await;
@@ -966,9 +1151,344 @@ async fn a_failing_look_up_never_fails_the_receipt() {
     assert_eq!(failed.len(), 1, "{failed:#?}");
     assert_eq!(failed[0].0, "CRITICAL");
     assert_eq!(failed[0].2["failures"][0]["step"], "look_up");
+    assert_eq!(failed[0].2["failures"][1]["step"], "record");
     assert_eq!(failed[0].2["lnd"], lnd_of(g.db(), &sale).await);
     // The register goes on selling.
     g.sell(A, &[]).await;
+}
+
+/// The look-up fails (a stamp's history names a document that is not there — a damaged ledger,
+/// made here with the foreign keys off on one connection) but the record step still runs: the
+/// sale's marks are written (without `admitted_over`), and the CRITICAL row says the look-up
+/// failed.
+#[tokio::test]
+async fn a_failed_look_up_still_writes_the_marks() {
+    let g = gate().await;
+    let mut conn = g.db().acquire().await.unwrap();
+    sqlx::query("PRAGMA foreign_keys = OFF")
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO excise_stamp_marks (scope, stamp, kind, document_id, fiscal_number) \
+         VALUES ('test', ?, 'SOLD', ?, ?)",
+    )
+    .bind(S1)
+    .bind(vec![0xEEu8; 16])
+    .bind(B)
+    .execute(&mut *conn)
+    .await
+    .unwrap();
+    sqlx::query("PRAGMA foreign_keys = ON")
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    drop(conn);
+
+    let sale = g.sell(A, &[S1, S2]).await;
+    assert_eq!(
+        marks_of(g.db(), &sale)
+            .await
+            .iter()
+            .map(|m| (m.1.as_str(), m.2.as_str(), m.5))
+            .collect::<Vec<_>>(),
+        vec![(S1, "SOLD", None), (S2, "SOLD", None)],
+        "the marks are written, admitted over nothing"
+    );
+    let failed = rows_of(g.db(), EXCISE_STAMP_LEDGER_FAILED).await;
+    assert_eq!(failed.len(), 1, "{failed:#?}");
+    assert_eq!(failed[0].2["failures"][0]["step"], "look_up");
+    assert_eq!(failed[0].2["failures"].as_array().unwrap().len(), 1);
+    assert!(observations(g.db()).await.is_empty());
+}
+
+/// A mark skipped without an error (here a test trigger's `RAISE(IGNORE)`; in production an
+/// `INSERT OR IGNORE` that met a constraint) is found by counting the document's marks: a
+/// CRITICAL row says how many are missing; the receipt is issued.
+#[tokio::test]
+async fn a_mark_skipped_silently_is_a_ledger_failure() {
+    let g = gate().await;
+    sqlx::query(
+        "CREATE TRIGGER skip_second BEFORE INSERT ON excise_stamp_marks \
+         WHEN NEW.stamp = 'ABCD000002' BEGIN SELECT RAISE(IGNORE); END",
+    )
+    .execute(g.db())
+    .await
+    .unwrap();
+    let sale = g.sell(A, &[S1, S2]).await;
+    assert_eq!(marks_of(g.db(), &sale).await.len(), 1);
+    let failed = rows_of(g.db(), EXCISE_STAMP_LEDGER_FAILED).await;
+    assert_eq!(failed.len(), 1, "{failed:#?}");
+    assert_eq!(failed[0].2["failures"][0]["step"], "record");
+    assert_eq!(
+        failed[0].2["failures"][0]["detail"],
+        "1 of 2 marks were not written"
+    );
+}
+
+/// A stamp holding a NUL or another control character is not kept (the table's CHECK would refuse
+/// it): it goes the "unreadable" way, the good stamp beside it is marked, and the invariant scan —
+/// reading the stored payload in SQL by the same rule — agrees.
+#[tokio::test]
+async fn a_stamp_with_a_control_character_is_unreadable_and_the_scan_agrees() {
+    let g = gate().await;
+    let sale = g.sell(A, &[S1, "AB\u{0}CD", "AB\u{7f}CD", "AB\u{85}CD"]).await;
+    assert_eq!(
+        marks_of(g.db(), &sale)
+            .await
+            .iter()
+            .map(|m| m.1.clone())
+            .collect::<Vec<_>>(),
+        vec![S1.to_string()]
+    );
+    let failed = rows_of(g.db(), EXCISE_STAMP_LEDGER_FAILED).await;
+    assert_eq!(failed.len(), 1);
+    assert_eq!(failed[0].2["failures"].as_array().unwrap().len(), 3);
+    assert_eq!(excise_violations(g.db()).await, vec![]);
+}
+
+/// What a CRITICAL row quotes is capped: at most 10 failures (then "and N more"), each failure's
+/// text and each quoted value cut, at most 10 stamps listed (with their count).
+#[tokio::test]
+async fn a_ledger_failure_row_quotes_a_capped_amount() {
+    let g = gate().await;
+    let good: Vec<String> = (1..=12).map(|i| format!("GOOD{i:06}")).collect();
+    let bad: Vec<String> = (0..13).map(|i| format!("{i}{}", "X".repeat(300))).collect();
+    let all: Vec<&str> = good.iter().chain(bad.iter()).map(String::as_str).collect();
+    g.sell(A, &all).await;
+    let failed = rows_of(g.db(), EXCISE_STAMP_LEDGER_FAILED).await;
+    assert_eq!(failed.len(), 1);
+    let row = &failed[0].2;
+    let failures = row["failures"].as_array().unwrap();
+    assert_eq!(failures.len(), 11, "{row:#}");
+    assert_eq!(failures[10]["step"], "more");
+    assert_eq!(failures[10]["detail"], "and 3 more");
+    for f in &failures[..10] {
+        let detail = f["detail"].as_str().unwrap();
+        assert!(detail.chars().count() <= 161, "{detail}");
+        assert!(detail.contains('…'), "{detail}");
+    }
+    assert_eq!(row["stamp_count"], 12);
+    assert_eq!(row["stamps"].as_array().unwrap().len(), 10);
+}
+
+/// The two audit rows are written under the savepoint too: when the observation row cannot be
+/// written, the receipt is issued, its marks are there, and the CRITICAL row says so; when
+/// neither row can be written, the receipt is still issued (a log line is the last record).
+#[tokio::test]
+async fn failing_ledger_audit_rows_never_fail_the_receipt() {
+    let g = gate().await;
+    sqlx::query(
+        "CREATE TRIGGER refuse_observation BEFORE INSERT ON audit_log \
+         WHEN NEW.event_type = 'EXCISE_STAMP_RESALE_OBSERVED' \
+         BEGIN SELECT RAISE(ABORT, 'no observation row'); END",
+    )
+    .execute(g.db())
+    .await
+    .unwrap();
+    let first = g.sell(A, &[S1]).await;
+    let resale = g.sell(B, &[S1]).await;
+    assert!(observations(g.db()).await.is_empty());
+    assert_eq!(
+        marks_of(g.db(), &resale).await[0].5,
+        Some(marks_of(g.db(), &first).await[0].0),
+        "the marks are written all the same"
+    );
+    let failed = rows_of(g.db(), EXCISE_STAMP_LEDGER_FAILED).await;
+    assert_eq!(failed.len(), 1, "{failed:#?}");
+    assert_eq!(failed[0].2["failures"][0]["step"], "observe");
+
+    sqlx::query(
+        "CREATE TRIGGER refuse_failure_row BEFORE INSERT ON audit_log \
+         WHEN NEW.event_type = 'EXCISE_STAMP_LEDGER_FAILED' \
+         BEGIN SELECT RAISE(ABORT, 'no failure row'); END",
+    )
+    .execute(g.db())
+    .await
+    .unwrap();
+    let again = g.sell(A, &[S1]).await;
+    assert_eq!(marks_of(g.db(), &again).await.len(), 1);
+    assert_eq!(rows_of(g.db(), EXCISE_STAMP_LEDGER_FAILED).await.len(), 1);
+    assert!(observations(g.db()).await.is_empty());
+}
+
+/// When the ledger's failure takes the whole SQLite transaction with it (a test trigger's
+/// `RAISE(ROLLBACK)` — the same effect as a full disk or an I/O error), `ROLLBACK TO` finds no
+/// savepoint and the acquire step fails: NOTHING of the receipt is committed — no document, no
+/// local number, no lease (the inbox row is still NEW), no audit row. The write path then refuses
+/// the request (`ACQUIRE_INTERNAL`) and closes the inbox row, as for any failed acquire.
+#[tokio::test]
+async fn a_transaction_the_ledger_cannot_survive_commits_nothing_of_the_receipt() {
+    use prro::runtime::ingress::canonical_builder::build_canonical;
+    use prro::services::write_path::stage_acquire;
+
+    let g = gate().await;
+    sqlx::query(
+        "CREATE TRIGGER end_the_transaction BEFORE INSERT ON excise_stamp_marks \
+         BEGIN SELECT RAISE(ROLLBACK, 'the test ends the transaction'); END",
+    )
+    .execute(g.db())
+    .await
+    .unwrap();
+    let next_lnd = |pool: SqlitePool| async move {
+        sqlx::query_scalar::<_, i64>("SELECT next_lnd FROM node_state WHERE fiscal_number = ?")
+            .bind(A)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    };
+    let lnd_before = next_lnd(g.db().clone()).await;
+    let audit_before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM audit_log")
+        .fetch_one(g.db())
+        .await
+        .unwrap();
+    let row = match inbox::insert(
+        g.db(),
+        &entry(A, "SELL", &receipt(&[S1]), "dead-tx", Some(TOTAL)),
+    )
+    .await
+    .unwrap()
+    {
+        InboxInsertOutcome::Created(row) => row,
+        other => panic!("{other:?}"),
+    };
+    let command = build_canonical(&row).expect("the command");
+    let acquired = stage_acquire::run(
+        g.db(),
+        g.app.db_secure(),
+        DRIVER,
+        row.request_id,
+        command,
+    )
+    .await;
+    assert!(acquired.is_err(), "the acquire step fails: {acquired:?}");
+    let docs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM fiscal_documents WHERE request_id = ?")
+        .bind(&row.request_id[..])
+        .fetch_one(g.db())
+        .await
+        .unwrap();
+    assert_eq!(docs, 0, "no document");
+    assert_eq!(next_lnd(g.db().clone()).await, lnd_before, "no local number");
+    let status: String =
+        sqlx::query_scalar("SELECT status FROM ingress_inbox WHERE request_id = ?")
+            .bind(&row.request_id[..])
+            .fetch_one(g.db())
+            .await
+            .unwrap();
+    assert_eq!(status, "NEW", "no lease");
+    let audit_after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM audit_log")
+        .fetch_one(g.db())
+        .await
+        .unwrap();
+    assert_eq!(audit_after, audit_before, "no audit row");
+    assert_eq!(all_marks(g.db()).await, 0);
+
+    // Through the write path: the request is refused and its inbox row closed.
+    let answer = g.wp.fiscalize(&row).await;
+    assert!(
+        matches!(answer, Err(FiscalError::Internal { .. })),
+        "{answer:?}"
+    );
+    sqlx::query("DROP TRIGGER end_the_transaction")
+        .execute(g.db())
+        .await
+        .unwrap();
+    // The register sells on.
+    g.sell(A, &[S1]).await;
+}
+
+/// A request whose document was minted (PREPARED, marks and an observation written) and then
+/// picked up again (the lease re-taken — a worker restarted before signing) is RESUMED: its marks
+/// stay as they were and no second observation row is written; the receipt completes.
+#[tokio::test]
+async fn a_resumed_lease_neither_marks_nor_observes_again() {
+    use prro::runtime::ingress::canonical_builder::build_canonical;
+    use prro::services::write_path::stage_acquire;
+    use prro::services::write_path::types::WorkerProcessResult;
+
+    let g = gate().await;
+    g.sell(A, &[S1]).await;
+    let row = match inbox::insert(
+        g.db(),
+        &entry(B, "SELL", &receipt(&[S1, S2]), "resumed", Some(TOTAL)),
+    )
+    .await
+    .unwrap()
+    {
+        InboxInsertOutcome::Created(row) => row,
+        other => panic!("{other:?}"),
+    };
+    let first = stage_acquire::run(
+        g.db(),
+        g.app.db_secure(),
+        DRIVER,
+        row.request_id,
+        build_canonical(&row).unwrap(),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(first, WorkerProcessResult::Proceed(_)), "{first:?}");
+    let marks = marks_of(g.db(), &row.request_id).await;
+    assert_eq!(marks.len(), 2);
+    assert_eq!(observations(g.db()).await.len(), 1);
+
+    // The lease is given back (what a restarted worker finds) and the request served again.
+    sqlx::query("UPDATE ingress_inbox SET status = 'NEW' WHERE request_id = ?")
+        .bind(&row.request_id[..])
+        .execute(g.db())
+        .await
+        .unwrap();
+    let again = stage_acquire::run(
+        g.db(),
+        g.app.db_secure(),
+        DRIVER,
+        row.request_id,
+        build_canonical(&row).unwrap(),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(again, WorkerProcessResult::Resumed(_)), "{again:?}");
+    assert_eq!(marks_of(g.db(), &row.request_id).await, marks, "marks unchanged");
+    assert_eq!(observations(g.db()).await.len(), 1, "no second observation");
+
+    // And through the write path to the end.
+    sqlx::query("UPDATE ingress_inbox SET status = 'NEW' WHERE request_id = ?")
+        .bind(&row.request_id[..])
+        .execute(g.db())
+        .await
+        .unwrap();
+    let done = g.wp.fiscalize(&row).await.expect("the resumed receipt is issued");
+    assert_eq!(done.document_state, DocState::Ack);
+    assert_eq!(marks_of(g.db(), &row.request_id).await, marks);
+    assert_eq!(observations(g.db()).await.len(), 1);
+    assert!(rows_of(g.db(), EXCISE_STAMP_LEDGER_FAILED).await.is_empty());
+}
+
+/// The look-up's query plan: a search of `ix_esm_scope_stamp` on `(scope, stamp)` — already in
+/// `mark_id` order, no sort — and a primary-key search of each mark's document. Never a scan.
+#[tokio::test]
+async fn the_look_up_searches_one_stamps_marks_by_index() {
+    use sqlx::Row;
+    let g = gate().await;
+    let plan: Vec<String> = sqlx::query(&format!(
+        "EXPLAIN QUERY PLAN {}",
+        excise_stamp_marks::STAMP_HISTORY_SQL
+    ))
+    .fetch_all(g.db())
+    .await
+    .unwrap()
+    .iter()
+    .map(|r| r.get::<String, _>("detail"))
+    .collect();
+    assert_eq!(plan.len(), 2, "{plan:#?}");
+    assert_eq!(
+        plan[0], "SEARCH m USING INDEX ix_esm_scope_stamp (scope=? AND stamp=?)",
+        "{plan:#?}"
+    );
+    assert!(
+        plan[1].starts_with("SEARCH d USING ") && plan[1].contains("(document_id=?)"),
+        "{plan:#?}"
+    );
 }
 
 /// The second stamp's mark cannot be written: the receipt is issued, NONE of its marks stays (the
