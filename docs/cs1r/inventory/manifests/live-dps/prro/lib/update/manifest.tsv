@@ -1,4 +1,5 @@
 live-dps	prro	prro	update::manifest::tests::a_downgrade_or_the_same_version_is_refused	false
+live-dps	prro	prro	update::manifest::tests::a_manifest_signed_by_another_key_is_refused_by_the_production_trust	false
 live-dps	prro	prro	update::manifest::tests::a_package_address_with_credentials_is_refused	false
 live-dps	prro	prro	update::manifest::tests::a_running_version_below_min_from_version_is_refused	false
 live-dps	prro	prro	update::manifest::tests::a_signature_by_another_key_is_refused_and_any_listed_key_may_sign	false
@@ -8,7 +9,10 @@ live-dps	prro	prro	update::manifest::tests::another_target_is_refused	false
 live-dps	prro	prro	update::manifest::tests::hex_in_capitals_is_the_same_hex	false
 live-dps	prro	prro	update::manifest::tests::malformed_signatures_and_manifests_are_refused	false
 live-dps	prro	prro	update::manifest::tests::one_tampered_byte_breaks_the_signature	false
+live-dps	prro	prro	update::manifest::tests::the_compiled_in_release_key_is_the_gateways_own_and_only_one	false
 live-dps	prro	prro	update::manifest::tests::the_package_must_match_size_and_hash	false
+live-dps	prro	prro	update::manifest::tests::the_production_trust_accepts_no_altered_or_forged_signature	false
+live-dps	prro	prro	update::manifest::tests::the_production_trust_has_a_release_key	false
 live-dps	prro	prro	update::manifest::tests::the_public_key_of_a_private_key_is_its_own	false
 live-dps	prro	prro	update::manifest::tests::the_running_version_and_target_are_the_builds	false
 live-dps	prro	prro	update::manifest::tests::versions_parse_strictly	false
