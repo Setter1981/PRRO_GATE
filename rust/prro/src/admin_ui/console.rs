@@ -1093,6 +1093,30 @@ fn shift_form(
     s
 }
 
+/// Which folded parts of the console are drawn open — the return, the service cash, the
+/// cashier PIN: the return when a sale was found (or a refused return comes back), the service
+/// cash when a refused service form comes back with its typing, the PIN when a cashier still
+/// has the factory PIN (the warning sends them there). Everything else stays folded.
+fn open_parts(found_sale: bool, redrawn: Option<ConsoleOp>, default_pin: bool) -> [bool; 3] {
+    [
+        found_sale,
+        matches!(
+            redrawn,
+            Some(ConsoleOp::ServiceIn | ConsoleOp::ServiceOut)
+        ),
+        default_pin,
+    ]
+}
+
+/// The `open` attribute of a folded part.
+fn open_attr(open: bool) -> &'static str {
+    if open {
+        " open"
+    } else {
+        ""
+    }
+}
+
 /// The class attribute of an operation's button: the X report and the service cash operations
 /// are side actions (outline); opening and closing the shift, a sale and a return are the main
 /// action of their group (filled, no class).
@@ -1143,12 +1167,17 @@ async fn render(
     body.push_str(&format!(
         "<p class=\"small\">Для роботи, коли касова програма не відповідає. Документи йдуть тим \
          самим шляхом і за тими самими правилами, що й запити касової програми.</p>\
-         <p class=\"small\" id=\"print-menu\">Друк: \
+         <details class=\"fold\"><summary>Друк</summary><p class=\"small\" id=\"print-menu\">\
          <a href=\"/kasa/{f}/druk/ostannii\" target=\"_blank\">останній чек</a> · \
          <a href=\"/kasa/{f}/druk/ostannii-z\" target=\"_blank\">останній Z-звіт</a> · \
-         <a href=\"/kasa/{f}/druk/x\" target=\"_blank\">X-звіт зміни</a></p>"
+         <a href=\"/kasa/{f}/druk/x\" target=\"_blank\">X-звіт зміни</a></p></details>"
     ));
     let on_default: Vec<&Cashier> = ctx.cashiers.iter().filter(|c| c.default_pin).collect();
+    let [return_open, service_open, pin_open] = open_parts(
+        flash.original.is_some(),
+        flash.redraw.as_ref().map(|(op, _)| *op),
+        !on_default.is_empty(),
+    );
     if !on_default.is_empty() {
         body.push_str(&format!(
             "<div class=\"banner warn\" role=\"alert\"><strong>Увага: заводський PIN касира ({DEFAULT_PIN}) \
@@ -1209,10 +1238,12 @@ async fn render(
     body.push_str("</div>");
 
     body.push_str(&format!(
-        "<h2>Повернення</h2><div class=\"card\"><form method=\"get\" action=\"{}\" class=\"row-form\">\
+        "<details class=\"card\"{}><summary><h2>Повернення</h2></summary>\
+         <form method=\"get\" action=\"{}\" class=\"row-form\">\
          <div><label for=\"chek\">Фіскальний номер чека продажу (або офлайн-код)</label>\
          <input id=\"chek\" name=\"chek\" value=\"{}\" required></div>\
          <div><button class=\"secondary\" type=\"submit\">Знайти чек</button></div></form>",
+        open_attr(return_open),
         base(fiscal_number),
         esc(flash.original.as_ref().map(|o| o.number.as_str()).unwrap_or(""))
     ));
@@ -1227,9 +1258,12 @@ async fn render(
             &cashier,
         ));
     }
-    body.push_str("</div>");
+    body.push_str("</details>");
 
-    body.push_str("<h2>Службові операції</h2><div class=\"card\">");
+    body.push_str(&format!(
+        "<details class=\"card\"{}><summary><h2>Службові операції</h2></summary>",
+        open_attr(service_open)
+    ));
     let amount = |op: ConsoleOp| field(&posted_for(op), "amount").to_string();
     body.push_str(&simple_form(
         fiscal_number,
@@ -1251,11 +1285,12 @@ async fn render(
         Some(&amount(ConsoleOp::ServiceOut)),
         "Службова видача",
     ));
-    body.push_str("</div>");
+    body.push_str("</details>");
 
     if !ctx.recent.is_empty() {
         body.push_str(
-            "<h2>Нещодавні товари</h2><div class=\"table-wrap\"><table><thead><tr><th>Назва</th>\
+            "<details class=\"card\"><summary><h2>Нещодавні товари</h2></summary>\
+             <div class=\"table-wrap\"><table><thead><tr><th>Назва</th>\
              <th>Код</th><th class=\"num\">Ціна</th><th>Група</th><th>УКТЗЕД</th><th>Штрихкод</th></tr></thead><tbody>",
         );
         for g in &ctx.recent {
@@ -1269,17 +1304,19 @@ async fn render(
                 esc(g.barcode.as_deref().unwrap_or("")),
             ));
         }
-        body.push_str("</tbody></table></div>");
+        body.push_str("</tbody></table></div></details>");
     }
 
     body.push_str(&format!(
-        "<h2>PIN касира</h2><div class=\"card\"><form method=\"post\" action=\"{}/pin-kasyra\" class=\"row-form\">{}\
+        "<details class=\"card\"{}><summary><h2>PIN касира</h2></summary>\
+         <form method=\"post\" action=\"{}/pin-kasyra\" class=\"row-form\">{}\
          <div><label for=\"pc\">Касир</label><select id=\"pc\" name=\"cashier\">{}</select></div>\
          <div><label for=\"pcur\">Поточний PIN</label><input id=\"pcur\" name=\"current\" type=\"password\" inputmode=\"numeric\" autocomplete=\"off\" required></div>\
          <div><label for=\"pnew\">Новий PIN (4–12 цифр)</label><input id=\"pnew\" name=\"new\" type=\"password\" inputmode=\"numeric\" autocomplete=\"off\" required></div>\
          <div><label for=\"prep\">Повторіть новий PIN</label><input id=\"prep\" name=\"confirm\" type=\"password\" inputmode=\"numeric\" autocomplete=\"off\" required></div>\
          <div><button class=\"secondary\" type=\"submit\">Змінити PIN</button></div></form>\
-         <p class=\"small\">PIN належить касирові, а не касі: той самий PIN діє на всіх касах, де він працює.</p></div>",
+         <p class=\"small\">PIN належить касирові, а не касі: той самий PIN діє на всіх касах, де він працює.</p></details>",
+        open_attr(pin_open),
         base(fiscal_number),
         hidden("csrf", csrf),
         ctx.cashiers
@@ -1946,6 +1983,30 @@ mod tests {
             };
             assert_eq!(button_class(op), want, "{op:?}");
         }
+    }
+
+    /// The folded parts open only for a reason: the return for a found sale, the service cash
+    /// for a refused service form (not for another refused form), the PIN for a cashier on the
+    /// factory PIN.
+    #[test]
+    fn folded_parts_open_only_for_their_reason() {
+        assert_eq!(open_parts(false, None, false), [false, false, false]);
+        assert_eq!(open_parts(true, None, false), [true, false, false]);
+        for op in [ConsoleOp::ServiceIn, ConsoleOp::ServiceOut] {
+            assert_eq!(open_parts(false, Some(op), false), [false, true, false]);
+        }
+        for op in [
+            ConsoleOp::OpenShift,
+            ConsoleOp::Sale,
+            ConsoleOp::Return,
+            ConsoleOp::XReport,
+            ConsoleOp::ZReport,
+        ] {
+            assert_eq!(open_parts(false, Some(op), false), [false, false, false]);
+        }
+        assert_eq!(open_parts(false, None, true), [false, false, true]);
+        assert_eq!(open_attr(true), " open");
+        assert_eq!(open_attr(false), "");
     }
 
     /// The shift's form: one cashier + PIN, a disabled hidden first button (Enter sends

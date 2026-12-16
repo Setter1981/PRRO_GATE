@@ -358,7 +358,7 @@ fn register_table(
         return out;
     }
     out.push_str(
-        "<div class=\"table-wrap\"><table><thead><tr><th class=\"num\">Фіскальний номер</th><th>Каса</th>\
+        "<div class=\"table-wrap\"><table><thead><tr><th>Фіскальний номер</th><th>Каса</th>\
          <th>Точка, адреса</th><th>Податковий номер</th><th>Позначка ДПС</th><th></th></tr>\
          </thead><tbody>",
     );

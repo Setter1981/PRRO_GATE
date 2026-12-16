@@ -427,12 +427,12 @@ async fn render(
         if mode_s == "ONLINE" {
             any = true;
             body.push_str(&format!(
-                "<div class=\"card\"><h3>Перейти в офлайн</h3><form method=\"post\" \
+                "<details class=\"card\"><summary><h3>Перейти в офлайн</h3></summary><form method=\"post\" \
                  action=\"{base}/go-offline\" class=\"row-form\">{csrf}{reason_field}\
-                 <div><button class=\"secondary\" type=\"submit\">Перейти в офлайн…</button></div></form></div>\
-                 <div class=\"card\"><h3>Запросити офлайн-коди</h3><form method=\"post\" \
+                 <div><button class=\"secondary\" type=\"submit\">Перейти в офлайн…</button></div></form></details>\
+                 <details class=\"card\"><summary><h3>Запросити офлайн-коди</h3></summary><form method=\"post\" \
                  action=\"{base}/request-offline-codes\" class=\"row-form\">{csrf}\
-                 <div><button class=\"secondary\" type=\"submit\">Запросити коди…</button></div></form></div>"
+                 <div><button class=\"secondary\" type=\"submit\">Запросити коди…</button></div></form></details>"
             ));
             // Only for a register that never issued a document here, with its shift closed.
             let adoptable =
@@ -442,7 +442,7 @@ async fn render(
                 };
             if adoptable {
                 body.push_str(&format!(
-                    "<div class=\"card\"><h3>Прийняти касу з ДПС</h3><form method=\"post\" \
+                    "<details class=\"card\"><summary><h3>Прийняти касу з ДПС</h3></summary><form method=\"post\" \
                      action=\"{base}/adopt-register\" class=\"row-form\">{csrf}\
                      <div><label>Номер наступного Z-звіту (необов'язково)</label>\
                      <input name=\"next_z_number\" inputmode=\"numeric\"></div>\
@@ -450,7 +450,7 @@ async fn render(
                      <p class=\"small\">Для каси, яка вже працювала в іншій програмі або чию \
                      базу в шлюзі втрачено: служба запитає в ДПС останній документ каси і \
                      продовжить від нього ланцюжок підписів — тоді перше відкриття зміни \
-                     пройде.</p></div>"
+                     пройде.</p></details>"
                 ));
             }
         }
@@ -470,13 +470,13 @@ async fn render(
     // Before the register is taken off the tax service's books — read-only, in every mode.
     if actions_on {
         body.push_str(&format!(
-            "<h2>Зняття з обліку</h2><div class=\"card\"><form method=\"post\" \
+            "<details class=\"card\"><summary><h2>Зняття з обліку</h2></summary><form method=\"post\" \
              action=\"{base}/check-before-deregistration\" class=\"row-form\">{csrf}\
              <div><button class=\"secondary\" type=\"submit\">{DEREG_ACTION}…</button></div></form>\
              <p class=\"small\">Перед заявою про скасування реєстрації каси: служба перевірить, \
              чи все, що видав шлюз, доставлено до ДПС (офлайн-документи, Z-звіти, повідомлення \
              про офлайн), і запитає в ДПС стан каси. Нічого не записується і не \
-             відправляється.</p></div>"
+             відправляється.</p></details>"
         ));
     }
 
