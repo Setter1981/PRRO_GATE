@@ -97,7 +97,7 @@ section.card{scroll-margin-top:var(--s4)}
 .card h3{margin:var(--s5) 0 var(--s2);font-size:.95rem}
 table.edit-rows td{vertical-align:bottom}
 table.edit-rows td form{margin:0}
-.split{display:grid;grid-template-columns:minmax(200px,250px) minmax(0,1fr);gap:var(--s5);
+.split{display:grid;grid-template-columns:minmax(190px,220px) minmax(0,1fr);gap:var(--s4);
 align-items:start;margin-top:var(--s5)}
 .split>.side-list{position:sticky;top:var(--s4);padding:var(--s2) var(--s4)}
 .side-list ul{list-style:none;margin:0;padding:0}
@@ -183,7 +183,7 @@ table.lines td input[name^=code_]{width:4.5rem}
 table.lines td input[name^=qty_]{width:4rem}
 table.lines td input[name^=uktzed_]{width:6.5rem}
 table.lines td input[name^=barcode_],table.lines td input[name^=stamps_]{width:7.5rem}
-table.lines select{width:7.5rem}
+table.lines select{width:9rem}
 .pager{display:flex;flex-wrap:wrap;gap:var(--s2) var(--s4);margin:var(--s3) 0}
 .login{max-width:380px;margin:var(--s3) auto 0}
 .login form{display:grid;gap:var(--s3)}
