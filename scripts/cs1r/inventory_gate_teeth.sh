@@ -16,8 +16,13 @@
 # fixture's binary is `prro::alpha`.)
 #
 # Test names in a set: `name` is active, `name!` is `#[ignore]`d; `lib:mod::path::name` is a
-# unit test of the `prro` LIB binary (sharded per module file), anything else is in the
-# integration binary `prro::alpha`.
+# unit test of the `prro` LIB binary (sharded per module file); `gone:name` is in the
+# integration binary `prro::gone` (its source file rust/prro/tests/gone.rs is made by the
+# `moved_out*` hooks); anything else is in the integration binary `prro::alpha`.
+#
+# Every fixture declares ONE out-of-workspace package, `windows/demo-tool`
+# (docs/cs1r/inventory/out_of_workspace_packages.txt); the stub cargo answers a listing in
+# that folder with the binary `demo-tool::check` holding $PKG_TESTS (default `ok_t`).
 #
 # Run: scripts/cs1r/inventory_gate_teeth.sh   (from anywhere in the repo; no cargo)
 set -euo pipefail
@@ -29,20 +34,31 @@ INV=docs/cs1r/inventory
 
 # JSON for `cargo nextest list --message-format json` from a space-separated test list.
 json_of() {
-  local names="$1" tc="" lc="" n ig
+  local names="$1" tc="" lc="" gc="" n ig
   for n in $names; do
     ig=false
     case "$n" in *!) ig=true; n="${n%!}" ;; esac
     case "$n" in
-      lib:*) lc="$lc\"${n#lib:}\":{\"ignored\":$ig}," ;;
-      *)     tc="$tc\"$n\":{\"ignored\":$ig}," ;;
+      lib:*)  lc="$lc\"${n#lib:}\":{\"ignored\":$ig}," ;;
+      gone:*) gc="$gc\"${n#gone:}\":{\"ignored\":$ig}," ;;
+      *)      tc="$tc\"$n\":{\"ignored\":$ig}," ;;
     esac
   done
   tc="${tc%,}"
   lc="${lc%,}"
+  gc="${gc%,}"
   printf '{"rust-suites":{"prro::alpha":{"package-name":"prro","binary-id":"prro::alpha","testcases":{%s}},' "$tc"
+  printf '"prro::gone":{"package-name":"prro","binary-id":"prro::gone","testcases":{%s}},' "$gc"
   printf '"prro":{"package-name":"prro","binary-id":"prro","testcases":{%s}}}}' "$lc"
 }
+
+# The declared out-of-workspace package's own listing (`cargo nextest list` in its folder).
+pkg_json_of() {
+  local tc="" n
+  for n in $1; do tc="$tc\"$n\":{\"ignored\":false},"; done
+  printf '{"rust-suites":{"demo-tool::check":{"package-name":"demo-tool","binary-id":"demo-tool::check","testcases":{%s}}}}' "${tc%,}"
+}
+PKG_TESTS="ok_t"
 
 mint() { # mint <json>: the real mint, into the fixture's working tree
   python3 scripts/cs1r/inventory.py mint-manifest test-support < "$1" > /dev/null
@@ -91,6 +107,39 @@ post_head_lib_single_shard() { # the pre-module layout: all lib rows in one prro
     > "$INV/manifests/test-support/prro.tsv"
   rm -rf "$INV/manifests/test-support/prro/lib"
 }
+# A test file and the helper module it includes, both moved out of the workspace in the head.
+make_gone_files() {
+  mkdir -p rust/prro/tests/gone_fake
+  printf 'mod gone_fake;\n#[test]\nfn g1() {}\n#[test]\nfn g2() {}\n' > rust/prro/tests/gone.rs
+  printf 'pub fn helper() {}\n' > rust/prro/tests/gone_fake/mod.rs
+}
+post_base_moved_out() {
+  make_gone_files
+  python3 scripts/cs1r/inventory.py mint-sources > /dev/null
+}
+post_head_moved_out() {
+  rm -rf rust/prro/tests/gone.rs rust/prro/tests/gone_fake
+  python3 scripts/cs1r/inventory.py mint-sources > /dev/null
+}
+post_base_moved_out_referenced() { # ...but another test file still includes the helper
+  make_gone_files
+  printf 'mod gone_fake;\n#[test]\nfn stays() {}\n' > rust/prro/tests/still.rs
+  python3 scripts/cs1r/inventory.py mint-sources > /dev/null
+}
+post_head_moved_out_referenced() { post_head_moved_out; }
+post_base_helper_kept() { # the helper stays in the head
+  make_gone_files
+  python3 scripts/cs1r/inventory.py mint-sources > /dev/null
+}
+post_base_removed_src_file() { # a production file with inline tests, removed in the head
+  mkdir -p rust/prro/src
+  printf 'pub fn hot() {}\n#[cfg(test)]\nmod tests {}\n' > rust/prro/src/hot.rs
+  python3 scripts/cs1r/inventory.py mint-sources > /dev/null
+}
+post_head_removed_src_file() {
+  rm rust/prro/src/hot.rs
+  python3 scripts/cs1r/inventory.py mint-sources > /dev/null
+}
 post_base_legacy_base() { # the base predates the sharding: legacy flat files only
   python3 scripts/cs1r/inventory.py cat-manifest test-support > "$INV/manifest.test-support.tsv"
   python3 scripts/cs1r/inventory.py cat-manifest live-dps > "$INV/manifest.live-dps.tsv"
@@ -108,10 +157,16 @@ run_case() {
 
   json_of "$head_tests" > "$R/head.json"
   json_of "$base_tests" > "$R/base.json"
+  pkg_json_of "$PKG_TESTS" > "$R/pkg.json"
 
-  # STUB cargo: live `nextest list` == the HEAD test set (both profiles).
-  printf '#!/usr/bin/env bash\ncat "%s"\n' "$R/head.json" > "$R/bin/cargo"
+  # STUB cargo: live `nextest list` == the HEAD test set (both profiles); in the declared
+  # out-of-workspace package's folder, that package's listing.
+  printf '#!/usr/bin/env bash\ncase "$PWD" in */windows/demo-tool) cat "%s" ;; *) cat "%s" ;; esac\n' \
+    "$R/pkg.json" "$R/head.json" > "$R/bin/cargo"
   chmod +x "$R/bin/cargo"
+  mkdir -p "$R/windows/demo-tool"
+  printf '# the fixture package\n' > "$R/windows/demo-tool/README"
+  printf '# declared\nwindows/demo-tool\n' > "$R/$INV/out_of_workspace_packages.txt"
 
   (
     cd "$R"
@@ -224,6 +279,63 @@ run_case "T20 lib tests of two module files -> two shards + the integration one"
 run_case "T21 lib rows in one prro.tsv (the pre-module layout) -> RED" 1 "manifest shard layout != mint (test-support)" \
   "keep_a lib:svc::inline::tests::a lib:net::tests::b" "keep_a lib:svc::inline::tests::a lib:net::tests::b" \
   "$EMPTY" "$EMPTY" lib_single_shard
+
+# ── tests moved OUT of the workspace (2026-12-15): a declared package, source files, helpers ──
+# The shape of the WebCheck import's removal: test file gone.rs (prro::gone: g1, g2) and the
+# helper it includes, gone_fake/mod.rs, both deleted; g1 replaced in the workspace (new_a), g2
+# in the declared package windows/demo-tool; the helper named by a path row.
+ROW_G1='prro::gone\tg1\tprro::alpha\tnew_a\tmoved to alpha\n'
+ROW_G2='prro::gone\tg2\twindows/demo-tool@demo-tool::check\tok_t\tmoved out of the workspace\n'
+ROW_HELPER='rust/prro/tests/gone_fake/mod.rs\t-\t-\t-\thelper of gone.rs, no test of its own\n'
+MOVED_OUT="# reg\n$ROW_G1$ROW_G2$ROW_HELPER"
+
+run_case "T22 moved out: file + helper deleted, every test registered (one out-of-workspace) -> PASS" 0 \
+  "(1 added, 2 superseded" \
+  "keep_a new_a" "keep_a gone:g1 gone:g2" "$MOVED_OUT" "$EMPTY" moved_out
+
+run_case "T22b moved out: the source inventory names what vanished and why it may" 0 \
+  "only registered removals: rust/prro/tests/gone.rs (2 tests registered); rust/prro/tests/gone_fake/mod.rs (helper, registered)" \
+  "keep_a new_a" "keep_a gone:g1 gone:g2" "$MOVED_OUT" "$EMPTY" moved_out
+
+run_case "T23 moved out, a registry row dropped -> RED" 1 "NOT in supersession registry (test-support)" \
+  "keep_a new_a" "keep_a gone:g1 gone:g2" "# reg\n$ROW_G1$ROW_HELPER" "$EMPTY" moved_out
+
+run_case "T24 moved out, plus a stale row for a test that still exists -> RED" 1 "naming a test that still EXISTS in the PR" \
+  "keep_a new_a" "keep_a gone:g1 gone:g2" "$MOVED_OUT"'prro::alpha\tkeep_a\tprro::alpha\tnew_a\tstale\n' "$EMPTY" moved_out
+
+run_case "T25 moved out, an in-workspace replacement that does not exist -> RED" 1 \
+  "supersession replacement 'prro::alpha::ghost' (retiring 'prro::gone::g1') not found in the committed manifests" \
+  "keep_a new_a" "keep_a gone:g1 gone:g2" \
+  "# reg\n"'prro::gone\tg1\tprro::alpha\tghost\tx\n'"$ROW_G2$ROW_HELPER" "$EMPTY" moved_out
+
+run_case "T26 moved out, a replacement the declared package's listing lacks -> RED" 1 \
+  "supersession replacement 'demo-tool::check::missing_t' (retiring 'prro::gone::g2') not found in the listing of the declared package windows/demo-tool" \
+  "keep_a new_a" "keep_a gone:g1 gone:g2" \
+  "# reg\n$ROW_G1"'prro::gone\tg2\twindows/demo-tool@demo-tool::check\tmissing_t\tx\n'"$ROW_HELPER" "$EMPTY" moved_out
+
+run_case "T27 moved out, a replacement in a package that is not declared -> RED" 1 \
+  "'windows/other' (row retiring 'prro::gone::g2') is not a declared out-of-workspace package" \
+  "keep_a new_a" "keep_a gone:g1 gone:g2" \
+  "# reg\n$ROW_G1"'prro::gone\tg2\twindows/other@other::check\tok_t\tx\n'"$ROW_HELPER" "$EMPTY" moved_out
+
+run_case "T28 a source file removed while one of its tests has no row -> RED" 1 \
+  "rust/prro/tests/gone.rs: prro::gone::g2" \
+  "keep_a new_a" "keep_a gone:g1 gone:g2" "# reg\n$ROW_G1$ROW_HELPER" "$EMPTY" moved_out
+
+run_case "T29 the helper removed while a remaining test file still includes it -> RED" 1 \
+  "rust/prro/tests/gone_fake/mod.rs: still included by rust/prro/tests/still.rs" \
+  "keep_a new_a" "keep_a gone:g1 gone:g2" "$MOVED_OUT" "$EMPTY" moved_out_referenced
+
+run_case "T30 the helper removed with no path row naming it -> RED" 1 \
+  "rust/prro/tests/gone_fake/mod.rs: held no listed test, and no NEW registry row names it" \
+  "keep_a new_a" "keep_a gone:g1 gone:g2" "# reg\n$ROW_G1$ROW_G2" "$EMPTY" moved_out
+
+run_case "T31 a path row naming a helper that still exists -> RED" 1 "registry rows naming a source file that still EXISTS" \
+  "keep_a" "keep_a" "# reg\n$ROW_HELPER" "$EMPTY" helper_kept
+
+run_case "T32 a production src file with tests removed: still RED as before" 1 \
+  "source inventory REMOVED file paths vs base — additions-only" \
+  "keep_a" "keep_a" "$EMPTY" "$EMPTY" removed_src_file
 
 echo "── teeth: $PASS passed, $FAILED failed ──"
 [ "$FAILED" -eq 0 ]

@@ -298,25 +298,50 @@ prro admin remove-operator --config <cfg> --fn <FN> --inn <cashier INN>
 
 Historical rows (`is_active = 0`) accumulate intentionally for forensic continuity — they are NOT pruned automatically. Periodic ops cleanup (annual) may `DELETE` rows older than the legal retention window.
 
-### Importing the cashiers of a WebCheck register (parallel run, migration)
+### add-operator for a calling program: `--dry-run`, `--if-absent`, `--test-register-only`, `--outcome-codes`
 
-On the parallel run and at migration the gateway works with the **same** cashier keys and passwords as the shop's WebCheck (operator decision 2026-12-15). Run on the shop's PC, for each register that is moved (only the registers named — never "all of them"):
+**The rule (owner's ruling 2026-12-15).** A migration from another cash-register program — WebCheck today, Checkbox or any other tomorrow — is a **separate tool** that reads that program's data and calls `prro admin add-operator` once per cashier, the key password on its standard input. **The gateway core does not read other programs' data**: no other program's tables, files, password forms or settings in `rust/prro`. What such a tool needs from the gateway is generic and useful on its own:
 
 ```
-prro admin import-webcheck-operators --config <cfg> --fn <gateway register> \
+prro admin add-operator --config <cfg> --fn <FN> --inn <INN> --name <name> --key-path <key file> \
+    [--dry-run] [--if-absent] [--test-register-only] [--outcome-codes]      # password on stdin
+```
+
+- `--dry-run` — every check the registration makes (the register, the key file there, opens with the password, valid now, issued to this cashier, the cashier on the register already), **nothing written** (no operator row, no audit row, no certificate saved) and **no CA asked**: a key that carries no certificate is reported as `WOULD_REGISTER certificate=from-ca`, its validity and holder are checked by the real run once the certificate is fetched.
+- `--if-absent` — a cashier already on the register **with this key** is left as is and that is a success (a re-run changes nothing); with **another** key he is left as is and refused. Without it a cashier already on the register is refused whatever his key (as before).
+- `--test-register-only` — refused unless `--fn` is a TEST register.
+- `--outcome-codes` — the **first line on stdout** is `ADD_OPERATOR_OUTCOME <TOKEN> [field=value ...]` (fields: `valid_to=YYYY-MM-DD`, `certificate=fetched|from-ca`, `reason=<loader tag>`, `holder_last4=NNNN`, `service=running`; never a password, a path, a name or a full tax number — a log the binary writes to stdout under `RUST_LOG` may come before it, so a caller takes the first line with that prefix), and the exit code is the outcome's own:
+
+| Token | Exit | Meaning |
+|---|---|---|
+| `REGISTERED` | 0 | registered |
+| `WOULD_REGISTER` | 0 | dry run: every check passed |
+| `ALREADY_SAME_KEY` | 0 | `--if-absent`: on the register already with this key — left as is |
+| `INVALID_INPUT` | 64 | an empty argument or password |
+| `FAILED` | 70 | anything else (config, databases, password input) — the stderr text says what |
+| `ALREADY_REGISTERED` | 80 | on the register already — refused (without `--if-absent`; with it only in a dry run whose key carries no certificate) |
+| `ALREADY_OTHER_KEY` | 81 | `--if-absent`: on the register already with another key — left as is |
+| `KEY_FILE_MISSING` | 82 | the key file is not there |
+| `KEY_DOES_NOT_OPEN` | 83 | wrong password / not a key container / no signing certificate |
+| `CERTIFICATE_EXPIRED` | 84 | the key opens, its certificate has expired |
+| `KEY_OF_ANOTHER_PERSON` | 85 | the certificate is issued to another tax number (`OPERATOR_KEY_OF_ANOTHER_PERSON`) |
+| `NO_CERTIFICATE` | 86 | the key carries no certificate and it could not be fetched from the CA |
+| `REGISTER_UNKNOWN` | 87 | `--fn` is not on this gateway |
+| `REGISTER_NOT_TEST` | 88 | `--test-register-only` and `--fn` is a production register |
+
+Without `--outcome-codes` the new flags keep the plain command's output and exit codes (0 / 64 / 66 / 74). With none of the four flags `add-operator` is exactly the command above. The person at the console reads the same words as before on stderr; a calling program reads only the token line and the code and relays neither the stderr text nor the key path.
+
+### Importing the cashiers of a WebCheck register (parallel run, migration)
+
+On the parallel run and at migration the gateway works with the **same** cashier keys and passwords as the shop's WebCheck (operator decision 2026-12-15). That is the separate tool **`prro-webcheck-import.exe`** (`windows/webcheck-import`, in the rehearsal kit beside `prro.exe`), run on the shop's PC for each register that is moved (only the registers named — never "all of them"):
+
+```
+prro-webcheck-import --gateway <prro.exe> --config <cfg> --fn <gateway register> \
     --webcheck-dir "<My Documents>\WebCheck" --webcheck-fn <register number in WebCheck> \
     [--only-inn <tax number> ...] [--dry-run]
 ```
 
-**What it reads — nothing else.** ONE file: `<webcheck-dir>\DB\<webcheck-fn>.db` (the name WebCheck gives a register's database), opened read-only and immutable — no lock, no journal, nothing created beside it, so WebCheck may stay open. ONE statement: `SELECT OPERATORNAME, KEYPATH, KEYPASS, INN FROM OPERATORS`. It never reads another table (`backuplog` repeats the passwords inside SQL text), another register's database, the test-server copy `<register>_TS.db`, WebCheck's settings, and it never lists the folder. `KEYPASS` is WebCheck's reversible obfuscation of the password (not plain text); the command undoes it in memory (a value not in that form is taken as written).
-
-**What it does, per cashier.** The key file must exist and open with WebCheck's password (the service's own loader; a key file without its certificate gets it from the CA once and saved beside the key, as with `add-operator`), must be valid now, and — when its certificate names a tax number — must be issued to that cashier. Then he is registered exactly as by `add-operator` (same audit rows, defaults bootstrap, the first one on a register becomes its primary, the password stored the same way). A cashier already on the register with the same key is left as is: re-running the import changes nothing. One that cannot be imported is **skipped** with the reason (key file missing, does not open, expired, another person's certificate, on the gateway with another key, no password in WebCheck) — the others go on. Rows whose `INN` is `R<tax number>` are WebCheck's deferred ("Відкладений ключ") renewed keys: never imported; a line names them (when WebCheck has switched to the new key, give it to the gateway with `renew-operator-key`). `--only-inn` (repeatable) limits the import to those cashiers; the others are listed as "left out".
-
-**What it prints.** One line per cashier: `imported` / `would import` / `already` / `skipped` / `left out`, the name, the **last 4 digits** of the tax number, the reason; then the counts. Never a password, never a key path (only "key file exists / missing"). Audit: add-operator's own rows per registered cashier, then one `ADMIN_OPERATORS_IMPORTED_FROM_WEBCHECK` (WebCheck register, counts, each cashier's outcome by the last 4 digits; no names, paths or passwords). `--dry-run` does the same reads and checks, writes nothing (no audit row, no certificate saved, no CA asked) and says what would be done.
-
-**Exit codes.** 0 — at least one cashier of the request is on the register (imported or already there); 65 — nobody could be imported. Refused before anything is read from WebCheck or written: `--webcheck-fn` not digits (64); `--fn` not on the gateway — `add-fn` first (64); `--fn` is a **production** register and `--webcheck-fn` is another number (64 — a production register's cashiers are the ones registered for it at the tax service, so they come only from the same register); no `<webcheck-fn>.db` in `<webcheck-dir>\DB` (66 — the message names the register and the folder, nothing else found there); no `OPERATORS` table or an unreadable file (65).
-
-**Where it runs.** With the service stopped (it takes the process lock and migrates the gateway database, as `add-operator`) or beside the running service (no migration, same schema version required; the service picks the new cashiers up within seconds).
+It reads ONE file, `<webcheck-dir>\DB\<webcheck-fn>.db`, read-only and immutable, ONE statement on `OPERATORS` (never another table, another register's database, `Keys`, `Lic`, `Backup`, WebCheck's settings, never the folder listing); undoes WebCheck's password obfuscation in memory; skips `R<tax number>` deferred-key rows with a one-line note; and hands each cashier to `prro admin add-operator --if-absent --outcome-codes` (`--test-register-only` when the WebCheck register is another number: a production register's cashiers come only from the same register), the password on its stdin. **A WebCheck register in TEST mode works with `DB\<fn>_TS.db`, not `DB\<fn>.db`**: the tool does not read `_TS`; a cashier whose stored password is EMPTY is reported as such, with that hint. It prints one line per cashier (`imported` / `would import` / `already` / `skipped` / `left out`, the name, the last 4 digits of the tax number, the reason) and the counts — never a password or a key path. Exit 0 when at least one cashier is (or, dry, would be) on the register, 65 when nobody could be imported, 64 / 65 / 66 refusals, 69 the gateway program could not be asked. Details: `windows/webcheck-import/README.md`. Audit: `add-operator`'s own rows per registered cashier (there is no summary row of an import any more).
 
 ### Secure DB directory permissions (HIGH-AUDIT-01 supplemental)
 

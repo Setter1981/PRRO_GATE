@@ -375,6 +375,104 @@ def ident(row: str) -> tuple[str, ...]:
     return tuple(row.split("\t")[2:4])  # (module = binary-id, test) — the registry's key
 
 
+# ── moved out of the gateway workspace (2026-12-15) ──────────────────────────
+#
+# A test may move OUT of the `rust/` workspace into a DECLARED standalone package (the owner's
+# ruling of 2026-12-15: another program's migration code is a separate tool, e.g.
+# windows/webcheck-import). Such a replacement is written `<package folder>@<binary-id>` in the
+# registry's repl_module column; the gate lists that package's tests itself
+# (`cargo nextest list` in the folder) and never trusts the row. The packages allowed are the
+# lines of OUT_OF_WORKSPACE — one explicit list, no pattern.
+OUT_OF_WORKSPACE = f"{INV}/out_of_workspace_packages.txt"
+# A registry row naming a removed SOURCE FILE instead of a test: removed_module is the file's
+# repo path, removed_test / repl_module / repl_test are this mark.
+NO_TEST = "-"
+
+
+def declared_packages() -> set[str]:
+    if not os.path.exists(OUT_OF_WORKSPACE):
+        return set()
+    with open(OUT_OF_WORKSPACE, encoding="utf-8") as f:
+        return {ln.strip() for ln in f if ln.strip() and not ln.lstrip().startswith("#")}
+
+
+def is_path_row(fields: list[str]) -> bool:
+    return fields[0].startswith("rust/") and fields[0].endswith(".rs") and fields[1] == NO_TEST
+
+
+def list_package(folder: str) -> tuple[set[tuple[str, ...]], str]:
+    """The (binary-id, test) identities of a declared out-of-workspace package, listed by the
+    same tool as the workspace (`cargo nextest list`, the package's own pinned toolchain), or
+    the reason the listing failed."""
+    cargo = os.environ.get("CARGO", "cargo")
+    try:
+        r = subprocess.run([cargo, "nextest", "list", "--message-format", "json", "--locked"],
+                           cwd=folder, capture_output=True)
+    except OSError as e:
+        return set(), f"{cargo} could not be started: {e}"
+    if r.returncode != 0:
+        tail = r.stderr.decode("utf-8", "replace").strip().splitlines()[-5:]
+        return set(), f"`cargo nextest list` failed in {folder} (exit {r.returncode}): " + " / ".join(tail)
+    try:
+        rows = nextest_manifest.normalize("listing", json.loads(r.stdout))
+    except (ValueError, KeyError) as e:
+        return set(), f"`cargo nextest list` in {folder} gave no readable listing: {e}"
+    return {ident(row) for row in rows}, ""
+
+
+def rev_package_name(rev: str, crate_dir: str) -> str:
+    """The package name of `rust/<crate_dir>` at `rev` (its Cargo.toml), or the folder's name."""
+    text = read_rev_file(rev, f"rust/{crate_dir}/Cargo.toml") or ""
+    in_package = False
+    for ln in text.splitlines():
+        s = ln.strip()
+        if s.startswith("["):
+            in_package = s == "[package]"
+        elif in_package:
+            m = re.fullmatch(r'name\s*=\s*"([^"]+)"', s)
+            if m:
+                return m.group(1)
+    return crate_dir
+
+
+def test_target_of(path: str) -> tuple[str, str] | None:
+    """(crate folder, test target) for an integration-test target file — `rust/<crate>/tests/
+    <name>.rs` or `rust/<crate>/tests/<name>/main.rs` — else None (a helper module the test
+    targets include, or not a test file at all)."""
+    parts = path.split("/")
+    if len(parts) == 4 and parts[0] == "rust" and parts[2] == "tests" and parts[3].endswith(".rs"):
+        return parts[1], parts[3][: -len(".rs")]
+    if len(parts) == 5 and parts[0] == "rust" and parts[2] == "tests" and parts[4] == "main.rs":
+        return parts[1], parts[3]
+    return None
+
+
+def is_test_tree_file(path: str) -> bool:
+    parts = path.split("/")
+    return len(parts) >= 4 and parts[0] == "rust" and parts[2] == "tests" and path.endswith(".rs")
+
+
+def references_to(path: str) -> list[str]:
+    """The remaining test files of the same crate that still include the helper `path` — a
+    `mod <name>;` of its module, or a `#[path = ...]` naming it."""
+    parts = path.split("/")
+    tests_dir = "/".join(parts[:3])
+    rel = "/".join(parts[3:])
+    name = parts[-2] if parts[-1] == "mod.rs" else parts[-1][: -len(".rs")]
+    mod_decl = re.compile(rf"\bmod\s+{re.escape(name)}\s*;")
+    out = []
+    for dirpath, _dirs, files in os.walk(tests_dir):
+        for fn in sorted(files):
+            p = os.path.join(dirpath, fn).replace(os.sep, "/")
+            if not fn.endswith(".rs") or p == path:
+                continue
+            with open(p, encoding="utf-8", errors="replace") as f:
+                text = f.read()
+            if mod_decl.search(text) or (rel in text and "#[path" in text):
+                out.append(p)
+    return sorted(out)
+
+
 def check_pr(base: str) -> int:
     """Control (2), on the whole concatenated set of each profile.
 
@@ -394,8 +492,16 @@ def check_pr(base: str) -> int:
           (a bogus or obsolete registration) and is RED;
       (c) every PENDING row's replacement must exist in the PR's manifests. An APPLIED row's
           replacement was proven when that row was pending; retiring it later is itself a
-          removal that (a) forces to be registered.
-    Plus: no source test file path may vanish vs the base.
+          removal that (a) forces to be registered. A replacement written
+          `<package folder>@<binary-id>` lives in a DECLARED out-of-workspace package
+          (OUT_OF_WORKSPACE): the folder must be declared, and the gate lists that package's
+          tests itself — the replacement must be in that listing.
+    Plus: no source test file path may vanish vs the base — except a file under
+    `rust/<crate>/tests/` whose every test (base rows of its test binary, both profiles) is
+    registered by a NEW row with a valid replacement; a file that held no listed test (a helper
+    module the targets include) only when a NEW path row names it and no remaining test file
+    still includes it. A path row whose file still exists is RED; one whose file is absent
+    from base and PR is applied history, as for test rows.
     """
     verify_rev(base)
     problems: list[str] = []
@@ -407,17 +513,22 @@ def check_pr(base: str) -> int:
         problems.append("----- malformed registry rows (need removed_module, removed_test, repl_module, repl_test[, reason]) -----\n"
                         + "\n".join(malformed))
     registry = [(f, raw) for f, raw in registry if len(f) >= 4]
+    # Rows naming a removed source FILE (no test of their own) are judged with the sources below.
+    path_rows = [(f, raw) for f, raw in registry if is_path_row(f)]
+    registry = [(f, raw) for f, raw in registry if not is_path_row(f)]
     registered = {(f[0], f[1]) for f, _raw in registry}
     registered_new = {(f[0], f[1]) for f, raw in registry if raw not in base_registry}
 
     removed_all: set[tuple[str, ...]] = set()
     pr_idents: set[tuple[str, ...]] = set()
+    base_idents: set[tuple[str, ...]] = set()
     for profile in PROFILES:
         base_rows, how = rev_manifest_rows(base, profile)
         base_set, pr_set = set(base_rows), set(tree_manifest_rows(profile))
         removed = {ident(r) for r in base_set - pr_set}
         removed_all |= removed
         pr_idents |= {ident(r) for r in pr_set}
+        base_idents |= {ident(r) for r in base_set}
         unregistered = sorted(removed - registered)
         inherited_only = sorted((removed & registered) - registered_new)
         if unregistered:
@@ -435,14 +546,34 @@ def check_pr(base: str) -> int:
                   f"({len(pr_set - base_set)} added, {len(removed)} superseded; base read from {how})")
 
     counts = {"pending": 0, "applied": 0, "applied flag flip": 0}
-    still_exists, missing_replacement = [], []
+    still_exists, missing_replacement, undeclared = [], [], []
+    declared = declared_packages()
+    listings: dict[str, tuple[set[tuple[str, ...]], str]] = {}
+    invalid: set[tuple[str, ...]] = set()  # pending removals whose replacement is not valid
     for f, raw in registry:
         key, repl = (f[0], f[1]), (f[2], f[3])
         if key in removed_all:
             counts["pending"] += 1
-            if repl not in pr_idents:
-                missing_replacement.append(f"supersession replacement '{repl[0]}::{repl[1]}' (retiring "
-                                           f"'{key[0]}::{key[1]}') not found in the committed manifests")
+            folder, at, binary = repl[0].partition("@")
+            if not at:
+                if repl not in pr_idents:
+                    invalid.add(key)
+                    missing_replacement.append(f"supersession replacement '{repl[0]}::{repl[1]}' (retiring "
+                                               f"'{key[0]}::{key[1]}') not found in the committed manifests")
+            elif folder not in declared:
+                invalid.add(key)
+                undeclared.append(f"'{folder}' (row retiring '{key[0]}::{key[1]}') is not a declared "
+                                  f"out-of-workspace package — the declared ones are the lines of {OUT_OF_WORKSPACE}")
+            else:
+                if folder not in listings:
+                    listings[folder] = list_package(folder)
+                listed, failure = listings[folder]
+                if failure or (binary, repl[1]) not in listed:
+                    invalid.add(key)
+                    missing_replacement.append(
+                        f"supersession replacement '{binary}::{repl[1]}' (retiring '{key[0]}::{key[1]}') "
+                        f"not found in the listing of the declared package {folder}"
+                        + (f" — {failure}" if failure else ""))
         elif key not in pr_idents:
             counts["applied"] += 1
         elif raw in base_registry and repl == key:
@@ -457,17 +588,68 @@ def check_pr(base: str) -> int:
         problems.append("----- pending supersessions whose replacement test does not exist -----\n"
                         + "\n".join(missing_replacement)
                         + "\n→ the replacement test must exist (retired coverage moved, it did not vanish)")
-    if not still_exists and not missing_replacement and not malformed:
+    if undeclared:
+        problems.append("----- replacements in a package that is not declared out-of-workspace -----\n"
+                        + "\n".join(undeclared)
+                        + "\n→ a replacement outside the rust/ workspace may live only in a declared package")
+    if not still_exists and not missing_replacement and not undeclared and not malformed:
         print("✅ supersession registry: " + ", ".join(f"{n} {k}" for k, n in counts.items())
-              + "; every pending replacement exists")
+              + "; every pending replacement exists"
+              + (f" (out-of-workspace listed: {', '.join(sorted(listings))})" if listings else ""))
 
     base_src, how = rev_source_lines(base)
-    removed_src = sorted({source_path(ln) for ln in base_src} - {source_path(ln) for ln in tree_source_lines()})
-    if removed_src:
-        problems.append("----- source test files REMOVED from inventory -----\n" + "\n".join(removed_src)
+    base_paths = {source_path(ln) for ln in base_src}
+    tree_paths = {source_path(ln) for ln in tree_source_lines()}
+    removed_src = sorted(base_paths - tree_paths)
+    registered_new_paths = {f[0] for f, raw in path_rows if raw not in base_registry}
+    forbidden, unregistered_src, referenced, path_rows_existing, allowed = [], [], [], [], []
+    for path in removed_src:
+        target = test_target_of(path)
+        held = []
+        if target is not None:
+            binary = f"{rev_package_name(base, target[0])}::{target[1]}"
+            held = sorted(i for i in base_idents if i[0] == binary)
+        if not is_test_tree_file(path):
+            forbidden.append(path)
+        elif held:
+            # A test target: every test it held is a registered removal with a valid replacement.
+            bad = [i for i in held if i not in registered_new or i in invalid or i not in removed_all]
+            if bad:
+                unregistered_src.append(f"{path}: " + ", ".join("::".join(i) for i in bad))
+            else:
+                allowed.append(f"{path} ({len(held)} tests registered)")
+        elif path not in registered_new_paths:
+            unregistered_src.append(f"{path}: held no listed test, and no NEW registry row names it "
+                                    f"({path}\t{NO_TEST}\t{NO_TEST}\t{NO_TEST}\t<reason>)")
+        else:
+            users = references_to(path)
+            if users:
+                referenced.append(f"{path}: still included by " + ", ".join(users))
+            else:
+                allowed.append(f"{path} (helper, registered)")
+    for f, raw in path_rows:
+        if f[0] in tree_paths or os.path.exists(f[0]):
+            path_rows_existing.append(raw)
+    if forbidden:
+        problems.append("----- source test files REMOVED from inventory -----\n" + "\n".join(forbidden)
                         + "\n→ source inventory REMOVED file paths vs base — additions-only")
-    else:
-        print(f"✅ source inventory: additions-only vs {base} (base read from {how})")
+    if unregistered_src:
+        problems.append("----- source test files REMOVED while not every test they held has a valid NEW "
+                        "registry row -----\n" + "\n".join(unregistered_src)
+                        + "\n→ a test file under rust/<crate>/tests/ may vanish only when each of its tests is "
+                        "a registered removal with a replacement that exists")
+    if referenced:
+        problems.append("----- helper source files REMOVED while a remaining test file still includes them -----\n"
+                        + "\n".join(referenced))
+    if path_rows_existing:
+        problems.append("----- registry rows naming a source file that still EXISTS -----\n"
+                        + "\n".join(path_rows_existing) + "\n→ delete the row")
+    if not (forbidden or unregistered_src or referenced or path_rows_existing):
+        if allowed:
+            print(f"✅ source inventory: vs {base} (base read from {how}) only registered removals: "
+                  + "; ".join(allowed))
+        else:
+            print(f"✅ source inventory: additions-only vs {base} (base read from {how})")
 
     if problems:
         say("\n".join(problems))

@@ -116,6 +116,21 @@ pub enum AdminError {
     )]
     DuplicateActiveCashier(String),
 
+    /// add-operator `--if-absent`: THIS cashier is already an active operator of this FN, and
+    /// his key there is not the key he was given now. He is left as he is.
+    #[error(
+        "admin: this cashier is already an active operator of fiscal_number {0:?}, with another \
+         key — left as is (to give him this key, use renew-operator-key)"
+    )]
+    OperatorHasAnotherKey(String),
+
+    /// add-operator `--test-register-only`: the register is a production register.
+    #[error(
+        "admin: fiscal_number {0:?} is a production register, and --test-register-only was \
+         given — nothing was written"
+    )]
+    NotATestRegister(String),
+
     /// add-operator: the key the operator was given cannot be opened — the file is
     /// missing, the password is wrong, or the container holds no usable signing
     /// certificate. There is no such thing as an operator without a key (operator ruling
@@ -131,6 +146,22 @@ pub enum AdminError {
         "admin: the key's certificate expired on {valid_to} — the operator was NOT registered"
     )]
     OperatorKeyExpired { valid_to: String },
+
+    /// add-operator (and the admin page, and a migration tool through add-operator): the key's certificate names
+    /// its holder's tax number and it is not the cashier's — the key is another person's
+    /// (`crate::cashier_keys::key_holder_is_cashier`). Only the last four digits of each
+    /// number are shown. The message starts with the stable code
+    /// [`OPERATOR_KEY_OF_ANOTHER_PERSON`].
+    #[error(
+        "admin: OPERATOR_KEY_OF_ANOTHER_PERSON: the key's certificate is issued to another \
+         person (tax number …{holder_last4}), not to this cashier (tax number …{cashier_last4}) \
+         — register the cashier under the certificate holder's tax number, or use this \
+         cashier's own key; the operator was NOT registered"
+    )]
+    OperatorKeyOfAnotherPerson {
+        holder_last4: String,
+        cashier_last4: String,
+    },
 
     /// set-operator-key-path: this cashier is not an active operator of this register.
     #[error(
@@ -391,8 +422,11 @@ impl AdminError {
             | AdminError::EmptyReason
             | AdminError::FiscalNumberNotInConfig(_)
             | AdminError::DuplicateActiveCashier(_)
+            | AdminError::OperatorHasAnotherKey(_)
+            | AdminError::NotATestRegister(_)
             | AdminError::OperatorKeyNotUsable { .. }
             | AdminError::OperatorKeyExpired { .. }
+            | AdminError::OperatorKeyOfAnotherPerson { .. }
             | AdminError::OperatorNotRegistered(_)
             | AdminError::MovedKeyNotUsable { .. }
             | AdminError::MovedKeyExpired { .. }
@@ -1912,6 +1946,18 @@ pub async fn open_operator_key(
     Ok(ctx)
 }
 
+/// The stable code of [`AdminError::OperatorKeyOfAnotherPerson`] — its message starts with it.
+pub const OPERATOR_KEY_OF_ANOTHER_PERSON: &str = "OPERATOR_KEY_OF_ANOTHER_PERSON";
+
+impl From<crate::cashier_keys::AnotherPersonsKey> for AdminError {
+    fn from(k: crate::cashier_keys::AnotherPersonsKey) -> Self {
+        AdminError::OperatorKeyOfAnotherPerson {
+            holder_last4: k.holder_last4(),
+            cashier_last4: k.cashier_last4(),
+        }
+    }
+}
+
 /// Why [`register_operator`] did not register.
 #[derive(Debug)]
 pub enum RegisterOperatorError {
@@ -1950,7 +1996,10 @@ pub struct RegisteredKey {
 ///    in no transaction);
 /// 2. the key is opened with the loader the service itself uses and must not have expired
 ///    ([`open_operator_key`]) — "no operator without a key";
-/// 3. [`add_operator`]'s checks, insert and audit rows (`actor` in the rows' actor column).
+/// 3. the certificate's holder, where it names one, is this cashier
+///    ([`crate::cashier_keys::key_holder_is_cashier`]) — refused otherwise,
+///    [`AdminError::OperatorKeyOfAnotherPerson`], before anything is written;
+/// 4. [`add_operator`]'s checks, insert and audit rows (`actor` in the rows' actor column).
 ///
 /// The password is used to open the key and is stored the way `add_operator` stores it;
 /// it is never logged, never in an audit payload and never returned.
@@ -1988,10 +2037,387 @@ pub async fn register_operator(
         fetched_certificate,
     };
     drop(ctx);
+    // Whose key: where the certificate names its holder, he is this cashier.
+    crate::cashier_keys::key_holder_is_cashier(&key.cert_der, &input.operator_id)
+        .map_err(|k| RegisterOperatorError::Admin(k.into()))?;
     add_operator_by(pool_main, pool_secure, input, actor)
         .await
         .map_err(RegisterOperatorError::Admin)?;
     Ok(key)
+}
+
+// ─────────────── add-operator's outcome, for a program that calls it ───────────────
+//
+// A migration from another cash-register program is a separate tool that reads that program's
+// data and calls `prro admin add-operator` once per cashier, the password on stdin; the gateway
+// core reads no other program's data. What such a tool needs from the gateway is generic:
+// `--dry-run`, `--if-absent` (the idempotent re-run), `--test-register-only` and
+// `--outcome-codes` (a stable token line and one exit code per outcome).
+
+/// The prefix of the token line `add-operator --outcome-codes` prints on stdout.
+pub const OUTCOME_LINE_PREFIX: &str = "ADD_OPERATOR_OUTCOME";
+
+/// What `prro admin add-operator` is asked for beyond the plain registration. The default
+/// (all `false`) is the plain registration.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AddOperatorOptions {
+    /// `--dry-run`: every check the registration makes, and nothing written — no operator row,
+    /// no audit row, no certificate saved beside the key; the CA is not asked (a key that
+    /// carries no certificate is reported as such, its other checks left to the real run).
+    pub dry_run: bool,
+    /// `--if-absent`: a cashier already on the register WITH THIS KEY is left as he is, and
+    /// that is a success (a re-run changes nothing); with another key he is left as he is,
+    /// refused. Without it, a cashier already on the register is refused whatever his key.
+    pub if_absent: bool,
+    /// `--test-register-only`: refused unless the register is a TEST register.
+    pub test_register_only: bool,
+}
+
+/// What became of one `add-operator` — each with its token and its exit code
+/// ([`OperatorOutcome::token`], [`OperatorOutcome::exit_code`]).
+#[derive(Debug)]
+pub enum OperatorOutcome {
+    /// Registered. `certificate_saved_to`: the key carried no certificate; it was fetched from
+    /// the CA and saved there.
+    Registered {
+        valid_to: Option<chrono::DateTime<chrono::Utc>>,
+        certificate_saved_to: Option<std::path::PathBuf>,
+    },
+    /// Dry run: every check passed, he would be registered. `certificate_from_ca`: the key
+    /// carries no certificate — the real run fetches it and only then checks the key's
+    /// validity and holder.
+    WouldRegister {
+        valid_to: Option<chrono::DateTime<chrono::Utc>>,
+        certificate_from_ca: bool,
+    },
+    /// `--if-absent`: on the register already, with this key — left as is.
+    AlreadySameKey {
+        valid_to: Option<chrono::DateTime<chrono::Utc>>,
+    },
+    /// On the register already — refused, nothing changed. Without `--if-absent` whatever his
+    /// key; with it, only in a dry run whose key carries no certificate (which key he has is
+    /// known only once it is fetched).
+    AlreadyRegistered,
+    /// `--if-absent`: on the register already, with another key — left as is, refused.
+    AlreadyOtherKey,
+    /// The key file is not there.
+    KeyFileMissing,
+    /// The key file is there but does not open with this password (or is not a key container,
+    /// or holds no signing certificate). `reason`: the loader's stable tag.
+    KeyDoesNotOpen { reason: &'static str },
+    /// The key opens, but its certificate has expired.
+    CertificateExpired {
+        valid_to: chrono::DateTime<chrono::Utc>,
+    },
+    /// The key's certificate names its holder's tax number and it is not the cashier's
+    /// ([`crate::cashier_keys::key_holder_is_cashier`]). Last four digits only.
+    KeyOfAnotherPerson {
+        holder_last4: String,
+        cashier_last4: String,
+    },
+    /// The key carries no certificate and it could not be fetched from the CA. The reason is
+    /// for the person at the console only (it may name the file the certificate was to be
+    /// saved to).
+    NoCertificate(String),
+    /// The register is not on this gateway.
+    RegisterUnknown,
+    /// `--test-register-only`, and the register is a production register.
+    RegisterNotTest,
+    /// An empty argument or password.
+    InvalidInput(AdminError),
+    /// Anything else (the gateway's databases, the password input): nothing was registered.
+    Failed(AdminError),
+}
+
+impl OperatorOutcome {
+    /// The stable token.
+    pub fn token(&self) -> &'static str {
+        match self {
+            OperatorOutcome::Registered { .. } => "REGISTERED",
+            OperatorOutcome::WouldRegister { .. } => "WOULD_REGISTER",
+            OperatorOutcome::AlreadySameKey { .. } => "ALREADY_SAME_KEY",
+            OperatorOutcome::AlreadyRegistered => "ALREADY_REGISTERED",
+            OperatorOutcome::AlreadyOtherKey => "ALREADY_OTHER_KEY",
+            OperatorOutcome::KeyFileMissing => "KEY_FILE_MISSING",
+            OperatorOutcome::KeyDoesNotOpen { .. } => "KEY_DOES_NOT_OPEN",
+            OperatorOutcome::CertificateExpired { .. } => "CERTIFICATE_EXPIRED",
+            OperatorOutcome::KeyOfAnotherPerson { .. } => "KEY_OF_ANOTHER_PERSON",
+            OperatorOutcome::NoCertificate(_) => "NO_CERTIFICATE",
+            OperatorOutcome::RegisterUnknown => "REGISTER_UNKNOWN",
+            OperatorOutcome::RegisterNotTest => "REGISTER_NOT_TEST",
+            OperatorOutcome::InvalidInput(_) => "INVALID_INPUT",
+            OperatorOutcome::Failed(_) => "FAILED",
+        }
+    }
+
+    /// The exit code with `--outcome-codes`: 0 for the three successes (the token tells them
+    /// apart), one code of its own for every other outcome.
+    pub fn exit_code(&self) -> i32 {
+        match self {
+            OperatorOutcome::Registered { .. }
+            | OperatorOutcome::WouldRegister { .. }
+            | OperatorOutcome::AlreadySameKey { .. } => 0,
+            OperatorOutcome::InvalidInput(_) => 64,
+            OperatorOutcome::Failed(_) => 70,
+            OperatorOutcome::AlreadyRegistered => 80,
+            OperatorOutcome::AlreadyOtherKey => 81,
+            OperatorOutcome::KeyFileMissing => 82,
+            OperatorOutcome::KeyDoesNotOpen { .. } => 83,
+            OperatorOutcome::CertificateExpired { .. } => 84,
+            OperatorOutcome::KeyOfAnotherPerson { .. } => 85,
+            OperatorOutcome::NoCertificate(_) => 86,
+            OperatorOutcome::RegisterUnknown => 87,
+            OperatorOutcome::RegisterNotTest => 88,
+        }
+    }
+
+    /// `ADD_OPERATOR_OUTCOME <TOKEN>` and what a calling program may relay: the end of the
+    /// certificate's validity (a day), the loader's reason tag, whether a certificate came from
+    /// the CA, and `service=running` when the command ran beside the serving gateway. Never a
+    /// password, a path, a name or a tax number.
+    pub fn token_line(&self, beside_service: bool) -> String {
+        let day = |t: &chrono::DateTime<chrono::Utc>| format!(" valid_to={}", t.format("%Y-%m-%d"));
+        let mut line = format!("{OUTCOME_LINE_PREFIX} {}", self.token());
+        match self {
+            OperatorOutcome::Registered {
+                valid_to,
+                certificate_saved_to,
+            } => {
+                line.extend(valid_to.as_ref().map(day));
+                if certificate_saved_to.is_some() {
+                    line.push_str(" certificate=fetched");
+                }
+            }
+            OperatorOutcome::WouldRegister {
+                valid_to,
+                certificate_from_ca,
+            } => {
+                line.extend(valid_to.as_ref().map(day));
+                if *certificate_from_ca {
+                    line.push_str(" certificate=from-ca");
+                }
+            }
+            OperatorOutcome::AlreadySameKey { valid_to } => line.extend(valid_to.as_ref().map(day)),
+            OperatorOutcome::CertificateExpired { valid_to } => line.push_str(&day(valid_to)),
+            OperatorOutcome::KeyDoesNotOpen { reason } => {
+                line.push_str(&format!(" reason={reason}"));
+            }
+            OperatorOutcome::KeyOfAnotherPerson { holder_last4, .. } => {
+                line.push_str(&format!(" holder_last4={holder_last4}"));
+            }
+            _ => {}
+        }
+        if beside_service {
+            line.push_str(" service=running");
+        }
+        line
+    }
+
+    /// The refusal as the command line words it for a person, or `None` for a success.
+    pub fn refusal(self, fiscal_number: &str) -> Option<AdminError> {
+        let fiscal_number = fiscal_number.to_string();
+        match self {
+            OperatorOutcome::Registered { .. }
+            | OperatorOutcome::WouldRegister { .. }
+            | OperatorOutcome::AlreadySameKey { .. } => None,
+            OperatorOutcome::AlreadyRegistered => {
+                Some(AdminError::DuplicateActiveCashier(fiscal_number))
+            }
+            OperatorOutcome::AlreadyOtherKey => {
+                Some(AdminError::OperatorHasAnotherKey(fiscal_number))
+            }
+            OperatorOutcome::KeyFileMissing => Some(AdminError::OperatorKeyNotUsable {
+                reason: "FileNotFound",
+            }),
+            OperatorOutcome::KeyDoesNotOpen { reason } => {
+                Some(AdminError::OperatorKeyNotUsable { reason })
+            }
+            OperatorOutcome::CertificateExpired { valid_to } => {
+                Some(KeyRefusal::Expired { valid_to }.into())
+            }
+            OperatorOutcome::KeyOfAnotherPerson {
+                holder_last4,
+                cashier_last4,
+            } => Some(AdminError::OperatorKeyOfAnotherPerson {
+                holder_last4,
+                cashier_last4,
+            }),
+            OperatorOutcome::NoCertificate(why) => Some(AdminError::Infrastructure(why)),
+            OperatorOutcome::RegisterUnknown => {
+                Some(AdminError::FiscalNumberNotInConfig(fiscal_number))
+            }
+            OperatorOutcome::RegisterNotTest => Some(AdminError::NotATestRegister(fiscal_number)),
+            OperatorOutcome::InvalidInput(e) | OperatorOutcome::Failed(e) => Some(e),
+        }
+    }
+}
+
+/// Does the active row `existing` hold the key whose signing certificate is `cert`? His stored
+/// key opens with his stored password through the service's loader, and its certificate is
+/// `cert`.
+async fn holds_key(
+    loader: &dyn crate::runtime::bindings::OperatorKeyLoader,
+    operator_id: &str,
+    existing: &crate::db::repositories::operators::OperatorRow,
+    cert: &[u8],
+) -> bool {
+    let Ok(password) = crate::runtime::coding::Coding::decode(&existing.key_pass_enc) else {
+        return false;
+    };
+    match loader
+        .load(operator_id, Path::new(&existing.key_path), &password)
+        .await
+    {
+        Ok(ctx) => ctx.session.cert_der() == cert,
+        Err(_) => false,
+    }
+}
+
+/// `prro admin add-operator` with [`AddOperatorOptions`]: the checks in this order — the
+/// arguments, the register (on this gateway; a TEST register with `--test-register-only`),
+/// the cashier on it already (refused at once without `--if-absent`), the key file there, a
+/// key without its certificate (fetched from the CA — not in a dry run), the key opening with
+/// the service's loader and valid now, its certificate issued to this cashier, with
+/// `--if-absent` the cashier's present key compared —
+/// then, unless dry, THE registration, [`register_operator`] (the admin page's too). Before the
+/// registration nothing is written but a certificate fetched from the CA (saved beside the key,
+/// as `register_operator` saves it); a dry run writes nothing at all and asks no CA.
+#[allow(clippy::too_many_arguments)]
+pub async fn add_operator_outcome(
+    pool_main: &SqlitePool,
+    pool_secure: &SqlitePool,
+    provider: &dyn crate::crypto::CryptoProvider,
+    loader: &dyn crate::runtime::bindings::OperatorKeyLoader,
+    input: AddOperatorInput,
+    now: chrono::DateTime<chrono::Utc>,
+    actor: Option<&str>,
+    options: AddOperatorOptions,
+) -> OperatorOutcome {
+    use crate::crypto::key_file::{self, CertificateSource};
+    use crate::db::repositories::{fiscal_number_config, operators};
+    use crate::runtime::bindings::KeyLoadFailure;
+
+    if let Err(e) = check_operator_input(&input) {
+        return OperatorOutcome::InvalidInput(e);
+    }
+    let register = match fiscal_number_config::get(pool_main, &input.fiscal_number).await {
+        Err(e) => {
+            return OperatorOutcome::Failed(AdminError::Infrastructure(format!(
+                "read fiscal_number_config: {e}"
+            )))
+        }
+        Ok(None) => return OperatorOutcome::RegisterUnknown,
+        Ok(Some(register)) => register,
+    };
+    if options.test_register_only
+        && register.fiscal_mode != crate::db::models::enums::FiscalMode::Test
+    {
+        return OperatorOutcome::RegisterNotTest;
+    }
+    let existing = match operators::find_active_operator(
+        pool_secure,
+        &input.fiscal_number,
+        &input.operator_id,
+    )
+    .await
+    {
+        Err(e) => {
+            return OperatorOutcome::Failed(AdminError::Infrastructure(format!(
+                "active-cashier pre-flight: {e}"
+            )))
+        }
+        Ok(existing) => existing,
+    };
+    if existing.is_some() && !options.if_absent {
+        return OperatorOutcome::AlreadyRegistered;
+    }
+    if !Path::new(&input.key_path).is_file() {
+        return OperatorOutcome::KeyFileMissing;
+    }
+
+    // A key-only container: its certificate comes from the CA — not in a dry run.
+    let opened = std::fs::read(&input.key_path).ok().and_then(|data| {
+        let password = std::str::from_utf8(&input.password).ok()?;
+        key_file::open(Path::new(&input.key_path), &data, password).ok()
+    });
+    let without_certificate = opened
+        .as_ref()
+        .is_some_and(|o| matches!(o.certificate, CertificateSource::Missing { .. }));
+    let mut certificate_saved_to = None;
+    if without_certificate && options.dry_run {
+        return if existing.is_some() {
+            OperatorOutcome::AlreadyRegistered
+        } else {
+            OperatorOutcome::WouldRegister {
+                valid_to: None,
+                certificate_from_ca: true,
+            }
+        };
+    }
+    if without_certificate {
+        match fetch_missing_operator_certificate(pool_main, provider, opened).await {
+            Ok(saved) => certificate_saved_to = saved,
+            Err(e) => {
+                let why = match e {
+                    AdminError::Infrastructure(why) => why,
+                    other => other.to_string(),
+                };
+                return OperatorOutcome::NoCertificate(why);
+            }
+        }
+    } else {
+        drop(opened);
+    }
+
+    // No operator without a key: it opens with the loader the service uses, valid now.
+    let (cert, valid_to) = match open_operator_key(
+        loader,
+        &input.operator_id,
+        &input.key_path,
+        &input.password,
+        now,
+    )
+    .await
+    {
+        Ok(ctx) => (ctx.session.cert_der().to_vec(), ctx.session.cert_valid_to()),
+        Err(KeyRefusal::NotUsable(KeyLoadFailure::FileNotFound(_))) => {
+            return OperatorOutcome::KeyFileMissing
+        }
+        Err(KeyRefusal::NotUsable(e)) => {
+            return OperatorOutcome::KeyDoesNotOpen { reason: e.reason() }
+        }
+        Err(KeyRefusal::Expired { valid_to }) => {
+            return OperatorOutcome::CertificateExpired { valid_to }
+        }
+    };
+    // Whose key: where the certificate names its holder, he is this cashier (the shared check
+    // `register_operator` makes too — made here as well so a dry run and `--if-absent` say it).
+    if let Err(another) = crate::cashier_keys::key_holder_is_cashier(&cert, &input.operator_id) {
+        return OperatorOutcome::KeyOfAnotherPerson {
+            holder_last4: another.holder_last4(),
+            cashier_last4: another.cashier_last4(),
+        };
+    }
+    if let Some(existing) = existing {
+        return if holds_key(loader, &input.operator_id, &existing, &cert).await {
+            OperatorOutcome::AlreadySameKey { valid_to }
+        } else {
+            OperatorOutcome::AlreadyOtherKey
+        };
+    }
+    if options.dry_run {
+        return OperatorOutcome::WouldRegister {
+            valid_to,
+            certificate_from_ca: false,
+        };
+    }
+    match register_operator(pool_main, pool_secure, provider, loader, input, now, actor).await {
+        Ok(key) => OperatorOutcome::Registered {
+            valid_to: key.valid_to,
+            certificate_saved_to: certificate_saved_to.or(key.fetched_certificate),
+        },
+        Err(e) => OperatorOutcome::Failed(e.into()),
+    }
 }
 
 /// W2 — register a new cashier (operator) bound to a fiscal_number.
@@ -2031,13 +2457,8 @@ pub async fn add_operator(
     add_operator_by(pool_main, pool_secure, input, None).await
 }
 
-/// [`add_operator`], its audit rows marked as made by `actor`.
-pub async fn add_operator_by(
-    pool_main: &SqlitePool,
-    pool_secure: &SqlitePool,
-    input: AddOperatorInput,
-    actor: Option<&str>,
-) -> Result<(), AdminError> {
+/// The arguments and the password of a registration: none of them empty.
+fn check_operator_input(input: &AddOperatorInput) -> Result<(), AdminError> {
     if input.operator_id.trim().is_empty() {
         return Err(AdminError::EmptyArgument("inn"));
     }
@@ -2053,6 +2474,17 @@ pub async fn add_operator_by(
     if input.password.is_empty() || input.password.iter().all(|b| b.is_ascii_whitespace()) {
         return Err(AdminError::EmptyPassword);
     }
+    Ok(())
+}
+
+/// [`add_operator`], its audit rows marked as made by `actor`.
+pub async fn add_operator_by(
+    pool_main: &SqlitePool,
+    pool_secure: &SqlitePool,
+    input: AddOperatorInput,
+    actor: Option<&str>,
+) -> Result<(), AdminError> {
+    check_operator_input(&input)?;
 
     // Cross-DB FK pre-check: refuse to register an operator whose FN
     // is not in fiscal_number_config.  This is the CLI-side mirror of
@@ -2794,6 +3226,147 @@ pub async fn run_add_operator(
     pool_secure.close().await;
     pool_main.close().await;
     Ok(())
+}
+
+/// `prro admin add-operator` with `--dry-run`, `--if-absent`, `--test-register-only` or
+/// `--outcome-codes` ([`add_operator_outcome`]). The password as for the plain command (a
+/// terminal: twice; otherwise one line of stdin). Prints for a person what the plain command
+/// prints (the success line on stdout, the refusal on stderr); with `outcome_codes` the FIRST
+/// line it prints on stdout is [`OperatorOutcome::token_line`] and the exit code is
+/// [`OperatorOutcome::exit_code`], otherwise 0 for a success and the refusal's own code.
+/// Returns the exit code.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_add_operator_outcome(
+    config_path: &Path,
+    operator_id: String,
+    name: String,
+    key_path: String,
+    fiscal_number: String,
+    options: AddOperatorOptions,
+    outcome_codes: bool,
+) -> i32 {
+    use std::io::IsTerminal;
+
+    let finish = |outcome: OperatorOutcome, beside_service: bool| -> i32 {
+        if outcome_codes {
+            println!("{}", outcome.token_line(beside_service));
+        }
+        let code = outcome.exit_code();
+        match &outcome {
+            OperatorOutcome::Registered {
+                valid_to,
+                certificate_saved_to,
+            } => {
+                println!("ADMIN_OPERATOR_REGISTERED OK fiscal_number={fiscal_number}");
+                if let Some(saved) = certificate_saved_to {
+                    eprintln!(
+                        "the key file carries no certificate; fetched it from the CA and saved it \
+                         to {}",
+                        saved.display()
+                    );
+                }
+                if let Some(valid_to) = valid_to {
+                    eprintln!(
+                        "key opened; certificate valid until {}",
+                        valid_to.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+                    );
+                }
+            }
+            OperatorOutcome::WouldRegister {
+                valid_to,
+                certificate_from_ca,
+            } => {
+                println!(
+                    "ADMIN_OPERATOR_WOULD_REGISTER OK fiscal_number={fiscal_number} (dry run: \
+                     nothing was written)"
+                );
+                if *certificate_from_ca {
+                    eprintln!(
+                        "the key file carries no certificate: the real run fetches it from the CA \
+                         and checks the key's validity and holder then"
+                    );
+                }
+                if let Some(valid_to) = valid_to {
+                    eprintln!(
+                        "key opened; certificate valid until {}",
+                        valid_to.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+                    );
+                }
+            }
+            OperatorOutcome::AlreadySameKey { .. } => println!(
+                "ADMIN_OPERATOR_ALREADY_REGISTERED OK fiscal_number={fiscal_number} (with this \
+                 key; nothing was changed)"
+            ),
+            _ => {}
+        }
+        match outcome.refusal(&fiscal_number) {
+            None => code,
+            Some(err) => {
+                eprintln!("prro admin add-operator: {err}");
+                if outcome_codes {
+                    code
+                } else {
+                    err.exit_code()
+                }
+            }
+        }
+    };
+
+    let cfg = std::fs::read_to_string(config_path)
+        .map_err(|e| AdminError::Infrastructure(format!("read config: {e}")))
+        .and_then(|text| {
+            crate::config::AppConfig::from_toml(&text)
+                .map_err(|e| AdminError::Infrastructure(format!("parse config: {e}")))
+        });
+    let cfg = match cfg {
+        Ok(cfg) => cfg,
+        Err(e) => return finish(OperatorOutcome::Failed(e), false),
+    };
+    let pools = match open_for_settings(&cfg).await {
+        Ok(pools) => pools,
+        Err(e) => return finish(OperatorOutcome::Failed(e), false),
+    };
+    if pools.beside_service {
+        eprintln!(
+            "the gateway is running: the cashier is added beside it, and it picks the change up \
+             by itself within a few seconds"
+        );
+    }
+    let is_tty = std::io::stdin().is_terminal();
+    let mut prompter = if is_tty {
+        StdinPasswordPrompter::tty()
+    } else {
+        StdinPasswordPrompter::stdin_pipe()
+    };
+    let outcome = match acquire_password(&mut prompter, is_tty) {
+        Err(e @ (AdminError::EmptyPassword | AdminError::PasswordMismatch)) => {
+            OperatorOutcome::InvalidInput(e)
+        }
+        Err(e) => OperatorOutcome::Failed(e),
+        Ok(password) => {
+            add_operator_outcome(
+                &pools.main,
+                &pools.secure,
+                &crate::crypto::InProcessProvider::new(),
+                &crate::runtime::key_loader::JksOperatorKeyLoader,
+                AddOperatorInput {
+                    operator_id,
+                    name,
+                    key_path,
+                    fiscal_number: fiscal_number.clone(),
+                    password,
+                },
+                chrono::Utc::now(),
+                None,
+                options,
+            )
+            .await
+        }
+    };
+    let beside_service = pools.beside_service;
+    pools.secure.close().await;
+    pools.main.close().await;
+    finish(outcome, beside_service)
 }
 
 /// For an operator key that was just opened and has no certificate — neither in its

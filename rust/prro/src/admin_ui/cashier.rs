@@ -261,6 +261,14 @@ fn admin_error_text(e: &AdminError) -> String {
         AdminError::DuplicateActiveCashier(_) => {
             "Цей касир (ІПН) уже зареєстрований на цій касі.".to_string()
         }
+        AdminError::OperatorKeyOfAnotherPerson {
+            holder_last4,
+            cashier_last4,
+        } => format!(
+            "Сертифікат ключа видано іншій особі (податковий номер …{holder_last4}), а не цьому \
+             касиру (…{cashier_last4}) — касира не додано. Додайте касира під податковим номером \
+             власника сертифіката або візьміть власний ключ цього касира."
+        ),
         AdminError::Infrastructure(detail) => {
             tracing::error!(target: "prro::admin_ui", error = %detail, "adding a cashier failed");
             if detail.contains("could not be fetched from the CA") {

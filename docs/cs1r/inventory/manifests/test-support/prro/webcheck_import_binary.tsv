@@ -1,3 +1,0 @@
-test-support	prro	prro::webcheck_import_binary	admin_ui_write_common::sha1_known_answers	false
-test-support	prro	prro::webcheck_import_binary	the_binary_imports_and_its_output_and_log_carry_no_password_and_no_full_tax_number	false
-test-support	prro	prro::webcheck_import_binary	the_binary_refuses_a_missing_database_by_its_register_without_listing_the_folder	false

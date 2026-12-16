@@ -1,0 +1,8 @@
+# CS-1R R1.2 — the packages OUTSIDE the rust/ workspace a supersession registry row may name as
+# the home of a replacement test (`<package folder>@<binary-id>` in repl_module). One folder per
+# line, repo-relative, exactly; no pattern. The gate lists such a package's tests itself
+# (`cargo nextest list` in the folder) and requires the replacement there.
+#
+# windows/webcheck-import — the WebCheck cashier import, moved out of the gateway core by the
+# owner's ruling of 2026-12-15 (another program's migration is a separate tool).
+windows/webcheck-import
