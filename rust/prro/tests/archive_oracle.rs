@@ -27,6 +27,7 @@ use sqlx::SqlitePool;
 use archive_common::attached_crypto::attached_signing_ctx;
 use common::{ack, StubDpsChannel};
 use prro::app::App;
+use prro::archive::cli::import_command;
 use prro::archive::import::{import, Anchor, ImportOptions, Outcome};
 use prro::archive::own_history::{
     kind_of, ledger_documents, own_history_header, record_from_ledger, LedgerDocument, Mapped,
@@ -48,6 +49,7 @@ use prro::services::reconciliation::runtime::RuntimeView;
 use prro::services::write_path::stage_sign::SigningContext;
 use prro::transports::dps::channel::DpsChannel;
 use prro::transports::dps::dto::{CheckAck, CheckSignBlob};
+use prro::transports::dps::error::{AuthorizationKind, DpsError};
 use prro::ScheduledDrainOutcome;
 use prro_archive_contract::{AnswerKind, Kind, Record, Status, Writer};
 
@@ -164,8 +166,10 @@ async fn tables(pool: &SqlitePool) -> BTreeMap<String, Vec<String>> {
     out
 }
 
-/// A test run of the register: online open and sale, an offline session drained, a Z.
-async fn issue_a_day(app: &App) {
+/// A test run of the register: online open and sale, an offline session drained, a Z — and,
+/// when `refused_sale`, a second online sale the tax service refuses (signed, never issued: a
+/// `REJECTED` row the export maps to VOIDED).
+async fn issue_a_day(app: &App, refused_sale: bool) {
     let fn_config = fn_cfg::NewFnConfig {
         fiscal_number: FN.into(),
         tax_number: "12345678".into(),
@@ -194,8 +198,19 @@ async fn issue_a_day(app: &App) {
     .await
     .unwrap();
     let sfns = ["DPS-OR-OPEN", "DPS-OR-SELL", "DPS-OR-Z"];
+    let mut sends: Vec<Result<CheckAck, DpsError>> = sfns.iter().map(|s| Ok(ack(s))).collect();
+    if refused_sale {
+        sends.insert(
+            2,
+            Err(DpsError::Authorization {
+                code: -1,
+                kind: AuthorizationKind::DocumentReject,
+                message: "invented refusal".into(),
+            }),
+        );
+    }
     let dps: Arc<dyn DpsChannel> = Arc::new(
-        StubDpsChannel::with_queue(sfns.iter().map(|s| Ok(ack(s))).collect())
+        StubDpsChannel::with_queue(sends)
             .with_last_chk_queue(sfns.iter().map(|s| Ok(kvt1(s))).collect()),
     );
     let registry = BindingsRegistry::build_from_db(app.db_secure(), app.db(), dps, &AttachedLoader)
@@ -233,6 +248,20 @@ async fn issue_a_day(app: &App) {
     )
     .await;
     assert_eq!(sell.document_state, DocState::Ack);
+    if refused_sale {
+        let row = match inbox::insert(
+            app.db(),
+            &entry("SELL", SELL_PAYLOAD, "or-refused", Some(TOTAL_KOP)),
+        )
+        .await
+        .unwrap()
+        {
+            InboxInsertOutcome::Created(row) => row,
+            other => panic!("expected a fresh Created inbox row, got {other:?}"),
+        };
+        let refused = wp.fiscalize(&row).await;
+        assert!(refused.is_err(), "the tax service refuses it: {refused:?}");
+    }
 
     prro::admin::go_offline(app.db(), FN, "net drop")
         .await
@@ -298,12 +327,12 @@ fn export_file(dir: &Path, records: &[Record]) -> std::path::PathBuf {
 }
 
 /// The register's ledger, booted and issued, and its documents as exchange records.
-async fn own_history(dir: &Path) -> (App, Vec<Record>) {
+async fn own_history(dir: &Path, refused_sale: bool) -> (App, Vec<Record>) {
     let db_path = dir.join("oracle.db");
     let cfg =
         AppConfig::from_toml(&cfg_toml(&db_path.display().to_string().replace('\\', "/"))).unwrap();
     let app = App::boot(cfg).await.unwrap();
-    issue_a_day(&app).await;
+    issue_a_day(&app, refused_sale).await;
     let records = ledger_documents(app.db(), FN)
         .await
         .unwrap()
@@ -322,7 +351,7 @@ async fn own_history(dir: &Path) -> (App, Vec<Record>) {
 #[tokio::test]
 async fn a_file_ending_in_our_document_but_carrying_a_foreign_one_is_refused() {
     let dir = tempfile::tempdir().unwrap();
-    let (app, mut records) = own_history(dir.path()).await;
+    let (app, mut records) = own_history(dir.path(), false).await;
     let mut foreign = archive_common::ChainBuilder::new(FN, None);
     foreign.shift_open("2026-07-07T09:00:00");
     records[0] = foreign.records.remove(0);
@@ -340,6 +369,93 @@ async fn a_file_ending_in_our_document_but_carrying_a_foreign_one_is_refused() {
     assert!(!archive.exists(), "nothing archived");
 }
 
+/// The configuration the commands read: the oracle's database, the backups beside it (the
+/// archive is the default, `oracle-archive.db`).
+fn command_config(dir: &Path) -> std::path::PathBuf {
+    let p = |p: &Path| p.display().to_string().replace('\\', "/");
+    let toml = format!(
+        "{}\n[backup]\ndir = \"{}\"\n",
+        cfg_toml(&p(&dir.join("oracle.db"))),
+        p(&dir.join("backups"))
+    );
+    let path = dir.join("oracle.toml");
+    std::fs::write(&path, toml).unwrap();
+    path
+}
+
+/// Under the "ledger" anchor a VOIDED record is a document too: one that is not in this
+/// gateway's ledger as a document it voided is refused like a foreign issued one.
+#[tokio::test]
+async fn a_file_ending_in_our_document_with_a_foreign_voided_record_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_app, mut records) = own_history(dir.path(), false).await;
+    // Another program's voided sale of this register, beside the chain.
+    let mut foreign =
+        archive_common::ChainBuilder::new(FN, Some(archive_common::hash_of(&records[1])));
+    let at = records[1].issued_at.clone();
+    foreign.voided_sale(&at, 999);
+    records.insert(2, foreign.records.remove(0));
+    let file = export_file(dir.path(), &records);
+
+    let out = import_command(&command_config(dir.path()), &file, false).await;
+    assert_eq!(out.code, 64, "{:#?}", out.lines);
+    let last = out.lines.last().unwrap();
+    assert!(
+        last.starts_with("result: REFUSED ANCHOR_MISMATCH at line 4: ")
+            && last.contains("a voided record that is not in this gateway's ledger"),
+        "{:#?}",
+        out.lines
+    );
+    assert!(
+        !dir.path().join("oracle-archive.db").exists(),
+        "nothing archived"
+    );
+}
+
+/// The own-history file with a real voided row — a sale the tax service refused, signed and
+/// never issued — is anchored to the ledger and imported whole, the row as VOIDED.
+#[tokio::test]
+async fn the_own_history_with_its_voided_rows_is_imported() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_app, records) = own_history(dir.path(), true).await;
+    let voided: Vec<&Record> = records
+        .iter()
+        .filter(|r| r.status == Status::Voided)
+        .collect();
+    assert_eq!(voided.len(), 1, "the refused sale");
+    let file = export_file(dir.path(), &records);
+
+    let out = import_command(&command_config(dir.path()), &file, false).await;
+    assert_eq!(out.code, 0, "{:#?}", out.lines);
+    assert!(
+        out.lines
+            .iter()
+            .any(|l| l == "anchor: anchored — the tip is a document this gateway issued"),
+        "{:#?}",
+        out.lines
+    );
+    let imported = format!(
+        "result: IMPORTED — run 1, {} documents added",
+        records.len()
+    );
+    assert!(out.lines.contains(&imported), "{:#?}", out.lines);
+    let ReadOpen::Open { pool, .. } =
+        store::open_for_reading(&dir.path().join("oracle-archive.db"))
+            .await
+            .unwrap()
+    else {
+        panic!("the archive exists");
+    };
+    let status: String =
+        sqlx::query_scalar("SELECT status FROM archive_documents WHERE content_sha256 = ?")
+            .bind(&archive_common::hash_of(voided[0])[..])
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    pool.close().await;
+    assert_eq!(status, "VOIDED");
+}
+
 #[tokio::test]
 async fn the_archive_holds_exactly_what_the_ledger_issued() {
     let dir = tempfile::tempdir().unwrap();
@@ -347,7 +463,7 @@ async fn the_archive_holds_exactly_what_the_ledger_issued() {
     let cfg =
         AppConfig::from_toml(&cfg_toml(&db_path.display().to_string().replace('\\', "/"))).unwrap();
     let app = App::boot(cfg).await.unwrap();
-    issue_a_day(&app).await;
+    issue_a_day(&app, false).await;
     prro::db::invariant_scan::assert_clean(app.db()).await;
     let before = tables(app.db()).await;
 

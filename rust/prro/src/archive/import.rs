@@ -11,9 +11,10 @@
 //! 3. the anchor, from the MAIN database (read only): the file's tip must be the seed an
 //!    adoption of the register on this gateway took (`chain_seed_transitions`, source
 //!    `ADOPTED` — any of them, a register may be adopted again), or a document this gateway
-//!    issued — and then EVERY issued record of the file must be one, with the identical
-//!    content hash (else REFUSED, `ANCHOR_MISMATCH`: a file ending in our document cannot
-//!    carry a foreign one past the adoption anchor); when this gateway holds an adoption
+//!    issued — and then EVERY record of the file must be one of its ledger, with the identical
+//!    content hash: an issued record one it issued, a voided record one it voided (else
+//!    REFUSED, `ANCHOR_MISMATCH`: a file ending in our document cannot carry a foreign one
+//!    past the adoption anchor); when this gateway holds an adoption
 //!    record and the tip is neither, REFUSED (`ANCHOR_MISMATCH`); with no adoption record here
 //!    it is reported "not anchored";
 //! 4. a dry run stops here: it reported everything and wrote nothing;
@@ -223,9 +224,18 @@ fn file_sha256(path: &Path) -> Result<[u8; 32], Refusal> {
 }
 
 /// A record as pass 1 checked it — every field the archive stores comes from it — so pass 2
-/// writes only what was checked.
-fn record_digest(record: &prro_archive_contract::Record) -> [u8; 32] {
-    Sha256::digest(serde_json::to_vec(record).unwrap_or_default()).into()
+/// writes only what was checked. Fails closed: a record that cannot be digested is refused
+/// (`RECORD_INVALID` at its line), never given a default digest that would compare equal.
+// Unreachable: Record's derived Serialize has strings, ints, bools, unit enums, a string-keyed Value.
+fn record_digest(line: u64, record: &prro_archive_contract::Record) -> Result<[u8; 32], Refusal> {
+    let bytes = serde_json::to_vec(record).map_err(|e| {
+        Refusal::at(
+            "RECORD_INVALID",
+            line,
+            format!("the record cannot be digested: {e}"),
+        )
+    })?;
+    Ok(Sha256::digest(bytes).into())
 }
 
 fn main_db(e: sqlx::Error) -> Refusal {
@@ -237,18 +247,22 @@ fn archive_db(e: impl std::fmt::Display) -> Refusal {
 }
 
 /// The anchor of the file's `tip` (module docs, step 3). `issued` — every record of the file
-/// that is not voided (its content hash and line). `main` is `None` when there is no main
-/// database to read (a dry run on a gateway that never started).
+/// that is not voided, `voided` — every voided one (each its content hash and line). `main`
+/// is `None` when there is no main database to read (a dry run on a gateway that never
+/// started).
 ///
-/// The "ledger" anchor takes no header field on trust: it holds only when EVERY issued record
-/// of the file is a document this gateway issued, with the identical content hash — a file
-/// whose newest document is one of ours but that carries anything else is refused, so it can
-/// never carry a foreign document past the adoption anchor.
+/// The "ledger" anchor takes no header field on trust: it holds only when EVERY record of the
+/// file is a document of this register in this gateway's ledger, with the identical content
+/// hash — an issued record one this gateway issued, a voided record one the own-history export
+/// maps to VOIDED (`own_history::ledger_status`: signed and never issued, or issued offline and
+/// refused by the tax service). A file whose newest document is one of ours but that carries
+/// anything else is refused, so it can never carry a foreign document past the adoption anchor.
 pub async fn anchor(
     main: Option<&SqlitePool>,
     register_fn: &str,
     tip: Option<[u8; 32]>,
     issued: &[([u8; 32], u64)],
+    voided: &[([u8; 32], u64)],
 ) -> Result<Anchor, Refusal> {
     let Some(tip) = tip else {
         return Ok(Anchor::NoTip);
@@ -270,8 +284,8 @@ pub async fn anchor(
             adopted_at: at.clone(),
         });
     }
-    // The register's issued documents in this gateway's ledger, by content hash: (state,
-    // offline ordinal, server number, hash).
+    // The register's documents in this gateway's ledger, by content hash: (state, offline
+    // ordinal, server number, hash) — the issued ones, and the ones the export maps to VOIDED.
     type LedgerRow = (String, Option<i64>, Option<String>, Vec<u8>);
     let ledger: Vec<LedgerRow> = sqlx::query_as(
         "SELECT state, offline_fiscal_no, server_fiscal_no, unsigned_xml_sha256 \
@@ -281,13 +295,19 @@ pub async fn anchor(
     .fetch_all(main)
     .await
     .map_err(main_db)?;
-    let ours: HashSet<Vec<u8>> = ledger
-        .into_iter()
-        .filter(|(state, offline, server, _)| {
-            crate::db::repositories::fiscal_documents::is_issued(state, *offline, server.as_deref())
-        })
-        .map(|(_, _, _, hash)| hash)
-        .collect();
+    let mut ours: HashSet<Vec<u8>> = HashSet::new();
+    let mut ours_voided: HashSet<Vec<u8>> = HashSet::new();
+    for (state, offline, server, hash) in ledger {
+        if crate::db::repositories::fiscal_documents::is_issued(&state, offline, server.as_deref())
+        {
+            ours.insert(hash.clone());
+        }
+        if super::own_history::ledger_status(&state, offline, server.as_deref())
+            == Ok(Status::Voided)
+        {
+            ours_voided.insert(hash);
+        }
+    }
     if ours.contains(&tip[..]) {
         if let Some((hash, line)) = issued.iter().find(|(hash, _)| !ours.contains(&hash[..])) {
             return Err(Refusal::at(
@@ -297,6 +317,21 @@ pub async fn anchor(
                     "the file's newest document is one this gateway issued, but this one ({}) \
                      is not a document of its ledger: a file that ends in this gateway's own \
                      document must carry only its own documents",
+                    hex_lower(hash)
+                ),
+            ));
+        }
+        if let Some((hash, line)) = voided
+            .iter()
+            .find(|(hash, _)| !ours_voided.contains(&hash[..]))
+        {
+            return Err(Refusal::at(
+                "ANCHOR_MISMATCH",
+                *line,
+                format!(
+                    "the file's newest document is one this gateway issued, but this is a \
+                     voided record that is not in this gateway's ledger ({}): a file that ends \
+                     in this gateway's own document must carry only its own documents",
                     hex_lower(hash)
                 ),
             ));
@@ -411,7 +446,7 @@ async fn run(
             issued_offline += 1;
         }
         unchecked_claims += u64::from(v.unchecked_claims);
-        digests.push(record_digest(&v.record));
+        digests.push(record_digest(v.line, &v.record)?);
         links.push(Link {
             line: v.line,
             hash: v.content_sha256,
@@ -509,12 +544,20 @@ async fn run(
     }
 
     // 3. The anchor.
-    let issued_records: Vec<([u8; 32], u64)> = links
-        .iter()
-        .filter(|l| !l.voided)
-        .map(|l| (l.hash, l.line))
-        .collect();
-    let anchor = anchor(main, &header.register_fn, chain.tip, &issued_records).await?;
+    let (voided_links, issued_links): (Vec<&Link>, Vec<&Link>) =
+        links.iter().partition(|l| l.voided);
+    let issued_records: Vec<([u8; 32], u64)> =
+        issued_links.iter().map(|l| (l.hash, l.line)).collect();
+    let voided_records: Vec<([u8; 32], u64)> =
+        voided_links.iter().map(|l| (l.hash, l.line)).collect();
+    let anchor = anchor(
+        main,
+        &header.register_fn,
+        chain.tip,
+        &issued_records,
+        &voided_records,
+    )
+    .await?;
     let to_add = keys.len() as u64 - already.len() as u64;
     report.plan = Some(Plan {
         file_name: file_name.clone(),
@@ -625,7 +668,7 @@ async fn write(
             };
             // The record exactly as pass 1 checked it (its content, its fiscal number, its
             // status, every other field the archive stores) — else nothing of it is written.
-            if digests.get(index) != Some(&record_digest(&v.record)) {
+            if digests.get(index) != Some(&record_digest(v.line, &v.record)?) {
                 return Err(changed(v.line));
             }
             index += 1;

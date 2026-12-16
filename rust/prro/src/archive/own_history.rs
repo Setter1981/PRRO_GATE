@@ -108,20 +108,21 @@ pub fn kind_of(doc_type: &str) -> Kind {
     }
 }
 
-/// The status of a ledger document, or why it has none (module docs).
-fn status_of(doc: &LedgerDocument) -> Result<Status, Mapped> {
-    let state = doc.state.as_str();
-    let issued = is_issued(
-        state,
-        doc.offline_fiscal_no,
-        doc.server_fiscal_no.as_deref(),
-    );
+/// The status of a ledger document in `state`, or why it has none (module docs) — the one
+/// rule: the export maps by it, and the import's ledger anchor accepts a VOIDED record of a
+/// file ending in this gateway's own document only when its ledger row maps to VOIDED by it.
+pub fn ledger_status(
+    state: &str,
+    offline_fiscal_no: Option<i64>,
+    server_fiscal_no: Option<&str>,
+) -> Result<Status, &'static str> {
+    let issued = is_issued(state, offline_fiscal_no, server_fiscal_no);
     let ruling = state == "REQUIRES_MANUAL_RECONCILIATION";
     if issued {
         if ruling {
-            return Err(Mapped::NotSettled("issued, awaiting a ruling"));
+            return Err("issued, awaiting a ruling");
         }
-        if doc.offline_fiscal_no.is_none() || state == "ACK" {
+        if offline_fiscal_no.is_none() || state == "ACK" {
             return Ok(Status::Issued);
         }
         if state == "REJECTED" {
@@ -133,8 +134,17 @@ fn status_of(doc: &LedgerDocument) -> Result<Status, Mapped> {
         "REJECTED" | "ABORTED" | "CANCELLED" | "REQUIRES_MANUAL_RECONCILIATION" => {
             Ok(Status::Voided)
         }
-        _ => Err(Mapped::NotSettled("in flight")),
+        _ => Err("in flight"),
     }
+}
+
+fn status_of(doc: &LedgerDocument) -> Result<Status, Mapped> {
+    ledger_status(
+        &doc.state,
+        doc.offline_fiscal_no,
+        doc.server_fiscal_no.as_deref(),
+    )
+    .map_err(Mapped::NotSettled)
 }
 
 fn hex32(bytes: &Option<Vec<u8>>) -> Option<String> {
