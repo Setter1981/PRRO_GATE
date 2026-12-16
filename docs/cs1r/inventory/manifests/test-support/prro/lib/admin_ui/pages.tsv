@@ -1,3 +1,5 @@
+test-support	prro	prro	admin_ui::pages::tests::a_lifted_month_is_not_listed_as_needing_attention	false
+test-support	prro	prro	admin_ui::pages::tests::a_month_past_168h_with_the_limit_lifted_does_not_read_as_an_error	false
 test-support	prro	prro	admin_ui::pages::tests::key_badge_thresholds	false
 test-support	prro	prro	admin_ui::pages::tests::looks_like_path_recognises_file_locations_only	false
 test-support	prro	prro	admin_ui::pages::tests::month_tone_thresholds	false
