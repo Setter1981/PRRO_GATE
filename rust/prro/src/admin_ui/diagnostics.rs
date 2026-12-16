@@ -346,14 +346,20 @@ async fn register_lines(
                 }
             }
             out.push(shift_line);
+            // The emergency regime: a lifted limit is said beside its figure.
+            let lifted = |by: Option<&str>| {
+                by.map_or(String::new(), |key| format!(" (ліміт знято: {key})"))
+            };
+            let offline = st.inner.settings.as_ref().map(|set| &set.config.offline);
             out.push(match &s.offline_session {
                 None => "Офлайн-сесія: немає".to_string(),
                 Some(o) => format!(
-                    "Офлайн-сесія: {} ({}), триває {} з {} год",
+                    "Офлайн-сесія: {} ({}), триває {} з {} год{}",
                     offline_session_word(&o.state),
                     o.state,
                     hours_minutes(budgets.session_seconds.unwrap_or(0)),
-                    OFFLINE_SESSION_MAX_SECONDS / 3600
+                    OFFLINE_SESSION_MAX_SECONDS / 3600,
+                    lifted(offline.and_then(|cfg| cfg.session_36h_lifted_by()))
                 ),
             });
             out.push(format!(
@@ -362,9 +368,10 @@ async fn register_lines(
             ));
             out.push(format!("Вільних офлайн-кодів: {}", s.offline_codes_free));
             out.push(format!(
-                "Офлайн за місяць: {} з {} год",
+                "Офлайн за місяць: {} з {} год{}",
                 hours_minutes(s.offline_month_seconds_used),
-                s.offline_month_seconds_limit / 3600
+                s.offline_month_seconds_limit / 3600,
+                lifted(offline.and_then(|cfg| cfg.month_168h_lifted_by()))
             ));
             out.push(format!(
                 "Останній документ, прийнятий ДПС (за нашою базою): {}",

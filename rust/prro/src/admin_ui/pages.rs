@@ -124,6 +124,9 @@ struct RegisterView {
     key: Option<CertInfo>,
     /// A register the start's tip guard blocked on a mismatch (`adopt::readoption`).
     readopt: Option<crate::services::reconciliation::adopt::Readoption>,
+    /// The offline time limits config lifts (the emergency regime): `(36 h, 168 h)`, the key
+    /// that lifts each. Both `None` when enforced — or when this admin page has no settings.
+    lifted: (Option<&'static str>, Option<&'static str>),
 }
 
 /// What is shown of a certificate — public data only.
@@ -202,6 +205,12 @@ async fn register_view(st: &AdminUiState, cfg: FnConfig) -> Result<RegisterView,
     let readopt = crate::services::reconciliation::adopt::readoption(main, &fiscal_number)
         .await
         .map_err(|e| internal_error("adopt-register", &e))?;
+    let lifted = st.inner.settings.as_ref().map_or((None, None), |s| {
+        (
+            s.config.offline.session_36h_lifted_by(),
+            s.config.offline.month_168h_lifted_by(),
+        )
+    });
     Ok(RegisterView {
         cfg,
         status,
@@ -209,6 +218,7 @@ async fn register_view(st: &AdminUiState, cfg: FnConfig) -> Result<RegisterView,
         session_seconds,
         key,
         readopt,
+        lifted,
     })
 }
 
@@ -363,7 +373,7 @@ fn card(
             )
         }
     ));
-    let session_line = match v.session_seconds {
+    let mut session_line = match v.session_seconds {
         Some(secs) => format!(
             "{} з {} год",
             hours_minutes(secs),
@@ -374,20 +384,19 @@ fn card(
             OFFLINE_SESSION_MAX_SECONDS / 3600
         ),
     };
+    if let Some(key) = v.lifted.0 {
+        session_line.push_str(&format!(" — {}", lifted_note(key)));
+    }
     out.push_str(&format!(
         "<dt>Офлайн-сесія</dt><dd>{}</dd>",
         esc(&session_line)
     ));
-    let month_tone = month_tone(s.offline_month_seconds_used);
     out.push_str(&format!(
         "<dt>Офлайн за місяць</dt><dd>{}</dd>",
-        badge(
-            &format!(
-                "{} з {} год",
-                hours_minutes(s.offline_month_seconds_used),
-                s.offline_month_seconds_limit / 3600
-            ),
-            month_tone
+        month_badge(
+            s.offline_month_seconds_used,
+            s.offline_month_seconds_limit,
+            v.lifted.1
         )
     ));
     let key_html = match &v.key {
@@ -418,14 +427,21 @@ fn card(
         ));
     }
     out.push_str("</dl>");
-    if s.attention.is_empty() {
+    // With the 168 h limit lifted, a month past it is not a fault: the month line above says
+    // so, and it is not listed as needing attention here (the status route still lists it).
+    let attention: Vec<&String> = s
+        .attention
+        .iter()
+        .filter(|code| !(v.lifted.1.is_some() && code.as_str() == "OFFLINE_MONTH_LIMIT_REACHED"))
+        .collect();
+    if attention.is_empty() {
         out.push_str(&format!("<p>{}</p>", badge("Усе гаразд", Tone::Ok)));
     } else {
         out.push_str(&format!(
             "<p>{}</p><ul class=\"attn\">",
             badge("Потребує уваги", Tone::Bad)
         ));
-        for code in &s.attention {
+        for code in attention {
             if let (Some(r), "NODE_BLOCKED") = (&v.readopt, code.as_str()) {
                 out.push_str(&format!("<li>{}</li>", readopt_attention(fnum, r)));
                 continue;
@@ -445,6 +461,29 @@ fn card(
     }
     out.push_str("</section>");
     out
+}
+
+/// What a card says beside an offline time limit config lifts (`key` lifts it).
+fn lifted_note(key: &str) -> &'static str {
+    if key == crate::services::offline_regime::REGIME_KEY {
+        "ліміт знято на період воєнного / надзвичайного стану, каса працює, поки є офлайн-коди"
+    } else {
+        "ліміт вимкнено в налаштуваннях шлюзу, каса працює, поки є офлайн-коди"
+    }
+}
+
+/// The monthly offline time as a badge: [`month_tone`] while the limit is enforced; with it
+/// lifted (`lifted_by`), past 168 h is no fault — yellow, and the line says the limit is lifted.
+fn month_badge(used_secs: i64, limit_secs: i64, lifted_by: Option<&str>) -> String {
+    let mut text = format!("{} з {} год", hours_minutes(used_secs), limit_secs / 3600);
+    let mut tone = month_tone(used_secs);
+    if let Some(key) = lifted_by {
+        text.push_str(&format!(" — {}", lifted_note(key)));
+        if tone == Tone::Bad {
+            tone = Tone::Warn;
+        }
+    }
+    badge(&text, tone)
 }
 
 /// The monthly offline time: red at the 168 h limit, yellow from 80 % of it.
@@ -1319,5 +1358,30 @@ mod tests {
         assert_eq!(month_tone(limit * 8 / 10), Tone::Warn);
         assert_eq!(month_tone(limit - 1), Tone::Warn);
         assert_eq!(month_tone(limit), Tone::Bad);
+    }
+
+    /// The emergency regime: a month past 168 h with the limit lifted reads as allowed, not as a
+    /// fault — yellow, with the reason; enforced, it stays red with no such words.
+    #[test]
+    fn a_month_past_168h_with_the_limit_lifted_does_not_read_as_an_error() {
+        let limit = OFFLINE_MONTH_MAX_SECONDS;
+        let enforced = month_badge(limit + 3600, limit, None);
+        assert!(enforced.contains("badge bad"), "{enforced}");
+        assert!(!enforced.contains("знято"), "{enforced}");
+        let lifted = month_badge(limit + 3600, limit, Some("offline.emergency_regime"));
+        assert!(lifted.contains("badge warn"), "{lifted}");
+        assert!(
+            lifted.contains(
+                "з 168 год — ліміт знято на період воєнного / надзвичайного стану, каса \
+                 працює, поки є офлайн-коди"
+            ),
+            "{lifted}"
+        );
+        // Under the limit the tone is what it always was.
+        let calm = month_badge(3600, limit, Some("offline.emergency_regime"));
+        assert!(calm.contains("badge neutral"), "{calm}");
+        let own_key = month_badge(limit, limit, Some("offline.enforce_offline_month_168h"));
+        assert!(own_key.contains("ліміт вимкнено в налаштуваннях шлюзу"), "{own_key}");
+        assert!(own_key.contains("badge warn"), "{own_key}");
     }
 }

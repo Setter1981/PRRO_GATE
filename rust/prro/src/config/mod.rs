@@ -363,12 +363,28 @@ pub struct OfflineCfg {
     /// boundary regardless of this toggle (RULING 3.4).
     #[serde(default = "default_true")]
     pub enforce_shift_24h: bool,
-    /// Enforce the 36h continuous-offline-session limit (INV-09).
-    #[serde(default = "default_true")]
-    pub enforce_offline_session_36h: bool,
-    /// Enforce the 168h cumulative-offline-per-calendar-month limit (INV-10).
-    #[serde(default = "default_true")]
-    pub enforce_offline_month_168h: bool,
+    /// Enforce the 36h continuous-offline-session limit (INV-09). Absent: enforced, unless
+    /// [`emergency_regime`](Self::emergency_regime) lifts it. Read through
+    /// [`OfflineCfg::session_36h_enforced`].
+    #[serde(default)]
+    pub enforce_offline_session_36h: Option<bool>,
+    /// Enforce the 168h cumulative-offline-per-calendar-month limit (INV-10). Absent:
+    /// enforced, unless [`emergency_regime`](Self::emergency_regime) lifts it. Read through
+    /// [`OfflineCfg::month_168h_enforced`].
+    #[serde(default)]
+    pub enforce_offline_month_168h: Option<bool>,
+    /// The emergency regime (owner's ruling 2026-12-16): for the period of martial law, a
+    /// state of emergency or force majeure the law allows offline work and the use of the
+    /// tax service's reserved numbers past 36 h in a row and 168 h a month (Law 265/95-ВР,
+    /// section II, transitional point 13). `true` lifts BOTH limits — the refusal only:
+    /// the time is still counted and shown, and every offline document still needs an
+    /// unused offline code (art. 5; the code checks do not read this). Default `false`.
+    /// With it, an explicit `enforce_offline_session_36h = true` or
+    /// `enforce_offline_month_168h = true` is a contradiction refused at load
+    /// ([`OfflineCfg::refuse_contradictory_limits`]); an explicit `false` beside it only
+    /// repeats it. Without it, a per-limit `false` lifts that limit alone, as before.
+    #[serde(default)]
+    pub emergency_regime: bool,
 
     /// Move a register to OFFLINE by itself when the tax service cannot be reached
     /// (`services::offline_sync::auto_entry`): before a request is served, a connection
@@ -420,8 +436,9 @@ impl Default for OfflineCfg {
         Self {
             return_online_probe_interval_seconds: default_return_online_probe_interval_seconds(),
             enforce_shift_24h: true,
-            enforce_offline_session_36h: true,
-            enforce_offline_month_168h: true,
+            enforce_offline_session_36h: None,
+            enforce_offline_month_168h: None,
+            emergency_regime: false,
             auto_enter_on_unreachable: false,
             auto_enter_probe_attempts: default_auto_enter_probe_attempts(),
             auto_enter_probe_timeout_ms: default_auto_enter_probe_timeout_ms(),
@@ -495,9 +512,87 @@ impl OfflineCfg {
     pub fn enforcement_toggles(&self) -> crate::services::time_budget::EnforcementToggles {
         crate::services::time_budget::EnforcementToggles {
             shift_24h: self.enforce_shift_24h,
-            session_36h: self.enforce_offline_session_36h,
-            month_168h: self.enforce_offline_month_168h,
+            session_36h: self.session_36h_enforced(),
+            month_168h: self.month_168h_enforced(),
         }
+    }
+
+    /// Is the 36 h offline-session limit enforced? Not under the emergency regime, nor when
+    /// `enforce_offline_session_36h = false`.
+    pub fn session_36h_enforced(&self) -> bool {
+        self.session_36h_lifted_by().is_none()
+    }
+
+    /// Is the 168 h monthly offline limit enforced? Not under the emergency regime, nor when
+    /// `enforce_offline_month_168h = false`.
+    pub fn month_168h_enforced(&self) -> bool {
+        self.month_168h_lifted_by().is_none()
+    }
+
+    /// The config key that lifts the 36 h limit, if one does — the regime first.
+    pub fn session_36h_lifted_by(&self) -> Option<&'static str> {
+        lifted_by(
+            self.emergency_regime,
+            self.enforce_offline_session_36h,
+            "offline.enforce_offline_session_36h",
+        )
+    }
+
+    /// The config key that lifts the 168 h limit, if one does — the regime first.
+    pub fn month_168h_lifted_by(&self) -> Option<&'static str> {
+        lifted_by(
+            self.emergency_regime,
+            self.enforce_offline_month_168h,
+            "offline.enforce_offline_month_168h",
+        )
+    }
+
+    /// Which offline time limits config lifts, and by which key (the write path's
+    /// once-per-crossing audit row, `services::offline_regime`).
+    pub fn lifted_limits(&self) -> crate::services::offline_regime::LiftedLimits {
+        crate::services::offline_regime::LiftedLimits {
+            session_36h: self.session_36h_lifted_by(),
+            month_168h: self.month_168h_lifted_by(),
+        }
+    }
+
+    /// Refuse a config that both declares the emergency regime and asks to enforce a limit
+    /// the regime lifts: which one was meant cannot be told, so nothing is guessed.
+    pub fn refuse_contradictory_limits(&self) -> anyhow::Result<()> {
+        if !self.emergency_regime {
+            return Ok(());
+        }
+        for (key, value) in [
+            (
+                "enforce_offline_session_36h",
+                self.enforce_offline_session_36h,
+            ),
+            ("enforce_offline_month_168h", self.enforce_offline_month_168h),
+        ] {
+            if value == Some(true) {
+                anyhow::bail!(
+                    "[offline] emergency_regime = true lifts the 36 h and 168 h offline limits, \
+                     but {key} = true asks to enforce one of them — the two contradict each \
+                     other; remove one of the two lines"
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The key that lifts a limit: the regime, else an explicit per-limit `false`.
+fn lifted_by(
+    regime: bool,
+    per_limit: Option<bool>,
+    per_limit_key: &'static str,
+) -> Option<&'static str> {
+    if regime {
+        Some("offline.emergency_regime")
+    } else if per_limit == Some(false) {
+        Some(per_limit_key)
+    } else {
+        None
     }
 }
 
@@ -982,6 +1077,7 @@ impl AppConfig {
     pub fn from_toml(s: &str) -> anyhow::Result<Self> {
         let cfg: Self = toml::from_str(s)?;
         cfg.updates.refuse_credentials()?;
+        cfg.offline.refuse_contradictory_limits()?;
         Ok(cfg)
     }
 }
@@ -1077,6 +1173,77 @@ mod tests {
             let cfg = AppConfig::from_toml(&with(url)).expect(url);
             assert_eq!(cfg.updates.manifest_url.as_deref(), Some(url));
         }
+    }
+
+    /// The emergency regime (owner's ruling 2026-12-16): `[offline] emergency_regime = true`
+    /// lifts both offline time limits and is named as what lifted them; an explicit `false`
+    /// beside it only repeats it; an explicit `true` beside it is refused at load, naming the
+    /// key. Without it the per-limit keys work alone, as before; nothing given = both enforced.
+    #[test]
+    fn the_emergency_regime_lifts_both_offline_limits_and_a_contradiction_is_refused() {
+        let with = |offline: &str| {
+            format!(
+                "app_name = \"prro\"\nversion = \"0.1.0\"\n\n[database]\ndb_path = \"var/m.db\"\n\
+                 secure_db_path = \"var/s.db\"\n\n[admin_ui]\nenabled = false\n\
+                 listen = \"127.0.0.1:0\"\n\n[offline]\n{offline}\n"
+            )
+        };
+        let load = |offline: &str| AppConfig::from_toml(&with(offline)).map(|c| c.offline);
+
+        // Nothing given: both enforced, nothing lifted.
+        let o = load("").unwrap();
+        assert!(o.session_36h_enforced() && o.month_168h_enforced());
+        assert_eq!(o.lifted_limits(), Default::default());
+        let t = o.enforcement_toggles();
+        assert!(t.shift_24h && t.session_36h && t.month_168h);
+
+        // The regime: both lifted, by the regime's key; the 24 h shift limit untouched.
+        for offline in [
+            "emergency_regime = true",
+            "emergency_regime = true\nenforce_offline_session_36h = false",
+            "emergency_regime = true\nenforce_offline_month_168h = false",
+        ] {
+            let o = load(offline).expect(offline);
+            assert!(!o.session_36h_enforced() && !o.month_168h_enforced(), "{offline}");
+            assert_eq!(o.session_36h_lifted_by(), Some("offline.emergency_regime"));
+            assert_eq!(o.month_168h_lifted_by(), Some("offline.emergency_regime"));
+            let t = o.enforcement_toggles();
+            assert!(t.shift_24h && !t.session_36h && !t.month_168h, "{offline}");
+        }
+
+        // A contradiction: refused, naming the key that contradicts the regime.
+        for (offline, key) in [
+            (
+                "emergency_regime = true\nenforce_offline_session_36h = true",
+                "enforce_offline_session_36h = true",
+            ),
+            (
+                "emergency_regime = true\nenforce_offline_month_168h = true",
+                "enforce_offline_month_168h = true",
+            ),
+        ] {
+            let e = format!("{:#}", load(offline).expect_err(offline));
+            assert!(e.contains("emergency_regime = true"), "{e}");
+            assert!(e.contains(key), "{e}");
+        }
+
+        // No regime: a per-limit `false` lifts that one alone; `emergency_regime = false`
+        // changes nothing.
+        let o = load("enforce_offline_session_36h = false").unwrap();
+        assert!(!o.session_36h_enforced() && o.month_168h_enforced());
+        assert_eq!(
+            o.session_36h_lifted_by(),
+            Some("offline.enforce_offline_session_36h")
+        );
+        assert_eq!(o.month_168h_lifted_by(), None);
+        let o = load("emergency_regime = false\nenforce_offline_month_168h = false").unwrap();
+        assert!(o.session_36h_enforced() && !o.month_168h_enforced());
+        assert_eq!(
+            o.month_168h_lifted_by(),
+            Some("offline.enforce_offline_month_168h")
+        );
+        let o = load("emergency_regime = false\nenforce_offline_session_36h = true").unwrap();
+        assert!(o.session_36h_enforced() && o.month_168h_enforced());
     }
 
     /// Every address named in a message loses its user-info part — and only that: an `@` past

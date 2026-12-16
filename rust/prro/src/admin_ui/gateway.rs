@@ -84,6 +84,24 @@ fn yes_no(b: bool) -> String {
     }
 }
 
+/// An offline time limit: "так" when enforced; when config lifts it, by what and why — in words.
+pub(super) fn offline_limit(lifted_by: Option<&str>) -> String {
+    use crate::services::offline_regime::{LIFTED_WHY_UA, REGIME_KEY};
+    let Some(key) = lifted_by else {
+        return yes_no(true);
+    };
+    let word = if key == REGIME_KEY {
+        "ні — знято на період воєнного / надзвичайного стану".to_string()
+    } else {
+        format!("ні — знято налаштуванням {} = false", key.trim_start_matches("offline."))
+    };
+    format!(
+        "{}<div class=\"small\">{}</div>",
+        badge(&word, Tone::Warn),
+        esc(LIFTED_WHY_UA)
+    )
+}
+
 fn row(label: &str, value_html: &str) -> String {
     format!("<dt>{}</dt><dd>{value_html}</dd>", esc(label))
 }
@@ -258,12 +276,16 @@ pub(super) async fn page(State(st): State<AdminUiState>, headers: HeaderMap) -> 
     ));
     body.push_str(&row("Ліміт зміни 24 год", &yes_no(o.enforce_shift_24h)));
     body.push_str(&row(
+        "Воєнний / надзвичайний стан (ліміти офлайну 36 і 168 год знято)",
+        &yes_no(o.emergency_regime),
+    ));
+    body.push_str(&row(
         "Ліміт офлайн-сесії 36 год",
-        &yes_no(o.enforce_offline_session_36h),
+        &offline_limit(o.session_36h_lifted_by()),
     ));
     body.push_str(&row(
         "Ліміт офлайну 168 год на місяць",
-        &yes_no(o.enforce_offline_month_168h),
+        &offline_limit(o.month_168h_lifted_by()),
     ));
     body.push_str(
         "</dl><p class=\"small\">Власні числа каси (мінімум і скільки просити) — у \
@@ -485,6 +507,34 @@ mod tests {
             register_address(Some("not an address"), None, fnum, FiscalMode::Prod),
             Err("адресу ДПС не вдається прочитати")
         );
+    }
+
+    /// An offline time limit config lifts says so in words — by the regime or by its own key —
+    /// with the law's reason and that offline codes stay mandatory; an enforced one says "так".
+    #[test]
+    fn a_lifted_offline_limit_says_why_in_words() {
+        use super::offline_limit;
+        let enforced = offline_limit(None);
+        assert!(enforced.contains(">так<"), "{enforced}");
+        assert!(!enforced.contains("знято"), "{enforced}");
+        let regime = offline_limit(Some("offline.emergency_regime"));
+        for words in [
+            "ні — знято на період воєнного / надзвичайного стану",
+            "воєнного, надзвичайного стану або обставин непереборної сили",
+            "довше за 36 год підряд і 168 год на місяць",
+            "розд. II «Прикінцеві положення», п. 13",
+            "Офлайн-коди лишаються обов",
+            "Час офлайну й далі рахується",
+        ] {
+            assert!(regime.contains(words), "{words}: {regime}");
+        }
+        assert!(regime.contains("badge warn"), "{regime}");
+        let own_key = offline_limit(Some("offline.enforce_offline_month_168h"));
+        assert!(
+            own_key.contains("ні — знято налаштуванням enforce_offline_month_168h = false"),
+            "{own_key}"
+        );
+        assert!(own_key.contains("Офлайн-коди лишаються обов"), "{own_key}");
     }
 
     #[test]

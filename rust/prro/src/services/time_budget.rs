@@ -420,6 +420,11 @@ pub struct TimeBudgetGate<'a> {
     /// the session (E11 / E11b — `inline::begin_signer`). `None`: the BEGIN is signed with
     /// the request's own key, as before. Only the production binding sets it.
     pub register_keys: Option<&'a crate::runtime::bindings::OperatorBindings>,
+    /// The offline time limits config lifts (the emergency regime), for the once-per-crossing
+    /// audit row (`offline_regime::record_crossings`). None lifted by default — a gate without
+    /// a policy (`system_gate`) records nothing even though it enforces nothing. Only the
+    /// production binding sets it, from config.
+    pub lifted: crate::services::offline_regime::LiftedLimits,
 }
 
 impl<'a> TimeBudgetGate<'a> {
@@ -429,7 +434,14 @@ impl<'a> TimeBudgetGate<'a> {
             toggles,
             auto_entry: None,
             register_keys: None,
+            lifted: Default::default(),
         }
+    }
+
+    /// The same gate recording the crossings of the limits config lifts (see `lifted`).
+    pub fn with_lifted_limits(mut self, lifted: crate::services::offline_regime::LiftedLimits) -> Self {
+        self.lifted = lifted;
+        self
     }
 
     /// The same gate with the register's loaded keys at hand (see `register_keys`).

@@ -2498,6 +2498,24 @@ async fn enforce_time_budgets(
         );
         return Err(FiscalError::OfflineRefused { request_id, code });
     }
+    // Admitted. A limit config lifts (the emergency regime, owner's ruling 2026-12-16) that this
+    // op is past gets its audit row — once per crossing, derived from the audit log itself. A
+    // write fault → fail-CLOSED like the read above.
+    if let Err(e) = crate::services::offline_regime::record_crossings(
+        pool,
+        gate.clock.now_utc(),
+        fiscal_number,
+        gate.lifted,
+        &budgets,
+    )
+    .await
+    {
+        tracing::error!(error=%e, "enforce_time_budgets: crossing audit failed");
+        return Err(FiscalError::Internal {
+            request_id,
+            code: codes::ACQUIRE_INTERNAL,
+        });
+    }
     Ok(())
 }
 
