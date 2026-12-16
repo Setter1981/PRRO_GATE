@@ -88,24 +88,33 @@ async fn open_sessions(pool: &SqlitePool) -> i64 {
 }
 
 async fn go_offline(stand: &Stand) -> ActionReport {
+    go_offline_with(stand, "drill").await
+}
+
+async fn go_offline_with(stand: &Stand, reason: &str) -> ActionReport {
     run_command(
         &stand.config_path,
         ActionRequest::GoOffline {
             fiscal_number: FN.into(),
-            reason: "drill".into(),
+            reason: reason.into(),
         },
         None,
     )
     .await
 }
 
-/// Which of the two refusals the command line's error names.
+/// Which refusal the command line's error names: the two of this file, or the reason / mode
+/// refusals of `go_offline_by` that come before them.
 fn refused_for(report: &ActionReport) -> &'static str {
     let said = report.stderr.join("\n");
     if said.contains("NO_OFFLINE_CODES") {
         "NO_OFFLINE_CODES"
     } else if said.contains("MONTH_LIMIT_REACHED") {
         "MONTH_LIMIT_REACHED"
+    } else if said.contains("--reason MUST be a non-empty, non-whitespace description") {
+        "EMPTY_REASON"
+    } else if said.contains("expected ONLINE") {
+        "NOT_ONLINE"
     } else {
         "neither"
     }
@@ -160,5 +169,44 @@ async fn with_a_code_the_month_used_up_and_the_limits_lifted_it_goes_offline() {
     assert_eq!(report.exit_code, 0, "{report:?}");
     assert_eq!(mode(&stand.pool).await, "OFFLINE");
     assert_eq!(open_sessions(&stand.pool).await, 1);
+    service.stop().await;
+}
+
+/// The refusals that come before the month check keep their place with the month used up (as
+/// `go_offline_needs_codes.rs` pins them for the codes): an empty reason is refused for the
+/// reason, not for the month — the month check's first operand alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn with_the_month_used_up_an_empty_reason_is_still_refused_for_the_reason() {
+    let stand = stand_with("").await;
+    spend_the_month(&stand.pool).await;
+    seed_one_code(&stand.pool).await;
+    let service = Service::start(&stand, true).await;
+
+    let report = go_offline_with(&stand, "  ").await;
+
+    assert_eq!(report.exit_code, 64, "{report:?}");
+    assert_eq!(refused_for(&report), "EMPTY_REASON", "{report:?}");
+    assert_eq!(mode(&stand.pool).await, "ONLINE", "nothing changed");
+    assert_eq!(open_sessions(&stand.pool).await, 0);
+    service.stop().await;
+}
+
+/// The same for a register that is not ONLINE (already OFFLINE, or in STOP): refused for its
+/// mode, not for the month — the month check's second operand alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn with_the_month_used_up_a_register_not_online_is_still_refused_for_its_mode() {
+    let stand = stand_with("").await;
+    spend_the_month(&stand.pool).await;
+    seed_one_code(&stand.pool).await;
+    let service = Service::start(&stand, true).await;
+
+    for mode_now in ["OFFLINE", "STOP_MODE"] {
+        set_mode(&stand.pool, mode_now).await;
+        let report = go_offline(&stand).await;
+        assert_eq!(report.exit_code, 64, "{mode_now}: {report:?}");
+        assert_eq!(refused_for(&report), "NOT_ONLINE", "{mode_now}: {report:?}");
+        assert_eq!(mode(&stand.pool).await, mode_now, "{mode_now}: nothing changed");
+        assert_eq!(open_sessions(&stand.pool).await, 0, "{mode_now}");
+    }
     service.stop().await;
 }

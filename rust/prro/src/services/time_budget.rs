@@ -867,6 +867,38 @@ mod tests {
         );
     }
 
+    /// A session that starts where the previous one ended leaves no gap — not a gap of zero
+    /// length; nor does a previous session that ended exactly at `now` before a next one that
+    /// starts later (its gap is clamped to nothing).
+    #[test]
+    fn touching_sessions_leave_no_gap() {
+        let iv = |o: &str, c: &str| SessionInterval {
+            opened_at: o.into(),
+            closed_at: Some(c.into()),
+        };
+        let now = t("2026-07-20T00:00:00Z");
+        assert_eq!(
+            gaps_between_sessions(
+                &[
+                    iv("2026-07-10T00:00:00Z", "2026-07-10T10:00:00Z"),
+                    iv("2026-07-10T10:00:00Z", "2026-07-10T12:00:00Z"),
+                ],
+                now
+            ),
+            Vec::<Gap>::new()
+        );
+        assert_eq!(
+            gaps_between_sessions(
+                &[
+                    iv("2026-07-19T00:00:00Z", "2026-07-20T00:00:00Z"),
+                    iv("2026-07-21T00:00:00Z", "2026-07-21T01:00:00Z"),
+                ],
+                now
+            ),
+            Vec::<Gap>::new()
+        );
+    }
+
     #[test]
     fn fixed_clock_advances_deterministically() {
         let c = FixedClock::from_rfc3339("2026-07-10T00:00:00Z");
