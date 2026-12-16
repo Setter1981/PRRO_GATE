@@ -1561,7 +1561,7 @@ pub fn excise_warnings(
         if !settings.allowed && !in_excise_group && looks_excisable {
             kinds.push(ExciseWarningKind::ExciseLookingInOrdinaryGroup);
         }
-        if in_excise_group && !looks_excisable {
+        if in_excise_group && has_uktzed(line) && !looks_excisable {
             kinds.push(ExciseWarningKind::OrdinaryLookingInExciseGroup);
         }
         for kind in kinds {
@@ -1609,7 +1609,7 @@ pub async fn excise_warnings_of(
     for line in &cmd.payload.goods {
         let mut in_excise_group = false;
         for tax_group in [line.tax_group_1, line.tax_group_2] {
-            if tax_group != 0 {
+            if tax_group == 0 {
                 continue;
             }
             if let std::collections::btree_map::Entry::Vacant(slot) = excise_groups.entry(tax_group)

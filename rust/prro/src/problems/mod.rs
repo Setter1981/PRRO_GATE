@@ -564,6 +564,37 @@ mod tests {
         assert_ne!(a, fingerprint(Source::Dps, "X", "1"));
     }
 
+    /// Operator decision 2026-12-16 — the excise warnings: the operator acts; the explanation
+    /// names the code's heading, or says the code has no four digits.
+    #[test]
+    fn an_excise_warning_is_the_operators_and_names_its_code_heading() {
+        use crate::runtime::ingress::convert::ExciseWarningKind;
+        for kind in ExciseWarningKind::ALL {
+            let event = kind.audit_event();
+            assert_eq!(
+                classify(Source::Audit, event, "2208"),
+                ProblemClass::OperatorAction,
+                "{event}"
+            );
+            let named = explain(Source::Audit, event, "2208");
+            assert!(
+                named.starts_with("Попередження, чек видано: рядок «код 2208…»"),
+                "{named}"
+            );
+            let short = explain(Source::Audit, event, "");
+            assert!(
+                short.contains("рядок з кодом УКТ ЗЕД без чотирьох цифр") && !short.contains("«код"),
+                "{short}"
+            );
+        }
+        assert!(explain(
+            Source::Audit,
+            ExciseWarningKind::ExciseLookingInOrdinaryGroup.audit_event(),
+            "2203"
+        )
+        .contains("вино без додавання спирту (код 2204…) продають без ліцензії"));
+    }
+
     #[test]
     fn unknown_is_our_defect() {
         assert_eq!(
