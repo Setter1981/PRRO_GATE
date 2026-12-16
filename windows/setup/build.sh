@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
 # Assemble the parallel-run kit for Windows: the tee DLL, its scripts, the mirror, the
-# Maria-304 tap, the setup.
+# Maria-304 tap, the WebCheck cashier import, the setup.
 #
 #   windows/setup/build.sh [OUT_DIR]          default OUT_DIR: windows/setup/dist
 #
-# Needs: a .NET SDK (the tee DLL; any OS) and Windows builds of the mirror, of the tap and of
-# the gateway. The mirror exe is taken from $MIRROR_EXE when set, the tap exe from $TAP_EXE;
-# otherwise each is built here with `cargo build --release` for x86_64-pc-windows-msvc if
-# that target is installed. The gateway
+# Needs: a .NET SDK (the tee DLL; any OS) and Windows builds of the mirror, of the tap, of the
+# import and of the gateway. The mirror exe is taken from $MIRROR_EXE when set, the tap exe from
+# $TAP_EXE, the import exe from $WEBCHECK_IMPORT_EXE; otherwise each is built here with
+# `cargo build --release` for x86_64-pc-windows-msvc if that target is installed (the import
+# compiles SQLite from C: that needs a C compiler for the target). The gateway
 # exe (prro.exe) is taken from $GATEWAY_EXE, which must be set: it is built on Windows
 # (docs/operations/FIRST_RUN_RUNBOOK.md, 3d).
 #
@@ -44,6 +45,17 @@ if [ -n "${TAP_EXE:-}" ]; then
 else
   (cd "$root/windows/maria304-tap" && cargo build --release --locked --target x86_64-pc-windows-msvc)
   cp "$root/windows/maria304-tap/target/x86_64-pc-windows-msvc/release/maria304-tap.exe" "$kit/"
+fi
+
+# The cashiers of a WebCheck register, through the gateway's `admin add-operator` (the gateway
+# core reads no other program's data). Only the tool itself: its test stand-in
+# (gateway-stand-in.exe) is never put into the kit.
+echo "== webcheck import exe"
+if [ -n "${WEBCHECK_IMPORT_EXE:-}" ]; then
+  cp "$WEBCHECK_IMPORT_EXE" "$kit/prro-webcheck-import.exe"
+else
+  (cd "$root/windows/webcheck-import" && cargo build --release --locked --target x86_64-pc-windows-msvc --bin prro-webcheck-import)
+  cp "$root/windows/webcheck-import/target/x86_64-pc-windows-msvc/release/prro-webcheck-import.exe" "$kit/"
 fi
 
 # Text files: BOM + CRLF for PowerShell 5.1 and Notepad; .cmd files: CRLF, no BOM (cmd.exe

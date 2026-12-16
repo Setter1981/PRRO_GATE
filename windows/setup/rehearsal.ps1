@@ -10,8 +10,9 @@
                    кассиров. Ничего не спрашивает, кроме одного подтверждения: кассы WebCheck —
                    из его settings.ini (повторяются только выбранные), касса шлюза — из файла
                    ответов gateway-answers.json рядом со скриптом, кассиры, ключи и пароли
-                   ключей — из WebCheck через сам шлюз (prro.exe admin
-                   import-webcheck-operators, только для выбранных касс). Без файла ответов —
+                   ключей — из WebCheck отдельной программой комплекта
+                   (prro-webcheck-import.exe, только для выбранных касс), которая заводит их
+                   через шлюз (prro.exe admin add-operator). Без файла ответов —
                    выбор касс и вопросы, как раньше; без WebCheck или со старой сборкой шлюза —
                    кассир и ключ спрашиваются, пароль ключа спрашивает шлюз. Перед записью —
                    сводка и одно подтверждение (Y); -DryRun — только сводка; -Yes — без
@@ -47,7 +48,7 @@
   Logo\ChekFooterSection.ini. Никогда не открывают и не просматривают DB\, Keys\, Lic\, Backup\,
   никогда не читают пароли ключей; в ospus.ini не читается ни одно значение с «pass» в имени.
   Правило и его сторож (Resolve-WebCheckFile) — в rig-webcheck.ps1. Базу WebCheck читает только
-  сам шлюз, только для выбранных касс.
+  prro-webcheck-import.exe, только для выбранных касс; сам шлюз чужих баз не читает.
 #>
 [CmdletBinding()]
 param(
@@ -92,6 +93,9 @@ $Spool = if ($env:PRRO_WEBCHECK_TEE_SPOOL) { $env:PRRO_WEBCHECK_TEE_SPOOL } else
 # PRRO_RIG_GATEWAY_EXE подменяет программу шлюза — только для проверки самого комплекта.
 $GatewayExe = if ($env:PRRO_RIG_GATEWAY_EXE) { $env:PRRO_RIG_GATEWAY_EXE } else { Join-Path $Kit 'prro.exe' }
 $MirrorExe = Join-Path $Kit 'prro-webcheck-mirror.exe'
+# Кассиры из WebCheck: отдельная программа комплекта, заводит их через prro.exe admin add-operator.
+# PRRO_RIG_IMPORT_EXE подменяет её — только для проверки самого комплекта.
+$ImportExe = if ($env:PRRO_RIG_IMPORT_EXE) { $env:PRRO_RIG_IMPORT_EXE } else { Join-Path $Kit 'prro-webcheck-import.exe' }
 $StartupEntry = Join-Path ([Environment]::GetFolderPath('Startup')) 'PrroRehearsal.cmd'
 # Имя службы Windows для шлюза репетиции. PRRO_RIG_SERVICE_NAME — только для проверки комплекта.
 $ServiceName = if ($env:PRRO_RIG_SERVICE_NAME) { $env:PRRO_RIG_SERVICE_NAME } else { 'PrroRehearsalGateway' }
@@ -141,6 +145,15 @@ function Invoke-Gateway([string[]]$arguments) {
 # Запуск программы шлюза в папке $dir с перехватом вывода (UTF-8): { code, lines }. Только для
 # команд без вопросов — вывод показывается после окончания.
 function Invoke-GatewayCaptured([string]$dir, [string[]]$arguments) {
+    return (Invoke-Captured $GatewayExe $dir $arguments)
+}
+
+# То же для программы импорта кассиров из WebCheck.
+function Invoke-ImportCaptured([string]$dir, [string[]]$arguments) {
+    return (Invoke-Captured $ImportExe $dir $arguments)
+}
+
+function Invoke-Captured([string]$exe, [string]$dir, [string[]]$arguments) {
     $ErrorActionPreference = 'Continue'
     $encoding = $null
     try {
@@ -150,7 +163,7 @@ function Invoke-GatewayCaptured([string]$dir, [string[]]$arguments) {
     catch { $encoding = $null }
     Push-Location -LiteralPath $dir
     try {
-        $lines = @(& $GatewayExe @arguments 2>&1 | ForEach-Object { "$_" })
+        $lines = @(& $exe @arguments 2>&1 | ForEach-Object { "$_" })
         return [pscustomobject]@{ code = $LASTEXITCODE; lines = $lines }
     }
     finally {
@@ -204,14 +217,19 @@ function Get-AddFnArguments($r) {
     return $arguments
 }
 
-# Есть ли в этой сборке шлюза команда import-webcheck-operators (в старых — нет).
-function Test-GatewayCanImport {
-    $run = Invoke-GatewayCaptured ([System.IO.Path]::GetTempPath()) @('admin', 'import-webcheck-operators', '--help')
-    return ($run.code -eq 0)
+# Можно ли взять кассиров из WebCheck: есть ли в комплекте prro-webcheck-import.exe и знает ли
+# шлюз `admin add-operator --outcome-codes` (в старых сборках — нет). '' — можно, иначе причина.
+function Get-ImportUnavailable {
+    if (-not (Test-Path -LiteralPath $ImportExe)) { return "в комплекте нет программы $(Split-Path -Leaf $ImportExe)" }
+    $run = Invoke-GatewayCaptured ([System.IO.Path]::GetTempPath()) @('admin', 'add-operator', '--help')
+    if ($run.code -ne 0 -or -not ((@($run.lines) -join "`n").Contains('--outcome-codes'))) {
+        return 'в этой сборке шлюза нет admin add-operator --outcome-codes (старая сборка)'
+    }
+    return ''
 }
 
-# Кого шлюз возьмёт из WebCheck для выбранных касс (--dry-run: имена, последние 4 цифры
-# налоговых номеров, есть ли файл ключа; паролей и полных путей нет). Для этого шлюз во
+# Кого программа импорта возьмёт из WebCheck для выбранных касс (--dry-run: имена, последние 4
+# цифры налоговых номеров, что проверил шлюз; паролей и путей нет). Для этого шлюз во
 # ВРЕМЕННОЙ папке — не в папке данных — заводит пробную базу и кассы; папка сразу удаляется.
 # Возвращает '' (строки — в $r.preview) или причину, почему не вышло.
 function Get-ImportPreview($registers, [string]$webCheckDir) {
@@ -224,15 +242,15 @@ function Get-ImportPreview($registers, [string]$webCheckDir) {
         foreach ($r in @($registers)) {
             $run = Invoke-GatewayCaptured $scratch (Get-AddFnArguments $r)
             if ($run.code -ne 0) { return "шлюз не завёл кассу $($r.gateway_fn) в пробной базе (код $($run.code))" }
-            $run = Invoke-GatewayCaptured $scratch @('admin', 'import-webcheck-operators', '--config', 'prro.toml', '--fn', $r.gateway_fn,
+            $run = Invoke-ImportCaptured $scratch @('--gateway', $GatewayExe, '--config', 'prro.toml', '--fn', $r.gateway_fn,
                 '--webcheck-dir', $webCheckDir, '--webcheck-fn', $r.webcheck_fn, '--dry-run')
             if ($run.code -ne 0) {
                 $why = (@($run.lines) | Select-Object -Last 3) -join ' / '
                 if ($why) { $why = ": $why" }
-                return "шлюз не прочитал кассиров кассы $($r.webcheck_fn) в WebCheck (код $($run.code))$why"
+                return "не прочитаны кассиры кассы $($r.webcheck_fn) в WebCheck (prro-webcheck-import, код $($run.code))$why"
             }
             $r.preview = @($run.lines)
-            if ($r.preview.Count -eq 0) { $r.preview = @('(шлюз не назвал ни одного кассира)') }
+            if ($r.preview.Count -eq 0) { $r.preview = @('(программа импорта не назвала ни одного кассира)') }
         }
         return ''
     }
@@ -470,7 +488,7 @@ switch ($Action) {
         }
         $uniqueness = "Номери кас: кожна каса WebCheck і кожна каса шлюзу - по одному разу, порти різні$(if ($recorded.Count -gt 0) { ', з уже налаштованим на цьому шлюзі не конфліктують' }) - ok."
 
-        # Кассиры: из WebCheck через сам шлюз — только для выбранных касс; не выходит — как раньше.
+        # Кассиры: из WebCheck программой импорта через шлюз — только для выбранных касс; не выходит — как раньше.
         $cashierMode = 'none'
         $cashierReason = ''
         if (-not $SkipOperator) {
@@ -479,13 +497,12 @@ switch ($Action) {
             if ($OperatorInn -or $KeyPath) { $cashierMode = 'ask'; $cashierReason = 'кассир задан параметрами запуска' }
             elseif ($webCheck.problem) { $cashierMode = 'ask'; $cashierReason = 'настройки WebCheck не прочитаны' }
             elseif ($missing.Count -gt 0) { $cashierMode = 'ask'; $cashierReason = "касс $($missing -join ', ') нет в настройках WebCheck" }
-            elseif (-not (Test-GatewayCanImport)) {
-                $cashierMode = 'ask'
-                $cashierReason = 'в этой сборке шлюза нет команды import-webcheck-operators (старая сборка)'
-            }
             else {
-                Write-Host 'Проверка: кого шлюз возьмёт из WebCheck (во временной папке; ничего не записывается)...'
-                $why = Get-ImportPreview $registers $webCheckDir
+                $why = Get-ImportUnavailable
+                if (-not $why) {
+                    Write-Host 'Проверка: кого программа импорта возьмёт из WebCheck (во временной папке; ничего не записывается)...'
+                    $why = Get-ImportPreview $registers $webCheckDir
+                }
                 if ($why) { $cashierMode = 'ask'; $cashierReason = $why }
             }
             if ($cashierMode -eq 'ask') {
@@ -503,7 +520,7 @@ switch ($Action) {
 
         # Одна сводка и одно подтверждение — до того, как что-либо записано.
         $commands = 'prro.exe migrate, admin add-fn --fiscal-mode test'
-        if ($cashierMode -eq 'import') { $commands += ', admin import-webcheck-operators' }
+        if ($cashierMode -eq 'import') { $commands += ', prro-webcheck-import.exe (admin add-operator)' }
         if ($cashierMode -eq 'ask') { $commands += ', admin add-operator' }
         $summary = Get-GatewaySetupSummary $webCheck ([pscustomobject]@{
                 source         = $source
@@ -555,12 +572,12 @@ switch ($Action) {
             if ($cashierMode -eq 'import') {
                 Step "Кассиры кассы $($r.gateway_fn) - из WebCheck (касса $($r.webcheck_fn))"
                 Write-Host 'Касири та ключі — з WebCheck (ті самі, що на бойовій касі); паролі на екран не виводяться.'
-                $run = Invoke-GatewayCaptured $GatewayDir @('admin', 'import-webcheck-operators', '--config', 'prro.toml', '--fn', $r.gateway_fn,
+                $run = Invoke-ImportCaptured $GatewayDir @('--gateway', $GatewayExe, '--config', 'prro.toml', '--fn', $r.gateway_fn,
                     '--webcheck-dir', $webCheckDir, '--webcheck-fn', $r.webcheck_fn)
                 foreach ($line in @($run.lines)) { Write-Host "  $line" }
                 if ($run.code -eq 0) { continue }
                 Write-Host ''
-                Write-Host "Шлюз не взял кассиров из WebCheck (код $($run.code)). Кассир кассы $($r.gateway_fn) заводится как раньше: кассир и ключ - здесь, пароль ключа спросит шлюз." -ForegroundColor Yellow
+                Write-Host "Кассиров из WebCheck взять не вышло (prro-webcheck-import, код $($run.code)). Кассир кассы $($r.gateway_fn) заводится как раньше: кассир и ключ - здесь, пароль ключа спросит шлюз." -ForegroundColor Yellow
                 $r.cashier = Read-Cashier $r '' '' '' ''
                 $mapping.cashiers = @(Get-PlanCashiers $registers)
                 Save-RigMapping $SettingsFile $mapping

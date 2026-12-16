@@ -1,0 +1,1449 @@
+//! Teeth for the telemetry survivors of PR #488 (part T). What leaves the machine at each
+//! consent level — a problem's code is a location only for a crash or a log site and a token
+//! otherwise, a case part is cut at a quarter of `max_case_bytes` on a character boundary, the
+//! cases past the cap are counted, a neighbour goes only with a tax-service / ledger case, the
+//! crashes after the last reported one, the log sites of the period (their text only at level
+//! 2); the consent switch (off needs no address, only a lower level purges level-2 reports, the
+//! CLI); when the loop reports and retries (the "soon" signal, the backoff, a level-2 report
+//! never leaves below level 2, the pulse's stopped count); the readers (log sites, crash
+//! records, companions, the queue, the OS figures) and the clamps.
+//!
+//! Temp files only; where a collector is needed, a local stub — never a real server. The log
+//! tests install a process-wide subscriber: nextest runs each test in its own process.
+
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::{Arc, Mutex};
+
+use chrono::{DateTime, Duration, TimeZone, Utc};
+use prro::config::TelemetryCfg;
+use prro::db::models::enums::FiscalMode;
+use prro::db::repositories::fiscal_number_config::{self as fn_repo, NewFnConfig};
+use prro::problems::store::{self, Occurrence};
+use prro::problems::Source;
+use prro::telemetry::build::{self, Built, Inputs};
+use prro::telemetry::runner::Runner;
+use prro::telemetry::{companions, consent, crash, logs, queue, rfc3339, sysinfo, TelemetryHandle};
+use sqlx::SqlitePool;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+const FN1: &str = "4000000001";
+const FN2: &str = "4000000002";
+const TS: &str = "2026-12-09 06:00:00";
+
+fn at(h: u32, m: u32, s: u32) -> DateTime<Utc> {
+    Utc.with_ymd_and_hms(2026, 12, 9, h, m, s).unwrap()
+}
+
+// ── the gateway side ─────────────────────────────────────────────────────────────────────────
+
+struct Gw {
+    _dir: tempfile::TempDir,
+    main: SqlitePool,
+    handle: TelemetryHandle,
+}
+
+fn cfg_text(dir: &std::path::Path, db: &str, telemetry: &str) -> String {
+    format!(
+        "app_name = \"prro\"\nversion = \"0.1.0\"\n\n[database]\ndb_path = \"{}\"\n\
+         secure_db_path = \"{}\"\n\n[admin_ui]\nenabled = false\nlisten = \"127.0.0.1:8081\"\n\n\
+         [telemetry]\n{telemetry}\n",
+        dir.join(format!("{db}.db")).display(),
+        dir.join(format!("{db}-secure.db")).display()
+    )
+}
+
+async fn gateway(url: Option<&str>, extra_cfg: &str, started: DateTime<Utc>) -> Gw {
+    let dir = tempfile::tempdir().unwrap();
+    let main = prro::db::open_pool(&dir.path().join("main.db"))
+        .await
+        .unwrap();
+    let url_line = url.map(|u| format!("url = \"{u}\"\n")).unwrap_or_default();
+    let cfg = prro::config::AppConfig::from_toml(&cfg_text(
+        dir.path(),
+        "main",
+        &format!("{url_line}{extra_cfg}"),
+    ))
+    .unwrap();
+    let handle = TelemetryHandle::new(&cfg, Arc::new(tokio::sync::Notify::new()), started);
+    Gw {
+        _dir: dir,
+        main,
+        handle,
+    }
+}
+
+async fn register(g: &Gw, fiscal_number: &str, mode: FiscalMode) {
+    fn_repo::insert(
+        &g.main,
+        &NewFnConfig {
+            fiscal_number: fiscal_number.into(),
+            tax_number: "12345678".into(),
+            vat_payer_inn: None,
+            fiscal_mode: mode,
+            org_name: None,
+            point_name: None,
+            org_address: None,
+            tsp_enabled: false,
+            offline_enabled: true,
+            national_check_enabled: false,
+            min_offline_codes: 0,
+            max_offline_codes: 0,
+        },
+    )
+    .await
+    .unwrap();
+}
+
+/// A SELL (online) of `fiscal_number` at `lnd` in `state`, with `payload` and `updated_at`.
+async fn doc(
+    g: &Gw,
+    fiscal_number: &str,
+    lnd: i64,
+    state: &str,
+    payload: &str,
+    updated_at: &str,
+) -> Vec<u8> {
+    let base: u128 = if fiscal_number == FN1 { 0x1000 } else { 0x2000 };
+    let id = uuid::Uuid::from_u128(base + lnd as u128);
+    let req = uuid::Uuid::from_u128(0xF000_0000 + base + lnd as u128);
+    sqlx::query(
+        "INSERT INTO fiscal_documents (document_id, request_id, fiscal_number, lnd, doc_type, \
+             state, backend_profile_id, transport_profile_id, fs_mode, business_ts, payload_json, \
+             payload_sha256_canonical, updated_at) \
+         VALUES (?, ?, ?, ?, 'SELL', ?, 'b', 't', 'ONLINE', '2026-12-09T06:00:00Z', ?, ?, ?)",
+    )
+    .bind(&id.as_bytes()[..])
+    .bind(&req.as_bytes()[..])
+    .bind(fiscal_number)
+    .bind(lnd)
+    .bind(state)
+    .bind(payload)
+    .bind(&[0u8; 32][..])
+    .bind(updated_at)
+    .execute(&g.main)
+    .await
+    .unwrap();
+    id.as_bytes().to_vec()
+}
+
+async fn problem(
+    g: &Gw,
+    source: Source,
+    kind: &str,
+    code: &str,
+    fiscal_number: &str,
+    document_id: Option<Vec<u8>>,
+) {
+    store::record(
+        &g.main,
+        &Occurrence {
+            source,
+            kind: kind.into(),
+            code: code.into(),
+            fiscal_number: fiscal_number.into(),
+            count: 1,
+            first_seen_at: "2026-12-09 05:00:00".into(),
+            last_seen_at: "2026-12-09 05:00:00".into(),
+            document_id,
+        },
+        "0.1.0",
+    )
+    .await
+    .unwrap();
+}
+
+async fn build_at(g: &Gw, level: u8, now: DateTime<Utc>) -> Built {
+    build::build(
+        &g.main,
+        Inputs {
+            handle: &g.handle,
+            level,
+            now,
+            refusals_before: &BTreeMap::new(),
+            clock: None,
+        },
+    )
+    .await
+    .unwrap()
+}
+
+fn text(b: &Built) -> String {
+    String::from_utf8(b.json.clone()).unwrap()
+}
+
+/// Ends the process when the guarded call has not finished in `secs` (a cut that never ends
+/// must fail the test, not hang it). Dropping the guard ends the watch.
+fn watchdog(secs: u64) -> std::sync::mpsc::Sender<()> {
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
+            rx.recv_timeout(std::time::Duration::from_secs(secs))
+        {
+            eprintln!("watchdog: still running after {secs} s");
+            std::process::abort();
+        }
+    });
+    tx
+}
+
+// ── build: what leaves the machine ───────────────────────────────────────────────────────────
+
+#[test]
+fn a_number_token_takes_letters_digits_and_dashes_only() {
+    let long_ok = "9".repeat(32);
+    let too_long = "9".repeat(33);
+    let cases: [(&str, Option<&str>); 9] = [
+        ("4000000001", Some("4000000001")),
+        (" 12-34 ", Some("12-34")),
+        ("AB-12-cd", Some("AB-12-cd")),
+        (long_ok.as_str(), Some(long_ok.as_str())),
+        ("", None),
+        ("12 34", None),
+        ("Петренко", None),
+        ("12,50", None),
+        (too_long.as_str(), None),
+    ];
+    for (s, want) in cases {
+        assert_eq!(build::num_token(s).as_deref(), want, "num_token({s:?})");
+    }
+}
+
+#[tokio::test]
+async fn a_register_line_carries_its_mode_ordinal_and_oldest_unfinished_age() {
+    let g = gateway(None, "", at(0, 0, 0)).await;
+    register(&g, FN1, FiscalMode::Prod).await;
+    doc(&g, FN1, 1, "PREPARED", "{}", "2026-12-09 10:00:00").await;
+    let b = build_at(&g, 1, at(12, 0, 0)).await;
+    let r = &b.report.registers[0];
+    assert_eq!(r.ordinal, 1);
+    assert_eq!(r.fiscal_number, FN1);
+    assert_eq!(r.mode, "production");
+    assert_eq!(
+        r.oldest_non_terminal_age_s,
+        Some(7200),
+        "a PREPARED document resting since 10:00, the report at 12:00"
+    );
+}
+
+/// Was a real defect: the builder compared the stored mode with "TEST" while the column holds
+/// 'test', so every test register went out as production.
+#[tokio::test]
+async fn a_test_register_is_reported_as_test() {
+    let g = gateway(None, "", at(0, 0, 0)).await;
+    register(&g, FN1, FiscalMode::Test).await;
+    let b = build_at(&g, 1, at(12, 0, 0)).await;
+    assert_eq!(b.report.registers[0].mode, "test");
+}
+
+#[tokio::test]
+async fn a_problem_code_is_a_location_only_for_crash_and_log_and_a_token_otherwise() {
+    let g = gateway(None, "", at(0, 0, 0)).await;
+    register(&g, FN1, FiscalMode::Prod).await;
+    register(&g, FN2, FiscalMode::Prod).await;
+    problem(
+        &g,
+        Source::Crash,
+        "PANIC",
+        "src/telemetry/x.rs:42",
+        "",
+        None,
+    )
+    .await;
+    problem(&g, Source::Log, "LOG_ERROR", "src/a/b.rs:7", "", None).await;
+    // A fiscal number and a sum where a code should be: neither is a code token.
+    problem(&g, Source::Audit, "AUDIT_FN", FN2, FN1, None).await;
+    problem(&g, Source::Audit, "AUDIT_SUM", "98765400", FN1, None).await;
+    problem(&g, Source::Dps, "STAGE_SEND_REJECTED", "-5", FN2, None).await;
+    for level in [1, 2] {
+        let b = build_at(&g, level, at(12, 0, 0)).await;
+        let p = |kind: &str| {
+            b.report
+                .problems
+                .iter()
+                .find(|p| p.kind == kind)
+                .unwrap_or_else(|| panic!("{kind} is in the report"))
+                .clone()
+        };
+        assert_eq!(p("PANIC").code, "src/telemetry/x.rs:42", "level {level}");
+        assert_eq!(p("LOG_ERROR").code, "src/a/b.rs:7", "level {level}");
+        assert_eq!(p("AUDIT_FN").code, "", "a fiscal number is no code");
+        assert_eq!(p("AUDIT_SUM").code, "", "a sum is no code");
+        assert_eq!(p("STAGE_SEND_REJECTED").code, "-5");
+        assert!(!text(&b).contains("98765400"), "level {level}");
+        // The register by its ordinal: the first added is 1.
+        assert_eq!(p("AUDIT_FN").register_ordinal, Some(1));
+        assert_eq!(p("STAGE_SEND_REJECTED").register_ordinal, Some(2));
+        assert_eq!(p("PANIC").register_ordinal, None);
+    }
+}
+
+async fn online_sale(g: &Gw, lnd: i64, wire_from: &str, wire_to: &str) {
+    let id = doc(g, FN1, lnd, "ACK", "{}", TS).await;
+    sqlx::query(
+        "INSERT INTO transport_trace (document_id, attempt_no, started_at, backend_profile_id, \
+             transport_profile_id, request_envelope_sha256, completed_at, wire_call_started_at, \
+             wire_call_finished_at, outcome_kind, server_fiscal_no) \
+         VALUES (?, 1, ?, 'b', 't', ?, ?, ?, ?, 'OK', '123456')",
+    )
+    .bind(&id[..])
+    .bind(TS)
+    .bind(&[1u8; 32][..])
+    .bind(wire_to)
+    .bind(wire_from)
+    .bind(wire_to)
+    .execute(&g.main)
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn the_latency_histogram_counts_each_online_sale_once_in_its_slot() {
+    let g = gateway(None, "", at(0, 0, 0)).await;
+    register(&g, FN1, FiscalMode::Prod).await;
+    assert_eq!(
+        build_at(&g, 1, at(12, 0, 0))
+            .await
+            .report
+            .counters
+            .online_sale_latency_ms,
+        None,
+        "no sale, no histogram"
+    );
+    online_sale(&g, 1, "2026-12-09 06:00:00.000", "2026-12-09 06:00:00.100").await;
+    online_sale(&g, 2, "2026-12-09 06:00:00.000", "2026-12-09 06:00:00.120").await;
+    online_sale(&g, 3, "2026-12-09 06:00:00.000", "2026-12-09 06:00:00.700").await;
+    online_sale(&g, 4, "2026-12-09 06:00:00.000", "2026-12-09 06:00:20.000").await;
+    let h = build_at(&g, 1, at(12, 0, 0))
+        .await
+        .report
+        .counters
+        .online_sale_latency_ms
+        .expect("sales in the period make a histogram");
+    assert_eq!(h.upper_bounds_ms, vec![250, 500, 1000, 2000, 5000, 10_000]);
+    assert_eq!(
+        h.counts,
+        vec![2, 0, 1, 0, 0, 0, 1],
+        "100 and 120 ms ≤ 250; 700 ms ≤ 1000; 20 s above every bound"
+    );
+}
+
+#[tokio::test]
+async fn only_crashes_after_the_last_reported_one_go_and_fatal_means_another_process() {
+    let g = gateway(None, "", at(0, 0, 0)).await;
+    std::fs::create_dir_all(&g.handle.crashes_dir).unwrap();
+    let me = std::process::id();
+    for (name, at_s, pid) in [
+        ("crash-1000-1-0.json", "2026-12-09T01:00:00Z", me),
+        ("crash-2000-1-1.json", "2026-12-09T02:00:00Z", me),
+        ("crash-3000-1-2.json", "2026-12-09T03:00:00Z", me),
+        (
+            "crash-4000-1-3.json",
+            "2026-12-09T04:00:00Z",
+            me.wrapping_add(1),
+        ),
+    ] {
+        let rec = crash::CrashRecord {
+            at: at_s.into(),
+            version: "0.1.0".into(),
+            git_sha: None,
+            pid,
+            thread: Some("worker".into()),
+            location: Some("src/x.rs:1".into()),
+            message: "PIN 4321 Петренко".into(),
+            backtrace: vec![],
+        };
+        std::fs::write(
+            g.handle.crashes_dir.join(name),
+            serde_json::to_vec(&rec).unwrap(),
+        )
+        .unwrap();
+    }
+    store::meta_set(&g.main, "telemetry.crash_seen", "crash-2000-1-1.json")
+        .await
+        .unwrap();
+    let b = build_at(&g, 1, at(12, 0, 0)).await;
+    let got: Vec<(&str, bool)> = b
+        .report
+        .crashes
+        .iter()
+        .map(|c| (c.at.as_str(), c.fatal))
+        .collect();
+    assert_eq!(
+        got,
+        vec![
+            ("2026-12-09T03:00:00Z", false),
+            ("2026-12-09T04:00:00Z", true)
+        ],
+        "after crash-2000 only; a record of another process ended it"
+    );
+    assert_eq!(b.crash_seen.as_deref(), Some("crash-4000-1-3.json"));
+    assert!(
+        !text(&b).contains("Петренко"),
+        "no crash message at level 1"
+    );
+}
+
+#[tokio::test]
+async fn starts_in_the_last_24_hours_are_counted_and_older_ones_are_not() {
+    let g = gateway(None, "", at(0, 0, 0)).await;
+    let now = at(12, 0, 0);
+    let starts: Vec<String> = [1, 2, 23, 30]
+        .iter()
+        .map(|h| rfc3339(now - Duration::hours(*h)))
+        .collect();
+    store::meta_set(
+        &g.main,
+        prro::problems::journal::META_STARTS,
+        &serde_json::to_string(&starts).unwrap(),
+    )
+    .await
+    .unwrap();
+    let b = build_at(&g, 1, now).await;
+    assert_eq!(b.report.process.starts_last_24h, Some(3));
+}
+
+#[tokio::test]
+async fn a_case_part_is_cut_at_a_quarter_of_max_case_bytes_on_a_char_boundary() {
+    let _guard = watchdog(120);
+    let g = gateway(None, "max_case_bytes = 8192\n", at(0, 0, 0)).await;
+    register(&g, FN1, FiscalMode::Prod).await;
+    // 7 bytes, then two-byte letters: byte 2048 falls inside a letter.
+    let long = format!("{{\"xy\":\"{}\"}}", "Ж".repeat(3000));
+    let a = doc(&g, FN1, 7, "REJECTED", &long, TS).await;
+    let b = doc(&g, FN1, 9, "REJECTED", "{}", TS).await;
+    problem(&g, Source::Audit, "LONG_ONE", "X", FN1, Some(a)).await;
+    problem(&g, Source::Audit, "SHORT_ONE", "Y", FN1, Some(b)).await;
+    let built = build_at(&g, 2, at(12, 0, 0)).await;
+    let cases = built.report.cases.as_ref().expect("cases at level 2");
+    let case = |lnd: i64| {
+        cases
+            .iter()
+            .find(|c| c.document.local_number == lnd)
+            .unwrap_or_else(|| panic!("the case of {lnd}"))
+    };
+    let cut = case(7).document.command_json.as_deref().unwrap();
+    assert_eq!(
+        cut.len(),
+        2047,
+        "8192 / 4 = 2048 bytes, back to the letter's start"
+    );
+    assert!(long.starts_with(cut));
+    assert!(case(7).truncated);
+    assert_eq!(case(9).document.command_json.as_deref(), Some("{}"));
+    assert!(!case(9).truncated, "what fits is not marked truncated");
+    // Level 1: no case, no content.
+    let one = build_at(&g, 1, at(12, 0, 0)).await;
+    assert!(one.report.cases.is_none());
+    assert!(!text(&one).contains("ЖЖ"));
+}
+
+#[tokio::test]
+async fn a_tax_service_case_carries_the_previous_document_and_an_audit_case_none() {
+    let g = gateway(None, "", at(0, 0, 0)).await;
+    register(&g, FN1, FiscalMode::Prod).await;
+    let mut ids = BTreeMap::new();
+    for lnd in [6, 7, 8, 16, 17] {
+        let payload = format!("{{\"n\":{lnd}}}");
+        ids.insert(lnd, doc(&g, FN1, lnd, "REJECTED", &payload, TS).await);
+    }
+    problem(
+        &g,
+        Source::Dps,
+        "STAGE_SEND_REJECTED",
+        "-5",
+        FN1,
+        Some(ids[&7].clone()),
+    )
+    .await;
+    problem(
+        &g,
+        Source::Audit,
+        "SOMETHING_ODD",
+        "X",
+        FN1,
+        Some(ids[&17].clone()),
+    )
+    .await;
+    let b = build_at(&g, 2, at(12, 0, 0)).await;
+    let cases = b.report.cases.as_ref().unwrap();
+    let neighbours = |lnd: i64| -> Vec<i64> {
+        cases
+            .iter()
+            .find(|c| c.document.local_number == lnd)
+            .unwrap_or_else(|| panic!("the case of {lnd}"))
+            .neighbours
+            .iter()
+            .map(|d| d.local_number)
+            .collect()
+    };
+    assert_eq!(neighbours(7), vec![6], "the document before it");
+    assert_eq!(neighbours(17), Vec::<i64>::new(), "an audit case: none");
+    assert_eq!(b.report.cases_dropped, 0);
+}
+
+#[tokio::test]
+async fn cases_past_the_cap_are_counted_as_dropped() {
+    let g = gateway(None, "max_cases_per_report = 1\n", at(0, 0, 0)).await;
+    register(&g, FN1, FiscalMode::Prod).await;
+    let a = doc(&g, FN1, 1, "REJECTED", "{}", TS).await;
+    let b = doc(&g, FN1, 2, "REJECTED", "{}", TS).await;
+    problem(&g, Source::Audit, "FIRST_ONE", "X", FN1, Some(a)).await;
+    problem(&g, Source::Audit, "SECOND_ONE", "Y", FN1, Some(b)).await;
+    let built = build_at(&g, 2, at(12, 0, 0)).await;
+    assert_eq!(built.report.cases.as_ref().unwrap().len(), 1);
+    assert_eq!(built.report.cases_dropped, 1);
+}
+
+// ── consent ──────────────────────────────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn consent_off_needs_no_address_and_only_a_lower_level_purges_level_2_reports() {
+    let g = gateway(None, "", at(0, 0, 0)).await;
+    let q = g.handle.queue_dir.clone();
+    assert_eq!(
+        consent::set_level(&g.main, 0, false, &q, "t").await,
+        Ok(0),
+        "turning it off never needs an address"
+    );
+    assert_eq!(
+        consent::set_level(&g.main, 1, false, &q, "t").await,
+        Err(consent::ConsentError::NoAddress)
+    );
+    consent::set_level(&g.main, 2, true, &q, "t").await.unwrap();
+    queue::push(&q, 1, 1, br#"{"consent_level": 1}"#, 200, 1 << 20).unwrap();
+    queue::push(&q, 2, 2, br#"{"consent_level": 2}"#, 200, 1 << 20).unwrap();
+    let held = || -> Vec<(u64, u8)> { queue::list(&q).iter().map(|x| (x.seq, x.level)).collect() };
+    assert_eq!(consent::set_level(&g.main, 2, true, &q, "t").await, Ok(2));
+    assert_eq!(held(), vec![(1, 1), (2, 2)], "staying at 2 keeps both");
+    assert_eq!(consent::set_level(&g.main, 1, true, &q, "t").await, Ok(2));
+    assert_eq!(held(), vec![(1, 1)], "down to 1: the level-2 report goes");
+    assert_eq!(consent::level(&g.main).await.unwrap(), 1);
+}
+
+#[test]
+fn the_level_in_words_names_each_level_apart() {
+    let w = [0u8, 1, 2].map(consent::level_words);
+    assert!(w[0].contains("вимкнено"), "{w:?}");
+    assert!(
+        w[1].contains("статистика") && !w[1].contains("розширена"),
+        "{w:?}"
+    );
+    assert!(w[2].contains("розширена"), "{w:?}");
+}
+
+#[tokio::test]
+async fn the_cli_sets_the_level_prints_the_state_and_refuses_without_an_address() {
+    let dir = tempfile::tempdir().unwrap();
+    let with_url = dir.path().join("with-url.toml");
+    std::fs::write(
+        &with_url,
+        cfg_text(dir.path(), "a", "url = \"http://127.0.0.1:9\"\n"),
+    )
+    .unwrap();
+    let out = consent::run_cli(&with_url, Some(2)).await.unwrap();
+    assert!(
+        out.contains("Надсилання розробнику: статистика та помилки + розширена діагностика"),
+        "{out}"
+    );
+    let main = prro::db::open_pool(&dir.path().join("a.db")).await.unwrap();
+    assert_eq!(consent::level(&main).await.unwrap(), 2, "stored");
+    let (id, secret) = prro::telemetry::install_identity(&main).await.unwrap();
+    assert!(
+        out.contains(&format!("Ідентифікатор встановлення: {id}")),
+        "{out}"
+    );
+    assert!(
+        !out.contains(&secret),
+        "the install secret is never printed"
+    );
+    main.close().await;
+
+    let no_url = dir.path().join("no-url.toml");
+    std::fs::write(&no_url, cfg_text(dir.path(), "b", "")).unwrap();
+    let err = consent::run_cli(&no_url, Some(1)).await.unwrap_err();
+    assert!(err.to_string().contains("[telemetry] url"), "{err}");
+    let out = consent::run_cli(&no_url, None).await.unwrap();
+    assert!(out.contains("Надсилання розробнику: вимкнено"), "{out}");
+    assert!(out.contains("не вказано"), "{out}");
+}
+
+// ── the loop, against a stub collector ───────────────────────────────────────────────────────
+
+/// (path, body) of every request the stub took.
+type Requests = Arc<Mutex<Vec<(String, Vec<u8>)>>>;
+
+#[derive(Clone)]
+struct Stub {
+    url: String,
+    got: Requests,
+    status: Arc<AtomicU16>,
+    /// The body of every answer (`{}` unless a test sets it).
+    answer: Arc<Mutex<Vec<u8>>>,
+}
+
+impl Stub {
+    fn bodies(&self, path: &str) -> Vec<Vec<u8>> {
+        self.got
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(p, _)| p == path)
+            .map(|(_, b)| b.clone())
+            .collect()
+    }
+}
+
+async fn stub() -> Stub {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let got = Arc::new(Mutex::new(Vec::new()));
+    let status = Arc::new(AtomicU16::new(200));
+    let answer = Arc::new(Mutex::new(b"{}".to_vec()));
+    let (g, s, a) = (got.clone(), status.clone(), answer.clone());
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                return;
+            };
+            let (g, s, a) = (g.clone(), s.clone(), a.clone());
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 8192];
+                let head_end = loop {
+                    let n = sock.read(&mut tmp).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break i + 4;
+                    }
+                };
+                let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
+                let path = head
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .split(' ')
+                    .nth(1)
+                    .unwrap_or("")
+                    .to_string();
+                let len: usize = head
+                    .lines()
+                    .filter_map(|l| l.split_once(':'))
+                    .find(|(k, _)| k.trim().eq_ignore_ascii_case("content-length"))
+                    .and_then(|(_, v)| v.trim().parse().ok())
+                    .unwrap_or(0);
+                while buf.len() < head_end + len {
+                    let n = sock.read(&mut tmp).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                }
+                g.lock().unwrap().push((path, buf[head_end..].to_vec()));
+                let code = s.load(Ordering::SeqCst);
+                let body = a.lock().unwrap().clone();
+                let resp = format!(
+                    "HTTP/1.1 {code} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.write_all(&body).await;
+            });
+        }
+    });
+    Stub {
+        url,
+        got,
+        status,
+        answer,
+    }
+}
+
+async fn looped(s: &Stub, level: u8) -> (Gw, Runner) {
+    let g = gateway(Some(&s.url), "", at(0, 0, 0)).await;
+    consent::set_level(&g.main, level, true, &g.handle.queue_dir, "t")
+        .await
+        .unwrap();
+    let r = Runner::new(g.main.clone(), g.handle.clone());
+    (g, r)
+}
+
+#[tokio::test]
+async fn the_pulse_counts_stopped_and_blocked_registers_only() {
+    let s = stub().await;
+    let (g, mut r) = looped(&s, 1).await;
+    for (n, mode) in ["ONLINE", "OFFLINE", "STOP_MODE", "BLOCKED"]
+        .iter()
+        .enumerate()
+    {
+        let f = format!("400000000{}", n + 1);
+        register(&g, &f, FiscalMode::Prod).await;
+        sqlx::query(
+            "INSERT INTO node_state (fiscal_number, mode, shift_state, next_lnd) \
+             VALUES (?, ?, 'CLOSED', 1)",
+        )
+        .bind(&f)
+        .bind(mode)
+        .execute(&g.main)
+        .await
+        .unwrap();
+    }
+    r.tick_at(at(0, 0, 0)).await.unwrap();
+    let pulses = s.bodies("/v1/pulse");
+    assert_eq!(pulses.len(), 1);
+    let v: serde_json::Value = serde_json::from_slice(&pulses[0]).unwrap();
+    assert_eq!(v["registers_total"], 4);
+    assert_eq!(v["registers_stopped"], 2, "STOP_MODE and BLOCKED, no other");
+}
+
+#[tokio::test]
+async fn report_soon_brings_the_next_report_30_seconds_on_not_before() {
+    let s = stub().await;
+    let (_g, mut r) = looped(&s, 1).await;
+    let t0 = at(0, 0, 0);
+    assert!(r.tick_at(t0).await.unwrap().queued, "the first report");
+    r.report_soon(t0 + Duration::seconds(5));
+    assert!(
+        !r.tick_at(t0 + Duration::seconds(20)).await.unwrap().queued,
+        "15 s after the signal: not yet"
+    );
+    assert!(
+        r.tick_at(t0 + Duration::seconds(40)).await.unwrap().queued,
+        "35 s after the signal: well before the 900 s interval"
+    );
+    assert!(
+        !r.tick_at(t0 + Duration::seconds(80)).await.unwrap().queued,
+        "the signal is spent"
+    );
+}
+
+#[tokio::test]
+async fn a_failed_delivery_waits_its_backoff_and_the_backoff_doubles() {
+    let s = stub().await;
+    s.status.store(503, Ordering::SeqCst);
+    let (_g, mut r) = looped(&s, 1).await;
+    let t0 = at(0, 0, 0);
+    let tries = || s.bodies("/v1/reports").len();
+    assert!(r.tick_at(t0).await.unwrap().send_failed);
+    assert_eq!(tries(), 1);
+    r.tick_at(t0 + Duration::seconds(10)).await.unwrap();
+    assert_eq!(tries(), 1, "inside the first backoff (60 s): no attempt");
+    r.tick_at(t0 + Duration::seconds(60)).await.unwrap();
+    assert_eq!(tries(), 2, "60 s on: the second attempt");
+    r.tick_at(t0 + Duration::seconds(150)).await.unwrap();
+    assert_eq!(
+        tries(),
+        2,
+        "the backoff doubled: the next at +120 s, not before"
+    );
+    r.tick_at(t0 + Duration::seconds(180)).await.unwrap();
+    assert_eq!(tries(), 3);
+}
+
+#[tokio::test]
+async fn a_queued_level_2_report_never_leaves_below_level_2() {
+    let s = stub().await;
+    let (g, mut r) = looped(&s, 1).await;
+    let q = &g.handle.queue_dir;
+    queue::push(
+        q,
+        999_999,
+        2,
+        br#"{"consent_level": 2, "cases": [{"command_json": "CASE-CONTENT-ZZ"}]}"#,
+        200,
+        1 << 22,
+    )
+    .unwrap();
+    let did = r.tick_at(at(0, 0, 0)).await.unwrap();
+    assert_eq!(did.delivered, 1, "only the level-1 report");
+    let bodies = s.bodies("/v1/reports");
+    assert_eq!(bodies.len(), 1);
+    assert!(
+        !bodies
+            .iter()
+            .any(|b| b.windows(15).any(|w| w == b"CASE-CONTENT-ZZ")),
+        "a level-2 report never leaves at level 1"
+    );
+    assert!(queue::list(q).is_empty(), "and it is not kept");
+}
+
+// ── log sites ────────────────────────────────────────────────────────────────────────────────
+
+fn install_counting_layer() {
+    use tracing_subscriber::layer::SubscriberExt;
+    let _ = tracing::subscriber::set_global_default(
+        tracing_subscriber::registry().with(logs::ErrorCountLayer),
+    );
+}
+
+fn error_with_a_field() {
+    tracing::error!(pin = "PIN-1234", "visible text");
+}
+
+fn warn_with_only_a_field() {
+    tracing::warn!(card = "4111-1111-1111-1111");
+}
+
+#[test]
+fn a_log_site_is_named_by_level_and_location_and_keeps_only_its_message() {
+    install_counting_layer();
+    logs::set_keep_messages(true);
+    error_with_a_field();
+    let sites = logs::snapshot();
+    assert_eq!(sites.len(), 1, "{sites:?}");
+    let e = &sites[0];
+    assert_eq!(e.level, "ERROR");
+    assert!(e.location.contains("telemetry_teeth.rs:"), "{}", e.location);
+    assert_eq!(e.count, 1);
+    assert_eq!(
+        e.last_message.as_deref(),
+        Some("visible text"),
+        "the message, never a field"
+    );
+    let e_loc = e.location.clone();
+
+    warn_with_only_a_field();
+    let sites = logs::snapshot();
+    let w = sites
+        .iter()
+        .find(|s| s.location != e_loc)
+        .expect("the warn site");
+    assert_eq!(w.level, "WARN");
+    assert_eq!(
+        w.last_message.as_deref(),
+        Some(""),
+        "no message: a field's value is never taken for one"
+    );
+
+    // Level below 2: the text is dropped and not kept; the count goes on.
+    logs::set_keep_messages(false);
+    error_with_a_field();
+    let sites = logs::snapshot();
+    assert!(sites.iter().all(|s| s.last_message.is_none()), "{sites:?}");
+    let e = sites.iter().find(|s| s.location == e_loc).unwrap();
+    assert_eq!(e.count, 2);
+}
+
+struct LogsWhileFormatted;
+
+impl std::fmt::Debug for LogsWhileFormatted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        tracing::error!("an event while the tally is held");
+        f.write_str("formatted")
+    }
+}
+
+#[test]
+fn an_event_while_the_tally_is_held_is_counted_as_missed_never_waited_for() {
+    install_counting_layer();
+    logs::set_keep_messages(true);
+    assert_eq!(logs::missed(), 0);
+    tracing::error!("{:?}", LogsWhileFormatted);
+    tracing::error!("{:?}", LogsWhileFormatted);
+    assert_eq!(logs::missed(), 2, "each inner event found the tally busy");
+}
+
+#[tokio::test]
+async fn a_log_site_active_in_the_period_is_reported_and_its_text_only_at_level_2() {
+    install_counting_layer();
+    logs::set_keep_messages(true);
+    let g = gateway(None, "", Utc::now() - Duration::hours(1)).await;
+    error_with_a_field();
+    let now = Utc::now() + Duration::seconds(1);
+    let ours = |b: &Built| {
+        b.report
+            .log_errors
+            .iter()
+            .find(|l| l.location.contains("telemetry_teeth.rs:"))
+            .cloned()
+    };
+    let one = build_at(&g, 1, now).await;
+    let site = ours(&one).expect("the site active in the period is reported");
+    assert_eq!((site.level.as_str(), site.count), ("ERROR", 1));
+    assert_eq!(site.last_message, None, "no text at level 1");
+    assert!(!text(&one).contains("visible text"));
+    let two = build_at(&g, 2, now).await;
+    assert_eq!(
+        ours(&two).unwrap().last_message.as_deref(),
+        Some("visible text")
+    );
+    assert!(!text(&two).contains("PIN-1234"), "a field never leaves");
+    // A period that starts after the site's last event: not reported.
+    store::meta_set(&g.main, prro::telemetry::META_PERIOD_FROM, &rfc3339(now))
+        .await
+        .unwrap();
+    let later = build_at(&g, 1, now + Duration::seconds(60)).await;
+    assert!(ours(&later).is_none(), "{:?}", later.report.log_errors);
+}
+
+// ── identity, time, queue ────────────────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn the_install_identity_is_random_made_once_and_kept_across_restarts() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("a.db");
+    let p = prro::db::open_pool(&db).await.unwrap();
+    let (id, secret) = prro::telemetry::install_identity(&p).await.unwrap();
+    assert_eq!(id.len(), 32, "{id}");
+    assert!(id.bytes().all(|b| b.is_ascii_hexdigit()), "{id}");
+    assert_eq!(secret.len(), 64);
+    assert!(!secret.contains(&id), "the id is not part of the secret");
+    p.close().await;
+    let p = prro::db::open_pool(&db).await.unwrap();
+    assert_eq!(
+        prro::telemetry::install_identity(&p).await.unwrap(),
+        (id.clone(), secret),
+        "kept across a restart"
+    );
+    let other = prro::db::open_pool(&dir.path().join("b.db")).await.unwrap();
+    let (id2, _) = prro::telemetry::install_identity(&other).await.unwrap();
+    assert_ne!(id2, id, "random per installation");
+}
+
+#[test]
+fn rfc3339_is_utc_to_the_second() {
+    assert_eq!(
+        rfc3339(at(6, 15, 0) + Duration::milliseconds(789)),
+        "2026-12-09T06:15:00Z"
+    );
+}
+
+#[test]
+fn the_queue_size_is_the_sum_of_its_reports() {
+    let dir = tempfile::tempdir().unwrap();
+    let q = dir.path().join("q");
+    assert_eq!(queue::total_bytes(&q), 0);
+    queue::push(&q, 1, 1, &[b'a'; 10], 200, 1 << 20).unwrap();
+    queue::push(&q, 2, 1, &[b'b'; 25], 200, 1 << 20).unwrap();
+    assert_eq!(queue::total_bytes(&q), 35);
+}
+
+// ── crash records ────────────────────────────────────────────────────────────────────────────
+
+fn record_json(at_s: &str) -> Vec<u8> {
+    serde_json::to_vec(&crash::CrashRecord {
+        at: at_s.into(),
+        version: "0.1.0".into(),
+        git_sha: None,
+        pid: 1,
+        thread: None,
+        location: None,
+        message: "m".into(),
+        backtrace: vec![],
+    })
+    .unwrap()
+}
+
+#[test]
+fn only_crash_json_files_are_crash_records() {
+    let dir = tempfile::tempdir().unwrap();
+    for name in [
+        "crash-1.json",
+        "notes.json",
+        "crash-2.json.tmp",
+        "crash-3.txt",
+    ] {
+        std::fs::write(dir.path().join(name), record_json(name)).unwrap();
+    }
+    let names: Vec<String> = crash::read_records(dir.path())
+        .into_iter()
+        .map(|(n, _)| n)
+        .collect();
+    assert_eq!(names, vec!["crash-1.json".to_string()]);
+}
+
+#[test]
+fn the_crash_folder_keeps_the_newest_200_records() {
+    let dir = tempfile::tempdir().unwrap();
+    for n in 0..201 {
+        std::fs::write(
+            dir.path().join(format!("crash-{n:04}.json")),
+            record_json(&n.to_string()),
+        )
+        .unwrap();
+    }
+    let got = crash::read_records(dir.path());
+    assert_eq!(got.len(), 200);
+    assert_eq!(got[0].0, "crash-0001.json");
+    assert!(
+        !dir.path().join("crash-0000.json").exists(),
+        "the oldest is removed"
+    );
+}
+
+#[test]
+fn a_panic_record_keeps_its_backtrace_lines_and_no_blank_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let crashes = dir.path().join("crashes");
+    crash::install_hook();
+    crash::set_dir(crashes.clone());
+    let _ = std::thread::Builder::new()
+        .name("worker-9".into())
+        .spawn(|| panic!("boom"))
+        .unwrap()
+        .join();
+    let records = crash::read_records(&crashes);
+    assert_eq!(records.len(), 1);
+    let bt = &records[0].1.backtrace;
+    assert!(!bt.is_empty(), "the backtrace is kept");
+    assert!(bt.iter().all(|l| !l.is_empty()), "{bt:?}");
+}
+
+// ── companions ───────────────────────────────────────────────────────────────────────────────
+
+#[test]
+fn a_heartbeat_of_exactly_256_kib_is_read_and_a_byte_more_is_not() {
+    let dir = tempfile::tempdir().unwrap();
+    let hb = br#"{"schema_version":1,"component":"webcheck-mirror","version":"1.0","pid":42,
+        "started_at":"2026-12-01T00:00:00Z","updated_at":"2026-12-01T00:00:00Z"}"#;
+    for (name, size) in [("a", 256 * 1024), ("b", 256 * 1024 + 1)] {
+        let mut body = hb.to_vec();
+        body.resize(size, b' ');
+        std::fs::write(dir.path().join(format!("{name}.heartbeat.json")), body).unwrap();
+    }
+    let seen = companions::read_all(dir.path(), at(12, 0, 0));
+    assert_eq!(seen.len(), 2);
+    assert!(
+        matches!(&seen[0], companions::Seen::Ok { companion, .. } if companion.component == "webcheck-mirror"),
+        "{:?}",
+        seen[0]
+    );
+    assert_eq!(seen[1], companions::Seen::NoData("B".into()));
+}
+
+#[cfg(not(windows))]
+#[test]
+fn the_companions_folder_is_beside_the_main_database() {
+    assert_eq!(
+        companions::default_dir(std::path::Path::new("/srv/data/main.db")),
+        std::path::PathBuf::from("/srv/data/companions")
+    );
+    assert_eq!(
+        companions::default_dir(std::path::Path::new("main.db")),
+        std::path::PathBuf::from("companions")
+    );
+}
+
+// ── this PC ──────────────────────────────────────────────────────────────────────────────────
+
+#[cfg(target_os = "linux")]
+#[test]
+fn process_memory_is_in_bytes() {
+    let m = sysinfo::process_memory();
+    let rss = m.rss.expect("VmRSS");
+    let peak = m.rss_peak.expect("VmHWM");
+    for (what, v) in [("rss", rss), ("peak", peak)] {
+        assert!(
+            v >= 1 << 20,
+            "{what} = {v}: a test process holds more than 1 MiB (bytes, not kilobytes)"
+        );
+        assert_eq!(v % 1024, 0, "{what} = {v}: kilobytes × 1024");
+        assert!(v < 1 << 40, "{what} = {v}");
+    }
+    assert!(peak >= rss);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn open_handles_counts_this_process_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let files: Vec<std::fs::File> = (0..8)
+        .map(|n| std::fs::File::create(dir.path().join(format!("f{n}"))).unwrap())
+        .collect();
+    let n = sysinfo::open_handles().expect("read on Linux");
+    assert!(n >= 8 + 3, "{n}");
+    drop(files);
+}
+
+#[test]
+fn file_size_is_the_file_length() {
+    let dir = tempfile::tempdir().unwrap();
+    let f = dir.path().join("x");
+    std::fs::write(&f, [0u8; 1234]).unwrap();
+    assert_eq!(sysinfo::file_size(&f), Some(1234));
+    assert_eq!(sysinfo::file_size(&dir.path().join("missing")), None);
+}
+
+#[test]
+fn volume_reads_total_and_free_of_the_data_disk() {
+    let dir = tempfile::tempdir().unwrap();
+    let (total, free) = sysinfo::volume(dir.path());
+    let (total, free) = (total.expect("total"), free.expect("free"));
+    assert!(total >= 1 << 20, "total {total}");
+    assert!((1..=total).contains(&free), "free {free} of {total}");
+    let f = dir.path().join("main.db");
+    std::fs::write(&f, b"x").unwrap();
+    assert_eq!(
+        sysinfo::volume(&f).0,
+        Some(total),
+        "a file: its folder's disk"
+    );
+}
+
+// ── the clamps ───────────────────────────────────────────────────────────────────────────────
+
+#[test]
+fn the_interval_and_timeout_are_clamped_to_their_bounds() {
+    for (set, want) in [
+        (0, 300),
+        (299, 300),
+        (300, 300),
+        (1000, 1000),
+        (86_400, 86_400),
+        (10_000_000, 86_400),
+    ] {
+        let c = TelemetryCfg {
+            interval_seconds: set,
+            ..TelemetryCfg::default()
+        };
+        assert_eq!(c.clamped_interval_seconds(), want, "interval {set}");
+    }
+    for (set, want) in [(0, 2), (1, 2), (2, 2), (10, 10), (30, 30), (31, 30)] {
+        let c = TelemetryCfg {
+            timeout_seconds: set,
+            ..TelemetryCfg::default()
+        };
+        assert_eq!(c.clamped_timeout_seconds(), want, "timeout {set}");
+    }
+}
+
+// ── second pass (PR #488 CI at 271b9db9) ─────────────────────────────────────────────────────
+
+#[test]
+fn the_crash_folder_drops_every_record_past_200_in_one_read() {
+    let dir = tempfile::tempdir().unwrap();
+    for n in 0..205 {
+        std::fs::write(
+            dir.path().join(format!("crash-{n:04}.json")),
+            record_json(&n.to_string()),
+        )
+        .unwrap();
+    }
+    let got = crash::read_records(dir.path());
+    assert_eq!(got.len(), 200, "the five oldest go in one read");
+    assert_eq!(got[0].0, "crash-0005.json");
+    assert!(!dir.path().join("crash-0004.json").exists());
+    assert!(dir.path().join("crash-0005.json").exists());
+}
+
+fn queued_seqs(q: &std::path::Path) -> Vec<u64> {
+    queue::list(q).iter().map(|x| x.seq).collect()
+}
+
+#[test]
+fn the_queue_keeps_exactly_max_bytes_and_drops_the_oldest_past_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let q = dir.path().join("q");
+    assert_eq!(queue::push(&q, 1, 1, &[b'a'; 10], 200, 20).unwrap(), 0);
+    assert_eq!(
+        queue::push(&q, 2, 1, &[b'b'; 10], 200, 20).unwrap(),
+        0,
+        "20 bytes of 20: within the bound"
+    );
+    assert_eq!(queued_seqs(&q), vec![1, 2]);
+    assert_eq!(
+        queue::push(&q, 3, 1, &[b'c'; 10], 200, 20).unwrap(),
+        1,
+        "30 bytes of 20: the oldest goes"
+    );
+    assert_eq!(queued_seqs(&q), vec![2, 3]);
+}
+
+#[test]
+fn a_single_report_over_max_bytes_is_still_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let q = dir.path().join("q");
+    assert_eq!(queue::push(&q, 1, 1, &[b'a'; 100], 200, 10).unwrap(), 0);
+    assert_eq!(
+        queued_seqs(&q),
+        vec![1],
+        "the newest report is never dropped"
+    );
+}
+
+#[test]
+fn a_level_2_last_sent_copy_goes_with_level_2_and_with_consent_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let last = dir.path().join(queue::LAST_SENT);
+    // As sent (pretty JSON), compact, and with consent off.
+    for (body, purged_with) in [
+        (
+            &b"{\n  \"consent_level\": 2,\n  \"cases\": []\n}"[..],
+            Some(2),
+        ),
+        (&b"{\"consent_level\":2}"[..], Some(2)),
+        (&b"{\n  \"consent_level\": 2\n}"[..], None),
+    ] {
+        std::fs::write(&last, body).unwrap();
+        queue::purge(dir.path(), purged_with);
+        assert!(!last.exists(), "{purged_with:?}: a level-2 copy goes");
+    }
+    // A level-1 copy is the operator's record of what left: it stays.
+    std::fs::write(&last, b"{\n  \"consent_level\": 1\n}").unwrap();
+    queue::purge(dir.path(), Some(2));
+    queue::purge(dir.path(), None);
+    assert!(last.exists());
+}
+
+#[tokio::test]
+async fn log_message_text_is_kept_only_while_consent_is_at_level_2() {
+    install_counting_layer();
+    let g = gateway(None, "", at(0, 0, 0)).await;
+    let mut r = Runner::new(g.main.clone(), g.handle.clone());
+    for (level, kept) in [(1u8, false), (2, true), (1, false), (0, false)] {
+        consent::set_level(&g.main, level, true, &g.handle.queue_dir, "t")
+            .await
+            .unwrap();
+        r.tick_at(at(0, 0, 0)).await.unwrap();
+        error_with_a_field();
+        let site = logs::snapshot()
+            .into_iter()
+            .find(|s| s.location.contains("telemetry_teeth.rs:"))
+            .expect("our site");
+        assert_eq!(
+            site.last_message.is_some(),
+            kept,
+            "level {level}: {:?}",
+            site.last_message
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_answer_of_several_kilobytes_is_read_whole_and_its_advice_kept() {
+    let s = stub().await;
+    let notice = "н".repeat(2500);
+    *s.answer.lock().unwrap() =
+        format!(r#"{{"latest_version":"9.9.9","notice":"{notice}"}}"#).into_bytes();
+    let (g, mut r) = looped(&s, 1).await;
+    r.tick_at(at(0, 0, 0)).await.unwrap();
+    let advice = store::meta_get(&g.main, prro::telemetry::runner::META_ADVICE)
+        .await
+        .unwrap()
+        .expect("the advice of a 5 KB answer is kept");
+    let v: serde_json::Value = serde_json::from_str(&advice).unwrap();
+    assert_eq!(v["latest_version"], "9.9.9");
+    assert_eq!(v["notice"].as_str().unwrap().chars().count(), 500);
+}
+
+#[tokio::test]
+async fn advice_with_only_a_version_or_only_a_notice_is_taken() {
+    use prro::telemetry::send::{post, Sent, Target};
+    let s = stub().await;
+    let target = Target {
+        url: format!("{}/v1/pulse", s.url),
+        secret: "s".into(),
+        enrollment_key: None,
+        timeout: std::time::Duration::from_secs(5),
+        max_response_bytes: 64 * 1024,
+    };
+    for (answer, want) in [
+        (r#"{"latest_version":"9.9.9"}"#, Some((Some("9.9.9"), None))),
+        (r#"{"notice":"оновіть"}"#, Some((None, Some("оновіть")))),
+        (r#"{"x":1}"#, None),
+    ] {
+        *s.answer.lock().unwrap() = answer.as_bytes().to_vec();
+        let got = match post(&target, b"{}".to_vec(), false).await {
+            Sent::Delivered(a) => a.map(|a| (a.latest_version, a.notice)),
+            other => panic!("{other:?}"),
+        };
+        let want = want
+            .map(|(v, n): (Option<&str>, Option<&str>)| (v.map(String::from), n.map(String::from)));
+        assert_eq!(got, want, "{answer}");
+    }
+}
+
+// ── third pass: the host line ────────────────────────────────────────────────────────────────
+
+#[test]
+fn the_host_line_names_this_machine_and_its_utc_offset_in_minutes() {
+    // A fixed zone two hours east of UTC (POSIX TZ, the sign is inverted). chrono reads `TZ` on
+    // Unix; this test runs in its own process (nextest), so nothing else sees the change.
+    #[cfg(unix)]
+    std::env::set_var("TZ", "XXX-2");
+    let h = sysinfo::host(std::path::Path::new("main.db"), false);
+    let minutes = h.utc_offset_minutes.expect("the offset is always read");
+    assert!(
+        (-12 * 60..=14 * 60).contains(&minutes),
+        "{minutes}: no zone is further than -12 h / +14 h from UTC"
+    );
+    #[cfg(unix)]
+    assert_eq!(minutes, 120, "7200 s east of UTC is 120 minutes");
+}
+
+#[test]
+fn the_host_line_carries_this_os_and_no_hostname_below_level_2() {
+    let h = sysinfo::host(std::path::Path::new("main.db"), false);
+    assert_eq!(h.os_family, std::env::consts::OS);
+    assert_eq!(h.hostname, None);
+}
+
+#[test]
+fn the_host_line_carries_this_arch() {
+    let h = sysinfo::host(std::path::Path::new("main.db"), false);
+    assert_eq!(h.arch, std::env::consts::ARCH);
+}
+
+#[test]
+fn the_host_line_carries_the_logical_cores() {
+    let h = sysinfo::host(std::path::Path::new("main.db"), false);
+    let cores = std::thread::available_parallelism().unwrap().get();
+    assert_eq!(h.logical_cores, Some(u32::try_from(cores).unwrap()));
+    assert!(h.logical_cores >= Some(1));
+}
+
+#[test]
+fn the_host_line_classes_where_the_executable_lives() {
+    let h = sysinfo::host(std::path::Path::new("main.db"), false);
+    // The test binary runs from the cargo target folder.
+    let exe = std::env::current_exe()
+        .unwrap()
+        .to_string_lossy()
+        .to_lowercase();
+    let installed =
+        exe.starts_with("/opt/") || exe.starts_with("/usr/") || exe.contains("\\program files");
+    assert_eq!(
+        h.exe_location,
+        if installed { "installed" } else { "elsewhere" },
+        "{exe}"
+    );
+}
+
+// ── fourth pass: the zone and locale names ───────────────────────────────────────────────────
+
+#[test]
+fn the_host_line_carries_the_time_zone_named_by_tz() {
+    // Its own process (nextest): nothing else sees the change. No `/etc/timezone` names this.
+    std::env::set_var("TZ", "XXX-2");
+    let h = sysinfo::host(std::path::Path::new("main.db"), false);
+    assert_eq!(h.time_zone.as_deref(), Some("XXX-2"));
+}
+
+#[test]
+fn the_host_line_carries_the_locale_of_lc_all_before_lang() {
+    std::env::set_var("LC_ALL", "uk_UA.UTF-8");
+    std::env::set_var("LANG", "en_US.UTF-8");
+    let h = sysinfo::host(std::path::Path::new("main.db"), false);
+    assert_eq!(h.locale.as_deref(), Some("uk_UA.UTF-8"));
+    std::env::remove_var("LC_ALL");
+    let h = sysinfo::host(std::path::Path::new("main.db"), false);
+    assert_eq!(h.locale.as_deref(), Some("en_US.UTF-8"));
+}
+
+#[test]
+fn a_zone_or_locale_name_is_kept_as_given() {
+    assert_eq!(
+        sysinfo::short_name(Some("Europe/Kyiv".into())).as_deref(),
+        Some("Europe/Kyiv")
+    );
+}
+
+#[test]
+fn an_empty_zone_or_locale_name_is_not_sent() {
+    assert_eq!(sysinfo::short_name(Some(String::new())), None);
+    assert_eq!(sysinfo::short_name(None), None);
+}
+
+#[test]
+fn a_zone_or_locale_name_of_64_bytes_or_more_is_not_sent() {
+    let longest = "a".repeat(63);
+    assert_eq!(sysinfo::short_name(Some(longest.clone())), Some(longest));
+    assert_eq!(sysinfo::short_name(Some("a".repeat(64))), None);
+    assert_eq!(sysinfo::short_name(Some("a".repeat(65))), None);
+}
+
+// ── fifth pass: the WAL size, the RAM figures, the data disk, the service mark, the exe class ─
+
+#[test]
+fn the_wal_size_is_the_two_wal_files_added_and_not_the_databases() {
+    // Sizes 5 and 3: added 8 — multiplied 15, subtracted 2. The databases themselves (100, 200)
+    // are not counted.
+    let dir = tempfile::tempdir().unwrap();
+    let main = dir.path().join("main.db");
+    let secure = dir.path().join("secure.db");
+    assert_eq!(
+        sysinfo::wal_bytes(&main, &secure),
+        None,
+        "no WAL file at all"
+    );
+    std::fs::write(&main, [0u8; 100]).unwrap();
+    std::fs::write(&secure, [0u8; 200]).unwrap();
+    std::fs::write(dir.path().join("secure.db-wal"), [0u8; 3]).unwrap();
+    assert_eq!(
+        sysinfo::wal_bytes(&main, &secure),
+        Some(3),
+        "only the secure database's WAL"
+    );
+    std::fs::write(dir.path().join("main.db-wal"), [0u8; 5]).unwrap();
+    assert_eq!(sysinfo::wal_bytes(&main, &secure), Some(8), "5 + 3");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_ram_figures_are_the_meminfo_kilobytes_in_bytes() {
+    let text = "MemTotal:       16318412 kB\n\
+                MemFree:         1234567 kB\n\
+                MemAvailable:   12345678 kB\n";
+    assert_eq!(
+        sysinfo::meminfo_bytes(text, "MemTotal:"),
+        Some(16_318_412 * 1024)
+    );
+    assert_eq!(
+        sysinfo::meminfo_bytes(text, "MemAvailable:"),
+        Some(12_345_678 * 1024)
+    );
+    assert_eq!(sysinfo::meminfo_bytes(text, "SwapTotal:"), None);
+    // And the host line reads them from this machine's `/proc/meminfo`.
+    let h = sysinfo::host(std::path::Path::new("main.db"), false);
+    let total = h.ram_total_bytes.expect("MemTotal");
+    let available = h.ram_available_bytes.expect("MemAvailable");
+    assert!(total >= 1 << 26, "{total}: more than 64 MiB of RAM");
+    assert!(available <= total, "{available} of {total}");
+}
+
+#[test]
+fn the_host_line_carries_the_total_and_free_of_the_data_disk() {
+    let dir = tempfile::tempdir().unwrap();
+    let total = sysinfo::volume(dir.path()).0.expect("total");
+    let h = sysinfo::host(&dir.path().join("main.db"), false);
+    assert_eq!(
+        h.data_volume_total_bytes,
+        Some(total),
+        "the database's folder's disk"
+    );
+    let free = h.data_volume_free_bytes.expect("free");
+    assert!((1..=total).contains(&free), "free {free} of {total}");
+}
+
+#[test]
+fn the_host_line_says_windows_service_once_the_service_entry_has_marked_it() {
+    // The mark is process-wide; nextest runs this test in its own process.
+    let at = std::path::Path::new("main.db");
+    assert_ne!(sysinfo::host(at, false).run_as, "windows_service");
+    sysinfo::mark_running_as_service();
+    assert_eq!(sysinfo::host(at, false).run_as, "windows_service");
+}
+
+#[test]
+fn an_executable_under_opt_usr_or_program_files_is_installed_and_never_named() {
+    for (exe, windows, want) in [
+        ("/opt/prro/bin/prro", false, "installed"),
+        ("/usr/local/bin/prro", false, "installed"),
+        ("/home/user/prro/target/debug/prro", false, "elsewhere"),
+        ("/optional/prro", false, "elsewhere"),
+        ("C:\\Program Files\\PRRO\\prro.exe", false, "elsewhere"),
+        ("C:\\PROGRAM FILES\\PRRO\\prro.exe", true, "installed"),
+        ("C:\\Program Files (x86)\\PRRO\\prro.exe", true, "installed"),
+        ("D:\\prro\\prro.exe", true, "elsewhere"),
+        ("/usr/bin/prro", true, "elsewhere"),
+    ] {
+        assert_eq!(
+            sysinfo::exe_class(exe, windows),
+            want,
+            "{exe} windows={windows}"
+        );
+    }
+}

@@ -102,7 +102,7 @@ pub const CHAIN_START_CONFIRMED_EVENT: &str = "REGISTER_CHAIN_START_CONFIRMED";
 /// not accepted (`REQUIRES_MANUAL_RECONCILIATION` without a server number — what a refused first
 /// shift open leaves after `resolve-operator-pending --resolution not-accepted`). Every other
 /// state is in flight or awaiting something. An ISSUED document refuses on its own.
-const RESTING_NON_ISSUED_STATES: [&str; 4] = [
+pub(super) const RESTING_NON_ISSUED_STATES: [&str; 4] = [
     "REJECTED",
     "ABORTED",
     "CANCELLED",
@@ -141,7 +141,7 @@ pub fn bounded_number(raw: &str) -> String {
 
 /// A word taken from another program's document (its kind): printable ASCII only, at most 32
 /// characters.
-fn bounded_word(raw: &str) -> String {
+pub(super) fn bounded_word(raw: &str) -> String {
     raw.chars()
         .filter(char::is_ascii_graphic)
         .take(32)
@@ -468,7 +468,7 @@ pub struct NotAsked {
 }
 
 impl NotAsked {
-    fn new(question: &'static str, e: &DpsError) -> Self {
+    pub(super) fn new(question: &'static str, e: &DpsError) -> Self {
         Self {
             question,
             class: NotAskedClass::of(e),
@@ -755,7 +755,7 @@ struct Facts {
 }
 
 /// The register's `node_state`, as found.
-enum NodeObs {
+pub(super) enum NodeObs {
     Present {
         mode: String,
         shift_state: String,
@@ -772,15 +772,15 @@ enum NodeObs {
 
 /// What the documents here say, read in one walk in chain order.
 #[derive(Debug, Default)]
-struct DocStats {
+pub(super) struct DocStats {
     /// Documents issued here (`fiscal_documents::is_issued`).
-    issued: i64,
+    pub(super) issued: i64,
     /// The first document in flight or awaiting something, the offline backlog aside.
-    in_flight: Option<Refused>,
+    pub(super) in_flight: Option<Refused>,
     /// The offline backlog: how many, the first one's lnd.
-    backlog: Option<(i64, i64)>,
+    pub(super) backlog: Option<(i64, i64)>,
     /// Issued documents held for manual reconciliation: how many, the first one's lnd and type.
-    manual: Option<(i64, i64, String)>,
+    pub(super) manual: Option<(i64, i64, String)>,
 }
 
 impl DocStats {
@@ -828,20 +828,21 @@ impl DocStats {
     }
 }
 
-/// Everything L0–L5 look at, read on one connection.
-struct Local {
-    node: NodeObs,
+/// Everything L0–L5 look at, read on one connection. Also what the check before
+/// deregistration reads (`deregistration_check`).
+pub(super) struct Local {
+    pub(super) node: NodeObs,
     /// The cause of the register's block — read only for a `BLOCKED` register.
     block: Option<BlockCause>,
-    fenced: bool,
-    docs: DocStats,
+    pub(super) fenced: bool,
+    pub(super) docs: DocStats,
     /// `fiscal_documents::last_submitted_server_fiscal_no`.
     our_last_delivered: Option<String>,
     /// The register's offline codes not consumed here.
     unused_codes: i64,
-    session: Option<String>,
-    unclosed_shift: Option<String>,
-    documents: i64,
+    pub(super) session: Option<String>,
+    pub(super) unclosed_shift: Option<String>,
+    pub(super) documents: i64,
     max_lnd: Option<i64>,
 }
 
@@ -850,7 +851,10 @@ type DocRow = (i64, String, String, Option<i64>, Option<String>);
 
 /// Read what L0–L5 look at, on `conn` (a pool connection before the wire, the write
 /// transaction's after it). Read-only.
-async fn observe(conn: &mut SqliteConnection, fiscal_number: &str) -> sqlx::Result<Local> {
+pub(super) async fn observe(
+    conn: &mut SqliteConnection,
+    fiscal_number: &str,
+) -> sqlx::Result<Local> {
     // The ledger's size; `MAX(lnd)` over every state is boot's "fresh register" test
     // (`fiscal_documents::max_lnd_any_state`).
     let (documents, max_lnd): (i64, Option<i64>) =
@@ -1293,15 +1297,15 @@ fn plan(
 }
 
 /// The latest document, read.
-struct Read {
+pub(super) struct Read {
     content_len: usize,
     /// The seed it gives: `sha256` of the raw signed content, nothing parsed.
-    seed: [u8; 32],
-    summary: DocSummary,
-    tip: TipView,
+    pub(super) seed: [u8; 32],
+    pub(super) summary: DocSummary,
+    pub(super) tip: TipView,
 }
 
-enum TipRead {
+pub(super) enum TipRead {
     /// The envelope, or its content, cannot be read (`TipUnreadable` with the stage).
     Unreadable(Refused),
     Read(Read),
@@ -1309,7 +1313,7 @@ enum TipRead {
 
 /// S3 — read the latest document: the signed envelope (`envelope`), its content (`content`:
 /// non-empty, a fiscal document), then the fields.
-fn read_tip(ack: &CheckAck) -> TipRead {
+pub(super) fn read_tip(ack: &CheckAck) -> TipRead {
     let dps_last_chk_id = bounded_word(&ack.id);
     let content = match prro_crypto::cms::signed_data::extract_econtent(&ack.data_sign) {
         Ok(c) => c,

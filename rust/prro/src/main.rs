@@ -160,7 +160,7 @@ enum UpdateCmd {
 
 /// The commands that change the ledger — `reset-stop-mode`, `recheck-tip`, `check-held`,
 /// `resolve-operator-pending`, `go-offline`, `go-online`, `request-offline-codes`,
-/// `adopt-register` — work with
+/// `adopt-register` (and the read-only `check-before-deregistration`) — work with
 /// the service running: the request goes to the service's control channel (`[control]`) and the
 /// SERVICE runs it, under the register's lock; with the service stopped the command runs by
 /// itself. With the service running but its channel unreachable they refuse (exit 69) and change
@@ -277,6 +277,24 @@ enum AdminCmd {
     /// held document (by content), otherwise the hold stays for the operator. Never re-sends.
     /// Runs while the service runs (the service does it). Exit 0 when resolved or nothing is held; 65 when kept.
     CheckHeld {
+        #[arg(long)]
+        config: PathBuf,
+        /// The register's fiscal number.
+        #[arg(long = "fn")]
+        fiscal_number: String,
+    },
+
+    /// Before the register is taken off the tax service's books (Order 317, section III point 2:
+    /// every offline copy, every Z report and the offline notices delivered first) — READ-ONLY.
+    /// Checks here: the register and its cashier key, the mode ONLINE, the shift closed, nothing
+    /// in flight or awaiting a ruling, no undelivered offline document or notice, nothing in
+    /// manual reconciliation, every Z report delivered; asks the tax service (statusRro,
+    /// lastChk): no shift open and not offline there, its latest document ours and a Z report.
+    /// One line each, then the verdict. Writes nothing (no audit row), sends no document; the
+    /// gateway has no action that removes a register. Runs while the service runs (the service
+    /// does it) or with it stopped. Exit 0 — can be deregistered; 65 — not yet; 75 / 77 — the
+    /// tax service could not be asked.
+    CheckBeforeDeregistration {
         #[arg(long)]
         config: PathBuf,
         /// The register's fiscal number.
@@ -410,35 +428,26 @@ enum AdminCmd {
         /// `OPERATOR_ORPHAN_FN` audit catch the typo hours later.
         #[arg(long = "fn")]
         fiscal_number: String,
-    },
-
-    /// Import the cashiers of ONE WebCheck register onto a gateway register, with the key
-    /// files and key passwords WebCheck holds — nobody types them. Reads only the OPERATORS
-    /// table of `<webcheck-dir>\DB\<webcheck-fn>.db`, opened read-only. Each key is opened and
-    /// checked (valid now, issued to that cashier), then registered exactly as by add-operator;
-    /// a cashier already registered with the same key is left as is; one that cannot be
-    /// imported is skipped with the reason. Prints no password and no key path, tax numbers as
-    /// their last 4 digits. Exit 0 when at least one cashier is on the register. May run beside
-    /// the service.
-    ImportWebcheckOperators {
-        #[arg(long)]
-        config: PathBuf,
-        /// The gateway register (`add-fn` first).
-        #[arg(long = "fn")]
-        fiscal_number: String,
-        /// WebCheck's folder — the one that holds `DB`.
-        #[arg(long)]
-        webcheck_dir: PathBuf,
-        /// The register's number in WebCheck. A production register takes the cashiers of
-        /// the same register only.
-        #[arg(long)]
-        webcheck_fn: String,
-        /// Only this cashier (tax number) of that register; repeatable. Without it: all.
-        #[arg(long)]
-        only_inn: Vec<String>,
-        /// Read and check everything, write nothing, print what would be done.
+        /// Make every check the registration makes (register, key file, password, validity,
+        /// whose key, on the register already) and write nothing; the CA is not asked.
         #[arg(long)]
         dry_run: bool,
+        /// A cashier already on the register WITH THIS KEY is left as is and that is a
+        /// success (a re-run changes nothing); with another key he is left as is, refused.
+        #[arg(long)]
+        if_absent: bool,
+        /// Refuse unless --fn is a TEST register.
+        #[arg(long)]
+        test_register_only: bool,
+        /// For a calling program: the first line printed on stdout is
+        /// `ADD_OPERATOR_OUTCOME <TOKEN> [field=value ...]` and the exit code is the outcome's
+        /// own: 0 REGISTERED / WOULD_REGISTER / ALREADY_SAME_KEY; 64 INVALID_INPUT; 70 FAILED;
+        /// 80 ALREADY_REGISTERED; 81 ALREADY_OTHER_KEY; 82 KEY_FILE_MISSING; 83
+        /// KEY_DOES_NOT_OPEN; 84 CERTIFICATE_EXPIRED; 85 KEY_OF_ANOTHER_PERSON; 86
+        /// NO_CERTIFICATE; 87 REGISTER_UNKNOWN; 88 REGISTER_NOT_TEST. Never a password, a
+        /// path, a name or a full tax number in that line.
+        #[arg(long)]
+        outcome_codes: bool,
     },
 
     /// Give a cashier his RENEWED key (a new certificate of the same person): it is opened
@@ -783,6 +792,28 @@ enum AdminCmd {
         #[arg(long, default_value_t = false)]
         off: bool,
     },
+    /// The problem journal — what went wrong on this gateway, by class, newest first (the
+    /// same as the admin page "Журнал проблем"). `--ack <N>` marks row N "переглянуто"
+    /// (nothing is deleted). Runs beside a serving gateway.
+    Problems {
+        #[arg(long)]
+        config: PathBuf,
+        /// Only this register's rows.
+        #[arg(long = "fn")]
+        fiscal_number: Option<String>,
+        /// Mark this row "переглянуто" first.
+        #[arg(long)]
+        ack: Option<i64>,
+    },
+    /// Sending statistics and error reports to the developer: shows the state; `--level
+    /// 0|1|2` sets it (0 — nothing is sent; 1 — statistics and errors; 2 — also extended
+    /// diagnostics of problem documents). The same switch as on the admin page "Шлюз".
+    Telemetry {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long)]
+        level: Option<u8>,
+    },
     /// A register's cash in the drawer across shifts: `carry` — a new shift opens with the
     /// previous shift's closing drawer; `reset` — with 0, like WebCheck (the default; the
     /// cashiers record the morning float with a service deposit). Applies from the next shift
@@ -1040,7 +1071,10 @@ fn run_as_service(
             service::LOG_PREFIX,
             service::LOG_KEEP_DAYS,
         ))
+        .finish()
+        .with(prro::telemetry::logs::ErrorCountLayer)
         .init();
+    prro::telemetry::sysinfo::mark_running_as_service();
     let config = layout.config.clone();
     // What the service manager is told a stop may take: the gateway's own grace window is
     // read from the config once it is loaded; before that, a generous fixed figure.
@@ -1082,7 +1116,13 @@ fn run_as_service(
     })
 }
 
+use tracing_subscriber::layer::SubscriberExt as _;
+use tracing_subscriber::util::SubscriberInitExt as _;
+
 fn main() -> anyhow::Result<()> {
+    // Crash capture first (`telemetry::crash`): a panic writes its record, then does what
+    // it did before (the previous hook runs; nothing about unwinding changes).
+    prro::telemetry::crash::install_hook();
     let cli = Cli::parse();
     // The service is handed to the Windows service manager before any async runtime exists
     // (its dispatcher owns the calling thread), and logs to a file, not to a console.
@@ -1106,6 +1146,9 @@ fn main() -> anyhow::Result<()> {
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
         )
+        .finish()
+        // ERROR / WARN counted by call site (`telemetry::logs`): never blocks logging.
+        .with(prro::telemetry::logs::ErrorCountLayer)
         .init();
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -1313,6 +1356,17 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 config,
                 fiscal_number,
             } => ledger_action(&config, ActionRequest::CheckHeld { fiscal_number }, None).await,
+            AdminCmd::CheckBeforeDeregistration {
+                config,
+                fiscal_number,
+            } => {
+                ledger_action(
+                    &config,
+                    ActionRequest::CheckBeforeDeregistration { fiscal_number },
+                    None,
+                )
+                .await
+            }
             AdminCmd::ResolveOperatorPending {
                 config,
                 fiscal_number,
@@ -1543,6 +1597,38 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 name,
                 key_path,
                 fiscal_number,
+                dry_run,
+                if_absent,
+                test_register_only,
+                outcome_codes,
+            } if dry_run || if_absent || test_register_only || outcome_codes => {
+                let options = prro::admin::AddOperatorOptions {
+                    dry_run,
+                    if_absent,
+                    test_register_only,
+                };
+                let code = prro::admin::run_add_operator_outcome(
+                    &config,
+                    inn,
+                    name,
+                    key_path,
+                    fiscal_number,
+                    options,
+                    outcome_codes,
+                )
+                .await;
+                if code != 0 {
+                    std::process::exit(code);
+                }
+                Ok(())
+            }
+            AdminCmd::AddOperator {
+                config,
+                inn,
+                name,
+                key_path,
+                fiscal_number,
+                ..
             } => match prro::admin::run_add_operator(
                 &config,
                 inn,
@@ -1561,28 +1647,6 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                     std::process::exit(err.exit_code());
                 }
             },
-            AdminCmd::ImportWebcheckOperators {
-                config,
-                fiscal_number,
-                webcheck_dir,
-                webcheck_fn,
-                only_inn,
-                dry_run,
-            } => {
-                let request = prro::webcheck_import::ImportRequest {
-                    fiscal_number,
-                    webcheck_dir,
-                    webcheck_fn,
-                    only_inn,
-                    dry_run,
-                };
-                let code =
-                    prro::webcheck_import::run_import_webcheck_operators(&config, &request).await;
-                if code != 0 {
-                    std::process::exit(code);
-                }
-                Ok(())
-            }
 
             // ─── W4-Z0 piece 8c — config management ───────────────
             AdminCmd::AddTaxGroup {
@@ -1902,6 +1966,32 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 .await,
                 "set-scheduled-z",
             ),
+            AdminCmd::Problems {
+                config,
+                fiscal_number,
+                ack,
+            } => match prro::problems::report::run_cli(&config, fiscal_number, ack).await {
+                Ok(text) => {
+                    print!("{text}");
+                    Ok(())
+                }
+                Err(e) => {
+                    eprintln!("prro admin problems: {e}");
+                    std::process::exit(2);
+                }
+            },
+            AdminCmd::Telemetry { config, level } => {
+                match prro::telemetry::consent::run_cli(&config, level).await {
+                    Ok(text) => {
+                        print!("{text}");
+                        Ok(())
+                    }
+                    Err(e) => {
+                        eprintln!("prro admin telemetry: {e}");
+                        std::process::exit(2);
+                    }
+                }
+            }
             AdminCmd::SetCashCarry {
                 config,
                 fiscal_number,

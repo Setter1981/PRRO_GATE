@@ -222,6 +222,25 @@ leftover `.pid` file does not block it), and a second `serve` on the same databa
 (`singleton lock: another prro process is already running`, exit 70). Recovery of a shift or
 a document that was in flight at the moment of a hard stop has not been driven on Windows.
 
+## 3e. Before a register is taken off the tax service's books
+
+Run `prro admin check-before-deregistration --config prro.toml --fn <FN>` (or the register's
+maintenance page, «Перевірити перед зняттям з обліку») before the business files the application
+to cancel the register's registration in its cabinet: Order 317 (section III point 2) wants every
+copy of a document issued offline, every Z report and the offline notices delivered first. The
+check is read-only — it writes nothing (no audit row, as `adopt-register --dry-run`), sends no
+document, and the gateway has no action that removes a register. It checks here that the
+register's cashier key is loaded, the register is `ONLINE`, its shift is closed, nothing is in
+flight or awaits a ruling, no document issued offline and no offline notice (a session's BEGIN /
+END) is undelivered, nothing is in manual reconciliation and every Z report is delivered; then it
+asks the tax service (`statusRro`, `lastChk`, with the register's own key at its own address — a
+test register at the test address) that no shift is open and the register is not offline there,
+and that its latest document is ours (by number or by content) and a Z report. One line per
+check, then the verdict: exit 0 — can be deregistered; 65 — not yet (the blocking lines say what
+to do; "worked in another program" names `adopt-register`); 75 / 77 — the tax service could not
+be asked. It cannot know whether the application was filed, nor any document another program
+issued on the register — the last line says so.
+
 ## 4. Not covered by this runbook
 
 - Service unit / autostart, log rotation, key rotation, moving to another machine.

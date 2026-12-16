@@ -7,4 +7,5 @@ live-dps	prro	prro	admin_ui::maintenance::tests::a_ruling_names_cancelled_docume
 live-dps	prro	prro	admin_ui::maintenance::tests::an_adoption_refused_for_the_mode_names_the_block_or_the_mode	false
 live-dps	prro	prro	admin_ui::maintenance::tests::every_hold_class_reads_as_its_own_sentence	false
 live-dps	prro	prro	admin_ui::maintenance::tests::modes_and_document_types_read_in_plain_words	false
+live-dps	prro	prro	admin_ui::maintenance::tests::the_check_before_deregistration_says_what_to_do_in_plain_words	false
 live-dps	prro	prro	admin_ui::maintenance::tests::the_readopt_confirmation_names_the_codes_only_when_there_are_some	false
