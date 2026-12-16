@@ -459,10 +459,7 @@ async fn a_three_day_outage_with_the_limits_lifted_stops_selling_at_the_offline_
         ("2026-07-06T11:00:00Z", "md-sell-off-1"),
         ("2026-07-06T20:00:00Z", "md-sell-off-2"),
     ] {
-        assert_eq!(
-            sell(&app, &registry, when, idem).await,
-            "OfflineLocalAck"
-        );
+        assert_eq!(sell(&app, &registry, when, idem).await, "OfflineLocalAck");
     }
 
     // ── Day 2: the 24 h auto-Z, then the cashier tries to work ──
@@ -562,7 +559,9 @@ async fn a_three_day_outage_with_the_limits_lifted_stops_selling_at_the_offline_
     );
     assert_eq!(after, ("ONLINE".to_string(), "CLOSED".to_string()));
     assert!(
-        !docs.iter().any(|d| d.contains("REQUIRES_MANUAL_RECONCILIATION")),
+        !docs
+            .iter()
+            .any(|d| d.contains("REQUIRES_MANUAL_RECONCILIATION")),
         "{docs:?}"
     );
     assert_eq!(sessions(app.db()).await, vec!["CLOSED"]);

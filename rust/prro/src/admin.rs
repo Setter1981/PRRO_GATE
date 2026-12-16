@@ -1316,14 +1316,12 @@ pub(crate) async fn refuse_go_offline_past_month_limit(
     {
         return Ok(());
     }
-    let used_up = crate::services::time_budget::offline_month_used_up(
-        pool,
-        clock,
-        toggles,
-        fiscal_number,
-    )
-    .await
-    .map_err(|e| AdminError::Infrastructure(format!("read the monthly offline time: {e}")))?;
+    let used_up =
+        crate::services::time_budget::offline_month_used_up(pool, clock, toggles, fiscal_number)
+            .await
+            .map_err(|e| {
+                AdminError::Infrastructure(format!("read the monthly offline time: {e}"))
+            })?;
     if used_up {
         return Err(AdminError::MonthLimitReached {
             fiscal_number: fiscal_number.to_string(),
