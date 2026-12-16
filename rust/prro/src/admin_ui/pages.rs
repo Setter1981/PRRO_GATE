@@ -1713,7 +1713,10 @@ mod tests {
         // The register's own card keeps the whole words.
         let c = card(&v, &names, now);
         assert!(c.contains(">стоп — потрібна людина</span>"), "{c}");
-        assert!(c.contains(">відкрита офлайн (чекає передачі в ДПС)</span>"), "{c}");
+        assert!(
+            c.contains(">відкрита офлайн (чекає передачі в ДПС)</span>"),
+            "{c}"
+        );
     }
 
     /// The overview's row: the register (its number linking to its page, «тест» for a test
