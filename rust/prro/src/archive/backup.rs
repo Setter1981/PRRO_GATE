@@ -50,8 +50,8 @@ pub enum SnapshotOutcome {
 }
 
 /// Snapshot the archive into `backup_dir` — always when `after_import` (a run just completed),
-/// else only when no snapshot is as new as its last completed import — then keep the newest
-/// `keep`.
+/// else only when no snapshot is as new as its last completed import (one is taken when that
+/// time cannot be told) — then keep the newest `keep`.
 pub async fn snapshot_archive(
     pool: &SqlitePool,
     archive_path: &Path,
@@ -64,12 +64,8 @@ pub async fn snapshot_archive(
         let newest = latest_snapshot(backup_dir, SNAPSHOT_LABEL).map(|(stamp, _)| stamp);
         let changed_at = last_change
             .and_then(|t| chrono::NaiveDateTime::parse_from_str(&t, "%Y-%m-%dT%H:%M:%SZ").ok());
-        match (newest, changed_at) {
-            (Some(newest), Some(changed)) if newest >= changed => {
-                return Ok(SnapshotOutcome::UpToDate)
-            }
-            (Some(_), None) => return Ok(SnapshotOutcome::UpToDate),
-            _ => {}
+        if matches!((newest, changed_at), (Some(newest), Some(changed)) if newest >= changed) {
+            return Ok(SnapshotOutcome::UpToDate);
         }
     }
     std::fs::create_dir_all(backup_dir)?;

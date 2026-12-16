@@ -1058,6 +1058,44 @@ async fn a_snapshot_is_taken_again_only_when_the_archive_changed() {
     assert_eq!(snapshots(&env).len(), 1, "no second snapshot");
 }
 
+/// The snapshot after an import failed: the same import again takes it, since the newest
+/// snapshot is older than the archive's last change — and an old snapshot is never deleted
+/// for its age.
+#[tokio::test]
+async fn a_snapshot_that_failed_is_taken_by_the_same_import_again() {
+    let env = env();
+    main_pool(&env).await.close().await;
+    // The backup directory cannot be made: a file stands where it should be.
+    std::fs::write(&env.backups, b"not a directory").unwrap();
+    let file = history().write(&env.root, "history.gz");
+    let first = import_command(&env.config, &file, false).await;
+    assert_eq!(first.code, 74, "{:#?}", first.lines);
+    assert!(
+        first.lines.last().unwrap().starts_with(
+            "WARNING: the import stands, but the archive's snapshot failed: "
+        ),
+        "{:#?}",
+        first.lines
+    );
+    assert_eq!(archived(&env).await, 19);
+
+    // The directory is back, holding a snapshot from years ago.
+    std::fs::remove_file(&env.backups).unwrap();
+    std::fs::create_dir_all(&env.backups).unwrap();
+    let old = env.backups.join("archive-20200101-000000-0123abcd.db");
+    std::fs::write(&old, b"a snapshot from years ago").unwrap();
+    let again = import_command(&env.config, &file, false).await;
+    assert_eq!(again.code, 0, "{:#?}", again.lines);
+    let last = again.lines.last().unwrap();
+    assert!(
+        last.starts_with("snapshot: ") && last.ends_with(" bytes, verified)"),
+        "a snapshot is taken, nothing pruned: {:#?}",
+        again.lines
+    );
+    assert!(old.exists(), "an archive snapshot never expires by age");
+    assert_eq!(snapshots(&env).len(), 2);
+}
+
 #[tokio::test]
 async fn the_doctor_line_counts_documents_registers_and_cut_off_runs() {
     let env = env();
