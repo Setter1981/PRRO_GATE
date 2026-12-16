@@ -40,7 +40,7 @@ use axum::response::Response;
 use sha2::{Digest, Sha256};
 
 use super::glossary::{self, Tone};
-use super::html::{esc, money};
+use super::html::{self, esc, money, RegisterTab};
 use super::ledger::ZTotals;
 use super::pages::{badge, format_qty, internal_error, now, session, signed_in_page, to_login};
 use super::pin::{self, CheckOutcome, DEFAULT_PIN};
@@ -1050,10 +1050,21 @@ fn simple_form(
     }
     s.push_str(&who_fields(ctx, cashier, op.path()));
     s.push_str(&format!(
-        "<div><button type=\"submit\">{}</button></div></form>",
+        "<div><button{} type=\"submit\">{}</button></div></form>",
+        button_class(op),
         esc(button)
     ));
     s
+}
+
+/// The class attribute of an operation's button: the X report and the service cash operations
+/// are side actions (outline); opening and closing the shift, a sale and a return are the main
+/// action of their group (filled, no class).
+fn button_class(op: ConsoleOp) -> &'static str {
+    match op {
+        ConsoleOp::XReport | ConsoleOp::ServiceIn | ConsoleOp::ServiceOut => " class=\"secondary\"",
+        ConsoleOp::OpenShift | ConsoleOp::ZReport | ConsoleOp::Sale | ConsoleOp::Return => "",
+    }
 }
 
 async fn render(
@@ -1074,7 +1085,10 @@ async fn render(
         Some((o, _)) if *o == op => flash.posted.clone(),
         _ => HashMap::new(),
     };
-    let mut body = format!("<p><a href=\"/kasa/{f}\">← Каса {f}</a></p><h1>Каса-консоль {f}</h1>");
+    let mut body = format!(
+        "{}<h1>Каса-консоль {f}</h1>",
+        html::register_head(fiscal_number, RegisterTab::Console)
+    );
     match node_state::get(&st.inner.main, fiscal_number).await {
         Ok(Some(ns)) => {
             let (mw, mt) =
@@ -1174,7 +1188,7 @@ async fn render(
         "<h2>Повернення</h2><div class=\"card\"><form method=\"get\" action=\"{}\" class=\"row-form\">\
          <div><label for=\"chek\">Фіскальний номер чека продажу (або офлайн-код)</label>\
          <input id=\"chek\" name=\"chek\" value=\"{}\" required></div>\
-         <div><button type=\"submit\">Знайти чек</button></div></form>",
+         <div><button class=\"secondary\" type=\"submit\">Знайти чек</button></div></form>",
         base(fiscal_number),
         esc(flash.original.as_ref().map(|o| o.number.as_str()).unwrap_or(""))
     ));
@@ -1240,7 +1254,7 @@ async fn render(
          <div><label for=\"pcur\">Поточний PIN</label><input id=\"pcur\" name=\"current\" type=\"password\" inputmode=\"numeric\" autocomplete=\"off\" required></div>\
          <div><label for=\"pnew\">Новий PIN (4–12 цифр)</label><input id=\"pnew\" name=\"new\" type=\"password\" inputmode=\"numeric\" autocomplete=\"off\" required></div>\
          <div><label for=\"prep\">Повторіть новий PIN</label><input id=\"prep\" name=\"confirm\" type=\"password\" inputmode=\"numeric\" autocomplete=\"off\" required></div>\
-         <div><button type=\"submit\">Змінити PIN</button></div></form>\
+         <div><button class=\"secondary\" type=\"submit\">Змінити PIN</button></div></form>\
          <p class=\"small\">PIN належить касирові, а не касі: той самий PIN діє на всіх касах, де він працює.</p></div>",
         base(fiscal_number),
         hidden("csrf", csrf),
@@ -1280,10 +1294,9 @@ async fn unavailable_page(
     match why {
         Unavailable::Page(r) => r,
         Unavailable::Text(t) => {
-            let f = esc(fiscal_number);
             let body = format!(
-                "<p><a href=\"/kasa/{f}\">← Каса {f}</a></p><div class=\"card\"><h1>Каса-консоль \
-                 недоступна</h1><p>{}</p></div>",
+                "{}<div class=\"card\"><h1>Каса-консоль недоступна</h1><p>{}</p></div>",
+                html::register_head(fiscal_number, RegisterTab::Console),
                 esc(&t)
             );
             let mut resp = signed_in_page(st, sess, "Каса-консоль недоступна", false, &body).await;
@@ -1895,6 +1908,21 @@ async fn pin_change(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The X report and the service cash operations are outline buttons; opening and closing
+    /// the shift, a sale and a return are filled (no class).
+    #[test]
+    fn side_operations_have_outline_buttons() {
+        for op in ConsoleOp::ALL {
+            let want = match op {
+                ConsoleOp::XReport | ConsoleOp::ServiceIn | ConsoleOp::ServiceOut => {
+                    " class=\"secondary\""
+                }
+                _ => "",
+            };
+            assert_eq!(button_class(op), want, "{op:?}");
+        }
+    }
 
     #[test]
     fn fixed_point_parsing_never_uses_floats() {

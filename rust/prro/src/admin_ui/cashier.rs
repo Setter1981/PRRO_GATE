@@ -24,7 +24,7 @@ use zeroize::Zeroizing;
 
 use super::forms;
 use super::glossary::Tone;
-use super::html::{self, esc, kyiv};
+use super::html::{self, esc, kyiv, RegisterTab};
 use super::pages::{cert_info, internal_error, key_badge, now, session, signed_in_page, to_login};
 use super::security::Session;
 use super::settings::{begin_change, listener_note, notice, post_guard};
@@ -81,7 +81,8 @@ async fn form_page(
     refusal: Option<&str>,
 ) -> Response {
     let mut body = format!(
-        "<p><a href=\"/kasa/{f}\">← Каса {f}</a></p><h1>Касири каси {f}</h1>",
+        "{}<h1>Касири каси {f}</h1>",
+        html::register_head(fiscal_number, RegisterTab::Cashiers),
         f = esc(fiscal_number)
     );
     if let Some(m) = refusal {
@@ -464,12 +465,13 @@ pub(super) async fn post(
     };
     let f = esc(&fiscal_number);
     let body = format!(
-        "<p><a href=\"/kasa/{f}\">← Каса {f}</a></p><h1>Касира додано</h1>{}\
+        "{}<h1>Касира додано</h1>{}\
          <div class=\"card\">{info}{fetched}{stored}\
          <p>Шлюз підхопить касира сам за кілька секунд — без перезапуску. Якщо на касі \
          відкрита зміна, доданий касир може працювати одразу; заміна основного касира \
          настає після закриття зміни.</p>{}</div>\
          <p class=\"pager\"><a href=\"/kasa/{f}\">До каси →</a></p>",
+        html::register_head(&fiscal_number, RegisterTab::Cashiers),
         notice(
             &format!("Ключ відкрито, касира додано до каси {fiscal_number}."),
             Tone::Ok
@@ -535,7 +537,7 @@ pub(super) async fn primary_confirm(
     let f = esc(&fiscal_number);
     let i = esc(&inn);
     let body = format!(
-        "<p><a href=\"/kasa/{f}/kasyr\">← Касири каси {f}</a></p><h1>Зробити касира основним?</h1>\
+        "{head}<h1>Зробити касира основним?</h1>\
          <div class=\"card\"><p>Касир з ІПН <span class=\"mono\">{i}</span> стане основним \
          касиром каси {f}: його ключем шлюз підписуватиме все, що не названо іншим касиром \
          (відновлення, досилання, автоматичний Z, запит офлайн-кодів). Якщо на касі відкрита \
@@ -544,6 +546,7 @@ pub(super) async fn primary_confirm(
          <form method=\"post\" action=\"/kasa/{f}/kasyr/{i}/osnovnyi\">\
          <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
          <button type=\"submit\">Так, зробити основним</button></form></div>",
+        head = html::register_head(&fiscal_number, RegisterTab::Cashiers),
         csrf = esc(&sess.csrf),
     );
     signed_in_page(&st, &sess, "Основний касир", false, &body).await
@@ -650,7 +653,8 @@ async fn form_page_with(
     done: &str,
 ) -> Response {
     let mut body = format!(
-        "<p><a href=\"/kasa/{f}\">← Каса {f}</a></p><h1>Касири каси {f}</h1>{}",
+        "{}<h1>Касири каси {f}</h1>{}",
+        html::register_head(fiscal_number, RegisterTab::Cashiers),
         notice(done, Tone::Ok),
         f = esc(fiscal_number)
     );
@@ -786,7 +790,7 @@ async fn cashiers_html(
                     "<p><b>Стане основним після закриття зміни.</b></p>\
                      <form method=\"post\" action=\"/kasa/{f}/kasyr-osnovnyi/skasuvannia\">\
                      <input type=\"hidden\" name=\"csrf\" value=\"{}\">\
-                     <button type=\"submit\">Скасувати зміну основного касира</button></form>",
+                     <button class=\"secondary\" type=\"submit\">Скасувати зміну основного касира</button></form>",
                     esc(&sess.csrf)
                 )
             } else {
@@ -929,12 +933,12 @@ pub(super) async fn renew_post(
             "Новий ключ збережено; шлюз перейде на нього сам.".to_string()
         }
     };
-    let f = esc(&fiscal_number);
     let body = format!(
-        "<p><a href=\"/kasa/{f}/kasyr\">← Касири каси {f}</a></p><h1>Новий ключ касира</h1>{}\
+        "{}<h1>Новий ключ касира</h1>{}\
          <div class=\"card\"><dl><dt>Новий ключ дійсний</dt><dd>{}</dd></dl><p>{}</p>\
          <p><b>Новий ключ має бути зареєстрований у податковій (форма 5-ПРРО) власником до \
          першої зміни касира з ним.</b></p></div>",
+        html::register_head(&fiscal_number, RegisterTab::Cashiers),
         notice(
             "Ключ відкрито і перевірено: він належить цьому касиру.",
             Tone::Ok
@@ -957,14 +961,15 @@ pub(super) async fn remove_confirm(
     let f = esc(&fiscal_number);
     let i = esc(&inn);
     let body = format!(
-        "<p><a href=\"/kasa/{f}/kasyr\">← Касири каси {f}</a></p><h1>Вилучити касира?</h1>\
+        "{head}<h1>Вилучити касира?</h1>\
          <div class=\"card\"><p>Касира з ІПН <span class=\"mono\">{i}</span> буде вилучено з \
          каси {f}: він більше не зможе працювати на ній, його ключ шлюз вивантажить сам за \
          кілька секунд. Запис про касира лишається в історії. Касира з відкритою ним зміною та \
          останнього касира каси не вилучають.</p>\
          <form method=\"post\" action=\"/kasa/{f}/kasyr/{i}/vyluchennia\">\
          <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
-         <button type=\"submit\">Так, вилучити касира</button></form></div>",
+         <button class=\"danger\" type=\"submit\">Так, вилучити касира</button></form></div>",
+        head = html::register_head(&fiscal_number, RegisterTab::Cashiers),
         csrf = esc(&sess.csrf),
     );
     signed_in_page(&st, &sess, "Вилучити касира", false, &body).await
@@ -1001,7 +1006,6 @@ pub(super) async fn remove_post(
             form_page(&st, &sess, &fiscal_number, &Typed::default(), Some(&m)).await
         }
         Ok(removed) => {
-            let f = esc(&fiscal_number);
             let primary = removed
                 .new_primary
                 .map(|p| {
@@ -1012,13 +1016,16 @@ pub(super) async fn remove_post(
                     )
                 })
                 .unwrap_or_default();
-            let body =
-                format!(
-                "<p><a href=\"/kasa/{f}/kasyr\">← Касири каси {f}</a></p><h1>Касира вилучено</h1>\
+            let body = format!(
+                "{}<h1>Касира вилучено</h1>\
                  {}<div class=\"card\">{primary}<p>Шлюз вивантажить його ключ сам за кілька \
                  секунд, без перезапуску (якщо на касі відкрита зміна — після її закриття; \
                  відкрити нову зміну касир уже не зможе).</p></div>",
-                notice(&format!("Касира вилучено з каси {fiscal_number}."), Tone::Ok),
+                html::register_head(&fiscal_number, RegisterTab::Cashiers),
+                notice(
+                    &format!("Касира вилучено з каси {fiscal_number}."),
+                    Tone::Ok
+                ),
             );
             signed_in_page(&st, &sess, "Касира вилучено", false, &body).await
         }
