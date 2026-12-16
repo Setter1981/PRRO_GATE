@@ -597,6 +597,10 @@ async fn a_known_key_lists_its_registers_and_the_register_is_added_with_its_cash
         "no silent browser refocus"
     );
     assert!(
+        !flow_part(&entry.body).contains("name=\"key_path\""),
+        "a new key comes only as a file"
+    );
+    assert!(
         s.requests().await.is_empty(),
         "opening the page asks nothing"
     );
@@ -1123,23 +1127,10 @@ async fn a_key_that_cannot_be_used_is_refused_on_the_first_screen_in_plain_words
     let r = s.first(&[("key", "new")], None).await;
     let text = refused(&r);
     assert!(
-        text.contains("Не заповнено: файл ключа (або шлях до нього), пароль до ключа, режим каси"),
+        text.contains("Не заповнено: файл ключа, пароль до ключа, режим каси"),
         "{text}"
     );
     assert_eq!(r.body.matches("class=\"field missing\"").count(), 3);
-
-    let r = s
-        .first(
-            &[
-                ("key", "new"),
-                ("password", PASSWORD),
-                ("fiscal_mode", "prod"),
-                ("key_path", "/somewhere/else.jks"),
-            ],
-            Some(("kasyr.jks", &new_key())),
-        )
-        .await;
-    assert!(refused(&r).contains("Вкажіть щось одне: файл ключа або шлях до нього"));
 
     let known = s.key_of("Олена Бойова").await;
     let r = s
@@ -1163,18 +1154,31 @@ async fn a_key_that_cannot_be_used_is_refused_on_the_first_screen_in_plain_words
         .await;
     assert!(refused(&r).contains("У теці ключів уже є файл «taken.jks»"));
 
+    // An upload that is not a key container, and one larger than any key.
     let r = s
         .first(
             &[
                 ("key", "new"),
                 ("password", PASSWORD),
                 ("fiscal_mode", "prod"),
-                ("key_path", "/nowhere/at/all.jks"),
             ],
-            None,
+            Some(("notes.jks", b"just some text, not a key")),
         )
         .await;
-    assert!(refused(&r).contains("Файл ключа не знайдено"));
+    assert!(refused(&r).contains("Файл не схожий на ключ"));
+    let mut too_big = new_key();
+    too_big.resize(prro::admin_ui::MAX_KEY_BYTES + 1, 0);
+    let r = s
+        .first(
+            &[
+                ("key", "new"),
+                ("password", PASSWORD),
+                ("fiscal_mode", "prod"),
+            ],
+            Some(("big.jks", &too_big)),
+        )
+        .await;
+    assert!(refused(&r).contains("Файл ключа завеликий"));
 
     drop(guard);
     assert!(
@@ -1310,24 +1314,16 @@ async fn sign_out_drops_the_sessions_drafts_only() {
 
 // ── the half state, said plainly ─────────────────────────────────────────────────────────────
 
-/// The register is added; the cashier is refused (here: the key file named by its path is gone
-/// by then). The page says exactly that and leads to the register's cashier page.
+/// The register is added; the cashier is refused (here: the file of the known key chosen on the
+/// first screen is gone by then). The page says exactly that and leads to the register's cashier
+/// page.
 #[tokio::test]
 async fn the_register_added_but_the_cashier_refused_is_said_plainly() {
     let s = stand(CommandUrl::Stub).await;
-    let elsewhere = s.dir.path().join("elsewhere");
-    std::fs::create_dir_all(&elsewhere).unwrap();
-    let path = elsewhere.join("kasyr-shliakh.jks");
-    std::fs::write(&path, new_key()).unwrap();
+    let key = s.key_of("Олена Бойова").await;
     let r = s
         .first(
-            &[
-                ("key", "new"),
-                ("password", PASSWORD),
-                ("fiscal_mode", "prod"),
-                ("key_path", &path.display().to_string()),
-                ("vruchnu", "1"),
-            ],
+            &[("key", &key), ("fiscal_mode", "prod"), ("vruchnu", "1")],
             None,
         )
         .await;
@@ -1341,7 +1337,7 @@ async fn the_register_added_but_the_cashier_refused_is_said_plainly() {
         )
         .await;
     assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
-    std::fs::remove_file(&path).unwrap();
+    std::fs::remove_file(s.dir.path().join("keys").join("prod.pfx")).unwrap();
     let mut fields = vec![("fiscal_mode", "prod"), ("cashier_name", HOLDER)];
     fields.extend(REVIEW_FIELDS);
     let r = s.form("/nova-kasa/perevirka", &d, &fields).await;
@@ -1639,46 +1635,6 @@ async fn the_old_flat_form_is_folded_on_the_entry_page_and_still_adds() {
         0,
         "the old form keeps no draft"
     );
-}
-
-/// A key file named by its path is held to the upload's limit: one byte over is refused with
-/// the size sentence and no draft is made; exactly at the limit it is read and judged by its
-/// content (here: not a key).
-#[tokio::test]
-async fn a_key_file_by_path_over_the_upload_limit_is_refused() {
-    let s = stand(CommandUrl::Stub).await;
-    let over = s.dir.path().join("over.jks");
-    std::fs::write(&over, vec![0u8; prro::admin_ui::MAX_KEY_BYTES + 1]).unwrap();
-    let at = s.dir.path().join("at.jks");
-    std::fs::write(&at, vec![0u8; prro::admin_ui::MAX_KEY_BYTES]).unwrap();
-    let first = |path: PathBuf| {
-        let stand = &s;
-        async move {
-            stand
-                .first(
-                    &[
-                        ("key", "new"),
-                        ("password", PASSWORD),
-                        ("fiscal_mode", "prod"),
-                        ("key_path", &path.display().to_string()),
-                    ],
-                    None,
-                )
-                .await
-        }
-    };
-    let r = first(over).await;
-    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
-    let text = visible_text(&r.body);
-    assert!(text.contains("Файл ключа завеликий"), "{text}");
-    assert_eq!(s.state.new_register_drafts(), 0, "nothing kept of it");
-
-    let r = first(at).await;
-    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
-    let text = visible_text(&r.body);
-    assert!(text.contains("Файл не схожий на ключ"), "{text}");
-    assert!(!text.contains("завеликий"), "at the limit: not too big");
-    assert!(s.requests().await.is_empty());
 }
 
 /// A PIN change and the PIN lockout end the session — and its drafts go with it, as on

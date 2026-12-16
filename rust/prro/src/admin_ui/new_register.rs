@@ -4,8 +4,9 @@
 //!
 //! 1. **Ключ** (`GET /nova-kasa`, the entry of «Нова каса»; `/nova-kasa/klyuch`): the key — one
 //!    the gateway knows ([`dps_fill::known_keys`], chosen by its cashier, never its file or
-//!    password) or a new one, given the way "Додати касира" takes one (a file uploaded or a path
-//!    on this computer, and its password, with the same checks) — and the register's mode. What
+//!    password) or a new one — a key file uploaded with its password (the upload checks of
+//!    "Додати касира"; a key that must stay where it lies is given by path on the old form or
+//!    the cashier page, not here) — and the register's mode. What
 //!    must already be done in the taxpayer's cabinet is folded at the top; below the form, only
 //!    what the gateway's LOCAL checks find wrong (the PC-clock check's verdict, the tax-service
 //!    addresses and the command API address of its config) — nothing is asked over the network
@@ -38,9 +39,9 @@
 //! password and an uploaded key file stay in it in [`Zeroizing`] buffers until «Додати касу» —
 //! never on a page, in a log, an audit row or on disk; the file is written into the keys folder
 //! only then (and removed again unless the cashier is registered — also when the request is
-//! dropped half-way, [`SavedUpload`]). A key file named by its path is held to an upload's size
-//! limit and read and opened outside the drafts lock. A known key's password stays where it is
-//! (the cashier's row).
+//! dropped half-way, [`SavedUpload`]); asking the tax service again copies the key out of the
+//! draft and opens it outside the drafts lock. A known key's password stays where it is (the
+//! cashier's row).
 //!
 //! Nothing here touches the write path. Network I/O — the tax service through `dps_fill`'s
 //! client, the CA inside `register_operator` — is never inside a database transaction.
@@ -334,14 +335,7 @@ impl std::fmt::Debug for Chosen {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let key = self.key.as_ref().map(|k| match &k.source {
             KeySource::Known(r) => format!("a key the gateway knows (operators row {})", r.row_id),
-            KeySource::New {
-                file: NewKeyFile::Path(_),
-                ..
-            } => "a new key: a file on this computer (path and password redacted)".to_string(),
-            KeySource::New {
-                file: NewKeyFile::Upload { data, .. },
-                ..
-            } => format!(
+            KeySource::New { data, .. } => format!(
                 "a new key: an uploaded file of {} bytes (name, bytes and password redacted)",
                 data.len()
             ),
@@ -382,20 +376,12 @@ struct KnownRef {
 enum KeySource {
     /// A cashier's key the gateway knows — its first operators row; its password stays there.
     Known(KnownRef),
-    /// A key given on the first screen, with its password.
+    /// A key file uploaded on the first screen (written into the keys folder only by «Додати
+    /// касу»: `name` is the file name it will have there), with its password.
     New {
-        file: NewKeyFile,
-        password: Zeroizing<Vec<u8>>,
-    },
-}
-
-enum NewKeyFile {
-    /// A file on this computer, named by its path.
-    Path(String),
-    /// An uploaded file: written into the keys folder only by «Додати касу».
-    Upload {
         name: String,
         data: Zeroizing<Vec<u8>>,
+        password: Zeroizing<Vec<u8>>,
     },
 }
 
@@ -536,24 +522,10 @@ impl Chosen {
         }
     }
 
-    /// The uploaded key file, when the key is one.
+    /// The uploaded key file, when the key is a new one.
     fn upload(&self) -> Option<(&str, &[u8])> {
         match self.key.as_ref().map(|k| &k.source) {
-            Some(KeySource::New {
-                file: NewKeyFile::Upload { name, data },
-                ..
-            }) => Some((name.as_str(), data.as_slice())),
-            _ => None,
-        }
-    }
-
-    /// The path of a new key named by its path.
-    fn typed_path(&self) -> Option<String> {
-        match self.key.as_ref().map(|k| &k.source) {
-            Some(KeySource::New {
-                file: NewKeyFile::Path(p),
-                ..
-            }) => Some(p.clone()),
+            Some(KeySource::New { name, data, .. }) => Some((name.as_str(), data.as_slice())),
             _ => None,
         }
     }
@@ -567,19 +539,13 @@ impl Chosen {
     }
 
     /// What the key is opened from to sign a question to the tax service — copied out of the
-    /// draft, so the key is read and opened outside the drafts lock ([`open_key_source`]).
+    /// draft, so the key is decrypted outside the drafts lock ([`open_key_source`]).
     fn key_source(&self, keys_dir: &FsPath) -> Result<KeyToAsk, String> {
         match self.key.as_ref().map(|k| &k.source) {
             Some(KeySource::Known(r)) => Ok(KeyToAsk::Known(r.row_id)),
             Some(KeySource::New {
-                file: NewKeyFile::Path(path),
-                password,
-            }) => Ok(KeyToAsk::Path {
-                path: path.clone(),
-                password: password.clone(),
-            }),
-            Some(KeySource::New {
-                file: NewKeyFile::Upload { name, data },
+                name,
+                data,
                 password,
             }) => Ok(KeyToAsk::Upload {
                 cer_base: keys_dir.join(name),
@@ -595,10 +561,6 @@ impl Chosen {
 /// copies, wiped when dropped).
 enum KeyToAsk {
     Known(i64),
-    Path {
-        path: String,
-        password: Zeroizing<Vec<u8>>,
-    },
     Upload {
         cer_base: PathBuf,
         data: Zeroizing<Vec<u8>>,
@@ -610,10 +572,6 @@ enum KeyToAsk {
 fn open_key_source(source: KeyToAsk) -> Result<AskWith, String> {
     match source {
         KeyToAsk::Known(row_id) => Ok(AskWith::Known(row_id)),
-        KeyToAsk::Path { path, password } => {
-            let data = read_key_file(&path)?;
-            open_in_memory(FsPath::new(&path), &data, &password).map(AskWith::New)
-        }
         KeyToAsk::Upload {
             cer_base,
             data,
@@ -672,12 +630,6 @@ fn key_text(r: &KeyRefusal) -> String {
     }
 }
 
-fn file_not_found(path: &str) -> String {
-    key_refusal_text(&KeyRefusal::NotUsable(KeyLoadFailure::FileNotFound(
-        PathBuf::from(path),
-    )))
-}
-
 const CER_BESIDE_REFUSED: &str = "Файл сертифіката поруч із ключем (з тією самою назвою) не \
                                   підходить до цього ключа або не читається. Приберіть його або \
                                   покладіть правильний.";
@@ -717,80 +669,36 @@ fn open_in_memory(
         })
 }
 
-/// The sentence of a key file larger than any key (an upload's or one named by its path).
-fn too_big_text() -> String {
-    format!(
-        "Файл ключа завеликий: ключ займає кілька кілобайтів, а прийнято не більше {} КіБ. \
-         Перевірте, що обрано саме файл ключа.",
-        MAX_KEY_BYTES / 1024
-    )
-}
-
-const NOT_A_KEY: &str = "Файл не схожий на ключ, який шлюз уміє відкрити (JKS, PFX, ZS2, Key-6).";
-
-/// A key file named by its path on this computer, checked the way an upload is: its size first,
-/// from the file system — a file larger than [`MAX_KEY_BYTES`] is refused and not read — then
-/// at most that much read, then the container format.
-fn read_key_file(path: &str) -> Result<Zeroizing<Vec<u8>>, String> {
-    use std::io::Read;
-    let limit = u64::try_from(MAX_KEY_BYTES).unwrap_or(u64::MAX);
-    let size = std::fs::metadata(path)
-        .map_err(|_| file_not_found(path))?
-        .len();
-    if size > limit {
-        return Err(too_big_text());
-    }
-    let mut data = Zeroizing::new(Vec::with_capacity(MAX_KEY_BYTES));
-    std::fs::File::open(path)
-        .and_then(|f| f.take(limit).read_to_end(&mut data))
-        .map_err(|_| file_not_found(path))?;
-    if prro_crypto::interop::prro::containers::detect_format(&data).is_none() {
-        return Err(NOT_A_KEY.to_string());
-    }
-    Ok(data)
-}
-
-/// A new key from the first screen: an uploaded file (the checks of "Додати касира") or a path,
-/// opened and its certificate checked. Nothing is written.
+/// A new key from the first screen — an uploaded file, with the upload checks of "Додати
+/// касира" — opened and its certificate checked. Nothing is written.
 fn open_new(
     keys_dir: &FsPath,
-    upload: Option<&forms::Part>,
-    key_path: &str,
+    upload: &forms::Part,
     password: Zeroizing<Vec<u8>>,
     now: DateTime<Utc>,
 ) -> Result<(ChosenKey, Option<SigningSession>), String> {
-    let (file, session) = match upload {
-        Some(p) => {
-            let name =
-                upload_name(p.filename.as_deref().unwrap_or_default()).map_err(str::to_string)?;
-            if p.data.len() > MAX_KEY_BYTES {
-                return Err(too_big_text());
-            }
-            if prro_crypto::interop::prro::containers::detect_format(&p.data).is_none() {
-                return Err(NOT_A_KEY.to_string());
-            }
-            let base = keys_dir.join(&name);
-            if base.exists() {
-                return Err(format!(
-                    "У теці ключів уже є файл «{name}». Шлюз не перезаписує ключі: перейменуйте \
-                     файл або вкажіть шлях до наявного."
-                ));
-            }
-            let session = open_in_memory(&base, &p.data, &password)?;
-            (
-                NewKeyFile::Upload {
-                    name,
-                    data: Zeroizing::new(p.data.to_vec()),
-                },
-                session,
-            )
-        }
-        None => {
-            let data = read_key_file(key_path)?;
-            let session = open_in_memory(FsPath::new(key_path), &data, &password)?;
-            (NewKeyFile::Path(key_path.to_string()), session)
-        }
-    };
+    let name =
+        upload_name(upload.filename.as_deref().unwrap_or_default()).map_err(str::to_string)?;
+    if upload.data.len() > MAX_KEY_BYTES {
+        return Err(format!(
+            "Файл ключа завеликий: ключ займає кілька кілобайтів, а прийнято не більше {} КіБ. \
+             Перевірте, що обрано саме файл ключа.",
+            MAX_KEY_BYTES / 1024
+        ));
+    }
+    if prro_crypto::interop::prro::containers::detect_format(&upload.data).is_none() {
+        return Err(
+            "Файл не схожий на ключ, який шлюз уміє відкрити (JKS, PFX, ZS2, Key-6).".to_string(),
+        );
+    }
+    let base = keys_dir.join(&name);
+    if base.exists() {
+        return Err(format!(
+            "У теці ключів уже є файл «{name}». Шлюз не перезаписує ключі: перейменуйте файл."
+        ));
+    }
+    let session = open_in_memory(&base, &upload.data, &password)?;
+    let data = Zeroizing::new(upload.data.to_vec());
     let shown = match &session {
         Some(s) => shown_of(s.cert_der()),
         None => KeyShown {
@@ -804,7 +712,11 @@ fn open_new(
     Ok((
         ChosenKey {
             shown,
-            source: KeySource::New { file, password },
+            source: KeySource::New {
+                name,
+                data,
+                password,
+            },
         },
         session,
     ))
@@ -1083,7 +995,7 @@ const F_INN: &str = "cashier_inn";
 
 fn field_name(field: &str) -> &'static str {
     match field {
-        F_KEY => "файл ключа (або шлях до нього)",
+        F_KEY => "файл ключа",
         F_PASSWORD => "пароль до ключа",
         F_MODE => "режим каси",
         F_FN => "фіскальний номер каси",
@@ -1133,7 +1045,6 @@ const PREPARATION: &str = "<details class=\"flow-prep\"><summary>Що має б�
 /// What the first screen's form had (put back after a refusal). Never the password or the file.
 struct KeyForm {
     choice: String,
-    key_path: String,
     mode: Option<FiscalMode>,
 }
 
@@ -1252,11 +1163,9 @@ fn key_screen(
         "<form method=\"post\" action=\"/nova-kasa/klyuch\" enctype=\"multipart/form-data\" \
          class=\"card flow-form\">\
          <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">{d_field}{choose}\
-         <fieldset class=\"field{key_c}\"><legend>Файл нового ключа — одне з двох</legend>\
-         <div><label for=\"nk-file\">Файл ключа (JKS, PFX, ZS2 або Key-6, до {kib} КіБ)</label>\
+         <div class=\"field{key_c}\"><label for=\"nk-file\">Файл нового ключа (JKS, PFX, ZS2 \
+         або Key-6, до {kib} КіБ)</label>\
          <input id=\"nk-file\" name=\"key_file\" type=\"file\"{key_i}></div>\
-         <div><label for=\"nk-path\">або шлях до файлу ключа на цьому комп'ютері</label>\
-         <input id=\"nk-path\" name=\"key_path\" value=\"{path}\"{key_i}></div></fieldset>\
          <div class=\"field{pw_c}\"><label for=\"nk-pw\">Пароль до ключа (для ключа зі списку не \
          потрібен)</label>\
          <input id=\"nk-pw\" name=\"password\" type=\"password\" autocomplete=\"off\"{pw_i}></div>\
@@ -1273,7 +1182,6 @@ fn key_screen(
          лише в пам'яті, доки ви не додасте касу (щонайбільше {DRAFT_LIFETIME_MINUTES} хвилин), а \
          файл ключа збереже в теці ключів шлюзу тільки тоді.</p></form>",
         csrf = esc(&sess.csrf),
-        path = esc(&typed.key_path),
         kib = MAX_KEY_BYTES / 1024,
         t = checked(typed.mode == Some(FiscalMode::Test)),
         p = checked(typed.mode == Some(FiscalMode::Prod)),
@@ -1339,7 +1247,6 @@ async fn key_response(
 pub(super) async fn start(st: &AdminUiState, sess: &Session) -> Response {
     let typed = KeyForm {
         choice: NEW_KEY.to_string(),
-        key_path: String::new(),
         mode: None,
     };
     key_response(st, sess, None, &typed, None, &[], StatusCode::OK).await
@@ -1368,7 +1275,6 @@ pub(super) async fn key_page(
             NEW_KEY
         }
         .to_string(),
-        key_path: String::new(),
         mode: view.mode,
     };
     key_response(
@@ -1383,13 +1289,13 @@ pub(super) async fn key_page(
     .await
 }
 
-/// A refusal of the first screen, with what must be given again: the gateway keeps neither the
-/// password nor the file of a refused key.
-fn again(m: &str, retype: bool, uploaded: bool) -> String {
-    match (retype, uploaded) {
-        (true, true) => format!("{m} Файл ключа й пароль шлюз не зберігає — вкажіть їх ще раз."),
-        (true, false) => format!("{m} Пароль шлюз не зберігає — введіть його ще раз."),
-        (false, _) => m.to_string(),
+/// A refusal of the first screen, with what must be given again when a new key's file came with
+/// it: the gateway keeps neither the password nor the file of a refused key.
+fn again(m: &str, retype: bool) -> String {
+    if retype {
+        format!("{m} Файл ключа й пароль шлюз не зберігає — вкажіть їх ще раз.")
+    } else {
+        m.to_string()
     }
 }
 
@@ -1433,7 +1339,6 @@ pub(super) async fn key_post(
             .filter(|c| !c.is_empty())
             .unwrap_or(NEW_KEY)
             .to_string(),
-        key_path: form.text("key_path").unwrap_or_default().trim().to_string(),
         mode: form
             .text("fiscal_mode")
             .and_then(|m| FiscalMode::from_sql_str(m.trim())),
@@ -1464,10 +1369,9 @@ pub(super) async fn key_post(
         }};
     }
     let new_key = typed.choice == NEW_KEY;
-    let file_given = upload.is_some() || !typed.key_path.is_empty();
-    let retype = new_key && file_given;
+    let retype = new_key && upload.is_some();
     let mut missing = Vec::new();
-    if new_key && !file_given {
+    if new_key && upload.is_none() {
         missing.push(F_KEY);
     }
     if new_key && password.iter().all(|b| b.is_ascii_whitespace()) {
@@ -1477,25 +1381,12 @@ pub(super) async fn key_post(
         missing.push(F_MODE);
     }
     if !missing.is_empty() {
-        refuse!(
-            &again(&missing_sentence(&missing), retype, upload.is_some()),
-            &missing
-        );
+        refuse!(&again(&missing_sentence(&missing), retype), &missing);
     }
-    if !new_key && file_given {
+    if !new_key && upload.is_some() {
         refuse!(
             "Оберіть щось одне: ключ зі списку або файл нового ключа (тоді в списку — «Новий \
              ключ»).",
-            &[F_KEY]
-        );
-    }
-    if upload.is_some() && !typed.key_path.is_empty() {
-        refuse!(
-            &again(
-                "Вкажіть щось одне: файл ключа або шлях до нього.",
-                retype,
-                true
-            ),
             &[F_KEY]
         );
     }
@@ -1505,8 +1396,11 @@ pub(super) async fn key_post(
 
     // The key, opened and checked — refused here, before anything else.
     let opened: Result<(Option<ChosenKey>, Option<AskWith>), String> = if new_key {
-        open_new(&s.keys_dir, upload, &typed.key_path, password, now)
-            .map(|(k, session)| (Some(k), Some(AskWith::New(session))))
+        match upload {
+            Some(file) => open_new(&s.keys_dir, file, password, now)
+                .map(|(k, session)| (Some(k), Some(AskWith::New(session)))),
+            None => Err(missing_sentence(&[F_KEY])),
+        }
     } else if typed.choice == CURRENT_KEY {
         match prior.as_ref().and_then(|v| v.key.as_ref()) {
             Some(k) => Ok((None, k.known.as_ref().map(|r| AskWith::Known(r.row_id)))),
@@ -1519,7 +1413,7 @@ pub(super) async fn key_post(
     };
     let (chosen_key, ask_with) = match opened {
         Ok(x) => x,
-        Err(m) => refuse!(&again(&m, retype, upload.is_some()), &[]),
+        Err(m) => refuse!(&again(&m, retype), &[]),
     };
 
     let id = match id {
@@ -2485,12 +2379,10 @@ pub(super) async fn add_post(
             refuse!(&m, &[])
         }
     };
-    let typed_path = taken.chosen.typed_path();
-    let key_path = match (&saved, &known, typed_path) {
-        (Some(upload), _, _) => upload.path.display().to_string(),
-        (None, Some((p, _)), _) => p.clone(),
-        (None, None, Some(p)) => p,
-        (None, None, None) => {
+    let key_path = match (&saved, &known) {
+        (Some(upload), _) => upload.path.display().to_string(),
+        (None, Some((p, _))) => p.clone(),
+        (None, None) => {
             drop(changing);
             refuse!("Ключ не обрано — поверніться до кроку «Ключ».", &[])
         }
@@ -2863,66 +2755,33 @@ mod tests {
         assert!(!key.exists() && cer.exists(), "an older certificate stays");
     }
 
-    /// A key file named by its path is held to the upload's limit: one byte over is refused
-    /// with the size sentence (the file is not read); exactly at it, it is read and judged by
-    /// its content.
-    #[test]
-    fn a_key_file_by_path_is_held_to_the_upload_limit() {
-        let dir = tempfile::tempdir().unwrap();
-        let over = dir.path().join("over.jks");
-        std::fs::write(&over, vec![0u8; MAX_KEY_BYTES + 1]).unwrap();
-        let over = over.display().to_string();
-        assert_eq!(read_key_file(&over).err(), Some(too_big_text()));
-        let at = dir.path().join("at.jks");
-        std::fs::write(&at, vec![0u8; MAX_KEY_BYTES]).unwrap();
-        assert_eq!(
-            read_key_file(&at.display().to_string()).err().as_deref(),
-            Some(NOT_A_KEY),
-            "at the limit: read, then refused for what it is"
-        );
-        let missing = dir.path().join("none.jks").display().to_string();
-        assert_eq!(
-            read_key_file(&missing).err(),
-            Some(file_not_found(&missing))
-        );
-    }
-
     impl Drafts {
         fn ids(&self) -> Vec<String> {
             self.lock().iter().map(|d| d.id.clone()).collect()
         }
     }
 
-    /// A draft's `Debug` names no password, no key file name or bytes, no path.
+    /// A draft's `Debug` names no password, no key file name or bytes.
     #[test]
     fn a_drafts_debug_hides_the_secret() {
         let password = "Sekret-Pass-90417";
-        let mut c = Chosen {
+        let c = Chosen {
             mode: Some(FiscalMode::Prod),
             key: Some(ChosenKey {
                 shown: KeyShown::default(),
                 source: KeySource::New {
-                    file: NewKeyFile::Path("/home/owner/keys/secret-dir/key.jks".into()),
+                    name: "upload-name.pfx".into(),
+                    data: Zeroizing::new(b"KEYBYTES-77".to_vec()),
                     password: Zeroizing::new(password.as_bytes().to_vec()),
                 },
             }),
             ..Chosen::default()
         };
         let text = format!("{c:?}");
-        for secret in [password, "secret-dir", "key.jks"] {
+        for secret in [password, "upload-name", "KEYBYTES"] {
             assert!(!text.contains(secret), "{secret} in {text}");
         }
         assert!(text.contains("redacted"), "{text}");
-        c.key = Some(ChosenKey {
-            shown: KeyShown::default(),
-            source: KeySource::New {
-                file: NewKeyFile::Upload {
-                    name: "upload-name.pfx".into(),
-                    data: Zeroizing::new(b"KEYBYTES-77".to_vec()),
-                },
-                password: Zeroizing::new(password.as_bytes().to_vec()),
-            },
-        });
         let draft = Draft {
             id: "id-1".into(),
             owner: A,
