@@ -99,12 +99,16 @@ ends) and per stop — never a payload byte:
   (`end-to-end` in `pass`: the bridge does not see it).
 - `c2s`, `s2c` — bytes passed on, client → server and back (in `pass` the TLS bytes, in
   `bridge` the decrypted ones).
-- `end` — `client-closed`, `server-closed` (`(without close_notify)` when a TLS side just cut
-  the connection), `client-error (…)`, `server-error (…)`, `half-close-timeout` (one side ended,
-  the other did not within 30 s), `stop`, `refused (…)`, `upstream-unreachable (…)`,
-  `upstream-tls-failed (…)` (the test server's certificate failed the check, or its handshake),
-  `client-tls-failed (…)` (typically: the client does not trust `bridge-ca.pem` yet),
-  `alpn-mismatch (…)`.
+- `end` — `client-closed`, `server-closed` (the side the bridge saw end first; `(without
+  close_notify)` when a TLS side just cut the connection — in `pass`, when the server closes in
+  answer to the client, either may show), `client-error (…)`, `server-error (…)`,
+  `half-close-timeout` (one side ended, the other did not within 30 s), `stop`, `refused (…)`,
+  `upstream-unreachable (…)`, `upstream-tls-failed (…)` (the test server's certificate failed
+  the check, or its handshake), `client-tls-failed (…)` (typically: the client does not trust
+  `bridge-ca.pem` yet), `alpn-mismatch (…)`.
+
+A client must connect by the NAME `cabinet.tax.gov.ua` (that is what the hosts line is for): a
+connection by IP address carries no name and is refused.
 
 ## Stop and undo everything
 
@@ -136,3 +140,40 @@ Windows.
 The tests use loopback only: a TLS 1.3-only stub with a test CA of its own stands in for the
 test server (it is reachable only through a constructor that exists in test builds — the
 program cannot be pointed anywhere else), the tests play the old client and the gateway.
+
+## Why ECDSA P-256
+
+`init` makes ECDSA P-256 keys with SHA-256 signatures. The `ring` backend (the gateway's)
+cannot generate RSA keys; RSA would need a second crypto backend. P-256 / SHA-256 is offered by
+every TLS 1.2 client of the last decade, and the gRPC library's default TLS 1.2 cipher list has
+ECDHE-ECDSA-AES128-GCM-SHA256 and ECDHE-ECDSA-AES256-GCM-SHA384, both of which the bridge
+serves. If the client program's environment sets `GRPC_SSL_CIPHER_SUITES` to RSA-only suites,
+the handshake fails with `client-tls-failed` (then the server key would have to be RSA).
+
+## Verified / not verified
+
+Verified by the tests (Linux, on the build server, 2026-12-16): a TLS 1.2-only client with
+ALPN `h2` (also `grpc-exp,h2`) through the bridge to a TLS 1.3-only stub — TLS 1.2 and `h2` on
+the client leg, TLS 1.3 and `h2` on the upstream leg, the client saw the bridge's certificate;
+the same client straight at the stub gets a `protocol_version` alert; a TLS 1.3 client passes
+through and sees the stub's own certificate; a wrong name (`prro.tax.gov.ua`, another) or none
+refused in both modes with no upstream connection; garbage, half a ClientHello, silence and an
+early close refused with no upstream connection; an upstream certificate from an untrusted CA
+or for another name refused and the client closed; a ClientHello in 16-byte TCP segments routed
+right in both modes; 4 MiB each way at once, byte for byte, in both modes; a stop closing open
+connections; `init` refusing a second time with the files unchanged, the server certificate
+valid for the name only, the CA's name constraint rejecting a certificate it signed for another
+name; `run` refusing bad settings (and `SSL_CERT_FILE` / `SSL_CERT_DIR`) before resolving
+anything. The ClientHello parser against every cut of real rustls ClientHellos, the same split
+over several TLS records, and broken ones.
+
+Teeth checked (2026-12-16, each turned its tests red, then reverted — branches
+`canary/tls-bridge-1`, `canary/tls-bridge-2`): the classification inverted; the upstream
+certificate check replaced by one that accepts anything.
+
+Built for Windows on the build server with `x86_64-pc-windows-gnu` (mingw) and linted for it;
+the `x86_64-pc-windows-msvc` build and the Windows test run are for CI or the stand.
+
+**Not verified:** against the real test server; with the real client program (its gRPC
+library's actual cipher list, signature algorithms and handling of the name-constrained CA are
+reasoned, not seen); a run on a Windows PC (Ctrl+C / console events).
