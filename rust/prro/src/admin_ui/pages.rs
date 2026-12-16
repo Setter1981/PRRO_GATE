@@ -366,17 +366,20 @@ fn taxpayer_line(cfg: &FnConfig) -> String {
     parts.join(" · ")
 }
 
+/// The register's mode in words and its tone.
+fn node_mode_word(s: &StatusResponse) -> (&'static str, Tone) {
+    glossary::node_mode(&s.node_mode).unwrap_or(("невідомий режим", Tone::Warn))
+}
+
 /// The register's mode, as a badge.
 fn node_mode_badge(s: &StatusResponse) -> String {
-    let (word, tone) = glossary::node_mode(&s.node_mode).unwrap_or(("невідомий режим", Tone::Warn));
+    let (word, tone) = node_mode_word(s);
     badge(word, tone)
 }
 
-/// The shift's state as a badge.
-fn shift_badge(s: &StatusResponse) -> String {
-    let (shift_word, shift_tone) =
-        glossary::shift_state(&s.shift_state).unwrap_or(("невідомий стан зміни", Tone::Warn));
-    badge(shift_word, shift_tone)
+/// The shift's state in words and its tone.
+fn shift_word(s: &StatusResponse) -> (&'static str, Tone) {
+    glossary::shift_state(&s.shift_state).unwrap_or(("невідомий стан зміни", Tone::Warn))
 }
 
 /// When and by whom the open shift was opened (plain text, «з <time>, касир <name>»); `None`
@@ -404,7 +407,8 @@ fn shift_opener(
 
 /// The shift's state as a badge; an open shift adds when and by whom it was opened.
 fn shift_html(v: &RegisterView, s: &StatusResponse, names: &HashMap<String, String>) -> String {
-    let mut shift_html = shift_badge(s);
+    let (word, tone) = shift_word(s);
+    let mut shift_html = badge(word, tone);
     if let Some(opener) = shift_opener(v, s, names) {
         shift_html.push_str(&format!("<div class=\"small\">{}</div>", esc(&opener)));
     }
@@ -417,6 +421,17 @@ fn titled_td(title: Option<&str>, inner: &str) -> String {
         Some(t) => format!("<td title=\"{}\">{inner}</td>", esc(t)),
         None => format!("<td>{inner}</td>"),
     }
+}
+
+/// A one-line cell of the overview with a status badge: the word up to its explanation
+/// («стоп — потрібна людина» → «стоп», «відкрита офлайн (чекає …)» → «відкрита офлайн»); the
+/// whole word, when cut, and `detail`, when any, `; `-joined in the cell's `title`.
+fn badge_cell(word: &str, tone: Tone, detail: Option<&str>) -> String {
+    let cut = [" — ", " ("].iter().filter_map(|sep| word.find(sep)).min();
+    let shown = cut.map_or(word, |at| &word[..at]);
+    let title: Vec<&str> = cut.map(|_| word).into_iter().chain(detail).collect();
+    let title = (!title.is_empty()).then(|| title.join("; "));
+    titled_td(title.as_deref(), &badge(shown, tone))
 }
 
 /// The offline session now: its time against the limit, or "not offline".
@@ -569,29 +584,35 @@ fn offline_cell(v: &RegisterView, s: &StatusResponse) -> String {
 /// `title`; «ключ не завантажено» when there is none.
 fn key_cell(v: &RegisterView, now: DateTime<Utc>) -> String {
     let Some(k) = &v.key else {
-        return titled_td(None, &badge("ключ не завантажено", Tone::Bad));
+        return badge_cell("ключ не завантажено", Tone::Bad, None);
     };
     let (word, tone) = key_word(k.valid_to, now);
     let until = k.valid_to.map(|to| format!("до {}", kyiv(to)));
-    titled_td(until.as_deref(), &badge(&word, tone))
+    badge_cell(&word, tone, until.as_deref())
 }
 
 /// The overview's «Увага» cell: «Усе гаразд», or ONE badge «потребує уваги: N» — a link to the
 /// register's page, where each is said in full (a blocked register's «Прийняти касу заново»
-/// too) — with the sentences `; `-joined in its `title`.
+/// too) — with the sentences `; `-joined in its `title` (one full stop, at the end).
 fn attention_cell(v: &RegisterView, s: &StatusResponse) -> String {
     if s.attention.is_empty() {
-        return titled_td(None, &badge("Усе гаразд", Tone::Ok));
+        return badge_cell("Усе гаразд", Tone::Ok, None);
     }
     let sentences: Vec<String> = s
         .attention
         .iter()
-        .map(|code| attention_sentence(v, code))
+        .map(|code| {
+            let sentence = attention_sentence(v, code);
+            match sentence.strip_suffix('.') {
+                Some(bare) => bare.to_string(),
+                None => sentence,
+            }
+        })
         .collect();
     titled_td(
         None,
         &format!(
-            "<a class=\"badge {}\" href=\"/kasa/{}\" title=\"{}\">потребує уваги: {}</a>",
+            "<a class=\"badge {}\" href=\"/kasa/{}\" title=\"{}.\">потребує уваги: {}</a>",
             Tone::Bad.class(),
             esc(&v.cfg.fiscal_number),
             esc(&sentences.join("; ")),
@@ -604,7 +625,8 @@ fn attention_cell(v: &RegisterView, s: &StatusResponse) -> String {
 /// are in the cells' `title`: its number (the link to its page) with «тест» for a test
 /// register, payer · point (cut by the stylesheet, in full in the `title`), the tax number, the
 /// VAT payer number (empty when none), then mode, shift, offline time, key, and how many things
-/// need attention. A register that never started says so across the last five columns.
+/// need attention. A status word's explanation is cut into the cell's `title` (see
+/// `badge_cell`). A register that never started says so across the last five columns.
 fn overview_row(v: &RegisterView, names: &HashMap<String, String>, now: DateTime<Utc>) -> String {
     let f = esc(&v.cfg.fiscal_number);
     let test = match v.cfg.fiscal_mode {
@@ -625,10 +647,13 @@ fn overview_row(v: &RegisterView, names: &HashMap<String, String>, now: DateTime
             out.push_str("<td colspan=\"5\" class=\"small\">ще не запускалась у цьому шлюзі</td>")
         }
         Some(s) => {
-            out.push_str(&titled_td(None, &node_mode_badge(s)));
-            out.push_str(&titled_td(
+            let (mode, mode_tone) = node_mode_word(s);
+            out.push_str(&badge_cell(mode, mode_tone, None));
+            let (shift, shift_tone) = shift_word(s);
+            out.push_str(&badge_cell(
+                shift,
+                shift_tone,
                 shift_opener(v, s, names).as_deref(),
-                &shift_badge(s),
             ));
             out.push_str(&offline_cell(v, s));
             out.push_str(&key_cell(v, now));
@@ -1636,6 +1661,61 @@ mod tests {
         }
     }
 
+    /// The attention badge's `title` for `codes`: the sentences (escaped) without their full
+    /// stops, `; `-joined, one full stop at the end.
+    fn joined(codes: &[&str]) -> String {
+        let bare: Vec<String> = codes
+            .iter()
+            .map(|c| esc(glossary::attention(c).unwrap().strip_suffix('.').unwrap()))
+            .collect();
+        format!("{}.", bare.join("; "))
+    }
+
+    /// A status word's explanation does not widen the row: the badge says the word up to « — »
+    /// or « (», the whole word is in the cell's `title` — before the cell's own detail.
+    #[test]
+    fn a_status_words_explanation_goes_into_the_title() {
+        let now = Utc::now();
+        let mut names = HashMap::new();
+        names.insert("1234567890".to_string(), "Іван Петренко".to_string());
+        let mut s = status(0, &[]);
+        s.node_mode = "STOP_MODE".into();
+        s.shift_state = "OPENED_LOCAL_PENDING_DRAIN".into();
+        let mut v = view(Some(s));
+        v.shift = Some(ShiftOpening {
+            opened_by_cashier_id: "1234567890".into(),
+            opened_at: Some("2026-12-09T06:15:00Z".into()),
+        });
+        let to = now + chrono::Duration::days(5) + chrono::Duration::hours(1);
+        v.key = Some(CertInfo {
+            holder: "Іван Петренко".into(),
+            issuer: "АЦСК".into(),
+            serial: "01".into(),
+            key_id: None,
+            valid_from: None,
+            valid_to: Some(to),
+        });
+        let row = overview_row(&v, &names, now);
+        for part in [
+            "<td title=\"стоп — потрібна людина\"><span class=\"badge bad\">стоп</span></td>"
+                .to_string(),
+            "<td title=\"відкрита офлайн (чекає передачі в ДПС); з 09.12.2026 08:15, касир Іван \
+             Петренко\"><span class=\"badge info\">відкрита офлайн</span></td>"
+                .to_string(),
+            format!(
+                "<td title=\"закінчується через 5 днів — терміново замініть; до {}\"><span \
+                 class=\"badge bad\">закінчується через 5 днів</span></td>",
+                kyiv(to)
+            ),
+        ] {
+            assert!(row.contains(&part), "{part}: {row}");
+        }
+        // The register's own card keeps the whole words.
+        let c = card(&v, &names, now);
+        assert!(c.contains(">стоп — потрібна людина</span>"), "{c}");
+        assert!(c.contains(">відкрита офлайн (чекає передачі в ДПС)</span>"), "{c}");
+    }
+
     /// The overview's row: the register (its number linking to its page, «тест» for a test
     /// register), payer · point, the tax number, the VAT payer number (empty: none), mode,
     /// shift, the offline badge (the session and the undelivered documents in its `title`), key,
@@ -1697,12 +1777,11 @@ mod tests {
         ];
         let sentence = |c: &str| esc(glossary::attention(c).unwrap());
         let row = overview_row(&view(Some(status(0, &codes))), &names, now);
-        let all = codes.map(sentence);
         assert!(
             row.contains(&format!(
                 "<a class=\"badge bad\" href=\"/kasa/4000000001\" title=\"{}\">потребує уваги: \
                  4</a>",
-                all.join("; ")
+                joined(&codes)
             )),
             "{row}"
         );
@@ -1849,16 +1928,18 @@ mod tests {
         );
         let three = ["NODE_STOP_MODE", "NO_SIGNING_KEY", "NO_OFFLINE_CODES"];
         let row = overview_row(&view(Some(status(0, &three))), &names, now);
+        let bare = |c: &str| sentence(c).strip_suffix('.').unwrap().to_string();
         assert!(
             row.ends_with(&format!(
-                "<td><a class=\"badge bad\" href=\"/kasa/4000000001\" title=\"{}; {}; {}\">\
+                "<td><a class=\"badge bad\" href=\"/kasa/4000000001\" title=\"{}; {}; {}.\">\
                  потребує уваги: 3</a></td></tr>",
-                sentence(three[0]),
-                sentence(three[1]),
-                sentence(three[2])
+                bare(three[0]),
+                bare(three[1]),
+                bare(three[2])
             )),
             "{row}"
         );
+        assert!(!row.contains(".;"), "{row}");
         assert!(!row.contains("Усе гаразд"), "{row}");
     }
 

@@ -237,9 +237,11 @@ h2{margin-top:var(--s5)}
 @media (max-width:1100px){.split{grid-template-columns:minmax(0,1fr)}.split>.side-list{position:static}}
 /* The registers list (overview): one line per register, nothing wraps; the details are in the
    cells' title; a narrow window scrolls the table sideways (.table-wrap). */
-table.regs th,table.regs td{white-space:nowrap;vertical-align:middle;padding:5px 10px}
-table.regs td.org{max-width:16rem;overflow:hidden;text-overflow:ellipsis}
-table.regs .badge{white-space:nowrap}
+table.regs{font-size:.86rem}
+table.regs th,table.regs td{white-space:nowrap;vertical-align:middle;padding:5px 7px}
+table.regs td.org{width:100%;max-width:0;min-width:8rem;overflow:hidden;text-overflow:ellipsis}
+table.regs .badge{white-space:nowrap;font-size:.8rem;padding:0 7px}
+table.regs .mono{font-size:.82rem}
 table.regs a.badge{text-decoration:none}
 table.regs a.badge:hover{text-decoration:underline}
 "#;
