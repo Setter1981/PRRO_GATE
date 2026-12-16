@@ -137,13 +137,11 @@ pub fn read(files: &[PathBuf]) -> Result<Spool, SpoolError> {
             path: path.clone(),
             reason: e.to_string(),
         })?;
-        let mut line_number: u64 = 0;
-        for raw in bytes.split_inclusive(|&b| b == b'\n') {
+        for (line_number, raw) in (1u64..).zip(bytes.split_inclusive(|&b| b == b'\n')) {
             if raw.last() != Some(&b'\n') {
                 // The tap is writing this line right now.
                 break;
             }
-            line_number += 1;
             let Ok(text) = std::str::from_utf8(raw) else {
                 unreadable += 1;
                 continue;
@@ -249,7 +247,7 @@ fn parse_line(text: &str) -> Parsed {
 
 /// Lower- or upper-case hex, two digits a byte.
 fn unhex(text: &str) -> Option<Vec<u8>> {
-    if text.len() % 2 != 0 {
+    if !text.len().is_multiple_of(2) {
         return None;
     }
     text.as_bytes()
