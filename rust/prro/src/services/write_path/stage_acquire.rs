@@ -1682,10 +1682,11 @@ async fn excise_record(
         }
     }
     if !failures.is_empty() {
+        let failed = Value::Array(failures.clone()).to_string();
         tracing::error!(
             fiscal_number = %fn_id,
             document_id = %document_hex,
-            failures = %Value::Array(failures.clone()),
+            failures = %failed,
             "excise stamps of a receipt not recorded in the ledger; the receipt goes on"
         );
         let payload = json!({
