@@ -1474,7 +1474,7 @@ pub fn uktzed_heading(code: Option<&str>) -> Option<String> {
         .filter(|c| !c.is_whitespace())
         .take(4)
         .collect();
-    (heading.len() == 4 && heading.bytes().all(|b| b.is_ascii_digit())).then_some(heading)
+    (heading.len() == 4).then_some(heading)
 }
 
 /// The three excise WARNINGS of a SALE (operator decision 2026-12-16 — "the product must protect
@@ -1561,7 +1561,7 @@ pub fn excise_warnings(
         if !settings.allowed && !in_excise_group && looks_excisable {
             kinds.push(ExciseWarningKind::ExciseLookingInOrdinaryGroup);
         }
-        if has_uktzed(line) && !looks_excisable {
+        if in_excise_group && has_uktzed(line) {
             kinds.push(ExciseWarningKind::OrdinaryLookingInExciseGroup);
         }
         for kind in kinds {
@@ -1585,7 +1585,7 @@ pub fn excise_warnings(
 /// Whether a command can carry an excise warning at all: a SALE with a line that gives a УКТ ЗЕД
 /// code — every warning is about a line's code. Nothing is read for any other command.
 pub fn may_warn_excise(cmd: &CanonicalCommand) -> bool {
-    cmd.payload.goods.iter().any(has_uktzed)
+    cmd.command_type == CommandType::Sell && cmd.payload.goods.iter().any(has_uktzed)
 }
 
 /// The excise warnings of a SALE ([`excise_warnings`]) with what they need read from the
