@@ -1,0 +1,4 @@
+test-support	prro	prro	services::reconciliation::deregistration_check::tests::every_blocker_has_its_own_code_and_says_what_to_do	false
+test-support	prro	prro	services::reconciliation::deregistration_check::tests::the_latest_document_by_number	false
+test-support	prro	prro	services::reconciliation::deregistration_check::tests::the_verdict_follows_the_lines	false
+test-support	prro	prro	services::reconciliation::deregistration_check::tests::the_walk_counts_delivered_open_and_resting_documents	false
