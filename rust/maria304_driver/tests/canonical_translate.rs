@@ -50,13 +50,11 @@ fn assert_golden(name: &str, golden: &str, command: &CanonicalCommand) {
     if got != want {
         let want = serde_json::to_string_pretty(&want).unwrap_or_default();
         let got = serde_json::to_string_pretty(&got).unwrap_or_default();
-        let mut diff = String::new();
-        for line in want.lines() {
-            diff.push_str(&format!("- {line}\n"));
-        }
-        for line in got.lines() {
-            diff.push_str(&format!("+ {line}\n"));
-        }
+        let diff: String = want
+            .lines()
+            .map(|line| format!("- {line}\n"))
+            .chain(got.lines().map(|line| format!("+ {line}\n")))
+            .collect();
         panic!("{name}: the request differs from the golden file\n{diff}");
     }
     let text = serde_json::to_string(command).expect("a request serialises");
