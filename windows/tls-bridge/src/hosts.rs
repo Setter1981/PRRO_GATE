@@ -18,6 +18,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::edit::{self, Decision, Edited};
+use crate::intent::Slot;
 use crate::scope::UPSTREAM_NAME;
 
 /// The line, exactly as `relay-hosts.ps1` writes it.
@@ -118,42 +119,41 @@ fn others(bytes: &[u8]) -> Vec<Vec<u8>> {
 }
 
 /// The check after a change: the other lines as they were, ours `count` times.
-fn check(before: &[u8], count: usize) -> impl Fn(&[u8]) -> Result<(), String> {
-    let expected = others(before);
-    move |after| {
-        if others(after) != expected {
-            return Err("the other lines are not as they were".to_owned());
-        }
-        let found = ours(after).len();
-        if found != count {
-            return Err(format!("our line is there {found} time(s), not {count}"));
-        }
-        Ok(())
+fn check(before: &[u8], after: &[u8], count: usize) -> Result<(), String> {
+    if others(after) != others(before) {
+        return Err("the other lines are not as they were".to_owned());
     }
+    let found = ours(after).len();
+    if found != count {
+        return Err(format!("our line is there {found} time(s), not {count}"));
+    }
+    Ok(())
 }
 
-fn change(file: &Path, plan: fn(&[u8]) -> Decision, count: usize) -> Edited {
-    let decided = std::cell::RefCell::new(Vec::new());
-    let checked = |content: &[u8]| check(&decided.borrow(), count)(content);
+fn change(file: &Path, slot: &Slot, plan: fn(&[u8]) -> Decision, count: usize) -> Edited {
     edit::edit(
         file,
-        |bytes| {
-            decided.borrow_mut().extend_from_slice(bytes);
-            plan(bytes)
-        },
-        checked,
-        None,
+        slot,
+        plan,
+        |before, after| check(before, after, count),
+        |_| None,
     )
 }
 
-/// Puts the line into `file` (see the module).
-pub fn add(file: &Path) -> Edited {
-    change(file, plan_add, 1)
+/// Puts the line into `file` (see the module); `slot`: its intent record.
+pub fn add(file: &Path, slot: &Slot) -> Edited {
+    change(file, slot, plan_add, 1)
 }
 
-/// Takes the line out of `file` (see the module).
-pub fn remove(file: &Path) -> Edited {
-    change(file, plan_remove, 0)
+/// Takes the line out of `file` (see the module); `slot`: its intent record.
+pub fn remove(file: &Path, slot: &Slot) -> Edited {
+    change(file, slot, plan_remove, 0)
+}
+
+/// A program of Windows' own, by its full path (never found through the search path).
+pub fn system32(program: &str) -> PathBuf {
+    let root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
+    PathBuf::from(root).join("System32").join(program)
 }
 
 /// After a change to the hosts file: the DNS cache cleared, as `relay-hosts.ps1` does. What it
@@ -162,7 +162,7 @@ pub fn flush_dns_cache() -> String {
     if !cfg!(windows) {
         return "no DNS cache to clear here".to_owned();
     }
-    match std::process::Command::new("ipconfig")
+    match std::process::Command::new(system32("ipconfig.exe"))
         .arg("/flushdns")
         .output()
     {
@@ -214,7 +214,7 @@ mod tests {
                 before.is_empty() || before.ends_with(b"\n"),
                 "final line break: {added:?}"
             );
-            assert!(check(before, 1)(&added).is_ok());
+            assert!(check(before, &added, 1).is_ok());
             assert_eq!(apply(&added, plan_remove(&added)), before, "{added:?}");
         }
         // In a CRLF file the line ends with CRLF; an empty file gets CRLF (Windows').
@@ -287,17 +287,63 @@ mod tests {
     #[test]
     fn the_file_is_changed_in_place_and_put_back() {
         let dir = TempDir::new("hosts-file");
+        let slot = Slot::new(&dir.path().join("state"), "hosts");
         let path = dir.path().join("hosts");
         let original = b"# hosts\r\n127.0.0.1 localhost\r\n".to_vec();
         fs::write(&path, &original).unwrap();
-        assert!(matches!(add(&path).result, Ok(Outcome::Changed { .. })));
-        assert!(matches!(add(&path).result, Ok(Outcome::Left(_))));
+        assert!(matches!(
+            add(&path, &slot).result,
+            Ok(Outcome::Changed { .. })
+        ));
+        assert!(matches!(add(&path, &slot).result, Ok(Outcome::Left(_))));
         assert_eq!(
             fs::read(&path).unwrap(),
             [&original[..], LINE.as_bytes(), b"\r\n"].concat()
         );
-        assert!(matches!(remove(&path).result, Ok(Outcome::Changed { .. })));
+        assert!(matches!(
+            remove(&path, &slot).result,
+            Ok(Outcome::Changed { .. })
+        ));
         assert_eq!(fs::read(&path).unwrap(), original);
-        assert!(matches!(remove(&path).result, Ok(Outcome::Left(_))));
+        assert!(matches!(remove(&path, &slot).result, Ok(Outcome::Left(_))));
+    }
+
+    /// F3: an append of our line cut short ("... # link-rel") is not somebody else's line: the
+    /// intent record finishes it at the next check, and it is taken out at stop.
+    #[test]
+    fn a_line_cut_short_is_finished_not_taken_for_somebody_elses() {
+        let dir = TempDir::new("hosts-torn");
+        let slot = Slot::new(&dir.path().join("state"), "hosts");
+        let path = dir.path().join("hosts");
+        let original = b"127.0.0.1 localhost\r\n".to_vec();
+        let Decision::Change { keep, tail } = plan_add(&original) else {
+            panic!("no change")
+        };
+        let record = crate::intent::Record {
+            path: path.clone(),
+            read_only: false,
+            before: original.clone(),
+            keep,
+            tail: tail.clone(),
+        };
+        let torn = [&original[..], &tail[..40]].concat();
+        assert!(
+            !foreign_lines(&torn).is_empty(),
+            "the premise: it looks like theirs"
+        );
+        fs::write(&path, &torn).unwrap();
+        slot.write(&record).unwrap();
+        let edited = add(&path, &slot);
+        assert_eq!(
+            edited.result,
+            Ok(Outcome::Left("the line is already there".to_owned()))
+        );
+        assert!(edited.note.unwrap_or_default().contains("FINISHED"));
+        assert_eq!(fs::read(&path).unwrap(), record.after());
+        assert!(matches!(
+            remove(&path, &slot).result,
+            Ok(Outcome::Changed { .. })
+        ));
+        assert_eq!(fs::read(&path).unwrap(), original);
     }
 }

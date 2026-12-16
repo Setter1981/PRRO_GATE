@@ -41,11 +41,13 @@ pub mod clock;
 pub mod edit;
 pub mod hello;
 pub mod hosts;
+pub mod intent;
 pub mod keep;
 pub mod log;
 pub mod resolve;
 pub mod scope;
 pub mod service;
+pub mod state;
 pub mod trust;
 #[cfg(windows)]
 pub mod windows;
