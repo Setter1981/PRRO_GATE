@@ -1100,10 +1100,7 @@ fn shift_form(
 fn open_parts(found_sale: bool, redrawn: Option<ConsoleOp>, default_pin: bool) -> [bool; 3] {
     [
         found_sale,
-        matches!(
-            redrawn,
-            Some(ConsoleOp::ServiceIn | ConsoleOp::ServiceOut)
-        ),
+        matches!(redrawn, Some(ConsoleOp::ServiceIn | ConsoleOp::ServiceOut)),
         default_pin,
     ]
 }
@@ -1245,7 +1242,11 @@ async fn render(
          <div><button class=\"secondary\" type=\"submit\">Знайти чек</button></div></form>",
         open_attr(return_open),
         base(fiscal_number),
-        esc(flash.original.as_ref().map(|o| o.number.as_str()).unwrap_or(""))
+        esc(flash
+            .original
+            .as_ref()
+            .map(|o| o.number.as_str())
+            .unwrap_or(""))
     ));
     if let Some(o) = &flash.original {
         body.push_str(&return_form(
