@@ -2432,7 +2432,9 @@ mod tests {
         calm.lifted = (Some(REGIME), Some(REGIME));
         let row = overview_row(&calm, &names, now);
         assert!(
-            row.contains("><span class=\"badge neutral\">0:00 з 168 год · ліміти знято</span></td>"),
+            row.contains(
+                "><span class=\"badge neutral\">0:00 з 168 год · ліміти знято</span></td>"
+            ),
             "{row}"
         );
         // Undelivered documents come after the mark.
