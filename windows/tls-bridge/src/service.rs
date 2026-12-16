@@ -9,7 +9,14 @@
 //!   exactly those two files. Its SID is fixed by the name ([`service_sid`]), so the rights can
 //!   be set before the account has ever run.
 //! * The keys folder: owner Administrators, no inheritance, full control for SYSTEM and
-//!   Administrators, read for the service — ordinary users cannot read the private keys.
+//!   Administrators, read for the service — ordinary users can neither list it nor read the
+//!   private keys.
+//! * Its `log` subfolder, the journal: written by the service, READ by every user of the PC
+//!   (`BUILTIN\Users`: list and read, no write, no delete) — it holds transport facts only, and
+//!   support must be able to read why the bridge refused something without Administrator
+//!   rights. No right on the keys folder is needed for that: every account has "bypass
+//!   traverse checking" (SeChangeNotifyPrivilege) by default, so the journal is reached by its
+//!   full path through a folder the user cannot list.
 //! * The command line: `"<exe>" service run --dir D --log L [--trust-file F] [--manage-hosts]`
 //!   — everything the service needs is fixed there at install.
 
@@ -33,6 +40,11 @@ pub const STOP_WAIT_HINT_SECS: u64 = 30;
 /// Well-known SIDs (language-independent, unlike the group names).
 pub const SID_SYSTEM: &str = "S-1-5-18";
 pub const SID_ADMINISTRATORS: &str = "S-1-5-32-544";
+/// `BUILTIN\Users`: every user of the PC. Granted on the journal's folder only.
+pub const SID_USERS: &str = "S-1-5-32-545";
+/// What every user may do in the journal's folder and with what is created in it: read and
+/// list (icacls `R` = FILE_GENERIC_READ) — no write, no delete, no execute.
+pub const JOURNAL_READ: &str = "(OI)(CI)R";
 
 pub fn description(log: &Path) -> String {
     format!(
@@ -336,7 +348,7 @@ pub fn foreign_entries(dir: &Path, log_folder: &Path) -> Result<Vec<String>, Str
 /// `icacls` argument lists, in order, that close the data folder: owner Administrators; no
 /// inheritance; full control for SYSTEM and Administrators, read for the service; what is
 /// already inside back to inherited-only (`has_children`); the log folder writable by the
-/// service.
+/// service and readable by every user (the journal) — the only grant to `BUILTIN\Users`.
 pub fn folder_rights(
     dir: &Path,
     log_folder: &Path,
@@ -385,6 +397,7 @@ pub fn folder_rights(
         log_folder.display().to_string(),
         "/grant".into(),
         format!("*{sid}:(OI)(CI)M"),
+        format!("*{SID_USERS}:{JOURNAL_READ}"),
         "/C".into(),
         "/Q".into(),
     ]);
@@ -544,12 +557,12 @@ mod tests {
         assert_eq!(text[3], "C:\\Data\\B\\* /reset /T /C /Q");
         assert_eq!(
             text[4],
-            format!("C:\\Data\\B\\log /grant *{sid}:(OI)(CI)M /C /Q")
+            format!("C:\\Data\\B\\log /grant *{sid}:(OI)(CI)M *S-1-5-32-545:(OI)(CI)R /C /Q")
         );
-        // No users, no Everyone: the only grants are SYSTEM, Administrators and the service.
+        // Everyone (S-1-1-0) and Authenticated Users (S-1-5-11) nowhere.
         for line in &text {
             assert!(
-                !line.contains("S-1-5-32-545") && !line.contains("S-1-1-0"),
+                !line.contains("S-1-1-0") && !line.contains("S-1-5-11"),
                 "{line}"
             );
         }
@@ -565,6 +578,49 @@ mod tests {
             file_revoke(Path::new("C:\\V\\roots.pem"), &sid).join(" "),
             format!("C:\\V\\roots.pem /remove:g *{sid} /C /Q")
         );
+    }
+
+    /// The rule for ordinary users: the journal's folder readable (read and list only), the keys
+    /// folder and everything else not at all — in both layouts (with and without older files
+    /// inside, the default log folder and another one).
+    #[test]
+    fn every_user_may_read_the_journal_and_nothing_else() {
+        let sid = service_sid(SERVICE_NAME);
+        let users = format!("*{SID_USERS}:");
+        for (log_folder, has_children) in [
+            ("C:\\Data\\B\\log", true),
+            ("C:\\Data\\B\\log", false),
+            ("C:\\Data\\B\\journal", true),
+        ] {
+            let commands = folder_rights(
+                Path::new("C:\\Data\\B"),
+                Path::new(log_folder),
+                &sid,
+                has_children,
+            );
+            let mut journal_grants = Vec::new();
+            for command in &commands {
+                let target = command[0].as_str();
+                let grants: Vec<&String> =
+                    command.iter().filter(|a| a.starts_with(&users)).collect();
+                if target == log_folder {
+                    journal_grants.extend(grants);
+                } else {
+                    // The keys folder itself, and what is inside it (`\*`): never Users.
+                    assert!(
+                        grants.is_empty(),
+                        "{log_folder}: Users granted on {target}: {command:?}"
+                    );
+                }
+            }
+            assert_eq!(
+                journal_grants,
+                [&format!("*{SID_USERS}:(OI)(CI)R")],
+                "{log_folder}: the journal's folder must be readable by Users, read only"
+            );
+        }
+        // Read only: no write, modify, full control or delete in it.
+        assert_eq!(JOURNAL_READ, "(OI)(CI)R");
     }
 
     #[test]

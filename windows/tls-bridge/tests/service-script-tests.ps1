@@ -46,6 +46,10 @@ Check 'says nothing is changed' ($run.text -match 'DRY RUN - nothing is changed'
 $expected = "Would run:  `"$exe`" service install --dir `"C:\Data\Bridge Dir`" --manage-hosts --trust-file `"C:\Some Vendor\roots.pem`""
 Check 'install with the folder, the hosts line and the trust file' ($run.text.Contains($expected)) "expected [$expected] in [$($run.text)]"
 Check 'the journal is in the folder' ($run.text.Contains('Journal:    C:\Data\Bridge Dir\log\tls-bridge.log')) $run.text
+Check 'the journal is readable by any user, the keys are not' ($run.text.Contains('Rights:     the journal readable by any user of this PC; the keys only by Administrators and the service')) $run.text
+$scriptText = [IO.File]::ReadAllText($script)
+Check 'the final text does not send the reader to an Administrator for the journal' (-not ($scriptText -match 'Journal \(as Administrator\)')) ''
+Check 'the final text says any user can read the journal' ($scriptText.Contains('Journal (any user of this PC can read it')) ''
 
 Write-Host 'Install -DryRun -NoHosts, default folder, no trust file'
 $run = Invoke-DryRun @('-Action', 'Install', '-NoHosts')

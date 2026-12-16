@@ -93,7 +93,8 @@ writes four files to that folder:
 | `bridge-server.pem` | the bridge's server certificate, for `cabinet.tax.gov.ua` |
 | `bridge-server.key` | its private key (`run` uses it) |
 
-The keys never leave that folder; keep the folder private (the service install closes it).
+The keys never leave that folder; keep the folder private (the service install closes it, all
+but the journal's `log` subfolder, which any user may read).
 `init` refuses if any of the four files is already there, so keys are never overwritten. (The
 service install runs `init` itself when the folder has no keys.)
 
@@ -149,9 +150,29 @@ copies the program to `%ProgramFiles%\PrroTlsBridge\tls-bridge.exe` and runs
   work for the network and the ports, but the rights below would then go to every service that
   runs as LocalService.) Port 443 needs no privilege on Windows;
 - closes the folder: owner Administrators, inheritance off, full control for SYSTEM and
-  Administrators, **read for the service, nothing for anyone else** — ordinary users cannot
-  read the private keys; its `log` subfolder writable by the service (`icacls`, by SID —
-  `S-1-5-80-2906379397-3100255646-3276714926-3769465980-1633174109` is the service's);
+  Administrators, **read for the service, nothing for anyone else** — ordinary users can
+  neither list the folder nor read the private keys ("Access is denied"); its `log` subfolder
+  (the journal) writable by the service and **readable by every user of the PC**
+  (`BUILTIN\Users`: read and list, no write, no delete) — the journal holds transport facts
+  only, no contents and no keys (`icacls`, by SID —
+  `S-1-5-80-2906379397-3100255646-3276714926-3769465980-1633174109` is the service's). Nothing
+  is granted on the keys folder for that: every account has "bypass traverse checking" by
+  default, so the journal is opened by its full path through a folder the user cannot list.
+  After install `icacls` prints:
+
+  ```
+  C:\ProgramData\PrroTlsBridge NT AUTHORITY\SYSTEM:(OI)(CI)(F)
+                               BUILTIN\Administrators:(OI)(CI)(F)
+                               NT SERVICE\PrroTlsBridge:(OI)(CI)(RX)
+
+  C:\ProgramData\PrroTlsBridge\log NT SERVICE\PrroTlsBridge:(OI)(CI)(M)
+                                   BUILTIN\Users:(OI)(CI)(R)
+                                   NT AUTHORITY\SYSTEM:(I)(OI)(CI)(F)
+                                   BUILTIN\Administrators:(I)(OI)(CI)(F)
+                                   NT SERVICE\PrroTlsBridge:(I)(OI)(CI)(RX)
+  ```
+
+  (group names in the PC's language);
 - makes the keys (`init`) if the folder has none;
 - grants the service read and write on **exactly** the trust file and the hosts file — no
   delete, nothing on their folders — and keeps an untouched copy of the trust file;
@@ -161,10 +182,13 @@ copies the program to `%ProgramFiles%\PrroTlsBridge\tls-bridge.exe` and runs
 anybody logs on, also before the network is up), puts the hosts line and the CA back in, and
 serves as soon as DNS answers.
 
-**The journal**: `%ProgramData%\PrroTlsBridge\log\tls-bridge.log` (readable by Administrators):
-`Get-Content -Tail 30 -Wait "$env:ProgramData\PrroTlsBridge\log\tls-bridge.log"` in an elevated
-PowerShell. If the service cannot start at all, the reason is there too
-(`service PrroTlsBridge: cannot start: …`), and the service manager tries again.
+**The journal**: `%ProgramData%\PrroTlsBridge\log\tls-bridge.log` — **readable by any user of
+the PC; the keys are not**:
+`Get-Content -Tail 30 -Wait "$env:ProgramData\PrroTlsBridge\log\tls-bridge.log"` in any
+PowerShell (no Administrator rights needed; a support tool running as the ordinary user can read
+it the same way, by its full path — the keys folder itself cannot be listed). If the service
+cannot start at all, the reason is there too (`service PrroTlsBridge: cannot start: …`), and the
+service manager tries again.
 
 **Stop / start by hand**: `sc stop PrroTlsBridge` / `sc start PrroTlsBridge` (elevated) — a
 stop is the same graceful stop as Ctrl+C.

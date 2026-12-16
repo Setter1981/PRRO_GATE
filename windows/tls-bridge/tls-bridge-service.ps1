@@ -8,7 +8,8 @@
                tls-bridge.exe service install --dir <Dir> --manage-hosts [--trust-file <TrustFile>]
              which registers the service PrroTlsBridge (its own account NT SERVICE\PrroTlsBridge,
              starts with Windows, started again after a failure), makes the keys if <Dir> has
-             none, closes <Dir> to ordinary users, and starts it.
+             none, closes <Dir> to ordinary users except its journal (<Dir>\log, readable by any
+             user of this PC), and starts it.
 
              While the service runs it keeps two files that are NOT its own:
                - the hosts file has the line
@@ -79,6 +80,7 @@ if ($DryRun) {
         Write-Host "Would copy: $KitExe -> $Exe"
         Write-Host ("Would run:  " + (Format-Command $Exe $InstallArguments))
         Write-Host "Journal:    $Journal"
+        Write-Host "Rights:     the journal readable by any user of this PC; the keys only by Administrators and the service"
     } else {
         Write-Host ("Would run:  " + (Format-Command $Exe @('service', 'uninstall')))
         Write-Host "Would delete: $Exe"
@@ -116,7 +118,7 @@ if ($Action -eq 'Install') {
 
     Step 'Done'
     Write-Host "The service $ServiceName runs now and after every restart of this computer."
-    Write-Host "Journal (as Administrator): Get-Content -Tail 30 -Wait `"$Journal`""
+    Write-Host "Journal (any user of this PC can read it; the keys only Administrators): Get-Content -Tail 30 -Wait `"$Journal`""
     if (-not $NoHosts) {
         Write-Host 'While it runs, the hosts file sends cabinet.tax.gov.ua to this computer; when it stops, it does not.'
     }

@@ -40,8 +40,9 @@ served.
   service     Windows, from an administrator's prompt. install registers the service
               PrroTlsBridge (its own account NT SERVICE\\PrroTlsBridge, starts with Windows,
               restarted after a failure) with these settings, makes the keys with init if FOLDER
-              has none, closes FOLDER to ordinary users, and starts it. Log default:
-              FOLDER\\log\\tls-bridge.log. uninstall stops it, takes the two files back out and
+              has none, closes FOLDER to ordinary users (all but the log's folder, which any
+              user may read), and starts it. Log default: FOLDER\\log\\tls-bridge.log.
+              uninstall stops it, takes the two files back out and
               removes it; the keys and the log stay. run is what the service manager starts.
 
 Exit 0 = done, 2 = refused (the reason is printed).

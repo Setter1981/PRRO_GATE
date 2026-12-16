@@ -221,7 +221,8 @@ pub fn install(exe: &Path, layout: &Layout) -> Result<Vec<String>, String> {
         }
         done.push(format!(
             "{}: owner Administrators; SYSTEM and Administrators full control, the service \
-             read; nobody else. {}: the service may write",
+             read; nobody else (ordinary users can neither list it nor read the keys). {}: the \
+             service may write; the journal is readable by any user of this PC (read only)",
             layout.dir.display(),
             layout.log_folder().display()
         ));
