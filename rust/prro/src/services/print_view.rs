@@ -1397,6 +1397,35 @@ mod tests {
         }
     }
 
+    /// A STORED document's excise stamps are printed as stored, whatever their shape: documents
+    /// issued before the ingress's stamp rule, and imported history, keep legacy stamps (Cyrillic
+    /// look-alikes, odd lengths). Only the ingress and the cash console judge a stamp (operator
+    /// ruling 2026-12-16); printing does not.
+    #[tokio::test]
+    async fn a_stored_stamp_of_any_shape_is_printed_as_stored() {
+        let pool = tax_table().await;
+        let mut letters = Letters::new(&pool, "4000000055");
+        let stamps = vec!["АБВГ123456".to_string(), "ab 12".to_string()];
+        let item = CheckItem {
+            code: "1".into(),
+            name: "Вино".into(),
+            price: 10_000,
+            quantity: 1_000,
+            sum: 10_000,
+            tax_group_1: Some(5),
+            excise_stamps: stamps.clone(),
+            ..CheckItem::default()
+        };
+        let line = line_of(&item, &mut letters).await.expect("a stored line");
+        assert_eq!(line.excise_stamps, stamps);
+        assert!(
+            stamps
+                .iter()
+                .all(|s| !crate::runtime::ingress::convert::excise_stamp_is_well_formed(s)),
+            "the ingress would refuse both today"
+        );
+    }
+
     /// A counted return opens the returns section by itself, even when it moved no money and
     /// no turnover (a return whose lines are discounted to nothing and that declares no
     /// payment): the count is printed, nothing is hidden.
