@@ -293,7 +293,9 @@ async fn a_blocked_register_reads_in_words_and_offers_readoption() {
         }
         if path == "/" {
             assert!(
-                body.contains(&format!("<a class=\"badge bad\" href=\"/kasa/{FN}\" title=\"")),
+                body.contains(&format!(
+                    "<a class=\"badge bad\" href=\"/kasa/{FN}\" title=\""
+                )),
                 "{body}"
             );
         }

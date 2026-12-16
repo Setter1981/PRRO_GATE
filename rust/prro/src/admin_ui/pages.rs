@@ -621,7 +621,9 @@ fn overview_row(v: &RegisterView, names: &HashMap<String, String>, now: DateTime
         esc(vat)
     );
     match &v.status {
-        None => out.push_str("<td colspan=\"5\" class=\"small\">ще не запускалась у цьому шлюзі</td>"),
+        None => {
+            out.push_str("<td colspan=\"5\" class=\"small\">ще не запускалась у цьому шлюзі</td>")
+        }
         Some(s) => {
             out.push_str(&titled_td(None, &node_mode_badge(s)));
             out.push_str(&titled_td(
@@ -1710,7 +1712,10 @@ mod tests {
         assert!(!row.contains(&sentence(codes[2])), "{row}");
         let c = card(&view(Some(status(0, &codes))), &names, now);
         for code in codes {
-            assert!(c.contains(&format!("<li>{}</li>", sentence(code))), "{code}: {c}");
+            assert!(
+                c.contains(&format!("<li>{}</li>", sentence(code))),
+                "{code}: {c}"
+            );
         }
         assert!(!c.contains("class=\"more\""), "{c}");
     }
@@ -1740,7 +1745,10 @@ mod tests {
             valid_from: None,
             valid_to: Some(to),
         });
-        for row in [overview_row(&v, &names, now), overview_row(&view(None), &names, now)] {
+        for row in [
+            overview_row(&v, &names, now),
+            overview_row(&view(None), &names, now),
+        ] {
             assert_eq!(row.matches("<tr").count(), 1, "{row}");
             assert!(row.starts_with("<tr>") && row.ends_with("</tr>"), "{row}");
             assert!(!row.contains("<div") && !row.contains("<br"), "{row}");
@@ -1912,7 +1920,10 @@ mod tests {
             ),
             "{row}"
         );
-        assert!(!row.contains("\"Ромашка\"") && !row.contains("<Плюс>"), "{row}");
+        assert!(
+            !row.contains("\"Ромашка\"") && !row.contains("<Плюс>"),
+            "{row}"
+        );
     }
 
     fn numbers(tax: &str, vat: Option<&str>) -> String {
