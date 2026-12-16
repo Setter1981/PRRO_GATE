@@ -821,8 +821,16 @@ fn which_states_hold_a_stamp() {
         (Aborted, false, false),
         (Cancelled, false, false),
     ] {
-        assert_eq!(holds(state, false, false), online, "{state:?}, online origin");
-        assert_eq!(holds(state, true, false), offline, "{state:?}, offline origin");
+        assert_eq!(
+            holds(state, false, false),
+            online,
+            "{state:?}, online origin"
+        );
+        assert_eq!(
+            holds(state, true, false),
+            offline,
+            "{state:?}, offline origin"
+        );
         // The operator's "not accepted" ruling frees a document in manual reconciliation, and
         // changes nothing for any other state (only that ruling marks a document).
         let ruled = state != RequiresManualReconciliation;
@@ -1125,7 +1133,11 @@ async fn a_document_ruled_not_accepted_frees_its_stamps() {
     .await
     .unwrap();
     g.leave_in(&successor, "CANCELLED").await;
-    assert_eq!(holder(g.db(), FiscalMode::Test, S1).await, None, "ruled: free");
+    assert_eq!(
+        holder(g.db(), FiscalMode::Test, S1).await,
+        None,
+        "ruled: free"
+    );
 
     // The receipts are rung again (here on another register): not a resale.
     g.sell(B, &[S1, S2]).await;

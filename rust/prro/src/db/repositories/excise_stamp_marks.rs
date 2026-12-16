@@ -259,8 +259,17 @@ pub const STAMP_HISTORY_SQL: &str = "SELECT m.mark_id, m.kind, m.fiscal_number, 
 pub fn walk(rows: Vec<MarkRow>) -> sqlx::Result<Option<HeldBy>> {
     let mut holders: i64 = 0;
     let mut newest: Option<HeldBy> = None;
-    for (mark_id, kind, fiscal_number, lnd, state, offline_fiscal_no, server_fiscal_no, ts, ruled) in
-        rows
+    for (
+        mark_id,
+        kind,
+        fiscal_number,
+        lnd,
+        state,
+        offline_fiscal_no,
+        server_fiscal_no,
+        ts,
+        ruled,
+    ) in rows
     {
         let document_kind = match kind.as_str() {
             "SEEDED" => {
