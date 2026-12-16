@@ -6265,6 +6265,13 @@ async fn paid_receipt_checks(
             panic!("paid receipts: the drawer after {op:?}: {}", d.0);
         }
     }
+    check_z_forms(ctx, model, &format!("{op:?}"), lnd_from).await;
+}
+
+/// Paid receipts, check 3 of [`paid_receipt_checks`] — every Z minted from `lnd_from` on carries
+/// exactly the payment forms the model aggregated from its own receipts. Also run for the Z a
+/// released `ZBy` mints (`ext_step`): a slice-3 step, which `harness_step` never reaches.
+async fn check_z_forms(ctx: &interp::FuzzCtx, model: &RefModel, what: &str, lnd_from: i64) {
     for (lnd, predicted) in model.z_forms_predicted.range(lnd_from..) {
         let payload: Option<String> = sqlx::query_scalar(
             "SELECT payload_json FROM fiscal_documents \
@@ -6298,7 +6305,7 @@ async fn paid_receipt_checks(
         want.sort();
         assert_eq!(
             real_forms, want,
-            "paid receipts: the Z at lnd {lnd} minted by {op:?} carries payment forms (left) \
+            "paid receipts: the Z at lnd {lnd} minted by {what} carries payment forms (left) \
              other than the model aggregated from its receipts (right) — (type_code, name, in, \
              out), net of change"
         );
@@ -6407,7 +6414,13 @@ async fn ext_step(
                      SHIFT_RELEASED_FROM_MANUAL_RECONCILIATION row"
                 );
             }
-            oracle::classify(&expected)
+            let class = oracle::classify(&expected);
+            // Paid receipts — the Z a released `ZBy` mints is held to the model's forms as a core
+            // Z is (`harness_step` → `paid_receipt_checks`); a fault-class outcome is adopted.
+            if !matches!(class, oracle::OpClass::FaultOrRecovery) {
+                check_z_forms(ctx, model, &label, next_lnd_before).await;
+            }
+            class
         }
         // A Core op `s3_step` routes here because the slice-3 model expects production to refuse
         // it before anything is minted: S3-F3, an offline Z at the Z gate (`Z_QUIESCENCE_PENDING`),
@@ -8355,6 +8368,99 @@ fn slice3_restart_on_the_ruled_shift_carry_admits_a_cash_return() {
     );
 }
 
+/// The register's Z rows after the case: `(lnd, state)`, in `lnd` order.
+async fn z_rows(ctx: &interp::FuzzCtx) -> Vec<(i64, String)> {
+    sqlx::query_as(
+        "SELECT lnd, state FROM fiscal_documents WHERE fiscal_number = ? \
+         AND doc_type IN ('Z_REPORT','SHIFT_CLOSE') ORDER BY lnd",
+    )
+    .bind(ctx.fn_id())
+    .fetch_all(&ctx.pool)
+    .await
+    .expect("the register's Z rows")
+}
+
+/// Paid receipts across a restart on the ruled shift (CI find on #541, `harness_slice3` seed
+/// `cc 00f44a40…a216`; adjudicated MODEL gap — production right). The ruled shift holds one
+/// accepted online sale (the fixture's one cash leg: 15_000, form `("0", "Cash")`) and the offline
+/// sale the ruling cancelled. A restart while the shift is held in manual reconciliation, the
+/// senior's Z refused by the tax service (#520 takes the SAME shift back to open), then the
+/// opener's Z, accepted. Production builds every Z from the shift's issued receipts
+/// (`convert::aggregate_z_payload_for_shift` → `fiscal_documents::list_shift_issued_receipts`: by
+/// `shift_id`, `counted_in_turnover`) — the accepted sale, 15_000 in cash, on both. The model's
+/// fault re-sync on the held shift dropped the shift's payment forms with its drawer legs (the
+/// open-shift read it scopes them by excludes a held shift); `slice3::HeldShiftDrawer` gave the
+/// legs back but not the forms, so the model aggregated an empty Z. It now keeps both.
+#[test]
+fn slice3_restart_on_the_ruled_shift_keeps_its_z_forms_through_a_refused_z() {
+    s3_rt().block_on(async {
+        let ctx = run_s3_case(
+            slice3::Scenario::Ruled,
+            &[
+                S3Op::Core(Op::Reboot),
+                S3Op::ZBy {
+                    senior: true,
+                    script: DpsScript(vec![WireResponse::Reject]),
+                },
+                S3Op::Core(Op::OnlineZReport(DpsScript::ack_path())),
+            ],
+        )
+        .await;
+        let zs = z_rows(&ctx).await;
+        let [.., (refused, refused_state), (accepted, accepted_state)] = zs.as_slice() else {
+            panic!("the release Z and the retry: {zs:?}");
+        };
+        assert_eq!(
+            (refused_state.as_str(), accepted_state.as_str()),
+            ("REJECTED", "ACK")
+        );
+        let sale = vec![("0".to_string(), "Cash".to_string(), 15_000, 0)];
+        assert_eq!(
+            paid_z_forms(&ctx, *refused).await,
+            sale,
+            "the refused release Z was signed over the shift's accepted sale"
+        );
+        assert_eq!(
+            paid_z_forms(&ctx, *accepted).await,
+            sale,
+            "the accepted Z carries the shift's accepted sale"
+        );
+        assert_eq!(ctx.read_shift_state().await, ShiftState::Closed);
+    });
+}
+
+/// The same restart, and the senior's release Z accepted: the shortest form of the #541 find.
+/// The Z a `ZBy` mints is now held to the model's forms by the harness too (`ext_step` →
+/// `check_z_forms`); before, only a LATER core Z was, so the find needed a refused release and a
+/// second Z to be seen.
+#[test]
+fn slice3_restart_on_the_ruled_shift_release_z_carries_the_shifts_forms() {
+    s3_rt().block_on(async {
+        let ctx = run_s3_case(
+            slice3::Scenario::Ruled,
+            &[
+                S3Op::Core(Op::Reboot),
+                S3Op::ZBy {
+                    senior: true,
+                    script: DpsScript::ack_path(),
+                },
+            ],
+        )
+        .await;
+        let zs = z_rows(&ctx).await;
+        let Some((release, state)) = zs.last() else {
+            panic!("the release Z: {zs:?}");
+        };
+        assert_eq!(state, "ACK", "{zs:?}");
+        assert_eq!(
+            paid_z_forms(&ctx, *release).await,
+            vec![("0".to_string(), "Cash".to_string(), 15_000, 0)],
+            "the release Z carries the shift's accepted sale"
+        );
+        assert_eq!(ctx.read_shift_state().await, ShiftState::Closed);
+    });
+}
+
 /// Item 2 — the simulated tax service's own `-5`: an offline document that reaches it while no
 /// offline session is open on its side is refused, and production's drain escalates it (the
 /// 2026-12-09 rehearsal). Staged by a corruption (the second session's BEGIN forced to `ACK`, so
@@ -8816,6 +8922,66 @@ fn regression_operator_accepted_held_z_carries_the_closing_drawer() {
         false,
         true,
     );
+}
+
+/// Paid receipts, the core-lane siblings of the CI find on #541 (the ruled shift's restart, see
+/// `slice3_restart_on_the_ruled_shift_keeps_its_z_forms_through_a_refused_z`) — a Z that does not
+/// close the shift leaves the shift's receipts to the next Z, as production builds every Z from
+/// the shift's issued receipts (`convert::aggregate_z_payload_for_shift`):
+/// - a Z the tax service refuses (#520: the shift is taken back `Closing → Opened`, the document
+///   rests `REJECTED`);
+/// - a held Z (its answer unusable) across a restart — the shift rests `Closing`, which the fault
+///   re-sync's open-shift read keeps in scope — that the operator rules not accepted
+///   (`Closing → Opened`).
+///
+/// Every Z of both is held to the model's forms by the harness; the tail pins the sale by hand.
+#[test]
+fn paid_a_z_that_closes_nothing_leaves_the_shifts_forms_to_the_next_z() {
+    s3_rt().block_on(async {
+        let sale = vec![("0".to_string(), "Cash".to_string(), 15_000, 0)];
+        for (lane, ops) in [
+            (
+                "refused Z",
+                vec![
+                    Op::OnlineSell(DpsScript::ack_path()),
+                    Op::OnlineZReport(DpsScript(vec![WireResponse::Reject])),
+                    Op::OnlineZReport(DpsScript::ack_path()),
+                ],
+            ),
+            (
+                "held Z, restart, ruled not accepted",
+                vec![
+                    Op::OnlineSell(DpsScript::ack_path()),
+                    Op::OnlineZReport(DpsScript::superseded_tip()),
+                    Op::Reboot,
+                    Op::OperatorComplete(OperatorResolutionKind::NotAccepted),
+                    Op::OnlineZReport(DpsScript::ack_path()),
+                ],
+            ),
+        ] {
+            let ctx = run_harness(
+                &ops,
+                interp::FuzzCtx::new_online_open_shift().await,
+                RefModel::new_online_open_shift(),
+            )
+            .await;
+            let zs = z_rows(&ctx).await;
+            assert_eq!(
+                zs.len(),
+                2,
+                "{lane}: the Z that closed nothing and the next: {zs:?}"
+            );
+            for (lnd, _) in &zs {
+                assert_eq!(
+                    paid_z_forms(&ctx, *lnd).await,
+                    sale,
+                    "{lane}: the Z at lnd {lnd} ({zs:?}) is built from the shift's accepted sale"
+                );
+            }
+            assert_eq!(zs[1].1, "ACK", "{lane}: {zs:?}");
+            assert_eq!(ctx.read_shift_state().await, ShiftState::Closed, "{lane}");
+        }
+    });
 }
 
 /// The offline twin — the drain finalize of an offline Z (edge 13) now persists the closing
@@ -11001,7 +11167,12 @@ async fn run_reality(case: &reality::RealityCase, n: usize) -> RealityRun {
             })
             .filter_map(|(_, g)| g.real.opener.clone())
             .collect();
-        let plan = reality_step(
+        // Boxed, like the settle below: a reality step nests the whole per-op stack (s3_step →
+        // harness_step → the write path, the held resolver, the oracles), and with the paid-receipt
+        // / lost-answer slice and the print oracle both in it, that state machine held inline in
+        // this future overflowed the 2 MiB test thread (the 128-case pin died without a panic and
+        // passes on a 256 MiB stack). On the heap it costs nothing the lane checks.
+        let plan = Box::pin(reality_step(
             &mut regs[r],
             &mut world,
             &book,
@@ -11009,7 +11180,7 @@ async fn run_reality(case: &reality::RealityCase, n: usize) -> RealityRun {
             op,
             &mut st,
             &mut refusals,
-        )
+        ))
         .await;
         plans.push(plan);
         for (j, before) in bystanders {
@@ -11025,7 +11196,7 @@ async fn run_reality(case: &reality::RealityCase, n: usize) -> RealityRun {
     for reg in regs.iter_mut() {
         reg.ctx
             .set_sign_ctx(reality::signing_ctx(&book, reg.real.primary));
-        outcomes.push(settle_phase(&mut reg.ctx, st.pending_crash).await);
+        outcomes.push(Box::pin(settle_phase(&mut reg.ctx, st.pending_crash)).await);
     }
     let mut any_artifact = false;
     for (reg, outcome) in regs.iter_mut().zip(outcomes) {
