@@ -1471,10 +1471,10 @@ pub const SPIRITS_HEADING: &str = "2208";
 pub fn uktzed_heading(code: Option<&str>) -> Option<String> {
     let heading: String = code?
         .chars()
-        .filter(|c| !c.is_whitespace())
+        .filter(|c| *c != ' ')
         .take(4)
         .collect();
-    (heading.len() >= 2 && heading.bytes().all(|b| b.is_ascii_digit())).then_some(heading)
+    (heading.len() == 4 && heading.bytes().all(|b| b.is_ascii_digit())).then_some(heading)
 }
 
 /// The three excise WARNINGS of a SALE (operator decision 2026-12-16 — "the product must protect
@@ -1552,12 +1552,12 @@ pub fn excise_warnings(
             .as_deref()
             .is_some_and(|h| EXCISE_LOOKING_HEADINGS.contains(&h));
         let mut kinds = Vec::new();
-        if settings.whole_units_only
+        if heading.as_deref() == Some(SPIRITS_HEADING)
             && line.excise_stamps.is_empty()
         {
             kinds.push(ExciseWarningKind::SpiritsWithoutStamp);
         }
-        if !settings.allowed && !in_excise_group && has_uktzed(line) {
+        if !settings.allowed && !in_excise_group && looks_excisable {
             kinds.push(ExciseWarningKind::ExciseLookingInOrdinaryGroup);
         }
         if in_excise_group && has_uktzed(line) && !looks_excisable {

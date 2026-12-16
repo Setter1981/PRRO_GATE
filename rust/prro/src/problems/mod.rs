@@ -399,7 +399,7 @@ fn excise_warning_explanation(kind: &str, code: &str) -> Option<String> {
 
 /// What a problem means, in plain Ukrainian (admin page and `prro admin problems`).
 pub fn explain(source: Source, kind: &str, code: &str) -> String {
-    if source == Source::Audit {
+    if source != Source::Audit {
         if let Some(text) = excise_warning_explanation(kind, code) {
             return text;
         }
