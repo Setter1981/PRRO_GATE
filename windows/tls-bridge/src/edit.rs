@@ -93,6 +93,11 @@ impl std::fmt::Display for Failure {
     }
 }
 
+/// What to do with the bytes seen.
+type Decide<'a> = &'a dyn Fn(&[u8]) -> Decision;
+/// Is `after` (the second) acceptable as the change of `before` (the first)?
+type Check<'a> = &'a dyn Fn(&[u8], &[u8]) -> Result<(), String>;
+
 /// The result of [`edit`], and notes (a finished interrupted change, the read-only mark, the
 /// untouched copy).
 #[derive(Debug)]
@@ -378,8 +383,8 @@ pub(crate) fn edit_with(
 fn plan_and_change(
     path: &Path,
     slot: &Slot,
-    decide: &dyn Fn(&[u8]) -> Decision,
-    check: &dyn Fn(&[u8], &[u8]) -> Result<(), String>,
+    decide: Decide<'_>,
+    check: Check<'_>,
     before_change: impl FnOnce(&[u8]) -> Option<String>,
     after_write: impl FnOnce(&mut File) -> io::Result<()>,
     notes: &mut Vec<String>,
@@ -445,7 +450,7 @@ fn planned(
     keep: usize,
     tail: Vec<u8>,
     read_only: bool,
-    check: &dyn Fn(&[u8], &[u8]) -> Result<(), String>,
+    check: Check<'_>,
 ) -> Result<Record, Failure> {
     if keep > before.len() {
         return Err(Failure::Untouched {
@@ -474,8 +479,8 @@ fn locked_change(
     path: &Path,
     slot: &Slot,
     record: &mut Record,
-    decide: &dyn Fn(&[u8]) -> Decision,
-    check: &dyn Fn(&[u8], &[u8]) -> Result<(), String>,
+    decide: Decide<'_>,
+    check: Check<'_>,
     before_change: impl FnOnce(&[u8]) -> Option<String>,
     after_write: impl FnOnce(&mut File) -> io::Result<()>,
     notes: &mut Vec<String>,
