@@ -289,6 +289,11 @@ async fn a_blocked_register_reads_in_words_and_offers_readoption() {
             if path == "/" && (words.starts_with("<dt>") || words.contains("#readopt")) {
                 continue;
             }
+            // In that title the sentences are `; `-joined with one full stop at the very end.
+            let words = match path.as_str() {
+                "/" => words.strip_suffix('.').unwrap_or(words),
+                _ => words,
+            };
             assert!(body.contains(words), "{path}: {words}: {body}");
         }
         if path == "/" {
@@ -341,7 +346,7 @@ async fn a_blocked_register_reads_in_words_and_offers_readoption() {
     assert!(
         body.contains(&format!(
             "{SENTENCE} Прийняти касу заново поки не можна. Зміна в шлюзі не закрита — спершу \
-             закрийте її."
+             закрийте її"
         )),
         "{body}"
     );
