@@ -282,7 +282,6 @@ pub fn classify(source: Source, kind: &str, code: &str) -> ProblemClass {
             | "INGRESS_EXCISE_WARNING_ORDINARY_CODE" => C::OperatorAction,
             // The audit rows of the excise refusals (`runtime::ingress::handler`, code = the
             // refusal's code): the shop's catalogue or the register's settings need attention.
-            "INGRESS_EXCISE_REFUSED" | "INGRESS_EXCISE_STAMP_REFUSED" => C::OperatorAction,
             _ => C::OurDefect,
         },
         Source::Dps => match (kind, code) {
