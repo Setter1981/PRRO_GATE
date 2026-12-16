@@ -318,6 +318,11 @@ pub fn classify(source: Source, kind: &str, code: &str) -> ProblemClass {
             | "STOP_MODE" => C::OperatorAction,
             // The excise refusals (`runtime::ingress::convert`): the shop's catalogue or the
             // register's settings need attention.
+            "EXCISE_SALE_NOT_ALLOWED"
+            | "EXCISE_UKTZED_REQUIRED"
+            | "EXCISE_STAMP_INVALID"
+            | "EXCISE_STAMP_REPEATED"
+            | "EXCISE_STAMP_COUNT_MISMATCH" => C::OperatorAction,
             "FISCAL_REJECTED" => C::TaxService,
             "READ_ONLY_COMMAND"
             | "UNSUPPORTED_COMMAND"
@@ -440,9 +445,7 @@ pub fn explain(source: Source, kind: &str, code: &str) -> String {
             return text;
         }
     }
-    if let Some(text) = excise_refusal_explanation(code) {
-        return text.to_string();
-    }
+    let _ = excise_refusal_explanation(code);
     let specific: Option<&str> = match (source, kind) {
         (Source::Refusal, _) => Some(
             "Шлюз відмовив касовій програмі в запиті (код відмови вказано). Якщо відмов багато — \
