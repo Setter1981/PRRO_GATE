@@ -315,6 +315,9 @@ function Select-AdminPort([int[]]$taken = @(), [scriptblock]$isFree = { param($p
 # свободными без проверки; только для проверки комплекта. $isFree подменяется там же.
 function Get-BusyListenerPorts($rows, [scriptblock]$isFree = { param($p) Test-LoopbackPortFree $p }) {
     $assumedFree = @("$env:PRRO_RIG_FREE_PORTS" -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+    if ($assumedFree.Count -gt 0) {
+        Write-Host "ВНИМАНИЕ: проверка портов касс ПРОПУЩЕНА для $($assumedFree -join ', ') - задана переменная PRRO_RIG_FREE_PORTS. Она только для проверки самого комплекта; на рабочем компьютере удалите её." -ForegroundColor Yellow
+    }
     $busy = @()
     foreach ($r in @($rows)) {
         if ($assumedFree -contains [string]$r.port) { continue }

@@ -674,6 +674,14 @@ try {
     try { $run = Invoke-Setup '-GatewayFn 4000000102 -WebCheckFn 4000000002 -TaxNumber 12345678 -Port 18753 -SkipOperator' @() @{} 'GatewayAddRegister' $own }
     finally { Stop-Holding $held }
     Check 'add-register, the new port 18753 held: refused naming the port and the register; nothing changed, no call' ($run.code -ne 0 -and $run.out.Contains('18753') -and $run.out.Contains('4000000102') -and $run.calls.Count -eq 0 -and (& $readOwnToml) -eq $ownBefore) "exit=$($run.code)"
+
+    Write-Host 'PRRO_RIG_FREE_PORTS (tests only): a visible line says the port check was skipped, naming the ports'
+    Write-Answers '{ "schema_version": 1, "registers": [ { "webcheck_fn": "4000000001", "gateway_fn": "4000000101", "port": 18754 } ] }'
+    $run = Invoke-Setup '-DryRun'
+    Check 'variable set: the skipped-check line is printed, naming the variable and its ports' ($run.code -eq 0 -and $run.out.Contains('PRRO_RIG_FREE_PORTS') -and $run.out.Contains('18080, 18081')) "exit=$($run.code)"
+    $run = Invoke-Setup '-DryRun' @() @{ PRRO_RIG_FREE_PORTS = '' }
+    $env:PRRO_RIG_FREE_PORTS = '18080,18081'
+    Check 'variable not set: no such line' ($run.code -eq 0 -and -not $run.out.Contains('PRRO_RIG_FREE_PORTS')) "exit=$($run.code)"
     Remove-Answers
 
     Check 'the preview''s temporary folders are all removed' ((@(Get-PreviewDirs) -join ',') -eq ($previewDirsBefore -join ','))
