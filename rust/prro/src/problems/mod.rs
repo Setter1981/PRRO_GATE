@@ -445,7 +445,9 @@ pub fn explain(source: Source, kind: &str, code: &str) -> String {
             return text;
         }
     }
-    let _ = excise_refusal_explanation(code);
+    if let Some(text) = excise_refusal_explanation(code) {
+        return text.to_string();
+    }
     let specific: Option<&str> = match (source, kind) {
         (Source::Refusal, _) => Some(
             "Шлюз відмовив касовій програмі в запиті (код відмови вказано). Якщо відмов багато — \
