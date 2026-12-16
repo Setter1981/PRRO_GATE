@@ -30,7 +30,8 @@
 -- the place of the next step's refusal): the rows of one `(scope, stamp)`, oldest first; a row
 -- that COUNTS moves the number of holders — SOLD / SEEDED add one, RETURNED / RELEASED take one
 -- away, never below none; held iff a holder is left. A SOLD row counts while its sale holds (in
--- flight included), a RETURNED row only once its return is issued, RELEASED / SEEDED always. An
+-- flight included), a RETURNED row only once its return is issued, neither once the operator ruled
+-- its document not accepted (`chain_superseded_at`), RELEASED / SEEDED always. An
 -- index search plus primary-key lookups, never a walk of `fiscal_documents`. The invariant scan
 -- (ES-1 / ES-2) checks the table against the documents.
 --

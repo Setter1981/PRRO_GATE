@@ -821,8 +821,21 @@ fn which_states_hold_a_stamp() {
         (Aborted, false, false),
         (Cancelled, false, false),
     ] {
-        assert_eq!(holds(state, false), online, "{state:?}, online origin");
-        assert_eq!(holds(state, true), offline, "{state:?}, offline origin");
+        assert_eq!(holds(state, false, false), online, "{state:?}, online origin");
+        assert_eq!(holds(state, true, false), offline, "{state:?}, offline origin");
+        // The operator's "not accepted" ruling frees a document in manual reconciliation, and
+        // changes nothing for any other state (only that ruling marks a document).
+        let ruled = state != RequiresManualReconciliation;
+        assert_eq!(
+            holds(state, true, true),
+            offline && ruled,
+            "{state:?}, offline origin, ruled not accepted"
+        );
+        assert_eq!(
+            holds(state, false, true),
+            online && ruled,
+            "{state:?}, online origin, ruled not accepted"
+        );
     }
 }
 
@@ -852,27 +865,44 @@ fn which_marks_count() {
     ] {
         for sfn in [None, Some("SFN-1")] {
             assert_eq!(
-                document_mark_counts(Sold, state, None, sfn),
+                document_mark_counts(Sold, state, None, sfn, false),
                 sold_online,
                 "SOLD, {state:?}, online, server number {sfn:?}"
             );
             // An online return counts once — and only once — the server's number is stamped.
             assert_eq!(
-                document_mark_counts(Returned, state, None, sfn),
+                document_mark_counts(Returned, state, None, sfn, false),
                 sfn.is_some(),
                 "RETURNED, {state:?}, online, server number {sfn:?}"
             );
         }
         assert_eq!(
-            document_mark_counts(Sold, state, Some(7), None),
+            document_mark_counts(Sold, state, Some(7), None, false),
             sold_offline,
             "SOLD, {state:?}, offline"
         );
         assert_eq!(
-            document_mark_counts(Returned, state, Some(7), None),
+            document_mark_counts(Returned, state, Some(7), None, false),
             returned_offline,
             "RETURNED, {state:?}, offline"
         );
+    }
+    // A document ruled NOT ACCEPTED (it rests in manual reconciliation) counts for nothing.
+    for kind in [Sold, Returned] {
+        assert!(document_mark_counts(
+            kind,
+            RequiresManualReconciliation,
+            Some(7),
+            None,
+            false
+        ));
+        assert!(!document_mark_counts(
+            kind,
+            RequiresManualReconciliation,
+            Some(7),
+            None,
+            true
+        ));
     }
 }
 
@@ -1036,9 +1066,10 @@ async fn offline_receipts_hold_and_only_the_cancelled_ones_are_freed_by_the_roll
         (by.state, by.offline_origin),
         (Some(DocState::OfflineLocalAck), true)
     );
-    // The `NotAcceptedOffline` rollback: the held document goes to manual reconciliation, its
-    // later successors are cancelled (re-rung to make them lawful — operator decision
-    // 2026-12-16). The ledger is not touched.
+    // The held document rests in manual reconciliation, NOT yet ruled on (no `chain_superseded_at`:
+    // the tax service may have it — it holds); its later successors are cancelled (re-rung to
+    // make them lawful — operator decision 2026-12-16). The ruling itself is
+    // `a_document_ruled_not_accepted_frees_its_stamps`. The ledger is not touched.
     g.leave_in(&held, "REQUIRES_MANUAL_RECONCILIATION").await;
     g.leave_in(&successor_1, "CANCELLED").await;
     g.leave_in(&successor_2, "CANCELLED").await;
@@ -1064,6 +1095,41 @@ async fn offline_receipts_hold_and_only_the_cancelled_ones_are_freed_by_the_roll
         ],
         "the cancelled successors' stamps are free"
     );
+    assert_eq!(excise_violations(g.db()).await, vec![]);
+}
+
+/// Operator decision 2026-12-16: a receipt in manual reconciliation holds its stamps (the tax
+/// service may have it) until the operator rules it NOT ACCEPTED; then they are free, so the
+/// receipt rung again is not taken for a resale of its own predecessor. The offline ruling
+/// (`NotAcceptedOffline`) leaves the document in `REQUIRES_MANUAL_RECONCILIATION` with
+/// `chain_superseded_at` set — the two writes `delivery_reservation::complete_operator_pending`
+/// makes to the held document, put here directly; its later successors are `CANCELLED`.
+#[tokio::test]
+async fn a_document_ruled_not_accepted_frees_its_stamps() {
+    let g = gate().await;
+    g.go_offline(A).await;
+    let held = g.sell(A, &[S1]).await;
+    let successor = g.sell(A, &[S2]).await;
+    g.leave_in(&held, "REQUIRES_MANUAL_RECONCILIATION").await;
+    let by = holder(g.db(), FiscalMode::Test, S1)
+        .await
+        .expect("awaiting the ruling: held");
+    assert_eq!(by.state, Some(DocState::RequiresManualReconciliation));
+
+    // The ruling: not accepted.
+    sqlx::query(
+        "UPDATE fiscal_documents SET chain_superseded_at = datetime('now') WHERE request_id = ?",
+    )
+    .bind(&held[..])
+    .execute(g.db())
+    .await
+    .unwrap();
+    g.leave_in(&successor, "CANCELLED").await;
+    assert_eq!(holder(g.db(), FiscalMode::Test, S1).await, None, "ruled: free");
+
+    // The receipts are rung again (here on another register): not a resale.
+    g.sell(B, &[S1, S2]).await;
+    assert!(observations(g.db()).await.is_empty());
     assert_eq!(excise_violations(g.db()).await, vec![]);
 }
 

@@ -94,17 +94,25 @@ impl DocumentMarkKind {
 ///   ([`is_issued`](fiscal_documents::is_issued), the lane discriminator `offline_fiscal_no`, the
 ///   online lane keyed on the server's fiscal number): a return still on its way, or one that ends
 ///   rejected / aborted / cancelled, gives nothing back — otherwise two sales could hold one stamp
-///   with nothing recording the overlap.
+///   with nothing recording the overlap;
+/// - a document the operator ruled NOT ACCEPTED (`ruled_not_accepted`, `chain_superseded_at IS
+///   NOT NULL` — see [`holds`](fiscal_documents::holds)) counts for nothing, sale or return, like
+///   the `CANCELLED` successors of the same ruling: it is rung again (operator decision
+///   2026-12-16).
 pub fn document_mark_counts(
     kind: DocumentMarkKind,
     state: DocState,
     offline_fiscal_no: Option<i64>,
     server_fiscal_no: Option<&str>,
+    ruled_not_accepted: bool,
 ) -> bool {
     match kind {
-        DocumentMarkKind::Sold => fiscal_documents::holds(state, offline_fiscal_no.is_some()),
+        DocumentMarkKind::Sold => {
+            fiscal_documents::holds(state, offline_fiscal_no.is_some(), ruled_not_accepted)
+        }
         DocumentMarkKind::Returned => {
             fiscal_documents::is_issued(state.as_str(), offline_fiscal_no, server_fiscal_no)
+                && !ruled_not_accepted
         }
     }
 }
@@ -216,7 +224,8 @@ pub struct HeldBy {
 }
 
 /// One mark of a stamp's history: `(mark_id, kind, fiscal_number, lnd, state, offline_fiscal_no,
-/// server_fiscal_no, business_ts)` — the document's columns NULL for a mark without one.
+/// server_fiscal_no, business_ts, ruled_not_accepted)` — the document's columns NULL (and the
+/// ruling `false`) for a mark without one.
 pub type MarkRow = (
     i64,
     String,
@@ -226,6 +235,7 @@ pub type MarkRow = (
     Option<i64>,
     Option<String>,
     Option<String>,
+    bool,
 );
 
 /// A stamp's history in one scope, oldest first: an index search of `(scope, stamp)` on
@@ -233,7 +243,8 @@ pub type MarkRow = (
 /// mark's document — never a walk of `fiscal_documents` or of the ledger. A stamp's history is a
 /// handful of rows.
 pub const STAMP_HISTORY_SQL: &str = "SELECT m.mark_id, m.kind, m.fiscal_number, d.lnd, d.state, \
-            d.offline_fiscal_no, d.server_fiscal_no, d.business_ts \
+            d.offline_fiscal_no, d.server_fiscal_no, d.business_ts, \
+            d.chain_superseded_at IS NOT NULL \
      FROM excise_stamp_marks m \
      LEFT JOIN fiscal_documents d ON d.document_id = m.document_id \
      WHERE m.scope = ? AND m.stamp = ? \
@@ -248,7 +259,8 @@ pub const STAMP_HISTORY_SQL: &str = "SELECT m.mark_id, m.kind, m.fiscal_number, 
 pub fn walk(rows: Vec<MarkRow>) -> sqlx::Result<Option<HeldBy>> {
     let mut holders: i64 = 0;
     let mut newest: Option<HeldBy> = None;
-    for (mark_id, kind, fiscal_number, lnd, state, offline_fiscal_no, server_fiscal_no, ts) in rows
+    for (mark_id, kind, fiscal_number, lnd, state, offline_fiscal_no, server_fiscal_no, ts, ruled) in
+        rows
     {
         let document_kind = match kind.as_str() {
             "SEEDED" => {
@@ -289,6 +301,7 @@ pub fn walk(rows: Vec<MarkRow>) -> sqlx::Result<Option<HeldBy>> {
             doc_state,
             offline_fiscal_no,
             server_fiscal_no.as_deref(),
+            ruled,
         ) {
             continue;
         }
@@ -394,6 +407,7 @@ mod tests {
             offline.then_some(mark_id),
             sfn.then(|| format!("SFN-{mark_id}")),
             Some("2026-12-16T10:00:00Z".into()),
+            false,
         )
     }
 
@@ -416,6 +430,7 @@ mod tests {
             None,
             None,
             None,
+            false,
         )
     }
 
@@ -455,6 +470,17 @@ mod tests {
             held(vec![sold(1), doc(2, "RETURNED", "SENDING", false, false)]),
             Some((1, 1))
         );
+        // An offline sale in manual reconciliation holds — until the operator rules it not
+        // accepted (`chain_superseded_at` set); a return so ruled gives nothing back.
+        let rmr = |id: i64, kind: &str, ruled: bool| {
+            let mut row = doc(id, kind, "REQUIRES_MANUAL_RECONCILIATION", true, false);
+            row.8 = ruled;
+            row
+        };
+        assert_eq!(held(vec![rmr(1, "SOLD", false)]), Some((1, 1)));
+        assert_eq!(held(vec![rmr(1, "SOLD", true)]), None);
+        assert_eq!(held(vec![sold(1), rmr(2, "RETURNED", false)]), None);
+        assert_eq!(held(vec![sold(1), rmr(2, "RETURNED", true)]), Some((1, 1)));
         // RELEASED / SEEDED always count.
         assert_eq!(held(vec![sold(1), bare(2, "RELEASED")]), None);
         assert_eq!(held(vec![bare(1, "SEEDED")]), Some((1, 1)));

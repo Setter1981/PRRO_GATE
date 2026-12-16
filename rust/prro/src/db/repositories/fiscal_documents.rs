@@ -1404,10 +1404,19 @@ pub fn is_issued(
 /// `excise_stamp_marks::document_mark_counts`) — this cautious rule is for sales only.
 ///
 /// `offline_origin` is the discriminator [`is_issued`] uses: `offline_fiscal_no IS NOT NULL`.
+/// `ruled_not_accepted` — `chain_superseded_at IS NOT NULL`: the operator ruled the document NOT
+/// ACCEPTED offline (`NotAcceptedOffline`, the only writer of that column,
+/// `delivery_reservation::complete_operator_pending`; the same mark `shift_release` and
+/// `register_views::held_offline_documents` read as "the ruling's held document").
 ///
 /// - a document on its way, issued, or waiting for a decision holds: `PREPARED` … `ENCRYPTED`
 ///   (in flight), `SENDING` … `ACK`, `OFFLINE_LOCAL_ACK`, `ERROR_RETRYABLE` (it may still be
-///   issued), `REQUIRES_MANUAL_RECONCILIATION` (the customer may hold the receipt);
+///   issued);
+/// - `REQUIRES_MANUAL_RECONCILIATION` holds — the tax service may have it — UNTIL the operator
+///   rules it not accepted: then it frees (operator decision 2026-12-16 — the receipt is rung again,
+///   and the new one must not be taken for a resale of its own predecessor). Only the OFFLINE
+///   ruling leaves a mark on the document; an ONLINE `NotAccepted` lands in the same state with no
+///   mark, so it still holds (see the S1 report);
 /// - `ABORTED` never was a receipt: frees;
 /// - `CANCELLED` — an offline receipt the `NotAcceptedOffline` rollback cancelled: frees (operator
 ///   decision 2026-12-16 — those receipts are rung again to make them lawful, and the re-rung
@@ -1419,7 +1428,7 @@ pub fn is_issued(
 /// No `_` arm: a new state must be classified here before it compiles. The ledger keeps no
 /// "released" flag — the hold follows the document's state, so recovery, the drain, operator
 /// completion and the rollback need not write to the ledger.
-pub fn holds(state: DocState, offline_origin: bool) -> bool {
+pub fn holds(state: DocState, offline_origin: bool, ruled_not_accepted: bool) -> bool {
     match state {
         DocState::Prepared
         | DocState::Signed
@@ -1430,8 +1439,8 @@ pub fn holds(state: DocState, offline_origin: bool) -> bool {
         | DocState::Kvt2
         | DocState::Ack
         | DocState::OfflineLocalAck
-        | DocState::ErrorRetryable
-        | DocState::RequiresManualReconciliation => true,
+        | DocState::ErrorRetryable => true,
+        DocState::RequiresManualReconciliation => !ruled_not_accepted,
         DocState::Aborted => false,
         DocState::Cancelled => false,
         DocState::Rejected => offline_origin,
