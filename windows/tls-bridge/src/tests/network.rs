@@ -595,6 +595,36 @@ async fn the_web_listener_refuses_another_name() {
     assert_eq!(web.accepted(), 0, "an upstream connection was made");
 }
 
+/// With the hosts line kept by the bridge (`--manage-hosts`), a taken 443 means no start: the
+/// line may be in place only while both listeners are up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn with_the_hosts_line_kept_a_taken_web_port_means_no_start() {
+    let ca = TestCa::new("test CA");
+    let stub = Stub::start(&ca, UPSTREAM_NAME).await;
+    let holder = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let taken = holder.local_addr().unwrap();
+    let dir = TempDir::new("web-required");
+    certs::init(dir.path()).unwrap();
+    let (log, _lines) = Log::capturing();
+    let config = Config {
+        listen: "127.0.0.1:0".parse().unwrap(),
+        listen_web: Some(taken),
+        web_required: true,
+        upstream: test_upstream(answers(stub.addr.ip()), stub.addr.port(), None, ca.roots()),
+        identity: Identity::load(dir.path()).unwrap(),
+        timeouts: Timeouts::default(),
+    };
+    let refused = Bridge::bind(config, Arc::new(log))
+        .await
+        .err()
+        .expect("started without its 443 listener");
+    assert!(
+        refused.contains("starts only with BOTH listeners up"),
+        "{refused}"
+    );
+    drop(holder);
+}
+
 /// 443 held by something else: said once, and 9443 serves on.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_web_port_that_is_taken_does_not_stop_the_bridge() {

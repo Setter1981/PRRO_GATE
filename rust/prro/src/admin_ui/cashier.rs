@@ -81,9 +81,8 @@ async fn form_page(
     refusal: Option<&str>,
 ) -> Response {
     let mut body = format!(
-        "{}<h1>Касири каси {f}</h1>",
-        html::register_head(fiscal_number, RegisterTab::Cashiers),
-        f = esc(fiscal_number)
+        "{}<h1>Касири каси</h1>",
+        html::register_head(fiscal_number, RegisterTab::Cashiers)
     );
     if let Some(m) = refusal {
         body.push_str(&notice(m, Tone::Bad));
@@ -653,10 +652,9 @@ async fn form_page_with(
     done: &str,
 ) -> Response {
     let mut body = format!(
-        "{}<h1>Касири каси {f}</h1>{}",
+        "{}<h1>Касири каси</h1>{}",
         html::register_head(fiscal_number, RegisterTab::Cashiers),
-        notice(done, Tone::Ok),
-        f = esc(fiscal_number)
+        notice(done, Tone::Ok)
     );
     match cashiers_html(st, sess, fiscal_number).await {
         Ok(list) => body.push_str(&list),

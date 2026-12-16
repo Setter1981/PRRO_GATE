@@ -263,6 +263,57 @@ fn run_refuses_bad_settings_before_anything_starts() {
     }
 }
 
+/// F1: a start that fails (here: its port is taken) takes the bridge's CA back out of the trust
+/// file it was given — what an earlier run that died left there.
+#[test]
+fn a_failed_start_takes_the_ca_back_out() {
+    let bridge_dir = TempDir::new("failed-start-bridge");
+    let other_dir = TempDir::new("failed-start-other");
+    for dir in [&bridge_dir, &other_dir] {
+        let init = bridge(&["init", "--dir", dir.text()], &[]);
+        assert_eq!(init.status.code(), Some(0), "{}", stderr(&init));
+    }
+    let bundle = other_dir.path().join("roots.pem");
+    let original = std::fs::read(other_dir.path().join("bridge-ca.pem")).unwrap();
+    std::fs::write(&bundle, &original).unwrap();
+    let file = bundle.to_str().unwrap();
+    // An earlier run put the CA in and died.
+    let added = bridge(
+        &[
+            "trust-file",
+            "add",
+            "--dir",
+            bridge_dir.text(),
+            "--file",
+            file,
+        ],
+        &[],
+    );
+    assert_eq!(added.status.code(), Some(0), "{}", stderr(&added));
+    assert_ne!(std::fs::read(&bundle).unwrap(), original);
+    // Its port is taken: this start fails.
+    let holder = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let taken = holder.local_addr().unwrap().to_string();
+    let run = bridge(
+        &[
+            "run",
+            "--dir",
+            bridge_dir.text(),
+            "--listen",
+            &taken,
+            "--trust-file",
+            file,
+        ],
+        &[],
+    );
+    assert_eq!(run.status.code(), Some(2), "{}", stderr(&run));
+    let said = stderr(&run);
+    assert!(said.contains("the start failed ("), "{said}");
+    assert!(said.contains("the bridge's CA taken out"), "{said}");
+    assert_eq!(std::fs::read(&bundle).unwrap(), original);
+    drop(holder);
+}
+
 /// `trust-file add` / `remove` by hand on another program's bundle: added once (an untouched
 /// copy kept), taken out again byte-identical; a missing file is not created.
 #[test]
@@ -287,7 +338,7 @@ fn trust_file_add_and_remove_by_hand() {
     let added = bridge(&["trust-file", "add", "--dir", dir, "--file", file], &[]);
     assert_eq!(added.status.code(), Some(0), "{}", stderr(&added));
     assert!(
-        stdout(&added).contains(": the bridge's CA added (untouched copy: "),
+        stdout(&added).contains(": the bridge's CA added (the untouched copy "),
         "{}",
         stdout(&added)
     );

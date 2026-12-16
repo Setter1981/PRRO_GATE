@@ -8,3 +8,5 @@ test-support	prro	prro::admin_ui_settings	library_refusals_come_back_in_words_an
 test-support	prro	prro::admin_ui_settings	register_refusals_are_in_words_and_write_nothing	false
 test-support	prro	prro::admin_ui_settings	set_offline_from_the_command_line_changes_only_what_is_given	false
 test-support	prro	prro::admin_ui_settings	the_gateway_page_shows_the_config_and_no_secret	false
+test-support	prro	prro::admin_ui_settings	the_new_register_and_gateway_pages_mark_their_section	false
+test-support	prro	prro::admin_ui_settings	the_settings_page_lists_its_groups_and_each_link_finds_its_card	false

@@ -1,0 +1,32 @@
+{
+  "schema_version": "1.0",
+  "fiscal_number": "3001234567",
+  "command_type": "RETURN",
+  "idempotency_key": "m304mirror:frames-20261216.jsonl:7:20",
+  "cashier_id": "csh-007",
+  "department": "1",
+  "return_check_number": "TEST-REF-0042",
+  "payload": {
+    "direction": "RETURN",
+    "goods": [
+      {
+        "name": "Хліб житній",
+        "quantity_milli": 1000,
+        "price_kopecks": 2500,
+        "tax_group_1": 1,
+        "tax_group_2": 0,
+        "article_code": 7
+      }
+    ],
+    "payments": [
+      {
+        "type": "CASHLESS_1",
+        "amount_kopecks": 2500
+      }
+    ],
+    "totals": {
+      "sale_kopecks": 0,
+      "return_kopecks": 2500
+    }
+  }
+}

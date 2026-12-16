@@ -68,13 +68,39 @@ $InstallArguments = @('service', 'install', '--dir', $Dir)
 if (-not $NoHosts) { $InstallArguments += '--manage-hosts' }
 if ($TrustFile) { $InstallArguments += @('--trust-file', $TrustFile) }
 
+# Can ordinary users (Users, Authenticated Users, Everyone - by SID, so on any language of
+# Windows) create or change files in this folder itself? Then anything else in it may have been
+# put there by anyone: say so in plain words (a warning, not a refusal - a vendor's folder under
+# ProgramData commonly allows it).
+function Get-OpenFolderWarning([string]$folder) {
+    if (-not $folder -or -not (Test-Path -LiteralPath $folder)) { return $null }
+    $open = @('S-1-5-32-545', 'S-1-5-11', 'S-1-1-0')
+    # WriteData/CreateFiles, AppendData/CreateDirectories, GENERIC_WRITE, GENERIC_ALL.
+    $write = 0x2 -bor 0x4 -bor 0x40000000 -bor 0x10000000
+    $acl = Get-Acl -LiteralPath $folder
+    foreach ($rule in $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {
+        if ($rule.AccessControlType -ne [Security.AccessControl.AccessControlType]::Allow) { continue }
+        if ($open -notcontains $rule.IdentityReference.Value) { continue }
+        if (($rule.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly) -ne 0) { continue }
+        if (([int64]$rule.FileSystemRights -band $write) -ne 0) {
+            return ("WARNING: ordinary users of this PC can create or change files in $folder, where the trusted-roots file lies. " +
+                'The bridge compares only with the untouched copy it makes now and records (its SHA-256) in its own closed folder; ' +
+                'anything else in that folder may have been put there by anyone - never put back a file from there that the bridge did not name.')
+        }
+    }
+    return $null
+}
+
 function Format-Command([string]$program, [string[]]$arguments) {
     $quoted = @($arguments | ForEach-Object { if ($_ -match '\s') { "`"$_`"" } else { $_ } })
     return "`"$program`" " + ($quoted -join ' ')
 }
 
+$OpenFolderWarning = if ($Action -eq 'Install' -and $TrustFile) { Get-OpenFolderWarning (Split-Path -Parent $TrustFile) } else { $null }
+
 if ($DryRun) {
     Write-Host "DRY RUN - nothing is changed."
+    if ($OpenFolderWarning) { Write-Host $OpenFolderWarning }
     if ($Action -eq 'Install') {
         if (-not (Test-Path -LiteralPath $KitExe)) { Write-Host "(missing: $KitExe)" }
         Write-Host "Would copy: $KitExe -> $Exe"
@@ -107,6 +133,7 @@ if ($Action -eq 'Install') {
         Fail "The service $ServiceName is already installed. Take it off first (tls-bridge-service-uninstall.cmd); the keys stay."
     }
     if ($TrustFile -and -not (Test-Path -LiteralPath $TrustFile)) { Fail "-TrustFile: $TrustFile is not there." }
+    if ($OpenFolderWarning) { Write-Host ''; Write-Host $OpenFolderWarning -ForegroundColor Yellow }
 
     Step "The program - to $InstallDir"
     New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null

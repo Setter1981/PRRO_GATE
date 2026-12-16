@@ -51,6 +51,20 @@ $scriptText = [IO.File]::ReadAllText($script)
 Check 'the final text does not send the reader to an Administrator for the journal' (-not ($scriptText -match 'Journal \(as Administrator\)')) ''
 Check 'the final text says any user can read the journal' ($scriptText.Contains('Journal (any user of this PC can read it')) ''
 
+Write-Host 'Install -DryRun: a trusted-roots file in a folder ordinary users can write to is warned about'
+$work = Join-Path ([IO.Path]::GetTempPath()) ('tls-bridge-script-tests-' + [Guid]::NewGuid().ToString('N'))
+$closed = Join-Path $work 'closed'
+$open = Join-Path $work 'open'
+New-Item -ItemType Directory -Force -Path $closed, $open | Out-Null
+& (Join-Path $env:SystemRoot 'System32\icacls.exe') $closed /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' "*$([Security.Principal.WindowsIdentity]::GetCurrent().User.Value):(OI)(CI)F" /C /Q | Out-Null
+& (Join-Path $env:SystemRoot 'System32\icacls.exe') $open /grant '*S-1-5-32-545:(OI)(CI)M' /C /Q | Out-Null
+$run = Invoke-DryRun @('-Action', 'Install', '-TrustFile', (Join-Path $open 'roots.pem'))
+Check 'warned: ordinary users can write there' ($run.text -match 'WARNING: ordinary users of this PC can create or change files in') $run.text
+Check 'still a dry run, exit 0 (a warning, not a refusal)' ($run.code -eq 0) "exit=$($run.code)"
+$run = Invoke-DryRun @('-Action', 'Install', '-TrustFile', (Join-Path $closed 'roots.pem'))
+Check 'no warning for a folder only Administrators and the owner can write' (-not ($run.text -match 'WARNING')) $run.text
+Remove-Item -LiteralPath $work -Recurse -Force
+
 Write-Host 'Install -DryRun -NoHosts, default folder, no trust file'
 $run = Invoke-DryRun @('-Action', 'Install', '-NoHosts')
 $default = Join-Path $env:ProgramData 'PrroTlsBridge'
