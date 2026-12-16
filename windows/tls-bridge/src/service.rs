@@ -501,40 +501,59 @@ mod tests {
         assert!(command_line("a\"b", &[]).is_err());
     }
 
+    /// An absolute root on this platform. (`/data` is NOT absolute on Windows: it is relative
+    /// to the current drive, and `std::path::absolute` puts that drive in front.)
+    fn absolute_root() -> PathBuf {
+        PathBuf::from(if cfg!(windows) { "C:\\" } else { "/" })
+    }
+
+    fn text(path: &Path) -> String {
+        path.to_str().unwrap().to_owned()
+    }
+
     #[test]
     fn the_layout_keeps_the_log_apart_from_the_keys() {
-        let dir = Path::new("/data/PrroTlsBridge");
-        let layout = Layout::new(dir, None, Some(Path::new("/vendor/roots.pem")), true).unwrap();
+        let root = absolute_root();
+        let dir = root.join("data").join("PrroTlsBridge");
+        let vendor = root.join("vendor").join("roots.pem");
+        let layout = Layout::new(&dir, None, Some(&vendor), true).unwrap();
+        // An absolute path comes back as it was given (no `\\?\` prefix on Windows).
+        assert_eq!(layout.dir, dir);
+        assert_eq!(layout.trust_file.as_deref(), Some(vendor.as_path()));
         assert_eq!(layout.log, dir.join("log").join("tls-bridge.log"));
         assert_eq!(layout.log_folder(), dir.join("log"));
-        assert_eq!(
-            layout.arguments().unwrap(),
-            [
-                "service",
-                "run",
-                "--dir",
-                "/data/PrroTlsBridge",
-                "--log",
-                "/data/PrroTlsBridge/log/tls-bridge.log",
-                "--trust-file",
-                "/vendor/roots.pem",
-                "--manage-hosts"
-            ]
+        let arguments = layout.arguments().unwrap();
+        let expected: Vec<String> = vec![
+            "service".into(),
+            "run".into(),
+            "--dir".into(),
+            text(&dir),
+            "--log".into(),
+            text(&dir.join("log").join("tls-bridge.log")),
+            "--trust-file".into(),
+            text(&vendor),
+            "--manage-hosts".into(),
+        ];
+        assert_eq!(arguments, expected);
+        assert!(
+            arguments.iter().all(|a| !a.starts_with("\\\\?\\")),
+            "{arguments:?}"
         );
-        let plain = Layout::new(dir, Some(&dir.join("logs/b.log")), None, false).unwrap();
+        let plain = Layout::new(&dir, Some(&dir.join("logs").join("b.log")), None, false).unwrap();
         assert_eq!(plain.arguments().unwrap().len(), 6);
         for bad_log in [
-            "/data/PrroTlsBridge/b.log",
-            "/elsewhere/b.log",
-            "/data/b.log",
+            dir.join("b.log"),                    // beside the keys
+            root.join("elsewhere").join("b.log"), // outside the folder
+            root.join("data").join("b.log"),      // the folder's parent
         ] {
-            let refusal = Layout::new(dir, Some(Path::new(bad_log)), None, false).unwrap_err();
+            let refusal = Layout::new(&dir, Some(&bad_log), None, false).unwrap_err();
             assert!(
                 refusal.contains("a folder of its own inside --dir"),
-                "{bad_log}: {refusal}"
+                "{}: {refusal}",
+                bad_log.display()
             );
         }
-        let inside = Layout::new(dir, None, Some(&dir.join("bridge-ca.pem")), false).unwrap_err();
+        let inside = Layout::new(&dir, None, Some(&dir.join("bridge-ca.pem")), false).unwrap_err();
         assert!(inside.contains("the other program's file"), "{inside}");
     }
 
