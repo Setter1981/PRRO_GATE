@@ -287,7 +287,7 @@ fn trust_file_add_and_remove_by_hand() {
     let added = bridge(&["trust-file", "add", "--dir", dir, "--file", file], &[]);
     assert_eq!(added.status.code(), Some(0), "{}", stderr(&added));
     assert!(
-        stdout(&added).contains(": the bridge's CA added (untouched copy: "),
+        stdout(&added).contains(": the bridge's CA added (the untouched copy "),
         "{}",
         stdout(&added)
     );
