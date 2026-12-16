@@ -676,11 +676,21 @@ pub async fn active_session_hex(ctx: &FuzzCtx) -> Option<String> {
 /// shift (asserted: the shift's document count). So the model keeps its OWN anchor and legs for
 /// it; the states that decide which legs count are still adopted from the ledger, and the drawer
 /// is still derived per read — the model mirrors production's derivation, not its number.
+///
+/// The shift's Z payment forms go the same way (CI find on #541, `harness_slice3` seed
+/// `cc 00f44a40…a216`, adjudicated MODEL gap). The re-sync scopes `forms_by_lnd` by the same
+/// open-shift read as the legs, so on a held shift it dropped them too, and only the legs came
+/// back: after the release, every Z the shift then built (the senior's, and after a refused one
+/// the next) was predicted empty, while production builds a Z from the shift's issued receipts
+/// whatever state the shift passed through (`convert::aggregate_z_payload_for_shift` →
+/// `fiscal_documents::list_shift_issued_receipts`, by `shift_id`). The forms are the model's own
+/// record of the same receipts as the legs, made at the same mints, so they are kept with them.
 pub struct HeldShiftDrawer {
     shift_id: Vec<u8>,
     shift_docs: i64,
     opening_cash_kop: i64,
     cash_by_lnd: BTreeMap<i64, i64>,
+    forms_by_lnd: BTreeMap<i64, Vec<crate::model::ZForm>>,
 }
 
 impl HeldShiftDrawer {
@@ -696,10 +706,12 @@ impl HeldShiftDrawer {
             shift_id,
             opening_cash_kop: model.opening_cash_kop,
             cash_by_lnd: model.cash_by_lnd.clone(),
+            forms_by_lnd: model.forms_by_lnd.clone(),
         })
     }
 
-    /// After a fault re-sync: the SAME shift still held → the model's own drawer back.
+    /// After a fault re-sync: the SAME shift still held → the model's own drawer and the shift's
+    /// Z payment forms back.
     pub async fn keep(held: Option<Self>, ctx: &FuzzCtx, model: &mut RefModel) {
         let Some(held) = held else {
             return;
@@ -717,6 +729,7 @@ impl HeldShiftDrawer {
         );
         model.opening_cash_kop = held.opening_cash_kop;
         model.cash_by_lnd = held.cash_by_lnd;
+        model.forms_by_lnd = held.forms_by_lnd;
     }
 }
 

@@ -119,12 +119,32 @@ async fn assert_offline_answer(s: &Stand, resp: &CanonicalResponse, what: &str) 
         ordinal.map(|n| n.to_string()),
         "{what}: never our ordinal"
     );
+    // Its business time, in the one shape of the field (rehearsal 2026-12-15: it was answered
+    // as stored, RFC 3339 with a fraction, while an online receipt's is `YYYY-MM-DD HH:MM:SS`).
+    let business_at = chrono::DateTime::parse_from_rfc3339(&business_ts)
+        .expect("business_ts is RFC 3339")
+        .with_timezone(&chrono::Utc)
+        .format("%Y-%m-%d %H:%M:%S")
+        .to_string();
     assert_eq!(
         resp.fiscal_ts.as_deref(),
-        Some(business_ts.as_str()),
+        Some(business_at.as_str()),
         "{what}"
     );
+    assert_one_shape(resp, what);
     assert!(resp.issued_offline, "{what}");
+}
+
+/// `fiscal_ts` is `YYYY-MM-DD HH:MM:SS` (UTC), online and offline alike.
+fn assert_one_shape(resp: &CanonicalResponse, what: &str) {
+    let ts = resp
+        .fiscal_ts
+        .as_deref()
+        .unwrap_or_else(|| panic!("{what}: fiscal_ts"));
+    assert!(
+        chrono::NaiveDateTime::parse_from_str(ts, "%Y-%m-%d %H:%M:%S").is_ok(),
+        "{what}: fiscal_ts {ts:?} is not YYYY-MM-DD HH:MM:SS"
+    );
 }
 
 async fn go_offline_with_codes(s: &Stand) {
@@ -209,6 +229,7 @@ async fn an_offline_receipt_is_answered_with_its_offline_number_before_and_after
         (sfn.clone(), kvt1_at, false),
         "online: the tax service's number and confirmation time, marker off"
     );
+    assert_one_shape(&online, "online sale");
 
     // ── offline: the first answers ──
     go_offline_with_codes(&s).await;
