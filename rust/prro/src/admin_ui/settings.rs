@@ -225,7 +225,7 @@ async fn render(
     let base = format!("/kasa/{f}/nalashtuvannia");
 
     let mut body = format!(
-        "{}<h1>Налаштування каси {f}</h1>",
+        "{}<h1>Налаштування каси</h1>",
         html::register_head(fiscal_number, RegisterTab::Settings)
     );
     let status = match &outcome {

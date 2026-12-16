@@ -834,9 +834,9 @@ pub(super) async fn register(
              не прийняла, інші скасовано разом із відхиленим (наступні чеки тієї ж офлайн-сесії). \
              Покупці мають ці чеки на руках — їх треба пробити ще раз онлайн; нижче все, що для \
              цього потрібно.</p>\
-             <div class=\"table-wrap\"><table><thead><tr><th>Локальний №</th>\
+             <div class=\"table-wrap\"><table><thead><tr><th class=\"num\">Локальний №</th>\
              <th>Офлайн-номер (код ДПС)</th><th>Чому</th>\
-             <th>Документ</th><th>Час</th><th>Сума</th><th>Товари</th></tr></thead><tbody>",
+             <th>Документ</th><th>Час</th><th class=\"num\">Сума</th><th>Товари</th></tr></thead><tbody>",
         );
         for d in &held {
             body.push_str(&held_row(&fiscal_number, d));
@@ -881,7 +881,7 @@ pub(super) async fn register(
         body.push_str("<p class=\"empty\">Подій немає.</p>");
     } else {
         body.push_str(
-            "<div class=\"table-wrap\"><table><thead><tr><th>Час</th><th>Подія</th>\
+            "<div class=\"table-wrap\"><table><thead><tr><th class=\"num\">Час</th><th>Подія</th>\
              <th>Важливість</th><th>Подробиці</th></tr></thead><tbody>",
         );
         for r in &rows {

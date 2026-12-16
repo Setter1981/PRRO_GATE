@@ -992,7 +992,7 @@ fn return_form(
     s.push_str(&hidden("chek", &o.number));
     s.push_str(
         "<div class=\"table-wrap wide\"><table><thead><tr><th>Товар</th>\
-         <th>Ціна</th><th>Продано</th><th>Повернути</th></tr></thead><tbody>",
+         <th class=\"num\">Ціна</th><th class=\"num\">Продано</th><th>Повернути</th></tr></thead><tbody>",
     );
     for (i, it) in o.sale.items.iter().enumerate() {
         let key = format!("rqty_{i}");
@@ -1122,7 +1122,7 @@ async fn render(
         _ => HashMap::new(),
     };
     let mut body = format!(
-        "{}<h1>Каса-консоль {f}</h1>",
+        "{}<h1>Каса-консоль</h1>",
         html::register_head(fiscal_number, RegisterTab::Console)
     );
     match node_state::get(&st.inner.main, fiscal_number).await {
@@ -1256,7 +1256,7 @@ async fn render(
     if !ctx.recent.is_empty() {
         body.push_str(
             "<h2>Нещодавні товари</h2><div class=\"table-wrap\"><table><thead><tr><th>Назва</th>\
-             <th>Код</th><th>Ціна</th><th>Група</th><th>УКТЗЕД</th><th>Штрихкод</th></tr></thead><tbody>",
+             <th>Код</th><th class=\"num\">Ціна</th><th>Група</th><th>УКТЗЕД</th><th>Штрихкод</th></tr></thead><tbody>",
         );
         for g in &ctx.recent {
             body.push_str(&format!(

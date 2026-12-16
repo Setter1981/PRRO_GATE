@@ -210,16 +210,17 @@ pub(super) async fn shifts(
     let has_older = paging::cut(&mut rows, SHIFTS_PAGE_SIZE);
     let f = esc(&fiscal_number);
     let mut body = format!(
-        "{}<h1>Зміни каси {f}</h1>",
+        "{}<h1>Зміни каси</h1>",
         html::register_head(&fiscal_number, RegisterTab::Ledger)
     );
     if rows.is_empty() {
         body.push_str("<p class=\"empty\">Змін ще не було.</p>");
     } else {
         body.push_str(
-            "<div class=\"table-wrap\"><table><thead><tr><th>Z №</th><th>Стан</th>\
-             <th>Відкрито</th><th>Закрито</th><th>Чеків</th><th>Продажі</th>\
-             <th>Повернення</th><th>Готівка</th></tr></thead><tbody>",
+            "<div class=\"table-wrap\"><table><thead><tr><th class=\"num\">Z №</th><th>Стан</th>\
+             <th>Відкрито</th><th>Закрито</th><th class=\"num\">Чеків</th>\
+             <th class=\"num\">Продажі</th><th class=\"num\">Повернення</th>\
+             <th class=\"num\">Готівка</th></tr></thead><tbody>",
         );
         for s in &rows {
             let totals = shift_totals(&st, &fiscal_number, s).await;
@@ -405,8 +406,9 @@ pub(super) async fn shift(
         body.push_str("<p class=\"empty\">Документів немає.</p>");
     } else {
         body.push_str(
-            "<div class=\"table-wrap\"><table><thead><tr><th>№</th><th>Час</th><th>Документ</th>\
-             <th>Сума</th><th>Фіскальний номер</th><th>Стан</th><th></th></tr></thead><tbody>",
+            "<div class=\"table-wrap\"><table><thead><tr><th class=\"num\">№</th><th>Час</th>\
+             <th>Документ</th><th class=\"num\">Сума</th><th>Фіскальний номер</th><th>Стан</th>\
+             <th></th></tr></thead><tbody>",
         );
         for d in &docs {
             body.push_str(&format!(
@@ -869,7 +871,7 @@ pub(super) async fn period(
     };
     let f = esc(&fiscal_number);
     let mut body = format!(
-        "{head}<h1>Звіт за період — каса {f}</h1>\
+        "{head}<h1>Звіт за період</h1>\
          <form method=\"get\" action=\"/kasa/{f}/zvit\" class=\"row-form\">\
          <div><label for=\"from\">з (дата за Києвом)</label><input id=\"from\" name=\"from\" type=\"date\" value=\"{from}\"></div>\
          <div><label for=\"to\">по</label><input id=\"to\" name=\"to\" type=\"date\" value=\"{to}\"></div>\
@@ -900,7 +902,7 @@ pub(super) async fn period(
     ));
     if !report.z_reports.is_empty() {
         body.push_str(
-            "<h2>Z-звіти</h2><div class=\"table-wrap\"><table><thead><tr><th>Z №</th>\
+            "<h2>Z-звіти</h2><div class=\"table-wrap\"><table><thead><tr><th class=\"num\">Z №</th>\
              <th>Дата</th><th>Номер документа</th></tr></thead><tbody>",
         );
         for z in &report.z_reports {
@@ -929,7 +931,7 @@ pub(super) async fn period(
     }
     body.push_str(
         "<h2>За формами оплати</h2><div class=\"table-wrap\"><table><thead><tr><th>Форма</th>\
-         <th>Продажі</th><th>Повернення</th></tr></thead><tbody>",
+         <th class=\"num\">Продажі</th><th class=\"num\">Повернення</th></tr></thead><tbody>",
     );
     let ([pin, pout], sums) = period_totals(&report);
     for p in &report.payments {
@@ -946,9 +948,10 @@ pub(super) async fn period(
         esc(&money(pout))
     ));
     body.push_str(
-        "<h2>За податковими групами</h2><div class=\"table-wrap\"><table><thead><tr><th>Група</th>\
-         <th>Ставка</th><th>Обіг продажів</th><th>Обіг повернень</th><th>Податок з продажів</th>\
-         <th>Податок з повернень</th></tr></thead><tbody>",
+        "<h2>За податковими групами</h2><div class=\"table-wrap\"><table><thead><tr>\
+         <th class=\"num\">Група</th><th class=\"num\">Ставка</th><th class=\"num\">Обіг продажів</th>\
+         <th class=\"num\">Обіг повернень</th><th class=\"num\">Податок з продажів</th>\
+         <th class=\"num\">Податок з повернень</th></tr></thead><tbody>",
     );
     for t in &report.tax_summaries {
         body.push_str(&format!(

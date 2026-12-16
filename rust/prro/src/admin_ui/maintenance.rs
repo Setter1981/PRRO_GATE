@@ -267,7 +267,7 @@ async fn render(
     let csrf = csrf_field(sess);
     let base = format!("/kasa/{f}/obsluhovuvannia");
     let mut body = format!(
-        "{}<h1>Обслуговування каси {f}</h1>",
+        "{}<h1>Обслуговування каси</h1>",
         html::register_head(fiscal_number, RegisterTab::Maintenance)
     );
 
