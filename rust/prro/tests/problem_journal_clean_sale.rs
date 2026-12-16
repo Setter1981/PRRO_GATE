@@ -34,13 +34,13 @@ use prro::db::repositories::ingress_inbox::{
 use prro::db::repositories::{fiscal_number_config as fn_cfg, operators as ops_repo};
 use prro::problems::journal::{Journal, Thresholds};
 use prro::problems::{store, ProblemClass};
-use prro::telemetry::build::{self, Inputs};
-use prro::telemetry::TelemetryHandle;
 use prro::runtime::bindings::{BindingsRegistry, KeyLoadFailure, OperatorKeyLoader};
 use prro::runtime::coding::Coding;
 use prro::runtime::ingress::inline_binding::production_write_path_with_clock;
 use prro::runtime::ingress::seam::{FiscalError, FiscalOutcome, WritePathEntry};
 use prro::services::write_path::stage_sign::SigningContext;
+use prro::telemetry::build::{self, Inputs};
+use prro::telemetry::TelemetryHandle;
 use prro::transports::dps::channel::DpsChannel;
 use prro::transports::dps::dto::CheckAck;
 use sqlx::SqlitePool;
@@ -237,11 +237,12 @@ async fn accepted_online_sale() -> Stand {
     .expect("SELL accepted");
     assert_eq!(sale.document_state, DocState::Ack, "the sale is issued");
     let sale_doc = sale.document_id.as_bytes().to_vec();
-    let sale_lnd: i64 = sqlx::query_scalar("SELECT lnd FROM fiscal_documents WHERE document_id = ?")
-        .bind(&sale_doc[..])
-        .fetch_one(app.db())
-        .await
-        .unwrap();
+    let sale_lnd: i64 =
+        sqlx::query_scalar("SELECT lnd FROM fiscal_documents WHERE document_id = ?")
+            .bind(&sale_doc[..])
+            .fetch_one(app.db())
+            .await
+            .unwrap();
     prro::db::invariant_scan::assert_clean(app.db()).await;
     Stand {
         _dir: dir,
@@ -580,11 +581,18 @@ async fn the_journal_takes_a_send_stage_row_iff_it_is_written_at_warning_or_abov
     let rows = store::list(&pool, None).await.unwrap();
 
     for (event, _, journalled) in SEND_STAGE_EVENTS {
-        let of_event: Vec<String> = rows.iter().filter(|r| r.kind == *event).map(brief).collect();
+        let of_event: Vec<String> = rows
+            .iter()
+            .filter(|r| r.kind == *event)
+            .map(brief)
+            .collect();
         if *journalled {
             let want = format!("DPS/{event}//{FN} x{}", expected[event]);
             assert_eq!(
-                of_event.iter().map(|b| b.rsplit_once(' ').unwrap().0).collect::<Vec<_>>(),
+                of_event
+                    .iter()
+                    .map(|b| b.rsplit_once(' ').unwrap().0)
+                    .collect::<Vec<_>>(),
                 vec![want.as_str()],
                 "{event}: one problem, the tax service's answer, counted only at WARNING or above"
             );
