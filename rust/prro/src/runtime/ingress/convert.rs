@@ -2324,7 +2324,10 @@ mod tests {
                 ("repeated", "repeated"),
             ),
             (
-                vec![stamped("first portion", 50, &[s1]), stamped("next", 50, &[])],
+                vec![
+                    stamped("first portion", 50, &[s1]),
+                    stamped("next", 50, &[]),
+                ],
                 ("ok", "count"),
             ),
             (
