@@ -27,6 +27,40 @@ fn tone(class: ProblemClass) -> Tone {
     }
 }
 
+/// Where a class's table starts on the page.
+fn class_anchor(class: ProblemClass) -> String {
+    format!("klas-{}", class.as_str().to_ascii_lowercase())
+}
+
+/// The classes the journal has lines of, in the display order, at the side of the list: each a
+/// link to its table, with how many lines it has and, when there are any, how many are new.
+fn class_list(lines: &[report::Line]) -> String {
+    let mut out = String::from("<nav class=\"card side-list\" aria-label=\"Види проблем\"><ul>");
+    for class in ProblemClass::ALL {
+        let total = lines.iter().filter(|l| l.class == class).count();
+        if total == 0 {
+            continue;
+        }
+        let new = lines
+            .iter()
+            .filter(|l| l.class == class && l.is_new)
+            .count();
+        let new_line = if new == 0 {
+            String::new()
+        } else {
+            format!("<span class=\"small\">нових: {new}</span>")
+        };
+        out.push_str(&format!(
+            "<li><a href=\"#{}\">{}{new_line}</a>{}</li>",
+            class_anchor(class),
+            esc(class.title_uk()),
+            badge(&total.to_string(), tone(class))
+        ));
+    }
+    out.push_str("</ul></nav>");
+    out
+}
+
 /// `GET /problemy[?kasa=FN]`.
 pub(super) async fn page(
     State(st): State<AdminUiState>,
@@ -109,6 +143,10 @@ pub(super) async fn page(
 
     if lines.is_empty() {
         body.push_str("<p class=\"empty\">Журнал проблем порожній.</p>");
+    } else {
+        body.push_str("<div class=\"split\">");
+        body.push_str(&class_list(&lines));
+        body.push_str("<div class=\"split-main\">");
     }
     let mut current: Option<ProblemClass> = None;
     for l in &lines {
@@ -117,11 +155,11 @@ pub(super) async fn page(
                 body.push_str("</tbody></table></div>");
             }
             body.push_str(&format!(
-                "<h2>{} {}</h2><div class=\"table-wrap\"><table><thead><tr><th>Що сталося</th>\
-                 <th>Каса</th><th>Вид · код</th><th>Разів</th><th>Вперше</th><th>Востаннє</th>\
-                 <th>Версія</th><th></th></tr></thead><tbody>",
+                "<h2 id=\"{}\">{}</h2><div class=\"table-wrap\"><table><thead><tr>\
+                 <th>Що сталося</th><th>Каса</th><th class=\"num\">Разів</th>\
+                 <th>Востаннє</th><th>Версія</th><th></th></tr></thead><tbody>",
+                class_anchor(l.class),
                 badge(l.class.title_uk(), tone(l.class)),
-                ""
             ));
             current = Some(l.class);
         }
@@ -138,9 +176,10 @@ pub(super) async fn page(
             badge("переглянуто", Tone::Ok)
         };
         body.push_str(&format!(
-            "<tr id=\"p{id}\"><td>{expl}</td><td class=\"mono\">{reg}</td>\
-             <td class=\"mono\">{kind}{code}</td><td>{count}</td><td>{first}</td><td>{last}</td>\
-             <td class=\"mono\">{ver}</td><td>{mark}</td></tr>",
+            "<tr id=\"p{id}\"><td>{expl}<div class=\"small mono\">{kind}{code}</div></td>\
+             <td class=\"mono\">{reg}</td><td class=\"num\">{count}</td>\
+             <td class=\"when\">{last}<div class=\"small\">вперше {first}</div></td>\
+             <td class=\"mono\">{ver}</td><td class=\"mark\">{mark}</td></tr>",
             id = l.problem_id,
             expl = esc(&l.explanation),
             reg = esc(&l.register),
@@ -157,7 +196,7 @@ pub(super) async fn page(
         ));
     }
     if current.is_some() {
-        body.push_str("</tbody></table></div>");
+        body.push_str("</tbody></table></div></div></div>");
     }
     signed_in_page_in(
         &st,
@@ -188,5 +227,58 @@ pub(super) async fn acknowledge(
         Ok(true) => Redirect::to(&format!("/problemy#p{id}")).into_response(),
         Ok(false) => super::pages::not_found().await,
         Err(e) => internal_error("problems", &e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn line(id: i64, class: ProblemClass, is_new: bool) -> report::Line {
+        report::Line {
+            problem_id: id,
+            class,
+            register: "4000000001".into(),
+            kind: "K".into(),
+            code: String::new(),
+            explanation: "E".into(),
+            count: 1,
+            first_seen: String::new(),
+            last_seen: String::new(),
+            version: "0.1.0".into(),
+            is_new,
+        }
+    }
+
+    /// The side list: only the classes with lines, in the display order, each linking to its
+    /// table, with its number of lines (in the class's tone) and its new ones when there are
+    /// any.
+    #[test]
+    fn the_class_list_counts_lines_and_new_ones_per_class() {
+        let lines = [
+            line(1, ProblemClass::OurDefect, true),
+            line(2, ProblemClass::OurDefect, false),
+            line(3, ProblemClass::OurDefect, true),
+            line(4, ProblemClass::Environment, false),
+        ];
+        let html = class_list(&lines);
+        assert_eq!(
+            html,
+            format!(
+                "<nav class=\"card side-list\" aria-label=\"Види проблем\"><ul>\
+                 <li><a href=\"#klas-our_defect\">Можлива вада шлюзу\
+                 <span class=\"small\">нових: 2</span></a>\
+                 <span class=\"badge bad\">3</span></li>\
+                 <li><a href=\"#klas-environment\">{}</a>\
+                 <span class=\"badge info\">1</span></li></ul></nav>",
+                ProblemClass::Environment.title_uk()
+            )
+        );
+        for class in ProblemClass::ALL {
+            assert_eq!(
+                class_anchor(class),
+                format!("klas-{}", class.as_str().to_ascii_lowercase())
+            );
+        }
     }
 }

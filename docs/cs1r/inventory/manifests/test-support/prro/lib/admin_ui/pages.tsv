@@ -1,4 +1,5 @@
 test-support	prro	prro	admin_ui::pages::tests::an_overview_row_says_the_registers_state	false
+test-support	prro	prro	admin_ui::pages::tests::an_overview_row_shows_two_attention_lines_and_counts_the_rest	false
 test-support	prro	prro	admin_ui::pages::tests::key_badge_thresholds	false
 test-support	prro	prro	admin_ui::pages::tests::looks_like_path_recognises_file_locations_only	false
 test-support	prro	prro	admin_ui::pages::tests::month_tone_thresholds	false
