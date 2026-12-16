@@ -205,7 +205,11 @@ async fn with_the_month_used_up_a_register_not_online_is_still_refused_for_its_m
         let report = go_offline(&stand).await;
         assert_eq!(report.exit_code, 64, "{mode_now}: {report:?}");
         assert_eq!(refused_for(&report), "NOT_ONLINE", "{mode_now}: {report:?}");
-        assert_eq!(mode(&stand.pool).await, mode_now, "{mode_now}: nothing changed");
+        assert_eq!(
+            mode(&stand.pool).await,
+            mode_now,
+            "{mode_now}: nothing changed"
+        );
         assert_eq!(open_sessions(&stand.pool).await, 0, "{mode_now}");
     }
     service.stop().await;
