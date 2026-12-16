@@ -1370,10 +1370,7 @@ fn stamp_flaw(stamp: &str) -> Option<&'static str> {
     if trimmed.is_empty() {
         return Some("blank");
     }
-    if trimmed
-        .chars()
-        .any(|c| c.is_whitespace() || c.is_control())
-    {
+    if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return Some("whitespace or a control character inside");
     }
     // The schema's limit is on what is signed: the stamp as given.
@@ -2292,8 +2289,14 @@ mod tests {
         // (by the portion, by whole bottles only)
         for (goods, expected) in [
             (vec![stamped("a portion", 50, &["S1"])], ("ok", "count")),
-            (vec![stamped("a cocktail", 1000, &["S1", "S2"])], ("ok", "count")),
-            (vec![stamped("two bottles", 2000, &["S1", "S2"])], ("ok", "ok")),
+            (
+                vec![stamped("a cocktail", 1000, &["S1", "S2"])],
+                ("ok", "count"),
+            ),
+            (
+                vec![stamped("two bottles", 2000, &["S1", "S2"])],
+                ("ok", "ok"),
+            ),
             (vec![stamped("one bottle", 1000, &["S1"])], ("ok", "ok")),
             (vec![stamped("two bottles", 2000, &["S1"])], ("ok", "count")),
             (vec![stamped("beer", 1500, &[])], ("ok", "ok")),
@@ -2301,12 +2304,21 @@ mod tests {
                 vec![stamped("1", 1000, &["S1"]), stamped("2", 1000, &["S1"])],
                 ("ok", "repeated"),
             ),
-            (vec![stamped("scan", 2000, &["S1", " S1 "])], ("repeated", "repeated")),
+            (
+                vec![stamped("scan", 2000, &["S1", " S1 "])],
+                ("repeated", "repeated"),
+            ),
             (vec![stamped("x", 1000, &[""])], ("invalid", "invalid")),
             (vec![stamped("x", 1000, &[" \t "])], ("invalid", "invalid")),
             (vec![stamped("x", 1000, &["AB 12"])], ("invalid", "invalid")),
-            (vec![stamped("x", 1000, &["AB\u{7}12"])], ("invalid", "invalid")),
-            (vec![stamped("x", 1000, &[long.as_str()])], ("invalid", "invalid")),
+            (
+                vec![stamped("x", 1000, &["AB\u{7}12"])],
+                ("invalid", "invalid"),
+            ),
+            (
+                vec![stamped("x", 1000, &[long.as_str()])],
+                ("invalid", "invalid"),
+            ),
             (vec![stamped("x", 1000, &[at_limit.as_str()])], ("ok", "ok")),
             // The order over the receipt: invalid (last line) before repeated before count.
             (

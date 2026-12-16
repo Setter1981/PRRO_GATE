@@ -2076,7 +2076,12 @@ mod tests {
         assert_eq!(two.excise_stamps, vec!["A1", "A2"]);
         assert!(strict(two.clone()).is_none());
         assert!(by_portion(two).is_none());
-        for (qty, stamps) in [("2", "A1"), ("1,5", "A1 A2"), ("1", "A1 A2"), ("0,05", "A1")] {
+        for (qty, stamps) in [
+            ("2", "A1"),
+            ("1,5", "A1 A2"),
+            ("1", "A1 A2"),
+            ("0,05", "A1"),
+        ] {
             assert!(
                 matches!(
                     strict(with(qty, stamps)),

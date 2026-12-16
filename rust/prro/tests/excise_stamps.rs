@@ -303,10 +303,16 @@ async fn the_same_stamp_in_two_lines_repeats_only_by_whole_bottles() {
     let whole = |idem: &str| {
         sale(
             idem,
-            vec![line("Горілка", 1000, &["S1"]), line("Горілка", 1000, &["S1"])],
+            vec![
+                line("Горілка", 1000, &["S1"]),
+                line("Горілка", 1000, &["S1"]),
+            ],
         )
     };
-    assert_eq!(refused(&r, &whole("whole-1")).await, "EXCISE_STAMP_REPEATED");
+    assert_eq!(
+        refused(&r, &whole("whole-1")).await,
+        "EXCISE_STAMP_REPEATED"
+    );
 }
 
 /// The same stamp twice in ONE line (a double scan) — compared trimmed — is refused in both
@@ -319,7 +325,11 @@ async fn the_same_stamp_twice_in_one_line_is_refused_in_both_modes() {
     for (whole, idem) in [(false, "scan-1"), (true, "scan-2")] {
         set(&s, None, Some(whole)).await;
         assert_eq!(
-            refused(&r, &sale(idem, vec![line("Горілка", 2000, &["S1", " S1 "])])).await,
+            refused(
+                &r,
+                &sale(idem, vec![line("Горілка", 2000, &["S1", " S1 "])])
+            )
+            .await,
             "EXCISE_STAMP_REPEATED",
             "whole bottles only: {whole}"
         );
@@ -342,7 +352,11 @@ async fn a_return_is_judged_like_a_sale_in_both_modes() {
     )
     .await;
     assert_eq!(
-        refused(&r, &take_back("ret-2", vec![line("Горілка", 1000, &["S2", "S2"])])).await,
+        refused(
+            &r,
+            &take_back("ret-2", vec![line("Горілка", 1000, &["S2", "S2"])])
+        )
+        .await,
         "EXCISE_STAMP_REPEATED",
         "a double scan, by default too"
     );
@@ -355,7 +369,11 @@ async fn a_return_is_judged_like_a_sale_in_both_modes() {
         .await,
         "EXCISE_STAMP_COUNT_MISMATCH"
     );
-    post_ok(&r, &take_back("ret-4", vec![line("Горілка", 1000, &["S3"])])).await;
+    post_ok(
+        &r,
+        &take_back("ret-4", vec![line("Горілка", 1000, &["S3"])]),
+    )
+    .await;
     assert_eq!(stamp_refusals(&s).await[1]["command_type"], "RETURN");
     assert_clean(&s).await;
 }
@@ -628,15 +646,16 @@ async fn the_page_shows_both_settings_and_a_change_of_one_keeps_the_other() {
     )
     .await;
     assert_eq!(page.status.as_u16(), 200);
-    assert!(page
-        .body
-        .contains("<legend>Продаж лише цілими пляшками (сувора перевірка акцизних марок)</legend>"));
+    assert!(page.body.contains(
+        "<legend>Продаж лише цілими пляшками (сувора перевірка акцизних марок)</legend>"
+    ));
     assert!(page
         .body
         .contains("name=\"whole_bottles\" value=\"no\" checked>"));
     assert!(page.body.contains("name=\"allowed\" value=\"no\" checked>"));
-    assert!(visible_text(&page.body)
-        .contains("залиште вимкненим там, де алкоголь наливають порціями"));
+    assert!(
+        visible_text(&page.body).contains("залиште вимкненим там, де алкоголь наливають порціями")
+    );
 
     let action = format!("/kasa/{FN}/nalashtuvannia/aktsyz");
     let r = send(
@@ -660,7 +679,9 @@ async fn the_page_shows_both_settings_and_a_change_of_one_keeps_the_other() {
     .await;
     assert_eq!(r.status.as_u16(), 200, "{}", visible_text(&r.body));
     assert!(visible_text(&r.body).contains("Продаж лише цілими пляшками: увімкнено."));
-    assert!(r.body.contains("name=\"whole_bottles\" value=\"yes\" checked>"));
+    assert!(r
+        .body
+        .contains("name=\"whole_bottles\" value=\"yes\" checked>"));
     assert!(r.body.contains("name=\"allowed\" value=\"yes\" checked>"));
     assert_eq!(
         excise_sale_settings::get(s.db(), FN).await.unwrap(),
