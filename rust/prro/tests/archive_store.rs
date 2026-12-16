@@ -974,7 +974,7 @@ async fn a_link_to_a_voided_record_is_flagged_as_such() {
         voided.content_sha256
     );
     assert!(
-        out.lines.iter().any(|l| *l == expected),
+        out.lines.contains(&expected),
         "missing {expected:?} in {:#?}",
         out.lines
     );
