@@ -8410,7 +8410,10 @@ fn slice3_restart_on_the_ruled_shift_keeps_its_z_forms_through_a_refused_z() {
         let [.., (refused, refused_state), (accepted, accepted_state)] = zs.as_slice() else {
             panic!("the release Z and the retry: {zs:?}");
         };
-        assert_eq!((refused_state.as_str(), accepted_state.as_str()), ("REJECTED", "ACK"));
+        assert_eq!(
+            (refused_state.as_str(), accepted_state.as_str()),
+            ("REJECTED", "ACK")
+        );
         let sale = vec![("0".to_string(), "Cash".to_string(), 15_000, 0)];
         assert_eq!(
             paid_z_forms(&ctx, *refused).await,
@@ -8963,7 +8966,11 @@ fn paid_a_z_that_closes_nothing_leaves_the_shifts_forms_to_the_next_z() {
             )
             .await;
             let zs = z_rows(&ctx).await;
-            assert_eq!(zs.len(), 2, "{lane}: the Z that closed nothing and the next: {zs:?}");
+            assert_eq!(
+                zs.len(),
+                2,
+                "{lane}: the Z that closed nothing and the next: {zs:?}"
+            );
             for (lnd, _) in &zs {
                 assert_eq!(
                     paid_z_forms(&ctx, *lnd).await,
