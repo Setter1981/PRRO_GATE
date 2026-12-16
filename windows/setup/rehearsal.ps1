@@ -160,7 +160,7 @@ function Invoke-GatewayCaptured([string]$dir, [string[]]$arguments) {
 }
 
 # Настройки шлюза репетиции: ТЕСТОВЫЕ кассы, каждая на своём порту, демо-сервер ДПС.
-function New-GatewayToml($registers) {
+function New-GatewayToml($registers, [bool]$emergencyRegime = $false) {
     $lines = @(
         '# Шлюз репетиции. ТЕСТОВАЯ касса, демо-сервер ДПС. Создано gateway-setup.cmd.'
         'app_name = "prro"'
@@ -194,8 +194,19 @@ function New-GatewayToml($registers) {
         '# При обрыве связи с ДПС касса сама уходит в офлайн (если смена открыта и есть офлайн-коды)'
         '# и сама возвращается, когда связь появится.'
         'auto_enter_on_unreachable = true'
+        '# Военное или чрезвычайное положение (Закон 265/95-ВР, разд. II, п. 13): true снимает лимиты'
+        '# офлайна 36 ч подряд и 168 ч в месяц; офлайн-коды остаются обязательными. Ответ при настройке.'
+        "emergency_regime = $(if ($emergencyRegime) { 'true' } else { 'false' })"
     )
     return (($lines -join "`n") + "`n")
+}
+
+# Военное или чрезвычайное положение: снять лимиты офлайна 36 ч / 168 ч? Один вопрос; Enter или
+# конец ввода — нет (лимиты действуют).
+function Read-EmergencyRegime {
+    $raw = Read-Host 'Военное или чрезвычайное положение: снять лимиты офлайна 36 ч подряд / 168 ч в месяц? Y - да, Enter - нет'
+    if ($null -eq $raw) { return $false }
+    return ($raw.Trim() -match '^[YyДд]$')
 }
 
 function Get-AddFnArguments($r) {
@@ -406,6 +417,7 @@ switch ($Action) {
 
         # Какие кассы WebCheck повторять и на каких ТЕСТОВЫХ кассах шлюза.
         $registers = @()
+        $answers = $null
         if ($GatewayFn) {
             $source = 'параметры запуска'
             if (-not $WebCheckFn) { $WebCheckFn = Ask 'Номер кассы в WebCheck, вызовы которой повторять (10 цифр)' '^\d{10}$' 'ровно 10 цифр' }
@@ -501,6 +513,9 @@ switch ($Action) {
             }
         }
 
+        # Лимиты офлайна: из файла ответов (emergency_regime; нет ключа — нет), иначе один вопрос.
+        $emergencyRegime = if ($answers) { [bool]$answers.emergency_regime } else { Read-EmergencyRegime }
+
         # Одна сводка и одно подтверждение — до того, как что-либо записано.
         $commands = 'prro.exe migrate, admin add-fn --fiscal-mode test'
         if ($cashierMode -eq 'import') { $commands += ', admin import-webcheck-operators' }
@@ -512,6 +527,7 @@ switch ($Action) {
                 cashier_reason = $cashierReason
                 checks         = @($uniqueness)
                 writes         = @($ConfigFile, $SettingsFile, "$(Join-Path $GatewayDir 'var') - базы шлюза ($commands)")
+                emergency_regime = $emergencyRegime
             })
         Step 'Что будет сделано - проверьте'
         foreach ($line in @($summary)) { Write-Host $line }
@@ -531,7 +547,7 @@ switch ($Action) {
 
         Step 'Папки и настройки'
         New-Item -ItemType Directory -Force -Path (Join-Path $GatewayDir 'var'), $MirrorDir | Out-Null
-        [System.IO.File]::WriteAllText($ConfigFile, (New-GatewayToml $registers), $Utf8)
+        [System.IO.File]::WriteAllText($ConfigFile, (New-GatewayToml $registers $emergencyRegime), $Utf8)
         $mapping.cashiers = @(Get-PlanCashiers $registers)
         Save-RigMapping $SettingsFile $mapping
         Write-Host "  $ConfigFile"

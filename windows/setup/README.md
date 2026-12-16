@@ -65,8 +65,14 @@ answers file is in the kit.
     "registers": [ { "webcheck_fn": "4000000001",   // the chosen WebCheck register (required)
                      "gateway_fn":  "4000000101",   // our TEST register (required)
                      "tax_number":  "",             // optional; default: that register's TIN in WebCheck
-                     "port":        18080 } ] }     // optional; default 18080, 18081, …
+                     "port":        18080 } ],      // optional; default 18080, 18081, …
+    "emergency_regime": false }     // optional; true = martial law / state of emergency:
+                                    // lift the 36 h / 168 h offline limits (default false)
   ```
+
+  `emergency_regime` is written into the gateway's `[offline]` section and shown in the summary.
+  Without the answers file one question asks it (Y = lift; Enter or end of input = no).
+  The regime lifts only the time limits — offline codes stay mandatory.
 
   An empty `registers` list = nothing chosen: no writes, no gateway call. Without the file the
   script lists WebCheck's registers and asks which (numbers or list positions; Enter = none),
