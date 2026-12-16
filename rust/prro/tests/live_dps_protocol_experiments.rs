@@ -2484,6 +2484,466 @@ fn plan_docs(plan: &[(&str, &str, &str)]) -> u32 {
     plan.iter().filter(|m| m.1 == "key 1").count() as u32
 }
 
+// ─── E48 pure helpers: an offline Z, then an offline shift open, in ONE session ──
+
+/// E48's documents in chain order, each chained from the one before (a code request, when
+/// there is one, sits between `Sale0` and `Begin`).  The discriminant is the position.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum E48Doc {
+    /// Shift 1, opened online.
+    Open1,
+    /// The online sale of shift 1.
+    Sale0,
+    Begin,
+    /// The offline sale of shift 1.
+    S1,
+    /// The offline Z of shift 1.
+    Z1,
+    /// Shift 2, opened offline.
+    Open2,
+    /// The offline sale of shift 2.
+    S2,
+    End,
+}
+
+const E48_DOCS: [E48Doc; 8] = [
+    E48Doc::Open1,
+    E48Doc::Sale0,
+    E48Doc::Begin,
+    E48Doc::S1,
+    E48Doc::Z1,
+    E48Doc::Open2,
+    E48Doc::S2,
+    E48Doc::End,
+];
+
+/// The offline package, built and signed before any of it is sent; one code each, in order.
+const E48_PACKAGE: [E48Doc; 5] = [
+    E48Doc::Begin,
+    E48Doc::S1,
+    E48Doc::Z1,
+    E48Doc::Open2,
+    E48Doc::S2,
+];
+
+/// Offline codes the package needs (BEGIN, S1, the Z of shift 1, the shift open of shift 2,
+/// S2); the END is online-shaped and takes none.
+const E48_CODES: usize = 5;
+/// Sales in shift 1 when its offline Z is built: S0 (online) and S1 (offline).
+const E48_SHIFT1_SALES: u32 = 2;
+/// The cleanup's share of the cap, reserved so the body can never use it: `statusRro`,
+/// `lastChk`, END, Z, `lastChk`, fallback Z, final `statusRro`, final `lastChk`.
+const E48_CLEANUP_RPCS: u32 = 8;
+/// The cleanup's share of the document cap: END, Z, fallback Z.
+const E48_CLEANUP_DOCS: u32 = 3;
+
+impl E48Doc {
+    fn label(self) -> &'static str {
+        match self {
+            E48Doc::Open1 => "SHIFT_OPEN of shift 1 (online)",
+            E48Doc::Sale0 => "sale S0 (online, shift 1)",
+            E48Doc::Begin => "offline BEGIN",
+            E48Doc::S1 => "offline sale S1 (shift 1)",
+            E48Doc::Z1 => "offline Z of shift 1",
+            E48Doc::Open2 => "offline SHIFT_OPEN of shift 2",
+            E48Doc::S2 => "offline sale S2 (shift 2)",
+            E48Doc::End => "END",
+        }
+    }
+}
+
+/// One step of E48's body: a document, or the codes (given, or one request).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum E48Step {
+    Doc(E48Doc),
+    Codes,
+}
+
+const E48_STEPS: [E48Step; 9] = [
+    E48Step::Doc(E48Doc::Open1),
+    E48Step::Doc(E48Doc::Sale0),
+    E48Step::Codes,
+    E48Step::Doc(E48Doc::Begin),
+    E48Step::Doc(E48Doc::S1),
+    E48Step::Doc(E48Doc::Z1),
+    E48Step::Doc(E48Doc::Open2),
+    E48Step::Doc(E48Doc::S2),
+    E48Step::Doc(E48Doc::End),
+];
+
+/// E48's planned messages (the cleanup's only as its conditions say): what, signed by,
+/// chained from.  Local numbers: the protocol's per-shift rule (shift open 0, then 1, 2, …).
+fn e48_plan(code_request: bool) -> Vec<(&'static str, &'static str, &'static str)> {
+    let mut plan = vec![
+        (
+            "statusRro (preflight: no shift open, online)",
+            "key 1 (read)",
+            "-",
+        ),
+        ("lastChk (preflight: the server's tip)", "key 1 (read)", "-"),
+        ("SHIFT_OPEN of shift 1, online, DI 0", "key 1", "the server's tip"),
+        ("SALE S0 1.00 cash, online, DI 1", "key 1", "H(shift open 1)"),
+    ];
+    if code_request {
+        plan.push((
+            "code request, SIZE = the desired pool (PRRO_LIVE_EXPERIMENT_CODE_COUNT, default 6)",
+            "key 1 (code request)",
+            "H(S0)",
+        ));
+        plan.push(("lastChk (the request is the tip now)", "key 1 (read)", "-"));
+    }
+    let (begin, s1, z, begin_from) = if code_request {
+        (
+            "offline BEGIN, DI 3, code 1",
+            "offline SALE S1 1.00 cash, DI 4, code 2",
+            "offline Z of shift 1, DI 5, code 3: NO = the Z number, 2 sales / 2.00 cash (S0 + S1)",
+            "the server's tip (the code request)",
+        )
+    } else {
+        (
+            "offline BEGIN, DI 2, code 1",
+            "offline SALE S1 1.00 cash, DI 3, code 2",
+            "offline Z of shift 1, DI 4, code 3: NO = the Z number, 2 sales / 2.00 cash (S0 + S1)",
+            "H(S0)",
+        )
+    };
+    plan.extend([
+        (begin, "key 1", begin_from),
+        (s1, "key 1", "H(BEGIN)"),
+        (z, "key 1", "H(S1)"),
+        (
+            "offline SHIFT_OPEN of shift 2, DI 0, code 4",
+            "key 1",
+            "H(offline Z)",
+        ),
+        (
+            "offline SALE S2 1.00 cash, DI 1, code 5",
+            "key 1",
+            "H(offline SHIFT_OPEN)",
+        ),
+        (
+            "END, DI 2, bare <MAC> — only if S2 was accepted",
+            "key 1",
+            "H(S2)",
+        ),
+        (
+            "statusRro: what the server holds (after the END, or after the first document not taken)",
+            "key 1 (read)",
+            "-",
+        ),
+        (
+            "lastChk: which of our documents is the tip",
+            "key 1 (read)",
+            "-",
+        ),
+        (
+            "cleanup END — only if statusRro reports an offline session",
+            "key 1",
+            "the server's tip",
+        ),
+        (
+            "cleanup Z — only if statusRro reports a shift open: shift 2 (NO + 1, S2) once the \
+             offline Z is held, else shift 1 (NO, S0 + S1)",
+            "key 1",
+            "the server's tip, or H(cleanup END)",
+        ),
+        (
+            "lastChk — only if that Z was refused for its number or totals",
+            "key 1 (read)",
+            "-",
+        ),
+        (
+            "fallback Z with the other Z number — only then",
+            "key 1",
+            "the server's tip",
+        ),
+        (
+            "statusRro (final) — only if the cleanup sent a document",
+            "key 1 (read)",
+            "-",
+        ),
+        ("lastChk (final) — only then", "key 1 (read)", "-"),
+    ]);
+    plan
+}
+
+/// The plan line numbers (1-based, as `E48_PLAN` prints them) a step sends.
+fn e48_step_lines(step: E48Step, code_request: bool) -> Vec<u32> {
+    let shift = if code_request { 2 } else { 0 };
+    match step {
+        E48Step::Codes if code_request => vec![5, 6],
+        E48Step::Codes => vec![],
+        E48Step::Doc(d) if (d as u32) < (E48Doc::Begin as u32) => vec![d as u32 + 3],
+        E48Step::Doc(d) => vec![d as u32 + 3 + shift],
+    }
+}
+
+/// The plan line number of the cleanup's first message (its `statusRro`); the others follow
+/// in the plan's order: `lastChk`, END, Z, `lastChk`, fallback Z, final `statusRro`, `lastChk`.
+fn e48_cleanup_base(code_request: bool) -> u32 {
+    if code_request {
+        13
+    } else {
+        11
+    }
+}
+
+/// What the server should report — (shift open, online) — when it holds the first `held`
+/// of [`E48_DOCS`].
+fn e48_expected_state(held: usize) -> (bool, bool) {
+    match held {
+        0 => (false, true),
+        1 | 2 => (true, true),
+        3 | 4 => (true, false),
+        5 => (false, false),
+        6 | 7 => (true, false),
+        _ => (true, true),
+    }
+}
+
+/// Sales the server holds in (shift 1, shift 2) when it holds the first `held` documents.
+fn e48_sales(held: usize) -> (u32, u32) {
+    let has = |d: E48Doc| u32::from(held > d as usize);
+    (has(E48Doc::Sale0) + has(E48Doc::S1), has(E48Doc::S2))
+}
+
+/// The cleanup's Z: which shift, its number, its 1.00 cash sales, and the number a fallback
+/// Z carries (sent only after that Z is refused for its content).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct E48Z {
+    shift: u32,
+    z_no: u32,
+    sales: u32,
+    fallback_z_no: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct E48Cleanup {
+    end: bool,
+    z: Option<E48Z>,
+}
+
+/// The cleanup from what `statusRro` reports and what the server holds of ours (`held`):
+/// an END when an offline session is open (E12/E18: nothing online-shaped passes until it);
+/// a Z when a shift is open — shift 2 (NO `z1` + 1, S2) once the offline Z is held, else
+/// shift 1 (NO `z1`, S0 + S1); the fallback carries the other of the two numbers.
+fn e48_cleanup_choice(held: usize, open_shift: bool, online: bool, z1: u32) -> E48Cleanup {
+    let (sales1, sales2) = e48_sales(held);
+    let z = open_shift.then(|| {
+        if held > E48Doc::Z1 as usize {
+            E48Z {
+                shift: 2,
+                z_no: z1 + 1,
+                sales: sales2,
+                fallback_z_no: z1,
+            }
+        } else {
+            E48Z {
+                shift: 1,
+                z_no: z1,
+                sales: sales1,
+                fallback_z_no: z1 + 1,
+            }
+        }
+    });
+    E48Cleanup { end: !online, z }
+}
+
+impl E48Cleanup {
+    fn describe(&self) -> String {
+        let z = self.z.map(|z| {
+            format!(
+                "Z of shift {} NO={} ({} sale(s), {}.00 cash)",
+                z.shift, z.z_no, z.sales, z.sales
+            )
+        });
+        match (self.end, z) {
+            (true, Some(z)) => format!("END, then {z}"),
+            (true, None) => "END only (no shift open)".into(),
+            (false, Some(z)) => z,
+            (false, None) => "nothing to send (no shift open, online)".into(),
+        }
+    }
+}
+
+/// A refused cleanup Z is followed by the fallback Z only when the refusal is not about the
+/// state or the chain (`-12` chain, `-15` no shift, `-16` offline session): another number
+/// cannot help those.
+fn e48_fallback_after(code: i32) -> bool {
+    !matches!(code, -12 | -15 | -16)
+}
+
+/// The plan lines a run sends when `stop` is the first step not taken (`None`: every step
+/// taken) and every answer is clear, and the cleanup it then sends (from the state the
+/// server should report).  The fallback Z's two lines are left out: they follow only a
+/// refused cleanup Z.  A refused code request sends no `lastChk` after it.
+fn e48_branch(stop: Option<E48Step>, code_request: bool, z1: u32) -> (Vec<u32>, E48Cleanup) {
+    let mut lines = vec![1, 2];
+    let mut held = 0;
+    for step in E48_STEPS {
+        let mut l = e48_step_lines(step, code_request);
+        if step == E48Step::Codes && stop == Some(E48Step::Codes) {
+            l.truncate(1);
+        }
+        lines.extend(l);
+        if stop == Some(step) {
+            break;
+        }
+        if matches!(step, E48Step::Doc(_)) {
+            held += 1;
+        }
+    }
+    let (open_shift, online) = e48_expected_state(held);
+    let c = e48_cleanup_choice(held, open_shift, online, z1);
+    let base = e48_cleanup_base(code_request);
+    lines.extend([base, base + 1]);
+    if c.end {
+        lines.push(base + 2);
+    }
+    if c.z.is_some() {
+        lines.push(base + 3);
+    }
+    if c.end || c.z.is_some() {
+        lines.extend([base + 6, base + 7]);
+    }
+    (lines, c)
+}
+
+/// The branches E48 logs before anything is sent: a name and the first step not taken.
+fn e48_branches(code_request: bool) -> Vec<(&'static str, Option<E48Step>)> {
+    let d = |doc| Some(E48Step::Doc(doc));
+    let mut b = vec![
+        ("all accepted", None),
+        ("the online SHIFT_OPEN not taken", d(E48Doc::Open1)),
+        ("the online sale not taken", d(E48Doc::Sale0)),
+    ];
+    if code_request {
+        b.push(("the code request refused", Some(E48Step::Codes)));
+    }
+    b.extend([
+        ("BEGIN refused", d(E48Doc::Begin)),
+        ("S1 refused", d(E48Doc::S1)),
+        ("the offline Z refused", d(E48Doc::Z1)),
+        ("the offline SHIFT_OPEN after the Z refused", d(E48Doc::Open2)),
+        ("S2 refused", d(E48Doc::S2)),
+        ("END refused", d(E48Doc::End)),
+    ]);
+    b
+}
+
+fn lines_text(lines: &[u32]) -> String {
+    lines
+        .iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// One document of E48's offline package, built locally (unsigned).
+#[derive(Debug, Clone)]
+struct E48PkgDoc {
+    doc: E48Doc,
+    kind: DocKind,
+    di: u32,
+    code: String,
+    prev: [u8; 32],
+    xml: Vec<u8>,
+    hash: [u8; 32],
+}
+
+/// E48's offline package through the production builders: BEGIN → S1 → the Z of shift 1
+/// (NO `z1`, S0 + S1) → the SHIFT_OPEN of shift 2 → S2, each `<MAC ID='code'>` = H(the
+/// previous unsigned XML), the first from `tip`; the first five `codes`, in order.  BEGIN,
+/// S1 and the Z number on from `first_di`; the shift open is 0 and S2 is 1 (per shift).
+#[allow(clippy::too_many_arguments)]
+fn e48_package(
+    fiscal_number: &str,
+    tn: &str,
+    ts: &str,
+    tip: [u8; 32],
+    first_di: u32,
+    z1: u32,
+    codes: &[String],
+) -> Result<Vec<E48PkgDoc>, String> {
+    if codes.len() < E48_CODES {
+        return Err(format!(
+            "{} offline code(s), {E48_CODES} needed",
+            codes.len()
+        ));
+    }
+    let docs = [
+        (E48Doc::Begin, DocKind::Begin, first_di),
+        (E48Doc::S1, DocKind::Sale, first_di + 1),
+        (E48Doc::Z1, sales_z(z1, E48_SHIFT1_SALES), first_di + 2),
+        (E48Doc::Open2, DocKind::ShiftOpen, 0),
+        (E48Doc::S2, DocKind::Sale, 1),
+    ];
+    let mut prev = tip;
+    let mut out = Vec::new();
+    for ((doc, kind, di), code) in docs.into_iter().zip(codes) {
+        let xml = doc_xml(
+            &kind,
+            fiscal_number,
+            tn,
+            ts,
+            Some(&prev),
+            di,
+            Some(code.as_str()),
+        )?;
+        let hash = sha256(&xml);
+        out.push(E48PkgDoc {
+            doc,
+            kind,
+            di,
+            code: code.clone(),
+            prev,
+            xml,
+            hash,
+        });
+        prev = hash;
+    }
+    Ok(out)
+}
+
+/// One document E48's body sent, and what became of it.
+#[derive(Debug, Clone)]
+struct E48Sent {
+    doc: E48Doc,
+    hash: [u8; 32],
+    sent: Sent,
+    answer: String,
+}
+
+/// How many of [`E48_DOCS`] the server holds, read from its tip — the documents form one
+/// chain, so the tip names the last one held — and what the tip is.  `None` when the tip
+/// is unreadable or none of ours.
+fn e48_held_from_tip(
+    tip: Option<[u8; 32]>,
+    preflight_tip: Option<[u8; 32]>,
+    pre_package_tip: Option<[u8; 32]>,
+    sent: &[E48Sent],
+) -> Option<(usize, &'static str)> {
+    let t = tip?;
+    if let Some(s) = sent.iter().rev().find(|s| s.hash == t) {
+        return Some((s.doc as usize + 1, s.doc.label()));
+    }
+    if pre_package_tip == Some(t) {
+        return Some((E48Doc::Begin as usize, "the code request"));
+    }
+    if preflight_tip == Some(t) {
+        return Some((0, "the server's tip before the run"));
+    }
+    None
+}
+
+/// How many of [`E48_DOCS`] the answers say the server holds (the body stops at the first
+/// document not accepted, so the accepted ones are a prefix).
+fn e48_held_by_answers(sent: &[E48Sent]) -> usize {
+    sent.iter()
+        .take_while(|s| s.sent == Sent::Accepted)
+        .count()
+}
+
 // ─── Live runtime ───────────────────────────────────────────────────────────
 
 fn env(name: &str) -> Option<String> {
@@ -8126,6 +8586,505 @@ async fn e46_body(run: &mut Run, held: &mut Held) -> Result<(), String> {
     Ok(())
 }
 
+// ─── E48 — an offline Z, then an offline shift open, in ONE offline session ─
+
+/// What E48 recorded, for its STATE, LEFT and VERDICT lines.
+#[derive(Default)]
+struct E48Rec {
+    steps: Vec<String>,
+    /// Every document the body sent, in order.
+    sent: Vec<E48Sent>,
+    /// The server's tip at preflight, and after the codes step (the code request, if any).
+    preflight_tip: Option<[u8; 32]>,
+    pre_package_tip: Option<[u8; 32]>,
+    codes_returned: Option<usize>,
+    codes_used: Vec<String>,
+    /// `statusRro` right after the body: (shift open, online).
+    status_after: Option<(bool, bool)>,
+    cleanup: Option<E48Cleanup>,
+    /// Every Z the cleanup sent: `label NO=n: answer`.
+    z_answers: Vec<String>,
+}
+
+impl E48Rec {
+    fn outcome(&self, d: E48Doc) -> Option<Sent> {
+        self.sent.iter().find(|s| s.doc == d).map(|s| s.sent)
+    }
+
+    /// In words: accepted / refused / no clear answer (with the answer) / not sent.
+    fn answer(&self, d: E48Doc) -> String {
+        match self.sent.iter().find(|s| s.doc == d) {
+            Some(s) => match s.sent {
+                Sent::Accepted => format!("accepted {}", s.answer),
+                Sent::Refused => format!("refused {}", s.answer),
+                Sent::Unknown => format!("no clear answer {}", s.answer),
+            },
+            None => "not sent".into(),
+        }
+    }
+}
+
+/// Send one of E48's documents (exactly one `sendChkV2`) and record what became of it.
+async fn e48_send(run: &mut Run, rec: &mut E48Rec, doc: E48Doc, b: &Built) -> Result<Sent, String> {
+    let sent = run.send_doc(&format!("E48 {}", doc.label()), b).await?;
+    rec.sent.push(E48Sent {
+        doc,
+        hash: b.unsigned_sha,
+        sent,
+        answer: run.last_answer.clone(),
+    });
+    rec.steps
+        .push(format!("{}: {}", doc.label(), run.last_answer));
+    Ok(sent)
+}
+
+async fn e48_body(run: &mut Run, source: CodesSource, rec: &mut E48Rec) -> Result<(), String> {
+    let now = chrono::Utc::now;
+    // 2. Shift 1, online, chained from the server's tip.
+    let open1 = run
+        .build_doc(DocKind::ShiftOpen, 0, now(), run.expected_tip, None)
+        .await?;
+    run.shift_open_sent = true;
+    expect(
+        e48_send(run, rec, E48Doc::Open1, &open1).await?,
+        "the online SHIFT_OPEN",
+    )?;
+    // 3. One online sale, so shift 1 holds an online receipt before the outage.
+    let s0 = run.next_doc(DocKind::Sale, None).await?;
+    expect(
+        e48_send(run, rec, E48Doc::Sale0, &s0).await?,
+        "the online sale",
+    )?;
+    // 4. The codes: given, or ONE request (`SIZE` = the desired pool, E45/E47); a request
+    //    moves the tip, which the package then chains from.
+    let codes = run.codes_for(source, E48_CODES).await;
+    rec.pre_package_tip = run.expected_tip;
+    let codes = codes.inspect_err(|e| rec.steps.push(format!("codes: {e}")))?;
+    rec.codes_returned = Some(codes.len());
+    rec.codes_used = codes[..E48_CODES].to_vec();
+    run.note(&[
+        ("event", "E48_CODES".into()),
+        ("returned", codes.len().to_string()),
+        ("used", rec.codes_used.join(",")),
+    ]);
+    rec.steps.push(format!(
+        "codes: {} returned, used {}",
+        codes.len(),
+        rec.codes_used.join(",")
+    ));
+    // 5. The package, built and signed locally before any of it is sent.
+    let tip = run
+        .expected_tip
+        .ok_or("internal: no tip before the package")?;
+    let (ts, dt) = kyiv_ts(now());
+    let pkg = e48_package(
+        &run.fiscal_number,
+        &run.tn,
+        &ts,
+        tip,
+        run.next_di(),
+        run.z_number,
+        &codes,
+    )?;
+    let mut built = Vec::new();
+    for d in &pkg {
+        let (kind, wire_local_number, check_type) = wire_shape(&d.kind, d.di);
+        let b = run
+            .sign(
+                kind,
+                d.xml.clone(),
+                d.di,
+                wire_local_number,
+                Some(d.prev),
+                check_type,
+                Some(d.code.clone()),
+                Some(d.code.clone()),
+                dt,
+            )
+            .await?;
+        run.note(&[
+            ("event", "E48_PACKAGE".into()),
+            ("doc", d.doc.label().into()),
+            ("di", d.di.to_string()),
+            ("wire_local_number", wire_local_number.to_string()),
+            ("code", d.code.clone()),
+            ("prev", hex_lower(&d.prev)),
+            ("unsigned_sha256", hex_lower(&d.hash)),
+        ]);
+        built.push(b);
+    }
+    // 6. Deliver one by one; nothing that depends on a document not taken is sent.
+    for (d, b) in pkg.iter().zip(&built) {
+        match e48_send(run, rec, d.doc, b).await? {
+            Sent::Accepted => {}
+            Sent::Refused => {
+                run.note(&[
+                    ("event", "E48_STOP".into()),
+                    ("doc", d.doc.label().into()),
+                    ("answer", run.last_answer.clone()),
+                    (
+                        "detail",
+                        "nothing that depends on it is sent; statusRro + lastChk, then the \
+                         cleanup"
+                            .into(),
+                    ),
+                ]);
+                return Ok(());
+            }
+            Sent::Unknown => {
+                return Err(format!(
+                    "{}: no clear answer; nothing further sent",
+                    d.doc.label()
+                ))
+            }
+        }
+    }
+    // 7. END, as the earlier offline experiments send it (bare `<MAC>` = H(S2), no code).
+    let end = run.next_doc(DocKind::End, None).await?;
+    match e48_send(run, rec, E48Doc::End, &end).await? {
+        Sent::Unknown => Err("END: no clear answer".into()),
+        _ => Ok(()),
+    }
+}
+
+/// The cleanup's END: online-shaped, chained from `tip`, local number `di`.  Returns its hash.
+async fn e48_cleanup_end(
+    run: &mut Run,
+    rec: &mut E48Rec,
+    tip: [u8; 32],
+    di: u32,
+) -> Result<[u8; 32], String> {
+    let b = run
+        .build_doc(DocKind::End, di, chrono::Utc::now(), Some(tip), None)
+        .await?;
+    let out = run.send("E48 cleanup END", &b).await?;
+    let summary = answer_summary(&out.answer);
+    rec.steps.push(format!("cleanup END: {summary}"));
+    match out.answer {
+        Answer::Ok(_) => Ok(b.unsigned_sha),
+        _ => Err(format!("not accepted: {summary}")),
+    }
+}
+
+/// One Z of `sales` 1.00 cash sales, number `z_no`, chained from `tip`, local number `di`.
+#[allow(clippy::too_many_arguments)]
+async fn e48_send_z(
+    run: &mut Run,
+    rec: &mut E48Rec,
+    label: &str,
+    z_no: u32,
+    sales: u32,
+    tip: [u8; 32],
+    di: u32,
+) -> Result<Answer, String> {
+    let b = run
+        .build_doc(sales_z(z_no, sales), di, chrono::Utc::now(), Some(tip), None)
+        .await?;
+    let out = run.send(label, &b).await?;
+    let summary = answer_summary(&out.answer);
+    rec.steps
+        .push(format!("{label} NO={z_no} ({sales} sale(s)): {summary}"));
+    rec.z_answers
+        .push(format!("{label} NO={z_no}: {summary}"));
+    Ok(out.answer)
+}
+
+/// Always runs after the body.  `statusRro` + `lastChk` establish what the server holds;
+/// then ([`e48_cleanup_choice`]) an END if an offline session is open, a Z if a shift is
+/// open, a fallback Z with the other number after a refusal of that Z's content, and the
+/// final `statusRro` + `lastChk`.  Returns whether the register is left closed and online,
+/// and the words for the LEFT line.
+async fn e48_cleanup(run: &mut Run, rec: &mut E48Rec) -> (bool, String) {
+    let status = match run.status("E48 after the package: what the server holds").await {
+        Ok(s) => s,
+        Err(e) => return (false, format!("UNKNOWN (statusRro failed: {e}); nothing sent")),
+    };
+    rec.status_after = Some((status.open_shift, status.online));
+    let last = run.last("E48 after the package: the tip").await.ok();
+    let tip = last.as_ref().and_then(|l| l.tip);
+    let tip_di = last
+        .as_ref()
+        .and_then(|l| l.summary.as_ref())
+        .and_then(|s| s.di);
+    let (held, held_from, tip_is) =
+        match e48_held_from_tip(tip, rec.preflight_tip, rec.pre_package_tip, &rec.sent) {
+            Some((h, name)) => (h, "the tip", name),
+            None => (
+                e48_held_by_answers(&rec.sent),
+                "the answers (the tip is not one of ours)",
+                if tip.is_some() {
+                    "another document"
+                } else {
+                    "unreadable"
+                },
+            ),
+        };
+    let expected = e48_expected_state(held);
+    let choice = e48_cleanup_choice(held, status.open_shift, status.online, run.z_number);
+    rec.cleanup = Some(choice);
+    run.note(&[
+        ("event", "E48_STATE".into()),
+        ("open_shift", status.open_shift.to_string()),
+        ("online", status.online.to_string()),
+        ("tip_is", tip_is.into()),
+        ("held", format!("{held} of {}", E48_DOCS.len())),
+        ("held_from", held_from.into()),
+        ("expected_open_shift", expected.0.to_string()),
+        ("expected_online", expected.1.to_string()),
+        (
+            "agrees",
+            (expected == (status.open_shift, status.online)).to_string(),
+        ),
+        ("cleanup", choice.describe()),
+    ]);
+    rec.steps.push(format!(
+        "after the body: open_shift={} online={} tip={tip_is}",
+        status.open_shift, status.online
+    ));
+    if !choice.end && choice.z.is_none() {
+        // statusRro: no shift open and online.
+        return (true, "CLOSED and online: nothing to send".into());
+    }
+    let (Some(mut tip), Some(mut di)) = (tip, tip_di) else {
+        return (
+            false,
+            "NOT CLOSED: the server's tip cannot be read; nothing sent".into(),
+        );
+    };
+    let mut trouble: Option<String> = None;
+    if choice.end {
+        match e48_cleanup_end(run, rec, tip, di + 1).await {
+            Ok(h) => {
+                tip = h;
+                di += 1;
+            }
+            Err(e) => trouble = Some(format!("the offline session is OPEN: the cleanup END {e}")),
+        }
+    }
+    if let (true, Some(z)) = (trouble.is_none(), choice.z) {
+        match e48_send_z(run, rec, "E48 cleanup Z", z.z_no, z.sales, tip, di + 1).await {
+            Ok(Answer::Ok(_)) => {}
+            Ok(Answer::Refused { code, message }) if e48_fallback_after(code) => {
+                let fallback = match run.last("E48 before the fallback Z").await {
+                    Ok(LastDoc {
+                        tip: Some(t),
+                        summary: Some(DocSummary { di: Some(d), .. }),
+                        ..
+                    }) => {
+                        e48_send_z(
+                            run,
+                            rec,
+                            "E48 fallback Z (the other number)",
+                            z.fallback_z_no,
+                            z.sales,
+                            t,
+                            d + 1,
+                        )
+                        .await
+                    }
+                    _ => Err("the tip cannot be read; no fallback Z".into()),
+                };
+                if !matches!(fallback, Ok(Answer::Ok(_))) {
+                    trouble = Some(format!(
+                        "the cleanup Z was refused ({code}: {message}) and the fallback Z \
+                         was not accepted"
+                    ));
+                }
+            }
+            Ok(a) => trouble = Some(format!("the cleanup Z: {}", answer_summary(&a))),
+            Err(e) => trouble = Some(format!("the cleanup Z: {e}")),
+        }
+    }
+    let after = run.status("E48 final").await.ok();
+    let _ = run.last("E48 final").await;
+    let trouble = trouble.unwrap_or_default();
+    match after {
+        Some(s) if !s.open_shift && s.online => (true, "CLOSED and online (final statusRro)".into()),
+        Some(s) => (
+            false,
+            format!(
+                "NOT CLOSED: open_shift={} online={} {trouble}",
+                s.open_shift, s.online
+            ),
+        ),
+        None => (false, format!("UNKNOWN (the final statusRro failed) {trouble}")),
+    }
+}
+
+/// E48's LEFT and VERDICT lines, and the hint for closing by hand.
+fn e48_finish(run: &mut Run, rec: &E48Rec, closed: bool, state: &str, body_outcome: &str) {
+    run.note(&[
+        ("event", "LEFT".into()),
+        ("shift", state.into()),
+        ("z_number", run.z_number.to_string()),
+        ("messages_used", format!("{}/{}", run.rpcs, run.cap)),
+        (
+            "documents_sent",
+            format!("{}/{}", run.docs_sent, run.doc_cap.unwrap_or_default()),
+        ),
+    ]);
+    let status = rec
+        .status_after
+        .map(|(o, n)| format!("open_shift={o} online={n}"))
+        .unwrap_or_else(|| "statusRro failed".into());
+    let status_after_end = if rec.outcome(E48Doc::End) == Some(Sent::Accepted) {
+        status
+    } else {
+        format!("- (the END was not accepted; after the body: {status})")
+    };
+    let mut z_numbers = vec![format!(
+        "offline Z of shift 1 NO={}: {}",
+        run.z_number,
+        rec.answer(E48Doc::Z1)
+    )];
+    z_numbers.extend(rec.z_answers.iter().cloned());
+    run.note(&[
+        ("event", "VERDICT".into()),
+        ("offline_z", rec.answer(E48Doc::Z1)),
+        ("offline_shift_open_after_the_z", rec.answer(E48Doc::Open2)),
+        ("s2", rec.answer(E48Doc::S2)),
+        ("end", rec.answer(E48Doc::End)),
+        ("status_after_end", status_after_end),
+        ("z_numbers", z_numbers.join("; ")),
+        (
+            "register",
+            if closed {
+                format!("CLOSED, key 1 free: {state}")
+            } else {
+                format!("NOT CLOSED: {state}")
+            },
+        ),
+        (
+            "codes",
+            format!(
+                "{} returned, used {}",
+                rec.codes_returned
+                    .map(|n| n.to_string())
+                    .unwrap_or_else(|| "-".into()),
+                rec.codes_used.join(",")
+            ),
+        ),
+        ("body", body_outcome.into()),
+        ("steps", rec.steps.join(" | ")),
+    ]);
+    if !closed {
+        let hint = match rec.cleanup.and_then(|c| c.z) {
+            Some(z) => format!(
+                "{ENV_EXPERIMENT}=live_close_leftover_shift {ENV_Z_NO}={} {ENV_Z_SUM_KOP}={} \
+                 {ENV_Z_SELL_COUNT}={} (it sends an END first if the server reports an offline \
+                 session)",
+                z.z_no,
+                SALE_SUM_KOP * i64::from(z.sales),
+                z.sales
+            ),
+            None => "no shift to close; an open offline session needs an END by hand \
+                     (live_close_leftover_shift refuses without an open shift)"
+                .into(),
+        };
+        run.note(&[
+            ("event", "REGISTER_NOT_CLOSED".into()),
+            ("state", state.into()),
+            ("close_by_hand", hint),
+        ]);
+    }
+}
+
+/// **E48 — an offline Z of shift 1 followed by an offline SHIFT_OPEN of shift 2 inside ONE
+/// offline session.**  Authorised by the operator on 2026-12-16, for the test server only.
+///
+/// Why: on the gateway an outage longer than a day stops the register on day 2 — the 24-hour
+/// auto-Z closes the shift OFFLINE and the gateway's own shift state machine refuses a new
+/// shift until that Z is delivered.  That is the gateway's rule; this asks the server.  E6
+/// (a shift opened offline when the server's shift was closed) is the nearest evidence.
+///
+/// Key 1 only (`PRRO_LIVE_DPS_JKS_PATH`/`_PASS`), past the gateway.  Codes:
+/// `PRRO_LIVE_EXPERIMENT_OFFLINE_CODES` (≥5) or `PRRO_LIVE_EXPERIMENT_ALLOW_CODE_REQUEST=1`
+/// (ONE request after the online sale, `SIZE` = `PRRO_LIVE_EXPERIMENT_CODE_COUNT`, default 6,
+/// ≥5 — the desired pool size, E45/E47; the answer's count and a sample are logged, and the
+/// five used).  The first Z's number: `PRRO_LIVE_EXPERIMENT_Z_NO`, else the server's last Z
+/// + 1 (preflight); shift 2's Z is that + 1.
+///
+/// Messages ([`e48_plan`]; cap 20 with the code request, 18 without; 11 documents), the plan
+/// and every branch (`E48_PLAN`, `E48_BRANCH`) logged before anything is sent:
+/// `statusRro`, `lastChk` (refuses unless no shift is open, online, the tip readable);
+/// SHIFT_OPEN of shift 1 (DI 0); online sale S0 1.00 (DI 1); [code request + `lastChk`];
+/// the package built and signed locally — offline BEGIN (code 1) → offline sale S1 (code 2)
+/// → offline Z of shift 1 (code 3; S0 + S1, 2.00) → offline SHIFT_OPEN of shift 2 (DI 0,
+/// code 4) → offline sale S2 (DI 1, code 5), each chained from the one before — delivered
+/// one by one; END (bare `<MAC>`) only after S2.  The first document not taken stops the
+/// sends (nothing depending on it goes).  Then always: `statusRro` + `lastChk` (what the
+/// server holds: the tip names our last document held), an END if an offline session is
+/// open, a Z for the shift held open (shift 2: NO + 1 with S2; shift 1: NO with S0 + S1),
+/// after a refusal of that Z's content `lastChk` + a Z with the other number, and the final
+/// `statusRro` + `lastChk`.  The cleanup's 8 messages and 3 documents are reserved: the body
+/// stops at its own share of the cap, never mid-package without the cleanup.
+#[tokio::test]
+#[ignore = "LIVE tax-service experiment: --features live-dps, --ignored, PRRO_LIVE_DPS=1, PRRO_LIVE_EXPERIMENT=<test name>"]
+async fn live_e48_offline_z_then_offline_shift_open() {
+    let Some(mut run) = Run::arm("live_e48_offline_z_then_offline_shift_open") else {
+        return;
+    };
+    let source = codes_source_env(E48_CODES);
+    let request = matches!(source, CodesSource::Request(_));
+    let plan = e48_plan(request);
+    let (cap, doc_cap) = (plan.len() as u32, plan_docs(&plan));
+    run.codes_sample_only = true;
+    run.doc_cap = Some(doc_cap);
+    run.connect(cap).await;
+    run.preflight(false, false).await;
+    note_plan(&mut run, "E48_PLAN", &plan);
+    let fallback_lines = {
+        let base = e48_cleanup_base(request);
+        lines_text(&[base + 4, base + 5])
+    };
+    for (name, stop) in e48_branches(request) {
+        let (lines, cleanup) = e48_branch(stop, request, run.z_number);
+        let fallback = match cleanup.z {
+            Some(z) => format!(
+                "lines {fallback_lines} only if that Z is refused for its content: Z NO={}",
+                z.fallback_z_no
+            ),
+            None => "-".into(),
+        };
+        run.note(&[
+            ("event", "E48_BRANCH".into()),
+            ("branch", name.into()),
+            ("sends", lines_text(&lines)),
+            ("cleanup", cleanup.describe()),
+            ("fallback", fallback),
+        ]);
+    }
+    // The body may not use the cleanup's share.
+    run.cap = cap - E48_CLEANUP_RPCS;
+    run.doc_cap = Some(doc_cap - E48_CLEANUP_DOCS);
+    run.note(&[
+        ("event", "E48_BUDGET".into()),
+        ("body_messages", run.cap.to_string()),
+        ("body_documents", (doc_cap - E48_CLEANUP_DOCS).to_string()),
+        ("cleanup_messages", E48_CLEANUP_RPCS.to_string()),
+        ("cleanup_documents", E48_CLEANUP_DOCS.to_string()),
+    ]);
+    let mut rec = E48Rec {
+        preflight_tip: run.expected_tip,
+        ..E48Rec::default()
+    };
+    let body = AssertUnwindSafe(e48_body(&mut run, source, &mut rec))
+        .catch_unwind()
+        .await;
+    let body_outcome = match &body {
+        Ok(Ok(())) => "completed".to_string(),
+        Ok(Err(e)) => format!("stopped: {e}"),
+        Err(_) => "panicked".to_string(),
+    };
+    run.note(&[("event", "BODY".into()), ("outcome", body_outcome.clone())]);
+    run.cap = cap;
+    run.doc_cap = Some(doc_cap);
+    let (closed, state) = e48_cleanup(&mut run, &mut rec).await;
+    e48_finish(&mut run, &rec, closed, &state, &body_outcome);
+    assert!(closed, "E48: the register is NOT confirmed closed ({state})");
+    assert!(matches!(body, Ok(Ok(()))), "E48: body {body_outcome}");
+}
+
 // ─── Cleanup — close a shift an experiment left open ────────────────────────
 
 /// **Cleanup — close a shift left open by an experiment.**  Not an experiment.
@@ -9563,4 +10522,375 @@ fn e28_verdicts() {
     assert_eq!(v(refused, None, Some(T::Predecessor), true), V::Unknown);
     assert_eq!(v(refused, Some(false), Some(T::Other), true), V::Unknown);
     assert_eq!(v(ok, Some(false), Some(T::Predecessor), true), V::Unknown);
+}
+
+#[test]
+fn e48_plan_budget_and_line_numbers() {
+    let (with, without) = (e48_plan(true), e48_plan(false));
+    assert_eq!((with.len(), without.len()), (20, 18));
+    assert_eq!((plan_docs(&with), plan_docs(&without)), (11, 11));
+    // The cleanup's share is the plan's last eight lines; the body's share is the rest.
+    for plan in [&with, &without] {
+        let tail: Vec<&str> = plan[plan.len() - 8..].iter().map(|m| m.1).collect();
+        assert_eq!(
+            tail,
+            [
+                "key 1 (read)",
+                "key 1 (read)",
+                "key 1",
+                "key 1",
+                "key 1 (read)",
+                "key 1",
+                "key 1 (read)",
+                "key 1 (read)"
+            ]
+        );
+        assert_eq!(
+            plan_docs(&plan[plan.len() - 8..]),
+            E48_CLEANUP_DOCS,
+            "the cleanup's documents"
+        );
+    }
+    assert_eq!(E48_CLEANUP_RPCS, 8);
+    // Body: preflight + shift open + sale + [request + lastChk] + 5 package documents + END.
+    assert_eq!(with.len() as u32 - E48_CLEANUP_RPCS, PREFLIGHT_RPCS + 2 + 2 + 6);
+    assert_eq!(without.len() as u32 - E48_CLEANUP_RPCS, PREFLIGHT_RPCS + 2 + 6);
+    assert_eq!(plan_docs(&with) - E48_CLEANUP_DOCS, 8);
+    // The code request is not a document (it does not go through `send`).
+    assert_eq!(with[4].1, "key 1 (code request)");
+    // Each step's line number points at that step's line, with and without the request.
+    let needles = [
+        (E48Doc::Open1, "SHIFT_OPEN of shift 1"),
+        (E48Doc::Sale0, "SALE S0"),
+        (E48Doc::Begin, "offline BEGIN"),
+        (E48Doc::S1, "offline SALE S1"),
+        (E48Doc::Z1, "offline Z of shift 1"),
+        (E48Doc::Open2, "offline SHIFT_OPEN of shift 2"),
+        (E48Doc::S2, "offline SALE S2"),
+        (E48Doc::End, "END, DI 2"),
+    ];
+    for request in [true, false] {
+        let plan = e48_plan(request);
+        for (doc, needle) in needles {
+            let l = e48_step_lines(E48Step::Doc(doc), request);
+            assert_eq!(l.len(), 1, "{doc:?}");
+            assert!(
+                plan[l[0] as usize - 1].0.starts_with(needle),
+                "{doc:?} request={request}: line {} is {:?}",
+                l[0],
+                plan[l[0] as usize - 1].0
+            );
+        }
+        let base = e48_cleanup_base(request) as usize;
+        for (offset, needle) in [
+            (0, "statusRro: what the server holds"),
+            (1, "lastChk: which of our documents"),
+            (2, "cleanup END"),
+            (3, "cleanup Z"),
+            (4, "lastChk — only if that Z was refused"),
+            (5, "fallback Z"),
+            (6, "statusRro (final)"),
+            (7, "lastChk (final)"),
+        ] {
+            assert!(
+                plan[base + offset - 1].0.starts_with(needle),
+                "request={request} offset {offset}"
+            );
+        }
+    }
+    assert_eq!(e48_step_lines(E48Step::Codes, true), [5, 6]);
+    assert!(with[4].0.starts_with("code request") && with[5].0.starts_with("lastChk"));
+    assert!(e48_step_lines(E48Step::Codes, false).is_empty());
+    // The chain as printed.
+    assert_eq!(with[6].2, "the server's tip (the code request)");
+    assert_eq!(without[4].2, "H(S0)");
+    for plan in [&with, &without] {
+        let from = |needle: &str| plan.iter().find(|m| m.0.starts_with(needle)).unwrap().2;
+        assert_eq!(from("offline SALE S1"), "H(BEGIN)");
+        assert_eq!(from("offline Z of shift 1"), "H(S1)");
+        assert_eq!(from("offline SHIFT_OPEN of shift 2"), "H(offline Z)");
+        assert_eq!(from("offline SALE S2"), "H(offline SHIFT_OPEN)");
+        assert_eq!(from("END, DI 2"), "H(S2)");
+    }
+}
+
+#[test]
+fn e48_package_order_and_chaining() {
+    let tip = sha256(b"the server's tip");
+    let codes: Vec<String> = ["c-1", "c-2", "c-3", "c-4", "c-5", "c-6"]
+        .iter()
+        .map(|c| c.to_string())
+        .collect();
+    let pkg = e48_package(R_FN, R_TN, R_TS, tip, 3, 9, &codes).unwrap();
+    assert_eq!(pkg.iter().map(|d| d.doc).collect::<Vec<_>>(), E48_PACKAGE);
+    assert_eq!(pkg.iter().map(|d| d.di).collect::<Vec<_>>(), [3, 4, 5, 0, 1]);
+    assert_eq!(
+        pkg.iter()
+            .map(|d| parse_doc_summary(&d.xml).kind())
+            .collect::<Vec<_>>(),
+        ["OFFLINE_BEGIN", "SALE", "Z(NO=9)", "SHIFT_OPEN", "SALE"]
+    );
+    // Each document chained from the one before, the first from the tip; one code each, in
+    // order, in the signed bytes.
+    let mut prev = tip;
+    for (i, d) in pkg.iter().enumerate() {
+        assert_eq!(d.prev, prev, "{:?}", d.doc);
+        assert_eq!(d.hash, sha256(&d.xml));
+        assert_eq!(d.code, codes[i]);
+        let s = parse_doc_summary(&d.xml);
+        assert_eq!(s.mac_id.as_deref(), Some(codes[i].as_str()));
+        assert_eq!(s.di, Some(d.di));
+        assert_eq!(s.fiscal_number.as_deref(), Some(R_FN));
+        let text = prro::xml::cp1251::decode(&d.xml).unwrap();
+        assert!(text.contains(&format!(
+            "<MAC ID='{}'>{}</MAC>",
+            codes[i],
+            hex_lower(&prev)
+        )));
+        prev = d.hash;
+    }
+    // On the wire as production sends them.
+    assert_eq!(
+        pkg.iter()
+            .map(|d| wire_shape(&d.kind, d.di))
+            .collect::<Vec<_>>(),
+        [
+            ("OFFLINE_BEGIN", 3, DpsCheckType::ServiceChk),
+            ("SALE", 4, DpsCheckType::Chk),
+            ("Z_REPORT", 5, DpsCheckType::ZReport),
+            ("SHIFT_OPEN", 0, DpsCheckType::ServiceChk),
+            ("SALE", 1, DpsCheckType::Chk),
+        ]
+    );
+    // The offline Z and the offline shift open are their online forms plus the code: only
+    // the <MAC> element differs.
+    for (i, code) in [(2, "c-3"), (3, "c-4")] {
+        let d = &pkg[i];
+        let online = doc_xml(&d.kind, R_FN, R_TN, R_TS, Some(&d.prev), d.di, None).unwrap();
+        assert_eq!(
+            prro::xml::cp1251::decode(&d.xml)
+                .unwrap()
+                .replace(&format!("<MAC ID='{code}'>"), "<MAC>"),
+            prro::xml::cp1251::decode(&online).unwrap(),
+            "{:?}",
+            d.doc
+        );
+    }
+    // Fewer than five codes: nothing is built.
+    assert!(e48_package(R_FN, R_TN, R_TS, tip, 3, 9, &codes[..4]).is_err());
+}
+
+#[test]
+fn e48_the_two_zs() {
+    let codes: Vec<String> = (1..=5).map(|i| format!("c{i}")).collect();
+    let pkg = e48_package(R_FN, R_TN, R_TS, sha256(b"t"), 2, 9, &codes).unwrap();
+    // The offline Z of shift 1: NO 9, S0 + S1 = 2 sales, 2.00 cash.
+    let z1 = &pkg[2];
+    assert_eq!(
+        z1.kind,
+        DocKind::ZFull {
+            z_no: 9,
+            cash_in: 200,
+            cash_out: 0,
+            service_in: 0,
+            sells: 2,
+            returns: 0
+        }
+    );
+    let text = prro::xml::cp1251::decode(&z1.xml).unwrap();
+    assert!(text.contains(r#"SMI="200""#) && text.contains(r#"<NC NI="2""#), "{text}");
+    assert_eq!(e48_sales(E48Doc::Z1 as usize), (E48_SHIFT1_SALES, 0));
+    // Shift 2's Z after everything was taken: NO 10, S2 = 1 sale, 1.00 cash.
+    let z2 = e48_cleanup_choice(8, true, true, 9).z.unwrap();
+    assert_eq!((z2.shift, z2.z_no, z2.sales), (2, 10, 1));
+    assert_eq!(
+        sales_z(z2.z_no, z2.sales),
+        DocKind::ZFull {
+            z_no: 10,
+            cash_in: 100,
+            cash_out: 0,
+            service_in: 0,
+            sells: 1,
+            returns: 0
+        }
+    );
+    // The offline Z not taken: shift 1 closed online with ITS number and S0 + S1.
+    let z = e48_cleanup_choice(4, true, false, 9).z.unwrap();
+    assert_eq!((z.shift, z.z_no, z.sales), (1, 9, 2));
+}
+
+#[test]
+fn e48_cleanup_per_branch() {
+    let z1 = 9;
+    let expected = |held| {
+        let (o, n) = e48_expected_state(held);
+        e48_cleanup_choice(held, o, n, z1)
+    };
+    let z = |shift, z_no, sales, fallback_z_no| {
+        Some(E48Z {
+            shift,
+            z_no,
+            sales,
+            fallback_z_no,
+        })
+    };
+    let c = |end, z| E48Cleanup { end, z };
+    // Nothing held: no shift, online — nothing to send.
+    assert_eq!(expected(0), c(false, None));
+    // Shift 1 open online (shift open; + S0; or the code request / BEGIN refused).
+    assert_eq!(expected(1), c(false, z(1, 9, 0, 10)));
+    assert_eq!(expected(2), c(false, z(1, 9, 1, 10)));
+    // Inside the session, shift 1 still open (BEGIN; + S1; the offline Z refused).
+    assert_eq!(expected(3), c(true, z(1, 9, 1, 10)));
+    assert_eq!(expected(4), c(true, z(1, 9, 2, 10)));
+    // The offline Z taken, the shift open of shift 2 refused: only the END.
+    assert_eq!(expected(5), c(true, None));
+    // Shift 2 open inside the session (S2 refused; the END refused).
+    assert_eq!(expected(6), c(true, z(2, 10, 0, 9)));
+    assert_eq!(expected(7), c(true, z(2, 10, 1, 9)));
+    // Everything taken: shift 2 open, online.
+    assert_eq!(expected(8), c(false, z(2, 10, 1, 9)));
+    // statusRro decides what is sent; the documents held decide the number and totals.
+    assert_eq!(e48_cleanup_choice(5, true, true, z1), c(false, z(2, 10, 0, 9)));
+    assert_eq!(e48_cleanup_choice(8, false, true, z1), c(false, None));
+    assert_eq!(e48_cleanup_choice(2, true, false, z1), c(true, z(1, 9, 1, 10)));
+    assert_eq!(
+        expected(8).describe(),
+        "Z of shift 2 NO=10 (1 sale(s), 1.00 cash)"
+    );
+    assert_eq!(
+        expected(4).describe(),
+        "END, then Z of shift 1 NO=9 (2 sale(s), 2.00 cash)"
+    );
+    assert_eq!(expected(5).describe(), "END only (no shift open)");
+    assert_eq!(
+        expected(0).describe(),
+        "nothing to send (no shift open, online)"
+    );
+    // The fallback Z only after a refusal that another number could change.
+    for code in [-12, -15, -16] {
+        assert!(!e48_fallback_after(code), "{code}");
+    }
+    for code in [-2, -6, -7, -10, -3] {
+        assert!(e48_fallback_after(code), "{code}");
+    }
+}
+
+#[test]
+fn e48_branch_plan_lines() {
+    let b = |stop, request| e48_branch(stop, request, 9);
+    let d = |doc| Some(E48Step::Doc(doc));
+    let range = |a: u32, z: u32| (a..=z).collect::<Vec<u32>>();
+    let with = |body: Vec<u32>, tail: &[u32]| [body, tail.to_vec()].concat();
+    // With the code request (cleanup lines 13..=20; 17-18 = the fallback, never listed).
+    assert_eq!(b(None, true).0, with(range(1, 14), &[16, 19, 20]));
+    assert_eq!(b(d(E48Doc::Open1), true).0, [1, 2, 3, 13, 14]);
+    assert_eq!(
+        b(d(E48Doc::Sale0), true).0,
+        [1, 2, 3, 4, 13, 14, 16, 19, 20]
+    );
+    assert_eq!(
+        b(Some(E48Step::Codes), true).0,
+        [1, 2, 3, 4, 5, 13, 14, 16, 19, 20]
+    );
+    assert_eq!(
+        b(d(E48Doc::Begin), true).0,
+        with(range(1, 7), &[13, 14, 16, 19, 20])
+    );
+    assert_eq!(
+        b(d(E48Doc::S1), true).0,
+        with(range(1, 8), &[13, 14, 15, 16, 19, 20])
+    );
+    assert_eq!(
+        b(d(E48Doc::Z1), true).0,
+        with(range(1, 9), &[13, 14, 15, 16, 19, 20])
+    );
+    assert_eq!(
+        b(d(E48Doc::Open2), true).0,
+        with(range(1, 10), &[13, 14, 15, 19, 20])
+    );
+    assert_eq!(
+        b(d(E48Doc::S2), true).0,
+        with(range(1, 11), &[13, 14, 15, 16, 19, 20])
+    );
+    assert_eq!(
+        b(d(E48Doc::End), true).0,
+        with(range(1, 12), &[13, 14, 15, 16, 19, 20])
+    );
+    // Without it (cleanup lines 11..=18).
+    assert_eq!(b(None, false).0, with(range(1, 12), &[14, 17, 18]));
+    assert_eq!(
+        b(d(E48Doc::Z1), false).0,
+        with(range(1, 7), &[11, 12, 13, 14, 17, 18])
+    );
+    assert_eq!(
+        b(d(E48Doc::Open2), false).0,
+        with(range(1, 8), &[11, 12, 13, 17, 18])
+    );
+    // The cleanup each branch logs.
+    assert_eq!(b(None, true).1.describe(), "Z of shift 2 NO=10 (1 sale(s), 1.00 cash)");
+    assert_eq!(
+        b(d(E48Doc::Z1), true).1.describe(),
+        "END, then Z of shift 1 NO=9 (2 sale(s), 2.00 cash)"
+    );
+    assert_eq!(b(d(E48Doc::Open2), true).1.describe(), "END only (no shift open)");
+    // Every branch fits the cap with the fallback's two lines too; lines never repeat.
+    for request in [true, false] {
+        let cap = e48_plan(request).len();
+        let branches = e48_branches(request);
+        assert_eq!(branches.len(), if request { 10 } else { 9 });
+        for (name, stop) in branches {
+            let lines = b(stop, request).0;
+            assert!(lines.len() + 2 <= cap, "{name}");
+            assert!(lines.windows(2).all(|w| w[0] < w[1]), "{name}: {lines:?}");
+            assert!(*lines.last().unwrap() as usize <= cap, "{name}");
+        }
+    }
+    assert_eq!(lines_text(&[1, 2, 13]), "1,2,13");
+}
+
+#[test]
+fn e48_tip_names_what_the_server_holds() {
+    let h = |b: u8| [b; 32];
+    let rec = |doc, b, sent| E48Sent {
+        doc,
+        hash: h(b),
+        sent,
+        answer: String::new(),
+    };
+    let sent = vec![
+        rec(E48Doc::Open1, 1, Sent::Accepted),
+        rec(E48Doc::Sale0, 2, Sent::Accepted),
+        rec(E48Doc::Begin, 3, Sent::Accepted),
+        rec(E48Doc::S1, 4, Sent::Accepted),
+        rec(E48Doc::Z1, 5, Sent::Refused),
+    ];
+    let f = |tip| e48_held_from_tip(tip, Some(h(9)), Some(h(8)), &sent);
+    assert_eq!(f(Some(h(9))), Some((0, "the server's tip before the run")));
+    assert_eq!(f(Some(h(1))), Some((1, E48Doc::Open1.label())));
+    assert_eq!(f(Some(h(2))), Some((2, E48Doc::Sale0.label())));
+    assert_eq!(f(Some(h(8))), Some((2, "the code request")));
+    assert_eq!(f(Some(h(4))), Some((4, E48Doc::S1.label())));
+    // The tip outranks the answer: a refused document the server nevertheless holds.
+    assert_eq!(f(Some(h(5))), Some((5, E48Doc::Z1.label())));
+    assert_eq!(f(Some(h(7))), None);
+    assert_eq!(f(None), None);
+    // Without a usable tip: the accepted prefix of the answers.
+    assert_eq!(e48_held_by_answers(&sent), 4);
+    assert_eq!(e48_held_by_answers(&[]), 0);
+    // Expected server state for every count.
+    assert_eq!(
+        (0..=8).map(e48_expected_state).collect::<Vec<_>>(),
+        [
+            (false, true),
+            (true, true),
+            (true, true),
+            (true, false),
+            (true, false),
+            (false, false),
+            (true, false),
+            (true, false),
+            (true, true),
+        ]
+    );
 }
