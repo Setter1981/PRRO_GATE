@@ -400,8 +400,9 @@ impl Gate {
                 Some(TOTAL),
             ))
             .await;
-        let out =
-            r.unwrap_or_else(|e| panic!("{op} {stamps:?} on {fiscal_number} is issued: {e:?}"));
+        let out = r.unwrap_or_else(|e| {
+            panic!("assertion failed: {op} {stamps:?} on {fiscal_number} is not issued: {e:?}")
+        });
         assert!(
             matches!(
                 out.document_state,
