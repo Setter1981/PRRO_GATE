@@ -254,13 +254,10 @@ impl Blocker {
                 if *without_end > 0 {
                     parts.push(format!(
                         "{without_end} offline session(s) whose BEGIN the tax service took have \
-                         no END it took — it may still count the register offline"
+                         no END it took, so it may still count the register offline"
                     ));
                 }
-                format!(
-                    "{} — let them be delivered first (the register's journal names them)",
-                    parts.join("; ")
-                )
+                format!("{} — let them be delivered first", parts.join("; "))
             }
             Self::ManualReconciliation {
                 count,
@@ -422,11 +419,9 @@ impl Closing {
     fn add(&mut self, row: fiscal_documents::ClosingDocRow) {
         let (lnd, doc_type, state, offline_fiscal_no, server_fiscal_no) = row;
         let delivered = state == "ACK";
-        let resting = !fiscal_documents::is_issued(
-            &state,
-            offline_fiscal_no,
-            server_fiscal_no.as_deref(),
-        ) && adopt::RESTING_NON_ISSUED_STATES.contains(&state.as_str());
+        let resting =
+            !fiscal_documents::is_issued(&state, offline_fiscal_no, server_fiscal_no.as_deref())
+                && adopt::RESTING_NON_ISSUED_STATES.contains(&state.as_str());
         match (doc_type.as_str(), delivered) {
             ("Z_REPORT", true) => {
                 self.z_delivered += 1;
@@ -518,7 +513,10 @@ pub async fn check(
                     ));
                 }
                 Err(not_asked) => {
-                    lines.push(line(CheckId::ShiftOnServer, Outcome::NotAnswered(not_asked)));
+                    lines.push(line(
+                        CheckId::ShiftOnServer,
+                        Outcome::NotAnswered(not_asked),
+                    ));
                     lines.push(line(
                         CheckId::OfflineOnServer,
                         Outcome::NotEvaluated("statusRro not answered"),
@@ -569,7 +567,7 @@ fn local_lines(local: &adopt::Local, closing: &Closing, key_loaded: bool) -> Vec
             NodeObs::Present { mode, .. } => {
                 Outcome::Blocks(Blocker::NodeMode { mode: mode.clone() })
             }
-            NodeObs::Fresh => ok("no state yet — the register never worked here"),
+            NodeObs::Fresh => ok("no state yet (the register never worked here)"),
             NodeObs::MissingWithLedger => Outcome::Blocks(Blocker::NoNodeState),
         },
     ));
@@ -679,10 +677,7 @@ fn local_lines(local: &adopt::Local, closing: &Closing, key_loaded: bool) -> Vec
                 lnd: *lnd,
                 state: state.clone(),
             }),
-            None => Outcome::Ok(format!(
-                "{} here, every one delivered",
-                closing.z_delivered
-            )),
+            None => Outcome::Ok(format!("{} here, every one delivered", closing.z_delivered)),
         },
     ));
     out
@@ -703,7 +698,7 @@ fn latest(
         return if issued > 0 {
             Outcome::Blocks(Blocker::NoDocumentOnServer { issued })
         } else {
-            Outcome::Ok("none — the tax service holds no document of this register".to_string())
+            Outcome::Ok("none: the tax service holds no document of this register".to_string())
         };
     };
     let dps_last_chk_id = adopt::bounded_word(&ack.id);
@@ -712,7 +707,7 @@ fn latest(
     if let Some((lnd, doc_type, _)) = newest.filter(|(_, _, sfn)| *sfn == ack.id) {
         return if doc_type == "Z_REPORT" {
             Outcome::Ok(format!(
-                "{dps_last_chk_id} — our Z report (lnd {lnd}), matched by number"
+                "our Z report {dps_last_chk_id} (lnd {lnd}), matched by number"
             ))
         } else {
             Outcome::Blocks(Blocker::LatestNotZ {
@@ -725,7 +720,7 @@ fn latest(
     match adopt::read_tip(ack) {
         TipRead::Read(read) if seed == Some(read.seed) => match read.summary.z_no {
             Some(z_no) => Outcome::Ok(format!(
-                "{dps_last_chk_id} — our Z report No. {z_no}, matched by content"
+                "our Z report No. {z_no} ({dps_last_chk_id}), matched by content"
             )),
             None => Outcome::Blocks(Blocker::LatestNotZ {
                 dps_last_chk_id,
@@ -834,7 +829,13 @@ mod tests {
         assert_eq!(not_evaluated.verdict, Verdict::NotYet(vec![CheckId::Shift]));
     }
 
-    fn row(lnd: i64, doc_type: &str, state: &str, offline: Option<i64>, sfn: Option<&str>) -> fiscal_documents::ClosingDocRow {
+    fn row(
+        lnd: i64,
+        doc_type: &str,
+        state: &str,
+        offline: Option<i64>,
+        sfn: Option<&str>,
+    ) -> fiscal_documents::ClosingDocRow {
         (
             lnd,
             doc_type.to_string(),
@@ -856,9 +857,21 @@ mod tests {
             row(3, "OFFLINE_SESSION_END", "ACK", None, Some("E-3")),
             row(4, "Z_REPORT", "REJECTED", None, None),
             row(5, "Z_REPORT", "SENT", None, Some("Z-5")),
-            row(6, "OFFLINE_SESSION_BEGIN", "OFFLINE_LOCAL_ACK", Some(2), None),
+            row(
+                6,
+                "OFFLINE_SESSION_BEGIN",
+                "OFFLINE_LOCAL_ACK",
+                Some(2),
+                None,
+            ),
             row(7, "Z_REPORT", "ACK", None, Some("Z-7")),
-            row(8, "Z_REPORT", "REQUIRES_MANUAL_RECONCILIATION", None, Some("Z-8")),
+            row(
+                8,
+                "Z_REPORT",
+                "REQUIRES_MANUAL_RECONCILIATION",
+                None,
+                Some("Z-8"),
+            ),
             row(9, "OFFLINE_SESSION_END", "CANCELLED", None, None),
             row(10, "OFFLINE_SESSION_END", "SENDING", None, None),
         ] {
@@ -889,7 +902,7 @@ mod tests {
         let z = (12, "Z_REPORT".to_string(), "SFN-12".to_string());
         assert_eq!(
             latest("1", None, 3, Some(&z), Some(&ack("SFN-12"))),
-            Outcome::Ok("SFN-12 — our Z report (lnd 12), matched by number".into())
+            Outcome::Ok("our Z report SFN-12 (lnd 12), matched by number".into())
         );
         let sale = (13, "SELL".to_string(), "SFN-13".to_string());
         assert_eq!(

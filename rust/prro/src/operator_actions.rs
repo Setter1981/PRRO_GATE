@@ -671,7 +671,9 @@ fn deregistration_report(
     }
     lines.push(match &checked.report.verdict {
         Verdict::Can => {
-            format!("{TAG} VERDICT can be deregistered — everything this gateway issued is delivered")
+            format!(
+                "{TAG} VERDICT can be deregistered — everything this gateway issued is delivered"
+            )
         }
         Verdict::NotYet(blocking) => format!(
             "{TAG} VERDICT NOT yet — blocking: {}",

@@ -231,7 +231,10 @@ async fn each_mode_offers_its_buttons_and_every_form_carries_the_token() {
             ],
         ),
         ("OFFLINE", vec!["go-online", "check-before-deregistration"]),
-        ("BLOCKED", vec!["recheck-tip", "check-before-deregistration"]),
+        (
+            "BLOCKED",
+            vec!["recheck-tip", "check-before-deregistration"],
+        ),
     ] {
         set_mode(&stand.pool, mode_now).await;
         let page = maintenance(&router, &cookie).await;

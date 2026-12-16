@@ -1143,7 +1143,9 @@ fn deregistration_text(
 }
 
 /// A check's name on the page.
-fn dereg_label(check: crate::services::reconciliation::deregistration_check::CheckId) -> &'static str {
+fn dereg_label(
+    check: crate::services::reconciliation::deregistration_check::CheckId,
+) -> &'static str {
     use crate::services::reconciliation::deregistration_check::CheckId as C;
     match check {
         C::Register => "Каса і ключ касира",
@@ -1222,10 +1224,23 @@ fn dereg_blocker_text(
             undelivered,
             without_end,
             ..
-        } => format!(
-            "не доставлено повідомлень про офлайн: {undelivered}; офлайн-сесій без доставленого \
-             повідомлення про завершення: {without_end} — дочекайтеся їх передачі"
-        ),
+        } => {
+            let mut parts = Vec::new();
+            if *undelivered > 0 {
+                parts.push(format!(
+                    "не доставлено повідомлень про початок чи завершення офлайну: {undelivered}"
+                ));
+            }
+            if *without_end > 0 {
+                parts.push(format!(
+                    "офлайн-сесій, про завершення яких ДПС не отримала повідомлення: {without_end}"
+                ));
+            }
+            format!(
+                "{} — спершу мають дійти всі повідомлення про офлайн",
+                parts.join("; ")
+            )
+        }
         B::ManualReconciliation {
             count,
             lnd,
@@ -1234,11 +1249,13 @@ fn dereg_blocker_text(
             "на ручній звірці: {count} (перший — № {lnd}, {}) — спершу ухваліть рішення щодо них",
             doc_word(doc_type)
         ),
-        B::ZUndelivered { count, lnd, .. } => format!(
-            "не доставлено Z-звітів: {count} (перший — № {lnd}) — дочекайтеся їх передачі"
-        ),
+        B::ZUndelivered { count, lnd, .. } => {
+            format!("не доставлено Z-звітів: {count} (перший — № {lnd}) — дочекайтеся їх передачі")
+        }
         B::ShiftOpenOnServer => "у ДПС відкрита зміна цієї каси — закрийте її Z-звітом".to_string(),
-        B::OfflineOnServer => "ДПС вважає касу офлайн — офлайн-сесію в ДПС не завершено".to_string(),
+        B::OfflineOnServer => {
+            "ДПС вважає касу офлайн — офлайн-сесію в ДПС не завершено".to_string()
+        }
         B::NoDocumentOnServer { issued } => format!(
             "у ДПС немає жодного документа цієї каси, хоча шлюз їх видавав ({issued}) — \
              перевірте адресу ДПС (тестова чи робоча) і номер каси"
