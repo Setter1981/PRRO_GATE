@@ -118,11 +118,20 @@ pub struct State {
 #[derive(Debug)]
 pub enum Stop {
     /// The gateway did not answer after every retry. Nothing after it was sent.
-    GatewayUnreachable { what: String, reason: String },
+    GatewayUnreachable {
+        what: String,
+        reason: String,
+    },
     /// The register is not a test one, or the gateway does not say. Nothing was sent to it.
-    NotTest { register: String, reason: String },
+    NotTest {
+        register: String,
+        reason: String,
+    },
     Spool(SpoolError),
-    Io { path: PathBuf, reason: String },
+    Io {
+        path: PathBuf,
+        reason: String,
+    },
 }
 
 impl std::fmt::Display for Stop {
@@ -391,15 +400,21 @@ impl ShiftSums {
 fn gateway_figures(x: &Value) -> [(&'static str, i64); 6] {
     let turnover = &x["turnover"];
     let sum = |list: &str, field: &str| -> i64 {
-        turnover[list]
-            .as_array()
-            .map_or(0, |rows| rows.iter().filter_map(|row| row[field].as_i64()).sum())
+        turnover[list].as_array().map_or(0, |rows| {
+            rows.iter().filter_map(|row| row[field].as_i64()).sum()
+        })
     };
     [
         ("sales", sum("payments", "sum_in_kop")),
         ("returns", sum("payments", "sum_out_kop")),
-        ("sale_receipts", turnover["sell_count"].as_i64().unwrap_or(0)),
-        ("return_receipts", turnover["return_count"].as_i64().unwrap_or(0)),
+        (
+            "sale_receipts",
+            turnover["sell_count"].as_i64().unwrap_or(0),
+        ),
+        (
+            "return_receipts",
+            turnover["return_count"].as_i64().unwrap_or(0),
+        ),
         ("service_in", sum("service_sums", "sum_in_kop")),
         ("service_out", sum("service_sums", "sum_out_kop")),
     ]
@@ -581,7 +596,15 @@ impl<G: Gateway> Runner<'_, G> {
             Plan::Send(mirrored) => {
                 let register = register.expect("a plan to send has a register");
                 record["notes"] = json!(mirrored.notes);
-                self.send_planned(&key, register, op, &mirrored, shift_before, state, &mut record)?
+                self.send_planned(
+                    &key,
+                    register,
+                    op,
+                    &mirrored,
+                    shift_before,
+                    state,
+                    &mut record,
+                )?
             }
         };
         if record.get("actions").is_some() {
@@ -624,7 +647,8 @@ impl<G: Gateway> Runner<'_, G> {
         let cashier = mirrored.command.cashier_id.clone().unwrap_or_default();
         match mirrored.command.command_type {
             CommandType::Sell | CommandType::Return | CommandType::CashAdvanceEpz => {
-                let steps = self.send_opening_shift(register, key, &command, &cashier, state, record)?;
+                let steps =
+                    self.send_opening_shift(register, key, &command, &cashier, state, record)?;
                 let accepted = steps.last().is_some_and(|step| step["ok"] == json!(true));
                 let answer: &[String] = match &op.kind {
                     OpKind::Receipt { answer, .. } => answer,
@@ -673,7 +697,9 @@ impl<G: Gateway> Runner<'_, G> {
                     Verdict::Diverged
                 })
             }
-            CommandType::ZReport => self.z_report(register, key, &command, &cashier, &shift_before, record),
+            CommandType::ZReport => {
+                self.z_report(register, key, &command, &cashier, &shift_before, record)
+            }
             CommandType::XReport => {
                 let reply = self.send(register, &command)?;
                 let step = step_record(&command, &reply);
@@ -705,7 +731,8 @@ impl<G: Gateway> Runner<'_, G> {
                 }
             }
             _ => {
-                let steps = self.send_opening_shift(register, key, &command, &cashier, state, record)?;
+                let steps =
+                    self.send_opening_shift(register, key, &command, &cashier, state, record)?;
                 let accepted = steps.last().is_some_and(|step| step["ok"] == json!(true));
                 record["steps"] = json!(steps);
                 Ok(if accepted {
@@ -989,7 +1016,10 @@ pub fn translate(files: &[PathBuf], config: &Config) -> Result<Translated, Spool
                     line["notes"] = json!(mirrored.notes);
                     line["command"] =
                         serde_json::to_value(&mirrored.command).expect("a request serialises");
-                    format!("mirror:{}", line["command"]["command_type"].as_str().unwrap_or("?"))
+                    format!(
+                        "mirror:{}",
+                        line["command"]["command_type"].as_str().unwrap_or("?")
+                    )
                 }
             };
             *out.summary.entry(bucket).or_default() += 1;

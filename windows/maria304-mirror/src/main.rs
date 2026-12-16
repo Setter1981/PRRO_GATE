@@ -115,9 +115,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
                         "--gateway-map {value}: expected TEST=http://HOST:PORT"
                     ));
                 }
-                options
-                    .gateways
-                    .insert(register.to_owned(), url.to_owned());
+                options.gateways.insert(register.to_owned(), url.to_owned());
             }
             "--cashier-map" => {
                 let (name, id) = pair(arg, value()?)?;
