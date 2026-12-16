@@ -271,6 +271,26 @@ async fn snapshot(pool: &SqlitePool) -> Vec<(String, Vec<String>)> {
     out
 }
 
+/// The two snapshots are the same — else the first changed row of each changed table is named.
+fn assert_unchanged(before: &[(String, Vec<String>)], after: &[(String, Vec<String>)]) {
+    let mut changed = Vec::new();
+    for ((table, b), (_, a)) in before.iter().zip(after) {
+        if a != b {
+            let at = (0..a.len().max(b.len()))
+                .find(|i| a.get(*i) != b.get(*i))
+                .unwrap_or(0);
+            changed.push(format!(
+                "{table} ({} rows -> {} rows), row {at}: {:?} -> {:?}",
+                b.len(),
+                a.len(),
+                b.get(at),
+                a.get(at)
+            ));
+        }
+    }
+    assert!(changed.is_empty(), "assertion: written: {changed:?}");
+}
+
 /// What the two entrances answered, and what the runs left behind.
 struct Both {
     /// The command line, through the running service's control channel.
@@ -327,7 +347,7 @@ impl Both {
     /// Nothing written, nothing sent: the tables are as they were, and the tax service was asked
     /// `statusRro` and `lastChk` `asked` times each — nothing else.
     fn assert_read_only(&self, asked: usize) {
-        assert_eq!(self.after, self.before, "the check wrote to the ledger");
+        assert_unchanged(&self.before, &self.after);
         assert_eq!(self.status_calls, asked, "statusRro once per entrance");
         assert_eq!(self.calls.len(), asked, "{:?}", self.calls);
         assert!(
@@ -792,7 +812,7 @@ async fn the_command_line_alone_names_the_address_it_asked() {
         )
     );
     assert_eq!(report.stdout.last().unwrap(), NOTE);
-    assert_eq!(snapshot(&stand.pool).await, before, "nothing written");
+    assert_unchanged(&before, &snapshot(&stand.pool).await);
 }
 
 /// The address every command uses: a TEST register is asked at the test address only — never the
@@ -882,7 +902,7 @@ async fn the_button_confirms_first_and_asks_nothing() {
     }
     assert!(dps.calls().is_empty());
     assert_eq!(dps.status_calls(), 0);
-    assert_eq!(snapshot(&stand.pool).await, before, "nothing written");
+    assert_unchanged(&before, &snapshot(&stand.pool).await);
 
     // An unknown register: refused as every action refuses it (exit 64), nothing asked.
     let action = ActionRequest::CheckBeforeDeregistration {
