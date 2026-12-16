@@ -423,13 +423,28 @@ fn titled_td(title: Option<&str>, inner: &str) -> String {
     }
 }
 
-/// A one-line cell of the overview with a status badge: the word up to its explanation
-/// («стоп — потрібна людина» → «стоп», «відкрита офлайн (чекає …)» → «відкрита офлайн»); the
-/// whole word, when cut, and `detail`, when any, `; `-joined in the cell's `title`.
-fn badge_cell(word: &str, tone: Tone, detail: Option<&str>) -> String {
+/// A status word up to its explanation: «стоп — потрібна людина» → «стоп», «відкрита офлайн
+/// (чекає …)» → «відкрита офлайн»; the word itself when it has none.
+fn cut_word(word: &str) -> &str {
     let cut = [" — ", " ("].iter().filter_map(|sep| word.find(sep)).min();
-    let shown = cut.map_or(word, |at| &word[..at]);
-    let title: Vec<&str> = cut.map(|_| word).into_iter().chain(detail).collect();
+    cut.map_or(word, |at| &word[..at])
+}
+
+/// A one-line cell of the overview with a status badge: the word up to its explanation (see
+/// `cut_word`); the whole word, when cut, and `detail`, when any, `; `-joined in the cell's
+/// `title`.
+fn badge_cell(word: &str, tone: Tone, detail: Option<&str>) -> String {
+    shown_badge_cell(cut_word(word), word, tone, detail)
+}
+
+/// A one-line cell with the badge `shown`; the whole wording `word`, when it differs from what
+/// is shown, and `detail`, when any, `; `-joined in the cell's `title`.
+fn shown_badge_cell(shown: &str, word: &str, tone: Tone, detail: Option<&str>) -> String {
+    let title: Vec<&str> = (shown != word)
+        .then_some(word)
+        .into_iter()
+        .chain(detail)
+        .collect();
     let title = (!title.is_empty()).then(|| title.join("; "));
     titled_td(title.as_deref(), &badge(shown, tone))
 }
@@ -580,18 +595,25 @@ fn offline_cell(v: &RegisterView, s: &StatusResponse) -> String {
     titled_td(Some(&title), &badge(&text, tone))
 }
 
-/// The overview's «Ключ» cell: the primary cashier's key as a badge, «до <date>» in its
-/// `title`; «ключ не завантажено» when there is none.
+/// The overview's «Ключ» cell: the primary cashier's key as a badge without the word «ключ»
+/// (the column says it: «прострочено», «не завантажено») and without the explanation; the whole
+/// wording, when shortened, and «до <date>» in its `title`. The register's page keeps the whole
+/// words (`key_badge`).
 fn key_cell(v: &RegisterView, now: DateTime<Utc>) -> String {
-    let Some(k) = &v.key else {
-        return badge_cell("ключ не завантажено", Tone::Bad, None);
+    let (word, tone, until) = match &v.key {
+        None => ("ключ не завантажено".to_string(), Tone::Bad, None),
+        Some(k) => {
+            let (word, tone) = key_word(k.valid_to, now);
+            (word, tone, k.valid_to.map(|to| format!("до {}", kyiv(to))))
+        }
     };
-    let (word, tone) = key_word(k.valid_to, now);
-    let until = k.valid_to.map(|to| format!("до {}", kyiv(to)));
-    badge_cell(&word, tone, until.as_deref())
+    let cut = cut_word(&word);
+    let shown = cut.strip_prefix("ключ ").unwrap_or(cut);
+    shown_badge_cell(shown, &word, tone, until.as_deref())
 }
 
-/// The overview's «Увага» cell: «Усе гаразд», or ONE badge «потребує уваги: N» — a link to the
+/// The overview's «Увага» cell: «Усе гаразд», or ONE badge with the count «N» (the column says
+/// what it counts; `aria-label` «потребує уваги: N» for a screen reader) — a link to the
 /// register's page, where each is said in full (a blocked register's «Прийняти касу заново»
 /// too) — with the sentences `; `-joined in its `title` (one full stop, at the end).
 fn attention_cell(v: &RegisterView, s: &StatusResponse) -> String {
@@ -609,14 +631,15 @@ fn attention_cell(v: &RegisterView, s: &StatusResponse) -> String {
             }
         })
         .collect();
+    let count = s.attention.len();
     titled_td(
         None,
         &format!(
-            "<a class=\"badge {}\" href=\"/kasa/{}\" title=\"{}.\">потребує уваги: {}</a>",
+            "<a class=\"badge {}\" href=\"/kasa/{}\" title=\"{}.\" aria-label=\"потребує уваги: \
+             {count}\">{count}</a>",
             Tone::Bad.class(),
             esc(&v.cfg.fiscal_number),
             esc(&sentences.join("; ")),
-            s.attention.len()
         ),
     )
 }
@@ -1719,6 +1742,92 @@ mod tests {
         );
     }
 
+    /// The «Ключ» cell says the key's state without the word «ключ» (the column says it) and
+    /// without the explanation — the whole wording, and the date, in its `title`; the register's
+    /// page keeps the whole words, every state.
+    #[test]
+    fn the_key_badge_is_short_in_the_row_and_whole_on_the_register_page() {
+        let now = Utc::now();
+        let names = HashMap::new();
+        let (d, h) = (chrono::Duration::days, chrono::Duration::hours);
+        let key = |valid_to: Option<DateTime<Utc>>| CertInfo {
+            holder: "Іван Петренко".into(),
+            issuer: "АЦСК".into(),
+            serial: "01".into(),
+            key_id: None,
+            valid_from: None,
+            valid_to,
+        };
+        let (expired, soon, month, long) = (
+            now - h(1),
+            now + d(5) + h(1),
+            now + d(20) + h(1),
+            now + d(40) + h(1),
+        );
+        // (the key, the row's cell, the register page's badge)
+        let cases = [
+            (
+                None,
+                "<td title=\"ключ не завантажено\"><span class=\"badge bad\">не завантажено</span>\
+                 </td>"
+                    .to_string(),
+                "<span class=\"badge bad\">ключ не завантажено</span>",
+            ),
+            (
+                Some(key(Some(expired))),
+                format!(
+                    "<td title=\"ключ прострочено; до {}\"><span class=\"badge bad\">прострочено\
+                     </span></td>",
+                    kyiv(expired)
+                ),
+                "<span class=\"badge bad\">ключ прострочено</span>",
+            ),
+            (
+                Some(key(Some(soon))),
+                format!(
+                    "<td title=\"закінчується через 5 днів — терміново замініть; до {}\"><span \
+                     class=\"badge bad\">закінчується через 5 днів</span></td>",
+                    kyiv(soon)
+                ),
+                "<span class=\"badge bad\">закінчується через 5 днів — терміново замініть</span>",
+            ),
+            (
+                Some(key(Some(month))),
+                format!(
+                    "<td title=\"до {}\"><span class=\"badge warn\">закінчується через 20 днів\
+                     </span></td>",
+                    kyiv(month)
+                ),
+                "<span class=\"badge warn\">закінчується через 20 днів</span>",
+            ),
+            (
+                Some(key(Some(long))),
+                format!(
+                    "<td title=\"до {}\"><span class=\"badge ok\">діє ще 40 днів</span></td>",
+                    kyiv(long)
+                ),
+                "<span class=\"badge ok\">діє ще 40 днів</span>",
+            ),
+            (
+                Some(key(None)),
+                "<td><span class=\"badge warn\">термін дії невідомий</span></td>".to_string(),
+                "<span class=\"badge warn\">термін дії невідомий</span>",
+            ),
+        ];
+        for (k, row_cell, page_badge) in cases {
+            let mut v = view(Some(status(0, &[])));
+            v.key = k;
+            let row = overview_row(&v, &names, now);
+            assert!(row.contains(&row_cell), "{row_cell}: {row}");
+            assert!(!row.contains(">ключ "), "{row}");
+            let c = card(&v, &names, now);
+            assert!(
+                c.contains(&format!("<dt>Ключ</dt><dd>{page_badge}")),
+                "{page_badge}: {c}"
+            );
+        }
+    }
+
     /// The overview's row: the register (its number linking to its page, «тест» for a test
     /// register), payer · point, the tax number, the VAT payer number (empty: none), mode,
     /// shift, the offline badge (the session and the undelivered documents in its `title`), key,
@@ -1738,7 +1847,7 @@ mod tests {
             "<td><span class=\"badge neutral\">закрита</span></td>",
             "<td title=\"Офлайн-сесія: зараз не в офлайні (ліміт 36 год). Не передано в ДПС: \
              нічого.\"><span class=\"badge neutral\">0:00 з 168 год</span></td>",
-            "<td><span class=\"badge bad\">ключ не завантажено</span></td>",
+            "<td title=\"ключ не завантажено\"><span class=\"badge bad\">не завантажено</span></td>",
             "<td><span class=\"badge ok\">Усе гаразд</span></td></tr>",
         ] {
             assert!(row.contains(part), "{part}: {row}");
@@ -1749,8 +1858,8 @@ mod tests {
             "<span class=\"badge warn\">0:00 з 168 год · не передано 5</span>",
             "Не передано в ДПС: 5 документів (передадуться, коли буде зв&#39;язок).\"",
             "<td><a class=\"badge bad\" href=\"/kasa/4000000001\" title=\"Закінчилися \
-             офлайн-коди: без зв&#39;язку з ДПС каса не зможе працювати.\">потребує уваги: \
-             1</a></td></tr>",
+             офлайн-коди: без зв&#39;язку з ДПС каса не зможе працювати.\" \
+             aria-label=\"потребує уваги: 1\">1</a></td></tr>",
         ] {
             assert!(row.contains(part), "{part}: {row}");
         }
@@ -1782,15 +1891,18 @@ mod tests {
         let row = overview_row(&view(Some(status(0, &codes))), &names, now);
         assert!(
             row.contains(&format!(
-                "<a class=\"badge bad\" href=\"/kasa/4000000001\" title=\"{}\">потребує уваги: \
-                 4</a>",
+                "<a class=\"badge bad\" href=\"/kasa/4000000001\" title=\"{}\" \
+                 aria-label=\"потребує уваги: 4\">4</a>",
                 joined(&codes)
             )),
             "{row}"
         );
         assert!(!row.contains("<ul") && !row.contains("<li"), "{row}");
         let row = overview_row(&view(Some(status(0, &codes[..2]))), &names, now);
-        assert!(row.contains(">потребує уваги: 2</a>"), "{row}");
+        assert!(
+            row.contains(" aria-label=\"потребує уваги: 2\">2</a>"),
+            "{row}"
+        );
         assert!(!row.contains(&sentence(codes[2])), "{row}");
         let c = card(&view(Some(status(0, &codes))), &names, now);
         for code in codes {
@@ -1923,8 +2035,8 @@ mod tests {
         let row = overview_row(&view(Some(status(0, &["NODE_STOP_MODE"]))), &names, now);
         assert!(
             row.ends_with(&format!(
-                "<td><a class=\"badge bad\" href=\"/kasa/4000000001\" title=\"{}\">потребує \
-                 уваги: 1</a></td></tr>",
+                "<td><a class=\"badge bad\" href=\"/kasa/4000000001\" title=\"{}\" \
+                 aria-label=\"потребує уваги: 1\">1</a></td></tr>",
                 sentence("NODE_STOP_MODE")
             )),
             "{row}"
@@ -1934,8 +2046,8 @@ mod tests {
         let bare = |c: &str| sentence(c).strip_suffix('.').unwrap().to_string();
         assert!(
             row.ends_with(&format!(
-                "<td><a class=\"badge bad\" href=\"/kasa/4000000001\" title=\"{}; {}; {}.\">\
-                 потребує уваги: 3</a></td></tr>",
+                "<td><a class=\"badge bad\" href=\"/kasa/4000000001\" title=\"{}; {}; {}.\" \
+                 aria-label=\"потребує уваги: 3\">3</a></td></tr>",
                 bare(three[0]),
                 bare(three[1]),
                 bare(three[2])

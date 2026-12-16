@@ -196,7 +196,12 @@ async fn overview_shows_two_registers_in_ukrainian_words() {
     );
     assert!(a.contains("з 36 год") || a.contains("ліміт 36 год"), "{a}");
     assert!(a.contains("0:00 з 168 год"), "{a}");
-    assert!(a.contains("ключ не завантажено"), "{a}");
+    assert!(
+        a.contains(
+            "<td title=\"ключ не завантажено\"><span class=\"badge bad\">не завантажено</span></td>"
+        ),
+        "{a}"
+    );
     // Register B — production (no «тест» mark), stopped, the reason as a sentence.
     let bb = &b[b.find(row_b).unwrap()..];
     assert!(
