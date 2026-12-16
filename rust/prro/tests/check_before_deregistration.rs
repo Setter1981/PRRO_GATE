@@ -109,14 +109,12 @@ async fn set_shift(pool: &SqlitePool, shift_state: &str) {
 }
 
 async fn set_seed(pool: &SqlitePool, seed: [u8; 32]) {
-    sqlx::query(
-        "UPDATE node_state SET last_known_unsigned_xml_sha256 = ? WHERE fiscal_number = ?",
-    )
-    .bind(&seed[..])
-    .bind(FN)
-    .execute(pool)
-    .await
-    .unwrap();
+    sqlx::query("UPDATE node_state SET last_known_unsigned_xml_sha256 = ? WHERE fiscal_number = ?")
+        .bind(&seed[..])
+        .bind(FN)
+        .execute(pool)
+        .await
+        .unwrap();
 }
 
 /// A document of the register at `lnd`: its kind and state; `offline` — its offline number (a
@@ -142,7 +140,11 @@ async fn doc(
     .bind(lnd)
     .bind(doc_type)
     .bind(state)
-    .bind(if offline.is_some() { "OFFLINE" } else { "ONLINE" })
+    .bind(if offline.is_some() {
+        "OFFLINE"
+    } else {
+        "ONLINE"
+    })
     .bind(&[0u8; 32][..])
     .bind(offline)
     .bind(sfn)
@@ -382,7 +384,9 @@ impl Both {
         let body = &self.page.body;
         assert_eq!(self.page.status.as_u16(), 200, "{body}");
         let banner = format!("<p class=\"banner {tone}\" role=\"alert\">{banner}</p>");
-        let at_banner = body.find(&banner).unwrap_or_else(|| panic!("{banner}\n{body}"));
+        let at_banner = body
+            .find(&banner)
+            .unwrap_or_else(|| panic!("{banner}\n{body}"));
         let at_item = body
             .find(&format!("<li>{item}</li>"))
             .unwrap_or_else(|| panic!("{item}\n{body}"));
@@ -522,7 +526,15 @@ async fn an_undelivered_offline_document_blocks() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_undelivered_z_report_blocks() {
     let stand = clean().await;
-    doc(&stand.pool, 13, "Z_REPORT", "OFFLINE_LOCAL_ACK", Some(2), None).await;
+    doc(
+        &stand.pool,
+        13,
+        "Z_REPORT",
+        "OFFLINE_LOCAL_ACK",
+        Some(2),
+        None,
+    )
+    .await;
     let done = both(&stand, in_order).await;
     done.assert_not_yet(
         "  Z reports: blocks (DEREG_Z_UNDELIVERED): 1 Z report(s) here are not delivered (the \
@@ -565,7 +577,15 @@ async fn an_open_offline_session_blocks() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_offline_session_without_its_end_notice_blocks() {
     let stand = clean().await;
-    doc(&stand.pool, 13, "OFFLINE_SESSION_BEGIN", "ACK", Some(1), None).await;
+    doc(
+        &stand.pool,
+        13,
+        "OFFLINE_SESSION_BEGIN",
+        "ACK",
+        Some(1),
+        None,
+    )
+    .await;
     let done = both(&stand, in_order).await;
     done.assert_not_yet(
         "  offline sessions and notices: blocks (DEREG_OFFLINE_NOTICES_UNDELIVERED): 1 offline \
@@ -705,7 +725,11 @@ async fn a_latest_document_not_ours_blocks() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_latest_document_ours_but_not_a_z_report_blocks() {
     let stand = clean().await;
-    set_seed(&stand.pool, Sha256::digest(CODE_REQUEST_XML.as_bytes()).into()).await;
+    set_seed(
+        &stand.pool,
+        Sha256::digest(CODE_REQUEST_XML.as_bytes()).into(),
+    )
+    .await;
     let done = both(&stand, |dps| {
         dps.push_status(status(false, true));
         dps.push_last(latest("CR-1", signed(CODE_REQUEST_XML)));
@@ -740,8 +764,10 @@ async fn without_a_loaded_key_nothing_is_asked() {
          каси; додайте або оновіть ключ касира",
     );
     assert!(
-        done.cli.stdout.iter().any(|l| l
-            == "  latest document (tax service): not evaluated — no loaded cashier key"),
+        done.cli
+            .stdout
+            .iter()
+            .any(|l| l == "  latest document (tax service): not evaluated — no loaded cashier key"),
         "{:#?}",
         done.cli
     );
@@ -933,7 +959,10 @@ async fn the_button_confirms_first_and_asks_nothing() {
         .run_in_service(action, prro::operator_actions::Entry::ControlChannel)
         .await;
     assert!(
-        matches!(result, Err(prro::admin::AdminError::FiscalNumberNotInConfig(_))),
+        matches!(
+            result,
+            Err(prro::admin::AdminError::FiscalNumberNotInConfig(_))
+        ),
         "{result:?}"
     );
     assert!(dps.calls().is_empty());
