@@ -183,6 +183,23 @@ pub enum Violation {
         document_id_hex: String,
         evidence: String,
     },
+    /// ES-1 (the excise stamp ledger, migration 055) — a SALE / RETURN document's payload carries
+    /// a markable excise stamp (`items[*].excise_stamps`, text of 1–64 characters) for which the
+    /// document has no mark: the write path (or the 055 backfill, for older documents) did not
+    /// record it.
+    ExciseStampNotMarked {
+        document_id_hex: String,
+        stamp: String,
+    },
+    /// ES-1 — a mark naming a document whose payload does not carry its stamp, or that is not a
+    /// SALE / RETURN.
+    ExciseMarkNotInPayload { mark_id: i64, stamp: String },
+    /// ES-2 — a mark inconsistent with what it names: its kind with its document's type, its
+    /// register with its document's, its scope with its register's mode, or its
+    /// `admitted_over_mark_id` with an EARLIER holding (`SOLD` / `SEEDED`) mark of the same stamp
+    /// and scope (only a `SOLD` mark is admitted over another). (`RELEASED` / `SEEDED` marks
+    /// naming no document is the table's own CHECK.)
+    ExciseMarkMismatch { mark_id: i64, what: String },
 }
 
 fn hex32_opt(b: &Option<Vec<u8>>) -> String {
@@ -719,7 +736,81 @@ pub async fn scan(pool: &SqlitePool) -> sqlx::Result<Vec<Violation>> {
         }
     }
 
+    excise_stamp_ledger(pool, &mut out).await?;
+
     Ok(out)
+}
+
+/// ES-1 / ES-2 — the excise stamp ledger (`excise_stamp_marks`, migration 055) against the
+/// documents. The payload's stamps are read by the write path's own rule
+/// ([`PAYLOAD_STAMPS_JOIN`](crate::db::repositories::excise_stamp_marks::PAYLOAD_STAMPS_JOIN) —
+/// garbage yields no stamp, never an error).
+async fn excise_stamp_ledger(pool: &SqlitePool, out: &mut Vec<Violation>) -> sqlx::Result<()> {
+    use crate::db::repositories::excise_stamp_marks::PAYLOAD_STAMPS_JOIN;
+
+    // ES-1a. Every markable stamp of a SALE / RETURN payload has its document's mark.
+    let unmarked: Vec<(String, String)> = sqlx::query_as(&format!(
+        "SELECT lower(hex(fd.document_id)), s.value FROM fiscal_documents fd {PAYLOAD_STAMPS_JOIN} \
+         WHERE fd.doc_type IN ('SELL', 'RETURN') \
+           AND s.type = 'text' AND length(s.value) BETWEEN 1 AND 64 \
+           AND NOT EXISTS (SELECT 1 FROM excise_stamp_marks m \
+                           WHERE m.document_id = fd.document_id AND m.stamp = s.value) \
+         ORDER BY fd.rowid, it.key, s.key"
+    ))
+    .fetch_all(pool)
+    .await?;
+    for (document_id_hex, stamp) in unmarked {
+        out.push(Violation::ExciseStampNotMarked {
+            document_id_hex,
+            stamp,
+        });
+    }
+
+    // ES-1b. Every document's mark is a stamp of that document's payload, and the document is a
+    // SALE / RETURN.
+    let stray: Vec<(i64, String)> = sqlx::query_as(&format!(
+        "SELECT m.mark_id, m.stamp FROM excise_stamp_marks m \
+         WHERE m.document_id IS NOT NULL AND NOT EXISTS ( \
+             SELECT 1 FROM fiscal_documents fd {PAYLOAD_STAMPS_JOIN} \
+             WHERE fd.document_id = m.document_id AND fd.doc_type IN ('SELL', 'RETURN') \
+               AND s.type = 'text' AND s.value = m.stamp) \
+         ORDER BY m.mark_id"
+    ))
+    .fetch_all(pool)
+    .await?;
+    for (mark_id, stamp) in stray {
+        out.push(Violation::ExciseMarkNotInPayload { mark_id, stamp });
+    }
+
+    // ES-2. A mark agrees with what it names.
+    let mismatched: Vec<(i64, String)> = sqlx::query_as(
+        "SELECT m.mark_id, 'kind ' || m.kind || ' on a ' || fd.doc_type \
+         FROM excise_stamp_marks m JOIN fiscal_documents fd ON fd.document_id = m.document_id \
+         WHERE NOT ((m.kind = 'SOLD' AND fd.doc_type = 'SELL') \
+                 OR (m.kind = 'RETURNED' AND fd.doc_type = 'RETURN')) \
+         UNION ALL \
+         SELECT m.mark_id, 'register ' || m.fiscal_number || ', its document''s ' || fd.fiscal_number \
+         FROM excise_stamp_marks m JOIN fiscal_documents fd ON fd.document_id = m.document_id \
+         WHERE m.fiscal_number <> fd.fiscal_number \
+         UNION ALL \
+         SELECT m.mark_id, 'scope ' || m.scope || ' on a ' || c.fiscal_mode || ' register' \
+         FROM excise_stamp_marks m JOIN fiscal_number_config c ON c.fiscal_number = m.fiscal_number \
+         WHERE m.scope <> c.fiscal_mode \
+         UNION ALL \
+         SELECT m.mark_id, 'admitted over mark ' || m.admitted_over_mark_id \
+         FROM excise_stamp_marks m \
+         LEFT JOIN excise_stamp_marks h ON h.mark_id = m.admitted_over_mark_id \
+         WHERE m.admitted_over_mark_id IS NOT NULL \
+           AND (m.kind <> 'SOLD' OR h.mark_id IS NULL OR h.kind NOT IN ('SOLD', 'SEEDED') \
+                OR h.mark_id >= m.mark_id OR h.scope <> m.scope OR h.stamp <> m.stamp) \
+         ORDER BY 1, 2",
+    )
+    .fetch_all(pool)
+    .await?;
+    for (mark_id, what) in mismatched {
+        out.push(Violation::ExciseMarkMismatch { mark_id, what });
+    }
+    Ok(())
 }
 
 /// Check 16's skip: does `fiscal_number` hold a CLOSED shift that moved cash (net counted cash
