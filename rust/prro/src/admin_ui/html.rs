@@ -96,6 +96,17 @@ section.card{scroll-margin-top:var(--s4)}
 .card h3{margin:var(--s5) 0 var(--s2);font-size:.95rem}
 table.edit-rows td{vertical-align:bottom}
 table.edit-rows td form{margin:0}
+.split{display:grid;grid-template-columns:minmax(200px,250px) minmax(0,1fr);gap:var(--s5);
+align-items:start;margin-top:var(--s5)}
+.split>.side-list{position:sticky;top:var(--s4);padding:var(--s2) var(--s4)}
+.side-list ul{list-style:none;margin:0;padding:0}
+.side-list li{display:flex;align-items:center;justify-content:space-between;gap:var(--s2);
+padding:var(--s2) 0;border-bottom:1px solid var(--line)}
+.side-list li:last-child{border-bottom:none}
+.side-list a{text-decoration:none;line-height:1.3}
+.side-list a .small{display:block}
+.split-main>h2:first-child{margin-top:0}
+td.mark .row-form{margin-top:var(--s1)}
 .back{margin:0 0 var(--s3);font-size:.9rem}
 .back a{text-decoration:none}
 .content>form{margin-bottom:var(--s4)}
@@ -205,6 +216,7 @@ gap:var(--s2) var(--s3);padding:var(--s2) var(--s3)}
 main.content{padding:var(--s4)}
 h2{margin-top:var(--s5)}
 }
+@media (max-width:1100px){.split{grid-template-columns:minmax(0,1fr)}.split>.side-list{position:static}}
 "#;
 
 /// The sidebar's sections: a signed-in page names the one it belongs to, and that one is
