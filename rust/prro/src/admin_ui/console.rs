@@ -1079,6 +1079,7 @@ fn shift_form(
         hidden("csrf", csrf)
     );
     s.push_str(who);
+    s.push_str("<div class=\"break\"></div>");
     for (op, key, caption) in buttons {
         s.push_str(&format!(
             "<div><button{} type=\"submit\" formaction=\"{}/{}\" name=\"idem\" value=\"{}\">{}</button></div>",
@@ -2030,7 +2031,8 @@ mod tests {
                 "<form method=\"post\" action=\"/kasa/4000000001/konsol/vidkryty-zminu\" \
                  class=\"row-form\"><input type=\"hidden\" name=\"csrf\" value=\"tok\">\
                  <button type=\"submit\" disabled hidden tabindex=\"-1\" aria-hidden=\"true\">\
-                 </button><WHO>"
+                 </button><WHO><div class=\"break\"></div><div><button type=\"submit\" \
+                 formaction=\"/kasa/4000000001/konsol/vidkryty-zminu\""
             ),
             "{s}"
         );

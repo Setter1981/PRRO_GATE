@@ -70,8 +70,10 @@ text-decoration:none;border-left:3px solid transparent}
 .side-foot .foot{margin-top:var(--s2);color:var(--side-muted);font-size:.75rem;overflow-wrap:anywhere}
 main.content{min-width:0;width:100%;max-width:1120px;padding:var(--s5) var(--s5) 40px}
 .content>*{max-width:760px}
-.content>.table-wrap,.content>.reg-head,.content>.split,.content>.card:has(table),
+.content>.table-wrap,.content>.reg-head,.content>.split,.content>.toc,.content>.card:has(table),
 .content>.card:has(textarea.report){max-width:none}
+.content>details.card:not([open]),.content>section.card:has(>details:not([open])){max-width:760px}
+.row-form>.break{flex-basis:100%;height:0}
 body.bare{display:flex;flex-direction:column;min-height:100vh}
 main.bare{flex:1;width:100%;max-width:960px;margin:0 auto;padding:var(--s5) var(--s4)}
 body.bare>.foot{text-align:center;padding:var(--s3) var(--s4) var(--s5);color:var(--muted);font-size:.8rem}
