@@ -499,6 +499,10 @@ emergency_regime = true      # default false: the 36 h and 168 h limits refuse n
   journal ONCE: `OFFLINE_SESSION_36H_PASSED_LIMIT_LIFTED` (Warning; per offline session) and
   `OFFLINE_MONTH_168H_PASSED_LIMIT_LIFTED` (Warning; per register and month), with the hours used
   and the key that lifted the limit — at the first receipt admitted past it.
+- The limits are on OFFLINE work. A register that is ONLINE sells online whatever its month or
+  session figure says. With the 168 h limit enforced and the month used up, entering offline is
+  refused — the automatic entry (`AUTO_GO_OFFLINE_NOT_ENTERED`, `MONTH_LIMIT_REACHED`) and the
+  operator's `go-offline` alike (`MONTH_LIMIT_REACHED`, exit 64, nothing changed).
 - The monthly figure counts, since 2026-12-16, each offline session AND each gap between two
   sessions in which no receipt was registered online (Order 317, section V, point 10): coming
   online without an online sale does not reset it.
