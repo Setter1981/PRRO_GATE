@@ -274,7 +274,12 @@ pub fn classify(source: Source, kind: &str, code: &str) -> ProblemClass {
             | "SHIFT_SENIOR_CLOSE_REFUSED"
             | "SHIFT_RELEASE_REFUSED"
             | "SHIFT_FORCE_SEAM_REFUSED"
-            | "OPERATOR_ORPHAN_FN" => C::OperatorAction,
+            | "OPERATOR_ORPHAN_FN"
+            // The excise warnings of a receipt that was issued (`runtime::ingress::convert::
+            // ExciseWarningKind`): the operator checks the goods' code, group or stamps.
+            | "INGRESS_EXCISE_WARNING_SPIRITS_NO_STAMP"
+            | "INGRESS_EXCISE_WARNING_ORDINARY_GROUP"
+            | "INGRESS_EXCISE_WARNING_ORDINARY_CODE" => C::OperatorAction,
             _ => C::OurDefect,
         },
         Source::Dps => match (kind, code) {
@@ -363,8 +368,42 @@ pub fn classify(source: Source, kind: &str, code: &str) -> ProblemClass {
     }
 }
 
+/// An excise warning (`runtime::ingress::convert::ExciseWarningKind`) in words, naming the
+/// heading of the goods code it was seen on (`code`; empty — a code without four digits).
+fn excise_warning_explanation(kind: &str, code: &str) -> Option<String> {
+    const ISSUED: &str = "Попередження, чек видано";
+    let goods = if code.is_empty() {
+        "з кодом УКТ ЗЕД без чотирьох цифр".to_string()
+    } else {
+        format!("«код {code}…»")
+    };
+    Some(match kind {
+        "INGRESS_EXCISE_WARNING_SPIRITS_NO_STAMP" => format!(
+            "{ISSUED}: рядок {goods} без акцизної марки на касі, що продає лише цілими пляшками. \
+             Перевірте, чи сканується марка кожної пляшки."
+        ),
+        "INGRESS_EXCISE_WARNING_ORDINARY_GROUP" => format!(
+            "{ISSUED}: рядок {goods} схожий на підакцизний товар, але проданий не в акцизній \
+             податковій групі, а продаж підакцизних товарів на цій касі не дозволено. Це не \
+             відмова: вино без додавання спирту (код 2204…) продають без ліцензії. Перевірте \
+             податкову групу товару і чи потрібна ліцензія."
+        ),
+        "INGRESS_EXCISE_WARNING_ORDINARY_CODE" => format!(
+            "{ISSUED}: рядок {goods} в акцизній податковій групі, але код не схожий на \
+             підакцизний товар (пиво, вино, сидр, спирт, тютюн). Перевірте податкову групу і код \
+             УКТ ЗЕД товару."
+        ),
+        _ => return None,
+    })
+}
+
 /// What a problem means, in plain Ukrainian (admin page and `prro admin problems`).
 pub fn explain(source: Source, kind: &str, code: &str) -> String {
+    if source == Source::Audit {
+        if let Some(text) = excise_warning_explanation(kind, code) {
+            return text;
+        }
+    }
     let specific: Option<&str> = match (source, kind) {
         (Source::Refusal, _) => Some(
             "Шлюз відмовив касовій програмі в запиті (код відмови вказано). Якщо відмов багато — \
