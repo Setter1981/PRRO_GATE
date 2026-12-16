@@ -318,6 +318,12 @@ pub struct CanonicalErrorResponse {
 pub struct StatusResponse {
     pub schema_version: String,
     pub fiscal_number: String,
+    /// The register's configured fiscal mode (`fiscal_number_config.fiscal_mode`): `test` — it
+    /// works against the tax service's test server — or `prod`. A client that must never touch
+    /// a production register (the parallel-run mirrors) checks it before its first command and
+    /// treats anything but `test`, `null` included, as a refusal. `null` only when the register
+    /// has no configuration row. Additive, read-only.
+    pub fiscal_mode: Option<String>,
     /// `node_state.mode` ([`NodeMode`](crate::db::models::enums::NodeMode)).
     pub node_mode: String,
     /// `node_state.shift_state` ([`ShiftState`](crate::db::models::enums::ShiftState)).

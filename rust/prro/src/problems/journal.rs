@@ -316,7 +316,9 @@ impl Journal {
         Ok(rows.into_iter().collect())
     }
 
-    /// New WARNING / ERROR / CRITICAL audit rows, and the send stage's outcome rows.
+    /// New WARNING / ERROR / CRITICAL audit rows — the send stage's (`STAGE_SEND_*`) among them,
+    /// read as the tax service's answers. Its two INFO rows, the intent marker written before
+    /// every send and the accepted answer, are never problems.
     async fn read_audit(&mut self, found: &mut Vec<Occurrence>) -> anyhow::Result<()> {
         let registers = self.known_registers().await?;
         let mut position: i64 = store::meta_get(&self.pool, META_AUDIT_POSITION)
@@ -358,8 +360,7 @@ impl Journal {
                         THEN CAST(json_extract(event_payload_json, '$.attempt_no') AS INTEGER) END \
                  FROM audit_log \
                  WHERE audit_id > ?1 AND audit_id <= ?2 \
-                   AND (severity IN ('WARNING','ERROR','CRITICAL') \
-                        OR (event_type LIKE 'STAGE_SEND_%' AND event_type <> 'STAGE_SEND_RESULT')) \
+                   AND severity IN ('WARNING','ERROR','CRITICAL') \
                  ORDER BY rowid ASC LIMIT ?3",
             )
             .bind(position)
