@@ -533,8 +533,9 @@ mod tests {
         }
         assert!(regime.contains("badge warn"), "{regime}");
         let own_key = offline_limit(Some("offline.enforce_offline_month_168h"));
+        // The page escapes `=` (`html::esc`): it reads "… = false".
         assert!(
-            own_key.contains("ні — знято налаштуванням enforce_offline_month_168h = false"),
+            own_key.contains("ні — знято налаштуванням enforce_offline_month_168h &#61; false"),
             "{own_key}"
         );
         assert!(own_key.contains("Офлайн-коди лишаються обов"), "{own_key}");
