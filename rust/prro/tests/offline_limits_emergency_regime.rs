@@ -14,7 +14,8 @@
 //!   - with the limits lifted and no offline code to spare, the receipt is refused and the
 //!     automatic entry does not happen — the regime never removes the numbers requirement;
 //!   - a lifted limit passed is recorded ONCE per crossing (per session / per register and
-//!     month), derived from the audit log, so a rebuilt binding writes no second row; with the
+//!     month), derived from the audit log, so a rebuilt binding writes no second row; each
+//!     crossing on its own (one limit passed, the other not: that limit's row only); with the
 //!     limit enforced, or through a gate with no policy, nothing new is written;
 //!   - an edge the regime does not lift: once the shift is closed offline (an offline Z — what
 //!     the unconditional auto-Z does at 24 h), no new shift opens until the link returns.
@@ -756,6 +757,76 @@ async fn with_the_limits_enforced_the_refusal_stands_and_no_regime_row_is_writte
     assert!(audit(app.db(), offline_regime::EVENT_MONTH_168H_PASSED)
         .await
         .is_empty());
+}
+
+/// ONE limit passed, the other not — the common case under the regime (the first 36 h of an
+/// outage early in the month; many short outages adding up past 168 h): the crossing passed is
+/// recorded on its own, the limit not passed gets no row.
+#[tokio::test]
+async fn a_lifted_36h_passed_with_the_month_under_168h_writes_only_the_session_row() {
+    let (app, wp) = boot_opened_shift(REGIME, CLOCK_FRESH).await;
+    prro::admin::go_offline(app.db(), FN, "net drop")
+        .await
+        .expect("GO_OFFLINE");
+    seed_codes(app.db(), 5).await;
+    // 36.5 h before the clock (12:30); nothing else offline this month.
+    set_session_opened_at(app.db(), "2026-07-06T00:00:00Z").await;
+    let at = FixedClock::from_rfc3339(CLOCK_FRESH);
+    let budgets = time_budget::compute_budgets_for_fn(app.db(), &at, FN)
+        .await
+        .unwrap();
+    assert_eq!(budgets.session_seconds, Some(36 * H + H / 2), "premise");
+    assert_eq!(budgets.month_seconds, Some(36 * H + H / 2), "premise");
+
+    let outcome = drive(&*wp, app.db(), sell("idem-er-36-only-1"))
+        .await
+        .expect("a receipt past 36 h is issued when the limit is lifted");
+    assert_eq!(outcome.document_state, DocState::OfflineLocalAck);
+
+    let session = audit(app.db(), offline_regime::EVENT_SESSION_36H_PASSED).await;
+    assert_eq!(session.len(), 1, "one row for the session: {session:?}");
+    let p = &session[0].1;
+    assert_eq!(p["limit"], "36h");
+    assert_eq!(p["used_seconds"], 36 * H + H / 2);
+    assert_eq!(p["lifted_by"], "offline.emergency_regime");
+    let month = audit(app.db(), offline_regime::EVENT_MONTH_168H_PASSED).await;
+    assert!(month.is_empty(), "the month is under 168 h: {month:?}");
+}
+
+#[tokio::test]
+async fn a_lifted_168h_passed_with_the_session_under_36h_writes_only_the_month_row() {
+    let clock = "2026-07-08T00:30:00Z";
+    let (app, _wp0) = boot_opened_shift(REGIME, clock).await;
+    // 167.5 h earlier this month, ending where the live session begins (1 h before the clock).
+    seed_closed_session(app.db(), "2026-07-01T00:00:00Z", "2026-07-07T23:30:00Z").await;
+    prro::admin::go_offline(app.db(), FN, "net drop")
+        .await
+        .expect("GO_OFFLINE");
+    seed_codes(app.db(), 5).await;
+    set_session_opened_at(app.db(), "2026-07-07T23:30:00Z").await;
+    set_shift_open_business_ts(app.db(), "2026-07-07T23:00:00Z").await;
+    let wp = rebind(&app, clock).await;
+    let at = FixedClock::from_rfc3339(clock);
+    let budgets = time_budget::compute_budgets_for_fn(app.db(), &at, FN)
+        .await
+        .unwrap();
+    assert_eq!(budgets.session_seconds, Some(H), "premise");
+    assert_eq!(budgets.month_seconds, Some(168 * H + H / 2), "premise");
+
+    let outcome = drive(&*wp, app.db(), sell("idem-er-168-only-1"))
+        .await
+        .expect("a receipt past 168 h is issued when the limit is lifted");
+    assert_eq!(outcome.document_state, DocState::OfflineLocalAck);
+
+    let month = audit(app.db(), offline_regime::EVENT_MONTH_168H_PASSED).await;
+    assert_eq!(month.len(), 1, "one row for the register's month: {month:?}");
+    let p = &month[0].1;
+    assert_eq!(p["limit"], "168h");
+    assert_eq!(p["month"], "2026-07");
+    assert_eq!(p["used_seconds"], 168 * H + H / 2);
+    assert_eq!(p["lifted_by"], "offline.emergency_regime");
+    let session = audit(app.db(), offline_regime::EVENT_SESSION_36H_PASSED).await;
+    assert!(session.is_empty(), "the session is under 36 h: {session:?}");
 }
 
 // ════════════════════════════════════════════════════════════════════════════
