@@ -1226,13 +1226,15 @@ async fn a_mark_skipped_silently_is_a_ledger_failure() {
     );
 }
 
-/// A stamp holding a NUL or another control character is not kept (the table's CHECK would refuse
-/// it): it goes the "unreadable" way, the good stamp beside it is marked, and the invariant scan —
-/// reading the stored payload in SQL by the same rule — agrees.
+/// A stamp holding a control character is not kept (the table's CHECK would refuse it): it goes
+/// the "unreadable" way, the good stamp beside it is marked, and the invariant scan — reading the
+/// stored payload in SQL by the same rule — agrees. (A NUL is covered by the unit test of
+/// `markable` and by migration 055's test — the backfill and ES-1 over a stored `\u0000`; a
+/// receipt carrying one is not issued by the rest of the write path, see the report.)
 #[tokio::test]
 async fn a_stamp_with_a_control_character_is_unreadable_and_the_scan_agrees() {
     let g = gate().await;
-    let sale = g.sell(A, &[S1, "AB\u{0}CD", "AB\u{7f}CD", "AB\u{85}CD"]).await;
+    let sale = g.sell(A, &[S1, "AB\tCD", "AB\u{7f}CD", "AB\u{85}CD"]).await;
     assert_eq!(
         marks_of(g.db(), &sale)
             .await
