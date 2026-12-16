@@ -14,7 +14,11 @@
 //!   3. **168h cumulative offline / calendar month** — RECOMPUTED-ON-READ by
 //!      summing each offline session's `[opened_at, closed_at)` overlap with the
 //!      current calendar month (UTC), plus the still-open session's
-//!      `[opened_at, now)`. No mutable counter, no schema column, no migration.
+//!      `[opened_at, now)`, PLUS every gap between two consecutive sessions in
+//!      which no receipt was registered online (Order 317, section V, point 10 —
+//!      owner's ruling 2026-12-16; [`gaps_between_sessions`],
+//!      [`ONLINE_RECEIPT_DOC_TYPES`]). No mutable counter, no schema column, no
+//!      migration.
 //!
 //! RULING 3.1/3.6: document business timestamps are the durable INPUTS; the ONE
 //! injected [`Clock`] provides `now`. RULING 3.6 clock discipline: a backwards
@@ -218,6 +222,76 @@ pub fn month_offline_seconds(intervals: &[SessionInterval], now: DateTime<Utc>) 
         .sum()
 }
 
+// ─── the gaps between offline sessions (Order 317, section V, point 10) ───
+
+/// The documents whose ONLINE registration on the tax service interrupts the offline count
+/// between two sessions: the receipts — a sale, a return and a cash advance (EPZ). Point 10
+/// speaks of a "розрахунковий документ" registered "в режимі онлайн-обміну"; the gateway reads
+/// that conservatively (owner's ruling 2026-12-16): a shift open, a Z report, service cash in /
+/// out, a session's own start / end documents, the delivery of offline documents, a code request
+/// and a probe do NOT interrupt it. "Registered online" = issued online (`fs_mode = 'ONLINE'`, no
+/// offline number), with the tax service's number, and accepted (`SENT`…`ACK`); placed in the
+/// gap by its `business_ts`.
+pub const ONLINE_RECEIPT_DOC_TYPES: &str = "'SELL','RETURN','CASH_ADVANCE_EPZ'";
+
+/// A gap between two consecutive offline sessions of a register: `[end of one, start of the
+/// next)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Gap {
+    pub start: DateTime<Utc>,
+    pub end: DateTime<Utc>,
+}
+
+/// The gaps between consecutive offline sessions (ordered by start), each clamped to `now`.
+/// Point 10 counts a gap from an "end of offline" to the next "start of offline": so there is
+/// none after the LAST session (a gap still open is not yet a gap — it is counted once the next
+/// session starts) and none after a session with no readable end (it is counted as open up to
+/// `now` already). Overlapping sessions leave no gap.
+pub fn gaps_between_sessions(intervals: &[SessionInterval], now: DateTime<Utc>) -> Vec<Gap> {
+    let mut spans: Vec<(DateTime<Utc>, Option<DateTime<Utc>>)> = intervals
+        .iter()
+        .filter_map(|iv| {
+            Some((
+                parse_ts(&iv.opened_at)?,
+                iv.closed_at.as_deref().and_then(parse_ts),
+            ))
+        })
+        .collect();
+    spans.sort();
+    spans
+        .windows(2)
+        .filter_map(|pair| {
+            let start = pair[0].1?;
+            let end = pair[1].0.min(now);
+            (end > start).then_some(Gap { start, end })
+        })
+        .collect()
+}
+
+/// Was a receipt registered online for `fiscal_number` inside `gap`? (See
+/// [`ONLINE_RECEIPT_DOC_TYPES`].) A `business_ts` SQLite cannot read counts as no receipt — the
+/// gap is then counted (never looser).
+async fn online_receipt_in(
+    pool: &SqlitePool,
+    fiscal_number: &str,
+    gap: Gap,
+) -> Result<bool, sqlx::Error> {
+    let sql = format!(
+        "SELECT EXISTS (SELECT 1 FROM fiscal_documents \
+         WHERE fiscal_number = ? AND doc_type IN ({ONLINE_RECEIPT_DOC_TYPES}) \
+           AND fs_mode = 'ONLINE' AND offline_fiscal_no IS NULL \
+           AND server_fiscal_no IS NOT NULL AND state IN ('SENT','KVT1','KVT2','ACK') \
+           AND julianday(business_ts) >= julianday(?) AND julianday(business_ts) < julianday(?))"
+    );
+    let found: i64 = sqlx::query_scalar(&sql)
+        .bind(fiscal_number)
+        .bind(gap.start.to_rfc3339())
+        .bind(gap.end.to_rfc3339())
+        .fetch_one(pool)
+        .await?;
+    Ok(found != 0)
+}
+
 // ─── per-budget enforcement toggle set (RULING 3.3, config-driven) ───
 
 /// Which budgets ENFORCE (refuse new fiscal ops over-budget). Tracking is
@@ -302,7 +376,8 @@ pub struct Budgets {
     /// `now − opened_at` of the FN's current OPEN offline session (36h limit).
     pub session_seconds: Option<i64>,
     /// Cumulative offline seconds this calendar month, recomputed from
-    /// `offline_sessions` (168h limit). Always `Some` (0 when no sessions).
+    /// `offline_sessions` and the gaps between them with no receipt registered online
+    /// (168h limit). Always `Some` (0 when no sessions).
     pub month_seconds: Option<i64>,
 }
 
@@ -374,7 +449,18 @@ pub async fn compute_budgets_for_fn(
             },
         )
         .collect();
-    let month_seconds = Some(month_offline_seconds(&intervals, now));
+    // (3b) Plus the gaps between consecutive sessions with no receipt registered online in
+    // them (Order 317, V.10), each by its overlap with this month. A gap wholly before the
+    // month counts nothing here, so it is not asked about.
+    let (month_start, _) = calendar_month_bounds(now);
+    let mut gap_seconds = 0;
+    for gap in gaps_between_sessions(&intervals, now) {
+        if gap.end <= month_start || online_receipt_in(pool, fiscal_number, gap).await? {
+            continue;
+        }
+        gap_seconds += month_overlap_seconds(gap.start, Some(gap.end), now);
+    }
+    let month_seconds = Some(month_offline_seconds(&intervals, now) + gap_seconds);
 
     Ok(Budgets {
         shift_seconds,
@@ -692,6 +778,72 @@ mod tests {
         assert_eq!(
             month_offline_seconds(&ivs, t("2026-11-20T00:00:00Z")),
             2 * 3600
+        );
+    }
+
+    /// The gaps between sessions (Order 317, V.10): from one session's end to the next one's
+    /// start, by start order, clamped to `now`; none after the last session, none after a
+    /// session with no readable end, none between overlapping sessions.
+    #[test]
+    fn gaps_lie_between_consecutive_sessions_only() {
+        let iv = |o: &str, c: Option<&str>| SessionInterval {
+            opened_at: o.into(),
+            closed_at: c.map(str::to_string),
+        };
+        let now = t("2026-07-20T00:00:00Z");
+        let gaps = gaps_between_sessions(
+            &[
+                // Out of order on purpose: the order is by start.
+                iv("2026-07-10T12:00:00Z", Some("2026-07-10T22:00:00Z")),
+                iv("2026-07-10T00:00:00Z", Some("2026-07-10T10:00:00Z")),
+                // The last one ends; nothing after it is a gap yet.
+                iv("2026-07-12T00:00:00Z", Some("2026-07-12T01:00:00Z")),
+            ],
+            now,
+        );
+        assert_eq!(
+            gaps,
+            vec![
+                Gap {
+                    start: t("2026-07-10T10:00:00Z"),
+                    end: t("2026-07-10T12:00:00Z")
+                },
+                Gap {
+                    start: t("2026-07-10T22:00:00Z"),
+                    end: t("2026-07-12T00:00:00Z")
+                },
+            ]
+        );
+        // Still open (no end) → no gap after it; overlapping → none; a next start after `now`
+        // is clamped to `now`.
+        assert!(gaps_between_sessions(
+            &[
+                iv("2026-07-10T00:00:00Z", None),
+                iv("2026-07-11T00:00:00Z", Some("2026-07-11T01:00:00Z")),
+            ],
+            now
+        )
+        .is_empty());
+        assert!(gaps_between_sessions(
+            &[
+                iv("2026-07-10T00:00:00Z", Some("2026-07-10T10:00:00Z")),
+                iv("2026-07-10T09:00:00Z", Some("2026-07-10T11:00:00Z")),
+            ],
+            now
+        )
+        .is_empty());
+        assert_eq!(
+            gaps_between_sessions(
+                &[
+                    iv("2026-07-19T00:00:00Z", Some("2026-07-19T10:00:00Z")),
+                    iv("2026-07-25T00:00:00Z", None),
+                ],
+                now
+            ),
+            vec![Gap {
+                start: t("2026-07-19T10:00:00Z"),
+                end: now
+            }]
         );
     }
 
