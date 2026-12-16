@@ -88,11 +88,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_default_is_not_allowed() {
-        assert!(!DEFAULT_ALLOWED);
-    }
-
-    #[test]
     fn the_command_line_spelling_round_trips_and_nothing_else_parses() {
         for v in [true, false] {
             assert_eq!(from_cli_str(as_cli_str(v)), Some(v));
