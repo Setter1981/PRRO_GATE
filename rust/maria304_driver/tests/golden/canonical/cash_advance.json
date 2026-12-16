@@ -1,0 +1,35 @@
+{
+  "schema_version": "1.0",
+  "fiscal_number": "3001234567",
+  "command_type": "CASH_ADVANCE_EPZ",
+  "idempotency_key": "m304mirror:frames-20261216.jsonl:7:30",
+  "cashier_id": "csh-007",
+  "department": null,
+  "return_check_number": null,
+  "payload": {
+    "direction": "SALE",
+    "payments": [
+      {
+        "type": "CASHLESS_1",
+        "amount_kopecks": 50000,
+        "acquirer_slip": {
+          "payment_form_index": 2,
+          "merchant_id": "BANK",
+          "terminal_id": "T0002",
+          "operation_type": "",
+          "pan": "****2222",
+          "approval_code": "AUTH01",
+          "payment_system": "MC",
+          "transaction_code": "RRN000777",
+          "fee_kopecks": 500,
+          "cashier_signature_placeholder": false,
+          "cardholder_signature_placeholder": true
+        }
+      }
+    ],
+    "totals": {
+      "sale_kopecks": 0,
+      "return_kopecks": 0
+    }
+  }
+}

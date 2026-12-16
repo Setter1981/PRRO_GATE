@@ -1398,6 +1398,55 @@ pub fn is_issued(
     }
 }
 
+/// Operator decisions 2026-12-16 (the excise stamp ledger, migration 055) — does a SALE in this
+/// state still HOLD the excise stamps it carries (a later sale of one of them is a resale)? A
+/// RETURN gives its stamps back only once it is ISSUED ([`is_issued`], see
+/// `excise_stamp_marks::document_mark_counts`) — this cautious rule is for sales only.
+///
+/// `offline_origin` is the discriminator [`is_issued`] uses: `offline_fiscal_no IS NOT NULL`.
+/// `ruled_not_accepted` — `chain_superseded_at IS NOT NULL`: the operator ruled the document NOT
+/// ACCEPTED offline (`NotAcceptedOffline`, the only writer of that column,
+/// `delivery_reservation::complete_operator_pending`; the same mark `shift_release` and
+/// `register_views::held_offline_documents` read as "the ruling's held document").
+///
+/// - a document on its way, issued, or waiting for a decision holds: `PREPARED` … `ENCRYPTED`
+///   (in flight), `SENDING` … `ACK`, `OFFLINE_LOCAL_ACK`, `ERROR_RETRYABLE` (it may still be
+///   issued);
+/// - `REQUIRES_MANUAL_RECONCILIATION` holds — the tax service may have it — UNTIL the operator
+///   rules it not accepted: then it frees (operator decision 2026-12-16 — the receipt is rung again,
+///   and the new one must not be taken for a resale of its own predecessor). Only the OFFLINE
+///   ruling leaves a mark on the document; an ONLINE `NotAccepted` lands in the same state with no
+///   mark, so it still holds (see the S1 report);
+/// - `ABORTED` never was a receipt: frees;
+/// - `CANCELLED` — an offline receipt the `NotAcceptedOffline` rollback cancelled: frees (operator
+///   decision 2026-12-16 — those receipts are rung again to make them lawful, and the re-rung
+///   receipt carries the stamp);
+/// - `REJECTED`: an ONLINE document is only ever a reject before `SENT` (a later one escalates to
+///   manual reconciliation) — never issued, frees; an OFFLINE-origin one was issued locally (the
+///   customer has the paper receipt) — holds.
+///
+/// No `_` arm: a new state must be classified here before it compiles. The ledger keeps no
+/// "released" flag — the hold follows the document's state, so recovery, the drain, operator
+/// completion and the rollback need not write to the ledger.
+pub fn holds(state: DocState, offline_origin: bool, ruled_not_accepted: bool) -> bool {
+    match state {
+        DocState::Prepared
+        | DocState::Signed
+        | DocState::Encrypted
+        | DocState::Sending
+        | DocState::Sent
+        | DocState::Kvt1
+        | DocState::Kvt2
+        | DocState::Ack
+        | DocState::OfflineLocalAck
+        | DocState::ErrorRetryable => true,
+        DocState::RequiresManualReconciliation => !ruled_not_accepted,
+        DocState::Aborted => false,
+        DocState::Cancelled => false,
+        DocState::Rejected => offline_origin,
+    }
+}
+
 /// bd `PRRO_GATE-a6n` — the SINGLE predicate for **is this document part of the shift's TURNOVER**.
 ///
 /// Deliberately a DELTA on [`is_issued`], never an independent state list — seven hand-written copies

@@ -1,3 +1,4 @@
 test-support	prro	prro	admin_ui::settings::tests::the_cash_carry_hint_says_what_the_mode_does_and_that_it_applies_from_the_next_shift	false
 test-support	prro	prro	admin_ui::settings::tests::the_cash_carry_saved_message_names_the_mode_and_the_next_shift	false
 test-support	prro	prro	admin_ui::settings::tests::the_cash_carry_section_checks_the_mode_in_force_and_posts_both_choices	false
+test-support	prro	prro	admin_ui::settings::tests::the_excise_sale_hint_says_what_each_setting_in_force_does	false

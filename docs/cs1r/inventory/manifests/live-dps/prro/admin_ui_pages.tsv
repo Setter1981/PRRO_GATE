@@ -1,4 +1,5 @@
 live-dps	prro	prro::admin_ui_pages	documents_the_tax_service_did_not_accept_are_listed_for_reissue	false
+live-dps	prro	prro::admin_ui_pages	each_page_marks_its_own_section_in_the_sidebar	false
 live-dps	prro	prro::admin_ui_pages	every_attention_code_has_a_sentence	false
 live-dps	prro	prro::admin_ui_pages	hostile_strings_are_escaped_everywhere	false
 live-dps	prro	prro::admin_ui_pages	journal_states_the_severity_in_words	false

@@ -180,6 +180,26 @@ fn bad_hash_prev(store_hex: &str) -> String {
     )
 }
 
+/// "The process went down inside the call": drive `call` until the tax service has taken its
+/// send (scripted [`Send::TakenThenCrash`], which never answers), then drop it. Waiting a fixed
+/// time instead is not enough on a loaded machine — the call may not have reached the wire yet,
+/// and the test then reads a state the crash never left (seen on CI, 2026-12-16).
+async fn crash_inside_the_call<T>(tax: &TaxService, call: impl std::future::Future<Output = T>) {
+    let sends_before = tax.sends();
+    tokio::pin!(call);
+    let taken = async {
+        while tax.sends() == sends_before {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    };
+    tokio::select! {
+        _ = &mut call => panic!("the call returned — the tax service was to take it and never answer"),
+        reached = tokio::time::timeout(std::time::Duration::from_secs(60), taken) => {
+            reached.expect("the send reaches the tax service");
+        }
+    }
+}
+
 /// A tax service that remembers its latest check and answers `lastChk` with it — unless a test
 /// scripted a different answer first (a lagging, foreign or failing `lastChk`).
 struct TaxService {
@@ -1091,12 +1111,8 @@ async fn t7_a_crash_during_the_send_is_resolved_by_the_first_tick_after_the_rest
     seed_online_register(app.db()).await;
     let tax = TaxService::new();
     tax.will(Send::TakenThenCrash("SFN-1"));
-    let crashed =
-        tokio::time::timeout(std::time::Duration::from_millis(500), sell(&app, &tax, 1)).await;
-    assert!(
-        crashed.is_err(),
-        "the call never returned — the process went down"
-    );
+    // The call never returns — the process went down.
+    crash_inside_the_call(&tax, sell(&app, &tax, 1)).await;
 
     // The start: boot reconciliation (its reservation pass turns the crashed call into a hold).
     {
@@ -2754,9 +2770,7 @@ async fn r9_authorize_resend_refuses_outside_a_resting_hold() {
     seed_online_register(app.db()).await;
     let tax = TaxService::new();
     tax.will(Send::TakenThenCrash("SFN-1"));
-    let crashed =
-        tokio::time::timeout(std::time::Duration::from_millis(500), sell(&app, &tax, 1)).await;
-    assert!(crashed.is_err());
+    crash_inside_the_call(&tax, sell(&app, &tax, 1)).await;
     let res: Vec<u8> = sqlx::query_scalar(
         "SELECT reservation_id FROM delivery_reservation WHERE state = 'CALL_STARTED'",
     )
@@ -2827,9 +2841,8 @@ async fn r10_a_crash_inside_the_resend_is_resolved_by_lastchk_after_the_start() 
 
     let_the_window_pass(app.db()).await;
     tax.will(Send::TakenThenCrash("SFN-2"));
-    let crashed =
-        tokio::time::timeout(std::time::Duration::from_millis(500), resolve(&app, &tax)).await;
-    assert!(crashed.is_err(), "the resend never returned");
+    // The resend never returns.
+    crash_inside_the_call(&tax, resolve(&app, &tax)).await;
     assert_eq!(tax.sends(), sends_before + 1);
     assert_eq!(doc_state_by_lnd(app.db(), 2).await, "SENDING");
     assert_eq!(node_mode(app.db()).await, "STOP_MODE");

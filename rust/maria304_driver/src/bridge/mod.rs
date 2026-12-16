@@ -13,6 +13,7 @@
 
 pub mod dry_run;
 pub mod dto;
+#[cfg(feature = "runtime")]
 pub mod http_client;
 pub mod mock;
 pub mod retry;
@@ -22,6 +23,7 @@ pub use dto::{
     AcquirerSlip, CanonicalCommand, CanonicalPayment, CanonicalResponse, CommandType, DualTaxMode,
     FiscalLine, PaymentKind, RawFrame, ReceiptDirection, ReceiptPayload, Totals,
 };
+#[cfg(feature = "runtime")]
 pub use http_client::HttpBridge;
 pub use mock::MockBridge;
 pub use retry::{RetryBridge, RetryPolicy, Sleeper, ThreadSleeper};

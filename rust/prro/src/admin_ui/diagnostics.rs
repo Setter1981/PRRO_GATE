@@ -28,10 +28,10 @@ use axum::response::{IntoResponse, Response};
 use chrono::{DateTime, Utc};
 
 use super::glossary::{self, Tone};
-use super::html::{self, esc, hours_minutes, kyiv, kyiv_secs, kyiv_str, plural};
+use super::html::{self, esc, hours_minutes, kyiv, kyiv_secs, kyiv_str, plural, Section};
 use super::pages::{
     active_names, cashier_names, cert_info, internal_error, loaded_certs, now, session,
-    signed_in_page, to_login,
+    signed_in_page_in, to_login,
 };
 use super::security::Session;
 use super::AdminUiState;
@@ -800,7 +800,7 @@ async fn render(
         Err(r) => return r,
     };
     let mut body = String::from(
-        "<p><a href=\"/\">← Усі каси</a></p><h1>Діагностика</h1><p class=\"small\">Один текст \
+        "<h1>Діагностика</h1><p class=\"small\">Один текст \
          для служби підтримки: стан шлюзу і кожної каси. Тут нічого не змінюється. Паролів, \
          шляхів до ключів, PIN та змісту чеків у звіті немає.</p>",
     );
@@ -816,7 +816,7 @@ async fn render(
     let rows = text.lines().count().clamp(12, 60) + 2;
     body.push_str(&format!(
         "<section class=\"card\"><form method=\"get\" action=\"/diahnostyka.txt\" \
-         class=\"row-form\"><div><button type=\"submit\">Скопіювати</button></div></form>\
+         class=\"row-form\"><div><button class=\"secondary\" type=\"submit\">Скопіювати</button></div></form>\
          <p class=\"small\">Сторінка працює без скриптів: «Скопіювати» відкриває лише текст \
          звіту — натисніть Ctrl+A, потім Ctrl+C (або збережіть його як файл). Можна й тут: \
          клацніть у поле нижче, Ctrl+A, Ctrl+C.</p>\
@@ -826,11 +826,9 @@ async fn render(
     ));
     body.push_str("<h2>Перевірити зв'язок з ДПС</h2>");
     if st.inner.actions.is_none() {
-        body.push_str(
-            "<div class=\"card\"><p>Перевірка недоступна: адмінку запущено без служби.</p></div>",
-        );
+        body.push_str("<p class=\"empty\">Перевірка недоступна: адмінку запущено без служби.</p>");
     } else if fns.is_empty() {
-        body.push_str("<div class=\"card\"><p>У шлюзі ще немає жодної каси.</p></div>");
+        body.push_str("<p class=\"empty\">У шлюзі ще немає жодної каси.</p>");
     } else {
         body.push_str(&format!(
             "<p class=\"small\">Лише запити на читання — стан каси в ДПС, її останній документ, \
@@ -850,7 +848,8 @@ async fn render(
             ));
         }
     }
-    let mut resp = signed_in_page(st, sess, "Діагностика", false, &body).await;
+    let mut resp =
+        signed_in_page_in(st, sess, Section::Diagnostics, "Діагностика", false, &body).await;
     *resp.status_mut() = status;
     resp
 }

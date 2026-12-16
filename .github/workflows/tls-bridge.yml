@@ -9,10 +9,13 @@ on:
     branches: [main]
     paths:
       - "windows/tls-bridge/**"
+      # A test pins the hosts line to the one this script writes.
+      - "windows/link-relay/relay-hosts.ps1"
       - ".github/workflows/tls-bridge.yml"
   pull_request:
     paths:
       - "windows/tls-bridge/**"
+      - "windows/link-relay/relay-hosts.ps1"
       - ".github/workflows/tls-bridge.yml"
 
 permissions:

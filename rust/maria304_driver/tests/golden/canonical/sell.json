@@ -1,0 +1,73 @@
+{
+  "schema_version": "1.0",
+  "fiscal_number": "3001234567",
+  "command_type": "SELL",
+  "idempotency_key": "m304mirror:frames-20261216.jsonl:7:12",
+  "cashier_id": "csh-007",
+  "department": "1",
+  "return_check_number": null,
+  "payload": {
+    "direction": "SALE",
+    "goods": [
+      {
+        "name": "Пиво світле 0.5",
+        "uktzed": "2203001000",
+        "quantity_milli": 2000,
+        "price_kopecks": 4250,
+        "tax_group_1": 4,
+        "tax_group_2": 0,
+        "article_code": 101,
+        "discount": {
+          "direction": "DISCOUNT",
+          "name": "Акція",
+          "amount_kopecks": 500
+        },
+        "excise_stamps": [
+          "ABCD123456",
+          "ABCD123457"
+        ],
+        "barcode": "4820000000017"
+      },
+      {
+        "name": "Хліб",
+        "quantity_milli": 1234,
+        "price_kopecks": 2599,
+        "tax_group_1": 1,
+        "tax_group_2": 0,
+        "article_code": 7
+      }
+    ],
+    "payments": [
+      {
+        "type": "CASH",
+        "amount_kopecks": 7000
+      },
+      {
+        "type": "CASHLESS_1",
+        "amount_kopecks": 5000,
+        "acquirer_slip": {
+          "payment_form_index": 2,
+          "merchant_id": "M001",
+          "terminal_id": "T0001",
+          "operation_type": "SALE",
+          "pan": "****1111",
+          "approval_code": "A1B2C3",
+          "payment_system": "VISA",
+          "transaction_code": "RRN000123",
+          "fee_kopecks": 0,
+          "cashier_signature_placeholder": true,
+          "cardholder_signature_placeholder": false
+        }
+      }
+    ],
+    "totals": {
+      "sale_kopecks": 11000,
+      "return_kopecks": 0
+    },
+    "discount": {
+      "direction": "DISCOUNT",
+      "name": "Знижка",
+      "amount_kopecks": 207
+    }
+  }
+}

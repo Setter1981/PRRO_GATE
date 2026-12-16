@@ -11,7 +11,9 @@ use axum::response::{Html, IntoResponse, Redirect, Response};
 use chrono::{DateTime, Utc};
 
 use super::glossary::{self, Tone};
-use super::html::{self, esc, hours_minutes, kyiv, kyiv_secs, kyiv_str, money, plural};
+use super::html::{
+    self, esc, hours_minutes, kyiv, kyiv_secs, kyiv_str, money, plural, RegisterTab, Section,
+};
 use super::pin::{self, CheckOutcome, ADMIN_SUBJECT, DEFAULT_PIN};
 use super::security::{self, Session, LOGIN_CSRF_COOKIE, SESSION_COOKIE};
 use super::AdminUiState;
@@ -67,11 +69,25 @@ pub(super) fn session(st: &AdminUiState, headers: &HeaderMap) -> Option<Session>
     st.inner.sessions.current(headers, now(st))
 }
 
-/// A signed-in page, with the default-PIN banner when the factory PIN is in force (the
-/// overview then does not auto-refresh, so the banner's form is not wiped while typing).
+/// A signed-in page of the "Каси" section (the overview and a register's own pages): see
+/// [`signed_in_page_in`].
 pub(super) async fn signed_in_page(
     st: &AdminUiState,
     sess: &Session,
+    title: &str,
+    want_refresh: bool,
+    body: &str,
+) -> Response {
+    signed_in_page_in(st, sess, Section::Registers, title, want_refresh, body).await
+}
+
+/// A signed-in page with `section` marked in the sidebar, with the default-PIN banner when the
+/// factory PIN is in force (the overview then does not auto-refresh, so the banner's form is
+/// not wiped while typing).
+pub(super) async fn signed_in_page_in(
+    st: &AdminUiState,
+    sess: &Session,
+    section: Section,
     title: &str,
     want_refresh: bool,
     body: &str,
@@ -97,7 +113,14 @@ pub(super) async fn signed_in_page(
     }
     out.push_str(body);
     let refresh = (want_refresh && !default_pin).then_some(REFRESH_SECS);
-    Html(html::page(title, Some(&sess.csrf), refresh, &out)).into_response()
+    Html(html::page_in(
+        section,
+        title,
+        Some(&sess.csrf),
+        refresh,
+        &out,
+    ))
+    .into_response()
 }
 
 fn pin_fields(csrf: &str) -> String {
@@ -285,46 +308,32 @@ pub(super) fn key_badge(valid_to: Option<DateTime<Utc>>, now: DateTime<Utc>) -> 
     )
 }
 
-fn card(
-    v: &RegisterView,
-    names: &HashMap<String, String>,
-    now: DateTime<Utc>,
-    link: bool,
-) -> String {
-    let fnum = &v.cfg.fiscal_number;
-    let mode = match v.cfg.fiscal_mode {
+/// Test or production, as a badge.
+fn fiscal_mode_badge(mode: FiscalMode) -> String {
+    match mode {
         FiscalMode::Test => badge("тестова", Tone::Info),
         FiscalMode::Prod => badge("фіскальна", Tone::Neutral),
-    };
-    let mut out = format!(
-        "<section class=\"card\"><h2>Каса {} {}</h2>",
-        esc(fnum),
-        mode
-    );
-    let names_line: Vec<&str> = [v.cfg.org_name.as_deref(), v.cfg.point_name.as_deref()]
+    }
+}
+
+/// The payer and the point, `·`-joined (escaped); empty when neither is set.
+fn names_line(cfg: &FnConfig) -> String {
+    let parts: Vec<&str> = [cfg.org_name.as_deref(), cfg.point_name.as_deref()]
         .into_iter()
         .flatten()
         .filter(|s| !s.trim().is_empty())
         .collect();
-    if !names_line.is_empty() {
-        out.push_str(&format!(
-            "<p class=\"sub\">{}</p>",
-            esc(&names_line.join(" · "))
-        ));
-    }
-    let Some(s) = &v.status else {
-        out.push_str(
-            "<p>Каса ще не запускалась у цьому шлюзі (немає робочого стану).</p></section>",
-        );
-        return out;
-    };
-    out.push_str("<dl>");
-    let (mode_word, mode_tone) =
-        glossary::node_mode(&s.node_mode).unwrap_or(("невідомий режим", Tone::Warn));
-    out.push_str(&format!(
-        "<dt>Режим</dt><dd>{}</dd>",
-        badge(mode_word, mode_tone)
-    ));
+    esc(&parts.join(" · "))
+}
+
+/// The register's mode, as a badge.
+fn node_mode_badge(s: &StatusResponse) -> String {
+    let (word, tone) = glossary::node_mode(&s.node_mode).unwrap_or(("невідомий режим", Tone::Warn));
+    badge(word, tone)
+}
+
+/// The shift's state as a badge; an open shift adds when and by whom it was opened.
+fn shift_html(v: &RegisterView, s: &StatusResponse, names: &HashMap<String, String>) -> String {
     let (shift_word, shift_tone) =
         glossary::shift_state(&s.shift_state).unwrap_or(("невідомий стан зміни", Tone::Warn));
     let mut shift_html = badge(shift_word, shift_tone);
@@ -346,25 +355,12 @@ fn card(
             ));
         }
     }
-    out.push_str(&format!("<dt>Зміна</dt><dd>{shift_html}</dd>"));
-    let codes = s.offline_codes_free;
-    out.push_str(&format!(
-        "<dt>Офлайн-коди</dt><dd>{codes} {}</dd>",
-        plural(codes, "вільний", "вільні", "вільних")
-    ));
-    let backlog = s.offline_backlog;
-    out.push_str(&format!(
-        "<dt>Не передано в ДПС</dt><dd>{}</dd>",
-        if backlog == 0 {
-            "нічого".to_string()
-        } else {
-            format!(
-                "{backlog} {} (передадуться, коли буде зв'язок)",
-                plural(backlog, "документ", "документи", "документів")
-            )
-        }
-    ));
-    let session_line = match v.session_seconds {
+    shift_html
+}
+
+/// The offline session now: its time against the limit, or "not offline".
+fn session_line(v: &RegisterView) -> String {
+    match v.session_seconds {
         Some(secs) => format!(
             "{} з {} год",
             hours_minutes(secs),
@@ -374,32 +370,175 @@ fn card(
             "зараз не в офлайні (ліміт {} год)",
             OFFLINE_SESSION_MAX_SECONDS / 3600
         ),
-    };
-    out.push_str(&format!(
-        "<dt>Офлайн-сесія</dt><dd>{}</dd>",
-        esc(&session_line)
-    ));
-    let month_tone = month_tone(s.offline_month_seconds_used);
-    out.push_str(&format!(
-        "<dt>Офлайн за місяць</dt><dd>{}</dd>",
-        badge(
-            &format!(
-                "{} з {} год",
-                hours_minutes(s.offline_month_seconds_used),
-                s.offline_month_seconds_limit / 3600
-            ),
-            month_tone
+    }
+}
+
+/// The offline time this month against its limit, as a badge.
+fn month_badge(s: &StatusResponse) -> String {
+    badge(
+        &format!(
+            "{} з {} год",
+            hours_minutes(s.offline_month_seconds_used),
+            s.offline_month_seconds_limit / 3600
+        ),
+        month_tone(s.offline_month_seconds_used),
+    )
+}
+
+/// The documents not yet delivered to the tax service, in words.
+fn backlog_words(backlog: i64) -> String {
+    if backlog == 0 {
+        "нічого".to_string()
+    } else {
+        format!(
+            "{backlog} {} (передадуться, коли буде зв'язок)",
+            plural(backlog, "документ", "документи", "документів")
         )
-    ));
-    let key_html = match &v.key {
+    }
+}
+
+/// The primary cashier's key: its expiry, or "not loaded".
+fn key_expiry(v: &RegisterView, now: DateTime<Utc>) -> String {
+    match &v.key {
+        Some(k) => key_badge(k.valid_to, now),
+        None => badge("ключ не завантажено", Tone::Bad),
+    }
+}
+
+/// The primary cashier's key: its expiry and holder, or "not loaded".
+fn key_html(v: &RegisterView, now: DateTime<Utc>) -> String {
+    match &v.key {
         Some(k) => format!(
             "{}<div class=\"small\">{}</div>",
-            key_badge(k.valid_to, now),
+            key_expiry(v, now),
             esc(&k.holder)
         ),
-        None => badge("ключ не завантажено", Tone::Bad),
+        None => key_expiry(v, now),
+    }
+}
+
+/// "Усе гаразд", or "Потребує уваги" and the list of what needs attention.
+fn attention_html(v: &RegisterView, s: &StatusResponse) -> String {
+    if s.attention.is_empty() {
+        return format!("<p>{}</p>", badge("Усе гаразд", Tone::Ok));
+    }
+    format!(
+        "<p>{}</p>{}",
+        badge("Потребує уваги", Tone::Bad),
+        attention_list(v, s)
+    )
+}
+
+/// A sentence per attention code (a register the start's tip guard blocked: what happened and
+/// «Прийняти касу заново»).
+fn attention_list(v: &RegisterView, s: &StatusResponse) -> String {
+    let mut out = String::from("<ul class=\"attn\">");
+    for code in &s.attention {
+        if let (Some(r), "NODE_BLOCKED") = (&v.readopt, code.as_str()) {
+            out.push_str(&format!(
+                "<li>{}</li>",
+                readopt_attention(&v.cfg.fiscal_number, r)
+            ));
+            continue;
+        }
+        let sentence = glossary::attention(code)
+            .map(str::to_string)
+            .unwrap_or_else(|| code.clone());
+        out.push_str(&format!("<li>{}</li>", esc(&sentence)));
+    }
+    out.push_str("</ul>");
+    out
+}
+
+/// The overview's table of registers: its head.
+const OVERVIEW_HEAD: &str = "<div class=\"table-wrap\"><table class=\"regs\"><thead><tr>\
+     <th>Каса</th><th>Режим</th><th>Зміна</th><th>Офлайн</th><th>Ключ</th>\
+     <th>Потребує уваги</th></tr></thead><tbody>";
+
+/// One register as a row of the overview's table: the register (its number — the link to its
+/// page —, test or production, payer and point), its mode, shift, offline time (and the
+/// undelivered documents when there are some), key expiry, and what needs attention.
+fn overview_row(v: &RegisterView, names: &HashMap<String, String>, now: DateTime<Utc>) -> String {
+    let f = esc(&v.cfg.fiscal_number);
+    let mut out = format!(
+        "<tr><td class=\"reg\"><a class=\"reg-link\" href=\"/kasa/{f}\">Каса {f}</a>\
+         <div class=\"small\">{} {}</div></td>",
+        fiscal_mode_badge(v.cfg.fiscal_mode),
+        names_line(&v.cfg)
+    );
+    match &v.status {
+        None => out.push_str(
+            "<td colspan=\"5\" class=\"small\">Каса ще не запускалась у цьому шлюзі (немає \
+             робочого стану).</td>",
+        ),
+        Some(s) => {
+            let backlog = if s.offline_backlog == 0 {
+                String::new()
+            } else {
+                format!(
+                    "<div class=\"small\">Не передано в ДПС: {} {}</div>",
+                    s.offline_backlog,
+                    plural(s.offline_backlog, "документ", "документи", "документів")
+                )
+            };
+            let attention = if s.attention.is_empty() {
+                badge("Усе гаразд", Tone::Ok)
+            } else {
+                attention_list(v, s)
+            };
+            out.push_str(&format!(
+                "<td>{}</td><td>{}</td><td>{}<div class=\"small\">{}</div>{backlog}</td>\
+                 <td>{}</td><td class=\"attn-col\">{attention}</td>",
+                node_mode_badge(s),
+                shift_html(v, s, names),
+                month_badge(s),
+                esc(&session_line(v)),
+                key_expiry(v, now),
+            ));
+        }
+    }
+    out.push_str("</tr>");
+    out
+}
+
+/// The register's facts on its own page: test or production, payer and point, then mode,
+/// shift, offline codes and time, key, the last documents, and what needs attention.
+fn card(v: &RegisterView, names: &HashMap<String, String>, now: DateTime<Utc>) -> String {
+    let mut out = format!(
+        "<section class=\"card\"><p class=\"sub\">{} {}</p>",
+        fiscal_mode_badge(v.cfg.fiscal_mode),
+        names_line(&v.cfg)
+    );
+    let Some(s) = &v.status else {
+        out.push_str(
+            "<p>Каса ще не запускалась у цьому шлюзі (немає робочого стану).</p></section>",
+        );
+        return out;
     };
-    out.push_str(&format!("<dt>Ключ</dt><dd>{key_html}</dd>"));
+    out.push_str("<dl>");
+    out.push_str(&format!("<dt>Режим</dt><dd>{}</dd>", node_mode_badge(s)));
+    out.push_str(&format!(
+        "<dt>Зміна</dt><dd>{}</dd>",
+        shift_html(v, s, names)
+    ));
+    let codes = s.offline_codes_free;
+    out.push_str(&format!(
+        "<dt>Офлайн-коди</dt><dd>{codes} {}</dd>",
+        plural(codes, "вільний", "вільні", "вільних")
+    ));
+    out.push_str(&format!(
+        "<dt>Не передано в ДПС</dt><dd>{}</dd>",
+        backlog_words(s.offline_backlog)
+    ));
+    out.push_str(&format!(
+        "<dt>Офлайн-сесія</dt><dd>{}</dd>",
+        esc(&session_line(v))
+    ));
+    out.push_str(&format!(
+        "<dt>Офлайн за місяць</dt><dd>{}</dd>",
+        month_badge(s)
+    ));
+    out.push_str(&format!("<dt>Ключ</dt><dd>{}</dd>", key_html(v, now)));
     // The gateway's own newest document the tax service accepted — said whose it is: after
     // another program worked the register, the tax service's latest is another one (below).
     if let Some(no) = &s.last_server_fiscal_no {
@@ -419,31 +558,7 @@ fn card(
         ));
     }
     out.push_str("</dl>");
-    if s.attention.is_empty() {
-        out.push_str(&format!("<p>{}</p>", badge("Усе гаразд", Tone::Ok)));
-    } else {
-        out.push_str(&format!(
-            "<p>{}</p><ul class=\"attn\">",
-            badge("Потребує уваги", Tone::Bad)
-        ));
-        for code in &s.attention {
-            if let (Some(r), "NODE_BLOCKED") = (&v.readopt, code.as_str()) {
-                out.push_str(&format!("<li>{}</li>", readopt_attention(fnum, r)));
-                continue;
-            }
-            let sentence = glossary::attention(code)
-                .map(str::to_string)
-                .unwrap_or_else(|| code.clone());
-            out.push_str(&format!("<li>{}</li>", esc(&sentence)));
-        }
-        out.push_str("</ul>");
-    }
-    if link {
-        out.push_str(&format!(
-            "<a class=\"more\" href=\"/kasa/{}\">Детальніше →</a>",
-            esc(fnum)
-        ));
-    }
+    out.push_str(&attention_html(v, s));
     out.push_str("</section>");
     out
 }
@@ -483,25 +598,25 @@ pub(super) async fn overview(State(st): State<AdminUiState>, headers: HeaderMap)
     };
     let names = active_names(&ops);
     let now = now(&st);
-    let mut body = String::from(
-        "<h1>Каси</h1><p class=\"small\"><a href=\"/diahnostyka\">Діагностика — один текст \
-         для служби підтримки →</a></p>",
-    );
+    let mut body = String::from("<h1>Каси</h1>");
     if let Some(check) = st.inner.clock_check.as_ref() {
         body.push_str(&clock_banner(&check.status()));
     }
     body.push_str(&advice_banner(&st.inner.main).await);
     if registers.is_empty() {
-        body.push_str("<div class=\"card\"><p>У шлюзі ще немає жодної каси.</p></div>");
+        body.push_str(
+            "<p class=\"empty\">У шлюзі ще немає жодної каси. \
+             <a href=\"/nova-kasa\">Додати касу</a></p>",
+        );
     } else {
-        body.push_str("<div class=\"grid\">");
+        body.push_str(OVERVIEW_HEAD);
         for cfg in registers {
             match register_view(&st, cfg).await {
-                Ok(v) => body.push_str(&card(&v, &names, now, true)),
+                Ok(v) => body.push_str(&overview_row(&v, &names, now)),
                 Err(r) => return r,
             }
         }
-        body.push_str("</div>");
+        body.push_str("</tbody></table></div>");
     }
     body.push_str(&super::ledger::backup_section(&st, now));
     body.push_str(&format!(
@@ -616,11 +731,8 @@ pub(super) async fn register(
         Ok(v) => v,
         Err(r) => return r,
     };
-    let mut body = format!(
-        "<p><a href=\"/\">← Усі каси</a></p><h1>Каса {}</h1>",
-        esc(&fiscal_number)
-    );
-    body.push_str(&card(&view, &names, now, false));
+    let mut body = html::register_head(&fiscal_number, RegisterTab::Overview);
+    body.push_str(&card(&view, &names, now));
     // The tax service holds another VAT payer number for the register than its settings
     // (`services::vat_number_check`): said here; nothing is changed by it.
     match crate::services::vat_number_check::current_difference(&st.inner.main, &fiscal_number)
@@ -633,14 +745,10 @@ pub(super) async fn register(
         Ok(None) => {}
         Err(e) => return internal_error("vat_number_check", &e),
     }
+    // The register's other pages are the tab row of its head; the problem journal filtered to
+    // this register is not one of them, so its link stays here.
     body.push_str(&format!(
-        "<p class=\"pager\"><a href=\"/kasa/{0}/konsol\">Каса-консоль →</a>\
-         <a href=\"/kasa/{0}/zminy\">Зміни та чеки →</a>\
-         <a href=\"/kasa/{0}/zvit\">Звіт за період →</a>\
-         <a href=\"/kasa/{0}/nalashtuvannia\">Налаштування →</a>\
-         <a href=\"/kasa/{0}/kasyr\">Касири та ключі →</a>\
-         <a href=\"/diahnostyka#kasa-{0}\">Діагностика →</a>\
-         <a href=\"/problemy?kasa={0}\">Журнал проблем каси →</a></p>",
+        "<p class=\"pager\"><a href=\"/problemy?kasa={0}\">Журнал проблем каси →</a></p>",
         esc(&fiscal_number)
     ));
     match super::maintenance::summary(&st, &fiscal_number).await {
@@ -660,7 +768,7 @@ pub(super) async fn register(
         .filter(|o| o.is_active && o.fiscal_number == fiscal_number)
         .collect();
     if mine.is_empty() {
-        body.push_str("<div class=\"card\"><p>Касирів не зареєстровано.</p></div>");
+        body.push_str("<p class=\"empty\">Касирів не зареєстровано.</p>");
     } else {
         body.push_str(
             "<div class=\"table-wrap\"><table><thead><tr><th>Касир</th><th>Роль у ДПС</th>\
@@ -725,7 +833,7 @@ pub(super) async fn register(
     };
     body.push_str("<h2>Чеки, які ДПС не прийняв</h2>");
     if held.is_empty() {
-        body.push_str("<div class=\"card\"><p>Таких чеків немає.</p></div>");
+        body.push_str("<p class=\"empty\">Таких чеків немає.</p>");
     } else {
         body.push_str(
             "<p class=\"small\">Ці документи видано офлайн, але ДПС їх не зареєструвала: одні вона \
@@ -776,7 +884,7 @@ pub(super) async fn register(
         "<h2>Журнал</h2><p class=\"small\">Сторінка {page_no}, найновіші події зверху. Час — київський.</p>"
     ));
     if rows.is_empty() {
-        body.push_str("<div class=\"card\"><p>Подій немає.</p></div>");
+        body.push_str("<p class=\"empty\">Подій немає.</p>");
     } else {
         body.push_str(
             "<div class=\"table-wrap\"><table><thead><tr><th>Час</th><th>Подія</th>\
@@ -1101,7 +1209,7 @@ async fn pin_page(
         pin_fields(&sess.csrf),
         esc(DEFAULT_PIN)
     );
-    let mut resp = signed_in_page(st, sess, "Змінити PIN", false, &body).await;
+    let mut resp = signed_in_page_in(st, sess, Section::Pin, "Змінити PIN", false, &body).await;
     *resp.status_mut() = status;
     resp
 }
@@ -1342,6 +1450,127 @@ mod tests {
         assert!(key_badge(Some(now - h(1)), now).contains("ключ прострочено"));
         assert!(key_badge(Some(now + d(7) + h(1)), now).contains("через 7 днів"));
         assert!(key_badge(Some(now + d(40) + h(1)), now).contains("діє ще 40 днів"));
+    }
+
+    fn view(status: Option<StatusResponse>) -> RegisterView {
+        RegisterView {
+            cfg: FnConfig {
+                fiscal_number: "4000000001".into(),
+                tax_number: "12345678".into(),
+                vat_payer_inn: None,
+                fiscal_mode: FiscalMode::Test,
+                org_name: Some("ФОП Тест".into()),
+                point_name: Some("Кіоск".into()),
+                org_address: None,
+                tsp_enabled: false,
+                offline_enabled: true,
+                national_check_enabled: false,
+                min_offline_codes: 0,
+                max_offline_codes: 0,
+            },
+            status,
+            shift: None,
+            session_seconds: None,
+            key: None,
+            readopt: None,
+        }
+    }
+
+    fn status(backlog: i64, attention: &[&str]) -> StatusResponse {
+        StatusResponse {
+            schema_version: "1".into(),
+            fiscal_number: "4000000001".into(),
+            fiscal_mode: Some("test".into()),
+            node_mode: "ONLINE".into(),
+            shift_state: "CLOSED".into(),
+            current_shift_id: None,
+            next_local_number: 1,
+            next_z_report_number: 1,
+            last_server_fiscal_no: None,
+            offline_session: None,
+            key_valid_to: None,
+            key_expiry_warning: false,
+            offline_backlog: backlog,
+            manual_reconciliation: 0,
+            offline_codes_free: 3,
+            offline_month_seconds_used: 0,
+            offline_month_seconds_limit: OFFLINE_MONTH_MAX_SECONDS,
+            attention: attention.iter().map(|a| a.to_string()).collect(),
+        }
+    }
+
+    /// The overview's row: the register (its number linking to its page, test or production,
+    /// payer · point), mode, shift, offline time — the undelivered documents only when there
+    /// are some —, key, and what needs attention; a register that never started says so
+    /// across the columns.
+    #[test]
+    fn an_overview_row_says_the_registers_state() {
+        let now = Utc::now();
+        let names = HashMap::new();
+        let row = overview_row(&view(Some(status(0, &[]))), &names, now);
+        for part in [
+            "<tr><td class=\"reg\"><a class=\"reg-link\" href=\"/kasa/4000000001\">Каса \
+             4000000001</a><div class=\"small\"><span class=\"badge info\">тестова</span> \
+             ФОП Тест · Кіоск</div></td>",
+            "онлайн",
+            "закрита",
+            "0 год 00 хв з 168 год",
+            "<div class=\"small\">зараз не в офлайні (ліміт 36 год)</div>",
+            "<td><span class=\"badge bad\">ключ не завантажено</span></td>",
+            "<td class=\"attn-col\"><span class=\"badge ok\">Усе гаразд</span></td></tr>",
+        ] {
+            assert!(row.contains(part), "{part}: {row}");
+        }
+        assert!(!row.contains("Не передано"), "nothing undelivered: {row}");
+        let row = overview_row(&view(Some(status(5, &["NO_OFFLINE_CODES"]))), &names, now);
+        for part in [
+            "<div class=\"small\">Не передано в ДПС: 5 документів</div>",
+            "<td class=\"attn-col\"><ul class=\"attn\"><li>Закінчилися офлайн-коди",
+        ] {
+            assert!(row.contains(part), "{part}: {row}");
+        }
+        assert!(!row.contains("Усе гаразд"), "{row}");
+        let row = overview_row(&view(None), &names, now);
+        assert!(
+            row.ends_with(
+                "<td colspan=\"5\" class=\"small\">Каса ще не запускалась у цьому шлюзі (немає \
+                 робочого стану).</td></tr>"
+            ),
+            "{row}"
+        );
+    }
+
+    /// The register's card on its page: test or production with payer · point, then the facts;
+    /// a register that never started says so.
+    #[test]
+    fn the_register_card_lists_its_facts() {
+        let now = Utc::now();
+        let names = HashMap::new();
+        let c = card(&view(Some(status(0, &[]))), &names, now);
+        for part in [
+            "<section class=\"card\"><p class=\"sub\"><span class=\"badge info\">тестова</span> \
+             ФОП Тест · Кіоск</p><dl>",
+            "<dt>Офлайн-коди</dt><dd>3 вільні</dd>",
+            "<dt>Не передано в ДПС</dt><dd>нічого</dd>",
+            "<dt>Офлайн-сесія</dt><dd>зараз не в офлайні (ліміт 36 год)</dd>",
+            "<dt>Ключ</dt><dd><span class=\"badge bad\">ключ не завантажено</span></dd>",
+            "</dl><p><span class=\"badge ok\">Усе гаразд</span></p></section>",
+        ] {
+            assert!(c.contains(part), "{part}: {c}");
+        }
+        let mut offline = view(Some(status(2, &[])));
+        offline.session_seconds = Some(5 * 3600 + 7 * 60);
+        let c = card(&offline, &names, now);
+        assert!(
+            c.contains("<dt>Офлайн-сесія</dt><dd>5 год 07 хв з 36 год</dd>"),
+            "{c}"
+        );
+        assert!(c.contains("<dd>2 документи (передадуться"), "{c}");
+        let c = card(&view(None), &names, now);
+        assert!(
+            c.contains("тестова") && c.contains("Каса ще не запускалась у цьому шлюзі"),
+            "{c}"
+        );
     }
 
     #[test]

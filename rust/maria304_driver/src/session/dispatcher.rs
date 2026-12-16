@@ -721,6 +721,7 @@ fn build_canonical(session: &Session, identity: &Identity) -> CanonicalCommand {
         payments: Vec::new(),
         dual_tax_mode,
         totals,
+        discount: None,
         raw_frames,
     };
     let command_type = if has_cshg {
