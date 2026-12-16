@@ -1471,7 +1471,7 @@ pub const SPIRITS_HEADING: &str = "2208";
 pub fn uktzed_heading(code: Option<&str>) -> Option<String> {
     let heading: String = code?
         .chars()
-        .filter(|c| *c != ' ')
+        .filter(|c| !c.is_whitespace())
         .take(4)
         .collect();
     (heading.len() == 4 && heading.bytes().all(|b| b.is_ascii_digit())).then_some(heading)
@@ -1552,7 +1552,8 @@ pub fn excise_warnings(
             .as_deref()
             .is_some_and(|h| EXCISE_LOOKING_HEADINGS.contains(&h));
         let mut kinds = Vec::new();
-        if heading.as_deref() == Some(SPIRITS_HEADING)
+        if settings.whole_units_only
+            && heading.as_deref() == Some(SPIRITS_HEADING)
             && line.excise_stamps.is_empty()
         {
             kinds.push(ExciseWarningKind::SpiritsWithoutStamp);
@@ -1560,7 +1561,7 @@ pub fn excise_warnings(
         if !settings.allowed && !in_excise_group && looks_excisable {
             kinds.push(ExciseWarningKind::ExciseLookingInOrdinaryGroup);
         }
-        if in_excise_group && has_uktzed(line) && !looks_excisable {
+        if has_uktzed(line) && !looks_excisable {
             kinds.push(ExciseWarningKind::OrdinaryLookingInExciseGroup);
         }
         for kind in kinds {
@@ -1584,7 +1585,7 @@ pub fn excise_warnings(
 /// Whether a command can carry an excise warning at all: a SALE with a line that gives a УКТ ЗЕД
 /// code — every warning is about a line's code. Nothing is read for any other command.
 pub fn may_warn_excise(cmd: &CanonicalCommand) -> bool {
-    cmd.command_type == CommandType::Sell && cmd.payload.goods.iter().any(has_uktzed)
+    cmd.payload.goods.iter().any(has_uktzed)
 }
 
 /// The excise warnings of a SALE ([`excise_warnings`]) with what they need read from the
