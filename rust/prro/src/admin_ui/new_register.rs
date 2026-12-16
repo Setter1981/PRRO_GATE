@@ -2597,7 +2597,17 @@ pub(super) async fn add_post(
             refuse!("Ключ не обрано — поверніться до кроку «Ключ».", &[])
         }
     };
-    if let Err(e) = cfg::add_fn_by(&st.inner.main, &st.inner.secure, &new, Some(AUDIT_ACTOR)).await
+    // The shared function refuses a register whose mode does not match the kind of the
+    // configured tax service address (the service would not start with it); the first screen
+    // already refuses that mode, this is the same rule at the point of writing.
+    if let Err(e) = cfg::add_fn_by(
+        &st.inner.main,
+        &st.inner.secure,
+        &new,
+        Some(AUDIT_ACTOR),
+        &s.config.supervisor,
+    )
+    .await
     {
         drop(saved);
         drop(changing);
