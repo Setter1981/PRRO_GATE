@@ -84,7 +84,10 @@ async fn a_tls12_h2_client_is_bridged_to_the_tls13_only_server() {
     close(tls).await;
 
     let line = bridge.line_with("conn 1 ").await;
-    assert!(line.contains(" conn 1 bridge peer=127.0.0.1:"), "{line}");
+    assert!(
+        line.contains(" conn 1 bridge listener=9443 peer=127.0.0.1:"),
+        "{line}"
+    );
     assert_eq!(field(&line, "offered"), "TLS1.2", "{line}");
     assert_eq!(field(&line, "sni"), UPSTREAM_NAME, "{line}");
     assert_eq!(field(&line, "alpn_offered"), "h2", "{line}");
@@ -145,7 +148,10 @@ async fn a_tls13_client_passes_through_end_to_end() {
     let data = payload(64 * 1024, 2);
     close(echo_through(tls, &data).await).await;
     let line = bridge.line_with("conn 1 ").await;
-    assert!(line.contains(" conn 1 pass peer=127.0.0.1:"), "{line}");
+    assert!(
+        line.contains(" conn 1 pass listener=9443 peer=127.0.0.1:"),
+        "{line}"
+    );
     assert_eq!(field(&line, "offered"), "TLS1.3", "{line}");
     assert_eq!(field(&line, "alpn"), "end-to-end", "{line}");
     // The TLS bytes: more than the data (records, handshake).
@@ -175,7 +181,10 @@ async fn another_name_or_no_name_is_refused_with_no_upstream_connection() {
         let result = handshake(tcp(bridge.addr).await, config, name).await;
         assert!(result.is_err(), "{sni:?}: the handshake went through");
         let line = bridge.line_with(&format!("conn {} ", n + 1)).await;
-        assert!(line.contains(" refused peer="), "{sni:?}: {line}");
+        assert!(
+            line.contains(" refused listener=9443 peer="),
+            "{sni:?}: {line}"
+        );
         let expected = match sni {
             Some(name) => format!(" end=refused (SNI {name} is not {UPSTREAM_NAME})"),
             None => format!(" end=refused (no SNI; only {UPSTREAM_NAME} is served)"),
@@ -369,12 +378,21 @@ async fn megabytes_pass_intact_both_ways_in_both_modes() {
     assert!(count(&line, "s2c") > SIZE as u64, "{line}");
 }
 
-/// A stop closes the open connections (each logs `end=stop`), then the bridge says so.
+/// A short drain for the stop tests.
+fn quick_drain() -> Timeouts {
+    Timeouts {
+        drain: Duration::from_millis(300),
+        ..Timeouts::default()
+    }
+}
+
+/// A stop closes the connections still open after the drain (each logs `end=stop`), then the
+/// bridge says so.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_stop_closes_open_connections_and_is_logged() {
     let ca = TestCa::new("test CA");
     let stub = Stub::start(&ca, UPSTREAM_NAME).await;
-    let mut bridge = Running::start(stub.addr, ca.roots()).await;
+    let mut bridge = Running::start_with(stub.addr, ca.roots(), quick_drain()).await;
     let config = client(TLS12_ONLY, bridge.bridge_ca(), &[b"h2"]);
     let tls = handshake(tcp(bridge.addr).await, config, UPSTREAM_NAME)
         .await
@@ -385,11 +403,250 @@ async fn a_stop_closes_open_connections_and_is_logged() {
     let line = bridge.line_with("conn 1 ").await;
     assert!(line.ends_with(" end=stop"), "{line}");
     let line = bridge.line_with(" stopped ").await;
-    assert!(line.ends_with("connections closed: true)"), "{line}");
+    assert!(
+        line.ends_with(
+            " stopped (listeners closed; open at the stop: 1, finished by themselves: 0, \
+             closed by the stop: 1)"
+        ),
+        "{line}"
+    );
     // The client sees its connection end (without close_notify: the bridge was stopped).
     let mut rest = Vec::new();
     let read = tokio::time::timeout(DEADLINE, tls.read_to_end(&mut rest))
         .await
         .expect("the client was not closed");
     assert!(rest.is_empty(), "{read:?}");
+}
+
+/// After a stop no new connection is taken, and an open one that finishes within the drain
+/// ends as it would have (not `end=stop`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stop_lets_open_connections_finish_and_takes_no_new_ones() {
+    let ca = TestCa::new("test CA");
+    let stub = Stub::start(&ca, UPSTREAM_NAME).await;
+    let timeouts = Timeouts {
+        drain: Duration::from_secs(10),
+        ..Timeouts::default()
+    };
+    let mut bridge = Running::start_with(stub.addr, ca.roots(), timeouts).await;
+    let config = client(TLS12_ONLY, bridge.bridge_ca(), &[b"h2"]);
+    let tls = handshake(tcp(bridge.addr).await, config, UPSTREAM_NAME)
+        .await
+        .expect("TLS 1.2 handshake through the bridge");
+    let tls = echo_through(tls, b"before the stop").await;
+
+    let _ = bridge.stop.send_replace(true);
+    // The listener closes at once (well within the 10 s drain).
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        TcpStream::connect(bridge.addr).await.is_err(),
+        "still listening after the stop"
+    );
+    // The open connection still carries, and closes by itself.
+    let tls = echo_through(tls, b"during the drain").await;
+    close(tls).await;
+    let line = bridge.line_with("conn 1 ").await;
+    assert!(line.ends_with(" end=client-closed"), "{line}");
+    let line = bridge.line_with(" stopped ").await;
+    assert!(
+        line.ends_with("open at the stop: 1, finished by themselves: 1, closed by the stop: 0)"),
+        "{line}"
+    );
+}
+
+/// The service starts before the network: with no DNS answer the bridge serves on, closes a
+/// connection with a clear line (no upstream connection), and carries the next one as soon as
+/// DNS answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn without_dns_it_serves_on_and_carries_as_soon_as_dns_answers() {
+    let ca = TestCa::new("test CA");
+    let mut stub = Stub::start(&ca, UPSTREAM_NAME).await;
+    let up = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let network = Arc::clone(&up);
+    let stub_ip = stub.addr.ip();
+    let lookup: crate::resolve::Lookup = Arc::new(move || {
+        if network.load(Ordering::SeqCst) {
+            Ok(vec![stub_ip])
+        } else {
+            Err("no network".to_owned())
+        }
+    });
+    let upstream = test_upstream(lookup, stub.addr.port(), None, ca.roots());
+    let mut bridge = Running::launch(upstream, None, Timeouts::default()).await;
+    let line = bridge.line_with(" upstream cabinet.tax.gov.ua: ").await;
+    assert!(line.contains(": no address yet (no network)"), "{line}");
+
+    let config = client(TLS13_ONLY, ca.roots(), &[b"h2"]);
+    let result = handshake(tcp(bridge.addr).await, config.clone(), UPSTREAM_NAME).await;
+    assert!(
+        result.is_err(),
+        "a connection went through without an address"
+    );
+    let line = bridge.line_with("conn 1 ").await;
+    assert!(line.contains(" conn 1 pass listener=9443 "), "{line}");
+    assert!(
+        line.ends_with(" end=no-upstream-address (no network)"),
+        "{line}"
+    );
+    assert_eq!(stub.accepted(), 0);
+
+    up.store(true, Ordering::SeqCst);
+    let tls = handshake(tcp(bridge.addr).await, config, UPSTREAM_NAME)
+        .await
+        .expect("carried once DNS answers");
+    assert_eq!(
+        tls.get_ref().1.peer_certificates().unwrap(),
+        [stub.cert.clone()]
+    );
+    stub.next_session().await;
+    close(echo_through(tls, b"now").await).await;
+    let line = bridge.line_with(" upstream cabinet.tax.gov.ua -> ").await;
+    assert!(
+        line.ends_with(&format!(" -> {stub_ip} (test lookup)")),
+        "{line}"
+    );
+    let line = bridge.line_with("conn 2 ").await;
+    assert!(line.contains(" conn 2 pass "), "{line}");
+}
+
+/// Two stubs: one plays the PRRO API (9443), the other the web cabinet (443).
+async fn two_stubs(ca: &TestCa) -> (Stub, Stub, Running) {
+    let api = Stub::start(ca, UPSTREAM_NAME).await;
+    let web = Stub::start(ca, UPSTREAM_NAME).await;
+    let upstream = test_upstream(
+        answers(api.addr.ip()),
+        api.addr.port(),
+        Some(web.addr.port()),
+        ca.roots(),
+    );
+    let bridge = Running::launch(
+        upstream,
+        Some("127.0.0.1:0".parse().unwrap()),
+        Timeouts::default(),
+    )
+    .await;
+    (api, web, bridge)
+}
+
+/// The 443 listener passes ONLY: a TLS 1.3 client reaches the web stub (port 443's upstream)
+/// end to end; a TLS 1.2-only client is NOT bridged — the TLS 1.3-only stub turns it away.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_web_listener_passes_raw_only_to_port_443() {
+    let ca = TestCa::new("test CA");
+    let (api, mut web, mut bridge) = two_stubs(&ca).await;
+    let line = bridge.line_with(" start listener=443 ").await;
+    assert!(
+        line.contains(" upstream=cabinet.tax.gov.ua:443 (pass only"),
+        "{line}"
+    );
+    let web_addr = bridge.web_addr.expect("the 443 listener is up");
+
+    let config = client(TLS13_ONLY, ca.roots(), &[b"h2", b"http/1.1"]);
+    let tls = handshake(tcp(web_addr).await, config, UPSTREAM_NAME)
+        .await
+        .expect("TLS 1.3 through the 443 listener");
+    assert_eq!(
+        tls.get_ref().1.peer_certificates().unwrap(),
+        [web.cert.clone()],
+        "not the web stub's own certificate"
+    );
+    web.next_session().await;
+    close(echo_through(tls, b"GET / HTTP/1.1").await).await;
+    let line = bridge.line_with("conn 1 ").await;
+    assert!(line.contains(" conn 1 pass listener=443 "), "{line}");
+    assert_eq!(field(&line, "alpn"), "end-to-end", "{line}");
+
+    let config = client(TLS12_ONLY, bridge.bridge_ca(), &[b"h2"]);
+    let error = handshake(tcp(web_addr).await, config, UPSTREAM_NAME)
+        .await
+        .expect_err("a TLS 1.2 client was bridged on 443");
+    assert_eq!(
+        tls_error(&error),
+        Some(&rustls::Error::AlertReceived(
+            AlertDescription::ProtocolVersion
+        )),
+        "{error}"
+    );
+    let line = bridge.line_with("conn 2 ").await;
+    assert!(line.contains(" conn 2 pass listener=443 "), "{line}");
+    assert_eq!(field(&line, "offered"), "TLS1.2", "{line}");
+    assert_eq!(api.accepted(), 0, "443 went to the 9443 upstream");
+    assert_eq!(web.accepted(), 2);
+}
+
+/// The same name rule on 443: another name (the production server's too) or none is refused
+/// with no upstream connection.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_web_listener_refuses_another_name() {
+    let ca = TestCa::new("test CA");
+    let (_api, web, mut bridge) = two_stubs(&ca).await;
+    let web_addr = bridge.web_addr.expect("the 443 listener is up");
+    for (n, sni) in [Some("prro.tax.gov.ua"), Some("www.example"), None]
+        .into_iter()
+        .enumerate()
+    {
+        let mut config = client(TLS13_ONLY, ca.roots(), &[b"h2"]);
+        config.enable_sni = sni.is_some();
+        let result = handshake(tcp(web_addr).await, config, sni.unwrap_or(UPSTREAM_NAME)).await;
+        assert!(result.is_err(), "{sni:?} went through");
+        let line = bridge.line_with(&format!("conn {} ", n + 1)).await;
+        assert!(line.contains(" refused listener=443 "), "{sni:?}: {line}");
+    }
+    assert_eq!(web.accepted(), 0, "an upstream connection was made");
+}
+
+/// With the hosts line kept by the bridge (`--manage-hosts`), a taken 443 means no start: the
+/// line may be in place only while both listeners are up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn with_the_hosts_line_kept_a_taken_web_port_means_no_start() {
+    let ca = TestCa::new("test CA");
+    let stub = Stub::start(&ca, UPSTREAM_NAME).await;
+    let holder = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let taken = holder.local_addr().unwrap();
+    let dir = TempDir::new("web-required");
+    certs::init(dir.path()).unwrap();
+    let (log, _lines) = Log::capturing();
+    let config = Config {
+        listen: "127.0.0.1:0".parse().unwrap(),
+        listen_web: Some(taken),
+        web_required: true,
+        upstream: test_upstream(answers(stub.addr.ip()), stub.addr.port(), None, ca.roots()),
+        identity: Identity::load(dir.path()).unwrap(),
+        timeouts: Timeouts::default(),
+    };
+    let refused = Bridge::bind(config, Arc::new(log))
+        .await
+        .err()
+        .expect("started without its 443 listener");
+    assert!(
+        refused.contains("starts only with BOTH listeners up"),
+        "{refused}"
+    );
+    drop(holder);
+}
+
+/// 443 held by something else: said once, and 9443 serves on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_web_port_that_is_taken_does_not_stop_the_bridge() {
+    let ca = TestCa::new("test CA");
+    let mut stub = Stub::start(&ca, UPSTREAM_NAME).await;
+    let holder = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let taken = holder.local_addr().unwrap();
+    let upstream = test_upstream(answers(stub.addr.ip()), stub.addr.port(), None, ca.roots());
+    let mut bridge = Running::launch(upstream, Some(taken), Timeouts::default()).await;
+    let line = bridge.line_with(" listener=443 not started").await;
+    assert!(
+        line.contains(&format!("cannot listen on {taken}: ")),
+        "{line}"
+    );
+    assert!(line.contains("9443 serves on"), "{line}");
+    assert_eq!(bridge.web_addr, None);
+
+    let config = client(TLS13_ONLY, ca.roots(), &[b"h2"]);
+    let tls = handshake(tcp(bridge.addr).await, config, UPSTREAM_NAME)
+        .await
+        .expect("9443 still serves");
+    stub.next_session().await;
+    close(echo_through(tls, b"ok").await).await;
+    drop(holder);
 }

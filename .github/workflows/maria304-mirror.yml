@@ -1,0 +1,52 @@
+name: maria304-mirror
+
+# Tests of the Maria-304 mirror (windows/maria304-mirror) — the gateway side of the Maria-304
+# parallel run. A standalone package outside the rust/ workspace, so none of the gateway's jobs
+# see it; it compiles rust/maria304_driver (without its `runtime` feature), so a change there
+# runs it too. NOT a required check: path-filtered.
+on:
+  push:
+    branches: [main]
+    paths:
+      - "windows/maria304-mirror/**"
+      - "rust/maria304_driver/**"
+      - ".github/workflows/maria304-mirror.yml"
+  pull_request:
+    paths:
+      - "windows/maria304-mirror/**"
+      - "rust/maria304_driver/**"
+      - ".github/workflows/maria304-mirror.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: maria304-mirror-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  RUST_BACKTRACE: 1
+  CARGO_TERM_COLOR: always
+
+jobs:
+  mirror:
+    name: maria304 mirror (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        # Windows is where it runs; Linux is where it is developed.
+        os: [ubuntu-latest, windows-latest]
+    defaults:
+      run:
+        working-directory: windows/maria304-mirror
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable
+        with:
+          components: rustfmt, clippy
+      # The crate pins its toolchain (rust-toolchain.toml); rustup installs it on first use.
+      - run: cargo fmt -- --check
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: cargo test --locked

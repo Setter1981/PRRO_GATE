@@ -612,3 +612,38 @@ async fn the_gateway_page_shows_the_config_and_no_secret() {
     );
     assert!(text.contains("після перезапуску"), "{text}");
 }
+
+/// "Нова каса" — its form and the page after a register is added — and "Шлюз" with the
+/// settings at hand mark their own sidebar entry, that one only.
+#[tokio::test]
+async fn the_new_register_and_gateway_pages_mark_their_section() {
+    let ui = wui().await;
+    let (cookie, csrf) = sign_in(&ui.router).await;
+    let added = send(
+        &ui.router,
+        post(
+            "/nova-kasa",
+            Some(&cookie),
+            &register_form(&csrf, FN_A, "test"),
+        ),
+    )
+    .await;
+    let form = send(&ui.router, get("/nova-kasa", Some(&cookie))).await;
+    let gateway = send(&ui.router, get("/shliuz", Some(&cookie))).await;
+    for (what, page, marked) in [
+        ("form", &form, "/nova-kasa"),
+        ("added", &added, "/nova-kasa"),
+        ("gateway", &gateway, "/shliuz"),
+    ] {
+        assert_eq!(page.status, StatusCode::OK, "{what}: {}", page.body);
+        let b = &page.body;
+        let side = &b[b.find("<aside").expect(what)..b.find("</aside>").expect(what)];
+        assert_eq!(side.matches("aria-current").count(), 1, "{what}: {side}");
+        assert!(
+            side.contains(&format!(
+                "<a href=\"{marked}\" class=\"on\" aria-current=\"page\">"
+            )),
+            "{what}: {side}"
+        );
+    }
+}

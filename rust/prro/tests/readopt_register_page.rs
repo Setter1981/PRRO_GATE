@@ -1,9 +1,9 @@
 //! Re-adoption from the admin page and the words around a blocked register (rehearsal 2, F7):
 //!
-//! - a register the start's tip guard blocked on a mismatch reads, on the home card and the
+//! - a register the start's tip guard blocked on a mismatch reads, on the home row and the
 //!   register page, «Касою працювали поза шлюзом або базу відновлено з копії: у ДПС останній
 //!   документ — …, у шлюзі — ….» with «Прийняти касу заново» — or the condition that does not
-//!   hold yet; the gateway's own last document is labelled as the gateway's;
+//!   hold yet; the register page labels the gateway's own last document as the gateway's;
 //! - «Прийняти касу заново» is the SAME action as `adopt-register --resume-after-other-program`:
 //!   its button carries the consent, its confirmation shows the facts and changes nothing, the
 //!   plain adoption (no consent) refuses a register with history; the command line through the
@@ -263,10 +263,11 @@ async fn press(
 const SENTENCE: &str = "Касою працювали поза шлюзом або базу відновлено з копії: у ДПС останній \
                         документ — WC-9, у шлюзі — GW-LAST-1.";
 
-/// F7: the home card and the register page say what happened with both ids, label the gateway's
-/// own last document as the gateway's, and offer «Прийняти касу заново»; the maintenance page
-/// has its button (with the consent in its form). When a condition does not hold, the card names
-/// it and nothing is offered. The journal says the block in words, not the English rationale.
+/// F7: the home row and the register page say what happened with both ids, the register page
+/// labels the gateway's own last document as the gateway's, both offer «Прийняти касу заново»;
+/// the maintenance page has its button (with the consent in its form). When a condition does not
+/// hold, the card names it and nothing is offered. The journal says the block in words, not the
+/// English rationale.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_blocked_register_reads_in_words_and_offers_readoption() {
     let stand = blocked().await;
@@ -282,6 +283,11 @@ async fn a_blocked_register_reads_in_words_and_offers_readoption() {
             "<dt>Останній документ шлюза в ДПС</dt><dd class=\"mono\">GW-LAST-1</dd>",
             "<dt>Останній документ у ДПС</dt><dd class=\"mono\">WC-9</dd>",
         ] {
+            // The overview is a table: its row says what happened with both ids; the labelled
+            // last documents are the register's facts, on its own page.
+            if path == "/" && words.starts_with("<dt>") {
+                continue;
+            }
             assert!(body.contains(words), "{path}: {words}: {body}");
         }
         assert!(

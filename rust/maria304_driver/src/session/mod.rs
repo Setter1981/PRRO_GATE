@@ -6,9 +6,12 @@
 //! [`Command`] + current [`Session`] and returns the vector of
 //! [`Response`] frames to hit the wire.
 //!
-//! [`receipt`] is the pure parser of one receipt's frames; nothing calls
-//! it yet.
+//! [`receipt`] is the pure parser of one receipt's frames; [`canonical`]
+//! turns a parsed receipt, or a command on its own, into the request the
+//! gateway's ingress accepts (used by `windows/maria304-mirror`; the
+//! dispatcher does not call either yet).
 
+pub mod canonical;
 pub mod dispatcher;
 pub mod receipt;
 pub mod state;

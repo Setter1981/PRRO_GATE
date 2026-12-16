@@ -1,0 +1,157 @@
+# Maria-304 mirror
+
+The gateway side of the Maria-304 parallel run. The tap (`windows/maria304-tap`) passes 1C's
+connection to the REAL Maria-304 untouched and records every byte; this program reads that
+recording, turns each operation the device accepted into the command our gateway would receive
+for it — on a **test** register — sends it, and compares the gateway's answer with the device's.
+
+```
+1C ─► Resonance DLL ─► maria304-tap ─► Maria-304                     (production, untouched)
+                           │
+                           └─► spool\frames-YYYYMMDD.jsonl ─► mirror ─► local gateway (TEST register)
+```
+
+The mirror never sends anything to the device: it does not know its address. It sends only to a
+register its gateway says is a test one.
+
+Two commands: `translate` shows what would be sent and why some operations would not be;
+`run` sends it and journals what the gateway answered beside what the device answered.
+
+## Use
+
+```
+maria304-mirror translate --summary --device-map 192.168.1.50:9100=4000000001 ^
+    --cashier-map "Касир 1=1234567890" --tax-map А=1 --tax-map АГ=4 "%ProgramData%\PrroMaria304Tap\spool"
+
+maria304-mirror run --state mirror.state.json --journal mirror.journal.jsonl ^
+    --device-map 192.168.1.50:9100=4000000001 --gateway-map 4000000001=http://127.0.0.1:18081 ^
+    --cashier-map "Касир 1=1234567890" --pay-map 1=CASHLESS_1 --tax-map А=1 --tax-map АГ=4 ^
+    --follow "%ProgramData%\PrroMaria304Tap\spool"
+```
+
+The last argument is the spool folder (all its `frames-*.jsonl`, oldest day first) or spool
+files in the order to read them. Without `--follow`, `run` makes one pass and exits (a finished
+day); with it, it keeps watching the folder once a second (a live spool).
+
+| Option | |
+|---|---|
+| `--device-map HOST:PORT=TEST` | The device, as the spool's `open` event names it (`maria304-tap frames` shows it) → the gateway's test register. Repeatable. **A device that is not listed is never mirrored.** |
+| `--gateway-map TEST=URL` | The gateway address of a test register (the gateway serves each register on a port of its own). `run` refuses to start without one for every register of `--device-map`. |
+| `--cashier-map NAME=ID` | The cashier as 1C logs in on the device (`UPAS`: the text after the password, which the tap hides) → the cashier registered on the gateway. Repeatable. An operation of a cashier not listed is not mirrored (`CASHIER_NOT_MAPPED`). |
+| `--pay-map FORM=TYPE` | Device payment form (0..19) → `CASH`, `CASHLESS_1`..`CASHLESS_3` or `FORM:n` (the gateway's form n). Form 0 is cash on the device and `CASH` unless given; every other form must be listed (`PAYMENT_FORM_NOT_MAPPED`). |
+| `--tax-map LETTERS=GROUP` | A line's tax letters, Cyrillic `А`..`З`, as the line gives them — one (`А`), two (`АГ`: VAT and excise), or `-` for none — → the gateway's tax group number. The gateway's group stands for the whole combination; nothing is guessed: a line whose letters are not listed is not mirrored (`TAX_LETTERS_NOT_MAPPED`). |
+| `--summary` | `translate` only: the counts, no receipt content — this output can be shared. |
+| `--follow` | `run` only. |
+
+Without `--summary` the output of `translate` contains the receipts (goods, sums). Like the
+spool, it stays on the register PC.
+
+## The rules of `run`
+
+| | |
+|---|---|
+| Order | Operations go in the order they were recorded. An operation the gateway cannot be reached for **stops the run** (exit 2); nothing after it is sent; the next start resumes there. |
+| Nothing twice | Each operation goes under the key `m304mirror:<spool file>:<connection>:<frame>` — the spool file its connection began in, the tap's connection number, the number of the client frame that ended the operation (its close, for a receipt). From the recording, never from the content: two identical receipts are two receipts. Sent again, the gateway replays its own answer. |
+| Progress | `--state`: client frames dealt with per connection, the device's check numbers of the receipts the gateway issued (for returns), the operations sent a second time (below). Rewritten after every operation. If it is lost, everything is sent again under the same keys — replayed, not issued again (but see "Not verified"). |
+| Only complete lines | A last line without its line end is the tap mid-write; it waits. On a connection still open only reads with no missing one before them are used, and only operations whose device answer has ended (`READY`, `SOFT…`, or a later command). |
+| A test register only | Before its first POST to a register the mirror asks `GET /v1/status/<register>` and goes on only if the answer says `"fiscal_mode": "test"`. Any other mode, no such field (a gateway too old to say it), no answer: the run stops before anything is sent to it. |
+| What the device refused | A command the device answered `SOFT…` is not mirrored (`DEVICE_REFUSED`, the code in the journal). Inside a receipt, a frame the device refused is not part of the device's receipt: it is left out and named in the notes; a refused close leaves the receipt open. |
+| No shift open | When the gateway answers a receipt or service operation with `NO_OPEN_SHIFT`, the mirror opens the shift itself (`SHIFT_OPEN` under `<key>:open`, the operation's cashier, journalled under `actions` — not as a mirrored call) and sends the operation again under `<key>:2` (the gateway answers `<key>` with its stored refusal from then on). A Z or an X never opens a shift. |
+| HTTP 202 | "Accepted, still working": asked again with the same key (5 times, 2 s apart), then treated as unreachable. |
+| Returns | The device's check number of each receipt both sides issued (the first segment of the device's `COMP` answer) is kept with the gateway's reference (`fiscal_id`). A return whose `BCHN` names a kept number goes with the gateway's reference as `return_check_number`; one that names any other goes without one, said in the notes. |
+| Z | Before each Z the gateway's X report is asked (`<key>:x`) and the shift compared: the device's side summed from the recording (sale and return sums and counts from its `COMP` answers, `CAIO` in / out) since its previous Z, or since the recording began. |
+
+The gateway's ingress takes `POST /v1/ingress/webcheck` — `maria304` is gated off there, and the
+source is a label only (audit lines), never routed on — so the mirror posts under `webcheck`.
+
+## The journal
+
+One JSON line per operation (`--journal`):
+
+```json
+{"ts":"…","file":"frames-20261216.jsonl","conn":5,"frame":12,"op":"receipt",
+ "idempotency_key":"m304mirror:frames-20261216.jsonl:5:12","result":"match",
+ "steps":[{"command_type":"SELL","idempotency_key":"…","http":200,"ok":true,"document_state":"ACK",
+           "fiscal_id":"…","sale_total_kopecks":11000,"return_total_kopecks":0}],
+ "device":{"check":42,"sale_kopecks":11000,"return_kopecks":0,"segments":[42,11000,0,0,0,0,0,0,0]},
+ "compare":{"device":{…},"gateway":{…}},"notes":[]}
+```
+
+`result`: `match` (the gateway accepted, and its sums are the device's), `diverged` (the gateway
+refused what the device accepted — `error_code` says why — or the sums differ; for a Z, the
+shift's figures differ: `shift.differs`), `unverified` (accepted, but the device's answer could
+not be read to compare — and every cash withdrawal, whose device answer is not known yet),
+`not_mirrored` (`code`, `detail`). The journal carries kinds of commands, keys, sums and the
+gateway's verdicts — no goods, no cashier names. The gateway's `error_message` is copied as it
+is.
+
+## What is translated
+
+The translator is `rust/maria304_driver/src/session/canonical.rs`; its module documentation has
+the field-by-field table.
+
+| Maria | Gateway |
+|---|---|
+| `PREP`, sale lines (`FICD` / `FISC`), close `COMP` / `comp` | `SELL` |
+| `BCHN`, `PREP`, return lines (`BFCD` / `BFIS`), close | `RETURN` |
+| a receipt holding one `CSHG` and no line | `CASH_ADVANCE_EPZ` |
+| `CAIO` `I` / `O` | `SERVICE_IN` / `SERVICE_OUT` |
+| `nrep` | `SHIFT_OPEN` |
+| `NULL` (zero receipt) | `SHIFT_OPEN`; "already open" is a match |
+| `NREP` | `X_REPORT` (the mirror's own), then `Z_REPORT` |
+| `ZREP` | `X_REPORT` |
+
+**Not mirrored**, with a code: `PERIOD_REPORT` (`FIRN`, `IREN`, `FIRP`, `IREP`),
+`DEVICE_TAX_PROGRAMMING` (`NALG`, `NNAM`), `CASH_ROUNDING` (`SZKR`, `PZKR`), `UNKNOWN_OPCODE`,
+`RECEIPT_FRAME_ALONE`; `CANCELLED`, `RECEIPT_NOT_CLOSED`, `PARTIAL_RECEIPT` (its start is not in
+the recording), `DEVICE_REFUSED`, `DEVICE_NO_ANSWER`, `DEVICE_NOT_MAPPED`, `NO_CASHIER`,
+`CASHIER_NOT_MAPPED`; and every refusal of the translator (`LINE_SUM`, `TAX_LETTERS_NOT_MAPPED`,
+`PAYMENT_FORM_NOT_MAPPED`, `CALC_ORDER`, `TAX_NOT_INCLUDED`, `TOTAL_MISMATCH`,
+`PAYMENT_MISMATCH`, `NO_PAYMENT`, `RECEIPT_ADJUSTMENT_NOT_MIRRORED`,
+`RECEIPT_DISCOUNT_BY_TAX_GROUP`, `UNHANDLED_FRAME`, `PARSE`, …) with the frame, its opcode and
+the field in `detail`.
+
+**Ignored** (counted): the session (`CSIN`, `SYNC`, `UPAS`, `SVSL`), queries (`CONF`, `GETD`,
+`GLCN`, `CCAS`, `CFIS`, `CNAL`, `ARTD`), text documents (`DBEG`, `PRTX`, `TEXT`, `CTXT`), article and
+discount reports (`ARTZ`, `DIZV`), drawer, cutter, display, settlement polling (`KASS`, `CUTR`,
+`DISP`…, `MDMD`, `TSES`), device setup (`ARMO`, `DEPT`, `HEAD`, `BOTM`, …). Between the frames of
+a receipt they are not part of it.
+
+## Build and test
+
+A standalone package — not a member of the gateway workspace under `rust/` — that compiles
+`rust/maria304_driver` without its `runtime` feature (no async runtime, no TLS).
+
+```
+cd windows/maria304-mirror
+cargo test --locked
+cargo clippy --all-targets --locked -- -D warnings
+cargo build --release --locked      # target\release\maria304-mirror.exe on Windows
+```
+
+## Verified / not verified
+
+Verified (2026-12-16, Linux, on the build server): 22 tests over spools written the way the tap
+writes them (the login's password and CRC hidden, CRC on after `CSIN1`) with frames from the
+emulator's own codec, against a stand-in gateway that keeps a shift and a ledger and replays
+keys: a sale sent once under its place's key, matched, nothing on a second pass, the same key
+after a lost state; two identical receipts two keys; device refusals (a command, a line, a close)
+not mirrored; cancelled and unclosed receipts; the gateway's refusal journalled as a divergence;
+differing sums; the shift opened on `NO_OPEN_SHIFT` and `<key>:2`, also after a restart; 202
+polled; a return rewritten to the gateway's reference across a restart, and one sent without;
+X before Z and the shift compared (equal, and short by a receipt not mirrored); a register not
+called test, or a gateway that does not say, never posted to; a live spool followed (an unfinished
+line, an answer not ended, a read missing); an unmapped device; an unreachable gateway stopping
+and resuming; `translate`; the HTTP client against a local server; the command line's refusals.
+The requests themselves are pinned in `rust/maria304_driver/tests/golden/canonical/` and read by
+the gateway's own request types and converter (`rust/prro/tests/ingress_dto_parity.rs`).
+
+**Not verified** — has never run:
+
+- against a real Maria-304 recording. Every frame here is written from the parser's layout
+  tables; the open questions are listed in the report of this slice and in
+  `session::receipt`'s `LAYOUT-OPEN` notes;
+- against the real gateway, on Windows, or `--follow` over hours;
+- a lost state file after a `NO_OPEN_SHIFT`: the operation is sent under `<key>` again, the
+  gateway answers `INBOX_REJECTED` (its stored refusal) and it is journalled as diverged — the
+  document issued under `<key>:2` before is not lost, but not paired either.

@@ -1,13 +1,15 @@
 //! Helpers for the in-process tests: a TLS 1.3-ONLY stub standing in for the test server (its
-//! own test CA, reached through `Upstream::for_tests` — the one way to point the bridge
-//! anywhere but the real name, and it exists in test builds only), the bridge on a free
-//! loopback port in front of it, and the clients. Loopback only; every wait has a deadline.
+//! own test CA, reached through `Upstream::for_tests` — a lookup of the tests' own that answers
+//! the stub's loopback address, a guard that lets it through, the stubs' ports; the one way to
+//! point the bridge anywhere but the real name, and it exists in test builds only), the bridge
+//! on free loopback ports in front of it, and the clients. Loopback only; every wait has a
+//! deadline.
 
 mod network;
 
 use std::future::Future;
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -34,7 +36,8 @@ use tokio_rustls::{TlsAcceptor, TlsConnector};
 use crate::bridge::{provider, Bridge, Config, Timeouts};
 use crate::certs::{self, Identity, CA_CERT, SERVER_CERT};
 use crate::log::Log;
-use crate::scope::{Upstream, UPSTREAM_NAME};
+use crate::resolve::{Lookup, Resolver, Timing};
+use crate::scope::{Upstream, UPSTREAM_NAME, UPSTREAM_PORT, WEB_PORT};
 
 /// The longest any single wait in a test may take before it fails.
 pub(crate) const DEADLINE: Duration = Duration::from_secs(20);
@@ -91,6 +94,11 @@ impl TestCa {
         let mut roots = RootCertStore::empty();
         roots.add(self.cert.der().clone()).unwrap();
         roots
+    }
+
+    /// The CA certificate as PEM (a root of some other program's bundle).
+    pub(crate) fn pem(&self) -> String {
+        self.cert.pem()
     }
 
     /// A server certificate for `name`.
@@ -204,9 +212,34 @@ async fn echo<S: AsyncRead + AsyncWrite + Unpin>(mut stream: S) {
     let _ = stream.shutdown().await;
 }
 
-/// The bridge, as `run` makes it, on a free loopback port in front of the stub.
+/// The tests' guard: the stub is on loopback, which the real one refuses.
+pub(crate) fn allow_all(_: IpAddr) -> Option<String> {
+    None
+}
+
+/// A lookup that always answers `ip`.
+pub(crate) fn answers(ip: IpAddr) -> Lookup {
+    Arc::new(move || Ok(vec![ip]))
+}
+
+/// An upstream of the tests: `lookup` for the name, the stubs' ports for 9443 (and 443).
+pub(crate) fn test_upstream(
+    lookup: Lookup,
+    api_port: u16,
+    web_port: Option<u16>,
+    roots: RootCertStore,
+) -> Upstream {
+    let mut ports = vec![(UPSTREAM_PORT, api_port)];
+    ports.extend(web_port.map(|port| (WEB_PORT, port)));
+    let resolver = Resolver::new(lookup, allow_all, "test lookup", Timing::default());
+    Upstream::for_tests(resolver, ports, roots)
+}
+
+/// The bridge, as `run` makes it, on free loopback ports in front of the stub(s).
 pub(crate) struct Running {
     pub addr: SocketAddr,
+    /// The 443 listener, when it was asked for and bound.
+    pub web_addr: Option<SocketAddr>,
     pub dir: TempDir,
     lines: mpsc::UnboundedReceiver<String>,
     stop: watch::Sender<bool>,
@@ -232,29 +265,47 @@ impl Running {
         roots: RootCertStore,
         timeouts: Timeouts,
     ) -> Self {
+        let upstream = test_upstream(answers(upstream.ip()), upstream.port(), None, roots);
+        Self::launch(upstream, None, timeouts).await
+    }
+
+    /// The bridge with this upstream, and the 443 listener on `web` if given.
+    pub(crate) async fn launch(
+        upstream: Upstream,
+        web: Option<SocketAddr>,
+        timeouts: Timeouts,
+    ) -> Self {
         let dir = TempDir::new("bridge");
         certs::init(dir.path()).unwrap();
         let (log, lines) = Log::capturing();
         let config = Config {
             listen: "127.0.0.1:0".parse().unwrap(),
-            upstream: Upstream::for_tests(vec![upstream], roots),
+            listen_web: web,
+            web_required: false,
+            upstream,
             identity: Identity::load(dir.path()).unwrap(),
             timeouts,
         };
         let bridge = Bridge::bind(config, Arc::new(log)).await.unwrap();
         let addr = bridge.local_addr();
+        let web_addr = bridge.web_addr();
         let (stop, stopped) = watch::channel(false);
         let task = tokio::spawn(bridge.serve(stopped));
         let mut running = Self {
             addr,
+            web_addr,
             dir,
             lines,
             stop,
             task: Some(task),
         };
-        let start = running.line_with(" start listen=").await;
+        let start = running.line_with(" start listener=9443 ").await;
         assert!(
-            start.contains(&format!("upstream={UPSTREAM_NAME}:9443 -> {upstream} ")),
+            start.contains(&format!(" listen={addr} upstream={UPSTREAM_NAME}:9443 ")),
+            "{start}"
+        );
+        assert!(
+            start.contains(" resolve=when needed (test lookup; "),
             "{start}"
         );
         running

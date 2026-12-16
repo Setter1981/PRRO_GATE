@@ -771,6 +771,81 @@ async fn the_page_shows_both_settings_and_a_change_of_one_keeps_the_other() {
     assert_eq!(second["previous"]["whole_units_only"], false);
 }
 
+/// The hint under the section says what the two settings IN FORCE do, and follows them through
+/// all four combinations as the page shows them: the default (no row), then each change re-rendered
+/// with the values just stored — the sale of excise groups not carried out (a return still with
+/// its УКТ ЗЕД code) or allowed (each such line with its code); stamps not counted (portions
+/// possible) or checked strictly (one stamp per bottle); on every register the stamp's shape and
+/// once per receipt. The other value's words are absent each time.
+#[tokio::test]
+async fn the_page_hint_says_what_the_two_settings_in_force_do() {
+    const NOT_ALLOWED: &str =
+        "Зараз: продаж товарів підакцизних податкових груп не проводиться; повернення — з кодом \
+         УКТ ЗЕД;";
+    const ALLOWED: &str = "Зараз: продаж товарів підакцизних податкових груп дозволено; кожен \
+                           такий рядок — з кодом УКТ ЗЕД;";
+    const NOT_COUNTED: &str =
+        "; кількість акцизних марок не перевіряється (продаж порціями можливий).";
+    const STRICT: &str =
+        "; акцизні марки перевіряються суворо (продаж поштучно: марка на кожну пляшку).";
+    const EVERY_REGISTER: &str =
+        "На кожній касі акцизна марка — 4 латинські літери та 6 цифр і лише один раз у чеку.";
+    let says = |body: &str, allowed: bool, whole_units_only: bool| {
+        let text = visible_text(body);
+        let (sale, not_sale) = if allowed {
+            (ALLOWED, NOT_ALLOWED)
+        } else {
+            (NOT_ALLOWED, ALLOWED)
+        };
+        let (stamps, not_stamps) = if whole_units_only {
+            (STRICT, NOT_COUNTED)
+        } else {
+            (NOT_COUNTED, STRICT)
+        };
+        assert!(
+            text.contains(sale) && !text.contains(not_sale),
+            "allowed: {allowed}: {text}"
+        );
+        assert!(
+            text.contains(stamps) && !text.contains(not_stamps),
+            "whole bottles only: {whole_units_only}: {text}"
+        );
+        assert!(text.contains(EVERY_REGISTER), "{text}");
+    };
+
+    let s = stand().await;
+    let (cookie, csrf) = sign_in(&s.router).await;
+    let page = send(
+        &s.router,
+        get(&format!("/kasa/{FN}/nalashtuvannia"), Some(&cookie)),
+    )
+    .await;
+    assert_eq!(page.status.as_u16(), 200);
+    says(&page.body, false, false);
+
+    let action = format!("/kasa/{FN}/nalashtuvannia/aktsyz");
+    for (field, value, allowed, whole_units_only) in [
+        ("allowed", "yes", true, false),
+        ("whole_bottles", "yes", true, true),
+        ("allowed", "no", false, true),
+    ] {
+        let r = send(
+            &s.router,
+            post(&action, Some(&cookie), &[("csrf", &csrf), (field, value)]),
+        )
+        .await;
+        assert_eq!(r.status.as_u16(), 200, "{}", visible_text(&r.body));
+        assert_eq!(
+            excise_sale_settings::get(s.db(), FN).await.unwrap(),
+            ExciseSaleSettings {
+                allowed,
+                whole_units_only
+            }
+        );
+        says(&r.body, allowed, whole_units_only);
+    }
+}
+
 /// `prro admin set-excise-sale --whole-bottles yes` alone keeps `allowed` as stored, and
 /// `--allowed yes` alone keeps `whole_units_only`; neither is a usage error.
 #[tokio::test]

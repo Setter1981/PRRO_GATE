@@ -1,11 +1,23 @@
-//! The listener and one task per connection: peek at the ClientHello, refuse what is out of
+//! The listeners and one task per connection: peek at the ClientHello, refuse what is out of
 //! scope, then [`Route::Pass`] (raw TCP to the test server) or [`Route::Bridge`] (TLS 1.3 to
 //! the test server, TLS 1.2 to the client, plaintext piped between them).
 //!
-//! The two decisions that matter for safety each live in ONE function: [`route`] (TLS 1.3
-//! offered → pass, anything else → bridge) and [`upstream_tls`] (the upstream leg: TLS 1.3
-//! only, the server certificate verified against the trust store for the test server's name —
-//! there is no other way the bridge builds a client config, and none that skips the check).
+//! Two listeners, both on loopback ([`Listener`]):
+//!
+//! * **9443** — the PRRO API: [`route`] decides pass or bridge.
+//! * **443** — the web cabinet, for a browser on this computer (the hosts line sends the WHOLE
+//!   name here): pass ONLY, whatever the client offers; the bridge never terminates TLS on it.
+//!   The same SNI rule. If the port cannot be bound (something else holds it), that is written
+//!   to the journal once and 9443 serves on.
+//!
+//! The two decisions that matter for safety each live in ONE function: [`route_for`] (443 →
+//! pass; 9443: TLS 1.3 offered → pass, anything else → bridge) and [`upstream_tls`] (the
+//! upstream leg: TLS 1.3 only, the server certificate verified against the trust store for the
+//! test server's name — there is no other way the bridge builds a client config, and none that
+//! skips the check).
+//!
+//! A stop ([`Bridge::serve`]): the listeners close at once; open connections get
+//! [`Timeouts::drain`] to finish by themselves; the rest are closed; then the journal says so.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -25,7 +37,7 @@ use tokio_rustls::{TlsAcceptor, TlsConnector};
 use crate::certs::{Identity, SERVER_KEY};
 use crate::hello::{self, Hello, Parsed};
 use crate::log::Log;
-use crate::scope::{self, Upstream, UPSTREAM_NAME, UPSTREAM_PORT};
+use crate::scope::{self, Upstream, UPSTREAM_NAME, UPSTREAM_PORT, WEB_PORT};
 
 /// One read: the most bytes moved at once.
 const PIPE_BUFFER: usize = 16 * 1024;
@@ -33,8 +45,8 @@ const PIPE_BUFFER: usize = 16 * 1024;
 /// same bytes until more arrive).
 const PEEK_AGAIN: Duration = Duration::from_millis(5);
 const ACCEPT_RETRY: Duration = Duration::from_millis(100);
-/// After a stop, how long the connections may take to close and log.
-const STOP_WAIT: Duration = Duration::from_secs(5);
+/// After the drain, how long the connections still open may take to close and log.
+pub const STOP_WAIT: Duration = Duration::from_secs(5);
 
 /// How long each step may take.
 #[derive(Debug, Clone, Copy)]
@@ -47,6 +59,9 @@ pub struct Timeouts {
     pub handshake: Duration,
     /// After one side ended its stream (passed on), how long the other may stay open.
     pub half_close_grace: Duration,
+    /// After a stop, how long open connections may take to finish by themselves before they
+    /// are closed.
+    pub drain: Duration,
 }
 
 impl Default for Timeouts {
@@ -56,16 +71,50 @@ impl Default for Timeouts {
             connect: Duration::from_secs(10),
             handshake: Duration::from_secs(15),
             half_close_grace: Duration::from_secs(30),
+            drain: Duration::from_secs(5),
         }
     }
 }
 
 pub struct Config {
-    /// Loopback; port 0: any free port.
+    /// The 9443 listener (pass or bridge). Loopback; port 0: any free port.
     pub listen: SocketAddr,
+    /// The 443 listener (pass only), or none.
+    pub listen_web: Option<SocketAddr>,
+    /// The 443 listener must be up or the bridge does not start: with `--manage-hosts` the
+    /// hosts line sends the WHOLE name here, so it may be in place only while BOTH listeners
+    /// are — a dead 443 would cut off the web cabinet in a browser on this computer while the
+    /// service "runs". (Without it, a taken 443 is written to the journal and 9443 serves on.)
+    pub web_required: bool,
     pub upstream: Upstream,
     pub identity: Identity,
     pub timeouts: Timeouts,
+}
+
+/// Which listener a connection came in on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Listener {
+    /// The PRRO API: pass TLS 1.3 clients, bridge the others. Upstream port 9443.
+    Api,
+    /// The web cabinet: pass only. Upstream port 443.
+    Web,
+}
+
+impl Listener {
+    /// For the journal (`listener=9443`): the role, whatever port was actually bound.
+    pub fn label(self) -> &'static str {
+        match self {
+            Listener::Api => "9443",
+            Listener::Web => "443",
+        }
+    }
+
+    pub fn upstream_port(self) -> u16 {
+        match self {
+            Listener::Api => UPSTREAM_PORT,
+            Listener::Web => WEB_PORT,
+        }
+    }
 }
 
 /// The cryptography of both legs: rustls' `ring` provider, as the gateway's.
@@ -82,13 +131,21 @@ pub enum Route {
     Bridge,
 }
 
-/// THE classification. A client that offers TLS 1.3 goes through untouched; any other is
-/// bridged.
+/// THE classification on 9443. A client that offers TLS 1.3 goes through untouched; any other
+/// is bridged.
 pub fn route(hello: &Hello) -> Route {
     if hello.offers_tls13() {
         Route::Pass
     } else {
         Route::Bridge
+    }
+}
+
+/// THE classification per listener: 443 is pass only, whatever the client offers.
+pub fn route_for(listener: Listener, hello: &Hello) -> Route {
+    match listener {
+        Listener::Api => route(hello),
+        Listener::Web => Route::Pass,
     }
 }
 
@@ -141,14 +198,18 @@ struct Shared {
     log: Arc<Log>,
 }
 
-/// A bound listener, not yet serving.
+/// The bound listeners, not yet serving.
 pub struct Bridge {
-    listener: TcpListener,
+    api: TcpListener,
+    /// `None`: not asked for, or its port could not be bound (written to the journal).
+    web: Option<TcpListener>,
     shared: Arc<Shared>,
 }
 
 impl Bridge {
-    /// Loads the server key, binds the listener, logs the start line.
+    /// Loads the server key, binds the listeners (9443 must bind; 443 may fail — the journal
+    /// says so and the bridge goes on), logs the start lines. Resolves nothing: the first
+    /// question is asked when serving starts.
     pub async fn bind(config: Config, log: Arc<Log>) -> Result<Self, String> {
         let provider = provider();
         let signing_key = provider
@@ -156,27 +217,53 @@ impl Bridge {
             .load_private_key(config.identity.key)
             .map_err(|e| format!("{SERVER_KEY}: {e}"))?;
         let certified = Arc::new(CertifiedKey::new(config.identity.chain, signing_key));
-        let listener = TcpListener::bind(config.listen)
+        let api = TcpListener::bind(config.listen)
             .await
             .map_err(|e| format!("cannot listen on {}: {e}", config.listen))?;
-        let local = listener
+        let local = api
             .local_addr()
             .map_err(|e| format!("cannot listen on {}: {e}", config.listen))?;
-        let addresses: Vec<String> = config
-            .upstream
-            .addresses()
-            .iter()
-            .map(SocketAddr::to_string)
-            .collect();
+        let timing = config.upstream.resolver().timing();
         log.line(&format!(
-            "start listen={local} upstream={UPSTREAM_NAME}:{UPSTREAM_PORT} -> {} (resolved once, \
-             at start) trusted_roots={} pid={}",
-            addresses.join(","),
+            "start listener=9443 listen={local} upstream={UPSTREAM_NAME}:{UPSTREAM_PORT} (pass \
+             TLS 1.3 clients, bridge the others) resolve=when needed ({}; an answer kept {}s) \
+             trusted_roots={} pid={}",
+            config.upstream.resolver().how(),
+            timing.fresh_for.as_secs(),
             config.upstream.roots().len(),
             std::process::id()
         ));
+        let web = match config.listen_web {
+            None => None,
+            Some(address) => match TcpListener::bind(address).await {
+                Ok(web) => {
+                    let local = web.local_addr().unwrap_or(address);
+                    log.line(&format!(
+                        "start listener=443 listen={local} upstream={UPSTREAM_NAME}:{WEB_PORT} \
+                         (pass only: the web cabinet, for a browser on this computer)"
+                    ));
+                    Some(web)
+                }
+                Err(e) if config.web_required => {
+                    return Err(format!(
+                        "cannot listen on {address} ({e}): the bridge keeps the hosts line, which \
+                         sends all of {UPSTREAM_NAME} here, so it starts only with BOTH listeners \
+                         up (another program holds port 443? netstat -ano | findstr :443)"
+                    ));
+                }
+                Err(e) => {
+                    log.line(&format!(
+                        "listener=443 not started: cannot listen on {address}: {e}. 9443 serves \
+                         on; while the hosts line is on, https://{UPSTREAM_NAME} does not open in \
+                         a browser on this computer"
+                    ));
+                    None
+                }
+            },
+        };
         Ok(Self {
-            listener,
+            api,
+            web,
             shared: Arc::new(Shared {
                 upstream: config.upstream,
                 certified,
@@ -187,54 +274,95 @@ impl Bridge {
         })
     }
 
+    /// The 9443 listener's address.
     pub fn local_addr(&self) -> SocketAddr {
-        self.listener
+        self.api
             .local_addr()
             .unwrap_or_else(|_| SocketAddr::from(([127, 0, 0, 1], 0)))
     }
 
-    /// Serves until `stop` turns true (or its sender is gone): then stops listening, closes
-    /// every connection (each logs its line, `end=stop`) and logs the stop.
+    /// The 443 listener's address, if it is listening.
+    pub fn web_addr(&self) -> Option<SocketAddr> {
+        self.web.as_ref().and_then(|web| web.local_addr().ok())
+    }
+
+    /// Serves until `stop` turns true (or its sender is gone). Then: the listeners close (no
+    /// new connection); open connections get [`Timeouts::drain`] to finish by themselves; the
+    /// rest are closed (`end=stop`), each logging its line; then the stop line.
     pub async fn serve(self, mut stop: watch::Receiver<bool>) {
-        let Self { listener, shared } = self;
+        let Self { api, web, shared } = self;
+        // The first question now, so that the journal shows the answer (or why there is none)
+        // at start rather than at the first connection.
+        let first = Arc::clone(&shared);
+        tokio::spawn(async move {
+            let _ = first.upstream.addresses(UPSTREAM_PORT, &first.log).await;
+        });
+        let (close_now, closing) = watch::channel(false);
         let mut connections = JoinSet::new();
         let mut next_id: u64 = 0;
         loop {
-            tokio::select! {
-                accepted = listener.accept() => match accepted {
-                    Ok((socket, peer)) => {
-                        next_id += 1;
-                        connections.spawn(connection(
-                            Arc::clone(&shared),
-                            socket,
-                            peer,
-                            next_id,
-                            stop.clone(),
-                        ));
-                    }
-                    Err(e) => {
-                        shared.log.line(&format!("accept failed: {e}"));
-                        tokio::time::sleep(ACCEPT_RETRY).await;
-                    }
-                },
+            let (accepted, listener) = tokio::select! {
+                accepted = api.accept() => (accepted, Listener::Api),
+                accepted = accept_if_any(web.as_ref()) => (accepted, Listener::Web),
                 () = stopped(&mut stop) => break,
+            };
+            match accepted {
+                Ok((socket, peer)) => {
+                    next_id += 1;
+                    connections.spawn(connection(
+                        Arc::clone(&shared),
+                        socket,
+                        peer,
+                        next_id,
+                        listener,
+                        closing.clone(),
+                    ));
+                }
+                Err(e) => {
+                    shared
+                        .log
+                        .line(&format!("listener={} accept failed: {e}", listener.label()));
+                    tokio::time::sleep(ACCEPT_RETRY).await;
+                }
             }
             while connections.try_join_next().is_some() {}
         }
-        drop(listener);
-        let closed = tokio::time::timeout(STOP_WAIT, async {
-            while connections.join_next().await.is_some() {}
-        })
-        .await
-        .is_ok();
+        drop(api);
+        drop(web);
+        let open = connections.len();
+        let _ = tokio::time::timeout(shared.timeouts.drain, join_all(&mut connections)).await;
+        let left = connections.len();
+        let _ = close_now.send_replace(true);
+        let closed = tokio::time::timeout(STOP_WAIT, join_all(&mut connections))
+            .await
+            .is_ok();
         shared.log.line(&format!(
-            "stopped (listener closed, connections closed: {closed})"
+            "stopped (listeners closed; open at the stop: {open}, finished by themselves: {}, \
+             closed by the stop: {left}{})",
+            open - left,
+            if closed {
+                ""
+            } else {
+                "; not all closed in time"
+            }
         ));
     }
 }
 
+async fn join_all(connections: &mut JoinSet<()>) {
+    while connections.join_next().await.is_some() {}
+}
+
+/// The next connection on `listener`, or never when there is none.
+async fn accept_if_any(listener: Option<&TcpListener>) -> std::io::Result<(TcpStream, SocketAddr)> {
+    match listener {
+        Some(listener) => listener.accept().await,
+        None => std::future::pending().await,
+    }
+}
+
 /// Resolves once a stop is asked for — or when nobody can ask any more (fail closed).
-async fn stopped(stop: &mut watch::Receiver<bool>) {
+pub async fn stopped(stop: &mut watch::Receiver<bool>) {
     let _ = stop.wait_for(|asked| *asked).await;
 }
 
@@ -272,6 +400,8 @@ enum End {
     HalfCloseTimeout,
     Stop,
     Refused(String),
+    /// DNS has given no usable address yet (no network, or only addresses of this computer).
+    NoUpstreamAddress(String),
     UpstreamUnreachable(String),
     UpstreamTls(String),
     ClientTls(String),
@@ -290,6 +420,7 @@ impl std::fmt::Display for End {
             End::HalfCloseTimeout => write!(f, "half-close-timeout"),
             End::Stop => write!(f, "stop"),
             End::Refused(why) => write!(f, "refused ({why})"),
+            End::NoUpstreamAddress(why) => write!(f, "no-upstream-address ({why})"),
             End::UpstreamUnreachable(why) => write!(f, "upstream-unreachable ({why})"),
             End::UpstreamTls(why) => write!(f, "upstream-tls-failed ({why})"),
             End::ClientTls(why) => write!(f, "client-tls-failed ({why})"),
@@ -302,6 +433,7 @@ impl std::fmt::Display for End {
 /// One connection's facts, for its line.
 struct Record {
     id: u64,
+    listener: Listener,
     peer: SocketAddr,
     mode: Mode,
     offered: Option<u16>,
@@ -328,10 +460,11 @@ impl Record {
             .map(|p| hello::protocol_text(p.as_slice()))
             .collect();
         format!(
-            "conn {} {} peer={} offered={} sni={} alpn_offered={} alpn={alpn} c2s={} s2c={} \
-             open_for={:.3}s end={end}",
+            "conn {} {} listener={} peer={} offered={} sni={} alpn_offered={} alpn={alpn} c2s={} \
+             s2c={} open_for={:.3}s end={end}",
             self.id,
             self.mode.name(),
+            self.listener.label(),
             self.peer,
             self.offered
                 .map_or_else(|| "-".to_owned(), hello::version_name),
@@ -348,17 +481,19 @@ impl Record {
     }
 }
 
-/// One connection, start to log line.
+/// One connection, start to log line. `closing` turns true when the stop's drain is over.
 async fn connection(
     shared: Arc<Shared>,
     client: TcpStream,
     peer: SocketAddr,
     id: u64,
-    mut stop: watch::Receiver<bool>,
+    listener: Listener,
+    mut closing: watch::Receiver<bool>,
 ) {
     let opened = Instant::now();
     let mut record = Record {
         id,
+        listener,
         peer,
         mode: Mode::Refused,
         offered: None,
@@ -370,7 +505,7 @@ async fn connection(
     };
     let end = tokio::select! {
         end = carry(&shared, client, &mut record) => end,
-        () = stopped(&mut stop) => End::Stop,
+        () = stopped(&mut closing) => End::Stop,
     };
     shared.log.line(&record.line(&end, opened.elapsed()));
 }
@@ -390,7 +525,7 @@ async fn carry(shared: &Shared, client: TcpStream, record: &mut Record) -> End {
             None => format!("no SNI; only {UPSTREAM_NAME} is served"),
         });
     }
-    match route(&hello) {
+    match route_for(record.listener, &hello) {
         Route::Pass => {
             record.mode = Mode::Pass;
             pass(shared, client, record).await
@@ -443,10 +578,16 @@ fn no_hello_in_time(within: Duration) -> End {
     ))
 }
 
-/// A TCP connection to the test server: its addresses in order, the first that answers.
-async fn connect_upstream(shared: &Shared) -> Result<TcpStream, String> {
+/// A TCP connection to the test server on `listener`'s upstream port: its addresses now (DNS,
+/// cached), in order, the first that answers.
+async fn connect_upstream(shared: &Shared, listener: Listener) -> Result<TcpStream, End> {
+    let addresses = shared
+        .upstream
+        .addresses(listener.upstream_port(), &shared.log)
+        .await
+        .map_err(End::NoUpstreamAddress)?;
     let mut failures = Vec::new();
-    for &address in shared.upstream.addresses() {
+    for address in addresses {
         match tokio::time::timeout(shared.timeouts.connect, TcpStream::connect(address)).await {
             Ok(Ok(stream)) => {
                 let _ = stream.set_nodelay(true);
@@ -459,13 +600,13 @@ async fn connect_upstream(shared: &Shared) -> Result<TcpStream, String> {
             )),
         }
     }
-    Err(failures.join("; "))
+    Err(End::UpstreamUnreachable(failures.join("; ")))
 }
 
 async fn pass(shared: &Shared, client: TcpStream, record: &mut Record) -> End {
-    let server = match connect_upstream(shared).await {
+    let server = match connect_upstream(shared, record.listener).await {
         Ok(server) => server,
-        Err(why) => return End::UpstreamUnreachable(why),
+        Err(end) => return end,
     };
     pipe(client, server, record, shared.timeouts.half_close_grace).await
 }
@@ -488,9 +629,9 @@ async fn bridge(
         Ok(name) => name,
         Err(e) => return End::Internal(e.to_string()),
     };
-    let tcp = match connect_upstream(shared).await {
+    let tcp = match connect_upstream(shared, record.listener).await {
         Ok(tcp) => tcp,
-        Err(why) => return End::UpstreamUnreachable(why),
+        Err(end) => return end,
     };
     let connector = TlsConnector::from(Arc::new(upstream_config));
     let server = match tokio::time::timeout(handshake, connector.connect(name, tcp)).await {
@@ -645,6 +786,25 @@ mod tests {
     }
 
     #[test]
+    fn the_web_listener_passes_whatever_is_offered() {
+        for versions in [None, Some(vec![0x0303]), Some(vec![0x0304])] {
+            let hello = hello_with(versions.clone());
+            assert_eq!(
+                route_for(Listener::Web, &hello),
+                Route::Pass,
+                "{versions:?}"
+            );
+            assert_eq!(
+                route_for(Listener::Api, &hello),
+                route(&hello),
+                "{versions:?}"
+            );
+        }
+        assert_eq!(Listener::Api.upstream_port(), 9443);
+        assert_eq!(Listener::Web.upstream_port(), 443);
+    }
+
+    #[test]
     fn the_end_reasons_read_plainly() {
         assert_eq!(
             End::ClientClosed { clean: true }.to_string(),
@@ -657,6 +817,10 @@ mod tests {
         assert_eq!(
             End::UpstreamTls("x".to_owned()).to_string(),
             "upstream-tls-failed (x)"
+        );
+        assert_eq!(
+            End::NoUpstreamAddress("network down".to_owned()).to_string(),
+            "no-upstream-address (network down)"
         );
     }
 }

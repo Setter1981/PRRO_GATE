@@ -12,8 +12,8 @@ use axum::response::{Html, IntoResponse, Response};
 
 use super::forms;
 use super::glossary::Tone;
-use super::html::{self, esc};
-use super::pages::{badge, internal_error, session, signed_in_page, to_login};
+use super::html::{self, esc, RegisterTab, Section};
+use super::pages::{badge, internal_error, session, signed_in_page, signed_in_page_in, to_login};
 use super::security::Session;
 use super::{AdminSettings, AdminUiState, AUDIT_ACTOR};
 use crate::admin_w4_z0::{self as cfg, AddFnArgs, AddTaxGroupArgs, CfgAdminError, OfflineSettings};
@@ -219,8 +219,10 @@ async fn render(
     let csrf = csrf_field(sess);
     let base = format!("/kasa/{f}/nalashtuvannia");
 
-    let mut body =
-        format!("<p><a href=\"/kasa/{f}\">← Каса {f}</a></p><h1>Налаштування каси {f}</h1>");
+    let mut body = format!(
+        "{}<h1>Налаштування каси {f}</h1>",
+        html::register_head(fiscal_number, RegisterTab::Settings)
+    );
     let status = match &outcome {
         Some(Ok(m)) => {
             body.push_str(&notice(m, Tone::Ok));
@@ -232,10 +234,6 @@ async fn render(
         }
         None => StatusCode::OK,
     };
-    body.push_str(&format!(
-        "<p class=\"pager\"><a href=\"/kasa/{f}/kasyr\">Додати касира →</a></p>"
-    ));
-
     // Offline.
     body.push_str(&format!(
         "<h2>Офлайн</h2><div class=\"card\"><form method=\"post\" action=\"{base}/oflain\" \
@@ -350,9 +348,9 @@ async fn render(
              <div><label>ПДВ, %</label><input name=\"txpr\" value=\"{tx}\"></div>\
              <div><label>Акциз / збір, %</label><input name=\"dtpr\" value=\"{dt}\"></div>\
              <div><label>Алгоритм (TXAL)</label><input name=\"txal\" inputmode=\"numeric\" value=\"{al}\"></div>\
-             <div><button type=\"submit\">Змінити</button></div></form></td><td>\
+             <div><button class=\"secondary\" type=\"submit\">Змінити</button></div></form></td><td>\
              <form method=\"post\" action=\"{base}/podatky/{n}/vydalyty\">{csrf}\
-             <button type=\"submit\">Видалити</button></form></td></tr>",
+             <button class=\"danger\" type=\"submit\">Видалити</button></form></td></tr>",
             n = t.tx_num,
             l = esc(&t.letter),
             tx = esc(&fmt_rate(t.txpr)),
@@ -389,9 +387,9 @@ async fn render(
              <form method=\"post\" action=\"{base}/oplaty/{n}\" class=\"row-form\">{csrf}\
              <div><label>Назва</label><input name=\"name\" value=\"{name}\" required></div>\
              <div><label><input type=\"checkbox\" name=\"cash\" value=\"1\"{c}> готівка</label></div>\
-             <div><button type=\"submit\">Змінити</button></div></form></td><td>\
+             <div><button class=\"secondary\" type=\"submit\">Змінити</button></div></form></td><td>\
              <form method=\"post\" action=\"{base}/oplaty/{n}/vydalyty\">{csrf}\
-             <button type=\"submit\">Видалити</button></form></td></tr>",
+             <button class=\"danger\" type=\"submit\">Видалити</button></form></td></tr>",
             n = p.pay_index,
             name = esc(&p.name),
             c = if p.iscash { " checked" } else { "" },
@@ -422,7 +420,7 @@ async fn render(
                  <form method=\"post\" action=\"{base}/prapory\" class=\"row-form\">{csrf}\
                  <input type=\"hidden\" name=\"name\" value=\"{n}\">\
                  <div><input name=\"value\" value=\"{v}\"></div>\
-                 <div><button type=\"submit\">Змінити</button></div></form></td></tr>",
+                 <div><button class=\"secondary\" type=\"submit\">Змінити</button></div></form></td></tr>",
                 n = esc(&fl.flag_name),
                 v = esc(&fl.flag_value),
             ));
@@ -1195,11 +1193,12 @@ pub(super) async fn new_register_page(
         Err(e) => return internal_error("operators", &e),
     };
     let body = format!(
-        "<p><a href=\"/\">← Усі каси</a></p><h1>Нова каса</h1>{top}{}{}",
+        "<h1>Нова каса</h1>{top}{}{}",
         register_form(sess, prefill),
         super::dps_fill::card(sess, &keys)
     );
-    let mut resp = signed_in_page(st, sess, "Нова каса", false, &body).await;
+    let mut resp =
+        signed_in_page_in(st, sess, Section::NewRegister, "Нова каса", false, &body).await;
     if !ok && resp.status() == StatusCode::OK {
         *resp.status_mut() = StatusCode::BAD_REQUEST;
     }
@@ -1315,7 +1314,7 @@ pub(super) async fn new_register_post(
                 added.push_str(&notice(&warning, Tone::Warn));
             }
             let body = format!(
-                "<p><a href=\"/\">← Усі каси</a></p><h1>Касу додано</h1>{}\
+                "<h1>Касу додано</h1>{}\
                  <div class=\"card\"><p>Каса {f} — {}.</p>{}\
                  <p>Далі додайте касира з його ключем. Щойно в каси буде касир, ключ якого \
                  відкривається, шлюз підніме її сам за кілька секунд — без перезапуску. Якщо \
@@ -1335,7 +1334,15 @@ pub(super) async fn new_register_post(
                 ),
                 listener_note(s, &fiscal_number),
             );
-            signed_in_page(&st, &sess, "Касу додано", false, &body).await
+            signed_in_page_in(
+                &st,
+                &sess,
+                Section::NewRegister,
+                "Касу додано",
+                false,
+                &body,
+            )
+            .await
         }
         Err(m) => {
             new_register_page(
@@ -1421,6 +1428,51 @@ mod tests {
         assert_eq!(
             CASH_CARRY_NO_CHOICE,
             "Оберіть, що робити із залишком готівки між змінами: переносити чи обнуляти."
+        );
+    }
+
+    /// The hint under the excise-sale section, for each of the four combinations of the two
+    /// settings in force: the sale of excise groups carried out or not (a return needs the УКТ ЗЕД
+    /// code either way), stamps counted strictly (by the piece) or not (portions possible), and
+    /// on every register the stamp's shape and once per receipt.
+    #[test]
+    fn the_excise_sale_hint_says_what_each_setting_in_force_does() {
+        let hint = |allowed: bool, whole_units_only: bool| {
+            excise_sale_hint(excise_sale_settings::ExciseSaleSettings {
+                allowed,
+                whole_units_only,
+            })
+        };
+        assert_eq!(
+            hint(false, false),
+            "Зараз: продаж товарів підакцизних податкових груп не проводиться; повернення — з \
+             кодом УКТ ЗЕД; кількість акцизних марок не перевіряється (продаж порціями можливий). \
+             На кожній касі акцизна марка — 4 латинські літери та 6 цифр і лише один раз у чеку."
+        );
+        assert_eq!(
+            hint(true, false),
+            "Зараз: продаж товарів підакцизних податкових груп дозволено; кожен такий рядок — з \
+             кодом УКТ ЗЕД; кількість акцизних марок не перевіряється (продаж порціями можливий). \
+             На кожній касі акцизна марка — 4 латинські літери та 6 цифр і лише один раз у чеку."
+        );
+        assert_eq!(
+            hint(false, true),
+            "Зараз: продаж товарів підакцизних податкових груп не проводиться; повернення — з \
+             кодом УКТ ЗЕД; акцизні марки перевіряються суворо (продаж поштучно: марка на кожну \
+             пляшку). На кожній касі акцизна марка — 4 латинські літери та 6 цифр і лише один раз \
+             у чеку."
+        );
+        assert_eq!(
+            hint(true, true),
+            "Зараз: продаж товарів підакцизних податкових груп дозволено; кожен такий рядок — з \
+             кодом УКТ ЗЕД; акцизні марки перевіряються суворо (продаж поштучно: марка на кожну \
+             пляшку). На кожній касі акцизна марка — 4 латинські літери та 6 цифр і лише один раз \
+             у чеку."
+        );
+        assert_eq!(
+            hint(false, false),
+            excise_sale_hint(excise_sale_settings::ExciseSaleSettings::DEFAULT),
+            "no row: the defaults' hint"
         );
     }
 }

@@ -12,8 +12,8 @@ use axum::http::HeaderMap;
 use axum::response::Response;
 
 use super::glossary::Tone;
-use super::html::esc;
-use super::pages::{badge, internal_error, session, signed_in_page, to_login};
+use super::html::{esc, Section};
+use super::pages::{badge, internal_error, session, signed_in_page_in, to_login};
 use super::AdminUiState;
 // An address as shown: without a `user:password@` part, should one ever be written there.
 use crate::config::shown_address;
@@ -99,7 +99,7 @@ pub(super) async fn page(State(st): State<AdminUiState>, headers: HeaderMap) -> 
              недоступні.</p></div>{}",
             super::telemetry::section(&st, &sess.csrf).await
         );
-        return signed_in_page(&st, &sess, "Шлюз", false, &body).await;
+        return signed_in_page_in(&st, &sess, Section::Gateway, "Шлюз", false, &body).await;
     };
     let cfg = &s.config;
     let registers = match fiscal_number_config::list_all(&st.inner.main).await {
@@ -335,7 +335,7 @@ pub(super) async fn page(State(st): State<AdminUiState>, headers: HeaderMap) -> 
         body.push_str(&update_block(&updates.status(), &sess.csrf, None));
     }
 
-    signed_in_page(&st, &sess, "Шлюз", false, &body).await
+    signed_in_page_in(&st, &sess, Section::Gateway, "Шлюз", false, &body).await
 }
 
 /// The self-update block: running version, staged version, state, last result, and the one
@@ -418,7 +418,7 @@ pub(super) async fn install_update(
         "<h1>Шлюз</h1>{}",
         update_block(&updates.status(), &sess.csrf, Some((tone, text)))
     );
-    signed_in_page(&st, &sess, "Шлюз", false, &body).await
+    signed_in_page_in(&st, &sess, Section::Gateway, "Шлюз", false, &body).await
 }
 
 #[cfg(test)]

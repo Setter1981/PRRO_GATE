@@ -1,5 +1,6 @@
-//! The program from outside: `init` twice, and `run` refusing bad settings before anything
-//! starts (no name is resolved, nothing listens). No network.
+//! The program from outside: `init` twice, `run` refusing bad settings before anything starts
+//! (no name is resolved, nothing listens), `trust-file add/remove` on temporary files, and the
+//! service commands' refusals off Windows. No network.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -158,9 +159,89 @@ fn run_refuses_bad_settings_before_anything_starts() {
             vec![],
             "unexpected argument --listen",
         ),
+        (
+            vec!["run", "--dir", ready, "--listen-web", "0.0.0.0:443"],
+            vec![],
+            "--listen-web 0.0.0.0:443: must be a loopback address",
+        ),
+        (
+            vec![
+                "run",
+                "--dir",
+                ready,
+                "--trust-file",
+                "x.pem",
+                "--trust-file",
+                "y.pem",
+            ],
+            vec![],
+            "--trust-file is given twice",
+        ),
         (vec!["frobnicate"], vec![], "usage:"),
         (vec![], vec![], "usage:"),
+        (
+            vec!["trust-file", "replace"],
+            vec![],
+            "expected add | remove",
+        ),
+        (
+            vec!["trust-file", "add", "--dir", ready],
+            vec![],
+            "--file FILE is required",
+        ),
+        (
+            vec!["service"],
+            vec![],
+            "service needs install | uninstall | run",
+        ),
+        (
+            vec!["service", "start"],
+            vec![],
+            "expected install | uninstall | run",
+        ),
+        (
+            vec!["service", "uninstall", "--dir", ready],
+            vec![],
+            "takes no arguments",
+        ),
+        (
+            vec!["service", "run", "--dir", ready],
+            vec![],
+            "service run needs --log FILE",
+        ),
+        (
+            vec![
+                "service",
+                "install",
+                "--dir",
+                ready,
+                "--log",
+                "elsewhere.log",
+            ],
+            vec![],
+            "must be in a folder of its own inside --dir",
+        ),
     ];
+    #[cfg(not(windows))]
+    let cases = {
+        let mut cases = cases;
+        cases.push((
+            vec!["run", "--dir", ready, "--manage-hosts"],
+            vec![],
+            "--manage-hosts: Windows only",
+        ));
+        cases.push((
+            vec!["service", "install", "--dir", ready],
+            vec![],
+            "Windows services exist only on Windows",
+        ));
+        cases.push((
+            vec!["service", "uninstall"],
+            vec![],
+            "Windows services exist only on Windows",
+        ));
+        cases
+    };
     for (args, env, expected) in cases {
         let output = bridge(&args, &env);
         assert_eq!(
@@ -180,4 +261,126 @@ fn run_refuses_bad_settings_before_anything_starts() {
             stdout(&output)
         );
     }
+}
+
+/// F1: a start that fails (here: its port is taken) takes the bridge's CA back out of the trust
+/// file it was given — what an earlier run that died left there.
+#[test]
+fn a_failed_start_takes_the_ca_back_out() {
+    let bridge_dir = TempDir::new("failed-start-bridge");
+    let other_dir = TempDir::new("failed-start-other");
+    for dir in [&bridge_dir, &other_dir] {
+        let init = bridge(&["init", "--dir", dir.text()], &[]);
+        assert_eq!(init.status.code(), Some(0), "{}", stderr(&init));
+    }
+    let bundle = other_dir.path().join("roots.pem");
+    let original = std::fs::read(other_dir.path().join("bridge-ca.pem")).unwrap();
+    std::fs::write(&bundle, &original).unwrap();
+    let file = bundle.to_str().unwrap();
+    // An earlier run put the CA in and died.
+    let added = bridge(
+        &[
+            "trust-file",
+            "add",
+            "--dir",
+            bridge_dir.text(),
+            "--file",
+            file,
+        ],
+        &[],
+    );
+    assert_eq!(added.status.code(), Some(0), "{}", stderr(&added));
+    assert_ne!(std::fs::read(&bundle).unwrap(), original);
+    // Its port is taken: this start fails.
+    let holder = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let taken = holder.local_addr().unwrap().to_string();
+    let run = bridge(
+        &[
+            "run",
+            "--dir",
+            bridge_dir.text(),
+            "--listen",
+            &taken,
+            "--trust-file",
+            file,
+        ],
+        &[],
+    );
+    assert_eq!(run.status.code(), Some(2), "{}", stderr(&run));
+    let said = stderr(&run);
+    assert!(said.contains("the start failed ("), "{said}");
+    assert!(said.contains("the bridge's CA taken out"), "{said}");
+    assert_eq!(std::fs::read(&bundle).unwrap(), original);
+    drop(holder);
+}
+
+/// `trust-file add` / `remove` by hand on another program's bundle: added once (an untouched
+/// copy kept), taken out again byte-identical; a missing file is not created.
+#[test]
+fn trust_file_add_and_remove_by_hand() {
+    let bridge_dir = TempDir::new("trust-bridge");
+    let other_dir = TempDir::new("trust-other");
+    for dir in [&bridge_dir, &other_dir] {
+        let init = bridge(&["init", "--dir", dir.text()], &[]);
+        assert_eq!(init.status.code(), Some(0), "{}", stderr(&init));
+    }
+    // Some other program's bundle: one root of its own (another CA), CRLF, no final newline.
+    let bundle = other_dir.path().join("roots.pem");
+    let other_root = std::fs::read_to_string(other_dir.path().join("bridge-ca.pem")).unwrap();
+    let original = other_root
+        .trim_end()
+        .replace("\r\n", "\n")
+        .replace('\n', "\r\n");
+    std::fs::write(&bundle, &original).unwrap();
+    let file = bundle.to_str().unwrap();
+    let dir = bridge_dir.text();
+
+    let added = bridge(&["trust-file", "add", "--dir", dir, "--file", file], &[]);
+    assert_eq!(added.status.code(), Some(0), "{}", stderr(&added));
+    assert!(
+        stdout(&added).contains(": the bridge's CA added (the untouched copy "),
+        "{}",
+        stdout(&added)
+    );
+    let with_ca = std::fs::read(&bundle).unwrap();
+    assert!(with_ca.starts_with(original.as_bytes()));
+    assert!(!with_ca.ends_with(b"\n"), "the final-newline state changed");
+
+    let again = bridge(&["trust-file", "add", "--dir", dir, "--file", file], &[]);
+    assert_eq!(again.status.code(), Some(0));
+    assert!(
+        stdout(&again).contains("already in it"),
+        "{}",
+        stdout(&again)
+    );
+    assert_eq!(std::fs::read(&bundle).unwrap(), with_ca);
+
+    let removed = bridge(&["trust-file", "remove", "--dir", dir, "--file", file], &[]);
+    assert_eq!(removed.status.code(), Some(0), "{}", stderr(&removed));
+    assert!(
+        stdout(&removed).contains("taken out; byte-identical to the untouched copy"),
+        "{}",
+        stdout(&removed)
+    );
+    assert_eq!(std::fs::read(&bundle).unwrap(), original.as_bytes());
+
+    let missing = other_dir.path().join("absent.pem");
+    let refused = bridge(
+        &[
+            "trust-file",
+            "add",
+            "--dir",
+            dir,
+            "--file",
+            missing.to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert_eq!(refused.status.code(), Some(2));
+    assert!(
+        stdout(&refused).contains("does not exist: not created"),
+        "{}",
+        stdout(&refused)
+    );
+    assert!(!missing.exists());
 }

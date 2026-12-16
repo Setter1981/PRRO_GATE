@@ -13,8 +13,8 @@ use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Redirect, Response};
 
 use super::glossary::Tone;
-use super::html::esc;
-use super::pages::{badge, internal_error, session, signed_in_page, to_login};
+use super::html::{esc, Section};
+use super::pages::{badge, internal_error, session, signed_in_page_in, to_login};
 use super::AdminUiState;
 use crate::problems::report;
 use crate::problems::{store, ProblemClass};
@@ -74,7 +74,9 @@ pub(super) async fn page(
             esc(&report::register_word(r))
         ));
     }
-    body.push_str("</select></label> <button type=\"submit\">Показати</button></form>");
+    body.push_str(
+        "</select></label> <button class=\"secondary\" type=\"submit\">Показати</button></form>",
+    );
     // "Повідомити про проблему" and the last reports.
     body.push_str(&format!(
         "<details class=\"card\"><summary>Повідомити про проблему</summary>\
@@ -106,7 +108,7 @@ pub(super) async fn page(
     }
 
     if lines.is_empty() {
-        body.push_str("<div class=\"card\"><p>Журнал проблем порожній.</p></div>");
+        body.push_str("<p class=\"empty\">Журнал проблем порожній.</p>");
     }
     let mut current: Option<ProblemClass> = None;
     for l in &lines {
@@ -127,7 +129,7 @@ pub(super) async fn page(
             format!(
                 "{} <form method=\"post\" action=\"/problemy/{}/perehlianuto\" class=\"row-form\">\
                  <input type=\"hidden\" name=\"csrf\" value=\"{}\">\
-                 <button type=\"submit\">Переглянуто</button></form>",
+                 <button class=\"secondary\" type=\"submit\">Переглянуто</button></form>",
                 badge("нове", Tone::Warn),
                 l.problem_id,
                 esc(&sess.csrf)
@@ -157,7 +159,15 @@ pub(super) async fn page(
     if current.is_some() {
         body.push_str("</tbody></table></div>");
     }
-    signed_in_page(&st, &sess, "Журнал проблем", false, &body).await
+    signed_in_page_in(
+        &st,
+        &sess,
+        Section::Problems,
+        "Журнал проблем",
+        false,
+        &body,
+    )
+    .await
 }
 
 /// `POST /problemy/:id/perehlianuto` — mark a row "переглянуто".
