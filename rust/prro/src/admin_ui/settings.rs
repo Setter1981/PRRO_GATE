@@ -655,14 +655,13 @@ pub(super) const EXCISE_SALE_EXPLANATION: &str =
      (вино без додавання спирту): з 01.01.2027 за продаж через касу, якої немає в цьому реєстрі, — \
      штраф 200 % вартості товару, щонайменше 85 мінімальних заробітних плат.";
 
-/// What «Продаж лише цілими пляшками» checks and when it is for (operator rulings 2026-12-16):
-/// sold by the piece (a shop: as many stamps as units) or sold by volume (a restaurant: the
-/// quantity is litres, one stamp per line).
+/// When «Продаж лише цілими пляшками» is for (operator rulings 2026-12-16): a SHOP that sells by
+/// the PIECE (the quantity is bottles). A venue that sells by VOLUME (a restaurant: the quantity is
+/// litres) leaves it off — there the number of bottles cannot be told from the quantity.
 pub(super) const WHOLE_BOTTLES_EXPLANATION: &str =
-    "Одна марка на пляшку: на цілу кількість (продаж поштучно — магазин) — стільки марок, скільки \
-     одиниць; на дробову (продаж на об’єм — ресторан: кількість у літрах, одна марка на рядок) — \
-     рівно одна; марка не повторюється в чеку. Залиште вимкненим там, де алкоголь наливають \
-     порціями (одна пляшка — у багатьох чеках, коктейль — дві марки).";
+    "Вмикайте для магазину, що продає поштучно (кількість = пляшки). Заклад, що продає за \
+     об’ємом (ресторан: кількість = літри), залишає вимкненим. Увімкнено: кожен рядок з \
+     акцизними марками — ціла кількість і стільки марок, скільки пляшок.";
 
 /// One yes / no radio pair of the section.
 fn yes_no(name: &str, legend: &str, on: bool) -> String {
@@ -722,11 +721,14 @@ pub(super) fn excise_sale_hint(settings: excise_sale_settings::ExciseSaleSetting
         "продаж товарів підакцизних податкових груп не проводиться; повернення — з кодом УКТ ЗЕД"
     };
     let stamps = if settings.whole_units_only {
-        "акцизні марки перевіряються суворо (одна марка на пляшку)"
+        "акцизні марки перевіряються суворо (продаж поштучно: марка на кожну пляшку)"
     } else {
         "кількість акцизних марок не перевіряється (продаж порціями можливий)"
     };
-    format!("Зараз: {sale}; {stamps}.")
+    format!(
+        "Зараз: {sale}; {stamps}. На кожній касі акцизна марка — 4 латинські літери та 6 цифр і \
+         лише один раз у чеку."
+    )
 }
 
 /// The message after the excise-sale settings were saved.

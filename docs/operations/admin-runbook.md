@@ -510,8 +510,8 @@ goods that need none**. Set it on the register's «Налаштування» pa
 ```bash
 prro admin set-excise-sale --config <cfg> --fn <FN> --allowed yes   # in the licence, or goods that need none
 prro admin set-excise-sale --config <cfg> --fn <FN> --allowed no    # not allowed (the default)
-prro admin set-excise-sale --config <cfg> --fn <FN> --whole-bottles yes   # strict: one stamp per bottle
-prro admin set-excise-sale --config <cfg> --fn <FN> --whole-bottles no    # poured by the portion (the default)
+prro admin set-excise-sale --config <cfg> --fn <FN> --whole-bottles yes   # a shop selling by the piece
+prro admin set-excise-sale --config <cfg> --fn <FN> --whole-bottles no    # by volume / by the portion (the default)
 ```
 
 At least one of `--allowed` / `--whole-bottles` is needed; the one not given keeps its stored
@@ -531,16 +531,19 @@ before anything is minted:
   group: on every register a stamp is exactly **4 Latin capital letters and 6 digits** as given
   (`ABCD123456` — the paper stamp's series and number; lower case, Cyrillic look-alikes, spaces
   inside or around and any other length are refused, nothing is corrected; the tax service does
-  not check the shape, so the gateway is the only guard) — `EXCISE_STAMP_INVALID`, and must not
-  repeat in one line (a double scan) — `EXCISE_STAMP_REPEATED`. The electronic stamp announced for
-  2027 will need its shape added when published. Alcohol is also sold by the portion (one bottle
-  poured into many receipts, a cocktail of two stamps), so the count is not asked unless the
-  register sells **by whole bottles only**: then one stamp per bottle — a line sold by the piece (a
-  shop: a whole quantity) carries as many stamps as units, a line sold by volume (a restaurant:
-  the quantity is litres, one stamp per line) exactly one (`EXCISE_STAMP_COUNT_MISMATCH`) — and no
-  stamp repeats in the receipt (`EXCISE_STAMP_REPEATED`). Whether a line needs a stamp at all is
-  not checked (beer has none). The cash console obeys the same rules. Stamps of documents already
-  issued are not judged again (printing and stored documents take any stamp).
+  not check the shape, so the gateway is the only guard) — `EXCISE_STAMP_INVALID`, and is given
+  **once per receipt** — not twice in a line, not in two lines (a stamp is scanned once: in a
+  restaurant with the first portion poured from the bottle, later portions go without one) —
+  `EXCISE_STAMP_REPEATED`. The electronic stamp announced for 2027 will need its shape added when
+  published. The count of stamps is asked only on a register that sells **by whole bottles only**
+  — a SHOP that sells by the PIECE (the quantity is bottles): then a line with stamps has a whole
+  quantity and as many stamps as units, a fractional quantity with stamps is refused
+  (`EXCISE_STAMP_COUNT_MISMATCH`). A venue that sells by VOLUME (a restaurant: the quantity is
+  litres) leaves it off: the number of bottles cannot be told from the quantity there (two 0.5 l
+  bottles are one line of 1.0 with two stamps). A line without a stamp is not judged in any mode
+  (a portion from an opened bottle; beer has none). The cash console obeys the same rules. Stamps
+  of documents already issued are not judged again (printing and stored documents take any
+  stamp).
 
 The order on one receipt: `TAX_GROUP_NOT_ALLOWED` → `EXCISE_SALE_NOT_ALLOWED` →
 `EXCISE_UKTZED_REQUIRED` → `EXCISE_STAMP_INVALID` → `EXCISE_STAMP_REPEATED` →

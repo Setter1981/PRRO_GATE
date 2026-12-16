@@ -827,9 +827,9 @@ enum AdminCmd {
         /// `yes` or `no`.
         #[arg(long)]
         allowed: Option<String>,
-        /// `yes` or `no` — sale by whole bottles only: one excise stamp per bottle (sold by the
-        /// piece: as many stamps as units; sold by volume, the quantity in litres: one per line),
-        /// and no stamp repeats in a receipt. Leave `no` where alcohol is poured by the portion.
+        /// `yes` or `no` — sale by whole bottles only, for a shop selling by the piece: every line
+        /// with excise stamps has a whole quantity and one stamp per unit. Leave `no` where goods
+        /// are sold by volume (litres) or alcohol is poured by the portion.
         #[arg(long)]
         whole_bottles: Option<String>,
     },

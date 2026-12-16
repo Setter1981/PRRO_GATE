@@ -182,20 +182,19 @@ pub enum ConvertError {
         reason: &'static str,
     },
 
-    /// The same excise stamp twice in one line (a double scan) — on every register; or twice in
-    /// one receipt on a register that sells by whole bottles only (operator ruling 2026-12-16).
-    /// Fail-closed pre-inbox: nothing is minted.
+    /// The same excise stamp twice in one receipt — in one line (a double scan) or in two lines;
+    /// every register: a stamp is scanned once (operator rulings 2026-12-16). Fail-closed
+    /// pre-inbox: nothing is minted.
     #[error("item {item_name:?}: excise stamp {stamp:?} is given twice")]
     ExciseStampRepeated { item_name: String, stamp: String },
 
-    /// On a register that sells by whole bottles only: a line with excise stamps that does not
-    /// carry one stamp per bottle — sold by the piece (a shop: as many stamps as units on a whole
-    /// quantity), or sold by volume (a restaurant: the quantity is litres, one stamp per line)
-    /// (operator rulings 2026-12-16). Fail-closed pre-inbox: nothing is minted.
+    /// On a register that sells by whole bottles only (a shop selling by the piece: the quantity
+    /// is bottles): a line with excise stamps whose quantity is not a whole number of units, or
+    /// whose number of stamps is not that number (operator rulings 2026-12-16). Fail-closed
+    /// pre-inbox: nothing is minted.
     #[error(
         "item {item_name:?}: {stamps} excise stamp(s) for a quantity of {quantity_milli} \
-         thousandths — this register sells by whole bottles only: one stamp per bottle (as many \
-         as units on a whole quantity, exactly one on a fractional one)"
+         thousandths — this register sells by whole bottles only: one stamp per whole unit"
     )]
     ExciseStampCountMismatch {
         item_name: String,
@@ -1393,19 +1392,19 @@ pub fn excise_stamp_is_well_formed(stamp: &str) -> bool {
 /// whole receipt, in this order:
 /// 1. every stamp is well formed ([`excise_stamp_is_well_formed`]) →
 ///    [`ConvertError::ExciseStampInvalid`];
-/// 2. no stamp twice in one line (a double scan) — and, by whole bottles only, none twice in the
-///    receipt → [`ConvertError::ExciseStampRepeated`];
-/// 3. by whole bottles only (`whole_units_only`), one stamp per bottle: a line whose quantity is
-///    a whole number is sold by the piece (a shop: as many stamps as units); a line whose
-///    quantity is fractional is sold by volume (a restaurant: the quantity is litres — 0.5,
-///    0.25, … — one stamp per line) and carries exactly one stamp →
-///    [`ConvertError::ExciseStampCountMismatch`].
+/// 2. a stamp is given once per receipt — not twice in one line (a double scan), not in two lines:
+///    it is scanned once, in a restaurant when the first portion is poured from the bottle, and
+///    later portions of that bottle go without a stamp → [`ConvertError::ExciseStampRepeated`];
+/// 3. by whole bottles only (`whole_units_only` — a SHOP that sells by the PIECE: the quantity
+///    is bottles): a line with stamps has a whole quantity and as many stamps as units; a
+///    fractional quantity with stamps is refused → [`ConvertError::ExciseStampCountMismatch`].
 ///
-/// Without "whole bottles only" the count is not judged: alcohol is also poured by the portion (a
-/// bar pours one bottle into many receipts — the same stamp lawfully repeats across receipts — and
-/// a cocktail is one unit with two stamps). In the reference program's recorded production
-/// receipts (mostly restaurants) every stamped line carries exactly one stamp, almost all of them
-/// on a fractional quantity — sold by volume, each bottle its own line.
+/// Without "whole bottles only" the count is not judged. A venue that sells by VOLUME (a
+/// restaurant: the quantity is litres) leaves it off: there the number of bottles cannot be told
+/// from the quantity (two 0.5 l bottles are one line of 1.0 with two stamps, three are 1.5 with
+/// three); a cocktail is one unit with two stamps. Such a venue still gets the shape check and "a
+/// stamp is given once per receipt". A line without a stamp is not judged in any mode (a portion
+/// poured from a bottle opened earlier).
 ///
 /// ONE rule for the ingress and the cash console (which builds its documents through the
 /// ingress); pure.
@@ -1421,30 +1420,23 @@ pub fn excise_stamp_refusal(goods: &[FiscalLine], whole_units_only: bool) -> Opt
             }
         }
     }
+    // A stamp is scanned once: twice in a line or anywhere in the receipt is an error.
     let mut in_receipt: HashSet<&str> = HashSet::new();
     for line in goods {
-        let mut in_line: HashSet<&str> = HashSet::new();
         for stamp in &line.excise_stamps {
-            let stamp = stamp.as_str();
-            if !in_line.insert(stamp) || (whole_units_only && in_receipt.contains(stamp)) {
+            if !in_receipt.insert(stamp.as_str()) {
                 return Some(ConvertError::ExciseStampRepeated {
                     item_name: line.name.clone(),
-                    stamp: stamp.to_string(),
+                    stamp: stamp.clone(),
                 });
             }
         }
-        in_receipt.extend(in_line);
     }
     if whole_units_only {
         for line in goods.iter().filter(|line| !line.excise_stamps.is_empty()) {
-            // A whole quantity: sold by the piece (a shop: as many stamps as units). A fractional
-            // one: sold by volume (a restaurant: the quantity is litres, one stamp per line).
-            let bottles = if line.quantity_milli % 1000 == 0 {
-                line.quantity_milli / 1000
-            } else {
-                1
-            };
-            if line.excise_stamps.len() as u64 != bottles {
+            // Sold by the piece: the quantity is bottles — whole, one stamp each.
+            let whole = line.quantity_milli % 1000 == 0;
+            if !whole || line.excise_stamps.len() as u64 != line.quantity_milli / 1000 {
                 return Some(ConvertError::ExciseStampCountMismatch {
                     item_name: line.name.clone(),
                     quantity_milli: line.quantity_milli,
@@ -2307,10 +2299,11 @@ mod tests {
         let (s1, s2, s3) = ("ABCD000001", "ABCD000002", "ABCD000003");
         // (by the portion, by whole bottles only)
         for (goods, expected) in [
-            // Whole bottles only: a fractional quantity is sold by volume — one stamp per line.
-            (vec![stamped("a bottle 0.5 l", 500, &[s1])], ("ok", "ok")),
-            (vec![stamped("a portion", 50, &[s1])], ("ok", "ok")),
-            (vec![stamped("1.5 l", 1500, &[s1])], ("ok", "ok")),
+            // Whole bottles only (a shop selling by the piece): a fractional quantity with stamps
+            // is refused, whatever their number; by the portion it is not judged.
+            (vec![stamped("a portion", 50, &[s1])], ("ok", "count")),
+            (vec![stamped("1.5 l", 1500, &[s1])], ("ok", "count")),
+            (vec![stamped("two 0.5 l", 1000, &[s1, s2])], ("ok", "count")),
             (vec![stamped("0.5 l", 500, &[s1, s2])], ("ok", "count")),
             (
                 vec![stamped("a cocktail", 1000, &[s1, s2])],
@@ -2325,9 +2318,14 @@ mod tests {
                 ("ok", "count"),
             ),
             (vec![stamped("beer", 1500, &[])], ("ok", "ok")),
+            // A stamp is given once per receipt, every register.
             (
                 vec![stamped("1", 1000, &[s1]), stamped("2", 1000, &[s1])],
-                ("ok", "repeated"),
+                ("repeated", "repeated"),
+            ),
+            (
+                vec![stamped("first portion", 50, &[s1]), stamped("next", 50, &[])],
+                ("ok", "count"),
             ),
             (
                 vec![stamped("scan", 2000, &[s1, s1])],

@@ -1785,7 +1785,7 @@ fn refusal_text(op: ConsoleOp, code: &str) -> String {
         "EXCISE_STAMP_INVALID" => "акцизна марка — 4 латинські літери та 6 цифр",
         "EXCISE_STAMP_REPEATED" => "акцизна марка повторюється",
         "EXCISE_STAMP_COUNT_MISMATCH" => {
-            "акцизних марок не стільки, скільки пляшок (на дробову кількість — одна марка)"
+            "каса продає поштучно: ціла кількість і одна акцизна марка на кожну пляшку"
         }
         "ZERO_PRICE_LINE" => "рядок із нульовою сумою",
         "IDEMPOTENCY_CONFLICT" => "цю форму вже надіслано з іншими даними — оновіть сторінку",
@@ -2076,11 +2076,10 @@ mod tests {
         }
     }
 
-    /// One excise stamp per unit (sold by the piece) — or one per line sold by volume — is the
-    /// rule of a register that sells by whole bottles only (operator rulings 2026-12-16): the
-    /// ingress's ONE rule (`convert::excise_stamp_refusal`), applied to the line this form builds;
-    /// the form itself no longer counts stamps, so a sale by the portion is possible from the
-    /// console too.
+    /// One excise stamp per unit is the rule of a register that sells by whole bottles only (a
+    /// shop selling by the piece; operator rulings 2026-12-16) — the ingress's ONE rule
+    /// (`convert::excise_stamp_refusal`), applied to the line this form builds; the form itself no
+    /// longer counts stamps, so a sale by the portion is possible from the console too.
     #[test]
     fn one_excise_stamp_per_unit() {
         use crate::runtime::ingress::convert::{excise_stamp_refusal, ConvertError};
@@ -2098,16 +2097,11 @@ mod tests {
         assert_eq!(two.excise_stamps, vec!["ABCD000001", "ABCD000002"]);
         assert!(strict(two.clone()).is_none());
         assert!(by_portion(two).is_none());
-        // A fractional quantity is sold by volume (a restaurant: litres, one stamp per line): one
-        // stamp is right either way.
-        let bottle = with("0,5", "ABCD000001");
-        assert!(strict(bottle.clone()).is_none());
-        assert!(by_portion(bottle).is_none());
         for (qty, stamps) in [
             ("2", "ABCD000001"),
             ("1,5", "ABCD000001 ABCD000002"),
             ("1", "ABCD000001 ABCD000002"),
-            ("0,05", "ABCD000001 ABCD000002"),
+            ("0,05", "ABCD000001"),
         ] {
             assert!(
                 matches!(
