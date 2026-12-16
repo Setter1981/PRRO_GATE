@@ -1022,6 +1022,128 @@ async fn keep_snapshots_bounds_the_archive_snapshots() {
     assert_eq!(snapshots(&env).len(), 1);
 }
 
+#[tokio::test]
+async fn a_snapshot_is_taken_again_only_when_the_archive_changed() {
+    let env = env();
+    main_pool(&env).await.close().await;
+    let file = history().write(&env.root, "history.gz");
+    let first = import_command(&env.config, &file, false).await;
+    assert_eq!(first.code, 0, "{:#?}", first.lines);
+    assert_eq!(snapshots(&env).len(), 1);
+    // The run's times are written as UTC seconds — the form the snapshot pass compares.
+    let pool = archive_pool(&env).await;
+    let (started, completed): (String, String) = sqlx::query_as(
+        "SELECT started_at, completed_at FROM archive_import_runs WHERE run_id = 1",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    pool.close().await;
+    for t in [&started, &completed] {
+        assert!(
+            chrono::NaiveDateTime::parse_from_str(t, "%Y-%m-%dT%H:%M:%SZ").is_ok(),
+            "{t:?} is not a UTC time in seconds"
+        );
+    }
+
+    // The same file again: the archive did not change since its snapshot.
+    let again = import_command(&env.config, &file, false).await;
+    assert_eq!(again.code, 0, "{:#?}", again.lines);
+    assert_eq!(
+        again.lines.last().map(String::as_str),
+        Some("snapshot: the newest archive snapshot is up to date"),
+        "{:#?}",
+        again.lines
+    );
+    assert_eq!(snapshots(&env).len(), 1, "no second snapshot");
+}
+
+#[tokio::test]
+async fn the_doctor_line_counts_documents_registers_and_cut_off_runs() {
+    let env = env();
+    let main = main_pool(&env).await;
+    let cfg =
+        prro::config::AppConfig::from_toml(&std::fs::read_to_string(&env.config).unwrap()).unwrap();
+    let file = history().write(&env.root, "history.gz");
+    let mut cut = ImportOptions::new(false);
+    cut.batch_size = 5;
+    cut.stop_after_batches = Some(2);
+    import(Some(&main), &env.archive, &file, &cut).await;
+    let path = env.archive.display();
+    assert_eq!(
+        doctor_line(&cfg).await,
+        format!(
+            "[OK]  archive: {path}: 10 documents of 1 register(s), schema 1; 1 import(s) cut \
+             off — run the same import again to resume"
+        )
+    );
+    run(&env, &main, &file).await;
+    assert_eq!(
+        doctor_line(&cfg).await,
+        format!("[OK]  archive: {path}: 19 documents of 1 register(s), schema 1")
+    );
+}
+
+#[tokio::test]
+async fn an_archive_in_a_directory_not_yet_made_is_created_there() {
+    let dir = tempfile::tempdir().unwrap();
+    let nested = dir.path().join("archives").join("register").join("a.db");
+    let env = env_with(&format!(
+        "[archive]\npath = \"{}\"\n",
+        nested.display().to_string().replace('\\', "/")
+    ));
+    main_pool(&env).await.close().await;
+    let file = history().write(&env.root, "history.gz");
+    let out = import_command(&env.config, &file, false).await;
+    assert_eq!(out.code, 0, "{:#?}", out.lines);
+    assert!(nested.exists(), "the archive is where it is configured");
+}
+
+#[tokio::test]
+async fn an_archive_of_a_newer_schema_is_refused() {
+    let env = env();
+    main_pool(&env).await.close().await;
+    let file = history().write(&env.root, "history.gz");
+    assert_eq!(import_command(&env.config, &file, false).await.code, 0);
+    // The archive as a newer prro left it.
+    let pool = sqlx::SqlitePool::connect(&format!("sqlite:{}", env.archive.display()))
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO _sqlx_migrations (version, description, success, checksum, \
+         execution_time) VALUES (2, 'from a newer prro', 1, X'00', 0)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    pool.close().await;
+
+    let found = find_command(
+        &env.config,
+        REGISTER,
+        Query::FiscalId("TEST-1002".into()),
+        None,
+    )
+    .await;
+    assert_eq!(found.code, 74, "{:#?}", found.lines);
+    assert!(
+        found.lines[0].contains("it is of schema 2, this program knows 1 — use a newer prro"),
+        "{:#?}",
+        found.lines
+    );
+    let other = Fixture::of(history().records[..5].to_vec()).write(&env.root, "part.gz");
+    let out = import_command(&env.config, &other, true).await;
+    assert_eq!(out.code, 74, "{:#?}", out.lines);
+    assert!(
+        out.lines
+            .last()
+            .unwrap()
+            .starts_with("result: REFUSED ARCHIVE_UNREADABLE: the archive "),
+        "{:#?}",
+        out.lines
+    );
+}
+
 // ─── The gateway is never stopped by the archive ─────────────────────────────────────────
 
 #[tokio::test]
