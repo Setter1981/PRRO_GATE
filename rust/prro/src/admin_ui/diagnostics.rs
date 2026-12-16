@@ -41,7 +41,7 @@ use crate::db::repositories::fiscal_number_config::{self, FnConfig};
 use crate::db::repositories::{operators::OperatorRow, register_views};
 use crate::doctor::live::{self, CertWindowVerdict, KeyRoleVerdict, LedgerSyncVerdict, ServerTip};
 use crate::operator_actions::Entry;
-use crate::runtime::ingress::server::{build_status, key_valid_to_in, StatusBuildError};
+use crate::runtime::ingress::server::{build_status_at, key_valid_to_in, StatusBuildError};
 use crate::services::dps_probe::{ProbeOutcome, ProbeReport, Refusal, COOLDOWN_SECONDS};
 use crate::services::time_budget::{self, OFFLINE_SESSION_MAX_SECONDS};
 use crate::transports::dps::error::DpsError;
@@ -310,7 +310,7 @@ async fn register_lines(
         .registry
         .as_ref()
         .and_then(|live| key_valid_to_in(live, f));
-    let status = match build_status(main, f, key_valid_to).await {
+    let status = match build_status_at(main, f, key_valid_to, st.inner.clock.as_ref()).await {
         Ok(s) => Some(s),
         Err(StatusBuildError::NoNodeState) => None,
         Err(StatusBuildError::Read { what, err }) => return Err(internal_error(what, &err)),

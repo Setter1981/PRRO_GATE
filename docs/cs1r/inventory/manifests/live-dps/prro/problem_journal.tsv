@@ -1,0 +1,8 @@
+live-dps	prro	prro::problem_journal	a_refusal_answered_to_the_client_is_counted_by_its_code	false
+live-dps	prro	prro::problem_journal	a_tax_service_answer_is_typed_by_its_code_and_tied_to_the_document	false
+live-dps	prro	prro::problem_journal	acknowledged_rows_stay_and_turn_new_on_a_repeat	false
+live-dps	prro	prro::problem_journal	an_audit_event_is_one_problem_and_its_repeats_count	false
+live-dps	prro	prro::problem_journal	an_unclean_stop_is_reported_at_the_next_start	false
+live-dps	prro	prro::problem_journal	the_ledger_oracle_plugs_into_its_seam	false
+live-dps	prro	prro::problem_journal	the_page_and_the_command_line_show_the_same_lines	false
+live-dps	prro	prro::problem_journal	the_watchdog_reports_once_per_onset_and_only_past_its_threshold	false
