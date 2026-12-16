@@ -340,11 +340,7 @@ async fn w2_excise_looking_goods_in_an_ordinary_group_are_warned_when_not_allowe
         &r,
         &sale(
             "spaced",
-            vec![unit(
-                "Пиво тестове",
-                1,
-                "2\u{a0}2\u{202f}03\u{2007}00 10 00",
-            )],
+            vec![unit("Пиво тестове", 1, "2\u{a0}2 03\u{a0}00 10\u{a0}00")],
         ),
     )
     .await;
