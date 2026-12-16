@@ -316,6 +316,12 @@ impl AdminUiState {
     pub fn new_register_drafts(&self) -> usize {
         self.inner.drafts.count()
     }
+
+    /// Waits until no settings change is in progress (tests: the end of a «Додати касу» whose
+    /// request was dropped — its writing task holds the settings lock to the end).
+    pub async fn settings_idle(&self) {
+        drop(self.inner.settings_gate.lock().await);
+    }
 }
 
 // ───────────────────────────── what a draft holds ─────────────────────────────
@@ -2570,13 +2576,90 @@ pub(super) async fn add_post(
         }
     };
 
+    // The writing part runs as a task of its own, which this request only waits for: a request
+    // dropped half-way (the browser gone) must not stop it between the register and its
+    // cashier, nor between the cashier and his key file.
+    let mode = new.fiscal_mode;
+    let writing = tokio::spawn(add_register_and_cashier(
+        st.clone(),
+        taken,
+        new,
+        known,
+        (cashier_inn.clone(), typed.cashier_name.clone()),
+        now,
+    ));
+    match writing.await {
+        Ok(Finished::Refused(m)) => {
+            // Nothing added; the task has put the draft back.
+            let body = review_screen(
+                &sess,
+                &id,
+                &view,
+                &key,
+                &reg,
+                Some(&typed),
+                Some(&m),
+                &[],
+                &servers,
+                now,
+            );
+            flow_page(&st, &sess, TITLE_REVIEW, &body, StatusCode::BAD_REQUEST).await
+        }
+        Ok(Finished::Added { stored, result }) => {
+            let added = Added {
+                register: &reg,
+                mode,
+                cashier_name: &typed.cashier_name,
+                cashier_inn: &cashier_inn,
+                stored,
+            };
+            added_page(&st, &sess, s, &added, &result, now).await
+        }
+        Err(e) => internal_error("«Додати касу»", &e),
+    }
+}
+
+/// What the writing part of «Додати касу» came to.
+enum Finished {
+    /// Nothing added — the draft is back in the store; why, in words.
+    Refused(String),
+    /// The register is added; what became of its cashier.
+    Added {
+        stored: bool,
+        result: Result<RegisteredKey, RegisterOperatorError>,
+    },
+}
+
+/// The writing part of «Додати касу», a task of its own ([`add_post`] waits for it): the
+/// settings lock, held to the end; the uploaded key saved into the keys folder; the register
+/// added; the cashier registered; the key file kept, or taken out again. A dropped request does
+/// not cut it off. Refused before the register is added: the draft goes back to the store; once
+/// it is added, the draft is done with (wiped when dropped).
+async fn add_register_and_cashier(
+    st: AdminUiState,
+    mut taken: Taken,
+    new: fiscal_number_config::NewFnConfig,
+    known: Option<(String, Zeroizing<Vec<u8>>)>,
+    (cashier_inn, cashier_name): (String, String),
+    now: DateTime<Utc>,
+) -> Finished {
+    macro_rules! refused {
+        ($m:expr) => {{
+            let m: String = $m;
+            st.inner.drafts.put_back(taken);
+            return Finished::Refused(m);
+        }};
+    }
+    let Some(s) = st.inner.settings.as_ref() else {
+        refused!("Налаштування шлюзу недоступні.".to_string())
+    };
     let changing = match begin_change(&st, s).await {
         Ok(c) => c,
-        Err(m) => refuse!(&m, &[]),
+        Err(m) => refused!(m),
     };
     // An uploaded key goes into the keys folder first: refused there, nothing is added. From
     // here until the cashier is registered the file is removed again on every way out — a
-    // refusal, an error, or the request dropped half-way ([`SavedUpload`]).
+    // refusal, an error, or a panic ([`SavedUpload`]).
     let saving = taken
         .chosen
         .upload()
@@ -2586,7 +2669,7 @@ pub(super) async fn add_post(
         Some(Ok(path)) => Some(SavedUpload::new(path)),
         Some(Err(m)) => {
             drop(changing);
-            refuse!(&m, &[])
+            refused!(m)
         }
     };
     let key_path = match (&saved, &known) {
@@ -2594,7 +2677,7 @@ pub(super) async fn add_post(
         (None, Some((p, _))) => p.clone(),
         (None, None) => {
             drop(changing);
-            refuse!("Ключ не обрано — поверніться до кроку «Ключ».", &[])
+            refused!("Ключ не обрано — поверніться до кроку «Ключ».".to_string())
         }
     };
     // The shared function refuses a register whose mode does not match the kind of the
@@ -2611,7 +2694,7 @@ pub(super) async fn add_post(
     {
         drop(saved);
         drop(changing);
-        refuse!(&cfg_error_text(&e), &[]);
+        refused!(cfg_error_text(&e));
     }
 
     // The register is in the gateway: the draft is done with (wiped when dropped).
@@ -2627,8 +2710,8 @@ pub(super) async fn add_post(
         s.provider.as_ref(),
         s.loader.as_ref(),
         AddOperatorInput {
-            operator_id: cashier_inn.clone(),
-            name: typed.cashier_name.clone(),
+            operator_id: cashier_inn,
+            name: cashier_name,
             key_path,
             fiscal_number: new.fiscal_number.clone(),
             password,
@@ -2642,14 +2725,7 @@ pub(super) async fn add_post(
         upload.keep();
     }
     drop(changing);
-    let added = Added {
-        register: &reg,
-        mode: new.fiscal_mode,
-        cashier_name: &typed.cashier_name,
-        cashier_inn: &cashier_inn,
-        stored,
-    };
-    added_page(&st, &sess, s, &added, &result, now).await
+    Finished::Added { stored, result }
 }
 
 /// A key file «Додати касу» has just written into the keys folder. Until [`Self::keep`] it is

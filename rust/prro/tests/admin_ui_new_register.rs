@@ -19,7 +19,7 @@ mod admin_ui_write_common;
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -35,10 +35,14 @@ use prro::crypto::{
 };
 use prro::db::repositories::operators::{self, NewOperator};
 use prro::db::{open_pool, open_secure_pool};
+use prro::runtime::bindings::{KeyLoadFailure, OperatorKeyLoader};
 use prro::runtime::coding::Coding;
 use prro::services::time_budget::Clock;
+use prro::services::write_path::stage_sign::SigningContext;
 use prro::transports::dps_cmd::NOT_SUPPORTED_IN_DEMO;
 use sqlx::SqlitePool;
+use tokio::sync::Notify;
+use tower::ServiceExt;
 use wiremock::matchers::any;
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
@@ -391,6 +395,22 @@ const TEST_WORDS: &str = "тестова — демо (127.0.0.1:19443)";
 
 /// A stand whose config's main tax-service address is `fiscal`.
 async fn stand_full(url: CommandUrl, answer: Answer, fiscal: Fiscal) -> Stand {
+    stand_loaded(
+        url,
+        answer,
+        fiscal,
+        Arc::new(prro::runtime::key_loader::JksOperatorKeyLoader),
+    )
+    .await
+}
+
+/// [`stand_full`] with `loader` as the page's key loader.
+async fn stand_loaded(
+    url: CommandUrl,
+    answer: Answer,
+    fiscal: Fiscal,
+    loader: Arc<dyn OperatorKeyLoader>,
+) -> Stand {
     let dir = tempfile::tempdir().unwrap();
     let stub = MockServer::start().await;
     Mock::given(any())
@@ -431,7 +451,7 @@ async fn stand_full(url: CommandUrl, answer: Answer, fiscal: Fiscal) -> Stand {
     let settings = AdminSettings {
         keys_dir: keys_dir.clone(),
         config: cfg,
-        loader: Arc::new(prro::runtime::key_loader::JksOperatorKeyLoader),
+        loader,
         provider: ca.clone(),
     };
     let state = AdminUiState::with_clock(
@@ -2048,4 +2068,147 @@ async fn a_register_the_service_would_not_start_with_is_refused_on_the_first_scr
         )
         .await;
     assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
+}
+
+// ── «Додати касу» whose request is dropped half-way ─────────────────────────────────────────
+
+/// The service's own key loader that, armed, parks the next load until released — the point of
+/// «Додати касу» where the register is already added and its cashier not yet
+/// (`register_operator` opens the key just before it writes the cashier) — or panics there.
+#[derive(Default)]
+struct HoldingLoader {
+    armed: AtomicBool,
+    panic_next: AtomicBool,
+    reached: Notify,
+    release: Notify,
+}
+
+#[async_trait]
+impl OperatorKeyLoader for HoldingLoader {
+    async fn load(
+        &self,
+        operator_id: &str,
+        key_path: &Path,
+        password: &[u8],
+    ) -> Result<SigningContext, KeyLoadFailure> {
+        if self.panic_next.swap(false, Ordering::SeqCst) {
+            panic!("test loader: a panic while the cashier is being added");
+        }
+        if self.armed.swap(false, Ordering::SeqCst) {
+            self.reached.notify_one();
+            self.release.notified().await;
+        }
+        prro::runtime::key_loader::JksOperatorKeyLoader
+            .load(operator_id, key_path, password)
+            .await
+    }
+}
+
+/// A new uploaded key up to the review of register 4000000011; the draft id and the final form.
+async fn up_to_the_review(s: &Stand) -> (String, Vec<(&'static str, String)>) {
+    let r = s
+        .first(
+            &[
+                ("key", "new"),
+                ("password", PASSWORD),
+                ("fiscal_mode", "prod"),
+            ],
+            Some(("kasyr.jks", &new_key())),
+        )
+        .await;
+    let d = draft_of(&r);
+    let r = s
+        .form("/nova-kasa/kasa/obraty", &d, &[("fn", "4000000011")])
+        .await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
+    let mut fields = vec![
+        ("csrf", s.csrf.clone()),
+        ("d", d.clone()),
+        ("cashier_name", HOLDER.to_string()),
+    ];
+    fields.extend(REVIEW_FIELDS.iter().map(|(k, v)| (*k, v.to_string())));
+    (d, fields)
+}
+
+/// The browser goes away while «Додати касу» is half-way — the register added, its cashier not
+/// yet — and the request is dropped there, as the server drops the request of a client that is
+/// gone (here: its task aborted where it waits). The adding still finishes: the cashier is
+/// registered, his uploaded key file stays in the keys folder, the draft is done with. (It used
+/// to be cut off there: a register without its cashier, and the key file taken out again.)
+#[tokio::test]
+async fn a_dropped_request_does_not_cut_the_adding_off_half_way() {
+    let loader = Arc::new(HoldingLoader::default());
+    let s = stand_loaded(
+        CommandUrl::Stub,
+        Answer::Objects(OBJECTS.to_string()),
+        Fiscal::Production,
+        loader.clone(),
+    )
+    .await;
+    let (_, fields) = up_to_the_review(&s).await;
+    let fields: Vec<(&str, &str)> = fields.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let request = post("/nova-kasa/perevirka", Some(&s.cookie), &fields);
+
+    loader.armed.store(true, Ordering::SeqCst);
+    let router = s.router.clone();
+    let in_flight = tokio::spawn(async move { router.oneshot(request).await });
+    loader.reached.notified().await;
+    assert!(
+        s.registers()
+            .await
+            .contains(&("4000000011".to_string(), "prod".to_string())),
+        "parked after the register was added"
+    );
+    // The client is gone: the request's future is dropped where it waits.
+    in_flight.abort();
+    match in_flight.await {
+        Err(e) => assert!(e.is_cancelled(), "{e}"),
+        Ok(_) => panic!("the request was not dropped"),
+    }
+    loader.release.notify_one();
+    s.state.settings_idle().await;
+
+    assert_eq!(
+        s.cashiers("4000000011").await.len(),
+        1,
+        "the cashier is registered"
+    );
+    assert!(
+        s.keys_dir.join("kasyr.jks").exists(),
+        "his key file stays in the keys folder"
+    );
+    assert_eq!(s.state.new_register_drafts(), 0, "the draft is done with");
+}
+
+/// A panic while the register is being added is the generic failure page — never a success.
+#[tokio::test]
+async fn a_panic_while_adding_is_the_failure_page_never_a_success() {
+    let loader = Arc::new(HoldingLoader::default());
+    let s = stand_loaded(
+        CommandUrl::Stub,
+        Answer::Objects(OBJECTS.to_string()),
+        Fiscal::Production,
+        loader.clone(),
+    )
+    .await;
+    let (_, fields) = up_to_the_review(&s).await;
+    let fields: Vec<(&str, &str)> = fields.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    loader.panic_next.store(true, Ordering::SeqCst);
+    let r = send(
+        &s.router,
+        post("/nova-kasa/perevirka", Some(&s.cookie), &fields),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::INTERNAL_SERVER_ERROR, "{}", r.body);
+    let text = visible_text(&r.body);
+    assert!(
+        text.contains("Помилка") && !text.contains("додано"),
+        "{text}"
+    );
+    s.state.settings_idle().await;
+    assert!(s.cashiers("4000000011").await.is_empty());
+    assert!(
+        !s.keys_dir.join("kasyr.jks").exists(),
+        "the uploaded key file is taken out again"
+    );
 }
