@@ -7,9 +7,11 @@ test-support	prro	prro	admin_ui::console::tests::console_keys	false
 test-support	prro	prro	admin_ui::console::tests::every_write_path_refusal_is_explained	false
 test-support	prro	prro	admin_ui::console::tests::excise_stamps_split_on_spaces_commas_semicolons_and_lines	false
 test-support	prro	prro	admin_ui::console::tests::fixed_point_parsing_never_uses_floats	false
+test-support	prro	prro	admin_ui::console::tests::folded_parts_open_only_for_their_reason	false
 test-support	prro	prro	admin_ui::console::tests::line_sum_is_the_converters_half_up	false
 test-support	prro	prro	admin_ui::console::tests::one_excise_stamp_per_unit	false
 test-support	prro	prro	admin_ui::console::tests::service_cash_by_another_cashier_is_told_in_its_own_words	false
 test-support	prro	prro	admin_ui::console::tests::shift_open_elsewhere_names_the_other_register	false
 test-support	prro	prro	admin_ui::console::tests::side_operations_have_outline_buttons	false
+test-support	prro	prro	admin_ui::console::tests::the_shift_form_has_one_cashier_and_a_key_per_button	false
 test-support	prro	prro	admin_ui::console::tests::uktzed_is_four_to_ten_digits	false
