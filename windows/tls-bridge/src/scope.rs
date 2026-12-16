@@ -1,19 +1,28 @@
-//! The hard scope: the tax service's TEST server and nothing else. The name and the port are
-//! constants; there is no flag, config key or environment variable for either. The production
-//! server (another name) is refused by construction: a ClientHello must name the test server,
-//! and the upstream leg connects to the test server's address and checks its certificate for
-//! the test server's name.
+//! The hard scope: the tax service's TEST server and nothing else. The name and the ports are
+//! constants; there is no flag, config key or environment variable for any of them. The
+//! production server (another name) is refused by construction: a ClientHello must name the test
+//! server, and the upstream leg connects to the addresses DNS gives for the test server's name
+//! and (in `bridge` mode) checks its certificate for that name.
 
-use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
+use std::net::SocketAddr;
 use std::sync::Arc;
 
 use rustls::RootCertStore;
 
+use crate::log::Log;
+use crate::resolve::Resolver;
+
 /// The tax service's TEST server — the only upstream.
 pub const UPSTREAM_NAME: &str = "cabinet.tax.gov.ua";
+/// Its PRRO API (TLS 1.3 only): the port the cash-register programs use.
 pub const UPSTREAM_PORT: u16 = 9443;
+/// Its web cabinet (`https://cabinet.tax.gov.ua`): passed through untouched for a browser on
+/// this computer, which the hosts line would otherwise cut off.
+pub const WEB_PORT: u16 = 443;
 /// Where the clients connect once `hosts` sends the test server's name to this computer.
 pub const DEFAULT_LISTEN: &str = "127.0.0.1:9443";
+/// Where a browser on this computer connects for the web cabinet.
+pub const DEFAULT_LISTEN_WEB: &str = "127.0.0.1:443";
 /// Environment variables with which the trust-store loader would read roots from a file or a
 /// folder instead of the computer's store. Refused at start: the upstream leg trusts this
 /// computer's store, nothing else.
@@ -24,8 +33,8 @@ pub fn name_is_in_scope(server_name: Option<&str>) -> bool {
     server_name.is_some_and(|name| name.eq_ignore_ascii_case(UPSTREAM_NAME))
 }
 
-/// `--listen`: a literal `IP:PORT` on a loopback address, nothing else — the bridge must not be
-/// reachable from another computer (as windows/link-relay).
+/// `--listen`, `--listen-web`: a literal `IP:PORT` on a loopback address, nothing else — the
+/// bridge must not be reachable from another computer (as windows/link-relay).
 pub fn loopback_address(flag: &str, text: &str) -> Result<SocketAddr, String> {
     let address: SocketAddr = text
         .parse()
@@ -37,48 +46,6 @@ pub fn loopback_address(flag: &str, text: &str) -> Result<SocketAddr, String> {
         ));
     }
     Ok(address)
-}
-
-/// A loopback address, the unspecified address (which reaches this computer too), or either
-/// written as an IPv4-mapped IPv6 address.
-pub fn is_loopback_like(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => v4.is_loopback() || v4.is_unspecified(),
-        IpAddr::V6(v6) => {
-            v6.is_loopback()
-                || v6.is_unspecified()
-                || v6
-                    .to_ipv4_mapped()
-                    .is_some_and(|v4| v4.is_loopback() || v4.is_unspecified())
-        }
-    }
-}
-
-/// The test server's addresses, resolved ONCE, now — before the `hosts` line sends the name to
-/// this computer (the approach of windows/link-relay).
-pub fn resolve_upstream() -> Result<Vec<SocketAddr>, String> {
-    let addresses: Vec<SocketAddr> = (UPSTREAM_NAME, UPSTREAM_PORT)
-        .to_socket_addrs()
-        .map_err(|e| format!("{UPSTREAM_NAME}: cannot resolve: {e}"))?
-        .collect();
-    not_this_computer(addresses)
-}
-
-/// Refused when any address reaches this computer: the `hosts` file already sends the name
-/// here and the bridge would connect to itself.
-pub fn not_this_computer(addresses: Vec<SocketAddr>) -> Result<Vec<SocketAddr>, String> {
-    if addresses.is_empty() {
-        return Err(format!("{UPSTREAM_NAME} resolves to no address"));
-    }
-    if let Some(local) = addresses.iter().find(|a| is_loopback_like(a.ip())) {
-        return Err(format!(
-            "{UPSTREAM_NAME} resolves to {local}, an address of THIS computer: the hosts file \
-             already sends the name here and the bridge would connect to itself. Take the hosts \
-             line out (relay-hosts-off.cmd), start the bridge, then put it back \
-             (relay-hosts-on.cmd)"
-        ));
-    }
-    Ok(addresses)
 }
 
 /// Refuses to start when a trust-store override is set (`lookup` is the environment).
@@ -98,19 +65,22 @@ pub fn refuse_trust_overrides(
 }
 
 /// Where the upstream leg goes and what it trusts. Outside the tests there is ONE way to make
-/// it, [`Upstream::real`]: the constant name, resolved now, and this computer's trust store.
+/// it, [`Upstream::real`]: the constant name, resolved when needed ([`Resolver::real`]), and
+/// this computer's trust store.
 pub struct Upstream {
-    addresses: Vec<SocketAddr>,
+    resolver: Resolver,
     roots: Arc<RootCertStore>,
+    /// Test builds only: the stubs' ports in place of 9443 / 443.
+    #[cfg(test)]
+    ports: Vec<(u16, u16)>,
 }
 
 impl Upstream {
-    /// The test server: [`UPSTREAM_NAME`]:[`UPSTREAM_PORT`] resolved once, now (refused if it
-    /// resolves to this computer), and the roots of this computer's trust store (refused if
-    /// none, or if [`TRUST_OVERRIDES`] would replace them).
+    /// The test server: [`UPSTREAM_NAME`], resolved when a connection needs it (nothing is
+    /// resolved here — the bridge starts without a network), and the roots of this computer's
+    /// trust store (refused if none, or if [`TRUST_OVERRIDES`] would replace them).
     pub fn real() -> Result<Self, String> {
         refuse_trust_overrides(std::env::var_os)?;
-        let addresses = resolve_upstream()?;
         let found = rustls_native_certs::load_native_certs();
         let mut roots = RootCertStore::empty();
         let (added, _unparsable) = roots.add_parsable_certificates(found.certs);
@@ -126,23 +96,50 @@ impl Upstream {
             ));
         }
         Ok(Self {
-            addresses,
+            resolver: Resolver::real(),
             roots: Arc::new(roots),
+            #[cfg(test)]
+            ports: Vec::new(),
         })
     }
 
-    /// The loopback stub of the tests: its address and its test CA. Test builds only — the
+    /// The tests' upstream: a resolver of their own (a lookup that answers the stub's loopback
+    /// address, a guard that lets it through) and the stubs' ports. Test builds only — the
     /// shipped program cannot point the bridge anywhere else.
     #[cfg(test)]
-    pub(crate) fn for_tests(addresses: Vec<SocketAddr>, roots: RootCertStore) -> Self {
+    pub(crate) fn for_tests(
+        resolver: Resolver,
+        ports: Vec<(u16, u16)>,
+        roots: RootCertStore,
+    ) -> Self {
         Self {
-            addresses,
+            resolver,
             roots: Arc::new(roots),
+            ports,
         }
     }
 
-    pub fn addresses(&self) -> &[SocketAddr] {
-        &self.addresses
+    /// The addresses to connect to for `port` ([`UPSTREAM_PORT`] or [`WEB_PORT`]), in order;
+    /// an error (the reason) when there is none.
+    pub async fn addresses(&self, port: u16, log: &Log) -> Result<Vec<SocketAddr>, String> {
+        let port = self.port(port);
+        let ips = self.resolver.addresses(log).await?;
+        Ok(ips
+            .into_iter()
+            .map(|ip| SocketAddr::new(ip, port))
+            .collect())
+    }
+
+    fn port(&self, asked: u16) -> u16 {
+        #[cfg(test)]
+        if let Some(&(_, stub)) = self.ports.iter().find(|(port, _)| *port == asked) {
+            return stub;
+        }
+        asked
+    }
+
+    pub fn resolver(&self) -> &Resolver {
+        &self.resolver
     }
 
     pub fn roots(&self) -> &Arc<RootCertStore> {
@@ -158,6 +155,7 @@ mod tests {
     fn the_upstream_is_the_test_server_by_construction() {
         assert_eq!(UPSTREAM_NAME, "cabinet.tax.gov.ua");
         assert_eq!(UPSTREAM_PORT, 9443);
+        assert_eq!(WEB_PORT, 443);
         assert!(name_is_in_scope(Some("cabinet.tax.gov.ua")));
         assert!(name_is_in_scope(Some("CABINET.Tax.Gov.UA")));
         for other in [
@@ -174,27 +172,10 @@ mod tests {
     }
 
     #[test]
-    fn an_upstream_on_this_computer_is_refused() {
-        for local in [
-            "127.0.0.1:9443",
-            "[::1]:9443",
-            "0.0.0.0:9443",
-            "[::ffff:127.0.0.1]:9443",
-        ] {
-            let address: SocketAddr = local.parse().unwrap();
-            let refusal =
-                not_this_computer(vec!["192.0.2.7:9443".parse().unwrap(), address]).unwrap_err();
-            assert!(refusal.contains("THIS computer"), "{local}: {refusal}");
-        }
-        assert!(not_this_computer(Vec::new()).is_err());
-        let remote: SocketAddr = "192.0.2.7:9443".parse().unwrap();
-        assert_eq!(not_this_computer(vec![remote]).unwrap(), [remote]);
-    }
-
-    #[test]
     fn listen_must_be_loopback() {
         assert!(loopback_address("--listen", "127.0.0.1:9443").is_ok());
         assert!(loopback_address("--listen", "[::1]:9443").is_ok());
+        assert!(loopback_address("--listen-web", "127.0.0.1:443").is_ok());
         for (bad, why) in [
             ("0.0.0.0:9443", "loopback"),
             ("192.168.1.10:9443", "loopback"),
