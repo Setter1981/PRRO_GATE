@@ -674,8 +674,8 @@ fn open_new(
 ) -> Result<(ChosenKey, Option<SigningSession>), String> {
     let (file, session) = match upload {
         Some(p) => {
-            let name = upload_name(p.filename.as_deref().unwrap_or_default())
-                .map_err(str::to_string)?;
+            let name =
+                upload_name(p.filename.as_deref().unwrap_or_default()).map_err(str::to_string)?;
             if p.data.len() > MAX_KEY_BYTES {
                 return Err(format!(
                     "Файл ключа завеликий: ключ займає кілька кілобайтів, а прийнято не більше {} \
@@ -706,7 +706,8 @@ fn open_new(
             )
         }
         None => {
-            let data = Zeroizing::new(std::fs::read(key_path).map_err(|_| file_not_found(key_path))?);
+            let data =
+                Zeroizing::new(std::fs::read(key_path).map_err(|_| file_not_found(key_path))?);
             let session = open_in_memory(FsPath::new(key_path), &data, &password)?;
             (NewKeyFile::Path(key_path.to_string()), session)
         }
@@ -878,13 +879,13 @@ fn ask_with_draft(
     now: DateTime<Utc>,
     keys_dir: &FsPath,
 ) -> Result<Result<AskWith, String>, Lost> {
-    st.inner
-        .drafts
-        .with(id, owner, now, |c| match c.key.as_ref().map(|k| &k.source) {
+    st.inner.drafts.with(id, owner, now, |c| {
+        match c.key.as_ref().map(|k| &k.source) {
             Some(KeySource::Known(r)) => Ok(AskWith::Known(r.row_id)),
             Some(KeySource::New { .. }) => c.new_key_session(keys_dir).map(AskWith::New),
             None => Err("Оберіть ключ касира.".to_string()),
-        })
+        }
+    })
 }
 
 async fn in_gateway(st: &AdminUiState, fiscal_number: &str) -> Result<bool, String> {
@@ -1555,7 +1556,11 @@ impl ManualForm {
     }
 
     fn typed(form: &HashMap<String, String>) -> Self {
-        let field = |k: &str| form.get(k).map(|v| v.trim().to_string()).unwrap_or_default();
+        let field = |k: &str| {
+            form.get(k)
+                .map(|v| v.trim().to_string())
+                .unwrap_or_default()
+        };
         Self {
             fiscal_number: field(F_FN),
             tax_number: field(F_TAX),
@@ -1625,8 +1630,7 @@ fn matches_search(r: &DpsRegister, search: &str) -> bool {
     let q = search.trim().to_lowercase();
     q.is_empty()
         || r.fiscal_number.contains(&q)
-        || r
-            .address
+        || r.address
             .as_deref()
             .is_some_and(|a| a.to_lowercase().contains(&q))
 }
@@ -1806,7 +1810,13 @@ fn register_screen(
         Some((f, r, m)) => (f, Some(r), m),
         None => (&prefill, None, &[][..]),
     };
-    out.push_str(&manual_html(&hidden, form, refusal, missing, manual_primary));
+    out.push_str(&manual_html(
+        &hidden,
+        form,
+        refusal,
+        missing,
+        manual_primary,
+    ));
     out
 }
 
@@ -1927,7 +1937,9 @@ pub(super) async fn pick_post(
         };
         let list = ask(&st, s, with, mode).await.map_err(|f| match f {
             AskFailure::Forbidden(m) | AskFailure::NoAnswer(m) => m,
-            AskFailure::NoRegisters(_) => "ДПС тепер не називає жодної каси для цього ключа.".to_string(),
+            AskFailure::NoRegisters(_) => {
+                "ДПС тепер не називає жодної каси для цього ключа.".to_string()
+            }
         })?;
         let register = list
             .into_iter()
@@ -2061,7 +2073,11 @@ struct ReviewForm {
 
 impl ReviewForm {
     fn typed(form: &HashMap<String, String>) -> Self {
-        let field = |k: &str| form.get(k).map(|v| v.trim().to_string()).unwrap_or_default();
+        let field = |k: &str| {
+            form.get(k)
+                .map(|v| v.trim().to_string())
+                .unwrap_or_default()
+        };
         Self {
             mode: form
                 .get(F_MODE)
@@ -2323,11 +2339,13 @@ pub(super) async fn add_post(
         refuse!(&missing_sentence(&missing), &missing);
     }
     let get = |k: &str| form.get(k).map(String::as_str);
-    let min = match forms::int(get("min_offline_codes"), "Мінімум вільних офлайн-кодів") {
+    let min = match forms::int(get("min_offline_codes"), "Мінімум вільних офлайн-кодів")
+    {
         Ok(v) => v.unwrap_or(0),
         Err(m) => refuse!(&m, &[]),
     };
-    let max = match forms::int(get("max_offline_codes"), "Скільки кодів просити") {
+    let max = match forms::int(get("max_offline_codes"), "Скільки кодів просити")
+    {
         Ok(v) => v.unwrap_or(0),
         Err(m) => refuse!(&m, &[]),
     };
@@ -2583,7 +2601,11 @@ mod tests {
             s.with(&id, A, edge + Duration::seconds(1), |_| ()),
             Err(Lost)
         );
-        assert_eq!(s.with(&id, A, t0(), |_| ()), Err(Lost), "dropped, not hidden");
+        assert_eq!(
+            s.with(&id, A, t0(), |_| ()),
+            Err(Lost),
+            "dropped, not hidden"
+        );
         assert!(alive(t0(), edge) && !alive(t0(), edge + Duration::seconds(1)));
     }
 
@@ -2593,7 +2615,10 @@ mod tests {
     fn a_draft_is_its_sessions_only() {
         let s = store();
         let id = s.create(A, t0(), Chosen::default());
-        assert_eq!(s.with(&id, B, t0(), |c| c.mode = Some(FiscalMode::Prod)), Err(Lost));
+        assert_eq!(
+            s.with(&id, B, t0(), |c| c.mode = Some(FiscalMode::Prod)),
+            Err(Lost)
+        );
         assert!(s.take(&id, B, t0()).is_err());
         assert_eq!(s.with(&id, A, t0(), |c| c.mode), Ok(None));
         assert_eq!(s.with("0".repeat(64).as_str(), A, t0(), |_| ()), Err(Lost));
@@ -2720,7 +2745,11 @@ mod tests {
             valid_to: Some(t0() + Duration::days(10)),
             ..KeyShown::default()
         };
-        assert_eq!(validity_refusal(&shown, t0()), None, "from its first second");
+        assert_eq!(
+            validity_refusal(&shown, t0()),
+            None,
+            "from its first second"
+        );
         assert_eq!(
             validity_refusal(&shown, t0() + Duration::days(10) - Duration::seconds(1)),
             None
@@ -2728,7 +2757,10 @@ mod tests {
         let expired = validity_refusal(&shown, t0() + Duration::days(10)).unwrap();
         assert!(expired.contains("закінчився 11.12.2026"), "{expired}");
         let early = validity_refusal(&shown, t0() - Duration::seconds(1)).unwrap();
-        assert!(early.contains("ще не діє") && early.contains("01.12.2026"), "{early}");
+        assert!(
+            early.contains("ще не діє") && early.contains("01.12.2026"),
+            "{early}"
+        );
         assert_eq!(validity_refusal(&KeyShown::default(), t0()), None);
     }
 
@@ -2740,7 +2772,10 @@ mod tests {
         assert!(bar.contains("<a href=\"/nova-kasa/klyuch?d=abc\"><b>1</b> Ключ</a>"));
         assert!(bar.contains("<a href=\"/nova-kasa/perevirka?d=abc\"><b>3</b> Перевірка</a>"));
         let bar = step_bar(2, Some("abc"), 2);
-        assert!(bar.contains("<li><span><b>3</b> Перевірка</span></li>"), "{bar}");
+        assert!(
+            bar.contains("<li><span><b>3</b> Перевірка</span></li>"),
+            "{bar}"
+        );
         let bar = step_bar(1, None, 3);
         assert!(!bar.contains("<a "), "no draft, no links: {bar}");
     }
@@ -2809,8 +2844,14 @@ mod tests {
         let picked = ChosenRegister::picked(r);
         assert_eq!(picked.preselected_mode(), Some(FiscalMode::Test));
         let fields = picked.warning_fields();
-        assert_eq!(fields.get(dps_fill::FROM_DPS_FIELD).map(String::as_str), Some("1"));
-        assert_eq!(fields.get(dps_fill::TESTING_FIELD).map(String::as_str), Some("1"));
+        assert_eq!(
+            fields.get(dps_fill::FROM_DPS_FIELD).map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(
+            fields.get(dps_fill::TESTING_FIELD).map(String::as_str),
+            Some("1")
+        );
         let typed = ChosenRegister {
             dps_testing: Some(true),
             ..ChosenRegister::default()
