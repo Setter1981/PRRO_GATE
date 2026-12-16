@@ -1474,7 +1474,7 @@ pub fn uktzed_heading(code: Option<&str>) -> Option<String> {
         .filter(|c| !c.is_whitespace())
         .take(4)
         .collect();
-    (heading.len() == 4).then_some(heading)
+    (heading.len() == 4 && heading.bytes().all(|b| b.is_ascii_digit())).then_some(heading)
 }
 
 /// The three excise WARNINGS of a SALE (operator decision 2026-12-16 — "the product must protect
@@ -1558,10 +1558,10 @@ pub fn excise_warnings(
         {
             kinds.push(ExciseWarningKind::SpiritsWithoutStamp);
         }
-        if !settings.allowed && !in_excise_group && looks_excisable {
+        if !settings.allowed && looks_excisable {
             kinds.push(ExciseWarningKind::ExciseLookingInOrdinaryGroup);
         }
-        if in_excise_group && has_uktzed(line) {
+        if in_excise_group && has_uktzed(line) && !looks_excisable {
             kinds.push(ExciseWarningKind::OrdinaryLookingInExciseGroup);
         }
         for kind in kinds {
@@ -1618,7 +1618,7 @@ pub async fn excise_warnings_of(
                     .await
                     .map_err(|e| ConvertError::TaxTableRead(e.to_string()))?;
                 slot.insert(
-                    row.is_some_and(|group| Levy::of_table_rate(group.dtpr) == Some(Levy::Excise)),
+                    row.is_some_and(|group| Levy::of_table_rate(group.dtpr) != Some(Levy::Excise)),
                 );
             }
             if excise_groups.get(&tax_group) == Some(&true) {
