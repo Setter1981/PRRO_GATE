@@ -189,7 +189,7 @@ async fn the_update_block_shows_what_the_controller_knows() {
         BLOCK.to_string(),
         format!("Працює версія {RUNNING_VERSION}"),
         "Оновлення увімкнені ні".into(),
-        "Ключ випуску вбудовано ні".into(),
+        "Ключ випуску вбудовано так".into(),
         "Завантажена версія —".into(),
         "Стан останнього оновлення —".into(),
         "Чим завершилось —".into(),
@@ -405,7 +405,7 @@ async fn the_install_button_goes_through_the_same_decision_as_the_command_line()
 /// it — is not on the page.
 #[tokio::test]
 async fn the_update_block_is_escaped_and_carries_no_secret() {
-    let st = stand(
+    let st = stand_with(
         true,
         UpdatesCfg {
             enabled: true,
@@ -414,9 +414,11 @@ async fn the_update_block_is_escaped_and_carries_no_secret() {
             )),
             ..UpdatesCfg::default()
         },
+        // A build without a release key (the production list holds one from 2026-12-16).
+        Trust::for_test(vec![], "0.0.1".parse().unwrap(), "t"),
     )
     .await;
-    // No release key in this build: the check refuses before any network.
+    // No release key in this controller's trust: the check refuses before any network.
     assert!(st.updates.check().await.is_err());
     state_file(
         &st.updates,
