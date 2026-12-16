@@ -583,7 +583,8 @@ mod tests {
             );
             let short = explain(Source::Audit, event, "");
             assert!(
-                short.contains("рядок з кодом УКТ ЗЕД без чотирьох цифр") && !short.contains("«код"),
+                short.contains("рядок з кодом УКТ ЗЕД без чотирьох цифр")
+                    && !short.contains("«код"),
                 "{short}"
             );
         }
