@@ -202,7 +202,11 @@ async fn ledger(s: &Stand) -> (i64, i64, i64) {
             "SELECT COUNT(*) FROM fiscal_documents WHERE fiscal_number = ?",
         )
         .await,
-        scalar(s, "SELECT COUNT(*) FROM ingress_inbox WHERE fiscal_number = ?").await,
+        scalar(
+            s,
+            "SELECT COUNT(*) FROM ingress_inbox WHERE fiscal_number = ?",
+        )
+        .await,
         scalar(s, "SELECT next_lnd FROM node_state WHERE fiscal_number = ?").await,
     )
 }
@@ -327,7 +331,11 @@ async fn a_return_needs_the_code_but_not_the_permission() {
     let r = ingress(&s);
     open_shift(&r).await;
 
-    post_ok(&r, &take_back("ret-1", vec![line("Пиво", 5, 0, Some(CODE))])).await;
+    post_ok(
+        &r,
+        &take_back("ret-1", vec![line("Пиво", 5, 0, Some(CODE))]),
+    )
+    .await;
     assert_eq!(returns(&s).await, 1);
 
     let before = ledger(&s).await;
@@ -486,7 +494,9 @@ async fn the_settings_page_shows_and_changes_the_setting_and_audits_it() {
     )
     .await;
     assert_eq!(page.status.as_u16(), 200);
-    assert!(page.body.contains("<legend>Продаж підакцизних товарів дозволено</legend>"));
+    assert!(page
+        .body
+        .contains("<legend>Продаж підакцизних товарів дозволено</legend>"));
     assert!(
         page.body.contains("name=\"allowed\" value=\"no\" checked>"),
         "no row: «ні» is in force"
@@ -504,7 +514,11 @@ async fn the_settings_page_shows_and_changes_the_setting_and_audits_it() {
     let action = format!("/kasa/{FN}/nalashtuvannia/aktsyz");
     let r = send(
         &s.router,
-        post(&action, Some(&cookie), &[("csrf", &csrf), ("allowed", "yes")]),
+        post(
+            &action,
+            Some(&cookie),
+            &[("csrf", &csrf), ("allowed", "yes")],
+        ),
     )
     .await;
     assert_eq!(r.status.as_u16(), 200, "{}", visible_text(&r.body));
@@ -532,7 +546,11 @@ async fn the_settings_page_shows_and_changes_the_setting_and_audits_it() {
 
     let r = send(
         &s.router,
-        post(&action, Some(&cookie), &[("csrf", &csrf), ("allowed", "no")]),
+        post(
+            &action,
+            Some(&cookie),
+            &[("csrf", &csrf), ("allowed", "no")],
+        ),
     )
     .await;
     assert_eq!(r.status.as_u16(), 200);

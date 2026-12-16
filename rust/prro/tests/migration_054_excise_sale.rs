@@ -79,7 +79,11 @@ async fn upgrade_from_052_leaves_an_existing_register_not_allowed_to_sell_excisa
         .bind(allowed)
         .execute(&pool)
         .await;
-        assert_eq!(r.is_ok(), ok, "excise_sale_settings.allowed {allowed}: {r:?}");
+        assert_eq!(
+            r.is_ok(),
+            ok,
+            "excise_sale_settings.allowed {allowed}: {r:?}"
+        );
     }
     assert_eq!(
         excise_sale_settings::get_stored(&pool, FN).await.unwrap(),

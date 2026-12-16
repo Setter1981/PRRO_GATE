@@ -1271,25 +1271,25 @@ async fn refuse_excise_not_allowed_or_without_code(
         return Ok(());
     };
     let read = |e: sqlx::Error| ConvertError::ExciseCheckRead(e.to_string());
-    let refusal = if cmd.command_type == CommandType::Sell
+    // 1. A sale needs the register's permission; a return does not.
+    let not_allowed = cmd.command_type == CommandType::Sell
         && !excise_sale_settings::get(main_pool, fiscal_number)
             .await
-            .map_err(read)?
-    {
+            .map_err(read)?;
+    let refusal = if not_allowed {
         Some(ConvertError::ExciseSaleNotAllowed {
             item_name: first_line.name.clone(),
             tax_group: *first_group,
             letter: first_letter.clone(),
         })
     } else {
-        excisable
-            .iter()
-            .find(|(line, ..)| !has_uktzed(line))
-            .map(|(line, tax_group, letter)| ConvertError::ExciseUktzedRequired {
-                item_name: line.name.clone(),
-                tax_group: *tax_group,
-                letter: letter.clone(),
-            })
+        // 2. Every excisable line, of a sale or of a return, needs its УКТ ЗЕД code.
+        let missing = excisable.iter().find(|(line, ..)| !has_uktzed(line));
+        missing.map(|(line, tax_group, letter)| ConvertError::ExciseUktzedRequired {
+            item_name: line.name.clone(),
+            tax_group: *tax_group,
+            letter: letter.clone(),
+        })
     };
     let Some(refused) = refusal else {
         return Ok(());
