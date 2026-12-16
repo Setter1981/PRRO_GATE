@@ -6265,6 +6265,13 @@ async fn paid_receipt_checks(
             panic!("paid receipts: the drawer after {op:?}: {}", d.0);
         }
     }
+    check_z_forms(ctx, model, &format!("{op:?}"), lnd_from).await;
+}
+
+/// Paid receipts, check 3 of [`paid_receipt_checks`] — every Z minted from `lnd_from` on carries
+/// exactly the payment forms the model aggregated from its own receipts. Also run for the Z a
+/// released `ZBy` mints (`ext_step`): a slice-3 step, which `harness_step` never reaches.
+async fn check_z_forms(ctx: &interp::FuzzCtx, model: &RefModel, what: &str, lnd_from: i64) {
     for (lnd, predicted) in model.z_forms_predicted.range(lnd_from..) {
         let payload: Option<String> = sqlx::query_scalar(
             "SELECT payload_json FROM fiscal_documents \
@@ -6298,7 +6305,7 @@ async fn paid_receipt_checks(
         want.sort();
         assert_eq!(
             real_forms, want,
-            "paid receipts: the Z at lnd {lnd} minted by {op:?} carries payment forms (left) \
+            "paid receipts: the Z at lnd {lnd} minted by {what} carries payment forms (left) \
              other than the model aggregated from its receipts (right) — (type_code, name, in, \
              out), net of change"
         );
@@ -6407,7 +6414,13 @@ async fn ext_step(
                      SHIFT_RELEASED_FROM_MANUAL_RECONCILIATION row"
                 );
             }
-            oracle::classify(&expected)
+            let class = oracle::classify(&expected);
+            // Paid receipts — the Z a released `ZBy` mints is held to the model's forms as a core
+            // Z is (`harness_step` → `paid_receipt_checks`); a fault-class outcome is adopted.
+            if !matches!(class, oracle::OpClass::FaultOrRecovery) {
+                check_z_forms(ctx, model, &label, next_lnd_before).await;
+            }
+            class
         }
         // A Core op `s3_step` routes here because the slice-3 model expects production to refuse
         // it before anything is minted: S3-F3, an offline Z at the Z gate (`Z_QUIESCENCE_PENDING`),
@@ -8408,6 +8421,38 @@ fn slice3_restart_on_the_ruled_shift_keeps_its_z_forms_through_a_refused_z() {
             paid_z_forms(&ctx, *accepted).await,
             sale,
             "the accepted Z carries the shift's accepted sale"
+        );
+        assert_eq!(ctx.read_shift_state().await, ShiftState::Closed);
+    });
+}
+
+/// The same restart, and the senior's release Z accepted: the shortest form of the #541 find.
+/// The Z a `ZBy` mints is now held to the model's forms by the harness too (`ext_step` →
+/// `check_z_forms`); before, only a LATER core Z was, so the find needed a refused release and a
+/// second Z to be seen.
+#[test]
+fn slice3_restart_on_the_ruled_shift_release_z_carries_the_shifts_forms() {
+    s3_rt().block_on(async {
+        let ctx = run_s3_case(
+            slice3::Scenario::Ruled,
+            &[
+                S3Op::Core(Op::Reboot),
+                S3Op::ZBy {
+                    senior: true,
+                    script: DpsScript::ack_path(),
+                },
+            ],
+        )
+        .await;
+        let zs = z_rows(&ctx).await;
+        let Some((release, state)) = zs.last() else {
+            panic!("the release Z: {zs:?}");
+        };
+        assert_eq!(state, "ACK", "{zs:?}");
+        assert_eq!(
+            paid_z_forms(&ctx, *release).await,
+            vec![("0".to_string(), "Cash".to_string(), 15_000, 0)],
+            "the release Z carries the shift's accepted sale"
         );
         assert_eq!(ctx.read_shift_state().await, ShiftState::Closed);
     });
