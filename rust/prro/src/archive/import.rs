@@ -17,12 +17,14 @@
 //!    record and the tip is neither, REFUSED (`ANCHOR_MISMATCH`); with no adoption record here
 //!    it is reported "not anchored";
 //! 4. a dry run stops here: it reported everything and wrote nothing;
-//! 5. pass 2 — the file streamed again, each record checked again and compared with pass 1
-//!    (`FILE_CHANGED` otherwise), written in short batch transactions on the ARCHIVE database
-//!    only (`with_immediate`; the batch is read, decoded and hashed BEFORE its transaction
-//!    opens — frozen invariant #1). The run row (keyed by the file's sha256) and the gaps are
-//!    written first; `completed_at` last. A run cut off half-way resumes: the documents it
-//!    already wrote are skipped;
+//! 5. pass 2 — the file streamed again, each record checked again and compared, every field,
+//!    with the record pass 1 checked (`FILE_CHANGED` otherwise, before its batch is written:
+//!    a file changed between the passes never gets an unchecked record into the archive),
+//!    and at the end the whole file's hash once more. Written in short batch transactions on
+//!    the ARCHIVE database only (`with_immediate`; the batch is read, decoded and hashed
+//!    BEFORE its transaction opens — frozen invariant #1). The run row (keyed by the file's
+//!    sha256) and the gaps are written first; `completed_at` last. A run cut off half-way
+//!    resumes: the documents it already wrote are skipped;
 //! 6. one audit row in the MAIN database for a real run — imported, already imported or
 //!    refused — counts and hashes only. Never for a dry run.
 //!
@@ -60,6 +62,10 @@ pub const DEFAULT_BATCH_SIZE: usize = 500;
 #[cfg(feature = "test-support")]
 pub type AfterBatch = std::sync::Arc<dyn Fn(usize) + Send + Sync>;
 
+/// Called between pass 1 and pass 2 (tests only).
+#[cfg(feature = "test-support")]
+pub type BeforePassTwo = std::sync::Arc<dyn Fn() + Send + Sync>;
+
 #[derive(Clone)]
 pub struct ImportOptions {
     /// Report everything a real run would do; write nothing.
@@ -72,6 +78,9 @@ pub struct ImportOptions {
     /// in a test.
     #[cfg(feature = "test-support")]
     pub after_batch: Option<AfterBatch>,
+    /// Run between pass 1 and pass 2 — to change the file under an import in a test.
+    #[cfg(feature = "test-support")]
+    pub before_pass_two: Option<BeforePassTwo>,
 }
 
 impl ImportOptions {
@@ -83,6 +92,8 @@ impl ImportOptions {
             stop_after_batches: None,
             #[cfg(feature = "test-support")]
             after_batch: None,
+            #[cfg(feature = "test-support")]
+            before_pass_two: None,
         }
     }
 
@@ -90,6 +101,13 @@ impl ImportOptions {
         #[cfg(feature = "test-support")]
         if let Some(hook) = &self.after_batch {
             hook(_batches);
+        }
+    }
+
+    fn before_pass_two(&self) {
+        #[cfg(feature = "test-support")]
+        if let Some(hook) = &self.before_pass_two {
+            hook();
         }
     }
 
@@ -188,22 +206,26 @@ struct Key {
     line: u64,
 }
 
-fn file_sha256(path: &Path) -> Result<([u8; 32], u64), Refusal> {
+fn file_sha256(path: &Path) -> Result<[u8; 32], Refusal> {
     let unreadable =
         |e: std::io::Error| Refusal::new("FILE_UNREADABLE", format!("{}: {e}", path.display()));
     let mut file = std::fs::File::open(path).map_err(unreadable)?;
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 256 * 1024];
-    let mut bytes = 0u64;
     loop {
         let n = file.read(&mut buf).map_err(unreadable)?;
         if n == 0 {
             break;
         }
         hasher.update(&buf[..n]);
-        bytes += n as u64;
     }
-    Ok((hasher.finalize().into(), bytes))
+    Ok(hasher.finalize().into())
+}
+
+/// A record as pass 1 checked it — every field the archive stores comes from it — so pass 2
+/// writes only what was checked.
+fn record_digest(record: &prro_archive_contract::Record) -> [u8; 32] {
+    Sha256::digest(serde_json::to_vec(record).unwrap_or_default()).into()
 }
 
 fn main_db(e: sqlx::Error) -> Refusal {
@@ -343,7 +365,7 @@ async fn run(
         .unwrap_or_default();
 
     // 1. The file's own hash, and the archive as it is (never created by a check).
-    let (sha256, _) = file_sha256(file)?;
+    let sha256 = file_sha256(file)?;
     report.file_sha256 = Some(sha256);
     let reader = match store::open_for_reading(archive_path).await? {
         ReadOpen::Absent => None,
@@ -375,6 +397,7 @@ async fn run(
     let header = pass.header().clone();
     let mut links: Vec<Link> = Vec::new();
     let mut keys: Vec<Key> = Vec::new();
+    let mut digests: Vec<[u8; 32]> = Vec::new();
     let mut by_kind: BTreeMap<&'static str, u64> = BTreeMap::new();
     let (mut issued, mut voided, mut issued_offline, mut unchecked_claims) = (0, 0, 0, 0);
     while let Some(v) = pass.next_record()? {
@@ -388,6 +411,7 @@ async fn run(
             issued_offline += 1;
         }
         unchecked_claims += u64::from(v.unchecked_claims);
+        digests.push(record_digest(&v.record));
         links.push(Link {
             line: v.line,
             hash: v.content_sha256,
@@ -514,6 +538,7 @@ async fn run(
     }
 
     // 5. Pass 2.
+    opts.before_pass_two();
     let pool = store::open_for_import(archive_path)
         .await
         .map_err(archive_db)?;
@@ -525,7 +550,7 @@ async fn run(
         &header,
         &chain,
         &anchor,
-        &links,
+        &digests,
         &already,
         already_before,
         resumes.as_ref(),
@@ -545,7 +570,7 @@ async fn write(
     header: &Header,
     chain: &ChainReport,
     anchor: &Anchor,
-    links: &[Link],
+    digests: &[[u8; 32]],
     already: &HashSet<[u8; 32]>,
     already_before: u64,
     resumes: Option<&RunRow>,
@@ -598,7 +623,9 @@ async fn write(
                 end = true;
                 break;
             };
-            if links.get(index).map(|l| l.hash) != Some(v.content_sha256) {
+            // The record exactly as pass 1 checked it (its content, its fiscal number, its
+            // status, every other field the archive stores) — else nothing of it is written.
+            if digests.get(index) != Some(&record_digest(&v.record)) {
                 return Err(changed(v.line));
             }
             index += 1;
@@ -625,9 +652,14 @@ async fn write(
             break;
         }
     }
+    // The whole file is the one pass 1 checked (its header and trailer included); the same
+    // hash means the same records, so no count needs comparing.
     let again = pass.finish()?;
-    if again.sha256 != facts.sha256 || index != links.len() {
-        return Err(changed(index as u64 + 1));
+    if again.sha256 != facts.sha256 {
+        return Err(Refusal::new(
+            "FILE_CHANGED",
+            "the file is not the one that was checked: run the import again",
+        ));
     }
     with_immediate(pool, move |tx| {
         Box::pin(async move { Ok(store::complete_run_tx(tx, run_id, already_before).await?) })

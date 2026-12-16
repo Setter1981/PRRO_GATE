@@ -15,7 +15,7 @@ use archive_common::*;
 use prro::archive::cli::{doctor_line, export_command, find_command, import_command};
 use prro::archive::import::{import, Anchor, ImportOptions, Outcome, Report};
 use prro::archive::store::{self, Query, ReadOpen};
-use prro_archive_contract::{Kind, Status, Trailer};
+use prro_archive_contract::{Kind, Record, Status, Trailer};
 use sqlx::SqlitePool;
 
 struct Env {
@@ -471,8 +471,26 @@ async fn the_same_document_in_another_file_is_skipped() {
         "{:?}",
         report.outcome
     );
-    assert_eq!(report.plan.unwrap().already, 10);
+    let plan = report.plan.as_ref().unwrap();
+    assert_eq!((plan.already, plan.to_add), (10, 9));
+    assert!(
+        prro::archive::cli::report_lines(&report, false)
+            .iter()
+            .any(|l| l.ends_with("holds 10 of these already (skipped), adds 9")),
+        "{:#?}",
+        prro::archive::cli::report_lines(&report, false)
+    );
     assert_eq!(archived(&env).await, 19);
+    let pool = archive_pool(&env).await;
+    let already: i64 =
+        sqlx::query_scalar("SELECT already_count FROM archive_import_runs WHERE run_id = 2")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        already, 10,
+        "the run records the documents another run archived"
+    );
 }
 
 // ─── Refusals: each a stable code, nothing archived ──────────────────────────────────────
@@ -675,6 +693,207 @@ async fn a_claim_that_contradicts_its_document_is_refused() {
     let report = run(&env, &main, &file).await;
     assert_eq!(refused(&report), "CLAIM_MISMATCH");
     assert_refused_and_nothing_archived(&env, &main, &report).await;
+}
+
+/// The last line of a dry run of `records` through the command, and its exit code.
+async fn dry_run_result(env: &Env, records: Vec<Record>, name: &str) -> (i32, String) {
+    let file = Fixture::of(records).write(&env.root, name);
+    let out = import_command(&env.config, &file, true).await;
+    (out.code, out.lines.last().cloned().unwrap_or_default())
+}
+
+#[tokio::test]
+async fn every_claim_the_document_contradicts_is_refused_with_both_values() {
+    let env = env();
+
+    // A local number the document's <DAT DI> contradicts.
+    let mut records = history().records;
+    records[1].local_number = Some(99);
+    assert_eq!(
+        dry_run_result(&env, records, "local.gz").await,
+        (
+            64,
+            "result: REFUSED CLAIM_MISMATCH at line 3: local_number: the record says 99, the \
+             document says 1 — nothing was archived"
+                .to_string()
+        )
+    );
+
+    // A Z number the document's <Z NO> contradicts.
+    let mut records = history().records;
+    records[5].z_number = Some(7);
+    assert_eq!(
+        dry_run_result(&env, records, "z.gz").await,
+        (
+            64,
+            "result: REFUSED CLAIM_MISMATCH at line 7: z_number: the record says 7, the \
+             document says 1 — nothing was archived"
+                .to_string()
+        )
+    );
+
+    // A record that names nothing before it, while its document's <MAC> names its
+    // predecessor.
+    let mut records = history().records;
+    let before = records[0].content_sha256.clone();
+    records[1].previous_hash = None;
+    assert_eq!(
+        dry_run_result(&env, records, "previous.gz").await,
+        (
+            64,
+            format!(
+                "result: REFUSED PREVIOUS_HASH_MISMATCH at line 3: the record says none, the \
+                 document's <MAC> names {before} — nothing was archived"
+            )
+        )
+    );
+    assert!(!env.archive.exists());
+}
+
+/// A sale in the state's format WITHOUT a local number (`<DAT DI>`) and without a total
+/// (`<E SM>`), XML only, issued online at `at`.
+fn sale_without_number_or_total(at: &str, ts: &str) -> Record {
+    let xml = format!(
+        r#"<RQ V="1"><DAT FN="{REGISTER}" TN="1" V="1" ZN="0"><C T="0"><P N="1" SM="100"></P></C><TS>{ts}</TS></DAT><MAC></MAC></RQ>"#
+    );
+    Record {
+        register_fn: REGISTER.into(),
+        kind: Kind::Sale,
+        status: Status::Issued,
+        issued_at: at.into(),
+        fiscal_id: Some("TEST-7001".into()),
+        issued_offline: false,
+        offline_code: None,
+        local_number: Some(5),
+        z_number: None,
+        total_kop: Some(100),
+        content: prro_archive_contract::Content {
+            signed_b64: None,
+            xml_b64: Some(prro_archive_contract::b64_encode(xml.as_bytes())),
+        },
+        content_sha256: prro_archive_contract::sha256_hex(xml.as_bytes()),
+        previous_hash: None,
+        server_answer: Some(prro_archive_contract::ServerAnswer {
+            kind: prro_archive_contract::AnswerKind::FiscalNumberOnly,
+            data_b64: None,
+        }),
+        shift_ref: None,
+        offline_session_ref: None,
+        source_record_id: None,
+        extras: None,
+    }
+}
+
+#[tokio::test]
+async fn claims_the_document_cannot_confirm_are_counted() {
+    let env = env();
+    let sale = sale_without_number_or_total("2026-11-05T10:00:00", "20261105100000");
+    let file = Fixture::of(vec![sale]).write(&env.root, "unconfirmed.gz");
+    let out = import_command(&env.config, &file, true).await;
+    assert_eq!(out.code, 0, "{:#?}", out.lines);
+    assert!(
+        out.lines.iter().any(|l| l
+            == "checks: trailer, content hashes, signed content = XML, every claim against its \
+                document: OK (2 claims the documents could not confirm, not stored)"),
+        "the local number and the total are counted as unconfirmed: {:#?}",
+        out.lines
+    );
+}
+
+#[tokio::test]
+async fn a_dry_run_counts_every_kind_and_status() {
+    let env = env();
+    let file = history().write(&env.root, "history.gz");
+    let out = import_command(&env.config, &file, true).await;
+    assert_eq!(out.code, 0, "{:#?}", out.lines);
+    for expected in [
+        "records: 19 (SALE 8, RETURN 2, SERVICE 1, SHIFT_OPEN 3, Z_REPORT 3, OFFLINE_BEGIN 1, \
+         OFFLINE_END 1); issued 18, voided 1, issued offline 4",
+        "checks: trailer, content hashes, signed content = XML, every claim against its \
+         document: OK (0 claims the documents could not confirm, not stored)",
+    ] {
+        assert!(
+            out.lines.iter().any(|l| l == expected),
+            "missing {expected:?} in {:#?}",
+            out.lines
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_link_to_a_voided_record_is_flagged_as_such() {
+    let env = env();
+    let mut records = history().records;
+    records.truncate(17);
+    let voided = records[16].clone();
+    assert_eq!(voided.status, Status::Voided);
+    // A sale whose <MAC> names the voided record, not the issued one before it.
+    let mut b = ChainBuilder::new(REGISTER, Some(hash_of(&voided)));
+    b.doc(Kind::Sale, "2026-11-04T10:00:00", 800);
+    let mut sale = b.records.remove(0);
+    sale.fiscal_id = Some("TEST-7002".into());
+    records.push(sale);
+    let after = records[15].content_sha256.clone();
+    let file = Fixture::of(records).write(&env.root, "voided-link.gz");
+    let out = import_command(&env.config, &file, true).await;
+    assert_eq!(out.code, 0, "{:#?}", out.lines);
+    let expected = format!(
+        "  gap at line 19: VOIDED_LINK — names {} (after {after})",
+        voided.content_sha256
+    );
+    assert!(
+        out.lines.iter().any(|l| *l == expected),
+        "missing {expected:?} in {:#?}",
+        out.lines
+    );
+}
+
+#[tokio::test]
+async fn a_file_changed_between_the_passes_gets_nothing_unchecked_archived() {
+    let first = env();
+    let main = main_pool(&first).await;
+    let file = history().write(&first.root, "history.gz");
+
+    // Between the passes the file is replaced: the same documents, one record now claiming
+    // another fiscal number — a claim pass 1 never saw.
+    let mut records = history().records;
+    records[1].fiscal_id = Some("TEST-9999".into());
+    let replaced = Fixture::of(records).gz();
+    let target = file.clone();
+    let mut opts = ImportOptions::new(false);
+    opts.before_pass_two = Some(std::sync::Arc::new(move || {
+        std::fs::write(&target, &replaced).unwrap()
+    }));
+    let report = import(Some(&main), &first.archive, &file, &opts).await;
+    match &report.outcome {
+        Outcome::Refused(r) => {
+            assert_eq!((r.code, r.line), ("FILE_CHANGED", Some(3)), "{r}")
+        }
+        other => panic!("expected FILE_CHANGED, got {other:?}"),
+    }
+    assert_eq!(
+        archived(&first).await,
+        0,
+        "no record of the changed file is archived"
+    );
+
+    // Only the header changed: every record is the one checked, the file is not.
+    let second = env();
+    let main = main_pool(&second).await;
+    let file = history().write(&second.root, "history.gz");
+    let mut fixture = history();
+    fixture.header.producer.version = "2".into();
+    let replaced = fixture.gz();
+    let target = file.clone();
+    let mut opts = ImportOptions::new(false);
+    opts.before_pass_two = Some(std::sync::Arc::new(move || {
+        std::fs::write(&target, &replaced).unwrap()
+    }));
+    let report = import(Some(&main), &second.archive, &file, &opts).await;
+    match &report.outcome {
+        Outcome::Refused(r) => assert_eq!((r.code, r.line), ("FILE_CHANGED", None), "{r}"),
+        other => panic!("expected FILE_CHANGED, got {other:?}"),
+    }
 }
 
 async fn adopt(main: &SqlitePool, seed: [u8; 32]) {
