@@ -97,7 +97,7 @@ async fn post_raw(r: &Router, cmd: &Value) -> (StatusCode, Value) {
 
 async fn post_ok(r: &Router, cmd: &Value) -> Value {
     let (status, v) = post_raw(r, cmd).await;
-    assert_eq!(status, StatusCode::OK, "expected accepted: {cmd} -> {v}");
+    assert_eq!(status, StatusCode::OK, "expected accepted: {v} <- {cmd}");
     assert_eq!(v["ok"], true, "{v}");
     v
 }
