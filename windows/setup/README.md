@@ -80,6 +80,14 @@ answers file is in the kit.
   Without the answers file one question asks it (Y = lift; Enter or end of input = no).
   The regime lifts only the time limits — offline codes stay mandatory.
 
+  Three more optional answers. `telemetry_url` (default `https://telemetry.omela.pp.ua`; `""` =
+  no `[telemetry]` section): the collector's address; nothing is sent until consent is given on
+  the admin page «Шлюз». `telemetry_enrollment_key` (no default; letters, digits, `_`, `-`): the
+  key the collector issued, written as `[telemetry] enrollment_key` and never printed — the summary
+  says only whether it is set. `updates_manifest_url` (default
+  `https://updates.omela.pp.ua/gateway/windows-x64/manifest.json`; `""` = no `[updates]`): written
+  with `enabled = false` always — the kit never turns updates on. Both addresses must be `https://`.
+
   An empty `registers` list = nothing chosen: no writes, no gateway call. Without the file the
   script lists WebCheck's registers and asks which (numbers or list positions; Enter = none),
   then a test register per chosen one; without WebCheck — the questions of before.

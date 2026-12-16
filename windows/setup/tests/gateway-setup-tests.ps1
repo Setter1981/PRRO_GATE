@@ -229,7 +229,22 @@ function Test-CommandUrl([string]$toml) {
 }
 function Test-AdminUi([string]$toml, [int]$port) {
     $section = Get-TomlSection $toml 'admin_ui'
-    return ($section -match '(?m)^enabled = true$' -and $section -match ('(?m)^listen = "127\.0\.0\.1:' + $port + '"$') -and [regex]::Matches($toml, '(?m)^enabled = false').Count -eq 0)
+    return ($section -match '(?m)^enabled = true$' -and $section -match ('(?m)^listen = "127\.0\.0\.1:' + $port + '"$') -and $section -notmatch '(?m)^enabled = false')
+}
+# [telemetry] / [updates] as the kit writes them: $telemetryUrl / $manifestUrl '' = no such section.
+$testKey = 'pek_kit_test_only_0001'
+$defaultTelemetryUrl = 'https://telemetry.omela.pp.ua'
+$defaultManifestUrl = 'https://updates.omela.pp.ua/gateway/windows-x64/manifest.json'
+function Test-SiteSections([string]$toml, [string]$telemetryUrl, [string]$key, [string]$manifestUrl) {
+    $telemetry = Get-TomlSection $toml 'telemetry'
+    $updates = Get-TomlSection $toml 'updates'
+    if ($telemetryUrl) { $ok = $telemetry -match ('(?m)^url = "' + [regex]::Escape($telemetryUrl) + '"$') }
+    else { $ok = -not ($toml -match '(?m)^\[telemetry\]') }
+    if ($key) { $ok = $ok -and $telemetry -match ('(?m)^enrollment_key = "' + [regex]::Escape($key) + '"$') }
+    else { $ok = $ok -and $toml -notmatch 'enrollment_key' }
+    if ($manifestUrl) { $ok = $ok -and $updates -match '(?m)^enabled = false$' -and $updates -notmatch '(?m)^enabled = true' -and $updates -match ('(?m)^manifest_url = "' + [regex]::Escape($manifestUrl) + '"$') }
+    else { $ok = $ok -and -not ($toml -match '(?m)^\[updates\]') }
+    return [bool]$ok
 }
 # Hold loopback ports the way another program would (a port that cannot be bound is already held).
 function Start-Holding([int[]]$ports) {
@@ -388,6 +403,29 @@ try {
     Check 'a busy listener port is named with its register' ($b.Count -eq 1 -and $b[0].Contains('18760') -and $b[0].Contains('4000000101')) ($b -join ' / ')
     Check 'a free listener port passes' (@(Get-BusyListenerPorts @($listenerRow) { param($p) $true }).Count -eq 0)
 
+    Write-Host 'Telemetry and update addresses: answers, defaults, refusals; the collector key is never shown'
+    $siteAnswers = '{ "schema_version": 1, "registers": [ { "webcheck_fn": "4000000001", "gateway_fn": "4000000101" } ]'
+    $s = (Get-SiteSettings $null)
+    Check 'no answers: the default collector and update addresses, no key' ($s.telemetry_url -eq $defaultTelemetryUrl -and $s.manifest_url -eq $defaultManifestUrl -and $s.enrollment_key -eq '' -and @($s.problems).Count -eq 0)
+    Write-Answers ($siteAnswers + ', "telemetry_url": "", "updates_manifest_url": "" }')
+    $s = (Read-GatewayAnswers $answersFile).site
+    Check 'empty-string answers: no address (the sections are not written)' ($s.telemetry_url -eq '' -and $s.manifest_url -eq '' -and @($s.problems).Count -eq 0)
+    Write-Answers ($siteAnswers + ', "telemetry_enrollment_key": "bad key!x" }')
+    $p = @((Read-GatewayAnswers $answersFile).problems)
+    Check 'a key with other characters is a problem naming the answer, not the value' ($p.Count -eq 1 -and $p[0].Contains('telemetry_enrollment_key') -and -not $p[0].Contains('bad key!x')) ($p -join ' / ')
+    Write-Answers ($siteAnswers + ', "telemetry_url": "http://telemetry.example.invalid", "updates_manifest_url": "ftp://updates.example.invalid/m.json" }')
+    $p = @((Read-GatewayAnswers $answersFile).problems)
+    Check 'addresses not https:// are problems naming each answer' ($p.Count -eq 2 -and $p[0].Contains('telemetry_url') -and $p[1].Contains('updates_manifest_url')) ($p -join ' / ')
+    Write-Answers ($siteAnswers + ', "telemetry_enrollment_key": ' + $testKey + ' }')
+    $p = @((Read-GatewayAnswers $answersFile).problems)
+    Check 'an answers file that is not JSON and holds a key: the parse error does not repeat it' ($p.Count -eq 1 -and -not $p[0].Contains($testKey)) ($p -join ' / ')
+    $example = Read-GatewayAnswers (Join-Path $source 'gateway-answers.example.json')
+    Check 'the example answers file reads without problems; its key placeholder is not taken as a key' (@($example.problems).Count -eq 0 -and $example.site.enrollment_key -eq '') (@($example.problems) -join ' / ')
+    Remove-Answers
+    $setup = [pscustomobject]@{ source = 'test'; registers = @($plan); cashier_mode = 'import'; cashier_reason = ''; writes = @('X:\prro.toml'); site = [pscustomobject]@{ telemetry_url = $defaultTelemetryUrl; enrollment_key = $testKey; manifest_url = $defaultManifestUrl } }
+    $text = (@(Get-GatewaySetupSummary $wc $setup) -join "`n")
+    Check 'summary: both addresses, updates OFF, a key is set - and never the key' ($text.Contains($defaultTelemetryUrl) -and $text.Contains($defaultManifestUrl) -and $text.Contains('enabled = false') -and $text.Contains('enrollment_key') -and -not $text.Contains($testKey))
+
     # ---- GatewaySetup end to end (child processes) -------------------------------------------
     $previewDirsBefore = Get-PreviewDirs
 
@@ -426,6 +464,7 @@ try {
         Check 'prro.toml: command_url (the command API) under [supervisor.dps] and nowhere else; [supervisor] still where add-register finds it' ((Test-CommandUrl $tomlText) -and $tomlText.Contains("`n[supervisor]`n"))
         if ($free8443) { Check 'prro.toml: [admin_ui] enabled = true on 127.0.0.1:8443 (8443 is free here)' (Test-AdminUi $tomlText 8443) (Get-TomlSection $tomlText 'admin_ui') }
         else { Check 'prro.toml: [admin_ui] enabled = true on the next free port, not 8443 (another program holds 8443 here)' (@(8444..8452 | Where-Object { Test-AdminUi $tomlText $_ }).Count -eq 1) (Get-TomlSection $tomlText 'admin_ui') }
+        Check 'prro.toml: by default [telemetry] url = the collector, no enrollment_key; [updates] enabled = false, manifest_url = the update site' (Test-SiteSections $tomlText $defaultTelemetryUrl '' $defaultManifestUrl) ((Get-TomlSection $tomlText 'telemetry') + (Get-TomlSection $tomlText 'updates'))
         $adminWritten = if ($tomlText -match '(?m)^listen = "127\.0\.0\.1:(\d+)"$') { $Matches[1] } else { 'none' }
         Check "the summary names the admin page as written (http://127.0.0.1:$adminWritten/) and the factory PIN 2101" ($run.out.Contains("http://127.0.0.1:$adminWritten/") -and $run.out.Contains('2101'))
     }
@@ -682,6 +721,42 @@ try {
     $run = Invoke-Setup '-DryRun' @() @{ PRRO_RIG_FREE_PORTS = '' }
     $env:PRRO_RIG_FREE_PORTS = '18080,18081'
     Check 'variable not set: no such line' ($run.code -eq 0 -and -not $run.out.Contains('PRRO_RIG_FREE_PORTS')) "exit=$($run.code)"
+    Remove-Answers
+
+    # ---- telemetry and update addresses end to end; the collector key never in any output ----------
+    Write-Host 'Telemetry and update addresses in prro.toml; the collector key written, never shown'
+    Write-Answers ($siteAnswers + ', "telemetry_enrollment_key": "' + $testKey + '" }')
+    $run = Invoke-Setup '-DryRun'
+    Check 'key given, -DryRun: the summary says a key is set, never the key' ($run.code -eq 0 -and $run.out.Contains('enrollment_key') -and -not $run.out.Contains($testKey)) "exit=$($run.code)"
+    $run = Invoke-Setup '-Yes'
+    $tomlFile = Join-Path $run.data 'gateway\prro.toml'
+    $written = if (Test-Path -LiteralPath $tomlFile) { [IO.File]::ReadAllText($tomlFile) } else { '' }
+    Check 'key given: [telemetry] enrollment_key written; [updates] enabled = false' ($run.code -eq 0 -and (Test-SiteSections $written $defaultTelemetryUrl $testKey $defaultManifestUrl)) "exit=$($run.code)"
+    Check 'key given: the key in no output of the set-up and in no gateway call' (-not $run.out.Contains($testKey) -and -not (($run.calls -join "`n").Contains($testKey)))
+    Write-Answers ($siteAnswers + ', "telemetry_url": "" }')
+    $run = Invoke-Setup '-Yes'
+    $written = if (Test-Path -LiteralPath (Join-Path $run.data 'gateway\prro.toml')) { [IO.File]::ReadAllText((Join-Path $run.data 'gateway\prro.toml')) } else { '' }
+    Check 'telemetry_url "": no [telemetry]; [updates] still written, enabled = false' ($run.code -eq 0 -and (Test-SiteSections $written '' '' $defaultManifestUrl)) "exit=$($run.code)"
+    Write-Answers ($siteAnswers + ', "updates_manifest_url": "" }')
+    $run = Invoke-Setup '-Yes'
+    $written = if (Test-Path -LiteralPath (Join-Path $run.data 'gateway\prro.toml')) { [IO.File]::ReadAllText((Join-Path $run.data 'gateway\prro.toml')) } else { '' }
+    Check 'updates_manifest_url "": no [updates]; [telemetry] still written' ($run.code -eq 0 -and (Test-SiteSections $written $defaultTelemetryUrl '' '')) "exit=$($run.code)"
+    Write-Answers ($siteAnswers + ', "telemetry_enrollment_key": "bad key!x" }')
+    $run = Invoke-Setup '-Yes'
+    Check 'a key with other characters: refused naming the answer, the value never shown; nothing written, no call' ($run.code -ne 0 -and $run.out.Contains('telemetry_enrollment_key') -and -not $run.out.Contains('bad key!x') -and -not (Test-Path -LiteralPath $run.data) -and $run.calls.Count -eq 0) "exit=$($run.code)"
+    Write-Answers ($siteAnswers + ', "updates_manifest_url": "http://updates.example.invalid/m.json" }')
+    $run = Invoke-Setup '-Yes'
+    Check 'an update address not https://: refused naming the answer; nothing written, no call' ($run.code -ne 0 -and $run.out.Contains('updates_manifest_url') -and -not (Test-Path -LiteralPath $run.data) -and $run.calls.Count -eq 0) "exit=$($run.code)"
+    # A prro.toml written by the previous kit (no [telemetry] / [updates]): a re-run changes nothing.
+    Write-Answers ($siteAnswers + ' }')
+    $run = Invoke-Setup '-Yes'
+    $oldToml = Join-Path $run.data 'gateway\prro.toml'
+    $oldText = if (Test-Path -LiteralPath $oldToml) { [IO.File]::ReadAllText($oldToml) } else { '' }
+    $cut = $oldText.IndexOf("`n`n[telemetry]")
+    if ($cut -gt 0) { $oldText = $oldText.Substring(0, $cut + 1); [IO.File]::WriteAllText($oldToml, $oldText) }
+    $run = Invoke-Setup '-Yes' @() @{} 'GatewaySetup' $run.data
+    $after = if (Test-Path -LiteralPath $oldToml) { [IO.File]::ReadAllText($oldToml) } else { '' }
+    Check 're-run over a prro.toml of the previous kit: nothing changes, the file is left as it was' ($cut -gt 0 -and $run.code -eq 0 -and $run.out.Contains($unchangedText) -and $run.calls.Count -eq 0 -and $after -eq $oldText) "exit=$($run.code) cut=$cut"
     Remove-Answers
 
     Check 'the preview''s temporary folders are all removed' ((@(Get-PreviewDirs) -join ',') -eq ($previewDirsBefore -join ','))

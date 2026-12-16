@@ -86,6 +86,7 @@ try {
     # The setup ran this prro.exe's migrate and add-fn on that file: its config parser took it.
     $tomlText = if (Test-Path (Join-Path $data 'gateway\prro.toml')) { [IO.File]::ReadAllText((Join-Path $data 'gateway\prro.toml')) } else { '' }
     Check 'the config prro.exe accepted asks for offline codes by itself and names the command API' ($tomlText.Contains('auto_replenish_codes = true') -and $tomlText.Contains('command_url = "http://fs.tax.gov.ua:8609/fs/cmd"'))
+    Check 'the config prro.exe accepted names the collector and the update site, updates off' (($tomlText -match '(?ms)^\[telemetry\]$.*?^url = "https://') -and ($tomlText -match '(?ms)^\[updates\]$.*?^enabled = false$'))
 
     if (-not $isAdmin) {
         $code = Invoke-Kit @('-Action', 'GatewayServiceOn')

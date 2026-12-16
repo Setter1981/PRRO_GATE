@@ -173,7 +173,7 @@ function Invoke-Captured([string]$exe, [string]$dir, [string[]]$arguments) {
 }
 
 # Настройки шлюза репетиции: ТЕСТОВЫЕ кассы, каждая на своём порту, демо-сервер ДПС.
-function New-GatewayToml($registers, [bool]$emergencyRegime = $false, [int]$adminPort = 8443) {
+function New-GatewayToml($registers, [bool]$emergencyRegime = $false, [int]$adminPort = 8443, $site = $null) {
     $lines = @(
         '# Шлюз репетиции. ТЕСТОВАЯ касса, демо-сервер ДПС. Создано gateway-setup.cmd.'
         'app_name = "prro"'
@@ -221,8 +221,19 @@ function New-GatewayToml($registers, [bool]$emergencyRegime = $false, [int]$admi
         '# офлайна 36 ч подряд и 168 ч в месяц; офлайн-коды остаются обязательными. Ответ при настройке.'
         "emergency_regime = $(if ($emergencyRegime) { 'true' } else { 'false' })"
     )
+    # Адреса отчётов разработчику и обновлений (Get-SiteSettings); пустой адрес — раздела нет.
+    if ($null -ne $site -and $site.telemetry_url) {
+        $lines += @('', '[telemetry]', '# Отчёты разработчику уходят только после согласия на странице «Шлюз» админки.', "url = $(ConvertTo-TomlString $site.telemetry_url)")
+        if ($site.enrollment_key) { $lines += "enrollment_key = $(ConvertTo-TomlString $site.enrollment_key)" }
+    }
+    if ($null -ne $site -and $site.manifest_url) {
+        $lines += @('', '[updates]', '# Обновления ВЫКЛЮЧЕНЫ: комплект их не включает никогда.', 'enabled = false', "manifest_url = $(ConvertTo-TomlString $site.manifest_url)")
+    }
     return (($lines -join "`n") + "`n")
 }
+
+# Строка TOML в кавычках: обратная косая черта и кавычка экранируются.
+function ConvertTo-TomlString([string]$value) { return '"' + $value.Replace('\', '\\').Replace('"', '\"') + '"' }
 
 # Военное или чрезвычайное положение: снять лимиты офлайна 36 ч / 168 ч? Один вопрос; Enter или
 # конец ввода — нет (лимиты действуют).
@@ -553,6 +564,8 @@ switch ($Action) {
 
         # Лимиты офлайна: из файла ответов (emergency_regime; нет ключа — нет), иначе один вопрос.
         $emergencyRegime = if ($answers) { [bool]$answers.emergency_regime } else { Read-EmergencyRegime }
+        # Адреса отчётов разработчику и обновлений: из файла ответов, иначе по умолчанию.
+        $site = if ($answers) { $answers.site } else { Get-SiteSettings $null }
 
         # Одна сводка и одно подтверждение — до того, как что-либо записано.
         $commands = 'prro.exe migrate, admin add-fn --fiscal-mode test'
@@ -567,6 +580,7 @@ switch ($Action) {
                 writes         = @($ConfigFile, $SettingsFile, "$(Join-Path $GatewayDir 'var') - базы шлюза ($commands)")
                 emergency_regime = $emergencyRegime
                 admin_port     = $adminPort
+                site           = $site
             })
         Step 'Что будет сделано - проверьте'
         foreach ($line in @($summary)) { Write-Host $line }
@@ -586,7 +600,7 @@ switch ($Action) {
 
         Step 'Папки и настройки'
         New-Item -ItemType Directory -Force -Path (Join-Path $GatewayDir 'var'), $MirrorDir | Out-Null
-        [System.IO.File]::WriteAllText($ConfigFile, (New-GatewayToml $registers $emergencyRegime $adminPort), $Utf8)
+        [System.IO.File]::WriteAllText($ConfigFile, (New-GatewayToml $registers $emergencyRegime $adminPort $site), $Utf8)
         $mapping.cashiers = @(Get-PlanCashiers $registers)
         Save-RigMapping $SettingsFile $mapping
         Write-Host "  $ConfigFile"

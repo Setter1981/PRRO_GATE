@@ -188,14 +188,44 @@ function Get-JsonField($object, [string]$name) {
     return $property.Value
 }
 
+# Адреса отчётов разработчику и обновлений из файла ответов ($json; $null — файла нет): нет ответа —
+# адрес по умолчанию, пустая строка — раздел не пишется. Ключ сборщика (telemetry_enrollment_key) —
+# секрет: ни в одном сообщении нет его значения, в отказе — только имя ответа.
+function Get-SiteSettings($json) {
+    $problems = @()
+    $urls = @{}
+    foreach ($pair in @(@('telemetry_url', 'https://telemetry.omela.pp.ua'), @('updates_manifest_url', 'https://updates.omela.pp.ua/gateway/windows-x64/manifest.json'))) {
+        $value = Get-JsonField $json $pair[0]
+        if ($null -eq $value) { $value = $pair[1] }
+        if ($value -isnot [string] -or ($value -ne '' -and $value -notmatch '^https://[^/\s"\\@]+(/[^\s"\\]*)?\z')) {
+            $problems += "$($pair[0]) — адрес https://... (без пробелов, кавычек и имени пользователя) или пустая строка (тогда раздел не пишется)."
+            $value = ''
+        }
+        $urls[$pair[0]] = [string]$value
+    }
+    $key = Get-JsonField $json 'telemetry_enrollment_key'
+    if ($null -eq $key) { $key = '' }
+    if ($key -isnot [string] -or ($key -ne '' -and $key -notmatch '^[A-Za-z0-9_-]+\z')) {
+        $problems += 'telemetry_enrollment_key — ключ, выданный сборщиком: только латинские буквы, цифры, «_» и «-» (значение не показывается).'
+        $key = ''
+    }
+    return [pscustomobject]@{ telemetry_url = $urls['telemetry_url']; enrollment_key = [string]$key; manifest_url = $urls['updates_manifest_url']; problems = @($problems) }
+}
+
 # Прочитать файл ответов. Возвращает { registers = [{ webcheck_fn, gateway_fn, tax_number, port }],
-# problems }; пустой список касс — ничего не выбрано.
+# problems, emergency_regime, site (Get-SiteSettings) }; пустой список касс — ничего не выбрано.
 function Read-GatewayAnswers([string]$path, [int]$basePort = 18080) {
     $problems = @()
     $registers = @()
-    try { $json = [System.IO.File]::ReadAllText($path, (New-Object System.Text.UTF8Encoding $false)) | ConvertFrom-Json }
+    $text = ''
+    try {
+        $text = [System.IO.File]::ReadAllText($path, (New-Object System.Text.UTF8Encoding $false))
+        $json = $text | ConvertFrom-Json
+    }
     catch {
-        return [pscustomobject]@{ registers = @(); problems = @("файл не читается как JSON: $($_.Exception.Message)"); emergency_regime = $false }
+        # Текст ошибки разбора может повторить кусок файла — а в нём может быть ключ сборщика.
+        $why = if ($text.Contains('enrollment_key')) { 'текст ошибки не показывается: в файле есть ключ сборщика' } else { $_.Exception.Message }
+        return [pscustomobject]@{ registers = @(); problems = @("файл не читается как JSON: $why"); emergency_regime = $false; site = (Get-SiteSettings $null) }
     }
     if ([string](Get-JsonField $json 'schema_version') -ne '1') { $problems += 'schema_version должен быть 1.' }
     # Наличие списка — по свойству, не по значению: пустой массив из функции превращается в $null.
@@ -232,7 +262,9 @@ function Read-GatewayAnswers([string]$path, [int]$basePort = 18080) {
         if ($regimeValue -is [bool]) { $regime = $regimeValue }
         else { $problems += 'emergency_regime — true или false (военное или чрезвычайное положение: снять лимиты офлайна 36 ч / 168 ч).' }
     }
-    return [pscustomobject]@{ registers = @($registers); problems = @($problems); emergency_regime = $regime }
+    $site = Get-SiteSettings $json
+    $problems += @($site.problems)
+    return [pscustomobject]@{ registers = @($registers); problems = @($problems); emergency_regime = $regime; site = $site }
 }
 
 # Одна касса настройки: что повторять, где, с каким налоговым номером и офлайн-кодами.
@@ -369,6 +401,18 @@ function Get-GatewaySetupSummary($webCheck, $setup) {
         $lines += ''
         $lines += "Страница администрирования шлюза: http://127.0.0.1:$($setup.admin_port)/ (в браузере на этом компьютере)."
         $lines += 'PIN для первого входа — заводской 2101; страница сразу попросит сменить его на свой.'
+    }
+    if ($null -ne $setup.PSObject.Properties['site']) {
+        $site = $setup.site
+        $lines += ''
+        if ($site.telemetry_url) {
+            $lines += "Отчёты разработчику: адрес $($site.telemetry_url); отчёты уходят только после согласия на странице «Шлюз» админки («Надсилання розробнику»)."
+            if ($site.enrollment_key) { $lines += 'Ключ сборщика ([telemetry] enrollment_key): задан (значение не показывается).' }
+            else { $lines += 'Ключ сборщика ([telemetry] enrollment_key): не задан — сборщик не примет отчёты этой установки, пока он не записан в prro.toml.' }
+        }
+        else { $lines += 'Отчёты разработчику: адрес не записывается (telemetry_url пуст) — отправка невозможна.' }
+        if ($site.manifest_url) { $lines += "Обновления: адрес $($site.manifest_url); обновления ВЫКЛЮЧЕНЫ (enabled = false), пока их не включат в prro.toml." }
+        else { $lines += 'Обновления: адрес не записывается (updates_manifest_url пуст).' }
     }
     $lines += ''
     switch ($setup.cashier_mode) {
