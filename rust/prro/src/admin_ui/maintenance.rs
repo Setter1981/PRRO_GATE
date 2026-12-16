@@ -1,7 +1,8 @@
 //! "Обслуговування" — a register's state for the operator, and the operator actions that
 //! change the ledger: зняти стоп, перевірити блокування, перевірити утриманий документ,
 //! рішення щодо утриманого документа, офлайн / онлайн, запросити офлайн-коди, прийняти касу
-//! з ДПС, прийняти касу заново (`adopt-register --resume-after-other-program`).
+//! з ДПС, прийняти касу заново (`adopt-register --resume-after-other-program`); and the
+//! READ-ONLY «Перевірити перед зняттям з обліку» (`check-before-deregistration`, in every mode).
 //!
 //! Every action is run by the SERVICE, through the same [`ActionRunner`] the command line's
 //! control channel uses ([`crate::operator_actions`]) — the same checks, refusals and audit
@@ -271,11 +272,22 @@ async fn render(
     let mut status = StatusCode::OK;
     if let Some((code, s)) = &shown {
         status = *code;
+        // The first line is the banner; further lines (the check before deregistration) a
+        // list under it.
+        let mut message = s.message.split('\n');
         body.push_str(&format!(
             "<p class=\"banner {}\" role=\"alert\">{}</p>",
             s.tone.class(),
-            esc(&s.message)
+            esc(message.next().unwrap_or_default())
         ));
+        let rest: Vec<&str> = message.collect();
+        if !rest.is_empty() {
+            body.push_str("<div class=\"card\"><ul>");
+            for line in rest {
+                body.push_str(&format!("<li>{}</li>", esc(line)));
+            }
+            body.push_str("</ul></div>");
+        }
         if !s.cli.is_empty() {
             body.push_str(&format!(
                 "<div class=\"card\"><p class=\"small\">Те саме друкує команда prro admin:</p>\
@@ -453,6 +465,19 @@ async fn render(
         }
     }
 
+    // Before the register is taken off the tax service's books — read-only, in every mode.
+    if actions_on {
+        body.push_str(&format!(
+            "<h2>Зняття з обліку</h2><div class=\"card\"><form method=\"post\" \
+             action=\"{base}/check-before-deregistration\" class=\"row-form\">{csrf}\
+             <div><button type=\"submit\">{DEREG_ACTION}…</button></div></form>\
+             <p class=\"small\">Перед заявою про скасування реєстрації каси: служба перевірить, \
+             чи все, що видав шлюз, доставлено до ДПС (офлайн-документи, Z-звіти, повідомлення \
+             про офлайн), і запитає в ДПС стан каси. Нічого не записується і не \
+             відправляється.</p></div>"
+        ));
+    }
+
     let mut resp = signed_in_page(
         st,
         sess,
@@ -583,6 +608,7 @@ fn request_from_form(
             resume_after_other_program: form.get("resume_after_other_program").map(String::as_str)
                 == Some("1"),
         },
+        "check-before-deregistration" => ActionRequest::CheckBeforeDeregistration { fiscal_number },
         _ => return None,
     })
 }
@@ -841,6 +867,16 @@ async fn confirm_page(
                     .unwrap_or_default(),
             )
         }
+        ActionRequest::CheckBeforeDeregistration { .. } => (
+            DEREG_ACTION,
+            "Служба перевірить, чи все, що видав шлюз, доставлено до ДПС: офлайн-документи, \
+             Z-звіти, повідомлення про початок і завершення офлайну; чи закрита зміна і чи немає \
+             документів у дорозі або на ручній звірці. Тоді запитає в ДПС стан каси та її \
+             останній документ. Нічого не записується, у ДПС нічого не відправляється — лише \
+             запит."
+                .to_string(),
+            Vec::new(),
+        ),
     };
     fields.push(("confirm", "1".to_string()));
     let hidden_fields: String = fields.iter().map(|(n, v)| hidden(n, v)).collect();
@@ -1051,6 +1087,191 @@ fn outcome_text(outcome: &ActionOutcome) -> (Tone, String) {
         ActionOutcome::RegisterAdopted(AdoptRegisterOutcome::DryRun { .. }) => {
             (Tone::Info, "Перевірку виконано без запису.".to_string())
         }
+        ActionOutcome::DeregistrationChecked(checked) => deregistration_text(checked),
+    }
+}
+
+/// The button and the confirmation's title.
+const DEREG_ACTION: &str = "Перевірити перед зняттям з обліку";
+
+/// What the check before deregistration cannot know — its last line.
+const DEREG_NOT_KNOWN: &str = "Шлюз не знає, чи подано заяву про скасування реєстрації каси, і \
+     не бачить документів, які на цій касі видала інша програма.";
+
+/// «Перевірити перед зняттям з обліку» in plain words, one text line each: the verdict first (the
+/// banner), then one line per check, then what the gateway cannot know.
+fn deregistration_text(
+    checked: &crate::services::reconciliation::deregistration_check::Checked,
+) -> (Tone, String) {
+    use crate::services::reconciliation::deregistration_check::{Outcome, Verdict};
+    let (tone, mut out) = match &checked.report.verdict {
+        Verdict::Can => (
+            Tone::Ok,
+            "Касу можна знімати з обліку: усе, що видав цей шлюз, доставлено до ДПС.".to_string(),
+        ),
+        Verdict::NotYet(blocking) => (
+            Tone::Warn,
+            format!(
+                "Знімати касу з обліку ще НЕ можна. Заважає: {}.",
+                blocking
+                    .iter()
+                    .map(|c| dereg_label(*c))
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            ),
+        ),
+        Verdict::NotKnown(not_asked) => (
+            Tone::Bad,
+            format!(
+                "Невідомо, чи можна знімати касу з обліку: {}",
+                dereg_not_asked_text(not_asked)
+            ),
+        ),
+    };
+    for line in &checked.report.lines {
+        let text = match &line.outcome {
+            Outcome::Ok(_) => "гаразд".to_string(),
+            Outcome::Blocks(blocker) => dereg_blocker_text(blocker),
+            Outcome::NotAnswered(not_asked) => dereg_not_asked_text(not_asked),
+            Outcome::NotEvaluated(_) => "не перевірено".to_string(),
+        };
+        out.push_str(&format!("\n{}: {text}", dereg_label(line.check)));
+    }
+    out.push('\n');
+    out.push_str(DEREG_NOT_KNOWN);
+    (tone, out)
+}
+
+/// A check's name on the page.
+fn dereg_label(
+    check: crate::services::reconciliation::deregistration_check::CheckId,
+) -> &'static str {
+    use crate::services::reconciliation::deregistration_check::CheckId as C;
+    match check {
+        C::Register => "Каса і ключ касира",
+        C::Mode => "Режим каси",
+        C::Shift => "Зміна в шлюзі",
+        C::Delivery => "Відправка документів",
+        C::InFlight => "Документи в дорозі",
+        C::OfflineDocuments => "Офлайн-документи",
+        C::OfflineSessions => "Офлайн-сесії та повідомлення про офлайн",
+        C::ManualReconciliation => "Ручна звірка",
+        C::ZReports => "Z-звіти",
+        C::ShiftOnServer => "Зміна в ДПС",
+        C::OfflineOnServer => "Офлайн у ДПС",
+        C::LatestOnServer => "Останній документ у ДПС",
+    }
+}
+
+/// A question the tax service did not answer, in plain words.
+fn dereg_not_asked_text(not_asked: &crate::services::reconciliation::adopt::NotAsked) -> String {
+    match not_asked.class {
+        crate::services::reconciliation::adopt::NotAskedClass::RefusedByServer => {
+            "ДПС відмовила відповідати: перевірте ключ касира і те, що каса зареєстрована в ДПС \
+             за цією адресою. Повторна спроба не допоможе."
+                .to_string()
+        }
+        _ => "ДПС зараз недоступна — спробуйте пізніше.".to_string(),
+    }
+}
+
+/// Why the register may not be taken off the books yet, in plain words, with what to do.
+fn dereg_blocker_text(
+    blocker: &crate::services::reconciliation::deregistration_check::Blocker,
+) -> String {
+    use crate::services::reconciliation::deregistration_check::Blocker as B;
+    match blocker {
+        B::NoOperatorKey => "ключ касира не завантажено — служба не може запитати ДПС від імені \
+             каси; додайте або оновіть ключ касира"
+            .to_string(),
+        B::NoNodeState => "стан каси в шлюзі втрачено, а документи в ньому є — запустіть \
+             службу: вона відновить стан із документів"
+            .to_string(),
+        B::NodeMode { mode } => format!(
+            "зараз: {} — {}",
+            mode_word(mode),
+            match mode.as_str() {
+                "STOP_MODE" => "спершу усуньте причину і зніміть стоп",
+                "BLOCKED" => "спершу зніміть блокування",
+                "OFFLINE" | "GOING_OFFLINE" => {
+                    "поверніть касу онлайн і дочекайтеся передачі офлайн-документів"
+                }
+                "GOING_ONLINE" => "дочекайтеся, поки служба дошле офлайн-документи",
+                _ => "спершу поверніть касу в режим онлайн",
+            }
+        ),
+        B::ShiftOpen { .. } => "зміна не закрита — спершу закрийте її Z-звітом".to_string(),
+        B::DeliveryPending => "документ відправляється або чекає рішення — спершу завершіть його \
+             (розділ «Утримані документи»)"
+            .to_string(),
+        B::DocumentInFlight {
+            lnd,
+            doc_type,
+            state,
+        } => format!(
+            "документ № {lnd} ({}) ще не завершено (стан {state}) — дочекайтеся його або \
+             ухваліть рішення",
+            doc_word(doc_type)
+        ),
+        B::OfflineBacklog { count, lnd } => format!(
+            "не дійшли до ДПС: {count} (перший — № {lnd}) — поверніть касу онлайн і дочекайтеся \
+             їх передачі"
+        ),
+        B::OfflineSessionOpen { .. } => "каса в офлайн-сесії — поверніть її онлайн і \
+             дочекайтеся передачі офлайн-документів"
+            .to_string(),
+        B::OfflineNotices {
+            undelivered,
+            without_end,
+            ..
+        } => {
+            let mut parts = Vec::new();
+            if *undelivered > 0 {
+                parts.push(format!(
+                    "не доставлено повідомлень про початок чи завершення офлайну: {undelivered}"
+                ));
+            }
+            if *without_end > 0 {
+                parts.push(format!(
+                    "офлайн-сесій, про завершення яких ДПС не отримала повідомлення: {without_end}"
+                ));
+            }
+            format!(
+                "{} — спершу мають дійти всі повідомлення про офлайн",
+                parts.join("; ")
+            )
+        }
+        B::ManualReconciliation {
+            count,
+            lnd,
+            doc_type,
+        } => format!(
+            "на ручній звірці: {count} (перший — № {lnd}, {}) — спершу ухваліть рішення щодо них",
+            doc_word(doc_type)
+        ),
+        B::ZUndelivered { count, lnd, .. } => {
+            format!("не доставлено Z-звітів: {count} (перший — № {lnd}) — дочекайтеся їх передачі")
+        }
+        B::ShiftOpenOnServer => "у ДПС відкрита зміна цієї каси — закрийте її Z-звітом".to_string(),
+        B::OfflineOnServer => {
+            "ДПС вважає касу офлайн — офлайн-сесію в ДПС не завершено".to_string()
+        }
+        B::NoDocumentOnServer { issued } => format!(
+            "у ДПС немає жодного документа цієї каси, хоча шлюз їх видавав ({issued}) — \
+             перевірте адресу ДПС (тестова чи робоча) і номер каси"
+        ),
+        B::LatestNotOurs {
+            dps_last_chk_id, ..
+        } => format!(
+            "останній документ у ДПС ({dps_last_chk_id}) видав не цей шлюз — касою працювали в \
+             іншій програмі: завершіть роботу в ній або прийміть касу заново (adopt-register)"
+        ),
+        B::LatestNotZ {
+            dps_last_chk_id, ..
+        } => format!(
+            "останній документ у ДПС ({dps_last_chk_id}) — наш, але не Z-звіт — закрийте зміну \
+             Z-звітом"
+        ),
     }
 }
 
@@ -1494,6 +1715,77 @@ mod tests {
         assert!(
             one.contains("Невикористані офлайн-коди каси (1) буде вилучено"),
             "{one}"
+        );
+    }
+
+    /// The check before deregistration in plain words: a refusal by the tax service is not "try
+    /// later"; each mode names its own way out; the offline notices name only what is missing.
+    #[test]
+    fn the_check_before_deregistration_says_what_to_do_in_plain_words() {
+        use crate::services::reconciliation::adopt::{NotAsked, NotAskedClass};
+        use crate::services::reconciliation::deregistration_check::Blocker;
+        let asked = |class| NotAsked {
+            question: "statusRro",
+            class,
+            error: "e".into(),
+        };
+        assert_eq!(
+            dereg_not_asked_text(&asked(NotAskedClass::Transport)),
+            "ДПС зараз недоступна — спробуйте пізніше."
+        );
+        let refused = dereg_not_asked_text(&asked(NotAskedClass::RefusedByServer));
+        assert!(
+            refused.starts_with("ДПС відмовила відповідати"),
+            "{refused}"
+        );
+        assert!(!refused.contains("спробуйте пізніше"), "{refused}");
+
+        let mode = |mode: &str| {
+            dereg_blocker_text(&Blocker::NodeMode {
+                mode: mode.to_string(),
+            })
+        };
+        for (m, way_out) in [
+            ("STOP_MODE", "спершу усуньте причину і зніміть стоп"),
+            ("BLOCKED", "спершу зніміть блокування"),
+            (
+                "OFFLINE",
+                "поверніть касу онлайн і дочекайтеся передачі офлайн-документів",
+            ),
+            (
+                "GOING_OFFLINE",
+                "поверніть касу онлайн і дочекайтеся передачі офлайн-документів",
+            ),
+            (
+                "GOING_ONLINE",
+                "дочекайтеся, поки служба дошле офлайн-документи",
+            ),
+            ("CRYPTO_DEGRADED", "спершу поверніть касу в режим онлайн"),
+        ] {
+            assert_eq!(
+                mode(m),
+                format!("зараз: {} — {way_out}", mode_word(m)),
+                "{m}"
+            );
+        }
+
+        let notices = |undelivered: i64, without_end: i64| {
+            dereg_blocker_text(&Blocker::OfflineNotices {
+                undelivered,
+                first_lnd: Some(4),
+                without_end,
+            })
+        };
+        assert_eq!(
+            notices(2, 0),
+            "не доставлено повідомлень про початок чи завершення офлайну: 2 — спершу мають дійти \
+             всі повідомлення про офлайн"
+        );
+        assert_eq!(
+            notices(2, 1),
+            "не доставлено повідомлень про початок чи завершення офлайну: 2; офлайн-сесій, про \
+             завершення яких ДПС не отримала повідомлення: 1 — спершу мають дійти всі \
+             повідомлення про офлайн"
         );
     }
 }

@@ -25,6 +25,9 @@
 /// a document here from the tax service's latest document (`prro admin adopt-register`).
 pub mod adopt;
 pub mod boot_phase;
+/// May this register be taken off the tax service's books? — READ-ONLY
+/// (`prro admin check-before-deregistration`): nothing written, nothing sent but two questions.
+pub mod deregistration_check;
 pub mod er_redrive_policy;
 pub mod guard;
 /// bd `PRRO_GATE-6bj` step 1 — ask DPS what it holds while a transient outcome is HELD, and record

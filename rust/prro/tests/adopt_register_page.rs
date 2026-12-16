@@ -232,11 +232,15 @@ async fn the_page_offers_adoption_only_where_it_applies() {
         r.body
     };
 
-    // The shift open here: not offered.
+    // The shift open here: not offered (the read-only check before deregistration always is).
     let body = page(router.clone(), cookie.clone()).await;
     assert_eq!(
         offered(&body),
-        vec!["go-offline", "request-offline-codes"],
+        vec![
+            "go-offline",
+            "request-offline-codes",
+            "check-before-deregistration"
+        ],
         "{body}"
     );
 
@@ -249,7 +253,12 @@ async fn the_page_offers_adoption_only_where_it_applies() {
     let body = page(router.clone(), cookie.clone()).await;
     assert_eq!(
         offered(&body),
-        vec!["go-offline", "request-offline-codes", "adopt-register"],
+        vec![
+            "go-offline",
+            "request-offline-codes",
+            "adopt-register",
+            "check-before-deregistration"
+        ],
         "{body}"
     );
     for words in [
@@ -298,7 +307,11 @@ async fn the_page_offers_adoption_only_where_it_applies() {
     let body = page(router.clone(), cookie.clone()).await;
     assert_eq!(
         offered(&body),
-        vec!["go-offline", "request-offline-codes"],
+        vec![
+            "go-offline",
+            "request-offline-codes",
+            "check-before-deregistration"
+        ],
         "{body}"
     );
     service.stop().await;

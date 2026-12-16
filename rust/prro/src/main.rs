@@ -160,7 +160,7 @@ enum UpdateCmd {
 
 /// The commands that change the ledger — `reset-stop-mode`, `recheck-tip`, `check-held`,
 /// `resolve-operator-pending`, `go-offline`, `go-online`, `request-offline-codes`,
-/// `adopt-register` — work with
+/// `adopt-register` (and the read-only `check-before-deregistration`) — work with
 /// the service running: the request goes to the service's control channel (`[control]`) and the
 /// SERVICE runs it, under the register's lock; with the service stopped the command runs by
 /// itself. With the service running but its channel unreachable they refuse (exit 69) and change
@@ -277,6 +277,24 @@ enum AdminCmd {
     /// held document (by content), otherwise the hold stays for the operator. Never re-sends.
     /// Runs while the service runs (the service does it). Exit 0 when resolved or nothing is held; 65 when kept.
     CheckHeld {
+        #[arg(long)]
+        config: PathBuf,
+        /// The register's fiscal number.
+        #[arg(long = "fn")]
+        fiscal_number: String,
+    },
+
+    /// Before the register is taken off the tax service's books (Order 317, section III point 2:
+    /// every offline copy, every Z report and the offline notices delivered first) — READ-ONLY.
+    /// Checks here: the register and its cashier key, the mode ONLINE, the shift closed, nothing
+    /// in flight or awaiting a ruling, no undelivered offline document or notice, nothing in
+    /// manual reconciliation, every Z report delivered; asks the tax service (statusRro,
+    /// lastChk): no shift open and not offline there, its latest document ours and a Z report.
+    /// One line each, then the verdict. Writes nothing (no audit row), sends no document; the
+    /// gateway has no action that removes a register. Runs while the service runs (the service
+    /// does it) or with it stopped. Exit 0 — can be deregistered; 65 — not yet; 75 / 77 — the
+    /// tax service could not be asked.
+    CheckBeforeDeregistration {
         #[arg(long)]
         config: PathBuf,
         /// The register's fiscal number.
@@ -1377,6 +1395,17 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 config,
                 fiscal_number,
             } => ledger_action(&config, ActionRequest::CheckHeld { fiscal_number }, None).await,
+            AdminCmd::CheckBeforeDeregistration {
+                config,
+                fiscal_number,
+            } => {
+                ledger_action(
+                    &config,
+                    ActionRequest::CheckBeforeDeregistration { fiscal_number },
+                    None,
+                )
+                .await
+            }
             AdminCmd::ResolveOperatorPending {
                 config,
                 fiscal_number,
