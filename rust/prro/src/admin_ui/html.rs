@@ -72,6 +72,7 @@ main.content{min-width:0;width:100%;max-width:1440px;padding:var(--s5) var(--s6)
 body.bare{display:flex;flex-direction:column;min-height:100vh}
 main.bare{flex:1;width:100%;max-width:960px;margin:0 auto;padding:var(--s5) var(--s4)}
 body.bare>.foot{text-align:center;padding:var(--s3) var(--s4) var(--s5);color:var(--muted);font-size:.8rem}
+.bare-brand{text-align:center;font-weight:700;color:var(--muted);padding-top:10vh}
 h1{font-size:1.5rem;line-height:1.25;margin:0 0 var(--s4)}
 h2{font-size:1.1rem;line-height:1.3;margin:var(--s6) 0 var(--s3)}
 h3{font-size:1rem;margin:var(--s4) 0 var(--s2)}
@@ -88,12 +89,12 @@ white-space:nowrap}
 .back{margin:0 0 var(--s3);font-size:.9rem}
 .back a{text-decoration:none}
 .content>form{margin-bottom:var(--s4)}
-table.regs .reg-link{font-weight:700;color:var(--text);text-decoration:none;white-space:nowrap}
-table.regs .reg-link:hover{color:var(--accent)}
-table.regs td.reg{min-width:14rem}
-table.regs td.attn-col{min-width:16rem}
-table.regs td.attn-col>p{margin:0}
-table.regs td.go{text-align:right;white-space:nowrap}
+table.regs .reg-link{font-weight:700;text-decoration:none;white-space:nowrap}
+table.regs .reg-link:hover{text-decoration:underline}
+table.regs td.reg{min-width:12rem}
+table.regs td.reg .small{margin-top:2px}
+table.regs td.attn-col{min-width:15rem}
+table.regs ul.attn{margin:0}
 .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(340px,1fr));gap:var(--s4)}
 .card{background:var(--card);border:1px solid var(--line);border-radius:var(--radius);
 padding:var(--s4) 20px;box-shadow:0 1px 2px rgba(16,24,40,.04);min-width:0}
@@ -106,7 +107,7 @@ padding:var(--s4) 20px;box-shadow:0 1px 2px rgba(16,24,40,.04);min-width:0}
 dl{display:grid;grid-template-columns:minmax(8rem,max-content) minmax(0,1fr);gap:6px var(--s4);margin:0}
 dt{color:var(--muted)}dd{margin:0;min-width:0;overflow-wrap:anywhere}
 .badge{display:inline-block;padding:1px 9px;border-radius:999px;font-size:.85rem;font-weight:600;
-border:1px solid currentColor;line-height:1.5}
+border:1px solid currentColor;line-height:1.5;white-space:nowrap}
 .ok{color:var(--ok);background:var(--ok-bg)}.warn{color:var(--warn);background:var(--warn-bg)}
 .bad{color:var(--bad);background:var(--bad-bg)}.info{color:var(--info);background:var(--info-bg)}
 .neutral{color:var(--muted)}
@@ -118,6 +119,7 @@ p.banner{max-width:none}
 color:var(--text)}
 .empty{background:var(--card);border:1px dashed var(--line-strong);border-radius:var(--radius);
 padding:var(--s3) var(--s4);color:var(--muted);margin:0}
+p.empty{max-width:none}
 label{display:block;font-size:.85rem;color:var(--muted);margin-bottom:3px}
 label:has(>input[type=checkbox]),label:has(>input[type=radio]){display:flex;align-items:center;
 gap:6px;color:var(--text);font-size:.95rem;margin:0}
@@ -148,10 +150,11 @@ thead th{background:var(--thead);color:var(--muted);font-weight:600;font-size:.8
 tbody tr:last-child>td,tbody tr:last-child>th{border-bottom:none}
 tbody tr:hover>td{background:var(--row-hover)}
 td.num,th.num{text-align:right;white-space:nowrap}
-td input{width:100%;min-width:6rem}
-td .row-form input{width:8rem;min-width:0}
+td.mono{word-break:normal;overflow-wrap:break-word}
+td input:not([type=checkbox]):not([type=radio]){width:100%;min-width:6rem}
+td .row-form input:not([type=checkbox]):not([type=radio]){width:8rem;min-width:0}
 .pager{display:flex;flex-wrap:wrap;gap:var(--s2) var(--s4);margin:var(--s3) 0}
-.login{max-width:380px;margin:12vh auto 0}
+.login{max-width:380px;margin:var(--s3) auto 0}
 .login form{display:grid;gap:var(--s3)}
 .login input{width:100%}
 .stack{display:grid;gap:var(--s3);max-width:420px}.stack input,.stack select{width:100%}
@@ -331,7 +334,8 @@ pub fn page_in(
             sidebar(section, csrf, &version)
         ),
         None => format!(
-            "<body class=\"bare\"><main class=\"bare\">{body_html}</main>\
+            "<body class=\"bare\"><div class=\"bare-brand\">ПРРО шлюз · адміністрування</div>\
+             <main class=\"bare\">{body_html}</main>\
              <footer class=\"foot\">{version}</footer></body>"
         ),
     };

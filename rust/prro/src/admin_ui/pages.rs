@@ -397,28 +397,42 @@ fn backlog_words(backlog: i64) -> String {
     }
 }
 
+/// The primary cashier's key: its expiry, or "not loaded".
+fn key_expiry(v: &RegisterView, now: DateTime<Utc>) -> String {
+    match &v.key {
+        Some(k) => key_badge(k.valid_to, now),
+        None => badge("ключ не завантажено", Tone::Bad),
+    }
+}
+
 /// The primary cashier's key: its expiry and holder, or "not loaded".
 fn key_html(v: &RegisterView, now: DateTime<Utc>) -> String {
     match &v.key {
         Some(k) => format!(
             "{}<div class=\"small\">{}</div>",
-            key_badge(k.valid_to, now),
+            key_expiry(v, now),
             esc(&k.holder)
         ),
-        None => badge("ключ не завантажено", Tone::Bad),
+        None => key_expiry(v, now),
     }
 }
 
-/// "Усе гаразд", or "Потребує уваги" and a sentence per attention code (a register the start's
-/// tip guard blocked: what happened and «Прийняти касу заново»).
+/// "Усе гаразд", or "Потребує уваги" and the list of what needs attention.
 fn attention_html(v: &RegisterView, s: &StatusResponse) -> String {
     if s.attention.is_empty() {
         return format!("<p>{}</p>", badge("Усе гаразд", Tone::Ok));
     }
-    let mut out = format!(
-        "<p>{}</p><ul class=\"attn\">",
-        badge("Потребує уваги", Tone::Bad)
-    );
+    format!(
+        "<p>{}</p>{}",
+        badge("Потребує уваги", Tone::Bad),
+        attention_list(v, s)
+    )
+}
+
+/// A sentence per attention code (a register the start's tip guard blocked: what happened and
+/// «Прийняти касу заново»).
+fn attention_list(v: &RegisterView, s: &StatusResponse) -> String {
+    let mut out = String::from("<ul class=\"attn\">");
     for code in &s.attention {
         if let (Some(r), "NODE_BLOCKED") = (&v.readopt, code.as_str()) {
             out.push_str(&format!(
@@ -439,16 +453,16 @@ fn attention_html(v: &RegisterView, s: &StatusResponse) -> String {
 /// The overview's table of registers: its head.
 const OVERVIEW_HEAD: &str = "<div class=\"table-wrap\"><table class=\"regs\"><thead><tr>\
      <th>Каса</th><th>Режим</th><th>Зміна</th><th>Офлайн</th><th>Ключ</th>\
-     <th>Потребує уваги</th><th></th></tr></thead><tbody>";
+     <th>Потребує уваги</th></tr></thead><tbody>";
 
-/// One register as a row of the overview's table: the register (its number, test or
-/// production, payer and point), its mode, shift, offline time, key, what needs attention, and
-/// the link to its page.
+/// One register as a row of the overview's table: the register (its number — the link to its
+/// page —, test or production, payer and point), its mode, shift, offline time (and the
+/// undelivered documents when there are some), key expiry, and what needs attention.
 fn overview_row(v: &RegisterView, names: &HashMap<String, String>, now: DateTime<Utc>) -> String {
     let f = esc(&v.cfg.fiscal_number);
     let mut out = format!(
-        "<tr><td class=\"reg\"><a class=\"reg-link\" href=\"/kasa/{f}\">Каса {f}</a> {}\
-         <div class=\"small\">{}</div></td>",
+        "<tr><td class=\"reg\"><a class=\"reg-link\" href=\"/kasa/{f}\">Каса {f}</a>\
+         <div class=\"small\">{} {}</div></td>",
         fiscal_mode_badge(v.cfg.fiscal_mode),
         names_line(&v.cfg)
     );
@@ -462,25 +476,28 @@ fn overview_row(v: &RegisterView, names: &HashMap<String, String>, now: DateTime
                 String::new()
             } else {
                 format!(
-                    "<div class=\"small\">Не передано в ДПС: {}</div>",
-                    esc(&backlog_words(s.offline_backlog))
+                    "<div class=\"small\">Не передано в ДПС: {} {}</div>",
+                    s.offline_backlog,
+                    plural(s.offline_backlog, "документ", "документи", "документів")
                 )
+            };
+            let attention = if s.attention.is_empty() {
+                badge("Усе гаразд", Tone::Ok)
+            } else {
+                attention_list(v, s)
             };
             out.push_str(&format!(
                 "<td>{}</td><td>{}</td><td>{}<div class=\"small\">{}</div>{backlog}</td>\
-                 <td>{}</td><td class=\"attn-col\">{}</td>",
+                 <td>{}</td><td class=\"attn-col\">{attention}</td>",
                 node_mode_badge(s),
                 shift_html(v, s, names),
                 month_badge(s),
                 esc(&session_line(v)),
-                key_html(v, now),
-                attention_html(v, s)
+                key_expiry(v, now),
             ));
         }
     }
-    out.push_str(&format!(
-        "<td class=\"go\"><a class=\"btn secondary\" href=\"/kasa/{f}\">Відкрити</a></td></tr>"
-    ));
+    out.push_str("</tr>");
     out
 }
 
@@ -1475,9 +1492,10 @@ mod tests {
         }
     }
 
-    /// The overview's row: the register (number, test or production, payer · point), mode,
-    /// shift, offline time — the undelivered documents only when there are some —, key,
-    /// attention and the link; a register that never started says so across the columns.
+    /// The overview's row: the register (its number linking to its page, test or production,
+    /// payer · point), mode, shift, offline time — the undelivered documents only when there
+    /// are some —, key, and what needs attention; a register that never started says so
+    /// across the columns.
     #[test]
     fn an_overview_row_says_the_registers_state() {
         let now = Utc::now();
@@ -1485,35 +1503,34 @@ mod tests {
         let row = overview_row(&view(Some(status(0, &[]))), &names, now);
         for part in [
             "<tr><td class=\"reg\"><a class=\"reg-link\" href=\"/kasa/4000000001\">Каса \
-             4000000001</a> <span class=\"badge info\">тестова</span>\
-             <div class=\"small\">ФОП Тест · Кіоск</div></td>",
+             4000000001</a><div class=\"small\"><span class=\"badge info\">тестова</span> \
+             ФОП Тест · Кіоск</div></td>",
             "онлайн",
             "закрита",
             "0 год 00 хв з 168 год",
             "<div class=\"small\">зараз не в офлайні (ліміт 36 год)</div>",
-            "ключ не завантажено",
-            "<td class=\"attn-col\"><p><span class=\"badge ok\">Усе гаразд</span></p></td>",
-            "<td class=\"go\"><a class=\"btn secondary\" href=\"/kasa/4000000001\">Відкрити</a>\
-             </td></tr>",
+            "<td><span class=\"badge bad\">ключ не завантажено</span></td>",
+            "<td class=\"attn-col\"><span class=\"badge ok\">Усе гаразд</span></td></tr>",
         ] {
             assert!(row.contains(part), "{part}: {row}");
         }
         assert!(!row.contains("Не передано"), "nothing undelivered: {row}");
         let row = overview_row(&view(Some(status(5, &["NO_OFFLINE_CODES"]))), &names, now);
         for part in [
-            "<div class=\"small\">Не передано в ДПС: 5 документів (передадуться",
-            "Потребує уваги",
-            "<li>Закінчилися офлайн-коди",
+            "<div class=\"small\">Не передано в ДПС: 5 документів</div>",
+            "<td class=\"attn-col\"><ul class=\"attn\"><li>Закінчилися офлайн-коди",
         ] {
             assert!(row.contains(part), "{part}: {row}");
         }
         assert!(!row.contains("Усе гаразд"), "{row}");
         let row = overview_row(&view(None), &names, now);
         assert!(
-            row.contains("<td colspan=\"5\" class=\"small\">Каса ще не запускалась"),
+            row.ends_with(
+                "<td colspan=\"5\" class=\"small\">Каса ще не запускалась у цьому шлюзі (немає \
+                 робочого стану).</td></tr>"
+            ),
             "{row}"
         );
-        assert!(row.ends_with("Відкрити</a></td></tr>"), "{row}");
     }
 
     /// The register's card on its page: test or production with payer · point, then the facts;
