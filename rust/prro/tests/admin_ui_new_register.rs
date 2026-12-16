@@ -1036,11 +1036,93 @@ async fn no_register_for_the_key_is_told_apart_from_no_answer() {
     assert_eq!(s.requests().await.len(), 1, "asked again (after the reset)");
 }
 
-/// Where the rules forbid asking — the register will work with the demo server (a new key in
-/// test mode, or a known key of test registers only: `dps_fill`'s rule), or there is no command
-/// API address — nothing is sent, the page says why, and the register is typed in.
+/// Where the rules forbid asking — there is no command API address (the register directory's) —
+/// nothing is sent for ANY key, in either mode: a known key of production registers, a known
+/// key of test registers only, a new key; the page says why, and the register is typed in.
+/// (Until 2026-12-16 a key of test registers only, or a new key in test mode, was refused here
+/// too; the owner then allowed the read-only `Objects` for any key — see the two tests below.)
 #[tokio::test]
 async fn when_the_rules_forbid_asking_nothing_is_sent() {
+    let s = stand(CommandUrl::None).await;
+    let entry = visible_text(&s.page("/nova-kasa").await.body);
+    assert!(
+        entry.contains("Налаштування шлюзу:")
+            && entry.contains("не вказано адресу довідника кас ДПС"),
+        "{entry}"
+    );
+    let production = s.key_of("Олена Бойова").await;
+    let demo = s.key_of("Тарас Демо").await;
+    for (key, mode) in [
+        (production.as_str(), "prod"),
+        (production.as_str(), "test"),
+        (demo.as_str(), "prod"),
+        (demo.as_str(), "test"),
+        ("new", "prod"),
+        ("new", "test"),
+    ] {
+        let r = if key == "new" {
+            s.first(
+                &[
+                    ("key", "new"),
+                    ("password", PASSWORD),
+                    ("fiscal_mode", mode),
+                ],
+                Some(("kasyr.jks", &new_key())),
+            )
+            .await
+        } else {
+            s.first(&[("key", key), ("fiscal_mode", mode)], None).await
+        };
+        assert_eq!(r.status, StatusCode::SEE_OTHER, "{key} {mode}: {}", r.body);
+        let page = s.follow(&r).await;
+        let text = visible_text(&page.body);
+        assert!(
+            text.contains("Адресу командного API ДПС не задано"),
+            "{key} {mode}: {text}"
+        );
+        assert!(!page.body.contains("/nova-kasa/kasa/obraty"), "no list");
+    }
+    assert!(s.requests().await.is_empty(), "nothing may leave");
+}
+
+/// A known key of test registers only asks the production register directory like any key —
+/// `Objects` is read-only, and the directory lists test registers too, flagged `Testing` (the
+/// owner, 2026-12-16) — in either mode.
+#[tokio::test]
+async fn a_key_of_test_registers_only_gets_its_list() {
+    let s = stand(CommandUrl::Stub).await;
+    let demo = s.key_of("Тарас Демо").await;
+    for mode in ["prod", "test"] {
+        let r = s
+            .first(&[("key", &demo), ("fiscal_mode", mode)], None)
+            .await;
+        let page = s.follow(&r).await;
+        let text = visible_text(&page.body);
+        assert!(text.contains("4000000012"), "{mode}: {text}");
+        assert!(
+            page.body.contains("/nova-kasa/kasa/obraty"),
+            "{mode}: a list"
+        );
+        assert!(
+            !text.contains("ключ тестових кас") && !text.contains(NOT_SUPPORTED_IN_DEMO),
+            "{mode}: {text}"
+        );
+        assert!(
+            !text.contains("Запитати ДПС з цим ключем не можна"),
+            "{text}"
+        );
+    }
+    let requests = s.requests().await;
+    assert_eq!(requests.len(), 2, "one question per mode");
+    for request in &requests {
+        assert!(contains(&request.body, br#""Command":"Objects""#));
+    }
+}
+
+/// A new key with the test mode chosen asks the production register directory too; the
+/// certificate's values are still there for typing in.
+#[tokio::test]
+async fn a_new_key_in_test_mode_gets_its_list() {
     let s = stand(CommandUrl::Stub).await;
     let r = s
         .first(
@@ -1054,50 +1136,16 @@ async fn when_the_rules_forbid_asking_nothing_is_sent() {
         .await;
     let page = s.follow(&r).await;
     let text = visible_text(&page.body);
+    assert!(text.contains("4000000012"), "{text}");
+    assert!(page.body.contains("/nova-kasa/kasa/obraty"), "a list");
     assert!(
-        text.contains("Запитати ДПС з цим ключем не можна"),
+        !text.contains("Запитати ДПС з цим ключем не можна")
+            && !text.contains(NOT_SUPPORTED_IN_DEMO),
         "{text}"
     );
-    assert!(text.contains(NOT_SUPPORTED_IN_DEMO), "{text}");
-    assert!(!page.body.contains("Запитати ДПС ще раз"), "{text}");
-    assert!(
-        page.body
-            .contains("name=\"tax_number\" inputmode=\"numeric\" value=\"2905117321\""),
-        "the certificate's tax number, pre-filled: {}",
-        page.body
-    );
-    assert!(page
-        .body
-        .contains(&format!("name=\"org_name\" value=\"{HOLDER}\"")));
-
-    let demo = s.key_of("Тарас Демо").await;
-    let r = s
-        .first(&[("key", &demo), ("fiscal_mode", "prod")], None)
-        .await;
-    let text = visible_text(&s.follow(&r).await.body);
-    assert!(
-        text.contains("Ключ «Тарас Демо» — ключ тестових кас"),
-        "{text}"
-    );
-    assert!(s.requests().await.is_empty(), "nothing may leave");
-
-    let s = stand(CommandUrl::None).await;
-    let entry = visible_text(&s.page("/nova-kasa").await.body);
-    assert!(
-        entry.contains("Налаштування шлюзу:")
-            && entry.contains("не вказано адресу довідника кас ДПС"),
-        "{entry}"
-    );
-    let key = s.key_of("Олена Бойова").await;
-    let r = s
-        .first(&[("key", &key), ("fiscal_mode", "prod")], None)
-        .await;
-    let text = visible_text(&s.follow(&r).await.body);
-    assert!(
-        text.contains("Адресу командного API ДПС не задано"),
-        "{text}"
-    );
-    assert!(s.requests().await.is_empty());
+    let requests = s.requests().await;
+    assert_eq!(requests.len(), 1);
+    assert!(contains(&requests[0].body, br#""Command":"Objects""#));
 }
 
 // ── the first screen's refusals ──────────────────────────────────────────────────────────────

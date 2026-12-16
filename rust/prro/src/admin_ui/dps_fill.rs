@@ -5,8 +5,10 @@
 //! owner's key serves several registers); it is chosen by the cashier's row, and its file,
 //! path and password are never put on a page. The gateway asks `Objects` with it (read-only,
 //! signed by that key, loaded the way the service loads a cashier's key) at the PRODUCTION
-//! command API (`[supervisor.dps] command_url`). A key registered on test registers only is a
-//! demo key: the demo server has no command API, so it is told so and nothing is sent.
+//! command API (`[supervisor.dps] command_url`) — whatever registers the key serves, test ones
+//! too: the production directory lists test registers as well, with their `Testing` flag (the
+//! owner, 2026-12-16: "it is only reading"). Without that address nothing is asked. (The demo
+//! rule, `admin::register_command_access`, still governs every question ABOUT a register.)
 //!
 //! A pick asks again (the list is never trusted back from the browser) and only FILLS the
 //! form; the register is added by "Додати касу" — the slice-C function (`add_fn_by`) with its
@@ -179,9 +181,7 @@ pub(super) fn card(sess: &Session, keys: &[KnownKey]) -> String {
          <div><button type=\"submit\">Показати каси цього ключа</button></div></form>\
          <p class=\"small\">Шлюз запитає в довіднику фіскального сервера ДПС (лише читання), з якими \
          касами може працювати ключ, і заповнить форму обраною касою; режим підставить за \
-         позначкою ДПС, а змінити його можете ви. Додасте касу теж ви. Демо-сервер ДПС такого \
-         запиту не підтримує — для \
-         ключа тестових кас заповніть форму вручну.</p></div>",
+         позначкою ДПС, а змінити його можете ви. Додасте касу теж ви.</p></div>",
         esc(&sess.csrf)
     ));
     out
@@ -230,9 +230,10 @@ pub fn registers_of(answer: &crate::transports::dps_cmd::ObjectsAnswer) -> Vec<D
 /// nothing when false or absent.
 pub const TESTING_NOTE: &str = "ДПС позначає цю касу як тестову (Testing)";
 
-/// The client that asks the production command API with the chosen key — or, in words, why
-/// nothing is asked: an unknown key, a demo key (nothing is sent, the key is not even
-/// opened), no command API address, a key that does not open.
+/// The client that asks the production command API's register directory (`Objects`) with the
+/// chosen key — any key, whatever registers it serves (a read-only question) — or, in words,
+/// why nothing is asked: an unknown key, no command API address (nothing is sent, the key is not
+/// even opened), a key that does not open.
 pub(super) async fn client_for_key(
     st: &AdminUiState,
     s: &AdminSettings,
@@ -248,29 +249,6 @@ pub(super) async fn client_for_key(
         "Не вдалося прочитати касирів — подробиці в журналі служби.".to_string()
     })?;
     let key = keys.into_iter().find(|k| k.id == id).ok_or(stale)?;
-
-    // The demo rule over the registers the key serves: production if any of them is.
-    let registers: Vec<(String, FiscalMode)> = fiscal_number_config::list_all(&st.inner.main)
-        .await
-        .map_err(|e| {
-            tracing::error!(target: "prro::admin_ui", error = %e, "fiscal_number_config");
-            "Не вдалося прочитати каси — подробиці в журналі служби.".to_string()
-        })?
-        .into_iter()
-        .map(|r| (r.fiscal_number, r.fiscal_mode))
-        .collect();
-    let production = key.registers.iter().any(|f| {
-        matches!(
-            crate::admin::register_command_access(&s.config.supervisor, &registers, f),
-            Ok(CommandApiAccess::Production)
-        )
-    });
-    if !production {
-        return Err(format!(
-            "Ключ «{}» — ключ тестових кас: {NOT_SUPPORTED_IN_DEMO}. Заповніть форму вручну.",
-            key.name
-        ));
-    }
     let Some(url) = s.config.supervisor.dps_command_url() else {
         return Err(
             "Адресу командного API ДПС не задано (prro.toml, [supervisor.dps] \

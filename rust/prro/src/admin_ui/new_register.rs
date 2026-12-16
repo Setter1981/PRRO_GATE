@@ -89,7 +89,6 @@ use crate::runtime::coding::Coding;
 use crate::services::time_budget::Clock;
 use crate::transports::dps_cmd::{
     CmdOutcome, CommandApiAccess, CommandClientSettings, DpsCommandClient, HttpDpsCommandClient,
-    NOT_SUPPORTED_IN_DEMO,
 };
 
 type FormMap = Form<HashMap<String, String>>;
@@ -418,8 +417,8 @@ fn shown_of(cert_der: &[u8]) -> KeyShown {
 /// Why the tax service gave no list.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum AskFailure {
-    /// The rules forbid asking with this key (the demo rule, no command API address, no
-    /// certificate to sign with) — the reason in words.
+    /// Nothing can be asked with this key (no command API address, no certificate to sign
+    /// with, a known key that does not open) — the reason in words.
     Forbidden(String),
     /// No answer: no connection, an error status, an answer that cannot be read.
     NoAnswer(String),
@@ -786,15 +785,16 @@ enum AskWith {
     New(Option<SigningSession>),
 }
 
-/// The name the register being added goes by in the demo rule.
+/// The name the register being added goes by in the routing check ([`mode_server`]).
 const NEW_REGISTER: &str = "нова каса";
 
-/// The registers the key may work with, from the tax service's `Objects` — or why not.
+/// The registers the key may work with, from the production register directory (`Objects`,
+/// read-only) — asked for any key, whichever mode the register will have: the directory lists
+/// test registers too, with their `Testing` flag — or why not.
 async fn ask(
     st: &AdminUiState,
     s: &AdminSettings,
     with: AskWith,
-    mode: FiscalMode,
 ) -> Result<Vec<DpsRegister>, AskFailure> {
     let client: Box<dyn DpsCommandClient> = match with {
         AskWith::Known(row_id) => {
@@ -805,19 +805,6 @@ async fn ask(
                 .0
         }
         AskWith::New(session) => {
-            // THE demo rule (`admin::register_command_access`), over the register being added
-            // in the chosen mode: a key the gateway does not know serves no register here yet.
-            let access = crate::admin::register_command_access(
-                &s.config.supervisor,
-                &[(NEW_REGISTER.to_string(), mode)],
-                NEW_REGISTER,
-            );
-            if !matches!(access, Ok(CommandApiAccess::Production)) {
-                return Err(AskFailure::Forbidden(format!(
-                    "Обрана каса працюватиме з тестовим сервером ДПС — {NOT_SUPPORTED_IN_DEMO}. \
-                     Введіть дані каси вручну нижче."
-                )));
-            }
             let Some(url) = s.config.supervisor.dps_command_url() else {
                 return Err(AskFailure::Forbidden(
                     "Адресу командного API ДПС не задано (prro.toml, [supervisor.dps] \
@@ -1605,7 +1592,7 @@ pub(super) async fn key_post(
             },
         };
         match with {
-            Ok(w) => listed_of(ask(&st, s, w, mode).await),
+            Ok(w) => listed_of(ask(&st, s, w).await),
             Err(m) => Listed::Failed(AskFailure::Forbidden(m)),
         }
     };
@@ -2003,15 +1990,15 @@ pub(super) async fn ask_again_post(
         Ok(x) => x,
         Err(r) => return r,
     };
-    let (Some(mode), 2..) = (view.mode, reachable(&view)) else {
+    if reachable(&view) < 2 {
         return to_step(reachable(&view), &id);
-    };
+    }
     let owner = Owner::of(&sess);
     let now = now(&st);
     let listed = match ask_with_draft(&st, &id, owner, now, &s.keys_dir) {
         Err(Lost) => return lost(&st, &sess).await,
         Ok(Err(m)) => Listed::Failed(AskFailure::Forbidden(m)),
-        Ok(Ok(w)) => listed_of(ask(&st, s, w, mode).await),
+        Ok(Ok(w)) => listed_of(ask(&st, s, w).await),
     };
     if st
         .inner
@@ -2035,9 +2022,9 @@ pub(super) async fn pick_post(
         Ok(x) => x,
         Err(r) => return r,
     };
-    let (Some(mode), 2..) = (view.mode, reachable(&view)) else {
+    if reachable(&view) < 2 {
         return to_step(reachable(&view), &id);
-    };
+    }
     let owner = Owner::of(&sess);
     let now = now(&st);
     let fiscal_number = form
@@ -2052,7 +2039,7 @@ pub(super) async fn pick_post(
             Ok(w) => w?,
             Err(Lost) => return Err(LOST.to_string()),
         };
-        let list = ask(&st, s, with, mode).await.map_err(|f| match f {
+        let list = ask(&st, s, with).await.map_err(|f| match f {
             AskFailure::Forbidden(m) | AskFailure::NoAnswer(m) => m,
             AskFailure::NoRegisters(_) => {
                 "ДПС тепер не називає жодної каси для цього ключа.".to_string()
