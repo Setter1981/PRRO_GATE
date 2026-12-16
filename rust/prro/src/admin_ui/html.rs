@@ -248,6 +248,9 @@ table.regs .badge{white-space:nowrap;font-size:.75rem;padding:0 4px}
 table.regs .mono{font-size:.78rem}
 table.regs a.badge{text-decoration:none}
 table.regs a.badge:hover{text-decoration:underline}
+/* The register card's facts: a long badge (the month with a lifted limit's note) wraps inside
+   the card; one line it is the same pill. */
+.reg-head+section.card>dl>dd>.badge{white-space:normal;border-radius:var(--radius)}
 "#;
 
 /// The sidebar's sections: a signed-in page names the one it belongs to, and that one is
