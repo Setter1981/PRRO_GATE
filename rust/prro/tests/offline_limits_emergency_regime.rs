@@ -763,6 +763,15 @@ async fn with_the_limits_enforced_the_refusal_stands_and_no_regime_row_is_writte
 // entering offline past an enforced 168 h is refused — automatically and by the operator alike.
 // ════════════════════════════════════════════════════════════════════════════
 
+/// The document state of an issued document, or the refusal's code.
+fn answer(result: Result<FiscalOutcome, FiscalError>) -> String {
+    match result {
+        Ok(o) => format!("{:?}", o.document_state),
+        Err(FiscalError::OfflineRefused { code, .. }) => code.to_string(),
+        Err(other) => format!("{other:?}"),
+    }
+}
+
 /// A binding whose tax service acknowledges `acks` documents, in order.
 async fn rebind_acking(app: &App, clock_ts: &str, acks: &[&str]) -> Arc<dyn WritePathEntry> {
     let dps: Arc<dyn DpsChannel> = Arc::new(
@@ -816,10 +825,11 @@ async fn with_the_limits_enforced_an_online_register_past_168h_still_sells_onlin
     );
 
     let wp = rebind_acking(&app, CLOCK_PAST_MONTH, &["DPS-SFN-SELL"]).await;
-    let outcome = drive(&*wp, app.db(), sell("idem-er-online-1"))
-        .await
-        .expect("an online sale of an ONLINE register is not refused for the month");
-    assert_eq!(outcome.document_state, DocState::Ack);
+    assert_eq!(
+        answer(drive(&*wp, app.db(), sell("idem-er-online-1")).await),
+        "Ack",
+        "an online sale of an ONLINE register is not refused for the month"
+    );
 
     // Offline it is refused: the same register taken offline (the library door asks nothing).
     prro::admin::go_offline(app.db(), FN, "net drop")
@@ -851,10 +861,11 @@ async fn with_the_limits_enforced_an_online_register_is_not_judged_by_an_open_se
     assert_eq!(mode(app.db()).await, "ONLINE");
 
     let wp = rebind_acking(&app, CLOCK_FRESH, &["DPS-SFN-SELL"]).await;
-    let outcome = drive(&*wp, app.db(), sell("idem-er-online-36"))
-        .await
-        .expect("an online sale of an ONLINE register is not refused for an offline session");
-    assert_eq!(outcome.document_state, DocState::Ack);
+    assert_eq!(
+        answer(drive(&*wp, app.db(), sell("idem-er-online-36")).await),
+        "Ack",
+        "an online sale of an ONLINE register is not refused for an offline session"
+    );
 }
 
 #[tokio::test]
