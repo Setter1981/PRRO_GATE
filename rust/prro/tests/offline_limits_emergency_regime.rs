@@ -718,7 +718,9 @@ async fn a_lifted_limit_passed_is_recorded_once_per_crossing() {
     assert_eq!(month.len(), 2, "{month:?}");
     assert_eq!(month[1].1["month"], "2026-08");
     assert_eq!(
-        audit(app.db(), offline_regime::EVENT_SESSION_36H_PASSED).await.len(),
+        audit(app.db(), offline_regime::EVENT_SESSION_36H_PASSED)
+            .await
+            .len(),
         1,
         "the same session is still the same crossing"
     );
@@ -731,6 +733,10 @@ async fn with_the_limits_enforced_the_refusal_stands_and_no_regime_row_is_writte
     let code = refused(drive(&*wp, app.db(), sell("idem-er-enf-1")).await);
 
     assert_eq!(code, "OFFLINE_SESSION_LIMIT_EXCEEDED");
-    assert!(audit(app.db(), offline_regime::EVENT_SESSION_36H_PASSED).await.is_empty());
-    assert!(audit(app.db(), offline_regime::EVENT_MONTH_168H_PASSED).await.is_empty());
+    assert!(audit(app.db(), offline_regime::EVENT_SESSION_36H_PASSED)
+        .await
+        .is_empty());
+    assert!(audit(app.db(), offline_regime::EVENT_MONTH_168H_PASSED)
+        .await
+        .is_empty());
 }
