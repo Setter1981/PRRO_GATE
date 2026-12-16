@@ -6,6 +6,7 @@ test-support	prro	prro	services::print_view::tests::a_row_whose_excise_cannot_be
 test-support	prro	prro	services::print_view::tests::a_short_form_row_has_no_excise_and_still_prints	false
 test-support	prro	prro	services::print_view::tests::a_short_form_tax_row_is_refused_unless_its_code_needs_no_rate	false
 test-support	prro	prro	services::print_view::tests::a_stored_hash_of_another_length_is_refused_not_printed	false
+test-support	prro	prro	services::print_view::tests::a_stored_stamp_of_any_shape_is_printed_as_stored	false
 test-support	prro	prro	services::print_view::tests::an_excise_of_nothing_prints_no_row_as_the_signed_z_writes_none	false
 test-support	prro	prro	services::print_view::tests::an_unreadable_refusal_names_what_could_not_be_read	false
 test-support	prro	prro	services::print_view::tests::error_codes_are_stable	false
