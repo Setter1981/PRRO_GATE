@@ -1,10 +1,19 @@
 //! Canonical envelope DTOs — wire contract between the Rust driver
-//! and the Python PRRO Gateway.
+//! and the PRRO gateway's ingress.
 //!
-//! Fields intentionally mirror `docs/superpowers/plans/2026-04-20-
-//! maria304-driver.md §5.2`.  Any schema drift must be reflected in
-//! both this module and `src/prro_gateway/adapters/maria304_native.py`
-//! (M7).  Serialisation is JSON via serde.
+//! The REQUEST side (`CanonicalCommand` and everything inside it) follows the
+//! Rust gateway's contract of today, `rust/prro/src/runtime/ingress/dto.rs`:
+//! `form_index` / `FORM` on a payment, the receipt-level `discount`,
+//! `CASH_ADVANCE_EPZ`.  That it does is PROVEN, not assumed: the requests
+//! `session::canonical` builds are pinned as golden JSON files
+//! (`tests/golden/canonical/*.json`, asserted by `tests/canonical_translate.rs`)
+//! and the gateway's own test `rust/prro/tests/ingress_dto_parity.rs` reads the
+//! SAME files into its real `deny_unknown_fields` types and runs them through
+//! its converter.  A field renamed on either side turns one of the two red.
+//!
+//! The RESPONSE side below (`CanonicalResponse`, `classify_response`) is still
+//! the shape of the retired Python gateway and is used only by the emulator's
+//! dispatcher; the Rust gateway's answers are read by the mirror as JSON.
 
 use serde::{Deserialize, Serialize};
 
@@ -50,6 +59,8 @@ pub enum CommandType {
     ServiceIn,
     ServiceOut,
     CashWithdrawal,
+    /// Cash handed out against a card (видача готівки за ЕПЗ).
+    CashAdvanceEpz,
     PeriodicReport,
 }
 
@@ -81,6 +92,10 @@ pub struct ReceiptPayload {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dual_tax_mode: Option<DualTaxMode>,
     pub totals: Totals,
+    /// A discount / markup on the WHOLE receipt (SELL / RETURN); the gateway
+    /// spreads it over the lines.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub discount: Option<Discount>,
     /// Raw wire commands accumulated inside the receipt, in submission
     /// order.  The Python adapter does the rich parsing on its side
     /// (invariant DRV-1 — no fiscal business logic in Rust).
@@ -139,12 +154,16 @@ pub struct CanonicalPayment {
     #[serde(rename = "type")]
     pub kind: PaymentKind,
     pub amount_kopecks: u64,
+    /// The number of the gateway's payment form: required for `FORM`; for the
+    /// four named kinds it may be left out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub form_index: Option<u8>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub acquirer_slip: Option<AcquirerSlip>,
 }
 
-/// Payment kind — the 4 Maria-standard codes.  Extra acquirer-
-/// specific classification happens on the Python side.
+/// Payment kind: the four forms every gateway register has, or any of its
+/// forms by number (`FORM` + `form_index`).
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub enum PaymentKind {
     #[serde(rename = "CASH")]
@@ -155,6 +174,8 @@ pub enum PaymentKind {
     Cashless2,
     #[serde(rename = "CASHLESS_3")]
     Cashless3,
+    #[serde(rename = "FORM")]
+    Form,
 }
 
 /// ЕПЗ slip — sourced from `AddSlip` / `PSDt` wire command.
@@ -215,6 +236,7 @@ mod tests {
                 payments: vec![CanonicalPayment {
                     kind: PaymentKind::Cash,
                     amount_kopecks: 2500,
+                    form_index: None,
                     acquirer_slip: None,
                 }],
                 dual_tax_mode: None,
@@ -222,6 +244,7 @@ mod tests {
                     sale_kopecks: 2500,
                     return_kopecks: 0,
                 },
+                discount: None,
                 raw_frames: Vec::new(),
             },
         };

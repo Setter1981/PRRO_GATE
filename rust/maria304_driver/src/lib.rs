@@ -19,9 +19,15 @@
 //!   per-session frame-trace ring buffer, atomic metrics counters.
 //! * [`admin`] — M10: minimal axum HTTP API exposing
 //!   per-FN + per-session state and aggregate metrics.
+//!
+//! `listener`, `admin`, the HTTP bridge and the log subscriber need the
+//! `runtime` feature (on by default); without it the crate is the codec, the
+//! protocol and the pure session layer only.
 
+#[cfg(feature = "runtime")]
 pub mod admin;
 pub mod bridge;
+#[cfg(feature = "runtime")]
 pub mod listener;
 pub mod observability;
 pub mod protocol;

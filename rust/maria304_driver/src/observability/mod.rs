@@ -13,9 +13,11 @@
 //!     metrics exporter (M10) aggregates into Prometheus series.
 
 pub mod frame_trace;
+#[cfg(feature = "runtime")]
 pub mod init;
 pub mod metrics;
 
 pub use frame_trace::{FrameTrace, FrameTraceEntry, FrameTraceKind};
+#[cfg(feature = "runtime")]
 pub use init::init_json_subscriber;
 pub use metrics::{MetricsSnapshot, SessionMetrics};
