@@ -13,11 +13,15 @@ fn mtime(p: &Path) -> SystemTime {
     std::fs::metadata(p).unwrap().modified().unwrap()
 }
 
+// Used by the access-time test, which is unix-only: on Windows these two are compiled but not
+// called.
+#[cfg_attr(not(unix), allow(dead_code))]
 fn atime(p: &Path) -> SystemTime {
     std::fs::metadata(p).unwrap().accessed().unwrap()
 }
 
 /// Set a file's access time far into the past (2001), its content and mtime untouched.
+#[cfg_attr(not(unix), allow(dead_code))]
 fn age(p: &Path) -> SystemTime {
     let t = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
     std::fs::File::open(p)
