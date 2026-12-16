@@ -280,6 +280,9 @@ pub fn classify(source: Source, kind: &str, code: &str) -> ProblemClass {
             | "INGRESS_EXCISE_WARNING_SPIRITS_NO_STAMP"
             | "INGRESS_EXCISE_WARNING_ORDINARY_GROUP"
             | "INGRESS_EXCISE_WARNING_ORDINARY_CODE" => C::OperatorAction,
+            // The audit rows of the excise refusals (`runtime::ingress::handler`, code = the
+            // refusal's code): the shop's catalogue or the register's settings need attention.
+            "INGRESS_EXCISE_REFUSED" | "INGRESS_EXCISE_STAMP_REFUSED" => C::OperatorAction,
             _ => C::OurDefect,
         },
         Source::Dps => match (kind, code) {
@@ -313,6 +316,13 @@ pub fn classify(source: Source, kind: &str, code: &str) -> ProblemClass {
             | "NODE_BLOCKED"
             | "NODE_STOP_MODE"
             | "STOP_MODE" => C::OperatorAction,
+            // The excise refusals (`runtime::ingress::convert`): the shop's catalogue or the
+            // register's settings need attention.
+            "EXCISE_SALE_NOT_ALLOWED"
+            | "EXCISE_UKTZED_REQUIRED"
+            | "EXCISE_STAMP_INVALID"
+            | "EXCISE_STAMP_REPEATED"
+            | "EXCISE_STAMP_COUNT_MISMATCH" => C::OperatorAction,
             "FISCAL_REJECTED" => C::TaxService,
             "READ_ONLY_COMMAND"
             | "UNSUPPORTED_COMMAND"
@@ -397,12 +407,46 @@ fn excise_warning_explanation(kind: &str, code: &str) -> Option<String> {
     })
 }
 
+/// An excise refusal (`runtime::ingress::convert`) in words, by its code — one sentence for the
+/// refusal counted at the answer and for its audit row, which both carry the code (no other
+/// source carries such a code).
+fn excise_refusal_explanation(code: &str) -> Option<&'static str> {
+    Some(match code {
+        "EXCISE_SALE_NOT_ALLOWED" => {
+            "Відмова, чек не видано: товар в акцизній податковій групі, а продаж підакцизних \
+             товарів на цій касі не дозволено. Якщо фіскальний номер каси внесено до ліцензії, \
+             увімкніть дозвіл у налаштуваннях каси; інакше перевірте податкову групу товару в \
+             довіднику касової програми."
+        }
+        "EXCISE_UKTZED_REQUIRED" => {
+            "Відмова, чек не видано: товар в акцизній податковій групі без коду УКТ ЗЕД. Додайте \
+             код УКТ ЗЕД товару в довіднику касової програми."
+        }
+        "EXCISE_STAMP_INVALID" => {
+            "Відмова, чек не видано: акцизна марка не з 4 латинських великих літер і 6 цифр. \
+             Перевірте сканер (розкладка, регістр) або введення марки."
+        }
+        "EXCISE_STAMP_REPEATED" => {
+            "Відмова, чек не видано: та сама акцизна марка в чеку двічі. Марку сканують один раз."
+        }
+        "EXCISE_STAMP_COUNT_MISMATCH" => {
+            "Відмова, чек не видано: каса продає лише цілими пляшками, а марок у рядку не \
+             стільки, скільки пляшок, або кількість не ціла. Якщо на точці наливають порціями, \
+             вимкніть «продаж лише цілими пляшками» в налаштуваннях каси."
+        }
+        _ => return None,
+    })
+}
+
 /// What a problem means, in plain Ukrainian (admin page and `prro admin problems`).
 pub fn explain(source: Source, kind: &str, code: &str) -> String {
     if source == Source::Audit {
         if let Some(text) = excise_warning_explanation(kind, code) {
             return text;
         }
+    }
+    if let Some(text) = excise_refusal_explanation(code) {
+        return text.to_string();
     }
     let specific: Option<&str> = match (source, kind) {
         (Source::Refusal, _) => Some(

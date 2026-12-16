@@ -639,7 +639,8 @@ pub(super) async fn register(
          <a href=\"/kasa/{0}/zvit\">Звіт за період →</a>\
          <a href=\"/kasa/{0}/nalashtuvannia\">Налаштування →</a>\
          <a href=\"/kasa/{0}/kasyr\">Касири та ключі →</a>\
-         <a href=\"/diahnostyka#kasa-{0}\">Діагностика →</a></p>",
+         <a href=\"/diahnostyka#kasa-{0}\">Діагностика →</a>\
+         <a href=\"/problemy?kasa={0}\">Журнал проблем каси →</a></p>",
         esc(&fiscal_number)
     ));
     match super::maintenance::summary(&st, &fiscal_number).await {
