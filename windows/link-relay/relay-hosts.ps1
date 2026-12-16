@@ -12,7 +12,8 @@
   Both clear the DNS cache, so the change applies to NEW connections at once. A connection
   the gateway already holds keeps going where it went: restart the gateway after On or Off.
   Start link-relay BEFORE On: it resolves the real address once, at start, and refuses to
-  start while this line is in place.
+  start while this line is in place. (windows/tls-bridge needs no such order: it asks DNS past
+  the hosts file; as a service with --manage-hosts it writes and removes this same line itself.)
 
   Asks for Administrator rights itself and goes on in a window of its own that stays open.
   ASCII only, so Windows PowerShell 5.1 reads it right without a byte order mark.
@@ -54,6 +55,14 @@ $lines = @($text -split "`r?`n")
 # Exactly that line: same letters, same case, nothing before or after it.
 $present = @($lines | Where-Object { $_ -ceq $Line }).Count -gt 0
 
+# A hosts file marked read-only refuses the write even to an administrator: take the mark off
+# for the write and put it back after (also when the write fails).
+$wasReadOnly = (Test-Path -LiteralPath $HostsFile) -and (Get-Item -LiteralPath $HostsFile -Force).IsReadOnly
+if ($wasReadOnly) {
+    Set-ItemProperty -LiteralPath $HostsFile -Name IsReadOnly -Value $false
+    Write-Host 'The hosts file was marked read-only: the mark is taken off for this change and put back after.'
+}
+try {
 if ($Action -eq 'On') {
     if ($present) {
         Write-Host "Already there: $Line"
@@ -71,6 +80,9 @@ if ($Action -eq 'On') {
         [IO.File]::WriteAllText($HostsFile, $kept, $Latin1)
         Write-Host "Removed from ${HostsFile}: $Line"
     }
+}
+} finally {
+    if ($wasReadOnly) { Set-ItemProperty -LiteralPath $HostsFile -Name IsReadOnly -Value $true }
 }
 
 ipconfig /flushdns | Out-Null
