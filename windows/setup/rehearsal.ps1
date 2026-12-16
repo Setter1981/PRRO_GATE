@@ -173,7 +173,7 @@ function Invoke-Captured([string]$exe, [string]$dir, [string[]]$arguments) {
 }
 
 # Настройки шлюза репетиции: ТЕСТОВЫЕ кассы, каждая на своём порту, демо-сервер ДПС.
-function New-GatewayToml($registers, [bool]$emergencyRegime = $false) {
+function New-GatewayToml($registers, [bool]$emergencyRegime = $false, [int]$adminPort = 8443) {
     $lines = @(
         '# Шлюз репетиции. ТЕСТОВАЯ касса, демо-сервер ДПС. Создано gateway-setup.cmd.'
         'app_name = "prro"'
@@ -184,8 +184,10 @@ function New-GatewayToml($registers, [bool]$emergencyRegime = $false) {
         'secure_db_path = "var/prro_secure.sqlite3"'
         ''
         '[admin_ui]'
-        'enabled = false'
-        'listen = "127.0.0.1:8443"'
+        '# Страница администрирования (журнал проблем, настройки касс, диагностика) — только на этом'
+        '# компьютере. Порт выбран при настройке: 8443 или следующий свободный до 8452.'
+        'enabled = true'
+        "listen = `"127.0.0.1:$adminPort`""
         ''
     )
     $number = 0
@@ -507,6 +509,11 @@ switch ($Action) {
             Fail $setUpMessage
         }
         $uniqueness = "Номери кас: кожна каса WebCheck і кожна каса шлюзу - по одному разу, порти різні$(if ($recorded.Count -gt 0) { ', з уже налаштованим на цьому шлюзі не конфліктують' }) - ok."
+        # Порт страницы администрирования: занятый порт не даст службе запуститься.
+        $adminPort = Select-AdminPort @($registers | ForEach-Object { [int]$_.port })
+        if ($adminPort -eq 0) {
+            Fail 'Порты 127.0.0.1:8443-8452 для страницы администрирования шлюза заняты другими программами: с такими настройками служба шлюза не запустится. Освободите один из них и запустите настройку ещё раз. Ничего не записано.'
+        }
 
         # Кассиры: из WebCheck программой импорта через шлюз — только для выбранных касс; не выходит — как раньше.
         $cashierMode = 'none'
@@ -553,6 +560,7 @@ switch ($Action) {
                 checks         = @($uniqueness)
                 writes         = @($ConfigFile, $SettingsFile, "$(Join-Path $GatewayDir 'var') - базы шлюза ($commands)")
                 emergency_regime = $emergencyRegime
+                admin_port     = $adminPort
             })
         Step 'Что будет сделано - проверьте'
         foreach ($line in @($summary)) { Write-Host $line }
@@ -572,7 +580,7 @@ switch ($Action) {
 
         Step 'Папки и настройки'
         New-Item -ItemType Directory -Force -Path (Join-Path $GatewayDir 'var'), $MirrorDir | Out-Null
-        [System.IO.File]::WriteAllText($ConfigFile, (New-GatewayToml $registers $emergencyRegime), $Utf8)
+        [System.IO.File]::WriteAllText($ConfigFile, (New-GatewayToml $registers $emergencyRegime $adminPort), $Utf8)
         $mapping.cashiers = @(Get-PlanCashiers $registers)
         Save-RigMapping $SettingsFile $mapping
         Write-Host "  $ConfigFile"

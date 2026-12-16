@@ -290,6 +290,24 @@ function Get-EmergencyRegimeText([bool]$regime) {
     return 'Лимиты офлайна 36 ч подряд и 168 ч в месяц действуют (emergency_regime = false).'
 }
 
+# Свободен ли сейчас порт на 127.0.0.1: занять его так же, как займёт шлюз, и сразу отпустить.
+function Test-LoopbackPortFree([int]$port) {
+    $listener = New-Object System.Net.Sockets.TcpListener ([System.Net.IPAddress]::Loopback, $port)
+    try { $listener.Start(); return $true }
+    catch { return $false }
+    finally { try { $listener.Stop() } catch { } }
+}
+
+# Порт страницы администрирования: 8443, если он свободен, иначе следующий свободный до 8452,
+# не порт кассы ($taken); ни одного — 0. $isFree подменяется только при проверке комплекта.
+function Select-AdminPort([int[]]$taken = @(), [scriptblock]$isFree = { param($p) Test-LoopbackPortFree $p }) {
+    foreach ($port in 8443..8452) {
+        if ($taken -contains $port) { continue }
+        if (& $isFree $port) { return $port }
+    }
+    return 0
+}
+
 # Сводка перед записью: что прочитано из WebCheck (выбранные и невыбранные кассы), что из файла
 # ответов, кто кассиры, что и куда будет записано. Налоговые номера — последними 4 цифрами.
 #   $setup: { source, registers (New-PlanRegister), cashier_mode = import | ask | none,
@@ -328,6 +346,11 @@ function Get-GatewaySetupSummary($webCheck, $setup) {
     $lines += 'Офлайн-коды касса шлюза запрашивает у ДПС сама, пока она онлайн и смена открыта, когда свободных остаётся не больше минимума (auto_replenish_codes = true).'
     if ($null -ne $setup.PSObject.Properties['emergency_regime']) {
         $lines += Get-EmergencyRegimeText ([bool]$setup.emergency_regime)
+    }
+    if ($null -ne $setup.PSObject.Properties['admin_port']) {
+        $lines += ''
+        $lines += "Страница администрирования шлюза: http://127.0.0.1:$($setup.admin_port)/ (в браузере на этом компьютере)."
+        $lines += 'PIN для первого входа — заводской 2101; страница сразу попросит сменить его на свой.'
     }
     $lines += ''
     switch ($setup.cashier_mode) {

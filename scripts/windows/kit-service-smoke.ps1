@@ -100,6 +100,12 @@ try {
         Check 'the service is running' (($null -ne $service) -and ($service.Status -eq 'Running'))
         $answer = Get-Answer
         Check 'the gateway answers GET /v1/status' (($null -ne $answer) -and ($answer.fiscal_number -eq $FiscalNumber))
+        # The admin page on the port the kit chose: one GET of its sign-in page, no PIN sent.
+        $login = $null
+        if ($tomlText -match 'listen = "127\.0\.0\.1:(\d+)"') {
+            try { $login = Invoke-WebRequest -Uri "http://127.0.0.1:$($Matches[1])/login" -UseBasicParsing -TimeoutSec 5 } catch { $login = $null }
+        }
+        Check 'the admin page answers with its sign-in page' (($null -ne $login) -and ([string]$login.Content).Contains('action="/login"'))
         Check 'the service logs into the kit''s data folder' (@(Get-ChildItem -Path (Join-Path $data 'gateway\logs') -Filter 'prro-service-*.log' -ErrorAction SilentlyContinue).Count -ge 1)
         # The gateway folder (ledger, protected store, logs): SYSTEM and Administrators only.
         . (Join-Path $kit 'rig-trust.ps1')

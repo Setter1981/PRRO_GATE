@@ -224,6 +224,20 @@ function Test-AutoCodes([string]$toml) {
 function Test-CommandUrl([string]$toml) {
     return ((Get-TomlSection $toml 'supervisor.dps') -match ('(?m)^' + [regex]::Escape($commandUrlLine) + '$') -and [regex]::Matches($toml, '(?m)^command_url\b').Count -eq 1)
 }
+function Test-AdminUi([string]$toml, [int]$port) {
+    $section = Get-TomlSection $toml 'admin_ui'
+    return ($section -match '(?m)^enabled = true$' -and $section -match ('(?m)^listen = "127\.0\.0\.1:' + $port + '"$') -and [regex]::Matches($toml, '(?m)^enabled = false').Count -eq 0)
+}
+# Hold loopback ports the way another program would (a port that cannot be bound is already held).
+function Start-Holding([int[]]$ports) {
+    $held = @()
+    foreach ($port in $ports) {
+        $listener = New-Object System.Net.Sockets.TcpListener ([Net.IPAddress]::Loopback, $port)
+        try { $listener.Start(); $held += $listener } catch { }
+    }
+    return , $held
+}
+function Stop-Holding($held) { foreach ($listener in @($held)) { try { $listener.Stop() } catch { } } }
 
 try {
     # ---- the guard, the INI reader, the parsers (in this process) ---------------------------
@@ -348,6 +362,22 @@ try {
     Check 'the not-chosen registers are listed apart ("ne obrani - ne chipaiemo")' ($split -gt 0 -and $text.IndexOf('4000000002') -gt $split -and $text.IndexOf('4000000003') -gt $split -and $text.IndexOf('4000000001') -lt $split)
     Check 'says cashiers and keys come from WebCheck, passwords not shown' ($text.Contains($cashiersText) -and $text.Contains($noPasswordsText))
     Check 'says the offline codes are asked for automatically (auto_replenish_codes = true)' ($text.Contains('auto_replenish_codes = true'))
+    $setup | Add-Member -NotePropertyName admin_port -NotePropertyValue 8444
+    $text = (@(Get-GatewaySetupSummary $wc $setup) -join "`n")
+    Check 'names the admin page http://127.0.0.1:<port>/ and the factory PIN 2101' ($text.Contains('http://127.0.0.1:8444/') -and $text.Contains('2101'))
+
+    Write-Host 'The admin page''s port: 8443, else the next free one up to 8452, else none'
+    Check 'chooser: all free -> 8443' ((Select-AdminPort @() { param($p) $true }) -eq 8443)
+    Check 'chooser: 8443 taken -> 8444' ((Select-AdminPort @() { param($p) $p -ne 8443 }) -eq 8444)
+    Check 'chooser: 8443-8451 taken -> 8452' ((Select-AdminPort @() { param($p) $p -eq 8452 }) -eq 8452)
+    Check 'chooser: all ten taken -> 0 (set-up refuses)' ((Select-AdminPort @() { param($p) $false }) -eq 0)
+    Check 'chooser: never a register''s own port' ((Select-AdminPort @(8443) { param($p) $true }) -eq 8444)
+    $probe = New-Object System.Net.Sockets.TcpListener ([Net.IPAddress]::Loopback, 0)
+    $probe.Start()
+    $busy = $probe.LocalEndpoint.Port
+    Check 'a port held on 127.0.0.1 is not free' (-not (Test-LoopbackPortFree $busy))
+    $probe.Stop()
+    Check 'released, the same port is free again' (Test-LoopbackPortFree $busy)
 
     # ---- GatewaySetup end to end (child processes) -------------------------------------------
     $previewDirsBefore = Get-PreviewDirs
@@ -371,6 +401,10 @@ try {
     if ($run.code -ne 0) { Show-Output $run }
 
     Write-Host 'Answers file, -Yes: the real setup'
+    # Is 127.0.0.1:8443 free on this PC? (Another program - a gateway already running here - may hold it.)
+    $probeHeld = Start-Holding @(8443)
+    $free8443 = (@($probeHeld).Count -eq 1)
+    Stop-Holding $probeHeld
     $run = Invoke-Setup '-Yes'
     Check 'exits 0' ($run.code -eq 0) "exit=$($run.code)"
     $toml = Join-Path $run.data 'gateway\prro.toml'
@@ -381,6 +415,10 @@ try {
         Check 'prro.toml: no WebCheck register in it' (-not ($tomlText -match '400000000[123]'))
         Check 'prro.toml: [offline] asks for offline codes by itself (auto_replenish_codes = true, min_free 50, batch 500), nowhere else' (Test-AutoCodes $tomlText)
         Check 'prro.toml: command_url (the command API) under [supervisor.dps] and nowhere else; [supervisor] still where add-register finds it' ((Test-CommandUrl $tomlText) -and $tomlText.Contains("`n[supervisor]`n"))
+        if ($free8443) { Check 'prro.toml: [admin_ui] enabled = true on 127.0.0.1:8443 (8443 is free here)' (Test-AdminUi $tomlText 8443) (Get-TomlSection $tomlText 'admin_ui') }
+        else { Check 'prro.toml: [admin_ui] enabled = true on the next free port, not 8443 (another program holds 8443 here)' (@(8444..8452 | Where-Object { Test-AdminUi $tomlText $_ }).Count -eq 1) (Get-TomlSection $tomlText 'admin_ui') }
+        $adminWritten = if ($tomlText -match '(?m)^listen = "127\.0\.0\.1:(\d+)"$') { $Matches[1] } else { 'none' }
+        Check "the summary names the admin page as written (http://127.0.0.1:$adminWritten/) and the factory PIN 2101" ($run.out.Contains("http://127.0.0.1:$adminWritten/") -and $run.out.Contains('2101'))
     }
     $settingsFile = Join-Path $run.data 'rehearsal.settings.json'
     Check 'rehearsal.settings.json written' (Test-Path -LiteralPath $settingsFile)
@@ -586,6 +624,21 @@ try {
     $run = Invoke-Setup '-Yes' @('1', '4000000101', '', '')
     $written = [IO.File]::ReadAllText((Join-Path $run.data 'gateway\prro.toml'))
     Check 'no answers file: Enter at the question keeps the limits' ($run.code -eq 0 -and $written.Contains('emergency_regime = false')) "exit=$($run.code)"
+
+    # ---- the admin page's port: a port another program holds is not written --------------------
+    Write-Host 'Admin page: 127.0.0.1:8443 held by another program -> 8444; 8443-8452 all held -> refused'
+    Write-Answers $oneChosen
+    $held = Start-Holding @(8443)
+    try { $run = Invoke-Setup '-Yes' } finally { Stop-Holding $held }
+    $tomlFile = Join-Path $run.data 'gateway\prro.toml'
+    $written = if (Test-Path -LiteralPath $tomlFile) { [IO.File]::ReadAllText($tomlFile) } else { '' }
+    Check '8443 held: set up on 127.0.0.1:8444, [admin_ui] enabled = true' ($run.code -eq 0 -and (Test-AdminUi $written 8444)) "exit=$($run.code) $(Get-TomlSection $written 'admin_ui')"
+    Check '8443 held: the summary names http://127.0.0.1:8444/' ($run.out.Contains('http://127.0.0.1:8444/') -and -not $run.out.Contains('http://127.0.0.1:8443/'))
+    if ($run.code -ne 0) { Show-Output $run }
+    $held = Start-Holding @(8443..8452)
+    try { $run = Invoke-Setup '-Yes' } finally { Stop-Holding $held }
+    Check '8443-8452 all held: refused naming the ports; nothing written, the gateway never called' ($run.code -ne 0 -and $run.out.Contains('8443-8452') -and -not (Test-Path -LiteralPath $run.data) -and $run.calls.Count -eq 0) "exit=$($run.code)"
+    Remove-Answers
 
     Check 'the preview''s temporary folders are all removed' ((@(Get-PreviewDirs) -join ',') -eq ($previewDirsBefore -join ','))
 }

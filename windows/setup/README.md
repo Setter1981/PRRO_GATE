@@ -132,7 +132,10 @@ The gateway in the kit is for the rehearsal only: `gateway-setup.cmd` hard-codes
 a register with its own min / max from WebCheck uses those) — the register asks DPS for offline
 codes by itself while online with an opened shift — and `[supervisor.dps] command_url`, DPS's
 read-only command API (the registers a key may work with, for "Заповнити з ДПС" on the admin
-page's "Нова каса"). Rehearsal data lives in
+page's "Нова каса"). The admin page is on (`[admin_ui] enabled = true`) at `127.0.0.1:8443`, or the
+next port up to 8452 that is free at set-up time (none free → set-up refuses before writing
+anything); the summary shows its address and the factory PIN 2101, which the page asks to change
+at the first sign-in. Rehearsal data lives in
 `%ProgramData%\PrroWebCheckRig` (`PRRO_RIG_DATA` overrides it; `PRRO_WEBCHECK_TEE_SPOOL`
 overrides where the mirror reads the recording — both used by the check below).
 
