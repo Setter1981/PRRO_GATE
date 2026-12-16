@@ -734,7 +734,10 @@ async fn a_return_with_the_stamp_frees_it_and_one_without_frees_nothing() {
     g.sell(A, &[S1]).await;
     g.take_back(A, &[S1]).await;
     g.sell(B, &[S1]).await;
-    assert!(observations(g.db()).await.is_empty(), "returned with its stamp");
+    assert!(
+        observations(g.db()).await.is_empty(),
+        "returned with its stamp"
+    );
     // An opened bottle comes back without its stamp: nothing is released.
     g.sell(A, &[S2]).await;
     let opened = g.take_back(A, &[]).await;
@@ -890,7 +893,11 @@ async fn a_sale_reissued_offline_after_a_send_that_never_left_holds_its_stamp_on
     assert_eq!(doc_state(g.db(), &derived).await, "OFFLINE_LOCAL_ACK");
     let aborted_marks = marks_of(g.db(), &original).await;
     let reissue_marks = marks_of(g.db(), &derived).await;
-    assert_eq!(aborted_marks.len(), 1, "the aborted document keeps its mark");
+    assert_eq!(
+        aborted_marks.len(),
+        1,
+        "the aborted document keeps its mark"
+    );
     assert_eq!(
         reissue_marks
             .iter()
@@ -913,10 +920,7 @@ async fn a_sale_reissued_offline_after_a_send_that_never_left_holds_its_stamp_on
     assert_eq!(obs.len(), 1);
     assert_eq!(obs[0]["stamps"][0]["earlier_state"], "OFFLINE_LOCAL_ACK");
     assert_eq!(obs[0]["stamps"][0]["earlier_offline"], true);
-    assert_eq!(
-        obs[0]["stamps"][0]["earlier_mark_id"],
-        reissue_marks[0].0
-    );
+    assert_eq!(obs[0]["stamps"][0]["earlier_mark_id"], reissue_marks[0].0);
     assert_eq!(excise_violations(g.db()).await, vec![]);
 }
 
@@ -939,7 +943,10 @@ async fn an_unreadable_stamp_is_recorded_as_critical_and_the_receipt_is_issued()
     );
     let failed = rows_of(g.db(), EXCISE_STAMP_LEDGER_FAILED).await;
     assert_eq!(failed.len(), 1);
-    assert_eq!((failed[0].0.as_str(), failed[0].1.as_str()), ("CRITICAL", A));
+    assert_eq!(
+        (failed[0].0.as_str(), failed[0].1.as_str()),
+        ("CRITICAL", A)
+    );
     assert_eq!(failed[0].2["failures"][0]["step"], "read");
     assert_eq!(failed[0].2["lnd"], lnd_of(g.db(), &sale).await);
     assert_eq!(excise_violations(g.db()).await, vec![]);
@@ -977,7 +984,10 @@ async fn a_failing_mark_never_fails_the_receipt_and_leaves_no_half() {
     .await
     .unwrap();
     let sale = g.sell(A, &[S1, S2]).await;
-    assert!(marks_of(g.db(), &sale).await.is_empty(), "no half of the marks");
+    assert!(
+        marks_of(g.db(), &sale).await.is_empty(),
+        "no half of the marks"
+    );
     let failed = rows_of(g.db(), EXCISE_STAMP_LEDGER_FAILED).await;
     assert_eq!(failed.len(), 1, "{failed:#?}");
     assert_eq!(failed[0].2["failures"][0]["step"], "record");

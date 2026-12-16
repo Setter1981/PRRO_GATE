@@ -119,7 +119,16 @@ async fn upgraded() -> (tempfile::TempDir, SqlitePool) {
     let p1 = items(r#"["ABCD000001","ABCD000002","ABCD000001"]"#);
     plant(&old, 1, FN_TEST, 1, "SELL", &p1, "2026-12-16 10:00:01").await;
     // 2: a payload that is not JSON at all.
-    plant(&old, 2, FN_TEST, 2, "SELL", "this is not json {", "2026-12-16 10:00:02").await;
+    plant(
+        &old,
+        2,
+        FN_TEST,
+        2,
+        "SELL",
+        "this is not json {",
+        "2026-12-16 10:00:02",
+    )
+    .await;
     // 3: one good stamp among a 100-character one, a number, an empty one; a line that is a
     //    string; a line whose stamps are not a list.
     let p3 = format!(
@@ -130,9 +139,27 @@ async fn upgraded() -> (tempfile::TempDir, SqlitePool) {
     let p4 = items(r#"["ABCD000001"]"#);
     plant(&old, 4, FN_TEST, 4, "RETURN", &p4, "2026-12-16 10:00:04").await;
     // 5: a Z whose body carries stamps — not a sale, no mark.
-    plant(&old, 5, FN_TEST, 5, "Z_REPORT", &items(r#"["ABCD000005"]"#), "2026-12-16 10:00:05").await;
+    plant(
+        &old,
+        5,
+        FN_TEST,
+        5,
+        "Z_REPORT",
+        &items(r#"["ABCD000005"]"#),
+        "2026-12-16 10:00:05",
+    )
+    .await;
     // 6: the production register sells the same stamp as the test one.
-    plant(&old, 6, FN_PROD, 1, "SELL", &items(r#"["ABCD000001"]"#), "2026-12-16 10:00:06").await;
+    plant(
+        &old,
+        6,
+        FN_PROD,
+        1,
+        "SELL",
+        &items(r#"["ABCD000001"]"#),
+        "2026-12-16 10:00:06",
+    )
+    .await;
     // 7: `items` is an object; 8: the payload is a list.
     let p7 = r#"{"items":{"excise_stamps":["ABCD000007"]}}"#;
     plant(&old, 7, FN_TEST, 6, "SELL", p7, "2026-12-16 10:00:07").await;
@@ -144,7 +171,16 @@ async fn upgraded() -> (tempfile::TempDir, SqlitePool) {
     (dir, pool)
 }
 
-type Mark = (i64, String, String, String, String, String, Option<i64>, String);
+type Mark = (
+    i64,
+    String,
+    String,
+    String,
+    String,
+    String,
+    Option<i64>,
+    String,
+);
 
 async fn marks(pool: &SqlitePool) -> Vec<Mark> {
     sqlx::query_as(
@@ -224,7 +260,12 @@ async fn the_backfill_marks_every_stamp_of_every_sale_and_return_and_skips_what_
         .await
         .expect("held");
     assert_eq!(
-        (held.mark_id, held.fiscal_number.as_str(), held.lnd, held.business_ts.as_deref()),
+        (
+            held.mark_id,
+            held.fiscal_number.as_str(),
+            held.lnd,
+            held.business_ts.as_deref()
+        ),
         (2, FN_TEST, Some(1), Some("2026-12-16T10:00:00Z"))
     );
     assert_eq!(
@@ -337,7 +378,11 @@ async fn the_invariant_scan_sees_every_corrupted_mark() {
     assert_eq!(excise_violations(&pool).await, vec![], "marked: clean");
 
     // ES-1b: a mark of a stamp its document does not carry.
-    exec(&pool, "UPDATE excise_stamp_marks SET stamp = 'ABCD000088' WHERE mark_id = 6").await;
+    exec(
+        &pool,
+        "UPDATE excise_stamp_marks SET stamp = 'ABCD000088' WHERE mark_id = 6",
+    )
+    .await;
     let v = excise_violations(&pool).await;
     assert!(
         v.contains(&Violation::ExciseMarkNotInPayload {
@@ -346,7 +391,11 @@ async fn the_invariant_scan_sees_every_corrupted_mark() {
         }),
         "{v:#?}"
     );
-    exec(&pool, "UPDATE excise_stamp_marks SET stamp = 'ABCD000077' WHERE mark_id = 6").await;
+    exec(
+        &pool,
+        "UPDATE excise_stamp_marks SET stamp = 'ABCD000077' WHERE mark_id = 6",
+    )
+    .await;
     assert_eq!(excise_violations(&pool).await, vec![]);
 
     // ES-2, one corruption at a time.
