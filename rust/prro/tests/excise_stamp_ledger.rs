@@ -232,7 +232,11 @@ async fn gate_with(wire: Option<String>) -> Gate {
     let app = App::boot(AppConfig::from_toml(&toml_text).unwrap())
         .await
         .unwrap();
-    for (fiscal_number, fiscal_mode) in [(A, FiscalMode::Test), (B, FiscalMode::Test), (P, FiscalMode::Prod)] {
+    for (fiscal_number, fiscal_mode) in [
+        (A, FiscalMode::Test),
+        (B, FiscalMode::Test),
+        (P, FiscalMode::Prod),
+    ] {
         fn_cfg::insert(
             app.db(),
             &fn_cfg::NewFnConfig {
@@ -352,7 +356,10 @@ fn receipt(stamps: &[&str]) -> String {
     let stamps = if stamps.is_empty() {
         String::new()
     } else {
-        format!(r#","excise_stamps":{}"#, serde_json::to_string(stamps).unwrap())
+        format!(
+            r#","excise_stamps":{}"#,
+            serde_json::to_string(stamps).unwrap()
+        )
     };
     format!(
         r#"{{"items":[{{"code":"item-1","name":"Wine","price_kop":{TOTAL},"quantity_thousandths":1000,"sum_kop":{TOTAL}{stamps}}}],"payments":[{{"name":"Cash","sum_kop":{TOTAL},"type_code":"0"}}]}}"#
@@ -386,7 +393,8 @@ impl Gate {
                 Some(TOTAL),
             ))
             .await;
-        let out = r.unwrap_or_else(|e| panic!("{op} {stamps:?} on {fiscal_number} is issued: {e:?}"));
+        let out =
+            r.unwrap_or_else(|e| panic!("{op} {stamps:?} on {fiscal_number} is issued: {e:?}"));
         assert!(
             matches!(
                 out.document_state,
@@ -408,7 +416,9 @@ impl Gate {
 
     /// The register works offline (DPS offline codes seeded, the operator's go-offline).
     async fn go_offline(&self, fiscal_number: &str) {
-        let codes: Vec<String> = (0..8).map(|i| format!("{fiscal_number}-CODE-{i}")).collect();
+        let codes: Vec<String> = (0..8)
+            .map(|i| format!("{fiscal_number}-CODE-{i}"))
+            .collect();
         prro::admin::seed_dps_offline_codes(self.db(), fiscal_number, &codes)
             .await
             .expect("codes");
@@ -491,7 +501,13 @@ async fn rows_of(pool: &SqlitePool, event: &str) -> Vec<(String, String, Value)>
     .await
     .unwrap();
     rows.into_iter()
-        .map(|(sev, entity, p)| (sev, entity, serde_json::from_str(&p).expect("a JSON payload")))
+        .map(|(sev, entity, p)| {
+            (
+                sev,
+                entity,
+                serde_json::from_str(&p).expect("a JSON payload"),
+            )
+        })
         .collect()
 }
 
@@ -552,10 +568,7 @@ async fn a_sale_marks_each_of_its_stamps_once_and_a_return_marks_them_returned()
         sold.iter()
             .map(|m| (m.1.as_str(), m.2.as_str(), m.3.as_str(), m.4.as_str(), m.5))
             .collect::<Vec<_>>(),
-        vec![
-            (S1, "SOLD", "test", A, None),
-            (S2, "SOLD", "test", A, None),
-        ],
+        vec![(S1, "SOLD", "test", A, None), (S2, "SOLD", "test", A, None)],
         "one SOLD mark per distinct stamp, in the register's scope"
     );
     let back = g.take_back(A, &[S1]).await;
@@ -568,13 +581,20 @@ async fn a_sale_marks_each_of_its_stamps_once_and_a_return_marks_them_returned()
         vec![(S1, "RETURNED", None)]
     );
     assert_eq!(all_marks(g.db()).await, 3);
-    assert_eq!(holder_mark(g.db(), FiscalMode::Test, S1).await, None, "returned");
+    assert_eq!(
+        holder_mark(g.db(), FiscalMode::Test, S1).await,
+        None,
+        "returned"
+    );
     assert_eq!(
         holder_mark(g.db(), FiscalMode::Test, S2).await,
         Some(sold[1].0),
         "held by its sale"
     );
-    assert!(observations(g.db()).await.is_empty(), "a return is never judged");
+    assert!(
+        observations(g.db()).await.is_empty(),
+        "a return is never judged"
+    );
     assert!(rows_of(g.db(), EXCISE_STAMP_LEDGER_FAILED).await.is_empty());
     prro::db::invariant_scan::assert_clean(g.db()).await;
 }
@@ -609,7 +629,10 @@ async fn a_replay_of_the_same_request_writes_nothing_twice() {
     // A worker driving the finished row again finds nothing to do.
     let _ = g.wp.fiscalize(&row).await;
     assert_eq!(all_marks(g.db()).await, 1, "nothing written twice");
-    assert!(observations(g.db()).await.is_empty(), "nor observed as a resale");
+    assert!(
+        observations(g.db()).await.is_empty(),
+        "nor observed as a resale"
+    );
     prro::db::invariant_scan::assert_clean(g.db()).await;
 }
 
@@ -641,7 +664,9 @@ async fn a_second_sale_of_a_stamp_is_issued_and_names_the_earlier_receipt() {
         }]),
         "only the resold stamp, with the earlier receipt"
     );
-    let (sev, entity, _) = rows_of(g.db(), EXCISE_STAMP_RESALE_OBSERVED).await.remove(0);
+    let (sev, entity, _) = rows_of(g.db(), EXCISE_STAMP_RESALE_OBSERVED)
+        .await
+        .remove(0);
     assert_eq!((sev.as_str(), entity.as_str()), ("WARNING", A));
     let second_marks = marks_of(g.db(), &second).await;
     assert_eq!(
@@ -668,10 +693,7 @@ async fn a_second_sale_of_a_stamp_is_issued_and_names_the_earlier_receipt() {
         obs[1]["stamps"][0]["earlier_lnd"],
         lnd_of(g.db(), &second).await
     );
-    assert_eq!(
-        marks_of(g.db(), &third).await[0].5,
-        Some(second_marks[0].0)
-    );
+    assert_eq!(marks_of(g.db(), &third).await[0].5, Some(second_marks[0].0));
     assert!(rows_of(g.db(), EXCISE_STAMP_LEDGER_FAILED).await.is_empty());
     prro::db::invariant_scan::assert_clean(g.db()).await;
 }
@@ -689,11 +711,17 @@ async fn test_and_production_registers_never_see_each_others_stamps() {
     let obs = observations(g.db()).await;
     assert_eq!(obs.len(), 2);
     assert_eq!(
-        (obs[0]["fn"].as_str(), obs[0]["stamps"][0]["earlier_fiscal_number"].as_str()),
+        (
+            obs[0]["fn"].as_str(),
+            obs[0]["stamps"][0]["earlier_fiscal_number"].as_str()
+        ),
         (Some(B), Some(A))
     );
     assert_eq!(
-        (obs[1]["fn"].as_str(), obs[1]["stamps"][0]["earlier_fiscal_number"].as_str()),
+        (
+            obs[1]["fn"].as_str(),
+            obs[1]["stamps"][0]["earlier_fiscal_number"].as_str()
+        ),
         (Some(P), Some(P))
     );
     prro::db::invariant_scan::assert_clean(g.db()).await;

@@ -190,9 +190,7 @@ pub fn audit_event(event: &str) -> Option<&'static str> {
         "EXCISE_STAMP_RESALE_OBSERVED" => {
             "чек видано, але в ньому акцизна марка, вже продана раніше (поки лише записано)"
         }
-        "EXCISE_STAMP_LEDGER_FAILED" => {
-            "акцизні марки чека не записано в облік марок (чек видано)"
-        }
+        "EXCISE_STAMP_LEDGER_FAILED" => "акцизні марки чека не записано в облік марок (чек видано)",
         // Documents.
         "sign_inputs_pinned" => "дані документа зафіксовано",
         "doc_signed" => "документ підписано",

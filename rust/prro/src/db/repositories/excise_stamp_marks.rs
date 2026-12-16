@@ -367,7 +367,10 @@ mod tests {
             held_by(vec![bare(2, "RELEASED"), sold(1, "ACK", false)]),
             None
         );
-        assert_eq!(held_by(vec![bare(2, "SEEDED"), returned(1, "ACK")]), Some(2));
+        assert_eq!(
+            held_by(vec![bare(2, "SEEDED"), returned(1, "ACK")]),
+            Some(2)
+        );
         // An unknown kind or state is an error, never a guess.
         assert!(decide(vec![bare(1, "LOST")]).is_err());
         assert!(decide(vec![sold(1, "NOPE", false)]).is_err());
@@ -388,7 +391,11 @@ mod tests {
         let p = stamps_of_payload(&format!(
             r#"{{"items":[{{"excise_stamps":["{long}","",7,"{edge}"]}},{{"excise_stamps":"ABCD000009"}}]}}"#
         ));
-        assert_eq!(p.stamps, [edge], "64 characters is kept, whatever their bytes");
+        assert_eq!(
+            p.stamps,
+            [edge],
+            "64 characters is kept, whatever their bytes"
+        );
         assert_eq!(p.unreadable.len(), 4, "{:?}", p.unreadable);
 
         let p = stamps_of_payload("not json");
