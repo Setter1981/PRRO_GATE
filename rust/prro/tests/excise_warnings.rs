@@ -547,7 +547,11 @@ async fn a_failing_warning_write_leaves_the_receipt_alone() {
     .await
     .unwrap();
 
-    let v = post_ok(&r, &sale("refused-write", vec![unit("Пиво тестове", 1, BEER)])).await;
+    let v = post_ok(
+        &r,
+        &sale("refused-write", vec![unit("Пиво тестове", 1, BEER)]),
+    )
+    .await;
     assert_eq!(v["document_state"], "ACK", "{v}");
     let failed = || {
         prro::telemetry::logs::snapshot().into_iter().find(|site| {
@@ -649,17 +653,22 @@ async fn the_journal_counts_the_repeats_in_one_row_and_says_it_in_ukrainian() {
     let w1 = journal_rows(&s, W1).await;
     assert_eq!(w1.len(), 1, "{w1:#?}");
     assert_eq!(w1[0].count, 5);
-    let last: String = sqlx::query_scalar("SELECT MAX(created_at) FROM audit_log WHERE event_type = ?")
-        .bind(W1)
-        .fetch_one(s.db())
-        .await
-        .unwrap();
+    let last: String =
+        sqlx::query_scalar("SELECT MAX(created_at) FROM audit_log WHERE event_type = ?")
+            .bind(W1)
+            .fetch_one(s.db())
+            .await
+            .unwrap();
     assert_eq!(w1[0].last_seen_at, last, "the last time");
     assert_eq!(journal_rows(&s, W3).await[0].count, 1);
 
     // The journal page, filtered by the register.
     let (cookie, _) = sign_in(&s.router).await;
-    let page = send(&s.router, get(&format!("/problemy?kasa={FN}"), Some(&cookie))).await;
+    let page = send(
+        &s.router,
+        get(&format!("/problemy?kasa={FN}"), Some(&cookie)),
+    )
+    .await;
     assert_eq!(page.status.as_u16(), 200);
     let text = visible_text(&page.body);
     assert!(
@@ -670,8 +679,9 @@ async fn the_journal_counts_the_repeats_in_one_row_and_says_it_in_ukrainian() {
         "{text}"
     );
     assert!(
-        page.body
-            .contains(&format!("<td class=\"mono\">{FN}</td><td class=\"mono\">{W1} · 2208</td><td>5</td>")),
+        page.body.contains(&format!(
+            "<td class=\"mono\">{FN}</td><td class=\"mono\">{W1} · 2208</td><td>5</td>"
+        )),
         "the register, the heading and the count: {}",
         page.body
     );
