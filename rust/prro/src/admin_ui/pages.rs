@@ -1474,6 +1474,7 @@ mod tests {
         StatusResponse {
             schema_version: "1".into(),
             fiscal_number: "4000000001".into(),
+            fiscal_mode: Some("test".into()),
             node_mode: "ONLINE".into(),
             shift_state: "CLOSED".into(),
             current_shift_id: None,
