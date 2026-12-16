@@ -439,7 +439,10 @@ impl<'a> TimeBudgetGate<'a> {
     }
 
     /// The same gate recording the crossings of the limits config lifts (see `lifted`).
-    pub fn with_lifted_limits(mut self, lifted: crate::services::offline_regime::LiftedLimits) -> Self {
+    pub fn with_lifted_limits(
+        mut self,
+        lifted: crate::services::offline_regime::LiftedLimits,
+    ) -> Self {
         self.lifted = lifted;
         self
     }

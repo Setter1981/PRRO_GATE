@@ -19,7 +19,9 @@ use sqlx::SqlitePool;
 
 use crate::db::models::enums::Severity;
 use crate::db::repositories::audit_log;
-use crate::services::time_budget::{Budgets, OFFLINE_MONTH_MAX_SECONDS, OFFLINE_SESSION_MAX_SECONDS};
+use crate::services::time_budget::{
+    Budgets, OFFLINE_MONTH_MAX_SECONDS, OFFLINE_SESSION_MAX_SECONDS,
+};
 
 /// An offline session passed 36 h while that limit is lifted. Entity: the session
 /// (`offline_session`, its id in hex) — one row per session.
@@ -48,9 +50,14 @@ pub const LIFTED_WHY_UA: &str = "На період воєнного, надзв�
      заздалегідь. Час офлайну й далі рахується і показується.";
 
 /// The one `prro doctor` line about the offline time limits.
-pub fn doctor_line(session_36h_lifted_by: Option<&str>, month_168h_lifted_by: Option<&str>) -> String {
+pub fn doctor_line(
+    session_36h_lifted_by: Option<&str>,
+    month_168h_lifted_by: Option<&str>,
+) -> String {
     match (session_36h_lifted_by, month_168h_lifted_by) {
-        (None, None) => "[OK]  offline limits: 36 h per session and 168 h per month enforced".to_string(),
+        (None, None) => {
+            "[OK]  offline limits: 36 h per session and 168 h per month enforced".to_string()
+        }
         (s, m) => {
             let part = |name: &str, by: Option<&str>| match by {
                 Some(key) => format!("{name} LIFTED by {key}"),

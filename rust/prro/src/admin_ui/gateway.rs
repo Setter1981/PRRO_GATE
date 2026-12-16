@@ -93,7 +93,10 @@ pub(super) fn offline_limit(lifted_by: Option<&str>) -> String {
     let word = if key == REGIME_KEY {
         "ні — знято на період воєнного / надзвичайного стану".to_string()
     } else {
-        format!("ні — знято налаштуванням {} = false", key.trim_start_matches("offline."))
+        format!(
+            "ні — знято налаштуванням {} = false",
+            key.trim_start_matches("offline.")
+        )
     };
     format!(
         "{}<div class=\"small\">{}</div>",

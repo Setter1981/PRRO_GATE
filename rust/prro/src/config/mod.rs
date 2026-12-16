@@ -567,7 +567,10 @@ impl OfflineCfg {
                 "enforce_offline_session_36h",
                 self.enforce_offline_session_36h,
             ),
-            ("enforce_offline_month_168h", self.enforce_offline_month_168h),
+            (
+                "enforce_offline_month_168h",
+                self.enforce_offline_month_168h,
+            ),
         ] {
             if value == Some(true) {
                 anyhow::bail!(
@@ -1204,7 +1207,10 @@ mod tests {
             "emergency_regime = true\nenforce_offline_month_168h = false",
         ] {
             let o = load(offline).expect(offline);
-            assert!(!o.session_36h_enforced() && !o.month_168h_enforced(), "{offline}");
+            assert!(
+                !o.session_36h_enforced() && !o.month_168h_enforced(),
+                "{offline}"
+            );
             assert_eq!(o.session_36h_lifted_by(), Some("offline.emergency_regime"));
             assert_eq!(o.month_168h_lifted_by(), Some("offline.emergency_regime"));
             let t = o.enforcement_toggles();

@@ -159,9 +159,14 @@ async fn build_registry(app: &App, dps: Arc<dyn DpsChannel>) -> BindingsRegistry
 }
 
 async fn rebuild_registry(app: &App) -> BindingsRegistry {
-    BindingsRegistry::build_from_db(app.db_secure(), app.db(), shift_open_only_dps(), &FixtureLoader)
-        .await
-        .expect("rebuild registry")
+    BindingsRegistry::build_from_db(
+        app.db_secure(),
+        app.db(),
+        shift_open_only_dps(),
+        &FixtureLoader,
+    )
+    .await
+    .expect("rebuild registry")
 }
 
 async fn seed_boot_baseline(pool: &SqlitePool) {
@@ -508,7 +513,10 @@ async fn with_the_limits_lifted_an_outage_past_168h_still_moves_the_register_off
         .unwrap()
         .month_seconds
         .unwrap();
-    assert!(month >= time_budget::OFFLINE_MONTH_MAX_SECONDS, "premise: past 168 h ({month})");
+    assert!(
+        month >= time_budget::OFFLINE_MONTH_MAX_SECONDS,
+        "premise: past 168 h ({month})"
+    );
 
     let outcome = drive(&*wp, app.db(), sell("idem-er-auto-1"))
         .await
@@ -516,7 +524,9 @@ async fn with_the_limits_lifted_an_outage_past_168h_still_moves_the_register_off
     assert_eq!(outcome.document_state, DocState::OfflineLocalAck);
     assert_eq!(mode(app.db()).await, "OFFLINE");
     assert_eq!(audit(app.db(), "AUTO_GO_OFFLINE").await.len(), 1);
-    assert!(audit(app.db(), "AUTO_GO_OFFLINE_NOT_ENTERED").await.is_empty());
+    assert!(audit(app.db(), "AUTO_GO_OFFLINE_NOT_ENTERED")
+        .await
+        .is_empty());
 }
 
 // ════════════════════════════════════════════════════════════════════════════
@@ -645,10 +655,19 @@ async fn a_lifted_limit_passed_is_recorded_once_per_crossing() {
     assert_eq!(p["used_seconds"], 36 * H + H / 2);
     assert_eq!(p["used_hours"], 36.5);
     assert_eq!(p["lifted_by"], "offline.emergency_regime");
-    assert!(p["offline_session_id"].as_str().is_some_and(|s| s.len() == 32), "{p}");
+    assert!(
+        p["offline_session_id"]
+            .as_str()
+            .is_some_and(|s| s.len() == 32),
+        "{p}"
+    );
 
     let month = audit(app.db(), offline_regime::EVENT_MONTH_168H_PASSED).await;
-    assert_eq!(month.len(), 1, "one row for the register's month: {month:?}");
+    assert_eq!(
+        month.len(),
+        1,
+        "one row for the register's month: {month:?}"
+    );
     let (severity, p) = &month[0];
     assert_eq!(severity, "WARNING");
     assert_eq!(p["fiscal_number"], FN);
@@ -672,11 +691,19 @@ async fn a_lifted_limit_passed_is_recorded_once_per_crossing() {
     offline_regime::record_crossings(app.db(), at.now_utc(), FN, lifted, &budgets)
         .await
         .unwrap();
-    offline_regime::record_crossings(app.db(), at.now_utc(), FN, LiftedLimits::default(), &budgets)
-        .await
-        .unwrap();
-    assert_eq!(audit(app.db(), offline_regime::EVENT_SESSION_36H_PASSED).await.len(), 1);
-    assert_eq!(audit(app.db(), offline_regime::EVENT_MONTH_168H_PASSED).await.len(), 1);
+    offline_regime::record_crossings(
+        app.db(),
+        at.now_utc(),
+        FN,
+        LiftedLimits::default(),
+        &budgets,
+    )
+    .await
+    .unwrap();
+    let session_rows = audit(app.db(), offline_regime::EVENT_SESSION_36H_PASSED).await;
+    assert_eq!(session_rows.len(), 1, "{session_rows:?}");
+    let month_rows = audit(app.db(), offline_regime::EVENT_MONTH_168H_PASSED).await;
+    assert_eq!(month_rows.len(), 1, "{month_rows:?}");
 
     // Another month is another crossing (the month key differs).
     let august = FixedClock::from_rfc3339("2026-08-31T00:00:00Z");

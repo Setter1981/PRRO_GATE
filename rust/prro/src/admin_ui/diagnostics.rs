@@ -347,9 +347,8 @@ async fn register_lines(
             }
             out.push(shift_line);
             // The emergency regime: a lifted limit is said beside its figure.
-            let lifted = |by: Option<&str>| {
-                by.map_or(String::new(), |key| format!(" (ліміт знято: {key})"))
-            };
+            let lifted =
+                |by: Option<&str>| by.map_or(String::new(), |key| format!(" (ліміт знято: {key})"));
             let offline = st.inner.settings.as_ref().map(|set| &set.config.offline);
             out.push(match &s.offline_session {
                 None => "Офлайн-сесія: немає".to_string(),

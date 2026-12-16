@@ -1381,7 +1381,10 @@ mod tests {
         let calm = month_badge(3600, limit, Some("offline.emergency_regime"));
         assert!(calm.contains("badge neutral"), "{calm}");
         let own_key = month_badge(limit, limit, Some("offline.enforce_offline_month_168h"));
-        assert!(own_key.contains("ліміт вимкнено в налаштуваннях шлюзу"), "{own_key}");
+        assert!(
+            own_key.contains("ліміт вимкнено в налаштуваннях шлюзу"),
+            "{own_key}"
+        );
         assert!(own_key.contains("badge warn"), "{own_key}");
     }
 }
