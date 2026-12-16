@@ -838,6 +838,9 @@ impl ActionRunner {
                 reason,
             } => {
                 let _lease = self.lease(fiscal_number).await?;
+                // No offline entry the register could issue nothing in: an empty pool is refused
+                // here, for both entrances, before anything is written.
+                admin::refuse_go_offline_without_codes(pool, fiscal_number, reason).await?;
                 admin::go_offline_by(pool, fiscal_number, reason, actor)
                     .await
                     .map(ActionOutcome::WentOffline)
