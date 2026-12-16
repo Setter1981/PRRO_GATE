@@ -419,6 +419,13 @@ try {
     Write-Answers ($siteAnswers + ', "telemetry_enrollment_key": ' + $testKey + ' }')
     $p = @((Read-GatewayAnswers $answersFile).problems)
     Check 'an answers file that is not JSON and holds a key: the parse error does not repeat it' ($p.Count -eq 1 -and -not $p[0].Contains($testKey)) ($p -join ' / ')
+    Write-Answers ($siteAnswers + ', "telemetry_consent": 1 }')
+    $a = Read-GatewayAnswers $answersFile
+    Check 'telemetry_consent 1 is read; no answer = 0' ($a.site.consent -eq 1 -and @($a.problems).Count -eq 0 -and (Get-SiteSettings $null).consent -eq 0)
+    Write-Answers ($siteAnswers + ', "telemetry_consent": 3 }')
+    Check 'telemetry_consent other than 0, 1, 2 is a problem' (@((Read-GatewayAnswers $answersFile).problems).Count -eq 1)
+    Write-Answers ($siteAnswers + ', "telemetry_url": "", "telemetry_consent": 1 }')
+    Check 'telemetry_consent 1 without a collector address is a problem' (@((Read-GatewayAnswers $answersFile).problems).Count -eq 1)
     $example = Read-GatewayAnswers (Join-Path $source 'gateway-answers.example.json')
     Check 'the example answers file reads without problems; its key placeholder is not taken as a key' (@($example.problems).Count -eq 0 -and $example.site.enrollment_key -eq '') (@($example.problems) -join ' / ')
     Remove-Answers
@@ -733,6 +740,11 @@ try {
     $written = if (Test-Path -LiteralPath $tomlFile) { [IO.File]::ReadAllText($tomlFile) } else { '' }
     Check 'key given: [telemetry] enrollment_key written; [updates] enabled = false' ($run.code -eq 0 -and (Test-SiteSections $written $defaultTelemetryUrl $testKey $defaultManifestUrl)) "exit=$($run.code)"
     Check 'key given: the key in no output of the set-up and in no gateway call' (-not $run.out.Contains($testKey) -and -not (($run.calls -join "`n").Contains($testKey)))
+    Check 'no telemetry_consent: the kit gives no consent (no admin telemetry call)' ($run.code -eq 0 -and @(Get-Calls $run 'admin telemetry').Count -eq 0)
+    Write-Answers ($siteAnswers + ', "telemetry_consent": 2 }')
+    $run = Invoke-Setup '-Yes'
+    $consentCalls = @(Get-Calls $run 'admin telemetry')
+    Check 'telemetry_consent 2: the summary says so; admin telemetry --level 2 once, last, after the database and the registers' ($run.code -eq 0 -and $run.out.Contains('admin telemetry') -and $consentCalls.Count -eq 1 -and @($run.calls)[-1] -match '^admin telemetry --config prro\.toml --level 2\s*$' -and @(Get-Calls $run '^migrate').Count -ge 1) ($run.calls -join ' | ')
     Write-Answers ($siteAnswers + ', "telemetry_url": "" }')
     $run = Invoke-Setup '-Yes'
     $written = if (Test-Path -LiteralPath (Join-Path $run.data 'gateway\prro.toml')) { [IO.File]::ReadAllText((Join-Path $run.data 'gateway\prro.toml')) } else { '' }

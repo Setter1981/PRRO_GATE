@@ -209,7 +209,15 @@ function Get-SiteSettings($json) {
         $problems += 'telemetry_enrollment_key — ключ, выданный сборщиком: только латинские буквы, цифры, «_» и «-» (значение не показывается).'
         $key = ''
     }
-    return [pscustomobject]@{ telemetry_url = $urls['telemetry_url']; enrollment_key = [string]$key; manifest_url = $urls['updates_manifest_url']; problems = @($problems) }
+    # Согласие на отчёты: 0 (по умолчанию) — настройка его не даёт; 1 / 2 — даёт через prro.exe admin telemetry.
+    $consent = Get-JsonField $json 'telemetry_consent'
+    if ($null -eq $consent) { $consent = 0 }
+    if ($consent -isnot [int] -or $consent -lt 0 -or $consent -gt 2) {
+        $problems += 'telemetry_consent — 0, 1 или 2 (0 — согласие даётся вручную на странице «Шлюз»; 1 — статистика и ошибки; 2 — и расширенная диагностика).'
+        $consent = 0
+    }
+    elseif ($consent -gt 0 -and -not $urls['telemetry_url']) { $problems += 'telemetry_consent 1 или 2 — только с адресом telemetry_url.' }
+    return [pscustomobject]@{ telemetry_url = $urls['telemetry_url']; enrollment_key = [string]$key; manifest_url = $urls['updates_manifest_url']; consent = [int]$consent; problems = @($problems) }
 }
 
 # Прочитать файл ответов. Возвращает { registers = [{ webcheck_fn, gateway_fn, tax_number, port }],
@@ -409,6 +417,7 @@ function Get-GatewaySetupSummary($webCheck, $setup) {
             $lines += "Отчёты разработчику: адрес $($site.telemetry_url); отчёты уходят только после согласия на странице «Шлюз» админки («Надсилання розробнику»)."
             if ($site.enrollment_key) { $lines += 'Ключ сборщика ([telemetry] enrollment_key): задан (значение не показывается).' }
             else { $lines += 'Ключ сборщика ([telemetry] enrollment_key): не задан — сборщик не примет отчёты этой установки, пока он не записан в prro.toml.' }
+            if ($null -ne $site.PSObject.Properties['consent'] -and $site.consent -gt 0) { $lines += "Согласие на отчёты: уровень $($site.consent) — настройка даст его сама (prro.exe admin telemetry, как на странице «Шлюз», с записью в журнал шлюза)." }
         }
         else { $lines += 'Отчёты разработчику: адрес не записывается (telemetry_url пуст) — отправка невозможна.' }
         if ($site.manifest_url) { $lines += "Обновления: адрес $($site.manifest_url); обновления ВЫКЛЮЧЕНЫ (enabled = false), пока их не включат в prro.toml." }

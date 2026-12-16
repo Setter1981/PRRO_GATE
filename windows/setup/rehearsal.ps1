@@ -637,6 +637,13 @@ switch ($Action) {
             Add-Cashier $r
         }
 
+        # Согласие на отчёты разработчику (ответ telemetry_consent) — тот же путь, что на странице «Шлюз».
+        if ($site.consent -gt 0) {
+            Step "Согласие на отчёты разработчику: уровень $($site.consent)"
+            $code = Invoke-Gateway @('admin', 'telemetry', '--config', 'prro.toml', '--level', [string]$site.consent)
+            if ($code -ne 0) { Write-Host "Согласие не дано (код $code): дайте его на странице «Шлюз» админки." -ForegroundColor Yellow }
+        }
+
         Step 'Готово'
         Write-Host 'Дальше: gateway-start.cmd (шлюз), затем mirror-start.cmd (зеркало).'
         Write-Host 'Чтобы они запускались сами после перезагрузки: autostart-on.cmd.'

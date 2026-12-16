@@ -87,6 +87,9 @@ answers file is in the kit.
   says only whether it is set. `updates_manifest_url` (default
   `https://updates.omela.pp.ua/gateway/windows-x64/manifest.json`; `""` = no `[updates]`): written
   with `enabled = false` always — the kit never turns updates on. Both addresses must be `https://`.
+  `telemetry_consent` (`0` default — consent is given by hand on «Шлюз»; `1` / `2` — needs
+  `telemetry_url`): at the end of set-up the kit gives that level through `prro.exe admin telemetry
+  --level N`, the same audited switch as the admin page.
 
   An empty `registers` list = nothing chosen: no writes, no gateway call. Without the file the
   script lists WebCheck's registers and asks which (numbers or list positions; Enter = none),
