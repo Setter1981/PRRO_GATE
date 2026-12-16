@@ -122,6 +122,8 @@ struct RegisterView {
     session_seconds: Option<i64>,
     /// The primary operator's certificate.
     key: Option<CertInfo>,
+    /// A register the start's tip guard blocked on a mismatch (`adopt::readoption`).
+    readopt: Option<crate::services::reconciliation::adopt::Readoption>,
 }
 
 /// What is shown of a certificate — public data only.
@@ -198,13 +200,44 @@ async fn register_view(st: &AdminUiState, cfg: FnConfig) -> Result<RegisterView,
     let key = loaded_certs(st, &fiscal_number)
         .first()
         .and_then(|(_, der)| cert_info(der));
+    let readopt = crate::services::reconciliation::adopt::readoption(main, &fiscal_number)
+        .await
+        .map_err(|e| internal_error("adopt-register", &e))?;
     Ok(RegisterView {
         cfg,
         status,
         shift,
         session_seconds,
         key,
+        readopt,
     })
+}
+
+/// F7 — the attention line of a register the start's tip guard blocked on a mismatch: what
+/// happened with both ids, and «Прийняти касу заново» (a link to the maintenance page, where
+/// the action is) or the condition that does not hold yet. Escaped HTML.
+fn readopt_attention(
+    fiscal_number: &str,
+    r: &crate::services::reconciliation::adopt::Readoption,
+) -> String {
+    let mut out = esc(&glossary::tip_block_sentence(
+        r.history.tax_service_last.as_deref(),
+        r.history.our_last_delivered.as_deref(),
+    ));
+    match &r.unmet {
+        None => out.push_str(&format!(
+            " <a href=\"/kasa/{}/obsluhovuvannia#readopt\">{} →</a>",
+            esc(fiscal_number),
+            esc(glossary::READOPT_ACTION)
+        )),
+        Some(refusal) => {
+            out.push(' ');
+            out.push_str(&esc(&glossary::readopt_unmet(
+                &super::maintenance::adopt_refusal_text(refusal),
+            )));
+        }
+    }
+    out
 }
 
 /// Names of a register's active operators by `operator_id`.
@@ -367,10 +400,22 @@ fn card(
         None => badge("ключ не завантажено", Tone::Bad),
     };
     out.push_str(&format!("<dt>Ключ</dt><dd>{key_html}</dd>"));
+    // The gateway's own newest document the tax service accepted — said whose it is: after
+    // another program worked the register, the tax service's latest is another one (below).
     if let Some(no) = &s.last_server_fiscal_no {
         out.push_str(&format!(
-            "<dt>Останній чек у ДПС</dt><dd class=\"mono\">{}</dd>",
+            "<dt>Останній документ шлюза в ДПС</dt><dd class=\"mono\">{}</dd>",
             esc(no)
+        ));
+    }
+    if let Some(theirs) = v
+        .readopt
+        .as_ref()
+        .and_then(|r| r.history.tax_service_last.as_deref())
+    {
+        out.push_str(&format!(
+            "<dt>Останній документ у ДПС</dt><dd class=\"mono\">{}</dd>",
+            esc(theirs)
         ));
     }
     out.push_str("</dl>");
@@ -382,6 +427,10 @@ fn card(
             badge("Потребує уваги", Tone::Bad)
         ));
         for code in &s.attention {
+            if let (Some(r), "NODE_BLOCKED") = (&v.readopt, code.as_str()) {
+                out.push_str(&format!("<li>{}</li>", readopt_attention(fnum, r)));
+                continue;
+            }
             let sentence = glossary::attention(code)
                 .map(str::to_string)
                 .unwrap_or_else(|| code.clone());
@@ -707,6 +756,21 @@ pub(super) async fn register(
         Err(e) => return internal_error("audit_log", &e),
     };
     let has_older = super::paging::cut(&mut rows, JOURNAL_PAGE_SIZE);
+    // The confirmation `kvt2_confirm` writes says whether its document was issued offline only
+    // by the document itself (F7): one read per such row on the page.
+    let mut issued_offline: HashMap<i64, bool> = HashMap::new();
+    for r in rows
+        .iter()
+        .filter(|r| r.event_type == "OFFLINE_DRAIN_KVT2_ADVANCED")
+    {
+        match register_views::document_issued_offline(&st.inner.main, &r.entity_id).await {
+            Ok(Some(offline)) => {
+                issued_offline.insert(r.audit_id, offline);
+            }
+            Ok(None) => {}
+            Err(e) => return internal_error("fiscal_documents", &e),
+        }
+    }
     body.push_str(&format!(
         "<h2>Журнал</h2><p class=\"small\">Сторінка {page_no}, найновіші події зверху. Час — київський.</p>"
     ));
@@ -718,7 +782,7 @@ pub(super) async fn register(
              <th>Важливість</th><th>Подробиці</th></tr></thead><tbody>",
         );
         for r in &rows {
-            body.push_str(&journal_row(r));
+            body.push_str(&journal_row(r, issued_offline.get(&r.audit_id).copied()));
         }
         body.push_str("</tbody></table></div>");
     }
@@ -803,17 +867,21 @@ pub(super) fn format_qty(thousandths: i64) -> String {
     }
 }
 
-fn journal_row(r: &AuditEntry) -> String {
-    let label = glossary::audit_event(&r.event_type)
+/// One journal row; `issued_offline` — whether the row's document was issued offline, when it
+/// is known and matters to the label ([`glossary::document_event`]).
+fn journal_row(r: &AuditEntry, issued_offline: Option<bool>) -> String {
+    let label = glossary::document_event(&r.event_type, issued_offline)
         .map(str::to_string)
         .unwrap_or_else(|| r.event_type.clone());
     let (sev, tone) = glossary::severity(r.severity.as_str());
+    let details = glossary::event_details(&r.event_type, r.event_payload_json.as_deref())
+        .unwrap_or_else(|| payload_summary(r.event_payload_json.as_deref()));
     format!(
         "<tr><td class=\"num\">{}</td><td>{}</td><td>{}</td><td class=\"small\">{}</td></tr>",
         esc(&kyiv_str(&r.created_at)),
         esc(&label),
         badge(sev, tone),
-        esc(&payload_summary(r.event_payload_json.as_deref()))
+        esc(&details)
     )
 }
 

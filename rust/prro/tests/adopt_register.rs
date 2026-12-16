@@ -1782,6 +1782,7 @@ fn the_next_z_number_argument_is_checked() {
             fiscal_number: FN.into(),
             next_z_number: v.map(str::to_string),
             dry_run: false,
+            resume_after_other_program: false,
         }
         .parse()
     };
@@ -2165,6 +2166,100 @@ async fn a_differing_taxpayer_number_is_noted_not_refused() {
     assert_eq!(same.adopted(None).await.taxpayer_differs, None);
     let p = &same.rows("REGISTER_ADOPTED_FROM_TAX_SERVICE").await[0].2;
     assert_eq!(p["taxpayer_differs"], serde_json::Value::Null);
+}
+
+impl Stand {
+    /// The register's VAT payer number in its configuration (`None` — it has none).
+    async fn set_vat(&self, vat: Option<&str>) {
+        sqlx::query("UPDATE fiscal_number_config SET vat_payer_inn = ? WHERE fiscal_number = ?")
+            .bind(vat)
+            .bind(FN)
+            .execute(self.pool())
+            .await
+            .unwrap();
+    }
+
+    /// The dry run's line on the taxpayer (its verdict: would adopt), then the adoption's note
+    /// as `(document, configured)` — checked against its CRITICAL row's.
+    async fn taxpayer_seen(&self) -> (CheckOutcome, Option<(Option<String>, String)>) {
+        self.answers(false, true);
+        let report = self.dry_run_with(self.dps.as_ref(), None).await;
+        let line = outcome_of(&report, "taxpayer (TN)").clone();
+        assert_eq!(report.verdict, DryRunVerdict::WouldAdopt, "{report:#?}");
+        self.answers(false, true);
+        let adopted = self.adopted(None).await;
+        let p = &self.rows("REGISTER_ADOPTED_FROM_TAX_SERVICE").await[0].2;
+        let noted = adopted.taxpayer_differs.map(|t| (t.document, t.configured));
+        match &noted {
+            None => assert_eq!(p["taxpayer_differs"], serde_json::Value::Null),
+            Some((_, configured)) => assert_eq!(&p["taxpayer_differs"]["configured"], configured),
+        }
+        (line, noted)
+    }
+}
+
+/// A register with a VAT payer number: its documents carry EITHER number in `<DAT TN>` (the
+/// gateway's own carry the VAT number since the header follows `header_tn`; WebCheck's always
+/// did) — a latest document naming either is its taxpayer's, nothing noted, the dry run's line
+/// names the number it matched. A third number is still noted, with both configured numbers;
+/// without a VAT number the tax number alone counts (as before); the register's number check
+/// (S4) names both numbers too.
+#[tokio::test]
+async fn a_tip_carrying_either_of_the_registers_numbers_is_its_taxpayers() {
+    let vat = "123456789012";
+
+    // The VAT number.
+    let stand = register_with_history(&other_doc(FN, vat, 17, "<C T='0'></C>")).await;
+    stand.set_vat(Some(vat)).await;
+    let (line, noted) = stand.taxpayer_seen().await;
+    assert_eq!(
+        line,
+        CheckOutcome::Ok(format!("{vat} = this register's {vat}"))
+    );
+    assert_eq!(noted, None, "the VAT number is the register's");
+
+    // The tax number, on the same kind of register.
+    let stand = register_with_history(&other_sale()).await;
+    stand.set_vat(Some(vat)).await;
+    let (line, noted) = stand.taxpayer_seen().await;
+    assert_eq!(
+        line,
+        CheckOutcome::Ok(format!("{TN} = this register's {TN}"))
+    );
+    assert_eq!(noted, None, "the tax number is the register's");
+
+    // A third number: noted, naming both of the register's.
+    let third = "987654321098";
+    let stand = register_with_history(&other_doc(FN, third, 17, "<C T='0'></C>")).await;
+    stand.set_vat(Some(vat)).await;
+    let (line, noted) = stand.taxpayer_seen().await;
+    let both = format!("{TN} or {vat}");
+    assert_eq!(
+        line,
+        CheckOutcome::Note(format!(
+            "the latest document carries taxpayer number {third}, this register is configured \
+             with {both} — check that it is the same taxpayer"
+        ))
+    );
+    assert_eq!(noted, Some((Some(third.to_string()), both.clone())));
+
+    // The VAT number taken away: the VAT-carrying document is noted against the tax number.
+    let stand = register_with_history(&other_doc(FN, vat, 17, "<C T='0'></C>")).await;
+    stand.set_vat(None).await;
+    let (_, noted) = stand.taxpayer_seen().await;
+    assert_eq!(noted, Some((Some(vat.to_string()), TN.to_string())));
+
+    // Another register's document: refused, the expected taxpayer names both numbers.
+    let stand = register_with_history(&other_doc("4000000002", vat, 17, "<C T='0'></C>")).await;
+    stand.set_vat(Some(vat)).await;
+    stand.answers(false, true);
+    let result = stand.adopt(None).await;
+    let text = result.as_ref().unwrap_err().to_string();
+    assert!(
+        text.contains(&format!("this register is {FN}, taxpayer {both}")),
+        "{text}"
+    );
+    assert_refused(&stand, result, "ADOPT_TIP_FOREIGN_REGISTER").await;
 }
 
 /// The BEGIN check comes before the register check: a BEGIN as the latest document — even one

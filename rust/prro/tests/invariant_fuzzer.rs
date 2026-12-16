@@ -6064,6 +6064,254 @@ async fn s3_hand_over_peer_identity(ctx: &interp::FuzzCtx, model: &mut RefModel)
     }
 }
 
+/// Lost answer — a hold the held resolver acts on (production's own predicate,
+/// `HELD_TRANSIENT_HOLD_FROM_WHERE`), with the simulated tax server's side of it.
+struct HoldFacts {
+    /// `fiscal_documents.document_id`, lower hex — the wire log's key.
+    doc: String,
+    lnd: i64,
+    doc_type: String,
+    /// Online origin (no offline fiscal number): only these are ever sent again.
+    online: bool,
+    /// The document's sends the server has received so far.
+    sends: usize,
+    /// The server holds the document (it issued it a fiscal id).
+    issued: bool,
+    /// The server's latest check is the document's predecessor (its content hashes to the held
+    /// document's `previous_hash`) — the one answer that opens the resend door.
+    predecessor_shown: bool,
+}
+
+/// The register's resolvable hold, if one rests (see [`HoldFacts`]).
+async fn resolvable_hold(ctx: &interp::FuzzCtx) -> Option<HoldFacts> {
+    #[allow(clippy::type_complexity)]
+    let row: Option<(String, i64, String, bool, Option<Vec<u8>>)> = sqlx::query_as(&format!(
+        "SELECT lower(hex(fd.document_id)), fd.lnd, fd.doc_type, fd.offline_fiscal_no IS NULL, \
+                fd.previous_hash {} AND dr.fiscal_number = ? LIMIT 1",
+        prro::db::repositories::delivery_reservation::HELD_TRANSIENT_HOLD_FROM_WHERE
+    ))
+    .bind(ctx.fn_id())
+    .fetch_optional(&ctx.pool)
+    .await
+    .expect("read the resolvable hold");
+    let (doc, lnd, doc_type, online, prev) = row?;
+    let (sends, issues) = oracle::wire_log(&ctx.pool, ctx.fn_id()).unwrap_or_default();
+    // The server's latest check is the document (or code request) it holds as its tip — what
+    // its `lastChk` shows (the resolver's view of it, `interp::ServerWithContent`).
+    let peer = common::scripted_dps::PeerLedger::lookup(&ctx.pool, ctx.fn_id());
+    let shown = peer
+        .filter(|p| p.latest_check().is_some())
+        .and_then(|p| p.tip());
+    Some(HoldFacts {
+        sends: sends
+            .iter()
+            .filter(|s| s.document_id.as_deref() == Some(doc.as_str()))
+            .count(),
+        issued: issues
+            .iter()
+            .any(|i| i.document_id.as_deref() == Some(doc.as_str())),
+        predecessor_shown: shown.is_some() && shown == prev,
+        doc,
+        lnd,
+        doc_type,
+        online,
+    })
+}
+
+/// Lost answer (audit row 10, F10) — one held-resolver pass held to slice E1a's rules against
+/// the simulated tax server (the per-op oracle already holds "resend only by identical bytes, at
+/// most one fiscal id per document"), for a hold of a kind the resolver acts on:
+///   1. a pass sends at most once, and a document goes out at most three times in all;
+///   2. an offline-origin document is never sent again (it is the drain's);
+///   3. no acceptance the server cannot show: an accepted document is one the server holds;
+///   4. a document the server holds is never sent again, and the pass accepts it (`lastChk`
+///      shows it — `lastChk` does not lag, E5);
+///   5. the server shows the predecessor and attempts remain → exactly one resend;
+///   6. a resend's answer decides: an id → accepted (`ACK`); a lost answer → the hold stays.
+async fn held_resolve_checks(
+    ctx: &interp::FuzzCtx,
+    script: &DpsScript,
+    before: Option<HoldFacts>,
+    real: &interp::RealOutcome,
+) {
+    // The kinds slice E1a resolves (its module documentation); a shift document's hold is the
+    // operator's, and nothing here holds the pass to anything for it.
+    const RESOLVABLE: [&str; 5] = [
+        "SELL",
+        "RETURN",
+        "SERVICE_IN",
+        "SERVICE_OUT",
+        "CASH_ADVANCE_EPZ",
+    ];
+    let Some(h) = before else { return };
+    if !RESOLVABLE.contains(&h.doc_type.as_str()) {
+        return;
+    }
+    let max = prro::services::reconciliation::held_resolution::HELD_RESEND_MAX_WIRE_ATTEMPTS;
+    let (sends, issues) = oracle::wire_log(&ctx.pool, ctx.fn_id()).unwrap_or_default();
+    let sent = sends
+        .iter()
+        .filter(|s| s.document_id.as_deref() == Some(h.doc.as_str()))
+        .count();
+    let issued = issues
+        .iter()
+        .any(|i| i.document_id.as_deref() == Some(h.doc.as_str()));
+    let state = ctx.read_ledger().await.get(&h.lnd).copied();
+    let accepted = matches!(
+        state,
+        Some(DocState::Sent | DocState::Kvt1 | DocState::Kvt2 | DocState::Ack)
+    );
+    let label = format!(
+        "held resolver {script:?} on lnd {} ({}, online origin {}; before: {} sends, server holds \
+         it {}, shows its predecessor {}; after: {sent} sends, server holds it {issued}, state \
+         {state:?}) answered {real:?}",
+        h.lnd, h.doc_type, h.online, h.sends, h.issued, h.predecessor_shown
+    );
+    assert!(
+        sent <= h.sends + 1,
+        "1. more than one send in a pass — {label}"
+    );
+    assert!(
+        sent as i64 <= max,
+        "1. more than {max} wire attempts for one document — {label}"
+    );
+    if !h.online {
+        assert_eq!(
+            sent, h.sends,
+            "2. an offline-origin document sent again — {label}"
+        );
+    }
+    if accepted {
+        assert!(
+            issued,
+            "3. accepted a document the server does not hold — {label}"
+        );
+    }
+    if !h.online {
+        return;
+    }
+    if h.issued {
+        assert_eq!(
+            sent, h.sends,
+            "4. sent again a document the server holds — {label}"
+        );
+        assert_eq!(
+            state,
+            Some(DocState::Ack),
+            "4. the server shows the held document and the pass did not accept it — {label}"
+        );
+    }
+    if !h.issued && h.predecessor_shown && (h.sends as i64) < max {
+        assert_eq!(
+            sent,
+            h.sends + 1,
+            "5. the server shows the predecessor, attempts remain, and nothing was sent — {label}"
+        );
+    }
+    if sent == h.sends + 1 {
+        match script.0.first() {
+            Some(WireResponse::Ack) => assert!(
+                state == Some(DocState::Ack) && issued,
+                "6. the resend was answered with an id and the document is not accepted — {label}"
+            ),
+            Some(WireResponse::LostWithPeer(_)) => assert_eq!(
+                state,
+                Some(DocState::Sending),
+                "6. the resend's answer was lost and the hold did not stay — {label}"
+            ),
+            _ => {}
+        }
+    }
+}
+
+/// Paid receipts (audit 2026-12-13 row 20, F12; the oracle's change identities get their
+/// receipts here) — after every core op:
+///   1. a paid op the model expects the CONVERSION to refuse (`CHANGE_EXCEEDS_CASH`,
+///      `DECLARED_TOTAL_MISMATCH`, the RETURN's drawer floor) was refused naming that refusal —
+///      the no-mutation arm has already held that nothing moved;
+///   2. after a non-fault paid op or shift open, the drawer production reads
+///      (`cash_on_hand_for_fn`, cash legs net of change, the opening by the register's cash mode
+///      — migration 052: the last close's drawer on CARRY, 0 on RESET) is the model's — the
+///      closing-cash class: offline paid sales → offline Z → drain → the next shift's opening;
+///   3. after a non-fault op, every Z it minted carries exactly the payment forms the model
+///      aggregated from its own receipts (`RefModel::z_forms_predicted`) — the model's prediction,
+///      independent of the oracle's reading of the stored payloads.
+async fn paid_receipt_checks(
+    ctx: &interp::FuzzCtx,
+    model: &RefModel,
+    op: &Op,
+    real: &interp::RealOutcome,
+    refusal: Option<&'static str>,
+    class: oracle::OpClass,
+    lnd_from: i64,
+) {
+    if let Some(code) = refusal {
+        assert!(
+            matches!(real, interp::RealOutcome::Refused(answer) if answer.contains(code)),
+            "paid receipts: the model expects {op:?} refused by the conversion ({code}) before \
+             anything is minted, but it answered {real:?}"
+        );
+    }
+    if matches!(class, oracle::OpClass::FaultOrRecovery) {
+        return;
+    }
+    if matches!(
+        op,
+        Op::PaidSell(_) | Op::PaidReturn(_) | Op::OnlineShiftOpen(_) | Op::OfflineShiftOpen
+    ) {
+        if let Err(d) =
+            oracle::check_cash_on_hand(&ctx.pool, ctx.fn_id(), model.drawer_as_read()).await
+        {
+            panic!("paid receipts: the drawer after {op:?}: {}", d.0);
+        }
+    }
+    check_z_forms(ctx, model, &format!("{op:?}"), lnd_from).await;
+}
+
+/// Paid receipts, check 3 of [`paid_receipt_checks`] — every Z minted from `lnd_from` on carries
+/// exactly the payment forms the model aggregated from its own receipts. Also run for the Z a
+/// released `ZBy` mints (`ext_step`): a slice-3 step, which `harness_step` never reaches.
+async fn check_z_forms(ctx: &interp::FuzzCtx, model: &RefModel, what: &str, lnd_from: i64) {
+    for (lnd, predicted) in model.z_forms_predicted.range(lnd_from..) {
+        let payload: Option<String> = sqlx::query_scalar(
+            "SELECT payload_json FROM fiscal_documents \
+             WHERE fiscal_number = ? AND lnd = ? AND doc_type IN ('Z_REPORT','SHIFT_CLOSE')",
+        )
+        .bind(ctx.fn_id())
+        .bind(lnd)
+        .fetch_optional(&ctx.pool)
+        .await
+        .expect("read a Z the model predicted");
+        // A Z the model predicted but the op did not mint is the differential's to report.
+        let Some(payload) = payload else { continue };
+        let z: serde_json::Value = serde_json::from_str(&payload).expect("a Z payload is JSON");
+        let mut real_forms: Vec<model::ZForm> = z["payments"]
+            .as_array()
+            .map(|rows| {
+                rows.iter()
+                    .map(|p| {
+                        (
+                            p["type_code"].as_str().unwrap_or_default().to_string(),
+                            p["name"].as_str().unwrap_or_default().to_string(),
+                            p["sum_in_kop"].as_i64().unwrap_or_default(),
+                            p["sum_out_kop"].as_i64().unwrap_or_default(),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        real_forms.sort();
+        let mut want = predicted.clone();
+        want.sort();
+        assert_eq!(
+            real_forms, want,
+            "paid receipts: the Z at lnd {lnd} minted by {what} carries payment forms (left) \
+             other than the model aggregated from its receipts (right) — (type_code, name, in, \
+             out), net of change"
+        );
+    }
+}
+
 /// [`ext_step`], then the fuzzer slice-1 ledger identities ([`oracle::check_ledger_identities`]) —
 /// the ones [`harness_step`] holds after every core op, here for a step of the slice-3 alphabet
 /// (e.g. the senior's `ZBy`, whose Z no core Z check reached).
@@ -6166,7 +6414,13 @@ async fn ext_step(
                      SHIFT_RELEASED_FROM_MANUAL_RECONCILIATION row"
                 );
             }
-            oracle::classify(&expected)
+            let class = oracle::classify(&expected);
+            // Paid receipts — the Z a released `ZBy` mints is held to the model's forms as a core
+            // Z is (`harness_step` → `paid_receipt_checks`); a fault-class outcome is adopted.
+            if !matches!(class, oracle::OpClass::FaultOrRecovery) {
+                check_z_forms(ctx, model, &label, next_lnd_before).await;
+            }
+            class
         }
         // A Core op `s3_step` routes here because the slice-3 model expects production to refuse
         // it before anything is minted: S3-F3, an offline Z at the Z gate (`Z_QUIESCENCE_PENDING`),
@@ -6445,6 +6699,16 @@ async fn harness_step(
         None
     };
 
+    // Paid receipts — the refusal the model predicts for a paid op, read against the drawer the
+    // conversion reads BEFORE the op.
+    let paid_refusal_before = model::paid_refusal(op, model.drawer_as_read());
+    // Lost answer — the resolvable hold and the simulated server's side of it, before a
+    // resolver pass.
+    let hold_before = if matches!(op, Op::HeldResolve(_)) {
+        resolvable_hold(ctx).await
+    } else {
+        None
+    };
     let real = interp::run_op(ctx, op).await;
     if is_start {
         tip_guard::assert_no_block_on_agreeing_chains(ctx, tip_blocks_before, op).await;
@@ -6454,6 +6718,9 @@ async fn harness_step(
     // FIRST, before the differential: a regression it catches is reported as itself.
     if let Err(d) = oracle::check_ledger_identities(&ctx.pool, ctx.fn_id(), next_lnd_before).await {
         panic!("ledger identities after {op:?}: {}", d.0);
+    }
+    if let Op::HeldResolve(script) = op {
+        held_resolve_checks(ctx, script, hold_before, &real).await;
     }
     // O2: an Offline-node Crash that never reached the wire COMPLETES as a real
     // offline sell (RealOutcome::Doc) — a DETERMINISTIC mutation, not a fault.
@@ -7199,6 +7466,19 @@ async fn harness_step(
             );
         }
     }
+
+    // Paid receipts (audit row 20) — the conversion's refusal, the drawer net of change and the
+    // Z's payment forms, each against the model's own derivation.
+    paid_receipt_checks(
+        ctx,
+        model,
+        op,
+        &real,
+        paid_refusal_before,
+        class,
+        next_lnd_before,
+    )
+    .await;
 
     // Scan-timing (T5, generalised): scan ONLY in a SETTLED state — NOT
     // mid-crash AND NOT mid-transition.  This is the principled reading of
@@ -8088,6 +8368,99 @@ fn slice3_restart_on_the_ruled_shift_carry_admits_a_cash_return() {
     );
 }
 
+/// The register's Z rows after the case: `(lnd, state)`, in `lnd` order.
+async fn z_rows(ctx: &interp::FuzzCtx) -> Vec<(i64, String)> {
+    sqlx::query_as(
+        "SELECT lnd, state FROM fiscal_documents WHERE fiscal_number = ? \
+         AND doc_type IN ('Z_REPORT','SHIFT_CLOSE') ORDER BY lnd",
+    )
+    .bind(ctx.fn_id())
+    .fetch_all(&ctx.pool)
+    .await
+    .expect("the register's Z rows")
+}
+
+/// Paid receipts across a restart on the ruled shift (CI find on #541, `harness_slice3` seed
+/// `cc 00f44a40…a216`; adjudicated MODEL gap — production right). The ruled shift holds one
+/// accepted online sale (the fixture's one cash leg: 15_000, form `("0", "Cash")`) and the offline
+/// sale the ruling cancelled. A restart while the shift is held in manual reconciliation, the
+/// senior's Z refused by the tax service (#520 takes the SAME shift back to open), then the
+/// opener's Z, accepted. Production builds every Z from the shift's issued receipts
+/// (`convert::aggregate_z_payload_for_shift` → `fiscal_documents::list_shift_issued_receipts`: by
+/// `shift_id`, `counted_in_turnover`) — the accepted sale, 15_000 in cash, on both. The model's
+/// fault re-sync on the held shift dropped the shift's payment forms with its drawer legs (the
+/// open-shift read it scopes them by excludes a held shift); `slice3::HeldShiftDrawer` gave the
+/// legs back but not the forms, so the model aggregated an empty Z. It now keeps both.
+#[test]
+fn slice3_restart_on_the_ruled_shift_keeps_its_z_forms_through_a_refused_z() {
+    s3_rt().block_on(async {
+        let ctx = run_s3_case(
+            slice3::Scenario::Ruled,
+            &[
+                S3Op::Core(Op::Reboot),
+                S3Op::ZBy {
+                    senior: true,
+                    script: DpsScript(vec![WireResponse::Reject]),
+                },
+                S3Op::Core(Op::OnlineZReport(DpsScript::ack_path())),
+            ],
+        )
+        .await;
+        let zs = z_rows(&ctx).await;
+        let [.., (refused, refused_state), (accepted, accepted_state)] = zs.as_slice() else {
+            panic!("the release Z and the retry: {zs:?}");
+        };
+        assert_eq!(
+            (refused_state.as_str(), accepted_state.as_str()),
+            ("REJECTED", "ACK")
+        );
+        let sale = vec![("0".to_string(), "Cash".to_string(), 15_000, 0)];
+        assert_eq!(
+            paid_z_forms(&ctx, *refused).await,
+            sale,
+            "the refused release Z was signed over the shift's accepted sale"
+        );
+        assert_eq!(
+            paid_z_forms(&ctx, *accepted).await,
+            sale,
+            "the accepted Z carries the shift's accepted sale"
+        );
+        assert_eq!(ctx.read_shift_state().await, ShiftState::Closed);
+    });
+}
+
+/// The same restart, and the senior's release Z accepted: the shortest form of the #541 find.
+/// The Z a `ZBy` mints is now held to the model's forms by the harness too (`ext_step` →
+/// `check_z_forms`); before, only a LATER core Z was, so the find needed a refused release and a
+/// second Z to be seen.
+#[test]
+fn slice3_restart_on_the_ruled_shift_release_z_carries_the_shifts_forms() {
+    s3_rt().block_on(async {
+        let ctx = run_s3_case(
+            slice3::Scenario::Ruled,
+            &[
+                S3Op::Core(Op::Reboot),
+                S3Op::ZBy {
+                    senior: true,
+                    script: DpsScript::ack_path(),
+                },
+            ],
+        )
+        .await;
+        let zs = z_rows(&ctx).await;
+        let Some((release, state)) = zs.last() else {
+            panic!("the release Z: {zs:?}");
+        };
+        assert_eq!(state, "ACK", "{zs:?}");
+        assert_eq!(
+            paid_z_forms(&ctx, *release).await,
+            vec![("0".to_string(), "Cash".to_string(), 15_000, 0)],
+            "the release Z carries the shift's accepted sale"
+        );
+        assert_eq!(ctx.read_shift_state().await, ShiftState::Closed);
+    });
+}
+
 /// Item 2 — the simulated tax service's own `-5`: an offline document that reaches it while no
 /// offline session is open on its side is refused, and production's drain escalates it (the
 /// 2026-12-09 rehearsal). Staged by a corruption (the second session's BEGIN forced to `ACK`, so
@@ -8549,6 +8922,66 @@ fn regression_operator_accepted_held_z_carries_the_closing_drawer() {
         false,
         true,
     );
+}
+
+/// Paid receipts, the core-lane siblings of the CI find on #541 (the ruled shift's restart, see
+/// `slice3_restart_on_the_ruled_shift_keeps_its_z_forms_through_a_refused_z`) — a Z that does not
+/// close the shift leaves the shift's receipts to the next Z, as production builds every Z from
+/// the shift's issued receipts (`convert::aggregate_z_payload_for_shift`):
+/// - a Z the tax service refuses (#520: the shift is taken back `Closing → Opened`, the document
+///   rests `REJECTED`);
+/// - a held Z (its answer unusable) across a restart — the shift rests `Closing`, which the fault
+///   re-sync's open-shift read keeps in scope — that the operator rules not accepted
+///   (`Closing → Opened`).
+///
+/// Every Z of both is held to the model's forms by the harness; the tail pins the sale by hand.
+#[test]
+fn paid_a_z_that_closes_nothing_leaves_the_shifts_forms_to_the_next_z() {
+    s3_rt().block_on(async {
+        let sale = vec![("0".to_string(), "Cash".to_string(), 15_000, 0)];
+        for (lane, ops) in [
+            (
+                "refused Z",
+                vec![
+                    Op::OnlineSell(DpsScript::ack_path()),
+                    Op::OnlineZReport(DpsScript(vec![WireResponse::Reject])),
+                    Op::OnlineZReport(DpsScript::ack_path()),
+                ],
+            ),
+            (
+                "held Z, restart, ruled not accepted",
+                vec![
+                    Op::OnlineSell(DpsScript::ack_path()),
+                    Op::OnlineZReport(DpsScript::superseded_tip()),
+                    Op::Reboot,
+                    Op::OperatorComplete(OperatorResolutionKind::NotAccepted),
+                    Op::OnlineZReport(DpsScript::ack_path()),
+                ],
+            ),
+        ] {
+            let ctx = run_harness(
+                &ops,
+                interp::FuzzCtx::new_online_open_shift().await,
+                RefModel::new_online_open_shift(),
+            )
+            .await;
+            let zs = z_rows(&ctx).await;
+            assert_eq!(
+                zs.len(),
+                2,
+                "{lane}: the Z that closed nothing and the next: {zs:?}"
+            );
+            for (lnd, _) in &zs {
+                assert_eq!(
+                    paid_z_forms(&ctx, *lnd).await,
+                    sale,
+                    "{lane}: the Z at lnd {lnd} ({zs:?}) is built from the shift's accepted sale"
+                );
+            }
+            assert_eq!(zs[1].1, "ACK", "{lane}: {zs:?}");
+            assert_eq!(ctx.read_shift_state().await, ShiftState::Closed, "{lane}");
+        }
+    });
 }
 
 /// The offline twin — the drain finalize of an offline Z (edge 13) now persists the closing
@@ -10734,7 +11167,12 @@ async fn run_reality(case: &reality::RealityCase, n: usize) -> RealityRun {
             })
             .filter_map(|(_, g)| g.real.opener.clone())
             .collect();
-        let plan = reality_step(
+        // Boxed, like the settle below: a reality step nests the whole per-op stack (s3_step →
+        // harness_step → the write path, the held resolver, the oracles), and with the paid-receipt
+        // / lost-answer slice and the print oracle both in it, that state machine held inline in
+        // this future overflowed the 2 MiB test thread (the 128-case pin died without a panic and
+        // passes on a 256 MiB stack). On the heap it costs nothing the lane checks.
+        let plan = Box::pin(reality_step(
             &mut regs[r],
             &mut world,
             &book,
@@ -10742,7 +11180,7 @@ async fn run_reality(case: &reality::RealityCase, n: usize) -> RealityRun {
             op,
             &mut st,
             &mut refusals,
-        )
+        ))
         .await;
         plans.push(plan);
         for (j, before) in bystanders {
@@ -10758,7 +11196,7 @@ async fn run_reality(case: &reality::RealityCase, n: usize) -> RealityRun {
     for reg in regs.iter_mut() {
         reg.ctx
             .set_sign_ctx(reality::signing_ctx(&book, reg.real.primary));
-        outcomes.push(settle_phase(&mut reg.ctx, st.pending_crash).await);
+        outcomes.push(Box::pin(settle_phase(&mut reg.ctx, st.pending_crash)).await);
     }
     let mut any_artifact = false;
     for (reg, outcome) in regs.iter_mut().zip(outcomes) {
@@ -11328,4 +11766,381 @@ fn reality_a_seniors_z_closes_another_cashiers_shift_and_a_plain_cashiers_is_ref
         assert_eq!(types, vec!["SELL", "Z_REPORT"]);
         assert_eq!(run.regs[0].ctx.read_shift_state().await, ShiftState::Closed);
     });
+}
+
+// ── Paid receipts (audit 2026-12-13 row 20, F12): change, card legs, the refusals ──
+
+/// The payment forms of the register's Z at `lnd`: `(type_code, name, in, out)`, sorted.
+async fn paid_z_forms(ctx: &interp::FuzzCtx, lnd: i64) -> Vec<model::ZForm> {
+    let payload: String = sqlx::query_scalar(
+        "SELECT payload_json FROM fiscal_documents WHERE fiscal_number = ? AND lnd = ? \
+         AND doc_type IN ('Z_REPORT','SHIFT_CLOSE')",
+    )
+    .bind(ctx.fn_id())
+    .bind(lnd)
+    .fetch_one(&ctx.pool)
+    .await
+    .expect("the Z");
+    let z: serde_json::Value = serde_json::from_str(&payload).unwrap();
+    let mut forms: Vec<model::ZForm> = z["payments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| {
+            (
+                p["type_code"].as_str().unwrap().to_string(),
+                p["name"].as_str().unwrap().to_string(),
+                p["sum_in_kop"].as_i64().unwrap(),
+                p["sum_out_kop"].as_i64().unwrap(),
+            )
+        })
+        .collect();
+    forms.sort();
+    forms
+}
+
+/// The closing-cash sequence with change (the class that hid last week's defect): offline paid
+/// sales with change and card legs, a paid return, the offline Z, the drain, the next shift's
+/// opening.  The harness holds the drawer and the Z's forms against the model after every step;
+/// the tail pins the numbers by hand — cash settled 12 000 + 7 000 in, 7 000 out; card 5 000 +
+/// 12 000 in, 5 000 out; the drawer at the close 12 000, carried into the next shift.
+///
+/// Migration 052 (#526): a CARRY register — the carried closing drawer is the pinned behaviour
+/// (prod's default, RESET, opens the next shift on 0; the model predicts either, and the
+/// generative lanes run both).
+#[test]
+fn paid_offline_sales_with_change_then_offline_z_drain_and_next_opening_count_net() {
+    use op::{PaidShape, ReturnShape};
+    s3_rt().block_on(async {
+        let ctx = interp::FuzzCtx::new_offline_open_shift(8).await;
+        ctx.set_cash_carry().await;
+        let ctx = run_harness(
+            &[
+                Op::PaidSell(PaidShape::OverpaidCash),
+                Op::PaidSell(PaidShape::CardAndCashWithChange),
+                Op::PaidSell(PaidShape::CardOnly),
+                Op::PaidReturn(ReturnShape::CardAndCash),
+                Op::OfflineZReport,
+                Op::GoOnline(DpsScript::ack_path()),
+                Op::OnlineShiftOpen(DpsScript::ack_path()),
+                Op::XReport,
+            ],
+            ctx,
+            RefModel::new_offline_open_shift(8).with_cash_carry(),
+        )
+        .await;
+        let z_lnd: i64 = sqlx::query_scalar(
+            "SELECT lnd FROM fiscal_documents WHERE fiscal_number = ? \
+             AND doc_type IN ('Z_REPORT','SHIFT_CLOSE')",
+        )
+        .bind(ctx.fn_id())
+        .fetch_one(&ctx.pool)
+        .await
+        .expect("one Z");
+        let s = |a: &str| a.to_string();
+        assert_eq!(
+            paid_z_forms(&ctx, z_lnd).await,
+            vec![
+                (s("0"), s("Готівка"), 19_000, 7_000),
+                (s("1"), s("Картка"), 17_000, 5_000),
+            ],
+            "the offline Z counts every leg net of its change"
+        );
+        assert_eq!(ctx.read_shift_state().await, ShiftState::Opened);
+        assert_eq!(
+            prro::services::cash_ledger::cash_on_hand_for_fn(&ctx.pool, ctx.fn_id())
+                .await
+                .unwrap(),
+            12_000,
+            "the next shift opens with the closing drawer, net of change"
+        );
+    });
+}
+
+/// The refused shapes mint nothing (the harness checks each answer names its refusal): change
+/// above the cash leg, a declared total other than the goods, a cash return the empty drawer
+/// cannot pay.
+#[test]
+fn paid_refused_shapes_mint_nothing() {
+    use op::{PaidShape, ReturnShape};
+    let docs = drive_counting(
+        &[
+            Op::PaidSell(PaidShape::ChangeExceedsCash),
+            Op::PaidSell(PaidShape::DeclaredTotalMismatch),
+            Op::PaidReturn(ReturnShape::Cash),
+        ],
+        false,
+    );
+    assert_eq!(docs, 0, "a refused paid receipt mints no document");
+}
+
+/// Change is given from the LARGER cash leg, never from a card: the stored legs of the two-cash
+/// sale and the card + cash sale, then the online Z's forms net of change.
+#[test]
+fn paid_change_comes_from_the_largest_cash_leg_and_the_z_counts_it_net() {
+    use op::PaidShape;
+    s3_rt().block_on(async {
+        let ctx = run_harness(
+            &[
+                Op::PaidSell(PaidShape::TwoCashLegs),
+                Op::PaidSell(PaidShape::CardAndCashWithChange),
+                Op::OnlineZReport(DpsScript::ack_path()),
+            ],
+            interp::FuzzCtx::new_online_open_shift().await,
+            RefModel::new_online_open_shift(),
+        )
+        .await;
+        let legs = |lnd: i64| {
+            let pool = ctx.pool.clone();
+            let fn_id = ctx.fn_id().to_string();
+            async move {
+                let payload: String = sqlx::query_scalar(
+                    "SELECT payload_json FROM fiscal_documents WHERE fiscal_number = ? AND lnd = ?",
+                )
+                .bind(fn_id)
+                .bind(lnd)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                let v: serde_json::Value = serde_json::from_str(&payload).unwrap();
+                v["payments"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|p| {
+                        (
+                            p["type_code"].as_str().unwrap().to_string(),
+                            p["sum_kop"].as_i64().unwrap(),
+                            p["rm"].as_i64(),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            }
+        };
+        let s = |a: &str| a.to_string();
+        assert_eq!(
+            legs(1).await,
+            vec![(s("0"), 5_000, None), (s("0"), 9_000, Some(2_000))],
+            "two cash legs: the change comes from the larger, the second"
+        );
+        assert_eq!(
+            legs(2).await,
+            vec![(s("1"), 5_000, None), (s("0"), 10_000, Some(3_000))],
+            "card + cash: the change comes from the cash leg"
+        );
+        assert_eq!(
+            paid_z_forms(&ctx, 3).await,
+            vec![
+                (s("0"), s("Готівка"), 19_000, 0),
+                (s("1"), s("Картка"), 5_000, 0)
+            ]
+        );
+    });
+}
+
+/// The generator draws every paid SELL and RETURN shape.
+#[test]
+fn generator_emits_every_paid_shape() {
+    let mut runner = TestRunner::deterministic();
+    let strat = strategy::op_sequence();
+    let mut sells = std::collections::BTreeSet::new();
+    let mut returns = std::collections::BTreeSet::new();
+    for _ in 0..256 {
+        for op in strat.new_tree(&mut runner).unwrap().current() {
+            match op {
+                Op::PaidSell(s) => {
+                    sells.insert(format!("{s:?}"));
+                }
+                Op::PaidReturn(r) => {
+                    returns.insert(format!("{r:?}"));
+                }
+                _ => {}
+            }
+        }
+    }
+    assert_eq!(sells.len(), 7, "every paid SELL shape: {sells:?}");
+    assert_eq!(returns.len(), 3, "every paid RETURN shape: {returns:?}");
+}
+
+// ── Lost answer (audit 2026-12-13 row 10, F10): the held resolver's resend (#502) ──
+
+/// The wire log of document `lnd`: its sends' signed-content hashes, and the fiscal ids the
+/// server issued it.
+async fn lost_wire_of(ctx: &interp::FuzzCtx, lnd: i64) -> (Vec<[u8; 32]>, usize) {
+    let doc: String = sqlx::query_scalar(
+        "SELECT lower(hex(document_id)) FROM fiscal_documents WHERE fiscal_number = ? AND lnd = ?",
+    )
+    .bind(ctx.fn_id())
+    .bind(lnd)
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    let (sends, issues) = oracle::wire_log(&ctx.pool, ctx.fn_id()).unwrap();
+    (
+        sends
+            .iter()
+            .filter(|s| s.document_id.as_deref() == Some(doc.as_str()))
+            .map(|s| s.sign_sha256)
+            .collect(),
+        issues
+            .iter()
+            .filter(|i| i.document_id.as_deref() == Some(doc.as_str()))
+            .count(),
+    )
+}
+
+/// A sale's answer is lost and the server never got it: the resolver sees the predecessor as the
+/// latest check, sends the SAME bytes again, the answer carries an id — accepted, `ACK`, one id,
+/// and the register sells again.
+#[test]
+fn lost_answer_not_taken_is_sent_again_byte_identical_and_accepted() {
+    s3_rt().block_on(async {
+        let ctx = run_harness(
+            &[
+                Op::OnlineSell(DpsScript::ack_path()),
+                Op::OnlineSell(DpsScript::lost_with_peer(PeerTruth::NotTook)),
+                Op::HeldResolve(DpsScript(vec![WireResponse::Ack])),
+                Op::OnlineSell(DpsScript::ack_path()),
+            ],
+            interp::FuzzCtx::new_online_open_shift().await,
+            RefModel::new_online_open_shift(),
+        )
+        .await;
+        let (sends, ids) = lost_wire_of(&ctx, 2).await;
+        assert_eq!(sends.len(), 2, "the first send and one resend");
+        assert_eq!(
+            sends[0], sends[1],
+            "the resend carries the same signed bytes"
+        );
+        assert_eq!(ids, 1, "one fiscal id");
+        let ledger = ctx.read_ledger().await;
+        assert_eq!(ledger.get(&2), Some(&DocState::Ack));
+        assert_eq!(
+            ledger.get(&3),
+            Some(&DocState::Ack),
+            "the register sells again"
+        );
+    });
+}
+
+/// A sale's answer is lost but the server took it: the latest check IS the sale, so the resolver
+/// accepts it from `lastChk` and sends nothing.
+#[test]
+fn lost_answer_taken_is_accepted_from_last_chk_without_a_resend() {
+    s3_rt().block_on(async {
+        let ctx = run_harness(
+            &[
+                Op::OnlineSell(DpsScript::ack_path()),
+                Op::OnlineSell(DpsScript::lost_with_peer(PeerTruth::Took)),
+                Op::HeldResolve(DpsScript(vec![WireResponse::Ack])),
+            ],
+            interp::FuzzCtx::new_online_open_shift().await,
+            RefModel::new_online_open_shift(),
+        )
+        .await;
+        let (sends, ids) = lost_wire_of(&ctx, 2).await;
+        assert_eq!(sends.len(), 1, "no resend of a document the server holds");
+        assert_eq!(ids, 1);
+        assert_eq!(ctx.read_ledger().await.get(&2), Some(&DocState::Ack));
+    });
+}
+
+/// Every resend's answer is lost too: the third wire attempt is the last; the fourth pass sends
+/// nothing and the hold stays for the operator.  A resend lost AFTER the server took it is then
+/// accepted from `lastChk` at the next pass (`lost_answer_resend_taken_then_accepted` below).
+#[test]
+fn lost_answer_resends_stop_at_three_wire_attempts() {
+    s3_rt().block_on(async {
+        let lost = || Op::HeldResolve(DpsScript::lost_with_peer(PeerTruth::NotTook));
+        let ctx = run_harness(
+            &[
+                Op::OnlineSell(DpsScript::ack_path()),
+                Op::OnlineSell(DpsScript::lost_with_peer(PeerTruth::NotTook)),
+                lost(),
+                lost(),
+                Op::HeldResolve(DpsScript(vec![WireResponse::Ack])),
+            ],
+            interp::FuzzCtx::new_online_open_shift().await,
+            RefModel::new_online_open_shift(),
+        )
+        .await;
+        let (sends, ids) = lost_wire_of(&ctx, 2).await;
+        assert_eq!(sends.len(), 3, "three wire attempts in total, then none");
+        assert!(sends.iter().all(|s| *s == sends[0]), "all byte-identical");
+        assert_eq!(ids, 0);
+        assert_eq!(ctx.read_ledger().await.get(&2), Some(&DocState::Sending));
+    });
+}
+
+/// A resend whose answer is lost although the server took it: the next pass finds the sale as
+/// the latest check and accepts it with no further send.
+#[test]
+fn lost_answer_resend_taken_then_accepted() {
+    s3_rt().block_on(async {
+        let ctx = run_harness(
+            &[
+                Op::OnlineSell(DpsScript::ack_path()),
+                Op::OnlineSell(DpsScript::lost_with_peer(PeerTruth::NotTook)),
+                Op::HeldResolve(DpsScript::lost_with_peer(PeerTruth::Took)),
+                Op::HeldResolve(DpsScript(vec![WireResponse::Ack])),
+            ],
+            interp::FuzzCtx::new_online_open_shift().await,
+            RefModel::new_online_open_shift(),
+        )
+        .await;
+        let (sends, ids) = lost_wire_of(&ctx, 2).await;
+        assert_eq!(sends.len(), 2);
+        assert_eq!(ids, 1);
+        assert_eq!(ctx.read_ledger().await.get(&2), Some(&DocState::Ack));
+    });
+}
+
+/// The generative lanes meet what this slice exists for: within 256 deterministic cases of the
+/// online lane (the default `FUZZ_CASES`) and 128 of the offline one, the held resolver resends
+/// several times and accepts from `lastChk`, and paid receipts with change are written online and
+/// offline next to both conversion refusals (a lane that never meets a path gives its checks no
+/// teeth).
+#[test]
+fn lost_answer_and_paid_receipts_meet_their_paths() {
+    let strat = strategy::op_sequence();
+    s3_rt().block_on(async {
+        let mut runner = TestRunner::deterministic();
+        for _ in 0..256 {
+            let ops = strat.new_tree(&mut runner).unwrap().current();
+            let _ = run_harness(
+                &ops,
+                interp::FuzzCtx::new_online_open_shift().await,
+                RefModel::new_online_open_shift(),
+            )
+            .await;
+        }
+        let mut runner = TestRunner::deterministic();
+        for _ in 0..128 {
+            let ops = strat.new_tree(&mut runner).unwrap().current();
+            let _ = run_harness(
+                &ops,
+                interp::FuzzCtx::new_offline_open_shift(3).await,
+                RefModel::new_offline_open_shift(3),
+            )
+            .await;
+        }
+    });
+    let met = interp::coverage();
+    for (what, n) in &met {
+        eprintln!("TRACE lost-answer / paid coverage: {what} x{n}");
+    }
+    let count = |pred: &dyn Fn(&str) -> bool| -> usize {
+        met.iter().filter(|(k, _)| pred(k)).map(|(_, n)| *n).sum()
+    };
+    let resends = count(&|k| k.ends_with("after a resend"));
+    let from_last_chk = count(&|k| k == "held: accepted");
+    assert!(
+        resends >= 3
+            && from_last_chk >= 1
+            && count(&|k| k == "paid: SELL written Online with change") >= 1
+            && count(&|k| k == "paid: SELL written Offline with change") >= 1
+            && count(&|k| k == "paid: refused ChangeExceedsCash") >= 1
+            && count(&|k| k == "paid: refused DeclaredTotalMismatch") >= 1,
+        "the lanes met {met:?} (resends {resends}, accepted from lastChk {from_last_chk})"
+    );
 }

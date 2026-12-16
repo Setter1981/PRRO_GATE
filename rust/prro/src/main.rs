@@ -213,7 +213,8 @@ enum AdminCmd {
     },
 
     /// Take over a register that already has documents on the tax service (it worked under
-    /// another program, or this gateway's database was lost) and never issued a document here:
+    /// another program, or this gateway's database was lost) and never issued a document here
+    /// (one that did: --resume-after-other-program):
     /// asks the tax service for the register's state and its latest document — nothing is sent
     /// — and continues the chain of signatures from that document, so the first shift open is
     /// accepted. Refused while the tax service reports a shift open (close it with a Z report in
@@ -238,6 +239,15 @@ enum AdminCmd {
         /// line each, then the verdict. Writes nothing at all; exits as the real run would.
         #[arg(long)]
         dry_run: bool,
+        /// Consent for a register that already issued documents HERE (the shop worked in
+        /// another program while the gateway stood, or this database was restored from an older
+        /// copy; the start blocks it — TIP_GUARD_STALE_LEDGER): continue its chain from the tax
+        /// service's latest document anyway. Only when everything here is settled (shift
+        /// closed, nothing in flight or held, no undelivered offline document); the history here
+        /// is kept, the Z counter only raised, the block lifted. Without it such a register is
+        /// refused. Try it with --dry-run first.
+        #[arg(long)]
+        resume_after_other_program: bool,
     },
 
     /// Ask the tax service's command API about a register — READ-ONLY, nothing changes there or
@@ -488,11 +498,6 @@ enum AdminCmd {
         fiscal_number: String,
     },
 
-    /// Point an operator at the place its key file now lives — for a key that MOVED (another
-    /// folder or drive, a database carried to another computer). The file must open with the
-    /// password already stored for the operator and, if the old file is still readable, be
-    /// the same key. Does not replace the key, the cashier or the password. Stop the service
-    /// first.
     /// Put the databases back from snapshots made by the gateway's backups. Stop the
     /// service first. Each snapshot is checked before anything is touched (intact, the
     /// right kind of database, not from a newer version); the current files are renamed
@@ -510,6 +515,11 @@ enum AdminCmd {
         #[arg(long)]
         secure: Option<PathBuf>,
     },
+    /// Point an operator at the place its key file now lives — for a key that MOVED (another
+    /// folder or drive, a database carried to another computer). The file must open with the
+    /// password already stored for the operator and, if the old file is still readable, be
+    /// the same key. Does not replace the key, the cashier or the password. Stop the service
+    /// first.
     SetOperatorKeyPath {
         #[arg(long)]
         config: PathBuf,
@@ -1281,6 +1291,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 fiscal_number,
                 next_z_number,
                 dry_run,
+                resume_after_other_program,
             } => {
                 ledger_action(
                     &config,
@@ -1288,6 +1299,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                         fiscal_number,
                         next_z_number,
                         dry_run,
+                        resume_after_other_program,
                     },
                     None,
                 )

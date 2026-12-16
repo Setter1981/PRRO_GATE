@@ -112,6 +112,155 @@ fn cut_closes_open_connections_at_once_and_new_ones_fail_fast() {
     ping(&mut c3, &mut up3);
 }
 
+/// A client connecting now is accepted and closed at once (a refusal would do as well), fast.
+fn assert_refused_fast(relay: &link_relay::relay::Relay, what: &str) {
+    let started = Instant::now();
+    if let Ok(mut late) = TcpStream::connect(relay.listen_addr()) {
+        late.set_read_timeout(Some(DEADLINE)).unwrap();
+        assert_closed(&mut late, what);
+    }
+    let took = started.elapsed();
+    assert!(took < FAST, "{what}: took {took:?} to fail");
+}
+
+/// The rehearsal case: the gateway's long-lived connection is open when the mode is set; the
+/// next connections (the gateway's own connection check) must reach the server; every later
+/// one (the send's new connection) must fail at once.
+#[test]
+fn cut_after_closes_open_connections_lets_the_next_n_through_then_cuts() {
+    let server = FakeServer::start();
+    let relay = start_relay(&server);
+    let (mut open, mut open_up) = connect(&relay, &server);
+    ping(&mut open, &mut open_up);
+
+    let answer = set(&relay, "cut-after 2");
+    assert_eq!(
+        text(&answer, "mode").as_deref(),
+        Some("cut-after"),
+        "{answer}"
+    );
+    assert_eq!(num(&answer, "remaining"), Some(2), "{answer}");
+    assert_eq!(num(&answer, "closed_connections"), Some(1), "{answer}");
+    assert_eq!(text(&answer, "was").as_deref(), Some("pass"), "{answer}");
+    assert_closed(&mut open, "the client open at the switch");
+    assert_closed(&mut open_up, "its server side");
+    assert_counters(
+        &relay,
+        &[("remaining", 2), ("accepted", 0), ("open_connections", 0)],
+    );
+
+    // The next two are connected upstream and relayed untouched; each accepted one takes one.
+    let (mut first, mut first_up) = connect(&relay, &server);
+    ping(&mut first, &mut first_up);
+    assert_counters(&relay, &[("remaining", 1), ("accepted", 1)]);
+    // Bytes and control commands are not connections: they take nothing.
+    let mut rng = Rng::new(21);
+    let data = rng.bytes(100_000);
+    first.write_all(&data).unwrap();
+    assert_same(
+        &read_exact(&mut first_up, data.len()),
+        &data,
+        "client -> server on a connection let through",
+    );
+    for _ in 0..3 {
+        status(&relay);
+    }
+    assert_counters(&relay, &[("remaining", 1), ("accepted", 1)]);
+    let (mut second, mut second_up) = connect(&relay, &server);
+    ping(&mut second, &mut second_up);
+    assert_counters(
+        &relay,
+        &[("remaining", 0), ("accepted", 2), ("open_connections", 2)],
+    );
+
+    // Every later one: accepted and closed at once, nothing connected upstream for it.
+    assert_refused_fast(&relay, "a third client under cut-after 2");
+    assert_refused_fast(&relay, "a fourth client under cut-after 2");
+    wait_counter(&relay, "accepted", 4);
+    assert!(
+        server.try_accept(QUIET).is_none(),
+        "the relay connected upstream once the count was used up"
+    );
+    // The two let through carry on, both ways.
+    ping(&mut first, &mut first_up);
+    ping(&mut second, &mut second_up);
+    let json = status(&relay);
+    assert_eq!(text(&json, "mode").as_deref(), Some("cut-after"), "{json}");
+    assert_eq!(num(&json, "remaining"), Some(0), "{json}");
+    assert_eq!(num(&json, "open_connections"), Some(2), "{json}");
+}
+
+#[test]
+fn pass_ends_cut_after_and_a_new_cut_after_counts_from_its_own_number() {
+    let server = FakeServer::start();
+    let relay = start_relay(&server);
+    let json = status(&relay);
+    assert!(json.contains("\"remaining\":null"), "{json}");
+    set(&relay, "cut-after 2");
+    let (mut a, mut a_up) = connect(&relay, &server);
+    ping(&mut a, &mut a_up);
+    assert_counters(&relay, &[("remaining", 1)]);
+
+    // `pass` ends it: no count any more, every new connection relayed; the one let through
+    // carries on.
+    let answer = set(&relay, "pass");
+    assert_eq!(
+        text(&answer, "was").as_deref(),
+        Some("cut-after (1 left)"),
+        "{answer}"
+    );
+    assert_eq!(num(&answer, "closed_connections"), Some(0), "{answer}");
+    assert!(answer.contains("\"remaining\":null"), "{answer}");
+    let json = status(&relay);
+    assert_eq!(text(&json, "mode").as_deref(), Some("pass"), "{json}");
+    assert!(json.contains("\"remaining\":null"), "{json}");
+    let mut relayed = Vec::new();
+    for _ in 0..3 {
+        let (mut c, mut up) = connect(&relay, &server);
+        ping(&mut c, &mut up);
+        relayed.push((c, up));
+    }
+    ping(&mut a, &mut a_up);
+    assert_counters(&relay, &[("accepted", 3), ("open_connections", 4)]);
+
+    // A new `cut-after` counts from its own number, whatever an earlier one had left.
+    let answer = set(&relay, "cut-after 2");
+    assert_eq!(num(&answer, "closed_connections"), Some(4), "{answer}");
+    let (mut b, mut b_up) = connect(&relay, &server);
+    ping(&mut b, &mut b_up);
+    assert_counters(&relay, &[("remaining", 1)]);
+    let answer = set(&relay, "cut-after 3");
+    assert_eq!(num(&answer, "remaining"), Some(3), "{answer}");
+    assert_eq!(
+        text(&answer, "was").as_deref(),
+        Some("cut-after (1 left)"),
+        "{answer}"
+    );
+    assert_eq!(num(&answer, "closed_connections"), Some(1), "{answer}");
+    assert_closed(&mut b, "the client let through by the earlier cut-after");
+    for i in 1..=3 {
+        let (mut c, mut up) = connect(&relay, &server);
+        ping(&mut c, &mut up);
+        assert_counters(&relay, &[("remaining", 3 - i), ("accepted", i)]);
+        relayed.push((c, up));
+    }
+    assert_refused_fast(&relay, "a fourth client under cut-after 3");
+    assert!(
+        server.try_accept(QUIET).is_none(),
+        "the relay connected upstream past the count"
+    );
+
+    // Refused commands change nothing.
+    for bad in ["cut-after", "cut-after 0", "cut-after 1001", "cut-after x"] {
+        let answer = ctl(&relay, bad);
+        assert!(
+            answer.starts_with("{\"ok\":false,\"error\":"),
+            "{bad:?}: {answer}"
+        );
+    }
+    assert_counters(&relay, &[("remaining", 0), ("accepted", 4)]);
+}
+
 #[test]
 fn mute_answers_relays_requests_and_swallows_answers_on_open_and_new_connections() {
     let server = FakeServer::start();

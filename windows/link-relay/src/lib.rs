@@ -11,6 +11,7 @@
 //! |-----------------|-----------------|-----------------|---------------------------------|
 //! | `pass`          | relayed         | relayed         | connected upstream              |
 //! | `cut`           | —               | —               | accepted and closed at once; every open one closed |
+//! | `cut-after <n>` | relayed (on the ones let through) | the same | the next n connected upstream, every later one accepted and closed at once; every open one closed at the switch |
 //! | `mute-answers`  | relayed         | read, dropped   | connected upstream              |
 //! | `mute-requests` | read, dropped   | relayed         | connected upstream              |
 //! | `hold`          | read, dropped   | read, dropped   | accepted, NOT connected upstream |

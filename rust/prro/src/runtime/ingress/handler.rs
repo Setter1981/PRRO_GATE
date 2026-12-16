@@ -1337,7 +1337,7 @@ mod tests {
         match r.body {
             IngressBody::Success(resp) => {
                 assert_eq!(resp.fiscal_id.as_deref(), Some("eYme-jhnkWQ"));
-                assert_eq!(resp.fiscal_ts.as_deref(), Some("2026-06-06T11:59:00Z"));
+                assert_eq!(resp.fiscal_ts.as_deref(), Some("2026-06-06 11:59:00"));
                 assert!(resp.issued_offline);
                 assert_eq!(resp.document_state, "OFFLINE_LOCAL_ACK");
             }
