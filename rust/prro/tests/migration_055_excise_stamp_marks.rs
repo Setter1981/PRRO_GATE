@@ -425,7 +425,7 @@ async fn the_invariant_scan_sees_every_corrupted_mark() {
             5,
             "admitted over mark 1",
         ),
-        // … a later mark …
+        // … a later mark that is a RETURNED one …
         (
             "UPDATE excise_stamp_marks SET admitted_over_mark_id = 4 WHERE mark_id = 1",
             "UPDATE excise_stamp_marks SET admitted_over_mark_id = NULL WHERE mark_id = 1",
@@ -488,5 +488,25 @@ async fn the_invariant_scan_sees_every_corrupted_mark() {
     .execute(&pool)
     .await
     .unwrap();
+    assert_eq!(excise_violations(&pool).await, vec![]);
+    // The other way round: the earlier sale admitted over the LATER one — the same stamp, scope
+    // and kind, only the order is wrong.
+    exec(
+        &pool,
+        "UPDATE excise_stamp_marks SET admitted_over_mark_id = 7 WHERE mark_id = 2",
+    )
+    .await;
+    assert_eq!(
+        excise_violations(&pool).await,
+        vec![Violation::ExciseMarkMismatch {
+            mark_id: 2,
+            what: "admitted over mark 7".into()
+        }]
+    );
+    exec(
+        &pool,
+        "UPDATE excise_stamp_marks SET admitted_over_mark_id = NULL WHERE mark_id = 2",
+    )
+    .await;
     assert_eq!(excise_violations(&pool).await, vec![]);
 }
