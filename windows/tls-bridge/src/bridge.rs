@@ -81,6 +81,11 @@ pub struct Config {
     pub listen: SocketAddr,
     /// The 443 listener (pass only), or none.
     pub listen_web: Option<SocketAddr>,
+    /// The 443 listener must be up or the bridge does not start: with `--manage-hosts` the
+    /// hosts line sends the WHOLE name here, so it may be in place only while BOTH listeners
+    /// are — a dead 443 would cut off the web cabinet in a browser on this computer while the
+    /// service "runs". (Without it, a taken 443 is written to the journal and 9443 serves on.)
+    pub web_required: bool,
     pub upstream: Upstream,
     pub identity: Identity,
     pub timeouts: Timeouts,
@@ -238,6 +243,13 @@ impl Bridge {
                          (pass only: the web cabinet, for a browser on this computer)"
                     ));
                     Some(web)
+                }
+                Err(e) if config.web_required => {
+                    return Err(format!(
+                        "cannot listen on {address} ({e}): the bridge keeps the hosts line, which \
+                         sends all of {UPSTREAM_NAME} here, so it starts only with BOTH listeners \
+                         up (another program holds port 443? netstat -ano | findstr :443)"
+                    ));
                 }
                 Err(e) => {
                     log.line(&format!(
