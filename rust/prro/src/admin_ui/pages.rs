@@ -147,6 +147,9 @@ struct RegisterView {
     key: Option<CertInfo>,
     /// A register the start's tip guard blocked on a mismatch (`adopt::readoption`).
     readopt: Option<crate::services::reconciliation::adopt::Readoption>,
+    /// The offline time limits config lifts (the emergency regime): `(36 h, 168 h)`, the key
+    /// that lifts each. Both `None` when enforced — or when this admin page has no settings.
+    lifted: (Option<&'static str>, Option<&'static str>),
 }
 
 /// What is shown of a certificate — public data only.
@@ -226,6 +229,12 @@ async fn register_view(st: &AdminUiState, cfg: FnConfig) -> Result<RegisterView,
     let readopt = crate::services::reconciliation::adopt::readoption(main, &fiscal_number)
         .await
         .map_err(|e| internal_error("adopt-register", &e))?;
+    let lifted = st.inner.settings.as_ref().map_or((None, None), |s| {
+        (
+            s.config.offline.session_36h_lifted_by(),
+            s.config.offline.month_168h_lifted_by(),
+        )
+    });
     Ok(RegisterView {
         cfg,
         status,
@@ -233,6 +242,7 @@ async fn register_view(st: &AdminUiState, cfg: FnConfig) -> Result<RegisterView,
         session_seconds,
         key,
         readopt,
+        lifted,
     })
 }
 
@@ -449,8 +459,9 @@ fn shown_badge_cell(shown: &str, word: &str, tone: Tone, detail: Option<&str>) -
     titled_td(title.as_deref(), &badge(shown, tone))
 }
 
-/// The offline session now: its time against the limit, or "not offline".
-fn session_line(v: &RegisterView) -> String {
+/// The offline session now: its time against the limit, or "not offline" — no word of a lifted
+/// limit (the overview's one-line cell; [`session_line`] adds it on the register's own page).
+fn session_words(v: &RegisterView) -> String {
     match v.session_seconds {
         Some(secs) => format!(
             "{} з {} год",
@@ -464,16 +475,26 @@ fn session_line(v: &RegisterView) -> String {
     }
 }
 
-/// The offline time this month against its limit, as a badge.
-fn month_badge(s: &StatusResponse) -> String {
-    badge(
-        &format!(
-            "{} з {} год",
-            hours_minutes(s.offline_month_seconds_used),
-            s.offline_month_seconds_limit / 3600
-        ),
-        month_tone(s.offline_month_seconds_used),
-    )
+/// The offline session on the register's own page: [`session_words`], and — when config lifts
+/// the 36 h limit — what that means.
+fn session_line(v: &RegisterView) -> String {
+    let mut line = session_words(v);
+    if let Some(key) = v.lifted.0 {
+        line.push_str(&format!(" — {}", lifted_note(key)));
+    }
+    line
+}
+
+/// What the overview's «Офлайн» cell says when config lifts an offline time limit (the full
+/// words are on the register's own page): the mark in its badge, and the sentence in its
+/// `title` saying which; `None` while both limits are enforced.
+fn lifted_short(lifted: (Option<&str>, Option<&str>)) -> Option<(&'static str, &'static str)> {
+    match lifted {
+        (Some(_), Some(_)) => Some(("ліміти знято", "Ліміти офлайну знято.")),
+        (Some(_), None) => Some(("ліміт знято", "Ліміт 36 год знято.")),
+        (None, Some(_)) => Some(("ліміт знято", "Ліміт 168 год знято.")),
+        (None, None) => None,
+    }
 }
 
 /// The documents not yet delivered to the tax service, in words.
@@ -508,9 +529,9 @@ fn key_html(v: &RegisterView, now: DateTime<Utc>) -> String {
     }
 }
 
-/// "Усе гаразд", or "Потребує уваги" and the list of what needs attention.
+/// "Усе гаразд", or "Потребує уваги" and the list of what needs attention ([`shown_attention`]).
 fn attention_html(v: &RegisterView, s: &StatusResponse) -> String {
-    if s.attention.is_empty() {
+    if shown_attention(&s.attention, v.lifted.1).is_empty() {
         return format!("<p>{}</p>", badge("Усе гаразд", Tone::Ok));
     }
     format!(
@@ -541,11 +562,11 @@ fn attention_sentence(v: &RegisterView, code: &str) -> String {
         .unwrap_or_else(|| code.to_string())
 }
 
-/// A sentence per attention code (a register the start's tip guard blocked: what happened and
-/// «Прийняти касу заново»), on the register's own page.
+/// A sentence per attention code shown ([`shown_attention`]; a register the start's tip guard
+/// blocked: what happened and «Прийняти касу заново»), on the register's own page.
 fn attention_list(v: &RegisterView, s: &StatusResponse) -> String {
     let mut out = String::from("<ul class=\"attn\">");
-    for code in &s.attention {
+    for code in shown_attention(&s.attention, v.lifted.1) {
         if let (Some(r), "NODE_BLOCKED") = (&v.readopt, code.as_str()) {
             out.push_str(&format!(
                 "<li>{}</li>",
@@ -570,10 +591,12 @@ fn hours_minutes_short(secs: i64) -> String {
     format!("{}:{:02}", secs / 3600, (secs % 3600) / 60)
 }
 
-/// The overview's «Офлайн» cell: ONE badge — this month's offline time against its limit, and
-/// « · не передано N» while documents wait for the tax service (then at least the warning
-/// tone) — with the offline session and the undelivered documents in words in its `title`.
-/// The badge's text is built here only.
+/// The overview's «Офлайн» cell: ONE badge — this month's offline time against its limit
+/// (red past 168 h, yellow instead when config lifts that limit), « · ліміт знято» / « · ліміти
+/// знято» when config lifts a limit, and « · не передано N» while documents wait for the tax
+/// service (then at least the warning tone) — with the offline session, the undelivered
+/// documents and which limit is lifted in words in its `title`. The badge's text is built here
+/// only.
 fn offline_cell(v: &RegisterView, s: &StatusResponse) -> String {
     let mut text = format!(
         "{} з {} год",
@@ -581,17 +604,28 @@ fn offline_cell(v: &RegisterView, s: &StatusResponse) -> String {
         s.offline_month_seconds_limit / 3600
     );
     let mut tone = month_tone(s.offline_month_seconds_used);
+    if v.lifted.1.is_some() && tone == Tone::Bad {
+        tone = Tone::Warn;
+    }
+    let lifted = lifted_short(v.lifted);
+    if let Some((mark, _)) = lifted {
+        text.push_str(&format!(" · {mark}"));
+    }
     if s.offline_backlog > 0 {
         text.push_str(&format!(" · не передано {}", s.offline_backlog));
         if tone != Tone::Bad {
             tone = Tone::Warn;
         }
     }
-    let title = format!(
+    let mut title = format!(
         "Офлайн-сесія: {}. Не передано в ДПС: {}.",
-        session_line(v),
+        session_words(v),
         backlog_words(s.offline_backlog)
     );
+    if let Some((_, sentence)) = lifted {
+        title.push(' ');
+        title.push_str(sentence);
+    }
     titled_td(Some(&title), &badge(&text, tone))
 }
 
@@ -615,13 +649,14 @@ fn key_cell(v: &RegisterView, now: DateTime<Utc>) -> String {
 /// The overview's «Увага» cell: «Усе гаразд», or ONE badge with the count «N» (the column says
 /// what it counts; `aria-label` «потребує уваги: N» for a screen reader) — a link to the
 /// register's page, where each is said in full (a blocked register's «Прийняти касу заново»
-/// too) — with the sentences `; `-joined in its `title` (one full stop, at the end).
+/// too) — with the sentences `; `-joined in its `title` (one full stop, at the end). Only the
+/// codes shown ([`shown_attention`]) are counted and said.
 fn attention_cell(v: &RegisterView, s: &StatusResponse) -> String {
-    if s.attention.is_empty() {
+    let codes = shown_attention(&s.attention, v.lifted.1);
+    if codes.is_empty() {
         return badge_cell("Усе гаразд", Tone::Ok, None);
     }
-    let sentences: Vec<String> = s
-        .attention
+    let sentences: Vec<String> = codes
         .iter()
         .map(|code| {
             let sentence = attention_sentence(v, code);
@@ -631,7 +666,7 @@ fn attention_cell(v: &RegisterView, s: &StatusResponse) -> String {
             }
         })
         .collect();
-    let count = s.attention.len();
+    let count = codes.len();
     titled_td(
         None,
         &format!(
@@ -727,7 +762,11 @@ fn card(v: &RegisterView, names: &HashMap<String, String>, now: DateTime<Utc>) -
     ));
     out.push_str(&format!(
         "<dt>Офлайн за місяць</dt><dd>{}</dd>",
-        month_badge(s)
+        month_badge(
+            s.offline_month_seconds_used,
+            s.offline_month_seconds_limit,
+            v.lifted.1
+        )
     ));
     out.push_str(&format!("<dt>Ключ</dt><dd>{}</dd>", key_html(v, now)));
     // The gateway's own newest document the tax service accepted — said whose it is: after
@@ -752,6 +791,41 @@ fn card(v: &RegisterView, names: &HashMap<String, String>, now: DateTime<Utc>) -
     out.push_str(&attention_html(v, s));
     out.push_str("</section>");
     out
+}
+
+/// The attention codes a register's card and its overview row list. With the 168 h limit lifted
+/// (`month_lifted_by`), a month past it is not a fault: the month line says so, and it is not
+/// listed as needing attention (the status route still lists it — its contract is unchanged).
+fn shown_attention<'a>(attention: &'a [String], month_lifted_by: Option<&str>) -> Vec<&'a String> {
+    attention
+        .iter()
+        .filter(|code| {
+            !(month_lifted_by.is_some() && code.as_str() == "OFFLINE_MONTH_LIMIT_REACHED")
+        })
+        .collect()
+}
+
+/// What a card says beside an offline time limit config lifts (`key` lifts it).
+fn lifted_note(key: &str) -> &'static str {
+    if key == crate::services::offline_regime::REGIME_KEY {
+        "ліміт знято на період воєнного / надзвичайного стану, каса працює, поки є офлайн-коди"
+    } else {
+        "ліміт вимкнено в налаштуваннях шлюзу, каса працює, поки є офлайн-коди"
+    }
+}
+
+/// The monthly offline time as a badge: [`month_tone`] while the limit is enforced; with it
+/// lifted (`lifted_by`), past 168 h is no fault — yellow, and the line says the limit is lifted.
+fn month_badge(used_secs: i64, limit_secs: i64, lifted_by: Option<&str>) -> String {
+    let mut text = format!("{} з {} год", hours_minutes(used_secs), limit_secs / 3600);
+    let mut tone = month_tone(used_secs);
+    if let Some(key) = lifted_by {
+        text.push_str(&format!(" — {}", lifted_note(key)));
+        if tone == Tone::Bad {
+            tone = Tone::Warn;
+        }
+    }
+    badge(&text, tone)
 }
 
 /// The monthly offline time: red at the 168 h limit, yellow from 80 % of it.
@@ -1658,6 +1732,7 @@ mod tests {
             session_seconds: None,
             key: None,
             readopt: None,
+            lifted: (None, None),
         }
     }
 
@@ -2240,5 +2315,285 @@ mod tests {
         assert_eq!(month_tone(limit * 8 / 10), Tone::Warn);
         assert_eq!(month_tone(limit - 1), Tone::Warn);
         assert_eq!(month_tone(limit), Tone::Bad);
+    }
+
+    /// The emergency regime: a month past 168 h with the limit lifted reads as allowed, not as a
+    /// fault — yellow, with the reason; enforced, it stays red with no such words.
+    #[test]
+    fn a_month_past_168h_with_the_limit_lifted_does_not_read_as_an_error() {
+        let limit = OFFLINE_MONTH_MAX_SECONDS;
+        let enforced = month_badge(limit + 3600, limit, None);
+        assert!(enforced.contains("badge bad"), "{enforced}");
+        assert!(!enforced.contains("знято"), "{enforced}");
+        let lifted = month_badge(limit + 3600, limit, Some("offline.emergency_regime"));
+        assert!(lifted.contains("badge warn"), "{lifted}");
+        assert!(
+            lifted.contains(
+                "з 168 год — ліміт знято на період воєнного / надзвичайного стану, каса \
+                 працює, поки є офлайн-коди"
+            ),
+            "{lifted}"
+        );
+        // Under the limit the tone is what it always was.
+        let calm = month_badge(3600, limit, Some("offline.emergency_regime"));
+        assert!(calm.contains("badge neutral"), "{calm}");
+        let own_key = month_badge(limit, limit, Some("offline.enforce_offline_month_168h"));
+        assert!(
+            own_key.contains("ліміт вимкнено в налаштуваннях шлюзу"),
+            "{own_key}"
+        );
+        assert!(own_key.contains("badge warn"), "{own_key}");
+    }
+
+    /// With the 168 h limit lifted the card does not list the month as needing attention;
+    /// enforced, it does; any other reason is listed either way.
+    #[test]
+    fn a_lifted_month_is_not_listed_as_needing_attention() {
+        let codes = vec![
+            "NO_OFFLINE_CODES".to_string(),
+            "OFFLINE_MONTH_LIMIT_REACHED".to_string(),
+        ];
+        let listed = |lifted| -> Vec<String> {
+            shown_attention(&codes, lifted)
+                .into_iter()
+                .cloned()
+                .collect()
+        };
+        assert_eq!(listed(None), codes);
+        assert_eq!(
+            listed(Some("offline.emergency_regime")),
+            vec!["NO_OFFLINE_CODES".to_string()]
+        );
+    }
+
+    const REGIME: &str = crate::services::offline_regime::REGIME_KEY;
+    const OWN_SESSION_KEY: &str = "offline.enforce_offline_session_36h";
+    const OWN_MONTH_KEY: &str = "offline.enforce_offline_month_168h";
+    /// The month's attention sentence.
+    const MONTH_SENTENCE: &str = "Вичерпано місячний ліміт роботи офлайн (168 год).";
+
+    /// A register 169 h offline this month, its attention `attention`, its limits `lifted`.
+    fn past_month(
+        lifted: (Option<&'static str>, Option<&'static str>),
+        attention: &[&str],
+    ) -> RegisterView {
+        let mut s = status(0, attention);
+        s.offline_month_seconds_used = OFFLINE_MONTH_MAX_SECONDS + 3600;
+        let mut v = view(Some(s));
+        v.lifted = lifted;
+        v
+    }
+
+    /// The overview's «Офлайн» cell is one line: a lifted limit is a mark in the month's badge
+    /// («ліміт знято»; «ліміти знято» for both) and a sentence in the cell's `title` saying which
+    /// (both / 36 h / 168 h); the badge is yellow past 168 h when that limit is lifted, red when
+    /// it is not; the long note is the register page's; nothing lifted, no mark and the badge as
+    /// it always was. Order in the badge: the time, the mark, the undelivered documents.
+    #[test]
+    fn an_overview_row_says_a_lifted_offline_limit_in_one_short_line() {
+        let now = Utc::now();
+        let names = HashMap::new();
+        let title = "Офлайн-сесія: зараз не в офлайні (ліміт 36 год). Не передано в ДПС: нічого.";
+        for (lifted, tone, mark, sentence) in [
+            ((None, None), "bad", "", ""),
+            (
+                (Some(REGIME), Some(REGIME)),
+                "warn",
+                " · ліміти знято",
+                " Ліміти офлайну знято.",
+            ),
+            (
+                (Some(OWN_SESSION_KEY), None),
+                "bad",
+                " · ліміт знято",
+                " Ліміт 36 год знято.",
+            ),
+            (
+                (None, Some(OWN_MONTH_KEY)),
+                "warn",
+                " · ліміт знято",
+                " Ліміт 168 год знято.",
+            ),
+        ] {
+            let row = overview_row(&past_month(lifted, &[]), &names, now);
+            let cell = format!(
+                "<td title=\"{title}{sentence}\"><span class=\"badge {tone}\">169:00 з 168 год\
+                 {mark}</span></td>"
+            );
+            assert!(row.contains(&cell), "{lifted:?}: {cell}: {row}");
+            assert!(
+                !row.contains("каса працює, поки є офлайн-коди"),
+                "the long note is the register page's: {lifted:?}: {row}"
+            );
+            assert_eq!(row.contains("знято"), !mark.is_empty(), "{lifted:?}: {row}");
+        }
+        // Under 80 % of the month a lifted limit leaves the badge's tone as it was.
+        let mut calm = view(Some(status(0, &[])));
+        calm.lifted = (Some(REGIME), Some(REGIME));
+        let row = overview_row(&calm, &names, now);
+        assert!(
+            row.contains("><span class=\"badge neutral\">0:00 з 168 год · ліміти знято</span></td>"),
+            "{row}"
+        );
+        // Undelivered documents come after the mark.
+        let mut v = past_month((None, Some(OWN_MONTH_KEY)), &[]);
+        v.status.as_mut().unwrap().offline_backlog = 3;
+        let row = overview_row(&v, &names, now);
+        assert!(
+            row.contains(
+                "><span class=\"badge warn\">169:00 з 168 год · ліміт знято · не передано 3</span>\
+                 </td>"
+            ),
+            "{row}"
+        );
+    }
+
+    /// The overview's row with the 168 h limit lifted: the month alone needing attention reads
+    /// «Усе гаразд»; another reason beside it is still counted and said, the month is not.
+    /// Enforced — or with only the 36 h limit lifted — the month is counted and said.
+    #[test]
+    fn an_overview_row_with_the_month_limit_lifted_does_not_list_the_month() {
+        let now = Utc::now();
+        let names = HashMap::new();
+        let month = MONTH_SENTENCE.strip_suffix('.').unwrap();
+        let month_only = ["OFFLINE_MONTH_LIMIT_REACHED"];
+        let row = overview_row(&past_month((None, Some(REGIME)), &month_only), &names, now);
+        assert!(
+            row.ends_with("<td><span class=\"badge ok\">Усе гаразд</span></td></tr>"),
+            "{row}"
+        );
+        assert!(!row.contains(month), "{row}");
+        for lifted in [(None, None), (Some(OWN_SESSION_KEY), None)] {
+            let row = overview_row(&past_month(lifted, &month_only), &names, now);
+            assert!(
+                row.ends_with(&format!(
+                    "<td><a class=\"badge bad\" href=\"/kasa/4000000001\" title=\"{MONTH_SENTENCE}\" \
+                     aria-label=\"потребує уваги: 1\">1</a></td></tr>"
+                )),
+                "{lifted:?}: {row}"
+            );
+        }
+        let row = overview_row(
+            &past_month(
+                (None, Some(REGIME)),
+                &["NO_OFFLINE_CODES", "OFFLINE_MONTH_LIMIT_REACHED"],
+            ),
+            &names,
+            now,
+        );
+        assert!(
+            row.ends_with(&format!(
+                "<td><a class=\"badge bad\" href=\"/kasa/4000000001\" title=\"{}\" \
+                 aria-label=\"потребує уваги: 1\">1</a></td></tr>",
+                joined(&["NO_OFFLINE_CODES"])
+            )),
+            "{row}"
+        );
+        assert!(!row.contains(month), "{row}");
+        assert!(!row.contains("Усе гаразд"), "{row}");
+    }
+
+    /// The count of an overview row's attention badge counts what the row says: with the 168 h
+    /// limit lifted the month is neither counted nor in the `title`; enforced, it is counted
+    /// and said like any other.
+    #[test]
+    fn the_rest_count_of_an_overview_row_leaves_out_a_lifted_month() {
+        let now = Utc::now();
+        let names = HashMap::new();
+        let month = MONTH_SENTENCE.strip_suffix('.').unwrap();
+        let codes = [
+            "OFFLINE_MONTH_LIMIT_REACHED",
+            "NODE_STOP_MODE",
+            "NO_SIGNING_KEY",
+            "NO_OFFLINE_CODES",
+        ];
+        let badge_of = |said: &[&str], n: usize| {
+            format!(
+                "<td><a class=\"badge bad\" href=\"/kasa/4000000001\" title=\"{}\" \
+                 aria-label=\"потребує уваги: {n}\">{n}</a></td></tr>",
+                joined(said)
+            )
+        };
+        let row = overview_row(&past_month((None, Some(REGIME)), &codes), &names, now);
+        assert!(row.ends_with(&badge_of(&codes[1..], 3)), "{row}");
+        assert!(!row.contains(month), "{row}");
+        // Two others beside the lifted month: two.
+        let row = overview_row(&past_month((None, Some(REGIME)), &codes[..3]), &names, now);
+        assert!(row.ends_with(&badge_of(&codes[1..3], 2)), "{row}");
+        assert!(!row.contains(month), "{row}");
+        // Enforced: the month is counted and said first.
+        let row = overview_row(&past_month((None, None), &codes), &names, now);
+        assert!(row.ends_with(&badge_of(&codes, 4)), "{row}");
+    }
+
+    /// The register's own page says a lifted limit in full: beside the session (only when the
+    /// 36 h limit is lifted) and in the month's badge (only when the 168 h one is); with the
+    /// month lifted it is not listed as needing attention, any other reason is.
+    #[test]
+    fn the_register_card_says_a_lifted_offline_limit_in_full() {
+        let now = Utc::now();
+        let names = HashMap::new();
+        let regime = "ліміт знято на період воєнного / надзвичайного стану, каса працює, поки є \
+                      офлайн-коди";
+        let own = "ліміт вимкнено в налаштуваннях шлюзу, каса працює, поки є офлайн-коди";
+        // The regime: both notes, the month yellow, the month alone → «Усе гаразд».
+        let mut v = past_month(
+            (Some(REGIME), Some(REGIME)),
+            &["OFFLINE_MONTH_LIMIT_REACHED"],
+        );
+        v.session_seconds = Some(40 * 3600);
+        let c = card(&v, &names, now);
+        for part in [
+            format!("<dt>Офлайн-сесія</dt><dd>40 год 00 хв з 36 год — {regime}</dd>"),
+            format!(
+                "<dt>Офлайн за місяць</dt><dd><span class=\"badge warn\">169 год 00 хв з 168 год \
+                 — {regime}</span></dd>"
+            ),
+            "</dl><p><span class=\"badge ok\">Усе гаразд</span></p></section>".to_string(),
+        ] {
+            assert!(c.contains(&part), "{part}: {c}");
+        }
+        // The 168 h limit alone, by its own key: nothing beside the session; another reason is
+        // still listed, the month is not.
+        let c = card(
+            &past_month(
+                (None, Some(OWN_MONTH_KEY)),
+                &["NO_OFFLINE_CODES", "OFFLINE_MONTH_LIMIT_REACHED"],
+            ),
+            &names,
+            now,
+        );
+        for part in [
+            "<dt>Офлайн-сесія</dt><dd>зараз не в офлайні (ліміт 36 год)</dd>".to_string(),
+            format!(
+                "<dt>Офлайн за місяць</dt><dd><span class=\"badge warn\">169 год 00 хв з 168 год \
+                 — {own}</span></dd>"
+            ),
+            "<p><span class=\"badge bad\">Потребує уваги</span></p><ul class=\"attn\">\
+             <li>Закінчилися офлайн-коди"
+                .to_string(),
+        ] {
+            assert!(c.contains(&part), "{part}: {c}");
+        }
+        assert!(!c.contains(MONTH_SENTENCE), "{c}");
+        // The 36 h limit alone, by its own key: said beside the session; the month is red, with
+        // no note, and listed.
+        let c = card(
+            &past_month(
+                (Some(OWN_SESSION_KEY), None),
+                &["OFFLINE_MONTH_LIMIT_REACHED"],
+            ),
+            &names,
+            now,
+        );
+        for part in [
+            format!("<dt>Офлайн-сесія</dt><dd>зараз не в офлайні (ліміт 36 год) — {own}</dd>"),
+            "<dt>Офлайн за місяць</dt><dd><span class=\"badge bad\">169 год 00 хв з 168 год\
+             </span></dd>"
+                .to_string(),
+            format!("<li>{MONTH_SENTENCE}</li>"),
+        ] {
+            assert!(c.contains(&part), "{part}: {c}");
+        }
     }
 }

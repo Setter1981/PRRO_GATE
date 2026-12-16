@@ -4,6 +4,7 @@
 //! strings escaped, and no key password / key path anywhere.
 
 mod admin_ui_common;
+mod admin_ui_write_common;
 
 use admin_ui_common::*;
 use axum::http::StatusCode;
@@ -564,4 +565,118 @@ fn every_attention_code_has_a_sentence() {
             }
         }
     }
+}
+
+/// The pages with settings from a config whose `[offline]` block is `offline` (the emergency
+/// regime reaches the overview and the register's page through it), the clock fixed at `now`;
+/// the provider fails the test should a page sign or go to the network.
+async fn ui_with_offline(
+    offline: &str,
+    now: &str,
+) -> (tempfile::TempDir, SqlitePool, axum::Router) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let p = |name: &str| {
+        dir.path()
+            .join(name)
+            .display()
+            .to_string()
+            .replace('\\', "/")
+    };
+    let cfg = prro::config::AppConfig::from_toml(&format!(
+        "app_name = \"prro\"\nversion = \"0.1.0\"\n\n[database]\ndb_path = \"{}\"\n\
+         secure_db_path = \"{}\"\n\n[admin_ui]\nenabled = true\nlisten = \"{BOUND}\"\n\n\
+         [offline]\n{offline}\n",
+        p("main.db"),
+        p("secure.db"),
+    ))
+    .expect("config");
+    let main = prro::db::open_pool(&cfg.database.db_path)
+        .await
+        .expect("main");
+    let secure = prro::db::open_secure_pool(&cfg.database.secure_db_path)
+        .await
+        .expect("secure");
+    let state = prro::admin_ui::AdminUiState::with_clock(
+        main.clone(),
+        secure,
+        None,
+        BOUND.parse().unwrap(),
+        std::sync::Arc::new(prro::services::time_budget::FixedClock::from_rfc3339(now)),
+        10,
+    )
+    .with_settings(prro::admin_ui::AdminSettings {
+        config: cfg,
+        keys_dir: dir.path().join("keys"),
+        loader: std::sync::Arc::new(prro::runtime::key_loader::JksOperatorKeyLoader),
+        provider: std::sync::Arc::new(admin_ui_write_common::NoNetwork),
+    });
+    (dir, main, prro::admin_ui::router(state))
+}
+
+/// The emergency regime on the pages (`[offline] emergency_regime = true`), a register 193 h
+/// offline this month: the overview's row says it in one short line — the month yellow, not red,
+/// and not listed as needing attention, the register's other reasons still listed —; the
+/// register's own page says it in full beside the session and the month.
+#[tokio::test]
+async fn with_the_offline_limits_lifted_the_overview_says_so_briefly_and_the_register_page_in_full()
+{
+    let (_dir, main, router) =
+        ui_with_offline("emergency_regime = true", "2026-07-20T12:00:00Z").await;
+    seed_register(&main, FN_A, FiscalMode::Test, "ФОП Петренко").await;
+    node_state::upsert_initial(&main, FN_A, NodeMode::Online, ShiftState::Closed, 1)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO offline_sessions (offline_session_id, fiscal_number, state, opened_at, \
+         closed_at) VALUES (randomblob(16), ?, 'CLOSED', '2026-07-02T00:00:00Z', \
+         '2026-07-10T01:00:00Z')",
+    )
+    .bind(FN_A)
+    .execute(&main)
+    .await
+    .unwrap();
+    let (cookie, _) = admin_ui_write_common::sign_in(&router).await;
+    let month = "Вичерпано місячний ліміт роботи офлайн (168 год).";
+    let note =
+        "ліміт знято на період воєнного / надзвичайного стану, каса працює, поки є офлайн-коди";
+
+    let r = send(&router, get("/", Some(&cookie))).await;
+    assert_eq!(r.status, StatusCode::OK);
+    let b = &r.body;
+    assert!(
+        b.contains(
+            "<td title=\"Офлайн-сесія: зараз не в офлайні (ліміт 36 год). Не передано в ДПС: \
+             нічого. Ліміти офлайну знято.\"><span class=\"badge warn\">193:00 з 168 год · \
+             ліміти знято</span></td>"
+        ),
+        "{b}"
+    );
+    assert!(
+        !b.contains(note),
+        "the full words are the register page's: {b}"
+    );
+    // The attention badge's title says its sentences with one full stop at the end.
+    assert!(!b.contains(month.trim_end_matches('.')), "{b}");
+    // No key, no offline codes: those reasons are still counted and said.
+    assert!(
+        b.contains("<td><a class=\"badge bad\" href=\"/kasa/4000000001\" title=\""),
+        "{b}"
+    );
+    assert!(b.contains(" aria-label=\"потребує уваги: "), "{b}");
+    assert!(!b.contains("Усе гаразд"), "{b}");
+
+    let r = send(&router, get("/kasa/4000000001", Some(&cookie))).await;
+    assert_eq!(r.status, StatusCode::OK);
+    let b = &r.body;
+    for part in [
+        format!("<dt>Офлайн-сесія</dt><dd>зараз не в офлайні (ліміт 36 год) — {note}</dd>"),
+        format!(
+            "<dt>Офлайн за місяць</dt><dd><span class=\"badge warn\">193 год 00 хв з 168 год — \
+             {note}</span></dd>"
+        ),
+        "<p><span class=\"badge bad\">Потребує уваги</span></p><ul class=\"attn\"><li>".to_string(),
+    ] {
+        assert!(b.contains(&part), "{part}: {b}");
+    }
+    assert!(!b.contains(month), "{b}");
 }

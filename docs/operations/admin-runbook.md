@@ -559,6 +559,73 @@ says now.
 | `INGRESS_EXCISE_REFUSED` | Warning | A sale / return was refused for an excise line (`code`, `command_type`, `idempotency_key`, `item_name`, `tax_group`, `letter`); nothing was minted. |
 | `INGRESS_EXCISE_STAMP_REFUSED` | Warning | A sale / return was refused for its excise stamps (`code`, `command_type`, `idempotency_key`, `item_name`, and `stamp` or `quantity_milli` + `stamps`); nothing was minted. |
 
+### 6e. Offline time limits and the emergency regime (`[offline]`)
+
+The law limits offline work to 36 hours in a row and 168 hours a calendar month (Law 265/95-ВР,
+art. 5; `docs/LEGAL_INVARIANTS.md` INV-09, INV-10). For the period of martial law, a state of
+emergency or force majeure the same law (section II, transitional point 13) allows going past
+them; the owner's ruling of 2026-12-16 adopts that, with one mandatory condition: **only the time
+limit is lifted — every offline document still needs an unused offline code the tax service
+issued in advance.**
+
+```toml
+[offline]
+emergency_regime = true      # default false: the 36 h and 168 h limits refuse new receipts
+```
+
+- `emergency_regime = true` lifts BOTH refusals (`OFFLINE_SESSION_LIMIT_EXCEEDED`,
+  `OFFLINE_MONTH_LIMIT_EXCEEDED`) and lets the automatic entry move a register offline past 168 h.
+  The per-limit keys `enforce_offline_session_36h` / `enforce_offline_month_168h` still exist;
+  `= false` lifts that one limit alone. `emergency_regime = true` together with an explicit
+  `enforce_offline_*_h = true` is a contradiction: the service refuses to start and names the key.
+  The 24 h shift limit (`enforce_shift_24h`) and the automatic Z are NOT part of the regime.
+- Read at start: change the file, then restart the service. The "Шлюз" page says, per limit,
+  whether it is enforced and, when not, why; the register card shows a month past 168 h as
+  allowed (yellow, with the reason) and does not list it as needing attention; `prro doctor`
+  prints one `offline limits:` line.
+- The time is still counted and shown (`GET /v1/status/:fn` — `offline_month_seconds_used` keeps
+  growing past `offline_month_seconds_limit`). Each crossing of a lifted limit is written to the
+  journal ONCE: `OFFLINE_SESSION_36H_PASSED_LIMIT_LIFTED` (Warning; per offline session) and
+  `OFFLINE_MONTH_168H_PASSED_LIMIT_LIFTED` (Warning; per register and month), with the hours used
+  and the key that lifted the limit — at the first receipt admitted past it.
+- The limits are on OFFLINE work. A register that is ONLINE sells online whatever its month or
+  session figure says. With the 168 h limit enforced and the month used up, entering offline is
+  refused — the automatic entry (`AUTO_GO_OFFLINE_NOT_ENTERED`, `MONTH_LIMIT_REACHED`) and the
+  operator's `go-offline` alike (`MONTH_LIMIT_REACHED`, exit 64, nothing changed).
+- The monthly figure counts, since 2026-12-16, each offline session AND each gap between two
+  sessions in which no receipt was registered online (Order 317, section V, point 10): coming
+  online without an online sale does not reset it.
+- What still refuses with the limits lifted — the codes:
+  - a receipt that would take the code the shift's offline Z needs: `OFFLINE_CODE_RESERVE_HELD`
+    (the Z itself always gets its code);
+  - an empty pool before the session's first document: `OFFLINE_SESSION_BEGIN_PENDING` (the code's
+    name does not say "no codes"; the admin page's console words it neither — known);
+  - an outage with no code: the register stays ONLINE, the request gets `DPS_UNREACHABLE`, the
+    journal `AUTO_GO_OFFLINE_NOT_ENTERED` with `"why": "NO_OFFLINE_CODES"`.
+- What the regime does not change: a shift still closes at 24 h (the unconditional automatic Z
+  runs offline too), and after an offline Z no new shift opens until the link is back and the
+  offline documents are delivered (`SHIFT_CLOSING_IN_FLIGHT`). So today one outage covers at most
+  the rest of the shift that was open when it began.
+
+**Sizing the code pool.** With the time limits lifted, the code pool is the only limit of an
+outage, and codes are requested only while the register is ONLINE (the automatic request also
+needs the shift OPENED, nothing undelivered and no document in flight;
+`services/offline_sync/auto_replenish.rs`). When the link drops the register has roughly its
+minimum — it asks again when its free codes fall to it — so size the MINIMUM to the outage:
+
+- every document issued offline takes one code: the session's start document, each sale, return,
+  service cash in / out and cash advance, an offline shift open, and the Z;
+- minimum (`min_offline_codes` per register, else `[offline] auto_replenish_min_free`, default 50)
+  ≥ documents of the busiest shift + 2 (the start document and the Z) + 1 if a shift may be opened
+  offline. Were the post-Z lockout above lifted one day, this would become
+  (documents a day + 2) × days without a link;
+- batch (`max_offline_codes` per register, else `auto_replenish_batch`, default 500) must be ABOVE
+  the minimum (otherwise nothing is asked); one request asks for at most 2000 codes — the
+  gateway's own clamp (`config::OfflineCfg::auto_replenish` clamps both settings to 1..=2000,
+  `auto_replenish::BATCH_CAP = 2000`, and the request builder `transports/dps/t112.rs` clamps
+  `SIZE` to 2000, noted there as WebCheck's cap). The tax service's own maximum is not stated in
+  the code. A minimum above what one request brings needs several requests while online.
+
 ---
 
 ## 7. Related documents
