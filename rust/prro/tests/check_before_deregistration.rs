@@ -657,6 +657,87 @@ async fn a_held_document_blocks() {
     done.assert_read_only(2);
 }
 
+/// Check 4's line when it blocks, on the command line and on the page.
+const DELIVERY_LINE: &str = "  delivery: blocks (DEREG_DELIVERY_PENDING): a document of the \
+     register is on its way to the tax service or awaits the operator's ruling — resolve it first \
+     (check-held / resolve-operator-pending)";
+const DELIVERY_ITEM: &str = "Відправка документів: документ відправляється або чекає рішення — \
+     спершу завершіть його (розділ «Утримані документи»)";
+
+/// The delivery fence ALONE: a delivery awaiting a ruling survived while the register's node
+/// state was lost — so nothing points at it. The service's start repairs that (the reservation
+/// pass restores the node's pointer, `boot_phase::reconstruct_lost_node_state`), but only the
+/// SERVICE's start runs it (`App::boot` does not): the command line with the service stopped, and
+/// the page before that repair, read the database as it is. The delivery line blocks on the fence
+/// alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_delivery_awaiting_a_ruling_blocks_with_no_node_pointing_at_it() {
+    let stand = clean().await;
+    seed_pending(&stand.pool).await;
+    sqlx::query("DELETE FROM node_state WHERE fiscal_number = ?")
+        .bind(FN)
+        .execute(&stand.pool)
+        .await
+        .unwrap();
+    const BLOCKING: &str = "mode, delivery, documents in flight";
+
+    // With the service stopped (a closed tax-service port: what is read here still decides).
+    let alone = run_command(&stand.config_path, request(), None).await;
+    assert_eq!(alone.exit_code, 65, "{alone:#?}");
+    assert!(
+        alone.stdout.iter().any(|l| l == DELIVERY_LINE),
+        "{alone:#?}"
+    );
+    assert_eq!(
+        alone.stdout[alone.stdout.len() - 2],
+        format!("{TAG} VERDICT NOT yet — blocking: {BLOCKING}")
+    );
+
+    // Through the running service's control channel, and the page.
+    let done = both(&stand, in_order).await;
+    done.assert_not_yet(
+        DELIVERY_LINE,
+        BLOCKING,
+        "Режим каси; Відправка документів; Документи в дорозі",
+        DELIVERY_ITEM,
+    );
+    assert!(
+        done.cli.stdout.iter().any(|l| l
+            == "  mode: blocks (DEREG_NO_NODE_STATE): the register's node state is missing while \
+                its ledger has documents — start the service: it rebuilds the node state from \
+                the ledger"),
+        "{:#?}",
+        done.cli
+    );
+    done.assert_read_only(2);
+}
+
+/// The node's pointer ALONE: the node points at a delivery while no reservation is in the fence.
+/// No writer leaves that state (`authorize_submission` sets the pointer and the fence in one
+/// transaction; `apply_outcome` and `complete_operator_pending` clear both in one) — it is read
+/// anyway, as the adoption reads it (`adopt.rs`, L1), so that a pointer the fence does not
+/// confirm is never reported as "nothing in flight".
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_node_pointing_at_a_delivery_blocks_alone() {
+    let stand = clean().await;
+    sqlx::query(
+        "UPDATE node_state SET active_delivery_reservation_id = \
+         X'01010101010101010101010101010101' WHERE fiscal_number = ?",
+    )
+    .bind(FN)
+    .execute(&stand.pool)
+    .await
+    .unwrap();
+    let done = both(&stand, in_order).await;
+    done.assert_not_yet(
+        DELIVERY_LINE,
+        "delivery",
+        "Відправка документів",
+        DELIVERY_ITEM,
+    );
+    done.assert_read_only(2);
+}
+
 /// The tax service reports a shift open on the register.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_shift_open_at_the_tax_service_blocks() {
