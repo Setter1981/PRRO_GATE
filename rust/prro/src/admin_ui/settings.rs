@@ -89,6 +89,10 @@ pub(super) fn cfg_error_text(e: &CfgAdminError) -> String {
             }
         ),
         E::DuplicateFiscalNumber(f) => format!("Каса {f} уже є в шлюзі."),
+        E::AddressOfOtherKind(f, why) => format!(
+            "Касу {f} не додано: {}. Для адміністратора: адреса ДПС у prro.toml.",
+            super::gateway::route_refusal(why)
+        ),
         E::InvalidFiscalNumber(_) => "Фіскальний номер — рівно 10 цифр.".to_string(),
         E::InvalidTaxNumber(_) => "Податковий номер — від 8 до 12 цифр.".to_string(),
         E::InvalidVatPayerInn(_) => "ІПН платника ПДВ — рівно 12 цифр.".to_string(),
@@ -1298,9 +1302,15 @@ pub(super) async fn new_register_post(
         let new = args.into_new_fn_config().map_err(|e| cfg_error_text(&e))?;
         let mode = new.fiscal_mode;
         let _changing = begin_change(&st, s).await?;
-        cfg::add_fn_by(&st.inner.main, &st.inner.secure, &new, actor())
-            .await
-            .map_err(|e| cfg_error_text(&e))?;
+        cfg::add_fn_by(
+            &st.inner.main,
+            &st.inner.secure,
+            &new,
+            actor(),
+            &s.config.supervisor,
+        )
+        .await
+        .map_err(|e| cfg_error_text(&e))?;
         Ok(mode)
     }
     .await;
