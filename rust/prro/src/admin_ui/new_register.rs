@@ -1642,14 +1642,7 @@ fn failure_html(sess: &Session, id: &str, f: &AskFailure) -> String {
             Tone::Warn,
             false,
         ),
-        AskFailure::NoAnswer(why) => (
-            format!(
-                "Дані з ДПС не завантажено. {why} Можна запитати ще раз або ввести дані каси \
-                 вручну."
-            ),
-            Tone::Bad,
-            true,
-        ),
+        AskFailure::NoAnswer(why) => (format!("Дані з ДПС не завантажено. {why}"), Tone::Bad, true),
         AskFailure::NoRegisters(said) => (
             format!(
                 "ДПС відповіла, що для цього ключа кас немає{}. Найчастіше це означає, що ключ \
@@ -2182,7 +2175,7 @@ fn review_screen(
         "<dd>сертифікат буде отримано в АЦСК під час додавання</dd>".to_string()
     } else {
         format!(
-            "<dd>{}{}</dd>",
+            "<dd><div>{}</div>{}</dd>",
             esc(&holder_words(&key.shown)),
             key_badge(key.shown.valid_to, now)
         )
