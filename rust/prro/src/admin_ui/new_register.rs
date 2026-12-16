@@ -66,7 +66,7 @@ use super::forms;
 use super::glossary::Tone;
 use super::html::{esc, kyiv, Section};
 use super::pages::{
-    badge, cert_info, internal_error, key_badge, now, session, signed_in_page_in, to_login,
+    cert_info, internal_error, key_badge, now, session, signed_in_page_in, to_login,
 };
 use super::pin::constant_time_eq;
 use super::security::{random_token, Session};
@@ -1048,7 +1048,164 @@ struct KeyForm {
     mode: Option<FiscalMode>,
 }
 
-/// What the gateway's local checks find wrong — nothing when all is well. No network.
+/// Host and port of an address (no scheme, no credentials, no path).
+fn host_port(address: &str) -> String {
+    let shown = super::gateway::host_only(address);
+    match shown.split_once("://") {
+        Some((_, host_port)) => host_port.to_string(),
+        None => shown,
+    }
+}
+
+/// The tax-service server a register of `mode` would use, by the service's own routing of its
+/// config (`environment_guard::route`, the check the service starts with and brings a register
+/// up with).
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ModeServer {
+    /// This server (host and port).
+    At(String),
+    /// The config names no tax-service address.
+    Missing,
+    /// The config's address is of the wrong kind for the mode (or cannot be read): the service
+    /// would not start with such a register — so it is not added. The address (host and port,
+    /// when it can be read) and the sentence that says so.
+    Refused { host: Option<String>, why: String },
+}
+
+fn mode_server(s: &AdminSettings, mode: FiscalMode) -> ModeServer {
+    use crate::runtime::environment_guard::{route, EnvironmentError as E};
+    let dps = &s.config.supervisor.dps;
+    let endpoint = dps
+        .endpoint
+        .as_deref()
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    if endpoint.is_empty() {
+        return ModeServer::Missing;
+    }
+    // A fiscal register always talks to the main address: it alone is judged for it.
+    let test_endpoint = match mode {
+        FiscalMode::Prod => None,
+        FiscalMode::Test => dps.test_endpoint.as_deref(),
+    };
+    let refused = |host: Option<String>, why: String| ModeServer::Refused { host, why };
+    match route(
+        std::iter::once((NEW_REGISTER.to_string(), mode)),
+        &endpoint,
+        test_endpoint,
+    ) {
+        Ok(routing) => ModeServer::At(host_port(
+            &routing
+                .test_route
+                .map(|(address, _)| address)
+                .unwrap_or(endpoint),
+        )),
+        Err(E::ProductionRegisterOnTestEndpoint { endpoint, .. }) => {
+            let host = host_port(&endpoint);
+            refused(
+                Some(host.clone()),
+                format!(
+                    "Для фіскальних кас у налаштуваннях шлюзу вказано тестовий сервер ДПС \
+                     ({host}). Фіскальну касу з такою адресою додати не можна. Для \
+                     адміністратора: адреса ДПС у prro.toml."
+                ),
+            )
+        }
+        Err(
+            E::TestRegisterOnOtherEndpoint { endpoint, .. } | E::TestEndpointNotTest { endpoint },
+        ) => {
+            let host = host_port(&endpoint);
+            refused(
+                Some(host.clone()),
+                format!(
+                    "Для тестових кас у налаштуваннях шлюзу вказано робочий (не тестовий) сервер \
+                     ДПС ({host}). Тестову касу з такою адресою додати не можна. Для \
+                     адміністратора: адреса ДПС у prro.toml."
+                ),
+            )
+        }
+        Err(E::UnreadableEndpoint { .. }) => refused(
+            None,
+            "Адресу сервера ДПС у налаштуваннях шлюзу не вдається прочитати. Касу з такою \
+             адресою додати не можна. Для адміністратора: адреса ДПС у prro.toml."
+                .to_string(),
+        ),
+    }
+}
+
+/// The servers of both modes, looked up once for a page.
+struct Servers {
+    prod: ModeServer,
+    test: ModeServer,
+}
+
+impl Servers {
+    fn of(s: &AdminSettings) -> Self {
+        Self {
+            prod: mode_server(s, FiscalMode::Prod),
+            test: mode_server(s, FiscalMode::Test),
+        }
+    }
+
+    fn of_mode(&self, mode: FiscalMode) -> &ModeServer {
+        match mode {
+            FiscalMode::Prod => &self.prod,
+            FiscalMode::Test => &self.test,
+        }
+    }
+
+    /// The mode in the owner's words, with the server it works with (plain text: `esc` it).
+    fn words(&self, mode: FiscalMode) -> String {
+        let lead = match mode {
+            FiscalMode::Prod => "фіскальна",
+            FiscalMode::Test => "тестова — демо",
+        };
+        match self.of_mode(mode) {
+            ModeServer::At(host)
+            | ModeServer::Refused {
+                host: Some(host), ..
+            } => format!("{lead} ({host})"),
+            ModeServer::Missing | ModeServer::Refused { host: None, .. } => {
+                format!("{lead} (адресу сервера ДПС не налаштовано)")
+            }
+        }
+    }
+
+    /// Why a register of `mode` cannot be added with this config, if it cannot.
+    fn refusal(&self, mode: FiscalMode) -> Option<&str> {
+        match self.of_mode(mode) {
+            ModeServer::Refused { why, .. } => Some(why.as_str()),
+            ModeServer::At(_) | ModeServer::Missing => None,
+        }
+    }
+
+    /// The two mode radios, fiscal first; `selected` checked; marked when `missing`. A mode the
+    /// config makes impossible says why right under its radio.
+    fn radios(&self, selected: Option<FiscalMode>, missing: &[&str]) -> String {
+        let (c, i) = mark(missing, F_MODE);
+        let radio = |mode: FiscalMode, value: &str| {
+            let note = self
+                .refusal(mode)
+                .map(|why| format!("<p class=\"flow-note warn\">{}</p>", esc(why)))
+                .unwrap_or_default();
+            format!(
+                "<label><input type=\"radio\" name=\"fiscal_mode\" value=\"{value}\"{}{i}> {}\
+                 </label>{note}",
+                checked(selected == Some(mode)),
+                esc(&self.words(mode)),
+            )
+        };
+        format!(
+            "<fieldset class=\"field{c}\"><legend>Режим каси</legend>{}{}</fieldset>",
+            radio(FiscalMode::Prod, "prod"),
+            radio(FiscalMode::Test, "test"),
+        )
+    }
+}
+
+/// What the gateway's local checks find wrong — nothing when all is well. No network. (A mode's
+/// address problem is said under that mode's radio, [`Servers::radios`].)
 fn problems(st: &AdminUiState, s: &AdminSettings) -> String {
     let mut items: Vec<String> = Vec::new();
     if let Some(check) = st.inner.clock_check.as_ref() {
@@ -1072,24 +1229,11 @@ fn problems(st: &AdminUiState, s: &AdminSettings) -> String {
             ));
         }
     }
-    let dps = &s.config.supervisor.dps;
-    for (mode, whose) in [
-        (FiscalMode::Prod, "фіскальних"),
-        (FiscalMode::Test, "тестових"),
-    ] {
-        if let Err(why) = super::gateway::register_address(
-            dps.endpoint.as_deref(),
-            dps.test_endpoint.as_deref(),
-            NEW_REGISTER,
-            mode,
-        ) {
-            items.push(format!("Адреса ДПС для {whose} кас: {why}."));
-        }
-    }
     if s.config.supervisor.dps_command_url().is_none() {
         items.push(
-            "Адресу командного API ДПС не задано (prro.toml, [supervisor.dps] command_url): \
-             «Завантажити дані з ДПС» не спрацює — дані каси доведеться ввести вручну."
+            "У налаштуваннях шлюзу не вказано адресу довідника кас ДПС, тому завантажити список \
+             кас не вдасться — дані каси треба ввести вручну. Для адміністратора: prro.toml, \
+             [supervisor.dps] command_url."
                 .to_string(),
         );
     }
@@ -1101,8 +1245,8 @@ fn problems(st: &AdminUiState, s: &AdminSettings) -> String {
         .map(|i| format!("<li>{}</li>", esc(i)))
         .collect();
     format!(
-        "<div class=\"banner warn flow-problems\" role=\"status\"><strong>Перевірка шлюзу \
-         знайшла:</strong><ul>{list}</ul></div>"
+        "<div class=\"banner warn flow-problems\" role=\"status\"><strong>Налаштування \
+         шлюзу:</strong><ul>{list}</ul></div>"
     )
 }
 
@@ -1114,6 +1258,8 @@ fn key_screen(
     typed: &KeyForm,
     refusal: Option<&str>,
     missing: &[&str],
+    servers: &Servers,
+    can_ask: bool,
     problems: &str,
     old_form: Option<&str>,
 ) -> String {
@@ -1158,7 +1304,17 @@ fn key_screen(
     };
     let (key_c, key_i) = mark(missing, F_KEY);
     let (pw_c, pw_i) = mark(missing, F_PASSWORD);
-    let (mode_c, mode_i) = mark(missing, F_MODE);
+    let radios = servers.radios(typed.mode, missing);
+    // Without the command API's address the tax service cannot be asked: the button that would
+    // ask is shown, but disabled, and typing the register in is the way.
+    let buttons = if can_ask {
+        "<button type=\"submit\">Завантажити дані з ДПС</button>\
+         <button type=\"submit\" class=\"link\" name=\"vruchnu\" value=\"1\">Ввести дані каси \
+         вручну</button>"
+    } else {
+        "<button type=\"submit\" class=\"secondary\" disabled>Завантажити дані з ДПС</button>\
+         <button type=\"submit\" name=\"vruchnu\" value=\"1\">Ввести дані каси вручну</button>"
+    };
     out.push_str(&format!(
         "<form method=\"post\" action=\"/nova-kasa/klyuch\" enctype=\"multipart/form-data\" \
          class=\"card flow-form\">\
@@ -1169,24 +1325,11 @@ fn key_screen(
          <div class=\"field{pw_c}\"><label for=\"nk-pw\">Пароль до ключа (для ключа зі списку не \
          потрібен)</label>\
          <input id=\"nk-pw\" name=\"password\" type=\"password\" autocomplete=\"off\"{pw_i}></div>\
-         <fieldset class=\"field{mode_c}\"><legend>Режим каси</legend>\
-         <label><input type=\"radio\" name=\"fiscal_mode\" value=\"test\"{t}{mode_i}> тестова — \
-         документи йдуть на демо-сервер ДПС</label>\
-         <label><input type=\"radio\" name=\"fiscal_mode\" value=\"prod\"{p}{mode_i}> фіскальна — \
-         справжня каса</label></fieldset>\
-         <div class=\"flow-actions\"><button type=\"submit\">Завантажити дані з ДПС</button>\
-         <button type=\"submit\" class=\"link\" name=\"vruchnu\" value=\"1\">Ввести дані каси \
-         вручну</button></div>\
-         <p class=\"small\">Шлюз відкриє ключ, покаже, кому його видано, і запитає в ДПС (лише \
-         читання), з якими касами цей ключ може працювати. Пароль до нового ключа шлюз триматиме \
-         лише в пам'яті, доки ви не додасте касу (щонайбільше {DRAFT_LIFETIME_MINUTES} хвилин), а \
-         файл ключа збереже в теці ключів шлюзу тільки тоді.</p></form>",
+         {radios}{problems}\
+         <div class=\"flow-actions\">{buttons}</div></form>",
         csrf = esc(&sess.csrf),
         kib = MAX_KEY_BYTES / 1024,
-        t = checked(typed.mode == Some(FiscalMode::Test)),
-        p = checked(typed.mode == Some(FiscalMode::Prod)),
     ));
-    out.push_str(problems);
     if let Some(old) = old_form {
         out.push_str(&format!(
             "<details class=\"flow-old\" id=\"stara-forma\"><summary>Ввести все вручну (стара \
@@ -1237,6 +1380,8 @@ async fn key_response(
         typed,
         refusal,
         missing,
+        &Servers::of(s),
+        s.config.supervisor.dps_command_url().is_some(),
         &problems(st, s),
         old.as_deref(),
     );
@@ -1245,9 +1390,10 @@ async fn key_response(
 
 /// `GET /nova-kasa` (through `settings::new_register_form`) — the entry page.
 pub(super) async fn start(st: &AdminUiState, sess: &Session) -> Response {
+    // «фіскальна» by default: a working register is the common case (the owner, 2026-12-16).
     let typed = KeyForm {
         choice: NEW_KEY.to_string(),
-        mode: None,
+        mode: Some(FiscalMode::Prod),
     };
     key_response(st, sess, None, &typed, None, &[], StatusCode::OK).await
 }
@@ -1393,6 +1539,11 @@ pub(super) async fn key_post(
     let Some(mode) = typed.mode else {
         refuse!(&missing_sentence(&[F_MODE]), &[F_MODE])
     };
+    // A register the service would not start with (its mode and the configured address of
+    // that mode are not of one kind) is not even begun.
+    if let ModeServer::Refused { why, .. } = mode_server(s, mode) {
+        refuse!(&again(&why, retype), &[F_MODE]);
+    }
 
     // The key, opened and checked — refused here, before anything else.
     let opened: Result<(Option<ChosenKey>, Option<AskWith>), String> = if new_key {
@@ -2073,6 +2224,24 @@ fn key_tax_number(k: &KeyView) -> Option<String> {
     }
 }
 
+/// The tax service's directory marks the picked register otherwise than the mode chosen on the
+/// first screen (its `Testing` flag says test and «фіскальна» was chosen, or the reverse). No
+/// flag, or a register typed in — nothing to disagree with.
+fn flag_disagrees(reg: &ChosenRegister, chosen: Option<FiscalMode>) -> bool {
+    reg.preselected_mode()
+        .is_some_and(|flagged| Some(flagged) != chosen)
+}
+
+/// The mode a review adds the register in: the one chosen on the first screen — or, where the
+/// tax service's flag disagrees with it, the one chosen again on the review.
+fn review_mode(view: &View, reg: &ChosenRegister, typed: &ReviewForm) -> Option<FiscalMode> {
+    if flag_disagrees(reg, view.mode) {
+        typed.mode
+    } else {
+        view.mode
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn review_screen(
     sess: &Session,
@@ -2083,12 +2252,54 @@ fn review_screen(
     typed: Option<&ReviewForm>,
     refusal: Option<&str>,
     missing: &[&str],
+    servers: &Servers,
     now: DateTime<Utc>,
 ) -> String {
     let mut out = head(3, Some(id), reachable(view));
     if let Some(m) = refusal {
         out.push_str(&notice(m, Tone::Bad));
     }
+    // The mode is asked once (first screen) — unless the tax service marks the register otherwise:
+    // then it is asked again here, the radios pre-selected by the tax service's flag.
+    let disagree = flag_disagrees(reg, view.mode);
+    let mode_dl = match (disagree, view.mode) {
+        (false, Some(mode)) => format!(
+            "<dt>Режим</dt><dd>{} <a href=\"/nova-kasa/klyuch?d={}\">Змінити</a></dd>",
+            esc(&servers.words(mode)),
+            esc(id)
+        ),
+        _ => String::new(),
+    };
+    let mode_block = if disagree {
+        let flagged = if reg.dps_testing == Some(true) {
+            "тестову (Testing)"
+        } else {
+            "фіскальну"
+        };
+        let chosen = match view.mode {
+            Some(FiscalMode::Test) => "тестова",
+            _ => "фіскальна",
+        };
+        let selected = match typed {
+            Some(t) => t.mode,
+            None => reg.preselected_mode(),
+        };
+        format!(
+            "{}{}",
+            notice(
+                &format!(
+                    "ДПС позначає касу {} як {flagged}, а на першому кроці обрано режим «{chosen}». \
+                     Оберіть режим ще раз — шлюз не додасть касу в режимі, який розходиться з ДПС, \
+                     без вашого вибору.",
+                    reg.fiscal_number
+                ),
+                Tone::Warn
+            ),
+            servers.radios(selected, missing)
+        )
+    } else {
+        String::new()
+    };
     let vat = if reg.vat_payer_inn.trim().is_empty() {
         "не платник ПДВ".to_string()
     } else {
@@ -2103,7 +2314,7 @@ fn review_screen(
          <dt>Платник</dt><dd>{org}<div class=\"small\">податковий номер <span \
          class=\"mono\">{tax}</span> · {vat}</div></dd>\
          <dt>Точка</dt><dd>{point}</dd><dt>Адреса</dt><dd>{address}</dd>\
-         <dt>Дані каси</dt><dd>{source}</dd></dl>\
+         <dt>Дані каси</dt><dd>{source}</dd>{mode_dl}</dl>\
          <p class=\"small\"><a href=\"/nova-kasa/kasa?d={d}\">Змінити касу</a></p></div>",
         f = esc(&reg.fiscal_number),
         org = dash(&reg.org_name),
@@ -2117,24 +2328,6 @@ fn review_screen(
         },
         d = esc(id),
     ));
-    let mode = match typed {
-        Some(t) => t.mode,
-        None => reg.preselected_mode().or(view.mode),
-    };
-    let mode_line = if reg.from_dps && typed.is_none() {
-        match reg.dps_testing {
-            Some(true) => "Режим «тестова» обрано за позначкою ДПС (Testing) — за потреби змініть.",
-            Some(false) => "Режим «фіскальна» обрано за позначкою ДПС — за потреби змініть.",
-            None => "ДПС не позначила режим каси — залишено обраний на першому кроці.",
-        }
-    } else {
-        ""
-    };
-    let mode_line = if mode_line.is_empty() {
-        String::new()
-    } else {
-        format!("<p class=\"small\">{}</p>", esc(mode_line))
-    };
     let name = match typed {
         Some(t) => t.cashier_name.clone(),
         None => key
@@ -2175,7 +2368,6 @@ fn review_screen(
             )
         }
     };
-    let (mode_c, mode_i) = mark(missing, F_MODE);
     let (name_c, name_i) = mark(missing, F_NAME);
     let offline = typed.is_none_or(|t| t.offline);
     let (min, max) = typed
@@ -2183,11 +2375,7 @@ fn review_screen(
         .unwrap_or_else(|| ("0".to_string(), "0".to_string()));
     out.push_str(&format!(
         "<form method=\"post\" action=\"/nova-kasa/perevirka\" class=\"card flow-form\">{hidden}\
-         <fieldset class=\"field{mode_c}\"><legend>Режим каси</legend>\
-         <label><input type=\"radio\" name=\"fiscal_mode\" value=\"test\"{t}{mode_i}> тестова — \
-         демо-сервер ДПС</label>\
-         <label><input type=\"radio\" name=\"fiscal_mode\" value=\"prod\"{p}{mode_i}> \
-         фіскальна</label></fieldset>{mode_line}\
+         {mode_block}\
          <h2>Касир</h2><dl><dt>Ключ</dt>{key_dd}{inn_dl}</dl>\
          <div class=\"field{name_c}\"><label for=\"nk-name\">Ім'я касира — так його показуватиме \
          адмінка</label><input id=\"nk-name\" name=\"cashier_name\" value=\"{name}\"{name_i}></div>\
@@ -2203,8 +2391,6 @@ fn review_screen(
          </div></div></details>\
          <div class=\"flow-actions\"><button type=\"submit\">Додати касу</button></div></form>",
         hidden = hidden_fields(sess, id),
-        t = checked(mode == Some(FiscalMode::Test)),
-        p = checked(mode == Some(FiscalMode::Prod)),
         name = esc(&name),
         off = checked(offline),
         min = esc(&min),
@@ -2235,7 +2421,21 @@ pub(super) async fn review_page(
     else {
         return to_step(reachable(&view), &id);
     };
-    let body = review_screen(&sess, &id, &view, key, reg, None, None, &[], now(&st));
+    let Some(s) = st.inner.settings.as_ref() else {
+        return Redirect::to("/nova-kasa").into_response();
+    };
+    let body = review_screen(
+        &sess,
+        &id,
+        &view,
+        key,
+        reg,
+        None,
+        None,
+        &[],
+        &Servers::of(s),
+        now(&st),
+    );
     flow_page(&st, &sess, TITLE_REVIEW, &body, StatusCode::OK).await
 }
 
@@ -2268,6 +2468,7 @@ pub(super) async fn add_post(
         return to_step(reach, &id);
     };
     let typed = ReviewForm::typed(&form);
+    let servers = Servers::of(s);
     macro_rules! refuse {
         ($m:expr, $missing:expr) => {{
             let m: &str = $m;
@@ -2281,16 +2482,20 @@ pub(super) async fn add_post(
                 Some(&typed),
                 Some(m),
                 $missing,
+                &servers,
                 now,
             );
             return flow_page(&st, &sess, TITLE_REVIEW, &body, StatusCode::BAD_REQUEST).await;
         }};
     }
 
-    // What must be there — said before anything is added.
+    // What must be there — said before anything is added. The mode is the first screen's,
+    // unless the tax service's flag disagreed with it and the review asked for it again (a
+    // mode posted otherwise is not read).
+    let mode = review_mode(&view, &reg, &typed);
     let cashier_inn = key_tax_number(&key).unwrap_or_else(|| typed.cashier_inn.clone());
     let mut missing = Vec::new();
-    if typed.mode.is_none() {
+    if mode.is_none() {
         missing.push(F_MODE);
     }
     if typed.cashier_name.is_empty() {
@@ -2301,6 +2506,10 @@ pub(super) async fn add_post(
     }
     if !missing.is_empty() {
         refuse!(&missing_sentence(&missing), &missing);
+    }
+    if let Some(why) = mode.and_then(|m| servers.refusal(m)) {
+        let why = why.to_string();
+        refuse!(&why, &[F_MODE]);
     }
     let get = |k: &str| form.get(k).map(String::as_str);
     let min = match forms::int(get("min_offline_codes"), "Мінімум вільних офлайн-кодів")
@@ -2317,10 +2526,7 @@ pub(super) async fn add_post(
     let args = AddFnArgs {
         fiscal_number: reg.fiscal_number.clone(),
         tax_number: reg.tax_number.clone(),
-        fiscal_mode: typed
-            .mode
-            .map(|m| m.as_str().to_string())
-            .unwrap_or_default(),
+        fiscal_mode: mode.map(|m| m.as_str().to_string()).unwrap_or_default(),
         vat_payer_inn: text(&reg.vat_payer_inn),
         org_name: text(&reg.org_name),
         point_name: text(&reg.point_name),
@@ -2493,13 +2699,10 @@ async fn added_page(
     for warning in dps_fill::add_warnings(&a.register.warning_fields(), fiscal_number, a.mode) {
         top.push_str(&notice(&warning, Tone::Warn));
     }
-    let mode_badge = match a.mode {
-        FiscalMode::Test => badge("тестова", Tone::Info),
-        FiscalMode::Prod => badge("фіскальна", Tone::Neutral),
-    };
     let register_dl = format!(
-        "<dt>Каса</dt><dd><span class=\"mono\">{f}</span> {mode_badge}</dd>\
+        "<dt>Каса</dt><dd class=\"mono\">{f}</dd><dt>Режим</dt><dd>{}</dd>\
          <dt>Платник</dt><dd>{}</dd><dt>Точка</dt><dd>{}</dd>",
+        esc(&Servers::of(s).words(a.mode)),
         dash(&a.register.org_name),
         dash(&a.register.point_name)
     );

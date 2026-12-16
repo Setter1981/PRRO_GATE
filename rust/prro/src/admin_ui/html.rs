@@ -275,6 +275,7 @@ form.flow-search{display:flex;flex-wrap:wrap;gap:var(--s2) var(--s3);align-items
 form.flow-search input{width:18rem;max-width:100%}
 details.flow-more>summary{margin:var(--s1) 0}
 details.flow-old{margin-top:var(--s6)}
+.flow-note{margin:0 0 0 1.6rem;padding:4px 10px;border-radius:6px;font-size:.85rem}
 /* ── end of «Нова каса» ── */
 "#;
 

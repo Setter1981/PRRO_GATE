@@ -45,6 +45,7 @@ use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 use admin_ui_common::{get, post, post_with, send, visible_text, Resp};
 use admin_ui_write_common::{
     audit_after, audit_rows, certificate_for, config_toml, jks, multipart, param_d, sign_in,
+    ADDRESS_SECRET,
 };
 
 /// The repository's loadable test key (a cashier's key the gateway already knows).
@@ -358,6 +359,32 @@ async fn stand(url: CommandUrl) -> Stand {
 }
 
 async fn stand_with(url: CommandUrl, answer: Answer) -> Stand {
+    stand_full(url, answer, Fiscal::Production).await
+}
+
+/// What the stand's config gives as the main (fiscal) tax-service address.
+#[derive(Clone, Copy)]
+enum Fiscal {
+    /// A production address ([`FISCAL_SERVER`]).
+    Production,
+    /// None at all.
+    Missing,
+    /// The demo address ([`DEMO_SERVER`]) — a gateway set up for the test server only.
+    Demo,
+}
+
+/// The fiscal (production) tax-service address of the stand's config — never dialled.
+const FISCAL_SERVER: &str = "dps.example.invalid:9443";
+/// The demo (test) tax-service address of the stand's config: a loopback simulator's —
+/// never dialled.
+const DEMO_SERVER: &str = "127.0.0.1:19443";
+/// How the flow names the fiscal mode with the stand's config.
+const FISCAL_WORDS: &str = "фіскальна (dps.example.invalid:9443)";
+/// How the flow names the test mode with the stand's config.
+const TEST_WORDS: &str = "тестова — демо (127.0.0.1:19443)";
+
+/// A stand whose config's main tax-service address is `fiscal`.
+async fn stand_full(url: CommandUrl, answer: Answer, fiscal: Fiscal) -> Stand {
     let dir = tempfile::tempdir().unwrap();
     let stub = MockServer::start().await;
     Mock::given(any())
@@ -365,6 +392,12 @@ async fn stand_with(url: CommandUrl, answer: Answer) -> Stand {
         .mount(&stub)
         .await;
     let mut cfg = AppConfig::from_toml(&config_toml(dir.path())).unwrap();
+    cfg.supervisor.dps.test_endpoint = Some(format!("https://{DEMO_SERVER}"));
+    match fiscal {
+        Fiscal::Production => {}
+        Fiscal::Missing => cfg.supervisor.dps.endpoint = None,
+        Fiscal::Demo => cfg.supervisor.dps.endpoint = Some(format!("https://{DEMO_SERVER}")),
+    }
     cfg.supervisor.dps.command_url = match url {
         CommandUrl::Stub => Some(format!("{}/fs/cmd", stub.uri())),
         CommandUrl::ClosedPort => {
@@ -588,7 +621,7 @@ async fn a_known_key_lists_its_registers_and_the_register_is_added_with_its_cash
         assert!(text.contains(shown), "{shown}: {text}");
     }
     assert!(
-        !text.contains("Перевірка шлюзу знайшла"),
+        !text.contains("Налаштування шлюзу:"),
         "all is well: no check block"
     );
     assert_eq!(primary_buttons(&entry.body), 1, "{}", entry.body);
@@ -665,14 +698,18 @@ async fn a_known_key_lists_its_registers_and_the_register_is_added_with_its_cash
         "123456789012",
         "з довідника ДПС",
         "1111111111",
-        "Режим «фіскальна» обрано за позначкою ДПС",
+        FISCAL_WORDS,
     ] {
         assert!(text.contains(shown), "{shown}: {text}");
     }
     assert!(review.body.contains("ТОВ &quot;Ромашка&quot;"));
+    assert!(
+        !review.body.contains("name=\"fiscal_mode\""),
+        "the mode was asked on the first screen and the tax service agrees: not asked again"
+    );
     assert!(review
         .body
-        .contains("name=\"fiscal_mode\" value=\"prod\" checked"));
+        .contains(&format!("<a href=\"/nova-kasa/klyuch?d={d}\">Змінити</a>")));
     assert!(review
         .body
         .contains("name=\"cashier_name\" value=\"Олена Бойова\""));
@@ -792,7 +829,10 @@ async fn a_new_uploaded_key_stays_in_memory_until_the_register_is_added() {
     );
     let text = visible_text(&review.body);
     assert!(
-        text.contains("Режим «тестова» обрано за позначкою ДПС (Testing)"),
+        text.contains(
+            "ДПС позначає касу 4000000012 як тестову (Testing), а на першому кроці обрано режим \
+             «фіскальна»"
+        ),
         "{text}"
     );
     assert!(review
@@ -934,10 +974,8 @@ async fn when_the_tax_service_is_silent_the_register_is_typed_in() {
         "{text}"
     );
     assert!(
-        review
-            .body
-            .contains("name=\"fiscal_mode\" value=\"prod\" checked"),
-        "the first screen's mode"
+        text.contains(FISCAL_WORDS) && !review.body.contains("name=\"fiscal_mode\""),
+        "the first screen's mode, not asked again: {text}"
     );
     let mut fields = vec![("fiscal_mode", "prod"), ("cashier_name", "Олена Бойова")];
     fields.extend(REVIEW_FIELDS);
@@ -1046,8 +1084,8 @@ async fn when_the_rules_forbid_asking_nothing_is_sent() {
     let s = stand(CommandUrl::None).await;
     let entry = visible_text(&s.page("/nova-kasa").await.body);
     assert!(
-        entry.contains("Перевірка шлюзу знайшла")
-            && entry.contains("Адресу командного API ДПС не задано"),
+        entry.contains("Налаштування шлюзу:")
+            && entry.contains("не вказано адресу довідника кас ДПС"),
         "{entry}"
     );
     let key = s.key_of("Олена Бойова").await;
@@ -1466,11 +1504,11 @@ async fn the_review_marks_what_is_missing_and_keeps_the_draft() {
     assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
     assert!(
         r.body
-            .contains("Не заповнено: режим каси, ім&#39;я касира, податковий номер касира"),
+            .contains("Не заповнено: ім&#39;я касира, податковий номер касира"),
         "{}",
         r.body
     );
-    assert_eq!(r.body.matches("class=\"field missing\"").count(), 3);
+    assert_eq!(r.body.matches("class=\"field missing\"").count(), 2);
     assert!(!s.registers().await.iter().any(|(f, _)| f == "4000000041"));
     assert_eq!(s.state.new_register_drafts(), 1, "the draft is kept");
     assert!(!s.keys_dir.join("bez-nomera.jks").exists());
@@ -1687,4 +1725,225 @@ async fn a_pin_change_and_the_pin_lockout_drop_the_sessions_drafts() {
     }
     assert_eq!(last, StatusCode::TOO_MANY_REQUESTS, "locked");
     assert_eq!(s.state.new_register_drafts(), 0, "the PIN lockout");
+}
+
+// ── the register's mode ──────────────────────────────────────────────────────────────────────
+
+/// The words after the `value` mode radio of a page (outside the folded old form).
+fn mode_label(body: &str, value: &str) -> String {
+    let part = flow_part(body);
+    let at = part
+        .find(&format!("name=\"fiscal_mode\" value=\"{value}\""))
+        .expect("the radio");
+    let rest = &part[at..];
+    let start = rest.find('>').unwrap() + 1;
+    let end = rest.find("</label>").unwrap();
+    rest[start..end].trim().to_string()
+}
+
+/// «фіскальна» comes first and is chosen; each line names the server the gateway's config gives
+/// THAT mode (and not the other's); no credential of an address reaches the page; the button
+/// that asks the tax service is the enabled primary one.
+#[tokio::test]
+async fn the_mode_is_fiscal_by_default_and_each_line_names_its_own_server() {
+    let s = stand(CommandUrl::Stub).await;
+    let entry = s.page("/nova-kasa").await;
+    let flow = flow_part(&entry.body);
+    assert!(flow.contains("name=\"fiscal_mode\" value=\"prod\" checked"));
+    assert!(!flow.contains("name=\"fiscal_mode\" value=\"test\" checked"));
+    assert!(
+        flow.find("value=\"prod\"").unwrap() < flow.find("value=\"test\"").unwrap(),
+        "fiscal first"
+    );
+    assert_eq!(mode_label(&entry.body, "prod"), FISCAL_WORDS);
+    assert_eq!(mode_label(&entry.body, "test"), TEST_WORDS);
+    assert!(!mode_label(&entry.body, "test").contains(FISCAL_SERVER));
+    assert!(!mode_label(&entry.body, "prod").contains(DEMO_SERVER));
+    assert!(!entry.body.contains(ADDRESS_SECRET) && !entry.body.contains("operator:"));
+    assert!(flow.contains("<button type=\"submit\">Завантажити дані з ДПС</button>"));
+    assert!(!flow.contains(" disabled"), "the tax service can be asked");
+    assert!(!flow.contains("flow-note"), "no address problem");
+}
+
+/// A gateway whose config names no tax-service address says so on both lines.
+#[tokio::test]
+async fn a_mode_without_an_address_says_so() {
+    let s = stand_full(
+        CommandUrl::Stub,
+        Answer::Objects(OBJECTS.to_string()),
+        Fiscal::Missing,
+    )
+    .await;
+    let entry = s.page("/nova-kasa").await;
+    assert_eq!(
+        mode_label(&entry.body, "prod"),
+        "фіскальна (адресу сервера ДПС не налаштовано)"
+    );
+    assert_eq!(
+        mode_label(&entry.body, "test"),
+        "тестова — демо (адресу сервера ДПС не налаштовано)"
+    );
+}
+
+/// The first screen up to the review for `fiscal_number`, with the known key, in `mode`.
+async fn review_for(s: &Stand, mode: &str, fiscal_number: &str) -> (String, Resp) {
+    let key = s.key_of("Олена Бойова").await;
+    let r = s.first(&[("key", &key), ("fiscal_mode", mode)], None).await;
+    let d = draft_of(&r);
+    let r = s
+        .form("/nova-kasa/kasa/obraty", &d, &[("fn", fiscal_number)])
+        .await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
+    let review = s.follow(&r).await;
+    (d, review)
+}
+
+/// The mode is asked once. The review shows it as a line — unless the tax service marks the
+/// picked register otherwise (either way round): then it says so and asks again, pre-selected
+/// by the tax service's flag; a mode posted without being asked is not read.
+#[tokio::test]
+async fn the_review_asks_the_mode_again_only_when_the_tax_service_marks_the_register_otherwise() {
+    let s = stand(CommandUrl::Stub).await;
+    let mut fields = vec![("cashier_name", "Олена Бойова")];
+    fields.extend(REVIEW_FIELDS);
+
+    // Fiscal, not flagged: a line; a forged mode is not read.
+    let (d, review) = review_for(&s, "prod", "4000000011").await;
+    assert!(
+        !review.body.contains("name=\"fiscal_mode\""),
+        "{}",
+        review.body
+    );
+    assert!(visible_text(&review.body).contains(FISCAL_WORDS));
+    let mut forged = fields.clone();
+    forged.push(("fiscal_mode", "test"));
+    let r = s.form("/nova-kasa/perevirka", &d, &forged).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert!(s
+        .registers()
+        .await
+        .contains(&("4000000011".to_string(), "prod".to_string())));
+
+    // Test, not flagged at all: a line.
+    let (_, review) = review_for(&s, "test", "4000000014").await;
+    assert!(
+        !review.body.contains("name=\"fiscal_mode\""),
+        "{}",
+        review.body
+    );
+    assert!(visible_text(&review.body).contains(TEST_WORDS));
+
+    // Fiscal chosen, flagged test: said, asked again, the flag's mode pre-selected.
+    let (d, review) = review_for(&s, "prod", "4000000012").await;
+    assert!(
+        visible_text(&review.body).contains(
+            "ДПС позначає касу 4000000012 як тестову (Testing), а на першому кроці обрано режим \
+             «фіскальна»"
+        ),
+        "{}",
+        review.body
+    );
+    assert!(review
+        .body
+        .contains("name=\"fiscal_mode\" value=\"test\" checked"));
+    assert_eq!(mode_label(&review.body, "test"), TEST_WORDS);
+    let r = s.form("/nova-kasa/perevirka", &d, &fields).await;
+    assert_eq!(
+        r.status,
+        StatusCode::BAD_REQUEST,
+        "asked again: it must be given"
+    );
+    assert!(visible_text(&r.body).contains("Не заповнено: режим каси"));
+    let mut chosen = fields.clone();
+    chosen.push(("fiscal_mode", "test"));
+    let r = s.form("/nova-kasa/perevirka", &d, &chosen).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert!(s
+        .registers()
+        .await
+        .contains(&("4000000012".to_string(), "test".to_string())));
+
+    // Test chosen, flagged fiscal: said, asked again, «фіскальна» pre-selected.
+    let s = stand(CommandUrl::Stub).await;
+    let (_, review) = review_for(&s, "test", "4000000011").await;
+    assert!(
+        visible_text(&review.body).contains(
+            "ДПС позначає касу 4000000011 як фіскальну, а на першому кроці обрано режим \
+             «тестова»"
+        ),
+        "{}",
+        review.body
+    );
+    assert!(review
+        .body
+        .contains("name=\"fiscal_mode\" value=\"prod\" checked"));
+}
+
+/// A gateway set up for the test server only, without the command API's address: its settings
+/// are said plainly (the fiscal mode's problem under the fiscal radio only); the button that
+/// would ask the tax service is disabled and typing in is the primary one; a FISCAL register —
+/// one the service would not start with — is refused on the first screen, both ways; a test one
+/// goes on.
+#[tokio::test]
+async fn a_register_the_service_would_not_start_with_is_refused_on_the_first_screen() {
+    let s = stand_full(
+        CommandUrl::None,
+        Answer::Objects(OBJECTS.to_string()),
+        Fiscal::Demo,
+    )
+    .await;
+    let sentence = "Для фіскальних кас у налаштуваннях шлюзу вказано тестовий сервер ДПС \
+                    (127.0.0.1:19443). Фіскальну касу з такою адресою додати не можна. Для \
+                    адміністратора: адреса ДПС у prro.toml.";
+    let entry = s.page("/nova-kasa").await;
+    let flow = flow_part(&entry.body);
+    let fiscal_at = flow.find("value=\"prod\"").unwrap();
+    let test_at = flow.find("value=\"test\"").unwrap();
+    let note_at = flow.find(sentence).expect("the fiscal mode's problem");
+    assert!(
+        fiscal_at < note_at && note_at < test_at,
+        "under the fiscal radio"
+    );
+    assert_eq!(
+        flow.matches("flow-note").count(),
+        1,
+        "the test mode is fine"
+    );
+    let text = visible_text(flow);
+    assert!(
+        text.contains("Налаштування шлюзу:")
+            && text.contains(
+                "У налаштуваннях шлюзу не вказано адресу довідника кас ДПС, тому завантажити \
+                 список кас не вдасться — дані каси треба ввести вручну. Для адміністратора: \
+                 prro.toml, [supervisor.dps] command_url."
+            ),
+        "{text}"
+    );
+    assert!(flow.contains(
+        "<button type=\"submit\" class=\"secondary\" disabled>Завантажити дані з ДПС</button>"
+    ));
+    assert!(flow.contains(
+        "<button type=\"submit\" name=\"vruchnu\" value=\"1\">Ввести дані каси вручну</button>"
+    ));
+
+    let key = s.key_of("Олена Бойова").await;
+    for manual in [false, true] {
+        let mut fields = vec![("key", key.as_str()), ("fiscal_mode", "prod")];
+        if manual {
+            fields.push(("vruchnu", "1"));
+        }
+        let r = s.first(&fields, None).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{manual}: {}", r.body);
+        assert!(r.location().is_none());
+        assert!(visible_text(&r.body).contains(sentence), "{}", r.body);
+    }
+    assert_eq!(s.state.new_register_drafts(), 0, "nothing begun");
+
+    let r = s
+        .first(
+            &[("key", &key), ("fiscal_mode", "test"), ("vruchnu", "1")],
+            None,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
 }
