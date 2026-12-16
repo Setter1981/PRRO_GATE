@@ -166,6 +166,13 @@ fn not_found_page(sess: &Session, fiscal_number: &str) -> Response {
         .into_response()
 }
 
+/// The list of a register's settings groups, each a link to its card on the page.
+const SETTINGS_SECTIONS: &str = "<nav class=\"toc\" aria-label=\"Розділи налаштувань\">\
+     <a href=\"#oflain\">Офлайн</a><a href=\"#z-rozklad\">Z-звіт за розкладом</a>\
+     <a href=\"#zalyshok\">Залишок готівки</a><a href=\"#druk\">Друк</a>\
+     <a href=\"#podatky\">Податкові групи</a><a href=\"#oplaty\">Форми оплати</a>\
+     <a href=\"#prapory\">Прапорці</a></nav>";
+
 fn fmt_rate(v: f64) -> String {
     let s = format!("{v}");
     s.replace('.', ",")
@@ -232,9 +239,10 @@ async fn render(
         }
         None => StatusCode::OK,
     };
+    body.push_str(SETTINGS_SECTIONS);
     // Offline.
     body.push_str(&format!(
-        "<h2>Офлайн</h2><div class=\"card\"><form method=\"post\" action=\"{base}/oflain\" \
+        "<section class=\"card\" id=\"oflain\"><h2>Офлайн</h2><form method=\"post\" action=\"{base}/oflain\" \
          class=\"row-form\">{csrf}\
          <div><label><input type=\"checkbox\" name=\"offline_enabled\" value=\"1\"{}> \
          Каса може працювати офлайн</label></div>\
@@ -245,7 +253,7 @@ async fn render(
          <div><button type=\"submit\">Зберегти</button></div></form>\
          <p class=\"small\">0 — брати числа шлюзу (prro.toml, розділ [offline]). Діє одразу: \
          служба читає ці значення щоразу, коли вирішує, чи переходити в офлайн і чи просити \
-         коди.</p></div>",
+         коди.</p></section>",
         if register.offline_enabled {
             " checked"
         } else {
@@ -262,7 +270,7 @@ async fn render(
             Err(e) => return internal_error("scheduled_z", &e),
         };
     body.push_str(&format!(
-        "<h2>Z-звіт за розкладом</h2><div class=\"card\"><form method=\"post\" \
+        "<section class=\"card\" id=\"z-rozklad\"><h2>Z-звіт за розкладом</h2><form method=\"post\" \
          action=\"{base}/z-za-rozkladom\" class=\"row-form\">{csrf}\
          <div><label><input type=\"checkbox\" name=\"enabled\" value=\"1\"{}> Закривати зміну \
          щодня о</label></div>\
@@ -271,7 +279,7 @@ async fn render(
          <div><button type=\"submit\">Зберегти</button></div></form>\
          <p class=\"small\">{} Обов'язковий Z через 24 години від відкриття зміни діє завжди, \
          незалежно від розкладу. Те саме — команда <span class=\"mono\">prro admin \
-         set-scheduled-z</span>.</p></div>",
+         set-scheduled-z</span>.</p></section>",
         if schedule.as_ref().is_some_and(|s| s.enabled) {
             " checked"
         } else {
@@ -302,7 +310,7 @@ async fn render(
     let mm = print_settings::paper_mm(ps.paper);
     let checked = |on: bool| if on { " checked" } else { "" };
     body.push_str(&format!(
-        "<h2>Друк</h2><div class=\"card\"><form method=\"post\" action=\"{base}/druk\" \
+        "<section class=\"card\" id=\"druk\"><h2>Друк</h2><form method=\"post\" action=\"{base}/druk\" \
          class=\"row-form\">{csrf}\
          <fieldset><legend>Ширина паперу</legend>\
          <label><input type=\"radio\" name=\"paper\" value=\"57\"{p57}> 57 мм</label>\
@@ -316,7 +324,7 @@ async fn render(
          <textarea id=\"pfooter\" name=\"footer\" rows=\"{lines}\" cols=\"48\">{footer}</textarea></div>\
          <div><button type=\"submit\">Зберегти</button></div></form>\
          <p class=\"small\">Діє одразу: для сторінки «Друк» і для друкованої форми, яку \
-         отримує касова програма.</p></div>",
+         отримує касова програма.</p></section>",
         p57 = checked(mm == 57),
         p80 = checked(mm == 80),
         auto = checked(ps.console_auto_print),
@@ -328,9 +336,10 @@ async fn render(
 
     // Tax groups.
     body.push_str(
-        "<h2>Податкові групи</h2><p class=\"small\">Діє з наступного чека.</p>\
-         <div class=\"table-wrap\"><table><thead><tr><th>№</th><th>Літера</th>\
-         <th>Ставки</th><th></th></tr></thead><tbody>",
+        "<section class=\"card\" id=\"podatky\"><h2>Податкові групи</h2>\
+         <p class=\"small\">Діє з наступного чека.</p>\
+         <div class=\"table-wrap\"><table class=\"edit-rows\"><thead><tr><th class=\"num\">№</th>\
+         <th>Літера</th><th>Ставки</th><th></th></tr></thead><tbody>",
     );
     for t in &taxes {
         body.push_str(&format!(
@@ -350,18 +359,21 @@ async fn render(
         ));
     }
     body.push_str(&format!(
-        "</tbody></table></div><div class=\"card\"><h2>Додати податкову групу</h2>\
+        "</tbody></table></div><h3>Додати податкову групу</h3>\
          <form method=\"post\" action=\"{base}/podatky\" class=\"row-form\">{csrf}\
          <div><label>№ групи</label><input name=\"tx_num\" inputmode=\"numeric\" required></div>\
          <div><label>Літера</label><input name=\"letter\" required></div>\
          <div><label>ПДВ, %</label><input name=\"txpr\" value=\"0\"></div>\
          <div><label>Акциз / збір, %</label><input name=\"dtpr\" value=\"0\"></div>\
          <div><label>Алгоритм (TXAL)</label><input name=\"txal\" inputmode=\"numeric\" value=\"0\"></div>\
-         <div><button type=\"submit\">Додати</button></div></form></div>"
+         <div><button type=\"submit\">Додати</button></div></form></section>"
     ));
 
     // Payment forms.
-    body.push_str("<h2>Форми оплати</h2><p class=\"small\">Діє з наступного чека.");
+    body.push_str(
+        "<section class=\"card\" id=\"oplaty\"><h2>Форми оплати</h2>\
+         <p class=\"small\">Діє з наступного чека.",
+    );
     if rest_listener {
         body.push_str(
             " Форми 1–4 закріплені за слухачем REST цієї каси: їх не можна видалити, \
@@ -369,8 +381,8 @@ async fn render(
         );
     }
     body.push_str(
-        "</p><div class=\"table-wrap\"><table><thead><tr><th>№</th><th>Назва і вид</th>\
-         <th></th></tr></thead><tbody>",
+        "</p><div class=\"table-wrap\"><table class=\"edit-rows\"><thead><tr><th class=\"num\">№</th>\
+         <th>Назва і вид</th><th></th></tr></thead><tbody>",
     );
     for p in &pays {
         body.push_str(&format!(
@@ -387,23 +399,24 @@ async fn render(
         ));
     }
     body.push_str(&format!(
-        "</tbody></table></div><div class=\"card\"><h2>Додати форму оплати</h2>\
+        "</tbody></table></div><h3>Додати форму оплати</h3>\
          <form method=\"post\" action=\"{base}/oplaty\" class=\"row-form\">{csrf}\
          <div><label>№ (1–99)</label><input name=\"pay_index\" inputmode=\"numeric\" required></div>\
          <div><label>Назва</label><input name=\"name\" required></div>\
          <div><label><input type=\"checkbox\" name=\"cash\" value=\"1\"> готівка</label></div>\
-         <div><button type=\"submit\">Додати</button></div></form></div>"
+         <div><button type=\"submit\">Додати</button></div></form></section>"
     ));
 
     // Flags.
     body.push_str(
-        "<h2>Прапорці</h2><p class=\"small\">Зберігаються для інтеграцій (як команда \
-         <span class=\"mono\">prro admin set-flag</span>); служба зараз їх не читає.</p>",
+        "<section class=\"card\" id=\"prapory\"><h2>Прапорці</h2><p class=\"small\">Зберігаються \
+         для інтеграцій (як команда <span class=\"mono\">prro admin set-flag</span>); служба \
+         зараз їх не читає.</p>",
     );
     if !flags.is_empty() {
         body.push_str(
-            "<div class=\"table-wrap\"><table><thead><tr><th>Прапорець</th><th>Значення</th>\
-             </tr></thead><tbody>",
+            "<div class=\"table-wrap\"><table class=\"edit-rows\"><thead><tr><th>Прапорець</th>\
+             <th>Значення</th></tr></thead><tbody>",
         );
         for fl in &flags {
             body.push_str(&format!(
@@ -419,11 +432,11 @@ async fn render(
         body.push_str("</tbody></table></div>");
     }
     body.push_str(&format!(
-        "<div class=\"card\"><h2>Встановити прапорець</h2>\
+        "<h3>Встановити прапорець</h3>\
          <form method=\"post\" action=\"{base}/prapory\" class=\"row-form\">{csrf}\
          <div><label>Назва</label><input name=\"name\" required></div>\
          <div><label>Значення</label><input name=\"value\"></div>\
-         <div><button type=\"submit\">Встановити</button></div></form></div>"
+         <div><button type=\"submit\">Встановити</button></div></form></section>"
     ));
 
     let mut resp = signed_in_page(
@@ -558,7 +571,7 @@ pub(super) async fn scheduled_z_post(
 pub(super) fn cash_carry_section(base: &str, csrf: &str, mode: CashCarryMode) -> String {
     let checked = |m: CashCarryMode| if m == mode { " checked" } else { "" };
     format!(
-        "<h2>Залишок готівки між змінами</h2><div class=\"card\"><form method=\"post\" \
+        "<section class=\"card\" id=\"zalyshok\"><h2>Залишок готівки між змінами</h2><form method=\"post\" \
          action=\"{base}/zalyshok-hotivky\" class=\"row-form\">{csrf}\
          <fieldset><legend>Залишок готівки між змінами</legend>\
          <label><input type=\"radio\" name=\"mode\" value=\"{carry}\"{carry_checked}> \
@@ -567,7 +580,7 @@ pub(super) fn cash_carry_section(base: &str, csrf: &str, mode: CashCarryMode) ->
          обнуляти (як у WebCheck)</label></fieldset>\
          <div><button type=\"submit\">Зберегти</button></div></form>\
          <p class=\"small\">{hint} Те саме — команда <span class=\"mono\">prro admin \
-         set-cash-carry</span>.</p></div>",
+         set-cash-carry</span>.</p></section>",
         carry = CashCarryMode::Carry.as_cli_str(),
         reset = CashCarryMode::Reset.as_cli_str(),
         carry_checked = checked(CashCarryMode::Carry),

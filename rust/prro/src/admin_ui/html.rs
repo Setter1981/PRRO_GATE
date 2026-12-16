@@ -86,6 +86,16 @@ p.reg-name{font-size:1.15rem;margin-bottom:var(--s2)}
 white-space:nowrap}
 .tabs a:hover{color:var(--text)}
 .tabs a.on{color:var(--accent);border-bottom-color:var(--accent);font-weight:600}
+.toc{display:flex;flex-wrap:wrap;gap:6px;margin:0 0 var(--s4)}
+.toc a{padding:5px 12px;border:1px solid var(--line-strong);border-radius:999px;
+background:var(--card);text-decoration:none;font-size:.9rem}
+.toc a:hover{border-color:var(--accent)}
+section.card{scroll-margin-top:var(--s4)}
+.content>section.card+section.card{margin-top:var(--s4)}
+.card .table-wrap{margin:var(--s3) 0;box-shadow:none}
+.card h3{margin:var(--s5) 0 var(--s2);font-size:.95rem}
+table.edit-rows td{vertical-align:bottom}
+table.edit-rows td form{margin:0}
 .back{margin:0 0 var(--s3);font-size:.9rem}
 .back a{text-decoration:none}
 .content>form{margin-bottom:var(--s4)}
