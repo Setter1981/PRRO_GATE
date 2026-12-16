@@ -446,6 +446,12 @@ impl Closing {
             (_, true) => {}
         }
     }
+
+    /// Sessions whose BEGIN the tax service took and whose END it did not (sessions follow one
+    /// another, and an END is sent only after its session's BEGIN was delivered).
+    fn without_end(&self) -> i64 {
+        (self.begins - self.ends).max(0)
+    }
 }
 
 /// Check whether `fiscal_number` may be taken off the tax service's books (module docs).
@@ -636,7 +642,7 @@ fn local_lines(local: &adopt::Local, closing: &Closing, key_loaded: bool) -> Vec
         },
     ));
     // 7 — no offline session open; every offline notice delivered.
-    let without_end = (closing.begins - closing.ends).max(0);
+    let without_end = closing.without_end();
     out.push(line(
         CheckId::OfflineSessions,
         match (&local.session, closing.notices_open) {
@@ -881,7 +887,13 @@ mod tests {
         assert_eq!(c.z_last, Some(7));
         assert_eq!(c.z_open, Some((2, 5, "SENT".to_string())));
         assert_eq!((c.begins, c.ends), (1, 1));
+        assert_eq!(c.without_end(), 0, "a session closed at the tax service");
         assert_eq!(c.notices_open, Some((2, 6)));
+        c.add(row(11, "OFFLINE_SESSION_BEGIN", "ACK", Some(3), None));
+        c.add(row(12, "OFFLINE_SESSION_BEGIN", "ACK", Some(4), None));
+        assert_eq!(c.without_end(), 2, "two BEGINs the tax service took without an END");
+        c.add(row(13, "OFFLINE_SESSION_END", "ACK", None, Some("E-13")));
+        assert_eq!(c.without_end(), 1);
     }
 
     /// Check 11 without a document there, and by number: none and nothing issued passes; none

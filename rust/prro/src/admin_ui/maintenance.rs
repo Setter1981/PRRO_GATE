@@ -1713,4 +1713,65 @@ mod tests {
             "{one}"
         );
     }
+
+    /// The check before deregistration in plain words: a refusal by the tax service is not "try
+    /// later"; each mode names its own way out; the offline notices name only what is missing.
+    #[test]
+    fn the_check_before_deregistration_says_what_to_do_in_plain_words() {
+        use crate::services::reconciliation::adopt::{NotAsked, NotAskedClass};
+        use crate::services::reconciliation::deregistration_check::Blocker;
+        let asked = |class| NotAsked {
+            question: "statusRro",
+            class,
+            error: "e".into(),
+        };
+        assert_eq!(
+            dereg_not_asked_text(&asked(NotAskedClass::Transport)),
+            "ДПС зараз недоступна — спробуйте пізніше."
+        );
+        let refused = dereg_not_asked_text(&asked(NotAskedClass::RefusedByServer));
+        assert!(refused.starts_with("ДПС відмовила відповідати"), "{refused}");
+        assert!(!refused.contains("спробуйте пізніше"), "{refused}");
+
+        let mode = |mode: &str| {
+            dereg_blocker_text(&Blocker::NodeMode {
+                mode: mode.to_string(),
+            })
+        };
+        for (m, way_out) in [
+            ("STOP_MODE", "спершу усуньте причину і зніміть стоп"),
+            ("BLOCKED", "спершу зніміть блокування"),
+            (
+                "OFFLINE",
+                "поверніть касу онлайн і дочекайтеся передачі офлайн-документів",
+            ),
+            (
+                "GOING_OFFLINE",
+                "поверніть касу онлайн і дочекайтеся передачі офлайн-документів",
+            ),
+            ("GOING_ONLINE", "дочекайтеся, поки служба дошле офлайн-документи"),
+            ("CRYPTO_DEGRADED", "спершу поверніть касу в режим онлайн"),
+        ] {
+            assert_eq!(mode(m), format!("зараз: {} — {way_out}", mode_word(m)), "{m}");
+        }
+
+        let notices = |undelivered: i64, without_end: i64| {
+            dereg_blocker_text(&Blocker::OfflineNotices {
+                undelivered,
+                first_lnd: Some(4),
+                without_end,
+            })
+        };
+        assert_eq!(
+            notices(2, 0),
+            "не доставлено повідомлень про початок чи завершення офлайну: 2 — спершу мають дійти \
+             всі повідомлення про офлайн"
+        );
+        assert_eq!(
+            notices(2, 1),
+            "не доставлено повідомлень про початок чи завершення офлайну: 2; офлайн-сесій, про \
+             завершення яких ДПС не отримала повідомлення: 1 — спершу мають дійти всі \
+             повідомлення про офлайн"
+        );
+    }
 }
