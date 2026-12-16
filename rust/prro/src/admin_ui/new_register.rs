@@ -2856,7 +2856,11 @@ mod tests {
             dps_testing: Some(true),
             ..ChosenRegister::default()
         };
-        assert_eq!(typed.preselected_mode(), None, "typed in: nothing pre-selected");
+        assert_eq!(
+            typed.preselected_mode(),
+            None,
+            "typed in: nothing pre-selected"
+        );
         assert!(typed.warning_fields().is_empty());
     }
 }

@@ -261,7 +261,10 @@ fn many(n: u32) -> String {
             )
         })
         .collect();
-    format!(r#"{{"UID": "c0ffee", "TaxObjects": [{}]}}"#, objects.join(","))
+    format!(
+        r#"{{"UID": "c0ffee", "TaxObjects": [{}]}}"#,
+        objects.join(",")
+    )
 }
 
 #[derive(Clone)]
@@ -521,7 +524,9 @@ const REVIEW_FIELDS: [(&str, &str); 3] = [
 
 /// The part of a page inside the flow's column, without the old form folded under it.
 fn flow_part(body: &str) -> &str {
-    let start = body.find("<div class=\"flow\">").expect("the flow's column");
+    let start = body
+        .find("<div class=\"flow\">")
+        .expect("the flow's column");
     let end = body.find("class=\"flow-old\"").unwrap_or(body.len());
     &body[start..end]
 }
@@ -590,7 +595,10 @@ async fn a_known_key_lists_its_registers_and_the_register_is_added_with_its_cash
         !flow_part(&entry.body).contains(" required"),
         "no silent browser refocus"
     );
-    assert!(s.requests().await.is_empty(), "opening the page asks nothing");
+    assert!(
+        s.requests().await.is_empty(),
+        "opening the page asks nothing"
+    );
 
     let key = s.key_of("Олена Бойова").await;
     let r = s
@@ -599,12 +607,19 @@ async fn a_known_key_lists_its_registers_and_the_register_is_added_with_its_cash
     assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
     assert!(r.location().unwrap().starts_with("/nova-kasa/kasa?d="));
     let d = draft_of(&r);
-    assert_eq!(s.requests().await.len(), 1, "the key's registers, asked once");
+    assert_eq!(
+        s.requests().await.len(),
+        1,
+        "the key's registers, asked once"
+    );
 
     let list = s.follow(&r).await;
     assert_eq!(list.status, StatusCode::OK, "{}", list.body);
     let text = visible_text(&list.body);
-    assert!(text.contains("Very Much CA"), "what the certificate says: {text}");
+    assert!(
+        text.contains("Very Much CA"),
+        "what the certificate says: {text}"
+    );
     for offered in ["4000000011", "4000000012", "4000000014"] {
         assert!(
             list.body
@@ -613,7 +628,10 @@ async fn a_known_key_lists_its_registers_and_the_register_is_added_with_its_cash
             list.body
         );
     }
-    assert!(!text.contains("4000000013"), "a closed register is left out");
+    assert!(
+        !text.contains("4000000013"),
+        "a closed register is left out"
+    );
     assert!(
         !list.body.contains("name=\"fn\" value=\"4000000001\""),
         "already here: not offered"
@@ -724,7 +742,11 @@ async fn a_new_uploaded_key_stays_in_memory_until_the_register_is_added() {
 
     let r = s
         .first(
-            &[("key", "new"), ("password", PASSWORD), ("fiscal_mode", "prod")],
+            &[
+                ("key", "new"),
+                ("password", PASSWORD),
+                ("fiscal_mode", "prod"),
+            ],
             Some(("kasyr.jks", &key)),
         )
         .await;
@@ -783,7 +805,10 @@ async fn a_new_uploaded_key_stays_in_memory_until_the_register_is_added() {
         text.contains("Файл ключа збережено в теці ключів шлюзу"),
         "{text}"
     );
-    assert!(!text.contains("Касу додано так, як ви обрали"), "consistent");
+    assert!(
+        !text.contains("Касу додано так, як ви обрали"),
+        "consistent"
+    );
 
     let saved = s.keys_dir.join("kasyr.jks");
     assert_eq!(std::fs::read(&saved).unwrap(), key);
@@ -825,11 +850,12 @@ async fn when_the_tax_service_is_silent_the_register_is_typed_in() {
         "{}",
         page.body
     );
-    assert!(page
-        .body
-        .contains("немає зв&#39;язку з її командним API"));
+    assert!(page.body.contains("немає зв&#39;язку з її командним API"));
     assert!(page.body.contains("Запитати ДПС ще раз"));
-    assert!(!page.body.contains("127.0.0.1:"), "the address stays in the log");
+    assert!(
+        !page.body.contains("127.0.0.1:"),
+        "the address stays in the log"
+    );
     assert!(
         page.body
             .contains("<button type=\"submit\">Далі</button></div></form>"),
@@ -937,7 +963,10 @@ async fn no_register_for_the_key_is_told_apart_from_no_answer() {
         "{text}"
     );
     assert!(!text.contains("Дані з ДПС не завантажено"), "{text}");
-    assert!(page.body.contains("name=\"tax_number\""), "typed in instead");
+    assert!(
+        page.body.contains("name=\"tax_number\""),
+        "typed in instead"
+    );
 
     s.stub.reset().await;
     Mock::given(any())
@@ -967,7 +996,11 @@ async fn when_the_rules_forbid_asking_nothing_is_sent() {
     let s = stand(CommandUrl::Stub).await;
     let r = s
         .first(
-            &[("key", "new"), ("password", PASSWORD), ("fiscal_mode", "test")],
+            &[
+                ("key", "new"),
+                ("password", PASSWORD),
+                ("fiscal_mode", "test"),
+            ],
             Some(("kasyr.jks", &new_key())),
         )
         .await;
@@ -979,9 +1012,15 @@ async fn when_the_rules_forbid_asking_nothing_is_sent() {
     );
     assert!(text.contains(NOT_SUPPORTED_IN_DEMO), "{text}");
     assert!(!page.body.contains("Запитати ДПС ще раз"), "{text}");
-    assert!(page.body.contains("name=\"tax_number\" inputmode=\"numeric\" value=\"2905117321\""),
-        "the certificate's tax number, pre-filled: {}", page.body);
-    assert!(page.body.contains(&format!("name=\"org_name\" value=\"{HOLDER}\"")));
+    assert!(
+        page.body
+            .contains("name=\"tax_number\" inputmode=\"numeric\" value=\"2905117321\""),
+        "the certificate's tax number, pre-filled: {}",
+        page.body
+    );
+    assert!(page
+        .body
+        .contains(&format!("name=\"org_name\" value=\"{HOLDER}\"")));
 
     let demo = s.key_of("Тарас Демо").await;
     let r = s
@@ -997,7 +1036,8 @@ async fn when_the_rules_forbid_asking_nothing_is_sent() {
     let s = stand(CommandUrl::None).await;
     let entry = visible_text(&s.page("/nova-kasa").await.body);
     assert!(
-        entry.contains("Перевірка шлюзу знайшла") && entry.contains("Адресу командного API ДПС не задано"),
+        entry.contains("Перевірка шлюзу знайшла")
+            && entry.contains("Адресу командного API ДПС не задано"),
         "{entry}"
     );
     let key = s.key_of("Олена Бойова").await;
@@ -1005,7 +1045,10 @@ async fn when_the_rules_forbid_asking_nothing_is_sent() {
         .first(&[("key", &key), ("fiscal_mode", "prod")], None)
         .await;
     let text = visible_text(&s.follow(&r).await.body);
-    assert!(text.contains("Адресу командного API ДПС не задано"), "{text}");
+    assert!(
+        text.contains("Адресу командного API ДПС не задано"),
+        "{text}"
+    );
     assert!(s.requests().await.is_empty());
 }
 
@@ -1040,7 +1083,11 @@ async fn a_key_that_cannot_be_used_is_refused_on_the_first_screen_in_plain_words
     // 22:13:20 UTC on 14.11.2023 is already the 15th in Kyiv.
     let r = s
         .first(
-            &[("key", "new"), ("password", PASSWORD), ("fiscal_mode", "prod")],
+            &[
+                ("key", "new"),
+                ("password", PASSWORD),
+                ("fiscal_mode", "prod"),
+            ],
             Some(("kasyr.jks", &key_file(Some(TIN), FROM, b"231114221320Z"))),
         )
         .await;
@@ -1052,7 +1099,11 @@ async fn a_key_that_cannot_be_used_is_refused_on_the_first_screen_in_plain_words
 
     let r = s
         .first(
-            &[("key", "new"), ("password", PASSWORD), ("fiscal_mode", "prod")],
+            &[
+                ("key", "new"),
+                ("password", PASSWORD),
+                ("fiscal_mode", "prod"),
+            ],
             Some(("kasyr.jks", &key_file(Some(TIN), b"270101000000Z", UNTIL))),
         )
         .await;
@@ -1096,7 +1147,11 @@ async fn a_key_that_cannot_be_used_is_refused_on_the_first_screen_in_plain_words
     std::fs::write(s.keys_dir.join("taken.jks"), b"somebody's key").unwrap();
     let r = s
         .first(
-            &[("key", "new"), ("password", PASSWORD), ("fiscal_mode", "prod")],
+            &[
+                ("key", "new"),
+                ("password", PASSWORD),
+                ("fiscal_mode", "prod"),
+            ],
             Some(("taken.jks", &new_key())),
         )
         .await;
@@ -1116,8 +1171,15 @@ async fn a_key_that_cannot_be_used_is_refused_on_the_first_screen_in_plain_words
     assert!(refused(&r).contains("Файл ключа не знайдено"));
 
     drop(guard);
-    assert!(s.requests().await.is_empty(), "nothing asked for a refused key");
-    assert_eq!(s.state.new_register_drafts(), 0, "no draft for a refused key");
+    assert!(
+        s.requests().await.is_empty(),
+        "nothing asked for a refused key"
+    );
+    assert_eq!(
+        s.state.new_register_drafts(),
+        0,
+        "no draft for a refused key"
+    );
     assert!(!logs.text().contains(wrong) && !logs.text().contains(PASSWORD));
     assert!(!s.keys_dir.join("kasyr.jks").exists());
 }
@@ -1134,7 +1196,11 @@ async fn an_expired_draft_is_gone_and_says_start_again() {
     let d = draft_of(&r);
     let path = format!("/nova-kasa/kasa?d={d}");
     s.clock.advance_secs(15 * 60);
-    assert_eq!(s.page(&path).await.status, StatusCode::OK, "at the last second");
+    assert_eq!(
+        s.page(&path).await.status,
+        StatusCode::OK,
+        "at the last second"
+    );
     s.clock.advance_secs(1);
     let r = s.page(&path).await;
     assert_eq!(r.status, StatusCode::GONE, "{}", r.body);
@@ -1164,9 +1230,15 @@ async fn a_draft_id_from_another_session_is_refused() {
     assert!(visible_text(&r.body).contains("Почніть спочатку"));
     for (path, fields) in [
         ("/nova-kasa/kasa/obraty", vec![("fn", "4000000011")]),
-        ("/nova-kasa/kasa", vec![("fn", "4000000021"), ("tax_number", "12345678")]),
+        (
+            "/nova-kasa/kasa",
+            vec![("fn", "4000000021"), ("tax_number", "12345678")],
+        ),
         ("/nova-kasa/kasa/z-dps", vec![]),
-        ("/nova-kasa/perevirka", vec![("fiscal_mode", "prod"), ("cashier_name", "Хтось")]),
+        (
+            "/nova-kasa/perevirka",
+            vec![("fiscal_mode", "prod"), ("cashier_name", "Хтось")],
+        ),
     ] {
         let mut all = vec![("csrf", csrf.as_str()), ("d", d.as_str())];
         all.extend(fields);
@@ -1174,7 +1246,12 @@ async fn a_draft_id_from_another_session_is_refused() {
         assert_eq!(r.status, StatusCode::GONE, "{path}: {}", r.body);
     }
     let r = s
-        .first_as(&cookie, &csrf, &[("d", &d), ("key", &key), ("fiscal_mode", "test")], None)
+        .first_as(
+            &cookie,
+            &csrf,
+            &[("d", &d), ("key", &key), ("fiscal_mode", "test")],
+            None,
+        )
         .await;
     assert_eq!(r.status, StatusCode::GONE, "{}", r.body);
     assert_eq!(
@@ -1182,7 +1259,11 @@ async fn a_draft_id_from_another_session_is_refused() {
         StatusCode::OK,
         "still its own session's"
     );
-    assert_eq!(s.requests().await.len(), 1, "nothing asked for the stranger");
+    assert_eq!(
+        s.requests().await.len(),
+        1,
+        "nothing asked for the stranger"
+    );
 }
 
 #[tokio::test]
@@ -1193,7 +1274,12 @@ async fn sign_out_drops_the_sessions_drafts_only() {
         .await;
     let (cookie, csrf) = sign_in(&s.router).await;
     let r = s
-        .first_as(&cookie, &csrf, &[("key", &key), ("fiscal_mode", "prod")], None)
+        .first_as(
+            &cookie,
+            &csrf,
+            &[("key", &key), ("fiscal_mode", "prod")],
+            None,
+        )
         .await;
     let other = draft_of(&r);
     assert_eq!(s.state.new_register_drafts(), 2);
@@ -1203,7 +1289,11 @@ async fn sign_out_drops_the_sessions_drafts_only() {
     )
     .await;
     assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
-    assert_eq!(s.state.new_register_drafts(), 1, "the signed-out session's draft is gone");
+    assert_eq!(
+        s.state.new_register_drafts(),
+        1,
+        "the signed-out session's draft is gone"
+    );
     let r = send(
         &s.router,
         get(&format!("/nova-kasa/kasa?d={other}"), Some(&cookie)),
@@ -1275,7 +1365,11 @@ async fn a_key_without_a_certificate_and_no_ca_adds_the_register_and_says_the_ca
     let key_only = jks(&param_d(), PASSWORD, &[]);
     let r = s
         .first(
-            &[("key", "new"), ("password", PASSWORD), ("fiscal_mode", "prod")],
+            &[
+                ("key", "new"),
+                ("password", PASSWORD),
+                ("fiscal_mode", "prod"),
+            ],
             Some(("bez-sertyfikata.jks", &key_only)),
         )
         .await;
@@ -1310,11 +1404,11 @@ async fn a_key_without_a_certificate_and_no_ca_adds_the_register_and_says_the_ca
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
     let text = visible_text(&r.body);
     assert!(text.contains("Касу додано, касира — ні"), "{text}");
+    assert!(text.contains("отримати його в АЦСК не вдалося"), "{text}");
     assert!(
-        text.contains("отримати його в АЦСК не вдалося"),
-        "{text}"
+        *s.ca.0.lock().unwrap() > 0,
+        "the CA was asked (and was silent)"
     );
-    assert!(*s.ca.0.lock().unwrap() > 0, "the CA was asked (and was silent)");
     assert!(
         !s.keys_dir.join("bez-sertyfikata.jks").exists(),
         "the upload is taken out again"
@@ -1354,7 +1448,11 @@ async fn the_review_marks_what_is_missing_and_keeps_the_draft() {
         )
         .await;
     let review = s.follow(&r).await;
-    assert!(review.body.contains("name=\"cashier_inn\""), "{}", review.body);
+    assert!(
+        review.body.contains("name=\"cashier_inn\""),
+        "{}",
+        review.body
+    );
 
     let r = s
         .form(
@@ -1371,11 +1469,7 @@ async fn the_review_marks_what_is_missing_and_keeps_the_draft() {
         r.body
     );
     assert_eq!(r.body.matches("class=\"field missing\"").count(), 3);
-    assert!(!s
-        .registers()
-        .await
-        .iter()
-        .any(|(f, _)| f == "4000000041"));
+    assert!(!s.registers().await.iter().any(|(f, _)| f == "4000000041"));
     assert_eq!(s.state.new_register_drafts(), 1, "the draft is kept");
     assert!(!s.keys_dir.join("bez-nomera.jks").exists());
 
@@ -1499,7 +1593,11 @@ async fn the_new_screens_need_a_session_their_token_and_our_origin() {
     evil.headers_mut()
         .insert(header::ORIGIN, "http://evil.example".parse().unwrap());
     assert_eq!(send(&s.router, evil).await.status, StatusCode::FORBIDDEN);
-    assert_eq!(s.requests().await.len(), 1, "only the first, genuine one asked");
+    assert_eq!(
+        s.requests().await.len(),
+        1,
+        "only the first, genuine one asked"
+    );
     assert_eq!(s.state.new_register_drafts(), 1);
 }
 
@@ -1530,5 +1628,9 @@ async fn the_old_flat_form_is_folded_on_the_entry_page_and_still_adds() {
     .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
     assert!(visible_text(&r.body).contains("Касу 4000000051 додано"));
-    assert_eq!(s.state.new_register_drafts(), 0, "the old form keeps no draft");
+    assert_eq!(
+        s.state.new_register_drafts(),
+        0,
+        "the old form keeps no draft"
+    );
 }
