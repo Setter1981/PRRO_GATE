@@ -55,9 +55,9 @@ pub(super) struct KnownKey {
     pub name: String,
     /// The registers it is registered on.
     pub registers: Vec<String>,
-    operator_id: String,
-    key_path: String,
-    key_pass_enc: Vec<u8>,
+    pub(super) operator_id: String,
+    pub(super) key_path: String,
+    pub(super) key_pass_enc: Vec<u8>,
 }
 
 /// Every active cashier's key, oldest first.
@@ -233,7 +233,7 @@ pub const TESTING_NOTE: &str = "ДПС позначає цю касу як те�
 /// The client that asks the production command API with the chosen key — or, in words, why
 /// nothing is asked: an unknown key, a demo key (nothing is sent, the key is not even
 /// opened), no command API address, a key that does not open.
-async fn client_for_key(
+pub(super) async fn client_for_key(
     st: &AdminUiState,
     s: &AdminSettings,
     form: &HashMap<String, String>,
@@ -314,7 +314,7 @@ async fn client_for_key(
 
 /// An outcome other than an answer, in words. The details (they may name the address) stay
 /// in the log.
-fn not_answered<T>(outcome: &CmdOutcome<T>) -> String {
+pub(super) fn not_answered<T>(outcome: &CmdOutcome<T>) -> String {
     tracing::warn!(
         target: "prro::admin_ui",
         outcome = %outcome.describe().unwrap_or_default(),

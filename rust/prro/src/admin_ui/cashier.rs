@@ -167,7 +167,7 @@ pub fn upload_name(raw: &str) -> Result<String, &'static str> {
 
 /// Write an uploaded key file into `dir` as a NEW file named `name` (0600 on Unix; the
 /// folder, when created here, 0700). Returns its absolute path.
-fn save_upload(dir: &FsPath, name: &str, data: &[u8]) -> Result<PathBuf, String> {
+pub(super) fn save_upload(dir: &FsPath, name: &str, data: &[u8]) -> Result<PathBuf, String> {
     use std::io::Write;
     let failed = |what: &str, e: std::io::Error| {
         tracing::error!(target: "prro::admin_ui", what, error = %e, "saving an uploaded key file");
@@ -219,7 +219,7 @@ fn save_upload(dir: &FsPath, name: &str, data: &[u8]) -> Result<PathBuf, String>
 }
 
 /// The loader's refusal in the person's words.
-fn key_refusal_text(r: &KeyRefusal) -> String {
+pub(super) fn key_refusal_text(r: &KeyRefusal) -> String {
     match r {
         KeyRefusal::Expired { valid_to } => format!(
             "Сертифікат ключа закінчився {} (Київ) — касира не додано.",
@@ -246,7 +246,7 @@ fn key_refusal_text(r: &KeyRefusal) -> String {
     }
 }
 
-fn admin_error_text(e: &AdminError) -> String {
+pub(super) fn admin_error_text(e: &AdminError) -> String {
     match e {
         AdminError::EmptyArgument(what) => format!(
             "Поле «{}» не може бути порожнім.",

@@ -69,6 +69,7 @@ pub mod glossary;
 pub mod html;
 mod ledger;
 mod maintenance;
+mod new_register;
 mod pages;
 mod paging;
 pub mod pin;
@@ -249,6 +250,8 @@ struct Inner {
     probe_timeout: std::time::Duration,
     /// The last live check of each register and the cooldown ([`diagnostics`]).
     probes: std::sync::Mutex<diagnostics::Probes>,
+    /// «Нова каса»'s pending drafts, in memory only ([`new_register`]).
+    drafts: Arc<new_register::Drafts>,
 }
 
 impl AdminUiState {
@@ -369,6 +372,7 @@ impl AdminUiState {
                 started_at,
                 probe_timeout: crate::services::dps_probe::PROBE_TIMEOUT,
                 probes: std::sync::Mutex::new(diagnostics::Probes::default()),
+                drafts: Arc::new(new_register::Drafts::default()),
                 main,
                 secure,
                 registry,
@@ -408,6 +412,22 @@ pub fn router(state: AdminUiState) -> Router {
         )
         .route("/nova-kasa/z-dps", post(dps_fill::list_post))
         .route("/nova-kasa/z-dps/obraty", post(dps_fill::pick_post))
+        .route(
+            "/nova-kasa/klyuch",
+            get(new_register::key_page)
+                .post(new_register::key_post)
+                .layer(DefaultBodyLimit::max(MAX_UPLOAD_BODY_BYTES)),
+        )
+        .route(
+            "/nova-kasa/kasa",
+            get(new_register::register_page).post(new_register::manual_post),
+        )
+        .route("/nova-kasa/kasa/z-dps", post(new_register::ask_again_post))
+        .route("/nova-kasa/kasa/obraty", post(new_register::pick_post))
+        .route(
+            "/nova-kasa/perevirka",
+            get(new_register::review_page).post(new_register::add_post),
+        )
         .route(
             "/kasa/:fn/kasyr",
             get(cashier::form)

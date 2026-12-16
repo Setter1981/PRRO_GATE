@@ -1165,6 +1165,7 @@ pub(super) async fn logout(
     if !sess.csrf_ok(form.get("csrf").map(String::as_str)) {
         return super::forbidden("Форма застаріла або підроблена.");
     }
+    super::new_register::forget_session(&st, &sess);
     st.inner.sessions.remove(&headers);
     let mut resp = to_login();
     if let Ok(v) = HeaderValue::from_str(&security::clear_cookie(SESSION_COOKIE)) {

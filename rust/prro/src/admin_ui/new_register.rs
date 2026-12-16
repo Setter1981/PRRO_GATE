@@ -1,0 +1,2821 @@
+//! «Нова каса» — the guided way of adding a register (the owner, 2026-12-16: the one flat form
+//! "is not intuitive"; then: "key first, everything else is fetched"). Three plain
+//! server-rendered pages under one step bar — «1 Ключ — 2 Каса — 3 Перевірка»:
+//!
+//! 1. **Ключ** (`GET /nova-kasa`, the entry of «Нова каса»; `/nova-kasa/klyuch`): the key — one
+//!    the gateway knows ([`dps_fill::known_keys`], chosen by its cashier, never its file or
+//!    password) or a new one, given the way "Додати касира" takes one (a file uploaded or a path
+//!    on this computer, and its password, with the same checks) — and the register's mode. What
+//!    must already be done in the taxpayer's cabinet is folded at the top; below the form, only
+//!    what the gateway's LOCAL checks find wrong (the PC-clock check's verdict, the tax-service
+//!    addresses and the command API address of its config) — nothing is asked over the network
+//!    for it. On «Завантажити дані з ДПС» the key is opened and refused HERE when it cannot be
+//!    used (wrong password or unreadable file, an expired or not yet valid certificate — each in
+//!    its own words); only then is the tax service asked. The old flat form (`settings`, with
+//!    "Заповнити з ДПС") stays on this page, folded, as «Ввести все вручну (стара форма)»: its
+//!    routes, fields and behaviour unchanged.
+//! 2. **Каса** (`/nova-kasa/kasa`): what the certificate says, then the registers the tax service
+//!    listed for the key — asked through [`dps_fill`]'s client under its rules (which server, when
+//!    it refuses to ask, asked again on the pick; the `Testing` flag only pre-selects the mode):
+//!    closed ones are left out, ones already in this gateway are listed apart, greyed. When the
+//!    tax service could not be asked, did not answer, or named no register, the page says which —
+//!    and the fields to type the register in are always there.
+//! 3. **Перевірка** (`/nova-kasa/perevirka`): one summary, the cashier taken from the key, ONE
+//!    button: the register is added by THE function of `prro admin add-fn` ([`cfg::add_fn_by`])
+//!    and its cashier by THE function of `prro admin add-operator` ([`register_operator`]); the
+//!    result page says what was added — and, when the register was added but the cashier
+//!    refused, exactly that, with the way to the register's cashier page.
+//!
+//! A required value left empty brings the page back with the field marked and a sentence naming
+//! it (the forms carry no `required`: the browser's silent refocus is not used).
+//!
+//! **The draft and the secret.** What the screens chose lives in memory only, in a draft
+//! ([`Drafts`]) bound to the admin session that started it (by the hash of its CSRF token): at
+//! most [`MAX_DRAFTS`] at once (a new one drops the oldest), [`DRAFT_LIFETIME_MINUTES`] from its
+//! start, dropped on completion, on sign-out and on expiry (a timer wipes it even when no request
+//! comes), lost on a restart ("почніть спочатку"). Pages carry only its id. A NEW key's password
+//! and an uploaded key file stay in it in [`Zeroizing`] buffers until «Додати касу» — never on a
+//! page, in a log, an audit row or on disk; the file is written into the keys folder only then
+//! (and removed again if the cashier is refused). A known key's password stays where it is (the
+//! cashier's row).
+//!
+//! Nothing here touches the write path. Network I/O — the tax service through `dps_fill`'s
+//! client, the CA inside `register_operator` — is never inside a database transaction.
+
+use std::collections::HashMap;
+use std::path::{Path as FsPath, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
+
+use axum::body::Bytes;
+use axum::extract::{Form, Query, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Redirect, Response};
+use chrono::{DateTime, Duration, Utc};
+use prro_crypto::interop::prro::containers::ContainerError;
+use prro_crypto::interop::prro::jks::JksError;
+use sha2::{Digest, Sha256};
+use zeroize::Zeroizing;
+
+use super::cashier::{admin_error_text, key_refusal_text, save_upload, upload_name};
+use super::dps_fill::{self, DpsRegister, KnownKey};
+use super::forms;
+use super::glossary::Tone;
+use super::html::{esc, kyiv, Section};
+use super::pages::{
+    badge, cert_info, internal_error, key_badge, now, session, signed_in_page_in, to_login,
+};
+use super::pin::constant_time_eq;
+use super::security::{random_token, Session};
+use super::settings::{
+    begin_change, cfg_error_text, listener_note, notice, post_guard, register_form, Prefill,
+};
+use super::{AdminSettings, AdminUiState, AUDIT_ACTOR, MAX_KEY_BYTES};
+use crate::admin::{
+    open_operator_key, register_operator, AddOperatorInput, KeyRefusal, RegisterOperatorError,
+    RegisteredKey,
+};
+use crate::admin_w4_z0::{self as cfg, AddFnArgs};
+use crate::crypto::key_file::{self, CertificateSource, KeyFileError};
+use crate::crypto::session::SigningSession;
+use crate::db::models::enums::FiscalMode;
+use crate::db::repositories::fiscal_number_config;
+use crate::runtime::bindings::KeyLoadFailure;
+use crate::runtime::clock_check::Verdict;
+use crate::runtime::coding::Coding;
+use crate::transports::dps_cmd::{
+    CmdOutcome, CommandApiAccess, CommandClientSettings, DpsCommandClient, HttpDpsCommandClient,
+    NOT_SUPPORTED_IN_DEMO,
+};
+
+type FormMap = Form<HashMap<String, String>>;
+
+// ───────────────────────────── the drafts ─────────────────────────────
+
+/// How long a draft lives, from its start.
+pub const DRAFT_LIFETIME_MINUTES: i64 = 15;
+/// How many drafts the gateway keeps at once; a new one drops the oldest.
+pub const MAX_DRAFTS: usize = 5;
+/// More rows than this — the register list gets its search field.
+pub const SEARCH_FROM_ROWS: usize = 8;
+
+/// What a page says when its draft is not there (expired, another session's, never was).
+pub const LOST: &str = "Чернетки цієї каси вже немає: вона діє 15 хвилин, зникає після виходу з \
+                        адмінки чи перезапуску служби і належить лише тому входу, у якому її \
+                        почали. Почніть спочатку.";
+
+/// The session a draft belongs to: the SHA-256 of the session's CSRF token (random, one per
+/// session, never shown to another session).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct Owner([u8; 32]);
+
+impl Owner {
+    pub(super) fn of(sess: &Session) -> Self {
+        Self(Sha256::digest(sess.csrf.as_bytes()).into())
+    }
+}
+
+/// The draft cannot be used: there is none with that id, it is another session's, or it expired.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Lost;
+
+struct Draft {
+    id: String,
+    owner: Owner,
+    started: DateTime<Utc>,
+    chosen: Chosen,
+}
+
+/// A draft taken out of the store ([`Drafts::take`]) for «Додати касу»; put back with
+/// [`Drafts::put_back`] when nothing was added.
+pub(super) struct Taken {
+    id: String,
+    owner: Owner,
+    started: DateTime<Utc>,
+    chosen: Chosen,
+}
+
+/// Is a draft started at `started` still alive at `now`?
+fn alive(started: DateTime<Utc>, now: DateTime<Utc>) -> bool {
+    now - started <= Duration::minutes(DRAFT_LIFETIME_MINUTES)
+}
+
+/// The pending "new register" drafts, in memory only.
+pub(super) struct Drafts {
+    list: Mutex<Vec<Draft>>,
+    /// When a draft is wiped at the latest, in real time, whether or not a request comes.
+    sweep_after: std::time::Duration,
+}
+
+impl Default for Drafts {
+    fn default() -> Self {
+        Self::sweeping_after(std::time::Duration::from_secs(
+            60 * DRAFT_LIFETIME_MINUTES.unsigned_abs(),
+        ))
+    }
+}
+
+impl Drafts {
+    fn sweeping_after(sweep_after: std::time::Duration) -> Self {
+        Self {
+            list: Mutex::new(Vec::new()),
+            sweep_after,
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Vec<Draft>> {
+        // Plain data: a panic while holding it leaves nothing half-done worth refusing over.
+        self.list.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn find(list: &[Draft], id: &str, owner: Owner) -> Result<usize, Lost> {
+        let at = list
+            .iter()
+            .position(|d| constant_time_eq(d.id.as_bytes(), id.as_bytes()))
+            .ok_or(Lost)?;
+        if list[at].owner == owner {
+            Ok(at)
+        } else {
+            Err(Lost)
+        }
+    }
+
+    /// Start a draft of `owner`; returns its id. Expired drafts go first, then the oldest while
+    /// there are [`MAX_DRAFTS`].
+    pub(super) fn create(
+        self: &Arc<Self>,
+        owner: Owner,
+        now: DateTime<Utc>,
+        chosen: Chosen,
+    ) -> String {
+        let id = random_token();
+        {
+            let mut list = self.lock();
+            list.retain(|d| alive(d.started, now));
+            while list.len() >= MAX_DRAFTS {
+                list.remove(0);
+            }
+            list.push(Draft {
+                id: id.clone(),
+                owner,
+                started: now,
+                chosen,
+            });
+        }
+        self.sweep_later(id.clone());
+        id
+    }
+
+    /// Wipe draft `id` after [`Self::sweep_after`] even if no request comes.
+    fn sweep_later(self: &Arc<Self>, id: String) {
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let store: Weak<Self> = Arc::downgrade(self);
+        let after = self.sweep_after;
+        runtime.spawn(async move {
+            tokio::time::sleep(after).await;
+            if let Some(store) = store.upgrade() {
+                store.forget(&id);
+            }
+        });
+    }
+
+    /// Run `f` on draft `id` of `owner`.
+    pub(super) fn with<R>(
+        &self,
+        id: &str,
+        owner: Owner,
+        now: DateTime<Utc>,
+        f: impl FnOnce(&mut Chosen) -> R,
+    ) -> Result<R, Lost> {
+        let mut list = self.lock();
+        list.retain(|d| alive(d.started, now));
+        let at = Self::find(&list, id, owner)?;
+        Ok(f(&mut list[at].chosen))
+    }
+
+    /// Take draft `id` of `owner` out of the store.
+    pub(super) fn take(&self, id: &str, owner: Owner, now: DateTime<Utc>) -> Result<Taken, Lost> {
+        let mut list = self.lock();
+        list.retain(|d| alive(d.started, now));
+        let at = Self::find(&list, id, owner)?;
+        let d = list.remove(at);
+        Ok(Taken {
+            id: d.id,
+            owner: d.owner,
+            started: d.started,
+            chosen: d.chosen,
+        })
+    }
+
+    /// Put a taken draft back (nothing came of it) — unless it expired meanwhile.
+    pub(super) fn put_back(&self, taken: Taken, now: DateTime<Utc>) {
+        let mut list = self.lock();
+        list.retain(|d| alive(d.started, now));
+        if !alive(taken.started, now) {
+            return;
+        }
+        while list.len() >= MAX_DRAFTS {
+            list.remove(0);
+        }
+        let at = list
+            .iter()
+            .position(|d| d.started > taken.started)
+            .unwrap_or(list.len());
+        list.insert(
+            at,
+            Draft {
+                id: taken.id,
+                owner: taken.owner,
+                started: taken.started,
+                chosen: taken.chosen,
+            },
+        );
+    }
+
+    /// Drop every draft of `owner` (sign-out).
+    pub(super) fn forget_owner(&self, owner: Owner) {
+        self.lock().retain(|d| d.owner != owner);
+    }
+
+    fn forget(&self, id: &str) {
+        self.lock().retain(|d| d.id != id);
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    fn count(&self) -> usize {
+        self.lock().len()
+    }
+}
+
+/// Sign-out: the session's drafts go with it.
+pub(super) fn forget_session(st: &AdminUiState, sess: &Session) {
+    st.inner.drafts.forget_owner(Owner::of(sess));
+}
+
+#[cfg(feature = "test-support")]
+impl AdminUiState {
+    /// How many «Нова каса» drafts are held in memory (tests: a draft is dropped on completion,
+    /// sign-out and expiry).
+    pub fn new_register_drafts(&self) -> usize {
+        self.inner.drafts.count()
+    }
+}
+
+// ───────────────────────────── what a draft holds ─────────────────────────────
+
+/// What the screens chose. Its `Debug` names no password, no key file, no path.
+#[derive(Default)]
+pub(super) struct Chosen {
+    mode: Option<FiscalMode>,
+    key: Option<ChosenKey>,
+    /// What the tax service said about the key's registers (or that the register is typed in).
+    listed: Option<Listed>,
+    register: Option<ChosenRegister>,
+}
+
+impl std::fmt::Debug for Chosen {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let key = self.key.as_ref().map(|k| match &k.source {
+            KeySource::Known(r) => format!("a key the gateway knows (operators row {})", r.row_id),
+            KeySource::New {
+                file: NewKeyFile::Path(_),
+                ..
+            } => "a new key: a file on this computer (path and password redacted)".to_string(),
+            KeySource::New {
+                file: NewKeyFile::Upload { data, .. },
+                ..
+            } => format!(
+                "a new key: an uploaded file of {} bytes (name, bytes and password redacted)",
+                data.len()
+            ),
+        });
+        f.debug_struct("Chosen")
+            .field("mode", &self.mode)
+            .field("key", &key)
+            .field("listed", &self.listed)
+            .field(
+                "register",
+                &self.register.as_ref().map(|r| r.fiscal_number.as_str()),
+            )
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for Draft {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Draft")
+            .field("started", &self.started)
+            .field("chosen", &self.chosen)
+            .finish_non_exhaustive()
+    }
+}
+
+struct ChosenKey {
+    shown: KeyShown,
+    source: KeySource,
+}
+
+#[derive(Clone)]
+struct KnownRef {
+    row_id: i64,
+    name: String,
+    operator_id: String,
+}
+
+enum KeySource {
+    /// A cashier's key the gateway knows — its first operators row; its password stays there.
+    Known(KnownRef),
+    /// A key given on the first screen, with its password.
+    New {
+        file: NewKeyFile,
+        password: Zeroizing<Vec<u8>>,
+    },
+}
+
+enum NewKeyFile {
+    /// A file on this computer, named by its path.
+    Path(String),
+    /// An uploaded file: written into the keys folder only by «Додати касу».
+    Upload {
+        name: String,
+        data: Zeroizing<Vec<u8>>,
+    },
+}
+
+/// What the key's certificate says — public data only, through the existing readers:
+/// [`cert_info`] (holder, issuer, validity) and
+/// [`crate::cashier_keys::cert_person_tax_number`] (the holder's tax number).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct KeyShown {
+    holder: Option<String>,
+    tax_number: Option<String>,
+    issuer: Option<String>,
+    valid_from: Option<DateTime<Utc>>,
+    valid_to: Option<DateTime<Utc>>,
+    /// The key file carries no certificate and none lies beside it: the CA is asked for it when
+    /// the register is added (inside `register_operator`), so nothing of it is known yet.
+    no_certificate: bool,
+}
+
+fn shown_of(cert_der: &[u8]) -> KeyShown {
+    let info = cert_info(cert_der);
+    KeyShown {
+        holder: info
+            .as_ref()
+            .map(|c| c.holder.trim().to_string())
+            .filter(|h| !h.is_empty()),
+        tax_number: crate::cashier_keys::cert_person_tax_number(cert_der),
+        issuer: info.as_ref().map(|c| c.issuer.clone()),
+        valid_from: info.as_ref().and_then(|c| c.valid_from),
+        valid_to: info.as_ref().and_then(|c| c.valid_to),
+        no_certificate: false,
+    }
+}
+
+/// Why the tax service gave no list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum AskFailure {
+    /// The rules forbid asking with this key (the demo rule, no command API address, no
+    /// certificate to sign with) — the reason in words.
+    Forbidden(String),
+    /// No answer: no connection, an error status, an answer that cannot be read.
+    NoAnswer(String),
+    /// It answered: this key has no register (with its own words, when it gave some).
+    NoRegisters(Option<String>),
+}
+
+#[derive(Clone, Debug)]
+enum Listed {
+    Registers(Vec<DpsRegister>),
+    Failed(AskFailure),
+    /// «Ввести дані каси вручну»: nothing was asked.
+    Manual,
+}
+
+/// The register to add.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct ChosenRegister {
+    fiscal_number: String,
+    tax_number: String,
+    vat_payer_inn: String,
+    org_name: String,
+    point_name: String,
+    org_address: String,
+    /// Picked from the tax service's directory (not typed).
+    from_dps: bool,
+    /// The directory's `Testing` flag of the picked register, when it came.
+    dps_testing: Option<bool>,
+}
+
+impl ChosenRegister {
+    fn picked(r: DpsRegister) -> Self {
+        let text = |v: Option<String>| v.map(|v| v.trim().to_string()).unwrap_or_default();
+        Self {
+            fiscal_number: r.fiscal_number,
+            tax_number: text(r.tax_number),
+            vat_payer_inn: text(r.vat_payer_inn),
+            org_name: text(r.org_name),
+            point_name: text(r.point_name),
+            org_address: text(r.address),
+            from_dps: true,
+            dps_testing: r.testing,
+        }
+    }
+
+    /// The mode the directory's flag pre-selects ([`dps_fill::preselected_mode`]); typed — none.
+    fn preselected_mode(&self) -> Option<FiscalMode> {
+        if self.from_dps {
+            dps_fill::preselected_mode(self.dps_testing)
+        } else {
+            None
+        }
+    }
+
+    /// The fields [`dps_fill::add_warnings`] reads: a register picked from the directory, and
+    /// its flag.
+    fn warning_fields(&self) -> HashMap<String, String> {
+        let mut form = HashMap::new();
+        if self.from_dps {
+            form.insert(dps_fill::FROM_DPS_FIELD.to_string(), "1".to_string());
+            if let Some(t) = self.dps_testing {
+                form.insert(
+                    dps_fill::TESTING_FIELD.to_string(),
+                    if t { "1" } else { "0" }.to_string(),
+                );
+            }
+        }
+        form
+    }
+}
+
+/// A draft's public part — what the pages are drawn from.
+#[derive(Clone, Default)]
+struct View {
+    mode: Option<FiscalMode>,
+    key: Option<KeyView>,
+    listed: Option<Listed>,
+    register: Option<ChosenRegister>,
+}
+
+#[derive(Clone)]
+struct KeyView {
+    shown: KeyShown,
+    known: Option<KnownRef>,
+}
+
+impl Chosen {
+    fn view(&self) -> View {
+        View {
+            mode: self.mode,
+            key: self.key.as_ref().map(|k| KeyView {
+                shown: k.shown.clone(),
+                known: match &k.source {
+                    KeySource::Known(r) => Some(r.clone()),
+                    KeySource::New { .. } => None,
+                },
+            }),
+            listed: self.listed.clone(),
+            register: self.register.clone(),
+        }
+    }
+
+    /// The uploaded key file, when the key is one.
+    fn upload(&self) -> Option<(&str, &[u8])> {
+        match self.key.as_ref().map(|k| &k.source) {
+            Some(KeySource::New {
+                file: NewKeyFile::Upload { name, data },
+                ..
+            }) => Some((name.as_str(), data.as_slice())),
+            _ => None,
+        }
+    }
+
+    /// The path of a new key named by its path.
+    fn typed_path(&self) -> Option<String> {
+        match self.key.as_ref().map(|k| &k.source) {
+            Some(KeySource::New {
+                file: NewKeyFile::Path(p),
+                ..
+            }) => Some(p.clone()),
+            _ => None,
+        }
+    }
+
+    /// The new key's password, moved out (the draft is done with).
+    fn take_password(&mut self) -> Option<Zeroizing<Vec<u8>>> {
+        match self.key.take().map(|k| k.source) {
+            Some(KeySource::New { password, .. }) => Some(password),
+            _ => None,
+        }
+    }
+
+    /// The new key's signing session, opened again from what the draft holds — to sign a
+    /// question to the tax service. `Ok(None)`: the key has no certificate yet.
+    fn new_key_session(&self, keys_dir: &FsPath) -> Result<Option<SigningSession>, String> {
+        let Some(KeySource::New { file, password }) = self.key.as_ref().map(|k| &k.source) else {
+            return Ok(None);
+        };
+        match file {
+            NewKeyFile::Path(p) => {
+                let data = Zeroizing::new(std::fs::read(p).map_err(|_| file_not_found(p))?);
+                open_in_memory(FsPath::new(p), &data, password)
+            }
+            NewKeyFile::Upload { name, data } => {
+                open_in_memory(&keys_dir.join(name), data, password)
+            }
+        }
+    }
+}
+
+/// How far a draft lets the person go: 1 — the key screen; 2 — the register screen (a key and a
+/// mode chosen); 3 — the review (a register too).
+fn reachable(v: &View) -> u8 {
+    if v.mode.is_none() || v.key.is_none() {
+        return 1;
+    }
+    if v.register.is_none() {
+        return 2;
+    }
+    3
+}
+
+// ───────────────────────────── opening a key ─────────────────────────────
+
+const NEW_KEY: &str = "new";
+const CURRENT_KEY: &str = "current";
+
+/// The sentence of an expired certificate (the date in Kyiv time).
+fn expired_text(valid_to: DateTime<Utc>) -> String {
+    format!(
+        "Сертифікат ключа закінчився {} (Київ): таким ключем каса не зможе підписувати документи. \
+         Візьміть чинний ключ.",
+        kyiv(valid_to)
+    )
+}
+
+/// Why a certificate cannot be used at `now`: it has expired (at `now` or before) or is not
+/// valid yet. `None` — it can.
+fn validity_refusal(shown: &KeyShown, now: DateTime<Utc>) -> Option<String> {
+    if let Some(to) = shown.valid_to.filter(|to| *to <= now) {
+        return Some(expired_text(to));
+    }
+    if let Some(from) = shown.valid_from.filter(|from| *from > now) {
+        return Some(format!(
+            "Сертифікат ключа ще не діє: він чинний з {} (Київ). Додайте касу з цим ключем після \
+             цього часу — або перевірте, чи правильно йде годинник цього комп'ютера.",
+            kyiv(from)
+        ));
+    }
+    None
+}
+
+/// The loader's refusal in the person's words; an expired certificate with its date.
+fn key_text(r: &KeyRefusal) -> String {
+    match r {
+        KeyRefusal::Expired { valid_to } => expired_text(*valid_to),
+        other => key_refusal_text(other),
+    }
+}
+
+fn file_not_found(path: &str) -> String {
+    key_refusal_text(&KeyRefusal::NotUsable(KeyLoadFailure::FileNotFound(
+        PathBuf::from(path),
+    )))
+}
+
+const CER_BESIDE_REFUSED: &str = "Файл сертифіката поруч із ключем (з тією самою назвою) не \
+                                  підходить до цього ключа або не читається. Приберіть його або \
+                                  покладіть правильний.";
+
+/// Open a key file's bytes with `password` the way the service's loader does —
+/// [`key_file::open`] (the container's certificate, else the `.cer` beside `cer_base`), then
+/// [`SigningSession::from_extracted`] — but from memory: an uploaded key is not on disk before
+/// «Додати касу». `Ok(None)`: it opens, but there is no certificate yet.
+fn open_in_memory(
+    cer_base: &FsPath,
+    data: &[u8],
+    password: &[u8],
+) -> Result<Option<SigningSession>, String> {
+    let not_usable = |f: KeyLoadFailure| key_refusal_text(&KeyRefusal::NotUsable(f));
+    let Ok(pw) = std::str::from_utf8(password) else {
+        return Err(not_usable(KeyLoadFailure::WrongPassword(
+            cer_base.to_path_buf(),
+        )));
+    };
+    let opened = key_file::open(cer_base, data, pw).map_err(|e| match e {
+        KeyFileError::Container(ContainerError::Jks(JksError::BadPassword)) => {
+            not_usable(KeyLoadFailure::WrongPassword(cer_base.to_path_buf()))
+        }
+        KeyFileError::Container(other) => not_usable(KeyLoadFailure::Other(other.to_string())),
+        KeyFileError::CertificateFileUnreadable { .. }
+        | KeyFileError::CertificateFileRefused { .. } => CER_BESIDE_REFUSED.to_string(),
+    })?;
+    if matches!(opened.certificate, CertificateSource::Missing { .. }) {
+        return Ok(None);
+    }
+    SigningSession::from_extracted(String::new(), opened.key)
+        .map(Some)
+        .map_err(|_| {
+            not_usable(KeyLoadFailure::Other(
+                "no signing certificate in key container".to_string(),
+            ))
+        })
+}
+
+/// A new key from the first screen: an uploaded file (the checks of "Додати касира") or a path,
+/// opened and its certificate checked. Nothing is written.
+fn open_new(
+    keys_dir: &FsPath,
+    upload: Option<&forms::Part>,
+    key_path: &str,
+    password: Zeroizing<Vec<u8>>,
+    now: DateTime<Utc>,
+) -> Result<(ChosenKey, Option<SigningSession>), String> {
+    let (file, session) = match upload {
+        Some(p) => {
+            let name = upload_name(p.filename.as_deref().unwrap_or_default())
+                .map_err(str::to_string)?;
+            if p.data.len() > MAX_KEY_BYTES {
+                return Err(format!(
+                    "Файл ключа завеликий: ключ займає кілька кілобайтів, а прийнято не більше {} \
+                     КіБ. Перевірте, що обрано саме файл ключа.",
+                    MAX_KEY_BYTES / 1024
+                ));
+            }
+            if prro_crypto::interop::prro::containers::detect_format(&p.data).is_none() {
+                return Err(
+                    "Файл не схожий на ключ, який шлюз уміє відкрити (JKS, PFX, ZS2, Key-6)."
+                        .to_string(),
+                );
+            }
+            let base = keys_dir.join(&name);
+            if base.exists() {
+                return Err(format!(
+                    "У теці ключів уже є файл «{name}». Шлюз не перезаписує ключі: перейменуйте \
+                     файл або вкажіть шлях до наявного."
+                ));
+            }
+            let session = open_in_memory(&base, &p.data, &password)?;
+            (
+                NewKeyFile::Upload {
+                    name,
+                    data: Zeroizing::new(p.data.to_vec()),
+                },
+                session,
+            )
+        }
+        None => {
+            let data = Zeroizing::new(std::fs::read(key_path).map_err(|_| file_not_found(key_path))?);
+            let session = open_in_memory(FsPath::new(key_path), &data, &password)?;
+            (NewKeyFile::Path(key_path.to_string()), session)
+        }
+    };
+    let shown = match &session {
+        Some(s) => shown_of(s.cert_der()),
+        None => KeyShown {
+            no_certificate: true,
+            ..KeyShown::default()
+        },
+    };
+    if let Some(m) = validity_refusal(&shown, now) {
+        return Err(m);
+    }
+    Ok((
+        ChosenKey {
+            shown,
+            source: KeySource::New { file, password },
+        },
+        session,
+    ))
+}
+
+const READ_FAILED: &str = "Не вдалося прочитати дані шлюзу — подробиці в журналі служби.";
+
+/// A key the gateway knows, chosen by its row: opened with the service's loader
+/// ([`open_operator_key`] — refuses an expired one) and its certificate checked.
+async fn open_known(
+    st: &AdminUiState,
+    s: &AdminSettings,
+    choice: &str,
+    now: DateTime<Utc>,
+) -> Result<(ChosenKey, i64), String> {
+    let stale = "Такого ключа в шлюзі немає — оновіть сторінку.";
+    let row_id: i64 = choice.parse().map_err(|_| stale.to_string())?;
+    let keys = dps_fill::known_keys(&st.inner.secure).await.map_err(|e| {
+        tracing::error!(target: "prro::admin_ui", error = %e, "operators");
+        READ_FAILED.to_string()
+    })?;
+    let key = keys
+        .into_iter()
+        .find(|k| k.id == row_id)
+        .ok_or_else(|| stale.to_string())?;
+    let password = Coding::decode(&key.key_pass_enc).map_err(|_| {
+        format!(
+            "Ключ касира «{}» не відкрився — подробиці в журналі служби.",
+            key.name
+        )
+    })?;
+    let ctx = open_operator_key(
+        s.loader.as_ref(),
+        &key.operator_id,
+        &key.key_path,
+        &password,
+        now,
+    )
+    .await
+    .map_err(|r| key_text(&r))?;
+    drop(password);
+    let shown = shown_of(ctx.session.cert_der());
+    drop(ctx);
+    if let Some(m) = validity_refusal(&shown, now) {
+        return Err(m);
+    }
+    Ok((
+        ChosenKey {
+            shown,
+            source: KeySource::Known(KnownRef {
+                row_id,
+                name: key.name,
+                operator_id: key.operator_id,
+            }),
+        },
+        row_id,
+    ))
+}
+
+// ───────────────────────────── asking the tax service ─────────────────────────────
+
+/// What the question is signed with.
+enum AskWith {
+    /// A key the gateway knows: [`dps_fill`]'s own client for it, under its own rule.
+    Known(i64),
+    /// A new key's session (`None` — it has no certificate yet).
+    New(Option<SigningSession>),
+}
+
+/// The name the register being added goes by in the demo rule.
+const NEW_REGISTER: &str = "нова каса";
+
+/// The registers the key may work with, from the tax service's `Objects` — or why not.
+async fn ask(
+    st: &AdminUiState,
+    s: &AdminSettings,
+    with: AskWith,
+    mode: FiscalMode,
+) -> Result<Vec<DpsRegister>, AskFailure> {
+    let client: Box<dyn DpsCommandClient> = match with {
+        AskWith::Known(row_id) => {
+            let form = HashMap::from([("key".to_string(), row_id.to_string())]);
+            dps_fill::client_for_key(st, s, &form)
+                .await
+                .map_err(AskFailure::Forbidden)?
+                .0
+        }
+        AskWith::New(session) => {
+            // THE demo rule (`admin::register_command_access`), over the register being added
+            // in the chosen mode: a key the gateway does not know serves no register here yet.
+            let access = crate::admin::register_command_access(
+                &s.config.supervisor,
+                &[(NEW_REGISTER.to_string(), mode)],
+                NEW_REGISTER,
+            );
+            if !matches!(access, Ok(CommandApiAccess::Production)) {
+                return Err(AskFailure::Forbidden(format!(
+                    "Обрана каса працюватиме з тестовим сервером ДПС — {NOT_SUPPORTED_IN_DEMO}. \
+                     Введіть дані каси вручну нижче."
+                )));
+            }
+            let Some(url) = s.config.supervisor.dps_command_url() else {
+                return Err(AskFailure::Forbidden(
+                    "Адресу командного API ДПС не задано (prro.toml, [supervisor.dps] \
+                     command_url). Введіть дані каси вручну нижче."
+                        .to_string(),
+                ));
+            };
+            let Some(session) = session else {
+                return Err(AskFailure::Forbidden(
+                    "У файлі ключа немає сертифіката, тож підписати запит до ДПС нема чим. \
+                     Сертифікат шлюз отримає в АЦСК, коли ви додасте касу; дані каси введіть \
+                     вручну нижче."
+                        .to_string(),
+                ));
+            };
+            Box::new(HttpDpsCommandClient::new(
+                CommandClientSettings::new(url),
+                CommandApiAccess::Production,
+                session,
+            ))
+        }
+    };
+    match client.objects().await {
+        CmdOutcome::Ok(answer) => {
+            let list = dps_fill::registers_of(&answer);
+            if list.is_empty() {
+                Err(AskFailure::NoRegisters(None))
+            } else {
+                Ok(list)
+            }
+        }
+        CmdOutcome::NotFound => Err(AskFailure::NoRegisters(None)),
+        CmdOutcome::NotRegistered(said) => Err(AskFailure::NoRegisters(Some(said))),
+        other => Err(AskFailure::NoAnswer(dps_fill::not_answered(&other))),
+    }
+}
+
+fn listed_of(r: Result<Vec<DpsRegister>, AskFailure>) -> Listed {
+    match r {
+        Ok(list) => Listed::Registers(list),
+        Err(f) => Listed::Failed(f),
+    }
+}
+
+/// How to ask with the draft's key (a new key opened again from the draft).
+fn ask_with_draft(
+    st: &AdminUiState,
+    id: &str,
+    owner: Owner,
+    now: DateTime<Utc>,
+    keys_dir: &FsPath,
+) -> Result<Result<AskWith, String>, Lost> {
+    st.inner
+        .drafts
+        .with(id, owner, now, |c| match c.key.as_ref().map(|k| &k.source) {
+            Some(KeySource::Known(r)) => Ok(AskWith::Known(r.row_id)),
+            Some(KeySource::New { .. }) => c.new_key_session(keys_dir).map(AskWith::New),
+            None => Err("Оберіть ключ касира.".to_string()),
+        })
+}
+
+async fn in_gateway(st: &AdminUiState, fiscal_number: &str) -> Result<bool, String> {
+    fiscal_number_config::get(&st.inner.main, fiscal_number)
+        .await
+        .map(|row| row.is_some())
+        .map_err(|e| {
+            tracing::error!(target: "prro::admin_ui", error = %e, "fiscal_number_config");
+            READ_FAILED.to_string()
+        })
+}
+
+// ───────────────────────────── the pages ─────────────────────────────
+
+const STEPS: [(u8, &str, &str); 3] = [
+    (1, "/nova-kasa/klyuch", "Ключ"),
+    (2, "/nova-kasa/kasa", "Каса"),
+    (3, "/nova-kasa/perevirka", "Перевірка"),
+];
+
+/// The step bar: the current step marked, the others the draft already reaches linked.
+fn step_bar(current: u8, id: Option<&str>, reach: u8) -> String {
+    let mut out = String::from("<ol class=\"flow-steps\" aria-label=\"Кроки\">");
+    for (n, path, caption) in STEPS {
+        let label = format!("<b>{n}</b> {caption}");
+        match id {
+            _ if n == current => out.push_str(&format!(
+                "<li class=\"on\" aria-current=\"step\"><span>{label}</span></li>"
+            )),
+            Some(id) if n <= reach => out.push_str(&format!(
+                "<li class=\"done\"><a href=\"{path}?d={}\">{label}</a></li>",
+                esc(id)
+            )),
+            _ => out.push_str(&format!("<li><span>{label}</span></li>")),
+        }
+    }
+    out.push_str("</ol>");
+    out
+}
+
+fn head(current: u8, id: Option<&str>, reach: u8) -> String {
+    format!("<h1>Нова каса</h1>{}", step_bar(current, id, reach))
+}
+
+fn hidden_fields(sess: &Session, id: &str) -> String {
+    format!(
+        "<input type=\"hidden\" name=\"csrf\" value=\"{}\"><input type=\"hidden\" name=\"d\" \
+         value=\"{}\">",
+        esc(&sess.csrf),
+        esc(id)
+    )
+}
+
+fn to_step(step: u8, id: &str) -> Response {
+    let path = STEPS
+        .iter()
+        .find(|(n, _, _)| *n == step)
+        .map_or("/nova-kasa", |(_, p, _)| *p);
+    Redirect::to(&format!("{path}?d={id}")).into_response()
+}
+
+fn draft_id(v: Option<&str>) -> Option<String> {
+    v.map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_string)
+}
+
+async fn flow_page(
+    st: &AdminUiState,
+    sess: &Session,
+    title: &str,
+    body: &str,
+    status: StatusCode,
+) -> Response {
+    let mut resp = signed_in_page_in(
+        st,
+        sess,
+        Section::NewRegister,
+        title,
+        false,
+        &format!("<div class=\"flow\">{body}</div>"),
+    )
+    .await;
+    if status != StatusCode::OK && resp.status() == StatusCode::OK {
+        *resp.status_mut() = status;
+    }
+    resp
+}
+
+async fn lost(st: &AdminUiState, sess: &Session) -> Response {
+    let body = format!(
+        "<h1>Нова каса</h1>{}<p><a class=\"btn\" href=\"/nova-kasa\">Почати спочатку</a></p>",
+        notice(LOST, Tone::Bad)
+    );
+    flow_page(st, sess, "Нова каса", &body, StatusCode::GONE).await
+}
+
+async fn load(st: &AdminUiState, sess: &Session, id: &str) -> Result<View, Response> {
+    match st
+        .inner
+        .drafts
+        .with(id, Owner::of(sess), now(st), |c| c.view())
+    {
+        Ok(v) => Ok(v),
+        Err(Lost) => Err(lost(st, sess).await),
+    }
+}
+
+// The fields a page may come back for, and their names in a sentence.
+const F_KEY: &str = "key_file";
+const F_PASSWORD: &str = "password";
+const F_MODE: &str = "fiscal_mode";
+const F_FN: &str = "fn";
+const F_TAX: &str = "tax_number";
+const F_NAME: &str = "cashier_name";
+const F_INN: &str = "cashier_inn";
+
+fn field_name(field: &str) -> &'static str {
+    match field {
+        F_KEY => "файл ключа (або шлях до нього)",
+        F_PASSWORD => "пароль до ключа",
+        F_MODE => "режим каси",
+        F_FN => "фіскальний номер каси",
+        F_TAX => "податковий номер платника",
+        F_NAME => "ім'я касира",
+        F_INN => "податковий номер касира",
+        _ => "поле",
+    }
+}
+
+/// "Не заповнено: …" — the missing fields by name.
+fn missing_sentence(missing: &[&str]) -> String {
+    let names: Vec<&str> = missing.iter().map(|f| field_name(f)).collect();
+    format!(
+        "Не заповнено: {}. Ці поля позначено на сторінці.",
+        names.join(", ")
+    )
+}
+
+/// The marks of a field the page came back for: its wrapper's class and the input's attribute.
+fn mark(missing: &[&str], field: &str) -> (&'static str, &'static str) {
+    if missing.contains(&field) {
+        (" missing", " aria-invalid=\"true\"")
+    } else {
+        ("", "")
+    }
+}
+
+fn checked(on: bool) -> &'static str {
+    if on {
+        " checked"
+    } else {
+        ""
+    }
+}
+
+// ───────────────────────────── 1. Ключ ─────────────────────────────
+
+const PREPARATION: &str = "<details class=\"flow-prep\"><summary>Що має бути зроблено \
+    заздалегідь</summary><ol class=\"flow-list\">\
+    <li>Касу зареєстровано в електронному кабінеті платника (форма № 1-ПРРО) — у неї є фіскальний \
+    номер із 10 цифр.</li>\
+    <li>Ключ касира зареєстровано для цієї каси (форма № 5-ПРРО).</li>\
+    <li>Після реєстрації дані в ДПС оновлюються 1–2 години: якщо касу чи ключ зареєстрували щойно, \
+    зачекайте — інакше ДПС ще не знатиме про них.</li></ol></details>";
+
+/// What the first screen's form had (put back after a refusal). Never the password or the file.
+struct KeyForm {
+    choice: String,
+    key_path: String,
+    mode: Option<FiscalMode>,
+}
+
+/// What the gateway's local checks find wrong — nothing when all is well. No network.
+fn problems(st: &AdminUiState, s: &AdminSettings) -> String {
+    let mut items: Vec<String> = Vec::new();
+    if let Some(check) = st.inner.clock_check.as_ref() {
+        let status = check.status();
+        if let Some(j) = status
+            .last
+            .as_ref()
+            .filter(|j| matches!(j.verdict, Verdict::Skewed))
+        {
+            items.push(format!(
+                "Годинник цього комп'ютера розходиться з годинником ДПС на {} с — виправте час: \
+                 ДПС не приймає документів із неправильним часом.",
+                (j.skew_ms.unsigned_abs() + 500) / 1000
+            ));
+        }
+        if status.consecutive_failures > 0 {
+            items.push(format!(
+                "Останні перевірки годинника за ДПС ({}) пройшли без відповіді — можливо, немає \
+                 зв'язку з ДПС.",
+                status.consecutive_failures
+            ));
+        }
+    }
+    let dps = &s.config.supervisor.dps;
+    for (mode, whose) in [
+        (FiscalMode::Prod, "фіскальних"),
+        (FiscalMode::Test, "тестових"),
+    ] {
+        if let Err(why) = super::gateway::register_address(
+            dps.endpoint.as_deref(),
+            dps.test_endpoint.as_deref(),
+            NEW_REGISTER,
+            mode,
+        ) {
+            items.push(format!("Адреса ДПС для {whose} кас: {why}."));
+        }
+    }
+    if s.config.supervisor.dps_command_url().is_none() {
+        items.push(
+            "Адресу командного API ДПС не задано (prro.toml, [supervisor.dps] command_url): \
+             «Завантажити дані з ДПС» не спрацює — дані каси доведеться ввести вручну."
+                .to_string(),
+        );
+    }
+    if items.is_empty() {
+        return String::new();
+    }
+    let list: String = items
+        .iter()
+        .map(|i| format!("<li>{}</li>", esc(i)))
+        .collect();
+    format!(
+        "<div class=\"banner warn flow-problems\" role=\"status\"><strong>Перевірка шлюзу \
+         знайшла:</strong><ul>{list}</ul></div>"
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn key_screen(
+    sess: &Session,
+    draft: Option<(&str, &View)>,
+    keys: &[KnownKey],
+    typed: &KeyForm,
+    refusal: Option<&str>,
+    missing: &[&str],
+    problems: &str,
+    old_form: Option<&str>,
+) -> String {
+    let id = draft.map(|(id, _)| id);
+    let reach = draft.map_or(1, |(_, v)| reachable(v));
+    let current = draft.and_then(|(_, v)| v.key.as_ref());
+    let mut out = head(1, id, reach);
+    out.push_str(PREPARATION);
+    if let Some(m) = refusal {
+        out.push_str(&notice(m, Tone::Bad));
+    }
+    let d_field = id
+        .map(|id| format!("<input type=\"hidden\" name=\"d\" value=\"{}\">", esc(id)))
+        .unwrap_or_default();
+    let selected = |v: &str| if typed.choice == v { " selected" } else { "" };
+    let mut options = String::new();
+    if let Some(k) = current {
+        options.push_str(&format!(
+            "<option value=\"{CURRENT_KEY}\"{}>Обраний раніше: {}</option>",
+            selected(CURRENT_KEY),
+            esc(&holder_words(&k.shown))
+        ));
+    }
+    for k in keys {
+        let v = k.id.to_string();
+        options.push_str(&format!(
+            "<option value=\"{v}\"{}>{} — каси {}</option>",
+            selected(&v),
+            esc(&k.name),
+            esc(&k.registers.join(", "))
+        ));
+    }
+    let choose = if options.is_empty() {
+        format!("<input type=\"hidden\" name=\"key\" value=\"{NEW_KEY}\">")
+    } else {
+        format!(
+            "<div class=\"field\"><label for=\"nk-key\">Ключ касира</label>\
+             <select id=\"nk-key\" name=\"key\">{options}<option value=\"{NEW_KEY}\"{}>Новий ключ — \
+             вказати файл нижче</option></select></div>",
+            selected(NEW_KEY)
+        )
+    };
+    let (key_c, key_i) = mark(missing, F_KEY);
+    let (pw_c, pw_i) = mark(missing, F_PASSWORD);
+    let (mode_c, mode_i) = mark(missing, F_MODE);
+    out.push_str(&format!(
+        "<form method=\"post\" action=\"/nova-kasa/klyuch\" enctype=\"multipart/form-data\" \
+         class=\"card flow-form\">\
+         <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">{d_field}{choose}\
+         <fieldset class=\"field{key_c}\"><legend>Файл нового ключа — одне з двох</legend>\
+         <div><label for=\"nk-file\">Файл ключа (JKS, PFX, ZS2 або Key-6, до {kib} КіБ)</label>\
+         <input id=\"nk-file\" name=\"key_file\" type=\"file\"{key_i}></div>\
+         <div><label for=\"nk-path\">або шлях до файлу ключа на цьому комп'ютері</label>\
+         <input id=\"nk-path\" name=\"key_path\" value=\"{path}\"{key_i}></div></fieldset>\
+         <div class=\"field{pw_c}\"><label for=\"nk-pw\">Пароль до ключа (для ключа зі списку не \
+         потрібен)</label>\
+         <input id=\"nk-pw\" name=\"password\" type=\"password\" autocomplete=\"off\"{pw_i}></div>\
+         <fieldset class=\"field{mode_c}\"><legend>Режим каси</legend>\
+         <label><input type=\"radio\" name=\"fiscal_mode\" value=\"test\"{t}{mode_i}> тестова — \
+         документи йдуть на демо-сервер ДПС</label>\
+         <label><input type=\"radio\" name=\"fiscal_mode\" value=\"prod\"{p}{mode_i}> фіскальна — \
+         справжня каса</label></fieldset>\
+         <div class=\"flow-actions\"><button type=\"submit\">Завантажити дані з ДПС</button>\
+         <button type=\"submit\" class=\"link\" name=\"vruchnu\" value=\"1\">Ввести дані каси \
+         вручну</button></div>\
+         <p class=\"small\">Шлюз відкриє ключ, покаже, кому його видано, і запитає в ДПС (лише \
+         читання), з якими касами цей ключ може працювати. Пароль до нового ключа шлюз триматиме \
+         лише в пам'яті, доки ви не додасте касу (щонайбільше {DRAFT_LIFETIME_MINUTES} хвилин), а \
+         файл ключа збереже в теці ключів шлюзу тільки тоді.</p></form>",
+        csrf = esc(&sess.csrf),
+        path = esc(&typed.key_path),
+        kib = MAX_KEY_BYTES / 1024,
+        t = checked(typed.mode == Some(FiscalMode::Test)),
+        p = checked(typed.mode == Some(FiscalMode::Prod)),
+    ));
+    out.push_str(problems);
+    if let Some(old) = old_form {
+        out.push_str(&format!(
+            "<details class=\"flow-old\" id=\"stara-forma\"><summary>Ввести все вручну (стара \
+             форма)</summary>{old}</details>"
+        ));
+    }
+    out
+}
+
+fn holder_words(k: &KeyShown) -> String {
+    if k.no_certificate {
+        return "ключ без сертифіката (його буде отримано в АЦСК)".to_string();
+    }
+    k.holder
+        .clone()
+        .unwrap_or_else(|| "власника в сертифікаті не названо".to_string())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn key_response(
+    st: &AdminUiState,
+    sess: &Session,
+    draft: Option<(&str, &View)>,
+    typed: &KeyForm,
+    refusal: Option<&str>,
+    missing: &[&str],
+    status: StatusCode,
+) -> Response {
+    let Some(s) = st.inner.settings.as_ref() else {
+        return Redirect::to("/nova-kasa").into_response();
+    };
+    let keys = match dps_fill::known_keys(&st.inner.secure).await {
+        Ok(k) => k,
+        Err(e) => return internal_error("operators", &e),
+    };
+    // The old flat form — on the entry page only, folded.
+    let old = draft.is_none().then(|| {
+        format!(
+            "{}{}",
+            register_form(sess, &Prefill::default()),
+            dps_fill::card(sess, &keys)
+        )
+    });
+    let body = key_screen(
+        sess,
+        draft,
+        &keys,
+        typed,
+        refusal,
+        missing,
+        &problems(st, s),
+        old.as_deref(),
+    );
+    flow_page(st, sess, "Нова каса — ключ", &body, status).await
+}
+
+/// `GET /nova-kasa` (through `settings::new_register_form`) — the entry page.
+pub(super) async fn start(st: &AdminUiState, sess: &Session) -> Response {
+    let typed = KeyForm {
+        choice: NEW_KEY.to_string(),
+        key_path: String::new(),
+        mode: None,
+    };
+    key_response(st, sess, None, &typed, None, &[], StatusCode::OK).await
+}
+
+/// `GET /nova-kasa/klyuch?d=…` — the key screen of a draft.
+pub(super) async fn key_page(
+    State(st): State<AdminUiState>,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let Some(sess) = session(&st, &headers) else {
+        return to_login();
+    };
+    let Some(id) = draft_id(q.get("d").map(String::as_str)) else {
+        return Redirect::to("/nova-kasa").into_response();
+    };
+    let view = match load(&st, &sess, &id).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let typed = KeyForm {
+        choice: if view.key.is_some() {
+            CURRENT_KEY
+        } else {
+            NEW_KEY
+        }
+        .to_string(),
+        key_path: String::new(),
+        mode: view.mode,
+    };
+    key_response(
+        &st,
+        &sess,
+        Some((id.as_str(), &view)),
+        &typed,
+        None,
+        &[],
+        StatusCode::OK,
+    )
+    .await
+}
+
+/// A refusal of the first screen, with what must be given again: the gateway keeps neither the
+/// password nor the file of a refused key.
+fn again(m: &str, retype: bool, uploaded: bool) -> String {
+    match (retype, uploaded) {
+        (true, true) => format!("{m} Файл ключа й пароль шлюз не зберігає — вкажіть їх ще раз."),
+        (true, false) => format!("{m} Пароль шлюз не зберігає — введіть його ще раз."),
+        (false, _) => m.to_string(),
+    }
+}
+
+/// `POST /nova-kasa/klyuch` (multipart) — open the key, then ask the tax service (or not, for
+/// «Ввести дані каси вручну»).
+pub(super) async fn key_post(
+    State(st): State<AdminUiState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if session(&st, &headers).is_none() {
+        return to_login();
+    }
+    let parsed = forms::boundary(&headers)
+        .ok_or("Форму надіслано в незрозумілому вигляді. Оновіть сторінку й спробуйте ще раз.")
+        .and_then(|b| forms::parse(&body, &b));
+    drop(body);
+    let form = match parsed {
+        Ok(m) => m,
+        // Without a readable form there is no CSRF token either: refused as forged.
+        Err(m) => return super::forbidden(m),
+    };
+    let (sess, s) = match post_guard(&st, &headers, form.text("csrf")).await {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
+    let owner = Owner::of(&sess);
+    let now = now(&st);
+    let id = draft_id(form.text("d"));
+    let prior = match id.as_deref() {
+        None => None,
+        Some(id) => match st.inner.drafts.with(id, owner, now, |c| c.view()) {
+            Ok(v) => Some(v),
+            Err(Lost) => return lost(&st, &sess).await,
+        },
+    };
+    let typed = KeyForm {
+        choice: form
+            .text("key")
+            .map(str::trim)
+            .filter(|c| !c.is_empty())
+            .unwrap_or(NEW_KEY)
+            .to_string(),
+        key_path: form.text("key_path").unwrap_or_default().trim().to_string(),
+        mode: form
+            .text("fiscal_mode")
+            .and_then(|m| FiscalMode::from_sql_str(m.trim())),
+    };
+    let manual = form.part("vruchnu").is_some();
+    let password: Zeroizing<Vec<u8>> = Zeroizing::new(
+        form.part("password")
+            .map(|p| p.data.to_vec())
+            .unwrap_or_default(),
+    );
+    let upload = form.part("key_file").filter(|p| {
+        p.filename.as_deref().is_some_and(|n| !n.trim().is_empty()) || !p.data.is_empty()
+    });
+    let draft = id.as_deref().zip(prior.as_ref());
+    macro_rules! refuse {
+        ($m:expr, $missing:expr) => {{
+            let m: &str = $m;
+            return key_response(
+                &st,
+                &sess,
+                draft,
+                &typed,
+                Some(m),
+                $missing,
+                StatusCode::BAD_REQUEST,
+            )
+            .await;
+        }};
+    }
+    let new_key = typed.choice == NEW_KEY;
+    let file_given = upload.is_some() || !typed.key_path.is_empty();
+    let retype = new_key && file_given;
+    let mut missing = Vec::new();
+    if new_key && !file_given {
+        missing.push(F_KEY);
+    }
+    if new_key && password.iter().all(|b| b.is_ascii_whitespace()) {
+        missing.push(F_PASSWORD);
+    }
+    if typed.mode.is_none() {
+        missing.push(F_MODE);
+    }
+    if !missing.is_empty() {
+        refuse!(
+            &again(&missing_sentence(&missing), retype, upload.is_some()),
+            &missing
+        );
+    }
+    if !new_key && file_given {
+        refuse!(
+            "Оберіть щось одне: ключ зі списку або файл нового ключа (тоді в списку — «Новий \
+             ключ»).",
+            &[F_KEY]
+        );
+    }
+    if upload.is_some() && !typed.key_path.is_empty() {
+        refuse!(
+            &again(
+                "Вкажіть щось одне: файл ключа або шлях до нього.",
+                retype,
+                true
+            ),
+            &[F_KEY]
+        );
+    }
+    let Some(mode) = typed.mode else {
+        refuse!(&missing_sentence(&[F_MODE]), &[F_MODE])
+    };
+
+    // The key, opened and checked — refused here, before anything else.
+    let opened: Result<(Option<ChosenKey>, Option<AskWith>), String> = if new_key {
+        open_new(&s.keys_dir, upload, &typed.key_path, password, now)
+            .map(|(k, session)| (Some(k), Some(AskWith::New(session))))
+    } else if typed.choice == CURRENT_KEY {
+        match prior.as_ref().and_then(|v| v.key.as_ref()) {
+            Some(k) => Ok((None, k.known.as_ref().map(|r| AskWith::Known(r.row_id)))),
+            None => Err("Оберіть ключ касира.".to_string()),
+        }
+    } else {
+        open_known(&st, s, &typed.choice, now)
+            .await
+            .map(|(k, row_id)| (Some(k), Some(AskWith::Known(row_id))))
+    };
+    let (chosen_key, ask_with) = match opened {
+        Ok(x) => x,
+        Err(m) => refuse!(&again(&m, retype, upload.is_some()), &[]),
+    };
+
+    let id = match id {
+        Some(id) => {
+            let stored = st.inner.drafts.with(&id, owner, now, move |c| {
+                c.mode = Some(mode);
+                if let Some(k) = chosen_key {
+                    c.key = Some(k);
+                }
+                c.listed = None;
+                c.register = None;
+            });
+            if stored.is_err() {
+                return lost(&st, &sess).await;
+            }
+            id
+        }
+        None => st.inner.drafts.create(
+            owner,
+            now,
+            Chosen {
+                mode: Some(mode),
+                key: chosen_key,
+                listed: None,
+                register: None,
+            },
+        ),
+    };
+
+    let listed = if manual {
+        Listed::Manual
+    } else {
+        let with = match ask_with {
+            Some(w) => Ok(w),
+            None => match ask_with_draft(&st, &id, owner, now, &s.keys_dir) {
+                Ok(w) => w,
+                Err(Lost) => return lost(&st, &sess).await,
+            },
+        };
+        match with {
+            Ok(w) => listed_of(ask(&st, s, w, mode).await),
+            Err(m) => Listed::Failed(AskFailure::Forbidden(m)),
+        }
+    };
+    if st
+        .inner
+        .drafts
+        .with(&id, owner, now, |c| c.listed = Some(listed))
+        .is_err()
+    {
+        return lost(&st, &sess).await;
+    }
+    to_step(2, &id)
+}
+
+// ───────────────────────────── 2. Каса ─────────────────────────────
+
+/// The line of what the key's certificate says.
+fn key_line(k: &KeyView) -> String {
+    if k.shown.no_certificate {
+        return "<p class=\"flow-key\">Ключ відкрито. Сертифіката в ньому немає — шлюз отримає його \
+                в АЦСК, коли ви додасте касу (потрібен інтернет).</p>"
+            .to_string();
+    }
+    let mut parts = vec![format!("<b>{}</b>", esc(&holder_words(&k.shown)))];
+    if let Some(t) = &k.shown.tax_number {
+        parts.push(format!(
+            "податковий номер <span class=\"mono\">{}</span>",
+            esc(t)
+        ));
+    }
+    if let Some(to) = k.shown.valid_to {
+        parts.push(format!("дійсний до {}", esc(&kyiv(to))));
+    }
+    format!("<p class=\"flow-key\">Ключ: {}</p>", parts.join(" · "))
+}
+
+/// The register fields typed on the second screen (or pre-filled).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct ManualForm {
+    fiscal_number: String,
+    tax_number: String,
+    vat_payer_inn: String,
+    org_name: String,
+    point_name: String,
+    org_address: String,
+}
+
+impl ManualForm {
+    /// A register typed before, else the tax number and the name the certificate gives.
+    fn prefilled(view: &View) -> Self {
+        if let Some(r) = view.register.as_ref().filter(|r| !r.from_dps) {
+            return Self {
+                fiscal_number: r.fiscal_number.clone(),
+                tax_number: r.tax_number.clone(),
+                vat_payer_inn: r.vat_payer_inn.clone(),
+                org_name: r.org_name.clone(),
+                point_name: r.point_name.clone(),
+                org_address: r.org_address.clone(),
+            };
+        }
+        let shown = view
+            .key
+            .as_ref()
+            .map(|k| &k.shown)
+            .filter(|s| !s.no_certificate);
+        Self {
+            tax_number: shown.and_then(|s| s.tax_number.clone()).unwrap_or_default(),
+            org_name: shown.and_then(|s| s.holder.clone()).unwrap_or_default(),
+            ..Self::default()
+        }
+    }
+
+    fn typed(form: &HashMap<String, String>) -> Self {
+        let field = |k: &str| form.get(k).map(|v| v.trim().to_string()).unwrap_or_default();
+        Self {
+            fiscal_number: field(F_FN),
+            tax_number: field(F_TAX),
+            vat_payer_inn: field("vat_payer_inn"),
+            org_name: field("org_name"),
+            point_name: field("point_name"),
+            org_address: field("org_address"),
+        }
+    }
+}
+
+fn place_of(r: &DpsRegister) -> String {
+    let parts: Vec<&str> = [r.point_name.as_deref(), r.address.as_deref()]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .collect();
+    if parts.is_empty() {
+        "точку не названо".to_string()
+    } else {
+        parts.join(" · ")
+    }
+}
+
+fn register_name(r: &DpsRegister) -> String {
+    r.name
+        .as_deref()
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+        .map(|n| format!(" · {}", esc(n)))
+        .unwrap_or_default()
+}
+
+fn choice_row(r: &DpsRegister) -> String {
+    format!(
+        "<label class=\"flow-choice\"><input type=\"radio\" name=\"fn\" value=\"{f}\">\
+         <span><b class=\"mono\">{f}</b>{name}<span class=\"small\">{place}</span>{flag}</span>\
+         </label>",
+        f = esc(&r.fiscal_number),
+        name = register_name(r),
+        place = esc(&place_of(r)),
+        flag = if r.testing == Some(true) {
+            format!(
+                "<span class=\"small\">{}</span>",
+                esc(dps_fill::TESTING_NOTE)
+            )
+        } else {
+            String::new()
+        },
+    )
+}
+
+fn added_row(r: &DpsRegister) -> String {
+    format!(
+        "<div class=\"flow-choice off\"><span><b class=\"mono\">{}</b>{}<span class=\"small\">{} \
+         · уже в цьому шлюзі</span></span></div>",
+        esc(&r.fiscal_number),
+        register_name(r),
+        esc(&place_of(r)),
+    )
+}
+
+/// Does `r` match the search (its fiscal number or address contains it, case aside)? An
+/// empty search matches all.
+fn matches_search(r: &DpsRegister, search: &str) -> bool {
+    let q = search.trim().to_lowercase();
+    q.is_empty()
+        || r.fiscal_number.contains(&q)
+        || r
+            .address
+            .as_deref()
+            .is_some_and(|a| a.to_lowercase().contains(&q))
+}
+
+fn failure_html(sess: &Session, id: &str, f: &AskFailure) -> String {
+    let (text, tone, retry) = match f {
+        AskFailure::Forbidden(why) => (
+            format!("Запитати ДПС з цим ключем не можна. {why}"),
+            Tone::Warn,
+            false,
+        ),
+        AskFailure::NoAnswer(why) => (
+            format!(
+                "Дані з ДПС не завантажено. {why} Можна запитати ще раз або ввести дані каси \
+                 вручну."
+            ),
+            Tone::Bad,
+            true,
+        ),
+        AskFailure::NoRegisters(said) => (
+            format!(
+                "ДПС відповіла, що для цього ключа кас немає{}. Найчастіше це означає, що ключ \
+                 касира ще не зареєстровано для каси (форма № 5-ПРРО) або заяву ще не опрацьовано: \
+                 дані в ДПС з'являються через 1–2 години після подання. Можна запитати ще раз \
+                 пізніше або ввести дані каси вручну.",
+                said.as_deref()
+                    .map(|s| format!(" («{}»)", s.trim()))
+                    .unwrap_or_default()
+            ),
+            Tone::Warn,
+            true,
+        ),
+    };
+    let mut out = notice(&text, tone);
+    if retry {
+        out.push_str(&format!(
+            "<form method=\"post\" action=\"/nova-kasa/kasa/z-dps\" class=\"flow-inline\">{}\
+             <button type=\"submit\" class=\"secondary\">Запитати ДПС ще раз</button></form>",
+            hidden_fields(sess, id)
+        ));
+    }
+    out
+}
+
+fn manual_html(
+    hidden: &str,
+    f: &ManualForm,
+    refusal: Option<&str>,
+    missing: &[&str],
+    primary: bool,
+) -> String {
+    let (fn_c, fn_i) = mark(missing, F_FN);
+    let (tn_c, tn_i) = mark(missing, F_TAX);
+    let form = format!(
+        "<form method=\"post\" action=\"/nova-kasa/kasa\" class=\"card flow-form\">{hidden}{heading}{note}\
+         <div class=\"field{fn_c}\"><label for=\"nk-fn\">Фіскальний номер каси (10 цифр)</label>\
+         <input id=\"nk-fn\" name=\"fn\" inputmode=\"numeric\" value=\"{fiscal}\"{fn_i}></div>\
+         <div class=\"field{tn_c}\"><label for=\"nk-tn\">Податковий номер платника (РНОКПП або \
+         ЄДРПОУ)</label>\
+         <input id=\"nk-tn\" name=\"tax_number\" inputmode=\"numeric\" value=\"{tax}\"{tn_i}>\
+         <div class=\"small\">Якщо сертифікат ключа називає податковий номер власника, його вже \
+         підставлено — так для ФОП; для юридичної особи впишіть код ЄДРПОУ.</div></div>\
+         <div class=\"field\"><label for=\"nk-org\">Назва платника</label>\
+         <input id=\"nk-org\" name=\"org_name\" value=\"{org}\"></div>\
+         <div class=\"field\"><label for=\"nk-vat\">ІПН платника ПДВ (12 цифр; порожньо — не \
+         платник ПДВ)</label>\
+         <input id=\"nk-vat\" name=\"vat_payer_inn\" inputmode=\"numeric\" value=\"{vat}\"></div>\
+         <div class=\"field\"><label for=\"nk-pt\">Назва точки</label>\
+         <input id=\"nk-pt\" name=\"point_name\" value=\"{point}\"></div>\
+         <div class=\"field\"><label for=\"nk-adr\">Адреса точки</label>\
+         <input id=\"nk-adr\" name=\"org_address\" value=\"{address}\"></div>\
+         <div class=\"flow-actions\"><button type=\"submit\"{class}>Далі</button></div></form>",
+        heading = if primary { "<h2>Дані каси</h2>" } else { "" },
+        note = refusal.map(|m| notice(m, Tone::Bad)).unwrap_or_default(),
+        fiscal = esc(&f.fiscal_number),
+        tax = esc(&f.tax_number),
+        org = esc(&f.org_name),
+        vat = esc(&f.vat_payer_inn),
+        point = esc(&f.point_name),
+        address = esc(&f.org_address),
+        class = if primary { "" } else { " class=\"secondary\"" },
+    );
+    if primary {
+        form
+    } else {
+        format!(
+            "<details class=\"flow-more\"{}><summary>Ввести дані каси вручну</summary>{form}\
+             </details>",
+            if refusal.is_some() { " open" } else { "" }
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn register_screen(
+    sess: &Session,
+    id: &str,
+    view: &View,
+    in_gateway: &[String],
+    search: &str,
+    top: Option<&str>,
+    manual: Option<(&ManualForm, &str, &[&str])>,
+) -> String {
+    let mut out = head(2, Some(id), reachable(view));
+    if let Some(k) = &view.key {
+        out.push_str(&key_line(k));
+    }
+    if let Some(m) = top {
+        out.push_str(&notice(m, Tone::Bad));
+    }
+    let hidden = hidden_fields(sess, id);
+    let mut manual_primary = true;
+    match view.listed.as_ref().unwrap_or(&Listed::Manual) {
+        Listed::Registers(list) => {
+            let (added, offered): (Vec<&DpsRegister>, Vec<&DpsRegister>) = list
+                .iter()
+                .filter(|r| !r.closed)
+                .partition(|r| in_gateway.contains(&r.fiscal_number));
+            if offered.is_empty() && added.is_empty() {
+                out.push_str(&failure_html(sess, id, &AskFailure::NoRegisters(None)));
+            } else {
+                if offered.len() + added.len() > SEARCH_FROM_ROWS {
+                    out.push_str(&format!(
+                        "<form method=\"get\" action=\"/nova-kasa/kasa\" class=\"flow-search\">\
+                         <input type=\"hidden\" name=\"d\" value=\"{}\"><div><label \
+                         for=\"nk-q\">Пошук за номером або адресою</label><input id=\"nk-q\" \
+                         name=\"q\" value=\"{}\"></div><button type=\"submit\" \
+                         class=\"secondary\">Знайти</button></form>",
+                        esc(id),
+                        esc(search)
+                    ));
+                }
+                if offered.is_empty() {
+                    out.push_str(&notice(
+                        "Усі відкриті каси цього ключа вже є в цьому шлюзі. Нову касу можна ввести \
+                         вручну нижче.",
+                        Tone::Info,
+                    ));
+                } else {
+                    manual_primary = false;
+                    let rows: String = offered
+                        .iter()
+                        .filter(|r| matches_search(r, search))
+                        .map(|r| choice_row(r))
+                        .collect();
+                    let rows = if rows.is_empty() {
+                        "<p class=\"empty\">За цим пошуком кас не знайдено.</p>".to_string()
+                    } else {
+                        format!("<div class=\"flow-choices\">{rows}</div>")
+                    };
+                    out.push_str(&format!(
+                        "<form method=\"post\" action=\"/nova-kasa/kasa/obraty\" class=\"card \
+                         flow-form\">{hidden}<h2>Каси цього ключа в ДПС</h2>{rows}\
+                         <div class=\"flow-actions\"><button type=\"submit\">Далі</button></div>\
+                         <p class=\"small\">Це довідник фіскального сервера ДПС. Коли ви оберете \
+                         касу, шлюз запитає його ще раз.</p></form>"
+                    ));
+                }
+                let added_rows: String = added
+                    .iter()
+                    .filter(|r| matches_search(r, search))
+                    .map(|r| added_row(r))
+                    .collect();
+                if !added_rows.is_empty() {
+                    out.push_str(&format!(
+                        "<div class=\"card\"><h3>Вже додані</h3><div \
+                         class=\"flow-choices\">{added_rows}</div></div>"
+                    ));
+                }
+            }
+        }
+        Listed::Failed(f) => out.push_str(&failure_html(sess, id, f)),
+        Listed::Manual => {}
+    }
+    let prefill = ManualForm::prefilled(view);
+    let (form, refusal, missing) = match manual {
+        Some((f, r, m)) => (f, Some(r), m),
+        None => (&prefill, None, &[][..]),
+    };
+    out.push_str(&manual_html(&hidden, form, refusal, missing, manual_primary));
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn register_response(
+    st: &AdminUiState,
+    sess: &Session,
+    id: &str,
+    view: &View,
+    search: &str,
+    top: Option<&str>,
+    manual: Option<(&ManualForm, &str, &[&str])>,
+    status: StatusCode,
+) -> Response {
+    let in_gateway: Vec<String> = match fiscal_number_config::list_all(&st.inner.main).await {
+        Ok(rows) => rows.into_iter().map(|r| r.fiscal_number).collect(),
+        Err(e) => return internal_error("fiscal_number_config", &e),
+    };
+    let body = register_screen(sess, id, view, &in_gateway, search, top, manual);
+    flow_page(st, sess, "Нова каса — каса", &body, status).await
+}
+
+/// `GET /nova-kasa/kasa?d=…[&q=…]`.
+pub(super) async fn register_page(
+    State(st): State<AdminUiState>,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let Some(sess) = session(&st, &headers) else {
+        return to_login();
+    };
+    let Some(id) = draft_id(q.get("d").map(String::as_str)) else {
+        return Redirect::to("/nova-kasa").into_response();
+    };
+    let view = match load(&st, &sess, &id).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    if reachable(&view) < 2 {
+        return to_step(reachable(&view), &id);
+    }
+    let search = q.get("q").map(String::as_str).unwrap_or_default();
+    register_response(&st, &sess, &id, &view, search, None, None, StatusCode::OK).await
+}
+
+/// A POST of the second or third screen: the session, its token, the settings, the draft.
+async fn posted<'a>(
+    st: &'a AdminUiState,
+    headers: &HeaderMap,
+    form: &HashMap<String, String>,
+) -> Result<(Session, &'a AdminSettings, String, View), Response> {
+    let (sess, s) = post_guard(st, headers, form.get("csrf").map(String::as_str)).await?;
+    let Some(id) = draft_id(form.get("d").map(String::as_str)) else {
+        return Err(lost(st, &sess).await);
+    };
+    let view = load(st, &sess, &id).await?;
+    Ok((sess, s, id, view))
+}
+
+/// `POST /nova-kasa/kasa/z-dps` — ask the tax service again.
+pub(super) async fn ask_again_post(
+    State(st): State<AdminUiState>,
+    headers: HeaderMap,
+    Form(form): FormMap,
+) -> Response {
+    let (sess, s, id, view) = match posted(&st, &headers, &form).await {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
+    let (Some(mode), 2..) = (view.mode, reachable(&view)) else {
+        return to_step(reachable(&view), &id);
+    };
+    let owner = Owner::of(&sess);
+    let now = now(&st);
+    let listed = match ask_with_draft(&st, &id, owner, now, &s.keys_dir) {
+        Err(Lost) => return lost(&st, &sess).await,
+        Ok(Err(m)) => Listed::Failed(AskFailure::Forbidden(m)),
+        Ok(Ok(w)) => listed_of(ask(&st, s, w, mode).await),
+    };
+    if st
+        .inner
+        .drafts
+        .with(&id, owner, now, |c| c.listed = Some(listed))
+        .is_err()
+    {
+        return lost(&st, &sess).await;
+    }
+    to_step(2, &id)
+}
+
+/// `POST /nova-kasa/kasa/obraty` — one of the listed registers: asked again (what the browser
+/// sends back is not the tax service's word), then kept in the draft.
+pub(super) async fn pick_post(
+    State(st): State<AdminUiState>,
+    headers: HeaderMap,
+    Form(form): FormMap,
+) -> Response {
+    let (sess, s, id, view) = match posted(&st, &headers, &form).await {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
+    let (Some(mode), 2..) = (view.mode, reachable(&view)) else {
+        return to_step(reachable(&view), &id);
+    };
+    let owner = Owner::of(&sess);
+    let now = now(&st);
+    let fiscal_number = form
+        .get(F_FN)
+        .map(|f| f.trim().to_string())
+        .unwrap_or_default();
+    let picked: Result<ChosenRegister, String> = async {
+        if fiscal_number.is_empty() {
+            return Err("Оберіть касу зі списку — або введіть її дані вручну.".to_string());
+        }
+        let with = match ask_with_draft(&st, &id, owner, now, &s.keys_dir) {
+            Ok(w) => w?,
+            Err(Lost) => return Err(LOST.to_string()),
+        };
+        let list = ask(&st, s, with, mode).await.map_err(|f| match f {
+            AskFailure::Forbidden(m) | AskFailure::NoAnswer(m) => m,
+            AskFailure::NoRegisters(_) => "ДПС тепер не називає жодної каси для цього ключа.".to_string(),
+        })?;
+        let register = list
+            .into_iter()
+            .find(|r| r.fiscal_number == fiscal_number)
+            .ok_or_else(|| format!("Каси {fiscal_number} немає серед кас цього ключа в ДПС."))?;
+        if register.closed {
+            return Err(format!("Каса {fiscal_number} у ДПС закрита."));
+        }
+        if in_gateway(&st, &fiscal_number).await? {
+            return Err(format!("Каса {fiscal_number} уже є в шлюзі."));
+        }
+        Ok(ChosenRegister::picked(register))
+    }
+    .await;
+    match picked {
+        Ok(register) => {
+            if st
+                .inner
+                .drafts
+                .with(&id, owner, now, |c| c.register = Some(register))
+                .is_err()
+            {
+                return lost(&st, &sess).await;
+            }
+            to_step(3, &id)
+        }
+        Err(m) => {
+            register_response(
+                &st,
+                &sess,
+                &id,
+                &view,
+                "",
+                Some(m.as_str()),
+                None,
+                StatusCode::BAD_REQUEST,
+            )
+            .await
+        }
+    }
+}
+
+/// Ten digits — `add-fn`'s own rule, said on this screen already.
+fn is_fiscal_number(v: &str) -> bool {
+    v.len() == 10 && v.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// `POST /nova-kasa/kasa` — the register typed in.
+pub(super) async fn manual_post(
+    State(st): State<AdminUiState>,
+    headers: HeaderMap,
+    Form(form): FormMap,
+) -> Response {
+    let (sess, _s, id, view) = match posted(&st, &headers, &form).await {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
+    if reachable(&view) < 2 {
+        return to_step(reachable(&view), &id);
+    }
+    let typed = ManualForm::typed(&form);
+    let mut missing = Vec::new();
+    if typed.fiscal_number.is_empty() {
+        missing.push(F_FN);
+    }
+    if typed.tax_number.is_empty() {
+        missing.push(F_TAX);
+    }
+    let refusal: Option<(String, Vec<&str>)> = if !missing.is_empty() {
+        Some((missing_sentence(&missing), missing))
+    } else if !is_fiscal_number(&typed.fiscal_number) {
+        Some(("Фіскальний номер — рівно 10 цифр.".to_string(), vec![F_FN]))
+    } else {
+        match in_gateway(&st, &typed.fiscal_number).await {
+            Ok(true) => Some((
+                format!("Каса {} уже є в шлюзі.", typed.fiscal_number),
+                vec![F_FN],
+            )),
+            Ok(false) => None,
+            Err(m) => Some((m, Vec::new())),
+        }
+    };
+    if let Some((m, fields)) = refusal {
+        return register_response(
+            &st,
+            &sess,
+            &id,
+            &view,
+            "",
+            None,
+            Some((&typed, m.as_str(), fields.as_slice())),
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+    }
+    let register = ChosenRegister {
+        fiscal_number: typed.fiscal_number,
+        tax_number: typed.tax_number,
+        vat_payer_inn: typed.vat_payer_inn,
+        org_name: typed.org_name,
+        point_name: typed.point_name,
+        org_address: typed.org_address,
+        from_dps: false,
+        dps_testing: None,
+    };
+    if st
+        .inner
+        .drafts
+        .with(&id, Owner::of(&sess), now(&st), |c| {
+            c.register = Some(register)
+        })
+        .is_err()
+    {
+        return lost(&st, &sess).await;
+    }
+    to_step(3, &id)
+}
+
+// ───────────────────────────── 3. Перевірка ─────────────────────────────
+
+/// What the review's form had (put back after a refusal).
+#[derive(Clone, Debug, Default)]
+struct ReviewForm {
+    mode: Option<FiscalMode>,
+    cashier_name: String,
+    cashier_inn: String,
+    offline: bool,
+    min: String,
+    max: String,
+}
+
+impl ReviewForm {
+    fn typed(form: &HashMap<String, String>) -> Self {
+        let field = |k: &str| form.get(k).map(|v| v.trim().to_string()).unwrap_or_default();
+        Self {
+            mode: form
+                .get(F_MODE)
+                .and_then(|m| FiscalMode::from_sql_str(m.trim())),
+            cashier_name: field(F_NAME),
+            cashier_inn: field(F_INN),
+            offline: form.contains_key("offline_enabled"),
+            min: field("min_offline_codes"),
+            max: field("max_offline_codes"),
+        }
+    }
+}
+
+fn dash(v: &str) -> String {
+    if v.trim().is_empty() {
+        "—".to_string()
+    } else {
+        esc(v)
+    }
+}
+
+/// The cashier's tax number as the key gives it: a known cashier's, else the certificate's.
+fn key_tax_number(k: &KeyView) -> Option<String> {
+    match &k.known {
+        Some(r) => Some(r.operator_id.clone()),
+        None => k.shown.tax_number.clone(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn review_screen(
+    sess: &Session,
+    id: &str,
+    view: &View,
+    key: &KeyView,
+    reg: &ChosenRegister,
+    typed: Option<&ReviewForm>,
+    refusal: Option<&str>,
+    missing: &[&str],
+    now: DateTime<Utc>,
+) -> String {
+    let mut out = head(3, Some(id), reachable(view));
+    if let Some(m) = refusal {
+        out.push_str(&notice(m, Tone::Bad));
+    }
+    let vat = if reg.vat_payer_inn.trim().is_empty() {
+        "не платник ПДВ".to_string()
+    } else {
+        format!(
+            "ІПН платника ПДВ <span class=\"mono\">{}</span>",
+            esc(&reg.vat_payer_inn)
+        )
+    };
+    out.push_str(&format!(
+        "<div class=\"card\"><h2>Каса</h2><dl>\
+         <dt>Фіскальний номер</dt><dd class=\"mono\">{f}</dd>\
+         <dt>Платник</dt><dd>{org}<div class=\"small\">податковий номер <span \
+         class=\"mono\">{tax}</span> · {vat}</div></dd>\
+         <dt>Точка</dt><dd>{point}</dd><dt>Адреса</dt><dd>{address}</dd>\
+         <dt>Дані каси</dt><dd>{source}</dd></dl>\
+         <p class=\"small\"><a href=\"/nova-kasa/kasa?d={d}\">Змінити касу</a></p></div>",
+        f = esc(&reg.fiscal_number),
+        org = dash(&reg.org_name),
+        tax = dash(&reg.tax_number),
+        point = dash(&reg.point_name),
+        address = dash(&reg.org_address),
+        source = if reg.from_dps {
+            "з довідника ДПС"
+        } else {
+            "введено вручну"
+        },
+        d = esc(id),
+    ));
+    let mode = match typed {
+        Some(t) => t.mode,
+        None => reg.preselected_mode().or(view.mode),
+    };
+    let mode_line = if reg.from_dps && typed.is_none() {
+        match reg.dps_testing {
+            Some(true) => "Режим «тестова» обрано за позначкою ДПС (Testing) — за потреби змініть.",
+            Some(false) => "Режим «фіскальна» обрано за позначкою ДПС — за потреби змініть.",
+            None => "ДПС не позначила режим каси — залишено обраний на першому кроці.",
+        }
+    } else {
+        ""
+    };
+    let mode_line = if mode_line.is_empty() {
+        String::new()
+    } else {
+        format!("<p class=\"small\">{}</p>", esc(mode_line))
+    };
+    let name = match typed {
+        Some(t) => t.cashier_name.clone(),
+        None => key
+            .known
+            .as_ref()
+            .map(|k| k.name.clone())
+            .or_else(|| key.shown.holder.clone())
+            .unwrap_or_default(),
+    };
+    let key_dd = if key.shown.no_certificate {
+        "<dd>сертифікат буде отримано в АЦСК під час додавання</dd>".to_string()
+    } else {
+        format!(
+            "<dd>{}{}</dd>",
+            esc(&holder_words(&key.shown)),
+            key_badge(key.shown.valid_to, now)
+        )
+    };
+    let (inn_dl, inn_input) = match key_tax_number(key) {
+        Some(t) => (
+            format!(
+                "<dt>Податковий номер касира</dt><dd class=\"mono\">{}</dd>",
+                esc(&t)
+            ),
+            String::new(),
+        ),
+        None => {
+            let (c, i) = mark(missing, F_INN);
+            (
+                String::new(),
+                format!(
+                    "<div class=\"field{c}\"><label for=\"nk-inn\">Податковий номер касира \
+                     (РНОКПП)</label><input id=\"nk-inn\" name=\"cashier_inn\" \
+                     inputmode=\"numeric\" value=\"{}\"{i}><div class=\"small\">Сертифікат ключа \
+                     його не називає — впишіть номер власника ключа.</div></div>",
+                    esc(typed.map(|t| t.cashier_inn.as_str()).unwrap_or_default())
+                ),
+            )
+        }
+    };
+    let (mode_c, mode_i) = mark(missing, F_MODE);
+    let (name_c, name_i) = mark(missing, F_NAME);
+    let offline = typed.is_none_or(|t| t.offline);
+    let (min, max) = typed
+        .map(|t| (t.min.clone(), t.max.clone()))
+        .unwrap_or_else(|| ("0".to_string(), "0".to_string()));
+    out.push_str(&format!(
+        "<form method=\"post\" action=\"/nova-kasa/perevirka\" class=\"card flow-form\">{hidden}\
+         <fieldset class=\"field{mode_c}\"><legend>Режим каси</legend>\
+         <label><input type=\"radio\" name=\"fiscal_mode\" value=\"test\"{t}{mode_i}> тестова — \
+         демо-сервер ДПС</label>\
+         <label><input type=\"radio\" name=\"fiscal_mode\" value=\"prod\"{p}{mode_i}> \
+         фіскальна</label></fieldset>{mode_line}\
+         <h2>Касир</h2><dl><dt>Ключ</dt>{key_dd}{inn_dl}</dl>\
+         <div class=\"field{name_c}\"><label for=\"nk-name\">Ім'я касира — так його показуватиме \
+         адмінка</label><input id=\"nk-name\" name=\"cashier_name\" value=\"{name}\"{name_i}></div>\
+         {inn_input}\
+         <details class=\"flow-more\"><summary>Додатково</summary><div class=\"flow-form\">\
+         <label><input type=\"checkbox\" name=\"offline_enabled\" value=\"1\"{off}> Каса може \
+         працювати офлайн</label>\
+         <div class=\"field\"><label for=\"nk-min\">Мінімум вільних офлайн-кодів (0 — як у \
+         шлюзі)</label><input id=\"nk-min\" name=\"min_offline_codes\" inputmode=\"numeric\" \
+         value=\"{min}\"></div>\
+         <div class=\"field\"><label for=\"nk-max\">Скільки кодів просити (0 — як у шлюзі)</label>\
+         <input id=\"nk-max\" name=\"max_offline_codes\" inputmode=\"numeric\" value=\"{max}\">\
+         </div></div></details>\
+         <div class=\"flow-actions\"><button type=\"submit\">Додати касу</button></div>\
+         <p class=\"small\">Касу буде додано так само, як командою prro admin add-fn, а касира — \
+         як prro admin add-operator.</p></form>",
+        hidden = hidden_fields(sess, id),
+        t = checked(mode == Some(FiscalMode::Test)),
+        p = checked(mode == Some(FiscalMode::Prod)),
+        name = esc(&name),
+        off = checked(offline),
+        min = esc(&min),
+        max = esc(&max),
+    ));
+    out
+}
+
+const TITLE_REVIEW: &str = "Нова каса — перевірка";
+
+/// `GET /nova-kasa/perevirka?d=…`.
+pub(super) async fn review_page(
+    State(st): State<AdminUiState>,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let Some(sess) = session(&st, &headers) else {
+        return to_login();
+    };
+    let Some(id) = draft_id(q.get("d").map(String::as_str)) else {
+        return Redirect::to("/nova-kasa").into_response();
+    };
+    let view = match load(&st, &sess, &id).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let (Some(key), Some(reg), 3) = (view.key.as_ref(), view.register.as_ref(), reachable(&view))
+    else {
+        return to_step(reachable(&view), &id);
+    };
+    let body = review_screen(&sess, &id, &view, key, reg, None, None, &[], now(&st));
+    flow_page(&st, &sess, TITLE_REVIEW, &body, StatusCode::OK).await
+}
+
+/// `POST /nova-kasa/perevirka` — «Додати касу»: the register by `add-fn`'s function, then its
+/// cashier by `add-operator`'s.
+pub(super) async fn add_post(
+    State(st): State<AdminUiState>,
+    headers: HeaderMap,
+    Form(form): FormMap,
+) -> Response {
+    let (sess, s) = match post_guard(&st, &headers, form.get("csrf").map(String::as_str)).await {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
+    let owner = Owner::of(&sess);
+    let now = now(&st);
+    let Some(id) = draft_id(form.get("d").map(String::as_str)) else {
+        return lost(&st, &sess).await;
+    };
+    // Out of the store while the register is added: dropped on completion, put back when
+    // nothing was added.
+    let mut taken = match st.inner.drafts.take(&id, owner, now) {
+        Ok(t) => t,
+        Err(Lost) => return lost(&st, &sess).await,
+    };
+    let view = taken.chosen.view();
+    let reach = reachable(&view);
+    let (Some(key), Some(reg), 3) = (view.key.clone(), view.register.clone(), reach) else {
+        st.inner.drafts.put_back(taken, now);
+        return to_step(reach, &id);
+    };
+    let typed = ReviewForm::typed(&form);
+    macro_rules! refuse {
+        ($m:expr, $missing:expr) => {{
+            let m: &str = $m;
+            st.inner.drafts.put_back(taken, now);
+            let body = review_screen(
+                &sess,
+                &id,
+                &view,
+                &key,
+                &reg,
+                Some(&typed),
+                Some(m),
+                $missing,
+                now,
+            );
+            return flow_page(&st, &sess, TITLE_REVIEW, &body, StatusCode::BAD_REQUEST).await;
+        }};
+    }
+
+    // What must be there — said before anything is added.
+    let cashier_inn = key_tax_number(&key).unwrap_or_else(|| typed.cashier_inn.clone());
+    let mut missing = Vec::new();
+    if typed.mode.is_none() {
+        missing.push(F_MODE);
+    }
+    if typed.cashier_name.is_empty() {
+        missing.push(F_NAME);
+    }
+    if cashier_inn.is_empty() {
+        missing.push(F_INN);
+    }
+    if !missing.is_empty() {
+        refuse!(&missing_sentence(&missing), &missing);
+    }
+    let get = |k: &str| form.get(k).map(String::as_str);
+    let min = match forms::int(get("min_offline_codes"), "Мінімум вільних офлайн-кодів") {
+        Ok(v) => v.unwrap_or(0),
+        Err(m) => refuse!(&m, &[]),
+    };
+    let max = match forms::int(get("max_offline_codes"), "Скільки кодів просити") {
+        Ok(v) => v.unwrap_or(0),
+        Err(m) => refuse!(&m, &[]),
+    };
+    let text = |v: &str| Some(v.trim().to_string()).filter(|v| !v.is_empty());
+    let args = AddFnArgs {
+        fiscal_number: reg.fiscal_number.clone(),
+        tax_number: reg.tax_number.clone(),
+        fiscal_mode: typed
+            .mode
+            .map(|m| m.as_str().to_string())
+            .unwrap_or_default(),
+        vat_payer_inn: text(&reg.vat_payer_inn),
+        org_name: text(&reg.org_name),
+        point_name: text(&reg.point_name),
+        org_address: text(&reg.org_address),
+        no_offline: !typed.offline,
+        national_check: false,
+        tsp: false,
+        min_offline_codes: min,
+        max_offline_codes: max,
+    };
+    let new = match args.into_new_fn_config() {
+        Ok(n) => n,
+        Err(e) => refuse!(&cfg_error_text(&e), &[]),
+    };
+
+    // A known key's file and stored password, looked up again — before anything is added.
+    let known: Option<(String, Zeroizing<Vec<u8>>)> = match &key.known {
+        None => None,
+        Some(k) => {
+            let keys = match dps_fill::known_keys(&st.inner.secure).await {
+                Ok(keys) => keys,
+                Err(e) => {
+                    st.inner.drafts.put_back(taken, now);
+                    return internal_error("operators", &e);
+                }
+            };
+            let Some(found) = keys.into_iter().find(|x| x.id == k.row_id) else {
+                refuse!("Цього ключа в шлюзі вже немає — оберіть ключ ще раз.", &[])
+            };
+            match Coding::decode(&found.key_pass_enc) {
+                Ok(password) => Some((found.key_path, password)),
+                Err(_) => refuse!(
+                    "Ключ касира не відкрився — подробиці в журналі служби. Оберіть ключ ще раз.",
+                    &[]
+                ),
+            }
+        }
+    };
+
+    let changing = match begin_change(&st, s).await {
+        Ok(c) => c,
+        Err(m) => refuse!(&m, &[]),
+    };
+    // An uploaded key goes into the keys folder first: refused there, nothing is added.
+    let saving = taken
+        .chosen
+        .upload()
+        .map(|(name, data)| save_upload(&s.keys_dir, name, data));
+    let saved: Option<PathBuf> = match saving {
+        None => None,
+        Some(Ok(path)) => Some(path),
+        Some(Err(m)) => {
+            drop(changing);
+            refuse!(&m, &[])
+        }
+    };
+    let typed_path = taken.chosen.typed_path();
+    let key_path = match (&saved, &known, typed_path) {
+        (Some(p), _, _) => p.display().to_string(),
+        (None, Some((p, _)), _) => p.clone(),
+        (None, None, Some(p)) => p,
+        (None, None, None) => {
+            drop(changing);
+            refuse!("Ключ не обрано — поверніться до кроку «Ключ».", &[])
+        }
+    };
+    if let Err(e) = cfg::add_fn_by(&st.inner.main, &st.inner.secure, &new, Some(AUDIT_ACTOR)).await
+    {
+        if let Some(p) = &saved {
+            let _ = std::fs::remove_file(p);
+        }
+        drop(changing);
+        refuse!(&cfg_error_text(&e), &[]);
+    }
+
+    // The register is in the gateway: the draft is done with (wiped when dropped).
+    let password = match (known, taken.chosen.take_password()) {
+        (Some((_, p)), _) | (None, Some(p)) => p,
+        (None, None) => Zeroizing::new(Vec::new()),
+    };
+    drop(taken);
+    // The certificate the CA would be asked for is kept beside the key: if it is not there
+    // yet and the cashier is not registered, a fetched one goes with the upload.
+    let cer_before = saved
+        .as_ref()
+        .and_then(|k| key_file::certificate_path(k))
+        .filter(|c| !c.exists());
+    let result = register_operator(
+        &st.inner.main,
+        &st.inner.secure,
+        s.provider.as_ref(),
+        s.loader.as_ref(),
+        AddOperatorInput {
+            operator_id: cashier_inn.clone(),
+            name: typed.cashier_name.clone(),
+            key_path,
+            fiscal_number: new.fiscal_number.clone(),
+            password,
+        },
+        now,
+        Some(AUDIT_ACTOR),
+    )
+    .await;
+    if result.is_err() {
+        if let Some(path) = &saved {
+            let _ = std::fs::remove_file(path);
+            if let Some(cer) = &cer_before {
+                let _ = std::fs::remove_file(cer);
+            }
+        }
+    }
+    drop(changing);
+    let added = Added {
+        register: &reg,
+        mode: new.fiscal_mode,
+        cashier_name: &typed.cashier_name,
+        cashier_inn: &cashier_inn,
+        stored: saved.is_some(),
+    };
+    added_page(&st, &sess, s, &added, &result, now).await
+}
+
+struct Added<'a> {
+    register: &'a ChosenRegister,
+    mode: FiscalMode,
+    cashier_name: &'a str,
+    cashier_inn: &'a str,
+    stored: bool,
+}
+
+/// What «Додати касу» did: the register added — with its cashier, or with the cashier refused
+/// and said so.
+async fn added_page(
+    st: &AdminUiState,
+    sess: &Session,
+    s: &AdminSettings,
+    a: &Added<'_>,
+    result: &Result<RegisteredKey, RegisterOperatorError>,
+    now: DateTime<Utc>,
+) -> Response {
+    let fiscal_number = a.register.fiscal_number.as_str();
+    let f = esc(fiscal_number);
+    let mut top = notice(&format!("Касу {fiscal_number} додано."), Tone::Ok);
+    for warning in dps_fill::add_warnings(&a.register.warning_fields(), fiscal_number, a.mode) {
+        top.push_str(&notice(&warning, Tone::Warn));
+    }
+    let mode_badge = match a.mode {
+        FiscalMode::Test => badge("тестова", Tone::Info),
+        FiscalMode::Prod => badge("фіскальна", Tone::Neutral),
+    };
+    let register_dl = format!(
+        "<dt>Каса</dt><dd><span class=\"mono\">{f}</span> {mode_badge}</dd>\
+         <dt>Платник</dt><dd>{}</dd><dt>Точка</dt><dd>{}</dd>",
+        dash(&a.register.org_name),
+        dash(&a.register.point_name)
+    );
+    let (title, card, next) = match result {
+        Ok(key) => {
+            let fetched = if key.fetched_certificate.is_some() {
+                "<p>Сертифіката у файлі ключа не було — його отримано в АЦСК і збережено поруч із \
+                 ключем.</p>"
+            } else {
+                ""
+            };
+            let stored = if a.stored {
+                "<p>Файл ключа збережено в теці ключів шлюзу.</p>"
+            } else {
+                ""
+            };
+            (
+                "Касу додано",
+                format!(
+                    "<dl>{register_dl}<dt>Касир</dt><dd>{}<div class=\"small mono\">РНОКПП {}</div>\
+                     </dd><dt>Ключ</dt><dd>{}</dd></dl>{fetched}{stored}\
+                     <p>Шлюз підхопить касу і касира сам за кілька секунд — без перезапуску.</p>",
+                    esc(a.cashier_name),
+                    esc(a.cashier_inn),
+                    key_badge(key.valid_to, now)
+                ),
+                format!(
+                    "<p class=\"pager\"><a href=\"/kasa/{f}\">До каси →</a>\
+                     <a href=\"/kasa/{f}/kasyr\">Касири та ключі →</a>\
+                     <a href=\"/kasa/{f}/obsluhovuvannia\">Прийняти касу з ДПС →</a></p>\
+                     <p class=\"small\">«Прийняти касу з ДПС» (сторінка «Обслуговування») — для каси, \
+                     яка вже працювала в іншій програмі: шлюз продовжить її ланцюжок документів від \
+                     останнього документа в ДПС.</p>"
+                ),
+            )
+        }
+        Err(e) => {
+            let why = match e {
+                RegisterOperatorError::Key(refusal) => key_refusal_text(refusal),
+                RegisterOperatorError::Admin(admin) => admin_error_text(admin),
+            };
+            top.push_str(&notice(&format!("Касира не додано: {why}"), Tone::Bad));
+            (
+                "Касу додано, касира — ні",
+                format!(
+                    "<dl>{register_dl}</dl><p><b>Каса не зможе підписувати документи, доки в неї \
+                     немає касира з ключем.</b> Додайте касира на сторінці «Касири та ключі» цієї \
+                     каси.</p>"
+                ),
+                format!(
+                    "<p class=\"pager\"><a href=\"/kasa/{f}/kasyr\">Додати касира →</a>\
+                     <a href=\"/kasa/{f}\">До каси →</a></p>"
+                ),
+            )
+        }
+    };
+    let body = format!(
+        "<h1>{title}</h1>{top}<div class=\"card\">{card}{}</div><h2>Що далі</h2>{next}",
+        listener_note(s, fiscal_number)
+    );
+    flow_page(st, sess, title, &body, StatusCode::OK).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::TimeZone;
+
+    fn t0() -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(2026, 12, 1, 10, 0, 0).unwrap()
+    }
+
+    fn store() -> Arc<Drafts> {
+        Arc::new(Drafts::default())
+    }
+
+    const A: Owner = Owner([1; 32]);
+    const B: Owner = Owner([2; 32]);
+
+    /// A draft lives exactly [`DRAFT_LIFETIME_MINUTES`]: still there at the last second, gone
+    /// one second later — and gone it stays.
+    #[test]
+    fn a_draft_lives_fifteen_minutes_to_the_second() {
+        let s = store();
+        let id = s.create(A, t0(), Chosen::default());
+        let edge = t0() + Duration::minutes(DRAFT_LIFETIME_MINUTES);
+        assert_eq!(s.with(&id, A, edge, |_| ()), Ok(()));
+        assert_eq!(
+            s.with(&id, A, edge + Duration::seconds(1), |_| ()),
+            Err(Lost)
+        );
+        assert_eq!(s.with(&id, A, t0(), |_| ()), Err(Lost), "dropped, not hidden");
+        assert!(alive(t0(), edge) && !alive(t0(), edge + Duration::seconds(1)));
+    }
+
+    /// Only the session that started a draft can use it; another session's attempt changes
+    /// nothing and does not drop it.
+    #[test]
+    fn a_draft_is_its_sessions_only() {
+        let s = store();
+        let id = s.create(A, t0(), Chosen::default());
+        assert_eq!(s.with(&id, B, t0(), |c| c.mode = Some(FiscalMode::Prod)), Err(Lost));
+        assert!(s.take(&id, B, t0()).is_err());
+        assert_eq!(s.with(&id, A, t0(), |c| c.mode), Ok(None));
+        assert_eq!(s.with("0".repeat(64).as_str(), A, t0(), |_| ()), Err(Lost));
+    }
+
+    /// At most [`MAX_DRAFTS`] at once: the next one drops the OLDEST, and only it.
+    #[test]
+    fn the_oldest_draft_gives_way() {
+        let s = store();
+        let ids: Vec<String> = (0..MAX_DRAFTS)
+            .map(|i| {
+                s.create(
+                    A,
+                    t0() + Duration::seconds(i64::try_from(i).unwrap()),
+                    Chosen::default(),
+                )
+            })
+            .collect();
+        assert_eq!(s.ids(), ids, "exactly the cap: all kept");
+        let later = t0() + Duration::seconds(60);
+        let newest = s.create(B, later, Chosen::default());
+        let mut expect = ids[1..].to_vec();
+        expect.push(newest);
+        assert_eq!(s.ids(), expect);
+    }
+
+    /// Sign-out drops that session's drafts — the other sessions' stay.
+    #[test]
+    fn forgetting_an_owner_drops_only_its_drafts() {
+        let s = store();
+        let a = s.create(A, t0(), Chosen::default());
+        let b = s.create(B, t0(), Chosen::default());
+        s.forget_owner(A);
+        assert_eq!(s.ids(), vec![b.clone()]);
+        assert!(s.with(&a, A, t0(), |_| ()).is_err());
+        assert!(s.with(&b, B, t0(), |_| ()).is_ok());
+    }
+
+    /// A draft taken out is gone from the store; put back, it is there again in its place — but
+    /// not one that expired meanwhile.
+    #[test]
+    fn a_taken_draft_comes_back_unless_it_expired() {
+        let s = store();
+        let first = s.create(A, t0(), Chosen::default());
+        let second = s.create(A, t0() + Duration::seconds(1), Chosen::default());
+        let taken = s.take(&first, A, t0()).unwrap();
+        assert_eq!(s.ids(), vec![second.clone()]);
+        s.put_back(taken, t0());
+        assert_eq!(s.ids(), vec![first.clone(), second.clone()]);
+        let taken = s.take(&first, A, t0()).unwrap();
+        // One second past the first draft's end — the second, a second younger, still lives.
+        s.put_back(
+            taken,
+            t0() + Duration::minutes(DRAFT_LIFETIME_MINUTES) + Duration::seconds(1),
+        );
+        assert_eq!(s.ids(), vec![second], "the expired one is not put back");
+    }
+
+    /// The timer wipes a draft even when no request comes.
+    #[tokio::test]
+    async fn the_timer_wipes_a_draft_without_a_request() {
+        let s = Arc::new(Drafts::sweeping_after(std::time::Duration::from_millis(30)));
+        s.create(A, t0(), Chosen::default());
+        assert_eq!(s.count(), 1);
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        assert_eq!(s.count(), 0);
+    }
+
+    impl Drafts {
+        fn ids(&self) -> Vec<String> {
+            self.lock().iter().map(|d| d.id.clone()).collect()
+        }
+    }
+
+    /// A draft's `Debug` names no password, no key file name or bytes, no path.
+    #[test]
+    fn a_drafts_debug_hides_the_secret() {
+        let password = "Sekret-Pass-90417";
+        let mut c = Chosen {
+            mode: Some(FiscalMode::Prod),
+            key: Some(ChosenKey {
+                shown: KeyShown::default(),
+                source: KeySource::New {
+                    file: NewKeyFile::Path("/home/owner/keys/secret-dir/key.jks".into()),
+                    password: Zeroizing::new(password.as_bytes().to_vec()),
+                },
+            }),
+            ..Chosen::default()
+        };
+        let text = format!("{c:?}");
+        for secret in [password, "secret-dir", "key.jks"] {
+            assert!(!text.contains(secret), "{secret} in {text}");
+        }
+        assert!(text.contains("redacted"), "{text}");
+        c.key = Some(ChosenKey {
+            shown: KeyShown::default(),
+            source: KeySource::New {
+                file: NewKeyFile::Upload {
+                    name: "upload-name.pfx".into(),
+                    data: Zeroizing::new(b"KEYBYTES-77".to_vec()),
+                },
+                password: Zeroizing::new(password.as_bytes().to_vec()),
+            },
+        });
+        let draft = Draft {
+            id: "id-1".into(),
+            owner: A,
+            started: t0(),
+            chosen: c,
+        };
+        let text = format!("{draft:?}");
+        for secret in [password, "upload-name", "KEYBYTES"] {
+            assert!(!text.contains(secret), "{secret} in {text}");
+        }
+        assert!(text.contains("11 bytes"), "{text}");
+    }
+
+    /// A certificate is refused at its last second and before its first one; inside the window
+    /// it passes.
+    #[test]
+    fn the_certificate_window_is_exact() {
+        let shown = KeyShown {
+            valid_from: Some(t0()),
+            valid_to: Some(t0() + Duration::days(10)),
+            ..KeyShown::default()
+        };
+        assert_eq!(validity_refusal(&shown, t0()), None, "from its first second");
+        assert_eq!(
+            validity_refusal(&shown, t0() + Duration::days(10) - Duration::seconds(1)),
+            None
+        );
+        let expired = validity_refusal(&shown, t0() + Duration::days(10)).unwrap();
+        assert!(expired.contains("закінчився 11.12.2026"), "{expired}");
+        let early = validity_refusal(&shown, t0() - Duration::seconds(1)).unwrap();
+        assert!(early.contains("ще не діє") && early.contains("01.12.2026"), "{early}");
+        assert_eq!(validity_refusal(&KeyShown::default(), t0()), None);
+    }
+
+    #[test]
+    fn the_step_bar_marks_the_current_step_and_links_what_the_draft_reaches() {
+        let bar = step_bar(2, Some("abc"), 3);
+        assert_eq!(bar.matches("aria-current=\"step\"").count(), 1, "{bar}");
+        assert!(bar.contains("<li class=\"on\" aria-current=\"step\"><span><b>2</b> Каса"));
+        assert!(bar.contains("<a href=\"/nova-kasa/klyuch?d=abc\"><b>1</b> Ключ</a>"));
+        assert!(bar.contains("<a href=\"/nova-kasa/perevirka?d=abc\"><b>3</b> Перевірка</a>"));
+        let bar = step_bar(2, Some("abc"), 2);
+        assert!(bar.contains("<li><span><b>3</b> Перевірка</span></li>"), "{bar}");
+        let bar = step_bar(1, None, 3);
+        assert!(!bar.contains("<a "), "no draft, no links: {bar}");
+    }
+
+    #[test]
+    fn how_far_a_draft_reaches() {
+        let key = KeyView {
+            shown: KeyShown::default(),
+            known: None,
+        };
+        let mut v = View::default();
+        assert_eq!(reachable(&v), 1);
+        v.mode = Some(FiscalMode::Test);
+        assert_eq!(reachable(&v), 1, "a mode without a key");
+        v.key = Some(key.clone());
+        assert_eq!(reachable(&v), 2);
+        v.register = Some(ChosenRegister::default());
+        assert_eq!(reachable(&v), 3);
+        v.mode = None;
+        assert_eq!(reachable(&v), 1, "a key without a mode");
+    }
+
+    fn register(fiscal_number: &str, address: Option<&str>) -> DpsRegister {
+        DpsRegister {
+            fiscal_number: fiscal_number.into(),
+            name: None,
+            closed: false,
+            testing: None,
+            tax_number: None,
+            vat_payer_inn: None,
+            org_name: None,
+            point_name: None,
+            address: address.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn the_search_looks_at_the_number_and_the_address() {
+        let r = register("4000000123", Some("м. Київ, вул. Шевченка, 7"));
+        assert!(matches_search(&r, ""));
+        assert!(matches_search(&r, "  "));
+        assert!(matches_search(&r, "0001"));
+        assert!(matches_search(&r, "шевченка"));
+        assert!(!matches_search(&r, "Франка"));
+        assert!(!matches_search(&register("4000000123", None), "Київ"));
+    }
+
+    #[test]
+    fn a_missing_field_is_named_and_marked() {
+        assert_eq!(
+            missing_sentence(&[F_PASSWORD, F_MODE]),
+            "Не заповнено: пароль до ключа, режим каси. Ці поля позначено на сторінці."
+        );
+        assert_eq!(mark(&[F_FN], F_FN), (" missing", " aria-invalid=\"true\""));
+        assert_eq!(mark(&[F_FN], F_TAX), ("", ""));
+        assert!(is_fiscal_number("4000000001"));
+        assert!(!is_fiscal_number("400000000"));
+        assert!(!is_fiscal_number("40000000012"));
+        assert!(!is_fiscal_number("40000000x1"));
+    }
+
+    #[test]
+    fn a_picked_register_preselects_the_mode_and_carries_the_warning_fields() {
+        let mut r = register("4000000011", None);
+        r.testing = Some(true);
+        let picked = ChosenRegister::picked(r);
+        assert_eq!(picked.preselected_mode(), Some(FiscalMode::Test));
+        let fields = picked.warning_fields();
+        assert_eq!(fields.get(dps_fill::FROM_DPS_FIELD).map(String::as_str), Some("1"));
+        assert_eq!(fields.get(dps_fill::TESTING_FIELD).map(String::as_str), Some("1"));
+        let typed = ChosenRegister {
+            dps_testing: Some(true),
+            ..ChosenRegister::default()
+        };
+        assert_eq!(typed.preselected_mode(), None, "typed in: nothing pre-selected");
+        assert!(typed.warning_fields().is_empty());
+    }
+}
