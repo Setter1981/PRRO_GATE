@@ -1,2 +1,6 @@
 test-support	prro	prro::archive_oracle	a_file_ending_in_our_document_but_carrying_a_foreign_one_is_refused	false
+test-support	prro	prro::archive_oracle	a_file_ending_in_our_document_with_a_foreign_voided_record_is_refused	false
+test-support	prro	prro::archive_oracle	every_ledger_type_has_its_kind	false
+test-support	prro	prro::archive_oracle	every_settled_ledger_state_has_its_status	false
 test-support	prro	prro::archive_oracle	the_archive_holds_exactly_what_the_ledger_issued	false
+test-support	prro	prro::archive_oracle	the_own_history_with_its_voided_rows_is_imported	false
