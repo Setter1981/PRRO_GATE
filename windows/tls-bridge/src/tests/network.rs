@@ -17,6 +17,18 @@ fn count(line: &str, name: &str) -> u64 {
     field(line, name).parse().unwrap()
 }
 
+/// Both sides ended their streams cleanly. In `pass` which end the bridge sees first is a race:
+/// it forwards the client's close_notify as plain bytes, the server answers with its own close
+/// and FIN, and that FIN can reach the bridge before the client's (sent a moment after its
+/// close_notify). In `bridge` the order is fixed: the client's close is forwarded only after
+/// the bridge has read it as the end.
+fn assert_clean_close(line: &str) {
+    assert!(
+        line.ends_with(" end=client-closed") || line.ends_with(" end=server-closed"),
+        "not a clean close: {line}"
+    );
+}
+
 /// The premise: the old client, straight at a TLS 1.3-only server, is turned away with a
 /// protocol-version alert (what the real client hit).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -139,7 +151,7 @@ async fn a_tls13_client_passes_through_end_to_end() {
     // The TLS bytes: more than the data (records, handshake).
     assert!(count(&line, "c2s") > 64 * 1024, "{line}");
     assert!(count(&line, "s2c") > 64 * 1024, "{line}");
-    assert!(line.ends_with(" end=client-closed"), "{line}");
+    assert_clean_close(&line);
 }
 
 /// A name other than the test server's — the production server's, any other, or none — is
