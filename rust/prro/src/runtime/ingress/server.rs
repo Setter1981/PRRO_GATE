@@ -61,7 +61,9 @@ use tokio::sync::watch;
 
 use crate::db::models::enums::Protocol;
 use crate::db::models::ids::{DriverId, RequestId};
-use crate::db::repositories::{fiscal_documents, node_state, offline_sessions};
+use crate::db::repositories::{
+    fiscal_documents, fiscal_number_config, node_state, offline_sessions,
+};
 use crate::runtime::bindings::RegistryHandle;
 use crate::services::print_view::{NotPrintable, PrintViewError, Selector};
 use crate::services::printable::{self, PrintBlock, PrintBlockError, PrintSource, ZReportFigures};
@@ -853,6 +855,13 @@ pub async fn build_status_at(
         .map_err(read("node_state"))?
         .ok_or(StatusBuildError::NoNodeState)?;
 
+    // The register's configured fiscal mode (test / prod) — read-only, so a client that must
+    // never touch a production register can refuse one before its first command.
+    let fiscal_mode = fiscal_number_config::get(main_pool, fiscal_number)
+        .await
+        .map_err(read("fiscal_number_config"))?
+        .map(|config| config.fiscal_mode.as_str().to_string());
+
     let last_server_fiscal_no = fiscal_documents::last_server_fiscal_no(main_pool, fiscal_number)
         .await
         .map_err(read("last_server_fiscal_no"))?;
@@ -884,6 +893,7 @@ pub async fn build_status_at(
     Ok(StatusResponse {
         schema_version: SCHEMA_VERSION.to_string(),
         fiscal_number: fiscal_number.to_string(),
+        fiscal_mode,
         node_mode: ns.mode.as_str().to_string(),
         shift_state: ns.shift_state.as_str().to_string(),
         current_shift_id: ns
@@ -963,6 +973,10 @@ mod tests {
     const FN: &str = "4000000001";
 
     async fn fresh_state() -> (tempfile::TempDir, IngressState) {
+        fresh_state_in(FiscalMode::Test).await
+    }
+
+    async fn fresh_state_in(fiscal_mode: FiscalMode) -> (tempfile::TempDir, IngressState) {
         let dir = tempfile::tempdir().unwrap();
         let main = open_pool(&dir.path().join("main.db")).await.unwrap();
         let secure = open_secure_pool(&dir.path().join("secure.db"))
@@ -974,7 +988,7 @@ mod tests {
                 fiscal_number: FN.to_string(),
                 tax_number: "12345678".to_string(),
                 vat_payer_inn: None,
-                fiscal_mode: FiscalMode::Test,
+                fiscal_mode,
                 org_name: None,
                 point_name: None,
                 org_address: None,
@@ -1168,6 +1182,44 @@ mod tests {
         assert_eq!(b["next_local_number"], 5);
         assert!(b["last_server_fiscal_no"].is_null());
         assert!(b["offline_session"].is_null());
+    }
+
+    /// Status names the register's configured fiscal mode, `test` or `prod`, so a client that
+    /// must never touch a production register (the Maria-304 mirror) can refuse one before its
+    /// first command. Only the status answer carries it: an ingress answer does not.
+    #[tokio::test]
+    async fn status_names_the_registers_fiscal_mode() {
+        for (mode, wire) in [(FiscalMode::Test, "test"), (FiscalMode::Prod, "prod")] {
+            let (_d, state) = fresh_state_in(mode).await;
+            node_state::upsert_initial(
+                &state.main_pool,
+                FN,
+                NodeMode::Online,
+                ShiftState::Closed,
+                1,
+            )
+            .await
+            .unwrap();
+            let app = router(state);
+            let resp = app
+                .clone()
+                .oneshot(get(&format!("/v1/status/{FN}")))
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let b = body_json(resp).await;
+            assert_eq!(b["fiscal_mode"], wire, "{mode:?}");
+            // The rest of the answer is what it was.
+            assert_eq!(b["node_mode"], "ONLINE");
+            assert_eq!(b["next_local_number"], 1);
+
+            let resp = app
+                .oneshot(post("/v1/ingress/webcheck", shift_open_json()))
+                .await
+                .unwrap();
+            let b = body_json(resp).await;
+            assert!(b.get("fiscal_mode").is_none(), "{mode:?}: {b}");
+        }
     }
 
     /// CF1 — reading a DIFFERENT FN through this listener is forbidden (403).
