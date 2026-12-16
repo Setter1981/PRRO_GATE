@@ -579,6 +579,8 @@ async fn a_known_key_lists_its_registers_and_the_register_is_added_with_its_cash
         "Що має бути зроблено заздалегідь",
         "1-ПРРО",
         "5-ПРРО",
+        "Ключ касира зареєстровано в податковій (форма № 5-ПРРО, подається на суб'єкта \
+         господарювання)",
         "1–2 години",
         "Завантажити дані з ДПС",
         "Ввести дані каси вручну",
@@ -963,7 +965,8 @@ async fn no_register_for_the_key_is_told_apart_from_no_answer() {
         "{text}"
     );
     assert!(
-        text.contains("5-ПРРО") && text.contains("1–2 години"),
+        text.contains("ключ касира ще не зареєстровано в податковій (форма № 5-ПРРО)")
+            && text.contains("1–2 години"),
         "{text}"
     );
     assert!(!text.contains("Дані з ДПС не завантажено"), "{text}");

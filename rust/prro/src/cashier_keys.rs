@@ -10,7 +10,8 @@
 //!   it (`-2 there can be only one signatory within a shift`). A Z closing the shift is
 //!   accepted from another registered signer.
 //! * A renewed key is a NEW signer (another certificate): the owner registers it at the tax
-//!   service (form 5-ПРРО, per register) — the gateway cannot, and does not check it.
+//!   service (form 5-ПРРО, filed for the business entity) — the gateway cannot, and does not
+//!   check it.
 //!
 //! ## Renewing a key: staged first, switched later
 //!
