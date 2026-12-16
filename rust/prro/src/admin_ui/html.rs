@@ -136,11 +136,6 @@ td.when{white-space:nowrap}
 .content>form{margin-bottom:var(--s4)}
 table.regs .reg-link{font-weight:700;text-decoration:none;white-space:nowrap}
 table.regs .reg-link:hover{text-decoration:underline}
-table.regs td.reg{min-width:12rem}
-table.regs td.reg .small{margin-top:2px}
-table.regs td.attn-col{min-width:14rem}
-table.regs ul.attn{margin:0}
-ul.attn li.more{display:list-item;list-style:none;margin:2px 0 0;font-weight:600}
 .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(340px,1fr));gap:var(--s4)}
 .card{background:var(--card);border:1px solid var(--line);border-radius:var(--radius);
 padding:var(--s3) var(--s4);box-shadow:0 1px 2px rgba(16,24,40,.04);min-width:0}
@@ -240,6 +235,13 @@ main.content{padding:var(--s4)}
 h2{margin-top:var(--s5)}
 }
 @media (max-width:1100px){.split{grid-template-columns:minmax(0,1fr)}.split>.side-list{position:static}}
+/* The registers list (overview): one line per register, nothing wraps; the details are in the
+   cells' title; a narrow window scrolls the table sideways (.table-wrap). */
+table.regs th,table.regs td{white-space:nowrap;vertical-align:middle;padding:5px 10px}
+table.regs td.org{max-width:16rem;overflow:hidden;text-overflow:ellipsis}
+table.regs .badge{white-space:nowrap}
+table.regs a.badge{text-decoration:none}
+table.regs a.badge:hover{text-decoration:underline}
 "#;
 
 /// The sidebar's sections: a signed-in page names the one it belongs to, and that one is

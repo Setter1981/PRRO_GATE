@@ -283,12 +283,19 @@ async fn a_blocked_register_reads_in_words_and_offers_readoption() {
             "<dt>Останній документ шлюза в ДПС</dt><dd class=\"mono\">GW-LAST-1</dd>",
             "<dt>Останній документ у ДПС</dt><dd class=\"mono\">WC-9</dd>",
         ] {
-            // The overview is a table: its row says what happened with both ids; the labelled
-            // last documents are the register's facts, on its own page.
-            if path == "/" && words.starts_with("<dt>") {
+            // The overview is a table of one-line rows: its row says what happened with both ids
+            // (in the attention badge's title, the badge a link to the register's page); the
+            // labelled last documents and «Прийняти касу заново» are on the register's page.
+            if path == "/" && (words.starts_with("<dt>") || words.contains("#readopt")) {
                 continue;
             }
             assert!(body.contains(words), "{path}: {words}: {body}");
+        }
+        if path == "/" {
+            assert!(
+                body.contains(&format!("<a class=\"badge bad\" href=\"/kasa/{FN}\" title=\"")),
+                "{body}"
+            );
         }
         assert!(
             !body.contains("Каса заблокована: продаж неможливий."),

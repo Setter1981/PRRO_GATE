@@ -169,13 +169,24 @@ async fn overview_shows_two_registers_in_ukrainian_words() {
     let r = send(&ui.router, get("/", Some(&cookie))).await;
     assert_eq!(r.status, StatusCode::OK);
     let b = &r.body;
-    // Register A — test, online, shift open by the named cashier.
+    // Register A — test, online, shift open by the named cashier (in the cell's title).
     let a =
         &b[b.find("Каса 4000000001").expect("card A")..b.find("Каса 4000000002").expect("card B")];
-    assert!(a.contains("тестова"), "{a}");
+    assert!(
+        a.contains("</a> <span class=\"badge info\">тест</span></td>"),
+        "{a}"
+    );
+    // The payer's tax number in its own cell; no VAT payer number — an empty cell.
+    assert!(
+        a.contains("<td class=\"mono\">12345678</td><td class=\"mono\"></td>"),
+        "{a}"
+    );
     assert!(a.contains("онлайн"), "{a}");
     assert!(
-        a.contains("<td><span class=\"badge ok\">відкрита</span>"),
+        a.contains(
+            "<td title=\"з 09.12.2026 08:15, касир Іван Петренко\"><span class=\"badge ok\">\
+             відкрита</span></td>"
+        ),
         "{a}"
     );
     assert!(a.contains("касир Іван Петренко"), "{a}");
@@ -184,11 +195,11 @@ async fn overview_shows_two_registers_in_ukrainian_words() {
         "opened-at in Kyiv time: {a}"
     );
     assert!(a.contains("з 36 год") || a.contains("ліміт 36 год"), "{a}");
-    assert!(a.contains("0 год 00 хв з 168 год"), "{a}");
+    assert!(a.contains("0:00 з 168 год"), "{a}");
     assert!(a.contains("ключ не завантажено"), "{a}");
-    // Register B — production, stopped, the reason as a sentence.
+    // Register B — production (no «тест» mark), stopped, the reason as a sentence.
     let bb = &b[b.find("Каса 4000000002").unwrap()..];
-    assert!(bb.contains("фіскальна"), "{bb}");
+    assert!(bb.starts_with("Каса 4000000002</a></td>"), "{bb}");
     assert!(bb.contains("стоп — потрібна людина"), "{bb}");
     assert!(
         bb.contains("<td><span class=\"badge neutral\">закрита</span>"),
