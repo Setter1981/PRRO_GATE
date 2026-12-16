@@ -91,6 +91,14 @@ pub enum WireResponse {
     /// reply came back UNUSABLE, which is exactly a state where DPS may or may not hold the
     /// document.
     HeldWithPeer(PeerTruth),
+    /// Lost answer (audit 2026-12-13 row 10) — the everyday fault: the request went out with the
+    /// service alive and NO answer came back (a transport error after the call started, what the
+    /// rehearsal relay produces), annotated with what the tax server did with the document.
+    /// **Appended LAST** (corpus-seed indices preserved).  Client-side it is `Timeout`'s reply
+    /// byte for byte (`DpsError::Transport`); the annotation reaches only the simulated server —
+    /// `Took`: the server keeps the document (its tip, its latest check, its fiscal id);
+    /// `NotTook`: the request never arrived.
+    LostWithPeer(PeerTruth),
 }
 
 /// An ORDERED queue of per-call wire responses for a wire-hitting op.  A real
@@ -157,6 +165,12 @@ impl DpsScript {
     /// no auto-resend). A single send response (the leaf HOLDS; no `last_chk` in the send path).
     pub fn unknown_status(code: i32) -> Self {
         Self(vec![WireResponse::UnknownStatus(code)])
+    }
+
+    /// Lost answer — the send's answer never came; the peer's truth rides along (one response:
+    /// a held send makes no `lastChk`).
+    pub fn lost_with_peer(truth: PeerTruth) -> Self {
+        Self(vec![WireResponse::LostWithPeer(truth)])
     }
 }
 
@@ -301,6 +315,92 @@ pub enum Op {
     /// forever, so phase A's mismatch assertion is dead for the whole REST of the sequence.  With
     /// the peer's refusal named, the two sides still agree and the assertion keeps its teeth.
     CrashSend(PeerTruth),
+    /// Paid receipts (audit 2026-12-13 row 20, F12) — a SELL whose payment legs have the `shape`,
+    /// driven THROUGH the ingress conversion (`convert_to_signer_payload`: change from one cash
+    /// leg, `CHANGE_EXCEEDS_CASH`, `DECLARED_TOTAL_MISMATCH`) and then `inline::run`, online or
+    /// offline by the node's mode.  The model predicts the drawer net of change and every Z's
+    /// payment forms.  **Appended LAST** (same corpus rule).
+    PaidSell(PaidShape),
+    /// Paid receipts — a RETURN of the paid sale's goods, paid back in the `shape`, through the
+    /// same conversion (the drawer floor on its cash leg included) and `inline::run`.
+    PaidReturn(ReturnShape),
+    /// Lost answer (audit row 10, F10) — one pass of the held resolver (`App::resolve_held_for_fn`,
+    /// slice E1a, #502): `lastChk` answered by the simulated tax server, and — only when it shows
+    /// the held document's predecessor — a resend of the SAME stored bytes, answered by the
+    /// script's first leaf (`Ack`, or a lost answer annotated with the peer's truth).  The
+    /// interpreter lets the resend window pass before and after the pass (the fuzzer has no
+    /// clock; the window rule itself is the directed tests').  A no-op when no hold rests.
+    /// **Appended LAST** (same corpus rule).
+    HeldResolve(DpsScript),
+    /// Print oracle (2026-12-15) — the cashier changes what is in the basket: every LATER sale /
+    /// return of this register (online, offline, crashed or replayed alike) carries the basket's
+    /// goods.  **Appended LAST**, after the paid-receipt and held-resolver ops, which landed
+    /// first. Not an arm of `strategy::op()`: the generators put it between the drawn steps by a
+    /// pure function of them (`strategy::with_baskets`), so it takes no draw and every seed and
+    /// deterministic pin decodes to the steps it decoded to before.
+    ///
+    /// Why it exists: every receipt the alphabet minted was one untaxed line, so no Z ever carried
+    /// a `<TXS>` row, and a printed report that dropped the excise (`ПОДАТОК 0.00` for a shift with
+    /// excise, the 2026-12-15 rehearsal) passed every oracle. A basket changes NOTHING in the ledger
+    /// (no row, no lnd, no seed, no code; the model predicts `NoMutation`): every basket totals
+    /// `CASH_AMOUNT_KOP` paid by the one cash form, so the model's drawer and the Z's payment
+    /// forms are what they were — only the tax groups of the lines differ. It governs the
+    /// alphabet's seeded-payload receipts (`OnlineSell` / `OfflineSell` / `OnlineReturn` /
+    /// `OfflineReturn` and the crashes that mint one), not [`Op::PaidSell`] / [`Op::PaidReturn`],
+    /// which bring their own goods (group 1) and legs through the ingress conversion.
+    Basket(Basket),
+}
+
+/// Paid receipts — the goods of every paid receipt: one line of 12 000 kop (tax group 1).
+/// Documentation only: the interpreter and the model each keep their own copy of the amounts
+/// (anti-shared-const).
+///
+/// The payment shape of an [`Op::PaidSell`] (goods 12 000 kop each):
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PaidShape {
+    /// One cash leg of exactly 12 000.
+    ExactCash,
+    /// One cash leg of 20 000: change 8 000 from it.
+    OverpaidCash,
+    /// One card leg of 12 000.
+    CardOnly,
+    /// Card 5 000 + cash 10 000: change 3 000 from the cash leg (never the card).
+    CardAndCashWithChange,
+    /// Cash 5 000 + cash 9 000: change 2 000 from the LARGER leg, the second.
+    TwoCashLegs,
+    /// Card 15 000 + cash 2 000: the change 5 000 exceeds the cash leg → `CHANGE_EXCEEDS_CASH`,
+    /// nothing minted.
+    ChangeExceedsCash,
+    /// Cash 12 000 with a declared total of 12 500 → `DECLARED_TOTAL_MISMATCH`, nothing minted.
+    DeclaredTotalMismatch,
+}
+
+/// The payment shape of an [`Op::PaidReturn`] (goods 12 000 kop, paid back exactly — a refund
+/// gives no change).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReturnShape {
+    /// Cash 12 000 out of the drawer (refused when the drawer holds less).
+    Cash,
+    /// Card 12 000 — the drawer is not touched.
+    Card,
+    /// Card 5 000 + cash 7 000 out of the drawer.
+    CardAndCash,
+}
+
+/// What the receipts after an [`Op::Basket`] carry. Every basket's lines total 150.00, paid by
+/// one cash leg of 150.00 (`CASH_AMOUNT_KOP`); the groups are the gateway's default tax table
+/// (`runtime/bootstrap.rs` `DEFAULT_TAX_GROUPS`), seeded on the register when first used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Basket {
+    /// One line in no tax group — the alphabet's receipt before the basket existed.
+    Plain,
+    /// One line in «ГБ» (group 5: VAT 0 %, excise 5 % inside the price) — the rehearsal's group.
+    Excise,
+    /// One line in «Ж» (group 9: no VAT; printed `БЕЗ ПДВ`).
+    NoVat,
+    /// Three lines: «ГА» (group 4: VAT 20 % + excise 5 %), «ДБ» (group 7: excise 7.5 %, printed
+    /// `ПФ`) and «Ж» — a receipt with three `<TX>` rows, one of them carrying both taxes.
+    Mixed,
 }
 
 /// The operator's verified resolution of a HELD reservation.  A test-local mirror of the prod

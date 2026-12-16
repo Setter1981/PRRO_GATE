@@ -1019,16 +1019,23 @@ async fn set_doc(app: &App, idem: &str, state: &str, sfn: Option<&str>, kvt1_at:
     .unwrap();
 }
 
-/// The offline fiscal number (`offline_dps_code`) and business time of the document of `idem`.
+/// The offline fiscal number (`offline_dps_code`) and business time of the document of `idem`,
+/// the time as an answer shows it: `YYYY-MM-DD HH:MM:SS`, UTC (stored RFC 3339).
 async fn offline_identity(app: &App, idem: &str) -> (String, String) {
-    sqlx::query_as(
+    let (number, business_ts): (String, String) = sqlx::query_as(
         "SELECT d.offline_dps_code, d.business_ts FROM fiscal_documents d \
          JOIN ingress_inbox i ON i.request_id = d.request_id WHERE i.idempotency_key = ?",
     )
     .bind(idem)
     .fetch_one(app.db())
     .await
-    .unwrap()
+    .unwrap();
+    let answered = chrono::DateTime::parse_from_rfc3339(&business_ts)
+        .expect("business_ts is RFC 3339")
+        .with_timezone(&chrono::Utc)
+        .format("%Y-%m-%d %H:%M:%S")
+        .to_string();
+    (number, answered)
 }
 
 async fn inbox_status(app: &App, idem: &str) -> String {
@@ -1086,6 +1093,9 @@ async fn replay_cell_done_row_with_an_offline_document_ack_answers_ack_with_the_
     let tax = TaxService::new();
     go_offline(&app).await;
     sell_offline(&app, &tax, "offline-1").await;
+    // The business time and the tax service's confirmation time are both answered to the
+    // second (`YYYY-MM-DD HH:MM:SS`): a second apart, so the answer shows which of them it is.
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
     link_returns_and_drain(&app, &tax).await;
     let (sfn, kvt1_at): (String, String) = sqlx::query_as(
         "SELECT d.server_fiscal_no, d.first_kvt1_at FROM fiscal_documents d \

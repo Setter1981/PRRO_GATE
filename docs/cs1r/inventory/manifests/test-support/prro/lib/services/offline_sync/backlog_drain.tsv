@@ -1,6 +1,9 @@
 test-support	prro	prro	services::offline_sync::backlog_drain::eligible_arm_tests::c6_eligible_arm_commits_mode_session_audits_and_finalizes_summary	false
 test-support	prro	prro	services::offline_sync::backlog_drain::eligible_arm_tests::c6_finalize_closes_closing_local_pending_drain_ladder_to_closed	false
 test-support	prro	prro	services::offline_sync::backlog_drain::eligible_arm_tests::c6_finalize_closes_opened_local_pending_drain_ladder_to_opened	false
+test-support	prro	prro	services::offline_sync::backlog_drain::eligible_arm_tests::end_mint_carries_the_register_s_own_profile_ids	false
+test-support	prro	prro	services::offline_sync::backlog_drain::eligible_arm_tests::end_mint_of_an_unbound_register_takes_its_newest_document_s_profile_ids	false
+test-support	prro	prro	services::offline_sync::backlog_drain::eligible_arm_tests::end_mint_refused_for_an_unbound_register_no_doc_no_lnd	false
 test-support	prro	prro	services::offline_sync::backlog_drain::eligible_arm_tests::end_mint_refused_while_reservation_active_no_doc_no_lnd	false
 test-support	prro	prro	services::offline_sync::backlog_drain::w12_control_surface_tests::build_finalize_payload_includes_all_three_w12_counters	false
 test-support	prro	prro	services::offline_sync::backlog_drain::w12_control_surface_tests::eligible_only_when_all_w12_counters_zero_and_acked_complete	false

@@ -123,7 +123,8 @@ pub struct CanonicalResponse {
     /// (`offline_dps_code`).  See the struct doc.
     pub fiscal_id: Option<String>,
     /// Online — when the tax service confirmed the receipt (`null` until it
-    /// has); offline — the receipt's own business time.  See the struct doc.
+    /// has); offline — the receipt's own business time.  Either way
+    /// `YYYY-MM-DD HH:MM:SS`, UTC ([`receipt_identity`]).  See the struct doc.
     pub fiscal_ts: Option<String>,
     /// `true` when the receipt was issued OFFLINE — then `fiscal_id` is its
     /// offline fiscal number and `fiscal_ts` its business time.  Additive:
@@ -219,8 +220,28 @@ pub fn receipt_identity(
     offline: Option<&OfflineIssue>,
 ) -> (Option<String>, Option<String>, bool) {
     match offline {
-        Some(o) => (o.fiscal_no.clone(), o.issued_at.clone(), true),
+        Some(o) => (
+            o.fiscal_no.clone(),
+            o.issued_at.as_deref().map(answer_ts),
+            true,
+        ),
         None => (dps_fiscal_id, dps_confirmed_at, false),
+    }
+}
+
+/// `fiscal_ts` has ONE shape in every answer: `YYYY-MM-DD HH:MM:SS`, UTC, whole seconds — the
+/// shape the tax service's confirmation time of an online receipt is stored in (`first_kvt1_at`,
+/// SQLite `CURRENT_TIMESTAMP`). An offline receipt's business time is stored as RFC 3339
+/// (`business_ts`, `2026-12-15T17:45:16.433767600+00:00`); the answer shows it in that same shape
+/// (`2026-12-15 17:45:16`). Presentation only: the stored value is not touched. A value that is
+/// not RFC 3339 is shown as stored.
+fn answer_ts(stored: &str) -> String {
+    match chrono::DateTime::parse_from_rfc3339(stored) {
+        Ok(at) => at
+            .with_timezone(&chrono::Utc)
+            .format("%Y-%m-%d %H:%M:%S")
+            .to_string(),
+        Err(_) => stored.to_string(),
     }
 }
 
@@ -790,9 +811,65 @@ mod response_tests {
             receipt_identity(id, ts, Some(&offline)),
             (
                 Some("eYme-jhnkWQ".to_string()),
-                Some("2026-12-12T09:00:00+00:00".to_string()),
+                Some("2026-12-12 09:00:00".to_string()),
                 true
             )
+        );
+    }
+
+    /// Rehearsal 2026-12-15 — one field, one shape: an offline receipt's `fiscal_ts` (its
+    /// business time, stored RFC 3339 with a fraction) is answered `YYYY-MM-DD HH:MM:SS` in UTC,
+    /// the shape of the online one (`first_kvt1_at`, as SQLite stores it), which passes as it is.
+    #[test]
+    fn offline_fiscal_ts_is_answered_in_the_shape_of_the_online_one() {
+        let offline_at = |issued_at: &str| {
+            receipt_identity(
+                None,
+                None,
+                Some(&OfflineIssue {
+                    fiscal_no: Some("code".to_string()),
+                    issued_at: Some(issued_at.to_string()),
+                }),
+            )
+            .1
+        };
+        // The two answers seen live, minutes apart, same register.
+        assert_eq!(
+            offline_at("2026-12-15T17:45:16.433767600+00:00").as_deref(),
+            Some("2026-12-15 17:45:16")
+        );
+        assert_eq!(
+            receipt_identity(None, Some("2026-12-15 17:45:11".to_string()), None).1,
+            Some("2026-12-15 17:45:11".to_string()),
+            "the online one is answered as stored"
+        );
+        // Truncated, never rounded up (as `CURRENT_TIMESTAMP` is); an offset is taken to UTC.
+        assert_eq!(
+            offline_at("2026-12-15T17:45:16.999999999Z").as_deref(),
+            Some("2026-12-15 17:45:16")
+        );
+        assert_eq!(
+            offline_at("2026-12-15T19:45:16+02:00").as_deref(),
+            Some("2026-12-15 17:45:16")
+        );
+        // Not RFC 3339: shown as stored, never lost.
+        assert_eq!(
+            offline_at("2026-12-15 17:45:16").as_deref(),
+            Some("2026-12-15 17:45:16")
+        );
+        assert_eq!(offline_at("whatever").as_deref(), Some("whatever"));
+        // No business time: still null.
+        assert_eq!(
+            receipt_identity(
+                None,
+                None,
+                Some(&OfflineIssue {
+                    fiscal_no: None,
+                    issued_at: None
+                })
+            )
+            .1,
+            None
         );
     }
 

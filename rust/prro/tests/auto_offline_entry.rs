@@ -619,6 +619,42 @@ async fn without_an_offline_code_the_sale_is_refused_and_nothing_is_minted() {
     refused_sale(&rig, "idem-ae-7", "NO_OFFLINE_CODES").await;
 }
 
+/// Codes the tax service never issued — `prro admin seed-codes` writes them ordinal only, with
+/// no `dps_code` — are codes the session's BEGIN cannot take (`acquire_code_tx` skips them).
+/// With only those the register was moved OFFLINE anyway and the sale refused there
+/// (`OFFLINE_SESSION_BEGIN_PENDING`), the register left OFFLINE in an OPEN session. Now the
+/// automatic entry counts what the BEGIN can take: the register stays ONLINE, the sale is
+/// refused `DPS_UNREACHABLE`, `why=NO_OFFLINE_CODES`.
+#[tokio::test]
+async fn ordinal_only_codes_do_not_move_the_register_offline() {
+    let rig = rig_with_open_shift(&[]).await;
+    prro::admin::seed_offline_codes(rig.app.db(), FN, 1, 5, "drill")
+        .await
+        .expect("seed-codes");
+    rig.probe.set(false);
+    let row = inbox_row(rig.app.db(), sell("idem-ae-ordinal")).await;
+
+    let answer = match rig.wp.fiscalize(&row).await {
+        Err(FiscalError::OfflineRefused { code, .. }) => code.to_string(),
+        other => format!("{other:?}"),
+    };
+    let mode_now = mode(rig.app.db()).await;
+    let sessions = open_sessions(rig.app.db()).await;
+    assert_eq!(
+        (answer.as_str(), mode_now.as_str(), sessions),
+        ("DPS_UNREACHABLE", "ONLINE", 0),
+        "(the caller's answer, the register's mode, its OPEN offline sessions)"
+    );
+    let noted = audit(rig.app.db(), "AUTO_GO_OFFLINE_NOT_ENTERED").await;
+    assert_eq!(noted.len(), 1, "{noted:?}");
+    assert!(noted[0].1.contains("NO_OFFLINE_CODES"), "{}", noted[0].1);
+    assert!(audit(rig.app.db(), "AUTO_GO_OFFLINE").await.is_empty());
+    assert_eq!(
+        doc_count_by_type(rig.app.db(), "OFFLINE_SESSION_BEGIN").await,
+        0
+    );
+}
+
 #[tokio::test]
 async fn a_register_not_enabled_for_offline_work_is_not_moved_offline() {
     let rig = rig_with_open_shift(&[]).await;
@@ -1754,9 +1790,15 @@ async fn the_replay_of_the_original_answers_the_reissue_while_it_drains() {
                 assert_eq!(r.document_state, "OFFLINE_LOCAL_ACK", "{state}");
                 assert_eq!(r.document_id, hex(first.document_id.as_bytes()), "{state}");
                 assert_eq!(r.fiscal_id.as_deref(), Some(code.as_str()), "{state}");
+                // Its business time, as an answer shows it (`YYYY-MM-DD HH:MM:SS`, UTC).
+                let business_at = chrono::DateTime::parse_from_rfc3339(&business_ts)
+                    .expect("business_ts is RFC 3339")
+                    .with_timezone(&chrono::Utc)
+                    .format("%Y-%m-%d %H:%M:%S")
+                    .to_string();
                 assert_eq!(
                     r.fiscal_ts.as_deref(),
-                    Some(business_ts.as_str()),
+                    Some(business_at.as_str()),
                     "{state}"
                 );
                 assert_eq!(r.sale_total_kopecks, TOTAL_KOP as u64, "{state}");

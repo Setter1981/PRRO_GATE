@@ -196,9 +196,26 @@ fn mode_now(dir: &Path) -> String {
     })
 }
 
+/// Offline codes as the tax service issues them, written with the service stopped: the
+/// operator's go-offline needs one (an offline session cannot begin without it).
+fn seed_codes(dir: &Path) {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let pool = prro::db::open_pool(&dir.join("var/prro.sqlite3"))
+            .await
+            .expect("open");
+        let codes: Vec<String> = (0..3).map(|i| format!("CC-CODE-{i}")).collect();
+        prro::admin::seed_dps_offline_codes(&pool, FN, &codes)
+            .await
+            .expect("seed codes");
+        pool.close().await;
+    })
+}
+
 #[test]
 fn ledger_commands_go_through_the_running_service() {
     let (dir, ingress) = stand(true, "127.0.0.1:0");
+    seed_codes(dir.path());
     let mut s = Serving::start(dir.path());
     s.wait_up(ingress);
     let key_file = dir.path().join("var/prro.sqlite3.control");
@@ -267,6 +284,7 @@ fn ledger_commands_go_through_the_running_service() {
 #[test]
 fn with_the_channel_off_a_ledger_command_refuses_and_changes_nothing() {
     let (dir, ingress) = stand(false, "127.0.0.1:0");
+    seed_codes(dir.path());
     let mut s = Serving::start(dir.path());
     s.wait_up(ingress);
     let off = prro(

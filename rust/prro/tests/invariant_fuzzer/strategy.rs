@@ -11,7 +11,10 @@
 
 use proptest::prelude::*;
 
-use crate::op::{DpsScript, L5Kind, Op, OperatorResolutionKind, PeerTruth, ReplenishLeaf, Stage};
+use crate::op::{
+    Basket, DpsScript, L5Kind, Op, OperatorResolutionKind, PaidShape, PeerTruth, ReplenishLeaf,
+    ReturnShape, Stage, WireResponse,
+};
 
 /// The result-able wire-response shapes for a wire op.  `timeout_at_call` is
 /// intentionally EXCLUDED — the timeout SCENARIO is realized via `Crash`
@@ -87,7 +90,70 @@ fn shift_dps_script() -> impl Strategy<Value = DpsScript> {
 /// ladder — see the interp dispatch comment); {Acquire, Kvt2, Drain} stay
 /// unimplemented; none of those is generated, so no generated op can hit
 /// `unimplemented!`.
+///
+/// Paid receipts (audit 2026-12-13 row 20, F12) — the core alphabet below, one weight unit per
+/// arm as before (29 arms), plus the paid SELL / RETURN family weighted up so a short sequence
+/// meets change, card legs and the refusals next to the fixture's one-cash-leg receipts.
 pub fn op() -> impl Strategy<Value = Op> {
+    prop_oneof![
+        29 => core_op(),
+        3 => paid_shape().prop_map(Op::PaidSell),
+        1 => return_shape().prop_map(Op::PaidReturn),
+        // Lost answer (audit row 10, F10) — APPENDED LAST. Weighted so a 256-case run of the
+        // online lane meets a held resend several times (pinned by
+        // `lost_answer_and_paid_receipts_meet_their_paths`): a lost answer needs an accepted
+        // document before it (the resend door opens only on the predecessor) and a resolver
+        // pass after it.
+        4 => lost_answer_op(),
+        4 => held_resolve_script().prop_map(Op::HeldResolve),
+    ]
+}
+
+/// A document whose answer is lost with the service alive, annotated with the server's truth:
+/// mostly sales, some service cash-in (both resolvable by the held resolver).
+fn lost_answer_op() -> impl Strategy<Value = Op> {
+    let truth = || prop_oneof![Just(PeerTruth::Took), Just(PeerTruth::NotTook)];
+    prop_oneof![
+        3 => truth().prop_map(|t| Op::OnlineSell(DpsScript::lost_with_peer(t))),
+        1 => truth().prop_map(|t| Op::OnlineServiceIn(DpsScript::lost_with_peer(t))),
+    ]
+}
+
+/// The answer to the held resolver's resend (consumed only when it resends): accepted, or lost
+/// again with the server's truth.
+fn held_resolve_script() -> impl Strategy<Value = DpsScript> {
+    prop_oneof![
+        3 => Just(DpsScript(vec![WireResponse::Ack])),
+        1 => Just(DpsScript::lost_with_peer(PeerTruth::NotTook)),
+        1 => Just(DpsScript::lost_with_peer(PeerTruth::Took)),
+    ]
+}
+
+/// The paid SELL shapes: five that convert (exact cash, change from one cash leg, card only,
+/// card + cash with change from the cash leg, two cash legs) and the two refused ones.
+pub fn paid_shape() -> impl Strategy<Value = PaidShape> {
+    prop_oneof![
+        Just(PaidShape::ExactCash),
+        Just(PaidShape::OverpaidCash),
+        Just(PaidShape::CardOnly),
+        Just(PaidShape::CardAndCashWithChange),
+        Just(PaidShape::TwoCashLegs),
+        Just(PaidShape::ChangeExceedsCash),
+        Just(PaidShape::DeclaredTotalMismatch),
+    ]
+}
+
+/// The paid RETURN shapes.
+pub fn return_shape() -> impl Strategy<Value = ReturnShape> {
+    prop_oneof![
+        Just(ReturnShape::Cash),
+        Just(ReturnShape::Card),
+        Just(ReturnShape::CardAndCash),
+    ]
+}
+
+/// The alphabet before the paid receipts (one arm, one weight unit).
+fn core_op() -> impl Strategy<Value = Op> {
     prop_oneof![
         // ── valid (wire ops carry a DpsScript) ──
         dps_script().prop_map(Op::OnlineSell),
@@ -208,16 +274,59 @@ pub fn op() -> impl Strategy<Value = Op> {
     ]
 }
 
-/// A flat intent-stream of 1..=8 ops — shrink-first, no precondition gating.
+/// Print oracle — the share of steps a basket is put before ([`with_baskets`]), in percent.
+const BASKET_PERCENT: u64 = 15;
+
+/// Print oracle — the basket put before step `i` of a case whose drawn steps read `case`
+/// (their `Debug` form), if any: an FNV-1a hash of the two decides, so the basket is a pure
+/// function of what was drawn and takes NO draw of its own.
+fn basket_at(case: &str, i: usize) -> Option<Basket> {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in case.bytes().chain(i.to_le_bytes()) {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    let kind =
+        [Basket::Excise, Basket::NoVat, Basket::Mixed, Basket::Plain][((h >> 32) % 4) as usize];
+    (h % 100 < BASKET_PERCENT).then_some(kind)
+}
+
+/// Print oracle — put an [`Op::Basket`] step (made by `basket_step` from the step it precedes,
+/// so a routed lane routes it to the same register) before some steps of a drawn case.
+///
+/// Why not an `op()` arm: an arm re-rolls every draw after it — the regression corpus decodes to
+/// other sequences, and the deterministic coverage pins (the lost-answer / paid-receipt pin, the
+/// density pins) meet other counts (measured: an arm of weight 1 took the lost-answer slice's
+/// held resends from 5 to 1 in its 384 deterministic cases, under its floor of 3). A pure
+/// function of the drawn case leaves every draw where it was: every seed and every pin decodes
+/// to the same steps as without the baskets, plus the no-mutation basket steps.
+pub fn with_baskets<T: std::fmt::Debug>(
+    steps: Vec<T>,
+    basket_step: impl Fn(&T, Basket) -> T,
+) -> Vec<T> {
+    let case = format!("{steps:?}");
+    let mut out = Vec::with_capacity(steps.len() * 2);
+    for (i, step) in steps.into_iter().enumerate() {
+        if let Some(b) = basket_at(&case, i) {
+            out.push(basket_step(&step, b));
+        }
+        out.push(step);
+    }
+    out
+}
+
+/// A flat intent-stream of 1..=8 ops — shrink-first, no precondition gating. The print oracle's
+/// baskets are put between them by a pure function of the drawn ops ([`with_baskets`]).
 pub fn op_sequence() -> impl Strategy<Value = Vec<Op>> {
-    prop::collection::vec(op(), 1..=8)
+    prop::collection::vec(op(), 1..=8).prop_map(|ops| with_baskets(ops, |_, b| Op::Basket(b)))
 }
 
 /// W6 slice 2b — the multi-FN intent-stream: each op is routed to one of two tenants by index.
 /// A NEW strategy fn (appended, its own capstone + regression namespace) rather than a changed
 /// `op_sequence`: the single-FN corpus indices must keep decoding to the same ops.  Sequences
 /// run a little longer (1..=10) than the single-FN lane so a two-tenant interleave still gives
-/// each tenant a usable share.
+/// each tenant a usable share. A basket goes to the register of the step it precedes.
 pub fn multi_fn_op_sequence() -> impl Strategy<Value = Vec<(usize, Op)>> {
     prop::collection::vec((0..2usize, op()), 1..=10)
+        .prop_map(|steps| with_baskets(steps, |(r, _), b| (*r, Op::Basket(b))))
 }
