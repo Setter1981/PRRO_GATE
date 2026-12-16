@@ -1,0 +1,5 @@
+[toolchain]
+# The gateway's toolchain (rust/rust-toolchain.toml), as windows/link-relay: the build server
+# has no other.
+channel = "1.95.0"
+components = ["rustfmt", "clippy"]
