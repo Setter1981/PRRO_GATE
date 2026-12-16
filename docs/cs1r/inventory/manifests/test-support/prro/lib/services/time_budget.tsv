@@ -8,3 +8,4 @@ test-support	prro	prro	services::time_budget::tests::month_overlap_only_counts_c
 test-support	prro	prro	services::time_budget::tests::month_recompute_sums_intervals_clamped	false
 test-support	prro	prro	services::time_budget::tests::parse_ts_reads_rfc3339_and_the_sqlite_utc_form	false
 test-support	prro	prro	services::time_budget::tests::session_end_per_state	false
+test-support	prro	prro	services::time_budget::tests::touching_sessions_leave_no_gap	false
