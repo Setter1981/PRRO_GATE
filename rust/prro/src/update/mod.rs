@@ -6,9 +6,9 @@
 //! * [`manifest`] — what a release says about itself (version, urgency, the package's size
 //!   and SHA-256, the target it was built for) and the TRUST check: a detached Ed25519
 //!   signature over the manifest's exact bytes, verified with release public keys compiled
-//!   into the binary. With no key compiled in (the state until the operator generates the
-//!   release key pair) every manifest is refused and the feature is inert. Nothing in the
-//!   config can switch the check off.
+//!   into the binary (`manifest::RELEASE_PUBLIC_KEYS`: the gateway's release key, from
+//!   2026-12-16 on). A build with no key compiled in (every build before that) refuses every
+//!   manifest and never updates itself. Nothing in the config can switch the check off.
 //! * [`decision`] — WHEN an update may be installed: a pure function of the urgency and of
 //!   what is in flight. A normal update waits for every shift to close; an urgent one goes in
 //!   at the first quiet moment, open shift or not. Never over a document in flight.

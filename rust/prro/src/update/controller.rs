@@ -1234,7 +1234,8 @@ mod tests {
                 ..UpdatesCfg::default()
             },
             layout,
-            Trust::production(),
+            // A build without a release key (the production list holds one from 2026-12-16).
+            Trust::for_test(vec![], "0.0.1".parse().unwrap(), "t"),
             dir.path().join("prro.toml"),
         );
         let r = with_url.check().await.unwrap_err();
