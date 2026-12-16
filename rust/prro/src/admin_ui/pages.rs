@@ -21,7 +21,7 @@ use crate::db::repositories::register_views::{self, HeldOfflineDocument, ShiftOp
 use crate::db::repositories::ui_credentials::UiRole;
 use crate::db::repositories::{audit_log::AuditEntry, cashier_roles, operators};
 use crate::runtime::ingress::dto::StatusResponse;
-use crate::runtime::ingress::server::{build_status, key_valid_to_in, StatusBuildError};
+use crate::runtime::ingress::server::{build_status_at, key_valid_to_in, StatusBuildError};
 use crate::services::time_budget::{self, OFFLINE_MONTH_MAX_SECONDS, OFFLINE_SESSION_MAX_SECONDS};
 
 /// Journal rows per page.
@@ -183,11 +183,12 @@ async fn register_view(st: &AdminUiState, cfg: FnConfig) -> Result<RegisterView,
         .registry
         .as_ref()
         .and_then(|live| key_valid_to_in(live, &fiscal_number));
-    let status = match build_status(main, &fiscal_number, key_valid_to).await {
-        Ok(s) => Some(s),
-        Err(StatusBuildError::NoNodeState) => None,
-        Err(StatusBuildError::Read { what, err }) => return Err(internal_error(what, &err)),
-    };
+    let status =
+        match build_status_at(main, &fiscal_number, key_valid_to, st.inner.clock.as_ref()).await {
+            Ok(s) => Some(s),
+            Err(StatusBuildError::NoNodeState) => None,
+            Err(StatusBuildError::Read { what, err }) => return Err(internal_error(what, &err)),
+        };
     let shift = register_views::current_shift_opening(main, &fiscal_number)
         .await
         .map_err(|e| internal_error("shift_opening", &e))?;
@@ -489,6 +490,7 @@ pub(super) async fn overview(State(st): State<AdminUiState>, headers: HeaderMap)
     if let Some(check) = st.inner.clock_check.as_ref() {
         body.push_str(&clock_banner(&check.status()));
     }
+    body.push_str(&advice_banner(&st.inner.main).await);
     if registers.is_empty() {
         body.push_str("<div class=\"card\"><p>У шлюзі ще немає жодної каси.</p></div>");
     } else {
@@ -507,6 +509,36 @@ pub(super) async fn overview(State(st): State<AdminUiState>, headers: HeaderMap)
         esc(&kyiv_secs(now))
     ));
     signed_in_page(&st, &sess, "Каси", true, &body).await
+}
+
+/// The developer's collector's advice (`telemetry`): a newer version, a notice — TEXT ONLY;
+/// nothing else is done with it (the gateway takes no commands from the collector).
+pub(super) async fn advice_banner(pool: &sqlx::SqlitePool) -> String {
+    let Ok(Some(text)) =
+        crate::problems::store::meta_get(pool, crate::telemetry::runner::META_ADVICE).await
+    else {
+        return String::new();
+    };
+    let Ok(advice) = serde_json::from_str::<prro_telemetry_contract::Advice>(&text) else {
+        return String::new();
+    };
+    let mut out = String::new();
+    let current = env!("CARGO_PKG_VERSION");
+    if let Some(v) = advice.latest_version.filter(|v| v != current) {
+        out.push_str(&format!(
+            "<div class=\"card\" id=\"advice-version\"><p>Є новіша версія шлюзу: <b>{}</b> \
+             (у вас {}). Оновлення — лише вручну.</p></div>",
+            html::esc(&v),
+            html::esc(current)
+        ));
+    }
+    if let Some(n) = advice.notice {
+        out.push_str(&format!(
+            "<div class=\"card\" id=\"advice-notice\"><p>Повідомлення розробника: {}</p></div>",
+            html::esc(&n)
+        ));
+    }
+    out
 }
 
 /// The PC-clock check's banners (`runtime::clock_check`): the clock is wrong — until a check
