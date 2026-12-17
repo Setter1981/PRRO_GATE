@@ -2568,3 +2568,136 @@ async fn the_offline_box_is_what_the_register_gets() {
         assert_eq!(got, offline, "{fiscal_number}");
     }
 }
+
+/// The value of the hidden field `name` in `html` (the first one), as the browser would send it.
+fn hidden_value(html: &str, name: &str) -> Option<String> {
+    let marker = format!("<input type=\"hidden\" name=\"{name}\" value=\"");
+    let start = html.find(&marker)? + marker.len();
+    let end = html[start..].find('"')? + start;
+    Some(html[start..end].to_string())
+}
+
+/// The POST form of a page that goes to `action`, up to its end.
+fn post_form<'a>(html: &'a str, action: &str) -> &'a str {
+    let marker = format!("<form method=\"post\" action=\"{action}\"");
+    let start = html
+        .find(&marker)
+        .unwrap_or_else(|| panic!("a form to {action}: {html}"));
+    let end = html[start..].find("</form>").expect("the form's end") + start;
+    &html[start..end]
+}
+
+/// The hidden fields a form carries, as the browser sends them back.
+fn carried(form: &str) -> Vec<(&'static str, String)> {
+    ["csrf", "d"]
+        .into_iter()
+        .filter_map(|name| hidden_value(form, name).map(|v| (name, v)))
+        .collect()
+}
+
+/// The key step opens again for a draft (the step bar's «1 Ключ», the review's «Змінити»): it
+/// answers the page itself, with its form — the draft's id in it, the key chosen before offered
+/// and selected, the mode kept — and that form, sent back as it is, goes on to the register step.
+#[tokio::test]
+async fn the_key_step_opens_again_for_a_draft_and_its_form_goes_on() {
+    let s = stand(CommandUrl::Stub).await;
+    let key = s.key_of("Олена Бойова").await;
+    let r = s
+        .first(&[("key", &key), ("fiscal_mode", "prod")], None)
+        .await;
+    let d = draft_of(&r);
+
+    let page = s.page(&format!("/nova-kasa/klyuch?d={d}")).await;
+    assert_eq!(page.status, StatusCode::OK, "{:?}", page.location());
+    let form = post_form(&page.body, "/nova-kasa/klyuch");
+    assert_eq!(
+        hidden_value(form, "d").as_deref(),
+        Some(d.as_str()),
+        "{form}"
+    );
+    assert_eq!(
+        hidden_value(form, "csrf").as_deref(),
+        Some(s.csrf.as_str()),
+        "{form}"
+    );
+    assert!(
+        form.contains("<option value=\"current\" selected>"),
+        "{form}"
+    );
+    assert!(
+        form.contains("name=\"fiscal_mode\" value=\"prod\" checked"),
+        "{form}"
+    );
+
+    let csrf = hidden_value(form, "csrf").unwrap_or_default();
+    let r = s
+        .first_as(
+            &s.cookie,
+            &csrf,
+            &[("d", &d), ("key", "current"), ("fiscal_mode", "prod")],
+            None,
+        )
+        .await;
+    assert!(
+        r.location()
+            .is_some_and(|at| at.starts_with(&format!("/nova-kasa/kasa?d={d}"))),
+        "{:?} {}",
+        r.location(),
+        r.body
+    );
+}
+
+/// What the next step needs is in the page's forms: the register screen's forms (the pick and
+/// the typed-in one) and the review's carry the session's token and the draft's id as hidden
+/// fields — and the steps taken with exactly what the pages carried arrive where they should:
+/// the pick at the review, «Додати касу» at the register added.
+#[tokio::test]
+async fn the_pages_forms_carry_what_the_next_step_needs() {
+    let s = stand(CommandUrl::Stub).await;
+    let key = s.key_of("Олена Бойова").await;
+    let r = s
+        .first(&[("key", &key), ("fiscal_mode", "prod")], None)
+        .await;
+    let d = draft_of(&r);
+    let expected = vec![("csrf", s.csrf.clone()), ("d", d.clone())];
+
+    let list = s.follow(&r).await;
+    let pick = post_form(&list.body, "/nova-kasa/kasa/obraty");
+    assert_eq!(carried(pick), expected, "the pick: {pick}");
+    let typed = post_form(&list.body, "/nova-kasa/kasa");
+    assert_eq!(carried(typed), expected, "typed in: {typed}");
+
+    let mut fields = carried(pick);
+    fields.push(("fn", "4000000011".to_string()));
+    let fields: Vec<(&str, &str)> = fields.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let r = send(
+        &s.router,
+        post("/nova-kasa/kasa/obraty", Some(&s.cookie), &fields),
+    )
+    .await;
+    assert!(
+        r.location()
+            .is_some_and(|at| at.starts_with("/nova-kasa/perevirka")),
+        "the pick with the page's own fields: {:?} {}",
+        r.location(),
+        r.body
+    );
+
+    let review = s.follow(&r).await;
+    let add = post_form(&review.body, "/nova-kasa/perevirka");
+    assert_eq!(carried(add), expected, "the review: {add}");
+    let mut fields = carried(add);
+    fields.push(("cashier_name", "Олена Бойова".to_string()));
+    fields.extend(REVIEW_FIELDS.iter().map(|(k, v)| (*k, v.to_string())));
+    let fields: Vec<(&str, &str)> = fields.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let r = send(
+        &s.router,
+        post("/nova-kasa/perevirka", Some(&s.cookie), &fields),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert!(
+        visible_text(&r.body).contains("Касу 4000000011 додано"),
+        "«Додати касу» with the review's own fields"
+    );
+}
