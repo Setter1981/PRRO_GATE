@@ -1247,8 +1247,12 @@ async fn a_failing_look_up_never_fails_the_receipt() {
     assert_eq!(failed[0].2["failures"][0]["step"], "look_up");
     assert_eq!(failed[0].2["failures"][1]["step"], "record");
     assert_eq!(failed[0].2["lnd"], lnd_of(g.db(), &sale).await);
-    // The register goes on selling.
+    // The register goes on selling. A receipt without stamps does not go to the ledger at all:
+    // with the table gone it still adds no failure row (one that looked the ledger up for
+    // nothing would fail on the missing table and write a second CRITICAL row).
     g.sell(A, &[]).await;
+    let failed = rows_of(g.db(), EXCISE_STAMP_LEDGER_FAILED).await;
+    assert_eq!(failed.len(), 1, "{failed:#?}");
 }
 
 /// The look-up fails (a stamp's history names a document that is not there — a damaged ledger,
