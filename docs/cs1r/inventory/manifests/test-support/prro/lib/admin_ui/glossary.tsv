@@ -1,4 +1,5 @@
 test-support	prro	prro	admin_ui::glossary::tests::a_confirmation_says_offline_only_for_an_offline_document	false
+test-support	prro	prro	admin_ui::glossary::tests::a_resale_observation_reads_in_words	false
 test-support	prro	prro	admin_ui::glossary::tests::every_mode_and_shift_state_has_a_word	false
 test-support	prro	prro	admin_ui::glossary::tests::the_blocked_register_reads_with_both_ids	false
 test-support	prro	prro	admin_ui::glossary::tests::the_tip_guard_block_reads_in_words	false

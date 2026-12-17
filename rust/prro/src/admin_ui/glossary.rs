@@ -185,6 +185,12 @@ pub fn audit_event(event: &str) -> Option<&'static str> {
             "документ не видано: акцизна марка не з 4 латинських літер і 6 цифр, повторюється \
              або марок не стільки, скільки пляшок"
         }
+        // The ledger of excise stamps (operator decisions 2026-12-16, migration 055), step S1:
+        // a resale is recorded, the receipt is issued; nothing is refused yet.
+        "EXCISE_STAMP_RESALE_OBSERVED" => {
+            "чек видано, але в ньому акцизна марка, вже продана раніше (поки лише записано)"
+        }
+        "EXCISE_STAMP_LEDGER_FAILED" => "акцизні марки чека не записано в облік марок (чек видано)",
         // Documents.
         "sign_inputs_pinned" => "дані документа зафіксовано",
         "doc_signed" => "документ підписано",
@@ -300,6 +306,9 @@ pub fn document_event(event: &str, offline: Option<bool>) -> Option<&'static str
 /// The details of a journal row in words, for a row whose payload is written for the code, not
 /// for a person (an English rationale); `None` — the payload is shown as it is.
 pub fn event_details(event: &str, payload: Option<&str>) -> Option<String> {
+    if event == "EXCISE_STAMP_RESALE_OBSERVED" {
+        return resale_details(payload?);
+    }
     if event != "TIP_GUARD_STALE_LEDGER" {
         return None;
     }
@@ -320,6 +329,48 @@ pub fn event_details(event: &str, payload: Option<&str>) -> Option<String> {
         }
         _ => return None,
     })
+}
+
+/// `EXCISE_STAMP_RESALE_OBSERVED` in words: for every stamp, the earlier receipt that holds it —
+/// its register, local number, state and business time — so the operator needs no database.
+fn resale_details(payload: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(payload).ok()?;
+    let stamps = v["stamps"].as_array()?;
+    if stamps.is_empty() {
+        return None;
+    }
+    let text = |s: &serde_json::Value, key: &str| s[key].as_str().unwrap_or("невідомо").to_string();
+    let lines: Vec<String> = stamps
+        .iter()
+        .map(|s| {
+            let state = s["earlier_state"]
+                .as_str()
+                .map(|st| {
+                    doc_state(st, s["earlier_offline"].as_bool().unwrap_or(false))
+                        .map(|(w, _)| w.to_string())
+                        .unwrap_or_else(|| st.to_string())
+                })
+                .unwrap_or_else(|| "без документа".to_string());
+            let lnd = s["earlier_lnd"]
+                .as_i64()
+                .map(|n| n.to_string())
+                .unwrap_or_else(|| "—".to_string());
+            let others = match s["earlier_holders"].as_i64() {
+                Some(n) if n > 1 => format!("; усього чеків з нею: {n}"),
+                _ => String::new(),
+            };
+            format!(
+                "марка {} уже в чеку № {} каси {} від {} ({}{})",
+                text(s, "stamp"),
+                lnd,
+                text(s, "earlier_fiscal_number"),
+                text(s, "earlier_business_ts"),
+                state,
+                others
+            )
+        })
+        .collect();
+    Some(lines.join("; "))
 }
 
 /// The action that takes a register back after the tip guard's block (rehearsal 2, F7).
@@ -447,6 +498,37 @@ mod tests {
         );
         assert_eq!(event_details("TIP_GUARD_STALE_LEDGER", None), None);
         assert_eq!(event_details("TIP_GUARD_OK", Some(mismatch)), None);
+    }
+
+    /// S1 (operator decisions 2026-12-16) — a resale observation reads in words: for each stamp
+    /// the earlier receipt's local number, register, business time and state; a payload without
+    /// stamps is shown as it is.
+    #[test]
+    fn a_resale_observation_reads_in_words() {
+        assert!(audit_event("EXCISE_STAMP_RESALE_OBSERVED").is_some());
+        assert!(audit_event("EXCISE_STAMP_LEDGER_FAILED").is_some());
+        let payload = r#"{"fn":"4000000002","lnd":9,"stamps":[
+            {"stamp":"ABCD000001","earlier_fiscal_number":"4000000001","earlier_lnd":5,
+             "earlier_state":"ACK","earlier_offline":false,"earlier_business_ts":"2026-12-16T10:00:00Z"},
+            {"stamp":"ABCD000002","earlier_fiscal_number":"4000000001","earlier_lnd":6,"earlier_holders":2,
+             "earlier_state":"SENDING","earlier_offline":true,"earlier_business_ts":"2026-12-16T11:00:00Z"}]}"#;
+        assert_eq!(
+            event_details("EXCISE_STAMP_RESALE_OBSERVED", Some(payload)).as_deref(),
+            Some(
+                "марка ABCD000001 уже в чеку № 5 каси 4000000001 від 2026-12-16T10:00:00Z \
+                 (прийнято); марка ABCD000002 уже в чеку № 6 каси 4000000001 від \
+                 2026-12-16T11:00:00Z (досилається; усього чеків з нею: 2)"
+            )
+        );
+        assert_eq!(
+            event_details("EXCISE_STAMP_RESALE_OBSERVED", Some(r#"{"stamps":[]}"#)),
+            None
+        );
+        assert_eq!(
+            event_details("EXCISE_STAMP_RESALE_OBSERVED", Some("not json")),
+            None
+        );
+        assert_eq!(event_details("EXCISE_STAMP_RESALE_OBSERVED", None), None);
     }
 
     /// F7 — the blocked register's card: what happened with both ids (a missing one in words),

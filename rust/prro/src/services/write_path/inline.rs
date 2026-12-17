@@ -1084,8 +1084,17 @@ pub async fn run(
                         return refused;
                     }
                 }
-                return run_z_dispatch(pool, pool_secure, dps, sign_ctx, fn_sign, row, budget_gate)
-                    .await;
+                // Boxed like `run_staged` below (the stack note there).
+                return Box::pin(run_z_dispatch(
+                    pool,
+                    pool_secure,
+                    dps,
+                    sign_ctx,
+                    fn_sign,
+                    row,
+                    budget_gate,
+                ))
+                .await;
             }
             // Build the error FIRST so the audit code comes from code_of —
             // audit ↔ returned error agree by construction (review HTTP-1;
@@ -1223,7 +1232,14 @@ pub async fn run(
     // common first-offline-doc seam), so it fires for SHIFT_OPEN / SELL / RETURN
     // AND the Z path (`run_z_dispatch` → `run_staged`) — regardless of which doc
     // type is the session's first offline doc.  (Review Finding B + HOLE A.)
-    run_staged(
+    //
+    // Stack: `Box::pin` keeps the pipeline's future (and `run_z_dispatch`'s above), the two
+    // largest this function awaits, on the heap, so `run`'s own future stays small (13.9 KB
+    // unboxed in a debug build). Every caller embeds `run`'s future, and a debug build gives
+    // each embedding its own stack slots (no slot reuse at opt-level 0): unboxed, they were
+    // ~0.4 MB of the fuzzer's op-dispatcher frame alone, and its 2 MiB test thread overflowed.
+    // The same call, the same await, the same order — only where the future lives changes.
+    Box::pin(run_staged(
         pool,
         pool_secure,
         dps,
@@ -1232,7 +1248,7 @@ pub async fn run(
         row,
         command,
         budget_gate,
-    )
+    ))
     .await
 }
 
