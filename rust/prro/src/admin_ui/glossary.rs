@@ -260,6 +260,12 @@ pub fn audit_event(event: &str) -> Option<&'static str> {
         "OFFLINE_SESSION_ABORTED" => "офлайн-сесію скасовано",
         "OFFLINE_SESSION_LIMIT_EXCEEDED" => "перевищено ліміт офлайн-сесії (36 год)",
         "OFFLINE_MONTH_LIMIT_EXCEEDED" => "перевищено місячний ліміт офлайну (168 год)",
+        "OFFLINE_SESSION_36H_PASSED_LIMIT_LIFTED" => {
+            "офлайн-сесія триває понад 36 год — дозволено: ліміт знято (воєнний / надзвичайний стан)"
+        }
+        "OFFLINE_MONTH_168H_PASSED_LIMIT_LIFTED" => {
+            "офлайн за місяць понад 168 год — дозволено: ліміт знято (воєнний / надзвичайний стан)"
+        }
         "RETURN_ONLINE_PROBE_ATTEMPT" => "перевірка зв'язку з ДПС",
         "RETURN_ONLINE_PROBE_SUCCESS" => "зв'язок з ДПС відновлено",
         "RETURN_ONLINE_PROBE_FAILED" => "зв'язку з ДПС немає",

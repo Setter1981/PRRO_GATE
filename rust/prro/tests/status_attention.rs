@@ -459,7 +459,11 @@ async fn the_counters_count_this_registers_documents_codes_and_offline_time() {
             offline_backlog: 6,
             manual_reconciliation: 2,
             offline_codes_free: 4,
-            offline_month_seconds_used: 36_000,
+            // 10 h this month; November's session itself counts nothing here, but the gap
+            // since it holds no receipt registered online, so its December part — 1 Dec 00:00
+            // to the December session's start, 24 h — is offline time too (Order 317, V.10;
+            // owner's ruling 2026-12-16). Was 36_000 before that rule.
+            offline_month_seconds_used: 36_000 + 24 * 3600,
             offline_enabled: true,
             auto_replenish_stopped: false,
         }

@@ -212,10 +212,13 @@ impl InlineWritePath {
         // T3 (RULING 3.3/3.6) — the time-budget policy: the injected clock +
         // the per-budget enforcement toggles from config. Read fresh per call so
         // a config hot-reload (future) takes effect without a rebind.
+        // The emergency regime (owner's ruling 2026-12-16): the limits config lifts, so a
+        // crossing of one is recorded once (`offline_regime::record_crossings`).
         let budget_gate = TimeBudgetGate::new(
             self.clock.as_ref(),
             self.app.config().offline.enforcement_toggles(),
-        );
+        )
+        .with_lifted_limits(self.app.config().offline.lifted_limits());
         let own_probe = self.endpoint_probe(&registry, fn_id);
         let probe: Option<&dyn DpsReachability> = match self.reachability.as_deref() {
             Some(injected) => Some(injected),
