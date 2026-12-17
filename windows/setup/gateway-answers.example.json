@@ -8,5 +8,6 @@
       "port": 18080
     }
   ],
-  "emergency_regime": false
+  "emergency_regime": false,
+  "_telemetry_enrollment_key": "the collector's key goes here; drop the leading _ from the name to use it"
 }
