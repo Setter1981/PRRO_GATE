@@ -173,7 +173,7 @@ function Invoke-Captured([string]$exe, [string]$dir, [string[]]$arguments) {
 }
 
 # Настройки шлюза репетиции: ТЕСТОВЫЕ кассы, каждая на своём порту, демо-сервер ДПС.
-function New-GatewayToml($registers, [bool]$emergencyRegime = $false) {
+function New-GatewayToml($registers, [bool]$emergencyRegime = $false, [int]$adminPort = 8443, $site = $null) {
     $lines = @(
         '# Шлюз репетиции. ТЕСТОВАЯ касса, демо-сервер ДПС. Создано gateway-setup.cmd.'
         'app_name = "prro"'
@@ -184,8 +184,10 @@ function New-GatewayToml($registers, [bool]$emergencyRegime = $false) {
         'secure_db_path = "var/prro_secure.sqlite3"'
         ''
         '[admin_ui]'
-        'enabled = false'
-        'listen = "127.0.0.1:8443"'
+        '# Страница администрирования (журнал проблем, настройки касс, диагностика) — только на этом'
+        '# компьютере. Порт выбран при настройке: 8443 или следующий свободный до 8452.'
+        'enabled = true'
+        "listen = `"127.0.0.1:$adminPort`""
         ''
     )
     $number = 0
@@ -202,17 +204,36 @@ function New-GatewayToml($registers, [bool]$emergencyRegime = $false) {
         '[supervisor.dps]'
         "endpoint = `"$DemoDps`""
         'request_timeout_seconds = 30'
+        '# Командный API налоговой, только чтение: список касс, с которыми может работать ключ'
+        '# («Заповнити з ДПС» на странице «Нова каса» в админке).'
+        'command_url = "http://fs.tax.gov.ua:8609/fs/cmd"'
         ''
         '[offline]'
         '# При обрыве связи с ДПС касса сама уходит в офлайн (если смена открыта и есть офлайн-коды)'
         '# и сама возвращается, когда связь появится.'
         'auto_enter_on_unreachable = true'
+        '# Касса сама просит у ДПС офлайн-коды, пока она онлайн и смена открыта, когда свободных кодов'
+        '# остаётся не больше минимума (у кассы со своими мин / макс — по ним, иначе 50 и запрос 500).'
+        'auto_replenish_codes = true'
+        'auto_replenish_min_free = 50'
+        'auto_replenish_batch = 500'
         '# Военное или чрезвычайное положение (Закон 265/95-ВР, разд. II, п. 13): true снимает лимиты'
         '# офлайна 36 ч подряд и 168 ч в месяц; офлайн-коды остаются обязательными. Ответ при настройке.'
         "emergency_regime = $(if ($emergencyRegime) { 'true' } else { 'false' })"
     )
+    # Адреса отчётов разработчику и обновлений (Get-SiteSettings); пустой адрес — раздела нет.
+    if ($null -ne $site -and $site.telemetry_url) {
+        $lines += @('', '[telemetry]', '# Отчёты разработчику уходят только после согласия на странице «Шлюз» админки.', "url = $(ConvertTo-TomlString $site.telemetry_url)")
+        if ($site.enrollment_key) { $lines += "enrollment_key = $(ConvertTo-TomlString $site.enrollment_key)" }
+    }
+    if ($null -ne $site -and $site.manifest_url) {
+        $lines += @('', '[updates]', '# Обновления ВЫКЛЮЧЕНЫ: комплект их не включает никогда.', 'enabled = false', "manifest_url = $(ConvertTo-TomlString $site.manifest_url)")
+    }
     return (($lines -join "`n") + "`n")
 }
+
+# Строка TOML в кавычках: обратная косая черта и кавычка экранируются.
+function ConvertTo-TomlString([string]$value) { return '"' + $value.Replace('\', '\\').Replace('"', '\"') + '"' }
 
 # Военное или чрезвычайное положение: снять лимиты офлайна 36 ч / 168 ч? Один вопрос; Enter или
 # конец ввода — нет (лимиты действуют).
@@ -499,6 +520,17 @@ switch ($Action) {
             Fail $setUpMessage
         }
         $uniqueness = "Номери кас: кожна каса WebCheck і кожна каса шлюзу - по одному разу, порти різні$(if ($recorded.Count -gt 0) { ', з уже налаштованим на цьому шлюзі не конфліктують' }) - ok."
+        # Порты касс свободны? Сюда доходит только новая установка: уже настроенный этот шлюз (его
+        # служба держит свои порты) выше либо ничего не меняет, либо получает отказ.
+        $busy = @(Get-BusyListenerPorts $mapping.registers)
+        if ($busy.Count -gt 0) {
+            Fail ("Так настроить нельзя: порт кассы занят другой программой на этом компьютере, и шлюз на нём не запустится. Сам порт кассы не меняется - на него настроена программа кассы. Освободите порт или укажите другой (`"port`" этой кассы в файле ответов) и запустите настройку ещё раз. Ничего не записано.`n  " + ($busy -join "`n  "))
+        }
+        # Порт страницы администрирования: занятый порт не даст службе запуститься.
+        $adminPort = Select-AdminPort @($registers | ForEach-Object { [int]$_.port })
+        if ($adminPort -eq 0) {
+            Fail 'Порты 127.0.0.1:8443-8452 для страницы администрирования шлюза заняты другими программами: с такими настройками служба шлюза не запустится. Освободите один из них и запустите настройку ещё раз. Ничего не записано.'
+        }
 
         # Кассиры: из WebCheck программой импорта через шлюз — только для выбранных касс; не выходит — как раньше.
         $cashierMode = 'none'
@@ -532,6 +564,8 @@ switch ($Action) {
 
         # Лимиты офлайна: из файла ответов (emergency_regime; нет ключа — нет), иначе один вопрос.
         $emergencyRegime = if ($answers) { [bool]$answers.emergency_regime } else { Read-EmergencyRegime }
+        # Адреса отчётов разработчику и обновлений: из файла ответов, иначе по умолчанию.
+        $site = if ($answers) { $answers.site } else { Get-SiteSettings $null }
 
         # Одна сводка и одно подтверждение — до того, как что-либо записано.
         $commands = 'prro.exe migrate, admin add-fn --fiscal-mode test'
@@ -545,6 +579,8 @@ switch ($Action) {
                 checks         = @($uniqueness)
                 writes         = @($ConfigFile, $SettingsFile, "$(Join-Path $GatewayDir 'var') - базы шлюза ($commands)")
                 emergency_regime = $emergencyRegime
+                admin_port     = $adminPort
+                site           = $site
             })
         Step 'Что будет сделано - проверьте'
         foreach ($line in @($summary)) { Write-Host $line }
@@ -564,7 +600,7 @@ switch ($Action) {
 
         Step 'Папки и настройки'
         New-Item -ItemType Directory -Force -Path (Join-Path $GatewayDir 'var'), $MirrorDir | Out-Null
-        [System.IO.File]::WriteAllText($ConfigFile, (New-GatewayToml $registers $emergencyRegime), $Utf8)
+        [System.IO.File]::WriteAllText($ConfigFile, (New-GatewayToml $registers $emergencyRegime $adminPort $site), $Utf8)
         $mapping.cashiers = @(Get-PlanCashiers $registers)
         Save-RigMapping $SettingsFile $mapping
         Write-Host "  $ConfigFile"
@@ -599,6 +635,13 @@ switch ($Action) {
                 Save-RigMapping $SettingsFile $mapping
             }
             Add-Cashier $r
+        }
+
+        # Согласие на отчёты разработчику (ответ telemetry_consent) — тот же путь, что на странице «Шлюз».
+        if ($site.consent -gt 0) {
+            Step "Согласие на отчёты разработчику: уровень $($site.consent)"
+            $code = Invoke-Gateway @('admin', 'telemetry', '--config', 'prro.toml', '--level', [string]$site.consent)
+            if ($code -ne 0) { Write-Host "Согласие не дано (код $code): дайте его на странице «Шлюз» админки." -ForegroundColor Yellow }
         }
 
         Step 'Готово'
@@ -655,6 +698,11 @@ switch ($Action) {
         $problems = @(Test-RegistersAgainstRecorded @($new) $mapping.registers)
         if ($problems.Count -eq 0) { $problems = @(Test-RigMapping $candidate) }
         if ($problems.Count -gt 0) { Fail ("Так добавить нельзя:`n  " + ($problems -join "`n  ")) }
+        # Порт новой кассы свободен? (Шлюз выше проверен остановленным.)
+        $busy = @(Get-BusyListenerPorts @($new))
+        if ($busy.Count -gt 0) {
+            Fail ("Так добавить нельзя: порт кассы занят другой программой на этом компьютере, и шлюз на нём не запустится. Освободите порт или укажите другой (-Port). Ничего не изменено.`n  " + ($busy -join "`n  "))
+        }
 
         if (-not $SkipOperator) {
             if (-not $OperatorInn) { $OperatorInn = Ask 'РНОКПП кассира этой кассы, чей ключ будет подписывать (10 цифр)' '^\d{10}$' 'ровно 10 цифр' }
@@ -738,6 +786,11 @@ switch ($Action) {
         if (-not $DryRun -and -not (Test-Administrator)) { Fail 'Нужны права администратора: запустите gateway-service-on.cmd (он попросит их сам).' }
         if (Get-GatewayService) { Fail "Служба $ServiceName уже установлена. Состояние - rehearsal-status.cmd." }
         if (Get-GatewayStatus $settings) { Fail 'Шлюз сейчас работает в окне. Остановите его (Ctrl+C в окне шлюза) и запустите это ещё раз.' }
+        # Наш шлюз не работает (выше): занятый порт кассы держит другая программа.
+        $busy = @(Get-BusyListenerPorts (Get-RigMapping $settings).registers)
+        if ($busy.Count -gt 0) {
+            Fail ("Служба не установлена: порт кассы занят другой программой на этом компьютере, и шлюз на нём не запустится. Освободите порт и запустите это ещё раз.`n  " + ($busy -join "`n  "))
+        }
         $logs = Join-Path $GatewayDir 'logs'
 
         # Папка шлюза (база, пароли ключей кассиров, журналы): только SYSTEM и Администраторы.

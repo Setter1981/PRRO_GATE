@@ -80,11 +80,25 @@ answers file is in the kit.
   Without the answers file one question asks it (Y = lift; Enter or end of input = no).
   The regime lifts only the time limits — offline codes stay mandatory.
 
+  Three more optional answers. `telemetry_url` (default `https://telemetry.omela.pp.ua`; `""` =
+  no `[telemetry]` section): the collector's address; nothing is sent until consent is given on
+  the admin page «Шлюз». `telemetry_enrollment_key` (no default; letters, digits, `_`, `-`): the
+  key the collector issued, written as `[telemetry] enrollment_key` and never printed — the summary
+  says only whether it is set. `updates_manifest_url` (default
+  `https://updates.omela.pp.ua/gateway/windows-x64/manifest.json`; `""` = no `[updates]`): written
+  with `enabled = false` always — the kit never turns updates on. Both addresses must be `https://`.
+  `telemetry_consent` (`0` default — consent is given by hand on «Шлюз»; `1` / `2` — needs
+  `telemetry_url`): at the end of set-up the kit gives that level through `prro.exe admin telemetry
+  --level N`, the same audited switch as the admin page.
+
   An empty `registers` list = nothing chosen: no writes, no gateway call. Without the file the
   script lists WebCheck's registers and asks which (numbers or list positions; Enter = none),
   then a test register per chosen one; without WebCheck — the questions of before.
 - **Refusals**: a gateway register that WebCheck lists (production or test) is refused before
-  anything is written or called.
+  anything is written or called. So is a register's listener port that another program holds on
+  127.0.0.1 (set-up, `gateway-add-register`, `gateway-service-on`): the cash-register software
+  calls that port, so it is never moved; a re-run over this gateway's own installation is decided
+  before the probe. `PRRO_RIG_FREE_PORTS` (comma-separated) skips the probe for those ports — tests only.
 - **Summary**: chosen and not-chosen registers apart ("не обрані — не чіпаємо"), the gateway
   side, the cashiers ("Касири та ключі — з WebCheck …; паролі на екран не виводяться"), what is
   written where. `-DryRun` stops there; `-Yes` skips the `Y` (tests, `kit-service-smoke.ps1`).
@@ -127,7 +141,15 @@ readings and fake Defender operations; never the real `%ProgramData%\WebCheck`, 
 Defender. CI runs both in `windows-smoke` before the gateway build.
 
 The gateway in the kit is for the rehearsal only: `gateway-setup.cmd` hard-codes
-`--fiscal-mode test` and the demo DPS endpoint. Rehearsal data lives in
+`--fiscal-mode test` and the demo DPS endpoint. It also always writes, with no question,
+`[offline] auto_replenish_codes = true` (`auto_replenish_min_free = 50`, `auto_replenish_batch = 500`;
+a register with its own min / max from WebCheck uses those) — the register asks DPS for offline
+codes by itself while online with an opened shift — and `[supervisor.dps] command_url`, DPS's
+read-only command API (the registers a key may work with, for "Заповнити з ДПС" on the admin
+page's "Нова каса"). The admin page is on (`[admin_ui] enabled = true`) at `127.0.0.1:8443`, or the
+next port up to 8452 that is free at set-up time (none free → set-up refuses before writing
+anything); the summary shows its address and the factory PIN 2101, which the page asks to change
+at the first sign-in. Rehearsal data lives in
 `%ProgramData%\PrroWebCheckRig` (`PRRO_RIG_DATA` overrides it; `PRRO_WEBCHECK_TEE_SPOOL`
 overrides where the mirror reads the recording — both used by the check below).
 
