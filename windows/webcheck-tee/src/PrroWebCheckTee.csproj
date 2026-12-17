@@ -1,9 +1,11 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
   <!-- The WebCheck tee: a COM-visible .NET Framework class library, the same framework
-       WebCheck 6.0.8 targets (net461), so both live in 1С's one CLR. -->
+       WebCheck 6.0.8 targets (net461), so both live in 1С's one CLR.
+       net40: the same sources for an old Windows (Vista) that may have no .NET newer than 4.0;
+       Net40Compat.cs stands in for the two 4.5 APIs the sources use (README, "Old Windows"). -->
   <PropertyGroup>
-    <TargetFramework>net461</TargetFramework>
+    <TargetFrameworks>net461;net40</TargetFrameworks>
     <AssemblyName>PrroWebCheckTee</AssemblyName>
     <RootNamespace>PrroWebCheckTee</RootNamespace>
     <LangVersion>7.3</LangVersion>
@@ -17,6 +19,17 @@
     <PlatformTarget>AnyCPU</PlatformTarget>
     <ComVisible>false</ComVisible>
   </PropertyGroup>
+
+  <!-- The file description install.ps1 prints, so the old-Windows DLL can be told apart. -->
+  <PropertyGroup Condition="'$(TargetFramework)' == 'net40'">
+    <AssemblyTitle>PrroWebCheckTee (net40)</AssemblyTitle>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- Not even as an empty file: it would change the net461 DLL's debug id. Left out, the
+         net461 DLL is byte for byte what the single-target project built. -->
+    <Compile Remove="Net40Compat.cs" Condition="'$(TargetFramework)' != 'net40'" />
+  </ItemGroup>
 
   <ItemGroup>
     <!-- Lets the project build without Visual Studio / the Windows targeting pack. -->

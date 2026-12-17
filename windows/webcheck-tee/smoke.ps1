@@ -23,6 +23,12 @@ param(
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
+# PowerShell 2.0 (the newest for Windows Vista) runs on .NET 2.0, which cannot load a .NET 4 DLL
+# at all (and has no ConvertFrom-Json). README, "Old Windows": what to do instead.
+if ([Environment]::Version.Major -lt 4) {
+    throw "smoke.ps1 needs a PowerShell on .NET 4 (PowerShell 3.0 or newer); this is .NET $([Environment]::Version). Run it with the same DLL on another PC. Nothing was changed."
+}
+
 if ([string]::IsNullOrWhiteSpace($TeeDll)) {
     $TeeDll = Join-Path $PSScriptRoot 'PrroWebCheckTee.dll'
 }

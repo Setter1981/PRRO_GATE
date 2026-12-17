@@ -37,10 +37,20 @@ param(
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
+# Windows PowerShell 2.0 - the newest there is for Windows Vista - runs on .NET 2.0, so nothing
+# newer is used here: no $PSScriptRoot, [string]::IsNullOrWhiteSpace or RegistryKey.Dispose().
+# .NET 2.0 cannot pick a registry view (RegistryKey.OpenBaseKey is .NET 4): there the script works
+# on the one view a 32-bit Windows has, and refuses a 64-bit Windows.
+$Clr2 = [Environment]::Version.Major -lt 4
+if ($Clr2 -and (([IntPtr]::Size -eq 8) -or (Test-Path Env:\PROCESSOR_ARCHITEW6432))) {
+    throw 'PowerShell on .NET 2.0 (PowerShell 2.0) on 64-bit Windows is not handled: it cannot reach both registry views. Nothing changed.'
+}
+function Test-Blank([string]$s) { $s.Trim().Length -eq 0 }
+
 # Not a parameter default: under `powershell -File`, Windows PowerShell 5.1 leaves
-# $PSScriptRoot empty while the param block is being bound.
-if ([string]::IsNullOrWhiteSpace($TeeDll)) {
-    $TeeDll = Join-Path $PSScriptRoot 'PrroWebCheckTee.dll'
+# $PSScriptRoot empty while the param block is being bound (and 2.0 has none in a script).
+if (Test-Blank $TeeDll) {
+    $TeeDll = Join-Path (Split-Path -Parent $MyInvocation.MyCommand.Path) 'PrroWebCheckTee.dll'
 }
 
 # The two entry points: ProgID 1C asks for, the tee class that answers instead, and the
@@ -62,6 +72,8 @@ if (-not (Test-Path -LiteralPath $TeeDll)) {
     throw "Tee DLL not found: $TeeDll"
 }
 $TeeDll = (Resolve-Path -LiteralPath $TeeDll).Path
+# Which build: "PrroWebCheckTee (net40)" is the one for an old .NET (README, "Old Windows").
+Write-Host "Tee DLL: $TeeDll [$([Diagnostics.FileVersionInfo]::GetVersionInfo($TeeDll).FileDescription)]"
 
 # Per-user registrations shadow HKLM in HKCR; the tee would then be bypassed silently.
 foreach ($entry in $Entries) {
@@ -72,19 +84,23 @@ foreach ($entry in $Entries) {
     }
 }
 
+# View: the name of a [Microsoft.Win32.RegistryView] (the type itself is .NET 4).
 $views = @(
-    @{ Name = '64-bit'; View = [Microsoft.Win32.RegistryView]::Registry64; RegFlag = '/reg:64';
+    @{ Name = '64-bit'; View = 'Registry64'; RegFlag = '/reg:64';
        Regasm = (Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\regasm.exe') },
-    @{ Name = '32-bit'; View = [Microsoft.Win32.RegistryView]::Registry32; RegFlag = '/reg:32';
+    @{ Name = '32-bit'; View = 'Registry32'; RegFlag = '/reg:32';
        Regasm = (Join-Path $env:WINDIR 'Microsoft.NET\Framework\v4.0.30319\regasm.exe') }
 )
-if (-not [Environment]::Is64BitOperatingSystem) {
+# On .NET 2.0 only a 32-bit Windows gets this far (above).
+if ($Clr2 -or -not [Environment]::Is64BitOperatingSystem) {
     $views = @($views | Where-Object { $_.Name -eq '32-bit' })
 }
 
 $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
 
 function Open-Hklm($view) {
+    # .NET 2.0: the process's own view - on a 32-bit Windows, the only one.
+    if ($Clr2) { return [Microsoft.Win32.Registry]::LocalMachine }
     [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, $view)
 }
 
@@ -102,8 +118,8 @@ foreach ($entry in $Entries) {
         try {
             $key = $hklm.OpenSubKey($progIdKey)
             if ($null -ne $key) {
-                try { $current = [string]$key.GetValue('') } finally { $key.Dispose() }
-                if ([string]::IsNullOrWhiteSpace($current)) {
+                try { $current = [string]$key.GetValue('') } finally { $key.Close() }
+                if (Test-Blank $current) {
                     throw "[$($v.Name)] $($entry.ProgId) has no CLSID value - WebCheck's registration looks broken; nothing changed."
                 }
                 $registeredIn += $v
@@ -120,12 +136,12 @@ foreach ($entry in $Entries) {
                 if ($null -ne $settings) {
                     try {
                         $recorded = [string]$settings.GetValue($entry.Value)
-                        if (-not [string]::IsNullOrWhiteSpace($recorded)) { $real = $recorded }
-                    } finally { $settings.Dispose() }
+                        if (-not (Test-Blank $recorded)) { $real = $recorded }
+                    } finally { $settings.Close() }
                 }
             }
         } finally {
-            $hklm.Dispose()
+            $hklm.Close()
         }
     }
 
@@ -133,7 +149,7 @@ foreach ($entry in $Entries) {
         Write-Host "$($entry.ProgId): not registered on this PC - skipped."
         continue
     }
-    if ([string]::IsNullOrWhiteSpace($real)) {
+    if (Test-Blank $real) {
         throw "$($entry.ProgId) already points at the tee, but the real WebCheck CLSID is not recorded anywhere. Restore the ProgID from a backup-*.reg file in $DataRoot or re-register WebCheck; nothing changed."
     }
     if (@($TeeClsids | Where-Object { $_ -ieq $real }).Count -gt 0) {
@@ -188,9 +204,9 @@ foreach ($item in $plan) {
             $settings = $hklm.CreateSubKey($SettingKey)
             try {
                 $settings.SetValue($item.Entry.Value, $item.Real, [Microsoft.Win32.RegistryValueKind]::String)
-            } finally { $settings.Dispose() }
+            } finally { $settings.Close() }
         } finally {
-            $hklm.Dispose()
+            $hklm.Close()
         }
         Write-Host "[$($v.Name)] $($item.Entry.ProgId): real class recorded; backup: $backup"
     }
@@ -210,10 +226,10 @@ foreach ($item in $plan) {
             $key = $hklm.OpenSubKey($item.ProgIdKey, $true)
             try {
                 $key.SetValue('', $item.Entry.TeeClsid, [Microsoft.Win32.RegistryValueKind]::String)
-            } finally { $key.Dispose() }
+            } finally { $key.Close() }
             Write-Host "[$($v.Name)] $($item.Entry.ProgId) now points at the tee."
         } finally {
-            $hklm.Dispose()
+            $hklm.Close()
         }
     }
 }
