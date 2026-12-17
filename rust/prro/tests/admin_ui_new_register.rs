@@ -2701,3 +2701,56 @@ async fn the_pages_forms_carry_what_the_next_step_needs() {
         "«Додати касу» with the review's own fields"
     );
 }
+
+/// From the review, another register picked from the list replaces the one picked before.
+#[tokio::test]
+async fn a_register_picked_after_the_review_replaces_the_picked_one() {
+    let s = stand(CommandUrl::Stub).await;
+    let d = at_the_review(&s).await;
+    let r = s
+        .form("/nova-kasa/kasa/obraty", &d, &[("fn", "4000000014")])
+        .await;
+    assert!(
+        r.location()
+            .is_some_and(|at| at.starts_with("/nova-kasa/perevirka")),
+        "{:?} {}",
+        r.location(),
+        r.body
+    );
+    let text = visible_text(&s.page(&format!("/nova-kasa/perevirka?d={d}")).await.body);
+    assert!(
+        text.contains("4000000014") && !text.contains("4000000011"),
+        "{text}"
+    );
+}
+
+/// A draft refused at the review (something missing) keeps the time it had left: a moment later
+/// — the runtime's timers given the chance to fire — it is still there, and «Додати касу» with
+/// what was missing adds the register.
+#[tokio::test]
+async fn a_draft_refused_at_the_review_is_still_there_a_moment_later() {
+    let s = stand(CommandUrl::Stub).await;
+    let d = at_the_review(&s).await;
+    let mut fields = vec![("cashier_name", "")];
+    fields.extend(REVIEW_FIELDS);
+    let r = s.form("/nova-kasa/perevirka", &d, &fields).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+
+    // A sweep due now fires within this; the draft's own is some fifteen minutes away.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        s.state.new_register_drafts(),
+        1,
+        "still there a moment later"
+    );
+
+    let mut fields = vec![("cashier_name", "Олена Бойова")];
+    fields.extend(REVIEW_FIELDS);
+    let r = s.form("/nova-kasa/perevirka", &d, &fields).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert!(
+        visible_text(&r.body).contains("Касу 4000000011 додано"),
+        "{}",
+        r.body
+    );
+}
