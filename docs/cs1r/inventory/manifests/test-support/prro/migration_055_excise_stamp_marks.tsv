@@ -1,0 +1,3 @@
+test-support	prro	prro::migration_055_excise_stamp_marks	the_backfill_marks_every_stamp_of_every_sale_and_return_and_skips_what_it_cannot_read	false
+test-support	prro	prro::migration_055_excise_stamp_marks	the_invariant_scan_sees_every_corrupted_mark	false
+test-support	prro	prro::migration_055_excise_stamp_marks	the_table_refuses_what_the_ledger_never_holds	false
