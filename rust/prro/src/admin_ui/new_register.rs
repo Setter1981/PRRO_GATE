@@ -3048,6 +3048,33 @@ mod tests {
         assert!(!key.exists() && cer.exists(), "an older certificate stays");
     }
 
+    /// The key file cap is exact: a file of exactly [`MAX_KEY_BYTES`] is read and judged for what
+    /// it is; one byte more is refused as too big.
+    #[test]
+    fn a_key_file_at_the_cap_is_read_and_one_byte_more_is_too_big() {
+        let dir = tempfile::tempdir().unwrap();
+        let refusal = |len: usize| {
+            let part = forms::Part {
+                name: "key_file".to_string(),
+                filename: Some("kasyr.jks".to_string()),
+                data: Zeroizing::new(vec![0u8; len]),
+            };
+            open_new(dir.path(), &part, Zeroizing::new(b"secret".to_vec()), t0())
+                .err()
+                .unwrap_or_default()
+        };
+        let at_cap = refusal(MAX_KEY_BYTES);
+        assert!(
+            at_cap.starts_with("Файл не схожий на ключ"),
+            "at the cap: read, then judged for what it is: {at_cap}"
+        );
+        let past = refusal(MAX_KEY_BYTES + 1);
+        assert!(
+            past.starts_with("Файл ключа завеликий"),
+            "one byte past the cap: {past}"
+        );
+    }
+
     impl Drafts {
         fn ids(&self) -> Vec<String> {
             self.lock().iter().map(|d| d.id.clone()).collect()

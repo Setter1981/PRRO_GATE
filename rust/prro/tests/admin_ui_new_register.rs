@@ -36,10 +36,13 @@ use prro::crypto::{
 use prro::db::repositories::operators::{self, NewOperator};
 use prro::db::{open_pool, open_secure_pool};
 use prro::runtime::bindings::{KeyLoadFailure, OperatorKeyLoader};
+use prro::runtime::clock_check::{check_once, ClockCheck};
 use prro::runtime::coding::Coding;
 use prro::services::time_budget::Clock;
 use prro::services::write_path::stage_sign::SigningContext;
-use prro::transports::dps_cmd::NOT_SUPPORTED_IN_DEMO;
+use prro::transports::dps_cmd::{
+    CommandClientSettings, UnsignedCommandClient, NOT_SUPPORTED_IN_DEMO,
+};
 use sqlx::SqlitePool;
 use tokio::sync::Notify;
 use tower::ServiceExt;
@@ -400,16 +403,19 @@ async fn stand_full(url: CommandUrl, answer: Answer, fiscal: Fiscal) -> Stand {
         answer,
         fiscal,
         Arc::new(prro::runtime::key_loader::JksOperatorKeyLoader),
+        None,
     )
     .await
 }
 
-/// [`stand_full`] with `loader` as the page's key loader.
+/// [`stand_full`] with `loader` as the page's key loader and, when given, `check` as the PC-clock
+/// check the page reads.
 async fn stand_loaded(
     url: CommandUrl,
     answer: Answer,
     fiscal: Fiscal,
     loader: Arc<dyn OperatorKeyLoader>,
+    check: Option<ClockCheck>,
 ) -> Stand {
     let dir = tempfile::tempdir().unwrap();
     let stub = MockServer::start().await;
@@ -463,6 +469,10 @@ async fn stand_loaded(
         10,
     )
     .with_settings(settings);
+    let state = match check {
+        Some(check) => state.with_clock_check(check),
+        None => state,
+    };
     let router = admin_ui::router(state.clone());
     let (cookie, csrf) = sign_in(&router).await;
     Stand {
@@ -2072,6 +2082,10 @@ async fn a_register_the_service_would_not_start_with_is_refused_on_the_first_scr
 
 // ── «Додати касу» whose request is dropped half-way ─────────────────────────────────────────
 
+/// How long a test waits for something the flow does at once — a bound, so that a flow that
+/// never does it fails the test instead of hanging it.
+const WAIT: Duration = Duration::from_secs(10);
+
 /// The service's own key loader that, armed, parks the next load until released — the point of
 /// «Додати касу» where the register is already added and its cashier not yet
 /// (`register_operator` opens the key just before it writes the cashier) — or panics there.
@@ -2121,6 +2135,12 @@ async fn up_to_the_review(s: &Stand) -> (String, Vec<(&'static str, String)>) {
         .form("/nova-kasa/kasa/obraty", &d, &[("fn", "4000000011")])
         .await;
     assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
+    assert!(
+        r.location()
+            .is_some_and(|at| at.starts_with("/nova-kasa/perevirka")),
+        "the pick leads to the review: {:?}",
+        r.location()
+    );
     let mut fields = vec![
         ("csrf", s.csrf.clone()),
         ("d", d.clone()),
@@ -2143,6 +2163,7 @@ async fn a_dropped_request_does_not_cut_the_adding_off_half_way() {
         Answer::Objects(OBJECTS.to_string()),
         Fiscal::Production,
         loader.clone(),
+        None,
     )
     .await;
     let (_, fields) = up_to_the_review(&s).await;
@@ -2152,7 +2173,26 @@ async fn a_dropped_request_does_not_cut_the_adding_off_half_way() {
     loader.armed.store(true, Ordering::SeqCst);
     let router = s.router.clone();
     let in_flight = tokio::spawn(async move { router.oneshot(request).await });
-    loader.reached.notified().await;
+    // Bounded: an adding that never gets as far as the cashier's key fails here at once — it
+    // does not leave the test waiting for a key that is never opened.
+    if tokio::time::timeout(WAIT, loader.reached.notified())
+        .await
+        .is_err()
+    {
+        let answered = if in_flight.is_finished() {
+            match in_flight.await {
+                Ok(Ok(r)) => format!("answered {}", r.status()),
+                _ => "failed".to_string(),
+            }
+        } else {
+            in_flight.abort();
+            "was still running".to_string()
+        };
+        panic!(
+            "«Додати касу» did not get as far as the cashier's key within {WAIT:?}: the request \
+             {answered}"
+        );
+    }
     assert!(
         s.registers()
             .await
@@ -2166,7 +2206,9 @@ async fn a_dropped_request_does_not_cut_the_adding_off_half_way() {
         Ok(_) => panic!("the request was not dropped"),
     }
     loader.release.notify_one();
-    s.state.settings_idle().await;
+    tokio::time::timeout(WAIT, s.state.settings_idle())
+        .await
+        .expect("the adding finished: its settings lock was given back");
 
     assert_eq!(
         s.cashiers("4000000011").await.len(),
@@ -2189,6 +2231,7 @@ async fn a_panic_while_adding_is_the_failure_page_never_a_success() {
         Answer::Objects(OBJECTS.to_string()),
         Fiscal::Production,
         loader.clone(),
+        None,
     )
     .await;
     let (_, fields) = up_to_the_review(&s).await;
@@ -2205,10 +2248,323 @@ async fn a_panic_while_adding_is_the_failure_page_never_a_success() {
         text.contains("Помилка") && !text.contains("додано"),
         "{text}"
     );
-    s.state.settings_idle().await;
+    tokio::time::timeout(WAIT, s.state.settings_idle())
+        .await
+        .expect("the settings lock was given back");
     assert!(s.cashiers("4000000011").await.is_empty());
     assert!(
         !s.keys_dir.join("kasyr.jks").exists(),
         "the uploaded key file is taken out again"
     );
+}
+
+// ── what the mutation gate found unpinned (PR #560): each a thing a person sees ──────────────
+
+/// A known key's draft up to the review of register 4000000011 (the third screen); its id.
+async fn at_the_review(s: &Stand) -> String {
+    let key = s.key_of("Олена Бойова").await;
+    let r = s
+        .first(&[("key", &key), ("fiscal_mode", "prod")], None)
+        .await;
+    let d = draft_of(&r);
+    let r = s
+        .form("/nova-kasa/kasa/obraty", &d, &[("fn", "4000000011")])
+        .await;
+    assert!(
+        r.location()
+            .is_some_and(|at| at.starts_with("/nova-kasa/perevirka")),
+        "at the review: {:?} {}",
+        r.location(),
+        r.body
+    );
+    d
+}
+
+/// A browser posts the file field even when no file was chosen: a part with an empty name and
+/// no bytes. That is no file — a key chosen from the list goes on; it is not «a key AND a
+/// file».
+#[tokio::test]
+async fn an_empty_file_field_is_no_file() {
+    let s = stand(CommandUrl::Stub).await;
+    let key = s.key_of("Олена Бойова").await;
+    let r = s
+        .first(
+            &[("key", &key), ("fiscal_mode", "prod")],
+            Some(("", &b""[..])),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", visible_text(&r.body));
+}
+
+/// A file the person chose is that file even when it is empty: it is judged (not a key) — not
+/// taken for no file at all.
+#[tokio::test]
+async fn a_chosen_but_empty_key_file_is_judged_not_taken_for_none() {
+    let s = stand(CommandUrl::Stub).await;
+    let r = s
+        .first(
+            &[
+                ("key", "new"),
+                ("password", PASSWORD),
+                ("fiscal_mode", "prod"),
+            ],
+            Some(("kasyr.jks", &b""[..])),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+    let text = visible_text(&r.body);
+    assert!(
+        text.contains("Файл не схожий на ключ, який шлюз уміє відкрити"),
+        "{text}"
+    );
+    assert!(!text.contains("Не заповнено"), "{text}");
+}
+
+/// «Give the key file and its password again» is said only when a file came with the form (the
+/// gateway keeps neither) — not when no file was given at all.
+#[tokio::test]
+async fn give_the_file_again_is_said_only_when_a_file_came() {
+    let s = stand(CommandUrl::Stub).await;
+    let r = s
+        .first(&[("key", "new"), ("fiscal_mode", "prod")], None)
+        .await;
+    let text = visible_text(&r.body);
+    assert!(
+        text.contains("Не заповнено: файл ключа, пароль до ключа."),
+        "{text}"
+    );
+    assert!(!text.contains("вкажіть їх ще раз"), "no file came: {text}");
+
+    let r = s
+        .first(
+            &[("key", "new"), ("fiscal_mode", "prod")],
+            Some(("kasyr.jks", &new_key())),
+        )
+        .await;
+    let text = visible_text(&r.body);
+    assert!(
+        text.contains("Не заповнено: пароль до ключа.")
+            && text.contains("Файл ключа й пароль шлюз не зберігає — вкажіть їх ще раз."),
+        "a file came: {text}"
+    );
+}
+
+/// The key list keeps the person's choice: «Новий ключ» on the entry page; after a refusal, the
+/// known key chosen — that option and no other is `selected`.
+#[tokio::test]
+async fn the_key_list_keeps_the_choice() {
+    let s = stand(CommandUrl::Stub).await;
+    let entry = s.page("/nova-kasa").await;
+    let flow = flow_part(&entry.body);
+    assert_eq!(flow.matches(" selected>").count(), 1, "{flow}");
+    assert!(flow.contains("<option value=\"new\" selected>"), "{flow}");
+
+    let key = s.key_of("Олена Бойова").await;
+    let r = s.first(&[("key", &key)], None).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "no mode: refused");
+    let flow = flow_part(&r.body);
+    assert_eq!(flow.matches(" selected>").count(), 1, "{flow}");
+    assert!(
+        flow.contains(&format!("<option value=\"{key}\" selected>")),
+        "{flow}"
+    );
+}
+
+/// The PC-clock line of the gateway's settings: nothing while no check has gone without an
+/// answer; from the first check without one, the sentence with the count.
+#[tokio::test]
+async fn the_clock_check_line_appears_from_the_first_check_without_an_answer() {
+    let check = ClockCheck::default();
+    let s = stand_loaded(
+        CommandUrl::Stub,
+        Answer::Objects(OBJECTS.to_string()),
+        Fiscal::Production,
+        Arc::new(prro::runtime::key_loader::JksOperatorKeyLoader),
+        Some(check.clone()),
+    )
+    .await;
+    let entry = visible_text(&s.page("/nova-kasa").await.body);
+    assert!(
+        !entry.contains("пройшли без відповіді") && !entry.contains("Налаштування шлюзу:"),
+        "no check without an answer yet: {entry}"
+    );
+
+    // One check without an answer: the tax service's address is a closed local port.
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = closed.local_addr().unwrap().port();
+    drop(closed);
+    let cfg = AppConfig::from_toml(&config_toml(s.dir.path())).unwrap();
+    let client = UnsignedCommandClient::new(CommandClientSettings::new(format!(
+        "http://127.0.0.1:{port}/fs/cmd"
+    )));
+    check_once(
+        &s.main,
+        &cfg.supervisor,
+        &client,
+        s.clock.as_ref(),
+        Duration::from_secs(60),
+        &check,
+    )
+    .await;
+    assert_eq!(check.status().consecutive_failures, 1);
+    let entry = visible_text(&s.page("/nova-kasa").await.body);
+    assert!(
+        entry.contains("Останні перевірки годинника за ДПС (1) пройшли без відповіді"),
+        "{entry}"
+    );
+}
+
+/// A failure page keeps its own status: when the gateway's data cannot be read, a page of the
+/// flow is the error page (500) — not the flow's «gone» (410) it would otherwise be.
+#[tokio::test]
+async fn a_failure_page_keeps_its_status() {
+    let s = stand(CommandUrl::Stub).await;
+    s.secure.close().await;
+    let r = s.page("/nova-kasa/kasa?d=no-such-draft").await;
+    assert_eq!(r.status, StatusCode::INTERNAL_SERVER_ERROR, "{}", r.body);
+    assert!(visible_text(&r.body).contains("Помилка"), "{}", r.body);
+}
+
+/// A known key that no longer opens (its file gone) is refused on the first screen in the
+/// gateway's words for that.
+#[tokio::test]
+async fn a_known_key_whose_file_is_gone_is_refused_in_plain_words() {
+    let s = stand(CommandUrl::Stub).await;
+    let key = s.key_of("Олена Бойова").await;
+    std::fs::remove_file(s.dir.path().join("keys").join("prod.pfx")).unwrap();
+    let r = s
+        .first(&[("key", &key), ("fiscal_mode", "prod")], None)
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+    let text = visible_text(&r.body);
+    assert!(
+        text.contains("Файл ключа не знайдено або його не вдалося прочитати — перевірте шлях."),
+        "{text}"
+    );
+}
+
+/// Each register of the list carries its name as the tax service gives it.
+#[tokio::test]
+async fn a_listed_register_carries_its_name() {
+    let s = stand(CommandUrl::Stub).await;
+    let key = s.key_of("Олена Бойова").await;
+    let r = s
+        .first(&[("key", &key), ("fiscal_mode", "prod")], None)
+        .await;
+    let page = s.follow(&r).await;
+    for row in ["4000000011</b> · Каса 1", "4000000014</b> · Каса 4"] {
+        assert!(page.body.contains(row), "{row}: {}", page.body);
+    }
+}
+
+/// The search field counts every row the list shows — the registers to pick AND those already
+/// in this gateway: nine rows, four of them already added, get it.
+#[tokio::test]
+async fn the_search_field_counts_the_registers_already_added_too() {
+    let s = stand_with(CommandUrl::Stub, Answer::Objects(many(9))).await;
+    for f in ["4000000101", "4000000102", "4000000103", "4000000104"] {
+        register(&s.main, f, "prod").await;
+    }
+    let key = s.key_of("Олена Бойова").await;
+    let r = s
+        .first(&[("key", &key), ("fiscal_mode", "prod")], None)
+        .await;
+    let page = s.follow(&r).await;
+    assert_eq!(
+        page.body.matches("name=\"fn\" value=\"").count(),
+        5,
+        "five to pick"
+    );
+    assert!(
+        page.body.contains("Пошук за номером або адресою"),
+        "nine rows: the search field"
+    );
+}
+
+/// From the review, the register screen opens again (the «Змінити касу» link): its list is
+/// shown, it does not send the person back to the review.
+#[tokio::test]
+async fn the_register_screen_opens_again_from_the_review() {
+    let s = stand(CommandUrl::Stub).await;
+    let d = at_the_review(&s).await;
+    let page = s.page(&format!("/nova-kasa/kasa?d={d}")).await;
+    assert_eq!(page.status, StatusCode::OK, "{:?}", page.location());
+    assert!(page.body.contains("name=\"fn\" value=\"4000000014\""));
+}
+
+/// From the review, «Запитати ДПС ще раз» on the register screen asks again and comes back to
+/// the register screen.
+#[tokio::test]
+async fn asking_again_after_the_review_asks() {
+    let s = stand(CommandUrl::Stub).await;
+    let d = at_the_review(&s).await;
+    let before = s.requests().await.len();
+    let r = s.form("/nova-kasa/kasa/z-dps", &d, &[]).await;
+    assert!(
+        r.location()
+            .is_some_and(|at| at.starts_with("/nova-kasa/kasa?")),
+        "back to the register screen: {:?}",
+        r.location()
+    );
+    assert_eq!(s.requests().await.len(), before + 1, "asked once more");
+}
+
+/// From the review, a register typed in on the register screen replaces the picked one.
+#[tokio::test]
+async fn a_register_typed_in_after_the_review_replaces_the_picked_one() {
+    let s = stand(CommandUrl::Stub).await;
+    let d = at_the_review(&s).await;
+    let r = s
+        .form(
+            "/nova-kasa/kasa",
+            &d,
+            &[("fn", "4000000031"), ("tax_number", "12345678")],
+        )
+        .await;
+    assert!(
+        r.location()
+            .is_some_and(|at| at.starts_with("/nova-kasa/perevirka")),
+        "{:?} {}",
+        r.location(),
+        r.body
+    );
+    let text = visible_text(&s.page(&format!("/nova-kasa/perevirka?d={d}")).await.body);
+    assert!(
+        text.contains("4000000031") && !text.contains("4000000011"),
+        "{text}"
+    );
+}
+
+/// The review's offline box is what the register gets: ticked — it may work offline; not
+/// ticked — it may not.
+#[tokio::test]
+async fn the_offline_box_is_what_the_register_gets() {
+    let s = stand(CommandUrl::Stub).await;
+    for (fiscal_number, offline) in [("4000000011", true), ("4000000014", false)] {
+        let key = s.key_of("Олена Бойова").await;
+        let r = s
+            .first(&[("key", &key), ("fiscal_mode", "prod")], None)
+            .await;
+        let d = draft_of(&r);
+        s.form("/nova-kasa/kasa/obraty", &d, &[("fn", fiscal_number)])
+            .await;
+        let mut fields = vec![
+            ("cashier_name", "Олена Бойова"),
+            ("min_offline_codes", "0"),
+            ("max_offline_codes", "0"),
+        ];
+        if offline {
+            fields.push(("offline_enabled", "1"));
+        }
+        let r = s.form("/nova-kasa/perevirka", &d, &fields).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+        let got: bool = sqlx::query_scalar(
+            "SELECT offline_enabled FROM fiscal_number_config WHERE fiscal_number = ?",
+        )
+        .bind(fiscal_number)
+        .fetch_one(&s.main)
+        .await
+        .unwrap();
+        assert_eq!(got, offline, "{fiscal_number}");
+    }
 }
