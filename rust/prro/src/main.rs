@@ -1109,10 +1109,7 @@ fn run_as_service(
     let service_name = name.clone();
     service::windows::run(&name, stop_wait, move |stop| {
         tracing::info!(service = %service_name, config = %config.display(), "service starting");
-        let runtime = match tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()
-        {
+        let runtime = match prro::runtime::async_runtime::build() {
             Ok(runtime) => runtime,
             Err(error) => {
                 tracing::error!(%error, "could not start the async runtime");
@@ -1177,10 +1174,7 @@ fn main() -> anyhow::Result<()> {
         // ERROR / WARN counted by call site (`telemetry::logs`): never blocks logging.
         .with(prro::telemetry::logs::ErrorCountLayer)
         .init();
-    tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()?
-        .block_on(run(cli))
+    prro::runtime::async_runtime::build()?.block_on(run(cli))
 }
 
 async fn run(cli: Cli) -> anyhow::Result<()> {
