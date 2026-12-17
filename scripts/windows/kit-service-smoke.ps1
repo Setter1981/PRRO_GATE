@@ -83,6 +83,10 @@ try {
         '-WebCheckFn', '4000000002', '-Port', "$Port", '-SkipOperator', '-Yes')
     Check 'the kit sets the gateway up' ($code -eq 0) "exit=$code"
     Check 'the config and the databases are there' ((Test-Path (Join-Path $data 'gateway\prro.toml')) -and (Test-Path (Join-Path $data 'gateway\var\prro.sqlite3')))
+    # The setup ran this prro.exe's migrate and add-fn on that file: its config parser took it.
+    $tomlText = if (Test-Path (Join-Path $data 'gateway\prro.toml')) { [IO.File]::ReadAllText((Join-Path $data 'gateway\prro.toml')) } else { '' }
+    Check 'the config prro.exe accepted asks for offline codes by itself and names the command API' ($tomlText.Contains('auto_replenish_codes = true') -and $tomlText.Contains('command_url = "http://fs.tax.gov.ua:8609/fs/cmd"'))
+    Check 'the config prro.exe accepted names the collector and the update site, updates off' (($tomlText -match '(?ms)^\[telemetry\]$.*?^url = "https://') -and ($tomlText -match '(?ms)^\[updates\]$.*?^enabled = false$'))
 
     if (-not $isAdmin) {
         $code = Invoke-Kit @('-Action', 'GatewayServiceOn')
@@ -97,6 +101,12 @@ try {
         Check 'the service is running' (($null -ne $service) -and ($service.Status -eq 'Running'))
         $answer = Get-Answer
         Check 'the gateway answers GET /v1/status' (($null -ne $answer) -and ($answer.fiscal_number -eq $FiscalNumber))
+        # The admin page on the port the kit chose: one GET of its sign-in page, no PIN sent.
+        $login = $null
+        if ($tomlText -match 'listen = "127\.0\.0\.1:(\d+)"') {
+            try { $login = Invoke-WebRequest -Uri "http://127.0.0.1:$($Matches[1])/login" -UseBasicParsing -TimeoutSec 5 } catch { $login = $null }
+        }
+        Check 'the admin page answers with its sign-in page' (($null -ne $login) -and ([string]$login.Content).Contains('action="/login"'))
         Check 'the service logs into the kit''s data folder' (@(Get-ChildItem -Path (Join-Path $data 'gateway\logs') -Filter 'prro-service-*.log' -ErrorAction SilentlyContinue).Count -ge 1)
         # The gateway folder (ledger, protected store, logs): SYSTEM and Administrators only.
         . (Join-Path $kit 'rig-trust.ps1')

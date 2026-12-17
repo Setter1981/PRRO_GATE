@@ -188,14 +188,53 @@ function Get-JsonField($object, [string]$name) {
     return $property.Value
 }
 
+# Адреса отчётов разработчику и обновлений из файла ответов ($json; $null — файла нет): нет ответа —
+# адрес по умолчанию, пустая строка — раздел не пишется. Ключ сборщика (telemetry_enrollment_key) —
+# секрет: ни в одном сообщении нет его значения, в отказе — только имя ответа.
+function Get-SiteSettings($json) {
+    $problems = @()
+    $urls = @{}
+    foreach ($pair in @(@('telemetry_url', 'https://telemetry.omela.pp.ua'), @('updates_manifest_url', 'https://updates.omela.pp.ua/gateway/windows-x64/manifest.json'))) {
+        $value = Get-JsonField $json $pair[0]
+        if ($null -eq $value) { $value = $pair[1] }
+        if ($value -isnot [string] -or ($value -ne '' -and $value -notmatch '^https://[^/\s"\\@]+(/[^\s"\\]*)?\z')) {
+            $problems += "$($pair[0]) — адрес https://... (без пробелов, кавычек и имени пользователя) или пустая строка (тогда раздел не пишется)."
+            $value = ''
+        }
+        $urls[$pair[0]] = [string]$value
+    }
+    $key = Get-JsonField $json 'telemetry_enrollment_key'
+    if ($null -eq $key) { $key = '' }
+    if ($key -isnot [string] -or ($key -ne '' -and $key -notmatch '^[A-Za-z0-9_-]+\z')) {
+        $problems += 'telemetry_enrollment_key — ключ, выданный сборщиком: только латинские буквы, цифры, «_» и «-» (значение не показывается).'
+        $key = ''
+    }
+    # Согласие на отчёты: 0 (по умолчанию) — настройка его не даёт; 1 / 2 — даёт через prro.exe admin telemetry.
+    $consent = Get-JsonField $json 'telemetry_consent'
+    if ($null -eq $consent) { $consent = 0 }
+    # Целое из JSON — [int] в Windows PowerShell 5.1 и [long] в PowerShell 7; строка, дробь и true/false — не ответ.
+    if (($consent -isnot [int] -and $consent -isnot [long]) -or $consent -lt 0 -or $consent -gt 2) {
+        $problems += 'telemetry_consent — 0, 1 или 2 (0 — согласие даётся вручную на странице «Шлюз»; 1 — статистика и ошибки; 2 — и расширенная диагностика).'
+        $consent = 0
+    }
+    elseif ($consent -gt 0 -and -not $urls['telemetry_url']) { $problems += 'telemetry_consent 1 или 2 — только с адресом telemetry_url.' }
+    return [pscustomobject]@{ telemetry_url = $urls['telemetry_url']; enrollment_key = [string]$key; manifest_url = $urls['updates_manifest_url']; consent = [int]$consent; problems = @($problems) }
+}
+
 # Прочитать файл ответов. Возвращает { registers = [{ webcheck_fn, gateway_fn, tax_number, port }],
-# problems }; пустой список касс — ничего не выбрано.
+# problems, emergency_regime, site (Get-SiteSettings) }; пустой список касс — ничего не выбрано.
 function Read-GatewayAnswers([string]$path, [int]$basePort = 18080) {
     $problems = @()
     $registers = @()
-    try { $json = [System.IO.File]::ReadAllText($path, (New-Object System.Text.UTF8Encoding $false)) | ConvertFrom-Json }
+    $text = ''
+    try {
+        $text = [System.IO.File]::ReadAllText($path, (New-Object System.Text.UTF8Encoding $false))
+        $json = $text | ConvertFrom-Json
+    }
     catch {
-        return [pscustomobject]@{ registers = @(); problems = @("файл не читается как JSON: $($_.Exception.Message)"); emergency_regime = $false }
+        # Текст ошибки разбора может повторить кусок файла — а в нём может быть ключ сборщика.
+        $why = if ($text.Contains('enrollment_key')) { 'текст ошибки не показывается: в файле есть ключ сборщика' } else { $_.Exception.Message }
+        return [pscustomobject]@{ registers = @(); problems = @("файл не читается как JSON: $why"); emergency_regime = $false; site = (Get-SiteSettings $null) }
     }
     if ([string](Get-JsonField $json 'schema_version') -ne '1') { $problems += 'schema_version должен быть 1.' }
     # Наличие списка — по свойству, не по значению: пустой массив из функции превращается в $null.
@@ -232,7 +271,9 @@ function Read-GatewayAnswers([string]$path, [int]$basePort = 18080) {
         if ($regimeValue -is [bool]) { $regime = $regimeValue }
         else { $problems += 'emergency_regime — true или false (военное или чрезвычайное положение: снять лимиты офлайна 36 ч / 168 ч).' }
     }
-    return [pscustomobject]@{ registers = @($registers); problems = @($problems); emergency_regime = $regime }
+    $site = Get-SiteSettings $json
+    $problems += @($site.problems)
+    return [pscustomobject]@{ registers = @($registers); problems = @($problems); emergency_regime = $regime; site = $site }
 }
 
 # Одна касса настройки: что повторять, где, с каким налоговым номером и офлайн-кодами.
@@ -290,6 +331,42 @@ function Get-EmergencyRegimeText([bool]$regime) {
     return 'Лимиты офлайна 36 ч подряд и 168 ч в месяц действуют (emergency_regime = false).'
 }
 
+# Свободен ли сейчас порт на 127.0.0.1: занять его так же, как займёт шлюз, и сразу отпустить.
+function Test-LoopbackPortFree([int]$port) {
+    $listener = New-Object System.Net.Sockets.TcpListener ([System.Net.IPAddress]::Loopback, $port)
+    try { $listener.Start(); return $true }
+    catch { return $false }
+    finally { try { $listener.Stop() } catch { } }
+}
+
+# Порт страницы администрирования: 8443, если он свободен, иначе следующий свободный до 8452,
+# не порт кассы ($taken); ни одного — 0. $isFree подменяется только при проверке комплекта.
+function Select-AdminPort([int[]]$taken = @(), [scriptblock]$isFree = { param($p) Test-LoopbackPortFree $p }) {
+    foreach ($port in 8443..8452) {
+        if ($taken -contains $port) { continue }
+        if (& $isFree $port) { return $port }
+    }
+    return 0
+}
+
+# Порты касс, которые сейчас заняты другой программой: по строке на порт (порт, касса шлюза,
+# касса WebCheck); пустой список — все свободны. rows: [ { webcheck, gateway, port } ]. Порт кассы —
+# тот, куда обращается программа кассы, поэтому сам он не переносится (в отличие от порта страницы
+# администрирования): занят — отказ. PRRO_RIG_FREE_PORTS (через запятую) — порты, которые считаются
+# свободными без проверки; только для проверки комплекта. $isFree подменяется там же.
+function Get-BusyListenerPorts($rows, [scriptblock]$isFree = { param($p) Test-LoopbackPortFree $p }) {
+    $assumedFree = @("$env:PRRO_RIG_FREE_PORTS" -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+    if ($assumedFree.Count -gt 0) {
+        Write-Host "ВНИМАНИЕ: проверка портов касс ПРОПУЩЕНА для $($assumedFree -join ', ') - задана переменная PRRO_RIG_FREE_PORTS. Она только для проверки самого комплекта; на рабочем компьютере удалите её." -ForegroundColor Yellow
+    }
+    $busy = @()
+    foreach ($r in @($rows)) {
+        if ($assumedFree -contains [string]$r.port) { continue }
+        if (-not (& $isFree ([int]$r.port))) { $busy += "порт 127.0.0.1:$($r.port) — касса шлюза $($r.gateway) (касса WebCheck $($r.webcheck))" }
+    }
+    return @($busy)
+}
+
 # Сводка перед записью: что прочитано из WebCheck (выбранные и невыбранные кассы), что из файла
 # ответов, кто кассиры, что и куда будет записано. Налоговые номера — последними 4 цифрами.
 #   $setup: { source, registers (New-PlanRegister), cashier_mode = import | ask | none,
@@ -324,9 +401,28 @@ function Get-GatewaySetupSummary($webCheck, $setup) {
             $lines += "    ширина бумаги $($r.webcheck.printer_width) — для сведения: в шлюзе она задаётся в его окне настроек и здесь не записывается"
         }
     }
+    $lines += ''
+    $lines += 'Офлайн-коды касса шлюза запрашивает у ДПС сама, пока она онлайн и смена открыта, когда свободных остаётся не больше минимума (auto_replenish_codes = true).'
     if ($null -ne $setup.PSObject.Properties['emergency_regime']) {
-        $lines += ''
         $lines += Get-EmergencyRegimeText ([bool]$setup.emergency_regime)
+    }
+    if ($null -ne $setup.PSObject.Properties['admin_port']) {
+        $lines += ''
+        $lines += "Страница администрирования шлюза: http://127.0.0.1:$($setup.admin_port)/ (в браузере на этом компьютере)."
+        $lines += 'PIN для первого входа — заводской 2101; страница сразу попросит сменить его на свой.'
+    }
+    if ($null -ne $setup.PSObject.Properties['site']) {
+        $site = $setup.site
+        $lines += ''
+        if ($site.telemetry_url) {
+            $lines += "Отчёты разработчику: адрес $($site.telemetry_url); отчёты уходят только после согласия на странице «Шлюз» админки («Надсилання розробнику»)."
+            if ($site.enrollment_key) { $lines += 'Ключ сборщика ([telemetry] enrollment_key): задан (значение не показывается).' }
+            else { $lines += 'Ключ сборщика ([telemetry] enrollment_key): не задан — сборщик не примет отчёты этой установки, пока он не записан в prro.toml.' }
+            if ($null -ne $site.PSObject.Properties['consent'] -and $site.consent -gt 0) { $lines += "Согласие на отчёты: уровень $($site.consent) — настройка даст его сама (prro.exe admin telemetry, как на странице «Шлюз», с записью в журнал шлюза)." }
+        }
+        else { $lines += 'Отчёты разработчику: адрес не записывается (telemetry_url пуст) — отправка невозможна.' }
+        if ($site.manifest_url) { $lines += "Обновления: адрес $($site.manifest_url); обновления ВЫКЛЮЧЕНЫ (enabled = false), пока их не включат в prro.toml." }
+        else { $lines += 'Обновления: адрес не записывается (updates_manifest_url пуст).' }
     }
     $lines += ''
     switch ($setup.cashier_mode) {
