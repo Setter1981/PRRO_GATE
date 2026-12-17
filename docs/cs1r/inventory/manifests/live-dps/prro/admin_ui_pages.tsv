@@ -1,3 +1,4 @@
+live-dps	prro	prro::admin_ui_pages	admin_ui_write_common::sha1_known_answers	false
 live-dps	prro	prro::admin_ui_pages	documents_the_tax_service_did_not_accept_are_listed_for_reissue	false
 live-dps	prro	prro::admin_ui_pages	each_page_marks_its_own_section_in_the_sidebar	false
 live-dps	prro	prro::admin_ui_pages	every_attention_code_has_a_sentence	false
@@ -6,3 +7,4 @@ live-dps	prro	prro::admin_ui_pages	journal_states_the_severity_in_words	false
 live-dps	prro	prro::admin_ui_pages	no_page_shows_a_key_password_or_a_key_path	false
 live-dps	prro	prro::admin_ui_pages	overview_shows_two_registers_in_ukrainian_words	false
 live-dps	prro	prro::admin_ui_pages	register_journal_paginates_newest_first_and_stays_on_its_register	false
+live-dps	prro	prro::admin_ui_pages	with_the_offline_limits_lifted_the_overview_says_so_briefly_and_the_register_page_in_full	false
