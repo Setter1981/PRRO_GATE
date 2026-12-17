@@ -775,6 +775,9 @@ pub struct ActionRunner {
     /// Actions running inside the service right now ([`ActionRunner::running_counter`]): a
     /// self-update is never installed while one runs (`update::decision`).
     running: Arc<std::sync::atomic::AtomicUsize>,
+    /// The clock the offline time limits are judged by (go-offline's monthly limit): system
+    /// UTC; tests inject a fixed one ([`ActionRunner::with_clock`]).
+    clock: Arc<dyn crate::services::time_budget::Clock>,
 }
 
 /// Counts one running action for as long as it lives.
@@ -826,6 +829,7 @@ impl ActionRunner {
             app,
             registers: Registers::Live(registry),
             running: Arc::default(),
+            clock: Arc::new(crate::services::time_budget::SystemClock),
         }
     }
 
@@ -836,7 +840,14 @@ impl ActionRunner {
             app,
             registers: Registers::OnDemand,
             running: Arc::default(),
+            clock: Arc::new(crate::services::time_budget::SystemClock),
         }
+    }
+
+    /// The same runner judging the offline time limits by `clock` (tests).
+    pub fn with_clock(mut self, clock: Arc<dyn crate::services::time_budget::Clock>) -> Self {
+        self.clock = clock;
+        self
     }
 
     pub fn app(&self) -> &App {
@@ -922,6 +933,18 @@ impl ActionRunner {
                 // No offline entry the register could issue nothing in: an empty pool is refused
                 // here, for both entrances, before anything is written.
                 admin::refuse_go_offline_without_codes(pool, fiscal_number, reason).await?;
+                // Past an enforced monthly limit offline work is refused, for both entrances,
+                // by the automatic entry's own predicate, before anything is written. After the
+                // codes check — the automatic entry's order: no usable code is refused for the
+                // codes whatever the month says.
+                admin::refuse_go_offline_past_month_limit(
+                    pool,
+                    self.clock.as_ref(),
+                    self.app.config().offline.enforcement_toggles(),
+                    fiscal_number,
+                    reason,
+                )
+                .await?;
                 admin::go_offline_by(pool, fiscal_number, reason, actor)
                     .await
                     .map(ActionOutcome::WentOffline)

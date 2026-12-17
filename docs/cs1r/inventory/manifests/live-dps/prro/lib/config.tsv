@@ -18,3 +18,4 @@ live-dps	prro	prro	config::tests::supervisor_absent_defaults_disabled_and_boots	
 live-dps	prro	prro	config::tests::supervisor_disabled_ignores_set_endpoint	false
 live-dps	prro	prro	config::tests::supervisor_enabled_with_endpoint_resolves	false
 live-dps	prro	prro	config::tests::supervisor_enabled_without_endpoint_parses_but_startup_fails	false
+live-dps	prro	prro	config::tests::the_emergency_regime_lifts_both_offline_limits_and_a_contradiction_is_refused	false

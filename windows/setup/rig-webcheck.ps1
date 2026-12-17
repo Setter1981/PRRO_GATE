@@ -195,7 +195,7 @@ function Read-GatewayAnswers([string]$path, [int]$basePort = 18080) {
     $registers = @()
     try { $json = [System.IO.File]::ReadAllText($path, (New-Object System.Text.UTF8Encoding $false)) | ConvertFrom-Json }
     catch {
-        return [pscustomobject]@{ registers = @(); problems = @("файл не читается как JSON: $($_.Exception.Message)") }
+        return [pscustomobject]@{ registers = @(); problems = @("файл не читается как JSON: $($_.Exception.Message)"); emergency_regime = $false }
     }
     if ([string](Get-JsonField $json 'schema_version') -ne '1') { $problems += 'schema_version должен быть 1.' }
     # Наличие списка — по свойству, не по значению: пустой массив из функции превращается в $null.
@@ -224,7 +224,15 @@ function Read-GatewayAnswers([string]$path, [int]$basePort = 18080) {
         }
         $registers += [pscustomobject]@{ webcheck_fn = $webCheckFn; gateway_fn = $gatewayFn; tax_number = $taxNumber; port = $port }
     }
-    return [pscustomobject]@{ registers = @($registers); problems = @($problems) }
+    # Военное или чрезвычайное положение: снять лимиты офлайна 36 ч / 168 ч (true / false; нет
+    # ключа — false, лимиты действуют).
+    $regime = $false
+    $regimeValue = Get-JsonField $json 'emergency_regime'
+    if ($null -ne $regimeValue) {
+        if ($regimeValue -is [bool]) { $regime = $regimeValue }
+        else { $problems += 'emergency_regime — true или false (военное или чрезвычайное положение: снять лимиты офлайна 36 ч / 168 ч).' }
+    }
+    return [pscustomobject]@{ registers = @($registers); problems = @($problems); emergency_regime = $regime }
 }
 
 # Одна касса настройки: что повторять, где, с каким налоговым номером и офлайн-кодами.
@@ -274,6 +282,14 @@ function Format-WebCheckRegister($w) {
     return $line
 }
 
+# Строка сводки о лимитах офлайна: сняты ли они на время военного / чрезвычайного положения.
+function Get-EmergencyRegimeText([bool]$regime) {
+    if ($regime) {
+        return 'Военное / чрезвычайное положение: лимиты офлайна 36 ч подряд и 168 ч в месяц СНЯТЫ (emergency_regime = true, Закон 265/95-ВР, разд. II, п. 13). Офлайн-коды остаются обязательными: без кода от ДПС офлайн-чек не выдаётся.'
+    }
+    return 'Лимиты офлайна 36 ч подряд и 168 ч в месяц действуют (emergency_regime = false).'
+}
+
 # Сводка перед записью: что прочитано из WebCheck (выбранные и невыбранные кассы), что из файла
 # ответов, кто кассиры, что и куда будет записано. Налоговые номера — последними 4 цифрами.
 #   $setup: { source, registers (New-PlanRegister), cashier_mode = import | ask | none,
@@ -307,6 +323,10 @@ function Get-GatewaySetupSummary($webCheck, $setup) {
         if ($null -ne $r.webcheck -and $r.webcheck.printer_width) {
             $lines += "    ширина бумаги $($r.webcheck.printer_width) — для сведения: в шлюзе она задаётся в его окне настроек и здесь не записывается"
         }
+    }
+    if ($null -ne $setup.PSObject.Properties['emergency_regime']) {
+        $lines += ''
+        $lines += Get-EmergencyRegimeText ([bool]$setup.emergency_regime)
     }
     $lines += ''
     switch ($setup.cashier_mode) {
