@@ -2,8 +2,10 @@ live-dps	prro	prro	services::time_budget::tests::admission_refuses_session_and_m
 live-dps	prro	prro	services::time_budget::tests::admission_refuses_shift_at_24h_and_toggle_off_admits	false
 live-dps	prro	prro	services::time_budget::tests::backwards_clock_clamps_to_zero_not_negative	false
 live-dps	prro	prro	services::time_budget::tests::fixed_clock_advances_deterministically	false
+live-dps	prro	prro	services::time_budget::tests::gaps_lie_between_consecutive_sessions_only	false
 live-dps	prro	prro	services::time_budget::tests::month_open_session_clamps_end_to_now	false
 live-dps	prro	prro	services::time_budget::tests::month_overlap_only_counts_current_calendar_month	false
 live-dps	prro	prro	services::time_budget::tests::month_recompute_sums_intervals_clamped	false
 live-dps	prro	prro	services::time_budget::tests::parse_ts_reads_rfc3339_and_the_sqlite_utc_form	false
 live-dps	prro	prro	services::time_budget::tests::session_end_per_state	false
+live-dps	prro	prro	services::time_budget::tests::touching_sessions_leave_no_gap	false

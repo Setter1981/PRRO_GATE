@@ -204,7 +204,11 @@ async fn upgrade_backfills_aborted_at_from_the_abort_audit_row() {
     );
 
     // (3) The month budget over the upgraded rows, in November: 2 h (backfilled end) + 36 h
-    // (no end mark: opened_at + 36 h) + 1 h (the CLOSED legacy row).
+    // (no end mark: opened_at + 36 h) + 1 h (the CLOSED legacy row) + 36 h: the gap from the
+    // first session's backfilled end (3 Nov 12:00) to the second one's start (5 Nov 00:00), no
+    // receipt registered online in it (Order 317, V.10; owner's ruling 2026-12-16 — before that
+    // rule the expectation was 39 h). The second session, ending at opened_at + 36 h, overlaps
+    // the third: no gap there.
     let budgets = time_budget::compute_budgets_for_fn(
         &pool,
         &FixedClock::from_rfc3339("2026-11-20T00:00:00Z"),
@@ -212,7 +216,7 @@ async fn upgrade_backfills_aborted_at_from_the_abort_audit_row() {
     )
     .await
     .unwrap();
-    assert_eq!(budgets.month_seconds, Some((2 + 36 + 1) * 3600));
+    assert_eq!(budgets.month_seconds, Some((2 + 36 + 1 + 36) * 3600));
     // And nothing of November in December.
     let december = time_budget::compute_budgets_for_fn(
         &pool,

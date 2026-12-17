@@ -247,12 +247,7 @@ pub async fn enter(
         Some(NotEntered::OfflineNotEnabled)
     } else if unused_offline_codes(pool, fiscal_number).await? == 0 {
         Some(NotEntered::NoOfflineCodes)
-    } else if toggles.month_168h
-        && time_budget::compute_budgets_for_fn(pool, clock, fiscal_number)
-            .await?
-            .month_seconds
-            .is_some_and(|used| used >= time_budget::OFFLINE_MONTH_MAX_SECONDS)
-    {
+    } else if time_budget::offline_month_used_up(pool, clock, toggles, fiscal_number).await? {
         Some(NotEntered::MonthLimitReached)
     } else if crate::db::repositories::delivery_reservation::fn_fence_active_pool(
         pool,

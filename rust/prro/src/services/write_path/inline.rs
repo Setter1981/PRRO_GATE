@@ -1084,8 +1084,17 @@ pub async fn run(
                         return refused;
                     }
                 }
-                return run_z_dispatch(pool, pool_secure, dps, sign_ctx, fn_sign, row, budget_gate)
-                    .await;
+                // Boxed like `run_staged` below (the stack note there).
+                return Box::pin(run_z_dispatch(
+                    pool,
+                    pool_secure,
+                    dps,
+                    sign_ctx,
+                    fn_sign,
+                    row,
+                    budget_gate,
+                ))
+                .await;
             }
             // Build the error FIRST so the audit code comes from code_of —
             // audit ↔ returned error agree by construction (review HTTP-1;
@@ -1223,7 +1232,14 @@ pub async fn run(
     // common first-offline-doc seam), so it fires for SHIFT_OPEN / SELL / RETURN
     // AND the Z path (`run_z_dispatch` → `run_staged`) — regardless of which doc
     // type is the session's first offline doc.  (Review Finding B + HOLE A.)
-    run_staged(
+    //
+    // Stack: `Box::pin` keeps the pipeline's future (and `run_z_dispatch`'s above), the two
+    // largest this function awaits, on the heap, so `run`'s own future stays small (13.9 KB
+    // unboxed in a debug build). Every caller embeds `run`'s future, and a debug build gives
+    // each embedding its own stack slots (no slot reuse at opt-level 0): unboxed, they were
+    // ~0.4 MB of the fuzzer's op-dispatcher frame alone, and its 2 MiB test thread overflowed.
+    // The same call, the same await, the same order — only where the future lives changes.
+    Box::pin(run_staged(
         pool,
         pool_secure,
         dps,
@@ -1232,7 +1248,7 @@ pub async fn run(
         row,
         command,
         budget_gate,
-    )
+    ))
     .await
 }
 
@@ -2482,6 +2498,30 @@ async fn enforce_time_budgets(
         }
     };
 
+    // The 36 h and 168 h limits are on OFFLINE work (Law 265/95 art. 5; Order 317 V.1: "ПРРО не
+    // може працювати в режимі офлайн після спливу ... строків"): an op on a register that is
+    // ONLINE is issued online and is never refused for them — only the 24 h shift limit applies.
+    // Every other mode is judged as before (OFFLINE / GOING_OFFLINE issue offline; the rest are
+    // refused by the stages anyway). A mode read fault → fail-CLOSED.
+    let online = match node_state::get(pool, fiscal_number).await {
+        Ok(ns) => ns.is_some_and(|ns| ns.mode == NodeMode::Online),
+        Err(e) => {
+            tracing::error!(error=%e, "enforce_time_budgets: node_state read failed");
+            return Err(FiscalError::Internal {
+                request_id,
+                code: codes::ACQUIRE_INTERNAL,
+            });
+        }
+    };
+    let budgets = if online {
+        time_budget::Budgets {
+            session_seconds: None,
+            month_seconds: None,
+            ..budgets
+        }
+    } else {
+        budgets
+    };
     if let Some(refusal) = budgets.admission_refusal(gate.toggles) {
         // Map to the canonical `codes::` registry constant (the round-trip fence
         // in inline_map + the handler's 503 status map key off these literals).
@@ -2497,6 +2537,24 @@ async fn enforce_time_budgets(
             "code registry ↔ BudgetRefusal::code drift"
         );
         return Err(FiscalError::OfflineRefused { request_id, code });
+    }
+    // Admitted. A limit config lifts (the emergency regime, owner's ruling 2026-12-16) that this
+    // op is past gets its audit row — once per crossing, derived from the audit log itself. A
+    // write fault → fail-CLOSED like the read above.
+    if let Err(e) = crate::services::offline_regime::record_crossings(
+        pool,
+        gate.clock.now_utc(),
+        fiscal_number,
+        gate.lifted,
+        &budgets,
+    )
+    .await
+    {
+        tracing::error!(error=%e, "enforce_time_budgets: crossing audit failed");
+        return Err(FiscalError::Internal {
+            request_id,
+            code: codes::ACQUIRE_INTERNAL,
+        });
     }
     Ok(())
 }
