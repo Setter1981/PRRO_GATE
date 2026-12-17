@@ -238,6 +238,20 @@ pub enum AdminError {
         expected: &'static str,
     },
 
+    /// The operator's GO_OFFLINE refused: the register's offline time this calendar month has
+    /// reached 168 hours and that limit is enforced — by the predicate the automatic entry asks
+    /// (`time_budget::offline_month_used_up`; there `AUTO_GO_OFFLINE_NOT_ENTERED
+    /// why=MONTH_LIMIT_REACHED`). Nothing was written. With the limit lifted (the emergency
+    /// regime) it is not refused.
+    #[error(
+        "admin: fiscal_number {fiscal_number:?}: go-offline refused (MONTH_LIMIT_REACHED): the \
+         register's offline time this month has reached 168 hours and that limit is enforced — \
+         it may work online, not offline, until the next month (for the period of martial law, \
+         a state of emergency or force majeure `[offline] emergency_regime = true` lifts the \
+         limit; offline codes stay mandatory); nothing was changed"
+    )]
+    MonthLimitReached { fiscal_number: String },
+
     /// GO_OFFLINE refused: a document of the register is still on its way to the tax
     /// service (an in-flight delivery reservation — the S7-2 fence). Going offline then
     /// would open an offline session whose BEGIN the fence refuses to sign. Nothing was
@@ -420,6 +434,7 @@ impl AdminError {
             | AdminError::NotInStopMode { .. }
             | AdminError::PendingResolutionRequired { .. }
             | AdminError::EmptyReason
+            | AdminError::MonthLimitReached { .. }
             | AdminError::FiscalNumberNotInConfig(_)
             | AdminError::DuplicateActiveCashier(_)
             | AdminError::OperatorHasAnotherKey(_)
@@ -1358,6 +1373,38 @@ impl std::fmt::Display for DeliveryInFlightRefusal {
 }
 
 impl std::error::Error for DeliveryInFlightRefusal {}
+
+/// The operator's go-offline (`operator_actions`, both entrances) past an ENFORCED monthly limit:
+/// refused with [`AdminError::MonthLimitReached`] by the automatic entry's own predicate
+/// ([`crate::services::time_budget::offline_month_used_up`]). Reads only, before anything is
+/// written, under the caller's register lease. [`go_offline_by`]'s own refusals keep their place:
+/// a missing reason and a register that is unknown or not `ONLINE` pass here and are refused
+/// there. The library door [`go_offline`] does not ask.
+pub(crate) async fn refuse_go_offline_past_month_limit(
+    pool: &SqlitePool,
+    clock: &dyn crate::services::time_budget::Clock,
+    toggles: crate::services::time_budget::EnforcementToggles,
+    fiscal_number: &str,
+    reason: &str,
+) -> Result<(), AdminError> {
+    if reason.trim().is_empty()
+        || read_mode(pool, fiscal_number).await.ok().as_deref() != Some("ONLINE")
+    {
+        return Ok(());
+    }
+    let used_up =
+        crate::services::time_budget::offline_month_used_up(pool, clock, toggles, fiscal_number)
+            .await
+            .map_err(|e| {
+                AdminError::Infrastructure(format!("read the monthly offline time: {e}"))
+            })?;
+    if used_up {
+        return Err(AdminError::MonthLimitReached {
+            fiscal_number: fiscal_number.to_string(),
+        });
+    }
+    Ok(())
+}
 
 /// The GO_OFFLINE machinery, gate-free (so O1 can prove the happy path while
 /// the door stays shut).  Atomic per one `with_immediate` envelope:
