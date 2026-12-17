@@ -48,12 +48,13 @@ fn descend(depth: usize, top: usize) -> usize {
     used
 }
 
-/// Runs on a runtime thread: checks that it is one, then uses `DEMAND_BYTES` of stack.
-fn use_the_stack_on_a_runtime_thread() -> usize {
-    assert_eq!(
-        std::thread::current().name(),
-        Some("tokio-runtime-worker"),
-        "the work must run on a thread the runtime started"
+/// Runs on a runtime thread: checks that it is not the test's own thread (`caller`), then
+/// uses `DEMAND_BYTES` of stack.
+fn use_the_stack_on_a_runtime_thread(caller: std::thread::ThreadId) -> usize {
+    assert_ne!(
+        std::thread::current().id(),
+        caller,
+        "the work must run on a thread the runtime started, not the test's own"
     );
     let top = 0u8;
     let top = std::hint::black_box(std::ptr::addr_of!(top)) as usize;
@@ -78,7 +79,8 @@ fn assert_used_more_than_tokio_default(used: usize) {
 #[test]
 fn a_task_on_a_worker_thread_can_use_more_stack_than_tokios_default() {
     let runtime = async_runtime::build().expect("the runtime is built");
-    let task = runtime.spawn(async { use_the_stack_on_a_runtime_thread() });
+    let caller = std::thread::current().id();
+    let task = runtime.spawn(async move { use_the_stack_on_a_runtime_thread(caller) });
     let used = runtime
         .block_on(task)
         .expect("the task on the worker thread ends");
@@ -89,7 +91,8 @@ fn a_task_on_a_worker_thread_can_use_more_stack_than_tokios_default() {
 #[test]
 fn a_blocking_task_can_use_more_stack_than_tokios_default() {
     let runtime = async_runtime::build().expect("the runtime is built");
-    let task = runtime.spawn_blocking(use_the_stack_on_a_runtime_thread);
+    let caller = std::thread::current().id();
+    let task = runtime.spawn_blocking(move || use_the_stack_on_a_runtime_thread(caller));
     let used = runtime.block_on(task).expect("the blocking task ends");
     assert_used_more_than_tokio_default(used);
 }
