@@ -3203,6 +3203,26 @@ mod tests {
     }
 
     #[test]
+    fn a_register_in_the_list_names_its_point_and_address() {
+        let mut r = register("4000000123", Some(" м. Київ, вул. Шевченка, 7 "));
+        r.point_name = Some("Магазин".into());
+        assert_eq!(place_of(&r), "Магазин · м. Київ, вул. Шевченка, 7");
+        assert!(choice_row(&r).contains("Магазин · м. Київ, вул. Шевченка, 7"));
+        assert!(added_row(&r).contains("Магазин · м. Київ, вул. Шевченка, 7 · уже в цьому"));
+        // A blank part is left out, not shown as an empty piece between the dots.
+        r.point_name = Some("   ".into());
+        assert_eq!(place_of(&r), "м. Київ, вул. Шевченка, 7");
+        r.point_name = Some("Магазин".into());
+        r.address = None;
+        assert_eq!(place_of(&r), "Магазин");
+        // Nothing to name the place by: said in words, not an empty line.
+        r.point_name = None;
+        assert_eq!(place_of(&r), "точку не названо");
+        r.address = Some(String::new());
+        assert_eq!(place_of(&r), "точку не названо");
+    }
+
+    #[test]
     fn a_missing_field_is_named_and_marked() {
         assert_eq!(
             missing_sentence(&[F_PASSWORD, F_MODE]),
