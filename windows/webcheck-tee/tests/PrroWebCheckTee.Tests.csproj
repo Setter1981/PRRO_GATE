@@ -10,6 +10,9 @@
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
     <!-- CA1416: the registry calls are Windows-only; the tests never reach them. -->
     <NoWarn>$(NoWarn);CA1416</NoWarn>
+    <!-- `dotnet test -p:TeeNet40=true`: the same tests with the sources compiled as the net40
+         DLL has them — src/Net40Compat.cs in place of the two .NET 4.5 APIs. Still on .NET 8. -->
+    <DefineConstants Condition="'$(TeeNet40)' == 'true'">$(DefineConstants);NET40</DefineConstants>
   </PropertyGroup>
 
   <ItemGroup>
