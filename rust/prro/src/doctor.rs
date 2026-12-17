@@ -72,6 +72,15 @@ pub async fn run(config_path: &Path, live_args: Option<LiveArgs>) -> anyhow::Res
     let _: std::net::SocketAddr = cfg.admin_ui.listen.parse()?;
     println!("[OK]  admin_ui.listen: {}", cfg.admin_ui.listen);
 
+    // 5b. The offline time limits — enforced, or lifted (the emergency regime).
+    println!(
+        "{}",
+        crate::services::offline_regime::doctor_line(
+            cfg.offline.session_36h_lifted_by(),
+            cfg.offline.month_168h_lifted_by(),
+        )
+    );
+
     drop(secure_pool);
     println!("== ALL LOCAL CHECKS PASSED ==");
 

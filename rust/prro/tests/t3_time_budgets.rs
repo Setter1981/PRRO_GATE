@@ -397,11 +397,15 @@ async fn pin3_month_168h_accumulator_and_rollover() {
     // Clock late in July; a prior CLOSED session earlier in July consumed 167h.
     let clock = "2026-07-20T12:30:00Z";
     let (app, wp0) = boot_opened_shift(CLOCK_FRESH).await;
-    // Seed a CLOSED July session of 167h: [2026-07-01T00:00:00Z,
-    // 2026-07-07T23:00:00Z) = 167h. (Distinct id from the live one below.)
+    // Seed a CLOSED July session of 167h: [2026-07-13T13:00:00Z,
+    // 2026-07-20T12:00:00Z) = 167h. (Distinct id from the live one below.) It ends
+    // where the live session starts: since Order 317 V.10 (owner's ruling
+    // 2026-12-16) a gap between two sessions with no online receipt in it is
+    // offline time too, and the empty 301 h gap the earlier fixture had
+    // ([07-07 23:00, 07-20 12:00)) would already put the month past 168 h.
     sqlx::query(
         "INSERT INTO offline_sessions (offline_session_id, fiscal_number, state, opened_at, closed_at) \
-         VALUES (randomblob(16), ?, 'CLOSED', '2026-07-01T00:00:00Z', '2026-07-07T23:00:00Z')",
+         VALUES (randomblob(16), ?, 'CLOSED', '2026-07-13T13:00:00Z', '2026-07-20T12:00:00Z')",
     )
     .bind(FN)
     .execute(app.db())

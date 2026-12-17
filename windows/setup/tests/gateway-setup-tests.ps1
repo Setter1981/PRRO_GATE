@@ -529,6 +529,44 @@ try {
     if ($run.code -ne 0) { Show-Output $run }
     Remove-Answers
 
+    # ---- the emergency regime: lift the 36 h / 168 h offline limits (owner's ruling 2026-12-16)
+    Write-Host 'Emergency regime: one answers-file key or one question, in the summary and in prro.toml'
+    $regimeRegisters = '"registers": [ { "webcheck_fn": "4000000001", "gateway_fn": "4000000101" } ]'
+    Write-Answers ('{ "schema_version": 1, ' + $regimeRegisters + ', "emergency_regime": true }')
+    $a = Read-GatewayAnswers $answersFile
+    Check 'answers: "emergency_regime": true is read' ($a.emergency_regime -eq $true -and @($a.problems).Count -eq 0) (@($a.problems) -join '; ')
+    Write-Answers ('{ "schema_version": 1, ' + $regimeRegisters + ', "emergency_regime": false }')
+    $a = Read-GatewayAnswers $answersFile
+    Check 'answers: "emergency_regime": false is read' ($a.emergency_regime -eq $false -and @($a.problems).Count -eq 0)
+    Write-Answers $oneChosen
+    Check 'answers: no emergency_regime key = false (the limits stay)' ((Read-GatewayAnswers $answersFile).emergency_regime -eq $false)
+    Write-Answers ('{ "schema_version": 1, ' + $regimeRegisters + ', "emergency_regime": "yes" }')
+    Check 'answers: emergency_regime that is not true/false is a problem' (@((Read-GatewayAnswers $answersFile).problems).Count -eq 1)
+    foreach ($regime in @($true, $false)) {
+        $setup = [pscustomobject]@{ source = 'test'; registers = @($plan); cashier_mode = 'import'; cashier_reason = ''; writes = @('X:\prro.toml'); emergency_regime = $regime }
+        $expected = "emergency_regime = $(if ($regime) { 'true' } else { 'false' })"
+        Check "summary: says $expected" ((@(Get-GatewaySetupSummary $wc $setup) -join "`n").Contains($expected))
+    }
+    foreach ($case in @(
+            @('yes', ', "emergency_regime": true', 'emergency_regime = true'),
+            @('no', ', "emergency_regime": false', 'emergency_regime = false'),
+            @('absent', '', 'emergency_regime = false'))) {
+        Write-Answers ('{ "schema_version": 1, ' + $regimeRegisters + $case[1] + ' }')
+        $run = Invoke-Setup '-Yes'
+        $tomlFile = Join-Path $run.data 'gateway\prro.toml'
+        $written = if (Test-Path -LiteralPath $tomlFile) { [IO.File]::ReadAllText($tomlFile) } else { '' }
+        Check "answers $($case[0]): set up, prro.toml has '$($case[2])' under [offline]" ($run.code -eq 0 -and $written -match ('(?s)\[offline\].*' + [regex]::Escape($case[2]))) "exit=$($run.code)"
+        Check "answers $($case[0]): the summary before the writes says '$($case[2])'" ($run.out.Contains($case[2]) -and $run.out.IndexOf($case[2]) -lt $run.out.IndexOf($tomlFile))
+        if ($run.code -ne 0) { Show-Output $run }
+    }
+    Remove-Answers
+    $run = Invoke-Setup '-Yes' @('1', '4000000101', '', 'Y')
+    $written = [IO.File]::ReadAllText((Join-Path $run.data 'gateway\prro.toml'))
+    Check 'no answers file: Y at the question lifts the limits' ($run.code -eq 0 -and $written.Contains('emergency_regime = true') -and $run.out.Contains('emergency_regime = true')) "exit=$($run.code)"
+    $run = Invoke-Setup '-Yes' @('1', '4000000101', '', '')
+    $written = [IO.File]::ReadAllText((Join-Path $run.data 'gateway\prro.toml'))
+    Check 'no answers file: Enter at the question keeps the limits' ($run.code -eq 0 -and $written.Contains('emergency_regime = false')) "exit=$($run.code)"
+
     Check 'the preview''s temporary folders are all removed' ((@(Get-PreviewDirs) -join ',') -eq ($previewDirsBefore -join ','))
 }
 finally {

@@ -1309,6 +1309,11 @@ fn refusal_text(e: &AdminError) -> String {
             "Зараз каса: {} — ця дія для іншого режиму.",
             mode_word(observed_mode)
         ),
+        AdminError::MonthLimitReached { .. } => "Місячний ліміт роботи офлайн (168 год) \
+             вичерпано, і він діє: онлайн каса працює, а перейти в офлайн можна буде з \
+             наступного місяця (на період воєнного / надзвичайного стану ліміт знімає \
+             налаштування emergency_regime). Нічого не змінено."
+            .to_string(),
         AdminError::ReservationFnMismatch { reservation_fn, .. } => {
             format!("Цей утриманий документ належить іншій касі ({reservation_fn}).")
         }

@@ -1,0 +1,2 @@
+test-support	prro	prro	services::offline_regime::tests::hours_and_month_are_read_as_a_person_reads_them	false
+test-support	prro	prro	services::offline_regime::tests::the_doctor_line_says_which_limit_is_lifted_and_by_what	false

@@ -7,5 +7,6 @@
       "tax_number": "",
       "port": 18080
     }
-  ]
+  ],
+  "emergency_regime": false
 }
