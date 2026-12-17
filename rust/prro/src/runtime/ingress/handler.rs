@@ -59,7 +59,8 @@
 //! [`convert::convert_to_signer_payload`]: super::convert::convert_to_signer_payload
 
 use super::convert::{
-    aggregate_z_payload, change_kopecks_of, convert_to_signer_payload, ConvertError,
+    aggregate_z_payload, change_kopecks_of, convert_to_signer_payload, excise_warnings_of,
+    may_warn_excise, ConvertError,
 };
 use super::dto::{
     receipt_identity, request_id_to_string, to_canonical_fiscal_command_with_context,
@@ -701,6 +702,90 @@ async fn audit_excise_refusal(
     }
 }
 
+/// Operator decision 2026-12-16 — the excise WARNINGS of a SALE recorded in the inbox for the
+/// first time ("where the gateway cannot know for sure it warns without blocking";
+/// [`super::convert::excise_warnings`]). Called after the receipt's outcome is built, and
+/// DETACHED from it (`tokio::spawn`): a warning never fails, delays or alters the receipt or its
+/// answer, and nothing about it goes into the answer. A retry (answered from the inbox) is not
+/// warned again — the caller calls this for a newly recorded request only. Nothing is read for a
+/// command that cannot carry a warning ([`may_warn_excise`]).
+fn warn_excise(
+    cmd: &CanonicalCommand,
+    fiscal_number: &str,
+    main_pool: &SqlitePool,
+    secure_pool: &SqlitePool,
+) {
+    if !may_warn_excise(cmd) {
+        return;
+    }
+    let cmd = cmd.clone();
+    let fiscal_number = fiscal_number.to_string();
+    let main_pool = main_pool.clone();
+    let secure_pool = secure_pool.clone();
+    tokio::spawn(async move {
+        audit_excise_warnings(&cmd, &fiscal_number, &main_pool, &secure_pool).await;
+    });
+}
+
+/// One WARNING audit row per excise warning of the receipt — per (warning, УКТ ЗЕД heading),
+/// under the register, the event naming the warning
+/// ([`super::convert::ExciseWarningKind::audit_event`]), payload `{fn, code: the four-digit
+/// heading ("" — a code without four digits), command_type, idempotency_key, item_name: the first
+/// such line, lines: how many}`. The problem journal reads these rows (source `AUDIT`, kind = the
+/// event, code = the heading) and collapses the repeats on a register into ONE row with a count
+/// and the last time; telemetry exports that row's kind, heading and count, never the item name.
+///
+/// Pool reads, then autocommit rows: outside any transaction of the write path, without the
+/// register's write lease. A failed read or write is logged — the message names no receipt data
+/// — and the warning is dropped.
+async fn audit_excise_warnings(
+    cmd: &CanonicalCommand,
+    fiscal_number: &str,
+    main_pool: &SqlitePool,
+    secure_pool: &SqlitePool,
+) {
+    let warnings = match excise_warnings_of(cmd, fiscal_number, main_pool, secure_pool).await {
+        Ok(w) => w,
+        Err(e) => {
+            tracing::warn!(
+                fiscal_number = %fiscal_number,
+                read_err = %e,
+                "excise warnings could not be read; the receipt is not affected"
+            );
+            return;
+        }
+    };
+    for w in &warnings {
+        let payload = serde_json::json!({
+            "fn": fiscal_number,
+            "code": w.heading.as_deref().unwrap_or(""),
+            "command_type": command_type_wire(cmd.command_type),
+            "idempotency_key": cmd.idempotency_key,
+            "item_name": w.item_name,
+            "lines": w.lines,
+        })
+        .to_string();
+        if let Err(ae) = audit_log::append(
+            main_pool,
+            "fiscal_number",
+            fiscal_number,
+            w.kind.audit_event(),
+            Severity::Warning,
+            None,
+            Some(&payload),
+        )
+        .await
+        {
+            tracing::warn!(
+                fiscal_number = %fiscal_number,
+                event = w.kind.audit_event(),
+                audit_err = %ae,
+                "excise warning audit append failed; the receipt is not affected"
+            );
+        }
+    }
+}
+
 /// Handle one ingress command end-to-end (accept → seam → response).
 ///
 /// `listener_fn` / `listener_driver_id` / `protocol` are the per-listener
@@ -864,7 +949,9 @@ async fn handle_command_unobserved(
         }
     };
 
-    match outcome {
+    // The excise warnings are for a request recorded for the first time, after its outcome.
+    let first_time = matches!(outcome, InboxInsertOutcome::Created(_));
+    let resp = match outcome {
         // First time seen — fiscalize inline through the seam.
         InboxInsertOutcome::Created(row) => match write_path.fiscalize(&row).await {
             Ok(fo) => match classify_outcome(fo.document_state) {
@@ -1177,7 +1264,11 @@ async fn handle_command_unobserved(
             }
             wrap_error(e)
         }
+    };
+    if first_time {
+        warn_excise(cmd, listener_fn, main_pool, secure_pool);
     }
+    resp
 }
 
 #[cfg(test)]

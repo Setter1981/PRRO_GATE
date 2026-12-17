@@ -1010,6 +1010,12 @@ pub(super) async fn register(
         Ok(None) => {}
         Err(e) => return internal_error("vat_number_check", &e),
     }
+    // The register's other pages are the tab row of its head; the problem journal filtered to
+    // this register is not one of them, so its link stays here.
+    body.push_str(&format!(
+        "<p class=\"pager\"><a href=\"/problemy?kasa={0}\">Журнал проблем каси →</a></p>",
+        esc(&fiscal_number)
+    ));
     match super::maintenance::summary(&st, &fiscal_number).await {
         Ok(section) => body.push_str(&section),
         Err(r) => return r,

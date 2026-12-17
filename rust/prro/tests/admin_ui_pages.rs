@@ -407,6 +407,45 @@ async fn journal_states_the_severity_in_words() {
     }
 }
 
+/// The register's page leads to the problem journal filtered by that register, which shows its
+/// problems and not another register's.
+#[tokio::test]
+async fn the_register_page_links_to_its_problem_journal() {
+    use prro::problems::store::{self, Occurrence};
+    let ui = ui().await;
+    seed_register(&ui.main, FN_A, FiscalMode::Test, "А").await;
+    seed_register(&ui.main, FN_B, FiscalMode::Test, "Б").await;
+    for (fiscal_number, kind) in [(FN_A, "PROBLEM_OF_A"), (FN_B, "PROBLEM_OF_B")] {
+        let occurrence = Occurrence {
+            source: prro::problems::Source::Audit,
+            kind: kind.to_string(),
+            code: String::new(),
+            fiscal_number: fiscal_number.to_string(),
+            count: 1,
+            first_seen_at: "2026-12-16 10:00:00".to_string(),
+            last_seen_at: "2026-12-16 10:00:00".to_string(),
+            document_id: None,
+        };
+        store::record(&ui.main, &occurrence, "test").await.unwrap();
+    }
+    let cookie = login(&ui, "2101").await;
+    let page = send(&ui.router, get("/kasa/4000000001", Some(&cookie))).await;
+    assert_eq!(page.status.as_u16(), 200);
+    assert!(
+        page.body
+            .contains("<a href=\"/problemy?kasa=4000000001\">Журнал проблем каси →</a>"),
+        "{}",
+        page.body
+    );
+    let journal = send(&ui.router, get("/problemy?kasa=4000000001", Some(&cookie))).await;
+    assert_eq!(journal.status.as_u16(), 200);
+    assert!(
+        journal.body.contains("PROBLEM_OF_A") && !journal.body.contains("PROBLEM_OF_B"),
+        "{}",
+        visible_text(&journal.body)
+    );
+}
+
 #[tokio::test]
 async fn hostile_strings_are_escaped_everywhere() {
     let ui = ui().await;
