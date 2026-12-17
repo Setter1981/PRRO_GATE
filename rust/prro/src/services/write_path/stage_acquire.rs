@@ -1839,6 +1839,34 @@ fn hex_encode(bytes: &[u8]) -> String {
 }
 
 #[cfg(test)]
+mod excise_listed_failures_tests {
+    //! The CRITICAL row's list of failures: whole up to the limit, and the "and N more" line
+    //! only when something was really left out.
+    use super::*;
+
+    fn failures(n: usize) -> Vec<(&'static str, String)> {
+        (0..n).map(|i| ("marks", format!("failure {i}"))).collect()
+    }
+
+    #[test]
+    fn exactly_the_limit_of_failures_is_listed_whole_with_no_more_line() {
+        let listed = excise_listed_failures(&failures(EXCISE_MAX_LISTED));
+        assert_eq!(listed.len(), EXCISE_MAX_LISTED, "{listed:?}");
+        assert!(listed.iter().all(|row| row["step"] != "more"), "{listed:?}");
+    }
+
+    #[test]
+    fn one_failure_over_the_limit_adds_the_more_line_counting_one() {
+        let listed = excise_listed_failures(&failures(EXCISE_MAX_LISTED + 1));
+        assert_eq!(listed.len(), EXCISE_MAX_LISTED + 1, "{listed:?}");
+        assert_eq!(
+            listed[EXCISE_MAX_LISTED],
+            json!({"step": "more", "detail": "and 1 more"})
+        );
+    }
+}
+
+#[cfg(test)]
 mod channel_aware_matrix_tests {
     //! W14a-2b Commit 7 §3 — pure-function 162-cell coverage matrix
     //! for [`check_shift_guard`].  9 DocType × 9 ShiftState × 2

@@ -60,7 +60,7 @@ pub(super) fn register_address(
     .map_err(|e| route_refusal(&e))
 }
 
-fn route_refusal(e: &environment_guard::EnvironmentError) -> &'static str {
+pub(super) fn route_refusal(e: &environment_guard::EnvironmentError) -> &'static str {
     use environment_guard::EnvironmentError as E;
     match e {
         E::UnreadableEndpoint { .. } => "адресу ДПС не вдається прочитати",

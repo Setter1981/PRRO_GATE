@@ -1,2 +1,4 @@
 test-support	prro	prro	services::write_path::stage_acquire::channel_aware_matrix_tests::check_shift_guard_matches_oracle_for_all_162_cells	false
 test-support	prro	prro	services::write_path::stage_acquire::channel_aware_matrix_tests::matrix_constants_have_exactly_expected_arity	false
+test-support	prro	prro	services::write_path::stage_acquire::excise_listed_failures_tests::exactly_the_limit_of_failures_is_listed_whole_with_no_more_line	false
+test-support	prro	prro	services::write_path::stage_acquire::excise_listed_failures_tests::one_failure_over_the_limit_adds_the_more_line_counting_one	false
