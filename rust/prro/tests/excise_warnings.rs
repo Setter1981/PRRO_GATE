@@ -676,9 +676,11 @@ async fn the_journal_counts_the_repeats_in_one_row_and_says_it_in_ukrainian() {
         ),
         "{text}"
     );
+    // One row: the kind and code under the explanation, then the register, then the count.
     assert!(
         page.body.contains(&format!(
-            "<td class=\"mono\">{FN}</td><td class=\"mono\">{W1} · 2208</td><td>5</td>"
+            "<div class=\"small mono\">{W1} · 2208</div></td>\
+             <td class=\"mono\">{FN}</td><td class=\"num\">5</td>"
         )),
         "the register, the heading and the count: {}",
         page.body
