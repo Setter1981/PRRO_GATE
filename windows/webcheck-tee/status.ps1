@@ -8,6 +8,14 @@ param()
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
+# Windows PowerShell 2.0 (Windows Vista) runs on .NET 2.0 - see install.ps1: the same rules here.
+# (The heartbeat summary below needs PowerShell 3.0: on 2.0 each file shows as unreadable.)
+$Clr2 = [Environment]::Version.Major -lt 4
+if ($Clr2 -and (([IntPtr]::Size -eq 8) -or (Test-Path Env:\PROCESSOR_ARCHITEW6432))) {
+    throw 'PowerShell on .NET 2.0 (PowerShell 2.0) on 64-bit Windows is not handled: it cannot reach both registry views.'
+}
+function Test-Blank([string]$s) { $s.Trim().Length -eq 0 }
+
 $Entries = @(
     @{ ProgId = 'WebCheck.ClassFiscal'; TeeClsid = '{7B0E6C1A-3F5D-4E9B-9C2A-51D4E8A7F013}'; Value = 'RealClsid' },
     @{ ProgId = 'AddIn.vk_WebCheck';    TeeClsid = '{C4D9A2E6-8B31-4F70-A5C8-2E6F0B9D7A14}'; Value = 'RealAddInClsid' }
@@ -15,32 +23,40 @@ $Entries = @(
 $SettingKey = 'SOFTWARE\PrroWebCheckTee'
 $Spool      = Join-Path (Join-Path $env:ProgramData 'PrroWebCheckTee') 'spool'
 
+# View: the name of a [Microsoft.Win32.RegistryView] (the type itself is .NET 4).
 $views = @(
-    @{ Name = '64-bit'; View = [Microsoft.Win32.RegistryView]::Registry64 },
-    @{ Name = '32-bit'; View = [Microsoft.Win32.RegistryView]::Registry32 }
+    @{ Name = '64-bit'; View = 'Registry64' },
+    @{ Name = '32-bit'; View = 'Registry32' }
 )
-if (-not [Environment]::Is64BitOperatingSystem) {
+# On .NET 2.0 only a 32-bit Windows gets this far (above).
+if ($Clr2 -or -not [Environment]::Is64BitOperatingSystem) {
     $views = @($views | Where-Object { $_.Name -eq '32-bit' })
+}
+
+function Open-Hklm($view) {
+    # .NET 2.0: the process's own view - on a 32-bit Windows, the only one.
+    if ($Clr2) { return [Microsoft.Win32.Registry]::LocalMachine }
+    [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, $view)
 }
 
 foreach ($entry in $Entries) {
     foreach ($v in $views) {
-        $hklm = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, $v.View)
+        $hklm = Open-Hklm $v.View
         try {
             $key = $hklm.OpenSubKey("SOFTWARE\Classes\$($entry.ProgId)\CLSID")
             if ($null -eq $key) {
                 Write-Host "[$($v.Name)] $($entry.ProgId) : not registered"
                 continue
             }
-            try { $current = [string]$key.GetValue('') } finally { $key.Dispose() }
+            try { $current = [string]$key.GetValue('') } finally { $key.Close() }
 
             $real = '(none)'
             $settings = $hklm.OpenSubKey($SettingKey)
             if ($null -ne $settings) {
                 try {
                     $value = [string]$settings.GetValue($entry.Value)
-                    if (-not [string]::IsNullOrWhiteSpace($value)) { $real = $value }
-                } finally { $settings.Dispose() }
+                    if (-not (Test-Blank $value)) { $real = $value }
+                } finally { $settings.Close() }
             }
 
             if ($current -ieq $entry.TeeClsid) {
@@ -49,7 +65,7 @@ foreach ($entry in $Entries) {
                 Write-Host "[$($v.Name)] $($entry.ProgId) -> $current (WebCheck directly); recorded real CLSID: $real"
             }
         } finally {
-            $hklm.Dispose()
+            $hklm.Close()
         }
     }
 }
