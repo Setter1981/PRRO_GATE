@@ -2216,7 +2216,9 @@ mod tests {
             numbers("1234567890", None),
             "РНОКПП <span class=\"mono\">1234567890</span>"
         );
-        for other in ["123456789", "123456789012", "1234567A"] {
+        // Length alone does not name it: eight or ten characters that are not all digits are
+        // neither an ЄДРПОУ nor an РНОКПП.
+        for other in ["123456789", "123456789012", "1234567A", "123456789A"] {
             assert_eq!(
                 numbers(other, None),
                 format!("податковий номер <span class=\"mono\">{other}</span>")
