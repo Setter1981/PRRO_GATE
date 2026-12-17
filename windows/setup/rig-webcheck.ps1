@@ -212,7 +212,8 @@ function Get-SiteSettings($json) {
     # Согласие на отчёты: 0 (по умолчанию) — настройка его не даёт; 1 / 2 — даёт через prro.exe admin telemetry.
     $consent = Get-JsonField $json 'telemetry_consent'
     if ($null -eq $consent) { $consent = 0 }
-    if ($consent -isnot [int] -or $consent -lt 0 -or $consent -gt 2) {
+    # Целое из JSON — [int] в Windows PowerShell 5.1 и [long] в PowerShell 7; строка, дробь и true/false — не ответ.
+    if (($consent -isnot [int] -and $consent -isnot [long]) -or $consent -lt 0 -or $consent -gt 2) {
         $problems += 'telemetry_consent — 0, 1 или 2 (0 — согласие даётся вручную на странице «Шлюз»; 1 — статистика и ошибки; 2 — и расширенная диагностика).'
         $consent = 0
     }
