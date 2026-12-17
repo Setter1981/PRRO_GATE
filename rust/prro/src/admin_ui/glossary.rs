@@ -185,6 +185,19 @@ pub fn audit_event(event: &str) -> Option<&'static str> {
             "документ не видано: акцизна марка не з 4 латинських літер і 6 цифр, повторюється \
              або марок не стільки, скільки пляшок"
         }
+        // The excise warnings (operator decision 2026-12-16): the receipt WAS issued; the problem
+        // journal counts them per register and code heading.
+        "INGRESS_EXCISE_WARNING_SPIRITS_NO_STAMP" => {
+            "попередження, чек видано: спиртне без акцизної марки на касі, що продає лише цілими \
+             пляшками"
+        }
+        "INGRESS_EXCISE_WARNING_ORDINARY_GROUP" => {
+            "попередження, чек видано: товар, схожий на підакцизний, не в акцизній групі, а продаж \
+             підакцизних товарів на касі не дозволено"
+        }
+        "INGRESS_EXCISE_WARNING_ORDINARY_CODE" => {
+            "попередження, чек видано: акцизна група для товару, код якого не схожий на підакцизний"
+        }
         // The ledger of excise stamps (operator decisions 2026-12-16, migration 055), step S1:
         // a resale is recorded, the receipt is issued; nothing is refused yet.
         "EXCISE_STAMP_RESALE_OBSERVED" => {

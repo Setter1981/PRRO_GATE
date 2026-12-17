@@ -1,3 +1,4 @@
+live-dps	prro	prro	runtime::ingress::convert::tests::a_codes_heading_is_its_first_four_digits_without_any_whitespace	false
 live-dps	prro	prro	runtime::ingress::convert::tests::a_uktzed_code_is_present_when_given_and_not_blank	false
 live-dps	prro	prro	runtime::ingress::convert::tests::aggregate_accumulates_same_group_across_receipts	false
 live-dps	prro	prro	runtime::ingress::convert::tests::aggregate_distinct_names_same_type_code_split_into_two_rows	false
@@ -19,4 +20,5 @@ live-dps	prro	prro	runtime::ingress::convert::tests::item_sum_kop_checked_and_no
 live-dps	prro	prro	runtime::ingress::convert::tests::maximal_item_parses_through_signer	false
 live-dps	prro	prro	runtime::ingress::convert::tests::payment_slot_indices_are_frozen	false
 live-dps	prro	prro	runtime::ingress::convert::tests::secondary_tax_is_fail_closed_three_way_matrix	false
+live-dps	prro	prro	runtime::ingress::convert::tests::the_excise_warnings_fire_in_their_cases_only	false
 live-dps	prro	prro	runtime::ingress::convert::tests::zero_quantity_line_is_typed_error	false

@@ -170,13 +170,24 @@ async fn overview_shows_two_registers_in_ukrainian_words() {
     let r = send(&ui.router, get("/", Some(&cookie))).await;
     assert_eq!(r.status, StatusCode::OK);
     let b = &r.body;
-    // Register A — test, online, shift open by the named cashier.
-    let a =
-        &b[b.find("Каса 4000000001").expect("card A")..b.find("Каса 4000000002").expect("card B")];
-    assert!(a.contains("тестова"), "{a}");
+    // Register A — test, online, shift open by the named cashier (in the cell's title).
+    let (row_a, row_b) = ("href=\"/kasa/4000000001\"", "href=\"/kasa/4000000002\"");
+    let a = &b[b.find(row_a).expect("row A")..b.find(row_b).expect("row B")];
+    assert!(
+        a.contains("</a> <span class=\"badge info\">тест</span></td>"),
+        "{a}"
+    );
+    // The payer's tax number in its own cell; no VAT payer number — an empty cell.
+    assert!(
+        a.contains("<td class=\"mono\">12345678</td><td class=\"mono\"></td>"),
+        "{a}"
+    );
     assert!(a.contains("онлайн"), "{a}");
     assert!(
-        a.contains("<td><span class=\"badge ok\">відкрита</span>"),
+        a.contains(
+            "<td title=\"з 09.12.2026 08:15, касир Іван Петренко\"><span class=\"badge ok\">\
+             відкрита</span></td>"
+        ),
         "{a}"
     );
     assert!(a.contains("касир Іван Петренко"), "{a}");
@@ -185,12 +196,25 @@ async fn overview_shows_two_registers_in_ukrainian_words() {
         "opened-at in Kyiv time: {a}"
     );
     assert!(a.contains("з 36 год") || a.contains("ліміт 36 год"), "{a}");
-    assert!(a.contains("0 год 00 хв з 168 год"), "{a}");
-    assert!(a.contains("ключ не завантажено"), "{a}");
-    // Register B — production, stopped, the reason as a sentence.
-    let bb = &b[b.find("Каса 4000000002").unwrap()..];
-    assert!(bb.contains("фіскальна"), "{bb}");
-    assert!(bb.contains("стоп — потрібна людина"), "{bb}");
+    assert!(a.contains("0:00 з 168 год"), "{a}");
+    assert!(
+        a.contains(
+            "<td title=\"ключ не завантажено\"><span class=\"badge bad\">не завантажено</span></td>"
+        ),
+        "{a}"
+    );
+    // Register B — production (no «тест» mark), stopped, the reason as a sentence.
+    let bb = &b[b.find(row_b).unwrap()..];
+    assert!(
+        bb.starts_with("href=\"/kasa/4000000002\">4000000002</a></td>"),
+        "{bb}"
+    );
+    assert!(
+        bb.contains(
+            "<td title=\"стоп — потрібна людина\"><span class=\"badge bad\">стоп</span></td>"
+        ),
+        "{bb}"
+    );
     assert!(
         bb.contains("<td><span class=\"badge neutral\">закрита</span>"),
         "{bb}"
@@ -381,6 +405,45 @@ async fn journal_states_the_severity_in_words() {
         let row = &r.body[row_start..row_start + r.body[row_start..].find("</tr>").unwrap()];
         assert!(row.contains(word), "{event}: {row}");
     }
+}
+
+/// The register's page leads to the problem journal filtered by that register, which shows its
+/// problems and not another register's.
+#[tokio::test]
+async fn the_register_page_links_to_its_problem_journal() {
+    use prro::problems::store::{self, Occurrence};
+    let ui = ui().await;
+    seed_register(&ui.main, FN_A, FiscalMode::Test, "А").await;
+    seed_register(&ui.main, FN_B, FiscalMode::Test, "Б").await;
+    for (fiscal_number, kind) in [(FN_A, "PROBLEM_OF_A"), (FN_B, "PROBLEM_OF_B")] {
+        let occurrence = Occurrence {
+            source: prro::problems::Source::Audit,
+            kind: kind.to_string(),
+            code: String::new(),
+            fiscal_number: fiscal_number.to_string(),
+            count: 1,
+            first_seen_at: "2026-12-16 10:00:00".to_string(),
+            last_seen_at: "2026-12-16 10:00:00".to_string(),
+            document_id: None,
+        };
+        store::record(&ui.main, &occurrence, "test").await.unwrap();
+    }
+    let cookie = login(&ui, "2101").await;
+    let page = send(&ui.router, get("/kasa/4000000001", Some(&cookie))).await;
+    assert_eq!(page.status.as_u16(), 200);
+    assert!(
+        page.body
+            .contains("<a href=\"/problemy?kasa=4000000001\">Журнал проблем каси →</a>"),
+        "{}",
+        page.body
+    );
+    let journal = send(&ui.router, get("/problemy?kasa=4000000001", Some(&cookie))).await;
+    assert_eq!(journal.status.as_u16(), 200);
+    assert!(
+        journal.body.contains("PROBLEM_OF_A") && !journal.body.contains("PROBLEM_OF_B"),
+        "{}",
+        visible_text(&journal.body)
+    );
 }
 
 #[tokio::test]
@@ -621,9 +684,9 @@ async fn with_the_offline_limits_lifted_the_overview_says_so_briefly_and_the_reg
     let b = &r.body;
     assert!(
         b.contains(
-            "<td><span class=\"badge warn\">193 год 00 хв з 168 год</span><div class=\"small\">\
-             зараз не в офлайні (ліміт 36 год)</div><div class=\"small\">ліміти офлайну знято\
-             </div></td>"
+            "<td title=\"Офлайн-сесія: зараз не в офлайні (ліміт 36 год). Не передано в ДПС: \
+             нічого. Ліміти офлайну знято.\"><span class=\"badge warn\">193:00 з 168 год · \
+             ліміти знято</span></td>"
         ),
         "{b}"
     );
@@ -631,12 +694,14 @@ async fn with_the_offline_limits_lifted_the_overview_says_so_briefly_and_the_reg
         !b.contains(note),
         "the full words are the register page's: {b}"
     );
-    assert!(!b.contains(month), "{b}");
-    // No key, no offline codes: those reasons are still listed.
+    // The attention badge's title says its sentences with one full stop at the end.
+    assert!(!b.contains(month.trim_end_matches('.')), "{b}");
+    // No key, no offline codes: those reasons are still counted and said.
     assert!(
-        b.contains("<td class=\"attn-col\"><ul class=\"attn\"><li>"),
+        b.contains("<td><a class=\"badge bad\" href=\"/kasa/4000000001\" title=\""),
         "{b}"
     );
+    assert!(b.contains(" aria-label=\"потребує уваги: "), "{b}");
     assert!(!b.contains("Усе гаразд"), "{b}");
 
     let r = send(&router, get("/kasa/4000000001", Some(&cookie))).await;

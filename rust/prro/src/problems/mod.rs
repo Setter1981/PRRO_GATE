@@ -274,7 +274,15 @@ pub fn classify(source: Source, kind: &str, code: &str) -> ProblemClass {
             | "SHIFT_SENIOR_CLOSE_REFUSED"
             | "SHIFT_RELEASE_REFUSED"
             | "SHIFT_FORCE_SEAM_REFUSED"
-            | "OPERATOR_ORPHAN_FN" => C::OperatorAction,
+            | "OPERATOR_ORPHAN_FN"
+            // The excise warnings of a receipt that was issued (`runtime::ingress::convert::
+            // ExciseWarningKind`): the operator checks the goods' code, group or stamps.
+            | "INGRESS_EXCISE_WARNING_SPIRITS_NO_STAMP"
+            | "INGRESS_EXCISE_WARNING_ORDINARY_GROUP"
+            | "INGRESS_EXCISE_WARNING_ORDINARY_CODE" => C::OperatorAction,
+            // The audit rows of the excise refusals (`runtime::ingress::handler`, code = the
+            // refusal's code): the shop's catalogue or the register's settings need attention.
+            "INGRESS_EXCISE_REFUSED" | "INGRESS_EXCISE_STAMP_REFUSED" => C::OperatorAction,
             _ => C::OurDefect,
         },
         Source::Dps => match (kind, code) {
@@ -308,6 +316,13 @@ pub fn classify(source: Source, kind: &str, code: &str) -> ProblemClass {
             | "NODE_BLOCKED"
             | "NODE_STOP_MODE"
             | "STOP_MODE" => C::OperatorAction,
+            // The excise refusals (`runtime::ingress::convert`): the shop's catalogue or the
+            // register's settings need attention.
+            "EXCISE_SALE_NOT_ALLOWED"
+            | "EXCISE_UKTZED_REQUIRED"
+            | "EXCISE_STAMP_INVALID"
+            | "EXCISE_STAMP_REPEATED"
+            | "EXCISE_STAMP_COUNT_MISMATCH" => C::OperatorAction,
             "FISCAL_REJECTED" => C::TaxService,
             "READ_ONLY_COMMAND"
             | "UNSUPPORTED_COMMAND"
@@ -363,8 +378,76 @@ pub fn classify(source: Source, kind: &str, code: &str) -> ProblemClass {
     }
 }
 
+/// An excise warning (`runtime::ingress::convert::ExciseWarningKind`) in words, naming the
+/// heading of the goods code it was seen on (`code`; empty — a code without four digits).
+fn excise_warning_explanation(kind: &str, code: &str) -> Option<String> {
+    const ISSUED: &str = "Попередження, чек видано";
+    let goods = if code.is_empty() {
+        "з кодом УКТ ЗЕД без чотирьох цифр".to_string()
+    } else {
+        format!("«код {code}…»")
+    };
+    Some(match kind {
+        "INGRESS_EXCISE_WARNING_SPIRITS_NO_STAMP" => format!(
+            "{ISSUED}: рядок {goods} без акцизної марки на касі, що продає лише цілими пляшками. \
+             Перевірте, чи сканується марка кожної пляшки."
+        ),
+        "INGRESS_EXCISE_WARNING_ORDINARY_GROUP" => format!(
+            "{ISSUED}: рядок {goods} схожий на підакцизний товар, але проданий не в акцизній \
+             податковій групі, а продаж підакцизних товарів на цій касі не дозволено. Це не \
+             відмова: вино без додавання спирту (код 2204…) продають без ліцензії. Перевірте \
+             податкову групу товару і чи потрібна ліцензія."
+        ),
+        "INGRESS_EXCISE_WARNING_ORDINARY_CODE" => format!(
+            "{ISSUED}: рядок {goods} в акцизній податковій групі, але код не схожий на \
+             підакцизний товар (пиво, вино, сидр, спирт, тютюн). Перевірте податкову групу і код \
+             УКТ ЗЕД товару."
+        ),
+        _ => return None,
+    })
+}
+
+/// An excise refusal (`runtime::ingress::convert`) in words, by its code — one sentence for the
+/// refusal counted at the answer and for its audit row, which both carry the code (no other
+/// source carries such a code).
+fn excise_refusal_explanation(code: &str) -> Option<&'static str> {
+    Some(match code {
+        "EXCISE_SALE_NOT_ALLOWED" => {
+            "Відмова, чек не видано: товар в акцизній податковій групі, а продаж підакцизних \
+             товарів на цій касі не дозволено. Якщо фіскальний номер каси внесено до ліцензії, \
+             увімкніть дозвіл у налаштуваннях каси; інакше перевірте податкову групу товару в \
+             довіднику касової програми."
+        }
+        "EXCISE_UKTZED_REQUIRED" => {
+            "Відмова, чек не видано: товар в акцизній податковій групі без коду УКТ ЗЕД. Додайте \
+             код УКТ ЗЕД товару в довіднику касової програми."
+        }
+        "EXCISE_STAMP_INVALID" => {
+            "Відмова, чек не видано: акцизна марка не з 4 латинських великих літер і 6 цифр. \
+             Перевірте сканер (розкладка, регістр) або введення марки."
+        }
+        "EXCISE_STAMP_REPEATED" => {
+            "Відмова, чек не видано: та сама акцизна марка в чеку двічі. Марку сканують один раз."
+        }
+        "EXCISE_STAMP_COUNT_MISMATCH" => {
+            "Відмова, чек не видано: каса продає лише цілими пляшками, а марок у рядку не \
+             стільки, скільки пляшок, або кількість не ціла. Якщо на точці наливають порціями, \
+             вимкніть «продаж лише цілими пляшками» в налаштуваннях каси."
+        }
+        _ => return None,
+    })
+}
+
 /// What a problem means, in plain Ukrainian (admin page and `prro admin problems`).
 pub fn explain(source: Source, kind: &str, code: &str) -> String {
+    if source == Source::Audit {
+        if let Some(text) = excise_warning_explanation(kind, code) {
+            return text;
+        }
+    }
+    if let Some(text) = excise_refusal_explanation(code) {
+        return text.to_string();
+    }
     let specific: Option<&str> = match (source, kind) {
         (Source::Refusal, _) => Some(
             "Шлюз відмовив касовій програмі в запиті (код відмови вказано). Якщо відмов багато — \
@@ -523,6 +606,38 @@ mod tests {
         assert_eq!(a.len(), 16);
         assert_eq!(a, fingerprint(Source::Audit, "X", "1"));
         assert_ne!(a, fingerprint(Source::Dps, "X", "1"));
+    }
+
+    /// Operator decision 2026-12-16 — the excise warnings: the operator acts; the explanation
+    /// names the code's heading, or says the code has no four digits.
+    #[test]
+    fn an_excise_warning_is_the_operators_and_names_its_code_heading() {
+        use crate::runtime::ingress::convert::ExciseWarningKind;
+        for kind in ExciseWarningKind::ALL {
+            let event = kind.audit_event();
+            assert_eq!(
+                classify(Source::Audit, event, "2208"),
+                ProblemClass::OperatorAction,
+                "{event}"
+            );
+            let named = explain(Source::Audit, event, "2208");
+            assert!(
+                named.starts_with("Попередження, чек видано: рядок «код 2208…»"),
+                "{named}"
+            );
+            let short = explain(Source::Audit, event, "");
+            assert!(
+                short.contains("рядок з кодом УКТ ЗЕД без чотирьох цифр")
+                    && !short.contains("«код"),
+                "{short}"
+            );
+        }
+        assert!(explain(
+            Source::Audit,
+            ExciseWarningKind::ExciseLookingInOrdinaryGroup.audit_event(),
+            "2203"
+        )
+        .contains("вино без додавання спирту (код 2204…) продають без ліцензії"));
     }
 
     #[test]

@@ -136,11 +136,6 @@ td.when{white-space:nowrap}
 .content>form{margin-bottom:var(--s4)}
 table.regs .reg-link{font-weight:700;text-decoration:none;white-space:nowrap}
 table.regs .reg-link:hover{text-decoration:underline}
-table.regs td.reg{min-width:12rem}
-table.regs td.reg .small{margin-top:2px}
-table.regs td.attn-col{min-width:14rem}
-table.regs ul.attn{margin:0}
-ul.attn li.more{display:list-item;list-style:none;margin:2px 0 0;font-weight:600}
 .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(340px,1fr));gap:var(--s4)}
 .card{background:var(--card);border:1px solid var(--line);border-radius:var(--radius);
 padding:var(--s3) var(--s4);box-shadow:0 1px 2px rgba(16,24,40,.04);min-width:0}
@@ -240,6 +235,22 @@ main.content{padding:var(--s4)}
 h2{margin-top:var(--s5)}
 }
 @media (max-width:1100px){.split{grid-template-columns:minmax(0,1fr)}.split>.side-list{position:static}}
+/* The registers list (overview): one line per register, nothing wraps; the details are in the
+   cells' title; a narrow window scrolls the table sideways (.table-wrap). Every column is as
+   wide as its content; the business column takes the rest. Only this page's content area may
+   grow past 1120px (its other blocks keep their own limits). */
+main.content:has(table.regs){max-width:1500px}
+table.regs{font-size:.82rem}
+table.regs th,table.regs td{width:1%;white-space:nowrap;vertical-align:middle;padding:5px 4px}
+table.regs td.org{width:100%;max-width:0;min-width:8rem;overflow:hidden;text-overflow:ellipsis}
+table.regs thead th{font-size:.75rem}
+table.regs .badge{white-space:nowrap;font-size:.75rem;padding:0 4px}
+table.regs .mono{font-size:.78rem}
+table.regs a.badge{text-decoration:none}
+table.regs a.badge:hover{text-decoration:underline}
+/* The register card's facts: a long badge (the month with a lifted limit's note) wraps inside
+   the card; one line it is the same pill. */
+.reg-head+section.card>dl>dd>.badge{white-space:normal;border-radius:var(--radius)}
 /* ── «Нова каса»: three screens (admin_ui/new_register.rs) ── */
 .flow{max-width:720px}
 .flow>*+*{margin-top:var(--s3)}

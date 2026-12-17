@@ -282,12 +282,27 @@ pub(super) async fn cashier_names(
         .map_err(|e| internal_error("operators", &e))
 }
 
+/// A key's expiry as a badge, and «до <date>» under it when the date is known.
 pub(super) fn key_badge(valid_to: Option<DateTime<Utc>>, now: DateTime<Utc>) -> String {
+    let (word, tone) = key_word(valid_to, now);
+    match valid_to {
+        None => badge(&word, tone),
+        Some(to) => format!(
+            "{}<div class=\"small\">до {}</div>",
+            badge(&word, tone),
+            esc(&kyiv(to))
+        ),
+    }
+}
+
+/// A key's expiry in words and its tone: green above 30 days, yellow at 30 down to 8, red at 7
+/// and below and once expired; «термін дії невідомий» when the date is not known.
+fn key_word(valid_to: Option<DateTime<Utc>>, now: DateTime<Utc>) -> (String, Tone) {
     let Some(to) = valid_to else {
-        return badge("термін дії невідомий", Tone::Warn);
+        return ("термін дії невідомий".to_string(), Tone::Warn);
     };
     let days = (to - now).num_days();
-    let (word, tone) = if to <= now {
+    if to <= now {
         ("ключ прострочено".to_string(), Tone::Bad)
     } else if days <= 7 {
         (
@@ -310,12 +325,7 @@ pub(super) fn key_badge(valid_to: Option<DateTime<Utc>>, now: DateTime<Utc>) -> 
             format!("діє ще {days} {}", plural(days, "день", "дні", "днів")),
             Tone::Ok,
         )
-    };
-    format!(
-        "{}<div class=\"small\">до {}</div>",
-        badge(&word, tone),
-        esc(&kyiv(to))
-    )
+    }
 }
 
 /// Test or production, as a badge.
@@ -336,40 +346,121 @@ fn names_line(cfg: &FnConfig) -> String {
     esc(&parts.join(" · "))
 }
 
+/// The payer's numbers in words for the register's own page (HTML, escaped): the tax number
+/// named by its length — 8 digits ЄДРПОУ, 10 digits РНОКПП (a private entrepreneur's),
+/// anything else «податковий номер» —, then the VAT payer number when there is one; empty when
+/// neither is set.
+fn taxpayer_line(cfg: &FnConfig) -> String {
+    let mut parts = Vec::new();
+    let tin = cfg.tax_number.trim();
+    if !tin.is_empty() {
+        let digits = tin.bytes().all(|b| b.is_ascii_digit());
+        let label = match tin.len() {
+            8 if digits => "ЄДРПОУ",
+            10 if digits => "РНОКПП",
+            _ => "податковий номер",
+        };
+        parts.push(format!("{label} <span class=\"mono\">{}</span>", esc(tin)));
+    }
+    if let Some(vat) = cfg
+        .vat_payer_inn
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        parts.push(format!(
+            "ІПН платника ПДВ <span class=\"mono\">{}</span>",
+            esc(vat)
+        ));
+    }
+    parts.join(" · ")
+}
+
+/// The register's mode in words and its tone.
+fn node_mode_word(s: &StatusResponse) -> (&'static str, Tone) {
+    glossary::node_mode(&s.node_mode).unwrap_or(("невідомий режим", Tone::Warn))
+}
+
 /// The register's mode, as a badge.
 fn node_mode_badge(s: &StatusResponse) -> String {
-    let (word, tone) = glossary::node_mode(&s.node_mode).unwrap_or(("невідомий режим", Tone::Warn));
+    let (word, tone) = node_mode_word(s);
     badge(word, tone)
+}
+
+/// The shift's state in words and its tone.
+fn shift_word(s: &StatusResponse) -> (&'static str, Tone) {
+    glossary::shift_state(&s.shift_state).unwrap_or(("невідомий стан зміни", Tone::Warn))
+}
+
+/// When and by whom the open shift was opened (plain text, «з <time>, касир <name>»); `None`
+/// when no shift is open.
+fn shift_opener(
+    v: &RegisterView,
+    s: &StatusResponse,
+    names: &HashMap<String, String>,
+) -> Option<String> {
+    if !glossary::shift_is_open(&s.shift_state) {
+        return None;
+    }
+    let sh = v.shift.as_ref()?;
+    let when = sh
+        .opened_at
+        .as_deref()
+        .map(|t| format!("з {}", kyiv_str(t)))
+        .unwrap_or_else(|| "час відкриття невідомий".to_string());
+    let who = names
+        .get(&sh.opened_by_cashier_id)
+        .cloned()
+        .unwrap_or_else(|| sh.opened_by_cashier_id.clone());
+    Some(format!("{when}, касир {who}"))
 }
 
 /// The shift's state as a badge; an open shift adds when and by whom it was opened.
 fn shift_html(v: &RegisterView, s: &StatusResponse, names: &HashMap<String, String>) -> String {
-    let (shift_word, shift_tone) =
-        glossary::shift_state(&s.shift_state).unwrap_or(("невідомий стан зміни", Tone::Warn));
-    let mut shift_html = badge(shift_word, shift_tone);
-    if glossary::shift_is_open(&s.shift_state) {
-        if let Some(sh) = &v.shift {
-            let when = sh
-                .opened_at
-                .as_deref()
-                .map(|t| format!("з {}", kyiv_str(t)))
-                .unwrap_or_else(|| "час відкриття невідомий".to_string());
-            let who = names
-                .get(&sh.opened_by_cashier_id)
-                .cloned()
-                .unwrap_or_else(|| sh.opened_by_cashier_id.clone());
-            shift_html.push_str(&format!(
-                "<div class=\"small\">{}, касир {}</div>",
-                esc(&when),
-                esc(&who)
-            ));
-        }
+    let (word, tone) = shift_word(s);
+    let mut shift_html = badge(word, tone);
+    if let Some(opener) = shift_opener(v, s, names) {
+        shift_html.push_str(&format!("<div class=\"small\">{}</div>", esc(&opener)));
     }
     shift_html
 }
 
+/// A table cell with `inner` (HTML), and `title` (plain text, escaped here) when there is one.
+fn titled_td(title: Option<&str>, inner: &str) -> String {
+    match title {
+        Some(t) => format!("<td title=\"{}\">{inner}</td>", esc(t)),
+        None => format!("<td>{inner}</td>"),
+    }
+}
+
+/// A status word up to its explanation: «стоп — потрібна людина» → «стоп», «відкрита офлайн
+/// (чекає …)» → «відкрита офлайн»; the word itself when it has none.
+fn cut_word(word: &str) -> &str {
+    let cut = [" — ", " ("].iter().filter_map(|sep| word.find(sep)).min();
+    cut.map_or(word, |at| &word[..at])
+}
+
+/// A one-line cell of the overview with a status badge: the word up to its explanation (see
+/// `cut_word`); the whole word, when cut, and `detail`, when any, `; `-joined in the cell's
+/// `title`.
+fn badge_cell(word: &str, tone: Tone, detail: Option<&str>) -> String {
+    shown_badge_cell(cut_word(word), word, tone, detail)
+}
+
+/// A one-line cell with the badge `shown`; the whole wording `word`, when it differs from what
+/// is shown, and `detail`, when any, `; `-joined in the cell's `title`.
+fn shown_badge_cell(shown: &str, word: &str, tone: Tone, detail: Option<&str>) -> String {
+    let title: Vec<&str> = (shown != word)
+        .then_some(word)
+        .into_iter()
+        .chain(detail)
+        .collect();
+    let title = (!title.is_empty()).then(|| title.join("; "));
+    titled_td(title.as_deref(), &badge(shown, tone))
+}
+
 /// The offline session now: its time against the limit, or "not offline" — no word of a lifted
-/// limit (the overview's narrow column; [`session_line`] adds it on the register's own page).
+/// limit (the overview's one-line cell; [`session_line`] adds it on the register's own page).
 fn session_words(v: &RegisterView) -> String {
     match v.session_seconds {
         Some(secs) => format!(
@@ -394,14 +485,15 @@ fn session_line(v: &RegisterView) -> String {
     line
 }
 
-/// The overview row's one short line when config lifts an offline time limit (the full words
-/// are on the register's own page); empty while both limits are enforced.
-fn lifted_short(lifted: (Option<&str>, Option<&str>)) -> &'static str {
+/// What the overview's «Офлайн» cell says when config lifts an offline time limit (the full
+/// words are on the register's own page): the mark in its badge, and the sentence in its
+/// `title` saying which; `None` while both limits are enforced.
+fn lifted_short(lifted: (Option<&str>, Option<&str>)) -> Option<(&'static str, &'static str)> {
     match lifted {
-        (Some(_), Some(_)) => "<div class=\"small\">ліміти офлайну знято</div>",
-        (Some(_), None) => "<div class=\"small\">ліміт 36 год знято</div>",
-        (None, Some(_)) => "<div class=\"small\">ліміт 168 год знято</div>",
-        (None, None) => "",
+        (Some(_), Some(_)) => Some(("ліміти знято", "Ліміти офлайну знято.")),
+        (Some(_), None) => Some(("ліміт знято", "Ліміт 36 год знято.")),
+        (None, Some(_)) => Some(("ліміт знято", "Ліміт 168 год знято.")),
+        (None, None) => None,
     }
 }
 
@@ -445,21 +537,36 @@ fn attention_html(v: &RegisterView, s: &StatusResponse) -> String {
     format!(
         "<p>{}</p>{}",
         badge("Потребує уваги", Tone::Bad),
-        attention_list(v, s, usize::MAX)
+        attention_list(v, s)
     )
 }
 
-/// How many attention lines a row of the overview shows; the others are «+N», a link to the
-/// register's page.
-const OVERVIEW_ATTENTION_SHOWN: usize = 2;
+/// One attention code in words (plain text). A register the start's tip guard blocked says
+/// what happened with both ids, and what keeps «Прийняти касу заново» back when something does.
+fn attention_sentence(v: &RegisterView, code: &str) -> String {
+    if let (Some(r), "NODE_BLOCKED") = (&v.readopt, code) {
+        let mut out = glossary::tip_block_sentence(
+            r.history.tax_service_last.as_deref(),
+            r.history.our_last_delivered.as_deref(),
+        );
+        if let Some(refusal) = &r.unmet {
+            out.push(' ');
+            out.push_str(&glossary::readopt_unmet(
+                &super::maintenance::adopt_refusal_text(refusal),
+            ));
+        }
+        return out;
+    }
+    glossary::attention(code)
+        .map(str::to_string)
+        .unwrap_or_else(|| code.to_string())
+}
 
 /// A sentence per attention code shown ([`shown_attention`]; a register the start's tip guard
-/// blocked: what happened and «Прийняти касу заново») — the first `shown` of them, then «+N» to
-/// the register's page when there are more. A code that is not shown is not counted either.
-fn attention_list(v: &RegisterView, s: &StatusResponse, shown: usize) -> String {
-    let codes = shown_attention(&s.attention, v.lifted.1);
+/// blocked: what happened and «Прийняти касу заново»), on the register's own page.
+fn attention_list(v: &RegisterView, s: &StatusResponse) -> String {
     let mut out = String::from("<ul class=\"attn\">");
-    for code in codes.iter().copied().take(shown) {
+    for code in shown_attention(&s.attention, v.lifted.1) {
         if let (Some(r), "NODE_BLOCKED") = (&v.readopt, code.as_str()) {
             out.push_str(&format!(
                 "<li>{}</li>",
@@ -467,17 +574,7 @@ fn attention_list(v: &RegisterView, s: &StatusResponse, shown: usize) -> String 
             ));
             continue;
         }
-        let sentence = glossary::attention(code)
-            .map(str::to_string)
-            .unwrap_or_else(|| code.clone());
-        out.push_str(&format!("<li>{}</li>", esc(&sentence)));
-    }
-    let rest = codes.len().saturating_sub(shown);
-    if rest > 0 {
-        out.push_str(&format!(
-            "<li class=\"more\"><a href=\"/kasa/{}\">+{rest}</a></li>",
-            esc(&v.cfg.fiscal_number)
-        ));
+        out.push_str(&format!("<li>{}</li>", esc(&attention_sentence(v, code))));
     }
     out.push_str("</ul>");
     out
@@ -485,68 +582,159 @@ fn attention_list(v: &RegisterView, s: &StatusResponse, shown: usize) -> String 
 
 /// The overview's table of registers: its head.
 const OVERVIEW_HEAD: &str = "<div class=\"table-wrap\"><table class=\"regs\"><thead><tr>\
-     <th>Каса</th><th>Режим</th><th>Зміна</th><th>Офлайн</th><th>Ключ</th>\
-     <th>Потребує уваги</th></tr></thead><tbody>";
+     <th>Каса</th><th>Підприємство</th><th>Податковий №</th><th>ІПН ПДВ</th><th>Режим</th>\
+     <th>Зміна</th><th>Офлайн</th><th>Ключ</th><th>Увага</th></tr></thead><tbody>";
 
-/// One register as a row of the overview's table: the register (its number — the link to its
-/// page —, test or production, payer and point), its mode, shift, offline time (and the
-/// undelivered documents when there are some), key expiry, and what needs attention.
+/// Seconds as `5:07` (hours, minutes), for the overview's one-line cells.
+fn hours_minutes_short(secs: i64) -> String {
+    let secs = secs.max(0);
+    format!("{}:{:02}", secs / 3600, (secs % 3600) / 60)
+}
+
+/// The overview's «Офлайн» cell: ONE badge — this month's offline time against its limit
+/// (red past 168 h, yellow instead when config lifts that limit), « · ліміт знято» / « · ліміти
+/// знято» when config lifts a limit, and « · не передано N» while documents wait for the tax
+/// service (then at least the warning tone) — with the offline session, the undelivered
+/// documents and which limit is lifted in words in its `title`. The badge's text is built here
+/// only.
+fn offline_cell(v: &RegisterView, s: &StatusResponse) -> String {
+    let mut text = format!(
+        "{} з {} год",
+        hours_minutes_short(s.offline_month_seconds_used),
+        s.offline_month_seconds_limit / 3600
+    );
+    let mut tone = month_tone(s.offline_month_seconds_used);
+    if v.lifted.1.is_some() && tone == Tone::Bad {
+        tone = Tone::Warn;
+    }
+    let lifted = lifted_short(v.lifted);
+    if let Some((mark, _)) = lifted {
+        text.push_str(&format!(" · {mark}"));
+    }
+    if s.offline_backlog > 0 {
+        text.push_str(&format!(" · не передано {}", s.offline_backlog));
+        if tone != Tone::Bad {
+            tone = Tone::Warn;
+        }
+    }
+    let mut title = format!(
+        "Офлайн-сесія: {}. Не передано в ДПС: {}.",
+        session_words(v),
+        backlog_words(s.offline_backlog)
+    );
+    if let Some((_, sentence)) = lifted {
+        title.push(' ');
+        title.push_str(sentence);
+    }
+    titled_td(Some(&title), &badge(&text, tone))
+}
+
+/// The overview's «Ключ» cell: the primary cashier's key as a badge without the word «ключ»
+/// (the column says it: «прострочено», «не завантажено») and without the explanation; the whole
+/// wording, when shortened, and «до <date>» in its `title`. The register's page keeps the whole
+/// words (`key_badge`).
+fn key_cell(v: &RegisterView, now: DateTime<Utc>) -> String {
+    let (word, tone, until) = match &v.key {
+        None => ("ключ не завантажено".to_string(), Tone::Bad, None),
+        Some(k) => {
+            let (word, tone) = key_word(k.valid_to, now);
+            (word, tone, k.valid_to.map(|to| format!("до {}", kyiv(to))))
+        }
+    };
+    let cut = cut_word(&word);
+    let shown = cut.strip_prefix("ключ ").unwrap_or(cut);
+    shown_badge_cell(shown, &word, tone, until.as_deref())
+}
+
+/// The overview's «Увага» cell: «Усе гаразд», or ONE badge with the count «N» (the column says
+/// what it counts; `aria-label` «потребує уваги: N» for a screen reader) — a link to the
+/// register's page, where each is said in full (a blocked register's «Прийняти касу заново»
+/// too) — with the sentences `; `-joined in its `title` (one full stop, at the end). Only the
+/// codes shown ([`shown_attention`]) are counted and said.
+fn attention_cell(v: &RegisterView, s: &StatusResponse) -> String {
+    let codes = shown_attention(&s.attention, v.lifted.1);
+    if codes.is_empty() {
+        return badge_cell("Усе гаразд", Tone::Ok, None);
+    }
+    let sentences: Vec<String> = codes
+        .iter()
+        .map(|code| {
+            let sentence = attention_sentence(v, code);
+            match sentence.strip_suffix('.') {
+                Some(bare) => bare.to_string(),
+                None => sentence,
+            }
+        })
+        .collect();
+    let count = codes.len();
+    titled_td(
+        None,
+        &format!(
+            "<a class=\"badge {}\" href=\"/kasa/{}\" title=\"{}.\" aria-label=\"потребує уваги: \
+             {count}\">{count}</a>",
+            Tone::Bad.class(),
+            esc(&v.cfg.fiscal_number),
+            esc(&sentences.join("; ")),
+        ),
+    )
+}
+
+/// One register as ONE line of the overview's table — no second line in any cell; the details
+/// are in the cells' `title`: its number (the link to its page) with «тест» for a test
+/// register, payer · point (cut by the stylesheet, in full in the `title`), the tax number, the
+/// VAT payer number (empty when none), then mode, shift, offline time, key, and how many things
+/// need attention. A status word's explanation is cut into the cell's `title` (see
+/// `badge_cell`). A register that never started says so across the last five columns.
 fn overview_row(v: &RegisterView, names: &HashMap<String, String>, now: DateTime<Utc>) -> String {
     let f = esc(&v.cfg.fiscal_number);
+    let test = match v.cfg.fiscal_mode {
+        FiscalMode::Test => format!(" {}", badge("тест", Tone::Info)),
+        FiscalMode::Prod => String::new(),
+    };
+    let org = names_line(&v.cfg);
+    let vat = v.cfg.vat_payer_inn.as_deref().unwrap_or("").trim();
     let mut out = format!(
-        "<tr><td class=\"reg\"><a class=\"reg-link\" href=\"/kasa/{f}\">Каса {f}</a>\
-         <div class=\"small\">{} {}</div></td>",
-        fiscal_mode_badge(v.cfg.fiscal_mode),
-        names_line(&v.cfg)
+        "<tr><td class=\"reg\"><a class=\"reg-link\" href=\"/kasa/{f}\">{f}</a>{test}</td>\
+         <td class=\"org\" title=\"{org}\">{org}</td><td class=\"mono\">{}</td>\
+         <td class=\"mono\">{}</td>",
+        esc(v.cfg.tax_number.trim()),
+        esc(vat)
     );
     match &v.status {
-        None => out.push_str(
-            "<td colspan=\"5\" class=\"small\">Каса ще не запускалась у цьому шлюзі (немає \
-             робочого стану).</td>",
-        ),
+        None => {
+            out.push_str("<td colspan=\"5\" class=\"small\">ще не запускалась у цьому шлюзі</td>")
+        }
         Some(s) => {
-            let backlog = if s.offline_backlog == 0 {
-                String::new()
-            } else {
-                format!(
-                    "<div class=\"small\">Не передано в ДПС: {} {}</div>",
-                    s.offline_backlog,
-                    plural(s.offline_backlog, "документ", "документи", "документів")
-                )
-            };
-            let attention = if shown_attention(&s.attention, v.lifted.1).is_empty() {
-                badge("Усе гаразд", Tone::Ok)
-            } else {
-                attention_list(v, s, OVERVIEW_ATTENTION_SHOWN)
-            };
-            out.push_str(&format!(
-                "<td>{}</td><td>{}</td><td>{}<div class=\"small\">{}</div>{}{backlog}</td>\
-                 <td>{}</td><td class=\"attn-col\">{attention}</td>",
-                node_mode_badge(s),
-                shift_html(v, s, names),
-                month_badge_short(
-                    s.offline_month_seconds_used,
-                    s.offline_month_seconds_limit,
-                    v.lifted.1
-                ),
-                esc(&session_words(v)),
-                lifted_short(v.lifted),
-                key_expiry(v, now),
+            let (mode, mode_tone) = node_mode_word(s);
+            out.push_str(&badge_cell(mode, mode_tone, None));
+            let (shift, shift_tone) = shift_word(s);
+            out.push_str(&badge_cell(
+                shift,
+                shift_tone,
+                shift_opener(v, s, names).as_deref(),
             ));
+            out.push_str(&offline_cell(v, s));
+            out.push_str(&key_cell(v, now));
+            out.push_str(&attention_cell(v, s));
         }
     }
     out.push_str("</tr>");
     out
 }
 
-/// The register's facts on its own page: test or production, payer and point, then mode,
-/// shift, offline codes and time, key, the last documents, and what needs attention.
+/// The register's facts on its own page: test or production, payer and point, the payer's tax
+/// numbers, then mode, shift, offline codes and time, key, the last documents, and what needs
+/// attention.
 fn card(v: &RegisterView, names: &HashMap<String, String>, now: DateTime<Utc>) -> String {
     let mut out = format!(
         "<section class=\"card\"><p class=\"sub\">{} {}</p>",
         fiscal_mode_badge(v.cfg.fiscal_mode),
         names_line(&v.cfg)
     );
+    let numbers = taxpayer_line(&v.cfg);
+    if !numbers.is_empty() {
+        out.push_str(&format!("<p class=\"sub\">{numbers}</p>"));
+    }
     let Some(s) = &v.status else {
         out.push_str(
             "<p>Каса ще не запускалась у цьому шлюзі (немає робочого стану).</p></section>",
@@ -638,20 +826,6 @@ fn month_badge(used_secs: i64, limit_secs: i64, lifted_by: Option<&str>) -> Stri
         }
     }
     badge(&text, tone)
-}
-
-/// The monthly offline time as a badge for the overview's narrow column: the tone of
-/// [`month_badge`] (with the 168 h limit lifted, past it is yellow, not red), without its note —
-/// the row says the limit is lifted in one short line ([`lifted_short`]).
-fn month_badge_short(used_secs: i64, limit_secs: i64, lifted_by: Option<&str>) -> String {
-    let mut tone = month_tone(used_secs);
-    if lifted_by.is_some() && tone == Tone::Bad {
-        tone = Tone::Warn;
-    }
-    badge(
-        &format!("{} з {} год", hours_minutes(used_secs), limit_secs / 3600),
-        tone,
-    )
 }
 
 /// The monthly offline time: red at the 168 h limit, yellow from 80 % of it.
@@ -836,6 +1010,12 @@ pub(super) async fn register(
         Ok(None) => {}
         Err(e) => return internal_error("vat_number_check", &e),
     }
+    // The register's other pages are the tab row of its head; the problem journal filtered to
+    // this register is not one of them, so its link stays here.
+    body.push_str(&format!(
+        "<p class=\"pager\"><a href=\"/problemy?kasa={0}\">Журнал проблем каси →</a></p>",
+        esc(&fiscal_number)
+    ));
     match super::maintenance::summary(&st, &fiscal_number).await {
         Ok(section) => body.push_str(&section),
         Err(r) => return r,
@@ -1588,33 +1768,182 @@ mod tests {
         }
     }
 
-    /// The overview's row: the register (its number linking to its page, test or production,
-    /// payer · point), mode, shift, offline time — the undelivered documents only when there
-    /// are some —, key, and what needs attention; a register that never started says so
-    /// across the columns.
+    /// The attention badge's `title` for `codes`: the sentences (escaped) without their full
+    /// stops, `; `-joined, one full stop at the end.
+    fn joined(codes: &[&str]) -> String {
+        let bare: Vec<String> = codes
+            .iter()
+            .map(|c| esc(glossary::attention(c).unwrap().strip_suffix('.').unwrap()))
+            .collect();
+        format!("{}.", bare.join("; "))
+    }
+
+    /// A status word's explanation does not widen the row: the badge says the word up to « — »
+    /// or « (», the whole word is in the cell's `title` — before the cell's own detail.
+    #[test]
+    fn a_status_words_explanation_goes_into_the_title() {
+        let now = Utc::now();
+        let mut names = HashMap::new();
+        names.insert("1234567890".to_string(), "Іван Петренко".to_string());
+        let mut s = status(0, &[]);
+        s.node_mode = "STOP_MODE".into();
+        s.shift_state = "OPENED_LOCAL_PENDING_DRAIN".into();
+        let mut v = view(Some(s));
+        v.shift = Some(ShiftOpening {
+            opened_by_cashier_id: "1234567890".into(),
+            opened_at: Some("2026-12-09T06:15:00Z".into()),
+        });
+        let to = now + chrono::Duration::days(5) + chrono::Duration::hours(1);
+        v.key = Some(CertInfo {
+            holder: "Іван Петренко".into(),
+            issuer: "АЦСК".into(),
+            serial: "01".into(),
+            key_id: None,
+            valid_from: None,
+            valid_to: Some(to),
+        });
+        let row = overview_row(&v, &names, now);
+        for part in [
+            "<td title=\"стоп — потрібна людина\"><span class=\"badge bad\">стоп</span></td>"
+                .to_string(),
+            "<td title=\"відкрита офлайн (чекає передачі в ДПС); з 09.12.2026 08:15, касир Іван \
+             Петренко\"><span class=\"badge info\">відкрита офлайн</span></td>"
+                .to_string(),
+            format!(
+                "<td title=\"закінчується через 5 днів — терміново замініть; до {}\"><span \
+                 class=\"badge bad\">закінчується через 5 днів</span></td>",
+                kyiv(to)
+            ),
+        ] {
+            assert!(row.contains(&part), "{part}: {row}");
+        }
+        // The register's own card keeps the whole words.
+        let c = card(&v, &names, now);
+        assert!(c.contains(">стоп — потрібна людина</span>"), "{c}");
+        assert!(
+            c.contains(">відкрита офлайн (чекає передачі в ДПС)</span>"),
+            "{c}"
+        );
+    }
+
+    /// The «Ключ» cell says the key's state without the word «ключ» (the column says it) and
+    /// without the explanation — the whole wording, and the date, in its `title`; the register's
+    /// page keeps the whole words, every state.
+    #[test]
+    fn the_key_badge_is_short_in_the_row_and_whole_on_the_register_page() {
+        let now = Utc::now();
+        let names = HashMap::new();
+        let (d, h) = (chrono::Duration::days, chrono::Duration::hours);
+        let key = |valid_to: Option<DateTime<Utc>>| CertInfo {
+            holder: "Іван Петренко".into(),
+            issuer: "АЦСК".into(),
+            serial: "01".into(),
+            key_id: None,
+            valid_from: None,
+            valid_to,
+        };
+        let (expired, soon, month, long) = (
+            now - h(1),
+            now + d(5) + h(1),
+            now + d(20) + h(1),
+            now + d(40) + h(1),
+        );
+        // (the key, the row's cell, the register page's badge)
+        let cases = [
+            (
+                None,
+                "<td title=\"ключ не завантажено\"><span class=\"badge bad\">не завантажено</span>\
+                 </td>"
+                    .to_string(),
+                "<span class=\"badge bad\">ключ не завантажено</span>",
+            ),
+            (
+                Some(key(Some(expired))),
+                format!(
+                    "<td title=\"ключ прострочено; до {}\"><span class=\"badge bad\">прострочено\
+                     </span></td>",
+                    kyiv(expired)
+                ),
+                "<span class=\"badge bad\">ключ прострочено</span>",
+            ),
+            (
+                Some(key(Some(soon))),
+                format!(
+                    "<td title=\"закінчується через 5 днів — терміново замініть; до {}\"><span \
+                     class=\"badge bad\">закінчується через 5 днів</span></td>",
+                    kyiv(soon)
+                ),
+                "<span class=\"badge bad\">закінчується через 5 днів — терміново замініть</span>",
+            ),
+            (
+                Some(key(Some(month))),
+                format!(
+                    "<td title=\"до {}\"><span class=\"badge warn\">закінчується через 20 днів\
+                     </span></td>",
+                    kyiv(month)
+                ),
+                "<span class=\"badge warn\">закінчується через 20 днів</span>",
+            ),
+            (
+                Some(key(Some(long))),
+                format!(
+                    "<td title=\"до {}\"><span class=\"badge ok\">діє ще 40 днів</span></td>",
+                    kyiv(long)
+                ),
+                "<span class=\"badge ok\">діє ще 40 днів</span>",
+            ),
+            (
+                Some(key(None)),
+                "<td><span class=\"badge warn\">термін дії невідомий</span></td>".to_string(),
+                "<span class=\"badge warn\">термін дії невідомий</span>",
+            ),
+        ];
+        for (k, row_cell, page_badge) in cases {
+            let mut v = view(Some(status(0, &[])));
+            v.key = k;
+            let row = overview_row(&v, &names, now);
+            assert!(row.contains(&row_cell), "{row_cell}: {row}");
+            assert!(!row.contains(">ключ "), "{row}");
+            let c = card(&v, &names, now);
+            assert!(
+                c.contains(&format!("<dt>Ключ</dt><dd>{page_badge}")),
+                "{page_badge}: {c}"
+            );
+        }
+    }
+
+    /// The overview's row: the register (its number linking to its page, «тест» for a test
+    /// register), payer · point, the tax number, the VAT payer number (empty: none), mode,
+    /// shift, the offline badge (the session and the undelivered documents in its `title`), key,
+    /// and «Усе гаразд» or how many things need attention; a register that never started says
+    /// so across the last five columns.
     #[test]
     fn an_overview_row_says_the_registers_state() {
         let now = Utc::now();
         let names = HashMap::new();
         let row = overview_row(&view(Some(status(0, &[]))), &names, now);
         for part in [
-            "<tr><td class=\"reg\"><a class=\"reg-link\" href=\"/kasa/4000000001\">Каса \
-             4000000001</a><div class=\"small\"><span class=\"badge info\">тестова</span> \
-             ФОП Тест · Кіоск</div></td>",
-            "онлайн",
-            "закрита",
-            "0 год 00 хв з 168 год",
-            "<div class=\"small\">зараз не в офлайні (ліміт 36 год)</div>",
-            "<td><span class=\"badge bad\">ключ не завантажено</span></td>",
-            "<td class=\"attn-col\"><span class=\"badge ok\">Усе гаразд</span></td></tr>",
+            "<tr><td class=\"reg\"><a class=\"reg-link\" href=\"/kasa/4000000001\">4000000001</a> \
+             <span class=\"badge info\">тест</span></td><td class=\"org\" \
+             title=\"ФОП Тест · Кіоск\">ФОП Тест · Кіоск</td><td class=\"mono\">12345678</td>\
+             <td class=\"mono\"></td>",
+            "<td><span class=\"badge ok\">онлайн</span></td>",
+            "<td><span class=\"badge neutral\">закрита</span></td>",
+            "<td title=\"Офлайн-сесія: зараз не в офлайні (ліміт 36 год). Не передано в ДПС: \
+             нічого.\"><span class=\"badge neutral\">0:00 з 168 год</span></td>",
+            "<td title=\"ключ не завантажено\"><span class=\"badge bad\">не завантажено</span></td>",
+            "<td><span class=\"badge ok\">Усе гаразд</span></td></tr>",
         ] {
             assert!(row.contains(part), "{part}: {row}");
         }
-        assert!(!row.contains("Не передано"), "nothing undelivered: {row}");
+        assert!(!row.contains("· не передано"), "nothing undelivered: {row}");
         let row = overview_row(&view(Some(status(5, &["NO_OFFLINE_CODES"]))), &names, now);
         for part in [
-            "<div class=\"small\">Не передано в ДПС: 5 документів</div>",
-            "<td class=\"attn-col\"><ul class=\"attn\"><li>Закінчилися офлайн-коди",
+            "<span class=\"badge warn\">0:00 з 168 год · не передано 5</span>",
+            "Не передано в ДПС: 5 документів (передадуться, коли буде зв&#39;язок).\"",
+            "<td><a class=\"badge bad\" href=\"/kasa/4000000001\" title=\"Закінчилися \
+             офлайн-коди: без зв&#39;язку з ДПС каса не зможе працювати.\" \
+             aria-label=\"потребує уваги: 1\">1</a></td></tr>",
         ] {
             assert!(row.contains(part), "{part}: {row}");
         }
@@ -1622,15 +1951,16 @@ mod tests {
         let row = overview_row(&view(None), &names, now);
         assert!(
             row.ends_with(
-                "<td colspan=\"5\" class=\"small\">Каса ще не запускалась у цьому шлюзі (немає \
-                 робочого стану).</td></tr>"
+                "<td class=\"mono\">12345678</td><td class=\"mono\"></td><td colspan=\"5\" \
+                 class=\"small\">ще не запускалась у цьому шлюзі</td></tr>"
             ),
             "{row}"
         );
     }
 
-    /// A row of the overview shows the first two things that need attention and «+N» — a link
-    /// to the register's page — for the rest; the register's own card shows them all.
+    /// The overview's row says HOW MANY things need attention — one badge, a link to the
+    /// register's page — with every sentence in its `title`; the register's own card shows them
+    /// all as a list.
     #[test]
     fn an_overview_row_shows_two_attention_lines_and_counts_the_rest() {
         let now = Utc::now();
@@ -1643,26 +1973,319 @@ mod tests {
         ];
         let sentence = |c: &str| esc(glossary::attention(c).unwrap());
         let row = overview_row(&view(Some(status(0, &codes))), &names, now);
-        assert!(row.contains(&sentence(codes[0])), "{row}");
-        assert!(row.contains(&sentence(codes[1])), "{row}");
-        assert!(!row.contains(&sentence(codes[2])), "{row}");
-        assert!(!row.contains(&sentence(codes[3])), "{row}");
         assert!(
-            row.contains("<li class=\"more\"><a href=\"/kasa/4000000001\">+2</a></li></ul>"),
+            row.contains(&format!(
+                "<a class=\"badge bad\" href=\"/kasa/4000000001\" title=\"{}\" \
+                 aria-label=\"потребує уваги: 4\">4</a>",
+                joined(&codes)
+            )),
             "{row}"
         );
+        assert!(!row.contains("<ul") && !row.contains("<li"), "{row}");
         let row = overview_row(&view(Some(status(0, &codes[..2]))), &names, now);
-        assert!(row.contains(&sentence(codes[1])), "{row}");
-        assert!(!row.contains("class=\"more\""), "two fit: {row}");
+        assert!(
+            row.contains(" aria-label=\"потребує уваги: 2\">2</a>"),
+            "{row}"
+        );
+        assert!(!row.contains(&sentence(codes[2])), "{row}");
         let c = card(&view(Some(status(0, &codes))), &names, now);
         for code in codes {
-            assert!(c.contains(&sentence(code)), "{code}: {c}");
+            assert!(
+                c.contains(&format!("<li>{}</li>", sentence(code))),
+                "{code}: {c}"
+            );
         }
         assert!(!c.contains("class=\"more\""), "{c}");
     }
 
-    /// The register's card on its page: test or production with payer · point, then the facts;
-    /// a register that never started says so.
+    /// A register's row is ONE line: one `<tr>`, no `<div>` and no `<br>` in it — the opener of
+    /// the shift, the key's end date, the offline session and the attention sentences are in
+    /// the cells' `title`. The same for a register that never started.
+    #[test]
+    fn an_overview_row_is_one_line() {
+        let now = Utc::now();
+        let mut names = HashMap::new();
+        names.insert("1234567890".to_string(), "Іван Петренко".to_string());
+        let mut s = status(3, &["NO_OFFLINE_CODES", "KEY_EXPIRING"]);
+        s.shift_state = "OPENED".into();
+        let mut v = view(Some(s));
+        v.shift = Some(ShiftOpening {
+            opened_by_cashier_id: "1234567890".into(),
+            opened_at: Some("2026-12-09T06:15:00Z".into()),
+        });
+        v.session_seconds = Some(2 * 3600 + 5 * 60);
+        let to = now + chrono::Duration::days(40) + chrono::Duration::hours(1);
+        v.key = Some(CertInfo {
+            holder: "Іван Петренко".into(),
+            issuer: "АЦСК".into(),
+            serial: "01".into(),
+            key_id: None,
+            valid_from: None,
+            valid_to: Some(to),
+        });
+        for row in [
+            overview_row(&v, &names, now),
+            overview_row(&view(None), &names, now),
+        ] {
+            assert_eq!(row.matches("<tr").count(), 1, "{row}");
+            assert!(row.starts_with("<tr>") && row.ends_with("</tr>"), "{row}");
+            assert!(!row.contains("<div") && !row.contains("<br"), "{row}");
+        }
+        let row = overview_row(&v, &names, now);
+        for part in [
+            "<td title=\"з 09.12.2026 08:15, касир Іван Петренко\"><span class=\"badge ok\">\
+             відкрита</span></td>"
+                .to_string(),
+            format!(
+                "<td title=\"до {}\"><span class=\"badge ok\">діє ще 40 днів</span></td>",
+                kyiv(to)
+            ),
+            "<td title=\"Офлайн-сесія: 2 год 05 хв з 36 год. Не передано в ДПС: 3 документи \
+             (передадуться, коли буде зв&#39;язок).\"><span class=\"badge warn\">0:00 з 168 год · \
+             не передано 3</span></td>"
+                .to_string(),
+        ] {
+            assert!(row.contains(&part), "{part}: {row}");
+        }
+    }
+
+    /// «тест» stands beside the number of a test register only; a production register has no
+    /// mark there.
+    #[test]
+    fn the_test_mark_is_shown_for_a_test_register_only() {
+        let now = Utc::now();
+        let names = HashMap::new();
+        let row = overview_row(&view(Some(status(0, &[]))), &names, now);
+        assert!(
+            row.contains(">4000000001</a> <span class=\"badge info\">тест</span></td>"),
+            "{row}"
+        );
+        let mut prod = view(Some(status(0, &[])));
+        prod.cfg.fiscal_mode = FiscalMode::Prod;
+        let row = overview_row(&prod, &names, now);
+        assert!(
+            row.starts_with(
+                "<tr><td class=\"reg\"><a class=\"reg-link\" href=\"/kasa/4000000001\">\
+                 4000000001</a></td><td class=\"org\""
+            ),
+            "{row}"
+        );
+        assert!(!row.contains("тест"), "{row}");
+    }
+
+    /// The tax number and the VAT payer number each have their own cell, in that order; the VAT
+    /// cell is empty for a register that is no VAT payer (none, or blank).
+    #[test]
+    fn the_tax_numbers_have_their_own_cells() {
+        let now = Utc::now();
+        let names = HashMap::new();
+        let mut v = view(Some(status(0, &[])));
+        v.cfg.tax_number = "1234567890".into();
+        v.cfg.vat_payer_inn = Some("123456789012".into());
+        let row = overview_row(&v, &names, now);
+        assert!(
+            row.contains(
+                "Кіоск</td><td class=\"mono\">1234567890</td><td class=\"mono\">123456789012</td>\
+                 <td><span class=\"badge ok\">онлайн"
+            ),
+            "{row}"
+        );
+        for none in [None, Some("  ".to_string())] {
+            v.cfg.vat_payer_inn = none;
+            let row = overview_row(&v, &names, now);
+            assert!(
+                row.contains(
+                    "<td class=\"mono\">1234567890</td><td class=\"mono\"></td><td><span \
+                     class=\"badge ok\">онлайн"
+                ),
+                "{row}"
+            );
+        }
+    }
+
+    /// «Увага»: «Усе гаразд» with nothing; otherwise ONE red badge with the count, a link to the
+    /// register's page, the sentences `; `-joined in its `title`.
+    #[test]
+    fn the_attention_badge_counts_and_titles_the_codes() {
+        let now = Utc::now();
+        let names = HashMap::new();
+        let sentence = |c: &str| esc(glossary::attention(c).unwrap());
+        let row = overview_row(&view(Some(status(0, &[]))), &names, now);
+        assert!(
+            row.ends_with("<td><span class=\"badge ok\">Усе гаразд</span></td></tr>"),
+            "{row}"
+        );
+        assert!(!row.contains("потребує уваги"), "{row}");
+        let row = overview_row(&view(Some(status(0, &["NODE_STOP_MODE"]))), &names, now);
+        assert!(
+            row.ends_with(&format!(
+                "<td><a class=\"badge bad\" href=\"/kasa/4000000001\" title=\"{}\" \
+                 aria-label=\"потребує уваги: 1\">1</a></td></tr>",
+                sentence("NODE_STOP_MODE")
+            )),
+            "{row}"
+        );
+        let three = ["NODE_STOP_MODE", "NO_SIGNING_KEY", "NO_OFFLINE_CODES"];
+        let row = overview_row(&view(Some(status(0, &three))), &names, now);
+        let bare = |c: &str| sentence(c).strip_suffix('.').unwrap().to_string();
+        assert!(
+            row.ends_with(&format!(
+                "<td><a class=\"badge bad\" href=\"/kasa/4000000001\" title=\"{}; {}; {}.\" \
+                 aria-label=\"потребує уваги: 3\">3</a></td></tr>",
+                bare(three[0]),
+                bare(three[1]),
+                bare(three[2])
+            )),
+            "{row}"
+        );
+        assert!(!row.contains(".;"), "{row}");
+        assert!(!row.contains("Усе гаразд"), "{row}");
+    }
+
+    /// Undelivered documents stay visible in the offline badge (« · не передано N», at least the
+    /// warning tone, red kept red); with none the badge is the month's time only.
+    #[test]
+    fn undelivered_documents_show_in_the_offline_badge_only_when_there_are_some() {
+        let now = Utc::now();
+        let names = HashMap::new();
+        let row = overview_row(&view(Some(status(0, &[]))), &names, now);
+        assert!(
+            row.contains("><span class=\"badge neutral\">0:00 з 168 год</span></td>"),
+            "{row}"
+        );
+        assert!(!row.contains("· не передано"), "{row}");
+        let row = overview_row(&view(Some(status(1, &[]))), &names, now);
+        assert!(
+            row.contains("><span class=\"badge warn\">0:00 з 168 год · не передано 1</span></td>"),
+            "{row}"
+        );
+        let mut s = status(2, &[]);
+        s.offline_month_seconds_used = OFFLINE_MONTH_MAX_SECONDS + 30 * 60;
+        let row = overview_row(&view(Some(s)), &names, now);
+        assert!(
+            row.contains("><span class=\"badge bad\">168:30 з 168 год · не передано 2</span></td>"),
+            "{row}"
+        );
+    }
+
+    /// A long payer · point is cut by the stylesheet; its full text is in the cell's `title`.
+    #[test]
+    fn a_long_business_name_is_in_the_title_in_full() {
+        let now = Utc::now();
+        let names = HashMap::new();
+        let long = "Товариство з обмеженою відповідальністю «Смачна випічка Подолу, Оболоні та \
+                    Лівого берега»";
+        let mut v = view(Some(status(0, &[])));
+        v.cfg.org_name = Some(long.into());
+        let row = overview_row(&v, &names, now);
+        let full = format!("{long} · Кіоск");
+        assert!(
+            row.contains(&format!("<td class=\"org\" title=\"{full}\">{full}</td>")),
+            "{row}"
+        );
+    }
+
+    /// A payer's name with `"` and `<` is escaped both in the cell and in its `title`.
+    #[test]
+    fn the_business_name_is_escaped_in_the_cell_and_its_title() {
+        let now = Utc::now();
+        let names = HashMap::new();
+        let mut v = view(Some(status(0, &[])));
+        v.cfg.org_name = Some("ТОВ \"Ромашка\" <Плюс>".into());
+        let row = overview_row(&v, &names, now);
+        assert!(
+            row.contains(
+                "<td class=\"org\" title=\"ТОВ &quot;Ромашка&quot; &lt;Плюс&gt; · Кіоск\">ТОВ \
+                 &quot;Ромашка&quot; &lt;Плюс&gt; · Кіоск</td>"
+            ),
+            "{row}"
+        );
+        assert!(
+            !row.contains("\"Ромашка\"") && !row.contains("<Плюс>"),
+            "{row}"
+        );
+    }
+
+    fn numbers(tax: &str, vat: Option<&str>) -> String {
+        let mut cfg = view(None).cfg;
+        cfg.tax_number = tax.into();
+        cfg.vat_payer_inn = vat.map(str::to_string);
+        taxpayer_line(&cfg)
+    }
+
+    /// The tax number is named by its length: 8 digits ЄДРПОУ, 10 digits РНОКПП, anything else
+    /// «податковий номер»; blank — nothing.
+    #[test]
+    fn taxpayer_line_names_the_tax_number_by_its_length() {
+        assert_eq!(
+            numbers("12345678", None),
+            "ЄДРПОУ <span class=\"mono\">12345678</span>"
+        );
+        assert_eq!(
+            numbers("1234567890", None),
+            "РНОКПП <span class=\"mono\">1234567890</span>"
+        );
+        // Length alone does not name it: eight or ten characters that are not all digits are
+        // neither an ЄДРПОУ nor an РНОКПП.
+        for other in ["123456789", "123456789012", "1234567A", "123456789A"] {
+            assert_eq!(
+                numbers(other, None),
+                format!("податковий номер <span class=\"mono\">{other}</span>")
+            );
+        }
+        assert_eq!(
+            numbers(" 12345678 ", None),
+            "ЄДРПОУ <span class=\"mono\">12345678</span>"
+        );
+        assert_eq!(numbers("", None), "");
+        assert_eq!(numbers("   ", None), "");
+    }
+
+    /// The VAT payer number follows the tax number when there is one; none or blank — nothing;
+    /// both absent — the line is empty.
+    #[test]
+    fn taxpayer_line_adds_the_vat_number_only_when_there_is_one() {
+        assert_eq!(
+            numbers("12345678", Some("123456789012")),
+            "ЄДРПОУ <span class=\"mono\">12345678</span> · ІПН платника ПДВ <span \
+             class=\"mono\">123456789012</span>"
+        );
+        assert_eq!(
+            numbers("", Some("123456789012")),
+            "ІПН платника ПДВ <span class=\"mono\">123456789012</span>"
+        );
+        assert!(!numbers("12345678", None).contains("ПДВ"));
+        assert!(!numbers("12345678", Some("")).contains("ПДВ"));
+        assert!(!numbers("12345678", Some("   ")).contains("ПДВ"));
+        assert_eq!(numbers("", None), "");
+        assert_eq!(numbers(" ", Some(" ")), "");
+    }
+
+    /// The register's card names the payer's numbers under the payer · point; a register with
+    /// neither has no such line.
+    #[test]
+    fn the_register_card_names_the_tax_numbers() {
+        let now = Utc::now();
+        let names = HashMap::new();
+        let mut v = view(Some(status(0, &[])));
+        v.cfg.tax_number = "1234567890".into();
+        v.cfg.vat_payer_inn = Some("123456789012".into());
+        let c = card(&v, &names, now);
+        assert!(
+            c.contains(
+                "ФОП Тест · Кіоск</p><p class=\"sub\">РНОКПП <span class=\"mono\">1234567890</span> \
+                 · ІПН платника ПДВ <span class=\"mono\">123456789012</span></p><dl>"
+            ),
+            "{c}"
+        );
+        v.cfg.tax_number = String::new();
+        v.cfg.vat_payer_inn = None;
+        let c = card(&v, &names, now);
+        assert!(c.contains("ФОП Тест · Кіоск</p><dl>"), "{c}");
+    }
+
+    /// The register's card on its page: test or production with payer · point, the payer's
+    /// numbers, then the facts; a register that never started says so.
     #[test]
     fn the_register_card_lists_its_facts() {
         let now = Utc::now();
@@ -1670,7 +2293,8 @@ mod tests {
         let c = card(&view(Some(status(0, &[]))), &names, now);
         for part in [
             "<section class=\"card\"><p class=\"sub\"><span class=\"badge info\">тестова</span> \
-             ФОП Тест · Кіоск</p><dl>",
+             ФОП Тест · Кіоск</p><p class=\"sub\">ЄДРПОУ <span class=\"mono\">12345678</span>\
+             </p><dl>",
             "<dt>Офлайн-коди</dt><dd>3 вільні</dd>",
             "<dt>Не передано в ДПС</dt><dd>нічого</dd>",
             "<dt>Офлайн-сесія</dt><dd>зараз не в офлайні (ліміт 36 год)</dd>",
@@ -1771,73 +2395,93 @@ mod tests {
         v
     }
 
-    /// The overview's «Офлайн» column is narrow: a lifted limit is one short line saying which
-    /// (both / 36 h / 168 h), the month's badge carries no note — yellow past 168 h when that
-    /// limit is lifted, red when it is not —, the session words carry none; nothing lifted, no
-    /// line and the badge as it always was.
+    /// The overview's «Офлайн» cell is one line: a lifted limit is a mark in the month's badge
+    /// («ліміт знято»; «ліміти знято» for both) and a sentence in the cell's `title` saying which
+    /// (both / 36 h / 168 h); the badge is yellow past 168 h when that limit is lifted, red when
+    /// it is not; the long note is the register page's; nothing lifted, no mark and the badge as
+    /// it always was. Order in the badge: the time, the mark, the undelivered documents.
     #[test]
     fn an_overview_row_says_a_lifted_offline_limit_in_one_short_line() {
         let now = Utc::now();
         let names = HashMap::new();
-        let session = "<div class=\"small\">зараз не в офлайні (ліміт 36 год)</div>";
-        for (lifted, tone, line) in [
-            ((None, None), "bad", ""),
+        let title = "Офлайн-сесія: зараз не в офлайні (ліміт 36 год). Не передано в ДПС: нічого.";
+        for (lifted, tone, mark, sentence) in [
+            ((None, None), "bad", "", ""),
             (
                 (Some(REGIME), Some(REGIME)),
                 "warn",
-                "<div class=\"small\">ліміти офлайну знято</div>",
+                " · ліміти знято",
+                " Ліміти офлайну знято.",
             ),
             (
                 (Some(OWN_SESSION_KEY), None),
                 "bad",
-                "<div class=\"small\">ліміт 36 год знято</div>",
+                " · ліміт знято",
+                " Ліміт 36 год знято.",
             ),
             (
                 (None, Some(OWN_MONTH_KEY)),
                 "warn",
-                "<div class=\"small\">ліміт 168 год знято</div>",
+                " · ліміт знято",
+                " Ліміт 168 год знято.",
             ),
         ] {
             let row = overview_row(&past_month(lifted, &[]), &names, now);
             let cell = format!(
-                "<td><span class=\"badge {tone}\">169 год 00 хв з 168 год</span>{session}{line}</td>"
+                "<td title=\"{title}{sentence}\"><span class=\"badge {tone}\">169:00 з 168 год\
+                 {mark}</span></td>"
             );
             assert!(row.contains(&cell), "{lifted:?}: {cell}: {row}");
             assert!(
                 !row.contains("каса працює, поки є офлайн-коди"),
                 "the long note is the register page's: {lifted:?}: {row}"
             );
-            assert_eq!(row.contains("знято"), !line.is_empty(), "{lifted:?}: {row}");
+            assert_eq!(row.contains("знято"), !mark.is_empty(), "{lifted:?}: {row}");
         }
         // Under 80 % of the month a lifted limit leaves the badge's tone as it was.
         let mut calm = view(Some(status(0, &[])));
         calm.lifted = (Some(REGIME), Some(REGIME));
         let row = overview_row(&calm, &names, now);
         assert!(
-            row.contains("<td><span class=\"badge neutral\">0 год 00 хв з 168 год</span>"),
+            row.contains(
+                "><span class=\"badge neutral\">0:00 з 168 год · ліміти знято</span></td>"
+            ),
+            "{row}"
+        );
+        // Undelivered documents come after the mark.
+        let mut v = past_month((None, Some(OWN_MONTH_KEY)), &[]);
+        v.status.as_mut().unwrap().offline_backlog = 3;
+        let row = overview_row(&v, &names, now);
+        assert!(
+            row.contains(
+                "><span class=\"badge warn\">169:00 з 168 год · ліміт знято · не передано 3</span>\
+                 </td>"
+            ),
             "{row}"
         );
     }
 
     /// The overview's row with the 168 h limit lifted: the month alone needing attention reads
-    /// «Усе гаразд»; another reason beside it is still listed, the month is not. Enforced — or
-    /// with only the 36 h limit lifted — the month is listed.
+    /// «Усе гаразд»; another reason beside it is still counted and said, the month is not.
+    /// Enforced — or with only the 36 h limit lifted — the month is counted and said.
     #[test]
     fn an_overview_row_with_the_month_limit_lifted_does_not_list_the_month() {
         let now = Utc::now();
         let names = HashMap::new();
+        let month = MONTH_SENTENCE.strip_suffix('.').unwrap();
         let month_only = ["OFFLINE_MONTH_LIMIT_REACHED"];
         let row = overview_row(&past_month((None, Some(REGIME)), &month_only), &names, now);
         assert!(
-            row.contains("<td class=\"attn-col\"><span class=\"badge ok\">Усе гаразд</span></td>"),
+            row.ends_with("<td><span class=\"badge ok\">Усе гаразд</span></td></tr>"),
             "{row}"
         );
-        assert!(!row.contains(MONTH_SENTENCE), "{row}");
+        assert!(!row.contains(month), "{row}");
         for lifted in [(None, None), (Some(OWN_SESSION_KEY), None)] {
             let row = overview_row(&past_month(lifted, &month_only), &names, now);
             assert!(
-                row.contains(&format!(
-                    "<td class=\"attn-col\"><ul class=\"attn\"><li>{MONTH_SENTENCE}</li></ul></td>"
+                row.ends_with(&format!(
+                    "<td><a class=\"badge bad\" href=\"/kasa/4000000001\" title=\"{MONTH_SENTENCE}\" \
+                     aria-label=\"потребує уваги: 1\">1</a></td></tr>"
                 )),
                 "{lifted:?}: {row}"
             );
@@ -1851,48 +2495,48 @@ mod tests {
             now,
         );
         assert!(
-            row.contains("<td class=\"attn-col\"><ul class=\"attn\"><li>Закінчилися офлайн-коди"),
+            row.ends_with(&format!(
+                "<td><a class=\"badge bad\" href=\"/kasa/4000000001\" title=\"{}\" \
+                 aria-label=\"потребує уваги: 1\">1</a></td></tr>",
+                joined(&["NO_OFFLINE_CODES"])
+            )),
             "{row}"
         );
-        assert!(!row.contains(MONTH_SENTENCE), "{row}");
+        assert!(!row.contains(month), "{row}");
         assert!(!row.contains("Усе гаразд"), "{row}");
     }
 
-    /// The «+N» of an overview row counts what the row would list: with the 168 h limit lifted
-    /// the month is not listed, so it takes none of the two lines and none of the count;
-    /// enforced, it is a line like any other and is counted.
+    /// The count of an overview row's attention badge counts what the row says: with the 168 h
+    /// limit lifted the month is neither counted nor in the `title`; enforced, it is counted
+    /// and said like any other.
     #[test]
     fn the_rest_count_of_an_overview_row_leaves_out_a_lifted_month() {
         let now = Utc::now();
         let names = HashMap::new();
-        let sentence = |c: &str| esc(glossary::attention(c).unwrap());
+        let month = MONTH_SENTENCE.strip_suffix('.').unwrap();
         let codes = [
             "OFFLINE_MONTH_LIMIT_REACHED",
             "NODE_STOP_MODE",
             "NO_SIGNING_KEY",
             "NO_OFFLINE_CODES",
         ];
+        let badge_of = |said: &[&str], n: usize| {
+            format!(
+                "<td><a class=\"badge bad\" href=\"/kasa/4000000001\" title=\"{}\" \
+                 aria-label=\"потребує уваги: {n}\">{n}</a></td></tr>",
+                joined(said)
+            )
+        };
         let row = overview_row(&past_month((None, Some(REGIME)), &codes), &names, now);
-        assert!(row.contains(&sentence("NODE_STOP_MODE")), "{row}");
-        assert!(row.contains(&sentence("NO_SIGNING_KEY")), "{row}");
-        assert!(!row.contains(&sentence("NO_OFFLINE_CODES")), "{row}");
-        assert!(!row.contains(MONTH_SENTENCE), "{row}");
-        assert!(
-            row.contains("<li class=\"more\"><a href=\"/kasa/4000000001\">+1</a></li></ul>"),
-            "{row}"
-        );
-        // Two others beside the lifted month: both fit, nothing is left to count.
+        assert!(row.ends_with(&badge_of(&codes[1..], 3)), "{row}");
+        assert!(!row.contains(month), "{row}");
+        // Two others beside the lifted month: two.
         let row = overview_row(&past_month((None, Some(REGIME)), &codes[..3]), &names, now);
-        assert!(row.contains(&sentence("NO_SIGNING_KEY")), "{row}");
-        assert!(!row.contains("class=\"more\""), "{row}");
-        // Enforced: the month is the first line, and the two that do not fit are counted.
+        assert!(row.ends_with(&badge_of(&codes[1..3], 2)), "{row}");
+        assert!(!row.contains(month), "{row}");
+        // Enforced: the month is counted and said first.
         let row = overview_row(&past_month((None, None), &codes), &names, now);
-        assert!(row.contains(MONTH_SENTENCE), "{row}");
-        assert!(row.contains(&sentence("NODE_STOP_MODE")), "{row}");
-        assert!(
-            row.contains("<li class=\"more\"><a href=\"/kasa/4000000001\">+2</a></li></ul>"),
-            "{row}"
-        );
+        assert!(row.ends_with(&badge_of(&codes, 4)), "{row}");
     }
 
     /// The register's own page says a lifted limit in full: beside the session (only when the

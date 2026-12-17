@@ -1448,6 +1448,196 @@ pub fn excise_stamp_refusal(goods: &[FiscalLine], whole_units_only: bool) -> Opt
     None
 }
 
+/// The УКТ ЗЕД headings (the first four digits of a goods code) that LOOK excisable — the
+/// operator's working list of 2026-12-16, for the excise WARNINGS only ([`excise_warnings`]):
+/// 2203 beer, 2204 wine, 2205 vermouth, 2206 other fermented beverages (cider, perry, mead),
+/// 2207 ethyl alcohol, 2208 spirits, 2401–2404 tobacco and nicotine products.
+///
+/// Nothing is REFUSED by a goods code: refusals by goods code are deliberately not decided — a
+/// refusal goes by the line's tax group ([`refuse_excise`]). Fuel and the other excisable goods
+/// are not covered by this list.
+pub const EXCISE_LOOKING_HEADINGS: [&str; 10] = [
+    "2203", "2204", "2205", "2206", "2207", "2208", "2401", "2402", "2403", "2404",
+];
+
+/// Spirits — the heading of [`ExciseWarningKind::SpiritsWithoutStamp`].
+pub const SPIRITS_HEADING: &str = "2208";
+
+/// The heading of a line's УКТ ЗЕД code: its first four characters once every whitespace
+/// character inside it is removed, when those four are digits. Recorded production data carries
+/// the code with non-breaking spaces inside; [`char::is_whitespace`] removes those (U+00A0,
+/// U+2007, U+202F) as it removes a space or a tab. `None` — no code, or one without four digits
+/// before anything else: such a code matches no heading.
+pub fn uktzed_heading(code: Option<&str>) -> Option<String> {
+    let heading: String = code?
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .take(4)
+        .collect();
+    (heading.len() == 4 && heading.bytes().all(|b| b.is_ascii_digit())).then_some(heading)
+}
+
+/// The three excise WARNINGS of a SALE (operator decision 2026-12-16 — "the product must protect
+/// the client where it can": where the gateway reliably sees a fined violation it refuses
+/// ([`refuse_excise`]); where it cannot know for sure it warns without blocking). A warning never
+/// changes the receipt, its answer, its timing or its outcome: the ingress records it after the
+/// outcome, detached (`handler::warn_excise`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ExciseWarningKind {
+    /// W1 — spirits ([`SPIRITS_HEADING`]) without an excise stamp, on a register that sells by
+    /// whole bottles only. No other register gets it: pouring from an opened bottle is lawful and
+    /// stampless.
+    SpiritsWithoutStamp,
+    /// W2 — goods that look excisable ([`EXCISE_LOOKING_HEADINGS`]) sold in an ordinary tax group
+    /// on a register not allowed to sell excisable goods. A warning, not a refusal: wine without
+    /// added spirit (2204) lawfully needs no licence.
+    ExciseLookingInOrdinaryGroup,
+    /// W3 — an excise tax group used for goods whose code does not look excisable.
+    OrdinaryLookingInExciseGroup,
+}
+
+impl ExciseWarningKind {
+    pub const ALL: [Self; 3] = [
+        Self::SpiritsWithoutStamp,
+        Self::ExciseLookingInOrdinaryGroup,
+        Self::OrdinaryLookingInExciseGroup,
+    ];
+
+    /// The audit event the warning is recorded under — the problem journal's kind
+    /// (`problems::classify` / `problems::explain`).
+    pub fn audit_event(self) -> &'static str {
+        match self {
+            Self::SpiritsWithoutStamp => "INGRESS_EXCISE_WARNING_SPIRITS_NO_STAMP",
+            Self::ExciseLookingInOrdinaryGroup => "INGRESS_EXCISE_WARNING_ORDINARY_GROUP",
+            Self::OrdinaryLookingInExciseGroup => "INGRESS_EXCISE_WARNING_ORDINARY_CODE",
+        }
+    }
+}
+
+/// One excise warning of a receipt — one per (kind, heading).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExciseWarning {
+    pub kind: ExciseWarningKind,
+    /// The heading of the code it was seen on ([`uktzed_heading`]); `None` — a code without four
+    /// leading digits (only [`ExciseWarningKind::OrdinaryLookingInExciseGroup`]).
+    pub heading: Option<String>,
+    /// The name of the first line it was seen on (the register's own journal only).
+    pub item_name: String,
+    /// How many lines of the receipt carry it.
+    pub lines: usize,
+}
+
+/// The excise warnings of a SALE's lines (operator decision 2026-12-16), one per (kind, heading),
+/// ordered by kind, then heading. `on_excise_group[i]` — line `i` is in an excise group (the rule
+/// of [`refuse_excise`]); `settings` — the register's two excise settings. Each line's code is
+/// compared by its heading ([`uktzed_heading`]):
+/// - W1 [`ExciseWarningKind::SpiritsWithoutStamp`] — a register selling by whole bottles only:
+///   heading [`SPIRITS_HEADING`] and no excise stamp, whatever the group;
+/// - W2 [`ExciseWarningKind::ExciseLookingInOrdinaryGroup`] — a register NOT allowed to sell
+///   excisable goods: a heading in [`EXCISE_LOOKING_HEADINGS`] on a line in no excise group (a
+///   line in an excise group there is refused, not warned);
+/// - W3 [`ExciseWarningKind::OrdinaryLookingInExciseGroup`] — a line in an excise group whose code
+///   (given: without one the sale is refused) has no heading in the list.
+///
+/// A RETURN is not warned: [`excise_warnings_of`] asks for a SALE only. Pure.
+pub fn excise_warnings(
+    goods: &[FiscalLine],
+    on_excise_group: &[bool],
+    settings: excise_sale_settings::ExciseSaleSettings,
+) -> Vec<ExciseWarning> {
+    let mut found: BTreeMap<(ExciseWarningKind, Option<String>), (String, usize)> = BTreeMap::new();
+    for (line, &in_excise_group) in goods.iter().zip(on_excise_group) {
+        let heading = uktzed_heading(line.uktzed.as_deref());
+        let looks_excisable = heading
+            .as_deref()
+            .is_some_and(|h| EXCISE_LOOKING_HEADINGS.contains(&h));
+        let mut kinds = Vec::new();
+        if settings.whole_units_only
+            && heading.as_deref() == Some(SPIRITS_HEADING)
+            && line.excise_stamps.is_empty()
+        {
+            kinds.push(ExciseWarningKind::SpiritsWithoutStamp);
+        }
+        if !settings.allowed && !in_excise_group && looks_excisable {
+            kinds.push(ExciseWarningKind::ExciseLookingInOrdinaryGroup);
+        }
+        if in_excise_group && has_uktzed(line) && !looks_excisable {
+            kinds.push(ExciseWarningKind::OrdinaryLookingInExciseGroup);
+        }
+        for kind in kinds {
+            found
+                .entry((kind, heading.clone()))
+                .and_modify(|(_, lines)| *lines += 1)
+                .or_insert_with(|| (line.name.clone(), 1));
+        }
+    }
+    found
+        .into_iter()
+        .map(|((kind, heading), (item_name, lines))| ExciseWarning {
+            kind,
+            heading,
+            item_name,
+            lines,
+        })
+        .collect()
+}
+
+/// Whether a command can carry an excise warning at all: a SALE with a line that gives a УКТ ЗЕД
+/// code — every warning is about a line's code. Nothing is read for any other command.
+pub fn may_warn_excise(cmd: &CanonicalCommand) -> bool {
+    cmd.command_type == CommandType::Sell && cmd.payload.goods.iter().any(has_uktzed)
+}
+
+/// The excise warnings of a SALE ([`excise_warnings`]) with what they need read from the
+/// register: whether each line is in an excise group — the rule of [`refuse_excise`]: a group it
+/// carries (`tax_group_1` or `tax_group_2`) whose levy in the register's own tax table is an
+/// excise ([`Levy::of_table_rate`]) — and the register's two excise settings
+/// ([`excise_sale_settings`]; no row = the defaults). Empty, with nothing read, for a command
+/// [`may_warn_excise`] rules out. Pool reads only — no write, no transaction.
+pub async fn excise_warnings_of(
+    cmd: &CanonicalCommand,
+    fiscal_number: &str,
+    main_pool: &SqlitePool,
+    secure_pool: &SqlitePool,
+) -> Result<Vec<ExciseWarning>, ConvertError> {
+    if !may_warn_excise(cmd) {
+        return Ok(Vec::new());
+    }
+    // Per group number: is it an excise group (`false` — not in the table, or no excise).
+    let mut excise_groups: BTreeMap<u8, bool> = BTreeMap::new();
+    let mut on_excise_group = Vec::with_capacity(cmd.payload.goods.len());
+    for line in &cmd.payload.goods {
+        let mut in_excise_group = false;
+        for tax_group in [line.tax_group_1, line.tax_group_2] {
+            if tax_group == 0 {
+                continue;
+            }
+            if let std::collections::btree_map::Entry::Vacant(slot) = excise_groups.entry(tax_group)
+            {
+                let row = tax_groups::find(secure_pool, fiscal_number, i64::from(tax_group))
+                    .await
+                    .map_err(|e| ConvertError::TaxTableRead(e.to_string()))?;
+                slot.insert(
+                    row.is_some_and(|group| Levy::of_table_rate(group.dtpr) == Some(Levy::Excise)),
+                );
+            }
+            if excise_groups.get(&tax_group) == Some(&true) {
+                in_excise_group = true;
+                break;
+            }
+        }
+        on_excise_group.push(in_excise_group);
+    }
+    let settings = excise_sale_settings::get(main_pool, fiscal_number)
+        .await
+        .map_err(|e| ConvertError::ExciseCheckRead(e.to_string()))?;
+    Ok(excise_warnings(
+        &cmd.payload.goods,
+        &on_excise_group,
+        settings,
+    ))
+}
+
 /// The fiscal number of the receipt a RETURN refers to, as it goes to DPS in
 /// `Check.id_cancel`: taken as given (DPS decides whether such a receipt exists), but it
 /// must look like an identifier — non-blank, at most 64 characters, no whitespace or
@@ -2386,6 +2576,140 @@ mod tests {
             assert!(!excise_stamp_is_well_formed(bad), "{bad:?}");
         }
         assert!(EXCISE_STAMP_SHAPE.contains("4 Latin letters and 6 digits"));
+    }
+
+    /// Operator decision 2026-12-16 — a code's heading: its first four characters once every
+    /// whitespace character inside it is removed, when those four are digits.
+    #[test]
+    fn a_codes_heading_is_its_first_four_digits_without_any_whitespace() {
+        for (code, heading) in [
+            ("2208400000", Some("2208")),
+            ("2208", Some("2208")),
+            ("2208 40 00 00", Some("2208")),
+            // Non-breaking spaces inside, as recorded production data carries them.
+            ("22\u{a0}08\u{a0}40\u{a0}00", Some("2208")),
+            // A narrow and a figure no-break space, a tab, around and inside.
+            ("\u{202f}2 2\t0\u{2007}8 ", Some("2208")),
+            (" 0402 ", Some("0402")),
+            ("220", None),
+            ("22 0", None),
+            ("", None),
+            ("   ", None),
+            ("22O8", None),
+            ("2.208", None),
+            ("22\u{0660}8", None),
+        ] {
+            assert_eq!(uktzed_heading(Some(code)).as_deref(), heading, "{code:?}");
+        }
+        assert_eq!(uktzed_heading(None), None);
+        assert!(EXCISE_LOOKING_HEADINGS.contains(&SPIRITS_HEADING));
+    }
+
+    /// Operator decision 2026-12-16 — each excise warning fires in its case and not in its
+    /// neighbours'; one per (kind, heading) of a receipt, counted, the first line's name kept.
+    #[test]
+    fn the_excise_warnings_fire_in_their_cases_only() {
+        use super::ExciseWarningKind::{
+            ExciseLookingInOrdinaryGroup as W2, OrdinaryLookingInExciseGroup as W3,
+            SpiritsWithoutStamp as W1,
+        };
+        let coded = |name: &str, code: Option<&str>, stamps: &[&str]| FiscalLine {
+            uktzed: code.map(str::to_string),
+            excise_stamps: stamps.iter().map(|s| s.to_string()).collect(),
+            ..line(Some(7), name, 100, 1000)
+        };
+        let settings = |allowed, whole_units_only| excise_sale_settings::ExciseSaleSettings {
+            allowed,
+            whole_units_only,
+        };
+        let warning = |kind, heading: Option<&str>, item: &str, lines| ExciseWarning {
+            kind,
+            heading: heading.map(str::to_string),
+            item_name: item.to_string(),
+            lines,
+        };
+        let one = |l: FiscalLine, in_excise_group: bool, (allowed, whole): (bool, bool)| {
+            excise_warnings(&[l], &[in_excise_group], settings(allowed, whole))
+        };
+        let stamp = ["ABCD000001"];
+
+        // W1 — by whole bottles only, spirits without a stamp, whatever the group.
+        assert_eq!(
+            one(coded("v", Some("2208 40"), &[]), true, (true, true)),
+            vec![warning(W1, Some("2208"), "v", 1)]
+        );
+        assert!(one(coded("v", Some("2208 40"), &[]), true, (true, false)).is_empty());
+        assert!(one(coded("v", Some("2208 40"), &stamp), true, (true, true)).is_empty());
+        assert!(one(coded("w", Some("2204 21"), &[]), true, (true, true)).is_empty());
+        assert_eq!(
+            one(coded("v", Some("2208"), &[]), false, (false, true)),
+            vec![
+                warning(W1, Some("2208"), "v", 1),
+                warning(W2, Some("2208"), "v", 1)
+            ],
+            "W1 and W2 on one line"
+        );
+
+        // W2 — not allowed, a listed heading, no excise group.
+        for heading in EXCISE_LOOKING_HEADINGS {
+            assert_eq!(
+                one(coded("b", Some(heading), &stamp), false, (false, false)),
+                vec![warning(W2, Some(heading), "b", 1)],
+                "{heading}"
+            );
+        }
+        assert_eq!(
+            one(
+                coded("b", Some("2203\u{a0}00 10"), &[]),
+                false,
+                (false, false)
+            ),
+            vec![warning(W2, Some("2203"), "b", 1)]
+        );
+        assert!(one(coded("b", Some("2203"), &[]), false, (true, false)).is_empty());
+        assert!(
+            one(coded("b", Some("2203"), &[]), true, (false, false)).is_empty(),
+            "an excise group there is refused, not warned"
+        );
+        assert!(one(coded("b", Some("220"), &[]), false, (false, false)).is_empty());
+        assert!(one(coded("b", Some("1905"), &[]), false, (false, false)).is_empty());
+        assert!(one(coded("b", None, &[]), false, (false, false)).is_empty());
+
+        // W3 — an excise group, a given code with no listed heading.
+        assert_eq!(
+            one(coded("h", Some("1905 90"), &[]), true, (true, false)),
+            vec![warning(W3, Some("1905"), "h", 1)]
+        );
+        assert_eq!(
+            one(coded("h", Some("12"), &[]), true, (true, false)),
+            vec![warning(W3, None, "h", 1)],
+            "a code without four digits has no heading"
+        );
+        for heading in EXCISE_LOOKING_HEADINGS {
+            assert!(
+                one(coded("x", Some(heading), &stamp), true, (true, true)).is_empty(),
+                "{heading}"
+            );
+        }
+        assert!(one(coded("h", Some("  "), &[]), true, (true, false)).is_empty());
+        assert!(one(coded("h", None, &[]), true, (true, false)).is_empty());
+        assert!(one(coded("h", Some("1905"), &[]), false, (true, false)).is_empty());
+
+        // One receipt: one warning per (kind, heading), its lines counted, the first name kept.
+        let goods = [
+            coded("v05", Some("2208 40"), &[]),
+            coded("v10", Some("2208 60"), &[]),
+            coded("gin", Some("2208 50"), &stamp),
+            coded("beer", Some("2203"), &[]),
+        ];
+        assert_eq!(
+            excise_warnings(&goods, &[false; 4], settings(false, true)),
+            vec![
+                warning(W1, Some("2208"), "v05", 2),
+                warning(W2, Some("2203"), "beer", 1),
+                warning(W2, Some("2208"), "v05", 3),
+            ]
+        );
     }
 
     #[test]

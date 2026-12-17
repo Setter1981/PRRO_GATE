@@ -26,10 +26,17 @@ param(
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
+# Windows PowerShell 2.0 (Windows Vista) runs on .NET 2.0 - see install.ps1: the same rules here.
+$Clr2 = [Environment]::Version.Major -lt 4
+if ($Clr2 -and (([IntPtr]::Size -eq 8) -or (Test-Path Env:\PROCESSOR_ARCHITEW6432))) {
+    throw 'PowerShell on .NET 2.0 (PowerShell 2.0) on 64-bit Windows is not handled: it cannot reach both registry views. Nothing changed.'
+}
+function Test-Blank([string]$s) { $s.Trim().Length -eq 0 }
+
 # Not a parameter default: under `powershell -File`, Windows PowerShell 5.1 leaves
-# $PSScriptRoot empty while the param block is being bound.
-if ([string]::IsNullOrWhiteSpace($TeeDll)) {
-    $TeeDll = Join-Path $PSScriptRoot 'PrroWebCheckTee.dll'
+# $PSScriptRoot empty while the param block is being bound (and 2.0 has none in a script).
+if (Test-Blank $TeeDll) {
+    $TeeDll = Join-Path (Split-Path -Parent $MyInvocation.MyCommand.Path) 'PrroWebCheckTee.dll'
 }
 
 $Entries = @(
@@ -44,17 +51,21 @@ if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administra
     throw 'Run this script as Administrator.'
 }
 
+# View: the name of a [Microsoft.Win32.RegistryView] (the type itself is .NET 4).
 $views = @(
-    @{ Name = '64-bit'; View = [Microsoft.Win32.RegistryView]::Registry64;
+    @{ Name = '64-bit'; View = 'Registry64';
        Regasm = (Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\regasm.exe') },
-    @{ Name = '32-bit'; View = [Microsoft.Win32.RegistryView]::Registry32;
+    @{ Name = '32-bit'; View = 'Registry32';
        Regasm = (Join-Path $env:WINDIR 'Microsoft.NET\Framework\v4.0.30319\regasm.exe') }
 )
-if (-not [Environment]::Is64BitOperatingSystem) {
+# On .NET 2.0 only a 32-bit Windows gets this far (above).
+if ($Clr2 -or -not [Environment]::Is64BitOperatingSystem) {
     $views = @($views | Where-Object { $_.Name -eq '32-bit' })
 }
 
 function Open-Hklm($view) {
+    # .NET 2.0: the process's own view - on a 32-bit Windows, the only one.
+    if ($Clr2) { return [Microsoft.Win32.Registry]::LocalMachine }
     [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, $view)
 }
 
@@ -69,13 +80,13 @@ foreach ($entry in $Entries) {
             if ($null -ne $settings) {
                 try {
                     $recorded = [string]$settings.GetValue($entry.Value)
-                    if (-not $real.ContainsKey($entry.ProgId) -and -not [string]::IsNullOrWhiteSpace($recorded)) {
+                    if (-not $real.ContainsKey($entry.ProgId) -and -not (Test-Blank $recorded)) {
                         $real[$entry.ProgId] = $recorded
                     }
-                } finally { $settings.Dispose() }
+                } finally { $settings.Close() }
             }
         } finally {
-            $hklm.Dispose()
+            $hklm.Close()
         }
     }
 }
@@ -103,10 +114,10 @@ foreach ($entry in $Entries) {
                     Write-Host "[$($v.Name)] $($entry.ProgId) points at WebCheck again ($($real[$entry.ProgId]))."
                 }
             } finally {
-                $key.Dispose()
+                $key.Close()
             }
         } finally {
-            $hklm.Dispose()
+            $hklm.Close()
         }
     }
 }
@@ -131,7 +142,7 @@ foreach ($v in $views) {
             $hklm.DeleteSubKeyTree($SettingKey)
         }
     } finally {
-        $hklm.Dispose()
+        $hklm.Close()
     }
 }
 

@@ -114,14 +114,19 @@ dotnet build -c Release windows/webcheck-tee/src
 ```
 
 Output: `windows/webcheck-tee/src/bin/Release/net461/PrroWebCheckTee.dll` (.NET Framework 4.6.1,
-AnyCPU — the framework WebCheck itself targets).
+AnyCPU — the framework WebCheck itself targets), and the same sources for an old Windows in
+`…/net40/PrroWebCheckTee.dll` (see **Old Windows** below).
 
 Tests (any OS):
 
 ```
 dotnet test windows/webcheck-tee/tests
+dotnet test windows/webcheck-tee/tests -p:TeeNet40=true
 python3 windows/webcheck-tee/tools/generate_forwarders.py --check
 ```
+
+The second run compiles the sources as the net40 DLL has them (`src/Net40Compat.cs` in place of
+two .NET 4.5 APIs) — still on .NET 8.
 
 The forwarding methods and the tests' stand-in WebCheck are generated from
 `tools/classfiscal_methods.txt` — our own list of the interface's public methods (name, return
@@ -131,7 +136,8 @@ methods, run the generator without `--check`, rebuild.
 ## On the register PC
 
 Copy into one folder: `PrroWebCheckTee.dll`, `smoke.ps1`, `install.ps1`, `status.ps1`,
-`uninstall.ps1`. Keep the folder — the registration points at the DLL where it lies.
+`uninstall.ps1`. Keep the folder — the registration points at the DLL where it lies. On Windows
+Vista, or wherever the .NET version is unknown, the DLL is the `net40` one (**Old Windows**).
 
 1. **Check without installing** (no Administrator, changes nothing):
 
@@ -180,6 +186,48 @@ Copy into one folder: `PrroWebCheckTee.dll`, `smoke.ps1`, `install.ps1`, `status
 | 1C works, but no spool file appears | 1C goes through neither of the two ProgIDs — most likely the server variant `WebCheckServer.ClassFiscal`, or the add-in loaded straight from its DLL file | `uninstall.ps1`. The tee does not cover those. Send what `status.ps1` prints. |
 | `status.ps1` shows `(WebCheck directly)` after it showed the tee | A WebCheck update re-registered its ProgID | Nothing is broken — recording stopped. Re-run `install.ps1` (after regenerating if the WebCheck version changed). |
 | `install.ps1` refuses: registered per-user | `WebCheck.ClassFiscal` also exists under `HKCU` and would shadow the tee | Not handled; send the output. |
+
+## Old Windows (Vista / 7)
+
+**The DLL:** `bin/Release/net40/PrroWebCheckTee.dll` — the same sources built for .NET Framework
+4.0, so it runs on any .NET Framework 4.x, the 4.0 Client Profile included. Same file name,
+classes and CLSIDs as the net461 one: put ONE of them next to the scripts. `install.ps1` prints
+`[PrroWebCheckTee (net40)]` for it. (The net461 DLL calls `Array.Empty`, so it needs .NET 4.6 or
+later — newest on Vista is 4.6, often older or absent.)
+
+What differs inside, `src/Net40Compat.cs`: .NET 4.0 lacks `Volatile` (the heartbeat's timer flags —
+replaced by a full memory barrier, stronger) and `ExceptionDispatchInfo` (rethrowing WebCheck's
+exception). WebCheck's exception still reaches 1C as the same object — type, message, HResult and
+`Source`, which is what COM passes on; only its .NET stack trace starts at the tee.
+
+**Which .NET is on the PC** (cmd or PowerShell, nothing changed):
+
+```
+reg query "HKLM\SOFTWARE\Microsoft\NET Framework Setup\NDP\v4" /s
+```
+
+No `v4` key: no .NET 4 — the tee cannot run there at all. `Full` (or only `Client`) without a
+`Release` value: 4.0. `Release` (a number): ≥ 378389 = 4.5, ≥ 393295 = 4.6, ≥ 394254 = 4.6.1.
+
+**The scripts under PowerShell 2.0** (the newest for Vista; it runs on .NET 2.0):
+
+| | |
+|---|---|
+| `install.ps1`, `uninstall.ps1`, `status.ps1` | Work on 32-bit Windows (one registry view). Refuse 64-bit Windows under PowerShell 2.0, changing nothing. regasm is `%WINDIR%\Microsoft.NET\Framework\v4.0.30319\regasm.exe` — any 4.x. |
+| `status.ps1` heartbeats | Shown as "unreadable" on 2.0 (no `ConvertFrom-Json`). Open `%ProgramData%\PrroWebCheckTee\companions\webcheck-tee.heartbeat.json` in Notepad. |
+| `smoke.ps1` | Cannot run on 2.0 (cannot load a .NET 4 DLL) and says so. Run it with the same net40 DLL on any PC with PowerShell 3.0+; on the old PC use `install.ps1 -DryRun`. |
+
+**Verified (2026-12-17):** the net40 DLL builds, warnings as errors; it references only
+`mscorlib 4.0.0.0` and `System 4.0.0.0`, and every type and member it uses is in the .NET 4.0
+reference assemblies, Client Profile too (read from the DLL's metadata). The net461 DLL is byte for
+byte what it was. The 48 tests pass with `-p:TeeNet40=true`; breaking either stand-in turns them
+red. The scripts parse in Windows PowerShell 5.1, their new checks were run in 64- and 32-bit 5.1,
+and the .NET calls they keep exist in the .NET 2.0 reference assemblies.
+
+**Not verified — nobody has run this on Vista:** the net40 DLL has never been loaded by any .NET
+Framework (built and inspected only); nothing ran under .NET 4.0 or PowerShell 2.0; `reg export
+/reg:32` (install's backup) on Vista — if it fails, install stops before any ProgID changes. That
+1C does not see the stack-trace difference is inferred from what COM passes on, not tested.
 
 ## Verified / not verified
 

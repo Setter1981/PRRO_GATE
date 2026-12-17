@@ -38,7 +38,9 @@ jobs:
       # The .NET SDK is preinstalled on the runner image; no setup action, no extra supply chain.
       - name: Generated forwarders are in sync with the decompiled class
         run: python3 windows/webcheck-tee/tools/generate_forwarders.py --check
-      - name: Build the DLL (net461)
+      - name: Build the DLLs (net461, and net40 for old Windows)
         run: dotnet build -c Release windows/webcheck-tee/src
       - name: Tests
         run: dotnet test windows/webcheck-tee/tests
+      - name: Tests, sources as the net40 DLL has them (src/Net40Compat.cs)
+        run: dotnet test windows/webcheck-tee/tests -p:TeeNet40=true
