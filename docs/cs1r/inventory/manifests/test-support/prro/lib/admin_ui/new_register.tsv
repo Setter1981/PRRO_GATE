@@ -6,6 +6,7 @@ test-support	prro	prro	admin_ui::new_register::tests::a_drafts_debug_hides_the_s
 test-support	prro	prro	admin_ui::new_register::tests::a_key_file_at_the_cap_is_read_and_one_byte_more_is_too_big	false
 test-support	prro	prro	admin_ui::new_register::tests::a_missing_field_is_named_and_marked	false
 test-support	prro	prro	admin_ui::new_register::tests::a_picked_register_preselects_the_mode_and_carries_the_warning_fields	false
+test-support	prro	prro	admin_ui::new_register::tests::a_register_in_the_list_names_its_point_and_address	false
 test-support	prro	prro	admin_ui::new_register::tests::a_taken_draft_comes_back_unless_it_expired	false
 test-support	prro	prro	admin_ui::new_register::tests::an_uploaded_key_file_goes_unless_kept	false
 test-support	prro	prro	admin_ui::new_register::tests::forgetting_an_owner_drops_only_its_drafts	false
