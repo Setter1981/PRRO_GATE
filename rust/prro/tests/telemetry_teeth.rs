@@ -1478,6 +1478,19 @@ fn the_build_identity_is_the_package_version_and_the_checkout_commit() {
         ),
         None => assert_eq!(rest, "unknown", "{build}: no git here"),
     }
+    // A changed file under `src` re-runs build.rs (it watches `src`), so such a tree is
+    // always named dirty. (A tree changed only elsewhere may not be: no assertion there.)
+    let src_changed = std::process::Command::new("git")
+        .arg("-C")
+        .arg(env!("CARGO_MANIFEST_DIR"))
+        .args(["status", "--porcelain", "--untracked-files=no", "--", "src"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .is_some_and(|o| !o.stdout.is_empty());
+    if src_changed {
+        assert!(build.ends_with(".dirty"), "{build}: src has changes");
+    }
     assert!(!prro::telemetry::TARGET.is_empty());
     assert_eq!(
         prro::telemetry::VERSION_LINE,
