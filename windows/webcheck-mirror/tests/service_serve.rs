@@ -6,6 +6,8 @@
 //!
 //! All data is invented.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use prro_webcheck_mirror::run::{Retry, Settings};
@@ -62,33 +64,46 @@ fn the_service_keeps_trying_a_gateway_that_is_not_there_logs_it_beats_and_stops_
         },
         http_timeout: Duration::from_secs(5),
         between_passes: Duration::from_millis(10),
-        after_failure: Duration::from_secs(1),
+        after_failure: Duration::from_secs(3),
     };
     let logs = dir.path().join("logs");
     let log = DailyLog::new(&logs, service::LOG_PREFIX, service::LOG_KEEP_DAYS);
     let stop = StopSignal::new();
-    let asker = stop.clone();
-    let stopper = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(1500));
-        asker.request();
-    });
-    let started = Instant::now();
+    // The stop is asked for when the second failed pass is logged — at the start of the
+    // second 3 s wait — whatever a refused connection costs on this system (Windows takes
+    // about 2 s to refuse one on the loopback, Linux refuses at once).
+    let failed_passes = AtomicUsize::new(0);
+    let asked_at: Mutex<Option<Instant>> = Mutex::new(None);
 
     let code = service::serve(
         "PrroWebCheckMirror",
         Ok(settings),
         &timing,
         &stop,
-        &|text: &str| log.line(text),
+        &|text: &str| {
+            log.line(text);
+            if text.ends_with("; trying again in 3 s")
+                && failed_passes.fetch_add(1, Ordering::SeqCst) == 1
+            {
+                *asked_at.lock().unwrap() = Some(Instant::now());
+                stop.request();
+            }
+        },
     );
-    let took = started.elapsed();
+    let after_the_stop = asked_at
+        .lock()
+        .unwrap()
+        .expect("two failed passes were logged")
+        .elapsed();
 
-    stopper.join().unwrap();
     assert_eq!(code, 0);
-    // It ran until the stop — a gateway that is not there did not end it — and the stop,
-    // which came during a 1 s wait, was not waited out.
-    assert!(took >= Duration::from_millis(1400), "{took:?}");
-    assert!(took < Duration::from_secs(3), "{took:?}");
+    // It ran until the stop — a gateway that is not there did not end it (two passes failed
+    // before the stop was asked for) — and the stop, which came at the start of a 3 s wait,
+    // was not waited out.
+    assert!(
+        after_the_stop < Duration::from_millis(1500),
+        "{after_the_stop:?}"
+    );
 
     // One file, named by the day (UTC) of the time each of its lines begins with.
     let files: Vec<_> = std::fs::read_dir(&logs)
@@ -113,9 +128,9 @@ fn the_service_keeps_trying_a_gateway_that_is_not_there_logs_it_beats_and_stops_
         *lines.last().unwrap(),
         "service PrroWebCheckMirror stopped (exit code 0)"
     );
-    // A pass at once and another after the 1 s wait, at least: tried again, not given up.
+    // A pass at once and another after the 3 s wait: tried again, not given up.
     let failures = &lines[1..lines.len() - 1];
-    assert!(failures.len() >= 2, "{text}");
+    assert_eq!(failures.len(), 2, "{text}");
     for failure in failures {
         assert!(
             failure.starts_with(
@@ -123,7 +138,7 @@ fn the_service_keeps_trying_a_gateway_that_is_not_there_logs_it_beats_and_stops_
             ),
             "{text}"
         );
-        assert!(failure.ends_with("; trying again in 1 s"), "{text}");
+        assert!(failure.ends_with("; trying again in 3 s"), "{text}");
     }
     // What `run` prints carries no receipt content; neither does the log.
     for secret in ["SecretBread", CASHIER, PROD_FN, TEST_FN, "68.50"] {
