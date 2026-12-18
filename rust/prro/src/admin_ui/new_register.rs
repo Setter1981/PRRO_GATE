@@ -3291,7 +3291,10 @@ mod tests {
         };
         assert_eq!(ManualForm::prefilled(&view), ManualForm::default());
         // No key at all.
-        assert_eq!(ManualForm::prefilled(&View::default()), ManualForm::default());
+        assert_eq!(
+            ManualForm::prefilled(&View::default()),
+            ManualForm::default()
+        );
     }
 
     #[test]
