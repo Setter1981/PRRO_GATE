@@ -11,6 +11,7 @@ Writers today:
 |---|---|---|
 | `webcheck-tee` | COM pass-through loaded **inside 1C's process** | `windows/webcheck-tee/src/Heartbeat.cs` |
 | `webcheck-mirror` | Replays the tee's spool against the gateway | `windows/webcheck-mirror/src/heartbeat.rs` |
+| `maria304-tap` | Recorder between 1C and a Maria-304 | `windows/maria304-tap/src/heartbeat.rs` (fields: its README) |
 
 ## 1. Folder
 
@@ -24,6 +25,9 @@ One companions folder per PC. The default is
   `PRRO_WEBCHECK_TEE_COMPANIONS` (of the 1C process) overrides the folder.
 - **webcheck-mirror** writes only when started with `run --heartbeat-dir <folder>`; there is no
   default. Point it at the same folder as the tee.
+- **maria304-tap** always writes its heartbeat in its spool folder (its `status` reads it there),
+  and ALSO in the companions folder when started with `--heartbeat-dir <folder>` (`run`, or
+  `service install`). It writes every 10 s; it has no `rss_bytes` on Windows.
 - Writers create the folder if it is missing.
 
 The reader is configured with the folder path and reads **every** file in it whose name ends

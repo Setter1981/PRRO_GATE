@@ -18,10 +18,11 @@ use serde_json::Value;
 
 const USAGE: &str = "\
 usage: maria304-tap run --device HOST:PORT --spool DIR [--listen IP:PORT] [--connect-timeout-ms N]
+                        [--heartbeat-dir DIR]
        maria304-tap status --spool DIR [--json]
        maria304-tap frames --spool FILE [--spool FILE ...] [--json]
        maria304-tap service install --device HOST:PORT --spool DIR [--listen IP:PORT]
-                                    [--connect-timeout-ms N] [--name NAME]
+                                    [--connect-timeout-ms N] [--heartbeat-dir DIR] [--name NAME]
        maria304-tap service uninstall [--name NAME]
        maria304-tap --version
 
@@ -42,6 +43,10 @@ usage: maria304-tap run --device HOST:PORT --spool DIR [--listen IP:PORT] [--con
            `+unknown` if built outside git) and the target it was built for.
 
   --connect-timeout-ms  how long the device may take to accept a connection (default 5000)
+  --heartbeat-dir       ALSO write the heartbeat to DIR\\maria304-tap.heartbeat.json: the
+                        companions folder the gateway reads, e.g.
+                        %ProgramData%\\PrroWebCheckTee\\companions (created if missing). The
+                        spool folder's copy stays; `status` reads that one.
   --json                one JSON object per line (frames) / the heartbeat file as it is (status)
 ";
 
@@ -66,6 +71,7 @@ struct Options {
     listen: Option<String>,
     device: Option<String>,
     spool: Vec<PathBuf>,
+    heartbeat_dir: Option<PathBuf>,
     connect_timeout_ms: Option<u64>,
     name: Option<String>,
     json: bool,
@@ -85,6 +91,9 @@ fn parse(args: &[String]) -> Result<Options, String> {
             "--listen" => options.listen = Some(value_of(&mut rest, arg)?.clone()),
             "--device" => options.device = Some(value_of(&mut rest, arg)?.clone()),
             "--spool" => options.spool.push(PathBuf::from(value_of(&mut rest, arg)?)),
+            "--heartbeat-dir" => {
+                options.heartbeat_dir = Some(PathBuf::from(value_of(&mut rest, arg)?));
+            }
             "--name" => options.name = Some(value_of(&mut rest, arg)?.clone()),
             "--connect-timeout-ms" => {
                 let text = value_of(&mut rest, arg)?;
@@ -122,6 +131,23 @@ fn dispatch(args: &[String]) -> Result<ExitCode, String> {
     }
 }
 
+/// A folder given on the command line. No Windows path holds a double quote; one at the end
+/// is what cmd leaves of `"C:\…\"`: the backslash before the closing quote escapes it (and
+/// whatever follows on the line joins the same argument).
+fn check_folder(flag: &str, dir: &Path) -> Result<(), String> {
+    if dir.as_os_str().is_empty() {
+        return Err(format!("{flag}: an empty folder name"));
+    }
+    if dir.to_string_lossy().contains('"') {
+        return Err(format!(
+            "{flag} {}: a folder name cannot hold a double quote - in cmd, a backslash right \
+             before the closing quote (\"C:\\...\\\") escapes it: leave that last backslash out",
+            dir.display()
+        ));
+    }
+    Ok(())
+}
+
 /// The tap's settings from the command line, checked.
 fn tap_config(options: &Options) -> Result<Config, String> {
     let listen_text = options.listen.as_deref().unwrap_or(tap::DEFAULT_LISTEN);
@@ -148,7 +174,12 @@ fn tap_config(options: &Options) -> Result<Config, String> {
     let [spool] = options.spool.as_slice() else {
         return Err(format!("exactly one --spool DIR is required\n\n{USAGE}"));
     };
+    check_folder("--spool", spool)?;
+    if let Some(dir) = &options.heartbeat_dir {
+        check_folder("--heartbeat-dir", dir)?;
+    }
     let mut config = Config::new(device, spool.clone());
+    config.heartbeat_dir.clone_from(&options.heartbeat_dir);
     config.listen = listen.to_string();
     if let Some(ms) = options.connect_timeout_ms {
         config.connect_timeout = Duration::from_millis(ms);
@@ -280,6 +311,13 @@ fn summary(value: &Value) -> String {
     } else {
         "none connected".to_owned()
     };
+    let copy = match value["heartbeat_copy"].as_str() {
+        Some(dir) => format!(
+            "{dir} ({} failed writes)",
+            count("heartbeat_copy_writes_failed")
+        ),
+        None => "none".to_owned(),
+    };
     let last_error = value["last_errors"]
         .as_array()
         .and_then(|errors| errors.last())
@@ -304,6 +342,7 @@ fn summary(value: &Value) -> String {
          connections:   {} served, {} refused (a second client), {} device unreachable\n\
          bytes:         1C -> device {}, device -> 1C {}\n\
          spool records: {} written, {} dropped\n\
+         heartbeat copy: {copy}\n\
          last error:    {last_error}\n",
         text(&value["version"]),
         value["pid"],
@@ -364,8 +403,15 @@ fn check_name(name: &str) -> Result<(), String> {
     }
 }
 
-/// The arguments the service manager starts the program with.
-fn service_arguments(name: &str, config: &Config, spool: &Path) -> Vec<OsString> {
+/// The arguments the service manager starts the program with: one item per argument, each
+/// quoted by the service manager's crate as it needs (a path with spaces stays one argument).
+/// `spool` and `heartbeat_dir` are absolute.
+fn service_arguments(
+    name: &str,
+    config: &Config,
+    spool: &Path,
+    heartbeat_dir: Option<&Path>,
+) -> Vec<OsString> {
     let mut arguments: Vec<OsString> = [
         "service",
         "run",
@@ -385,6 +431,10 @@ fn service_arguments(name: &str, config: &Config, spool: &Path) -> Vec<OsString>
     arguments.push(OsString::from(
         config.connect_timeout.as_millis().to_string(),
     ));
+    if let Some(dir) = heartbeat_dir {
+        arguments.push(OsString::from("--heartbeat-dir"));
+        arguments.push(dir.as_os_str().to_os_string());
+    }
     arguments
 }
 
@@ -404,7 +454,15 @@ fn service_command(args: &[String]) -> Result<ExitCode, String> {
             // The service starts in the system folder: the spool must be an absolute path.
             let spool = std::path::absolute(&config.spool_dir)
                 .map_err(|e| format!("--spool {}: {e}", config.spool_dir.display()))?;
-            let arguments = service_arguments(&name, &config, &spool);
+            let heartbeat_dir = config
+                .heartbeat_dir
+                .as_ref()
+                .map(|dir| {
+                    std::path::absolute(dir)
+                        .map_err(|e| format!("--heartbeat-dir {}: {e}", dir.display()))
+                })
+                .transpose()?;
+            let arguments = service_arguments(&name, &config, &spool, heartbeat_dir.as_deref());
             service_install(&name, &arguments, &config, &spool)?;
             let _ = writeln!(
                 std::io::stdout(),
@@ -476,4 +534,54 @@ fn service_uninstall(_: &str) -> Result<(), String> {
 #[cfg(not(windows))]
 fn service_run(_: &str, _: Config) -> Result<(), String> {
     Err("Windows services exist only on Windows; use `maria304-tap run` here".to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn strings(args: &[&str]) -> Vec<String> {
+        args.iter().map(|arg| (*arg).to_owned()).collect()
+    }
+
+    #[test]
+    fn the_service_keeps_every_setting_and_runs_with_them_again() {
+        let options = parse(&strings(&[
+            "--device",
+            "10.0.0.5:9100",
+            "--spool",
+            "spool",
+            "--heartbeat-dir",
+            "companions",
+            "--connect-timeout-ms",
+            "700",
+        ]))
+        .expect("parses");
+        let config = tap_config(&options).expect("a config");
+        assert_eq!(config.heartbeat_dir.as_deref(), Some(Path::new("companions")));
+        // Absolute, with spaces (as under %ProgramFiles% / %ProgramData%): each stays ONE
+        // argument — the service manager's crate quotes it.
+        let spool = Path::new("/Program Data/Prro Maria304 Tap/spool");
+        let companions = Path::new("/Program Data/Prro WebCheck Tee/companions");
+        let arguments: Vec<String> =
+            service_arguments("PrroMaria304Tap", &config, spool, Some(companions))
+                .iter()
+                .map(|argument| argument.to_string_lossy().into_owned())
+                .collect();
+        assert_eq!(arguments[..2], ["service", "run"]);
+        // What `service run` makes of them when the service manager starts it.
+        let again = tap_config(&parse(&arguments[2..]).expect("parses")).expect("a config");
+        assert_eq!(again.spool_dir, spool);
+        assert_eq!(again.heartbeat_dir.as_deref(), Some(companions));
+        assert_eq!(again.device, "10.0.0.5:9100");
+        assert_eq!(again.listen, tap::DEFAULT_LISTEN);
+        assert_eq!(again.connect_timeout, Duration::from_millis(700));
+
+        // Without the option the service has none.
+        let plain = service_arguments("PrroMaria304Tap", &config, spool, None);
+        assert!(!plain.iter().any(|argument| argument == "--heartbeat-dir"));
+        let again = tap_config(&parse(&strings(&["--device", "10.0.0.5:9100", "--spool", "s"])).expect("parses"))
+            .expect("a config");
+        assert_eq!(again.heartbeat_dir, None);
+    }
 }
