@@ -70,7 +70,14 @@ maria304-tap status --spool DIR [--json]          exit 0 = alive, 3 = not runnin
 maria304-tap frames --spool FILE [--spool FILE …] [--json]
 maria304-tap service install --device HOST:PORT --spool DIR [--listen …] [--connect-timeout-ms N] [--name NAME]
 maria304-tap service uninstall [--name NAME]
+maria304-tap --version
 ```
+
+`--version` says which build this is and what it was built for:
+`maria304-tap 0.1.0+16706dfe (i686-win7-windows-gnu)` — the package version, `+`, the first 8
+hex digits of the commit, `.dirty` after it when the sources had uncommitted changes, `+unknown`
+when built without git or outside a checkout (`build.rs`; the format every site tool shares).
+The same identity is the heartbeat's `version` and the spool's `start` event's `version`.
 
 `--listen` defaults to `127.0.0.1:9104` (loopback only; another address only when given).
 `service …` needs an administrator's prompt and exists on Windows only; the service runs

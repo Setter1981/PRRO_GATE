@@ -297,7 +297,7 @@ impl Tap {
             0,
             "start",
             json!({
-                "version": env!("CARGO_PKG_VERSION"),
+                "version": crate::BUILD_IDENTITY,
                 "pid": std::process::id(),
                 "listen": config.listen,
                 "device": config.device,

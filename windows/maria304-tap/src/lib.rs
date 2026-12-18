@@ -20,6 +20,13 @@
 //! writer thread), [`redact`] (the password scanner), [`heartbeat`] (the status file),
 //! [`frames`] (the OFFLINE reader that turns a spool back into Maria frames), [`stop`].
 
+/// Which build this is: `<package version>+<commit>` (`0.1.0+16706dfe`), `.dirty` after it when
+/// the tree had changes, `<package version>+unknown` when git could not say (`build.rs`). In
+/// the heartbeat's `version`, the spool's `start` event and `--version`.
+pub const BUILD_IDENTITY: &str = env!("PRRO_BUILD_IDENTITY");
+/// The target triple this build is for (`--version`).
+pub const BUILD_TARGET: &str = env!("PRRO_BUILD_TARGET");
+
 pub mod frames;
 pub mod heartbeat;
 pub mod redact;

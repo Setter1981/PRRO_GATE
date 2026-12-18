@@ -23,6 +23,7 @@ usage: maria304-tap run --device HOST:PORT --spool DIR [--listen IP:PORT] [--con
        maria304-tap service install --device HOST:PORT --spool DIR [--listen IP:PORT]
                                     [--connect-timeout-ms N] [--name NAME]
        maria304-tap service uninstall [--name NAME]
+       maria304-tap --version
 
   run      Listens on --listen (default 127.0.0.1:9104, loopback only). For each client (1C)
            opens one connection to the Maria-304 at --device and passes the bytes both ways
@@ -37,6 +38,8 @@ usage: maria304-tap run --device HOST:PORT --spool DIR [--listen IP:PORT] [--con
            service (starts with Windows, restarted after a crash) with these settings; start
            it with `sc start NAME`. uninstall stops it gracefully and removes it. The spool
            stays. Default NAME: PrroMaria304Tap.
+  --version  Which build this is (version+commit, `.dirty` if built from changed sources,
+           `+unknown` if built outside git) and the target it was built for.
 
   --connect-timeout-ms  how long the device may take to accept a connection (default 5000)
   --json                one JSON object per line (frames) / the heartbeat file as it is (status)
@@ -106,6 +109,15 @@ fn dispatch(args: &[String]) -> Result<ExitCode, String> {
         Some("status") => status_command(&parse(&args[1..])?),
         Some("frames") => frames_command(&parse(&args[1..])?),
         Some("service") => service_command(&args[1..]),
+        Some("--version") if args.len() == 1 => {
+            let _ = writeln!(
+                std::io::stdout(),
+                "maria304-tap {} ({})",
+                maria304_tap::BUILD_IDENTITY,
+                maria304_tap::BUILD_TARGET
+            );
+            Ok(ExitCode::SUCCESS)
+        }
         _ => Err(USAGE.to_owned()),
     }
 }

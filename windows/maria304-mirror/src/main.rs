@@ -16,6 +16,7 @@ use serde_json::json;
 const USAGE: &str = "\
 usage: maria304-mirror translate [options] <spool folder | spool files...>
        maria304-mirror run --state FILE --journal FILE [--follow] [options] <spool folder | spool files...>
+       maria304-mirror --version
 
   translate  Reads the tap's spool (frames-YYYYMMDD.jsonl) and prints what each operation 1C made
              on the device would send to the gateway, or why it would not. Sends nothing.
@@ -41,6 +42,8 @@ options:
                                two, - for none) -> the gateway's tax group number (repeatable)
   --summary                    translate only: print only the counts - no receipt content
   --follow                     run only: keep watching the folder, once a second
+  --version                    which build this is (version+commit, `.dirty` if built from
+                               changed sources, `+unknown` if built outside git) and its target
 ";
 
 fn main() -> ExitCode {
@@ -174,6 +177,13 @@ fn dispatch(args: &[String], out: &mut dyn Write) -> Result<(), String> {
     match args.first().map(String::as_str) {
         Some("translate") => translate_command(&parse(&args[1..])?, out),
         Some("run") => run_command(&parse(&args[1..])?, out),
+        Some("--version") if args.len() == 1 => writeln!(
+            out,
+            "maria304-mirror {} ({})",
+            maria304_mirror::BUILD_IDENTITY,
+            maria304_mirror::BUILD_TARGET
+        )
+        .map_err(|e| e.to_string()),
         _ => Err(USAGE.to_owned()),
     }
 }

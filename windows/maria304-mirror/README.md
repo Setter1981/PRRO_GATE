@@ -29,6 +29,11 @@ maria304-mirror run --state mirror.state.json --journal mirror.journal.jsonl ^
     --follow "%ProgramData%\PrroMaria304Tap\spool"
 ```
 
+`maria304-mirror --version` says which build this is and what it was built for:
+`maria304-mirror 0.1.0+16706dfe (x86_64-pc-windows-gnu)` — the package version, `+`, the first 8
+hex digits of the commit, `.dirty` after it when the sources had uncommitted changes, `+unknown`
+when built without git or outside a checkout (`build.rs`; the format every site tool shares).
+
 The last argument is the spool folder (all its `frames-*.jsonl`, oldest day first) or spool
 files in the order to read them. Without `--follow`, `run` makes one pass and exits (a finished
 day); with it, it keeps watching the folder once a second (a live spool).

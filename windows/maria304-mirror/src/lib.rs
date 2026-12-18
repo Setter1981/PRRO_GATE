@@ -6,6 +6,12 @@
 //! what the device answered), `run` translates them with `maria304_driver::session::canonical`,
 //! sends them and journals the outcome.
 
+/// Which build this is: `<package version>+<commit>` (`0.1.0+16706dfe`), `.dirty` after it when
+/// the tree had changes, `<package version>+unknown` when git could not say (`build.rs`).
+pub const BUILD_IDENTITY: &str = env!("PRRO_BUILD_IDENTITY");
+/// The target triple this build is for (`--version`).
+pub const BUILD_TARGET: &str = env!("PRRO_BUILD_TARGET");
+
 pub mod frames;
 pub mod ops;
 pub mod run;

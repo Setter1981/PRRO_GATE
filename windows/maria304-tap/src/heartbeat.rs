@@ -192,7 +192,7 @@ pub fn render(identity: &Identity, snapshot: &Snapshot, stopped: bool) -> Value 
     json!({
         "schema_version": SCHEMA_VERSION,
         "component": COMPONENT,
-        "version": env!("CARGO_PKG_VERSION"),
+        "version": crate::BUILD_IDENTITY,
         "pid": identity.pid,
         "started_at": identity.started_at,
         "updated_at": utc_now(),
