@@ -22,9 +22,11 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
+use crate::auto_reconcile::{self, AutoReconcile};
 use crate::heartbeat::{self, kind, rfc3339_utc, Heartbeat};
 use crate::run::{
-    self, pass_line, spool_files, Counts, Gateway, HttpGateway, Retry, Runner, Settings,
+    self, pass_line, spool_files, Counts, FollowOptions, Gateway, HttpGateway, Retry, Runner,
+    Settings,
 };
 use crate::translate::Config;
 
@@ -364,6 +366,18 @@ impl<G: Gateway> Follow<'_, G> {
     /// pass that fails does NOT end the loop: the reason goes to `log`, and the pass is made
     /// again after `timing.after_failure` — from the call it stopped at, under the same key.
     pub fn until_stopped(&mut self, stop: &StopSignal, log: &dyn Fn(&str)) {
+        self.until_stopped_reconciling(stop, log, None);
+    }
+
+    /// As [`Self::until_stopped`]; and after every pass (unless a stop is asked for), `reconcile`
+    /// compares the shifts the mirror has closed, and what it says goes to `log` as well. It
+    /// sends nothing and changes nothing the passes read or write.
+    pub fn until_stopped_reconciling(
+        &mut self,
+        stop: &StopSignal,
+        log: &dyn Fn(&str),
+        mut reconcile: Option<&mut AutoReconcile>,
+    ) {
         while !stop.is_requested() {
             let pause = match self.pass(stop) {
                 Ok(counts) => {
@@ -381,6 +395,13 @@ impl<G: Gateway> Follow<'_, G> {
                     self.timing.after_failure
                 }
             };
+            if let Some(reconcile) = reconcile.as_deref_mut() {
+                if !stop.is_requested() {
+                    for line in reconcile.step() {
+                        log(&line);
+                    }
+                }
+            }
             if stop.wait_timeout(pause) {
                 break;
             }
@@ -406,12 +427,27 @@ impl<G: Gateway> Follow<'_, G> {
 }
 
 /// What the service does while it runs: follow the spool with `settings` until `stop`, writing
-/// to `log` what `run` would print. Returns the exit code the service manager records: 0 —
-/// stopped as asked; [`EXIT_REFUSED`] — `settings` were refused (the reason is in the log) or
-/// the heartbeat could not start, where `run` refuses to start too.
+/// to `log` what `run` would print, each closed shift compared by itself (see [`serve_with`]).
+/// Returns the exit code the service manager records: 0 — stopped as asked; [`EXIT_REFUSED`] —
+/// `settings` were refused (the reason is in the log) or the heartbeat could not start, where
+/// `run` refuses to start too.
 pub fn serve(
     name: &str,
     settings: Result<Settings, String>,
+    timing: &Timing,
+    stop: &StopSignal,
+    log: &dyn Fn(&str),
+) -> u32 {
+    serve_with(name, settings, FollowOptions::default(), timing, stop, log)
+}
+
+/// As [`serve`], with `options`: whether each shift the mirror closes is compared by itself
+/// (`--no-reconcile` among `run`'s arguments turns it off) and how much the heartbeat carries
+/// (`--heartbeat-detail`).
+pub fn serve_with(
+    name: &str,
+    settings: Result<Settings, String>,
+    options: FollowOptions,
     timing: &Timing,
     stop: &StopSignal,
     log: &dyn Fn(&str),
@@ -427,20 +463,35 @@ pub fn serve(
             return EXIT_REFUSED;
         }
     };
+    let reconciled = if options.reconcile_shifts {
+        format!(
+            "closed shifts compared into {}",
+            auto_reconcile::results_path(&settings.journal).display()
+        )
+    } else {
+        "closed shifts not compared (--no-reconcile)".to_owned()
+    };
     log(&format!(
-        "service {name} started (prro-webcheck-mirror {}): gateway {}, spool {}, state {}, journal {}",
+        "service {name} started (prro-webcheck-mirror {}): gateway {}, spool {}, state {}, journal {}, {reconciled}, heartbeat detail {}",
         env!("CARGO_PKG_VERSION"),
         settings.gateway,
         settings.folder.display(),
         settings.state.display(),
         settings.journal.display(),
+        options.detail.name(),
     ));
-    let code = follow(&settings, timing, stop, log);
+    let code = follow(&settings, options, timing, stop, log);
     log(&format!("service {name} stopped (exit code {code})"));
     code
 }
 
-fn follow(settings: &Settings, timing: &Timing, stop: &StopSignal, log: &dyn Fn(&str)) -> u32 {
+fn follow(
+    settings: &Settings,
+    options: FollowOptions,
+    timing: &Timing,
+    stop: &StopSignal,
+    log: &dyn Fn(&str),
+) -> u32 {
     let mut gateway = settings.gateway_by_register.iter().fold(
         HttpGateway::new(&settings.gateway, timing.http_timeout),
         |gateway, (fiscal_number, base)| gateway.with_register(fiscal_number, base),
@@ -448,7 +499,7 @@ fn follow(settings: &Settings, timing: &Timing, stop: &StopSignal, log: &dyn Fn(
     // The heartbeat as `run` keeps it.
     let heartbeat = match settings.heartbeat_dir.as_deref() {
         None => None,
-        Some(dir) => match Heartbeat::new(dir) {
+        Some(dir) => match Heartbeat::with_detail(dir, options.detail) {
             Ok(heartbeat) => Some(heartbeat),
             Err(e) => {
                 log(&format!("--heartbeat-dir {}: {e}", dir.display()));
@@ -456,6 +507,9 @@ fn follow(settings: &Settings, timing: &Timing, stop: &StopSignal, log: &dyn Fn(
             }
         },
     };
+    let mut reconcile = options
+        .reconcile_shifts
+        .then(|| AutoReconcile::for_settings(settings, heartbeat.as_ref()));
     let ticker = match &heartbeat {
         None => None,
         Some(beat) => {
@@ -479,7 +533,7 @@ fn follow(settings: &Settings, timing: &Timing, stop: &StopSignal, log: &dyn Fn(
         heartbeat: heartbeat.as_ref(),
         timing,
     }
-    .until_stopped(stop, log);
+    .until_stopped_reconciling(stop, log, reconcile.as_mut());
     drop(ticker);
     if let Some(beat) = &heartbeat {
         beat.stop();

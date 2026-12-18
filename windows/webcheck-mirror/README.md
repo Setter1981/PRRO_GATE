@@ -61,6 +61,8 @@ pass and exits; with it, it keeps watching the folder (once a second) until stop
 | Cash before Z | When 1C passes `shiftCashInOut="1"`: the gateway is asked what its drawer holds (`X_REPORT`) and exactly that is taken out (`SERVICE_OUT`) — the gateway's amount, not WebCheck's. |
 | `--cashier-map A=B` | Send cashier `A` of the spool as cashier `B`. For a rehearsal where the gateway holds another cashier's key than the one 1C works under. |
 | `--heartbeat-dir DIR` | Keep `DIR\webcheck-mirror.heartbeat.json` up to date for the gateway's telemetry — see **Heartbeat** below. No default: without it nothing is written. A folder that cannot be created refuses the run at start. |
+| `--no-reconcile` | With `--follow` (and as a service) the mirror compares each shift it closes by itself — see **Each shift compared by the mirror itself**. This turns that off. A single `run` never compares. |
+| `--heartbeat-detail full\|names\|off` | How much of a discrepancy the heartbeat carries off the PC; `full` by default, **for the test period** — see the same section. |
 | `--include-refused` | **Rehearsal.** Also send the calls WebCheck answered `false` to — for a stand where WebCheck itself cannot work (WebCheck 6.0.8 cannot reach the DPS *demo* server at all: the server takes TLS 1.3 only, WebCheck's gRPC library speaks 1.2 at most). Such calls are journalled as `rehearsal` with `webcheck_accepted: false` — they are 1C's real calls run through the gateway, not a comparison. A call that threw is still never sent. |
 
 **The journal** (`--journal`, one JSON line per fiscal call) is the result of the parallel run:
@@ -128,6 +130,44 @@ did not issue it (its code from the journal); the gateway does not answer.
 no goods, no cashiers, no tax numbers; the registers as given on the command line. It can be
 forwarded.
 
+## Each shift compared by the mirror itself
+
+`run --follow` and the service compare every shift they close, as `reconcile` would — the
+same code — and nobody has to run `reconcile` by hand. `--no-reconcile` turns it off; a single
+`run` (without `--follow`) never compares.
+
+| | |
+|---|---|
+| Which shifts | A recorded `ReportZ` (COM or add-in) that WebCheck accepted and whose `Z_REPORT` step the gateway issued — the shift closed on both sides. Its register is the `--fn-map` pair whose recorded shift that `ReportZ` closed. A Z the gateway refused, a rehearsal Z (`--include-refused`) and one not sent are not compared (they are already `diverged` / `rehearsal` / `not_mirrored`). |
+| When | Right after the pass that journalled the Z. If WebCheck's Z may still come — 1C has not asked its status read after the `ReportZ` yet — the shift waits 60 s, then is compared with what the recording holds (the sum of its receipts, if still no Z). |
+| Once | Each compared shift is one line of `reconcile.jsonl`, beside the journal. A shift with a line there is never compared again — after a restart either: the file of verdicts is the memory of what was compared. Deleting it has every shift of the journal compared afresh; the first start of this version compares the shifts already in the journal. |
+| Never in the way | Between two passes, never during one; the gateway's Z is asked with a 10 s timeout. A failure — the gateway does not answer the Z query, the recording, the journal or `reconcile.jsonl` cannot be read or written — is counted (`reconcile_failed`), said (console / service log, heartbeat), and tried again 5 minutes later. The mirroring goes on: nothing is sent, the state file and the journal are not touched. |
+| Said | A JSON line in the console, the same line in the service's log: `{"reconcile":{"webcheck":"…","gateway":"…","z_at":"…","verdict":"EQUAL"}}` — `DIFFERS` with `"differing":[the lines' names]`, `NOT COMPARED` with `"reason"`. No sums. |
+
+`reconcile.jsonl` **stays on the PC and holds sums**: per shift `z_call` (the recorded
+`ReportZ`: `ts`, `pid`, `n`), `webcheck`, `gateway`, `opened_at`, `z_at`, `verdict`,
+`webcheck_side` (`z_report`, or `receipts` with `receipts_because`), `differing` (each line:
+`line`, `webcheck`, `gateway`, `difference`), `allowed`, `reason` (not compared), `compared_at`.
+
+**What leaves the PC** — the heartbeat (below), which the gateway forwards to our collector.
+Counters always: `shifts_equal`, `shifts_differ`, `shifts_not_compared`, `reconcile_failed` —
+for the process (see **Heartbeat**), each shift counted once, in the process that compared it.
+The rest by `--heartbeat-detail`:
+
+| `--heartbeat-detail` | A shift that differs (`z_differs`) | A shift not compared (`z_not_compared`) |
+|---|---|---|
+| `full` — **the default, for the test period** | Its open and Z times, where WebCheck's figures came from (`WebCheck by its Z`, or `summed from receipts` and why: `NO_STATUS_READ`, `VIA_ADD_IN`, `NOT_A_REPORT`, `REPORT_BETWEEN`), and each differing line: `<name> <WebCheck> → <gateway> (<difference>)`. **This sends sums of a shift's totals off the PC.** | The same head, and the reason. |
+| `names` | The Z time and the differing lines by name only. No sums. | The Z time and the reason. |
+| `off` | Nothing (the counters only). | Nothing. |
+
+Never, in any mode: tax numbers, cashier ids or names, goods, receipts, register numbers (a
+line's name is a fixed phrase, a tax-group letter and a payment form's name; a run of four or
+more digits in a form's name is left out). A text is at most 500 characters (the heartbeat's and
+the gateway's cut): lines that do not fit are counted at its end, `+N more lines` — all of them
+are in `reconcile.jsonl`. The gateway forwards error texts only under "Розширена діагностика"
+(consent level 2); at level 1 only the kinds and the counters reach the collector. The default is
+`DEFAULT_DETAIL` in `src/heartbeat.rs`, the one place to change it for the release.
+
 ## Heartbeat
 
 With `--heartbeat-dir "%ProgramData%\PrroWebCheckTee\companions"` (the folder the tee keeps its
@@ -145,7 +185,10 @@ Counters: `match`, `diverged`, `rehearsed`, `not_mirrored` and `not_mirrored.<CO
 `unreadable_lines` (as in the journal); `commands_posted` (every POST, repeats included),
 `retries`, `gateway_5xx`; `spool_lines_pending` (complete spool lines not dealt with yet — how far
 behind the tee); `state_writes_failed`, `journal_writes_failed`, `heartbeat_writes_failed`;
-`passes`; `stopped`.
+`passes`; `stopped`; while shifts are compared (`--follow`, the service), from the start:
+`shifts_equal`, `shifts_differ`, `shifts_not_compared`, `reconcile_failed`. Every counter is
+the process's own, from `started_at`: a restart starts them over (the gateway sees a new `pid`
+/ `started_at`); a shift compared before a restart is not compared, nor counted, again.
 
 Error kinds (a fixed set):
 
@@ -161,6 +204,9 @@ Error kinds (a fixed set):
 | `journal_write_failed` | The journal could not be appended to. |
 | `translation_gap` | WebCheck accepted a call the translator cannot read: a code of the last row of the table below. |
 | `panic` | The mirror panicked — where and why, recorded by a panic hook before it dies (best effort). |
+| `z_differs` | A shift the mirror compared by itself differs from WebCheck's Z — as `--heartbeat-detail` allows (not with `off`). |
+| `z_not_compared` | A closed shift that cannot be compared, and why (not with `off`). |
+| `reconcile_failed` | A shift could not be compared now (the gateway did not answer the Z query, a file could not be read or written); tried again in 5 minutes. Names what failed, no value. |
 
 An error's `text` can carry call identities and file paths; the gateway forwards it only under
 the operator's extended-diagnostics consent. `rss_bytes` is `null` on Windows: reading it needs a
@@ -412,3 +458,35 @@ The service mode, `service` (2026-12-18, Linux, on the build server):
   restart after a crash, a stop at shutdown, a name already installed — has not been run
   anywhere; nor anything on Vista / 7 (`i686-win7-windows-gnu`). CI's Windows job runs the tests
   above there, not the service.
+
+Each shift compared by the mirror itself, and the change rule (2026-12-18, Linux, on the build
+server):
+
+- 14 tests (`tests/auto_reconcile.rs`, `tests/auto_reconcile_service.rs`), three unit tests
+  (`src/auto_reconcile.rs`) and one in `tests/reconcile.rs`, on invented recordings, journals and Z reports: a shift closed on
+  both sides is compared once, the verdict in `reconcile.jsonl` and the counters, not again on
+  the next passes nor after a restart; a Z the gateway refused, a rehearsal Z, one not sent and
+  other calls are not compared; a shift that differs is told to the heartbeat per
+  `--heartbeat-detail` — `full` with the values and where WebCheck's figures came from, `names`
+  by the lines' names (no sum), `off` not at all — and in every mode none of the cashier's name
+  or tax number, the owner's tax number, the registers, the goods, the card's number or RRN; more
+  lines than fit end with `+N more lines`; a shift not compared says why (not with `off`); the
+  gateway not answering the Z query, a missing recording and an unreadable `reconcile.jsonl` are
+  failures, counted and tried again after the pause; a Z whose status read has not come yet
+  waits, then is compared with WebCheck's Z if it came or the receipts if not; a Z the journal
+  names that no `--fn-map` shift holds is not compared; a torn last line of `reconcile.jsonl`
+  does not swallow the next verdict; the service loop with a gateway that never answers the Z
+  query sends the same calls, writes the same journal and state as without reconciling; the
+  program: a single `run` prints one pass line and compares nothing, `run --follow` prints the
+  verdict, `--no-reconcile` nothing, a wrong `--heartbeat-detail` is refused; the service with
+  the real HTTP client against a gateway on the loopback compares and counts, and with
+  `--no-reconcile` does not. The change rule: a summed shift with a sale paid above its total in
+  cash, one paid exactly and one by card and cash, against a gateway counting the cash net →
+  `EQUAL`; change with no cash payment large enough → not compared, `CHANGE_WITHOUT_CASH`.
+- Teeth seen (each broken on a copy, its test RED, restored, GREEN): the verdict not counted;
+  sums told in `names`; a register number in the heartbeat's text (the exact-text assertion
+  fires first); a failure ending the service loop; a shift compared again after a restart;
+  the change counted as cash; no wait for the status read; a Z WebCheck refused compared;
+  lines that do not fit dropped silently; `run --follow` not reconciling.
+- **Not verified:** on Windows (CI runs these tests there); against a real gateway's reprint
+  route and a real recording; hours of `--follow`.

@@ -53,9 +53,20 @@ pub mod kind {
     pub const TRANSLATION_GAP: &str = "translation_gap";
     /// The mirror panicked; the text says where.
     pub const PANIC: &str = "panic";
+    /// A shift the mirror compared by itself differs from WebCheck's Z. The text: its times and
+    /// the differing lines — by name (`--heartbeat-detail names`), or with both sides' values and
+    /// the difference and where WebCheck's figures came from (`full`). None with `off`.
+    pub const Z_DIFFERS: &str = "z_differs";
+    /// A closed shift the mirror could not compare for a reason in the data (WebCheck's Z
+    /// cannot be read, the gateway has no XML of its Z, …); the text says why. None with `off`.
+    pub const Z_NOT_COMPARED: &str = "z_not_compared";
+    /// The mirror could not compare a closed shift by itself (the gateway did not answer the Z
+    /// query, the recording or a file could not be read or written); it is tried again later
+    /// and the mirroring goes on. The text names what failed, never a value.
+    pub const RECONCILE_FAILED: &str = "reconcile_failed";
 
     /// Every kind above.
-    pub const ALL: [&str; 10] = [
+    pub const ALL: [&str; 13] = [
         GATEWAY_UNREACHABLE,
         GATEWAY_5XX,
         SPOOL_UNREADABLE_LINE,
@@ -66,6 +77,9 @@ pub mod kind {
         JOURNAL_WRITE_FAILED,
         TRANSLATION_GAP,
         PANIC,
+        Z_DIFFERS,
+        Z_NOT_COMPARED,
+        RECONCILE_FAILED,
     ];
 }
 
@@ -112,8 +126,55 @@ pub mod counter {
     pub const HEARTBEAT_WRITES_FAILED: &str = "heartbeat_writes_failed";
     /// Passes over the spool folder (one a second with `--follow`).
     pub const PASSES: &str = "passes";
+    /// Closed shifts the mirror compared by itself (`auto_reconcile`), by verdict — each shift
+    /// once, in the process that compared it (a shift compared before a restart is not again).
+    /// Present, at 0, from the start whenever the mirror reconciles.
+    pub const SHIFTS_EQUAL: &str = "shifts_equal";
+    pub const SHIFTS_DIFFER: &str = "shifts_differ";
+    pub const SHIFTS_NOT_COMPARED: &str = "shifts_not_compared";
+    /// Attempts to compare a closed shift that could not be carried out (each tried again).
+    pub const RECONCILE_FAILED: &str = "reconcile_failed";
     /// 0 while running; 1 in the last heartbeat of a mirror that stopped on its own.
     pub const STOPPED: &str = "stopped";
+}
+
+/// How much of a discrepancy the heartbeat — which leaves the PC — carries
+/// (`--heartbeat-detail`). In every mode it carries NO tax number, cashier id or name, goods,
+/// receipt number or key material.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Detail {
+    /// What it takes to analyse a discrepancy: a differing shift's lines with both sides'
+    /// sums, the gateway's message on a diverged call. FOR THE TEST PERIOD — it sends sums of a
+    /// shift's totals off the PC.
+    Full,
+    /// A shift's verdict and the names of its differing lines, a diverged call's codes — no
+    /// sums, no message text.
+    Names,
+    /// Shifts: the counters only. A diverged call: its codes, no message text.
+    Off,
+}
+
+/// The detail when `--heartbeat-detail` is not given — the one place to change it.
+pub const DEFAULT_DETAIL: Detail = Detail::Full;
+
+impl Detail {
+    /// `full`, `names` or `off`.
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "full" => Some(Self::Full),
+            "names" => Some(Self::Names),
+            "off" => Some(Self::Off),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Full => "full",
+            Self::Names => "names",
+            Self::Off => "off",
+        }
+    }
 }
 
 /// One entry of `last_errors`.
@@ -212,6 +273,7 @@ struct Shared {
     pid: u32,
     started_at: String,
     host: Host,
+    detail: Detail,
     /// Counters and errors.
     inner: Mutex<Inner>,
     /// Held while the file is written, so two writers never share the temporary file. Always
@@ -241,8 +303,14 @@ pub struct Heartbeat {
 }
 
 impl Heartbeat {
-    /// A heartbeat in `dir` (created if missing). Nothing is written yet — see [`Self::write`].
+    /// A heartbeat in `dir` (created if missing), of [`DEFAULT_DETAIL`]. Nothing is written yet
+    /// — see [`Self::write`].
     pub fn new(dir: &Path) -> std::io::Result<Self> {
+        Self::with_detail(dir, DEFAULT_DETAIL)
+    }
+
+    /// As [`Self::new`], carrying `detail` of a discrepancy.
+    pub fn with_detail(dir: &Path, detail: Detail) -> std::io::Result<Self> {
         std::fs::create_dir_all(dir)?;
         let name = format!("{COMPONENT}.heartbeat.json");
         let pid = std::process::id();
@@ -256,6 +324,7 @@ impl Heartbeat {
                 pid,
                 started_at: rfc3339_utc(SystemTime::now()),
                 host: Host::gather(),
+                detail,
                 inner: Mutex::new(Inner {
                     counters,
                     errors: VecDeque::new(),
@@ -268,6 +337,11 @@ impl Heartbeat {
     /// The heartbeat file.
     pub fn path(&self) -> &Path {
         &self.shared.path
+    }
+
+    /// How much of a discrepancy it carries.
+    pub fn detail(&self) -> Detail {
+        self.shared.detail
     }
 
     fn inner(&self) -> MutexGuard<'_, Inner> {

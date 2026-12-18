@@ -10,10 +10,11 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
-use prro_webcheck_mirror::heartbeat::{self, Heartbeat};
+use prro_webcheck_mirror::auto_reconcile::AutoReconcile;
+use prro_webcheck_mirror::heartbeat::{self, Detail, Heartbeat, DEFAULT_DETAIL};
 use prro_webcheck_mirror::reconcile::{self, Day, HttpReader, Pair};
 use prro_webcheck_mirror::run::{
-    pass_line, spool_files, Counts, HttpGateway, Retry, Runner, Settings,
+    pass_line, spool_files, Counts, FollowOptions, HttpGateway, Retry, Runner, Settings,
 };
 use prro_webcheck_mirror::service;
 use prro_webcheck_mirror::spool;
@@ -70,6 +71,15 @@ options:
   --summary             translate only: print only the counts - no receipt content, safe to share
   --heartbeat-dir DIR   run only: keep DIR\\webcheck-mirror.heartbeat.json up to date (alive,
                         counters, last errors) for the gateway's telemetry; nothing without it
+  --no-reconcile        run --follow and the service: do not compare each shift the mirror
+                        closes (WebCheck's Z beside the gateway's, as reconcile does) by itself;
+                        on by default, verdicts in reconcile.jsonl beside the journal
+  --heartbeat-detail full|names|off
+                        run: how much of a discrepancy the heartbeat (which leaves the PC)
+                        carries. full (the default, for the test period): a differing shift's
+                        lines with both sides' sums, the gateway's message on a diverged call;
+                        names: line names and codes only, no sums, no message; off: shifts as
+                        counters only, a diverged call's codes. Never people, tax numbers, goods
 ";
 
 fn main() -> ExitCode {
@@ -100,7 +110,20 @@ struct Options {
     date: Option<String>,
     /// `reconcile --last`.
     last: bool,
+    /// `run --follow --no-reconcile`: no comparison of closed shifts by the mirror itself.
+    no_reconcile: bool,
+    /// `--heartbeat-detail`.
+    detail: Option<Detail>,
     paths: Vec<String>,
+}
+
+impl Options {
+    fn follow_options(&self) -> FollowOptions {
+        FollowOptions {
+            reconcile_shifts: !self.no_reconcile,
+            detail: self.detail.unwrap_or(DEFAULT_DETAIL),
+        }
+    }
 }
 
 /// An option that takes a value must also be named in `absolute_run_arguments`.
@@ -117,7 +140,9 @@ fn parse(args: &[String]) -> Result<Options, String> {
             "--include-refused" => options.config.include_refused = true,
             "--drop-acquirer-slip" => options.config.drop_acquirer_slip = true,
             "--last" => options.last = true,
-            "--gateway" | "--state" | "--journal" | "--heartbeat-dir" | "--date" => {
+            "--no-reconcile" => options.no_reconcile = true,
+            "--gateway" | "--state" | "--journal" | "--heartbeat-dir" | "--date"
+            | "--heartbeat-detail" => {
                 let value = rest
                     .next()
                     .ok_or_else(|| format!("{arg} needs a value\n\n{USAGE}"))?;
@@ -126,6 +151,11 @@ fn parse(args: &[String]) -> Result<Options, String> {
                     "--state" => options.state = Some(PathBuf::from(value)),
                     "--heartbeat-dir" => options.heartbeat_dir = Some(PathBuf::from(value)),
                     "--date" => options.date = Some(value.clone()),
+                    "--heartbeat-detail" => {
+                        options.detail = Some(Detail::parse(value).ok_or_else(|| {
+                            format!("--heartbeat-detail {value}: expected full | names | off")
+                        })?);
+                    }
                     _ => options.journal = Some(PathBuf::from(value)),
                 }
             }
@@ -330,23 +360,29 @@ fn run_settings(options: &Options) -> Result<Settings, String> {
 
 fn run_command(options: &Options, out: &mut dyn Write) -> Result<(), String> {
     let settings = run_settings(options)?;
-    let (gateway, state, journal, folder) = (
-        settings.gateway.as_str(),
-        settings.state.as_path(),
-        settings.journal.as_path(),
-        settings.folder.as_path(),
-    );
-
     let mut gateway = options.gateway_by_register.iter().fold(
-        HttpGateway::new(gateway, std::time::Duration::from_secs(120)),
+        HttpGateway::new(&settings.gateway, std::time::Duration::from_secs(120)),
         |gateway, (fiscal_number, base)| gateway.with_register(fiscal_number, base),
     );
+    // Only while following: a single pass stays exactly what it was.
+    let follow_options = options.follow_options();
+    let reconciles = options.follow && follow_options.reconcile_shifts;
 
     let Some(dir) = options.heartbeat_dir.as_deref() else {
-        return run_loop(options, &mut gateway, folder, state, journal, None, out);
+        let mut reconcile = reconciles.then(|| AutoReconcile::for_settings(&settings, None));
+        return run_loop(
+            options,
+            &settings,
+            &mut gateway,
+            None,
+            reconcile.as_mut(),
+            out,
+        );
     };
-    let heartbeat =
-        Heartbeat::new(dir).map_err(|e| format!("--heartbeat-dir {}: {e}", dir.display()))?;
+    let heartbeat = Heartbeat::with_detail(dir, follow_options.detail)
+        .map_err(|e| format!("--heartbeat-dir {}: {e}", dir.display()))?;
+    let mut reconcile =
+        reconciles.then(|| AutoReconcile::for_settings(&settings, Some(&heartbeat)));
     heartbeat.install_panic_hook();
     // The first beat at once; a write that fails is counted and tried again — a heartbeat
     // never stops the mirror.
@@ -356,11 +392,10 @@ fn run_command(options: &Options, out: &mut dyn Write) -> Result<(), String> {
         .map_err(|e| format!("the heartbeat thread could not start: {e}"))?;
     let result = run_loop(
         options,
+        &settings,
         &mut gateway,
-        folder,
-        state,
-        journal,
         Some(&heartbeat),
+        reconcile.as_mut(),
         out,
     );
     drop(ticker);
@@ -372,15 +407,14 @@ fn run_command(options: &Options, out: &mut dyn Write) -> Result<(), String> {
 
 fn run_loop(
     options: &Options,
+    settings: &Settings,
     gateway: &mut HttpGateway,
-    folder: &Path,
-    state: &Path,
-    journal: &Path,
     heartbeat: Option<&Heartbeat>,
+    mut reconcile: Option<&mut AutoReconcile>,
     out: &mut dyn Write,
 ) -> Result<(), String> {
     loop {
-        let files = spool_files(folder).map_err(|e| {
+        let files = spool_files(&settings.folder).map_err(|e| {
             if let Some(heartbeat) = heartbeat {
                 heartbeat.error(heartbeat::kind::SPOOL_READ_FAILED, &e.to_string());
             }
@@ -390,8 +424,8 @@ fn run_loop(
             gateway: &mut *gateway,
             config: &options.config,
             retry: Retry::default(),
-            state_path: state,
-            journal_path: journal,
+            state_path: &settings.state,
+            journal_path: &settings.journal,
             heartbeat,
         }
         .pass(&files)
@@ -404,6 +438,13 @@ fn run_loop(
         }
         if !options.follow {
             return Ok(());
+        }
+        if let Some(reconcile) = reconcile.as_deref_mut() {
+            for line in reconcile.step() {
+                // A line that cannot be printed is lost: reconciling never stops the mirror.
+                let _ = writeln!(out, "{line}");
+                let _ = out.flush();
+            }
         }
         std::thread::sleep(std::time::Duration::from_secs(1));
     }
@@ -502,14 +543,18 @@ fn service_command(args: &[String], out: &mut dyn Write) -> Result<(), String> {
         } => {
             // Checked here, refused inside the service, where its log can say why: a service
             // has no console. (`service install` checked the same arguments.)
-            let settings = parse(&run_args).and_then(|options| run_settings(&options));
+            let options = parse(&run_args);
+            let follow_options = options
+                .as_ref()
+                .map_or_else(|_| FollowOptions::default(), Options::follow_options);
+            let settings = options.and_then(|options| run_settings(&options));
             let log_dir = log_dir.or_else(|| {
                 settings
                     .as_ref()
                     .ok()
                     .map(|settings| service::default_log_dir(&settings.journal))
             });
-            service_run(&name, log_dir, settings)
+            service_run(&name, log_dir, settings, follow_options)
         }
     }
 }
@@ -538,7 +583,7 @@ fn absolute_run_arguments(args: &[String]) -> Result<Vec<String>, String> {
             }
             // `parse`'s other options that take a value: the value as it is.
             "--gateway" | "--date" | "--fn-map" | "--pay-map" | "--cashier-map"
-            | "--gateway-map" => {
+            | "--gateway-map" | "--heartbeat-detail" => {
                 made.push(arg.clone());
                 made.extend(rest.next().cloned());
             }
@@ -565,6 +610,7 @@ fn service_run(
     name: &str,
     log_dir: Option<PathBuf>,
     settings: Result<Settings, String>,
+    follow_options: FollowOptions,
 ) -> Result<(), String> {
     let service_name = name.to_owned();
     prro_webcheck_mirror::service_windows::run(name, move |stop| {
@@ -575,9 +621,10 @@ fn service_run(
                 log.line(line);
             }
         };
-        service::serve(
+        service::serve_with(
             &service_name,
             settings,
+            follow_options,
             &service::Timing::default(),
             &stop,
             &write,
@@ -601,7 +648,12 @@ fn service_uninstall(_: &str, _: Duration) -> Result<(), String> {
 }
 
 #[cfg(not(windows))]
-fn service_run(_: &str, _: Option<PathBuf>, _: Result<Settings, String>) -> Result<(), String> {
+fn service_run(
+    _: &str,
+    _: Option<PathBuf>,
+    _: Result<Settings, String>,
+    _: FollowOptions,
+) -> Result<(), String> {
     Err(NOT_WINDOWS.to_owned())
 }
 

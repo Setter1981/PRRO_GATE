@@ -24,7 +24,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::heartbeat::{counter, kind, Heartbeat, TRANSLATION_GAP_CODES};
+use crate::heartbeat::{counter, kind, Detail, Heartbeat, DEFAULT_DETAIL, TRANSLATION_GAP_CODES};
 use crate::spool::{self, SpoolCall, SpoolError};
 use crate::translate::{add_in_equivalent, translate, Config, Outcome, Session, Step};
 
@@ -153,6 +153,25 @@ pub struct Settings {
     pub journal: PathBuf,
     /// `--heartbeat-dir`.
     pub heartbeat_dir: Option<PathBuf>,
+}
+
+/// What `run --follow` and the service are told besides [`Settings`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FollowOptions {
+    /// Each closed shift compared by the mirror itself (`auto_reconcile`); off with
+    /// `--no-reconcile`.
+    pub reconcile_shifts: bool,
+    /// `--heartbeat-detail`.
+    pub detail: Detail,
+}
+
+impl Default for FollowOptions {
+    fn default() -> Self {
+        Self {
+            reconcile_shifts: true,
+            detail: DEFAULT_DETAIL,
+        }
+    }
 }
 
 /// One pass over the spool: everything not yet done is translated, sent and journalled.
