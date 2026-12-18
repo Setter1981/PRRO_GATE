@@ -106,7 +106,10 @@ fn a_service_command_that_is_incomplete_or_wrong_is_refused_saying_what_is_wrong
             &["install", "--name", "two words", "--"],
             "service name \"two words\": 1-80 latin letters",
         ),
-        (&["install", "--name", too_long.as_str(), "--"], "1-80 latin letters"),
+        (
+            &["install", "--name", too_long.as_str(), "--"],
+            "service name \"xxxxxxxxxx",
+        ),
         (
             &["uninstall", "--name", "M", "--log-dir", "x"],
             "service uninstall: unexpected argument --log-dir",
