@@ -1152,7 +1152,7 @@ pub(super) struct Prefill {
     pub dps_testing: Option<bool>,
 }
 
-fn register_form(sess: &Session, p: &Prefill) -> String {
+pub(super) fn register_form(sess: &Session, p: &Prefill) -> String {
     let mut from_dps = String::new();
     if p.from_dps {
         from_dps.push_str(&format!(
@@ -1249,7 +1249,8 @@ pub(super) async fn new_register_form(
     if st.inner.settings.is_none() {
         return unavailable(&st, &sess).await;
     }
-    new_register_page(&st, &sess, "", &Prefill::default(), true).await
+    // The guided «Нова каса» (`new_register`), the flat form folded on its first page.
+    super::new_register::start(&st, &sess).await
 }
 
 /// What the listeners of the config say about register `fiscal_number`, as page HTML.

@@ -2,8 +2,9 @@
 //! asks the tax service's `Objects` (signed, read-only) and a pick fills every field of the
 //! form BUT the mode, which stays the operator's choice; the production directory's `Testing`
 //! flag is only shown; "тестова" for a register filled from the production directory is
-//! warned about (its demo instance must exist separately), never refused; a demo key is told
-//! the demo server has no command API and nothing is sent; no answer is a plain message.
+//! warned about (its demo instance must exist separately), never refused; a key of test
+//! registers only asks the production directory too (the owner, 2026-12-16: "it is only
+//! reading"); without the command API's address nothing is sent; no answer is a plain message.
 //! Through the real
 //! router, the service's own key loader and the repository's loadable test key
 //! (`prro_crypto/tests/fixtures/test_key40a0.pfx` + its `.cer`, password `password`), and a
@@ -552,23 +553,41 @@ async fn a_consistent_choice_shows_no_warning() {
     );
 }
 
+/// A key of test registers only (a "demo key") asks the production register directory like any
+/// other — `Objects` is read-only and the directory lists test registers too, with their
+/// `Testing` flag (the owner, 2026-12-16). The name is the old one (it pinned the opposite:
+/// told so, nothing sent); the test inventory tracks names.
 #[tokio::test]
 async fn a_demo_key_is_told_so_and_nothing_is_sent() {
     let s = stand(CommandUrl::Stub).await;
     let key = s.key_of("Тарас Демо").await;
-    for r in [s.list(&key).await, s.pick(&key, "4000000012").await] {
-        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+    let listed = s.list(&key).await;
+    assert_eq!(listed.status, StatusCode::OK, "{}", listed.body);
+    let text = visible_text(&listed.body);
+    assert!(text.contains("Каси ключа «Тарас Демо» у ДПС"), "{text}");
+    assert!(text.contains("4000000012"), "{text}");
+    assert_eq!(text.matches(TESTING_NOTE).count(), 1, "{text}");
+    let picked = s.pick(&key, "4000000012").await;
+    assert_eq!(picked.status, StatusCode::OK, "{}", picked.body);
+    assert_eq!(form_fn(&picked.body), "4000000012");
+    assert_eq!(
+        checked_mode(&picked.body),
+        Some("test"),
+        "pre-selected by the flag"
+    );
+    for r in [&listed, &picked] {
         let text = visible_text(&r.body);
         assert!(
-            text.contains("Ключ «Тарас Демо» — ключ тестових кас"),
+            !text.contains("ключ тестових кас") && !text.contains(NOT_SUPPORTED_IN_DEMO),
             "{text}"
         );
-        assert!(text.contains(NOT_SUPPORTED_IN_DEMO), "{text}");
     }
-    assert!(
-        s.requests().await.is_empty(),
-        "no request may leave for a demo key"
-    );
+    let requests = s.requests().await;
+    assert_eq!(requests.len(), 2, "the list, then the pick asks again");
+    for request in &requests {
+        assert_eq!(request.body.first(), Some(&0x30), "signed");
+        assert!(contains(&request.body, br#""Command":"Objects""#));
+    }
 }
 
 #[tokio::test]
@@ -604,9 +623,16 @@ async fn no_answer_is_a_plain_message() {
 #[tokio::test]
 async fn without_a_command_address_nothing_is_asked() {
     let s = stand(CommandUrl::None).await;
-    let key = s.key_of("Олена Бойова").await;
-    let r = s.list(&key).await;
-    assert_eq!(r.status, StatusCode::BAD_REQUEST);
-    assert!(visible_text(&r.body).contains("Адресу командного API ДПС не задано"));
+    for name in ["Олена Бойова", "Тарас Демо"] {
+        let key = s.key_of(name).await;
+        for r in [s.list(&key).await, s.pick(&key, "4000000011").await] {
+            assert_eq!(r.status, StatusCode::BAD_REQUEST, "{name}");
+            assert!(
+                visible_text(&r.body).contains("Адресу командного API ДПС не задано"),
+                "{name}: {}",
+                r.body
+            );
+        }
+    }
     assert!(s.requests().await.is_empty());
 }

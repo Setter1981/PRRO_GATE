@@ -251,6 +251,43 @@ table.regs a.badge:hover{text-decoration:underline}
 /* The register card's facts: a long badge (the month with a lifted limit's note) wraps inside
    the card; one line it is the same pill. */
 .reg-head+section.card>dl>dd>.badge{white-space:normal;border-radius:var(--radius)}
+/* ── «Нова каса»: three screens (admin_ui/new_register.rs) ── */
+.flow{max-width:720px}
+.flow>*+*{margin-top:var(--s3)}
+ol.flow-steps{display:flex;gap:var(--s2);list-style:none;margin:0 0 var(--s5);padding:0}
+ol.flow-steps li{flex:1 1 0;min-width:0}
+ol.flow-steps li>a,ol.flow-steps li>span{display:block;padding:var(--s2) 2px 0;border-top:3px solid var(--line);
+color:var(--muted);text-decoration:none;font-size:.9rem;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+ol.flow-steps li>a{color:var(--accent);border-top-color:var(--accent-soft)}
+ol.flow-steps li>a:hover{border-top-color:var(--accent)}
+ol.flow-steps li.on>span{color:var(--text);font-weight:600;border-top-color:var(--accent)}
+ol.flow-steps b{display:inline-block;min-width:1.3em}
+.flow-form{display:grid;gap:var(--s3)}
+.flow-form h2,.flow-form h3,.flow-form p{margin:0}
+.flow-form .field input:not([type=checkbox]):not([type=radio]),.flow-form .field select{width:100%;max-width:440px}
+.flow-form fieldset{display:grid;gap:var(--s2)}
+.flow-form .field.missing>label,.flow-form .field.missing>legend{color:var(--bad);font-weight:600}
+.flow-form .field.missing input,.flow-form .field.missing select,.flow-form fieldset.missing{border-color:var(--bad)}
+.flow-actions{display:flex;flex-wrap:wrap;gap:var(--s3) var(--s4);align-items:center}
+.flow-key{padding:var(--s2) var(--s3);background:var(--card);border:1px solid var(--line);border-radius:8px}
+details.flow-prep{background:var(--card);border:1px solid var(--line);border-radius:var(--radius);padding:var(--s3) var(--s4)}
+details.flow-prep[open]>summary{margin-bottom:var(--s2)}
+ol.flow-list{margin:0;padding-left:1.3rem}ol.flow-list li{margin:4px 0}
+.flow-problems ul{margin:var(--s2) 0 0;padding-left:1.1rem}
+.flow-choices{display:grid;gap:var(--s2)}
+label.flow-choice,.flow-choice.off{display:flex;gap:var(--s3);align-items:flex-start;padding:var(--s3);margin:0;
+border:1px solid var(--line-strong);border-radius:8px;font-size:.95rem;color:var(--text)}
+label.flow-choice{cursor:pointer}
+label.flow-choice:hover{border-color:var(--accent);background:var(--row-hover)}
+label.flow-choice input{margin-top:4px}
+.flow-choice .small{display:block}
+.flow-choice.off{border-style:dashed;border-color:var(--line);color:var(--muted)}
+form.flow-search{display:flex;flex-wrap:wrap;gap:var(--s2) var(--s3);align-items:end}
+form.flow-search input{width:18rem;max-width:100%}
+details.flow-more>summary{margin:var(--s1) 0}
+details.flow-old{margin-top:var(--s6)}
+.flow-note{margin:0 0 0 1.6rem;padding:4px 10px;border-radius:6px;font-size:.85rem}
+/* ── end of «Нова каса» ── */
 "#;
 
 /// The sidebar's sections: a signed-in page names the one it belongs to, and that one is

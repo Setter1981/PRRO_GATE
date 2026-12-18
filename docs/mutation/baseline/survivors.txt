@@ -6,6 +6,7 @@ prro/src/admin.rs:1254:5: replace run_add_operator -> Result<(), AdminError> wit
 prro/src/admin.rs:1322:9: replace <impl PasswordPrompter for StdinPasswordPrompter>::prompt -> std::io::Result<String> with Ok(String::new())
 prro/src/admin.rs:1322:9: replace <impl PasswordPrompter for StdinPasswordPrompter>::prompt -> std::io::Result<String> with Ok("xyzzy".into())
 prro/src/admin.rs:1332:20: delete ! in <impl PasswordPrompter for StdinPasswordPrompter>::prompt
+prro/src/admin_ui/new_register.rs:277:41: replace > with >= in Drafts::put_back
 prro/src/admin_w4_z0.rs:120:9: replace CfgAdminError::exit_code -> i32 with 0
 prro/src/admin_w4_z0.rs:120:9: replace CfgAdminError::exit_code -> i32 with 1
 prro/src/admin_w4_z0.rs:120:9: replace CfgAdminError::exit_code -> i32 with -1

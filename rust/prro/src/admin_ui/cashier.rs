@@ -166,7 +166,7 @@ pub fn upload_name(raw: &str) -> Result<String, &'static str> {
 
 /// Write an uploaded key file into `dir` as a NEW file named `name` (0600 on Unix; the
 /// folder, when created here, 0700). Returns its absolute path.
-fn save_upload(dir: &FsPath, name: &str, data: &[u8]) -> Result<PathBuf, String> {
+pub(super) fn save_upload(dir: &FsPath, name: &str, data: &[u8]) -> Result<PathBuf, String> {
     use std::io::Write;
     let failed = |what: &str, e: std::io::Error| {
         tracing::error!(target: "prro::admin_ui", what, error = %e, "saving an uploaded key file");
@@ -218,7 +218,7 @@ fn save_upload(dir: &FsPath, name: &str, data: &[u8]) -> Result<PathBuf, String>
 }
 
 /// The loader's refusal in the person's words.
-fn key_refusal_text(r: &KeyRefusal) -> String {
+pub(super) fn key_refusal_text(r: &KeyRefusal) -> String {
     match r {
         KeyRefusal::Expired { valid_to } => format!(
             "Сертифікат ключа закінчився {} (Київ) — касира не додано.",
@@ -245,7 +245,7 @@ fn key_refusal_text(r: &KeyRefusal) -> String {
     }
 }
 
-fn admin_error_text(e: &AdminError) -> String {
+pub(super) fn admin_error_text(e: &AdminError) -> String {
     match e {
         AdminError::EmptyArgument(what) => format!(
             "Поле «{}» не може бути порожнім.",
@@ -769,7 +769,7 @@ async fn cashiers_html(
              <input name=\"password\" type=\"password\" autocomplete=\"off\" required></div>\
              <div><button type=\"submit\">Перевірити і додати новий ключ</button></div>\
              <p class=\"small\">Новий ключ має бути зареєстрований у податковій (форма \
-             5-ПРРО) власником до першої зміни касира з ним — шлюз цього не робить і не \
+             5-ПРРО) до першої зміни касира з ним — шлюз цього не робить і не \
              перевіряє. Ключ має належати цьому ж касиру (податковий номер у сертифікаті).</p>\
              </form></details>\
              {primary_action}\
@@ -934,8 +934,8 @@ pub(super) async fn renew_post(
     let body = format!(
         "{}<h1>Новий ключ касира</h1>{}\
          <div class=\"card\"><dl><dt>Новий ключ дійсний</dt><dd>{}</dd></dl><p>{}</p>\
-         <p><b>Новий ключ має бути зареєстрований у податковій (форма 5-ПРРО) власником до \
-         першої зміни касира з ним.</b></p></div>",
+         <p><b>Новий ключ має бути зареєстрований у податковій (форма 5-ПРРО) до першої зміни \
+         касира з ним.</b></p></div>",
         html::register_head(&fiscal_number, RegisterTab::Cashiers),
         notice(
             "Ключ відкрито і перевірено: він належить цьому касиру.",

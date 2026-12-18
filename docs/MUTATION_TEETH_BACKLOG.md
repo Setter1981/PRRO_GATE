@@ -63,6 +63,7 @@ Mutation testing surfaced three orphaned repo helpers whose survivors reflect **
 - `hex_digit_sub` (LOW) — latent: `unseal_jks` has zero production callers (at-rest sealing deferred). KAT test optional; revisit when sealing is wired.
 - `hex_to_ski_or` (**EQUIVALENT**) — `(hi<<4) | lo` ≡ `^` because `hex_digit` guarantees both nibbles ∈ 0..=15 (disjoint bits). Proven for all 256 pairs. No action.
 - `drain_outcome_str` (LOW) — `"xyzzy"` changes only diagnostic error-message text on a "should-never-happen" structural-drift halt; no fiscal effect. Optional variant-map test.
+- `admin_ui/new_register.rs` `Drafts::put_back` `>`→`>=` (**EQUIVALENT**, PR #560) — the put-back draft is placed by its start time; the two operators differ only between drafts started at the SAME instant, which are equally old, so «the oldest gives way» does not order them (either may give way first). Every draft of a different age lands in the same place either way (pinned by `a_taken_draft_comes_back_unless_it_expired`).
 
 ---
 
