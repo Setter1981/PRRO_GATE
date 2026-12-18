@@ -3222,6 +3222,78 @@ mod tests {
         assert_eq!(place_of(&r), "точку не названо");
     }
 
+    /// The second screen's fields: a register typed before comes back as it was typed; else the
+    /// tax number and the name are the ones the key's certificate gives, and nothing more.
+    #[test]
+    fn the_manual_form_is_prefilled_from_a_typed_register_else_from_the_certificate() {
+        let key = |no_certificate: bool| KeyView {
+            shown: KeyShown {
+                holder: Some("ТОВ Ромашка".into()),
+                tax_number: Some("12345678".into()),
+                no_certificate,
+                ..KeyShown::default()
+            },
+            known: None,
+        };
+        let typed = ChosenRegister {
+            fiscal_number: "4000000123".into(),
+            tax_number: "87654321".into(),
+            vat_payer_inn: "123456789012".into(),
+            org_name: "ФОП Петренко".into(),
+            point_name: "Магазин".into(),
+            org_address: "м. Київ, вул. Шевченка, 7".into(),
+            from_dps: false,
+            dps_testing: None,
+        };
+        // Typed before: every field back as typed — the certificate does not write over it.
+        let view = View {
+            key: Some(key(false)),
+            register: Some(typed.clone()),
+            ..View::default()
+        };
+        assert_eq!(
+            ManualForm::prefilled(&view),
+            ManualForm {
+                fiscal_number: "4000000123".into(),
+                tax_number: "87654321".into(),
+                vat_payer_inn: "123456789012".into(),
+                org_name: "ФОП Петренко".into(),
+                point_name: "Магазин".into(),
+                org_address: "м. Київ, вул. Шевченка, 7".into(),
+            }
+        );
+        // Picked from the tax service's list: not carried into the typed form — the
+        // certificate's tax number and name, the rest empty.
+        let from_certificate = ManualForm {
+            tax_number: "12345678".into(),
+            org_name: "ТОВ Ромашка".into(),
+            ..ManualForm::default()
+        };
+        let view = View {
+            key: Some(key(false)),
+            register: Some(ChosenRegister {
+                from_dps: true,
+                ..typed
+            }),
+            ..View::default()
+        };
+        assert_eq!(ManualForm::prefilled(&view), from_certificate);
+        // No register yet: the same.
+        let view = View {
+            key: Some(key(false)),
+            ..View::default()
+        };
+        assert_eq!(ManualForm::prefilled(&view), from_certificate);
+        // A key without a certificate says nothing about its holder.
+        let view = View {
+            key: Some(key(true)),
+            ..View::default()
+        };
+        assert_eq!(ManualForm::prefilled(&view), ManualForm::default());
+        // No key at all.
+        assert_eq!(ManualForm::prefilled(&View::default()), ManualForm::default());
+    }
+
     #[test]
     fn a_missing_field_is_named_and_marked() {
         assert_eq!(
