@@ -41,6 +41,21 @@ impl Roll {
 
 const HOUR: u64 = 3600;
 
+/// A PC clock off by more than this (ms) makes the installation yellow. Two minutes: far past
+/// what a pulse's travel time (under 5 s) or the gateway's own reading can add, near enough
+/// to matter for receipt times and the offline limits counted on that clock.
+pub const CLOCK_YELLOW_MS: u64 = 120_000;
+
+/// `328_000` → `5 хв 28 с`.
+fn secs_uk(ms: u64) -> String {
+    let s = ms / 1000;
+    if s >= 60 {
+        format!("{} хв {} с", s / 60, s % 60)
+    } else {
+        format!("{s} с")
+    }
+}
+
 pub fn register_health(r: &Register) -> (Health, Vec<String>) {
     let mut h = Roll::new();
     let mode = r.node_mode.to_ascii_uppercase();
@@ -95,21 +110,38 @@ pub fn register_health(r: &Register) -> (Health, Vec<String>) {
     (h.level, h.reasons)
 }
 
-/// The installation: the worst register plus its own figures.
-pub fn install_health(report: &Report, registers: &[Health]) -> (Health, Vec<String>) {
+/// The installation: the worst register plus its own figures. The clock: the gateway's own
+/// reading against the tax service (`pc_clock`) when the report has one, else the newest
+/// pulse's ([`crate::store::pulse_clock_skew_ms`]).
+pub fn install_health(
+    report: &Report,
+    registers: &[Health],
+    pulse_clock_skew_ms: Option<i64>,
+) -> (Health, Vec<String>) {
     let mut h = Roll::new();
     if let Some(worst) = registers.iter().copied().max() {
         if worst > Health::Green {
             h.add(worst, format!("каси: {}", worst.as_str()));
         }
     }
-    if let Some(c) = &report.pc_clock {
-        if c.skew_ms.unsigned_abs() > 120_000 {
-            h.add(
-                Health::Yellow,
-                format!("годинник ПК зсунутий на {} с", c.skew_ms / 1000),
-            );
+    match (&report.pc_clock, pulse_clock_skew_ms) {
+        (Some(c), _) => {
+            if c.skew_ms.unsigned_abs() > CLOCK_YELLOW_MS {
+                h.add(
+                    Health::Yellow,
+                    format!("годинник ПК зсунутий на {} с", c.skew_ms / 1000),
+                );
+            }
         }
+        (None, Some(ms)) if ms.unsigned_abs() > CLOCK_YELLOW_MS => h.add(
+            Health::Yellow,
+            format!(
+                "годинник ПК {} на {} (за пульсом)",
+                if ms < 0 { "відстає" } else { "поспішає" },
+                secs_uk(ms.unsigned_abs())
+            ),
+        ),
+        (None, _) => {}
     }
     if let Some(free) = report.process.data_disk_free_bytes {
         if free < 512 << 20 {
@@ -166,6 +198,51 @@ pub fn cmp_versions(a: &str, b: &str) -> Ordering {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn bare_report(pc_clock_skew_ms: Option<i64>) -> Report {
+        let clock = pc_clock_skew_ms
+            .map(|ms| format!(r#"{{"skew_ms":{ms},"checked_at":"2026-12-14T08:00:00Z"}}"#))
+            .unwrap_or_else(|| "null".into());
+        serde_json::from_str(&format!(
+            r#"{{"schema_version":1,"consent_level":1,"install_id":"a","seq":1,
+                "sent_at":"2026-12-14T08:00:00Z",
+                "period":{{"from":"2026-12-14T07:45:00Z","to":"2026-12-14T08:00:00Z"}},
+                "gateway":{{"version":"0.1.0","git_sha":null,"started_at":"s","uptime_s":1}},
+                "pc_clock":{clock}}}"#
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn the_clock_is_judged_on_the_gateways_own_reading_first_then_on_the_pulse() {
+        let none = bare_report(None);
+        let yellow = |why: &str| (Health::Yellow, vec![why.to_string()]);
+        assert_eq!(install_health(&none, &[], None), (Health::Green, vec![]));
+        for ms in [0, -3_000, 3_000, -120_000, 120_000] {
+            assert_eq!(
+                install_health(&none, &[], Some(ms)),
+                (Health::Green, vec![]),
+                "{ms}"
+            );
+        }
+        assert_eq!(
+            install_health(&none, &[], Some(-328_000)),
+            yellow("годинник ПК відстає на 5 хв 28 с (за пульсом)")
+        );
+        assert_eq!(
+            install_health(&none, &[], Some(120_001)),
+            yellow("годинник ПК поспішає на 2 хв 0 с (за пульсом)")
+        );
+        // The gateway's own reading against the tax service, when there is one, decides.
+        assert_eq!(
+            install_health(&bare_report(Some(350)), &[], Some(-328_000)),
+            (Health::Green, vec![])
+        );
+        assert_eq!(
+            install_health(&bare_report(Some(-200_000)), &[], Some(0)),
+            yellow("годинник ПК зсунутий на -200 с")
+        );
+    }
 
     #[test]
     fn versions_order() {

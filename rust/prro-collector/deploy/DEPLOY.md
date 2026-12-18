@@ -91,3 +91,11 @@ Going back to an older binary after a migration has run: it refuses the newer da
 - `0002_build_identity` — `installations.current_build`, `installations.build_target`; the
   version history (`installation_versions`) is rebuilt with a `build` column (one row per
   version and build; rows from before keep `build = ''`).
+- `0003_pulse_clock` — `installations.pulse_clock_skew_ms`: the newest pulse's `sent_at` minus
+  the time it arrived (ms; negative: the PC is behind the collector), less the pulse's travel
+  time (usually well under a second, at most 5 s), to the second. Past 2 minutes
+  (`health::CLOCK_YELLOW_MS`) the next report makes the installation yellow — «годинник ПК
+  відстає на 5 хв 28 с (за пульсом)» — unless that report carries the gateway's own reading
+  against the tax service (`pc_clock`, kept in `clock_skew_ms`; only gateways with a production
+  register and the command API address have one), which decides then. The collector's own
+  clock must be right (NTP) for this figure to mean anything.

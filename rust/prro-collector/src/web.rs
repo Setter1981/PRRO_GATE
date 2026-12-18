@@ -562,8 +562,8 @@ async fn installation_body(
     let Some(i) = sqlx::query(
         "SELECT label, first_seen_at, last_seen_at, current_version, consent_level, health, \
          health_reasons, clock_skew_ms, reports_missing, time_zone, quiet_from, quiet_to, \
-         host_json, process_json, last_report_at, current_build, build_target \
-         FROM installations WHERE install_id = ?",
+         host_json, process_json, last_report_at, current_build, build_target, \
+         pulse_clock_skew_ms FROM installations WHERE install_id = ?",
     )
     .bind(id)
     .fetch_optional(&st.pool)
@@ -588,6 +588,7 @@ async fn installation_body(
             "Згода",
             "Стан",
             "Годинник, с",
+            "Годинник за пульсом, с",
             "Втрачено звітів",
         ],
         &[vec![
@@ -604,6 +605,12 @@ async fn installation_body(
                 opt(&s(&i, 6))
             ),
             i.try_get::<Option<i64>, _>(7)
+                .ok()
+                .flatten()
+                .map(|v| (v / 1000).to_string())
+                .unwrap_or_else(|| "—".into()),
+            // PC minus collector, less the pulse's travel time (negative: the PC is behind).
+            i.try_get::<Option<i64>, _>(17)
                 .ok()
                 .flatten()
                 .map(|v| (v / 1000).to_string())

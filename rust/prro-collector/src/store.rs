@@ -11,7 +11,7 @@ use crate::alerts;
 use crate::auth::Identity;
 use crate::health::{cmp_versions, install_health, register_health, Health};
 use crate::state::AppState;
-use crate::util::{client_day, truncate, ts};
+use crate::util::{client_day, parse_ts, truncate, ts};
 
 /// Bind a new installation (trust on first use). Nothing for a known one.
 pub async fn ensure_installation(
@@ -127,20 +127,32 @@ pub async fn apply_pulse(
         .await?;
     }
     // Alive again: a new silence is a new episode. The build and target are the running
-    // program's: NULL from a gateway that does not name them.
+    // program's: NULL from a gateway that does not name them. The clock: see
+    // [`pulse_clock_skew_ms`].
     sqlx::query(
         "UPDATE installations SET last_seen_at = ?, current_version = ?, current_build = ?, \
-         build_target = ?, consent_level = ?, silent_alerted_at = NULL WHERE install_id = ?",
+         build_target = ?, consent_level = ?, pulse_clock_skew_ms = ?, \
+         silent_alerted_at = NULL WHERE install_id = ?",
     )
     .bind(ts(now))
     .bind(truncate(&pulse.version, 64))
     .bind(pulse.build.as_deref().map(|b| truncate(b, 64)))
     .bind(pulse.target.as_deref().map(|t| truncate(t, 64)))
     .bind(i64::from(pulse.consent_level))
+    .bind(pulse_clock_skew_ms(&pulse.sent_at, now))
     .bind(id)
     .execute(&mut *conn)
     .await?;
     version_seen(conn, id, &pulse.version, pulse.build.as_deref(), now).await
+}
+
+/// How far the PC clock is ahead of the collector's (negative: behind), as one pulse shows it:
+/// its `sent_at` minus the time it was received, in ms. A pulse is sent at once and never
+/// queued, so the figure is the clock difference less the pulse's travel time (usually well
+/// under a second; the gateway gives up after 5 s), to the second (`sent_at` has whole
+/// seconds). `None` when `sent_at` does not read.
+pub fn pulse_clock_skew_ms(sent_at: &str, received_at: DateTime<Utc>) -> Option<i64> {
+    parse_ts(sent_at).map(|sent| (sent - received_at).num_milliseconds())
 }
 
 /// One history row per (version, build): a new build of the same version is a new entry
@@ -215,13 +227,16 @@ pub async fn apply_report(
     .execute(&mut *conn)
     .await?;
 
-    let prev =
-        sqlx::query("SELECT last_report_seq, health FROM installations WHERE install_id = ?")
-            .bind(id)
-            .fetch_one(&mut *conn)
-            .await?;
+    let prev = sqlx::query(
+        "SELECT last_report_seq, health, pulse_clock_skew_ms FROM installations \
+         WHERE install_id = ?",
+    )
+    .bind(id)
+    .fetch_one(&mut *conn)
+    .await?;
     let prev_seq: Option<i64> = prev.get(0);
     let prev_health: String = prev.get(1);
+    let pulse_clock: Option<i64> = prev.get(2);
     let seq = r.seq as i64;
     let latest = prev_seq.is_none_or(|p| seq > p);
     let missing = match prev_seq {
@@ -304,7 +319,7 @@ pub async fn apply_report(
             .execute(&mut *conn)
             .await?;
         }
-        let (h, why) = install_health(r, &healths);
+        let (h, why) = install_health(r, &healths, pulse_clock);
         sqlx::query("UPDATE installations SET health = ?, health_reasons = ? WHERE install_id = ?")
             .bind(h.as_str())
             .bind(why.join("; "))

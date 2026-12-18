@@ -329,3 +329,79 @@ async fn a_database_of_the_first_schema_is_upgraded_in_place_and_keeps_its_rows(
         0
     );
 }
+
+async fn clock_and_health(h: &H) -> (Option<i64>, String, String) {
+    sqlx::query_as(
+        "SELECT pulse_clock_skew_ms, health, health_reasons FROM installations \
+         WHERE install_id = ?",
+    )
+    .bind(ID)
+    .fetch_one(&h.st.pool)
+    .await
+    .unwrap()
+}
+
+/// Each pulse records how far the PC clock is from the collector's (its `sent_at` minus the
+/// time it arrived, less the travel time); past two minutes the next report makes the
+/// installation yellow with the difference in words — unless the report carries the
+/// gateway's own reading against the tax service, which decides then. A few seconds are
+/// nothing; an unreadable `sent_at` is no figure.
+#[tokio::test]
+async fn the_pulse_shows_the_pc_clock_and_minutes_off_make_the_installation_yellow() {
+    let h = harness("").await; // the collector's clock: 08:00:00Z
+    let mut p = pulse(ID, 1, Some(c::PulseEvent::Start));
+    p.sent_at = "2026-12-14T07:54:32Z".into(); // the PC 5 min 28 s behind
+    assert_eq!(h.pulse(&p).await.status, StatusCode::OK);
+    let mut r = report(ID, 1, "0.1.0");
+    r.pc_clock = None; // test registers: the gateway could not ask the tax service
+    assert_eq!(h.report(&r).await.status, StatusCode::OK);
+    assert_eq!(
+        clock_and_health(&h).await,
+        (
+            Some(-328_000),
+            "yellow".to_string(),
+            "годинник ПК відстає на 5 хв 28 с (за пульсом)".to_string()
+        )
+    );
+    let (cookie, _) = h.login().await;
+    let inst = h.get(&format!("/install/{ID}"), Some(&cookie)).await.body;
+    assert!(inst.contains("Годинник за пульсом, с") && inst.contains("<td>-328</td>"));
+    assert!(inst.contains("годинник ПК відстає на 5 хв 28 с (за пульсом)"));
+    let dump = prro_collector::export::export(&h.st.pool, Some(ID), false)
+        .await
+        .unwrap();
+    assert_eq!(dump["installations"][0]["pulse_clock_skew_ms"], -328_000);
+
+    // The gateway's own reading, when the report has it, decides.
+    let mut r = report(ID, 2, "0.1.0");
+    r.pc_clock = Some(c::PcClock {
+        skew_ms: 900,
+        checked_at: "2026-12-14T07:59:00Z".into(),
+    });
+    assert_eq!(h.report(&r).await.status, StatusCode::OK);
+    assert_eq!(clock_and_health(&h).await.1, "green");
+
+    // Seconds off: recorded, no reason.
+    h.clock.advance(chrono::Duration::minutes(5));
+    let mut p = pulse(ID, 2, None);
+    p.sent_at = "2026-12-14T08:04:57Z".into();
+    assert_eq!(h.pulse(&p).await.status, StatusCode::OK);
+    let mut r = report(ID, 3, "0.1.0");
+    r.pc_clock = None;
+    assert_eq!(h.report(&r).await.status, StatusCode::OK);
+    assert_eq!(
+        clock_and_health(&h).await,
+        (Some(-3_000), "green".to_string(), String::new())
+    );
+
+    // A PC ahead, and an unreadable time.
+    h.clock.advance(chrono::Duration::minutes(5));
+    let mut p = pulse(ID, 3, None);
+    p.sent_at = "2026-12-14T08:13:00Z".into();
+    assert_eq!(h.pulse(&p).await.status, StatusCode::OK);
+    assert_eq!(clock_and_health(&h).await.0, Some(180_000));
+    let mut p = pulse(ID, 4, None);
+    p.sent_at = "сьогодні".into();
+    assert_eq!(h.pulse(&p).await.status, StatusCode::OK);
+    assert_eq!(clock_and_health(&h).await.0, None);
+}
