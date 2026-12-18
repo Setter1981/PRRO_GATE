@@ -440,7 +440,8 @@ async fn overview(State(st): State<Shared>, headers: HeaderMap) -> Response {
          (SELECT COUNT(DISTINCT o.fingerprint) FROM problem_occurrences o \
           JOIN problems pr ON pr.fingerprint = o.fingerprint WHERE o.install_id = i.install_id \
           AND o.day >= ? AND (pr.status IN ('new', 'known') OR pr.regressed_at IS NOT NULL)), \
-         (SELECT COUNT(*) FROM registers r WHERE r.install_id = i.install_id) \
+         (SELECT COUNT(*) FROM registers r WHERE r.install_id = i.install_id), \
+         i.current_build, i.build_target \
          FROM installations i LEFT JOIN pulse_last p ON p.install_id = i.install_id \
          ORDER BY COALESCE(NULLIF(i.label, ''), i.install_id)",
     )
@@ -465,6 +466,7 @@ async fn overview(State(st): State<Shared>, headers: HeaderMap) -> Response {
                 when(&st, &s(r, 2)),
                 link_state(&st, &s(r, 6), &s(r, 7)),
                 opt(&s(r, 3)),
+                build_cell(&s(r, 10), &s(r, 11)),
                 format!("{} {}", badge(&s(r, 4).unwrap_or_default()), opt(&s(r, 5))),
                 n(r, 9).to_string(),
                 n(r, 8).to_string(),
@@ -478,6 +480,7 @@ async fn overview(State(st): State<Shared>, headers: HeaderMap) -> Response {
             "Остання активність",
             "Зв'язок",
             "Версія",
+            "Збірка",
             "Стан",
             "Кас",
             "Відкритих проблем",
@@ -485,6 +488,28 @@ async fn overview(State(st): State<Shared>, headers: HeaderMap) -> Response {
         &rows,
     );
     page(&st, "Установки", Some(&csrf), &body)
+}
+
+/// The exact build and, under it, the target it was built for (`—` for a gateway that does
+/// not name them).
+fn build_cell(build: &Option<String>, target: &Option<String>) -> String {
+    match target {
+        Some(t) => format!("{}<br><span class=\"m\">{}</span>", opt(build), esc(t)),
+        None => opt(build),
+    }
+}
+
+/// One value of the installation's `host_json` (`—` when absent).
+fn host_field(host: &Option<String>, key: &str) -> String {
+    let v = host
+        .as_deref()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(t).ok())
+        .and_then(|v| v.get(key).cloned());
+    match v {
+        Some(serde_json::Value::String(s)) => esc(&s),
+        Some(serde_json::Value::Null) | None => "—".into(),
+        Some(other) => esc(&other.to_string()),
+    }
 }
 
 fn json_table(text: &Option<String>) -> String {
@@ -537,7 +562,8 @@ async fn installation_body(
     let Some(i) = sqlx::query(
         "SELECT label, first_seen_at, last_seen_at, current_version, consent_level, health, \
          health_reasons, clock_skew_ms, reports_missing, time_zone, quiet_from, quiet_to, \
-         host_json, process_json, last_report_at FROM installations WHERE install_id = ?",
+         host_json, process_json, last_report_at, current_build, build_target \
+         FROM installations WHERE install_id = ?",
     )
     .bind(id)
     .fetch_optional(&st.pool)
@@ -558,6 +584,7 @@ async fn installation_body(
             "Остання активність",
             "Останній звіт",
             "Версія",
+            "Збірка",
             "Згода",
             "Стан",
             "Годинник, с",
@@ -569,6 +596,7 @@ async fn installation_body(
             when(st, &s(&i, 2)),
             when(st, &s(&i, 14)),
             opt(&s(&i, 3)),
+            opt(&s(&i, 15)),
             n(&i, 4).to_string(),
             format!(
                 "{} {}",
@@ -786,23 +814,48 @@ async fn installation_body(
     ));
 
     b.push_str("<h2>ПК</h2>");
-    b.push_str(&json_table(&s(&i, 12)));
+    // Which build runs here beside the Windows it runs on (32-bit builds for old Windows).
+    let host = s(&i, 12);
+    b.push_str(&table(
+        &[
+            "Збірка для",
+            "ОС",
+            "Версія ОС",
+            "Збірка ОС",
+            "Архітектура ПК",
+        ],
+        &[vec![
+            opt(&s(&i, 16)),
+            host_field(&host, "os_family"),
+            host_field(&host, "os_version"),
+            host_field(&host, "os_build"),
+            host_field(&host, "arch"),
+        ]],
+    ));
+    b.push_str(&json_table(&host));
     b.push_str("<h2>Процес</h2>");
     b.push_str(&json_table(&s(&i, 13)));
 
     let vers = sqlx::query(
-        "SELECT version, first_seen_at, last_seen_at FROM installation_versions WHERE install_id = ? \
-         ORDER BY first_seen_at DESC",
+        "SELECT version, build, first_seen_at, last_seen_at FROM installation_versions \
+         WHERE install_id = ? ORDER BY first_seen_at DESC",
     )
     .bind(id)
     .fetch_all(&st.pool)
     .await?;
     let rows: Vec<Vec<String>> = vers
         .iter()
-        .map(|r| vec![opt(&s(r, 0)), when(st, &s(r, 1)), when(st, &s(r, 2))])
+        .map(|r| {
+            vec![
+                opt(&s(r, 0)),
+                opt(&s(r, 1).filter(|b| !b.is_empty())),
+                when(st, &s(r, 2)),
+                when(st, &s(r, 3)),
+            ]
+        })
         .collect();
     b.push_str("<h2>Версії</h2>");
-    b.push_str(&table(&["Версія", "Вперше", "Востаннє"], &rows));
+    b.push_str(&table(&["Версія", "Збірка", "Вперше", "Востаннє"], &rows));
     Ok(Some((title, b)))
 }
 
@@ -1185,13 +1238,14 @@ async fn versions(State(st): State<Shared>, headers: HeaderMap) -> Response {
         Err(r) => return *r,
     };
     let now_rows = sqlx::query(
-        "SELECT COALESCE(current_version, '—'), COUNT(*) FROM installations GROUP BY 1 ORDER BY 2 DESC",
+        "SELECT COALESCE(current_version, '—'), current_build, build_target, COUNT(*) \
+         FROM installations GROUP BY 1, 2, 3 ORDER BY 4 DESC",
     )
     .fetch_all(&st.pool)
     .await;
     let hist = sqlx::query(
-        "SELECT version, MIN(first_seen_at), MAX(last_seen_at), COUNT(DISTINCT install_id) \
-         FROM installation_versions GROUP BY version ORDER BY MIN(first_seen_at) DESC",
+        "SELECT version, build, MIN(first_seen_at), MAX(last_seen_at), COUNT(DISTINCT install_id) \
+         FROM installation_versions GROUP BY version, build ORDER BY MIN(first_seen_at) DESC",
     )
     .fetch_all(&st.pool)
     .await;
@@ -1201,23 +1255,31 @@ async fn versions(State(st): State<Shared>, headers: HeaderMap) -> Response {
     };
     let mut body = String::from("<h2>Зараз</h2>");
     body.push_str(&table(
-        &["Версія", "Установок"],
+        &["Версія", "Збірка", "Збірка для", "Установок"],
         &now_rows
             .iter()
-            .map(|r| vec![opt(&s(r, 0)), n(r, 1).to_string()])
+            .map(|r| {
+                vec![
+                    opt(&s(r, 0)),
+                    opt(&s(r, 1)),
+                    opt(&s(r, 2)),
+                    n(r, 3).to_string(),
+                ]
+            })
             .collect::<Vec<_>>(),
     ));
     body.push_str("<h2>Історія</h2>");
     body.push_str(&table(
-        &["Версія", "Вперше", "Востаннє", "Установок"],
+        &["Версія", "Збірка", "Вперше", "Востаннє", "Установок"],
         &hist
             .iter()
             .map(|r| {
                 vec![
                     opt(&s(r, 0)),
-                    when(&st, &s(r, 1)),
+                    opt(&s(r, 1).filter(|b| !b.is_empty())),
                     when(&st, &s(r, 2)),
-                    n(r, 3).to_string(),
+                    when(&st, &s(r, 3)),
+                    n(r, 4).to_string(),
                 ]
             })
             .collect::<Vec<_>>(),

@@ -1447,3 +1447,118 @@ fn an_executable_under_opt_usr_or_program_files_is_installed_and_never_named() {
         );
     }
 }
+
+// ── which build this is ──────────────────────────────────────────────────────────────────────
+
+/// The commit git names for this crate's checkout (a worktree included), 8 hex digits.
+fn checkout_commit() -> Option<String> {
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(env!("CARGO_MANIFEST_DIR"))
+        .args(["rev-parse", "--short=8", "HEAD"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())?;
+    Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// `build.rs` names the build: the package version, `+`, the commit of the checkout the crate
+/// was built from (`.dirty` or not); `+unknown` only where git cannot tell. The box builds
+/// from git worktrees, so this runs there against a `.git` FILE.
+#[test]
+fn the_build_identity_is_the_package_version_and_the_checkout_commit() {
+    let build = prro::telemetry::BUILD;
+    let rest = build
+        .strip_prefix(concat!(env!("CARGO_PKG_VERSION"), "+"))
+        .unwrap_or_else(|| panic!("{build} does not start with the package version"));
+    match checkout_commit() {
+        Some(head) => assert!(
+            rest == head || rest == format!("{head}.dirty"),
+            "{build}: HEAD is {head}"
+        ),
+        None => assert_eq!(rest, "unknown", "{build}: no git here"),
+    }
+    assert!(!prro::telemetry::TARGET.is_empty());
+    assert_eq!(
+        prro::telemetry::VERSION_LINE,
+        format!("{build} ({})", prro::telemetry::TARGET)
+    );
+}
+
+/// Every pulse (the first, an ordinary one, the stopping one) and every report carries the
+/// build and the target beside the version; the version itself stays the release version.
+#[tokio::test]
+async fn pulses_and_reports_carry_the_build_and_the_target_and_the_version_stays_bare() {
+    let bare = match option_env!("PRRO_GIT_SHA") {
+        None => env!("CARGO_PKG_VERSION").to_string(),
+        Some(_) => prro::problems::gateway_version(),
+    };
+    let s = stub().await;
+    let (g, mut r) = looped(&s, 1).await;
+    r.tick_at(at(0, 0, 0)).await.unwrap();
+    r.tick_at(at(0, 10, 0)).await.unwrap();
+    r.stopping_pulse(at(0, 11, 0)).await;
+    let pulses = s.bodies("/v1/pulse");
+    assert_eq!(pulses.len(), 3);
+    for p in &pulses {
+        let v: serde_json::Value = serde_json::from_slice(p).unwrap();
+        assert_eq!(v["build"], prro::telemetry::BUILD, "{v}");
+        assert_eq!(v["target"], prro::telemetry::TARGET, "{v}");
+        assert_eq!(v["version"], bare.as_str(), "{v}");
+    }
+    let b = build_at(&g, 1, at(1, 0, 0)).await;
+    assert_eq!(b.report.gateway.build.as_deref(), Some(prro::telemetry::BUILD));
+    assert_eq!(
+        b.report.gateway.target.as_deref(),
+        Some(prro::telemetry::TARGET)
+    );
+    assert_eq!(b.report.gateway.version, bare);
+    let v: serde_json::Value = serde_json::from_slice(&b.json).unwrap();
+    assert_eq!(v["gateway"]["build"], prro::telemetry::BUILD);
+    assert_eq!(v["gateway"]["target"], prro::telemetry::TARGET);
+}
+
+/// A companion's `version` goes out as its heartbeat wrote it (`0.1.0+<commit>` included), cut
+/// at 64 characters only; the name is not special: `maria304-tap` / `maria304-mirror` are read
+/// like the WebCheck mirror, and a stale one is a problem like the mirror (only the tee is not).
+#[test]
+fn a_companion_version_with_a_commit_goes_out_unchanged_and_maria_names_are_ordinary() {
+    let dir = tempfile::tempdir().unwrap();
+    let long = format!("0.1.0+{}", "a".repeat(70));
+    for (component, version, updated) in [
+        ("maria304-tap", "0.1.0+16706dfe", "2026-12-09T11:59:30Z"),
+        ("maria304-mirror", "0.1.0+16706dfe.dirty", "2026-12-09T11:00:00Z"),
+        ("webcheck-mirror", long.as_str(), "2026-12-09T11:00:00Z"),
+        ("webcheck-tee", "0.1.0+unknown", "2026-12-09T11:00:00Z"),
+    ] {
+        std::fs::write(
+            dir.path().join(format!("{component}.heartbeat.json")),
+            format!(
+                r#"{{"schema_version":1,"component":"{component}","version":"{version}","pid":7,
+                    "started_at":"2026-12-09T08:00:00Z","updated_at":"{updated}"}}"#
+            ),
+        )
+        .unwrap();
+    }
+    let seen: Vec<prro_telemetry_contract::Companion> =
+        companions::read_all(dir.path(), at(12, 0, 0))
+            .into_iter()
+            .map(|s| match s {
+                companions::Seen::Ok { companion, .. } => companion,
+                other => panic!("{other:?}"),
+            })
+            .collect();
+    let by = |name: &str| seen.iter().find(|c| c.component == name).unwrap().clone();
+    let tap = by("maria304-tap");
+    assert_eq!(tap.version.as_deref(), Some("0.1.0+16706dfe"));
+    assert_eq!(tap.state, "alive");
+    assert!(!companions::is_problem(&tap));
+    let mirror = by("maria304-mirror");
+    assert_eq!(mirror.version.as_deref(), Some("0.1.0+16706dfe.dirty"));
+    assert_eq!(mirror.state, "stale");
+    assert!(companions::is_problem(&mirror), "stale like the mirror");
+    let wm = by("webcheck-mirror");
+    assert_eq!(wm.version.as_deref(), Some(&long[..64]));
+    assert!(companions::is_problem(&wm));
+    assert!(!companions::is_problem(&by("webcheck-tee")), "only the tee");
+}

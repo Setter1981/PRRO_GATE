@@ -101,7 +101,7 @@ An `updated_at` in the future (clock set back) counts as fresh.
 |---|---|---|
 | `schema_version` | integer | `1`. A reader that meets a higher number reports the file as "unsupported schema" and uses nothing from it but its presence. |
 | `component` | string | As in the file name. |
-| `version` | string | The writer's own version (`0.1.0`). |
+| `version` | string | The writer's own version — the package version, and to name the exact build the gateway's way, `+` and the short git commit: `0.1.0+16706dfe` (`.dirty` after it for a build from a changed tree, `+unknown` without git). The gateway relays it unchanged (cut at 64 characters); the collector keeps and shows it as sent. |
 | `pid` | integer | The writing process. |
 | `started_at` | string | When this process's heartbeat began. |
 | `updated_at` | string | When this file was written. |

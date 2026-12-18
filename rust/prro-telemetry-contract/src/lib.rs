@@ -118,11 +118,19 @@ pub struct Period {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Gateway {
-    /// `0.1.0` or `0.1.0+<git sha>`.
+    /// The release version (`0.1.0`) — what versions are ordered, grouped and "fixed in" by.
+    /// (A sender may append `+<git sha>` when its build was given one.)
     pub version: String,
     pub git_sha: Option<String>,
     pub started_at: String,
     pub uptime_s: u64,
+    /// The exact build — see [`Pulse::build`]. Absent from older senders.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build: Option<String>,
+    /// The target triple the program was built for — see [`Pulse::target`]. Absent from
+    /// older senders.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
 }
 
 /// This PC. Every field `null` when it could not be read.
@@ -313,6 +321,8 @@ pub struct LogError {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Companion {
     pub component: String,
+    /// The heartbeat's `version` as written (at most 64 characters) — a companion names its
+    /// exact build there the gateway's way, `0.1.0+<short git commit>`.
     pub version: Option<String>,
     pub pid: Option<u32>,
     pub started_at: Option<String>,
@@ -405,7 +415,11 @@ pub struct Pulse {
     pub install_id: String,
     /// Grows by one per pulse of this process run (restarts at 1).
     pub seq: u64,
+    /// When the pulse was made (RFC 3339, UTC, whole seconds). A pulse is sent at once and
+    /// never queued, so the collector's receive time minus this is the PC clock's difference
+    /// from the collector's plus the pulse's travel time.
     pub sent_at: String,
+    /// The release version (`0.1.0`) — see [`Gateway::version`].
     pub version: String,
     pub uptime_s: u64,
     pub registers_total: u32,
@@ -417,6 +431,17 @@ pub struct Pulse {
     /// without a `stopping` one has died (or its PC lost power / network).
     #[serde(default)]
     pub event: Option<PulseEvent>,
+    /// The exact build: `<version>+<short git commit>`, with `.dirty` appended when the
+    /// source tree had uncommitted changes, `<version>+unknown` when the build had no git
+    /// checkout (`0.1.0+16706dfe`). Two programs with the same `version` and a different
+    /// `build` are different programs. Absent from older senders.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build: Option<String>,
+    /// The target triple the program was built for (`x86_64-pc-windows-msvc`,
+    /// `i686-win7-windows-gnu`) — which of the builds runs on this PC. Absent from older
+    /// senders.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
 }
 
 /// What a pulse marks.
@@ -539,9 +564,55 @@ mod tests {
             registers_stopped: 0,
             consent_level: 1,
             event: Some(PulseEvent::Start),
+            build: None,
+            target: None,
         };
         let text = serde_json::to_string(&pulse).unwrap();
         assert!(text.contains("\"schema_version\":1"));
         assert!(text.contains("\"event\":\"start\""));
+    }
+
+    /// `build` and `target` are additive: an older sender's envelope reads with them absent, a
+    /// newer one carries them, and a sender that has none sends no key.
+    #[test]
+    fn build_and_target_are_optional_and_travel_as_sent() {
+        let old: Pulse = serde_json::from_str(
+            r#"{"schema_version":1,"install_id":"ab","seq":1,"sent_at":"t","version":"0.1.0",
+                "uptime_s":1,"registers_total":2,"registers_stopped":0,"consent_level":1}"#,
+        )
+        .unwrap();
+        assert_eq!((old.build, old.target), (None, None));
+        let new: Pulse = serde_json::from_str(
+            r#"{"schema_version":1,"install_id":"ab","seq":1,"sent_at":"t","version":"0.1.0",
+                "uptime_s":1,"registers_total":2,"registers_stopped":0,"consent_level":1,
+                "build":"0.1.0+16706dfe.dirty","target":"i686-win7-windows-gnu"}"#,
+        )
+        .unwrap();
+        assert_eq!(new.build.as_deref(), Some("0.1.0+16706dfe.dirty"));
+        assert_eq!(new.target.as_deref(), Some("i686-win7-windows-gnu"));
+        let text = serde_json::to_string(&Pulse {
+            build: None,
+            target: None,
+            ..new.clone()
+        })
+        .unwrap();
+        assert!(!text.contains("build") && !text.contains("target"), "{text}");
+        assert_eq!(
+            serde_json::from_str::<Pulse>(&serde_json::to_string(&new).unwrap()).unwrap(),
+            new
+        );
+
+        let gw: Gateway = serde_json::from_str(
+            r#"{"version":"0.1.0","git_sha":null,"started_at":"s","uptime_s":1}"#,
+        )
+        .unwrap();
+        assert_eq!((gw.build, gw.target), (None, None));
+        let gw: Gateway = serde_json::from_str(
+            r#"{"version":"0.1.0","git_sha":null,"started_at":"s","uptime_s":1,
+                "build":"0.1.0+unknown","target":"x86_64-pc-windows-msvc"}"#,
+        )
+        .unwrap();
+        assert_eq!(gw.build.as_deref(), Some("0.1.0+unknown"));
+        assert_eq!(gw.target.as_deref(), Some("x86_64-pc-windows-msvc"));
     }
 }

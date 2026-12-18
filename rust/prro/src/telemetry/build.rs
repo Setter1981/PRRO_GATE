@@ -439,6 +439,8 @@ pub async fn build(pool: &SqlitePool, i: Inputs<'_>) -> anyhow::Result<Built> {
             git_sha: crate::problems::git_sha().map(str::to_string),
             started_at: rfc3339(h.started_at),
             uptime_s: u64::try_from((i.now - h.started_at).num_seconds()).unwrap_or(0),
+            build: Some(super::BUILD.to_string()),
+            target: Some(super::TARGET.to_string()),
         },
         host: sysinfo::host(&h.db_path, level2),
         process,

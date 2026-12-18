@@ -126,33 +126,40 @@ pub async fn apply_pulse(
         .execute(&mut *conn)
         .await?;
     }
-    // Alive again: a new silence is a new episode.
+    // Alive again: a new silence is a new episode. The build and target are the running
+    // program's: NULL from a gateway that does not name them.
     sqlx::query(
-        "UPDATE installations SET last_seen_at = ?, current_version = ?, consent_level = ?, \
-         silent_alerted_at = NULL WHERE install_id = ?",
+        "UPDATE installations SET last_seen_at = ?, current_version = ?, current_build = ?, \
+         build_target = ?, consent_level = ?, silent_alerted_at = NULL WHERE install_id = ?",
     )
     .bind(ts(now))
     .bind(truncate(&pulse.version, 64))
+    .bind(pulse.build.as_deref().map(|b| truncate(b, 64)))
+    .bind(pulse.target.as_deref().map(|t| truncate(t, 64)))
     .bind(i64::from(pulse.consent_level))
     .bind(id)
     .execute(&mut *conn)
     .await?;
-    version_seen(conn, id, &pulse.version, now).await
+    version_seen(conn, id, &pulse.version, pulse.build.as_deref(), now).await
 }
 
+/// One history row per (version, build): a new build of the same version is a new entry
+/// (`''` — the sender named no build).
 async fn version_seen(
     conn: &mut SqliteConnection,
     id: &str,
     version: &str,
+    build: Option<&str>,
     now: DateTime<Utc>,
 ) -> sqlx::Result<()> {
     sqlx::query(
-        "INSERT INTO installation_versions (install_id, version, first_seen_at, last_seen_at) \
-         VALUES (?, ?, ?, ?) ON CONFLICT(install_id, version) DO UPDATE SET \
-         last_seen_at = excluded.last_seen_at",
+        "INSERT INTO installation_versions (install_id, version, build, first_seen_at, \
+         last_seen_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(install_id, version, build) \
+         DO UPDATE SET last_seen_at = excluded.last_seen_at",
     )
     .bind(id)
     .bind(truncate(version, 64))
+    .bind(build.map(|b| truncate(b, 64)).unwrap_or(""))
     .bind(ts(now))
     .bind(ts(now))
     .execute(&mut *conn)
@@ -234,15 +241,18 @@ pub async fn apply_report(
     .bind(id)
     .execute(&mut *conn)
     .await?;
-    version_seen(conn, id, version, now).await?;
+    version_seen(conn, id, version, r.gateway.build.as_deref(), now).await?;
 
     // The installation's latest picture — only from its newest report (late ones only count).
     if latest {
         sqlx::query(
-            "UPDATE installations SET current_version = ?, consent_level = ?, host_json = ?, \
-             process_json = ?, clock_skew_ms = ? WHERE install_id = ?",
+            "UPDATE installations SET current_version = ?, current_build = ?, build_target = ?, \
+             consent_level = ?, host_json = ?, process_json = ?, clock_skew_ms = ? \
+             WHERE install_id = ?",
         )
         .bind(version)
+        .bind(r.gateway.build.as_deref().map(|b| truncate(b, 64)))
+        .bind(r.gateway.target.as_deref().map(|t| truncate(t, 64)))
         .bind(i64::from(r.consent_level))
         .bind(serde_json::to_string(&r.host).unwrap_or_default())
         .bind(serde_json::to_string(&r.process).unwrap_or_default())

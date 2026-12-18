@@ -72,3 +72,22 @@ level-1 report is ~3.2 KB and adds ~2.6 KB to the database; at 96 reports a day 
 Backup: `sqlite3 /var/lib/prro-collector/collector.sqlite ".backup /path/backup.sqlite"` (online,
 consistent). Export for analysis: `prro-collector export --config … --out dump.json`.
 Health: `GET /collector/health` → `ok`.
+
+## 5. Upgrading a running collector
+
+The schema changes only by additive migrations (`migrations/000N_*.sql`), applied by the new
+binary at its start, in place, in one transaction each; existing rows stay.
+
+```sh
+sudo -u prro-collector sqlite3 /var/lib/prro-collector/collector.sqlite ".backup /var/lib/prro-collector/before-upgrade.sqlite"
+cargo build -p prro-collector --release --locked && install -m 0755 target/release/prro-collector /usr/local/bin/
+systemctl restart prro-collector && journalctl -u prro-collector -n 20   # "listening", no migration error
+```
+
+Gateways keep their reports queued while it restarts; a pulse missed meanwhile is only a gap.
+Going back to an older binary after a migration has run: it refuses the newer database
+(an applied migration it does not know) — restore the backup made above.
+
+- `0002_build_identity` — `installations.current_build`, `installations.build_target`; the
+  version history (`installation_versions`) is rebuilt with a `build` column (one row per
+  version and build; rows from before keep `build = ''`).
