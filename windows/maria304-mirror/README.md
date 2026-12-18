@@ -187,6 +187,18 @@ and resuming; `translate`; the HTTP client against a local server; the command l
 The requests themselves are pinned in `rust/maria304_driver/tests/golden/canonical/` and read by
 the gateway's own request types and converter (`rust/prro/tests/ingress_dto_parity.rs`).
 
+Heartbeat (2026-12-18, Linux, on the build server): 6 tests — the counters and the divergence
+entries of a pass (a match, a refusal, other sums, a period report, an ignored frame), the file's
+shape and build identity; invented tax number, cashier name, goods, card number and an unhidden
+login password planted in the spool, the mappings and the gateway's own code and message, none of
+them in the file while the message's amount is; codes past 20 per family counted as `other`, at
+most 64 counters; the backlog of a live spool, of a finished one and of a connection cut in a
+frame; a run stopped by the gateway (`gateway_unreachable`, retries, what is left); the program
+itself stopped by a register not called a test one (`not_test_register`, `stopped: 1`). Thirteen
+mutations of the code each turned a test red. The Windows build (`x86_64-pc-windows-gnu`, and the
+old-Windows `i686-win7-windows-gnu` one) compiles; it has not run on Windows (`ver`, the rename
+over a file the gateway reads).
+
 **Not verified** — has never run:
 
 - against a real Maria-304 recording. Every frame here is written from the parser's layout
