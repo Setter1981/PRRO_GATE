@@ -558,7 +558,10 @@ mod tests {
         ]))
         .expect("parses");
         let config = tap_config(&options).expect("a config");
-        assert_eq!(config.heartbeat_dir.as_deref(), Some(Path::new("companions")));
+        assert_eq!(
+            config.heartbeat_dir.as_deref(),
+            Some(Path::new("companions"))
+        );
         // Absolute, with spaces (as under %ProgramFiles% / %ProgramData%): each stays ONE
         // argument — the service manager's crate quotes it.
         let spool = Path::new("/Program Data/Prro Maria304 Tap/spool");
@@ -580,8 +583,10 @@ mod tests {
         // Without the option the service has none.
         let plain = service_arguments("PrroMaria304Tap", &config, spool, None);
         assert!(!plain.iter().any(|argument| argument == "--heartbeat-dir"));
-        let again = tap_config(&parse(&strings(&["--device", "10.0.0.5:9100", "--spool", "s"])).expect("parses"))
-            .expect("a config");
+        let again = tap_config(
+            &parse(&strings(&["--device", "10.0.0.5:9100", "--spool", "s"])).expect("parses"),
+        )
+        .expect("a config");
         assert_eq!(again.heartbeat_dir, None);
     }
 }

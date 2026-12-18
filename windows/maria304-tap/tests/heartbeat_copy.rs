@@ -12,7 +12,12 @@ use common::*;
 use maria304_tap::heartbeat::FILE_NAME;
 use maria304_tap::tap::{Config, Hooks, Tap};
 
-fn tap_with_copy(device: &str, spool: &Path, copy: &Path, hooks: Hooks) -> (Tap, std::net::SocketAddr) {
+fn tap_with_copy(
+    device: &str,
+    spool: &Path,
+    copy: &Path,
+    hooks: Hooks,
+) -> (Tap, std::net::SocketAddr) {
     let mut config: Config = config(device, spool, hooks);
     config.heartbeat_dir = Some(copy.to_path_buf());
     let tap = Tap::start(config).expect("start the tap");
@@ -130,7 +135,10 @@ fn a_companions_folder_that_cannot_be_written_changes_nothing_else() {
         assert_eq!(stats.bytes_c2d, 60);
         assert_eq!(stats.bytes_d2c, 40);
         assert_eq!(stats.records_dropped, 0);
-        assert_eq!(stats.heartbeat_writes_failed, 0, "the first copy is unaffected");
+        assert_eq!(
+            stats.heartbeat_writes_failed, 0,
+            "the first copy is unaffected"
+        );
         let report = tap.stop();
         assert!(
             report.session_closed && report.accept_ended && report.spool_flushed,
@@ -138,7 +146,10 @@ fn a_companions_folder_that_cannot_be_written_changes_nothing_else() {
         );
 
         let beat = heartbeat(spool.path()).unwrap();
-        assert_eq!(beat["counters"]["stopped"], 1, "the last beat reached the spool folder");
+        assert_eq!(
+            beat["counters"]["stopped"], 1,
+            "the last beat reached the spool folder"
+        );
         assert_eq!(beat["counters"]["connections"], 1);
         // Recorded once for the run of failures, counted every time.
         let copy_errors: Vec<&serde_json::Value> = beat["last_errors"]
