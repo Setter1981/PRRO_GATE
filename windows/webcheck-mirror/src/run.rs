@@ -312,6 +312,14 @@ impl<G: Gateway> Runner<'_, G> {
     ) -> Result<(), Stop> {
         // The shift bookkeeping must not move if the call turns out to be unsendable now.
         let before = session.clone();
+        // A gateway's message goes into the heartbeat with `full` only — without the names,
+        // cashiers, registers and goods of the calls read so far (a sale's refusal may name the
+        // cashier that only the shift open carried).
+        self.beat(|h| {
+            if h.detail() == Detail::Full {
+                h.keep_out(call_words(call));
+            }
+        });
         let verb = add_in_equivalent(call)
             .map_or_else(|| call.verb.clone(), |e| format!("{} (add-in)", e.verb));
         let mut record = json!({"ts": call.ts, "pid": call.pid, "n": call.n, "verb": verb});
@@ -325,7 +333,11 @@ impl<G: Gateway> Runner<'_, G> {
                 counts.not_mirrored += 1;
                 self.beat(|h| {
                     h.add(counter::NOT_MIRRORED, 1);
-                    h.add(&format!("{}{code}", counter::NOT_MIRRORED_BY_CODE), 1);
+                    h.count_by(
+                        counter::NOT_MIRRORED_BY_CODE,
+                        code_name(Some(code)),
+                        counter::BY_CODE_KEPT,
+                    );
                     if call.accepted() && TRANSLATION_GAP_CODES.contains(&code) {
                         h.error(
                             kind::TRANSLATION_GAP,
@@ -390,6 +402,9 @@ impl<G: Gateway> Runner<'_, G> {
                         },
                         1,
                     );
+                    if result == "diverged" {
+                        report_divergence(h, call, &verb, &sent, &steps);
+                    }
                 });
                 record["result"] = json!(result);
                 record["webcheck_accepted"] = json!(call.accepted());
@@ -437,17 +452,23 @@ impl<G: Gateway> Runner<'_, G> {
                     if (500..=599).contains(&reply.status) {
                         self.beat(|h| {
                             h.add(counter::GATEWAY_5XX, 1);
-                            h.error(
-                                kind::GATEWAY_5XX,
-                                &format!(
-                                    "HTTP {} to {} {}: {}: {}",
-                                    reply.status,
-                                    command["command_type"].as_str().unwrap_or("?"),
-                                    command["idempotency_key"].as_str().unwrap_or("?"),
-                                    reply.body["error_code"].as_str().unwrap_or("-"),
-                                    reply.body["error_message"].as_str().unwrap_or("-"),
-                                ),
+                            let mut text = format!(
+                                "HTTP {} to {} {}: {}",
+                                reply.status,
+                                command["command_type"].as_str().unwrap_or("?"),
+                                command["idempotency_key"].as_str().unwrap_or("?"),
+                                reply.body["error_code"].as_str().unwrap_or("-"),
                             );
+                            // The gateway's message only with `full`, and without what could
+                            // name a person, a register or goods.
+                            if h.detail() == Detail::Full {
+                                let message = reply.body["error_message"].as_str().unwrap_or("-");
+                                let mut words = h.kept_out();
+                                words.extend(command_words(command));
+                                text.push_str(": ");
+                                text.push_str(&scrubbed(message, &words));
+                            }
+                            h.error(kind::GATEWAY_5XX, &text);
                         });
                     }
                     return Ok(Some(step_record(command, &reply)));
@@ -515,6 +536,177 @@ fn step_record(command: &Value, reply: &Reply) -> Value {
         }
     }
     record
+}
+
+/// A code as a counter name: itself when it is a safe name (`A-Z 0-9 _`, at most 48),
+/// [`counter::NO_CODE`] when there is none, [`counter::OTHER`] otherwise — never dropped.
+pub fn code_name(code: Option<&str>) -> &str {
+    match code.map(str::trim) {
+        None | Some("") => counter::NO_CODE,
+        Some(code) if is_safe_code(code) => code,
+        Some(_) => counter::OTHER,
+    }
+}
+
+fn is_safe_code(code: &str) -> bool {
+    code.len() <= 48
+        && code
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+}
+
+/// A call WebCheck accepted and the gateway refused: counted by the gateway's code and by the
+/// verb, and an entry `diverged` — the call and its key (as in the journal), what WebCheck
+/// answered, the gateway's first refused step: HTTP status, code, document state, and its
+/// message with `--heartbeat-detail full` only (with what could name a person, a register or
+/// goods taken out of it).
+fn report_divergence(h: &Heartbeat, call: &SpoolCall, verb: &str, sent: &[Value], steps: &[Step]) {
+    let refused = sent
+        .iter()
+        .enumerate()
+        .find(|(_, step)| step["ok"] != json!(true));
+    let code = refused.and_then(|(_, step)| step["error_code"].as_str());
+    h.count_by(
+        counter::DIVERGED_BY_CODE,
+        code_name(code),
+        counter::BY_CODE_KEPT,
+    );
+    let webcheck_verb = verb.strip_suffix(" (add-in)").unwrap_or(verb);
+    let verb_name = if !webcheck_verb.is_empty()
+        && webcheck_verb.len() <= 32
+        && webcheck_verb.bytes().all(|b| b.is_ascii_alphabetic())
+    {
+        webcheck_verb
+    } else {
+        counter::OTHER
+    };
+    h.count_by(counter::DIVERGED_BY_VERB, verb_name, counter::BY_VERB_KEPT);
+
+    let webcheck = if call.accepted() {
+        "accepted"
+    } else {
+        "refused"
+    };
+    let mut text = format!(
+        "{verb} wcmirror:{}: WebCheck {webcheck}; the gateway",
+        call.identity()
+    );
+    let Some((at, step)) = refused else {
+        text.push_str(" accepted every step");
+        h.error(kind::DIVERGED, &text);
+        return;
+    };
+    let shown = |value: &Value| {
+        value
+            .as_str()
+            .filter(|v| is_safe_code(v))
+            .unwrap_or("?")
+            .to_owned()
+    };
+    text.push_str(&format!(
+        " refused {} (step {} of {}): HTTP {} {}",
+        shown(&step["command_type"]),
+        at + 1,
+        sent.len(),
+        step["http"].as_u64().unwrap_or(0),
+        match code {
+            None => counter::NO_CODE.to_owned(),
+            Some(code) => shown(&json!(code)),
+        },
+    ));
+    if !step["document_state"].is_null() {
+        text.push_str(&format!(", document {}", shown(&step["document_state"])));
+    }
+    if h.detail() == Detail::Full {
+        if let Some(message) = step["error_message"].as_str() {
+            let mut words = h.kept_out();
+            words.extend(call_words(call));
+            for step in steps {
+                match step {
+                    Step::Post(command) => words.extend(command_words(command)),
+                    Step::ServiceOutAllCash {
+                        fiscal_number,
+                        cashier_id,
+                        ..
+                    } => words.extend([fiscal_number.clone(), cashier_id.clone()]),
+                }
+            }
+            text.push_str(": ");
+            text.push_str(&scrubbed(message, &words));
+        }
+    }
+    h.error(kind::DIVERGED, &text);
+}
+
+/// What in a command could name a person, a register or goods: its register, its cashier, its
+/// goods' names.
+fn command_words(command: &Value) -> Vec<String> {
+    let mut words: Vec<String> = [&command["fiscal_number"], &command["cashier_id"]]
+        .iter()
+        .filter_map(|v| v.as_str().map(str::to_owned))
+        .collect();
+    if let Some(goods) = command["payload"]["goods"].as_array() {
+        words.extend(
+            goods
+                .iter()
+                .filter_map(|good| good["name"].as_str().map(str::to_owned)),
+        );
+    }
+    words
+}
+
+/// The same in a recorded call's XML (arguments, and the add-in's parameters after the call):
+/// names, cashiers, registers.
+fn call_words(call: &SpoolCall) -> Vec<String> {
+    let mut words = Vec::new();
+    let texts = call.args.iter().chain(call.out.iter().flatten()).flatten();
+    for text in texts {
+        let cleaned = crate::translate::clean_xml(text);
+        let Ok(doc) = roxmltree::Document::parse(&cleaned) else {
+            continue;
+        };
+        for node in doc.descendants().filter(roxmltree::Node::is_element) {
+            for attribute in node.attributes() {
+                if matches!(
+                    attribute.name().to_ascii_lowercase().as_str(),
+                    "name" | "operatorname" | "cashiername" | "operatorid" | "cashiervatin" | "fn"
+                ) {
+                    words.push(attribute.value().trim().to_owned());
+                }
+            }
+        }
+    }
+    words
+}
+
+/// `message` with every one of `words` (of three characters or more) and every run of eight
+/// or more digits — a tax number, a register, a card — replaced by `…`. Sums stay.
+fn scrubbed(message: &str, words: &[String]) -> String {
+    let mut words: Vec<&str> = words
+        .iter()
+        .map(|w| w.trim())
+        .filter(|w| w.chars().count() >= 3)
+        .collect();
+    // The longest first: a name that holds another is taken out whole.
+    words.sort_by_key(|w| std::cmp::Reverse(w.chars().count()));
+    let mut text = message.to_owned();
+    for word in words {
+        text = text.replace(word, "…");
+    }
+    let mut out = String::new();
+    let mut digits = String::new();
+    for c in text.chars().chain(std::iter::once('\0')) {
+        if c.is_ascii_digit() {
+            digits.push(c);
+            continue;
+        }
+        out.push_str(if digits.len() >= 8 { "…" } else { &digits });
+        digits.clear();
+        if c != '\0' {
+            out.push(c);
+        }
+    }
+    out
 }
 
 fn load_state(path: &Path) -> Result<State, Stop> {

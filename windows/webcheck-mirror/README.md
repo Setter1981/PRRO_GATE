@@ -190,12 +190,21 @@ behind the tee); `state_writes_failed`, `journal_writes_failed`, `heartbeat_writ
 the process's own, from `started_at`: a restart starts them over (the gateway sees a new `pid`
 / `started_at`); a shift compared before a restart is not compared, nor counted, again.
 
+Why a call diverged or was not mirrored, by counter: `not_mirrored.<CODE>` (the translator's
+code), `diverged.<CODE>` (the gateway's error code of the refused step, e.g.
+`diverged.DPS_UNREACHABLE`; `diverged.no_code` when it gave none) and `diverged_verb.<Verb>`
+(the WebCheck call, `FiscalReceipt`, `ReportZ`, … — through the add-in too). A code that is not a
+safe name (`A-Z 0-9 _`, at most 48) is counted as `<family>.other`, never dropped; so is every
+new code once a family holds 10 names (8 for the verbs). A heartbeat so has at most 52
+counters — the gateway forwards the first 64 by name.
+
 Error kinds (a fixed set):
 
 | Kind | When |
 |---|---|
 | `gateway_unreachable` | The gateway did not answer a command after every retry — the run stopped there. |
-| `gateway_5xx` | The gateway answered HTTP 5xx; journalled as a divergence, the run goes on. |
+| `gateway_5xx` | The gateway answered HTTP 5xx; journalled as a divergence, the run goes on. The text: status, command, key, code, and the gateway's message with `--heartbeat-detail full` only. |
+| `diverged` | A call WebCheck accepted that the gateway refused, one entry per call: `<Verb> wcmirror:<ts>:<pid>:<n>: WebCheck accepted; the gateway refused <COMMAND> (step i of n): HTTP <status> <CODE>, document <STATE>` and, with `--heartbeat-detail full` only, `: <the gateway's message>` (it may hold sums). A refusal with HTTP 5xx is also a `gateway_5xx`. |
 | `spool_unreadable_line` | A complete spool line that is not a valid spool line — skipped. |
 | `spool_newer_format` | A spool line of a newer format — the run stopped there. |
 | `spool_read_failed` | The spool folder or a spool file could not be read. |
@@ -209,7 +218,11 @@ Error kinds (a fixed set):
 | `reconcile_failed` | A shift could not be compared now (the gateway did not answer the Z query, a file could not be read or written); tried again in 5 minutes. Names what failed, no value. |
 
 An error's `text` can carry call identities and file paths; the gateway forwards it only under
-the operator's extended-diagnostics consent. `rss_bytes` is `null` on Windows: reading it needs a
+the operator's extended-diagnostics consent. The gateway's messages (`full` only) are taken in
+without what could name a person, a register or goods: every name, cashier, register and good
+the mirror has read in this process (from the calls' XML and the commands it sent) and every run
+of eight or more digits is replaced by `…`; sums stay. A person named in another form than the
+recording's (another case, initials) would not be recognised. `rss_bytes` is `null` on Windows: reading it needs a
 system call this crate cannot make without `unsafe`, which it forbids (the one exception is the
 block the service manager's library generates, in `src/service_windows.rs`).
 
@@ -499,3 +512,19 @@ server):
   lines that do not fit dropped silently; `run --follow` not reconciling.
 - **Not verified:** on Windows (CI runs these tests there); against a real gateway's reprint
   route and a real recording; hours of `--follow`.
+
+Why a call diverged, in the heartbeat (2026-12-18, Linux, on the build server):
+
+- 2 tests (`tests/diverged.rs`) and the heartbeat test of `tests/run.rs` (which now also
+  expects the per-reason counters and the `diverged` entry of its HTTP 500 sale): a day whose
+  cash sale the gateway refuses 503 `DPS_UNREACHABLE` with a message naming the register, the
+  cashier by name and tax number, the owner's tax number and the goods, a card sale refused with
+  a code that is not a safe name, a Z refused without a code — for each detail: the counters by
+  code (`.other`, `.no_code` included) and by call, one `diverged` entry per call with its key,
+  the message with `full` only and then with all of those taken out and the sum kept, none of
+  them anywhere in the heartbeat in any detail; the cap: past 10 codes `.other`, a name held
+  before the cap still itself, the fallbacks taking no place.
+- Teeth seen: no entry for a diverged call; the verb not counted; the message in every mode;
+  the known names, or the long numbers, left in the message; the cashier's name of the shift
+  open forgotten by the sale; no cap; an unsafe code used as a counter name.
+- **Not verified:** a real gateway's refusal texts; on Windows (CI runs these tests there).

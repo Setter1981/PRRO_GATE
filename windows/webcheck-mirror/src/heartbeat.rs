@@ -10,7 +10,7 @@
 //! A heartbeat that cannot be written never stops the mirror: the failure is counted
 //! (`heartbeat_writes_failed`) and the next write tries again.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Mutex, MutexGuard, PoisonError, TryLockError};
@@ -26,6 +26,8 @@ pub const COMPONENT: &str = "webcheck-mirror";
 pub const ERRORS_KEPT: usize = 20;
 /// An error's text is cut to this many characters.
 pub const TEXT_MAX_CHARS: usize = 500;
+/// How many private words ([`Heartbeat::keep_out`]) are remembered.
+pub const PRIVATE_KEPT: usize = 2000;
 /// How often the file is rewritten while the mirror runs — half the contract's 60 s, so one
 /// late write is not yet a missed one.
 pub const EVERY: Duration = Duration::from_secs(30);
@@ -53,6 +55,10 @@ pub mod kind {
     pub const TRANSLATION_GAP: &str = "translation_gap";
     /// The mirror panicked; the text says where.
     pub const PANIC: &str = "panic";
+    /// A call WebCheck accepted that the gateway refused (journalled `diverged`): the call and
+    /// its key, what WebCheck answered, and the gateway's refused step — HTTP status, error code,
+    /// document state, and its message with `--heartbeat-detail full` only.
+    pub const DIVERGED: &str = "diverged";
     /// A shift the mirror compared by itself differs from WebCheck's Z. The text: its times and
     /// the differing lines — by name (`--heartbeat-detail names`), or with both sides' values and
     /// the difference and where WebCheck's figures came from (`full`). None with `off`.
@@ -66,7 +72,7 @@ pub mod kind {
     pub const RECONCILE_FAILED: &str = "reconcile_failed";
 
     /// Every kind above.
-    pub const ALL: [&str; 13] = [
+    pub const ALL: [&str; 14] = [
         GATEWAY_UNREACHABLE,
         GATEWAY_5XX,
         SPOOL_UNREADABLE_LINE,
@@ -77,6 +83,7 @@ pub mod kind {
         JOURNAL_WRITE_FAILED,
         TRANSLATION_GAP,
         PANIC,
+        DIVERGED,
         Z_DIFFERS,
         Z_NOT_COMPARED,
         RECONCILE_FAILED,
@@ -109,6 +116,23 @@ pub mod counter {
     pub const NOT_MIRRORED: &str = "not_mirrored";
     /// `not_mirrored.<CODE>`: the same, by the translator's code.
     pub const NOT_MIRRORED_BY_CODE: &str = "not_mirrored.";
+    /// `diverged.<CODE>`: `diverged` by the gateway's error code of the refused step;
+    /// `diverged.no_code` — it gave none.
+    pub const DIVERGED_BY_CODE: &str = "diverged.";
+    /// `diverged_verb.<Verb>`: `diverged` by the WebCheck call (`FiscalReceipt`, `ReportZ`, …;
+    /// through the add-in too).
+    pub const DIVERGED_BY_VERB: &str = "diverged_verb.";
+    /// How many distinct names one family by code (`not_mirrored.`, `diverged.`) holds; a further
+    /// code — or one that is not a safe name — is counted as `<family>other`. With the fixed
+    /// counters (at most 19), two code families (10 + `other` + `no_code` each) and the verbs
+    /// (8 + `other`), a heartbeat has at most 52 counters: the gateway forwards the first 64.
+    pub const BY_CODE_KEPT: usize = 10;
+    /// The same for `diverged_verb.` (WebCheck has six fiscal calls).
+    pub const BY_VERB_KEPT: usize = 8;
+    /// The bucket past the cap, and for a name that is not safe.
+    pub const OTHER: &str = "other";
+    /// A refusal without an error code.
+    pub const NO_CODE: &str = "no_code";
     /// Recorded calls that make no fiscal document.
     pub const IGNORED: &str = "ignored";
     /// Complete spool lines that are not valid spool lines.
@@ -277,6 +301,10 @@ struct Shared {
     started_at: String,
     host: Host,
     detail: Detail,
+    /// Names, cashiers, registers and goods the mirror has read (at most [`PRIVATE_KEPT`]):
+    /// taken out of the gateway's messages before they go into a text. Never held together
+    /// with another lock.
+    private: Mutex<BTreeSet<String>>,
     /// Counters and errors.
     inner: Mutex<Inner>,
     /// Held while the file is written, so two writers never share the temporary file. Always
@@ -328,6 +356,7 @@ impl Heartbeat {
                 started_at: rfc3339_utc(SystemTime::now()),
                 host: Host::gather(),
                 detail,
+                private: Mutex::new(BTreeSet::new()),
                 inner: Mutex::new(Inner {
                     counters,
                     errors: VecDeque::new(),
@@ -347,6 +376,34 @@ impl Heartbeat {
         self.shared.detail
     }
 
+    /// Remember `words` (a name, a cashier, a register, goods the mirror read) so that no
+    /// message of the gateway's carries them into a text; ones shorter than three characters are
+    /// not kept, nor any past [`PRIVATE_KEPT`].
+    pub fn keep_out(&self, words: impl IntoIterator<Item = String>) {
+        let mut private = self
+            .shared
+            .private
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        for word in words {
+            let word = word.trim();
+            if word.chars().count() >= 3 && private.len() < PRIVATE_KEPT {
+                private.insert(word.to_owned());
+            }
+        }
+    }
+
+    /// What [`Self::keep_out`] remembered.
+    pub fn kept_out(&self) -> Vec<String> {
+        self.shared
+            .private
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .cloned()
+            .collect()
+    }
+
     fn inner(&self) -> MutexGuard<'_, Inner> {
         self.shared
             .inner
@@ -359,6 +416,30 @@ impl Heartbeat {
         let mut inner = self.inner();
         let value = inner.counters.entry(name.to_owned()).or_default();
         *value = value.saturating_add(by);
+    }
+
+    /// Add 1 to `<family><name>`, a counter by reason: once `kept` distinct names (other than
+    /// [`counter::OTHER`] and [`counter::NO_CODE`]) are held under `family`, a new name is
+    /// counted as `<family>other` — the gateway forwards 64 counters.
+    pub fn count_by(&self, family: &str, name: &str, kept: usize) {
+        let mut inner = self.inner();
+        let wanted = format!("{family}{name}");
+        let fallback = |key: &str| {
+            key.strip_prefix(family)
+                .is_some_and(|rest| rest == counter::OTHER || rest == counter::NO_CODE)
+        };
+        let held = inner
+            .counters
+            .keys()
+            .filter(|key| key.starts_with(family) && !fallback(key))
+            .count();
+        let key = if inner.counters.contains_key(&wanted) || fallback(&wanted) || held < kept {
+            wanted
+        } else {
+            format!("{family}{}", counter::OTHER)
+        };
+        let value = inner.counters.entry(key).or_default();
+        *value = value.saturating_add(1);
     }
 
     /// Set a counter that is a current value, not a count.
