@@ -22,21 +22,25 @@
 //!
 //! The gateway's refusal of an operation the device accepted is not an error of the run — it is
 //! what the run exists to find, and goes to the journal as a divergence.
+//!
+//! With a heartbeat (`--heartbeat-dir`) the run also counts what it does there and records why
+//! it stopped and every divergence (`crate::heartbeat`); without one nothing of that is done.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use maria304_driver::bridge::dto::CommandType;
+use maria304_driver::bridge::dto::{CanonicalCommand, CommandType};
 use maria304_driver::protocol::{Command, CompBuilder};
 use maria304_driver::session::canonical::{self, Envelope, Maps, Mirrored, Refusal, Translation};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::frames;
+use crate::frames::{self, WireFrame};
+use crate::heartbeat::{clean_gateway_message, counter, kind, Heartbeat};
 use crate::ops::{self, Op, OpKind};
-use crate::spool::{self, Connection, SpoolError};
+use crate::spool::{self, Connection, Dir, SpoolError};
 
 /// The ingress source the mirror posts under (`POST /v1/ingress/<source>`). The gateway uses it
 /// as a label only (audit and trace lines; it is never stored or routed on) and accepts only
@@ -474,6 +478,226 @@ enum Verdict {
     NotMirrored(String),
 }
 
+/// How far the mirror is behind the tap, in complete spool lines (reads) not dealt with — the
+/// heartbeat's `spool_lines_pending`.
+struct Backlog {
+    connections: Vec<ConnectionBacklog>,
+    pending: Vec<u64>,
+}
+
+/// One connection's part of the backlog.
+struct ConnectionBacklog {
+    /// `[k]`: the highest read number among the frames before client frame `k` (those frames,
+    /// the answers to client frame `k - 1` included, are dealt with once `k` client frames
+    /// are); the last entry: among all frames.
+    dealt_up_to: Vec<Option<u64>>,
+    /// The connection's read numbers, ascending.
+    reads: Vec<u64>,
+    closed: bool,
+}
+
+impl ConnectionBacklog {
+    fn new(connection: &Connection, frames: &[WireFrame]) -> Self {
+        let mut dealt_up_to = Vec::new();
+        let mut highest: Option<u64> = None;
+        for frame in frames {
+            if frame.dir == Dir::C2d {
+                dealt_up_to.push(highest);
+            }
+            highest = Some(highest.map_or(frame.n, |h| h.max(frame.n)));
+        }
+        dealt_up_to.push(highest);
+        let mut reads: Vec<u64> = connection.reads.iter().map(|read| read.n).collect();
+        reads.sort_unstable();
+        Self {
+            dealt_up_to,
+            reads,
+            closed: connection.closed,
+        }
+    }
+
+    /// The lines not dealt with when `done` client frames are.
+    fn pending(&self, done: u64) -> u64 {
+        let clients = self.dealt_up_to.len() - 1;
+        let done = usize::try_from(done).unwrap_or(usize::MAX).min(clients);
+        if self.closed && done == clients {
+            return 0;
+        }
+        let dealt = match self.dealt_up_to[done] {
+            Some(n) => self.reads.partition_point(|&read| read <= n),
+            None => 0,
+        };
+        (self.reads.len() - dealt) as u64
+    }
+}
+
+impl Backlog {
+    /// The backlog as `state` leaves it.
+    fn new(connections: &[Connection], assembled: &[Vec<WireFrame>], state: &State) -> Self {
+        let mut backlog = Self {
+            connections: Vec::new(),
+            pending: Vec::new(),
+        };
+        for (connection, frames) in connections.iter().zip(assembled) {
+            let part = ConnectionBacklog::new(connection, frames);
+            let done = state.done.get(&done_key(connection)).copied().unwrap_or(0);
+            backlog.pending.push(part.pending(done));
+            backlog.connections.push(part);
+        }
+        backlog
+    }
+
+    /// Connection `index` has `done` client frames dealt with; the backlog in all.
+    fn update(&mut self, index: usize, done: u64) -> u64 {
+        self.pending[index] = self.connections[index].pending(done);
+        self.pending.iter().sum()
+    }
+
+    fn total(&self) -> u64 {
+        self.pending.iter().sum()
+    }
+}
+
+/// A connection's entry in [`State::done`].
+fn done_key(connection: &Connection) -> String {
+    format!("{}:{}", connection.file, connection.conn)
+}
+
+/// The heartbeat's kind for a stop not recorded where it happened.
+fn stop_kind(stop: &Stop) -> Option<&'static str> {
+    match stop {
+        Stop::GatewayUnreachable { .. } => Some(kind::GATEWAY_UNREACHABLE),
+        Stop::NotTest { .. } => Some(kind::NOT_TEST_REGISTER),
+        Stop::Spool(SpoolError::NewerFormat { .. }) => Some(kind::SPOOL_NEWER_FORMAT),
+        Stop::Spool(SpoolError::Io { .. }) => Some(kind::SPOOL_READ_FAILED),
+        // The state file and the journal: recorded at the call, which knows which it was.
+        Stop::Io { .. } => None,
+    }
+}
+
+/// What the mirror itself knows of an operation that must not reach the heartbeat even when
+/// the gateway's message repeats it: the cashiers (names on the device, ids on the gateway),
+/// the goods (names, codes, stamps, discounts), the card data.
+fn known_values(config: &Config, op: &Op, command: &CanonicalCommand) -> Vec<String> {
+    let mut known: Vec<String> = config
+        .cashiers
+        .iter()
+        .flat_map(|(name, id)| [name.clone(), id.clone()])
+        .collect();
+    known.extend(op.cashier.clone());
+    known.extend(command.cashier_id.clone());
+    let payload = &command.payload;
+    for line in &payload.goods {
+        known.push(line.name.clone());
+        known.extend(line.uktzed.clone());
+        known.extend(line.barcode.clone());
+        known.extend(line.excise_stamps.iter().cloned());
+        known.extend(line.discount.as_ref().map(|d| d.name.clone()));
+    }
+    known.extend(payload.discount.as_ref().map(|d| d.name.clone()));
+    for slip in payload
+        .payments
+        .iter()
+        .filter_map(|p| p.acquirer_slip.as_ref())
+    {
+        known.extend([
+            slip.merchant_id.clone(),
+            slip.terminal_id.clone(),
+            slip.pan.clone(),
+            slip.approval_code.clone(),
+            slip.transaction_code.clone(),
+        ]);
+    }
+    known
+}
+
+/// Why a journalled divergence diverged, as a code: the gateway's error code of the last step
+/// when it refused (`HTTP_<status>` if it gave none), else `SHIFT_DIFFERS` (a Z's shift) or
+/// `SUMS_DIFFER` (a receipt's sums).
+fn divergence_code(record: &Value) -> String {
+    let last = record["steps"]
+        .as_array()
+        .and_then(|steps| steps.last())
+        .cloned()
+        .unwrap_or(Value::Null);
+    if last["ok"] != json!(true) {
+        return last["error_code"]
+            .as_str()
+            .map_or_else(|| format!("HTTP_{}", last["http"]), str::to_owned);
+    }
+    if record["shift"]["differs"]
+        .as_array()
+        .is_some_and(|differs| !differs.is_empty())
+    {
+        "SHIFT_DIFFERS".to_owned()
+    } else {
+        "SUMS_DIFFER".to_owned()
+    }
+}
+
+/// A divergence as an error's text: the operation's key and kind, what the device answered (its
+/// check number and sums), what the gateway answered (status, error code, its message cleaned
+/// of what `known` lists and of long numbers), the sums or the shift figures that differ.
+fn divergence_text(record: &Value, known: &[String]) -> String {
+    let text = |v: &Value| v.as_str().map_or_else(|| "-".to_owned(), str::to_owned);
+    let device = &record["device"];
+    let device = if device.is_object() {
+        format!(
+            "accepted, check {}, sale {}, return {} kop",
+            device["check"], device["sale_kopecks"], device["return_kopecks"]
+        )
+    } else {
+        "accepted".to_owned()
+    };
+    let last = record["steps"]
+        .as_array()
+        .and_then(|steps| steps.last())
+        .cloned()
+        .unwrap_or(Value::Null);
+    let mut gateway = format!(
+        "HTTP {}, {}, {}: {}",
+        last["http"],
+        if last["ok"] == json!(true) {
+            "accepted"
+        } else {
+            "refused"
+        },
+        clean_gateway_message(&text(&last["error_code"]), known),
+        clean_gateway_message(&text(&last["error_message"]), known),
+    );
+    let compare = &record["compare"]["gateway"];
+    if compare.is_object() {
+        gateway.push_str(&format!(
+            ", sale {}, return {} kop",
+            compare["sale_kopecks"], compare["return_kopecks"]
+        ));
+    }
+    let mut out = format!(
+        "{} {}: device {device}; gateway {gateway}",
+        text(&record["idempotency_key"]),
+        text(&record["op"])
+    );
+    if let Some(differs) = record["shift"]["differs"].as_array() {
+        let figures: Vec<String> = differs
+            .iter()
+            .filter_map(Value::as_str)
+            .map(|name| {
+                format!(
+                    "{name} {} / {}",
+                    record["shift"]["device"][name], record["shift"]["gateway"][name]
+                )
+            })
+            .collect();
+        if !figures.is_empty() {
+            out.push_str(&format!(
+                "; shift differs (device / gateway): {}",
+                figures.join(", ")
+            ));
+        }
+    }
+    out
+}
+
 /// One pass over the spool: everything not yet done is translated, sent and journalled.
 pub struct Runner<'a, G: Gateway> {
     pub gateway: &'a mut G,
@@ -483,37 +707,109 @@ pub struct Runner<'a, G: Gateway> {
     pub journal_path: &'a Path,
     /// Registers whose gateway said `"fiscal_mode": "test"` in this process.
     pub verified: &'a mut BTreeSet<String>,
+    /// Where counters and errors are reported, if anywhere (`--heartbeat-dir`).
+    pub heartbeat: Option<&'a Heartbeat>,
 }
 
 impl<G: Gateway> Runner<'_, G> {
+    /// Report to the heartbeat, if there is one.
+    fn beat(&self, report: impl FnOnce(&Heartbeat)) {
+        if let Some(heartbeat) = self.heartbeat {
+            report(heartbeat);
+        }
+    }
+
+    fn load(&self) -> Result<State, Stop> {
+        load_state(self.state_path).inspect_err(|stop| {
+            self.beat(|h| h.error(kind::STATE_READ_FAILED, &stop.to_string()));
+        })
+    }
+
+    fn save(&self, state: &State) -> Result<(), Stop> {
+        save_state(self.state_path, state).inspect_err(|stop| {
+            self.beat(|h| {
+                h.add(counter::STATE_WRITES_FAILED, 1);
+                h.error(kind::STATE_WRITE_FAILED, &stop.to_string());
+            });
+        })
+    }
+
+    fn journal(&self, record: &Value) -> Result<(), Stop> {
+        append_line(self.journal_path, record).inspect_err(|stop| {
+            self.beat(|h| {
+                h.add(counter::JOURNAL_WRITES_FAILED, 1);
+                h.error(kind::JOURNAL_WRITE_FAILED, &stop.to_string());
+            });
+        })
+    }
+
     /// Deal with every operation of `files` not yet done (files in the order given).
     pub fn pass(&mut self, files: &[PathBuf]) -> Result<Counts, Stop> {
+        self.beat(|h| h.add(counter::PASSES, 1));
+        self.pass_over(files).inspect_err(|stop| {
+            if let Some(kind) = stop_kind(stop) {
+                self.beat(|h| h.error(kind, &stop.to_string()));
+            }
+        })
+    }
+
+    fn pass_over(&mut self, files: &[PathBuf]) -> Result<Counts, Stop> {
         let spool = spool::read(files).map_err(Stop::Spool)?;
-        let mut state = load_state(self.state_path)?;
+        let mut state = self.load()?;
         let mut counts = Counts {
             unreadable: spool.unreadable.saturating_sub(state.unreadable_seen),
             ..Counts::default()
         };
         state.unreadable_seen = spool.unreadable;
+        self.beat(|h| h.add(counter::UNREADABLE_LINES, counts.unreadable));
+        let assembled: Vec<Vec<WireFrame>> = spool
+            .connections
+            .iter()
+            .map(|connection| frames::assemble(connection).frames)
+            .collect();
+        // How far behind the tap: only worth working out when someone is told.
+        let mut backlog = self
+            .heartbeat
+            .map(|_| Backlog::new(&spool.connections, &assembled, &state));
+        if let Some(backlog) = &backlog {
+            self.beat(|h| h.set(counter::SPOOL_LINES_PENDING, backlog.total()));
+        }
         // The device's shift per register, rebuilt from the whole recording at every pass.
         let mut shifts: BTreeMap<String, ShiftSums> = BTreeMap::new();
-        for connection in &spool.connections {
-            self.connection(connection, &mut state, &mut shifts, &mut counts)?;
+        for (index, connection) in spool.connections.iter().enumerate() {
+            self.connection(
+                connection,
+                &assembled[index],
+                &mut state,
+                &mut shifts,
+                &mut counts,
+                backlog.as_mut().map(|backlog| (backlog, index)),
+            )?;
         }
-        save_state(self.state_path, &state)?;
+        self.save(&state)?;
         Ok(counts)
+    }
+
+    /// The backlog after connection `index` has `done` client frames dealt with.
+    fn progress(&self, backlog: Option<(&mut Backlog, usize)>, done: u64) {
+        if let Some((backlog, index)) = backlog {
+            let total = backlog.update(index, done);
+            self.beat(|h| h.set(counter::SPOOL_LINES_PENDING, total));
+        }
     }
 
     fn connection(
         &mut self,
         connection: &Connection,
+        frames: &[WireFrame],
         state: &mut State,
         shifts: &mut BTreeMap<String, ShiftSums>,
         counts: &mut Counts,
+        mut backlog: Option<(&mut Backlog, usize)>,
     ) -> Result<(), Stop> {
-        let done_key = format!("{}:{}", connection.file, connection.conn);
+        let done_key = done_key(connection);
         let start = state.done.get(&done_key).copied().unwrap_or(0);
-        let grouped = ops::group(&frames::assemble(connection).frames, connection.closed);
+        let grouped = ops::group(frames, connection.closed);
         let register = connection
             .device
             .as_deref()
@@ -537,21 +833,25 @@ impl<G: Gateway> Runner<'_, G> {
                 state,
                 counts,
             )?;
-            append_line(self.journal_path, &record)?;
+            self.journal(&record)?;
             state.done.insert(done_key.clone(), op.frame + 1);
-            save_state(self.state_path, state)?;
+            self.save(state)?;
+            self.progress(backlog.as_mut().map(|(b, i)| (&mut **b, *i)), op.frame + 1);
         }
         let settled = grouped
             .settled
             .max(state.done.get(&done_key).copied().unwrap_or(0));
-        counts.ignored += grouped
+        let ignored = grouped
             .ignored
             .iter()
             .filter(|(frame, _)| *frame >= start && *frame < settled)
             .count() as u64;
+        counts.ignored += ignored;
+        self.beat(|h| h.add(counter::IGNORED, ignored));
         if settled > start {
             state.done.insert(done_key, settled);
         }
+        self.progress(backlog, settled);
         Ok(())
     }
 
@@ -587,6 +887,7 @@ impl<G: Gateway> Runner<'_, G> {
                 .and_then(|check| lookup(state, register, check)),
             _ => None,
         };
+        let mut known = Vec::new();
         let verdict = match plan(self.config, register, op, &key, reference.as_deref()) {
             Plan::Skip { code, detail } => {
                 record["code"] = json!(code);
@@ -596,6 +897,9 @@ impl<G: Gateway> Runner<'_, G> {
             Plan::Send(mirrored) => {
                 let register = register.expect("a plan to send has a register");
                 record["notes"] = json!(mirrored.notes);
+                if self.heartbeat.is_some() {
+                    known = known_values(self.config, op, &mirrored.command);
+                }
                 self.send_planned(
                     &key,
                     register,
@@ -609,6 +913,7 @@ impl<G: Gateway> Runner<'_, G> {
         };
         if record.get("actions").is_some() {
             counts.shift_opened += 1;
+            self.beat(|h| h.add(counter::SHIFT_OPENED, 1));
         }
         let result = match verdict {
             Verdict::Match => {
@@ -624,11 +929,22 @@ impl<G: Gateway> Runner<'_, G> {
                 "unverified"
             }
             Verdict::NotMirrored(code) => {
+                self.beat(|h| h.add_code(counter::NOT_MIRRORED_BY, &code));
                 *counts.not_mirrored.entry(code).or_default() += 1;
                 "not_mirrored"
             }
         };
         record["result"] = json!(result);
+        self.beat(|h| {
+            h.add(result, 1);
+            if result != counter::NOT_MIRRORED {
+                h.add(counter::OPERATIONS_POSTED, 1);
+            }
+            if result == counter::DIVERGED {
+                h.add_code(counter::DIVERGED_BY, &divergence_code(&record));
+                h.error(kind::DIVERGED, &divergence_text(&record, &known));
+            }
+        });
         Ok(record)
     }
 
@@ -793,7 +1109,7 @@ impl<G: Gateway> Runner<'_, G> {
                 return Ok(steps);
             }
             state.second_attempt.insert(key.to_owned());
-            save_state(self.state_path, state)?;
+            self.save(state)?;
         }
         let open = companion(register, cashier, &format!("{key}:open"), "nrep");
         let opened = self.send(register, &open)?;
@@ -817,10 +1133,21 @@ impl<G: Gateway> Runner<'_, G> {
             if attempt > 0 {
                 std::thread::sleep(self.retry.pause);
             }
+            self.beat(|h| {
+                h.add(counter::COMMANDS_POSTED, 1);
+                if attempt > 0 {
+                    h.add(counter::RETRIES, 1);
+                }
+            });
             match self.gateway.post(register, command) {
                 // 202 = accepted, not finished: the same request again returns the outcome.
                 Ok(reply) if reply.status == 202 => "still in progress (202)".clone_into(&mut last),
-                Ok(reply) => return Ok(reply),
+                Ok(reply) => {
+                    if (500..=599).contains(&reply.status) {
+                        self.beat(|h| h.add(counter::GATEWAY_5XX, 1));
+                    }
+                    return Ok(reply);
+                }
                 Err(reason) => last = reason,
             }
         }

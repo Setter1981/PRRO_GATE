@@ -47,6 +47,7 @@ day); with it, it keeps watching the folder once a second (a live spool).
 | `--tax-map LETTERS=GROUP` | A line's tax letters, Cyrillic `А`..`З`, as the line gives them — one (`А`), two (`АГ`: VAT and excise), or `-` for none — → the gateway's tax group number. The gateway's group stands for the whole combination; nothing is guessed: a line whose letters are not listed is not mirrored (`TAX_LETTERS_NOT_MAPPED`). |
 | `--summary` | `translate` only: the counts, no receipt content — this output can be shared. |
 | `--follow` | `run` only. |
+| `--heartbeat-dir DIR` | `run` only: keep `DIR\maria304-mirror.heartbeat.json` up to date (below). Point it at the companions folder the gateway reads, `%ProgramData%\PrroWebCheckTee\companions`; made if missing. |
 
 Without `--summary` the output of `translate` contains the receipts (goods, sums). Like the
 spool, it stays on the register PC.
@@ -89,6 +90,41 @@ not be read to compare — and every cash withdrawal, whose device answer is not
 `not_mirrored` (`code`, `detail`). The journal carries kinds of commands, keys, sums and the
 gateway's verdicts — no goods, no cashier names. The gateway's `error_message` is copied as it
 is.
+
+## The heartbeat
+
+With `--heartbeat-dir DIR`, `run` keeps `DIR\maria304-mirror.heartbeat.json` — the companions'
+contract (`docs/operations/companion-heartbeat.md`), written as `windows/webcheck-mirror` writes
+its own: whole (a temporary file, then a rename), at start, every 30 s from a thread of its own,
+at once after an error, and a last time with `stopped: 1` when the run ends by itself (one pass
+done, or stopped on an error). A killed mirror just goes stale. A heartbeat that cannot be written
+is counted and never stops the run. `version` is the build identity (`--version`).
+
+| Counter | |
+|---|---|
+| `passes` | Passes over the spool. |
+| `operations_posted` | Operations sent and answered: `match` + `diverged` + `unverified`. |
+| `match`, `diverged`, `unverified`, `not_mirrored` | Journal results. |
+| `not_mirrored.<CODE>`, `diverged.<CODE>` | The same by code: the journal's `code`; the gateway's error code, or `SUMS_DIFFER` (a receipt both accepted, other sums), `SHIFT_DIFFERS` (the shift before a Z), `HTTP_<status>` (a refusal without a code). At most 20 codes per family by name, the rest — and anything that is not `[A-Z0-9_]`, at most 40 long — in `<family>.other`, so the file stays within the 64 counters the gateway keeps. |
+| `commands_posted`, `retries`, `gateway_5xx` | Every POST (repeats and the mirror's own X / shift open included); the repeats; answers 500..599. |
+| `ignored`, `unreadable_lines`, `shift_opened` | Client frames of no fiscal meaning; spool lines that are not spool lines; shifts the mirror opened. |
+| `spool_lines_pending` | **Gauge**: complete spool lines (reads) not dealt with yet — how far behind the tap. |
+| `state_writes_failed`, `journal_writes_failed`, `heartbeat_writes_failed` | Failed writes. |
+| `stopped` | **Gauge**: 1 in the last file of a run that ended by itself. |
+
+`last_errors` (the newest 20): `diverged` — the operation's key and kind, what the device answered
+(accepted; its check number and sums), what the gateway answered (HTTP status, error code, its
+message), the gateway's sums when they differ, the shift figures that differ before a Z;
+`gateway_unreachable`, `not_test_register`, `spool_newer_format`, `spool_read_failed`,
+`state_read_failed`, `state_write_failed`, `journal_write_failed`, `panic`.
+
+**Never in the file:** tax numbers, cashier names or ids, goods, card data, passwords. Counter
+names are fixed or checked codes; the gateway's error code and message are cleaned before they go
+into a text — every value the mirror itself sent for the operation (the cashiers of
+`--cashier-map` and the device's cashier name, goods names, codes and stamps, discount names, the
+card slip's fields) is written `***`, and every run of 8 or more digits `#`. Amounts in the
+gateway's message stay (owner's rule for the test period); the fiscal number of the test register
+can appear in the texts of `not_test_register` and `gateway_unreachable`.
 
 ## What is translated
 
