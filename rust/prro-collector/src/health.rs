@@ -140,7 +140,11 @@ pub fn install_health(
             Health::Yellow,
             format!(
                 "годинник ПК {} на {} (за пульсом)",
-                if ms < 0 { "відстає" } else { "поспішає" },
+                if ms < 0 {
+                    "відстає"
+                } else {
+                    "поспішає"
+                },
                 secs_uk(ms.unsigned_abs())
             ),
         ),
@@ -269,15 +273,30 @@ mod tests {
         assert_eq!(register_health(&reg(5, "ONLINE", Some(false))), green);
         // Worked, or not said (an older gateway): as before.
         for worked in [Some(true), None] {
-            assert_eq!(register_health(&reg(0, "ONLINE", worked)), few(0), "{worked:?}");
-            assert_eq!(register_health(&reg(9, "ONLINE", worked)), few(9), "{worked:?}");
-            assert_eq!(register_health(&reg(10, "ONLINE", worked)), green, "{worked:?}");
+            assert_eq!(
+                register_health(&reg(0, "ONLINE", worked)),
+                few(0),
+                "{worked:?}"
+            );
+            assert_eq!(
+                register_health(&reg(9, "ONLINE", worked)),
+                few(9),
+                "{worked:?}"
+            );
+            assert_eq!(
+                register_health(&reg(10, "ONLINE", worked)),
+                green,
+                "{worked:?}"
+            );
         }
         // Offline without codes is red whatever it did before.
         for worked in [Some(false), Some(true), None] {
             let (h, why) = register_health(&reg(0, "OFFLINE", worked));
             assert_eq!(h, Health::Red, "{worked:?}");
-            assert!(why.contains(&"офлайн без вільних кодів".to_string()), "{why:?}");
+            assert!(
+                why.contains(&"офлайн без вільних кодів".to_string()),
+                "{why:?}"
+            );
         }
     }
 

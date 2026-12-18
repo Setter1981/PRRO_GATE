@@ -1607,5 +1607,9 @@ async fn a_register_line_says_whether_a_shift_was_ever_opened() {
     assert_eq!(b.report.registers[0].shift_ever_opened, Some(false));
     assert_eq!(b.report.registers[1].fiscal_number, FN2);
     assert_eq!(b.report.registers[1].shift_ever_opened, Some(true));
-    assert!(text(&b).contains("\"shift_ever_opened\": true"), "{}", text(&b));
+    assert!(
+        text(&b).contains("\"shift_ever_opened\": true"),
+        "{}",
+        text(&b)
+    );
 }
