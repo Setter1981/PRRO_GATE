@@ -27,7 +27,10 @@ fn the_identity_is_the_package_version_and_the_commit() {
         .strip_prefix(concat!(env!("CARGO_PKG_VERSION"), "+"))
         .unwrap_or_else(|| panic!("{identity}: not <package version>+…"));
     let commit = after.strip_suffix(".dirty").unwrap_or(after);
-    let hex8 = commit.len() == 8 && commit.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    let hex8 = commit.len() == 8
+        && commit
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
     assert!(after == "unknown" || hex8, "{identity}");
     assert!(identity.len() <= 64, "the heartbeat keeps 64 characters");
     // Built (just now, by this `cargo test`) from a git checkout: the commit is HEAD's.
@@ -49,5 +52,8 @@ fn version_prints_the_identity_and_the_target() {
         String::from_utf8_lossy(&output.stdout),
         format!("prro-webcheck-import {BUILD_IDENTITY} ({BUILD_TARGET})\n")
     );
-    assert!(BUILD_TARGET.contains('-'), "a target triple: {BUILD_TARGET}");
+    assert!(
+        BUILD_TARGET.contains('-'),
+        "a target triple: {BUILD_TARGET}"
+    );
 }
