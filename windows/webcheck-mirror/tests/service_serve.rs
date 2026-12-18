@@ -81,15 +81,14 @@ fn the_service_keeps_trying_a_gateway_that_is_not_there_logs_it_beats_and_stops_
         &stop,
         &|text: &str| log.line(text),
     );
+    let took = started.elapsed();
 
     stopper.join().unwrap();
     assert_eq!(code, 0);
-    // The stop came during a 1 s wait: it was not waited out.
-    assert!(
-        started.elapsed() < Duration::from_secs(3),
-        "{:?}",
-        started.elapsed()
-    );
+    // It ran until the stop — a gateway that is not there did not end it — and the stop,
+    // which came during a 1 s wait, was not waited out.
+    assert!(took >= Duration::from_millis(1400), "{took:?}");
+    assert!(took < Duration::from_secs(3), "{took:?}");
 
     // One file, named by the day (UTC) of the time each of its lines begins with.
     let files: Vec<_> = std::fs::read_dir(&logs)
@@ -114,8 +113,9 @@ fn the_service_keeps_trying_a_gateway_that_is_not_there_logs_it_beats_and_stops_
         *lines.last().unwrap(),
         "service PrroWebCheckMirror stopped (exit code 0)"
     );
+    // A pass at once and another after the 1 s wait, at least: tried again, not given up.
     let failures = &lines[1..lines.len() - 1];
-    assert!(!failures.is_empty(), "{text}");
+    assert!(failures.len() >= 2, "{text}");
     for failure in failures {
         assert!(
             failure.starts_with(
