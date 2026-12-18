@@ -1093,6 +1093,131 @@ fn a_form_the_recording_does_not_name_is_shown_and_not_compared() {
     assert!(report.ends_with("  Підсумок: EQUAL\n"), "{report}");
 }
 
+/// A receipt of `operation` with one line per sum of `lines` (group А) and the payments
+/// (form id, sum) as 1C recorded them — a cash payment as the amount handed over.
+fn paid_receipt(operation: u32, lines: &[&str], payments: &[(u32, &str)]) -> String {
+    let goods: String = lines
+        .iter()
+        .map(|sum| {
+            format!(
+                "<good code=\"42\" name=\"{}\" price=\"{sum}\" sum=\"{sum}\" taxrate=\"А\"/>",
+                GOODS[0]
+            )
+        })
+        .collect();
+    let paid: String = payments
+        .iter()
+        .map(|(id, sum)| format!("<payment id=\"{id}\" sum=\"{sum}\"/>"))
+        .collect();
+    format!("<check fn=\"{WC_FN}\" operationtype=\"{operation}\">{goods}<payments>{paid}</payments></check>")
+}
+
+/// A shift through the COM object with no status read after its Z (so WebCheck's side is summed
+/// from the receipts): open, `receipts`, Z. The Z is call 99.
+fn summed_shift(receipts: &[String]) -> Vec<String> {
+    let open = format!("{DAY}T08:00:00.0000000+02:00");
+    let mut lines = vec![call(
+        &open,
+        1,
+        "OpenShift",
+        &[params(&format!("OperatorID='{CASHIER_ID}'"))],
+        "true",
+    )];
+    for (at, receipt) in receipts.iter().enumerate() {
+        lines.push(call(
+            &open,
+            2 + at as u64,
+            "FiscalReceipt",
+            std::slice::from_ref(receipt),
+            "true",
+        ));
+    }
+    lines.push(call(
+        &z_ts(DAY),
+        99,
+        "ReportZ",
+        &[params(&format!("OperatorID='{CASHIER_ID}'"))],
+        "true",
+    ));
+    lines
+}
+
+#[test]
+fn change_given_back_is_not_cash_taken_nor_cash_in_the_drawer_when_the_receipts_are_summed() {
+    let receipts = [
+        // 61.50 owed, 100.00 handed over in cash: 38.50 change.
+        paid_receipt(0, &["61.50"], &[(1, "100.00")]),
+        // Paid exactly: 20.00 in cash.
+        paid_receipt(0, &["20.00"], &[(1, "20.00")]),
+        // 80.00 owed, 50.00 by card and 50.00 in cash: 20.00 change, from the cash.
+        paid_receipt(0, &["30.00", "50.00"], &[(2, "50.00"), (1, "50.00")]),
+        // A return pays back exactly what it returns.
+        paid_receipt(1, &["10.00"], &[(1, "10.00")]),
+    ];
+    let (_dir, files) = spool_dir(&[("calls-20261207.jsonl", summed_shift(&receipts))]);
+    // The gateway was sent the same payments; it gives the change back and counts the cash net.
+    let ours = gateway_z(
+        3,
+        "<TXS DTPR=\"0\" SMI=\"16150\" SMO=\"1000\" TX=\"1\" TXAL=\"0\" TXI=\"2692\" TXO=\"167\" TXPR=\"20.00\" TXTY=\"0\"></TXS>\
+         <M NM=\"Готівка\" SMI=\"11150\" SMO=\"1000\" T=\"0\"></M><M NM=\"Картка\" SMI=\"5000\" SMO=\"0\" T=\"1\"></M>\
+         <NC NI=\"3\" NO=\"1\"></NC>",
+    );
+    let mut gateway = Gateway::default().with("Z-1", ours, Some(10_150), "RESET");
+    let report = reconcile(
+        &files,
+        &journal_z(DAY, 99, "Z-1"),
+        &pair(),
+        &Day::Last,
+        &mut gateway,
+    )
+    .unwrap();
+
+    assert!(report.contains(SUMMED), "{report}");
+    assert_eq!(
+        cells(&report, "Оборот продажу, група А"),
+        ["161.50", "161.50"]
+    );
+    // 61.50 + 20.00 + 30.00: what the cash settled, not the 170.00 handed over.
+    assert_eq!(
+        cells(&report, "Оплата «ГОТІВКА», продаж"),
+        ["111.50", "111.50"]
+    );
+    assert_eq!(
+        cells(&report, "Оплата «ГОТІВКА», повернення"),
+        ["10.00", "10.00"]
+    );
+    assert_eq!(
+        cells(&report, "Оплата «КАРТКА», продаж"),
+        ["50.00", "50.00"]
+    );
+    assert_eq!(cells(&report, "Готівка в касі"), ["101.50", "101.50"]);
+    assert!(report.ends_with("  Підсумок: EQUAL\n"), "{report}");
+
+    // More handed over than there is cash to give change from: what WebCheck counted is not
+    // guessed — a card paid above the total, and cash smaller than the change.
+    for receipt in [
+        paid_receipt(0, &["40.00"], &[(2, "50.00")]),
+        paid_receipt(0, &["40.00"], &[(2, "50.00"), (1, "5.00")]),
+    ] {
+        let (_dir, files) = spool_dir(&[("calls-20261207.jsonl", summed_shift(&[receipt]))]);
+        let mut gateway = Gateway::default().with("Z-1", gateway_z(3, ""), Some(0), "RESET");
+        let report = reconcile(
+            &files,
+            &journal_z(DAY, 99, "Z-1"),
+            &pair(),
+            &Day::Last,
+            &mut gateway,
+        )
+        .unwrap();
+        assert!(
+            report.contains(
+                "  Не звірено: виклик WebCheck у записі не читається (CHANGE_WITHOUT_CASH)\n"
+            ),
+            "{report}"
+        );
+    }
+}
+
 #[test]
 fn the_report_carries_numbers_only_and_none_of_the_recording_s_people_goods_or_tax_numbers() {
     let (_dir, files, journal) = standard_day();

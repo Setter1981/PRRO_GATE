@@ -16,7 +16,8 @@
 //! writes them into the call (the add-in hands `ClassFiscal` — and writes back — the XML of
 //! `Vk.XMLvkToCom`, `Vk.cs:339-394`): receipts by `operationtype` 0 / 1 (the two kinds WebCheck's
 //! Z counts, `Reports.cs` `Reprt1..3`), line `sum` per tax letter, `payment` `sum` per form id
-//! (named by WebCheck's own default forms, `CreateDB.cs:459-474`), service `SumIn` / `SumOut`,
+//! (named by WebCheck's own default forms, `CreateDB.cs:459-474`) less the change a sale paid
+//! above its total gave back from its cash payment ([`give_change`]), service `SumIn` / `SumOut`,
 //! cash handed out against a card. VAT and excise are in no recorded call: those lines say
 //! "немає в записі" and are not compared — the mirror never computes a tax WebCheck computed.
 //!
@@ -594,11 +595,50 @@ fn receipt_movement(check: roxmltree::Node<'_, '_>) -> Option<Movement> {
             Err(code) => return Some(Unreadable(code)),
         }
     }
+    if !returned {
+        if let Err(code) = give_change(&lines, &mut payments) {
+            return Some(Unreadable(code));
+        }
+    }
     Some(Movement::Receipt {
         returned,
         lines,
         payments,
     })
+}
+
+/// A sale paid above its lines' total: the excess is change, handed back in cash — not cash
+/// the form took and not cash left in the drawer. The mirror sends the gateway the payments as
+/// recorded; the gateway gives the excess back from ONE cash leg, the one with the largest sum
+/// (the earliest on a tie), and counts that leg net in its Z and its drawer
+/// (`rust/prro/src/runtime/ingress/convert.rs`, "Change — a SELL paid above what is owed";
+/// WebCheck writes the leg as handed over with the change beside it, `StringXML.cs:869-879`).
+/// The same here: that leg (WebCheck's form 1, its cash) loses the change. `Err(code)` when
+/// there is no cash leg to give it from, or it is smaller than the change — what WebCheck
+/// counted then is not guessed. An exact payment is left as it is.
+fn give_change(lines: &[(u32, i64)], payments: &mut Vec<(u32, i64)>) -> Result<(), &'static str> {
+    let owed: i128 = lines.iter().map(|(_, sum)| i128::from(*sum)).sum();
+    let paid: i128 = payments.iter().map(|(_, sum)| i128::from(*sum)).sum();
+    if paid <= owed {
+        return Ok(());
+    }
+    let change = i64::try_from(paid - owed).map_err(|_| "BAD_NUMBER")?;
+    let mut from: Option<usize> = None;
+    for (at, (id, sum)) in payments.iter().enumerate() {
+        if *id == 1 && from.is_none_or(|best| *sum > payments[best].1) {
+            from = Some(at);
+        }
+    }
+    match from {
+        Some(at) if change <= payments[at].1 => {
+            payments[at].1 -= change;
+            if payments[at].1 == 0 {
+                payments.remove(at);
+            }
+            Ok(())
+        }
+        _ => Err("CHANGE_WITHOUT_CASH"),
+    }
 }
 
 /// A recorded amount (hryvnias) in kopecks; the error is a code, never the value.
