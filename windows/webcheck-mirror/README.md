@@ -528,3 +528,17 @@ Why a call diverged, in the heartbeat (2026-12-18, Linux, on the build server):
   the known names, or the long numbers, left in the message; the cashier's name of the shift
   open forgotten by the sale; no cap; an unsafe code used as a counter name.
 - **Not verified:** a real gateway's refusal texts; on Windows (CI runs these tests there).
+
+Which build is running (2026-12-18, Linux, on the build server):
+
+- 4 tests (`tests/version.rs`) and the heartbeat test of `tests/heartbeat.rs` (which now expects
+  `version` to be the build identity): its shape (`0.1.0+<8 hex>[.dirty]` or `0.1.0+unknown`,
+  under 64 characters); `--version` / `-V` print it and the target; the heartbeat's `version`
+  and `host.target`; the hash is the commit the package is checked out at. By hand: a checkout
+  with changes printed `0.1.0+507e253f.dirty`; a copy outside any checkout `0.1.0+unknown`; the
+  checkout built with no `git` on the PATH `0.1.0+unknown`.
+- Teeth seen: the heartbeat's `version` without the build; `--version` without the target; a
+  hash of another length.
+- **Not verified:** the old-Windows build (`i686-win7-windows-gnu`, `-Zbuild-std`) with the build
+  script; that a commit alone (no file changed) re-runs it — it watches git's `HEAD`, the branch's
+  ref and `packed-refs`.
