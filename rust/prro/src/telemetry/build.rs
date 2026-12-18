@@ -131,6 +131,13 @@ pub async fn build(pool: &SqlitePool, i: Inputs<'_>) -> anyhow::Result<Built> {
         .bind(fiscal_number)
         .fetch_one(pool)
         .await?;
+        // Ever worked: a shift row of this register exists (an index seek on
+        // `ix_shifts_fn_state`; read only, outside every write transaction).
+        let shift_ever_opened: i64 =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM shifts WHERE fiscal_number = ?)")
+                .bind(fiscal_number)
+                .fetch_one(pool)
+                .await?;
         let (node_mode, shift_state, offline_secs) =
             node.unwrap_or_else(|| ("UNKNOWN".into(), "UNKNOWN".into(), 0));
         registers.push(c::Register {
@@ -152,6 +159,7 @@ pub async fn build(pool: &SqlitePool, i: Inputs<'_>) -> anyhow::Result<Built> {
                         .and_then(|b| b.soonest_key_expiry())
                 })
                 .map(|t| (t - i.now).num_days()),
+            shift_ever_opened: Some(shift_ever_opened != 0),
         });
     }
 

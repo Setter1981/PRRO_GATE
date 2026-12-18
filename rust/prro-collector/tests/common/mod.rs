@@ -277,6 +277,7 @@ pub fn register(ordinal: u32, fiscal: &str, node_mode: &str) -> c::Register {
         held_documents: 0,
         oldest_non_terminal_age_s: None,
         key_expires_in_days: None,
+        shift_ever_opened: None,
     }
 }
 

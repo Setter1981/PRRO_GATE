@@ -287,7 +287,8 @@ pub async fn apply_report(
                 "INSERT INTO registers (install_id, ordinal, fiscal_number, mode, node_mode, \
                  shift_state, free_offline_codes, offline_seconds_this_month, held_documents, \
                  oldest_non_terminal_age_s, key_expires_in_days, health, health_reasons, \
-                 stopped_since, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) \
+                 stopped_since, updated_at, shift_ever_opened) \
+                 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) \
                  ON CONFLICT(install_id, ordinal) DO UPDATE SET \
                  fiscal_number = excluded.fiscal_number, mode = excluded.mode, \
                  node_mode = excluded.node_mode, shift_state = excluded.shift_state, \
@@ -299,7 +300,8 @@ pub async fn apply_report(
                  health = excluded.health, health_reasons = excluded.health_reasons, \
                  stopped_since = CASE WHEN excluded.stopped_since IS NULL THEN NULL \
                    ELSE COALESCE(registers.stopped_since, excluded.stopped_since) END, \
-                 updated_at = excluded.updated_at",
+                 updated_at = excluded.updated_at, \
+                 shift_ever_opened = excluded.shift_ever_opened",
             )
             .bind(id)
             .bind(i64::from(reg.ordinal))
@@ -316,6 +318,7 @@ pub async fn apply_report(
             .bind(why.join("; "))
             .bind(stopped.then(|| now_s.clone()))
             .bind(&now_s)
+            .bind(reg.shift_ever_opened)
             .execute(&mut *conn)
             .await?;
         }

@@ -94,9 +94,12 @@ pub fn register_health(r: &Register) -> (Health, Vec<String>) {
             format!("офлайн цього місяця {} год із 168", off / HOUR),
         );
     }
+    // A register gets its offline codes once it works (a shift opened): before that, few codes
+    // say nothing. A gateway that does not say whether it worked is judged as before.
+    let worked = r.shift_ever_opened != Some(false);
     if r.free_offline_codes == 0 && mode == "OFFLINE" {
         h.add(Health::Red, "офлайн без вільних кодів".into());
-    } else if r.free_offline_codes < 10 {
+    } else if r.free_offline_codes < 10 && worked {
         h.add(
             Health::Yellow,
             format!("мало офлайн-кодів: {}", r.free_offline_codes),
@@ -242,6 +245,40 @@ mod tests {
             install_health(&bare_report(Some(-200_000)), &[], Some(0)),
             yellow("годинник ПК зсунутий на -200 с")
         );
+    }
+
+    #[test]
+    fn few_offline_codes_are_a_reason_only_for_a_register_that_has_worked() {
+        let reg = |codes: u64, node_mode: &str, worked: Option<bool>| Register {
+            ordinal: 1,
+            fiscal_number: "4000000001".into(),
+            mode: "test".into(),
+            node_mode: node_mode.into(),
+            shift_state: "CLOSED".into(),
+            free_offline_codes: codes,
+            offline_seconds_this_month: 0,
+            held_documents: 0,
+            oldest_non_terminal_age_s: None,
+            key_expires_in_days: None,
+            shift_ever_opened: worked,
+        };
+        let green = (Health::Green, Vec::<String>::new());
+        let few = |n: u64| (Health::Yellow, vec![format!("мало офлайн-кодів: {n}")]);
+        // Never worked: no codes yet is normal, and so are a few.
+        assert_eq!(register_health(&reg(0, "ONLINE", Some(false))), green);
+        assert_eq!(register_health(&reg(5, "ONLINE", Some(false))), green);
+        // Worked, or not said (an older gateway): as before.
+        for worked in [Some(true), None] {
+            assert_eq!(register_health(&reg(0, "ONLINE", worked)), few(0), "{worked:?}");
+            assert_eq!(register_health(&reg(9, "ONLINE", worked)), few(9), "{worked:?}");
+            assert_eq!(register_health(&reg(10, "ONLINE", worked)), green, "{worked:?}");
+        }
+        // Offline without codes is red whatever it did before.
+        for worked in [Some(false), Some(true), None] {
+            let (h, why) = register_health(&reg(0, "OFFLINE", worked));
+            assert_eq!(h, Health::Red, "{worked:?}");
+            assert!(why.contains(&"офлайн без вільних кодів".to_string()), "{why:?}");
+        }
     }
 
     #[test]

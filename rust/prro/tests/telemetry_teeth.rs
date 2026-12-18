@@ -1582,3 +1582,30 @@ fn a_companion_version_with_a_commit_goes_out_unchanged_and_maria_names_are_ordi
     assert!(companions::is_problem(&wm));
     assert!(!companions::is_problem(&by("webcheck-tee")), "only the tee");
 }
+
+/// A register line says whether a shift was ever opened on the register (any row of `shifts`,
+/// whatever its state now): a register added and never used says `false`.
+#[tokio::test]
+async fn a_register_line_says_whether_a_shift_was_ever_opened() {
+    let g = gateway(None, "", at(0, 0, 0)).await;
+    register(&g, FN1, FiscalMode::Test).await;
+    register(&g, FN2, FiscalMode::Test).await;
+    let b = build_at(&g, 1, at(12, 0, 0)).await;
+    assert_eq!(b.report.registers[0].shift_ever_opened, Some(false));
+    assert_eq!(b.report.registers[1].shift_ever_opened, Some(false));
+    sqlx::query(
+        "INSERT INTO shifts (shift_id, fiscal_number, state, open_mode, opened_by_cashier_id) \
+         VALUES (?, ?, 'CLOSED', 'ONLINE', 'cashier-1')",
+    )
+    .bind(&uuid::Uuid::from_u128(0x5_0001).as_bytes()[..])
+    .bind(FN2)
+    .execute(&g.main)
+    .await
+    .unwrap();
+    let b = build_at(&g, 1, at(12, 5, 0)).await;
+    assert_eq!(b.report.registers[0].fiscal_number, FN1);
+    assert_eq!(b.report.registers[0].shift_ever_opened, Some(false));
+    assert_eq!(b.report.registers[1].fiscal_number, FN2);
+    assert_eq!(b.report.registers[1].shift_ever_opened, Some(true));
+    assert!(text(&b).contains("\"shift_ever_opened\": true"), "{}", text(&b));
+}

@@ -207,6 +207,11 @@ pub struct Register {
     /// Not read today (the key is not opened for a report): always `null` in schema 1 senders
     /// that cannot read it.
     pub key_expires_in_days: Option<i64>,
+    /// Whether a shift was ever opened on this register on this gateway. A register gets its
+    /// offline codes only once it works, so "few offline codes" means something only when
+    /// `true`. Absent (`null`) from older senders.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shift_ever_opened: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -496,6 +501,28 @@ pub struct HeartbeatError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `shift_ever_opened` is additive: an older sender's register line reads without it, and
+    /// a line that has none sends no key.
+    #[test]
+    fn shift_ever_opened_is_optional_and_travels_as_sent() {
+        let reg = r#"{"ordinal":1,"fiscal_number":"4000000001","mode":"test","node_mode":"ONLINE",
+            "shift_state":"CLOSED","free_offline_codes":0,"offline_seconds_this_month":0,
+            "held_documents":0,"oldest_non_terminal_age_s":null,"key_expires_in_days":null"#;
+        let old: Register = serde_json::from_str(&format!("{reg}}}")).unwrap();
+        assert_eq!(old.shift_ever_opened, None);
+        assert!(!serde_json::to_string(&old)
+            .unwrap()
+            .contains("shift_ever_opened"));
+        for v in [false, true] {
+            let r: Register =
+                serde_json::from_str(&format!("{reg},\"shift_ever_opened\":{v}}}")).unwrap();
+            assert_eq!(r.shift_ever_opened, Some(v));
+            assert!(serde_json::to_string(&r)
+                .unwrap()
+                .contains(&format!("\"shift_ever_opened\":{v}")));
+        }
+    }
 
     #[test]
     fn a_heartbeat_reads_with_unknown_fields_and_defaults() {

@@ -638,8 +638,8 @@ async fn installation_body(
     let regs = sqlx::query(
         "SELECT ordinal, fiscal_number, mode, node_mode, shift_state, free_offline_codes, \
          offline_seconds_this_month, held_documents, oldest_non_terminal_age_s, \
-         key_expires_in_days, health, health_reasons, stopped_since, updated_at \
-         FROM registers WHERE install_id = ? ORDER BY ordinal",
+         key_expires_in_days, health, health_reasons, stopped_since, updated_at, \
+         shift_ever_opened FROM registers WHERE install_id = ? ORDER BY ordinal",
     )
     .bind(id)
     .fetch_all(&st.pool)
@@ -653,6 +653,11 @@ async fn installation_body(
                 opt(&s(r, 2)),
                 opt(&s(r, 3)),
                 opt(&s(r, 4)),
+                match r.try_get::<Option<i64>, _>(14).ok().flatten() {
+                    Some(0) => "ні".to_string(),
+                    Some(_) => "так".to_string(),
+                    None => "—".to_string(),
+                },
                 n(r, 5).to_string(),
                 format!("{:.1}", n(r, 6) as f64 / 3600.0),
                 n(r, 7).to_string(),
@@ -684,6 +689,7 @@ async fn installation_body(
             "Режим",
             "Вузол",
             "Зміна",
+            "Зміни відкривались",
             "Офлайн-коди",
             "Офлайн, год/міс",
             "Утримано",

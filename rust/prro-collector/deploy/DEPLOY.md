@@ -99,3 +99,6 @@ Going back to an older binary after a migration has run: it refuses the newer da
   against the tax service (`pc_clock`, kept in `clock_skew_ms`; only gateways with a production
   register and the command API address have one), which decides then. The collector's own
   clock must be right (NTP) for this figure to mean anything.
+- `0004_register_shift_ever_opened` — `registers.shift_ever_opened` (1 / 0 / NULL): whether a
+  shift was ever opened on the register. A register that never opened one (0) is not yellow
+  for having few or no offline codes; NULL (a gateway from before) is judged as before.

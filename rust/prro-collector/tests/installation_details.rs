@@ -405,3 +405,86 @@ async fn the_pulse_shows_the_pc_clock_and_minutes_off_make_the_installation_yell
     assert_eq!(h.pulse(&p).await.status, StatusCode::OK);
     assert_eq!(clock_and_health(&h).await.0, None);
 }
+
+async fn register_rows(h: &H) -> Vec<(i64, String, String, Option<i64>)> {
+    sqlx::query_as(
+        "SELECT ordinal, health, health_reasons, shift_ever_opened FROM registers \
+         WHERE install_id = ? ORDER BY ordinal",
+    )
+    .bind(ID)
+    .fetch_all(&h.st.pool)
+    .await
+    .unwrap()
+}
+
+async fn install_health(h: &H) -> (String, String) {
+    sqlx::query_as("SELECT health, health_reasons FROM installations WHERE install_id = ?")
+        .bind(ID)
+        .fetch_one(&h.st.pool)
+        .await
+        .unwrap()
+}
+
+/// Registers that never opened a shift have no offline codes yet: that is no reason, and the
+/// installation stays green. The same report from an older gateway (which does not say) is
+/// yellow as before; a register that has worked and has no codes is yellow.
+#[tokio::test]
+async fn a_register_that_never_worked_is_not_yellow_for_having_no_offline_codes() {
+    let h = harness("").await;
+    let line = |ordinal: u32, worked: Option<bool>| c::Register {
+        shift_state: "CLOSED".into(),
+        free_offline_codes: 0,
+        offline_seconds_this_month: 0,
+        shift_ever_opened: worked,
+        ..register(ordinal, &format!("400000000{ordinal}"), "ONLINE")
+    };
+    let mut r = report(ID, 1, "0.1.0");
+    r.registers = (1..=5).map(|n| line(n, Some(false))).collect();
+    assert_eq!(h.report(&r).await.status, StatusCode::OK);
+    assert_eq!(install_health(&h).await, ("green".into(), String::new()));
+    for (ordinal, health, why, worked) in register_rows(&h).await {
+        assert_eq!(
+            (health.as_str(), why.as_str(), worked),
+            ("green", "", Some(0)),
+            "register {ordinal}"
+        );
+    }
+    let (cookie, _) = h.login().await;
+    let inst = h.get(&format!("/install/{ID}"), Some(&cookie)).await.body;
+    assert!(inst.contains("Зміни відкривались") && inst.contains("<td>ні</td>"));
+    let dump = prro_collector::export::export(&h.st.pool, Some(ID), false)
+        .await
+        .unwrap();
+    assert_eq!(dump["registers"][0]["shift_ever_opened"], 0);
+
+    // An older gateway does not say: judged as before.
+    let mut r = report(ID, 2, "0.1.0");
+    r.registers = (1..=5).map(|n| line(n, None)).collect();
+    assert_eq!(h.report(&r).await.status, StatusCode::OK);
+    assert_eq!(
+        install_health(&h).await,
+        ("yellow".into(), "каси: yellow".into())
+    );
+    for (ordinal, health, why, worked) in register_rows(&h).await {
+        assert_eq!(
+            (health.as_str(), why.as_str(), worked),
+            ("yellow", "мало офлайн-кодів: 0", None),
+            "register {ordinal}"
+        );
+    }
+
+    // One never used, one that has worked and has no codes.
+    let mut r = report(ID, 3, "0.1.0");
+    r.registers = vec![line(1, Some(false)), line(2, Some(true))];
+    assert_eq!(h.report(&r).await.status, StatusCode::OK);
+    assert_eq!(install_health(&h).await.0, "yellow");
+    let rows = register_rows(&h).await;
+    assert_eq!(
+        (rows[0].1.as_str(), rows[0].2.as_str(), rows[0].3),
+        ("green", "", Some(0))
+    );
+    assert_eq!(
+        (rows[1].1.as_str(), rows[1].2.as_str(), rows[1].3),
+        ("yellow", "мало офлайн-кодів: 0", Some(1))
+    );
+}
