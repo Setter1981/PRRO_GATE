@@ -1613,3 +1613,104 @@ async fn a_register_line_says_whether_a_shift_was_ever_opened() {
         text(&b)
     );
 }
+
+/// A register line with a shift open carries when it was opened — the business time of the
+/// shift's opening document, as UTC; a closed register carries none.
+#[tokio::test]
+async fn a_register_line_with_an_open_shift_says_when_it_was_opened() {
+    let g = gateway(None, "", at(0, 0, 0)).await;
+    register(&g, FN1, FiscalMode::Test).await;
+    register(&g, FN2, FiscalMode::Test).await;
+    let shift = uuid::Uuid::from_u128(0x5_0002);
+    sqlx::query(
+        "INSERT INTO shifts (shift_id, fiscal_number, state, open_mode, opened_by_cashier_id) \
+         VALUES (?, ?, 'OPENED', 'ONLINE', 'cashier-1')",
+    )
+    .bind(&shift.as_bytes()[..])
+    .bind(FN1)
+    .execute(&g.main)
+    .await
+    .unwrap();
+    for (f, state, current) in [(FN1, "OPENED", Some(shift)), (FN2, "CLOSED", None)] {
+        sqlx::query(
+            "INSERT INTO node_state (fiscal_number, mode, shift_state, current_shift_id, \
+             next_lnd) VALUES (?, 'ONLINE', ?, ?, 2)",
+        )
+        .bind(f)
+        .bind(state)
+        .bind(current.map(|s| s.as_bytes().to_vec()))
+        .execute(&g.main)
+        .await
+        .unwrap();
+    }
+    let open_doc = uuid::Uuid::from_u128(0x6_0001);
+    sqlx::query(
+        "INSERT INTO fiscal_documents (document_id, request_id, fiscal_number, shift_id, lnd, \
+             doc_type, state, backend_profile_id, transport_profile_id, fs_mode, business_ts, \
+             payload_json, payload_sha256_canonical) \
+         VALUES (?, ?, ?, ?, 1, 'SHIFT_OPEN', 'ACK', 'b', 't', 'ONLINE', \
+                 '2026-12-09T08:01:00+02:00', '{}', ?)",
+    )
+    .bind(&open_doc.as_bytes()[..])
+    .bind(&uuid::Uuid::from_u128(0x7_0001).as_bytes()[..])
+    .bind(FN1)
+    .bind(&shift.as_bytes()[..])
+    .bind(&[0u8; 32][..])
+    .execute(&g.main)
+    .await
+    .unwrap();
+    let b = build_at(&g, 1, at(12, 0, 0)).await;
+    assert_eq!(b.report.registers[0].shift_state, "OPENED");
+    assert_eq!(
+        b.report.registers[0].shift_opened_at.as_deref(),
+        Some("2026-12-09T06:01:00Z")
+    );
+    assert_eq!(
+        b.report.registers[0].shift_open_s,
+        Some(5 * 3600 + 59 * 60),
+        "06:01 to the report at 12:00"
+    );
+    assert_eq!(b.report.registers[1].shift_state, "CLOSED");
+    assert_eq!(b.report.registers[1].shift_opened_at, None);
+    assert_eq!(b.report.registers[1].shift_open_s, None);
+}
+
+/// A register line names the business and the shop as the receipt header prints them: the
+/// business's name and tax number, the shop's name and address (one line each, cut).
+#[tokio::test]
+async fn a_register_line_carries_the_business_and_the_shop_as_the_receipt_header_prints_them() {
+    let g = gateway(None, "", at(0, 0, 0)).await;
+    let long_street = format!("вул. {}", "Довга".repeat(40));
+    fn_repo::insert(
+        &g.main,
+        &NewFnConfig {
+            fiscal_number: FN1.into(),
+            tax_number: "1234567890".into(),
+            vat_payer_inn: None,
+            fiscal_mode: FiscalMode::Test,
+            org_name: Some("ФОП Петренко Петро Петрович".into()),
+            point_name: Some("  Кава\n на   розі ".into()),
+            org_address: Some(long_street.clone()),
+            tsp_enabled: false,
+            offline_enabled: true,
+            national_check_enabled: false,
+            min_offline_codes: 0,
+            max_offline_codes: 0,
+        },
+    )
+    .await
+    .unwrap();
+    register(&g, FN2, FiscalMode::Test).await;
+    let b = build_at(&g, 1, at(12, 0, 0)).await;
+    let r = &b.report.registers[0];
+    assert_eq!(r.tax_number.as_deref(), Some("1234567890"));
+    assert_eq!(r.point_name.as_deref(), Some("Кава на розі"));
+    let want: String = long_street.chars().take(120).collect();
+    assert_eq!(r.address.as_deref(), Some(want.as_str()));
+    let other = &b.report.registers[1];
+    assert_eq!(other.tax_number.as_deref(), Some("12345678"));
+    assert_eq!((other.point_name.as_deref(), other.address.as_deref()), (None, None));
+    assert_eq!(r.org_name.as_deref(), Some("ФОП Петренко Петро Петрович"));
+    assert_eq!(other.org_name, None);
+    assert_eq!(build::header_text(" \t\r\n "), None);
+}

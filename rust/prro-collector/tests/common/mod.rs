@@ -278,6 +278,12 @@ pub fn register(ordinal: u32, fiscal: &str, node_mode: &str) -> c::Register {
         oldest_non_terminal_age_s: None,
         key_expires_in_days: None,
         shift_ever_opened: None,
+        shift_opened_at: None,
+        shift_open_s: None,
+        tax_number: None,
+        org_name: None,
+        point_name: None,
+        address: None,
     }
 }
 

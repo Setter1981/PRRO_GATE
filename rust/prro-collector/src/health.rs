@@ -46,6 +46,18 @@ const HOUR: u64 = 3600;
 /// to matter for receipt times and the offline limits counted on that clock.
 pub const CLOCK_YELLOW_MS: u64 = 120_000;
 
+/// A document resting in a non-final state longer than this (s) makes its register yellow.
+pub const DOC_YELLOW_SECS: u64 = 600;
+
+/// `-328_000` → `відстає на 5 хв 28 с`; `121_000` → `поспішає на 2 хв 1 с`.
+pub fn clock_words(ms: i64) -> String {
+    format!(
+        "{} на {}",
+        if ms < 0 { "відстає" } else { "поспішає" },
+        secs_uk(ms.unsigned_abs())
+    )
+}
+
 /// `328_000` → `5 хв 28 с`.
 fn secs_uk(ms: u64) -> String {
     let s = ms / 1000;
@@ -79,7 +91,9 @@ pub fn register_health(r: &Register) -> (Health, Vec<String>) {
     }
     match r.oldest_non_terminal_age_s {
         Some(a) if a > HOUR => h.add(Health::Red, format!("документ без фіналу {} хв", a / 60)),
-        Some(a) if a > 600 => h.add(Health::Yellow, format!("документ без фіналу {} хв", a / 60)),
+        Some(a) if a > DOC_YELLOW_SECS => {
+            h.add(Health::Yellow, format!("документ без фіналу {} хв", a / 60))
+        }
         _ => {}
     }
     let off = r.offline_seconds_this_month;
@@ -138,15 +152,7 @@ pub fn install_health(
         }
         (None, Some(ms)) if ms.unsigned_abs() > CLOCK_YELLOW_MS => h.add(
             Health::Yellow,
-            format!(
-                "годинник ПК {} на {} (за пульсом)",
-                if ms < 0 {
-                    "відстає"
-                } else {
-                    "поспішає"
-                },
-                secs_uk(ms.unsigned_abs())
-            ),
+            format!("годинник ПК {} (за пульсом)", clock_words(ms)),
         ),
         (None, _) => {}
     }
@@ -265,6 +271,12 @@ mod tests {
             oldest_non_terminal_age_s: None,
             key_expires_in_days: None,
             shift_ever_opened: worked,
+            shift_opened_at: None,
+            shift_open_s: None,
+            tax_number: None,
+            org_name: None,
+            point_name: None,
+            address: None,
         };
         let green = (Health::Green, Vec::<String>::new());
         let few = |n: u64| (Health::Yellow, vec![format!("мало офлайн-кодів: {n}")]);

@@ -4,8 +4,10 @@
 //! levels ([`consent`]), both off by default, each changed on the fly from the admin page
 //! ("Шлюз") or `prro admin telemetry`, each change audited:
 //! * level 1 — "Статистика та помилки": counts, codes, states, the problem journal, the
-//!   registers' fiscal numbers and a problem document's numbers, process / host figures, crash
-//!   locations, log call sites; NO receipt content, XML, cashier data, hostname or free text;
+//!   registers' fiscal numbers and a problem document's numbers, per register what its receipt
+//!   header prints (the business's name and tax number — ЄДРПОУ or a sole proprietor's taxpayer
+//!   number —, the shop's name and address), process / host figures, crash locations, log call
+//!   sites; NO receipt content, XML, cashier data, hostname or free text;
 //! * level 2 — "Розширена діагностика" (needs level 1): adds the PROBLEM documents in full
 //!   (`cases`), crash / log messages, companions' error texts, the hostname.
 //!

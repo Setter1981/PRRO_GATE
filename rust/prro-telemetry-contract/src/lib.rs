@@ -15,11 +15,14 @@
 //!   anything else — kept and retried with backoff (reports) or forgotten (pulses).
 //!
 //! # Consent levels ([`Report::consent_level`])
-//! Nothing is sent at level 0 (the default). Level 1 — "Статистика та помилки": the registers'
-//! fiscal numbers, counts, codes, states, the problem journal (with the local and fiscal
-//! number of a problem's document), process / host figures, crash locations, log call sites.
-//! Level 1 NEVER carries receipt content (goods, prices, sums, payments), XML, cashier names or
-//! tax ids, the hostname, or free text from the gateway's logs and journals. Level 2 —
+//! Nothing is sent at level 0 (the default). Level 1 — "Статистика та помилки": per register
+//! what its receipt header prints — the business's name and tax number (ЄДРПОУ, or a sole
+//! proprietor's taxpayer number), the shop's name and address, the register's fiscal number;
+//! counts, codes, states (the current shift's opening time and duration included), the
+//! problem journal (with the local and fiscal number of a problem's document), process / host
+//! figures, crash locations, log call sites. Level 1 NEVER carries receipt content (goods,
+//! prices, sums, payments), XML, cashier names or tax ids, the hostname, or free text from the
+//! gateway's logs and journals. Level 2 —
 //! "Розширена діагностика" (needs level 1) — adds [`Report::cases`] (for PROBLEM documents
 //! only, bounded), crash and log messages, companions' error texts and the hostname. No level
 //! ever carries private keys, key passwords, key files, PIN hashes, the control-channel key,
@@ -194,7 +197,7 @@ pub struct Process {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Register {
     pub ordinal: u32,
-    /// Public data (printed on every receipt).
+    /// Public data (printed on every receipt). `""` when the stored one is not a number token.
     pub fiscal_number: String,
     /// `test` or `production`.
     pub mode: String,
@@ -212,6 +215,31 @@ pub struct Register {
     /// `true`. Absent (`null`) from older senders.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shift_ever_opened: Option<bool>,
+    /// When the register's current shift was opened (RFC 3339, UTC): the business time of
+    /// its opening document. `null` while no shift is open, when that is not known, and from
+    /// older senders.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shift_opened_at: Option<String>,
+    /// How long that shift had been open when the report was made, seconds (the gateway's
+    /// own figure). Absent whenever `shift_opened_at` is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shift_open_s: Option<u64>,
+    /// The business's tax number the register is configured with — the ЄДРПОУ, or for a sole
+    /// proprietor the taxpayer number (`[0-9A-Za-z-]{1,32}`). Absent from older senders.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tax_number: Option<String>,
+    /// The business's name as the receipt header prints it (one line, at most 120
+    /// characters). Absent when not set, and from older senders.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub org_name: Option<String>,
+    /// The shop's name as the receipt header prints it (one line, at most 120 characters).
+    /// Absent when not set, and from older senders.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub point_name: Option<String>,
+    /// The shop's address as the receipt header prints it (one line, at most 120 characters).
+    /// Absent when not set, and from older senders.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -522,6 +550,36 @@ mod tests {
                 .unwrap()
                 .contains(&format!("\"shift_ever_opened\":{v}")));
         }
+        // `shift_opened_at` likewise.
+        assert_eq!(old.shift_opened_at, None);
+        assert!(!serde_json::to_string(&old)
+            .unwrap()
+            .contains("shift_opened_at"));
+        let open: Register = serde_json::from_str(&format!(
+            "{reg},\"shift_opened_at\":\"2026-12-14T06:01:00Z\"}}"
+        ))
+        .unwrap();
+        assert_eq!(open.shift_opened_at.as_deref(), Some("2026-12-14T06:01:00Z"));
+        // The shift's duration and what names the register: absent from older senders, as
+        // sent from newer ones.
+        assert_eq!(
+            (
+                old.shift_open_s,
+                old.tax_number.as_deref(),
+                old.point_name.as_deref(),
+                old.address.as_deref()
+            ),
+            (None, None, None, None)
+        );
+        let named: Register = serde_json::from_str(&format!(
+            "{reg},\"shift_open_s\":3600,\"tax_number\":\"12345678\",\
+             \"point_name\":\"Кава на розі\",\"address\":\"вул. Тиха, 1\"}}"
+        ))
+        .unwrap();
+        assert_eq!(named.shift_open_s, Some(3600));
+        assert_eq!(named.tax_number.as_deref(), Some("12345678"));
+        assert_eq!(named.point_name.as_deref(), Some("Кава на розі"));
+        assert_eq!(named.address.as_deref(), Some("вул. Тиха, 1"));
     }
 
     #[test]
